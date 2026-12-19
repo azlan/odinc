@@ -38,7 +38,7 @@ Perf targets (quiet machine, minimal binary): cold `hello` <100 ms, binary <500 
 incremental `hello` edit <15 ms (met: ~15 ms server), `odinc check tests/src/bst.odin`
 under 150 ms gate (currently ~126-140 ms best; target <120).
 
-Testing: `./tests/run.sh` = unit tests + e2e (465 cases) + native spike. Every bug gets a
+Testing: `./tests/run.sh` = unit tests + e2e (465 cases) + native spike. Every child is time-bounded (E2E_CMD_TIMEOUT=300 s per compiler call, E2E_RUN_TIMEOUT=60 s per produced binary, UNIT_TIMEOUT=1800, E2E_TIMEOUT=3600, CPU_LIMIT=3600 CPU-seconds): a hang or spin fails the case instead of wedging the machine. Every bug gets a
 minimized test; known failures are quarantined by name, never silently skipped.
 
 ## Non-negotiable constraints

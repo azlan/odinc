@@ -3,6 +3,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ODIN_BIN="$ROOT/bin/odinc"
+# Every compiler invocation and every produced binary is time-bounded: a
+# compiler bug must fail one case, never hang the suite (or spin a core)
+# forever. Override with E2E_CMD_TIMEOUT / E2E_RUN_TIMEOUT.
+E2E_CMD_TIMEOUT="${E2E_CMD_TIMEOUT:-300}"
+E2E_RUN_TIMEOUT="${E2E_RUN_TIMEOUT:-60}"
+odinc_bin() { timeout --kill-after=5 "$E2E_CMD_TIMEOUT" "$ODIN_BIN" "$@"; }
+run_bin() { timeout --kill-after=5 "$E2E_RUN_TIMEOUT" "$@"; }
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 # Regular e2e cases do not need persistent cache; incremental tests below
@@ -65,14 +72,14 @@ flush_e2e_jobs() {
 _e2e_build_and_run() {
 	local name="$1" want="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
-	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	local got
-	if "$TMP/$name"; then got=0; else got=$?; fi
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne "$want" ]]; then
 		echo "FAIL $name: expected exit $want, got $got" >&2
 		fail=$((fail + 1))
@@ -85,7 +92,7 @@ _e2e_build_and_run() {
 _e2e_expect_reject() {
 	local name="$1" needle="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
-	if "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" >"$TMP/$name.out" 2>"$TMP/$name.err"; then
+	if odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" >"$TMP/$name.out" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: expected compile failure" >&2
 		fail=$((fail + 1))
 		return
@@ -103,7 +110,7 @@ _e2e_expect_reject() {
 _e2e_build_and_run_output() {
 	local name="$1" want_status="$2" want_out="$3" text="$4"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
-	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
@@ -133,7 +140,7 @@ _e2e_build_and_run_output() {
 _e2e_build_and_run_with_binary_needle() {
 	local name="$1" want_status="$2" want_out="$3" needle="$4" text="$5"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
-	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
@@ -169,7 +176,7 @@ _e2e_build_and_run_with_binary_needle() {
 _e2e_expect_dynamic_load_failure() {
 	local name="$1" needle="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
-	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: expected build to succeed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
@@ -199,7 +206,7 @@ _e2e_expect_dynamic_load_failure() {
 _e2e_expect_runtime_failure() {
 	local name="$1" needle="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
-	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: expected build to succeed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
@@ -231,7 +238,7 @@ _e2e_expect_trap() {
 	local name="$1" want="$2" text="$3"
 	printf '%s
 ' "$text" > "$TMP/$name.odin"
-	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: expected build to succeed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
@@ -261,14 +268,14 @@ main :: proc() -> int {
 	return p.x + p.y
 }' > "$TMP/$name.odin"
 	# The built-in static path must not spawn ld/clang or any PATH tool.
-	if ! env PATH=/nonexistent "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! timeout "$E2E_CMD_TIMEOUT" env PATH=/nonexistent "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: compile failed without PATH tools" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	local got
-	if "$TMP/$name"; then got=0; else got=$?; fi
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 42 ]]; then
 		echo "FAIL $name: expected exit 42, got $got" >&2
 		fail=$((fail + 1))
@@ -285,7 +292,7 @@ dynamic_build_without_tools() {
 foreign import libc "system:c"
 foreign libc { puts :: proc(s: cstring) -> i32 --- }
 main :: proc() { puts("dyn-no-tools") }' > "$TMP/$name.odin"
-	if ! env PATH=/nonexistent "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! timeout "$E2E_CMD_TIMEOUT" env PATH=/nonexistent "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: build failed without PATH tools" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
@@ -357,14 +364,14 @@ main :: proc() {
 	}
 }
 ODIN_EOF
-	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	local got
-	if "$TMP/$name"; then got=0; else got=$?; fi
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
 		echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
@@ -427,14 +434,14 @@ main :: proc() {
 	}
 }
 ODIN_EOF
-	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	local got
-	if "$TMP/$name"; then got=0; else got=$?; fi
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
 		echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
@@ -553,14 +560,14 @@ main :: proc() -> int {
 	return 0
 }
 ODIN_EOF
-	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	local got
-	if "$TMP/$name"; then got=0; else got=$?; fi
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
 		echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
@@ -568,13 +575,13 @@ ODIN_EOF
 	fi
 	# The SSA backend falls back to the direct emitter for foreign calls; the
 	# result must still be identical.
-	if ! "$ODIN_BIN" build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
+	if ! odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
 		echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/$name-ssa.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
-	if "$TMP/$name-ssa"; then got=0; else got=$?; fi
+	if run_bin "$TMP/$name-ssa"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
 		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
 		fail=$((fail + 1))
@@ -651,14 +658,14 @@ main :: proc() -> int {
 	return 0
 }
 ODIN_EOF
-	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	local got
-	if "$TMP/$name"; then got=0; else got=$?; fi
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
 		echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
@@ -728,14 +735,14 @@ main :: proc() -> int {
 	return 0
 }
 ODIN_EOF
-	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	local got
-	if "$TMP/$name"; then got=0; else got=$?; fi
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
 		echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
@@ -812,14 +819,14 @@ main :: proc() -> int {
 	return 0
 }
 ODIN_EOF
-	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	local got
-	if "$TMP/$name"; then got=0; else got=$?; fi
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
 		echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
@@ -899,14 +906,14 @@ main :: proc() -> int {
 	return 0
 }
 ODIN_EOF
-	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	local got
-	if "$TMP/$name"; then got=0; else got=$?; fi
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
 		echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
@@ -928,14 +935,14 @@ _e2e_llvm_and_run() {
 		return
 	fi
 	printf '%s\n' "$text" > "$TMP/$name.odin"
-	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" -backend:llvm 2>"$TMP/$name.err"; then
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" -backend:llvm 2>"$TMP/$name.err"; then
 		echo "FAIL $name: llvm compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	local got
-	if "$TMP/$name"; then got=0; else got=$?; fi
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne "$want" ]]; then
 		echo "FAIL $name: expected exit $want, got $got" >&2
 		fail=$((fail + 1))
@@ -3279,7 +3286,7 @@ main :: proc() { puts("unreachable") }'
 
 run_package_program() {
 	local name="$1" dir="$2" want_status="$3" want_out="$4"
-	if ! "$ODIN_BIN" build "$dir/main.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	if ! odinc_bin build "$dir/main.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
 		echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
@@ -3310,7 +3317,7 @@ run_package_program() {
 expect_package_reject() {
 	local name="$1" dir="$2" needle="$3"
 	pkg_err="$TMP/$name.err"
-	if "$ODIN_BIN" build "$dir/main.odin" -o "$TMP/$name" >"$TMP/$name.out" 2>"$pkg_err"; then
+	if odinc_bin build "$dir/main.odin" -o "$TMP/$name" >"$TMP/$name.out" 2>"$pkg_err"; then
 		echo "FAIL $name: expected package compile failure" >&2
 		fail=$((fail + 1))
 		return
@@ -4228,7 +4235,7 @@ main :: proc() -> int {
 CHECK_OK="$TMP/check_ok.odin"
 printf '%s\n' 'package main
 main :: proc() -> int { return 42 }' > "$CHECK_OK"
-if "$ODIN_BIN" check "$CHECK_OK" >"$TMP/check_ok.out" 2>"$TMP/check_ok.err"; then
+if odinc_bin check "$CHECK_OK" >"$TMP/check_ok.out" 2>"$TMP/check_ok.err"; then
 	echo "ok   check_command_ok"
 	pass=$((pass + 1))
 else
@@ -4240,7 +4247,7 @@ fi
 CHECK_BAD="$TMP/check_bad.odin"
 printf '%s\n' 'package main
 main :: proc() -> int { return missing }' > "$CHECK_BAD"
-if "$ODIN_BIN" check "$CHECK_BAD" >"$TMP/check_bad.out" 2>"$TMP/check_bad.err"; then
+if odinc_bin check "$CHECK_BAD" >"$TMP/check_bad.out" 2>"$TMP/check_bad.err"; then
 	echo "FAIL check_command_reject: expected failure" >&2
 	fail=$((fail + 1))
 elif ! grep -q "undeclared identifier" "$TMP/check_bad.err"; then
@@ -4267,7 +4274,7 @@ cat > "$CHECK_LOCAL_DIR/dep/dep.odin" <<'EOF'
 package dep
 broken :: proc() -> int { return missing_identifier }
 EOF
-if env ODINC_NO_CACHE=1 "$ODIN_BIN" check "$CHECK_LOCAL_DIR/main.odin" >"$TMP/check_local_bad.out" 2>"$TMP/check_local_bad.err"; then
+if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 "$ODIN_BIN" check "$CHECK_LOCAL_DIR/main.odin" >"$TMP/check_local_bad.out" 2>"$TMP/check_local_bad.err"; then
 	echo "FAIL check_local_import_body_rejects: expected failure" >&2
 	fail=$((fail + 1))
 elif ! grep -q "missing_identifier" "$TMP/check_local_bad.err"; then
@@ -4282,11 +4289,11 @@ cat > "$CHECK_LOCAL_DIR/dep/dep.odin" <<'EOF'
 package dep
 broken :: proc() -> int { return 7 }
 EOF
-if env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_LOCAL_CACHE" "$ODIN_BIN" check "$CHECK_LOCAL_DIR/main.odin" >"$TMP/check_local_ok.out" 2>"$TMP/check_local_ok.err" &&
-   env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_LOCAL_CACHE" "$ODIN_BIN" check "$CHECK_LOCAL_DIR/main.odin" >"$TMP/check_local_ok2.out" 2>"$TMP/check_local_ok2.err" &&
+if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_LOCAL_CACHE" "$ODIN_BIN" check "$CHECK_LOCAL_DIR/main.odin" >"$TMP/check_local_ok.out" 2>"$TMP/check_local_ok.err" &&
+   timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_LOCAL_CACHE" "$ODIN_BIN" check "$CHECK_LOCAL_DIR/main.odin" >"$TMP/check_local_ok2.out" 2>"$TMP/check_local_ok2.err" &&
    find "$CHECK_LOCAL_CACHE" -name '*.val' | grep -q .; then
 	sed -i 's/return 7/return missing_identifier_again/' "$CHECK_LOCAL_DIR/dep/dep.odin"
-	if env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_LOCAL_CACHE" "$ODIN_BIN" check "$CHECK_LOCAL_DIR/main.odin" >"$TMP/check_local_inv.out" 2>"$TMP/check_local_inv.err"; then
+	if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_LOCAL_CACHE" "$ODIN_BIN" check "$CHECK_LOCAL_DIR/main.odin" >"$TMP/check_local_inv.out" 2>"$TMP/check_local_inv.err"; then
 		echo "FAIL check_cache_invalidates_local_dependency: expected failure" >&2
 		fail=$((fail + 1))
 	elif ! grep -q "missing_identifier_again" "$TMP/check_local_inv.err"; then
@@ -4306,9 +4313,9 @@ fi
 
 # Full cached check validates reachable stdlib bodies once and stores a stamp.
 CHECK_STDLIB_CACHE="$TMP/check_stdlib_cache"
-if env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_STDLIB_CACHE" "$ODIN_BIN" check "$ROOT/tests/src/bst.odin" >"$TMP/check_stdlib_first.out" 2>"$TMP/check_stdlib_first.err" &&
+if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_STDLIB_CACHE" "$ODIN_BIN" check "$ROOT/tests/src/bst.odin" >"$TMP/check_stdlib_first.out" 2>"$TMP/check_stdlib_first.err" &&
    find "$CHECK_STDLIB_CACHE" -name '*.val' | grep -q . &&
-   env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_STDLIB_CACHE" "$ODIN_BIN" check "$ROOT/tests/src/bst.odin" >"$TMP/check_stdlib_second.out" 2>"$TMP/check_stdlib_second.err"; then
+   timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_STDLIB_CACHE" "$ODIN_BIN" check "$ROOT/tests/src/bst.odin" >"$TMP/check_stdlib_second.out" 2>"$TMP/check_stdlib_second.err"; then
 	echo "ok   check_stdlib_validation_cache"
 	pass=$((pass + 1))
 else
@@ -5865,7 +5872,7 @@ main :: proc() -> int {
 	return 42
 }
 EOF
-	if "$ODIN_BIN" build "$SIMD_FOREIGN_DIR/main.odin" -o "$SIMD_FOREIGN_DIR/prog" 2>"$SIMD_FOREIGN_DIR/build.err"; then
+	if odinc_bin build "$SIMD_FOREIGN_DIR/main.odin" -o "$SIMD_FOREIGN_DIR/prog" 2>"$SIMD_FOREIGN_DIR/build.err"; then
 		if LD_LIBRARY_PATH="$SIMD_FOREIGN_DIR" "$SIMD_FOREIGN_DIR/prog"; then got=0; else got=$?; fi
 		if [[ "$got" -ne 42 ]]; then
 			echo "FAIL simd_foreign_abi: expected exit 42, got $got" >&2
@@ -5906,7 +5913,7 @@ main :: proc() -> int {
 	return int(tiny_add(1, 2)) + int(tiny_global)
 }
 EOF
-	if "$ODIN_BIN" build "$ARCHIVE_DIR/main.odin" -o "$ARCHIVE_DIR/prog" 2>"$ARCHIVE_DIR/build.err"; then
+	if odinc_bin build "$ARCHIVE_DIR/main.odin" -o "$ARCHIVE_DIR/prog" 2>"$ARCHIVE_DIR/build.err"; then
 		if "$ARCHIVE_DIR/prog"; then got=0; else got=$?; fi
 		if [[ "$got" -ne 27 ]]; then
 			echo "FAIL archive_foreign: expected exit 27, got $got" >&2
@@ -5934,7 +5941,7 @@ foreign import bad "libbad.a"
 foreign bad { archive_bad :: proc() -> i32 --- }
 main :: proc() -> int { return int(archive_bad()) }
 EOF
-	if "$ODIN_BIN" build "$ARCHIVE_DIR/bad.odin" -o "$ARCHIVE_DIR/badprog" >"$ARCHIVE_DIR/bad.out" 2>"$ARCHIVE_DIR/bad.err"; then
+	if odinc_bin build "$ARCHIVE_DIR/bad.odin" -o "$ARCHIVE_DIR/badprog" >"$ARCHIVE_DIR/bad.out" 2>"$ARCHIVE_DIR/bad.err"; then
 		echo "FAIL archive_unresolved: expected link failure" >&2
 		fail=$((fail + 1))
 	elif ! grep -q "undefined reference to 'archive_nowhere'" "$ARCHIVE_DIR/bad.err"; then
@@ -5967,7 +5974,7 @@ foreign dup {
 }
 main :: proc() -> int { return int(archive_one() + archive_two()) }
 EOF
-	if "$ODIN_BIN" build "$ARCHIVE_DIR/dup.odin" -o "$ARCHIVE_DIR/dupprog" >"$ARCHIVE_DIR/dup.out" 2>"$ARCHIVE_DIR/dup.err"; then
+	if odinc_bin build "$ARCHIVE_DIR/dup.odin" -o "$ARCHIVE_DIR/dupprog" >"$ARCHIVE_DIR/dup.out" 2>"$ARCHIVE_DIR/dup.err"; then
 		echo "FAIL archive_duplicate: expected link failure" >&2
 		fail=$((fail + 1))
 	elif ! grep -q "duplicate symbol 'archive_dup'" "$ARCHIVE_DIR/dup.err"; then
@@ -6024,7 +6031,7 @@ test_with_testing_t :: proc(t: ^testing.T) {
 	testing.expect(t, 1 + 1 == 2)
 }
 EOF
-if "$ODIN_BIN" test "$TEST_MODE_DIR/tests.odin" -o "$TEST_MODE_DIR/bin" >/dev/null 2>&1; then
+if odinc_bin test "$TEST_MODE_DIR/tests.odin" -o "$TEST_MODE_DIR/bin" >/dev/null 2>&1; then
 	echo "ok   odinc_test_mode (exit 0)"
 	pass=$((pass + 1))
 else
@@ -6036,7 +6043,7 @@ package main
 @(test)
 test_fail :: proc() { panic("boom") }
 EOF
-if "$ODIN_BIN" test "$TEST_MODE_DIR/failing.odin" -o "$TEST_MODE_DIR/bin2" >/dev/null 2>&1; then
+if odinc_bin test "$TEST_MODE_DIR/failing.odin" -o "$TEST_MODE_DIR/bin2" >/dev/null 2>&1; then
 	echo "FAIL odinc_test_mode_failures: expected nonzero exit" >&2
 	fail=$((fail + 1))
 else
@@ -6049,7 +6056,7 @@ import "core:testing"
 @(test)
 test_fail_t :: proc(t: ^testing.T) { testing.expect(t, false) }
 EOF
-if "$ODIN_BIN" test "$TEST_MODE_DIR/failing_t.odin" -o "$TEST_MODE_DIR/bin3" >/dev/null 2>&1; then
+if odinc_bin test "$TEST_MODE_DIR/failing_t.odin" -o "$TEST_MODE_DIR/bin3" >/dev/null 2>&1; then
 	echo "FAIL odinc_test_mode_runner_failures: expected nonzero exit" >&2
 	fail=$((fail + 1))
 else
@@ -6081,7 +6088,7 @@ main :: proc() {
 	}
 }
 EOF
-if "$ODIN_BIN" build "$TEST_MODE_DIR/splice_named.odin" -o "$TEST_MODE_DIR/splice_named_bin" >/dev/null 2>&1 \
+if odinc_bin build "$TEST_MODE_DIR/splice_named.odin" -o "$TEST_MODE_DIR/splice_named_bin" >/dev/null 2>&1 \
 	&& timeout 10 "$TEST_MODE_DIR/splice_named_bin" >/dev/null 2>&1; then
 	echo "ok   odinc_splice_named_result_zero_init"
 	pass=$((pass + 1))
@@ -6114,7 +6121,7 @@ t7 :: proc(t: ^testing.T) { _ = t }
 @(test)
 t8 :: proc(t: ^testing.T) { _ = t }
 EOF
-if timeout 30 "$ODIN_BIN" test "$TEST_MODE_DIR/threaded.odin" -o "$TEST_MODE_DIR/bin_threaded" >/dev/null 2>&1; then
+if timeout 30 odinc_bin test "$TEST_MODE_DIR/threaded.odin" -o "$TEST_MODE_DIR/bin_threaded" >/dev/null 2>&1; then
 	threaded_ok=1
 	for _ in 1 2 3 4 5 6 7 8 9 10; do
 		if ! timeout 5 "$TEST_MODE_DIR/bin_threaded" >/dev/null 2>&1; then
@@ -6135,7 +6142,7 @@ else
 fi
 # A bare relative -o name must still be launched: `sh -c "name"` would search
 # PATH and fail with 127 instead of running the freshly built binary.
-if ( cd "$TEST_MODE_DIR" && timeout 30 "$ODIN_BIN" test tests.odin -o rel_test_bin >/dev/null 2>&1 ); then
+if ( cd "$TEST_MODE_DIR" && timeout 30 odinc_bin test tests.odin -o rel_test_bin >/dev/null 2>&1 ); then
 	echo "ok   odinc_test_mode_relative_output"
 	pass=$((pass + 1))
 else
@@ -6179,7 +6186,7 @@ for when_decl_case in "gvar|_ = dep.gvar" "gproc|dep.gproc()" "GStruct|s: dep.GS
 	kind="${when_decl_case%%|*}"
 	ref="${when_decl_case#*|}"
 	printf 'package main\nimport "dep"\nmain :: proc() {\n\t%s\n}\n' "$ref" > "$WHEN_DECL_DIR/main.odin"
-	if "$ODIN_BIN" build "$WHEN_DECL_DIR/main.odin" -o "$WHEN_DECL_DIR/bin" >"$WHEN_DECL_DIR/out" 2>"$WHEN_DECL_DIR/err"; then
+	if odinc_bin build "$WHEN_DECL_DIR/main.odin" -o "$WHEN_DECL_DIR/bin" >"$WHEN_DECL_DIR/out" 2>"$WHEN_DECL_DIR/err"; then
 		echo "FAIL when_decl_excluded_$kind: expected compile failure" >&2
 		when_decl_ok=0
 	elif ! grep -q "has no member '$kind'" "$WHEN_DECL_DIR/err"; then
@@ -6220,7 +6227,7 @@ package main
 import "dep"
 main :: proc() { _ = dep.gvar }
 EOF
-if "$ODIN_BIN" build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
+if odinc_bin build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
 	echo "FAIL when_imported_const_excluded: expected compile failure" >&2
 	fail=$((fail + 1))
 elif ! grep -q "gvar" "$WHEN_FLAG_DIR/err"; then
@@ -6237,7 +6244,7 @@ package main
 import "dep"
 main :: proc() { _ = dep.K }
 EOF
-if "$ODIN_BIN" build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
+if odinc_bin build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
 	echo "FAIL when_imported_const_const_excluded: expected compile failure" >&2
 	fail=$((fail + 1))
 else
@@ -6257,7 +6264,7 @@ main :: proc() {
 }
 EOF
 got=0
-if "$ODIN_BIN" build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
+if odinc_bin build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
 	"$WHEN_FLAG_DIR/bin" || got=$?
 	if [[ "$got" -eq 42 ]]; then
 		echo "ok   when_imported_const_else_value (exit 42)"
@@ -6276,7 +6283,7 @@ cat > "$WHEN_FLAG_DIR/main.odin" <<'EOF'
 package main
 main :: proc() {}
 EOF
-if "$ODIN_BIN" build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
+if odinc_bin build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
 	echo "ok   when_imported_const_no_diag (inactive branch not checked)"
 	pass=$((pass + 1))
 else
@@ -6290,7 +6297,7 @@ package main
 import "dep"
 main :: proc() { _ = dep.nested }
 EOF
-if "$ODIN_BIN" build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
+if odinc_bin build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
 	echo "FAIL when_imported_const_nested: expected compile failure" >&2
 	fail=$((fail + 1))
 else
@@ -6316,7 +6323,7 @@ main :: proc() -> int {
 	return dep.gvar + dep.nested
 }
 EOF
-if "$ODIN_BIN" build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
+if odinc_bin build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
 	got=0
 	"$WHEN_FLAG_DIR/bin" || got=$?
 	if [[ "$got" -eq 42 ]]; then
@@ -6337,7 +6344,7 @@ package main
 import "dep"
 main :: proc() { _ = dep.fallback }
 EOF
-if "$ODIN_BIN" build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
+if odinc_bin build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
 	echo "FAIL when_imported_const_else_excluded: expected compile failure" >&2
 	fail=$((fail + 1))
 else
@@ -6379,7 +6386,7 @@ main :: proc() -> int {
 	return 42
 }
 EOF
-if ODIN_ROOT="$ROOT_TEST_DIR/root" "$ODIN_BIN" build "$ROOT_TEST_DIR/main.odin" -o "$ROOT_TEST_DIR/prog" 2>"$ROOT_TEST_DIR/build.err"; then
+if ODIN_ROOT="$ROOT_TEST_DIR/root" odinc_bin build "$ROOT_TEST_DIR/main.odin" -o "$ROOT_TEST_DIR/prog" 2>"$ROOT_TEST_DIR/build.err"; then
 	if "$ROOT_TEST_DIR/prog"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 42 ]]; then
 		echo "FAIL collection_root_import: expected exit 42, got $got" >&2
@@ -11692,7 +11699,7 @@ INC_CACHE="$TMP/inc_cache"
 mkdir -p "$INC_DIR/dep" "$INC_DIR/trans/mid/leaf"
 
 inc_build() {
-	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" "$@"
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" "$@"
 }
 
 inc_run_exit() {
@@ -11933,7 +11940,7 @@ if inc_build build "$INC_DIR/replay.odin" -o "$INC_DIR/replay_prog" >"$TMP/inc10
 	if inc_build build -show-timings "$INC_DIR/replay.odin" -o "$INC_DIR/replay_prog" >"$TMP/inc10c3.out" 2>"$TMP/inc10c3.err" &&
 	   grep -q "replayed" "$TMP/inc10c3.err" &&
 	   grep -q "timings: incremental" "$TMP/inc10c3.err"; then
-		env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/replay.odin" -o "$INC_DIR/replay_full" >/dev/null 2>&1
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/replay.odin" -o "$INC_DIR/replay_full" >/dev/null 2>&1
 		if cmp -s "$INC_DIR/replay_prog" "$INC_DIR/replay_full"; then
 			echo "ok   incremental_emit_replay_matches_full_build"
 			pass=$((pass + 1))
@@ -11971,7 +11978,7 @@ if inc_build build "$INC_DIR/const_edit.odin" -o "$INC_DIR/const_edit_prog" >"$T
 	   inc_run_exit "$INC_DIR/const_edit_prog" 82 &&
 	   grep -q "timings:   incremental" "$TMP/inc10d2.err" &&
 	   ! grep -q "timings: sema" "$TMP/inc10d2.err"; then
-		env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/const_edit.odin" -o "$INC_DIR/const_edit_full" >/dev/null 2>&1
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/const_edit.odin" -o "$INC_DIR/const_edit_full" >/dev/null 2>&1
 		if cmp -s "$INC_DIR/const_edit_prog" "$INC_DIR/const_edit_full"; then
 			echo "ok   incremental_const_edit_matches_full_build"
 			pass=$((pass + 1))
@@ -12012,7 +12019,7 @@ if inc_build build "$INC_DIR/const_when.odin" -o "$INC_DIR/const_when_prog" >"$T
 	if inc_build build -show-timings "$INC_DIR/const_when.odin" -o "$INC_DIR/const_when_prog" >"$TMP/inc10e2.out" 2>"$TMP/inc10e2.err" &&
 	   inc_run_exit "$INC_DIR/const_when_prog" 2 &&
 	   ! grep -q "timings:   incremental" "$TMP/inc10e2.err"; then
-		env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/const_when.odin" -o "$INC_DIR/const_when_full" >/dev/null 2>&1
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/const_when.odin" -o "$INC_DIR/const_when_full" >/dev/null 2>&1
 		if cmp -s "$INC_DIR/const_when_prog" "$INC_DIR/const_when_full"; then
 			echo "ok   incremental_const_when_falls_back_and_matches"
 			pass=$((pass + 1))
@@ -12049,7 +12056,7 @@ if inc_build build "$INC_DIR/const_array.odin" -o "$INC_DIR/const_array_prog" >"
 	if inc_build build -show-timings "$INC_DIR/const_array.odin" -o "$INC_DIR/const_array_prog" >"$TMP/inc10f2.out" 2>"$TMP/inc10f2.err" &&
 	   inc_run_exit "$INC_DIR/const_array_prog" 4 &&
 	   ! grep -q "timings:   incremental" "$TMP/inc10f2.err"; then
-		env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/const_array.odin" -o "$INC_DIR/const_array_full" >/dev/null 2>&1
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/const_array.odin" -o "$INC_DIR/const_array_full" >/dev/null 2>&1
 		if cmp -s "$INC_DIR/const_array_prog" "$INC_DIR/const_array_full"; then
 			echo "ok   incremental_const_array_len_falls_back_and_matches"
 			pass=$((pass + 1))
@@ -12069,7 +12076,7 @@ else
 fi
 
 # 10. ODINC_NO_CACHE=1 bypasses the manifest and content cache.
-if env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog_nocache" >"$TMP/inc10.out" 2>"$TMP/inc10.err" &&
+if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog_nocache" >"$TMP/inc10.out" 2>"$TMP/inc10.err" &&
    ! grep -q "timings: cache hit" "$TMP/inc10.err" &&
    grep -q "timings: sema" "$TMP/inc10.err" &&
    inc_run_exit "$INC_DIR/prog_nocache" 15; then
@@ -12090,7 +12097,7 @@ EP_CACHE="$TMP/emit_cache"
 mkdir -p "$EP_DIR/dep"
 
 ep_build() {
-	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_EMIT_REPLAY=1 "$ODIN_BIN" "$@"
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_EMIT_REPLAY=1 "$ODIN_BIN" "$@"
 }
 
 ep_run_exit() {
@@ -12133,7 +12140,7 @@ if ep_build build "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep1.out" 2>"$TMP/
 			mkdir -p "$EP_DIR/alt"
 			cp "$EP_DIR/main.odin" "$EP_DIR/alt/main.odin"
 			cp -r "$EP_DIR/dep" "$EP_DIR/alt/dep"
-			env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$EP_DIR/alt/main.odin" -o "$EP_DIR/prog_full" >/dev/null 2>&1
+			timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$EP_DIR/alt/main.odin" -o "$EP_DIR/prog_full" >/dev/null 2>&1
 			if cmp -s "$EP_DIR/prog" "$EP_DIR/prog_full"; then
 				echo "ok   emit_replay_reuses_unchanged_procs"
 				pass=$((pass + 1))
@@ -12194,7 +12201,7 @@ fi
 # 4. A daemon-served rebuild refreshes the on-disk entry, so a restarted
 # daemon resumes from the last served request and not from the last full build.
 ep_build_daemon() {
-	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_EMIT_REPLAY=1 "$ODIN_BIN" "$@"
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_EMIT_REPLAY=1 "$ODIN_BIN" "$@"
 }
 printf '\n// daemon warm\n' >> "$EP_DIR/main.odin"
 ep_build_daemon build "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep7.out" 2>"$TMP/ep7.err" || true
@@ -12266,7 +12273,7 @@ fi
 # 6. The replay is on by default: with ODINC_EMIT_REPLAY unset a body edit
 # still replays.
 sed -i 's/return x + 2/return x + 7/' "$EP_DIR/main.odin"
-if env -u ODINC_EMIT_REPLAY ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build -show-timings "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep10.out" 2>"$TMP/ep10.err" &&
+if timeout "$E2E_CMD_TIMEOUT" env -u ODINC_EMIT_REPLAY ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build -show-timings "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep10.out" 2>"$TMP/ep10.err" &&
    grep -q "timings: emit replay (" "$TMP/ep10.err"; then
 	echo "ok   emit_replay_on_by_default"
 	pass=$((pass + 1))
@@ -12289,7 +12296,7 @@ for bi_round in 1 2 3; do
 	mkdir -p "$BI_DIR/dep"
 
 	bi_build() {
-		env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$BI_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_PKG_EMIT_CACHE=1 ODINC_BUILD_IFACE=1 ODINC_PKG_EMIT_DEBUG=1 "$ODIN_BIN" "$@"
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$BI_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_PKG_EMIT_CACHE=1 ODINC_BUILD_IFACE=1 ODINC_PKG_EMIT_DEBUG=1 "$ODIN_BIN" "$@"
 	}
 
 	cat > "$BI_DIR/dep/dep.odin" <<'EOF'
@@ -13356,7 +13363,7 @@ main :: proc() -> int { return X }'
 
 # stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
 BST_SRC="$ROOT/tests/src/bst.odin"
-if "$ODIN_BIN" build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TMP/bst_build.err"; then
+if odinc_bin build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TMP/bst_build.err"; then
 	set +e
 	timeout 10 "$TMP/bst_example" >"$TMP/bst_run.out" 2>"$TMP/bst_run.err"
 	bst_rc=$?
@@ -13388,7 +13395,7 @@ best_check_ms=999999
 bst_check_ok=1
 for _ in 1 2 3; do
 	check_t0=$(date +%s%N)
-	if ! "$ODIN_BIN" check "$BST_SRC" >"$TMP/bst_check.out" 2>"$TMP/bst_check.err"; then
+	if ! odinc_bin check "$BST_SRC" >"$TMP/bst_check.out" 2>"$TMP/bst_check.err"; then
 		bst_check_ok=0
 		break
 	fi

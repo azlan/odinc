@@ -7,6 +7,13 @@ ODIN="${ODIN:-odin}"
 # itself is exercised explicitly below with a temporary cache directory.
 export ODINC_NO_CACHE=1
 
+# Bound every child: a hung compiler or test binary must fail the run, not
+# wedge the machine. The CPU-time limit also kills a spinning process; the wall
+# timeouts cover ones blocked forever on a futex.
+UNIT_TIMEOUT="${UNIT_TIMEOUT:-1800}"
+E2E_TIMEOUT="${E2E_TIMEOUT:-3600}"
+ulimit -t "${CPU_LIMIT:-3600}" 2>/dev/null || true
+
 "$ROOT/build.sh" "$@"
 
 TMP="$(mktemp -d)"
@@ -22,12 +29,12 @@ unit_logs=()
 for pkg in "${packages[@]}"; do
 	log="$TMP/logs/unit_${pkg//\//_}.log"
 	echo "-- $pkg" > "$log"
-	( ODINC_BIN="$ROOT/bin/odinc" "$ODIN" test "$ROOT/$pkg" ) >>"$log" 2>&1 &
+	( ODINC_BIN="$ROOT/bin/odinc" timeout --kill-after=10 "$UNIT_TIMEOUT" "$ODIN" test "$ROOT/$pkg" ) >>"$log" 2>&1 &
 	unit_pids+=("$!")
 	unit_logs+=("$log")
 done
 
-"$ROOT/tests/e2e.sh" >"$TMP/logs/e2e.log" 2>&1 &
+timeout --kill-after=10 "$E2E_TIMEOUT" "$ROOT/tests/e2e.sh" >"$TMP/logs/e2e.log" 2>&1 &
 e2e_pid=$!
 
 (
