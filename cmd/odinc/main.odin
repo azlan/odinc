@@ -346,7 +346,15 @@ main :: proc() {
 			os.exit(1)
 		}
 		{
-			cmd_text := fmt.aprintf("\"%s\"", out_path)
+			// A bare relative output name has no slash, so `sh -c "name"` would
+			// search PATH instead of the current directory (exit 127). Anchor it
+			// with "./" so the freshly built binary is actually launched.
+			cmd_text: string
+			if strings.contains_rune(out_path, '/') {
+				cmd_text = fmt.aprintf("\"%s\"", out_path)
+			} else {
+				cmd_text = fmt.aprintf("\"./%s\"", out_path)
+			}
 			defer delete(cmd_text)
 			c_cmd := strings.clone_to_cstring(cmd_text)
 			status := system(c_cmd)
