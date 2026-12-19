@@ -7225,6 +7225,17 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run poly_enumerated_array_arg 42 'package main
+DIR :: enum { N, E, S, W }
+first :: proc(a: [$N]$T) -> T { for v in a { return v }; z: T; return z }
+main :: proc() -> int {
+	ea: [DIR]int
+	ea[.N] = 7
+	if first(ea) != 7 { return 1 }
+	if first([3]int{1, 2, 3}) != 1 { return 2 }
+	return 42
+}'
+
 build_and_run fixed_cap_dynamic_of_union 42 'package main
 A0 :: [dynamic; 8]int
 A1 :: union { A0 }

@@ -16985,6 +16985,21 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			return true
 		}
 	}
+	{
+		// An enumerated array and a plain array with the same element type and
+		// length are layout-identical: accept one where the other is expected
+		// (poly-instantiated parameters: pp(a: [$N]$T) with a: [Enum]int).
+		wk_a := strip_distinct_id(&c.program.types, want)
+		ak_a := strip_distinct_id(&c.program.types, expr.type)
+		if types.kind_of(&c.program.types, wk_a) == .Array && types.kind_of(&c.program.types, ak_a) == .Array {
+			wi_a := types.info_of(&c.program.types, wk_a)
+			ai_a := types.info_of(&c.program.types, ak_a)
+			if wi_a.array_len == ai_a.array_len && types.elem_of(&c.program.types, wk_a) == types.elem_of(&c.program.types, ak_a) && (wi_a.key_elem == types.INVALID) != (ai_a.key_elem == types.INVALID) {
+				expr.type = want
+				return true
+			}
+		}
+	}
 	if want == types.CONTEXT && expr.type != types.CONTEXT && types.find_runtime_context(&c.program.types) == expr.type {
 		expr.type = want
 		return true
