@@ -83,11 +83,63 @@ M_Loc :: struct {
 	slot: i32,
 }
 
+// Ra_Def_Prov is one definition site of a vreg, recorded by a plain
+// per-instruction scan that does not share the rewrite's unit/group logic. It
+// is the independent oracle for "every spilled value's definition got its
+// slot store": a rewrite that misses a definition (the 2nd member of a
+// parallel-move group) cannot hide it by walking the same units.
+Ra_Def_Prov :: struct {
+	vreg: int,
+	inst: int, // original MIR instruction index (-1: ABI prologue)
+	pos:  int, // doubled definition position
+}
+
+// Ra_Store_Prov is one spill-slot word store emitted by the rewrite. It links
+// the emitted store back to the value it claims to save, so the post-rewrite
+// verifier can check provenance (which value went into the slot, from where,
+// in which block) instead of only definite assignment, which counts any store
+// as a definition - including one that saved a stale register.
+Ra_Store_Prov :: struct {
+	inst:     int, // rewritten MIR index of the store move
+	vreg:     int,
+	seg:      int,   // segment whose slot word is written
+	word:     int,   // which machine word of the value
+	from:     M_Loc, // register location the store reads
+	to:       M_Loc, // slot location of the word
+	at_def:   bool,
+	def_inst: int, // at_def: original MIR index of the definition (-1: ABI prologue)
+	at:       int, // original MIR index the store is emitted before
+	block:    int, // block the store is meant to execute in
+}
+
+// Ra_Read_Prov is one read of a spill-slot word in the rewritten MIR, with the
+// vreg/segment the reader believes it is reading.
+Ra_Read_Prov :: struct {
+	inst: int, // rewritten MIR index of the reading instruction
+	vreg: int,
+	seg:  int,
+	word: int,
+	slot: i32, // frame distance of the word read
+}
+
+// Ra_Prov is the rewrite's provenance trace for the post-rewrite verifier.
+// Debug only: ra_rewrite fills it when ODINC_SSA_VERIFY asks for it, and it is
+// empty otherwise.
+Ra_Prov :: struct {
+	recorded: bool,
+	defs:     []Ra_Def_Prov,
+	stores:   []Ra_Store_Prov,
+	reads:    []Ra_Read_Prov,
+}
+
 M_Alloc :: struct {
 	mode:       Regalloc_Mode,
 	slots:      []i32,   // .Spill: per vreg positive distance below rbp
 	locs:       []M_Loc, // per vreg: the location of its first segment
 	frame_size: int,
+	// Debug only: spill-store provenance recorded by ra_rewrite for the
+	// post-rewrite verifier (ODINC_SSA_VERIFY).
+	prov:       Ra_Prov,
 	// .Linear: the segment chain of every vreg after splitting (the machine
 	// verifier and the rewrite consume it). segs is ordered by creation;
 	// seg_head[v] is the first segment of vreg v, linked through Ra_Seg.next.
@@ -125,6 +177,9 @@ m_alloc_destroy :: proc(alloc: ^M_Alloc) {
 	delete(alloc.segs)
 	delete(alloc.seg_head)
 	delete(alloc.alloca_off)
+	delete(alloc.prov.defs)
+	delete(alloc.prov.stores)
+	delete(alloc.prov.reads)
 	alloc^ = M_Alloc{}
 }
 
@@ -1650,18 +1705,28 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 			}
 		}
 	}
-	ra_rewrite(fn, &alloc)
-	ra_peepholes(fn, &alloc, fn.tt)
+	ra_rewrite(fn, &alloc, verify)
 	if verify {
+		// Verify the rewrite before the peepholes: the provenance records
+		// carry rewritten-MIR indices, and the peepholes (which only remove
+		// redundant instructions, never labels or slot stores) would shift
+		// them.
 		errs := verify_rewritten(fn, &alloc)
 		defer verify_errors_destroy(&errs)
 		if len(errs) > 0 {
 			for e in errs {
 				fmt.eprintfln("ssa verifier: %s", e)
 			}
+			if name != "" {
+				m_function_dump(fn, fmt.aprintf("verifier failure after rewrite: %s", name, allocator = context.temp_allocator))
+			}
+			for s, si in alloc.segs {
+				fmt.eprintf("seg %d v%d [%d,%d) state=%v reg=%d reg2=%d slot=%d\n", si, s.vreg, s.start, s.end, s.state, s.loc.reg, s.loc.reg2, s.loc.slot)
+			}
 			panic("SSA machine verification failed after rewrite")
 		}
 	}
+	ra_peepholes(fn, &alloc, fn.tt)
 	return alloc
 }
 
@@ -2034,6 +2099,12 @@ Ra_Boundary :: struct {
 	// is a label they are emitted BEFORE it (still in the defining block),
 	// while segment-change boundaries at a label are emitted after it.
 	at_def:     bool,
+	// Provenance (only filled when the rewrite records it for the verifier):
+	// the spilled segment the store fills, the definition it follows, and the
+	// block it is meant to execute in.
+	seg:        int,
+	def_inst:   int,
+	block:      int,
 }
 
 @(private)
@@ -2077,30 +2148,36 @@ ra_map_operand :: proc(alloc: ^M_Alloc, op: M_Operand, pos: int, is_def := false
 	return op
 }
 
+// ra_boundary_word returns the word-`w` locations of one boundary's move.
+@(private)
+ra_boundary_word :: proc(b: Ra_Boundary, w: int) -> (fw, tw: M_Loc) {
+	fw = b.from
+	tw = b.to
+	if b.words <= 1 {
+		return
+	}
+	#partial switch b.from.kind {
+	case .GP: fw = M_Loc{kind = .GP, reg = w == 0 ? b.from.reg : b.from.reg2}
+	case .XMM: fw = M_Loc{kind = .XMM, reg = w == 0 ? b.from.reg : b.from.reg2}
+	case .Slot: fw = M_Loc{kind = .Slot, slot = b.from.slot - i32(8 * w)}
+	case .None:
+	}
+	#partial switch b.to.kind {
+	case .GP: tw = M_Loc{kind = .GP, reg = w == 0 ? b.to.reg : b.to.reg2}
+	case .XMM: tw = M_Loc{kind = .XMM, reg = w == 0 ? b.to.reg : b.to.reg2}
+	case .Slot: tw = M_Loc{kind = .Slot, slot = b.to.slot - i32(8 * w)}
+	case .None:
+	}
+	return
+}
+
 // ra_boundary_moves appends the moves of one boundary to `moves`. A
 // rematerialization has no source operand (src.kind == .None): after the
 // parallel resolution it is emitted as the definition itself.
 @(private)
 ra_boundary_moves :: proc(fn: ^M_Function, moves: ^[dynamic]M_Move, b: Ra_Boundary) {
-	from := b.from
-	to := b.to
 	for w in 0 ..< int(b.words) {
-		fw := from
-		tw := to
-		if b.words > 1 {
-			#partial switch from.kind {
-			case .GP: fw = M_Loc{kind = .GP, reg = w == 0 ? from.reg : from.reg2}
-			case .XMM: fw = M_Loc{kind = .XMM, reg = w == 0 ? from.reg : from.reg2}
-			case .Slot: fw = M_Loc{kind = .Slot, slot = from.slot - i32(8 * w)}
-			case .None:
-			}
-			#partial switch to.kind {
-			case .GP: tw = M_Loc{kind = .GP, reg = w == 0 ? to.reg : to.reg2}
-			case .XMM: tw = M_Loc{kind = .XMM, reg = w == 0 ? to.reg : to.reg2}
-			case .Slot: tw = M_Loc{kind = .Slot, slot = to.slot - i32(8 * w)}
-			case .None:
-			}
-		}
+		fw, tw := ra_boundary_word(b, w)
 		dst := loc_operand(tw)
 		src := loc_operand(fw)
 		remat := b.remat_inst >= 0 && w == 0
@@ -2113,12 +2190,31 @@ ra_boundary_moves :: proc(fn: ^M_Function, moves: ^[dynamic]M_Move, b: Ra_Bounda
 	}
 }
 
+// ra_find_move finds the resolved move with the given dst (or src) operand.
+@(private)
+ra_find_move :: proc(resolved: []M_Move, op: M_Operand, by_dst: bool) -> int {
+	for mv, i in resolved {
+		if by_dst {
+			if ra_operand_eq(mv.dst, op) {
+				return i
+			}
+		} else if ra_operand_eq(mv.src, op) {
+			return i
+		}
+	}
+	return -1
+}
+
 // ra_emit_boundaries emits every boundary that starts at instruction `i` as
 // one parallel copy: a tail's reload must not clobber a register another tail
 // still has to read. Rematerializations run after the moves that read their
 // destination.
+//
+// When prov is non-nil (debug builds with ODINC_SSA_VERIFY) it also records
+// the provenance of every slot store and slot reload it emits, so the
+// post-rewrite verifier can check which value each slot word received.
 @(private)
-ra_emit_boundaries :: proc(fn: ^M_Function, alloc: ^M_Alloc, out: ^[dynamic]M_Instr, boundaries: []Ra_Boundary, bi: ^int, i: int, before_label := false) {
+ra_emit_boundaries :: proc(fn: ^M_Function, alloc: ^M_Alloc, out: ^[dynamic]M_Instr, boundaries: []Ra_Boundary, bi: ^int, i: int, before_label := false, prov_stores: ^[dynamic]Ra_Store_Prov = nil, prov_reads: ^[dynamic]Ra_Read_Prov = nil) {
 	moves := make([dynamic]M_Move, 0, 4)
 	defer delete(moves)
 	Remat :: struct {
@@ -2127,6 +2223,7 @@ ra_emit_boundaries :: proc(fn: ^M_Function, alloc: ^M_Alloc, out: ^[dynamic]M_In
 	}
 	remats: [4]Remat
 	nremat := 0
+	first_b := bi^
 	for bi^ < len(boundaries) {
 		b := boundaries[bi^]
 		if b.inst > i {
@@ -2147,11 +2244,43 @@ ra_emit_boundaries :: proc(fn: ^M_Function, alloc: ^M_Alloc, out: ^[dynamic]M_In
 		bi^ += 1
 	}
 	resolved := resolve_moves(moves[:], m_frame(int(alloc.scratch_off)))
-	for mv in resolved {
+	batch_start := len(out^)
+	out_idx := make([]int, len(resolved), context.temp_allocator)
+	k := 0
+	for mv, ri in resolved {
 		if mv.src.kind == .None {
-			continue // rematerialization, emitted below
+			out_idx[ri] = -1
+			continue
 		}
+		out_idx[ri] = batch_start + k
+		k += 1
 		append(out, M_Instr{op = .Mov, type = mv.type_id, dst = mv.dst, a = mv.src})
+	}
+	if prov_stores != nil || prov_reads != nil {
+		for b in boundaries[first_b:bi^] {
+			for w in 0 ..< int(b.words) {
+				fw, tw := ra_boundary_word(b, w)
+				// Only moves that were really emitted are recorded: a
+				// boundary whose two locations coincide emits nothing.
+				if prov_stores != nil && tw.kind == .Slot && fw.kind != .None {
+					if ri := ra_find_move(resolved[:], loc_operand(tw), true); ri >= 0 && out_idx[ri] >= 0 {
+						append(prov_stores, Ra_Store_Prov{
+							inst = out_idx[ri], vreg = b.vreg, seg = b.seg, word = w,
+							from = fw, to = tw, at_def = b.at_def,
+							def_inst = b.def_inst, at = b.inst, block = b.block,
+						})
+					}
+				}
+				if prov_reads != nil && fw.kind == .Slot {
+					if ri := ra_find_move(resolved[:], loc_operand(fw), false); ri >= 0 && out_idx[ri] >= 0 {
+						append(prov_reads, Ra_Read_Prov{
+							inst = out_idx[ri], vreg = b.vreg, seg = ra_slot_owner_seg(alloc, b.vreg, fw.slot + i32(8 * w)),
+							word = w, slot = fw.slot,
+						})
+					}
+				}
+			}
+		}
 	}
 	delete(resolved)
 	for k in 0 ..< nremat {
@@ -2164,13 +2293,75 @@ ra_emit_boundaries :: proc(fn: ^M_Function, alloc: ^M_Alloc, out: ^[dynamic]M_In
 	}
 }
 
+// ra_region_of is the label-relative block identity of an instruction index:
+// the number of Label instructions before it. The rewrite keeps every label in
+// order, so a region computed on the original MIR and one computed on the
+// rewritten MIR name the same block even when boundary moves are inserted in
+// front of a label (which shifts the liveness block numbering).
+@(private)
+ra_region_of :: proc(insts: []M_Instr, idx: int) -> int {
+	if idx < 0 {
+		return 0
+	}
+	n := 0
+	for i in 0 ..< min(idx, len(insts)) {
+		if insts[i].op == .Label {
+			n += 1
+		}
+	}
+	return n
+}
+
+// ra_slot_owner_seg returns the segment of `v` whose word 0 slot is `slot`, or
+// -1.
+@(private)
+ra_slot_owner_seg :: proc(alloc: ^M_Alloc, v: int, slot: i32) -> int {
+	for s := alloc.seg_head[v]; s >= 0; s = alloc.segs[s].next {
+		if alloc.segs[s].loc.kind == .Slot && alloc.segs[s].loc.slot == slot {
+			return s
+		}
+	}
+	return -1
+}
+
 // ra_rewrite maps every vreg operand to the location of its segment at that
 // position, inserts the moves between segments, and expands parallel-move
 // groups into ordered sequential moves.
+//
+// With record_prov (the ODINC_SSA_VERIFY path) it also records the provenance
+// of every spill-slot store and read into alloc.prov for the post-rewrite
+// verifier: which value each slot word received, from which register, and in
+// which block the allocator meant to execute the store. Recording is
+// debug-only; the rewrite itself does the same work either way.
 @(private)
-ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
+ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 	boundaries := make([dynamic]Ra_Boundary)
 	defer delete(boundaries)
+	prov_defs := make([dynamic]Ra_Def_Prov)
+	prov_stores := make([dynamic]Ra_Store_Prov)
+	prov_reads := make([dynamic]Ra_Read_Prov)
+	if record_prov {
+		// The independent definition oracle: a plain per-instruction scan of
+		// dst operands, deliberately not the unit/group walk the store
+		// placement uses.
+		group_start := 0
+		for &pinst, pi in fn.insts {
+			if pinst.par != 0 && (pi == 0 || fn.insts[pi - 1].par != pinst.par) {
+				group_start = pi
+			}
+			if pinst.dst.kind != .VReg {
+				continue
+			}
+			pos := pinst.par != 0 ? 2 * group_start : 2 * pi + 1
+			append(&prov_defs, Ra_Def_Prov{vreg = int(pinst.dst.id), inst = pi, pos = pos})
+		}
+		for p in fn.params {
+			append(&prov_defs, Ra_Def_Prov{vreg = int(p), inst = -1, pos = 1})
+		}
+		if fn.hidden_out != INVALID_VREG {
+			append(&prov_defs, Ra_Def_Prov{vreg = int(fn.hidden_out), inst = -1, pos = 1})
+		}
+	}
 	// A spilled value's slot is written right after the value is defined, not
 	// where its register segment ends. The split point is only proven to
 	// dominate the later reads, but the register it reads there can already be
@@ -2199,7 +2390,7 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 	// location (a rematerialized constant) has nothing to store from: the
 	// resulting move would have a .None source and be dropped at emission,
 	// so it must not mark the slot stored.
-	store_at_def :: proc(fn: ^M_Function, alloc: ^M_Alloc, boundaries: ^[dynamic]Ra_Boundary, v, pos, after: int) -> bool {
+	store_at_def :: proc(fn: ^M_Function, alloc: ^M_Alloc, boundaries: ^[dynamic]Ra_Boundary, v, pos, after, def_inst: int) -> bool {
 		si := ra_seg_seek(alloc.segs, alloc.seg_head[v], pos, true)
 		if si < 0 {
 			return false
@@ -2208,6 +2399,7 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 		if from.kind == .None {
 			return false
 		}
+		block := ra_region_of(fn.insts[:], def_inst)
 		stored := false
 		s := alloc.seg_head[v]
 		for s >= 0 {
@@ -2215,7 +2407,7 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 				append(boundaries, Ra_Boundary{
 					inst = after, vreg = v, from = from, to = alloc.segs[s].loc,
 					words = ra_vreg_words(fn, v), type_id = fn.vregs[v].type, remat_inst = -1,
-					at_def = true,
+					at_def = true, seg = s, def_inst = def_inst, block = block,
 				})
 				stored = true
 			}
@@ -2226,13 +2418,13 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 	for p in fn.params {
 		v := int(p)
 		if v < nv && has_spill[v] && ra_seg_seek(alloc.segs, alloc.seg_head[v], 1, true) >= 0 {
-			if store_at_def(fn, alloc, &boundaries, v, 1, 0) {
+			if store_at_def(fn, alloc, &boundaries, v, 1, 0, -1) {
 				slot_stored[v] = true
 			}
 		}
 	}
 	if h := int(fn.hidden_out); h >= 0 && h < nv && has_spill[h] && ra_seg_seek(alloc.segs, alloc.seg_head[h], 1, true) >= 0 {
-		if store_at_def(fn, alloc, &boundaries, h, 1, 0) {
+		if store_at_def(fn, alloc, &boundaries, h, 1, 0, -1) {
 			slot_stored[h] = true
 		}
 	}
@@ -2260,7 +2452,7 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 					v := int(fn.insts[k].dst.id)
 					pos := is_group ? 2 * i : 2 * i + 1
 					if v < nv && has_spill[v] && ra_seg_seek(alloc.segs, alloc.seg_head[v], pos, true) >= 0 {
-						if store_at_def(fn, alloc, &boundaries, v, pos, j) {
+						if store_at_def(fn, alloc, &boundaries, v, pos, j, k) {
 							slot_stored[v] = true
 						}
 					}
@@ -2285,6 +2477,17 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 				bd := Ra_Boundary{
 					inst = b.start / 2, vreg = v, from = a.loc, to = b.loc,
 					words = ra_vreg_words(fn, v), type_id = fn.vregs[v].type, remat_inst = -1,
+					seg = n,
+				}
+				if record_prov {
+					// The region the boundary is meant to execute in: the
+					// block of the split instruction, or the block the label
+					// starts when the split point is a label (segment-change
+					// boundaries are emitted after it).
+					bd.block = ra_region_of(fn.insts[:], b.start / 2)
+					if b.start / 2 < len(fn.insts) && fn.insts[b.start / 2].op == .Label {
+						bd.block += 1
+					}
 				}
 				if b.remat_inst >= 0 && b.state == .Active {
 					bd.remat_inst = b.remat_inst
@@ -2309,13 +2512,13 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 			// are the opposite: they belong to the block that just ended,
 			// before any jump away from it, so they stay before the label.
 			idx := i
-			ra_emit_boundaries(fn, alloc, &out, boundaries[:], &bi, idx, true)
+			ra_emit_boundaries(fn, alloc, &out, boundaries[:], &bi, idx, true, record_prov ? &prov_stores : nil, record_prov ? &prov_reads : nil)
 			append(&out, fn.insts[i])
 			i += 1
-			ra_emit_boundaries(fn, alloc, &out, boundaries[:], &bi, idx)
+			ra_emit_boundaries(fn, alloc, &out, boundaries[:], &bi, idx, false, record_prov ? &prov_stores : nil, record_prov ? &prov_reads : nil)
 			continue
 		}
-		ra_emit_boundaries(fn, alloc, &out, boundaries[:], &bi, i)
+		ra_emit_boundaries(fn, alloc, &out, boundaries[:], &bi, i, false, record_prov ? &prov_stores : nil, record_prov ? &prov_reads : nil)
 		inst := fn.insts[i]
 		if inst.par != 0 {
 			j := i
@@ -2323,28 +2526,80 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 				j += 1
 			}
 			moves := make([]M_Move, j - i)
+			read_v := make([dynamic]int, context.temp_allocator)
+			read_seg := make([dynamic]int, context.temp_allocator)
+			read_op := make([dynamic]M_Operand, context.temp_allocator)
+			def_dst := make([dynamic]M_Operand, context.temp_allocator)
+			def_v := make([dynamic]int, context.temp_allocator)
+			def_seg := make([dynamic]int, context.temp_allocator)
 			for k in i ..< j {
 				dst := ra_map_operand(alloc, fn.insts[k].dst, 2 * i, true)
 				src := ra_map_operand(alloc, fn.insts[k].a, 2 * i)
 				if ra_operand_eq(dst, src) {
 					alloc.coalesced += 1
 				}
+				if record_prov {
+					if fn.insts[k].a.kind == .VReg && src.kind == .Frame {
+						sv := int(fn.insts[k].a.id)
+						append(&read_v, sv)
+						append(&read_seg, ra_seg_seek(alloc.segs, alloc.seg_head[sv], 2 * i))
+						append(&read_op, M_Operand{kind = src.kind, id = src.id, word = fn.insts[k].a.word, disp = src.disp, imm = src.imm})
+					}
+					if fn.insts[k].dst.kind == .VReg && dst.kind == .Frame {
+						dv := int(fn.insts[k].dst.id)
+						append(&def_v, dv)
+						append(&def_seg, ra_seg_seek(alloc.segs, alloc.seg_head[dv], 2 * i, true))
+						append(&def_dst, M_Operand{kind = dst.kind, id = dst.id, word = fn.insts[k].dst.word, disp = dst.disp, imm = dst.imm})
+					}
+				}
 				moves[k - i] = M_Move{dst = dst, src = src, type_id = fn.insts[k].type}
 			}
 			resolved := resolve_moves(moves, m_frame(int(alloc.scratch_off)))
-			for mv in resolved {
+			batch := len(out)
+			pos_of := make([]int, len(resolved), context.temp_allocator)
+			k := 0
+			for mv, ri in resolved {
 				if ra_operand_eq(mv.dst, mv.src) {
+					pos_of[ri] = -1
 					continue
 				}
+				pos_of[ri] = batch + k
+				k += 1
 				append(&out, M_Instr{op = .Mov, type = mv.type_id, dst = mv.dst, a = mv.src})
+			}
+			if record_prov {
+				for op, ri in read_op {
+					mi := ra_find_move(resolved[:], op, false)
+					inst_i := batch
+					if mi >= 0 && pos_of[mi] >= 0 {
+						inst_i = pos_of[mi]
+					}
+					append(&prov_reads, Ra_Read_Prov{inst = inst_i, vreg = read_v[ri], seg = read_seg[ri], word = int(op.word), slot = op.disp})
+				}
+				for op, di in def_dst {
+					mi := ra_find_move(resolved[:], op, true)
+					inst_i := batch
+					if mi >= 0 && pos_of[mi] >= 0 {
+						inst_i = pos_of[mi]
+					}
+					append(&prov_stores, Ra_Store_Prov{
+						inst = inst_i, vreg = def_v[di], seg = def_seg[di], word = int(op.word),
+						to = M_Loc{kind = .Slot, slot = op.disp}, at_def = false,
+						def_inst = i, at = i, block = ra_region_of(fn.insts[:], i),
+					})
+				}
 			}
 			delete(resolved)
 			delete(moves)
 			i = j
 			continue
 		}
-		if inst.dst.kind == .VReg {
-			ds := ra_seg_seek(alloc.segs, alloc.seg_head[int(inst.dst.id)], 2 * i + 1, true)
+		dst_v := inst.dst.kind == .VReg ? int(inst.dst.id) : -1
+		src_a_v := inst.a.kind == .VReg ? int(inst.a.id) : -1
+		src_b_v := inst.b.kind == .VReg ? int(inst.b.id) : -1
+		ds := -1
+		if dst_v >= 0 {
+			ds = ra_seg_seek(alloc.segs, alloc.seg_head[dst_v], 2 * i + 1, true)
 			if ds >= 0 && alloc.segs[ds].state == .Remat {
 				// The value has no storage: all uses are immediates, so the
 				// defining instruction is dead.
@@ -2352,6 +2607,9 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 				continue
 			}
 		}
+		dst_word := inst.dst.word
+		a_word := inst.a.word
+		b_word := inst.b.word
 		inst.dst = ra_map_operand(alloc, inst.dst, 2 * i + 1, true)
 		inst.a = ra_map_operand(alloc, inst.a, 2 * i)
 		inst.b = ra_map_operand(alloc, inst.b, 2 * i)
@@ -2360,8 +2618,37 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 			i += 1
 			continue
 		}
+		out_i := len(out)
 		append(&out, inst)
+		if record_prov {
+			for op, oi in ([2]M_Operand{inst.a, inst.b}) {
+				sv := oi == 0 ? src_a_v : src_b_v
+				if sv < 0 || op.kind != .Frame {
+					continue
+				}
+				append(&prov_reads, Ra_Read_Prov{inst = out_i, vreg = sv, seg = ra_seg_seek(alloc.segs, alloc.seg_head[sv], 2 * i), word = int(oi == 0 ? a_word : b_word), slot = op.disp})
+			}
+			if dst_v >= 0 && inst.dst.kind == .Frame && ds >= 0 {
+				append(&prov_stores, Ra_Store_Prov{
+					inst = out_i, vreg = dst_v, seg = ds, word = int(dst_word),
+					to = M_Loc{kind = .Slot, slot = inst.dst.disp}, at_def = false,
+					def_inst = i, at = i, block = ra_region_of(fn.insts[:], i),
+				})
+			}
+		}
 		i += 1
+	}
+	if record_prov {
+		alloc.prov = Ra_Prov{
+			recorded = true,
+			defs = prov_defs[:],
+			stores = prov_stores[:],
+			reads = prov_reads[:],
+		}
+	} else {
+		delete(prov_defs)
+		delete(prov_stores)
+		delete(prov_reads)
 	}
 	delete(fn.insts)
 	fn.insts = out

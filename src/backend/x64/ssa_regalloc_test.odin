@@ -1085,3 +1085,221 @@ test_verifier_rewritten_flags_store_in_non_dominating_block :: proc(t: ^testing.
 	defer verify_errors_destroy(&errs)
 	testing.expect(t, t_verifier_has(errs[:], "slot -8"), "verifier accepted a spill store that does not dominate the read")
 }
+
+// --- Spill-store provenance ---
+//
+// Definite assignment cannot see which value a slot store saved. These tests
+// pin the provenance checks to the historical allocator bugs: each fixture is
+// the trace the pre-fix allocator produced (or an allocation whose stores the
+// fixed rewrite records for real), and each expects the specific message.
+
+@(private)
+t_prov_set :: proc(alloc: ^M_Alloc, defs: []Ra_Def_Prov, stores: []Ra_Store_Prov, reads: []Ra_Read_Prov) {
+	alloc.prov.recorded = true
+	alloc.prov.defs = make([]Ra_Def_Prov, len(defs))
+	copy(alloc.prov.defs, defs)
+	alloc.prov.stores = make([]Ra_Store_Prov, len(stores))
+	copy(alloc.prov.stores, stores)
+	alloc.prov.reads = make([]Ra_Read_Prov, len(reads))
+	copy(alloc.prov.reads, reads)
+}
+
+// The pre-fix rewrite scanned only the first member of a parallel-move group:
+// v1 is defined as the second member and gets no at-def store, so its tail slot
+// is written later by a split-point store from a register that may be reused.
+// The independent definition scan sees the second member, the store trace does
+// not, and the coverage check reports it.
+@(test)
+test_prov_rejects_missing_group_member_store :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	v0 := tv(&fn)
+	v1 := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(v0), a = m_gp(.RSI), par = 3})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(v1), a = m_gp(.RDI), par = 3})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(v1), b = m_vreg(v1)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := M_Alloc{mode = .Linear, frame_size = 32}
+	defer m_alloc_destroy(&alloc)
+	alloc.seg_head = make([]int, 2)
+	alloc.segs = make([]Ra_Seg, 3)
+	alloc.seg_head[0] = 0
+	alloc.seg_head[1] = 1
+	alloc.segs[0] = Ra_Seg{vreg = 0, start = 0, end = 7, state = .Active, loc = M_Loc{kind = .GP, reg = u8(Reg.RSI)}, next = -1, remat_inst = -1}
+	// v1: defined in RDI, then its tail lives in slot 8.
+	alloc.segs[1] = Ra_Seg{vreg = 1, start = 0, end = 3, state = .Active, loc = M_Loc{kind = .GP, reg = u8(Reg.RDI)}, next = 2, remat_inst = -1}
+	alloc.segs[2] = Ra_Seg{vreg = 1, start = 3, end = 7, state = .Spilled, loc = M_Loc{kind = .Slot, slot = 8}, next = -1, remat_inst = -1}
+
+	// The pre-fix trace: both group members are definitions, but only the
+	// first member's store is recorded (none here - the point is the gap).
+	t_prov_set(&alloc,
+		defs = []Ra_Def_Prov{{vreg = 0, inst = 0, pos = 0}, {vreg = 1, inst = 1, pos = 0}},
+		stores = nil,
+		reads = nil)
+
+	errs := verify_rewritten(&fn, &alloc)
+	defer verify_errors_destroy(&errs)
+	testing.expect(t, t_verifier_has(errs[:], "v1 definition at 1 has 0 at-def store(s) for spilled segment 2, want 1"),
+		"verifier accepted a spilled group member with no at-def store")
+}
+
+// The pre-fix rewrite emitted a definition store after the label that follows
+// the definition, i.e. in the successor block whose other predecessors never
+// execute the definition. The store is present and definite assignment is
+// happy; only the provenance placement check knows which block it belongs to.
+@(test)
+test_prov_rejects_store_drifted_after_label :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	_ = tv(&fn) // v0
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_gp(.RSI), a = m_gp(.RSI)}) // 0 definition of v0
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})                                           // 1 next block
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_frame(8), a = m_gp(.RSI)})   // 2 drifted store
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_gp(.RAX), a = m_frame(8)})   // 3 read
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := M_Alloc{mode = .Linear, frame_size = 32}
+	defer m_alloc_destroy(&alloc)
+	alloc.seg_head = make([]int, 1)
+	alloc.segs = make([]Ra_Seg, 2)
+	alloc.seg_head[0] = 0
+	alloc.segs[0] = Ra_Seg{vreg = 0, start = 0, end = 1, state = .Active, loc = M_Loc{kind = .GP, reg = u8(Reg.RSI)}, next = 1, remat_inst = -1}
+	alloc.segs[1] = Ra_Seg{vreg = 0, start = 1, end = 9, state = .Spilled, loc = M_Loc{kind = .Slot, slot = 8}, next = -1, remat_inst = -1}
+
+	t_prov_set(&alloc,
+		defs = []Ra_Def_Prov{{vreg = 0, inst = 0, pos = 1}},
+		stores = []Ra_Store_Prov{{
+			inst = 2, vreg = 0, seg = 1, word = 0,
+			from = M_Loc{kind = .GP, reg = u8(Reg.RSI)}, to = M_Loc{kind = .Slot, slot = 8},
+			at_def = true, def_inst = 0, at = 1, block = 0,
+		}},
+		reads = nil)
+
+	errs := verify_rewritten(&fn, &alloc)
+	defer verify_errors_destroy(&errs)
+	testing.expect(t, t_verifier_has(errs[:], "definition store of v0 at 2 executes in region 1, allocator claimed 0"),
+		"verifier accepted a definition store that drifted after the following label")
+}
+
+// The pre-fix allocator reused a slot by linear position. Across a back edge
+// the previous occupant is still live, so a read of the slot consumes the
+// other value. Definite assignment is satisfied (the slot was written); the
+// provenance ownership check is not: one slot word, two values.
+@(test)
+test_prov_rejects_reused_slot :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	_ = tv(&fn) // v0
+	_ = tv(&fn) // v1
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_frame(8), a = m_gp(.RSI)}) // 0 v0 store
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_gp(.RAX), a = m_frame(8)}) // 1 v0 read
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_frame(8), a = m_gp(.RDI)}) // 2 v1 store
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_gp(.RBX), a = m_frame(8)}) // 3 v1 read
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := M_Alloc{mode = .Linear, frame_size = 16}
+	defer m_alloc_destroy(&alloc)
+	alloc.seg_head = make([]int, 2)
+	alloc.segs = make([]Ra_Seg, 2)
+	alloc.seg_head[0] = 0
+	alloc.seg_head[1] = 1
+	alloc.segs[0] = Ra_Seg{vreg = 0, start = 0, end = 3, state = .Spilled, loc = M_Loc{kind = .Slot, slot = 8}, next = -1, remat_inst = -1}
+	alloc.segs[1] = Ra_Seg{vreg = 1, start = 4, end = 7, state = .Spilled, loc = M_Loc{kind = .Slot, slot = 8}, next = -1, remat_inst = -1}
+
+	t_prov_set(&alloc,
+		defs = []Ra_Def_Prov{{vreg = 0, inst = 0, pos = 1}, {vreg = 1, inst = 2, pos = 5}},
+		stores = []Ra_Store_Prov{
+			{inst = 0, vreg = 0, seg = 0, to = M_Loc{kind = .Slot, slot = 8}, def_inst = 0, at = 0},
+			{inst = 2, vreg = 1, seg = 1, to = M_Loc{kind = .Slot, slot = 8}, def_inst = 2, at = 2},
+		},
+		reads = []Ra_Read_Prov{
+			{inst = 1, vreg = 0, seg = 0, slot = 8},
+			{inst = 3, vreg = 1, seg = 1, slot = 8},
+		})
+
+	errs := verify_rewritten(&fn, &alloc)
+	defer verify_errors_destroy(&errs)
+	testing.expect(t, t_verifier_has(errs[:], "slot -8 is written by v0 segment 0 and by v1 segment 1"),
+		"verifier accepted one slot word written by two values")
+	testing.expect(t, t_verifier_has(errs[:], "read of slot -8 at 3 expects v1 segment 1, but the slot holds v0 segment 0"),
+		"verifier accepted a read of another value's slot contents")
+}
+
+// A segment-change store that reads a register another value already holds at
+// that position: linear position is not dominance, so a block later in the
+// order can reuse the register. The stored value is then not v0's.
+@(test)
+test_prov_rejects_store_from_reused_register :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	v0 := tv(&fn)
+	v1 := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(v0), b = m_vreg(v0)}) // 0
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})                                                        // 1
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(v0), b = m_vreg(v0)}) // 2
+	m_emit(&fn, M_Instr{op = .Ret})                                                                    // 3
+
+	alloc := M_Alloc{mode = .Linear, frame_size = 32, scratch_off = 16}
+	defer m_alloc_destroy(&alloc)
+	alloc.seg_head = make([]int, 3)
+	alloc.segs = make([]Ra_Seg, 3)
+	// v0's head ends at the label; v1 takes the same register there.
+	alloc.seg_head[0] = 0
+	alloc.seg_head[1] = 2
+	alloc.seg_head[2] = -1
+	alloc.segs[0] = Ra_Seg{vreg = 0, start = 0, end = 2, state = .Active, loc = M_Loc{kind = .GP, reg = u8(Reg.RSI)}, next = 1, remat_inst = -1}
+	alloc.segs[1] = Ra_Seg{vreg = 0, start = 2, end = 5, state = .Spilled, loc = M_Loc{kind = .Slot, slot = 8}, next = -1, remat_inst = -1}
+	alloc.segs[2] = Ra_Seg{vreg = 1, start = 2, end = 5, state = .Active, loc = M_Loc{kind = .GP, reg = u8(Reg.RSI)}, next = -1, remat_inst = -1}
+
+	ra_rewrite(&fn, &alloc, true)
+	defer {
+		delete(alloc.prov.defs)
+		delete(alloc.prov.stores)
+		delete(alloc.prov.reads)
+		alloc.prov = {}
+	}
+	errs := verify_rewritten(&fn, &alloc)
+	defer verify_errors_destroy(&errs)
+	testing.expect(t, t_verifier_has(errs[:], "reads M_Loc{kind = \"GP\", reg = 6"),
+		"verifier accepted a store from a register another value holds")
+}
+
+// A real allocation records provenance and passes the checks; the record is
+// actually populated (spills happened).
+@(test)
+test_prov_records_real_allocation :: proc(t: ^testing.T) {
+	// 16 simultaneously live non-constant values force spills (the register
+	// file is 14 GP registers for them).
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	base := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(base), a = m_gp(.RSI)})
+	vals: [16]VReg
+	for i in 0 ..< 16 {
+		vals[i] = tv(&fn)
+		m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(vals[i]), a = i == 0 ? m_vreg(base) : m_vreg(vals[i - 1])})
+	}
+	sum := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(sum), a = m_vreg(vals[0])})
+	for v in vals[1:] {
+		m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(sum), a = m_vreg(sum), b = m_vreg(v)})
+	}
+	m_emit(&fn, M_Instr{op = .Ret})
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+	testing.expect(t, alloc.prov.recorded, "no provenance recorded for a verified allocation")
+	testing.expect(t, len(alloc.prov.defs) > 0, "no definitions recorded")
+	testing.expect(t, alloc.spilled > 0, "the fixture no longer spills")
+	testing.expect(t, len(alloc.prov.stores) > 0, "no spill stores recorded")
+}

@@ -20,7 +20,12 @@ import "core:slice"
 //     references virtual registers or parallel-move groups;
 //   - on the rewritten MIR, every read of a spill/frame slot word is preceded
 //     by a write of that word on every path (definite assignment), so a
-//     misplaced or missing spill store cannot slip through.
+//     misplaced or missing spill store cannot slip through;
+//   - on the rewritten MIR, the recorded spill-store provenance agrees with
+//     the segment chain: every definition of a spilled value has its store in
+//     the defining block, a slot word is written by one value only, reads
+//     consume their own value's slot, and no store saves a register another
+//     value already holds (vr_check_store_provenance).
 //
 // It is a debug tool: tests call it directly, and the driver runs it when
 // ODINC_SSA_VERIFY is set. Errors are returned as strings the caller frees.
@@ -401,6 +406,280 @@ vr_check_boundary_dominance :: proc(fn: ^M_Function, alloc: ^M_Alloc, lv: ^Ra_Li
 @(private)
 vr_slot_word_index :: proc(disp: i32) -> int {
 	return int(disp) / 8
+}
+
+// --- Spill-store provenance ---
+//
+// Definite assignment proves that every slot read is preceded by *some* store
+// of the word. It cannot see which value a store saved: a store of a stale
+// register, a store into another value's slot, or a store that drifted into
+// the wrong block all count as writes. ra_rewrite records provenance for the
+// slot stores and reads it emits (alloc.prov, debug only), and these checks
+// compare it against the segment chain and the rewritten MIR:
+//
+//   - every definition of a spilled value (enumerated by an independent
+//     per-instruction scan) stores to every spilled segment it does not
+//     already occupy, exactly once;
+//   - every store executes in the label region the allocator claimed: at-def
+//     stores stay in the defining block before a following label, segment
+//     changes at a label go after it;
+//   - a slot word is written by one value's segment only, and every read of
+//     it belongs to that same segment - a read can never consume another
+//     value's store;
+//   - the register a store saves is the one holding the value at that
+//     position, and no other live value occupies it (the split-point store of
+//     a value whose head register was already reused).
+//
+// Together with definite assignment (a store reaches every read) and the
+// one-owner property, this proves every read sees a store of its own value.
+
+@(private)
+vr_loc_word :: proc(loc: M_Loc, w: int) -> M_Loc {
+	if w == 0 {
+		return loc
+	}
+	#partial switch loc.kind {
+	case .GP, .XMM:
+		return M_Loc{kind = loc.kind, reg = loc.reg2}
+	case .Slot:
+		return M_Loc{kind = .Slot, slot = loc.slot - i32(8 * w)}
+	case .None:
+	}
+	return M_Loc{}
+}
+
+// vr_word_eq compares one machine word of a location: the register (or slot
+// distance) that word names, ignoring the second register of a pair.
+@(private)
+vr_word_eq :: proc(a, b: M_Loc) -> bool {
+	if a.kind != b.kind {
+		return false
+	}
+	#partial switch a.kind {
+	case .GP, .XMM:
+		return a.reg == b.reg
+	case .Slot:
+		return a.slot == b.slot
+	case .None:
+		return true
+	}
+	return false
+}
+
+// vr_prov_words is how many slot words one provenance record of vreg `v`
+// covers: a Vec128 value is one 16-byte store over two words, a pair has one
+// record per word.
+@(private)
+vr_prov_words :: proc(fn: ^M_Function, v: int) -> int {
+	if fn.vregs[v].class == .Vec128 {
+		return 2
+	}
+	return 1
+}
+
+@(private)
+Vr_Def_Key :: struct {
+	vreg: int,
+	inst: int,
+}
+
+@(private)
+vr_check_store_provenance :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dynamic]string) {
+	prov := &alloc.prov
+	if !prov.recorded {
+		return
+	}
+	// Every record must point at the instruction it claims to describe.
+	for st in prov.stores {
+		if st.inst < 0 || st.inst >= len(fn.insts) {
+			vr_push(errs, "provenance: store of v%d recorded at %d, outside the rewritten MIR (%d)", st.vreg, st.inst, len(fn.insts))
+			continue
+		}
+		got := fn.insts[st.inst]
+		if st.from.kind != .None && (got.op != .Mov || !ra_operand_eq(got.dst, loc_operand(st.to))) {
+			vr_push(errs, "provenance: store of v%d at %d is not the recorded move into slot -%d", st.vreg, st.inst, st.to.slot)
+		}
+	}
+	// The segment a record names must be the one that owns the slot.
+	for st in prov.stores {
+		if ra_slot_owner_seg(alloc, st.vreg, st.to.slot + i32(8 * st.word)) != st.seg {
+			vr_push(errs, "provenance: store of v%d at %d claims segment %d, but slot -%d belongs to segment %d", st.vreg, st.inst, st.seg, st.to.slot, ra_slot_owner_seg(alloc, st.vreg, st.to.slot + i32(8 * st.word)))
+		}
+	}
+	for rd in prov.reads {
+		if ra_slot_owner_seg(alloc, rd.vreg, rd.slot + i32(8 * rd.word)) != rd.seg {
+			vr_push(errs, "provenance: read of v%d at %d claims segment %d for slot -%d", rd.vreg, rd.inst, rd.seg, rd.slot)
+		}
+	}
+
+	// --- At-def coverage ---
+	// Every definition of a spilled value must store to every spilled segment
+	// it does not already occupy, exactly once per word. The definitions come
+	// from the independent per-instruction scan, so a rewrite that skips a
+	// group member has no store to match.
+	Vr_Store_Key :: struct {
+		vreg: int,
+		inst: int,
+		slot: i32, // word-0 slot of the stored segment
+	}
+	store_count := make(map[Vr_Store_Key]int)
+	defer delete(store_count)
+	for st in prov.stores {
+		if !st.at_def {
+			continue
+		}
+		store_count[Vr_Store_Key{vreg = st.vreg, inst = st.def_inst, slot = st.to.slot + i32(8 * st.word)}] += 1
+	}
+	def_pos := make(map[Vr_Def_Key]int)
+	defer delete(def_pos)
+	for d in prov.defs {
+		def_pos[Vr_Def_Key{vreg = d.vreg, inst = d.inst}] = d.pos
+	}
+	for d in prov.defs {
+		v := d.vreg
+		if v < 0 || v >= len(alloc.seg_head) {
+			continue
+		}
+		si := ra_seg_seek(alloc.segs, alloc.seg_head[v], d.pos, true)
+		if si < 0 {
+			continue
+		}
+		from := alloc.segs[si].loc
+		if from.kind == .None {
+			continue
+		}
+		words := int(ra_vreg_words(fn, v))
+		for s := alloc.seg_head[v]; s >= 0; s = alloc.segs[s].next {
+			if alloc.segs[s].state != .Spilled || ra_loc_eq(alloc.segs[s].loc, from) {
+				continue
+			}
+			have := store_count[Vr_Store_Key{vreg = v, inst = d.inst, slot = alloc.segs[s].loc.slot}]
+			if have != words {
+				vr_push(errs, "provenance: v%d definition at %d has %d at-def store(s) for spilled segment %d, want %d (a spilled value must be stored at every definition)", v, d.inst, have, s, words)
+			}
+		}
+	}
+	// Every at-def record must name a real definition of its value.
+	for st in prov.stores {
+		if !st.at_def {
+			continue
+		}
+		if _, ok := def_pos[Vr_Def_Key{vreg = st.vreg, inst = st.def_inst}]; !ok {
+			vr_push(errs, "provenance: at-def store of v%d at %d names instruction %d, which does not define it", st.vreg, st.inst, st.def_inst)
+		}
+	}
+
+	// --- Placement ---
+	// A record must execute in the region the allocator claimed. At-def
+	// stores belong to the defining block, so they stay before a following
+	// label; segment-change boundaries at a label belong to the block the
+	// label starts and are emitted after it.
+	for st in prov.stores {
+		if st.inst < 0 || st.inst >= len(fn.insts) {
+			continue
+		}
+		r := ra_region_of(fn.insts[:], st.inst)
+		want := st.block
+		if r != want {
+			kind := st.at_def ? "definition store" : "segment-change store"
+			vr_push(errs, "provenance: %s of v%d at %d executes in region %d, allocator claimed %d (at %d)", kind, st.vreg, st.inst, r, want, st.at)
+		}
+	}
+
+	// --- Slot ownership and reads ---
+	max_word := 0
+	for st in prov.stores {
+		if vr_slot_word_index(st.to.slot) > max_word {
+			max_word = vr_slot_word_index(st.to.slot)
+		}
+	}
+	for rd in prov.reads {
+		if vr_slot_word_index(rd.slot) > max_word {
+			max_word = vr_slot_word_index(rd.slot)
+		}
+	}
+	nw := max_word + 2
+	own_v := make([]int, nw)
+	own_seg := make([]int, nw)
+	defer delete(own_v)
+	defer delete(own_seg)
+	for &o in own_v {
+		o = -1
+	}
+	for &o in own_seg {
+		o = -1
+	}
+	for st in prov.stores {
+		n := vr_prov_words(fn, st.vreg)
+		for k in 0 ..< n {
+			wi := vr_slot_word_index(st.to.slot) - k
+			if wi < 0 || wi >= nw {
+				continue
+			}
+			if own_v[wi] >= 0 && (own_v[wi] != st.vreg || own_seg[wi] != st.seg) {
+				vr_push(errs, "provenance: slot -%d is written by v%d segment %d and by v%d segment %d", 8 * wi, own_v[wi], own_seg[wi], st.vreg, st.seg)
+				continue
+			}
+			own_v[wi] = st.vreg
+			own_seg[wi] = st.seg
+		}
+	}
+	for rd in prov.reads {
+		n := vr_prov_words(fn, rd.vreg)
+		for k in 0 ..< n {
+			wi := vr_slot_word_index(rd.slot) - k
+			if wi < 0 || wi >= nw || own_v[wi] < 0 {
+				continue
+			}
+			if own_v[wi] != rd.vreg || own_seg[wi] != rd.seg {
+				vr_push(errs, "provenance: read of slot -%d at %d expects v%d segment %d, but the slot holds v%d segment %d", 8 * wi, rd.inst, rd.vreg, rd.seg, own_v[wi], own_seg[wi])
+			}
+		}
+	}
+
+	// --- Store source ---
+	// The register saved must be the one holding the value there, and no
+	// other value may hold it at that position: linear position is not
+	// dominance, so a block later in the order can reuse the register.
+	for st in prov.stores {
+		if st.from.kind != .GP && st.from.kind != .XMM {
+			continue
+		}
+		pos := -1
+		if st.at_def {
+			pos = def_pos[Vr_Def_Key{vreg = st.vreg, inst = st.def_inst}]
+		} else {
+			pos = 2 * st.at
+		}
+		if pos < 0 {
+			continue
+		}
+		if st.at_def {
+			si := ra_seg_seek(alloc.segs, alloc.seg_head[st.vreg], pos, true)
+			if si < 0 {
+				vr_push(errs, "provenance: store of v%d at %d has no covering segment", st.vreg, st.inst)
+			} else if !vr_word_eq(vr_loc_word(alloc.segs[si].loc, st.word), st.from) {
+				vr_push(errs, "provenance: store of v%d at %d reads %v, but v%d is in %v at %d", st.vreg, st.inst, st.from, st.vreg, vr_loc_word(alloc.segs[si].loc, st.word), pos)
+			}
+		}
+		for w in 0 ..< min(len(fn.vregs), len(alloc.seg_head)) {
+			if w == st.vreg {
+				continue
+			}
+			for s := alloc.seg_head[w]; s >= 0; s = alloc.segs[s].next {
+				seg := &alloc.segs[s]
+				if seg.state == .Remat || seg.loc.kind != st.from.kind {
+					continue
+				}
+				if !(seg.start <= pos && pos < seg.end) {
+					continue
+				}
+				if vr_word_eq(vr_loc_word(seg.loc, st.word), st.from) {
+					vr_push(errs, "provenance: store of v%d at %d reads %v, which v%d also holds over [%d,%d)", st.vreg, st.inst, st.from, w, seg.start, seg.end)
+				}
+			}
+		}
+	}
 }
 
 @(private)
@@ -891,6 +1170,7 @@ verify_rewritten :: proc(fn: ^M_Function, alloc: ^M_Alloc) -> [dynamic]string {
 		vr_slot_seed_params(fn, alloc, &seed)
 		vr_check_slot_defs(fn, &lv, seed[:], &errs)
 	}
+	vr_check_store_provenance(fn, alloc, &errs)
 	return errs
 }
 
