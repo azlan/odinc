@@ -896,6 +896,25 @@ psubw_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xF9, u
 psubd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xFA, u8(dst), u8(src), false) }
 psubq_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xFB, u8(dst), u8(src), false) }
 pand_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xDB, u8(dst), u8(src), false) }
+
+pcmpeqd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x76, u8(dst), u8(src), false) }
+pslld_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xF2, u8(dst), u8(src), false) }
+psrld_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xD2, u8(dst), u8(src), false) }
+psrad_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xE2, u8(dst), u8(src), false) }
+
+// pmovmskb r32, xmm (SSE2): one bit per byte of the source's sign bits.
+pmovmskb_r32_xmm :: proc(e: ^Emitter, dst: Reg, src: Xmm) {
+	append(&e.code, 0x66)
+	emit_rex_bits(e, false, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
+	append(&e.code, 0x0F, 0xD7, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+}
+
+// pshufd xmm, xmm/m128, imm8 (SSE2): dst[i] = src[(imm >> 2*i) & 3].
+pshufd_xmm_xmm_imm :: proc(e: ^Emitter, dst, src: Xmm, imm: u8) {
+	append(&e.code, 0x66)
+	emit_rex_bits(e, false, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
+	append(&e.code, 0x0F, 0x70, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07), imm)
+}
 por_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xEB, u8(dst), u8(src), false) }
 pxor_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xEF, u8(dst), u8(src), false) }
 subps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x5C, u8(dst), u8(src), false) }

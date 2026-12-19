@@ -4459,8 +4459,38 @@ emit_swizzle_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		op_temps[oi] = alloc_temp(p, 8)
 		mov_m64_r64(e, .RBP, -i32(op_temps[oi]), .RAX)
 	}
-	out_temp := alloc_temp(p, out_size)
 	lanes_a := types.info_of(tt, expr.args[0].type).array_len
+	// 128-bit dword swizzle whose lanes all come from one operand: pshufd
+	// does the whole shuffle in one instruction.
+	if out_size == 16 && elem_size == 4 && len(expr.indices) == 4 {
+		oi0 := 0
+		if is_shuffle && expr.indices[0] >= lanes_a { oi0 = 1 }
+		imm := u8(0)
+		ok := true
+		for idx_value, lane in expr.indices {
+			oi := 0
+			src_lane := idx_value
+			if is_shuffle && idx_value >= lanes_a {
+				oi = 1
+				src_lane = idx_value - lanes_a
+			}
+			if oi != oi0 || src_lane < 0 || src_lane >= 4 {
+				ok = false
+				break
+			}
+			imm |= u8(src_lane) << (2 * u8(lane))
+		}
+		if ok {
+			out_off := alloc_temp(p, 16)
+			mov_r64_m64(e, .RAX, .RBP, -i32(op_temps[oi0]))
+			movups_xmm_m128(e, .XMM0, .RAX, 0)
+			pshufd_xmm_xmm_imm(e, .XMM0, .XMM0, imm)
+			movups_m128_xmm(e, .RBP, -i32(out_off), .XMM0)
+			lea_r64_m64(e, .RAX, .RBP, -i32(out_off))
+			return
+		}
+	}
+	out_temp := alloc_temp(p, out_size)
 	for idx_value, lane in expr.indices {
 		oi := 0
 		src_lane := idx_value
@@ -7623,6 +7653,30 @@ emit_simd_permute :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	src_temps := make([]int, len(expr.args))
 	defer delete(src_temps)
 	src_lanes := types.info_of(tt, expr.args[0].type).array_len
+	// One 128-bit dword shuffle whose lanes all come from one source:
+	// pshufd does it in one instruction instead of a per-lane copy.
+	if len(expr.indices) >= 4 && info_p.array_len == 4 && elem_size_p == 4 && src_lanes == 4 {
+		slot0 := expr.indices[0] / src_lanes
+		imm := u8(0)
+		ok_p := slot0 >= 0 && slot0 < len(expr.args)
+		for lane_p in 0 ..< 4 {
+			idx_p := expr.indices[lane_p]
+			if idx_p < 0 || idx_p / src_lanes != slot0 {
+				ok_p = false
+				break
+			}
+			imm |= u8(idx_p % src_lanes) << (2 * u8(lane_p))
+		}
+		if ok_p {
+			out_off_p := alloc_temp(p, 16)
+			emit_expr(p, expr.args[slot0])
+			movups_xmm_m128(e, .XMM0, .RAX, 0)
+			pshufd_xmm_xmm_imm(e, .XMM0, .XMM0, imm)
+			movups_m128_xmm(e, .RBP, -i32(out_off_p), .XMM0)
+			lea_r64_m64(e, .RAX, .RBP, -i32(out_off_p))
+			return
+		}
+	}
 	for src_p, si_p in expr.args {
 		src_temps[si_p] = alloc_temp(p, types.size_of(tt, src_p.type))
 		emit_expr(p, src_p)
@@ -7771,6 +7825,46 @@ emit_simd_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		right_esize_sh := types.size_of(tt, types.elem_of(tt, expr.right.type)) if right_is_simd else 0
 		elem_size_sh := types.size_of(tt, elem)
 		shift_temp := alloc_temp(p, size)
+		// Uniform-count fast path: for one 128-bit vector of dword lanes the
+		// packed shift does every lane at once. It is exact only for counts
+		// 0..31 (the scalar path masks the count by the hardware's 63), so the
+		// count is checked first; with a vector count every lane must agree.
+		uniform_fast := size == 16 && elem_size_sh == 4 && is_int_scalar_kind(elem_kind) && (!right_is_simd || right_esize_sh == 4)
+		slow_l := new_label(p)
+		done_l := new_label(p)
+		if uniform_fast {
+			if right_is_simd {
+				movups_xmm_m128(e, .XMM1, .R9, 0)
+				pshufd_xmm_xmm_imm(e, .XMM2, .XMM1, 0)
+				pcmpeqd_xmm_xmm(e, .XMM2, .XMM1)
+				pmovmskb_r32_xmm(e, .RAX, .XMM2)
+				cmp_r64_imm32(e, .RAX, 0xffff)
+				emit_jcc(p, .NE, slow_l)
+				movd_r32_xmm(e, .RAX, .XMM1)
+				cmp_r64_imm32(e, .RAX, 31)
+				emit_jcc(p, .A, slow_l)
+				// The packed shift takes its count from the low 64 bits, so
+				// the count has to be one dword with the rest zero, not a
+				// broadcast vector.
+				movd_xmm_r32(e, .XMM1, .RAX)
+			} else {
+				mov_r64_r64(e, .RCX, .R9)
+				cmp_r64_imm32(e, .RCX, 31)
+				emit_jcc(p, .A, slow_l)
+				movd_xmm_r32(e, .XMM1, .RCX)
+			}
+			movups_xmm_m128(e, .XMM0, .R8, 0)
+			if expr.binary_op == .Shl {
+				pslld_xmm_xmm(e, .XMM0, .XMM1)
+			} else if is_signed_int_kind(elem_kind) {
+				psrad_xmm_xmm(e, .XMM0, .XMM1)
+			} else {
+				psrld_xmm_xmm(e, .XMM0, .XMM1)
+			}
+			movups_m128_xmm(e, .RBP, -i32(shift_temp), .XMM0)
+			emit_jmp(p, done_l)
+			bind_label(p, slow_l)
+		}
 		for off_sh := 0; off_sh < size; off_sh += elem_size_sh {
 			simd_lane_load(e, elem_kind, .RAX, .R8, i32(off_sh))
 			if right_is_simd {
@@ -7795,6 +7889,9 @@ emit_simd_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			}
 			if is_int_scalar_kind(elem_kind) { emit_normalize_rax(e, elem_kind) }
 			simd_lane_store(e, elem_size_sh, .RBP, -i32(shift_temp) + i32(off_sh), .RAX)
+		}
+		if uniform_fast {
+			bind_label(p, done_l)
 		}
 		lea_r64_m64(e, .RAX, .RBP, -i32(shift_temp))
 		return
