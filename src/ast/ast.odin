@@ -422,6 +422,10 @@ Proc :: struct {
 	// `@(export=EXPR)`: the attribute value when it is not a literal boolean.
 	// Resolved by the checker against the constant environment.
 	export_expr: ^Expr,
+	// `@(disabled)`: the body is not checked or emitted (the signature is).
+	is_disabled: bool,
+	// `@(disabled = COND)`: condition evaluated by the checker.
+	disabled_expr: ^Expr,
 	optional_ok: bool,
 	contextless: bool,
 	c_conv: bool,

@@ -2879,6 +2879,11 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 			rewrite_type(ctx, pkg_index, ret.type_expr, loc)
 		}
 		rewrite_expr(ctx, pkg_index, pd.where_expr, loc)
+		// Attribute values are constant expressions resolved against the
+		// package constant environment: their references need the same
+		// file-private mangling as any other file-scope expression.
+		rewrite_expr(ctx, pkg_index, pd.export_expr, loc)
+		rewrite_expr(ctx, pkg_index, pd.disabled_expr, loc)
 		for stmt in pd.body {
 			rewrite_stmt(ctx, pkg_index, stmt, loc)
 		}

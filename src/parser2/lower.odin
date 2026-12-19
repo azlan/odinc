@@ -266,6 +266,8 @@ Lower :: struct {
 	// `@(export=EXPR)` value node, lowered where the declaration is consumed
 	// (so an excluded `when` branch never lowers it).
 	pending_export_node:       ^Node,
+	pending_is_disabled:       bool,
+	pending_disabled_node:     ^Node,
 	pending_is_static:         bool,
 	pending_is_thread_local:   bool,
 	pending_is_builtin:        bool,
@@ -835,6 +837,7 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 				case "init":         l.pending_is_init = true
 				case "fini":         l.pending_is_fini = true
 				case "export":       l.pending_is_export = true
+				case "disabled":     l.pending_is_disabled = true
 				case "static":       l.pending_is_static = true
 				case "thread_local": l.pending_is_thread_local = true
 				case "builtin":      l.pending_is_builtin = true
@@ -867,6 +870,21 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 						}
 					}
 					l.pending_export_node = value
+				}
+			case "disabled":
+				if value != nil {
+					if value.kind == .Basic_Lit || value.kind == .Ident {
+						if value.text == "true" {
+							l.pending_is_disabled = true
+							l.pending_disabled_node = nil
+							continue
+						} else if value.text == "false" {
+							l.pending_is_disabled = false
+							l.pending_disabled_node = nil
+							continue
+						}
+					}
+					l.pending_disabled_node = value
 				}
 			case "private":
 				raw := ""
@@ -954,6 +972,8 @@ reset_pending :: proc(l: ^Lower) {
 	l.pending_is_fini = false
 	l.pending_is_export = false
 	l.pending_export_node = nil
+	l.pending_is_disabled = false
+	l.pending_disabled_node = nil
 	l.pending_is_static = false
 	l.pending_is_thread_local = false
 	l.pending_is_builtin = false

@@ -46,6 +46,10 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 			pd.export_expr = lower_expr_heaproot(l, l.pending_export_node)
 			pd.is_export = true
 		}
+		pd.is_disabled = l.pending_is_disabled
+		if l.pending_disabled_node != nil {
+			pd.disabled_expr = lower_expr_heaproot(l, l.pending_disabled_node)
+		}
 		if pd.is_export {
 			pd.export_name = decl_link_name if decl_link_name != "" else name
 		} else if decl_link_name != "" {

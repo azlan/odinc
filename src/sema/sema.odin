@@ -11211,6 +11211,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			append_fast(&c.scopes.usings, ue_u)
 		}
 	}
+	if !decl.is_disabled {
 	if !check_named_return_defaults(c) {
 		c.ok = false
 	}
@@ -11232,6 +11233,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	if c.ok && len(c.procedure.returns) > 1 && !sequence_always_returns(c.procedure.stmts[:]) {
 		diag.add(c.diags, decl.end_pos, "missing return statement in procedure '%s'", decl.name)
 		c.ok = false
+	}
 	}
 	if c.reach != nil && new_idx < len(c.program.procs) {
 		reach_collect_stmts(c.program.procs[new_idx].stmts[:], c.reach)
@@ -34057,6 +34059,28 @@ resolve_export_expr :: proc(env: ^Const_Env, expr: ^ast.Expr, is_export: ^bool, 
 	return ok && cv.type == types.BOOL
 }
 
+// resolve_disabled_exprs evaluates `@(disabled = COND)` on procedures.
+@(private)
+resolve_disabled_exprs :: proc(file: ^ast.File, env: ^Const_Env) -> bool {
+	ok := true
+	for &pd in file.procs {
+		if pd.disabled_expr == nil {
+			continue
+		}
+		saved_d := len(env.diags.items)
+		cv_d, cv_d_ok := const_eval_expr(env, pd.disabled_expr, false)
+		if !cv_d_ok || cv_d.type != types.BOOL {
+			if len(env.diags.items) == saved_d {
+				diag.add(env.diags, pd.disabled_expr.pos, "'@(disabled)' attribute requires a boolean constant")
+			}
+			ok = false
+			continue
+		}
+		pd.is_disabled = cv_d.bool_value
+	}
+	return ok
+}
+
 // resolve_export_exprs folds the non-literal `@(export=EXPR)` values of every
 // procedure and global declaration before reachability is computed.
 @(private)
@@ -37739,6 +37763,11 @@ types.add_alias(&program.types, cd.name, tid)
 		c.procedure_index = 0
 	}
 	sp("proc_prep", &t_sp, show_timings)
+	// `@(disabled = COND)` is evaluated here, after enums are registered: its
+	// condition may name constants that themselves depend on enum members.
+	if !resolve_disabled_exprs(file, &const_env) {
+		valid = false
+	}
 	for len(reach.queue) > 0 {
 		i := reach.queue[len(reach.queue) - 1]
 		resize(&reach.queue, len(reach.queue) - 1)
