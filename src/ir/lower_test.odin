@@ -1016,6 +1016,20 @@ main :: proc() -> int {
 }`,
 		0,
 	},
+	{
+		// The ternary's arms are untyped rune constants joined under the
+		// byte type the call argument gives the expression.
+		"ternary_arm_context",
+		`package main
+write_byte :: proc(b: byte) -> int {
+	return int(b)
+}
+main :: proc() -> int {
+	x := true
+	return write_byte(x ? 'a' : 'b')
+}`,
+		97,
+	},
 }
 
 @(test)
@@ -1130,6 +1144,18 @@ main :: proc() -> int {
 	return 0
 }`,
 			"foreign",
+		},
+		{
+			// No half arithmetic in the IR subset: f16 operations fall back
+			// instead of lowering to integer ops on the bit pattern.
+			"f16_arithmetic",
+			`package main
+main :: proc() -> int {
+	x: f16
+	y := x + x
+	return int(y)
+}`,
+			"f16",
 		},
 	}
 
@@ -1406,6 +1432,98 @@ f :: proc() -> #simd[4]i32 {
 main :: proc() -> int {
 	r := f()
 	return int(r[0])
+}`)
+}
+
+// The strict IR verifier is the lowering contract: each of these programs
+// used to lower to IR it rejects, which under ODINC_IR_VERIFY=1 silently
+// demoted the procedure to the direct emitter (and would have emitted
+// ill-typed IR with verification off). They must lower and verify cleanly.
+@(test)
+test_strict_verifier_shapes :: proc(t: ^testing.T) {
+	// A ternary arm keeps its own expression type (an untyped rune constant)
+	// while the join phi takes the ternary's contextually converted type.
+	lower_and_verify(t, "ternary_arm_context", `package main
+write_byte :: proc(b: byte) -> int { return int(b) }
+main :: proc() -> int {
+	x := true
+	return write_byte(x ? 'a' : 'b')
+}`)
+	// A 2-word zero/negate: the constant must be a pair and the operand must
+	// carry the result's type.
+	lower_and_verify(t, "pair_neg_abs_zero", `package main
+neg_abs :: proc(x: i128) -> i128 { return abs(x) }
+neg_u :: proc(x: u128) -> u128 { return -x }
+main :: proc() -> int {
+	if neg_abs(-5) < 0 { return 1 }
+	if neg_u(7) == 0 { return 2 }
+	return 0
+}`)
+	// complex128 add: component-wise float adds, not an integer add on the pair.
+	lower_and_verify(t, "complex128_add", `package main
+addc :: proc(a, b: complex128) -> complex128 { return a + b }
+main :: proc() -> int {
+	c := addc(1 + 2i, 3 + 4i)
+	if real(c) != 4.0 { return 1 }
+	return 0
+}`)
+	// A struct literal field stores a pointer into a rawptr slot.
+	lower_and_verify(t, "literal_rawptr_field", `package main
+A :: struct { procedure: rawptr, data: rawptr }
+S :: struct { x: int }
+f :: proc(s: ^S) -> A { return A{procedure = nil, data = s} }
+main :: proc() -> int {
+	s: S
+	a := f(&s)
+	if a.data == nil { return 1 }
+	return 0
+}`)
+	// raw_data of a dynamic array loads the data word as [^]T.
+	lower_and_verify(t, "dynamic_raw_data", `package main
+f :: proc(d: [dynamic]int) -> int {
+	p := raw_data(d)
+	if p == nil { return 0 }
+	return len(d)
+}
+main :: proc() -> int {
+	d: [dynamic]int
+	return f(d)
+}`)
+	// A bool bit-field member is a nonzero test, not a trunc to bool.
+	lower_and_verify(t, "bit_field_bool_read", `package main
+H :: bit_field u64 { prev: uintptr | 32, free: bool | 1, ptr: uintptr | 31 }
+f :: proc(h: ^H) -> bool { return h.free }
+main :: proc() -> int {
+	h: H
+	h.free = true
+	if f(&h) { return 0 }
+	return 1
+}`)
+	// A reference binding in a union type switch stores the payload address
+	// into a pointer-typed local.
+	lower_and_verify(t, "union_switch_ref_binding", `package main
+S :: struct { x: int }
+U :: union { S, int }
+f :: proc(u: ^U) -> int {
+	switch &v in u^ {
+	case S: return v.x
+	case int: return v
+	}
+	return 0
+}
+main :: proc() -> int {
+	u: U = S{7}
+	return f(&u)
+}`)
+	// A ternary joining an aggregate parameter with an sret call result: the
+	// call buffer must be a typed object so the phi's arm matches its type.
+	lower_and_verify(t, "sret_ternary_arm", `package main
+T :: struct { a, b, c, d: int }
+g :: proc() -> T { return T{1, 2, 3, 4} }
+f :: proc(c: bool, t: T) -> T { return c ? t : g() }
+main :: proc() -> int {
+	t := f(true, T{5, 6, 7, 8})
+	return t.a
 }`)
 }
 

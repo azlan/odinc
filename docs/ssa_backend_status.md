@@ -14,6 +14,9 @@ M8.63 removed the indirect-call stack-aggregate quarantine (the self-host
 chain's fixed point confirms the sort-network miscompile is gone), fixed the
 `append` value result (it returned the allocator error instead of the number
 appended) and stopped SSA `free` from clearing the caller's header.
+Afterwards the rest of the lowering was swept against the strict IR verifier:
+the e2e suite, bst and the whole SSA self-host build now report zero verifier
+failures (see the M8.63 evidence). No verifier rule was weakened.
 Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
@@ -2846,11 +2849,58 @@ the IR types are. The `ssa_append_ptr` e2e case now runs with
 `ODINC_IR_VERIFY=1`, so a verifier rejection (which silently falls back) fails
 its emission assertion.
 
-Evidence: `src/ir` 34/34 and `src/backend/x64` 77/77 with the built compiler;
-fuzz 300/0 (seed 42); SSA e2e 925 passed / 14 failed (13 incremental, emit-
+**Strict IR verifier sweep.** With append clean, the rest of the lowering was
+swept with `ODINC_IR_VERIFY=1 ODINC_SSA_VERIFY=1` over the e2e suite, bst and
+the whole SSA self-host build. Every complaint means a procedure whose IR the
+verifier rejects: it silently falls back under the flag, and without the flag
+it is emitted as ill-typed IR. The groups and their fixes (no verifier rule
+changed):
+
+- *Ternary arms (`Phi`).* An arm keeps its own expression type (an untyped
+  rune constant merged into a byte-typed result, an int constant into a u64
+  one) while the join phi takes the ternary's contextually converted type.
+  Each arm is now coerced to the ternary type in its own block: a bitcast when
+  size and value class agree, a trunc/ext otherwise.
+- *Operands of `Neg`, `Mul`, `Add`, `ICmp`.* The frontend leaves some
+  operands at their default type (`int`) while the instruction's type is the
+  contextual one (`i64`, `u64`, `u8`, a pointer), and compares a typed pointer
+  against a rawptr `nil`. Operands are coerced to the instruction's type
+  (shift counts stay exempt: they are deliberately wider than the operand).
+- *`Const_Int` of a 2-word type.* `abs` of an `i128` compared against a
+  `const_int` zero instead of `zero_value` (a pair).
+- *Bool bit-field reads (`Trunc`).* The masked bits are 0/1: a nonzero `icmp`
+  is the conversion, not a trunc to bool.
+- *Aggregate-address values (`Phi`, `Store`).* An sret call buffer was a raw
+  `^u8` alloca (now a typed `^T` object); struct-literal fields stored
+  pointers into `rawptr` slots without coercion; a union type-switch reference
+  binding stored a pointer to the payload into a local already typed as that
+  pointer.
+- *`raw_data` of a dynamic array* loaded `[^]T` through a `^T` pointer; the
+  data word is read as its own type now.
+- *Local loads and `coerce_value_type`* bitcast across different widths; a
+  width change is a trunc/ext.
+- *`Vec_Shuffle` pshufd form.* The operand may carry a distinct vector type:
+  it is retyped to the result type first (a no-op move at machine level).
+- *complex128 add/sub* is lowered component-wise (a pair of f64), not as an
+  integer add on the pair.
+- *f16 arithmetic and conversions* now fail lowering cleanly: a half's
+  arithmetic is float arithmetic on a 16-bit IEEE bit pattern, which the IR
+  subset does not model (the selector rejects f16 arithmetic as well). No
+  coverage change - those procedures already fell back.
+
+The selector also rejects 2-word arithmetic and unary operations for
+`Pair_Float` now, not just `Pair_Int`: it used to emit a one-word operation on
+a pair vreg.
+
+Evidence: `src/ir` 35/35 and `src/backend/x64` 77/77 with the built compiler
+(and with `ODINC_IR_VERIFY=1 ODINC_SSA_VERIFY=1`); fuzz 300/0 (seed 42) with
+`ODINC_IR_VERIFY=1`; SSA e2e 928 passed / 14 failed (13 incremental, emit-
 replay, interface-cache and session tests, bypassed under SSA, plus the
-load-flaky bst timing gate at 303 ms under load); the SSA self-host chain
-byte-identical as above; the KDF test suite 3/3 under `-backend:ssa`.
+load-flaky bst timing gate at 171 ms under load) with zero IR-verifier
+failures; the SSA self-host chain g1 -> g2 -> g3 with g2 == g3 byte-identical,
+g1 built with both verifiers and zero verifier failures over the whole
+self-build (gen2 passes `src/ir` 35/35); the KDF suite (`test_argon2id`'s RFC
+9106 vector) under `-backend:ssa`.
 
 ## Known gaps / next
 
