@@ -1955,6 +1955,14 @@ pkg_emit_cache_save :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, capture: ^Em
 	if m.backend != .Direct || m.freestanding {
 		return 0
 	}
+	// A pruned attempt is read-only for the store (docs/emit_replay.md 8.1):
+	// its checked program is not the full program, so a record emitted here
+	// could bake in decisions made against interface-materialized state and
+	// poison the content-addressed entry for every later program. Only a
+	// full build grows coverage.
+	if c.read_only {
+		return 0
+	}
 	saved := 0
 	for p in 1 ..< len(c.keys) {
 		// Even when some procedures replayed, the new ones are merged into
