@@ -658,6 +658,84 @@ add/mul. Ranked:
    linear-scan allocator.
 4. Inline the tiny hot helpers (`deflate_load_u64` is 48 bytes yet 1.2%).
 
+## Phase 1 results (compress, 2026-12-19): SSA miscompiles fixed
+
+The SSA crashers of phase 0 are fixed, and `-backend:ssa` now runs the whole
+official compress suite with the same pass/fail list as the direct build and
+**6.4% fewer instructions than direct** (1.90x the oracle instead of 2.03x).
+The default backend is unchanged; the wins are all in the opt-in SSA path.
+
+### Fixed miscompiles
+
+Each was minimized from a single official compress test, root-caused, and
+covered by an `src/ir` corpus case where the bug is in the IR lowering.
+
+1. **Split spill store at a block label** (`x64: SSA split spill store
+   dominance must use the block that executes it`, `e9d7969`,
+   `ssa_regalloc.odin`). `ra_split_victim` emits the spill store *before*
+   instruction `p/2`; at a label that is the end of the previous block. The
+   dominance check used the block the label starts, so a loop header entered
+   from a back edge passed the check while the store sat in the preheader and
+   never ran: the reload read a reused slot's stale value. First seen as
+   `deflate_put_bits` receiving `s=1` in `zlib_header_level`; also
+   `deflate_output_limit`.
+2. **Enumerated array index** (`ir: fix four SSA-lowering miscompiles...`,
+   `54e21c4`, `lower.odin`). `[E]T` is dense from the enum's minimum member:
+   the direct emitter subtracts `enum_min_value` before the bounds check, the
+   IR used the raw enum value and trapped on
+   `LZ4_LEVELS[clamp(level, .Fastest, .Best)]` (index 12 of 12). Fixed
+   `codec_sinks_fuzz` and `codec_writer_lz4_identity`.
+3. **Multi-assignment through memory objects** (`54e21c4`,
+   `lower.odin`). A memory-class RHS is an address, not a copy, so
+   `a^, b^ = b^, a^` stored over the second source (both end equal to
+   `b^`). The lowering now copies such values to temporaries before the
+   first store. Fixed the `ppmd_writer_identity` and `ppmd_stream_fuzz`
+   segfaults (`swap_states`).
+4. **`or_*` on a multi-return call** (`54e21c4`, `lower.odin`). The trailing
+   error is consumed by the check (a union is read through the result
+   buffer), so only the other results must be plain values. Coverage: 989 ->
+   1014 emitted (46.8% -> 47.9%); `bzip2_decode_block` now lowers (it still
+   falls back on a 1024-byte `mem_zero`, above the 256-byte selection cap).
+5. **Named results before defers** (`54e21c4`, `lower.odin`). A return in a
+   multi-result procedure filled only the hidden result buffer, so
+   `defer pw.err = err` read the old value (`ppmd_writer_lifecycle`).
+
+Corpus: `src/ir` 32/32 with `ODINC_SSA_VERIFY=1 ODINC_IR_VERIFY=1`, including
+new cases `enum_array_index`, `multi_assign_swap_mem`,
+`or_return_multi_union_err` and `defer_reads_named_result`.
+
+### Measurements
+
+| build | instructions | ratio to oracle | N |
+| --- | ---: | ---: | ---: |
+| oracle `-o:minimal` | 2885.3 G | 1.00x | 2 (phase 0) |
+| odinc direct | 5848.2 G | 2.03x | 2 (phase 0) |
+| odinc `-backend:ssa` (now runs) | 5471.5 G | 1.90x | 1 |
+
+Same workload: SSA's FAILTEST/FAILED lines are identical to direct's (20
+pre-existing failing tests), so the -6.4% is like-for-like. The top-10 subset
+(N=3, the arbiter for repeatability): SSA 2943.5 / 2822.0 / 2814.9 G = 2860.1 G
+mean vs direct 2958.9 G mean = **-3.3%** - smaller than the suite figure but
+the same sign, and its spread (+-2.2%) just overlaps the direct spread
+(+-1.4%).
+
+Per procedure (share x total, +-7% run noise from the suite's random inputs):
+the lzma match finder improves most (`mf_skip` 368 -> 258 G, -30%),
+`i_decode_symbol`/`h_decode_symbol` shrink 1.37/1.38x statically, but
+`bytes.equal` regresses (85 -> 203 G, static 215 -> 261 B) - the SSA code for
+it is worse than the direct emitter's. `bzip2_decode_block` is unchanged
+(still a fallback, 17% of all instructions).
+
+### Remaining gap
+
+SSA is 1.90x the oracle; direct is 2.03x. The biggest single item is still
+`bzip2_decode_block` (17% of instructions, fallback on `mem_zero` 1024), then
+the general spill traffic (33% of instructions in the hot set are
+rbp-relative slot accesses). `bytes.equal` is the one measured SSA
+regression. Next steps: raise the `mem_zero` selection cap (or emit a loop)
+so `bzip2_decode_block` can be SSA; investigate `equal`'s SSA code; keep the
+SSA path opt-in until the subset delta is clearly repeatable.
+
 ## Workstreams, ranked by expected payoff
 
 *Phase 0 re-ranks these: SSA reaches only ~25% of executed instructions and is
