@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 import "core:time"
 
 import "../ast"
@@ -2371,8 +2372,27 @@ scoped_symbol_key :: proc(name: string, file_idx: int) -> string {
 	return string(buf)
 }
 
+// rewrite_sym_mu serializes symbol-table registration/lookup during the
+// parallel rewrite pass: workers rewrite different files concurrently, and
+// lazy registration (register_symbol & friends) plus lookups for other
+// packages' symbols would otherwise race on the shared per-package maps
+// (torn buckets, lost/duplicated entries). The remaining rewrite-shared
+// state (mangle chunks, types_seen, spec_cache) is privatized per worker
+// in rewrite_worker_run instead.
+@(private)
+rewrite_sym_mu: sync.Mutex
+
+@(private)
+pkg_symbol_read :: proc(pkg: ^Package, key: string) -> (string, bool) {
+	sync.lock(&rewrite_sym_mu)
+	defer sync.unlock(&rewrite_sym_mu)
+	return pkg.symbols[key]
+}
+
 @(private)
 register_symbol_scoped :: proc(ctx: ^Load_Context, pkg_index: int, orig: string, file_idx: int) {
+	sync.lock(&rewrite_sym_mu)
+	defer sync.unlock(&rewrite_sym_mu)
 	if orig == "" {
 		return
 	}
@@ -2393,6 +2413,8 @@ symbol_lookup :: #force_inline proc(ctx: ^Load_Context, pkg_index: int, name: st
 	if name == "_" {
 		return "", false
 	}
+	sync.lock(&rewrite_sym_mu)
+	defer sync.unlock(&rewrite_sym_mu)
 	pkg := &ctx.packages[pkg_index]
 	if ctx.rewrite_file_idx >= 0 && pkg.scoped_names != nil && pkg.scoped_names[name] {
 		if mangled, ok := pkg.symbols[scoped_symbol_key(name, ctx.rewrite_file_idx)]; ok {
@@ -2413,6 +2435,8 @@ symbol_lookup :: #force_inline proc(ctx: ^Load_Context, pkg_index: int, name: st
 // here without going through symbol_lookup's per-file key first.
 @(private)
 package_symbol_lookup :: #force_inline proc(pkg: ^Package, name: string) -> (string, bool) {
+	sync.lock(&rewrite_sym_mu)
+	defer sync.unlock(&rewrite_sym_mu)
 	if v, ok := pkg.symbols[name]; ok {
 		return v, ok
 	}
@@ -2467,6 +2491,8 @@ register_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) #no_bo
 	if orig == "" {
 		return
 	}
+	sync.lock(&rewrite_sym_mu)
+	defer sync.unlock(&rewrite_sym_mu)
 	pkg := &ctx.packages[pkg_index]
 	if _, exists := pkg.symbols[orig]; exists {
 		return
@@ -2511,6 +2537,8 @@ register_private_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string
 	if orig == "" || orig == "_" {
 		return
 	}
+	sync.lock(&rewrite_sym_mu)
+	defer sync.unlock(&rewrite_sym_mu)
 	pkg := &ctx.packages[pkg_index]
 	if pkg.private_symbols == nil {
 		pkg.private_symbols = make(map[string]string)
@@ -3129,7 +3157,7 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 					ast.destroy_expr(old_left)
 					return
 				}
-				if mangled, member_ok := target.symbols[e.name]; member_ok {
+				if mangled, member_ok := pkg_symbol_read(target, e.name); member_ok {
 					old_left := e.left
 					e.kind = .Ident
 					e.name = mangled
@@ -3161,7 +3189,7 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 				if target_is_empty(target) {
 					e.name = builtin_member_name(e.name)
 					e.pkg = ""
-				} else if mangled, member_ok := target.symbols[e.name]; member_ok {
+				} else if mangled, member_ok := pkg_symbol_read(target, e.name); member_ok {
 					e.name = mangled
 					e.pkg = ""
 				} else if target_is_empty(target) {
@@ -3213,7 +3241,7 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 	if te.pkg != "" && te.array_len_name != "" {
 		if target_idx, alias_ok := aliases_for_file(ctx, pkg_index)[te.pkg]; alias_ok {
 			target := &ctx.packages[target_idx]
-			if mangled, member_ok := target.symbols[te.array_len_name]; member_ok {
+			if mangled, member_ok := pkg_symbol_read(target, te.array_len_name); member_ok {
 				te.array_len_name = mangled
 			}
 		}
@@ -3239,7 +3267,7 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 				if target_is_empty(target) {
 					te.name = builtin_member_name(te.name)
 					te.pkg = ""
-				} else if mangled, member_ok := target.symbols[te.name]; member_ok {
+				} else if mangled, member_ok := pkg_symbol_read(target, te.name); member_ok {
 					te.name = mangled
 					te.pkg = ""
 				} else if target_is_empty(target) {
@@ -3283,7 +3311,7 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 			}
 			if key_te_rw.kind == .Named && key_te_rw.pkg != "" {
 				if tidx_rw, alias_ok_rw := aliases_for_file(ctx, pkg_index)[key_te_rw.pkg]; alias_ok_rw {
-					if mangled_rw2, ok_rw2 := ctx.packages[tidx_rw].symbols[key_te_rw.name]; ok_rw2 {
+					if mangled_rw2, ok_rw2 := pkg_symbol_read(&ctx.packages[tidx_rw], key_te_rw.name); ok_rw2 {
 						key_te_rw.name = mangled_rw2
 						key_te_rw.pkg = ""
 					}
@@ -3326,6 +3354,8 @@ incremental_symbol_lookup :: proc(rc: ^Rewriting_Context, name: string) -> (stri
 	if name == "_" {
 		return "", false
 	}
+	sync.lock(&rewrite_sym_mu)
+	defer sync.unlock(&rewrite_sym_mu)
 	p0 := &rc.packages[0]
 	if p0.scoped_names != nil && p0.scoped_names[name] {
 		key := fmt.aprintf("%s\x01%d", name, 0)
@@ -3366,7 +3396,7 @@ incremental_rewrite_expr :: proc(ctx: ^Load_Context, e: ^ast.Expr, loc: ^File_Lo
 					ast.destroy_expr(old_left)
 					return
 				}
-				if mangled, member_ok := target.symbols[e.name]; member_ok {
+				if mangled, member_ok := pkg_symbol_read(target, e.name); member_ok {
 					old_left := e.left
 					e.kind = .Ident
 					e.name = mangled
@@ -3385,7 +3415,7 @@ incremental_rewrite_expr :: proc(ctx: ^Load_Context, e: ^ast.Expr, loc: ^File_Lo
 				if target_is_empty(target) {
 					e.name = builtin_member_name(e.name)
 					e.pkg = ""
-				} else if mangled, member_ok := target.symbols[e.name]; member_ok {
+				} else if mangled, member_ok := pkg_symbol_read(target, e.name); member_ok {
 					e.name = mangled
 					e.pkg = ""
 				} else {
@@ -3589,6 +3619,9 @@ Rewrite_Worker_State :: struct {
 	ok:      bool,
 	diags:   diag.List,
 	missing: [dynamic]int,
+	// Mangle chunks allocated by this worker (headers only; the bytes live
+	// in the worker arena and are never freed individually).
+	owned_mangle: [dynamic][]u8,
 	// A deferred body needs the package tables after load_program returns.
 	lazy_retained: bool,
 }
@@ -3612,6 +3645,22 @@ rewrite_worker_run :: proc(job: ^Rewrite_Worker_Job) {
 
 	wc.missing_member_positions = nil
 	wc.ok = true
+	// Privatize state the context copy would otherwise share with the other
+	// workers: the mangle chunk bump region and its owned list (concurrent
+	// bump allocation / list appends corrupt the heap), the types_seen
+	// dedupe set (concurrent inserts into shared slots), and spec_cache
+	// (concurrent map writes). Symbol tables are shared but mutex-guarded.
+	wc.mangle_chunk = nil
+	wc.mangle_used = 0
+	wc.owned_mangle_bytes = {}
+	wc.types_seen = {}
+	if wc.spec_cache != nil {
+		cloned := make(map[string]string, len(wc.spec_cache))
+		for k_sc, v_sc in wc.spec_cache {
+			cloned[k_sc] = v_sc
+		}
+		wc.spec_cache = cloned
+	}
 	local_diags: diag.List
 	wc.diags = &local_diags
 	for ti := job.worker_id; ti < len(job.tasks); ti += job.worker_count {
@@ -3623,6 +3672,8 @@ rewrite_worker_run :: proc(job: ^Rewrite_Worker_Job) {
 	st.diags = local_diags
 	st.missing = wc.missing_member_positions
 	st.lazy_retained = wc.lazy_retained
+	st.owned_mangle = wc.owned_mangle_bytes
+	wc.owned_mangle_bytes = {}
 	type_seen_destroy(&wc.types_seen)
 }
 
@@ -3712,6 +3763,10 @@ rewrite_all_files :: proc(ctx: ^Load_Context) {
 		if st.lazy_retained {
 			ctx.lazy_retained = true
 		}
+		for chunk in st.owned_mangle {
+			append_fast(&ctx.owned_mangle_bytes, chunk)
+		}
+		delete(st.owned_mangle)
 	}
 }
 
