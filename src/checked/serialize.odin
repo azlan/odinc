@@ -1060,22 +1060,40 @@ find_template_ast_proc :: proc(file: ^ast.File, name: string) -> ^ast.Proc {
 // (types.export_table owns that one). ast_procs resolves procedures by checked
 // index for the borrowed default expressions; it returns nil for foreign
 // procedures without an AST declaration.
-program_export :: proc(w: ^persist.Writer, p: ^Program, file: ^ast.File, proc_index_of_apd: []int) -> bool {
+// program_export writes the whole checked program. Procedure records are
+// length-prefixed (u32 byte length + record). When prev_procs/prev_ranges/
+// changed_procs are supplied (dirty-only delta save), records for procs
+// whose changed flag is false are copied byte-for-byte from the previous
+// payload at prev_ranges[i] instead of being re-serialized; the caller
+// guarantees those hashes match the previous entry exactly.
+program_export :: proc(w: ^persist.Writer, p: ^Program, file: ^ast.File, proc_index_of_apd: []int, prev_procs: []u8 = nil, prev_ranges: [][2]int = nil, changed_procs: []bool = nil) -> bool {
 	ast_procs := resolve_ast_procs(p, file, proc_index_of_apd)
 	defer delete(ast_procs)
 	// enum name/value tables.
 	put_int_string_lists(w, p.enum_names)
 	put_int_u64_lists(w, p.enum_values)
 	persist.put_u32(w, u32(len(p.procs)))
+	scratch := persist.writer_make()
+	defer persist.writer_destroy(&scratch)
 	for &pr, i in p.procs {
+		if prev_ranges != nil && i < len(prev_ranges) && i < len(changed_procs) && !changed_procs[i] {
+			r0, r1 := prev_ranges[i][0], prev_ranges[i][1]
+			if r0 >= 0 && r1 >= r0 && r1 <= len(prev_procs) {
+				persist.put_raw(w, prev_procs[r0:r1])
+				continue
+			}
+		}
 		apd: ^ast.Proc
 		if i < len(ast_procs) {
 			apd = ast_procs[i]
 		}
-		if !proc_export(w, &pr, apd, file) {
+		resize(&scratch.buf, 0)
+		if !proc_export(&scratch, &pr, apd, file) {
 			if serialize_debug { fmt.eprintfln("checked export: proc %d (%q) refused (ast %v, defaults %d)", i, pr.name, apd != nil, len(pr.defaults)) }
 			return false
 		}
+		persist.put_u32(w, u32(len(scratch.buf)))
+		persist.put_raw(w, scratch.buf[:])
 	}
 	put_str_int_table(w, &p.proc_first_by_name)
 	put_str_int_table(w, &p.proc_count_by_name)
@@ -1177,10 +1195,20 @@ program_import :: proc(r: ^persist.Reader, p: ^Program, file: ^ast.File, proc_in
 		if ai := apd_of_proc[i]; ai >= 0 && file != nil && ai < len(file.procs) {
 			apd = &file.procs[ai]
 		}
-		if !proc_import(r, &p.procs[i], apd, file) {
+		// Each record is length-prefixed; import it from its own slice and
+		// require exact consumption so a corrupt length cannot desync the
+		// tables that follow.
+		rec_len := int(persist.get_u32(r))
+		if !r.ok || rec_len < 0 || rec_len > len(r.data) - r.off {
+			if serialize_debug { fmt.eprintfln("checked import: proc %d bad record length %d", i, rec_len) }
+			return false
+		}
+		sub := persist.reader_make(r.data[r.off:r.off + rec_len])
+		if !proc_import(&sub, &p.procs[i], apd, file) || !sub.ok || sub.off != rec_len {
 			if serialize_debug { fmt.eprintfln("checked import: proc %d (%q) failed", i, p.procs[i].name) }
 			return false
 		}
+		persist.skip(r, rec_len)
 	}
 	get_str_int_table(r, &p.proc_first_by_name)
 	if !pcheck(r, "proc_first_by_name") { return false }

@@ -100,6 +100,16 @@ put_bytes :: proc(w: ^Writer, s: []u8) {
 	}
 }
 
+// put_raw appends bytes verbatim (no length prefix): used to copy
+// previously serialized records into a new payload without re-serializing.
+put_raw :: proc(w: ^Writer, s: []u8) {
+	if len(s) == 0 {
+		return
+	}
+	b := w_raw(w, len(s))
+	copy(b, s)
+}
+
 put_pod_slice :: proc(w: ^Writer, s: []$T) {
 	put_u32(w, u32(len(s)))
 	if len(s) > 0 {

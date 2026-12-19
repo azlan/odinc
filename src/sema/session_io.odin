@@ -26,6 +26,18 @@ session_io_debug: bool
 // reparsed by the importer. Returns false when some part of the session has no
 // faithful representation (the caller falls back to a full check).
 session_export :: proc(s: ^Session, w: ^persist.Writer, table_data_out: ^[]u8 = nil) -> bool {
+	return session_export_impl(s, w, table_data_out, nil, nil, nil)
+}
+
+// session_export_delta is session_export with dirty-only procedure records:
+// procs whose changed flag is false are copied byte-for-byte from the
+// previous payload at prev_ranges[i] (see checked.program_export).
+session_export_delta :: proc(s: ^Session, w: ^persist.Writer, table_data_out: ^[]u8, prev_payload: []u8, prev_ranges: [][2]int, changed: []bool) -> bool {
+	return session_export_impl(s, w, table_data_out, prev_payload, prev_ranges, changed)
+}
+
+@(private)
+session_export_impl :: proc(s: ^Session, w: ^persist.Writer, table_data_out: ^[]u8, prev_payload: []u8, prev_ranges: [][2]int, changed: []bool) -> bool {
 	if s == nil || s.file == nil {
 		return false
 	}
@@ -66,7 +78,7 @@ tt_data, tt_err := types.export_table(&s.program.types, true)
 		persist.put_str(w, u.name)
 	}
 
-	if !checked.program_export(w, &s.program, s.file, s.proc_index_of_apd) {
+	if !checked.program_export(w, &s.program, s.file, s.proc_index_of_apd, prev_payload, prev_ranges, changed) {
 		if session_io_debug { fmt.eprintln("session export: checked program") }
 		return false
 	}
@@ -582,4 +594,96 @@ restore_generic_templates :: proc(s: ^Session, r: ^persist.Reader, file: ^ast.Fi
 		append_fast(&tt.generic_unions, types.Generic_Union_Info{name = name, poly_names = ud.poly_names, no_nil = ud.no_nil, shared_nil = ud.shared_nil, variants = ud.variants})
 	}
 	return true
+}
+
+// session_prev_proc_ranges walks a previous session payload (as written by
+// session_export) and returns the [start, end) byte ranges of its
+// length-prefixed procedure records, in payload coordinates. It mirrors
+// the export section order exactly and fails cleanly on any inconsistency;
+// callers fall back to a full export when it does.
+session_prev_proc_ranges :: proc(payload: []u8) -> (ranges: [][2]int, ok: bool) {
+	r := persist.reader_make(payload)
+	fail := proc(r: ^persist.Reader) -> bool { return !r.ok }
+	skip_str :: proc(r: ^persist.Reader) {
+		n := int(persist.get_u32(r))
+		if n < 0 {
+			r.ok = false
+			return
+		}
+		persist.skip(r, n)
+	}
+	_ = fail
+	n_apd := int(persist.get_u32(&r))
+	if !r.ok || n_apd < 0 || n_apd > 1 << 24 {
+		return nil, false
+	}
+	persist.skip(&r, n_apd * 8)
+	tt_len := int(persist.get_u32(&r))
+	if tt_len < 0 {
+		return nil, false
+	}
+	persist.skip(&r, tt_len)
+	n_gs := int(persist.get_u32(&r))
+	if !r.ok || n_gs < 0 || n_gs > 1 << 24 {
+		return nil, false
+	}
+	for _ in 0 ..< n_gs {
+		skip_str(&r)
+		persist.skip(&r, 2 + 24)
+		if !r.ok { return nil, false }
+	}
+	n_gu := int(persist.get_u32(&r))
+	if !r.ok || n_gu < 0 || n_gu > 1 << 24 {
+		return nil, false
+	}
+	for _ in 0 ..< n_gu {
+		skip_str(&r)
+		if !r.ok { return nil, false }
+	}
+	// enum_names: int -> []string
+	n_en := int(persist.get_u32(&r))
+	if !r.ok || n_en < 0 || n_en > 1 << 24 {
+		return nil, false
+	}
+	for _ in 0 ..< n_en {
+		persist.skip(&r, 8)
+		m := int(persist.get_u32(&r))
+		if !r.ok || m < 0 || m > 1 << 24 { return nil, false }
+		for _ in 0 ..< m {
+			skip_str(&r)
+			if !r.ok { return nil, false }
+		}
+	}
+	// enum_values: int -> []u64 (pod slices)
+	n_ev := int(persist.get_u32(&r))
+	if !r.ok || n_ev < 0 || n_ev > 1 << 24 {
+		return nil, false
+	}
+	for _ in 0 ..< n_ev {
+		persist.skip(&r, 8)
+		m := int(persist.get_u32(&r))
+		if !r.ok || m < 0 || m > 1 << 24 { return nil, false }
+		persist.skip(&r, m * 8)
+		if !r.ok { return nil, false }
+	}
+	n_procs := int(persist.get_u32(&r))
+	if !r.ok || n_procs < 0 || n_procs > 1 << 24 {
+		return nil, false
+	}
+	out := make([dynamic][2]int, 0, n_procs)
+	for i in 0 ..< n_procs {
+		start := r.off
+		rec_len := int(persist.get_u32(&r))
+		if !r.ok || rec_len < 0 || rec_len > len(payload) - r.off {
+			delete(out)
+			return nil, false
+		}
+		append(&out, [2]int{start, r.off + rec_len})
+		persist.skip(&r, rec_len)
+		if !r.ok {
+			delete(out)
+			return nil, false
+		}
+	}
+	return out[:], r.ok
 }
