@@ -43,7 +43,7 @@ while).
 | `v*_*`, `wv*_*`, `bv*_*` | short SIMD vectors (8/16 bytes) | SSEUP packing: the upper eightbyte of a vector shares the XMM register of the lower one; odinc assigned it the next XMM register | fixed |
 | `s_i8_c64` | `struct { int8_t f0; float _Complex f1; }` | complex64 marked only its first f32 eightbyte | fixed |
 | `off_q64` | `struct { int8_t a; struct { _Float16 x,y,z,w; } q; }` | quaternion64 marked one eightbyte instead of each 2-byte component | fixed |
-| `oam`, `oamt`, `mfa2` | fields with `aligned(16)` / `packed, aligned(2)` | not an ABI-classification bug: `#min_field_align`/`#max_field_align` are parsed and discarded by odinc, so the struct layout itself differs (8/4 vs 32/16) | feature gap, not fixed |
+| `oam`, `oamt`, `mfa2` | fields with `aligned(16)` / `packed, aligned(2)` | `#min_field_align`/`#max_field_align` were parsed and discarded, so the struct layout differed (8/4 vs 32/16) | fixed (layout) |
 | `pk` | `struct __attribute__((packed))` | passes now (was a leftover from the stack-alignment fix) | fixed |
 
 
@@ -71,6 +71,20 @@ keeps the runner busy, or the remaining mismatches drive a long loop).
   aligned struct and the padding-only eightbyte; `abi_vector_packing` covers
   whole-vector, vector-in-struct and mixed vector/float/int cases against the
   local C compiler.
+
+## Struct field alignment
+
+`#min_field_align`/`#max_field_align` (and `#field_align`, the deprecated
+spelling of the minimum that the oracle warns about) are carried on
+`ast.Struct_Decl` and applied during layout: each field's natural alignment is
+clamped into `[min, max]`, the struct alignment is the maximum clamped field
+alignment (at least the minimum, so an empty struct still takes it) and
+`#align` raises it. `#packed` together with either tag, non-power-of-2 values,
+`min > max` and an `#align` outside `[min, max]` are diagnosed with the
+oracle's messages. Generic structs carry the evaluated values in
+`types.Generic_Struct_Info`. The tags apply to named struct declarations only:
+an anonymous struct type expression does not carry `#align` or field alignment
+(a pre-existing gap).
 
 ## A separate testing-runner problem
 

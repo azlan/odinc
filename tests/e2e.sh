@@ -2248,6 +2248,50 @@ export_c_data
 f16_c_abi
 abi_stack_layout
 abi_vector_packing
+build_and_run field_align_layout 42 'package main
+S1 :: struct #min_field_align(16) { a: i8, b: i32 }
+S2 :: struct #max_field_align(2) { a: i8, b: i32, c: i64 }
+S3 :: struct #align(32) #min_field_align(16) { a: i8, b: i32 }
+S4 :: struct #min_field_align(8) { a: i8, arr: [3]i16 }
+S5 :: struct #min_field_align(16) { }
+R1 :: struct #raw_union #min_field_align(16) { a: i8, b: i32 }
+G1 :: struct($T: typeid) #min_field_align(16) { a: T, b: i32 }
+main :: proc() -> int {
+	if size_of(S1) != 32 || align_of(S1) != 16 { return 1 }
+	if size_of(S2) != 14 || align_of(S2) != 2 { return 2 }
+	if size_of(S3) != 32 || align_of(S3) != 32 { return 3 }
+	if size_of(S4) != 16 || align_of(S4) != 8 { return 4 }
+	if size_of(S5) != 0 || align_of(S5) != 16 { return 5 }
+	if size_of(R1) != 16 || align_of(R1) != 16 { return 6 }
+	if size_of(G1(i64)) != 32 || align_of(G1(i64)) != 16 { return 7 }
+	s: S1
+	if int(uintptr(&s.b) - uintptr(&s)) != 16 { return 8 }
+	return 42
+}'
+
+expect_reject field_align_min_gt_max "#min_field_align(16) is defined to be greater than #max_field_align(4)" 'package main
+A :: struct #min_field_align(16) #max_field_align(4) { a: i8 }
+main :: proc() {}'
+
+expect_reject field_align_below_min "#align(1) is defined to be less than #min_field_align(16)" 'package main
+B :: struct #align(1) #min_field_align(16) { a: i8 }
+main :: proc() {}'
+
+expect_reject field_align_above_max "#align(32) is defined to be greater than #max_field_align(2)" 'package main
+E :: struct #align(32) #max_field_align(2) { a: i8 }
+main :: proc() {}'
+
+expect_reject field_align_min_pow2 "#min_field_align must be a power of 2, got 3" 'package main
+C :: struct #min_field_align(3) { a: i8 }
+main :: proc() {}'
+
+expect_reject field_align_max_pow2 "#max_field_align must be a power of 2, got 0" 'package main
+D :: struct #max_field_align(0) { a: i8 }
+main :: proc() {}'
+
+expect_reject field_align_packed_min "'#min_field_align' cannot be applied with '#packed'" 'package main
+F :: struct #packed #min_field_align(16) { a: i8, b: i32 }
+main :: proc() {}'
 build_and_run string_len_local 5 'package main
 main :: proc() -> int { s := "hello"; return len(s) }'
 
