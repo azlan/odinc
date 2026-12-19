@@ -5,7 +5,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ODIN="${ODIN:-odin}"
 # Keep the test suite from populating the user's incremental cache; the cache
 # itself is exercised explicitly below with a temporary cache directory.
+# ODINC_CACHE from the caller's shell would change which features those tests
+# see, so start from the default (all).
 export ODINC_NO_CACHE=1
+unset ODINC_CACHE
 
 # Bound every child: a hung compiler or test binary must fail the run, not
 # wedge the machine. The CPU-time limit also kills a spinning process; the wall
