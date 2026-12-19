@@ -1,6 +1,12 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.57 complete (indirect calls are SSA-emitted again, with one
+Status: M8.63 makes every huge sema procedure SSA-emittable: `For_Map`,
+`For_String`, `make` of a map, container `clear`, spread `append`, 128-bit
+integer shifts/multiply/division and `context`-typed loads are lowered, so
+`check_expr_impl`, `check_impl`, `const_eval_expr` and `check_stmt` are all
+SSA-emitted (they were all direct before). The SSA self-host chain is
+currently BLOCKED by a miscompile in the SSA-emitted `check_impl` (see the
+M8.63 evidence); the default direct backend is unaffected. M8.57 complete (indirect calls are SSA-emitted again, with one
 documented limitation that keeps the known-miscompiled sort-network shape on
 the direct emitter; the self-host chain is byte-identical again). M8.58 did
 not reproduce the bug outside the sort network; M8.59 froze a stable repro;
@@ -131,6 +137,24 @@ Covered operations (one-word `Int` and `Float` value classes):
 - map operations: `m[k]` (value and address forms), the `v, ok := m[k]`
   pair, `k in m`, `m[k] = v`, `delete_key`, `clear` and `len`, through the
   runtime helpers with the packed-cell address math of the direct emitter;
+  `make(map[K]V[, allocator])` (a zeroed Raw_Map header carrying the
+  allocator) and `for k, v in m` (the table walk: slot order, empty and
+  tombstoned slots skipped, key/value by copy or `&` reference, `break` to
+  the exit and `continue` to the increment block);
+- `for c, i in s` over UTF-8 strings, cstrings and pointers to them: the
+  direct emitter's rune decoder (lead/continuation validation, overlong and
+  surrogate rejection, malformed bytes as U+FFFD with width one), `c` the
+  rune and `i` the byte index; 16-bit (string16/cstring16) iteration still
+  falls back;
+- 128-bit integer pairs in arithmetic beyond the selector's word ops, word
+  by word like the direct emitter: shifts by a constant or a dynamic count
+  (saturating at 128, signed right shifts fill the sign), multiplication
+  (low 128 bits), division/remainder/modulo (a restoring long division with
+  signed sign fixups; a zero divisor faults like the hardware divide error),
+  and complement/negation;
+- spread `append(&d, s...)` for dynamic arrays (the source header is read
+  before the grow and its bytes copied after the length), and `clear` of
+  slices, dynamic arrays and SOA containers (the length word is zeroed);
 - static `type_info_of(T)` as a patched Type_Info address, `len` of maps,
   bool <-> integer conversions through the one-byte representation, and nil
   comparison of map/dynamic-array headers (their data word);
@@ -164,8 +188,9 @@ context register). Foreign procedures themselves are still rejected by
 lowering.
 
 F16 arithmetic, bit-set masking beyond the integer-view forms, dynamic type
-info (a runtime type id), foreign calls, atomics, spread and fixed-capacity
-append, or-else, `for` over strings, indirect calls, map literals, builtin stub
+info (a runtime type id), foreign calls, atomics, fixed-capacity append,
+or-else, `for` over 16-bit strings, indirect calls with stack-passed
+aggregate arguments, map literals, builtin stub
 (`__builtin$*`) and simd/matrix procedures, and
 anything else the IR lowering does not support fall back today. Aggregate
 hashing is not covered either; matrix/quaternion/simd equality is outside
@@ -230,7 +255,8 @@ the SSA backend; the direct emitter is untouched.
 The pipeline is fixed: mem2reg once, then at most 3 rounds of
 `const_fold -> copy_prop -> gvn -> store_forward -> block_cleanup -> dce`,
 stopping when a round changes nothing. `ODINC_IR_VERIFY=1` runs the IR verifier after every pass;
-`ODINC_IR_DUMP=1` prints the textual IR after every pass. `-show-timings`
+`ODINC_IR_DUMP=1` prints the textual IR after every pass (a procedure-name
+substring in `ODINC_IR_DUMP_PROC` narrows the dump). `-show-timings`
 reports the totals on a second `ssa passes:` line.
 
 ## Register allocation (M8.3)
@@ -452,6 +478,98 @@ first) operand into the instruction's memory form; the fold count is reported
 as `folded reload(s)`.
 
 ## Evidence
+
+### M8.63 evidence
+
+**Goal.** The four huge sema procedures (`check_expr_impl`, `check_impl`,
+`const_eval_expr`, `check_stmt`; direct frames of 306 KB, 289 KB, 136 KB and
+83 KB at main) were the last large direct-emitted compiler procedures. They
+fell back because IR lowering rejected one construct each, and every fix
+uncovered the next: `For_Map` (check_expr_impl, check_impl), `For_String`
+(const_eval_expr), `make` of a Map (check_stmt), then pair arithmetic,
+`clear`, spread append, a multi-result call in single-value position and
+`context`-typed loads.
+
+**Result.** All four are SSA-emitted (4/4, was 0/4). SSA self-build coverage
+moves from 2965 emitted / 885 fell back to 3314 emitted / 552 fell back (the
+remaining fallbacks are the documented per-procedure gaps). SSA-emitting the
+huge procedures costs: the SSA self-build takes ~8 minutes and peaks at ~9 GB
+RSS (the register allocator's per-block live sets over a very large function),
+so run the SSA chain alone on a quiet machine with `ulimit -s 262144` and
+enough free memory (a parallel build on a shared machine can be OOM-killed).
+
+**Lowered in this round** (all in `src/ir/lower.odin`):
+
+- `For_Map` (the direct emitter's walk): data word from the map handle, cap
+  from its low six bits, key/value/hash region bases from the packed-cell
+  layout, then one slot at a time - empty and tombstoned (MSB) hashes skipped,
+  key/value bound by copy (`Blit`) or by reference (the cell address stored
+  into the loop local), `continue` to the increment block and `break` to the
+  exit.
+- `For_String`: the direct decoder ported byte for byte for the u8 encoding
+  (string, cstring, pointer to string/cstring), including the strlen walk and
+  the U+FFFD/width-1 rule; `string16` iteration fails with "for over a utf-16
+  string".
+- `make` of a Map: a zeroed 32-byte Raw_Map header with the explicit or
+  context allocator at `{16 + proc_off, 16 + data_off}`; no allocator leaves
+  the header zeroed, the direct emitter's behavior.
+- `clear` of the non-map containers: the length word at offset 8, or the
+  SOA/fixed-capacity length field.
+- Spread `append(&d, s...)`: the source header is read before the grow and
+  its bytes copied after the current length (no overlap staging yet; the
+  direct emitter copies an aliasing source aside).
+- 128-bit pairs: shifts (constant and dynamic counts), multiply, division/
+  remainder/modulo and complement/negation, word by word as the direct
+  emitter does, so `i128`/`u128` arithmetic lowers instead of falling back.
+- `{}` set literals with a non-bit-set composite type (zeroed object/words).
+- A multi-result call in single-value position (`single_optional`: the first
+  result is the value, the optional allocator error is dropped).
+
+**Selector/encoder fixes.** `.Context` (the runtime's 8-byte pointer-sized
+`context` placeholder) is accepted as a memory kind and moved as one word
+(`ssa_select.odin`, `module_emit.odin`); a `.Global` of a memory class yields
+its address like a local (it used to `Load` the whole aggregate); the selector
+failure messages name the offending type/value.
+
+**Corpus.** Three new pair cases in `src/ir/lower_test.odin` -
+`for_map_iteration` (order-dependent fold, hit and miss, deleted keys, `&`
+value binding, `for _ in m`), `for_string_iteration` (ASCII, a 3-byte UTF-8
+rune, a malformed lead byte) and `make_map` (with and without an explicit
+allocator, insert/lookup/delete) - plus `test_for_map_string_make_lower`,
+which asserts the lowering state of the loop/make procedures. 128-bit
+arithmetic was differentially checked against the direct emitter over
+signed/unsigned division, remainder, modulo, shifts (0/1/63/64/65/127),
+multiply, negate and complement (all outputs identical).
+
+**Validation.**
+
+- `src/ir` 33/33 and `src/backend/x64` 66/66 with `ODINC_SSA_VERIFY=1` and
+  `ODINC_IR_VERIFY=1` (the pair cases build through `ODINC_BIN`).
+- Fuzz 300/0 (seed 42).
+- The merged official crypto suite under `-backend:ssa`: PASSED 57,
+  `test_argon2id` included.
+- Full `tests/run.sh`: e2e 917 passed, 1 failed - only the load-flaky
+  `check_bst_under_150ms` timing gate (198 ms on a machine loaded by other
+  agents); the export-data differential is OK.
+- **Open blocker: the SSA self-host chain.** g1 builds g2 (`-backend:ssa`),
+  but g2 segfaults checking even a one-procedure program, so g2 -> g3 and the
+  `g2 == g3` comparison cannot run. The SSA compiler at the parent commit
+  (before this round) compiles the same program fine, so the regression comes
+  from the newly SSA-emitted procedures. Isolation: with `ODINC_SSA_ONLY=
+  check_impl` (only `check_impl` SSA, everything else direct) g2 still
+  segfaults, and `ODINC_SSA_VERIFY=1` is clean for it, so the fault is a
+  semantic miscompile inside `check_impl`'s SSA emission, not an allocation
+  invariant and not a callee. It reproduces under both allocators
+  (`-ssa-regalloc:spill`) and with `-ssa-passes:off`. The faulting machine
+  instruction is a one-byte load whose string/slice base is `{nil, 0}` while
+  the loop guard compared a different slice's length (an emit-map lookup
+  places it in `check_impl`). Along the way the IR verifier found two real
+  lowering bugs in `append` (both fixed here): the allocator-error phi was
+  placed after the block's instructions and listed a stale second
+  predecessor, and `lower_copy_bytes` built `Add`/`Load`/`Store` with
+  mismatched operand types. The IR verifier now reports only
+  type-mismatched stores into `alloca_raw` slots (untyped but correctly
+  sized) for `check_impl`.
 
 - **Differential**: the 26 cases of `src/ir/lower_test.odin` (the same list
   the IR interpreter validates) are compiled with `-backend:ssa` under both
