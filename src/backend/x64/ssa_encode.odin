@@ -642,6 +642,8 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		gp = mgp(.RAX, .RCX)
 	case .Popcnt:
 		gp = mgp(.RAX, .RCX)
+	case .Bswap:
+		gp = mgp(.RAX, .RCX)
 	case .Cmp:
 		gp = mgp(.RAX, .RCX)
 	case .UCmp:
@@ -1502,6 +1504,11 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_popcount(s, inst)
 		enc_store_gp(s, inst.dst, .RAX)
 
+	case .Bswap:
+		enc_load_gp(s, inst.a, .RAX)
+		enc_byte_swap(s, inst)
+		enc_store_gp(s, inst.dst, .RAX)
+
 	case .Abort:
 		// write(2, msg, imm); exit(1); ud2 - the message was placed in
 		// .rodata by the Const_Str operand's Rodata_Addr.
@@ -1631,6 +1638,22 @@ enc_popcount :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		and_r64_r64(e, .RAX, .RCX)
 	}
 	popcnt_r64_r64(e, .RAX, .RAX)
+	if kind := types.kind_of(&s.m.program.types, inst.type); is_int_scalar_kind(kind) {
+		emit_normalize_rax(e, kind)
+	}
+}
+
+// enc_byte_swap reverses RAX's bytes within the operand width (the direct
+// emitter's Byte_Swap): bswap then shift down when narrower than 64 bits.
+@(private)
+enc_byte_swap :: proc(s: ^M_Encoder, inst: ^M_Instr) {
+	e := &s.m.e
+	bswap_r64(e, .RAX)
+	bits := types.size_of(&s.m.program.types, inst.type) * 8
+	if bits > 0 && bits < 64 {
+		mov_r64_imm64(e, .RCX, u64(64 - bits))
+		shr_r64_cl(e, .RAX)
+	}
 	if kind := types.kind_of(&s.m.program.types, inst.type); is_int_scalar_kind(kind) {
 		emit_normalize_rax(e, kind)
 	}

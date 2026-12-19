@@ -61,6 +61,7 @@ M_Op :: enum u8 {
 	Add, Sub, Adc, Sbb, IMul, MulHi, Div, Rem, And, Or, Xor, Shl, Shr, Sar, Neg, Not,
 	Clz, Ctz, // count leading/trailing zeros within type2's bit width
 	Popcnt,   // count one bits within type2's bit width
+	Bswap,    // reverse the operand's bytes within its bit width
 	Elem_Ptr, // dst = a + b*size + align
 
 	// Float ALU.
@@ -251,6 +252,7 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Clz: return "clz"
 	case .Ctz: return "ctz"
 	case .Popcnt: return "popcnt"
+	case .Bswap: return "bswap"
 	case .Elem_Ptr: return "elem_ptr"
 	case .FAdd: return "fadd"
 	case .FSub: return "fsub"

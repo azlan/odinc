@@ -425,6 +425,15 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 			count += 1
 		}
 		return reg_int(it, inst.type, count), true
+	case .Byte_Swap:
+		v := arg(values, args, 0).i
+		bits := types.size_of(it.m.tt, inst.type) * 8
+		bytes := bits / 8
+		res := u64(0)
+		for i in 0 ..< bytes {
+			res = (res << 8) | ((v >> (8 * u64(i))) & 0xff)
+		}
+		return reg_int(it, inst.type, res), true
 	case .FAdd:
 		return reg_float(it, inst.type, arg(values, args, 0).f + arg(values, args, 1).f), true
 	case .FSub:

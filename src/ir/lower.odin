@@ -525,7 +525,10 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 					ret(&l.b, zero_mem_value(&l, rt))
 					l.terminated = true
 				case:
-					return false, fmt.aprintf("procedure falls off the end")
+					// A never-returning (`-> !`) procedure: falling off the
+					// end is unreachable and unobservable.
+					unreachable(&l.b)
+					l.terminated = true
 				}
 			}
 		} else if len(pd.returns) == 0 {
@@ -853,7 +856,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 			}
-			if len(stmt.locals) != len(returns) && !(stmt.exprs[0].single_optional && len(stmt.locals) == 1) {
+			if len(stmt.locals) != len(returns) && !(stmt.exprs[0].single_optional && len(stmt.locals) == 1) && !drops_optional_result(l, stmt.exprs[0], len(stmt.locals)) {
 				lower_fail(l, "multi-return initialization count mismatch")
 				return
 			}
@@ -985,6 +988,28 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				return
 			}
 			store(&l.b, addr, coerce_value_type(l, v, stmt.lhs.type))
+		} else if (stmt.assign_op == .LAnd || stmt.assign_op == .LOr) && types.kind_of(l.tt, stmt.lhs.type) == .Bool {
+			// Short-circuit compound assignment: evaluate the right side only
+			// when the old value does not already decide the result (the
+			// direct emitter's test + conditional store).
+			old := load(&l.b, addr, stmt.lhs.type)
+			eval_bb := create_block(&l.b)
+			done_bb := create_block(&l.b)
+			if stmt.assign_op == .LAnd {
+				cond_br(&l.b, old, eval_bb, done_bb)
+			} else {
+				cond_br(&l.b, old, done_bb, eval_bb)
+			}
+			switch_block(&l.b, eval_bb)
+			l.terminated = false
+			v := lower_expr(l, stmt.expr)
+			if l.failed {
+				return
+			}
+			store(&l.b, addr, v)
+			br(&l.b, done_bb)
+			switch_block(&l.b, done_bb)
+			l.terminated = false
 		} else {
 			old := load(&l.b, addr, stmt.lhs.type)
 			rhs := lower_expr(l, stmt.expr)
@@ -1048,7 +1073,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 			}
-			if len(addrs) != len(returns) && !(stmt.exprs[0].single_optional && len(addrs) == 1) {
+			if len(addrs) != len(returns) && !(stmt.exprs[0].single_optional && len(addrs) == 1) && !drops_optional_result(l, stmt.exprs[0], len(addrs)) {
 				lower_fail(l, "multi-return assignment count mismatch")
 				return
 			}
@@ -2330,6 +2355,17 @@ lower_error_ok_cond :: proc(l: ^Lowerer, err_type: types.ID, err_val: Value_ID) 
 		zero := const_int(&l.b, tag_ty, 0)
 		return icmp(&l.b, .Eq, types.BOOL, tag_v, zero)
 	}
+	if cls == .Mem {
+		// Any other aggregate error (a dynamic array, map, struct, ...) is
+		// nil when its header words are zero, the direct emitter's OR test
+		// bounded by the object's size.
+		word := load(&l.b, field_ptr(&l.b, err_val, 0, types.add_pointer(tt, types.U64)), types.U64)
+		if types.size_of(tt, base) >= 16 {
+			hi := load(&l.b, field_ptr(&l.b, err_val, 8, types.add_pointer(tt, types.U64)), types.U64)
+			word = binary(&l.b, .Or, types.U64, word, hi)
+		}
+		return icmp(&l.b, .Eq, types.BOOL, word, const_int(&l.b, types.U64, 0))
+	}
 	if cls == .Int {
 		actual_ty := l.fn.values[int(err_val)].type
 		zero := const_int(&l.b, actual_ty, 0)
@@ -2342,14 +2378,14 @@ lower_error_ok_cond :: proc(l: ^Lowerer, err_type: types.ID, err_val: Value_ID) 
 // lower_error_return_value converts the error value to the declared return
 // type of one result slot (boxing into a union variant when needed).
 @(private)
-lower_error_return_value :: proc(l: ^Lowerer, ret_type, err_type: types.ID, err_val: Value_ID) -> Value_ID {
+lower_error_return_value :: proc(l: ^Lowerer, ret_type, err_type: types.ID, err_val: Value_ID, err_index: int) -> Value_ID {
 	if ret_type == err_type {
 		return err_val
 	}
 	if types.kind_of(l.tt, resolve_distinct_type(l.tt, ret_type)) == .Union {
 		return lower_union_construct(l, ret_type, err_type, err_val)
 	}
-	lower_failf(l, "or_return error type does not match result type")
+	lower_failf(l, "or_return error type does not match result type (%s vs %s, slot %d of %d)", types.name_of(l.tt, err_type), types.name_of(l.tt, ret_type), err_index, len(l.pd.returns))
 	return INVALID_VALUE
 }
 
@@ -2408,7 +2444,7 @@ lower_or_error_action :: proc(l: ^Lowerer, or_action: u8, err_type: types.ID, er
 			off := multi_return_slot_offset(tt, r.type, &cursor)
 			dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(tt, r.type))
 			if i == or_err_index {
-				val := lower_error_return_value(l, r.type, err_type, err_val)
+				val := lower_error_return_value(l, r.type, err_type, err_val, i)
 				if l.failed {
 					return
 				}
@@ -2466,7 +2502,7 @@ lower_or_error_action :: proc(l: ^Lowerer, or_action: u8, err_type: types.ID, er
 		return
 	}
 	ri := &l.pd.returns[0]
-	val := lower_error_return_value(l, ri.type, err_type, err_val)
+	val := lower_error_return_value(l, ri.type, err_type, err_val, 0)
 	if l.failed {
 		return
 	}
@@ -5140,6 +5176,12 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 			return INVALID_VALUE
 		}
 		return unary(&l.b, .Popcount, e.type, x)
+	case .Byte_Swap:
+		x = coerce_operand(l, x, e.type)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return unary(&l.b, .Byte_Swap, e.type, x)
 	case .Abs:
 		x = coerce_operand(l, x, e.type)
 		if l.failed {
@@ -6788,6 +6830,18 @@ multi_call_result_types :: proc(l: ^Lowerer, e: ^checked.Expr) -> (res: []types.
 		return res, true
 	}
 	return types.proc_data(l.tt, e.left.type).returns[:], false
+}
+
+// drops_optional_result reports whether a multi-result call `e` is used with
+// one fewer target than it returns results: legal only for an #optional_ok
+// callee, whose trailing optional error is discarded.
+@(private)
+drops_optional_result :: proc(l: ^Lowerer, e: ^checked.Expr, targets: int) -> bool {
+	if e.callee < 0 || e.callee >= len(l.program.procs) {
+		return false
+	}
+	callee := &l.program.procs[e.callee]
+	return callee.optional_ok && targets + 1 == len(callee.returns)
 }
 
 // lower_multi_call lowers a call with multiple results and returns the address

@@ -764,6 +764,12 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 	case .Clz:   sel_un(s, inst, .Clz)
 	case .Ctz:   sel_un(s, inst, .Ctz)
 	case .Popcount: sel_un(s, inst, .Popcnt)
+	case .Byte_Swap:
+		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) {
+			sel_pair_byte_swap(s, inst)
+			return
+		}
+		sel_un(s, inst, .Bswap)
 
 	case .SDiv, .UDiv, .SRem, .URem:
 		signed := inst.kind == .SDiv || inst.kind == .SRem
@@ -2161,6 +2167,20 @@ sel_pair_andnot :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Not, type = types.INT, dst = m_vreg(t), a = m_vreg_word(b, w)})
 		m_emit(s.mir, M_Instr{op = .And, type = types.INT, dst = m_vreg_word(v, w), a = m_vreg_word(a, w), b = m_vreg(t)})
 	}
+}
+
+// sel_pair_byte_swap reverses the bytes of a 2-word value: each word byte
+// swapped and the words exchanged (the direct emitter's 16-byte Byte_Swap).
+@(private)
+sel_pair_byte_swap :: proc(s: ^Sel, inst: ^ir.Inst) {
+	args := ir.inst_args(s.fn, inst)
+	v := sel_vreg(s, inst.result)
+	a := sel_vreg(s, args[0])
+	if s.failed {
+		return
+	}
+	m_emit(s.mir, M_Instr{op = .Bswap, type = types.U64, dst = m_vreg_word(v, 0), a = m_vreg_word(a, 1)})
+	m_emit(s.mir, M_Instr{op = .Bswap, type = types.U64, dst = m_vreg_word(v, 1), a = m_vreg_word(a, 0)})
 }
 
 // sel_bitset_word_bin applies a bitwise operation to a one-word bit set:

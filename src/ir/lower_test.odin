@@ -1044,6 +1044,19 @@ main :: proc() -> int {
 }`,
 		0,
 	},
+	{
+		// byte_swap reverses the bytes of the operand's storage width.
+		"byte_swap",
+		`package main
+main :: proc() -> int {
+	if byte_swap(u32(0x11223344)) != 0x44332211 { return 1 }
+	if byte_swap(u16(0x1234)) != 0x3412 { return 2 }
+	if byte_swap(u64(0x0102030405060708)) != 0x0807060504030201 { return 3 }
+	if byte_swap(u8(0xAB)) != 0xAB { return 4 }
+	return 0
+}`,
+		0,
+	},
 }
 
 @(test)
@@ -3151,6 +3164,44 @@ main :: proc() -> int {
 	w := neg(z)
 	if real(w) != 5.5 { return 1 }
 	if imag(w) != -6.25 { return 2 }
+	return 42
+}`,
+	},
+	{
+		// Short-circuit compound assignment: the right side runs only when
+		// the old value does not decide the result.
+		"lor_compound",
+		`package main
+count: int
+tick :: proc(b: bool) -> bool { count += 1; return b }
+main :: proc() -> int {
+	x := true
+	x ||= tick(false)
+	if count != 0 { return 1 }
+	if !x { return 2 }
+	y := false
+	y ||= tick(true)
+	if count != 1 { return 3 }
+	if !y { return 4 }
+	z := true
+	z &&= tick(false)
+	if count != 2 { return 5 }
+	if z { return 6 }
+	w := false
+	w &&= tick(true)
+	if count != 2 { return 7 }
+	if w { return 8 }
+	return 42
+}`,
+	},
+	{
+		// 2-word byte swap: each word reversed and the words exchanged.
+		"pair_byte_swap",
+		`package main
+swap :: #force_no_inline proc(x: u128) -> u128 { return byte_swap(x) }
+main :: proc() -> int {
+	if swap(0x1122334455667788_99aabbccddeeff00) != 0x00ffeeddccbbaa99_8877665544332211 { return 1 }
+	if byte_swap(u128(0x00000000000000FF_0000000000000000)) != 0x0000000000000000_FF00000000000000 { return 2 }
 	return 42
 }`,
 	},
