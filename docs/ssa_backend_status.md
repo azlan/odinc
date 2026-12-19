@@ -702,6 +702,45 @@ Evidence:
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
 
+### M8.64 evidence
+
+**Fallback-set reduction.** The per-procedure fallback reasons
+(`ODINC_SSA_DEBUG`, grouped from the `ssa lower failed:`/`ssa select failed:`
+lines) were swept and the largest remaining lowering/selection gaps that do
+not need the concurrent map work were closed:
+
+- `count_ones` lowers to a new `Popcount` IR op (MIR `Popcnt`: mask to the
+  operand width, `popcnt`, normalize), with interpreter support.
+- A multi-result call with an optional trailing result (`#optional_ok` /
+  `#optional_allocator_error`, e.g. `x := strings.clone(s)`) is lowered
+  through the hidden result buffer and keeps its first result - the direct
+  emitter's `single_optional` rule - both as an expression and in a
+  one-target declaration/assignment. A call statement whose results are all
+  discarded (`write_string(...)` alone) invokes the same buffer ABI.
+- One-word bit sets load and store as their storage integer (masked to the
+  set's range on every load, like the direct emitter) and `+`/`-`/`&`/`|`/`~`
+  are set union/difference/intersection on the word.
+- The `context` word type (the runtime's pointer-sized context handle) loads
+  and stores as a plain word.
+- An aggregate global's value is its address, like a local's - this removed
+  every remaining "load of unsupported type".
+- `any{data, id}` literals build the header pair directly (`any{x}` boxes
+  through the existing any-construction rule), `clear(&dyn)`/`clear(s)`
+  zeroes the length word, and `lower_addr` materializes a temporary for a
+  non-lvalue base (`f().field`, `[N]T{...}[i]`).
+- 2-word `mul` (the low 128 bits; the high half comes from a new `MulHi` MIR
+  op) and 2-word `neg` (`~x + 1` with the carry chained) are selected.
+
+Coverage (`ssa emit:` lines under `ODINC_SSA_DEBUG`): bst 207 -> 254 emitted
+of 1147 procedures; self-host odinc 3219 -> 3527 emitted (the compiler source
+itself grew by 8 procedures from this work; fallbacks 2058 -> 1758). The
+remaining top fallbacks are the concurrent map work (make-of-map 102,
+for-map 42), append with spread 37, explicit-allocator make/free 32, 2-word
+shifts 31, dynamic `type_info_of` 16 and the `[]Allocator` set literals 9.
+
+New corpus cases: `count_ones` (interpreter), `single_optional_call`,
+`bitset_load_store`, `pair_mul` (pair differential).
+
 ### M8.61 evidence
 
 Walking the comparator upward with the M8.59 frozen repro: entry breakpoints
