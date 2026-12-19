@@ -614,6 +614,16 @@ divss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x5E, u
 movss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x10, u8(dst), u8(src), false) }
 movsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x10, u8(dst), u8(src), false) }
 
+// movhps xmm, m64: load 8 bytes into the upper half of the XMM register.
+movhps_xmm_m64 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) {
+	emit_sse_mem(e, 0, 0x16, u8(dst), base, disp, false)
+}
+
+// movhps m64, xmm: store the upper half of the XMM register.
+movhps_m64_xmm :: proc(e: ^Emitter, base: Reg, disp: i32, src: Xmm) {
+	emit_sse_mem(e, 0, 0x17, u8(src), base, disp, false)
+}
+
 // SSE arithmetic with a memory source [base + disp] (second operand).
 addsd_xmm_m64 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) { emit_sse_mem(e, 0xF2, 0x58, u8(dst), base, disp, false) }
 subsd_xmm_m64 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) { emit_sse_mem(e, 0xF2, 0x5C, u8(dst), base, disp, false) }

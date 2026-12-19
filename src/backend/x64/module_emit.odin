@@ -961,11 +961,9 @@ Arg_Location :: struct {
 	// arguments use float_reg/reg_start; integer, string, and slice words use
 	// word_reg with word_is_float false.
 	word_is_float: [2]bool,
+	// Upper half of the same XMM register as the preceding word (SSEUP).
+	word_high: [2]bool,
 	word_reg: [2]int,
-	// Foreign 16-byte vector arguments live in one XMM register (SysV vector
-	// class), not split across eightbyte registers like internal aggregates.
-	is_vec: bool,
-	vec_reg: int,
 }
 @(private)
 Call_Layout :: struct {
@@ -978,11 +976,12 @@ Call_Layout :: struct {
 }
 
 @(private)
-Eightbyte_Class :: enum u8 { None, Integer, SSE }
+Eightbyte_Class :: enum u8 { None, Integer, SSE, SSEUP }
 
 // SysV merge rule: INTEGER dominates SSE when fields of different classes share
-// an eightbyte. Our supported layouts never require MEMORY classification for
-// <=16-byte aggregates.
+// an eightbyte; SSEUP merges with SSE into SSE (the eightbyte holds float data
+// in its low half). Our supported layouts never require MEMORY classification
+// for <=16-byte aggregates.
 @(private)
 merge_eightbyte_class :: proc(existing, incoming: Eightbyte_Class) -> Eightbyte_Class {
 	if existing == .None {
@@ -1063,13 +1062,18 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 			mark_eightbyte_class(classes, base + udata.tag_offset, .Integer)
 		}
 	case .Quaternion64:
-		// Four f16 components: all SSE, like the wider quaternions.
-		mark_eightbyte_class(classes, base, .SSE)
+		// Four f16 components (8 bytes): mark every component's eightbyte so a
+		// quaternion straddling an eightbyte boundary is classified fully.
+		for i in 0 ..< 4 {
+			mark_eightbyte_class(classes, base + i * 2, .SSE)
+		}
 	case .Quaternion128, .Quaternion256:
 		mark_eightbyte_class(classes, base, .SSE)
 		mark_eightbyte_class(classes, base + 8, .SSE)
 	case .Complex64:
+		// Two f32 components: they can sit in different eightbytes.
 		mark_eightbyte_class(classes, base, .SSE)
+		mark_eightbyte_class(classes, base + 4, .SSE)
 	case .Complex128:
 		mark_eightbyte_class(classes, base, .SSE)
 		mark_eightbyte_class(classes, base + 8, .SSE)
@@ -1083,8 +1087,11 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 			if words < 1 {
 				words = 1
 			}
-			for w in 0 ..< words {
-				mark_eightbyte_class(classes, base + w * 8, .SSE)
+			// A vector's first eightbyte is SSE; every further eightbyte is
+			// the upper half (SSEUP) of the same register.
+			mark_eightbyte_class(classes, base, .SSE)
+			for w in 1 ..< words {
+				mark_eightbyte_class(classes, base + w * 8, .SSEUP)
 			}
 		}
 	case .String, .Slice, .Any, .Soa_Pointer:
@@ -1132,6 +1139,53 @@ stack_arg_off :: proc(tt: ^types.Table, id: types.ID, stack_bytes: int) -> int {
 	return align_up_int(stack_bytes, align)
 }
 
+// Abi_Word is one eightbyte's register assignment inside an aggregate.
+// `reg` is the index within its bank (integer or SSE); `high` marks the upper
+// half of the same XMM register as the preceding word (SSEUP).
+@(private)
+Abi_Word :: struct {
+	is_float: bool,
+	high: bool,
+	reg: int,
+}
+
+// map_aggregate_words assigns each eightbyte of a classified aggregate to its
+// register bank slot following the SysV SSEUP rule: the upper eightbyte of a
+// vector shares the XMM register of the lower one, unless no SSE register was
+// used yet (then it starts a new one). Returns the per-word map and how many
+// integer / SSE registers the aggregate consumes.
+@(private)
+map_aggregate_words :: proc(classes: [2]Eightbyte_Class, words: int) -> (out: [2]Abi_Word, int_regs: int, sse_regs: int) {
+	last_sse := -1
+	for w in 0 ..< words {
+		o := Abi_Word{reg = -1}
+		switch classes[w] {
+		case .SSE:
+			o.is_float = true
+			o.reg = sse_regs
+			last_sse = sse_regs
+			sse_regs += 1
+		case .SSEUP:
+			o.is_float = true
+			if last_sse >= 0 {
+				o.reg = last_sse
+				o.high = true
+			} else {
+				o.reg = sse_regs
+				last_sse = sse_regs
+				sse_regs += 1
+			}
+		case .Integer:
+			o.reg = int_regs
+			int_regs += 1
+			last_sse = -1
+		case .None:
+		}
+		out[w] = o
+	}
+	return
+}
+
 // SysV AMD64 argument classification. Scalar integers and strings/slices use
 // the integer register bank; scalar floats use XMM0-XMM7; <=16-byte aggregates
 // classify each eightbyte into the integer or SSE bank. If all needed registers
@@ -1171,48 +1225,30 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 				stack_bytes = off + 16
 			}
 		} else if k == .Struct || k == .Array || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic || k == .Map || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 || k == .Soa || k == .Matrix {
-			if is_foreign && k == .Simd && size == 16 {
-				if xmm_used < 8 {
-					loc := Arg_Location{kind = .Register, words = 2, size = 16, is_vec = true, vec_reg = xmm_used}
-					loc.word_is_float[0] = true
-					locations[i] = loc
-					xmm_used += 1
-				} else {
-					off := stack_arg_off(tt, id, stack_bytes)
-					locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = 2, size = 16}
-					stack_bytes = off + 16
-				}
-			} else if size > 16 {
+			if size > 16 {
 				off := stack_arg_off(tt, id, stack_bytes)
 				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = (size + 7) / 8, size = size}
 				stack_bytes = off + align_up_int(size, 8)
 			} else {
 				classes, words := classify_aggregate(tt, id)
-				int_words := 0
-				sse_words := 0
-				for w in 0 ..< words {
-					if classes[w] == .SSE {
-						sse_words += 1
-					} else if classes[w] == .Integer {
-						int_words += 1
-					}
-				}
+				words_map, int_words, sse_words := map_aggregate_words(classes, words)
 				if reg_used + int_words <= len(ARG_REGS) && xmm_used + sse_words <= 8 {
 					loc := Arg_Location{kind = .Register, words = words, size = size}
 					for w in 0 ..< words {
-						if classes[w] == .SSE {
-							loc.word_is_float[w] = true
-							loc.word_reg[w] = xmm_used
-							xmm_used += 1
-						} else if classes[w] == .Integer {
-							loc.word_is_float[w] = false
-							loc.word_reg[w] = reg_used
-							reg_used += 1
-						} else {
+						wm := words_map[w]
+						if wm.reg < 0 {
 							// Padding: consumes no register.
 							loc.word_reg[w] = -1
+						} else if wm.is_float {
+							loc.word_is_float[w] = true
+							loc.word_high[w] = wm.high
+							loc.word_reg[w] = xmm_used + wm.reg
+						} else {
+							loc.word_reg[w] = reg_used + wm.reg
 						}
 					}
+					xmm_used += sse_words
+					reg_used += int_words
 					locations[i] = loc
 				} else {
 					off := stack_arg_off(tt, id, stack_bytes)
@@ -1640,10 +1676,6 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			continue
 		}
 		src_disp := -i32(stage_offsets[i])
-		if loc.is_vec {
-			movups_xmm_m128(e, Xmm(u8(loc.vec_reg)), .RBP, src_disp)
-			continue
-		}
 		if loc.float_reg {
 			arg_kind := types.kind_of(tt, arg_types[i])
 			xmm := Xmm(u8(loc.reg_start))
@@ -1661,8 +1693,12 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 					continue
 				}
 				if loc.word_is_float[w] {
-					mov_r64_m64(e, .RAX, .RBP, src_disp + i32(w * 8))
-					movq_xmm_r64(e, Xmm(u8(loc.word_reg[w])), .RAX)
+					if loc.word_high[w] {
+						movhps_xmm_m64(e, Xmm(u8(loc.word_reg[w])), .RBP, src_disp + i32(w * 8))
+					} else {
+						mov_r64_m64(e, .RAX, .RBP, src_disp + i32(w * 8))
+						movq_xmm_r64(e, Xmm(u8(loc.word_reg[w])), .RAX)
+					}
 				} else {
 					mov_r64_m64(e, ARG_REGS[loc.word_reg[w]], .RBP, src_disp + i32(w * 8))
 				}
@@ -1770,9 +1806,9 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		return ret_temp_off
 	}
 
-	// Return values of aggregate type arrive in rax:rdx (or just rax for <=8
-	// bytes); materialize them in a frame temp so aggregate expressions evaluate
-	// to an address.
+	// Return values of aggregate type arrive in rax:rdx / xmm0:xmm1 (or just
+	// rax for <=8 bytes); materialize them in a frame temp so aggregate
+	// expressions evaluate to an address.
 	ret_kind := types.kind_of(tt, ret_type)
 	if layout.uses_sret {
 		lea_r64_m64(e, .RAX, .RBP, -i32(ret_temp_off))
@@ -1782,35 +1818,32 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		mov_m64_r64(e, .RCX, 0, .RAX)
 		mov_m64_r64(e, .RCX, 8, .RDX)
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-	} else if callee_is_foreign && ret_kind == .Simd && types.size_of(tt, ret_type) == 16 {
-		temp_off := alloc_temp(p, 16)
-		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
-		movups_m128_xmm(e, .RCX, 0, .XMM0)
-		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 	} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix {
 		size := types.size_of(tt, ret_type)
 		classes, words := classify_aggregate(tt, ret_type)
+		words_map, _, _ := map_aggregate_words(classes, words)
 		temp_off := alloc_temp(p, size)
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
-		int_index := 0
-		sse_index := 0
 		for w in 0 ..< words {
 			disp := i32(w * 8)
-			if classes[w] == .SSE {
-				movq_r64_xmm(e, .R8, Xmm(u8(sse_index)))
+			wm := words_map[w]
+			if wm.reg < 0 {
+				// Padding eightbyte: no register carries it.
+				xor_r32_r32(e, .R8, .R8)
 				mov_m64_r64(e, .RCX, disp, .R8)
-				sse_index += 1
-			} else if classes[w] == .Integer {
-				if int_index == 0 {
+			} else if wm.is_float {
+				if wm.high {
+					movhps_m64_xmm(e, .RCX, disp, Xmm(u8(wm.reg)))
+				} else {
+					movq_r64_xmm(e, .R8, Xmm(u8(wm.reg)))
+					mov_m64_r64(e, .RCX, disp, .R8)
+				}
+			} else {
+				if wm.reg == 0 {
 					mov_m64_r64(e, .RCX, disp, .RAX)
 				} else {
 					mov_m64_r64(e, .RCX, disp, .RDX)
 				}
-				int_index += 1
-			} else {
-				// Padding eightbyte: no register carries it.
-				xor_r32_r32(e, .R8, .R8)
-				mov_m64_r64(e, .RCX, disp, .R8)
 			}
 		}
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
@@ -1886,10 +1919,6 @@ emit_direct_call :: proc(p: ^Proc_Builder, callee_idx: int, arg_offs: []int) -> 
 		}
 		src_disp := -i32(arg_offs[i])
 		arg_kind := types.kind_of(tt, arg_types[i])
-		if loc.is_vec {
-			movups_xmm_m128(e, Xmm(u8(loc.vec_reg)), .RBP, src_disp)
-			continue
-		}
 		if loc.float_reg {
 			xmm := Xmm(u8(loc.reg_start))
 			if arg_kind == .F32 || arg_kind == .F16 {
@@ -1905,8 +1934,12 @@ emit_direct_call :: proc(p: ^Proc_Builder, callee_idx: int, arg_offs: []int) -> 
 					continue
 				}
 				if loc.word_is_float[w] {
-					mov_r64_m64(e, .RAX, .RBP, src_disp + i32(w * 8))
-					movq_xmm_r64(e, Xmm(u8(loc.word_reg[w])), .RAX)
+					if loc.word_high[w] {
+						movhps_xmm_m64(e, Xmm(u8(loc.word_reg[w])), .RBP, src_disp + i32(w * 8))
+					} else {
+						mov_r64_m64(e, .RAX, .RBP, src_disp + i32(w * 8))
+						movq_xmm_r64(e, Xmm(u8(loc.word_reg[w])), .RAX)
+					}
 				} else {
 					mov_r64_m64(e, ARG_REGS[loc.word_reg[w]], .RBP, src_disp + i32(w * 8))
 				}
@@ -9497,21 +9530,25 @@ emit_or_return_error :: proc(p: ^Proc_Builder, err_type: types.ID, err_index: in
 			lea_r64_m64(e, .RCX, .RBP, -i32(ret_temp))
 			emit_copy_bytes(e, size)
 			classes, words := classify_aggregate(tt, ret_type)
-			int_index := 0
-			sse_index := 0
+			words_map, _, _ := map_aggregate_words(classes, words)
 			for w in 0 ..< words {
 				disp := i32(w * 8)
-				if classes[w] == .SSE {
-					mov_r64_m64(e, .R8, .RBP, -i32(ret_temp) + disp)
-					movq_xmm_r64(e, Xmm(u8(sse_index)), .R8)
-					sse_index += 1
+				wm := words_map[w]
+				if wm.reg < 0 {
+					continue
+				} else if wm.is_float {
+					if wm.high {
+						movhps_xmm_m64(e, Xmm(u8(wm.reg)), .RBP, -i32(ret_temp) + disp)
+					} else {
+						mov_r64_m64(e, .R8, .RBP, -i32(ret_temp) + disp)
+						movq_xmm_r64(e, Xmm(u8(wm.reg)), .R8)
+					}
 				} else {
-					if int_index == 0 {
+					if wm.reg == 0 {
 						mov_r64_m64(e, .RAX, .RBP, -i32(ret_temp) + disp)
 					} else {
 						mov_r64_m64(e, .RDX, .RBP, -i32(ret_temp) + disp)
 					}
-					int_index += 1
 				}
 			}
 		}
@@ -16947,21 +16984,25 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					emit_copy_bytes(e, size)
 					emit_defers_above(p, 0)
 					classes, words := classify_aggregate(&p.m.program.types, p.return_type)
-					int_index := 0
-					sse_index := 0
+					words_map, _, _ := map_aggregate_words(classes, words)
 					for w in 0 ..< words {
 						disp := i32(w * 8)
-						if classes[w] == .SSE {
-							mov_r64_m64(e, .R8, .RBP, -i32(temp_off) + disp)
-							movq_xmm_r64(e, Xmm(u8(sse_index)), .R8)
-							sse_index += 1
-						} else if classes[w] == .Integer {
-							if int_index == 0 {
+						wm := words_map[w]
+						if wm.reg < 0 {
+							continue
+						} else if wm.is_float {
+							if wm.high {
+								movhps_xmm_m64(e, Xmm(u8(wm.reg)), .RBP, -i32(temp_off) + disp)
+							} else {
+								mov_r64_m64(e, .R8, .RBP, -i32(temp_off) + disp)
+								movq_xmm_r64(e, Xmm(u8(wm.reg)), .R8)
+							}
+						} else {
+							if wm.reg == 0 {
 								mov_r64_m64(e, .RAX, .RBP, -i32(temp_off) + disp)
 							} else {
 								mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + disp)
 							}
-							int_index += 1
 						}
 					}
 				}
@@ -17964,8 +18005,12 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 					continue
 				}
 				if loc.word_is_float[w] {
-					movq_r64_xmm(&m.e, .RAX, Xmm(u8(loc.word_reg[w])))
-					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), .RAX)
+					if loc.word_high[w] {
+						movhps_m64_xmm(&m.e, .RBP, disp + i32(w * 8), Xmm(u8(loc.word_reg[w])))
+					} else {
+						movq_r64_xmm(&m.e, .RAX, Xmm(u8(loc.word_reg[w])))
+						mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), .RAX)
+					}
 				} else {
 					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
 				}

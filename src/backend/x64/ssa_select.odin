@@ -922,13 +922,13 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	// XMM; the cross-bank moves are not built here. Fall back to the direct
 	// emitter for the whole function.
 	for at in arg_types {
-		if sel_kind(s, at) == .F16 {
-			sel_fail(s, "f16 call argument")
+		if sel_kind(s, at) == .F16 || aggregate_has_sseup(s.tt, at) {
+			sel_fail(s, "f16/SSEUP call argument")
 			return
 		}
 	}
-	if sel_kind(s, callee.return_type) == .F16 {
-		sel_fail(s, "f16 call result")
+	if sel_kind(s, callee.return_type) == .F16 || aggregate_has_sseup(s.tt, callee.return_type) {
+		sel_fail(s, "f16/SSEUP call result")
 		return
 	}
 	if os.get_env("ODINC_SSA_DUMP_LAYOUT", context.temp_allocator) != "" {

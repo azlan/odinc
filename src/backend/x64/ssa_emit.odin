@@ -278,6 +278,24 @@ contains_substring :: proc(haystack: string, needle: string) -> bool {
 	return false
 }
 
+// aggregate_has_sseup reports whether an aggregate's ABI classes use SSEUP
+// (the upper half of one XMM register). The SSA subset moves whole eightbytes
+// between registers and memory and cannot express a half-register move, so
+// such signatures and calls fall back to the direct emitter.
+@(private)
+aggregate_has_sseup :: proc(tt: ^types.Table, id: types.ID) -> bool {
+	if types.kind_of(tt, id) == .Invalid || types.kind_of(tt, id) == .Void {
+		return false
+	}
+	classes, words := classify_aggregate(tt, id)
+	for w in 0 ..< words {
+		if classes[w] == .SSEUP {
+			return true
+		}
+	}
+	return false
+}
+
 // emit_procedure_ssa emits procedure `index` with the SSA backend. Returns
 // false when the procedure is not in the SSA subset; the caller then emits it
 // with the direct emitter. On success offsets[index] is set like
@@ -336,11 +354,18 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 			}
 			return false
 		}
+		if aggregate_has_sseup(tt, pt) {
+			m.ssa.fell_back += 1
+			if debug {
+				fmt.eprintfln("ssa fallback: %s (SSEUP parameter)", pd.name)
+			}
+			return false
+		}
 	}
-	if types.kind_of(tt, pd.return_type) == .F16 {
+	if types.kind_of(tt, pd.return_type) == .F16 || aggregate_has_sseup(tt, pd.return_type) {
 		m.ssa.fell_back += 1
 		if debug {
-			fmt.eprintfln("ssa fallback: %s (f16 result)", pd.name)
+			fmt.eprintfln("ssa fallback: %s (f16/SSEUP result)", pd.name)
 		}
 		return false
 	}
