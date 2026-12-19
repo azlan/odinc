@@ -716,6 +716,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 	}
 
 	n_procs := er_count(sr)
+	reserve(&d.procs, n_procs)
 	for _ in 0 ..< n_procs {
 		if fail(ii, sr) { break }
 		p, p_ok := ir_proc(ii, sr)
@@ -728,6 +729,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		return d, false
 	}
 	n_globals := er_count(sr)
+	reserve(&d.globals, n_globals)
 	for _ in 0 ..< n_globals {
 		if fail(ii, sr) { break }
 		g: Interface_Global
@@ -772,6 +774,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		return d, false
 	}
 	n_consts := er_count(sr)
+	reserve(&d.consts, n_consts)
 	for _ in 0 ..< n_consts {
 		if fail(ii, sr) { break }
 		cd: Interface_Const
@@ -784,6 +787,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		return d, false
 	}
 	n_shapes := er_count(sr)
+	reserve(&d.shapes, n_shapes)
 	for _ in 0 ..< n_shapes {
 		if fail(ii, sr) { break }
 		shape: Interface_Shape
@@ -797,6 +801,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		return d, false
 	}
 	n_cal := er_count(sr)
+	reserve(&d.const_array_lens, n_cal)
 	for _ in 0 ..< n_cal {
 		if fail(ii, sr) { break }
 		e: Interface_Int_Entry
@@ -809,6 +814,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		return d, false
 	}
 	n_gal := er_count(sr)
+	reserve(&d.global_array_lens, n_gal)
 	for _ in 0 ..< n_gal {
 		if fail(ii, sr) { break }
 		e: Interface_Int_Entry
@@ -821,6 +827,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		return d, false
 	}
 	n_insts := er_count(sr)
+	reserve(&d.insts, n_insts)
 	for _ in 0 ..< n_insts {
 		if fail(ii, sr) { break }
 		inst: Interface_Inst
@@ -834,6 +841,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		return d, false
 	}
 	n_groups := er_count(sr)
+	reserve(&d.groups, n_groups)
 	for _ in 0 ..< n_groups {
 		if fail(ii, sr) { break }
 		g: Interface_Group
@@ -858,6 +866,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		return d, false
 	}
 	n_gtemplates := er_count(sr)
+	reserve(&d.generic_templates, n_gtemplates)
 	for _ in 0 ..< n_gtemplates {
 		if fail(ii, sr) { break }
 		gt: Interface_Generic_Template
@@ -880,6 +889,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		return d, false
 	}
 	n_ginsts := er_count(sr)
+	reserve(&d.generic_insts, n_ginsts)
 	for _ in 0 ..< n_ginsts {
 		if fail(ii, sr) { break }
 		ginst: Interface_Generic_Inst

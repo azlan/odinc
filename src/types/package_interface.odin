@@ -930,8 +930,30 @@ interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_E
 
 	ii: Interface_Import
 	ii.t = t
-	ii.staged = make(map[string]Record)
-	ii.materialized = make(map[string]ID)
+	n := er_count(&r)
+	if er_failed(&r) {
+		return r.err
+	}
+	// The key index is ready before records are staged: a record whose type is
+	// already in the table (typically a dependency type carried by a later
+	// package's delta) is skipped without parsing its payload. The shared
+	// index grows across the packages of one check, so most delta duplicates
+	// after the first package are skipped here instead of being re-resolved.
+	if shared_index != nil {
+		ii.index = shared_index^
+	} else {
+		ii.index = build_key_index(t)
+	}
+	defer {
+		if shared_index == nil {
+			for k in ii.index {
+				delete(k)
+			}
+			delete(ii.index)
+		}
+	}
+	ii.staged = make(map[string]Record, n)
+	ii.materialized = make(map[string]ID, n)
 	ii.visiting = make(map[string]bool)
 	defer {
 		for _, &rec in ii.staged {
@@ -942,10 +964,6 @@ interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_E
 		delete(ii.visiting)
 		delete(ii.pending_structs)
 		delete(ii.pending_unions)
-	}
-	n := er_count(&r)
-	if er_failed(&r) {
-		return r.err
 	}
 	for _ in 0 ..< n {
 		rec_len := int(er_u32(&r))
@@ -981,21 +999,6 @@ interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_E
 		}
 		ii.staged[rec.key] = rec
 	}
-
-	if shared_index != nil {
-		ii.index = shared_index^
-	} else {
-		ii.index = build_key_index(t)
-	}
-	defer {
-		if shared_index == nil {
-			for k in ii.index {
-				delete(k)
-			}
-			delete(ii.index)
-		}
-	}
-
 	for key in ii.staged {
 		_ = resolve_key(&ii, key)
 		if ii.err != .None {
