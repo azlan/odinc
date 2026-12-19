@@ -1742,12 +1742,23 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 	end := segs[vi].end
 	iv := &intervals[v]
 	u := ra_next_use(use_idx, v, p, end)
-	if u < end && lv.block_of[p / 2] != lv.block_of[u / 2] {
+	// The boundary store for this split is emitted *before* instruction
+	// p/2, so when p/2 is a block label the store executes at the end of the
+	// previous block, not in the block the label starts. Dominance must be
+	// checked against the block that really executes the store: a loop
+	// header reached from a back edge would otherwise skip the store and its
+	// reloads would read a stale slot (the value that previously occupied
+	// the reused slot).
+	store_block := lv.block_of[p / 2]
+	if p / 2 > 0 {
+		store_block = lv.block_of[p / 2 - 1]
+	}
+	if u < end && store_block != lv.block_of[u / 2] {
 		return false
 	}
 	if u < end && !(iv.remat == .Const && segs[vi].start > iv.start) {
 		ra_build_dominators(lv)
-		if !ra_tail_dominated(use_idx, v, u, end, lv, lv.block_of[p / 2]) {
+		if !ra_tail_dominated(use_idx, v, u, end, lv, store_block) {
 			return false
 		}
 	}
