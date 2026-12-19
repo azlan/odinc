@@ -63,6 +63,143 @@ inline_expr_nodes :: proc(e: ^checked.Expr) -> int {
 	return n
 }
 
+// True when `e` references local `l` anywhere.
+inline_expr_mentions_local :: proc(e: ^checked.Expr, l: int) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Local && e.local == l {
+		return true
+	}
+	if inline_expr_mentions_local(e.left, l) || inline_expr_mentions_local(e.right, l) || inline_expr_mentions_local(e.low, l) || inline_expr_mentions_local(e.high, l) {
+		return true
+	}
+	for a in e.args {
+		if inline_expr_mentions_local(a, l) {
+			return true
+		}
+	}
+	return false
+}
+
+// True when the address of local `l` can be observed from `e`: address-of,
+// slicing an array, or passing it to a #by_ptr parameter.
+inline_expr_exposes_addr :: proc(prog: ^checked.Program, e: ^checked.Expr, l: int) -> bool {
+	if e == nil {
+		return false
+	}
+	if (e.kind == .Address_Of || e.kind == .Slice_Expr) && inline_expr_mentions_local(e.left, l) {
+		return true
+	}
+	if e.kind == .Call && e.callee >= 0 && e.callee < len(prog.procs) {
+		callee := &prog.procs[e.callee]
+		for a, i in e.args {
+			if i < callee.param_count && callee.locals[i].by_ptr && inline_expr_mentions_local(a, l) {
+				return true
+			}
+		}
+	}
+	if inline_expr_exposes_addr(prog, e.left, l) || inline_expr_exposes_addr(prog, e.right, l) || inline_expr_exposes_addr(prog, e.low, l) || inline_expr_exposes_addr(prog, e.high, l) {
+		return true
+	}
+	for a in e.args {
+		if inline_expr_exposes_addr(prog, a, l) {
+			return true
+		}
+	}
+	return false
+}
+
+// A by-value parameter may be aliased to the caller's value instead of copied
+// when the callee can neither write it nor observe its address: it is never an
+// assignment target, never addressed or sliced, never a reference loop
+// variable, and no expression in the body exposes its address.
+inline_param_alias_safe :: proc(prog: ^checked.Program, stmts: []^checked.Stmt, l: int) -> bool {
+	for s in stmts {
+		if s == nil {
+			continue
+		}
+		if inline_expr_mentions_local(s.lhs, l) {
+			return false
+		}
+		for e in s.lhs_list {
+			if inline_expr_mentions_local(e, l) {
+				return false
+			}
+		}
+		if s.local == l || s.key_local == l || s.value_local == l {
+			return false
+		}
+		for x in s.locals {
+			if x == l {
+				return false
+			}
+		}
+		if s.kind == .For && s.iter_ref && inline_expr_mentions_local(s.expr, l) {
+			return false
+		}
+		if inline_expr_exposes_addr(prog, s.expr, l) || inline_expr_exposes_addr(prog, s.cond, l) || inline_expr_exposes_addr(prog, s.switch_base, l) {
+			return false
+		}
+		for e in s.exprs {
+			if inline_expr_exposes_addr(prog, e, l) {
+				return false
+			}
+		}
+		if s.init != nil && !inline_param_alias_safe(prog, {s.init}, l) {
+			return false
+		}
+		if s.post != nil && !inline_param_alias_safe(prog, {s.post}, l) {
+			return false
+		}
+		if !inline_param_alias_safe(prog, s.body, l) || !inline_param_alias_safe(prog, s.else_body, l) {
+			return false
+		}
+		for cs in s.cases {
+			if cs.bound_local == l {
+				return false
+			}
+			for v in cs.values {
+				if inline_expr_exposes_addr(prog, v, l) {
+					return false
+				}
+			}
+			if !inline_param_alias_safe(prog, cs.body, l) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Caller local that parameter `pi` may alias, or -1. Requires an aggregate
+// argument that is a plain local of the exact parameter type, that no other
+// argument mentions, and a callee that only reads the parameter.
+inline_param_alias_arg :: proc(st: ^Inline_State, call: ^checked.Expr, callee: ^checked.Procedure, pi: int) -> int {
+	if call.args == nil || pi >= len(call.args) {
+		return -1
+	}
+	arg := call.args[pi]
+	if arg == nil || arg.kind != .Local || arg.type != callee.locals[pi].type {
+		return -1
+	}
+	if !types.is_aggregate(&st.c.program.types, arg.type) {
+		return -1
+	}
+	for a, j in call.args {
+		if j == pi || a == nil {
+			continue
+		}
+		if inline_expr_mentions_local(a, arg.local) {
+			return -1
+		}
+	}
+	if !inline_param_alias_safe(st.c.program, callee.stmts[:], pi) {
+		return -1
+	}
+	return arg.local
+}
+
 // Node count of a checked statement tree, for the automatic splicing budget.
 inline_stmt_nodes :: proc(stmts: []^checked.Stmt) -> int {
 	n := 0
@@ -750,6 +887,14 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 		if i == callee.context_local {
 			remap[i] = -1
 			continue
+		}
+		if i < callee.param_count {
+			// A parameter the callee only reads needs no copy: point it at
+			// the caller's value.
+			if ai := inline_param_alias_arg(st, call, callee, i); ai >= 0 {
+				remap[i] = ai
+				continue
+			}
 		}
 		ni := len(st.c.procedure.locals)
 		append(&st.c.procedure.locals, loc)

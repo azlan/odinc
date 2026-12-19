@@ -87,6 +87,42 @@ So ~4 arithmetic instructions against ~23 moves. The copies are 16-byte
    in the first version). Deterministic bench: 12,473.6 -> 12,450.0 M
    (-0.19%).
 
-Designs (3) and (4) are the follow-up: the shadow cache needs complete
+4. **Aliasing read-only aggregate parameters.** When an inlined callee only
+   reads a by-value aggregate parameter, the spliced body uses the caller's
+   value directly instead of a fresh local plus a copy. The parameter
+   qualifies only when the argument is a plain local of the exact parameter
+   type, no other argument mentions that local, and the callee can neither
+   write the parameter nor observe its address: never an assignment target,
+   never addressed or sliced, never a reference loop variable, and no call
+   passes it to a `#by_ptr` parameter. Residual assumption (the same one any
+   local inliner makes): the caller local is not otherwise reachable by the
+   callee. Deterministic bench: 12,450.0 -> 12,428.5 M (-0.17%).
+
+Designs (3) and (5) are the follow-up: the shadow cache needs complete
 clobber tracking, and lowering SIMD locals in the SSA backend is the end
 state. Scalar register allocation is untouched.
+
+## What blocks SSA lowering of SIMD locals
+
+Survey of the SSA path (`src/ir`):
+
+- `lower.odin` rejects any procedure with a SIMD or matrix local or result up
+  front ("simd/matrix local in '<proc>'"), before attempting anything else.
+- The IR value model already has a memory-object class: `Val_Class` is
+  `Int`, `Float`, `Pair_Int`, `Pair_Float` or `Mem`, and `value_class`
+  classifies SIMD types as `Mem` (address of an in-memory object). Lowering and
+  the allocator handle `Mem` values for aggregates today, so a SIMD value can
+  ride the existing aggregate path.
+- The real blockers are the SIMD-specific expression kinds: vector literals,
+  element-wise binary ops, shifts, swizzles/shuffles, `simd.extract/replace`,
+  reductions and permutes are either not lowered or fall to "unsupported
+  expression". Each has to be lowered to MIR before the blanket rejection can
+  go.
+- For the performance end state the vector should not stay `Mem`: a new
+  `Vec128` class (one XMM register) would let the existing XMM bank in
+  `ssa_regalloc.odin` keep it in a register across the loop body, with the
+  packed SSE encoders added in this workstream (`paddd`, `pxor`, `pslld`,
+  `pshufd`, `movups`) as the machine side.
+- The backend falls back per procedure, so this can be done incrementally:
+  lower one SIMD expression kind at a time and keep whichever procedures
+  start passing.
