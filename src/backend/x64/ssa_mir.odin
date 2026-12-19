@@ -98,6 +98,8 @@ M_Op :: enum u8 {
 	Load,        // dst = *[a]; type = loaded type
 	Store,       // *[a] = b; type = stored type
 	Store_Stack, // [rsp + a.disp] = b; type = stored type (outgoing call args)
+	Rep_Zero,    // zero `imm` bytes at address a (rep stosb)
+	Rep_Copy,    // copy `imm` bytes from address b to address a (rep movsb)
 
 	// Calls and returns.
 	Call,    // imm = callee procedure index
@@ -283,6 +285,8 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Load: return "load"
 	case .Store: return "store"
 	case .Store_Stack: return "store_stack"
+	case .Rep_Zero: return "rep_zero"
+	case .Rep_Copy: return "rep_copy"
 	case .Call: return "call"
 	case .Call_Indirect: return "call_indirect"
 	case .Syscall: return "syscall"

@@ -649,6 +649,25 @@ main :: proc() -> int {
 		0,
 	},
 	{
+		// Copies above the unrolled cap lower to rep stosb / rep movsb: the
+		// local zeroing of `x` (640 bytes) and the `z := y` copy.
+		"large_mem_zero_blit",
+		`package main
+Big :: struct { a: [40]int, b: [40]int }
+main :: proc() -> int {
+	x: Big
+	if x.a[0] != 0 || x.a[39] != 0 || x.b[0] != 0 || x.b[39] != 0 { return 1 }
+	y := Big{}
+	y.a[10] = 5
+	y.b[20] = 7
+	z := y
+	if z.a[10] != 5 || z.b[20] != 7 { return 2 }
+	if z.a[11] != 0 || z.b[21] != 0 { return 3 }
+	return 0
+}`,
+		0,
+	},
+	{
 		"string_order",
 		`package main
 main :: proc() -> int {

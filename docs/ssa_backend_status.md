@@ -82,7 +82,8 @@ Covered operations (one-word `Int` and `Float` value classes):
   int/union/bool errors, defers on the error edge, union boxing of returned
   errors);
 - aggregates as memory objects: padded alloca locals whose value is the
-  address, `Blit`/`Mem_Zero` copies, array indexing and `a[:]` slicing with
+  address, `Blit`/`Mem_Zero` copies (word-unrolled up to 256 bytes,
+  `rep movsb`/`rep stosb` above), array indexing and `a[:]` slicing with
   bounds traps, struct/array literals (zeroed alloca plus per-field
   stores/blits), by-value aggregate parameters (register words or stack
   words copied into the parameter alloca in the prologue), small aggregate
@@ -2707,8 +2708,9 @@ post-rewrite slot definite-assignment run is the obvious follow-up.
 1. Aggregate coverage is partial: no aggregate hashing, no map operations
    beyond `len` (see the builtin-wrapper finding above), no map literals or
    map/dynamic aggregate values beyond address passing,
-   matrix/quaternion/simd equality falls back, and Blit/Mem_Zero unrolling
-   caps at 256 bytes. Bit-set values are only lowered up to 16 bytes; a
+   matrix/quaternion/simd equality falls back, and Blit/Mem_Zero are
+   word-unrolled only up to 256 bytes (larger copies use `rep movsb`/`rep
+   stosb`). Bit-set values are only lowered up to 16 bytes; a
    one-word set can flow through `in` and literals but its own load/store is
    outside the SSA subset.
 2. String/slice ordering/content compare is an IR loop per site; a shared

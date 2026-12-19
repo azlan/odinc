@@ -282,17 +282,22 @@ sel_arith_type_ok :: proc(s: ^Sel, type_id: types.ID) -> bool {
 }
 
 // BLIT_MAX_UNROLL bounds the word-wise expansion of Blit/Mem_Zero into MIR:
-// larger copies fall back to the direct emitter instead of bloating the code.
+// larger copies use the compact `rep movsb`/`rep stosb` MIR ops instead of
+// bloating the code with unrolled loads/stores.
 @(private)
 BLIT_MAX_UNROLL :: i64(256)
 
 // sel_blit copies `size` bytes from the address `src` to the address `dst` as
-// unrolled word loads/stores (byte-wise for the tail). Returns false when the
-// size is out of the supported range.
+// unrolled word loads/stores (byte-wise for the tail) up to the cap, and as one
+// `rep movsb` above it.
 @(private)
 sel_blit :: proc(s: ^Sel, dst, src: VReg, size: i64) -> bool {
-	if size < 0 || size > BLIT_MAX_UNROLL {
+	if size < 0 {
 		return false
+	}
+	if size > BLIT_MAX_UNROLL {
+		m_emit(s.mir, M_Instr{op = .Rep_Copy, a = m_vreg(dst), b = m_vreg(src), imm = size})
+		return true
 	}
 	addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
 	val := m_new_vreg(s.mir, .Int, types.INT)
@@ -317,11 +322,16 @@ sel_blit :: proc(s: ^Sel, dst, src: VReg, size: i64) -> bool {
 	return true
 }
 
-// sel_mem_zero writes `size` zero bytes at the address `ptr`.
+// sel_mem_zero writes `size` zero bytes at the address `ptr`: unrolled stores
+// up to the cap, one `rep stosb` above it.
 @(private)
 sel_mem_zero :: proc(s: ^Sel, ptr: VReg, size: i64) -> bool {
-	if size < 0 || size > BLIT_MAX_UNROLL {
+	if size < 0 {
 		return false
+	}
+	if size > BLIT_MAX_UNROLL {
+		m_emit(s.mir, M_Instr{op = .Rep_Zero, a = m_vreg(ptr), imm = size})
+		return true
 	}
 	addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
 	zero := m_new_vreg(s.mir, .Int, types.INT)

@@ -632,6 +632,12 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		// preceding parallel group) and clobbers rax/rcx/r11. Declaring them
 		// all here keeps values live across the syscall out of them.
 		gp = mgp(.RAX, .RCX, .R11, .RDI, .RSI, .RDX, .R10, .R8, .R9)
+	case .Rep_Zero:
+		// rdi = address, rcx = count, rax = the stored byte (rep stosb).
+		gp = mgp(.RAX, .RCX, .RDI)
+	case .Rep_Copy:
+		// rdi = destination, rsi = source, rcx = count (rep movsb).
+		gp = mgp(.RCX, .RSI, .RDI)
 	case .Clz, .Ctz:
 		gp = mgp(.RAX, .RCX)
 	case .Cmp:
@@ -1394,6 +1400,23 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			emit_endian_mem_swap(&s.tmp_pb, inst.type)
 			emit_store_int_reg_to_mem(e, kind, .RSP, disp, .RAX)
 		}
+
+	case .Rep_Zero:
+		// The selector only emits this above the unrolled cap; the count is a
+		// constant. cld like the direct emitter's runtime copies: the ABI
+		// keeps DF clear, but rep stosb's direction must never depend on it.
+		enc_load_gp(s, inst.a, .RDI)
+		mov_imm_gp(e, .RCX, u64(inst.imm))
+		xor_r32_r32(e, .RAX, .RAX)
+		append(&e.code, 0xFC)       // cld
+		append(&e.code, 0xF3, 0xAA) // rep stosb
+
+	case .Rep_Copy:
+		enc_load_gp(s, inst.a, .RDI)
+		enc_load_gp(s, inst.b, .RSI)
+		mov_imm_gp(e, .RCX, u64(inst.imm))
+		append(&e.code, 0xFC)       // cld
+		append(&e.code, 0xF3, 0xA4) // rep movsb
 
 	case .Call:
 		off := call_rel32(e)

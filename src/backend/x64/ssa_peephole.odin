@@ -23,7 +23,7 @@ import types "../../types"
 @(private)
 m_op_writes_flags :: proc(op: M_Op) -> bool {
 	#partial switch op {
-	case .Cmp, .UCmp, .Test, .Add, .Sub, .Adc, .Sbb, .IMul, .Div, .Rem, .And, .Or, .Xor, .Shl, .Shr, .Sar, .Neg, .Not, .Call, .Call_Indirect:
+	case .Cmp, .UCmp, .Test, .Add, .Sub, .Adc, .Sbb, .IMul, .Div, .Rem, .And, .Or, .Xor, .Shl, .Shr, .Sar, .Neg, .Not, .Call, .Call_Indirect, .Rep_Zero:
 		return true
 	}
 	return false
