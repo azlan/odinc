@@ -305,16 +305,7 @@ one location each (`M_Alloc.segs`, `seg_head`):
   between them cannot be entered in the middle), and also when any later read
   of the tail is in a block the store does not dominate - the same-block check
   alone is vacuous when the next use is the split point's own group source.
-  The interval that needed the register is spilled instead. A split position
-  that lands exactly on a block label emits its store at the end of the
-  *previous* block, so dominance is checked against the block that really
-  executes the store: checked against the label's own block, a loop header
-  reached from a back edge passes while the store never runs on that path and
-  the reloads read a stale reused slot. That stale-slot wrong value was the
-  last SSA self-host chain break (earlier reported as a segfault in
-  `apply_parser_arg`): with the check reverted, an SSA-built stage-1 compiler
-  fails to build stage 2 (`type id out of range`); with it, g1 -> g2 -> g3
-  succeeds and g2 == g3 byte-identical.
+  The interval that needed the register is spilled instead.
 - **Boundary moves are one parallel copy.** All location changes starting at
   one instruction are resolved together, so a reload cannot clobber a register
   another reload still reads; rematerializations run after the moves that read
@@ -737,26 +728,6 @@ requires a green chain, so the change was reverted.
 but the procedure-value passing path has a wrong-value bug in SSA-emitted
 code that has to be fixed before the wider SSA set is trustworthy. `make`,
 `new`, `free` and `append` remain blocked (M8.55).
-### SSA e2e failure sweep evidence
-
-The pre-existing SSA e2e failures (the full e2e under `ODINC_BACKEND=ssa`)
-were minimized one by one. Before: 897 passed / 23 failed, of which 12 are
-intentionally bypassed under SSA (incremental daemon, emit replay, build
-iface) and 11 were real (8 assigned here plus 3 test-mode runner cases that
-were fixed elsewhere). Four root causes:
-
-| failing cases | root cause | fix |
-|---|---|---|
-| `shift_wide_amount` | the lowering truncated the shift count to the operand type, the IR folder masked it with `& 63`, and the SSA encoder used the bare hardware shift - three different wrong answers for `u8(1) << u64(256)` | count converted to u64; folder and encoder implement Odin's defined out-of-range result (zero, sign fill for sar) like `emit_shift_checked` |
-| `cstring_content_compare`, `cstring_range_switch` | cstring `==`/`<`/... were pointer compares; switch range cases built their `icmp` directly | `lower_cstring_cmp` builds the `runtime.cstring_cmp` loop in IR (equal pointers, nil first, unsigned bytes until NUL), used by binary ops and switch ranges |
-| `bit_field_layout_and_access`, `bit_field_literals_and_multi`, `bitfield_bitset_const_type_alias`, `bitfield_uninitialized_foreign_vars` | bit field members were lowered as plain fields of the backing storage: reads and writes moved the whole storage word, and literal insertion used the member type instead of the container's storage width | width-masked extract with sign extension from the field width, read-modify-write insert that preserves neighbours (reads, assignments, compound, multi-assign, literals) |
-| `for_in_call_b32_ok` | `!x` on an integer-backed boolean (b32 is distinct u32) was a bitwise complement, leaving 0xFFFFFFFE | logical not for b8/b16/b32/b64; the verifier accepts bool extension and branches on integer-backed booleans |
-
-After: the SSA e2e run has only the 12 intentionally-bypassed cases and the
-load-flaky bst timing gate. IR corpus: new pair cases `shift_wide_count`,
-`bit_field_members`, `cstring_compare` and `for_in_call_b32`, differential
-against the direct emitter under both allocators.
-
 ### Vec128 slice evidence (16-byte SIMD)
 
 **What landed.** `Val_Class.Vec128` is one 16-byte SIMD value held in one XMM
@@ -1946,9 +1917,12 @@ main :: proc() -> int {
 }
 ```
 
-It is the `idx, ok :=` pair form only: `m[k]` alone and `_, ok := m[k]`
-alone are correct. The same failure appears with a map field of a struct and
-with integer keys, and it persists under `-ssa-regalloc:spill`, with
+Only the `idx, ok :=` pair form is affected: `m[k]` alone and `_, ok := m[k]`
+alone are correct, and even the pair form varies with the surrounding code
+(when the `ok` read is split from the `idx` read by another statement the
+result is right), i.e. the failure is layout-sensitive. The same failure
+appears with a map field of a struct and with integer keys, and it persists
+under `-ssa-regalloc:spill`, with
 `-ssa-passes:off`, and with both IR and machine verifiers enabled (they
 find nothing). The lowered IR and the allocated MIR were inspected: the
 lookup helper call arguments (hidden result buffer, Raw_Map copy on the
@@ -2667,15 +2641,13 @@ and the s1 -> s2 build that previously died with a `type id out of range`
 panic in `m_instr_scratch` now completes. `ODINC_SSA_SKIP=m_instr_scratch`
 was the bisect that pinned the miscompile to that one procedure.
 
-A first `append` lowering (grow through the header's allocator, byte-copy
-the old payload, bump the length) is written and passes the pair corpus,
-but it still triggers a miscompile in the self-host chain, so it is parked
-on the `wip/append-lowering` branch until the allocator is fully sound:
-skip the append tail-copy loop's phi initialization in a loop body was one
-bug (fixed there by patching the phi after the body), and a bounds panic
-in `add_at_loc` during package discovery remains. The pattern of the
-remaining failures is the same: a value read back from a location that
-another value already reused.
+`append` is also lowered now for dynamic arrays (stage the values, grow
+through the header's allocator or the context's, byte-copy the old
+payload, free it, bump the length; the capacity policy matches the direct
+emitter). Spread and fixed-capacity appends still fall back. With it, the
+blockers left on the four huge procedures are `For_Map`
+(`check_impl`, `check_expr_impl`), `make` of a Map (`check_stmt`) and
+`For_String` (`const_eval_expr`).
 
 ## Known gaps / next
 
