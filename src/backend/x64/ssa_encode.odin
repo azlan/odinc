@@ -987,7 +987,10 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		commutative := inst.op != .Sub && inst.op != .Sbb
 		fold := inst.b.kind == .Frame && inst.op != .Adc && inst.op != .Sbb
 		swapped := false
-		if !fold && commutative && inst.a.kind == .Frame {
+		// Adc/Sbb read the carry/borrow of the preceding Add/Sub: they must keep
+		// their own instruction (the fold switch below has no Adc/Sbb form), so
+		// they never take the swapped fold path even though Adc is commutative.
+		if !fold && commutative && inst.op != .Adc && inst.op != .Sbb && inst.a.kind == .Frame {
 			// The first operand is spilled: compute b into the accumulator and
 			// fold the reload of a into the (commutative) memory form.
 			fold = true

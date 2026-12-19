@@ -4,9 +4,10 @@ Status: M8.63 makes every huge sema procedure SSA-emittable: `For_Map`,
 `For_String`, `make` of a map, container `clear`, spread `append`, 128-bit
 integer shifts/multiply/division and `context`-typed loads are lowered, so
 `check_expr_impl`, `check_impl`, `const_eval_expr` and `check_stmt` are all
-SSA-emitted (they were all direct before). The SSA self-host chain is
-currently BLOCKED by a miscompile in the SSA-emitted `check_impl` (see the
-M8.63 evidence); the default direct backend is unaffected. M8.57 complete (indirect calls are SSA-emitted again, with one
+SSA-emitted (they were all direct before). The SSA self-host chain reaches
+its fixed point (gen2 == gen3 byte-identical; see the M8.65 evidence) and the
+128-bit add miscompile the chain exposed is fixed; the default direct backend
+is unaffected. M8.57 complete (indirect calls are SSA-emitted again, with one
 documented limitation that keeps the known-miscompiled sort-network shape on
 the direct emitter; the self-host chain is byte-identical again). M8.58 did
 not reproduce the bug outside the sort network; M8.59 froze a stable repro;
@@ -479,6 +480,51 @@ as `folded reload(s)`.
 
 ## Evidence
 
+### M8.65 evidence
+
+**Adc with a spilled first operand** (`src/backend/x64/ssa_encode.odin`). The
+2-word add/sub legalization (`sel_pair_addsub`) emits the low-word `Add`/`Sub`
+(which sets the carry/borrow) followed by the high-word `Adc`/`Sbb` (which
+consumes it). After allocation the `Adc`'s first operand can be a Frame
+operand. The encoder's commutative swap-and-fold path then loaded the second
+operand into the accumulator and expected to fold the first into the
+instruction's memory form - but the fold switch has no `Adc` case, so the
+`Adc` was dropped entirely: `hi = a.hi + b.hi + carry` became `hi = b.hi`.
+Every SSA-emitted procedure doing 128-bit addition was miscompiled whenever
+the first operand's high word was spilled, including the compiler's own
+`const_eval_expr`: an SSA-built compiler folded 128-bit constants wrongly.
+
+Minimal repro:
+
+```odin
+package main
+
+main :: proc() -> int {
+	if u128(0xffffffffffffffff) + 1 != u128(0x10000000000000000) { return 1 }
+	return 42
+}
+```
+
+The direct backend returns 42; a compiler built with
+`ODINC_DEBUG_SSA_ONLY=const_eval_expr` from the unfixed source returned 1;
+with the fix it returns 42. The same miscompile made the e2e case
+`int128_wide_edge_ops` return 21 under an SSA-built compiler (42 again now,
+direct and under `-backend:ssa`).
+
+Fix: `Adc`/`Sbb` never take the swapped fold path - they keep their own
+instruction. Unit regression
+`test_encode_adc_keeps_instruction_with_spilled_first_operand`
+(`src/backend/x64/ssa_encode_test.odin`) encodes an `Adc` whose first operand
+is a Frame operand and asserts the code contains a real `adc`; it fails
+without the fix.
+
+Chain with the fix (`ulimit -s 262144`, full SSA set): gen1 -> gen2 -> gen3
+with `gen2 == gen3` byte-identical; gen2 checks a one-procedure program,
+builds and runs bst under SSA, passes the `src/ir` corpus 36/36, the
+`src/backend/x64` corpus 78/78 and the differential fuzzer (300 programs,
+seed 42, 0 failures). Full suite: all unit packages pass, e2e 954 passed and
+1 failed - only the load-flaky bst timing gate (246 ms on a loaded machine).
+
 ### M8.63 evidence
 
 **Goal.** The four huge sema procedures (`check_expr_impl`, `check_impl`,
@@ -551,7 +597,8 @@ multiply, negate and complement (all outputs identical).
 - Full `tests/run.sh`: e2e 917 passed, 1 failed - only the load-flaky
   `check_bst_under_150ms` timing gate (198 ms on a machine loaded by other
   agents); the export-data differential is OK.
-- **Open blocker: the SSA self-host chain.** g1 builds g2 (`-backend:ssa`),
+- **Open blocker: the SSA self-host chain** (resolved later: the chain is
+  green again and the 128-bit add miscompile is fixed, see M8.65). g1 builds g2 (`-backend:ssa`),
   but g2 segfaults checking even a one-procedure program, so g2 -> g3 and the
   `g2 == g3` comparison cannot run. The SSA compiler at the parent commit
   (before this round) compiles the same program fine, so the regression comes
