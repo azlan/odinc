@@ -359,6 +359,14 @@ errors); the merged internal suite's error count fell from 1100 to 492. e2e
 regressions: `generic_inst_simd_matrix_identity`, `bit_field_type_info`,
 `packed_struct_abi`, `stack_passed_any_param`.
 
+### Round 30 (#soa pointer nil)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 74 | `find :: proc(s: ^#soa[]Pair, key: int) -> #soa^#soa[]Pair { ... return nil }` and `if p != nil` (`test_unroll.odin`) | `#soa` pointers were missing from the nil-coercion and nil-comparison kind lists, and the backend's nil-header comparison fell through to a path that compares the address of the nil header instead of the pointer's base word | accept `.Soa_Pointer` where nil is coerced or compared, and compare a `#soa` pointer with nil by its base pointer (the index word is irrelevant, like the official compiler) |
+
+e2e regression: `soa_pointer_nil_compare`.
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where

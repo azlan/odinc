@@ -19016,7 +19016,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			expr.args = nil
 			return true
 		}
-		if want_kind == .Pointer || want_kind == .Multi_Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString || want_kind == .Procedure || want_kind == .Rawptr || want_kind == .Any || want_kind == .Union || want_kind == .Bit_Set || want_kind == .Typeid || want_kind == .Map || want_kind == .Dynamic || want_kind == .Soa || types.is_enum(tt, want) {
+		if want_kind == .Pointer || want_kind == .Multi_Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString || want_kind == .Procedure || want_kind == .Rawptr || want_kind == .Any || want_kind == .Union || want_kind == .Bit_Set || want_kind == .Typeid || want_kind == .Map || want_kind == .Dynamic || want_kind == .Soa || want_kind == .Soa_Pointer || types.is_enum(tt, want) {
 			expr.type = want
 			return true
 		}
@@ -22868,7 +22868,7 @@ diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and 
 				nil_side := left if left.kind == .Nil_Literal else right
 				other_side := right if left.kind == .Nil_Literal else left
 				other_kind := types.kind_of(&c.program.types, other_side.type)
-				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString && other_kind != .Procedure && other_kind != .Rawptr && other_kind != .Any && other_kind != .Map && other_kind != .Union && other_kind != .Dynamic && other_kind != .Bit_Set && other_kind != .Typeid && !(other_kind == .Soa && types.type_has_nil(&c.program.types, other_side.type)) && !types.is_enum(&c.program.types, other_side.type) {
+				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString && other_kind != .Procedure && other_kind != .Rawptr && other_kind != .Any && other_kind != .Map && other_kind != .Union && other_kind != .Dynamic && other_kind != .Bit_Set && other_kind != .Typeid && other_kind != .Soa_Pointer && !(other_kind == .Soa && types.type_has_nil(&c.program.types, other_side.type)) && !types.is_enum(&c.program.types, other_side.type) {
 					diag.add(c.diags, e.pos, "cannot compare 'nil' with %s for equality", type_name(&c.program.types, other_side.type))
 					return nil
 				}
@@ -22885,7 +22885,7 @@ diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.p
 				if left.type != right.type && bit_set_types_identical(&c.program.types, left.type, right.type) {
 					right.type = left.type
 				}
-				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && (left_kind != .F16 && left_kind != .F32 && left_kind != .F64) && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Context && left_kind != .Complex64 && left_kind != .Complex128 && left_kind != .Simd && left_kind != .Array && left_kind != .Union && left_kind != .Quaternion64 && left_kind != .Quaternion128 && left_kind != .Quaternion256 && !(left_kind == .Struct && type_is_comparable_rec(&c.program.types, left.type, 0))) {
+				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && (left_kind != .F16 && left_kind != .F32 && left_kind != .F64) && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Context && left_kind != .Complex64 && left_kind != .Complex128 && left_kind != .Simd && left_kind != .Array && left_kind != .Union && left_kind != .Quaternion64 && left_kind != .Quaternion128 && left_kind != .Quaternion256 && left_kind != .Soa_Pointer && !(left_kind == .Struct && type_is_comparable_rec(&c.program.types, left.type, 0))) {
 diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
 				}

@@ -5313,7 +5313,9 @@ emit_nil_header_comparison :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 	} else {
 		mov_r64_m64(e, .RCX, .RAX, 0)
-		if types.kind_of(tt, non_nil.type) != .Any {
+		if types.kind_of(tt, non_nil.type) != .Any && types.kind_of(tt, non_nil.type) != .Soa_Pointer {
+			// A #soa pointer is nil by its base pointer alone (the index word
+			// is irrelevant), like the official compiler.
 			mov_r64_m64(e, .RDX, .RAX, 8)
 			or_r64_r64(e, .RCX, .RDX)
 		}
@@ -15271,7 +15273,7 @@ case .Complex_Construct:
 				return
 			}
 		}
-		if (left_kind == .String || left_kind == .Slice || left_kind == .Any || left_kind == .Dynamic || left_kind == .Map || (left_kind == .Soa && types.type_has_nil(&p.m.program.types, expr.left.type))) && (expr.left.kind == .Nil_Literal || expr.right.kind == .Nil_Literal) {
+		if (left_kind == .String || left_kind == .Slice || left_kind == .Any || left_kind == .Dynamic || left_kind == .Map || left_kind == .Soa_Pointer || (left_kind == .Soa && types.type_has_nil(&p.m.program.types, expr.left.type))) && (expr.left.kind == .Nil_Literal || expr.right.kind == .Nil_Literal) {
 			emit_nil_header_comparison(p, expr)
 			return
 		}

@@ -10712,6 +10712,29 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A #soa pointer compares with nil by its base pointer and can be returned
+# from a procedure.
+build_and_run soa_pointer_nil_compare 0 'package main
+Pair :: struct { a, b: int }
+find :: proc(s: ^#soa[]Pair, key: int) -> #soa^#soa[]Pair {
+	for &p in s^ {
+		if p.a == key { return &p }
+	}
+	return nil
+}
+main :: proc() -> int {
+	ps, _ := make(#soa[]Pair, 7)
+	defer delete(ps)
+	for i in 0..<7 { ps[i] = Pair{i + 5, i} }
+	p := find(&ps, 9)
+	if p == nil { return 1 }
+	q := find(&ps, 99)
+	if q != nil { return 2 }
+	z: #soa^#soa[]Pair
+	if z != nil { return 3 }
+	return 0
+}'
+
 # A single value fills an array constant at every nesting level, and a union
 # variant is reached through the union.
 build_and_run const_aggregate_broadcast 42 'package main
