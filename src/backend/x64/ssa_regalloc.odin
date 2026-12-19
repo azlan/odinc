@@ -1784,8 +1784,17 @@ ra_layout_frame :: proc(fn: ^M_Function, alloc: ^M_Alloc, slot_list: []Ra_Slot, 
 		used = align_up_int(used + 8, 8)
 		alloc.saved_disp[i] = i32(used)
 	}
-	// Fixed 8-byte parallel-move cycle temp at the top of the frame area.
-	used = align_up_int(used + 8, 8)
+	// Fixed parallel-move cycle temp at the top of the frame area. A Vec128
+	// value is saved there as a whole 16-byte XMM word, so the temp is 16
+	// bytes whenever the function has one (8 bytes otherwise).
+	scratch_size := 8
+	for v in fn.vregs {
+		if v.class == .Vec128 {
+			scratch_size = 16
+			break
+		}
+	}
+	used = align_up_int(used + scratch_size, 8)
 	alloc.scratch_off = i32(used)
 	for sl, si in slot_list {
 		used = align_up_int(used + sl.size, 8)

@@ -5732,6 +5732,15 @@ bump :: proc(v: simd.u32x4) -> simd.u32x4 {
 	return simd.add(v, simd.u32x4{1, 2, 3, 4})
 }
 
+// Parallel-move cycle of vector values (the allocator scratch must hold 16 bytes).
+swap_vec :: proc(a, b: simd.u32x4, c: bool) -> (simd.u32x4, simd.u32x4) {
+	a, b := a, b
+	if c {
+		a, b = b, a
+	}
+	return a, b
+}
+
 lanes :: proc(v: simd.u32x4) -> [4]u32 {
 	p := &v
 	w0 := (^u64)(p)^
@@ -5828,6 +5837,10 @@ main :: proc() -> int {
 	want := ref_add(in0, [4]u32{1, 2, 3, 4})
 	if !eq4(lanes(bump(vec(in0))), want) { return 5 }
 
+	sa, sb := swap_vec(vec(in0), vec(in1), true)
+	if !eq4(lanes(sa), in1) || !eq4(lanes(sb), in0) { return 10 }
+	ua, ub := swap_vec(vec(in0), vec(in1), false)
+	if !eq4(lanes(ua), in0) || !eq4(lanes(ub), in1) { return 11 }
 	if rc := shift_checks(); rc != 0 { return rc }
 	return 0
 }

@@ -362,14 +362,20 @@ sel_vec_of :: proc(op: M_Op) -> M_Op {
 	return .Invalid
 }
 
-// sel_vec_elem_kind returns the lane kind of a SIMD type (through distincts).
+// sel_vec_lane returns the lane type of a SIMD type (through distincts).
 @(private)
-sel_vec_elem_kind :: proc(s: ^Sel, type_id: types.ID) -> types.Kind {
+sel_vec_lane :: proc(s: ^Sel, type_id: types.ID) -> types.ID {
 	t := type_id
 	for types.is_distinct(s.tt, t) {
 		t = types.elem_of(s.tt, t)
 	}
-	return types.kind_of(s.tt, types.elem_of(s.tt, t))
+	return types.elem_of(s.tt, t)
+}
+
+// sel_vec_elem_kind returns the lane kind of a SIMD type (through distincts).
+@(private)
+sel_vec_elem_kind :: proc(s: ^Sel, type_id: types.ID) -> types.Kind {
+	return types.kind_of(s.tt, sel_vec_lane(s, type_id))
 }
 
 // sel_vec_bin selects a packed element-wise operation on 16-byte vectors.
@@ -392,7 +398,7 @@ sel_vec_bin :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 		sel_fail(s, "unsupported vector element type")
 		return
 	}
-	esize := types.size_of(s.tt, types.elem_of(s.tt, inst.type))
+	esize := types.size_of(s.tt, sel_vec_lane(s, inst.type))
 	if vop == .Vec_Shl || vop == .Vec_Shr || vop == .Vec_Shr_A {
 		if esize != 2 && esize != 4 && esize != 8 {
 			sel_fail(s, "unsupported vector shift width")

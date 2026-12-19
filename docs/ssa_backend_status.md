@@ -635,12 +635,16 @@ transmutes, and 16-byte SIMD parameters/results (SysV SSE + SSEUP is one whole
 XMM register).
 
 **What flipped.** Merged crypto suite SSA coverage moves from 1013 emitted /
-678 fell back to **1017 / 674**: `_mm_xor_si128`, `reduce_f128$file1`,
-`init_hw` and `bc_final$file2`. `_dq_round_simd128` no longer reports a
-lowering failure, but it is `#force_inline` and inlined at every call site,
-so it has no standalone `ssa emit:` line in the suite; the e2e
-`vec128_ssa` case replicates its exact kind set in callable procedures and
-asserts they are SSA-emitted.
+678 fell back to **1036 / 655** (deterministic across runs): 23 procedures are
+newly SSA-emitted - the AES-NI/SHA-NI vector helpers `_mm_xor_si128`,
+`_mm_shuffle_epi32$176/180/182`, `_mm_slli_epi64$192-195`,
+`_mm_srli_epi64$189-191`, `aesenc`, `expand_step128/192a/192b/256b$file4`,
+`reduce_f128$file1`, `sl_256$file1`, `absorb_hw`, `init_hw`, `rcon$file0`,
+`bc_final$file2` - and four anonymous literal procedures were renamed.
+`_dq_round_simd128` no longer reports a lowering failure, but it is
+`#force_inline` and inlined at every call site, so it has no standalone
+`ssa emit:` line in the suite; the e2e `vec128_ssa` case replicates its exact
+kind set in callable procedures and asserts they are SSA-emitted.
 
 **Instruction counts.** The deterministic crypto bench (`det.odin`, sha256 +
 chacha20 + poly1305 + big-int multiply on fixed data) repeats to +-0.00%:

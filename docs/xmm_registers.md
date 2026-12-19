@@ -181,11 +181,12 @@ the oracle for everything except the recorded `test_argon2id` miscompile
 The five steps above are implemented. The kind table is covered end to end
 (the evidence, including what flipped and the instruction counts, is in
 `docs/ssa_backend_status.md`, "Vec128 slice evidence"): the merged crypto
-suite's SSA coverage moves 1013/678 -> 1017/674 emitted/fell back, and
-`_dq_round_simd128` itself is SSA-emittable - it is `#force_inline` and
-inlined at every call site, so no standalone `ssa emit:` line exists for it;
-`tests/e2e.sh`'s `vec128_ssa` case replicates its kind set in callable
-procedures and asserts the procedures are really SSA-emitted.
+suite's SSA coverage moves 1013/678 -> 1036/655 emitted/fell back (the
+AES-NI/SHA-NI vector helpers), and `_dq_round_simd128` itself is
+SSA-emittable - it is `#force_inline` and inlined at every call site, so no
+standalone `ssa emit:` line exists for it; `tests/e2e.sh`'s `vec128_ssa`
+case replicates its kind set in callable procedures and asserts the
+procedures are really SSA-emitted.
 
 Lane shifts turned out to need more than one packed instruction: the SSE
 packed shift takes its count from the *low 64 bits* of the count operand, so

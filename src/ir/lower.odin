@@ -2481,13 +2481,21 @@ lower_syscall :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 // widths - has no IR form yet and falls back to the direct emitter.
 @(private)
 lower_shuffle :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
-	elem := types.elem_of(l.tt, e.type)
+	ty := e.type
+	for types.is_distinct(l.tt, ty) {
+		ty = types.elem_of(l.tt, ty)
+	}
+	elem := types.elem_of(l.tt, ty)
 	if types.size_of(l.tt, e.type) != 16 || types.size_of(l.tt, elem) != 4 ||
 	   len(e.indices) != 4 || len(e.args) == 0 {
 		lower_fail(l, "unsupported shuffle")
 		return INVALID_VALUE
 	}
-	lanes_a := types.info_of(l.tt, e.args[0].type).array_len
+	src_ty := e.args[0].type
+	for types.is_distinct(l.tt, src_ty) {
+		src_ty = types.elem_of(l.tt, src_ty)
+	}
+	lanes_a := types.info_of(l.tt, src_ty).array_len
 	if lanes_a != 4 {
 		lower_fail(l, "unsupported shuffle source")
 		return INVALID_VALUE
