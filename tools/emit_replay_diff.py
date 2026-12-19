@@ -159,11 +159,18 @@ def suite_one(rel):
     if n2 is None or nb is None:
         res['note'] = 'missing symbol map'
         return res
-    if n2 != nb:
-        only_e = sorted(set(n2) - set(nb))[:2]
-        only_b = sorted(set(nb) - set(n2))[:2]
-        res['note'] = f'proc set differs: +{only_e} -{only_b}'
+    # One-sided comparison: a pruned program may place *more* procedures than
+    # the reference (interface records seed a conservative reach set), which is
+    # safe. A procedure placed in the reference but not in the pruned program
+    # is the dangerous direction (a replayed body depended on something the
+    # strict closure missed) and fails.
+    only_e = sorted(set(n2) - set(nb))
+    only_b = sorted(set(nb) - set(n2))
+    if only_b:
+        res['note'] = f'pruned program misses placed procs: -{only_b[:2]}'
         return res
+    if only_e:
+        res['note'] = f'extra placed procs (safe): +{only_e[:2]}' 
     r1 = run([str(wd / 'e2')], {}, RUN_TIMEOUT)
     r2 = run([str(wd / 'b2')], {}, RUN_TIMEOUT)
     if r1[0] != r2[0] or r1[1] != r2[1]:
