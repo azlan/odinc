@@ -14,7 +14,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 
 | suite | classification | detail |
 | --- | --- | --- |
-| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 31 the merged harness source has 194 check errors left (from 456 at the start of the round; see the round for the remaining clusters). The subset does not yet build end to end, so no pass count is quoted. |
+| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 31 the merged harness source has 190 check errors left (from 456 at the start of the round; see the round for the remaining clusters). The subset does not yet build end to end, so no pass count is quoted. |
 | `tests/issues` | **mixed** | 284 directories processed (round 16 re-run): 108 PASS, 78 PASS (both reject), 53 OUR_BUILD_FAIL, 35 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
@@ -370,7 +370,7 @@ e2e regression: `soa_pointer_nil_compare`.
 ### Round 31 (merged internal suite, multi-cluster)
 
 The merged `tests/internal` program started this round at 456 check errors
-and is at 194 after the fixes below (each cluster minimized against the
+and is at 190 after the fixes below (each cluster minimized against the
 oracle, which accepts every repro).
 
 | # | repro | root cause | fix |
@@ -386,15 +386,17 @@ oracle, which accepts every repro).
 | 83 | `intrinsics.type_integer_to_signed(u32)` (and every endian variant) | the intrinsic was only recognized under an old spelling (`type_unsigned_to_integer`), `u32` mapped to `u32` instead of `i32`, and endian variants lost their endianness | recognize the official name, fix the mapping, preserve the operand endianness (`i16le` -> `u16le`) |
 | 84 | `len([3.0]u8{})`, `size_of([3.0]u32)` | an integral float array count was rejected | accept float constants with an integral value as array lengths (also when the length-constant map is not ready yet) |
 | 85 | `intrinsics.type_field_bit_size/offset(BF, "a")`, `jmag(3)`, `imag(3)` | the type-field bit intrinsics were not implemented and the component builtins rejected plain numeric constants | return the bit width/offset of the field; an untyped numeric constant answers `real` = value, `imag`/`jmag`/`kmag` = 0 |
+| 86 | `second({1, 2})` with `second :: proc(p: Pair($T)) -> T`, `Pair :: struct($T: typeid) {a, b: T}` | brace-literal inference had cases for array/slice parameter shapes but not for polymorphic records | bind the record template's poly parameters from the literal's fields against the template's field types (positional or keyed) |
 
 e2e regressions: `nested_proc_group_call`, `complex_quaternion_constants`,
 `simd_recip_and_pairwise`, `string16_constant_ops`,
 `file_private_generic_typeid`, `union_conversion_constant`,
-`integer_type_procs`, `array_count_integral_float`, `bit_field_type_procs`.
+`integer_type_procs`, `array_count_integral_float`, `bit_field_type_procs`,
+`poly_record_literal_field_inference`.
 
 Remaining in the merged program: `soa_unzip` (not implemented), `#soa`
 equality/`offset_of` on `#soa` types, `#soa_split` column literals, brace
-literal inference against polymorphic records (`second({1, 2})`), multi-value
+multi-value
 expansion inside SIMD/matrix literals, fixed-capacity dynamic array constants,
 `#simd[?]T` inferred lengths, some proc-group inference cases, and a handful
 of single-file cases (`#branch_location`, `intrinsics.stack_pointer`,

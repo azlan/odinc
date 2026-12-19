@@ -10553,6 +10553,50 @@ infer_poly_from_untyped_literal :: proc(c: ^Checker, tmpl: ^Generic_Template, te
 		elem_te = te.elem
 	case .Slice, .Dynamic:
 		elem_te = te.elem
+	case .Named:
+		// A polymorphic record parameter `Pair($T)`: bind its poly
+		// parameters from the literal's fields against the template's
+		// field types (`{1, 2}` -> a: T from 1, b: T from 2).
+		gsi := -1
+		for g, i in c.program.types.generic_structs {
+			if g.name == te.name || same_base_name(g.name, te.name) {
+				gsi = i
+				break
+			}
+		}
+		if gsi < 0 {
+			return false, false
+		}
+		fields := c.program.types.generic_structs[gsi].fields
+		for arg, ai in lit.args {
+			if arg == nil {
+				continue
+			}
+			key := literal_key_at(lit, ai)
+			fld_te: ^ast.Type_Expr = nil
+			for f in fields {
+				if key != "" {
+					if f.name == key {
+						fld_te = f.type_expr
+						break
+					}
+				} else if ai < len(fields) {
+					fld_te = fields[ai].type_expr
+					break
+				}
+			}
+			if fld_te == nil {
+				continue
+			}
+			et := untyped_literal_elem_type(c, arg)
+			if et == types.INVALID {
+				continue
+			}
+			if !infer_poly_from_type(c, tmpl, fld_te, et, bounds, int_bounds) {
+				return false, true
+			}
+		}
+		return true, true
 	case:
 		return false, false
 	}

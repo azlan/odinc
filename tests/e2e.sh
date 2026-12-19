@@ -14832,6 +14832,20 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A brace literal argument against a polymorphic record parameter binds its
+# poly parameters from the record template's field types.
+build_and_run poly_record_literal_field_inference 0 'package main
+Pair :: struct($T: typeid) {a, b: T}
+second :: proc(p: Pair($T)) -> T { return p.b }
+KV :: struct($K, $V: typeid) {k: K, v: V}
+value :: proc(kv: KV($K, $V)) -> V { return kv.v }
+main :: proc() -> int {
+	if second({1, 2}) != 2 { return 1 }
+	if second({b = 2.5}) != 2.5 { return 2 }
+	if value({"a", 3}) != 3 { return 3 }
+	return 0
+}'
+
 # stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
 BST_SRC="$ROOT/tests/src/bst.odin"
 if odinc_bin build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TMP/bst_build.err"; then
