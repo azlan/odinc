@@ -6056,6 +6056,92 @@ else
 	echo "ok   odinc_test_mode_runner_failures (nonzero exit)"
 	pass=$((pass + 1))
 fi
+# Splicing a multi-return callee must zero-initialize the caller locals it
+# creates: a named result left unset on an early-return path has to read as
+# zero, not as the previous iteration's value. The same call site reuses the
+# same slots, so iteration 1 leaves 5/true behind for iteration 2.
+cat > "$TEST_MODE_DIR/splice_named.odin" <<'EOF'
+package main
+helper :: proc(x: int) -> (a: int, b: bool) {
+	if x != 0 {
+		a = x
+		b = true
+		return
+	}
+	return
+}
+main :: proc() {
+	for i in 0 ..< 3 {
+		v, ok := helper(5 if i == 0 else 0)
+		if i == 0 {
+			if v != 5 || !ok { panic("helper(5) should set both results") }
+		} else if v != 0 || ok {
+			panic("named results must be zero after an early return")
+		}
+	}
+}
+EOF
+if "$ODIN_BIN" build "$TEST_MODE_DIR/splice_named.odin" -o "$TEST_MODE_DIR/splice_named_bin" >/dev/null 2>&1 \
+	&& timeout 10 "$TEST_MODE_DIR/splice_named_bin" >/dev/null 2>&1; then
+	echo "ok   odinc_splice_named_result_zero_init"
+	pass=$((pass + 1))
+else
+	echo "FAIL odinc_splice_named_result_zero_init: spliced named results not zero on early return" >&2
+	fail=$((fail + 1))
+fi
+# Multi-threaded test runner: 8 @(test) procs with the official ^testing.T
+# signature drive core:thread's pool. When pool_pop_done was auto-spliced
+# without zeroing its named results, the runner popped garbage tasks on the
+# empty-queue path and hung or crashed; the race needs several runs to be
+# trusted, so the produced binary is executed repeatedly.
+cat > "$TEST_MODE_DIR/threaded.odin" <<'EOF'
+package main
+import "core:testing"
+@(test)
+t1 :: proc(t: ^testing.T) { _ = t }
+@(test)
+t2 :: proc(t: ^testing.T) { _ = t }
+@(test)
+t3 :: proc(t: ^testing.T) { _ = t }
+@(test)
+t4 :: proc(t: ^testing.T) { _ = t }
+@(test)
+t5 :: proc(t: ^testing.T) { _ = t }
+@(test)
+t6 :: proc(t: ^testing.T) { _ = t }
+@(test)
+t7 :: proc(t: ^testing.T) { _ = t }
+@(test)
+t8 :: proc(t: ^testing.T) { _ = t }
+EOF
+if timeout 30 "$ODIN_BIN" test "$TEST_MODE_DIR/threaded.odin" -o "$TEST_MODE_DIR/bin_threaded" >/dev/null 2>&1; then
+	threaded_ok=1
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		if ! timeout 5 "$TEST_MODE_DIR/bin_threaded" >/dev/null 2>&1; then
+			threaded_ok=0
+			break
+		fi
+	done
+	if [ "$threaded_ok" = 1 ]; then
+		echo "ok   odinc_test_mode_threaded_pool (10/10 clean runs)"
+		pass=$((pass + 1))
+	else
+		echo "FAIL odinc_test_mode_threaded_pool: produced binary hung or crashed" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL odinc_test_mode_threaded_pool: build or first run timed out" >&2
+	fail=$((fail + 1))
+fi
+# A bare relative -o name must still be launched: `sh -c "name"` would search
+# PATH and fail with 127 instead of running the freshly built binary.
+if ( cd "$TEST_MODE_DIR" && timeout 30 "$ODIN_BIN" test tests.odin -o rel_test_bin >/dev/null 2>&1 ); then
+	echo "ok   odinc_test_mode_relative_output"
+	pass=$((pass + 1))
+else
+	echo "FAIL odinc_test_mode_relative_output: bare relative -o binary not launched" >&2
+	fail=$((fail + 1))
+fi
 build_and_run when_odin_test_build_mode 42 'package main
 main :: proc() -> int {
 	when ODIN_TEST {

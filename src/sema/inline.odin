@@ -742,9 +742,13 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 
 	// Allocate caller locals for every callee local, initializing parameters
 	// from the arguments in declaration order (arguments evaluate once).
+	// Non-parameter locals are zero-initialized exactly like the callee's own
+	// prologue would: a spliced path that reads a local before assigning it
+	// (e.g. a named result on a branch that returns early) must see zero, not
+	// whatever the caller's stack slot held.
 	remap := make([]int, len(callee.locals))
 	defer delete(remap)
-	prefix := make([dynamic]^checked.Stmt, 0, callee.param_count)
+	prefix := make([dynamic]^checked.Stmt, 0, len(callee.locals) + len(callee.returns))
 	defer delete(prefix)
 	for i in 0 ..< len(callee.locals) {
 		loc := callee.locals[i]
@@ -760,6 +764,10 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 			pst.local = ni
 			pst.expr = call.args[i]
 			append(&prefix, pst)
+		} else {
+			zst := new_stmt(st.c, .Init_Local, s.pos)
+			zst.local = ni
+			append(&prefix, zst)
 		}
 	}
 	// One caller temp per result; returns assign them in declaration order.
@@ -769,6 +777,11 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 		rt := len(st.c.procedure.locals)
 		append(&st.c.procedure.locals, checked.Local{name = "", type = ret.type, pos = s.pos})
 		ret_temps[i] = rt
+		// A return path that assigns nothing (the callee's named result was
+		// never set) yields the result's zero value, as in a real call.
+		zst := new_stmt(st.c, .Init_Local, s.pos)
+		zst.local = rt
+		append(&prefix, zst)
 	}
 	has_return := inline_stmt_has_return(callee.stmts[:])
 	body := inline_copy_stmt_list(st, callee.stmts[:], remap, ret_temps)
