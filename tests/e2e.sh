@@ -10568,6 +10568,17 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A value converts to a union variant it coerces to (an integer scalar
+# broadcast into an array variant).
+build_and_run union_array_variant_broadcast 42 'package main
+Target :: union { []int, [2]u32 }
+main :: proc() -> int {
+	assigned: Target = 8192
+	v, ok := assigned.([2]u32)
+	if !ok || v[0] != 8192 || v[1] != 8192 { return 1 }
+	return 42
+}'
+
 # An explicit array cast converts element-wise instead of transmuting a
 # same-sized image.
 build_and_run array_cast_elementwise 42 'package main

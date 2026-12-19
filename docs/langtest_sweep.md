@@ -15,7 +15,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | suite | classification | detail |
 | --- | --- | --- |
 | `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After the fixes below, the merged harness source builds except 5 `type_of(value)` errors in hoisted nested procedure signatures (all in test_signature_scope.odin, see remaining divergence 1); the subset does not yet build end to end, so no pass count is quoted. |
-| `tests/issues` | **mixed** | 284 directories processed (round 12 re-run): 106 PASS, 78 PASS (both reject), 55 OUR_BUILD_FAIL, 35 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
+| `tests/issues` | **mixed** | 284 directories processed (round 13 re-run at `1db55ae`): 107 PASS, 78 PASS (both reject), 54 OUR_BUILD_FAIL, 35 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
 | `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
@@ -196,6 +196,28 @@ causes, each with an e2e regression:
 | 43 | `foreign import lib "missing"` (unused) | a missing library failed the build even when no symbol needed it | the link reports it only on failure (e2e updated: unused import builds, used symbol is rejected) |
 | 44 | `(matrix[4,4]f32)(1)`, `global := matrix[2,3]i32{...}` | no scalar-to-matrix cast and no matrix literal type inference | diagonal matrix coercion in casts; `infer_global_type` accepts matrix/SIMD literals |
 | 45 | `@(disabled = true)` on a polymorphic proc | the attribute was dropped, so the body was checked on instantiation | `@(disabled)` is lowered, evaluated after enums, and the instantiated body is skipped (non-generic disabled procedures are still checked, like the reference); disabled procedures may not return values |
+
+### Round 13 (continued OUR_BUILD_FAIL triage)
+
+All 66 remaining cases were confirmed to build and run under the oracle except
+`test_issue_7700` (the oracle fails it too). The remaining failures are mostly
+singletons; the shared causes found and fixed this round:
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 47 | `assigned: Target = TARGET_SIZE` with `Target :: union { []Item, [2]u32 }` | the union coercion never tried a variant the value implicitly coerces to (an integer scalar broadcast into an array variant) | pass 1 of the union conversion tries `coerce_expr` on the variant |
+| 48 | `B_AS_A : A : B{...}` with `B :: struct { using u: A }` | constant struct initialization required the literal's type to be the target; a `using` field never reached | the constant struct case evaluates through a using field and copies the reached field (rebasing its runtime descriptors) |
+| 49 | `L1_CONST : L1{c = 7, a = 1}` (promoted keys) | the constant keyed-literal path only matched direct fields | promoted keys fill a nested literal for their using field, like the checker |
+
+Still open in this group: `test_issue_4137` also needs promoted fields of a
+`using` ARRAY field in the checker (`Vec{x = 1}` with `using p: [3]f32`);
+`test_issue_const_array_broadcast` reports a call at the wrong source position
+(`U$file0` blamed while the callee is `take_target`); `test_issue_4578` checks
+default arguments that reference `$T` after the substitutions are popped;
+`test_issue_7708`/`7817` are polymorphic-record identity cases;
+`test_issue_6302`/`7875_7471`/`8729` need matrix-against-array-of-matrix
+broadcasting and matrix map keys; `#location` and `#load_directory` are not
+implemented at all.
 
 ### tests/issues
 

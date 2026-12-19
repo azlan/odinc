@@ -7900,6 +7900,36 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return false
 		}
 		if actual != expected {
+			// A struct initializes another one through a `using` field
+			// (`B_AS_A : A : B{...}` with `B :: struct { using u: A }`):
+			// evaluate as the source type and copy the reached field.
+			if types.kind_of(env.tt, strip_distinct_id(env.tt, actual)) == .Struct {
+				if off_uc, found_uc := find_using_field_offset(env.tt, strip_distinct_id(env.tt, actual), strip_distinct_id(env.tt, expected), 0); found_uc {
+					tmp_uc := make([]u8, types.size_of(env.tt, actual))
+					defer delete(tmp_uc)
+					inits_uc := make([dynamic]checked.Global_Init, 0, 4)
+					defer delete(inits_uc)
+					if const_eval_aggregate_into(env, e, actual, tmp_uc, 0, &inits_uc) {
+						esz_uc := types.size_of(env.tt, expected)
+						if off_uc >= 0 && off_uc + esz_uc <= len(tmp_uc) && base + esz_uc <= len(dst) {
+							copy(dst[base:base + esz_uc], tmp_uc[off_uc:off_uc + esz_uc])
+							// Runtime descriptors of the reached field move to
+							// their place in the destination; others are dropped.
+							for it_uc in inits_uc {
+								if it_uc.offset >= off_uc && it_uc.offset < off_uc + esz_uc {
+									it2 := it_uc
+									it2.offset = base + it_uc.offset - off_uc
+									append(inits, it2)
+								} else if it_uc.bytes != nil {
+									delete(it_uc.bytes)
+								}
+							}
+							resize(&inits_uc, 0)
+							return true
+						}
+					}
+				}
+			}
 			diag.add(env.diags, e.pos, "cannot initialize %s with value of type %s", type_name(env.tt, expected), type_name(env.tt, actual))
 			return false
 		}
@@ -7914,6 +7944,8 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		if keyed {
 			seen := make([]bool, len(data.fields))
 			defer delete(seen)
+			handled := make([]bool, len(e.args))
+			defer delete(handled)
 			for arg, i in e.args {
 				key := e.arg_names[i] if i < len(e.arg_names) else ""
 				field_index := -1
@@ -7924,16 +7956,66 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 					}
 				}
 				if field_index < 0 {
-					diag.add(env.diags, e.pos, "struct '%s' has no field '%s'", e.name, key)
-					return false
+					continue
 				}
 				if seen[field_index] {
 					diag.add(env.diags, e.pos, "duplicate field '%s' in struct literal", key)
 					return false
 				}
 				seen[field_index] = true
+				handled[i] = true
 				field := data.fields[field_index]
 				if !const_eval_aggregate_into(env, arg, field.type, dst, base + field.offset, inits) {
+					return false
+				}
+			}
+			// Keys promoted through a `using` field fill that field's own
+			// nested literal (`B{str = "x"}` with `B :: struct { using u: A }`).
+			for field, fi in data.fields {
+				if !field.is_using || seen[fi] {
+					continue
+				}
+				if types.kind_of(env.tt, strip_distinct_id(env.tt, field.type)) != .Struct {
+					continue
+				}
+				sub_args := make([dynamic]^ast.Expr, 0, 2)
+				sub_names := make([dynamic]string, 0, 2)
+				for arg, i in e.args {
+					if handled[i] {
+						continue
+					}
+					key := e.arg_names[i] if i < len(e.arg_names) else ""
+					if key == "" {
+						continue
+					}
+					if _, _, pok := find_promoted_field(env.tt, field.type, key, 0, 0); pok {
+						append_fast(&sub_args, arg)
+						append_fast(&sub_names, key)
+						handled[i] = true
+					}
+				}
+				if len(sub_args) > 0 {
+					sub := new(ast.Expr)
+					sub.kind = .Struct_Literal
+					sub.name = types.name_of(env.tt, field.type)
+					sub.pos = e.pos
+					sub.args = sub_args[:]
+					sub.arg_names = sub_names[:]
+					ok_sub := const_eval_aggregate_into(env, sub, field.type, dst, base + field.offset, inits)
+					delete(sub_args)
+					delete(sub_names)
+					if !ok_sub {
+						return false
+					}
+				} else {
+					delete(sub_args)
+					delete(sub_names)
+				}
+			}
+			for arg, i in e.args {
+				if !handled[i] {
+					key := e.arg_names[i] if i < len(e.arg_names) else ""
+					diag.add(env.diags, arg.pos, "struct '%s' has no field '%s'", e.name, key)
 					return false
 				}
 			}
@@ -18507,6 +18589,16 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 				matched = true
 			} else if pass_u == 0 && types.kind_of(tt, expr.type) == .Procedure && types.kind_of(tt, variant) == .Procedure && same_proc_signature(tt, expr.type, variant) {
 				matched = true
+			} else if pass_u == 1 {
+				// Last resort: any variant the value coerces to (e.g. an
+				// integer scalar broadcast into an array variant).
+				saved_nd_v := len(c.diags.items)
+				if coerce_expr(c, expr, variant) {
+					resize(&c.diags.items, saved_nd_v)
+					matched = true
+				} else {
+					resize(&c.diags.items, saved_nd_v)
+				}
 			}
 			if matched {
 				saved := expr^
