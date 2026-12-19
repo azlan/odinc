@@ -503,8 +503,7 @@ coverage plus object-level interop.
 - `-emit-llvm` (diagnostic): write the `.ll` text next to the output (or print
   with `-emit-llvm:-`), analogous to the IR dump (`ODINC_DEBUG_IR_DUMP`). This works
   without any LLVM toolchain installed.
-- `ODINC_LLVM_CC` selects the clang binary (default `clang`), `ODINC_LLVM_OPT`
-  the optimization level (default `-O2`), and `-keep-ll` keeps the generated
+- The backend runs `clang` from PATH at `-O2`; `-keep-ll` keeps the generated
   file for inspection.
 - `-ssa-passes:basic|off` keeps its meaning (the IR pipeline runs before the
   LLVM mapping). `-ssa-regalloc` is ignored by this backend (LLVM allocates).
@@ -521,7 +520,7 @@ Only `src/driver/` runs processes. When (and only when) the backend is
    `-nostdlib -static` for freestanding mode, mirroring the direct linker's
    choice).
 4. On tool failure, print clang's stderr verbatim and exit non-zero.
-5. Missing tool: `odinc: -backend:llvm requires 'clang' on PATH (set ODINC_LLVM_CC)`.
+5. Missing tool: `odinc: -backend:llvm requires 'clang' on PATH`.
    Never attempt to install or fall back silently to the direct backend -
    a silent fallback would make benchmark results lie.
 

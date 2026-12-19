@@ -1489,28 +1489,15 @@ llvm_emit :: proc(program: ^checked.Program, out_path: string, mode: Llvm_Mode) 
 		return true
 	}
 
-	cc_env := os.get_env("ODINC_LLVM_CC", context.allocator)
-	defer delete(cc_env)
-	cc := cc_env
-	if len(cc) == 0 {
-		cc = "clang"
-	}
+	cc := "clang"
 	cc_path := llvm.find_in_path(cc, context.allocator)
 	defer delete(cc_path)
 	if len(cc_path) == 0 {
-		fmt.eprintfln("odinc: -backend:llvm requires '%s' on PATH (set ODINC_LLVM_CC)", cc)
+		fmt.eprintfln("odinc: -backend:llvm requires '%s' on PATH", cc)
 		return false
 	}
-	opt_env := os.get_env("ODINC_LLVM_OPT", context.allocator)
-	defer delete(opt_env)
-	opt := opt_env
-	if len(opt) == 0 {
-		opt = "2"
-	}
-	opt_flag := fmt.aprintf("-O%s", opt)
-	defer delete(opt_flag)
 
-	cmd := []string{cc_path, "-Wno-override-module", "-x", "ir", ll_path, opt_flag, "-o", out_path}
+	cmd := []string{cc_path, "-Wno-override-module", "-x", "ir", ll_path, "-O2", "-o", out_path}
 	state, out, err_out, exec_err := os.process_exec(os.Process_Desc{command = cmd}, context.allocator)
 	defer {
 		delete(out)

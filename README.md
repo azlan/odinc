@@ -59,7 +59,6 @@ code. `test` builds and runs a test file.
 | `ODINC_SSA_REGALLOC` | `linear` or `spill` |
 | `ODINC_SSA_PASSES` | `basic` or `off` |
 | `ODINC_LAZY_BODIES` | `on` or `off` |
-| `ODINC_LLVM_CC`, `ODINC_LLVM_OPT` | C compiler and optimization flag used by the LLVM backend |
 
 ## Example
 
