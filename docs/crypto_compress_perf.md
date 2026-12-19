@@ -420,6 +420,29 @@ rewrites the compiler in place while test runs exec it), which produces
 exactly these hang/SIGILL/SIGSEGV-in-random-proc symptoms. Re-test after a
 clean rebuild with no concurrent builds.
 
+## Phase 5 results (2026-12-19): multi-return splicing fixed
+
+The second splicing bug is fixed by copying the whole `checked.Local` for
+every spliced callee local (instead of name/type/pos/any_int only) and by
+rejecting `#by_ptr` callees. With both, the straight-line restriction is gone
+and:
+
+- the merged crypto suite passes, 57/57 (it miscompiled `crypto/noise`
+  before);
+- the self-host fixed point stays byte-identical (stage1 == stage2);
+- the full e2e suite is 908 passed with only the two test-mode flakes
+  (`odinc_test_mode_threaded_pool`, `odinc_test_mode_relative_output`);
+- the deterministic bench is unchanged: 12,807.9 M both with and without the
+  restriction on this tree, repeatable to +-0.00%.
+
+So the additional inlining neither helps nor hurts the arbiter, and the
+correctness fix lets the splicer take the general case.
+
+Remaining per-lane SIMD paths (`_dq_ramp`-style multi-source swizzles,
+`gctr_hw`'s 128-bit aggregate traffic around AES-NI intrinsics) were not
+addressed in this round; they need a register-allocation story for XMM
+values rather than more per-op peepholes.
+
 ## Workstreams, ranked by expected payoff
 
 *Phase 0 re-ranks these: SSA reaches only ~25% of executed instructions and is
