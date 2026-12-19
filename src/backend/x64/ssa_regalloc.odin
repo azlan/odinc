@@ -896,8 +896,8 @@ ra_crossed_calls :: proc(call_positions: []int, start, end: int) -> int {
 	return n
 }
 
-// ra_spill_seg assigns segment `seg` a stack slot (reusing a slot whose
-// previous occupant ended before this segment starts).
+// ra_spill_seg assigns segment `seg` its own stack slot. Slots are never
+// reused: linear position is not dominance across a back edge.
 @(private)
 ra_spill_seg :: proc(fn: ^M_Function, seg: ^Ra_Seg, slot_list: ^[dynamic]Ra_Slot) {
 	seg.state = .Spilled
@@ -1738,17 +1738,14 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 	end := segs[vi].end
 	iv := &intervals[v]
 	u := ra_next_use(use_idx, v, p, end)
-	// The boundary store for this split is emitted *before* instruction
-	// p/2, so when p/2 is a block label the store executes at the end of the
-	// previous block, not in the block the label starts. Dominance must be
-	// checked against the block that really executes the store: a loop
-	// header reached from a back edge would otherwise skip the store and its
-	// reloads would read a stale slot (the value that previously occupied
-	// the reused slot).
+	// The boundary store for this split is emitted before instruction p/2,
+	// or right after it when p/2 is a block label (so a jump to the label
+	// cannot skip it). Either way it executes in block_of[p/2], and
+	// dominance must be checked against that block: checking the previous
+	// instruction's block instead proves the store for a block it never
+	// runs in (and wrongly declines the split when a loop header's label
+	// directly follows the latch, where the previous block is the latch).
 	store_block := lv.block_of[p / 2]
-	if p / 2 > 0 {
-		store_block = lv.block_of[p / 2 - 1]
-	}
 	if u < end && store_block != lv.block_of[u / 2] {
 		return false
 	}
@@ -2032,12 +2029,22 @@ Ra_Boundary :: struct {
 	words:      u8,
 	type_id:    types.ID,
 	remat_inst: int, // >= 0: re-emit this MIR instruction with dst = to
+	// at_def boundaries are spill stores written right after a definition:
+	// they belong to the defining block, so when the following instruction
+	// is a label they are emitted BEFORE it (still in the defining block),
+	// while segment-change boundaries at a label are emitted after it.
+	at_def:     bool,
 }
 
 @(private)
 ra_boundary_cmp :: proc(a, b: Ra_Boundary) -> bool {
 	if a.inst != b.inst {
 		return a.inst < b.inst
+	}
+	// At one instruction, definition stores come before segment changes so
+	// the label emission can consume them as one prefix.
+	if a.at_def != b.at_def {
+		return a.at_def
 	}
 	return a.vreg < b.vreg
 }
@@ -2111,7 +2118,7 @@ ra_boundary_moves :: proc(fn: ^M_Function, moves: ^[dynamic]M_Move, b: Ra_Bounda
 // still has to read. Rematerializations run after the moves that read their
 // destination.
 @(private)
-ra_emit_boundaries :: proc(fn: ^M_Function, alloc: ^M_Alloc, out: ^[dynamic]M_Instr, boundaries: []Ra_Boundary, bi: ^int, i: int) {
+ra_emit_boundaries :: proc(fn: ^M_Function, alloc: ^M_Alloc, out: ^[dynamic]M_Instr, boundaries: []Ra_Boundary, bi: ^int, i: int, before_label := false) {
 	moves := make([dynamic]M_Move, 0, 4)
 	defer delete(moves)
 	Remat :: struct {
@@ -2120,8 +2127,17 @@ ra_emit_boundaries :: proc(fn: ^M_Function, alloc: ^M_Alloc, out: ^[dynamic]M_In
 	}
 	remats: [4]Remat
 	nremat := 0
-	for bi^ < len(boundaries) && boundaries[bi^].inst <= i {
+	for bi^ < len(boundaries) {
 		b := boundaries[bi^]
+		if b.inst > i {
+			break
+		}
+		// With before_label, stop at the segment-change boundaries of
+		// instruction i: they belong after the label, while definition
+		// stores (at_def) at i still belong to the preceding block.
+		if before_label && b.inst == i && !b.at_def {
+			break
+		}
 		before := len(moves)
 		ra_boundary_moves(fn, &moves, b)
 		if b.remat_inst >= 0 && len(moves) > before && nremat < len(remats) {
@@ -2178,29 +2194,47 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 			s = alloc.segs[s].next
 		}
 	}
-	store_at_def :: proc(fn: ^M_Function, alloc: ^M_Alloc, boundaries: ^[dynamic]Ra_Boundary, v, pos, after: int) {
-		from := alloc.segs[ra_seg_seek(alloc.segs, alloc.seg_head[v], pos, true)].loc
+	// store_at_def appends the slot store for one definition and reports
+	// whether a real store was emitted. A definition whose segment has no
+	// location (a rematerialized constant) has nothing to store from: the
+	// resulting move would have a .None source and be dropped at emission,
+	// so it must not mark the slot stored.
+	store_at_def :: proc(fn: ^M_Function, alloc: ^M_Alloc, boundaries: ^[dynamic]Ra_Boundary, v, pos, after: int) -> bool {
+		si := ra_seg_seek(alloc.segs, alloc.seg_head[v], pos, true)
+		if si < 0 {
+			return false
+		}
+		from := alloc.segs[si].loc
+		if from.kind == .None {
+			return false
+		}
+		stored := false
 		s := alloc.seg_head[v]
 		for s >= 0 {
 			if alloc.segs[s].state == .Spilled {
 				append(boundaries, Ra_Boundary{
 					inst = after, vreg = v, from = from, to = alloc.segs[s].loc,
 					words = ra_vreg_words(fn, v), type_id = fn.vregs[v].type, remat_inst = -1,
+					at_def = true,
 				})
+				stored = true
 			}
 			s = alloc.segs[s].next
 		}
+		return stored
 	}
 	for p in fn.params {
 		v := int(p)
 		if v < nv && has_spill[v] && ra_seg_seek(alloc.segs, alloc.seg_head[v], 1, true) >= 0 {
-			store_at_def(fn, alloc, &boundaries, v, 1, 0)
-			slot_stored[v] = true
+			if store_at_def(fn, alloc, &boundaries, v, 1, 0) {
+				slot_stored[v] = true
+			}
 		}
 	}
 	if h := int(fn.hidden_out); h >= 0 && h < nv && has_spill[h] && ra_seg_seek(alloc.segs, alloc.seg_head[h], 1, true) >= 0 {
-		store_at_def(fn, alloc, &boundaries, h, 1, 0)
-		slot_stored[h] = true
+		if store_at_def(fn, alloc, &boundaries, h, 1, 0) {
+			slot_stored[h] = true
+		}
 	}
 	{
 		i := 0
@@ -2214,12 +2248,22 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 					j += 1
 				}
 			}
-			if inst.dst.kind == .VReg && j < len(fn.insts) {
-				v := int(inst.dst.id)
-				pos := is_group ? 2 * i : 2 * i + 1
-				if v < nv && has_spill[v] && ra_seg_seek(alloc.segs, alloc.seg_head[v], pos, true) >= 0 {
-					store_at_def(fn, alloc, &boundaries, v, pos, j)
-					slot_stored[v] = true
+			// Every member of a parallel group defines its destination:
+			// phi edge copies land here as second and later moves, and a
+			// spilled phi destination whose slot is only written for the
+			// group's first move reads a stale slot on the other edges.
+			if j < len(fn.insts) {
+				for k in i ..< j {
+					if fn.insts[k].dst.kind != .VReg {
+						continue
+					}
+					v := int(fn.insts[k].dst.id)
+					pos := is_group ? 2 * i : 2 * i + 1
+					if v < nv && has_spill[v] && ra_seg_seek(alloc.segs, alloc.seg_head[v], pos, true) >= 0 {
+						if store_at_def(fn, alloc, &boundaries, v, pos, j) {
+							slot_stored[v] = true
+						}
+					}
 				}
 			}
 			i = j
@@ -2257,13 +2301,18 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 	i := 0
 	for i < len(fn.insts) {
 		if fn.insts[i].op == .Label {
-			// A boundary at a label belongs to the block the label starts
-			// (that is the block ra_split_victim proved dominates the later
-			// uses). Emitting it before the label would put it in the
-			// predecessor block, so a jump to the label would skip the move.
+			// A segment-change boundary at a label belongs to the block
+			// the label starts (that is the block ra_split_victim proved
+			// dominates the later uses). Emitting it before the label
+			// would put it in the predecessor block, so a jump to the
+			// label would skip the move. Definition stores at the label
+			// are the opposite: they belong to the block that just ended,
+			// before any jump away from it, so they stay before the label.
+			idx := i
+			ra_emit_boundaries(fn, alloc, &out, boundaries[:], &bi, idx, true)
 			append(&out, fn.insts[i])
 			i += 1
-			ra_emit_boundaries(fn, alloc, &out, boundaries[:], &bi, i - 1)
+			ra_emit_boundaries(fn, alloc, &out, boundaries[:], &bi, idx)
 			continue
 		}
 		ra_emit_boundaries(fn, alloc, &out, boundaries[:], &bi, i)

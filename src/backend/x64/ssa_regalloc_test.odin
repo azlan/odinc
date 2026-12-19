@@ -746,3 +746,165 @@ test_r11_xmm15_allocatable :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, used_xmm15, "XMM15 was not used under XMM pressure")
 }
+
+// A spilled value defined by a parallel-move group gets its slot store
+// right after the group, for every group member - not only the first.
+// Phi edge copies define their destinations as second and later group
+// moves; missing those left the slot to a split-point boundary store,
+// which reads whatever the head register holds at the split point.
+@(test)
+test_spill_store_after_group_definition :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	first := tv(&fn)
+	v := tv(&fn)
+	sum := tv(&fn)
+	out := tv(&fn)
+	// v is the second member of the group.
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(first), a = m_gp(.RSI), par = 7})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(v), a = m_gp(.RDI), par = 7})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(sum), a = m_vreg(first)})
+	vals: [18]VReg
+	for i in 0 ..< 18 {
+		vals[i] = tv(&fn)
+		m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(vals[i]), a = m_gp(.RSI)})
+	}
+	// Each temp is used three times (an expensive interval to spill); v is
+	// used once at the very end, so pressure evicts v by splitting it.
+	for vreg in vals {
+		for _ in 0 ..< 3 {
+			m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(sum), a = m_vreg(sum), b = m_vreg(vreg)})
+		}
+	}
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(out), a = m_vreg(v)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+
+	head := alloc.seg_head[int(v)]
+	testing.expect_value(t, alloc.segs[head].state, Ra_Seg_State.Active)
+	tail := alloc.segs[head].next
+	testing.expect(t, tail >= 0, "v was not split")
+	if tail < 0 {
+		return
+	}
+	testing.expect_value(t, alloc.segs[tail].state, Ra_Seg_State.Spilled)
+	slot := alloc.segs[tail].loc.slot
+
+	// The slot store must sit right after the group (the first few
+	// rewritten instructions), not at the split point under pressure.
+	store_idx := -1
+	for inst, i in fn.insts {
+		if inst.op == .Mov && inst.dst.kind == .Frame && inst.dst.disp == slot {
+			store_idx = i
+			break
+		}
+	}
+	testing.expectf(t, store_idx >= 0 && store_idx <= 3, "slot store for group-defined v at rewritten index %d, want right after the group", store_idx)
+}
+
+// ra_split_victim's dominance check must use the block that really
+// executes the boundary store. Boundaries at a label are emitted after
+// the label, i.e. in the label's block - including when the header label
+// directly follows the latch block in layout order, where the previous
+// instruction's block is the latch and proves nothing about the header.
+@(test)
+test_split_at_header_label_following_latch :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	v := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(v), imm = 5}) // 0
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})                                     // 1 latch block
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 2})                                       // 2
+	m_emit(&fn, M_Instr{op = .Label, imm = 2})                                     // 3 header block
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(v), b = m_vreg(v)}) // 4 use
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 1})                                       // 5
+	m_emit(&fn, M_Instr{op = .Ret})                                                // 6
+
+	lv := ra_build_liveness(&fn)
+	defer ra_liveness_destroy(&lv)
+	use_idx := Ra_Use_Index{
+		positions = make([]int, 1),
+		offset    = make([]int, 3),
+		count     = make([]int, 2),
+	}
+	defer {
+		delete(use_idx.positions)
+		delete(use_idx.offset)
+		delete(use_idx.count)
+	}
+	use_idx.positions[0] = 2 * 4
+	use_idx.offset[0] = 0
+	use_idx.offset[1] = 1
+	use_idx.offset[2] = 1
+	use_idx.count[0] = 1
+	intervals := make([]Ra_Interval, 2)
+	defer delete(intervals)
+	intervals[0] = Ra_Interval{vreg = 0, start = 1, end = 12, remat_inst = -1}
+	intervals[1] = Ra_Interval{vreg = 1, start = 9, end = 10, remat_inst = -1}
+	segs := make([dynamic]Ra_Seg, 0, 2)
+	defer delete(segs)
+	append(&segs, Ra_Seg{vreg = 0, start = 1, end = 12, state = .Active, loc = M_Loc{kind = .GP, reg = u8(Reg.RSI)}, next = -1, remat_inst = -1})
+	seg_last := make([]int, 2)
+	defer delete(seg_last)
+	seg_last[0] = 0
+	seg_last[1] = -1
+	slot_list := make([dynamic]Ra_Slot)
+	defer delete(slot_list)
+	alloc: M_Alloc
+
+	// Split exactly at the header label (doubled position 2*3).
+	ok := ra_split_victim(&fn, &segs, seg_last, &slot_list, &alloc, &use_idx, intervals[:], &lv, 0, 2 * 3)
+	testing.expect(t, ok, "split at a header label following the latch was declined")
+	testing.expect_value(t, segs[0].end, 6)
+	testing.expect_value(t, len(segs), 2)
+	if len(segs) == 2 {
+		testing.expect_value(t, segs[1].state, Ra_Seg_State.Spilled)
+	}
+}
+
+// A spill store written after a definition that is the last instruction
+// of its block belongs to that block: it must be emitted before the
+// following label, not after it in the successor block (whose other
+// predecessors never execute the definition). Hand-built allocation, so
+// the rewrite placement is forced exactly.
+@(test)
+test_spill_store_before_following_label :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	v := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(v), a = m_gp(.RSI)}) // 0 def1
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(v), a = m_gp(.RDI)}) // 1 def2, last in block
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})                                        // 2
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(v), b = m_vreg(v)}) // 3 use
+	m_emit(&fn, M_Instr{op = .Ret})                                                   // 4
+
+	alloc := M_Alloc{mode = .Linear, frame_size = 32, scratch_off = 16}
+	defer m_alloc_destroy(&alloc)
+	alloc.seg_head = make([]int, 2)
+	alloc.seg_head[0] = 0
+	alloc.seg_head[1] = -1
+	alloc.segs = make([]Ra_Seg, 2)
+	alloc.segs[0] = Ra_Seg{vreg = 0, start = 0, end = 3, state = .Active, loc = M_Loc{kind = .GP, reg = u8(Reg.RSI)}, next = 1, remat_inst = -1}
+	alloc.segs[1] = Ra_Seg{vreg = 0, start = 3, end = 9, state = .Spilled, loc = M_Loc{kind = .Slot, slot = 8}, next = -1, remat_inst = -1}
+
+	ra_rewrite(&fn, &alloc)
+
+	label_idx := -1
+	for inst, i in fn.insts {
+		if inst.op == .Label && inst.imm == 1 {
+			label_idx = i
+			break
+		}
+	}
+	testing.expect(t, label_idx > 0, "label lost in rewrite")
+	if label_idx > 0 {
+		before := fn.insts[label_idx - 1]
+		testing.expectf(t, before.op == .Mov && before.dst.kind == .Frame && before.dst.disp == 8,
+			"spill store is not the last instruction before the label (op=%v dst.kind=%v)",
+			before.op, before.dst.kind)
+	}
+}
