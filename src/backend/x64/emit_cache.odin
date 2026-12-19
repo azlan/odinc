@@ -543,7 +543,7 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 	if pkg_cache != nil && pkg_cache.aborted {
 		return Emitted_Module{failed = true}
 	}
-	image := finish_module(&m, offsets, nil)
+	image := finish_module(&m, offsets, nil, pkg_cache)
 	dump_sym_map(program, offsets)
 	if image.failed {
 		// Never cache an aborted module: a later replay would reuse it.

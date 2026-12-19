@@ -20662,7 +20662,7 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 // `cache` holds an identical type-info result for this program shape the blob
 // emission is skipped and the cached data/relocation patches are re-applied.
 @(private)
-finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = nil) -> Emitted_Module {
+finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = nil, pkg_cache: ^Pkg_Emit_Cache = nil) -> Emitted_Module {
 	// Closure proof on the patched references: text offset 0 is the entry
 	// stub, so a call target with offset 0 was never placed. Patching it
 	// would silently call the entry; fail the module instead and let the
@@ -20687,6 +20687,16 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 	}
 	for rc in m.relative_calls {
 		if rc.owner < 0 || rc.owner >= len(offsets) || offsets[rc.owner] == 0 {
+			m.unplaced_ref = true
+			continue
+		}
+		// A relative call targets the middle of the owner's text, so the
+		// owner must have been replayed byte for byte: an owner emitted
+		// normally has different instruction offsets and `intra` would point
+		// into the wrong instruction. Every replay has happened by now, so
+		// the decision is final (checking it at replay time was order-
+		// dependent: the owner can be processed after its caller).
+		if pkg_cache != nil && !pkg_cache.replayed[rc.owner] {
 			m.unplaced_ref = true
 			continue
 		}

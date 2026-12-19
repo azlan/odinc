@@ -1585,7 +1585,17 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 			} else {
 				owner, _ = pkg_resolve_proc(c, m, fix.callee)
 			}
-			if owner < 0 || !c.replayed[owner] {
+			if owner < 0 {
+				return false
+			}
+			// The owner may not have been replayed yet (procedures are
+			// emitted in program order, and the owner can come later), so
+			// for an interface-backed owner replay-ness is validated when the
+			// fixup is patched - by then every replay has happened. An owner
+			// with a checked body can be emitted normally, with different
+			// instruction offsets, so the stored intra offset is useless:
+			// give up this record and let the owner emit normally.
+			if !c.replayed[owner] && !m.program.procs[owner].from_interface {
 				return false
 			}
 			append(&m.relative_calls, Relative_Call{disp_offset = fix.disp_offset + delta, owner = owner, intra = int(fix.intra)})
