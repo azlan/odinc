@@ -13049,6 +13049,87 @@ EOF
 	fi
 done
 
+# Persistent daemon session (ODINC_SESSION_PERSIST=1): the daemon's checker
+# session is written to disk, so the first build after a daemon restart resumes
+# it instead of re-checking the whole program. Every resumed build must match
+# an independent full build byte for byte.
+echo "== persistent daemon session =="
+
+SP_DIR="$TMP/sess_proj"
+SP_CACHE="$TMP/sess_cache"
+mkdir -p "$SP_DIR"
+
+sp_build() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP_CACHE" ODINC_SESSION_PERSIST=1 ODINC_BUILD_IFACE=0 "$ODIN_BIN" "$@"
+}
+
+sp_run_exit() {
+	local bin="$1" want="$2"
+	local got
+	if "$bin" >/dev/null 2>&1; then got=0; else got=$?; fi
+	[[ "$got" -eq "$want" ]]
+}
+
+cat > "$SP_DIR/main.odin" <<'ODINEOF'
+package main
+
+double :: proc(x: int) -> int {
+	return x * 2
+}
+
+main :: proc() -> int {
+	return double(20) + 1
+}
+ODINEOF
+
+# 1. Seed the session with a full build (this also starts a daemon).
+if sp_build build "$SP_DIR/main.odin" -o "$SP_DIR/prog" >"$TMP/sp1.out" 2>"$TMP/sp1.err" &&
+   sp_run_exit "$SP_DIR/prog" 41 &&
+   find "$SP_CACHE/session" -name '*.bin' 2>/dev/null | grep -q .; then
+	# 2. Kill the daemon; the next build has no in-memory state to talk to.
+	pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+	sleep 0.1
+	sed -i 's/return double(20) + 1/return double(21) + 1/' "$SP_DIR/main.odin"
+	if sp_build build -show-timings "$SP_DIR/main.odin" -o "$SP_DIR/prog" >"$TMP/sp2.out" 2>"$TMP/sp2.err" &&
+	   sp_run_exit "$SP_DIR/prog" 43 &&
+	   grep -q "timings: session resume" "$TMP/sp2.err" &&
+	   ! grep -q "timings: sema" "$TMP/sp2.err"; then
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP_CACHE.ref" ODINC_BUILD_IFACE=0 ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$SP_DIR/main.odin" -o "$SP_DIR/prog_ref" >/dev/null 2>&1
+		if cmp -s "$SP_DIR/prog" "$SP_DIR/prog_ref"; then
+			echo "ok   session_resume_after_daemon_restart"
+			pass=$((pass + 1))
+		else
+			echo "FAIL session_resume_after_daemon_restart: binary differs from full build" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL session_resume_after_daemon_restart: no resume or wrong result" >&2
+		cat "$TMP/sp2.err" >&2
+		fail=$((fail + 1))
+	fi
+	# 3. A corrupt entry is rejected and the build still succeeds (full check).
+	pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+	for f in "$SP_CACHE"/session/*.bin; do
+		[[ -e "$f" ]] && printf 'corrupt-session-entry' > "$f"
+	done
+	printf '\n// corrupt round\n' >> "$SP_DIR/main.odin"
+	if sp_build build -show-timings "$SP_DIR/main.odin" -o "$SP_DIR/prog" >"$TMP/sp3.out" 2>"$TMP/sp3.err" &&
+	   sp_run_exit "$SP_DIR/prog" 43 &&
+	   grep -q "timings: sema" "$TMP/sp3.err"; then
+		echo "ok   session_corrupt_entry_recovers"
+		pass=$((pass + 1))
+	else
+		echo "FAIL session_corrupt_entry_recovers" >&2
+		cat "$TMP/sp3.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL session_resume_after_daemon_restart: seed build failed" >&2
+	cat "$TMP/sp1.err" >&2
+	fail=$((fail + 1))
+fi
+pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+
 # Parser robustness: constructs an older frontend used to reject or crash
 # on (see docs/parser_corpus_robustness.md). Each case must compile and run.
 build_and_run range_two_vars 93 'package main
