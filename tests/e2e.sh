@@ -829,6 +829,93 @@ ODIN_EOF
 	pass=$((pass + 1))
 }
 
+# bit_field C ABI: the backing integer is one INTEGER eightbyte, in registers and
+# on the stack, as an argument and as a result, alone and inside a struct.
+bit_field_c_abi() {
+	local name="bit_field_c_abi"
+	if ! command -v cc >/dev/null 2>&1; then
+		echo "ok   $name (skipped: cc not found)"
+		return
+	fi
+	cat > "$TMP/$name.c" <<'CEOF'
+typedef struct { unsigned a : 3; unsigned b : 5; } bf35;
+typedef struct { unsigned long a : 20; unsigned long b : 17; unsigned long c : 8; } bf64;
+typedef struct { signed char tag; bf35 bits; float tail; } mixed_bf;
+
+double bf35_arg(bf35 s, double next) { (void)s; return next; }
+int bf35_chk(bf35 s) { return (s.a == 5 && s.b == 9) ? 0 : 1; }
+bf35 bf35_ret(void) { bf35 s; s.a = 5; s.b = 9; return s; }
+double bf64_arg(bf64 s, double next) { (void)s; return next; }
+int bf64_chk(bf64 s) { return (s.a == 0xABCDE && s.b == 0x12345 && s.c == 0x5A) ? 0 : 1; }
+bf64 bf64_ret(void) { bf64 s; s.a = 0xABCDE; s.b = 0x12345; s.c = 0x5A; return s; }
+double mixed_arg(mixed_bf m, double next) { (void)m; return next; }
+int mixed_chk(mixed_bf m) { return (m.tag == 1 && m.bits.a == 5 && m.bits.b == 9 && m.tail == 2.5f) ? 0 : 1; }
+CEOF
+	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
+		echo "FAIL $name: C compile failed" >&2
+		cat "$TMP/$name.ccerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	cat > "$TMP/$name.odin" <<ODIN_EOF
+package main
+
+BF35 :: bit_field u32 { a: u32 | 3, b: u32 | 5 }
+BF64 :: bit_field u64 { a: u64 | 20, b: u64 | 17, c: u64 | 8 }
+Mixed :: struct { tag: i8, bits: BF35, tail: f32 }
+
+foreign import cobj "$name.o"
+
+foreign cobj {
+	bf35_arg :: proc(s: BF35, next: f64) -> f64 ---
+	bf35_chk :: proc(s: BF35) -> i32 ---
+	bf35_ret :: proc() -> BF35 ---
+	bf64_arg :: proc(s: BF64, next: f64) -> f64 ---
+	bf64_chk :: proc(s: BF64) -> i32 ---
+	bf64_ret :: proc() -> BF64 ---
+	mixed_arg :: proc(m: Mixed, next: f64) -> f64 ---
+	mixed_chk :: proc(m: Mixed) -> i32 ---
+}
+
+main :: proc() -> int {
+	s: BF35
+	s.a = 5
+	s.b = 9
+	if bf35_arg(s, 7) != 7 { return 1 }
+	if bf35_chk(s) != 0 { return 2 }
+	r := bf35_ret()
+	if r.a != 5 || r.b != 9 { return 3 }
+	w: BF64
+	w.a = 0xABCDE
+	w.b = 0x12345
+	w.c = 0x5A
+	if bf64_arg(w, 7) != 7 { return 4 }
+	if bf64_chk(w) != 0 { return 5 }
+	wr := bf64_ret()
+	if wr.a != 0xABCDE || wr.b != 0x12345 || wr.c != 0x5A { return 6 }
+	m := Mixed{tag = 1, bits = s, tail = 2.5}
+	if mixed_arg(m, 7) != 7 { return 7 }
+	if mixed_chk(m) != 0 { return 8 }
+	return 0
+}
+ODIN_EOF
+	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (bit_field register and stack ABI, argument and result)"
+	pass=$((pass + 1))
+}
+
 build_and_run() { e2e_run_async _e2e_build_and_run "$@"; }
 
 # Optional LLVM backend: build through -backend:llvm when clang is available.
@@ -2389,6 +2476,7 @@ foreign_multi_return
 f16_c_abi
 abi_stack_layout
 abi_vector_packing
+bit_field_c_abi
 build_and_run field_align_layout 42 'package main
 S1 :: struct #min_field_align(16) { a: i8, b: i32 }
 S2 :: struct #max_field_align(2) { a: i8, b: i32, c: i64 }
@@ -2433,6 +2521,110 @@ main :: proc() {}'
 expect_reject field_align_packed_min "'#min_field_align' cannot be applied with '#packed'" 'package main
 F :: struct #packed #min_field_align(16) { a: i8, b: i32 }
 main :: proc() {}'
+
+build_and_run bit_field_layout_and_access 42 'package main
+BF :: bit_field u32 { a: u32 | 3, b: i32 | 5, c: u8 | 4 }
+BF64 :: bit_field u64 { lo: u32 | 20, mid: u32 | 17, hi: u8 | 8 }
+main :: proc() -> int {
+	if size_of(BF) != 4 || align_of(BF) != 4 { return 1 }
+	s: BF
+	s.a = 7
+	s.b = -3
+	s.c = 15
+	if s.a != 7 { return 2 }
+	if s.b != -3 { return 3 }
+	if s.c != 15 { return 4 }
+	s.c = 0
+	if s.b != -3 { return 5 }  // neighbouring field preserved
+	if s.a != 7 { return 6 }
+	w: BF64
+	w.lo = 0xABCDE   // 20 bits
+	w.mid = 0x12345  // crosses bytes 2..5
+	w.hi = 0x5A
+	if w.lo != 0xABCDE { return 7 }
+	if w.mid != 0x12345 { return 8 }
+	if w.hi != 0x5A { return 9 }
+	w.hi = 0
+	if w.mid != 0x12345 { return 10 }
+	w.mid = 1
+	if w.hi != 0 { return 11 }
+	if w.lo != 0xABCDE { return 12 }
+	s.c = 10
+	s.c += 5
+	if s.c != 15 { return 13 }
+	s.b = 10
+	s.b -= 5
+	if s.b != 5 { return 14 }
+	p := &s
+	p.a = 3
+	if s.a != 3 { return 15 }
+	arr: [3]BF
+	arr[1].b = 12
+	if arr[1].b != 12 { return 16 }
+	if arr[0].b != 0 { return 17 }
+	outer: Outer
+	outer.bf.mid_field = 9
+	if outer.bf.mid_field != 9 { return 18 }
+	if outer.tail != 0 { return 19 }
+	pr: Pair
+	pr.x.a = 1
+	pr.y.a = 2
+	if pr.x.a != 1 || pr.y.a != 2 { return 20 }
+	if take(s) != s.a { return 21 }
+	if take_ptr(&s) != s.a { return 22 }
+	return 42
+}
+Outer :: struct { tag: u8, bf: BFInner, tail: f32 }
+BFInner :: bit_field u32 { low: u8 | 4, mid_field: u8 | 6, high: u8 | 4 }
+Pair :: struct { x: BF, y: BF }
+take :: proc(v: BF) -> u32 { return v.a }
+take_ptr :: proc(v: ^BF) -> u32 { return v.a }'
+
+build_and_run bit_field_literals_and_multi 42 'package main
+BF :: bit_field u32 { a: u32 | 3, b: u32 | 5 }
+BFF :: struct { f: f32, b: bit_field u32 { x: u32 | 3, y: u32 | 5 } }
+two :: proc() -> (u32, u32) { return 2, 3 }
+main :: proc() -> int {
+	s := BF{a = 5, b = 9}
+	if s.a != 5 || s.b != 9 { return 1 }
+	t: BF
+	t.a, t.b = two()
+	if t.a != 2 || t.b != 3 { return 2 }
+	v: BFF
+	v.f = 1.5
+	v.b.x = 5
+	v.b.y = 9
+	if v.b.x != 5 || v.b.y != 9 { return 3 }
+	if v.f != 1.5 { return 4 }
+	w := BFF{f = 2.5, b = {x = 2, y = 7}}
+	if w.b.x != 2 || w.b.y != 7 { return 5 }
+	u: BF
+	u.a = 1
+	u.b = 2
+	uv := BF{a = 1, b = 2}
+	if u != uv { return 6 }
+	return 42
+}'
+
+expect_reject bit_field_width_too_wide "bit width" 'package main
+BF :: bit_field u32 { a: u16 | 17 }
+main :: proc() {}'
+
+expect_reject bit_field_exceeds_backing "does not fit in the backing type" 'package main
+BF :: bit_field u16 { a: u16 | 12, b: u16 | 12 }
+main :: proc() {}'
+
+expect_reject bit_field_non_integer "must have an integer type" 'package main
+BF :: bit_field u32 { a: f32 | 3 }
+main :: proc() {}'
+
+expect_reject bit_field_address_of "Cannot take the pointer address of a bit_field" 'package main
+BF :: bit_field u32 { a: u32 | 3 }
+main :: proc() {
+	s: BF
+	p := &s.a
+	_ = p
+}'
 build_and_run string_len_local 5 'package main
 main :: proc() -> int { s := "hello"; return len(s) }'
 

@@ -39,7 +39,7 @@ while).
 | `av2_f32` | `struct { v4f a[2]; }` (32 bytes, memory class) | same | fixed |
 | `bv16_f32` | 64-byte vector (memory class) | same | fixed |
 | `aln16` register part | 16-byte struct whose second eightbyte is pure padding | NO_CLASS eightbytes consume no argument register; odinc forced them to INTEGER | fixed |
-| `bf_*`, `bff_f32` | `struct { unsigned a:3; ... }` | not an ABI-classification bug: odinc lowers `bit_field` to a plain struct of separate fields (size 8 instead of 4, no masking), so the C and Odin views already disagree before the call | feature gap, not fixed |
+| `bf_*`, `bff_f32` | `struct { unsigned a:3; ... }` | `bit_field` used to lower to a plain struct of separate fields (size 8 instead of 4, no masking) | fixed: packed storage, masked reads and read-modify-write stores (see `bit_field_design.md`) |
 | `v*_*`, `wv*_*`, `bv*_*` | short SIMD vectors (8/16 bytes) | SSEUP packing: the upper eightbyte of a vector shares the XMM register of the lower one; odinc assigned it the next XMM register | fixed |
 | `s_i8_c64` | `struct { int8_t f0; float _Complex f1; }` | complex64 marked only its first f32 eightbyte | fixed |
 | `off_q64` | `struct { int8_t a; struct { _Float16 x,y,z,w; } q; }` | quaternion64 marked one eightbyte instead of each 2-byte component | fixed |
