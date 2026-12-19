@@ -572,6 +572,21 @@ pkg_scan_len_field :: proc(s: string, pos: int) -> (start, n, next: int, ok: boo
 	return start, v, start + v, true
 }
 
+// pkg_inst_template extracts the template name field of a canonical
+// instantiation key ("i1|s<len>:<template>|..."). ok is false for anything
+// else.
+@(private)
+pkg_inst_template :: proc(key: string) -> (string, bool) {
+	if len(key) < 5 || key[0] != 'i' || key[1] != '1' || key[2] != '|' || key[3] != 's' {
+		return "", false
+	}
+	st, n, nx, lok := pkg_scan_len_field(key, 4)
+	if !lok || nx >= len(key) || key[nx] != '|' {
+		return "", false
+	}
+	return key[st:st + n], true
+}
+
 // pkg_canon_count_field copies a "<marker><count>|" field verbatim and returns
 // its count; ok is false when the field is not there.
 @(private)
@@ -784,8 +799,8 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 		for j in 0 ..< n {
 			disp := int(pk_i64(&r))
 			kind := pk_u8(&r)
-			rec.call_fixups[j] = Pkg_Call{disp_offset = disp, callee = pk_string(&r), inst = kind == 1, relative = kind == 2}
-			if kind == 2 {
+			rec.call_fixups[j] = Pkg_Call{disp_offset = disp, callee = pk_string(&r), inst = kind & 1 != 0, relative = kind & 2 != 0}
+			if kind & 2 != 0 {
 				rec.call_fixups[j].intra = pk_i64(&r)
 			}
 		}
@@ -1263,12 +1278,19 @@ pkg_emit_collect_reach :: proc(c: ^Pkg_Emit_Cache) -> []string {
 			fix_lists := [2][]Pkg_Call{rec.call_fixups, rec.proc_value_fixups}
 			for fixes in fix_lists {
 				for fix in fixes {
-					// A specialization is reached through its template,
-					// which the interface carries; only plain names seed.
+					// A specialization is reached through its template: the
+					// key names it, and the interface carries it, so the
+					// checker can materialize the specialization from the
+					// stored record.
+					identity := fix.callee
 					if fix.inst {
-						continue
+						tmpl, is_tmpl := pkg_inst_template(identity)
+						if !is_tmpl {
+							continue
+						}
+						identity = tmpl
 					}
-					name, ok := pkg_materialize_name(c, fix.callee)
+					name, ok := pkg_materialize_name(c, identity)
 					if !ok || name == "" || seen[name] {
 						continue
 					}
@@ -1729,7 +1751,14 @@ pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder,
 	}
 	for fix in extra_calls {
 		pw_i64(w, i64(fix.disp_offset))
-		pw_u8(w, 2 if fix.relative else (1 if fix.inst else 0))
+		kind := u8(0)
+		if fix.inst {
+			kind |= 1
+		}
+		if fix.relative {
+			kind |= 2
+		}
+		pw_u8(w, kind)
 		pw_string(w, fix.callee)
 		if fix.relative {
 			pw_i64(w, fix.intra)

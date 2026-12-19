@@ -20002,9 +20002,11 @@ expand_pruned_reach :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache, reach
 			continue
 		}
 		pi := pkg_index_of_proc(program.procs[i].name)
-		if pi <= 0 || pi >= len(c.pruned) || !c.pruned[pi] {
-			continue
-		}
+		// A record of a pruned package's procedure is the only description of
+		// its body, so every dependency must resolve. A parsed package has a
+		// real body: its record only adds reachability hints, and a miss there
+		// must not abort the attempt.
+		strict := pi > 0 && pi < len(c.pruned) && c.pruned[pi]
 		expanded[i] = true
 		progress = true
 		// Closure proof: a record that is about to be replayed must have every
@@ -20013,16 +20015,20 @@ expand_pruned_reach :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache, reach
 		// patching a call into a stub.
 		_, rec := pkg_record_of(c, program, i)
 		if rec == nil {
-			c.aborted = true
-			c.abort_name = program.procs[i].name
-			return progress
+			if strict {
+				c.aborted = true
+				c.abort_name = program.procs[i].name
+			}
+			continue
 		}
 		for fix in rec.call_fixups {
 			idx, ok := pkg_identity_lookup(c, program, fix)
 			if !ok {
-				c.aborted = true
-				c.abort_name = fix.callee
-				return progress
+				if strict {
+					c.aborted = true
+					c.abort_name = fix.callee
+				}
+				continue
 			}
 			if !reach[idx] {
 				reach[idx] = true
@@ -20032,9 +20038,11 @@ expand_pruned_reach :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache, reach
 		for fix in rec.proc_value_fixups {
 			idx, ok := pkg_identity_lookup(c, program, fix)
 			if !ok {
-				c.aborted = true
-				c.abort_name = fix.callee
-				return progress
+				if strict {
+					c.aborted = true
+					c.abort_name = fix.callee
+				}
+				continue
 			}
 			if !reach[idx] {
 				reach[idx] = true
@@ -20047,9 +20055,11 @@ expand_pruned_reach :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache, reach
 			}
 			gi, ok := pkg_lookup_global(c, program, rel.global)
 			if !ok {
-				c.aborted = true
-				c.abort_name = rel.global
-				return progress
+				if strict {
+					c.aborted = true
+					c.abort_name = rel.global
+				}
+				continue
 			}
 			if !reach_g[gi] {
 				reach_g[gi] = true
