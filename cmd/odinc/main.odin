@@ -174,6 +174,9 @@ main :: proc() {
 				}
 				out_path = args[i + 1]
 				i += 2
+			} else if strings.has_prefix(arg, "-out:") {
+				out_path = arg[len("-out:"):]
+				i += 1
 			} else if arg == "-show-timings" {
 				show_timings = true
 				i += 1
@@ -194,6 +197,10 @@ main :: proc() {
 			} else if parse_passes(arg, &passes) {
 				i += 1
 			} else if apply_lazy_bodies_arg(arg) {
+				i += 1
+			} else if arg == "-file" {
+				// A file argument is always a self-contained package in odinc,
+				// so the official flag is accepted as a no-op.
 				i += 1
 			} else if len(arg) > 0 && arg[0] == '-' {
 				fmt.eprintfln("odinc: unknown option %q", arg)
@@ -242,6 +249,9 @@ main :: proc() {
 				}
 				out_path = args[i + 1]
 				i += 2
+			} else if strings.has_prefix(arg, "-out:") {
+				out_path = arg[len("-out:"):]
+				i += 1
 			} else if arg == "-show-timings" {
 				show_timings = true
 				i += 1
@@ -262,6 +272,10 @@ main :: proc() {
 			} else if parse_passes(arg, &passes) {
 				i += 1
 			} else if apply_lazy_bodies_arg(arg) {
+				i += 1
+			} else if arg == "-file" {
+				// A file argument is always a self-contained package in odinc,
+				// so the official flag is accepted as a no-op.
 				i += 1
 			} else if len(arg) > 0 && arg[0] == '-' {
 				fmt.eprintfln("odinc: unknown option %q", arg)
@@ -316,6 +330,10 @@ main :: proc() {
 				show_timings = true
 				i += 1
 			} else if apply_lazy_bodies_arg(arg) {
+				i += 1
+			} else if arg == "-file" {
+				// A file argument is always a self-contained package in odinc,
+				// so the official flag is accepted as a no-op.
 				i += 1
 			} else if len(arg) > 0 && arg[0] == '-' {
 				fmt.eprintfln("odinc: unknown option %q", arg)

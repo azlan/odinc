@@ -36,7 +36,8 @@ code. `test` builds and runs a test file.
 
 | Option | Meaning |
 | --- | --- |
-| `-o <path>` | Output executable path |
+| `-o <path>`, `-out:<path>` | Output executable path |
+| `-file` | Accepted for compatibility; a file argument is always a single-file package |
 | `-show-timings` | Print per-phase timing information |
 | `-no-cache` | Disable the on-disk cache for this invocation |
 | `-backend:ssa\|direct\|llvm` | Code generator: the direct x86-64 emitter (default), the SSA backend, or the optional LLVM text backend |
