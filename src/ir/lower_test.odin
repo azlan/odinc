@@ -1120,17 +1120,19 @@ main :: proc() -> int {
 			"unsupported",
 		},
 		{
-			"for_string",
+			// UTF-8 string iteration lowers; the 16-bit encoding is the
+			// remaining unsupported form.
+			"for_string16",
 			`package main
 main :: proc() -> int {
-	s := "abc"
+	s: string16 = "abc"
 	n := 0
 	for c in s {
 		n += 1
 	}
 	return n
 }`,
-			"unsupported",
+			"utf-16",
 		},
 		{
 			"foreign_call",
@@ -2664,6 +2666,121 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Map iteration: the walk visits hash slots in table order, skips
+		// empty slots and deleted (tombstoned) entries, and binds key/value
+		// by copy or by reference. The order-dependent fold pins that the
+		// SSA walk visits exactly the direct emitter's sequence.
+		"for_map_iteration",
+		`package main
+fold :: #force_no_inline proc(m: map[int]int) -> (int, int, int) {
+	sum := 0
+	order := 0
+	n := 0
+	for k, v in m {
+		sum += k * 1000 + v
+		order = order * 131 + k * 7 + v
+		n += 1
+	}
+	return sum, order, n
+}
+scale :: #force_no_inline proc(m: map[int]int) {
+	for _, &v in m {
+		v^ = v^ * 3
+	}
+}
+count :: #force_no_inline proc(m: map[int]int) -> int {
+	n := 0
+	for _ in m {
+		n += 1
+	}
+	return n
+}
+main :: proc() -> int {
+	m: map[int]int
+	if count(m) != 0 { return 1 }
+	for i in 0 ..< 20 {
+		m[i] = i * 2
+	}
+	_, _ = delete_key(&m, 3)
+	_, _ = delete_key(&m, 7)
+	sum, order, n := fold(m)
+	if n != 18 { return 2 }
+	if sum != 180000 + 360 { return 3 }
+	if order == 0 { return 4 }
+	if count(m) != 18 { return 5 }
+	scale(m)
+	sum2, _, _ := fold(m)
+	if sum2 != 180000 + 1080 { return 6 }
+	return 0
+}`,
+	},
+	{
+		// String iteration decodes UTF-8 runes and yields the byte index;
+		// malformed sequences yield U+FFFD and always advance one byte.
+		"for_string_iteration",
+		`package main
+scan :: #force_no_inline proc(s: string) -> (int, int, int) {
+	sum := 0
+	count := 0
+	last := 0
+	for c, i in s {
+		sum += int(c) + i * 1000
+		count += 1
+		last = i
+	}
+	return sum, count, last
+}
+main :: proc() -> int {
+	sum, n, last := scan("abc")
+	if n != 3 { return 1 }
+	if sum != int('a') + int('b') + int('c') + (0 + 1 + 2) * 1000 { return 2 }
+	if last != 2 { return 3 }
+	// "h<euro>llo": h(0), the 3-byte rune(1), l(4), l(5), o(6).
+	sum2, n2, last2 := scan("hâ¬llo")
+	if n2 != 5 { return 4 }
+	if last2 != 6 { return 5 }
+	if sum2 != int('h') + 0x20AC + int('l') * 2 + int('o') + (0 + 1 + 4 + 5 + 6) * 1000 { return 6 }
+	// An invalid leading byte is one U+FFFD.
+	sum3, n3, last3 := scan("ÿA")
+	if n3 != 2 { return 7 }
+	if last3 != 1 { return 8 }
+	if sum3 != 0xFFFD + int('A') + 1000 { return 9 }
+	return 0
+}`,
+	},
+	{
+		// make of a map: a zeroed Raw_Map header carrying the context (or
+		// explicit) allocator; entries go through the same runtime helpers.
+		"make_map",
+		`package main
+build :: #force_no_inline proc(n: int) -> (int, int, int) {
+	m := make(map[int]int)
+	for i in 0 ..< n {
+		m[i] = i + 1
+	}
+	m[100] = 500
+	v := m[100]
+	missing := m[101]
+	_, ok := m[3]
+	_, _ = delete_key(&m, 3)
+	_, gone := m[3]
+	return len(m), v + missing, (1 if ok else 0) + (1 if gone else 0)
+}
+explicit :: #force_no_inline proc() -> int {
+	m := make(map[string]int, context.allocator)
+	m["x"] = 7
+	return m["x"] + len(m)
+}
+main :: proc() -> int {
+	n, v, flags := build(5)
+	if n != 5 { return 1 }
+	if v != 500 { return 2 }
+	if flags != 1 { return 3 }
+	if explicit() != 8 { return 4 }
+	return 0
+}`,
+	},
+	{
 		// real/imag of complex values: pair words for complex128, the packed
 		// f32 halves for complex64.
 		"complex_components",
@@ -2948,6 +3065,74 @@ index_of :: proc(text, needle: string) -> int {
 		}
 	}
 	return -1
+}
+
+// base_proc_name strips the package/specialization prefix of a procedure name.
+@(private)
+base_proc_name :: proc(name: string) -> string {
+	for i := len(name) - 1; i >= 0; i -= 1 {
+		if name[i] == '$' {
+			return name[i + 1:]
+		}
+	}
+	return name
+}
+
+// test_for_map_string_make_lower pins that map iteration, string iteration
+// and make-of-map lower on the SSA path (they used to be unsupported
+// statements that forced the whole procedure onto the direct emitter).
+@(test)
+test_for_map_string_make_lower :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+	program, checked_ok := check_text(&file, `package main
+loop_map :: #force_no_inline proc(m: map[int]int) -> int {
+	sum := 0
+	for k, v in m {
+		sum += k + v
+	}
+	return sum
+}
+loop_str :: #force_no_inline proc(s: string) -> int {
+	n := 0
+	for c in s {
+		n += int(c)
+	}
+	return n
+}
+make_one :: #force_no_inline proc() -> int {
+	m := make(map[int]int)
+	return len(m)
+}
+main :: proc() -> int {
+	m: map[int]int
+	return loop_map(m) + loop_str("ab") + make_one()
+}`, &diags)
+	defer checked.destroy_program(&program)
+	testing.expect(t, checked_ok)
+	if !checked_ok {
+		return
+	}
+	m: Lower_Module
+	lower_module_init(&m, &program)
+	defer lower_module_destroy(&m)
+	for name in ([]string{"loop_map", "loop_str", "make_one", "main"}) {
+		idx := -1
+		for &p, i in program.procs {
+			if base_proc_name(p.name) == name {
+				idx = i
+				break
+			}
+		}
+		testing.expectf(t, idx >= 0, "%s not found", name)
+		if idx < 0 {
+			continue
+		}
+		_, lowered, reason := lower_module_proc(&m, idx)
+		testing.expectf(t, lowered, "%s did not lower: %s", name, reason)
+	}
 }
 
 // parse_leading_int parses a decimal prefix of `text` (stops at the first
