@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:os"
 import "base:runtime"
 import "core:time"
+import "core:slice"
 import "../arena"
 import "../ast"
 import "../diag"
@@ -493,6 +494,13 @@ hash_file_skeleton_impl :: proc(f: ^ast.File, counts: Main_Counts, include_const
 		hash_str(&fp, im.alias)
 		hash_str(&fp, im.path)
 	}
+	// Loaded bytes are part of the checked state: a data-file edit must
+	// change the skeleton exactly like a declaration edit, while an
+	// unrelated main-file edit (loaded content unchanged) must not.
+	if lfp, has := file_load_fp(f); has {
+		hash_u64(&fp, lfp.a)
+		hash_u64(&fp, lfp.b)
+	}
 	return fp
 }
 
@@ -500,9 +508,368 @@ hash_proc_body :: proc(f: ^ast.File, index: int) -> packages.Fingerprint {
 	fp := packages.fingerprint_new()
 	if f != nil && index >= 0 && index < len(f.procs) {
 		hash_stmts(&fp, f.procs[index].body)
+		// A body embedding #load constants must re-check when the loaded
+		// bytes change, even if its AST is untouched.
+		if lfp, has := proc_load_fp(f, index); has {
+			hash_u64(&fp, lfp.a)
+			hash_u64(&fp, lfp.b)
+		}
 	}
 	return fp
 }
+
+// ---- #load content hashing ----
+//
+// Loaded bytes are baked into constants at check time. Hashing them into
+// the skeleton (whole file) and body hashes (per procedure) makes data-file
+// edits invalidate exactly like declaration edits, while unrelated edits
+// keep the hashes stable so replay/resume still applies. Loads whose path
+// is not a plain string literal (or #load_directory) cannot be hashed this
+// way; load_gate_blocked reports them (plus any load in an imported file,
+// whose data files are not covered by the main-file fingerprints) so
+// callers fall back to a full check.
+
+Load_Entry :: struct {
+	path:  string,
+	bytes: []u8,
+	meta:  File_Meta,
+}
+
+file_loads_cache_file: ^ast.File
+file_loads_cache: []Load_Entry
+file_loads_cache_unres: bool
+
+load_sink :: struct {
+	paths: [dynamic]string,
+	dirs:  [dynamic]string,
+	unres: bool,
+}
+
+collect_load_expr :: proc(e: ^ast.Expr, sink: ^load_sink) {
+	if e == nil {
+		return
+	}
+	if e.kind == .Load {
+		if len(e.args) == 1 && e.args[0] != nil && e.args[0].kind == .String_Literal {
+			if e.load_dir {
+				append(&sink.dirs, string(e.args[0].string_bytes))
+			} else {
+				append(&sink.paths, string(e.args[0].string_bytes))
+			}
+		}
+		if e.load_dir || len(e.args) != 1 || e.args[0] == nil || e.args[0].kind != .String_Literal {
+			sink.unres = true
+		}
+	}
+	collect_load_expr(e.left, sink)
+	collect_load_expr(e.right, sink)
+	collect_load_expr(e.low, sink)
+	collect_load_expr(e.high, sink)
+	collect_load_texpr(e.type_expr, sink)
+	for a in e.args {
+		collect_load_expr(a, sink)
+	}
+	for a in e.key_exprs {
+		collect_load_expr(a, sink)
+	}
+}
+
+collect_load_texpr :: proc(te: ^ast.Type_Expr, sink: ^load_sink) {
+	if te == nil {
+		return
+	}
+	collect_load_expr(te.array_len_expr, sink)
+	collect_load_expr(te.const_expr, sink)
+	collect_load_expr(te.bitset_lower_expr, sink)
+	collect_load_expr(te.bitset_upper_expr, sink)
+	collect_load_expr(te.mat_cols_expr, sink)
+	collect_load_texpr(te.elem, sink)
+	collect_load_texpr(te.key_elem, sink)
+	collect_load_texpr(te.array_index_type, sink)
+	collect_load_texpr(te.bitset_underlying_te, sink)
+}
+
+collect_load_stmt :: proc(st: ^ast.Stmt, sink: ^load_sink) {
+	if st == nil {
+		return
+	}
+	collect_load_texpr(st.type_expr, sink)
+	collect_load_expr(st.lhs, sink)
+	for le in st.lhs_list {
+		collect_load_expr(le, sink)
+	}
+	collect_load_expr(st.expr, sink)
+	for ee in st.exprs {
+		collect_load_expr(ee, sink)
+	}
+	collect_load_expr(st.cond, sink)
+	collect_load_stmt(st.init, sink)
+	collect_load_stmt(st.post, sink)
+	for c in st.cases {
+		for v in c.values {
+			collect_load_expr(v, sink)
+		}
+		for b in c.body {
+			collect_load_stmt(b, sink)
+		}
+	}
+	for b in st.body {
+		collect_load_stmt(b, sink)
+	}
+	for b in st.else_body {
+		collect_load_stmt(b, sink)
+	}
+}
+
+collect_load_params :: proc(params: []ast.Param, sink: ^load_sink) {
+	for prm in params {
+		collect_load_texpr(prm.type_expr, sink)
+		collect_load_expr(prm.default_expr, sink)
+	}
+}
+
+collect_load_proc :: proc(pr: ^ast.Proc, sink: ^load_sink) {
+	collect_load_params(pr.params, sink)
+	collect_load_params(pr.returns, sink)
+	collect_load_texpr(pr.return_type, sink)
+	collect_load_expr(pr.where_expr, sink)
+	collect_load_expr(pr.export_expr, sink)
+	collect_load_expr(pr.disabled_expr, sink)
+	for st in pr.body {
+		collect_load_stmt(st, sink)
+	}
+}
+
+// collect_file_loads walks f's declarations, splitting main-file loads
+// (index < counts per category) from imported loads.
+collect_file_loads :: proc(f: ^ast.File, counts: Main_Counts, main_sink, imp_sink: ^load_sink) {
+	for c, i in f.consts {
+		sink := main_sink if i < counts.consts else imp_sink
+		collect_load_expr(c.expr, sink)
+		collect_load_texpr(c.type_expr, sink)
+		collect_load_expr(c.when_cond, sink)
+	}
+	for g, i in f.globals {
+		sink := main_sink if i < counts.globals else imp_sink
+		collect_load_texpr(g.type_expr, sink)
+		collect_load_expr(g.expr, sink)
+		collect_load_expr(g.export_expr, sink)
+	}
+	for sd, i in f.structs {
+		sink := main_sink if i < counts.structs else imp_sink
+		collect_load_params(sd.fields, sink)
+		collect_load_expr(sd.align_expr, sink)
+		collect_load_expr(sd.min_field_align_expr, sink)
+		collect_load_expr(sd.max_field_align_expr, sink)
+		collect_load_texpr(sd.bit_field_backing, sink)
+		for e in sd.bit_sizes {
+			collect_load_expr(e, sink)
+		}
+		for e in sd.poly_defaults {
+			collect_load_expr(e, sink)
+		}
+	}
+	for ed, i in f.enums {
+		sink := main_sink if i < counts.enums else imp_sink
+		collect_load_texpr(ed.underlying, sink)
+		for fld in ed.fields {
+			collect_load_expr(fld.value, sink)
+		}
+	}
+	for d, i in f.distincts {
+		sink := main_sink if i < counts.distincts else imp_sink
+		collect_load_texpr(d.underlying, sink)
+	}
+	for pt, i in f.proc_types {
+		sink := main_sink if i < counts.proc_types else imp_sink
+		collect_load_texpr(pt.type_expr, sink)
+	}
+	for u, i in f.unions {
+		sink := main_sink if i < counts.unions else imp_sink
+		for v in u.variants {
+			collect_load_texpr(v, sink)
+		}
+	}
+	for bs, i in f.bit_sets {
+		sink := main_sink if i < counts.bit_sets else imp_sink
+		collect_load_texpr(bs.type_expr, sink)
+	}
+	for sd, i in f.simd_types {
+		sink := main_sink if i < counts.simd_types else imp_sink
+		collect_load_texpr(sd.type_expr, sink)
+		collect_load_expr(sd.when_cond, sink)
+		collect_load_texpr(sd.when_else, sink)
+	}
+	for i in 0 ..< len(f.procs) {
+		sink := main_sink if i < counts.procs else imp_sink
+		collect_load_proc(&f.procs[i], sink)
+	}
+}
+
+// file_load_entries returns the sorted, deduplicated resolvable #load
+// targets of f with their contents, cached per file pointer and validated
+// by stat so data edits are picked up without re-walking the file.
+file_load_entries :: proc(f: ^ast.File) -> (entries: []Load_Entry, unresolvable: bool) {
+	if f == nil {
+		return nil, false
+	}
+	if file_loads_cache_file == f {
+		valid := true
+		for e in file_loads_cache {
+			meta, ok_st := fast_stat(e.path)
+			if !ok_st || !meta_matches_file(meta, e.meta) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return file_loads_cache, file_loads_cache_unres
+		}
+		for e in file_loads_cache {
+			delete(e.bytes)
+		}
+		delete(file_loads_cache)
+		file_loads_cache = nil
+		file_loads_cache_file = nil
+		file_loads_cache_unres = false
+	}
+	all_counts := Main_Counts{
+		procs = len(f.procs), groups = len(f.proc_groups), consts = len(f.consts),
+		globals = len(f.globals), structs = len(f.structs), enums = len(f.enums),
+		distincts = len(f.distincts), proc_types = len(f.proc_types), unions = len(f.unions),
+		bit_sets = len(f.bit_sets), simd_types = len(f.simd_types), foreigns = len(f.foreign_libs),
+		imports = len(f.imports),
+	}
+	sink: load_sink
+	defer delete(sink.paths)
+	defer delete(sink.dirs)
+	imp_sink: load_sink
+	defer delete(imp_sink.paths)
+	defer delete(imp_sink.dirs)
+	collect_file_loads(f, all_counts, &sink, &imp_sink)
+	unres := sink.unres
+	slice.sort(sink.paths[:])
+	out := make([dynamic]Load_Entry, 0, len(sink.paths))
+	prev_path := ""
+	for path in sink.paths {
+		if path == prev_path {
+			continue
+		}
+		prev_path = path
+		data, err := os.read_entire_file(path, context.allocator)
+		if err != nil {
+			unres = true
+			continue
+		}
+		meta, _ := fast_stat(path)
+		append(&out, Load_Entry{path = path, bytes = data, meta = meta})
+	}
+	file_loads_cache = out[:]
+	file_loads_cache_file = f
+	file_loads_cache_unres = unres
+	return file_loads_cache, unres
+}
+
+// file_load_fp fingerprints every resolvable #load target in f.
+file_load_fp :: proc(f: ^ast.File) -> (fp: packages.Fingerprint, has: bool) {
+	entries, unres := file_load_entries(f)
+	if len(entries) == 0 && !unres {
+		return {}, false
+	}
+	fp = packages.fingerprint_new()
+	hash_u64(&fp, 0x10ad10ad10ad10ad)
+	if unres {
+		hash_u64(&fp, 1)
+	}
+	for e in entries {
+		hash_str(&fp, e.path)
+		hash_int(&fp, len(e.bytes))
+		packages.fingerprint_add_bytes(&fp, e.bytes)
+	}
+	return fp, true
+}
+
+// proc_load_fp fingerprints only the #load targets one procedure uses.
+proc_load_fp :: proc(f: ^ast.File, index: int) -> (fp: packages.Fingerprint, has: bool) {
+	if f == nil || index < 0 || index >= len(f.procs) {
+		return {}, false
+	}
+	sink: load_sink
+	defer delete(sink.paths)
+	defer delete(sink.dirs)
+	collect_load_proc(&f.procs[index], &sink)
+	if len(sink.paths) == 0 && !sink.unres {
+		return {}, false
+	}
+	entries, _ := file_load_entries(f)
+	slice.sort(sink.paths[:])
+	fp = packages.fingerprint_new()
+	hash_u64(&fp, 0x10ad10ad10ad10ae)
+	if sink.unres {
+		hash_u64(&fp, 1)
+	}
+	prev_path := ""
+	for path in sink.paths {
+		if path == prev_path {
+			continue
+		}
+		prev_path = path
+		hash_str(&fp, path)
+		for e in entries {
+			if e.path == path {
+				hash_int(&fp, len(e.bytes))
+				packages.fingerprint_add_bytes(&fp, e.bytes)
+				break
+			}
+		}
+	}
+	return fp, true
+}
+
+// load_gate_blocked reports whether persist/daemon replay must fall back
+// for this file: any unresolvable #load anywhere, or any #load in an
+// imported file (whose data files are outside the main-file fingerprints).
+load_gate_blocked :: proc(f: ^ast.File, counts: Main_Counts) -> bool {
+	if f == nil {
+		return true
+	}
+	main_sink: load_sink
+	defer delete(main_sink.paths)
+	defer delete(main_sink.dirs)
+	imp_sink: load_sink
+	defer delete(imp_sink.paths)
+	defer delete(imp_sink.dirs)
+	collect_file_loads(f, counts, &main_sink, &imp_sink)
+	if main_sink.unres || imp_sink.unres {
+		return true
+	}
+	return len(imp_sink.paths) > 0
+}
+
+// collect_load_targets returns every statically resolvable #load file and
+// #load_directory directory target in f, for cache-manifest registration
+// so the whole-program cache and daemon dependency checks stat them like
+// source files. Caller owns both lists.
+collect_load_targets :: proc(f: ^ast.File) -> (files, dirs: [dynamic]string) {
+	if f == nil {
+		return nil, nil
+	}
+	all_counts := Main_Counts{
+		procs = len(f.procs), groups = len(f.proc_groups), consts = len(f.consts),
+		globals = len(f.globals), structs = len(f.structs), enums = len(f.enums),
+		distincts = len(f.distincts), proc_types = len(f.proc_types), unions = len(f.unions),
+		bit_sets = len(f.bit_sets), simd_types = len(f.simd_types), foreigns = len(f.foreign_libs),
+		imports = len(f.imports),
+	}
+	sink: load_sink
+	imp_sink: load_sink
+	collect_file_loads(f, all_counts, &sink, &imp_sink)
+	delete(imp_sink.paths)
+	delete(imp_sink.dirs)
+	return sink.paths, sink.dirs
+}
+
+
 
 fingerprints_equal :: proc(a, b: packages.Fingerprint) -> bool {
 	return a.a == b.a && a.b == b.b
@@ -1376,7 +1743,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	// replay below, so an edit touching only a loaded file would keep
 	// stale constants. Fall back to a full build (which also respawns a
 	// daemon with fresh state), exactly like the persistent-session gate.
-	if session_blocked_by_load(text) {
+	if load_gate_blocked(state.session.file, state.main_counts) {
 		return incremental_fallback_reply(fd, state)
 	}
 	file_src: src.File

@@ -88,17 +88,6 @@ parse_main_baseline_file :: proc(state: ^Incremental_State, src_path, text, abs_
 	return f
 }
 
-// session_blocked_by_load reports whether the main file uses #load: loaded
-// bytes are baked into constants at check time but are invisible to the
-// body/skeleton hashes that gate edit replay, so a resumed session could
-// keep stale loaded content after the loaded file changes (the in-memory
-// daemon has the same blind spot). Skipping persist for such programs
-// falls back to a full check, which is always correct.
-@(private)
-
-session_blocked_by_load :: proc(text: string) -> bool {
-	return strings.contains(text, "#load")
-}
 
 @(private)
 lower_main_file :: proc(file: ^src.File, diags: ^diag.List, p2file: ^parser2.File, lazy: ^parser2.Lazy_File = nil) -> (^ast.File, bool) {
@@ -869,7 +858,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		// declarations of imported packages. When a candidate entry exists,
 		// interface pruning is off for this build (a stale entry then only
 		// costs the unpruned load, never correctness).
-		if backend == .Direct && session_persist_enabled() && !session_blocked_by_load(text) && session_persist_available(abs_src, cc.compiler_fp, test_mode) {
+		if backend == .Direct && session_persist_enabled() && !strings.contains(text, "#load") && session_persist_available(abs_src, cc.compiler_fp, test_mode) {
 			prune_on = false
 			// Resuming hashes main-file bodies and may re-check edited ones, so
 			// every body must be materialized - the same requirement the
@@ -984,6 +973,25 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	defer interface_pruner_destroy(&pruner_state)
 	t_load0 := time.tick_now()
 	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, precheck, cc.seed_fp, fp_ptr, manifest_ptr, rewrite_out, pruner)
+	if manifest_ptr != nil && loaded_ok {
+		// #load targets are baked into the image but are not source files:
+		// register them in the manifest so cache validation and the daemon
+		// dependency check stat them like sources (a data-only edit must
+		// not hit a stale whole-program cache entry).
+		load_files, load_dirs := collect_load_targets(ast_file)
+		for lf in load_files {
+			found := false
+			for ef in manifest_paths.files { if ef == lf { found = true; break } }
+			if !found { append(&manifest_paths.files, strings.clone(lf, context.allocator)) }
+		}
+		for ld in load_dirs {
+			found := false
+			for ed in manifest_paths.dirs { if ed == ld { found = true; break } }
+			if !found { append(&manifest_paths.dirs, strings.clone(ld, context.allocator)) }
+		}
+		delete(load_files)
+		delete(load_dirs)
+	}
 	if cc.hit {
 		if cache_on {
 			cache_write_manifest(&cc, manifest_ptr)
@@ -1176,7 +1184,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	memo: Proc_Hash_Memo
 	memo_ready := false
 	defer session_persist_destroy(&session_entry)
-	if cache_on && inc_state != nil && backend == .Direct && !has_skips && session_persist_enabled() && !session_blocked_by_load(text) {
+	if cache_on && inc_state != nil && backend == .Direct && !has_skips && session_persist_enabled() && !load_gate_blocked(ast_file, main_counts_before) {
 		// The skeleton and all later body-hash comparisons use a main-only
 		// parse (see parse_main_baseline_file), for both the entry check
 		// here and the daemon baseline below.
@@ -1404,7 +1412,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 			fmt.eprintfln("timings: emit replay save %.1f ms", time.duration_milliseconds(time.tick_diff(t_ps0, time.tick_now())))
 		}
 	}
-	if cache_on && inc_state != nil && !has_skips && session_persist_enabled() && !session_blocked_by_load(text) {
+	if cache_on && inc_state != nil && !has_skips && session_persist_enabled() && !load_gate_blocked(ast_file, main_counts_before) {
 		t_ss0 := time.tick_now()
 		memo_s := proc_hash_memo_init(&program)
 		if session_persist_save(&inc_state.session, ast_file, main_counts_before, inc_state.body_hashes, loaded.imports_fp, cc.compiler_fp, inc_state.skel_hash, test_mode, abs_src, &memo_s) {
