@@ -760,6 +760,56 @@ regression. Next steps: raise the `mem_zero` selection cap (or emit a loop)
 so `bzip2_decode_block` can be SSA; investigate `equal`'s SSA code; keep the
 SSA path opt-in until the subset delta is clearly repeatable.
 
+## Phase 2 results (compress, 2026-12-19): word-wise string equality
+
+### `bytes.equal` (the SSA regression)
+
+`bytes.equal(a, b)` is `string(a) == string(b)`, lowered by `lower_string_eq`
+in `src/ir/lower.odin`: one byte per iteration with two `elem_ptr` address
+computations, a phi and a materialized bool. On a deterministic bench
+(400 x 1 MiB comparisons, half identical and half differing in the last
+byte; repeatable to +-1 instruction):
+
+| build | instructions | vs direct |
+| --- | ---: | ---: |
+| direct | 5.930 G | 1.00x |
+| SSA before | 13.899 G | 0.43x |
+| SSA after | 1.945 G | 3.05x |
+
+Byte strings now compare 8 bytes at a time: a bitcast of the byte address to
+`^u64` is a plain unaligned load on x86 (the IR verifier only requires the
+pointee to match the result type), and the byte loop finishes the tail. The
+regression was real (2.34x) and the fix is 7.1x over the old SSA code and
+3.05x over the direct emitter's byte loop. Corpus case
+`string_eq_word_tail` covers word and tail mismatches.
+
+### `bzip2_decode_block`: raising the cap (measured, reverted)
+
+Raising `BLIT_MAX_UNROLL`/`MEM_ZERO_MAX_UNROLL` from 256 to 1024 bytes makes
+`bzip2_decode_block` SSA-emittable (the 17.3% top procedure; 1 KiB table
+zeroing and copies): coverage 1033 -> 1062 procedures. The full-suite runs
+with the caps landed at 5452.8 G (and 5306.8 G together with the equality
+fix) against 5471.5 / 5405.4 G without them - the suite's +-2-3% run-to-run
+noise cannot resolve the difference (paired comparisons span -1.8% to
++0.3%), at **+90 KB** of code. Reverted per keep-only-repeatable-wins; the
+procedure stays a fallback until large copies have a cheap encoding (a
+`rep movsb` MIR op would keep the code small, but the instruction delta
+gives no evidence of a win).
+
+### Final SSA totals
+
+| build | instructions | vs oracle |
+| --- | ---: | ---: |
+| oracle `-o:minimal` | 2885.3 G | 1.00x |
+| odinc direct | 5848.2 G | 2.03x |
+| odinc `-backend:ssa` (final) | 5405.4 G | 1.87x |
+
+The four full-suite SSA runs spread 5306.8-5471.5 G (the suite draws random
+inputs, +-2-3%); the final kept state is **5405.4 G, -7.6% vs direct**. On the
+top-10 subset (N=3) SSA is **2839.5 G vs direct 2958.9 G = -4.0%**. The equal
+win is proved deterministically by the bench above; the suite totals confirm
+it and carry the noise.
+
 ## Workstreams, ranked by expected payoff
 
 *Phase 0 re-ranks these: SSA reaches only ~25% of executed instructions and is
