@@ -702,6 +702,55 @@ Evidence:
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
 
+### M8.65 evidence
+
+**Fallback-set reduction, round 2.** Continued the M8.64 sweep:
+
+- 2-word `shl`/`shr`/`sar` by a runtime count (`sel_pair_shift`), mirroring
+  `emit_int128_binary`/`emit_int128_dynamic_shift_slots`: count 0 copies,
+  >= 128 gives zero (or the arithmetic sign fill), 64..127 shifts the other
+  word, 1..63 cross-shifts.
+- Multi-result calls through a procedure value: the signature comes from the
+  procedure type (`multi_call_result_types`), and the hidden result buffer,
+  or_check and assignment paths all use it.
+- A multi-result call used as a single value (`x := clone(...)` and
+  `return clone(...)` from a one-result procedure, which sema checks with
+  `allow_multi`): the first result is read from the buffer, like the direct
+  emitter.
+- Explicit allocator arguments for `make`/`new`/`free`/`delete`, including a
+  `using` field at a non-zero offset: the allocator's {procedure, data} words
+  come from the argument instead of the context.
+  `find_using_allocator_offset` moved to `src/types` so both backends share
+  it.
+- `free`/`delete` produce the allocator's error value (a phi joins the
+  skipped and invoked paths), so `err := delete(...)` lowers; the discarded
+  INVALID value used to crash the store that consumed it.
+- Float pairs (`complex128`) negate component-wise; 2-word multiply stays
+  integer-only (complex multiplication falls back).
+
+Coverage (`ODINC_DEBUG_SSA`, `ODINC_NO_CACHE=1`): bst 266 -> 286 emitted of
+1147. Self-host odinc: 3877 -> 3933 emitted (5385 -> 5388 procedures; the
+compiler source itself changed). Removed groups (self-host plan-phase
+counts): explicit-allocator make/free 33 -> 0, 2-word shifts 31 -> 0,
+`type_info_of` of a runtime type id 16 -> 0, indirect multi-return assignment
+9 -> 0, clone in single-value returns 8 -> 0. The groups already closed in
+main by concurrent work (append with spread, `[]Allocator` set literals,
+free of map) no longer appear either.
+
+New corpus cases: `pair_shifts`, `pair_float_neg`, `dynamic_type_info`,
+`indirect_multi_return`, `single_optional_return`, `explicit_allocator`
+(pair differentials).
+
+Verification: `src/ir` 36/36 and `src/backend/x64` 77/77 with
+`ODINC_DEBUG_SSA_VERIFY=1`/`ODINC_DEBUG_IR_VERIFY=1`; fuzz 300/0 (seed 42);
+the KDF (argon2id) vector passes under `-backend:ssa`; the SSA self-host
+chain g1 -> g2 -> g3 has g2 == g3 byte-identical.
+
+The e2e suite under `ODINC_BACKEND=ssa` reports 16 failures that reproduce
+identically with a compiler built from f0d0f56 (f16/matrix/quaternion/complex
+cases), plus the 13 bypassed incremental/replay/iface/session cases and the
+load-flaky bst gate.
+
 ### M8.64 evidence
 
 **Fallback-set reduction.** The per-procedure fallback reasons
