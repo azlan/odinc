@@ -251,6 +251,7 @@ main :: proc() {
 	case "test":
 		src_path := ""
 		out_path := ""
+		keep_exec := false
 		show_timings := false
 		no_cache := false
 		backend := default_backend()
@@ -290,6 +291,9 @@ main :: proc() {
 			} else if parse_passes(arg, &passes) {
 				i += 1
 			} else if apply_lazy_bodies_arg(arg) {
+				i += 1
+			} else if arg == "-keep-executable" {
+				keep_exec = true
 				i += 1
 			} else if arg == "-file" {
 				// A file argument is always a self-contained package in odinc,
@@ -336,6 +340,9 @@ main :: proc() {
 			defer delete(cmd_text)
 			c_cmd := strings.clone_to_cstring(cmd_text)
 			status := system(c_cmd)
+			if !keep_exec {
+				_ = os.remove(out_path)
+			}
 			if status != 0 {
 				os.exit(int(status >> 8) & 0xff)
 			}

@@ -44,6 +44,7 @@ code. `test` builds and runs a test file.
 | `-emit-llvm` | Emit LLVM IR text instead of an executable (with `-backend:llvm`) |
 | `-ssa-regalloc:linear\|spill` | SSA backend register allocation: linear scan (default) or all-spilled reference |
 | `-ssa-passes:basic\|off` | SSA backend optimization passes |
+| `-keep-executable` | Keep the test executable after running it (removed by default) |
 | `-lazy-bodies:on\|off` | Parse procedure bodies on demand |
 
 ### Environment variables

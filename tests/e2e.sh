@@ -6444,7 +6444,7 @@ t7 :: proc(t: ^testing.T) { _ = t }
 @(test)
 t8 :: proc(t: ^testing.T) { _ = t }
 EOF
-if timeout 30 "$ODIN_BIN" test "$TEST_MODE_DIR/threaded.odin" -o "$TEST_MODE_DIR/bin_threaded" >/dev/null 2>&1; then
+if timeout 30 "$ODIN_BIN" test "$TEST_MODE_DIR/threaded.odin" -o "$TEST_MODE_DIR/bin_threaded" -keep-executable >/dev/null 2>&1; then
 	threaded_ok=1
 	for _ in 1 2 3 4 5 6 7 8 9 10; do
 		if ! timeout 5 "$TEST_MODE_DIR/bin_threaded" >/dev/null 2>&1; then
