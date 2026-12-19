@@ -12033,6 +12033,43 @@ main :: proc() -> int {
 	return int(p.f(3))
 }'
 
+# Regression: a polymorphic procedure value passed as an argument adapts to
+# the candidate's expected procedure type during overload-group scoring, so
+# the matching member is selected instead of "no overload accepts" (issue 6753).
+build_and_run poly_proc_value_arg_group 1 'package main
+
+foo_concrete :: proc(x: int, g: proc(int) -> int) -> int {
+	return g(x)
+}
+
+foo_impossible :: proc(x: int, g: proc(int, int) -> string) -> string {
+	return "impossible"
+}
+
+foo_group :: proc {
+	foo_concrete,
+	foo_impossible,
+}
+
+f_poly :: proc(x: $T) -> T { return x }
+
+main :: proc() -> int {
+	return foo_group(1, f_poly)
+}'
+
+# Regression: the same adaptation when the callee is not a group.
+build_and_run poly_proc_value_arg_direct 123 'package main
+
+foo_concrete :: proc(x: int, g: proc(int) -> int) -> int {
+	return g(x)
+}
+
+f_poly :: proc(x: $T) -> T { return x }
+
+main :: proc() -> int {
+	return foo_concrete(123, f_poly)
+}'
+
 # Regression: untyped float constant expressions adapt to the parameter type
 # instead of forcing their default f64 type during overload resolution.
 build_and_run untyped_float_const_overload 1 'package main

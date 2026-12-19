@@ -26233,6 +26233,36 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 						continue
 					}
 					sc := arg_compat_score(c, score_args[si_s], want_arg)
+					if sc < 0 && i < len(e.args) && e.args[i] != nil && score_args[si_s].kind == .Proc_Value && e.args[i].kind == .Ident && types.kind_of(&c.program.types, score_args[si_s].type) == .Procedure && types.kind_of(&c.program.types, want_arg) == .Procedure && find_generic_template(c, e.args[i].name) >= 0 {
+						// A polymorphic procedure used as an argument adapts to
+						// the candidate's expected procedure type (like a direct
+						// call's argument check). Without one it was materialized
+						// as an unspecialized placeholder and could never match,
+						// even when the reference resolves it unambiguously.
+						arg_pd := types.proc_data(&c.program.types, score_args[si_s].type)
+						want_pd := types.proc_data(&c.program.types, want_arg)
+						if len(arg_pd.params) == len(want_pd.params) {
+							saved_nd_pp := len(c.diags.items)
+							saved_exp_pp := c.expected_type
+							c.expected_type = want_arg
+							rechecked_pp := check_expr(c, e.args[i], false)
+							c.expected_type = saved_exp_pp
+							if rechecked_pp != nil {
+								sc_pp := arg_compat_score(c, rechecked_pp, want_arg)
+								if sc_pp >= 0 {
+									sc = sc_pp
+									score_args[si_s] = rechecked_pp
+									checked_args[i] = rechecked_pp
+								}
+								// The re-check may have instantiated a
+								// specialization, which can reallocate
+								// c.program.procs: drop the stale candidate
+								// pointer (fixed_count was already captured).
+								cand = &c.program.procs[ci]
+							}
+							resize(&c.diags.items, saved_nd_pp)
+						}
+					}
 					if sc < 0 && i < len(e.args) && (e.args[i].kind == .Set_Literal || e.args[i].kind == .Struct_Literal || e.args[i].kind == .Array_Literal) {
 						// Brace literals were checked against a positional expected
 						// type; re-check against this candidate's parameter type

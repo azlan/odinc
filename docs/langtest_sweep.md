@@ -313,6 +313,16 @@ parameter whose type is inferred from its default).
 
 `test_issue_4578` now passes completely.
 
+### Round 26 (poly procedure values in overload-group scoring)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 65 | `foo_group(1, f_poly)` with `foo_group :: proc { foo_concrete, foo_impossible }`, `foo_concrete :: proc(x: int, g: proc(int) -> int)` and `f_poly :: proc(x: $T) -> T` (`test_issue_6753`) | overload scoring checked each argument once without a candidate's expected type, so the polymorphic procedure argument was materialized as an unspecialized placeholder whose signature could never match the candidate's `proc(int) -> int` parameter and every member was rejected | during scoring, a `.Proc_Value` argument whose AST is a generic procedure name is re-checked with the candidate's procedure parameter type as the expected type; the existing proc-value path then adapts it and infers the remaining poly bounds. The score falls back to the original when the re-check fails, so bad calls keep their existing diagnostics |
+
+`test_issue_6753` now passes completely (all 6 tests, including the `bar_group`
+default-poly-proc cases). e2e regressions: `poly_proc_value_arg_group`,
+`poly_proc_value_arg_direct`.
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where
