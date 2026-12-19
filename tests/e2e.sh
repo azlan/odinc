@@ -10568,6 +10568,28 @@ main :: proc() -> int {
 	return 42
 }'
 
+# bit_field member constants and promoted members through `using` extract
+# their bits from the storage word (reads and keyed writes).
+build_and_run bit_field_members_through_using 42 'package main
+Bits :: struct {
+	using a: bit_field u32 { x: u32 | 16, y: u32 | 16 },
+	w: int,
+}
+BITS :: Bits{y = 2, x = 1, w = 3}
+BF :: bit_field u32 { p: u32 | 16, q: u32 | 16 }
+C1 :: BF{p = 5}
+C2 :: BF{q = 9}
+main :: proc() -> int {
+	v := BITS
+	if v.x != 1 || v.y != 2 || v.w != 3 { return 1 }
+	if C1.p != 5 || C1.q != 0 { return 2 }
+	if C2.p != 0 || C2.q != 9 { return 3 }
+	n := u32(7)
+	r := Bits{x = n, w = int(n)}
+	if r.x != 7 || r.y != 0 || r.w != 7 { return 4 }
+	return 42
+}'
+
 # Default argument values may name the procedure's polymorphic parameters.
 build_and_run default_arg_poly_param 42 'package main
 typed_conversion :: proc($T: typeid, x: T = T(3), y: T = cast(T)4) -> T { return x + y }

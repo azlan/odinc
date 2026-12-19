@@ -6224,14 +6224,64 @@ diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
 				base_l := strip_distinct_id(env.tt, lv.type)
 				if types.kind_of(env.tt, base_l) == .Struct && lv.bytes != nil {
 					data_l := types.struct_data(env.tt, base_l)
+					fld_pos := 0
+					fld_type: types.ID = types.INVALID
+					fld_off := 0
+					fld_bw := 0
+					fld_bo := 0
+					found_fld := false
 					for fld_l in data_l.fields {
 						if fld_l.name == e.name {
-							if fv_l, fv_l_ok := read_const_value_at(env.tt, fld_l.type, lv.bytes, fld_l.offset); fv_l_ok {
-								return fv_l, true
-							}
-							diag.add(env.diags, e.pos, "cannot evaluate field '%s' of constant struct", e.name)
-							return {}, false
+							fld_pos = fld_l.offset
+							fld_type = fld_l.type
+							fld_off = fld_l.offset
+							fld_bw = int(fld_l.bit_width)
+							fld_bo = int(fld_l.bit_offset)
+							found_fld = true
+							break
 						}
+					}
+					if !found_fld {
+						// Promoted through a `using` field (arrays included).
+						bf_l: Bit_Field_Info
+						if off_l, ft_l, ok_l := find_promoted_field(env.tt, base_l, e.name, 0, 0, &bf_l); ok_l {
+							fld_pos = off_l
+							fld_type = ft_l
+							fld_off = off_l
+							fld_bw = int(bf_l.bit_width)
+							fld_bo = int(bf_l.bit_offset)
+							found_fld = true
+						}
+					}
+					if found_fld {
+						if fld_bw > 0 {
+							// A bit_field member: read the storage word and
+							// extract the field.
+							ssz_l := data_l.size
+							word_l: u64 = 0
+							for bi_l in 0 ..< ssz_l {
+								if fld_off + bi_l < len(lv.bytes) {
+									word_l |= u64(lv.bytes[fld_off + bi_l]) << (8 * u32(bi_l))
+								}
+							}
+							mask_l: u64 = ~u64(0)
+							if fld_bw < 64 {
+								mask_l = (u64(1) << uint(fld_bw)) - 1
+							}
+							raw_l := (word_l >> uint(fld_bo)) & mask_l
+							out_bf := Const_Value{type = fld_type, int_value = raw_l}
+							if types.kind_of(env.tt, fld_type) == .Bool {
+								out_bf.bool_value = raw_l != 0
+							} else if types.is_signed_integer(env.tt, fld_type) && fld_bw < 64 && (raw_l & (u64(1) << uint(fld_bw - 1))) != 0 {
+								out_bf.int_value = raw_l | ~mask_l
+							}
+							return out_bf, true
+						}
+						if fv_l, fv_l_ok := read_const_value_at(env.tt, fld_type, lv.bytes, fld_pos); fv_l_ok {
+							return fv_l, true
+						}
+						diag.add(env.diags, e.pos, "cannot evaluate field '%s' of constant struct", e.name)
+						return {}, false
 					}
 					diag.add(env.diags, e.pos, "struct has no field '%s'", e.name)
 					return {}, false
@@ -7244,6 +7294,33 @@ decode_const_value_expr :: proc(c: ^Checker, type_id: types.ID, bytes: []u8, off
 		out.kind = .Struct_Literal
 		out.args = make([]^checked.Expr, len(data.fields))
 		for field, fi in data.fields {
+			if field.bit_width > 0 {
+				// A bit_field member: extract it from the storage word.
+				word: u64 = 0
+				for bi in 0 ..< data.size {
+					if off + field.offset + bi < len(bytes) {
+						word |= u64(bytes[off + field.offset + bi]) << (8 * u32(bi))
+					}
+				}
+				width := int(field.bit_width)
+				mask: u64 = ~u64(0)
+				if width < 64 {
+					mask = (u64(1) << uint(width)) - 1
+				}
+				raw := (word >> uint(field.bit_offset)) & mask
+				sub := decode_const_value_expr(c, field.type, bytes, off + field.offset)
+				if sub != nil {
+					if sub.kind == .Bool_Literal {
+						sub.bool_value = raw != 0
+					}
+					sub.int_value = raw
+					if types.is_signed_integer(tt, field.type) && width < 64 && (raw & (u64(1) << uint(width - 1))) != 0 {
+						sub.int_value = raw | ~mask
+					}
+				}
+				out.args[fi] = sub
+				continue
+			}
 			out.args[fi] = decode_const_value_expr(c, field.type, bytes, off + field.offset)
 		}
 		return out
@@ -7805,6 +7882,42 @@ literal_key_at :: proc(e: ^ast.Expr, i: int) -> string {
 	return ""
 }
 
+// const_eval_bit_field_into merges one bit_field member value into the storage
+// bytes at dst[base:base+storage_size] (little endian, LSB-first fields).
+@(private)
+const_eval_bit_field_into :: proc(env: ^Const_Env, arg: ^ast.Expr, field: types.Field, storage_size: int, dst: []u8, base: int) -> bool {
+	saved_exp := env.expected_type
+	env.expected_type = field.type
+	val, val_ok := const_eval_expr(env, arg, false)
+	env.expected_type = saved_exp
+	if !val_ok {
+		return false
+	}
+	bits := val.int_value
+	if types.kind_of(env.tt, field.type) == .Bool {
+		bits = 1 if val.bool_value else 0
+	}
+	width := int(field.bit_width)
+	off := int(field.bit_offset)
+	mask: u64 = ~u64(0)
+	if width < 64 {
+		mask = (u64(1) << uint(width)) - 1
+	}
+	word: u64 = 0
+	for bi in 0 ..< storage_size {
+		if base + bi < len(dst) {
+			word |= u64(dst[base + bi]) << (8 * u32(bi))
+		}
+	}
+	word = (word &~ (mask << uint(off))) | ((bits & mask) << uint(off))
+	for bi in 0 ..< storage_size {
+		if base + bi < len(dst) {
+			dst[base + bi] = u8(word >> (8 * u32(bi)))
+		}
+	}
+	return true
+}
+
 // Evaluate a compile-time aggregate initializer into zeroed destination bytes.
 @(private)
 const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types.ID, dst: []u8, base: int, inits: ^[dynamic]checked.Global_Init) -> bool {
@@ -8017,6 +8130,12 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 				seen[field_index] = true
 				handled[i] = true
 				field := data.fields[field_index]
+				if data.is_bit_field && field.bit_width > 0 {
+					if !const_eval_bit_field_into(env, arg, field, data.size, dst, base) {
+						return false
+					}
+					continue
+				}
 				if !const_eval_aggregate_into(env, arg, field.type, dst, base + field.offset, inits) {
 					return false
 				}
@@ -8102,6 +8221,12 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		}
 		for arg, i in e.args {
 			field := data.fields[i]
+			if data.is_bit_field && field.bit_width > 0 {
+				if !const_eval_bit_field_into(env, arg, field, data.size, dst, base) {
+					return false
+				}
+				continue
+			}
 			if !const_eval_aggregate_into(env, arg, field.type, dst, base + field.offset, inits) {
 				return false
 			}

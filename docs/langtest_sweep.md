@@ -238,6 +238,14 @@ failure is a promoted bit_field member reached through `using`
 `test_issue_4578` still fails on a default that is a procedure literal naming
 `$T` (the hoisted literal's body is checked outside that window).
 
+### Round 15 (bit_field members)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 54 | `BF :: bit_field u32 { x: u32 | 16, y: u32 | 16 }`, `C :: BF{x = 5}` read back `C.y == 5` | bit_field members share one storage offset; constant writes wrote the whole value at that offset without masking/shifting, and constant reads (the field path and `decode_const_value_expr`) read the storage as the member's type | constant writes merge the masked, shifted member into the storage word (`const_eval_bit_field_into`); constant reads extract offset/width (sign-extended, bool from a non-zero payload), also for members promoted through `using` |
+
+`test_issue_4137` now passes completely (all 6 test procs).
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where
