@@ -1,8 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.52 complete (the wider call-graph rule is enabled: the two
-linear-scan bugs it exposed are fixed, gen1 -> gen2 -> gen3 reaches a fixed
-point and gen2 passes the src/ir corpus). Opt-in via
+Status: M8.53 complete as a negative result (statement-scoped temporary reuse
+in the direct emitter was prototyped, reaches the 8 MB self-build, but is
+unsound on thread-heavy code without a real escape analysis, so it is NOT
+enabled). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -553,6 +554,39 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.53 evidence
+
+**Goal**: shrink `check_expr_impl`'s direct-emitted frame (309,400 bytes,
+recursive) so the SSA self-build fits the default 8 MB stack.
+
+**Measured breakdown** (`ODINC_FRAME_DEBUG=1`, fixed locals + aggregate
+temps): `check_expr_impl` 309,400 = 34,648 + 274,752; `check_impl` 283,952 =
+32,144 + 251,808; `const_eval_expr` 134,496; `compute_ast_reachable` 91,816.
+Temporaries dominate (~89%).
+
+**Prototype**: statement-scoped reuse (`emit_stmt` saves the frame watermark
+and releases its temps at the end; the prologue reserves the peak) with
+escapes pinned. With a conservative pin of every aggregate expression that
+allocated, the self-host chains (direct d1 == d2 and SSA s1 -> s2 -> s3 with
+s2 == s3, gen2 passing the src/ir corpus 32/32) all run at the default 8 MB
+limit, and `check_expr_impl` drops to 234,376 (129,488 with an additional
+"only pin if the expression allocated" refinement).
+
+**Why it is not enabled**: a thread-heavy test (the `test` runner over
+`core:testing`/`core:thread`/`core:sync`) built with the reuse either hangs
+(lost futex wakeup) or dies with SIGSEGV in the runner, 100% of runs; the
+same test built without reuse is 10/10 clean, and the reference compiler's
+build of the equivalent test is 10/10 clean too. Pinning at every frame
+address materialization (`lea`, the only way an address enters a register)
+still fails, and delta-debugging the per-procedure reuse switch converges to
+a large set of thread/sync/channel primitives, so the escapes are not one
+localizable site. The direct emitter has no value-lifetime information, and
+a temporary's address can be kept in a local, a heap object or another
+thread's data; making the reuse sound needs a real escape analysis, which is
+a design change, not a patch.
+
+**Kept**: `ODINC_FRAME_DEBUG=1` prints each procedure's final frame size.
 
 ### M8.52 evidence
 
