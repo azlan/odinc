@@ -303,6 +303,14 @@ write_key :: proc(b: ^strings.Builder, t: ^Table, id: ID, info: Info, memo: ^Key
 			key_write_bool(b, f.is_using)
 			strings.write_byte(b, ':')
 			key_write_bool(b, f.is_subtype)
+			if f.bit_width > 0 {
+				// Bit-field members share one storage offset: the packing
+				// is part of the type's identity.
+				strings.write_byte(b, ':')
+				key_write_int(b, i64(f.bit_offset))
+				strings.write_byte(b, ':')
+				key_write_int(b, i64(f.bit_width))
+			}
 			strings.write_byte(b, ';')
 			if f.tag != "" {
 				strings.write_string(b, f.tag)

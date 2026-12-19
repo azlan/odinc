@@ -769,6 +769,9 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			pos = int(name_node.begin),
 			privacy = take_private(l),
 			fields = lower_bit_field_params(l, v.list),
+			is_bit_field = true,
+			bit_field_backing = lower_type(l, v.a),
+			bit_sizes = lower_bit_sizes(l, v.list),
 		}
 		idx := len(l.helper.nested_structs)
 		append(&l.helper.nested_structs, sd)

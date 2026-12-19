@@ -267,6 +267,8 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 	case .Bit_Field_Type:
 		te.kind = .Anonymous_Struct
 		te.anon_fields = lower_bit_field_params(l, n.list)
+		te.anon_bit_backing = lower_type(l, n.a)
+		te.anon_bit_sizes = lower_bit_sizes(l, n.list)
 
 	case .Proc_Type:
 		te.kind = .Procedure
@@ -641,6 +643,19 @@ lower_bit_field_params :: proc(l: ^Lower, fields: []^Node) -> []ast.Param {
 		append(&params, param)
 	}
 	return params[:]
+}
+
+// lower_bit_sizes converts the `| N` widths of a bit_field's fields to AST
+// expressions, in declaration order (parallel to lower_bit_field_params).
+lower_bit_sizes :: proc(l: ^Lower, fields: []^Node) -> []^ast.Expr {
+	sizes := make([dynamic]^ast.Expr, 0, len(fields))
+	for f in fields {
+		if f == nil || f.kind != .Bit_Field_Field {
+			continue
+		}
+		append(&sizes, lower_expr_heaproot(l, f.c))
+	}
+	return sizes[:]
 }
 
 // parser_const_int folds a lowered constant expression with the production

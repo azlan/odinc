@@ -31,6 +31,10 @@ Expr :: struct {
 	local: int,
 	global: int,
 	field_offset: int,
+	// Bit-field member access: bit position and width inside the storage at
+	// field_offset. width == 0 for an ordinary field.
+	bit_offset: u16,
+	bit_width: u16,
 	or_index: int,
 	// An #optional_ok call used in a single-value context: backend must invoke
 	// the multi-return ABI and extract the first result.

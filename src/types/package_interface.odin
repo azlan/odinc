@@ -64,6 +64,8 @@ Payload :: struct {
 	is_raw_union:   bool,
 	is_packed:      bool,
 	align_override: int,
+	is_bit_field:   bool,
+	bit_backing:    Ref,
 	data_size:      int,
 	tag_offset:     int,
 	tag_size:       int,
@@ -81,6 +83,8 @@ Field_Record :: struct {
 	name:       string,
 	type:       Ref,
 	offset:     int,
+	bit_offset: u16,
+	bit_width:  u16,
 	is_using:   bool,
 	is_subtype: bool,
 	tag:        string,
@@ -226,6 +230,8 @@ ew_record :: proc(w: ^[dynamic]u8, t: ^Table, id: ID, memo: ^Key_Memo) {
 			ew_string(w, f.name)
 			ew_ref(w, t, f.type, memo)
 			ew_int(w, f.offset)
+			ew_u16(w, f.bit_offset)
+			ew_u16(w, f.bit_width)
 			ew_bool(w, f.is_using)
 			ew_bool(w, f.is_subtype)
 			ew_string(w, f.tag)
@@ -236,6 +242,8 @@ ew_record :: proc(w: ^[dynamic]u8, t: ^Table, id: ID, memo: ^Key_Memo) {
 		ew_bool(w, sd.is_raw_union)
 		ew_bool(w, sd.is_packed)
 		ew_int(w, sd.align_override)
+		ew_bool(w, sd.is_bit_field)
+		ew_ref(w, t, sd.bit_backing, memo)
 	case 2:
 		ud := &t.unions[info.union_index]
 		ew_u32(w, u32(len(ud.variants)))
@@ -486,6 +494,8 @@ er_record_payload :: proc(r: ^Export_Reader, key: string) -> Record {
 			f.name = er_string(r)
 			f.type = er_ref(r)
 			f.offset = er_int(r)
+			f.bit_offset = er_u16(r)
+			f.bit_width = er_u16(r)
 			f.is_using = er_bool(r)
 			f.is_subtype = er_bool(r)
 			f.tag = er_string(r)
@@ -501,6 +511,8 @@ er_record_payload :: proc(r: ^Export_Reader, key: string) -> Record {
 		rec.payload.is_raw_union = er_bool(r)
 		rec.payload.is_packed = er_bool(r)
 		rec.payload.align_override = er_int(r)
+		rec.payload.is_bit_field = er_bool(r)
+		rec.payload.bit_backing = er_ref(r)
 	case 2:
 		n := er_count(r)
 		variants := make([dynamic]Ref, 0, n)
@@ -743,6 +755,12 @@ materialize_record :: proc(ii: ^Interface_Import, rec: ^Record) -> ID {
 			sd.is_raw_union = rec.payload.is_raw_union
 			sd.is_packed = rec.payload.is_packed
 			sd.align_override = rec.payload.align_override
+			sd.is_bit_field = rec.payload.is_bit_field
+			if bb := resolve_ref(ii, rec.payload.bit_backing); bb != INVALID {
+				sd.bit_backing = bb
+			} else if ii.err != .None {
+				return INVALID
+			}
 			append_fast(&ii.pending_structs, rec.key)
 		case .Union:
 			placeholder := name
@@ -819,6 +837,8 @@ patch_pending_aggregates :: proc(ii: ^Interface_Import) {
 					name       = strings.clone(f.name),
 					type       = ft,
 					offset     = f.offset,
+					bit_offset = f.bit_offset,
+					bit_width  = f.bit_width,
 					is_using   = f.is_using,
 					is_subtype = f.is_subtype,
 					tag        = strings.clone(f.tag),
@@ -1174,6 +1194,7 @@ package_interface_close_over :: proc(t: ^Table, keep: []bool, roots: []ID) {
 				for f in t.structs[info.struct_index].fields {
 					add_root(keep, &work, f.type, builtin)
 				}
+				add_root(keep, &work, t.structs[info.struct_index].bit_backing, builtin)
 			}
 		case .Union:
 			if info.union_index >= 0 && info.union_index < len(t.unions) {

@@ -12430,6 +12430,87 @@ validate_struct_field_aligns :: proc(const_env: ^Const_Env, diags: ^diag.List, s
 	return ok
 }
 
+// layout_bit_field fills the struct data of a `bit_field Backing { ... }`:
+// the storage is one integer of the backing type and every declared field is
+// packed into it LSB-first. Widths are constant expressions.
+@(private)
+layout_bit_field :: proc(tt: ^types.Table, const_env: ^Const_Env, diags: ^diag.List, id: types.ID, backing_te: ^ast.Type_Expr, fields_in: []ast.Param, sizes: []^ast.Expr) -> bool {
+	data := types.struct_data(tt, id)
+	clear(&data.fields)
+	backing, back_ok := resolve_type_expr(tt, backing_te, diags, "bit_field backing type")
+	if !back_ok || backing == types.INVALID || backing == types.VOID {
+		return false
+	}
+	if !types.is_integer(tt, backing) {
+		diag.add(diags, backing_te.pos, "bit_field backing type must be an integer type")
+		return false
+	}
+	size := types.size_of(tt, backing)
+	align := types.align_of(tt, backing)
+	if size > 8 {
+		diag.add(diags, backing_te.pos, "bit_field backing types wider than 64 bits are not supported yet")
+		return false
+	}
+	total_bits := size * 8
+	bit_offset := 0
+	for &field, i in fields_in {
+		ft, ft_ok := resolve_type_expr(tt, field.type_expr, diags, "bit_field field type")
+		data = types.struct_data(tt, id)
+		if !ft_ok || ft == types.INVALID || ft == types.VOID {
+			return false
+		}
+		ft_kind := types.kind_of(tt, ft)
+		if !types.is_integer(tt, ft) && ft_kind != .Bool {
+			diag.add(diags, field.name_pos, "bit_field field '%s' must have an integer type", field.name)
+			return false
+		}
+		width := 0
+		if i < len(sizes) && sizes[i] != nil {
+			width = eval_align_expr(const_env, sizes[i])
+		}
+		max_width := types.size_of(tt, ft) * 8
+		if width <= 0 || width > max_width {
+			diag.add(diags, field.name_pos, "bit_field field '%s' must have a bit width between 1 and %d", field.name, max_width)
+			return false
+		}
+		if bit_offset + width > total_bits {
+			diag.add(diags, field.name_pos, "bit_field field '%s' does not fit in the backing type", field.name)
+			return false
+		}
+		dup := false
+		for existing in data.fields {
+			if existing.name == field.name && field.name != "_" {
+				diag.add(diags, field.name_pos, "duplicate field '%s' in bit_field", field.name)
+				dup = true
+				break
+			}
+		}
+		if dup {
+			return false
+		}
+		append(&data.fields, types.Field{
+			name = field.name,
+			type = ft,
+			offset = 0,
+			bit_offset = u16(bit_offset),
+			bit_width = u16(width),
+			is_using = field.is_using,
+			is_subtype = field.is_subtype,
+			tag = field.tag,
+		})
+		bit_offset += width
+	}
+	data.size = size
+	data.align = align
+	data.complete = true
+	data.is_bit_field = true
+	data.bit_backing = backing
+	info := types.info_of(tt, id)
+	info.size = size
+	info.align = align
+	return true
+}
+
 @(private)
 layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 	if env.ids[index] == types.CALLER_LOCATION {
@@ -12450,6 +12531,11 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 
 	sd := &env.decls[index]
 	id := env.ids[index]
+	if sd.is_bit_field {
+		ok := layout_bit_field(env.tt, env.const_env, env.diags, id, sd.bit_field_backing, sd.fields, sd.bit_sizes)
+		env.state[index] = .Done if ok else .Failed
+		return ok
+	}
 	data := types.struct_data(env.tt, id)
 	if len(data.fields) > 0 {
 		clear(&data.fields)
@@ -15129,6 +15215,38 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			}
 		}
 		id := types.add_struct_placeholder(tt, string(gen_buf[:]))
+		if te.anon_bit_sizes != nil {
+			// Anonymous `bit_field Backing { ... }`: one integer of storage
+			// with the fields packed into it, interned by shape like any
+			// other anonymous struct.
+			env_bf := seed_const_env(tt, diags)
+			if !layout_bit_field(tt, &env_bf, diags, id, te.anon_bit_backing, te.anon_fields, te.anon_bit_sizes) {
+				return types.INVALID, false
+			}
+			data_bf := types.struct_data(tt, id)
+			shape_b_bf := strings.builder_make()
+			fmt.sbprintf(&shape_b_bf, "BF|")
+			key_memo_bf := types.key_memo_init(tt)
+			for fld_bf in data_bf.fields {
+				fkey_bf := types.key_of_memo(tt, fld_bf.type, &key_memo_bf)
+				fmt.sbprintf(&shape_b_bf, "%s:%s:%d:%d;", fld_bf.name, fkey_bf, fld_bf.bit_offset, fld_bf.bit_width)
+			}
+			types.key_memo_destroy(&key_memo_bf)
+			shape_key_bf := strings.clone(strings.to_string(shape_b_bf))
+			strings.builder_destroy(&shape_b_bf)
+			if existing_bf, ok_bf := tt.anon_struct_shapes[shape_key_bf]; ok_bf {
+				delete(shape_key_bf)
+				if anon_cacheable_st {
+					tt.anon_struct_ids[anon_key_st] = existing_bf
+				}
+				return existing_bf, true
+			}
+			tt.anon_struct_shapes[shape_key_bf] = id
+			if anon_cacheable_st {
+				tt.anon_struct_ids[anon_key_st] = id
+			}
+			return id, true
+		}
 		data := types.struct_data(tt, id)
 		offset := 0
 		raw_size := 0
@@ -17867,7 +17985,14 @@ type_has_field_named :: proc(tt: ^types.Table, tid_in: types.ID, name: string) -
 	return found_hf
 }
 
-find_promoted_field :: proc(tt: ^types.Table, struct_id_in: types.ID, name: string, base_offset: int, depth: int) -> (offset: int, type: types.ID, found: bool) {
+// Bit_Field_Info carries a promoted field's bit packing back to the selector.
+@(private)
+Bit_Field_Info :: struct {
+	bit_offset: u16,
+	bit_width: u16,
+}
+
+find_promoted_field :: proc(tt: ^types.Table, struct_id_in: types.ID, name: string, base_offset: int, depth: int, bit: ^Bit_Field_Info = nil) -> (offset: int, type: types.ID, found: bool) {
 	if depth > 64 {
 		return 0, types.INVALID, false
 	}
@@ -17883,6 +18008,9 @@ find_promoted_field :: proc(tt: ^types.Table, struct_id_in: types.ID, name: stri
 	// Direct fields take precedence.
 	for f in data.fields {
 		if f.name == name {
+			if bit != nil {
+				bit^ = Bit_Field_Info{bit_offset = f.bit_offset, bit_width = f.bit_width}
+			}
 			return base_offset + f.offset, f.type, true
 		}
 	}
@@ -17894,7 +18022,7 @@ find_promoted_field :: proc(tt: ^types.Table, struct_id_in: types.ID, name: stri
 		if types.kind_of(tt, f.type) != .Struct {
 			continue
 		}
-		off, ft, ok := find_promoted_field(tt, f.type, name, base_offset + f.offset, depth + 1)
+		off, ft, ok := find_promoted_field(tt, f.type, name, base_offset + f.offset, depth + 1, bit)
 		if ok {
 			return off, ft, true
 		}
@@ -19052,13 +19180,18 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			if types.kind_of(&c.program.types, struct_id) != .Struct {
 				continue
 			}
-			if off, ft, ok := find_promoted_field(&c.program.types, struct_id, e.name, 0, 0); ok {
+			bf_use: Bit_Field_Info
+			if off, ft, ok := find_promoted_field(&c.program.types, struct_id, e.name, 0, 0, &bf_use); ok {
 				out := new_expr(c)
 				out.kind = .Field
 				out.pos = e.pos
 				out.left = base_expr
 				out.field_offset = off
 				out.type = ft
+				if bf_use.bit_width > 0 {
+					out.bit_offset = bf_use.bit_offset
+					out.bit_width = bf_use.bit_width
+				}
 				return out
 			}
 		}
@@ -20723,6 +20856,10 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 		if operand == nil {
 			return nil
 		}
+		if operand.kind == .Field && operand.bit_width > 0 {
+			diag.add(c.diags, e.pos, "Cannot take the pointer address of a bit_field's field")
+			return nil
+		}
 		if imm_name, imm := immutable_root(c, operand); imm {
 			diag.add(c.diags, e.pos, "Cannot take the pointer address of '%s'", imm_name)
 			return nil
@@ -21342,15 +21479,24 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			out.left = base
 			out.field_offset = f.offset
 			out.type = f.type
+			if f.bit_width > 0 {
+				out.bit_offset = f.bit_offset
+				out.bit_width = f.bit_width
+			}
 			return out
 		}
-		if off, ft, ok := find_promoted_field(&c.program.types, struct_id, e.name, 0, 0); ok {
+		bf_info: Bit_Field_Info
+		if off, ft, ok := find_promoted_field(&c.program.types, struct_id, e.name, 0, 0, &bf_info); ok {
 			out := new_expr(c)
 			out.kind = .Field
 			out.pos = e.pos
 			out.left = base
 			out.field_offset = off
 			out.type = ft
+			if bf_info.bit_width > 0 {
+				out.bit_offset = bf_info.bit_offset
+				out.bit_width = bf_info.bit_width
+			}
 			return out
 		}
 		diag.add(c.diags, e.pos, "struct '%s' has no field '%s'", types.name_of(&c.program.types, struct_id), e.name)

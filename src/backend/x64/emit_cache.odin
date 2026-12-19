@@ -830,6 +830,8 @@ types_fingerprint :: proc(program: ^checked.Program) -> u64 {
 			}
 			mix(&h, u64(f.type))
 			mix(&h, u64(f.offset))
+			mix(&h, u64(f.bit_offset))
+			mix(&h, u64(f.bit_width))
 			mix(&h, 1 if f.is_using else 0)
 			mix(&h, 1 if f.is_subtype else 0)
 			mix(&h, u64(len(f.tag)))
@@ -843,6 +845,8 @@ types_fingerprint :: proc(program: ^checked.Program) -> u64 {
 		mix(&h, 1 if sd.is_raw_union else 0)
 		mix(&h, 1 if sd.is_packed else 0)
 		mix(&h, u64(sd.align_override))
+		mix(&h, 1 if sd.is_bit_field else 0)
+		mix(&h, u64(sd.bit_backing))
 	}
 	for &ud in tt.unions {
 		mix(&h, u64(len(ud.variants)))

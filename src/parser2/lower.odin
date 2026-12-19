@@ -1537,6 +1537,9 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			pos = int(name_pos),
 			privacy = take_private(l),
 			fields = lower_bit_field_params(l, v.list),
+			is_bit_field = true,
+			bit_field_backing = lower_type(l, v.a),
+			bit_sizes = lower_bit_sizes(l, v.list),
 		}
 		if emit {
 			append(&l.structs, sd)

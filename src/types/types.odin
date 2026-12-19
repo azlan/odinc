@@ -98,6 +98,10 @@ Field :: struct {
 	name: string,
 	type: ID,
 	offset: int,
+	// Bit-field member: the bit position inside the backing integer and its
+	// width. width == 0 for an ordinary field.
+	bit_offset: u16,
+	bit_width: u16,
 	is_using: bool,
 	is_subtype: bool,
 	tag: string,
@@ -138,6 +142,10 @@ Struct_Data :: struct {
 	is_raw_union: bool,
 	is_packed: bool,
 	align_override: int,
+	// `bit_field Backing { ... }`: the storage is one integer of this type
+	// and the fields' bit_offset/bit_width describe the packing.
+	is_bit_field: bool,
+	bit_backing: ID,
 }
 
 Generic_Field :: struct {

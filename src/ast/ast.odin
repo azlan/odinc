@@ -42,6 +42,10 @@ Type_Expr :: struct {
 	soa_kind: u8,
 	soa_ptr: bool,
 	anon_fields: []Param,
+	// Anonymous `bit_field Backing { ... }` in a type expression: the widths
+	// in declaration order and the backing type.
+	anon_bit_backing: ^Type_Expr,
+	anon_bit_sizes: []^Expr,
 	anon_members: []Enum_Field,
 	anon_variants: []^Type_Expr,
 	proc_params: []Param,
@@ -273,6 +277,12 @@ Struct_Decl :: struct {
 	// alignment (`#field_align` is the deprecated spelling of the minimum).
 	min_field_align_expr: ^Expr,
 	max_field_align_expr: ^Expr,
+	// `bit_field Backing { name: Type | Width, ... }`: the fields are packed
+	// into one integer of the backing type, `bit_sizes` holds each width
+	// expression in declaration order.
+	is_bit_field: bool,
+	bit_field_backing: ^Type_Expr,
+	bit_sizes: []^Expr,
 	name_pos: int,
 	poly_names: []string,
 	poly_defaults: []^Expr,
@@ -616,6 +626,7 @@ destroy_file :: proc(f: ^File) {
 	for &sd in f.structs {
 		delete(sd.fields)
 		delete(sd.poly_names)
+		delete(sd.bit_sizes)
 	}
 	delete(f.structs)
 	for &ed in f.enums {
