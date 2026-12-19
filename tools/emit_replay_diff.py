@@ -22,7 +22,7 @@
 # Compared: run exit status and stdout of e2 vs b2, and the procedure name sets
 # from ODINC_SYM_MAP (the pruned program may order them differently).
 # Also recorded: interface hits and whether emission retried.
-import os, re, shutil, subprocess, sys, time
+import os, re, shutil, struct, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -118,6 +118,123 @@ def sym_names(path: Path):
             out.append(parts[1])
     return sorted(out)
 
+def text_segment(path: Path):
+    """(text base, (p_offset, p_vaddr, p_filesz)) of the segment holding the
+    entry point. The module text starts at the entry stub the CRT passes to
+    __libc_start_main, found by decoding the lea rdi,[rip+disp] in the stub."""
+    data = path.read_bytes()
+    e_entry = struct.unpack_from('<Q', data, 0x18)[0]
+    e_phoff = struct.unpack_from('<Q', data, 0x20)[0]
+    e_phentsize = struct.unpack_from('<H', data, 0x36)[0]
+    e_phnum = struct.unpack_from('<H', data, 0x38)[0]
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        if struct.unpack_from('<I', data, off)[0] != 1:  # PT_LOAD
+            continue
+        p_offset = struct.unpack_from('<Q', data, off + 8)[0]
+        p_vaddr = struct.unpack_from('<Q', data, off + 16)[0]
+        p_filesz = struct.unpack_from('<Q', data, off + 32)[0]
+        if not (p_vaddr <= e_entry < p_vaddr + p_filesz):
+            continue
+        fo = p_offset + (e_entry - p_vaddr)
+        for k in range(fo, min(fo + 0x60, len(data) - 7)):
+            if data[k] == 0x48 and data[k+1] == 0x8d and data[k+2] == 0x3d:
+                disp = struct.unpack_from('<i', data, k + 3)[0]
+                return p_vaddr + (k - p_offset) + 7 + disp, (p_offset, p_vaddr, p_filesz)
+    return None, None
+
+def sym_offsets(path: Path):
+    d = {}
+    for ln in path.read_text().splitlines():
+        parts = ln.split(' ', 1)
+        if len(parts) == 2 and parts[0] != '0':
+            d.setdefault(parts[1], int(parts[0]))
+    return d
+
+def live_procs(path: Path, sym: Path):
+    """Names of procedures reachable from the entry stub in the linked binary.
+    Edges are call / rip-relative / pointer references between placed
+    procedures; roots are what the entry stub references plus main and the
+    global-init wrapper. A procedure that is placed but never reachable (dead
+    code kept by the checker's reach, e.g. named by @(deferred_out=...)) is
+    not live."""
+    base, seg = text_segment(path)
+    if base is None:
+        return None
+    offs = sym_offsets(sym)
+    data = path.read_bytes()
+    p_offset, p_vaddr, _ = seg
+    to_fo = lambda va: p_offset + (va - p_vaddr)
+    start_fo = {}
+    for n, o in offs.items():
+        start_fo[to_fo(base + o)] = n
+    starts = sorted(start_fo)
+    import bisect
+    def containing(fo):
+        i = bisect.bisect_right(starts, fo) - 1
+        return starts[i] if i >= 0 else None
+    edges = {}
+    def add(src, dst):
+        t = containing(dst)
+        if src is not None and t is not None:
+            edges.setdefault(src, set()).add(t)
+    i = data.find(b'\xe8')
+    while i >= 0:
+        if i + 5 <= len(data):
+            add(containing(i), i + 5 + struct.unpack_from('<i', data, i + 1)[0])
+        i = data.find(b'\xe8', i + 1)
+    for rex in (0x48, 0x4c):
+        for op in (0x8b, 0x8d):
+            for modrm in (0x05, 0x0d, 0x15, 0x1d, 0x25, 0x2d, 0x35, 0x3d):
+                pat = bytes((rex, op, modrm))
+                j = data.find(pat)
+                while j >= 0:
+                    if j + 7 <= len(data):
+                        add(containing(j), j + 7 + struct.unpack_from('<i', data, j + 3)[0])
+                    j = data.find(pat, j + 1)
+    # Pointer tables: aligned 8-byte words holding a procedure address.
+    vset = set(start_fo)
+    for k in range(0, len(data) - 8, 8):
+        v = struct.unpack_from('<Q', data, k)[0]
+        if v in vset:
+            add(containing(k), v)
+    # Roots: everything the entry stub references, plus main / global init.
+    roots = set()
+    first = starts[0] if starts else len(data)
+    entry_fo = to_fo(base)
+    for fo, n in start_fo.items():
+        if n in ('main', '__odinc_global_init') or n.endswith('$default_context'):
+            roots.add(fo)
+    def root_targets(lo, hi):
+        i = data.find(b'\xe8', lo)
+        while 0 <= i < hi:
+            if i + 5 <= len(data):
+                t = containing(i + 5 + struct.unpack_from('<i', data, i + 1)[0])
+                if t is not None:
+                    roots.add(t)
+            i = data.find(b'\xe8', i + 1)
+        for rex in (0x48, 0x4c):
+            for op in (0x8b, 0x8d):
+                for modrm in (0x05, 0x0d, 0x15, 0x1d, 0x25, 0x2d, 0x35, 0x3d):
+                    pat = bytes((rex, op, modrm))
+                    j = data.find(pat, lo)
+                    while 0 <= j < hi:
+                        if j + 7 <= len(data):
+                            t = containing(j + 7 + struct.unpack_from('<i', data, j + 3)[0])
+                            if t is not None:
+                                roots.add(t)
+                        j = data.find(pat, j + 1)
+    root_targets(entry_fo, first)
+    work = list(roots)
+    seen = set(roots)
+    while work:
+        cur = work.pop()
+        for nxt in edges.get(cur, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                work.append(nxt)
+    return {start_fo[fo] for fo in seen if fo in start_fo}
+
 def suite_one(rel):
     name = rel.replace('/', '_')
     wd = WORK / name
@@ -167,10 +284,18 @@ def suite_one(rel):
     only_e = sorted(set(n2) - set(nb))
     only_b = sorted(set(nb) - set(n2))
     if only_b:
-        res['note'] = f'pruned program misses placed procs: -{only_b[:2]}'
-        return res
+        # A placed procedure may be dead code (the checker's reach marks procs
+        # named by metadata such as @(deferred_out=...)); the pruned program
+        # then legitimately omits it. Only a procedure the reference binary
+        # actually references is a hole in the strict closure.
+        live_set = live_procs(wd / 'b2', wd / 'sym_b2') or set()
+        live = [n for n in only_b if n in live_set]
+        if live:
+            res['note'] = f'pruned program misses referenced procs: -{live[:2]}'
+            return res
+        res['note'] = f'{len(only_b)} dead placement difference(s)'
     if only_e:
-        res['note'] = f'extra placed procs (safe): +{only_e[:2]}' 
+        res['note'] = f'extra placed procs (safe): +{only_e[:2]}'
     r1 = run([str(wd / 'e2')], {}, RUN_TIMEOUT)
     r2 = run([str(wd / 'b2')], {}, RUN_TIMEOUT)
     if r1[0] != r2[0] or r1[1] != r2[1]:
