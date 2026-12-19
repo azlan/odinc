@@ -229,6 +229,9 @@ ssa_plan :: proc(m: ^Module_Builder) {
 				// procedure demotes. The linear-scan bugs the wider set
 				// exposed are fixed (docs/ssa_backend_status.md M8.52).
 				if m.program.procs[c].has_context && !m.program.procs[i].has_context {
+					if os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
+						fmt.eprintfln("ssa plan: demote %s (callee %s needs a context)", m.program.procs[i].name, m.program.procs[c].name)
+					}
 					states[i] = .No
 					changed = true
 					break
