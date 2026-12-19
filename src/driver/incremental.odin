@@ -1372,6 +1372,13 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		return incremental_fallback_reply(fd, state)
 	}
 	text := string(data)
+	// #load content is invisible to the body/skeleton hashes that gate
+	// replay below, so an edit touching only a loaded file would keep
+	// stale constants. Fall back to a full build (which also respawns a
+	// daemon with fresh state), exactly like the persistent-session gate.
+	if session_blocked_by_load(text) {
+		return incremental_fallback_reply(fd, state)
+	}
 	file_src: src.File
 	src.file_init(&file_src, state.main_abs, text)
 	diags: diag.List
