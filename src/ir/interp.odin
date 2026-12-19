@@ -570,8 +570,13 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 			}
 		}
 		if callee_idx < 0 {
-			interp_error(it, "%s: indirect call is not supported", fn.name)
-			return {}, false
+			// Indirect call: a procedure value is the callee's index.
+			v := arg(values, args, 0)
+			if v.class != .Int || v.i < 0 || int(v.i) >= len(it.m.program.procs) {
+				interp_error(it, "%s: indirect call target is not a procedure value", fn.name)
+				return {}, false
+			}
+			callee_idx = int(v.i)
 		}
 		call_args := make([]Reg, len(args) - 1)
 		defer delete(call_args)

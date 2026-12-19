@@ -877,47 +877,95 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	if has_out {
 		arg_base = 2
 	}
+	// Resolve the callee: a direct procedure address, or a procedure value
+	// whose procedure type carries the signature.
+	callee_idx := -1
 	def := s.fn.values[int(callee_v)].inst
-	if def == max(u32) {
-		sel_fail(s, "indirect call")
-		return
+	if def != max(u32) {
+		callee_inst := &s.fn.insts[int(def)]
+		if callee_inst.kind == .Proc_Addr {
+			callee_idx = int(callee_inst.int_value)
+		}
 	}
-	callee_inst := &s.fn.insts[int(def)]
-	if callee_inst.kind != .Proc_Addr {
-		sel_fail(s, "indirect call")
-		return
+	callee_name := "<indirect>"
+	has_ctx := false
+	ret_type := types.VOID
+	param_count := 0
+	arg_types: []types.ID
+	arg_types_owned := false
+	defer if arg_types_owned {
+		delete(arg_types)
 	}
-	callee_idx := int(callee_inst.int_value)
-	if callee_idx < 0 || callee_idx >= len(s.m.program.procs) {
-		sel_fail(s, "callee index out of range")
-		return
-	}
-	callee := &s.m.program.procs[callee_idx]
-	if callee.is_foreign || callee.is_asm || callee.is_stub {
-		sel_fail(s, fmt.aprintf("call to unsupported procedure kind (%s)", callee.name))
-		return
-	}
-	if len(callee.returns) > 1 && !has_out {
-		sel_fail(s, "call with multiple results")
-		return
+	if callee_idx >= 0 {
+		if callee_idx >= len(s.m.program.procs) {
+			sel_fail(s, "callee index out of range")
+			return
+		}
+		callee := &s.m.program.procs[callee_idx]
+		if callee.is_foreign || callee.is_asm || callee.is_stub {
+			sel_fail(s, fmt.aprintf("call to unsupported procedure kind (%s)", callee.name))
+			return
+		}
+		if len(callee.returns) > 1 && !has_out {
+			sel_fail(s, "call with multiple results")
+			return
+		}
+		callee_name = callee.name
+		has_ctx = callee.has_context
+		ret_type = callee.return_type
+		param_count = callee.param_count
+		arg_types = make([]types.ID, param_count)
+		arg_types_owned = true
+		for i in 0 ..< param_count {
+			arg_types[i] = callee.locals[i].type
+		}
+		append(&s.mir.calls, callee_idx)
+	} else {
+		cty := s.fn.values[int(callee_v)].type
+		for types.kind_of(s.tt, cty) == .Pointer {
+			cty = types.elem_of(s.tt, cty)
+		}
+		if !types.is_proc_type(s.tt, cty) {
+			sel_fail(s, "indirect call of a non-procedure value")
+			return
+		}
+		pd := types.proc_data(s.tt, cty)
+		if pd.is_variadic {
+			sel_fail(s, "indirect variadic call")
+			return
+		}
+		if len(pd.returns) > 1 && !has_out {
+			sel_fail(s, "call with multiple results")
+			return
+		}
+		has_ctx = !pd.is_contextless
+		if len(pd.returns) == 1 {
+			ret_type = pd.returns[0]
+		}
+		param_count = len(pd.params)
+		arg_types = pd.params[:]
 	}
 	// A context-taking callee gets one extra IR argument at the end: the
 	// address of the caller's context local.
-	has_ctx := callee.has_context
 	arg_count := len(args) - arg_base - (1 if has_ctx else 0)
-	if arg_count != callee.param_count {
+	if arg_count != param_count {
 		sel_fail(s, "call argument count mismatch")
 		return
 	}
-	append(&s.mir.calls, callee_idx)
-
-	arg_types := make([]types.ID, arg_count)
-	defer delete(arg_types)
-	for i in 0 ..< arg_count {
-		arg_types[i] = callee.locals[i].type
-	}
-	layout := classify_arguments(s.tt, callee.return_type, has_out, arg_types, callee.has_context, false)
+	layout := classify_arguments(s.tt, ret_type, has_out, arg_types, has_ctx, false)
 	defer delete(layout.locations)
+	if callee_idx < 0 {
+		// Known miscompile: an indirect call with a stack-passed aggregate
+		// argument (the sort network's comparator call) produces a null
+		// callee. Keep those procedures on the direct emitter until the
+		// argument staging is fixed (docs/ssa_backend_status.md M8.56).
+		for loc, i in layout.locations {
+			if loc.kind == .Stack && ir.value_class(s.tt, arg_types[i]) == .Mem {
+				sel_fail(s, "indirect call with a stack-passed aggregate argument")
+				return
+			}
+		}
+	}
 	// f16 values are integer-classed inside the SSA subset but ABI-passed in
 	// XMM; the cross-bank moves are not built here. Fall back to the direct
 	// emitter for the whole function.
@@ -927,14 +975,14 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 	}
-	if sel_kind(s, callee.return_type) == .F16 || aggregate_has_sseup(s.tt, callee.return_type) {
+	if sel_kind(s, ret_type) == .F16 || aggregate_has_sseup(s.tt, ret_type) {
 		sel_fail(s, "f16/SSEUP call result")
 		return
 	}
 	if os.get_env("ODINC_SSA_DUMP_LAYOUT", context.temp_allocator) != "" {
 		// One line per call: the ABI decision for every argument, for
 		// comparing a call's parallel group with the layout it should realize.
-		fmt.eprintfln("call %s: has_out=%v ctx_reg=%d sret=%v multi_out=%v", callee.name, has_out, layout.context_reg, layout.uses_sret, layout.uses_multi_out)
+		fmt.eprintfln("call %s: has_out=%v ctx_reg=%d sret=%v multi_out=%v", callee_name, has_out, layout.context_reg, layout.uses_sret, layout.uses_multi_out)
 		for loc, i in layout.locations {
 			fmt.eprintfln("  arg %d kind=%v words=%d regs=[%d,%d] stack_off=%d", i, loc.kind, loc.words, loc.word_reg[0], loc.word_reg[1], loc.stack_offset)
 		}
@@ -1091,7 +1139,18 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(ARG_REGS[layout.context_reg]), a = m_vreg(ctx_v), par = par})
 	}
-	m_emit(s.mir, M_Instr{op = .Call, imm = i64(callee_idx)})
+	if callee_idx >= 0 {
+		m_emit(s.mir, M_Instr{op = .Call, imm = i64(callee_idx)})
+	} else {
+		// The callee address goes through R11 in the same parallel group, so
+		// the argument moves cannot clobber it (and it cannot clobber them).
+		cv := sel_vreg(s, callee_v)
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(.R11), a = m_vreg(cv), par = par})
+		m_emit(s.mir, M_Instr{op = .Call_Indirect, a = m_gp(.R11)})
+	}
 
 	if inst.result != ir.INVALID_VALUE {
 		rv := sel_vreg(s, inst.result)

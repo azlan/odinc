@@ -3984,27 +3984,48 @@ lower_min_max_step :: proc(l: ^Lowerer, e: ^checked.Expr, best, v: Value_ID, is_
 
 @(private)
 lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
-	if e.callee < 0 || e.callee >= len(l.program.procs) {
-		lower_fail(l, "indirect call")
-		return INVALID_VALUE
+	// A call through a procedure value has no checked callee: its signature
+	// is the procedure type of the callee expression.
+	indirect := e.callee < 0 || e.callee >= len(l.program.procs)
+	ret_types: []types.ID
+	ret_types_owned := false
+	has_context := false
+	if indirect {
+		pd := types.proc_data(l.tt, e.left.type)
+		if pd.is_variadic {
+			lower_fail(l, "indirect variadic call")
+			return INVALID_VALUE
+		}
+		has_context = !pd.is_contextless
+		ret_types = pd.returns[:]
+	} else {
+		callee := &l.program.procs[e.callee]
+		if callee.is_foreign {
+			lower_failf(l, "foreign call to '%s'", callee.name)
+			return INVALID_VALUE
+		}
+		if len(callee.name) >= 10 && callee.name[:10] == "__builtin$" {
+			// Compiler builtins are expanded inline at the call site by the direct
+			// emitter (e.g. __builtin$c_va_start); their stub bodies are zeros.
+			lower_failf(l, "call to builtin '%s'", callee.name)
+			return INVALID_VALUE
+		}
+		if len(callee.returns) > 1 {
+			lower_failf(l, "call to '%s' with multiple results", callee.name)
+			return INVALID_VALUE
+		}
+		has_context = callee.has_context
+		ret_types = make([]types.ID, len(callee.returns))
+		ret_types_owned = true
+		for r, i in callee.returns {
+			ret_types[i] = r.type
+		}
 	}
-	callee := &l.program.procs[e.callee]
-	if callee.is_foreign {
-		lower_failf(l, "foreign call to '%s'", callee.name)
-		return INVALID_VALUE
-	}
-	if len(callee.name) >= 10 && callee.name[:10] == "__builtin$" {
-		// Compiler builtins are expanded inline at the call site by the direct
-		// emitter (e.g. __builtin$c_va_start); their stub bodies are zeros.
-		lower_failf(l, "call to builtin '%s'", callee.name)
-		return INVALID_VALUE
-	}
-	if len(callee.returns) > 1 {
-		lower_failf(l, "call to '%s' with multiple results", callee.name)
-		return INVALID_VALUE
+	defer if ret_types_owned {
+		delete(ret_types)
 	}
 	n_args := len(e.args)
-	if callee.has_context {
+	if has_context {
 		n_args += 1
 	}
 	args := make([]Value_ID, n_args)
@@ -4015,33 +4036,38 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 	}
-	if callee.has_context {
+	if has_context {
 		// The context is passed as the address of the caller's context local
 		// (the callee copies it); the selector places it in the ABI register.
 		ctx := context_value(l)
 		if ctx == INVALID_VALUE {
-			lower_failf(l, "call to '%s' needs a context this procedure has none for", callee.name)
+			lower_fail(l, "call needs a context this procedure has none for")
 			return INVALID_VALUE
 		}
 		args[len(e.args)] = ctx
 	}
-	param_types := make([]types.ID, callee.param_count)
-	defer delete(param_types)
-	for i in 0 ..< callee.param_count {
-		param_types[i] = callee.locals[i].type
+	callee_v: Value_ID
+	if indirect {
+		callee_v = lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	} else {
+		callee_v = proc_addr(&l.b, types.RAWPTR, e.callee)
 	}
-	ret_types := make([]types.ID, len(callee.returns))
-	defer delete(ret_types)
-	for r, i in callee.returns {
-		ret_types[i] = r.type
-	}
-	callee_v := proc_addr(&l.b, types.RAWPTR, e.callee)
-	if len(callee.returns) == 1 && proc_type_uses_sret(l.tt, callee.returns[0].type) {
+	if len(ret_types) == 1 && proc_type_uses_sret(l.tt, ret_types[0]) {
 		// Sret call: the result arrives in a caller buffer passed as the
 		// hidden first argument; the buffer address is the result value.
-		ret_ty := callee.returns[0].type
+		ret_ty := ret_types[0]
 		size := types.size_of(l.tt, ret_ty)
 		buf := alloca_raw(&l.b, (size + 7) &~ 7, max(types.align_of(l.tt, ret_ty), 8))
+		call_multi(&l.b, callee_v, args, buf)
+		return buf
+	}
+	if indirect && len(ret_types) > 1 {
+		// Multiple results: hidden result buffer, the caller reads the slots
+		// at multi_return_slot_offset.
+		buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
 		call_multi(&l.b, callee_v, args, buf)
 		return buf
 	}

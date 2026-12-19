@@ -85,6 +85,7 @@ M_Op :: enum u8 {
 
 	// Calls and returns.
 	Call,    // imm = callee procedure index
+	Call_Indirect, // a = callee address register (moved there by a parallel group)
 	Syscall, // the args were moved into the ABI registers; the result is in rax
 	Ret,  // jump to the shared epilogue
 	Trap, // call the shared bounds-failure helper, then ud2
@@ -254,6 +255,7 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Store: return "store"
 	case .Store_Stack: return "store_stack"
 	case .Call: return "call"
+	case .Call_Indirect: return "call_indirect"
 	case .Syscall: return "syscall"
 	case .Ret: return "ret"
 	case .Trap: return "trap"

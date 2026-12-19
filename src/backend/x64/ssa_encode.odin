@@ -281,7 +281,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 	}
 	is_float := kind == .F32 || kind == .F64
 	#partial switch inst.op {
-	case .Label, .Jmp, .Jcc, .Ret, .Ud2, .Call:
+	case .Label, .Jmp, .Jcc, .Ret, .Ud2, .Call, .Call_Indirect:
 		// No scratch (call clobbers are handled as call-crossing values).
 	case .Abort:
 		// The write/exit sequence sets rax/rdi/rsi/rdx and the syscall
@@ -980,6 +980,9 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	case .Call:
 		off := call_rel32(e)
 		append(&s.m.call_fixups, Call_Fixup{disp_offset = off, callee = int(inst.imm)})
+
+	case .Call_Indirect:
+		call_r64(e, Reg(u8(inst.a.id)))
 
 	case .Syscall:
 		syscall(e)

@@ -789,6 +789,21 @@ main :: proc() -> int {
 		0,
 	},
 	{
+		"indirect_call",
+		`package main
+twice :: proc(x: int) -> int { return x * 2 }
+apply :: proc(f: proc(int) -> int, x: int) -> int { return f(x) }
+main :: proc() -> int {
+	f: proc(int) -> int = twice
+	if f(3) != 6 { return 1 }
+	if apply(twice, 4) != 8 { return 2 }
+	g := f
+	if g(5) != 10 { return 3 }
+	return 0
+}`,
+		0,
+	},
+	{
 		"cap_and_cstring",
 		`package main
 main :: proc() -> int {

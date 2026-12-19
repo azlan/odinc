@@ -590,7 +590,7 @@ vr_check_linear :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dynamic]string
 	call_positions := make([dynamic]int)
 	defer delete(call_positions)
 	for &inst, i in fn.insts {
-		if inst.op == .Call {
+		if inst.op == .Call || inst.op == .Call_Indirect {
 			append(&call_positions, i)
 		}
 	}
