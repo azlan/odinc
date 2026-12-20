@@ -9008,23 +9008,62 @@ lower_divmod_pair :: proc(l: ^Lowerer, x, y: Value_ID, want_rem, floor_mod, sign
 		br(&l.b, pos2_bb)
 		open_block(l, pos2_bb)
 	}
-	// Divisor == 0: reproduce the hardware divide error (a real `div` by
-	// zero, kept alive by a store so no pass removes it).
+	// Divisor == 0 follows -integer-division-by-zero: ud2 under the default
+	// trap, or the mode's defined quotient/remainder written to the result
+	// slots before the shared sign fixup. t1/t2 hold the magnitudes.
+	r := pair_temp(l)
+	q := pair_temp(l)
+	fix_bb := create_block(&l.b)
+	fix_after_sign := create_block(&l.b)
 	divisor := binary(&l.b, .Or, types.U64, load(&l.b, pair_word_ptr(l, t2, 0), types.U64), load(&l.b, pair_word_ptr(l, t2, 1), types.U64))
 	fault_bb := create_block(&l.b)
 	ok_bb := create_block(&l.b)
 	cond_br(&l.b, icmp(&l.b, .Eq, types.BOOL, divisor, zero), fault_bb, ok_bb)
 	open_block(l, fault_bb)
-	fault_slot := alloca(&l.b, types.U64)
-	store(&l.b, fault_slot, binary(&l.b, .UDiv, types.U64, const_int(&l.b, types.U64, 1), zero))
-	br(&l.b, ok_bb)
+	switch checked.int_div_zero_mode {
+	case .Trap:
+		unreachable(&l.b)
+		l.terminated = true
+	case .Zero, .Self, .AllBits:
+		if want_rem {
+			switch checked.int_div_zero_mode {
+			case .Self:
+				store(&l.b, pair_word_ptr(l, r, 0), zero)
+				store(&l.b, pair_word_ptr(l, r, 1), zero)
+			case .Zero, .AllBits:
+				store(&l.b, pair_word_ptr(l, r, 0), load(&l.b, pair_word_ptr(l, t1, 0), types.U64))
+				store(&l.b, pair_word_ptr(l, r, 1), load(&l.b, pair_word_ptr(l, t1, 1), types.U64))
+			case .Trap:
+				unreachable(&l.b)
+			}
+		} else {
+			switch checked.int_div_zero_mode {
+			case .Zero:
+				store(&l.b, pair_word_ptr(l, q, 0), zero)
+				store(&l.b, pair_word_ptr(l, q, 1), zero)
+			case .Self:
+				store(&l.b, pair_word_ptr(l, q, 0), load(&l.b, pair_word_ptr(l, t1, 0), types.U64))
+				store(&l.b, pair_word_ptr(l, q, 1), load(&l.b, pair_word_ptr(l, t1, 1), types.U64))
+			case .AllBits:
+				ones := const_int(&l.b, types.U64, ~u64(0))
+				store(&l.b, pair_word_ptr(l, q, 0), ones)
+				store(&l.b, pair_word_ptr(l, q, 1), ones)
+			case .Trap:
+				unreachable(&l.b)
+			}
+		}
+		// The all-bits quotient is the edge value itself: no sign fixup.
+		if checked.int_div_zero_mode == .AllBits && !want_rem {
+			br(&l.b, fix_after_sign)
+		} else {
+			br(&l.b, fix_bb)
+		}
+	}
 	open_block(l, ok_bb)
 	// Restoring division: 128 iterations of shift, compare, conditional
 	// subtract.
 	n := pair_temp(l)
 	blit(&l.b, n, t1, 16)
-	r := pair_temp(l)
-	q := pair_temp(l)
 	iter := alloca(&l.b, types.U64)
 	store(&l.b, iter, const_int(&l.b, types.U64, 128))
 	loop_bb := create_block(&l.b)
@@ -9084,6 +9123,8 @@ lower_divmod_pair :: proc(l: ^Lowerer, x, y: Value_ID, want_rem, floor_mod, sign
 		cond_br(&l.b, icmp(&l.b, .Ne, types.BOOL, left, zero), loop_bb, sub_done)
 	}
 	open_block(l, sub_done)
+	br(&l.b, fix_bb)
+	open_block(l, fix_bb)
 	if signed {
 		// The quotient is negative when exactly one operand was; the
 		// remainder takes the dividend's sign, and `%` re-adds the divisor
@@ -9129,6 +9170,8 @@ lower_divmod_pair :: proc(l: ^Lowerer, x, y: Value_ID, want_rem, floor_mod, sign
 			open_block(l, adj_done)
 		}
 	}
+	br(&l.b, fix_after_sign)
+	open_block(l, fix_after_sign)
 	slot := want_rem ? r : q
 	return make_pair(&l.b, type_id, load(&l.b, pair_word_ptr(l, slot, 0), types.U64), load(&l.b, pair_word_ptr(l, slot, 1), types.U64))
 }

@@ -2,6 +2,7 @@ package x64
 
 import ir "../../ir"
 import types "../../types"
+import checked "../../checked"
 import elf "../../object/elf"
 import "core:fmt"
 import "core:os"
@@ -1299,12 +1300,44 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			panic("ssa: divisor in rax/rdx")
 		}
 		enc_load_gp(s, inst.a, .RAX)
+		enc_load_gp(s, inst.b, .RCX)
+		// Divisor == 0: ud2 under the default trap, else the
+		// -integer-division-by-zero mode's defined result.
+		div_done := enc_new_label(s)
+		div_ok := enc_new_label(s)
+		test_r64_r64(e, .RCX, .RCX)
+		enc_jcc(s, .NE, div_ok)
+		switch checked.int_div_zero_mode {
+		case .Trap:
+			ud2(e)
+		case .Zero:
+			if inst.op == .Div { xor_r32_r32(e, .RAX, .RAX) }
+			enc_jmp(s, div_done)
+		case .Self:
+			if inst.op == .Rem { xor_r32_r32(e, .RAX, .RAX) }
+			enc_jmp(s, div_done)
+		case .AllBits:
+			if inst.op == .Div { mov_r64_imm64(e, .RAX, ~u64(0)) }
+			enc_jmp(s, div_done)
+		}
+		enc_bind(s, div_ok)
 		if inst.op2 == 1 {
+			// min(T) / -1 wraps to min(T) (Odin's arithmetic wraps); idiv
+			// would raise #DE for the one overflowing case.
+			norm_l := enc_new_label(s)
+			cmp_r64_imm32(e, .RCX, 0xFFFF_FFFF)
+			enc_jcc(s, .NE, norm_l)
+			if inst.op == .Div {
+				neg_r64(e, .RAX)
+			} else {
+				xor_r32_r32(e, .RAX, .RAX)
+			}
+			enc_jmp(s, div_done)
+			enc_bind(s, norm_l)
 			cqo(e)
 		} else {
 			xor_r32_r32(e, .RDX, .RDX)
 		}
-		enc_load_gp(s, inst.b, .RCX)
 		if inst.op2 == 1 {
 			idiv_r64(e, .RCX)
 		} else {
@@ -1313,6 +1346,7 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		if inst.op == .Rem {
 			mov_r64_r64(e, .RAX, .RDX)
 		}
+		enc_bind(s, div_done)
 		emit_normalize_rax(e, kind)
 		enc_store_gp(s, inst.dst, .RAX)
 
