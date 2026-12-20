@@ -21392,6 +21392,12 @@ ti_variant_struct :: proc(m: ^Module_Builder, tid: types.ID) -> types.ID {
 	}
 	suffix := ""
 	#partial switch types.kind_of(tt, tid) {
+	case .Invalid:
+		// Type id 0 is the invalid type. The reference's type_table[0] is a
+		// zeroed Type_Info with no variant (__type_info_of returns it for
+		// unknown ids and callers inspect its variant), so there is nothing
+		// to describe here.
+		return types.INVALID
 	case .Bool: suffix = "$Type_Info_Boolean"
 	case .F16, .F32, .F64: suffix = "$Type_Info_Float"
 	case .Complex64, .Complex128: suffix = "$Type_Info_Complex"

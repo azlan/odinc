@@ -20943,6 +20943,19 @@ main :: proc() -> int {
 	return 0
 }'
 
+# type_table[0] is the invalid type: a zeroed Type_Info with no variant, which
+# __type_info_of returns for unknown ids.
+build_and_run type_table_zero_variant_nil 0 'package main
+
+import "base:runtime"
+
+main :: proc() -> int {
+	unknown := runtime.__type_info_of(transmute(typeid)u64(0x0123_4567_89ab_cdef))
+	if unknown != runtime.type_table[0] { return 1 }
+	if unknown.variant != nil { return 2 }
+	return 0
+}'
+
 flush_e2e_jobs
 
 echo "e2e: $pass passed, $fail failed"
