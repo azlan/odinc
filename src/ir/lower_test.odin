@@ -720,6 +720,132 @@ main :: proc() -> int {
 		0,
 	},
 	{
+		// Matrix equality is element-wise (the direct emitter's deep_eq):
+		// equal contents compare equal, one changed element does not.
+		"vec_matrix_eq",
+		`package main
+main :: proc() -> int {
+	a := transmute(matrix[4, 4]f32)[16]f32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	b := transmute(matrix[4, 4]f32)[16]f32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	c := transmute(matrix[4, 4]f32)[16]f32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17}
+	if a != b { return 1 }
+	if !(a == b) { return 2 }
+	if a == c { return 3 }
+	if !(a != c) { return 4 }
+	return 0
+}`,
+		0,
+	},
+	{
+		"vec_quaternion_eq",
+		`package main
+main :: proc() -> int {
+	a := transmute(quaternion128)[4]f32{1, 2, 3, 4}
+	b := transmute(quaternion128)[4]f32{1, 2, 3, 4}
+	c := transmute(quaternion128)[4]f32{1, 2, 3, 5}
+	if a != b { return 1 }
+	if !(a == b) { return 2 }
+	if a == c { return 3 }
+	if !(a != c) { return 4 }
+	return 0
+}`,
+		0,
+	},
+	{
+		"vec_simd_f32_eq",
+		`package main
+main :: proc() -> int {
+	a := #simd[4]f32{1, 2, 3, 4}
+	b := #simd[4]f32{1, 2, 3, 4}
+	c := #simd[4]f32{1, 2, 3, 5}
+	if a != b { return 1 }
+	if !(a == b) { return 2 }
+	if a == c { return 3 }
+	if !(a != c) { return 4 }
+	return 0
+}`,
+		0,
+	},
+	{
+		"vec_simd_u32_eq",
+		`package main
+main :: proc() -> int {
+	a := #simd[4]u32{1, 2, 3, 0xffff_ffff}
+	b := #simd[4]u32{1, 2, 3, 0xffff_ffff}
+	c := #simd[4]u32{1, 2, 3, 0xffff_fffe}
+	if a != b { return 1 }
+	if !(a == b) { return 2 }
+	if a == c { return 3 }
+	if !(a != c) { return 4 }
+	return 0
+}`,
+		0,
+	},
+	{
+		// Nested in a struct: matrix, quaternion, 16-byte SIMD, a wider SIMD
+		// (a memory object) and an array of SIMD all through the aggregate
+		// recursion.
+		"vec_nested_struct_eq",
+		`package main
+S :: struct {
+	m: matrix[2, 2]f32,
+	q: quaternion128,
+	v: #simd[4]f32,
+	w: #simd[8]f32,
+	a: [2]#simd[4]i32,
+}
+mk :: #force_no_inline proc(k: f32) -> S {
+	s: S
+	s.m = transmute(matrix[2, 2]f32)[4]f32{k, 1, 2, 3}
+	s.q = transmute(quaternion128)[4]f32{k, 5, 6, 7}
+	s.v = #simd[4]f32{k, 8, 9, 10}
+	for i in 0 ..< 8 { s.w[i] = k + f32(i) }
+	s.a = [2]#simd[4]i32{#simd[4]i32{1, 2, 3, 4}, #simd[4]i32{5, 6, 7, 8}}
+	return s
+}
+main :: proc() -> int {
+	x := mk(1)
+	y := mk(1)
+	z := mk(2)
+	if x != y { return 1 }
+	if !(x == y) { return 2 }
+	if x == z { return 3 }
+	if !(x != z) { return 4 }
+	return 0
+}`,
+		0,
+	},
+	{
+		// NaN and signed zero, matching the direct emitter: NaN is never
+		// equal to anything (including another NaN), -0.0 equals 0.0.
+		"vec_nan_eq",
+		`package main
+main :: proc() -> int {
+	zero := f32(0)
+	nan := zero / zero
+	a := #simd[4]f32{1, nan, 3, 4}
+	b := #simd[4]f32{1, nan, 3, 4}
+	c := #simd[4]f32{1, 2, 3, 4}
+	if a == b { return 1 }
+	if !(a != b) { return 2 }
+	if a == c { return 3 }
+	if !(a != c) { return 4 }
+	neg := #simd[4]f32{-zero, 0, 0, 0}
+	pos := #simd[4]f32{zero, 0, 0, 0}
+	if neg != pos { return 5 }
+	m1 := transmute(matrix[2, 2]f32)[4]f32{nan, 1, 2, 3}
+	m2 := transmute(matrix[2, 2]f32)[4]f32{nan, 1, 2, 3}
+	if m1 == m2 { return 6 }
+	if !(m1 != m2) { return 7 }
+	q1 := transmute(quaternion128)[4]f32{nan, 1, 2, 3}
+	q2 := transmute(quaternion128)[4]f32{nan, 1, 2, 3}
+	if q1 == q2 { return 8 }
+	if !(q1 != q2) { return 9 }
+	return 0
+}`,
+		0,
+	},
+	{
 		"agg_params_returns",
 		`package main
 Small :: struct { x: int, y: int }
@@ -1495,6 +1621,18 @@ main :: proc() -> int {
 	return 0
 }`,
 			"unsupported",
+		},
+		{
+			// Half-precision SIMD lanes have no lowered comparison.
+			"simd_f16_eq",
+			`package main
+main :: proc() -> int {
+	a := #simd[8]f16{1, 2, 3, 4, 5, 6, 7, 8}
+	b := a
+	if a == b { return 1 }
+	return 0
+}`,
+			"f16",
 		},
 		{
 			// Half arithmetic widens to f32, but a bool conversion of a half
