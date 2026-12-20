@@ -69,3 +69,52 @@ test_builder_blocks_and_insts :: proc(t: ^testing.T) {
 	testing.expect_value(t, inst_args(&fn, &fn.insts[int(ret_idx)])[0], sum)
 	_ = zero
 }
+
+@(test)
+test_intrinsic_insts :: proc(t: ^testing.T) {
+	tt: types.Table
+	types.table_init(&tt)
+	defer types.table_destroy(&tt)
+
+	fn: Function
+	function_init(&fn, "intrinsics")
+	defer function_destroy(&fn)
+
+	b: Builder
+	builder_init(&b, &tt, &fn)
+	entry := create_block(&b)
+	switch_block(&b, entry)
+
+	buf := alloca_raw(&b, 32, 8)
+	leaf := const_int(&b, types.U32, 0)
+	subleaf := const_int(&b, types.U32, 0)
+	cpuid(&b, buf, leaf, subleaf)
+	xgetbv(&b, buf, leaf)
+
+	fp := frame_addr(&b, types.RAWPTR, .Frame_Address, 0)
+	sp := frame_addr(&b, types.RAWPTR, .Stack_Pointer, 0)
+	ra := frame_addr(&b, types.RAWPTR, .Return_Address, 1)
+	ara := frame_addr(&b, types.add_pointer(&tt, types.RAWPTR), .Address_Of_Return_Address, 0)
+	cycles := rdtsc(&b, types.I64)
+	_ = sp
+	_ = ra
+	_ = ara
+	slot := alloca(&b, types.I64)
+	store(&b, slot, cycles)
+	pslot := alloca(&b, types.RAWPTR)
+	store(&b, pslot, fp)
+	ret_void(&b)
+
+	errs := verify(&fn, &tt)
+	for e in errs {
+		testing.expectf(t, false, "verifier: %s", e)
+	}
+	destroy_errors(&errs)
+
+	text := dump_function(&fn, &tt)
+	defer delete(text)
+	testing.expect(t, index_of(text, "frame_addr") >= 0)
+	testing.expect(t, index_of(text, "rdtsc") >= 0)
+	testing.expect(t, index_of(text, "cpuid") >= 0)
+	testing.expect(t, index_of(text, "xgetbv") >= 0)
+}

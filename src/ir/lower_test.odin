@@ -6387,6 +6387,239 @@ test_over_aligned_frame_differential :: proc(t: ^testing.T) {
 	}
 }
 
+// INTRINSIC_CASES are whole programs exercising the compiler intrinsics the
+// SSA backend expands at their call sites: frame addresses, the cycle counter,
+// and cpuid/xgetbv. Each returns 42 only when its runtime property checks
+// pass: the stack pointer is inside the frame below the frame address and the
+// caller frame, the return address is what its address slot holds, the cycle
+// counter is nonzero and monotonic, and the cpuid leaf 0 vendor string is a
+// known CPU vendor (ebx, edx, ecx in that order) with xgetbv reporting the
+// x87 state.
+//
+// direct_reference marks the cases the direct emitter also handles: it walks
+// [rbp] without accounting for an over-aligned frame (rbp is rounded down and
+// the original saved in a slot), so the aligned-frame case is SSA-only.
+@(private)
+Intrinsic_Case :: struct {
+	name:             string,
+	text:             string,
+	direct_reference: bool,
+}
+
+@(private)
+INTRINSIC_CASES := []Intrinsic_Case{
+	{
+		"frame_addresses",
+		`package main
+
+import "base:intrinsics"
+
+probe :: #force_no_inline proc() -> int {
+	sp := uintptr(intrinsics.stack_pointer())
+	fp := uintptr(intrinsics.frame_address())
+	if fp == 0 || sp == 0 { return 1 }
+	if sp > fp { return 2 }
+	if fp - sp > (1 << 20) { return 3 }
+	fp1 := uintptr(intrinsics.frame_address(1))
+	if fp1 <= fp { return 4 }
+	ra := uintptr(intrinsics.return_address())
+	ara := uintptr(intrinsics.address_of_return_address())
+	if ara != fp + 8 { return 5 }
+	if ra != (cast(^uintptr)ara)^ { return 6 }
+	return 42
+}
+
+main :: proc() -> int {
+	return probe()
+}`,
+		true,
+	},
+	{
+		// An over-aligned frame rounds rbp down; frame_address must walk the
+		// saved original frame pointer, not the rounded register.
+		"frame_addresses_over_aligned",
+		`package main
+
+import "base:intrinsics"
+
+Wide :: struct #align(32) { a, b, c, d: u64 }
+
+probe :: #force_no_inline proc() -> int {
+	w: Wide = {1, 2, 3, 4}
+	fp := uintptr(intrinsics.frame_address())
+	lp := uintptr(&w)
+	if uintptr(&w) % 32 != 0 { return 1 }
+	if lp >= fp { return 2 }
+	if fp - lp > (1 << 16) { return 3 }
+	fp1 := uintptr(intrinsics.frame_address(1))
+	if fp1 <= fp { return 4 }
+	sp := uintptr(intrinsics.stack_pointer())
+	if sp > fp { return 5 }
+	if w.a + w.d != 5 { return 6 }
+	return 42
+}
+
+main :: proc() -> int {
+	return probe()
+}`,
+		false,
+	},
+	{
+		"cycle_counter",
+		`package main
+
+import "base:intrinsics"
+
+work :: #force_no_inline proc(n: int) -> u64 {
+	sum := u64(0)
+	for i in 0 ..< n { sum += u64(i) }
+	return sum
+}
+
+main :: proc() -> int {
+	t1 := intrinsics.read_cycle_counter()
+	if t1 == 0 { return 1 }
+	s := work(1000)
+	t2 := intrinsics.read_cycle_counter()
+	if t2 <= t1 { return 2 }
+	if s != 499500 { return 3 }
+	return 42
+}`,
+		true,
+	},
+	{
+		"cpu_identity",
+		`package main
+
+import "base:intrinsics"
+
+vendor_is :: proc(vendor: [12]u8, name: string) -> bool {
+	for i in 0 ..< 12 {
+		if vendor[i] != name[i] { return false }
+	}
+	return true
+}
+
+main :: proc() -> int {
+	max_leaf, ebx, ecx, edx := intrinsics.x86_cpuid(0, 0)
+	if max_leaf == 0 { return 1 }
+	// The vendor string is ebx, edx, ecx in that order.
+	vendor: [12]u8
+	v := u32(ebx)
+	for i in 0 ..< 4 { vendor[i] = u8(v >> (8 * u32(i))) }
+	v = u32(edx)
+	for i in 0 ..< 4 { vendor[4 + i] = u8(v >> (8 * u32(i))) }
+	v = u32(ecx)
+	for i in 0 ..< 4 { vendor[8 + i] = u8(v >> (8 * u32(i))) }
+	if !vendor_is(vendor, "GenuineIntel") && !vendor_is(vendor, "AuthenticAMD") && !vendor_is(vendor, "HygonGenuine") {
+		// Unknown vendor (a virtual CPU): the bytes must still be printable,
+		// which a swapped result register would break (eax is the max leaf).
+		for b in vendor {
+			if b < 0x20 || b > 0x7E { return 2 }
+		}
+	}
+	_, _, ecx1, _ := intrinsics.x86_cpuid(1, 0)
+	if (ecx1 & (1 << 27)) == 0 { return 42 } // no OSXSAVE: xgetbv would #UD
+	eax, _ := intrinsics.x86_xgetbv(0)
+	if (eax & 1) == 0 { return 3 } // x87 state is always enabled
+	return 42
+}`,
+		true,
+	},
+}
+
+// test_intrinsic_cases_differential builds every intrinsic case with both
+// backends and checks the runtime property program (exit 42): the SSA output
+// must agree with the direct emitter under both allocators, and every
+// procedure - the intrinsic stubs included - must be SSA-emitted.
+@(test)
+test_intrinsic_cases_differential :: proc(t: ^testing.T) {
+	odinc := os.get_env("ODINC_BIN", context.allocator)
+	if odinc == "" {
+		return
+	}
+	defer delete(odinc)
+	if !os.exists(odinc) {
+		return
+	}
+	base_root, tmp_err := os.temp_directory(context.allocator)
+	if tmp_err != nil {
+		testing.expect(t, false, "no temp directory")
+		return
+	}
+	// Session-unique root: concurrent test runs must not share paths.
+	tmp_root := fmt.aprintf("%s/odinc_test_%d", base_root, os.get_pid())
+	delete(base_root)
+	defer delete(tmp_root)
+
+	for c in INTRINSIC_CASES {
+		dir := fmt.aprintf("%s/odinc_intrinsic_%s", tmp_root, c.name)
+		defer delete(dir)
+		_ = os.remove_all(dir)
+		if dir_err := os.make_directory_all(dir); dir_err != nil {
+			testing.expectf(t, false, "%s: cannot create temp dir", c.name)
+			continue
+		}
+		src_path := fmt.aprintf("%s/main.odin", dir)
+		bin_path := fmt.aprintf("%s/main", dir)
+		defer delete(src_path)
+		defer delete(bin_path)
+		if write_err := os.write_entire_file(src_path, transmute([]u8)c.text); write_err != nil {
+			testing.expectf(t, false, "%s: cannot write source", c.name)
+			continue
+		}
+		if c.direct_reference {
+			direct_exit, direct_out, direct_err, direct_ok := run_command([]string{odinc, "build", src_path, "-o", bin_path})
+			if !direct_ok || direct_exit != 0 {
+				testing.expectf(t, false, "%s: odinc build failed (%d): %s", c.name, direct_exit, direct_err)
+				delete(direct_out)
+				delete(direct_err)
+				continue
+			}
+			delete(direct_out)
+			delete(direct_err)
+			run_exit, run_out, run_err, run_ok := run_command([]string{bin_path})
+			if !run_ok {
+				testing.expectf(t, false, "%s: cannot run compiled binary", c.name)
+				continue
+			}
+			delete(run_out)
+			delete(run_err)
+			testing.expectf(t, run_exit == 42, "%s: direct emitter exit %d, want 42", c.name, run_exit)
+		}
+		ras := []string{"linear", "spill"}
+		for ra in ras {
+			ssa_bin := fmt.aprintf("%s/main_ssa_%s", dir, ra)
+			defer delete(ssa_bin)
+			ra_flag := fmt.aprintf("-ssa-regalloc:%s", ra)
+			defer delete(ra_flag)
+			ssa_exit, ssa_out, ssa_err, ssa_ok := run_command([]string{odinc, "build", src_path, "-o", ssa_bin, "-backend:ssa", ra_flag, "-show-timings", "-no-cache"})
+			if !ssa_ok || ssa_exit != 0 {
+				testing.expectf(t, false, "%s (%s): odinc build -backend:ssa failed (%d): %s", c.name, ra, ssa_exit, ssa_err)
+				delete(ssa_out)
+				delete(ssa_err)
+				continue
+			}
+			delete(ssa_out)
+			ssa_stats := parse_ssa_stats(string(ssa_err))
+			delete(ssa_err)
+			testing.expectf(t, ssa_stats.emitted > 0, "%s (%s): ssa backend emitted no procedure", c.name, ra)
+			// The intrinsic and its stub must be SSA-emitted, not quietly
+			// served by the direct emitter.
+			testing.expectf(t, ssa_stats.fell_back == 0, "%s (%s): ssa backend fell back %d time(s)", c.name, ra, ssa_stats.fell_back)
+			ssa_run_exit, ssa_run_out, ssa_run_err, ssa_run_ok := run_command([]string{ssa_bin})
+			if !ssa_run_ok {
+				testing.expectf(t, false, "%s (%s): cannot run SSA-compiled binary", c.name, ra)
+				continue
+			}
+			testing.expectf(t, ssa_run_exit == 42, "%s (%s): ssa backend exit %d, want 42", c.name, ra, ssa_run_exit)
+			delete(ssa_run_out)
+			delete(ssa_run_err)
+		}
+		_ = os.remove_all(dir)
+	}
+}
+
 // index_of returns the byte offset of `needle` in `text`, or -1.
 @(private)
 index_of :: proc(text, needle: string) -> int {
