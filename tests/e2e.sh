@@ -13522,6 +13522,36 @@ main :: proc() -> int {
 	return 42
 }'
 
+# `intrinsics.type_soa_field_sizes` is cached per element type. Two local structs
+# with the same name (`V`) are different types and must not share the cached table:
+# the cache was keyed by canonical name alone, so the second `V` got the first
+# one's field sizes (and a shorter table, read past by the second).
+build_and_run soa_field_sizes_local_type_collision 42 'package main
+
+import "base:intrinsics"
+
+A :: proc() -> int {
+	V :: struct {a: u8, b: f64}
+	s: #soa[2]V
+	sz := intrinsics.type_soa_field_sizes(#soa[]V)
+	if sz[0] != 1 || sz[1] != 8 { return 1 }
+	return 0
+}
+
+B :: proc() -> int {
+	V :: struct {x: int, y: u8}
+	s: #soa[2]V
+	sz := intrinsics.type_soa_field_sizes(#soa[]V)
+	if sz[0] != 8 || sz[1] != 1 { return 2 }
+	return 0
+}
+
+main :: proc() -> int {
+	if r := A(); r != 0 { return r }
+	if r := B(); r != 0 { return r }
+	return 42
+}'
+
 # A #soa pointer is the pair (base, index): equality compares both words
 # (nil comparison is base-only, tested by soa_pointer_nil_compare).
 build_and_run soa_pointer_equality 42 'package main

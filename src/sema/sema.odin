@@ -34186,8 +34186,36 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 					// One table per element type: the reference returns the same
 					// cached table on every call, so pointer identity must hold
 					// across call sites and across the #soa wrappers of a type.
+					// The key carries the table's contents as well as the
+					// canonical name: distinct local types can share a name
+					// (`V` declared in two procedures), and the reference keys
+					// its cache by type identity, not by name.
+					sk_sf := types.kind_of(&c.program.types, sid_sf)
+					buf_sf := make([]u8, types.size_of(&c.program.types, arr_t))
+					sizes_sf := make([]int, fc_sf)
+					defer delete(sizes_sf)
+					if sk_sf == .Struct || sk_sf == .Array {
+						leaves_sf := types.soa_flatten_fields(&c.program.types, sid_sf)
+						defer delete(leaves_sf)
+						for fi_sf in 0 ..< fc_sf {
+							sizes_sf[fi_sf] = types.size_of(&c.program.types, leaves_sf[fi_sf].type)
+							write_le_int(buf_sf, fi_sf * 8, 8, u64(sizes_sf[fi_sf]))
+						}
+					} else {
+						esz_sf := types.size_of(&c.program.types, types.elem_of(&c.program.types, sid_sf))
+						for fi_sf in 0 ..< fc_sf {
+							sizes_sf[fi_sf] = esz_sf
+							write_le_int(buf_sf, fi_sf * 8, 8, u64(esz_sf))
+						}
+					}
 					tname_sf := types.canonical_type_name(&c.program.types, sid_sf)
-					gname_sf := fmt.aprintf("__soa_field_sizes__%s", tname_sf)
+					name_b := strings.builder_make()
+					strings.write_string(&name_b, "__soa_field_sizes__")
+					strings.write_string(&name_b, tname_sf)
+					for sz_sf in sizes_sf {
+						fmt.sbprintf(&name_b, "$%d", sz_sf)
+					}
+					gname_sf := strings.to_string(name_b)
 					if gi_sf, ok_sf := c.program.global_index[gname_sf]; ok_sf {
 						out_sf := new_expr(c)
 						out_sf.kind = .Address_Of
@@ -34200,22 +34228,6 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 						g_sf.type = arr_t
 						out_sf.left = g_sf
 						return out_sf
-					}
-					// Populate the actual field sizes (struct fields, or the
-					// element size repeated per lane for array elements).
-					sk_sf := types.kind_of(&c.program.types, sid_sf)
-					buf_sf := make([]u8, types.size_of(&c.program.types, arr_t))
-					if sk_sf == .Struct || sk_sf == .Array {
-						leaves_sf := types.soa_flatten_fields(&c.program.types, sid_sf)
-						defer delete(leaves_sf)
-						for fi_sf in 0 ..< fc_sf {
-							write_le_int(buf_sf, fi_sf * 8, 8, u64(types.size_of(&c.program.types, leaves_sf[fi_sf].type)))
-						}
-					} else {
-						esz_sf := types.size_of(&c.program.types, types.elem_of(&c.program.types, sid_sf))
-						for fi_sf in 0 ..< fc_sf {
-							write_le_int(buf_sf, fi_sf * 8, 8, u64(esz_sf))
-						}
 					}
 					gi_sf := len(c.program.globals)
 					append_fast(&c.program.globals, checked.Global{name = gname_sf, type = arr_t, pos = e.pos, aggregate_bytes = buf_sf})
