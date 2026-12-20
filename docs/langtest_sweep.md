@@ -1506,14 +1506,19 @@ e2e regressions: `big_integer_literal_to_f64`,
 `type_intrinsic_conversions` updated to compare `uint` with `uint`).
 
 
-### Round 53 (merged internal suite: @(align=N) on globals and static locals)
+### Round 53 (merged internal suite: @(align=N) storage, union constants)
+
+`@(align=N)` now places globals, static/thread-local locals and SSA allocas at
+their declared alignment, and the union constant cluster is fixed: the merged
+`tests/internal` program's failing groups dropped from 10 to 5 (the five
+`union_*` groups and `test_variable_align` closed; the reference fails only
+`test_type_info_subtype_records`).
 
 `test_variable_align` passes in the merged `tests/internal` program (it had 7
 failing expectations). The merged program now fails 9 test groups (was 10):
 `compare_constant_nans_f64`, `test_type_info_subtype_records` (the reference
 fails it too), `test_type_info_subtype_base_chains`, the five `union_*`
 constant tests and `test_volatile_load_in_any`.
-
 | # | repro | root cause | fix |
 | --- | --- | --- | --- |
 | 156 | `@(align=4096) g: [64]u8`, `@(align=32, thread_local) g_tls: int` | `@(align=N)` on a package-level variable was parsed and dropped: `Global_Decl` had no field for it, so neither the storage alignment nor the TLS template layout saw it | `Global_Decl.align_expr` (one lowered copy per declared name) is evaluated by the checker into `checked.Global.align`; the x64 global/TLS layout uses the raised alignment, the TLS block alignment includes it, and the value is carried by the package interface and the checked-program serialization |
@@ -1521,6 +1526,15 @@ constant tests and `test_volatile_load_in_any`.
 | 158 | `@(static, align=256) s: int`, `@(thread_local, align=128) tl: int` | a static local's storage is a synthesized backing global, created by `register_static_local` without the declaration's alignment | the backing global carries `checked.Local.align` |
 | 159 | `@(align=512) x: int` under `-backend:ssa` | the SSA backend's frame allocas were built with `align_of(type)` only; its frame allocator (slot coloring, over-aligned prologue) already reads the alloca alignment | `alloca_aligned` raises the alloca's alignment from `checked.Local.align` for both scalar and padded aggregate locals |
 | 160 | `@(align=3) x: int` | `eval_local_align` reported the diagnostic but never marked the check failed, so the diagnostic was discarded and the alignment silently ignored | mark the checker failed (`c.ok = false`) for an invalid alignment, like the reference's error |
-
 e2e regressions: `global_align_attribute`, `local_align_attribute_ssa`,
 `global_align_not_power_of_two`, `local_align_not_power_of_two`.
+
+| # | repro | root cause | fix |
+| 161 | `Av: A: Bv` with `Bv: B: Cv` (`nested_union_implicit_cast`) | `const_value_with_declared_type` relabeled a union constant of a variant type as the declared union whenever both were unions, keeping the variant's byte image: the payload tag stayed at the inner union's tag offset and the outer tag read as nil | the same-kind relabel requires equal sizes and excludes unions, so the declared aggregate is built by `const_eval_aggregate_into` (which selects the variant and writes the outer tag) |
+| 162 | `Y : [E]A : {.y = true}`, `Z : [E]A : {.y = B(C{})}`, `[dynamic; 1]Outer{0 = Inner(.a)}` (`union_const_access`, `union_named_constants`) | constant array/SIMD/struct-literal elements were written with `write_const_value_bytes`, which stores the scalar payload without building the target aggregate, so a union element never got its variant tag | `const_eval_slot_into` evaluates each element and, when it implicitly converts to an aggregate target, builds the target image with `const_eval_aggregate_into`; descriptor-bearing results are rejected so materialization re-checks the declaration |
+| 163 | `GS := U_G("hello")`, `GS2 := GS_CONST` with `GS_CONST :: U_G("hello")` (`union_constant_as_a_global_initializer`) | the byte-image shortcut in `const_eval_aggregate_into` copied a union constant's image without its runtime init descriptors (only `Ident` sources carried them); a string payload was left as a stale integer | for union targets containing pointers the aggregate path is retried first (rolled back to the byte image on failure) and the shortcut is never taken inside that retry; the Ident re-check also accepts `Call` initializers |
+| 164 | `@(static) s_str: VSS = "xy"` vs `s: VSS = "xy"` (`union_static_and_rodata`) | identical string literals were emitted as separate rodata blobs, so the static's string payload and the runtime literal had different data pointers | `rodata_string` interns NUL-terminated string blobs in rodata (two NULs emitted so UTF-16 data shares the same blob); every string emission site (literals, caller locations, global init descriptors) uses it |
+
+e2e regressions: `union_constant_declared_type`,
+`union_aggregate_constants`, `union_string_global_initializer`,
+`static_union_string_pointer`.
