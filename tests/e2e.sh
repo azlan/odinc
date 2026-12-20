@@ -11255,6 +11255,25 @@ main :: proc() -> int {
 	return 42
 }'
 
+# @(link_name=EXPR) is a constant expression, not just a literal: a named
+# constant and a concatenation both resolve to the external symbol.
+build_and_run_output link_name_const_expr 0 "3 0" 'package main
+
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+	@(link_name=NAME_LEN) my_len :: proc(s: cstring) -> int ---
+	@(link_name="str" + "cmp") my_cmp :: proc(a, b: cstring) -> int ---
+}
+
+NAME_LEN :: "strlen"
+
+main :: proc() {
+	if my_len("abc") == 3 && my_cmp("x", "x") == 0 {
+		puts("3 0")
+	}
+}'
+
 # #location of an entity (and of the call site) is usable in globals and
 # expressions, and both agree.
 build_and_run location_global_and_expr 42 'package main

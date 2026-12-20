@@ -39,6 +39,10 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		// this field against the production parser's AST.
 		decl_link_name := l.pending_link_name
 		pd.foreign_link_name = l.pending_link_name
+		if l.pending_link_name_node != nil {
+			pd.link_name_expr = lower_expr_heaproot(l, l.pending_link_name_node)
+			l.pending_link_name_node = nil
+		}
 		if pd.foreign_link_name == "" && prefix_pd != "" {
 			pd.foreign_link_name = foreign_link_name_with_prefix(l, "", prefix_pd, name)
 		}

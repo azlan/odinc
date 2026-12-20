@@ -263,6 +263,9 @@ Global_Decl :: struct {
 	// `@(export=EXPR)`: the attribute value when it is not a literal boolean.
 	// Resolved by the checker against the constant environment.
 	export_expr: ^Expr,
+	// `@(link_name=EXPR)`: the attribute value when it is not a literal
+	// string. Resolved by the checker against the constant environment.
+	link_name_expr: ^Expr,
 	name_pos: int,
 	type_expr: ^Type_Expr,
 	expr: ^Expr,
@@ -425,6 +428,9 @@ Proc :: struct {
 	// `@(export=EXPR)`: the attribute value when it is not a literal boolean.
 	// Resolved by the checker against the constant environment.
 	export_expr: ^Expr,
+	// `@(link_name=EXPR)`: the attribute value when it is not a literal
+	// string. Resolved by the checker against the constant environment.
+	link_name_expr: ^Expr,
 	// `@(disabled)`: the body is not checked or emitted (the signature is).
 	is_disabled: bool,
 	// `@(disabled = COND)`: condition evaluated by the checker.
@@ -595,6 +601,7 @@ destroy_file :: proc(f: ^File) {
 	for &gd in f.globals {
 		destroy_expr(gd.expr)
 		destroy_expr(gd.export_expr)
+		destroy_expr(gd.link_name_expr)
 	}
 	for &ed in f.enums {
 		for &ef in ed.fields {
@@ -626,6 +633,7 @@ destroy_file :: proc(f: ^File) {
 		delete(pd.body)
 		delete(pd.poly_names)
 		destroy_expr(pd.export_expr)
+		destroy_expr(pd.link_name_expr)
 	}
 	delete(f.procs)
 	delete(f.consts)

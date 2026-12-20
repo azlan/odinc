@@ -2911,6 +2911,7 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 		// package constant environment: their references need the same
 		// file-private mangling as any other file-scope expression.
 		rewrite_expr(ctx, pkg_index, pd.export_expr, loc)
+		rewrite_expr(ctx, pkg_index, pd.link_name_expr, loc)
 		rewrite_expr(ctx, pkg_index, pd.disabled_expr, loc)
 		for stmt in pd.body {
 			rewrite_stmt(ctx, pkg_index, stmt, loc)
@@ -2955,6 +2956,7 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 	for &gd in f.globals {
 		rewrite_type(ctx, pkg_index, gd.type_expr, loc)
 		rewrite_expr(ctx, pkg_index, gd.expr, loc)
+		rewrite_expr(ctx, pkg_index, gd.link_name_expr, loc)
 	}
 
 	for &sd in f.structs {
@@ -3551,6 +3553,7 @@ rewrite_incremental_file :: proc(rc: ^Rewriting_Context, f: ^ast.File, file_path
 			if ret.type_expr != nil { rewrite_type(&tmp_ctx, 0, ret.type_expr, loc) }
 		}
 		if pd.where_expr != nil { incremental_rewrite_expr(&tmp_ctx, pd.where_expr, loc) }
+		if pd.link_name_expr != nil { incremental_rewrite_expr(&tmp_ctx, pd.link_name_expr, loc) }
 		for stmt in pd.body {
 			// Reuse rewrite_stmt by temporarily routing through it; it uses ctx.packages[0]
 			// and symbol_lookup, which reads the copied main package symbols.
@@ -3578,6 +3581,7 @@ rewrite_incremental_file :: proc(rc: ^Rewriting_Context, f: ^ast.File, file_path
 	for &gd in f.globals {
 		if gd.type_expr != nil { rewrite_type(&tmp_ctx, 0, gd.type_expr, loc) }
 		if gd.expr != nil { incremental_rewrite_expr(&tmp_ctx, gd.expr, loc) }
+		if gd.link_name_expr != nil { incremental_rewrite_expr(&tmp_ctx, gd.link_name_expr, loc) }
 	}
 	for &sd in f.structs {
 		for &field in sd.fields {

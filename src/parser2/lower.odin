@@ -272,6 +272,9 @@ Lower :: struct {
 	pending_is_thread_local:   bool,
 	pending_is_builtin:        bool,
 	pending_link_name:         string,
+	// `@(link_name=EXPR)` value node when the attribute is not a literal
+	// string; resolved by the checker against the constant environment.
+	pending_link_name_node:    ^Node,
 	// `@(link_prefix="...")` on a foreign block: prepended to every foreign
 	// entity name in the block that has no explicit link_name.
 	pending_link_prefix:       string,
@@ -896,16 +899,16 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 				l.pending_privacy_explicit = true
 				l.pending_privacy = raw == "file" ? .File : .Package
 			case "link_name":
-				// The official parser takes the next token after `=`, so
-				// `link_name="x" + SUFFIX` records just "x".
+				// A literal string is the common case; anything else is a
+				// constant expression ("...": SUFFIX, LBASENAME) that the
+				// checker evaluates once the constant environment exists.
 				lit := value
-				if lit != nil && lit.kind == .Binary_Expr {
-					lit = lit.a
-				}
 				if lit != nil && lit.kind == .Basic_Lit {
 					if bytes, ok := decode_raw_string(l, lit.text); ok {
 						l.pending_link_name = string(bytes)
 					}
+				} else if lit != nil {
+					l.pending_link_name_node = lit
 				}
 			case "link_prefix":
 				lit := value
@@ -978,6 +981,7 @@ reset_pending :: proc(l: ^Lower) {
 	l.pending_is_thread_local = false
 	l.pending_is_builtin = false
 	l.pending_link_name = ""
+	l.pending_link_name_node = nil
 	l.pending_link_prefix = ""
 	l.pending_deferred_kind = .None
 	l.pending_deferred_name = ""
@@ -1291,6 +1295,7 @@ lower_global_decl :: proc(l: ^Lower, n: ^Node, emit: bool) {
 	decl_export := l.pending_is_export
 	decl_export_node := l.pending_export_node
 	decl_link_name := l.pending_link_name
+	decl_link_name_node := l.pending_link_name_node
 	for name_node, i in n.list {
 		if !emit {
 			// Bookkeeping only: constants can feed later `when` conditions.
@@ -1318,6 +1323,11 @@ lower_global_decl :: proc(l: ^Lower, n: ^Node, emit: bool) {
 		}
 		if decl_link_name != "" {
 			gd.foreign_link_name = decl_link_name
+		}
+		if decl_link_name_node != nil {
+			// Each name gets its own lowered copy (a shared node would be
+			// destroyed twice with the AST).
+			gd.link_name_expr = lower_expr_heaproot(l, decl_link_name_node)
 		}
 		if gd.is_export {
 			gd.export_name = decl_link_name if decl_link_name != "" else name_node.text

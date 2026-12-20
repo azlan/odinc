@@ -38084,17 +38084,51 @@ resolve_disabled_exprs :: proc(file: ^ast.File, env: ^Const_Env) -> bool {
 	return ok
 }
 
+// resolve_link_name_expr folds a non-literal `@(link_name=EXPR)` value against
+// the constant environment and installs it as the declaration's link name.
+// The symbol fields are the ones the literal form fills in the parser:
+// foreign_link_name for the external symbol and export_name for the linking
+// rules (uniqueness, reserved names).
+@(private)
+resolve_link_name_expr :: proc(env: ^Const_Env, expr: ^ast.Expr, link_name: ^string, export_name: ^string, is_export: bool, decl_name: string) -> bool {
+	if expr == nil {
+		return true
+	}
+	saved_diags := len(env.diags.items)
+	cv, ok := const_eval_expr(env, expr, false)
+	if !ok || (cv.type != types.STRING && cv.type != types.CSTRING) {
+		if len(env.diags.items) == saved_diags {
+			diag.add(env.diags, expr.pos, "Expected a string value for '@(link_name)'")
+		}
+		return false
+	}
+	ln := string(cv.string_bytes)
+	link_name^ = ln
+	if ln != "" {
+		export_name^ = ln
+	} else if is_export {
+		export_name^ = decl_name
+	}
+	return true
+}
+
 // resolve_export_exprs folds the non-literal `@(export=EXPR)` values of every
 // procedure and global declaration before reachability is computed.
 @(private)
 resolve_export_exprs :: proc(file: ^ast.File, env: ^Const_Env) -> bool {
 	ok := true
 	for &pd in file.procs {
+		if !resolve_link_name_expr(env, pd.link_name_expr, &pd.foreign_link_name, &pd.export_name, pd.is_export, call_base_name(pd.name)) {
+			ok = false
+		}
 		if !resolve_export_expr(env, pd.export_expr, &pd.is_export, &pd.export_name, pd.foreign_link_name != "") {
 			ok = false
 		}
 	}
 	for &gd in file.globals {
+		if !resolve_link_name_expr(env, gd.link_name_expr, &gd.foreign_link_name, &gd.export_name, gd.is_export, gd.name) {
+			ok = false
+		}
 		if !resolve_export_expr(env, gd.export_expr, &gd.is_export, &gd.export_name, gd.foreign_link_name != "") {
 			ok = false
 		}
