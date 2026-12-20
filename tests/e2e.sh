@@ -13573,6 +13573,16 @@ main :: proc() -> int {
 }'
 
 # A type switch case must name a concrete type, not a generic template.
+expect_reject duplicate_type_switch_case "Duplicate type case 'int'" 'package main
+U :: union { int, f32 }
+f :: proc(u: U) {
+	#partial switch v in u {
+	case int:
+	case int:
+	}
+}
+main :: proc() { f(1) }'
+
 expect_reject poly_type_in_type_switch "Invalid use of a polymorphic type" 'package main
 Box :: struct($T: typeid) { v: T }
 U :: union { int, f32 }

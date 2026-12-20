@@ -15237,6 +15237,54 @@ type_expr_text :: proc(te: ^ast.Type_Expr) -> string {
 	return "<type>"
 }
 
+// expr_short_text renders a case expression for a diagnostic: identifiers,
+// selectors, type literals and calls; anything else degrades to "...".
+@(private)
+expr_short_text :: proc(e: ^ast.Expr) -> string {
+	if e == nil {
+		return ""
+	}
+	#partial switch e.kind {
+	case .Ident:
+		return e.name
+	case .Field:
+		left := expr_short_text(e.left)
+		if left == "" {
+			return e.name
+		}
+		return fmt.tprintf("%s.%s", left, e.name)
+	case .Int_Literal:
+		if e.type_expr != nil {
+			return type_expr_text(e.type_expr)
+		}
+		return fmt.tprintf("%d", e.int_value)
+	case .Call:
+		b := strings.builder_make()
+		strings.write_string(&b, e.name)
+		strings.write_string(&b, "(")
+		for a, i in e.args {
+			if i > 0 {
+				strings.write_string(&b, ", ")
+			}
+			strings.write_string(&b, expr_short_text(a))
+		}
+		strings.write_string(&b, ")")
+		return strings.to_string(b)
+	}
+	return "..."
+}
+
+// case_type_display is a case type's source text with a flattened package
+// prefix (`__pkgN$Name`) reduced to the declared name.
+@(private)
+case_type_display :: proc(av: ^ast.Expr) -> string {
+	text := expr_short_text(av)
+	if idx := strings.last_index_byte(text, '$'); idx >= 0 {
+		text = text[idx + 1:]
+	}
+	return text
+}
+
 @(private)
 struct_shape_text :: proc(sd: ^ast.Struct_Decl) -> string {
 	b := strings.builder_make()
@@ -39296,6 +39344,11 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 		// for tagged and conditional switches alike).
 		seen_cases: map[string]int
 		defer delete(seen_cases)
+		// Type cases are matched against the union variant (or the typeid),
+		// so the post-shim variant is the identity to deduplicate by; the
+		// stored text disambiguates folded builtin types.
+		seen_type_cases: map[types.ID]string
+		defer delete(seen_type_cases)
 		for ac in stmt.cases {
 			cc: checked.Switch_Case
 			cc.pos = ac.pos
@@ -39361,6 +39414,22 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 									break
 								}
 							}
+						}
+						// The same matched type twice is dead: the second case
+						// can never be selected. The variant shim makes
+						// `case T:` and `case ^T:` the same match even though
+						// their text differs; without a shim, equal text is
+						// required because this type table folds some distinct
+						// builtin types together (uintptr and uint).
+						case_text := case_type_display(av)
+						if prev_text, seen := seen_type_cases[tag_tid]; seen {
+							if tag_tid != tid || prev_text == case_text {
+								diag.add(c.diags, av.pos, "Duplicate type case '%s'", case_text)
+								values_ok = false
+								break
+							}
+						} else {
+							seen_type_cases[tag_tid] = case_text
 						}
 						ce := new_expr(c)
 						ce.kind = .Int_Literal
