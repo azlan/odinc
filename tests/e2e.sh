@@ -21273,6 +21273,27 @@ main :: proc() {
 	_ = &intrinsics.volatile_load(p).a
 }'
 
+# A dynamic array has no data/len/cap fields (the reference only exposes the
+# allocator; the others are raw_data(d), len(d) and cap(d)).
+expect_reject dynamic_array_len_assign "field access requires a struct or pointer to struct, got \\[dynamic\\]int" 'package main
+main :: proc() { d: [dynamic]int; d.len = 5; _ = d }'
+
+expect_reject dynamic_array_cap_assign "field access requires a struct or pointer to struct, got \\[dynamic\\]int" 'package main
+main :: proc() { d: [dynamic]int; d.cap = 5; _ = d }'
+
+expect_reject dynamic_array_data_assign "field access requires a struct or pointer to struct, got \\[dynamic\\]int" 'package main
+main :: proc() { d: [dynamic]int; d.data = nil; _ = d }'
+
+build_and_run dynamic_array_allocator_field 0 'package main
+
+main :: proc() -> int {
+	d: [dynamic]int
+	a := d.allocator
+	d.allocator = a
+	if len(d) != 0 { return 1 }
+	return 0
+}'
+
 build_and_run rvalue_selection_legal 0 'package main
 
 S :: struct { a: int, s: [4]int, sl: []int, p: ^int }

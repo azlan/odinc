@@ -28430,24 +28430,20 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 				dyn_type_f = types.elem_of(&c.program.types, dyn_type_f)
 			}
 			if types.kind_of(&c.program.types, dyn_type_f) == .Dynamic {
-				elem_f := types.elem_of(&c.program.types, dyn_type_f)
-				if e.name == "data" || e.name == "len" || e.name == "cap" || e.name == "allocator" {
+				// The reference exposes only the allocator as a field of a
+				// dynamic array; data/len/cap have no field (use raw_data,
+				// len and cap instead).
+				if e.name == "allocator" {
 					out := new_expr(c)
 					out.kind = .Field
 					out.pos = e.pos
 					out.left = base
-					out.field_offset = 0 if e.name == "data" else (8 if e.name == "len" else (16 if e.name == "cap" else 24))
-					if e.name == "data" {
-						out.type = types.add_multi_pointer(&c.program.types, elem_f)
-					} else if e.name == "allocator" {
-						alloc_f, alloc_f_ok := context_field_type(&c.program.types, "allocator")
-						if !alloc_f_ok {
-							alloc_f = types.find_by_suffix(&c.program.types, "$Allocator")
-						}
-						out.type = alloc_f if alloc_f != types.INVALID else types.RAWPTR
-					} else {
-						out.type = types.INT
+					out.field_offset = 24
+					alloc_f, alloc_f_ok := context_field_type(&c.program.types, "allocator")
+					if !alloc_f_ok {
+						alloc_f = types.find_by_suffix(&c.program.types, "$Allocator")
 					}
+					out.type = alloc_f if alloc_f != types.INVALID else types.RAWPTR
 					return out
 				}
 			}
