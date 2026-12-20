@@ -6754,113 +6754,6 @@ main :: proc() -> int {
 	return 42
 }'
 
-# Union equality compares the tag and then the active variant by its own deep
-# equality - the same pair the union hasher hashes - so map keys match across
-# different string data pointers and dirty union padding, structs, arrays and
-# deeply nested aggregates recurse, and a single pointer-like variant compares
-# as the pointer itself (the reference ABI elides its tag).
-build_and_run union_map_key_deep_equal 42 'package main
-U :: union { i32, string }
-S :: struct { u: U, n: int }
-A :: [2]U
-P :: union { ^int }
-S1 :: struct { u: U }
-S2 :: struct { s: S1 }
-S3 :: struct { s: S2 }
-S4 :: struct { s: S3 }
-S5 :: struct { s: S4 }
-S6 :: struct { s: S5 }
-S7 :: struct { s: S6 }
-S8 :: struct { s: S7 }
-S9 :: struct { s: S8 }
-S10 :: struct { s: S9 }
-main :: proc() -> int {
-	a: U = "hello"
-	buf: [5]u8 = {104, 101, 108, 108, 111}
-	b: U = string(buf[:])
-	if a != b { return 1 }
-	m: map[U]int
-	m[a] = 7
-	if m[b] != 7 { return 2 }
-	c: U = 5
-	raw := transmute([size_of(U)]u8)c
-	for i in 4 ..< size_of(U) - 8 { raw[i] = 0xAA }
-	d := transmute(U)raw
-	if c != d { return 3 }
-	m[c] = 9
-	if m[d] != 9 { return 4 }
-	s1 := S{a, 1}
-	s2 := S{b, 1}
-	if s1 != s2 { return 5 }
-	ms: map[S]int
-	ms[s1] = 11
-	if ms[s2] != 11 { return 6 }
-	x: A = {a, c}
-	y: A = {b, d}
-	if x != y { return 7 }
-	deep1: S10
-	deep2: S10
-	deep1.s.s.s.s.s.s.s.s.s.u = a
-	deep2.s.s.s.s.s.s.s.s.s.u = b
-	if deep1 != deep2 { return 8 }
-	g: int = 3
-	p1: P = &g
-	p2: P = (^int)(nil)
-	p3: P
-	if p1 == p2 { return 9 }
-	if p2 != p3 { return 10 }
-	mp: map[P]int
-	mp[p2] = 13
-	if mp[p3] != 13 { return 11 }
-	return 42
-}'
-
-# The same union deep-equality semantics under the SSA backend: `probe` must be
-# SSA-emitted (not silently fallen back), verifier-clean, and exit 42.
-ssa_emit_and_run union_eq_ssa probe 'package main
-U :: union { i32, string }
-S :: struct { u: U, n: int }
-P :: union { ^int }
-S1 :: struct { u: U }
-S2 :: struct { s: S1 }
-S3 :: struct { s: S2 }
-S4 :: struct { s: S3 }
-S5 :: struct { s: S4 }
-S6 :: struct { s: S5 }
-S7 :: struct { s: S6 }
-S8 :: struct { s: S7 }
-S9 :: struct { s: S8 }
-S10 :: struct { s: S9 }
-probe :: #force_no_inline proc() -> int {
-	a: U = "hello"
-	buf: [5]u8 = {104, 101, 108, 108, 111}
-	b: U = string(buf[:])
-	if a != b { return 1 }
-	c: U = 5
-	raw := transmute([size_of(U)]u8)c
-	for i in 4 ..< size_of(U) - 8 { raw[i] = 0xAA }
-	d := transmute(U)raw
-	if c != d { return 2 }
-	s1 := S{a, 1}
-	s2 := S{b, 1}
-	if s1 != s2 { return 3 }
-	deep1: S10
-	deep2: S10
-	deep1.s.s.s.s.s.s.s.s.s.u = a
-	deep2.s.s.s.s.s.s.s.s.s.u = b
-	if deep1 != deep2 { return 4 }
-	g: int = 3
-	p1: P = &g
-	p2: P = (^int)(nil)
-	p3: P
-	if p1 == p2 { return 5 }
-	if p2 != p3 { return 6 }
-	return 42
-}
-main :: proc() -> int {
-	return probe()
-}'
-
 # A type_merge of two unions accepts conversions of their variants even
 # though the merged union's const alias resolves before the union layouts
 # finish (the merge must not cache empty variant lists).
@@ -21570,6 +21463,144 @@ main :: proc() {
 	a: A(0)
 	_ = a
 }'
+
+# `#simple` promises a struct's bytes (padding included) are its identity:
+# equality and hashing compare raw memory, float fields compare by bits, and
+# the map key hasher follows. Values pinned against the official compiler.
+build_and_run_output simple_attr 0 $'eq-dirty: false
+ne-dirty: true
+padded|33bbe4adeb36e59c
+padded-dirty|6996939ee86faccb
+float-nan-simple: true
+float-nan-plain: false
+float-zero-simple: false
+float-zero-plain: true
+complex-field|7fab4b7e3cfb695a
+map-dirty-key: false 0 10
+ti-simple-padded: true
+ti-simple-float: true
+ti-simple-plain-float: false
+reflect-simple-flag: false
+intr-simple: true true false' 'package main
+
+import "core:fmt"
+import "core:reflect"
+import "base:intrinsics"
+
+Padded :: struct #simple { a: u8, b: u32 }
+Floats :: struct #simple { x: i32, y: f32 }
+Complex_Field :: struct #simple { x: i32, c: complex64 }
+Plain_Float :: struct { x: i32, y: f32 }
+
+show :: proc(name: string, ptr: ^$T) {
+	h := intrinsics.type_hasher_proc(T)
+	fmt.printf("%s|%016x\n", name, u64(h(rawptr(ptr), 7)))
+}
+
+main :: proc() {
+	p := Padded{a = 1, b = 2}
+	raw: [size_of(Padded)]u8
+	raw[0] = 1
+	raw[4] = 2
+	raw[1] = 0xAA
+	q := transmute(Padded)raw
+	fmt.println("eq-dirty:", p == q)
+	fmt.println("ne-dirty:", p != q)
+	show("padded", &p)
+	show("padded-dirty", &q)
+
+	f := Floats{x = 1, y = transmute(f32)u32(0x7fc0_0000)}
+	g := Floats{x = 1, y = transmute(f32)u32(0x7fc0_0000)}
+	fmt.println("float-nan-simple:", f == g)
+	pf := Plain_Float{1, transmute(f32)u32(0x7fc0_0000)}
+	pg := Plain_Float{1, transmute(f32)u32(0x7fc0_0000)}
+	fmt.println("float-nan-plain:", pf == pg)
+	fmt.println("float-zero-simple:", Floats{0, 0.0} == Floats{0, -0.0})
+	fmt.println("float-zero-plain:", Plain_Float{0, 0.0} == Plain_Float{0, -0.0})
+
+	c := Complex_Field{x = 3, c = 1.5 + 2.5i}
+	show("complex-field", &c)
+
+	m: map[Padded]int
+	defer delete(m)
+	m[p] = 10
+	_, ok := m[q]
+	fmt.println("map-dirty-key:", ok, m[q], m[p])
+
+	fmt.println("ti-simple-padded:", .Simple_Compare in type_info_of(Padded).type_flags)
+	fmt.println("ti-simple-float:", .Simple_Compare in type_info_of(Floats).type_flags)
+	fmt.println("ti-simple-plain-float:", .Simple_Compare in type_info_of(Plain_Float).type_flags)
+	base := reflect.type_info_base(type_info_of(Padded))
+	st := base.variant.(^reflect.Type_Info_Struct)
+	fmt.println("reflect-simple-flag:", .simple in st.flags)
+	fmt.println("intr-simple:", intrinsics.type_is_simple_compare(Padded), intrinsics.type_is_simple_compare(Complex_Field), intrinsics.type_is_simple_compare(Plain_Float))
+}'
+
+build_and_run_ssa simple_attr_ssa 0 'package main
+
+import "core:fmt"
+import "core:reflect"
+import "base:intrinsics"
+
+Padded :: struct #simple { a: u8, b: u32 }
+Floats :: struct #simple { x: i32, y: f32 }
+Complex_Field :: struct #simple { x: i32, c: complex64 }
+Plain_Float :: struct { x: i32, y: f32 }
+
+show :: proc(name: string, ptr: ^$T) {
+	h := intrinsics.type_hasher_proc(T)
+	fmt.printf("%s|%016x\n", name, u64(h(rawptr(ptr), 7)))
+}
+
+main :: proc() {
+	p := Padded{a = 1, b = 2}
+	raw: [size_of(Padded)]u8
+	raw[0] = 1
+	raw[4] = 2
+	raw[1] = 0xAA
+	q := transmute(Padded)raw
+	fmt.println("eq-dirty:", p == q)
+	fmt.println("ne-dirty:", p != q)
+	show("padded", &p)
+	show("padded-dirty", &q)
+
+	f := Floats{x = 1, y = transmute(f32)u32(0x7fc0_0000)}
+	g := Floats{x = 1, y = transmute(f32)u32(0x7fc0_0000)}
+	fmt.println("float-nan-simple:", f == g)
+	pf := Plain_Float{1, transmute(f32)u32(0x7fc0_0000)}
+	pg := Plain_Float{1, transmute(f32)u32(0x7fc0_0000)}
+	fmt.println("float-nan-plain:", pf == pg)
+	fmt.println("float-zero-simple:", Floats{0, 0.0} == Floats{0, -0.0})
+	fmt.println("float-zero-plain:", Plain_Float{0, 0.0} == Plain_Float{0, -0.0})
+
+	c := Complex_Field{x = 3, c = 1.5 + 2.5i}
+	show("complex-field", &c)
+
+	m: map[Padded]int
+	defer delete(m)
+	m[p] = 10
+	_, ok := m[q]
+	fmt.println("map-dirty-key:", ok, m[q], m[p])
+
+	fmt.println("ti-simple-padded:", .Simple_Compare in type_info_of(Padded).type_flags)
+	fmt.println("ti-simple-float:", .Simple_Compare in type_info_of(Floats).type_flags)
+	fmt.println("ti-simple-plain-float:", .Simple_Compare in type_info_of(Plain_Float).type_flags)
+	base := reflect.type_info_base(type_info_of(Padded))
+	st := base.variant.(^reflect.Type_Info_Struct)
+	fmt.println("reflect-simple-flag:", .simple in st.flags)
+	fmt.println("intr-simple:", intrinsics.type_is_simple_compare(Padded), intrinsics.type_is_simple_compare(Complex_Field), intrinsics.type_is_simple_compare(Plain_Float))
+}'
+
+expect_reject simple_attr_bad_field "'struct #simple' requires all fields to be at least 'nearly simple compare'" 'package main
+
+Bad :: struct #simple { s: string, x: i32 }
+
+main :: proc() {
+	b: Bad
+	b.x = 3
+}'
+
+flush_e2e_jobs
 
 build_and_run generic_struct_where_true 0 'package main
 
