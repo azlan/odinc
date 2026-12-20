@@ -15121,6 +15121,208 @@ main :: proc() -> int {
 	return 0
 }'
 
+# min/max/clamp take a selector argument's enum type from a sibling argument.
+build_and_run min_max_clamp_selector_hint 0 'package main
+E :: enum {A, B, C}
+E2 :: enum {A, B, C}
+main :: proc() -> int {
+	e := E.B
+	if min(e, .A) != E.A { return 1 }
+	if min(.C, e) != E.B { return 2 }
+	if max(.A, e, .C) != E.C { return 3 }
+	if clamp(.C, .A, e) != E.B { return 4 }
+	x: E = min(.B, .C)
+	if x != E.B { return 5 }
+	return 0
+}'
+
+# A nested proc group declared before its members still resolves them.
+build_and_run nested_proc_group_forward_members 0 'package main
+main :: proc() -> int {
+	Bit_Set :: bit_set[enum{A, B, C}]
+	group :: proc{proc_0, proc_1, proc_2}
+	proc_0 :: proc() -> int { return 0 }
+	proc_1 :: proc(Bit_Set) -> int { return 1 }
+	proc_2 :: proc(int, Bit_Set) -> int { return 2 }
+	if group({.A}) != 1 { return 1 }
+	if group(9, {.A}) != 2 { return 2 }
+	return 0
+}'
+
+# Overload scoring: exact arity beats an empty variadic tail and synthesized
+# defaults do not win ties.
+build_and_run proc_group_scoring_tiebreaks 0 'package main
+main :: proc() -> int {
+	{
+		proc_exact :: proc(x: int) -> int { return 1 }
+		proc_variadic :: proc(x: int, r: ..int) -> int { return 2 }
+		group :: proc{proc_exact, proc_variadic}
+		if group(1) != 1 { return 1 }
+		if group(1, 2, 3) != 2 { return 2 }
+	}
+	{
+		Bit_Set :: bit_set[enum{A, B, C}]
+		proc_1 :: proc(a: Bit_Set={.A}) -> int { return 1 }
+		proc_2 :: proc(a: Bit_Set={.B}, b: Bit_Set={.C}) -> int { return 2 }
+		group :: proc{proc_1, proc_2}
+		if group() != 1 { return 3 }
+		if group({.A}) != 1 { return 4 }
+	}
+	{
+		proc_f32 :: proc(x: f32) -> int { return 3 }
+		proc_f32_d :: proc(x: f32, y: int=0) -> int { return 4 }
+		group :: proc{proc_f32, proc_f32_d}
+		v: f32
+		if group(v) != 3 { return 5 }
+	}
+	return 0
+}'
+
+# An untyped integer constant prefers an integer overload over a float one.
+build_and_run proc_group_untyped_int_family 0 'package main
+main :: proc() -> int {
+	proc_i64 :: proc(i64) -> int { return 1 }
+	proc_f64 :: proc(f64) -> int { return 2 }
+	group :: proc{proc_i64, proc_f64}
+	if group(1) != 1 { return 1 }
+	if group(-1) != 1 { return 2 }
+	return 0
+}'
+
+# Keyed brace literals expected as a slice or dynamic array.
+build_and_run keyed_slice_dynamic_literals 0 'package main
+main :: proc() -> int {
+	x: []u8 = {0=1, 1=2, 2=3}
+	if len(x) != 3 || x[1] != 2 { return 1 }
+	y: [dynamic]u8 = {2=9}
+	if len(y) != 3 || y[0] != 0 || y[2] != 9 { return 2 }
+	z := [dynamic]u8{1=5, 0=4}
+	if len(z) != 2 || z[0] != 4 || z[1] != 5 { return 3 }
+	return 0
+}'
+
+# A polymorphic variadic element type is decided by the first typed argument.
+build_and_run poly_variadic_first_typed 0 'package main
+first :: proc(args: ..$E) -> E { r: E; if len(args) > 0 { r = args[0] }; return r }
+main :: proc() -> int {
+	y: f32 = 2.5
+	#assert(type_of(first(1, y)) == f32)
+	if first(1, y) != 1 { return 1 }
+	if first(7, 8) != 7 { return 2 }
+	#assert(type_of(first(0.5, 2)) == f64)
+	return 0
+}'
+
+# A nested generic procedure adapts to a concrete procedure parameter,
+# directly and through proc-group scoring.
+build_and_run nested_generic_proc_value 0 'package main
+main :: proc() -> int {
+	f_poly :: proc(x: $T) -> T { return x }
+	foo_concrete :: proc(x: int, g: proc(int) -> int) -> int { return g(x) }
+	foo_impossible :: proc(x: int, g: proc(int, int) -> string) -> int { return 2 }
+	group :: proc{foo_concrete, foo_impossible}
+	if foo_concrete(41, f_poly) != 41 { return 1 }
+	if group(1, f_poly) != 1 { return 2 }
+	g: proc(int) -> int = f_poly
+	if g(3) != 3 { return 3 }
+	return 0
+}'
+
+# An imported integer constant binds a `$` integer parameter.
+build_and_run imported_const_int_poly_param 0 'package main
+import x86 "core:simd/x86"
+prefetch :: proc(p: rawptr, $HINT: i32) where 0 <= HINT, HINT < 8 { }
+@(enable_target_feature = "sse")
+call_it :: proc() {
+	data: [64]u8
+	prefetch(&data, x86._MM_HINT_T0)
+	x86._mm_prefetch(&data, x86._MM_HINT_ET0)
+}
+main :: proc() -> int {
+	call_it()
+	return 0
+}'
+
+# An untyped complex literal promotes to a quaternion operand; complex and
+# quaternion arithmetic share that promotion.
+build_and_run quaternion_complex_literal_promotion 0 'package main
+main :: proc() -> int {
+	if !(quaternion256(2+3i+0j+0k) == 2+3i) { return 1 }
+	if quaternion256(2+3i+0j+0k) == 2+4i { return 2 }
+	if !((2+3i) == quaternion256(2+3i+0j+0k)) { return 3 }
+	if quaternion256(2+3i+0j+0k) + (2+3i) != quaternion256(4+6i+0j+0k) { return 4 }
+	if complex64(1+2i) != 1+2i { return 5 }
+	return 0
+}'
+
+# Union constants built from string payloads and chained through other
+# union constants.
+build_and_run union_string_and_chained_constants 0 'package main
+U :: union { string, int, f32 }
+CS :: U("s")
+CI :: U(int(3))
+A :: union {B, bool}
+B :: union {C, int}
+C :: struct{}
+Av: A: Bv
+Bv: B: Cv
+Cv: C: {}
+main :: proc() -> int {
+	cs := CS
+	v, ok := cs.(string)
+	if !ok || v != "s" { return 1 }
+	ci := CI
+	iv, iok := ci.(int)
+	if !iok || iv != 3 { return 2 }
+	if Av != A(B(C{})) { return 3 }
+	return 0
+}'
+
+# An address-of brace literal defers through poly inference and group scoring.
+build_and_run addr_brace_literal_inference 0 'package main
+main :: proc() -> int {
+	S :: struct {x, y: int}
+	T :: struct {a: f32}
+	proc_s :: proc(p: ^S) -> int { return p.y }
+	proc_t :: proc(p: ^T) -> int { return int(p.a) }
+	group :: proc{proc_s, proc_t}
+	if group(&{a = 4}) != 4 { return 1 }
+	poly :: proc(a: $E, p: ^E) -> E { return p^ }
+	if poly(S{}, &{5, 6}) != S{5, 6} { return 2 }
+	return 0
+}'
+
+# #soa columns promoted through `using` fields and parameters, #soa_split
+# field sizes, and columns passed as slices.
+build_and_run soa_using_columns_and_split_sizes 0 'package main
+import "base:intrinsics"
+P :: struct { x, y: f32 }
+Holder :: struct { n: int, using ps: #soa[]P }
+scale :: proc(using s: #soa[]P, k: f32) -> int {
+	for &v in x { v *= k }
+	return len(y)
+}
+sum :: proc(xs: []f32) -> f32 { t: f32; for x in xs { t += x }; return t }
+Split_Vec :: struct { x, y, z: f32 }
+Split_Particle :: struct {
+	#soa_split pos: Split_Vec,
+	vel: Split_Vec,
+	#soa_split col: [4]u8,
+	id: i64,
+}
+main :: proc() -> int {
+	#assert(intrinsics.type_soa_field_sizes(#soa[]Split_Particle)^ == [9]int{4, 4, 4, 12, 1, 1, 1, 1, 8})
+	d: #soa[dynamic]P
+	defer delete(d)
+	append(&d, P{1, 2}, P{3, 4})
+	h := Holder{n = 1, ps = d[:]}
+	if len(h.x) != 2 || h.y[1] != 4 { return 1 }
+	if scale(d[:], 2) != 2 { return 2 }
+	if d.x[1] != 6 { return 3 }
+	if sum(d.y) != 6 { return 4 }
+	return 0
+}'
+
 expect_reject when_false_branch_const "undeclared identifier" 'package main
 C :: 1
 when C == 0 {
