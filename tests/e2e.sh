@@ -21792,4 +21792,75 @@ else
 	fail=$((fail + 1))
 fi
 
+# -build-mode:dll: a shared library exports its @(export) procedures and runs
+# its initializer (@(init) and global initialization) when the loader maps it;
+# the application links against it and finds it through the default $ORIGIN
+# RUNPATH without LD_LIBRARY_PATH.
+mkdir -p "$TMP/shlib"
+cat > "$TMP/shlib/mylib.odin" <<'EOF'
+package mylib
+
+counter: int
+
+@(init)
+bump :: proc() {
+	counter = 41
+}
+
+@(export)
+lib_value :: proc "c" () -> i32 {
+	return i32(counter) + 1
+}
+
+// ODIN_BUILD_MODE is .Dynamic for -build-mode:dll.
+@(export)
+lib_mode :: proc "c" () -> i32 {
+	when ODIN_BUILD_MODE == .Dynamic {
+		return 1
+	} else {
+		return 0
+	}
+}
+EOF
+cat > "$TMP/shlib/app.odin" <<'EOF'
+package app
+
+foreign import mylib "libmylib.so"
+
+foreign mylib {
+	lib_value :: proc "c" () -> i32 ---
+	lib_mode  :: proc "c" () -> i32 ---
+}
+
+main :: proc() {
+	assert(lib_value() == 42)
+	assert(lib_mode() == 1)
+}
+EOF
+if odinc_bin build "$TMP/shlib/mylib.odin" -build-mode:dll -out:"$TMP/shlib/libmylib.so" 2>"$TMP/shlib/lib.err" &&
+   odinc_bin build "$TMP/shlib/app.odin" -out:"$TMP/shlib/app" 2>"$TMP/shlib/app.err" &&
+   run_bin "$TMP/shlib/app"; then
+	echo "ok   shared_library_export_init"
+	pass=$((pass + 1))
+else
+	echo "FAIL shared_library_export_init" >&2
+	cat "$TMP/shlib/lib.err" "$TMP/shlib/app.err" 2>/dev/null >&2 || true
+	fail=$((fail + 1))
+fi
+
+# -no-rpath: the default $ORIGIN RUNPATH is not written.
+if odinc_bin build "$TMP/shlib/app.odin" -no-rpath -out:"$TMP/shlib/app_norpath" 2>"$TMP/shlib/app_norpath.err"; then
+	if ! command -v readelf > /dev/null || ! readelf -d "$TMP/shlib/app_norpath" 2>/dev/null | grep -q RUNPATH; then
+		echo "ok   shared_library_no_rpath"
+		pass=$((pass + 1))
+	else
+		echo "FAIL shared_library_no_rpath: RUNPATH present" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL shared_library_no_rpath: compile failed" >&2
+	cat "$TMP/shlib/app_norpath.err" >&2 || true
+	fail=$((fail + 1))
+fi
+
 flush_e2e_jobs

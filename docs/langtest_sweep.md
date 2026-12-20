@@ -1698,3 +1698,25 @@ e2e regressions: `package_identity_symlink_import`,
 `package_reached_through_symlink`, `entry_package_name`,
 `empty_package_no_entry_point`, `exists_and_collection`,
 `sandbox_root_inside`, `sandbox_root_outside`.
+
+### Round 56 (shared-library output: the last two blocked recipes)
+
+`-build-mode:dll` now produces a working ET_DYN shared object (see
+`docs/shared_library_output.md`), dynamic executables get the reference's
+default `$ORIGIN` `DT_RUNPATH`, and `-use-separate-modules` is accepted
+(odinc's whole-program model already keeps each module's non-exported symbols
+private). Both recipe directories that round 55 left BLOCKED now PASS under
+`tools/sweep_issues.py`:
+
+| directory | round 55 | round 56 |
+| --- | --- | --- |
+| `test_paths_needed` | BLOCKED (no shared-library output) | **PASS**: `DT_NEEDED names libtpneeded.so once` |
+| `test_issue_4273` | BLOCKED (no shared-library output, no `-use-separate-modules`) | **PASS**: `no Odin :: symbols in the shared library or the executable` |
+
+The `tests/issues` classification is therefore **166 PASS, 104 PASS (both
+reject), 9 ORACLE_FAIL, 4 SKIP, 0 BLOCKED** (the four SKIPs are the
+Windows-only directories).
+
+e2e regressions: `shared_library_export_init` (an exported library procedure
+sees `@(init)`-initialized state, and the app finds the library through
+`$ORIGIN`), `shared_library_no_rpath`.
