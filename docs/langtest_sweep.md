@@ -1330,3 +1330,22 @@ Official #soa internal suites after this round: `test_soa_split`,
 returns one cached table per type for `intrinsics.type_soa_field_sizes`, while
 odinc materializes a fresh literal per call (`&[1, 8, 6, 8] == &[1, 8, 6, 8]`
 is false); the contents match.
+
+### Round 50 (#soa escape and address diagnostics)
+
+The three #soa directories the round-49 sweep still had as ORACLE_FAIL
+(odinc accepted, the reference rejects):
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 1 | `return c.x` for a local `#soa[dynamic; 4]P` (`test_issue_soa_column_escape`) | no check that a returned value borrows a local's stack storage | reject returning a column or slice of a local #soa with inline columns (fixed array, fixed-capacity dynamic); heap-backed columns, dynamic slices and pointer-based views stay accepted |
+| 2 | `return a[:]`, `return #soa[]P{...}`, `return &d[0]`, `return &d[1]` (parameter) (`test_issue_soa_slice_escape`) | same | reject slices of inline local #soa values, #soa compound literals, and `#soa^` pointers made from a local/parameter #soa header (the pointer keeps the header address, not just the column data) |
+| 3 | `_ = &s[0].v` (`test_issue_soa_split_address`) | `&` of a `#soa_split` field was accepted | reject it: a split field spans several columns and has no address; the same for the `#soa` view of one, and for a split view whose base is not addressable |
+
+The three directories now reject like the oracle. e2e: `soa_column_escape`,
+`soa_slice_escape`, `soa_split_address`.
+
+Remaining: the escape check covers the #soa shapes above; plain
+pointer/slice returns are still not diagnosed. As before, a block stops at
+its first error, so odinc reports fewer errors than the oracle for the same
+file (the same statements are rejected).
