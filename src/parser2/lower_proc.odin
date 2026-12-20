@@ -733,6 +733,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			is_builtin_wrapper = l.pending_is_builtin,
 		}
 		members := make([dynamic]string, 0, len(v.list))
+		member_wheres := make([dynamic]^ast.Expr, 0, len(v.list))
 		for m in v.list {
 			if m == nil {
 				continue
@@ -745,9 +746,15 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 					mn = hoisted
 				}
 				append(&members, mn)
+				mw: ^ast.Expr = nil
+				if m.kind == .Binary_Expr && m.op == .Token_where && m.b != nil {
+					mw = lower_expr(l, m.b)
+				}
+				append(&member_wheres, mw)
 			}
 		}
 		gd.members = members[:]
+		gd.member_wheres = member_wheres[:]
 		idx := len(l.helper.nested_groups)
 		append(&l.helper.nested_groups, gd)
 		return marker(l, int(name_node.begin), 8, idx, 1)

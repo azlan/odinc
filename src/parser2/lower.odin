@@ -1648,6 +1648,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			is_builtin_wrapper = l.pending_is_builtin,
 		}
 		members := make([dynamic]string, 0, len(v.list))
+		member_wheres := make([dynamic]^ast.Expr, 0, len(v.list))
 		for m in v.list {
 			if m == nil {
 				continue
@@ -1655,9 +1656,15 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			mn := dotted_name(l, m)
 			if mn != "" {
 				append(&members, mn)
+				mw: ^ast.Expr = nil
+				if m.kind == .Binary_Expr && m.op == .Token_where && m.b != nil {
+					mw = lower_expr(l, m.b)
+				}
+				append(&member_wheres, mw)
 			}
 		}
 		gd.members = members[:]
+		gd.member_wheres = member_wheres[:]
 		if emit {
 			append(&l.proc_groups, gd)
 		}

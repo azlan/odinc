@@ -387,6 +387,10 @@ hash_file_skeleton_impl :: proc(f: ^ast.File, counts: Main_Counts, include_const
 		for m in g.members {
 			hash_str(&fp, m)
 		}
+		hash_int(&fp, len(g.member_wheres))
+		for mw in g.member_wheres {
+			hash_expr_opt(&fp, mw)
+		}
 	}
 	hash_int(&fp, counts.consts)
 	for i in 0 ..< counts.consts {

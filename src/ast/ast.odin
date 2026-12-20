@@ -348,6 +348,9 @@ Proc_Group_Decl :: struct {
 	name_pos: int,
 	pos: int,
 	members: []string,
+	// `where` condition of each member (parallel to members; nil = none).
+	// A member whose condition is a constant false is not part of the group.
+	member_wheres: []^Expr,
 	when_tag: When_Tag,
 }
 
@@ -718,6 +721,7 @@ destroy_file :: proc(f: ^File) {
 	delete(f.proc_types)
 	for &pg in f.proc_groups {
 		delete(pg.members)
+		delete(pg.member_wheres)
 	}
 	delete(f.proc_groups)
 	delete(f.foreign_libs)

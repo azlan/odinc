@@ -12030,7 +12030,7 @@ where_expr_trusted :: proc(e: ^ast.Expr, env: ^Const_Env) -> bool {
 		return false
 	}
 	#partial switch e.kind {
-	case .Bool_Literal, .Ident, .Int_Literal:
+	case .Bool_Literal, .Ident, .Int_Literal, .Implicit_Selector:
 		return true
 	case .Unary:
 		return where_expr_trusted(e.left, env)
@@ -21303,6 +21303,31 @@ proc_assignable :: proc(tt: ^types.Table, src, dst: types.ID) -> bool {
 	return true
 }
 
+// checked_expr_is_constant reports whether a checked argument denotes a
+// compile-time constant (the reference's Addressing_Constant operand): a
+// literal, a constant procedure value, a type, a constant global, or an
+// operation over constants. A `$` parameter only accepts such an argument.
+@(private)
+checked_expr_is_constant :: proc(c: ^Checker, expr: ^checked.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	#partial switch expr.kind {
+	case .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal,
+	     .Imaginary_Literal, .Proc_Value, .Type_Of, .Caller_Location:
+		return true
+	case .Global:
+		return expr.global >= 0 && expr.global < len(c.program.globals) && c.program.globals[expr.global].is_const
+	case .Unary, .Conversion:
+		return checked_expr_is_constant(c, expr.left)
+	case .Binary:
+		return checked_expr_is_constant(c, expr.left) && checked_expr_is_constant(c, expr.right)
+	case .Ternary:
+		return checked_expr_is_constant(c, expr.left) && checked_expr_is_constant(c, expr.right) && checked_expr_is_constant(c, expr.low)
+	}
+	return false
+}
+
 @(private)
 checked_const_int_value :: proc(expr: ^checked.Expr) -> (u64, bool) {
 	if expr == nil {
@@ -24422,6 +24447,74 @@ poly_param_is_proc_type :: proc(tt: ^types.Table, te: ^ast.Type_Expr) -> bool {
 		if tid, ok := type_id_from_name(tt, te.name); ok && types.kind_of(tt, strip_distinct_id(tt, tid)) == .Procedure {
 			return true
 		}
+	}
+	return false
+}
+
+// A `$` parameter that takes a compile-time *value* (a constant): `$x: int`,
+// `$S: string`, `$f: proc(...)`, `$f: $F`, `$n: SomeEnum`. A `$T: typeid`
+// (or a constrained type like `$T/[]$E`) is a type parameter instead.
+@(private)
+poly_param_is_value :: proc(tt: ^types.Table, param: ast.Param) -> bool {
+	if param.type_expr == nil {
+		return true
+	}
+	#partial switch param.type_expr.kind {
+	case .Procedure:
+		return true
+	case .Polymorphic:
+		// `$T/[]$E` constrains a type; `$f: $F` is a value of an inferred type.
+		return param.type_expr.elem == nil
+	case .Named:
+		if tid, ok := type_id_from_name(tt, param.type_expr.name); ok {
+			return tid != types.TYPEID
+		}
+		// An unregistered name is another poly parameter (`$b: T`): a value.
+		return true
+	}
+	return true
+}
+
+// template_poly_rank orders viable proc-group candidates the way the reference
+// does: a value-polymorphic parameter (`proc($x: int)`) specializes on a
+// compile-time value and is the most specific; a constrained generic
+// (`proc(x: $T/[]$E)`) is closer than an unconstrained one (`proc(x: $T)`).
+// A concrete procedure sits between the first and the last two.
+@(private)
+template_poly_rank :: proc(tt: ^types.Table, tmpl: ^Generic_Template) -> int {
+	has_value := false
+	has_specialized := false
+	for param in tmpl.decl.params {
+		if len(param.name) == 0 || param.name[0] != '$' {
+			continue
+		}
+		if poly_param_is_value(tt, param) {
+			has_value = true
+		}
+		if param.type_expr != nil && param.type_expr.kind == .Polymorphic && param.type_expr.elem != nil {
+			has_specialized = true
+		}
+	}
+	if has_value {
+		return 2
+	}
+	return has_specialized ? -1 : -2
+}
+
+// ast_is_type_operand reports whether e can denote a type: composite
+// literals, casts and other value expressions that happen to carry a type
+// expression are values, not type arguments.
+@(private)
+ast_is_type_operand :: proc(e: ^ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.type_expr == nil {
+		return true
+	}
+	#partial switch e.kind {
+	case .Int_Literal, .Ident:
+		return true
 	}
 	return false
 }
@@ -30192,6 +30285,17 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 		if e.left == nil && callee_index < 0 && !call_is_builtin && !handled_intrinsic && (find_generic_template(c, e.name) >= 0 || has_group_templates || (find_proc(c.program, e.name) < 0 && has_runtime_template_base(c, e.name))) {
 			// Try each same-name template (or proc-group template member); first successful inference wins.
 			best_tidx := -1
+			// Rank of the best candidate (see template_poly_rank) and whether
+			// it matched every argument exactly.
+			best_rank := -100
+			best_exact := false
+			// A plain group member matched every argument exactly: a
+			// template only wins over it when it is value-polymorphic.
+			plain_exact := false
+			// Best total argument score of a plain member that can take the
+			// arguments (1 << 30 when none can), used to rank a successfully
+			// instantiated template against the plain members.
+			plain_best_score := 1 << 30
 			best_bounds: []types.ID = nil
 			best_int_bounds: []Int_Bound = nil
 			best_string_bounds: []String_Bound = nil
@@ -30317,10 +30421,11 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 									}
 								}
 								exact_ex := map_ok_ex
+								sum_ex := 0
 								if exact_ex {
 									for ai_ex in 0 ..< len(e.args) {
 										pi_ex := arg_pidx_ex[ai_ex]
-										if pi_ex < 0 { exact_ex = false; break }
+										if pi_ex < 0 { exact_ex = false; sum_ex = 1 << 30; break }
 										want_ex := cand_ex.locals[pi_ex].type
 										sc_ex := arg_compat_score(c, probe_args_ex[ai_ex], want_ex)
 										if sc_ex != 0 {
@@ -30337,13 +30442,36 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 												cand_ex = &c.program.procs[gm_ex]
 											}
 										}
-										if sc_ex != 0 { exact_ex = false; break }
+										if sc_ex < 0 {
+											// This member cannot take the arguments.
+											exact_ex = false
+											sum_ex = 1 << 30
+											break
+										}
+										sum_ex += sc_ex
+										if sc_ex != 0 { exact_ex = false }
 									}
+								}
+								if map_ok_ex && sum_ex < plain_best_score {
+									plain_best_score = sum_ex
 								}
 								delete(arg_pidx_ex)
 								delete(used_ex)
 								if exact_ex {
-									resize(&cand_tidxs, 0)
+									plain_exact = true
+									// A value-polymorphic template is more
+									// specific than the concrete member (the
+									// reference ranks it above), so only a
+									// plain member wins when no such template
+									// is in the group.
+									max_rank_ex := -100
+									for tidx_ex2 in cand_tidxs {
+										r_ex2 := template_poly_rank(&c.program.types, &c.templates^[tidx_ex2])
+										if r_ex2 > max_rank_ex { max_rank_ex = r_ex2 }
+									}
+									if max_rank_ex <= 0 {
+										resize(&cand_tidxs, 0)
+									}
 									break
 								}
 							}
@@ -30366,6 +30494,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			for tidx in cand_tidxs {
 				saved_nd_tidx := len(c.diags.items)
 				tmpl := &c.templates^[tidx]
+				cand_rank := template_poly_rank(&c.program.types, tmpl)
 				decl_value_params := 0
 				required_params := 0
 				for dp in tmpl.decl.params {
@@ -30902,7 +31031,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							arg_cursor += 1
 							continue
 						}
-						if explicit_typeid && arg_cursor < len(e.args) && !(param.type_expr != nil && (param.type_expr.kind == .Procedure || param.type_expr.kind == .Polymorphic)) {
+						if explicit_typeid && arg_cursor < len(e.args) && ast_is_type_operand(sorted_raw_args[arg_cursor]) && !(param.type_expr != nil && (param.type_expr.kind == .Procedure || param.type_expr.kind == .Polymorphic)) {
 							scratch_t2: diag.List
 							bound_tid2, bound_ok2 := resolve_type_arg(&c.program.types, sorted_raw_args[arg_cursor], &scratch_t2, "typeid argument")
 							diag.destroy(&scratch_t2)
@@ -30950,7 +31079,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							if aval.kind == .Int_Literal && aval.type == types.TYPEID {
 								bound_tid = types.ID(aval.int_value)
 							}
-							if bound_tid == types.INVALID && arg_cursor < len(e.args) {
+							if bound_tid == types.INVALID && arg_cursor < len(e.args) && ast_is_type_operand(sorted_raw_args[arg_cursor]) {
 								scratch_t: diag.List
 								if tid_ast, tid_ast_ok := resolve_type_arg(&c.program.types, sorted_raw_args[arg_cursor], &scratch_t, "typeid argument"); tid_ast_ok {
 									bound_tid = tid_ast
@@ -31058,10 +31187,19 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							// A `$` parameter takes a compile-time constant: a
 							// procedure variable is not one (the reference's
 							// Entity_Constant parameters reject it too), but a
-							// nested procedure declaration is.
+							// A `$` parameter takes a compile-time constant: a
+							// procedure variable is not one (the reference's
+							// Entity_Constant parameters reject it too), but a
+							// nested procedure declaration or a local that aliases
+							// one is.
 							const_proc_pc := aval_pc.kind == .Proc_Value
 							if !const_proc_pc && aval_pc.kind == .Local && aval_pc.local >= 0 && aval_pc.local < len(c.procedure.locals) {
 								const_proc_pc = local_is_nested_proc(c, c.procedure.locals[aval_pc.local])
+							}
+							if !const_proc_pc && aval_pc.kind == .Local && c.proc_aliases != nil {
+								if _, is_alias := c.proc_aliases[aval_pc.local]; is_alias {
+									const_proc_pc = true
+								}
 							}
 							if !const_proc_pc {
 								infer_ok = false
@@ -31163,6 +31301,27 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							}
 							append_fast(&consumed_tid_args, sorted_orig_args[arg_cursor])
 							arg_cursor += 1
+						}
+						// A `$` value parameter of an inferred type (`$b: T`,
+						// `$f: $F`): the reference requires a compile-time
+						// constant. Bind its type like the second pass does,
+						// but only for a constant argument, so a runtime value
+						// cannot select this overload.
+						if param.type_expr != nil && param.type_expr.kind == .Polymorphic && param.type_expr.elem == nil && arg_cursor < len(checked_args) {
+							aval_pv := checked_args[arg_cursor]
+							if !checked_expr_is_constant(c, aval_pv) {
+								infer_ok = false
+								break
+							}
+							if aval_pv.type != types.INVALID {
+								for pn_pv, pi_pv in tmpl.poly_names {
+									if pn_pv == param.type_expr.name || pn_pv == param.name[1:] {
+										if bounds[pi_pv] == types.INVALID {
+											bounds[pi_pv] = aval_pv.type
+										}
+									}
+								}
+							}
 						}
 						continue
 					}
@@ -31575,7 +31734,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				// i16(41)) must not select the i32 member just because it
 				// comes first and add_one's default ^int coerces).
 				exact_tidx := true
-				if len(cand_tidxs) > 1 {
+				if len(cand_tidxs) > 1 || plain_best_score < (1 << 30) {
 					for param_ex, param_pi_ex in tmpl.decl.params {
 						if param_ex.type_expr == nil || param_pi_ex >= len(param_sorted_idx) || param_sorted_idx[param_pi_ex] < 0 {
 							continue
@@ -31619,13 +31778,16 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						}
 					}
 				}
-				if exact_tidx || best_tidx < 0 {
+				accept_cand := !plain_exact || (exact_tidx && cand_rank >= 2)
+				if accept_cand && (best_tidx < 0 || (exact_tidx && !best_exact) || (exact_tidx == best_exact && cand_rank > best_rank)) {
 					if best_tidx >= 0 {
 						delete(best_bounds)
 						delete(best_int_bounds)
 						delete(best_string_bounds)
 					}
 					best_tidx = tidx
+					best_rank = cand_rank
+					best_exact = exact_tidx
 					best_bounds = make([]types.ID, len(bounds))
 					copy(best_bounds, bounds)
 					best_int_bounds = make([]Int_Bound, len(int_bounds))
@@ -31636,13 +31798,38 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					append(&best_consumed, ..consumed_tid_args[:])
 					_ = best_bounds
 				}
-				if exact_tidx {
+				if exact_tidx && cand_rank >= 2 {
 					break
 				}
 			}
 			if best_tidx >= 0 {
 				break
 			}
+			}
+			if best_tidx >= 0 {
+				// Rank the instantiated template against the plain members:
+				// an exact value-polymorphic match is the most specific, and a
+				// type-polymorphic fallback only wins when no plain member can
+				// take the arguments.
+				rank_penalty := 1
+				if best_rank >= 2 {
+					rank_penalty = -2
+				} else if best_rank == -1 {
+					rank_penalty = 0
+				}
+				tmpl_proxy := rank_penalty
+				if !best_exact {
+					tmpl_proxy += 2
+				}
+				if tmpl_proxy >= plain_best_score {
+					delete(best_bounds)
+					delete(best_int_bounds)
+					delete(best_string_bounds)
+					best_bounds = nil
+					best_int_bounds = nil
+					best_string_bounds = nil
+					best_tidx = -1
+				}
 			}
 			if best_tidx < 0 {
 				group_has_plain := false
@@ -42754,15 +42941,21 @@ ast_proc_name_index :: proc(file: ^ast.File) -> map[string]int {
 // reference, members that are both polymorphic and constrained by a where
 // clause are allowed to collide.
 @(private)
-check_proc_group_member_types :: proc(file: ^ast.File, member_index: map[string]int, gd: ^ast.Proc_Group_Decl, diags: ^diag.List) -> bool {
+check_proc_group_member_types :: proc(file: ^ast.File, member_index: map[string]int, gd: ^ast.Proc_Group_Decl, member_active: []bool, diags: ^diag.List) -> bool {
 	ok := true
 	for i in 0 ..< len(gd.members) {
+		if i < len(member_active) && !member_active[i] {
+			continue
+		}
 		ai, has_ai := member_index[gd.members[i]]
 		if !has_ai || ai < 0 {
 			continue
 		}
 		a := &file.procs[ai]
 		for j in i + 1 ..< len(gd.members) {
+			if j < len(member_active) && !member_active[j] {
+				continue
+			}
 			aj, has_aj := member_index[gd.members[j]]
 			if !has_aj || aj < 0 {
 				continue
@@ -46482,11 +46675,34 @@ types.add_alias(&program.types, cd.name, tid)
 	}
 	defer delete(group_member_index)
 	for &gd in file.proc_groups {
-		if !check_proc_group_member_types(file, group_member_index, &gd, diags) {
+		// A `where` condition on a group member gates it at group declaration
+		// time, like the reference: a constant false member is not part of the
+		// group at all (neither its overload nor its duplicate-type check).
+		// A condition that cannot be folded here stays active.
+		member_active := make([]bool, len(gd.members))
+		defer delete(member_active)
+		for i_ma in 0 ..< len(member_active) {
+			member_active[i_ma] = true
+			if i_ma < len(gd.member_wheres) && gd.member_wheres[i_ma] != nil {
+				scratch_ma: diag.List
+				env_ma := const_env
+				env_ma.tt = &program.types
+				env_ma.diags = &scratch_ma
+				cv_ma, ok_ma := const_eval_expr(&env_ma, gd.member_wheres[i_ma], false)
+				diag.destroy(&scratch_ma)
+				if ok_ma && cv_ma.type == types.BOOL && !cv_ma.bool_value {
+					member_active[i_ma] = false
+				}
+			}
+		}
+		if !check_proc_group_member_types(file, group_member_index, &gd, member_active, diags) {
 			valid = false
 		}
 		ginfo := Proc_Group_Info{name = gd.name, is_builtin_wrapper = gd.is_builtin_wrapper}
-		for member_name in gd.members {
+		for member_name, member_i in gd.members {
+			if !member_active[member_i] {
+				continue
+			}
 			mi := find_proc(&program, member_name)
 			if mi < 0 {
 				ti := find_generic_template(&tmp_c, member_name)

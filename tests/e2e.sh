@@ -18953,6 +18953,55 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A value-polymorphic `$` parameter is the most specific overload for a
+# constant argument; it is not viable for a runtime value.
+build_and_run proc_group_value_poly_preference 0 'package main
+plain_runtime  :: proc(x: int) -> int { return 1 }
+plain_constant :: proc($x: int) -> int { return 2 }
+plain :: proc{plain_runtime, plain_constant}
+main :: proc() -> int {
+	if plain(3) != 2 { return 1 }
+	v := 3
+	if plain(v) != 1 { return 2 }
+	return 0
+}'
+
+# A composite literal is a value, not a type argument for a `$T: typeid`
+# group member.
+build_and_run proc_group_typeid_value_arg 0 'package main
+pt :: proc($T: typeid/[]$E) -> int { return 1 }
+pv :: proc(x: $T/[]$E) -> int { return 2 }
+g :: proc{pt, pv}
+main :: proc() -> int {
+	if g([]int) != 1 { return 1 }
+	if g([]int{1, 2}) != 2 { return 2 }
+	if g([]int{}) != 2 { return 3 }
+	return 0
+}'
+
+# A `where` condition on a procedure-group member gates it (and its
+# duplicate-type check) at group declaration time.
+build_and_run proc_group_member_where 0 'package main
+a :: proc(x: int) -> int { return 1 }
+b :: proc(x: int) -> int { return 2 }
+g :: proc{b where false, a}
+main :: proc() -> int {
+	if g(1) != 1 { return 1 }
+	return 0
+}'
+
+# A non-exact generic candidate does not displace a plain member.
+build_and_run proc_group_plain_over_generic 0 'package main
+member_any  :: proc(a: int, b: any) -> int { return 1 }
+member_poly :: proc(a: $T, b: T) -> int { return 2 }
+group :: proc{member_any, member_poly}
+main :: proc() -> int {
+	f: f64 = 2.5
+	if group(1, f) != 1 { return 1 }
+	if group(1, 2) != 2 { return 2 }
+	return 0
+}'
+
 # #soa[N]T equality compares the elements, not the padding between columns.
 build_and_run soa_fixed_equality 0 'package main
 Q :: struct { a, b: i32, f: f32 }
