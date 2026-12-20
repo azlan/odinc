@@ -32,6 +32,7 @@ Mem2Reg :: struct {
 	first_phi:  int, // values[first_phi..] were created by this pass
 	phi_var:    [dynamic]i32, // per created phi: variable
 	phi_block:  [dynamic]Block_ID, // per created phi: defining block
+	phi_users:  [dynamic][dynamic]Value_ID, // per created phi: the phis that use it
 	block_phis: [dynamic][dynamic]u32, // per block: phi instruction indices, prepended at the end
 	repl:       [dynamic]Value_ID, // load result -> reaching definition (path-compressed)
 }
@@ -62,8 +63,46 @@ m2r_new_phi :: proc(s: ^Mem2Reg, block: Block_ID, var: int) -> Value_ID {
 	append(&s.block_phis[int(block)], inst_idx)
 	append(&s.phi_var, i32(var))
 	append(&s.phi_block, block)
+	append(&s.phi_users, {})
 	append(&s.repl, INVALID_VALUE)
 	return value
+}
+
+// m2r_try_remove_trivial_phi implements trivial-phi elimination (Braun et al.,
+// section 3): a phi whose incoming values are only itself and one other value
+// X is equivalent to X, so it is replaced by X. Replacing a phi can make the
+// phis that used it trivial in turn, so those are retried recursively. Without
+// this, a loop-invariant slot read across a retry edge keeps a self-referential
+// phi like %p = phi(X, %p), which has no definition order for the allocator.
+@(private)
+m2r_try_remove_trivial_phi :: proc(s: ^Mem2Reg, phi: Value_ID) -> Value_ID {
+	if s.repl[int(phi)] != INVALID_VALUE {
+		// Already replaced (the recursion can come back through a use cycle).
+		return m2r_resolve(s.repl[:], phi)
+	}
+	pi := int(phi) - s.first_phi
+	args := inst_args(s.fn, &s.fn.insts[int(s.fn.values[int(phi)].inst)])
+	same := INVALID_VALUE
+	for a in args {
+		x := m2r_resolve(s.repl[:], a)
+		if x == phi || x == same {
+			continue
+		}
+		if same != INVALID_VALUE {
+			return phi // two distinct non-self values: not trivial
+		}
+		same = x
+	}
+	if same == INVALID_VALUE {
+		// Every incoming value is the phi itself: an unreachable merge has
+		// no better representative to offer.
+		return phi
+	}
+	s.repl[int(phi)] = same
+	for user in s.phi_users[pi] {
+		_ = m2r_try_remove_trivial_phi(s, user)
+	}
+	return m2r_resolve(s.repl[:], phi)
 }
 
 // m2r_fill_phi appends the phi's incoming values, one per predecessor in
@@ -85,10 +124,16 @@ m2r_fill_phi :: proc(s: ^Mem2Reg, phi: Value_ID) {
 	pred_start := u32(len(s.fn.phi_preds))
 	append(&s.fn.operands, ..vals)
 	append(&s.fn.phi_preds, ..preds[:])
+	for v in vals {
+		if v != phi && int(v) >= s.first_phi && int(v) < len(s.fn.values) {
+			append(&s.phi_users[int(v) - s.first_phi], phi)
+		}
+	}
 	inst := &s.fn.insts[int(s.fn.values[int(phi)].inst)]
 	inst.args_start = start
 	inst.args_len = u16(len(preds))
 	inst.preds_start = pred_start
+	_ = m2r_try_remove_trivial_phi(s, phi)
 }
 
 @(private)
@@ -152,6 +197,8 @@ mem2reg :: proc(fn: ^Function, tt: ^types.Table) -> (promoted: int, changed: boo
 		delete(s.incomplete)
 		delete(s.phi_var)
 		delete(s.phi_block)
+		for list in s.phi_users { delete(list) }
+		delete(s.phi_users)
 		for list in s.block_phis { delete(list) }
 		delete(s.block_phis)
 		delete(s.repl)
