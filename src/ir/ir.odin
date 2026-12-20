@@ -480,11 +480,21 @@ add_return_type :: proc(b: ^Builder, type: types.ID) {
 // alloca reserves an addressable object of `type` (frame slot). The result is a
 // pointer to `type`; the element type is recovered with types.elem_of.
 alloca :: proc(b: ^Builder, type: types.ID) -> Value_ID {
+	return alloca_aligned(b, type, 0)
+}
+
+// alloca_aligned is alloca with a minimum alignment: an `@(align=N)` on the
+// declaration raises the frame slot's alignment above the type's natural one.
+alloca_aligned :: proc(b: ^Builder, type: types.ID, alignment: int) -> Value_ID {
+	align := i64(types.align_of(b.tt, type))
+	if i64(alignment) > align {
+		align = i64(alignment)
+	}
 	return append_inst(b, Inst{
 		kind = .Alloca,
 		type = types.add_pointer(b.tt, type),
 		size = i64(types.size_of(b.tt, type)),
-		align = i64(types.align_of(b.tt, type)),
+		align = align,
 	})
 }
 

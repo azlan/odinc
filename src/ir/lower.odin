@@ -575,7 +575,7 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 		// locals (.Mem) are memory objects too: their value is the alloca
 		// address and they are copied with Blit/Mem_Zero.
 		if cls == .Int || cls == .Float || cls == .Pair_Int || cls == .Pair_Float {
-			l.local_addr[i] = alloca(&l.b, local.type)
+			l.local_addr[i] = alloca_aligned(&l.b, local.type, local.align)
 		} else if cls == .Mem || cls == .Vec128 {
 			// Pad the object to a whole machine word: ABI and blit copies move
 			// full words, and a 12-byte struct would otherwise be overrun.
@@ -585,7 +585,7 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 				kind = .Alloca,
 				type = types.add_pointer(tt, local.type),
 				size = (size + 7) &~ i64(7),
-				align = max(align, 8),
+				align = max(max(align, 8), i64(local.align)),
 			})
 		}
 	}
