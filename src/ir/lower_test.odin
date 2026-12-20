@@ -155,6 +155,49 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// f16 is an integer-class bit pattern in this IR: every conversion
+		// goes through f32, and a half's bits can be transmuted to u16.
+		"f16_convert",
+		`package main
+main :: proc() -> int {
+	h: f16 = 1.5
+	if f32(h) != 1.5 { return 1 }
+	if f64(h) != 1.5 { return 2 }
+	if i32(h) != 1 { return 3 }
+	if transmute(u16)h != 15872 { return 4 }
+	d := f64(2.75)
+	if f64(f16(d)) != 2.75 { return 5 }
+	if f64(f16(i32(42))) != 42.0 { return 6 }
+	if u32(f16(0.25)) != u32(f16(0.25)) { return 7 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Half arithmetic widens to f32 and narrows back; comparisons and
+		// unary ops (negate flips the sign bit, abs clears it) follow.
+		"f16_arith",
+		`package main
+main :: proc() -> int {
+	a: f16 = 2.5
+	b: f16 = 1.25
+	if a + b != f16(3.75) { return 1 }
+	if a - b != f16(1.25) { return 2 }
+	if a * b != f16(3.125) { return 3 }
+	if a / b != f16(2.0) { return 4 }
+	if !(a > b) || a <= b { return 5 }
+	if a == b || a != a { return 6 }
+	c := a
+	c += b
+	if c != f16(3.75) { return 7 }
+	if -a != f16(-2.5) { return 8 }
+	if abs(-a) != a { return 9 }
+	if min(a, b) != b || max(a, b) != a { return 10 }
+	return 42
+}`,
+		42,
+	},
+	{
 		"if_no_else",
 		`package main
 main :: proc() -> int {
@@ -1162,14 +1205,14 @@ main :: proc() -> int {
 			"utf-16",
 		},
 		{
-			// No half arithmetic in the IR subset: f16 operations fall back
-			// instead of lowering to integer ops on the bit pattern.
-			"f16_arithmetic",
+			// Half arithmetic widens to f32, but a bool conversion of a half
+			// (a nonzero test on the bit pattern) is still not lowered.
+			"f16_to_bool",
 			`package main
 main :: proc() -> int {
 	x: f16
-	y := x + x
-	return int(y)
+	b := bool(x)
+	return int(b)
 }`,
 			"f16",
 		},

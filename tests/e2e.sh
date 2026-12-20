@@ -693,6 +693,22 @@ ODIN_EOF
 	fi
 	echo "ok   $name (f16 scalar/aggregate ABI and exported callback)"
 	pass=$((pass + 1))
+	# The same ABI through the SSA backend: f16 values are integer-class there
+	# but cross the ABI in XMM registers.
+	if ! odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/${name}_ssa" 2>"$TMP/${name}_ssa.err"; then
+		echo "FAIL $name (ssa): compile failed" >&2
+		cat "$TMP/${name}_ssa.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if run_bin "$TMP/${name}_ssa"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   ${name}_ssa (f16 C ABI through the SSA backend)"
+	pass=$((pass + 1))
 }
 
 # Stack-argument layout of the C ABI: each stack argument is aligned to its
@@ -3299,6 +3315,44 @@ main :: proc() -> int {
 	if sin(0.0) != 0.0 { return 1 }
 	if pow(2.0, 10.0) != 1024.0 { return 2 }
 	return 53
+}'
+
+build_and_run_ssa f16_scalar_ops_ssa 42 'package main
+main :: proc() -> int {
+	a: f16 = 6.0
+	b: f16 = 4.0
+	if a + b != 10.0 { return 1 }
+	if a - b != 2.0 { return 2 }
+	if a * b != 24.0 { return 3 }
+	if a / b != 1.5 { return 4 }
+	if -a != -6.0 { return 5 }
+	if a > b { } else { return 6 }
+	if b < a { } else { return 7 }
+	if a == b { return 8 }
+	if a != b { } else { return 9 }
+	if f32(a) != 6.0 { return 10 }
+	if f64(a) != 6.0 { return 11 }
+	if f16(f32(1.5)) != 1.5 { return 12 }
+	if i32(f16(3.0)) != 3 { return 13 }
+	if f16(i32(4)) != 4.0 { return 14 }
+	return 42
+}'
+
+# f16 crosses the ABI in XMM registers while the SSA value is integer-class:
+# parameters, results and mixed calls.
+build_and_run_ssa f16_procs_ssa 42 'package main
+double :: proc(x: f16) -> f16 { return x * 2 }
+mix :: proc(a: f16, b: f32) -> f64 { return f64(a) + f64(b) }
+pick :: proc(h: f16, d: f64, i: i32) -> f16 {
+	if i > 0 { return h }
+	return f16(d)
+}
+main :: proc() -> int {
+	if double(2.5) != 5.0 { return 1 }
+	if mix(0.5, 0.25) != 0.75 { return 2 }
+	if pick(1.5, 2.5, 1) != 1.5 { return 3 }
+	if pick(1.5, 2.5, 0) != 2.5 { return 4 }
+	return 42
 }'
 
 build_and_run f16_scalar_ops 42 'package main

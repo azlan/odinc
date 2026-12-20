@@ -427,6 +427,12 @@ sel_vec_bin :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 		scalar_count = true
 	}
 	ek := sel_vec_elem_kind(s, inst.type)
+	if ek == .F16 {
+		// f16 is carried as an integer-class bit pattern: the packed integer
+		// forms would add the bit patterns, not the halves.
+		sel_fail(s, "f16 vector operation")
+		return
+	}
 	is_float := ek == .F32 || ek == .F64
 	if !is_int_scalar_kind(ek) && !is_float {
 		sel_fail(s, "unsupported vector element type")
@@ -891,11 +897,13 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		src_type := s.fn.values[int(args[0])].type
-		if (sel_kind(s, src_type) == .Bit_Set || sel_kind(s, inst.type) == .Bit_Set) &&
+		if (sel_kind(s, src_type) == .Bit_Set || sel_kind(s, inst.type) == .Bit_Set ||
+		    sel_kind(s, src_type) == .F16 || sel_kind(s, inst.type) == .F16) &&
 		   types.size_of(s.tt, src_type) == types.size_of(s.tt, inst.type) {
-			// A bit set is an integer word in a register: reinterpreting it
-			// as an integer of the same size (and back) is a move plus a
-			// normalize to the storage width (a no-op for the integer side).
+			// A bit set or an f16 is an integer word in a register:
+			// reinterpreting it as an integer of the same size (and back) is a
+			// move plus a normalize to the storage width (a no-op for the
+			// integer side).
 			v := sel_vreg(s, inst.result)
 			a := sel_vreg(s, args[0])
 			if s.failed {
@@ -1017,8 +1025,40 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 	case .UIToFP: sel_un(s, inst, .UIToFP)
 	case .FPToSI: sel_un(s, inst, .FPToSI)
 	case .FPToUI: sel_un(s, inst, .FPToUI)
-	case .FPExt:  sel_un(s, inst, .FPExt)
-	case .FPTrunc: sel_un(s, inst, .FPTrunc)
+	case .FPExt:
+		if sel_kind(s, s.fn.values[int(args[0])].type) == .F16 {
+			// f16 is an integer-class bit pattern: convert the bits, then
+			// reinterpret as f32.
+			bits := m_new_vreg(s.mir, .Int, types.U32)
+			src := sel_vreg(s, args[0])
+			if s.failed {
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .F16_To_F32_Bits, type = types.U32, dst = m_vreg(bits), a = m_vreg(src)})
+			v := sel_vreg(s, inst.result)
+			if s.failed {
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .Bitcast_Int_Float, type = inst.type, type2 = types.U32, dst = m_vreg(v), a = m_vreg(bits)})
+			return
+		}
+		sel_un(s, inst, .FPExt)
+	case .FPTrunc:
+		if sel_kind(s, inst.type) == .F16 {
+			bits := m_new_vreg(s.mir, .Int, types.U32)
+			src := sel_vreg(s, args[0])
+			if s.failed {
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .Bitcast_Float_Int, type = types.U32, type2 = s.fn.values[int(args[0])].type, dst = m_vreg(bits), a = m_vreg(src)})
+			v := sel_vreg(s, inst.result)
+			if s.failed {
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .F32_To_F16_Bits, type = inst.type, dst = m_vreg(v), a = m_vreg(bits)})
+			return
+		}
+		sel_un(s, inst, .FPTrunc)
 
 	case .Alloca:
 		v := sel_vreg(s, inst.result)
@@ -1335,13 +1375,13 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	// comparator call of the sort network (two stack aggregates) used to
 	// produce a null callee, which the allocator soundness fixes resolved
 	// (docs/ssa_backend_status.md, the append/allocator section).
-	// f16 values are integer-classed inside the SSA subset but ABI-passed in
-	// XMM; the cross-bank moves are not built here. Fall back to the direct
-	// emitter for the whole function. 16-byte SIMD is SSE + SSEUP in one whole
-	// XMM register, which the Vec128 moves handle, so it is not rejected here.
+	// 16-byte SIMD is SSE + SSEUP in one whole XMM register, which the Vec128
+	// moves handle, so it is not rejected here. (f16 is integer-classed inside
+	// the SSA subset but ABI-passed in XMM: the cross-bank moves are f16 moves
+	// in the encoder.)
 	for at in arg_types {
-		if sel_kind(s, at) == .F16 || (aggregate_has_sseup(s.tt, at) && ir.value_class(s.tt, at) != .Vec128) {
-			sel_fail(s, "f16/SSEUP call argument")
+		if aggregate_has_sseup(s.tt, at) && ir.value_class(s.tt, at) != .Vec128 {
+			sel_fail(s, "SSEUP call argument")
 			return
 		}
 		if is_foreign {
@@ -1362,8 +1402,8 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 	}
-	if sel_kind(s, ret_type) == .F16 || (aggregate_has_sseup(s.tt, ret_type) && ir.value_class(s.tt, ret_type) != .Vec128) {
-		sel_fail(s, "f16/SSEUP call result")
+	if aggregate_has_sseup(s.tt, ret_type) && ir.value_class(s.tt, ret_type) != .Vec128 {
+		sel_fail(s, "SSEUP call result")
 		return
 	}
 	if os.get_env("ODINC_DEBUG_SSA_DUMP_LAYOUT", context.temp_allocator) != "" {
@@ -1636,6 +1676,14 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			case .Vec128:
 				// 16-byte vector result: the whole value is in XMM0.
 				m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(rv), a = m_xmm(.XMM0)})
+			case .Int:
+				if sel_kind(s, inst.type) == .F16 {
+					// The ABI returns a half in XMM0; the SSA value is an
+					// integer-class bit pattern (the move normalizes it).
+					m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(rv), a = m_xmm(.XMM0)})
+				} else {
+					m_emit(s.mir, M_Instr{op = .Normalize, type = inst.type, dst = m_vreg(rv), a = m_gp(.RAX)})
+				}
 			case:
 				m_emit(s.mir, M_Instr{op = .Normalize, type = inst.type, dst = m_vreg(rv), a = m_gp(.RAX)})
 			}
@@ -1820,6 +1868,17 @@ sel_terminator :: proc(s: ^Sel, from: ir.Block_ID, inst: ^ir.Inst) {
 			case .Vec128:
 				// 16-byte vector return: the whole value goes to XMM0.
 				m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_xmm(.XMM0), a = m_vreg(v)})
+			case .Int:
+				if sel_kind(s, t) == .F16 {
+					// A half returns in XMM0; the SSA value is integer-class.
+					m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_xmm(.XMM0), a = m_vreg(v)})
+				} else {
+					rt := t
+					if len(s.fn.return_types) > 0 {
+						rt = s.fn.return_types[0]
+					}
+					m_emit(s.mir, M_Instr{op = .Normalize, type = rt, dst = m_gp(.RAX), a = m_vreg(v)})
+				}
 			case:
 				rt := t
 				if len(s.fn.return_types) > 0 {

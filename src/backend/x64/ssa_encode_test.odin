@@ -33,6 +33,21 @@ encode_probe :: proc(op: M_Op, dst, a, b: M_Operand) -> []u8 {
 	return out
 }
 
+// The f16 conversion helpers are shared with the direct emitter; their
+// internal jumps must be patched before the bytes are used.
+@(test)
+test_encode_f16_bit_helpers :: proc(t: ^testing.T) {
+	to_f32 := encode_probe(.F16_To_F32_Bits, m_gp(.RAX), m_gp(.RCX), {})
+	defer delete(to_f32)
+	// The first instruction masks the half: and rax, 0xFFFF.
+	testing.expectf(t, code_contains(to_f32, []u8{0x48, 0x81, 0xE0, 0xFF, 0xFF, 0x00, 0x00}), "code: %x", to_f32)
+
+	to_f16 := encode_probe(.F32_To_F16_Bits, m_gp(.RAX), m_gp(.RCX), {})
+	defer delete(to_f16)
+	// The mantissa extraction: and r10, 0x7FFFFF.
+	testing.expectf(t, code_contains(to_f16, []u8{0x49, 0x81, 0xE2, 0xFF, 0xFF, 0x7F, 0x00}), "code: %x", to_f16)
+}
+
 // code_contains reports whether the byte sequence `form` occurs in `code`.
 @(private)
 code_contains :: proc(code, form: []u8) -> bool {

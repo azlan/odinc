@@ -88,6 +88,8 @@ M_Op :: enum u8 {
 	Trunc,   // dst = truncate a to type
 	Bitcast_Int_Float, // dst(float) = bits of a(int); type = dst, type2 = src
 	Bitcast_Float_Int, // dst(int) = bits of a(float)
+	F16_To_F32_Bits, // dst = f32 bit pattern of the f16 pattern in a (GPR words)
+	F32_To_F16_Bits, // dst = f16 bit pattern of the f32 pattern in a (round-even)
 	SIToFP, UIToFP, FPToSI, FPToUI, FPExt, FPTrunc,
 	Normalize, // dst = a normalized to the storage width of type
 
@@ -284,6 +286,8 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .FPExt: return "fp_ext"
 	case .FPTrunc: return "fp_trunc"
 	case .Normalize: return "normalize"
+	case .F16_To_F32_Bits: return "f16_to_f32_bits"
+	case .F32_To_F16_Bits: return "f32_to_f16_bits"
 	case .Global_Addr: return "global_addr"
 	case .Tls_Addr: return "tls_addr"
 	case .Rodata_Addr: return "rodata_addr"

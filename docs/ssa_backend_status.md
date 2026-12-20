@@ -50,6 +50,12 @@ Covered operations (one-word `Int` and `Float` value classes):
   negate, complement; a compound assignment (`x /= y`, `x <<= y`, ...) shares
   the binary lowering, so it covers the same operations and pair classes;
 - float add/sub/mul/div/negate (f32 and f64);
+- f16: a half is an integer-class 16-bit pattern. Arithmetic widens to f32
+  and narrows back with the direct emitter's own rounding helpers,
+  comparisons run in f32, negation flips the sign bit, `abs` clears it,
+  `min`/`max` widen, and conversions to/from f32/f64/integers go through
+  f32. f16 parameters, results and call arguments cross the ABI in XMM
+  registers (`movd`/`movss` at the boundary, a normalized word inside);
 - integer and float comparisons (`Setcc`, with the unordered handling the
   direct emitter uses; `ICmp` feeding a `Cond_Br` is fused into `Cmp`+`Jcc`
   when the compare has a single use);
@@ -211,8 +217,7 @@ ones included. Direct code may call SSA procedures (the SSA side ignores the
 context register). Foreign procedures themselves are still rejected by
 lowering.
 
-F16 arithmetic, bit-set masking beyond the integer-view forms, dynamic type
-info (a runtime type id), foreign calls, atomics, or-else,
+bit-set masking beyond the integer-view forms, atomics,
 `for` over 16-bit strings, indirect calls with stack-passed
 aggregate arguments, map literals, builtin stub
 (`__builtin$*`) and simd/matrix procedures, and
@@ -599,6 +604,46 @@ Validation: `src/backend/x64` 81/81 and `src/ir` 36/36 with
 self-host chain gen1 -> gen2 -> gen3 with `gen2 == gen3` byte-identical, and
 gen2 checks a one-procedure program and builds/runs bst under SSA; full suite
 all unit packages green, e2e 954 passed (the bst timing gate is load-flaky).
+
+### M8.73 evidence
+
+**f16 in the SSA backend (conversions, arithmetic, ABI).**
+
+- **Conversions (the bit helpers).** A half is an integer-class 16-bit word,
+  while f32/f64 live in XMM. Two MIR ops, `F16_To_F32_Bits` and
+  `F32_To_F16_Bits`, call the direct emitter's own bit-twiddling helpers
+  (`emit_f16_to_f32_bits_rax`, `emit_f32_to_f16_bits_rax`) through
+  `enc_helper_labels`, which patches the helper's internal jumps and drops its
+  labels. Sharing the helpers is the compatibility guarantee: rounding,
+  subnormals, inf/NaN can never diverge between the backends. The IR keeps the
+  existing `FPExt`/`FPTrunc` kinds and the selector intercepts them for f16
+  operands; a f16 <-> integer bitcast is the ordinary one-word move plus a
+  16-bit normalize.
+- **Arithmetic.** `lower_f16_binary` widens both operands to f32 (exact),
+  applies the operation, and narrows back for add/sub/mul/div; comparisons run
+  in f32. Negation flips the sign bit, `abs` clears it (both keep NaN
+  payloads), `min`/`max` widen and keep the running best on unordered, and
+  compound assignment shares the same path. f16 `%` and `bool(h)` still fall
+  back.
+- **ABI.** f16 is SSE-class in the SysV classifier, so parameters arrive in
+  XMM registers and results in XMM0 while the SSA value stays a normalized
+  integer word. The prologue moves XMM -> GP/slot (`movd` + normalize), call
+  arguments move GP/slot -> XMM (`movd`/`movss`), and results and returns move
+  back (`movd` + normalize, or into XMM0). `emit_mach_move` and the encoder's
+  `Mov` gained the f16 cross-bank cases; the SSEUP aggregate fallback stays.
+- The `#simd` f16 lane forms now fall back explicitly instead of hitting the
+  packed integer encodings (`paddw` would add the bit patterns).
+
+Tests: `INTERP_CASES` `f16_convert` and `f16_arith` (both run through the
+interpreter, the direct emitter and all three SSA configurations with zero
+fallbacks), the encoder probe `test_encode_f16_bit_helpers`, the negative
+lowering case `f16_to_bool`, and the e2e `f16_scalar_ops_ssa`, `f16_procs_ssa`
+and the `f16_c_abi` SSA build (a C `_Float16` ABI with aggregate f16 and an
+exported callback).
+
+Validation: `src/ir` 37/37, `src/backend/x64` 87/87; a probe with f16
+parameters, pair results and mixed f32/f64/i32 conversions prints identical
+output under both backends with every procedure SSA-emitted.
 
 ### M8.72 evidence
 

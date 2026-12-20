@@ -33,10 +33,12 @@ odinc classified f16 as an INTEGER everywhere:
   value moves `XMM0 -> RAX`, and before returning from an f16 procedure it
   moves `RAX -> XMM0`. Internally the value stays in `RAX`, so all existing f16
   code (arithmetic, conversions, comparisons) is unchanged.
-- SSA: the SSA subset models f16 as an integer-class value, so procedures with
-  scalar f16 parameters/results and calls with f16 arguments/results fall back
-  to the direct emitter instead of emitting a mismatched cross-bank move.
-  Aggregates that merely contain f16 stay on the SSA path (memory class).
+- SSA: the SSA subset models f16 as an integer-class value (a normalized
+  16-bit word) and converts at the ABI boundary: an XMM argument moves into the
+  integer location with `movd`/`movss`, and a result comes back from `XMM0`
+  with `movd` plus a 16-bit normalize. Half arithmetic widens to f32 and
+  narrows back through the same conversion helpers, and conversions reuse them
+  too. `#simd` f16 lanes still fall back (there are no packed half forms).
 
 ## Evidence
 

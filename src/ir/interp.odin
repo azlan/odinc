@@ -499,8 +499,20 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 	case .FPToUI:
 		v := u64(i64(arg(values, args, 0).f))
 		return reg_int(it, inst.type, v), true
-	case .FPExt, .FPTrunc:
-		return reg_float(it, inst.type, arg(values, args, 0).f), true
+	case .FPExt:
+		src := arg(values, args, 0)
+		if src.class == .Int {
+			// f16 is the raw 16-bit pattern in an integer word (the only
+			// integer-class source of a float extension).
+			return reg_float(it, inst.type, types.f16_bits_to_f64(u16(src.i))), true
+		}
+		return reg_float(it, inst.type, src.f), true
+	case .FPTrunc:
+		src := arg(values, args, 0)
+		if types.kind_of(tt, inst.type) == .F16 {
+			return Reg{class = .Int, i = u64(types.f64_to_f16_bits(src.f))}, true
+		}
+		return reg_float(it, inst.type, src.f), true
 	case .Bitcast:
 		src := arg(values, args, 0)
 		if src.class == .Float {

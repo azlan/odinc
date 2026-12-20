@@ -687,6 +687,9 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
+	case .F16_To_F32_Bits, .F32_To_F16_Bits:
+		// The shared conversion helpers use most of the GP file.
+		gp = MASK_ALL_GP
 	case .Add, .Sub, .Adc, .Sbb, .IMul, .And, .Or, .Xor:
 		if inst.dst.kind == .GP {
 			gp = mgp(.RCX) // accumulator is the destination
@@ -821,6 +824,71 @@ encode_mir :: proc(m: ^Module_Builder, fn: ^M_Function, alloc: ^M_Alloc) {
 	alloc.folds += s.folds
 }
 
+// enc_f16_xmm_mov moves a half between an XMM register and an integer
+// location. The SSA value is a normalized 16-bit word in a GPR/slot; the ABI
+// carries it in the low half of an XMM register.
+@(private)
+enc_f16_xmm_mov :: proc(s: ^M_Encoder, inst: ^M_Instr) {
+	e := &s.m.e
+	if inst.dst.kind == .XMM {
+		x := Xmm(u8(inst.dst.id))
+		#partial switch inst.a.kind {
+		case .XMM:
+			if x != Xmm(u8(inst.a.id)) {
+				movss_xmm_xmm(e, x, Xmm(u8(inst.a.id)))
+			}
+		case .GP:
+			movd_xmm_r32(e, x, Reg(u8(inst.a.id)))
+		case .Imm:
+			// Preserve rax: a neighbouring move of the same group may still
+			// read it.
+			push_r64(e, .RAX)
+			mov_imm_gp(e, .RAX, u64(inst.a.imm))
+			movd_xmm_r32(e, x, .RAX)
+			pop_r64(e, .RAX)
+		case .VReg:
+			movss_xmm_m32(e, x, .RBP, enc_slot_disp(s, inst.a.id, inst.a.word))
+		case .Stack:
+			movss_xmm_m32(e, x, .RSP, inst.a.disp)
+		case:
+			movss_xmm_m32(e, x, .RBP, -inst.a.disp)
+		}
+		return
+	}
+	x := Xmm(u8(inst.a.id))
+	if inst.dst.kind == .GP {
+		reg := Reg(u8(inst.dst.id))
+		movd_r32_xmm(e, reg, x)
+		emit_normalize_reg(e, .F16, reg)
+		return
+	}
+	// Frame/stack/vreg destination: stage through rax, preserving it. The
+	// push shifts rsp, so a stack destination is adjusted.
+	push_r64(e, .RAX)
+	movd_r32_xmm(e, .RAX, x)
+	emit_normalize_rax(e, .F16)
+	if inst.dst.kind == .Stack {
+		mov_m64_r64(e, .RSP, inst.dst.disp + 8, .RAX)
+	} else {
+		enc_store_gp(s, inst.dst, .RAX)
+	}
+	pop_r64(e, .RAX)
+}
+
+// enc_helper_labels runs a Proc_Builder-style helper sequence (shared with
+// the direct emitter), patches its internal jumps, and drops its labels and
+// fixups so the next helper starts from a clean builder.
+@(private)
+enc_helper_labels :: proc(s: ^M_Encoder, helper: proc(p: ^Proc_Builder)) {
+	pb := &s.tmp_pb
+	labels_lo := len(pb.labels)
+	fix_lo := len(pb.jump_fixups)
+	helper(pb)
+	helper_patch_labels(s.m, pb)
+	resize(&pb.labels, labels_lo)
+	resize(&pb.jump_fixups, fix_lo)
+}
+
 // alu_fold_plan decides whether an ALU instruction's operands can fold into
 // the instruction's memory form: only ops with a memory encoding in the fold
 // switch do. Adc/Sbb never fold - they have no memory form there, so folding
@@ -908,6 +976,10 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	case .Mov:
 		if ir.value_class(s.tt, inst.type) == .Vec128 {
 			enc_vec_mov(s, inst)
+			return
+		}
+		if kind == .F16 && (inst.dst.kind == .XMM || inst.a.kind == .XMM) {
+			enc_f16_xmm_mov(s, inst)
 			return
 		}
 		// Never route a move through a scratch register when both ends are
@@ -1308,6 +1380,16 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	case .Normalize:
 		enc_load_gp(s, inst.a, .RAX)
 		emit_normalize_rax(e, kind)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .F16_To_F32_Bits:
+		enc_load_gp(s, inst.a, .RAX)
+		enc_helper_labels(s, emit_f16_to_f32_bits_rax)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .F32_To_F16_Bits:
+		enc_load_gp(s, inst.a, .RAX)
+		enc_helper_labels(s, emit_f32_to_f16_bits_rax)
 		enc_store_gp(s, inst.dst, .RAX)
 
 	case .Global_Addr:

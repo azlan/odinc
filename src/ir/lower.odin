@@ -3969,6 +3969,10 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return const_int(&l.b, e.type, normalize_int_bits(types.kind_of(l.tt, e.type), e.int_value))
 
 	case .Float_Literal:
+		if types.kind_of(l.tt, e.type) == .F16 {
+			// f16 is carried as its raw 16-bit pattern in an integer word.
+			return const_int(&l.b, e.type, u64(types.f64_to_f16_bits(e.float_value)))
+		}
 		if value_class(l.tt, e.type) != .Float {
 			lower_fail(l, "float literal of unsupported type")
 			return INVALID_VALUE
@@ -5668,18 +5672,18 @@ convert_value :: proc(l: ^Lowerer, v: Value_ID, from, to: types.ID) -> Value_ID 
 @(private)
 lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 	x := x_in
-	if types.kind_of(l.tt, e.type) == .F16 {
-		// A half is a raw 16-bit word in this IR; its arithmetic and
-		// conversions are float operations the subset does not model (the
-		// selector rejects f16 arithmetic as well), so fall back.
-		lower_fail(l, "f16 unary operation")
-		return INVALID_VALUE
-	}
 	#partial switch e.unary_op {
 	case .Neg:
 		x = coerce_operand(l, x, e.type)
 		if l.failed {
 			return INVALID_VALUE
+		}
+		if types.kind_of(l.tt, e.type) == .F16 {
+			// A half is a raw 16-bit pattern: negation flips the sign bit,
+			// which also keeps NaN payloads (the direct emitter does the same).
+			bits := convert(&l.b, .Bitcast, types.U16, x)
+			flipped := binary(&l.b, .Xor, types.U16, bits, const_int(&l.b, types.U16, 0x8000))
+			return convert(&l.b, .Bitcast, e.type, flipped)
 		}
 		if is_float_scalar(types.kind_of(l.tt, e.type)) {
 			return unary(&l.b, .FNeg, e.type, x)
@@ -5748,10 +5752,10 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 			return INVALID_VALUE
 		}
 		k := types.kind_of(l.tt, e.type)
-		if k == .F32 || k == .F64 {
+		if k == .F16 || k == .F32 || k == .F64 {
 			// Clear the sign bit: abs(-0.0) is +0.0 and NaN stays NaN.
-			bits_ty: types.ID = k == .F32 ? types.U32 : types.U64
-			mask: u64 = k == .F32 ? 0x7fff_ffff : 0x7fff_ffff_ffff_ffff
+			bits_ty: types.ID = k == .F16 ? types.U16 : (k == .F32 ? types.U32 : types.U64)
+			mask: u64 = k == .F16 ? 0x7fff : (k == .F32 ? 0x7fff_ffff : 0x7fff_ffff_ffff_ffff)
 			bits := convert(&l.b, .Bitcast, bits_ty, x)
 			clear := binary(&l.b, .And, bits_ty, bits, const_int(&l.b, bits_ty, mask))
 			return convert(&l.b, .Bitcast, e.type, clear)
@@ -5773,6 +5777,30 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 	}
 }
 
+// lower_f16_binary computes a half operation by widening both operands to f32
+// (exact), operating there, and narrowing back (round to nearest even) - the
+// direct emitter's emit_f16_binary. Comparisons stay in f32.
+@(private)
+lower_f16_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: types.ID, x_in, y_in: Value_ID) -> Value_ID {
+	x := coerce_operand(l, x_in, operand_type)
+	y := coerce_operand(l, y_in, operand_type)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	xf := convert(&l.b, .FPExt, types.F32, x)
+	yf := convert(&l.b, .FPExt, types.F32, y)
+	#partial switch op {
+	case .Add: return convert(&l.b, .FPTrunc, type_id, binary(&l.b, .FAdd, types.F32, xf, yf))
+	case .Sub: return convert(&l.b, .FPTrunc, type_id, binary(&l.b, .FSub, types.F32, xf, yf))
+	case .Mul: return convert(&l.b, .FPTrunc, type_id, binary(&l.b, .FMul, types.F32, xf, yf))
+	case .Quo: return convert(&l.b, .FPTrunc, type_id, binary(&l.b, .FDiv, types.F32, xf, yf))
+	case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+		return fcmp(&l.b, cmp_pred(op, true), xf, yf)
+	}
+	lower_failf(l, "unsupported f16 binary operator: %s", op)
+	return INVALID_VALUE
+}
+
 @(private)
 cmp_pred :: proc(op: checked.Binary_Op, signed: bool) -> Cmp_Pred {
 	#partial switch op {
@@ -5792,9 +5820,7 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 	y := y_in
 	k := types.kind_of(l.tt, operand_type)
 	if k == .F16 {
-		// See lower_unary: no half arithmetic in the IR subset.
-		lower_fail(l, "f16 arithmetic")
-		return INVALID_VALUE
+		return lower_f16_binary(l, op, operand_type, type_id, x_in, y_in)
 	}
 	signed := types.is_signed_integer(l.tt, operand_type)
 	is_cmp := op == .Eq || op == .Ne || op == .Lt || op == .Le || op == .Gt || op == .Ge
@@ -7126,6 +7152,15 @@ lower_min_max :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 @(private)
 lower_min_max_step :: proc(l: ^Lowerer, e: ^checked.Expr, best, v: Value_ID, is_max: bool) -> Value_ID {
 	cls := value_class(l.tt, e.type)
+	if types.kind_of(l.tt, e.type) == .F16 {
+		// Compare the widened halves: false on unordered keeps the best, as
+		// for the other floats.
+		pred := is_max ? Cmp_Pred.Gt : Cmp_Pred.Lt
+		vf := convert(&l.b, .FPExt, types.F32, v)
+		bf := convert(&l.b, .FPExt, types.F32, best)
+		cond := fcmp(&l.b, pred, vf, bf)
+		return select_value(&l.b, e.type, cond, v, best)
+	}
 	if cls == .Float {
 		pred := is_max ? Cmp_Pred.Gt : Cmp_Pred.Lt
 		// v <pred> best: false on unordered, so a NaN keeps the running best.
@@ -8603,6 +8638,44 @@ lower_bool_conversion :: proc(l: ^Lowerer, src, dst: types.ID, x: Value_ID) -> V
 	return convert(&l.b, .Ext, dst, w, 0)
 }
 
+// lower_f16_conversion converts to or from f16. A half is an integer-class
+// raw bit pattern in this IR, so every arithmetic conversion goes through f32
+// (the selector turns the f16 <-> f32 pair into the direct emitter's own bit
+// helpers).
+@(private)
+lower_f16_conversion :: proc(l: ^Lowerer, src, dst: types.ID, x: Value_ID) -> Value_ID {
+	sk := types.kind_of(l.tt, src)
+	dk := types.kind_of(l.tt, dst)
+	if sk == .F16 && dk == .F16 {
+		return convert(&l.b, .Bitcast, dst, x)
+	}
+	if sk == .F16 {
+		x32 := convert(&l.b, .FPExt, types.F32, x)
+		if dk == .F32 {
+			return x32
+		}
+		if types.is_float(l.tt, dst) {
+			return convert(&l.b, .FPExt, dst, x32)
+		}
+		if types.is_integer(l.tt, dst) {
+			return convert(&l.b, types.is_signed_integer(l.tt, dst) ? .FPToSI : .FPToUI, dst, x32)
+		}
+		lower_failf(l, "unsupported f16 conversion (%s -> %s)", types.name_of(l.tt, src), types.name_of(l.tt, dst))
+		return INVALID_VALUE
+	}
+	x32 := x
+	if sk == .F64 {
+		x32 = convert(&l.b, .FPTrunc, types.F32, x)
+	} else if types.is_integer(l.tt, src) {
+		x32 = convert(&l.b, types.is_signed_integer(l.tt, src) ? .SIToFP : .UIToFP, types.F32, x)
+	}
+	if !types.is_float(l.tt, src) && !types.is_integer(l.tt, src) {
+		lower_failf(l, "unsupported f16 conversion (%s -> %s)", types.name_of(l.tt, src), types.name_of(l.tt, dst))
+		return INVALID_VALUE
+	}
+	return convert(&l.b, .FPTrunc, dst, x32)
+}
+
 @(private)
 lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if types.kind_of(l.tt, e.type) == .Union && e.left != nil && e.left.kind == .Nil_Literal &&
@@ -8645,11 +8718,7 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return make_pair(&l.b, dst, x, const_int(&l.b, types.INT, u64(n)))
 	}
 	if types.kind_of(l.tt, src) == .F16 || types.kind_of(l.tt, dst) == .F16 {
-		// No half arithmetic in the IR subset (see lower_unary): converting a
-		// half's bit pattern as an integer is not the float value, so fall
-		// back instead of building a wrong instruction.
-		lower_fail(l, "f16 conversion")
-		return INVALID_VALUE
+		return lower_f16_conversion(l, src, dst, x)
 	}
 	sc := value_class(l.tt, src)
 	dc := value_class(l.tt, dst)

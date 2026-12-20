@@ -345,18 +345,7 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	has_multi := mir.hidden_out != INVALID_VREG
 	layout := classify_arguments(tt, pd.return_type, has_multi, param_types, pd.has_context, false)
 	defer delete(layout.locations)
-	// f16 crosses the ABI in XMM registers, while the SSA subset models it as
-	// an integer-class value: its prologue/epilogue moves would be mismatched.
-	// Fall back to the direct emitter, which handles f16 (aggregates that
-	// merely contain f16 stay on the SSA path: they are memory-classed).
 	for pt in param_types {
-		if types.kind_of(tt, pt) == .F16 {
-			m.ssa.fell_back += 1
-			if debug {
-				fmt.eprintfln("ssa fallback: %s (f16 parameter)", pd.name)
-			}
-			return false
-		}
 		if aggregate_has_sseup(tt, pt) && ir.value_class(tt, pt) != .Vec128 {
 			m.ssa.fell_back += 1
 			if debug {
@@ -365,10 +354,10 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 			return false
 		}
 	}
-	if types.kind_of(tt, pd.return_type) == .F16 || (aggregate_has_sseup(tt, pd.return_type) && ir.value_class(tt, pd.return_type) != .Vec128) {
+	if aggregate_has_sseup(tt, pd.return_type) && ir.value_class(tt, pd.return_type) != .Vec128 {
 		m.ssa.fell_back += 1
 		if debug {
-			fmt.eprintfln("ssa fallback: %s (f16/SSEUP result)", pd.name)
+			fmt.eprintfln("ssa fallback: %s (SSEUP result)", pd.name)
 		}
 		return false
 	}
@@ -478,6 +467,12 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 			} else if loc.float_reg {
 				if kind == .F32 {
 					movss_m32_xmm(e, .RBP, -slot, Xmm(u8(loc.reg_start)))
+				} else if kind == .F16 {
+					// The ABI carries a half in XMM, the SSA value is a
+					// normalized integer word.
+					movd_r32_xmm(e, .RAX, Xmm(u8(loc.reg_start)))
+					emit_normalize_rax(e, kind)
+					mov_m64_r64(e, .RBP, -slot, .RAX)
 				} else {
 					movsd_m64_xmm(e, .RBP, -slot, Xmm(u8(loc.reg_start)))
 				}
@@ -552,6 +547,56 @@ ra_needs_normalize :: proc(kind: types.Kind) -> bool {
 	return false
 }
 
+// emit_f16_xmm_move moves a half between an XMM register and an integer
+// location (or another XMM register). The SSA value of f16 is a normalized
+// 16-bit word; the ABI carries it in the low half of an XMM register.
+@(private)
+emit_f16_xmm_move :: proc(m: ^Module_Builder, dst, src: M_Operand) {
+	e := &m.e
+	if dst.kind == .XMM {
+		x := Xmm(u8(dst.id))
+		#partial switch src.kind {
+		case .XMM:
+			if x != Xmm(u8(src.id)) {
+				movss_xmm_xmm(e, x, Xmm(u8(src.id)))
+			}
+		case .GP:
+			movd_xmm_r32(e, x, Reg(u8(src.id)))
+		case .Imm:
+			// Preserve rax: a neighbouring parameter move may still read it.
+			push_r64(e, .RAX)
+			mov_imm_gp(e, .RAX, u64(src.imm))
+			movd_xmm_r32(e, x, .RAX)
+			pop_r64(e, .RAX)
+		case .VReg:
+			panic("ssa: virtual register in an f16 parameter move")
+		case .Stack:
+			movss_xmm_m32(e, x, .RSP, src.disp)
+		case:
+			movss_xmm_m32(e, x, .RBP, -src.disp)
+		}
+		return
+	}
+	x := Xmm(u8(src.id))
+	if dst.kind == .GP {
+		reg := Reg(u8(dst.id))
+		movd_r32_xmm(e, reg, x)
+		emit_normalize_reg(e, .F16, reg)
+		return
+	}
+	// Frame or stack destination: stage through rax, preserving it (the
+	// surrounding parameter moves may still read it). The push shifts rsp.
+	push_r64(e, .RAX)
+	movd_r32_xmm(e, .RAX, x)
+	emit_normalize_rax(e, .F16)
+	if dst.kind == .Stack {
+		mov_m64_r64(e, .RSP, dst.disp + 8, .RAX)
+	} else {
+		mov_m64_r64(e, .RBP, -dst.disp, .RAX)
+	}
+	pop_r64(e, .RAX)
+}
+
 // emit_mach_move emits one machine-level move between allocated locations.
 // The source may be a Frame temporary: cycle breaking in the prologue swaps a
 // register through the allocator's scratch frame slot, which the encoder's
@@ -561,6 +606,10 @@ ra_needs_normalize :: proc(kind: types.Kind) -> bool {
 emit_mach_move :: proc(m: ^Module_Builder, dst, src: M_Operand, type_id: types.ID) {
 	e := &m.e
 	kind := types.kind_of(&m.program.types, type_id)
+	if kind == .F16 && (src.kind == .XMM || dst.kind == .XMM) {
+		emit_f16_xmm_move(m, dst, src)
+		return
+	}
 	if ir.value_class(&m.program.types, type_id) == .Vec128 {
 		// One whole XMM register: every move is a 16-byte movups.
 		#partial switch dst.kind {

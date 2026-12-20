@@ -317,6 +317,12 @@ fold_inst :: proc(fn: ^Function, tt: ^types.Table, inst: ^Inst) -> bool {
 		if !ok {
 			return false
 		}
+		if types.kind_of(tt, inst.type) == .F16 {
+			// A half is carried as its raw bit pattern in an integer word:
+			// a Const_Float of f16 type is not a valid IR value.
+			to_const_int(inst, u64(types.f64_to_f16_bits(f)))
+			return true
+		}
 		to_const_float(inst, round_to_type(tt, inst.type, f))
 		return true
 	case .Select:
