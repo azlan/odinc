@@ -18623,6 +18623,78 @@ main :: proc() -> int {
 	return 42
 }'
 
+# @(rodata) storage is in a read-only image and statically initialized.
+build_and_run atomic_rodata_init 42 'package main
+
+import "base:intrinsics"
+
+get7 :: proc() -> int { return 7 }
+counter: u32 = 7
+
+@(rodata) msg: string = "hello"
+@(rodata) pc: ^u32 = &counter
+@(rodata) fp: proc() -> int = get7
+@(rodata) arr: [4]u32 = {1, 2, 3, 4}
+@(rodata) sl: []u32 = arr[:]
+
+main :: proc() -> int {
+	if msg != "hello" { return 1 }
+	if pc^ != 7 { return 2 }
+	if fp() != 7 { return 3 }
+	if len(sl) != 4 || sl[2] != 3 { return 4 }
+	if intrinsics.atomic_load(&arr[0]) != 1 { return 5 }
+	return 42
+}'
+
+# A runtime write to @(rodata) faults: in the static image and in the
+# dynamically linked one (libc pulls in the dynamic linker path).
+build_and_run atomic_rodata_write_faults 139 'package main
+
+@(rodata) x: u32 = 1
+
+main :: proc() {
+	p := (^u32)(&x)
+	p^ = 2
+}'
+
+build_and_run atomic_rodata_write_faults_dynamic 139 'package main
+
+import "core:fmt"
+
+@(rodata) x: u32 = 1
+
+main :: proc() {
+	fmt.println("before")
+	p := (^u32)(&x)
+	p^ = 2
+}'
+
+expect_reject atomic_rodata_dynamic_init "must have constant initialization" 'package main
+
+@(rodata) m: map[string]int = {"a" = 1}
+
+main :: proc() {}'
+
+expect_reject atomic_invalid_type "Only an integer, floating-point, boolean, or pointer" 'package main
+
+import "base:intrinsics"
+
+main :: proc() {
+	c: complex64
+	_ = intrinsics.atomic_load(&c)
+}'
+
+expect_reject atomic_invalid_bitset_type "Only an integer, floating-point, boolean, or pointer" 'package main
+
+import "base:intrinsics"
+
+B :: bit_set[0..<128; [2]u64]
+
+main :: proc() {
+	b: B
+	_ = intrinsics.atomic_load(&b)
+}'
+
 flush_e2e_jobs
 
 echo "e2e: $pass passed, $fail failed"
