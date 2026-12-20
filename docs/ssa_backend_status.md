@@ -948,6 +948,49 @@ SSA-emitted and verifier-clean) cover the same matrix; a wider scratch program
 (9 union shapes) matches the official compiler's output on both backends.
 `odin test src/ir` (39 tests) and `odin test src/backend/x64` (96 tests) pass.
 
+### M8.122 evidence
+
+**#soa element ranges through a `#soa^` pointer (`for v in ep^`,
+`for &v in ep^`), and the previously reported `#soa[dynamic] for &v` crash.**
+
+The `#soa[dynamic] for &v` runtime crash reported in the earlier limitation
+notes does not reproduce at this base: the official
+`tests/issues/test_range_snapshot` package (merged by
+`tools/mk_official_test.py`) passes 30/30 under both backends, every one of its
+six files also passes under odinc's official test runner (direct and SSA), and
+the merged official `tests/core/runtime` suite passes 68/68 under both
+backends (it used to crash in `test_copy_soa_blocks`; that is fixed too).
+
+What was still broken is the neighbouring `#soa^` element range:
+
+- `ep := &fixed[1]` over an #soa array is a `#soa^` pair; ranging over `ep^`
+  was rejected with `cannot dereference value of type [4]u16`. The for-in
+  desugar downgraded `__iter_` to a by-value copy of the element for
+  non-dynamic collections, while the synthesized length and index still
+  dereferenced it (`__iter_^`). A second path re-indexed the gathered `ep^`
+  for multi-leaf elements, addressing a copy.
+- Fix (shared sema): a `#soa^`-rooted iterable keeps `__iter_` as the pointer
+  (the header-copy rule for plain arrays and slices does not apply), and the
+  multi-leaf re-index is skipped for a `#soa^` deref, which is a gathered
+  value and not a place. `for &v` then writes the real columns, `for v` and
+  `#reverse for` read them.
+
+Validation:
+
+- A minimal program (`&fixed[1]` over `#soa[3][4]u16`, value loop, `&v` loop,
+  `#reverse`, then the direct `ep` forms) prints the same output as the
+  official compiler under both backends; a `[4]S` element with multi-leaf
+  struct fields matches too.
+- `tests/e2e.sh`: new `soa_pointer_deref_range` case (exit 42, the same
+  program exits 42 under the official compiler); the #soa subset of the suite
+  is 499 passed, 0 failed.
+- `src/ir` 41/41 and `src/backend/x64` 96/96.
+- `tests/issues/test_range_snapshot` 30/30 and `tests/core/runtime` 68/68,
+  merged, under both backends.
+
+Limitation: the reported crash being absent, no crash-specific fix was made;
+the fix above is the one remaining `#soa` range defect found in this area.
+
 ### M8.117 evidence
 
 **#soa leftovers: multi-leaf stores and lanes, swizzle stores,
