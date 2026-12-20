@@ -262,6 +262,13 @@ Covered operations (one-word `Int` and `Float` value classes):
   folding, min/max/add/mul by a scalar lane walk), vector literals, lane
   indexing/extract/replace, SIMD transmutes, and SSE + SSEUP parameters/
   results as one whole XMM register.
+- wide SIMD (`#simd[N]T` whose size is not 16, including 8-byte vectors) as a
+  memory object: locals/parameters/results, literals, whole-value copies,
+  lane indexing, swizzles/shuffles, `simd.extract`/`simd.replace`, and
+  element-wise add/sub/mul/div/rem/bitwise as unrolled lane loops (plus
+  compound assignment and unary negation). Mask comparisons, shifts,
+  select/reduce, `min`/`max` and bit-gather extract still fall back (see the
+  M8.98 evidence).
 
 Everything else falls back per procedure to the direct emitter. The fallback
 count is printed with `-show-timings` as
@@ -286,7 +293,7 @@ emitter does not stage, complex32 values,
 
 bit-set operations on sets wider than 16 bytes,
 `@(deferred_out)`/`@(deferred_in_out)`-paired calls, complex32 values,
-`#simd` f16 lane arithmetic (f16 comparisons are covered), sret call
+`#simd` f16 lane arithmetic on 16-byte vectors (f16 comparisons are covered), sret call
 conventions the selector does not build, the
 `__builtin$*` stubs, and the simd/matrix/`#soa` builtins outside the covered
 forms. Aggregate hashing is not covered either; matrix/quaternion/simd
@@ -575,7 +582,140 @@ as `folded reload(s)`.
 
 ## Evidence
 
+### M8.100 evidence
+
+**Forced-SSA e2e sweep, round 3: no miscompile found.**
+
+The whole e2e suite was run with `ODINC_BACKEND=ssa`
+(`ODIN_ROOT=<official checkout> ODINC_BACKEND=ssa ./tests/e2e.sh`), which
+makes SSA the default backend for every build that does not pass an explicit
+`-backend:` flag (the CLI flag still wins; only the two LLVM cases and the
+handful of explicit `-backend:ssa` helpers name a backend). Same methodology
+as the M8.91 and M8.88 sweeps, on a tree that gained the pair-size bit sets,
+f16 and ordered SIMD mask compares, matrix literals/indexing/arithmetic,
+foreign by-value aggregates, C-varargs intrinsics, `@(deferred_out)`/
+`@(deferred_in_out)`, indirect variadics, vector equality and the `#soa`
+fallback ABI fix. Result: **1059 passed, 14 failed** of 1073 cases. The 14
+failures are the same non-semantic set as in the previous sweeps:
+
+- 13 incremental / emission-replay / interface-cache / persistent-session
+  tests (`incremental_main_edit_reuses_semantic_state`,
+  `incremental_emit_replay_matches_full_build`,
+  `incremental_const_edit_matches_full_build`,
+  `emit_replay_{reuses_unchanged_procs,daemon_refreshes_entry,on_by_default}`,
+  `build_iface_{prunes_and_matches,retries_on_replay_miss}` (three rounds
+  each) and `session_resume_after_daemon_restart`). They are
+  direct-backend-only by design: `driver.odin` gates interface pruning,
+  session restore/save, package-emit caching and emission replay on
+  `backend == .Direct`, so under a forced SSA default there is no replay or
+  session to assert and the tests fail on their own "replay not reported" /
+  "seed build failed" checks. Same triage as M8.91 and M8.88.
+- `check_bst_under_150ms` - the known load-flaky timing gate: 160 ms during
+  the linear sweep and 155 ms during the spill sweep (both with the suite's
+  parallel jobs running). Best-of-5 on the idle machine: 155 ms with the
+  direct backend and 156 ms with `ODINC_BACKEND=ssa`. `check` never emits
+  code, so the backend cannot matter; the machine is simply at the gate.
+
+The features under test are covered by their own e2e cases, all green under
+the forced SSA default: `bit_set_pair_sizes(_ssa)`, `bit_set_wide_ssa`,
+`wide_bit_set_transmute_complement`, `f16_scalar_ops_ssa`, `f16_procs_ssa`,
+`foreign_aggregate_abi_ssa`, `foreign_variadic_{snprintf,printf}_ssa`,
+`foreign_variadic_indirect_snprintf_ssa`, `ssa_c_va_arg`,
+`variadic_proc_values_ssa`, `deferred_out_multi_args`, `deferred_out_in_out`,
+`matrix_const_diagonal`, `matrix_intrinsic_{transpose,hadamard_outer_flatten}`,
+`vec128_ssa` and `ssa_append_ptr`.
+
+A second, full sweep with the all-spilled reference allocator
+(`ODINC_BACKEND=ssa ODINC_SSA_REGALLOC=spill`) produced the identical result
+- 1059 passed, 14 failed, the same 14 - so neither allocator mishandles the
+new lowering shapes.
+
+The `tests/e2e.sh` inherited from HEAD did not parse (`ssa_append() {
+e2e_run_async _e2e_ssa_append "$@" }` lost the `;` before `}`, so the closing
+brace became an argument and the function never closed). It was repaired
+locally to run the sweep; the same repair is already on mainline and is not
+part of this branch's commits.
+
+Validation: `src/ir` 38/38 (also 38/38 with `ODINC_SSA_REGALLOC=spill`),
+`src/backend/x64` 89/89, `src/sema` 42/42.
+
 ### M8.98 evidence
+
+**Wide SIMD vectors as SSA values: memory objects with lane-loop operations.**
+
+`ir.value_class` still gives a 16-byte `#simd` type the `Vec128` class and every
+other SIMD width the `Mem` class, so a wide vector is an address in SSA exactly
+like a matrix or a struct: the local is a padded alloca, whole-value copies are
+`Blit`, and the ABI treats it as an aggregate (stack words for parameters, the
+hidden result buffer for returns). What was missing was the lowering around
+that representation, plus the up-front rejection: `lower_procedure` used to
+fail every procedure with a `#simd` local or result that was not one XMM word
+("simd/matrix local"), so such procedures always fell back to the direct
+emitter.
+
+What now lowers for memory-class vectors (wide, and the 8-byte vectors that
+were rejected the same way):
+
+- locals, parameters and results of any SIMD width; whole-value assignment,
+  initialization and zeroing (blit/mem_zero);
+- literals: `#simd[N]T{a, b, ...}` fills a zeroed alloca lane by lane (16-byte
+  vectors still load the whole XMM word);
+- element access: `v[i]` read and write (the existing address path), `v.x`
+  single-lane swizzles, arbitrary swizzles/shuffles as lane-copy loops (the
+  packed `pshufd` and general `Vec_Shuffle` forms stay for 16-byte vectors),
+  and the `simd.extract`/`simd.replace` intrinsics (`replace` copies the object
+  first, preserving value semantics). `simd_replace` on 16-byte vectors also
+  lowers now: the old check required `or_index == 2`, a form the checked tree
+  never sets for replace;
+- arithmetic: `+ - * / % & | ~ &~` on two vectors of the same type as an
+  unrolled lane loop (per lane: load of the lane type, the scalar operation,
+  store into a fresh result object), with f16 lanes widening to f32 and
+  narrowing back exactly like scalar f16. Compound assignment (`v += w`, ...)
+  computes the result and copies it back; `-v` negates lane by lane (floats
+  `FNeg`, halves flip the sign bit, integers subtract from zero);
+- `len(v)` is the static lane count;
+- vector-to-vector conversions convert lane by lane (a same-size reinterpret
+  would be wrong for e.g. integer to float lanes); array <-> vector
+  conversions keep the same-size reinterpret.
+
+Correct-or-fall-back: the aggregate binary guard lets SIMD through to
+`lower_binary`, which lowers the operators above and fails the rest with a
+precise reason; scalar paths that would otherwise treat an address as a word
+were closed (`min`/`max` of a memory aggregate now fails instead of comparing
+addresses). Mask-valued comparisons (`simd.lanes_*`), shifts,
+`simd.select`/`simd.reduce` and bit-gather extract still fall back. The ABI's
+SSEUP gate now only applies to aggregates of at most 16 bytes: anything larger
+is MEMORY-class on the stack, which is what lets 32-byte vectors cross call
+boundaries.
+
+Evidence:
+
+- `INTERP_CASES` gained `wide_simd_local_ops` (a 32-byte f32 vector: literal,
+  whole-value copy, static and dynamic lane read/write, compound lane
+  assignment, `+ - * /`, `len`, equality, a swizzle to a 16-byte result,
+  extract/replace) and `wide_simd_lanes_abi` (u32 bitwise operators, 32-byte f16
+  arithmetic, and a 32-byte vector passed by value and returned through the
+  hidden result buffer). Both pass interpreted (`test_interp_scalar_cases`),
+  and `test_interp_matches_direct_emitter` builds them with the direct emitter
+  and with `-backend:ssa` under linear scan with and without the IR passes and
+  the all-spilled reference allocator: identical exit status and **zero SSA
+  fallbacks** in all three configurations.
+- Oracle agreement: the same computations written with `core:simd`'s
+  `extract`/`replace`/`swizzle` (the official compiler rejects `v[i]` on a
+  vector, and a `main` returning `int`) print identical lines under the
+  official compiler and under odinc: `sum0 11 sum3 7`, `prod0 10 prod7 64`,
+  `diff0 -9`, `quot0 1 quot7 8`, `acc 28`, `len 8`, `eq false`, `c0 3`,
+  `q0 3 q3 4`, `ext5 6`, `r0 42 v0 1`, `b4 5`, `cc0 17`, `d1 3`, `h2 2 32`,
+  `hd 1 4`.
+- `src/ir` 38/38, `src/backend/x64` 89/89.
+
+Limitations: mask comparisons/select/reduce, shifts, `min`/`max` and
+bit-gather extract on wide vectors still fall back; vectors of 12 bytes keep
+falling back around calls because their ABI uses SSEUP. Two pre-existing
+direct-emitter bugs surfaced while diffing (the oracle agrees with the SSA
+backend on both, and the direct emitter is not fixed here): `-h` on
+`#simd[16]f16` is a no-op, and 8-byte SIMD float multiplication runs a 16-byte
+`movups` chunk on an 8-byte object and corrupts a neighbouring temp.
 
 **Forced-SSA e2e sweep, round 3: no miscompile found.**
 
