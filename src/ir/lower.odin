@@ -1329,6 +1329,14 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			lower_soa_index_store(l, stmt)
 			return
 		}
+		if stmt.lhs != nil && stmt.lhs.kind == .Field {
+			if handled := lower_soa_ptr_field_store(l, stmt); handled {
+				return
+			}
+			if l.failed {
+				return
+			}
+		}
 		if stmt.lhs != nil && stmt.lhs.kind == .Field && stmt.lhs.bit_width > 0 {
 			// A bit field member: read-modify-write of the backing storage.
 			addr, storage := lower_bit_field_storage(l, stmt.lhs)

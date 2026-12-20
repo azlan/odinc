@@ -1809,3 +1809,75 @@ lower_soa_unzip_slot :: proc(l: ^Lowerer, e: ^checked.Expr, slot: int, slot_type
 	}
 	return soa_unzip_slot_from(l, base, slot, slot_type)
 }
+
+// lower_soa_ptr_field_store handles a whole-field assignment through a #soa^
+// pointer when the field spans several leaves: the address path would gather
+// the field into a temporary and the write would be lost, so the value is
+// scattered leaf by leaf instead (the direct emitter's scatter). Returns false
+// when the ordinary address path applies (a single-leaf field); a form it does
+// not model reports a clean lowering failure instead of writing the wrong
+// place.
+@(private)
+lower_soa_ptr_field_store :: proc(l: ^Lowerer, stmt: ^checked.Stmt) -> bool {
+	e := stmt.lhs
+	root, total_off := soa_root_index(l, e)
+	if root == nil {
+		return false
+	}
+	ptr_expr: ^checked.Expr = nil
+	if types.kind_of(l.tt, resolve_distinct_type(l.tt, root.type)) == .Soa_Pointer {
+		ptr_expr = root
+	} else if root.kind == .Deref && root.left != nil && types.kind_of(l.tt, resolve_distinct_type(l.tt, root.left.type)) == .Soa_Pointer {
+		ptr_expr = root.left
+	}
+	if ptr_expr == nil {
+		return false
+	}
+	soa_id := resolve_distinct_type(l.tt, types.info_of(l.tt, resolve_distinct_type(l.tt, ptr_expr.type)).elem)
+	elem_base := resolve_distinct_type(l.tt, types.info_of(l.tt, soa_id).elem)
+	field_size := types.size_of(l.tt, e.type)
+	col, _, direct := soa_leaf_for_offset(l, elem_base, total_off, field_size)
+	if col < 0 || direct {
+		return false
+	}
+	if stmt.assign_op != .Set {
+		lower_fail(l, "compound assignment to a multi-leaf #soa field")
+		return true
+	}
+	// Address the element first (the bounds check runs where the ordinary
+	// address path would run it), then evaluate and scatter the value.
+	pv := lower_expr(l, ptr_expr)
+	if l.failed {
+		return true
+	}
+	hdr, idx := soa_pointer_parts(l, pv)
+	base := Soa_Base{hdr = hdr, soa_id = soa_id}
+	soa_bounds_check(l, base, idx)
+	val := lower_expr(l, stmt.expr)
+	if l.failed {
+		return true
+	}
+	val_addr := val
+	if value_class(l.tt, e.type) != .Mem {
+		tmp_v := alloca_object(l, e.type)
+		store(&l.b, tmp_v, val)
+		val_addr = tmp_v
+	}
+	leaves := types.soa_flatten_fields(l.tt, elem_base)
+	defer delete(leaves)
+	for leaf, li in leaves {
+		fsz := types.size_of(l.tt, leaf.type)
+		lo := max(leaf.elem_offset, total_off)
+		hi := min(leaf.elem_offset + fsz, total_off + field_size)
+		if lo >= hi {
+			continue
+		}
+		dst := soa_col_elem_addr(l, base, li, idx, leaf.type)
+		if lo - leaf.elem_offset != 0 {
+			dst = field_ptr(&l.b, dst, lo - leaf.elem_offset, types.add_pointer(l.tt, types.U8))
+		}
+		src := field_ptr(&l.b, val_addr, lo - total_off, types.add_pointer(l.tt, types.U8))
+		blit(&l.b, dst, src, i64(hi - lo))
+	}
+	return true
+}
