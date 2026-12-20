@@ -93,6 +93,7 @@ M_Op :: enum u8 {
 
 	// Memory and addresses.
 	Global_Addr,   // dst = address of global `imm` (relocation against .Data)
+	Tls_Addr,      // dst = address of thread-local global `imm` (fs-relative, Tpoff32)
 	Rodata_Addr,   // dst = address of string literal `imm` (index into strings)
 	Map_Info_Addr,  // dst = address of map info `imm` (a types.ID, patched fixup)
 	Type_Info_Addr, // dst = address of type info `imm` (a types.ID, patched fixup)
@@ -284,6 +285,7 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .FPTrunc: return "fp_trunc"
 	case .Normalize: return "normalize"
 	case .Global_Addr: return "global_addr"
+	case .Tls_Addr: return "tls_addr"
 	case .Rodata_Addr: return "rodata_addr"
 	case .Map_Info_Addr: return "map_info_addr"
 	case .Type_Info_Addr: return "type_info_addr"

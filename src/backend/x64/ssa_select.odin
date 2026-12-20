@@ -1134,15 +1134,21 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			sel_fail(s, "global index out of range")
 			return
 		}
+		// Thread-local globals live in the PT_TLS block, not .data: their
+		// address is fs-relative and their global offset is -1.
+		if s.m.program.globals[gi].is_thread_local {
+			v := sel_vreg(s, inst.result)
+			if s.failed {
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .Tls_Addr, type = inst.type, dst = m_vreg(v), imm = i64(inst.int_value)})
+			return
+		}
 		// Emit-layout offsets are known before procedures are emitted; a
 		// negative offset means the global was not laid out (unreachable), in
 		// which case the direct emitter is the safe path.
 		if s.m.global_offsets != nil && (gi >= len(s.m.global_offsets) || s.m.global_offsets[gi] < 0) {
 			sel_fail(s, "global without an emit slot")
-			return
-		}
-		if s.m.program.globals[gi].is_thread_local {
-			sel_fail(s, "thread-local global")
 			return
 		}
 		v := sel_vreg(s, inst.result)

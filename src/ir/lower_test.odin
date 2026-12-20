@@ -1637,6 +1637,30 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// A thread-local global is addressed fs-relative (PT_TLS offset), not
+		// through .data: scalar and aggregate accesses, a compound update and
+		// an address-of all read and write the same block.
+		"thread_local_globals",
+		`package main
+@(thread_local) counter: int
+@(thread_local) box: struct { a, b: int }
+
+bump :: #force_no_inline proc() -> int {
+	counter += 1
+	box.a = counter * 10
+	return counter + box.a + box.b
+}
+
+main :: proc() -> int {
+	if bump() != 11 { return 1 }
+	if bump() != 22 { return 2 }
+	p := &counter
+	p^ += 5
+	if counter != 7 { return 3 }
+	return 42
+}`,
+	},
+	{
 		// Quaternion components are slots of the [i, j, k, real] memory object:
 		// real is the last slot, imag/jmag/kmag the first three.
 		"quaternion_components",

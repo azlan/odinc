@@ -132,6 +132,11 @@ Covered operations (one-word `Int` and `Float` value classes):
   source aliases its address, like the direct emitter);
 - `syscall(number, args...)` with up to six arguments moved into the ABI
   registers as one parallel group, and `#caller_location`;
+- thread-local globals (`@(thread_local)`): their address is the direct
+  emitter's own TLS sequence - `fs:[0] + offset` with a `Tpoff32`
+  relocation in a dynamic executable, the runtime registry helper when
+  freestanding - shared by both backends (`emit_tls_addr`), including the
+  per-procedure TLS bookkeeping the emission caches replay;
 - array-to-slice conversions (`[]T{a, b}`, `arr[:]` in conversion form) and
   slicing multi-pointers (`p[lo:hi]` with an unknown length, `p[lo:]` as a
   pointer);
@@ -587,6 +592,33 @@ Validation: `src/backend/x64` 81/81 and `src/ir` 36/36 with
 self-host chain gen1 -> gen2 -> gen3 with `gen2 == gen3` byte-identical, and
 gen2 checks a one-procedure program and builds/runs bst under SSA; full suite
 all unit packages green, e2e 954 passed (the bst timing gate is load-flaky).
+
+### M8.70 evidence
+
+**Thread-local globals.**
+
+- `@(thread_local)` globals were rejected by both the lowering and the
+  selector ("unsupported global", "thread-local global"). They are now
+  addressed with the direct emitter's TLS sequence, `emit_tls_addr`, which
+  both backends share: `fs:[0] + offset` with a `Tpoff32` relocation in a
+  dynamic executable (the offset is link-time because archive members may
+  append their own TLS), and the mmap-based registry helper when freestanding.
+- `m_instr_scratch` treats the sequence like `Global_Addr` (RAX is scratch
+  only when the destination is not a register), and the existing
+  per-procedure TLS capture/replay bookkeeping records the globals each SSA
+  procedure addressed.
+- Global access, address-of and aggregate field access all go through the
+  same address.
+
+New corpus case: `thread_local_globals` (PAIR_CASES) - scalar and struct TLS
+fields, a compound update and `&counter`.
+
+Coverage (`ODINC_DEBUG_SSA`): bst 298 -> 299 emitted (130 -> 129 fell back,
+`temp_allocator_fini` flips).
+
+Validation: `src/ir` 36/36 and `src/backend/x64` 86/86; a dynamic-executable
+probe and a freestanding probe print identical results under both backends,
+including a worker thread with its own TLS block and cached rebuilds.
 
 ### M8.69 evidence
 

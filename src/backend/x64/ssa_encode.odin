@@ -683,7 +683,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
-	case .Alloca, .Global_Addr, .Proc_Addr, .Rodata_Addr, .Map_Info_Addr, .Type_Info_Addr, .Type_Info_Table_Addr:
+	case .Alloca, .Global_Addr, .Tls_Addr, .Proc_Addr, .Rodata_Addr, .Map_Info_Addr, .Type_Info_Addr, .Type_Info_Table_Addr:
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
@@ -1324,6 +1324,17 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			offset = u64(off), kind = .PC32, target = .Data, addend = i64(s.m.global_offsets[gi]) - 4,
 		})
 		enc_store_gp(s, inst.dst, reg)
+
+	case .Tls_Addr:
+		// The address sequence is the direct emitter's own (fs-relative
+		// PT_TLS offset for dynamic executables, the mmap registry helper for
+		// freestanding ones), including the tls bookkeeping and relocations.
+		gi := int(inst.imm)
+		if gi < 0 || gi >= len(s.m.tls_offsets) || s.m.tls_offsets[gi] < 0 {
+			panic("ssa: thread-local global without a TLS offset")
+		}
+		emit_tls_addr(&s.tmp_pb, gi)
+		enc_store_gp(s, inst.dst, .RAX)
 
 	case .Map_Info_Addr:
 		reg := Reg.RAX

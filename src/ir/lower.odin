@@ -3713,10 +3713,12 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 		g := &l.program.globals[e.global]
-		if g.is_foreign || g.is_thread_local {
+		if g.is_foreign {
 			lower_failf(l, "unsupported global '%s'", g.name)
 			return INVALID_VALUE
 		}
+		// A thread-local global is addressed like any other here: the
+		// selector emits the fs-relative TLS address instead of a .data one.
 		ptr := global_addr(&l.b, types.add_pointer(l.tt, g.type), e.global)
 		if value_class(l.tt, g.type) == .Mem {
 			// Aggregate: the value is its address (like a local).
@@ -5060,7 +5062,7 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 		g := &l.program.globals[e.global]
-		if g.is_foreign || g.is_thread_local {
+		if g.is_foreign {
 			lower_failf(l, "unsupported global '%s'", g.name)
 			return INVALID_VALUE
 		}
