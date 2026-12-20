@@ -5835,7 +5835,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 		if !conv_is {
 			if tid, tid_ok := type_id_from_name(env.tt, e.name); tid_ok {
 				tk_ce0 := types.kind_of(env.tt, tid)
-				if types.is_integer(env.tt, tid) || types.is_float(env.tt, tid) || tk_ce0 == .String || tk_ce0 == .CString || tk_ce0 == .Pointer || tk_ce0 == .Multi_Pointer || tk_ce0 == .Rawptr || tk_ce0 == .Matrix || tk_ce0 == .Quaternion64 || tk_ce0 == .Quaternion128 || tk_ce0 == .Quaternion256 || tk_ce0 == .Complex64 || tk_ce0 == .Complex128 || tk_ce0 == .Bool || tk_ce0 == .Union {
+				if types.is_integer(env.tt, tid) || types.is_float(env.tt, tid) || tk_ce0 == .String || tk_ce0 == .CString || tk_ce0 == .Pointer || tk_ce0 == .Multi_Pointer || tk_ce0 == .Rawptr || tk_ce0 == .Matrix || tk_ce0 == .Quaternion64 || tk_ce0 == .Quaternion128 || tk_ce0 == .Quaternion256 || tk_ce0 == .Complex64 || tk_ce0 == .Complex128 || tk_ce0 == .Bool || tk_ce0 == .Union || tk_ce0 == .Array || tk_ce0 == .Struct || tk_ce0 == .Simd || tk_ce0 == .Soa {
 					conv_target = tid
 					conv_is = true
 				}
@@ -5863,7 +5863,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			// that type would.
 			{
 				tgt_k_agg := types.kind_of(env.tt, target_type)
-				if tgt_k_agg == .Union || tgt_k_agg == .Struct || tgt_k_agg == .Array || tgt_k_agg == .Simd || tgt_k_agg == .Matrix || tgt_k_agg == .Soa {
+				if tgt_k_agg == .Union || tgt_k_agg == .Struct || tgt_k_agg == .Array || tgt_k_agg == .Simd || tgt_k_agg == .Soa {
 					buf_agg := make([]u8, types.size_of(env.tt, target_type))
 					inits_agg := make([dynamic]checked.Global_Init, 0, 4)
 					ok_agg := const_eval_aggregate_into(env, e.args[0], target_type, buf_agg, 0, &inits_agg)
@@ -5909,6 +5909,10 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			target_kind := types.kind_of(env.tt, target_type)
 			if target_kind == .Matrix {
 				minfo_mx := types.info_of(env.tt, target_type)
+				if !types.is_integer(env.tt, arg_val.type) && !types.is_float(env.tt, arg_val.type) && arg_val.type != types.BOOL {
+					diag.add(env.diags, e.pos, "'%s' conversion requires a scalar argument, got %s", e.name, type_name(env.tt, arg_val.type))
+					return {}, false
+				}
 				if minfo_mx.mat_rows == minfo_mx.mat_cols && minfo_mx.mat_rows > 0 {
 					buf_mx := make([]u8, types.size_of(env.tt, target_type))
 					esize_mx := types.size_of(env.tt, minfo_mx.elem)
@@ -8523,6 +8527,34 @@ const_eval_bit_field_into :: proc(env: ^Const_Env, arg: ^ast.Expr, field: types.
 	return true
 }
 
+// proc_value_index resolves a procedure-address expression to a proc index: a
+// bare procedure name, or a conversion/cast of one (`rawptr(f)`,
+// `cast(proc "c" ())f`, `(proc "c" ())(f)`).
+@(private)
+proc_value_index :: proc(env: ^Const_Env, e: ^ast.Expr) -> (int, bool) {
+	if env.program == nil || e == nil {
+		return -1, false
+	}
+	if e.kind == .Ident {
+		if pi := find_proc(env.program, e.name); pi >= 0 {
+			return pi, true
+		}
+		return -1, false
+	}
+	if e.kind == .Cast {
+		return proc_value_index(env, e.left)
+	}
+	if e.kind == .Call {
+		if e.name == "cast" && len(e.args) == 2 {
+			return proc_value_index(env, e.args[1])
+		}
+		if len(e.args) == 1 {
+			return proc_value_index(env, e.args[0])
+		}
+	}
+	return -1, false
+}
+
 // Evaluate a compile-time aggregate initializer into zeroed destination bytes.
 @(private)
 const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types.ID, dst: []u8, base: int, inits: ^[dynamic]checked.Global_Init) -> bool {
@@ -8611,6 +8643,23 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			if n > len(dst) - base { n = len(dst) - base }
 			if n > 0 {
 				copy(dst[base:base + n], val.bytes[:n])
+			}
+			// A global constant's byte image holds raw addresses (string data,
+			// procedure values): carry its runtime descriptors over, rebased to
+			// the destination, so the copied fields stay valid.
+			if env.program != nil && e.kind == .Ident {
+				if gi_src := find_global(env.program, e.name); gi_src >= 0 {
+					for it_src in env.program.globals[gi_src].inits {
+						it_cp := it_src
+						it_cp.offset = base + it_src.offset
+						if it_src.bytes != nil {
+							cp_b := make([]u8, len(it_src.bytes))
+							copy(cp_b, it_src.bytes)
+							it_cp.bytes = cp_b
+						}
+						append(inits, it_cp)
+					}
+				}
 			}
 			return true
 		}
@@ -9393,6 +9442,14 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		return true
 
 	case .Procedure:
+		if pi_pv, pv_ok := proc_value_index(env, e); pv_ok {
+			append(inits, checked.Global_Init{
+				kind = .Proc_Value,
+				offset = base,
+				target = pi_pv,
+			})
+			return true
+		}
 		if e.kind != .Ident || env.program == nil {
 			diag.add(env.diags, e.pos, "procedure global initializer must be a procedure name")
 			return false
@@ -9709,6 +9766,18 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		return true
 
 	case .Void, .Invalid, .Rawptr, .Any, .Dynamic, .Context, .Map:
+		if kind == .Rawptr {
+			// `Raw{p = cast(rawptr)some_proc}`: a procedure address is a
+			// relocation descriptor, like a procedure-typed field.
+			if pi_rp, rp_ok := proc_value_index(env, e); rp_ok {
+				append(inits, checked.Global_Init{
+					kind = .Proc_Value,
+					offset = base,
+					target = pi_rp,
+				})
+				return true
+			}
+		}
 		diag.add(env.diags, e.pos, "aggregate global initializers of type %s are not supported yet", type_name(env.tt, expected))
 		return false
 	}
@@ -18745,6 +18814,19 @@ is_const_int_expr :: proc(expr: ^checked.Expr) -> bool {
 }
 
 @(private)
+mm_convertible_const :: proc(e: ^checked.Expr) -> bool {
+	// Only UNTYPED constants convert (like the reference's convert_to_typed):
+	// once an argument has a concrete type it must not be converted back.
+	#partial switch e.kind {
+	case .Int_Literal:
+		return e.type == types.INT
+	case .Float_Literal:
+		return e.type == types.F64
+	}
+	return is_const_int_expr(e)
+}
+
+@(private)
 fill_zero_value_expr :: proc(c: ^Checker, out: ^checked.Expr, tid: types.ID) {
 	tt := &c.program.types
 	out.type = tid
@@ -19681,6 +19763,14 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 					expr.type = want
 					return true
 				}
+				if dst_k_up == .Pointer {
+					// The chain may cross a `using` pointer field: build the
+					// selector chain (and take the address of the reached field).
+					if up := using_pointer_upcast(c, expr, want, 0); up != nil {
+						expr^ = up^
+						return true
+					}
+				}
 			}
 		}
 	}
@@ -20075,20 +20165,9 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		}
 	}
 	if types.kind_of(tt, expr.type) == .Struct {
-		data_use := types.struct_data(tt, expr.type)
-		for field_use in data_use.fields {
-			if field_use.is_using && field_use.type == want {
-				saved_use := expr^
-				boxed_use := new_expr(c)
-				boxed_use^ = saved_use
-				expr.kind = .Field
-				expr.field_offset = field_use.offset
-				expr.left = boxed_use
-				expr.right = nil
-				expr.args = nil
-				expr.type = want
-				return true
-			}
+		if conv_use := using_field_conversion(c, expr, want, 0, false); conv_use != nil {
+			expr^ = conv_use^
+			return true
 		}
 	}
 	if want == types.RAWPTR && (types.kind_of(tt, expr.type) == .Pointer || types.kind_of(tt, expr.type) == .Multi_Pointer || types.kind_of(tt, expr.type) == .CString) {
@@ -20535,6 +20614,104 @@ find_using_field_offset :: proc(tt: ^types.Table, struct_id: types.ID, target: t
 	return 0, false
 }
 
+// Recursive `using`-field extraction used when a struct value is coerced to
+// the type of one of its `using` fields (`A{using b: B}`, `B{using d: D}` also
+// converts to D), or to a POINTER to one reached through a pointer field
+// (`A{using b: ^B}`, `B{using d: D}` coerces to ^D as &a.b.d). Mirrors the
+// reference: the source may be reached through a pointer at an intermediate
+// level, and each level keeps its own field offset in the selector chain.
+@(private)
+using_field_conversion :: proc(c: ^Checker, src: ^checked.Expr, want: types.ID, depth: int, src_is_ptr: bool) -> ^checked.Expr {
+	if depth > 64 {
+		return nil
+	}
+	is_ptr := src_is_ptr
+	src_t := src.type
+	for types.kind_of(&c.program.types, src_t) == .Pointer {
+		src_t = types.elem_of(&c.program.types, src_t)
+		is_ptr = true
+	}
+	src_t = strip_distinct_id(&c.program.types, src_t)
+	if types.kind_of(&c.program.types, src_t) != .Struct {
+		return nil
+	}
+	for field_use in types.struct_data(&c.program.types, src_t).fields {
+		if !field_use.is_using {
+			continue
+		}
+		inner_use := new_expr(c)
+		inner_use^ = src^
+		step := new_expr(c)
+		step.kind = .Field
+		step.pos = src.pos
+		step.left = inner_use
+		step.field_offset = field_use.offset
+		step.type = field_use.type
+		if field_use.type == want {
+			return step
+		}
+		if is_ptr && types.kind_of(&c.program.types, want) == .Pointer && field_use.type == types.elem_of(&c.program.types, want) {
+			out := new_expr(c)
+			out.kind = .Address_Of
+			out.pos = src.pos
+			out.left = step
+			out.type = want
+			return out
+		}
+		if r := using_field_conversion(c, step, want, depth + 1, is_ptr); r != nil {
+			return r
+		}
+	}
+	return nil
+}
+
+// ^S -> ^T through `using` fields, keeping intermediate POINTER fields as
+// loads: ^A{using b: ^B}, B{using d: D} coerces to ^D as &a.b.d, which a flat
+// offset cannot express. Returns nil when the target is not reachable.
+@(private)
+using_pointer_upcast :: proc(c: ^Checker, src: ^checked.Expr, want: types.ID, depth: int) -> ^checked.Expr {
+	if depth > 64 {
+		return nil
+	}
+	src_t := src.type
+	for types.kind_of(&c.program.types, src_t) == .Pointer {
+		src_t = types.elem_of(&c.program.types, src_t)
+	}
+	src_t = strip_distinct_id(&c.program.types, src_t)
+	if types.kind_of(&c.program.types, src_t) != .Struct {
+		return nil
+	}
+	target := types.elem_of(&c.program.types, want)
+	for f in types.struct_data(&c.program.types, src_t).fields {
+		if !f.is_using {
+			continue
+		}
+		inner := new_expr(c)
+		inner^ = src^
+		step := new_expr(c)
+		step.kind = .Field
+		step.pos = src.pos
+		step.left = inner
+		step.field_offset = f.offset
+		step.type = f.type
+		if f.type == want {
+			return step
+		}
+		if strip_distinct_id(&c.program.types, f.type) == strip_distinct_id(&c.program.types, target) {
+			out := new_expr(c)
+			out.kind = .Address_Of
+			out.pos = src.pos
+			out.left = step
+			out.type = want
+			return out
+		}
+		if r := using_pointer_upcast(c, step, want, depth + 1); r != nil {
+			return r
+		}
+	}
+	return nil
+}
+
 // True when `from_id` reaches `to_id` through using-fields at offset 0
 // (pointer upcast shares the address).
 using_chain_to_struct :: proc(tt: ^types.Table, from_id_in: types.ID, to_id: types.ID) -> bool {
@@ -20652,6 +20829,88 @@ find_promoted_field :: proc(tt: ^types.Table, struct_id_in: types.ID, name: stri
 		}
 	}
 	return 0, types.INVALID, false
+}
+
+// find_promoted_field_expr is find_promoted_field for the selector path: it
+// builds the full field chain so a promotion through a `using` POINTER field
+// keeps its indirection (`Field(Field(a, b), y)` where `a.b` is a pointer is
+// emitted as load(a.b) + offset, which a single flattened offset cannot
+// express). Returns nil when the name is not found.
+@(private)
+find_promoted_field_expr :: proc(c: ^Checker, base: ^checked.Expr, struct_id_in: types.ID, name: string, pos: int, depth: int, bit: ^Bit_Field_Info) -> ^checked.Expr {
+	if depth > 64 {
+		return nil
+	}
+	struct_id := struct_id_in
+	for types.kind_of(&c.program.types, struct_id) == .Pointer {
+		struct_id = types.elem_of(&c.program.types, struct_id)
+	}
+	struct_id = strip_distinct_id(&c.program.types, struct_id)
+	k := types.kind_of(&c.program.types, struct_id)
+	if k != .Struct && k != .Soa {
+		return nil
+	}
+	data := types.struct_data(&c.program.types, struct_id)
+	// Direct fields take precedence.
+	for f in data.fields {
+		if f.name == name {
+			if bit != nil {
+				bit^ = Bit_Field_Info{bit_offset = f.bit_offset, bit_width = f.bit_width}
+			}
+			out := new_expr(c)
+			out.kind = .Field
+			out.pos = pos
+			out.left = base
+			out.field_offset = f.offset
+			out.type = f.type
+			return out
+		}
+	}
+	for f in data.fields {
+		if !f.is_using {
+			continue
+		}
+		fk := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, f.type))
+		if fk == .Array {
+			// `using p: [3]T` promotes p's elements as x/y/z (r/g/b).
+			ainfo := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, f.type))
+			if ainfo.array_len > 4 {
+				continue
+			}
+			if idx := using_array_index(name); idx >= 0 && idx < ainfo.array_len {
+				if bit != nil {
+					bit^ = Bit_Field_Info{}
+				}
+				step := new_expr(c)
+				step.kind = .Field
+				step.pos = pos
+				step.left = base
+				step.field_offset = f.offset
+				step.type = f.type
+				out := new_expr(c)
+				out.kind = .Field
+				out.pos = pos
+				out.left = step
+				out.field_offset = idx * types.size_of(&c.program.types, ainfo.elem)
+				out.type = ainfo.elem
+				return out
+			}
+			continue
+		}
+		if fk != .Struct && fk != .Pointer && fk != .Soa {
+			continue
+		}
+		step := new_expr(c)
+		step.kind = .Field
+		step.pos = pos
+		step.left = base
+		step.field_offset = f.offset
+		step.type = f.type
+		if r := find_promoted_field_expr(c, step, f.type, name, pos, depth + 1, bit); r != nil {
+			return r
+		}
+	}
+	return nil
 }
 
 @(private)
@@ -21940,17 +22199,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				continue
 			}
 			bf_use: Bit_Field_Info
-			if off, ft, ok := find_promoted_field(&c.program.types, struct_id, e.name, 0, 0, &bf_use); ok {
-				out := new_expr(c)
-				out.kind = .Field
-				out.pos = e.pos
-				out.left = base_expr
-				out.field_offset = off
-				out.type = ft
-				if bf_use.bit_width > 0 {
-					out.bit_offset = bf_use.bit_offset
-					out.bit_width = bf_use.bit_width
-				}
+			if out := find_promoted_field_expr(c, base_expr, struct_id, e.name, e.pos, 0, &bf_use); out != nil {
 				return out
 			}
 		}
@@ -24600,18 +24849,10 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			return out
 		}
 		bf_info: Bit_Field_Info
-		if off, ft, ok := find_promoted_field(&c.program.types, struct_id, e.name, 0, 0, &bf_info); ok {
-			out := new_expr(c)
-			out.kind = .Field
-			out.pos = e.pos
-			out.left = base
-			out.field_offset = off
-			out.type = ft
-			if bf_info.bit_width > 0 {
-				out.bit_offset = bf_info.bit_offset
-				out.bit_width = bf_info.bit_width
-			}
-			return out
+		if pe := find_promoted_field_expr(c, base, struct_id, e.name, e.pos, 0, &bf_info); pe != nil {
+			pe.bit_offset = bf_info.bit_offset
+			pe.bit_width = bf_info.bit_width
+			return pe
 		}
 		diag.add(c.diags, e.pos, "struct '%s' has no field '%s'", types.name_of(&c.program.types, struct_id), e.name)
 		return nil
@@ -25327,15 +25568,74 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			}
 			return keyed_out
 		}
-		if len(e.args) != len(data.fields) && len(e.args) != 0 {
-diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(data.fields), len(e.args))
+		// A call returning several values expands into several fields
+		// (test_s{case0(), 3, 4, 5} with case0() -> (u64, u64)).
+		multi_expand_sl := false
+		got_count_sl := len(e.args)
+		if len(e.args) > 0 {
+			gc_sl := 0
+			for arg in e.args {
+				if arg == nil {
+					gc_sl += 1
+					continue
+				}
+				mc_sl := ast_multi_call_count(c, arg)
+				if mc_sl > 1 {
+					multi_expand_sl = true
+				}
+				gc_sl += max(mc_sl, 1)
+			}
+			if multi_expand_sl {
+				got_count_sl = gc_sl
+			}
+		}
+		if got_count_sl != len(data.fields) && len(e.args) != 0 {
+diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(data.fields), got_count_sl)
 			return nil
 		}
 		if len(e.args) > 0 {
-			out.args = make([]^checked.Expr, len(e.args))
+			out.args = make([]^checked.Expr, len(data.fields))
 		}
+		slot_sl := 0
 		for arg, i in e.args {
-			want := data.fields[i].type
+			if arg == nil {
+				continue
+			}
+			if multi_expand_sl && ast_multi_call_count(c, arg) > 1 {
+				ca_mv := check_expr_impl(c, arg, false, true)
+				if ca_mv == nil {
+					return nil
+				}
+				cnt_mv := call_return_count(c, ca_mv)
+				if cnt_mv <= 1 {
+					diag.add(c.diags, arg.pos, "procedure call does not return multiple values for struct literal expansion")
+					return nil
+				}
+				for j in 0 ..< cnt_mv {
+					if slot_sl >= len(data.fields) {
+						return nil
+					}
+					want_mv := data.fields[slot_sl].type
+					rt_mv := call_return_type_at(c, ca_mv, j)
+					mr_mv := new_expr(c)
+					mr_mv.kind = .Multi_Result
+					mr_mv.pos = arg.pos
+					mr_mv.left = ca_mv
+					mr_mv.or_index = j
+					mr_mv.type = rt_mv
+					if !coerce_expr(c, mr_mv, want_mv) {
+						diag.add(c.diags, arg.pos, "field %d of struct '%s' has type %s, got %s", slot_sl + 1, e.name, type_name(&c.program.types, want_mv), type_name(&c.program.types, rt_mv))
+						return nil
+					}
+					out.args[slot_sl] = mr_mv
+					slot_sl += 1
+				}
+				continue
+			}
+			if slot_sl >= len(data.fields) {
+				return nil
+			}
+			want := data.fields[slot_sl].type
 			convert_brace_literal(c, arg, want)
 			saved_exp_sl2 := c.expected_type
 			c.expected_type = want
@@ -25345,10 +25645,11 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 				return nil
 			}
 			if !coerce_expr(c, ca, want) {
-				diag.add(c.diags, arg.pos, "field %d of struct '%s' has type %s, got %s", i + 1, e.name, type_name(&c.program.types, want), type_name(&c.program.types, ca.type))
+				diag.add(c.diags, arg.pos, "field %d of struct '%s' has type %s, got %s", slot_sl + 1, e.name, type_name(&c.program.types, want), type_name(&c.program.types, ca.type))
 				return nil
 			}
-			out.args[i] = ca
+			out.args[slot_sl] = ca
+			slot_sl += 1
 		}
 		return out
 
@@ -27740,6 +28041,13 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			args_ok := true
 			for a, i in e.args {
 				saved_nd_arg := len(c.diags.items)
+				if a.kind == .Spread {
+					// A spread argument is only valid in a variadic call; it is
+					// checked once the member is chosen (the mapping below
+					// restricts it to variadic parameters).
+					checked_args[i] = nil
+					continue
+				}
 				ca := check_expr_impl(c, a, false, true)
 				if ca == nil && (a.kind == .Set_Literal || a.kind == .Struct_Literal || a.kind == .Array_Literal || a.kind == .Implicit_Selector || (a.kind == .Address_Of && a.left != nil && (a.left.kind == .Set_Literal || a.left.kind == .Struct_Literal || a.left.kind == .Array_Literal))) && group_members != nil {
 					// Brace literals and implicit selectors need a
@@ -27837,7 +28145,13 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			defer delete(score_is_spread)
 			for sai in 0 ..< len(e.args) {
 				ca_s := checked_args[sai]
-				if ca_s != nil && ca_s.kind == .Call && call_return_count(c, ca_s) > 1 {
+				if ca_s == nil {
+					// Unchecked argument (a spread): the mapping already
+					// restricted it to variadic parameters, and the call is
+					// fully checked after a member is chosen.
+					continue
+				}
+				if ca_s.kind == .Call && call_return_count(c, ca_s) > 1 {
 					rc_s := call_return_count(c, ca_s)
 					for k_s in 0 ..< rc_s {
 						cp_s := new_expr(c)
@@ -27916,6 +28230,18 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						used_p[found_m] = true
 						arg_pidx[ai_m] = found_m
 					} else {
+						if e.args[score_arg_ast[ai_m]].kind == .Spread {
+							// `..va` expands only into a variadic parameter; it
+							// cannot fill a fixed one (the reference rejects it
+							// in that position too).
+							if cand.is_variadic {
+								arg_pidx[ai_m] = -2
+							} else {
+								map_ok = false
+								break
+							}
+							continue
+						}
 						pi_m := 0
 						for pi_m < fixed_count && used_p[pi_m] {
 							pi_m += 1
@@ -30479,7 +30805,21 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			if cv == nil || lo == nil || hi == nil {
 				return nil
 			}
-			if !coerce_expr(c, lo, cv.type) || !coerce_expr(c, hi, cv.type) {
+			cl_args := []^checked.Expr{cv, lo, hi}
+			for a_c, i_c in cl_args {
+				for b_c, j_c in cl_args {
+					if i_c == j_c || a_c.type == b_c.type {
+						continue
+					}
+					if mm_convertible_const(a_c) {
+						coerce_expr(c, a_c, b_c.type)
+					}
+					if mm_convertible_const(b_c) {
+						coerce_expr(c, b_c, a_c.type)
+					}
+				}
+			}
+			if cv.type != lo.type || cv.type != hi.type {
 				diag.add(c.diags, e.pos, "'clamp' arguments must have matching types")
 				return nil
 			}
@@ -30593,77 +30933,49 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			if first == nil {
 				return nil
 			}
-			if first.type == types.INT && is_const_int_expr(first) && len(e.args) > 1 {
-				second_mm := check_expr_sel_hint(c, e.args, 1)
-				if second_mm != nil && types.is_integer(&c.program.types, second_mm.type) && second_mm.type != types.INT {
-					if !coerce_expr(c, first, second_mm.type) { first.type = second_mm.type }
-					out_mm2 := new_expr(c)
-					out_mm2.kind = .Min_Max
-					out_mm2.type = second_mm.type
-					out_mm2.pos = e.pos
-					out_mm2.or_index = 1 if call_cb == "max" else 0
-					out_mm2.args = make([]^checked.Expr, len(e.args))
-					out_mm2.args[0] = first
-					out_mm2.args[1] = second_mm
-					for a2, i2 in e.args[2:] {
-						ca2 := check_expr(c, a2, false)
-						if ca2 == nil {
-							return nil
-						}
-						if !coerce_expr(c, ca2, second_mm.type) {
-							diag.add(c.diags, a2.pos, "'%s' argument %d has type %s, expected %s", e.name, i2 + 3, type_name(&c.program.types, ca2.type), type_name(&c.program.types, second_mm.type))
-							return nil
-						}
-						out_mm2.args[i2 + 2] = ca2
+			args_mm := make([]^checked.Expr, len(e.args))
+			args_mm[0] = first
+			for a_mm, i_mm in e.args[1:] {
+				ca_mm := check_expr_sel_hint(c, e.args, i_mm + 1)
+				if ca_mm == nil {
+					return nil
+				}
+				args_mm[i_mm + 1] = ca_mm
+			}
+			for a_mm in args_mm {
+				fk_mm := types.kind_of(&c.program.types, a_mm.type)
+				if !types.is_integer_kind(fk_mm) && fk_mm != .F16 && fk_mm != .F32 && fk_mm != .F64 && fk_mm != .String && fk_mm != .CString {
+					diag.add(c.diags, a_mm.pos, "'%s' requires ordered numeric or string arguments, got %s", e.name, type_name(&c.program.types, a_mm.type))
+					return nil
+				}
+			}
+			// Unify the argument types like the reference: a constant converts
+			// to the other operand's type, so `min(1, 2.5)` is an f64 operation.
+			for a_mm, i_mm in args_mm {
+				for b_mm, j_mm in args_mm {
+					if i_mm == j_mm || a_mm.type == b_mm.type {
+						continue
 					}
-					return out_mm2
-				} else if second_mm != nil {
-					// fall through with first/second already checked: rebuild via normal path by treating second as first-class arg0 replacement is complex; instead handled below by re-checking is avoided via Min_Max with first type when second also INT.
-					if second_mm.type == types.INT {
-						out_mm3 := new_expr(c)
-						out_mm3.kind = .Min_Max
-						out_mm3.type = types.INT
-						out_mm3.pos = e.pos
-						out_mm3.or_index = 1 if call_cb == "max" else 0
-						out_mm3.args = make([]^checked.Expr, len(e.args))
-						out_mm3.args[0] = first
-						out_mm3.args[1] = second_mm
-						for a3, i3 in e.args[2:] {
-							ca3 := check_expr(c, a3, false)
-							if ca3 == nil { return nil }
-							if !coerce_expr(c, ca3, types.INT) {
-								diag.add(c.diags, a3.pos, "'%s' argument %d has type %s, expected int", e.name, i3 + 3, type_name(&c.program.types, ca3.type))
-								return nil
-							}
-							out_mm3.args[i3 + 2] = ca3
-						}
-						return out_mm3
+					if mm_convertible_const(a_mm) {
+						coerce_expr(c, a_mm, b_mm.type)
+					}
+					if mm_convertible_const(b_mm) {
+						coerce_expr(c, b_mm, a_mm.type)
 					}
 				}
 			}
-			fk := types.kind_of(&c.program.types, first.type)
-			if !types.is_integer_kind(fk) && (fk != .F16 && fk != .F32 && fk != .F64) {
-				diag.add(c.diags, e.args[0].pos, "'%s' requires numeric arguments, got %s", e.name, type_name(&c.program.types, first.type))
-				return nil
+			for i_mm in 0 ..< len(args_mm) - 1 {
+				if args_mm[i_mm].type != args_mm[i_mm + 1].type {
+					diag.add(c.diags, args_mm[i_mm].pos, "Mismatched types in '%s', '%s' vs '%s'", e.name, type_name(&c.program.types, args_mm[i_mm].type), type_name(&c.program.types, args_mm[i_mm + 1].type))
+					return nil
+				}
 			}
 			out := new_expr(c)
 			out.kind = .Min_Max
-			out.type = first.type
+			out.type = args_mm[0].type
 			out.pos = e.pos
 			out.or_index = 1 if call_cb == "max" else 0
-			out.args = make([]^checked.Expr, len(e.args))
-			out.args[0] = first
-			for a, i in e.args[1:] {
-				ca := check_expr_sel_hint(c, e.args, i + 1)
-				if ca == nil {
-					return nil
-				}
-				if !coerce_expr(c, ca, first.type) {
-					diag.add(c.diags, a.pos, "'%s' argument %d has type %s, expected %s", e.name, i + 2, type_name(&c.program.types, ca.type), type_name(&c.program.types, first.type))
-					return nil
-				}
-				out.args[i + 1] = ca
-			}
+			out.args = args_mm
 			return out
 		}
 		if callee_index < 0 && call_cb == "clear_map" {
@@ -31596,6 +31908,24 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 				if pkg_num_bi < best_pkg_bi {
 					best_pkg_bi = pkg_num_bi
 					callee_index = pi_bi
+				}
+			}
+		}
+		if callee_index < 0 {
+			// A `$f: proc(...)` polymorphic parameter bound to a compile-time
+			// procedure value: the body's `f(...)` calls that procedure
+			// directly (the string substitution holds its name).
+			if sv_c, svc_ok := types.lookup_string_subst(&c.program.types, e.name); svc_ok {
+				if pi_c := find_proc(c.program, sv_c); pi_c >= 0 {
+					callee_index = pi_c
+				} else {
+					for _pi_c in 0 ..< len(c.program.procs) {
+						pn_c := c.program.procs[_pi_c].name
+						if pn_c == sv_c || strings.has_suffix(pn_c, fmt.aprintf("$%s", sv_c)) || strings.has_suffix(pn_c, fmt.aprintf("%%%s", sv_c)) {
+							callee_index = _pi_c
+							break
+						}
+					}
 				}
 			}
 		}

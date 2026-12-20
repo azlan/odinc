@@ -5006,7 +5006,37 @@ emit_min_max_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	kind := types.kind_of(tt, expr.type)
 	is_float := kind == .F32 || kind == .F64
 	is128_mm := kind == .I128 || kind == .U128
-	best_temp := alloc_temp(p, 16 if is128_mm else 8)
+	best_temp := alloc_temp(p, 16 if is128_mm || kind == .String else 8)
+	if kind == .String {
+		// Lexicographic compare of the {data, len} headers (string16 by u16 units).
+		emit_expr(p, expr.args[0])
+		emit_store_value_at_rbp(p, expr.type, -i32(best_temp))
+		next_temp_s := alloc_temp(p, 16)
+		is_u16_mm := types.info_of(tt, expr.type).string_encoding == 1
+		for arg in expr.args[1:] {
+			emit_expr(p, arg)
+			emit_store_value_at_rbp(p, expr.type, -i32(next_temp_s))
+			mov_r64_m64(e, .R9, .RBP, -i32(next_temp_s))
+			mov_r64_m64(e, .RCX, .RBP, -i32(next_temp_s) + 8)
+			mov_r64_m64(e, .R8, .RBP, -i32(best_temp))
+			mov_r64_m64(e, .RDX, .RBP, -i32(best_temp) + 8)
+			emit_string_cmp_to_rax(p, is_u16_mm)
+			cmp_r64_imm32(e, .RAX, 0)
+			skip_mm := new_label(p)
+			if expr.or_index == 1 {
+				emit_jcc(p, .LE, skip_mm)
+			} else {
+				emit_jcc(p, .GE, skip_mm)
+			}
+			mov_r64_m64(e, .RAX, .RBP, -i32(next_temp_s))
+			mov_m64_r64(e, .RBP, -i32(best_temp), .RAX)
+			mov_r64_m64(e, .RAX, .RBP, -i32(next_temp_s) + 8)
+			mov_m64_r64(e, .RBP, -i32(best_temp) + 8, .RAX)
+			bind_label(p, skip_mm)
+		}
+		lea_r64_m64(e, .RAX, .RBP, -i32(best_temp))
+		return
+	}
 	if kind == .F16 {
 		emit_expr(p, expr.args[0])
 		emit_f16_to_f32_bits_rax(p)

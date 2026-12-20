@@ -3260,6 +3260,12 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 			te.bitset_underlying = mangled
 		}
 	}
+	if te.anon_bit_backing != nil {
+		rewrite_type(ctx, pkg_index, te.anon_bit_backing, loc)
+	}
+	for w_expr in te.anon_bit_sizes {
+		if w_expr != nil { rewrite_expr(ctx, pkg_index, w_expr, loc) }
+	}
 	if te.kind == .Named {
 		if te.pkg != "" {
 			if target_idx, alias_ok := aliases_for_file(ctx, pkg_index)[te.pkg]; alias_ok {
