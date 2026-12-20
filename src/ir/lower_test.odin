@@ -5927,10 +5927,15 @@ test_pair_values_differential :: proc(t: ^testing.T) {
 	defer delete(tmp_root)
 
 	Config :: struct {
-		name: string,
-		ra:   string,
+		name:   string,
+		ra:     string,
+		passes: string,
 	}
-	configs := []Config{{"linear", "linear"}, {"spill", "spill"}}
+	configs := []Config{
+		{"linear-passes", "linear", "basic"},
+		{"linear-no-passes", "linear", "off"},
+		{"spill-passes", "spill", "basic"},
+	}
 	pair_total := 0
 
 	for c in PAIR_CASES {
@@ -5971,7 +5976,9 @@ test_pair_values_differential :: proc(t: ^testing.T) {
 			defer delete(ssa_bin)
 			ra_flag := fmt.aprintf("-ssa-regalloc:%s", cfg.ra)
 			defer delete(ra_flag)
-			ssa_exit, ssa_out, ssa_err, ssa_ok := run_command([]string{odinc, "build", src_path, "-o", ssa_bin, "-backend:ssa", ra_flag, "-show-timings", "-no-cache"})
+			pass_flag := fmt.aprintf("-ssa-passes:%s", cfg.passes)
+			defer delete(pass_flag)
+			ssa_exit, ssa_out, ssa_err, ssa_ok := run_command([]string{odinc, "build", src_path, "-o", ssa_bin, "-backend:ssa", ra_flag, pass_flag, "-show-timings", "-no-cache"})
 			if !ssa_ok || ssa_exit != 0 {
 				testing.expectf(t, false, "%s (%s): odinc build -backend:ssa failed (%d): %s", c.name, cfg.name, ssa_exit, ssa_err)
 				delete(ssa_out)
