@@ -12225,6 +12225,42 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Writes to a '#soa_split' field of an #soa element reach every column it
+# spans: a whole split field, a swizzle of it, a runtime lane, a compound op;
+# and a fixed #soa constant literal decodes its element fields from the split
+# columns.
+build_and_run soa_split_field_writes 42 'package main
+
+V :: struct { x, y, z: f32 }
+SP :: struct {
+	#soa_split pos: V,
+	#soa_split col: [4]u8,
+	id: i64,
+}
+C :: #soa[2]SP{{{1, 2, 3}, {7, 8, 9, 10}, 11}, {id = 12}}
+
+main :: proc() -> int {
+	s: #soa[4]SP
+	s[2].pos = {10, 20, 30}
+	want := V{10, 20, 30}
+	if s[2].pos != want { return 1 }
+	s[2].pos.z += 3
+	j := 3
+	s[2].col.yx = {1, 2}
+	s[2].col[j] = 99
+	s[2].col += 1
+	want2 := V{10, 20, 33}
+	if s[2].pos != want2 { return 2 }
+	wantcol := [4]u8{3, 2, 1, 100}
+	if s[2].col != wantcol { return 3 }
+	wantid := [2]i64{11, 12}
+	if C.id != wantid { return 4 }
+	c0 := SP{{1, 2, 3}, {7, 8, 9, 10}, 11}
+	if C[0] != c0 { return 5 }
+	if C[1].id != 12 { return 6 }
+	return 42
+}'
+
 # A constant range whose end is before its start is rejected, like the
 # oracle's interval expression check. Runtime-valued empty ranges still run
 # zero times (range_exclusive_and_empty).

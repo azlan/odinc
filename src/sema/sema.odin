@@ -8796,11 +8796,13 @@ decode_const_value_expr :: proc(c: ^Checker, type_id: types.ID, bytes: []u8, off
 	case .Soa:
 		{
 			soa_info_d := types.info_of(tt, type_id)
-			soa_data_d := types.struct_data(tt, type_id)
+			soa_data_d := types.soa_data_current(tt, type_id)
 			out.kind = .Array_Literal
 			n_d := soa_info_d.array_len
 			out.args = make([]^checked.Expr, n_d)
 			elem_base_d := strip_distinct_id(tt, soa_info_d.elem)
+			leaves_d := types.soa_flatten_fields(tt, elem_base_d)
+			defer delete(leaves_d)
 			for i_d in 0 ..< n_d {
 				elem_out_d := new_expr(c)
 				elem_out_d.type = soa_info_d.elem
@@ -8809,8 +8811,30 @@ decode_const_value_expr :: proc(c: ^Checker, type_id: types.ID, bytes: []u8, off
 					edata_d := types.struct_data(tt, elem_base_d)
 					elem_out_d.args = make([]^checked.Expr, len(edata_d.fields))
 					for fld_d, fi_d in edata_d.fields {
-						col_d := soa_data_d.fields[fi_d]
-						elem_out_d.args[fi_d] = decode_const_value_expr(c, fld_d.type, bytes, off + col_d.offset + i_d * types.size_of(tt, fld_d.type))
+						fld_sz_d := types.size_of(tt, fld_d.type)
+						// A '#soa_split' field is stored in several columns:
+						// reassemble its bytes from the leaves covering it.
+						field_bytes := make([]u8, fld_sz_d)
+						defer delete(field_bytes)
+						fld_lo_d := fld_d.offset
+						fld_hi_d := fld_d.offset + fld_sz_d
+						for leaf_d, li_d in leaves_d {
+							if li_d >= len(soa_data_d.fields) {
+								break
+							}
+							col_d := soa_data_d.fields[li_d]
+							lsz_d := types.size_of(tt, leaf_d.type)
+							lo_d := max(leaf_d.elem_offset, fld_lo_d)
+							hi_d := min(leaf_d.elem_offset + lsz_d, fld_hi_d)
+							if lo_d >= hi_d {
+								continue
+							}
+							src_d := off + col_d.offset + i_d * lsz_d + (lo_d - leaf_d.elem_offset)
+							if src_d + (hi_d - lo_d) <= len(bytes) {
+								copy(field_bytes[lo_d - fld_lo_d:hi_d - fld_lo_d], bytes[src_d:src_d + (hi_d - lo_d)])
+							}
+						}
+						elem_out_d.args[fi_d] = decode_const_value_expr(c, fld_d.type, field_bytes, 0)
 					}
 				} else {
 					elem_out_d.kind = .Array_Literal
@@ -9772,10 +9796,25 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 				}
 				if types.kind_of(env.tt, strip_distinct_id(env.tt, soa_info_g.elem)) == .Struct {
 					elem_data_g := types.struct_data(env.tt, strip_distinct_id(env.tt, soa_info_g.elem))
-					for fld_g, fi_g in elem_data_g.fields {
-						col_f := soa_data_g.fields[fi_g]
-						fsz_g := types.size_of(env.tt, fld_g.type)
-						copy(dst[base + col_f.offset + i_g * fsz_g:base + col_f.offset + (i_g + 1) * fsz_g], tmp_g[fld_g.offset:fld_g.offset + fsz_g])
+					elem_base_g := strip_distinct_id(env.tt, soa_info_g.elem)
+					leaves_g := types.soa_flatten_fields(env.tt, elem_base_g)
+					defer delete(leaves_g)
+					for fld_g in elem_data_g.fields {
+						// A '#soa_split' field owns several columns: map the
+						// field's byte range onto the leaves that cover it.
+						fld_lo := fld_g.offset
+						fld_hi := fld_g.offset + types.size_of(env.tt, fld_g.type)
+						for leaf_g, li_g in leaves_g {
+							fsz_g := types.size_of(env.tt, leaf_g.type)
+							lo := max(leaf_g.elem_offset, fld_lo)
+							hi := min(leaf_g.elem_offset + fsz_g, fld_hi)
+							if lo >= hi || li_g >= len(soa_data_g.fields) {
+								continue
+							}
+							col_f := soa_data_g.fields[li_g]
+							dst_off := base + col_f.offset + i_g * fsz_g + (lo - leaf_g.elem_offset)
+							copy(dst[dst_off:dst_off + (hi - lo)], tmp_g[lo:hi])
+						}
 					}
 				} else {
 					elem_info_g := types.info_of(env.tt, strip_distinct_id(env.tt, soa_info_g.elem))

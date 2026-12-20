@@ -3675,6 +3675,12 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_map_index_addr(p, expr)
 			return
 		}
+		if si_dt, off_dt, _, dyn_dt, stride_dt, ok_dt := soa_target(p, expr); ok_dt && dyn_dt != nil {
+			// soa[i].field[j] with a runtime j: select the lane's column.
+			if soa_dynamic_lane_addr(p, si_dt, off_dt, dyn_dt, stride_dt) {
+				return
+			}
+		}
 		if types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.left.type)) == .Soa_Pointer {
 			// ep[i]: lane i of the pointed SOA element (array/simd elem).
 			soa_ty_ix := types.info_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.left.type)).elem
@@ -4448,6 +4454,190 @@ emit_soa_merge :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		emit_copy_bytes(e, fsz_m)
 		emit_jmp(p, done_m)
 		bind_label(p, done_m)
+	}
+}
+
+// soa_target resolves an lvalue expression to the #soa element it addresses
+// and the static byte offset of the final value inside that element: it walks
+// fields and array indices down to the Index into the SOA collection. A
+// non-constant index is returned as `dyn` (scaled by `dyn_stride`); the caller
+// can still resolve it when the lanes it selects are uniform SOA leaves.
+@(private)
+soa_target :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (soa_index: ^checked.Expr, elem_off: int, size: int, dyn: ^checked.Expr, dyn_stride: int, ok: bool) {
+	tt := &p.m.program.types
+	cur := expr
+	off := 0
+	for cur != nil {
+		#partial switch cur.kind {
+		case .Field:
+			off += cur.field_offset
+			cur = cur.left
+		case .Swizzle:
+			if len(cur.args) != 1 {
+				return nil, 0, 0, nil, 0, false
+			}
+			cur = cur.args[0]
+		case .Index:
+			if is_soa_index_base(tt, cur) {
+				return cur, off, types.size_of(tt, expr.type), dyn, dyn_stride, true
+			}
+			if cur.left == nil || cur.right == nil {
+				return nil, 0, 0, nil, 0, false
+			}
+			base_t := cur.left.type
+			if types.kind_of(tt, base_t) == .Pointer {
+				base_t = types.elem_of(tt, base_t)
+			}
+			stride := types.size_of(tt, types.elem_of(tt, base_t))
+			if cur.right.kind == .Int_Literal {
+				off += int(cur.right.int_value) * stride
+			} else {
+				if dyn != nil || types.kind_of(tt, base_t) != .Array {
+					return nil, 0, 0, nil, 0, false
+				}
+				dyn = cur.right
+				dyn_stride = stride
+			}
+			cur = cur.left
+		case:
+			return nil, 0, 0, nil, 0, false
+		}
+	}
+	return nil, 0, 0, nil, 0, false
+}
+
+// soa_dynamic_lane_addr resolves `soa[i].field[j]` (j runtime) to a real column
+// address when the field's lanes are uniform SOA leaves: lane = first leaf + j.
+@(private)
+soa_dynamic_lane_addr :: proc(p: ^Proc_Builder, soa_index: ^checked.Expr, field_off: int, dyn: ^checked.Expr, stride: int) -> bool {
+	e := &p.m.e
+	tt := &p.m.program.types
+	soa_id := soa_index.left.type
+	if types.kind_of(tt, soa_id) == .Pointer {
+		soa_id = types.elem_of(tt, soa_id)
+	}
+	soa_id = strip_distinct_mat(tt, soa_id)
+	info := types.info_of(tt, soa_id)
+	leaves := types.soa_flatten_fields(tt, strip_distinct_mat(tt, info.elem))
+	defer delete(leaves)
+	first := -1
+	for leaf, li in leaves {
+		if leaf.elem_offset == field_off {
+			first = li
+			break
+		}
+	}
+	if first < 0 {
+		return false
+	}
+	// Every lane must be its own leaf of `stride` bytes, in order.
+	nlanes := 0
+	for k := 0; first + k < len(leaves); k += 1 {
+		leaf := leaves[first + k]
+		if leaf.elem_offset != field_off + k * stride || types.size_of(tt, leaf.type) != stride {
+			break
+		}
+		nlanes += 1
+	}
+	if nlanes == 0 {
+		return false
+	}
+	base_slot, idx_slot, _ := emit_soa_setup(p, soa_index)
+	lane_slot := alloc_temp(p, 8)
+	emit_expr(p, dyn)
+	mov_m64_r64(e, .RBP, -i32(lane_slot), .RAX)
+	ok_lane := new_label(p)
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .GE, ok_lane)
+	mov_r32_imm32(e, .RCX, u32(nlanes))
+	emit_bounds_fail_index(p)
+	bind_label(p, ok_lane)
+	ok_high := new_label(p)
+	mov_r64_m64(e, .RAX, .RBP, -i32(lane_slot))
+	cmp_r64_imm32(e, .RAX, u32(nlanes))
+	emit_jcc(p, .L, ok_high)
+	mov_r32_imm32(e, .RCX, u32(nlanes))
+	emit_bounds_fail_index(p)
+	bind_label(p, ok_high)
+	// The columns of a split field need not be evenly spaced (page
+	// staggering, mixed field sizes): dispatch on the lane instead of
+	// assuming one stride.
+	done_l := new_label(p)
+	for k in 0 ..< nlanes {
+		next_l := new_label(p)
+		mov_r64_m64(e, .RAX, .RBP, -i32(lane_slot))
+		cmp_r64_imm32(e, .RAX, u32(k))
+		emit_jcc(p, .NE, next_l)
+		emit_soa_col_addr(p, base_slot, idx_slot, soa_id, first + k)
+		leaf_off := leaves[first + k].elem_offset
+		sub_off := field_off + k * stride - leaf_off
+		if sub_off != 0 {
+			add_r64_imm32(e, .RAX, u32(sub_off))
+		}
+		emit_jmp(p, done_l)
+		bind_label(p, next_l)
+	}
+	xor_r32_r32(e, .RAX, .RAX)
+	bind_label(p, done_l)
+	return true
+}
+
+// soa_multileaf_target reports whether the lvalue covers more than one SOA
+// leaf column (a whole '#soa_split' field, for instance): such a target has no
+// single address, so it is read into a temp and scattered back.
+@(private)
+soa_multileaf_target :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (soa_index: ^checked.Expr, field_off: int, field_size: int, ok: bool) {
+	si, off, size, dyn, _, loc_ok := soa_target(p, expr)
+	if !loc_ok || dyn != nil {
+		return nil, 0, 0, false
+	}
+	tt := &p.m.program.types
+	soa_id := si.left.type
+	if types.kind_of(tt, soa_id) == .Pointer {
+		soa_id = types.elem_of(tt, soa_id)
+	}
+	soa_id = strip_distinct_mat(tt, soa_id)
+	info := types.info_of(tt, soa_id)
+	leaves := types.soa_flatten_fields(tt, strip_distinct_mat(tt, info.elem))
+	defer delete(leaves)
+	n := 0
+	for leaf in leaves {
+		fsz := types.size_of(tt, leaf.type)
+		if leaf.elem_offset < off + size && off < leaf.elem_offset + fsz {
+			n += 1
+		}
+	}
+	if n > 1 {
+		return si, off, size, true
+	}
+	return nil, 0, 0, false
+}
+
+// emit_soa_field_scatter writes the bytes of a field staged at src_slot (a
+// pointer to field_size bytes) into the SOA leaf columns they came from.
+@(private)
+emit_soa_field_scatter :: proc(p: ^Proc_Builder, soa_index: ^checked.Expr, field_off: int, field_size: int, src_slot: int) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	base_slot, idx_slot, soa_id := emit_soa_setup(p, soa_index)
+	info_s := types.info_of(tt, soa_id)
+	elem_base := strip_distinct_mat(tt, info_s.elem)
+	leaves := types.soa_flatten_fields(tt, elem_base)
+	defer delete(leaves)
+	for leaf, li in leaves {
+		fsz := types.size_of(tt, leaf.type)
+		lo := max(leaf.elem_offset, field_off)
+		hi := min(leaf.elem_offset + fsz, field_off + field_size)
+		if lo >= hi {
+			continue
+		}
+		emit_soa_col_addr(p, base_slot, idx_slot, soa_id, li)
+		mov_r64_r64(e, .RCX, .RAX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(src_slot))
+		if lo - field_off != 0 {
+			add_r64_imm32(e, .RAX, u32(lo - field_off))
+		}
+		emit_copy_bytes(e, hi - lo)
 	}
 }
 
@@ -18205,6 +18395,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 
 	case .Assign:
 		// Compute target address once, keep it on the stack, then evaluate RHS.
+		wb_soa, wb_off, wb_size, wb_ok := soa_multileaf_target(p, stmt.lhs)
 		if stmt.lhs.kind == .Index && is_map_expr_type(&p.m.program.types, stmt.lhs.left.type) {
 			emit_map_insert(p, stmt.lhs, stmt.expr)
 		} else if stmt.lhs.kind == .Field && stmt.lhs.bit_width > 0 {
@@ -18272,6 +18463,9 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				lea_r64_m64(e, .RAX, .RBP, -i32(sw_rhs_off) + i32(sw_lane * sw_elem_sz2))
 				emit_copy_bytes(e, sw_elem_sz2)
 			}
+			if wb_ok {
+				emit_soa_field_scatter(p, wb_soa, wb_off, wb_size, sw_base_off)
+			}
 		} else if types.is_simd(&p.m.program.types, stmt.lhs.type) && stmt.assign_op != .Set {
 			op := checked.Binary_Op.Add
 			#partial switch stmt.assign_op {
@@ -18292,6 +18486,9 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			mov_r64_r64(e, .R9, .RAX)
 			mov_r64_m64(e, .R8, .RBP, -i32(assign_t_off))
 			emit_simd_arith_mem(p, op, stmt.lhs.type, .R8, .R9, .R8)
+			if wb_ok {
+				emit_soa_field_scatter(p, wb_soa, wb_off, wb_size, assign_t_off)
+			}
 		} else if types.kind_of(&p.m.program.types, stmt.lhs.type) == .Array && stmt.assign_op != .Set {
 			op := checked.Binary_Op.Add
 			#partial switch stmt.assign_op {
@@ -18314,6 +18511,9 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			mov_r64_r64(e, .R9, .RAX)
 			mov_r64_m64(e, .R8, .RBP, -i32(assign_t_off))
 			emit_array_arith_mem(p, op, stmt.lhs.type, .R8, .R9, .R8)
+			if wb_ok {
+				emit_soa_field_scatter(p, wb_soa, wb_off, wb_size, assign_t_off)
+			}
 		} else if types.kind_of(&p.m.program.types, stmt.lhs.type) == .F16 {
 			assign_f16_off := alloc_temp(p, 8)
 			emit_lvalue_addr(p, stmt.lhs)
@@ -18423,6 +18623,9 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					mov_r64_m64(e, .RCX, .RBP, -i32(assign_a_off)) // destination address
 				}
 				emit_copy_bytes(e, sz_a)
+			}
+			if wb_ok && !direct_a {
+				emit_soa_field_scatter(p, wb_soa, wb_off, wb_size, assign_a_off)
 			}
 		} else if is_float_kind(types.kind_of(&p.m.program.types, stmt.lhs.type)) {
 			lhs_kind := types.kind_of(&p.m.program.types, stmt.lhs.type)
