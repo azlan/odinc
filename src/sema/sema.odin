@@ -40794,7 +40794,11 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			// only for &-loops (a plain slice loop keeps its header copy,
 			// like the reference).
 			iter_by_addr := !iter_soa_col && !iter_soa_col_value && !iter_soa_ptr_direct
-			if iter_by_addr && !stmt.iter_ref && !iter_is_soa && !iter_soa_ep {
+			// A '#soa^' deref ('for v in ep^') stays indexed through the pair:
+			// '__iter_' must hold the pointer for the synthesized '__iter_^'
+			// to type-check, and a by-value copy would lose a '&v' body's
+			// writes. Plain arrays and slices keep the header copy rule.
+			if iter_by_addr && !stmt.iter_ref && !iter_is_soa && !iter_soa_ep && !iter_soa_ptr {
 				ct_ib := coll_t
 				for types.kind_of(&c.program.types, ct_ib) == .Pointer {
 					ct_ib = types.elem_of(&c.program.types, ct_ib)
@@ -40807,6 +40811,11 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			// keep the collection as a value for its length and address each
 			// lane through the element expression instead.
 			reindex_ml := stmt.iter_ref && !iter_is_soa && probe_checked != nil && soa_multileaf_expr(c, probe_checked)
+			if reindex_ml && iter_soa_ptr && !iter_soa_ptr_direct {
+				// 'ep^' is a gathered element, not a place: re-indexing it
+				// would address a copy. Iterate through the pointer instead.
+				reindex_ml = false
+			}
 			if reindex_ml {
 				iter_by_addr = false
 				iter_soa_ep = false
