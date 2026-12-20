@@ -5090,7 +5090,10 @@ main :: proc() -> int {
 		total += soa_collect()
 	}
 	if total != 39 * 64 { return 1 }
-
+	return 42
+}`,
+	},
+	{
 		// Foreign (C ABI) aggregate results: libc div/ldiv/lldiv return a
 		// struct by value (div_t is one integer eightbyte in RAX, ldiv_t and
 		// lldiv_t are two in RAX:RDX), so the C call returns a memory-class
