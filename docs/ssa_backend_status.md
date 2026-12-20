@@ -264,11 +264,16 @@ Covered operations (one-word `Int` and `Float` value classes):
   results as one whole XMM register.
 - wide SIMD (`#simd[N]T` whose size is not 16, including 8-byte vectors) as a
   memory object: locals/parameters/results, literals, whole-value copies,
-  lane indexing, swizzles/shuffles, `simd.extract`/`simd.replace`, and
+  lane indexing, swizzles/shuffles, `simd.extract`/`simd.replace`,
   element-wise add/sub/mul/div/rem/bitwise as unrolled lane loops (plus
-  compound assignment and unary negation). Mask comparisons, shifts,
-  select/reduce, `min`/`max` and bit-gather extract still fall back (see the
-  M8.98 evidence).
+  compound assignment and unary negation), mask comparisons
+  (`simd.lanes_*`), shifts by a vector or scalar count, `simd.select`,
+  horizontal reductions, `simd.min`/`max`, and the bit-gather extracts
+  (see the M8.111 and M8.98 evidence). Remaining fallbacks: f16 `min`/`max`
+  (the direct emitter's f16 arithmetic stores the left operand back), a
+  shift count of float type, `simd.select` whose mask and data lane sizes
+  differ, bit-gather of a set wider than 8 bytes, and 12-byte vectors around
+  calls (SSEUP).
 
 Everything else falls back per procedure to the direct emitter. The fallback
 count is printed with `-show-timings` as
@@ -581,6 +586,83 @@ first) operand into the instruction's memory form; the fold count is reported
 as `folded reload(s)`.
 
 ## Evidence
+
+### M8.111 evidence
+
+**Wide SIMD operations beyond element-wise arithmetic: masks, shifts, select,
+reduce, min/max and bit-gather.**
+
+The M8.98 wide-SIMD round left these as fallbacks. They now lower as unrolled
+lane loops over the memory object, each lane matching the current direct
+emitter's scalar lane sequence:
+
+- mask comparisons (`simd.lanes_eq/ne/lt/le/gt/ge`): load both lanes as
+  scalars, compare, and store an all-ones or zero mask lane of the lane's bit
+  width. Float lanes use IEEE comparisons through `fcmp` (NaN never matches
+  for eq/lt/le/gt/ge and always matches ne, -0.0 equals 0.0 - the direct
+  emitter's `ucomis` + parity dance), f16 lanes widen to f32 first, integer
+  lanes compare with their own signedness. This covers every vector width,
+  including 8-byte vectors and f16/f64 lanes.
+- shifts (`simd.shl/shr` with a vector count or a scalar count): every lane
+  loads zero-extended as its own bit pattern (a signed right shift loads the
+  signed lane type so it sign-extends first), the shift runs at 64 bits, the
+  count is explicitly masked to 63, and the result truncates back to the lane
+  width. The explicit mask is what reproduces the direct emitter: x86 masks a
+  64-bit shift count, while the IR's checked shift semantics zero a count at
+  or above the operand width. A scalar count is converted once and reused for
+  every lane; a 16-byte vector count is materialized into a temp.
+- `simd.select`: starts from the false operand and overwrites whole mask
+  lanes that are non-zero, exactly like the direct emitter (which deliberately
+  copies whole lanes - a b32 mask lane with only a high byte set must not mix
+  two operands byte by byte).
+- horizontal reductions (`simd.reduce_add/mul/min/max/and/or/xor`): float
+  lanes fold with their scalar operations (`min`/`max` as `x < y ? x : y`,
+  which is `minss`/`maxss` including their NaN and equality behavior); integer
+  lanes fold at 64 bits (sign-extended for signed lanes) and truncate to the
+  lane width once at the end; f16 lanes are bit patterns folded as u16, like
+  the direct emitter's integer path.
+- `simd.min`/`max`: float lanes as `minss`/`maxss` (`x < y ? x : y`), integer
+  lanes as a signed/unsigned compare and select keeping the left lane on
+  equality.
+- bit-gather extract (`simd.extract_msbs`/`extract_lsbs`): lane 0 becomes the
+  lowest bit of the result and each later lane the next one up, folding the
+  top or low bit of every lane into a `u64` accumulator that truncates to the
+  bit set's backing size. 16-byte vectors materialize their XMM value into a
+  temp first.
+
+Correct-or-fall-back keeps precise reasons for what stays out: f16
+`min`/`max` (the direct emitter's f16 arithmetic path stores the left operand
+back for min/max - a pre-existing direct-emitter bug, not replicated here),
+`simd.select` whose mask lane size differs from the data lane size (the direct
+emitter copies the data size out of the mask object), bit-gather of a bit set
+wider than 8 bytes (the direct emitter only fills RAX), and a shift count of
+float type.
+
+Evidence:
+
+- `INTERP_CASES` gained `wide_simd_masks_folds`: lane comparisons on 32-byte
+  f32, f64, u64 and f16 vectors and on 8-byte f32 vectors (NaN lanes
+  included), whole-lane select with non-canonical mask lanes, vector and
+  scalar shift counts with signed and unsigned lanes and counts past the lane
+  width, `min`/`max` on float and signed integer lanes, the reductions
+  (including f16 and signed i8 lanes and a NaN fold), and bit-gather extracts
+  on 8-, 16- and 32-byte vectors. It passes interpreted
+  (`test_interp_scalar_cases`) and `test_interp_matches_direct_emitter`
+  builds it with the direct emitter and with `-backend:ssa` under linear scan
+  with and without the IR passes and the all-spilled reference allocator:
+  identical exit status and **zero SSA fallbacks** in all three
+  configurations. `wide_simd_local_ops` and `wide_simd_lanes_abi` still pass
+  unchanged.
+- Oracle agreement: the same computations written with `core:simd`
+  (`extract` instead of lane indexing) print identical values under the
+  official compiler and under odinc with both backends for `select`,
+  `min`/`max`, vector shifts, the signed right shift, the min/max/xor
+  reductions and the bit-gather extracts.
+- `src/ir` 39/39, `src/backend/x64` 96/96.
+
+Not fixed here (pre-existing on mainline): a 16-byte float `simd.reduce`
+(`#simd[4]f32`) crashes the compiler - `enc_vec_reduce` feeds float lanes to
+`emit_load_int_from_mem`, which has no float case.
 
 ### M8.100 evidence
 
