@@ -7343,6 +7343,78 @@ else
 	echo "FAIL odinc_test_mode_threaded_pool: build or first run timed out" >&2
 	fail=$((fail + 1))
 fi
+# expect_assert through the multithreaded runner: the assertion's source
+# location must reach context.assertion_failure_proc intact (a zeroed location
+# made every location-matching expect_assert fail), a negative make length must
+# trap like the reference runtime, and #soa growth must not spin the
+# rollback-stack allocator (a late relayout pass used to re-lay bit_field
+# structs out as ordinary structs whenever an #soa type existed, which could
+# leave the allocator walking a self-referential header chain forever). The
+# produced binary is re-run so a nondeterministic hang fails the case by
+# timeout instead of wedging the suite.
+cat > "$TEST_MODE_DIR/expect_assert.odin" <<'EOF'
+package main
+
+import "base:runtime"
+import "core:c/libc"
+import "core:testing"
+
+V :: struct {x: int, y: u8}
+
+@(test)
+expect_assert_location :: proc(t: ^testing.T) {
+	target := #location(); target.line += 2; target.column = 2
+	testing.expect_assert_from(t, target)
+	assert(false)
+}
+
+@(test)
+expect_assert_message :: proc(t: ^testing.T) {
+	testing.expect_assert(t, "failure")
+	assert(false, "failure")
+}
+
+@(test)
+expect_signal_ill :: proc(t: ^testing.T) {
+	testing.expect_signal(t, libc.SIGILL)
+	libc.raise(libc.SIGILL)
+}
+
+@(test)
+bounds_trap_signal :: proc(t: ^testing.T) {
+	testing.expect_signal(t, libc.SIGILL)
+	_ = make([]u8, -1)
+}
+
+@(test)
+soa_grow :: proc(t: ^testing.T) {
+	soa: #soa[dynamic]V
+	defer delete(soa)
+	for len(soa) < 32 {
+		runtime.inject_at_soa(&soa, len(soa), V{})
+	}
+	testing.expect_value(t, len(soa), 32)
+}
+EOF
+if timeout 60 "$ODIN_BIN" test "$TEST_MODE_DIR/expect_assert.odin" -o "$TEST_MODE_DIR/bin_expect_assert" -keep-executable >/dev/null 2>&1; then
+	ea_ok=1
+	for _ in 1 2 3 4 5; do
+		if ! timeout 10 "$TEST_MODE_DIR/bin_expect_assert" >/dev/null 2>&1; then
+			ea_ok=0
+			break
+		fi
+	done
+	if [ "$ea_ok" = 1 ]; then
+		echo "ok   odinc_test_mode_expect_assert (5/5 clean runs)"
+		pass=$((pass + 1))
+	else
+		echo "FAIL odinc_test_mode_expect_assert: produced binary hung or failed" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL odinc_test_mode_expect_assert: build or first run timed out" >&2
+	fail=$((fail + 1))
+fi
 # A constant chain where every link references the previous one twice used to
 # be re-evaluated without memoization: 2^depth evaluations of the same
 # subtree. An unrelated generic instantiation resolving this file's nested
