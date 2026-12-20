@@ -6,6 +6,7 @@ import "core:strings"
 import "core:time"
 import "core:sys/linux"
 import "../packages"
+import "../parser2"
 
 @(private)
 CACHE_FORMAT_VERSION :: "odinc-cache-v3"
@@ -247,6 +248,14 @@ compiler_fingerprint :: proc() -> packages.Fingerprint {
 	}
 	if exe_path, err := os.get_executable_path(context.allocator); err == nil && exe_path != "" {
 		packages.fingerprint_add_string(&fp, exe_path)
+	}
+	// -define:NAME=VALUE changes what #config lowers to, hence the AST and
+	// everything checked or emitted from it: it is part of the build identity
+	// (cache keys, interface/emission records, daemon socket and session names).
+	for d in parser2.config_defines_slice() {
+		packages.fingerprint_add_string(&fp, "define")
+		packages.fingerprint_add_string(&fp, d.name)
+		packages.fingerprint_add_string(&fp, d.value)
 	}
 	return fp
 }

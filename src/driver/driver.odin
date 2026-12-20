@@ -39,6 +39,13 @@ set_lazy_bodies :: proc(enabled: bool) {
 	packages.lazy_bodies_enabled = enabled
 }
 
+// add_define records a `-define:NAME=VALUE` command-line entry. The frontend
+// folds it into `#config(NAME, default)` while lowering (see
+// src/parser2/defines.odin), and the cache key includes the table.
+add_define :: proc(name, value: string) {
+	parser2.add_define(name, value)
+}
+
 @(private)
 parse_main_file :: proc(file: ^src.File, diags: ^diag.List) -> (^ast.File, bool) {
 	// parser2 consumes the official-shaped lexer2 stream directly (comments

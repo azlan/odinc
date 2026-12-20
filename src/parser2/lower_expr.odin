@@ -823,7 +823,19 @@ lower_basic_directive_call :: proc(l: ^Lower, callee: ^Node, args: []^Node) -> ^
 		return e
 	case "config":
 		if len(args) > 1 {
-			return lower_expr(l, args[len(args) - 1])
+			def := lower_expr(l, args[len(args) - 1])
+			// `#config(NAME, default)`: a -define:NAME=VALUE on the command
+			// line wins over the default. The define's text is interpreted
+			// against the default's lowered shape, like the official
+			// checker's check_config_define_value.
+			if len(args) == 2 && args[0] != nil && args[0].kind == .Ident {
+				if text, found := define_lookup(args[0].text); found {
+					if v := define_value_expr(l, def, text, int(callee.begin)); v != nil {
+						return v
+					}
+				}
+			}
+			return def
 		}
 		return nil
 	case "load":

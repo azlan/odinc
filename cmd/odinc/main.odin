@@ -50,6 +50,38 @@ apply_lazy_bodies_arg :: proc(arg: string) -> bool {
 	return true
 }
 
+// apply_define_arg consumes "-define:NAME=VALUE": the value stays textual and
+// is interpreted against each `#config(NAME, default)` default's type. Bool,
+// integer and string values are all supported.
+apply_define_arg :: proc(arg: string) -> bool {
+	if !strings.has_prefix(arg, "-define:") {
+		return false
+	}
+	rest := arg[len("-define:"):]
+	eq := strings.index_byte(rest, '=')
+	if eq <= 0 {
+		fmt.eprintfln("odinc: expected -define:NAME=VALUE, got %q", arg)
+		os.exit(2)
+	}
+	driver.add_define(rest[:eq], rest[eq + 1:])
+	return true
+}
+
+// apply_noop_arg accepts official CLI flags that do not change what odinc
+// produces: vet/style diagnostics it does not model, the unused-defineables
+// warning (odinc never warns about them), and microarchitecture selection
+// (odinc targets the host x86-64 baseline).
+apply_noop_arg :: proc(arg: string) -> bool {
+	switch arg {
+	case "-vet", "-strict-style", "-ignore-unused-defineables", "-no-rpath":
+		return true
+	}
+	if strings.has_prefix(arg, "-microarch:") {
+		return true
+	}
+	return false
+}
+
 apply_env :: proc() {
 	if v, ok := os.lookup_env("ODINC_LAZY_BODIES", context.allocator); ok && v != "" {
 		switch v {
@@ -213,6 +245,10 @@ main :: proc() {
 				i += 1
 			} else if apply_lazy_bodies_arg(arg) {
 				i += 1
+			} else if apply_define_arg(arg) {
+				i += 1
+			} else if apply_noop_arg(arg) {
+				i += 1
 			} else if arg == "-file" {
 				// A file argument is always a self-contained package in odinc,
 				// so the official flag is accepted as a no-op.
@@ -292,6 +328,10 @@ main :: proc() {
 				i += 1
 			} else if apply_lazy_bodies_arg(arg) {
 				i += 1
+			} else if apply_define_arg(arg) {
+				i += 1
+			} else if apply_noop_arg(arg) {
+				i += 1
 			} else if arg == "-keep-executable" {
 				keep_exec = true
 				i += 1
@@ -358,6 +398,10 @@ main :: proc() {
 				show_timings = true
 				i += 1
 			} else if apply_lazy_bodies_arg(arg) {
+				i += 1
+			} else if apply_define_arg(arg) {
+				i += 1
+			} else if apply_noop_arg(arg) {
 				i += 1
 			} else if arg == "-file" {
 				// A file argument is always a self-contained package in odinc,
