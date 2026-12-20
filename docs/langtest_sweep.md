@@ -14,7 +14,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 
 | suite | classification | detail |
 | --- | --- | --- |
-| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 36 the merged harness source has 9 check errors left (14 before round 36, 82 before round 35, 456 before round 31; measured with `ODINC_NO_CACHE=1`). All 9 are the skipped clusters (unroll tail, range selectors, `#branch_location`). The subset does not yet build end to end, so no pass count is quoted. |
+| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 37 the merged harness source still has 9 check errors left (all skipped clusters: unroll tail, range selectors, `#branch_location`; 82 before round 35). Round 37 fixed runtime bit_set bugs instead: wide (>16-byte) bit_sets now use MEMORY-class ABI and per-lane ops, so `card()` and wide binary ops produce correct values. The subset does not yet build end to end, so no pass count is quoted. |
 | `tests/issues` | **mixed** | 284 directories processed (round 16 re-run): 108 PASS, 78 PASS (both reject), 53 OUR_BUILD_FAIL, 35 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
@@ -547,6 +547,17 @@ Remaining runtime gaps in this area (not check errors): `card()` on
 array-backed bit_sets reads garbage through the generic instantiation's
 transmute-via-type-const path, and wide bit_set equality/binary ops
 compare incorrectly past 16 bytes.
+
+### Round 37 (wide bit_set runtime)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 124 | `card(s)` garbage, `s` a 256-bit array-backed bit_set passed by value (direct transmute in caller correct) | >16-byte bit_sets were classified as single-register scalars: staging/caller/callee copied one word, returns never wrote the sret buffer, so lanes past the first were uninitialized | classify >16-byte bit_sets as MEMORY (stack params, sret returns); copy whole values in staging, caller placement and callee spill; wide returns copy through the sret buffer in both return paths |
+| 125 | `a | b`, `a &~ b`, `a == b`, `a <= b` on 256-bit bit_sets garbage/segfault | binary ops only had a 128-bit (16-byte) path; wider sets fell into the scalar path | per-lane wide binary emission (arithmetic, equality, subset ordering) over temp copies |
+
+e2e regression: `wide_bit_set_ops_and_card`. The remaining `card()` and
+wide-op results now match the oracle; wide bit_set complement (round 36)
+also verified against the oracle including gap-element masking.
 
 Remaining in the merged program after round 35 (14): the skipped clusters
 below plus the merged-context name-registration cluster fixed in round 36.
