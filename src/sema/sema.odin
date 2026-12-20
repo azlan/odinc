@@ -21360,6 +21360,26 @@ index_base_is_map :: proc(tt: ^types.Table, e: ^checked.Expr) -> bool {
 	return types.kind_of(tt, lt) == .Map
 }
 
+// simd_selection_base reports whether the base of a selection denotes a #simd
+// value (directly or through one pointer level). A #simd lane has no
+// addressable storage: it is read as a value and written with simd.replace.
+// A multi-pointer to a vector is different - it indexes memory, like any other
+// multi-pointer - so it is not covered.
+@(private)
+simd_selection_base :: proc(tt: ^types.Table, type_id: types.ID) -> bool {
+	t := type_id
+	for types.is_distinct(tt, t) {
+		t = types.elem_of(tt, t)
+	}
+	if types.kind_of(tt, t) == .Pointer {
+		t = types.elem_of(tt, t)
+		for types.is_distinct(tt, t) {
+			t = types.elem_of(tt, t)
+		}
+	}
+	return types.kind_of(tt, t) == .Simd
+}
+
 // is_place mirrors the reference's Addressing_Variable family: an expression
 // with storage that selections can propagate through. A map element is not a
 // place (it is a copy), even though a map index is an assignment target of its
@@ -21385,6 +21405,10 @@ is_place :: proc(tt: ^types.Table, e: ^checked.Expr) -> bool {
 		if e.left == nil {
 			return false
 		}
+		// A #simd lane is not addressable storage.
+		if simd_selection_base(tt, e.left.type) {
+			return false
+		}
 		// A field selected through a pointer is implicitly dereferenced.
 		ek_f := types.kind_of(tt, e.left.type)
 		if ek_f == .Pointer || ek_f == .Soa_Pointer {
@@ -21399,6 +21423,15 @@ is_place :: proc(tt: ^types.Table, e: ^checked.Expr) -> bool {
 			return false
 		}
 		if index_base_is_map(tt, e) {
+			return false
+		}
+		// A #simd lane is not addressable storage, including through a
+		// pointer to a vector (which the index check wraps in a conversion
+		// to a multi-pointer).
+		if simd_selection_base(tt, e.left.type) {
+			return false
+		}
+		if e.left.kind == .Conversion && e.left.left != nil && simd_selection_base(tt, e.left.left.type) {
 			return false
 		}
 		if types.kind_of(tt, e.left.type) == .Pointer || types.kind_of(tt, e.left.type) == .Soa_Pointer {
@@ -21429,6 +21462,11 @@ is_place :: proc(tt: ^types.Table, e: ^checked.Expr) -> bool {
 		return false
 	case .Swizzle:
 		if len(e.args) == 0 {
+			return false
+		}
+		// A multi-lane #simd swizzle is a computed vector value, not a place:
+		// write it with simd.replace (an array swizzle stays assignable).
+		if simd_selection_base(tt, e.args[0].type) {
 			return false
 		}
 		return is_place(tt, e.args[0])
@@ -28431,9 +28469,10 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 			}
 			if types.kind_of(&c.program.types, dyn_type_f) == .Dynamic {
 				// The reference exposes only the allocator as a field of a
-				// dynamic array; data/len/cap have no field (use raw_data,
-				// len and cap instead).
-				if e.name == "allocator" {
+				// dynamic array (a fixed-capacity one has no allocator at
+				// all); data/len/cap have no field (use raw_data, len and
+				// cap instead).
+				if e.name == "allocator" && !types.info_of(&c.program.types, dyn_type_f).is_fixed_cap {
 					out := new_expr(c)
 					out.kind = .Field
 					out.pos = e.pos

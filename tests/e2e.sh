@@ -591,11 +591,11 @@ main :: proc() -> int {
 	// SSEUP in a register tuple: the 16-byte vector is SSE + SSEUP in XMM0
 	// (the empty second result adds no eightbyte).
 	gg, _ := c_sv2d()
-	if gg.v[0] != 1.25 || gg.v[1] != 2.5 { return 14 }
+	if simd_extract(gg.v, 0) != 1.25 || simd_extract(gg.v, 1) != 2.5 { return 14 }
 	// SSEUP inside a MEMORY-class tuple: the callee writes the C image
 	// through the hidden pointer and each result is scattered from it.
 	hh, hb := c_v_u32()
-	if hh.v[0] != 1.25 || hh.v[1] != 2.5 || hb != 7 { return 15 }
+	if simd_extract(hh.v, 0) != 1.25 || simd_extract(hh.v, 1) != 2.5 || hb != 7 { return 15 }
 	return 0
 }
 ODIN_EOF
@@ -910,7 +910,7 @@ run_cases :: proc() -> int {
 	if c_exhaust_int(1, 2, 3, 4, 5, 6, P2{7, 8}) != 729 { return 18 }
 	if c_exhaust_sse(1, 2, 3, 4, 5, 6, 7, 8, D2{0.5, 0.25}) != 86.25 { return 19 }
 	v := c_id_v4f(V4F{5, 6, 7, 8})
-	if v[2] != 7 { return 20 }
+	if simd_extract(v, 2) != 7 { return 20 }
 	a := c_make_a16(77)
 	if a.a != 77 { return 21 }
 	raw := transmute([16]u8)a
@@ -920,7 +920,7 @@ run_cases :: proc() -> int {
 	if c_va_p2(0, P2{3, 4}, f64(2.0)) != 9 { return 24 }
 	if c_va_d2(0, D2{1.5, 0.25}) != 15 { return 25 }
 	sv := c_make_sv2d(1.5, 2.5)
-	if sv.v[0] != 1.5 || sv.v[1] != 2.5 { return 26 }
+	if simd_extract(sv.v, 0) != 1.5 || simd_extract(sv.v, 1) != 2.5 { return 26 }
 	if c_sum_sv2d(SV2D{{3.5, 4.5}}) != 8.0 { return 27 }
 	if c_sum_fv2d(FV2D{1.0, {2.0, 3.0}}) != 6.0 { return 28 }
 	if c_sum_v2df(V2DF{{1.0, 2.0}, 3.0}) != 6.0 { return 29 }
@@ -4445,7 +4445,7 @@ main :: proc() -> int {
 	v := #simd[4]f16{1.0, 2.0, 3.0, 4.0}
 	w := #simd[4]f16{0.5, 0.5, 0.5, 0.5}
 	u := v + w
-	if u[0] != 1.5 || u[3] != 4.5 { return 10 }
+	if simd_extract(u, 0) != 1.5 || simd_extract(u, 3) != 4.5 { return 10 }
 	return 43
 }'
 
@@ -7526,11 +7526,11 @@ f16_checks :: proc() -> int {
 	if !(a == b) { return 2 }
 	if a == c { return 3 }
 	eq := simd.lanes_eq(a, c)
-	if eq[7] != 0 || eq[0] == 0 { return 4 }
+	if simd.extract(eq, 7) != 0 || simd.extract(eq, 0) == 0 { return 4 }
 	lt := simd.lanes_lt(a, c)
-	if lt[0] != 0 || lt[7] == 0 { return 5 }
+	if simd.extract(lt, 0) != 0 || simd.extract(lt, 7) == 0 { return 5 }
 	sel := simd.select(lt, a, c)
-	if sel[7] != 8 || sel[0] != 1 { return 6 }
+	if simd.extract(sel, 7) != 8 || simd.extract(sel, 0) != 1 { return 6 }
 	return 0
 }
 
@@ -9498,11 +9498,13 @@ main :: proc() -> int {
 	c.zyx.xy = {9, 8}
 	if c[0] != 1 || c[1] != 8 || c[2] != 9 || c[3] != 4 { return 3 }
 	s := #simd[4]f32{1, 2, 3, 4}
-	s.xy = #simd[2]f32{7, 6}
-	if s.x != 7 || s.y != 6 || s.z != 3 { return 4 }
+	s = simd_replace(s, 0, 7)
+	s = simd_replace(s, 1, 6)
+	if simd_extract(s, 0) != 7 || simd_extract(s, 1) != 6 || simd_extract(s, 2) != 3 { return 4 }
 	w := #simd[8]f32{1, 2, 3, 4, 5, 6, 7, 8}
-	w.zw = #simd[2]f32{9, 10}
-	if w.z != 9 || w.w != 10 || w.x != 1 { return 5 }
+	w = simd_replace(w, 2, 9)
+	w = simd_replace(w, 3, 10)
+	if simd_extract(w, 2) != 9 || simd_extract(w, 3) != 10 || simd_extract(w, 0) != 1 { return 5 }
 	x := [4]f32{1, 2, 3, 4}
 	p := &x
 	p.xy, p.zw = p.zw, p.xy
@@ -10824,16 +10826,16 @@ main :: proc() -> int {
     a := #simd[4]i32{1,2,3,4}
     b := #simd[4]i32{10,20,30,40}
     s := simd_add(a, b)
-    if s[0] != 11 || s[3] != 44 { return 1 }
+    if simd_extract(s, 0) != 11 || simd_extract(s, 3) != 44 { return 1 }
     if simd_reduce_add(s) != 110 { return 2 }
     m := simd_extract_lsbs(#simd[4]u8{1,0,1,1})
     if !(0 in m) || (1 in m) || !(2 in m) || !(3 in m) { return 3 }
     idx := simd_indices(#simd[4]i32)
-    if idx[2] != 2 { return 4 }
+    if simd_extract(idx, 2) != 2 { return 4 }
     sel := simd_select(#simd[4]bool{true,false,true,false}, a, b)
-    if sel[0] != 1 || sel[1] != 20 { return 5 }
+    if simd_extract(sel, 0) != 1 || simd_extract(sel, 1) != 20 { return 5 }
     sw := simd_runtime_swizzle(a, #simd[4]i32{3,2,1,0})
-    if sw[0] != 4 || sw[3] != 1 { return 6 }
+    if simd_extract(sw, 0) != 4 || simd_extract(sw, 3) != 1 { return 6 }
     x: int = 40
     if atomic_add(&x, 2) != 40 || x != 42 { return 7 }
     unaligned_store(cast(rawptr)&x, 42)
@@ -11417,9 +11419,9 @@ main :: proc() -> int {
 	a := #simd[4]u32{1, 2, 3, 4}
 	sh := #simd[4]u32{4, 8, 12, 16}
 	b := simd_shl(a, sh)
-	if b[0] != 16 || b[1] != 512 || b[2] != 12288 || b[3] != 262144 { return 1 }
+	if simd_extract(b, 0) != 16 || simd_extract(b, 1) != 512 || simd_extract(b, 2) != 12288 || simd_extract(b, 3) != 262144 { return 1 }
 	c := simd_shr(b, sh)
-	if c[0] != 1 || c[1] != 2 || c[2] != 3 || c[3] != 4 { return 2 }
+	if simd_extract(c, 0) != 1 || simd_extract(c, 1) != 2 || simd_extract(c, 2) != 3 || simd_extract(c, 3) != 4 { return 2 }
 	return 42
 }'
 
@@ -18016,7 +18018,7 @@ main :: proc() -> int {
 build_and_run simd_dynamic_len 1 'package main
 main :: proc() -> int {
 	a := #simd[?]i32{1, 2, 3, 4}
-	return int(a.x)
+	return int(simd_extract(a, 0))
 }'
 
 # Bit set ordering compares by subset/superset, not by the backing bits.
@@ -21271,6 +21273,54 @@ S :: struct { a: int }
 main :: proc() {
 	p := new(S)
 	_ = &intrinsics.volatile_load(p).a
+}'
+
+# #simd lanes are not addressable storage: [i] and .x/.xy cannot be assignment
+# targets (assign, compound assign, address-of), on values and pointers alike.
+# Reads stay legal - the lane is read as a value - and multi-pointers to
+# vectors index memory like any other multi-pointer. Lanes are written with
+# simd.replace.
+expect_reject simd_index_assign "Cannot assign to 'v\\[0\\]'" 'package main
+main :: proc() { v: #simd[4]int; v[0] = 1; _ = v }'
+
+expect_reject simd_index_compound_assign "Cannot assign to 'v\\[0\\]'" 'package main
+main :: proc() { v: #simd[4]int; v[0] += 1; _ = v }'
+
+expect_reject simd_index_address "Cannot take the pointer address of 'v\\[0\\]'" 'package main
+main :: proc() { v: #simd[4]int; p := &v[0]; _ = p }'
+
+expect_reject simd_pointer_index_assign "Cannot assign to 'p\\[0\\]'" 'package main
+main :: proc() { v: #simd[4]int; p := &v; p[0] = 1; _ = v }'
+
+expect_reject simd_field_assign "Cannot assign to 'v\\.x'" 'package main
+main :: proc() { v: #simd[4]int; v.x = 1; _ = v }'
+
+expect_reject simd_field_compound_assign "Cannot assign to 'v\\.x'" 'package main
+main :: proc() { v: #simd[4]int; v.x += 1; _ = v }'
+
+expect_reject simd_swizzle_assign "Cannot assign to 'v\\.xy'" 'package main
+main :: proc() { v: #simd[4]int; v.xy = 1; _ = v }'
+
+expect_reject simd_field_address "Cannot take the pointer address of 'v\\.x'" 'package main
+main :: proc() { v: #simd[4]int; p := &v.x; _ = p }'
+
+build_and_run simd_lane_reads 42 'package main
+
+main :: proc() -> int {
+	v := #simd[4]int{1, 2, 3, 4}
+	if v[0] != 1 || v[3] != 4 { return 1 }
+	if v.x != 1 || v.w != 4 { return 2 }
+	xy := v.xy
+	if xy[0] != 1 || xy[1] != 2 { return 3 }
+	w := simd_replace(v, 2, 9)
+	if w.z != 9 { return 4 }
+	arr: [2]#simd[4]int
+	mp := raw_data(arr[:])
+	mp[0] = #simd[4]int{9, 9, 9, 9}
+	if mp[0][1] != 9 { return 5 }
+	m: matrix[2, 2]f32 = {1, 2, 3, 4}
+	if m[0][0] != 1 || m[0].x != 1 { return 6 }
+	return 42
 }'
 
 # A dynamic array has no data/len/cap fields (the reference only exposes the

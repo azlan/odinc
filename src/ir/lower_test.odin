@@ -974,7 +974,7 @@ mk :: #force_no_inline proc(k: f32) -> S {
 	s.m = transmute(matrix[2, 2]f32)[4]f32{k, 1, 2, 3}
 	s.q = transmute(quaternion128)[4]f32{k, 5, 6, 7}
 	s.v = #simd[4]f32{k, 8, 9, 10}
-	for i in 0 ..< 8 { s.w[i] = k + f32(i) }
+	s.w = #simd[8]f32{k, k + 1, k + 2, k + 3, k + 4, k + 5, k + 6, k + 7}
 	s.a = [2]#simd[4]i32{#simd[4]i32{1, 2, 3, 4}, #simd[4]i32{5, 6, 7, 8}}
 	return s
 }
@@ -2223,8 +2223,8 @@ main :: proc() -> int {
 main :: proc() -> int {
 	v := #simd[8]f32{1, 2, 3, 4, 5, 6, 7, 8}
 	w := v
-	w[0] = 10
-	w[3] -= 1
+	w = simd_replace(w, 0, 10)
+	w = simd_replace(w, 3, simd_extract(w, 3) - 1)
 	sum := v + w
 	if sum[0] != 11 { return 1 }
 	if sum[3] != 7 { return 2 }
@@ -2236,9 +2236,7 @@ main :: proc() -> int {
 	quot := #simd[8]f32{2, 4, 6, 8, 10, 12, 14, 16} / #simd[8]f32{2, 2, 2, 2, 2, 2, 2, 2}
 	if quot[0] != 1 || quot[7] != 8 { return 6 }
 	acc := f32(0)
-	for i in 0 ..< 8 {
-		w[i] = f32(i)
-	}
+	w = #simd[8]f32{0, 1, 2, 3, 4, 5, 6, 7}
 	for i in 0 ..< 8 {
 		acc += w[i]
 	}
