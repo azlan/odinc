@@ -674,6 +674,62 @@ fixup_location_stmt :: proc(stmt: ^ast.Stmt, file: ^source.File, procs: []ast.Pr
 	}
 }
 
+// expr_has_ident reports whether e names anything. A compound constant that
+// contains a name is left for sema: only sema knows whether the name is a
+// polymorphic parameter shadowing a package-level constant.
+expr_has_ident :: proc(e: ^ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Ident {
+		return true
+	}
+	if expr_has_ident(e.left) || expr_has_ident(e.right) || expr_has_ident(e.low) || expr_has_ident(e.high) {
+		return true
+	}
+	for a in e.args {
+		if expr_has_ident(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// expr_refs_poly_scope reports whether e names a polymorphic parameter that is
+// in scope, so a parse-time constant fold must not resolve the name against a
+// package-level constant of the same name (`[3*N]int` in a `proc($N: int)` body
+// with a global `N`).
+expr_refs_poly_scope :: proc(p: ^Helper, e: ^ast.Expr) -> bool {
+	if e == nil || len(p.poly_scope) == 0 {
+		return false
+	}
+	#partial switch e.kind {
+	case .Ident:
+		name := e.name
+		for pn in p.poly_scope {
+			if pn == name {
+				return true
+			}
+			if len(pn) > 0 && pn[0] == '$' && pn[1:] == name {
+				return true
+			}
+			if len(name) > 0 && name[0] == '$' && name[1:] == pn {
+				return true
+			}
+		}
+	}
+	if expr_refs_poly_scope(p, e.left) || expr_refs_poly_scope(p, e.right) ||
+	   expr_refs_poly_scope(p, e.low) || expr_refs_poly_scope(p, e.high) {
+		return true
+	}
+	for a in e.args {
+		if expr_refs_poly_scope(p, a) {
+			return true
+		}
+	}
+	return false
+}
+
 eval_parser_const_int :: proc(p: ^Helper, e: ^ast.Expr) -> (int, bool) {
 	if e == nil {
 		return 0, false

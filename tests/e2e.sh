@@ -15924,6 +15924,24 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A `$N` parameter shadows a package-level constant of the same name in array
+# lengths: `[2*N]` is resolved per instantiation, never folded at parse time.
+build_and_run poly_param_array_len_shadowing 0 'package main
+N :: 1024
+f :: proc($N: int) -> [2 * N]int {
+	a: [2 * N]int
+	_ = a
+	b: [N + 1]int
+	_ = b
+	return [2 * N]int{}
+}
+main :: proc() -> int {
+	r := f(5)
+	if len(r) != 10 { return 1 }
+	if f(3) != ([6]int{}) { return 2 }
+	return 0
+}'
+
 # A nested generic procedure adapts to a concrete procedure parameter,
 # directly and through proc-group scoring.
 build_and_run nested_generic_proc_value 0 'package main

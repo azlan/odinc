@@ -16792,6 +16792,133 @@ expr_has_poly_ref :: proc(e: ^ast.Expr) -> bool {
 	return false
 }
 
+// poly_name_eq compares a declared polymorphic parameter name with a
+// reference, ignoring the optional leading '$' on either side.
+@(private)
+poly_name_eq :: proc(a, b: string) -> bool {
+	aa := a
+	bb := b
+	if len(aa) > 0 && aa[0] == '$' {
+		aa = aa[1:]
+	}
+	if len(bb) > 0 && bb[0] == '$' {
+		bb = bb[1:]
+	}
+	return aa == bb
+}
+
+// name_is_poly_param reports whether `name` is a polymorphic parameter of the
+// procedure being checked (declared, or currently substituted). Unlike
+// expr_has_poly_ref this recognizes bare references: the parser only marks
+// type-position references with '$', so `[3*N]int` in a `proc($N: int)` body
+// names the poly parameter as a plain `N`.
+@(private)
+name_is_poly_param :: proc(c: ^Checker, name: string) -> bool {
+	if c.procedure != nil {
+		for pn in c.procedure.poly_names {
+			if poly_name_eq(pn, name) {
+				return true
+			}
+		}
+		for pn in c.procedure.int_poly_names {
+			if poly_name_eq(pn, name) {
+				return true
+			}
+		}
+	}
+	if _, ok := types.lookup_int_subst(&c.program.types, name); ok {
+		return true
+	}
+	if _, ok := types.lookup_subst(&c.program.types, name); ok {
+		return true
+	}
+	return false
+}
+
+// expr_names_poly is expr_has_poly_ref extended with the live procedure's
+// polymorphic parameter names (see name_is_poly_param).
+@(private)
+expr_names_poly :: proc(c: ^Checker, e: ^ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Ident && name_is_poly_param(c, e.name) {
+		return true
+	}
+	if expr_names_poly(c, e.left) || expr_names_poly(c, e.right) || expr_names_poly(c, e.low) || expr_names_poly(c, e.high) {
+		return true
+	}
+	for a in e.args {
+		if expr_names_poly(c, a) {
+			return true
+		}
+	}
+	return false
+}
+
+// expr_names_local reports whether e names a value of the live scope: those
+// are the only lengths the scoped snapshot exists for (round 11).
+@(private)
+expr_names_local :: proc(c: ^Checker, e: ^ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Ident && scopes_lookup(&c.scopes, e.name) >= 0 {
+		return true
+	}
+	if type_expr_names_local(c, e.type_expr) {
+		return true
+	}
+	if expr_names_local(c, e.left) || expr_names_local(c, e.right) || expr_names_local(c, e.low) || expr_names_local(c, e.high) {
+		return true
+	}
+	for a in e.args {
+		if expr_names_local(c, a) {
+			return true
+		}
+	}
+	return false
+}
+
+// type_expr_names_local is expr_names_local over a type expression: a value
+// named by `type_of(v)`, `[len(v)]T` or `size_of(v)` sits in the type tree.
+@(private)
+type_expr_names_local :: proc(c: ^Checker, te: ^ast.Type_Expr) -> bool {
+	if te == nil {
+		return false
+	}
+	if te.kind == .Named && scopes_lookup(&c.scopes, te.name) >= 0 {
+		return true
+	}
+	if expr_names_local(c, te.array_len_expr) {
+		return true
+	}
+	if type_expr_names_local(c, te.elem) || type_expr_names_local(c, te.key_elem) || type_expr_names_local(c, te.bitset_underlying_te) || type_expr_names_local(c, te.anon_bit_backing) || type_expr_names_local(c, te.when_else) {
+		return true
+	}
+	for ta in te.type_args {
+		if type_expr_names_local(c, ta) {
+			return true
+		}
+	}
+	for &pr in te.proc_params {
+		if type_expr_names_local(c, pr.type_expr) {
+			return true
+		}
+	}
+	for &pr in te.proc_returns {
+		if type_expr_names_local(c, pr.type_expr) {
+			return true
+		}
+	}
+	for &fld in te.anon_fields {
+		if type_expr_names_local(c, fld.type_expr) {
+			return true
+		}
+	}
+	return false
+}
+
 @(private)
 find_array_len_enum :: proc(tt: ^types.Table, name: string) -> types.ID {
 	if name == "" || name == "?" {
@@ -17742,6 +17869,11 @@ eval_array_len_scoped :: proc(c: ^Checker, e: ^ast.Expr) -> (int, bool) {
 		}
 		return 0, false
 	case .Ident:
+		// A polymorphic substitution is in effect for exactly this name: it
+		// shadows any package-level constant of the same name.
+		if iv_s, iv_s_ok := types.lookup_int_subst(&c.program.types, e.name); iv_s_ok {
+			return iv_s, true
+		}
 		if c.const_env != nil {
 			if ci := find_const(c.const_env, e.name); ci >= 0 {
 				if resolve_const(c.const_env, ci) {
@@ -18098,10 +18230,15 @@ scoped_expr_prime_int :: proc(c: ^Checker, e: ^ast.Expr, added: ^[dynamic]uintpt
 	if e == nil {
 		return
 	}
-	if expr_has_poly_ref(e) {
+	if expr_has_poly_ref(e) || expr_names_poly(c, e) {
 		// A polymorphic length is resolved per instantiation by
 		// resolve_array_len (from the substitution stack), never from a
 		// scope snapshot.
+		return
+	}
+	if !expr_names_local(c, e) {
+		// Nothing in the length names a value of the live scope: it resolves
+		// through constants (and poly substitutions) in resolve_array_len.
 		return
 	}
 	key := uintptr(e)
@@ -18121,7 +18258,7 @@ try_scoped_array_len :: proc(c: ^Checker, te: ^ast.Type_Expr) {
 		// safe when it cannot differ between generic instantiations; a
 		// polymorphic length (e.g. [size_of($T)]u8) is re-evaluated per
 		// instantiation by resolve_array_len.
-		if expr_has_poly_ref(te.array_len_expr) {
+		if expr_has_poly_ref(te.array_len_expr) || expr_names_poly(c, te.array_len_expr) {
 			return
 		}
 		if v, vok := eval_array_len_scoped(c, te.array_len_expr); vok {

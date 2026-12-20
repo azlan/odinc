@@ -1307,7 +1307,10 @@ lower_array_literal_elems :: proc(l: ^Lower, elems: []^Node, keep_keys := true) 
 			continue
 		}
 		lo_expr := lower_expr(l, key_node)
-		lo, lo_ok := parser_const_int(l, lo_expr)
+		lo, lo_ok := 0, false
+		if !expr_refs_poly_scope(&l.helper, lo_expr) {
+			lo, lo_ok = parser_const_int(l, lo_expr)
+		}
 		if !keep_keys && lo_ok && lo >= 0 && !has_symbolic {
 			slot := lo
 			occupied := slot < len(args) && args[slot] != nil

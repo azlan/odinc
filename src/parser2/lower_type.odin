@@ -487,13 +487,15 @@ lower_array_count :: proc(l: ^Lower, n: ^Node, te: ^ast.Type_Expr, is_cols: bool
 			expr = expr.low
 		}
 	}
-	if v, ok := parser_const_int(l, expr); ok {
-		if is_cols {
-			te.mat_cols = v
-		} else {
-			te.array_len = v
+	if !expr_has_ident(expr) {
+		if v, ok := parser_const_int(l, expr); ok {
+			if is_cols {
+				te.mat_cols = v
+			} else {
+				te.array_len = v
+			}
+			return
 		}
-		return
 	}
 	if is_cols {
 		te.mat_cols_expr = expr

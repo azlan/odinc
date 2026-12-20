@@ -875,7 +875,7 @@ nested_const_marker :: proc(l: ^Lower, n: ^Node, count: int) -> ^ast.Stmt {
 				}
 			}
 		}
-		if cd.expr != nil {
+		if cd.expr != nil && !expr_refs_poly_scope(&l.helper, cd.expr) {
 			if cv, ok := eval_parser_const_int(&l.helper, cd.expr); ok {
 				if l.helper.const_ints == nil {
 					l.helper.const_ints = make(map[string]int)
