@@ -638,8 +638,8 @@ all unit packages green, e2e 954 passed (the bst timing gate is load-flaky).
 New corpus case: `deferred_in_scope_exit` (PAIR_CASES) - a guard/release
 pair at procedure scope and in a loop body left by `break`.
 
-Validation: `src/ir` 37/37; a tracking-allocator probe that deadlocked
-under `-backend:ssa` runs again.
+Validation: `src/ir` 37/37; the tracking-allocator probe and `bst` (which
+deadlocked the same way) run again under `-backend:ssa`.
 
 ### M8.75 evidence
 
