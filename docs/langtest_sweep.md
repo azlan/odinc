@@ -1070,3 +1070,37 @@ Columns: directory, driver mode (`prog` = own main, `test` = @(test) procs,
 | test_unroll_soa_errors | prog | PASS(both reject) | -  |
 | test_unroll_string_errors | prog | PASS(both reject) | -  |
 | test_unroll_tail_errors | prog | PASS(both reject) | -  |
+
+### Round 44 (the last tests/issues OUR_BUILD_FAIL cases, 2026-12-20)
+
+The 9 remaining `tests/issues` build failures from round 42 were triaged one by
+one against the oracle. Four now pass, one builds but still fails its runtime
+`#soa` tests, and four remain. Per-case status (verified individually with the
+same merged sources; the full 284-directory sweep was not re-run this round):
+
+| case | before | after | root cause / fix |
+| --- | --- | --- | --- |
+| `test_issue_split_globals` | OUR_BUILD_FAIL | **PASS** | (a) global type inference marked a global inferred with an INVALID type when its initializer named a global declared later; the retry fixpoint now rejects INVALID/VOID and a real diagnostic is reported when a type never resolves. (b) `G := P_ptr` stored `&P_ptr` instead of the pointer value: a pointer-typed global initializer follows the target's pointer descriptor (retrying or going dynamic when it is not available). (c) `E := data.PTR^` with `PTR := &VALUES[1]`: the constant deref read the whole global; it now reads the addressed element out of the global's byte image at the descriptor offset. (d) `A := next()` initializers were folded by the const interpreter while `next` mutates a global: an assignment to a global is no longer shadowed as a local, so the initializer stays dynamic and runs in dependency order. |
+| `test_issue_7490` | OUR_BUILD_FAIL | **PASS** | `intrinsics.concatenate` was not implemented. Checker and constant evaluator now concatenate constant arrays/slices of a shared element type into one array (arrays zero-filled to their full length) or keep the first slice's type. |
+| `test_issue_disabled_proc_value` | OUR_BUILD_FAIL | **PASS** | `rawptr(assert)` as a global initializer: a bare builtin procedure name now resolves to the runtime's declaration (unique base-name match, preferring the runtime package) in the const evaluator and the checker, and a rawptr global accepts a procedure address as a `Proc_Value` relocation. `@(disabled)` calls are also dropped now (checker flag, x64 backend, SSA lowerer) while the procedure's value stays usable. |
+| `test_issue_procedure_of_specialized` | OUR_BUILD_FAIL | **PASS** | `intrinsics.procedure_of` was not implemented. The checker returns the specialized callee of the argument call as a procedure value; the constant evaluator resolves the signature from the AST with the call's poly arguments bound (`x: $T` inferred from the argument types) for `type_of` positions and pre-signature alias resolution. Constant `type_of(CONST)` and constants naming procedures also resolve now. |
+| `test_range_snapshot` | OUR_BUILD_FAIL | still failing (builds) | The checker accepted `for &v` over a `^#soa[dynamic]` collection after the `is_soa_for_ref` marking stripped every pointer layer. The test's runtime `#soa` failures (10 test procedures) are the open runtime `#soa` representation bugs, not a new cause. |
+| `test_issue_7700` | OUR_BUILD_FAIL | OUR_BUILD_FAIL | Field extraction from a constant `#soa` array produces the right column shape but loses string contents (`["", "", ""]` instead of `["i", "f", "p"]`: the const byte image keeps no string data), and `intrinsics.type_canonical_name` is not implemented. |
+| `test_issue_global_when_shadowing` | OUR_BUILD_FAIL | OUR_BUILD_FAIL | A file-scope `when`-guarded `uint :: u32` is registered as the global type alias `uint`, shadowing the builtin for every package checked afterwards (core code then sees `uint` as `u32`). The alias table is program-wide and the main package's names carry no prefix; no scoped fix landed this round. |
+| `test_issue_poly_proc_dollar_param` | OUR_BUILD_FAIL | OUR_BUILD_FAIL | Proc-group dispatch with a consumed poly procedure argument (`apply_with_arg(add_one, i32(41))` selects the i16 member; `apply_box` inference fails). |
+| `test_issue_type_info_variant_shim` | OUR_BUILD_FAIL | OUR_BUILD_FAIL | The deprecated by-value `switch v in Type_Info.variant { case Type_Info_X: }` shim: the value assertion shim exists, but switch cases (value and reference bindings, multi-type cases) are not implemented, and the case binding must dereference the stored `^T`. |
+
+Fixes in this round also covered, on the way:
+
+- a non-foldable global initializer that calls procedures (and reads a
+  runtime-initialized global) runs in the synthetic init procedure, whose
+  assignments are ordered by the read dependencies of the checked
+  expressions; contextful calls keep the old "procedure calls are not
+  allowed in constant expressions" error;
+- dynamic globals are no longer marked initialized for later constant
+  evaluation, so a dependent initializer never keeps a zero placeholder;
+- `#soa` `for &v` through a pointer to the collection.
+
+e2e regressions: `global_pointer_value_and_element_deref`,
+`global_init_mutating_call_dynamic`, `disabled_proc_call_dropped`,
+`procedure_of_specialized`, `intrinsics_concatenate`.
