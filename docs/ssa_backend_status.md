@@ -182,6 +182,15 @@ Covered operations (one-word `Int` and `Float` value classes):
   source aliases its address, like the direct emitter);
 - `syscall(number, args...)` with up to six arguments moved into the ABI
   registers as one parallel group, and `#caller_location`;
+- the machine-state builtins the direct emitter expands inline at the call
+  site: `stack_pointer`/`frame_address`/`return_address`/
+  `address_of_return_address` (rsp, or rbp walked `level` frames up, then
+  the return-address slot or its address), `read_cycle_counter` (rdtsc
+  combined into one 64-bit word), `x86_cpuid`/`x86_xgetbv` (the
+  instruction, the direct emitter's feature filter, and the four/two
+  results stored into the multi-return buffer at its slot offsets),
+  `debug_trap` (int3), and `valgrind_client_request` (the zero its stub
+  returns; the real request sequence is unimplemented in both backends);
 - atomics: `atomic_load`/`atomic_store` as plain word accesses (acquire/
   release on x86-64), `atomic_add`/`atomic_sub` as `lock xadd`,
   `atomic_exchange` as `lock xchg`, `atomic_and`/`or`/`xor` as a
@@ -586,6 +595,67 @@ first) operand into the instruction's memory form; the fold count is reported
 as `folded reload(s)`.
 
 ## Evidence
+
+### M8.112 evidence
+
+**Machine-state builtins under SSA: stack/frame addresses, rdtsc,
+cpuid/xgetbv and the debug trap.**
+
+The inline-only builtins the direct emitter expands at the call site had no
+IR operation, so any SSA procedure using them fell back: `stack_pointer`,
+`frame_address`, `return_address`, `address_of_return_address`,
+`read_cycle_counter`, `x86_cpuid`, `x86_xgetbv`, `debug_trap` and
+`valgrind_client_request`. New IR instructions carry them, and the selector
+and encoder emit the direct emitter's exact sequences:
+
+- `Stack_Addr` (op = source, int_value = level): `rsp` for `stack_pointer`;
+  otherwise `rbp` walked `level` frames up the saved-frame chain, then
+  `[rax+8]` for `return_address` or `rax+8` for
+  `address_of_return_address`.
+- `Read_Cycle_Counter`: rdtsc, then the high half shifted into place and
+  combined into one 64-bit word.
+- `Cpuid`: leaf and subleaf go to eax/ecx through one parallel move group (a
+  swap between their locations is ordered), then cpuid with rbx pushed, the
+  direct emitter's feature filter (the same CPU_FEATURE_CLEARS table, its
+  skips as MIR labels), and the four results stored into the multi-return
+  buffer at the same slot offsets the direct emitter uses - the offsets are
+  packed into the instruction's immediate. `Xgetbv` is the same for
+  eax/edx, with the component selector moved to ecx.
+- `Debug_Trap`: int3.
+- `valgrind_client_request`: the zero its stub returns (the real request
+  sequence is unimplemented in both backends).
+
+The builtin stub procedure bodies now lower too. Every direct call site is
+expanded, so the stubs are dead code, but the whole-program differential
+tests require zero per-procedure fallbacks, and a call through a procedure
+value (which the direct emitter does not expand either) reaches the stub.
+
+The allocator models each instruction's fixed scratch registers
+(`m_instr_scratch`): rax for the address read, rax/rdx for rdtsc,
+rax/rbx/rcx/rdx/r8/r9/r10 for cpuid and rax/rcx/rdx/r10 for xgetbv, so no
+live value - operands included - can sit in a clobbered register; the rbx
+cpuid clobbers is saved and restored around the instruction.
+
+Evidence:
+
+- `src/ir` 39/39, also with `ODINC_DEBUG_SSA_VERIFY=1`. The new
+  `stack_frame_cycle` INTERP case checks the stack/frame/return addresses
+  and a monotonic counter; every case is built with the linear allocator
+  with and without the IR passes and with the all-spilled reference, with
+  zero SSA fallbacks.
+- `src/backend/x64` 97/97 (new `test_encode_machine_state_ops` pins the
+  int3, rdtsc and stack-pointer encodings).
+- e2e `ssa_machine_builtins`: `main`, `recurse`, `walk`, `trap_probe` and
+  `cpuid_probe` are asserted SSA-emitted with the IR and allocation
+  verifiers on, and the SSA and direct binaries print byte-identical
+  cpuid/xgetbv/tsc/frame output and both exit 42 (cpuid results and the
+  time-stamp counter are machine-specific, so parity is against the direct
+  backend on the same machine; leaf 1's per-core APIC id is masked). e2e
+  `debug_trap_builtin_ssa` traps with SIGTRAP (exit 133).
+- Forced-SSA e2e sweep (`ODINC_BACKEND=ssa ./tests/e2e.sh`): the failure set
+  is identical to a main build run the same way (26 pre-existing failures -
+  incremental/cache tests that are direct-only by design plus pre-existing
+  SSA miscompiles - and the load-flaky bst timing gate); no new failure.
 
 ### M8.111 evidence
 
@@ -5519,21 +5589,15 @@ differential is the corpus coverage. Validation: `src/ir` 38/38,
 2. String/slice ordering/content compare is an IR loop per site; a shared
    emitted helper (like the direct emitter's ensure_type_equal helpers) would
    reduce IR size on large programs.
-3. The inline-only builtins the direct emitter expands at the call site
-   still fall back: `c_va_start`/`c_va_arg`/`c_va_copy`/`c_va_end` (the C
-   va_list register save area), `stack_pointer`, `frame_address`,
-   `return_address`, `address_of_return_address`, `read_cycle_counter`,
-   `x86_cpuid`, `x86_xgetbv`, `debug_trap` and `valgrind_client_request`.
-   They need machine-level state (rsp/rbp, rdtsc, cpuid, int3) that the IR
-   has no operation for; `c_va_start` alone is hundreds of lines of ABI
-   bookkeeping in the direct emitter. The dynamic type info base unwrap
-   (`type_info_base` of a runtime typeid) is not lowered either, but it is
-   unreachable from valid Odin: `runtime.type_info_base` is an ordinary
+3. The dynamic type info base unwrap (`type_info_base` of a runtime typeid)
+   is not lowered, but it is unreachable from valid Odin:
+   `runtime.type_info_base` is an ordinary
    procedure over a `^Type_Info` (the bare builtin name odinc still accepts
    in user code is an odinc extension the oracle rejects). Everything else
    on the old list - or-else (all operand forms), runtime type info
    lookup, `append` growth through the allocator, atomics, `for` over
-   strings and `component` - is lowered and covered by SSA e2e cases.
+   strings, `component`, the C-varargs family and the machine-state
+   builtins - is lowered and covered by SSA e2e cases.
 4. The SSA-built compiler needs about twice the default stack to compile
    itself (segfaults at 8 MB, passes at 16 MB): SSA frames are larger and the
    compiler recurses deeply.
