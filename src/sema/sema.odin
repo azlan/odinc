@@ -12159,7 +12159,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			keep_runtime := false
 			if param.type_expr == nil {
 				keep_runtime = true
-			} else if param.type_expr.kind == .Procedure {
+			} else if poly_param_is_proc_type(tt, param.type_expr) {
 				consumed := false
 				for sb_k in string_bounds_in {
 					if sb_k.name == param.name { consumed = true; break }
@@ -13844,13 +13844,20 @@ diag.add(c.diags, e.pos, "procedure expects %d argument(s), got %d", len(pd.para
 			if e.arrow_call && i == 0 {
 				want_arrow2 := pd.params[target]
 				if checked_arg.type != want_arrow2 {
-					if types.kind_of(&c.program.types, want_arrow2) == .Pointer && types.elem_of(&c.program.types, want_arrow2) == checked_arg.type && (checked_arg.kind == .Local || checked_arg.kind == .Global || checked_arg.kind == .Field || checked_arg.kind == .Index || checked_arg.kind == .Deref) {
+					if types.kind_of(&c.program.types, want_arrow2) == .Pointer && types.kind_of(&c.program.types, checked_arg.type) != .Pointer && (checked_arg.kind == .Local || checked_arg.kind == .Global || checked_arg.kind == .Field || checked_arg.kind == .Index || checked_arg.kind == .Deref) {
+						// The receiver is a value: take its address and let the
+						// pointer coercion handle the (possibly promoted) upcast.
 						addr_a2 := new_expr(c)
 						addr_a2.kind = .Address_Of
 						addr_a2.pos = checked_arg.pos
 						addr_a2.left = checked_arg
-						addr_a2.type = want_arrow2
-						checked_arg = addr_a2
+						addr_a2.type = types.add_pointer(&c.program.types, checked_arg.type)
+						if coerce_expr(c, addr_a2, want_arrow2) {
+							checked_arg = addr_a2
+						} else if types.elem_of(&c.program.types, want_arrow2) == checked_arg.type {
+							addr_a2.type = want_arrow2
+							checked_arg = addr_a2
+						}
 					} else if types.kind_of(&c.program.types, checked_arg.type) == .Pointer && types.elem_of(&c.program.types, checked_arg.type) == want_arrow2 {
 						deref_a2 := new_expr(c)
 						deref_a2.kind = .Deref
@@ -15432,6 +15439,31 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 		}
 	}
 	if ck != nil {
+		// A hoisted procedure literal is not registered as a procedure yet
+		// while signatures are resolved: read its type from the AST signature.
+		if e.kind == .Ident && ck.const_env != nil {
+			if apd_di := const_env_find_ast_proc(ck.const_env, e.name); apd_di != nil {
+				te_di := ast.Type_Expr{
+					kind = .Procedure,
+					pos = e.pos,
+					proc_params = apd_di.params,
+					proc_returns = apd_di.returns,
+					proc_variadic = apd_di.variadic,
+					proc_contextless = apd_di.contextless,
+				}
+				ret_di: [1]ast.Param
+				if apd_di.return_type != nil && len(te_di.proc_returns) == 0 {
+					ret_di[0] = ast.Param{type_expr = apd_di.return_type}
+					te_di.proc_returns = ret_di[:]
+				}
+				scratch_di: diag.List
+				tid_di, tid_di_ok := resolve_type_expr(tt, &te_di, &scratch_di, "parameter type")
+				diag.destroy(&scratch_di)
+				if tid_di_ok && tid_di != types.INVALID && tid_di != types.VOID {
+					return tid_di, true
+				}
+			}
+		}
 		saved_diags := len(diags.items)
 		ce := check_expr(ck, e, false)
 		if ce != nil && ce.type != types.INVALID && ce.type != types.VOID {
@@ -18496,6 +18528,49 @@ same_proc_signature :: proc(tt: ^types.Table, a, b: types.ID) -> bool {
 	return true
 }
 
+// proc_assignable is same_proc_signature plus the parameter covariance the
+// reference allows: a pointer parameter accepts a pointer to a struct that
+// reaches the expected type through `using` fields at byte offset 0 (an
+// implementation taking ^Impl satisfies an interface taking ^Iface).
+@(private)
+proc_assignable :: proc(tt: ^types.Table, src, dst: types.ID) -> bool {
+	if same_proc_signature(tt, src, dst) {
+		return true
+	}
+	if types.kind_of(tt, src) != .Procedure || types.kind_of(tt, dst) != .Procedure {
+		return false
+	}
+	ps := types.proc_data(tt, src)
+	pd := types.proc_data(tt, dst)
+	rs := ps.returns[:]
+	if len(rs) == 1 && rs[0] == types.VOID { rs = rs[:0] }
+	rd := pd.returns[:]
+	if len(rd) == 1 && rd[0] == types.VOID { rd = rd[:0] }
+	if ps.is_variadic != pd.is_variadic || len(ps.params) != len(pd.params) || len(rs) != len(rd) {
+		return false
+	}
+	for v, i in rs {
+		if rd[i] != v {
+			return false
+		}
+	}
+	for p_s, i in ps.params {
+		p_d := pd.params[i]
+		if p_s == p_d {
+			continue
+		}
+		if types.kind_of(tt, p_s) == .Pointer && types.kind_of(tt, p_d) == .Pointer {
+			es := strip_distinct_id(tt, types.elem_of(tt, p_s))
+			ed := strip_distinct_id(tt, types.elem_of(tt, p_d))
+			if types.kind_of(tt, es) == .Struct && using_chain_to_struct(tt, es, ed) {
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}
+
 @(private)
 checked_const_int_value :: proc(expr: ^checked.Expr) -> (u64, bool) {
 	if expr == nil {
@@ -19725,9 +19800,11 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.type = want
 		return true
 	}
-	if types.kind_of(&c.program.types, want) == .Procedure && types.kind_of(&c.program.types, expr.type) == .Procedure && same_proc_signature(&c.program.types, expr.type, want) {
+	if types.kind_of(&c.program.types, want) == .Procedure && types.kind_of(&c.program.types, expr.type) == .Procedure && proc_assignable(&c.program.types, expr.type, want) {
 		expr.type = want
 		return true
+	}
+	if types.kind_of(&c.program.types, want) == .Procedure || types.kind_of(&c.program.types, expr.type) == .Procedure {
 	}
 	// Named/anonymous simd types with the same element and lanes are interchangeable.
 	if types.kind_of(&c.program.types, want) == .Simd && types.kind_of(&c.program.types, expr.type) == .Simd {
@@ -20833,25 +20910,25 @@ using_pointer_upcast :: proc(c: ^Checker, src: ^checked.Expr, want: types.ID, de
 
 // True when `from_id` reaches `to_id` through using-fields at offset 0
 // (pointer upcast shares the address).
-using_chain_to_struct :: proc(tt: ^types.Table, from_id_in: types.ID, to_id: types.ID) -> bool {
-	cur := from_id_in
-	for _ in 0 ..< 32 {
-		cur = strip_distinct_id(tt, cur)
-		if cur == to_id { return true }
-		if types.kind_of(tt, cur) != .Struct { return false }
-		next_id := types.INVALID
-		for fld_uc in types.struct_data(tt, cur).fields {
-			if fld_uc.is_using && fld_uc.offset == 0 {
-				ft_uc := strip_distinct_id(tt, fld_uc.type)
-				if ft_uc == to_id { return true }
-				if types.kind_of(tt, ft_uc) == .Struct {
-					next_id = ft_uc
-					break
+using_chain_to_struct :: proc(tt: ^types.Table, from_id_in: types.ID, to_id: types.ID, depth: int = 0) -> bool {
+	if depth > 32 {
+		return false
+	}
+	cur := strip_distinct_id(tt, from_id_in)
+	if cur == to_id { return true }
+	if types.kind_of(tt, cur) != .Struct { return false }
+	// Every `using` field at offset 0 may lead to the target: a #raw_union
+	// can have several (Foo_Bar reaches both IFoo and IBar).
+	for fld_uc in types.struct_data(tt, cur).fields {
+		if fld_uc.is_using && fld_uc.offset == 0 {
+			ft_uc := strip_distinct_id(tt, fld_uc.type)
+			if ft_uc == to_id { return true }
+			if types.kind_of(tt, ft_uc) == .Struct {
+				if using_chain_to_struct(tt, ft_uc, to_id, depth + 1) {
+					return true
 				}
 			}
 		}
-		if next_id == types.INVALID { return false }
-		cur = next_id
 	}
 	return false
 }
@@ -21259,6 +21336,23 @@ checked_expr_from_const_value :: proc(c: ^Checker, pos: int, name: string, v: Co
 @(private)
 check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> ^checked.Expr {
 	return check_expr_impl(c, e, allow_i64_min_magnitude, false)
+}
+
+// A polymorphic parameter type that is (or names) a procedure type.
+@(private)
+poly_param_is_proc_type :: proc(tt: ^types.Table, te: ^ast.Type_Expr) -> bool {
+	if te == nil {
+		return false
+	}
+	if te.kind == .Procedure {
+		return true
+	}
+	if te.kind == .Named {
+		if tid, ok := type_id_from_name(tt, te.name); ok && types.kind_of(tt, strip_distinct_id(tt, tid)) == .Procedure {
+			return true
+		}
+	}
+	return false
 }
 
 @(private)
@@ -22658,9 +22752,11 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 						if pi_v2 >= len(exp_pd_v.params) || param_v.type_expr == nil {
 							continue
 						}
-						if !infer_poly_from_type(c, tmpl_v, param_v.type_expr, exp_pd_v.params[pi_v2], bounds_v, &int_bounds_v) {
-							break
-						}
+						// A parameter that does not match the expected one (e.g. a
+						// ^Impl/^Iface pair resolved by parameter covariance)
+						// must not stop inference of the other parameters; the
+						// final coercion validates the whole signature.
+						_ = infer_poly_from_type(c, tmpl_v, param_v.type_expr, exp_pd_v.params[pi_v2], bounds_v, &int_bounds_v)
 					}
 					if len(tmpl_v.decl.returns) == 1 && len(exp_pd_v.returns) > 0 && tmpl_v.decl.returns[0].type_expr != nil {
 						_ = infer_poly_from_type(c, tmpl_v, tmpl_v.decl.returns[0].type_expr, exp_pd_v.returns[0], bounds_v, &int_bounds_v)
@@ -22685,6 +22781,24 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 								}
 							}
 						}
+					}
+				}
+				if bounds_ok_v && partial_v {
+					// Every poly parameter resolved from the expected type (or
+					// an enclosing substitution): specialize instead of
+					// building an unspecialized placeholder.
+					all_resolved_v := true
+					for pn_r2, pi_r2 in tmpl_v.poly_names {
+						if bounds_v[pi_r2] == types.INVALID {
+							_, ib_r3 := find_int_bound(int_bounds_v[:], pn_r2)
+							if !ib_r3 {
+								all_resolved_v = false
+								break
+							}
+						}
+					}
+					if all_resolved_v {
+						partial_v = false
 					}
 				}
 				if bounds_ok_v && partial_v {
@@ -27006,6 +27120,8 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					counts_p := false
 					if !is_dollar_p {
 						counts_p = true
+					} else if poly_param_is_proc_type(&c.program.types, dp.type_expr) {
+						counts_p = true
 					} else if dp.type_expr != nil && dp.type_expr.kind == .Named {
 						if tid2, tid2_ok := type_id_from_name(&c.program.types, dp.type_expr.name); tid2_ok && (types.is_integer(&c.program.types, tid2) || tid2 == types.BOOL) {
 							counts_p = true
@@ -27357,6 +27473,8 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						if len(param_na2.name) > 0 && param_na2.name[0] == '$' {
 							if explicit_typeid {
 								consumes_na = true
+							} else if poly_param_is_proc_type(&c.program.types, param_na2.type_expr) {
+								consumes_na = true
 							} else if param_na2.type_expr != nil && param_na2.type_expr.kind == .Named {
 								if tid_na, tid_na_ok := type_id_from_name(&c.program.types, param_na2.type_expr.name); tid_na_ok && (types.is_integer(&c.program.types, tid_na) || types.is_enum(&c.program.types, tid_na) || tid_na == types.BOOL) {
 									consumes_na = true
@@ -27459,7 +27577,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 									if tid2x, tid2x_ok := type_id_from_name(&c.program.types, param2.type_expr.name); tid2x_ok && (types.is_integer(&c.program.types, tid2x) || types.is_enum(&c.program.types, tid2x) || tid2x == types.BOOL || tid2x == types.STRING) {
 										consumes2 = true
 									}
-								} else if param2.type_expr != nil && param2.type_expr.kind == .Procedure {
+								} else if poly_param_is_proc_type(&c.program.types, param2.type_expr) {
 									consumes2 = true
 								} else if param2.type_expr != nil && param2.type_expr.kind == .Polymorphic {
 									consumes2 = true
@@ -27649,7 +27767,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							arg_cursor += 1
 							continue
 						}
-						if param.type_expr != nil && param.type_expr.kind == .Procedure {
+						if poly_param_is_proc_type(&c.program.types, param.type_expr) {
 							aval_pc := checked_args[arg_cursor]
 							if !infer_poly_from_type(c, tmpl, param.type_expr, aval_pc.type, bounds, &int_bounds, &string_bounds) {
 								infer_ok = false
@@ -31915,7 +32033,7 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 				}
 			}
 			if !is_conversion {
-				if sid2, sok2 := types.lookup_subst(&c.program.types, e.name); sok2 {
+				if sid2, sok2 := types.lookup_subst(&c.program.types, e.name); sok2 && types.kind_of(&c.program.types, sid2) != .Procedure {
 					target_type = sid2
 					is_conversion = true
 				}
@@ -34246,8 +34364,14 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 		if stmt.name != "_" {
 			scopes_declare(&c.scopes, stmt.name, index)
 			if expr.kind == .Proc_Value && expr.callee >= 0 {
-				if c.proc_aliases == nil { c.proc_aliases = make(map[int]int) }
-				c.proc_aliases[index] = expr.callee
+				// Only an alias of the exact procedure type: a local declared
+				// with a wider procedure type (parameter covariance) must keep
+				// its own signature for calls.
+				pt_al := proc_type_id_for_checked_proc(&c.program.types, &c.program.procs[expr.callee])
+				if same_proc_signature(&c.program.types, local_type, pt_al) {
+					if c.proc_aliases == nil { c.proc_aliases = make(map[int]int) }
+					c.proc_aliases[index] = expr.callee
+				}
 			}
 		}
 		if (stmt.is_static || stmt.is_thread_local) && stmt.name != "_" {
