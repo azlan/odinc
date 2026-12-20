@@ -280,6 +280,15 @@ Covered operations (one-word `Int` and `Float` value classes):
   memory object: locals/parameters/results, literals, whole-value copies,
   lane indexing, swizzles/shuffles, `simd.extract`/`simd.replace`,
   element-wise add/sub/mul/div/rem/bitwise as unrolled lane loops (plus
+  compound assignment and unary negation), mask comparisons
+  (`simd.lanes_*`), shifts by a vector or scalar count (float counts keep
+  their bit pattern), `simd.select` with any mask/data lane widths,
+  horizontal reductions, `simd.min`/`max`, and the bit-gather extracts up to
+  the two-word bit set (see the M8.112, M8.111 and M8.98 evidence). Remaining
+  fallback: f16 `min`/`max` (the direct emitter's f16 arithmetic stores the
+  left operand back). 12-byte vectors cross calls as one XMM register
+  (SSE + SSEUP) since the M8.101 selector work.
+
   compound assignment, unary negation and lane-type conversions), mask comparisons
   (`simd.lanes_*`), shifts by a vector or scalar count, `simd.select`,
   horizontal reductions, `simd.min`/`max`, and the bit-gather extracts
@@ -600,6 +609,112 @@ first) operand into the instruction's memory form; the fold count is reported
 as `folded reload(s)`.
 
 ## Evidence
+
+### M8.116 evidence
+
+**Wide SIMD leftovers: lane-width select, multi-word bit-gather, float shift
+counts; 12-byte ABI and the 16-byte float reduce.**
+
+- `simd.select` with mask and data lane sizes that differ: the direct emitter
+  copied the mask lane size worth of bytes out of the data operand at every
+  selected mask offset, and sized its mask temp as the result - a
+  `#simd[4]u32` mask over `#simd[4]u16` data lost the upper mask lanes and
+  selected pairs of data lanes. Both emitters now copy whole data lane i when
+  mask lane i is non-zero, whatever the two lane widths are (the SSA side runs
+  the lane loop for a 16-byte vector too when the lane widths differ). The
+  official compiler prints `<10, 2, 30, 40>` for that select and odinc now
+  matches it.
+- Bit-gather extract (`simd.extract_msbs`/`extract_lsbs`) for bit sets wider
+  than 8 bytes: the fold accumulates one u64 word per 64 lanes (the direct
+  emitter into RAX:RDX for a two-word set, the SSA side into an IR pair), so a
+  16-byte bit set keeps every lane bit above 63. odinc's `bit_set`
+  representation caps at 16 bytes, so lane bits past 128 are not representable
+  and drop out in both emitters (the official compiler rejects `#simd` vectors
+  beyond 64 lanes, so wider sets have no oracle).
+- A shift count operand of float type keeps its raw bit pattern, exactly like
+  a float vector count lane: the direct emitter moves the count's XMM0 bits
+  into R9 (it used to shift by whatever stale value R9 held), and the SSA
+  lowering bitcasts the count to its integer width before zero-extending to
+  u64 instead of rejecting it.
+- 12-byte SIMD vectors around calls: a 12-byte vector is SSE + SSEUP, one XMM
+  register for both an argument and a result. That already works since the
+  M8.101 selector work; the M8.98 note predates it and is no longer true. The
+  official compiler rejects non-power-of-two `#simd` lengths, so the case is
+  verified direct-vs-SSA only.
+- A 16-byte float `simd.reduce` crashed the SSA encoder: `enc_vec_reduce` fed
+  F32/F64 lanes to `emit_load_int_from_mem`, whose float kinds are
+  `unreachable()`. Float lanes now fold in XMM0 with the direct emitter's
+  scalar sequence (one `movss`/`movsd` per lane and
+  `addss`/`mulss`/`minss`/`maxss`) and store through `enc_store_xmm`.
+
+Evidence:
+
+- `INTERP_CASES` gained `simd_select_lane_widths` (16- and 32-byte data with
+  narrower and wider mask lanes, non-canonical mask lanes), `simd_bit_gather_words`
+  (128- and 256-lane vectors, both words of the set), `simd_shift_float_count`
+  (f32 and f64 scalar counts on a 32-byte vector), `simd_vec12_call_abi`
+  (12-byte vector argument, result and a mixed register argument) and
+  `simd_reduce_float_16` (f32 and f64 min/max/add/mul). The interpreter gained
+  `Vec_Reduce` so the reduce case is interpreted too. All pass interpreted
+  (`test_interp_scalar_cases`) and `test_interp_matches_direct_emitter` builds
+  them with the direct emitter and with `-backend:ssa` under linear scan with
+  and without the IR passes and the all-spilled reference allocator: identical
+  exit status and **zero SSA fallbacks** in all three configurations.
+- Oracle agreement where the official compiler accepts the shape: the select
+  prints (`<10, 2, 30, 40>`, `<10, 2, 30, 4, 5, 60, 70, 8>`), the f32/f64
+  min/max reductions (`1.5 4.5 1.5 2.5`) and the equal-lane-width selects are
+  identical under both compilers.
+- `src/ir` 39/39, `src/backend/x64` 96/96.
+
+### M8.114 evidence
+
+**Inline-only builtins: frame addresses, the cycle counter, cpuid and xgetbv.**
+
+These are the `base:intrinsics` members the direct emitter expands inside
+`emit_call` (by stub-procedure name); the SSA backend used to reject them and
+demote the whole procedure. They now lower to four IR ops (`src/ir/ir.odin`):
+
+- `Frame_Addr` (`op` = the checked call's or_index, `int_value` = level) for
+  `stack_pointer`, `frame_address`, `return_address` and
+  `address_of_return_address`. The MIR `Frame_Addr` reads `rsp` for the stack
+  pointer and otherwise starts from `rbp`, follows the saved frame pointer
+  chain `level` times, then loads `[fp + 8]` (return address) or adds 8
+  (address of the return address). An over-aligned SSA frame rounds `rbp`
+  down and saves the original at `[rbp - rbp_save_disp]`, so the walk starts
+  from the saved value there - the direct emitter reads the rounded register
+  and is wrong in that corner, the SSA backend is not (the aligned case is
+  covered SSA-only).
+- `Rdtsc` for `read_cycle_counter`: `rdtsc`, then `edx:eax` combined into one
+  64-bit result.
+- `Cpuid` for `x86_cpuid`: leaf/subleaf staged into eax/ecx by one parallel
+  move group, then `cpuid` writes eax/ebx/ecx/edx into the four u32 slots of
+  the hidden result buffer (`multi_return_slot_offset`, the same layout as
+  the direct emitter). `rbx` is callee-saved and pushed around the sequence.
+- `Xgetbv` for `x86_xgetbv`: the state component staged in ecx, `xgetbv`
+  writes eax/edx into the two buffer slots.
+
+The MIR sequences declare every register they write as an encoder scratch
+clobber (`m_instr_scratch`), so the linear-scan allocator keeps live values
+out of them; the staged operands are read at the group before the clobber
+point, the same pattern as `Atomic_CAS`'s rax/rdx staging.
+
+The intrinsic stub procedures now lower like ordinary procedures
+(`intrinsic_stub_name`), so a program that calls one has zero fallbacks: the
+stub is still emitted (an indirect call can reach it) and returns zeros
+exactly like the direct emitter's. The C-varargs family was already fully
+lowered (lower_c_va.odin); `debug_trap` and `valgrind_client_request` still
+fall back - the direct emitter does not expand `valgrind_client_request`
+either (it calls the zero-returning stub).
+
+Tests: `INTRINSIC_CASES` in `src/ir/lower_test.odin` builds each program with
+the direct emitter and with `-backend:ssa` under the linear-scan and the
+all-spilled allocator, requires zero fallbacks, and checks the runtime
+property program (exit 42): stack pointer inside the frame below the frame
+address and the caller frame, `return_address(0)` equal to the word at
+`address_of_return_address(0)`, a nonzero monotonic cycle counter, and the
+cpuid leaf 0 vendor string (ebx, edx, ecx order) plus an xgetbv OSXSAVE gate.
+`test_intrinsic_insts` hand-builds every new IR op and runs the verifier and
+the dump. `src/ir` (41 tests) and `src/backend/x64` (96 tests) pass.
 
 ### M8.113 evidence
 
