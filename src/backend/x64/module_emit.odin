@@ -1821,6 +1821,9 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	callee_multi := false
 	callee_has_context := false
 	callee_is_foreign := false
+	// A foreign procedure value keeps its C variadic tail flat (the checker
+	// does not pack it, unlike an Odin `..T` one): it needs AL too.
+	callee_variadic_flat := false
 	foreign_multi := false
 	foreign_layout: Foreign_Return_Layout
 	llvm_f16_wrap := false
@@ -1829,6 +1832,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	if is_indirect {
 		pd := types.proc_data(tt, call_expr.left.type)
 		callee_is_variadic = pd.is_variadic
+		callee_variadic_flat = pd.is_variadic && pd.variadic_index < 0
 		callee_has_context = !pd.is_contextless
 		callee_param_count = len(pd.params)
 		callee_multi = len(pd.returns) > 1
@@ -2148,7 +2152,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			mov_r32_imm32(e, ARG_REGS[layout.context_reg], 0)
 		}
 	}
-	if callee_is_variadic && callee_is_foreign {
+	if callee_is_variadic && (callee_is_foreign || callee_variadic_flat) {
 		xmm_used := 0
 		for loc in layout.locations {
 			if loc.kind != .Register {
