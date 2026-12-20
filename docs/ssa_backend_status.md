@@ -974,6 +974,64 @@ in the direct emitter. `soa_unzip` (multi-result), multi-leaf fields
 through a #soa^ pointer, runtime lane indices in chained access, and
 `make` in a contextless procedure still fall back with their own reasons.
 
+### M8.109 evidence
+
+**The remaining #soa lowering gaps: `soa_unzip`, multi-leaf fields through
+a #soa^ pointer, runtime lane indices and contextless `make`.**
+
+M8.102 closed the main #soa round; four fallbacks were left. All four now
+lower.
+
+- `soa_unzip(x)` (multi-result). Each result slot is built from the operand
+  header: a `{column storage, length}` slice per element field, and an #soa
+  slice view over the sub-columns per `#soa_split` field, exactly the slots
+  the direct emitter writes into its result buffer. The operand header is
+  resolved once per statement, so a `soa_unzip(make(...))` operand is not
+  evaluated twice; the views alias the parent storage. Covered in
+  declarations (`a, b :=`), assignments (`a, b =`), and single-value uses
+  (`a := soa_unzip(x)` takes the first result, like the direct emitter).
+- A field spanning several leaves read through a `#soa^` pointer
+  (`p.pos` for a `#soa_split pos`) gathers its leaves into a temporary,
+  the same materialization the #soa index path already used.
+- Runtime lane indices in chained access: `x[i][j]`, `p[i]`, `p[i][j]`
+  and `p^[i][j]` with a non-constant lane now address the column
+  dynamically (inline columns by their staggered field stride, stored
+  column pointers through their eight-byte slots), then add the element
+  index times the leaf size and the deeper index offsets. Deeper levels are
+  bounds-checked against their level's array length.
+- `make(#soa[...], ...)` in a contextless procedure: without a context the
+  column block comes from the mmap allocator (the direct emitter's
+  `emit_soa_alloc_block` fallback) and the header keeps a zero allocator.
+
+Along the way, the #soa `make` lowering now emits verifier-clean IR for its
+stagger state (the raw alloca is addressed through a bitcast to `^int`,
+which also keeps the slots in memory for mem2reg).
+
+Validation:
+
+- `src/ir` 38/38 and `src/backend/x64` 96/96.
+- `src/ir/lower_test.odin`: new INTERP case `soa_contextless_make`, and
+  PAIR cases `soa_ptr_multi_leaf`, `soa_unzip_multi`, `soa_runtime_lane_chain`
+  and `soa_runtime_lane_dynamic`. The PAIR differential now runs all three
+  SSA configurations (linear with and without the IR passes, plus the
+  all-spilled reference), and `PAIR_MUST_LOWER` asserts zero fallbacks for
+  the new cases that do not pull in runtime code (the dynamic-column lane
+  case allocates, so it is differential-only).
+- The 27 `build_and_run` #soa e2e cases from `tests/e2e.sh` all exit with
+  their expected code under both backends (54 runs).
+- The direct emitter's `#soa^` field path gathered multi-leaf fields into a
+  temporary as well (it used to address the pointer pair itself as the
+  element), so the two backends agree on the new differential cases.
+
+Limitations: a `make` with an explicit allocator argument in a contextless
+procedure still falls back (the allocator ABI is resolved through the
+context in this IR). Whole-field *stores* through a multi-leaf field
+(`s[i].pos = v`, `p.pos = v`) still go through a gather temporary in both
+backends, so the write is lost (the official compiler scatters; the direct
+emitter behaves like this backend). Runtime lane indices over a staggered
+or heterogeneous column layout fall back with a reason instead of
+computing a wrong address. `return soa_unzip(x)` is rejected by the
+frontend before lowering (the official compiler accepts it).
 ### M8.97 evidence
 
 **Matrices and quaternion construction in the SSA backend.**
