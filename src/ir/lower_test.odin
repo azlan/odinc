@@ -5410,6 +5410,32 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// #soa column staggering: power-of-two capacities would otherwise
+		// start every column at the same offset modulo 4 KiB.
+		"soa_columns_staggered",
+		`package main
+V :: struct {a, b, c, d, e, f: f32}
+check :: proc(cols: []uintptr) -> int {
+	for i in 1 ..< len(cols) {
+		for j in 0 ..< i {
+			apart := (cols[i] - cols[j]) % 4096
+			if apart < 128 || apart > 4096 - 128 { return 1 }
+		}
+	}
+	return 0
+}
+main :: proc() -> int {
+	_ = context.allocator
+	d := make(#soa[dynamic]V, 0, 4096)
+	defer delete(d)
+	if check(([^]uintptr)(&d)[:6]) != 0 { return 1 }
+	e := make(#soa[]V, 1 << 16)
+	defer delete(e)
+	if check(([^]uintptr)(&e)[:6]) != 0 { return 2 }
+	return 42
+}`,
+	},
+	{
 		// The &ref loop merge keeps direct column writes: a leaf the body
 		// did not touch through the element copy is not clobbered by the
 		// scatter-back, and only changed leaves are written.

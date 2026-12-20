@@ -5273,6 +5273,17 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return lower_slice_expr(l, e)
 
 	case .Shuffle, .Swizzle:
+		if e.kind == .Swizzle && len(e.args) > 0 && types.kind_of(l.tt, resolve_distinct_type(l.tt, e.args[0].type)) != .Simd {
+			// A swizzle of an array/struct lane selection: address the lane.
+			addr := lower_swizzle_addr(l, e)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			if value_class(l.tt, e.type) == .Mem {
+				return addr
+			}
+			return load(&l.b, addr, e.type)
+		}
 		return lower_shuffle(l, e)
 
 	case .Field:
@@ -7484,6 +7495,9 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		stride := types.size_of(l.tt, e.type)
 		ptr_type := types.add_pointer(l.tt, e.type)
 		return elem_ptr(&l.b, base_addr, idx_int, stride, 0, ptr_type)
+
+	case .Swizzle:
+		return lower_swizzle_addr(l, e)
 
 	case:
 		lower_failf(l, "unsupported lvalue: %s", e.kind)

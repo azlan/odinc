@@ -327,15 +327,29 @@ soa_leaf_for_offset :: proc(l: ^Lowerer, elem_base: types.ID, off, size: int) ->
 	return -1, 0, false
 }
 
-// soa_root_index walks down a Field chain to the #soa Index (or #soa pointer)
-// it is rooted at, accumulating the offset within the element.
+// soa_root_index walks down a Field/Swizzle chain to the #soa Index (or #soa
+// pointer) it is rooted at, accumulating the offset within the element. A
+// single-lane swizzle contributes the lane's byte offset.
 @(private)
 soa_root_index :: proc(l: ^Lowerer, e: ^checked.Expr) -> (root: ^checked.Expr, total_off: int) {
-	total_off = e.field_offset
-	cur := e.left
-	for cur != nil && cur.kind == .Field {
-		total_off += cur.field_offset
-		cur = cur.left
+	cur := e
+	for cur != nil {
+		if cur.kind == .Field {
+			total_off += cur.field_offset
+			cur = cur.left
+			continue
+		}
+		if cur.kind == .Swizzle && len(cur.indices) == 1 && len(cur.args) > 0 {
+			at := cur.args[0].type
+			for types.is_distinct(l.tt, at) {
+				at = types.elem_of(l.tt, at)
+			}
+			esz := types.size_of(l.tt, types.elem_of(l.tt, at))
+			total_off += cur.indices[0] * esz
+			cur = cur.args[0]
+			continue
+		}
+		break
 	}
 	return cur, total_off
 }
@@ -664,7 +678,17 @@ soa_col_offsets :: proc(l: ^Lowerer, soa_id: types.ID, cap: Value_ID) -> (offs: 
 	ncols := types.soa_col_count(l.tt, soa_id)
 	offs = make([]Value_ID, ncols)
 	offs_buf := alloca_raw(&l.b, max(ncols, 1) * 8, 8)
-	rcx_slot := alloca_raw(&l.b, 8, 8)
+	// The loop state (running offset, inner index, stagger start) stays in
+	// memory: the retry edge carries the start unchanged, and promoting it
+	// would build a self-referential phi that the pass pipeline's SSA
+	// construction does not simplify. One indexed access keeps the slots as
+	// memory (the offsets buffer below is indexed for the same reason).
+	state := alloca_raw(&l.b, 24, 8)
+	rcx_slot := state
+	j_slot := field_ptr(&l.b, state, 8, types.add_pointer(l.tt, types.INT))
+	start_slot := field_ptr(&l.b, state, 16, types.add_pointer(l.tt, types.INT))
+	state_word := elem_ptr(&l.b, state, const_int(&l.b, types.INT, 0), 8, 0, types.add_pointer(l.tt, types.INT))
+	store(&l.b, state_word, const_int(&l.b, types.INT, 0))
 	store(&l.b, rcx_slot, const_int(&l.b, types.INT, 0))
 	zero := const_int(&l.b, types.INT, 0)
 	one := const_int(&l.b, types.INT, 1)
@@ -683,15 +707,15 @@ soa_col_offsets :: proc(l: ^Lowerer, soa_id: types.ID, cap: Value_ID) -> (offs: 
 		}
 	} else {
 		max_align := types.align_of(l.tt, types.elem_of(l.tt, soa_id))
+		if max_align < 1 {
+			max_align = 1
+		}
 		step := max(max_align, 128)
-		j_slot := alloca_raw(&l.b, 8, 8)
-		start_slot := alloca_raw(&l.b, 8, 8)
 		for ci in 0 ..< ncols {
 			fsz := soa_leaf_size_of(l, soa_id, ci)
 			rcx := load(&l.b, rcx_slot, types.INT)
 			rcx = soa_align_up(l, rcx, max_align)
 			store(&l.b, rcx_slot, rcx)
-			store(&l.b, field_ptr(&l.b, offs_buf, ci * 8, types.add_pointer(l.tt, types.INT)), rcx)
 			if ci > 0 && ci < 32 {
 				store(&l.b, start_slot, rcx)
 				store(&l.b, j_slot, zero)
@@ -744,6 +768,7 @@ soa_col_offsets :: proc(l: ^Lowerer, soa_id: types.ID, cap: Value_ID) -> (offs: 
 				switch_block(&l.b, done)
 				l.terminated = false
 			}
+			store(&l.b, field_ptr(&l.b, offs_buf, ci * 8, types.add_pointer(l.tt, types.INT)), load(&l.b, rcx_slot, types.INT))
 			rcx = load(&l.b, rcx_slot, types.INT)
 			n := binary(&l.b, .Mul, types.INT, cap, const_int(&l.b, types.INT, u64(fsz)))
 			store(&l.b, rcx_slot, add(&l.b, types.INT, rcx, n))
@@ -1144,4 +1169,66 @@ lower_soa_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr, soa_id: types.ID) ->
 	len_off := types.soa_len_offset(l.tt, res_id)
 	store(&l.b, field_ptr(&l.b, view, len_off, types.add_pointer(l.tt, types.INT)), n)
 	return view
+}
+
+// swizzle_from_base addresses lanes of an array-like value.
+@(private)
+swizzle_from_base :: proc(l: ^Lowerer, e: ^checked.Expr, base: Value_ID) -> Value_ID {
+	at := e.args[0].type
+	for types.is_distinct(l.tt, at) {
+		at = types.elem_of(l.tt, at)
+	}
+	lane_type := types.elem_of(l.tt, at)
+	esize := types.size_of(l.tt, lane_type)
+	if esize <= 0 {
+		lower_fail(l, "swizzle of a zero-sized lane")
+		return INVALID_VALUE
+	}
+	if len(e.indices) == 1 {
+		idx := const_int(&l.b, types.INT, u64(e.indices[0]))
+		return elem_ptr(&l.b, base, idx, esize, 0, types.add_pointer(l.tt, e.type))
+	}
+	tmp := alloca_object(l, e.type)
+	for lane, i in e.indices {
+		idx := const_int(&l.b, types.INT, u64(lane))
+		src := elem_ptr(&l.b, base, idx, esize, 0, types.add_pointer(l.tt, lane_type))
+		dst := field_ptr(&l.b, tmp, i * esize, types.add_pointer(l.tt, lane_type))
+		blit(&l.b, dst, src, i64(esize))
+	}
+	return tmp
+}
+
+// lower_swizzle_addr lowers the address of a Swizzle lvalue: an #soa element
+// field/lane chain goes straight to its column element, anything else to the
+// lane inside its array base.
+@(private)
+lower_swizzle_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	if len(e.args) == 0 {
+		lower_fail(l, "swizzle without an operand")
+		return INVALID_VALUE
+	}
+	root, total_off := soa_root_index(l, e)
+	if root != nil && root.kind == .Index && is_soa_index_expr(l, root) {
+		return lower_soa_field_addr(l, e, root, total_off)
+	}
+	ptr_f: ^checked.Expr = nil
+	if root != nil && types.kind_of(l.tt, resolve_distinct_type(l.tt, root.type)) == .Soa_Pointer {
+		ptr_f = root
+	} else if root != nil && root.kind == .Deref && root.left != nil && types.kind_of(l.tt, resolve_distinct_type(l.tt, root.left.type)) == .Soa_Pointer {
+		ptr_f = root.left
+	}
+	if ptr_f != nil {
+		return lower_soa_ptr_field_addr(l, e, ptr_f, total_off)
+	}
+	operand := e.args[0]
+	base: Value_ID
+	if types.kind_of(l.tt, operand.type) == .Pointer || !is_lvalue_kind(operand.kind) {
+		base = lower_expr(l, operand)
+	} else {
+		base = lower_addr(l, operand)
+	}
+	if l.failed {
+		return INVALID_VALUE
+	}
+	return swizzle_from_base(l, e, base)
 }
