@@ -1509,26 +1509,15 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	// moves handle, so it is not rejected here. (f16 is integer-classed inside
 	// the SSA subset but ABI-passed in XMM: the cross-bank moves are f16 moves
 	// in the encoder.)
+	// Foreign (C ABI) calls share this path: the layout comes from the same
+	// classify_arguments as the direct emitter, aggregate arguments stage
+	// their eightbytes from the value's address like any Odin aggregate, and
+	// small aggregate results are reassembled from rax:rdx/xmm0:xmm1 below.
+	// The remaining SSEUP shapes (an aggregate with a vector member) fail
+	// here, before any code is emitted.
 	for at in arg_types {
 		if aggregate_has_sseup(s.tt, at) && ir.value_class(s.tt, at) != .Vec128 {
 			sel_fail(s, "SSEUP call argument")
-			return
-		}
-		if is_foreign {
-			// The C ABI path is built for scalar one-word arguments and
-			// results: aggregates (by-value structs, pairs) keep the direct
-			// emitter.
-			cls := ir.value_class(s.tt, at)
-			if cls == .Pair_Int || cls == .Pair_Float || cls == .Mem {
-				sel_fail(s, "foreign call argument of unsupported type")
-				return
-			}
-		}
-	}
-	if is_foreign {
-		cls := ir.value_class(s.tt, ret_type)
-		if cls == .Pair_Int || cls == .Pair_Float || cls == .Mem {
-			sel_fail(s, "foreign call result of unsupported type")
 			return
 		}
 	}
@@ -1786,13 +1775,25 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 				}
 			}
 			tmp := m_new_vreg(s.mir, .Int, types.RAWPTR)
-			m_emit(s.mir, M_Instr{op = .Alloca, type = types.add_pointer(s.tt, inst.type), dst = m_vreg(tmp), size = i64((size + 7) &~ 7), align = 8})
+			// At least one eightbyte: a zero-sized aggregate still gets a
+			// valid address and its (padding) word is written below.
+			object_size := (size + 7) &~ 7
+			if object_size < 8 {
+				object_size = 8
+			}
+			m_emit(s.mir, M_Instr{op = .Alloca, type = types.add_pointer(s.tt, inst.type), dst = m_vreg(tmp), size = i64(object_size), align = 8})
 			for w in 0 ..< words {
-				if temps[w] == INVALID_VREG {
-					continue
-				}
 				addr_t := m_new_vreg(s.mir, .Int, types.RAWPTR)
 				m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr_t), a = m_vreg(tmp), imm = i64(8 * w)})
+				if temps[w] == INVALID_VREG {
+					// Padding eightbyte: the direct emitter stores zero here,
+					// and the whole result object (padding included) may be
+					// read back through a transmute.
+					zero := m_new_vreg(s.mir, .Int, types.INT)
+					m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(zero), imm = 0})
+					m_emit(s.mir, M_Instr{op = .Store, type = types.INT, a = m_vreg(addr_t), b = m_vreg(zero)})
+					continue
+				}
 				wt := classes[w] == .SSE ? types.F64 : types.INT
 				m_emit(s.mir, M_Instr{op = .Store, type = wt, a = m_vreg(addr_t), b = m_vreg(temps[w])})
 			}
