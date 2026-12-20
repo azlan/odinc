@@ -281,24 +281,6 @@ contains_substring :: proc(haystack: string, needle: string) -> bool {
 	return false
 }
 
-// aggregate_has_sseup reports whether an aggregate's ABI classes use SSEUP
-// (the upper half of one XMM register). The SSA subset moves whole eightbytes
-// between registers and memory and cannot express a half-register move, so
-// such signatures and calls fall back to the direct emitter.
-@(private)
-aggregate_has_sseup :: proc(tt: ^types.Table, id: types.ID) -> bool {
-	if types.kind_of(tt, id) == .Invalid || types.kind_of(tt, id) == .Void {
-		return false
-	}
-	classes, words := classify_aggregate(tt, id)
-	for w in 0 ..< words {
-		if classes[w] == .SSEUP {
-			return true
-		}
-	}
-	return false
-}
-
 // emit_procedure_ssa emits procedure `index` with the SSA backend. Returns
 // false when the procedure is not in the SSA subset; the caller then emits it
 // with the direct emitter. On success offsets[index] is set like
@@ -345,25 +327,6 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	has_multi := mir.hidden_out != INVALID_VREG
 	layout := classify_arguments(tt, pd.return_type, has_multi, param_types, pd.has_context, false)
 	defer delete(layout.locations)
-	for pt in param_types {
-		// Aggregates larger than 16 bytes are passed on the stack (MEMORY
-		// class), so SSEUP never applies to them: only the small aggregates
-		// with a vector eightbyte are unsupported.
-		if types.size_of(tt, pt) <= 16 && aggregate_has_sseup(tt, pt) && ir.value_class(tt, pt) != .Vec128 {
-			m.ssa.fell_back += 1
-			if debug {
-				fmt.eprintfln("ssa fallback: %s (SSEUP parameter)", pd.name)
-			}
-			return false
-		}
-	}
-	if types.size_of(tt, pd.return_type) <= 16 && aggregate_has_sseup(tt, pd.return_type) && ir.value_class(tt, pd.return_type) != .Vec128 {
-		m.ssa.fell_back += 1
-		if debug {
-			fmt.eprintfln("ssa fallback: %s (SSEUP result)", pd.name)
-		}
-		return false
-	}
 	if layout.uses_sret {
 		// A procedure returning a >16-byte aggregate takes a hidden result
 		// pointer. Selection does not build that ABI yet (callers already fall
@@ -796,6 +759,9 @@ emit_aggregate_param :: proc(m: ^Module_Builder, alloc: ^M_Alloc, frame_off: i32
 		} else if loc.word_reg[w] < 0 {
 			// Padding eightbyte: no register carries it.
 			continue
+		} else if loc.word_high[w] {
+			// SSEUP: the upper half of the preceding word's XMM register.
+			movhps_m64_xmm(e, .RBP, dst, Xmm(u8(loc.word_reg[w])))
 		} else if loc.word_is_float[w] {
 			movsd_m64_xmm(e, .RBP, dst, Xmm(u8(loc.word_reg[w])))
 		} else {

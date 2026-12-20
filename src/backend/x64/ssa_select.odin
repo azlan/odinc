@@ -46,6 +46,14 @@ sel_fail :: proc(s: ^Sel, reason: string) {
 	}
 }
 
+// High_Merge is one deferred SSEUP merge: after a parallel argument/result
+// move group, the upper half of XMM `reg` is filled from the low half of `src`.
+@(private)
+High_Merge :: struct {
+	reg: Xmm,
+	src: VReg,
+}
+
 // select_function lowers `fn` into `mir`. Returns false (with a reason) when the
 // function uses a construct outside the M8.2 subset; `mir` may hold a partial
 // instruction list, which the caller discards.
@@ -1382,8 +1390,11 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		return
 	}
 	callee_v := args[0]
-	// A multi-return call passes its hidden result buffer as args[1] (op = 1).
-	has_out := inst.op == 1
+	// A multi-return call passes its result buffer as args[1]. op = 1 is the
+	// Odin hidden-buffer convention; op = 2 is a foreign (C ABI) multi-result
+	// call whose C tuple return is scattered into that buffer.
+	has_out := inst.op == 1 || inst.op == 2
+	foreign_multi := inst.op == 2
 	arg_base := 1
 	if has_out {
 		arg_base = 2
@@ -1409,6 +1420,12 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	variadic_al := false
 	ret_type := types.VOID
 	param_count := 0
+	// C tuple return layout of a foreign multi-result call (op = 2): the
+	// SysV classes and per-result offsets of the tuple the C ABI returns.
+	foreign_layout: Foreign_Return_Layout
+	defer if foreign_multi {
+		delete(foreign_layout.offsets)
+	}
 	arg_types: []types.ID
 	arg_types_owned := false
 	defer if arg_types_owned {
@@ -1425,6 +1442,13 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		is_foreign = callee.is_foreign
+		if foreign_multi {
+			if !is_foreign {
+				sel_fail(s, "foreign multi-result call to a non-foreign procedure")
+				return
+			}
+			foreign_layout = foreign_return_layout(s.tt, callee.returns[:])
+		}
 		// A variadic C callee takes the extra arguments flat, after the fixed
 		// parameters (the lowerer keeps them that way and promotes them).
 		variadic_foreign = is_foreign && callee.is_variadic
@@ -1472,6 +1496,12 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		param_count = len(pd.params)
 		arg_types = pd.params[:]
 	}
+	if foreign_multi && callee_idx < 0 {
+		// The C tuple return layout needs the callee's declared results; a
+		// procedure value carries no foreign-ness to apply it to.
+		sel_fail(s, "foreign multi-result call through a procedure value")
+		return
+	}
 	// A context-taking callee gets one extra IR argument at the end: the
 	// address of the caller's context local.
 	arg_count := len(args) - arg_base - (1 if has_ctx else 0)
@@ -1506,33 +1536,26 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		arg_types = ext
 	}
-	layout := classify_arguments(s.tt, ret_type, has_out, arg_types, has_ctx, is_foreign)
+	// A foreign multi-result call does not use the Odin hidden-buffer convention:
+	// its C tuple is returned in registers, or through a hidden pointer when
+	// the tuple is MEMORY class (force_sret).
+	layout := classify_arguments(s.tt, ret_type, has_out && !foreign_multi, arg_types, has_ctx, is_foreign, foreign_multi && foreign_layout.uses_memory)
 	defer delete(layout.locations)
 	// Indirect calls with stack-passed aggregate arguments are emitted: the
 	// comparator call of the sort network (two stack aggregates) used to
 	// produce a null callee, which the allocator soundness fixes resolved
 	// (docs/ssa_backend_status.md, the append/allocator section).
 	// 16-byte SIMD is SSE + SSEUP in one whole XMM register, which the Vec128
-	// moves handle, so it is not rejected here. (f16 is integer-classed inside
-	// the SSA subset but ABI-passed in XMM: the cross-bank moves are f16 moves
-	// in the encoder.)
+	// moves handle. Aggregates whose upper eightbyte is SSEUP (the upper half
+	// of the lower eightbyte's XMM register: a struct holding a 16-byte vector,
+	// or a vector straddling the eightbyte boundary) are staged word by word
+	// and merged into the register with Mov_High after the argument moves.
+	// (f16 is integer-classed inside the SSA subset but ABI-passed in XMM: the
+	// cross-bank moves are f16 moves in the encoder.)
 	// Foreign (C ABI) calls share this path: the layout comes from the same
 	// classify_arguments as the direct emitter, aggregate arguments stage
 	// their eightbytes from the value's address like any Odin aggregate, and
 	// small aggregate results are reassembled from rax:rdx/xmm0:xmm1 below.
-	// The remaining SSEUP shapes (an aggregate with a vector member) fail
-	// here, before any code is emitted.
-	for at in arg_types {
-		// >16-byte aggregates are MEMORY-class on the stack, never SSEUP.
-		if types.size_of(s.tt, at) <= 16 && aggregate_has_sseup(s.tt, at) && ir.value_class(s.tt, at) != .Vec128 {
-			sel_fail(s, "SSEUP call argument")
-			return
-		}
-	}
-	if types.size_of(s.tt, ret_type) <= 16 && aggregate_has_sseup(s.tt, ret_type) && ir.value_class(s.tt, ret_type) != .Vec128 {
-		sel_fail(s, "SSEUP call result")
-		return
-	}
 	if os.get_env("ODINC_DEBUG_SSA_DUMP_LAYOUT", context.temp_allocator) != "" {
 		// One line per call: the ABI decision for every argument, for
 		// comparing a call's parallel group with the layout it should realize.
@@ -1548,6 +1571,24 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	stack_total := align_up_int(layout.stack_bytes, 16)
 	if stack_total > s.mir.outgoing {
 		s.mir.outgoing = stack_total
+	}
+
+	// External multi-result calls: args[1] is the internal buffer the results
+	// are scattered into, and the C tuple needs its own staging image (the
+	// hidden pointer or the returned registers write the C layout there).
+	out_ptr := INVALID_VREG
+	if has_out {
+		out_ptr = sel_vreg(s, args[1])
+		if s.failed {
+			return
+		}
+	}
+	c_ptr := INVALID_VREG
+	if foreign_multi {
+		c_ptr = m_new_vreg(s.mir, .Int, types.RAWPTR)
+		c_size := max(foreign_layout.size, 8)
+		c_size = (c_size + 7) &~ 7
+		m_emit(s.mir, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(c_ptr), size = i64(c_size), align = 8})
 	}
 
 	// Aggregate arguments are addresses: load each ABI word into a temp
@@ -1649,6 +1690,12 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	}
 	// Register arguments (and the context slot) are one parallel move: a
 	// source may already sit in another argument's destination register.
+	// SSEUP words cannot join it: they merge into the upper half of the XMM
+	// register the lower word was just moved to, which must happen after the
+	// whole group (a group member reading that register must see its old
+	// value first). They are collected and emitted right after the group.
+	high_merges := make([dynamic]High_Merge)
+	defer delete(high_merges)
 	s.mir.next_par += 1
 	par := s.mir.next_par
 	for loc, i in layout.locations {
@@ -1675,7 +1722,10 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 					continue
 				}
 				wt := loc.word_is_float[w] ? types.F64 : types.INT
-				if loc.word_is_float[w] {
+				if loc.word_high[w] {
+					// SSEUP: the upper half of word w-1's XMM register.
+					append(&high_merges, High_Merge{reg = Xmm(u8(loc.word_reg[w])), src = agg_temps[agg_off[i] + w]})
+				} else if loc.word_is_float[w] {
 					m_emit(s.mir, M_Instr{op = .Mov, type = wt, dst = m_xmm(Xmm(u8(loc.word_reg[w]))), a = m_vreg(agg_temps[agg_off[i] + w]), par = par})
 				} else {
 					m_emit(s.mir, M_Instr{op = .Mov, type = wt, dst = m_gp(ARG_REGS[loc.word_reg[w]]), a = m_vreg(agg_temps[agg_off[i] + w]), par = par})
@@ -1705,12 +1755,17 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	}
 	if has_out {
 		// Hidden result buffer, in the first argument register like the
-		// direct emitter's multi-return ABI.
-		out_v := sel_vreg(s, args[1])
-		if s.failed {
-			return
+		// direct emitter's multi-return ABI. A foreign multi-result call
+		// passes the C staging image instead when the tuple is MEMORY class
+		// (the callee writes the C layout there); otherwise the tuple comes
+		// back in registers.
+		if foreign_multi {
+			if foreign_layout.uses_memory {
+				m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(ARG_REGS[0]), a = m_vreg(c_ptr), par = par})
+			}
+		} else {
+			m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(ARG_REGS[0]), a = m_vreg_word(out_ptr, 0), par = par})
 		}
-		m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(ARG_REGS[0]), a = m_vreg_word(out_v, 0), par = par})
 	}
 	if layout.has_context {
 		// The callee copies the context from the address we pass.
@@ -1719,6 +1774,14 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(ARG_REGS[layout.context_reg]), a = m_vreg(ctx_v), par = par})
+	}
+	if len(high_merges) > 0 {
+		// After the parallel group the low halves are in their XMM registers and
+		// nothing reads those registers again before the call, so the SSEUP
+		// upper halves can be merged (movhps/punpcklqdq: no scratch register).
+		for hm in high_merges {
+			m_emit(s.mir, M_Instr{op = .Mov_High, type = types.F64, dst = m_xmm(hm.reg), a = m_vreg(hm.src)})
+		}
 	}
 	if callee_idx >= 0 {
 		if variadic_al {
@@ -1741,6 +1804,65 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Call_Indirect, a = m_gp(.R11)})
 	}
 
+	if foreign_multi {
+		// The C tuple return: register eightbytes are spilled into the
+		// staging image (the callee already wrote it for MEMORY class),
+		// then every result is copied from its C tuple offset into its
+		// internal Odin slot.
+		words_map: [2]Abi_Word
+		if !foreign_layout.uses_memory {
+			words_map, _, _ = map_aggregate_words(foreign_layout.classes, foreign_layout.words)
+			temps := make([]VReg, foreign_layout.words)
+			defer delete(temps)
+			s.mir.next_par += 1
+			par := s.mir.next_par
+			for w in 0 ..< foreign_layout.words {
+				wm := words_map[w]
+				if wm.reg < 0 {
+					temps[w] = INVALID_VREG
+					continue
+				}
+				if wm.is_float {
+					if wm.high {
+						temps[w] = m_new_vreg(s.mir, .Int, types.INT)
+						m_emit(s.mir, M_Instr{op = .High_Out, type = types.F64, dst = m_vreg(temps[w]), a = m_xmm(Xmm(u8(wm.reg))), par = par})
+					} else {
+						temps[w] = m_new_vreg(s.mir, .Float, types.F64)
+						m_emit(s.mir, M_Instr{op = .Mov, type = types.F64, dst = m_vreg(temps[w]), a = m_xmm(Xmm(u8(wm.reg))), par = par})
+					}
+				} else {
+					temps[w] = m_new_vreg(s.mir, .Int, types.INT)
+					reg := wm.reg == 0 ? Reg.RAX : Reg.RDX
+					m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(temps[w]), a = m_gp(reg), par = par})
+				}
+			}
+			for w in 0 ..< foreign_layout.words {
+				if temps[w] == INVALID_VREG {
+					continue
+				}
+				addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
+				m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(c_ptr), imm = i64(8 * w)})
+				wt := words_map[w].is_float && !words_map[w].high ? types.F64 : types.INT
+				m_emit(s.mir, M_Instr{op = .Store, type = wt, a = m_vreg(addr), b = m_vreg(temps[w])})
+			}
+		}
+		cursor := 0
+		callee := &s.m.program.procs[callee_idx]
+		for ret, i in callee.returns {
+			slot := ir.multi_return_slot_offset(s.tt, ret.type, &cursor)
+			size := types.size_of(s.tt, ret.type)
+			if size <= 0 {
+				continue
+			}
+			src := m_new_vreg(s.mir, .Int, types.RAWPTR)
+			dst := m_new_vreg(s.mir, .Int, types.RAWPTR)
+			m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(src), a = m_vreg(c_ptr), imm = i64(foreign_layout.offsets[i])})
+			m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(dst), a = m_vreg(out_ptr), imm = i64(slot)})
+			m_emit(s.mir, M_Instr{op = .Rep_Copy, a = m_vreg(dst), b = m_vreg(src), imm = i64(size)})
+		}
+		return
+	}
+
 	if inst.result != ir.INVALID_VALUE {
 		rv := sel_vreg(s, inst.result)
 		if s.failed {
@@ -1756,30 +1878,34 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			// Move them into temps first: the alloca/lea encodings use RAX
 			// as scratch in spill mode and would destroy word 0. Then spill
 			// the temps into a temp object whose address is the result.
+			// An SSEUP word is the upper half of the preceding XMM register:
+			// it is captured with High_Out into an integer temp.
 			size := types.size_of(s.tt, inst.type)
 			classes, words := classify_aggregate(s.tt, inst.type)
+			words_map, _, _ := map_aggregate_words(classes, words)
 			temps := make([]VReg, words)
 			defer delete(temps)
 			s.mir.next_par += 1
 			par := s.mir.next_par
-			int_i := 0
-			sse_i := 0
 			for w in 0 ..< words {
-				if classes[w] == .None {
+				wm := words_map[w]
+				if wm.reg < 0 {
 					// Padding eightbyte: no register carries it.
 					temps[w] = INVALID_VREG
 					continue
 				}
-				is_f := classes[w] == .SSE
-				wt := is_f ? types.F64 : types.INT
-				temps[w] = m_new_vreg(s.mir, is_f ? ir.Val_Class.Float : .Int, wt)
-				if is_f {
-					m_emit(s.mir, M_Instr{op = .Mov, type = wt, dst = m_vreg(temps[w]), a = m_xmm(Xmm(u8(sse_i))), par = par})
-					sse_i += 1
+				if wm.is_float {
+					if wm.high {
+						temps[w] = m_new_vreg(s.mir, .Int, types.INT)
+						m_emit(s.mir, M_Instr{op = .High_Out, type = types.F64, dst = m_vreg(temps[w]), a = m_xmm(Xmm(u8(wm.reg))), par = par})
+					} else {
+						temps[w] = m_new_vreg(s.mir, .Float, types.F64)
+						m_emit(s.mir, M_Instr{op = .Mov, type = types.F64, dst = m_vreg(temps[w]), a = m_xmm(Xmm(u8(wm.reg))), par = par})
+					}
 				} else {
-					reg := int_i == 0 ? Reg.RAX : Reg.RDX
-					m_emit(s.mir, M_Instr{op = .Mov, type = wt, dst = m_vreg(temps[w]), a = m_gp(reg), par = par})
-					int_i += 1
+					temps[w] = m_new_vreg(s.mir, .Int, types.INT)
+					reg := wm.reg == 0 ? Reg.RAX : Reg.RDX
+					m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(temps[w]), a = m_gp(reg), par = par})
 				}
 			}
 			tmp := m_new_vreg(s.mir, .Int, types.RAWPTR)
@@ -1802,7 +1928,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 					m_emit(s.mir, M_Instr{op = .Store, type = types.INT, a = m_vreg(addr_t), b = m_vreg(zero)})
 					continue
 				}
-				wt := classes[w] == .SSE ? types.F64 : types.INT
+				wt := words_map[w].is_float && !words_map[w].high ? types.F64 : types.INT
 				m_emit(s.mir, M_Instr{op = .Store, type = wt, a = m_vreg(addr_t), b = m_vreg(temps[w])})
 			}
 			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(rv), a = m_vreg(tmp)})
@@ -1996,11 +2122,15 @@ sel_terminator :: proc(s: ^Sel, from: ir.Block_ID, inst: ^ir.Inst) {
 			case .Mem:
 				// Small aggregate return: load each word from the address,
 				// then move them to rax:rdx / xmm0:xmm1 in one parallel group.
+				// An SSEUP word is the upper half of the preceding XMM
+				// register: it is merged after the group (nothing reads that
+				// register afterwards).
 				classes, words := classify_aggregate(s.tt, t)
+				words_map, _, _ := map_aggregate_words(classes, words)
 				temps := make([]VReg, words)
 				defer delete(temps)
 				for w in 0 ..< words {
-					is_f := classes[w] == .SSE
+					is_f := words_map[w].is_float
 					wt := is_f ? types.F64 : types.INT
 					temps[w] = m_new_vreg(s.mir, is_f ? ir.Val_Class.Float : .Int, wt)
 					addr_t := m_new_vreg(s.mir, .Int, types.RAWPTR)
@@ -2009,20 +2139,26 @@ sel_terminator :: proc(s: ^Sel, from: ir.Block_ID, inst: ^ir.Inst) {
 				}
 				s.mir.next_par += 1
 				par := s.mir.next_par
-				int_i := 0
-				sse_i := 0
+				high_merges := make([dynamic]High_Merge)
+				defer delete(high_merges)
 				for w in 0 ..< words {
-					if classes[w] == .None {
+					wm := words_map[w]
+					if wm.reg < 0 {
 						continue
 					}
-					if classes[w] == .SSE {
-						m_emit(s.mir, M_Instr{op = .Mov, type = types.F64, dst = m_xmm(Xmm(u8(sse_i))), a = m_vreg(temps[w]), par = par})
-						sse_i += 1
+					if wm.is_float {
+						if wm.high {
+							append(&high_merges, High_Merge{reg = Xmm(u8(wm.reg)), src = temps[w]})
+						} else {
+							m_emit(s.mir, M_Instr{op = .Mov, type = types.F64, dst = m_xmm(Xmm(u8(wm.reg))), a = m_vreg(temps[w]), par = par})
+						}
 					} else {
-						reg := int_i == 0 ? Reg.RAX : Reg.RDX
+						reg := wm.reg == 0 ? Reg.RAX : Reg.RDX
 						m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_gp(reg), a = m_vreg(temps[w]), par = par})
-						int_i += 1
 					}
+				}
+				for hm in high_merges {
+					m_emit(s.mir, M_Instr{op = .Mov_High, type = types.F64, dst = m_xmm(hm.reg), a = m_vreg(hm.src)})
 				}
 			case .Pair_Int:
 				// SysV returns a 16-byte integer-class aggregate in rax:rdx.
