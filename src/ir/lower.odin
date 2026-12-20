@@ -5234,10 +5234,13 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Simd_Extract:
 		// Dynamic lane read v[i] (or_index 2): materialize the vector into a
 		// temp object and load the lane. The bit-gather forms (or_index 0/1,
-		// one bit per lane) stay with the direct emitter.
+		// one bit per lane) fold every lane into one bit set.
 		if e.or_index != 2 {
-			lower_fail(l, "simd bit-gather extract")
-			return INVALID_VALUE
+			if e.or_index != 0 && e.or_index != 1 {
+				lower_fail(l, "simd bit-gather extract")
+				return INVALID_VALUE
+			}
+			return lower_simd_bit_gather(l, e)
 		}
 		if value_class(l.tt, e.left.type) == .Mem {
 			// A wide vector is a memory object: its value is the address the
@@ -5327,6 +5330,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Simd_Select:
 		// Lane-wise select: mask ? a : b. The mask is a comparison's vector
 		// (all-ones or all-zeros per lane).
+		if value_class(l.tt, e.type) == .Mem {
+			return lower_simd_mem_select(l, e)
+		}
 		if value_class(l.tt, e.type) != .Vec128 || value_class(l.tt, e.left.type) != .Vec128 ||
 		   len(e.args) != 2 {
 			lower_fail(l, "simd select of unsupported type")
@@ -5343,6 +5349,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Simd_Reduce:
 		// Horizontal reduction to one lane. The op index matches the direct
 		// emitter (add, mul, min, max, and, or, xor).
+		if value_class(l.tt, e.left.type) == .Mem {
+			return lower_simd_mem_reduce(l, e)
+		}
 		if value_class(l.tt, e.left.type) != .Vec128 || e.or_index < 0 || e.or_index > 6 {
 			lower_fail(l, "simd reduce of unsupported type")
 			return INVALID_VALUE
@@ -8210,6 +8219,23 @@ simd_lane_bits_type :: proc(esize: int) -> types.ID {
 	return types.U64
 }
 
+// simd_operand_addr returns an address for a SIMD operand: a memory-class
+// value already is one, and a 16-byte vector (an XMM value in this IR) is
+// materialized into a temp first.
+@(private)
+simd_operand_addr :: proc(l: ^Lowerer, v: Value_ID, ty: types.ID) -> Value_ID {
+	if is_address_value(l, v) {
+		return v
+	}
+	if value_class(l.tt, ty) == .Vec128 {
+		buf := alloca(&l.b, ty)
+		store(&l.b, buf, v)
+		return buf
+	}
+	lower_failf(l, "SIMD operand of unsupported type %s", types.name_of(l.tt, ty))
+	return INVALID_VALUE
+}
+
 // lower_simd_mem_mask_cmp builds the lane mask of a comparison between two
 // wide SIMD values (memory objects): every lane compares as the equivalent
 // scalar comparison and an all-ones or zero mask lane of the lane's bit width
@@ -8259,6 +8285,293 @@ lower_simd_mem_mask_cmp :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type
 		store(&l.b, field_ptr(&l.b, buf, off, ptr_bits), mask)
 	}
 	return buf
+}
+
+// lower_simd_mem_shift lowers a shift of a wide SIMD value (a memory object)
+// by a vector count (one count lane per operand lane) or by a scalar count
+// broadcast to every lane. Each lane follows the direct emitter's lane loop:
+// the lane loads zero-extended as its own bit pattern, a signed right shift
+// sign-extends first, the shift runs at 64 bits (so x86 masks the count to 63),
+// and the result truncates back to the lane width.
+@(private)
+lower_simd_mem_shift :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: types.ID, x, y: Value_ID, signed: bool) -> Value_ID {
+	elem, lanes := simd_elem(l, operand_type)
+	esize := elem == types.INVALID ? 0 : types.size_of(l.tt, elem)
+	if esize <= 0 || esize > 8 || lanes <= 0 || !is_address_value(l, x) {
+		lower_failf(l, "shift of unsupported SIMD type %s", types.name_of(l.tt, operand_type))
+		return INVALID_VALUE
+	}
+	ek := types.kind_of(l.tt, resolve_distinct_type(l.tt, elem))
+	if ek != .F16 && !is_float_scalar(ek) && !types.is_integer(l.tt, elem) {
+		lower_failf(l, "shift of unsupported SIMD lane type %s", types.name_of(l.tt, elem))
+		return INVALID_VALUE
+	}
+	lane_bits := simd_lane_bits_type(esize)
+	ptr_lane := types.add_pointer(l.tt, lane_bits)
+	// The count operand: a SIMD value addresses one count lane per operand
+	// lane; anything else is a scalar count. A count lane loads zero-extended,
+	// like the direct emitter.
+	right_ty := fn_operand_type(l, y)
+	right_base := resolve_distinct_type(l.tt, right_ty)
+	if types.kind_of(l.tt, right_base) == .Pointer {
+		right_base = resolve_distinct_type(l.tt, types.elem_of(l.tt, right_base))
+	}
+	right_is_simd := types.kind_of(l.tt, right_base) == .Simd
+	right_bits: types.ID
+	right_esize: int
+	count_addr := y
+	if right_is_simd {
+		right_elem, _ := simd_elem(l, right_base)
+		right_esize = right_elem == types.INVALID ? 0 : types.size_of(l.tt, right_elem)
+		if right_esize <= 0 || right_esize > 8 {
+			lower_failf(l, "shift count of unsupported type %s", types.name_of(l.tt, right_ty))
+			return INVALID_VALUE
+		}
+		right_bits = simd_lane_bits_type(right_esize)
+		count_addr = simd_operand_addr(l, y, right_base)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	} else if is_float_scalar(types.kind_of(l.tt, right_ty)) {
+		// A float count would need its raw bit pattern, not a numeric
+		// conversion: leave it to the direct emitter.
+		lower_failf(l, "shift count of unsupported type %s", types.name_of(l.tt, right_ty))
+		return INVALID_VALUE
+	}
+	buf := alloca(&l.b, type_id)
+	for i in 0 ..< lanes {
+		off := i * esize
+		// A signed right shift loads the lane as its signed type so the
+		// extension (and the interpreter's normalization) sign-extends;
+		// every other shift is a bit-pattern operation and loads unsigned.
+		lane_load_ty := signed && op == .Shr ? elem : lane_bits
+		xv := load(&l.b, field_ptr(&l.b, x, off, types.add_pointer(l.tt, lane_load_ty)), lane_load_ty)
+		if esize < 8 {
+			xv = convert(&l.b, .Ext, types.U64, xv, signed && op == .Shr ? 1 : 0)
+		} else {
+			xv = as_type(l, xv, types.U64)
+		}
+		cv: Value_ID
+		if right_is_simd {
+			cv = load(&l.b, field_ptr(&l.b, count_addr, i * right_esize, types.add_pointer(l.tt, right_bits)), right_bits)
+			if right_esize < 8 {
+				cv = convert(&l.b, .Ext, types.U64, cv, 0)
+			} else {
+				cv = as_type(l, cv, types.U64)
+			}
+		} else {
+			cv = convert_value(l, y, right_ty, types.U64)
+		}
+		if l.failed {
+			return INVALID_VALUE
+		}
+		// x86 masks a 64-bit shift count to 63; the IR's checked shift
+		// semantics would zero a count >= 64 instead, so mask explicitly to
+		// reproduce the direct emitter exactly.
+		cv = binary(&l.b, .And, types.U64, cv, const_int(&l.b, types.U64, 63))
+		kind := Inst_Kind.Shl
+		if op == .Shr {
+			kind = signed ? .Sar : .Shr
+		}
+		shifted := binary(&l.b, kind, types.U64, xv, cv)
+		rv := shifted
+		if esize < 8 {
+			rv = convert(&l.b, .Trunc, lane_bits, shifted)
+		}
+		store(&l.b, field_ptr(&l.b, buf, off, ptr_lane), rv)
+	}
+	return buf
+}
+
+// lower_simd_mem_select lowers simd.select on a wide SIMD value exactly like
+// the direct emitter: start from the false operand and overwrite whole mask
+// lanes the mask selects - a mask lane is selected when its raw bits are
+// non-zero, and a whole lane is copied (a b32 lane has only its low byte set,
+// so a per-byte selection would mix two operands). The mask lane size must
+// match the data lane size; anything else falls back.
+@(private)
+lower_simd_mem_select :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	size := types.size_of(l.tt, e.type)
+	if size <= 0 || len(e.args) != 2 || value_class(l.tt, e.left.type) != .Mem {
+		lower_fail(l, "simd select of unsupported type")
+		return INVALID_VALUE
+	}
+	mask_elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, e.left.type))
+	data_elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, e.type))
+	mask_esize := types.size_of(l.tt, mask_elem)
+	data_esize := types.size_of(l.tt, data_elem)
+	if mask_esize <= 0 || mask_esize > 8 || mask_esize != data_esize || size % mask_esize != 0 {
+		lower_fail(l, "simd select of unsupported type")
+		return INVALID_VALUE
+	}
+	mask_v := lower_expr(l, e.left)
+	x_v := lower_expr(l, e.args[0])
+	y_v := lower_expr(l, e.args[1])
+	if l.failed {
+		return INVALID_VALUE
+	}
+	mask := simd_operand_addr(l, mask_v, e.left.type)
+	x := simd_operand_addr(l, x_v, e.args[0].type)
+	y := simd_operand_addr(l, y_v, e.args[1].type)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	buf := alloca(&l.b, e.type)
+	blit(&l.b, buf, y, i64(size))
+	lane_bits := simd_lane_bits_type(mask_esize)
+	ptr_mask := types.add_pointer(l.tt, lane_bits)
+	ptr_u8 := types.add_pointer(l.tt, types.U8)
+	zero := const_int(&l.b, lane_bits, 0)
+	for off := 0; off < size; off += mask_esize {
+		mb := load(&l.b, field_ptr(&l.b, mask, off, ptr_mask), lane_bits)
+		cond := icmp(&l.b, .Ne, types.BOOL, mb, zero)
+		for k in 0 ..< mask_esize {
+			xb := load(&l.b, field_ptr(&l.b, x, off + k, ptr_u8), types.U8)
+			yb := load(&l.b, field_ptr(&l.b, y, off + k, ptr_u8), types.U8)
+			store(&l.b, field_ptr(&l.b, buf, off + k, ptr_u8), select_value(&l.b, types.U8, cond, xb, yb))
+		}
+	}
+	return buf
+}
+
+// lower_simd_mem_reduce lowers a horizontal reduction of a wide SIMD value
+// (a memory object) to one lane scalar, mirroring the direct emitter: float
+// lanes fold with their scalar operations (min/max keep the second operand on
+// NaN or equality, like minss/maxss), integer lanes (and f16, which the direct
+// emitter folds as 16-bit bit patterns) fold at 64 bits and truncate back to
+// the lane width at the end.
+@(private)
+lower_simd_mem_reduce :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	elem, lanes := simd_elem(l, e.left.type)
+	esize := elem == types.INVALID ? 0 : types.size_of(l.tt, elem)
+	if esize <= 0 || esize > 8 || lanes <= 0 || e.or_index < 0 || e.or_index > 6 {
+		lower_fail(l, "simd reduce of unsupported type")
+		return INVALID_VALUE
+	}
+	ek := types.kind_of(l.tt, resolve_distinct_type(l.tt, elem))
+	op := Vec_Reduce_Op(e.or_index)
+	ptr_elem := types.add_pointer(l.tt, elem)
+	x := lower_expr(l, e.left)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	if !is_address_value(l, x) {
+		lower_fail(l, "simd reduce of unsupported type")
+		return INVALID_VALUE
+	}
+	if ek == .F32 || ek == .F64 {
+		acc := load(&l.b, field_ptr(&l.b, x, 0, ptr_elem), elem)
+		for i in 1 ..< lanes {
+			v := load(&l.b, field_ptr(&l.b, x, i * esize, ptr_elem), elem)
+			#partial switch op {
+			case .Add:
+				acc = binary(&l.b, .FAdd, elem, acc, v)
+			case .Mul:
+				acc = binary(&l.b, .FMul, elem, acc, v)
+			case .Min:
+				acc = select_value(&l.b, elem, fcmp(&l.b, .Lt, acc, v), acc, v)
+			case .Max:
+				acc = select_value(&l.b, elem, fcmp(&l.b, .Gt, acc, v), acc, v)
+			case:
+				lower_fail(l, "simd reduce of unsupported type")
+				return INVALID_VALUE
+			}
+		}
+		return acc
+	}
+	is_int := types.is_integer(l.tt, elem)
+	is_half := ek == .F16
+	if !is_int && !is_half {
+		lower_fail(l, "simd reduce of unsupported type")
+		return INVALID_VALUE
+	}
+	// The direct emitter loads every lane 64-bit-extended (sign for signed
+	// integers, zero otherwise) and folds there, normalizing to the lane
+	// width only once at the end. Half lanes are bit patterns: they load as
+	// u16 and fold unsigned, like the direct emitter's integer path.
+	signed := is_int && types.is_signed_integer(l.tt, elem)
+	lane_ty := is_half ? types.U16 : elem
+	ptr_lane := types.add_pointer(l.tt, lane_ty)
+	acc := load(&l.b, field_ptr(&l.b, x, 0, ptr_lane), lane_ty)
+	if esize < 8 {
+		acc = convert(&l.b, .Ext, types.I64, acc, signed ? 1 : 0)
+	} else {
+		acc = as_type(l, acc, types.I64)
+	}
+	for i in 1 ..< lanes {
+		v := load(&l.b, field_ptr(&l.b, x, i * esize, ptr_lane), lane_ty)
+		if esize < 8 {
+			v = convert(&l.b, .Ext, types.I64, v, signed ? 1 : 0)
+		} else {
+			v = as_type(l, v, types.I64)
+		}
+		#partial switch op {
+		case .Add:
+			acc = binary(&l.b, .Add, types.I64, acc, v)
+		case .Mul:
+			acc = binary(&l.b, .Mul, types.I64, acc, v)
+		case .Min:
+			acc = select_value(&l.b, types.I64, icmp(&l.b, signed ? .Le : .Ule, types.BOOL, acc, v), acc, v)
+		case .Max:
+			acc = select_value(&l.b, types.I64, icmp(&l.b, signed ? .Ge : .Uge, types.BOOL, acc, v), acc, v)
+		case .And:
+			acc = binary(&l.b, .And, types.I64, acc, v)
+		case .Or:
+			acc = binary(&l.b, .Or, types.I64, acc, v)
+		case .Xor:
+			acc = binary(&l.b, .Xor, types.I64, acc, v)
+		}
+	}
+	if esize < 8 {
+		res := convert(&l.b, .Trunc, lane_ty, acc)
+		return as_type(l, res, e.type)
+	}
+	return as_type(l, acc, e.type)
+}
+
+// lower_simd_bit_gather lowers simd_extract_msbs/lsbs (or_index 0/1): lane 0
+// becomes the lowest bit of the result and each later lane the next one up,
+// reading the top or low bit of every lane - the direct emitter's fold. The
+// result must fit one machine word (the direct emitter only ever fills RAX).
+@(private)
+lower_simd_bit_gather :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	x := lower_expr(l, e.left)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	addr := simd_operand_addr(l, x, e.left.type)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	info := types.info_of(l.tt, resolve_distinct_type(l.tt, e.left.type))
+	elem := info.elem
+	esize := types.size_of(l.tt, elem)
+	lanes := info.array_len
+	res_size := types.size_of(l.tt, e.type)
+	if esize <= 0 || esize > 8 || lanes > 64 || res_size > 8 {
+		lower_fail(l, "simd bit-gather extract")
+		return INVALID_VALUE
+	}
+	lane_ty := simd_lane_bits_type(esize)
+	ptr_lane := types.add_pointer(l.tt, lane_ty)
+	acc := const_int(&l.b, types.U64, 0)
+	for li := lanes - 1; li >= 0; li -= 1 {
+		lane := load(&l.b, field_ptr(&l.b, addr, li * esize, ptr_lane), lane_ty)
+		bit := lane
+		if e.or_index == 0 {
+			bit = binary(&l.b, .Shr, lane_ty, bit, const_int(&l.b, lane_ty, u64(esize * 8 - 1)))
+		}
+		bit = binary(&l.b, .And, lane_ty, bit, const_int(&l.b, lane_ty, 1))
+		acc = binary(&l.b, .Shl, types.U64, acc, const_int(&l.b, types.U64, 1))
+		acc = binary(&l.b, .Or, types.U64, acc, convert_value(l, bit, lane_ty, types.U64))
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
+	if res_size < 8 {
+		acc = convert(&l.b, .Trunc, simd_lane_bits_type(res_size), acc)
+	}
+	return as_type(l, acc, e.type)
 }
 
 // simd_elem returns the lane type and lane count of a SIMD type (through
@@ -8425,6 +8738,10 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		}
 	}
 	if k == .Simd && !is_cmp && value_class(l.tt, operand_type) == .Mem {
+		if op == .Shl || op == .Shr {
+			// A shift count may be a vector (an address) or a scalar word.
+			return lower_simd_mem_shift(l, op, operand_type, type_id, x, y, signed)
+		}
 		// Wide SIMD arithmetic: the vector is a memory object, so each lane is
 		// a scalar load/op/store into a fresh result object.
 		if !is_address_value(l, x) || !is_address_value(l, y) {
