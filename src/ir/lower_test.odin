@@ -737,6 +737,47 @@ main :: proc() -> int {
 		0,
 	},
 	{
+		// Matrix arithmetic with the literal as the starting point: the
+		// literal is a memory aggregate stored in column-major slots; product,
+		// matrix*vector, element-wise sum, indexing (m[i, j], a column m[i],
+		// through a pointer), by-value parameter/return, negation and compound
+		// assignment all unroll over the static dimensions.
+		"matrix_arith_lit",
+		`package main
+A :: matrix[2, 2]f32
+N :: matrix[2, 3]i32
+id :: proc(m: A) -> A { return m }
+main :: proc() -> int {
+	a := A{1, 2, 3, 4}
+	b := A{5, 6, 7, 8}
+	p := a * b
+	if p[0, 0] != 19 || p[0, 1] != 22 || p[1, 0] != 43 || p[1, 1] != 50 { return 1 }
+	v := [2]f32{1, 2}
+	w := p * v
+	if w[0] != 63 || w[1] != 143 { return 2 }
+	s := a + a
+	if s[0, 0] != 2 || s[1, 1] != 8 || s[0, 1] != 4 { return 3 }
+	col := a[1]
+	if col[0] != 2 || col[1] != 4 { return 4 }
+	n := N{1, 2, 3, 4, 5, 6}
+	if n[0, 2] != 3 || n[1, 0] != 4 { return 5 }
+	nv := [3]i32{1, 1, 1}
+	nw := n * nv
+	if nw[0, 0] != 6 || nw[1, 0] != 15 { return 6 }
+	if a[0, 0] != 1 || a[1, 0] != 3 { return 7 }
+	if id(a)[1, 1] != 4 { return 8 }
+	pa := &a
+	if pa[1, 1] != 4 { return 9 }
+	neg := -a
+	if neg[0, 0] != -1 || neg[1, 1] != -4 { return 10 }
+	c := a
+	c *= 2
+	if c[0, 0] != 2 || c[1, 1] != 8 { return 11 }
+	return 0
+}`,
+		0,
+	},
+	{
 		"vec_quaternion_eq",
 		`package main
 main :: proc() -> int {
