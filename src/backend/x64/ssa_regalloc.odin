@@ -1738,7 +1738,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 	}
 	slot_offs := make([]i32, len(colored_slots))
 	defer delete(slot_offs)
-	ra_layout_frame(fn, &alloc, colored_slots[:], slot_offs, outgoing)
+	ra_layout_frame(fn, &alloc, colored_slots[:], slot_offs, outgoing, &lv)
 	for &s in segs {
 		if s.state == .Spilled {
 			s.loc = M_Loc{kind = .Slot, slot = slot_offs[s.slot_id]}
@@ -2094,13 +2094,440 @@ ra_color_slots :: proc(slot_list: []Ra_Slot) -> (color: []int, colored: [dynamic
 	return
 }
 
+// --- Alloca object layout ---
+//
+// An Alloca reserves a frame object for a local. The object is reached through
+// the Alloca's dst vreg and every pointer derived from it by copies and field
+// Leas: that address class bounds the object's lifetime. When the class never
+// escapes (every use is a memory access through it, a copy, or a Lea), the
+// object's storage can be shared with another confined object whose span is
+// disjoint - the same coloring idea as spill slots, in one pool for allocas.
+
+@(private)
+Ra_Alloca_Item :: struct {
+	inst:  int, // MIR index of the Alloca instruction
+	start: int,
+	end:   int,
+	size:  int,
+	align: int,
+	share: bool, // address class provably confined to the span
+}
+
+// Ra_Alloca_Heap is a min-heap of color indices ordered by span end (then
+// index) over a Ra_Alloca_Item list.
+@(private)
+Ra_Alloca_Heap :: struct {
+	items: [dynamic]int,
+}
+
+@(private)
+ra_alloca_heap_less :: proc(slots: []Ra_Alloca_Item, a, b: int) -> bool {
+	if slots[a].end != slots[b].end {
+		return slots[a].end < slots[b].end
+	}
+	return a < b
+}
+
+@(private)
+ra_alloca_heap_push :: proc(h: ^Ra_Alloca_Heap, slots: []Ra_Alloca_Item, si: int) {
+	append(&h.items, si)
+	i := len(h.items) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !ra_alloca_heap_less(slots, h.items[i], h.items[parent]) {
+			break
+		}
+		h.items[i], h.items[parent] = h.items[parent], h.items[i]
+		i = parent
+	}
+}
+
+@(private)
+ra_alloca_heap_pop :: proc(h: ^Ra_Alloca_Heap, slots: []Ra_Alloca_Item) -> int {
+	top := h.items[0]
+	last := pop(&h.items)
+	if len(h.items) > 0 {
+		h.items[0] = last
+		i := 0
+		for {
+			l := 2 * i + 1
+			r := l + 1
+			small := i
+			if l < len(h.items) && ra_alloca_heap_less(slots, h.items[l], h.items[small]) {
+				small = l
+			}
+			if r < len(h.items) && ra_alloca_heap_less(slots, h.items[r], h.items[small]) {
+				small = r
+			}
+			if small == i {
+				break
+			}
+			h.items[i], h.items[small] = h.items[small], h.items[i]
+			i = small
+		}
+	}
+	return top
+}
+
+@(private)
+ra_alloca_find :: proc(parent: []int, x: int) -> int {
+	root := x
+	for parent[root] != root {
+		root = parent[root]
+	}
+	cur := x
+	for parent[cur] != root {
+		parent[cur], cur = root, parent[cur]
+	}
+	return root
+}
+
+@(private)
+ra_alloca_union :: proc(parent: []int, a, b: int) {
+	ra, rb := ra_alloca_find(parent, a), ra_alloca_find(parent, b)
+	if ra != rb {
+		parent[ra] = rb
+	}
+}
+
+// ra_layout_allocas assigns frame offsets to every Alloca object of `fn`,
+// starting at distance `used`, and returns the new used distance. Objects
+// share one slot when their address classes are confined and their spans are
+// disjoint; a shared slot's size and alignment are the maxima of its
+// occupants, and every occupant of a slot is addressed by the same offset.
+@(private)
+ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_Liveness) -> int {
+	used := start
+	nv := len(fn.vregs)
+	has_alloca := false
+	for inst in fn.insts {
+		if inst.op == .Alloca {
+			has_alloca = true
+			break
+		}
+	}
+	if !has_alloca {
+		return start
+	}
+	parent := make([]int, nv)
+	defer delete(parent)
+	for i in 0 ..< nv {
+		parent[i] = i
+	}
+
+	// Follow Mov/Lea edges outward from every Alloca address: a class is the
+	// set of pointers derived from one object, never a merge of unrelated
+	// pointer values. Edges are a per-vreg linked list over one flat array.
+	head := make([]int, nv)
+	defer delete(head)
+	for &h in head {
+		h = -1
+	}
+	to := make([dynamic]int)
+	next := make([dynamic]int)
+	defer {
+		delete(to)
+		delete(next)
+	}
+	for inst in fn.insts {
+		if inst.op != .Mov && inst.op != .Lea {
+			continue
+		}
+		if inst.dst.kind != .VReg || inst.a.kind != .VReg || inst.dst.word != 0 || inst.a.word != 0 {
+			continue
+		}
+		d := int(inst.dst.id)
+		a := int(inst.a.id)
+		if d >= nv || a >= nv || d == a {
+			continue
+		}
+		append(&to, a)
+		append(&next, head[d])
+		head[d] = len(to) - 1
+		append(&to, d)
+		append(&next, head[a])
+		head[a] = len(to) - 1
+	}
+	queue := make([dynamic]int)
+	defer delete(queue)
+	for inst in fn.insts {
+		if inst.op != .Alloca || inst.dst.kind != .VReg {
+			continue
+		}
+		if int(inst.dst.id) < nv {
+			append(&queue, int(inst.dst.id))
+		}
+	}
+	for len(queue) > 0 {
+		x := pop(&queue)
+		for e := head[x]; e >= 0; e = next[e] {
+			y := to[e]
+			if ra_alloca_find(parent, y) == ra_alloca_find(parent, x) {
+				continue
+			}
+			ra_alloca_union(parent, x, y)
+			append(&queue, y)
+		}
+	}
+	marked := make([]bool, nv)
+	defer delete(marked)
+	for inst in fn.insts {
+		if inst.op == .Alloca && inst.dst.kind == .VReg && int(inst.dst.id) < nv {
+			marked[ra_alloca_find(parent, int(inst.dst.id))] = true
+		}
+	}
+	in_class :: proc(parent: []int, marked: []bool, v: int) -> bool {
+		return marked[ra_alloca_find(parent, v)]
+	}
+
+	// The ABI prologue writes aggregate-parameter objects, the hidden result
+	// pointer and the context before the first MIR instruction: their classes
+	// are never reused.
+	prologue := make([]bool, nv)
+	defer delete(prologue)
+	for p in fn.param_dsts {
+		if p != INVALID_VREG && int(p) < nv {
+			prologue[ra_alloca_find(parent, int(p))] = true
+		}
+	}
+	for v in ([2]VReg{fn.hidden_out, fn.context_param}) {
+		if v != INVALID_VREG && int(v) < nv {
+			prologue[ra_alloca_find(parent, int(v))] = true
+		}
+	}
+
+	// Escape: every use of a class member must be a memory access through the
+	// address, a copy/Lea inside the class, or the Alloca definition itself.
+	// Anything else (the address stored as a value, passed to a call, cast,
+	// compared, returned, spilled to a frame slot...) makes the class escape.
+	escaped := make([]bool, nv)
+	defer delete(escaped)
+	for inst in fn.insts {
+		ops := [3]M_Operand{inst.dst, inst.a, inst.b}
+		for op, oi in ops {
+			if op.kind != .VReg || int(op.id) >= nv {
+				continue
+			}
+			v := int(op.id)
+			if !in_class(parent, marked, v) {
+				continue
+			}
+			safe := false
+			#partial switch inst.op {
+			case .Alloca:
+				safe = oi == 0
+			case .Mov:
+				safe = op.word == 0 &&
+					inst.dst.kind == .VReg && inst.a.kind == .VReg &&
+					inst.dst.word == 0 && inst.a.word == 0 &&
+					ra_alloca_find(parent, int(inst.dst.id)) == ra_alloca_find(parent, int(inst.a.id))
+			case .Lea:
+				if oi == 1 {
+					safe = true
+				} else if oi == 0 && op.word == 0 && inst.a.kind == .VReg {
+					safe = ra_alloca_find(parent, int(inst.dst.id)) == ra_alloca_find(parent, int(inst.a.id))
+				}
+			case .Load:
+				safe = oi == 1
+			case .Store:
+				safe = oi == 1
+			case .Rep_Copy:
+				safe = oi == 1 || oi == 2
+			}
+			if !safe {
+				escaped[ra_alloca_find(parent, v)] = true
+			}
+		}
+	}
+
+	// Span of each class: every position where a member is defined or used.
+	span_start := make([]int, nv)
+	span_end := make([]int, nv)
+	defer delete(span_start)
+	defer delete(span_end)
+	for &s in span_start {
+		s = max(int)
+	}
+	for inst, i in fn.insts {
+		for op in ([3]M_Operand{inst.dst, inst.a, inst.b}) {
+			if op.kind != .VReg || int(op.id) >= nv {
+				continue
+			}
+			root := ra_alloca_find(parent, int(op.id))
+			if !marked[root] {
+				continue
+			}
+			if i < span_start[root] {
+				span_start[root] = i
+			}
+			if i + 1 > span_end[root] {
+				span_end[root] = i + 1
+			}
+		}
+	}
+	// A value live across a back edge has no use in the block it is live at
+	// (its next use may be after the loop), so use positions alone would let
+	// an object with a disjoint-looking span share its slot across the loop.
+	// Extend every class to the blocks its members are live in.
+	for b in 0 ..< len(lv.blocks) {
+		for w in 0 ..< lv.words {
+			bits := lv.live_in[b * lv.words + w] | lv.live_out[b * lv.words + w]
+			bit := 0
+			for bits != 0 {
+				if bits & 1 != 0 {
+					v := w * 64 + bit
+					if v < nv {
+						root := ra_alloca_find(parent, v)
+						if marked[root] {
+							if lv.blocks[b].first < span_start[root] {
+								span_start[root] = lv.blocks[b].first
+							}
+							if lv.blocks[b].last + 1 > span_end[root] {
+								span_end[root] = lv.blocks[b].last + 1
+							}
+						}
+					}
+				}
+				bits >>= 1
+				bit += 1
+			}
+		}
+	}
+
+	items := make([dynamic]Ra_Alloca_Item)
+	defer delete(items)
+	item_of_inst := make([]int, len(fn.insts))
+	defer delete(item_of_inst)
+	for &it in item_of_inst {
+		it = -1
+	}
+	for inst, i in fn.insts {
+		if inst.op != .Alloca {
+			continue
+		}
+		size := int(inst.size)
+		if size < 1 {
+			size = 1
+		}
+		align := int(inst.align)
+		if align < 1 {
+			align = 1
+		}
+		it := Ra_Alloca_Item{inst = i, start = i, end = i + 1, size = size, align = align}
+		if inst.dst.kind == .VReg && int(inst.dst.id) < nv {
+			root := ra_alloca_find(parent, int(inst.dst.id))
+			it.start = span_start[root]
+			it.end = span_end[root]
+			it.share = !escaped[root] && !prologue[root]
+		}
+		item_of_inst[i] = len(items)
+		append(&items, it)
+	}
+
+	// Color: greedy by span start, earliest-ending free slot first. Slots of
+	// confined objects are offered for reuse; unconfined objects get their own.
+	keys := make([]Ra_Slot_Key, len(items))
+	defer delete(keys)
+	for it, i in items {
+		keys[i] = Ra_Slot_Key{start = it.start, index = i}
+	}
+	slice.sort_by(keys, proc(a, b: Ra_Slot_Key) -> bool {
+		if a.start != b.start {
+			return a.start < b.start
+		}
+		return a.index < b.index
+	})
+	colored := make([dynamic]Ra_Alloca_Item)
+	defer delete(colored)
+	heap := Ra_Alloca_Heap{} // slot indices of `colored`, ordered by span end
+	defer delete(heap.items)
+	color := make([]int, len(items))
+	defer delete(color)
+	for k in keys {
+		it := items[k.index]
+		chosen := -1
+		if it.share && len(heap.items) > 0 && colored[heap.items[0]].end <= it.start {
+			chosen = ra_alloca_heap_pop(&heap, colored[:])
+		}
+		if chosen >= 0 {
+			if it.size > colored[chosen].size {
+				colored[chosen].size = it.size
+			}
+			if it.align > colored[chosen].align {
+				colored[chosen].align = it.align
+			}
+			colored[chosen].end = it.end
+			color[k.index] = chosen
+			ra_alloca_heap_push(&heap, colored[:], chosen)
+		} else {
+			append(&colored, it)
+			color[k.index] = len(colored) - 1
+			if it.share {
+				ra_alloca_heap_push(&heap, colored[:], color[k.index])
+			}
+		}
+	}
+	for c in 0 ..< len(colored) {
+		used = align_up_int(used + colored[c].size, colored[c].align)
+		colored[c].start = used // reuse the field as the assigned offset
+	}
+	if os.get_env("ODINC_DEBUG_FRAME", context.temp_allocator) != "" {
+		shareable := 0
+		for it in items {
+			if it.share {
+				shareable += 1
+			}
+		}
+		unshared := 0
+		for it in items {
+			unshared = align_up_int(unshared + it.size, it.align)
+		}
+		fmt.eprintfln("allocas: items=%d shareable=%d colors=%d area=%d unshared=%d", len(items), shareable, len(colored), used - start, unshared)
+		occ := make([][dynamic]int, len(colored))
+		defer {
+			for o in occ {
+				delete(o)
+			}
+			delete(occ)
+		}
+		for it, i in items {
+			append(&occ[color[i]], i)
+		}
+		for c in 0 ..< len(colored) {
+			if len(occ[c]) < 2 {
+				continue
+			}
+			fmt.eprintf("alloca color %d off=%d size=%d align=%d:", c, colored[c].start, colored[c].size, colored[c].align)
+			for i in occ[c] {
+				v := int(fn.insts[items[i].inst].dst.id)
+				fmt.eprintf(" [inst %d v%d span %d..%d size %d align %d]", items[i].inst, v, items[i].start, items[i].end, items[i].size, items[i].align)
+			}
+			fmt.eprintln()
+		}
+	}
+	if alloc.alloca_off == nil {
+		alloc.alloca_off = make([]i32, nv)
+	}
+	for &inst, i in fn.insts {
+		if inst.op != .Alloca {
+			continue
+		}
+		off := colored[color[item_of_inst[i]]].start
+		inst.imm = i64(off)
+		if inst.dst.kind == .VReg && int(inst.dst.id) < len(alloc.alloca_off) {
+			alloc.alloca_off[int(inst.dst.id)] = i32(off)
+		}
+	}
+	return used
+}
+
 // ra_layout_frame assigns frame offsets: callee-saved save area, spill slots,
 // alloca objects, then the outgoing call area at the bottom. All distances are
 // below rbp. An over-aligned frame (some alloca needs more than 16-byte
 // alignment) starts with the saved-rbp slot: the prologue rounds rbp down and
 // every slot below it is aligned to its own requirement.
 @(private)
-ra_layout_frame :: proc(fn: ^M_Function, alloc: ^M_Alloc, slot_list: []Ra_Slot, slot_offs: []i32, outgoing: int) {
+ra_layout_frame :: proc(fn: ^M_Function, alloc: ^M_Alloc, slot_list: []Ra_Slot, slot_offs: []i32, outgoing: int, lv: ^Ra_Liveness) {
 	used := ra_layout_frame_align(fn, alloc)
 	for i in 0 ..< alloc.saved_count {
 		used = align_up_int(used + 8, 8)
@@ -2125,27 +2552,7 @@ ra_layout_frame :: proc(fn: ^M_Function, alloc: ^M_Alloc, slot_list: []Ra_Slot, 
 	}
 	alloc.frame_slots = used - slot_start
 	alloca_start := used
-	for &inst in fn.insts {
-		if inst.op != .Alloca {
-			continue
-		}
-		size := int(inst.size)
-		if size < 1 {
-			size = 1
-		}
-		align := int(inst.align)
-		if align < 1 {
-			align = 1
-		}
-		used = align_up_int(used + size, align)
-		inst.imm = i64(used)
-		if alloc.alloca_off == nil {
-			alloc.alloca_off = make([]i32, len(fn.vregs))
-		}
-		if inst.dst.kind == .VReg && int(inst.dst.id) < len(alloc.alloca_off) {
-			alloc.alloca_off[int(inst.dst.id)] = i32(used)
-		}
-	}
+	used = ra_layout_allocas(fn, alloc, used, lv)
 	alloc.frame_allocas = used - alloca_start
 	alloc.frame_size = align_up_int(used + outgoing, 16)
 }

@@ -1455,3 +1455,154 @@ test_color_slots_reuses_disjoint_spans :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, color2[0] != color2[1], "the segments of one value shared a slot")
 }
+
+// Alloca objects: a class whose address is only copied, Lead and accessed
+// through memory is confined to its span, so two objects with disjoint spans
+// share one frame slot (the larger size and alignment win).
+@(test)
+test_alloca_objects_share_disjoint_slots :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	a := tv(&fn)
+	b := tv(&fn)
+	val := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(val), a = m_gp(.RSI)}) // 0
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(a), size = 32, align = 8}) // 1
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(a), b = m_vreg(val)}) // 2
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(b), size = 16, align = 8}) // 3
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(b), b = m_vreg(val)}) // 4
+	m_emit(&fn, M_Instr{op = .Ret})                                                    // 5
+
+	alloc := M_Alloc{}
+	defer m_alloc_destroy(&alloc)
+	lv := ra_build_liveness(&fn)
+	defer ra_liveness_destroy(&lv)
+	used := ra_layout_allocas(&fn, &alloc, 0, &lv)
+	testing.expect_value(t, used, 32)
+	testing.expect(t, fn.insts[1].imm == fn.insts[3].imm, "disjoint objects did not share a slot")
+	testing.expect_value(t, alloc.alloca_off[int(a)], i32(32))
+	testing.expect_value(t, alloc.alloca_off[int(b)], i32(32))
+}
+
+// An object whose address escapes (here stored as a value) keeps its own slot,
+// and a Lea-derived pointer extends the object's span.
+@(test)
+test_alloca_objects_escape_and_derived_span :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	a := tv(&fn)
+	b := tv(&fn)
+	field := tv(&fn)
+	val := tv(&fn)
+	holder := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(a), size = 32, align = 8}) // 0
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(holder), b = m_vreg(a)})          // 1 escapes
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(b), size = 32, align = 8}) // 2
+	m_emit(&fn, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(field), a = m_vreg(b), imm = 8}) // 3
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(field), b = m_vreg(val)})        // 4
+	m_emit(&fn, M_Instr{op = .Ret})                                                                // 5
+
+	alloc := M_Alloc{}
+	defer m_alloc_destroy(&alloc)
+	lv := ra_build_liveness(&fn)
+	defer ra_liveness_destroy(&lv)
+	used := ra_layout_allocas(&fn, &alloc, 0, &lv)
+	testing.expect_value(t, used, 64)
+	testing.expect(t, fn.insts[0].imm != fn.insts[2].imm, "escaping object shared a slot")
+}
+
+// A shared slot's alignment and size are the maxima of its occupants.
+@(test)
+test_alloca_shared_slot_alignment :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	a := tv(&fn)
+	b := tv(&fn)
+	val := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(a), size = 8, align = 64}) // 0
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(a), b = m_vreg(val)})            // 1
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(b), size = 24, align = 8}) // 2
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(b), b = m_vreg(val)})            // 3
+	m_emit(&fn, M_Instr{op = .Ret})                                                                // 4
+
+	alloc := M_Alloc{}
+	defer m_alloc_destroy(&alloc)
+	lv := ra_build_liveness(&fn)
+	defer ra_liveness_destroy(&lv)
+	used := ra_layout_allocas(&fn, &alloc, 0, &lv)
+	testing.expect_value(t, used, 64)
+	testing.expect(t, fn.insts[0].imm == fn.insts[2].imm, "disjoint objects did not share a slot")
+	testing.expect_value(t, fn.insts[0].imm % 64, i64(0))
+}
+
+// A value live across a loop's back edge but used only after the loop has no
+// use inside the loop: its use span looks disjoint from an object used in the
+// loop body, yet both are live at the header in the second iteration. The
+// span must include the blocks the value is live in, not only its uses.
+@(test)
+test_alloca_span_includes_loop_carried_liveness :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	a := tv(&fn)
+	b := tv(&fn)
+	val := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(a), size = 8, align = 8}) // 0
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})                                                     // 1 header
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(a), b = m_vreg(val)})            // 2 a used in the loop
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(b), size = 8, align = 8}) // 3
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(b), b = m_vreg(val)})            // 4
+	m_emit(&fn, M_Instr{op = .Jcc, imm = 1})                                                       // 5 back edge
+	m_emit(&fn, M_Instr{op = .Load, type = types.INT, dst = m_vreg(out), a = m_vreg(b)})           // 6 b used after the loop
+	m_emit(&fn, M_Instr{op = .Ret})                                                                // 7
+
+	alloc := M_Alloc{}
+	defer m_alloc_destroy(&alloc)
+	lv := ra_build_liveness(&fn)
+	defer ra_liveness_destroy(&lv)
+	_ = ra_layout_allocas(&fn, &alloc, 0, &lv)
+	testing.expect(t, fn.insts[0].imm != fn.insts[3].imm,
+		"object live across a back edge shared a slot with one used in the loop")
+}
+
+// Coloring invariant on pseudo-random requests: two requests sharing a color
+// never have overlapping spans (and never belong to the same value).
+@(test)
+test_color_slots_random_spans_never_overlap :: proc(t: ^testing.T) {
+	reqs := make([dynamic]Ra_Slot)
+	defer delete(reqs)
+	seed := u64(0x9e3779b97f4a7c15)
+	for i in 0 ..< 2000 {
+		seed = seed * 6364136223846793005 + 1442695040888963407
+		start := int(seed >> 33) % 1000
+		seed = seed * 6364136223846793005 + 1442695040888963407
+		length := int(seed >> 33) % 50 + 1
+		size := i % 3 == 0 ? 16 : 8
+		append(&reqs, Ra_Slot{size = size, start = start, end = start + length, vreg = i})
+	}
+	color, colored := ra_color_slots(reqs[:])
+	defer {
+		delete(color)
+		delete(colored)
+	}
+	for a in 0 ..< len(reqs) {
+		for b in a + 1 ..< len(reqs) {
+			if color[a] != color[b] {
+				continue
+			}
+			testing.expectf(t, reqs[a].size == reqs[b].size, "size classes %d and %d share slot %d", reqs[a].size, reqs[b].size, color[a])
+			testing.expectf(t, reqs[a].vreg != reqs[b].vreg, "segments of v%d share slot %d", reqs[a].vreg, color[a])
+			overlap := reqs[a].start < reqs[b].end && reqs[b].start < reqs[a].end
+			testing.expectf(t, !overlap, "requests %d [%d,%d) and %d [%d,%d) share slot %d with overlapping spans",
+				a, reqs[a].start, reqs[a].end, b, reqs[b].start, reqs[b].end, color[a])
+		}
+	}
+}
