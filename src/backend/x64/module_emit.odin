@@ -484,6 +484,34 @@ emit_shift_checked :: proc(p: ^Proc_Builder, kind: types.Kind, is_left: bool) {
 	bind_label(p, done_l)
 }
 
+// emit_int_div_guard emits the divisor == 0 check of an integer division or
+// modulo with the dividend in RAX and the divisor in RCX. Under the default
+// trap mode it emits ud2 (SIGILL), matching the reference's llvm.trap. The
+// non-trapping modes load the mode's defined result into RAX and jump to
+// `done`, skipping the hardware divide; the caller binds `done` after it.
+// Common-path cost: one test and one not-taken branch per divide.
+@(private)
+emit_int_div_guard :: proc(p: ^Proc_Builder, op: checked.Binary_Op, done: int) {
+	e := &p.m.e
+	ok_l := new_label(p)
+	test_r64_r64(e, .RCX, .RCX)
+	emit_jcc(p, .NE, ok_l)
+	switch checked.int_div_zero_mode {
+	case .Trap:
+		ud2(e)
+	case .Zero:
+		if op == .Quo { xor_r32_r32(e, .RAX, .RAX) }
+		emit_jmp(p, done)
+	case .Self:
+		if op != .Quo { xor_r32_r32(e, .RAX, .RAX) }
+		emit_jmp(p, done)
+	case .AllBits:
+		if op == .Quo { mov_r64_imm64(e, .RAX, ~u64(0)) }
+		emit_jmp(p, done)
+	}
+	bind_label(p, ok_l)
+}
+
 @(private)
 emit_load_int_from_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i32) {
 	switch kind {
@@ -4596,33 +4624,48 @@ emit_compound_op :: proc(p: ^Proc_Builder, op: checked.Assign_Op, kind: types.Ki
 		imul_r64_r64(e, .RAX, .RCX)
 		emit_normalize_rax(e, kind)
 	case .Quo:
-		if signed {
-			cqo(e)
-			idiv_r64(e, .RCX)
-		} else {
-			xor_r32_r32(e, .RDX, .RDX)
-			div_r64(e, .RCX)
+		{
+			q_done := new_label(p)
+			emit_int_div_guard(p, .Quo, q_done)
+			if signed {
+				cqo(e)
+				idiv_r64(e, .RCX)
+			} else {
+				xor_r32_r32(e, .RDX, .RDX)
+				div_r64(e, .RCX)
+			}
+			bind_label(p, q_done)
 		}
 		emit_normalize_rax(e, kind)
 	case .Rem:
-		if signed {
-			cqo(e)
-			idiv_r64(e, .RCX)
-		} else {
-			xor_r32_r32(e, .RDX, .RDX)
-			div_r64(e, .RCX)
+		{
+			r_done := new_label(p)
+			emit_int_div_guard(p, .Rem, r_done)
+			if signed {
+				cqo(e)
+				idiv_r64(e, .RCX)
+			} else {
+				xor_r32_r32(e, .RDX, .RDX)
+				div_r64(e, .RCX)
+			}
+			mov_r64_r64(e, .RAX, .RDX)
+			bind_label(p, r_done)
 		}
-		mov_r64_r64(e, .RAX, .RDX)
 		emit_normalize_rax(e, kind)
 	case .Mod:
-		if signed {
-			cqo(e)
-			idiv_r64(e, .RCX)
-		} else {
-			xor_r32_r32(e, .RDX, .RDX)
-			div_r64(e, .RCX)
+		{
+			m_done := new_label(p)
+			emit_int_div_guard(p, .Mod, m_done)
+			if signed {
+				cqo(e)
+				idiv_r64(e, .RCX)
+			} else {
+				xor_r32_r32(e, .RDX, .RDX)
+				div_r64(e, .RCX)
+			}
+			mov_r64_r64(e, .RAX, .RDX)
+			bind_label(p, m_done)
 		}
-		mov_r64_r64(e, .RAX, .RDX)
 		{
 			cmp_done := new_label(p)
 			test_r64_r64(e, .RAX, .RAX)
@@ -8695,6 +8738,8 @@ emit_array_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, arr_type: 
 		case .Or: or_r64_r64(e, .RAX, .RCX)
 		case .Xor: xor_r64_r64(e, .RAX, .RCX)
 		case .Quo, .Rem, .Mod:
+			z_done := new_label(p)
+			emit_int_div_guard(p, op, z_done)
 			if is_signed_int_kind(elem_kind) {
 				simd_lane_sign_extend(e, elem_kind, .RAX)
 				simd_lane_sign_extend(e, elem_kind, .RCX)
@@ -8741,6 +8786,7 @@ emit_array_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, arr_type: 
 				bind_label(p, redo_l)
 				bind_label(p, done_l)
 			}
+			bind_label(p, z_done)
 		case:
 		}
 		if is_int_scalar_kind(elem_kind) { emit_normalize_rax(e, elem_kind) }
@@ -13921,9 +13967,12 @@ emit_int128_divmod_slots :: proc(p: ^Proc_Builder, op: checked.Binary_Op, signed
 		emit_int128_negate_slot(p, t2)
 		bind_label(p, pos_b_l)
 	}
-	// Check divisor == 0 by forcing a divide error.
+	// Divisor == 0 follows -integer-division-by-zero: ud2 under the default
+	// trap, or the mode's defined quotient/remainder. The magnitudes are
+	// already in t1/t2 and R11 holds the operand signs.
 	div_zero_l := new_label(p)
 	div_ok_l := new_label(p)
+	div_done_l := new_label(p)
 	mov_r64_m64(e, .RAX, .RBP, -i32(t2))
 	mov_r64_m64(e, .RCX, .RBP, -i32(t2) + 8)
 	or_r64_r64(e, .RAX, .RCX)
@@ -13931,9 +13980,50 @@ emit_int128_divmod_slots :: proc(p: ^Proc_Builder, op: checked.Binary_Op, signed
 	emit_jcc(p, .E, div_zero_l)
 	emit_jmp(p, div_ok_l)
 	bind_label(p, div_zero_l)
-	xor_r32_r32(e, .RDX, .RDX)
-	xor_r32_r32(e, .RCX, .RCX)
-	div_r64(e, .RCX)
+	switch checked.int_div_zero_mode {
+	case .Trap:
+		ud2(e)
+	case .Zero, .Self, .AllBits:
+		if op == .Quo {
+			switch checked.int_div_zero_mode {
+			case .Zero: // q_off is already zero
+			case .Self:
+				mov_r64_m64(e, .RAX, .RBP, -i32(t1))
+				mov_m64_r64(e, .RBP, -i32(q_off), .RAX)
+				mov_r64_m64(e, .RAX, .RBP, -i32(t1) + 8)
+				mov_m64_r64(e, .RBP, -i32(q_off) + 8, .RAX)
+			case .AllBits:
+				mov_r64_imm64(e, .RAX, ~u64(0))
+				mov_m64_r64(e, .RBP, -i32(q_off), .RAX)
+				mov_m64_r64(e, .RBP, -i32(q_off) + 8, .RAX)
+			case .Trap:
+				unreachable()
+			}
+		} else {
+			switch checked.int_div_zero_mode {
+			case .Self: // r_off is already zero
+			case .Zero, .AllBits:
+				mov_r64_m64(e, .RAX, .RBP, -i32(t1))
+				mov_m64_r64(e, .RBP, -i32(r_off), .RAX)
+				mov_r64_m64(e, .RAX, .RBP, -i32(t1) + 8)
+				mov_m64_r64(e, .RBP, -i32(r_off) + 8, .RAX)
+			case .Trap:
+				unreachable()
+			}
+		}
+		if signed128 && !(checked.int_div_zero_mode == .AllBits && op == .Quo) {
+			// The divisor is zero, so only the dividend's sign applies. The
+			// all-bits quotient is the edge value itself, like the reference.
+			sign_done := new_label(p)
+			mov_r64_r64(e, .RAX, .R11)
+			and_r64_imm32(e, .RAX, 1)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, sign_done)
+			emit_int128_negate_slot(p, q_off if op == .Quo else r_off)
+			bind_label(p, sign_done)
+		}
+		emit_jmp(p, div_done_l)
+	}
 	bind_label(p, div_ok_l)
 	mov_r32_imm32(e, .R10, 128)
 	loop_l := new_label(p)
@@ -14049,6 +14139,7 @@ emit_int128_divmod_slots :: proc(p: ^Proc_Builder, op: checked.Binary_Op, signed
 			bind_label(p, mod_done_l)
 		}
 	}
+	bind_label(p, div_done_l)
 	if op == .Quo {
 		mov_r64_m64(e, .RAX, .RBP, -i32(q_off))
 		mov_r64_m64(e, .RDX, .RBP, -i32(q_off) + 8)
@@ -15062,16 +15153,40 @@ emit_fixed_point :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	emit_wide_shl_const(p, w_slot, scale)
 	emit_wide_zero(p, q_slot, 4)
 
-	// Division by zero faults like the hardware divide does.
+	// Division by zero follows -integer-division-by-zero: ud2 under the
+	// default trap, or the mode's defined result. The reference returns the
+	// edge value without sign correction or saturation (all-bits is exempt
+	// from the quotient sign below).
+	sign_l := new_label(p)
+	after_sign_l := new_label(p)
 	mov_r64_m64(e, .RAX, .RBP, -i32(b_slot))
 	mov_r64_m64(e, .RCX, .RBP, -i32(b_slot) + 8)
 	or_r64_r64(e, .RAX, .RCX)
 	div_ok_l := new_label(p)
 	test_r64_r64(e, .RAX, .RAX)
 	emit_jcc(p, .NE, div_ok_l)
-	xor_r32_r32(e, .RDX, .RDX)
-	xor_r32_r32(e, .RCX, .RCX)
-	div_r64(e, .RCX)
+	switch checked.int_div_zero_mode {
+	case .Trap:
+		ud2(e)
+	case .Zero, .Self, .AllBits:
+		switch checked.int_div_zero_mode {
+		case .Zero: // q_slot is already zero
+		case .Self:
+			emit_wide_copy(p, q_slot, a_slot, 4)
+		case .AllBits:
+			mov_r64_imm64(e, .RAX, ~u64(0))
+			for k in 0 ..< 4 {
+				mov_m64_r64(e, .RBP, -i32(q_slot) + i32(8*k), .RAX)
+			}
+		case .Trap:
+			unreachable()
+		}
+		if checked.int_div_zero_mode == .AllBits {
+			emit_jmp(p, after_sign_l)
+		} else {
+			emit_jmp(p, sign_l)
+		}
+	}
 	bind_label(p, div_ok_l)
 
 	// Restoring division, one bit at a time: N (4 limbs) in RBX,R13,R14,R15,
@@ -15148,6 +15263,7 @@ emit_fixed_point :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	bind_label(p, no_corr_l)
 
 	// Apply the quotient sign.
+	bind_label(p, sign_l)
 	pos_l := new_label(p)
 	mov_r64_m64(e, .RAX, .RBP, -i32(neg_a))
 	mov_r64_m64(e, .RCX, .RBP, -i32(neg_b))
@@ -15156,6 +15272,7 @@ emit_fixed_point :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	emit_jcc(p, .E, pos_l)
 	emit_wide_neg_slot(p, q_slot, 4)
 	bind_label(p, pos_l)
+	bind_label(p, after_sign_l)
 
 	if is_sat {
 		emit_wide_saturate(p, q_slot, expr.type)
@@ -17607,11 +17724,12 @@ case .Complex_Construct:
 				imul_r64_r64(e, .RAX, .RCX)
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Quo:
+				q_done := new_label(p)
+				emit_int_div_guard(p, .Quo, q_done)
 				if int_signed {
 					// min(T) / -1 wraps to min(T) (Odin's arithmetic wraps);
 					// idiv would raise #DE for the one overflowing case.
 					q_norm := new_label(p)
-					q_done := new_label(p)
 					cmp_r64_imm32(e, .RCX, 0xFFFF_FFFF)
 					emit_jcc(p, .NE, q_norm)
 					neg_r64(e, .RAX)
@@ -17619,16 +17737,17 @@ case .Complex_Construct:
 					bind_label(p, q_norm)
 					cqo(e)
 					idiv_r64(e, .RCX)
-					bind_label(p, q_done)
 				} else {
 					xor_r32_r32(e, .RDX, .RDX)
 					div_r64(e, .RCX)
 				}
+				bind_label(p, q_done)
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Rem:
+				r_done := new_label(p)
+				emit_int_div_guard(p, .Rem, r_done)
 				if int_signed {
 					r_norm := new_label(p)
-					r_done := new_label(p)
 					cmp_r64_imm32(e, .RCX, 0xFFFF_FFFF)
 					emit_jcc(p, .NE, r_norm)
 					xor_r32_r32(e, .RAX, .RAX)
@@ -17637,17 +17756,18 @@ case .Complex_Construct:
 					cqo(e)
 					idiv_r64(e, .RCX)
 					mov_r64_r64(e, .RAX, .RDX)
-					bind_label(p, r_done)
 				} else {
 					xor_r32_r32(e, .RDX, .RDX)
 					div_r64(e, .RCX)
 					mov_r64_r64(e, .RAX, .RDX)
 				}
+				bind_label(p, r_done)
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Mod:
+				m_done := new_label(p)
+				emit_int_div_guard(p, .Mod, m_done)
 				if int_signed {
 					m_norm := new_label(p)
-					m_done := new_label(p)
 					cmp_r64_imm32(e, .RCX, 0xFFFF_FFFF)
 					emit_jcc(p, .NE, m_norm)
 					xor_r32_r32(e, .RAX, .RAX)
@@ -17656,12 +17776,12 @@ case .Complex_Construct:
 					cqo(e)
 					idiv_r64(e, .RCX)
 					mov_r64_r64(e, .RAX, .RDX)
-					bind_label(p, m_done)
 				} else {
 					xor_r32_r32(e, .RDX, .RDX)
 					div_r64(e, .RCX)
 					mov_r64_r64(e, .RAX, .RDX)
 				}
+				bind_label(p, m_done)
 				{
 					mod_done := new_label(p)
 					test_r64_r64(e, .RAX, .RAX)
