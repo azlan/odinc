@@ -555,6 +555,39 @@ as `folded reload(s)`.
 
 ## Evidence
 
+### M8.87 evidence
+
+**9..15-byte bit sets completed as two-word pair values (direct emitter and
+shared ABI).**
+
+A 9..15-byte bit set was a half-supported shape: `emit_load_bitset_from_mem` /
+`emit_store_bitset_to_mem` kept only the low word (silently dropping the tail),
+compound assignment saved only one limb of the old value, and
+`classify_arguments` passed it in a single register. It is now a proper
+RAX:RDX pair everywhere the 16-byte set already was one:
+
+- the value load/store reads and writes the exact tail bytes, zero-extended
+  into RDX (`emit_load_bitset_tail` / `emit_store_bitset_tail`), so pair
+  operations (eq, subset, named masks) see a clean high word;
+- the shared classifier gives it two integer words, the prologue stores
+  both, call staging snapshots both, and a pair return goes through RAX:RDX;
+- bit-set compound assignment combines both limbs (it used to keep the old
+  low word but the right operand's tail);
+- literals, complements, unaligned stores, deep equality and the 128-bit
+  binary dispatch treat it as a pair (`bitset_is_pair`), and the pair binary
+  path zeroes its operand slots first.
+
+The SSA IR lowering still rejects the set operations of these sizes
+(membership, set literal), so such procedures keep falling back cleanly to
+the direct emitter; the fix is in the direct emitter and the shared ABI that
+both backends call through.
+
+New e2e cases `bit_set_pair_sizes` and `bit_set_pair_sizes_ssa`. Sizes 9..16
+were diffed against the official compiler for by-value arguments, returns,
+literals, membership, `card`, equality, ordering, set algebra, compound
+assignment, transmute, struct nesting, multi-returns, arrays, slices and
+`any` - identical output. `src/ir` 38/38, `src/backend/x64` 89/89.
+
 ### M8.86 evidence
 
 **Forced-SSA e2e sweep: one miscompile found and fixed (narrow bit-set
