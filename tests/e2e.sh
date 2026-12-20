@@ -13194,6 +13194,28 @@ main :: proc() {
 	unreachable()
 }'
 
+# A defer reachable through an earlier or_return is NOT unreachable, even when
+# the scope also ends in a diverging call.
+build_and_run defer_reachable_through_or_return 42 'package main
+Pair :: struct { x: int }
+maybe_fail :: proc() -> (int, bool) { return 0, false }
+dummy :: proc() {}
+f1 :: proc() -> (n: int, ok: bool) {
+	defer dummy()
+	n = maybe_fail() or_return
+	unreachable()
+}
+f2 :: proc() -> (p: Pair, ok: bool) {
+	defer dummy()
+	p = Pair{maybe_fail() or_return}
+	unreachable()
+}
+main :: proc() -> int {
+	_, _ = f1()
+	_, _ = f2()
+	return 42
+}'
+
 # type_soa_field_sizes has one entry per column, `#soa_split` fields and
 # array elements expanded.
 build_and_run soa_field_sizes_split 42 'package main

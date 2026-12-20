@@ -35677,15 +35677,21 @@ stmt_stops_defer_search :: proc(s: ^checked.Stmt) -> bool {
 	case .Block, .If, .For, .For_Map, .For_String, .Switch, .Return, .Break, .Continue, .Fallthrough:
 		return true
 	case .Expr:
-		if s.expr == nil {
-			return false
-		}
-		#partial switch s.expr.kind {
-		case .Or_Return, .Or_Break, .Or_Continue:
+		return expr_contains_or_exit(s.expr)
+	case .Init_Local:
+		return expr_contains_or_exit(s.expr)
+	case .Assign, .Multi_Assign:
+		if s.or_action != 0 {
 			return true
 		}
-	case .Assign, .Multi_Assign:
-		return s.or_action != 0
+		if expr_contains_or_exit(s.expr) || expr_contains_or_exit(s.lhs) {
+			return true
+		}
+		for e in s.exprs {
+			if expr_contains_or_exit(e) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -39830,19 +39836,30 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 	return nil, false
 }
 
+// expr_contains_or_exit reports an or-exit anywhere in the expression tree:
+// any of or_return/or_break/or_continue, or only or_break with break_only.
 @(private)
-expr_contains_or_break :: proc(e: ^checked.Expr) -> bool {
+expr_contains_or_exit :: proc(e: ^checked.Expr, break_only := false) -> bool {
 	if e == nil {
 		return false
 	}
-	if e.kind == .Or_Break {
+	#partial switch e.kind {
+	case .Or_Return:
+		if !break_only {
+			return true
+		}
+	case .Or_Break:
 		return true
+	case .Or_Continue:
+		if !break_only {
+			return true
+		}
 	}
-	if expr_contains_or_break(e.left) || expr_contains_or_break(e.right) || expr_contains_or_break(e.low) || expr_contains_or_break(e.high) {
+	if expr_contains_or_exit(e.left, break_only) || expr_contains_or_exit(e.right, break_only) || expr_contains_or_exit(e.low, break_only) || expr_contains_or_exit(e.high, break_only) {
 		return true
 	}
 	for a in e.args {
-		if expr_contains_or_break(a) {
+		if expr_contains_or_exit(a, break_only) {
 			return true
 		}
 	}
@@ -39871,11 +39888,11 @@ stmt_contains_own_break :: proc(stmts: []^checked.Stmt, label: string) -> bool {
 		case .Expr:
 			// `or_break` exits the enclosing loop too (the reference tracks it
 			// through the expression's viral flags).
-			if expr_contains_or_break(bs.expr) { return true }
+			if expr_contains_or_exit(bs.expr, true) { return true }
 		case .Assign, .Multi_Assign:
-			if expr_contains_or_break(bs.expr) || expr_contains_or_break(bs.lhs) { return true }
+			if expr_contains_or_exit(bs.expr, true) || expr_contains_or_exit(bs.lhs, true) { return true }
 			for e in bs.exprs {
-				if expr_contains_or_break(e) { return true }
+				if expr_contains_or_exit(e, true) { return true }
 			}
 		}
 		if bs.cases != nil {
