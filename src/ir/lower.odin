@@ -1272,6 +1272,29 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		}
 		if value_class(l.tt, stmt.lhs.type) == .Mem {
 			if stmt.assign_op != .Set {
+				if types.kind_of(l.tt, resolve_distinct_type(l.tt, stmt.lhs.type)) == .Matrix {
+					// Matrix compound assignment: compute the binary result and
+					// copy it back over the target, like the direct emitter.
+					op := checked.Binary_Op.Add
+					#partial switch stmt.assign_op {
+					case .Add: op = .Add
+					case .Sub: op = .Sub
+					case .Mul: op = .Mul
+					case:
+						lower_failf(l, "unsupported matrix compound assignment: %s", stmt.assign_op)
+						return
+					}
+					rhs := lower_expr(l, stmt.expr)
+					if l.failed {
+						return
+					}
+					res := lower_matrix_binary(l, op, stmt.lhs.type, stmt.expr.type, stmt.lhs.type, addr, rhs)
+					if l.failed {
+						return
+					}
+					blit(&l.b, addr, res, i64(types.size_of(l.tt, stmt.lhs.type)))
+					return
+				}
 				if types.kind_of(l.tt, resolve_distinct_type(l.tt, stmt.lhs.type)) == .Bit_Set {
 					// Compound assignment on a wide set: the lhs address is the
 					// old value, so the operation is the binary word loop and
@@ -4916,6 +4939,14 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if l.failed {
 			return INVALID_VALUE
 		}
+		// Matrix arithmetic: memory-class aggregates whose element-wise and
+		// product forms are unrolled by lower_matrix_binary. Equality stays on
+		// the generic content-equality path below.
+		if e.binary_op != .Eq && e.binary_op != .Ne &&
+		   (types.kind_of(l.tt, resolve_distinct_type(l.tt, e.left.type)) == .Matrix ||
+		    types.kind_of(l.tt, resolve_distinct_type(l.tt, e.right.type)) == .Matrix) {
+			return lower_matrix_binary(l, e.binary_op, e.left.type, e.right.type, e.type, x, y)
+		}
 		// Aggregate operands: only the content-equality path of lower_binary
 		// understands them. Everything else (element-wise array arithmetic,
 		// matrix/simd ops, hashing) has no IR form and must fall back to the
@@ -5489,6 +5520,15 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		ptr := field_ptr(&l.b, buf, 0, types.add_pointer(l.tt, e.type))
 		return load(&l.b, ptr, e.type)
 
+	case .Matrix_Transpose:
+		return lower_matrix_transpose(l, e)
+
+	case .Matrix_Hadamard:
+		return lower_matrix_hadamard(l, e)
+
+	case .Matrix_Outer:
+		return lower_matrix_outer(l, e)
+
 	case .Assert:
 		cond := lower_expr(l, e.left)
 		if l.failed {
@@ -5789,7 +5829,7 @@ lower_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return INVALID_VALUE
 	}
 	is_vec := value_class(l.tt, lit_ty) == .Vec128
-	if kind != .Struct && kind != .Array && !(kind == .Simd && is_vec) {
+	if kind != .Struct && kind != .Array && kind != .Matrix && !(kind == .Simd && is_vec) {
 		lower_failf(l, "literal of unsupported aggregate kind (%s, kind %v)", types.name_of(l.tt, e.type), kind)
 		return INVALID_VALUE
 	}
@@ -5871,6 +5911,414 @@ lower_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		// The lanes were stored into the object; the vector value is the
 		// whole 16-byte load of it.
 		return load(&l.b, buf, e.type)
+	}
+	return buf
+}
+
+// --- Matrices -------------------------------------------------------------
+//
+// A matrix is a memory-class aggregate: rows*cols scalar elements, stored
+// column-major unless the type is #row_major. Checked-tree literals arrive in
+// storage order, and every operation below is unrolled over the statically
+// known dimensions.
+
+@(private)
+matrix_storage_index :: proc(info: ^types.Info, r, c: int) -> int {
+	if info.mat_row_major {
+		return r * info.mat_cols + c
+	}
+	return c * info.mat_rows + r
+}
+
+@(private)
+matrix_elem_ptr :: proc(l: ^Lowerer, base: Value_ID, off: int, elem: types.ID) -> Value_ID {
+	return field_ptr(&l.b, base, off, types.add_pointer(l.tt, elem))
+}
+
+@(private)
+matrix_load :: proc(l: ^Lowerer, base: Value_ID, off: int, elem: types.ID) -> Value_ID {
+	return load(&l.b, matrix_elem_ptr(l, base, off, elem), elem)
+}
+
+@(private)
+matrix_store :: proc(l: ^Lowerer, base: Value_ID, off: int, elem: types.ID, v: Value_ID) {
+	store(&l.b, matrix_elem_ptr(l, base, off, elem), v)
+}
+
+// matrix_bounds_check traps unless 0 <= idx < limit, like the direct
+// emitter's matrix index checks.
+@(private)
+matrix_bounds_check :: proc(l: ^Lowerer, idx: Value_ID, limit: int) {
+	if l.no_bounds_check {
+		return
+	}
+	length := const_int(&l.b, types.INT, u64(limit))
+	cond := icmp(&l.b, .Ult, types.BOOL, idx, length)
+	ok_block := create_block(&l.b)
+	trap_block := create_block(&l.b)
+	cond_br(&l.b, cond, ok_block, trap_block)
+	switch_block(&l.b, trap_block)
+	trap(&l.b, .Bounds)
+	switch_block(&l.b, ok_block)
+	l.terminated = false
+}
+
+// lower_matrix_index_addr addresses m[i] (a column or row, depending on
+// majorness) or m[i, j] (one scalar). The checked tree carries the second
+// index in args.
+@(private)
+lower_matrix_index_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	base := e.left
+	base_ty := resolve_distinct_type(l.tt, base.type)
+	is_ptr := types.kind_of(l.tt, base_ty) == .Pointer || types.kind_of(l.tt, base_ty) == .Multi_Pointer
+	if is_ptr {
+		base_ty = resolve_distinct_type(l.tt, types.elem_of(l.tt, base_ty))
+	}
+	info := types.info_of(l.tt, base_ty)
+	base_addr: Value_ID
+	if is_ptr {
+		base_addr = lower_expr(l, base)
+	} else if is_lvalue_kind(base.kind) {
+		base_addr = lower_addr(l, base)
+	} else {
+		base_addr = lower_expr(l, base)
+	}
+	if l.failed {
+		return INVALID_VALUE
+	}
+	elem := resolve_distinct_type(l.tt, info.elem)
+	esize := types.size_of(l.tt, elem)
+	first := lower_expr(l, e.right)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	first_i := convert_value(l, first, e.right.type, types.INT)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	if len(e.args) > 0 {
+		matrix_bounds_check(l, first_i, info.mat_rows)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		second := lower_expr(l, e.args[0])
+		if l.failed {
+			return INVALID_VALUE
+		}
+		second_i := convert_value(l, second, e.args[0].type, types.INT)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		matrix_bounds_check(l, second_i, info.mat_cols)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		idx: Value_ID
+		if info.mat_row_major {
+			idx = binary(&l.b, .Mul, types.INT, first_i, const_int(&l.b, types.INT, u64(info.mat_cols)))
+			idx = binary(&l.b, .Add, types.INT, idx, second_i)
+		} else {
+			idx = binary(&l.b, .Mul, types.INT, second_i, const_int(&l.b, types.INT, u64(info.mat_rows)))
+			idx = binary(&l.b, .Add, types.INT, idx, first_i)
+		}
+		return elem_ptr(&l.b, base_addr, idx, esize, 0, types.add_pointer(l.tt, e.type))
+	}
+	limit := info.mat_rows if info.mat_row_major else info.mat_cols
+	matrix_bounds_check(l, first_i, limit)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	stride := (info.mat_cols if info.mat_row_major else info.mat_rows) * esize
+	return elem_ptr(&l.b, base_addr, first_i, stride, 0, types.add_pointer(l.tt, e.type))
+}
+
+// matrix_element_op applies one scalar operator to two matrix elements.
+@(private)
+matrix_element_op :: proc(l: ^Lowerer, op: checked.Binary_Op, elem: types.ID, a, b: Value_ID) -> Value_ID {
+	ek := types.kind_of(l.tt, elem)
+	if is_float_scalar(ek) {
+		kind: Inst_Kind
+		#partial switch op {
+		case .Add: kind = .FAdd
+		case .Sub: kind = .FSub
+		case .Mul: kind = .FMul
+		case:
+			lower_failf(l, "unsupported matrix float operator: %s", op)
+			return INVALID_VALUE
+		}
+		return binary(&l.b, kind, elem, a, b)
+	}
+	if is_int_rep(l.tt, elem) && types.size_of(l.tt, elem) <= 8 {
+		if ek == .F16 {
+			// A half is a raw 16-bit pattern: integer arithmetic on it would
+			// compute on the bit pattern, so leave halves to the direct
+			// emitter.
+			lower_failf(l, "matrix operation on f16 elements")
+			return INVALID_VALUE
+		}
+		kind: Inst_Kind
+		#partial switch op {
+		case .Add: kind = .Add
+		case .Sub: kind = .Sub
+		case .Mul: kind = .Mul
+		case:
+			lower_failf(l, "unsupported matrix integer operator: %s", op)
+			return INVALID_VALUE
+		}
+		return binary(&l.b, kind, elem, a, b)
+	}
+	lower_failf(l, "matrix operation on unsupported element type %s", types.name_of(l.tt, elem))
+	return INVALID_VALUE
+}
+
+// lower_matrix_binary lowers matrix arithmetic: matrix (op) matrix,
+// matrix (op) vector, and matrix (op) scalar. lty/rty/oty are the operand and
+// result types; x/y are the lowered operands (addresses for aggregates).
+@(private)
+lower_matrix_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, lty, rty, oty: types.ID, x, y: Value_ID) -> Value_ID {
+	lt := resolve_distinct_type(l.tt, lty)
+	rt := resolve_distinct_type(l.tt, rty)
+	ot := resolve_distinct_type(l.tt, oty)
+	lk := types.kind_of(l.tt, lt)
+	rk := types.kind_of(l.tt, rt)
+	linfo := types.info_of(l.tt, lt)
+	rinfo := types.info_of(l.tt, rt)
+	oinfo := types.info_of(l.tt, ot)
+	elem: types.ID = linfo.elem if lk == .Matrix else rinfo.elem
+	elem = resolve_distinct_type(l.tt, elem)
+	ek := types.kind_of(l.tt, elem)
+	if !is_float_scalar(ek) && !(is_int_rep(l.tt, elem) && types.size_of(l.tt, elem) <= 8) {
+		lower_failf(l, "matrix operation on unsupported element type %s", types.name_of(l.tt, elem))
+		return INVALID_VALUE
+	}
+	esize := types.size_of(l.tt, elem)
+	scalar_right := lk == .Matrix && rk != .Matrix && rk != .Array
+	scalar_left := rk == .Matrix && lk != .Matrix && lk != .Array
+	if scalar_right || scalar_left {
+		if op != .Add && op != .Sub && op != .Mul {
+			lower_failf(l, "unsupported matrix scalar operator: %s", op)
+			return INVALID_VALUE
+		}
+		sv: Value_ID
+		if scalar_left {
+			sv = convert_value(l, x, lty, elem)
+		} else {
+			sv = convert_value(l, y, rty, elem)
+		}
+		if l.failed {
+			return INVALID_VALUE
+		}
+		mb := y if scalar_left else x
+		osize := types.size_of(l.tt, oty)
+		buf := alloca(&l.b, oty)
+		for off := 0; off < osize; off += esize {
+			mv := matrix_load(l, mb, off, elem)
+			a, b := mv, sv
+			if scalar_left {
+				a, b = sv, mv
+			}
+			v := matrix_element_op(l, op, elem, a, b)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			matrix_store(l, buf, off, elem, v)
+		}
+		return buf
+	}
+	if op == .Mul {
+		// Matrix product: matrix*matrix, matrix*vector, vector*matrix.
+		rows, cols, inner: int
+		left_mat := lk == .Matrix
+		right_mat := rk == .Matrix
+		if left_mat && right_mat {
+			rows = linfo.mat_rows
+			cols = rinfo.mat_cols
+			inner = linfo.mat_cols
+		} else if left_mat {
+			rows = linfo.mat_rows
+			cols = 1
+			inner = linfo.mat_cols
+		} else if right_mat {
+			rows = 1
+			cols = rinfo.mat_cols
+			inner = rinfo.mat_rows
+		} else {
+			lower_failf(l, "matrix product of unsupported types (%s, %s)", types.name_of(l.tt, lty), types.name_of(l.tt, rty))
+			return INVALID_VALUE
+		}
+		buf := alloca(&l.b, oty)
+		for r in 0 ..< rows {
+			for c in 0 ..< cols {
+				ooff := 0
+				if left_mat && right_mat {
+					ooff = matrix_storage_index(oinfo, r, c) * esize
+				} else if left_mat {
+					ooff = r * esize
+				} else {
+					ooff = c * esize
+				}
+				acc := zero_value(l, elem)
+				for k in 0 ..< inner {
+					aoff := left_mat ? matrix_storage_index(linfo, r, k) * esize : k * esize
+					boff := right_mat ? matrix_storage_index(rinfo, k, c) * esize : k * esize
+					a := matrix_load(l, x, aoff, elem)
+					b := matrix_load(l, y, boff, elem)
+					prod := matrix_element_op(l, .Mul, elem, a, b)
+					if l.failed {
+						return INVALID_VALUE
+					}
+					acc = matrix_element_op(l, .Add, elem, acc, prod)
+					if l.failed {
+						return INVALID_VALUE
+					}
+				}
+				matrix_store(l, buf, ooff, elem, acc)
+			}
+		}
+		return buf
+	}
+	if op == .Add || op == .Sub {
+		if lt != rt || types.kind_of(l.tt, ot) != .Matrix {
+			lower_failf(l, "matrix elementwise operation on differing types (%s, %s)", types.name_of(l.tt, lty), types.name_of(l.tt, rty))
+			return INVALID_VALUE
+		}
+		osize := types.size_of(l.tt, oty)
+		buf := alloca(&l.b, oty)
+		for off := 0; off < osize; off += esize {
+			a := matrix_load(l, x, off, elem)
+			b := matrix_load(l, y, off, elem)
+			v := matrix_element_op(l, op, elem, a, b)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			matrix_store(l, buf, off, elem, v)
+		}
+		return buf
+	}
+	lower_failf(l, "unsupported matrix binary operator: %s", op)
+	return INVALID_VALUE
+}
+
+// lower_matrix_neg negates every element of a matrix.
+@(private)
+lower_matrix_neg :: proc(l: ^Lowerer, ty: types.ID, x: Value_ID) -> Value_ID {
+	bt := resolve_distinct_type(l.tt, ty)
+	info := types.info_of(l.tt, bt)
+	elem := resolve_distinct_type(l.tt, info.elem)
+	ek := types.kind_of(l.tt, elem)
+	esize := types.size_of(l.tt, elem)
+	osize := types.size_of(l.tt, ty)
+	buf := alloca(&l.b, ty)
+	for off := 0; off < osize; off += esize {
+		v := matrix_load(l, x, off, elem)
+		nv: Value_ID
+		if is_float_scalar(ek) {
+			nv = unary(&l.b, .FNeg, elem, v)
+		} else if is_int_rep(l.tt, elem) && esize <= 8 && ek != .F16 {
+			nv = binary(&l.b, .Sub, elem, zero_value(l, elem), v)
+		} else {
+			lower_failf(l, "negation of matrix with unsupported element type %s", types.name_of(l.tt, elem))
+			return INVALID_VALUE
+		}
+		matrix_store(l, buf, off, elem, nv)
+	}
+	return buf
+}
+
+// lower_matrix_transpose lowers the `transpose` intrinsic on a matrix.
+@(private)
+lower_matrix_transpose :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	src := lower_expr(l, e.left)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	st := resolve_distinct_type(l.tt, e.left.type)
+	if types.kind_of(l.tt, st) != .Matrix {
+		lower_failf(l, "transpose of unsupported type %s", types.name_of(l.tt, e.left.type))
+		return INVALID_VALUE
+	}
+	sinfo := types.info_of(l.tt, st)
+	ot := resolve_distinct_type(l.tt, e.type)
+	oinfo := types.info_of(l.tt, ot)
+	elem := resolve_distinct_type(l.tt, sinfo.elem)
+	esize := types.size_of(l.tt, elem)
+	buf := alloca(&l.b, e.type)
+	for r in 0 ..< sinfo.mat_rows {
+		for c in 0 ..< sinfo.mat_cols {
+			v := matrix_load(l, src, matrix_storage_index(sinfo, r, c) * esize, elem)
+			matrix_store(l, buf, matrix_storage_index(oinfo, c, r) * esize, elem, v)
+		}
+	}
+	return buf
+}
+
+// lower_matrix_hadamard lowers the `hadamard_product` intrinsic: element-wise
+// multiplication of two same-typed matrices.
+@(private)
+lower_matrix_hadamard :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	x := lower_expr(l, e.left)
+	y := lower_expr(l, e.right)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	ty := resolve_distinct_type(l.tt, e.type)
+	if types.kind_of(l.tt, ty) != .Matrix {
+		lower_failf(l, "hadamard product of unsupported type %s", types.name_of(l.tt, e.type))
+		return INVALID_VALUE
+	}
+	if types.size_of(l.tt, e.left.type) != types.size_of(l.tt, e.right.type) {
+		lower_fail(l, "hadamard product of differing matrix sizes")
+		return INVALID_VALUE
+	}
+	info := types.info_of(l.tt, ty)
+	elem := resolve_distinct_type(l.tt, info.elem)
+	esize := types.size_of(l.tt, elem)
+	osize := types.size_of(l.tt, e.type)
+	buf := alloca(&l.b, e.type)
+	for off := 0; off < osize; off += esize {
+		a := matrix_load(l, x, off, elem)
+		b := matrix_load(l, y, off, elem)
+		v := matrix_element_op(l, .Mul, elem, a, b)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		matrix_store(l, buf, off, elem, v)
+	}
+	return buf
+}
+
+// lower_matrix_outer lowers the `outer_product` intrinsic: [N]T x [M]T to a
+// matrix[N, M]T with out[r, c] = a[r] * b[c].
+@(private)
+lower_matrix_outer :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	if len(e.args) != 2 {
+		lower_fail(l, "outer product with wrong argument count")
+		return INVALID_VALUE
+	}
+	x := lower_expr(l, e.args[0])
+	y := lower_expr(l, e.args[1])
+	if l.failed {
+		return INVALID_VALUE
+	}
+	ot := resolve_distinct_type(l.tt, e.type)
+	if types.kind_of(l.tt, ot) != .Matrix {
+		lower_failf(l, "outer product of unsupported type %s", types.name_of(l.tt, e.type))
+		return INVALID_VALUE
+	}
+	oinfo := types.info_of(l.tt, ot)
+	elem := resolve_distinct_type(l.tt, oinfo.elem)
+	esize := types.size_of(l.tt, elem)
+	buf := alloca(&l.b, e.type)
+	for r in 0 ..< oinfo.mat_rows {
+		av := matrix_load(l, x, r * esize, elem)
+		for c in 0 ..< oinfo.mat_cols {
+			bv := matrix_load(l, y, c * esize, elem)
+			v := matrix_element_op(l, .Mul, elem, av, bv)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			matrix_store(l, buf, matrix_storage_index(oinfo, r, c) * esize, elem, v)
+		}
 	}
 	return buf
 }
@@ -6658,6 +7106,14 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if value_class(l.tt, base.type) == .Pair_Int {
 			return lower_pair_index_addr(l, e)
 		}
+		if bk == .Matrix {
+			return lower_matrix_index_addr(l, e)
+		}
+		if bk == .Pointer || bk == .Multi_Pointer {
+			if types.kind_of(l.tt, resolve_distinct_type(l.tt, types.elem_of(l.tt, base.type))) == .Matrix {
+				return lower_matrix_index_addr(l, e)
+			}
+		}
 		if bk == .Array || bk == .Simd || (bk == .Pointer && types.kind_of(l.tt, types.elem_of(l.tt, base.type)) == .Array) {
 			// Addressable array or SIMD vector (or pointer to array): bounds
 			// check against the fixed length unless #no_bounds_check, then
@@ -6924,6 +7380,13 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 	x := x_in
 	#partial switch e.unary_op {
 	case .Neg:
+		if types.kind_of(l.tt, resolve_distinct_type(l.tt, e.type)) == .Matrix {
+			return lower_matrix_neg(l, e.type, x_in)
+		}
+		if value_class(l.tt, e.type) == .Mem {
+			lower_failf(l, "negation of unsupported aggregate %s", types.name_of(l.tt, e.type))
+			return INVALID_VALUE
+		}
 		x = coerce_operand(l, x, e.type)
 		if l.failed {
 			return INVALID_VALUE
@@ -6950,6 +7413,10 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 			// object complemented word by word.
 			return lower_bitset_mem_not(l, e.type, x_in)
 		}
+		if value_class(l.tt, e.type) == .Mem {
+			lower_failf(l, "not of unsupported aggregate %s", types.name_of(l.tt, e.type))
+			return INVALID_VALUE
+		}
 		x = coerce_operand(l, x, e.type)
 		if l.failed {
 			return INVALID_VALUE
@@ -6974,6 +7441,10 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 				return lower_bitset_mem_not(l, e.type, x_in)
 			}
 			return lower_bitset_narrow_not(l, e.type, x_in)
+		}
+		if value_class(l.tt, e.type) == .Mem {
+			lower_failf(l, "complement of unsupported aggregate %s", types.name_of(l.tt, e.type))
+			return INVALID_VALUE
 		}
 		if value_class(l.tt, e.type) == .Pair_Int {
 			return lower_not_pair(l, x, e.type)
