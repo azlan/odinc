@@ -43,6 +43,10 @@ Dynamic_Image :: struct {
 	tls_template_off: int,
 	tls_template_size: int,
 	tls_align: int,
+	// Maximum storage alignment required by the program's .rodata and .data
+	// (an `@(align=N)` declaration raises it above the type's natural one).
+	rodata_align: int,
+	data_align: int,
 }
 
 Dynamic_Error :: enum {
@@ -79,6 +83,25 @@ d_put_u64 :: proc(buf: []u8, off: int, v: u64) {
 @(private)
 d_align :: proc(n: int, alignment: int) -> int {
 	return ((n + alignment - 1) / alignment) * alignment
+}
+
+// d_align_congruent rounds n up so that `base + n` is a multiple of alignment.
+// The image base is 4 MiB aligned, so alignments above that cannot be
+// satisfied exactly and are capped there.
+@(private)
+d_align_congruent :: proc(n: int, alignment: int, base: u64) -> int {
+	a := alignment
+	if a <= 1 {
+		return n
+	}
+	if a > int(DYNAMIC_BASE) {
+		a = int(DYNAMIC_BASE)
+	}
+	rem := int((base + u64(n)) % u64(a))
+	if rem == 0 {
+		return n
+	}
+	return n + (a - rem)
 }
 
 @(private)
@@ -639,7 +662,17 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 		fmt.eprintfln("link layout: text starts at vaddr 0x%x (module offset 0)", dyn_vaddr(text_off))
 	}
 	text_len := len(text)
-	rodata_off := d_align(text_off + text_len, page)
+	// A section base honors the largest `@(align=N)` of its globals; the
+	// identity offset/vaddr mapping means the padding is real file bytes, so
+	// the placement alignment is capped at the 4 MiB-aligned image base.
+	ro_align := page
+	if int(image.rodata_align) > ro_align {
+		ro_align = int(image.rodata_align)
+	}
+	if int(merged.rodata_align) > ro_align {
+		ro_align = int(merged.rodata_align)
+	}
+	rodata_off := d_align(text_off + text_len, ro_align)
 	rw_start := d_align(rodata_off + rodata_len, page)
 	got_off := d_align(rw_start, 8)
 	dynamic_off := d_align(got_off + got_size, 8)
@@ -647,7 +680,13 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	if tls_align > data_align {
 		data_align = tls_align
 	}
-	data_off := d_align(dynamic_off + dynamic_size, data_align)
+	if int(image.data_align) > data_align {
+		data_align = int(image.data_align)
+	}
+	if int(merged.data_align) > data_align {
+		data_align = int(merged.data_align)
+	}
+	data_off := d_align_congruent(dynamic_off + dynamic_size, data_align, DYNAMIC_BASE)
 	total := data_off + data_len
 	if total < int(PAGE_SIZE_U64) {
 		total = int(PAGE_SIZE_U64) // ensure at least one page

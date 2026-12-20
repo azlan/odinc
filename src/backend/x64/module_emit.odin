@@ -20789,6 +20789,17 @@ find_context_init_proc :: proc(tt: ^types.Table, program: ^checked.Program, ctx_
 	return -1
 }
 
+// global_align_of is a global's storage alignment: its type's natural
+// alignment raised by an `@(align=N)` attribute on the declaration.
+@(private)
+global_align_of :: proc(tt: ^types.Table, g: checked.Global) -> int {
+	alignment := types.align_of(tt, g.type)
+	if g.align > alignment {
+		alignment = g.align
+	}
+	return alignment
+}
+
 // local_align_of is a local's stack alignment: its type's natural alignment
 // raised by an `@(align=N)` attribute on the declaration.
 @(private)
@@ -22912,7 +22923,7 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			img = &m.rodata
 		}
 		size := types.size_of(&program.types, g.type)
-		align := types.align_of(&program.types, g.type)
+		align := global_align_of(&program.types, g)
 		if align < 1 {
 			align = 1
 		}
@@ -23014,7 +23025,7 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			g_tls := &program.globals[i_tls]
 			tls_any = true
 			sz_tls := types.size_of(&program.types, g_tls.type)
-			al_tls := types.align_of(&program.types, g_tls.type)
+			al_tls := global_align_of(&program.types, g_tls^)
 			if al_tls < 1 {
 				al_tls = 1
 			}

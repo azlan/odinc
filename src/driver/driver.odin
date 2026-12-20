@@ -612,6 +612,36 @@ check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.Fil
 	return .Ok
 }
 
+// global_section_aligns returns the maximum storage alignment of the globals
+// placed in .data (thread-local included) and in .rodata: a type's natural
+// alignment raised by an `@(align=N)` attribute. The linker aligns the section
+// bases with these so every global's address honors its declaration.
+@(private)
+global_section_aligns :: proc(program: ^checked.Program) -> (data_align, rodata_align: int) {
+	data_align = 1
+	rodata_align = 1
+	for &g in program.globals {
+		if g.is_foreign {
+			continue
+		}
+		a := types.align_of(&program.types, g.type)
+		if g.align > a {
+			a = g.align
+		}
+		if a < 1 {
+			continue
+		}
+		if g.is_rodata && !g.is_thread_local {
+			if a > rodata_align {
+				rodata_align = a
+			}
+		} else if a > data_align {
+			data_align = a
+		}
+	}
+	return
+}
+
 @(private)
 emit_and_link :: proc(program: ^checked.Program, show_timings: bool, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, pkg_cache: ^x64.Pkg_Emit_Cache = nil, emit_cache: ^x64.Emit_Cache = nil, changed: []int = nil, stats: ^x64.Emit_Stats = nil) -> (image: []u8, ok: bool) {
 	return emit_and_link_impl(program, show_timings, emit_cache, changed, context.allocator, stats, backend, regalloc, passes, pkg_cache)
@@ -643,6 +673,7 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 	}
 
 	module: x64.Emitted_Module
+	data_align, rodata_align := global_section_aligns(program)
 	if !has_foreign {
 		module = x64.emit_module_cached(program, true, cache, changed, cache_alloc, stats, backend, regalloc, passes, pkg_cache)
 		if module.failed {
@@ -664,6 +695,8 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 			data = module.data,
 			entry_offset = module.entry_offset,
 			relocations = module.relocations,
+			rodata_align = rodata_align,
+			data_align = data_align,
 		})
 		if static_err != .None {
 			fmt.eprintfln("odinc: static link failed: %v", static_err)
@@ -798,6 +831,9 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 		}
 
 		t_link0 := time.tick_now()
+		if module.tls_align > data_align {
+			data_align = module.tls_align
+		}
 		dynamic_image, link_diags, dynamic_err := linker.link_dynamic(linker.Dynamic_Image{
 			text = module.text,
 			rodata = module.rodata,
@@ -812,6 +848,8 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 			tls_template_off = module.tls_template_off,
 			tls_template_size = module.tls_template_size,
 			tls_align = module.tls_align,
+			rodata_align = rodata_align,
+			data_align = data_align,
 		})
 		if dynamic_err != .None {
 			for msg in link_diags {

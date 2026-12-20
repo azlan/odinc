@@ -71,6 +71,9 @@ Merged :: struct {
 	tls_align: u64,
 	bss_size: u64,
 	bss_align: u64,
+	// Maximum section alignment seen in archive/object .data and .rodata.
+	data_align:   u64,
+	rodata_align: u64,
 	relocs: [dynamic]Pending_Reloc,
 	symbols: map[string]Sym_Def,
 	// Strong/weak references still undefined after all archives were scanned.
@@ -246,11 +249,17 @@ pull_object :: proc(s: ^Merge_State, data: []u8) -> bool {
 			for b in sec.data {
 				append(&s.m.rodata, b)
 			}
+			if sec.align > s.m.rodata_align {
+				s.m.rodata_align = sec.align
+			}
 		case .Data:
 			merge_align(&s.m.data, sec.align)
 			sec_base[si] = u64(len(s.m.data))
 			for b in sec.data {
 				append(&s.m.data, b)
+			}
+			if sec.align > s.m.data_align {
+				s.m.data_align = sec.align
 			}
 		case .Bss:
 			off := align_up_u64(s.m.bss_size, max(sec.align, 1))

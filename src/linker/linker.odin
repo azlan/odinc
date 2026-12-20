@@ -13,12 +13,28 @@ link_align_page :: proc(v: u64) -> u64 {
 	return (v + p - 1) & ~(p - 1)
 }
 
+// link_align_section aligns a segment's virtual address to both the page size
+// and the largest declared global alignment in it.
+@(private)
+link_align_section :: proc(v: u64, alignment: int) -> u64 {
+	a := u64(elf.PAGE_SIZE)
+	if alignment > 0 && u64(alignment) > a {
+		a = u64(alignment)
+	}
+	return (v + a - 1) & ~(a - 1)
+}
+
 Static_Image :: struct {
 	text: []u8,
 	rodata: []u8,
 	data: []u8,
 	entry_offset: int,
 	relocations: []elf.Relocation,
+	// Maximum storage alignment of .rodata and .data globals (an
+	// `@(align=N)` declaration). Each segment gets its own page-aligned
+	// file offset, so raising the virtual address alignment costs nothing.
+	rodata_align: int,
+	data_align: int,
 }
 
 Link_Error :: enum {
@@ -54,8 +70,8 @@ link_static :: proc(image: Static_Image) -> (file: []u8, err: Link_Error) {
 	// Lay out each segment on a fresh page after the previous segment's bytes so
 	// arbitrarily large text/rodata/data images never overlap.
 	text_vaddr := TEXT_VADDR
-	rodata_vaddr := link_align_page(text_vaddr + u64(len(image.text)))
-	data_vaddr := link_align_page(rodata_vaddr + u64(len(image.rodata)))
+	rodata_vaddr := link_align_section(text_vaddr + u64(len(image.text)), image.rodata_align)
+	data_vaddr := link_align_section(rodata_vaddr + u64(len(image.rodata)), image.data_align)
 
 	for rel in image.relocations {
 		base := u64(0)
