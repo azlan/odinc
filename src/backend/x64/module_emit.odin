@@ -8792,6 +8792,26 @@ union_variant_tag :: proc(tt: ^types.Table, union_id, variant_id: types.ID) -> u
 	return 0
 }
 
+// union_assert_variant is union_variant_tag for a type assertion: when the
+// target is not a variant itself but `^target` is (the deprecated
+// `Type_Info.variant.(T)` shim), it returns that variant's tag and flags that
+// the payload must be dereferenced.
+@(private)
+union_assert_variant :: proc(tt: ^types.Table, union_id, target: types.ID) -> (tag: u64, deref: bool) {
+	if t, ok := types.union_tag_for_variant(tt, union_id, target); ok {
+		return t, false
+	}
+	for vt in types.union_data(tt, union_id).variants {
+		elem := strip_distinct_mat(tt, vt)
+		if types.kind_of(tt, elem) == .Pointer && types.elem_of(tt, elem) == target {
+			if t2, ok2 := types.union_tag_for_variant(tt, union_id, vt); ok2 {
+				return t2, true
+			}
+		}
+	}
+	return 0, false
+}
+
 @(private)
 emit_load_union_tag :: proc(e: ^Emitter, tt: ^types.Table, union_id: types.ID, dst, base: Reg, disp: i32) {
 	udata := types.union_data(tt, union_id)
@@ -14007,9 +14027,12 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_expr(p, expr.left)
 		push_rax(p)
 		is_union_ta := types.kind_of(&p.m.program.types, expr.left.type) == .Union
+		deref_ta := false
 		if is_union_ta {
 			emit_load_union_tag(e, &p.m.program.types, expr.left.type, .RCX, .RAX, 0)
-			mov_r64_imm64(e, .RAX, union_variant_tag(&p.m.program.types, expr.left.type, expr.type))
+			tag_ta, dr_ta := union_assert_variant(&p.m.program.types, expr.left.type, expr.type)
+			deref_ta = dr_ta
+			mov_r64_imm64(e, .RAX, tag_ta)
 		} else {
 			mov_r64_m64(e, .RCX, .RAX, 8)
 			mov_r64_imm64(e, .RAX, u64(expr.type))
@@ -14021,6 +14044,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_abort_with_message(p, transmute([]u8)string("odinc: type assertion failed\n"))
 		bind_label(p, ok_label)
 		if !is_union_ta {
+			mov_r64_m64(e, .RAX, .RAX, 0)
+		}
+		if deref_ta {
 			mov_r64_m64(e, .RAX, .RAX, 0)
 		}
 		emit_load_at_rax(p, expr.type)
@@ -16400,9 +16426,12 @@ emit_address_of_multi :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int {
 		emit_expr(p, inner.left)
 		push_rax(p)
 		is_union_am := types.kind_of(tt, inner.left.type) == .Union
+		deref_am := false
 		if is_union_am {
 			emit_load_union_tag(e, tt, inner.left.type, .RCX, .RAX, 0)
-			mov_r64_imm64(e, .RAX, union_variant_tag(tt, inner.left.type, target))
+			tag_am, dr_am := union_assert_variant(tt, inner.left.type, target)
+			deref_am = dr_am
+			mov_r64_imm64(e, .RAX, tag_am)
 		} else {
 			mov_r64_m64(e, .RCX, .RAX, 8)
 			mov_r64_imm64(e, .RAX, u64(target))
@@ -16416,6 +16445,9 @@ emit_address_of_multi :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int {
 		emit_jmp(p, done_l)
 		bind_label(p, match_l)
 		if !is_union_am {
+			mov_r64_m64(e, .RAX, .RAX, 0)
+		}
+		if deref_am {
 			mov_r64_m64(e, .RAX, .RAX, 0)
 		}
 		mov_m64_r64(e, .RBP, -i32(buf_off) + i32(ptr_slot), .RAX)
@@ -16446,7 +16478,8 @@ emit_type_assert_addr :: proc(p: ^Proc_Builder, ta: ^checked.Expr) {
 	is_union_taa := types.kind_of(tt, ta.left.type) == .Union
 	if is_union_taa {
 		emit_load_union_tag(e, tt, ta.left.type, .RCX, .RAX, 0)
-		mov_r64_imm64(e, .RAX, union_variant_tag(tt, ta.left.type, target))
+		tag_taa, _ := union_assert_variant(tt, ta.left.type, target)
+		mov_r64_imm64(e, .RAX, tag_taa)
 	} else {
 		mov_r64_m64(e, .RCX, .RAX, 8)
 		mov_r64_imm64(e, .RAX, u64(target))
@@ -16459,6 +16492,11 @@ emit_type_assert_addr :: proc(p: ^Proc_Builder, ta: ^checked.Expr) {
 	bind_label(p, ok_l)
 	if !is_union_taa {
 		mov_r64_m64(e, .RAX, .RAX, 0)
+	}
+	if is_union_taa {
+		if _, dr_taa := union_assert_variant(tt, ta.left.type, target); dr_taa {
+			mov_r64_m64(e, .RAX, .RAX, 0)
+		}
 	}
 }
 

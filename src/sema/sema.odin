@@ -20923,6 +20923,52 @@ find_promoted_field :: proc(tt: ^types.Table, struct_id_in: types.ID, name: stri
 	return 0, types.INVALID, false
 }
 
+// type_info_variant_is reports whether `u` is the `variant` union of
+// runtime.Type_Info (looked up by name: odinc has no global for it).
+@(private)
+type_info_variant_is :: proc(tt: ^types.Table, u: types.ID) -> bool {
+	ti := types.find_by_suffix(tt, "$Type_Info")
+	if ti == types.INVALID {
+		return false
+	}
+	ti = strip_distinct_id(tt, ti)
+	if types.kind_of(tt, ti) != .Struct {
+		return false
+	}
+	for f in types.struct_data(tt, ti).fields {
+		if f.name == "variant" {
+			return strip_distinct_id(tt, f.type) == u
+		}
+	}
+	return false
+}
+
+// type_info_variant_shim_ok: the deprecated `Type_Info.variant.(T)` value
+// assertion. The variant union holds `^T`; the reference still allows
+// asserting `T` (the backend dereferences the variant pointer).
+@(private)
+type_info_variant_shim_ok :: proc(tt: ^types.Table, u: types.ID, dst: types.ID) -> bool {
+	u_base := strip_distinct_id(tt, u)
+	if types.kind_of(tt, u_base) != .Union {
+		return false
+	}
+	if !type_info_variant_is(tt, u_base) {
+		return false
+	}
+	for vt in types.union_data(tt, u_base).variants {
+		if vt == dst {
+			return false
+		}
+	}
+	for vt in types.union_data(tt, u_base).variants {
+		elem := strip_distinct_id(tt, vt)
+		if types.kind_of(tt, elem) == .Pointer && types.elem_of(tt, elem) == dst {
+			return true
+		}
+	}
+	return false
+}
+
 // find_promoted_field_expr is find_promoted_field for the selector path: it
 // builds the full field chain so a promotion through a `using` POINTER field
 // keeps its indirection (`Field(Field(a, b), y)` where `a.b` is a pointer is
@@ -26430,8 +26476,10 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				}
 			}
 			if !found_variant {
-				diag.add(c.diags, e.pos, "cannot type assert %s to %s: not a variant of the union", type_name(&c.program.types, base.type), type_name(&c.program.types, target))
-				return nil
+				if !type_info_variant_shim_ok(&c.program.types, base.type, target) {
+					diag.add(c.diags, e.pos, "cannot type assert %s to %s: not a variant of the union", type_name(&c.program.types, base.type), type_name(&c.program.types, target))
+					return nil
+				}
 			}
 		}
 		out := new_expr(c)
