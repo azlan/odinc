@@ -684,10 +684,16 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
-	case .Alloca, .Global_Addr, .Tls_Addr, .Proc_Addr, .Rodata_Addr, .Map_Info_Addr, .Type_Info_Addr, .Type_Info_Table_Addr:
+	case .Alloca, .Global_Addr, .Proc_Addr, .Rodata_Addr, .Map_Info_Addr, .Type_Info_Addr, .Type_Info_Table_Addr:
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
+	case .Tls_Addr:
+		// The TLS address sequence (shared with the direct emitter)
+		// accumulates in rax even when the destination is a register, and the
+		// freestanding registry helper takes its offset in rdi (it restores
+		// every other register it touches, but rdi is its argument).
+		gp = mgp(.RAX, .RDI)
 	case .F16_To_F32_Bits, .F32_To_F16_Bits:
 		// The shared conversion helpers use most of the GP file.
 		gp = MASK_ALL_GP
@@ -1040,16 +1046,19 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			enc_store_vec(s, inst.dst, .XMM0)
 			return
 		}
-		if kind == .F32 || kind == .F64 {
+		if kind == .F32 || kind == .F64 || kind == .Complex64 {
+			// One XMM word: a complex32 constant is 4 bytes (movd), a
+			// complex64 one 8 (movq).
 			bits := u64(inst.imm)
-			if is_f32 {
+			narrow := types.size_of(s.tt, inst.type) <= 4
+			if narrow {
 				mov_r32_imm32(e, .RAX, u32(bits))
 				movd_xmm_r32(e, .XMM0, .RAX)
 			} else {
 				mov_r64_imm64(e, .RAX, bits)
 				movq_xmm_r64(e, .XMM0, .RAX)
 			}
-			enc_store_xmm(s, inst.dst, .XMM0, is_f32)
+			enc_store_xmm(s, inst.dst, .XMM0, narrow)
 		} else {
 			mov_imm_gp(e, .RAX, u64(inst.imm))
 			enc_store_gp(s, inst.dst, .RAX)
@@ -1567,9 +1576,15 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			return
 		}
 		if kind == .Complex64 {
-			// Two packed f32 components: one 8-byte XMM load.
-			movsd_xmm_m64(e, .XMM0, .RAX, 0)
-			enc_store_xmm(s, inst.dst, .XMM0, false)
+			// Packed components in one XMM word: complex64 is 8 bytes,
+			// complex32 only 4 (never read past its own object).
+			if types.size_of(s.tt, inst.type) <= 4 {
+				movss_xmm_m32(e, .XMM0, .RAX, 0)
+				enc_store_xmm(s, inst.dst, .XMM0, true)
+			} else {
+				movsd_xmm_m64(e, .XMM0, .RAX, 0)
+				enc_store_xmm(s, inst.dst, .XMM0, false)
+			}
 		} else if kind == .F32 || kind == .F64 {
 			emit_load_float_at_reg(e, kind, .RAX, 0)
 			enc_store_xmm(s, inst.dst, .XMM0, is_f32)
@@ -1599,8 +1614,13 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			return
 		}
 		if kind == .Complex64 {
-			enc_load_xmm(s, inst.b, .XMM0, false)
-			movsd_m64_xmm(e, .R10, 0, .XMM0)
+			narrow := types.size_of(s.tt, inst.type) <= 4
+			enc_load_xmm(s, inst.b, .XMM0, narrow)
+			if narrow {
+				movss_m32_xmm(e, .R10, 0, .XMM0)
+			} else {
+				movsd_m64_xmm(e, .R10, 0, .XMM0)
+			}
 		} else if kind == .F32 || kind == .F64 {
 			enc_load_xmm(s, inst.b, .XMM0, is_f32)
 			emit_store_float_at_reg(e, kind, .R10, 0)

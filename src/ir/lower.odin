@@ -4343,6 +4343,13 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_fail(l, "missing expression")
 		return INVALID_VALUE
 	}
+	if e.type != types.INVALID && types.kind_of(l.tt, e.type) == .Complex64 && types.size_of(l.tt, e.type) == 4 {
+		// complex32 (two f16 halves in a 4-byte word) is not modelled
+		// correctly by the SSA value paths: fall back rather than emit a
+		// wrong value (complex64 and complex128 are supported).
+		lower_fail(l, "complex32 values")
+		return INVALID_VALUE
+	}
 	#partial switch e.kind {
 	case .Int_Literal:
 		if value_class(l.tt, e.type) == .Pair_Int {
