@@ -686,6 +686,23 @@ call_multi :: proc(b: ^Builder, callee: Value_ID, args: []Value_ID, out_ptr: Val
 	_ = append_inst(b, Inst{kind = .Call, op = 1, args_start = start, args_len = n})
 }
 
+// call_foreign_multi emits a Call to a foreign (C ABI) procedure with multiple
+// results. out_ptr is the address of the internal result buffer, in the same
+// Odin slot layout as call_multi; op = 2 tells selection to use the C ABI
+// tuple return layout instead of the hidden-buffer convention (the callee
+// returns the tuple in registers or through its own hidden pointer, and
+// selection scatters each result into the buffer). The instruction has no
+// result.
+call_foreign_multi :: proc(b: ^Builder, callee: Value_ID, args: []Value_ID, out_ptr: Value_ID) {
+	all := make([]Value_ID, len(args) + 2)
+	defer delete(all)
+	all[0] = callee
+	all[1] = out_ptr
+	copy(all[2:], args)
+	start, n := push_operands(b, all)
+	_ = append_inst(b, Inst{kind = .Call, op = 2, args_start = start, args_len = n})
+}
+
 // --- Multi-return result buffers ---
 
 // multi_return_slot_offset returns the offset of one result in the hidden

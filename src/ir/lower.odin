@@ -9922,6 +9922,7 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return lower_pop_safe(l, e)
 	}
 	indirect := e.callee < 0 || e.callee >= len(l.program.procs)
+	foreign_multi := false
 	has_context := false
 	callee_v: Value_ID
 	ret_types: []types.ID
@@ -9941,12 +9942,11 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	} else {
 		callee := &l.program.procs[e.callee]
 		if callee.is_foreign {
-			// Foreign multi-result calls use the C ABI's return layout, not
-			// the Odin hidden-buffer one.
-			lower_failf(l, "foreign call to '%s'", callee.name)
-			return INVALID_VALUE
-		}
-		if len(callee.name) >= 10 && callee.name[:10] == "__builtin$" {
+			// Foreign multi-result calls return the C ABI tuple layout
+			// (registers, or a hidden pointer for memory-class tuples);
+			// selection scatters it into the internal result buffer.
+			foreign_multi = true
+		} else if len(callee.name) >= 10 && callee.name[:10] == "__builtin$" {
 			// Compiler builtins are expanded inline at the call site by the direct
 			// emitter (e.g. __builtin$c_va_start); their stub bodies are zeros.
 			lower_failf(l, "call to builtin '%s'", callee.name)
@@ -9968,7 +9968,7 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	for rt in ret_types {
 		#partial switch value_class(l.tt, rt) {
-		case .Int, .Float, .Pair_Int, .Pair_Float, .Mem:
+		case .Int, .Float, .Pair_Int, .Pair_Float, .Mem, .Vec128:
 		case:
 			lower_fail(l, "multi-return call with unsupported result type")
 			return INVALID_VALUE
@@ -10014,7 +10014,10 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				saved := capture_deferred_args(l, args[:len(e.args)], n)
 				register_deferred_call(l, callee.deferred_proc, saved)
 				delete(saved)
-			} else {
+			} else if !foreign_multi {
+				// The direct emitter returns from a foreign multi call
+				// before queuing its @(deferred_out) / @(deferred_in_out)
+				// call, so the SSA lowering does not register one either.
 				deferred_target = callee.deferred_proc
 				if callee.deferred_kind == .In_Out {
 					target := &l.program.procs[callee.deferred_proc]
@@ -10033,7 +10036,11 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		callee_v = proc_addr(&l.b, types.RAWPTR, e.callee)
 	}
 	buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
-	call_multi(&l.b, callee_v, args, buf)
+	if foreign_multi {
+		call_foreign_multi(&l.b, callee_v, args, buf)
+	} else {
+		call_multi(&l.b, callee_v, args, buf)
+	}
 	if deferred_target >= 0 {
 		res := capture_deferred_results(l, deferred_target, buf, ret_types, len(deferred_in_args))
 		if !l.failed {
