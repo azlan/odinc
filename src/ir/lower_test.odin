@@ -1852,6 +1852,50 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// `or_else` on the remaining operand forms: a map index (the value and
+		// the found flag), the allocation family (make/append, whose second
+		// result is the allocator error) and an atomic compare-exchange (the
+		// old value and the ok flag). The operand must be evaluated once.
+		"or_else_map_allocation_atomic",
+		`package main
+import "base:runtime"
+
+map_else :: #force_no_inline proc() -> int {
+	m := map[string]int{"a" = 1}
+	defer delete(m)
+	v := m["a"] or_else 7
+	w := m["b"] or_else 7
+	if v != 1 || w != 7 { return 1 }
+	return 0
+}
+
+alloc_else :: #force_no_inline proc() -> int {
+	s := make([]int, max(int)) or_else nil
+	if s != nil { return 2 }
+	d: [dynamic]int
+	defer delete(d)
+	n := append(&d, 4) or_else -1
+	if n != 1 || len(d) != 1 || d[0] != 4 { return 3 }
+	return 0
+}
+
+cas_else :: #force_no_inline proc() -> int {
+	n := 10
+	old := atomic_compare_exchange_strong(&n, 10, 20) or_else -1
+	if old != 10 || n != 20 { return 4 }
+	miss := atomic_compare_exchange_strong(&n, 10, 30) or_else -1
+	if miss != -1 || n != 20 { return 5 }
+	return 0
+}
+
+main :: proc() -> int {
+	if r := map_else(); r != 0 { return r }
+	if r := alloc_else(); r != 0 { return r }
+	if r := cas_else(); r != 0 { return r }
+	return 42
+}`,
+	},
+	{
 		// A thread-local global is addressed fs-relative (PT_TLS offset), not
 		// through .data: scalar and aggregate accesses, a compound update and
 		// an address-of all read and write the same block.

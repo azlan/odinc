@@ -2960,7 +2960,9 @@ lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 // lower_or_else lowers `x or_else fallback`: evaluate `x` once, take its first
 // result when the trailing ok/error result says success, else the fallback.
-// Today `x` is a type assertion (value + ok slots) or a multi-result call.
+// `x` is a type assertion, a multi-result call, the allocation family
+// (make/append/new, whose second result is the allocator error), a map index
+// (value + found flag) or an atomic compare-exchange (old value + ok flag).
 @(private)
 lower_or_else :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	left := e.left
@@ -2985,6 +2987,38 @@ lower_or_else :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		} else {
 			hot = load(&l.b, payload_ptr(l, r.payload, value_type), value_type)
 		}
+	} else if is_alloc_multi_expr(left) {
+		pair := lower_alloc_pair(l, left, true)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		ok := lower_error_ok_cond(l, pair.err_type, pair.err)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		cond_br(&l.b, ok, val_bb, else_bb)
+		open_block(l, val_bb)
+		hot = pair.value
+	} else if left.kind == .Index && left.left != nil && is_map_type(l, left.left.type) {
+		r, found := lower_map_lookup(l, left.left, left.right)
+		if !found {
+			return INVALID_VALUE
+		}
+		cond_br(&l.b, r.found, val_bb, else_bb)
+		open_block(l, val_bb)
+		if value_class(l.tt, value_type) == .Mem {
+			hot = payload_ptr(l, r.value, value_type)
+		} else {
+			hot = load(&l.b, payload_ptr(l, r.value, value_type), value_type)
+		}
+	} else if left.kind == .Atomic && left.or_index == 6 {
+		old, ok := lower_atomic_pair(l, left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		cond_br(&l.b, ok, val_bb, else_bb)
+		open_block(l, val_bb)
+		hot = old
 	} else if is_multi_call_expr(l, left) {
 		buf := lower_multi_call(l, left)
 		if l.failed {
