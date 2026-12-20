@@ -135,7 +135,10 @@ Covered operations (one-word `Int` and `Float` value classes):
 - complex values: `complex(re, im)` construction and `1i` (complex128 as a
   {real, imag} pair, complex64 as the packed halves), component-wise add/sub
   for both widths, loads/stores (complex128 through the pair legalization),
-  and word-wise `transmute` between complex128 and u128/i128;
+  word-wise `transmute` between complex128 and u128/i128, and conversions
+  between complex32/complex64/complex128 (component-wise, f16 through the bit
+  helpers); quaternion64/128/256 conversions convert each `[i, j, k, real]`
+  slot;
 - `raw_data` of slices/strings/dynamic arrays/arrays, `abs` (float sign-bit
   clear, signed-integer select), `count_leading_zeros`/`count_trailing_zeros`
   (zero-masked bsr/bsf at the operand width), `len`/indexing/slicing of
@@ -615,6 +618,26 @@ Validation: `src/backend/x64` 81/81 and `src/ir` 36/36 with
 self-host chain gen1 -> gen2 -> gen3 with `gen2 == gen3` byte-identical, and
 gen2 checks a one-procedure program and builds/runs bst under SSA; full suite
 all unit packages green, e2e 954 passed (the bst timing gate is load-flaky).
+
+### M8.77 evidence
+
+**Complex and quaternion conversions.**
+
+- Conversions between complex32/complex64/complex128 go component-wise: the
+  components are unpacked from the packed word (f16 or f32 halves) or the
+  pair, converted (f16 through the bit helpers), and repacked. The packed
+  component extraction is shared, so `real`/`imag` of a complex32 are the low
+  and high f16 halves.
+- Packed complex add/sub handles f16 halves too (widen, operate, narrow).
+- Conversions between quaternion64/128/256 convert each `[i, j, k, real]`
+  storage slot and rebuild the object.
+
+Coverage (`ODINC_DEBUG_SSA`): bst 312 -> 313 emitted (116 -> 115 fell back;
+`_fmt_arg` flips).
+
+New corpus case: `complex_quaternion_conversions` (PAIR_CASES).
+
+Validation: `src/ir` 37/37.
 
 ### M8.76 evidence
 

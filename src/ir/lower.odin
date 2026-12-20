@@ -4497,12 +4497,17 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return pair_hi(&l.b, e.type, x)
 		}
 		if ck == .Complex64 {
-			bits := convert(&l.b, .Bitcast, types.U64, x)
+			// complex64 is two packed f32 halves, complex32 two f16 halves.
+			elem := types.elem_of(l.tt, base)
+			esize := types.size_of(l.tt, elem)
+			wty: types.ID = types.size_of(l.tt, base) == 4 ? types.U32 : types.U64
+			bits := convert(&l.b, .Bitcast, wty, x)
 			w := bits
-			if e.or_index != 0 {
-				w = binary(&l.b, .Shr, types.U64, bits, const_int(&l.b, types.U64, 32))
+			if shift := e.or_index * esize * 8; shift > 0 {
+				w = binary(&l.b, .Shr, wty, bits, const_int(&l.b, wty, u64(shift)))
 			}
-			half := convert(&l.b, .Trunc, types.U32, w)
+			half_ty: types.ID = esize == 2 ? types.U16 : types.U32
+			half := convert(&l.b, .Trunc, half_ty, w)
 			return convert(&l.b, .Bitcast, e.type, half)
 		}
 		if ck == .Quaternion64 || ck == .Quaternion128 || ck == .Quaternion256 {
@@ -6142,12 +6147,14 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		return make_pair(&l.b, operand_type, re, im)
 	}
 	if k == .Complex64 && (op == .Add || op == .Sub) {
-		// A complex64 is two packed f32 halves (real low): add them as floats,
-		// not as the integer word they are stored in.
+		// A complex64 is two packed f32 halves and a complex32 two f16 halves
+		// (real low): add them as floats, not as the integer word they are
+		// stored in.
+		elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, operand_type))
 		word := op == .Add ? Inst_Kind.FAdd : Inst_Kind.FSub
-		re := binary(&l.b, word, types.F32, complex64_part(l, x, false), complex64_part(l, y, false))
-		im := binary(&l.b, word, types.F32, complex64_part(l, x, true), complex64_part(l, y, true))
-		return pack_complex64(l, type_id, re, im)
+		re := complex_component_op(l, word, elem, complex_component(l, x, operand_type, 0), complex_component(l, y, operand_type, 0))
+		im := complex_component_op(l, word, elem, complex_component(l, x, operand_type, 1), complex_component(l, y, operand_type, 1))
+		return complex_pack(l, type_id, re, im)
 	}
 	if k == .I128 || k == .U128 {
 		#partial switch op {
@@ -8951,27 +8958,60 @@ lower_bool_conversion :: proc(l: ^Lowerer, src, dst: types.ID, x: Value_ID) -> V
 	return convert(&l.b, .Ext, dst, w, 0)
 }
 
-// complex64_part extracts one f32 component of a packed complex64 word.
+// complex_component extracts component `idx` (0 real, 1 imag) of a complex
+// value: a pair word for complex128, or the packed half of a complex64 (f32
+// halves) or complex32 (f16 halves).
 @(private)
-complex64_part :: proc(l: ^Lowerer, x: Value_ID, high: bool) -> Value_ID {
-	bits := convert(&l.b, .Bitcast, types.U64, x)
-	w := bits
-	if high {
-		w = binary(&l.b, .Shr, types.U64, bits, const_int(&l.b, types.U64, 32))
+complex_component :: proc(l: ^Lowerer, x: Value_ID, ty: types.ID, idx: int) -> Value_ID {
+	base := resolve_distinct_type(l.tt, ty)
+	elem := types.elem_of(l.tt, base)
+	esize := types.size_of(l.tt, elem)
+	if value_class(l.tt, base) == .Pair_Float {
+		return idx == 0 ? pair_lo(&l.b, elem, x) : pair_hi(&l.b, elem, x)
 	}
-	half := convert(&l.b, .Trunc, types.U32, w)
-	return convert(&l.b, .Bitcast, types.F32, half)
+	size := types.size_of(l.tt, base)
+	wty: types.ID = size == 4 ? types.U32 : types.U64
+	bits := convert(&l.b, .Bitcast, wty, x)
+	w := bits
+	if shift := idx * esize * 8; shift > 0 {
+		w = binary(&l.b, .Shr, wty, bits, const_int(&l.b, wty, u64(shift)))
+	}
+	half_ty: types.ID = esize == 2 ? types.U16 : (esize == 4 ? types.U32 : types.U64)
+	half := convert(&l.b, .Trunc, half_ty, w)
+	return convert(&l.b, .Bitcast, elem, half)
 }
 
-// pack_complex64 packs two f32 components into a complex64 word (real low).
+// complex_pack builds a complex value from its components (real low).
 @(private)
-pack_complex64 :: proc(l: ^Lowerer, ty: types.ID, re, im: Value_ID) -> Value_ID {
-	lo := convert(&l.b, .Bitcast, types.U32, re)
-	hi := convert(&l.b, .Bitcast, types.U32, im)
-	wide := binary(&l.b, .Or, types.U64,
-		convert(&l.b, .Ext, types.U64, lo, 0),
-		binary(&l.b, .Shl, types.U64, convert(&l.b, .Ext, types.U64, hi, 0), const_int(&l.b, types.U64, 32)))
+complex_pack :: proc(l: ^Lowerer, ty: types.ID, re, im: Value_ID) -> Value_ID {
+	base := resolve_distinct_type(l.tt, ty)
+	elem := types.elem_of(l.tt, base)
+	esize := types.size_of(l.tt, elem)
+	if value_class(l.tt, base) == .Pair_Float {
+		return make_pair(&l.b, ty, re, im)
+	}
+	size := types.size_of(l.tt, base)
+	wty: types.ID = size == 4 ? types.U32 : types.U64
+	half_ty: types.ID = esize == 2 ? types.U16 : (esize == 4 ? types.U32 : types.U64)
+	lo := convert(&l.b, .Bitcast, half_ty, re)
+	hi := convert(&l.b, .Bitcast, half_ty, im)
+	wide := binary(&l.b, .Or, wty,
+		convert(&l.b, .Ext, wty, lo, 0),
+		binary(&l.b, .Shl, wty, convert(&l.b, .Ext, wty, hi, 0), const_int(&l.b, wty, u64(esize * 8))))
 	return convert(&l.b, .Bitcast, ty, wide)
+}
+
+// complex_component_op applies a float operation to two components: f32
+// halves run directly, f16 halves widen and narrow back.
+@(private)
+complex_component_op :: proc(l: ^Lowerer, word: Inst_Kind, elem: types.ID, a, b: Value_ID) -> Value_ID {
+	if types.kind_of(l.tt, elem) == .F16 {
+		af := convert(&l.b, .FPExt, types.F32, a)
+		bf := convert(&l.b, .FPExt, types.F32, b)
+		r := binary(&l.b, word, types.F32, af, bf)
+		return convert(&l.b, .FPTrunc, elem, r)
+	}
+	return binary(&l.b, word, types.F32, a, b)
 }
 
 // lower_complex_construct builds `complex(re, im)` (and the component form of
@@ -9001,10 +9041,19 @@ lower_complex_construct :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 	}
-	if k == .Complex128 {
-		return make_pair(&l.b, e.type, parts[0], parts[1])
+	return complex_pack(l, e.type, parts[0], parts[1])
+}
+
+// convert_component coerces one complex component between element types.
+@(private)
+convert_component :: proc(l: ^Lowerer, v: Value_ID, from, to: types.ID) -> Value_ID {
+	if from == to {
+		return v
 	}
-	return pack_complex64(l, e.type, parts[0], parts[1])
+	if types.kind_of(l.tt, from) == .F16 || types.kind_of(l.tt, to) == .F16 {
+		return lower_f16_conversion(l, from, to, v)
+	}
+	return convert_value(l, v, from, to)
 }
 
 // lower_f16_conversion converts to or from f16. A half is an integer-class
@@ -9085,6 +9134,34 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		n := types.info_of(l.tt, src).array_len
 		return make_pair(&l.b, dst, x, const_int(&l.b, types.INT, u64(n)))
+	}
+	if types.is_quaternion(l.tt, src) && types.is_quaternion(l.tt, dst) {
+		// Quaternions are memory objects stored [i, j, k, real]: convert each
+		// storage slot and rebuild the object.
+		sbase := resolve_distinct_type(l.tt, src)
+		dbase := resolve_distinct_type(l.tt, dst)
+		selem := types.elem_of(l.tt, sbase)
+		delem := types.elem_of(l.tt, dbase)
+		ssize := types.size_of(l.tt, selem)
+		dsize := types.size_of(l.tt, delem)
+		dsz := types.size_of(l.tt, dbase)
+		buf := alloca_raw(&l.b, (dsz + 7) &~ 7, max(types.align_of(l.tt, dbase), 8))
+		mem_zero(&l.b, buf, i64((dsz + 7) &~ 7))
+		for idx in 0 ..< 4 {
+			sv := load(&l.b, field_ptr(&l.b, x, idx * ssize, types.add_pointer(l.tt, selem)), selem)
+			dv := convert_component(l, sv, selem, delem)
+			store(&l.b, field_ptr(&l.b, buf, idx * dsize, types.add_pointer(l.tt, delem)), dv)
+		}
+		return as_type(l, buf, types.add_pointer(l.tt, dst))
+	}
+	if types.is_complex(l.tt, src) && types.is_complex(l.tt, dst) {
+		// complex32/64/128 differ only in their component types (f16, f32, f64)
+		// and packing: convert component-wise and repack.
+		selem := types.elem_of(l.tt, resolve_distinct_type(l.tt, src))
+		delem := types.elem_of(l.tt, resolve_distinct_type(l.tt, dst))
+		re := convert_component(l, complex_component(l, x, src, 0), selem, delem)
+		im := convert_component(l, complex_component(l, x, src, 1), selem, delem)
+		return complex_pack(l, dst, re, im)
 	}
 	if types.kind_of(l.tt, src) == .F16 || types.kind_of(l.tt, dst) == .F16 {
 		return lower_f16_conversion(l, src, dst, x)

@@ -1891,6 +1891,38 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Conversions between complex widths (f16/f32/f64 components) and
+		// between quaternion widths go component-wise through the packed word
+		// or the [i, j, k, real] object.
+		"complex_quaternion_conversions",
+		`package main
+to128 :: #force_no_inline proc(c: complex32) -> complex128 {
+	return complex128(c)
+}
+to64 :: #force_no_inline proc(c: complex128) -> complex64 {
+	return complex64(c)
+}
+to32 :: #force_no_inline proc(c: complex64) -> complex32 {
+	return complex32(c)
+}
+q_to256 :: #force_no_inline proc(q: quaternion64) -> quaternion256 {
+	return quaternion256(q)
+}
+main :: proc() -> int {
+	c := complex(f16(1.5), f16(2.5))
+	r := to128(c)
+	if real(r) != 1.5 || imag(r) != 2.5 { return 1 }
+	d := to64(complex(f64(1.5), f64(2.5)))
+	if real(d) != 1.5 || imag(d) != 2.5 { return 2 }
+	e := to32(complex(f32(1.5), f32(2.5)))
+	if real(e) != 1.5 || imag(e) != 2.5 { return 3 }
+	q := quaternion64(quaternion(w = 1, x = 2, y = 3, z = 4))
+	w := q_to256(q)
+	if real(w) != 1 || imag(w) != 2 || jmag(w) != 3 || kmag(w) != 4 { return 4 }
+	return 42
+}`,
+	},
+	{
 		// Quaternion components are slots of the [i, j, k, real] memory object:
 		// real is the last slot, imag/jmag/kmag the first three.
 		"quaternion_components",
