@@ -1958,6 +1958,183 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// The by-pointer deferred kinds pass addresses: @(deferred_out_by_ptr)
+		// gets ^result (sret, register-returned aggregate and multi-return
+		// shapes), @(deferred_in_by_ptr) ^input, and @(deferred_in_out_by_ptr)
+		// both in one call. The addresses point at call-site copies: later
+		// writes to the caller's variable are not visible to the deferred
+		// procedure, and its writes do not escape.
+		"deferred_by_ptr",
+		`package main
+
+Big :: struct { a, b, c: int }
+Small :: struct { a, b: int }
+
+log: [8]int
+n: int
+
+release_ptr :: proc(v: ^Big) {
+	log[n] = v.a
+	n += 1
+}
+
+release_small_ptr :: proc(v: ^Small) {
+	log[n] = v.a
+	n += 1
+}
+
+release_inout_ptr :: proc(k: ^int, v: ^Big) {
+	log[n] = v.a + k^
+	n += 1
+}
+
+note_in_ptr :: proc(x: ^int) {
+	log[n] = x^
+	n += 1
+	x^ = -1
+}
+
+acquire :: proc(x: int) -> Big {
+	return {x, x + 1, x + 2}
+}
+
+@(deferred_out_by_ptr=release_ptr)
+make_big :: #force_no_inline proc(x: int) -> Big {
+	return acquire(x)
+}
+
+@(deferred_out_by_ptr=release_small_ptr)
+make_small :: #force_no_inline proc(x: int) -> Small {
+	return {x, x + 1}
+}
+
+@(deferred_in_out_by_ptr=release_inout_ptr)
+make_inout :: #force_no_inline proc(x: int) -> Big {
+	return acquire(x)
+}
+
+@(deferred_in_by_ptr=note_in_ptr)
+scale :: #force_no_inline proc(x: int) -> int {
+	return x * 3
+}
+
+note_big_ptr :: proc(v: ^Big) {
+	log[n] = v.a
+	n += 1
+}
+
+@(deferred_in_by_ptr=note_big_ptr)
+pass_big :: #force_no_inline proc(v: Big) -> int {
+	return v.a
+}
+
+main :: proc() -> int {
+	{
+		v := make_big(2)
+		v.a = 200
+	}
+	if n != 1 || log[0] != 2 { return 1 }
+	{
+		s := make_small(7)
+		s.a = 70
+	}
+	if n != 2 || log[1] != 7 { return 2 }
+	{
+		w := make_inout(5)
+		w.a = 500
+	}
+	if n != 3 || log[2] != 10 { return 3 }
+	{
+		i := 5
+		r := scale(i)
+		if r != 15 { return 4 }
+		if i != 5 { return 5 }
+	}
+	if n != 4 || log[3] != 5 { return 6 }
+	{
+		b := Big{9, 0, 0}
+		r := pass_big(b)
+		if r != 9 { return 7 }
+		b.a = 99
+	}
+	if n < 5 { return 8 }
+	if n > 5 { return 10 }
+	if log[4] != 9 { return 9 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// @(deferred_out_by_ptr) on a multi-return call: every result is
+		// staged at the call site and passed by address. The in_out variant
+		// queues one call with the input addresses first, and in_by_ptr
+		// captures its input before the multi-result call.
+		"deferred_by_ptr_multi",
+		`package main
+
+Big :: struct { a, b, c: int }
+got: [8]int
+n: int
+
+take_two :: proc(x: ^Big, y: ^Big) {
+	got[n] = x.a
+	n += 1
+	got[n] = y.a
+	n += 1
+}
+
+take_inout :: proc(k: ^int, x: ^Big, y: ^Big) {
+	got[n] = x.a + k^
+	n += 1
+	got[n] = y.a
+	n += 1
+}
+
+note_in :: proc(x: ^int) {
+	got[n] = x^
+	n += 1
+}
+
+@(deferred_out_by_ptr=take_two)
+pair :: #force_no_inline proc(x: int) -> (Big, Big) {
+	return {x, x, x}, {x + 10, x + 10, x + 10}
+}
+
+@(deferred_in_out_by_ptr=take_inout)
+pair_inout :: #force_no_inline proc(k: int) -> (Big, Big) {
+	return {k, k, k}, {k + 10, k + 10, k + 10}
+}
+
+@(deferred_in_by_ptr=note_in)
+pair_in :: #force_no_inline proc(x: int) -> (Big, Big) {
+	return {x, x, x}, {x + 1, x + 1, x + 1}
+}
+
+main :: proc() -> int {
+	{
+		a, b := pair(3)
+		a.a = 300
+		b.a = 400
+	}
+	if n != 2 { return 1 }
+	if got[0] != 3 || got[1] != 13 { return 2 }
+	{
+		c, d := pair_inout(2)
+		c.a = 300
+		d.a = 400
+	}
+	if n != 4 { return 3 }
+	if got[2] != 4 || got[3] != 12 { return 4 }
+	{
+		pair_in(9)
+	}
+	if n != 5 { return 5 }
+	if got[4] != 9 { return 6 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// Two deferred calls in one scope run LIFO: the second call's deferred
 		// procedure runs first.
 		"deferred_out_lifo",
@@ -7120,6 +7297,42 @@ main :: proc() -> int {
 	if (ecx1 & (1 << 27)) == 0 { return 42 } // no OSXSAVE: xgetbv would #UD
 	eax, _ := intrinsics.x86_xgetbv(0)
 	if (eax & 1) == 0 { return 3 } // x87 state is always enabled
+	return 42
+}`,
+		true,
+	},
+	{
+		// debug_trap expands to int3, the direct emitter's resumable
+		// breakpoint (not a block terminator: the code after it stays
+		// reachable). Guarded so the differential run does not actually trap;
+		// both backends and the stub must still be SSA-emitted.
+		"debug_trap_guarded",
+		`package main
+
+import "base:intrinsics"
+
+trap_now: bool
+
+main :: proc() -> int {
+	if trap_now {
+		intrinsics.debug_trap()
+	}
+	return 42
+}`,
+		true,
+	},
+	{
+		// valgrind_client_request has no inline expansion: it is an ordinary
+		// call to its zero-returning stub in both backends, and the stub body
+		// lowers like any other procedure.
+		"valgrind_stub",
+		`package main
+
+import "base:intrinsics"
+
+main :: proc() -> int {
+	v := intrinsics.valgrind_client_request(0, 1, 2, 3, 4, 5, 6)
+	if v != 0 { return 1 }
 	return 42
 }`,
 		true,
