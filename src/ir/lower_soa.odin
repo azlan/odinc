@@ -878,7 +878,10 @@ soa_col_offsets :: proc(l: ^Lowerer, soa_id: types.ID, cap: Value_ID) -> (offs: 
 	// fold. One indexed access keeps the slots as memory (the offsets buffer
 	// below is indexed for the same reason).
 	state := alloca_raw(&l.b, 24, 8)
-	rcx_slot := state
+	// The slots are typed INT accesses: the raw alloca is addressed through a
+	// bitcast so the strict verifier sees matching pointee types, and the
+	// bitcast also keeps the slots in memory for mem2reg.
+	rcx_slot := as_type(l, state, types.add_pointer(l.tt, types.INT))
 	j_slot := field_ptr(&l.b, state, 8, types.add_pointer(l.tt, types.INT))
 	start_slot := field_ptr(&l.b, state, 16, types.add_pointer(l.tt, types.INT))
 	state_word := elem_ptr(&l.b, state, const_int(&l.b, types.INT, 0), 8, 0, types.add_pointer(l.tt, types.INT))
@@ -1047,8 +1050,28 @@ lower_soa_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (v
 		return hdr, err
 	}
 	if !alloc.available {
-		lower_fail(l, "make of an #soa without an available context allocator")
-		return INVALID_VALUE, INVALID_VALUE
+		if len(e.args) > 0 && e.args[0] != nil {
+			lower_fail(l, "make of an #soa with an explicit allocator needs a context in this procedure")
+			return INVALID_VALUE, INVALID_VALUE
+		}
+		// No context (a contextless procedure): the direct emitter allocates
+		// the column block with mmap, and the header keeps a zero allocator.
+		offs_mm, total_mm := soa_col_offsets(l, soa_id, cap_v)
+		defer delete(offs_mm)
+		block := cva_mmap(l, total_mm)
+		byte_ty := types.add_pointer(l.tt, types.U8)
+		for ci in 0 ..< types.soa_col_count(l.tt, soa_id) {
+			col := elem_ptr(&l.b, block, offs_mm[ci], 1, 0, byte_ty)
+			store(&l.b, field_ptr(&l.b, hdr, ci * 8, types.add_pointer(l.tt, types.RAWPTR)), as_type(l, col, types.RAWPTR))
+		}
+		store(&l.b, field_ptr(&l.b, hdr, soa_len_offset_of(l.tt, soa_id), types.add_pointer(l.tt, types.INT)), len_v)
+		if info.soa_kind == 3 {
+			store(&l.b, field_ptr(&l.b, hdr, types.soa_cap_offset(l.tt, soa_id), types.add_pointer(l.tt, types.INT)), cap_v)
+		}
+		if want_err {
+			err = zero_value(l, err_t)
+		}
+		return hdr, err
 	}
 	offs, total := soa_col_offsets(l, soa_id, cap_v)
 	defer delete(offs)

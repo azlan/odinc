@@ -2280,6 +2280,30 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// make of an #soa inside a contextless procedure: the column block
+		// comes from the mmap allocator (the direct emitter's fallback for a
+		// procedure with no context) and the header keeps a zero allocator.
+		"soa_contextless_make",
+		`package main
+P :: struct { x, y: int }
+sum_ctxless :: proc(n: int) -> int {
+	d := make(#soa[dynamic]P, n, n)
+	s := 0
+	for i in 0 ..< n {
+		d[i] = P{i, 2 * i}
+	}
+	for v in d {
+		s += v.x + v.y
+	}
+	return s
+}
+main :: proc() -> int {
+	if sum_ctxless(4) != 18 { return 1 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// Integer and half lanes: bitwise operators run lane-wise, half
 		// arithmetic widens each lane to f32 and narrows back, and a 32-byte
 		// vector passed by value and returned through the hidden result
