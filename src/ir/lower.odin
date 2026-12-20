@@ -4747,9 +4747,20 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return load(&l.b, addr, e.type)
 
 	case .Proc_Value:
-		if e.callee < 0 || value_class(l.tt, e.type) != .Int {
+		if e.callee == -3 {
+			// type_hasher_proc sentinel: the direct emitter patches in the
+			// generated per-type hasher after procedure emission.
+			lower_fail(l, "type hasher procedure value")
+			return INVALID_VALUE
+		}
+		if value_class(l.tt, e.type) != .Int {
 			lower_fail(l, "unsupported procedure value")
 			return INVALID_VALUE
+		}
+		if e.callee < 0 {
+			// A template alias (or another sentinel) with no instantiated
+			// procedure: the direct emitter materializes a nil proc value.
+			return zero_value(l, e.type)
 		}
 		return proc_addr(&l.b, e.type, e.callee)
 

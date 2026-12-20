@@ -734,6 +734,29 @@ dynamic literal there falls back - a pre-existing limitation of the make
 lowering, unchanged by this round. A map literal in such a procedure still
 lowers (the map runtime helpers bring the Context type in).
 
+### M8.81 evidence
+
+**Template-alias procedure values; complex32 declined.**
+
+- A `.Proc_Value` with a negative callee that is not the type-hasher
+  sentinel (`-2`: a generic template alias with no instantiated procedure)
+  lowers to a nil procedure value, exactly like the direct emitter's
+  `callee < 0` fallback. The `-3` type-hasher sentinel still falls back: its
+  address is patched into the emitted code after procedure emission, which
+  the SSA path does not build.
+- `complex32` (two f16 halves in a 4-byte word, but kind `Complex64`) is
+  declined by the SSA lowering: its struct-field traffic read back zero
+  under SSA (an isolated local/conversion probe is correct, a literal stored
+  into a struct field is not). complex64 and complex128 stay fully
+  supported; complex32 procedures fall back to the direct emitter.
+- bst: 314 emitted / 129 fell back. The `unsupported procedure value`
+  failures are gone; the complex32 decline costs `_fmt_arg` and the caller
+  chain that only it reached.
+
+Validation: `src/ir` 38/38, `src/backend/x64` 89/89, bst runs, and the full
+SSA-backend e2e is clean apart from the intentionally bypassed cache/daemon
+tests.
+
 ### M8.80 evidence
 
 **TLS address scratch registers.**
