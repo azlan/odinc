@@ -252,7 +252,7 @@ test_issue_sysv_abi	test	PASS(both reject)	-
 test_issue_sysv_wide_vectors	test	PASS(both reject)	-
 test_issue_type_info_variant_shim	test	PASS	exit 0
 test_issue_type_info_variant_shim_duplicate	check	ORACLE_FAIL	/var/tmp/odinc_sweep/test_issue_type_info_variant_shim_duplicate/src/merged.odin(16:7) Error: Duplicate type case 'runtime.Type_Info_Struct'
-test_issue_udivmod128_zero_divisor	test	DIFF	exit odinc=-8 oracle=-4
+test_issue_udivmod128_zero_divisor	test	PASS	exit -4
 test_issue_wasi_wasm64p32_target	prog	PASS(both reject)	-
 test_issue_wasm_c_vectors	prog	PASS(both reject)	-
 test_issue_wasm_union_i128	prog	PASS	exit 0
