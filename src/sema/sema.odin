@@ -38200,16 +38200,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				if types.kind_of(&c.program.types, probe_base_is) == .Soa {
 					iter_is_soa = true
 				}
-				if probe.kind == .Index && probe.left != nil {
-					bt_sp := probe.left.type
-					if types.kind_of(&c.program.types, bt_sp) == .Pointer {
-						bt_sp = types.elem_of(&c.program.types, bt_sp)
-					}
-					bt_sp = strip_distinct_id(&c.program.types, bt_sp)
-					if types.kind_of(&c.program.types, bt_sp) == .Soa {
-						iter_soa_ptr = true
-					}
-				} else if probe.kind == .Deref && probe.left != nil && types.kind_of(&c.program.types, probe.left.type) == .Soa_Pointer {
+				if probe.kind == .Deref && probe.left != nil && types.kind_of(&c.program.types, probe.left.type) == .Soa_Pointer {
 					iter_soa_ptr = true
 				} else if types.kind_of(&c.program.types, probe.type) == .Soa_Pointer {
 					iter_soa_ptr = true

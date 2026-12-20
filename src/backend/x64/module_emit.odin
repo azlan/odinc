@@ -16248,6 +16248,30 @@ case .Complex_Construct:
 			emit_nil_header_comparison(p, expr)
 			return
 		}
+		if left_kind == .Soa_Pointer && (expr.binary_op == .Eq || expr.binary_op == .Ne) {
+			// A #soa pointer is the pair (base, index): both words take part
+			// in equality (unlike nil comparison, which only looks at base).
+			l_slot := alloc_temp(p, 16)
+			emit_expr(p, expr.left)
+			mov_r64_r64(e, .RCX, .RAX)
+			lea_r64_m64(e, .RDX, .RBP, -i32(l_slot))
+			mov_r64_m64(e, .RAX, .RCX, 0)
+			mov_m64_r64(e, .RDX, 0, .RAX)
+			mov_r64_m64(e, .RAX, .RCX, 8)
+			mov_m64_r64(e, .RDX, 8, .RAX)
+			emit_expr(p, expr.right)
+			mov_r64_r64(e, .RCX, .RAX)
+			lea_r64_m64(e, .RDX, .RBP, -i32(l_slot))
+			mov_r64_m64(e, .RAX, .RDX, 0)
+			cmp_r64_m64(e, .RCX, 0, .RAX)
+			neq_l := new_label(p)
+			emit_jcc(p, .NE, neq_l)
+			mov_r64_m64(e, .RAX, .RDX, 8)
+			cmp_r64_m64(e, .RCX, 8, .RAX)
+			bind_label(p, neq_l)
+			emit_bool_from_flags(e, .E if expr.binary_op == .Eq else .NE)
+			return
+		}
 		if left_kind == .Any && (expr.binary_op == .Eq || expr.binary_op == .Ne) && expr.left.kind != .Nil_Literal && expr.right.kind != .Nil_Literal {
 			emit_any_equality(p, expr)
 			return

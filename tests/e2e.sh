@@ -12169,6 +12169,62 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Iterating an element of an #soa array (for v in soa[i]) walks the element's
+# lanes: by value it reads each lane, by reference it writes the real columns.
+build_and_run soa_range_array_elem 42 'package main
+
+Pair :: struct { a, b: int }
+
+main :: proc() -> int {
+	fixed: #soa[3][4]int
+	fixed[1] = {10, 11, 12, 13}
+	got: [4]int
+	i := 0
+	for v in fixed[1] { got[i] = v; i += 1 }
+	if got != [4]int{10, 11, 12, 13} { return 1 }
+
+	for &v, j in fixed[1] { v += j }
+	if fixed[1] != [4]int{10, 12, 14, 16} { return 2 }
+	if fixed.x[1] != 10 || fixed.w[1] != 16 { return 3 }
+
+	p := &fixed
+	for &v in p[1] { v *= 2 }
+	if fixed[1] != [4]int{20, 24, 28, 32} { return 4 }
+
+	dyn: #soa[dynamic]Pair
+	defer delete(dyn)
+	append(&dyn, Pair{1, 2})
+	append(&dyn, Pair{3, 4})
+	sum := 0
+	for x, k in dyn[1] { sum += x.a + x.b + k }
+	if sum != 3 + 4 + 1 { return 5 }
+	return 42
+}'
+
+# A #soa pointer is the pair (base, index): equality compares both words
+# (nil comparison is base-only, tested by soa_pointer_nil_compare).
+build_and_run soa_pointer_equality 42 'package main
+
+Pair :: struct { a, b: int }
+
+main :: proc() -> int {
+	ps, _ := make(#soa[]Pair, 7)
+	defer delete(ps)
+	a := &ps[3]
+	b := &ps[4]
+	c := &ps[3]
+	if a != c { return 1 }
+	if a == b { return 2 }
+	if !(a == a) { return 3 }
+	if a == nil || b == nil { return 4 }
+	x := a
+	if x != a { return 5 }
+	if a != &ps[3] { return 6 }
+	if &ps[3] == &ps[4] { return 7 }
+	if a == nil != false { return 8 }
+	return 42
+}'
+
 # A constant range whose end is before its start is rejected, like the
 # oracle's interval expression check. Runtime-valued empty ranges still run
 # zero times (range_exclusive_and_empty).
