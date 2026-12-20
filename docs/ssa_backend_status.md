@@ -178,7 +178,9 @@ Covered operations (one-word `Int` and `Float` value classes):
   pair, `k in m`, `m[k] = v`, `delete_key`, `clear` and `len`, through the
   runtime helpers with the packed-cell address math of the direct emitter;
   `make(map[K]V[, allocator])` (a zeroed Raw_Map header carrying the
-  allocator) and `for k, v in m` (the table walk: slot order, empty and
+  allocator), map literals (`map[K]V{k = v, ...}`: the same header, then one
+  set-helper call per entry; an empty literal is just the header) and
+  `for k, v in m` (the table walk: slot order, empty and
   tombstoned slots skipped, key/value by copy or `&` reference, `break` to
   the exit and `continue` to the increment block);
 - `for c, i in s` over UTF-8 strings, cstrings and pointers to them: the
@@ -196,6 +198,12 @@ Covered operations (one-word `Int` and `Float` value classes):
 - spread `append(&d, s...)` for dynamic arrays (the source header is read
   before the grow and its bytes copied after the length), and `clear` of
   slices, dynamic arrays and SOA containers (the length word is zeroed);
+- dynamic array literals (`[dynamic]T{a, b, ...}`, with the frontend's
+  `#+feature dynamic-literals` gate): a header made empty with capacity
+  `len(args)` (the context allocator, like `make`) and one element append per
+  argument - capacity is exact, so nothing grows; scalars store, aggregates
+  and pairs stage as memory objects. len, indexing and a later append then
+  read the same header;
 - fixed-capacity dynamic arrays (`[dynamic; N]T`): inline element storage,
   length/index/slicing, append with partial-capacity truncation, and `pop` /
   `pop_safe`. Append and safe pop return counts/status without an allocator
@@ -234,7 +242,7 @@ lowering.
 
 bit-set masking beyond the integer-view forms,
 `for` over 16-bit strings, indirect calls with stack-passed
-aggregate arguments, map literals, builtin stub
+aggregate arguments, builtin stub
 (`__builtin$*`) and simd/matrix procedures, and
 anything else the IR lowering does not support fall back today. Aggregate
 hashing is not covered either; matrix/quaternion/simd equality is outside
@@ -619,6 +627,48 @@ Validation: `src/backend/x64` 81/81 and `src/ir` 36/36 with
 self-host chain gen1 -> gen2 -> gen3 with `gen2 == gen3` byte-identical, and
 gen2 checks a one-procedure program and builds/runs bst under SSA; full suite
 all unit packages green, e2e 954 passed (the bst timing gate is load-flaky).
+
+### M8.78 evidence
+
+**Map and dynamic array literals.**
+
+- `.Map_Literal` lowers as the make header plus one insert per entry: a
+  zeroed 32-byte Raw_Map header carrying the context allocator (the same
+  helper `make(map[K]V)` uses, now factored to take an optional allocator
+  expression), then each flat `key, value` pair of `e.args` through the set
+  helper. The empty literal is the header alone, with or without an
+  available allocator, exactly like the direct emitter.
+- The insert core of `m[k] = v` was factored into one helper (typed key and
+  value cells, the Map_Info reference, a zeroed Caller_Location and the
+  `__dynamic_map_set_without_hash` call), shared by the assignment and by
+  every literal entry, so both go through the identical sequence.
+- `.Dynamic_Literal` lowers as `make(T, 0, len(args))` (the header starts
+  empty with room for every element, the context allocator) and then one
+  element append per argument: the element is stored after the current
+  length (a store for scalars and pairs, a blit for memory objects) and the
+  length is bumped. The capacity is exact, so the grow path never runs.
+  len, indexing and a later append read the same header.
+
+Coverage (`ODINC_DEBUG_SSA`): bst 313 -> 313 emitted (130 -> 130 fell back;
+bst builds no map or dynamic literals). The corpus cases show the flip: in
+`map_literal`, `literal3`/`empty_lit`/`lookup_after` fell back at plan
+before and are emitted now (1 -> 4 emitted); in `dynamic_literal`,
+`dyn_elems`/`dyn_aggs` likewise (1 -> 3 emitted).
+
+New corpus cases: `map_literal` (three entries, the empty literal, lookups
+after the literal, a string-keyed literal walked by For_Map) and
+`dynamic_literal` (element stores, len, indexing, an append that grows,
+aggregate and string elements) in PAIR_CASES.
+
+Validation: `src/ir` 37/37 (both register allocators through the
+differential), e2e 1057 passed; the probe programs run under
+`ODINC_DEBUG_IR_VERIFY=1 ODINC_DEBUG_SSA_VERIFY=1`.
+
+Gap left: a procedure whose body never mentions `context` still cannot lower
+`make` (the allocator lookup needs the runtime Context type in play), so a
+dynamic literal there falls back - a pre-existing limitation of the make
+lowering, unchanged by this round. A map literal in such a procedure still
+lowers (the map runtime helpers bring the Context type in).
 
 ### M8.79 evidence
 
@@ -3638,8 +3688,8 @@ self-build (gen2 passes `src/ir` 35/35); the KDF suite (`test_argon2id`'s RFC
 ## Known gaps / next
 
 1. Aggregate coverage is partial: no aggregate hashing, no map operations
-   beyond `len` (see the builtin-wrapper finding above), no map literals or
-   map/dynamic aggregate values beyond address passing,
+   beyond `len` (see the builtin-wrapper finding above), no map/dynamic
+   aggregate values beyond address passing,
    matrix/quaternion/simd equality falls back, and Blit/Mem_Zero are
    word-unrolled only up to 256 bytes (larger copies use `rep movsb`/`rep
    stosb`). Bit-set values are only lowered up to 16 bytes; a
