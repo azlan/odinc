@@ -19600,6 +19600,19 @@ main :: proc() -> int {
 	return 0
 }'
 
+# Equal string literals share one rodata address, so a union static's string
+# payload is byte-identical to the same literal built at run time.
+build_and_run static_union_string_pointer 0 'package main
+VSS :: union { string, int }
+main :: proc() -> int {
+	@(static) s_str: VSS = "xy"
+	s: VSS = "xy"
+	a, a_ok := s_str.(string)
+	b, b_ok := s.(string)
+	if !a_ok || !b_ok || a != b { return 1 }
+	if transmute([size_of(VSS)]u8)s_str != transmute([size_of(VSS)]u8)s { return 2 }
+	return 0
+}'
 
 # Union constants inside enum-keyed arrays, fixed-capacity dynamic arrays and
 # promoted struct fields.

@@ -202,6 +202,9 @@ Module_Builder :: struct {
 	reachable: []bool,
 	reachable_globals: []bool,
 	rodata: [dynamic]u8,
+	// Interned NUL-terminated string blobs in rodata, so equal literals share
+	// one address (the reference merges identical constants too).
+	rodata_strings: map[string]int,
 	data: [dynamic]u8,
 	// Procedure addresses in @(rodata) static initializers, resolved once the
 	// procedure offsets are final (see Rodata_Proc_Fixup).
@@ -2618,16 +2621,36 @@ emit_bounds_fail_index_temps :: proc(p: ^Proc_Builder, idx_temp, cnt_temp: int) 
 	ud2(e)
 }
 
+// rodata_string interns a NUL-terminated string blob in rodata and returns its
+// offset: identical literals share one address, matching the reference's
+// constant merging. Two NUL bytes are emitted so a UTF-16 terminator can share
+// the same blob.
+@(private)
+rodata_string :: proc(m: ^Module_Builder, bytes: []u8) -> int {
+	if off, ok := m.rodata_strings[string(bytes)]; ok {
+		return off
+	}
+	off := len(m.rodata)
+	for b in bytes {
+		append(&m.rodata, b)
+	}
+	append(&m.rodata, 0)
+	append(&m.rodata, 0)
+	if m.rodata_strings == nil {
+		m.rodata_strings = make(map[string]int)
+	}
+	key := make([]u8, len(bytes))
+	copy(key, bytes)
+	m.rodata_strings[string(key)] = off
+	return off
+}
+
 // emit_string_literal_temp writes `bytes` to rodata and returns the frame slot
 // of a {data, len} string header for it.
 @(private)
 emit_string_literal_temp :: proc(p: ^Proc_Builder, bytes: []u8) -> int {
 	e := &p.m.e
-	str_off := len(p.m.rodata)
-	for b in bytes {
-		append(&p.m.rodata, b)
-	}
-	append(&p.m.rodata, 0)
+	str_off := rodata_string(p.m, bytes)
 	temp_off := alloc_temp(p, 16)
 	lea_off := lea_rax_rip(e)
 	append(&p.m.relocations, elf.Relocation{
@@ -6406,11 +6429,7 @@ emit_mem_op_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 @(private)
 emit_caller_location_string_field :: proc(p: ^Proc_Builder, bytes: []u8, dst_disp: i32) {
 	e := &p.m.e
-	str_off := len(p.m.rodata)
-	for b in bytes {
-		append(&p.m.rodata, b)
-	}
-	append(&p.m.rodata, 0)
+	str_off := rodata_string(p.m, bytes)
 	disp_off := lea_rax_rip(e)
 	append(&p.m.relocations, elf.Relocation{
 		offset = u64(disp_off),
@@ -15717,14 +15736,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_zero))
 			break
 		}
-		str_off := len(p.m.rodata)
-		for b in expr.string_bytes {
-			append(&p.m.rodata, b)
-		}
-		append(&p.m.rodata, 0)
-		if types.info_of(&p.m.program.types, expr.type).string_encoding == 1 {
-			append(&p.m.rodata, 0)
-		}
+		str_off := rodata_string(p.m, expr.string_bytes)
 		if is_cstr_lit {
 			disp_off := lea_rax_rip(e)
 			append(&p.m.relocations, elf.Relocation{
@@ -22181,12 +22193,12 @@ emit_rodata_global_inits :: proc(m: ^Module_Builder, i: int, g: ^checked.Global,
 	is_slice_lit := kind == .Slice && !g.zero_initialized && len(g.string_bytes) > 0
 	if (kind == .CString || kind == .String || is_slice_lit) && !g.zero_initialized && !(kind == .String && len(g.string_bytes) == 0) {
 		str_off := len(m.rodata)
-		for b in g.string_bytes {
-			append(&m.rodata, b)
-		}
-		if !is_slice_lit {
-			append(&m.rodata, 0)
-			append(&m.rodata, 0)
+		if is_slice_lit {
+			for b in g.string_bytes {
+				append(&m.rodata, b)
+			}
+		} else {
+			str_off = rodata_string(m, g.string_bytes)
 		}
 		put_rodata_abs64(m, base, .Rodata, str_off)
 		if kind != .CString {
@@ -22210,12 +22222,7 @@ emit_rodata_global_inits :: proc(m: ^Module_Builder, i: int, g: ^checked.Global,
 			if init.kind == .String && len(init.bytes) == 0 {
 				break
 			}
-			str_off := len(m.rodata)
-			for b in init.bytes {
-				append(&m.rodata, b)
-			}
-			append(&m.rodata, 0)
-			append(&m.rodata, 0)
+			str_off := rodata_string(m, init.bytes)
 			put_rodata_abs64(m, field, .Rodata, str_off)
 			if init.kind == .String {
 				put_rodata_u64(m, field + 8, u64(init.length))
@@ -22268,12 +22275,12 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 		is_slice_lit := kind == .Slice && !g.zero_initialized && len(g.string_bytes) > 0
 		if (kind == .CString || kind == .String || is_slice_lit) && !g.zero_initialized && !(kind == .String && len(g.string_bytes) == 0) {
 			str_off := len(m.rodata)
-			for b in g.string_bytes {
-				append(&m.rodata, b)
-			}
-			if !is_slice_lit {
-				append(&m.rodata, 0)
-				append(&m.rodata, 0)
+			if is_slice_lit {
+				for b in g.string_bytes {
+					append(&m.rodata, b)
+				}
+			} else {
+				str_off = rodata_string(m, g.string_bytes)
 			}
 			lea_off := lea_rax_rip(&m.e)
 			append(&m.relocations, elf.Relocation{
@@ -22306,12 +22313,7 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 				if init.kind == .String && len(init.bytes) == 0 {
 					break
 				}
-				str_off := len(m.rodata)
-				for b in init.bytes {
-					append(&m.rodata, b)
-				}
-				append(&m.rodata, 0)
-				append(&m.rodata, 0)
+				str_off := rodata_string(m, init.bytes)
 				lea_off := lea_rax_rip(&m.e)
 				append(&m.relocations, elf.Relocation{
 					offset = u64(lea_off), kind = .PC32, target = .Rodata, addend = i64(str_off) - 4,
