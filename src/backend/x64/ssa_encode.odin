@@ -536,8 +536,10 @@ enc_vec_reduce :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 }
 
 // enc_vec_cmp encodes a lane-wise vector comparison to a mask (all bits set
-// in lanes where the predicate holds). Only equality predicates are selected;
-// the mask width follows the lane width.
+// in lanes where the predicate holds). Float lanes use the packed compare with
+// IEEE semantics (NaN unordered: Ne true, every ordered predicate false);
+// integer lanes use the signed packed greater-than, with a sign-bit flip for
+// the unsigned predicates. The mask width follows the lane width.
 @(private)
 enc_vec_cmp :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	e := &s.m.e
@@ -552,7 +554,22 @@ enc_vec_cmp :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	enc_load_vec(s, inst.b, .XMM1)
 	enc_load_vec(s, inst.a, acc)
 	if lane == .F32 || lane == .F64 {
-		imm := pred == .Ne ? u8(4) : u8(0)
+		// cmpps/cmppd immediates: 0 = ordered equal, 4 = unordered not equal,
+		// 1 = ordered less-than, 2 = ordered less-or-equal. The legacy SSE
+		// compare only decodes the low three immediate bits, so there is no
+		// ordered greater-than: Gt/Ge swap the operands and use Lt/Le.
+		imm: u8
+		#partial switch pred {
+		case .Eq: imm = 0
+		case .Ne: imm = 4
+		case .Lt, .Ult: imm = 1
+		case .Le, .Ule: imm = 2
+		case .Gt, .Ugt, .Ge, .Uge:
+			imm = pred == .Gt || pred == .Ugt ? 1 : 2
+			movaps_xmm_xmm(e, .XMM2, acc)
+			movaps_xmm_xmm(e, acc, .XMM1)
+			movaps_xmm_xmm(e, .XMM1, .XMM2)
+		}
 		if lane == .F32 {
 			cmpps_xmm_xmm_imm(e, acc, .XMM1, imm)
 		} else {
@@ -561,19 +578,63 @@ enc_vec_cmp :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_store_vec(s, inst.dst, acc)
 		return
 	}
-	switch esize {
-	case 1: pcmpeqb_xmm_xmm(e, acc, .XMM1)
-	case 2: pcmpeqw_xmm_xmm(e, acc, .XMM1)
-	case 4: pcmpeqd_xmm_xmm(e, acc, .XMM1)
-	case 8:
-		// Two 32-bit compares: a 64-bit lane matches when both dwords do.
-		pcmpeqd_xmm_xmm(e, acc, .XMM1)
-		pshufd_xmm_xmm_imm(e, .XMM2, acc, 0xB1)
-		pand_xmm_xmm(e, acc, .XMM2)
-	case:
-		panic("ssa: unsupported vector compare width")
+	if pred == .Eq || pred == .Ne {
+		switch esize {
+		case 1: pcmpeqb_xmm_xmm(e, acc, .XMM1)
+		case 2: pcmpeqw_xmm_xmm(e, acc, .XMM1)
+		case 4: pcmpeqd_xmm_xmm(e, acc, .XMM1)
+		case 8:
+			// Two 32-bit compares: a 64-bit lane matches when both dwords do.
+			pcmpeqd_xmm_xmm(e, acc, .XMM1)
+			pshufd_xmm_xmm_imm(e, .XMM2, acc, 0xB1)
+			pand_xmm_xmm(e, acc, .XMM2)
+		case:
+			panic("ssa: unsupported vector compare width")
+		}
+		if pred == .Ne {
+			pcmpeqd_xmm_xmm(e, .XMM2, .XMM2)
+			pxor_xmm_xmm(e, acc, .XMM2)
+		}
+		enc_store_vec(s, inst.dst, acc)
+		return
 	}
-	if pred == .Ne {
+	// Ordered integer predicate: pcmpgt is signed, so unsigned lanes flip
+	// their sign bit first (the only difference between the two orders).
+	signed := pred == .Lt || pred == .Le || pred == .Gt || pred == .Ge
+	if !signed {
+		sign: u32
+		switch esize {
+		case 1: sign = 0x8080_8080
+		case 2: sign = 0x8000_8000
+		case 4: sign = 0x8000_0000
+		case:   panic("ssa: unsupported vector compare width")
+		}
+		mov_r32_imm32(e, .RAX, sign)
+		movd_xmm_r32(e, .XMM2, .RAX)
+		pshufd_xmm_xmm_imm(e, .XMM2, .XMM2, 0)
+		pxor_xmm_xmm(e, acc, .XMM2)
+		pxor_xmm_xmm(e, .XMM1, .XMM2)
+	}
+	swap := pred == .Lt || pred == .Ult || pred == .Ge || pred == .Uge
+	if swap {
+		// acc = b > a, i.e. a < b
+		switch esize {
+		case 1: pcmpgtb_xmm_xmm(e, .XMM1, acc)
+		case 2: pcmpgtw_xmm_xmm(e, .XMM1, acc)
+		case 4: pcmpgtd_xmm_xmm(e, .XMM1, acc)
+		case:   panic("ssa: unsupported vector compare width")
+		}
+		movaps_xmm_xmm(e, acc, .XMM1)
+	} else {
+		switch esize {
+		case 1: pcmpgtb_xmm_xmm(e, acc, .XMM1)
+		case 2: pcmpgtw_xmm_xmm(e, acc, .XMM1)
+		case 4: pcmpgtd_xmm_xmm(e, acc, .XMM1)
+		case:   panic("ssa: unsupported vector compare width")
+		}
+	}
+	#partial switch pred {
+	case .Le, .Ule, .Ge, .Uge:
 		pcmpeqd_xmm_xmm(e, .XMM2, .XMM2)
 		pxor_xmm_xmm(e, acc, .XMM2)
 	}
@@ -754,11 +815,24 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		gp = mgp(.RAX, .RCX)
 		xmm = mxmm(.XMM0, .XMM1)
 	case .Vec_Cmp:
-		// XMM1 holds the second source; XMM2 serves the 64-bit and Ne forms.
+		// XMM1 holds the second source; XMM2 serves the 64-bit, Ne and
+		// ordering forms. The unsigned integer ordering compare broadcasts
+		// its sign mask from rax.
 		if inst.dst.kind == .XMM {
 			xmm = mxmm(.XMM1, .XMM2)
 		} else {
 			xmm = mxmm(.XMM0, .XMM1, .XMM2)
+		}
+		if tt != nil {
+			lane_ty := inst.type
+			for types.is_distinct(tt, lane_ty) {
+				lane_ty = types.elem_of(tt, lane_ty)
+			}
+			lane := types.kind_of(tt, types.elem_of(tt, lane_ty))
+			pred := ir.Cmp_Pred(inst.op2)
+			if pred != .Eq && pred != .Ne && lane != .F32 && lane != .F64 && lane != .F16 {
+				gp = mgp(.RAX)
+			}
 		}
 	case .FNeg:
 		xmm = mxmm(.XMM0)

@@ -7114,6 +7114,42 @@ lower_f16_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_
 	return INVALID_VALUE
 }
 
+// lower_f16_simd_mask_cmp builds the lane mask of a comparison between two
+// 16-byte f16 vectors. Each lane widens to f32 (the selector turns the pair
+// into the direct emitter's own bit-exact conversion) and compares there with
+// IEEE semantics - NaN never matches, -0.0 equals 0.0 - then the all-ones or
+// zero 16-bit mask lane is written back, matching emit_simd_binary's mask path.
+@(private)
+lower_f16_simd_mask_cmp :: proc(l: ^Lowerer, op: checked.Binary_Op, ty: types.ID, x, y: Value_ID) -> Value_ID {
+	base := resolve_distinct_type(l.tt, ty)
+	info := types.info_of(l.tt, base)
+	elem := info.elem
+	esize := types.size_of(l.tt, elem)
+	if esize != 2 || types.kind_of(l.tt, elem) != .F16 {
+		lower_failf(l, "f16 mask comparison of unsupported type %s", types.name_of(l.tt, ty))
+		return INVALID_VALUE
+	}
+	x_addr := alloca(&l.b, ty)
+	y_addr := alloca(&l.b, ty)
+	r_addr := alloca(&l.b, ty)
+	store(&l.b, x_addr, x)
+	store(&l.b, y_addr, y)
+	ptr_f16 := types.add_pointer(l.tt, elem)
+	ptr_u16 := types.add_pointer(l.tt, types.U16)
+	ones := const_int(&l.b, types.U16, 0xffff)
+	zeros := const_int(&l.b, types.U16, 0)
+	for i in 0 ..< info.array_len {
+		xv := load(&l.b, field_ptr(&l.b, x_addr, i * esize, ptr_f16), elem)
+		yv := load(&l.b, field_ptr(&l.b, y_addr, i * esize, ptr_f16), elem)
+		xf := convert(&l.b, .FPExt, types.F32, xv)
+		yf := convert(&l.b, .FPExt, types.F32, yv)
+		held := fcmp(&l.b, cmp_pred(op, true), xf, yf)
+		mask := select_value(&l.b, types.U16, held, ones, zeros)
+		store(&l.b, field_ptr(&l.b, r_addr, i * esize, ptr_u16), mask)
+	}
+	return load(&l.b, r_addr, ty)
+}
+
 @(private)
 cmp_pred :: proc(op: checked.Binary_Op, signed: bool) -> Cmp_Pred {
 	#partial switch op {
@@ -7159,7 +7195,13 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		#partial switch op {
 		case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 			if types.kind_of(l.tt, type_id) == .Simd {
-				// Lane-wise compare producing a mask vector.
+				// Lane-wise compare producing a mask vector. Half lanes
+				// widen to f32 lane by lane; every other lane type has a
+				// packed Vec_Cmp form.
+				lane := types.elem_of(l.tt, resolve_distinct_type(l.tt, operand_type))
+				if types.kind_of(l.tt, lane) == .F16 {
+					return lower_f16_simd_mask_cmp(l, op, operand_type, x, y)
+				}
 				return vec_cmp(&l.b, operand_type, cmp_pred(op, signed), x, y)
 			}
 			if op == .Eq || op == .Ne {
@@ -7170,6 +7212,16 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 				return invert_bool_if(l, eq, op == .Ne)
 			}
 			lower_failf(l, "ordered comparison of %s values", types.name_of(l.tt, operand_type))
+			return INVALID_VALUE
+		}
+	}
+	if k == .Simd && types.kind_of(l.tt, type_id) == .Simd {
+		// A mask-valued comparison of a vector that is not one 16-byte XMM
+		// word (8-byte SIMD lives in a GP word, wider vectors are memory
+		// objects): the packed mask forms are all Vec128.
+		#partial switch op {
+		case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+			lower_failf(l, "mask comparison of %s values", types.name_of(l.tt, operand_type))
 			return INVALID_VALUE
 		}
 	}
@@ -8033,12 +8085,23 @@ lower_eq_quaternion_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr
 @(private)
 lower_eq_scalar_check :: proc(l: ^Lowerer, elem: types.ID, x_ptr, y_ptr: Value_ID, fail_bb: Block_ID) {
 	kind := types.kind_of(l.tt, resolve_distinct_type(l.tt, elem))
-	if kind == .F16 || kind == .Complex64 || kind == .Complex128 {
+	if kind == .Complex64 || kind == .Complex128 {
 		lower_failf(l, "comparison of %s values", types.name_of(l.tt, elem))
 		return
 	}
 	xv := load(&l.b, x_ptr, elem)
 	yv := load(&l.b, y_ptr, elem)
+	if kind == .F16 {
+		// A half is an integer-class bit pattern here: widen both lanes to
+		// f32 (the selector turns the pair into the direct emitter's own
+		// bit-exact conversion) and compare there, so NaN never equals and
+		// -0.0 equals 0.0.
+		xf := convert(&l.b, .FPExt, types.F32, xv)
+		yf := convert(&l.b, .FPExt, types.F32, yv)
+		ne := fcmp(&l.b, .Ne, xf, yf)
+		eq_branch_if_mismatch(l, ne, fail_bb)
+		return
+	}
 	if kind == .F32 || kind == .F64 {
 		ne := fcmp(&l.b, .Ne, xv, yv)
 		eq_branch_if_mismatch(l, ne, fail_bb)

@@ -970,8 +970,21 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			sel_fail(s, "vec_cmp of a non-vector value")
 			return
 		}
-		#partial switch ir.Cmp_Pred(inst.op) {
+		pred := ir.Cmp_Pred(inst.op)
+		lane := sel_vec_elem_kind(s, inst.type)
+		if lane == .F16 {
+			// f16 masks are built lane by lane at lowering (the packed
+			// compare would need a widening pass first).
+			sel_fail(s, "f16 vector comparison")
+			return
+		}
+		#partial switch pred {
 		case .Eq, .Ne:
+		case .Lt, .Le, .Gt, .Ge, .Ult, .Ule, .Ugt, .Uge:
+			if lane != .F32 && lane != .F64 && types.size_of(s.tt, sel_vec_lane(s, inst.type)) == 8 {
+				sel_fail(s, "ordered comparison of 64-bit integer vector lanes")
+				return
+			}
 		case:
 			sel_fail(s, "unsupported vector comparison")
 			return
