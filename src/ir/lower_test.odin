@@ -5858,6 +5858,103 @@ main :: proc() -> int {
 	return run(p[:], s[:])
 }`,
 	},
+	{
+		// Union equality compares the tag and then the active variant by
+		// its own deep equality (the union hasher hashes the same pair), so
+		// map keys match across different string data pointers and dirty
+		// union padding, structs/arrays/deeply nested aggregates recurse,
+		// and a single pointer-like variant compares as the pointer itself
+		// (the reference ABI elides its tag).
+		"union_map_key_deep_equal",
+		`package main
+U :: union {
+	i32,
+	string,
+}
+N :: union #no_nil {
+	i32,
+	string,
+}
+S :: struct {
+	u: U,
+	n: int,
+}
+A :: [2]U
+P :: union {
+	^int,
+}
+S1 :: struct { u: U }
+S2 :: struct { s: S1 }
+S3 :: struct { s: S2 }
+S4 :: struct { s: S3 }
+S5 :: struct { s: S4 }
+S6 :: struct { s: S5 }
+S7 :: struct { s: S6 }
+S8 :: struct { s: S7 }
+S9 :: struct { s: S8 }
+S10 :: struct { s: S9 }
+
+probe :: #force_no_inline proc() -> int {
+	a: U = "hello"
+	buf: [5]u8 = {'h', 'e', 'l', 'l', 'o'}
+	b: U = string(buf[:])
+	if a != b { return 1 }
+	m: map[U]int
+	m[a] = 7
+	if m[b] != 7 { return 2 }
+	c: U = 5
+	raw := transmute([size_of(U)]u8)c
+	for i in 4 ..< size_of(U) - 8 { raw[i] = 0xAA }
+	d := transmute(U)raw
+	if c != d { return 3 }
+	m[c] = 9
+	if m[d] != 9 { return 4 }
+	s1 := S{a, 1}
+	s2 := S{b, 1}
+	if s1 != s2 { return 5 }
+	ms: map[S]int
+	ms[s1] = 11
+	if ms[s2] != 11 { return 6 }
+	x: A = {a, c}
+	y: A = {b, d}
+	if x != y { return 7 }
+	deep1: S10
+	deep2: S10
+	deep1.s.s.s.s.s.s.s.s.s.u = a
+	deep2.s.s.s.s.s.s.s.s.s.u = b
+	if deep1 != deep2 { return 8 }
+	g: int = 3
+	p1: P = &g
+	p2: P = (^int)(nil)
+	p3: P
+	if p1 == p2 { return 9 }
+	if p2 != p3 { return 10 }
+	mp: map[P]int
+	mp[p2] = 13
+	if mp[p3] != 13 { return 11 }
+	n1: N = "x"
+	nbuf: [1]u8 = {'x'}
+	n2: N = string(nbuf[:])
+	mn: map[N]int
+	mn[n1] = 17
+	if mn[n2] != 17 { return 12 }
+	return 42
+}
+
+main :: proc() -> int {
+	return probe()
+}`,
+	},
+}
+
+// pair_expected_exit pins the success exit of cases whose program returns a
+// distinctive code; -1 means no expectation.
+pair_expected_exit :: proc(name: string) -> int {
+	switch name {
+	case "union_map_key_deep_equal":
+		return 42
+	}
+	return -1
 }
 
 @(test)
@@ -5924,6 +6021,9 @@ test_pair_values_differential :: proc(t: ^testing.T) {
 		}
 		delete(run_out)
 		delete(run_err)
+		if want := pair_expected_exit(c.name); want >= 0 {
+			testing.expectf(t, run_exit == want, "%s: direct emitter exit %d, want %d", c.name, run_exit, want)
+		}
 
 		for cfg in configs {
 			ssa_bin := fmt.aprintf("%s/main_ssa_%s", dir, cfg.name)
