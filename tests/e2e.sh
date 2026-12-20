@@ -2774,6 +2774,14 @@ expect_reject recursive_struct_by_value "contains itself by value" 'package main
 Node :: struct { next: Node }
 main :: proc() {}'
 
+# A struct cycle hidden behind a generic instantiation is still a cycle: the
+# instantiated field type is not visible in the type expression.
+expect_reject recursive_struct_through_generic "contains itself by value" 'package main
+Wrapper :: struct(T: typeid) { value: T }
+A :: struct { value: Wrapper(B) }
+B :: struct { value: A }
+main :: proc() {}'
+
 expect_reject struct_duplicate_field "duplicate field" 'package main
 P :: struct { x: int, x: int }
 main :: proc() {}'

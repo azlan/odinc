@@ -16228,6 +16228,13 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 			env.state[index] = .Deferred
 			return true
 		}
+		if type_expr_has_type_args(field.type_expr) {
+			if !ensure_type_dependencies_laid_out(env, ft, 0) {
+				env.state[index] = .Failed
+				return false
+			}
+			data = types.struct_data(env.tt, id)
+		}
 		info_size := types.size_of(env.tt, ft)
 		info_align := types.align_of(env.tt, ft)
 		field_align := clamp_field_align(info_align, min_fa, max_fa)
@@ -16349,6 +16356,87 @@ layout_union :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 	}
 	types.finalize_union_layout(env.tt, id, max_size, max_align, ud.no_nil, ud.shared_nil)
 	env.union_state[index] = .Done
+	return true
+}
+
+// type_expr_has_type_args reports whether a type expression instantiates
+// anything (`W(B)`, `pkg.T(int)`), i.e. whether its resolved type may hide
+// by-value dependencies behind the instantiation.
+@(private)
+type_expr_has_type_args :: proc(te: ^ast.Type_Expr) -> bool {
+	if te == nil {
+		return false
+	}
+	if len(te.type_args) > 0 {
+		return true
+	}
+	if type_expr_has_type_args(te.elem) || type_expr_has_type_args(te.key_elem) {
+		return true
+	}
+	for ta in te.type_args {
+		if type_expr_has_type_args(ta) {
+			return true
+		}
+	}
+	for &pr in te.proc_params {
+		if type_expr_has_type_args(pr.type_expr) {
+			return true
+		}
+	}
+	for &pr in te.proc_returns {
+		if type_expr_has_type_args(pr.type_expr) {
+			return true
+		}
+	}
+	return false
+}
+
+// ensure_type_dependencies_laid_out lays out the local structs embedded by
+// value in an already resolved field type. A generic instantiation hides its
+// field types from the type expression (`W(B)`), so struct_dependencies_ready
+// cannot see them; without this, a cycle through the instantiation would
+// freeze a zero-sized layout instead of reporting the cycle.
+@(private)
+ensure_type_dependencies_laid_out :: proc(env: ^Struct_Layout_Env, tid_in: types.ID, depth: int) -> bool {
+	if depth > 32 || tid_in == types.INVALID {
+		return true
+	}
+	tid := strip_distinct_id(env.tt, tid_in)
+	for decl_id, i in env.ids {
+		if decl_id != tid {
+			continue
+		}
+		switch env.state[i] {
+		case .Done, .Deferred:
+			return true
+		case .InProgress:
+			diag.add(env.diags, env.decls[i].name_pos, "struct '%s' contains itself by value", env.decls[i].name)
+			return false
+		case .Failed:
+			return false
+		case .Unresolved:
+		}
+		if !layout_struct(env, i) {
+			return false
+		}
+		return env.state[i] == .Done || env.state[i] == .Deferred
+	}
+	#partial switch types.kind_of(env.tt, tid) {
+	case .Struct:
+		for f in types.struct_data(env.tt, tid).fields {
+			if !ensure_type_dependencies_laid_out(env, f.type, depth + 1) {
+				return false
+			}
+		}
+	case .Union:
+		for v in types.union_data(env.tt, tid).variants {
+			if !ensure_type_dependencies_laid_out(env, v, depth + 1) {
+				return false
+			}
+		}
+	case .Array:
+		return ensure_type_dependencies_laid_out(env, types.elem_of(env.tt, tid), depth + 1)
+	}
 	return true
 }
 
