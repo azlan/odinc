@@ -15858,6 +15858,54 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A multi-value call argument of a variadic procedure fills the fixed
+# parameters and spills into the variadic pack.
+build_and_run multi_value_variadic_arg 0 'package main
+f :: proc(args: ..any) -> int { return len(args) }
+j :: proc() -> (string, int) { return "x", 0 }
+main :: proc() -> int {
+	if f(j()) != 2 { return 1 }
+	return 0
+}'
+
+# A procedure taking ^Derived is assignable to a field taking ^Base when
+# Derived reaches Base through a `using` field at offset 0.
+build_and_run proc_param_covariance 0 'package main
+Base :: struct { value: int }
+Derived :: struct { using base: Base, extra: int }
+impl :: proc(self: ^Derived) -> int { return self.value }
+Iface :: struct { foo: proc(self: ^Base) -> int }
+main :: proc() -> int {
+	i: Iface
+	i.foo = impl
+	d: Derived
+	d.value = 9
+	if i.foo(&d.base) != 9 { return 1 }
+	return 0
+}'
+
+# Globals initialize in dependency order, not source order (also through
+# contextless procedures).
+build_and_run global_init_dependency_order 0 'package main
+init_a := init_b + 1
+init_b := init_c * 2
+init_c := init_f()
+init_f :: proc "contextless" () -> int { return 3 }
+init_v := init_p1()
+init_p1 :: proc "contextless" () -> int { return init_p2() }
+init_p2 :: proc "contextless" () -> int { return init_p3() }
+init_p3 :: proc "contextless" () -> int { return init_w }
+init_w := init_g()
+init_g :: proc "contextless" () -> int { return 42 }
+main :: proc() -> int {
+	if init_a != 7 { return 1 }
+	if init_b != 6 { return 2 }
+	if init_c != 3 { return 3 }
+	if init_v != 42 { return 4 }
+	if init_w != 42 { return 5 }
+	return 0
+}'
+
 # stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
 BST_SRC="$ROOT/tests/src/bst.odin"
 if odinc_bin build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TMP/bst_build.err"; then

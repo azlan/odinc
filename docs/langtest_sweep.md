@@ -15,7 +15,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | suite | classification | detail |
 | --- | --- | --- |
 | `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 39 the merged harness source has 5 check errors left (unroll tail arguments x2, range-loop implicit selectors x2, `#branch_location`; 9 at round 37, 82 before round 35). Round 38 fixed asm-template XMM/AVX operands, which previously marshaled as GPRs and emitted `ud2` for most SSE mnemonics; round 39 fixed asm call targets (file-private/foreign), negated memory indexes and candidate-trial diagnostics. The subset does not yet build end to end, so no pass count is quoted. |
-| `tests/issues` | **mixed** | 284 directories (round 41 re-run): 151 PASS, 75 PASS (both reject), 38 ORACLE_FAIL (odinc accepts what the oracle rejects), 9 OUR_BUILD_FAIL, 8 SKIP, 3 DIFF. The full table at the end is the round-33 snapshot; the round-41 counts are the latest. |
+| `tests/issues` | **mixed** | 284 directories (round 42 re-run): 152 PASS, 75 PASS (both reject), 38 ORACLE_FAIL (odinc accepts what the oracle rejects), 9 OUR_BUILD_FAIL, 8 SKIP, 2 DIFF (both non-defects). The full table at the end is the round-33 snapshot; the round-42 counts are the latest. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
 | `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
@@ -708,6 +708,26 @@ with a consumed poly proc argument), `test_issue_procedure_of_specialized`
 (duplicate anon-union identity) and `test_range_snapshot` (`#soa[dynamic]`
 `for &v`).
 
+### Round 42 (dependency-ordered global initialization)
+
+- A global initializer that reads a global which is not initialized yet is
+  deferred and retried after the pass, so globals take their values in
+  dependency order instead of source order. A contextless call that folds to a
+  constant is tried before a global is deferred to the runtime init procedure,
+  and the dynamic globals are assigned in dependency order too.
+  `test_issue_decl_order` now passes; `test_issue_split_globals` still fails
+  (a package-mangled global type is not inferred).
+
+Still failing (9): `test_issue_7490` (`intrinsics.concatenate` is not
+implemented), `test_issue_7700` (`#soa` constant fields),
+`test_issue_disabled_proc_value` (`rawptr(assert)` as a global),
+`test_issue_global_when_shadowing` (a builtin shadowed by a `when`),
+`test_issue_poly_proc_dollar_param` (proc-group dispatch with a consumed poly
+proc argument), `test_issue_procedure_of_specialized` (specialized proc
+constant in a struct field), `test_issue_split_globals` (cross-package global
+init order), `test_issue_type_info_variant_shim` (duplicate anon-union
+identity) and `test_range_snapshot` (`#soa[dynamic]` `for &v`).
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where
@@ -722,10 +742,9 @@ type), plus the three asm cases, `test_issue_7853`, `test_issue_7889`,
 `test_issue_equal_proc_dependencies`, `test_issue_statics_across_modules` and
 `test_paths_prefix_map`.
 
-Current sweep (round 41): 151 PASS, 75 PASS (both reject), 9 OUR_BUILD_FAIL,
-38 ORACLE_FAIL, 8 SKIP and 3 DIFF (`test_issue_udivmod128_zero_divisor` and
-`test_issue_8819` are non-defects; `test_issue_decl_order` now builds but its
-globals are initialized in source order):
+Current sweep (round 42): 152 PASS, 75 PASS (both reject), 9 OUR_BUILD_FAIL,
+38 ORACLE_FAIL, 8 SKIP and 2 DIFF (`test_issue_udivmod128_zero_divisor` and
+`test_issue_8819` are non-defects):
 
 - `test_issue_udivmod128_zero_divisor`: both crash on the zero divisor (odinc
   SIGFPE 136, oracle SIGILL 132 from `ud2`) - undefined behaviour.
