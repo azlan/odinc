@@ -966,6 +966,109 @@ store_local_value :: proc(l: ^Lowerer, index: int, v: Value_ID, ty: types.ID) {
 	}
 }
 
+// swizzle_lanes resolves a (possibly chained) swizzle to its base expression
+// and the composed lane indices (`c.zyx.xy` -> base c, lanes {2, 1}), like the
+// direct emitter's swizzle_flatten. Returns the lane count.
+@(private)
+swizzle_lanes :: proc(e: ^checked.Expr, lanes: ^[16]int) -> (base: ^checked.Expr, count: int) {
+	cur := e
+	if cur == nil || cur.kind != .Swizzle || len(cur.args) == 0 {
+		return e, 0
+	}
+	count = len(cur.indices)
+	for idx, i in cur.indices {
+		if i < 16 {
+			lanes[i] = idx
+		}
+	}
+	cur = cur.args[0]
+	for cur != nil && cur.kind == .Swizzle && len(cur.args) > 0 {
+		next: [16]int
+		for i in 0 ..< count {
+			li := lanes[i]
+			next[i] = cur.indices[li] if li >= 0 && li < len(cur.indices) else li
+		}
+		lanes^ = next
+		cur = cur.args[0]
+	}
+	return cur, count
+}
+
+// swizzle_soa_rooted reports whether a swizzle path is rooted at an #soa
+// element or #soa pointer: those lanes live in separate columns and keep the
+// dedicated #soa addressing in lower_swizzle_addr.
+@(private)
+swizzle_soa_rooted :: proc(l: ^Lowerer, e: ^checked.Expr) -> bool {
+	root, _ := soa_root_index(l, e)
+	if root == nil {
+		return false
+	}
+	if root.kind == .Index && is_soa_index_expr(l, root) {
+		return true
+	}
+	if types.kind_of(l.tt, resolve_distinct_type(l.tt, root.type)) == .Soa_Pointer {
+		return true
+	}
+	if root.kind == .Deref && root.left != nil && types.kind_of(l.tt, resolve_distinct_type(l.tt, root.left.type)) == .Soa_Pointer {
+		return true
+	}
+	return false
+}
+
+// swizzle_base_addr addresses the storage a swizzle selects lanes from: a
+// pointer operand already is an address, anything else is an lvalue.
+@(private)
+swizzle_base_addr :: proc(l: ^Lowerer, operand: ^checked.Expr) -> Value_ID {
+	if types.kind_of(l.tt, operand.type) == .Pointer || !is_lvalue_kind(operand.kind) {
+		return lower_expr(l, operand)
+	}
+	return lower_addr(l, operand)
+}
+
+// lower_swizzle_store scatters `v` into a multi-lane swizzle target: `base` is
+// the storage address and `lanes` the selected slot of each source lane. A
+// non-memory value is first written to a temporary of `target_type` so every
+// lane is a plain byte copy (the direct emitter's Assign scatter path).
+@(private)
+lower_swizzle_store :: proc(l: ^Lowerer, base: Value_ID, lanes: []int, v: Value_ID, target_type: types.ID) {
+	if l.failed {
+		return
+	}
+	elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, target_type))
+	esize := types.size_of(l.tt, elem)
+	if esize <= 0 {
+		return
+	}
+	src := v
+	if value_class(l.tt, target_type) != .Mem {
+		src = alloca_object(l, target_type)
+		store(&l.b, src, v)
+	}
+	for lane, i in lanes {
+		dst := field_ptr(&l.b, base, lane * esize, types.add_pointer(l.tt, elem))
+		s := field_ptr(&l.b, src, i * esize, types.add_pointer(l.tt, elem))
+		blit(&l.b, dst, s, i64(esize))
+	}
+}
+
+// lower_swizzle_target reports whether `e` is a multi-lane swizzle lvalue that
+// needs the lane scatter (a single lane has a real address), and returns its
+// storage address and selected lanes.
+@(private)
+lower_swizzle_target :: proc(l: ^Lowerer, e: ^checked.Expr, lanes: ^[16]int) -> (base: Value_ID, count: int, ok: bool) {
+	if e == nil || e.kind != .Swizzle || len(e.indices) < 2 || len(e.args) == 0 {
+		return INVALID_VALUE, 0, false
+	}
+	if swizzle_soa_rooted(l, e) {
+		return INVALID_VALUE, 0, false
+	}
+	flat_base, flat_count := swizzle_lanes(e, lanes)
+	if flat_count < 2 || flat_base == nil {
+		return INVALID_VALUE, 0, false
+	}
+	return swizzle_base_addr(l, flat_base), flat_count, true
+}
+
 @(private)
 lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	if l.failed || l.terminated {
@@ -1241,6 +1344,21 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			_ = lower_map_insert(l, stmt.lhs, stmt.expr)
 			return
 		}
+		if stmt.assign_op == .Set {
+			// A multi-lane swizzle target has no single address: address the
+			// storage once, then scatter the lanes of the value.
+			sw_lanes: [16]int
+			if sw_base, sw_count, sw_ok := lower_swizzle_target(l, stmt.lhs, &sw_lanes); sw_ok {
+				v := lower_expr(l, stmt.expr)
+				if l.failed {
+					return
+				}
+				lower_swizzle_store(l, sw_base, sw_lanes[:sw_count], v, stmt.lhs.type)
+				return
+			} else if l.failed {
+				return
+			}
+		}
 		addr := lower_addr(l, stmt.lhs)
 		if l.failed {
 			return
@@ -1399,9 +1517,20 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		// stored address is already typed as a pointer to it.
 		bf_storage := make([]types.ID, len(stmt.lhs_list))
 		defer delete(bf_storage)
+		// Multi-lane swizzle targets scatter after all values are evaluated
+		// (their lanes have no single address): the address kept in addrs is
+		// the storage base and these are the selected lanes.
+		sw_lanes := make([][16]int, len(stmt.lhs_list))
+		defer delete(sw_lanes)
+		sw_counts := make([]int, len(stmt.lhs_list))
+		defer delete(sw_counts)
 		for lhs, i in stmt.lhs_list {
 			if lhs.kind == .Field && lhs.bit_width > 0 {
 				addrs[i], bf_storage[i] = lower_bit_field_storage(l, lhs)
+			} else if base, count, ok := lower_swizzle_target(l, lhs, &sw_lanes[i]); ok {
+				addrs[i] = base
+				sw_counts[i] = count
+				bf_storage[i] = types.INVALID
 			} else {
 				addrs[i] = lower_addr(l, lhs)
 				bf_storage[i] = types.INVALID
@@ -1458,6 +1587,10 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					lower_bit_field_insert_at(l, stmt.lhs_list[i], addr, bf_storage[i], v)
 					continue
 				}
+				if sw_counts[i] > 0 {
+					lower_swizzle_store(l, addr, sw_lanes[i][:sw_counts[i]], src, ret_type)
+					continue
+				}
 				if value_class(l.tt, ret_type) == .Mem {
 					sz := types.size_of(l.tt, ret_type)
 					if sz > 0 {
@@ -1487,6 +1620,10 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					lower_fail(l, "allocation assignment to a bit field")
 					return
 				}
+				if sw_counts[i] > 0 {
+					lower_fail(l, "allocation assignment to a multi-lane swizzle")
+					return
+				}
 				dst_type := stmt.lhs_list[i].type
 				src := i == 0 ? pair.value : pair.err
 				src_type := i == 0 ? pair.value_type : pair.err_type
@@ -1512,6 +1649,10 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			for addr, i in addrs {
 				if bf_storage[i] != types.INVALID {
 					lower_fail(l, "atomic assignment to a bit field")
+					return
+				}
+				if sw_counts[i] > 0 {
+					lower_fail(l, "atomic assignment to a multi-lane swizzle")
 					return
 				}
 				src := i == 0 ? old : ok
@@ -1540,6 +1681,10 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					lower_fail(l, "overflow assignment to a bit field")
 					return
 				}
+				if sw_counts[i] > 0 {
+					lower_fail(l, "overflow assignment to a multi-lane swizzle")
+					return
+				}
 				dst_type := stmt.lhs_list[i].type
 				src := i == 0 ? pair.value : pair.flag
 				src_type := i == 0 ? stmt.exprs[0].type : types.BOOL
@@ -1557,6 +1702,10 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				v := lower_multi_result_slot(l, stmt.exprs[0], i, target_type)
 				if l.failed {
 					return
+				}
+				if sw_counts[i] > 0 {
+					lower_swizzle_store(l, addr, sw_lanes[i][:sw_counts[i]], v, target_type)
+					continue
 				}
 				if value_class(l.tt, target_type) == .Mem {
 					blit(&l.b, addr, v, i64(types.size_of(l.tt, target_type)))
@@ -1601,6 +1750,10 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		for addr, i in addrs {
 			if bf_storage[i] != types.INVALID {
 				lower_bit_field_insert_at(l, stmt.lhs_list[i], addr, bf_storage[i], vals[i])
+				continue
+			}
+			if sw_counts[i] > 0 {
+				lower_swizzle_store(l, addr, sw_lanes[i][:sw_counts[i]], vals[i], stmt.lhs_list[i].type)
 				continue
 			}
 			if value_class(l.tt, stmt.lhs_list[i].type) == .Mem {
