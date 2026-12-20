@@ -1216,21 +1216,6 @@ main :: proc() -> int {
 			"unsupported",
 		},
 		{
-			// UTF-8 string iteration lowers; the 16-bit encoding is the
-			// remaining unsupported form.
-			"for_string16",
-			`package main
-main :: proc() -> int {
-	s: string16 = "abc"
-	n := 0
-	for c in s {
-		n += 1
-	}
-	return n
-}`,
-			"utf-16",
-		},
-		{
 			// Half arithmetic widens to f32, but a bool conversion of a half
 			// (a nonzero test on the bit pattern) is still not lowered.
 			"f16_to_bool",
@@ -1887,6 +1872,33 @@ main :: proc() -> int {
 	p := &counter
 	p^ += 5
 	if counter != 7 { return 3 }
+	return 42
+}`,
+	},
+	{
+		// UTF-16 iteration: a surrogate pair combines into one code point
+		// (width 2), an unpaired surrogate becomes U+FFFD (width 1), and the
+		// key is the code-unit index.
+		"for_utf16_string",
+		`package main
+sum_units :: #force_no_inline proc(s: string16) -> int {
+	total := 0
+	for c in s {
+		total += int(c)
+	}
+	return total
+}
+
+main :: proc() -> int {
+	arr := [5]u16{0x68, 0xE9, 0xD83D, 0xDE00, 0x21}
+	if sum_units(string16(arr[:])) != 128882 { return 1 }
+	bad := [3]u16{0xD800, 0x41, 0xDC00}
+	if sum_units(string16(bad[:])) != 131131 { return 2 }
+	last := -1
+	for _, i in string16(arr[:]) {
+		last = i
+	}
+	if last != 4 { return 3 }
 	return 42
 }`,
 	},

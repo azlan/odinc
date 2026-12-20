@@ -2121,6 +2121,56 @@ lower_decode_utf8 :: proc(l: ^Lowerer, addr, rem, cp_temp, width_temp: Value_ID)
 	open_block(l, done)
 }
 
+// lower_decode_utf16 decodes one UTF-16 code unit at `addr` (`rem` units are
+// left): a surrogate pair combines into one code point with width 2, an
+// unpaired surrogate becomes U+FFFD with width 1 - the direct emitter's rules.
+@(private)
+lower_decode_utf16 :: proc(l: ^Lowerer, addr, rem, cp_temp, width_temp: Value_ID) {
+	u16p := types.add_pointer(l.tt, types.U16)
+	unit := load(&l.b, as_type(l, addr, u16p), types.U16)
+	store(&l.b, cp_temp, convert_value(l, unit, types.U16, types.U64))
+	store(&l.b, width_temp, const_int(&l.b, types.U64, 1))
+
+	high := create_block(&l.b)
+	low := create_block(&l.b)
+	enough := create_block(&l.b)
+	combine := create_block(&l.b)
+	fffd := create_block(&l.b)
+	done := create_block(&l.b)
+
+	// unit < 0xD800: an ordinary BMP unit (already stored).
+	cond_br(&l.b, icmp(&l.b, .Ult, types.BOOL, unit, const_int(&l.b, types.U16, 0xD800)), done, high)
+	open_block(l, high)
+	// unit < 0xDC00: a high surrogate; 0xDC00..0xDFFF is an unpaired low one.
+	cond_br(&l.b, icmp(&l.b, .Ult, types.BOOL, unit, const_int(&l.b, types.U16, 0xDC00)), enough, low)
+	open_block(l, low)
+	cond_br(&l.b, icmp(&l.b, .Ult, types.BOOL, unit, const_int(&l.b, types.U16, 0xE000)), fffd, done)
+	open_block(l, enough)
+	has_next := icmp(&l.b, .Ugt, types.BOOL, rem, const_int(&l.b, types.U64, 1))
+	cond_br(&l.b, has_next, combine, fffd)
+	open_block(l, combine)
+	next := load(&l.b, as_type(l, binary(&l.b, .Add, types.U64, addr, const_int(&l.b, types.U64, 2)), u16p), types.U16)
+	in_low := binary(&l.b, .And, types.BOOL,
+		icmp(&l.b, .Uge, types.BOOL, next, const_int(&l.b, types.U16, 0xDC00)),
+		icmp(&l.b, .Ult, types.BOOL, next, const_int(&l.b, types.U16, 0xE000)))
+	pair_bb := create_block(&l.b)
+	cond_br(&l.b, in_low, pair_bb, fffd)
+	open_block(l, pair_bb)
+	hi_bits := binary(&l.b, .Shl, types.U16, binary(&l.b, .Sub, types.U16, unit, const_int(&l.b, types.U16, 0xD800)), const_int(&l.b, types.U16, 10))
+	lo_bits := binary(&l.b, .Sub, types.U16, next, const_int(&l.b, types.U16, 0xDC00))
+	cp := binary(&l.b, .Add, types.U64,
+		const_int(&l.b, types.U64, 0x10000),
+		convert_value(l, binary(&l.b, .Or, types.U16, hi_bits, lo_bits), types.U16, types.U64))
+	store(&l.b, cp_temp, cp)
+	store(&l.b, width_temp, const_int(&l.b, types.U64, 2))
+	br(&l.b, done)
+	open_block(l, fffd)
+	store(&l.b, cp_temp, const_int(&l.b, types.U64, 0xFFFD))
+	store(&l.b, width_temp, const_int(&l.b, types.U64, 1))
+	br(&l.b, done)
+	open_block(l, done)
+}
+
 // lower_cstring_len counts the units of a NUL-terminated string (bytes for
 // cstring, 16-bit units for cstring16) with the direct emitter's strlen walk.
 @(private)
@@ -2166,10 +2216,10 @@ lower_for_string :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			is_cstr = true
 		}
 	}
-	if is_u16 {
-		lower_fail(l, "for over a utf-16 string")
-		return
-	}
+	// UTF-16 strings count 16-bit code units; the index and the decoder work
+	// in units too (the direct emitter's loop).
+	elem_type: types.ID = is_u16 ? types.U16 : types.U8
+	elem_size: u64 = is_u16 ? 2 : 1
 
 	ptr_temp := alloca(&l.b, types.U64)
 	len_temp := alloca(&l.b, types.U64)
@@ -2191,23 +2241,10 @@ lower_for_string :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		if ptr_elem_kind == .CString {
 			v = load(&l.b, as_type(l, v, types.add_pointer(tt, types.RAWPTR)), types.RAWPTR)
 		}
-		store(&l.b, ptr_temp, as_type(l, v, types.U64))
-		store(&l.b, len_temp, const_int(&l.b, types.U64, 0))
-		// strlen: walk to the first zero byte (u8 encoding only).
-		str_loop := create_block(&l.b)
-		str_done := create_block(&l.b)
-		str_more := create_block(&l.b)
-		ptr0 := load(&l.b, ptr_temp, types.U64)
-		cond_br(&l.b, icmp(&l.b, .Ne, types.BOOL, ptr0, const_int(&l.b, types.U64, 0)), str_loop, str_done)
-		open_block(l, str_loop)
-		base := load(&l.b, ptr_temp, types.U64)
-		n := load(&l.b, len_temp, types.U64)
-		c := load_scalar_at(l, base, n, types.U8)
-		cond_br(&l.b, icmp(&l.b, .Ne, types.BOOL, convert_value(l, c, types.U8, types.U64), const_int(&l.b, types.U64, 0)), str_more, str_done)
-		open_block(l, str_more)
-		store(&l.b, len_temp, binary(&l.b, .Add, types.U64, n, const_int(&l.b, types.U64, 1)))
-		br(&l.b, str_loop)
-		open_block(l, str_done)
+		pv := as_type(l, v, types.U64)
+		store(&l.b, ptr_temp, pv)
+		// strlen: walk to the first zero unit.
+		store(&l.b, len_temp, lower_cstring_len(l, pv, elem_type, types.U64))
 	} else {
 		if value_class(tt, str_type) != .Pair_Int {
 			lower_fail(l, "for over a non-string value")
@@ -2231,9 +2268,14 @@ lower_for_string :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 
 	open_block(l, decode_bb)
 	ptr := load(&l.b, ptr_temp, types.U64)
-	addr := binary(&l.b, .Add, types.U64, ptr, idx)
+	byte_off := binary(&l.b, .Mul, types.U64, idx, const_int(&l.b, types.U64, elem_size))
+	addr := binary(&l.b, .Add, types.U64, ptr, byte_off)
 	rem := binary(&l.b, .Sub, types.U64, ln, idx)
-	lower_decode_utf8(l, addr, rem, cp_temp, width_temp)
+	if is_u16 {
+		lower_decode_utf16(l, addr, rem, cp_temp, width_temp)
+	} else {
+		lower_decode_utf8(l, addr, rem, cp_temp, width_temp)
+	}
 	if l.failed {
 		return
 	}

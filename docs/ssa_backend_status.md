@@ -184,8 +184,9 @@ Covered operations (one-word `Int` and `Float` value classes):
 - `for c, i in s` over UTF-8 strings, cstrings and pointers to them: the
   direct emitter's rune decoder (lead/continuation validation, overlong and
   surrogate rejection, malformed bytes as U+FFFD with width one), `c` the
-  rune and `i` the byte index; 16-bit (string16/cstring16) iteration still
-  falls back;
+  rune and `i` the byte index; and over UTF-16 strings (string16/cstring16):
+  surrogate pairs combine into one code point (width two), unpaired
+  surrogates become U+FFFD (width one), `i` the code-unit index;
 - 128-bit integer pairs in arithmetic beyond the selector's word ops, word
   by word like the direct emitter: shifts by a constant or a dynamic count
   (saturating at 128, signed right shifts fill the sign), multiplication
@@ -618,6 +619,26 @@ Validation: `src/backend/x64` 81/81 and `src/ir` 36/36 with
 self-host chain gen1 -> gen2 -> gen3 with `gen2 == gen3` byte-identical, and
 gen2 checks a one-procedure program and builds/runs bst under SSA; full suite
 all unit packages green, e2e 954 passed (the bst timing gate is load-flaky).
+
+### M8.79 evidence
+
+**`for` over UTF-16 strings.**
+
+- `lower_for_string` no longer rejects string16/cstring16: the loop index and
+  the remaining count are code units, the byte address is `ptr + idx*2`, and
+  a new `lower_decode_utf16` mirrors the direct emitter's rules - a high
+  surrogate followed by a low one combines into `0x10000 + ((hi-0xD800)<<10)
+  + (lo-0xDC00)` with width two, an unpaired surrogate becomes U+FFFD with
+  width one, and ordinary BMP units pass through.
+- The cstring16 strlen reuses the shared NUL walk with 16-bit units.
+
+New corpus case: `for_utf16_string` (PAIR_CASES) - a valid string with a
+surrogate pair, a string with unpaired surrogates, and the code-unit key.
+The old negative lowering case is removed.
+
+Validation: `src/ir` 37/37; a probe of sum/last-index/pair-count over
+string16 prints identical results under both backends with every procedure
+SSA-emitted.
 
 ### M8.77 evidence
 
