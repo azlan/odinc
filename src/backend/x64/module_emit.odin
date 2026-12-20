@@ -3527,8 +3527,9 @@ type_raw_key_safe :: proc(tt: ^types.Table, tid: types.ID, depth: int = 0) -> bo
 	case .Array:
 		return type_raw_key_safe(tt, types.elem_of(tt, tid), depth + 1)
 	case .Struct:
-		// Structs can contain padding; compare/hash field by field instead.
-		return false
+		// Structs can contain padding; compare/hash field by field instead,
+		// unless `#simple` promises the raw bytes are the value's identity.
+		return types.struct_data(tt, tid).is_simple
 	}
 	return false
 }
@@ -3552,9 +3553,9 @@ type_core :: proc(tt: ^types.Table, tid: types.ID) -> types.ID {
 }
 
 // is_type_simple_compare: the type's bytes (padding included) can be hashed
-// as-is. Mirrors the reference compiler's types.cpp rule. The `#simple`
-// struct attribute is not modelled in the type table, so a struct is simple
-// exactly when all its fields are.
+// as-is. Mirrors the reference compiler's types.cpp rule. A `#simple` struct
+// promises its fields are (nearly) simple-comparable, so it is raw-compared
+// even when a field (a float) is not simple on its own.
 @(private)
 type_simple_compare :: proc(tt: ^types.Table, tid: types.ID, depth: int = 0) -> bool {
 	if depth > 1024 {
@@ -3572,6 +3573,9 @@ type_simple_compare :: proc(tt: ^types.Table, tid: types.ID, depth: int = 0) -> 
 	case .Struct:
 		if info.soa_kind != 0 {
 			return false
+		}
+		if types.struct_data(tt, id).is_simple {
+			return true
 		}
 		for f in types.struct_data(tt, id).fields {
 			if !type_simple_compare(tt, f.type, depth + 1) {
@@ -3894,11 +3898,16 @@ ensure_type_equal :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 		}
 	} else if k == .Struct {
 		data := types.struct_data(tt, tid)
-		for f in data.fields {
-			if types.size_of(tt, f.type) > 0 {
-				append(&field_equals, ensure_type_equal(m, f.type))
-			} else {
-				append(&field_equals, -1)
+		if data.is_simple {
+			// `#simple`: raw bytes are the value's identity (padding included).
+			eqb_off = ensure_eq_bytes_helper(m)
+		} else {
+			for f in data.fields {
+				if types.size_of(tt, f.type) > 0 {
+					append(&field_equals, ensure_type_equal(m, f.type))
+				} else {
+					append(&field_equals, -1)
+				}
 			}
 		}
 	} else if k == .String {
@@ -19164,6 +19173,33 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 	}
 	#partial switch kind {
 	case .Struct:
+		if type_simple_compare(tt, base_tid) {
+			// The reference compares a simple record with memcmp: all bytes,
+			// padding included (a `#simple` struct relies on that promise).
+			// Emitted inline: helper procs are materialized after the
+			// procedure bodies, never in the middle of one.
+			size := types.size_of(tt, base_tid)
+			if size > 0 {
+				mov_r64_m64(e, .R8, .RBP, -i32(ltemp))
+				mov_r64_m64(e, .R9, .RBP, -i32(rtemp))
+				mov_r64_imm64(e, .RCX, u64(size))
+				loop_l := new_label(p)
+				done_l := new_label(p)
+				bind_label(p, loop_l)
+				test_r64_r64(e, .RCX, .RCX)
+				emit_jcc(p, .E, done_l)
+				movzx_r32_m8(e, .RAX, .R8, 0)
+				movzx_r32_m8(e, .RDX, .R9, 0)
+				cmp_r64_r64(e, .RAX, .RDX)
+				emit_jcc(p, .NE, ne_label)
+				add_r64_imm32(e, .R8, 1)
+				add_r64_imm32(e, .R9, 1)
+				sub_r64_imm32(e, .RCX, 1)
+				emit_jmp(p, loop_l)
+				bind_label(p, done_l)
+			}
+			return
+		}
 		data := types.struct_data(tt, base_tid)
 		for fld in data.fields {
 			lt2 := alloc_temp(p, 8)
@@ -21925,14 +21961,19 @@ ti_simple_compare :: proc(tt: ^types.Table, tid: types.ID, depth: int) -> bool {
 		return ti_simple_compare(tt, types.elem_of(tt, tid), depth + 1)
 	}
 	#partial switch types.kind_of(tt, tid) {
-	case .Bool, .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F16, .F32, .F64, .Pointer, .Multi_Pointer, .Rawptr, .Typeid, .CString:
+	case .Bool, .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .I128, .U128, .Rawptr, .Typeid:
 		return true
-	case .Array, .Matrix:
+	case .Pointer, .Multi_Pointer, .Soa_Pointer, .Procedure, .Bit_Set:
+		return true
+	case .Array, .Simd, .Matrix:
 		return ti_simple_compare(tt, types.elem_of(tt, tid), depth + 1)
 	case .Struct:
 		data := types.struct_data(tt, tid)
 		if !data.complete {
 			return false
+		}
+		if data.is_simple {
+			return true
 		}
 		for f in data.fields {
 			if !ti_simple_compare(tt, f.type, depth + 1) {
@@ -21940,6 +21981,14 @@ ti_simple_compare :: proc(tt: ^types.Table, tid: types.ID, depth: int) -> bool {
 			}
 		}
 		return true
+	case .Union:
+		ud := types.union_data(tt, tid)
+		for v in ud.variants {
+			if !ti_simple_compare(tt, v, depth + 1) {
+				return false
+			}
+		}
+		return len(ud.variants) == 1
 	}
 	return false
 }

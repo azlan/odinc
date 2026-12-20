@@ -10055,6 +10055,16 @@ lower_eq_mem_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Value
 	#partial switch kind {
 	case .Struct:
 		data := types.struct_data(tt, base_ty)
+		if data.is_simple {
+			// `#simple`: the raw bytes are the value's identity, padding
+			// included - compare them byte by byte like the direct emitter.
+			size := types.size_of(tt, base_ty)
+			if size > 0 {
+				count_v := const_int(&l.b, types.INT, u64(size))
+				lower_eq_loop_check(l, types.U8, 1, x_addr, y_addr, count_v, fail_bb)
+			}
+			return
+		}
 		for f in data.fields {
 			if types.size_of(tt, f.type) == 0 {
 				continue
