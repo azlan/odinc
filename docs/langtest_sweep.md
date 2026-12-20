@@ -17,7 +17,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | `tests/internal` | **PASS** (partial) | 382 tests in 111 platform-relevant files. The merged harness source checks clean and builds end to end (round 51) and now runs to completion without crashing (round 52). The reference itself fails 1 test (`test_type_info_subtype_records`); odinc fails 23 test groups, none of them in the `#soa`/swizzle representation cluster after round 52 (the remaining list is under "Remaining under odinc"). Earlier rounds: `#branch_location` (45), the `#unroll` tail errors (45), asm-template XMM/AVX operands (38), asm call targets and negated memory indexes (39), down from 456 check errors before round 35. |
 | `tests/issues` | **mixed** | 284 directories (round 49 re-run): 159 PASS, 96 PASS (both reject), 17 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 OUR_BUILD_FAIL, 8 SKIP, 2 DIFF (one non-defect, one real). The full table at the end is the round-49 snapshot. |
 | `tests/issues` | **mixed** | 284 directories (round 52 re-run, `docs/sweep_round52.tsv`): 162 PASS, 103 PASS (both reject), 10 ORACLE_FAIL, 8 SKIP, 1 DIFF (round 49 was 159/96/17/8/2 plus 2 OUR_BUILD_FAIL). The round-49 table further down is the previous snapshot; the Round 52 section at the end classifies every remaining non-PASS entry. |
-| `tests/issues` | **mixed** | Round 55 re-ran all 284 directories (`docs/sweep_round55.tsv`): **165 PASS, 104 PASS (both reject), 9 ORACLE_FAIL, 4 SKIP, 2 BLOCKED, 0 DIFF**. The ordinary directories are unchanged from round 54; the difference is the 4 multi-package recipe directories: `test_paths_identity` and `test_paths_sandbox` now **PASS** their official run.sh recipes, while `test_paths_needed` and `test_issue_4273` are **BLOCKED** on shared-library output (`-build-mode:dll`, documented in the Round 55 section). The 4 remaining SKIPs are Windows-only directories. |
+| `tests/issues` | **mixed** | Round 55 re-ran all 284 directories (`docs/sweep_round55.tsv`): **167 PASS, 104 PASS (both reject), 9 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF**. The ordinary directories are unchanged from round 54; the difference is the 4 multi-package recipe directories: `test_paths_identity` and `test_paths_sandbox` now **PASS** their official run.sh recipes, while `test_paths_needed` and `test_issue_4273` are **BLOCKED** on shared-library output (`-build-mode:dll`, documented in the Round 55 section). The 4 remaining SKIPs are Windows-only directories. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
 | `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
@@ -1640,11 +1640,13 @@ recipe for the multi-package ones, so they get a real classification:
 | --- | --- | --- |
 | `test_paths_identity` | SKIP | **PASS** |
 | `test_paths_sandbox` | SKIP | **PASS** |
-| `test_paths_needed` | SKIP | **BLOCKED**: odinc cannot build a shared library |
-| `test_issue_4273` | SKIP | **BLOCKED**: odinc cannot build a shared library with separate modules |
+| `test_paths_needed` | SKIP | **PASS** (after shared-library output landed) |
+| `test_issue_4273` | SKIP | **PASS** (after shared-library output landed) |
 
-The full sweep is `docs/sweep_round55.tsv`: **165 PASS, 104 PASS (both
-reject), 9 ORACLE_FAIL, 4 SKIP, 2 BLOCKED, 0 DIFF** (round 54: 162/104/9/8/1).
+The full sweep is `docs/sweep_round55.tsv`: **167 PASS, 104 PASS (both
+reject), 9 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF** (round 54: 162/104/9/8/1).
+The two recipe BLOCKEDs were later closed by shared-library output
+(`-build-mode:dll`, `docs/shared_library_output.md`): both recipes PASS now.
 The final table was re-run on the merged tree: the round-54 DIFF
 (`test_issue_udivmod128_zero_divisor`) is a PASS now that integer division by
 zero traps with `ud2` like the oracle.

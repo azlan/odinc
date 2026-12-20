@@ -39,7 +39,7 @@ test_issue_3973	prog	PASS(both reject)	-
 test_issue_3973_valid	test	PASS	exit 0
 test_issue_4137	test	PASS	exit 0
 test_issue_4210	test	PASS	exit 0
-test_issue_4273	recipe:odinc	BLOCKED	build issue_4273/lib (dll, separate modules): odinc cannot build a shared library with separate modules: odinc: unknown option "-use-separate-modules"
+test_issue_4273	recipe:odinc	PASS	no Odin :: symbols in the shared library or the executable
 test_issue_4364	test	PASS	exit 0
 test_issue_4578	test	PASS	exit 0
 test_issue_4584	test	PASS	exit 0
@@ -264,7 +264,7 @@ test_paths_deps	prog	PASS	exit 0
 test_paths_directives	check	PASS(both reject)	-
 test_paths_identity	recipe:odinc	PASS	identity, loaddir and reached-path builds
 test_paths_load_directory_subdirs	check	PASS	both accept
-test_paths_needed	recipe:odinc	BLOCKED	build needed/lib (dll): odinc cannot build a shared library (no -build-mode:dll): odinc: unknown option "-build-mode:dll"
+test_paths_needed	recipe:odinc	PASS	DT_NEEDED names libtpneeded.so once
 test_paths_prefix_map	prog	PASS	exit -4
 test_paths_quoting	prog	PASS(both reject)	-
 test_paths_resource	prog	PASS(both reject)	-
