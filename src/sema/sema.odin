@@ -13880,6 +13880,21 @@ pkg_visible :: proc(decl_pkg: int, name_pkg: int) -> bool {
 	return decl_pkg < 0 || name_pkg < 0 || name_pkg == decl_pkg
 }
 
+@(private)
+// nested_name_matches reports whether the mangled nested procedure name `tdn`
+// declares the procedure the call refers to as `call_name` (a source name or
+// an already rewritten registered name).
+nested_name_matches :: proc(tdn, call_name: string) -> bool #no_bounds_check {
+	if len(tdn) > len(call_name) && tdn[len(tdn) - len(call_name):] == call_name {
+		return true
+	}
+	base := declared_base_name(call_name)
+	if len(tdn) > len(base) + 1 && tdn[len(tdn) - len(base):] == base && tdn[len(tdn) - len(base) - 1] == '_' {
+		return true
+	}
+	return false
+}
+
 is_nested_decl_name :: proc(name: string) -> bool #no_bounds_check {
 	if strings_contains(name, "__odinc_nested_") {
 		return true
@@ -25811,6 +25826,44 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					}
 				}
 			}
+			// A nested template declared earlier in the enclosing procedure
+			// shadows same-named templates, but its registered name is
+			// mangled (`__odinc_nested_N_name`) and the call name may already
+			// have been rewritten to another template's name: add the nearest
+			// preceding nested declaration first.
+			if c.procedure != nil {
+				best_nt := -1
+				best_nt_pos := -1
+				for &t_nt, ti_nt in c.templates^ {
+					tdn_nt := t_nt.decl.name
+					if !is_nested_decl_name(tdn_nt) || t_nt.decl.parent_proc_name == "" {
+						continue
+					}
+					if !nested_name_matches(tdn_nt, e.name) {
+						continue
+					}
+					par_nt := t_nt.decl.parent_proc_name
+					proc_nm := c.procedure.name
+					parent_is_proc := par_nt == proc_nm || same_base_name(par_nt, proc_nm) || par_nt == declared_base_name(proc_nm)
+					if !parent_is_proc && len(proc_nm) > len(par_nt) + 1 && proc_nm[len(proc_nm) - len(par_nt):] == par_nt && proc_nm[len(proc_nm) - len(par_nt) - 1] == '_' {
+						parent_is_proc = true
+					}
+					if !parent_is_proc {
+						continue
+					}
+					if t_nt.decl.pos <= e.pos && t_nt.decl.pos > best_nt_pos {
+						best_nt_pos = t_nt.decl.pos
+						best_nt = ti_nt
+					}
+				}
+				if best_nt >= 0 {
+					dup_nt := false
+					for cx in cand_tidxs { if cx == best_nt { dup_nt = true; break } }
+					if !dup_nt {
+						inject_at(&cand_tidxs, 0, best_nt)
+					}
+				}
+			}
 			// Proc-group calls: if a plain (non-template) member matches every
 			// argument exactly, prefer it over generic template members
 			// (whose where-clauses we do not evaluate). Skip the generic
@@ -26768,7 +26821,13 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						infer_ok = false
 						break
 					}
-					if !skip_infer_lit && !infer_poly_from_type(c, tmpl, param.type_expr, infer_arg_type, bounds, &int_bounds, &string_bounds) {
+					// A scope-dependent parameter type with no poly name cannot be
+					// resolved here: the live scope of the nested procedure's body is not
+					// pushed during inference (e.g. type_of of an enclosing local), so
+					// resolving it only emits misleading errors. It is resolved once the
+					// template is instantiated.
+					skip_infer_concrete := param.type_expr != nil && !type_expr_uses_poly(param.type_expr, tmpl.poly_names[:]) && type_expr_scope_dependent(param.type_expr)
+					if !skip_infer_concrete && !skip_infer_lit && !infer_poly_from_type(c, tmpl, param.type_expr, infer_arg_type, bounds, &int_bounds, &string_bounds) {
 						// Literal args that conflict with an already-bound
 						// poly type can still be valid via coercion (e.g. a
 						// string literal boxed into a union $T, or a string

@@ -15072,6 +15072,44 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A polymorphic nested procedure's signature may name enclosing locals:
+# type_of(n) and [size_of(n)]T resolve when the enclosing body reaches the
+# declaration instead of at the flat signature pass.
+build_and_run signature_scope_polymorphic 0 'package main
+main :: proc() -> int {
+	n: i32
+	{
+		make_array :: proc(x: $T, y: type_of(n)) -> (res: [size_of(n)]T) {
+			for &r in res {
+				r = x
+			}
+			_ = y
+			return
+		}
+		a := make_array(f64(1.5), 2)
+		b := make_array(u8(7), 2)
+		if size_of(a) != 32 { return 1 }
+		if size_of(b) != 4 { return 2 }
+		if a[3] != 1.5 { return 3 }
+		if b[3] != 7 { return 4 }
+	}
+	return 0
+}'
+
+# A nested template shadows a same-named file-level template even when the
+# call name resolves to the outer one first.
+build_and_run nested_template_shadowing 0 'package main
+make_array :: proc($N: int, v: int) -> (r: [N]int) { return }
+main :: proc() -> int {
+	n: i32
+	{
+		make_array :: proc(x: $T, y: type_of(n)) -> (res: [size_of(n)]T) { return }
+		a := make_array(f64(1.5), 2)
+		if size_of(a) != 32 { return 1 }
+	}
+	return 0
+}'
+
 # Accessing a #soa_split field of an #soa value gives the #soa[] view of its
 # columns.
 build_and_run soa_split_field_view 0 'package main

@@ -14,7 +14,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 
 | suite | classification | detail |
 | --- | --- | --- |
-| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 32 the merged harness source has 132 check errors left (456 before round 31; see rounds 31 and 32 for the remaining clusters). The subset does not yet build end to end, so no pass count is quoted. |
+| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 33 the merged harness source has 84 check errors left (456 before round 31; see rounds 31-33 for the remaining clusters). The subset does not yet build end to end, so no pass count is quoted. |
 | `tests/issues` | **mixed** | 284 directories processed (round 16 re-run): 108 PASS, 78 PASS (both reject), 53 OUR_BUILD_FAIL, 35 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
@@ -426,6 +426,22 @@ literals, `#simd[?]T` inferred lengths, some proc-group inference cases,
 `make_array` in signature scope, unroll tail argument types, and a handful of
 single-file cases (`#branch_location`, `intrinsics.stack_pointer`,
 `type_of` on a non-type, `#soa` transmute, asm target features).
+
+### Round 33 (merged internal suite, poly inference and nested signatures)
+
+The merged `tests/internal` program was at 132 check errors at the start of
+this round and is at 84 after it (106 after the selector work, 90 after the
+`#soa`/unzip work, 84 after the nested-signature fixes).
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 99 | `a: [3]E = .B`, `b: [2][2]E = .C` | an implicit selector expected in an aggregate type was only resolved against the aggregate itself, never its element enum | broadcast recursively into array/simd/matrix elements |
+| 100 | `second :: proc(a: $T, b: T) -> T`; `second(.A, e)`, `second(1, x)` with `x: f32` | an untyped selector/literal argument decided a poly parameter before a later argument with a concrete type, and a selector with no expected type had no hint at all | a later concrete argument wins over an earlier untyped literal or brace literal, and a selector takes the enum type of a sibling argument that has the member |
+| 101 | nested `make_array :: proc(x: $T, y: type_of(n)) -> (res: [size_of(n)]T)` with `n: i32` in an enclosing block | inference resolved every parameter type, including scope-dependent concrete ones, against a checker whose live scope is not pushed during the trial; the leaked `type_of` error rejected the call | skip speculative resolution of scope-dependent parameter types that use no poly name; they are resolved when the template is instantiated |
+| 102 | file-level `make_array($N, v)` plus a nested `make_array(x: $T, ...)` declared earlier in the caller | nested template names are mangled (`__odinc_nested_N_name`) and the call name had already been rewritten to the file-level template, so the lexically shadowing declaration was never a candidate | prepend the nearest preceding nested template of the current procedure whose declared name matches the call |
+
+e2e regressions: `implicit_selector_inference`,
+`signature_scope_polymorphic`, `nested_template_shadowing`.
 
 ### tests/issues
 
