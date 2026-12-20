@@ -1509,10 +1509,11 @@ e2e regressions: `big_integer_literal_to_f64`,
 ### Round 53 (merged internal suite: @(align=N) storage, union constants)
 
 `@(align=N)` now places globals, static/thread-local locals and SSA allocas at
-their declared alignment, and the union constant cluster is fixed: the merged
-`tests/internal` program's failing groups dropped from 10 to 5 (the five
-`union_*` groups and `test_variable_align` closed; the reference fails only
-`test_type_info_subtype_records`).
+their declared alignment, the union constant cluster is fixed, NaN ordered
+comparisons are false, a load intrinsic's result is a value (not a place), and
+`type_table[0]` is the invalid `Type_Info`: the merged `tests/internal`
+program's failing groups dropped from 10 to **1 - `test_type_info_subtype_records`,
+the same group the reference fails**. Full internal-suite parity.
 
 | # | repro | root cause | fix |
 | --- | --- | --- | --- |
@@ -1529,10 +1530,15 @@ e2e regressions: `global_align_attribute`, `local_align_attribute_ssa`,
 | 162 | `Y : [E]A : {.y = true}`, `Z : [E]A : {.y = B(C{})}`, `[dynamic; 1]Outer{0 = Inner(.a)}` (`union_const_access`, `union_named_constants`) | constant array/SIMD/struct-literal elements were written with `write_const_value_bytes`, which stores the scalar payload without building the target aggregate, so a union element never got its variant tag | `const_eval_slot_into` evaluates each element and, when it implicitly converts to an aggregate target, builds the target image with `const_eval_aggregate_into`; descriptor-bearing results are rejected so materialization re-checks the declaration |
 | 163 | `GS := U_G("hello")`, `GS2 := GS_CONST` with `GS_CONST :: U_G("hello")` (`union_constant_as_a_global_initializer`) | the byte-image shortcut in `const_eval_aggregate_into` copied a union constant's image without its runtime init descriptors (only `Ident` sources carried them); a string payload was left as a stale integer | for union targets containing pointers the aggregate path is retried first (rolled back to the byte image on failure) and the shortcut is never taken inside that retry; the Ident re-check also accepts `Call` initializers |
 | 164 | `@(static) s_str: VSS = "xy"` vs `s: VSS = "xy"` (`union_static_and_rodata`) | identical string literals were emitted as separate rodata blobs, so the static's string payload and the runtime literal had different data pointers | `rodata_string` interns NUL-terminated string blobs in rodata (two NULs emitted so UTF-16 data shares the same blob); every string emission site (literals, caller locations, global init descriptors) uses it |
+| 167 | `NaN <= NaN`, `NaN >= NaN` (`compare_constant_nans_f64`) | the exact float comparison has no rational for a NaN, so the f64 fallback decided the order and answered `cmp == 0` - the same value as "equal" | NaN is unordered: every ordered comparison (`<`, `<=`, `>`, `>=`) is false for a NaN operand |
+| 168 | `intrinsics.volatile_load(p)` boxed into `any` (`test_volatile_load_in_any`) | the load's `Deref` result was treated as a place, so boxing the aggregate into `any` aliased the memory the load read from instead of copying | `checked.Expr.is_load_result` marks a load intrinsic's deref result: it is not an lvalue (no assign/address), and boxing copies it (direct: temp store; SSA: blit into a fresh alloca) |
+| 169 | `type_table[0]` (`test_type_info_subtype_base_chains`) | type id 0 was described with a `Type_Info_Integer` variant (printed `u0`) instead of the invalid type's zeroed entry | `ti_variant_struct` returns `INVALID` for the invalid type, so entry 0 is the zeroed `Type_Info` with a nil variant, like the reference |
 
 e2e regressions: `union_constant_declared_type`,
 `union_aggregate_constants`, `union_string_global_initializer`,
-`static_union_string_pointer`.
+`static_union_string_pointer`, `constant_nan_ordered_comparison`,
+`any_load_intrinsic_copies`, `any_load_intrinsic_copies_ssa`,
+`type_table_zero_variant_nil`.
 ### Round 53 (tests/issues residuals: poly procedure literals, failing global const instantiations, the 7502 cycle)
 
 Re-triaged with the oracle on main `6a4fb02` and re-run through the merge
