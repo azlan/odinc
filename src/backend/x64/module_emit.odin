@@ -3301,36 +3301,29 @@ ensure_hash_cstr_helper :: proc(m: ^Module_Builder) -> int {
 	if m.hash_cstr_off >= 0 {
 		return m.hash_cstr_off
 	}
+	hb := ensure_hash_bytes_helper(m)
 	off_start := len(m.e.code)
 	m.hash_cstr_off = off_start
 	e := &m.e
 	pb := Proc_Builder{m = m}
 	loop := new_label(&pb)
 	done := new_label(&pb)
-	nonzero := new_label(&pb)
-	// RDI=ptr, RSI=seed
-	mov_r64_r64(e, .RAX, .RSI)
-	mov_r64_imm64(e, .R8, 0xcbf29ce484222325)
-	xor_r64_r64(e, .RAX, .R8)
-	// A nil cstring hashes as zero bytes (cstring_len(nil) == 0).
+	// RDI=ptr, RSI=seed: hash the bytes before the terminating NUL exactly
+	// like the reference's default_hasher_cstring (cstring_len, then
+	// default_hasher_fixed). A nil cstring has length 0.
+	mov_r64_r64(e, .RAX, .RDI)
 	test_r64_r64(e, .RDI, .RDI)
 	emit_jcc(&pb, .E, done)
 	bind_label(&pb, loop)
-	movzx_r32_m8(e, .R9, .RDI, 0)
-	test_r64_r64(e, .R9, .R9)
+	movzx_r32_m8(e, .RCX, .RAX, 0)
+	test_r64_r64(e, .RCX, .RCX)
 	emit_jcc(&pb, .E, done)
-	xor_r64_r64(e, .RAX, .R9)
-	mov_r64_imm64(e, .R8, 0x100000001b3)
-	imul_r64_r64(e, .RAX, .R8)
-	add_r64_imm32(e, .RDI, 1)
+	add_r64_imm32(e, .RAX, 1)
 	emit_jmp(&pb, loop)
 	bind_label(&pb, done)
-	mov_r64_imm64(e, .R8, 0x7fffffffffffffff)
-	and_r64_r64(e, .RAX, .R8)
-	test_r64_r64(e, .RAX, .RAX)
-	emit_jcc(&pb, .NE, nonzero)
-	mov_r32_imm32(e, .RAX, 1)
-	bind_label(&pb, nonzero)
+	sub_r64_r64(e, .RAX, .RDI)
+	mov_r64_r64(e, .RDX, .RAX)
+	helper_call(m, hb)
 	ret(e)
 	helper_patch_labels(m, &pb)
 	delete(pb.labels)
@@ -3483,54 +3476,159 @@ type_raw_key_safe :: proc(tt: ^types.Table, tid: types.ID, depth: int = 0) -> bo
 	return false
 }
 
+// type_core strips distinct layers, like the reference's core_type (bounded
+// against a malformed distinct cycle).
+@(private)
+type_core :: proc(tt: ^types.Table, tid: types.ID) -> types.ID {
+	cur := tid
+	for _ in 0 ..< 1024 {
+		if !types.is_distinct(tt, cur) {
+			break
+		}
+		next := types.elem_of(tt, cur)
+		if next == cur || next <= 0 {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
+// is_type_simple_compare: the type's bytes (padding included) can be hashed
+// as-is. Mirrors the reference compiler's types.cpp rule. The `#simple`
+// struct attribute is not modelled in the type table, so a struct is simple
+// exactly when all its fields are.
+@(private)
+type_simple_compare :: proc(tt: ^types.Table, tid: types.ID, depth: int = 0) -> bool {
+	if depth > 1024 {
+		return false
+	}
+	id := type_core(tt, tid)
+	info := types.info_of(tt, id)
+	#partial switch info.kind {
+	case .Bool, .U8, .I8, .U16, .I16, .U32, .I32, .U64, .I64, .Int, .I128, .U128, .Rawptr, .Typeid:
+		return true
+	case .Pointer, .Multi_Pointer, .Soa_Pointer, .Procedure, .Bit_Set:
+		return true
+	case .Array, .Simd, .Matrix:
+		return type_simple_compare(tt, info.elem, depth + 1)
+	case .Struct:
+		if info.soa_kind != 0 {
+			return false
+		}
+		for f in types.struct_data(tt, id).fields {
+			if !type_simple_compare(tt, f.type, depth + 1) {
+				return false
+			}
+		}
+		return true
+	case .Union:
+		ud := types.union_data(tt, id)
+		for v in ud.variants {
+			if !type_simple_compare(tt, v, depth + 1) {
+				return false
+			}
+		}
+		return len(ud.variants) == 1
+	}
+	return false
+}
+
+// is_type_internally_pointer_like: the reference stores no union tag for a
+// single-variant union of one of these.
+@(private)
+type_internally_pointer_like :: proc(tt: ^types.Table, tid: types.ID) -> bool {
+	#partial switch types.kind_of(tt, type_core(tt, tid)) {
+	case .Pointer, .Multi_Pointer, .CString, .Procedure:
+		return true
+	}
+	return false
+}
+
+// call hasher(data + field_off, seed), keeping the returned seed.
+@(private)
+emit_hasher_call :: proc(m: ^Module_Builder, target: int, data_slot, seed_slot, field_off: int) {
+	if target < 0 {
+		return
+	}
+	e := &m.e
+	mov_r64_m64(e, .RDI, .RBP, -i32(data_slot))
+	if field_off != 0 {
+		add_r64_imm32(e, .RDI, u32(field_off))
+	}
+	mov_r64_m64(e, .RSI, .RBP, -i32(seed_slot))
+	helper_call(m, target)
+	mov_m64_r64(e, .RBP, -i32(seed_slot), .RAX)
+}
+
+// Per-type hasher helper (RDI=data, RSI=seed -> RAX), mirroring the official
+// compiler's lb_hasher_proc_for_type: simple-compare types hash their raw
+// bytes (padding included), structs hash each field in order (padding
+// skipped), unions hash the active variant (nil leaves the seed untouched),
+// arrays/matrices/SIMD vectors hash each element, strings hash their bytes,
+// cstrings hash up to the NUL and floats widen to f64 through
+// default_hasher_f64 (signed zeros hash as +0, NaN by bit pattern).
 @(private)
 ensure_type_hasher :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 	if off, ok := m.hasher_offsets[tid]; ok {
 		return off
 	}
 	tt := &m.program.types
-	base_tid_h := tid
-	for types.is_distinct(tt, base_tid_h) {
-		base_tid_h = types.elem_of(tt, base_tid_h)
-	}
+	base_tid_h := type_core(tt, tid)
 	k := types.kind_of(tt, base_tid_h)
+	info := types.info_of(tt, base_tid_h)
 	size := types.size_of(tt, tid)
-	if size < 0 { size = 0 }
+	if size < 0 {
+		size = 0
+	}
+	simple := type_simple_compare(tt, tid)
 	elem_hasher_off := -1
 	field_hashers := make([dynamic]int, 0, 4)
 	defer delete(field_hashers)
+	variant_hashers := make([dynamic]int, 0, 4)
+	defer delete(variant_hashers)
+	variant_tags := make([dynamic]u64, 0, 4)
+	defer delete(variant_tags)
+	variant_tag_ok := make([dynamic]bool, 0, 4)
+	defer delete(variant_tag_ok)
 	hb_off := -1
 	hc_off := -1
 	hc16_off := -1
-	raw_safe := type_raw_key_safe(tt, tid)
-	if k == .Array || k == .Simd {
-		if raw_safe {
-			hb_off = ensure_hash_bytes_helper(m)
-		} else {
-			elem := types.elem_of(tt, base_tid_h)
-			elem_hasher_off = ensure_type_hasher(m, elem)
-		}
-	} else if k == .F32 || k == .F64 {
+	maybe_ptr := false
+	if simple {
 		hb_off = ensure_hash_bytes_helper(m)
-	} else if k == .Struct {
-		data := types.struct_data(tt, tid)
-		for f in data.fields {
-			if types.size_of(tt, f.type) > 0 {
-				append(&field_hashers, ensure_type_hasher(m, f.type))
-			} else {
-				append(&field_hashers, -1)
-			}
-		}
-	} else if k == .String {
-		hb_off = ensure_hash_bytes_helper(m)
-	} else if k == .CString {
-		if types.info_of(tt, base_tid_h).string_encoding == 1 {
-			hc16_off = ensure_hash_cstr16_helper(m)
-		} else {
-			hc_off = ensure_hash_cstr_helper(m)
-		}
 	} else {
-		hb_off = ensure_hash_bytes_helper(m)
+		#partial switch k {
+		case .Array, .Simd, .Matrix:
+			elem_hasher_off = ensure_type_hasher(m, info.elem)
+		case .Struct:
+			if info.soa_kind == 0 {
+				for f in types.struct_data(tt, base_tid_h).fields {
+					append(&field_hashers, ensure_type_hasher(m, f.type))
+				}
+			} else {
+				hb_off = ensure_hash_bytes_helper(m)
+			}
+		case .Union:
+			ud := types.union_data(tt, base_tid_h)
+			maybe_ptr = len(ud.variants) == 1 && type_internally_pointer_like(tt, ud.variants[0])
+			for v in ud.variants {
+				tag, ok := types.union_tag_for_variant(tt, base_tid_h, v)
+				append(&variant_hashers, ensure_type_hasher(m, v))
+				append(&variant_tags, tag)
+				append(&variant_tag_ok, ok)
+			}
+		case .String:
+			hb_off = ensure_hash_bytes_helper(m)
+		case .CString:
+			if info.string_encoding == 1 {
+				hc16_off = ensure_hash_cstr16_helper(m)
+			} else {
+				hc_off = ensure_hash_cstr_helper(m)
+			}
+		case:
+			hb_off = ensure_hash_bytes_helper(m)
+		}
 	}
 	off_start := len(m.e.code)
 	m.hasher_offsets[tid] = off_start
@@ -3540,90 +3638,165 @@ ensure_type_hasher :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 	seed_slot := alloc_temp(&pb, 8)
 	mov_m64_r64(e, .RBP, -i32(data_slot), .RDI)
 	mov_m64_r64(e, .RBP, -i32(seed_slot), .RSI)
-	if k == .String {
-		mov_r64_m64(e, .RAX, .RBP, -i32(data_slot))
-		mov_r64_m64(e, .RCX, .RAX, 8)
-		mov_r64_m64(e, .RDI, .RAX, 0)
-		mov_r64_m64(e, .RSI, .RBP, -i32(seed_slot))
-		mov_r64_r64(e, .RDX, .RCX)
-		// string16: `len` counts UTF-16 code units, the hasher takes bytes.
-		if types.info_of(tt, base_tid_h).string_encoding == 1 {
-			shl_r64_imm8(e, .RDX, 1)
+	end_l := new_label(&pb)
+	if simple {
+		hash_size := size
+		if k == .Union {
+			// The reference stores no tag for a single pointer-like
+			// variant, so its raw hash covers just the variant bytes;
+			// odinc keeps the tag, so hash the same prefix.
+			ud := types.union_data(tt, base_tid_h)
+			if len(ud.variants) == 1 && type_internally_pointer_like(tt, ud.variants[0]) {
+				hash_size = types.size_of(tt, ud.variants[0])
+			}
 		}
-		helper_call(m, hb_off)
-	} else if k == .CString {
 		mov_r64_m64(e, .RDI, .RBP, -i32(data_slot))
-		mov_r64_m64(e, .RDI, .RDI, 0)
 		mov_r64_m64(e, .RSI, .RBP, -i32(seed_slot))
-		if hc16_off >= 0 {
-			helper_call(m, hc16_off)
-		} else {
-			helper_call(m, hc_off)
-		}
-	} else if k == .Struct {
-		data := types.struct_data(tt, tid)
-		for f, fi in data.fields {
-			if fi >= len(field_hashers) || field_hashers[fi] < 0 { continue }
-			mov_r64_m64(e, .RDI, .RBP, -i32(data_slot))
-			if f.offset != 0 { add_r64_imm32(e, .RDI, u32(f.offset)) }
-			mov_r64_m64(e, .RSI, .RBP, -i32(seed_slot))
-			helper_call(m, field_hashers[fi])
-			mov_m64_r64(e, .RBP, -i32(seed_slot), .RAX)
-		}
-		mov_r64_m64(e, .RAX, .RBP, -i32(seed_slot))
-	} else if k == .F32 || k == .F64 {
-		// Normalize -0.0 to +0.0 (x + 0.0), then hash the bytes.
-		temp_h := alloc_temp(&pb, 8)
-		mov_r64_m64(e, .RAX, .RBP, -i32(data_slot))
-		if k == .F64 {
-			movsd_xmm_m64(e, .XMM0, .RAX, 0)
-			xorpd_xmm_xmm(e, .XMM1, .XMM1)
-			addsd_xmm_xmm(e, .XMM0, .XMM1)
-			movsd_m64_xmm(e, .RBP, -i32(temp_h), .XMM0)
-		} else {
-			movss_xmm_m32(e, .XMM0, .RAX, 0)
-			xorps_xmm_xmm(e, .XMM1, .XMM1)
-			addss_xmm_xmm(e, .XMM0, .XMM1)
-			movss_m32_xmm(e, .RBP, -i32(temp_h), .XMM0)
-		}
-		lea_r64_m64(e, .RDI, .RBP, -i32(temp_h))
-		mov_r64_m64(e, .RSI, .RBP, -i32(seed_slot))
-		mov_r64_imm64(e, .RDX, u64(size))
+		mov_r64_imm64(e, .RDX, u64(hash_size))
 		helper_call(m, hb_off)
-	} else if (k == .Array || k == .Simd) && !raw_safe {
-		idx_slot := alloc_temp(&pb, 8)
-		xor_r32_r32(e, .RAX, .RAX)
-		mov_m64_r64(e, .RBP, -i32(idx_slot), .RAX)
-		loop_l := new_label(&pb)
-		done_l := new_label(&pb)
-		elem := types.elem_of(tt, tid)
-		elem_size := types.size_of(tt, elem)
-		count := types.info_of(tt, tid).array_len
-		bind_label(&pb, loop_l)
-		mov_r64_m64(e, .RAX, .RBP, -i32(idx_slot))
-		mov_r64_imm64(e, .RCX, u64(count))
-		cmp_r64_r64(e, .RAX, .RCX)
-		emit_jcc(&pb, .AE, done_l)
-		mov_r64_m64(e, .RDI, .RBP, -i32(data_slot))
-		mov_r64_m64(e, .RDX, .RBP, -i32(idx_slot))
-		mov_r64_imm64(e, .R8, u64(elem_size))
-		imul_r64_r64(e, .RDX, .R8)
-		add_r64_r64(e, .RDI, .RDX)
-		mov_r64_m64(e, .RSI, .RBP, -i32(seed_slot))
-		helper_call(m, elem_hasher_off)
-		mov_m64_r64(e, .RBP, -i32(seed_slot), .RAX)
-		mov_r64_m64(e, .RAX, .RBP, -i32(idx_slot))
-		add_r64_imm32(e, .RAX, 1)
-		mov_m64_r64(e, .RBP, -i32(idx_slot), .RAX)
-		emit_jmp(&pb, loop_l)
-		bind_label(&pb, done_l)
-		mov_r64_m64(e, .RAX, .RBP, -i32(seed_slot))
 	} else {
-		mov_r64_m64(e, .RDI, .RBP, -i32(data_slot))
-		mov_r64_m64(e, .RSI, .RBP, -i32(seed_slot))
-		mov_r64_imm64(e, .RDX, u64(size))
-		helper_call(m, hb_off)
+		#partial switch k {
+		case .Struct:
+			if info.soa_kind == 0 {
+				for f, fi in types.struct_data(tt, base_tid_h).fields {
+					emit_hasher_call(m, field_hashers[fi], data_slot, seed_slot, f.offset)
+				}
+				mov_r64_m64(e, .RAX, .RBP, -i32(seed_slot))
+			} else {
+				// #soa columns can have padding between them: raw bytes
+				// keep maps correct but are not oracle-identical.
+				mov_r64_m64(e, .RDI, .RBP, -i32(data_slot))
+				mov_r64_m64(e, .RSI, .RBP, -i32(seed_slot))
+				mov_r64_imm64(e, .RDX, u64(size))
+				helper_call(m, hb_off)
+			}
+		case .Union:
+			if maybe_ptr {
+				emit_hasher_call(m, variant_hashers[0], data_slot, seed_slot, 0)
+			} else {
+				case_labels := make([dynamic]int, 0, len(variant_hashers))
+				defer delete(case_labels)
+				mov_r64_m64(e, .RAX, .RBP, -i32(data_slot))
+				emit_load_union_tag(e, tt, base_tid_h, .R10, .RAX, 0)
+				for vi in 0 ..< len(variant_hashers) {
+					l := new_label(&pb)
+					append(&case_labels, l)
+					if variant_tag_ok[vi] {
+						mov_r64_imm64(e, .R11, variant_tags[vi])
+						cmp_r64_r64(e, .R10, .R11)
+						emit_jcc(&pb, .E, l)
+					}
+				}
+				// nil (or an unknown tag) hashes as the untouched seed,
+				// like the reference switch's default block.
+				mov_r64_m64(e, .RAX, .RBP, -i32(seed_slot))
+				emit_jmp(&pb, end_l)
+				for vi in 0 ..< len(variant_hashers) {
+					bind_label(&pb, case_labels[vi])
+					emit_hasher_call(m, variant_hashers[vi], data_slot, seed_slot, 0)
+					emit_jmp(&pb, end_l)
+				}
+			}
+		case .Array, .Simd, .Matrix:
+			idx_slot := alloc_temp(&pb, 8)
+			xor_r32_r32(e, .RAX, .RAX)
+			mov_m64_r64(e, .RBP, -i32(idx_slot), .RAX)
+			loop_l := new_label(&pb)
+			done_l := new_label(&pb)
+			count := info.array_len
+			elem_size := types.size_of(tt, info.elem)
+			bind_label(&pb, loop_l)
+			mov_r64_m64(e, .RAX, .RBP, -i32(idx_slot))
+			mov_r64_imm64(e, .RCX, u64(count))
+			cmp_r64_r64(e, .RAX, .RCX)
+			emit_jcc(&pb, .AE, done_l)
+			mov_r64_m64(e, .RDI, .RBP, -i32(data_slot))
+			mov_r64_m64(e, .RDX, .RBP, -i32(idx_slot))
+			mov_r64_imm64(e, .R8, u64(elem_size))
+			imul_r64_r64(e, .RDX, .R8)
+			add_r64_r64(e, .RDI, .RDX)
+			mov_r64_m64(e, .RSI, .RBP, -i32(seed_slot))
+			helper_call(m, elem_hasher_off)
+			mov_m64_r64(e, .RBP, -i32(seed_slot), .RAX)
+			mov_r64_m64(e, .RAX, .RBP, -i32(idx_slot))
+			add_r64_imm32(e, .RAX, 1)
+			mov_m64_r64(e, .RBP, -i32(idx_slot), .RAX)
+			emit_jmp(&pb, loop_l)
+			bind_label(&pb, done_l)
+			mov_r64_m64(e, .RAX, .RBP, -i32(seed_slot))
+		case .String:
+			mov_r64_m64(e, .RAX, .RBP, -i32(data_slot))
+			mov_r64_m64(e, .RCX, .RAX, 8)
+			mov_r64_m64(e, .RDI, .RAX, 0)
+			mov_r64_m64(e, .RSI, .RBP, -i32(seed_slot))
+			mov_r64_r64(e, .RDX, .RCX)
+			// string16: `len` counts UTF-16 code units, the hasher takes bytes.
+			if info.string_encoding == 1 {
+				shl_r64_imm8(e, .RDX, 1)
+			}
+			helper_call(m, hb_off)
+		case .CString:
+			mov_r64_m64(e, .RDI, .RBP, -i32(data_slot))
+			mov_r64_m64(e, .RDI, .RDI, 0)
+			mov_r64_m64(e, .RSI, .RBP, -i32(seed_slot))
+			if hc16_off >= 0 {
+				helper_call(m, hc16_off)
+			} else {
+				helper_call(m, hc_off)
+			}
+		case .F16, .F32, .F64:
+			// Widen to f64 like the reference's default_hasher_f64: signed
+			// zeros hash as +0, NaN hashes its (widened) bit pattern.
+			temp_h := alloc_temp(&pb, 8)
+			bits_l := new_label(&pb)
+			do_hash := new_label(&pb)
+			mov_r64_m64(e, .RAX, .RBP, -i32(data_slot))
+			if k == .F16 {
+				movzx_r64_m16(e, .RAX, .RAX, 0)
+				emit_f16_to_f32_bits_rax(&pb)
+				movd_xmm_r32(e, .XMM0, .RAX)
+				cvtss2sd_xmm_xmm(e, .XMM0, .XMM0)
+			} else if k == .F32 {
+				movss_xmm_m32(e, .XMM0, .RAX, 0)
+				cvtss2sd_xmm_xmm(e, .XMM0, .XMM0)
+			} else {
+				movsd_xmm_m64(e, .XMM0, .RAX, 0)
+			}
+			xorpd_xmm_xmm(e, .XMM1, .XMM1)
+			ucomisd_xmm_xmm(e, .XMM0, .XMM1)
+			emit_jcc(&pb, .P, bits_l)
+			emit_jcc(&pb, .NE, bits_l)
+			xor_r32_r32(e, .RAX, .RAX)
+			mov_m64_r64(e, .RBP, -i32(temp_h), .RAX)
+			emit_jmp(&pb, do_hash)
+			bind_label(&pb, bits_l)
+			movsd_m64_xmm(e, .RBP, -i32(temp_h), .XMM0)
+			bind_label(&pb, do_hash)
+			lea_r64_m64(e, .RDI, .RBP, -i32(temp_h))
+			mov_r64_m64(e, .RSI, .RBP, -i32(seed_slot))
+			mov_r64_imm64(e, .RDX, 8)
+			helper_call(m, hb_off)
+		case .Complex64, .Complex128, .Quaternion64, .Quaternion128, .Quaternion256:
+			// The reference hashes each component through default_hasher_f64
+			// (widening f16/f32 components), one after another.
+			components := 2
+			if k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 {
+				components = 4
+			}
+			comp_size := size / components
+			comp_hasher := ensure_type_hasher(m, info.elem)
+			for i in 0 ..< components {
+				emit_hasher_call(m, comp_hasher, data_slot, seed_slot, i * comp_size)
+			}
+			mov_r64_m64(e, .RAX, .RBP, -i32(seed_slot))
+		case:
+			mov_r64_m64(e, .RDI, .RBP, -i32(data_slot))
+			mov_r64_m64(e, .RSI, .RBP, -i32(seed_slot))
+			mov_r64_imm64(e, .RDX, u64(size))
+			helper_call(m, hb_off)
+		}
 	}
+	bind_label(&pb, end_l)
 	helper_finish(m, &pb)
 	return off_start
 }
