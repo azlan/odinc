@@ -17,6 +17,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | `tests/internal` | **PASS** (partial) | 382 tests in 111 platform-relevant files. The merged harness source checks clean and builds end to end (round 51) and now runs to completion without crashing (round 52). The reference itself fails 1 test (`test_type_info_subtype_records`); odinc fails 23 test groups, none of them in the `#soa`/swizzle representation cluster after round 52 (the remaining list is under "Remaining under odinc"). Earlier rounds: `#branch_location` (45), the `#unroll` tail errors (45), asm-template XMM/AVX operands (38), asm call targets and negated memory indexes (39), down from 456 check errors before round 35. |
 | `tests/issues` | **mixed** | 284 directories (round 49 re-run): 159 PASS, 96 PASS (both reject), 17 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 OUR_BUILD_FAIL, 8 SKIP, 2 DIFF (one non-defect, one real). The full table at the end is the round-49 snapshot. |
 | `tests/issues` | **mixed** | 284 directories (round 52 re-run, `docs/sweep_round52.tsv`): 162 PASS, 103 PASS (both reject), 10 ORACLE_FAIL, 8 SKIP, 1 DIFF (round 49 was 159/96/17/8/2 plus 2 OUR_BUILD_FAIL). The round-49 table further down is the previous snapshot; the Round 52 section at the end classifies every remaining non-PASS entry. |
+| `tests/issues` | **mixed** | Round 55 re-ran only the 4 multi-package recipe directories (the ordinary-directory counts are round 54's): `test_paths_identity` and `test_paths_sandbox` **PASS** their official run.sh recipes, `test_paths_needed` and `test_issue_4273` are **BLOCKED** on shared-library output (`-build-mode:dll`, documented in the Round 55 section). The 4 Windows-only directories stay SKIP. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
 | `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
@@ -1623,3 +1624,72 @@ e2e regressions: `proc_group_multi_return_expansion`,
 `simd_field_compound_assign`, `simd_swizzle_assign`, `simd_field_address`,
 `simd_lane_reads`, `dynamic_array_len_assign`, `dynamic_array_cap_assign`,
 `dynamic_array_data_assign`, `dynamic_array_allocator_field`.
+
+### Round 55 (multi-package recipes: symlinked paths, sandbox roots)
+
+The `tests/issues` sweep had 8 SKIP entries: 4 directories whose sources are
+Windows-only (they stay SKIP on Linux) and 4 multi-package scenario
+directories with no top-level `.odin` files, which the official
+`tests/issues/run.sh` exercises with per-directory recipes
+(`test_paths_identity`, `test_paths_needed`, `test_issue_4273`,
+`test_paths_sandbox`). `tools/sweep_issues.py` is now the committed sweep
+runner: it keeps the merged-file method for ordinary directories and runs a
+recipe for the multi-package ones, so they get a real classification:
+
+| directory | before | after |
+| --- | --- | --- |
+| `test_paths_identity` | SKIP | **PASS** |
+| `test_paths_sandbox` | SKIP | **PASS** |
+| `test_paths_needed` | SKIP | **BLOCKED**: odinc cannot build a shared library |
+| `test_issue_4273` | SKIP | **BLOCKED**: odinc cannot build a shared library with separate modules |
+
+The ordinary-directory counts are unchanged from round 54; only these four
+were re-run. `--oracle` runs each recipe with the reference compiler too, as a
+harness self-check (it passes for all four).
+
+What the two runnable recipes required:
+
+- `test_paths_identity` (symlinked package directories, `#load_directory`,
+  reached paths):
+  - import targets are canonicalized through symlinks: `import "../pkg"` and
+    `import "../alias"` (a symlink to `pkg`) were loaded as two distinct
+    packages (`cannot initialize '__pkg1$T' with '__pkg2$T'`);
+  - the main package directory is the spelled directory of the entry file,
+    not the real location of the file: `r4/d/f.odin` is a symlink to
+    `r4/src/f.odin`, and its `import "helper"` must resolve to `r4/d/helper`;
+  - the entry package may have any name: the recipe builds packages named
+    `main`, `loaddir`, `helper` and `f` (the entry point is the `main`
+    procedure); odinc rejected every non-`main` name.
+- `test_paths_sandbox` (`-sandbox-root`, `-collection`, `#load`/`#exists`
+  through symlinked roots):
+  - `#exists(path)` is implemented (bool constant; it was not lowered at
+    all);
+  - `#load`/`#load_directory`/`#exists` paths resolve `name:rest` library
+    collections, including `-collection:name=dir` (previously only imports
+    knew `core:`/`base:`/`vendor:`, and relative constant paths resolved
+    against the process CWD);
+  - `-sandbox-root:<dir>` confines every path directive and foreign import
+    (`system:` libraries must be plain names), and requires the main package
+    inside a root. The official openat2 walk is replaced by realpath
+    canonicalization compared against the roots' spelled and real paths
+    (documented in `src/sandbox/sandbox.odin`); all run.sh diagnostic counts
+    match exactly (LOAD 8 outside + 1 NUL + 2 collection = 11 errors,
+    FOREIGN 2 name + 1 outside, ROOTS 2 outside, MAIN 1);
+  - a package with no procedures checks cleanly with `-no-entry-point` (it
+    failed without a diagnostic: the reachability result is legitimately a
+    nil slice for an empty package, which was mistaken for a failed deferred
+    body).
+
+The two blocked recipes need `-build-mode:dll` (shared-library output) and,
+for `test_issue_4273`, `-use-separate-modules`. That is a real missing feature
+of odinc, not an environment limitation: its direct emitter produces
+position-dependent code and the built-in linker only writes executables.
+Once shared-library output exists, `tools/sweep_issues.py`'s recipes are the
+ready-made conformance tests. Note that odinc also emits no `$ORIGIN` RUNPATH,
+so even the application half of `test_paths_needed` could not run the linked
+executable without `LD_LIBRARY_PATH` today.
+
+e2e regressions: `package_identity_symlink_import`,
+`package_reached_through_symlink`, `entry_package_name`,
+`empty_package_no_entry_point`, `exists_and_collection`,
+`sandbox_root_inside`, `sandbox_root_outside`.

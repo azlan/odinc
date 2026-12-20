@@ -135,6 +135,11 @@ def count_contains(out, needle):
     return sum(1 for l in out.splitlines() if needle in l)
 
 
+def count_contains_ci(out, needle):
+    n = needle.lower()
+    return sum(1 for l in out.splitlines() if n in l.lower())
+
+
 def pkg_target(root, rel, main_file, oracle):
     """The official driver builds a package directory; odinc takes one file."""
     return rel if oracle else '%s/%s' % (rel, main_file)
@@ -308,7 +313,7 @@ def recipe_paths_sandbox(ctx, steps, oracle):
         ('LOAD outside', count_contains(load_out, 'is outside every -sandbox-root'), 8),
         ('LOAD NUL', count_contains(load_out, 'it contains a NUL byte'), 1),
         ('LOAD collection', count_contains(load_out, 'collection and every -sandbox-root'), 2),
-        ('LOAD errors', count_contains(load_out, 'Error:'), 11),
+        ('LOAD errors', count_contains_ci(load_out, 'error:'), 11),
         ('FOREIGN name', count_contains(foreign_out, 'must be a name, not a path'), 2),
         ('FOREIGN outside', count_contains(foreign_out, 'is outside every -sandbox-root'), 1),
         ('ROOTS outside', count_contains(roots_out, 'is outside every -sandbox-root'), 2),
@@ -337,7 +342,8 @@ def recipe_paths_sandbox(ctx, steps, oracle):
         'package sb_link\n\nA :: #load("up/root/x.txt", string)\n'
         'B :: #exists("up/root/missing.txt")\n\n'
         '#assert(A == "ok\\n")\n#assert(!B)\n')
-    check('check symlinked root', 'sb_link/root/main.odin',
+    check('check symlinked root',
+          'sb_link/root' if oracle else 'sb_link/root/main.odin',
           ['-sandbox-root:sb_link/root'], want_rc=0)
     return 'sandbox diagnostic counts, clean checks and symlinked root'
 
