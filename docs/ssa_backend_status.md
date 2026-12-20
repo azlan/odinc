@@ -561,6 +561,52 @@ as `folded reload(s)`.
 
 ## Evidence
 
+### M8.91 evidence
+
+**Forced-SSA e2e sweep after the M8.85-M8.90 rounds: no miscompile found.**
+
+The whole e2e suite was run with `ODINC_BACKEND=ssa`
+(`ODIN_ROOT=<official checkout> ODINC_BACKEND=ssa ./tests/e2e.sh`), which
+makes SSA the default backend for every build that does not pass an explicit
+`-backend:` flag (the CLI flag still wins; only the two LLVM cases and the
+handful of explicit `-backend:ssa` helpers name a backend). This is the same
+methodology as the M8.88 sweep, now on a tree that gained vector/matrix/
+quaternion/SIMD equality, `@(deferred_out)`/`@(deferred_in_out)`, indirect
+variadic calls, 9..15-byte bit sets and the narrow bit-set complement fix.
+Result: **1056 passed, 14 failed** of 1070 cases (5 more cases than the
+M8.88 sweep, all passing). The 14 failures are the same non-semantic set as
+before:
+
+- 13 incremental / emission-replay / interface-cache / persistent-session
+  tests (`incremental_main_edit_reuses_semantic_state`,
+  `incremental_emit_replay_matches_full_build`,
+  `incremental_const_edit_matches_full_build`,
+  `emit_replay_{reuses_unchanged_procs,daemon_refreshes_entry,on_by_default}`,
+  `build_iface_{prunes_and_matches,retries_on_replay_miss}` (three rounds
+  each) and `session_resume_after_daemon_restart`). They are
+  direct-backend-only by design: `driver.odin` gates interface pruning,
+  session restore/save, package-emit caching and emission replay on
+  `backend == .Direct`, so under a forced SSA default there is no replay or
+  session to assert and the tests fail on their own "replay not reported" /
+  "seed build failed" checks. Same triage as M8.88 and M8.63.
+- `check_bst_under_150ms` - the timing gate: 152 ms during the concurrent
+  e2e run and 150-160 ms best-of-5 on this machine at the moment, with the
+  direct backend and with `ODINC_BACKEND=ssa` alike. `check` never emits
+  code, so the backend cannot matter; the machine is simply at the gate.
+
+The features under test are covered by their own e2e cases, all green under
+the forced SSA default: `bit_set_pair_sizes(_ssa)`, `bit_set_wide_ssa`,
+`wide_bit_set_transmute_complement`, `foreign_variadic_indirect_snprintf(_ssa)`,
+`variadic_proc_values_ssa`, `deferred_out_multi_args` and
+`deferred_out_in_out`.
+
+A second sweep with the all-spilled reference allocator
+(`ODINC_BACKEND=ssa ODINC_SSA_REGALLOC=spill`) produced the identical result
+- 1056 passed, 14 failed, the same 14 - so neither allocator mishandles the
+new lowering shapes.
+
+Validation: `src/ir` 38/38, `src/backend/x64` 89/89, `src/sema` 42/42.
+
 ### M8.86 evidence
 
 **Indirect variadic calls.**
