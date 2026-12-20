@@ -244,11 +244,13 @@ Covered operations (one-word `Int` and `Float` value classes):
   lane shifts by a vector count or a scalar (the uniform-count packed form
   with the direct emitter's scalar fallback), `pshufd` shuffles and general
   lane-granular shuffles (multi-source, sub-dword) through memory temps,
-  lane-wise equality/inequality compares to a mask, lane-wise select (built
-  from xor/and/xor), horizontal reductions (and/or/xor by folding, min/max/
-  add/mul by a scalar lane walk), vector literals, lane indexing/extract/
-  replace, SIMD transmutes, and SSE + SSEUP parameters/results as one whole
-  XMM register.
+  lane-wise compares to a mask for every predicate (`pcmpeq*`/`pcmpgt*` for
+  integer lanes, the sign-bit flip for unsigned ones, `cmpps`/`cmppd` for
+  float lanes; f16 lanes widen to f32 lane by lane at lowering), lane-wise
+  select (built from xor/and/xor), horizontal reductions (and/or/xor by
+  folding, min/max/add/mul by a scalar lane walk), vector literals, lane
+  indexing/extract/replace, SIMD transmutes, and SSE + SSEUP parameters/
+  results as one whole XMM register.
 
 Everything else falls back per procedure to the direct emitter. The fallback
 count is printed with `-show-timings` as
@@ -273,7 +275,8 @@ emitter does not stage, complex32 values,
 
 bit-set operations on sets wider than 16 bytes,
 `@(deferred_out)`/`@(deferred_in_out)`-paired calls, complex32 values,
-`#simd` f16 lanes, sret call conventions the selector does not build, the
+`#simd` f16 lane arithmetic (f16 comparisons are covered), sret call
+conventions the selector does not build, the
 `__builtin$*` stubs, and the simd/matrix/`#soa` builtins outside the covered
 forms. Aggregate hashing is not covered either; matrix/quaternion/simd
 equality is outside the subset.
@@ -1162,6 +1165,63 @@ Validation: `INTERP_CASES` gained `overflow_add_sub_unsigned`,
 the differential harness with the direct emitter and the three SSA
 configurations (linear scan with/without passes, all-spilled reference)
 with zero fallbacks and identical exit status.
+
+### M8.93 evidence
+
+**f16 SIMD comparisons and the ordered vector-compare predicates.**
+
+The direct emitter compared f16 SIMD lanes as raw integers through
+`simd_lane_load`, which loads a whole 64-bit word for a 2-byte lane: every
+lane at or past offset 8 read neighbouring lanes (and stack bytes past the
+vector), so `a == b` on identical `#simd[8]f16` values could be false and the
+mask lanes were wrong. `emit_simd_binary` now widens each f16 lane to f32 with
+the same bit-exact `emit_f16_to_f32_bits_rax` helper the arithmetic path uses
+(the base addresses are spilled to stack slots first, since the helper
+clobbers r8-r11) and compares with `ucomiss` and the existing parity-branch
+logic, for both the mask-producing form and the bool `==`/`!=` form. NaN is
+never equal and -0.0 equals 0.0, matching the official compiler: oracle
+programs covering NaN, ±0, ±inf, subnormals and max f16 lanes (plus struct
+and array aggregates containing f16 SIMD) print byte-identical output under
+odinc and under `odin`.
+
+SSA side:
+
+- The bool form of `#simd` equality reaches `lower_eq_scalar_check` lane by
+  lane; f16 lanes now widen to f32 (`FPExt`, which the selector turns into
+  `F16_To_F32_Bits` + `Bitcast`) and compare with `FCmp`, instead of failing
+  with "comparison of f16 values".
+- The mask form (`simd.lanes_*`, result type is a SIMD vector) of f16 is
+  lowered by `lower_f16_simd_mask_cmp`: each lane is widened the same way,
+  compared with the full predicate set, and written back as an all-ones or
+  zero 16-bit mask lane. It builds the mask in a temp object, so no new MIR op
+  is needed.
+- `Vec_Cmp` now selects every predicate, not only equality: f32/f64 lanes use
+  `cmpps`/`cmppd` with the ordered immediates (the legacy SSE form decodes
+  only three immediate bits, so Gt/Ge swap operands and use Lt/Le), integer
+  lanes use `pcmpgt*` with a sign-bit flip for the unsigned predicates.
+  64-bit integer ordering still falls back ("ordered comparison of 64-bit
+  integer vector lanes") - SSE2 has no 64-bit packed compare.
+- A mask-valued comparison of a SIMD value that is not one 16-byte XMM word
+  (8-byte vectors are GP words, wider ones memory objects) now fails cleanly
+  ("mask comparison of ... values"). Before, a wide mask comparison could be
+  lowered as a bool and segfaulted.
+- Indexing a SIMD value with no address (a call result, `f(v)[i]`) crashed
+  the encoder with "invalid GP operand": `lower_addr` used the vector value as
+  the element-address base. It is now materialized into a temp first.
+
+The IR interpreter gained `Vec_Cmp` and `Vec_Select` (two-word Vec128
+values) so the differential harness can execute the mask cases.
+
+New corpus cases (INTERP_CASES): `vec_simd_f16_eq` (bool form, NaN and -0.0),
+`vec_simd_f16_mask` (every predicate, select, NaN), `vec_simd_f32_mask`
+(f32 and f64 ordered predicates, NaN, select), `vec_simd_int_mask`
+(u32/i32/u8 lanes) and `vec_index_call` (indexing a call result). Each is
+built by the direct emitter and the three SSA configurations with zero
+fallbacks and an identical exit status, and interpreted by the IR
+interpreter. The e2e `vec128_ssa` case gained `f16_checks` (bool and mask f16
+comparisons plus select) and asserts it is SSA-emitted, not fallen back.
+
+Validation: `src/ir` 38/38 and `src/backend/x64` 89/89 pass.
 
 ### M8.92 evidence
 
