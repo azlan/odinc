@@ -45,6 +45,24 @@ set_no_entry_point :: proc(active: bool) {
 	no_entry_point_active = active
 }
 
+// dynamic_library_active is -build-mode:dll: the output is a shared library,
+// so no "main" procedure is required (the reference's check_decl only demands
+// an entry point when the build mode is not a dynamic library) and the
+// ODIN_BUILD_MODE build-context constant is .Dynamic.
+@(private)
+dynamic_library_active: bool
+
+set_dynamic_library :: proc(active: bool) {
+	dynamic_library_active = active
+}
+
+// build_mode_const_value is the Odin_Build_Mode member for ODIN_BUILD_MODE:
+// 0 = Executable, 1 = Dynamic (the enum's declaration order).
+@(private)
+build_mode_const_value :: proc() -> u64 {
+	return 1 if dynamic_library_active else 0
+}
+
 @(private)
 Scope_Entry :: struct {
 	name: string,
@@ -5425,6 +5443,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 							bcv := bc.value
 							if e.name == "ODIN_TEST" && test_mode_active {
 								bcv = 1
+							}
+							if e.name == "ODIN_BUILD_MODE" {
+								bcv = build_mode_const_value()
 							}
 							// `when` conditions read bool_value, so a bool
 							// builtin must fill it, not just int_value.
@@ -26612,7 +26633,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		{
 			bc_names := [24]string{"ODIN_ARCH", "ODIN_OS", "ODIN_ENDIAN", "ODIN_PLATFORM_SUBTARGET", "ODIN_DEFAULT_TO_NIL_ALLOCATOR", "ODIN_BEDROCK", "ODIN_NO_CRT", "ODIN_USE_SEPARATE_MODULES", "ODIN_NO_ENTRY_POINT", "__ODIN_LLVM_F16_SUPPORTED", "ODIN_NO_RTTI", "ODIN_DISABLE_ASSERT", "ODIN_ERROR_POS_STYLE", "ODIN_OPTIMIZATION_MODE", "ODIN_BUILD_MODE", "NO_DEFAULT_TEMP_ALLOCATOR", "ODIN_SANITIZER_FLAGS", "ODIN_VALGRIND_SUPPORT", "ODIN_NO_BOUNDS_CHECK", "ODIN_NO_TYPE_ASSERT", "ODIN_DEFAULT_TO_PANIC_ALLOCATOR", "ODIN_TEST", "__ODIN_INTERNAL_BY_REFERENCE", "ODIN_DEBUG"}
 			bc_types := [24]string{"Odin_Arch", "Odin_OS", "Odin_Endian", "Odin_Platform_Subtarget", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "Error_Pos_Style", "Odin_Optimization_Mode", "Odin_Build_Mode", "bool", "Odin_Sanitizer_Flags", "bool", "bool", "bool", "bool", "bool", "bool", "bool"}
-			bc_vals := [24]u64{1, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+			bc_vals := [24]u64{1, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, build_mode_const_value(), 0, 0, 0, 0, 0, 0, 0, 0, 0}
 			for bc_i in 0 ..< len(bc_names) {
 				if e.name == bc_names[bc_i] {
 					btid := types.BOOL if bc_types[bc_i] == "bool" else types.find_named(&c.program.types, bc_types[bc_i])
@@ -46225,7 +46246,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 	}
-	if !has_main && !no_entry_point_active {
+	if !has_main && !no_entry_point_active && !dynamic_library_active {
 		diag.add(diags, file.package_pos, "no 'main' procedure found")
 		valid = false
 	}

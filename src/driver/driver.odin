@@ -37,6 +37,28 @@ set_no_entry_point :: proc(active: bool) {
 	sema.set_no_entry_point(active)
 }
 
+// Build_Mode is the requested output kind (-build-mode:). Dynamic_Library is
+// the official "dll"/"shared"/"dynamic" mode: an ET_DYN shared object with
+// exported @(export) symbols and no entry point.
+Build_Mode :: enum {
+	Executable,
+	Dynamic_Library,
+}
+
+build_mode: Build_Mode
+
+// no_rpath is -no-rpath: do not add the default $ORIGIN DT_RUNPATH.
+no_rpath: bool
+
+set_no_rpath :: proc(active: bool) {
+	no_rpath = active
+}
+
+set_build_mode :: proc(mode: Build_Mode) {
+	build_mode = mode
+	sema.set_dynamic_library(mode == .Dynamic_Library)
+}
+
 // lazy_bodies defers procedure bodies to on-demand parsing under parser2
 // (see src/parser2/lazy.odin).
 lazy_bodies: bool
@@ -724,9 +746,10 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 		}
 	}
 
+	shared := build_mode == .Dynamic_Library
 	module: x64.Emitted_Module
 	data_align, rodata_align := global_section_aligns(program)
-	if !has_foreign {
+	if !has_foreign && !shared {
 		module = x64.emit_module_cached(program, true, cache, changed, cache_alloc, stats, backend, regalloc, passes, pkg_cache)
 		if module.failed {
 			return nil, false
@@ -756,13 +779,18 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 		}
 		image = static_image
 	} else {
-		interp := find_interpreter()
-		if interp == "" {
-			fmt.eprintln("odinc: could not locate the x86-64 ELF dynamic interpreter")
-			return nil, false
+		// A shared library is loaded by another program's loader: it carries no
+		// PT_INTERP of its own. Executables need the system interpreter.
+		interp := ""
+		if !shared {
+			interp = find_interpreter()
+			if interp == "" {
+				fmt.eprintln("odinc: could not locate the x86-64 ELF dynamic interpreter")
+				return nil, false
+			}
 		}
 		t_emit0 := time.tick_now()
-		module = x64.emit_module_cached(program, false, cache, changed, cache_alloc, stats, backend, regalloc, passes, pkg_cache)
+		module = x64.emit_module_cached(program, false, cache, changed, cache_alloc, stats, backend, regalloc, passes, pkg_cache, shared)
 		if module.failed {
 			return nil, false
 		}
@@ -902,6 +930,9 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 			tls_align = module.tls_align,
 			rodata_align = rodata_align,
 			data_align = data_align,
+			shared = shared,
+			init_offset = module.entry_offset,
+			rpath = "" if no_rpath else "$ORIGIN",
 		})
 		if dynamic_err != .None {
 			for msg in link_diags {
@@ -957,7 +988,10 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	// The LLVM path shells out to an external toolchain, so neither the image
 	// cache nor the incremental daemon is used for it (see
 	// docs/llvm_backend_design.md).
-	cache_on := enable_cache && !cache_disabled() && llvm_mode == .Off
+	// The image cache and the incremental daemon are keyed by the program, not
+	// by the output kind, so a shared-library build never uses them (a cached
+	// executable image must not be served for -build-mode:dll).
+	cache_on := enable_cache && !cache_disabled() && llvm_mode == .Off && build_mode == .Executable
 	// A pruned build's import fingerprint equals a full build's (pruned
 	// packages contribute their real content fingerprints), so its image must
 	// live in its own key space: a full build must never be served a pruned

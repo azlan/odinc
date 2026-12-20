@@ -228,6 +228,12 @@ Module_Builder :: struct {
 	// through the mmap-based registry helper. Dynamic executables get a
 	// PT_TLS segment instead and access TLS directly off the thread pointer.
 	freestanding: bool,
+	// When true the output is a shared library (-build-mode:dll): the entry
+	// code is the library initializer (no main call), the "main" symbol is
+	// not published, and thread-local globals use the registry helper like
+	// freestanding output (a shared object cannot know its TLS offset at
+	// link time; see docs/shared_library_output.md).
+	shared: bool,
 	ti_data_start: int,
 	ti_region: Proc_Emit_Range,
 }
@@ -3261,7 +3267,7 @@ emit_tls_addr :: proc(p: ^Proc_Builder, global_index: int) {
 	p.m.tls_refs += 1
 	append(&p.m.tls_used, global_index)
 	e := &p.m.e
-	if !p.m.freestanding {
+	if !p.m.freestanding && !p.m.shared {
 		// Dynamic executable: the loader places this module's PT_TLS block
 		// immediately below the thread pointer, so a thread-local address is
 		// a single fs-relative load at a link-time offset.
@@ -23236,7 +23242,7 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 				append(&m.data, b_tls)
 			}
 			m.tls_template_size = len(tls_template)
-			if freestanding {
+			if freestanding || m.shared {
 				for len(m.data) % 8 != 0 {
 					append(&m.data, 0)
 				}
@@ -23260,9 +23266,11 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			break
 		}
 	}
-	assert(main_index >= 0)
+	if !m.shared {
+		assert(main_index >= 0)
+	}
 
-	if freestanding {
+	if freestanding && !m.shared {
 		// Raw Linux _start entry: RSP is 16-byte aligned at process entry. Initialize
 		// globals, call odinc main, then exit with its result via SYS_exit.
 		emit_global_inits(m, global_offsets)
@@ -23353,19 +23361,21 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 				append(&m.call_fixups, Call_Fixup{disp_offset = init_off2, callee = ip2})
 			}
 		}
-		main_call_off := call_rel32(&m.e)
-		append(&m.call_fixups, Call_Fixup{disp_offset = main_call_off, callee = main_index})
-		push_r64(&m.e, .RAX)
-		for fp2 := proc_count - 1; fp2 >= 0; fp2 -= 1 {
-			if program.procs[fp2].is_fini {
-				xor_r32_r32(&m.e, .RDI, .RDI)
-				fini_off2 := call_rel32(&m.e)
-				append(&m.call_fixups, Call_Fixup{disp_offset = fini_off2, callee = fp2})
+		if !m.shared {
+			main_call_off := call_rel32(&m.e)
+			append(&m.call_fixups, Call_Fixup{disp_offset = main_call_off, callee = main_index})
+			push_r64(&m.e, .RAX)
+			for fp2 := proc_count - 1; fp2 >= 0; fp2 -= 1 {
+				if program.procs[fp2].is_fini {
+					xor_r32_r32(&m.e, .RDI, .RDI)
+					fini_off2 := call_rel32(&m.e)
+					append(&m.call_fixups, Call_Fixup{disp_offset = fini_off2, callee = fp2})
+				}
 			}
-		}
-		pop_r64(&m.e, .RAX)
-		if types.kind_of(&program.types, program.procs[main_index].return_type) != .Int {
-			mov_r32_imm32(&m.e, .RAX, 0)
+			pop_r64(&m.e, .RAX)
+			if types.kind_of(&program.types, program.procs[main_index].return_type) != .Int {
+				mov_r32_imm32(&m.e, .RAX, 0)
+			}
 		}
 		add_r64_imm32(&m.e, .RSP, 16)
 		pop_r64(&m.e, .RBP)
@@ -23589,14 +23599,18 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 	copy(relocs, m.relocations[:])
 
 	symbols_buf: [dynamic]elf.Symbol
-	append(&symbols_buf, elf.Symbol{
-		name = "main",
-		section = .Text,
-		value = 0,
-		size = 0,
-		binding = .Global,
-		sym_type = .Func,
-	})
+	if !m.shared {
+		// A shared library has no C `main`: its text starts with the library
+		// initializer, published through DT_INIT, not a "main" symbol.
+		append(&symbols_buf, elf.Symbol{
+			name = "main",
+			section = .Text,
+			value = 0,
+			size = 0,
+			binding = .Global,
+			sym_type = .Func,
+		})
+	}
 	// @(export) procedures publish their external symbol at their code offset
 	// so foreign objects (C callbacks) can resolve calls back into Odin code.
 	for &pd_sym, i_sym in m.program.procs {

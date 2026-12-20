@@ -85,17 +85,41 @@ apply_int_div_zero_arg :: proc(arg: string) -> bool {
 
 // apply_noop_arg accepts official CLI flags that do not change what odinc
 // produces: vet/style diagnostics it does not model, the unused-defineables
-// warning (odinc never warns about them), and microarchitecture selection
-// (odinc targets the host x86-64 baseline).
+// warning (odinc never warns about them), microarchitecture selection (odinc
+// targets the host x86-64 baseline), and -use-separate-modules (odinc always
+// compiles one program whose non-exported symbols stay private to each module;
+// see docs/shared_library_output.md).
 apply_noop_arg :: proc(arg: string) -> bool {
 	switch arg {
-	case "-vet", "-strict-style", "-ignore-unused-defineables", "-no-rpath":
+	case "-vet", "-strict-style", "-ignore-unused-defineables", "-use-separate-modules":
+		return true
+	case "-no-rpath":
+		driver.set_no_rpath(true)
 		return true
 	}
 	if strings.has_prefix(arg, "-microarch:") {
 		return true
 	}
 	return false
+}
+
+// apply_build_mode_arg consumes "-build-mode:<mode>": the official "dll",
+// "shared" and "dynamic" spellings all select shared-library output.
+apply_build_mode_arg :: proc(arg: string) -> bool {
+	prefix :: "-build-mode:"
+	if !strings.has_prefix(arg, prefix) {
+		return false
+	}
+	switch arg[len(prefix):] {
+	case "exe", "executable":
+		driver.set_build_mode(.Executable)
+	case "dll", "shared", "dynamic":
+		driver.set_build_mode(.Dynamic_Library)
+	case:
+		fmt.eprintfln("odinc: unsupported build mode %q (supported: exe, dll)", arg[len(prefix):])
+		os.exit(2)
+	}
+	return true
 }
 
 // apply_sandbox_arg consumes the path-confinement flags:
@@ -306,6 +330,8 @@ main :: proc() {
 				i += 1
 			} else if apply_noop_arg(arg) {
 				i += 1
+			} else if apply_build_mode_arg(arg) {
+				i += 1
 			} else if apply_sandbox_arg(arg) {
 				i += 1
 			} else if arg == "-file" {
@@ -396,6 +422,8 @@ main :: proc() {
 				i += 1
 			} else if apply_sandbox_arg(arg) {
 				i += 1
+			} else if apply_build_mode_arg(arg) {
+				i += 1
 			} else if arg == "-keep-executable" {
 				keep_exec = true
 				i += 1
@@ -471,6 +499,8 @@ main :: proc() {
 			} else if apply_noop_arg(arg) {
 				i += 1
 			} else if apply_sandbox_arg(arg) {
+				i += 1
+			} else if apply_build_mode_arg(arg) {
 				i += 1
 			} else if arg == "-file" {
 				// A file argument is always a self-contained package in odinc,

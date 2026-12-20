@@ -496,8 +496,8 @@ module_builder_reset :: proc(m: ^Module_Builder) {
 // allows replaying cached procedure bytes and only `changed` procedures need
 // re-emission. Any incompatibility falls back to a full emit. The cache is
 // refreshed on every successful call and allocated with `cache_alloc`.
-emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache: ^Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^Emit_Stats = nil, backend: Backend = .Direct, regalloc: Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, pkg_cache: ^Pkg_Emit_Cache = nil) -> Emitted_Module {
-	m := Module_Builder{program = program, backend = backend, ssa_regalloc = regalloc, ssa_passes = passes}
+emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache: ^Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^Emit_Stats = nil, backend: Backend = .Direct, regalloc: Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, pkg_cache: ^Pkg_Emit_Cache = nil, shared: bool = false) -> Emitted_Module {
+	m := Module_Builder{program = program, backend = backend, ssa_regalloc = regalloc, ssa_passes = passes, shared = shared}
 	module_builder_init(&m)
 	defer module_builder_deinit(&m)
 	emitter_init(&m.e, 256)
@@ -505,11 +505,13 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 	proc_count := len(program.procs)
 	offsets := make([]int, proc_count)
 	defer delete(offsets)
-	if pkg_cache != nil {
+	if pkg_cache != nil && !shared {
 		pkg_emit_cache_prepare(pkg_cache, program, freestanding, backend)
 	}
 
-	if cache != nil && cache_compatible(cache, program, freestanding, backend) {
+	// A shared-library build has a different entry shape and symbol set than an
+	// executable one, so a plain emit cache is never replayed for it.
+	if cache != nil && !shared && cache_compatible(cache, program, freestanding, backend) {
 		capture: Emit_Capture
 		capture.proc_ranges = make([]Proc_Emit_Range, proc_count)
 		defer delete(capture.proc_ranges)

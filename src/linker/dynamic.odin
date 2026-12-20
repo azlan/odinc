@@ -9,6 +9,12 @@ import "core:os"
 // table, PLT/GOT slots with eager JUMP_SLOT relocations, and a _start stub that
 // enters libc via __libc_start_main.
 //
+// With `shared = true` it produces an ET_DYN shared library instead
+// (-build-mode:dll): no interpreter or start stub, DT_INIT pointing at the
+// library initializer, the program's @(export) symbols in .dynsym, and
+// R_X86_64_RELATIVE relocations for every absolute address the image stores
+// (the loader adds its load bias). See docs/shared_library_output.md.
+//
 // Archive members are merged first (see merge.odin); their relocations are
 // resolved against the merged symbol table, the program's own sections, or -
 // when the symbol comes from a DT_NEEDED shared library - PLT/GOT imports.
@@ -47,6 +53,13 @@ Dynamic_Image :: struct {
 	// (an `@(align=N)` declaration raises it above the type's natural one).
 	rodata_align: int,
 	data_align: int,
+	// Shared-library output: ET_DYN with no interpreter, exported symbols and
+	// dynamic R_X86_64_RELATIVE relocations (see the file comment).
+	shared: bool,
+	// Shared: text offset of the library initializer, published as DT_INIT.
+	init_offset: int,
+	// DT_RUNPATH value (e.g. "$ORIGIN"); empty emits no runpath.
+	rpath: string,
 }
 
 Dynamic_Error :: enum {
@@ -126,6 +139,20 @@ dynstr_add :: proc(buf: ^[dynamic]u8, s: string) -> u32 {
 	}
 	append(buf, 0)
 	return u32(off)
+}
+
+@(private)
+write_shdr :: proc(buf: []u8, base: int, sh_name, sh_type: u32, sh_flags, sh_addr, sh_offset, sh_size: u64, sh_link, sh_info: u32, sh_addralign, sh_entsize: u64) {
+	d_put_u32(buf, base + 0, sh_name)
+	d_put_u32(buf, base + 4, sh_type)
+	d_put_u64(buf, base + 8, sh_flags)
+	d_put_u64(buf, base + 16, sh_addr)
+	d_put_u64(buf, base + 24, sh_offset)
+	d_put_u64(buf, base + 32, sh_size)
+	d_put_u32(buf, base + 40, sh_link)
+	d_put_u32(buf, base + 44, sh_info)
+	d_put_u64(buf, base + 48, sh_addralign)
+	d_put_u64(buf, base + 56, sh_entsize)
 }
 
 @(private)
@@ -297,7 +324,8 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	if len(image.text) == 0 {
 		return nil, nil, .Empty_Text
 	}
-	if len(image.interpreter) == 0 {
+	shared := image.shared
+	if !shared && len(image.interpreter) == 0 {
 		return nil, nil, .Missing_Interpreter
 	}
 
@@ -341,7 +369,19 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	// their own maximum alignment. Everything lives in one PT_TLS block the
 	// loader allocates below the thread pointer, so a symbol at template
 	// offset `o` has `tpoff = o - tls_base`.
+	//
+	// A shared library cannot know its TLS module offset at link time: its own
+	// thread-local globals are served by the module's mmap-based registry
+	// helper (the template stays ordinary .data), so no PT_TLS is emitted for
+	// them. TLS from archive members is not supported in a shared library yet.
 	tls_own_size := image.tls_template_size
+	if shared {
+		tls_own_size = 0
+		if len(merged.tls) > 0 {
+			append(&diags, "thread-local storage from archive members is not supported in a shared library")
+			return nil, diags[:], .Unsupported_Relocation
+		}
+	}
 	tls_arch_size := len(merged.tls)
 	tls_align := max(max(image.tls_align, int(merged.tls_align)), 1)
 	tls_arch_base := align_up_int(tls_own_size, max(int(merged.tls_align), 1))
@@ -505,8 +545,12 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	defer delete(imports)
 	import_idx := make(map[string]int)
 	defer delete(import_idx)
-	import_idx["__libc_start_main"] = 0
-	append(&imports, "__libc_start_main")
+	if !shared {
+		// The executable's _start stub enters libc through __libc_start_main.
+		// A shared library has no start stub: the loader calls its DT_INIT.
+		import_idx["__libc_start_main"] = 0
+		append(&imports, "__libc_start_main")
+	}
 	data_imports := make([dynamic]string)
 	defer delete(data_imports)
 	data_import_idx := make(map[string]int)
@@ -597,6 +641,40 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	}
 	needed_count := len(needed)
 
+	// ---- Shared-library exports and load-time relocations ----
+	// A shared object is mapped anywhere, so every absolute address stored in
+	// the image needs an R_X86_64_RELATIVE entry: the loader writes
+	// `load_bias + addend`. The program's @(export) symbols are the only
+	// defined names published in .dynsym (everything else stays private, which
+	// is also what keeps one module's runtime symbols from replacing another's).
+	export_buf: [dynamic]elf.Symbol
+	defer delete(export_buf)
+	export_syms: []elf.Symbol
+	export_count := 0
+	relative_count := 0
+	has_textrel := false
+	if shared {
+		syms_buf := &export_buf
+		for sym in image.symbols {
+			if sym.name == "" || sym.binding != .Global || sym.section == .Undefined {
+				continue
+			}
+			append(syms_buf, sym)
+		}
+		export_syms = syms_buf[:]
+		export_count = len(export_syms)
+		for rel in merged.relocs {
+			if rel.rtype == 1 { // R_X86_64_64
+				relative_count += 1
+				if rel.target == .Text {
+					has_textrel = true
+				}
+			}
+		}
+		// Local GOT slots hold absolute addresses of defined symbols.
+		relative_count += len(got_slots)
+	}
+
 	// Keep .bss aligned: pad data so the bss base is aligned for every member.
 	bss_align := int(max(merged.bss_align, 16))
 	for len(merged.data) % bss_align != 0 {
@@ -623,18 +701,35 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	for name, i in data_imports {
 		import_name_offs[import_count + i] = dynstr_add(&dynstr, name)
 	}
+	export_name_offs := make([]u32, export_count)
+	defer delete(export_name_offs)
+	for sym, i in export_syms {
+		export_name_offs[i] = dynstr_add(&dynstr, sym.name)
+	}
+	rpath_off := u32(0)
+	if len(image.rpath) > 0 {
+		rpath_off = dynstr_add(&dynstr, image.rpath)
+	}
 
-	dynsym_count := 1 + import_count + data_count
+	dynsym_count := 1 + import_count + data_count + export_count
 	dynsym_size := dynsym_count * 24
 	nbucket := dynsym_count
 	nchain := dynsym_count
 	hash_size := (2 + nbucket + nchain) * 4
-	rela_size := (import_count + data_count) * 24
+	rela_size := (relative_count + import_count + data_count) * 24
 	got_size := 24 + (import_count + data_count) * 8 // 3 reserved lazy-binding slots, then our slots
+	// 14 common entries plus DT_DEBUG (executable) or DT_INIT (shared), the
+	// terminator, and the optional DT_RUNPATH / DT_TEXTREL.
 	dynamic_entries := needed_count + 16
+	if len(image.rpath) > 0 {
+		dynamic_entries += 1
+	}
+	if shared && has_textrel {
+		dynamic_entries += 1
+	}
 	dynamic_size := dynamic_entries * 16
 	plt_size := import_count * 16
-	start_stub_size := 33
+	start_stub_size := 0 if shared else 33
 
 	// Layout: three PT_LOADs mapped at DYNAMIC_BASE, so a write to .rodata
 	// faults like the reference compiler's output. Headers, interpreter
@@ -643,11 +738,18 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	// it), the dynamic table, data and bss are writable. Each PT_LOAD starts
 	// on a page.
 	rodata_len := len(rodata)
-	n_load := 3 if rodata_len > 0 else 2
+	// A shared object keeps .rodata in the writable segment (see below).
+	n_load := 3 if rodata_len > 0 && !shared else 2
 	n_phdr := n_load + 4 // PT_INTERP, PT_DYNAMIC, PT_TLS (or PT_NULL), PT_GNU_STACK
+	if shared {
+		n_phdr = n_load + 3 // PT_DYNAMIC, PT_TLS (or PT_NULL), PT_GNU_STACK
+	}
 	page := int(PAGE_SIZE_U64)
 	interp_off := 64 + n_phdr * 56 // ELF header + program headers
-	interp_len := len(image.interpreter) + 1
+	interp_len := 0
+	if !shared {
+		interp_len = len(image.interpreter) + 1
+	}
 	dynstr_off := d_align(interp_off + interp_len, 8)
 	dynsym_off := d_align(dynstr_off + len(dynstr), 8)
 	hash_off := d_align(dynsym_off + dynsym_size, 8)
@@ -674,7 +776,13 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	}
 	rodata_off := d_align(text_off + text_len, ro_align)
 	rw_start := d_align(rodata_off + rodata_len, page)
-	got_off := d_align(rw_start, 8)
+	if shared {
+		// .rodata also holds load-time relocations (type-info tables and
+		// static initializers that store absolute addresses), and the loader
+		// cannot write a read-only mapping: keep it in the writable segment.
+		rw_start = rodata_off
+	}
+	got_off := d_align(max(rw_start, rodata_off + rodata_len), 8)
 	dynamic_off := d_align(got_off + got_size, 8)
 	data_align := 16
 	if tls_align > data_align {
@@ -694,7 +802,35 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	bss_off := data_off + data_len
 	mem_size := max(bss_off + bss_size, total)
 
-	buf := make([]u8, total)
+	// A shared object carries a section header table: the loader needs the
+	// exported symbols' st_shndx to be a real section index (it adds the load
+	// bias to st_value unless the index is SHN_ABS), and tools (readelf
+	// --dyn-syms, the issue recipes' export check) read .dynsym/.dynstr
+	// through it. Nothing is loaded from it.
+	shnum := 0
+	shoff := 0
+	shstr_off := 0
+	shstr: [dynamic]u8
+	defer delete(shstr)
+	shname: [10]u32
+	file_total := total
+	if shared {
+		shnum = 10
+		append(&shstr, 0)
+		shname[1] = dynstr_add(&shstr, ".text")
+		shname[2] = dynstr_add(&shstr, ".rodata")
+		shname[3] = dynstr_add(&shstr, ".data")
+		shname[4] = dynstr_add(&shstr, ".dynsym")
+		shname[5] = dynstr_add(&shstr, ".dynstr")
+		shname[6] = dynstr_add(&shstr, ".hash")
+		shname[7] = dynstr_add(&shstr, ".rela.dyn")
+		shname[8] = dynstr_add(&shstr, ".dynamic")
+		shname[9] = dynstr_add(&shstr, ".shstrtab")
+		shoff = d_align(total, 8)
+		shstr_off = shoff + shnum * 64
+		file_total = shstr_off + len(shstr)
+	}
+	buf := make([]u8, file_total)
 
 	// ---- ELF header ----
 	buf[0] = 0x7F
@@ -704,19 +840,19 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	buf[4] = 2 // 64-bit
 	buf[5] = 1 // little endian
 	buf[6] = 1 // version
-	d_put_u16(buf, 16, 2)  // ET_EXEC
-	d_put_u16(buf, 18, 62) // EM_X86_64
+	d_put_u16(buf, 16, 3 if shared else 2) // ET_DYN (shared object) / ET_EXEC
+	d_put_u16(buf, 18, 62)                 // EM_X86_64
 	d_put_u32(buf, 20, 1)
-	d_put_u64(buf, 24, dyn_vaddr(start_off))
-	d_put_u64(buf, 32, 64) // e_phoff
-	d_put_u64(buf, 40, 0)  // e_shoff
+	d_put_u64(buf, 24, u64(0) if shared else dyn_vaddr(start_off))
+	d_put_u64(buf, 32, 64)          // e_phoff
+	d_put_u64(buf, 40, u64(shoff))  // e_shoff
 	d_put_u32(buf, 48, 0)
 	d_put_u16(buf, 52, 64)
 	d_put_u16(buf, 54, 56)
 	d_put_u16(buf, 56, u16(n_phdr))
-	d_put_u16(buf, 58, 0)
-	d_put_u16(buf, 60, 0)
-	d_put_u16(buf, 62, 0)
+	d_put_u16(buf, 58, 64 if shared else 0) // e_shentsize
+	d_put_u16(buf, 60, u16(shnum))
+	d_put_u16(buf, 62, 9 if shared else 0) // e_shstrndx
 
 	// Program headers.
 	ph := 64
@@ -731,8 +867,10 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	// Read-write: GOT, dynamic table, data and bss.
 	write_phdr(buf, ph, 1, 6, u64(rw_start), dyn_vaddr(rw_start), u64(total - rw_start), u64(mem_size - rw_start), PAGE_SIZE_U64)
 	ph += 56
-	write_phdr(buf, ph, 3, 4, u64(interp_off), dyn_vaddr(interp_off), u64(interp_len), u64(interp_len), 1) // PT_INTERP
-	ph += 56
+	if !shared {
+		write_phdr(buf, ph, 3, 4, u64(interp_off), dyn_vaddr(interp_off), u64(interp_len), u64(interp_len), 1) // PT_INTERP
+		ph += 56
+	}
 	write_phdr(buf, ph, 2, 6, u64(dynamic_off), dyn_vaddr(dynamic_off), u64(dynamic_size), u64(dynamic_size), 8) // PT_DYNAMIC
 	ph += 56
 	if tls_size > 0 {
@@ -745,10 +883,12 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	write_phdr(buf, ph, 0x6474E551, 6, 0, 0, 0, 0, 0x10) // PT_GNU_STACK RW
 
 	// Interpreter string.
-	for i in 0 ..< len(image.interpreter) {
-		buf[interp_off + i] = image.interpreter[i]
+	if !shared {
+		for i in 0 ..< len(image.interpreter) {
+			buf[interp_off + i] = image.interpreter[i]
+		}
+		buf[interp_off + len(image.interpreter)] = 0
 	}
-	buf[interp_off + len(image.interpreter)] = 0
 
 	// Dynamic string table.
 	for i in 0 ..< len(dynstr) {
@@ -773,6 +913,33 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 		d_put_u16(buf, entry + 6, 0) // SHN_UNDEF
 		d_put_u64(buf, entry + 8, 0)
 		d_put_u64(buf, entry + 16, 0)
+	}
+	// Exported definitions. The section indices refer to the minimal section
+	// table emitted at the end of a shared object; the loader adds the load
+	// bias to st_value unless st_shndx is SHN_ABS, so the index (not SHN_ABS)
+	// matters even though the sections themselves are never read.
+	for sym, k in export_syms {
+		entry := dynsym_off + (1 + import_count + data_count + k) * 24
+		d_put_u32(buf, entry + 0, export_name_offs[k])
+		buf[entry + 4] = 0x12 if sym.sym_type == .Func else 0x11 // STB_GLOBAL | STT_FUNC/OBJECT
+		buf[entry + 5] = 0
+		shndx: u16 = 1
+		base: u64 = 0
+		switch sym.section {
+		case .Text:
+			shndx = 1
+			base = dyn_vaddr(text_off)
+		case .Rodata:
+			shndx = 2
+			base = dyn_vaddr(rodata_off)
+		case .Data, .Bss:
+			shndx = 3
+			base = dyn_vaddr(data_off)
+		case .Undefined:
+		}
+		d_put_u16(buf, entry + 6, shndx)
+		d_put_u64(buf, entry + 8, base + sym.value)
+		d_put_u64(buf, entry + 16, sym.size)
 	}
 
 	// SysV hash table.
@@ -800,11 +967,20 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 		d_put_u32(buf, chains_off + symidx * 4, u32(cur))
 		d_put_u32(buf, bucket_off, u32(symidx))
 	}
+	for sym, k in export_syms {
+		symidx := 1 + import_count + data_count + k
+		b := int(elf_hash(sym.name) % u32(nbucket))
+		bucket_off := buckets_off + b * 4
+		cur := int(u32(buf[bucket_off + 0]) | (u32(buf[bucket_off + 1]) << 8) | (u32(buf[bucket_off + 2]) << 16) | (u32(buf[bucket_off + 3]) << 24))
+		d_put_u32(buf, chains_off + symidx * 4, u32(cur))
+		d_put_u32(buf, bucket_off, u32(symidx))
+	}
 
-	// GOT slots + JUMP_SLOT relocations.
+	// GOT slots + JUMP_SLOT relocations (after the shared object's RELATIVE
+	// entries, which are filled in while patching below).
 	for i in 0 ..< import_count {
 		slot_vaddr := dyn_vaddr(got_off + 24 + i * 8)
-		rela := rela_off + i * 24
+		rela := rela_off + (relative_count + i) * 24
 		d_put_u64(buf, rela + 0, slot_vaddr)
 		d_put_u64(buf, rela + 8, (u64(i + 1) << 32) | 7) // R_X86_64_JUMP_SLOT
 		d_put_u64(buf, rela + 16, 0)
@@ -812,7 +988,7 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	// GOT slots + GLOB_DAT relocations for imported data symbols.
 	for j in 0 ..< data_count {
 		slot_vaddr := dyn_vaddr(got_off + 24 + (import_count + j) * 8)
-		rela := rela_off + (import_count + j) * 24
+		rela := rela_off + (relative_count + import_count + j) * 24
 		d_put_u64(buf, rela + 0, slot_vaddr)
 		d_put_u64(buf, rela + 8, (u64(1 + import_count + j) << 32) | 6) // R_X86_64_GLOB_DAT
 		d_put_u64(buf, rela + 16, 0)
@@ -835,10 +1011,20 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	dyn_add_entry(buf, dyn_off, &dyn_idx, 10, u64(len(dynstr)))      // DT_STRSZ
 	dyn_add_entry(buf, dyn_off, &dyn_idx, 11, 24)                    // DT_SYMENT
 	dyn_add_entry(buf, dyn_off, &dyn_idx, 20, 7)                     // DT_PLTREL = DT_RELA
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 21, 0)                     // DT_DEBUG
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 23, dyn_vaddr(rela_off))   // DT_JMPREL
+	if shared {
+		dyn_add_entry(buf, dyn_off, &dyn_idx, 12, dyn_vaddr(text_off + image.init_offset)) // DT_INIT
+		if has_textrel {
+			dyn_add_entry(buf, dyn_off, &dyn_idx, 22, 0)                  // DT_TEXTREL
+		}
+	} else {
+		dyn_add_entry(buf, dyn_off, &dyn_idx, 21, 0)                     // DT_DEBUG
+	}
+	if len(image.rpath) > 0 {
+		dyn_add_entry(buf, dyn_off, &dyn_idx, 29, u64(rpath_off))         // DT_RUNPATH
+	}
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 23, dyn_vaddr(rela_off + relative_count * 24)) // DT_JMPREL
 	dyn_add_entry(buf, dyn_off, &dyn_idx, 24, 0)                     // DT_BIND_NOW
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 30, 8)                     // DT_FLAGS = DF_BIND_NOW
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 30, 12 if has_textrel else 8) // DT_FLAGS = DF_BIND_NOW (+ DF_TEXTREL)
 	dyn_add_entry(buf, dyn_off, &dyn_idx, 0, 0)                      // DT_NULL
 
 	// PLT stubs: jmp qword ptr [rip + got_slot].
@@ -855,33 +1041,35 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 		}
 	}
 
-	// _start stub (mimics glibc crt1, calling __libc_start_main@PLT).
-	// 0: xor ebp,ebp; 2: mov r9,rdx; 5: pop rsi; 6: mov rdx,rsp;
-	// 9: and rsp,-16; 13: push rax; 14: push rsp; 15: xor r8d,r8d;
-	// 18: xor ecx,ecx; 20: lea rdi,[rip+main]; 27: call plt0; 32: hlt
-	start_bytes := [?]u8{
-		0x31, 0xED,
-		0x49, 0x89, 0xD1,
-		0x5E,
-		0x48, 0x89, 0xE2,
-		0x48, 0x83, 0xE4, 0xF0,
-		0x50,
-		0x54,
-		0x45, 0x31, 0xC0,
-		0x31, 0xC9,
-		0x48, 0x8D, 0x3D, 0, 0, 0, 0,
-		0xE8, 0, 0, 0, 0,
-		0xF4,
+	if !shared {
+		// _start stub (mimics glibc crt1, calling __libc_start_main@PLT).
+		// 0: xor ebp,ebp; 2: mov r9,rdx; 5: pop rsi; 6: mov rdx,rsp;
+		// 9: and rsp,-16; 13: push rax; 14: push rsp; 15: xor r8d,r8d;
+		// 18: xor ecx,ecx; 20: lea rdi,[rip+main]; 27: call plt0; 32: hlt
+		start_bytes := [?]u8{
+			0x31, 0xED,
+			0x49, 0x89, 0xD1,
+			0x5E,
+			0x48, 0x89, 0xE2,
+			0x48, 0x83, 0xE4, 0xF0,
+			0x50,
+			0x54,
+			0x45, 0x31, 0xC0,
+			0x31, 0xC9,
+			0x48, 0x8D, 0x3D, 0, 0, 0, 0,
+			0xE8, 0, 0, 0, 0,
+			0xF4,
+		}
+		for b, i in start_bytes {
+			buf[start_off + i] = b
+		}
+		main_vaddr := dyn_vaddr(text_off + image.entry_offset)
+		lea_disp := i64(main_vaddr) - i64(dyn_vaddr(start_off + 27))
+		d_put_u32(buf, start_off + 23, u32(i32(lea_disp)))
+		plt0 := dyn_vaddr(plt_off)
+		call_disp := i64(plt0) - i64(dyn_vaddr(start_off + 32))
+		d_put_u32(buf, start_off + 28, u32(i32(call_disp)))
 	}
-	for b, i in start_bytes {
-		buf[start_off + i] = b
-	}
-	main_vaddr := dyn_vaddr(text_off + image.entry_offset)
-	lea_disp := i64(main_vaddr) - i64(dyn_vaddr(start_off + 27))
-	d_put_u32(buf, start_off + 23, u32(i32(lea_disp)))
-	plt0 := dyn_vaddr(plt_off)
-	call_disp := i64(plt0) - i64(dyn_vaddr(start_off + 32))
-	d_put_u32(buf, start_off + 28, u32(i32(call_disp)))
 
 	// Copy merged text/rodata/data.
 	copy(buf[text_off:text_off + text_len], text)
@@ -906,7 +1094,10 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 		tls_base = tls_base,
 	}
 
-	// Initialize local GOT slots with final symbol addresses.
+	// Initialize local GOT slots with final symbol addresses. In a shared
+	// object the slot holds the link-time address and a RELATIVE entry lets
+	// the loader add the load bias.
+	relative_idx := 0
 	for name, slot in got_slots {
 		addr := u64(0)
 		if def, has := merged.symbols[name]; has {
@@ -915,11 +1106,23 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 			addr = dyn_vaddr(got_off)
 		}
 		patch_u64(buf, data_off + slot, addr)
+		if shared {
+			rela := rela_off + relative_idx * 24
+			d_put_u64(buf, rela + 0, dyn_vaddr(data_off + slot))
+			d_put_u64(buf, rela + 8, 8) // R_X86_64_RELATIVE
+			d_put_u64(buf, rela + 16, addr)
+			relative_idx += 1
+		}
 	}
 
 	// Resolve module and archive-member relocations.
 	for rel in merged.relocs {
 		if is_tls_reloc(rel.rtype) {
+			if shared {
+				delete(buf)
+				append(&diags, "thread-local relocation in a shared library is not supported yet")
+				return nil, diags[:], .Unsupported_Relocation
+			}
 			tls_off, tls_have := tls_symbol_offset(&env, rel)
 			if !rel.tls_from_program {
 				tls_off += u64(tls_arch_base)
@@ -1039,7 +1242,21 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 		}
 		switch rel.rtype {
 		case 1: // R_X86_64_64
-			patch_u64(buf, field_off, s + u64(rel.addend))
+			v := s + u64(rel.addend)
+			patch_u64(buf, field_off, v)
+			if shared {
+				// A shared object must not bake in absolute addresses: store
+				// the link-time value and let the loader add its bias. A weak
+				// undefined symbol (s = 0 without a definition) keeps the
+				// zeroed field and its reserved entry stays R_X86_64_NONE.
+				if sym_ok {
+					rela := rela_off + relative_idx * 24
+					d_put_u64(buf, rela + 0, p)
+					d_put_u64(buf, rela + 8, 8) // R_X86_64_RELATIVE
+					d_put_u64(buf, rela + 16, v)
+				}
+				relative_idx += 1
+			}
 		case 2, 4: // PC32, PLT32
 			patch_u32(buf, field_off, u32(i32(i64(s) + rel.addend - i64(p))))
 		case 9, 41, 42: // GOTPCREL, GOTPCRELX, REX_GOTPCRELX
@@ -1054,6 +1271,24 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 			delete(buf)
 			append(&diags, fmt.aprintf("unsupported relocation type %d", rel.rtype))
 			return nil, diags[:], .Unsupported_Relocation
+		}
+	}
+
+	if shared {
+		// 0: null. 1-3: the loaded sections, referenced by exported symbols'
+		// st_shndx. 4-8: the dynamic tables readelf and our own library reader
+		// look up through the section table. 9: the section name table.
+		write_shdr(buf, shoff + 1 * 64, shname[1], 1 /*PROGBITS*/, 0x6 /*ALLOC|EXEC*/, dyn_vaddr(text_off), u64(text_off), u64(text_len), 0, 0, 16, 0)
+		write_shdr(buf, shoff + 2 * 64, shname[2], 1, 0x2 /*ALLOC*/, dyn_vaddr(rodata_off), u64(rodata_off), u64(rodata_len), 0, 0, 16, 0)
+		write_shdr(buf, shoff + 3 * 64, shname[3], 1, 0x3 /*WRITE|ALLOC*/, dyn_vaddr(data_off), u64(data_off), u64(data_len), 0, 0, 16, 0)
+		write_shdr(buf, shoff + 4 * 64, shname[4], 11 /*DYNSYM*/, 0x2, dyn_vaddr(dynsym_off), u64(dynsym_off), u64(dynsym_size), 5, 1, 8, 24)
+		write_shdr(buf, shoff + 5 * 64, shname[5], 3 /*STRTAB*/, 0x2, dyn_vaddr(dynstr_off), u64(dynstr_off), u64(len(dynstr)), 0, 0, 1, 0)
+		write_shdr(buf, shoff + 6 * 64, shname[6], 5 /*HASH*/, 0x2, dyn_vaddr(hash_off), u64(hash_off), u64(hash_size), 4, 0, 8, 4)
+		write_shdr(buf, shoff + 7 * 64, shname[7], 4 /*RELA*/, 0x2, dyn_vaddr(rela_off), u64(rela_off), u64(rela_size), 4, 0, 8, 24)
+		write_shdr(buf, shoff + 8 * 64, shname[8], 6 /*DYNAMIC*/, 0x3, dyn_vaddr(dynamic_off), u64(dynamic_off), u64(dynamic_size), 5, 0, 8, 16)
+		write_shdr(buf, shoff + 9 * 64, shname[9], 3, 0, 0, u64(shstr_off), u64(len(shstr)), 0, 0, 1, 0)
+		for b, i in shstr {
+			buf[shstr_off + i] = b
 		}
 	}
 
