@@ -312,6 +312,7 @@ ew_struct_data :: proc(w: ^[dynamic]u8, sd: Struct_Data) {
 	ew_bool(w, sd.complete)
 	ew_bool(w, sd.is_raw_union)
 	ew_bool(w, sd.is_packed)
+	ew_bool(w, sd.is_simple)
 	ew_int(w, sd.align_override)
 	ew_bool(w, sd.is_bit_field)
 	ew_id(w, sd.bit_backing)
@@ -557,7 +558,7 @@ field_equal :: proc(a, b: Field) -> bool {
 struct_data_equal :: proc(a, b: Struct_Data) -> bool {
 	if len(a.fields) != len(b.fields) || a.size != b.size || a.align != b.align ||
 	   a.complete != b.complete || a.is_raw_union != b.is_raw_union ||
-	   a.is_packed != b.is_packed || a.align_override != b.align_override {
+	   a.is_packed != b.is_packed || a.is_simple != b.is_simple || a.align_override != b.align_override {
 		return false
 	}
 	for i in 0 ..< len(a.fields) {

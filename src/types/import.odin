@@ -167,6 +167,7 @@ er_struct_data :: proc(r: ^Export_Reader) -> Struct_Data {
 	sd.complete = er_bool(r)
 	sd.is_raw_union = er_bool(r)
 	sd.is_packed = er_bool(r)
+	sd.is_simple = er_bool(r)
 	sd.align_override = er_int(r)
 	sd.is_bit_field = er_bool(r)
 	sd.bit_backing = er_id(r)

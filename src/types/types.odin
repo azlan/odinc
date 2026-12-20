@@ -144,6 +144,7 @@ Struct_Data :: struct {
 	complete: bool,
 	is_raw_union: bool,
 	is_packed: bool,
+	is_simple: bool,
 	align_override: int,
 	// `bit_field Backing { ... }`: the storage is one integer of this type
 	// and the fields' bit_offset/bit_width describe the packing.
@@ -153,6 +154,7 @@ Struct_Data :: struct {
 
 Generic_Field :: struct {
 	name: string,
+	name_pos: int,
 	type_expr: ^ast.Type_Expr,
 	is_using: bool,
 	is_subtype: bool,
@@ -163,6 +165,7 @@ Generic_Struct_Info :: struct {
 	name: string,
 	is_raw_union: bool,
 	is_packed: bool,
+	is_simple: bool,
 	align_val: int,
 	min_field_align_val: int,
 	max_field_align_val: int,

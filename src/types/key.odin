@@ -324,6 +324,8 @@ write_key :: proc(b: ^strings.Builder, t: ^Table, id: ID, info: Info, memo: ^Key
 		key_write_bool(b, sd.is_raw_union)
 		strings.write_byte(b, '/')
 		key_write_bool(b, sd.is_packed)
+		strings.write_byte(b, '/')
+		key_write_bool(b, sd.is_simple)
 	case .Union:
 		ud := &t.unions[info.union_index]
 		strings.write_string(b, "un:")
@@ -569,7 +571,8 @@ type_equal_memo :: proc(ta: ^Table, a_id: ID, tb: ^Table, b_id: ID, memo: ^map[T
 				bs := tb.structs[bi.struct_index]
 				ok = len(as.fields) == len(bs.fields) && as.size == bs.size && as.align == bs.align &&
 				     as.complete == bs.complete && as.is_raw_union == bs.is_raw_union &&
-				     as.is_packed == bs.is_packed && as.align_override == bs.align_override
+				     as.is_packed == bs.is_packed && as.is_simple == bs.is_simple &&
+				     as.align_override == bs.align_override
 				if ok {
 					for af, i in as.fields {
 						bf := bs.fields[i]

@@ -63,6 +63,7 @@ Payload :: struct {
 	complete:       bool,
 	is_raw_union:   bool,
 	is_packed:      bool,
+	is_simple:      bool,
 	align_override: int,
 	is_bit_field:   bool,
 	bit_backing:    Ref,
@@ -241,6 +242,7 @@ ew_record :: proc(w: ^[dynamic]u8, t: ^Table, id: ID, memo: ^Key_Memo) {
 		ew_bool(w, sd.complete)
 		ew_bool(w, sd.is_raw_union)
 		ew_bool(w, sd.is_packed)
+		ew_bool(w, sd.is_simple)
 		ew_int(w, sd.align_override)
 		ew_bool(w, sd.is_bit_field)
 		ew_ref(w, t, sd.bit_backing, memo)
@@ -510,6 +512,7 @@ er_record_payload :: proc(r: ^Export_Reader, key: string) -> Record {
 		rec.payload.complete = er_bool(r)
 		rec.payload.is_raw_union = er_bool(r)
 		rec.payload.is_packed = er_bool(r)
+		rec.payload.is_simple = er_bool(r)
 		rec.payload.align_override = er_int(r)
 		rec.payload.is_bit_field = er_bool(r)
 		rec.payload.bit_backing = er_ref(r)
@@ -754,6 +757,7 @@ materialize_record :: proc(ii: ^Interface_Import, rec: ^Record) -> ID {
 			sd.complete = rec.payload.complete
 			sd.is_raw_union = rec.payload.is_raw_union
 			sd.is_packed = rec.payload.is_packed
+			sd.is_simple = rec.payload.is_simple
 			sd.align_override = rec.payload.align_override
 			sd.is_bit_field = rec.payload.is_bit_field
 			if bb := resolve_ref(ii, rec.payload.bit_backing); bb != INVALID {
