@@ -711,6 +711,119 @@ ODIN_EOF
 	pass=$((pass + 1))
 }
 
+# A C object may call the compiler-rt/libgcc helpers the runtime defines with
+# "__" link names (__extendhfsf2 for a _Float16->float conversion, for
+# example). The official compiler keeps those runtime procedures as external
+# symbols, so the C object resolves them against the Odin program; odinc must
+# emit them as linker roots even though no Odin code names them.
+f16_runtime_helpers() {
+	local name="f16_runtime_helpers"
+	if ! command -v cc >/dev/null 2>&1; then
+		echo "ok   $name (skipped: cc not found)"
+		return
+	fi
+	cat > "$TMP/$name.c" <<'CEOF'
+typedef _Float16 h16;
+float h_to_f(h16 h) { return (float)h; }
+h16 f_to_h(float f) { return (h16)f; }
+int h_eq(h16 a, h16 b) { return a == b; }
+CEOF
+	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
+		echo "FAIL $name: C compile failed" >&2
+		cat "$TMP/$name.ccerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	cat > "$TMP/$name.odin" <<ODIN_EOF
+package main
+
+foreign import cobj "$name.o"
+
+foreign cobj {
+	h_to_f :: proc(h: f16) -> f32 ---
+	f_to_h :: proc(f: f32) -> f16 ---
+	h_eq :: proc(a, b: f16) -> i32 ---
+}
+
+main :: proc() -> int {
+	if h_to_f(1.5) != 1.5 { return 1 }
+	if f_to_h(2.5) != 2.5 { return 2 }
+	if h_eq(1.5, 1.5) != 1 { return 3 }
+	if h_eq(1.5, 2.5) != 0 { return 4 }
+	return 0
+}
+ODIN_EOF
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (runtime f16 helpers resolve for a C object)"
+	pass=$((pass + 1))
+}
+
+# `proc "com"` is the Itanium C++ method ABI on Linux: `this` is an ordinary
+# first argument and there is no implicit context parameter, so the procedure
+# is directly callable as a C function pointer.
+com_convention_callback() {
+	local name="com_convention_callback"
+	if ! command -v cc >/dev/null 2>&1; then
+		echo "ok   $name (skipped: cc not found)"
+		return
+	fi
+	cat > "$TMP/$name.c" <<'CEOF'
+typedef int (*com_cb)(int);
+int c_call_com(com_cb f, int x) { return f(x); }
+CEOF
+	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
+		echo "FAIL $name: C compile failed" >&2
+		cat "$TMP/$name.ccerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	cat > "$TMP/$name.odin" <<ODIN_EOF
+package main
+
+foreign import cobj "$name.o"
+
+foreign cobj {
+	c_call_com :: proc(f: proc "com" (x: i32) -> i32, x: i32) -> i32 ---
+}
+
+plus_one :: proc "com" (x: i32) -> i32 {
+	return x + 1
+}
+
+main :: proc() -> int {
+	if c_call_com(plus_one, 41) != 42 { return 1 }
+	return 0
+}
+ODIN_EOF
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (com convention has no context parameter)"
+	pass=$((pass + 1))
+}
+
 # Stack-argument layout of the C ABI: each stack argument is aligned to its
 # natural alignment (16 for an aggregate holding __int128, 64 for an
 # over-aligned struct), and a 16-byte struct whose second eightbyte is pure
@@ -742,6 +855,11 @@ double aln64_ex(long a,long b,long c,long d,long e,long f,long o,
 	return next;
 }
 int aln16_chk(aln16t s) { return (s.a == 3 && s.b == 10) ? 0 : 1; }
+typedef struct __attribute__((packed)) { signed char a; int b; long c; } pk13;
+int pk13_chk(pk13 s) { return (s.a == 3 && s.b == 10 && s.c == 17) ? 0 : 1; }
+pk13 pk13_ret(void) { pk13 s; s.a = 3; s.b = 10; s.c = 17; return s; }
+extern pk13 o_pk13_ret(void);
+int pk13_back(void) { pk13 r = o_pk13_ret(); return (r.a == 3 && r.b == 10 && r.c == 17) ? 0 : 1; }
 CEOF
 	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
 		echo "FAIL $name: C compile failed" >&2
@@ -755,6 +873,7 @@ package main
 Wide16 :: struct { a: [1]i128 }
 Aln64 :: struct #align(64) { a: i8, b: i32 }
 Aln16 :: struct #align(16) { a: i8, b: i32 }
+Pk13 :: struct #packed { a: i8, b: i32, c: i64 }
 
 foreign import cobj "$name.o"
 
@@ -762,12 +881,29 @@ foreign cobj {
 	wide_ex :: proc(a,b,c,d,e,f,o: i64, g,h,i,j,k,l,m,n: f64, s: Wide16, next: f64) -> f64 ---
 	aln64_ex :: proc(a,b,c,d,e,f,o: i64, g,h,i,j,k,l,m,n: f64, s: Aln64, next: f64) -> f64 ---
 	aln16_chk :: proc(s: Aln16) -> i32 ---
+	pk13_chk :: proc(s: Pk13) -> i32 ---
+	pk13_ret :: proc() -> Pk13 ---
+	pk13_back :: proc() -> i32 ---
+}
+
+// A packed struct has unaligned fields, so the SysV classifier calls it
+// MEMORY: on the stack as an argument and through a hidden pointer as a
+// result. The C side and the Odin side must agree in both directions,
+// including when C calls back into the exported procedure.
+@(export)
+o_pk13_ret :: proc() -> Pk13 {
+	return Pk13{3, 10, 17}
 }
 
 main :: proc() -> int {
 	if wide_ex(1,2,3,4,5,6,7, 1,2,3,4,5,6,7,8, Wide16{a = {3}}, 7) != 7 { return 1 }
 	if aln64_ex(1,2,3,4,5,6,7, 1,2,3,4,5,6,7,8, Aln64{a = 3, b = 10}, 7) != 7 { return 2 }
 	if aln16_chk(Aln16{a = 3, b = 10}) != 0 { return 3 }
+	s13 := Pk13{3, 10, 17}
+	if pk13_chk(s13) != 0 { return 4 }
+	r13 := pk13_ret()
+	if r13.a != 3 || r13.b != 10 || r13.c != 17 { return 5 }
+	if pk13_back() != 0 { return 6 }
 	return 0
 }
 ODIN_EOF
@@ -784,7 +920,7 @@ ODIN_EOF
 		fail=$((fail + 1))
 		return
 	fi
-	echo "ok   $name (stack argument alignment and NO_CLASS eightbytes)"
+	echo "ok   $name (stack argument alignment, NO_CLASS eightbytes, MEMORY-class packed structs)"
 	pass=$((pass + 1))
 }
 
@@ -812,6 +948,12 @@ v4f c_take_sv4f(long a, long b, long c, long d, long e, long f, sv4f s, double n
 }
 double c_mixedv_sum(mixedv m) { return (double)m.a + (double)m.b + (double)m.v[3]; }
 twovec c_id_twovec(twovec t) { return t; }
+twovec c_make_twovec(void) { twovec t; t.a = (v4f){1, 2, 3, 4}; t.b = (v4f){5, 6, 7, 8}; return t; }
+typedef short v2s __attribute__((vector_size(4)));
+typedef int v8i __attribute__((vector_size(32)));
+long c_v2s_sum(v2s s) { return (long)s[0] + (long)s[1]; }
+v2s c_v2s_ret(void) { v2s s = {3, 10}; return s; }
+long c_v8i_sum(v8i s) { long r = 0; for (int i = 0; i < 8; i++) r += s[i]; return r; }
 CEOF
 	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
 		echo "FAIL $name: C compile failed" >&2
@@ -824,6 +966,10 @@ package main
 
 V4F :: #simd[4]f32
 V2D :: #simd[2]f64
+// A sub-eightbyte vector is INTEGER class (one GPR), not SSE.
+V2S :: #simd[2]i16
+// A 32-byte vector is MEMORY class as an argument.
+V8I :: #simd[8]i32
 SV4F :: struct { v: V4F }
 MixedV :: struct { a: f32, v: V4F, b: i64 }
 TwoVec :: struct { a: V4F, b: V4F }
@@ -837,6 +983,10 @@ foreign cobj {
 	c_take_sv4f :: proc(a,b,c,d,e,f: i64, s: SV4F, next: f64) -> V4F ---
 	c_mixedv_sum :: proc(m: MixedV) -> f64 ---
 	c_id_twovec :: proc(t: TwoVec) -> TwoVec ---
+	c_make_twovec :: proc() -> TwoVec ---
+	c_v2s_sum :: proc(s: V2S) -> i64 ---
+	c_v2s_ret :: proc() -> V2S ---
+	c_v8i_sum :: proc(s: V8I) -> i64 ---
 }
 
 main :: proc() -> int {
@@ -852,6 +1002,19 @@ main :: proc() -> int {
 	tv := TwoVec{a = V4F{1,2,3,4}, b = V4F{5,6,7,8}}
 	rtv := c_id_twovec(tv)
 	if rtv.a != tv.a || rtv.b != tv.b { return 6 }
+	if c_v2s_sum(V2S{3, 10}) != 13 { return 7 }
+	// Vector operands compare through their byte image (a compound literal is
+	// not a valid comparison operand).
+	got2 := transmute([2]i16)c_v2s_ret()
+	want2 := [2]i16{3, 10}
+	if got2 != want2 { return 8 }
+	if c_v8i_sum(V8I{3, 10, 17, 24, 31, 38, 45, 52}) != 220 { return 9 }
+	// A 32-byte, 16-aligned struct comes back through a hidden pointer: the
+	// result buffer must be aligned for the vector stores the C side does.
+	wa := V4F{1, 2, 3, 4}
+	wb := V4F{5, 6, 7, 8}
+	mt := c_make_twovec()
+	if mt.a != wa || mt.b != wb { return 10 }
 	return 0
 }
 ODIN_EOF
@@ -868,7 +1031,7 @@ ODIN_EOF
 		fail=$((fail + 1))
 		return
 	fi
-	echo "ok   $name (SSEUP shares the lower XMM register)"
+	echo "ok   $name (SSEUP shares the lower XMM register, small vectors are INTEGER, wide vectors are MEMORY)"
 	pass=$((pass + 1))
 }
 
@@ -2612,8 +2775,10 @@ static_build_without_tools
 dynamic_build_without_tools
 export_c_callback
 export_c_data
+com_convention_callback
 foreign_multi_return
 f16_c_abi
+f16_runtime_helpers
 abi_stack_layout
 abi_vector_packing
 bit_field_c_abi
@@ -6917,6 +7082,57 @@ else
 	echo "ok   odinc_test_mode_runner_failures (nonzero exit)"
 	pass=$((pass + 1))
 fi
+# A test file's package need not be `main`: the official `odin test x.odin -file`
+# accepts any package name and synthesizes the runner in the same package.
+cat > "$TEST_MODE_DIR/pkgname.odin" <<'EOF'
+package not_main
+import "core:testing"
+@(test)
+test_pkg_name :: proc(t: ^testing.T) {
+	testing.expect(t, true)
+}
+EOF
+if odinc_bin test "$TEST_MODE_DIR/pkgname.odin" -o "$TEST_MODE_DIR/pkgname_bin" >/dev/null 2>&1; then
+	echo "ok   odinc_test_mode_non_main_package (exit 0)"
+	pass=$((pass + 1))
+else
+	echo "FAIL odinc_test_mode_non_main_package: expected exit 0" >&2
+	fail=$((fail + 1))
+fi
+
+# -define:NAME=VALUE feeds #config: bool, integer and string values, in
+# constant position and in `when` conditions (file scope and procedure scope).
+# An undefined name keeps its default.
+cat > "$TEST_MODE_DIR/defines.odin" <<'EOF'
+package main
+A :: #config(A, false)
+B :: #config(B, 0)
+C :: #config(C, "default")
+D :: #config(D, 7)
+when #config(GATE, false) {
+	gated: int = 5
+}
+main :: proc() {
+	when #config(A, false) {
+	} else {
+		panic("when #config did not see -define:A=true")
+	}
+	if !A { panic("bool define") }
+	if B != 42 { panic("int define") }
+	if C != "hello" { panic("string define") }
+	if D != 7 { panic("undefined define must keep the default") }
+	if gated != 5 { panic("file-scope when #config") }
+}
+EOF
+if odinc_bin build "$TEST_MODE_DIR/defines.odin" -define:A=true -define:B=42 -define:C=hello -define:GATE=true -o "$TEST_MODE_DIR/defines_bin" >/dev/null 2>&1 \
+	&& timeout 10 "$TEST_MODE_DIR/defines_bin" >/dev/null 2>&1; then
+	echo "ok   odinc_define_config"
+	pass=$((pass + 1))
+else
+	echo "FAIL odinc_define_config: -define did not reach #config" >&2
+	fail=$((fail + 1))
+fi
+
 # Splicing a multi-return callee must zero-initialize the caller locals it
 # creates: a named result left unset on an early-return path has to read as
 # zero, not as the previous iteration's value. The same call site reuses the
@@ -14781,6 +14997,12 @@ package dep
 Holder :: struct { v: int }
 
 lookup :: proc(k: int) -> int {
+	// A @static local is a package-private global whose replay record cannot
+	// be validated from a pruned interface, so the attempt must abort and
+	// retry from source. (A plain map body is not enough anymore: its map
+	// info type resolves in the checked program and the replay succeeds.)
+	@static calls := 0
+	calls += 1
 	m := map[int]int{1 = 2, 3 = 4}
 	return m[k]
 }

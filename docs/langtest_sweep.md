@@ -810,10 +810,26 @@ is not part of official CI.
 
 ### tests/abi
 
-- Corpus: `@(export)` (and exported globals) is unimplemented, so C cannot call
-  back into Odin. The 229 generated tests cannot link.
-- `com.odin`: builds, but `odin_calls_cpp` reports 16 failed checks and the
-  process segfaults afterwards (C++ `this`/method ABI).
+PASS: the generated corpus now builds and runs under odinc with all 229 tests
+passing, matching the oracle (`Finished 229 tests ... All tests were successful.`),
+and `com.odin` passes its 3 tests too. Invocation (from the generated tree):
+
+```sh
+ODIN_ROOT=/home/server/code/Odin odinc test abi_corpus.odin -define:ODIN_TEST_FANCY=false \
+    -file -vet -strict-style -ignore-unused-defineables -microarch:x86-64 \
+    -define:ABI_TIER_GNU=true -define:ABI_TIER_F16=true \
+    -define:ABI_TIER_I128=true -define:ABI_TIER_COMPLEX=true
+```
+
+What had to be fixed: `-define:NAME=VALUE` (folded into `#config` while
+lowering), any package name in single-file test mode, the runtime's `__` link
+name helpers (compiler-rt/libgcc symbols such as `__extendhfsf2`) as linker
+roots so C objects resolve them, `__ODIN_LLVM_F16_SUPPORTED` = true on Linux
+amd64 (the runtime's f16 helper signatures), `proc "com"` being C-like (no
+context parameter), and the SysV classifier: aggregates with unaligned fields
+are MEMORY class (stack argument, hidden result pointer), sub-eightbyte vectors
+are INTEGER class, 32/64-byte vector returns use consecutive XMM registers, and
+frame temporaries are aligned for XMM/over-aligned values.
 
 ## Full tests/issues table
 
