@@ -1233,3 +1233,24 @@ enum/union rule (only a struct-field comparison the reference does not accept)
 
 e2e: `compile_time_assert`, `compile_time_assert_false`,
 `compile_time_assert_message`.
+
+### Round 48 (#soa runtime representation)
+
+The remaining #soa representation bugs from `tests/internal/test_unroll.odin`
+and the #soa_split family (2026-12-20):
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 1 | `for v in soa[i]` (an element of an `#soa` array, e.g. `dyn[1]` of `#soa[dynamic][4]int`) | the range desugar assumed an index into an #soa collection is a pointer into it and synthesized `(*iter)[k]`; the indexed result is the element value, so the deref was rejected (`cannot dereference value of type [4]int`) | drop that assumption: an element of an #soa array iterates like a plain array (value copy; `&` loops still index the real columns through the element lvalue) |
+| 2 | `q == &d[i]` for `q := &p` from `for &p in d` | `#soa^` pointer equality compared the addresses of the two operand temporaries (always different); the header words were never compared | compare both header words (base and index) for `==`/`!=`; nil comparison stays base-only |
+| 3 | `s[2].pos = {...}`, `s[2].col.yx = ...`, `s[2].col += 1` | a field of an #soa element spanning several leaf columns has no single address: the lvalue path gathered it into a temp and every write went to the temp | scatter the temp back to the columns after the write (plain aggregate, compound array/simd, multi-lane swizzle) |
+| 4 | `s[2].col[j] = 99` (runtime lane) | a runtime lane into a split field was resolved as if the columns were evenly spaced (page staggering and mixed column sizes break that) | dispatch on the lane to each column's real address, with lane bounds checks |
+| 5 | `C.id`, `C[0]` for `C :: #soa[2]SP{...}` with `#soa_split` fields | the constant #soa aggregate initializer and `decode_const_value_expr` mapped struct fields one-to-one onto SOA columns; a split field owns several columns, so the image was written and read at the wrong columns | map each struct field's byte range onto the leaves covering it |
+
+e2e: `soa_range_array_elem`, `soa_pointer_equality`, `soa_split_field_writes`,
+`soa_range_and_pointer_ssa` (SSA backend, may fall back to the direct emitter).
+
+Remaining: ref iteration over a multi-leaf field (`for &x in s[3].col`, one
+expect in `test_soa_split_fields`), and multi-leaf field access through a
+`#soa^` pointer (a pre-existing latent bug: `sp.pos` reads garbage and
+`sp.pos.x = 4` can fault).

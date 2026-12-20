@@ -12181,23 +12181,26 @@ main :: proc() -> int {
 	got: [4]int
 	i := 0
 	for v in fixed[1] { got[i] = v; i += 1 }
-	if got != [4]int{10, 11, 12, 13} { return 1 }
+	want := [4]int{10, 11, 12, 13}
+	if got != want { return 1 }
 
 	for &v, j in fixed[1] { v += j }
-	if fixed[1] != [4]int{10, 12, 14, 16} { return 2 }
+	want = [4]int{10, 12, 14, 16}
+	if fixed[1] != want { return 2 }
 	if fixed.x[1] != 10 || fixed.w[1] != 16 { return 3 }
 
 	p := &fixed
 	for &v in p[1] { v *= 2 }
-	if fixed[1] != [4]int{20, 24, 28, 32} { return 4 }
+	want = [4]int{20, 24, 28, 32}
+	if fixed[1] != want { return 4 }
 
-	dyn: #soa[dynamic]Pair
+	dyn, _ := make(#soa[dynamic][4]int, 2)
 	defer delete(dyn)
-	append(&dyn, Pair{1, 2})
-	append(&dyn, Pair{3, 4})
+	dyn[0] = {1, 2, 3, 4}
+	dyn[1] = {5, 6, 7, 8}
 	sum := 0
-	for x, k in dyn[1] { sum += x.a + x.b + k }
-	if sum != 3 + 4 + 1 { return 5 }
+	for x, k in dyn[1] { sum += x + k }
+	if sum != 5 + 6 + 7 + 8 + 0 + 1 + 2 + 3 { return 5 }
 	return 42
 }'
 
@@ -12258,6 +12261,26 @@ main :: proc() -> int {
 	c0 := SP{{1, 2, 3}, {7, 8, 9, 10}, 11}
 	if C[0] != c0 { return 5 }
 	if C[1].id != 12 { return 6 }
+	return 42
+}'
+
+# The same #soa element iteration and pointer identity under the SSA backend
+# (it may fall back to the direct emitter; the results must not differ).
+build_and_run_ssa soa_range_and_pointer_ssa 42 'package main
+
+Pair :: struct { a, b: int }
+
+main :: proc() -> int {
+	d: #soa[5]Pair
+	for i in 0..<5 { d[i] = Pair{i, 10*i} }
+	ptrs: [5]#soa^#soa[5]Pair
+	for &p, i in d { ptrs[i] = &p }
+	for q, i in ptrs { if q != &d[i] { return 1 } }
+	arr: #soa[2][4]int
+	arr[0] = {1, 2, 3, 4}
+	sum := 0
+	for x, j in arr[0] { sum += x*10 + j }
+	if sum != (1+2+3+4)*10 + 0+1+2+3 { return 2 }
 	return 42
 }'
 
