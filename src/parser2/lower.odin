@@ -1752,8 +1752,16 @@ collect_struct_poly_names :: proc(l: ^Lower, sd: ^ast.Struct_Decl) {
 		collect_type_poly_names(f.type_expr, &extra)
 	}
 	if len(extra) > 0 {
-		sd.poly_names = extra[:]
+		merged := make([dynamic]string, 0, len(sd.poly_names) + len(extra))
+		for n in sd.poly_names { append(&merged, n) }
+		for n in extra {
+			found := false
+			for m in merged { if m == n { found = true; break } }
+			if !found { append(&merged, n) }
+		}
+		sd.poly_names = merged[:]
 	}
+	delete(extra)
 }
 
 collect_union_poly_names :: proc(l: ^Lower, ud: ^ast.Union_Decl) {
@@ -1762,8 +1770,16 @@ collect_union_poly_names :: proc(l: ^Lower, ud: ^ast.Union_Decl) {
 		collect_type_poly_names(v, &extra)
 	}
 	if len(extra) > 0 {
-		ud.poly_names = extra[:]
+		merged := make([dynamic]string, 0, len(ud.poly_names) + len(extra))
+		for n in ud.poly_names { append(&merged, n) }
+		for n in extra {
+			found := false
+			for m in merged { if m == n { found = true; break } }
+			if !found { append(&merged, n) }
+		}
+		ud.poly_names = merged[:]
 	}
+	delete(extra)
 }
 
 // lower_file_expr_stmt drops file-scope `#assert(...)` expressions like the

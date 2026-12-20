@@ -853,6 +853,14 @@ nested_const_marker :: proc(l: ^Lower, n: ^Node, count: int) -> ^ast.Stmt {
 			l.force_array_lit = const_prefix_is_compound(l, n.list2[i])
 			cd.expr = lower_expr_heaproot(l, n.list2[i])
 			l.force_array_lit = saved_force
+			// The constant is hoisted to file scope, so references to nested
+			// procedures declared earlier in this body must name the hoisted
+			// procedures (the local aliases are not in scope there).
+			if cd.expr != nil && l.helper.nested_proc_names != nil {
+				for from_n, to_n in l.helper.nested_proc_names {
+					rewrite_expr_self_refs(cd.expr, from_n, to_n)
+				}
+			}
 			if cd.expr != nil && cd.expr.kind == .Ternary && cd.expr.left != nil {
 				if when_cond_parse_time_safe(&l.helper, cd.expr.left) {
 					if eval_when_cond(&l.helper, cd.expr.left) {

@@ -9535,7 +9535,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 					return false
 				}
 				for v in udata.variants {
-					if v == val.type {
+					if v == val.type || (types.kind_of(env.tt, v) == .Procedure && types.kind_of(env.tt, val.type) == .Procedure && same_proc_signature(env.tt, v, val.type)) {
 						variant = v
 						break
 					}
@@ -36468,6 +36468,44 @@ expr_mentions_proc :: proc(e: ^ast.Expr, program: ^checked.Program) -> bool {
 // True if the expression contains a call to a user procedure (constant-
 // foldable builtin calls such as len/min/size_of are handled by
 // const_eval and resolve successfully, so they never reach the diag).
+// True when `e` names a generic procedure template (directly or as a callee):
+// its value can only be materialized by the checker, so a global initializer
+// containing one is deferred to the synthetic runtime init procedure.
+@(private)
+expr_refs_generic_template :: proc(e: ^ast.Expr, templates: []Generic_Template) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Ident || e.kind == .Call {
+		name_gt := e.name
+		if name_gt == "" && e.left != nil {
+			name_gt = e.left.name
+		}
+		if name_gt != "" {
+			for t_gt in templates {
+				if same_base_name(t_gt.decl.name, name_gt) {
+					return true
+				}
+			}
+		}
+	}
+	if expr_refs_generic_template(e.left, templates) || expr_refs_generic_template(e.right, templates) || expr_refs_generic_template(e.low, templates) || expr_refs_generic_template(e.high, templates) {
+		return true
+	}
+	for a_gt in e.args {
+		if expr_refs_generic_template(a_gt, templates) {
+			return true
+		}
+	}
+	for a_gt2 in e.key_exprs {
+		if expr_refs_generic_template(a_gt2, templates) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
 expr_has_proc_call :: proc(e: ^ast.Expr, program: ^checked.Program) -> bool {
 	if e == nil {
 		return false
@@ -40395,6 +40433,20 @@ types.add_alias(&program.types, cd.name, tid)
 			buf := make([]u8, size)
 			nd_agg := len(diags.items)
 			if !eval_aggregate_into_global(&const_env, gd.expr, g.type, buf, 0, &program, i) {
+				if expr_refs_generic_template(gd.expr, templates[:]) {
+					// A generic procedure value can only be specialized by
+					// the checker: initialize this global at startup instead.
+					resize(&diags.items, nd_agg)
+					delete(buf)
+					append_fast(&dyn_global_indices, i)
+					append_fast(&dyn_global_exprs, gd.expr)
+					if program.dyn_globals == nil {
+						program.dyn_globals = make(map[int]bool)
+					}
+					program.dyn_globals[i] = true
+					g.zero_initialized = true
+					continue
+				}
 				if len(diags.items) == nd_agg {
 					if expr_has_proc_call(gd.expr, &program) {
 						diag.add(diags, gd.pos, "procedure calls are not allowed in constant expressions")
@@ -40518,6 +40570,20 @@ types.add_alias(&program.types, cd.name, tid)
 			buf := make([]u8, size)
 			nd_agg := len(diags.items)
 			if !eval_aggregate_into_global(&const_env, gd.expr, g.type, buf, 0, &program, i) {
+				if expr_refs_generic_template(gd.expr, templates[:]) {
+					// A generic procedure value can only be specialized by
+					// the checker: initialize this global at startup instead.
+					resize(&diags.items, nd_agg)
+					delete(buf)
+					append_fast(&dyn_global_indices, i)
+					append_fast(&dyn_global_exprs, gd.expr)
+					if program.dyn_globals == nil {
+						program.dyn_globals = make(map[int]bool)
+					}
+					program.dyn_globals[i] = true
+					g.zero_initialized = true
+					continue
+				}
 				if len(diags.items) == nd_agg {
 					if expr_has_proc_call(gd.expr, &program) {
 						diag.add(diags, gd.pos, "procedure calls are not allowed in constant expressions")
