@@ -5232,6 +5232,55 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// SSEUP aggregates between SSA procedures: a 16-byte vector struct
+		// is SSE + SSEUP in one XMM register as an argument and as a result,
+		// and a struct with a vector member at a non-zero offset exercises
+		// the merge with a leading scalar eightbyte.
+		"sseup_aggregate_abi",
+		`package main
+SV :: struct { v: #simd[2]f64 }
+FV :: struct { a: f32, v: #simd[2]f64 }
+
+scale :: #force_no_inline proc(s: SV, k: f64) -> SV {
+	return SV{{s.v[0] * k, s.v[1] * k}}
+}
+
+mix :: #force_no_inline proc(f: FV, d: f64) -> FV {
+	return FV{f.a + f32(d), {f.v[0] + d, f.v[1] - d}}
+}
+
+probe :: #force_no_inline proc() -> int {
+	s := scale(SV{{1.5, 2.5}}, 2.0)
+	if s.v[0] != 3.0 || s.v[1] != 5.0 { return 1 }
+	f := mix(FV{1.0, {2.0, 3.0}}, 0.5)
+	if f.a != 1.5 || f.v[0] != 2.5 || f.v[1] != 2.5 { return 2 }
+	return 42
+}
+
+main :: proc() -> int { return probe() }`,
+	},
+	{
+		// Foreign (C ABI) multiple results from a libc function: ldiv_t is
+		// {long quot; long rem;}, two INTEGER eightbytes returned in
+		// rax:rdx. The SSA path stages the C tuple image and scatters each
+		// result into its Odin slot.
+		"foreign_multi_ldiv",
+		`package main
+foreign import libc "system:c"
+foreign libc {
+	ldiv :: proc(a, b: i64) -> (i64, i64) ---
+}
+
+probe :: #force_no_inline proc() -> int {
+	q, r := ldiv(100, 7)
+	if q != 14 || r != 2 { return 1 }
+	q2, r2 := ldiv(-9, 2)
+	if q2 != -4 || r2 != -1 { return 2 }
+	return 42
+}
+
+main :: proc() -> int { return probe() }`,
+
 		// Struct keys: the map info's hasher/equal are backend-generated
 		// helpers over the key type (a struct with padding and a string
 		// field), and type_hasher_proc(K) in user code shares the same

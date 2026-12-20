@@ -522,6 +522,12 @@ S_big c_big(void) { S_big s = {1, 2, 3, 4, 5}; return s; }
 
 typedef struct { uint64_t a; float b; float c; } S_u64_f32_f32;
 S_u64_f32_f32 c_u64_f32_f32(void) { S_u64_f32_f32 s = {0xDEADBEEFCAFEBABEull, 2.5f, 3.5f}; return s; }
+
+typedef double v2d __attribute__((vector_size(16)));
+typedef struct { v2d v; } SV2D;
+typedef struct { v2d v; uint32_t b; } S_v_u32;
+SV2D c_sv2d(void) { SV2D s; s.v[0] = 1.25; s.v[1] = 2.5; return s; }
+S_v_u32 c_v_u32(void) { S_v_u32 s; s.v[0] = 1.25; s.v[1] = 2.5; s.b = 7; return s; }
 CEOF
 	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
 		echo "FAIL $name: C compile failed" >&2
@@ -548,7 +554,12 @@ foreign cobj {
 	c_3xu64       :: proc() -> (u64, u64, u64) ---
 	c_big         :: proc() -> (u64, u32, u32, u32, u32) ---
 	c_u64_f32_f32 :: proc() -> (u64, f32, f32) ---
+	c_sv2d        :: proc() -> (V16, Empty) ---
+	c_v_u32       :: proc() -> (V16, u32) ---
 }
+
+V16 :: struct { v: #simd[2]f64 }
+Empty :: struct {}
 
 main :: proc() -> int {
 	a, b := c_u64_u32()
@@ -577,6 +588,14 @@ main :: proc() -> int {
 	if y != 1 || z != 2 || aa != 3 || bb != 4 || cc != 5 { return 12 }
 	dd, ee, ff := c_u64_f32_f32()
 	if dd != 0xDEADBEEFCAFEBABE || ee != 2.5 || ff != 3.5 { return 13 }
+	// SSEUP in a register tuple: the 16-byte vector is SSE + SSEUP in XMM0
+	// (the empty second result adds no eightbyte).
+	gg, _ := c_sv2d()
+	if gg.v[0] != 1.25 || gg.v[1] != 2.5 { return 14 }
+	// SSEUP inside a MEMORY-class tuple: the callee writes the C image
+	// through the hidden pointer and each result is scattered from it.
+	hh, hb := c_v_u32()
+	if hh.v[0] != 1.25 || hh.v[1] != 2.5 || hb != 7 { return 15 }
 	return 0
 }
 ODIN_EOF
@@ -593,11 +612,18 @@ ODIN_EOF
 		fail=$((fail + 1))
 		return
 	fi
-	# The SSA backend falls back to the direct emitter for foreign calls; the
-	# result must still be identical.
-	if ! odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
+	# The SSA backend lowers the C tuple return (registers, SSE/SSEUP and the
+	# hidden pointer for MEMORY-class tuples) itself; main must really be
+	# SSA-emitted, not silently fell back to the direct emitter.
+	if ! ODINC_DEBUG_SSA=1 ODINC_DEBUG_SSA_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -no-cache -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
 		echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/$name-ssa.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if ! grep -q "ssa emit: main" "$TMP/$name-ssa.err"; then
+		echo "FAIL $name (ssa): main did not emit through the SSA backend" >&2
+		grep -E "ssa (fallback|select failed|lower failed): main" "$TMP/$name-ssa.err" >&2 || true
 		fail=$((fail + 1))
 		return
 	fi
@@ -767,6 +793,19 @@ v4f c_id_v4f(v4f v) { return v; }
 typedef struct __attribute__((aligned(16))) { int64_t a; } A16;
 A16 c_make_a16(int64_t a) { A16 s; s.a = a; return s; }
 int64_t c_sum_a16(A16 s) { return s.a; }
+
+/* SSEUP members: a 16-byte vector spans both eightbytes, so the second
+   eightbyte is the upper half of the first one's XMM register. */
+typedef double v2d __attribute__((vector_size(16)));
+typedef struct { v2d v; } SV2D;
+typedef struct { float a; v2d v; } FV2D;
+typedef struct { v2d v; float a; } V2DF;
+typedef struct { v2d a, b; } TwoV2D;
+SV2D c_make_sv2d(double x, double y) { SV2D s; s.v[0] = x; s.v[1] = y; return s; }
+double c_sum_sv2d(SV2D s) { return s.v[0] + s.v[1]; }
+double c_sum_fv2d(FV2D s) { return (double)s.a + s.v[0] + s.v[1]; }
+double c_sum_v2df(V2DF s) { return s.v[0] + s.v[1] + (double)s.a; }
+double c_sum_twov2d(TwoV2D s) { return s.a[0] + s.a[1] + s.b[0] + s.b[1]; }
 #include <stdarg.h>
 uint64_t c_va_p2(int n, ...) {
 	va_list ap; va_start(ap, n);
@@ -801,6 +840,10 @@ U48 :: struct { a, b, c, d, e, f: u64 }
 Big :: struct { x: [64]u64 }
 A16 :: struct #align(16) { a: i64 }
 V4F :: #simd[4]f32
+SV2D :: struct { v: #simd[2]f64 }
+FV2D :: struct { a: f32, v: #simd[2]f64 }
+V2DF :: struct { v: #simd[2]f64, a: f32 }
+TwoV2D :: struct { a, b: #simd[2]f64 }
 
 foreign import cobj "$name.o"
 
@@ -827,6 +870,11 @@ foreign cobj {
 	c_id_v4f   :: proc(v: V4F) -> V4F ---
 	c_make_a16 :: proc(a: i64) -> A16 ---
 	c_sum_a16  :: proc(s: A16) -> i64 ---
+	c_make_sv2d :: proc(x, y: f64) -> SV2D ---
+	c_sum_sv2d :: proc(s: SV2D) -> f64 ---
+	c_sum_fv2d :: proc(s: FV2D) -> f64 ---
+	c_sum_v2df :: proc(s: V2DF) -> f64 ---
+	c_sum_twov2d :: proc(s: TwoV2D) -> f64 ---
 	c_va_p2    :: proc(n: int, #c_vararg args: ..any) -> u64 ---
 	c_va_d2    :: proc(n: int, #c_vararg args: ..any) -> u64 ---
 }
@@ -871,6 +919,12 @@ run_cases :: proc() -> int {
 	if c_sum_a16(A16{77}) != 77 { return 23 }
 	if c_va_p2(0, P2{3, 4}, f64(2.0)) != 9 { return 24 }
 	if c_va_d2(0, D2{1.5, 0.25}) != 15 { return 25 }
+	sv := c_make_sv2d(1.5, 2.5)
+	if sv.v[0] != 1.5 || sv.v[1] != 2.5 { return 26 }
+	if c_sum_sv2d(SV2D{{3.5, 4.5}}) != 8.0 { return 27 }
+	if c_sum_fv2d(FV2D{1.0, {2.0, 3.0}}) != 6.0 { return 28 }
+	if c_sum_v2df(V2DF{{1.0, 2.0}, 3.0}) != 6.0 { return 29 }
+	if c_sum_twov2d(TwoV2D{{1, 2}, {3, 4}}) != 10.0 { return 30 }
 	return 0
 }
 
@@ -1236,6 +1290,28 @@ ODIN_EOF
 		return
 	fi
 	echo "ok   $name (SSEUP shares the lower XMM register, small vectors are INTEGER, wide vectors are MEMORY)"
+	pass=$((pass + 1))
+	# The same program through the SSA backend: the SSEUP merge (Mov_High) and
+	# capture (High_Out) paths must really be selected, not fell back.
+	if ! ODINC_DEBUG_SSA=1 ODINC_DEBUG_SSA_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -no-cache -o "$TMP/${name}_ssa" 2>"$TMP/${name}_ssa.err"; then
+		echo "FAIL $name (ssa): compile failed" >&2
+		cat "$TMP/${name}_ssa.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if ! grep -q "ssa emit: main" "$TMP/${name}_ssa.err"; then
+		echo "FAIL $name (ssa): main did not emit through the SSA backend" >&2
+		grep -E "ssa (fallback|select failed|lower failed): main" "$TMP/${name}_ssa.err" >&2 || true
+		fail=$((fail + 1))
+		return
+	fi
+	if run_bin "$TMP/${name}_ssa"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   ${name}_ssa (SSEUP through the SSA backend)"
 	pass=$((pass + 1))
 }
 
