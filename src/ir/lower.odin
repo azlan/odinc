@@ -3192,6 +3192,13 @@ lower_error_ok_cond :: proc(l: ^Lowerer, err_type: types.ID, err_val: Value_ID) 
 	}
 	if cls == .Mem && kind == .Union {
 		udata := types.union_data(tt, base)
+		if udata.tag_size == 0 {
+			// Tagless union: the value is the single pointer-like variant, so
+			// it is nil exactly when the pointer word is zero.
+			ptr_ty := types.add_pointer(tt, types.U64)
+			word := load(&l.b, field_ptr(&l.b, err_val, 0, ptr_ty), types.U64)
+			return icmp(&l.b, .Eq, types.BOOL, word, const_int(&l.b, types.U64, 0))
+		}
 		tag_ty := union_tag_type(udata.tag_size)
 		tag_ptr := field_ptr(&l.b, err_val, udata.tag_offset, types.add_pointer(tt, tag_ty))
 		tag_v := load(&l.b, tag_ptr, tag_ty)
@@ -9916,6 +9923,18 @@ lower_eq_value_check :: proc(l: ^Lowerer, ty: types.ID, x, y: Value_ID, fail_bb:
 		lower_failf(l, "comparison of %s values", types.name_of(l.tt, ty))
 		return
 	}
+	if kind == .CString {
+		// C strings compare by content (nil only equals nil), matching the
+		// direct emitter's deep equality and the reference's `==`.
+		if types.info_of(l.tt, base).string_encoding != 0 {
+			lower_fail(l, "cstring16 comparison")
+			return
+		}
+		eq := lower_cstring_cmp(l, x, y, .Eq)
+		ne := icmp(&l.b, .Eq, types.BOOL, eq, const_int(&l.b, types.BOOL, 0))
+		eq_branch_if_mismatch(l, ne, fail_bb)
+		return
+	}
 	#partial switch cls {
 	case .Float:
 		ne := fcmp(&l.b, .Ne, x, y)
@@ -10181,18 +10200,14 @@ lower_eq_mem_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Value
 lower_eq_union_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Value_ID, fail_bb: Block_ID) {
 	tt := l.tt
 	udata := types.union_data(tt, base_ty)
-	if len(udata.variants) == 1 {
+	if udata.tag_size == 0 {
+		// Tagless union: the value is the single pointer-like variant.
 		v := udata.variants[0]
-		vk := types.kind_of(tt, resolve_distinct_type(tt, v))
-		if vk == .Pointer || vk == .Multi_Pointer || vk == .CString || vk == .Procedure {
-			// The reference ABI elides the tag for a single pointer-like
-			// variant, so a union value is just the variant value.
-			ptr_ty := types.add_pointer(tt, v)
-			vx := field_ptr(&l.b, x_addr, 0, ptr_ty)
-			vy := field_ptr(&l.b, y_addr, 0, ptr_ty)
-			lower_eq_addr_check(l, v, vx, vy, fail_bb)
-			return
-		}
+		ptr_ty := types.add_pointer(tt, v)
+		vx := field_ptr(&l.b, x_addr, 0, ptr_ty)
+		vy := field_ptr(&l.b, y_addr, 0, ptr_ty)
+		lower_eq_addr_check(l, v, vx, vy, fail_bb)
+		return
 	}
 	tag_ty := union_tag_type(udata.tag_size)
 	tag_ptr := types.add_pointer(tt, tag_ty)
@@ -12157,6 +12172,19 @@ lower_type_tag :: proc(l: ^Lowerer, base: ^checked.Expr) -> (t: Type_Tag, ok: bo
 			return {}, false
 		}
 		udata := types.union_data(l.tt, base_ty)
+		if udata.tag_size == 0 {
+			// Tagless union: derive the effective tag from the pointer value
+			// (nil -> 0, non-nil -> the single variant's logical tag).
+			ptr_ty := types.add_pointer(l.tt, types.U64)
+			word := load(&l.b, field_ptr(&l.b, addr, 0, ptr_ty), types.U64)
+			is_non_nil := icmp(&l.b, .Ne, types.BOOL, word, const_int(&l.b, types.U64, 0))
+			one := const_int(&l.b, types.U64, 1)
+			zero := const_int(&l.b, types.U64, 0)
+			t.tag = select_value(&l.b, types.U64, is_non_nil, one, zero)
+			t.payload = addr
+			t.is_union = true
+			return t, true
+		}
 		tag_ty := union_tag_type(udata.tag_size)
 		tag_ptr := field_ptr(&l.b, addr, udata.tag_offset, types.add_pointer(l.tt, tag_ty))
 		raw := load(&l.b, tag_ptr, tag_ty)
@@ -12558,6 +12586,12 @@ lower_union_source_nil_cond :: proc(l: ^Lowerer, src_ty: types.ID, x: Value_ID) 
 	}
 	if cls == .Mem && kind == .Union {
 		udata := types.union_data(tt, src_base)
+		if udata.tag_size == 0 {
+			ptr_ty := types.add_pointer(tt, types.U64)
+			word := load(&l.b, field_ptr(&l.b, x, 0, ptr_ty), types.U64)
+			cond = icmp(&l.b, .Eq, types.BOOL, word, const_int(&l.b, types.U64, 0))
+			return cond, true
+		}
 		tag_ty := union_tag_type(udata.tag_size)
 		tag_ptr := field_ptr(&l.b, x, udata.tag_offset, types.add_pointer(tt, tag_ty))
 		tag_v := load(&l.b, tag_ptr, tag_ty)
@@ -12606,6 +12640,10 @@ lower_union_construct :: proc(l: ^Lowerer, union_ty, src_ty: types.ID, x: Value_
 		} else {
 			ptr := field_ptr(&l2.b, buf_v, 0, types.add_pointer(l2.tt, src_t))
 			store(&l2.b, ptr, x_v)
+		}
+		if ud.tag_size == 0 {
+			// Tagless union: the payload is the whole value.
+			return
 		}
 		tag_ptr := field_ptr(&l2.b, buf_v, ud.tag_offset, types.add_pointer(l2.tt, tag_t))
 		store(&l2.b, tag_ptr, const_int(&l2.b, tag_t, tag_v))
