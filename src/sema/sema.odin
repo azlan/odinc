@@ -7721,17 +7721,29 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			if types.kind_of(env.tt, exp_sel) == .Bit_Set {
 				exp_sel = types.bitset_elem(env.tt, exp_sel)
 			}
-			if types.is_enum(env.tt, exp_sel) && env.tt.enum_member_values != nil {
-				enum_name_sel := types.name_of(env.tt, exp_sel)
-				key_sel := make([dynamic]u8, 0, len(enum_name_sel) + 1 + len(e.name))
-				for ch_sel in 0 ..< len(enum_name_sel) { append_fast(&key_sel, enum_name_sel[ch_sel]) }
-				append_fast(&key_sel, '.')
-				for ch_sel2 in 0 ..< len(e.name) { append_fast(&key_sel, e.name[ch_sel2]) }
-				if mv_sel, mv_sel_ok := env.tt.enum_member_values[string(key_sel[:])]; mv_sel_ok {
-					delete(key_sel)
-					return Const_Value{type = exp_sel, int_value = mv_sel}, true
+			if types.is_enum(env.tt, exp_sel) {
+				// The expected type is authoritative: resolve the member in it
+				// before the name-keyed table or the global member scan below.
+				// Two packages may declare same-named enums (the intrinsic
+				// Futex_Operation and a user mirror of it, say), and the scan
+				// would then call the shared member ambiguous.
+				if env.enums != nil {
+					if mv_scoped, mv_scoped_ok := find_enum_member(env.tt, env.enums, exp_sel, e.name); mv_scoped_ok {
+						return Const_Value{type = exp_sel, int_value = mv_scoped}, true
+					}
 				}
-				delete(key_sel)
+				if env.tt.enum_member_values != nil {
+					enum_name_sel := types.name_of(env.tt, exp_sel)
+					key_sel := make([dynamic]u8, 0, len(enum_name_sel) + 1 + len(e.name))
+					for ch_sel in 0 ..< len(enum_name_sel) { append_fast(&key_sel, enum_name_sel[ch_sel]) }
+					append_fast(&key_sel, '.')
+					for ch_sel2 in 0 ..< len(e.name) { append_fast(&key_sel, e.name[ch_sel2]) }
+					if mv_sel, mv_sel_ok := env.tt.enum_member_values[string(key_sel[:])]; mv_sel_ok {
+						delete(key_sel)
+						return Const_Value{type = exp_sel, int_value = mv_sel}, true
+					}
+					delete(key_sel)
+				}
 			}
 		}
 		if env.enums != nil {
