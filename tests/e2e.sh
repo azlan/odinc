@@ -17827,6 +17827,100 @@ main :: proc() -> int {
 	return 42
 }'
 
+# --- atomic-analysis attributes ------------------------------------------
+# @(futex=...), @(futex_parameter=...), @(synchronizes=...) and
+# @(synchronizes_shared=...) are validated like the official checker. They do
+# not affect code generation.
+
+# The valid uses, mirroring core:sync (a futex parameter may be a pointer to a
+# distinct integer type, and the futex word may be named rather than first).
+build_and_run atomic_attrs_ok 42 'package main
+
+Futex :: distinct u32
+
+@(futex=.Wait)
+futex_wait :: proc(f: ^Futex, expected: u32) -> bool {
+	return u32(f^) == expected
+}
+
+@(futex=.Wake)
+futex_signal :: proc(f: ^Futex) {
+	f^ += 1
+}
+
+@(futex=.Wait, futex_parameter="word")
+named_wait :: proc(timeout: int, word: ^u32) -> bool {
+	return timeout > 0 && word^ == 0
+}
+
+@(synchronizes=.Acquire)
+lock :: proc(m: ^u32) { m^ += 1 }
+
+@(synchronizes_shared=.Release)
+shared_unlock :: proc(m: ^u32) { m^ -= 1 }
+
+main :: proc() -> int {
+	f: Futex
+	if !futex_wait(&f, 0) { return 1 }
+	futex_signal(&f)
+	if f != 1 { return 2 }
+	w: u32
+	if !named_wait(1, &w) { return 3 }
+	m: u32
+	lock(&m)
+	shared_unlock(&m)
+	if m != 0 { return 4 }
+	return 42
+}'
+
+expect_reject atomic_futex_bad_value "Expected a constant of type 'intrinsics.Futex_Operation'" 'package main
+
+@(futex="wait") wait :: proc(w: ^u32) {}
+
+main :: proc() {}'
+
+expect_reject atomic_futex_no_value "Expected a constant of type 'intrinsics.Futex_Operation'" 'package main
+
+@(futex) wait :: proc(w: ^u32) {}
+
+main :: proc() {}'
+
+expect_reject atomic_futex_param_not_pointer "must take a pointer to an integer" 'package main
+
+@(futex=.Wait) wait :: proc(word: u32) {}
+
+main :: proc() {}'
+
+expect_reject atomic_futex_param_unknown "which is not a parameter of" 'package main
+
+@(futex=.Wake, futex_parameter="nope") wake :: proc(word: ^u32) {}
+
+main :: proc() {}'
+
+expect_reject atomic_futex_parameter_alone "can only be used with @(futex)" 'package main
+
+@(futex_parameter="word") wait :: proc(word: ^u32) {}
+
+main :: proc() {}'
+
+expect_reject atomic_synchronizes_bad_value "Expected a constant of type 'intrinsics.Atomic_Memory_Order'" 'package main
+
+@(synchronizes) acquire :: proc(m: ^u32) {}
+
+main :: proc() {}'
+
+expect_reject atomic_synchronizes_relaxed "cannot be '.Relaxed', which synchronizes nothing" 'package main
+
+@(synchronizes=.Relaxed) acquire :: proc(m: ^u32) {}
+
+main :: proc() {}'
+
+expect_reject atomic_synchronizes_both "cannot both be used" 'package main
+
+@(synchronizes=.Acquire, synchronizes_shared=.Acquire) both :: proc(m: ^u32) {}
+
+main :: proc() {}'
+
 flush_e2e_jobs
 
 echo "e2e: $pass passed, $fail failed"
