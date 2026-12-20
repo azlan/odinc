@@ -34084,7 +34084,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out_v.pos = e.pos
 			return out_v
 		}
-		if (callee_index < 0 || atomic_op_index(call_cb) != 0 || call_cb == "atomic_add") && strings_contains(call_cb, "atomic_") && atomic_is_intrinsic_name(call_cb) {
+		if !user_named_callee && (callee_index < 0 || atomic_op_index(call_cb) != 0 || call_cb == "atomic_add") && strings_contains(call_cb, "atomic_") && atomic_is_intrinsic_name(call_cb) {
 			if len(e.args) < 1 {
 				diag.add(c.diags, e.pos, "'%s' expects at least 1 argument, got %d", e.name, len(e.args))
 				return nil
