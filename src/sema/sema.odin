@@ -153,6 +153,33 @@ wrap_int_value :: proc(tt: ^types.Table, id: types.ID, value: u64) -> u64 {
 	return v
 }
 
+// const_int_div_zero gives the defined result of an integer division or
+// modulo by zero under the configured -integer-division-by-zero mode. `a` is
+// the dividend as the constant path represents it; ok is false under the
+// default trap mode (the caller reports the error).
+@(private)
+const_int_div_zero :: proc(tt: ^types.Table, op: ast.Binary_Op, res_type: types.ID, a: Const_Value) -> (Const_Value, bool) {
+	switch checked.int_div_zero_mode {
+	case .Trap:
+		return {}, false
+	case .Zero:
+		if op == .Quo { return Const_Value{type = res_type}, true }
+	case .Self:
+		if op != .Quo { return Const_Value{type = res_type}, true }
+	case .AllBits:
+		if op == .Quo {
+			if res_type == types.INT {
+				return Const_Value{type = types.INT, int_value = ~u64(0)}, true
+			}
+			if types.integer_size(tt, res_type) >= 16 {
+				return const_from_u128(res_type, ~u128(0)), true
+			}
+			return Const_Value{type = res_type, int_value = wrap_int_value(tt, res_type, ~u64(0))}, true
+		}
+	}
+	return Const_Value{type = res_type, int_value = a.int_value, int_hi = a.int_hi, int_wide = a.int_wide}, true
+}
+
 @(private)
 const_sqrt_f64 :: proc(x: f64) -> f64 {
 	if !(x > 0) {
@@ -5816,10 +5843,15 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 					}
 				case .Quo, .Rem, .Mod:
 					if rb_w == 0 {
-						diag.add(env.diags, e.pos, "division by zero in constant expression")
-						return {}, false
-					}
-					if e.binary_op == .Quo {
+						switch checked.int_div_zero_mode {
+						case .Trap:
+							diag.add(env.diags, e.pos, "division by zero in constant expression")
+							return {}, false
+						case .Zero:    res128_w = 0 if e.binary_op == .Quo else la_w
+						case .Self:    res128_w = la_w if e.binary_op == .Quo else 0
+						case .AllBits: res128_w = -1 if e.binary_op == .Quo else la_w
+						}
+					} else if e.binary_op == .Quo {
 						res128_w = la_w / rb_w
 					} else if e.binary_op == .Rem {
 						res128_w = la_w % rb_w
@@ -6053,8 +6085,17 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 						return const_from_u128(res_type, ua >> uint(ub)), true
 					case .Quo, .Rem, .Mod:
 						if ub == 0 {
-							diag.add(env.diags, e.pos, "division by zero in constant expression")
-							return {}, false
+							switch checked.int_div_zero_mode {
+							case .Trap:
+								diag.add(env.diags, e.pos, "division by zero in constant expression")
+								return {}, false
+							case .Zero:
+								return const_from_u128(res_type, 0 if e.binary_op == .Quo else ua), true
+							case .Self:
+								return const_from_u128(res_type, ua if e.binary_op == .Quo else 0), true
+							case .AllBits:
+								return const_from_u128(res_type, ~u128(0) if e.binary_op == .Quo else ua), true
+							}
 						}
 						if signed {
 							sa := transmute(i128)ua
@@ -6143,8 +6184,12 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a ~ b)}, true
 								case .Mod:
 					if b == 0 {
-diag.add(env.diags, e.pos, "division by zero in constant expression")
-						return {}, false
+						res, res_ok := const_int_div_zero(env.tt, .Mod, res_type, Const_Value{type = res_type, int_value = a})
+						if !res_ok {
+							diag.add(env.diags, e.pos, "division by zero in constant expression")
+							return {}, false
+						}
+						return res, true
 					}
 					raw := a % b
 					if signed {
@@ -6160,8 +6205,12 @@ case .Quo, .Rem:
 					if signed {
 						sb := i64(b)
 						if sb == 0 {
-diag.add(env.diags, e.pos, "division by zero in constant expression")
-							return {}, false
+							res, res_ok := const_int_div_zero(env.tt, e.binary_op, res_type, Const_Value{type = res_type, int_value = a})
+							if !res_ok {
+								diag.add(env.diags, e.pos, "division by zero in constant expression")
+								return {}, false
+							}
+							return res, true
 						}
 						sa := i64(a)
 						if types.integer_size(env.tt, res_type) >= 8 && a == (u64(1) << 63) && sb == -1 {
@@ -6175,8 +6224,12 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 						}
 					} else {
 						if b == 0 {
-diag.add(env.diags, e.pos, "division by zero in constant expression")
-							return {}, false
+							res, res_ok := const_int_div_zero(env.tt, e.binary_op, res_type, Const_Value{type = res_type, int_value = a})
+							if !res_ok {
+								diag.add(env.diags, e.pos, "division by zero in constant expression")
+								return {}, false
+							}
+							return res, true
 						}
 						if e.binary_op == .Quo {
 							raw = a / b
