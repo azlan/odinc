@@ -1497,6 +1497,262 @@ main :: proc() -> int {
 		0,
 	},
 	{
+		// @(deferred_out) runs the paired procedure with the call's result at
+		// scope exit, by value (the result is captured when the call returns,
+		// not when the deferred call runs).
+		"deferred_out_result_variable",
+		`package main
+
+seen: int
+
+record :: proc(v: int) {
+	seen = v
+}
+
+@(deferred_out=record)
+produce :: #force_no_inline proc(x: int) -> int {
+	return x * 2
+}
+
+main :: proc() -> int {
+	v: int
+	{
+		v = produce(21)
+		if v != 42 { return 1 }
+		if seen != 0 { return 2 }
+	}
+	if seen != 42 { return 3 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// A discarded @(deferred_out) call still queues its paired procedure:
+		// the result value is captured even when the caller ignores it.
+		"deferred_out_discarded",
+		`package main
+
+count: int
+last: int
+
+bump :: proc(v: int) {
+	count += 1
+	last = v
+}
+
+@(deferred_out=bump)
+seven :: #force_no_inline proc() -> int {
+	return 7
+}
+
+main :: proc() -> int {
+	{
+		seven()
+		if count != 0 { return 1 }
+	}
+	if count != 1 || last != 7 { return 2 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// @(deferred_in_out) passes the input arguments first, then the
+		// result, both captured at the call site.
+		"deferred_in_out",
+		`package main
+
+combined: int
+
+mix :: proc(x, r: int) {
+	combined = x * 100 + r
+}
+
+@(deferred_in_out=mix)
+scale :: #force_no_inline proc(x: int) -> int {
+	return x * 3
+}
+
+main :: proc() -> int {
+	{
+		v := scale(5)
+		if v != 15 { return 1 }
+		if combined != 0 { return 2 }
+	}
+	if combined != 515 { return 3 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Two deferred calls in one scope run LIFO: the second call's deferred
+		// procedure runs first.
+		"deferred_out_lifo",
+		`package main
+
+order: [4]int
+n: int
+
+note :: proc(tag: int) {
+	order[n] = tag
+	n += 1
+}
+
+@(deferred_out=note)
+first :: #force_no_inline proc() -> int {
+	return 1
+}
+
+@(deferred_out=note)
+second :: #force_no_inline proc() -> int {
+	return 2
+}
+
+main :: proc() -> int {
+	{
+		first()
+		second()
+	}
+	if n != 2 { return 1 }
+	if order[0] != 2 || order[1] != 1 { return 2 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// An early return from the scope runs the deferred call on the way
+		// out; the normal exit runs it too.
+		"deferred_out_early_return",
+		`package main
+
+seen: int
+
+record :: proc(v: int) {
+	seen = v
+}
+
+@(deferred_out=record)
+nine :: #force_no_inline proc() -> int {
+	return 9
+}
+
+maybe :: #force_no_inline proc(flag: bool) -> int {
+	{
+		v := nine()
+		if flag {
+			return v
+		}
+	}
+	return 0
+}
+
+main :: proc() -> int {
+	if maybe(true) != 9 { return 1 }
+	if seen != 9 { return 2 }
+	seen = 0
+	if maybe(false) != 0 { return 3 }
+	if seen != 9 { return 4 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Nested scopes run their deferred calls at their own exit, inner
+		// scope first.
+		"deferred_out_nested_scopes",
+		`package main
+
+trace: [8]int
+n: int
+
+note :: proc(tag: int) {
+	trace[n] = tag
+	n += 1
+}
+
+@(deferred_out=note)
+outer :: #force_no_inline proc() -> int {
+	return 1
+}
+
+@(deferred_out=note)
+inner :: #force_no_inline proc() -> int {
+	return 2
+}
+
+main :: proc() -> int {
+	{
+		outer()
+		{
+			inner()
+		}
+		if n != 1 || trace[0] != 2 { return 1 }
+	}
+	if n != 2 || trace[1] != 1 { return 2 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Multi-return @(deferred_out): every result is staged at the call
+		// site and replayed as the paired procedure's parameters, including a
+		// memory-class struct result (passed by address like the direct
+		// emitter's frame temp).
+		"deferred_out_multi_mem",
+		`package main
+
+S :: struct { a, b: int }
+
+got: S
+
+take :: proc(tag: int, s: S) {
+	got = s
+	if tag != 10 { got.a = -1 }
+}
+
+@(deferred_out=take)
+pair :: #force_no_inline proc(x: int) -> (int, S) {
+	return x, S{x + 1, x + 2}
+}
+
+main :: proc() -> int {
+	{
+		tag, s := pair(10)
+		if tag != 10 || s.a != 11 || s.b != 12 { return 1 }
+	}
+	if got.a != 11 || got.b != 12 { return 2 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// The deferred call registered while lowering a return expression runs
+		// when the return statement leaves the procedure.
+		"deferred_out_return_call",
+		`package main
+
+seen: int
+
+record :: proc(v: int) {
+	seen = v
+}
+
+@(deferred_out=record)
+produce :: #force_no_inline proc(x: int) -> int {
+	return x * 2
+}
+
+outer :: #force_no_inline proc() -> int {
+	return produce(21)
+}
+
+main :: proc() -> int {
+	if outer() != 42 { return 1 }
+	if seen != 42 { return 2 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// Indirect variadic calls through procedure values: an Odin `..T`
 		// procedure type packs its tail into one slice argument (with
 		// arguments, empty and spread forms), and a foreign procedure value
