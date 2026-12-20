@@ -83,7 +83,7 @@ exact_text_of_expr :: proc(env: ^Const_Env, e: ^ast.Expr, depth: int) -> (text: 
 					}
 				}
 				decl := env.entries[ci].decl
-				if decl != nil && decl.expr != nil && decl.expr.kind != .Ident {
+				if decl != nil && decl.expr != nil {
 					return exact_text_of_expr(env, decl.expr, depth + 1)
 				}
 			}
@@ -161,6 +161,10 @@ const_eval_expr_quiet :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bo
 exact_text_of_value :: proc(env: ^Const_Env, v: Const_Value, depth: int) -> (text: string, ok: bool) {
 	tt := env.tt
 	if v.bytes != nil {
+		if type_contains_const_ptr(tt, v.type, 0) {
+			// The image keeps lengths, not string/pointer contents: no exact text.
+			return "", false
+		}
 		return exact_text_of_bytes(env, v.type, v.bytes, 0, depth)
 	}
 	k := types.kind_of(tt, v.type)

@@ -118,11 +118,7 @@ type_name_is_anon :: proc(full: string) -> bool {
 
 @(private)
 write_sep :: proc(b: ^strings.Builder, sep: string) {
-	if sep != "," {
-		strings.write_string(b, sep)
-	} else {
-		strings.write_byte(b, ',')
-	}
+	strings.write_string(b, sep)
 }
 
 @(private)
@@ -217,6 +213,9 @@ write_type_name :: proc(t: ^Table, b: ^strings.Builder, id_in: ID, sep: string, 
 	case .Procedure:
 		pd := proc_data(t, id)
 		strings.write_string(b, "proc")
+		if pd.is_contextless {
+			strings.write_string(b, "\"contextless\"")
+		}
 		write_proc_params(t, b, pd, sep, depth, display)
 		if len(pd.returns) > 0 {
 			strings.write_string(b, "->")
@@ -384,6 +383,10 @@ write_bound_display :: proc(t: ^Table, b: ^strings.Builder, tmpl: ^Generic_Struc
 		}
 		return
 	}
+	if bound_is_bool_param(t, tmpl, i) {
+		strings.write_string(b, "true" if inst.int_bounds[i] != 0 else "false")
+		return
+	}
 	fmt.sbprintf(b, "%d", inst.int_bounds[i])
 }
 
@@ -403,6 +406,10 @@ write_bound_canonical :: proc(t: ^Table, b: ^strings.Builder, tmpl: ^Generic_Str
 		}
 		return
 	}
+	if bound_is_bool_param(t, tmpl, i) {
+		strings.write_string(b, "true" if inst.int_bounds[i] != 0 else "false")
+		return
+	}
 	fmt.sbprintf(b, "%d", inst.int_bounds[i])
 }
 
@@ -419,6 +426,23 @@ bound_is_string_param :: proc(t: ^Table, tmpl: ^Generic_Struct_Info, i: int) -> 
 	}
 	if id := find_named(t, con); id != INVALID {
 		return kind_of(t, strip_distinct(t, id)) == .String
+	}
+	return false
+}
+
+// bound_is_bool_param reports whether poly parameter i is declared as a bool
+// constant, so its int bound prints as true/false.
+@(private)
+bound_is_bool_param :: proc(t: ^Table, tmpl: ^Generic_Struct_Info, i: int) -> bool {
+	if i >= len(tmpl.poly_constraints) {
+		return false
+	}
+	con := tmpl.poly_constraints[i]
+	if con == "bool" {
+		return true
+	}
+	if id := find_named(t, con); id != INVALID {
+		return kind_of(t, strip_distinct(t, id)) == .Bool
 	}
 	return false
 }

@@ -31607,15 +31607,17 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			scratch_cn: diag.List
 			tid_cn, tid_cn_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_cn, "type_canonical_name")
 			diag.destroy(&scratch_cn)
-			if tid_cn_ok {
-				nm_cn := types.canonical_type_name(&c.program.types, tid_cn)
-				out_cn := new_expr(c)
-				out_cn.kind = .String_Literal
-				out_cn.pos = e.pos
-				out_cn.type = types.STRING
-				out_cn.string_bytes = transmute([]u8)nm_cn
-				return out_cn
+			if !tid_cn_ok {
+				diag.add(c.diags, e.args[0].pos, "'%s' is not a type", expr_short_label(e.args[0]))
+				return nil
 			}
+			nm_cn := types.canonical_type_name(&c.program.types, tid_cn)
+			out_cn := new_expr(c)
+			out_cn.kind = .String_Literal
+			out_cn.pos = e.pos
+			out_cn.type = types.STRING
+			out_cn.string_bytes = transmute([]u8)nm_cn
+			return out_cn
 		}
 		if callee_index < 0 && call_cb == "type_soa_field_sizes" && len(e.args) == 1 {
 			scratch_sf: diag.List
@@ -38530,6 +38532,33 @@ has_dollar_name :: #force_inline proc(s: string) -> bool #no_bounds_check {
 		}
 	}
 	return false
+}
+
+// expr_short_label is the shortest source-like spelling of an expression for
+// diagnostics that need to name an operand.
+@(private)
+expr_short_label :: proc(e: ^ast.Expr) -> string {
+	if e == nil {
+		return "expression"
+	}
+	#partial switch e.kind {
+	case .Ident:
+		return e.name
+	case .Field:
+		if e.left != nil && e.left.kind == .Ident {
+			return fmt.aprintf("%s.%s", e.left.name, e.name)
+		}
+		return e.name
+	case .Int_Literal:
+		return fmt.aprintf("%d", i64(e.int_value))
+	case .Float_Literal:
+		return fmt.aprintf("%.17g", e.float_value)
+	case .String_Literal:
+		return fmt.aprintf("%q", string(e.string_bytes))
+	case .Bool_Literal:
+		return "true" if e.bool_value else "false"
+	}
+	return "expression"
 }
 
 is_builtin_name :: proc(s: string) -> bool #no_bounds_check {
