@@ -2499,25 +2499,44 @@ emit_message_temp :: proc(p: ^Proc_Builder, msg_expr: ^checked.Expr, fallback: [
 // condition, so context.assertion_failure_proc reports it (the reference
 // behavior). Returns false when the procedure is not part of the program.
 @(private)
-emit_assert_fail :: proc(p: ^Proc_Builder, msg_expr: ^checked.Expr) -> bool {
+emit_assert_fail :: proc(p: ^Proc_Builder, msg_expr, loc_expr: ^checked.Expr) -> bool {
 	e := &p.m.e
 	cond_temp := alloc_temp(p, 8)
 	emit_zero_bytes_at_rbp(p, -i32(cond_temp), 8)
 	msg_temp := emit_message_temp(p, msg_expr, transmute([]u8)string("assertion failed"))
-	loc_temp := alloc_temp(p, 40)
-	emit_zero_bytes_at_rbp(p, -i32(loc_temp), 40)
+	loc_temp := emit_location_temp(p, loc_expr)
 	arg_types := [3]types.ID{types.BOOL, types.STRING, types.CALLER_LOCATION}
 	arg_temps := [3]int{cond_temp, msg_temp, loc_temp}
 	return emit_error_proc_call(p, "assert", "assert_contextless", arg_types[:], arg_temps[:])
 }
 
+// emit_location_temp materializes a Source_Code_Location argument slot for a
+// runtime error call. The checked location expression (a #location() value)
+// carries the file, line, column and procedure of the call site; without one
+// the slot stays zeroed, as before.
+@(private)
+emit_location_temp :: proc(p: ^Proc_Builder, loc_expr: ^checked.Expr) -> int {
+	e := &p.m.e
+	loc_temp := alloc_temp(p, 40)
+	if loc_expr == nil {
+		emit_zero_bytes_at_rbp(p, -i32(loc_temp), 40)
+		return loc_temp
+	}
+	emit_expr(p, loc_expr)
+	// RAX addresses the materialized location; copy it into the slot.
+	for w in 0 ..< 5 {
+		mov_r64_m64(e, .RCX, .RAX, i32(w * 8))
+		mov_m64_r64(e, .RBP, -i32(loc_temp) + i32(w * 8), .RCX)
+	}
+	return loc_temp
+}
+
 // emit_panic_fail calls the runtime's `panic` procedure with the message.
 @(private)
-emit_panic_fail :: proc(p: ^Proc_Builder, msg_expr: ^checked.Expr) -> bool {
+emit_panic_fail :: proc(p: ^Proc_Builder, msg_expr, loc_expr: ^checked.Expr) -> bool {
 	e := &p.m.e
 	msg_temp := emit_message_temp(p, msg_expr, transmute([]u8)string("panic"))
-	loc_temp := alloc_temp(p, 40)
-	emit_zero_bytes_at_rbp(p, -i32(loc_temp), 40)
+	loc_temp := emit_location_temp(p, loc_expr)
 	arg_types := [2]types.ID{types.STRING, types.CALLER_LOCATION}
 	arg_temps := [2]int{msg_temp, loc_temp}
 	return emit_error_proc_call(p, "panic", "panic_contextless", arg_types[:], arg_temps[:])
@@ -10977,6 +10996,29 @@ emit_abort_with_message :: proc(p: ^Proc_Builder, bytes: []u8) {
 	ud2(e)
 }
 
+// Write the message to stderr and trap with an illegal instruction, the way
+// the reference runtime's bounds/assert traps do (a signal the test runner
+// can catch, unlike emit_abort_with_message's exit).
+@(private)
+emit_trap_with_message :: proc(p: ^Proc_Builder, bytes: []u8) {
+	e := &p.m.e
+	str_off := len(p.m.rodata)
+	for b in bytes {
+		append(&p.m.rodata, b)
+	}
+	append(&p.m.rodata, 0)
+	lea_off := lea_rax_rip(e)
+	append(&p.m.relocations, elf.Relocation{
+		offset = u64(lea_off), kind = .PC32, target = .Rodata, addend = i64(str_off) - 4,
+	})
+	mov_r64_r64(e, .RSI, .RAX)
+	mov_r32_imm32(e, .RDI, 2)
+	mov_r32_imm32(e, .RDX, u32(len(bytes)))
+	mov_r32_imm32(e, .RAX, 1) // SYS_write
+	syscall(e)
+	ud2(e)
+}
+
 // Copy RDX bytes from [RAX] to [RCX], forwards. Large copies use `rep movsb`
 // (ERMS/FSRM turn it into wide block moves in hardware); medium ones copy
 // eight bytes per iteration; the tail is byte-wise. This is the variable-size
@@ -12014,6 +12056,24 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
 	}
 	mov_m64_r64(e, .RBP, -i32(cap_temp), .RAX)
+	// A negative length (or, for dynamic arrays, a capacity below the length)
+	// traps like the reference runtime's make_slice_error_loc /
+	// make_dynamic_array_error_loc instead of quietly returning an allocation
+	// error.
+	len_fail_l := -1
+	len_fail_end_l := -1
+	if !p.no_bounds_check && !is_multi_ptr {
+		len_fail_l = new_label(p)
+		len_fail_end_l = new_label(p)
+		mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .S, len_fail_l)
+		if is_dynamic {
+			mov_r64_m64(e, .RCX, .RBP, -i32(cap_temp))
+			cmp_r64_r64(e, .RCX, .RAX)
+			emit_jcc(p, .L, len_fail_l)
+		}
+	}
 	size_temp := alloc_temp(p, 8)
 	zero_alloc_l := new_label(p)
 	done_l := new_label(p)
@@ -12109,6 +12169,16 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		mov_r64_m64(e, .RAX, .RBP, base)
 	} else {
 		lea_r64_m64(e, .RAX, .RBP, base)
+	}
+	if len_fail_l >= 0 {
+		emit_jmp(p, len_fail_end_l)
+		bind_label(p, len_fail_l)
+		if is_dynamic {
+			emit_trap_with_message(p, transmute([]u8)string("Invalid dynamic array parameters for make\n"))
+		} else {
+			emit_trap_with_message(p, transmute([]u8)string("Invalid slice length for make\n"))
+		}
+		bind_label(p, len_fail_end_l)
 	}
 	return err_temp
 }
@@ -16786,7 +16856,8 @@ case .Complex_Construct:
 		emit_expr(p, expr.left)
 		test_r64_r64(e, .RAX, .RAX)
 		emit_jcc(p, .NE, ok_label)
-		if !emit_assert_fail(p, expr.right) {
+		loc_expr: ^checked.Expr = expr.args[0] if len(expr.args) > 0 else nil
+		if !emit_assert_fail(p, expr.right, loc_expr) {
 			if expr.right != nil && expr.right.kind == .String_Literal {
 				emit_abort_with_message(p, expr.right.string_bytes)
 			} else {
@@ -16796,7 +16867,8 @@ case .Complex_Construct:
 		bind_label(p, ok_label)
 
 	case .Panic:
-		if !emit_panic_fail(p, expr.left) {
+		loc_expr_p: ^checked.Expr = expr.args[0] if len(expr.args) > 0 else nil
+		if !emit_panic_fail(p, expr.left, loc_expr_p) {
 			if expr.left != nil && expr.left.kind == .String_Literal {
 				emit_abort_with_message(p, expr.left.string_bytes)
 			} else {
