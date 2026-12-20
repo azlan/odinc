@@ -1200,6 +1200,10 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		}
 
 	case .Assign:
+		if stmt.lhs != nil && is_soa_index_expr(l, stmt.lhs) {
+			lower_soa_index_store(l, stmt)
+			return
+		}
 		if stmt.lhs != nil && stmt.lhs.kind == .Field && stmt.lhs.bit_width > 0 {
 			// A bit field member: read-modify-write of the backing storage.
 			addr, storage := lower_bit_field_storage(l, stmt.lhs)
@@ -1841,6 +1845,9 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		}
 		br(&l.b, dest)
 		l.terminated = true
+
+	case .Soa_Merge:
+		lower_soa_merge(l, stmt)
 
 	case:
 		lower_failf(l, "unsupported statement: %s", stmt.kind)
@@ -3694,7 +3701,7 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	base := resolve_distinct_type(l.tt, e.left.type)
 	is_map := types.kind_of(l.tt, base) == .Map
 	if arg_kind != .Pointer && arg_kind != .Multi_Pointer && arg_kind != .Rawptr && arg_kind != .CString &&
-	   arg_kind != .Slice && arg_kind != .Dynamic && arg_kind != .String && !is_map {
+	   arg_kind != .Slice && arg_kind != .Dynamic && arg_kind != .String && arg_kind != .Soa && !is_map {
 		if e.left.kind == .Call && e.left.callee >= 0 && e.left.callee < len(l.program.procs) {
 			lower_failf(l, "free of unsupported type: %s (call %s, type %s)", arg_kind, l.program.procs[e.left.callee].name, types.name_of(l.tt, e.left.type))
 		} else {
@@ -3704,6 +3711,7 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	hdr := INVALID_VALUE
 	hdr_alloc_off := 0
+	zero_hdr_after := 0
 	ptr_raw: Value_ID
 	old_size: Value_ID
 	if is_map {
@@ -3719,6 +3727,20 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		old_size = const_int(&l.b, types.INT, 0)
 		hdr = handle
 		hdr_alloc_off = 16
+	} else if arg_kind == .Soa {
+		// #soa header: the block pointer is the first column's storage and
+		// the size comes from the column layout for the capacity. The header
+		// is zeroed after the free (the direct emitter's rule).
+		hdr = lower_addr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		soa_id_f := resolve_distinct_type(l.tt, e.left.type)
+		parts := soa_free_parts(l, hdr, soa_id_f)
+		ptr_raw = parts.ptr
+		old_size = parts.old_size
+		hdr_alloc_off = parts.hdr_alloc_off
+		zero_hdr_after = parts.hdr_size
 	} else if arg_kind == .Slice || arg_kind == .Dynamic || arg_kind == .String {
 		// Header {data, len[, cap]}: free the payload with its size.
 		hdr = lower_addr(l, e.left)
@@ -3813,8 +3835,11 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	l.terminated = false
 	// The header is left as is: the official runtime's delete_* procedures
 	// take the header by value and never clear the caller's copy, so a len
-	// read after `delete` still sees the old value (SOA is the exception and
-	// falls back to the direct emitter).
+	// read after `delete` still sees the old value. #soa is the exception:
+	// its header is zeroed after the free (the direct emitter's rule).
+	if zero_hdr_after > 0 {
+		mem_zero(&l.b, hdr, i64(zero_hdr_after))
+	}
 	if want_err {
 		return phi(&l.b, e.type, []Value_ID{zero_err, err_v}, []Block_ID{entry_end, call_end})
 	}
@@ -3845,6 +3870,9 @@ lower_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value
 		make_base = types.elem_of(l.tt, make_base)
 	}
 	k := types.kind_of(l.tt, make_base)
+	if k == .Soa {
+		return lower_soa_make_impl(l, e, want_err)
+	}
 	if k == .Map {
 		value = lower_make_map(l, len(e.args) > 0 ? e.args[0] : nil, info)
 		return value, want_err ? zero_value(l, err_t) : INVALID_VALUE
@@ -4219,6 +4247,9 @@ lower_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (val
 		base = types.elem_of(l.tt, base)
 	}
 	k := types.kind_of(l.tt, base)
+	if k == .Soa {
+		return lower_soa_append_impl(l, e, want_err)
+	}
 	if k != .Dynamic {
 		lower_failf(l, "append of unsupported type: %s", k)
 		return INVALID_VALUE, INVALID_VALUE
@@ -5199,6 +5230,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return lower_addr(l, e.left)
 
 	case .Deref:
+		if e.left != nil && types.kind_of(l.tt, resolve_distinct_type(l.tt, e.left.type)) == .Soa_Pointer {
+			return lower_soa_pointer_deref(l, e)
+		}
 		p := lower_expr(l, e.left)
 		if l.failed {
 			return INVALID_VALUE
@@ -5208,7 +5242,13 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		return load(&l.b, p, e.type)
 
+	case .Soa_Pointer_Make:
+		return lower_soa_pointer_make(l, e)
+
 	case .Index:
+		if is_soa_index_expr(l, e) {
+			return lower_soa_index_value(l, e)
+		}
 		if is_map_type(l, e.left.type) {
 			if e.or_index == 1 {
 				// The second result of `v, ok := m[k]` is the found flag.
@@ -5269,6 +5309,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Len:
 		// Fixed arrays (and pointers to them) know their length statically.
 		left_kind := types.kind_of(l.tt, e.left.type)
+		if soa_id_len, _ := soa_type_of(l.tt, e.left.type); soa_id_len != types.INVALID {
+			return lower_soa_len(l, e, e.type)
+		}
 		if left_kind == .Array {
 			return const_int(&l.b, e.type, u64(types.info_of(l.tt, e.left.type).array_len))
 		}
@@ -5324,6 +5367,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Cap:
 		left_kind := types.kind_of(l.tt, e.left.type)
+		if soa_id_cap, _ := soa_type_of(l.tt, e.left.type); soa_id_cap != types.INVALID {
+			return lower_soa_cap(l, e, e.type)
+		}
 		if left_kind == .Array {
 			return const_int(&l.b, e.type, u64(types.info_of(l.tt, e.left.type).array_len))
 		}
@@ -6499,6 +6545,9 @@ lower_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	for types.is_distinct(l.tt, base_ty) {
 		base_ty = types.elem_of(l.tt, base_ty)
 	}
+	if soa_id_sl, _ := soa_type_of(l.tt, e.left.type); soa_id_sl != types.INVALID {
+		return lower_soa_slice_expr(l, e, soa_id_sl)
+	}
 	base_kind := types.kind_of(l.tt, base_ty)
 	is_array := base_kind == .Array || (base_kind == .Pointer && types.kind_of(l.tt, types.elem_of(l.tt, base_ty)) == .Array)
 	is_mp := base_kind == .Multi_Pointer
@@ -7246,6 +7295,24 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return lower_expr(l, e)
 
 	case .Field:
+		if e.is_soa_column {
+			return lower_soa_column_view(l, e)
+		}
+		{
+			root_f, total_off_f := soa_root_index(l, e)
+			if root_f != nil && root_f.kind == .Index && is_soa_index_expr(l, root_f) {
+				return lower_soa_field_addr(l, e, root_f, total_off_f)
+			}
+			ptr_f: ^checked.Expr = nil
+			if root_f != nil && types.kind_of(l.tt, resolve_distinct_type(l.tt, root_f.type)) == .Soa_Pointer {
+				ptr_f = root_f
+			} else if root_f != nil && root_f.kind == .Deref && root_f.left != nil && types.kind_of(l.tt, resolve_distinct_type(l.tt, root_f.left.type)) == .Soa_Pointer {
+				ptr_f = root_f.left
+			}
+			if ptr_f != nil {
+				return lower_soa_ptr_field_addr(l, e, ptr_f, total_off_f)
+			}
+		}
 		base := e.left
 		bk := types.kind_of(l.tt, base.type)
 		base_addr: Value_ID
@@ -7266,6 +7333,13 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Index:
 		base := e.left
 		bk := types.kind_of(l.tt, base.type)
+		if is_soa_index_expr(l, e) {
+			// Store through a whole #soa element: handled by the assignment
+			// lowering (lower_soa_index_store); a bare address has no single
+			// location to write.
+			lower_fail(l, "element store through an #soa index")
+			return INVALID_VALUE
+		}
 		if is_map_type(l, base.type) {
 			return lower_map_index_addr(l, e)
 		}

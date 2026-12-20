@@ -1,0 +1,1147 @@
+package ir
+
+// #soa operations in the SSA lowering: element gather and scatter, column
+// addressing, field views, the range-loop write-back merge, make/append/free.
+//
+// The direct emitter (src/backend/x64/module_emit.odin) is the reference for
+// the layout rules, which come from src/types: a #soa header holds one column
+// per flattened element leaf. Fixed (#soa[N]) and fixed-capacity dynamic
+// (#soa[dynamic; N]) arrays keep the columns inline, staggered; slice
+// (#soa[]) and dynamic (#soa[dynamic]) arrays keep a pointer per column plus
+// length (and capacity/allocator for dynamic).
+//
+// Everything here builds plain IR: allocas for the header views and element
+// temporaries, loads/stores/field pointers for the columns, blits for leaf
+// copies and ordinary branches for the runtime layout strides.
+
+import "../checked"
+import "../types"
+
+// Soa_Base is an #soa value reduced to the address of its header and its type.
+@(private)
+Soa_Base :: struct {
+	hdr:    Value_ID, // address of the #soa header (the header value itself)
+	soa_id: types.ID,
+}
+
+// soa_type_of strips distinct types and returns `t` when it names an #soa
+// (directly, or through one pointer level), plus whether it was a pointer.
+@(private)
+soa_type_of :: proc(tt: ^types.Table, t_in: types.ID) -> (soa_id: types.ID, is_ptr: bool) {
+	t := t_in
+	for types.is_distinct(tt, t) {
+		t = types.elem_of(tt, t)
+	}
+	if types.kind_of(tt, t) == .Pointer {
+		inner := types.elem_of(tt, t)
+		for types.is_distinct(tt, inner) {
+			inner = types.elem_of(tt, inner)
+		}
+		if types.kind_of(tt, inner) == .Soa {
+			return inner, true
+		}
+		return types.INVALID, false
+	}
+	if types.kind_of(tt, t) == .Soa {
+		return t, false
+	}
+	return types.INVALID, false
+}
+
+// is_soa_index_expr reports whether `e` is an Index into an #soa value.
+@(private)
+is_soa_index_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> bool {
+	if e == nil || e.kind != .Index || e.left == nil {
+		return false
+	}
+	soa_id, _ := soa_type_of(l.tt, e.left.type)
+	return soa_id != types.INVALID
+}
+
+// soa_base_of resolves an #soa-valued expression to its header address.
+@(private)
+soa_base_of :: proc(l: ^Lowerer, e: ^checked.Expr) -> (base: Soa_Base, ok: bool) {
+	soa_id, is_ptr := soa_type_of(l.tt, e.type)
+	if soa_id == types.INVALID {
+		return {}, false
+	}
+	if is_ptr {
+		hdr := lower_expr(l, e)
+		if l.failed {
+			return {}, false
+		}
+		return Soa_Base{hdr = hdr, soa_id = soa_id}, true
+	}
+	hdr := lower_addr(l, e)
+	if l.failed {
+		return {}, false
+	}
+	return Soa_Base{hdr = hdr, soa_id = soa_id}, true
+}
+
+// soa_len_offset_of is the offset of an #soa's length word.
+@(private)
+soa_len_offset_of :: proc(tt: ^types.Table, soa_id: types.ID) -> int {
+	if types.info_of(tt, soa_id).soa_kind == 4 {
+		return types.size_of(tt, soa_id) - 8
+	}
+	return types.soa_len_offset(tt, soa_id)
+}
+
+// soa_len_value loads an #soa's length (a constant for fixed arrays).
+@(private)
+soa_len_value :: proc(l: ^Lowerer, base: Soa_Base) -> Value_ID {
+	info := types.info_of(l.tt, base.soa_id)
+	if info.soa_kind == 1 {
+		return const_int(&l.b, types.INT, u64(info.array_len))
+	}
+	len_ptr := field_ptr(&l.b, base.hdr, soa_len_offset_of(l.tt, base.soa_id), types.add_pointer(l.tt, types.INT))
+	return load(&l.b, len_ptr, types.INT)
+}
+
+// soa_cap_value loads an #soa's capacity word.
+@(private)
+soa_cap_value :: proc(l: ^Lowerer, base: Soa_Base) -> Value_ID {
+	info := types.info_of(l.tt, base.soa_id)
+	switch info.soa_kind {
+	case 1:
+		return const_int(&l.b, types.INT, u64(info.array_len))
+	case 2:
+		return soa_len_value(l, base)
+	case 4:
+		return const_int(&l.b, types.INT, u64(info.array_len))
+	}
+	cap_ptr := field_ptr(&l.b, base.hdr, types.soa_cap_offset(l.tt, base.soa_id), types.add_pointer(l.tt, types.INT))
+	return load(&l.b, cap_ptr, types.INT)
+}
+
+// lower_soa_len lowers `len(x)` for an #soa value.
+@(private)
+lower_soa_len :: proc(l: ^Lowerer, e: ^checked.Expr, result_type: types.ID) -> Value_ID {
+	base, ok := soa_base_of(l, e.left)
+	if !ok {
+		if !l.failed {
+			lower_fail(l, "len of unsupported #soa expression")
+		}
+		return INVALID_VALUE
+	}
+	v := soa_len_value(l, base)
+	return convert_value(l, v, types.INT, result_type)
+}
+
+// lower_soa_cap lowers `cap(x)` for an #soa value.
+@(private)
+lower_soa_cap :: proc(l: ^Lowerer, e: ^checked.Expr, result_type: types.ID) -> Value_ID {
+	base, ok := soa_base_of(l, e.left)
+	if !ok {
+		if !l.failed {
+			lower_fail(l, "cap of unsupported #soa expression")
+		}
+		return INVALID_VALUE
+	}
+	v := soa_cap_value(l, base)
+	return convert_value(l, v, types.INT, result_type)
+}
+
+// soa_bounds_check traps unless 0 <= idx < len.
+@(private)
+soa_bounds_check :: proc(l: ^Lowerer, base: Soa_Base, idx: Value_ID) {
+	if l.no_bounds_check {
+		return
+	}
+	length := soa_len_value(l, base)
+	cond := icmp(&l.b, .Ult, types.BOOL, idx, length)
+	ok_block := create_block(&l.b)
+	trap_block := create_block(&l.b)
+	cond_br(&l.b, cond, ok_block, trap_block)
+	switch_block(&l.b, trap_block)
+	trap(&l.b, .Bounds)
+	switch_block(&l.b, ok_block)
+	l.terminated = false
+}
+
+// soa_index_int lowers an index expression to int.
+@(private)
+soa_index_int :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	idx := lower_expr(l, e)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	return convert_value(l, idx, e.type, types.INT)
+}
+
+// soa_leaf_stride is the per-element size of one column.
+@(private)
+soa_leaf_stride :: proc(l: ^Lowerer, soa_id: types.ID, col: int) -> int {
+	leaves := types.soa_flatten_fields(l.tt, resolve_distinct_type(l.tt, types.info_of(l.tt, soa_id).elem))
+	defer delete(leaves)
+	return types.size_of(l.tt, leaves[col].type)
+}
+
+// soa_col_base returns the address of a column's first element: the inline
+// array's address for fixed layouts, the stored column pointer otherwise.
+@(private)
+soa_col_base :: proc(l: ^Lowerer, base: Soa_Base, col: int) -> Value_ID {
+	info := types.info_of(l.tt, base.soa_id)
+	data := types.soa_data_current(l.tt, base.soa_id)
+	fld := data.fields[col]
+	if info.soa_kind == 1 || info.soa_kind == 4 {
+		return field_ptr(&l.b, base.hdr, fld.offset, types.add_pointer(l.tt, fld.type))
+	}
+	// A stored column pointer ({[^]leaf} at the field offset).
+	slot := field_ptr(&l.b, base.hdr, fld.offset, types.add_pointer(l.tt, fld.type))
+	return load(&l.b, slot, fld.type)
+}
+
+// soa_col_elem_addr returns the address of element `idx` in column `col`,
+// typed as a pointer to the column's leaf type.
+@(private)
+soa_col_elem_addr :: proc(l: ^Lowerer, base: Soa_Base, col: int, idx: Value_ID, leaf_type: types.ID) -> Value_ID {
+	col_addr := soa_col_base(l, base, col)
+	stride := soa_leaf_stride(l, base.soa_id, col)
+	return elem_ptr(&l.b, col_addr, idx, stride, 0, types.add_pointer(l.tt, leaf_type))
+}
+
+// soa_elem_gather copies element `idx` into a fresh temporary and returns its
+// address (the direct emitter's emit_soa_gather_slots).
+@(private)
+soa_elem_gather :: proc(l: ^Lowerer, base: Soa_Base, idx: Value_ID) -> Value_ID {
+	info := types.info_of(l.tt, base.soa_id)
+	elem := info.elem
+	elem_base := resolve_distinct_type(l.tt, elem)
+	elem_size := types.size_of(l.tt, elem)
+	tmp := alloca_object(l, elem)
+	if elem_size > 0 {
+		mem_zero(&l.b, tmp, i64(elem_size))
+	}
+	leaves := types.soa_flatten_fields(l.tt, elem_base)
+	defer delete(leaves)
+	for leaf, li in leaves {
+		fsz := types.size_of(l.tt, leaf.type)
+		if fsz == 0 {
+			continue
+		}
+		src := soa_col_elem_addr(l, base, li, idx, leaf.type)
+		dst := field_ptr(&l.b, tmp, leaf.elem_offset, types.add_pointer(l.tt, leaf.type))
+		blit(&l.b, dst, src, i64(fsz))
+	}
+	return tmp
+}
+
+// soa_elem_scatter copies the element at `src` into element `idx`.
+@(private)
+soa_elem_scatter :: proc(l: ^Lowerer, base: Soa_Base, idx: Value_ID, src: Value_ID) {
+	info := types.info_of(l.tt, base.soa_id)
+	elem_base := resolve_distinct_type(l.tt, info.elem)
+	leaves := types.soa_flatten_fields(l.tt, elem_base)
+	defer delete(leaves)
+	for leaf, li in leaves {
+		fsz := types.size_of(l.tt, leaf.type)
+		if fsz == 0 {
+			continue
+		}
+		dst := soa_col_elem_addr(l, base, li, idx, leaf.type)
+		s := field_ptr(&l.b, src, leaf.elem_offset, types.add_pointer(l.tt, leaf.type))
+		blit(&l.b, dst, s, i64(fsz))
+	}
+}
+
+// lower_soa_index_value lowers an rvalue `x[i]` on an #soa value: bounds check,
+// gather the element into a temporary.
+@(private)
+lower_soa_index_value :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	base, ok := soa_base_of(l, e.left)
+	if !ok {
+		if !l.failed {
+			lower_fail(l, "index of unsupported #soa expression")
+		}
+		return INVALID_VALUE
+	}
+	idx := soa_index_int(l, e.right)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	soa_bounds_check(l, base, idx)
+	tmp := soa_elem_gather(l, base, idx)
+	if value_class(l.tt, e.type) == .Mem {
+		return tmp
+	}
+	return load(&l.b, tmp, e.type)
+}
+
+// lower_soa_index_store lowers `x[i] = v` (and compound forms): gather for the
+// compound read, then scatter the new element back into the columns.
+@(private)
+lower_soa_index_store :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
+	base, ok := soa_base_of(l, stmt.lhs.left)
+	if !ok {
+		if !l.failed {
+			lower_fail(l, "store through an unsupported #soa expression")
+		}
+		return
+	}
+	idx := soa_index_int(l, stmt.lhs.right)
+	if l.failed {
+		return
+	}
+	soa_bounds_check(l, base, idx)
+	if stmt.assign_op == .Set {
+		v := lower_expr(l, stmt.expr)
+		if l.failed {
+			return
+		}
+		if value_class(l.tt, stmt.expr.type) != .Mem {
+			lower_fail(l, "aggregate #soa element from a non-address value")
+			return
+		}
+		soa_elem_scatter(l, base, idx, v)
+		return
+	}
+	// Compound: read the old element, combine, write back.
+	old := soa_elem_gather(l, base, idx)
+	rhs := lower_expr(l, stmt.expr)
+	if l.failed {
+		return
+	}
+	old_v := load(&l.b, old, stmt.lhs.type)
+	res := lower_compound(l, stmt.assign_op, stmt.lhs.type, old_v, rhs)
+	if l.failed {
+		return
+	}
+	store(&l.b, old, res)
+	soa_elem_scatter(l, base, idx, old)
+}
+
+// soa_leaf_for_offset finds the leaf column holding [off, off + size).
+@(private)
+soa_leaf_for_offset :: proc(l: ^Lowerer, elem_base: types.ID, off, size: int) -> (col: int, sub: int, direct: bool) {
+	leaves := types.soa_flatten_fields(l.tt, elem_base)
+	defer delete(leaves)
+	for leaf, li in leaves {
+		loff := leaf.elem_offset
+		lsz := types.size_of(l.tt, leaf.type)
+		if off >= loff && off < loff + lsz {
+			return li, off - loff, off + size <= loff + lsz
+		}
+	}
+	return -1, 0, false
+}
+
+// soa_root_index walks down a Field chain to the #soa Index (or #soa pointer)
+// it is rooted at, accumulating the offset within the element.
+@(private)
+soa_root_index :: proc(l: ^Lowerer, e: ^checked.Expr) -> (root: ^checked.Expr, total_off: int) {
+	total_off = e.field_offset
+	cur := e.left
+	for cur != nil && cur.kind == .Field {
+		total_off += cur.field_offset
+		cur = cur.left
+	}
+	return cur, total_off
+}
+
+// lower_soa_field_addr lowers the address of `x[i].f` (or `x[i].f.g`...):
+// the column element address plus the offset inside the leaf. A field that
+// spans several leaves materializes a temporary instead (like the direct
+// emitter).
+@(private)
+lower_soa_field_addr :: proc(l: ^Lowerer, e: ^checked.Expr, root: ^checked.Expr, total_off: int) -> Value_ID {
+	if root == nil || root.kind != .Index {
+		lower_fail(l, "unsupported #soa field access")
+		return INVALID_VALUE
+	}
+	base, ok := soa_base_of(l, root.left)
+	if !ok {
+		if !l.failed {
+			lower_fail(l, "field of an unsupported #soa expression")
+		}
+		return INVALID_VALUE
+	}
+	idx := soa_index_int(l, root.right)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	soa_bounds_check(l, base, idx)
+	elem_base := resolve_distinct_type(l.tt, types.info_of(l.tt, base.soa_id).elem)
+	field_size := types.size_of(l.tt, e.type)
+	col, sub, direct := soa_leaf_for_offset(l, elem_base, total_off, field_size)
+	if col < 0 {
+		lower_fail(l, "field not inside an #soa column")
+		return INVALID_VALUE
+	}
+	if direct {
+		leaves_d := types.soa_flatten_fields(l.tt, elem_base)
+		leaf_type := e.type
+		for leaf_d, li_d in leaves_d {
+			if li_d == col {
+				leaf_type = leaf_d.type
+				break
+			}
+		}
+		delete(leaves_d)
+		addr := soa_col_elem_addr(l, base, col, idx, leaf_type)
+		if sub != 0 {
+			return field_ptr(&l.b, addr, sub, types.add_pointer(l.tt, e.type))
+		}
+		return addr
+	}
+	// The field spans leaves: gather its leaves into a temporary.
+	tmp := alloca_object(l, e.type)
+	mem_zero(&l.b, tmp, i64(field_size))
+	leaves := types.soa_flatten_fields(l.tt, elem_base)
+	defer delete(leaves)
+	for leaf, li in leaves {
+		if leaf.elem_offset < total_off || leaf.elem_offset >= total_off + field_size {
+			continue
+		}
+		fsz := types.size_of(l.tt, leaf.type)
+		src := soa_col_elem_addr(l, base, li, idx, leaf.type)
+		dst := field_ptr(&l.b, tmp, leaf.elem_offset - total_off, types.add_pointer(l.tt, leaf.type))
+		blit(&l.b, dst, src, i64(fsz))
+	}
+	return tmp
+}
+
+// lower_soa_column_view builds the slice header of a column access `x.col`
+// on a slice/dynamic/fixed-capacity #soa: {column storage, #soa length}.
+@(private)
+lower_soa_column_view :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	base, ok := soa_base_of(l, e.left)
+	if !ok {
+		if !l.failed {
+			lower_fail(l, "column of an unsupported #soa expression")
+		}
+		return INVALID_VALUE
+	}
+	data := types.soa_data_current(l.tt, base.soa_id)
+	col := -1
+	for f, fi in data.fields {
+		if f.offset == e.field_offset {
+			col = fi
+			break
+		}
+	}
+	if col < 0 {
+		lower_fail(l, "unsupported #soa column")
+		return INVALID_VALUE
+	}
+	col_addr := soa_col_base(l, base, col)
+	length := soa_len_value(l, base)
+	view := alloca_raw(&l.b, 16, 8)
+	store(&l.b, field_ptr(&l.b, view, 0, types.add_pointer(l.tt, types.RAWPTR)), col_addr)
+	store(&l.b, field_ptr(&l.b, view, 8, types.add_pointer(l.tt, types.INT)), length)
+	return view
+}
+
+// lower_soa_merge lowers the write-back of a `for &v in soa` iteration: each
+// leaf whose bytes differ from the iteration-start snapshot is stored into its
+// column, so writes through the element copy do not clobber direct column
+// writes (the direct emitter's emit_soa_merge).
+@(private)
+lower_soa_merge :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
+	if stmt.lhs == nil || stmt.expr == nil || stmt.local < 0 {
+		return
+	}
+	// The merge target is `iter[i]`; a pointer-to-pointer iteration base is
+	// reached through a conversion to a multi-pointer (`__iter` holds the
+	// address of the #soa pointer parameter): deref it once to get the #soa.
+	lhs := stmt.lhs
+	if lhs.kind != .Index || lhs.left == nil {
+		lower_fail(l, "unsupported #soa merge target")
+		return
+	}
+	base_expr := lhs.left
+	if base_expr.kind == .Conversion && base_expr.left != nil {
+		base_expr = base_expr.left
+		if types.kind_of(l.tt, base_expr.type) == .Pointer {
+			d := &checked.Expr{
+				kind  = .Deref,
+				type  = types.elem_of(l.tt, base_expr.type),
+				left  = base_expr,
+				pos   = base_expr.pos,
+			}
+			base_expr = d
+		}
+	}
+	base, ok := soa_base_of(l, base_expr)
+	if !ok {
+		if !l.failed {
+			lower_fail(l, "merge into an unsupported #soa expression")
+		}
+		return
+	}
+	idx := soa_index_int(l, lhs.right)
+	if l.failed {
+		return
+	}
+	soa_bounds_check(l, base, idx)
+	elem_base := resolve_distinct_type(l.tt, types.info_of(l.tt, base.soa_id).elem)
+	v_addr := local_slot(l, stmt.expr.local)
+	snap_addr := local_slot(l, stmt.local)
+	if l.failed {
+		return
+	}
+	leaves := types.soa_flatten_fields(l.tt, elem_base)
+	defer delete(leaves)
+	for leaf, li in leaves {
+		fsz := types.size_of(l.tt, leaf.type)
+		if fsz == 0 {
+			continue
+		}
+		col_addr := soa_col_elem_addr(l, base, li, idx, leaf.type)
+		v_leaf := field_ptr(&l.b, v_addr, leaf.elem_offset, types.add_pointer(l.tt, leaf.type))
+		s_leaf := field_ptr(&l.b, snap_addr, leaf.elem_offset, types.add_pointer(l.tt, leaf.type))
+		differs := bytes_differ(l, v_leaf, s_leaf, fsz)
+		store_bb := create_block(&l.b)
+		done_bb := create_block(&l.b)
+		cond_br(&l.b, differs, store_bb, done_bb)
+		switch_block(&l.b, store_bb)
+		l.terminated = false
+		blit(&l.b, col_addr, v_leaf, i64(fsz))
+		br(&l.b, done_bb)
+		switch_block(&l.b, done_bb)
+		l.terminated = false
+	}
+}
+
+// bytes_differ compares two memory objects of `size` bytes and returns a
+// bool value: an unrolled chunk-wise xor accumulation.
+@(private)
+bytes_differ :: proc(l: ^Lowerer, a, b: Value_ID, size: int) -> Value_ID {
+	acc: Value_ID = INVALID_VALUE
+	off := 0
+	for off < size {
+		chunk := 8
+		chunk_type := types.U64
+		if size - off < 8 {
+			if size - off >= 4 {
+				chunk = 4
+				chunk_type = types.U32
+			} else if size - off >= 2 {
+				chunk = 2
+				chunk_type = types.U16
+			} else {
+				chunk = 1
+				chunk_type = types.U8
+			}
+		}
+		pa := field_ptr(&l.b, a, off, types.add_pointer(l.tt, chunk_type))
+		pb := field_ptr(&l.b, b, off, types.add_pointer(l.tt, chunk_type))
+		va := load(&l.b, pa, chunk_type)
+		vb := load(&l.b, pb, chunk_type)
+		x := binary(&l.b, .Xor, chunk_type, va, vb)
+		acc = x if acc == INVALID_VALUE else binary(&l.b, .Or, chunk_type, acc, x)
+		off += chunk
+	}
+	if acc == INVALID_VALUE {
+		return const_int(&l.b, types.BOOL, 0)
+	}
+	return icmp(&l.b, .Ne, types.BOOL, acc, const_int(&l.b, fn_operand_type(l, acc), 0))
+}
+
+// lower_soa_pointer_make lowers `&x[i]` on an #soa value: the 16-byte
+// {header, index} pair the #soa^ type represents.
+@(private)
+lower_soa_pointer_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	idx_expr := e.left
+	if idx_expr == nil || idx_expr.kind != .Index {
+		lower_fail(l, "unsupported #soa pointer expression")
+		return INVALID_VALUE
+	}
+	base, ok := soa_base_of(l, idx_expr.left)
+	if !ok {
+		if !l.failed {
+			lower_fail(l, "pointer into an unsupported #soa expression")
+		}
+		return INVALID_VALUE
+	}
+	idx := soa_index_int(l, idx_expr.right)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	soa_bounds_check(l, base, idx)
+	pair := alloca_raw(&l.b, 16, 8)
+	store(&l.b, field_ptr(&l.b, pair, 0, types.add_pointer(l.tt, types.RAWPTR)), base.hdr)
+	store(&l.b, field_ptr(&l.b, pair, 8, types.add_pointer(l.tt, types.INT)), idx)
+	return pair
+}
+
+// soa_pointer_parts reads an #soa^ value into (header, index) slots.
+@(private)
+soa_pointer_parts :: proc(l: ^Lowerer, v: Value_ID) -> (hdr: Value_ID, idx: Value_ID) {
+	hdr = load(&l.b, field_ptr(&l.b, v, 0, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	idx = load(&l.b, field_ptr(&l.b, v, 8, types.add_pointer(l.tt, types.INT)), types.INT)
+	return
+}
+
+// lower_soa_pointer_deref lowers `p^` of a #soa^ pointer: gather the pointed
+// element.
+@(private)
+lower_soa_pointer_deref :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	pv := lower_expr(l, e.left)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	soa_id := types.info_of(l.tt, resolve_distinct_type(l.tt, e.left.type)).elem
+	hdr, idx := soa_pointer_parts(l, pv)
+	base := Soa_Base{hdr = hdr, soa_id = resolve_distinct_type(l.tt, soa_id)}
+	soa_bounds_check(l, base, idx)
+	tmp := soa_elem_gather(l, base, idx)
+	if value_class(l.tt, e.type) == .Mem {
+		return tmp
+	}
+	return load(&l.b, tmp, e.type)
+}
+
+// lower_soa_ptr_field_addr lowers `p.f` on a #soa^ pointer: the column element
+// address of the pointed element.
+@(private)
+lower_soa_ptr_field_addr :: proc(l: ^Lowerer, e: ^checked.Expr, ptr_expr: ^checked.Expr, total_off: int) -> Value_ID {
+	pv := lower_expr(l, ptr_expr)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	soa_id := resolve_distinct_type(l.tt, types.info_of(l.tt, resolve_distinct_type(l.tt, ptr_expr.type)).elem)
+	hdr, idx := soa_pointer_parts(l, pv)
+	base := Soa_Base{hdr = hdr, soa_id = soa_id}
+	soa_bounds_check(l, base, idx)
+	elem_base := resolve_distinct_type(l.tt, types.info_of(l.tt, soa_id).elem)
+	field_size := types.size_of(l.tt, e.type)
+	col, sub, direct := soa_leaf_for_offset(l, elem_base, total_off, field_size)
+	if col < 0 {
+		lower_fail(l, "field not inside an #soa column")
+		return INVALID_VALUE
+	}
+	if !direct {
+		lower_fail(l, "multi-leaf field through an #soa pointer")
+		return INVALID_VALUE
+	}
+	leaves_p := types.soa_flatten_fields(l.tt, elem_base)
+	leaf_type := e.type
+	for leaf_p, li_p in leaves_p {
+		if li_p == col {
+			leaf_type = leaf_p.type
+			break
+		}
+	}
+	delete(leaves_p)
+	addr := soa_col_elem_addr(l, base, col, idx, leaf_type)
+	if sub != 0 {
+		return field_ptr(&l.b, addr, sub, types.add_pointer(l.tt, e.type))
+	}
+	return addr
+}
+
+// --- allocation, growth and free -----------------------------------------
+
+// soa_align_up rounds an integer value up to a power-of-two alignment.
+@(private)
+soa_align_up :: proc(l: ^Lowerer, v: Value_ID, align: int) -> Value_ID {
+	if align <= 1 {
+		return v
+	}
+	a := u64(align)
+	added := add(&l.b, types.INT, v, const_int(&l.b, types.INT, a - 1))
+	return binary(&l.b, .And, types.INT, added, const_int(&l.b, types.INT, ~(a - 1)))
+}
+
+// soa_leaf_size_of is the element size of column `col`.
+@(private)
+soa_leaf_size_of :: proc(l: ^Lowerer, soa_id: types.ID, col: int) -> int {
+	return soa_leaf_stride(l, soa_id, col)
+}
+
+// soa_col_offsets computes the byte offset of every column inside one
+// allocation of `cap` elements, plus the total size. It is a port of the
+// direct emitter's soa_col_offsets_runtime, which mirrors the reference's
+// _soa_layout: sequential columns aligned to the element alignment with 4 KiB
+// page staggering, so allocations from append, reserve and the runtime's own
+// reserve_soa agree on the layout and total size.
+@(private)
+soa_col_offsets :: proc(l: ^Lowerer, soa_id: types.ID, cap: Value_ID) -> (offs: []Value_ID, total: Value_ID) {
+	info := types.info_of(l.tt, soa_id)
+	data := types.soa_data_current(l.tt, soa_id)
+	ncols := types.soa_col_count(l.tt, soa_id)
+	offs = make([]Value_ID, ncols)
+	offs_buf := alloca_raw(&l.b, max(ncols, 1) * 8, 8)
+	rcx_slot := alloca_raw(&l.b, 8, 8)
+	store(&l.b, rcx_slot, const_int(&l.b, types.INT, 0))
+	zero := const_int(&l.b, types.INT, 0)
+	one := const_int(&l.b, types.INT, 1)
+	if info.soa_kind == 4 {
+		for ci in 0 ..< ncols {
+			fsz := soa_leaf_size_of(l, soa_id, ci)
+			leaves := types.soa_flatten_fields(l.tt, resolve_distinct_type(l.tt, info.elem))
+			fal := types.align_of(l.tt, leaves[ci].type)
+			delete(leaves)
+			rcx := load(&l.b, rcx_slot, types.INT)
+			rcx = soa_align_up(l, rcx, fal)
+			store(&l.b, rcx_slot, rcx)
+			store(&l.b, field_ptr(&l.b, offs_buf, ci * 8, types.add_pointer(l.tt, types.INT)), rcx)
+			n := binary(&l.b, .Mul, types.INT, cap, const_int(&l.b, types.INT, u64(fsz)))
+			store(&l.b, rcx_slot, add(&l.b, types.INT, rcx, n))
+		}
+	} else {
+		max_align := types.align_of(l.tt, types.elem_of(l.tt, soa_id))
+		step := max(max_align, 128)
+		j_slot := alloca_raw(&l.b, 8, 8)
+		start_slot := alloca_raw(&l.b, 8, 8)
+		for ci in 0 ..< ncols {
+			fsz := soa_leaf_size_of(l, soa_id, ci)
+			rcx := load(&l.b, rcx_slot, types.INT)
+			rcx = soa_align_up(l, rcx, max_align)
+			store(&l.b, rcx_slot, rcx)
+			store(&l.b, field_ptr(&l.b, offs_buf, ci * 8, types.add_pointer(l.tt, types.INT)), rcx)
+			if ci > 0 && ci < 32 {
+				store(&l.b, start_slot, rcx)
+				store(&l.b, j_slot, zero)
+				top := create_block(&l.b)
+				adjust := create_block(&l.b)
+				done := create_block(&l.b)
+				br(&l.b, top)
+				switch_block(&l.b, top)
+				l.terminated = false
+				rcx_t := load(&l.b, rcx_slot, types.INT)
+				j_t := load(&l.b, j_slot, types.INT)
+				more := icmp(&l.b, .Ult, types.BOOL, j_t, const_int(&l.b, types.INT, u64(ci)))
+				next_j := create_block(&l.b)
+				check_bb := create_block(&l.b)
+				cond_br(&l.b, more, check_bb, done)
+				switch_block(&l.b, check_bb)
+				l.terminated = false
+				off_j := load(&l.b, elem_ptr(&l.b, offs_buf, j_t, 8, 0, types.add_pointer(l.tt, types.INT)), types.INT)
+				apart := sub(&l.b, types.INT, rcx_t, off_j)
+				far := icmp(&l.b, .Uge, types.BOOL, apart, const_int(&l.b, types.INT, 3968))
+				residue := binary(&l.b, .And, types.INT, apart, const_int(&l.b, types.INT, 4095))
+				low := icmp(&l.b, .Ult, types.BOOL, residue, const_int(&l.b, types.INT, 128))
+				high := icmp(&l.b, .Ugt, types.BOOL, residue, const_int(&l.b, types.INT, 3968))
+				collides := binary(&l.b, .Or, types.BOOL, low, high)
+				hit := binary(&l.b, .And, types.BOOL, far, collides)
+				cond_br(&l.b, hit, adjust, next_j)
+				switch_block(&l.b, next_j)
+				l.terminated = false
+				store(&l.b, j_slot, add(&l.b, types.INT, j_t, one))
+				br(&l.b, top)
+				switch_block(&l.b, adjust)
+				l.terminated = false
+				bumped := soa_align_up(l, add(&l.b, types.INT, rcx_t, one), step)
+				delta := sub(&l.b, types.INT, bumped, load(&l.b, start_slot, types.INT))
+				col_bytes := binary(&l.b, .Mul, types.INT, cap, const_int(&l.b, types.INT, u64(fsz)))
+				limit := select_value(&l.b, types.INT, icmp(&l.b, .Ugt, types.BOOL, col_bytes, const_int(&l.b, types.INT, 4096)), const_int(&l.b, types.INT, 4096), col_bytes)
+				fits := icmp(&l.b, .Ule, types.BOOL, delta, limit)
+				keep := create_block(&l.b)
+				stop := create_block(&l.b)
+				cond_br(&l.b, fits, keep, stop)
+				switch_block(&l.b, keep)
+				l.terminated = false
+				store(&l.b, rcx_slot, bumped)
+				store(&l.b, j_slot, zero)
+				br(&l.b, top)
+				switch_block(&l.b, stop)
+				l.terminated = false
+				store(&l.b, rcx_slot, load(&l.b, start_slot, types.INT))
+				br(&l.b, done)
+				switch_block(&l.b, done)
+				l.terminated = false
+			}
+			rcx = load(&l.b, rcx_slot, types.INT)
+			n := binary(&l.b, .Mul, types.INT, cap, const_int(&l.b, types.INT, u64(fsz)))
+			store(&l.b, rcx_slot, add(&l.b, types.INT, rcx, n))
+		}
+		rcx := load(&l.b, rcx_slot, types.INT)
+		rcx = soa_align_up(l, rcx, max_align)
+		store(&l.b, rcx_slot, rcx)
+	}
+	for ci in 0 ..< ncols {
+		offs[ci] = load(&l.b, field_ptr(&l.b, offs_buf, ci * 8, types.add_pointer(l.tt, types.INT)), types.INT)
+	}
+	total = load(&l.b, rcx_slot, types.INT)
+	return
+}
+
+// soa_max_align is the alignment the layout gives the whole column block.
+@(private)
+soa_max_align :: proc(l: ^Lowerer, soa_id: types.ID) -> int {
+	max_align := 1
+	data := types.soa_data_current(l.tt, soa_id)
+	for f in data.fields {
+		if types.kind_of(l.tt, resolve_distinct_type(l.tt, f.type)) != .Array &&
+		   types.kind_of(l.tt, resolve_distinct_type(l.tt, f.type)) != .Multi_Pointer {
+			continue
+		}
+		fa := types.align_of(l.tt, types.elem_of(l.tt, f.type))
+		if fa > max_align {
+			max_align = fa
+		}
+	}
+	return max_align
+}
+
+// soa_len_of_expr lowers an optional length operand to int.
+@(private)
+soa_len_of_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	if e == nil {
+		return const_int(&l.b, types.INT, 0)
+	}
+	v := lower_expr(l, e)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	return convert_value(l, v, e.type, types.INT)
+}
+
+// lower_soa_make_impl lowers `make(#soa[...]T, len[, cap][, allocator])`.
+// Slice and dynamic #soa headers get one heap block holding every column at
+// the staggered layout offsets; fixed-capacity dynamic arrays only record the
+// length over their inline columns.
+@(private)
+lower_soa_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value: Value_ID, err: Value_ID) {
+	err = INVALID_VALUE
+	soa_id := resolve_distinct_type(l.tt, e.type)
+	info := types.info_of(l.tt, soa_id)
+	alloc := allocator_info(l)
+	err_t := allocator_error_type(l.tt)
+	hdr_sz := types.size_of(l.tt, soa_id)
+	hdr := alloca_raw(&l.b, (hdr_sz + 7) &~ 7, max(types.align_of(l.tt, soa_id), 8))
+	mem_zero(&l.b, hdr, i64(hdr_sz))
+	len_v := soa_len_of_expr(l, e.left)
+	if l.failed {
+		return INVALID_VALUE, INVALID_VALUE
+	}
+	cap_v := len_v
+	if e.right != nil {
+		cap_v = soa_len_of_expr(l, e.right)
+		if l.failed {
+			return INVALID_VALUE, INVALID_VALUE
+		}
+	}
+	switch info.soa_kind {
+	case 1:
+		lower_fail(l, "make of a fixed #soa array")
+		return INVALID_VALUE, INVALID_VALUE
+	case 4:
+		// Inline columns: the length is the only header word to set.
+		store(&l.b, field_ptr(&l.b, hdr, hdr_sz - 8, types.add_pointer(l.tt, types.INT)), len_v)
+		if want_err {
+			err = zero_value(l, err_t)
+		}
+		return hdr, err
+	}
+	if !alloc.available {
+		lower_fail(l, "make of an #soa without an available context allocator")
+		return INVALID_VALUE, INVALID_VALUE
+	}
+	offs, total := soa_col_offsets(l, soa_id, cap_v)
+	defer delete(offs)
+	align_v := const_int(&l.b, types.INT, u64(soa_max_align(l, soa_id)))
+	alloc_proc: Value_ID
+	alloc_data: Value_ID
+	if len(e.args) > 0 && e.args[0] != nil {
+		alloc_proc, alloc_data, _ = allocator_words(l, e.args[0], alloc)
+		if l.failed {
+			return INVALID_VALUE, INVALID_VALUE
+		}
+	} else {
+		ctx := context_value(l)
+		if ctx == INVALID_VALUE {
+			lower_fail(l, "make of an #soa needs a context this procedure has none for")
+			return INVALID_VALUE, INVALID_VALUE
+		}
+		alloc_ptr := field_ptr(&l.b, ctx, alloc.alloc_field_off, types.add_pointer(l.tt, alloc.alloc_type))
+		alloc_proc = load(&l.b, field_ptr(&l.b, alloc_ptr, alloc.proc_off, types.add_pointer(l.tt, alloc.proc_type)), alloc.proc_type)
+		alloc_data = load(&l.b, field_ptr(&l.b, alloc_ptr, alloc.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	}
+	buf := allocator_call_from(l, alloc, alloc_proc, alloc_data, 0, total, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
+	if l.failed {
+		return INVALID_VALUE, INVALID_VALUE
+	}
+	data := load(&l.b, field_ptr(&l.b, buf, alloc.ret_data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	for ci in 0 ..< types.soa_col_count(l.tt, soa_id) {
+		col := add(&l.b, types.RAWPTR, data, offs[ci])
+		store(&l.b, field_ptr(&l.b, hdr, ci * 8, types.add_pointer(l.tt, types.RAWPTR)), col)
+	}
+	store(&l.b, field_ptr(&l.b, hdr, soa_len_offset_of(l.tt, soa_id), types.add_pointer(l.tt, types.INT)), len_v)
+	if info.soa_kind == 3 {
+		store(&l.b, field_ptr(&l.b, hdr, types.soa_cap_offset(l.tt, soa_id), types.add_pointer(l.tt, types.INT)), cap_v)
+		store(&l.b, field_ptr(&l.b, hdr, types.soa_len_offset(l.tt, soa_id) + 16 + alloc.proc_off, types.add_pointer(l.tt, alloc.proc_type)), alloc_proc)
+		store(&l.b, field_ptr(&l.b, hdr, types.soa_len_offset(l.tt, soa_id) + 16 + alloc.data_off, types.add_pointer(l.tt, types.RAWPTR)), alloc_data)
+	}
+	if want_err {
+		err = coerce_operand(l, slot_value(l, buf, alloc.ret_err_off, alloc.ret_err_type), err_t)
+		if l.failed {
+			return INVALID_VALUE, INVALID_VALUE
+		}
+	}
+	return hdr, err
+}
+
+// Soa_Free_Parts is what lower_free needs from an #soa header to release it.
+@(private)
+Soa_Free_Parts :: struct {
+	ptr:           Value_ID,
+	old_size:      Value_ID,
+	hdr_alloc_off: int,
+	hdr_size:      int,
+}
+
+// soa_free_parts reads an #soa header for freeing: the block pointer is the
+// first column's storage and the size is the column layout total for the
+// capacity (fixed and fixed-capacity arrays own no block).
+@(private)
+soa_free_parts :: proc(l: ^Lowerer, hdr: Value_ID, soa_id: types.ID) -> Soa_Free_Parts {
+	info := types.info_of(l.tt, soa_id)
+	p := Soa_Free_Parts{hdr_size = types.size_of(l.tt, soa_id)}
+	switch info.soa_kind {
+	case 1, 4:
+		p.ptr = const_int(&l.b, types.RAWPTR, 0)
+		p.old_size = const_int(&l.b, types.INT, 0)
+	case 2, 3:
+		p.ptr = load(&l.b, field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+		cap_v: Value_ID
+		if info.soa_kind == 2 {
+			cap_v = load(&l.b, field_ptr(&l.b, hdr, soa_len_offset_of(l.tt, soa_id), types.add_pointer(l.tt, types.INT)), types.INT)
+		} else {
+			cap_v = load(&l.b, field_ptr(&l.b, hdr, types.soa_cap_offset(l.tt, soa_id), types.add_pointer(l.tt, types.INT)), types.INT)
+			p.hdr_alloc_off = types.soa_len_offset(l.tt, soa_id) + 16
+		}
+		offs, total := soa_col_offsets(l, soa_id, cap_v)
+		delete(offs)
+		p.old_size = total
+	}
+	return p
+}
+
+// soa_stage_value materializes one appended element into a temporary and
+// returns its address.
+@(private)
+soa_stage_value :: proc(l: ^Lowerer, v: Value_ID, v_type, elem_type: types.ID) -> Value_ID {
+	tmp := alloca_object(l, elem_type)
+	if value_class(l.tt, elem_type) == .Mem {
+		if value_class(l.tt, v_type) != .Mem {
+			lower_fail(l, "#soa element from a non-address value")
+			return INVALID_VALUE
+		}
+		blit(&l.b, tmp, v, i64(types.size_of(l.tt, elem_type)))
+		return tmp
+	}
+	cv := convert_value(l, v, v_type, elem_type)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	store(&l.b, tmp, cv)
+	return tmp
+}
+
+// lower_soa_append_impl lowers `append(&x, a, b, ...)` on an #soa dynamic or
+// fixed-capacity dynamic array: stage the elements, grow the column block
+// through the header allocator (copying the old columns, freeing the old
+// block), scatter, bump the length. The value is the number of elements
+// appended.
+@(private)
+lower_soa_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value: Value_ID, err: Value_ID) {
+	err = INVALID_VALUE
+	soa_id := resolve_distinct_type(l.tt, e.left.type)
+	info := types.info_of(l.tt, soa_id)
+	kind := info.soa_kind
+	if kind != 3 && kind != 4 {
+		lower_fail(l, "append to a non-growable #soa")
+		return INVALID_VALUE, INVALID_VALUE
+	}
+	if e.or_index == 1 {
+		lower_fail(l, "spread append to an #soa")
+		return INVALID_VALUE, INVALID_VALUE
+	}
+	alloc := allocator_info(l)
+	if kind == 3 && !alloc.available {
+		lower_fail(l, "append to an #soa without an available context allocator")
+		return INVALID_VALUE, INVALID_VALUE
+	}
+	hdr := lower_addr(l, e.left)
+	if l.failed {
+		return INVALID_VALUE, INVALID_VALUE
+	}
+	base := Soa_Base{hdr = hdr, soa_id = soa_id}
+	len_off := soa_len_offset_of(l.tt, soa_id)
+	len_ptr := field_ptr(&l.b, hdr, len_off, types.add_pointer(l.tt, types.INT))
+	len0 := load(&l.b, len_ptr, types.INT)
+	elem := info.elem
+	n := len(e.args)
+	stages := make([]Value_ID, n)
+	defer delete(stages)
+	for arg, i in e.args {
+		v := lower_expr(l, arg)
+		if l.failed {
+			return INVALID_VALUE, INVALID_VALUE
+		}
+		stages[i] = soa_stage_value(l, v, arg.type, elem)
+		if l.failed {
+			return INVALID_VALUE, INVALID_VALUE
+		}
+	}
+	count := const_int(&l.b, types.INT, u64(n))
+	if kind == 4 {
+		avail := sub(&l.b, types.INT, const_int(&l.b, types.INT, u64(info.array_len)), len0)
+		no_room := icmp(&l.b, .Uge, types.BOOL, count, avail)
+		write_count := select_value(&l.b, types.INT, no_room, avail, count)
+		for stage, i in stages {
+			room := icmp(&l.b, .Ugt, types.BOOL, write_count, const_int(&l.b, types.INT, u64(i)))
+			do_bb := create_block(&l.b)
+			done_bb := create_block(&l.b)
+			cond_br(&l.b, room, do_bb, done_bb)
+			switch_block(&l.b, do_bb)
+			l.terminated = false
+			soa_elem_scatter(l, base, add(&l.b, types.INT, len0, const_int(&l.b, types.INT, u64(i))), stage)
+			br(&l.b, done_bb)
+			switch_block(&l.b, done_bb)
+			l.terminated = false
+		}
+		store(&l.b, len_ptr, add(&l.b, types.INT, len0, write_count))
+		if want_err {
+			err = zero_value(l, allocator_error_type(l.tt))
+		}
+		return write_count, err
+	}
+	// Dynamic: grow when the capacity is short.
+	cap_off := types.soa_cap_offset(l.tt, soa_id)
+	cap_ptr := field_ptr(&l.b, hdr, cap_off, types.add_pointer(l.tt, types.INT))
+	cap0 := load(&l.b, cap_ptr, types.INT)
+	need := add(&l.b, types.INT, len0, count)
+	full := icmp(&l.b, .Ugt, types.BOOL, need, cap0)
+	grow_bb := create_block(&l.b)
+	cont_bb := create_block(&l.b)
+	cond_br(&l.b, full, grow_bb, cont_bb)
+	switch_block(&l.b, grow_bb)
+	l.terminated = false
+	newcap := binary(&l.b, .Mul, types.INT, cap0, const_int(&l.b, types.INT, 2))
+	big := icmp(&l.b, .Ugt, types.BOOL, need, newcap)
+	newcap = select_value(&l.b, types.INT, big, need, newcap)
+	small := icmp(&l.b, .Ult, types.BOOL, newcap, const_int(&l.b, types.INT, 4))
+	newcap = select_value(&l.b, types.INT, small, const_int(&l.b, types.INT, 4), newcap)
+	offs_new, total_new := soa_col_offsets(l, soa_id, newcap)
+	defer delete(offs_new)
+	align_v := const_int(&l.b, types.INT, u64(soa_max_align(l, soa_id)))
+	// The header's allocator when it carries one, else the context's.
+	hdr_proc := load(&l.b, field_ptr(&l.b, hdr, types.soa_len_offset(l.tt, soa_id) + 16 + alloc.proc_off, types.add_pointer(l.tt, alloc.proc_type)), alloc.proc_type)
+	hdr_data := load(&l.b, field_ptr(&l.b, hdr, types.soa_len_offset(l.tt, soa_id) + 16 + alloc.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	ctx_proc: Value_ID
+	ctx_data: Value_ID
+	ctx := context_value(l)
+	if ctx == INVALID_VALUE {
+		lower_fail(l, "append to an #soa needs a context this procedure has none for")
+		return INVALID_VALUE, INVALID_VALUE
+	}
+	alloc_ptr := field_ptr(&l.b, ctx, alloc.alloc_field_off, types.add_pointer(l.tt, alloc.alloc_type))
+	ctx_proc = load(&l.b, field_ptr(&l.b, alloc_ptr, alloc.proc_off, types.add_pointer(l.tt, alloc.proc_type)), alloc.proc_type)
+	ctx_data = load(&l.b, field_ptr(&l.b, alloc_ptr, alloc.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	has_hdr := icmp(&l.b, .Ne, types.BOOL, hdr_proc, const_int(&l.b, alloc.proc_type, 0))
+	use_proc := select_value(&l.b, alloc.proc_type, has_hdr, hdr_proc, ctx_proc)
+	use_data := select_value(&l.b, types.RAWPTR, has_hdr, hdr_data, ctx_data)
+	buf := allocator_call_from(l, alloc, use_proc, use_data, 0, total_new, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
+	if l.failed {
+		return INVALID_VALUE, INVALID_VALUE
+	}
+	block := load(&l.b, field_ptr(&l.b, buf, alloc.ret_data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	// Copy the live columns into the new block.
+	for ci in 0 ..< types.soa_col_count(l.tt, soa_id) {
+		src := soa_col_base(l, base, ci)
+		dst := add(&l.b, types.RAWPTR, block, offs_new[ci])
+		fsz := soa_leaf_size_of(l, soa_id, ci)
+		nbytes := binary(&l.b, .Mul, types.INT, len0, const_int(&l.b, types.INT, u64(fsz)))
+		lower_copy_bytes(l, dst, src, nbytes)
+		if l.failed {
+			return INVALID_VALUE, INVALID_VALUE
+		}
+	}
+	// Free the old block (the first column's storage) when there is one.
+	old_block := load(&l.b, field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	do_free := create_block(&l.b)
+	no_free := create_block(&l.b)
+	non_nil := icmp(&l.b, .Ne, types.BOOL, old_block, const_int(&l.b, types.RAWPTR, 0))
+	cond_br(&l.b, non_nil, do_free, no_free)
+	switch_block(&l.b, do_free)
+	l.terminated = false
+	offs_old, total_old := soa_col_offsets(l, soa_id, cap0)
+	delete(offs_old)
+	free_buf := allocator_call_from(l, alloc, use_proc, use_data, 1, const_int(&l.b, types.INT, 0), const_int(&l.b, types.INT, 0), old_block, total_old)
+	if free_buf == INVALID_VALUE {
+		return INVALID_VALUE, INVALID_VALUE
+	}
+	br(&l.b, no_free)
+	switch_block(&l.b, no_free)
+	l.terminated = false
+	for ci in 0 ..< types.soa_col_count(l.tt, soa_id) {
+		col := add(&l.b, types.RAWPTR, block, offs_new[ci])
+		store(&l.b, field_ptr(&l.b, hdr, ci * 8, types.add_pointer(l.tt, types.RAWPTR)), col)
+	}
+	store(&l.b, cap_ptr, newcap)
+	store(&l.b, field_ptr(&l.b, hdr, types.soa_len_offset(l.tt, soa_id) + 16 + alloc.proc_off, types.add_pointer(l.tt, alloc.proc_type)), use_proc)
+	store(&l.b, field_ptr(&l.b, hdr, types.soa_len_offset(l.tt, soa_id) + 16 + alloc.data_off, types.add_pointer(l.tt, types.RAWPTR)), use_data)
+	br(&l.b, cont_bb)
+	switch_block(&l.b, cont_bb)
+	l.terminated = false
+	for stage, i in stages {
+		soa_elem_scatter(l, base, add(&l.b, types.INT, len0, const_int(&l.b, types.INT, u64(i))), stage)
+	}
+	store(&l.b, len_ptr, add(&l.b, types.INT, len0, count))
+	if want_err {
+		err = zero_value(l, allocator_error_type(l.tt))
+	}
+	return count, err
+}
+
+// lower_soa_slice_expr lowers `x[lo:hi]` on an #soa value to an #soa[]T slice
+// header: each column pointer moves by lo elements and the length is hi-lo
+// (hi defaults to the source length, lo to zero).
+@(private)
+lower_soa_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr, soa_id: types.ID) -> Value_ID {
+	base, ok := soa_base_of(l, e.left)
+	if !ok {
+		if !l.failed {
+			lower_fail(l, "slice of an unsupported #soa expression")
+		}
+		return INVALID_VALUE
+	}
+	ncols := types.soa_col_count(l.tt, soa_id)
+	res_id := resolve_distinct_type(l.tt, e.type)
+	low := const_int(&l.b, types.INT, 0)
+	if e.low != nil {
+		low = soa_index_int(l, e.low)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
+	high := soa_len_value(l, base)
+	if e.high != nil {
+		high = soa_index_int(l, e.high)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
+	// Bounds: low <= high <= len.
+	if !l.no_bounds_check {
+		length := soa_len_value(l, base)
+		ok_hi := icmp(&l.b, .Ule, types.BOOL, high, length)
+		ok_lo := icmp(&l.b, .Ule, types.BOOL, low, high)
+		cond := binary(&l.b, .And, types.BOOL, ok_hi, ok_lo)
+		ok_block := create_block(&l.b)
+		trap_block := create_block(&l.b)
+		cond_br(&l.b, cond, ok_block, trap_block)
+		switch_block(&l.b, trap_block)
+		trap(&l.b, .Bounds)
+		switch_block(&l.b, ok_block)
+		l.terminated = false
+	}
+	n := sub(&l.b, types.INT, high, low)
+	view_sz := ncols * 8 + 8
+	view := alloca_raw(&l.b, (view_sz + 7) &~ 7, 8)
+	for ci in 0 ..< ncols {
+		src := soa_col_base(l, base, ci)
+		fsz := soa_leaf_size_of(l, soa_id, ci)
+		delta := binary(&l.b, .Mul, types.INT, low, const_int(&l.b, types.INT, u64(fsz)))
+		col := add(&l.b, types.RAWPTR, src, delta)
+		store(&l.b, field_ptr(&l.b, view, ci * 8, types.add_pointer(l.tt, types.RAWPTR)), col)
+	}
+	len_off := types.soa_len_offset(l.tt, res_id)
+	store(&l.b, field_ptr(&l.b, view, len_off, types.add_pointer(l.tt, types.INT)), n)
+	return view
+}

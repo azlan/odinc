@@ -2186,6 +2186,29 @@ main :: proc() -> int {
 		10,
 	},
 	{
+		// #soa fixed arrays: element field stores, gathers, value/index
+		// loops, and the &ref loop's snapshot merge.
+		"soa_fixed_ops",
+		`package main
+P :: struct { x, y: f32 }
+main :: proc() -> int {
+	a: #soa[4]P
+	for i in 0 ..< 4 {
+		a[i].x = f32(i)
+		a[i].y = f32(i) + 10
+	}
+	if a[2].x != 2 || a[2].y != 12 { return 1 }
+	v := a[3]
+	if v.x != 3 || v.y != 13 { return 2 }
+	s := f32(0)
+	for e in a { s += e.x + e.y }
+	if s != 52 { return 3 }
+	for &e in a { e.x += 100 }
+	if a[0].x != 100 || a[3].x != 103 { return 4 }
+	s = 0
+	for e, i in a { s += e.x * f32(i) }
+	if s != 614 { return 5 }
+
 		// A wide SIMD vector is a memory object in this IR: the local is an
 		// alloca, copies are blits, and every lane-wise operation is a scalar
 		// load/op/store loop. The literal fills the object, static and dynamic
@@ -2232,6 +2255,23 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// #soa[dynamic; N] fixed-capacity arrays: inline columns, a runtime
+		// length, appends clamped to the capacity.
+		"soa_fixed_cap",
+		`package main
+P :: struct { x, y: int }
+main :: proc() -> int {
+	a: #soa[dynamic; 3]P
+	for i in 0 ..< 5 {
+		append(&a, P{i, i * 2})
+	}
+	if len(a) != 3 { return 1 }
+	s := 0
+	for e, i in a { s += e.x + e.y + i }
+	if s != 12 { return 2 }
+	a[1].x = 50
+	if a[1].x != 50 || a[0].x != 0 { return 3 }
+
 		// Integer and half lanes: bitwise operators run lane-wise, half
 		// arithmetic widens each lane to f32 and narrows back, and a 32-byte
 		// vector passed by value and returned through the hidden result
@@ -5232,6 +5272,42 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// #soa dynamic operations all lowered by the SSA backend: make,
+		// append (with growth), element gather/scatter, column views,
+		// slicing, #soa^ element pointers and the &ref loop merge.
+		"soa_dynamic_ops",
+		`package main
+P :: struct { x, y: f32 }
+sum_value :: #force_no_inline proc(d: ^#soa[dynamic]P) -> f32 {
+	s := f32(0)
+	for v in d { s += v.x + v.y }
+	return s
+}
+main :: proc() -> int {
+	d := make(#soa[dynamic]P, 0, 2)
+	defer delete(d)
+	for i in 0 ..< 10 { append(&d, P{f32(i), f32(2 * i)}) }
+	if len(d) != 10 { return 1 }
+	if cap(d) < 10 { return 2 }
+	if sum_value(&d) != 135 { return 3 }
+	for &v in d { v.x += 1 }
+	if d[0].x != 1 || d[9].x != 10 { return 4 }
+	for &v, i in d { v.y = f32(i) }
+	if d[3].y != 3 { return 5 }
+	xs := d.x
+	if xs[0] != 1 || xs[9] != 10 { return 6 }
+	xs[0] = 7
+	if d[0].x != 7 { return 7 }
+	s := d[1:4]
+	if len(s) != 3 || s[0].x != 2 || s[2].x != 4 { return 8 }
+	if s[1].y != 1 { return 9 }
+	p := &d[2]
+	if p.x != 3 || p.y != 2 { return 10 }
+	p.x = 33
+	if d[2].x != 33 { return 11 }
+	d[5] = P{55, 66}
+	if d[5].x != 55 || d[5].y != 66 { return 12 }
+
 		// SSEUP aggregates between SSA procedures: a 16-byte vector struct
 		// is SSE + SSEUP in one XMM register as an argument and as a result,
 		// and a struct with a vector member at a non-zero offset exercises
@@ -5334,6 +5410,30 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// The &ref loop merge keeps direct column writes: a leaf the body
+		// did not touch through the element copy is not clobbered by the
+		// scatter-back, and only changed leaves are written.
+		"soa_merge_snapshot",
+		`package main
+P :: struct { x, y: f32 }
+main :: proc() -> int {
+	_ = context.allocator
+	d := make(#soa[dynamic]P, 3, 3)
+	defer delete(d)
+	for i in 0 ..< 3 { d[i] = P{f32(i), f32(i)} }
+	e := d
+	for &v, i in d {
+		v.x += 10
+		if i == 0 {
+			// A direct column write (through a second header) that the
+			// merge must preserve: v.y did not change in the copy.
+			e[0].y = 99
+		}
+	}
+	if d[0].x != 10 || d[0].y != 99 { return 1 }
+	if d[1].x != 11 || d[1].y != 1 { return 2 }
+	if d[2].x != 12 || d[2].y != 2 { return 3 }
+
 		// type_hasher_proc(K) is a Proc_Value sentinel: the backend generates a
 		// per-type hasher helper and patches its address. The hasher is called
 		// indirectly (and passed as a value), so the same data must hash the
