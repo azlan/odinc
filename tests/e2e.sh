@@ -15111,6 +15111,26 @@ main :: proc() -> int {
 	return 42
 }'
 
+# type_soa_field_sizes returns one cached table per element type: every call
+# and every #soa wrapper of the same element type yields the same pointer.
+build_and_run soa_field_sizes_identity 42 'package main
+import "base:intrinsics"
+Soa_Mixed :: struct {
+	a: u8,
+	b: f64,
+	c: [3]u16,
+	d: struct { x, y: i32 },
+}
+main :: proc() -> int {
+	sizes := intrinsics.type_soa_field_sizes(#soa[dynamic]Soa_Mixed)
+	if sizes^ != [4]int{1, 8, 6, 8} { return 1 }
+	if intrinsics.type_soa_field_sizes(#soa[dynamic]Soa_Mixed) != sizes { return 2 }
+	if intrinsics.type_soa_field_sizes(#soa[]Soa_Mixed) != sizes { return 3 }
+	if intrinsics.type_soa_field_sizes(#soa[7]Soa_Mixed) != sizes { return 4 }
+	if intrinsics.type_soa_field_sizes(#soa[][3]f64)^ != [3]int{8, 8, 8} { return 5 }
+	return 42
+}'
+
 # `#unroll(N)` third loop variable `lane`: the iteration index within the
 # unroll group, i.e. index % N (the oracle's observable value for both the
 # default tail=.Loop and tail=.Unrolled).

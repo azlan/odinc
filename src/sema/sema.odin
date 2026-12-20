@@ -33138,44 +33138,64 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				fc_sf := 0
 				if fc_h, fc_h_ok := soa_elem_field_count(&c.program.types, tid_sf); fc_h_ok { fc_sf = fc_h }
 				arr_t := types.add_array(&c.program.types, types.INT, fc_sf)
+				sid_sf := tid_sf
+				for sid_sf != types.INVALID && (types.kind_of(&c.program.types, sid_sf) == .Soa || types.kind_of(&c.program.types, sid_sf) == .Soa_Pointer || types.kind_of(&c.program.types, sid_sf) == .Pointer || types.is_distinct(&c.program.types, sid_sf)) {
+					sid_sf = types.elem_of(&c.program.types, sid_sf)
+				}
+				if sid_sf != types.INVALID && fc_sf > 0 {
+					// One table per element type: the reference returns the same
+					// cached table on every call, so pointer identity must hold
+					// across call sites and across the #soa wrappers of a type.
+					tname_sf := types.canonical_type_name(&c.program.types, sid_sf)
+					gname_sf := fmt.aprintf("__soa_field_sizes__%s", tname_sf)
+					if gi_sf, ok_sf := c.program.global_index[gname_sf]; ok_sf {
+						out_sf := new_expr(c)
+						out_sf.kind = .Address_Of
+						out_sf.pos = e.pos
+						out_sf.type = types.add_pointer(&c.program.types, arr_t)
+						g_sf := new_expr(c)
+						g_sf.kind = .Global
+						g_sf.global = gi_sf
+						g_sf.pos = e.pos
+						g_sf.type = arr_t
+						out_sf.left = g_sf
+						return out_sf
+					}
+					// Populate the actual field sizes (struct fields, or the
+					// element size repeated per lane for array elements).
+					sk_sf := types.kind_of(&c.program.types, sid_sf)
+					buf_sf := make([]u8, types.size_of(&c.program.types, arr_t))
+					if sk_sf == .Struct || sk_sf == .Array {
+						leaves_sf := types.soa_flatten_fields(&c.program.types, sid_sf)
+						defer delete(leaves_sf)
+						for fi_sf in 0 ..< fc_sf {
+							write_le_int(buf_sf, fi_sf * 8, 8, u64(types.size_of(&c.program.types, leaves_sf[fi_sf].type)))
+						}
+					} else {
+						esz_sf := types.size_of(&c.program.types, types.elem_of(&c.program.types, sid_sf))
+						for fi_sf in 0 ..< fc_sf {
+							write_le_int(buf_sf, fi_sf * 8, 8, u64(esz_sf))
+						}
+					}
+					gi_sf := len(c.program.globals)
+					append_fast(&c.program.globals, checked.Global{name = gname_sf, type = arr_t, pos = e.pos, aggregate_bytes = buf_sf})
+					register_global_index(c.program, gname_sf, gi_sf)
+					out_sf := new_expr(c)
+					out_sf.kind = .Address_Of
+					out_sf.pos = e.pos
+					out_sf.type = types.add_pointer(&c.program.types, arr_t)
+					g_sf := new_expr(c)
+					g_sf.kind = .Global
+					g_sf.global = gi_sf
+					g_sf.pos = e.pos
+					g_sf.type = arr_t
+					out_sf.left = g_sf
+					return out_sf
+				}
 				lit_sf := new_expr(c)
 				lit_sf.kind = .Array_Literal
 				lit_sf.type = arr_t
 				lit_sf.pos = e.pos
-				// Populate the actual field sizes (struct fields, or the
-				// element size repeated per lane for array elements).
-				{
-					sid_sf := tid_sf
-					for sid_sf != types.INVALID && (types.kind_of(&c.program.types, sid_sf) == .Soa || types.kind_of(&c.program.types, sid_sf) == .Soa_Pointer || types.kind_of(&c.program.types, sid_sf) == .Pointer || types.is_distinct(&c.program.types, sid_sf)) {
-						sid_sf = types.elem_of(&c.program.types, sid_sf)
-					}
-					if sid_sf != types.INVALID && fc_sf > 0 {
-						lit_sf.args = make([]^checked.Expr, fc_sf)
-						sk_sf := types.kind_of(&c.program.types, sid_sf)
-						if sk_sf == .Struct || sk_sf == .Array {
-							leaves_sf := types.soa_flatten_fields(&c.program.types, sid_sf)
-							defer delete(leaves_sf)
-							for fi_sf in 0 ..< fc_sf {
-								sz_node_sf := new_expr(c)
-								sz_node_sf.kind = .Int_Literal
-								sz_node_sf.pos = e.pos
-								sz_node_sf.type = types.INT
-								sz_node_sf.int_value = u64(types.size_of(&c.program.types, leaves_sf[fi_sf].type))
-								lit_sf.args[fi_sf] = sz_node_sf
-							}
-						} else {
-							esz_sf := types.size_of(&c.program.types, types.elem_of(&c.program.types, sid_sf))
-							for fi_sf in 0 ..< fc_sf {
-								sz_node_sf := new_expr(c)
-								sz_node_sf.kind = .Int_Literal
-								sz_node_sf.pos = e.pos
-								sz_node_sf.type = types.INT
-								sz_node_sf.int_value = u64(esz_sf)
-								lit_sf.args[fi_sf] = sz_node_sf
-							}
-						}
-					}
-				}
 				out_sf := new_expr(c)
 				out_sf.kind = .Address_Of
 				out_sf.pos = e.pos
