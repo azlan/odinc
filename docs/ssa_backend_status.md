@@ -573,6 +573,59 @@ as `folded reload(s)`.
 
 ## Evidence
 
+### M8.92 evidence
+
+**C-varargs intrinsics under SSA: `c_va_start`, `c_va_arg`, `c_va_copy`.**
+
+The frontend materializes an Odin `#c_vararg args: ..any` parameter as an
+ordinary `[]any` slice argument, so the callee never sees raw argument
+registers and the SSA prologue needs no register-save area. `src/ir/
+lower_c_va.odin` fabricates the SysV va_list from the slice exactly like the
+direct emitter's `emit_c_va_start`: it mmaps a 176-byte register save area
+plus 16 bytes per argument, walks the slice dispatching on each element's
+runtime type id (a chain of id comparisons over the type table, floats
+promoted to double into the SSE slots, string/slice headers into two GP
+slots, aggregates over one eightbyte into the overflow area), and writes
+`gp_offset`/`fp_offset` from the checked `or_index` fixed-parameter counts
+(no register spill involved: the counts are the va_arg start offsets).
+`c_va_arg` mirrors `emit_c_va_arg` (SSE double for float types, GP/pair/
+memory classes by eightbyte, advancing the offsets), `c_va_copy` copies the
+24-byte list and `c_va_end` is a no-op. The C-varargs intrinsic stub bodies
+themselves now lower (they are the empty/trapping stubs the direct emitter
+emits); every direct call site is expanded, so the stubs are dead code.
+
+The IR interpreter gained mmap syscall support (a heap arena) so the new
+`c_va_arg` INTERP corpus case runs without codegen.
+
+Two direct-emitter bugs surfaced while diffing, both fixed in
+`src/backend/x64/module_emit.odin`: `emit_c_va_arg`'s float path jumped to a
+`done` label it never bound (the compiler asserted `label.bound` on any
+float `c_va_arg`), and `emit_va_float` copied the raw 8 bytes of an f32/f16
+argument into the overflow area instead of the promoted double, so the 9th
+and later float arguments formatted as garbage (they now match the
+oracle, which prints all ten values).
+
+Evidence:
+
+- `src/ir` 38/38 with `ODINC_BIN=<bin>`: the new `c_va_arg` INTERP case
+  passes interpreted and differentially, with **zero SSA fallbacks** in all
+  three register-allocation configurations. `src/backend/x64` 89/89.
+- e2e `ssa_c_va_arg`: `format` (vsnprintf through the fabricated va_list)
+  and `sum` (`c_va_arg` of int/f64/string) are asserted SSA-emitted with
+  `ODINC_DEBUG_SSA`, then the binary checks `"%d %s %.3f"`, 9 GP and 10 SSE
+  arguments (overflow area); it exits 0.
+- Oracle agreement: the same formatting programs print identical output
+  under the official compiler, the direct backend and the SSA backend -
+  `20 42 str 3.142 -7 99 A` (mixed int/string/double/uint/rune), 8 GP
+  arguments, 10 f64 and 10 f32 arguments (the last two spill into the
+  overflow area; the f32 run is what exposed the direct emitter's raw-copy
+  bug).
+
+Limitations (shared with the direct emitter): only `..any` element slices
+are modeled, and `c_va_arg` of a 16-byte aggregate reads the GP area while
+`c_va_start` places aggregates over one eightbyte in the overflow area, so
+big structures through `c_va_arg` are not reliable yet.
+
 ### M8.96 evidence
 
 **`#soa[dynamic] for &v` under the SSA backend: callee-saved registers in the
@@ -621,7 +674,7 @@ append), so these procedures keep falling back to the direct emitter. A
 related latent ABI issue was observed but not fixed here: the direct emitter's
 wide 128/256-bit division helper uses RBX/R13/R14/R15 without saving them.
 
-### M8.92 evidence
+### M8.97 evidence
 
 **Matrices and quaternion construction in the SSA backend.**
 
