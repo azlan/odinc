@@ -8359,6 +8359,20 @@ lower_simd_mem_mask_cmp :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type
 	return buf
 }
 
+// shift_count_value converts a shift count to u64. Integer counts convert
+// numerically (extend, or truncate). A float count keeps its raw bit pattern:
+// the direct emitter shifts by the low bits of the float's representation,
+// exactly as it does for a float vector count lane.
+@(private)
+shift_count_value :: proc(l: ^Lowerer, y: Value_ID, right_ty: types.ID) -> Value_ID {
+	k := types.kind_of(l.tt, resolve_distinct_type(l.tt, right_ty))
+	if is_float_scalar(k) {
+		bits := simd_lane_bits_type(types.size_of(l.tt, right_ty))
+		return convert_value(l, as_type(l, y, bits), bits, types.U64)
+	}
+	return convert_value(l, y, right_ty, types.U64)
+}
+
 // lower_simd_mem_shift lowers a shift of a wide SIMD value (a memory object)
 // by a vector count (one count lane per operand lane) or by a scalar count
 // broadcast to every lane. Each lane follows the direct emitter's lane loop:
@@ -8404,11 +8418,6 @@ lower_simd_mem_shift :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, t
 		if l.failed {
 			return INVALID_VALUE
 		}
-	} else if is_float_scalar(types.kind_of(l.tt, right_ty)) {
-		// A float count would need its raw bit pattern, not a numeric
-		// conversion: leave it to the direct emitter.
-		lower_failf(l, "shift count of unsupported type %s", types.name_of(l.tt, right_ty))
-		return INVALID_VALUE
 	}
 	buf := alloca(&l.b, type_id)
 	for i in 0 ..< lanes {
@@ -8432,7 +8441,7 @@ lower_simd_mem_shift :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, t
 				cv = as_type(l, cv, types.U64)
 			}
 		} else {
-			cv = convert_value(l, y, right_ty, types.U64)
+			cv = shift_count_value(l, y, right_ty)
 		}
 		if l.failed {
 			return INVALID_VALUE
@@ -9060,7 +9069,7 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 			// The count is not truncated to the operand width: the direct
 			// emitter compares the full count against the operand bit width
 			// (a count at or above it gives zero or the sign fill).
-			y2 = convert_value(l, y, fn_operand_type(l, y), types.U64)
+			y2 = shift_count_value(l, y, fn_operand_type(l, y))
 		}
 		if l.failed {
 			return INVALID_VALUE
