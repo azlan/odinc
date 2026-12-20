@@ -340,8 +340,10 @@ truncate_defers :: proc(l: ^Lowerer, mark: int) {
 }
 
 // type_is_unsupported_vector reports whether a type (through pointers and
-// distincts) is a matrix or a SIMD vector wider than one XMM register: those
-// values have no IR value class. 16-byte SIMD lowers as .Vec128.
+// distincts) is a SIMD vector wider than one XMM register: those values have no
+// IR value class. 16-byte SIMD lowers as .Vec128 and matrices are .Mem
+// aggregate objects (their equality lowers element-wise; other matrix
+// operations still fail at their own lowering site).
 @(private)
 type_is_unsupported_vector :: proc(tt: ^types.Table, type_id: types.ID) -> bool {
 	t := type_id
@@ -355,9 +357,6 @@ type_is_unsupported_vector :: proc(tt: ^types.Table, type_id: types.ID) -> bool 
 		t = types.elem_of(tt, t)
 	}
 	k := types.kind_of(tt, t)
-	if k == .Matrix {
-		return true
-	}
 	return k == .Simd && value_class(tt, t) != .Vec128
 }
 
@@ -4815,7 +4814,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 					lower_failf(l, "bit set binary operation (%s)", e.binary_op)
 					return INVALID_VALUE
 				}
-			} else if !is_eq || (ek != .Struct && ek != .Array && ek != .Union) {
+			} else if !is_eq || (ek != .Struct && ek != .Array && ek != .Union &&
+			                     ek != .Matrix && ek != .Simd &&
+			                     ek != .Quaternion64 && ek != .Quaternion128 && ek != .Quaternion256) {
 				lower_failf(l, "aggregate binary operation (%s)", types.name_of(l.tt, e.left.type))
 				return INVALID_VALUE
 			}
@@ -6982,8 +6983,19 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 	if value_class(l.tt, operand_type) == .Vec128 {
 		#partial switch op {
 		case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
-			// Lane-wise compare producing a mask vector.
-			return vec_cmp(&l.b, operand_type, cmp_pred(op, signed), x, y)
+			if types.kind_of(l.tt, type_id) == .Simd {
+				// Lane-wise compare producing a mask vector.
+				return vec_cmp(&l.b, operand_type, cmp_pred(op, signed), x, y)
+			}
+			if op == .Eq || op == .Ne {
+				// A plain vector comparison is a bool: the direct emitter
+				// compares lane by lane (IEEE for float lanes, so NaN never
+				// matches) and reports whether every lane matched.
+				eq := lower_deep_eq(l, operand_type, x, y)
+				return invert_bool_if(l, eq, op == .Ne)
+			}
+			lower_failf(l, "ordered comparison of %s values", types.name_of(l.tt, operand_type))
+			return INVALID_VALUE
 		}
 	}
 	if k == .String && op == .Add {
@@ -7115,7 +7127,7 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 			}
 			lower_failf(l, "comparison of %s values", types.name_of(l.tt, operand_type))
 			return INVALID_VALUE
-		case .Struct, .Array, .Union, .Complex128:
+		case .Struct, .Array, .Union, .Complex128, .Matrix, .Simd, .Quaternion64, .Quaternion128, .Quaternion256:
 			if op == .Eq || op == .Ne {
 				eq := lower_deep_eq(l, operand_type, x, y)
 				return invert_bool_if(l, eq, op == .Ne)
@@ -7690,6 +7702,11 @@ lower_eq_addr_check :: proc(l: ^Lowerer, ty: types.ID, x_addr, y_addr: Value_ID,
 		lower_failf(l, "comparison of %s values", types.name_of(l.tt, ty))
 		return
 	}
+	if kind == .Simd {
+		// 16-byte SIMD at an address: compare the lanes in place.
+		lower_eq_simd_check(l, base, x_addr, y_addr, fail_bb)
+		return
+	}
 	if cls == .Pair_Float {
 		// Complex128: two f64 components at offsets 0 and 8.
 		f64_ptr := types.add_pointer(l.tt, types.F64)
@@ -7761,9 +7778,80 @@ lower_eq_value_check :: proc(l: ^Lowerer, ty: types.ID, x, y: Value_ID, fail_bb:
 	case .Int:
 		ne := icmp(&l.b, .Ne, types.BOOL, x, y)
 		eq_branch_if_mismatch(l, ne, fail_bb)
+	case .Vec128:
+		// 16-byte SIMD: materialize both vectors and compare lane by lane.
+		// Each alloca takes its value's own type: the operands may be
+		// distinct variants of the same SIMD shape.
+		x_addr := alloca(&l.b, fn_operand_type(l, x))
+		y_addr := alloca(&l.b, fn_operand_type(l, y))
+		store(&l.b, x_addr, x)
+		store(&l.b, y_addr, y)
+		lower_eq_simd_check(l, base, x_addr, y_addr, fail_bb)
 	case .Invalid:
 		lower_failf(l, "comparison of unsupported type %s", types.name_of(l.tt, ty))
 	}
+}
+
+// lower_eq_simd_check compares two SIMD vectors at addresses lane by lane,
+// mirroring emit_deep_eq's element walk: float lanes use IEEE comparisons
+// (NaN never equals, -0.0 equals 0.0), integer/bool lanes compare their bits.
+@(private)
+lower_eq_simd_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Value_ID, fail_bb: Block_ID) {
+	info := types.info_of(l.tt, base_ty)
+	elem := info.elem
+	esize := types.size_of(l.tt, elem)
+	if esize <= 0 {
+		return
+	}
+	ptr_ty := types.add_pointer(l.tt, elem)
+	for i in 0 ..< info.array_len {
+		xp := field_ptr(&l.b, x_addr, i * esize, ptr_ty)
+		yp := field_ptr(&l.b, y_addr, i * esize, ptr_ty)
+		lower_eq_scalar_check(l, elem, xp, yp, fail_bb)
+		if l.failed {
+			return
+		}
+	}
+}
+
+// lower_eq_quaternion_check compares the four components of a quaternion at
+// addresses, like emit_deep_eq's quaternion case (four element comparisons).
+@(private)
+lower_eq_quaternion_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Value_ID, fail_bb: Block_ID) {
+	elem := types.elem_of(l.tt, base_ty)
+	esize := types.size_of(l.tt, elem)
+	if esize <= 0 {
+		return
+	}
+	ptr_ty := types.add_pointer(l.tt, elem)
+	for i in 0 ..< 4 {
+		xp := field_ptr(&l.b, x_addr, i * esize, ptr_ty)
+		yp := field_ptr(&l.b, y_addr, i * esize, ptr_ty)
+		lower_eq_scalar_check(l, elem, xp, yp, fail_bb)
+		if l.failed {
+			return
+		}
+	}
+}
+
+// lower_eq_scalar_check loads two scalar values of type `elem` from addresses
+// and branches to fail_bb when they differ under deep-equality semantics.
+@(private)
+lower_eq_scalar_check :: proc(l: ^Lowerer, elem: types.ID, x_ptr, y_ptr: Value_ID, fail_bb: Block_ID) {
+	kind := types.kind_of(l.tt, resolve_distinct_type(l.tt, elem))
+	if kind == .F16 || kind == .Complex64 || kind == .Complex128 {
+		lower_failf(l, "comparison of %s values", types.name_of(l.tt, elem))
+		return
+	}
+	xv := load(&l.b, x_ptr, elem)
+	yv := load(&l.b, y_ptr, elem)
+	if kind == .F32 || kind == .F64 {
+		ne := fcmp(&l.b, .Ne, xv, yv)
+		eq_branch_if_mismatch(l, ne, fail_bb)
+		return
+	}
+	ne := icmp(&l.b, .Ne, types.BOOL, xv, yv)
+	eq_branch_if_mismatch(l, ne, fail_bb)
 }
 
 @(private)
@@ -7882,6 +7970,11 @@ lower_eq_mem_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Value
 		}
 	case .Array:
 		lower_eq_array_check(l, base_ty, x_addr, y_addr, fail_bb)
+	case .Matrix, .Simd:
+		// Dense element vectors: the direct emitter walks elem x array_len.
+		lower_eq_array_check(l, base_ty, x_addr, y_addr, fail_bb)
+	case .Quaternion64, .Quaternion128, .Quaternion256:
+		lower_eq_quaternion_check(l, base_ty, x_addr, y_addr, fail_bb)
 	case .Bit_Set:
 		// Nested in an aggregate: content equality is word equality.
 		eq := lower_bitset_mem_eq(l, base_ty, x_addr, y_addr)
