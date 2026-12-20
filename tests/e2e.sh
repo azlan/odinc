@@ -12668,6 +12668,32 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A #load without an explicit type may not be the operand of cast/transmute:
+# the file would be read as the target type, so the reference requires the
+# type on the #load itself.
+LOAD_CAST_FIX="$TMP/load_cast_fix"
+mkdir -p "$LOAD_CAST_FIX"
+printf '12345678' > "$LOAD_CAST_FIX/eight.txt"
+cat > "$LOAD_CAST_FIX/main.odin" <<'EOF'
+package main
+main :: proc() {
+	a := transmute([]u32)#load("eight.txt")
+	b := cast([]u32)#load("eight.txt")
+	_, _ = a, b
+}
+EOF
+if odinc_bin build "$LOAD_CAST_FIX/main.odin" -o "$LOAD_CAST_FIX/prog" >"$LOAD_CAST_FIX/out" 2>"$LOAD_CAST_FIX/err"; then
+	echo "FAIL load_cast_without_type: expected compile failure" >&2
+	fail=$((fail + 1))
+elif ! grep -q "cannot be applied to a '#load' without an explicit type" "$LOAD_CAST_FIX/err"; then
+	echo "FAIL load_cast_without_type: missing diagnostic" >&2
+	cat "$LOAD_CAST_FIX/err" >&2
+	fail=$((fail + 1))
+else
+	echo "ok   load_cast_without_type (rejected)"
+	pass=$((pass + 1))
+fi
+
 # #load_directory embeds the regular files of a directory (sorted by name,
 # subdirectories skipped) as a []File_Info.
 LOAD_DIR_FIX="$TMP/load_dir_fix"

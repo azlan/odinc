@@ -2115,6 +2115,24 @@ load_elem_is_simple :: proc(tt: ^types.Table, tid: types.ID, depth: int) -> bool
 	return false
 }
 
+// type_is_valid_for_load mirrors the reference's is_valid_type_for_load: a
+// string, or a slice of a load-safe element type.
+@(private)
+type_is_valid_for_load :: proc(tt: ^types.Table, tid: types.ID) -> bool {
+	if tid == types.INVALID {
+		return false
+	}
+	base := strip_distinct_id(tt, tid)
+	k := types.kind_of(tt, base)
+	if k == .String || k == .CString {
+		return true
+	}
+	if k == .Slice {
+		return load_elem_is_simple(tt, types.elem_of(tt, base), 0)
+	}
+	return false
+}
+
 @(private)
 type_is_simple_compare_rec :: proc(tt: ^types.Table, tid_in: types.ID, depth: int, allow_float: bool) -> bool {
 	if depth > 16 {
@@ -25774,6 +25792,12 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 			}
 			return nil
 		}
+		if e.left != nil && e.left.kind == .Load && e.left.type_expr == nil && type_is_valid_for_load(&c.program.types, target) {
+			// The untyped #load would be read as the cast's target type: the
+			// reference requires the type on the #load itself.
+			diag.add(c.diags, e.pos, "'cast' cannot be applied to a '#load' without an explicit type, as the '#load' would load the file as the target type")
+			return nil
+		}
 		saved_exp_cast := c.expected_type
 		c.expected_type = types.INVALID
 		// `(#soa[N]T)({...})`: an untyped brace literal operand is the AoS
@@ -31921,6 +31945,10 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 				target, target_ok = resolve_type_arg(&c.program.types, e.args[0], c.diags, "transmute")
 			}
 			if !target_ok {
+				return nil
+			}
+			if e.args[1] != nil && e.args[1].kind == .Load && e.args[1].type_expr == nil && type_is_valid_for_load(&c.program.types, target) {
+				diag.add(c.diags, e.pos, "'transmute' cannot be applied to a '#load' without an explicit type, as the '#load' would load the file as the target type")
 				return nil
 			}
 			arg := check_expr(c, e.args[1], false)
