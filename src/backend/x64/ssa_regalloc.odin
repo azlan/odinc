@@ -696,10 +696,17 @@ Ra_Interval :: struct {
 	loop_carried:  bool, // extended across a back edge: splitting is unsafe
 }
 
+// Ra_Slot is one storage slot for a spilled segment. The span is the segment's
+// linear range extended to whole blocks and to the value's full (loop-extended)
+// interval: two segments whose spans are disjoint can never be live at the same
+// point, so they may share the slot. vreg keeps the segments of one value apart
+// even when their spans do not overlap.
 @(private)
 Ra_Slot :: struct {
-	size: int,
-	end:  int, // last position of the segment assigned to it
+	size:  int,
+	start: int,
+	end:   int,
+	vreg:  int,
 }
 
 @(private)
@@ -963,17 +970,37 @@ ra_crossed_calls :: proc(call_positions: []int, start, end: int) -> int {
 	return n
 }
 
-// ra_spill_seg assigns segment `seg` its own stack slot. Slots are never
-// reused: linear position is not dominance across a back edge.
+// ra_slot_span is the position range a slot for `seg` must stay reserved over:
+// the segment's own range, the value's whole loop-extended interval (the same
+// interference range register assignment trusts), widened to whole blocks so a
+// shared slot never aliases a value that is live elsewhere in the same block.
 @(private)
-ra_spill_seg :: proc(fn: ^M_Function, seg: ^Ra_Seg, slot_list: ^[dynamic]Ra_Slot) {
+ra_slot_span :: proc(seg: ^Ra_Seg, iv: Ra_Interval, lv: ^Ra_Liveness) -> (start, end: int) {
+	start = min(seg.start, iv.start)
+	end = max(seg.end, iv.end)
+	if len(lv.block_of) == 0 {
+		return
+	}
+	lo := lv.block_of[start / 2]
+	hi := lv.block_of[(end - 1) / 2]
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	start = min(start, 2 * lv.blocks[lo].first)
+	end = max(end, 2 * lv.blocks[hi].last + 1)
+	return
+}
+
+// ra_spill_seg puts segment `seg` in a stack slot. Slots are colored for reuse
+// later (ra_color_slots): the span recorded here is the range over which the
+// slot must stay reserved.
+@(private)
+ra_spill_seg :: proc(fn: ^M_Function, seg: ^Ra_Seg, slot_list: ^[dynamic]Ra_Slot, intervals: []Ra_Interval, lv: ^Ra_Liveness) {
 	seg.state = .Spilled
 	seg.loc = M_Loc{kind = .Slot}
 	size := ra_vreg_bytes(fn, seg.vreg)
-	// No slot reuse: a slot whose linear interval ended earlier can still be
-	// live at the same time across a back edge, so reuse by linear position is
-	// unsound (a read after the loop saw the other value).
-	append(slot_list, Ra_Slot{size = size, end = seg.end})
+	start, end := ra_slot_span(seg, intervals[seg.vreg], lv)
+	append(slot_list, Ra_Slot{size = size, start = start, end = end, vreg = seg.vreg})
 	seg.slot_id = len(slot_list^) - 1
 }
 
@@ -1667,12 +1694,12 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 				// uses all map to the slot, no boundary move is introduced,
 				// and its register goes to the higher-weight interval.
 				ra_release(segs[victim].loc, &gp_used, &xmm_used)
-				ra_spill_seg(fn, &segs[victim], &slot_list)
+				ra_spill_seg(fn, &segs[victim], &slot_list, intervals, &lv)
 				alloc.spilled += 1
 				ra_active_remove(&active, victim)
 				continue
 			}
-			ra_spill_seg(fn, &segs[si], &slot_list)
+			ra_spill_seg(fn, &segs[si], &slot_list, intervals[:], &lv)
 			alloc.spilled += 1
 			break
 		}
@@ -1697,9 +1724,21 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 	}
 
 	// --- Materialize locations and the frame ---
-	slot_offs := make([]i32, len(slot_list))
+	// Color the slot requests first: segments whose spans are disjoint share
+	// one slot, so the frame only holds one slot per simultaneously-live set.
+	slot_color, colored_slots := ra_color_slots(slot_list[:])
+	defer {
+		delete(slot_color)
+		delete(colored_slots)
+	}
+	for &s in segs {
+		if s.state == .Spilled {
+			s.slot_id = slot_color[s.slot_id]
+		}
+	}
+	slot_offs := make([]i32, len(colored_slots))
 	defer delete(slot_offs)
-	ra_layout_frame(fn, &alloc, slot_list[:], slot_offs, outgoing)
+	ra_layout_frame(fn, &alloc, colored_slots[:], slot_offs, outgoing)
 	for &s in segs {
 		if s.state == .Spilled {
 			s.loc = M_Loc{kind = .Slot, slot = slot_offs[s.slot_id]}
@@ -1904,7 +1943,7 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 			append(segs, Ra_Seg{vreg = v, start = p, end = end, slot_id = -1, next = -1, state = .Spilled, remat_inst = -1})
 			segs[seg_last[v]].next = ti
 			seg_last[v] = ti
-			ra_spill_seg(fn, &segs[ti], slot_list)
+			ra_spill_seg(fn, &segs[ti], slot_list, intervals, lv)
 		}
 		return true
 	}
@@ -1923,9 +1962,138 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 	append(segs, Ra_Seg{vreg = v, start = p, end = end, slot_id = -1, next = -1, state = .Spilled, remat_inst = -1})
 	segs[seg_last[v]].next = ti
 	seg_last[v] = ti
-	ra_spill_seg(fn, &segs[ti], slot_list)
+	ra_spill_seg(fn, &segs[ti], slot_list, intervals, lv)
 	return true
 }
+// --- Spill-slot coloring ---
+//
+// Every spilled segment requests a slot, but a slot is storage: two segments
+// that can never be live at the same point may share it. Segment spans
+// (ra_slot_span) are the value's loop-extended interval widened to whole
+// blocks, so disjoint spans mean disjoint liveness. Coloring is the classic
+// greedy interval assignment: process requests by span start, keep the colored
+// slots of each size class in a heap by span end, and hand the next request the
+// earliest-ending expired slot (or a new one when none expired).
+
+@(private)
+Ra_Slot_Heap :: struct {
+	items: [dynamic]int,
+}
+
+@(private)
+ra_slot_heap_less :: proc(slots: []Ra_Slot, a, b: int) -> bool {
+	if slots[a].end != slots[b].end {
+		return slots[a].end < slots[b].end
+	}
+	return a < b
+}
+
+@(private)
+ra_slot_heap_push :: proc(h: ^Ra_Slot_Heap, slots: []Ra_Slot, si: int) {
+	append(&h.items, si)
+	i := len(h.items) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !ra_slot_heap_less(slots, h.items[i], h.items[parent]) {
+			break
+		}
+		h.items[i], h.items[parent] = h.items[parent], h.items[i]
+		i = parent
+	}
+}
+
+@(private)
+ra_slot_heap_pop :: proc(h: ^Ra_Slot_Heap, slots: []Ra_Slot) -> int {
+	top := h.items[0]
+	last := pop(&h.items)
+	if len(h.items) > 0 {
+		h.items[0] = last
+		i := 0
+		for {
+			l := 2 * i + 1
+			r := l + 1
+			small := i
+			if l < len(h.items) && ra_slot_heap_less(slots, h.items[l], h.items[small]) {
+				small = l
+			}
+			if r < len(h.items) && ra_slot_heap_less(slots, h.items[r], h.items[small]) {
+				small = r
+			}
+			if small == i {
+				break
+			}
+			h.items[i], h.items[small] = h.items[small], h.items[i]
+			i = small
+		}
+	}
+	return top
+}
+
+@(private)
+Ra_Slot_Key :: struct {
+	start: int,
+	index: int,
+}
+
+// ra_color_slots maps every slot request to a colored slot. Returns the color
+// of each request (slot_id space after coloring) and the colored slot list.
+@(private)
+ra_color_slots :: proc(slot_list: []Ra_Slot) -> (color: []int, colored: [dynamic]Ra_Slot) {
+	color = make([]int, len(slot_list))
+	if len(slot_list) == 0 {
+		return
+	}
+	keys := make([]Ra_Slot_Key, len(slot_list))
+	defer delete(keys)
+	for sl, i in slot_list {
+		keys[i] = Ra_Slot_Key{start = sl.start, index = i}
+	}
+	slice.sort_by(keys, proc(a, b: Ra_Slot_Key) -> bool {
+		if a.start != b.start {
+			return a.start < b.start
+		}
+		return a.index < b.index
+	})
+	// One heap per size class: ra_vreg_bytes is 8 or 16.
+	heaps := [2]Ra_Slot_Heap{}
+	defer {
+		delete(heaps[0].items)
+		delete(heaps[1].items)
+	}
+	deferred := make([dynamic]int)
+	defer delete(deferred)
+	for k in keys {
+		sl := slot_list[k.index]
+		h := &heaps[sl.size == 16 ? 1 : 0]
+		chosen := -1
+		for len(h.items) > 0 && colored[h.items[0]].end <= sl.start {
+			c := ra_slot_heap_pop(h, colored[:])
+			if colored[c].vreg == sl.vreg {
+				// The segments of one value keep distinct slots.
+				append(&deferred, c)
+				continue
+			}
+			chosen = c
+			break
+		}
+		for c in deferred {
+			ra_slot_heap_push(h, colored[:], c)
+		}
+		clear(&deferred)
+		if chosen >= 0 {
+			colored[chosen].end = sl.end
+			colored[chosen].vreg = sl.vreg
+			color[k.index] = chosen
+			ra_slot_heap_push(h, colored[:], chosen)
+		} else {
+			append(&colored, sl)
+			color[k.index] = len(colored) - 1
+			ra_slot_heap_push(h, colored[:], color[k.index])
+		}
+	}
+	return
+}
+
 // ra_layout_frame assigns frame offsets: callee-saved save area, spill slots,
 // alloca objects, then the outgoing call area at the bottom. All distances are
 // below rbp. An over-aligned frame (some alloca needs more than 16-byte

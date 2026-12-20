@@ -1235,8 +1235,11 @@ test_prov_rejects_store_drifted_after_label :: proc(t: ^testing.T) {
 // the previous occupant is still live, so a read of the slot consumes the
 // other value. Definite assignment is satisfied (the slot was written); the
 // provenance ownership check is not: one slot word, two values.
+// Slot words are shared between segments that never overlap in time
+// (ra_color_slots): a second owner with a disjoint range is legal, and a read
+// of either owner's value from the shared word is legal too.
 @(test)
-test_prov_rejects_reused_slot :: proc(t: ^testing.T) {
+test_prov_accepts_disjoint_slot_reuse :: proc(t: ^testing.T) {
 	fn: M_Function
 	defer m_function_destroy(&fn)
 	fn.hidden_out = INVALID_VREG
@@ -1271,10 +1274,49 @@ test_prov_rejects_reused_slot :: proc(t: ^testing.T) {
 
 	errs := verify_rewritten(&fn, &alloc)
 	defer verify_errors_destroy(&errs)
+	testing.expect(t, len(errs) == 0, "verifier rejected a slot word shared by two non-overlapping segments")
+}
+
+// The same shared slot with overlapping ranges: two live owners of one word is
+// exactly the bug slot reuse must never introduce.
+@(test)
+test_prov_rejects_overlapping_slot_reuse :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	_ = tv(&fn) // v0
+	_ = tv(&fn) // v1
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_frame(8), a = m_gp(.RSI)}) // 0 v0 store
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_gp(.RAX), a = m_frame(8)}) // 1 v0 read
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_frame(8), a = m_gp(.RDI)}) // 2 v1 store
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_gp(.RBX), a = m_frame(8)}) // 3 v1 read
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := M_Alloc{mode = .Linear, frame_size = 16}
+	defer m_alloc_destroy(&alloc)
+	alloc.seg_head = make([]int, 2)
+	alloc.segs = make([]Ra_Seg, 2)
+	alloc.seg_head[0] = 0
+	alloc.seg_head[1] = 1
+	alloc.segs[0] = Ra_Seg{vreg = 0, start = 0, end = 5, state = .Spilled, loc = M_Loc{kind = .Slot, slot = 8}, next = -1, remat_inst = -1}
+	alloc.segs[1] = Ra_Seg{vreg = 1, start = 4, end = 7, state = .Spilled, loc = M_Loc{kind = .Slot, slot = 8}, next = -1, remat_inst = -1}
+
+	t_prov_set(&alloc,
+		defs = []Ra_Def_Prov{{vreg = 0, inst = 0, pos = 1}, {vreg = 1, inst = 2, pos = 5}},
+		stores = []Ra_Store_Prov{
+			{inst = 0, vreg = 0, seg = 0, to = M_Loc{kind = .Slot, slot = 8}, def_inst = 0, at = 0},
+			{inst = 2, vreg = 1, seg = 1, to = M_Loc{kind = .Slot, slot = 8}, def_inst = 2, at = 2},
+		},
+		reads = []Ra_Read_Prov{
+			{inst = 1, vreg = 0, seg = 0, slot = 8},
+			{inst = 3, vreg = 1, seg = 1, slot = 8},
+		})
+
+	errs := verify_rewritten(&fn, &alloc)
+	defer verify_errors_destroy(&errs)
 	testing.expect(t, t_verifier_has(errs[:], "slot -8 is written by v0 segment 0 and by v1 segment 1"),
-		"verifier accepted one slot word written by two values")
-	testing.expect(t, t_verifier_has(errs[:], "read of slot -8 at 3 expects v1 segment 1, but the slot holds v0 segment 0"),
-		"verifier accepted a read of another value's slot contents")
+		"verifier accepted one slot word written by two overlapping segments")
 }
 
 // A segment-change store that reads a register another value already holds at
@@ -1379,4 +1421,37 @@ test_over_aligned_frame_layout :: proc(t: ^testing.T) {
 		}
 		m_alloc_destroy(&alloc)
 	}
+}
+
+// Slot coloring: requests with disjoint spans share one colored slot, an
+// overlapping span forces a new one, different size classes never mix, and the
+// segments of one value keep distinct slots.
+@(test)
+test_color_slots_reuses_disjoint_spans :: proc(t: ^testing.T) {
+	reqs := []Ra_Slot{
+		{size = 8, start = 0, end = 10, vreg = 0},
+		{size = 8, start = 20, end = 30, vreg = 1}, // disjoint from the first: shares
+		{size = 8, start = 25, end = 40, vreg = 2}, // overlaps the second: new slot
+		{size = 16, start = 21, end = 29, vreg = 3}, // other size class: new slot
+	}
+	color, colored := ra_color_slots(reqs)
+	defer {
+		delete(color)
+		delete(colored)
+	}
+	testing.expect(t, color[0] == color[1], "disjoint spans did not share a slot")
+	testing.expect(t, color[2] != color[0], "overlapping spans shared a slot")
+	testing.expect(t, color[3] != color[0] && color[3] != color[2], "different size classes shared a slot")
+	testing.expect(t, len(colored) == 3, "expected three colored slots")
+
+	same := []Ra_Slot{
+		{size = 8, start = 0, end = 10, vreg = 0},
+		{size = 8, start = 12, end = 20, vreg = 0},
+	}
+	color2, colored2 := ra_color_slots(same)
+	defer {
+		delete(color2)
+		delete(colored2)
+	}
+	testing.expect(t, color2[0] != color2[1], "the segments of one value shared a slot")
 }

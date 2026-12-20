@@ -23,9 +23,10 @@ import "core:slice"
 //     misplaced or missing spill store cannot slip through;
 //   - on the rewritten MIR, the recorded spill-store provenance agrees with
 //     the segment chain: every definition of a spilled value has its store in
-//     the defining block, a slot word is written by one value only, reads
-//     consume their own value's slot, and no store saves a register another
-//     value already holds (vr_check_store_provenance).
+//     the defining block, a slot word is never written by two segments that
+//     overlap in time, reads consume a slot their own segment owns, and no
+//     store saves a register another value already holds
+//     (vr_check_store_provenance).
 //
 // It is a debug tool: tests call it directly, and the driver runs it when
 // ODINC_DEBUG_SSA_VERIFY is set. Errors are returned as strings the caller frees.
@@ -423,9 +424,10 @@ vr_slot_word_index :: proc(disp: i32) -> int {
 //   - every store executes in the label region the allocator claimed: at-def
 //     stores stay in the defining block before a following label, segment
 //     changes at a label go after it;
-//   - a slot word is written by one value's segment only, and every read of
-//     it belongs to that same segment - a read can never consume another
-//     value's store;
+//   - a slot word's owners never overlap in time, and every read belongs to
+//     one of them - a read can never consume the store of a value that is not
+//     live there (slots are shared by non-overlapping segments, see
+//     ra_color_slots);
 //   - the register a store saves is the one holding the value at that
 //     position, and no other live value occupies it (the split-point store of
 //     a value whose head register was already reused).
@@ -587,6 +589,9 @@ vr_check_store_provenance :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dyna
 	}
 
 	// --- Slot ownership and reads ---
+	// A slot word may be reused by segments that never overlap in time, so
+	// ownership is a list: a second owner is only an error when its segment
+	// overlaps an existing one, and a read must name one of the owners.
 	max_word := 0
 	for st in prov.stores {
 		if vr_slot_word_index(st.to.slot) > max_word {
@@ -599,15 +604,16 @@ vr_check_store_provenance :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dyna
 		}
 	}
 	nw := max_word + 2
-	own_v := make([]int, nw)
-	own_seg := make([]int, nw)
-	defer delete(own_v)
-	defer delete(own_seg)
-	for &o in own_v {
-		o = -1
+	Vr_Owner :: struct {
+		vreg: int,
+		seg:  int,
 	}
-	for &o in own_seg {
-		o = -1
+	owners := make([][dynamic]Vr_Owner, nw)
+	defer {
+		for o in owners {
+			delete(o)
+		}
+		delete(owners)
 	}
 	for st in prov.stores {
 		n := vr_prov_words(fn, st.vreg)
@@ -616,23 +622,48 @@ vr_check_store_provenance :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dyna
 			if wi < 0 || wi >= nw {
 				continue
 			}
-			if own_v[wi] >= 0 && (own_v[wi] != st.vreg || own_seg[wi] != st.seg) {
-				vr_push(errs, "provenance: slot -%d is written by v%d segment %d and by v%d segment %d", 8 * wi, own_v[wi], own_seg[wi], st.vreg, st.seg)
-				continue
+			cur := &alloc.segs[st.seg]
+			already := false
+			overlaps := false
+			for o in owners[wi] {
+				if o.vreg == st.vreg && o.seg == st.seg {
+					already = true
+					break
+				}
+				old := &alloc.segs[o.seg]
+				if cur.start < old.end && old.start < cur.end {
+					vr_push(errs, "provenance: slot -%d is written by v%d segment %d and by v%d segment %d", 8 * wi, o.vreg, o.seg, st.vreg, st.seg)
+					overlaps = true
+					break
+				}
 			}
-			own_v[wi] = st.vreg
-			own_seg[wi] = st.seg
+			if !already && !overlaps {
+				append(&owners[wi], Vr_Owner{vreg = st.vreg, seg = st.seg})
+			}
 		}
 	}
 	for rd in prov.reads {
 		n := vr_prov_words(fn, rd.vreg)
 		for k in 0 ..< n {
 			wi := vr_slot_word_index(rd.slot) - k
-			if wi < 0 || wi >= nw || own_v[wi] < 0 {
+			if wi < 0 || wi >= nw {
 				continue
 			}
-			if own_v[wi] != rd.vreg || own_seg[wi] != rd.seg {
-				vr_push(errs, "provenance: read of slot -%d at %d expects v%d segment %d, but the slot holds v%d segment %d", 8 * wi, rd.inst, rd.vreg, rd.seg, own_v[wi], own_seg[wi])
+			// The reader may share the word with owners that are dead at its
+			// position; only an owner whose segment overlaps the reader's is a
+			// real conflict (a store record is not required for every write -
+			// stores from a None source are not recorded - so an unrelated
+			// owner alone proves nothing).
+			reader := &alloc.segs[rd.seg]
+			for o in owners[wi] {
+				if o.vreg == rd.vreg && o.seg == rd.seg {
+					continue
+				}
+				old := &alloc.segs[o.seg]
+				if reader.start < old.end && old.start < reader.end {
+					vr_push(errs, "provenance: read of slot -%d at %d expects v%d segment %d, but the slot holds v%d segment %d", 8 * wi, rd.inst, rd.vreg, rd.seg, o.vreg, o.seg)
+					break
+				}
 			}
 		}
 	}
