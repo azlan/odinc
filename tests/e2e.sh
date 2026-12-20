@@ -15323,6 +15323,40 @@ main :: proc() -> int {
 	return 0
 }'
 
+# Integral float constants are array lengths; grouped asm parameters share
+# their declared type; abs() folds in constants and when conditions.
+build_and_run float_array_lengths_asm_grouped_abs 0 'package main
+Halved :: 6.0 / 2.0
+add32 :: asm(a, b: u32) -> (r: u32) [a -> r] { add r, b }
+main :: proc() -> int {
+	if len([Halved]u8{}) != 3 { return 1 }
+	if size_of([Halved]u32) != 12 { return 2 }
+	if add32(40, 2) != 42 { return 3 }
+	when abs(i32(-2147483647)) == 2147483647 { W :: 1 } else { W :: 0 }
+	if W != 1 { return 4 }
+	if abs(complex(3.0, -4.0)) != 5.0 { return 5 }
+	return 0
+}'
+
+# A brace literal times a scalar takes the declared result type; type_is_*
+# intrinsics resolve type_of(local) operands.
+build_and_run binary_brace_scalar_and_type_is 0 'package main
+import "base:intrinsics"
+V2 :: [2]f32
+main :: proc() -> int {
+	s: f32 = 2
+	u: V2 = {1, 2} * s
+	if u != (V2{2, 4}) { return 1 }
+	v := V2{1, 2}
+	w := {1, 0} + v
+	if w != (V2{2, 2}) { return 2 }
+	a := #simd[?]i32{1, 2, 3, 4}
+	if !intrinsics.type_is_simd_vector(type_of(a)) { return 3 }
+	c := [?]i32{1, 2, 3}
+	if !intrinsics.type_is_array(type_of(c)) { return 4 }
+	return 0
+}'
+
 expect_reject when_false_branch_const "undeclared identifier" 'package main
 C :: 1
 when C == 0 {

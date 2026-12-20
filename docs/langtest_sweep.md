@@ -14,7 +14,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 
 | suite | classification | detail |
 | --- | --- | --- |
-| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 34 the merged harness source has 82 check errors left (456 before round 31; see rounds 31-34 for the remaining clusters). The subset does not yet build end to end, so no pass count is quoted. |
+| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 35 the merged harness source has 14 check errors left (82 before round 35, 456 before round 31; measured with `ODINC_NO_CACHE=1`). The subset does not yet build end to end, so no pass count is quoted. |
 | `tests/issues` | **mixed** | 284 directories processed (round 16 re-run): 108 PASS, 78 PASS (both reject), 53 OUR_BUILD_FAIL, 35 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
@@ -453,6 +453,49 @@ this round and is at 82 after it.
 | 103 | `C :: 1`; `when C == 0 { FIRST :: 1 } else { SECOND :: 2 }` | the parser's `when` evaluator classed the comparison as parse-time safe but had no key for the constant operand, so it assumed the condition true: the first branch always won at parse time, the `else` branch's declarations were never lowered, and a false branch's constants stayed visible | `when_operand_key` resolves an already-folded integer constant to its value, so the comparison is numeric and the right branch is selected |
 
 e2e regressions: `when_else_branch_const`, `when_false_branch_const`.
+
+### Round 35 (merged internal suite, inference/scoring/#soa columns)
+
+The merged `tests/internal` program was at 82 check errors at the start of
+this round and is at 14 after it (measured with `ODINC_NO_CACHE=1`; 9 of the
+remaining 14 are the skipped clusters below).
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 104 | `max(.A, e, .C)`, `clamp(.C, .A, e)` with `e: E` | the sibling-enum hint from round 33 was only applied in the template trial, not in the min/max/clamp builtin branch | apply the hint in both (shared `selector_sibling_enum_hint`/`check_expr_sel_hint`) |
+| 105 | `group :: proc{p0, p1}` declared before `p0`/`p1` in a body | group members were mapped to hoisted names only if already declared; the mangling pass also rewrote every batch proc's signature for every marker regardless of scope, so sibling-block types rewrote each other's procs | rewrite the batch's group members through the body's aliases (scoped by the group marker), and scope per-marker proc rewrites to procs declared in the marker's scope |
+| 106 | `group(1)` exact vs `proc(x: int, r: ..int)`; `group()` with defaults; `group(v: f32)` vs a defaulted sibling | overload scores tied: synthesized defaults and empty variadic tails counted as evidence for a candidate | synthesized defaults/empty variadics are a tie-break key (the reference discounts them); int literals prefer integer parameters over float ones; nil matches map/dynamic parameters; scalar literals match matrix parameters |
+| 107 | `x: []u8 = {0=1, 2=3}`, `[dynamic]u8 = {2=9}` | keyed brace literals only accepted array/simd/soa expected types | build the keyed array and wrap it as a slice/dynamic literal like the positional path |
+| 108 | `first(1, y)` with `y: f32`, `first :: proc(args: ..$E) -> E` | the untyped first variadic argument bound `E` to its default type before the typed later argument was considered | a later typed argument of the same parameter decides the poly parameter over an earlier untyped literal |
+| 109 | `x86._mm_prefetch(&data, x86._MM_HINT_T0)` | imported constants check as const globals, which int-bound binding did not read | read const-global int/bool values when binding `$` int/bool parameters |
+| 110 | nested `f_poly :: proc(x: $T) -> T` passed to a concrete proc parameter or group member | generic proc values referenced through alias locals never adapted to the expected procedure type (top-level references did) | adapt through the alias local by re-checking the hoisted template name; group scoring accepts `.Local` checked arguments for this |
+| 111 | `quaternion256(2+3i+0j+0k) == 2+3i`, `+ (2+3i)` | equality/arithmetic rejected mixed complex/quaternion operands | untyped complex literals promote to the quaternion/complex operand (typed values still rejected, matching the reference); cross-kind conversion in `coerce_expr` is gated to literal operands |
+| 112 | `CS :: U("s")`, `Av: A: Bv` chained union constants | string payloads need runtime descriptors a `Const_Value` cannot hold, so conversion failed with a numeric-argument diagnostic; zero-size struct variants and already-typed union values failed aggregate-into | union aggregate results are accepted (materialization re-checks the decl when bytes contain pointers); zero-size struct consts satisfy the aggregate pre-check; already-typed union values copy through it. Re-checks now run under the declared type and coerce back to it |
+| 113 | `h.x` on `Holder{using ps: #soa[]P}`, `using s: #soa[]P` parameters, `sum(d.y)` for `#soa[dynamic]P` | promoted #soa columns were not resolved through using fields/params, and a column's `[ ^ ]` type did not convert to a slice | extend the soa-pointer chain and ident promotion to #soa fields (columns and split views); a marked conversion builds the slice header from the column pointer and SOA length; range loops over promoted columns detect the soa column from the checked probe |
+| 114 | `intrinsics.type_soa_field_sizes(#soa[]Split_Particle)^` | field sizes/counts ignored `#soa_split` expansion | count and report the flattened SOA leaves |
+| 115 | `len([Halved]u8{})` with `Halved :: 6.0/2.0`; grouped asm params `asm(a, b: #simd[4]f32)` | array-length evaluation had no float-literal case and never registered float constants; the asm parser typed all but the last grouped parameter as uintptr | integral float literals/constants are valid array lengths; only genuinely untyped asm parameters default to uintptr (the asm encoder also gains a VEX encoding for `vaddps`-style forms) |
+| 116 | `abs(i32(-2147483647))` in `when` conditions and constants | const evaluation had no `abs` case | fold `abs` in const evaluation (signed wrap, float sign clear, complex/quaternion magnitudes) |
+| 117 | `make(type_of(entries), ...)` in generic bodies (`slice.map_entries`) | `make` resolved its type argument without the live scope, so `type_of(local)` failed | resolve under `scoped_type_expr_begin/end` |
+| 118 | `{1, 2} * s` with `u: V2 = ...` | a scalar sibling's type overrode the declared result type as the brace hint | brace-literal hints from scalar siblings are skipped in favour of the outer expected type (selector hints unchanged) |
+| 119 | `type_is_simd_vector(type_of(a))`, `type_is_array(type_of(c))` | `type_is_*` resolution could not see locals through `type_of(...)` | fall back to checking the `type_of` operand as a value, like `typeid_of` |
+
+e2e regressions: `min_max_clamp_selector_hint`,
+`nested_proc_group_forward_members`, `proc_group_scoring_tiebreaks`,
+`proc_group_untyped_int_family`, `keyed_slice_dynamic_literals`,
+`poly_variadic_first_typed`, `nested_generic_proc_value`,
+`imported_const_int_poly_param`, `quaternion_complex_literal_promotion`,
+`union_string_and_chained_constants`, `addr_brace_literal_inference`,
+`soa_using_columns_and_split_sizes`.
+
+Remaining in the merged program (14): the skipped `#unroll` tail cluster
+(6, owned elsewhere), `#branch_location` (1, needs full sema+backend
+support), range-loop implicit selectors (2, owned elsewhere), and a
+merged-context name-registration cluster (5): nested union `Id` resolves
+to a duplicate u64 placeholder registration (`5926`), a wide bit_set
+`transmute` size mismatch that only appears in the full merged program
+(`2120`), and nested asm templates (`big`/`bump`/`fill`) resolving to
+same-named top-level procedures from other merged files (`1829`, `1953`,
+`1449`).
 
 ### tests/issues
 
