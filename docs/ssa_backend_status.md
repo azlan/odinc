@@ -192,7 +192,7 @@ Covered operations (one-word `Int` and `Float` value classes):
 - the overflow intrinsics `overflow_add`/`overflow_sub`/`overflow_mul` for
   every 8/16/32/64-bit integer type: the wrapped result is a plain
   add/sub/mul and the did-overflow flag is derived with comparisons only
-  (M8.82 evidence). The two-value forms (`v, ok :=`, `v, ok =`,
+  (M8.105 evidence). The two-value forms (`v, ok :=`, `v, ok =`,
   `return overflow_add(...)`, `or_return`/`or_else`, a union target and a
   multi-result argument) lower through the same pair; 128-bit operands fall
   back to the direct emitter;
@@ -1784,7 +1784,7 @@ was resolved as the builtin, so the SSA self-host failed to check with
 Fixed by gating the intrinsic path on `!user_named_callee` (commit
 `e6bbc91`); the official compiler lets the declaration shadow the builtin.
 
-### M8.84 evidence
+### M8.105 evidence
 
 **or_else on every operand form; e2e coverage for the rest of the item-3
 lowerings.**
@@ -1819,6 +1819,8 @@ Validation: `src/ir` 38/38 (including the new
 allocators and compared with the direct emitter), and the full suite: e2e
 1181 passed, 1 failed - only the load-flaky bst 150 ms timing gate
 (373 ms on a loaded machine).
+### M8.84 evidence
+
 **Wide bit sets: memory objects with word-loop operations.**
 
 - `ir.value_class` now maps a bit set larger than 16 bytes to `.Mem` (it
