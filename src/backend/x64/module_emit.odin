@@ -16597,19 +16597,55 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			} else {
 				emit_expr(p, expr.left)
 				mov_r64_r64(e, .R11, .RAX)
-				xor_r32_r32(e, .R10, .R10)
+				res_size := types.size_of(tt, expr.type)
+				words := (res_size + 7) / 8
 				bitpos := u64(elem_size * 8 - 1) if expr.or_index == 0 else 0
-				for li := info.array_len - 1; li >= 0; li -= 1 {
-					mov_r64_m64(e, .RAX, .R11, i32(li * elem_size))
-					if bitpos > 0 {
-						shr_r64_imm8(e, .RAX, u8(bitpos))
+				if words <= 2 {
+					// Lane bit li lands in bit li%64 of word li/64: keep the
+					// two words in R10 (low) and R9 (high). Lane bits past the
+					// storage are not representable and drop out.
+					xor_r32_r32(e, .R10, .R10)
+					xor_r32_r32(e, .R9, .R9)
+					for li := info.array_len - 1; li >= 0; li -= 1 {
+						if li >= words * 64 { continue }
+						simd_lane_load_bits(e, elem_size, .RAX, .R11, i32(li * elem_size))
+						if bitpos > 0 {
+							shr_r64_imm8(e, .RAX, u8(bitpos))
+						}
+						and_r64_imm32(e, .RAX, 1)
+						if bi := li % 64; bi > 0 {
+							shl_r64_imm8(e, .RAX, u8(bi))
+						}
+						if li < 64 {
+							or_r64_r64(e, .R10, .RAX)
+						} else {
+							or_r64_r64(e, .R9, .RAX)
+						}
 					}
-					and_r64_imm32(e, .RAX, 1)
-					mov_r64_imm64(e, .RCX, 1)
-					shl_r64_cl(e, .R10)
-					or_r64_r64(e, .R10, .RAX)
+					mov_r64_r64(e, .RAX, .R10)
+					mov_r64_r64(e, .RDX, .R9)
+				} else {
+					// More than two words: the set is a memory object, built
+					// in a temp whose address is the result.
+					res_off := alloc_temp(p, res_size)
+					emit_zero_bytes_at_rbp(p, -i32(res_off), res_size)
+					for li := info.array_len - 1; li >= 0; li -= 1 {
+						if li >= words * 64 { continue }
+						simd_lane_load_bits(e, elem_size, .RAX, .R11, i32(li * elem_size))
+						if bitpos > 0 {
+							shr_r64_imm8(e, .RAX, u8(bitpos))
+						}
+						and_r64_imm32(e, .RAX, 1)
+						if bi := li % 64; bi > 0 {
+							shl_r64_imm8(e, .RAX, u8(bi))
+						}
+						word_disp := -i32(res_off) + i32((li / 64) * 8)
+						mov_r64_m64(e, .RCX, .RBP, word_disp)
+						or_r64_r64(e, .RCX, .RAX)
+						mov_m64_r64(e, .RBP, word_disp, .RCX)
+					}
+					lea_r64_m64(e, .RAX, .RBP, -i32(res_off))
 				}
-				mov_r64_r64(e, .RAX, .R10)
 			}
 		}
 
