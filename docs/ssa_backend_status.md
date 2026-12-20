@@ -825,6 +825,32 @@ are modeled, and `c_va_arg` of a 16-byte aggregate reads the GP area while
 `c_va_start` places aggregates over one eightbyte in the overflow area, so
 big structures through `c_va_arg` are not reliable yet.
 
+### M8.101 evidence
+
+**SSEUP aggregate halves and foreign multi-result calls in the SSA backend.**
+
+Two C ABI gaps remained after the aggregate foreign-call work: an aggregate whose ABI classes put the upper eightbyte in the upper half of the preceding XMM register (SSEUP: a struct holding a 16-byte vector, or a vector straddling the eightbyte boundary) was rejected by `sel_call` (`SSEUP call argument`/`SSEUP call result`), and a foreign procedure with multiple results was rejected by the lowerer (`foreign call to '...'`).
+
+**SSEUP.** The SSA selector now follows the direct emitter's `map_aggregate_words`/`word_high` decisions:
+
+- Two MIR ops express the half-register moves. `Mov_High` merges 8 bytes into the upper half of an XMM register (kept low half): `movhps` from memory, `punpcklqdq` from another XMM register, red-zone staging for a GP word or immediate. `High_Out` captures the upper half (the inverse): `movhps` to memory, `movhlps` to another XMM, red-zone staging to a GP word. Neither touches a register other than its declared operands, so both are legal inside a parallel-move group. The allocator's parallel expansion now carries each member's MIR op through `resolve_moves` (it used to re-emit every resolved move as a plain `Mov`).
+- Arguments: the lower eightbyte joins the argument parallel group as before; the SSEUP merge is emitted right after the group (nothing reads that XMM register again before the call), so a group member reading the old register content still sees it. Stack-passed aggregates need no merge: their eightbytes are stored in order.
+- Results: the call-result, `return` and entry-parameter paths now assign words with `map_aggregate_words` instead of per-class counters. An SSEUP word is captured with `High_Out` in the result group and stored at its eightbyte, and the prologue stores it with `movhps` into the (word-padded) parameter alloca.
+- The early `SSEUP parameter`/`SSEUP result` procedure fallbacks in `ssa_emit` are gone.
+
+**Foreign multi-result calls.** `lower_multi_call` no longer rejects a foreign callee: it allocates the same internal result buffer and emits the call with the new `call_foreign_multi` (`Call` op = 2). `sel_call` realizes the C tuple return like the direct emitter: `foreign_return_layout` classifies the tuple; register eightbytes are captured from RAX/RDX/XMMn (SSEUP through `High_Out`) into a staging image; the hidden RDI pointer is passed when the tuple is MEMORY class; and every result is `rep movsb`-copied from its C tuple offset into its Odin slot. The lowerer also mirrors the direct emitter's deferred behavior: a foreign multi call queues `@(deferred_in)`, but not `@(deferred_out)`/`@(deferred_in_out)`.
+
+Fallbacks: a single >16-byte aggregate return still needs sret, which the SSA selector does not build, so those procedures keep falling back as before. No SSEUP or foreign-multi shape is rejected any more.
+
+**Tests.**
+
+- `tests/e2e.sh`: `foreign_aggregate_abi` gained SSEUP members - `struct { v: #simd[2]f64 }` as argument and result, `struct { a: f32, v: #simd[2]f64 }` and the reversed form as 24-byte stack arguments, and `[2]#simd[2]f64` as a 32-byte stack argument. Its SSA variant still asserts `ssa emit: run_cases`.
+- `foreign_multi_return` gained an SSEUP register tuple (`(V16, Empty)`: SSE + SSEUP in XMM0), an SSEUP MEMORY tuple, and now asserts `ssa emit: main` with `ODINC_DEBUG_SSA_VERIFY=1`.
+- `abi_vector_packing` (the pure SSEUP C ABI case) gained an SSA variant asserting `ssa emit: main` with the verifier on.
+- `src/ir/lower_test.odin` `PAIR_CASES` gained `sseup_aggregate_abi` (SSEUP aggregate arguments/results between SSA procedures) and `foreign_multi_ldiv` (libc `ldiv`, two INTEGER eightbytes in RAX:RDX). Both compare the SSA exits (linear and spill allocators) with the direct emitter.
+
+**Validation.** `src/ir` 38/38, `src/backend/x64` 89/89. Targeted e2e subset (`foreign_multi_return`, `foreign_aggregate_abi`, `f16_c_abi`, `abi_stack_layout`, `abi_vector_packing`, `bit_field_c_abi`): 9/9 ok. The full `tests/e2e.sh` was not run in this environment.
+
 ### M8.96 evidence
 
 **`#soa[dynamic] for &v` under the SSA backend: callee-saved registers in the
