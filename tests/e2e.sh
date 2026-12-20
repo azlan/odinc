@@ -20669,6 +20669,8 @@ main :: proc() {
 
 build_and_run generic_struct_where_true 0 'package main
 
+import "core:os"
+
 A :: struct($N: int) where N > 0 {
 	items: [N]int,
 }
