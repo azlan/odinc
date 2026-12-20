@@ -772,6 +772,17 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 				}
 				linker.resolve_destroy(&res)
 			}
+			// On glibc, libc.so is a linker script that also pulls
+			// libc_nonshared.a (atexit, at_quick_exit, __stack_chk_fail_local).
+			// The built-in linker reads libc.so.6 directly, so add the archive
+			// explicitly; its members are only pulled for undefined symbols.
+			if p_ns := linker.find_shared_file("libc_nonshared.a"); p_ns != "" {
+				if data_ns, err_ns := os.read_entire_file(p_ns, context.allocator); err_ns == nil {
+					append(&archives, linker.Archive_Input{path = p_ns, data = data_ns})
+				} else {
+					delete(p_ns)
+				}
+			}
 		}
 
 		t_link0 := time.tick_now()

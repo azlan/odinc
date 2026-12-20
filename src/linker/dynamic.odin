@@ -459,6 +459,25 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	}
 
 	// ---- Classify references ----
+	// crtbegin normally defines __dso_handle, which the libc_nonshared archive
+	// members (atexit, at_quick_exit) reference; the built-in linker has no CRT
+	// startup objects, so give it a data slot of its own.
+	if _, has_dso := merged.symbols["__dso_handle"]; !has_dso {
+		needs_dso := false
+		for rel_dso in merged.relocs {
+			if rel_dso.name == "__dso_handle" {
+				needs_dso = true
+				break
+			}
+		}
+		if needs_dso {
+			dso_off := len(merged.data)
+			for _ in 0 ..< 8 {
+				append(&merged.data, 0)
+			}
+			merged.symbols["__dso_handle"] = Sym_Def{section = .Data, offset = u64(dso_off), bind = elf.OBJ_STB_GLOBAL, size = 8}
+		}
+	}
 	imports := make([dynamic]string)
 	defer delete(imports)
 	import_idx := make(map[string]int)

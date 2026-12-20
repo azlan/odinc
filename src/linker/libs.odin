@@ -51,7 +51,6 @@ default_lib_dirs := [?]string{
 
 // find_shared_file looks for `name` in LD_LIBRARY_PATH then the standard
 // loader directories. Without a ".so" component it matches lib<name>.so*.
-@(private)
 find_shared_file :: proc(name: string) -> string {
 	dirs: [dynamic]string
 	defer delete(dirs)
