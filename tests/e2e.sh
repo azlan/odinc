@@ -3292,6 +3292,16 @@ main :: proc() {
 	c := ''
 }"
 
+# Malformed numeric literals are syntax errors even when the constant is never
+# used: the exponent and imaginary suffix must be well formed.
+expect_reject bad_integer_exponent "invalid digit 'f' in floating-point literal" 'package main
+X :: 1e1f
+main :: proc() {}'
+
+expect_reject bad_imaginary_literal "invalid digit 'e' in integer literal" 'package main
+X :: 1ei
+main :: proc() {}'
+
 expect_runtime_failure bounds_array_index_high "index out of bounds" 'package main
 main :: proc() -> int {
 	a := [3]int{1, 2, 3}

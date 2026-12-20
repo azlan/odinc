@@ -600,6 +600,7 @@ text_at :: #force_inline proc(l: ^Lower, n: ^Node) -> string {
 // were kept as token spans (lazy.odin) are recorded there instead of being
 // lowered.
 lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_names: map[string]bool, nested_seed: int = 0, type_names: map[string]bool = nil, value_names: map[string]bool = nil, lazy: ^Lazy_File = nil) -> (result: ^ast.File, ok: bool) {
+	diag_start := len(diags.items)
 	l: Lower
 	l.p2 = p2
 	l.src = src
@@ -741,7 +742,11 @@ lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_name
 	f.type_chunks = l.type_chunks[:]
 	f.call_loc_chunks = l.call_loc_chunks[:]
 
-	return f, p2.error_count == 0 && !l.failed
+	// A lowering diagnostic (malformed literal, bad escape, ...) is a syntax
+	// error: the reference stops compiling, so a later successful check must
+	// not silently discard it.
+	had_diags := len(diags.items) != diag_start
+	return f, p2.error_count == 0 && !l.failed && !had_diags
 }
 
 // ---------------------------------------------------------------------------

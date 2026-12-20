@@ -407,7 +407,8 @@ lazy_fetch :: proc(ctx: rawptr, file: ^ast.File, proc_index: int, id: int, diags
 				fmt.eprintfln("lazy: deferred body of '%s' moved range_counter %d -> %d", l.cur_proc_name, lb.lower.range_counter, l.range_counter)
 			}
 		}
-		if l.failed || l.p2.error_count != 0 {
+		if l.failed || l.p2.error_count != 0 || len(diags.items) != diag_start {
+			// A lowering diagnostic is a syntax error, not a warning.
 			ok = false
 		} else if lf.rewrite != nil {
 			// The flattening name rewrite ran before the checker; replay it
