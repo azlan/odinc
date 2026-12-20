@@ -24029,7 +24029,10 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 		}
 		saved_exp_bin := c.expected_type
 		if right_needs_hint {
-			if e.right.kind != .Set_Literal || (!((types.is_integer_kind(types.kind_of(&c.program.types, left.type)) && !types.is_enum(&c.program.types, left.type))) && !types.is_float(&c.program.types, left.type)) {
+			// An empty `{}` is the zero value of the other operand's type for
+			// every type (e.g. `socket == {}`), unlike a non-empty brace
+			// literal, which stays a bit_set against an integer scalar.
+			if e.right.kind != .Set_Literal || len(e.right.args) == 0 || (!((types.is_integer_kind(types.kind_of(&c.program.types, left.type)) && !types.is_enum(&c.program.types, left.type))) && !types.is_float(&c.program.types, left.type)) {
 				c.expected_type = left.type
 				if e.right.kind == .Set_Literal {
 					convert_brace_literal(c, e.right, left.type)
