@@ -176,13 +176,6 @@ exact_from_decimal :: proc(mant_lo, mant_hi: u64, exp: i32) -> ^big.Rat {
 }
 
 @(private)
-exact_clone :: proc(r: ^big.Rat) -> ^big.Rat {
-	out := exact_new_rat()
-	big.rat_set_rat(out, r)
-	return out
-}
-
-@(private)
 exact_is_zero :: proc(r: ^big.Rat) -> bool {
 	return big.rat_is_zero(r)
 }
