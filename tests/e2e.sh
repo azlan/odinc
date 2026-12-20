@@ -16215,6 +16215,27 @@ main :: proc() -> int {
 	return 0
 }'
 
+# Cycles of global `when`s: no choice of branches is consistent (the condition
+# of the branch that declares `int` reads `int` itself).
+expect_reject when_cycle_contradictory "Contradictory global 'when' conditions" 'package main
+when size_of(int) == 8 { int :: i32 }
+main :: proc() {}'
+
+# ... and two choices are consistent, so the cycle is ambiguous.
+expect_reject when_cycle_ambiguous "Ambiguous global 'when' conditions" 'package main
+when size_of(int) == 8 { uint :: u32 }
+when size_of(uint) == 8 { int :: i32 }
+main :: proc() {}'
+
+# A mutually dependent cycle with exactly one consistent choice still commits
+# that choice: `int` keeps its builtin meaning and `Z` is declared.
+build_and_run when_cycle_consistent 0 'package main
+when size_of(int) == 8 { Y :: 1 }
+when Y == 1 { Z :: 1 } else { int :: i32 }
+main :: proc() {
+	if Z != 1 { panic("Z") }
+}'
+
 # min/max/clamp take a selector argument's enum type from a sibling argument.
 build_and_run min_max_clamp_selector_hint 0 'package main
 E :: enum {A, B, C}
