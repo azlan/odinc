@@ -218,6 +218,7 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 		gi.foreign_link_name = g.foreign_link_name
 		gi.is_export = g.is_export
 		gi.export_name = g.export_name
+		gi.align = g.align
 		if v, ok := program.const_values[g.name]; ok {
 			gi.has_const_value = true
 			gi.const_value = v

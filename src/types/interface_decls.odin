@@ -153,6 +153,8 @@ Interface_Global :: struct {
 	foreign_link_name: string,
 	is_export:         bool,
 	export_name:       string,
+	// `@(align=N)` on the declaration: 0 = the type's natural alignment.
+	align:             int,
 	// The constant value of the initializer when the normal pass recorded one
 	// (const_env.global_consts), so constant folding of other declarations
 	// sees the same value.
@@ -627,6 +629,7 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls, m
 		ew_string(&section, g.foreign_link_name)
 		ew_bool(&section, g.is_export)
 		ew_string(&section, g.export_name)
+		ew_int(&section, g.align)
 		ew_bool(&section, g.has_const_value)
 		if g.has_const_value {
 			iw_const_value(&section, t, g.const_value, memo)
@@ -749,6 +752,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		g.foreign_link_name = er_string(sr)
 		g.is_export = er_bool(sr)
 		g.export_name = er_string(sr)
+		g.align = er_int(sr)
 		g.has_const_value = er_bool(sr)
 		if g.has_const_value {
 			g.const_value = ir_const_value(ii, sr)

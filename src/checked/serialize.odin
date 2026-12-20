@@ -1387,6 +1387,7 @@ put_global :: proc(w: ^persist.Writer, g: Global) {
 	persist.put_str(w, g.foreign_link_name)
 	persist.put_bool(w, g.is_export)
 	persist.put_str(w, g.export_name)
+	persist.put_int(w, g.align)
 	persist.put_int(w, g.pos)
 }
 
@@ -1421,6 +1422,7 @@ get_global :: proc(r: ^persist.Reader, g: ^Global) -> bool {
 	g.foreign_link_name = persist.get_str(r)
 	g.is_export = persist.get_bool(r)
 	g.export_name = persist.get_str(r)
+	g.align = persist.get_int(r)
 	g.pos = persist.get_int(r)
 	return r.ok
 }

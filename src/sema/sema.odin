@@ -15490,10 +15490,12 @@ eval_local_align :: proc(c: ^Checker, align_expr: ^ast.Expr) -> int {
 	av, av_ok := fold_align_int(al)
 	if !av_ok {
 		diag.add(c.diags, align_expr.pos, "Expected a constant integer for 'align'")
+		c.ok = false
 		return 0
 	}
 	if av <= 0 || av & (av - 1) != 0 || av > (1 << 31) {
 		diag.add(c.diags, align_expr.pos, "'align' must be a power of 2 no greater than 2^31, got %d", av)
+		c.ok = false
 		return 0
 	}
 	return av
@@ -15512,6 +15514,31 @@ eval_align_expr :: proc(env: ^Const_Env, e: ^ast.Expr) -> int {
 		return int(v_al.int_value)
 	}
 	return 0
+}
+
+// eval_global_align checks an `@(align=N)` expression on a package-level
+// variable declaration against the constant environment. Same accepted range
+// as the reference compiler (a power of two up to 2^31).
+@(private)
+eval_global_align :: proc(env: ^Const_Env, e: ^ast.Expr, diags: ^diag.List) -> int {
+	if e == nil || env == nil {
+		return 0
+	}
+	scratch_ga: diag.List
+	env_ga := env^
+	env_ga.diags = &scratch_ga
+	v_ga, ok_ga := const_eval_expr(&env_ga, e, false)
+	diag.destroy(&scratch_ga)
+	if !ok_ga || !types.is_integer(env.tt, v_ga.type) {
+		diag.add(diags, e.pos, "Expected a constant integer for 'align'")
+		return 0
+	}
+	av := int(v_ga.int_value)
+	if v_ga.int_wide || av < 1 || av & (av - 1) != 0 || av > (1 << 31) {
+		diag.add(diags, e.pos, "'align' must be a power of 2 no greater than 2^31, got %d", av)
+		return 0
+	}
+	return av
 }
 
 Struct_Layout_Env :: struct {
@@ -21042,11 +21069,11 @@ static_backing_name :: proc(c: ^Checker, local_name: string) -> string {
 	return fmt.aprintf("__odinc_static_%s$%s$%d", owner, local_name, ord)
 }
 
-register_static_local :: proc(c: ^Checker, index: int, local_name: string, type: types.ID, pos: int, is_tls: bool = false, is_rodata: bool = false) -> int {
+register_static_local :: proc(c: ^Checker, index: int, local_name: string, type: types.ID, pos: int, is_tls: bool = false, is_rodata: bool = false, align: int = 0) -> int {
 	gi := len(c.program.globals)
 	gname := static_backing_name(c, local_name)
 	glob_index := len(c.program.globals)
-	append_fast(&c.program.globals, checked.Global{name = gname, type = type, pos = pos, zero_initialized = true, is_thread_local = is_tls, is_rodata = is_rodata})
+	append_fast(&c.program.globals, checked.Global{name = gname, type = type, pos = pos, zero_initialized = true, is_thread_local = is_tls, is_rodata = is_rodata, align = align})
 	register_global_index(c.program, gname, glob_index)
 	c.procedure.locals[index].is_static = true
 	if c.procedure.static_globals == nil {
@@ -38284,7 +38311,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 					if stmt.names[i] != "_" {
 						scopes_declare(&c.scopes, stmt.names[i], index)
 						if stmt.is_static || stmt.is_thread_local {
-							register_static_local(c, index, stmt.names[i], declared_type, stmt.name_positions[i], stmt.is_thread_local, stmt.is_rodata)
+							register_static_local(c, index, stmt.names[i], declared_type, stmt.name_positions[i], stmt.is_thread_local, stmt.is_rodata, align_v)
 						}
 					}
 					local_indices[i] = index
@@ -38369,7 +38396,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				if stmt.names[i] != "_" {
 					scopes_declare(&c.scopes, stmt.names[i], index)
 					if (stmt.is_static || stmt.is_thread_local) && !static_any_blank {
-						static_gis[i] = register_static_local(c, index, stmt.names[i], local_types[i], stmt.name_positions[i], stmt.is_thread_local, stmt.is_rodata)
+						static_gis[i] = register_static_local(c, index, stmt.names[i], local_types[i], stmt.name_positions[i], stmt.is_thread_local, stmt.is_rodata, align_v)
 					}
 				}
 				local_indices[i] = index
@@ -38447,7 +38474,7 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 			if stmt.name != "_" {
 				scopes_declare(&c.scopes, stmt.name, index)
 				if stmt.is_static || stmt.is_thread_local {
-					register_static_local(c, index, stmt.name, declared_type, stmt.name_pos, stmt.is_thread_local, stmt.is_rodata)
+					register_static_local(c, index, stmt.name, declared_type, stmt.name_pos, stmt.is_thread_local, stmt.is_rodata, align_v)
 				}
 			}
 			s := new_stmt(c, .Init_Local, stmt.pos)
@@ -38543,7 +38570,7 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 			}
 		}
 		if (stmt.is_static || stmt.is_thread_local) && stmt.name != "_" {
-			gi_static := register_static_local(c, index, stmt.name, local_type, stmt.name_pos, stmt.is_thread_local, stmt.is_rodata)
+			gi_static := register_static_local(c, index, stmt.name, local_type, stmt.name_pos, stmt.is_thread_local, stmt.is_rodata, align_v)
 			if static_global_init_from_expr(c, gi_static, stmt.expr, local_type) {
 				mark_static_init_targets(c, gi_static)
 				return new_stmt(c, .Block, stmt.pos), true
@@ -45742,6 +45769,7 @@ types.add_alias(&program.types, cd.name, tid)
 				is_thread_local = rec_g.is_thread_local,
 				is_rodata = gd.is_rodata,
 				is_foreign = rec_g.is_foreign,
+				align = rec_g.align,
 				foreign_link_name = strings.clone(rec_g.foreign_link_name),
 				is_export = rec_g.is_export,
 				export_name = strings.clone(rec_g.export_name),
@@ -45802,6 +45830,13 @@ types.add_alias(&program.types, cd.name, tid)
 				}
 			}
 		}
+		align_g := 0
+		if !gd.is_const {
+			align_g = eval_global_align(&const_env, gd.align_expr, diags)
+			if gd.align_expr != nil && align_g == 0 {
+				global_valid = false
+			}
+		}
 		append_fast(&program.globals, checked.Global{
 			name = gd.name,
 			type = t,
@@ -45813,6 +45848,7 @@ types.add_alias(&program.types, cd.name, tid)
 			foreign_link_name = gd.foreign_link_name,
 			is_export = gd.is_export,
 			export_name = gd.export_name,
+			align = align_g,
 			pos = gd.pos,
 		})
 		register_global_index(&program, gd.name, glob_idx_top)

@@ -1565,6 +1565,11 @@ lower_global_decl :: proc(l: ^Lower, n: ^Node, emit: bool) {
 		if decl_link_name != "" {
 			gd.foreign_link_name = decl_link_name
 		}
+		if l.pending_align_expr != nil && !is_const {
+			// One lowered copy per declared name: a shared node would be
+			// destroyed twice with the AST.
+			gd.align_expr = l.pending_align_expr if i == 0 else clone_expr(l, l.pending_align_expr)
+		}
 		if decl_link_name_node != nil {
 			// Each name gets its own lowered copy (a shared node would be
 			// destroyed twice with the AST).

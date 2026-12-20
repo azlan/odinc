@@ -290,6 +290,8 @@ Global_Decl :: struct {
 	// `@(link_name=EXPR)`: the attribute value when it is not a literal
 	// string. Resolved by the checker against the constant environment.
 	link_name_expr: ^Expr,
+	// `@(align=N)` on a global variable declaration, evaluated by the checker.
+	align_expr: ^Expr,
 	name_pos: int,
 	type_expr: ^Type_Expr,
 	expr: ^Expr,

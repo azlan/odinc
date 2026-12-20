@@ -320,6 +320,8 @@ Global :: struct {
 	// published as export_name.
 	is_export: bool,
 	export_name: string,
+	// `@(align=N)` on the declaration: 0 = the type's natural alignment.
+	align: int,
 	pos: int,
 }
 
