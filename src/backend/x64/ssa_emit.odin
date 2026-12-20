@@ -346,7 +346,10 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	layout := classify_arguments(tt, pd.return_type, has_multi, param_types, pd.has_context, false)
 	defer delete(layout.locations)
 	for pt in param_types {
-		if aggregate_has_sseup(tt, pt) && ir.value_class(tt, pt) != .Vec128 {
+		// Aggregates larger than 16 bytes are passed on the stack (MEMORY
+		// class), so SSEUP never applies to them: only the small aggregates
+		// with a vector eightbyte are unsupported.
+		if types.size_of(tt, pt) <= 16 && aggregate_has_sseup(tt, pt) && ir.value_class(tt, pt) != .Vec128 {
 			m.ssa.fell_back += 1
 			if debug {
 				fmt.eprintfln("ssa fallback: %s (SSEUP parameter)", pd.name)
@@ -354,7 +357,7 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 			return false
 		}
 	}
-	if aggregate_has_sseup(tt, pd.return_type) && ir.value_class(tt, pd.return_type) != .Vec128 {
+	if types.size_of(tt, pd.return_type) <= 16 && aggregate_has_sseup(tt, pd.return_type) && ir.value_class(tt, pd.return_type) != .Vec128 {
 		m.ssa.fell_back += 1
 		if debug {
 			fmt.eprintfln("ssa fallback: %s (SSEUP result)", pd.name)

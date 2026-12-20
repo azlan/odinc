@@ -1523,12 +1523,13 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	// The remaining SSEUP shapes (an aggregate with a vector member) fail
 	// here, before any code is emitted.
 	for at in arg_types {
-		if aggregate_has_sseup(s.tt, at) && ir.value_class(s.tt, at) != .Vec128 {
+		// >16-byte aggregates are MEMORY-class on the stack, never SSEUP.
+		if types.size_of(s.tt, at) <= 16 && aggregate_has_sseup(s.tt, at) && ir.value_class(s.tt, at) != .Vec128 {
 			sel_fail(s, "SSEUP call argument")
 			return
 		}
 	}
-	if aggregate_has_sseup(s.tt, ret_type) && ir.value_class(s.tt, ret_type) != .Vec128 {
+	if types.size_of(s.tt, ret_type) <= 16 && aggregate_has_sseup(s.tt, ret_type) && ir.value_class(s.tt, ret_type) != .Vec128 {
 		sel_fail(s, "SSEUP call result")
 		return
 	}
