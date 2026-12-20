@@ -6052,18 +6052,24 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			stride := types.size_of(l.tt, e.type)
 			return elem_ptr(&l.b, data, idx_int, stride, 0, types.add_pointer(l.tt, e.type))
 		}
-		if bk != .Multi_Pointer {
+		if bk != .Multi_Pointer && bk != .Pointer {
 			lower_fail(l, "bounds-checked indexing")
 			return INVALID_VALUE
 		}
+		// A multi-pointer and a plain pointer both carry no length: the index
+		// is unchecked pointer arithmetic (the direct emitter's rule).
 		base_addr := lower_expr(l, base)
 		idx := lower_expr(l, e.right)
 		if l.failed {
 			return INVALID_VALUE
 		}
+		idx_int := convert_value(l, idx, e.right.type, types.INT)
+		if l.failed {
+			return INVALID_VALUE
+		}
 		stride := types.size_of(l.tt, e.type)
 		ptr_type := types.add_pointer(l.tt, e.type)
-		return elem_ptr(&l.b, base_addr, idx, stride, 0, ptr_type)
+		return elem_ptr(&l.b, base_addr, idx_int, stride, 0, ptr_type)
 
 	case:
 		lower_failf(l, "unsupported lvalue: %s", e.kind)
@@ -6303,6 +6309,58 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 	}
 }
 
+// lower_string_concat lowers `s + t`: allocate len(s)+len(t)+1 bytes from the
+// context allocator, copy both, terminate with NUL (so a cstring conversion of
+// the result stays valid), and yield the {data, len} pair. An allocation
+// failure yields the empty string.
+@(private)
+lower_string_concat :: proc(l: ^Lowerer, operand_type, type_id: types.ID, x_in, y_in: Value_ID) -> Value_ID {
+	info := allocator_info(l)
+	if !info.available {
+		lower_fail(l, "string concatenation without an available context allocator")
+		return INVALID_VALUE
+	}
+	x := coerce_operand(l, x_in, operand_type)
+	y := coerce_operand(l, y_in, operand_type)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	xd := as_type(l, pair_lo(&l.b, types.U64, x), types.RAWPTR)
+	xl := pair_hi(&l.b, types.INT, x)
+	yd := as_type(l, pair_lo(&l.b, types.U64, y), types.RAWPTR)
+	yl := pair_hi(&l.b, types.INT, y)
+	total := binary(&l.b, .Add, types.INT, xl, yl)
+	size := binary(&l.b, .Add, types.INT, total, const_int(&l.b, types.INT, 1))
+	zero_i := const_int(&l.b, types.INT, 0)
+	buf := allocator_call(l, info, 0, size, const_int(&l.b, types.INT, 1), const_int(&l.b, types.RAWPTR, 0), zero_i)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	data := load(&l.b, field_ptr(&l.b, buf, info.ret_data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	alloc_ok := icmp(&l.b, .Ne, types.BOOL, data, const_int(&l.b, types.RAWPTR, 0))
+	res_data := select_value(&l.b, types.RAWPTR, alloc_ok, data, const_int(&l.b, types.RAWPTR, 0))
+	res_len := select_value(&l.b, types.INT, alloc_ok, total, zero_i)
+	copy_bb := create_block(&l.b)
+	done_bb := create_block(&l.b)
+	cond_br(&l.b, alloc_ok, copy_bb, done_bb)
+	open_block(l, copy_bb)
+	lower_copy_bytes(l, data, xd, xl)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	byte_ty := types.add_pointer(l.tt, types.U8)
+	right_dst := elem_ptr(&l.b, data, xl, 1, 0, byte_ty)
+	lower_copy_bytes(l, right_dst, yd, yl)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	tail := elem_ptr(&l.b, data, total, 1, 0, byte_ty)
+	store(&l.b, tail, const_int(&l.b, types.U8, 0))
+	br(&l.b, done_bb)
+	open_block(l, done_bb)
+	return make_pair(&l.b, type_id, res_data, res_len)
+}
+
 // lower_f16_binary computes a half operation by widening both operands to f32
 // (exact), operating there, and narrowing back (round to nearest even) - the
 // direct emitter's emit_f16_binary. Comparisons stay in f32.
@@ -6376,10 +6434,8 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		}
 	}
 	if k == .String && op == .Add {
-		// String '+' is concatenation (the direct emitter's inline concat),
-		// not pair arithmetic on {data, len}.
-		lower_fail(l, "string concatenation")
-		return INVALID_VALUE
+		// String '+' is concatenation, not pair arithmetic on {data, len}.
+		return lower_string_concat(l, operand_type, type_id, x, y)
 	}
 	if k == .Bit_Set {
 		#partial switch op {
@@ -6873,10 +6929,6 @@ lower_shift_pair :: proc(l: ^Lowerer, x, count: Value_ID, is_left, signed: bool,
 
 @(private)
 lower_compound :: proc(l: ^Lowerer, op: checked.Assign_Op, type_id: types.ID, x, y: Value_ID) -> Value_ID {
-	if types.kind_of(l.tt, type_id) == .String && op == .Add {
-		lower_fail(l, "string concatenation")
-		return INVALID_VALUE
-	}
 	// Map the assignment operator onto its binary form and share the binary
 	// lowering: it owns the pair-class handling (128-bit division, shifts,
 	// multiply, complex add/sub), which a raw IR binary would bypass.

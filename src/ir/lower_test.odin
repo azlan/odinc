@@ -1947,6 +1947,31 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// String concatenation allocates from the context allocator, copies
+		// both operands and NUL-terminates; empty operands and a helper call
+		// stay correct.
+		"string_concat",
+		`package main
+cat :: #force_no_inline proc(a, b: string) -> string {
+	return a + b
+}
+main :: proc() -> int {
+	_ = context.allocator // brings the runtime Context type into play
+	a := "hello"
+	b := " world"
+	c := a + b
+	if c != "hello world" { return 1 }
+	if len(c) != 11 { return 2 }
+	if "" + "x" != "x" { return 3 }
+	if "x" + "" != "x" { return 4 }
+	if "" + "" != "" { return 5 }
+	if cat("ab", "cd") != "abcd" { return 6 }
+	d := c + "!" + "?"
+	if d != "hello world!?" { return 7 }
+	return 42
+}`,
+	},
+	{
 		// Conversions between complex widths (f16/f32/f64 components) and
 		// between quaternion widths go component-wise through the packed word
 		// or the [i, j, k, real] object.

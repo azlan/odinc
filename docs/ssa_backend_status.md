@@ -88,6 +88,10 @@ Covered operations (one-word `Int` and `Float` value classes):
   cstring/cstring16 is a runtime NUL walk (bytes, or 16-bit units; nil is 0); a procedure
   whose body was pruned by the frontend (already validated stdlib) emits a
   zero return instead of falling back.
+- string concatenation (`s + t`): a context-allocator buffer of
+  len(s)+len(t)+1 bytes, both operands copied, NUL-terminated (so a cstring
+  conversion of the result stays valid); empty operands work and a failed
+  allocation yields the empty string;
 - string equality (`==`/`!=`) as a byte-comparison loop (distinct string
   types resolve to their base element type first), and string ordering
   (`<`/`<=`/`>`/`>=`) as a lexicographic element loop (unsigned elements,
@@ -418,9 +422,9 @@ registers (or a 16-byte slot), which is exercised end to end.
   ordered comparisons (high word first, low word gated on equality), i128
   literals/conversions, and indexing a string or slice (bounds check with a
   `Trap`).
-- Not covered yet (the procedure falls back to the direct emitter): string
-  concatenation, string/slice/complex comparison (contents, not words),
-  slicing a pair, and 2-word values in switches or multi-returns.
+- Not covered yet (the procedure falls back to the direct emitter):
+  string/slice/complex comparison (contents, not words), slicing a pair,
+  and 2-word values in switches or multi-returns.
 
 ### Machine verifier (M8.5)
 
@@ -771,6 +775,20 @@ Validation: `src/ir` 38/38 (including the new
 allocators and compared with the direct emitter), and the full suite: e2e
 1181 passed, 1 failed - only the load-flaky bst 150 ms timing gate
 (373 ms on a loaded machine).
+**String concatenation and pointer indexing.**
+
+- `s + t` lowers with the context allocator: a buffer of len(s)+len(t)+1
+  bytes, a byte copy of each operand, a NUL terminator, and the {data, len}
+  pair as the result. Empty operands and a failed allocation (the empty
+  string) are handled, and a helper call and a chained `a + b + c` work.
+- `p[i]` on a plain `^T` (single pointer) is now unchecked pointer
+  arithmetic, like a multi-pointer; the index is converted to `int` first.
+
+New corpus case: `string_concat` (PAIR_CASES; the program mentions
+`context.allocator` so the runtime Context type is in play).
+
+Validation: `src/ir` 38/38; a pointer-index probe and a concat probe print
+identical results under both backends with every procedure SSA-emitted.
 
 ### M8.81 evidence
 
