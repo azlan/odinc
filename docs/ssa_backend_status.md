@@ -734,6 +734,23 @@ dynamic literal there falls back - a pre-existing limitation of the make
 lowering, unchanged by this round. A map literal in such a procedure still
 lowers (the map runtime helpers bring the Context type in).
 
+### M8.80 evidence
+
+**TLS address scratch registers.**
+
+- `Tls_Addr` was grouped with `Global_Addr` in `m_instr_scratch`, which
+  declares rax only when the destination is not a register. But
+  `emit_tls_addr` always accumulates in rax, and its freestanding registry
+  helper takes the template offset in rdi (it preserves every other register
+  it touches). A procedure keeping a live value in rdi or rax across a
+  `@(thread_local)` access had it clobbered: a thread-local counter inside a
+  proc literal read and wrote through a corrupted base (SIGSEGV).
+- The scratch model now declares rax and rdi for `Tls_Addr`, so the allocator
+  keeps both free at that instruction.
+- The e2e `package_static_literal_shared` (a proc literal with
+  `@(static)`/`@(thread_local)` locals called through a package-level proc
+  array) passes under `-backend:ssa` again.
+
 ### M8.79 evidence
 
 **`for` over UTF-16 strings.**
