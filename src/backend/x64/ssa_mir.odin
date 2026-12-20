@@ -123,6 +123,12 @@ M_Op :: enum u8 {
 	Call,    // imm = callee procedure index
 	Call_Indirect, // a = callee address register (moved there by a parallel group)
 	Syscall, // the args were moved into the ABI registers; the result is in rax
+	// Machine-state builtins (op2 = ir.Stack_Source for Stack_Addr).
+	Stack_Addr, // dst = rsp, or rbp walked `imm` frames up (op2 selects the source)
+	Rdtsc,      // dst = time-stamp counter, edx:eax combined
+	Cpuid,      // a = result buffer; imm = packed 16-bit slot offsets
+	Xgetbv,     // a = result buffer; imm = packed 16-bit slot offsets
+	Int3,       // debug trap
 	Ret,  // jump to the shared epilogue
 	Trap, // call the shared bounds-failure helper, then ud2
 	// Write the message at [a] (imm bytes) to stderr, exit(1), ud2.
@@ -320,6 +326,11 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Call: return "call"
 	case .Call_Indirect: return "call_indirect"
 	case .Syscall: return "syscall"
+	case .Stack_Addr: return "stack_addr"
+	case .Rdtsc: return "rdtsc"
+	case .Cpuid: return "cpuid"
+	case .Xgetbv: return "xgetbv"
+	case .Int3: return "int3"
 	case .Ret: return "ret"
 	case .Trap: return "trap"
 	case .Abort: return "abort"

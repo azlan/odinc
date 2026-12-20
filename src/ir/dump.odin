@@ -181,6 +181,16 @@ dump_inst :: proc(buf: ^strings.Builder, fn: ^Function, inst: ^Inst) {
 		fmt.sbprintf(buf, "atomic_cas %%%d, %%%d, %%%d", u32(args[0]), u32(args[1]), u32(args[2]))
 	case .Atomic_Fence:
 		fmt.sbprintf(buf, "atomic_fence")
+	case .Stack_Addr:
+		fmt.sbprintf(buf, "stack_addr %v, level %d", Stack_Source(inst.op), inst.int_value)
+	case .Read_Cycle_Counter:
+		fmt.sbprintf(buf, "read_cycle_counter")
+	case .Cpuid:
+		fmt.sbprintf(buf, "cpuid %%%d, %%%d -> %%%d", u32(args[0]), u32(args[1]), u32(args[2]))
+	case .Xgetbv:
+		fmt.sbprintf(buf, "xgetbv %%%d -> %%%d", u32(args[0]), u32(args[1]))
+	case .Debug_Trap:
+		fmt.sbprintf(buf, "debug_trap")
 	case .Make_Pair:
 		fmt.sbprintf(buf, "make_pair %%%d, %%%d", u32(args[0]), u32(args[1]))
 	case .Pair_Lo:

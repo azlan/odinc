@@ -43,6 +43,10 @@ Interp :: struct {
 	steps:        u64,
 	max_steps:    u64,
 	call_depth:   int,
+	// Fake frame pointer of the current call: each call pushes a 16-byte
+	// record [caller frame][return address] so frame_address / return_address
+	// walk a chain like the real rbp one.
+	frame:        u64,
 	err_buf:      [256]u8,
 	err:          string, // aliases err_buf when set
 }
@@ -200,6 +204,24 @@ interp_exec_proc :: proc(it: ^Interp, proc_index: int, args: []Reg) -> (ret: Reg
 	defer it.call_depth -= 1
 	saved_top := it.stack_top
 	defer it.stack_top = saved_top
+
+	// Push a fake frame record [caller frame][return address] so the
+	// frame_address / return_address builtins walk a chain like the real one.
+	saved_frame := it.frame
+	defer it.frame = saved_frame
+	{
+		frame_addr := align_up_u64(it.stack_top, 8)
+		if frame_addr + 16 > it.stack_limit {
+			interp_error(it, "%s: interpreter stack overflow", fn.name)
+			return {}, false
+		}
+		it.stack_top = frame_addr + 16
+		interp_store(it, frame_addr, types.U64, Reg{class = .Int, i = saved_frame})
+		// A synthetic non-zero return address: nothing can jump to it, but the
+		// return_address builtin must not read as nil.
+		interp_store(it, frame_addr + 8, types.U64, Reg{class = .Int, i = frame_addr})
+		it.frame = frame_addr
+	}
 
 	if len(fn.params) != len(args) {
 		interp_error(it, "%s: expected %d argument(s), got %d", fn.name, len(fn.params), len(args))
@@ -581,6 +603,44 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		}
 		it.stack_top = addr + size
 		return Reg{class = .Int, i = addr}, true
+	case .Stack_Addr:
+		switch Stack_Source(inst.op) {
+		case .Stack_Pointer:
+			return Reg{class = .Int, i = it.stack_top}, true
+		case .Frame_Address, .Return_Address, .Address_Of_Return_Address:
+			cur := it.frame
+			for _ in 0 ..< int(inst.int_value) {
+				prev, _ := interp_load(it, cur, types.U64)
+				cur = prev.i
+			}
+			if Stack_Source(inst.op) == .Frame_Address {
+				return Reg{class = .Int, i = cur}, true
+			}
+			if Stack_Source(inst.op) == .Return_Address {
+				ret, _ := interp_load(it, cur + 8, types.U64)
+				return Reg{class = .Int, i = ret.i}, true
+			}
+			return Reg{class = .Int, i = cur + 8}, true
+		}
+		return {}, true
+	case .Read_Cycle_Counter:
+		// No time-stamp counter at compile time; a deterministic zero keeps
+		// #run evaluation reproducible.
+		return Reg{class = .Int, i = 0}, true
+	case .Cpuid, .Xgetbv:
+		// The machine values are not available at compile time: the result
+		// slots are zero-filled.
+		buf := arg(values, args, len(args) - 1).i
+		for i in 0 ..< len(args) - 1 {
+			off := unpack_slot_offset(inst.int_value, i)
+			if !interp_store(it, buf + u64(off), types.U32, Reg{class = .Int, i = 0}) {
+				return {}, false
+			}
+		}
+		return {}, true
+	case .Debug_Trap:
+		interp_error(it, "%s: debug trap", fn.name)
+		return {}, false
 	case .Load:
 		addr := arg(values, args, 0).i
 		return interp_load(it, addr, inst.type)

@@ -1280,6 +1280,57 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(v), a = m_vreg(x)})
 		m_emit(s.mir, M_Instr{op = .Label, imm = i64(done_l)})
 
+	case .Stack_Addr:
+		v := sel_vreg(s, inst.result)
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Stack_Addr, dst = m_vreg(v), op2 = inst.op, imm = i64(inst.int_value)})
+
+	case .Read_Cycle_Counter:
+		v := sel_vreg(s, inst.result)
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Rdtsc, dst = m_vreg(v)})
+
+	case .Debug_Trap:
+		m_emit(s.mir, M_Instr{op = .Int3})
+
+	case .Cpuid:
+		if len(args) != 3 {
+			sel_fail(s, "cpuid argument count")
+			return
+		}
+		leaf := sel_vreg(s, args[0])
+		subleaf := sel_vreg(s, args[1])
+		buf := sel_vreg(s, args[2])
+		if s.failed {
+			return
+		}
+		// The leaf and subleaf go to eax/ecx as one parallel group so a swap
+		// between their locations is ordered; the encoding reads them there.
+		s.mir.next_par += 1
+		par := s.mir.next_par
+		m_emit(s.mir, M_Instr{op = .Mov, type = types.U32, dst = m_gp(.RAX), a = m_vreg(leaf), par = par})
+		m_emit(s.mir, M_Instr{op = .Mov, type = types.U32, dst = m_gp(.RCX), a = m_vreg(subleaf), par = par})
+		m_emit(s.mir, M_Instr{op = .Cpuid, a = m_vreg(buf), imm = i64(inst.int_value)})
+
+	case .Xgetbv:
+		if len(args) != 2 {
+			sel_fail(s, "xgetbv argument count")
+			return
+		}
+		index := sel_vreg(s, args[0])
+		buf := sel_vreg(s, args[1])
+		if s.failed {
+			return
+		}
+		s.mir.next_par += 1
+		par := s.mir.next_par
+		m_emit(s.mir, M_Instr{op = .Mov, type = types.U32, dst = m_gp(.RCX), a = m_vreg(index), par = par})
+		m_emit(s.mir, M_Instr{op = .Xgetbv, a = m_vreg(buf), imm = i64(inst.int_value)})
+
 	case .Syscall:
 		// Linux x86-64: number in rax, arguments in rdi, rsi, rdx, r10, r8, r9
 		// (7 = the number plus six arguments). The moves form one parallel

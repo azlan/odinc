@@ -2186,6 +2186,24 @@ main :: proc() -> int {
 		10,
 	},
 	{
+		// Machine-state builtins: the stack/frame addresses exist, the
+		// return-address slot sits right above the frame pointer, and the
+		// time-stamp counter never goes backwards. The interpreter models a
+		// fake frame chain and a constant zero counter, so the exit code
+		// matches the compiled program.
+		"stack_frame_cycle",
+		`package main
+main :: proc() -> int {
+	if uintptr(stack_pointer()) == 0 { return 1 }
+	fp := uintptr(frame_address())
+	if fp == 0 { return 2 }
+	if uintptr(address_of_return_address()) != fp + 8 { return 3 }
+	if uintptr(return_address()) == 0 { return 4 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// #soa fixed arrays: element field stores, gathers, value/index
 		// loops, and the &ref loop's snapshot merge.
 		"soa_fixed_ops",

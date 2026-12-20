@@ -72,6 +72,27 @@ enc_patch :: proc(s: ^M_Encoder) {
 	}
 }
 
+// enc_cpuid_feature_filter clears the feature bits CPU_FEATURE_CLEARS lists
+// from the cpuid results in eax/ebx/ecx/edx, with the queried leaf/subleaf in
+// r8d/r9d preserved across it. The SSA encoder's version of the direct
+// emitter's emit_cpuid_feature_filter: the skips are MIR labels resolved by
+// enc_patch at the end of the function.
+@(private)
+enc_cpuid_feature_filter :: proc(s: ^M_Encoder) {
+	e := &s.m.e
+	for entry in CPU_FEATURE_CLEARS {
+		next := enc_new_label(s)
+		cmp_r32_imm32(e, .R8, entry.leaf)
+		enc_jcc(s, .NE, next)
+		if entry.has_subleaf {
+			cmp_r32_imm32(e, .R9, entry.subleaf)
+			enc_jcc(s, .NE, next)
+		}
+		and_r32_imm32(e, entry.reg, ~entry.mask)
+		enc_bind(s, next)
+	}
+}
+
 @(private)
 cond_of_pred :: proc(pred: ir.Cmp_Pred) -> Condition {
 	switch pred {
@@ -683,8 +704,22 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 	is_float := kind == .F32 || kind == .F64 || kind == .Complex64
 	is_vec := tt != nil && ir.value_class(tt, inst.type) == .Vec128
 	#partial switch inst.op {
-	case .Label, .Jmp, .Jcc, .Ret, .Ud2, .Call, .Call_Indirect:
+	case .Label, .Jmp, .Jcc, .Ret, .Ud2, .Call, .Call_Indirect, .Int3:
 		// No scratch (call clobbers are handled as call-crossing values).
+	case .Stack_Addr:
+		// The address is computed in rax and then stored.
+		gp = mgp(.RAX)
+	case .Rdtsc:
+		// rdtsc writes eax/edx; the counter is combined in rax.
+		gp = mgp(.RAX, .RDX)
+	case .Cpuid:
+		// eax/ebx/ecx/edx hold the results, r8/r9 the queried leaf/subleaf
+		// for the feature filter, r10 the result buffer (rbx is pushed).
+		gp = mgp(.RAX, .RBX, .RCX, .RDX, .R8, .R9, .R10)
+	case .Xgetbv:
+		// ecx selects the component, eax/edx hold the results, r10 the
+		// result buffer.
+		gp = mgp(.RAX, .RCX, .RDX, .R10)
 	case .Abort:
 		// The write/exit sequence sets rax/rdi/rsi/rdx and the syscall
 		// clobbers rcx/r11. The message operand is live here, so it must not
@@ -1902,6 +1937,59 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 
 	case .Syscall:
 		syscall(e)
+
+	case .Stack_Addr:
+		// The direct emitter's sequence: rsp for stack_pointer; otherwise rbp
+		// walked `level` frames up the saved-frame chain, then [rax+8] for the
+		// return address or rax+8 for its address.
+		source := ir.Stack_Source(inst.op2)
+		if source == .Stack_Pointer {
+			mov_r64_r64(e, .RAX, .RSP)
+		} else {
+			mov_r64_r64(e, .RAX, .RBP)
+			for _ in 0 ..< int(inst.imm) {
+				mov_r64_m64(e, .RAX, .RAX, 0)
+			}
+			#partial switch source {
+			case .Return_Address:
+				mov_r64_m64(e, .RAX, .RAX, 8)
+			case .Address_Of_Return_Address:
+				add_r64_imm32(e, .RAX, 8)
+			case .Stack_Pointer, .Frame_Address:
+			}
+		}
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Rdtsc:
+		rdtsc(e)
+		shl_r64_imm8(e, .RDX, 32)
+		or_r64_r64(e, .RAX, .RDX)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Int3:
+		append(&e.code, 0xCC)
+
+	case .Cpuid:
+		// The direct emitter's emit_cpuid_call: leaf/subleaf are already in
+		// eax/ecx; keep them for the feature filter, save rbx (callee-saved),
+		// run cpuid, filter, then store the four results into the buffer.
+		mov_r32_r32(e, .R8, .RAX)
+		mov_r32_r32(e, .R9, .RCX)
+		push_r64(e, .RBX)
+		cpuid(e)
+		enc_cpuid_feature_filter(s)
+		enc_load_gp(s, inst.a, .R10)
+		mov_m32_r64(e, .R10, i32(ir.unpack_slot_offset(u64(inst.imm), 0)), .RAX)
+		mov_m32_r64(e, .R10, i32(ir.unpack_slot_offset(u64(inst.imm), 1)), .RBX)
+		mov_m32_r64(e, .R10, i32(ir.unpack_slot_offset(u64(inst.imm), 2)), .RCX)
+		mov_m32_r64(e, .R10, i32(ir.unpack_slot_offset(u64(inst.imm), 3)), .RDX)
+		pop_r64(e, .RBX)
+
+	case .Xgetbv:
+		xgetbv(e)
+		enc_load_gp(s, inst.a, .R10)
+		mov_m32_r64(e, .R10, i32(ir.unpack_slot_offset(u64(inst.imm), 0)), .RAX)
+		mov_m32_r64(e, .R10, i32(ir.unpack_slot_offset(u64(inst.imm), 1)), .RDX)
 
 	case .Ret:
 		enc_jmp(s, s.fn.epilogue)

@@ -644,6 +644,9 @@ cpuid :: proc(e: ^Emitter) { append(&e.code, 0x0F, 0xA2) }
 // xgetbv: state component selector in ecx; results in eax and edx.
 xgetbv :: proc(e: ^Emitter) { append(&e.code, 0x0F, 0x01, 0xD0) }
 
+// rdtsc: the time-stamp counter in edx:eax.
+rdtsc :: proc(e: ^Emitter) { append(&e.code, 0x0F, 0x31) }
+
 // pclmulqdq xmm, xmm, imm8: carry-less product of selected 64-bit halves.
 pclmulqdq_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm, imm: u8) {
 	append(&e.code, 0x66)

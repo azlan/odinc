@@ -497,6 +497,25 @@ proc_type_uses_sret :: proc(tt: ^types.Table, ret_type: types.ID) -> bool {
 	return false
 }
 
+// builtin_stub_lowerable reports whether a compiler-builtin stub's checked
+// body can be lowered. Every direct call site of these is expanded inline by
+// the backend, so the stub is dead code, but lowering its trivial body keeps
+// whole-program SSA coverage complete (the differential tests require zero
+// per-procedure fallbacks).
+@(private)
+builtin_stub_lowerable :: proc(name: string) -> bool {
+	if cva_stub_name(name) {
+		return true
+	}
+	switch name {
+	case "__builtin$stack_pointer", "__builtin$frame_address", "__builtin$return_address", "__builtin$address_of_return_address",
+	     "__builtin$read_cycle_counter", "__builtin$x86_cpuid", "__builtin$x86_xgetbv",
+	     "__builtin$debug_trap", "__builtin$valgrind_client_request":
+		return true
+	}
+	return false
+}
+
 // lower_procedure lowers one checked procedure into `fn` (initialized here).
 // Returns false with a reason when the procedure uses an unsupported construct.
 // The reason string is allocated and owned by the caller.
@@ -530,11 +549,12 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 	if pd.is_foreign || pd.is_asm || pd.is_stub || pd.is_builtin_wrapper {
 		return false, fmt.aprintf("unsupported procedure kind (%s)", pd.name)
 	}
-	if len(pd.name) >= 10 && pd.name[:10] == "__builtin$" && !cva_stub_name(pd.name) {
+	if len(pd.name) >= 10 && pd.name[:10] == "__builtin$" && !builtin_stub_lowerable(pd.name) {
 		// Compiler builtin stubs (cpuid, xgetbv, ...): the direct emitter
 		// implements them by name; the checked stub body returns zeros. The
-		// C-varargs stubs are fully modeled (lower_c_va expands every direct
-		// call site), so their bodies lower like any other body.
+		// stubs whose call sites are fully modeled here (the C-varargs family
+		// through lower_c_va, the machine-state builtins through the
+		// Stack_Addr/Cpuid/Xgetbv/... instructions) lower like any other body.
 		return false, fmt.aprintf("builtin stub procedure (%s)", pd.name)
 	}
 	multi := len(pd.returns) > 1 || (len(pd.returns) == 1 && proc_type_uses_sret(tt, pd.returns[0].type))
@@ -10407,6 +10427,20 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 					_ = lower_expr(l, e.args[0])
 				}
 				return INVALID_VALUE
+			case "__builtin$stack_pointer", "__builtin$frame_address", "__builtin$return_address", "__builtin$address_of_return_address":
+				// The checked call already carries the selected source
+				// (or_index) and the constant frame level (int_value).
+				return stack_addr(&l.b, e.type, Stack_Source(e.or_index), e.int_value)
+			case "__builtin$read_cycle_counter":
+				return read_cycle_counter(&l.b, e.type)
+			case "__builtin$debug_trap":
+				debug_trap(&l.b)
+				return INVALID_VALUE
+			case "__builtin$valgrind_client_request":
+				// The direct emitter has no inline form for it: the call runs the
+				// zero-returning stub. Lowering it to zero keeps both backends
+				// identical (the real valgrind request sequence is unimplemented).
+				return const_int(&l.b, e.type, 0)
 			}
 			lower_failf(l, "call to builtin '%s'", callee.name)
 			return INVALID_VALUE
@@ -10705,6 +10739,51 @@ drops_optional_result :: proc(l: ^Lowerer, e: ^checked.Expr, targets: int) -> bo
 	return callee.optional_ok && targets + 1 == len(callee.returns)
 }
 
+// lower_multi_builtin lowers a multi-result machine-state builtin (x86_cpuid,
+// x86_xgetbv): the arguments are ordinary values and the results are written
+// into a result buffer with the standard multi-return slot layout, which the
+// caller then reads like any multi-return call buffer.
+@(private)
+lower_multi_builtin :: proc(l: ^Lowerer, e: ^checked.Expr, callee: ^checked.Procedure) -> Value_ID {
+	vals := make([]Value_ID, len(e.args))
+	defer delete(vals)
+	for a, i in e.args {
+		vals[i] = lower_expr(l, a)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
+	ret_types := make([]types.ID, len(callee.returns))
+	defer delete(ret_types)
+	offsets := make([]int, len(callee.returns))
+	defer delete(offsets)
+	cursor := 0
+	for r, i in callee.returns {
+		ret_types[i] = r.type
+		offsets[i] = multi_return_slot_offset(l.tt, r.type, &cursor)
+	}
+	packed := pack_slot_offsets(offsets)
+	buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
+	switch callee.name {
+	case "__builtin$x86_cpuid":
+		if len(vals) != 2 {
+			lower_fail(l, "x86_cpuid with the wrong argument count")
+			return INVALID_VALUE
+		}
+		cpuid(&l.b, vals[0], vals[1], buf, packed)
+	case "__builtin$x86_xgetbv":
+		if len(vals) != 1 {
+			lower_fail(l, "x86_xgetbv with the wrong argument count")
+			return INVALID_VALUE
+		}
+		xgetbv(&l.b, vals[0], buf, packed)
+	case:
+		lower_failf(l, "call to builtin '%s'", callee.name)
+		return INVALID_VALUE
+	}
+	return buf
+}
+
 // lower_multi_call lowers a call with multiple results and returns the address
 // of its result buffer. The buffer slots follow multi_return_slot_offset, the
 // layout the direct emitter uses too.
@@ -10744,6 +10823,10 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		} else if len(callee.name) >= 10 && callee.name[:10] == "__builtin$" {
 			// Compiler builtins are expanded inline at the call site by the direct
 			// emitter (e.g. __builtin$c_va_start); their stub bodies are zeros.
+			switch callee.name {
+			case "__builtin$x86_cpuid", "__builtin$x86_xgetbv":
+				return lower_multi_builtin(l, e, callee)
+			}
 			lower_failf(l, "call to builtin '%s'", callee.name)
 			return INVALID_VALUE
 		}

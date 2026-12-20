@@ -135,6 +135,17 @@ Inst_Kind :: enum u8 {
 	// (if any) is the return word.
 	Syscall,
 
+	// Machine-state builtins (the direct emitter expands these inline at the
+	// call site). Stack_Addr reads rsp or walks the rbp chain: op = Stack_Source
+	// and int_value is the frame level. Cpuid/Xgetbv write their results into
+	// the buffer passed as the last argument (int_value packs the per-result
+	// slot offsets, 16 bits each, in result order). Debug_Trap is int3.
+	Stack_Addr,
+	Read_Cycle_Counter,
+	Cpuid,
+	Xgetbv,
+	Debug_Trap,
+
 	// Control flow.
 	Br,
 	Cond_Br,
@@ -165,6 +176,15 @@ Vec_Reduce_Op :: enum u8 {
 	And,
 	Or,
 	Xor,
+}
+
+// Stack_Source selects which machine address a Stack_Addr instruction reads
+// (the checked call's or_index, matching the direct emitter).
+Stack_Source :: enum u8 {
+	Stack_Pointer,            // rsp
+	Frame_Address,            // rbp, walked `level` frames up
+	Return_Address,           // the return address of the selected frame
+	Address_Of_Return_Address, // the address of that return address
 }
 
 Cmp_Pred :: enum u8 {
@@ -711,6 +731,56 @@ call_foreign_multi :: proc(b: ^Builder, callee: Value_ID, args: []Value_ID, out_
 	copy(all[2:], args)
 	start, n := push_operands(b, all)
 	_ = append_inst(b, Inst{kind = .Call, op = 2, args_start = start, args_len = n})
+}
+
+// --- Machine-state builtins ---
+
+// stack_addr reads the stack pointer or walks the frame chain (`level` frames
+// up from rbp) and returns an address, per `source`.
+stack_addr :: proc(b: ^Builder, type: types.ID, source: Stack_Source, level: u64) -> Value_ID {
+	return append_inst(b, Inst{kind = .Stack_Addr, type = type, op = u8(source), int_value = level})
+}
+
+// read_cycle_counter is rdtsc: the time-stamp counter as one 64-bit word.
+read_cycle_counter :: proc(b: ^Builder, type: types.ID) -> Value_ID {
+	return append_inst(b, Inst{kind = .Read_Cycle_Counter, type = type})
+}
+
+// cpuid executes the CPUID instruction for `leaf`/`subleaf` and writes the
+// four 32-bit results to `buf` at the slot offsets packed in `offsets`.
+cpuid :: proc(b: ^Builder, leaf, subleaf, buf: Value_ID, offsets: u64) {
+	start, n := push_operands(b, []Value_ID{leaf, subleaf, buf})
+	_ = append_inst(b, Inst{kind = .Cpuid, int_value = offsets, args_start = start, args_len = n})
+}
+
+// xgetbv reads the extended control register selected by `index` and writes
+// eax/edx to `buf` at the slot offsets packed in `offsets`.
+xgetbv :: proc(b: ^Builder, index, buf: Value_ID, offsets: u64) {
+	start, n := push_operands(b, []Value_ID{index, buf})
+	_ = append_inst(b, Inst{kind = .Xgetbv, int_value = offsets, args_start = start, args_len = n})
+}
+
+// debug_trap is int3.
+debug_trap :: proc(b: ^Builder) {
+	_ = append_inst(b, Inst{kind = .Debug_Trap})
+}
+
+// pack_slot_offsets packs up to four 16-bit result-slot offsets into one word
+// (result order, lowest 16 bits first) for the Cpuid/Xgetbv instruction.
+pack_slot_offsets :: proc(offsets: []int) -> u64 {
+	packed: u64
+	for off, i in offsets {
+		if i >= 4 {
+			break
+		}
+		packed |= u64(u16(off)) << (16 * u32(i))
+	}
+	return packed
+}
+
+// unpack_slot_offset extracts result `i`'s offset from a packed word.
+unpack_slot_offset :: proc(packed: u64, i: int) -> int {
+	return int(u16(packed >> (16 * u32(i))))
 }
 
 // --- Multi-return result buffers ---

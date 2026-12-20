@@ -142,3 +142,25 @@ test_alu_fold_plan_never_folds_adc_sbb :: proc(t: ^testing.T) {
 	testing.expect(t, fold)
 	testing.expect(t, !swapped)
 }
+
+// The machine-state MIR ops encode the direct emitter's sequences: int3,
+// rdtsc with the edx:eax halves combined, and the stack/frame address reads.
+@(test)
+test_encode_machine_state_ops :: proc(t: ^testing.T) {
+	int3 := encode_probe(.Int3, {}, {}, {})
+	defer delete(int3)
+	testing.expectf(t, code_contains(int3, []u8{0xCC}), "int3 code: %x", int3)
+
+	tsc := encode_probe(.Rdtsc, m_gp(.RAX), {}, {})
+	defer delete(tsc)
+	// rdtsc, then the high half shifted and combined into rax.
+	testing.expectf(t, code_contains(tsc, []u8{0x0F, 0x31}), "rdtsc missing: %x", tsc)
+	testing.expectf(t, code_contains(tsc, []u8{0x48, 0xC1, 0xE2, 0x20}), "edx shift missing: %x", tsc) // shl rdx, 32
+	testing.expectf(t, code_contains(tsc, []u8{0x48, 0x09, 0xD0}), "combine missing: %x", tsc) // or rax, rdx
+
+	// Stack pointer form: mov rax, rsp (the destination is rax, so the final
+	// store is a no-op).
+	sp := encode_probe(.Stack_Addr, m_gp(.RAX), {}, {})
+	defer delete(sp)
+	testing.expectf(t, code_contains(sp, []u8{0x48, 0x89, 0xE0}), "mov rax, rsp missing: %x", sp)
+}
