@@ -36,6 +36,10 @@ Expr :: struct {
 	bit_offset: u16,
 	bit_width: u16,
 	or_index: int,
+	// A column of an #soa slice/dynamic/fixed-capacity array: the backend builds
+	// a slice header from the column storage and the #soa length, instead of
+	// loading the raw column field.
+	is_soa_column: bool,
 	// An #optional_ok call used in a single-value context: backend must invoke
 	// the multi-return ABI and extract the first result.
 	single_optional: bool,

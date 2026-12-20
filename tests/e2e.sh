@@ -11459,6 +11459,67 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A column of an #soa slice/dynamic/fixed-capacity array is a slice of the
+# array's own `len` elements (not of the inline capacity), reachable through
+# a pointer and through `using`.
+build_and_run soa_column_slice_view 42 '#+feature dynamic-literals
+#+feature using-stmt
+package main
+
+P :: struct { x, y: f32 }
+
+sum :: proc(xs: []f32) -> (total: f32) {
+	for x in xs { total += x }
+	return
+}
+
+scale :: proc(using c: ^#soa[dynamic; 4]P, k: f32) -> int {
+	for &v in y { v *= k }
+	return len(x)
+}
+
+main :: proc() -> int {
+	array := #soa[dynamic; 4]P{{1, 2}, {3, 4}}
+	if len(array.x) != 2 { return 1 }
+	if len(array.x[:]) != 2 { return 2 }
+	if sum(array.x) != 4 { return 3 }
+	if raw_data(array.y) != rawptr(&array.y[0]) { return 4 }
+
+	sub := array.x[0:1]
+	if len(sub) != 1 || sub[0] != 1 { return 5 }
+
+	if scale(&array, 2) != 2 { return 6 }
+	if array.y[1] != 8 { return 7 }
+
+	d: #soa[dynamic]P
+	defer delete(d)
+	append(&d, P{1, 2}, P{3, 4})
+	if len(d.x) != 2 { return 8 }
+	for &x in d.x { x += 10 }
+	if d[1].x != 13 { return 9 }
+	return 42
+}'
+
+# Column indexing and slicing are bounds checked against the column's `len`
+# (a slice of the array), so an index at capacity but past len fails.
+build_and_run soa_column_bounds_index 1 'package main
+P :: struct { x, y: f32 }
+main :: proc() -> int {
+	array := #soa[dynamic; 4]P{{1, 2}, {3, 4}}
+	n := len(array)
+	array.y[n] = 1
+	return 42
+}'
+
+build_and_run soa_column_bounds_slice 1 'package main
+P :: struct { x, y: f32 }
+main :: proc() -> int {
+	array := #soa[dynamic; 4]P{{1, 2}, {3, 4}}
+	hi := 3
+	_ = array.x[0:hi]
+	return 42
+}'
+
 # `#unroll(N)` third loop variable `lane`: the iteration index within the
 # unroll group, i.e. index % N (the oracle's observable value for both the
 # default tail=.Loop and tail=.Unrolled).

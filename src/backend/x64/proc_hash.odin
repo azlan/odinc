@@ -97,6 +97,7 @@ hs_expr :: proc(h: ^Hasher, e: ^checked.Expr) {
 	hs_int(h, e.global)
 	hs_int(h, e.field_offset)
 	hs_int(h, e.or_index)
+	hs_bool(h, e.is_soa_column)
 	hs_bool(h, e.single_optional)
 	hs_bool(h, e.dyn_ti)
 	hs_u64(h, u64(e.unary_op))

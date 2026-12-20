@@ -3800,12 +3800,46 @@ emit_soa_split_view :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	lea_r64_m64(e, .RAX, .RBP, -i32(temp))
 }
 
+// emit_soa_column_view builds the slice header of an #soa column access:
+// data is the column storage (inline array or stored pointer) and len is the
+// #soa's own length, so a column of a slice/dynamic array is a slice of its
+// `len` elements, not of the inline capacity.
+@(private)
+emit_soa_column_view :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	base_ty := expr.left.type
+	if types.kind_of(tt, base_ty) == .Pointer {
+		base_ty = types.elem_of(tt, base_ty)
+	}
+	base_ty = strip_distinct_mat(tt, base_ty)
+	info := types.info_of(tt, base_ty)
+	emit_expr(p, expr.left)
+	hdr_slot := alloc_temp(p, 8)
+	mov_m64_r64(e, .RBP, -i32(hdr_slot), .RAX)
+	len_off := types.size_of(tt, base_ty) - 8 if info.soa_kind == 4 else types.soa_len_offset(tt, base_ty)
+	mov_r64_m64(e, .RCX, .RBP, -i32(hdr_slot))
+	mov_r64_m64(e, .RCX, .RCX, i32(len_off))
+	mov_r64_m64(e, .RAX, .RBP, -i32(hdr_slot))
+	if info.soa_kind == 1 || info.soa_kind == 4 {
+		if expr.field_offset != 0 {
+			add_r64_imm32(e, .RAX, u32(expr.field_offset))
+		}
+	} else {
+		mov_r64_m64(e, .RAX, .RAX, i32(expr.field_offset))
+	}
+	temp := alloc_temp(p, 16)
+	mov_m64_r64(e, .RBP, -i32(temp), .RAX)
+	mov_m64_r64(e, .RBP, -i32(temp) + 8, .RCX)
+	lea_r64_m64(e, .RAX, .RBP, -i32(temp))
+}
+
 @(private)
 emit_soa_col_addr :: proc(p: ^Proc_Builder, base_slot: int, idx_slot: int, soa_id: types.ID, col_idx: int) {
 	e := &p.m.e
 	tt := &p.m.program.types
 	info_s := types.info_of(tt, soa_id)
-	data_s := types.struct_data(tt, soa_id)
+	data_s := types.soa_data_current(tt, soa_id)
 	col_f := data_s.fields[col_idx]
 	fsz := types.size_of(tt, types.elem_of(tt, col_f.type)) if (info_s.soa_kind == 2 || info_s.soa_kind == 3) else types.size_of(tt, types.info_of(tt, col_f.type).elem)
 	mov_r64_m64(e, .RAX, .RBP, -i32(base_slot))
@@ -14259,6 +14293,10 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_slice_expr(p, expr)
 
 	case .Field, .Index:
+		if expr.kind == .Field && expr.is_soa_column {
+			emit_soa_column_view(p, expr)
+			break
+		}
 		if expr.kind == .Field && expr.bit_width > 0 {
 			emit_bit_field_load(p, expr)
 			break

@@ -18406,8 +18406,35 @@ static_global_init_from_expr :: proc(c: ^Checker, gi: int, expr: ^ast.Expr, type
 
 @(private)
 is_lvalue :: proc(e: ^checked.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.is_soa_column {
+		// A column of an #soa slice/dynamic array is a slice value, not a
+		// place: it cannot be assigned to or addressed.
+		return false
+	}
 	#partial switch e.kind {
 	case .Local, .Global, .Deref, .Field, .Index, .Swizzle:
+		return true
+	}
+	return false
+}
+
+// soa_column_base_is_addressable reports whether an #soa value's storage can be
+// addressed: a pointer to it, or a variable-like expression. The inline
+// columns of `#soa[dynamic; N]T` are slices of that storage, so a value with no
+// address (a call result, a by-value copy in a register) has no column slice.
+@(private)
+soa_column_base_is_addressable :: proc(tt: ^types.Table, base: ^checked.Expr) -> bool {
+	if base == nil {
+		return false
+	}
+	if types.kind_of(tt, base.type) == .Pointer {
+		return true
+	}
+	#partial switch base.kind {
+	case .Local, .Global, .Deref, .Index, .Field, .Soa_Zip:
 		return true
 	}
 	return false
@@ -20870,7 +20897,18 @@ using_array_index :: proc(name: string) -> int {
 	return -1
 }
 
-find_promoted_field :: proc(tt: ^types.Table, struct_id_in: types.ID, name: string, base_offset: int, depth: int, bit: ^Bit_Field_Info = nil) -> (offset: int, type: types.ID, found: bool) {
+// Soa_Column_Info locates a promoted field that is a column of an #soa
+// slice/dynamic array: the #soa type and the offset of its header within the
+// struct whose field was selected. A column is a slice view of the array's
+// `len` elements, not the raw inline column storage.
+Soa_Column_Info :: struct {
+	type:   types.ID,
+	offset: int,
+}
+
+// find_promoted_field resolves `name` among a struct's fields and the fields
+// of its `using` fields.
+find_promoted_field :: proc(tt: ^types.Table, struct_id_in: types.ID, name: string, base_offset: int, depth: int, bit: ^Bit_Field_Info = nil, soa_column: ^Soa_Column_Info = nil) -> (offset: int, type: types.ID, found: bool) {
 	if depth > 64 {
 		return 0, types.INVALID, false
 	}
@@ -20888,6 +20926,12 @@ find_promoted_field :: proc(tt: ^types.Table, struct_id_in: types.ID, name: stri
 		if f.name == name {
 			if bit != nil {
 				bit^ = Bit_Field_Info{bit_offset = f.bit_offset, bit_width = f.bit_width}
+			}
+			if soa_column != nil && types.kind_of(tt, struct_id) == .Soa && types.info_of(tt, struct_id).soa_kind != 1 {
+				fk_sc := types.kind_of(tt, strip_distinct_id(tt, f.type))
+				if fk_sc == .Array || fk_sc == .Multi_Pointer {
+					soa_column^ = Soa_Column_Info{type = struct_id, offset = base_offset}
+				}
 			}
 			return base_offset + f.offset, f.type, true
 		}
@@ -20912,10 +20956,10 @@ find_promoted_field :: proc(tt: ^types.Table, struct_id_in: types.ID, name: stri
 			}
 			continue
 		}
-		if fk != .Struct {
+		if fk != .Struct && fk != .Soa {
 			continue
 		}
-		off, ft, ok := find_promoted_field(tt, f.type, name, base_offset + f.offset, depth + 1, bit)
+		off, ft, ok := find_promoted_field(tt, f.type, name, base_offset + f.offset, depth + 1, bit, soa_column)
 		if ok {
 			return off, ft, true
 		}
@@ -22307,48 +22351,41 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				struct_id = types.info_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)).elem
 				struct_id = types.info_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)).elem
 			}
-			if types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)) == .Soa {
-				// `using s: #soa[]P` promotes P's columns by name.
-				soa_id_u := strip_distinct_id(&c.program.types, struct_id)
-				for col_u in types.struct_data(&c.program.types, soa_id_u).fields {
-					if col_u.name == e.name {
-						out_u := new_expr(c)
-						out_u.kind = .Field
-						out_u.pos = e.pos
-						out_u.left = base_expr
-						out_u.field_offset = col_u.offset
-						out_u.type = col_u.type
-						return out_u
-					}
-				}
-				elem_u := strip_distinct_id(&c.program.types, types.info_of(&c.program.types, soa_id_u).elem)
-				if types.kind_of(&c.program.types, elem_u) == .Struct {
-					for ef_u in types.struct_data(&c.program.types, elem_u).fields {
-						if ef_u.name != e.name { continue }
-						is_split_u := false
-						for ti_u in 0 ..< len(ef_u.tag) - 8 {
-							if ef_u.tag[ti_u:ti_u+9] == "soa_split" { is_split_u = true; break }
-						}
-						if is_split_u {
-							out_su := new_expr(c)
-							out_su.kind = .Field
-							out_su.pos = e.pos
-							out_su.left = base_expr
-							out_su.field_offset = ef_u.offset
-							out_su.type = types.add_soa(&c.program.types, ef_u.type, 2, 0)
-							out_su.or_index = 1
-							return out_su
-						}
-					}
-				}
-				continue
-			}
-			if types.kind_of(&c.program.types, struct_id) != .Struct {
+			if types.kind_of(&c.program.types, struct_id) != .Struct && types.kind_of(&c.program.types, struct_id) != .Soa {
 				continue
 			}
 			bf_use: Bit_Field_Info
-			ufp_path: [64]types.ID
-			if out := find_promoted_field_expr(c, base_expr, struct_id, e.name, e.pos, 0, &bf_use, ufp_path[:]); out != nil {
+			col_use: Soa_Column_Info
+			if off, ft, ok := find_promoted_field(&c.program.types, struct_id, e.name, 0, 0, &bf_use, &col_use); ok {
+				base_field := base_expr
+				if col_use.type != types.INVALID {
+					if types.info_of(&c.program.types, col_use.type).soa_kind == 4 && !soa_column_base_is_addressable(&c.program.types, base_expr) {
+						diag.add(c.diags, e.pos, "Cannot take the column '%s' of an #soa array, value is not addressable", e.name)
+						return nil
+					}
+					inner_use := new_expr(c)
+					inner_use.kind = .Field
+					inner_use.pos = e.pos
+					inner_use.left = base_expr
+					inner_use.field_offset = col_use.offset
+					inner_use.type = col_use.type
+					base_field = inner_use
+					off -= col_use.offset
+				}
+				out := new_expr(c)
+				out.kind = .Field
+				out.pos = e.pos
+				out.left = base_field
+				out.field_offset = off
+				out.type = ft
+				if col_use.type != types.INVALID {
+					out.is_soa_column = true
+					out.type = types.add_slice(&c.program.types, types.elem_of(&c.program.types, ft))
+				}
+				if bf_use.bit_width > 0 {
+					out.bit_offset = bf_use.bit_offset
+					out.bit_width = bf_use.bit_width
+				}
 				return out
 			}
 		}
@@ -24946,7 +24983,8 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 			}
 			soa_base_f = strip_distinct_id(&c.program.types, soa_base_f)
 			if types.kind_of(&c.program.types, soa_base_f) == .Soa {
-				soa_data_f := types.struct_data(&c.program.types, soa_base_f)
+				soa_info_f := types.info_of(&c.program.types, soa_base_f)
+				soa_data_f := types.soa_data_current(&c.program.types, soa_base_f)
 				for f_soa in soa_data_f.fields {
 					if f_soa.name == e.name {
 						out_soa_f := new_expr(c)
@@ -24955,6 +24993,21 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 						out_soa_f.left = base
 						out_soa_f.field_offset = f_soa.offset
 						out_soa_f.type = f_soa.type
+						if soa_info_f.soa_kind != 1 {
+							// A column of an #soa slice/dynamic array is a slice of
+							// its `len` elements; #soa[dynamic; N]T stores its
+							// columns inline, so the array itself must be
+							// addressable for the slice to be made from it.
+							fk_soa := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, f_soa.type))
+							if fk_soa == .Array || fk_soa == .Multi_Pointer {
+								if soa_info_f.soa_kind == 4 && !soa_column_base_is_addressable(&c.program.types, base) {
+									diag.add(c.diags, e.pos, "Cannot take the column '%s' of an #soa array, value is not addressable", e.name)
+									return nil
+								}
+								out_soa_f.is_soa_column = true
+								out_soa_f.type = types.add_slice(&c.program.types, types.elem_of(&c.program.types, f_soa.type))
+							}
+						}
 						return out_soa_f
 					}
 				}
@@ -25013,11 +25066,38 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			return out
 		}
 		bf_info: Bit_Field_Info
-		pfe_path: [64]types.ID
-		if pe := find_promoted_field_expr(c, base, struct_id, e.name, e.pos, 0, &bf_info, pfe_path[:]); pe != nil {
-			pe.bit_offset = bf_info.bit_offset
-			pe.bit_width = bf_info.bit_width
-			return pe
+		col_prom: Soa_Column_Info
+		if off, ft, ok := find_promoted_field(&c.program.types, struct_id, e.name, 0, 0, &bf_info, &col_prom); ok {
+			base_field_p := base
+			if col_prom.type != types.INVALID {
+				if types.info_of(&c.program.types, col_prom.type).soa_kind == 4 && !soa_column_base_is_addressable(&c.program.types, base) {
+					diag.add(c.diags, e.pos, "Cannot take the column '%s' of an #soa array, value is not addressable", e.name)
+					return nil
+				}
+				inner_p := new_expr(c)
+				inner_p.kind = .Field
+				inner_p.pos = e.pos
+				inner_p.left = base
+				inner_p.field_offset = col_prom.offset
+				inner_p.type = col_prom.type
+				base_field_p = inner_p
+				off -= col_prom.offset
+			}
+			out := new_expr(c)
+			out.kind = .Field
+			out.pos = e.pos
+			out.left = base_field_p
+			out.field_offset = off
+			out.type = ft
+			if col_prom.type != types.INVALID {
+				out.is_soa_column = true
+				out.type = types.add_slice(&c.program.types, types.elem_of(&c.program.types, ft))
+			}
+			if bf_info.bit_width > 0 {
+				out.bit_offset = bf_info.bit_offset
+				out.bit_width = bf_info.bit_width
+			}
+			return out
 		}
 		diag.add(c.diags, e.pos, "struct '%s' has no field '%s'", types.name_of(&c.program.types, struct_id), e.name)
 		return nil
@@ -35123,6 +35203,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		iter_is_soa := false
 		iter_soa_col := false
 		soa_col_base_ast: ^ast.Expr = nil
+		iter_soa_col_value := false
 		iter_soa_ptr := false
 		iter_soa_ptr_direct := false
 		probe_ty_outer: types.ID = types.INVALID
@@ -35206,6 +35287,11 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 							}
 						}
 					}
+				}
+				// A column reached through `using` is a Field over the using
+				// base, but the iterable expression is just its name.
+				if probe.kind == .Field && probe.is_soa_column {
+					iter_soa_col_value = true
 				}
 			}
 			if probe == nil {
@@ -35754,7 +35840,10 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			iter_decl.name = iter_name
 			iter_decl.name_pos = pos
 			coll_temp_name := ""
-			if stmt.iter_ref || (iter_soa_ptr && !iter_soa_ptr_direct) {
+			// A column of an #soa slice/dynamic array is itself a slice value,
+			// not a place: bind it by value and index the bound slice.
+			iter_ref_value := stmt.iter_ref && (iter_soa_col || iter_soa_col_value)
+			if (stmt.iter_ref && !iter_ref_value) || (iter_soa_ptr && !iter_soa_ptr_direct) {
 				addr_decl := new(ast.Expr)
 				addr_decl.kind = .Address_Of
 				addr_decl.pos = pos
@@ -35782,7 +35871,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				len_args_i := make([]^ast.Expr, 1)
 				if iter_soa_col {
 					len_args_i[0] = synth_ident(soa_col_base_name, pos)
-				} else if stmt.iter_ref || iter_soa_ptr {
+				} else if (stmt.iter_ref && !iter_ref_value) || iter_soa_ptr {
 					dl := new(ast.Expr)
 					dl.kind = .Deref
 					dl.pos = pos
@@ -35827,7 +35916,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			cond_expr.pos = pos
 			cond_expr.binary_op = .Ge if stmt.reverse else .Lt
 			cond_expr.left = synth_ident(idx_name, pos)
-			cond_expr.right = make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref, iter_soa_ptr, pos)
+			cond_expr.right = make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref && !iter_ref_value, iter_soa_ptr, pos)
 			if stmt.reverse {
 				cond_expr.right = synth_int(0, pos)
 			}
@@ -35856,9 +35945,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			loop_body := make([]^ast.Stmt, prepend_count + 1 + (2 if soa_ref_iter else 0) + (1 if tail_stmt else 0))
 			lbi := 0
 			if tail_stmt {
-				len_a := make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref, iter_soa_ptr, pos)
-				len_b := make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref, iter_soa_ptr, pos)
-				len_c := make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref, iter_soa_ptr, pos)
+				len_a := make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref && !iter_ref_value, iter_soa_ptr, pos)
+				len_b := make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref && !iter_ref_value, iter_soa_ptr, pos)
+				len_c := make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref && !iter_ref_value, iter_soa_ptr, pos)
 				remainder := new(ast.Expr)
 				remainder.kind = .Binary
 				remainder.pos = pos
@@ -35943,7 +36032,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			index_expr := new(ast.Expr)
 			index_expr.kind = .Index
 			index_expr.pos = pos
-			if stmt.iter_ref || iter_soa_ptr {
+			if (stmt.iter_ref && !iter_ref_value) || iter_soa_ptr {
 				deref_base := new(ast.Expr)
 				deref_base.kind = .Deref
 				deref_base.pos = pos
