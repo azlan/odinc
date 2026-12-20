@@ -728,6 +728,21 @@ constant in a struct field), `test_issue_split_globals` (cross-package global
 init order), `test_issue_type_info_variant_shim` (duplicate anon-union
 identity) and `test_range_snapshot` (`#soa[dynamic]` `for &v`).
 
+### Round 43 (core suite follow-ups, 2026-12-20)
+
+Driven by the official core test suites; each fix carries an e2e regression.
+
+| suite | before | fix | commits |
+| --- | --- | --- | --- |
+| `core:sys/posix` | build failed | `#load_directory` in a procedure goes through the shared backing-global builder and symlinked directory entries resolve like the reference; constant string expressions implicitly convert to cstring; foreign procedure parameter defaults stay reachable; `@(link_name=EXPR)` folds against the constant environment (`posix.basename` links `__xpg_basename`) | `4eb4ee8`, `ac9baef`, `8dd17de`, `f4097d6` |
+| `core:math/fixed` | build failed | a shift keeps the left operand's type in constant evaluation; past 128 bits it keeps exact low bits plus a float magnitude for float bounds | `8edfa2f` |
+| `core:http/server` | check failed | `type_merge` unions are built complete (deferred until the operand unions are laid out) and const aliases are retried inside the layout fixpoint; `{}` is the zero value against any comparable operand; array-literal type expressions prime `type_of` operands; a local proc adapts to a generic template only when it is a recorded alias | `6d0a213`, `35ae3ab`, `1d6ca05`, `ca93402` |
+
+`core:sys/posix` and `math/fixed` now produce the same output as the oracle
+under `tools/official_chunks.sh`. `core:http/server`'s official test suite now
+checks clean exactly like the oracle, but it cannot be linked in this
+environment without libcurl, so only the check is compared.
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where
