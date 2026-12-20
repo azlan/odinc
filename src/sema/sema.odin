@@ -8276,7 +8276,7 @@ eval_pointer_literal_address :: proc(env: ^Const_Env, e: ^ast.Expr) -> (target: 
 		return -1, 0, types.INVALID, true, false
 	}
 	kind_lit := types.kind_of(env.tt, lit_t)
-	if kind_lit != .Struct && kind_lit != .Array && kind_lit != .Simd && kind_lit != .Union {
+	if kind_lit != .Struct && kind_lit != .Array && kind_lit != .Simd && kind_lit != .Union && kind_lit != .Dynamic {
 		return -1, 0, types.INVALID, true, false
 	}
 	buf := make([]u8, types.size_of(env.tt, lit_t))
@@ -8385,7 +8385,7 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 			return aid, true
 		}
 		ak_ig := types.kind_of(env.tt, aid)
-		if ak_ig != .Array && ak_ig != .Soa && ak_ig != .Matrix && ak_ig != .Simd {
+		if ak_ig != .Array && ak_ig != .Soa && ak_ig != .Matrix && ak_ig != .Simd && ak_ig != .Dynamic {
 			diag.add(env.diags, e.pos, "array literal requires an array type, got %s", type_name(env.tt, aid))
 			return types.INVALID, false
 		}
@@ -8434,7 +8434,7 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 			diag.destroy(&scratch_la)
 			if lit_ok && lit_t != types.INVALID && lit_t != types.VOID {
 				lit_k := types.kind_of(env.tt, lit_t)
-				if lit_k == .Struct || lit_k == .Array || lit_k == .Simd || lit_k == .Union {
+				if lit_k == .Struct || lit_k == .Array || lit_k == .Simd || lit_k == .Union || lit_k == .Dynamic {
 					return types.add_pointer(env.tt, lit_t), true
 				}
 			}
@@ -9498,8 +9498,19 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 				return true
 			}
 			if (e.kind == .Set_Literal || e.kind == .Struct_Literal || e.kind == .Array_Literal) && len(e.args) == 0 {
-				// Empty {} zero-initializes the union (tag 0).
-				return true
+				// Empty {} zero-initializes the union (tag 0), but a typed empty
+				// literal of a VARIANT type (Array_Type{}) initializes that variant.
+				named_ev := types.INVALID
+				if e.name != "" {
+					named_ev = types.find_named(env.tt, e.name)
+				} else if e.type_expr != nil {
+					scratch_ev: diag.List
+					if et_id, et_ok := resolve_type_expr(env.tt, e.type_expr, &scratch_ev, "union initializer"); et_ok { named_ev = et_id }
+					diag.destroy(&scratch_ev)
+				}
+				if named_ev == types.INVALID || strip_distinct_id(env.tt, named_ev) == strip_distinct_id(env.tt, expected) {
+					return true
+				}
 			}
 			if e.kind == .Call && len(e.args) == 1 {
 				// U(value): a conversion to this union is "box the value".
@@ -9782,6 +9793,10 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		return true
 
 	case .Void, .Invalid, .Rawptr, .Any, .Dynamic, .Context, .Map:
+		if kind == .Dynamic && (e.kind == .Array_Literal || e.kind == .Set_Literal || e.kind == .Struct_Literal) && len(e.args) == 0 {
+			// `&[dynamic]T{}`: an empty dynamic array is an all-zero header.
+			return true
+		}
 		if kind == .Rawptr {
 			// `Raw{p = cast(rawptr)some_proc}`: a procedure address is a
 			// relocation descriptor, like a procedure-typed field.
