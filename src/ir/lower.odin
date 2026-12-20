@@ -7542,6 +7542,16 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				return lower_soa_ptr_field_addr(l, e, ptr_c, off_c)
 			}
 		}
+		{
+			// A runtime lane index after the #soa element index (x[i][j],
+			// p[i], p[i][j]): the lane selects the column dynamically.
+			if a, done := lower_soa_chain_addr(l, e); done {
+				return a
+			}
+			if l.failed {
+				return INVALID_VALUE
+			}
+		}
 		if is_map_type(l, base.type) {
 			return lower_map_index_addr(l, e)
 		}

@@ -5624,6 +5624,67 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Runtime lane indices in chained #soa access: x[i][j] on a fixed
+		// #soa array selects the column dynamically, deeper indices add an
+		// offset inside it, and p[i][j] / p^[i][j] do the same through a
+		// #soa^ pointer. Every access is a direct column address (no gather
+		// temporary), so writes land in the storage.
+		"soa_runtime_lane_chain",
+		`package main
+main :: proc() -> int {
+	a: #soa[3][4]int
+	for i in 0 ..< 3 {
+		for j in 0 ..< 4 {
+			a[i][j] = i * 10 + j
+		}
+	}
+	j := 2
+	if a[1][j] != 12 { return 1 }
+	a[2][j] = 99
+	if a[2][2] != 99 { return 2 }
+	deep: #soa[2][2][3]int
+	for i in 0 ..< 2 {
+		for j2 in 0 ..< 2 {
+			for k in 0 ..< 3 {
+				deep[i][j2][k] = i * 100 + j2 * 10 + k
+			}
+		}
+	}
+	p := &deep[1]
+	j1 := 1
+	if p[j1][j] != 112 { return 3 }
+	p[0][j] = 55
+	if deep[1][0][2] != 55 { return 4 }
+	if p^[j1][j] != 112 { return 5 }
+	return 42
+}`,
+	},
+	{
+		// Runtime lane indices over stored column pointers (an #soa[dynamic]
+		// of arrays and its slice view). The allocation pulls in runtime
+		// procedures, so this case is not in PAIR_MUST_LOWER.
+		"soa_runtime_lane_dynamic",
+		`package main
+main :: proc() -> int {
+	_ = context.allocator
+	d := make(#soa[dynamic][3]int, 2, 2)
+	defer delete(d)
+	for i in 0 ..< 2 {
+		for j in 0 ..< 3 {
+			d[i][j] = i * 10 + j
+		}
+	}
+	k := 2
+	if d[1][k] != 12 { return 1 }
+	d[0][k] = 99
+	if d[0][2] != 99 { return 2 }
+	s := d[:]
+	if s[1][k] != 12 { return 3 }
+	return 42
+}`,
+	},
+	{
+
 
 		// type_hasher_proc(K) is a Proc_Value sentinel: the backend generates a
 		// per-type hasher helper and patches its address. The hasher is called
@@ -5663,6 +5724,7 @@ main :: proc() -> int {
 @(private)
 PAIR_MUST_LOWER := []string{
 	"soa_ptr_multi_leaf",
+	"soa_runtime_lane_chain",
 }
 
 @(private)

@@ -674,6 +674,170 @@ lower_soa_ptr_field_addr :: proc(l: ^Lowerer, e: ^checked.Expr, ptr_expr: ^check
 	return addr
 }
 
+// soa_dyn_col_base returns the storage of the first leaf column for a runtime
+// lane index `lane` (the direct emitter's emit_soa_col_addr_dyn): the inline
+// columns are addressed by their staggered field stride, the stored column
+// pointers by eight-byte slots.
+@(private)
+soa_dyn_col_base :: proc(l: ^Lowerer, base: Soa_Base, lane: Value_ID, stride: int) -> Value_ID {
+	info := types.info_of(l.tt, base.soa_id)
+	data := types.soa_data_current(l.tt, base.soa_id)
+	first := data.fields[0]
+	if info.soa_kind == 1 || info.soa_kind == 4 {
+		start := field_ptr(&l.b, base.hdr, first.offset, types.add_pointer(l.tt, types.U8))
+		return elem_ptr(&l.b, start, lane, stride, 0, types.add_pointer(l.tt, types.U8))
+	}
+	slot := field_ptr(&l.b, base.hdr, first.offset, types.add_pointer(l.tt, types.RAWPTR))
+	slot = elem_ptr(&l.b, slot, lane, 8, 0, types.add_pointer(l.tt, types.RAWPTR))
+	return load(&l.b, slot, types.RAWPTR)
+}
+
+// soa_bounds_check_limit traps unless idx < limit (an unsigned compare, so a
+// negative index fails too). A zero limit is a level with no lanes: the direct
+// emitter skips its check there too.
+@(private)
+soa_bounds_check_limit :: proc(l: ^Lowerer, idx: Value_ID, limit: int) {
+	if l.no_bounds_check || limit <= 0 {
+		return
+	}
+	cond := icmp(&l.b, .Ult, types.BOOL, idx, const_int(&l.b, types.INT, u64(limit)))
+	ok_block := create_block(&l.b)
+	trap_block := create_block(&l.b)
+	cond_br(&l.b, cond, ok_block, trap_block)
+	switch_block(&l.b, trap_block)
+	trap(&l.b, .Bounds)
+	switch_block(&l.b, ok_block)
+	l.terminated = false
+}
+
+// lower_soa_chain_addr lowers an index chain rooted at an #soa value or an
+// #soa^ pointer whose lane index is not a constant (x[i][j], p[i], p[i][j]):
+// the lane selects a column at runtime and the deeper indices add a byte
+// offset inside it. It handles only chains whose columns share one leaf size
+// and one stride, which is what the direct emitter's dynamic column
+// addressing assumes; anything else falls back with a reason.
+@(private)
+lower_soa_chain_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> (addr: Value_ID, handled: bool) {
+	if e == nil || e.kind != .Index {
+		return INVALID_VALUE, false
+	}
+	chain := make([dynamic]^checked.Expr, 0, 4)
+	defer delete(chain)
+	cur := e
+	for cur != nil && cur.kind == .Index {
+		append(&chain, cur)
+		cur = cur.left
+	}
+	if len(chain) < 1 || cur == nil {
+		return INVALID_VALUE, false
+	}
+	inner := chain[len(chain) - 1]
+	base: Soa_Base
+	elem_idx := INVALID_VALUE
+	lane_pos := -1
+	soa_id, _ := soa_type_of(l.tt, inner.left.type)
+	if soa_id != types.INVALID {
+		if len(chain) < 2 {
+			// A plain x[i]: the element gather/scatter path.
+			return INVALID_VALUE, false
+		}
+		b, ok := soa_base_of(l, inner.left)
+		if !ok {
+			return INVALID_VALUE, false
+		}
+		base = b
+		elem_idx = soa_index_int(l, inner.right)
+		if l.failed {
+			return INVALID_VALUE, true
+		}
+		soa_bounds_check(l, base, elem_idx)
+		lane_pos = len(chain) - 2
+	} else {
+		ptr_expr: ^checked.Expr = nil
+		if types.kind_of(l.tt, resolve_distinct_type(l.tt, inner.left.type)) == .Soa_Pointer {
+			ptr_expr = inner.left
+		} else if inner.left.kind == .Deref && inner.left.left != nil &&
+		   types.kind_of(l.tt, resolve_distinct_type(l.tt, inner.left.left.type)) == .Soa_Pointer {
+			ptr_expr = inner.left.left
+		}
+		if ptr_expr == nil {
+			return INVALID_VALUE, false
+		}
+		pv := lower_expr(l, ptr_expr)
+		if l.failed {
+			return INVALID_VALUE, true
+		}
+		soa_id_p := resolve_distinct_type(l.tt, types.info_of(l.tt, resolve_distinct_type(l.tt, ptr_expr.type)).elem)
+		hdr, idx := soa_pointer_parts(l, pv)
+		base = Soa_Base{hdr = hdr, soa_id = soa_id_p}
+		soa_bounds_check(l, base, idx)
+		elem_idx = idx
+		lane_pos = len(chain) - 1
+	}
+	elem_base := resolve_distinct_type(l.tt, types.info_of(l.tt, base.soa_id).elem)
+	if types.kind_of(l.tt, elem_base) != .Array {
+		return INVALID_VALUE, false
+	}
+	leaves := types.soa_flatten_fields(l.tt, elem_base)
+	defer delete(leaves)
+	if len(leaves) == 0 {
+		return INVALID_VALUE, false
+	}
+	fsz := types.size_of(l.tt, leaves[0].type)
+	data := types.soa_data_current(l.tt, base.soa_id)
+	info := types.info_of(l.tt, base.soa_id)
+	if len(data.fields) < len(leaves) {
+		lower_fail(l, "runtime lane index over an incomplete #soa column layout")
+		return INVALID_VALUE, true
+	}
+	stride := 0
+	if len(data.fields) > 1 {
+		stride = data.fields[1].offset - data.fields[0].offset
+	}
+	for leaf, li in leaves {
+		if types.size_of(l.tt, leaf.type) != fsz {
+			lower_fail(l, "runtime lane index over #soa columns of differing sizes")
+			return INVALID_VALUE, true
+		}
+		want := data.fields[0].offset + li * stride
+		if info.soa_kind != 1 && info.soa_kind != 4 {
+			want = data.fields[0].offset + li * 8
+		}
+		if data.fields[li].offset != want {
+			lower_fail(l, "runtime lane index over a staggered #soa column layout")
+			return INVALID_VALUE, true
+		}
+	}
+	lane := soa_index_int(l, chain[lane_pos].right)
+	if l.failed {
+		return INVALID_VALUE, true
+	}
+	soa_bounds_check_limit(l, lane, types.info_of(l.tt, elem_base).array_len)
+	dyn_off := const_int(&l.b, types.INT, 0)
+	lane_ty := resolve_distinct_type(l.tt, types.elem_of(l.tt, elem_base))
+	for li := lane_pos - 1; li >= 0; li -= 1 {
+		if types.kind_of(l.tt, lane_ty) != .Array {
+			lower_fail(l, "runtime lane index into a non-array #soa leaf")
+			return INVALID_VALUE, true
+		}
+		iv := soa_index_int(l, chain[li].right)
+		if l.failed {
+			return INVALID_VALUE, true
+		}
+		soa_bounds_check_limit(l, iv, types.info_of(l.tt, lane_ty).array_len)
+		lvl_stride := types.size_of(l.tt, types.elem_of(l.tt, lane_ty))
+		if lvl_stride > 0 {
+			step := binary(&l.b, .Mul, types.INT, iv, const_int(&l.b, types.INT, u64(lvl_stride)))
+			dyn_off = add(&l.b, types.INT, dyn_off, step)
+		}
+		lane_ty = resolve_distinct_type(l.tt, types.elem_of(l.tt, lane_ty))
+	}
+	col := soa_dyn_col_base(l, base, lane, stride)
+	off := binary(&l.b, .Mul, types.INT, elem_idx, const_int(&l.b, types.INT, u64(fsz)))
+	off = add(&l.b, types.INT, off, dyn_off)
+	return elem_ptr(&l.b, col, off, 1, 0, types.add_pointer(l.tt, e.type)), true
+}
+
 // --- allocation, growth and free -----------------------------------------
 
 // soa_align_up rounds an integer value up to a power-of-two alignment.
