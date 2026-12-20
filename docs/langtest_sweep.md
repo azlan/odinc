@@ -14,7 +14,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 
 | suite | classification | detail |
 | --- | --- | --- |
-| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 35 the merged harness source has 14 check errors left (82 before round 35, 456 before round 31; measured with `ODINC_NO_CACHE=1`). The subset does not yet build end to end, so no pass count is quoted. |
+| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 36 the merged harness source has 9 check errors left (14 before round 36, 82 before round 35, 456 before round 31; measured with `ODINC_NO_CACHE=1`). All 9 are the skipped clusters (unroll tail, range selectors, `#branch_location`). The subset does not yet build end to end, so no pass count is quoted. |
 | `tests/issues` | **mixed** | 284 directories processed (round 16 re-run): 108 PASS, 78 PASS (both reject), 53 OUR_BUILD_FAIL, 35 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
@@ -487,15 +487,29 @@ e2e regressions: `min_max_clamp_selector_hint`,
 `union_string_and_chained_constants`, `addr_brace_literal_inference`,
 `soa_using_columns_and_split_sizes`.
 
-Remaining in the merged program (14): the skipped `#unroll` tail cluster
-(6, owned elsewhere), `#branch_location` (1, needs full sema+backend
-support), range-loop implicit selectors (2, owned elsewhere), and a
-merged-context name-registration cluster (5): nested union `Id` resolves
-to a duplicate u64 placeholder registration (`5926`), a wide bit_set
-`transmute` size mismatch that only appears in the full merged program
-(`2120`), and nested asm templates (`big`/`bump`/`fill`) resolving to
-same-named top-level procedures from other merged files (`1829`, `1953`,
-`1449`).
+### Round 36 (merged-context name registration)
+
+The merged `tests/internal` program was at 14 check errors at the start of
+this round and is at 9 after it, all of them the skipped clusters
+(`#unroll` tail, range-loop selectors, `#branch_location`).
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 120 | nested asm `fill`/`big`/`bump` shadow same-named `@(private="file")` top-level procs; calls resolved to the top-level proc (2 params) | package flattening rewrites the callee to `fill$file0` while the alias local stays plain `fill`, so scope and alias lookups missed | the proc-alias lookup also tries the declared base name (gated by the alias record, so unrelated locals are unaffected); the asm emitter also carries a prefix standing alone on its own line (`rep`/`lock`) to the next instruction |
+| 121 | `Id(bone_1) in m` with nested `Id :: union{BoneId, VertexId}` | conversion resolution fell through the exact nested name to the `conv_base` fallback, which suffix-matched an unrelated imported `Id` (a distinct uint) | resolve a `$nested`-mangled conversion target exactly before the base-name fallbacks |
+| 122 | `transmute(Bsa_Arr)[4]u64{...}` and `card()` on array-backed bit_sets | `type_bit_set_underlying_type` computed the backing from size alone (u64 for 32-byte sets), so `card` took the scalar branch and its transmute size-mismatched | return the declared backing type (`key_elem`) when present, in both the checker and const-eval handlers |
+| 123 | `~s` on a 256-bit array-backed bit_set segfaulted | complement fell into the scalar path, NOT-ing the value's address | wide sets copy to a temp and complement per lane, masked to named elements (enum members or the contiguous range); small sets use the same named-element mask instead of the span mask |
+
+e2e regressions: `shadowed_nested_asm_templates`,
+`nested_union_conversion_identity`, `wide_bit_set_transmute_complement`.
+
+Remaining runtime gaps in this area (not check errors): `card()` on
+array-backed bit_sets reads garbage through the generic instantiation's
+transmute-via-type-const path, and wide bit_set equality/binary ops
+compare incorrectly past 16 bytes.
+
+Remaining in the merged program after round 35 (14): the skipped clusters
+below plus the merged-context name-registration cluster fixed in round 36.
 
 ### tests/issues
 
