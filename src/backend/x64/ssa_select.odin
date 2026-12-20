@@ -1670,6 +1670,16 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		if s.failed {
 			return
 		}
+		src := av
+		if loc.size % 8 != 0 {
+			// The last eightbyte is partial: stage the aggregate into a padded
+			// frame temp first, so loading a whole eightbyte never reads past
+			// the value (a source ending at a page boundary would fault).
+			staged := m_new_vreg(s.mir, .Int, types.RAWPTR)
+			m_emit(s.mir, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(staged), size = i64((loc.size + 7) &~ 7), align = 8})
+			m_emit(s.mir, M_Instr{op = .Rep_Copy, a = m_vreg(staged), b = m_vreg(av), imm = i64(loc.size)})
+			src = staged
+		}
 		for w in 0 ..< loc.words {
 			if loc.kind == .Register && loc.word_reg[w] < 0 {
 				// Padding eightbyte: no register carries it.
@@ -1680,7 +1690,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			wt := is_f ? types.F64 : types.INT
 			temp := m_new_vreg(s.mir, is_f ? ir.Val_Class.Float : .Int, wt)
 			addr_t := m_new_vreg(s.mir, .Int, types.RAWPTR)
-			m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr_t), a = m_vreg(av), imm = i64(8 * w)})
+			m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr_t), a = m_vreg(src), imm = i64(8 * w)})
 			m_emit(s.mir, M_Instr{op = .Load, type = wt, dst = m_vreg(temp), a = m_vreg(addr_t)})
 			agg_temps[agg_off[i] + w] = temp
 		}
