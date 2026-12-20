@@ -21042,8 +21042,44 @@ main :: proc() -> int {
 }'
 
 flush_e2e_jobs
+# An anonymous procedure literal may not declare polymorphic parameters
+# (the reference checker rejects it, even when the literal is immediately
+# called): only a named declaration is a specialization template.
+expect_reject poly_proc_literal_unspecialized "Unspecialized polymorphic procedure literal" 'package main
 
-echo "e2e: $pass passed, $fail failed"
-if [[ "$fail" -ne 0 ]]; then
-	exit 1
-fi
+main :: proc() {
+	res := (proc($T: typeid, x: T) -> T {
+		return x
+	})(int, 42)
+	_ = res
+}'
+
+# A procedure literal that only uses an enclosing procedure's polymorphic
+# parameter is not itself polymorphic: it is checked per instantiation.
+build_and_run poly_proc_literal_enclosing_param 0 'package main
+
+import "core:os"
+
+outer :: proc($T: typeid, v: T) -> T {
+	f := proc(x: T) -> T { return x }
+	return f(v)
+}
+
+main :: proc() {
+	if outer(int, 7) != 7 { os.exit(1) }
+	if outer(f64, 1.5) != 1.5 { os.exit(1) }
+}'
+
+# A named nested declaration with polymorphic parameters is a template and
+# may be specialized by calls.
+build_and_run poly_named_nested_proc_specialized 0 'package main
+
+import "core:os"
+
+main :: proc() {
+	f :: proc($T: typeid, x: T) -> T { return x }
+	if f(int, 4) != 4 { os.exit(1) }
+	if f(string, "a") != "a" { os.exit(1) }
+}'
+
+flush_e2e_jobs

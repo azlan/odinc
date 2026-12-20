@@ -16364,6 +16364,25 @@ local_is_nested_proc :: proc(c: ^Checker, loc: checked.Local) -> bool {
 	return false
 }
 
+// is_anon_literal_name reports whether a hoisted procedure name was generated
+// for an anonymous procedure literal (`__odinc_literal_<hash>_<counter>`)
+// rather than for a named declaration.
+is_anon_literal_name :: proc(name: string) -> bool #no_bounds_check {
+	return strings_contains(name, "__odinc_literal_")
+}
+
+// proc_declares_poly_params reports whether a procedure's parameter list
+// declares polymorphic parameters itself (`$T: typeid`, `$N: int`, ...) as
+// opposed to only naming parameters of an enclosing generic procedure.
+proc_declares_poly_params :: proc(p: ^ast.Proc) -> bool {
+	for &prm in p.params {
+		if len(prm.name) > 1 && prm.name[0] == '$' {
+			return true
+		}
+	}
+	return false
+}
+
 is_nested_decl_name :: proc(name: string) -> bool #no_bounds_check {
 	if strings_contains(name, "__odinc_nested_") {
 		return true
@@ -45311,6 +45330,16 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		if len(apd.poly_names) == 0 && len(apd.enclosing_poly_names) == 0 {
 			continue
+		}
+		// An anonymous procedure literal that declares its own polymorphic
+		// parameters can never be specialized in place: the reference checker
+		// rejects it even when it is immediately called (only a named
+		// declaration is a specialization template). Bare references to an
+		// enclosing procedure's parameters are fine: the literal is checked
+		// per instantiation of the enclosing procedure.
+		if is_anon_literal_name(apd.name) && proc_declares_poly_params(&apd) {
+			diag.add(diags, apd.pos, "Unspecialized polymorphic procedure literal")
+			valid = false
 		}
 		poly_names := make([dynamic]string, 0, len(apd.poly_names) + len(apd.enclosing_poly_names))
 		for en in apd.enclosing_poly_names {
