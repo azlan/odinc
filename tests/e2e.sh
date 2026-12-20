@@ -2601,7 +2601,7 @@ A :: B
 B :: A
 main :: proc() {}'
 
-expect_reject const_div_zero "division by zero in constant expression" 'package main
+expect_reject const_div_zero "Division by zero not allowed" 'package main
 X :: 1 / 0
 main :: proc() {}'
 
@@ -15820,6 +15820,50 @@ main :: proc() -> int {
 	d := i64(-1)
 	if x / d != min(i64) { return 1 }
 	if x % d != 0 { return 2 }
+	return 42
+}'
+
+# A constant zero divisor is rejected at check time in the default trap mode,
+# even for a runtime dividend (the runtime guard only covers non-constant
+# divisors). The messages are the reference's, at the divisor.
+expect_reject int_div_zero_const_divisor "Division by zero not allowed" 'package main
+main :: proc() {
+	x := 5
+	y := x / 0
+	_ = y
+}'
+
+expect_reject int_div_zero_const_divisor_rem "Division by zero through '%' not allowed" 'package main
+main :: proc() {
+	x := 5
+	_ = x % 0
+}'
+
+expect_reject int_div_zero_const_divisor_mod "Division by zero through '%%' not allowed" 'package main
+main :: proc() {
+	x := 5
+	_ = x %% 0
+}'
+
+expect_reject int_div_zero_const_divisor_128 "Division by zero not allowed" 'package main
+main :: proc() {
+	x: i128 = 5
+	_ = x / 0
+}'
+
+expect_reject int_div_zero_const_divisor_compound "Division by zero not allowed" 'package main
+main :: proc() {
+	x := 5
+	x /= 0
+}'
+
+# The non-trap modes keep their defined result for a constant zero divisor.
+build_and_run_flags int_div_zero_runtime_const_zero 42 '-integer-division-by-zero:zero' 'package main
+main :: proc() -> int {
+	x := i64(-7)
+	if x / 0 != 0 { return 1 }
+	if x % 0 != -7 { return 2 }
+	if x %% 0 != -7 { return 3 }
 	return 42
 }'
 

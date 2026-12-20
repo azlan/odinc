@@ -190,6 +190,24 @@ const_int_div_zero :: proc(tt: ^types.Table, op: ast.Binary_Op, res_type: types.
 	return Const_Value{type = res_type, int_value = a.int_value, int_hi = a.int_hi, int_wide = a.int_wide}, true
 }
 
+// const_div_zero_diag reports a division by a constant zero in a constant
+// expression with the reference's message and position (the divisor).
+@(private)
+const_div_zero_diag :: proc(env: ^Const_Env, e: ^ast.Expr) {
+	pos := e.pos
+	if e.kind == .Binary && e.right != nil {
+		pos = e.right.pos
+	}
+	#partial switch e.binary_op {
+	case .Rem:
+		diag.add(env.diags, pos, "Division by zero through '%%' not allowed")
+	case .Mod:
+		diag.add(env.diags, pos, "Division by zero through '%%%%' not allowed")
+	case .Quo:
+		diag.add(env.diags, pos, "Division by zero not allowed")
+	}
+}
+
 @(private)
 const_sqrt_f64 :: proc(x: f64) -> f64 {
 	if !(x > 0) {
@@ -5891,7 +5909,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 					if rb_w == 0 {
 						switch checked.int_div_zero_mode {
 						case .Trap:
-							diag.add(env.diags, e.pos, "division by zero in constant expression")
+							const_div_zero_diag(env, e)
 							return {}, false
 						case .Zero:    res128_w = 0 if e.binary_op == .Quo else la_w
 						case .Self:    res128_w = la_w if e.binary_op == .Quo else 0
@@ -6133,7 +6151,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 						if ub == 0 {
 							switch checked.int_div_zero_mode {
 							case .Trap:
-								diag.add(env.diags, e.pos, "division by zero in constant expression")
+								const_div_zero_diag(env, e)
 								return {}, false
 							case .Zero:
 								return const_from_u128(res_type, 0 if e.binary_op == .Quo else ua), true
@@ -6232,7 +6250,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					if b == 0 {
 						res, res_ok := const_int_div_zero(env.tt, .Mod, res_type, Const_Value{type = res_type, int_value = a})
 						if !res_ok {
-							diag.add(env.diags, e.pos, "division by zero in constant expression")
+							const_div_zero_diag(env, e)
 							return {}, false
 						}
 						return res, true
@@ -6253,7 +6271,7 @@ case .Quo, .Rem:
 						if sb == 0 {
 							res, res_ok := const_int_div_zero(env.tt, e.binary_op, res_type, Const_Value{type = res_type, int_value = a})
 							if !res_ok {
-								diag.add(env.diags, e.pos, "division by zero in constant expression")
+								const_div_zero_diag(env, e)
 								return {}, false
 							}
 							return res, true
@@ -6272,7 +6290,7 @@ case .Quo, .Rem:
 						if b == 0 {
 							res, res_ok := const_int_div_zero(env.tt, e.binary_op, res_type, Const_Value{type = res_type, int_value = a})
 							if !res_ok {
-								diag.add(env.diags, e.pos, "division by zero in constant expression")
+								const_div_zero_diag(env, e)
 								return {}, false
 							}
 							return res, true
@@ -6292,7 +6310,7 @@ case .Quo, .Rem:
 				case .Add, .Sub, .Mul, .Quo:
 					right_is_zero := right.float_value == 0.0 && right.exact == nil
 					if e.binary_op == .Quo && right_is_zero {
-						diag.add(env.diags, e.pos, "division by zero in constant expression")
+						const_div_zero_diag(env, e)
 						return {}, false
 					}
 					if ev, ev_ok := const_float_binary_exact(e.binary_op, left, right, left.type); ev_ok {
@@ -18811,6 +18829,13 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 					return int(iv_al), true
 				}
 			}
+			// A division by zero already reported the reference's error; keep
+			// it instead of replacing it with the generic length message.
+			for i in saved_diags ..< len(diags.items) {
+				if strings.has_prefix(diags.items[i].message, "Division by zero") {
+					return 0, false
+				}
+			}
 			resize(&diags.items, saved_diags)
 		}
 		if !expr_has_poly_ref(te.array_len_expr) {
@@ -21780,6 +21805,62 @@ checked_const_int_value :: proc(expr: ^checked.Expr) -> (u64, bool) {
 	return 0, false
 }
 
+
+// checked_expr_mentions_ternary reports whether a checked expression still
+// contains an unfolded ternary.
+@(private)
+checked_expr_mentions_ternary :: proc(expr: ^checked.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	if expr.kind == .Ternary {
+		return true
+	}
+	if checked_expr_mentions_ternary(expr.left) || checked_expr_mentions_ternary(expr.right) || checked_expr_mentions_ternary(expr.low) {
+		return true
+	}
+	for a in expr.args {
+		if checked_expr_mentions_ternary(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// checked_const_int_zero reports whether a checked operand is a constant
+// integer zero. Ternaries are deliberately not folded: the reference rejects a
+// zero divisor from the operand's exact value before ternaries are folded, so
+// `x / (0 if cond else 1)` is accepted there even with a constant condition.
+@(private)
+checked_const_int_zero :: proc(expr: ^checked.Expr) -> bool {
+	if checked_expr_mentions_ternary(expr) {
+		return false
+	}
+	if expr != nil && expr.kind == .Len && expr.left != nil {
+		#partial switch expr.left.kind {
+		case .String_Literal:
+			return len(expr.left.string_bytes) == 0
+		case .Array_Literal:
+			return len(expr.left.args) == 0
+		}
+	}
+	lo, hi, neg, ok := checked_const_int_value128(expr)
+	return ok && lo == 0 && hi == 0 && !neg
+}
+
+// div_zero_assign_diag reports a compound assignment whose right-hand side is
+// a constant zero divisor, with the reference's messages.
+@(private)
+div_zero_assign_diag :: proc(c: ^Checker, stmt: ^ast.Stmt) {
+	#partial switch stmt.assign_op {
+	case .Quo:
+		diag.add(c.diags, stmt.expr.pos, "Division by zero not allowed")
+	case .Mod:
+		diag.add(c.diags, stmt.expr.pos, "Division by zero through '%%%%' not allowed")
+	case .Rem:
+		diag.add(c.diags, stmt.expr.pos, "Division by zero through '%%' not allowed")
+	}
+}
 
 @(private)
 u128_mag_to_f64 :: proc(lo: u64, hi: u64) -> f64 {
@@ -28192,6 +28273,26 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 				return nil
 			}
 			out.type = types.BOOL
+		}
+		// Integer division or modulo by a constant zero is rejected at check
+		// time in the default trap mode, like the reference; the other
+		// -integer-division-by-zero modes define a result instead (and the
+		// runtime guard covers non-constant zero divisors). The expression is
+		// invalid, so speculative re-checks keep the diagnostic.
+		if checked.int_div_zero_mode == .Trap && types.is_integer(&c.program.types, left.type) {
+			#partial switch e.binary_op {
+			case .Quo, .Rem, .Mod:
+				if checked_const_int_zero(right) {
+					if e.binary_op == .Quo {
+						diag.add(c.diags, e.right.pos, "Division by zero not allowed")
+					} else if e.binary_op == .Mod {
+						diag.add(c.diags, e.right.pos, "Division by zero through '%%%%' not allowed")
+					} else {
+						diag.add(c.diags, e.right.pos, "Division by zero through '%%' not allowed")
+					}
+					return nil
+				}
+			}
 		}
 		if c.const_env != nil {
 			// Fold comparisons of untyped float constants exactly: the
@@ -39170,6 +39271,15 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 			if rhs == nil {
 				return nil, false
 			}
+			if checked.int_div_zero_mode == .Trap && types.is_integer(&c.program.types, lhs.type) {
+				#partial switch stmt.assign_op {
+				case .Quo, .Rem, .Mod:
+					if checked_const_int_zero(rhs) {
+						div_zero_assign_diag(c, stmt)
+						return nil, false
+					}
+				}
+			}
 			final_rhs := rhs
 			if stmt.assign_op != .Set {
 				bin := new_expr(c)
@@ -39224,6 +39334,15 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 		c.expected_type = saved_expected3
 		if rhs == nil {
 			return nil, false
+		}
+		if checked.int_div_zero_mode == .Trap && types.is_integer(&c.program.types, lhs.type) {
+			#partial switch stmt.assign_op {
+			case .Quo, .Rem, .Mod:
+				if checked_const_int_zero(rhs) {
+					div_zero_assign_diag(c, stmt)
+					return nil, false
+				}
+			}
 		}
 		if rhs.kind == .Local && rhs.local >= 0 && rhs.local < len(c.procedure.locals) && c.procedure.locals[rhs.local].is_ref && types.kind_of(&c.program.types, rhs.type) == .Pointer {
 			rhs_elem := types.elem_of(&c.program.types, rhs.type)
