@@ -1713,7 +1713,7 @@ private). Both recipe directories that round 55 left BLOCKED now PASS under
 | `test_paths_needed` | BLOCKED (no shared-library output) | **PASS**: `DT_NEEDED names libtpneeded.so once` |
 | `test_issue_4273` | BLOCKED (no shared-library output, no `-use-separate-modules`) | **PASS**: `no Odin :: symbols in the shared library or the executable` |
 
-The `tests/issues` classification is therefore **166 PASS, 104 PASS (both
+The `tests/issues` classification is therefore **167 PASS, 104 PASS (both
 reject), 9 ORACLE_FAIL, 4 SKIP, 0 BLOCKED** (the four SKIPs are the
 Windows-only directories).
 

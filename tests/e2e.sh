@@ -21821,6 +21821,16 @@ lib_mode :: proc "c" () -> i32 {
 		return 0
 	}
 }
+
+// Thread-local globals of a shared object use the module's own TLS block.
+@thread_local
+tl_counter: int
+
+@(export)
+lib_tls :: proc "c" () -> i32 {
+	tl_counter += 5
+	return i32(tl_counter)
+}
 EOF
 cat > "$TMP/shlib/app.odin" <<'EOF'
 package app
@@ -21830,11 +21840,14 @@ foreign import mylib "libmylib.so"
 foreign mylib {
 	lib_value :: proc "c" () -> i32 ---
 	lib_mode  :: proc "c" () -> i32 ---
+	lib_tls   :: proc "c" () -> i32 ---
 }
 
 main :: proc() {
 	assert(lib_value() == 42)
 	assert(lib_mode() == 1)
+	assert(lib_tls() == 5)
+	assert(lib_tls() == 10)
 }
 EOF
 if odinc_bin build "$TMP/shlib/mylib.odin" -build-mode:dll -out:"$TMP/shlib/libmylib.so" 2>"$TMP/shlib/lib.err" &&
