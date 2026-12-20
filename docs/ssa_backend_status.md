@@ -755,7 +755,8 @@ lowerings.**
   and the self-checking program to exit 42. New cases:
   `or_else_forms_ssa` (type assertion, scalar and struct map index, CAS,
   `make` overflow and `append`), `for_string_ssa` (`for` over string,
-  cstring and string16, value+index and value-only), `component_ssa`
+  cstring, string16 and a pointer to a string, value+index and value-only),
+  `component_ssa`
   (real/imag/jmag/kmag on complex64/128 and quaternion64/128/256) and
   `type_info_dynamic_ssa` (`type_info_of` on a runtime typeid, checking the
   table entry's `id` and `size`). `ssa_append_ptr` now also appends several
