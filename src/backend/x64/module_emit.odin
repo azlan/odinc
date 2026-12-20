@@ -16057,6 +16057,12 @@ case .Complex_Construct:
 		}
 
 	case .Call:
+		if expr.disabled_call {
+			// Calls to a disabled procedure are dropped; its value may still
+			// be taken (an indirect call through it is not disabled).
+			xor_r32_r32(e, .RAX, .RAX)
+			break
+		}
 		buf_off_c := emit_call(p, expr)
 		if buf_off_c != 0 {
 			emit_load_value_from_rbp(p, expr.type, -i32(buf_off_c))

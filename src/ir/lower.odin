@@ -6812,6 +6812,14 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	// A call through a procedure value has no checked callee: its signature
 	// is the procedure type of the callee expression.
 	indirect := e.callee < 0 || e.callee >= len(l.program.procs)
+	if e.disabled_call {
+		// Calls to a disabled procedure are dropped; its value may still be
+		// taken (an indirect call through it is not disabled).
+		if e.type == types.VOID || e.type == types.INVALID {
+			return INVALID_VALUE
+		}
+		return zero_value(l, e.type)
+	}
 	ret_types: []types.ID
 	ret_types_owned := false
 	has_context := false

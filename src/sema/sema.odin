@@ -1528,6 +1528,9 @@ const_may_be_type_alias :: proc(e: ^ast.Expr) -> bool {
 		switch cb {
 		case "type_integer_to_unsigned", "type_integer_to_signed", "type_base_type", "type_core_type", "type_bit_set_elem_type", "type_elem_type", "type_merge", "type_proc_return_type", "type_proc_parameter_type":
 			return true
+		case "type_of", "typeid_of":
+			// `T :: type_of(value)`: const_decl_type_id evaluates it.
+			return len(e.args) == 1
 		}
 		return false
 	}
@@ -1750,7 +1753,8 @@ const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.L
 				return tid, true
 			}
 		}
-		return types.INVALID, false
+		// Not a build-context name: `type_of(value)` falls through to the
+		// constant evaluation below.
 	}
 	if e.kind == .Call && len(e.args) > 0 {
 		callee_name_ct := e.name
@@ -1839,6 +1843,16 @@ const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.L
 			if cv_ok && cv.type == types.BOOL {
 				return const_decl_type_id(tt, &ast.Const_Decl{expr = e.right if cv.bool_value else e.low}, diags, env)
 			}
+		}
+	}
+	if env != nil {
+		// A constant whose value is a typeid is a type alias, whatever the
+		// expression form (`type_of(CONST)`, `typeid_of(T)`, ...).
+		saved_nd2 := len(env.diags.items)
+		cv2, cv2_ok := const_eval_expr(env, e, false)
+		resize(&env.diags.items, saved_nd2)
+		if cv2_ok && cv2.type == types.TYPEID && cv2.int_value != 0 && cv2.int_value < u64(len(tt.infos)) {
+			return types.ID(cv2.int_value), true
 		}
 	}
 	return types.INVALID, false
@@ -2439,6 +2453,16 @@ diag.add(diags, e.pos, "'%s' expects a type name", intrinsic)
 	}
 	id, found := type_id_from_name(tt, e.name)
 	if !found {
+		// `type_of(CONST)`: the operand may be a constant value, whose
+		// type is the answer (e.g. a `procedure_of` constant).
+		if active_const_env != nil && intrinsic == "type_of" {
+			if ci_tv := find_const(active_const_env, e.name); ci_tv >= 0 && resolve_const(active_const_env, ci_tv) {
+				cv_tv := active_const_env.entries[ci_tv].value
+				if cv_tv.type != types.INVALID && cv_tv.type != types.VOID {
+					return cv_tv.type, true
+				}
+			}
+		}
 		diag.add(diags, e.pos, "unknown type '%s' in %s", e.name, intrinsic)
 		return types.INVALID, false
 	}
@@ -3003,6 +3027,34 @@ hash_directive_const_bytes :: proc(env: ^Const_Env, e: ^ast.Expr) -> ([]u8, bool
 	return nil, false
 }
 
+// const_local_store_targets_global reports whether `name` is a global (not a
+// local of the running procedure body) that an assignment would write.
+@(private)
+const_local_store_targets_global :: proc(env: ^Const_Env, name: string) -> bool {
+	if name == "" {
+		return false
+	}
+	if env.locals != nil {
+		if _, ok := env.locals[name]; ok {
+			return false
+		}
+	}
+	if env.local_types != nil {
+		if _, ok := env.local_types[name]; ok {
+			return false
+		}
+	}
+	if env.global_consts != nil {
+		if _, ok := env.global_consts[name]; ok {
+			return true
+		}
+	}
+	if env.program != nil && find_global(env.program, name) >= 0 {
+		return true
+	}
+	return false
+}
+
 @(private)
 // Store a value into an interpreted local, converting it to the local's
 // declared type when one is known (u8 arithmetic must wrap like the runtime).
@@ -3163,6 +3215,18 @@ const_exec_stmts :: proc(env: ^Const_Env, stmts: []^ast.Stmt) -> (ret_val: Const
 				}
 			}
 		case .Assign:
+			// Assigning to a global is not a compile-time operation: the
+			// interpreter must not shadow the global as a local (the caller
+			// then defers the initializer to the runtime init procedure).
+			if len(stmt.lhs_list) > 0 {
+				for tgt_an in stmt.lhs_list {
+					if tgt_an == nil || tgt_an.kind != .Ident || const_local_store_targets_global(env, tgt_an.name) {
+						return {}, .Normal, false
+					}
+				}
+			} else if stmt.lhs != nil && stmt.lhs.kind == .Ident && const_local_store_targets_global(env, stmt.lhs.name) {
+				return {}, .Normal, false
+			}
 			if len(stmt.lhs_list) > 0 {
 				if len(stmt.exprs) == 1 {
 					vals_ma, vals_ma_ok := const_eval_call_multi(env, stmt.exprs[0])
@@ -4694,6 +4758,229 @@ const_scalar_to_f64 :: proc(tt: ^types.Table, v: Const_Value) -> (f64, bool) {
 	return 0, false
 }
 
+// const_eval_concatenate evaluates `intrinsics.concatenate(a, b, ...)` over
+// constant arrays (and slices, when their byte image is available): the result
+// is one array of the shared element type holding every element in order.
+@(private)
+const_eval_concatenate :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool) {
+	if len(e.args) < 2 {
+		return {}, false
+	}
+	values := make([]Const_Value, len(e.args))
+	defer delete(values)
+	for a, ai in e.args {
+		saved_exp_cc := env.expected_type
+		if ai > 0 && values[0].type != types.INVALID && types.kind_of(env.tt, strip_distinct_id(env.tt, values[0].type)) == .Slice {
+			env.expected_type = values[0].type
+		}
+		cv_cc, cv_cc_ok := const_eval_expr(env, a, false)
+		env.expected_type = saved_exp_cc
+		if !cv_cc_ok {
+			return {}, false
+		}
+		values[ai] = cv_cc
+	}
+	first_t := values[0].type
+	fk_cc := types.kind_of(env.tt, strip_distinct_id(env.tt, first_t))
+	if fk_cc != .Array && fk_cc != .Slice {
+		return {}, false
+	}
+	elem_cc := types.elem_of(env.tt, strip_distinct_id(env.tt, first_t))
+	elem_size_cc := types.size_of(env.tt, elem_cc)
+	if elem_size_cc < 0 {
+		return {}, false
+	}
+	total_cc := 0
+	for cv_ce in values {
+		ct_ce := strip_distinct_id(env.tt, cv_ce.type)
+		ck_ce := types.kind_of(env.tt, ct_ce)
+		n_ce := 0
+		if ck_ce == .Array {
+			ainfo_ce := types.info_of(env.tt, ct_ce)
+			if ainfo_ce.elem != elem_cc {
+				return {}, false
+			}
+			n_ce = ainfo_ce.array_len
+			if n_ce > 0 && cv_ce.bytes == nil {
+				return {}, false
+			}
+		} else if ck_ce == .Slice {
+			if fk_cc != .Slice || cv_ce.type != first_t || cv_ce.bytes == nil || elem_size_cc == 0 {
+				return {}, false
+			}
+			n_ce = len(cv_ce.bytes) / elem_size_cc
+		} else {
+			return {}, false
+		}
+		total_cc += n_ce
+	}
+	out_bytes_cc := make([]u8, total_cc * elem_size_cc)
+	off_cc := 0
+	for cv_co in values {
+		ct_co := strip_distinct_id(env.tt, cv_co.type)
+		n_co := 0
+		if types.kind_of(env.tt, ct_co) == .Array {
+			n_co = types.info_of(env.tt, ct_co).array_len
+		} else if elem_size_cc > 0 {
+			n_co = len(cv_co.bytes) / elem_size_cc
+		}
+		if n_co > 0 && cv_co.bytes != nil {
+			copy(out_bytes_cc[off_cc:], cv_co.bytes[:n_co * elem_size_cc])
+		}
+		off_cc += n_co * elem_size_cc
+	}
+	rt_cc := first_t
+	if fk_cc == .Array {
+		rt_cc = types.add_array(env.tt, elem_cc, total_cc)
+	}
+	return Const_Value{type = rt_cc, bytes = out_bytes_cc}, true
+}
+
+// const_run_infer_poly_from_type binds polymorphic type parameters of a
+// parameter type from one argument's constant type (`x: $T`, `a: [$N]$T`).
+@(private)
+const_run_infer_poly_from_type :: proc(env: ^Const_Env, te: ^ast.Type_Expr, at: types.ID) -> bool {
+	if te == nil || at == types.INVALID {
+		return true
+	}
+	base_at := strip_distinct_id(env.tt, at)
+	#partial switch te.kind {
+	case .Polymorphic:
+		types.push_subst(env.tt, te.name, at)
+		return true
+	case .Pointer, .Multi_Pointer:
+		if types.kind_of(env.tt, base_at) == .Pointer || types.kind_of(env.tt, base_at) == .Multi_Pointer {
+			return const_run_infer_poly_from_type(env, te.elem, types.elem_of(env.tt, base_at))
+		}
+	case .Array:
+		if types.kind_of(env.tt, base_at) == .Array {
+			ai := types.info_of(env.tt, base_at)
+			if te.array_len_name != "" && len(te.array_len_name) > 1 && te.array_len_name[0] == '$' {
+				types.push_int_subst(env.tt, te.array_len_name[1:], types.INT, ai.array_len)
+			}
+			return const_run_infer_poly_from_type(env, te.elem, ai.elem)
+		}
+	case .Slice:
+		if types.kind_of(env.tt, base_at) == .Slice {
+			return const_run_infer_poly_from_type(env, te.elem, types.elem_of(env.tt, base_at))
+		}
+	case .Dynamic:
+		if types.kind_of(env.tt, base_at) == .Dynamic {
+			return const_run_infer_poly_from_type(env, te.elem, types.elem_of(env.tt, base_at))
+		}
+	}
+	return true
+}
+
+// const_eval_procedure_of evaluates `intrinsics.procedure_of(call)` in a
+// constant context: the callee's signature with the call's polymorphic
+// arguments bound.
+@(private)
+const_eval_procedure_of :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool) {
+	if len(e.args) != 1 || e.args[0] == nil || e.args[0].kind != .Call {
+		return {}, false
+	}
+	call := e.args[0]
+	callee := call.name
+	if callee == "" && call.left != nil {
+		callee = call.left.name
+	}
+	if callee == "" {
+		return {}, false
+	}
+	apd := const_env_find_ast_proc(env, callee)
+	group_selected := false
+	if env.ast_file != nil && (apd == nil || apd.name != callee) {
+		if selected, found_group, unique := const_run_select_group_member(env, callee, call); found_group {
+			if !unique {
+				return {}, false
+			}
+			apd = selected
+			group_selected = true
+		}
+	}
+	_ = group_selected
+	if apd == nil {
+		return {}, false
+	}
+	mark: Const_Subst_Mark
+	bound := false
+	if len(apd.poly_names) > 0 {
+		mark = const_run_mark_substs(env.tt)
+		bound = true
+	}
+	defer if bound { const_run_restore_substs(env.tt, mark) }
+	if bound && !const_run_bind_generics(env, apd, call) {
+		return {}, false
+	}
+	{
+		// Bind the remaining polymorphic type parameters from the arguments'
+		// types (`x: $T`), which const_run_bind_generics does not infer.
+		param_of_arg := const_run_map_args(apd, call)
+		defer delete(param_of_arg)
+		for prm, pi in apd.params {
+			if prm.type_expr == nil || !type_expr_has_polymorphic(prm.type_expr) {
+				continue
+			}
+			if len(prm.name) > 0 && prm.name[0] == '$' {
+				continue
+			}
+			ai := -1
+			for pa, arg_i in param_of_arg {
+				if pa == pi { ai = arg_i; break }
+			}
+			if ai < 0 {
+				continue
+			}
+			av, av_ok := const_eval_expr(env, call.args[ai], false)
+			if !av_ok {
+				return {}, false
+			}
+			_ = const_run_infer_poly_from_type(env, prm.type_expr, av.type)
+		}
+	}
+	// The runtime signature drops the consumed `$` parameters (compile-time
+	// values), but keeps `$`-named procedure parameters, which are values.
+	params: [dynamic]ast.Param
+	defer delete(params)
+	for prm in apd.params {
+		if len(prm.name) > 0 && prm.name[0] == '$' {
+			keep := false
+			if prm.type_expr != nil {
+				scratch_p: diag.List
+				if ptid, ptid_ok := resolve_type_expr(env.tt, prm.type_expr, &scratch_p, "parameter type"); ptid_ok {
+					keep = types.kind_of(env.tt, strip_distinct_id(env.tt, ptid)) == .Procedure
+				}
+				diag.destroy(&scratch_p)
+			}
+			if !keep {
+				continue
+			}
+		}
+		append(&params, prm)
+	}
+	te := ast.Type_Expr{
+		kind = .Procedure,
+		pos = call.pos,
+		proc_params = params[:],
+		proc_returns = apd.returns,
+		proc_variadic = apd.variadic,
+		proc_contextless = apd.contextless,
+	}
+	ret_p: [1]ast.Param
+	if apd.return_type != nil && len(te.proc_returns) == 0 {
+		ret_p[0] = ast.Param{type_expr = apd.return_type}
+		te.proc_returns = ret_p[:]
+	}
+	scratch_e: diag.List
+	pt, pt_ok := resolve_type_expr(env.tt, &te, &scratch_e, "procedure type")
+	diag.destroy(&scratch_e)
+	if !pt_ok || pt == types.INVALID {
+		return {}, false
+	}
+	return Const_Value{type = pt}, true
+}
+
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
 	if e.is_run && e.kind != .Call {
 		diag.add(env.diags, e.pos, "'#run' expects a procedure call")
@@ -5037,8 +5324,16 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				}
 			}
 			if env.program != nil {
-				if pi2 := find_proc(env.program, e.name); pi2 >= 0 {
+				if pi2 := find_proc_or_runtime(env.program, e.name, env.tt); pi2 >= 0 {
 					return Const_Value{type = proc_type_id_for_checked_proc(env.tt, &env.program.procs[pi2]), int_value = u64(pi2)}, true
+				}
+			}
+			// Before the signature pass registers the procedures (the alias
+			// pre-pass), a procedure name still resolves from the AST: its
+			// type is what `type_of(proc_name)` needs.
+			if apd_id := const_env_find_ast_proc(env, e.name); apd_id != nil {
+				if pt_id := proc_type_from_ast_sig(env.tt, apd_id, e.pos); pt_id != types.INVALID {
+					return Const_Value{type = pt_id}, true
 				}
 			}
 			if is_builtin_name(e.name) {
@@ -5954,6 +6249,30 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 	case .Call:
 		if e.is_run {
 			return const_eval_run(env, e)
+		}
+		// `intrinsics.concatenate`: the flattened callee is `__builtin$concatenate`,
+		// possibly still on e.left before the name normalization below.
+		cc_name := e.name
+		if cc_name == "" && e.left != nil && e.left.kind == .Ident {
+			cc_name = e.left.name
+		}
+		if is_builtin_name(cc_name) || cc_name == "type_of" {
+			cc_base := call_base_name(cc_name)
+			if is_builtin_name(cc_name) && cc_base == "concatenate" {
+				return const_eval_concatenate(env, e)
+			}
+			if is_builtin_name(cc_name) && cc_base == "procedure_of" {
+				return const_eval_procedure_of(env, e)
+			}
+			if cc_base == "type_of" && len(e.args) == 1 {
+				// `type_of(CONST)`: the constant's type as a typeid value.
+				saved_nd_to := len(env.diags.items)
+				cv_to, ok_to := const_eval_expr(env, e.args[0], false)
+				if ok_to && cv_to.type != types.INVALID {
+					return Const_Value{type = types.TYPEID, int_value = u64(cv_to.type)}, true
+				}
+				resize(&env.diags.items, saved_nd_to)
+			}
 		}
 		// A call through a procedure-typed global constant: resolve the
 		// global's Proc_Value descriptor and evaluate that procedure.
@@ -7775,6 +8094,19 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 					if it_dr.target_offset == 0 {
 						return base_dr, true
 					}
+					// A pointer into a global at a non-zero offset (`&VALUES[1]`):
+					// read the addressed element out of the global's byte image.
+					if base_dr.bytes != nil {
+						ptr_t := env.program.globals[gi_dr].type
+						if ptr_t != types.INVALID {
+							elem_dr := types.elem_of(env.tt, strip_distinct_id(env.tt, ptr_t))
+							if elem_dr != types.INVALID {
+								if v_dr, v_ok := read_const_value_at(env.tt, elem_dr, base_dr.bytes, it_dr.target_offset); v_ok {
+									return v_dr, true
+								}
+							}
+						}
+					}
 					continue
 				}
 				if env.global_init_done != nil && gi_dr < len(env.global_init_done) && !env.global_init_done[gi_dr] {
@@ -8555,7 +8887,24 @@ eval_pointer_address :: proc(env: ^Const_Env, e: ^ast.Expr) -> (target: int, tar
 		if gi := find_global(env.program, e.name); gi >= 0 {
 			gt := env.program.globals[gi].type
 			if types.kind_of(env.tt, gt) == .Pointer || types.kind_of(env.tt, gt) == .Multi_Pointer {
-				return gi, 0, gt, true
+				// The initializer reads the pointer VALUE stored in the global:
+				// follow its pointer descriptor when it has one
+				// (`G := P_ptr` with `P_ptr := &P` gives `&P`, not `&P_ptr`).
+				for it_pa in env.program.globals[gi].inits {
+					if it_pa.kind == .Pointer {
+						return it_pa.target, it_pa.target_offset, gt, true
+					}
+				}
+				if env.global_init_done != nil && gi < len(env.global_init_done) && !env.global_init_done[gi] {
+					// Its value is not known yet: retry after it is initialized.
+					append(&env.pending_global_reads, gi)
+					return -1, 0, types.INVALID, false
+				}
+				// No address descriptor: a zero pointer copies as zero.
+				if env.program.globals[gi].int_value == 0 {
+					return -2, 0, gt, true
+				}
+				return -1, 0, types.INVALID, false
 			}
 		}
 	}
@@ -8814,6 +9163,18 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 			}
 		}
 		return types.INVALID, false
+	case .Binary:
+		// Both operands already typed the same: the arithmetic result has
+		// that type even when the expression itself is not constant (a call
+		// that writes a global is not foldable but still returns int).
+		#partial switch e.binary_op {
+		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor, .AndNot, .Shl, .Shr:
+			lt_ib, lok_ib := infer_global_type(env, e.left)
+			rt_ib, rok_ib := infer_global_type(env, e.right)
+			if lok_ib && rok_ib && lt_ib != types.INVALID && lt_ib == rt_ib {
+				return lt_ib, true
+			}
+		}
 	}
 
 	val, val_ok := const_eval_expr(env, e, false)
@@ -8875,6 +9236,53 @@ const_eval_bit_field_into :: proc(env: ^Const_Env, arg: ^ast.Expr, field: types.
 	return true
 }
 
+// find_proc_or_runtime resolves a procedure name like find_proc, and falls
+// back to a unique base-name match: a bare builtin procedure name (`assert`,
+// `panic`) refers to the runtime's declaration, whose flattened name carries a
+// package prefix.
+@(private)
+find_proc_or_runtime :: proc(program: ^checked.Program, name: string, tt: ^types.Table = nil) -> int {
+	if program == nil || name == "" {
+		return -1
+	}
+	if pi := find_proc(program, name); pi >= 0 {
+		return pi
+	}
+	want := call_base_name(name)
+	match := -1
+	for pi in 0 ..< len(program.procs) {
+		if declared_base_name(program.procs[pi].name) != want {
+			continue
+		}
+		if match >= 0 {
+			match = -2
+			break
+		}
+		match = pi
+	}
+	if match == -2 && tt != nil {
+		// Several packages declare the name: prefer the runtime's, the
+		// owner of the builtin procedures.
+		if ctx_t := types.find_runtime_context(tt); ctx_t != types.INVALID {
+			rp := types.name_of(tt, ctx_t)
+			if ci := strings.index_byte(rp, '$'); ci >= 0 {
+				prefix := rp[:ci+1]
+				for pi in 0 ..< len(program.procs) {
+					pn := program.procs[pi].name
+					if len(pn) > len(prefix) && pn[:len(prefix)] == prefix && declared_base_name(pn) == want {
+						return pi
+					}
+				}
+			}
+		}
+		return -1
+	}
+	if match >= 0 {
+		return match
+	}
+	return -1
+}
+
 // proc_value_index resolves a procedure-address expression to a proc index: a
 // bare procedure name, or a conversion/cast of one (`rawptr(f)`,
 // `cast(proc "c" ())f`, `(proc "c" ())(f)`).
@@ -8884,7 +9292,7 @@ proc_value_index :: proc(env: ^Const_Env, e: ^ast.Expr) -> (int, bool) {
 		return -1, false
 	}
 	if e.kind == .Ident {
-		if pi := find_proc(env.program, e.name); pi >= 0 {
+		if pi := find_proc_or_runtime(env.program, e.name, env.tt); pi >= 0 {
 			return pi, true
 		}
 		return -1, false
@@ -9692,6 +10100,10 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		if ptr_type != expected {
 			diag.add(env.diags, e.pos, "cannot initialize pointer field of type %s with value of type %s", type_name(env.tt, expected), type_name(env.tt, ptr_type))
 			return false
+		}
+		if target < 0 {
+			// Zero pointer: the destination stays zeroed.
+			return true
 		}
 		append(inits, checked.Global_Init{
 			kind = .Pointer,
@@ -18670,6 +19082,42 @@ check_named_return_defaults :: proc(c: ^Checker) -> bool {
 
 // Create the package-level storage backing an @(static) local. Returns the
 // new global's index; zero-initialized unless an initializer is applied.
+// checked_expr_reads_pending reports whether `e` reads a global that is not
+// initialized yet (other than `self`). Dynamic global initializers are assigned
+// in dependency order, and the constant-interpreter's pending-read list does
+// not see reads inside expressions the checker handles.
+@(private)
+checked_expr_reads_pending :: proc(e: ^checked.Expr, done: []bool, self: int, in_address: bool = false) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Global {
+		if in_address {
+			// `&g` / `&g.f`: the address is taken, no value is read.
+			return false
+		}
+		return e.global >= 0 && e.global < len(done) && e.global != self && !done[e.global]
+	}
+	if e.kind == .Address_Of {
+		return checked_expr_reads_pending(e.left, done, self, true)
+	}
+	if e.kind == .Field {
+		return checked_expr_reads_pending(e.left, done, self, in_address)
+	}
+	if e.kind == .Index && in_address {
+		// The indexed base is addressed; the index expression is read.
+		return checked_expr_reads_pending(e.left, done, self, true) || checked_expr_reads_pending(e.right, done, self, false)
+	}
+	if checked_expr_reads_pending(e.left, done, self, false) { return true }
+	if checked_expr_reads_pending(e.right, done, self, false) { return true }
+	if checked_expr_reads_pending(e.low, done, self, false) { return true }
+	if checked_expr_reads_pending(e.high, done, self, false) { return true }
+	for a in e.args {
+		if checked_expr_reads_pending(a, done, self, false) { return true }
+	}
+	return false
+}
+
 @(private)
 mark_static_init_targets :: proc(c: ^Checker, gi: int) {
 	if c.reach == nil || gi < 0 || gi >= len(c.program.globals) {
@@ -19427,6 +19875,171 @@ mm_convertible_const :: proc(e: ^checked.Expr) -> bool {
 		return e.type == types.F64
 	}
 	return is_const_int_expr(e)
+}
+
+// concat_elems_of appends the checked elements of one `intrinsics.concatenate`
+// argument to `out`, returning the argument's logical length. Array arguments
+// contribute exactly their array length (omitted slots stay nil, as in an
+// ordinary literal); slice/dynamic arguments contribute their explicit
+// elements. The argument must already be checked and constant-shaped.
+@(private)
+concat_elems_of :: proc(c: ^Checker, expr: ^checked.Expr, elem: types.ID, out: ^[dynamic]^checked.Expr) -> (count: int, ok: bool) {
+	tt := &c.program.types
+	e := expr
+	// A slice literal checks as a conversion of an array literal.
+	for e != nil && e.kind == .Conversion && e.left != nil && types.kind_of(tt, strip_distinct_id(tt, e.left.type)) == .Array {
+		e = e.left
+	}
+	if e == nil || e.kind != .Array_Literal {
+		return 0, false
+	}
+	et := strip_distinct_id(tt, e.type)
+	if types.kind_of(tt, et) == .Array {
+		n := types.info_of(tt, et).array_len
+		for i in 0 ..< n {
+			el: ^checked.Expr = nil
+			if i < len(e.args) {
+				el = e.args[i]
+			}
+			append(out, el)
+		}
+		return n, true
+	}
+	for el in e.args {
+		append(out, el)
+	}
+	return len(e.args), true
+}
+
+// check_concatenate implements `intrinsics.concatenate(x, y, z, ...)`: all
+// arguments are constant arrays or slices with the same element type; the
+// result is one array (or the first argument's slice type) holding every
+// element in order, zero-filled to each array argument's full length.
+@(private)
+check_concatenate :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
+	tt := &c.program.types
+	if len(e.args) < 2 {
+		diag.add(c.diags, e.pos, "'concatenate' expects at least 2 arguments, got %d", len(e.args))
+		return nil
+	}
+	first := check_expr(c, e.args[0], false)
+	if first == nil {
+		return nil
+	}
+	ft := strip_distinct_id(tt, first.type)
+	fk := types.kind_of(tt, ft)
+	if fk != .Array && fk != .Slice {
+		diag.add(c.diags, e.args[0].pos, "'concatenate' expects a constant array or slice, got %s", type_name(tt, first.type))
+		return nil
+	}
+	elem := types.elem_of(tt, ft)
+	elems := make([dynamic]^checked.Expr, 0, len(e.args) * 4)
+	if _, ok := concat_elems_of(c, first, elem, &elems); !ok {
+		delete(elems)
+		diag.add(c.diags, e.args[0].pos, "'concatenate' expects a constant array or slice")
+		return nil
+	}
+	for a, ai in e.args {
+		if ai == 0 {
+			continue
+		}
+		saved_exp_cc := c.expected_type
+		if fk == .Slice {
+			c.expected_type = first.type
+		}
+		arg := check_expr(c, a, false)
+		c.expected_type = saved_exp_cc
+		if arg == nil {
+			delete(elems)
+			return nil
+		}
+		at := strip_distinct_id(tt, arg.type)
+		if fk == .Slice {
+			if arg.type != first.type {
+				diag.add(c.diags, a.pos, "'concatenate' expects constant values of the same slice type, got '%s' vs '%s'", type_name(tt, first.type), type_name(tt, arg.type))
+				delete(elems)
+				return nil
+			}
+		} else {
+			if types.kind_of(tt, at) != .Array {
+				diag.add(c.diags, a.pos, "'concatenate' expects a constant array or slice, got %s", type_name(tt, arg.type))
+				delete(elems)
+				return nil
+			}
+			arg_elem := types.elem_of(tt, at)
+			if arg_elem != elem {
+				diag.add(c.diags, a.pos, "'concatenate' expects constant values of the same element-type, got '%s' vs '%s'", type_name(tt, elem), type_name(tt, arg_elem))
+				delete(elems)
+				return nil
+			}
+		}
+		if _, ok := concat_elems_of(c, arg, elem, &elems); !ok {
+			diag.add(c.diags, a.pos, "'concatenate' expects a constant array or slice")
+			delete(elems)
+			return nil
+		}
+	}
+	out := new_expr(c)
+	out.pos = e.pos
+	out.kind = .Array_Literal
+	out.args = elems[:]
+	out.type = types.add_array(tt, elem, len(elems))
+	if fk == .Slice {
+		wrapped := new_expr(c)
+		wrapped.kind = .Conversion
+		wrapped.pos = e.pos
+		wrapped.type = first.type
+		wrapped.left = out
+		return wrapped
+	}
+	return out
+}
+
+// check_procedure_of implements `intrinsics.procedure_of(call)`: the value of
+// the (possibly specialized) procedure the call would invoke.
+// ast_builtin_call_base returns the flattened callee name of a call when it
+// is a builtin intrinsic (`__builtin$name`), or "".
+@(private)
+ast_builtin_call_base :: proc(e: ^ast.Expr) -> string {
+	if e == nil || e.kind != .Call {
+		return ""
+	}
+	n := e.name
+	if n == "" && e.left != nil {
+		n = e.left.name
+	}
+	if !is_builtin_name(n) {
+		return ""
+	}
+	return call_base_name(n)
+}
+
+@(private)
+check_procedure_of :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
+	if len(e.args) != 1 {
+		diag.add(c.diags, e.pos, "'procedure_of' expects exactly 1 argument, got %d", len(e.args))
+		return nil
+	}
+	arg := e.args[0]
+	if arg == nil || arg.kind != .Call {
+		diag.add(c.diags, arg.pos if arg != nil else e.pos, "Expected a call expression for 'procedure_of'")
+		return nil
+	}
+	inner := check_expr_impl(c, arg, false, true)
+	if inner == nil {
+		return nil
+	}
+	pi := inner.callee
+	if inner.kind != .Call || pi < 0 || pi >= len(c.program.procs) {
+		diag.add(c.diags, arg.pos, "Expected a call to a procedure for 'procedure_of'")
+		return nil
+	}
+	out := new_expr(c)
+	out.kind = .Proc_Value
+	out.pos = e.pos
+	out.callee = pi
+	out.type = proc_type_id_for_checked_proc(&c.program.types, &c.program.procs[pi])
+	return out
 }
 
 @(private)
@@ -23168,6 +23781,13 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			ci := find_const_at(c.const_env, e.name, e.pos)
 			if ci >= 0 {
+				// A `procedure_of` constant is a (possibly specialized)
+				// procedure value: only the checker can materialize the
+				// specialization, the constant value has just its type.
+				decl_po := c.const_env.entries[ci].decl
+				if ast_builtin_call_base(decl_po.expr) == "procedure_of" {
+					return check_procedure_of(c, decl_po.expr)
+				}
 				if !resolve_const(c.const_env, ci) && !expr_mentions_proc(c.const_env.entries[ci].decl.expr, c.program) {
 					return nil
 				}
@@ -23413,7 +24033,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			diag.add(c.diags, e.pos, "ambiguous procedure group '%s' used as a value", e.name)
 			return nil
 		}
-		if pi := find_proc(c.program, e.name); pi >= 0 {
+		if pi := find_proc_or_runtime(c.program, e.name, &c.program.types); pi >= 0 {
 			out := new_expr(c)
 			out.kind = .Proc_Value
 			out.pos = e.pos
@@ -27337,6 +27957,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				}
 			}
 		}
+		call_via_alias := false
 		if e.left == nil && e.name != "" && c.proc_aliases != nil {
 			li_pa := scopes_lookup(&c.scopes, e.name)
 			if li_pa < 0 {
@@ -27352,6 +27973,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					e_pa.name = c.program.procs[pi_pa].name
 					e_pa.left = nil
 					e = e_pa
+					call_via_alias = true
 				}
 			}
 		}
@@ -27456,6 +28078,12 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			}
 		}
 		handled_intrinsic := e.left == nil && !user_named_callee && (call_cb == "append" || call_cb == "pop" || call_cb == "pop_safe" || call_cb == "clear" || call_cb == "len" || call_cb == "cap" || call_cb == "make" || call_cb == "make_slice" || call_cb == "new" || call_cb == "delete" || call_cb == "free")
+		if e.left == nil && !user_named_callee && call_cb == "concatenate" {
+			return check_concatenate(c, e)
+		}
+		if e.left == nil && !user_named_callee && call_cb == "procedure_of" {
+			return check_procedure_of(c, e)
+		}
 		callee_index := -1
 		generic_resolved := false
 		spread_member_fixed := false
@@ -32828,7 +33456,13 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 		if callee_index < 0 && c.const_env != nil {
 			if ci_cp := find_const(c.const_env, e.name); ci_cp >= 0 && resolve_const(c.const_env, ci_cp) {
 				cv_cp := c.const_env.entries[ci_cp].value
-				if types.kind_of(&c.program.types, cv_cp.type) == .Procedure && cv_cp.int_value < u64(len(c.program.procs)) {
+				if decl_cp := c.const_env.entries[ci_cp].decl; ast_builtin_call_base(decl_cp.expr) == "procedure_of" {
+					// The constant carries only the procedure type: the
+					// specialization exists only in the checker.
+					if pv_cp := check_procedure_of(c, decl_cp.expr); pv_cp != nil {
+						callee_index = pv_cp.callee
+					}
+				} else if types.kind_of(&c.program.types, cv_cp.type) == .Procedure && cv_cp.int_value < u64(len(c.program.procs)) {
 					callee_index = int(cv_cp.int_value)
 				}
 			}
@@ -32987,7 +33621,7 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 					targets[ai] = param_count + extra_count
 					extra_count += 1
 				} else {
-				diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d", e.name, param_count, len(e.args))
+					diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d", e.name, param_count, len(e.args))
 					return nil
 				}
 			}
@@ -33006,6 +33640,9 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 		out.pos = e.pos
 		out.callee = callee_index
 		out.type = callee.return_type
+		if callee.is_disabled && !call_via_alias {
+			out.disabled_call = true
+		}
 		total_out := param_count + (0 if internal_variadic else extra_count)
 		if total_out > 0 {
 			out.args = make([]^checked.Expr, total_out)
@@ -34928,7 +35565,9 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 			}
 			if base_sf >= 0 && idx_sf >= 0 {
 				bt_sf := c.procedure.locals[base_sf].type
-				if types.kind_of(&c.program.types, bt_sf) == .Pointer { bt_sf = types.elem_of(&c.program.types, bt_sf) }
+				// `for &v in h` with h a ^#soa iterates through a pointer to
+				// the pointer: strip every pointer layer to reach the SOA.
+				for types.kind_of(&c.program.types, bt_sf) == .Pointer { bt_sf = types.elem_of(&c.program.types, bt_sf) }
 				bt_sf = strip_distinct_id(&c.program.types, bt_sf)
 				if types.kind_of(&c.program.types, bt_sf) == .Soa {
 					c.procedure.locals[li_sf].is_soa_for_ref = true
@@ -37414,6 +38053,34 @@ register_top_name :: proc(names: ^strtab.Str_Table(bool), name: string, pos: int
 
 // check validates the parsed file and produces checked procedures and globals.
 // On failure it destroys partial allocations and returns a zero Program.
+// expr_calls_contextful_proc reports whether `e` calls a contextful
+// procedure: such a call is not deferred to the synthetic init procedure.
+@(private)
+expr_calls_contextful_proc :: proc(e: ^ast.Expr, program: ^checked.Program) -> bool {
+	if e == nil || program == nil {
+		return false
+	}
+	if e.kind == .Call {
+		cn := e.name
+		if cn == "" && e.left != nil {
+			cn = e.left.name
+		}
+		if cn != "" {
+			if pi := find_proc(program, cn); pi >= 0 && program.procs[pi].has_context {
+				return true
+			}
+		}
+	}
+	if expr_calls_contextful_proc(e.left, program) { return true }
+	if expr_calls_contextful_proc(e.right, program) { return true }
+	if expr_calls_contextful_proc(e.low, program) { return true }
+	if expr_calls_contextful_proc(e.high, program) { return true }
+	for a in e.args {
+		if expr_calls_contextful_proc(a, program) { return true }
+	}
+	return false
+}
+
 @(private)
 expr_mentions_proc :: proc(e: ^ast.Expr, program: ^checked.Program) -> bool {
 	if e == nil {
@@ -40904,6 +41571,7 @@ types.add_alias(&program.types, cd.name, tid)
 		cp.export_name = apd.export_name if cp.is_export else ""
 		cp.is_asm = apd.is_asm
 		cp.is_naked = apd.naked
+		cp.is_disabled = apd.is_disabled
 		cp.no_bounds_check = apd.no_bounds_check
 		cp.force_inline = apd.force_inline
 		cp.force_no_inline = apd.force_no_inline
@@ -41325,8 +41993,10 @@ types.add_alias(&program.types, cd.name, tid)
 			inf_env.diags = &scratch_inf
 			t, t_ok := infer_global_type(&inf_env, gd.expr)
 			diag.destroy(&scratch_inf)
-			if !t_ok {
-				// Retry next pass: another global's type may still be pending.
+			if !t_ok || t == types.INVALID || t == types.VOID {
+				// Retry next pass: another global's type may still be pending
+				// (an Ident naming a global whose own type is not inferred yet
+				// reports success with an INVALID type).
 				continue
 			}
 			program.globals[i].type = t
@@ -41347,6 +42017,7 @@ types.add_alias(&program.types, cd.name, tid)
 	}
 	for &gd, i in file.globals {
 		if program.globals[i].type == types.INVALID && gd.type_expr == nil {
+			nd_gi := len(diags.items)
 			if gd.expr != nil {
 				#partial switch gd.expr.kind {
 				case .Address_Of:
@@ -41356,6 +42027,9 @@ types.add_alias(&program.types, cd.name, tid)
 				case .Nil_Literal:
 					diag.add(diags, gd.expr.pos, "cannot infer type for global '%s' from 'nil'", gd.name)
 				}
+			}
+			if len(diags.items) == nd_gi {
+				diag.add(diags, gd.pos, "cannot infer type for global '%s' from its initializer", gd.name)
 			}
 			global_valid = false
 		}
@@ -41455,6 +42129,7 @@ types.add_alias(&program.types, cd.name, tid)
 					// a synthetic initialization procedure at startup before main.
 					append_fast(&dyn_global_indices, i)
 					append_fast(&dyn_global_exprs, gd.expr)
+				global_init_done[i] = false
 					if program.dyn_globals == nil {
 						program.dyn_globals = make(map[int]bool)
 					}
@@ -41541,6 +42216,7 @@ types.add_alias(&program.types, cd.name, tid)
 					delete(buf)
 					append_fast(&dyn_global_indices, i)
 					append_fast(&dyn_global_exprs, gd.expr)
+				global_init_done[i] = false
 					if program.dyn_globals == nil {
 						program.dyn_globals = make(map[int]bool)
 					}
@@ -41571,7 +42247,7 @@ types.add_alias(&program.types, cd.name, tid)
 				global_valid = false
 				continue
 			}
-			pi := find_proc(&program, gd.expr.name)
+			pi := find_proc_or_runtime(&program, gd.expr.name, &program.types)
 			if pi < 0 {
 				diag.add(diags, gd.expr.pos, "undeclared procedure '%s'", gd.expr.name)
 				global_valid = false
@@ -41590,11 +42266,25 @@ types.add_alias(&program.types, cd.name, tid)
 			})
 			continue
 
+		case .Rawptr:
+			// `rawptr(assert)`: a procedure address stored in a raw pointer is a
+			// relocation descriptor, like a procedure-typed global.
+			if pi_rp, pi_rp_ok := proc_value_index(&const_env, gd.expr); pi_rp_ok {
+				append_fast(&g.inits, checked.Global_Init{
+					kind = .Proc_Value,
+					offset = 0,
+					target = pi_rp,
+				})
+				continue
+			}
+			break
+
 		case .Map:
 			// Map globals are constructed at runtime by the synthetic
 			// global-init procedure.
 			append_fast(&dyn_global_indices, i)
 			append_fast(&dyn_global_exprs, gd.expr)
+				global_init_done[i] = false
 			if program.dyn_globals == nil {
 				program.dyn_globals = make(map[int]bool)
 			}
@@ -41678,6 +42368,7 @@ types.add_alias(&program.types, cd.name, tid)
 					delete(buf)
 					append_fast(&dyn_global_indices, i)
 					append_fast(&dyn_global_exprs, gd.expr)
+				global_init_done[i] = false
 					if program.dyn_globals == nil {
 						program.dyn_globals = make(map[int]bool)
 					}
@@ -41706,6 +42397,7 @@ types.add_alias(&program.types, cd.name, tid)
 			ptr_type: types.ID
 			ptr_ok: bool
 			phandled: bool
+			pd_start_p := len(const_env.pending_global_reads)
 			if pt, pto, pty, h, h_ok := eval_pointer_literal_address(&const_env, gd.expr); h {
 				phandled = true
 				target, target_off, ptr_type, ptr_ok = pt, pto, pty, h_ok
@@ -41713,7 +42405,40 @@ types.add_alias(&program.types, cd.name, tid)
 				_ = phandled
 				target, target_off, ptr_type, ptr_ok = eval_pointer_address(&const_env, gd.expr)
 			}
+			ptr_dep := false
+			ptr_dep_dyn := false
 			if !ptr_ok {
+				for pi_p in pd_start_p ..< len(const_env.pending_global_reads) {
+					gti_p := const_env.pending_global_reads[pi_p]
+					if gti_p != i && gti_p < len(global_init_done) && !global_init_done[gti_p] {
+						ptr_dep = true
+						if program.dyn_globals != nil && program.dyn_globals[gti_p] {
+							ptr_dep_dyn = true
+						}
+					}
+				}
+			}
+			resize(&const_env.pending_global_reads, pd_start_p)
+			if !ptr_ok {
+				if ptr_dep && !ptr_dep_dyn && global_retry_pass < 32 {
+					// The addressed global is initialized later in this pass.
+					global_init_done[i] = false
+					append(&global_retry, i)
+					continue
+				}
+				if ptr_dep {
+					// Its value comes from a runtime-initialized global: this
+					// pointer is initialized at startup too.
+					append_fast(&dyn_global_indices, i)
+					append_fast(&dyn_global_exprs, gd.expr)
+					global_init_done[i] = false
+					if program.dyn_globals == nil {
+						program.dyn_globals = make(map[int]bool)
+					}
+					program.dyn_globals[i] = true
+					program.globals[i].zero_initialized = true
+					continue
+				}
 				global_valid = false
 				continue
 			}
@@ -41721,6 +42446,11 @@ types.add_alias(&program.types, cd.name, tid)
 			if ptr_type != g.type {
 				diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, g.type), type_name(&program.types, ptr_type))
 				global_valid = false
+				continue
+			}
+			if target < 0 {
+				// Zero pointer: the global stays zeroed.
+				g.zero_initialized = true
 				continue
 			}
 			append_fast(&g.inits, checked.Global_Init{
@@ -41885,13 +42615,32 @@ types.add_alias(&program.types, cd.name, tid)
 		val, val_ok := const_eval_expr(&const_env, gd.expr, false)
 		{
 			tainted_g := false
+			dep_dynamic_g := false
 			for pi_t in pd_start ..< len(const_env.pending_global_reads) {
 				gti := const_env.pending_global_reads[pi_t]
 				if gti != i && gti < len(global_init_done) && !global_init_done[gti] {
 					tainted_g = true
+					if program.dyn_globals != nil && program.dyn_globals[gti] {
+						dep_dynamic_g = true
+					}
 				}
 			}
 			resize(&const_env.pending_global_reads, pd_start)
+			if dep_dynamic_g {
+				// The dependency is initialized at startup, so its value is
+				// never available to the constant evaluator: this initializer
+				// runs in the synthetic init procedure too instead of keeping
+				// a zero placeholder.
+				append_fast(&dyn_global_indices, i)
+				append_fast(&dyn_global_exprs, gd.expr)
+				global_init_done[i] = false
+				if program.dyn_globals == nil {
+					program.dyn_globals = make(map[int]bool)
+				}
+				program.dyn_globals[i] = true
+				program.globals[i].zero_initialized = true
+				continue
+			}
 			if tainted_g && global_retry_pass < 32 {
 				// A dependency is not initialized yet: retry after this pass.
 				global_init_done[i] = false
@@ -41901,6 +42650,21 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 		if !val_ok {
+			// A non-foldable initializer that calls procedures (e.g. one whose
+			// callee mutates a global) runs in the synthetic init procedure,
+			// like a direct call initializer.
+			if (gd.expr == nil || !gd.expr.is_run) && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program) {
+				resize(&diags.items, nd_gd)
+				append_fast(&dyn_global_indices, i)
+				append_fast(&dyn_global_exprs, gd.expr)
+				global_init_done[i] = false
+				if program.dyn_globals == nil {
+					program.dyn_globals = make(map[int]bool)
+				}
+				program.dyn_globals[i] = true
+				g.zero_initialized = true
+				continue
+			}
 			if len(diags.items) == nd_gd {
 				if gd.expr != nil && gd.expr.is_run {
 					diag.add(diags, gd.pos, "'#run' could not be evaluated at compile time")
@@ -42402,12 +43166,16 @@ types.add_alias(&program.types, cd.name, tid)
 					}
 				}
 				resize(&const_env.pending_global_reads, pd_start_d)
+				if !tainted_d && val_dyn != nil && checked_expr_reads_pending(val_dyn, dyn_done_flags, gi_dyn) {
+					tainted_d = true
+				}
 				if tainted_d && pass_d < 32 {
 					resize(&diags.items, nd_dyn)
 					append(&dyn_pending, dyn_i)
 					continue
 				}
 				if val_dyn == nil {
+					diag.add(diags, expr_dyn.pos, "dynamic initializer of global '%s' cannot be checked", program.globals[gi_dyn].name)
 					valid = false
 					continue
 				}

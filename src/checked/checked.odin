@@ -35,6 +35,9 @@ Expr :: struct {
 	// field_offset. width == 0 for an ordinary field.
 	bit_offset: u16,
 	bit_width: u16,
+	// A direct call to an `@(disabled=true)` procedure: the backend drops it.
+	// An indirect call through the procedure's value is not disabled.
+	disabled_call: bool,
 	or_index: int,
 	// A column of an #soa slice/dynamic/fixed-capacity array: the backend builds
 	// a slice header from the column storage and the #soa length, instead of
@@ -213,6 +216,8 @@ Procedure :: struct {
 	is_asm: bool,
 	// `proc "naked"`: the body owns the frame and the return.
 	is_naked: bool,
+	// `@(disabled=true)`: direct calls are dropped (the value may still be taken).
+	is_disabled: bool,
 	no_bounds_check: bool,
 	// #force_inline / #force_no_inline tags from the declaration.
 	force_inline: bool,
