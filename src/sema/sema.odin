@@ -5955,6 +5955,28 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 		if e.is_run {
 			return const_eval_run(env, e)
 		}
+		// A call through a procedure-typed global constant: resolve the
+		// global's Proc_Value descriptor and evaluate that procedure.
+		if env.program != nil && e.name != "" {
+			if gi_pg := find_global(env.program, e.name); gi_pg >= 0 {
+				gt_pg := env.program.globals[gi_pg].type
+				if types.kind_of(env.tt, strip_distinct_id(env.tt, gt_pg)) == .Procedure {
+					pv_t := -1
+					for it_pg in env.program.globals[gi_pg].inits {
+						if it_pg.kind == .Proc_Value { pv_t = it_pg.target; break }
+					}
+					if pv_t >= 0 && pv_t < len(env.program.procs) {
+						if apd_pg := const_env_find_ast_proc(env, env.program.procs[pv_t].name); apd_pg != nil {
+							e2 := e^
+							e2.name = apd_pg.name
+							return const_eval_expr(env, &e2, false)
+						}
+					} else if env.global_init_done != nil && gi_pg < len(env.global_init_done) && !env.global_init_done[gi_pg] {
+						append(&env.pending_global_reads, gi_pg)
+					}
+				}
+			}
+		}
 		if e.name == "" && e.left != nil {
 			e.name = e.left.name
 		}
@@ -7734,6 +7756,32 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 		// Silent: probing contexts (including the const-proc interpreter)
 		// evaluate address-of/deref expressions speculatively; genuine
 		// constant contexts diagnose the failure at their own site.
+		if e.kind == .Deref && e.left != nil && e.left.kind == .Ident && env.program != nil {
+			// Dereference of a global pointer: follow its Pointer init
+			// descriptor to the global it addresses and evaluate that.
+			if gi_dr := find_global(env.program, e.left.name); gi_dr >= 0 {
+				for it_dr in env.program.globals[gi_dr].inits {
+					if it_dr.kind != .Pointer || it_dr.target < 0 || it_dr.target >= len(env.program.globals) {
+						continue
+					}
+					inner := new(ast.Expr)
+					inner.kind = .Ident
+					inner.pos = e.pos
+					inner.name = env.program.globals[it_dr.target].name
+					base_dr, base_ok := const_eval_expr(env, inner, false)
+					if !base_ok {
+						continue
+					}
+					if it_dr.target_offset == 0 {
+						return base_dr, true
+					}
+					continue
+				}
+				if env.global_init_done != nil && gi_dr < len(env.global_init_done) && !env.global_init_done[gi_dr] {
+					append(&env.pending_global_reads, gi_dr)
+				}
+			}
+		}
 		return {}, false
 	}
 	return {}, false
