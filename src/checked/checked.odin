@@ -305,6 +305,9 @@ Global :: struct {
 	zero_initialized: bool,
 	is_const: bool,
 	is_thread_local: bool,
+	// `@(rodata)`: the variable lives in read-only storage. No write through
+	// it is allowed (the checker rejects atomic stores, for one).
+	is_rodata: bool,
 	is_foreign: bool,
 	foreign_link_name: string,
 	// `@(export)`: the global is a linker root and its data symbol is

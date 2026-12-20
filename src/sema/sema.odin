@@ -20486,11 +20486,11 @@ static_backing_name :: proc(c: ^Checker, local_name: string) -> string {
 	return fmt.aprintf("__odinc_static_%s$%s$%d", owner, local_name, ord)
 }
 
-register_static_local :: proc(c: ^Checker, index: int, local_name: string, type: types.ID, pos: int, is_tls: bool = false) -> int {
+register_static_local :: proc(c: ^Checker, index: int, local_name: string, type: types.ID, pos: int, is_tls: bool = false, is_rodata: bool = false) -> int {
 	gi := len(c.program.globals)
 	gname := static_backing_name(c, local_name)
 	glob_index := len(c.program.globals)
-	append_fast(&c.program.globals, checked.Global{name = gname, type = type, pos = pos, zero_initialized = true, is_thread_local = is_tls})
+	append_fast(&c.program.globals, checked.Global{name = gname, type = type, pos = pos, zero_initialized = true, is_thread_local = is_tls, is_rodata = is_rodata})
 	register_global_index(c.program, gname, glob_index)
 	c.procedure.locals[index].is_static = true
 	if c.procedure.static_globals == nil {
@@ -33817,6 +33817,17 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				return nil
 			}
 			out.type = types.elem_of(&c.program.types, out.left.type)
+			// The pointer argument is validated like the official checker's
+			// atomic builtins: alignment for the accessed element, no pointer
+			// into #packed storage, and no write through @(rodata). The
+			// fences and type_is_lock_free take no pointer.
+			if call_cb != "atomic_thread_fence" && call_cb != "atomic_signal_fence" && call_cb != "atomic_type_is_lock_free" && types.kind_of(&c.program.types, out.left.type) == .Pointer {
+				elem_atom := types.elem_of(&c.program.types, out.left.type)
+				writes_atom := out.or_index != 7
+				if !atomic_ptr_argument(c, out.left, e.args[0].pos, call_cb, elem_atom, writes_atom) {
+					c.ok = false
+				}
+			}
 			out.args = make([]^checked.Expr, len(e.args) - 1)
 			// Only the trailing memory-order arguments (.Explicit forms)
 			// take Atomic_Memory_Order as expected type; value arguments
@@ -37286,6 +37297,17 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 	defer if nbc_added { c.no_bounds_depth -= 1 }
 	#partial switch stmt.kind {
 	case .Var_Decl:
+		if stmt.is_rodata && !stmt.is_static {
+			// `@(rodata)` applies to globals and @(static) locals only.
+			if stmt.names != nil {
+				for np_rd in stmt.name_positions {
+					diag.add(c.diags, np_rd, "Only global or @(static) variables can have @(rodata) applied")
+				}
+			} else {
+				diag.add(c.diags, stmt.name_pos, "Only global or @(static) variables can have @(rodata) applied")
+			}
+			c.ok = false
+		}
 		if stmt.names != nil {
 			declared_type := types.INVALID
 			if stmt.type_expr != nil {
@@ -37341,7 +37363,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 					if stmt.names[i] != "_" {
 						scopes_declare(&c.scopes, stmt.names[i], index)
 						if stmt.is_static || stmt.is_thread_local {
-							register_static_local(c, index, stmt.names[i], declared_type, stmt.name_positions[i], stmt.is_thread_local)
+							register_static_local(c, index, stmt.names[i], declared_type, stmt.name_positions[i], stmt.is_thread_local, stmt.is_rodata)
 						}
 					}
 					local_indices[i] = index
@@ -37426,7 +37448,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				if stmt.names[i] != "_" {
 					scopes_declare(&c.scopes, stmt.names[i], index)
 					if (stmt.is_static || stmt.is_thread_local) && !static_any_blank {
-						static_gis[i] = register_static_local(c, index, stmt.names[i], local_types[i], stmt.name_positions[i], stmt.is_thread_local)
+						static_gis[i] = register_static_local(c, index, stmt.names[i], local_types[i], stmt.name_positions[i], stmt.is_thread_local, stmt.is_rodata)
 					}
 				}
 				local_indices[i] = index
@@ -37504,7 +37526,7 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 			if stmt.name != "_" {
 				scopes_declare(&c.scopes, stmt.name, index)
 				if stmt.is_static || stmt.is_thread_local {
-					register_static_local(c, index, stmt.name, declared_type, stmt.name_pos, stmt.is_thread_local)
+					register_static_local(c, index, stmt.name, declared_type, stmt.name_pos, stmt.is_thread_local, stmt.is_rodata)
 				}
 			}
 			s := new_stmt(c, .Init_Local, stmt.pos)
@@ -37600,7 +37622,7 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 			}
 		}
 		if (stmt.is_static || stmt.is_thread_local) && stmt.name != "_" {
-			gi_static := register_static_local(c, index, stmt.name, local_type, stmt.name_pos, stmt.is_thread_local)
+			gi_static := register_static_local(c, index, stmt.name, local_type, stmt.name_pos, stmt.is_thread_local, stmt.is_rodata)
 			if static_global_init_from_expr(c, gi_static, stmt.expr, local_type) {
 				mark_static_init_targets(c, gi_static)
 				return new_stmt(c, .Block, stmt.pos), true
@@ -44774,6 +44796,7 @@ types.add_alias(&program.types, cd.name, tid)
 				zero_initialized = rec_g.zero_initialized,
 				is_const = rec_g.is_const,
 				is_thread_local = rec_g.is_thread_local,
+				is_rodata = gd.is_rodata,
 				is_foreign = rec_g.is_foreign,
 				foreign_link_name = strings.clone(rec_g.foreign_link_name),
 				is_export = rec_g.is_export,
@@ -44841,6 +44864,7 @@ types.add_alias(&program.types, cd.name, tid)
 			zero_initialized = gd.expr == nil,
 			is_const = gd.is_const,
 			is_thread_local = gd.is_thread_local,
+			is_rodata = gd.is_rodata,
 			is_foreign = eff_foreign,
 			foreign_link_name = gd.foreign_link_name,
 			is_export = gd.is_export,

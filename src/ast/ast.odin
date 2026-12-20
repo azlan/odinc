@@ -150,6 +150,9 @@ Stmt :: struct {
 	assign_op: Assign_Op,
 	is_static: bool,
 	is_thread_local: bool,
+	// `@(rodata)`: only meaningful on a `@(static)` declaration, which lives in
+	// a backing global; the checker rejects writes through it.
+	is_rodata: bool,
 	// `using x := expr`: declare x and bring its fields into scope for the
 	// remainder of the enclosing block (a declaration modifier, not a
 	// standalone using statement).
@@ -267,6 +270,10 @@ Global_Decl :: struct {
 	privacy: Privacy,
 	is_const: bool,
 	is_thread_local: bool,
+	// `@(rodata)`: the variable lives in read-only storage. The checker
+	// rejects writes through it (e.g. atomic stores); placement is unchanged
+	// for now.
+	is_rodata: bool,
 	is_foreign: bool,
 	foreign_link_name: string,
 	foreign_lib_alias: string,

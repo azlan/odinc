@@ -389,6 +389,7 @@ Lower :: struct {
 	pending_disabled_node:     ^Node,
 	pending_is_static:         bool,
 	pending_is_thread_local:   bool,
+	pending_is_rodata:         bool,
 	pending_is_builtin:        bool,
 	pending_link_name:         string,
 	// `@(link_name=EXPR)` value node when the attribute is not a literal
@@ -399,6 +400,9 @@ Lower :: struct {
 	pending_link_prefix:       string,
 	pending_deferred_kind:     ast.Deferred_Proc_Kind,
 	pending_deferred_name:     string,
+	// Attribute element names of the declaration being lowered, for the
+	// duplicate check in process_attributes (reused across declarations).
+	attr_names_seen:            [dynamic]string,
 	// Atomic-analysis attributes (`@(futex=...)`, `@(synchronizes=...)`, ...)
 	// of the next procedure declaration.
 	pending_futex:               Pending_Attr,
@@ -688,6 +692,7 @@ lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_name
 	assign_when_tags(&l)
 	delete(l.when_frames)
 	delete(l.when_ranges)
+	delete(l.attr_names_seen)
 
 	// Hoisted nested declarations are appended after the top-level ones, in
 	// the same order as the production parser.
@@ -966,6 +971,9 @@ walk_file_else :: proc(l: ^Lower, n: ^Node, ctx: File_When, first_taken: bool) {
 // Attributes
 
 process_attributes :: proc(l: ^Lower, attrs: []^Node) {
+	// One attribute set is one declaration (every attribute list of it):
+	// a repeated element name is an error, as in the official checker.
+	resize(&l.attr_names_seen, 0)
 	for attr in attrs {
 		if attr == nil {
 			continue
@@ -978,6 +986,26 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 			if elem == nil {
 				continue
 			}
+			attr_name := ""
+			if elem.kind == .Ident {
+				attr_name = elem.text
+			} else if elem.kind == .Field_Value && elem.a != nil {
+				attr_name = elem.a.text
+			}
+			if attr_name != "" {
+				duplicate := false
+				for seen in l.attr_names_seen {
+					if seen == attr_name {
+						duplicate = true
+						break
+					}
+				}
+				if duplicate {
+					diag.add(l.diags, int(elem.begin), "Previous declaration of '%s'", attr_name)
+					continue
+				}
+				append(&l.attr_names_seen, attr_name)
+			}
 			if elem.kind == .Ident {
 				switch elem.text {
 				case "test":
@@ -989,6 +1017,7 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 				case "disabled":     l.pending_is_disabled = true
 				case "static":       l.pending_is_static = true
 				case "thread_local": l.pending_is_thread_local = true
+				case "rodata":       l.pending_is_rodata = true
 				case "builtin":      l.pending_is_builtin = true
 				case "private":
 					l.pending_privacy_explicit = true
@@ -1082,6 +1111,10 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 				}
 				l.pending_deferred_kind = dk
 				l.pending_deferred_name = dotted_name(l, value)
+			case "rodata":
+				// `@(rodata)` takes no parameters (the official checker
+				// rejects a value on every declaration kind).
+				diag.add(l.diags, int(elem.begin), "'rodata' does not have any parameters")
 			case "futex":
 				l.pending_futex = {node = value, pos = int(elem.begin)}
 			case "futex_parameter":
@@ -1157,6 +1190,7 @@ reset_pending :: proc(l: ^Lower) {
 	l.pending_disabled_node = nil
 	l.pending_is_static = false
 	l.pending_is_thread_local = false
+	l.pending_is_rodata = false
 	l.pending_is_builtin = false
 	l.pending_link_name = ""
 	l.pending_link_name_node = nil
@@ -1488,6 +1522,7 @@ lower_global_decl :: proc(l: ^Lower, n: ^Node, emit: bool) {
 	is_const := !n.is_mutable && n.a != nil && len(n.list2) > 0
 	privacy := privacy_value(l)
 	tls := l.pending_is_thread_local
+	rodata := l.pending_is_rodata
 	decl_export := l.pending_is_export
 	decl_export_node := l.pending_export_node
 	decl_link_name := l.pending_link_name
@@ -1509,6 +1544,7 @@ lower_global_decl :: proc(l: ^Lower, n: ^Node, emit: bool) {
 			privacy = privacy,
 			is_const = is_const,
 			is_thread_local = tls,
+			is_rodata = rodata,
 			is_export = decl_export,
 		}
 		if decl_export_node != nil {

@@ -577,11 +577,13 @@ lower_local_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	}
 	s.is_static = l.pending_is_static
 	s.is_thread_local = l.pending_is_thread_local
+	s.is_rodata = l.pending_is_rodata
 	// `using x := expr` is a value declaration with the Using field flag; the
 	// production parser turns it into a statement modifier, so keep it.
 	s.is_using = .Using in n.flags
 	l.pending_is_static = false
 	l.pending_is_thread_local = false
+	l.pending_is_rodata = false
 	if len(n.list) == 1 {
 		s.name = n.list[0].text
 		s.name_pos = int(n.list[0].begin)
