@@ -8748,10 +8748,30 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 
 	case .Array, .Matrix:
 		if e.kind != .Array_Literal && e.kind != .Set_Literal && e.kind != .Struct_Literal {
+			info_br := types.info_of(env.tt, strip_distinct_id(env.tt, expected))
+			if kind == .Matrix {
+				// A scalar converts to the diagonal matrix, not a full
+				// broadcast (`(matrix[4,4]f32)(1)`), matching the checked
+				// expression path in coerce_expr.
+				if info_br.array_len > 0 && info_br.elem != types.INVALID && !types.is_aggregate(env.tt, info_br.elem) && info_br.mat_rows == info_br.mat_cols && info_br.mat_rows > 0 {
+					elem_sz_mx := types.size_of(env.tt, info_br.elem)
+					for i_mx in 0 ..< info_br.array_len {
+						if i_mx % info_br.mat_rows == i_mx / info_br.mat_rows {
+							if !const_eval_aggregate_into(env, e, info_br.elem, dst, base + i_mx * elem_sz_mx, inits) {
+								return false
+							}
+						} else {
+							for b_mx in base + i_mx * elem_sz_mx ..< base + (i_mx + 1) * elem_sz_mx {
+								dst[b_mx] = 0
+							}
+						}
+					}
+					return true
+				}
+			}
 			// Scalar broadcast into an array (e.g. a union variant picked
 			// from 'u = 1' where u: union { [4]int, string }).
-			info_br := types.info_of(env.tt, strip_distinct_id(env.tt, expected))
-			if info_br.array_len > 0 && info_br.elem != types.INVALID && !types.is_aggregate(env.tt, info_br.elem) {
+			if kind == .Array && info_br.array_len > 0 && info_br.elem != types.INVALID && !types.is_aggregate(env.tt, info_br.elem) {
 				elem_br_sz := types.size_of(env.tt, info_br.elem)
 				for i_br in 0 ..< info_br.array_len {
 					if !const_eval_aggregate_into(env, e, info_br.elem, dst, base + i_br * elem_br_sz, inits) {

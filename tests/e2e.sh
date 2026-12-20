@@ -1095,6 +1095,16 @@ main :: proc() -> int {
 	return 100 / 7 + 100 % 7
 }'
 
+build_and_run matrix_const_diagonal 42 'package main
+M3 :: matrix[3, 3]f32
+C :: M3(2)
+main :: proc() -> int {
+	// A scalar converts to the diagonal matrix, also in a constant.
+	if C[0, 0] != 2 || C[1, 1] != 2 || C[2, 2] != 2 { return 1 }
+	if C[0, 1] != 0 || C[1, 0] != 0 || C[2, 0] != 0 { return 2 }
+	return 42
+}'
+
 llvm_and_run llvm_scalar 29 'package main
 main :: proc() -> int {
 	x := 0
