@@ -13367,6 +13367,20 @@ main :: proc() -> int {
 
 # The same #soa element iteration and pointer identity under the SSA backend
 # (it may fall back to the direct emitter; the results must not differ).
+# A runtime index into an array of '#soa^' pointers is a plain pointer
+# load/store. It used to be mistaken for an element access into a '#soa':
+# the index lowering passed the expression as its own pointer root and
+# re-entered itself until the stack overflowed.
+build_and_run_ssa soa_ptr_array_runtime_index_ssa 42 'package main
+
+Pair :: struct { a, b: int }
+
+main :: proc() -> int {
+	ptrs: [5]#soa^#soa[5]Pair
+	for q, i in ptrs { _ = q; _ = i }
+	return 42
+}'
+
 build_and_run_ssa soa_range_and_pointer_ssa 42 'package main
 
 Pair :: struct { a, b: int }

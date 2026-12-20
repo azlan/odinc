@@ -7532,7 +7532,13 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			} else if root_c != nil && root_c.kind == .Deref && root_c.left != nil && types.kind_of(l.tt, resolve_distinct_type(l.tt, root_c.left.type)) == .Soa_Pointer {
 				ptr_c = root_c.left
 			}
-			if ptr_c != nil {
+			// When the root is the expression itself (an array element whose
+			// type is a #soa pointer), there is no element access to resolve:
+			// the expression is the pointer value, lowered by the plain index
+			// path below. Passing it as its own pointer root would recurse
+			// forever (lower_soa_ptr_field_addr lowers the pointer expression,
+			// which lowers this address again).
+			if ptr_c != nil && ptr_c != e {
 				return lower_soa_ptr_field_addr(l, e, ptr_c, off_c)
 			}
 		}
