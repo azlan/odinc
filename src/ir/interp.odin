@@ -36,6 +36,10 @@ Interp :: struct {
 	str_cache:    map[string]u64,
 	const_top:    u64,
 	const_limit:  u64,
+	// Heap arena for mmap syscalls (c_va_start's fabricated va_list block):
+	// allocated upward from the end of the constant area and never reused.
+	heap_top:     u64,
+	heap_limit:   u64,
 	steps:        u64,
 	max_steps:    u64,
 	call_depth:   int,
@@ -51,6 +55,7 @@ Interp_Result :: struct {
 
 INTERP_STACK_SIZE :: 1 << 20
 INTERP_CONST_SIZE :: 1 << 20
+INTERP_HEAP_SIZE :: 1 << 20
 INTERP_GLOBAL_BASE :: u64(0x1000)
 INTERP_MAX_CALL_DEPTH :: 4096
 INTERP_DEFAULT_STEPS :: 10_000_000
@@ -81,8 +86,10 @@ interp_init :: proc(it: ^Interp, m: ^Lower_Module) {
 	it.stack_top = it.stack_base
 	it.const_top = it.stack_limit
 	it.const_limit = it.stack_limit + INTERP_CONST_SIZE
+	it.heap_top = it.const_limit
+	it.heap_limit = it.const_limit + INTERP_HEAP_SIZE
 	it.str_cache = make(map[string]u64)
-	it.memory = make([]u8, it.const_limit)
+	it.memory = make([]u8, it.heap_limit)
 	for &g, i in m.program.globals {
 		interp_init_global(it, &g, it.global_addrs[i])
 	}
@@ -533,6 +540,23 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 			return Reg{class = .Vec128, i = src.i, i2 = src.i2}, true
 		}
 		return Reg{class = value_class(tt, inst.type), i = src.i}, true
+	case .Syscall:
+		// Only the mmap the C-varargs block allocation uses: hand out zeroed
+		// memory from the heap arena. The number is the first operand.
+		if len(args) != 7 || arg(values, args, 0).i != 9 {
+			num := len(args) > 0 ? arg(values, args, 0).i : 0
+			interp_error(it, "%s: unsupported syscall %d", fn.name, num)
+			return {}, false
+		}
+		size := arg(values, args, 2).i
+		addr := align_up_u64(it.heap_top, 16)
+		if addr + size > it.heap_limit {
+			interp_error(it, "%s: interpreter heap exhausted", fn.name)
+			return {}, false
+		}
+		it.heap_top = addr + size
+		return Reg{class = .Int, i = addr}, true
+
 	case .Vec_Cmp:
 		return interp_vec_cmp(it, inst, arg(values, args, 0), arg(values, args, 1))
 	case .Vec_Select:
