@@ -38333,22 +38333,13 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 				rhs.args = nil
 			}
 		}
-		// Compound assignment to a multi-lane swizzle of an SOA pointer is
-		// desugared to a plain assignment of the binary result (the scatter
-		// path writes the columns; a read-modify-write through a contiguous
-		// block address would be wrong).
+		// Compound assignment to a multi-lane swizzle is desugared to a plain
+		// assignment of the binary result: the swizzle reads every lane before
+		// any store and a repeated lane keeps its last occurrence, which is
+		// exactly `x.s = x.s op y`. A read-modify-write through one address is
+		// wrong for non-contiguous lanes (and for the #soa column scatter).
 		sw_desugared := false
-		is_soa_sw_base := false
-		if len(lhs.args) > 0 {
-			if lhs.args[0].kind == .Deref && lhs.args[0].left != nil && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.args[0].left.type)) == .Soa_Pointer {
-				is_soa_sw_base = true
-			} else if lhs.args[0].kind == .Index && lhs.args[0].left != nil {
-				lt_sw := strip_distinct_id(&c.program.types, lhs.args[0].left.type)
-				if types.kind_of(&c.program.types, lt_sw) == .Pointer { lt_sw = types.elem_of(&c.program.types, lt_sw) }
-				if types.kind_of(&c.program.types, lt_sw) == .Soa { is_soa_sw_base = true }
-			}
-		}
-		if stmt.assign_op != .Set && lhs.kind == .Swizzle && len(lhs.indices) > 1 && len(lhs.args) > 0 && is_soa_sw_base {
+		if stmt.assign_op != .Set && lhs.kind == .Swizzle && len(lhs.indices) > 1 && len(lhs.args) > 0 {
 			bin_sw := new_expr(c)
 			bin_sw.kind = .Binary
 			bin_sw.pos = stmt.pos
@@ -38375,6 +38366,17 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 			}
 			bin_sw.right = rhs
 			bin_sw.type = lhs.type
+			// The binary checker broadcasts a scalar operand against an
+			// array/#simd one for the arithmetic ops; this hand-built binary
+			// must do the same or the backend reads the scalar as an address.
+			#partial switch bin_sw.binary_op {
+			case .Add, .Sub, .Mul, .Quo, .Rem, .Mod, .And, .Or, .Xor, .AndNot, .Eq, .Ne:
+				if (types.is_simd(&c.program.types, bin_sw.left.type) || types.kind_of(&c.program.types, bin_sw.left.type) == .Array) && bin_sw.left.type != bin_sw.right.type {
+					if !simd_broadcast_coerce(c, bin_sw.right, bin_sw.left.type) {
+						coerce_expr(c, bin_sw.right, bin_sw.left.type)
+					}
+				}
+			}
 			rhs = bin_sw
 			sw_desugared = true
 		}
