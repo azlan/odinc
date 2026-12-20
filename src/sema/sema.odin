@@ -6328,6 +6328,12 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				case .Ge: result = cmp >= 0
 				}
 			} else if types.is_float(env.tt, left.type) {
+				// NaN is unordered: every ordered comparison is false. The
+				// exact comparison below has no rational for a NaN, and the
+				// f64 fallback would answer "equal" for it.
+				if left.float_value != left.float_value || right.float_value != right.float_value {
+					return Const_Value{type = types.BOOL, bool_value = false}, true
+				}
 				cmp := 0
 				if cc, cc_ok := const_float_compare(left, right); cc_ok {
 					cmp = cc

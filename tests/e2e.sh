@@ -20867,6 +20867,25 @@ main :: proc() {
 	if len(a.items) != 3 { os.exit(1) }
 }'
 
+# IEEE ordered comparison of a NaN constant is false for <, <=, > and >= (the
+# exact comparison has no rational for a NaN and the f64 fallback would answer
+# "equal").
+build_and_run constant_nan_ordered_comparison 0 'package main
+
+main :: proc() -> int {
+	NaN  :: f64(0h7fff_0000_0000_0000)
+	NaN2 :: f64(0h7fff_0000_0000_0001)
+	if NaN <  NaN  { return 1 }
+	if NaN <= NaN  { return 2 }
+	if NaN >  NaN  { return 3 }
+	if NaN >= NaN  { return 4 }
+	if NaN <= NaN2 { return 5 }
+	if NaN >= NaN2 { return 6 }
+	if NaN == NaN  { return 7 }
+	if !(NaN != NaN) { return 8 }
+	return 0
+}'
+
 flush_e2e_jobs
 
 echo "e2e: $pass passed, $fail failed"
