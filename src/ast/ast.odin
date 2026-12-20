@@ -63,6 +63,10 @@ Call_Loc :: struct {
 	proc_name: string,
 	line:      int,
 	col:       int,
+	// `#branch_location`: the source line table of `file` (borrowed from the
+	// source set), so the line of the branch site can be resolved at emission.
+	line_starts: []int,
+	is_branch:   bool,
 }
 
 Expr :: struct {

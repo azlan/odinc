@@ -150,6 +150,7 @@ lazy_hash_directives := [?]string{
 	"location",
 	"caller_location",
 	"caller_expression",
+	"branch_location",
 }
 
 // lazy_body_span returns the index of the closing brace matching the opening

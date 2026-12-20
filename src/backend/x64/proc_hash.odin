@@ -237,6 +237,11 @@ proc_content_hash :: proc(p: ^checked.Procedure) -> Proc_Hash {
 		hs_str(&h, c)
 	}
 	hs_bool(&h, p.asm_align_stack)
+	hs_u64(&h, u64(len(p.branch_line_starts)))
+	for s in p.branch_line_starts {
+		hs_int(&h, s)
+	}
+	hs_bytes(&h, p.branch_file)
 	hs_u64(&h, u64(len(p.asm_consts)))
 	for ac in p.asm_consts {
 		hs_str(&h, ac.name)

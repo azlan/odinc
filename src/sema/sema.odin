@@ -9317,7 +9317,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 	saved_exp_ai := env.expected_type
 	env.expected_type = expected
 	defer env.expected_type = saved_exp_ai
-	if e.kind == .Caller_Location && expected == types.CALLER_LOCATION {
+	if e.kind == .Caller_Location && expected == types.CALLER_LOCATION && (e.call_loc == nil || !e.call_loc.is_branch) {
 		// Source_Code_Location{file_path, line, column, procedure}: the two
 		// strings become runtime init descriptors, the position is bytes.
 		file_b := ""
@@ -10734,6 +10734,9 @@ Checker :: struct {
 	// `break` need one of these (or a loop), never just a labeled if/block.
 	switch_depth: int,
 	no_bounds_depth: int,
+	// Nesting depth of `defer` bodies being checked: `#branch_location` is
+	// only valid inside one.
+	in_defer: int,
 	ok: bool,
 	alias_templates: map[int]Template_Alias,
 	proc_aliases: map[int]int,
@@ -24276,6 +24279,22 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 			out.or_index = e.call_loc.col
 			out.string_bytes = make([]u8, len(e.call_loc.file))
 			copy(out.string_bytes, e.call_loc.file)
+			if e.call_loc.is_branch {
+				// The value is the location of the branch statement that runs
+				// the enclosing defer, known only at emission: keep the file's
+				// line table on the procedure so the emitter can resolve it.
+				out.is_branch_location = true
+				if c.in_defer == 0 {
+					diag.add(c.diags, e.pos, "#branch_location may only be used within a 'defer' statement")
+					c.ok = false
+				}
+				if c.procedure != nil && len(c.procedure.branch_line_starts) == 0 {
+					c.procedure.branch_file = make([]u8, len(e.call_loc.file))
+					copy(c.procedure.branch_file, e.call_loc.file)
+					c.procedure.branch_line_starts = make([]int, len(e.call_loc.line_starts))
+					copy(c.procedure.branch_line_starts, e.call_loc.line_starts)
+				}
+			}
 		}
 		return out
 
@@ -37955,6 +37974,8 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 
 	case .Defer:
 		s := new_stmt(c, .Defer, stmt.pos)
+		c.in_defer += 1
+		defer c.in_defer -= 1
 		if stmt.expr != nil {
 			expr := check_expr(c, stmt.expr, false)
 			if expr == nil {
@@ -43676,6 +43697,10 @@ reset_checked_procedure_body :: proc(p: ^checked.Procedure) {
 	p.exprs = nil
 	delete(p.stmts)
 	p.stmts = nil
+	delete(p.branch_file)
+	p.branch_file = nil
+	delete(p.branch_line_starts)
+	p.branch_line_starts = nil
 	resize(&p.locals, p.body_local_base)
 	if p.static_globals != nil {
 		delete(p.static_globals)

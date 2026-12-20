@@ -78,6 +78,13 @@ file_destroy :: proc(f: ^File) {
 	delete(f.file_tags)
 }
 
+// file_line_starts returns the lazily built line-start table of f (borrowed:
+// valid for the lifetime of f, which the source set owns).
+file_line_starts :: proc(f: ^File) -> []int {
+	ensure_line_starts(f)
+	return f.line_starts[:]
+}
+
 // location converts a byte offset into 1-based line and column numbers.
 location :: proc(f: ^File, offset: int) -> (line, col: int) {
 	off := clamp(offset, 0, len(f.text))

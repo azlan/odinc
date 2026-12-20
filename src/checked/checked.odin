@@ -49,6 +49,10 @@ Expr :: struct {
 	// Type_Info_Of with a runtime typeid argument: look up the generated
 	// type table by id (or_index == 1 requests type_info_base unwrapping).
 	dyn_ti: bool,
+	// `#branch_location`: the value is the Source_Code_Location of the branch
+	// statement that ran the enclosing defer, resolved at emission from
+	// Procedure.branch_line_starts and the emitter's branch position.
+	is_branch_location: bool,
 	unary_op: Unary_Op,
 	binary_op: Binary_Op,
 	left: ^Expr,
@@ -233,6 +237,11 @@ Procedure :: struct {
 	asm_consts: [dynamic]Asm_Const,
 	// Procedures named by `call` instructions in the asm body.
 	asm_call_targets: [dynamic]Asm_Call_Target,
+	// `#branch_location` used in this procedure: the file path and its line
+	// table (owned copies), so the emitter can resolve the branch statement's
+	// line and column. Empty when the procedure does not use it.
+	branch_file:         []u8,
+	branch_line_starts:  []int,
 	locals: [dynamic]Local,
 	// Local index -> global index for @static locals in this procedure.
 	static_globals: map[int]int,
@@ -376,6 +385,24 @@ Program :: struct {
 	generic_types_covered:  map[int]bool,
 }
 
+// line_col_from_starts resolves a byte offset to 1-based line/column against a
+// file's line-start table (source.location without the File).
+line_col_from_starts :: proc(starts: []int, offset: int) -> (line, col: int) {
+	if len(starts) == 0 {
+		return 1, offset + 1
+	}
+	lo, hi := 0, len(starts)
+	for lo + 1 < hi {
+		mid := (lo + hi) / 2
+		if starts[mid] <= offset {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lo + 1, offset - starts[lo] + 1
+}
+
 destroy_procedure :: proc(p: ^Procedure) {
 	for s in p.stmt_nodes {
 		delete(s.locals)
@@ -401,6 +428,8 @@ destroy_procedure :: proc(p: ^Procedure) {
 	delete(p.exprs)
 	delete(p.returns)
 	delete(p.locals)
+	delete(p.branch_file)
+	delete(p.branch_line_starts)
 	delete(p.defaults)
 	for d in p.default_values {
 		if d.is_context {

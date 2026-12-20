@@ -4153,6 +4153,51 @@ run :: proc() -> int {
 }
 main :: proc() -> int { return run() }'
 
+# #branch_location is the location of the branch that runs the defer, not the
+# defer's own location: each return sees its own line.
+build_and_run branch_location_defer 0 'package main
+returns_at :: proc(early: bool, got: ^i32) -> (expected: i32) {
+	defer got^ = #branch_location.line
+	if early {
+		return #line
+	}
+	return #line
+}
+main :: proc() -> int {
+	got: i32
+	e1 := returns_at(true, &got)
+	if got != e1 { return 1 }
+	e2 := returns_at(false, &got)
+	if got != e2 { return 2 }
+	if e1 == e2 { return 3 }
+	return 0
+}'
+
+build_and_run_ssa branch_location_defer_ssa 0 'package main
+returns_at :: proc(early: bool, got: ^i32) -> (expected: i32) {
+	defer got^ = #branch_location.line
+	if early {
+		return #line
+	}
+	return #line
+}
+main :: proc() -> int {
+	got: i32
+	e1 := returns_at(true, &got)
+	if got != e1 { return 1 }
+	e2 := returns_at(false, &got)
+	if got != e2 { return 2 }
+	if e1 == e2 { return 3 }
+	return 0
+}'
+
+# Outside a defer the directive is rejected, like the oracle.
+expect_reject branch_location_outside_defer "#branch_location may only be used within a 'defer' statement" 'package main
+main :: proc() {
+	x := #branch_location.line
+	_ = x
+}'
+
 # A label on an `if` is in scope in its else branch too.
 build_and_run break_labeled_if_else 3 'package main
 run :: proc() -> int {

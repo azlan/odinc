@@ -140,6 +140,10 @@ Lowerer :: struct {
 	loops:      [dynamic]Loop_Target,
 	// Active defer statements (compile-time stack, mirroring Proc_Builder's).
 	defers:     [dynamic]^checked.Stmt,
+	// `#branch_location`: position of the branch statement whose defers are
+	// being lowered, read by the branch-location expression.
+	branch_pos:       int,
+	branch_pos_valid: bool,
 	// Deferred entries registered by an @(deferred_in) call (e.g. the
 	// mutex_unlock of sync.mutex_guard), keyed by their synthetic defer stmt:
 	// the call's argument values are captured at the call site and replayed
@@ -294,7 +298,17 @@ lower_defer_stmt :: proc(l: ^Lowerer, d: ^checked.Stmt) {
 }
 
 @(private)
-emit_defers_above :: proc(l: ^Lowerer, mark: int) {
+emit_defers_above :: proc(l: ^Lowerer, mark: int, branch_pos: int = -1) {
+	prev_pos := l.branch_pos
+	prev_valid := l.branch_pos_valid
+	if branch_pos >= 0 {
+		l.branch_pos = branch_pos
+		l.branch_pos_valid = true
+	}
+	defer {
+		l.branch_pos = prev_pos
+		l.branch_pos_valid = prev_valid
+	}
 	count := len(l.defers)
 	for i := count - 1; i >= mark; i -= 1 {
 		if l.failed {
@@ -1400,7 +1414,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				}
 				blit(&l.b, addr, l.multi_out, i64(types.size_of(l.tt, ri.type)))
 			}
-			emit_defers_above(l, 0)
+			emit_defers_above(l, 0, stmt.pos)
 			if l.failed || l.terminated {
 				return
 			}
@@ -1411,14 +1425,14 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				lower_sync_named_results(l)
 			}
 			if !l.failed {
-				emit_defers_above(l, 0)
+				emit_defers_above(l, 0, stmt.pos)
 			}
 			if !l.failed && !l.terminated {
 				ret_void(&l.b)
 				l.terminated = true
 			}
 		} else if len(l.pd.returns) == 0 {
-			emit_defers_above(l, 0)
+			emit_defers_above(l, 0, stmt.pos)
 			if !l.failed && !l.terminated {
 				ret_void(&l.b)
 				l.terminated = true
@@ -1438,7 +1452,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					}
 					if is_mem {
 						blit(&l.b, addr, v, i64(types.size_of(l.tt, ri.type)))
-						emit_defers_above(l, 0)
+						emit_defers_above(l, 0, stmt.pos)
 						if l.failed || l.terminated {
 							return
 						}
@@ -1446,14 +1460,14 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					} else {
 						store(&l.b, addr, v)
 						v = load(&l.b, addr, ri.type)
-						emit_defers_above(l, 0)
+						emit_defers_above(l, 0, stmt.pos)
 						if l.failed || l.terminated {
 							return
 						}
 						ret(&l.b, v)
 					}
 				} else {
-					emit_defers_above(l, 0)
+					emit_defers_above(l, 0, stmt.pos)
 					if l.failed || l.terminated {
 						return
 					}
@@ -1469,14 +1483,14 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 				if is_mem {
-					emit_defers_above(l, 0)
+					emit_defers_above(l, 0, stmt.pos)
 					if l.failed || l.terminated {
 						return
 					}
 					ret(&l.b, addr)
 				} else {
 					v := load(&l.b, addr, ri.type)
-					emit_defers_above(l, 0)
+					emit_defers_above(l, 0, stmt.pos)
 					if l.failed || l.terminated {
 						return
 					}
@@ -1591,7 +1605,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			lower_fail(l, "break/continue without a target")
 			return
 		}
-		emit_defers_above(l, target.defer_mark)
+		emit_defers_above(l, target.defer_mark, stmt.pos)
 		if l.failed || l.terminated {
 			return
 		}
@@ -5162,9 +5176,27 @@ lower_caller_location :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if field.name == "file" || field.name == "file_path" {
 			store(&l.b, ptr, const_str(&l.b, field.type, e.string_bytes))
 		} else if field.name == "line" {
-			store(&l.b, ptr, const_int(&l.b, field.type, e.int_value))
+			v := e.int_value
+			if e.is_branch_location {
+				pos := e.pos
+				if l.branch_pos_valid {
+					pos = l.branch_pos
+				}
+				line, _ := checked.line_col_from_starts(l.pd.branch_line_starts, pos)
+				v = u64(line)
+			}
+			store(&l.b, ptr, const_int(&l.b, field.type, v))
 		} else if field.name == "column" {
-			store(&l.b, ptr, const_int(&l.b, field.type, u64(e.or_index)))
+			v := e.or_index
+			if e.is_branch_location {
+				pos := e.pos
+				if l.branch_pos_valid {
+					pos = l.branch_pos
+				}
+				_, col := checked.line_col_from_starts(l.pd.branch_line_starts, pos)
+				v = col
+			}
+			store(&l.b, ptr, const_int(&l.b, field.type, u64(v)))
 		} else if field.name == "procedure" {
 			store(&l.b, ptr, const_str(&l.b, field.type, transmute([]u8)e.loc_proc))
 		}

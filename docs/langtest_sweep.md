@@ -1140,3 +1140,28 @@ Fixes in this round also covered, on the way:
 e2e regressions: `global_pointer_value_and_element_deref`,
 `global_init_mutating_call_dynamic`, `disabled_proc_call_dropped`,
 `procedure_of_specialized`, `intrinsics_concatenate`.
+
+### Round 45 (#branch_location)
+
+`#branch_location` (the `Source_Code_Location` of the branch statement that
+runs the enclosing `defer`) was not lowered at all.
+
+- parser2 lowers `#branch_location` like `#location`, but keeps the file's
+  line table on the call loc; bodies containing it are parsed eagerly like the
+  other location directives;
+- the checker requires it inside a `defer` body (`#branch_location may only be
+  used within a 'defer' statement`, the oracle's message) and records the file
+  path and line table on the checked procedure;
+- the direct emitter and the SSA lowerer set the branch position while
+  emitting deferred statements for returns, `break`/`continue` and
+  or-actions, and resolve the directive's line/column from it (the directive's
+  own position is the fallback for a defer that runs at scope exit). The line
+  table is the one of the file the directive appears in, so a branch from
+  inlined code reports the defer's file - the existing positions are per-file
+  offsets with the same limitation.
+
+`tests/internal/test_branch_location.odin` passes under `odinc test` (the
+package renamed to main for single-file mode) and the merged internal program
+no longer reports the `#branch_location` check error. e2e:
+`branch_location_defer`, `branch_location_defer_ssa`,
+`branch_location_outside_defer`.

@@ -792,7 +792,7 @@ lower_basic_directive_call :: proc(l: ^Lower, callee: ^Node, args: []^Node) -> ^
 			e.type_expr = lower_type(l, args[0])
 		}
 		return e
-	case "file", "line", "column", "procedure", "caller_location", "location", "caller_expression":
+	case "file", "line", "column", "procedure", "caller_location", "location", "caller_expression", "branch_location":
 		return lower_basic_directive(l, callee, args)
 	}
 	return nil
@@ -950,7 +950,7 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 		e.kind = .Int_Literal
 		line, col := lower_line_position(l, n.begin)
 		e.int_value = u64(line if n.text == "line" else col)
-	case "caller_location", "location":
+	case "caller_location", "location", "branch_location":
 		e.kind = .Caller_Location
 		l.helper.has_caller_loc = true
 		line, col := lower_line_position(l, n.begin)
@@ -965,6 +965,12 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 		cl.proc_name = arg_name if arg_name != "" else l.cur_proc_name
 		e.name = cl.proc_name
 		e.pkg = arg_name
+		if n.text == "branch_location" {
+			// The branch that runs the defer is only known at emission; keep
+			// the file's line table so the emitter can resolve its line.
+			cl.is_branch = true
+			cl.line_starts = source.file_line_starts(l.src)
+		}
 		e.call_loc = cl
 	case "caller_expression":
 		e.kind = .String_Literal

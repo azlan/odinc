@@ -221,6 +221,11 @@ Proc_Builder :: struct {
 	jump_fixups: [dynamic]Jump_Fixup,
 	loops: [dynamic]Loop_Target,
 	defers: [dynamic]^checked.Stmt,
+	// `#branch_location`: position of the branch statement whose defers are
+	// currently being emitted. Set around execute_defer by the defer emission
+	// helpers and read by the branch-location expression.
+	branch_pos:       int,
+	branch_pos_valid: bool,
 	stack_depth: int,
 	return_type: types.ID,
 	// Positive byte offsets below rbp for locals and lazily allocated aggregate temps.
@@ -5398,9 +5403,21 @@ emit_caller_location_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	temp_off := alloc_temp(p, scl_size)
 	emit_zero_bytes_at_rbp(p, -i32(temp_off), scl_size)
 	emit_caller_location_string_field(p, expr.string_bytes, -i32(temp_off))
-	mov_r64_imm64(e, .RAX, expr.int_value)
+	line := int(expr.int_value)
+	col := int(expr.or_index)
+	if expr.is_branch_location {
+		// The branch statement's location: the defer emission helpers set the
+		// position around the deferred statements; without one (scope exit)
+		// the directive's own position is the best available answer.
+		pos := expr.pos
+		if p.branch_pos_valid {
+			pos = p.branch_pos
+		}
+		line, col = checked.line_col_from_starts(p.procedure.branch_line_starts, pos)
+	}
+	mov_r64_imm64(e, .RAX, u64(line))
 	mov_m32_r64(e, .RBP, -i32(temp_off) + 16, .RAX)
-	mov_r64_imm64(e, .RAX, u64(expr.or_index))
+	mov_r64_imm64(e, .RAX, u64(col))
 	mov_m32_r64(e, .RBP, -i32(temp_off) + 20, .RAX)
 	proc_bytes := make([]u8, len(expr.loc_proc))
 	copy(proc_bytes, expr.loc_proc)
@@ -10492,7 +10509,7 @@ emit_multi_or_return_check :: proc(p: ^Proc_Builder, call: ^checked.Expr, res_of
 		}
 		assert(tb_idx_m >= 0)
 		target_bm := p.loops[tb_idx_m]
-		emit_defers_above(p, target_bm.defer_mark)
+		emit_defers_above(p, target_bm.defer_mark, call.pos)
 		emit_jmp(p, target_bm.break_label)
 	} else if or_action == 3 {
 		idx_bm := len(p.loops) - 1
@@ -10505,7 +10522,7 @@ emit_multi_or_return_check :: proc(p: ^Proc_Builder, call: ^checked.Expr, res_of
 		}
 		assert(idx_bm >= 0)
 		target_bm2 := p.loops[idx_bm]
-		emit_defers_above(p, target_bm2.defer_mark)
+		emit_defers_above(p, target_bm2.defer_mark, call.pos)
 		emit_jmp(p, target_bm2.continue_label)
 	} else {
 		emit_or_return_error(p, err_type, or_err_index, err_temp_off)
@@ -14203,7 +14220,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					}
 					assert(tb_idx >= 0)
 					target_b := p.loops[tb_idx]
-					emit_defers_above(p, target_b.defer_mark)
+					emit_defers_above(p, target_b.defer_mark, expr.pos)
 					emit_jmp(p, target_b.break_label)
 				} else {
 					idx_b := len(p.loops) - 1
@@ -14218,7 +14235,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					}
 					assert(idx_b >= 0)
 					target_b2 := p.loops[idx_b]
-					emit_defers_above(p, target_b2.defer_mark)
+					emit_defers_above(p, target_b2.defer_mark, expr.pos)
 					emit_jmp(p, target_b2.continue_label)
 				}
 				bind_label(p, ok_label_b)
@@ -14299,7 +14316,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				}
 				assert(t_idx >= 0)
 				target := p.loops[t_idx]
-				emit_defers_above(p, target.defer_mark)
+				emit_defers_above(p, target.defer_mark, expr.pos)
 				emit_jmp(p, target.break_label)
 			} else {
 				idx := len(p.loops) - 1
@@ -14314,7 +14331,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				}
 				assert(idx >= 0)
 				target := p.loops[idx]
-				emit_defers_above(p, target.defer_mark)
+				emit_defers_above(p, target.defer_mark, expr.pos)
 				emit_jmp(p, target.continue_label)
 			}
 			bind_label(p, ok_label)
@@ -16467,9 +16484,20 @@ execute_defer :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 
 // Emit active defers above mark in LIFO order without removing them from the
 // compile-time list. Used by return/break/continue, where emission continues
-// for other control-flow paths.
+// for other control-flow paths. `branch_pos` is the position of the branch
+// statement, read by `#branch_location` (-1 when unknown).
 @(private)
-emit_defers_above :: proc(p: ^Proc_Builder, mark: int) {
+emit_defers_above :: proc(p: ^Proc_Builder, mark: int, branch_pos: int = -1) {
+	prev_pos := p.branch_pos
+	prev_valid := p.branch_pos_valid
+	if branch_pos >= 0 {
+		p.branch_pos = branch_pos
+		p.branch_pos_valid = true
+	}
+	defer {
+		p.branch_pos = prev_pos
+		p.branch_pos_valid = prev_valid
+	}
 	count := len(p.defers)
 	for i := count - 1; i >= mark; i -= 1 {
 		execute_defer(p, p.defers[i])
@@ -18422,7 +18450,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					emit_store_value_via_ptr_slot(p, ret.type, -i32(p.out_ptr_offset), i32(p.return_offsets[i]))
 				}
 			}
-			emit_defers_above(p, 0)
+			emit_defers_above(p, 0, stmt.pos)
 			emit_epilogue(p)
 		} else if p.return_type != types.VOID {
 			if stmt.expr != nil {
@@ -18439,14 +18467,14 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				temp_off := alloc_temp(p, 16)
 				lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 				emit_copy_bytes(e, 16)
-				emit_defers_above(p, 0)
+				emit_defers_above(p, 0, stmt.pos)
 				mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 				mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + 8)
 			} else if ret_kind == .I128 || ret_kind == .U128 || (ret_kind == .Bit_Set && types.size_of(&p.m.program.types, p.return_type) == 16) {
 				temp_off := alloc_temp(p, 16)
 				mov_m64_r64(e, .RBP, -i32(temp_off), .RAX)
 				mov_m64_r64(e, .RBP, -i32(temp_off) + 8, .RDX)
-				emit_defers_above(p, 0)
+				emit_defers_above(p, 0, stmt.pos)
 				mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 				mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + 8)
 			} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix || (ret_kind == .Bit_Set && types.size_of(&p.m.program.types, p.return_type) > 16) {
@@ -18456,13 +18484,13 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					// defers, then return the pointer in rax as SysV requires.
 					mov_r64_m64(e, .RCX, .RBP, -i32(p.sret_offset))
 					emit_copy_bytes(e, size)
-					emit_defers_above(p, 0)
+					emit_defers_above(p, 0, stmt.pos)
 					mov_r64_m64(e, .RAX, .RBP, -i32(p.sret_offset))
 				} else {
 					temp_off := alloc_temp(p, size)
 					lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 					emit_copy_bytes(e, size)
-					emit_defers_above(p, 0)
+					emit_defers_above(p, 0, stmt.pos)
 					classes, words := classify_aggregate(&p.m.program.types, p.return_type)
 					words_map, _, _ := map_aggregate_words(classes, words)
 					for w in 0 ..< words {
@@ -18493,7 +18521,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				} else {
 					movsd_m64_xmm(e, .RBP, -i32(temp_off), .XMM0)
 				}
-				emit_defers_above(p, 0)
+				emit_defers_above(p, 0, stmt.pos)
 				emit_load_float_at_reg(e, ret_kind, .RBP, -i32(temp_off))
 			} else {
 				if is_int_scalar_kind(ret_kind) {
@@ -18501,7 +18529,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				}
 				temp_off := alloc_temp(p, 8)
 				mov_m64_r64(e, .RBP, -i32(temp_off), .RAX)
-				emit_defers_above(p, 0)
+				emit_defers_above(p, 0, stmt.pos)
 				mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 				if is_int_scalar_kind(ret_kind) {
 					emit_normalize_rax(e, ret_kind)
@@ -18513,7 +18541,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				}
 			}
 		} else {
-			emit_defers_above(p, 0)
+			emit_defers_above(p, 0, stmt.pos)
 		}
 		emit_epilogue(p)
 
@@ -19273,7 +19301,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		}
 		assert(break_idx >= 0)
 		target := p.loops[break_idx]
-		emit_defers_above(p, target.defer_mark)
+		emit_defers_above(p, target.defer_mark, stmt.pos)
 		emit_jmp(p, target.break_label)
 
 	case .Continue:
@@ -19293,7 +19321,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		}
 		assert(idx >= 0)
 		target := p.loops[idx]
-		emit_defers_above(p, target.defer_mark)
+		emit_defers_above(p, target.defer_mark, stmt.pos)
 		emit_jmp(p, target.continue_label)
 	}
 }
