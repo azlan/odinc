@@ -11017,6 +11017,30 @@ complex_component_op :: proc(l: ^Lowerer, word: Inst_Kind, elem: types.ID, a, b:
 lower_complex_construct :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	base := resolve_distinct_type(l.tt, e.type)
 	k := types.kind_of(l.tt, base)
+	if k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 {
+		// Quaternions are stored [i, j, k, real] (the direct emitter's
+		// layout): the constructor's first argument is the real part.
+		elem := types.elem_of(l.tt, base)
+		esize := types.size_of(l.tt, elem)
+		buf := alloca(&l.b, e.type)
+		mem_zero(&l.b, buf, i64(types.size_of(l.tt, e.type)))
+		for i in 0 ..< 4 {
+			if i >= len(e.args) || e.args[i] == nil {
+				continue
+			}
+			v := lower_expr(l, e.args[i])
+			if l.failed {
+				return INVALID_VALUE
+			}
+			v = convert_component(l, v, e.args[i].type, elem)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			slot := i == 0 ? 3 : i - 1
+			store(&l.b, field_ptr(&l.b, buf, slot * esize, types.add_pointer(l.tt, elem)), v)
+		}
+		return buf
+	}
 	if k != .Complex64 && k != .Complex128 {
 		lower_failf(l, "complex construction of unsupported type %s", types.name_of(l.tt, e.type))
 		return INVALID_VALUE
