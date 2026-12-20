@@ -3540,7 +3540,7 @@ lower_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value
 	}
 	k := types.kind_of(l.tt, make_base)
 	if k == .Map {
-		value = lower_make_map(l, e, info)
+		value = lower_make_map(l, len(e.args) > 0 ? e.args[0] : nil, info)
 		return value, want_err ? zero_value(l, err_t) : INVALID_VALUE
 	}
 	if !info.available {
@@ -3676,13 +3676,14 @@ lower_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value
 	return make_pair(&l.b, e.type, lo, hi), err
 }
 
-// lower_make_map lowers `make(map[K]V[, allocator])` exactly like the direct
-// emitter: a zeroed 32-byte Raw_Map header ({data, len, allocator}) whose
-// allocator fields come from the explicit allocator argument or the context
-// allocator, returned by address. Without an available allocator the header
-// stays zeroed (the direct emitter's behavior too).
+// lower_make_map lowers `make(map[K]V[, allocator])` (and a map literal's
+// header) exactly like the direct emitter: a zeroed 32-byte Raw_Map header
+// ({data, len, allocator}) whose allocator fields come from the explicit
+// allocator argument or the context allocator, returned by address. Without
+// an available allocator the header stays zeroed (the direct emitter's
+// behavior too).
 @(private)
-lower_make_map :: proc(l: ^Lowerer, e: ^checked.Expr, info: Allocator_Info) -> Value_ID {
+lower_make_map :: proc(l: ^Lowerer, alloc_expr: ^checked.Expr, info: Allocator_Info) -> Value_ID {
 	tt := l.tt
 	hdr := alloca_raw(&l.b, 32, 8)
 	mem_zero(&l.b, hdr, 32)
@@ -3691,12 +3692,12 @@ lower_make_map :: proc(l: ^Lowerer, e: ^checked.Expr, info: Allocator_Info) -> V
 	}
 	proc_v: Value_ID
 	data_v: Value_ID
-	if len(e.args) > 0 && e.args[0] != nil {
-		av := lower_expr(l, e.args[0])
+	if alloc_expr != nil {
+		av := lower_expr(l, alloc_expr)
 		if l.failed {
 			return INVALID_VALUE
 		}
-		if value_class(tt, e.args[0].type) != .Mem {
+		if value_class(tt, alloc_expr.type) != .Mem {
 			lower_fail(l, "make of a map with a non-address allocator")
 			return INVALID_VALUE
 		}
@@ -4182,6 +4183,60 @@ lower_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (val
 	// The append expression's value is the number of elements appended
 	// (the direct emitter's RAX), not the allocator error.
 	return write_count, err
+}
+
+// lower_append_one appends one already-lowered element to the dynamic header
+// at hdr without growing: the caller guarantees the capacity (a dynamic
+// literal's header is made with room for every element). The element is
+// stored after the current length, which is then bumped.
+@(private)
+lower_append_one :: proc(l: ^Lowerer, hdr: Value_ID, v: Value_ID, elem_type: types.ID) {
+	int_ty := types.add_pointer(l.tt, types.INT)
+	data := load(&l.b, field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	length := load(&l.b, field_ptr(&l.b, hdr, 8, int_ty), types.INT)
+	elem_size := max(types.size_of(l.tt, elem_type), 1)
+	dst := elem_ptr(&l.b, data, length, elem_size, 0, types.add_pointer(l.tt, elem_type))
+	if value_class(l.tt, elem_type) == .Mem {
+		blit(&l.b, dst, v, i64(elem_size))
+	} else {
+		store(&l.b, dst, v)
+	}
+	store(&l.b, field_ptr(&l.b, hdr, 8, int_ty), add(&l.b, types.INT, length, const_int(&l.b, types.INT, 1)))
+}
+
+// lower_dynamic_literal lowers `[dynamic]T{a, b, ...}`: a dynamic header made
+// empty with capacity len(args) (so no append grows), then one element append
+// per argument - the append-form equivalent of the direct emitter's
+// make(n, n) plus array copy. The value is the header address.
+@(private)
+lower_dynamic_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	base := resolve_distinct_type(l.tt, e.type)
+	if types.kind_of(l.tt, base) != .Dynamic || types.info_of(l.tt, base).is_fixed_cap {
+		lower_fail(l, "dynamic literal of an unsupported type")
+		return INVALID_VALUE
+	}
+	// make(T, 0, len(args)): the header starts empty with room for every
+	// element.
+	len_lit := checked.Expr{kind = .Int_Literal, type = types.INT, int_value = 0}
+	cap_lit := checked.Expr{kind = .Int_Literal, type = types.INT, int_value = u64(len(e.args))}
+	make_expr := checked.Expr{kind = .Make, type = e.type, pos = e.pos, left = &len_lit, right = &cap_lit}
+	hdr := lower_make(l, &make_expr)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	elem_type := types.elem_of(l.tt, base)
+	for arg in e.args {
+		v := lower_expr(l, arg)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		v = convert_value(l, v, arg.type, elem_type)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		lower_append_one(l, hdr, v, elem_type)
+	}
+	return hdr
 }
 
 // lower_atomic lowers one atomic intrinsic. or_index selects the operation
@@ -4835,6 +4890,12 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Set_Literal:
 		return lower_set_literal(l, e)
+
+	case .Map_Literal:
+		return lower_map_literal(l, e)
+
+	case .Dynamic_Literal:
+		return lower_dynamic_literal(l, e)
 
 	case .Clear:
 		if e.or_index == 1 {
@@ -8522,18 +8583,34 @@ lower_map_index_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return phi(&l.b, types.RAWPTR, []Value_ID{r.value, missing}, []Block_ID{val_end, miss_end})
 }
 
-// lower_map_insert lowers `m[k] = v` through the set helper.
+// lower_map_set_core inserts one already-lowered key/value pair into the map
+// header at map_v through the set helper: the common part of `m[k] = v` and a
+// map literal entry.
 @(private)
-lower_map_insert :: proc(l: ^Lowerer, lhs: ^checked.Expr, rhs: ^checked.Expr) -> bool {
+lower_map_set_core :: proc(l: ^Lowerer, base_map: types.ID, map_v, key_v, val_v: Value_ID) -> bool {
 	tt := l.tt
-	base_map := map_base_type(l, lhs.left.type)
-	if types.kind_of(tt, base_map) != .Map {
-		return false
-	}
 	minfo := types.info_of(tt, base_map)
 	setter := find_proc_by_base(l, "__dynamic_map_set_without_hash")
 	if setter < 0 {
 		lower_fail(l, "map set helper not found")
+		return false
+	}
+	key_addr := typed_temp(l, minfo.key_elem)
+	store_typed(l, key_addr, key_v, minfo.key_elem)
+	val_addr := typed_temp(l, minfo.elem)
+	store_typed(l, val_addr, val_v, minfo.elem)
+	info := map_info(&l.b, types.RAWPTR, base_map)
+	loc := typed_temp(l, types.CALLER_LOCATION)
+	mem_zero(&l.b, loc, i64((types.size_of(tt, types.CALLER_LOCATION) + 7) &~ 7))
+	_, _ = call_helper(l, setter, []Value_ID{map_v, info, key_addr, val_addr, loc})
+	return !l.failed
+}
+
+// lower_map_insert lowers `m[k] = v` through the set helper.
+@(private)
+lower_map_insert :: proc(l: ^Lowerer, lhs: ^checked.Expr, rhs: ^checked.Expr) -> bool {
+	base_map := map_base_type(l, lhs.left.type)
+	if types.kind_of(l.tt, base_map) != .Map {
 		return false
 	}
 	// Evaluation order mirrors the direct emitter: map, key, value.
@@ -8541,23 +8618,45 @@ lower_map_insert :: proc(l: ^Lowerer, lhs: ^checked.Expr, rhs: ^checked.Expr) ->
 	if l.failed {
 		return false
 	}
-	key_addr := typed_temp(l, minfo.key_elem)
 	kv := lower_expr(l, lhs.right)
 	if l.failed {
 		return false
 	}
-	store_typed(l, key_addr, kv, minfo.key_elem)
-	val_addr := typed_temp(l, minfo.elem)
 	vv := lower_expr(l, rhs)
 	if l.failed {
 		return false
 	}
-	store_typed(l, val_addr, vv, minfo.elem)
-	info := map_info(&l.b, types.RAWPTR, base_map)
-	loc := typed_temp(l, types.CALLER_LOCATION)
-	mem_zero(&l.b, loc, i64((types.size_of(tt, types.CALLER_LOCATION) + 7) &~ 7))
-	_, _ = call_helper(l, setter, []Value_ID{map_v, info, key_addr, val_addr, loc})
-	return !l.failed
+	return lower_map_set_core(l, base_map, map_v, kv, vv)
+}
+
+// lower_map_literal lowers `map[K]V{k = v, ...}`: the make header (zeroed,
+// carrying the context allocator) and one set-helper call per entry, exactly
+// like the direct emitter's emit_map_literal. The value is the header address.
+@(private)
+lower_map_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	base_map := map_base_type(l, e.type)
+	if types.kind_of(l.tt, base_map) != .Map {
+		lower_fail(l, "map literal of a non-map type")
+		return INVALID_VALUE
+	}
+	hdr := lower_make_map(l, nil, allocator_info(l))
+	if l.failed {
+		return INVALID_VALUE
+	}
+	for i := 0; i + 1 < len(e.args); i += 2 {
+		key_v := lower_expr(l, e.args[i])
+		if l.failed {
+			return INVALID_VALUE
+		}
+		val_v := lower_expr(l, e.args[i + 1])
+		if l.failed {
+			return INVALID_VALUE
+		}
+		if !lower_map_set_core(l, base_map, hdr, key_v, val_v) {
+			return INVALID_VALUE
+		}
+	}
+	return hdr
 }
 
 // lower_map_delete lowers `delete(m, k)` (a Clear with or_index 1).

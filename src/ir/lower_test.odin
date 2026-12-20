@@ -3804,6 +3804,81 @@ main :: proc() -> int {
 	return 42
 }`,
 	},
+	{
+		// Map literals: three entries inserted by the set helper, the empty
+		// literal (a zeroed header carrying the context allocator), lookups
+		// after the literal, and a string-keyed literal walked by For_Map.
+		"map_literal",
+		`package main
+literal3 :: #force_no_inline proc() -> int {
+	m := map[int]int{1 = 10, 2 = 20, 3 = 30}
+	if len(m) != 3 { return 1 }
+	if m[1] != 10 { return 2 }
+	if m[2] != 20 { return 3 }
+	if m[3] != 30 { return 4 }
+	if m[4] != 0 { return 5 }
+	return 42
+}
+empty_lit :: #force_no_inline proc() -> int {
+	m := map[int]int{}
+	if len(m) != 0 { return 1 }
+	m[7] = 70
+	if m[7] != 70 { return 2 }
+	if len(m) != 1 { return 3 }
+	return 42
+}
+lookup_after :: #force_no_inline proc() -> int {
+	m := map[string]int{"a" = 1, "bb" = 2, "ccc" = 3}
+	if m["bb"] != 2 { return 1 }
+	total := 0
+	for k, v in m { total += len(k) + v }
+	if total != 12 { return 2 }
+	return 42
+}
+main :: proc() -> int {
+	if r := literal3(); r != 42 { return r }
+	if r := empty_lit(); r != 42 { return 100 + r }
+	if r := lookup_after(); r != 42 { return 200 + r }
+	return 42
+}`,
+	},
+	{
+		// Dynamic array literals: a header made with exact capacity, then one
+		// element append each; len, indexing and a later append (which grows)
+		// read the same header. Aggregate and string elements stage as
+		// memory objects and pairs. The context mention keeps the runtime
+		// Context type in the program: without it the allocator lookup is
+		// unavailable and make falls back (a pre-existing limitation).
+		"dynamic_literal",
+		`#+feature dynamic-literals
+package main
+P :: struct { x, y: int }
+dyn_elems :: #force_no_inline proc() -> int {
+	_ = context.allocator
+	d := [dynamic]int{4, 5, 6}
+	if len(d) != 3 { return 1 }
+	if d[0] != 4 || d[1] != 5 || d[2] != 6 { return 2 }
+	append(&d, 7)
+	if len(d) != 4 { return 3 }
+	if d[3] != 7 { return 4 }
+	return 42
+}
+dyn_aggs :: #force_no_inline proc() -> int {
+	_ = context.allocator
+	ps := [dynamic]P{{1, 2}, {3, 4}}
+	if len(ps) != 2 { return 1 }
+	if ps[0].x != 1 || ps[0].y != 2 { return 2 }
+	if ps[1].x != 3 || ps[1].y != 4 { return 3 }
+	s := [dynamic]string{"x", "yz"}
+	if len(s) != 2 || len(s[0]) != 1 || len(s[1]) != 2 { return 4 }
+	return 42
+}
+main :: proc() -> int {
+	if r := dyn_elems(); r != 42 { return r }
+	if r := dyn_aggs(); r != 42 { return 100 + r }
+	return 42
+}`,
+	},
 }
 
 @(test)
