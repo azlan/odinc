@@ -12579,6 +12579,27 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A defer before a diverging call at the end of the scope never runs: the
+# reference reports it instead of silently dropping it.
+expect_reject unreachable_defer "Unreachable defer statement" 'package main
+dummy :: proc() {}
+f :: proc() {
+	defer dummy()
+	x := 1
+	_ = x
+	unreachable()
+}
+main :: proc() { f() }'
+
+expect_reject unreachable_deferred_call "Unreachable deferred procedure call" 'package main
+@(deferred_out = finish)
+start :: proc(x: int) -> int { return x }
+finish :: proc(_: int) {}
+main :: proc() {
+	_ = start(1)
+	unreachable()
+}'
+
 # type_soa_field_sizes has one entry per column, `#soa_split` fields and
 # array elements expanded.
 build_and_run soa_field_sizes_split 42 'package main

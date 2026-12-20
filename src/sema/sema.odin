@@ -35165,6 +35165,122 @@ check_unused_single_decl :: proc(c: ^Checker, stmts: []^ast.Stmt) -> bool {
 	return ok
 }
 
+// expr_diverges reports whether an expression never transfers control back:
+// a panic/unreachable (lowered to Panic) or a call to a `-> !` procedure.
+@(private)
+expr_diverges :: proc(c: ^Checker, e: ^checked.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	#partial switch e.kind {
+	case .Panic:
+		return true
+	case .Call:
+		if e.callee >= 0 && e.callee < len(c.program.procs) {
+			return c.program.procs[e.callee].is_never
+		}
+	}
+	return false
+}
+
+@(private)
+expr_contains_deferred_call :: proc(c: ^Checker, e: ^checked.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Call && e.callee >= 0 && e.callee < len(c.program.procs) && c.program.procs[e.callee].deferred_kind != .None {
+		return true
+	}
+	if expr_contains_deferred_call(c, e.left) || expr_contains_deferred_call(c, e.right) {
+		return true
+	}
+	for a in e.args {
+		if expr_contains_deferred_call(c, a) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+stmt_contains_deferred_call :: proc(c: ^Checker, s: ^checked.Stmt) -> bool {
+	if s == nil {
+		return false
+	}
+	if expr_contains_deferred_call(c, s.expr) || expr_contains_deferred_call(c, s.lhs) {
+		return true
+	}
+	for e in s.exprs {
+		if expr_contains_deferred_call(c, e) {
+			return true
+		}
+	}
+	for e in s.lhs_list {
+		if expr_contains_deferred_call(c, e) {
+			return true
+		}
+	}
+	return false
+}
+
+// stmt_stops_defer_search mirrors the reference: a statement that opens its own
+// scope (or exits this one) ends the backward search for defers made
+// unreachable by a diverging call at the end of the statement list.
+@(private)
+stmt_stops_defer_search :: proc(s: ^checked.Stmt) -> bool {
+	if s == nil {
+		return false
+	}
+	#partial switch s.kind {
+	case .Block, .If, .For, .For_Map, .For_String, .Switch, .Return, .Break, .Continue, .Fallthrough:
+		return true
+	case .Expr:
+		if s.expr == nil {
+			return false
+		}
+		#partial switch s.expr.kind {
+		case .Or_Return, .Or_Break, .Or_Continue:
+			return true
+		}
+	case .Assign, .Multi_Assign:
+		return s.or_action != 0
+	}
+	return false
+}
+
+// check_unreachable_defers reports a defer (or a call whose result is consumed
+// by an @(deferred_*) procedure) that sits before a diverging call ending the
+// statement list: the scope can only be left by diverging, so the deferred
+// call never runs.
+@(private)
+check_unreachable_defers :: proc(c: ^Checker, stmts: []^checked.Stmt) -> bool {
+	if len(stmts) == 0 {
+		return true
+	}
+	last := stmts[len(stmts) - 1]
+	if last == nil || last.kind != .Expr || !expr_diverges(c, last.expr) {
+		return true
+	}
+	ok := true
+	for j := len(stmts) - 2; j >= 0; j -= 1 {
+		s := stmts[j]
+		if s == nil {
+			continue
+		}
+		if stmt_stops_defer_search(s) {
+			break
+		}
+		if s.kind == .Defer {
+			diag.add(c.diags, s.pos, "Unreachable defer statement due to diverging procedure call at the end of the current scope")
+			ok = false
+		} else if stmt_contains_deferred_call(c, s) {
+			diag.add(c.diags, s.pos, "Unreachable deferred procedure call due to a diverging procedure call at the end of the current scope")
+			ok = false
+		}
+	}
+	return ok
+}
+
 check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bool) {
 	scopes_push(&c.scopes)
 	// Odin scopes `context` assignments to their block: save the implicit
@@ -35209,6 +35325,10 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 			delete(out)
 			return nil, false
 		}
+		if !check_unreachable_defers(c, out) {
+			delete(out)
+			return nil, false
+		}
 		return out, true
 	}
 	capacity_cb := len(ast_stmts) + 2 + 4 * len(c.ctx_saves)
@@ -35246,6 +35366,10 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 	}
 	scopes_pop(&c.scopes)
 	if !ok {
+		delete(out)
+		return nil, false
+	}
+	if !check_unreachable_defers(c, out[:]) {
 		delete(out)
 		return nil, false
 	}
@@ -44620,6 +44744,9 @@ types.add_alias(&program.types, cd.name, tid)
 				continue
 			}
 			append_fast(&c.procedure.stmts, cs)
+		}
+		if !check_unreachable_defers(&c, c.procedure.stmts[:]) {
+			c.ok = false
 		}
 
 		if c.const_env != nil {
