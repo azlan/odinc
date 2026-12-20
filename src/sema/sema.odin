@@ -15802,6 +15802,10 @@ expr_text :: proc(e: ^ast.Expr) -> string {
 	}
 	#partial switch e.kind {
 	case .Ident:
+		// Flattened intrinsic callees carry an internal "__builtin$" prefix.
+		if strings.has_prefix(e.name, "__builtin$") {
+			return e.name[len("__builtin$"):]
+		}
 		return e.name
 	case .Field:
 		if e.left != nil {
@@ -15809,6 +15813,10 @@ expr_text :: proc(e: ^ast.Expr) -> string {
 		}
 		return e.name
 	case .Index:
+		if len(e.args) > 0 {
+			// Matrix index: `m[row, column]`.
+			return fmt.tprintf("%s[%s, %s]", expr_text(e.left), expr_text(e.right), expr_text(e.args[0]))
+		}
 		return fmt.tprintf("%s[%s]", expr_text(e.left), expr_text(e.right))
 	case .Deref:
 		return fmt.tprintf("%s^", expr_text(e.left))
@@ -15837,13 +15845,20 @@ expr_text :: proc(e: ^ast.Expr) -> string {
 		strings.write_byte(&b, '}')
 		return strings.to_string(b)
 	case .Call:
-		if e.name != "" {
+		callee := ""
+		if e.left != nil {
+			callee = expr_text(e.left)
+		}
+		if callee == "" {
+			callee = e.name
+		}
+		if callee != "" {
 			args := make([dynamic]string, 0, len(e.args))
 			defer delete(args)
 			for a in e.args {
 				append(&args, expr_text(a))
 			}
-			return fmt.tprintf("%s(%s)", e.name, strings.join(args[:], ", "))
+			return fmt.tprintf("%s(%s)", callee, strings.join(args[:], ", "))
 		}
 	case .Int_Literal:
 		return fmt.tprintf("%d", e.int_value)
@@ -21325,8 +21340,33 @@ static_global_init_from_expr :: proc(c: ^Checker, gi: int, expr: ^ast.Expr, type
 	return false
 }
 
+// index_base_is_map reports whether an index expression reads a map element
+// (the map itself, or a pointer to it).
 @(private)
-is_lvalue :: proc(e: ^checked.Expr) -> bool {
+index_base_is_map :: proc(tt: ^types.Table, e: ^checked.Expr) -> bool {
+	if e == nil || e.kind != .Index || e.left == nil {
+		return false
+	}
+	lt := e.left.type
+	for types.is_distinct(tt, lt) {
+		lt = types.elem_of(tt, lt)
+	}
+	if types.kind_of(tt, lt) == .Pointer {
+		lt = types.elem_of(tt, lt)
+		for types.is_distinct(tt, lt) {
+			lt = types.elem_of(tt, lt)
+		}
+	}
+	return types.kind_of(tt, lt) == .Map
+}
+
+// is_place mirrors the reference's Addressing_Variable family: an expression
+// with storage that selections can propagate through. A map element is not a
+// place (it is a copy), even though a map index is an assignment target of its
+// own (see is_lvalue); indexing memory a value points at (slice, dynamic array,
+// multi-pointer) always yields a place.
+@(private)
+is_place :: proc(tt: ^types.Table, e: ^checked.Expr) -> bool {
 	if e == nil {
 		return false
 	}
@@ -21336,13 +21376,78 @@ is_lvalue :: proc(e: ^checked.Expr) -> bool {
 		return false
 	}
 	#partial switch e.kind {
-	case .Local, .Global, .Field, .Index, .Swizzle:
+	case .Local, .Global:
 		return true
 	case .Deref:
 		// A load intrinsic's result is a value, not a place.
 		return !e.is_load_result
+	case .Field:
+		if e.left == nil {
+			return false
+		}
+		// A field selected through a pointer is implicitly dereferenced.
+		ek_f := types.kind_of(tt, e.left.type)
+		if ek_f == .Pointer || ek_f == .Soa_Pointer {
+			return true
+		}
+		if index_base_is_map(tt, e.left) {
+			return false
+		}
+		return is_place(tt, e.left)
+	case .Index:
+		if e.left == nil {
+			return false
+		}
+		if index_base_is_map(tt, e) {
+			return false
+		}
+		if types.kind_of(tt, e.left.type) == .Pointer || types.kind_of(tt, e.left.type) == .Soa_Pointer {
+			return true
+		}
+		#partial switch types.kind_of(tt, e.left.type) {
+		case .Slice, .Multi_Pointer:
+			// These index into memory the value points at.
+			return true
+		case .Dynamic:
+			// A fixed-capacity dynamic array stores its elements inline, like
+			// an array; a plain dynamic array's data pointer is in the value.
+			if types.info_of(tt, e.left.type).is_fixed_cap {
+				return is_place(tt, e.left)
+			}
+			return true
+		case .Soa:
+			// A #soa slice/dynamic array's element is addressable through the
+			// columns; a fixed (or fixed-capacity) #soa array is inline.
+			sk := types.info_of(tt, e.left.type).soa_kind
+			if sk == 2 || sk == 3 {
+				return true
+			}
+			return is_place(tt, e.left)
+		case .Array, .Simd, .Matrix, .String:
+			return is_place(tt, e.left)
+		}
+		return false
+	case .Swizzle:
+		if len(e.args) == 0 {
+			return false
+		}
+		return is_place(tt, e.args[0])
 	}
 	return false
+}
+
+@(private)
+is_lvalue :: proc(tt: ^types.Table, e: ^checked.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	// A map element is an assignment target (a map set) even though it is not
+	// a place; whether the map expression itself is a value is checked by
+	// classify_map_assign.
+	if e.kind == .Index && index_base_is_map(tt, e) {
+		return true
+	}
+	return is_place(tt, e)
 }
 
 // soa_column_base_is_addressable reports whether an #soa value's storage can be
@@ -27986,6 +28091,11 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 			diag.add(c.diags, e.pos, "Cannot take the pointer address of '%s' which is a '#soa_split' field of an #soa element", expr_text(e.left))
 			return nil
 		}
+		if operand.kind == .Swizzle && len(operand.indices) > 1 {
+			// A multi-lane swizzle is an intermediate array value, not a place.
+			diag.add(c.diags, e.pos, "Cannot take the pointer address of '%s' which is a swizzle intermediate array value", expr_text(e.left))
+			return nil
+		}
 		if imm_name, imm := immutable_root(c, operand); imm {
 			diag.add(c.diags, e.pos, "Cannot take the pointer address of '%s'", imm_name)
 			return nil
@@ -28002,8 +28112,8 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 				}
 			}
 		}
-		if !is_lvalue(operand) && operand.kind != .Array_Literal && operand.kind != .Struct_Literal && operand.kind != .Set_Literal && operand.kind != .Type_Assert && !allow_zero_addr && !allow_conv_addr {
-diag.add(c.diags, e.pos, "cannot take the address of this expression")
+		if !is_lvalue(&c.program.types, operand) && operand.kind != .Array_Literal && operand.kind != .Struct_Literal && operand.kind != .Set_Literal && operand.kind != .Type_Assert && !allow_zero_addr && !allow_conv_addr {
+			diag.add(c.diags, e.pos, "Cannot take the pointer address of '%s'", expr_text(e.left))
 			return nil
 		}
 
@@ -38000,59 +38110,34 @@ enum_index_expr :: proc(tt: ^types.Table, key_enum: types.ID, idx_name: string, 
 	return conv
 }
 
-// assign_target_map_rvalue reports whether an assignment target reads through
-// a map index whose value is an rvalue: `m[k] = v` is a map set, but
-// `m[k].field = v`, `m[k][i] = v` (and a set through a map index that is
-// itself an rvalue) are rejected, like the oracle.
-@(private)
-assign_target_map_rvalue :: proc(c: ^Checker, e: ^checked.Expr) -> bool {
-	x := e
-	outermost := true
-	for x != nil {
-		#partial switch x.kind {
-		case .Field:
-			outermost = false
-			x = x.left
-		case .Index:
-			if x.left == nil {
-				return false
-			}
-			lt := strip_distinct_id(&c.program.types, x.left.type)
-			if types.kind_of(&c.program.types, lt) == .Map {
-				if !outermost {
-					return true
-				}
-				// A map set is fine only when the map itself is addressable,
-				// i.e. its expression does not read out of another map.
-				return map_operand_rvalue(c, x.left)
-			}
-			outermost = false
-			x = x.left
-		case:
-			return false
-		}
-	}
-	return false
-}
+// What makes a map assignment invalid, mirroring the reference's two
+// diagnostics: writing through a map value that is not a place loses the set
+// (the map header is a copy), and selecting a field of a map element reads a
+// copy of the element. `m[k] = v` itself is a valid map set.
+Map_Assign_Kind :: enum { None, Map_Value, Struct_Field }
 
 @(private)
-map_operand_rvalue :: proc(c: ^Checker, e: ^checked.Expr) -> bool {
-	x := e
-	for x != nil {
-		#partial switch x.kind {
-		case .Field:
-			x = x.left
-		case .Index:
-			if x.left == nil {
-				return false
-			}
-			lt := strip_distinct_id(&c.program.types, x.left.type)
-			return types.kind_of(&c.program.types, lt) == .Map
-		case:
-			return false
-		}
+classify_map_assign :: proc(c: ^Checker, e: ^checked.Expr) -> Map_Assign_Kind {
+	if e == nil {
+		return .None
 	}
-	return false
+	if e.kind == .Index && index_base_is_map(&c.program.types, e) {
+		// The map element itself is the target. A map set needs the map
+		// expression to be a place (or a pointer): a map read out of a value
+		// is a copy, so the set would be lost.
+		if is_place(&c.program.types, e.left) {
+			return .None
+		}
+		lt := strip_distinct_id(&c.program.types, e.left.type)
+		if types.kind_of(&c.program.types, lt) == .Pointer {
+			return .None
+		}
+		return .Map_Value
+	}
+	if e.kind == .Field && e.left != nil && e.left.kind == .Index && index_base_is_map(&c.program.types, e.left) {
+		return .Struct_Field
+	}
+	return .None
 }
 
 // immutable_root reports the loop-variable local an expression assigns to or
@@ -38775,12 +38860,16 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 						return nil, false
 					}
 				}
-				if assign_target_map_rvalue(c, lhs) {
-					diag.add(c.diags, a.pos, "Cannot assign to the value of a map")
+				#partial switch classify_map_assign(c, lhs) {
+				case .Map_Value:
+					diag.add(c.diags, a.pos, "Cannot assign to the value of a map '%s'", expr_text(a))
+					return nil, false
+				case .Struct_Field:
+					diag.add(c.diags, a.pos, "Cannot assign to struct field '%s' in map", expr_text(a))
 					return nil, false
 				}
-				if !is_lvalue(lhs) {
-					diag.add(c.diags, a.pos, "expression is not assignable")
+				if !is_lvalue(&c.program.types, lhs) {
+					diag.add(c.diags, a.pos, "Cannot assign to '%s'", expr_text(a))
 					return nil, false
 				}
 				if lhs.kind == .Index && types.kind_of(&c.program.types, lhs.left.type) == .String {
@@ -38870,18 +38959,22 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 				return nil, false
 			}
 		}
-		if assign_target_map_rvalue(c, lhs) {
-			diag.add(c.diags, stmt.lhs.pos, "Cannot assign to the value of a map")
+		#partial switch classify_map_assign(c, lhs) {
+		case .Map_Value:
+			diag.add(c.diags, stmt.lhs.pos, "Cannot assign to the value of a map '%s'", expr_text(stmt.lhs))
+			return nil, false
+		case .Struct_Field:
+			diag.add(c.diags, stmt.lhs.pos, "Cannot assign to struct field '%s' in map", expr_text(stmt.lhs))
 			return nil, false
 		}
-		if !is_lvalue(lhs) {
+		if !is_lvalue(&c.program.types, lhs) {
 if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ident && stmt.lhs.left.name == "context" {
 				if stmt.expr != nil {
 					_ = check_expr(c, stmt.expr, false)
 				}
 				return new_stmt(c, .Block, stmt.pos), true
 			}
-			diag.add(c.diags, stmt.lhs.pos, "expression is not assignable")
+			diag.add(c.diags, stmt.lhs.pos, "Cannot assign to '%s'", expr_text(stmt.lhs))
 			return nil, false
 		}
 		if lhs.kind == .Index && types.kind_of(&c.program.types, lhs.left.type) == .String {

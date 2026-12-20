@@ -2657,7 +2657,7 @@ main :: proc() -> int {
 	return x
 }'
 
-expect_reject address_of_rvalue "cannot take the address" 'package main
+expect_reject address_of_rvalue "Cannot take the pointer address" 'package main
 main :: proc() -> int {
 	p := &1
 	return 0
@@ -15709,14 +15709,14 @@ main :: proc() -> int {
 	return 42
 }'
 
-expect_reject map_nested_index_assign "Cannot assign to the value of a map" 'package main
+expect_reject map_nested_index_assign "Cannot assign to 'm\\[0\\]\\[1\\]'" 'package main
 main :: proc() {
 	m := map[int][3]int{}
 	defer delete(m)
 	m[0][1] = 2
 }'
 
-expect_reject map_field_assign "Cannot assign to the value of a map" 'package main
+expect_reject map_field_assign "Cannot assign to struct field" 'package main
 S :: struct { x: int }
 main :: proc() {
 	m := map[int]S{}
@@ -21142,6 +21142,106 @@ Y :: A(2)
 main :: proc() {
 	y: Y
 	if len(y.items) != 2 { os.exit(1) }
+}'
+
+# Selecting a field, index or swizzle out of a value (a call result) is a value,
+# not a place: the reference rejects assigning to or addressing it. Indexing a
+# slice field stays addressable (the slice points at memory) and a field of
+# pointer type is implicitly dereferenced, so both remain legal.
+expect_reject rvalue_field_assign "Cannot assign to 'f().a'" 'package main
+S :: struct { a: int }
+f :: proc() -> S { return S{} }
+main :: proc() { f().a = 5 }'
+
+expect_reject rvalue_nested_field_assign "Cannot assign to 'f().b.c'" 'package main
+S2 :: struct { c: int }
+S :: struct { b: S2 }
+f :: proc() -> S { return S{} }
+main :: proc() { f().b.c = 5 }'
+
+expect_reject rvalue_field_address "Cannot take the pointer address of 'f().a'" 'package main
+S :: struct { a: int }
+f :: proc() -> S { return S{} }
+main :: proc() { p := &f().a; _ = p }'
+
+expect_reject rvalue_index_assign "Cannot assign to 'f()\\[0\\]'" 'package main
+f :: proc() -> [4]int { return [4]int{} }
+main :: proc() { f()[0] = 5 }'
+
+expect_reject rvalue_array_field_index_assign "Cannot assign to 'f().s\\[0\\]'" 'package main
+S :: struct { s: [4]int }
+f :: proc() -> S { return S{} }
+main :: proc() { f().s[0] = 5 }'
+
+expect_reject rvalue_map_field_index_assign "Cannot assign to the value of a map" 'package main
+S :: struct { m: map[int]int }
+f :: proc() -> S { return S{} }
+main :: proc() { f().m[0] = 5 }'
+
+expect_reject rvalue_swizzle_assign "Cannot assign to 'f().v.xy'" 'package main
+S :: struct { v: [4]int }
+f :: proc() -> S { return S{} }
+main :: proc() { f().v.xy = {1, 2} }'
+
+expect_reject swizzle_multilane_address "swizzle intermediate array value" 'package main
+main :: proc() { v := [4]int{}; p := &v.xy; _ = p }'
+
+# A load intrinsic's result is a value, so selections out of it are values too.
+expect_reject load_intrinsic_field_assign "Cannot assign to 'volatile_load(p).a'" 'package main
+import "base:intrinsics"
+S :: struct { a: int }
+main :: proc() {
+	p := new(S)
+	intrinsics.volatile_load(p).a = 5
+}'
+
+expect_reject load_intrinsic_index_assign "Cannot assign to 'volatile_load(p)\\[0\\]'" 'package main
+import "base:intrinsics"
+main :: proc() {
+	p := new([4]int)
+	intrinsics.volatile_load(p)[0] = 5
+}'
+
+expect_reject load_intrinsic_field_address "Cannot take the pointer address of 'volatile_load(p).a'" 'package main
+import "base:intrinsics"
+S :: struct { a: int }
+main :: proc() {
+	p := new(S)
+	_ = &intrinsics.volatile_load(p).a
+}'
+
+build_and_run rvalue_selection_legal 0 'package main
+
+S :: struct { a: int, s: [4]int, sl: []int, p: ^int }
+state: S
+x: int
+h :: proc() -> ^[4]int { return &state.s }
+
+f :: proc() -> S { return state }
+g :: proc() -> ^S { return &state }
+
+main :: proc() -> int {
+	state.sl = make([]int, 4)
+	state.p = &x
+	f().sl[0] = 5
+	if state.sl[0] != 5 { return 1 }
+	f().sl[0:1][0] = 6
+	if state.sl[0] != 6 { return 2 }
+	f().p^ = 9
+	if x != 9 { return 3 }
+	g().a = 4
+	if state.a != 4 { return 4 }
+	h()[1] = 7
+	if state.s[1] != 7 { return 5 }
+	p := &f().sl[0]
+	p^ = 8
+	if state.sl[0] != 8 { return 6 }
+	m := map[int]int{}
+	m[0] = 1
+	pm := &m
+	pm[0] = 2
+	if m[0] != 2 { return 7 }
+	return 0
 }'
 
 flush_e2e_jobs
