@@ -361,6 +361,9 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	m.ssa.remat += alloc.remat
 	m.ssa.pair_regs += alloc.pair_regs
 	m.ssa.peeps += alloc.peeps
+	if os.get_env("ODINC_DEBUG_FRAME", context.temp_allocator) != "" {
+		fmt.eprintfln("frame: %s total=%d vregs=%d spilled=%d slots=%d allocas=%d outgoing=%d", pd.name, alloc.frame_size, alloc.vregs, alloc.spilled, alloc.frame_slots, alloc.frame_allocas, mir.outgoing)
+	}
 
 	offsets[index] = len(m.e.code)
 	defer ir.lower_module_proc_release(&m.ssa.lower, index)

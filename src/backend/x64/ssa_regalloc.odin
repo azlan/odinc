@@ -164,6 +164,11 @@ M_Alloc :: struct {
 	// Linear mode: frame distance (below rbp) of the 8-byte temporary used to
 	// break parallel-copy cycles. Never allocated to a value.
 	scratch_off: i32,
+	// Debug only: frame composition in bytes, printed by ODINC_DEBUG_FRAME.
+	// frame_slots is the spill-slot area (including alignment padding),
+	// frame_allocas the alloca-object area.
+	frame_slots:   int,
+	frame_allocas: int,
 	// Statistics: the differential tests use them as proof that real
 	// allocation happened.
 	vregs:         int,
@@ -1172,12 +1177,15 @@ ra_allocate_spill :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 	alloc.locs = make([]M_Loc, len(fn.vregs))
 	alloc.vregs = len(fn.vregs)
 	used := ra_layout_frame_align(fn, &alloc)
+	slot_start := used
 	for &slot, i in alloc.slots {
 		used = align_up_int(used + ra_vreg_bytes(fn, i), 8)
 		slot = i32(used)
 		alloc.locs[i] = M_Loc{kind = .Slot, slot = slot}
 	}
+	alloc.frame_slots = used - slot_start
 	alloc.spilled = len(fn.vregs)
+	alloca_start := used
 	for &inst in fn.insts {
 		if inst.op != .Alloca {
 			continue
@@ -1199,6 +1207,7 @@ ra_allocate_spill :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 			alloc.alloca_off[int(inst.dst.id)] = i32(used)
 		}
 	}
+	alloc.frame_allocas = used - alloca_start
 	alloc.frame_size = align_up_int(used + outgoing, 16)
 	return alloc
 }
@@ -1941,10 +1950,13 @@ ra_layout_frame :: proc(fn: ^M_Function, alloc: ^M_Alloc, slot_list: []Ra_Slot, 
 	}
 	used = align_up_int(used + scratch_size, 8)
 	alloc.scratch_off = i32(used)
+	slot_start := used
 	for sl, si in slot_list {
 		used = align_up_int(used + sl.size, 8)
 		slot_offs[si] = i32(used)
 	}
+	alloc.frame_slots = used - slot_start
+	alloca_start := used
 	for &inst in fn.insts {
 		if inst.op != .Alloca {
 			continue
@@ -1966,6 +1978,7 @@ ra_layout_frame :: proc(fn: ^M_Function, alloc: ^M_Alloc, slot_list: []Ra_Slot, 
 			alloc.alloca_off[int(inst.dst.id)] = i32(used)
 		}
 	}
+	alloc.frame_allocas = used - alloca_start
 	alloc.frame_size = align_up_int(used + outgoing, 16)
 }
 
