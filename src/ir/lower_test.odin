@@ -5280,7 +5280,8 @@ probe :: #force_no_inline proc() -> int {
 }
 
 main :: proc() -> int { return probe() }`,
-
+	},
+	{
 		// Struct keys: the map info's hasher/equal are backend-generated
 		// helpers over the key type (a struct with padding and a string
 		// field), and type_hasher_proc(K) in user code shares the same
