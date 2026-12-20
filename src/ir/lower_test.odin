@@ -881,6 +881,165 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// Half vector arithmetic on 8-, 16- and 32-byte vectors: SSE has no
+		// packed half forms, so every lane widens to f32, operates, and rounds
+		// back to a half. The 16-byte vector (one XMM word) is spilled and
+		// lowered lane by lane like the wider memory objects.
+		"f16_vec_arith",
+		`package main
+main :: proc() -> int {
+	a4 := #simd[4]f16{1.5, 2.0, -3.0, 0.5}
+	b4 := #simd[4]f16{0.25, 4.0, 2.0, -2.0}
+	s4 := a4 + b4
+	if s4[0] != f16(1.75) || s4[1] != f16(6.0) || s4[2] != f16(-1.0) || s4[3] != f16(-1.5) { return 1 }
+	d4 := a4 - b4
+	if d4[0] != f16(1.25) || d4[1] != f16(-2.0) || d4[2] != f16(-5.0) || d4[3] != f16(2.5) { return 2 }
+	p4 := a4 * b4
+	if p4[0] != f16(0.375) || p4[1] != f16(8.0) || p4[2] != f16(-6.0) || p4[3] != f16(-1.0) { return 3 }
+	q4 := a4 / b4
+	if q4[0] != f16(6.0) || q4[1] != f16(0.5) || q4[2] != f16(-1.5) || q4[3] != f16(-0.25) { return 4 }
+
+	a8 := #simd[8]f16{1.5, 2.0, -3.0, 0.5, 10.0, 0.125, -1.0, 8.0}
+	b8 := #simd[8]f16{0.25, 4.0, 2.0, -2.0, 0.5, 8.0, 3.0, -0.5}
+	s8 := a8 + b8
+	if s8[0] != f16(1.75) || s8[3] != f16(-1.5) || s8[4] != f16(10.5) || s8[7] != f16(7.5) { return 5 }
+	d8 := a8 - b8
+	if d8[0] != f16(1.25) || d8[3] != f16(2.5) || d8[5] != f16(-7.875) || d8[7] != f16(8.5) { return 6 }
+	p8 := a8 * b8
+	if p8[0] != f16(0.375) || p8[2] != f16(-6.0) || p8[4] != f16(5.0) || p8[7] != f16(-4.0) { return 7 }
+	q8 := a8 / b8
+	if q8[0] != f16(6.0) || q8[3] != f16(-0.25) || q8[4] != f16(20.0) || q8[7] != f16(-16.0) { return 8 }
+	if transmute(u16)q8[6] != 0xb555 { return 9 }
+
+	a16 := #simd[16]f16{1.5, 2.0, -3.0, 0.5, 10.0, 0.125, -1.0, 8.0, 1.5, 2.0, -3.0, 0.5, 10.0, 0.125, -1.0, 8.0}
+	b16 := #simd[16]f16{0.25, 4.0, 2.0, -2.0, 0.5, 8.0, 3.0, -0.5, 0.25, 4.0, 2.0, -2.0, 0.5, 8.0, 3.0, -0.5}
+	s16 := a16 + b16
+	if s16[0] != f16(1.75) || s16[7] != f16(7.5) || s16[8] != f16(1.75) || s16[15] != f16(7.5) { return 10 }
+	d16 := a16 - b16
+	if d16[0] != f16(1.25) || d16[5] != f16(-7.875) || d16[9] != f16(-2.0) { return 11 }
+	p16 := a16 * b16
+	if p16[0] != f16(0.375) || p16[2] != f16(-6.0) || p16[10] != f16(-6.0) { return 12 }
+	q16 := a16 / b16
+	if q16[0] != f16(6.0) || q16[4] != f16(20.0) || q16[12] != f16(20.0) { return 13 }
+	// Negation flips each half's sign bit on every width.
+	na4 := -a4
+	if na4[0] != f16(-1.5) || na4[3] != f16(-0.5) { return 14 }
+	na8 := -a8
+	if na8[0] != f16(-1.5) || na8[7] != f16(-8.0) { return 15 }
+	na16 := -a16
+	if na16[0] != f16(-1.5) || na16[15] != f16(-8.0) { return 16 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Half vector min/max and arithmetic around NaN, infinities and -0.0:
+		// minss/maxss return the second operand on a NaN or an equal pair,
+		// arithmetic propagates NaN, and the sign of zero follows IEEE.
+		"f16_vec_special",
+		`package main
+main :: proc() -> int {
+	nan := transmute(f16)u16(0x7e00)
+	inf := transmute(f16)u16(0x7c00)
+	ninf := transmute(f16)u16(0xfc00)
+	negz := transmute(f16)u16(0x8000)
+	x := #simd[4]f16{nan, -0.0, inf, 3.0}
+	y := #simd[4]f16{2.0, 2.0, 2.0, nan}
+	m := simd_min(x, y)
+	if transmute(u16)m[0] != 0x4000 { return 1 }
+	if transmute(u16)m[1] != 0x8000 { return 2 }
+	if transmute(u16)m[2] != 0x4000 { return 3 }
+	if transmute(u16)m[3] != 0x7e00 { return 4 }
+	mx := simd_max(x, y)
+	if transmute(u16)mx[0] != 0x4000 { return 5 }
+	if transmute(u16)mx[1] != 0x4000 { return 6 }
+	if transmute(u16)mx[2] != 0x7c00 { return 7 }
+	if transmute(u16)mx[3] != 0x7e00 { return 8 }
+	// equal lanes: the second operand wins
+	z := #simd[4]f16{0.0, -0.0, 0.0, -0.0}
+	w := #simd[4]f16{-0.0, 0.0, -0.0, 0.0}
+	mz := simd_min(z, w)
+	if transmute(u16)mz[0] != 0x8000 || transmute(u16)mz[1] != 0x0000 { return 9 }
+	if transmute(u16)mz[2] != 0x8000 || transmute(u16)mz[3] != 0x0000 { return 10 }
+	xz := simd_max(z, w)
+	if transmute(u16)xz[0] != 0x8000 || transmute(u16)xz[1] != 0x0000 { return 11 }
+	sa := x + y
+	if transmute(u16)sa[0] != 0x7e00 || transmute(u16)sa[1] != 0x4000 || transmute(u16)sa[2] != 0x7c00 || transmute(u16)sa[3] != 0x7e00 { return 12 }
+	sb := x - y
+	if transmute(u16)sb[0] != 0x7e00 || transmute(u16)sb[1] != 0xc000 || transmute(u16)sb[2] != 0x7c00 { return 13 }
+	pm := x * y
+	if transmute(u16)pm[0] != 0x7e00 || transmute(u16)pm[1] != 0x8000 || transmute(u16)pm[2] != 0x7c00 { return 14 }
+	pd := x / y
+	if transmute(u16)pd[0] != 0x7e00 || transmute(u16)pd[1] != 0x8000 || transmute(u16)pd[2] != 0x7c00 { return 15 }
+	// -inf lanes: min/max order them, and multiplying the two infinities is
+	// still an infinity (only inf - inf is an invalid operation).
+	ni := #simd[2]f16{ninf, inf}
+	pi := #simd[2]f16{1.0, -1.0}
+	mi := simd_min(ni, pi)
+	if transmute(u16)mi[0] != 0xfc00 || transmute(u16)mi[1] != 0xbc00 { return 16 }
+	xi := simd_max(ni, pi)
+	if transmute(u16)xi[0] != 0x3c00 || transmute(u16)xi[1] != 0x7c00 { return 17 }
+	mi2 := simd_min(ni, #simd[2]f16{negz, negz})
+	if transmute(u16)mi2[0] != 0xfc00 || transmute(u16)mi2[1] != 0x8000 { return 18 }
+	// Negation flips the sign bit: -(-0.0) is +0.0 and -inf becomes inf.
+	nn := -x
+	if transmute(u16)nn[1] != 0x0000 || transmute(u16)nn[2] != 0xfc00 { return 19 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Half horizontal reductions on 8-, 16- and 32-byte vectors: add/mul
+		// widen each lane and round back to a half after every step, min/max
+		// ignore NaN lanes and keep the accumulator on an equal pair.
+		"f16_vec_reduce",
+		`package main
+main :: proc() -> int {
+	a4 := #simd[4]f16{1.5, 2.0, -3.0, 0.5}
+	if transmute(u16)simd_reduce_add(a4) != 0x3c00 { return 1 }
+	if transmute(u16)simd_reduce_mul(a4) != 0xc480 { return 2 }
+	if transmute(u16)simd_reduce_min(a4) != 0xc200 { return 3 }
+	if transmute(u16)simd_reduce_max(a4) != 0x4000 { return 4 }
+
+	a8 := #simd[8]f16{1.5, 2.0, -3.0, 0.5, 10.0, 0.125, -1.0, 8.0}
+	if transmute(u16)simd_reduce_add(a8) != 0x4c88 { return 5 }
+	if transmute(u16)simd_reduce_mul(a8) != 0x51a0 { return 6 }
+	if transmute(u16)simd_reduce_min(a8) != 0xc200 { return 7 }
+	if transmute(u16)simd_reduce_max(a8) != 0x4900 { return 8 }
+
+	a16 := #simd[16]f16{1.5, 2.0, -3.0, 0.5, 10.0, 0.125, -1.0, 8.0, 1.5, 2.0, -3.0, 0.5, 10.0, 0.125, -1.0, 8.0}
+	if transmute(u16)simd_reduce_add(a16) != 0x5088 { return 9 }
+	if transmute(u16)simd_reduce_mul(a16) != 0x67e9 { return 10 }
+	if transmute(u16)simd_reduce_min(a16) != 0xc200 { return 11 }
+	if transmute(u16)simd_reduce_max(a16) != 0x4900 { return 12 }
+
+	// Every step rounds to a half: 1 + 2^-11 stays 1 (ties to even) three
+	// times, while an f32 accumulator would reach 1 + 2^-10.
+	r := #simd[4]f16{1.0, 0.00048828125, 0.00048828125, 0.00048828125}
+	if transmute(u16)simd_reduce_add(r) != 0x3c00 { return 13 }
+	mr := #simd[4]f16{0.333251953125, 3.001953125, 1.0009765625, 1.0009765625}
+	if transmute(u16)simd_reduce_mul(mr) != 0x3c02 { return 14 }
+
+	// -0.0: add starts from +0.0, min/max keep the first lane.
+	nz := #simd[4]f16{-0.0, -0.0, -0.0, -0.0}
+	if transmute(u16)simd_reduce_add(nz) != 0x0000 { return 15 }
+	if transmute(u16)simd_reduce_min(nz) != 0x8000 { return 16 }
+	if transmute(u16)simd_reduce_max(nz) != 0x8000 { return 17 }
+
+	// NaN: add propagates it, min/max ignore it wherever it sits.
+	nan := transmute(f16)u16(0x7e00)
+	nv := #simd[4]f16{nan, 1.0, 2.0, 0.5}
+	if transmute(u16)simd_reduce_min(nv) != 0x3800 { return 18 }
+	if transmute(u16)simd_reduce_max(nv) != 0x4000 { return 19 }
+	if transmute(u16)simd_reduce_add(nv) != 0x7e00 { return 20 }
+	nl := #simd[4]f16{1.0, 2.0, 0.5, nan}
+	if transmute(u16)simd_reduce_min(nl) != 0x3800 { return 21 }
+	if transmute(u16)simd_reduce_max(nl) != 0x4000 { return 22 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// Mask-valued f32 comparisons for the ordered predicates: the packed
 		// compare uses the legacy SSE immediates (Gt/Ge swap operands), and
 		// NaN matches only Ne.
@@ -2400,7 +2559,9 @@ main :: proc() -> int {
 	hlt := simd_lanes_lt(h, #simd[16]f16{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1})
 	if hlt[0] == 0 || hlt[15] != 0 { return 21 }
 	hr := simd_reduce_add(h)
-	if transmute(u16)hr != 0x6E00 { return 38 }
+	// Half lanes fold as widened f32 with a round back to half per step:
+	// 1 + 2 + ... + 16 = 136.0 = 0x5840 (the old bit-pattern fold gave 0x6E00).
+	if transmute(u16)hr != 0x5840 { return 38 }
 	d := #simd[4]f64{1, 2, 3, 4}
 	dle := simd_lanes_le(d, #simd[4]f64{1, 1, 4, 4})
 	if dle[0] == 0 || dle[1] != 0 || dle[2] == 0 || dle[3] == 0 { return 22 }
