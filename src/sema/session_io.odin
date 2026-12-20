@@ -334,18 +334,42 @@ put_cv :: proc(w: ^persist.Writer, v: Const_Value) {
 	persist.put_bool(w, v.bool_value)
 	persist.put_f64(w, v.float_value)
 	persist.put_bool(w, v.float_rounded)
-	persist.put_bool(w, v.exact != nil)
-	if v.exact != nil {
-		a_str, _ := big.int_to_string(&v.exact.a)
-		b_str, _ := big.int_to_string(&v.exact.b)
-		persist.put_str(w, a_str)
-		persist.put_str(w, b_str)
-	}
+	put_cv_rat(w, v.exact)
+	put_cv_rat(w, v.imag_exact)
+	put_cv_rat(w, v.j_exact)
+	put_cv_rat(w, v.k_exact)
 	persist.put_f64(w, v.imag_value)
 	persist.put_f64(w, v.j_value)
 	persist.put_f64(w, v.k_value)
 	persist.put_bytes(w, v.string_bytes)
 	persist.put_bytes(w, v.bytes)
+}
+
+@(private)
+put_cv_rat :: proc(w: ^persist.Writer, r: ^big.Rat) {
+	persist.put_bool(w, r != nil)
+	if r == nil {
+		return
+	}
+	a_str, _ := big.int_to_string(&r.a)
+	b_str, _ := big.int_to_string(&r.b)
+	persist.put_str(w, a_str)
+	persist.put_str(w, b_str)
+}
+
+@(private)
+get_cv_rat :: proc(r: ^persist.Reader) -> ^big.Rat {
+	if !persist.get_bool(r) {
+		return nil
+	}
+	as := persist.get_str(r)
+	bs := persist.get_str(r)
+	a, b: big.Int
+	big.string_to_int(&a, as, 10)
+	big.string_to_int(&b, bs, 10)
+	rr := new(big.Rat)
+	big.rat_set_frac_int(rr, &a, &b)
+	return rr
 }
 
 // get_cv copies the stored payload and registers the copies as owned strings
@@ -360,16 +384,10 @@ get_cv :: proc(r: ^persist.Reader, env: ^Const_Env) -> Const_Value {
 	v.bool_value = persist.get_bool(r)
 	v.float_value = persist.get_f64(r)
 	v.float_rounded = persist.get_bool(r)
-	if persist.get_bool(r) {
-		as := persist.get_str(r)
-		bs := persist.get_str(r)
-		a, b: big.Int
-		big.string_to_int(&a, as, 10)
-		big.string_to_int(&b, bs, 10)
-		rr := new(big.Rat)
-		big.rat_set_frac_int(rr, &a, &b)
-		v.exact = rr
-	}
+	v.exact = get_cv_rat(r)
+	v.imag_exact = get_cv_rat(r)
+	v.j_exact = get_cv_rat(r)
+	v.k_exact = get_cv_rat(r)
 	v.imag_value = persist.get_f64(r)
 	v.j_value = persist.get_f64(r)
 	v.k_value = persist.get_f64(r)

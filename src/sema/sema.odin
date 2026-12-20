@@ -128,6 +128,11 @@ Const_Value :: struct {
 	// the true value (see exact_float.odin). The f64 is always its correctly
 	// rounded image. Last so the struct stays 8 bytes over its old size.
 	exact: ^big.Rat,
+	// Exact values of the x/y/z components of a complex/quaternion constant
+	// (the w component uses `exact` above).
+	imag_exact: ^big.Rat,
+	j_exact:    ^big.Rat,
+	k_exact:    ^big.Rat,
 }
 
 @(private)
@@ -5163,7 +5168,11 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		}
 		if e.int_overflow {
 			if env.expected_type != types.INVALID && types.is_float(env.tt, env.expected_type) {
-				return Const_Value{type = env.expected_type, float_value = const128_mag_to_f64(e.int_value, e.int_hi, false)}, true
+				mag_io := e.float_value
+				if mag_io == 0 {
+					mag_io = const128_mag_to_f64(e.int_value, e.int_hi, false)
+				}
+				return Const_Value{type = env.expected_type, float_value = mag_io}, true
 			}
 			diag.add(env.diags, e.pos, "integer literal overflows 128 bits")
 			return {}, false
@@ -5215,13 +5224,25 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		return Const_Value{type = types.INT, int_value = hv_hd}, true
 
 	case .Imaginary_Literal:
-		if e.imag_component == 1 {
-			return Const_Value{type = types.QUAT256, j_value = e.float_value}, true
+		{
+			lane_val := const_float_literal(e)
+			lane_exact, lane_ok := exact_lane_of(env.tt, lane_val, 0)
+			out_im: Const_Value
+			if e.imag_component == 0 {
+				out_im = Const_Value{type = types.COMPLEX128, float_value = 0, imag_value = e.float_value}
+			} else {
+				out_im = Const_Value{type = types.QUAT256}
+				if e.imag_component == 1 {
+					out_im.j_value = e.float_value
+				} else {
+					out_im.k_value = e.float_value
+				}
+			}
+			if lane_ok {
+				exact_set_lane(&out_im, e.imag_component + 1, lane_exact)
+			}
+			return out_im, true
 		}
-		if e.imag_component == 2 {
-			return Const_Value{type = types.QUAT256, k_value = e.float_value}, true
-		}
-		return Const_Value{type = types.COMPLEX128, float_value = 0, imag_value = e.float_value}, true
 
 	case .Float_Literal:
 		return const_float_literal(e), true
@@ -5874,6 +5895,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			rc, rok_q := quat_comps(env.tt, right)
 			if lok_q && rok_q {
 				res_q_t := left.type if types.is_quaternion(env.tt, left.type) else right.type
+				if ex_q, ex_q_ok := const_cq_binary_exact(env.tt, e.binary_op, left, right, res_q_t); ex_q_ok {
+					return ex_q, true
+				}
 				#partial switch e.binary_op {
 				case .Add:
 					return Const_Value{type = res_q_t, float_value = lc[0] + rc[0], imag_value = lc[1] + rc[1], j_value = lc[2] + rc[2], k_value = lc[3] + rc[3]}, true
@@ -5899,8 +5923,14 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 						j_value = (lc[0]*cr[2] - lc[1]*cr[3] + lc[2]*cr[0] + lc[3]*cr[1]) / den_q,
 						k_value = (lc[0]*cr[3] + lc[1]*cr[2] - lc[2]*cr[1] + lc[3]*cr[0]) / den_q}, true
 				case .Eq:
+					if eq_q, eq_q_ok := const_cq_equal_exact(env.tt, left, right); eq_q_ok {
+						return Const_Value{type = types.BOOL, bool_value = eq_q}, true
+					}
 					return Const_Value{type = types.BOOL, bool_value = lc == rc}, true
 				case .Ne:
+					if eq_q, eq_q_ok := const_cq_equal_exact(env.tt, left, right); eq_q_ok {
+						return Const_Value{type = types.BOOL, bool_value = !eq_q}, true
+					}
 					return Const_Value{type = types.BOOL, bool_value = lc != rc}, true
 				case:
 					diag.add(env.diags, e.pos, "operator requires matching quaternion operands")
@@ -5910,12 +5940,23 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		}
 		if types.is_complex(env.tt, right.type) && !types.is_complex(env.tt, left.type) && (types.is_integer(env.tt, left.type) || types.is_float(env.tt, left.type)) {
 			sv: f64 = left.float_value if types.is_float(env.tt, left.type) else (f64(left.int_value) if types.is_unsigned_integer(env.tt, left.type) else f64(i64(left.int_value)))
-			left = Const_Value{type = right.type, float_value = sv}
+			sv_exact: ^big.Rat
+			if r_sv, r_sv_ok := exact_lane_of(env.tt, left, 0); r_sv_ok {
+				sv_exact = r_sv
+			}
+			left = Const_Value{type = right.type, float_value = sv, exact = sv_exact}
 		} else if types.is_complex(env.tt, left.type) && !types.is_complex(env.tt, right.type) && (types.is_integer(env.tt, right.type) || types.is_float(env.tt, right.type)) {
 			sv2: f64 = right.float_value if types.is_float(env.tt, right.type) else (f64(right.int_value) if types.is_unsigned_integer(env.tt, right.type) else f64(i64(right.int_value)))
-			right = Const_Value{type = left.type, float_value = sv2}
+			sv2_exact: ^big.Rat
+			if r_sv2, r_sv2_ok := exact_lane_of(env.tt, right, 0); r_sv2_ok {
+				sv2_exact = r_sv2
+			}
+			right = Const_Value{type = left.type, float_value = sv2, exact = sv2_exact}
 		}
 		if types.is_complex(env.tt, left.type) && left.type == right.type {
+			if ex_c, ex_c_ok := const_cq_binary_exact(env.tt, e.binary_op, left, right, left.type); ex_c_ok {
+				return ex_c, true
+			}
 			ar, ai := left.float_value, left.imag_value
 			br, bi := right.float_value, right.imag_value
 			#partial switch e.binary_op {
@@ -5933,8 +5974,14 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				}
 				return Const_Value{type = left.type, float_value = (ar * br + ai * bi) / den, imag_value = (ai * br - ar * bi) / den}, true
 			case .Eq:
+				if eq_c, eq_c_ok := const_cq_equal_exact(env.tt, left, right); eq_c_ok {
+					return Const_Value{type = types.BOOL, bool_value = eq_c}, true
+				}
 				return Const_Value{type = types.BOOL, bool_value = ar == br && ai == bi}, true
 			case .Ne:
+				if eq_c, eq_c_ok := const_cq_equal_exact(env.tt, left, right); eq_c_ok {
+					return Const_Value{type = types.BOOL, bool_value = !eq_c}, true
+				}
 				return Const_Value{type = types.BOOL, bool_value = ar != br || ai != bi}, true
 			case:
 				diag.add(env.diags, e.pos, "operator requires matching complex operands")
@@ -6750,12 +6797,32 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				out_qc := arg_val
 				out_qc.type = target_type
 				if types.is_integer(env.tt, arg_val.type) {
+					if r_int, r_int_ok := exact_lane_of(env.tt, arg_val, 0); r_int_ok {
+						out_qc.exact = r_int
+					}
 					out_qc.float_value = f64(arg_val.int_value) if types.is_unsigned_integer(env.tt, arg_val.type) else f64(i64(arg_val.int_value))
 					out_qc.imag_value = 0
 					out_qc.j_value = 0
 					out_qc.k_value = 0
+					out_qc.imag_exact = nil
+					out_qc.j_exact = nil
+					out_qc.k_exact = nil
+				} else if types.is_float(env.tt, arg_val.type) && !types.is_complex(env.tt, arg_val.type) && !types.is_quaternion(env.tt, arg_val.type) {
+					if r_fl, r_fl_ok := exact_lane_of(env.tt, arg_val, 0); r_fl_ok {
+						out_qc.exact = r_fl
+					}
+					out_qc.imag_value = 0
+					out_qc.j_value = 0
+					out_qc.k_value = 0
+					out_qc.imag_exact = nil
+					out_qc.j_exact = nil
+					out_qc.k_exact = nil
 				}
-				return out_qc, true
+				// A conversion to a concrete complex/quaternion rounds each
+				// component once, to the element format, and the value stops
+				// being exact.
+				elem_qc := types.elem_of(env.tt, strip_distinct_id(env.tt, target_type))
+				return const_cq_round_lanes(env.tt, out_qc, types.kind_of(env.tt, elem_qc)), true
 			}
 			if types.is_integer_kind(target_kind) {
 				converted: u64
@@ -6845,11 +6912,19 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					target = env.expected_type
 				}
 			}
-			return Const_Value{type = target, float_value = re_f, imag_value = im_f}, true
+			res_cb := Const_Value{type = target, float_value = re_f, imag_value = im_f}
+			if r_cb, r_cb_ok := exact_lane_of(env.tt, real_v, 0); r_cb_ok {
+				res_cb.exact = r_cb
+			}
+			if r_cb, r_cb_ok := exact_lane_of(env.tt, imag_v, 0); r_cb_ok {
+				res_cb.imag_exact = r_cb
+			}
+			return res_cb, true
 		}
 		if ce_cb == "quaternion" && len(e.args) == 4 {
 			comp_names := [8]string{"w", "x", "y", "z", "real", "imag", "jmag", "kmag"}
 			comps: [4]f64
+			comps_exact: [4]^big.Rat
 			for an, ai in e.args {
 				idx_q := ai
 				if ai < len(e.arg_names) && e.arg_names[ai] != "" {
@@ -6877,6 +6952,9 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					return {}, false
 				}
 				comps[idx_q] = af
+				if r_q, r_q_ok := exact_lane_of(env.tt, av, 0); r_q_ok {
+					comps_exact[idx_q] = r_q
+				}
 			}
 			target := types.QUAT256
 			if env.expected_type != types.INVALID {
@@ -6885,7 +6963,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					target = env.expected_type
 				}
 			}
-			return Const_Value{type = target, float_value = comps[0], imag_value = comps[1], j_value = comps[2], k_value = comps[3]}, true
+			return Const_Value{type = target, float_value = comps[0], imag_value = comps[1], j_value = comps[2], k_value = comps[3], exact = comps_exact[0], imag_exact = comps_exact[1], j_exact = comps_exact[2], k_exact = comps_exact[3]}, true
 		}
 		if (ce_cb == "real" || ce_cb == "imag" || ce_cb == "jmag" || ce_cb == "kmag") && len(e.args) == 1 {
 			av_cq, av_cq_ok := const_eval_expr(env, e.args[0], false)
@@ -6893,18 +6971,24 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				return {}, false
 			}
 			comp_cq: f64
+			lane_cq := 0
 			switch ce_cb {
 			case "real":
+				lane_cq = 0
 				if types.is_integer(env.tt, av_cq.type) {
 					comp_cq = f64(av_cq.int_value) if types.is_unsigned_integer(env.tt, av_cq.type) else f64(i64(av_cq.int_value))
 				} else {
 					comp_cq = av_cq.float_value
 				}
-			case "imag": comp_cq = av_cq.imag_value
-			case "jmag": comp_cq = av_cq.j_value
-			case "kmag": comp_cq = av_cq.k_value
+			case "imag": lane_cq = 1; comp_cq = av_cq.imag_value
+			case "jmag": lane_cq = 2; comp_cq = av_cq.j_value
+			case "kmag": lane_cq = 3; comp_cq = av_cq.k_value
 			}
-			return Const_Value{type = types.F64, float_value = comp_cq}, true
+			out_acc := Const_Value{type = types.F64, float_value = comp_cq}
+			if r_acc, r_acc_ok := exact_lane_of(env.tt, av_cq, lane_cq); r_acc_ok {
+				out_acc.exact = r_acc
+			}
+			return out_acc, true
 		}
 		if e.name == "typeid_of" {
 			if len(e.args) != 1 {
@@ -10975,9 +11059,25 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 				return false
 			}
 			comp_size := types.size_of(env.tt, types.elem_of(env.tt, expected))
+			comp_kind := types.kind_of(env.tt, types.elem_of(env.tt, strip_distinct_id(env.tt, expected)))
 			if comp_size == 4 {
+				if r_cx, r_cx_ok := exact_lane_of(env.tt, val, 0); r_cx_ok {
+					real_v = exact_round_to_kind(r_cx, comp_kind)
+				}
+				if r_cx, r_cx_ok := exact_lane_of(env.tt, val, 1); r_cx_ok {
+					imag_v = exact_round_to_kind(r_cx, comp_kind)
+				}
 				write_le_int(dst, base, 4, u64(transmute(u32)f32(real_v)))
 				write_le_int(dst, base + 4, 4, u64(transmute(u32)f32(imag_v)))
+			} else if comp_size == 2 {
+				if r_cx, r_cx_ok := exact_lane_of(env.tt, val, 0); r_cx_ok {
+					real_v = exact_round_to_kind(r_cx, comp_kind)
+				}
+				if r_cx, r_cx_ok := exact_lane_of(env.tt, val, 1); r_cx_ok {
+					imag_v = exact_round_to_kind(r_cx, comp_kind)
+				}
+				write_le_int(dst, base, 2, u64(types.f64_to_f16_bits(real_v)))
+				write_le_int(dst, base + 2, 2, u64(types.f64_to_f16_bits(imag_v)))
 			} else {
 				write_le_int(dst, base, 8, transmute(u64)real_v)
 				write_le_int(dst, base + 8, 8, transmute(u64)imag_v)
@@ -11005,9 +11105,13 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 				return false
 			}
 			comp_size_q := types.size_of(env.tt, types.elem_of(env.tt, expected))
+			comp_kind_q := types.kind_of(env.tt, types.elem_of(env.tt, strip_distinct_id(env.tt, expected)))
 			storage_q := [4]int{1, 2, 3, 0}
 			for si_q in 0 ..< 4 {
 				cv_q := comps_q[storage_q[si_q]]
+				if r_q, r_q_ok := exact_lane_of(env.tt, val, storage_q[si_q]); r_q_ok {
+					cv_q = exact_round_to_kind(r_q, comp_kind_q)
+				}
 				if comp_size_q == 2 {
 					write_le_int(dst, base + si_q * 2, 2, u64(types.f64_to_f16_bits(cv_q)))
 				} else if comp_size_q == 4 {
@@ -24237,6 +24341,7 @@ checked_expr_from_const_value :: proc(c: ^Checker, pos: int, name: string, v: Co
 		elem_cv := types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, v.type))
 		ncomp_cv := 4 if types.is_quaternion(&c.program.types, v.type) else 2
 		out.args = make([]^checked.Expr, ncomp_cv)
+		elem_kind_cv := types.kind_of(&c.program.types, elem_cv)
 		for ci_cv in 0 ..< ncomp_cv {
 			arg_cv := new_expr(c)
 			arg_cv.kind = .Float_Literal
@@ -24247,6 +24352,10 @@ checked_expr_from_const_value :: proc(c: ^Checker, pos: int, name: string, v: Co
 			case 1: arg_cv.float_value = v.imag_value
 			case 2: arg_cv.float_value = v.j_value
 			case 3: arg_cv.float_value = v.k_value
+			}
+			// Round once from the exact component when it is known.
+			if r_cv, r_cv_ok := exact_lane_of(&c.program.types, v, ci_cv); r_cv_ok {
+				arg_cv.float_value = exact_round_to_kind(r_cv, elem_kind_cv)
 			}
 			out.args[ci_cv] = arg_cv
 		}
@@ -25174,7 +25283,10 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out_fl.kind = .Float_Literal
 				out_fl.type = c.expected_type
 				out_fl.pos = e.pos
-				out_fl.float_value = const128_mag_to_f64(e.int_value, e.int_hi, false)
+				out_fl.float_value = e.float_value
+				if out_fl.float_value == 0 {
+					out_fl.float_value = const128_mag_to_f64(e.int_value, e.int_hi, false)
+				}
 				return out_fl
 			}
 			diag.add(c.diags, e.pos, "integer literal overflows 128 bits")
@@ -32617,6 +32729,15 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				return nil
 			}
 			out := new_expr(c)
+			if (call_cb == "jmag" || call_cb == "kmag") && types.is_complex(&c.program.types, arg.type) {
+				// A complex has no j/k parts: answer an untyped zero rather
+				// than reading past the two stored lanes.
+				out.kind = .Float_Literal
+				out.pos = e.pos
+				out.type = types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, arg.type))
+				out.float_value = 0
+				return out
+			}
 			out.kind = .Component
 			out.pos = e.pos
 			out.left = arg

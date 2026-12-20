@@ -521,11 +521,24 @@ const_int_to_untyped_float :: proc(tt: ^types.Table, v: Const_Value) -> Const_Va
 		return v
 	}
 	out := Const_Value{type = types.F64}
-	if v.int_wide && v.float_value != 0 {
-		// Beyond 128 bits: only the float magnitude is known.
+	r, r_ok := exact_of_int_const(tt, v)
+	if r_ok {
+		out.exact = r
+		out.float_value = exact_to_f64(r)
+	} else {
 		out.float_value = v.float_value
 		out.float_rounded = true
-		return out
+	}
+	return out
+}
+
+// exact_of_int_const returns the exact value of an integer constant, or false
+// for a wide integer whose exact magnitude is no longer stored.
+@(private)
+exact_of_int_const :: proc(tt: ^types.Table, v: Const_Value) -> (^big.Rat, bool) {
+	if v.int_wide && v.float_value != 0 {
+		// Beyond 128 bits: only the float magnitude is known.
+		return nil, false
 	}
 	neg := types.is_signed_integer(tt, v.type) && !v.int_wide && i64(v.int_value) < 0
 	lo, hi := v.int_value, v.int_hi
@@ -540,12 +553,216 @@ const_int_to_untyped_float :: proc(tt: ^types.Table, v: Const_Value) -> Const_Va
 			lo, hi = m_lo, m_hi
 		}
 	}
-	if r := exact_from_u128(lo, hi, neg); r != nil {
-		out.exact = r
-		out.float_value = exact_to_f64(r)
-	} else {
-		out.float_value = v.float_value
-		out.float_rounded = true
+	r := exact_from_u128(lo, hi, neg)
+	return r, r != nil
+}
+
+// ---- Complex and quaternion lanes ----
+//
+// A complex/quaternion constant keeps one f64 per component plus an optional
+// exact rational per component: `exact` is the real (w) lane, the Const_Value
+// fields imag_exact/j_exact/k_exact are the x/y/z lanes. Exactness is only
+// tracked where it is known: a lane without an exact rational is the f64
+// itself, unless float_rounded says the value was rounded (then the f64 is an
+// image of an unknown exact value).
+
+// exact_lane_count is the number of meaningful components of a numeric type.
+@(private)
+exact_lane_count :: proc(tt: ^types.Table, type_id: types.ID) -> int {
+	if types.is_quaternion(tt, type_id) { return 4 }
+	if types.is_complex(tt, type_id) { return 2 }
+	return 1
+}
+
+// exact_lane_of returns component `lane` of v exactly, when known. Lanes past
+// the value's component count are zero.
+@(private)
+exact_lane_of :: proc(tt: ^types.Table, v: Const_Value, lane: int) -> (^big.Rat, bool) {
+	if lane >= exact_lane_count(tt, v.type) {
+		return exact_new_rat(), true // zero
 	}
+	if lane == 0 {
+		if types.is_integer(tt, v.type) || types.is_enum(tt, v.type) {
+			return exact_of_int_const(tt, v)
+		}
+		return exact_of_const(v)
+	}
+	ex: ^big.Rat
+	f: f64
+	switch lane {
+	case 1: ex, f = v.imag_exact, v.imag_value
+	case 2: ex, f = v.j_exact, v.j_value
+	case 3: ex, f = v.k_exact, v.k_value
+	}
+	if ex != nil {
+		return ex, true
+	}
+	if v.float_rounded {
+		return nil, false
+	}
+	r := exact_from_f64(f)
+	return r, r != nil
+}
+
+// exact_lanes_of returns all four components of v exactly, padded with zeros.
+@(private)
+exact_lanes_of :: proc(tt: ^types.Table, v: Const_Value) -> (lanes: [4]^big.Rat, ok: bool) {
+	for i in 0 ..< 4 {
+		r, r_ok := exact_lane_of(tt, v, i)
+		if !r_ok {
+			return lanes, false
+		}
+		lanes[i] = r
+	}
+	return lanes, true
+}
+
+// exact_has_lanes reports whether any component of v carries an exact value.
+@(private)
+exact_has_lanes :: proc(v: Const_Value) -> bool {
+	return v.exact != nil || v.imag_exact != nil || v.j_exact != nil || v.k_exact != nil
+}
+
+@(private)
+exact_set_lane :: proc(v: ^Const_Value, lane: int, r: ^big.Rat) {
+	switch lane {
+	case 0: v.exact = r
+	case 1: v.imag_exact = r
+	case 2: v.j_exact = r
+	case 3: v.k_exact = r
+	}
+}
+
+@(private)
+exact_add :: proc(a, b: ^big.Rat) -> ^big.Rat {
+	return exact_binary(.Add, a, b)
+}
+
+@(private)
+exact_sub :: proc(a, b: ^big.Rat) -> ^big.Rat {
+	return exact_binary(.Sub, a, b)
+}
+
+@(private)
+exact_mul :: proc(a, b: ^big.Rat) -> ^big.Rat {
+	return exact_binary(.Mul, a, b)
+}
+
+@(private)
+exact_div :: proc(a, b: ^big.Rat) -> ^big.Rat {
+	return exact_binary(.Quo, a, b)
+}
+
+// exact_quat_mul multiplies two four-lane quaternions (complex operands are
+// their first two lanes).
+@(private)
+exact_quat_mul :: proc(a, b: [4]^big.Rat) -> [4]^big.Rat {
+	return [4]^big.Rat{
+		exact_sub(exact_sub(exact_sub(exact_mul(a[0], b[0]), exact_mul(a[1], b[1])), exact_mul(a[2], b[2])), exact_mul(a[3], b[3])),
+		exact_sub(exact_add(exact_add(exact_mul(a[0], b[1]), exact_mul(a[1], b[0])), exact_mul(a[2], b[3])), exact_mul(a[3], b[2])),
+		exact_sub(exact_add(exact_add(exact_mul(a[0], b[2]), exact_mul(a[2], b[0])), exact_mul(a[3], b[1])), exact_mul(a[1], b[3])),
+		exact_sub(exact_add(exact_add(exact_mul(a[0], b[3]), exact_mul(a[3], b[0])), exact_mul(a[1], b[2])), exact_mul(a[2], b[1])),
+	}
+}
+
+// const_cq_from_lanes builds a complex/quaternion constant from exact
+// components. A component past the folding cap keeps only its rounded f64.
+@(private)
+const_cq_from_lanes :: proc(type_id: types.ID, lanes: [4]^big.Rat) -> Const_Value {
+	out := Const_Value{type = type_id}
+	images: [4]f64
+	for r, i in lanes {
+		if r == nil { continue }
+		images[i] = exact_to_f64(r)
+		if exact_over_cap(r) {
+			out.float_rounded = true
+			continue
+		}
+		exact_set_lane(&out, i, r)
+	}
+	out.float_value = images[0]
+	out.imag_value = images[1]
+	out.j_value = images[2]
+	out.k_value = images[3]
+	return out
+}
+
+// const_cq_binary_exact folds a complex/quaternion arithmetic operator
+// exactly when every component of both operands is exactly known.
+@(private)
+const_cq_binary_exact :: proc(tt: ^types.Table, op: ast.Binary_Op, a, b: Const_Value, type_id: types.ID) -> (Const_Value, bool) {
+	la, la_ok := exact_lanes_of(tt, a)
+	lb, lb_ok := exact_lanes_of(tt, b)
+	if !la_ok || !lb_ok {
+		return {}, false
+	}
+	if !exact_has_lanes(a) && !exact_has_lanes(b) {
+		return {}, false
+	}
+	res: [4]^big.Rat
+	#partial switch op {
+	case .Add:
+		for i in 0 ..< 4 { res[i] = exact_add(la[i], lb[i]) }
+	case .Sub:
+		for i in 0 ..< 4 { res[i] = exact_sub(la[i], lb[i]) }
+	case .Mul:
+		res = exact_quat_mul(la, lb)
+	case .Quo:
+		den := exact_add(exact_add(exact_mul(lb[0], lb[0]), exact_mul(lb[1], lb[1])), exact_add(exact_mul(lb[2], lb[2]), exact_mul(lb[3], lb[3])))
+		if exact_is_zero(den) {
+			return {}, false
+		}
+		conj := [4]^big.Rat{lb[0], exact_neg(lb[1]), exact_neg(lb[2]), exact_neg(lb[3])}
+		prod := exact_quat_mul(la, conj)
+		for i in 0 ..< 4 { res[i] = exact_div(prod[i], den) }
+	case:
+		return {}, false
+	}
+	return const_cq_from_lanes(type_id, res), true
+}
+
+// const_cq_equal_exact compares two complex/quaternion constants exactly.
+// ok=false means the comparison could not be made exact (NaN or an unknown
+// rounded component): the caller falls back to the f64 images.
+@(private)
+const_cq_equal_exact :: proc(tt: ^types.Table, a, b: Const_Value) -> (equal: bool, ok: bool) {
+	la, la_ok := exact_lanes_of(tt, a)
+	lb, lb_ok := exact_lanes_of(tt, b)
+	if !la_ok || !lb_ok {
+		return false, false
+	}
+	for i in 0 ..< 4 {
+		if exact_compare(la[i], lb[i]) != 0 {
+			return false, true
+		}
+	}
+	return true, true
+}
+
+// const_cq_round_lanes rounds every component of v to the precision of a
+// concrete element kind and drops the exact values: a typed constant is no
+// longer exact, and later arithmetic happens in the type's precision.
+@(private)
+const_cq_round_lanes :: proc(tt: ^types.Table, v: Const_Value, kind: types.Kind) -> Const_Value {
+	out := v
+	lanes: [4]^big.Rat
+	for i in 0 ..< 4 {
+		r, r_ok := exact_lane_of(tt, v, i)
+		if !r_ok {
+			continue
+		}
+		rounded := exact_round_to_kind(r, kind)
+		switch i {
+		case 0: out.float_value = rounded
+		case 1: out.imag_value = rounded
+		case 2: out.j_value = rounded
+		case 3: out.k_value = rounded
+		}
+	}
+	out.exact = nil
+	out.imag_exact = nil
+	out.j_exact = nil
+	out.k_exact = nil
+	out.float_rounded = true
 	return out
 }

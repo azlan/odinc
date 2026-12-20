@@ -14,6 +14,7 @@ package parser2
 import "../diag"
 import "../source"
 import "core:math"
+import "core:math/big"
 import "core:strconv"
 
 Lit_Flags :: enum u8 {
@@ -55,6 +56,10 @@ Lit_Token :: struct {
 	pos:            u32,
 	end:            u32,
 	num:            Lit_Num,
+	// Correctly rounded f64 image of an integer literal whose magnitude
+	// overflowed 128 bits (0 otherwise): the saturated 128-bit value cannot
+	// round correctly, but the exact digits still can.
+	float_mag:      f64,
 }
 
 Lit_Lexer :: struct {
@@ -660,6 +665,7 @@ scan_int_general :: proc(l: ^Lit_Lexer, start: int) -> Lit_Token #no_bounds_chec
 			l.pos += 2
 		}
 	}
+	digits_start := l.pos
 
 	max_u128 := ~u128(0)
 	b128 := u128(base)
@@ -753,11 +759,43 @@ scan_int_general :: proc(l: ^Lit_Lexer, start: int) -> Lit_Token #no_bounds_chec
 	tok.num.int.hi = hi64
 	if int_overflow {
 		tok.flags |= {.Int_Overflow}
+		// The saturated value cannot round to f64 correctly; the exact
+		// digits can. Re-read them into a big integer and round once.
+		tok.float_mag = exact_int_text_to_f64(text[digits_start:l.pos], base)
 	}
 	if imaginary {
 		tok.flags |= {.Imaginary}
 	}
 	return tok
+}
+
+// exact_int_text_to_f64 returns the correctly rounded f64 of the integer
+// spelled by `text` in `base` (underscores allowed), or 0 when it cannot be
+// parsed.
+@(private)
+exact_int_text_to_f64 :: proc(text: string, base: u64) -> f64 {
+	digits := make([dynamic]u8, 0, len(text))
+	defer delete(digits)
+	for i in 0 ..< len(text) {
+		ch := text[i]
+		if ch == '_' {
+			continue
+		}
+		d, ok := digit_value(ch)
+		if !ok || u64(d) >= base {
+			break
+		}
+		append(&digits, ch)
+	}
+	if len(digits) == 0 {
+		return 0
+	}
+	num: big.Int
+	big.string_to_int(&num, string(digits[:]), i8(base))
+	rat: big.Rat
+	big.rat_set_int(&rat, &num)
+	value, _, _ := big.rat_to_f64(&rat)
+	return value
 }
 
 // exact_decimal_parts extracts the exact decimal value of a float literal

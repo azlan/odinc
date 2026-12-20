@@ -367,8 +367,13 @@ lower_basic_lit :: proc(l: ^Lower, n: ^Node, e: ^ast.Expr) {
 			e.int_value = tok.num.int.value
 			e.int_hi = tok.num.int.hi
 			e.int_overflow = .Int_Overflow in tok.flags
+			e.float_value = tok.float_mag
 		}
 	case .Float_Lit:
+		lit_text := text_at(l, n)
+		if lit_text != "" {
+			e.float_mant_lo, e.float_mant_hi, e.float_exp10, e.float_exact = exact_decimal_parts(lit_text)
+		}
 		if .Imaginary in tok.flags {
 			e.kind = .Imaginary_Literal
 			e.float_value = tok.num.float.value
@@ -378,10 +383,6 @@ lower_basic_lit :: proc(l: ^Lower, n: ^Node, e: ^ast.Expr) {
 			e.float_value = tok.num.float.value
 			e.float_bits = tok.num.float.bits
 			e.float_ndigits = tok.float_ndigits
-			lit_text := text_at(l, n)
-			if lit_text != "" {
-				e.float_mant_lo, e.float_mant_hi, e.float_exp10, e.float_exact = exact_decimal_parts(lit_text)
-			}
 		}
 	case .Char_Lit:
 		e.kind = .Char_Literal

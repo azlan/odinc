@@ -15303,7 +15303,15 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			total_im := types.size_of(tt_im, expr.type)
 			elem_im := types.elem_of(tt_im, expr.type)
 			esize_im := types.size_of(tt_im, elem_im)
-			off_im := i32((expr.or_index + 1) * esize_im)
+			// A complex is stored [real, imag], so the i suffix lands one
+			// lane in. A quaternion is stored [i, j, k, real]: the i/j/k
+			// suffixes are lanes 0/1/2 and the real part is last.
+			off_im: i32
+			if types.is_quaternion(tt_im, strip_distinct_mat(tt_im, expr.type)) {
+				off_im = i32(expr.or_index * esize_im)
+			} else {
+				off_im = i32((expr.or_index + 1) * esize_im)
+			}
 			temp_off := alloc_temp(p, total_im)
 			emit_zero_bytes_at_rbp(p, -i32(temp_off), total_im)
 			if types.kind_of(tt_im, elem_im) == .F32 {
