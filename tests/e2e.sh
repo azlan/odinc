@@ -13458,6 +13458,18 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A type switch case must name a concrete type, not a generic template.
+expect_reject poly_type_in_type_switch "Invalid use of a polymorphic type" 'package main
+Box :: struct($T: typeid) { v: T }
+U :: union { int, f32 }
+f :: proc(u: U) {
+	#partial switch _ in u {
+	case Box:
+	case int:
+	}
+}
+main :: proc() { f(1) }'
+
 expect_reject type_switch_address_of_param "cannot be made addressable" 'package main
 U :: union { int, f32 }
 f :: proc(u: U) {

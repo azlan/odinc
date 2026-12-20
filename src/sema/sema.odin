@@ -15063,6 +15063,40 @@ type_expr_text :: proc(te: ^ast.Type_Expr) -> string {
 		}
 		strings.write_string(&b, "}")
 		return strings.to_string(b)
+	case .Procedure:
+		b := strings.builder_make()
+		strings.write_string(&b, "proc(")
+		for p, i in te.proc_params {
+			if i > 0 {
+				strings.write_string(&b, ", ")
+			}
+			if p.name != "" {
+				strings.write_string(&b, p.name)
+				strings.write_string(&b, ": ")
+			}
+			strings.write_string(&b, type_expr_text(p.type_expr))
+		}
+		strings.write_string(&b, ")")
+		if len(te.proc_returns) > 0 {
+			strings.write_string(&b, " -> ")
+			if len(te.proc_returns) == 1 && te.proc_returns[0].name == "" {
+				strings.write_string(&b, type_expr_text(te.proc_returns[0].type_expr))
+			} else {
+				strings.write_string(&b, "(")
+				for p, i in te.proc_returns {
+					if i > 0 {
+						strings.write_string(&b, ", ")
+					}
+					if p.name != "" {
+						strings.write_string(&b, p.name)
+						strings.write_string(&b, ": ")
+					}
+					strings.write_string(&b, type_expr_text(p.type_expr))
+				}
+				strings.write_string(&b, ")")
+			}
+		}
+		return strings.to_string(b)
 	}
 	return "<type>"
 }
@@ -36412,6 +36446,84 @@ switch_base_is_addressable :: proc(c: ^Checker, e: ^checked.Expr) -> bool {
 	}
 }
 
+// generic_template_named reports whether name denotes an unspecialized generic
+// struct/union template (or an alias of one).
+@(private)
+generic_template_named :: proc(tt: ^types.Table, name: string) -> bool {
+	for &g in tt.generic_structs {
+		if g.name == name {
+			return true
+		}
+	}
+	for &g in tt.generic_unions {
+		if g.name == name {
+			return true
+		}
+	}
+	if tt.generic_template_aliases != nil {
+		if _, is_alias := tt.generic_template_aliases[name]; is_alias {
+			return true
+		}
+	}
+	return false
+}
+
+// type_expr_is_polymorphic mirrors the reference's is_type_polymorphic on a
+// parsed type: an unspecialized generic parameter or template, possibly nested.
+@(private)
+type_expr_is_polymorphic :: proc(tt: ^types.Table, te: ^ast.Type_Expr) -> bool {
+	if te == nil {
+		return false
+	}
+	#partial switch te.kind {
+	case .Polymorphic:
+		return true
+	case .Named:
+		if te.pkg == "" && generic_template_named(tt, te.name) {
+			return true
+		}
+		for ta in te.type_args {
+			if type_expr_is_polymorphic(tt, ta) {
+				return true
+			}
+		}
+	case .Pointer, .Multi_Pointer, .Slice, .Dynamic, .Array:
+		return type_expr_is_polymorphic(tt, te.elem)
+	case .Procedure:
+		for &p in te.proc_params {
+			if len(p.name) > 0 && p.name[0] == '$' {
+				return true
+			}
+			if type_expr_is_polymorphic(tt, p.type_expr) {
+				return true
+			}
+		}
+		for &p in te.proc_returns {
+			if type_expr_is_polymorphic(tt, p.type_expr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// polymorphic_type_case_text returns the type text of a type switch case that
+// names a polymorphic type (an unspecialized generic template or a generic
+// parameter), which the reference rejects.
+@(private)
+polymorphic_type_case_text :: proc(tt: ^types.Table, av: ^ast.Expr) -> (string, bool) {
+	if av == nil {
+		return "", false
+	}
+	if av.kind == .Ident && generic_template_named(tt, av.name) {
+		return av.name, true
+	}
+	if av.type_expr != nil && type_expr_is_polymorphic(tt, av.type_expr) {
+		return type_expr_text(av.type_expr), true
+	}
+	return "", false
+}
+
 // switch_case_key identifies a constant switch case value for duplicate
 // detection: the coerced type plus the value's bits.
 @(private)
@@ -39000,6 +39112,11 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 							values[vi] = ce_nil
 							bound_type = types.VOID
 							continue
+						}
+						if poly_text, is_poly_case := polymorphic_type_case_text(&c.program.types, av); is_poly_case {
+							diag.add(c.diags, av.pos, "Invalid use of a polymorphic type '%s' in a type switch case", poly_text)
+							values_ok = false
+							break
 						}
 						tid, tid_ok := resolve_type_arg(&c.program.types, av, c.diags, "type switch")
 						if !tid_ok {
