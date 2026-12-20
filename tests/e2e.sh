@@ -19093,6 +19093,27 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A multi-return call argument spreads into one parameter per result, so a
+# plain group member with fewer parameters cannot shadow the polymorphic
+# member that takes the expansion (regression: test_pr_7848 through
+# core:encoding/cbor's `err_conv`).
+build_and_run proc_group_multi_return_expansion 0 'package main
+E :: union #shared_nil { ^int, ^bool }
+plain :: proc(err: E) -> E { return err }
+poly  :: proc(v: $T, err: E) -> (T, E) { return v, err }
+conv  :: proc {plain, poly}
+two :: proc() -> (v: []byte, err: E) { return []byte{7}, nil }
+helper :: proc() -> (n: int, err: E) {
+	v := conv(two()) or_return
+	return len(v), nil
+}
+main :: proc() -> int {
+	n, err := helper()
+	if err != nil { return 1 }
+	if n != 1 { return 2 }
+	return 0
+}'
+
 # #soa[N]T equality compares the elements, not the padding between columns.
 build_and_run soa_fixed_equality 0 'package main
 Q :: struct { a, b: i32, f: f32 }

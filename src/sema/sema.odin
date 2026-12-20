@@ -30536,12 +30536,34 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					for gm_ex in gmembers_ex { if gm_ex >= 0 { has_plain_ex = true } }
 					if has_plain_ex {
 						saved_nd_ex := len(c.diags.items)
-						probe_args_ex := make([]^checked.Expr, len(e.args))
+						// One probe entry per effective argument: a
+						// multi-return call spreads into one entry per
+						// returned value, exactly like the overload scoring
+						// below (a 2-value call cannot fill a 1-parameter
+						// member). probe_orig_ex maps each entry back to its
+						// AST argument.
+						probe_args_ex: [dynamic]^checked.Expr = nil
+						defer delete(probe_args_ex)
+						probe_orig_ex: [dynamic]int = nil
+						defer delete(probe_orig_ex)
 						probe_ok_ex := true
 						for pa_ex, pai_ex in e.args {
 							ca_ex := check_expr_impl(c, pa_ex, false, true)
 							if ca_ex == nil { probe_ok_ex = false; break }
-							probe_args_ex[pai_ex] = ca_ex
+							named_pa := pai_ex < len(e.arg_names) && e.arg_names[pai_ex] != ""
+							if ca_ex.kind == .Call && call_return_count(c, ca_ex) > 1 && !named_pa {
+								rc_ex := call_return_count(c, ca_ex)
+								for k_ex in 0 ..< rc_ex {
+									cp_ex := new_expr(c)
+									cp_ex^ = ca_ex^
+									cp_ex.type = call_return_type_at(c, ca_ex, k_ex)
+									append(&probe_args_ex, cp_ex)
+									append(&probe_orig_ex, pai_ex)
+								}
+							} else {
+								append(&probe_args_ex, ca_ex)
+								append(&probe_orig_ex, pai_ex)
+							}
 						}
 						resize(&c.diags.items, saved_nd_ex)
 						if probe_ok_ex {
@@ -30552,12 +30574,12 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								if cand_ex.is_variadic {
 									fixed_ex = cand_ex.variadic_index if cand_ex.variadic_index >= 0 else cand_ex.param_count - 1
 								}
-								arg_pidx_ex := make([]int, len(e.args))
+								arg_pidx_ex := make([]int, len(probe_args_ex))
 								used_ex := make([]bool, cand_ex.param_count)
 								map_ok_ex := true
-								for ai_ex in 0 ..< len(e.args) {
+								for ai_ex in 0 ..< len(probe_args_ex) {
 									an_ex := ""
-									if ai_ex < len(e.arg_names) { an_ex = e.arg_names[ai_ex] }
+									if probe_orig_ex[ai_ex] < len(e.arg_names) { an_ex = e.arg_names[probe_orig_ex[ai_ex]] }
 									arg_pidx_ex[ai_ex] = -1
 									if an_ex != "" {
 										found_ex := -1
@@ -30583,7 +30605,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								exact_ex := map_ok_ex
 								sum_ex := 0
 								if exact_ex {
-									for ai_ex in 0 ..< len(e.args) {
+									for ai_ex in 0 ..< len(probe_args_ex) {
 										pi_ex := arg_pidx_ex[ai_ex]
 										if pi_ex < 0 { exact_ex = false; sum_ex = 1 << 30; break }
 										want_ex := cand_ex.locals[pi_ex].type
@@ -30594,7 +30616,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 											// bounds without an expected type;
 											// adapt it to this member like the
 											// overload scoring does.
-											adapted_ex := adapt_generic_proc_arg(c, e.args[ai_ex], want_ex)
+											adapted_ex := adapt_generic_proc_arg(c, e.args[probe_orig_ex[ai_ex]], want_ex)
 											if adapted_ex != nil {
 												sc_ex = arg_compat_score(c, adapted_ex, want_ex)
 												// The re-check may have instantiated a
@@ -30636,7 +30658,6 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								}
 							}
 						}
-						delete(probe_args_ex)
 					}
 				}
 			}
