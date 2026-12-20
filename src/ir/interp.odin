@@ -533,6 +533,14 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 			return Reg{class = .Vec128, i = src.i, i2 = src.i2}, true
 		}
 		return Reg{class = value_class(tt, inst.type), i = src.i}, true
+	case .Vec_Cmp:
+		return interp_vec_cmp(it, inst, arg(values, args, 0), arg(values, args, 1))
+	case .Vec_Select:
+		// Bitwise select: mask lanes are all ones or all zeros.
+		m := arg(values, args, 0)
+		x := arg(values, args, 1)
+		y := arg(values, args, 2)
+		return Reg{class = .Vec128, i = (x.i & m.i) | (y.i & ~m.i), i2 = (x.i2 & m.i2) | (y.i2 & ~m.i2)}, true
 	case .Alloca:
 		align := u64(inst.align)
 		if align == 0 {
@@ -970,4 +978,107 @@ byte_swap :: proc(v: u64, size: int) -> u64 {
 		res = res << 8 | (v >> u64(8 * i)) & 0xff
 	}
 	return res
+}
+
+// interp_lane_word extracts lane `i` (of `esize` bytes) from a 16-byte value
+// held as two machine words.
+@(private)
+interp_lane_word :: proc(words: [2]u64, i, esize: int) -> u64 {
+	byte := i * esize
+	v := words[byte / 8] >> u64((byte % 8) * 8)
+	if esize < 8 {
+		v &= (u64(1) << u64(esize * 8)) - 1
+	}
+	return v
+}
+
+// interp_float_pred applies a comparison predicate to float lanes with IEEE
+// semantics: NaN is unordered, so only Ne matches it; -0.0 equals 0.0.
+@(private)
+interp_float_pred :: proc(a, b: f64, pred: Cmp_Pred) -> bool {
+	if a != a || b != b {
+		return pred == .Ne
+	}
+	#partial switch pred {
+	case .Eq: return a == b
+	case .Ne: return a != b
+	case .Lt, .Ult: return a < b
+	case .Le, .Ule: return a <= b
+	case .Gt, .Ugt: return a > b
+	case .Ge, .Uge: return a >= b
+	}
+	return false
+}
+
+// interp_int_pred applies a comparison predicate to integer lanes of `esize`
+// bytes: signed predicates sign-extend from the lane width.
+@(private)
+interp_int_pred :: proc(a, b: u64, pred: Cmp_Pred, esize: int) -> bool {
+	sa := i64(a)
+	sb := i64(b)
+	if bits := esize * 8; bits < 64 {
+		sh := u64(64 - bits)
+		sa = (i64(a) << sh) >> sh
+		sb = (i64(b) << sh) >> sh
+	}
+	#partial switch pred {
+	case .Eq: return a == b
+	case .Ne: return a != b
+	case .Lt: return sa < sb
+	case .Le: return sa <= sb
+	case .Gt: return sa > sb
+	case .Ge: return sa >= sb
+	case .Ult: return a < b
+	case .Ule: return a <= b
+	case .Ugt: return a > b
+	case .Uge: return a >= b
+	}
+	return false
+}
+
+// interp_vec_cmp evaluates a lane-wise vector comparison on two 16-byte
+// Vec128 words, producing the all-ones/zero mask the backend's Vec_Cmp
+// encodes.
+@(private)
+interp_vec_cmp :: proc(it: ^Interp, inst: ^Inst, a, b: Reg) -> (r: Reg, ok: bool) {
+	tt := it.m.tt
+	ty := inst.type
+	for types.is_distinct(tt, ty) {
+		ty = types.elem_of(tt, ty)
+	}
+	info := types.info_of(tt, ty)
+	esize := types.size_of(tt, info.elem)
+	lane := types.kind_of(tt, info.elem)
+	pred := Cmp_Pred(inst.op)
+	if esize <= 0 || esize > 8 || esize & (esize - 1) != 0 {
+		interp_error(it, "vec_cmp of unsupported lane size %d", esize)
+		return {}, false
+	}
+	a_words := [2]u64{a.i, a.i2}
+	b_words := [2]u64{b.i, b.i2}
+	out: [2]u64
+	for i in 0 ..< info.array_len {
+		av := interp_lane_word(a_words, i, esize)
+		bv := interp_lane_word(b_words, i, esize)
+		held: bool
+		#partial switch lane {
+		case .F32:
+			held = interp_float_pred(f64(transmute(f32)u32(av)), f64(transmute(f32)u32(bv)), pred)
+		case .F64:
+			held = interp_float_pred(transmute(f64)av, transmute(f64)bv, pred)
+		case .F16:
+			held = interp_float_pred(types.f16_bits_to_f64(u16(av)), types.f16_bits_to_f64(u16(bv)), pred)
+		case:
+			held = interp_int_pred(av, bv, pred, esize)
+		}
+		if held {
+			bits: u64
+			for _ in 0 ..< esize {
+				bits = bits << 8 | 0xff
+			}
+			byte := i * esize
+			out[byte / 8] |= bits << u64((byte % 8) * 8)
+		}
+	}
+	return Reg{class = .Vec128, i = out[0], i2 = out[1]}, true
 }
