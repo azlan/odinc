@@ -3905,7 +3905,9 @@ merge_into_main :: proc(ctx: ^Load_Context) #no_bounds_check {
 	bi := 0
 
 	for pd in main.procs {
-		new_procs[pi] = pd
+		cp := pd
+		cp.source_id = 1
+		new_procs[pi] = cp
 		pi += 1
 	}
 	for pgd in main.proc_groups {
@@ -3913,7 +3915,9 @@ merge_into_main :: proc(ctx: ^Load_Context) #no_bounds_check {
 		gi2 += 1
 	}
 	for cd in main.consts {
-		new_consts[ci] = cd
+		cc := cd
+		cc.source_id = 1
+		new_consts[ci] = cc
 		ci += 1
 	}
 	for gd in main.globals {
@@ -3969,13 +3973,21 @@ merge_into_main :: proc(ctx: ^Load_Context) #no_bounds_check {
 		bi += 1
 	}
 
+	// One source id per parsed File: positions are file-relative, and the
+	// checker compares declaration ranges (nested-declaration ownership)
+	// only within the same source file. Merged declarations keep theirs.
+	next_src_id: u32 = 2
 	for i := 1; i < n; i += 1 {
 		for f in ctx.packages[i].files {
 			if f == nil {
 				continue
 			}
+			src_id := next_src_id
+			next_src_id += 1
 			for pd in f.procs {
-				new_procs[pi] = pd
+				cp := pd
+				cp.source_id = src_id
+				new_procs[pi] = cp
 				pi += 1
 			}
 			for pgd in f.proc_groups {
@@ -3983,7 +3995,9 @@ merge_into_main :: proc(ctx: ^Load_Context) #no_bounds_check {
 				gi2 += 1
 			}
 			for cd in f.consts {
-				new_consts[ci] = cd
+				cc := cd
+				cc.source_id = src_id
+				new_consts[ci] = cc
 				ci += 1
 			}
 			for gd in f.globals {

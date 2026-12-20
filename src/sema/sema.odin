@@ -533,6 +533,32 @@ Nested_Override :: struct {
 @(private)
 active_const_env: ^Const_Env
 
+// Memo of nested-override evaluations for one top-level constant evaluation
+// (see const_eval_expr). A constant referenced twice in one expression would
+// otherwise re-evaluate its whole subtree each time, so a declaration chain
+// that references the previous constant twice costs 2^depth evaluations.
+// The key carries everything that can change the result of evaluating one
+// declaration's expression; the memo is cleared when the outermost
+// const_eval_expr returns, so no value outlives its evaluation context.
+@(private)
+Const_Memo_Key :: struct {
+	decl:      ^ast.Const_Decl,
+	expected:  types.ID,
+	allow_min: bool,
+}
+
+@(private)
+Const_Memo_Entry :: struct {
+	value: Const_Value,
+	ok:    bool,
+}
+
+@(private)
+const_eval_depth: int
+
+@(private)
+const_memo: map[Const_Memo_Key]Const_Memo_Entry
+
 // AST file of the check currently running (or of the incremental session).
 // Type resolution can ask for a constant environment without being inside a
 // constant declaration; attaching the file lets #run in those positions find
@@ -5043,6 +5069,14 @@ const_eval_procedure_of :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, 
 }
 
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
+	const_eval_depth += 1
+	defer {
+		const_eval_depth -= 1
+		if const_eval_depth == 0 && const_memo != nil {
+			delete(const_memo)
+			const_memo = nil
+		}
+	}
 	if e.is_run && e.kind != .Call {
 		diag.add(env.diags, e.pos, "'#run' expects a procedure call")
 		return {}, false
@@ -5274,6 +5308,12 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			// The override decl carries its declared type, which the bare
 			// expression evaluation would not apply (`Latin : string16 : "héllo"`
 			// must not evaluate as a plain string).
+			memo_key := Const_Memo_Key{decl = ov_decl, expected = env.expected_type, allow_min = allow_i64_min_magnitude}
+			if const_memo != nil {
+				if memo_entry, memo_hit := const_memo[memo_key]; memo_hit {
+					return memo_entry.value, memo_entry.ok
+				}
+			}
 			saved_exp_ovc := env.expected_type
 			declared_ovc: types.ID = types.INVALID
 			if ov_decl.type_expr != nil {
@@ -5286,13 +5326,18 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			}
 			val_ovc, val_ovc_ok := const_eval_expr(env, ov_decl.expr, allow_i64_min_magnitude)
 			env.expected_type = saved_exp_ovc
-			if !val_ovc_ok {
-				return {}, false
-			}
-			if declared_ovc != types.INVALID && declared_ovc != val_ovc.type {
+			if val_ovc_ok && declared_ovc != types.INVALID && declared_ovc != val_ovc.type {
 				val_ovc = const_value_with_declared_type(env, ov_decl.expr, declared_ovc, val_ovc)
 			}
-			return val_ovc, true
+			if const_memo == nil {
+				const_memo = make(map[Const_Memo_Key]Const_Memo_Entry)
+			}
+			if val_ovc_ok {
+				const_memo[memo_key] = Const_Memo_Entry{value = val_ovc, ok = true}
+				return val_ovc, true
+			}
+			const_memo[memo_key] = Const_Memo_Entry{ok = false}
+			return {}, false
 		}
 		if env.expected_type != types.INVALID && env.enums != nil {
 			exp_enum := env.expected_type
@@ -12642,9 +12687,14 @@ activate_when_nested_overrides :: proc(c: ^Checker, decl: ^ast.Proc = nil) {
 			// carry no package prefix, so pkg_visible cannot scope them, and
 			// activating them for another procedure would evaluate the
 			// conditions with that procedure's polymorphic substitutions.
+			// Positions are file-relative, so the range test needs the same
+			// source file (see resolve_nested_consts_for_instantiation).
 			if decl != nil && decl.end_pos > decl.pos && is_nested_decl_name(grp_g.gname) {
 				owned_g := false
 				for cand_g in grp_g.candidates {
+					if cand_g.source_id != 0 && decl.source_id != 0 && cand_g.source_id != decl.source_id {
+						continue
+					}
 					if cand_g.pos >= decl.pos && cand_g.pos < decl.end_pos {
 						owned_g = true
 						break
@@ -12803,7 +12853,12 @@ resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc, mo
 	// Entries owned by this procedure. Nested declarations are
 	// package-private, and a proc-local one belongs only to the procedure
 	// whose source range contains it (its name carries no package prefix, so
-	// pkg_visible cannot scope it).
+	// pkg_visible cannot scope it). Positions are file-relative, so the
+	// source-range test only applies within one source file: a procedure
+	// from another file must not claim this file's constants by position
+	// (a core:strconv instantiation used to own this file's local constants
+	// whenever their offsets happened to fall in its range, re-evaluating
+	// whole constant chains exponentially).
 	owned := make([dynamic]int, 0, 16)
 	defer delete(owned)
 	for ei_own in c.nested_plain_entries {
@@ -12811,6 +12866,9 @@ resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc, mo
 			continue
 		}
 		cd_own := c.const_env.entries[ei_own].decl
+		if cd_own.source_id != 0 && decl.source_id != 0 && cd_own.source_id != decl.source_id {
+			continue
+		}
 		if decl.end_pos > decl.pos && (cd_own.pos < decl.pos || cd_own.pos >= decl.end_pos) {
 			continue
 		}

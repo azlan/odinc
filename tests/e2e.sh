@@ -6994,6 +6994,35 @@ else
 	echo "FAIL odinc_test_mode_threaded_pool: build or first run timed out" >&2
 	fail=$((fail + 1))
 fi
+# A constant chain where every link references the previous one twice used to
+# be re-evaluated without memoization: 2^depth evaluations of the same
+# subtree. An unrelated generic instantiation resolving this file's nested
+# constants (positions are file-relative) could trigger it, so this shape must
+# compile in well under a second instead of spinning for minutes.
+{
+	CHAIN_DIR="$TMP/const_chain"
+	mkdir -p "$CHAIN_DIR"
+	{
+		echo 'package main'
+		echo 'g :: proc($T: typeid) {'
+		echo '	X0 :: 0.3'
+		for chain_i in $(seq 1 32); do
+			echo "	X$chain_i :: X$((chain_i - 1))*X$((chain_i - 1))"
+		done
+		echo '	_ = X32'
+		echo '}'
+		echo 'main :: proc() {'
+		echo '	g(int)'
+		echo '}'
+	} > "$CHAIN_DIR/main.odin"
+	if odinc_bin build "$CHAIN_DIR/main.odin" -o "$CHAIN_DIR/bin" >/dev/null 2>&1; then
+		echo "ok   const_chain_generic_instantiation"
+		pass=$((pass + 1))
+	else
+		echo "FAIL const_chain_generic_instantiation: build failed or timed out (exponential re-evaluation?)" >&2
+		fail=$((fail + 1))
+	fi
+}
 # A bare relative -o name must still be launched: `sh -c "name"` would search
 # PATH and fail with 127 instead of running the freshly built binary.
 if ( cd "$TEST_MODE_DIR" && timeout 30 "$ODIN_BIN" test tests.odin -o rel_test_bin >/dev/null 2>&1 ); then

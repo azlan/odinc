@@ -239,6 +239,10 @@ Const_Decl :: struct {
 	// Nested declaration inside a procedure with polymorphic parameters;
 	// its type can only be resolved per instantiation.
 	is_poly_nested: bool,
+	// Identity of the source file this declaration was parsed from (0 when
+	// unknown). Positions are file-relative, so a source-range comparison is
+	// only meaningful between declarations of the same source file.
+	source_id: u32,
 }
 
 // When_Tag marks a declaration produced by a deferred file-scope `when`
@@ -464,6 +468,10 @@ Proc :: struct {
 	// `#align_stack` in the asm constraint list: the template may use the
 	// stack (push/call/write the stack pointer).
 	asm_align_stack: bool,
+	// Identity of the source file this procedure was parsed from (0 when
+	// unknown). Positions are file-relative, so a source-range comparison is
+	// only meaningful between declarations of the same source file.
+	source_id: u32,
 	poly_names: []string,
 	deferred_kind: Deferred_Proc_Kind,
 	deferred_name: string,
