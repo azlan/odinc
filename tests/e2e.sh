@@ -8890,6 +8890,116 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run bit_set_pair_sizes 42 'package main
+K :: enum u32 { A = 0, F = 65, J = 95 }
+S12 :: bit_set[K; [3]u32]
+K10 :: enum u32 { A = 0, F = 65, J = 79 }
+T10 :: bit_set[K10; [5]u16]
+P :: struct { s: S12, n: int }
+count :: #force_no_inline proc(s: S12) -> int {
+	n := 0
+	for k in s { n += 1 }
+	return n
+}
+use :: #force_no_inline proc(s: S12) -> int {
+	r := 0
+	if .A in s { r += 1 }
+	if .F in s { r += 10 }
+	if .J in s { r += 100 }
+	return r
+}
+ret :: #force_no_inline proc(x: int) -> S12 {
+	s: S12
+	if x >= 1 { s += {.A} }
+	if x >= 2 { s += {.F} }
+	if x >= 3 { s += {.J} }
+	return s
+}
+pair :: #force_no_inline proc(ok: bool) -> (S12, int) {
+	if ok { return S12{.A, .F, .J}, 7 }
+	return {}, -1
+}
+main :: proc() -> int {
+	s := S12{.A, .F, .J}
+	if size_of(S12) != 12 { return 1 }
+	if use(s) != 111 { return 2 }
+	if use(ret(3)) != 111 { return 3 }
+	if count(s) != 3 { return 4 }
+	if .J not_in ret(3) { return 5 }
+	x := S12{.A}
+	x += {.J}
+	if .J not_in x || count(x) != 2 { return 6 }
+	x &= s
+	if .J not_in x || .F in x { return 7 }
+	x = s
+	x -= {.F}
+	if .F in x || .A not_in x { return 8 }
+	expected := ~S12{}
+	expected -= {.A, .F, .J}
+	if ~s != expected { return 9 }
+	p := P{s, 3}
+	q := p
+	if p != q || p.s != s { return 10 }
+	q.s -= {.J}
+	if p.s == q.s { return 11 }
+	v, n := pair(true)
+	w, m := pair(false)
+	if n != 7 || m != -1 || use(v) != 111 || use(w) != 0 { return 12 }
+	if !(S12{.A} <= s) || (s <= S12{.A}) { return 13 }
+	t := T10{.F}
+	if size_of(T10) != 10 || (.F not_in t) || count10(t) != 1 { return 14 }
+	if use10(t) != 10 { return 15 }
+	return 42
+}
+count10 :: #force_no_inline proc(s: T10) -> int {
+	n := 0
+	for k in s { n += 1 }
+	return n
+}
+use10 :: #force_no_inline proc(s: T10) -> int {
+	r := 0
+	if .A in s { r += 1 }
+	if .F in s { r += 10 }
+	if .J in s { r += 100 }
+	return r
+}'
+
+# 9..15-byte bit sets travel as two words through the shared ABI classifier;
+# an SSA-emitted caller and a direct-emitted callee (or the reverse) must
+# agree on the layout.
+build_and_run_ssa bit_set_pair_sizes_ssa 42 'package main
+K :: enum u32 { A = 0, F = 65, J = 95 }
+S12 :: bit_set[K; [3]u32]
+count :: #force_no_inline proc(s: S12) -> int {
+	n := 0
+	for k in s { n += 1 }
+	return n
+}
+use :: #force_no_inline proc(s: S12) -> int {
+	r := 0
+	if .A in s { r += 1 }
+	if .F in s { r += 10 }
+	if .J in s { r += 100 }
+	return r
+}
+ret :: #force_no_inline proc(x: int) -> S12 {
+	s: S12
+	if x >= 1 { s += {.A} }
+	if x >= 2 { s += {.F} }
+	if x >= 3 { s += {.J} }
+	return s
+}
+main :: proc() -> int {
+	s := S12{.A, .F, .J}
+	if use(s) != 111 { return 1 }
+	if use(ret(3)) != 111 { return 2 }
+	if count(s) != 3 { return 3 }
+	x := S12{.A}
+	x += {.J}
+	if .J not_in x || count(x) != 2 { return 4 }
+	return 42
+}'
+
 build_and_run bit_set_wide_backing 42 'package main
 Key :: enum { A = 0, B = 63, C = 64, D = 200, E = 348 }
 Set :: bit_set[Key; [6]u64]
@@ -18294,7 +18404,7 @@ main :: proc() -> int {
 	if transmute([4]u64)(a &~ b) != ([4]u64{0, 0, 0, 1 << 63}) { return 4 }
 	if !(b < a) || !(a > b) || (a <= b) { return 5 }
 	s := BS{.A, .C, .E}
-	if card(s) != 3 { return 6 }
+	if count(s) != 3 { return 6 }
 	if card(~s) != 5 { return 7 }
 	if card(a) != 1 { return 8 }
 	s |= {.B}

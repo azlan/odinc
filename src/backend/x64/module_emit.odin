@@ -720,6 +720,63 @@ emit_mask_bits :: proc(p: ^Proc_Builder, type_id: types.ID) {
 	}
 }
 
+// bitset_is_pair reports whether a bit set travels as the two-word RAX:RDX
+// value: more than one machine word and at most two (16 bytes). One-word sets
+// are plain integers; wider sets are memory objects.
+@(private)
+bitset_is_pair :: proc(tt: ^types.Table, type_id: types.ID) -> bool {
+	if types.kind_of(tt, type_id) != .Bit_Set {
+		return false
+	}
+	size := types.size_of(tt, type_id)
+	return size > 8 && size <= 16
+}
+
+// Load the `count` (1..7) trailing bytes of a 9..15-byte bit set into `dst`,
+// zero-extended: the pair's high word is clean so two-word operations (eq,
+// subset, named masks) never see stale bits.
+@(private)
+emit_load_bitset_tail :: proc(e: ^Emitter, dst: Reg, base: Reg, disp: i32, count: int) {
+	switch count {
+	case 1:
+		movzx_r32_m8(e, dst, base, disp)
+	case 2:
+		movzx_r64_m16(e, dst, base, disp)
+	case 4:
+		mov_r32_m32(e, dst, base, disp)
+	case:
+		xor_r32_r32(e, dst, dst)
+		for i in 0 ..< count {
+			movzx_r32_m8(e, .R11, base, disp + i32(i))
+			if i > 0 {
+				shl_r64_imm8(e, .R11, u8(8 * i))
+			}
+			or_r64_r64(e, dst, .R11)
+		}
+	}
+}
+
+// Store the `count` (1..7) trailing bytes of a 9..15-byte bit set from `src`.
+@(private)
+emit_store_bitset_tail :: proc(e: ^Emitter, src: Reg, base: Reg, disp: i32, count: int) {
+	switch count {
+	case 1:
+		mov_m8_r64(e, base, disp, src)
+	case 2:
+		mov_m16_r64(e, base, disp, src)
+	case 4:
+		mov_m32_r64(e, base, disp, src)
+	case:
+		for i in 0 ..< count {
+			mov_r64_r64(e, .R11, src)
+			if i > 0 {
+				shr_r64_imm8(e, .R11, u8(8 * i))
+			}
+			mov_m8_r64(e, base, disp + i32(i), .R11)
+		}
+	}
+}
+
 @(private)
 emit_load_bitset_from_mem :: proc(p: ^Proc_Builder, type_id: types.ID, base: Reg, disp: i32) {
 	e := &p.m.e
@@ -743,6 +800,16 @@ emit_load_bitset_from_mem :: proc(p: ^Proc_Builder, type_id: types.ID, base: Reg
 		} else {
 			mov_r64_m64(e, .RAX, base, disp)
 			mov_r64_m64(e, .RDX, base, disp + 8)
+		}
+	} else if size > 8 {
+		// 9..15-byte set: low word plus the exact tail bytes in RDX.
+		if base == .RAX {
+			mov_r64_m64(e, .RCX, base, disp)
+			emit_load_bitset_tail(e, .RDX, base, disp + 8, size - 8)
+			mov_r64_r64(e, .RAX, .RCX)
+		} else {
+			mov_r64_m64(e, .RAX, base, disp)
+			emit_load_bitset_tail(e, .RDX, base, disp + 8, size - 8)
 		}
 	} else {
 		mov_r64_m64(e, .RAX, base, disp)
@@ -771,6 +838,9 @@ emit_store_bitset_to_mem :: proc(p: ^Proc_Builder, type_id: types.ID, base: Reg,
 	} else if size == 16 {
 		mov_m64_r64(e, base, disp, .RAX)
 		mov_m64_r64(e, base, disp + 8, .RDX)
+	} else if size > 8 {
+		mov_m64_r64(e, base, disp, .RAX)
+		emit_store_bitset_tail(e, .RDX, base, disp + 8, size - 8)
 	} else {
 		mov_m64_r64(e, base, disp, .RAX)
 	}
@@ -1510,7 +1580,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 	for id, i in arg_types {
 		k := types.kind_of(tt, id)
 		size := types.size_of(tt, id)
-		if k == .String || k == .Slice || k == .Any || k == .Soa_Pointer || k == .I128 || k == .U128 || (k == .Bit_Set && size == 16) {
+		if k == .String || k == .Slice || k == .Any || k == .Soa_Pointer || k == .I128 || k == .U128 || bitset_is_pair(tt, id) {
 			if reg_used + 2 <= len(ARG_REGS) {
 				loc := Arg_Location{kind = .Register, reg_start = reg_used, words = 2, size = 16}
 				loc.word_reg[0] = reg_used
@@ -1939,7 +2009,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			lea_r64_m64(e, .R8, .RBP, -i32(temp))
 			mov_m64_r64(e, .R8, 0, .RCX)
 			mov_m64_r64(e, .R8, 8, .RDX)
-		} else if arg_kind == .I128 || arg_kind == .U128 || (arg_kind == .Bit_Set && size == 16) {
+		} else if arg_kind == .I128 || arg_kind == .U128 || bitset_is_pair(tt, arg.type) {
 			temp := alloc_temp(p, 16)
 			stage_offsets[i] = temp
 			mov_m64_r64(e, .RBP, -i32(temp), .RAX)
@@ -2747,7 +2817,7 @@ emit_direct_call :: proc(p: ^Proc_Builder, callee_idx: int, arg_offs: []int) -> 
 					mov_r64_m64(e, ARG_REGS[loc.word_reg[w]], .RBP, src_disp + i32(w * 8))
 				}
 			}
-		} else if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .Soa_Pointer || arg_kind == .I128 || arg_kind == .U128 || (arg_kind == .Bit_Set && types.size_of(tt, arg_types[i]) == 16) {
+		} else if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .Soa_Pointer || arg_kind == .I128 || arg_kind == .U128 || bitset_is_pair(tt, arg_types[i]) {
 			for w in 0 ..< loc.words {
 				mov_r64_m64(e, ARG_REGS[loc.word_reg[w]], .RBP, src_disp + i32(w * 8))
 			}
@@ -11469,7 +11539,7 @@ emit_or_return_error :: proc(p: ^Proc_Builder, err_type: types.ID, err_index: in
 	} else if ret_kind == .String || ret_kind == .Slice || ret_kind == .Any || ret_kind == .Soa_Pointer {
 		mov_r64_m64(e, .RAX, .RBP, -i32(err_temp_off))
 		mov_r64_m64(e, .RDX, .RBP, -i32(err_temp_off) + 8)
-	} else if ret_kind == .I128 || ret_kind == .U128 || (ret_kind == .Bit_Set && types.size_of(&p.m.program.types, p.return_type) == 16) {
+	} else if ret_kind == .I128 || ret_kind == .U128 || bitset_is_pair(tt, p.return_type) {
 		mov_r64_m64(e, .RAX, .RBP, -i32(err_temp_off))
 		mov_r64_m64(e, .RDX, .RBP, -i32(err_temp_off) + 8)
 	} else if is_float_kind(ret_kind) {
@@ -13902,6 +13972,13 @@ emit_bitset128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	t1 := alloc_temp(p, 16)
 	t2 := alloc_temp(p, 16)
+	// The operands may be 9..15-byte sets: zero both slots first so the
+	// bytes past a short operand read as zero in eq and subset tests.
+	xor_r32_r32(e, .RAX, .RAX)
+	mov_m64_r64(e, .RBP, -i32(t1), .RAX)
+	mov_m64_r64(e, .RBP, -i32(t1) + 8, .RAX)
+	mov_m64_r64(e, .RBP, -i32(t2), .RAX)
+	mov_m64_r64(e, .RBP, -i32(t2) + 8, .RAX)
 	emit_expr(p, expr.left)
 	emit_store_value_at_rbp(p, expr.left.type, -i32(t1))
 	emit_expr(p, expr.right)
@@ -14969,7 +15046,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_r64_imm64(e, .RAX, expr.int_value)
 		}
 		lit_kind := types.kind_of(&p.m.program.types, expr.type)
-		if lit_kind == .I128 || lit_kind == .U128 || (lit_kind == .Bit_Set && types.size_of(&p.m.program.types, expr.type) == 16) {
+		if lit_kind == .I128 || lit_kind == .U128 || bitset_is_pair(&p.m.program.types, expr.type) {
 			if expr.int_hi == 0 {
 				xor_r32_r32(e, .RDX, .RDX)
 			} else {
@@ -15598,7 +15675,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				break
 			}
 			is_bs_sl := types.kind_of(&p.m.program.types, expr.type) == .Bit_Set
-			is_bs128_sl := is_bs_sl && types.size_of(&p.m.program.types, expr.type) == 16
+			is_bs128_sl := is_bs_sl && bitset_is_pair(&p.m.program.types, expr.type)
 			bs_sz_sl := types.size_of(&p.m.program.types, expr.type)
 			if is_bs_sl && bs_sz_sl > 16 {
 				// Set with an array backing wider than two words: build the
@@ -16305,7 +16382,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				} else if sk == .Bit_Set {
 					emit_endian_mem_swap(p, expr.args[0].type)
 					mov_m64_r64(e, .RBP, -i32(src_off), .RAX)
-					if src_size == 16 {
+					if src_size > 8 {
 						mov_m64_r64(e, .RBP, -i32(src_off) + 8, .RDX)
 					}
 				} else {
@@ -16516,7 +16593,7 @@ case .Complex_Construct:
 			if types.kind_of(&p.m.program.types, expr.type) == .I128 || types.kind_of(&p.m.program.types, expr.type) == .U128 {
 				not_r64(e, .RDX)
 			} else if types.kind_of(&p.m.program.types, expr.type) == .Bit_Set {
-				if types.size_of(&p.m.program.types, expr.type) == 16 {
+				if bitset_is_pair(&p.m.program.types, expr.type) {
 					not_r64(e, .RDX)
 					mask_hi_cb := bitset_named_mask_lane(p, expr.type, 1)
 					if mask_hi_cb == 0 {
@@ -17037,7 +17114,7 @@ case .Complex_Construct:
 			emit_int128_binary(p, expr)
 			return
 		}
-		if (left_kind == .Bit_Set && types.size_of(&p.m.program.types, expr.left.type) == 16) || (types.kind_of(&p.m.program.types, expr.right.type) == .Bit_Set && types.size_of(&p.m.program.types, expr.right.type) == 16) {
+		if bitset_is_pair(&p.m.program.types, expr.left.type) || bitset_is_pair(&p.m.program.types, expr.right.type) {
 			bsop := expr.binary_op
 			if bsop == .Add || bsop == .Sub || bsop == .And || bsop == .Or || bsop == .Xor || bsop == .AndNot || bsop == .Eq || bsop == .Ne ||
 			   bsop == .Lt || bsop == .Le || bsop == .Gt || bsop == .Ge {
@@ -18580,7 +18657,7 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 		mov_r64_m64(e, .R8, .RBP, -i32(ltemp))
 		emit_load_bitset_from_mem(p, base_tid, .R8, 0)
 		mov_m64_r64(e, .RBP, -i32(save_t), .RAX)
-		if bsz == 16 {
+		if bsz > 8 {
 			mov_m64_r64(e, .RBP, -i32(save_t) + 8, .RDX)
 		}
 		mov_r64_m64(e, .R9, .RBP, -i32(rtemp))
@@ -18588,7 +18665,7 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 		mov_r64_m64(e, .RCX, .RBP, -i32(save_t))
 		cmp_r64_r64(e, .RAX, .RCX)
 		emit_jcc(p, .NE, ne_label)
-		if bsz == 16 {
+		if bsz > 8 {
 			mov_r64_m64(e, .RCX, .RBP, -i32(save_t) + 8)
 			cmp_r64_r64(e, .RDX, .RCX)
 			emit_jcc(p, .NE, ne_label)
@@ -19400,6 +19477,34 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			}
 			if stmt.assign_op == .Set {
 				emit_expr(p, stmt.expr)
+			} else if lhs_kind_w == .Bit_Set && bitset_is_pair(&p.m.program.types, stmt.lhs.type) {
+				// Two-word set: keep both limbs of the old value and of the
+				// right operand, then combine limb by limb.
+				assign_old_off := alloc_temp(p, 16)
+				emit_load_at_rax(p, stmt.lhs.type)
+				mov_m64_r64(e, .RBP, -i32(assign_old_off), .RAX)
+				mov_m64_r64(e, .RBP, -i32(assign_old_off) + 8, .RDX)
+				emit_expr(p, stmt.expr)
+				mov_r64_r64(e, .RCX, .RAX)
+				mov_r64_r64(e, .R8, .RDX)
+				mov_r64_m64(e, .RAX, .RBP, -i32(assign_old_off))
+				mov_r64_m64(e, .RDX, .RBP, -i32(assign_old_off) + 8)
+				for half in 0 ..< 2 {
+					lo := half == 0 ? Reg.RAX : Reg.RDX
+					rhs_r := half == 0 ? Reg.RCX : Reg.R8
+					#partial switch stmt.assign_op {
+					case .And:
+						and_r64_r64(e, lo, rhs_r)
+					case .Xor:
+						xor_r64_r64(e, lo, rhs_r)
+					case .AndNot, .Sub:
+						not_r64(e, rhs_r)
+						and_r64_r64(e, lo, rhs_r)
+					case:
+						or_r64_r64(e, lo, rhs_r)
+					}
+				}
+				emit_mask_bits(p, stmt.lhs.type)
 			} else {
 				// Load old value from the saved address.
 				assign_old_off := alloc_temp(p, 8)
@@ -19496,7 +19601,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_defers_above(p, 0, stmt.pos)
 				mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 				mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + 8)
-			} else if ret_kind == .I128 || ret_kind == .U128 || (ret_kind == .Bit_Set && types.size_of(&p.m.program.types, p.return_type) == 16) {
+			} else if ret_kind == .I128 || ret_kind == .U128 || bitset_is_pair(&p.m.program.types, p.return_type) {
 				temp_off := alloc_temp(p, 16)
 				mov_m64_r64(e, .RBP, -i32(temp_off), .RAX)
 				mov_m64_r64(e, .RBP, -i32(temp_off) + 8, .RDX)
@@ -20591,8 +20696,8 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
 				}
 			}
-		} else if pkind == .String || pkind == .Slice || pkind == .Any || pkind == .Soa_Pointer || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 || pkind == .I128 || pkind == .U128 || (pkind == .Bit_Set && types.size_of(&m.program.types, ptype) == 16) {
-			is_wide_int := pkind == .I128 || pkind == .U128 || (pkind == .Bit_Set && types.size_of(&m.program.types, ptype) == 16)
+		} else if pkind == .String || pkind == .Slice || pkind == .Any || pkind == .Soa_Pointer || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 || pkind == .I128 || pkind == .U128 || bitset_is_pair(&m.program.types, ptype) {
+			is_wide_int := pkind == .I128 || pkind == .U128 || bitset_is_pair(&m.program.types, ptype)
 			if is_wide_int && loc.words == 2 && effective_endian(&m.program.types, ptype) == 2 {
 				mov_r64_r64(&m.e, .RAX, ARG_REGS[loc.word_reg[0]])
 				mov_r64_r64(&m.e, .RDX, ARG_REGS[loc.word_reg[1]])
