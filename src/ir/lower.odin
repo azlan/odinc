@@ -3313,17 +3313,53 @@ lower_mem_op :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return dst
 }
 
+// lower_append_fixed appends to an inline fixed-capacity dynamic array. The
+// elements start at offset zero and the length follows them at len_off. Only
+// the available elements are written; the result is that number, not the new
+// length. No allocator or context is involved.
+@(private)
+lower_append_fixed :: proc(l: ^Lowerer, hdr: Value_ID, data: Value_ID, len0: Value_ID, count_v: Value_ID, stages: []Value_ID, is_spread: bool, spread_data: Value_ID, elem_type: types.ID, cap_fx: int, len_off: int) -> Value_ID {
+	int_ty := types.add_pointer(l.tt, types.INT)
+	layout_size := types.size_of(l.tt, elem_type)
+	avail := binary(&l.b, .Sub, types.INT, const_int(&l.b, types.INT, u64(cap_fx)), len0)
+	want := is_spread ? count_v : const_int(&l.b, types.INT, u64(len(stages)))
+	no_room := icmp(&l.b, .Uge, types.BOOL, want, avail)
+	write_count := select_value(&l.b, types.INT, no_room, avail, want)
+	if layout_size == 0 {
+		store(&l.b, field_ptr(&l.b, hdr, len_off, int_ty), add(&l.b, types.INT, len0, write_count))
+		return write_count
+	}
+	if is_spread {
+		dst := elem_ptr(&l.b, data, len0, layout_size, 0, types.add_pointer(l.tt, elem_type))
+		bytes := binary(&l.b, .Mul, types.INT, write_count, const_int(&l.b, types.INT, u64(layout_size)))
+		lower_copy_bytes(l, dst, spread_data, bytes)
+	} else {
+		for stage, i in stages {
+			idx := add(&l.b, types.INT, len0, const_int(&l.b, types.INT, u64(i)))
+			dst := elem_ptr(&l.b, data, idx, layout_size, 0, types.add_pointer(l.tt, elem_type))
+			room := icmp(&l.b, .Ugt, types.BOOL, write_count, const_int(&l.b, types.INT, u64(i)))
+			copy_i := create_block(&l.b)
+			skip_i := create_block(&l.b)
+			cond_br(&l.b, room, copy_i, skip_i)
+			switch_block(&l.b, copy_i)
+			l.terminated = false
+			blit(&l.b, dst, stage, i64(layout_size))
+			br(&l.b, skip_i)
+			switch_block(&l.b, skip_i)
+			l.terminated = false
+		}
+	}
+	store(&l.b, field_ptr(&l.b, hdr, len_off, int_ty), add(&l.b, types.INT, len0, write_count))
+	return write_count
+}
+
 // lower_append lowers `append(&d, x, ...)` for a dynamic array: stage the
 // values, grow the buffer through the header's allocator (or the context's)
-// when the capacity is short, copy, and bump the length. The append result
-// (an Allocator_Error) is the allocator's error of a failed grow.
+// when the capacity is short, copy, and bump the length. Fixed-capacity arrays
+// write inline without allocating. The result is the number of elements
+// appended, not the updated length.
 @(private)
 lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
-	info := allocator_info(l)
-	if !info.available {
-		lower_fail(l, "append without an available context allocator")
-		return INVALID_VALUE
-	}
 	base := e.left.type
 	for types.is_distinct(l.tt, base) {
 		base = types.elem_of(l.tt, base)
@@ -3333,9 +3369,14 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_failf(l, "append of unsupported type: %s", k)
 		return INVALID_VALUE
 	}
-	if types.info_of(l.tt, base).is_fixed_cap {
-		lower_fail(l, "append of a fixed-capacity dynamic array")
-		return INVALID_VALUE
+	fixed_cap := types.info_of(l.tt, base).is_fixed_cap
+	info: Allocator_Info
+	if !fixed_cap {
+		info = allocator_info(l)
+		if !info.available {
+			lower_fail(l, "append without an available context allocator")
+			return INVALID_VALUE
+		}
 	}
 	is_spread := e.or_index == 1
 	elem_type := types.elem_of(l.tt, base)
@@ -3367,9 +3408,15 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		src_base := resolve_distinct_type(l.tt, arg.type)
 		if types.kind_of(l.tt, src_base) == .Dynamic {
-			// The source is a header address: {data, len, cap}.
-			spread_data = load(&l.b, field_ptr(&l.b, src, 0, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
-			spread_len = load(&l.b, field_ptr(&l.b, src, 8, types.add_pointer(l.tt, types.INT)), types.INT)
+			if types.info_of(l.tt, src_base).is_fixed_cap {
+				len_off := types.fixed_cap_len_offset(l.tt, elem_type, types.info_of(l.tt, src_base).array_len)
+				spread_data = as_type(l, field_ptr(&l.b, src, 0, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+				spread_len = load(&l.b, field_ptr(&l.b, src, len_off, types.add_pointer(l.tt, types.INT)), types.INT)
+			} else {
+				// The source is a header address: {data, len, cap}.
+				spread_data = load(&l.b, field_ptr(&l.b, src, 0, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+				spread_len = load(&l.b, field_ptr(&l.b, src, 8, types.add_pointer(l.tt, types.INT)), types.INT)
+			}
 		} else if value_class(l.tt, arg.type) == .Pair_Int {
 			spread_data = pair_lo(&l.b, types.RAWPTR, src)
 			spread_len = pair_hi(&l.b, types.INT, src)
@@ -3408,10 +3455,24 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		count_v = const_int(&l.b, types.INT, u64(count))
 	}
+	len_off := 8
+	cap_fx := 0
+	if fixed_cap {
+		cap_fx = types.info_of(l.tt, base).array_len
+		len_off = types.fixed_cap_len_offset(l.tt, elem_type, cap_fx)
+	}
 	data_ty := types.add_pointer(l.tt, types.RAWPTR)
 	int_ty := types.add_pointer(l.tt, types.INT)
-	data0 := load(&l.b, field_ptr(&l.b, hdr, 0, data_ty), types.RAWPTR)
-	len0 := load(&l.b, field_ptr(&l.b, hdr, 8, int_ty), types.INT)
+	data0: Value_ID
+	if fixed_cap {
+		data0 = as_type(l, field_ptr(&l.b, hdr, 0, data_ty), types.RAWPTR)
+	} else {
+		data0 = load(&l.b, field_ptr(&l.b, hdr, 0, data_ty), types.RAWPTR)
+	}
+	len0 := load(&l.b, field_ptr(&l.b, hdr, len_off, int_ty), types.INT)
+	if fixed_cap {
+		return lower_append_fixed(l, hdr, data0, len0, count_v, stages, is_spread, spread_data, elem_type, cap_fx, len_off)
+	}
 	cap0 := load(&l.b, field_ptr(&l.b, hdr, 16, int_ty), types.INT)
 	needed := add(&l.b, types.INT, len0, count_v)
 	grow_bb := create_block(&l.b)
@@ -3924,12 +3985,16 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return load(&l.b, len_ptr, e.type)
 		}
 		if left_kind == .Dynamic {
-			// Dynamic array header {data, len, cap}: len is the second field.
+			base := resolve_distinct_type(l.tt, e.left.type)
 			hdr := lower_expr(l, e.left)
 			if l.failed {
 				return INVALID_VALUE
 			}
-			len_ptr := field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT))
+			len_off := 8
+			if types.info_of(l.tt, base).is_fixed_cap {
+				len_off = types.fixed_cap_len_offset(l.tt, types.elem_of(l.tt, base), types.info_of(l.tt, base).array_len)
+			}
+			len_ptr := field_ptr(&l.b, hdr, len_off, types.add_pointer(l.tt, types.INT))
 			return load(&l.b, len_ptr, e.type)
 		}
 		x := lower_expr(l, e.left)
@@ -4597,18 +4662,24 @@ lower_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		length = const_int(&l.b, types.INT, 0x7fff_ffff_ffff_ffff)
 	} else if base_kind == .Dynamic {
-		// A dynamic array header is {data, len, cap}; slicing reads the first
-		// two fields.
 		hdr := lower_expr(l, e.left)
 		if l.failed {
 			return INVALID_VALUE
 		}
 		elem := types.elem_of(l.tt, base_ty)
 		ep := types.add_pointer(l.tt, elem)
-		data_ptr := field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, ep))
-		data = load(&l.b, data_ptr, ep)
-		len_ptr := field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT))
-		length = load(&l.b, len_ptr, types.INT)
+		if types.info_of(l.tt, base_ty).is_fixed_cap {
+			data = as_type(l, field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, ep)), ep)
+			len_off := types.fixed_cap_len_offset(l.tt, elem, types.info_of(l.tt, base_ty).array_len)
+			len_ptr := field_ptr(&l.b, hdr, len_off, types.add_pointer(l.tt, types.INT))
+			length = load(&l.b, len_ptr, types.INT)
+		} else {
+			// A heap dynamic array header is {data, len, cap}.
+			data_ptr := field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, ep))
+			data = load(&l.b, data_ptr, ep)
+			len_ptr := field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT))
+			length = load(&l.b, len_ptr, types.INT)
+		}
 	} else if is_array {
 		array_ty := base_kind == .Array ? base_ty : types.elem_of(l.tt, base_ty)
 		base_addr := base_kind == .Array ? lower_addr(l, e.left) : lower_expr(l, e.left)
@@ -5045,17 +5116,26 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return elem_ptr(&l.b, base_addr, idx_int, stride, 0, ptr_type)
 		}
 		if bk == .Dynamic {
-			// Dynamic array: the header is {data, len, cap}; bounds check
-			// against len, then index the data pointer.
+			base_type := resolve_distinct_type(l.tt, base.type)
+			fixed := types.info_of(l.tt, base_type).is_fixed_cap
+			// Heap dynamic arrays keep a data pointer at offset zero. Fixed
+			// capacity arrays store their elements inline there instead.
 			hdr := lower_expr(l, base)
 			if l.failed {
 				return INVALID_VALUE
 			}
-			elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, base.type))
+			elem := types.elem_of(l.tt, base_type)
 			ptr_ty := types.add_pointer(l.tt, elem)
-			data_ptr := field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, ptr_ty))
-			data := load(&l.b, data_ptr, ptr_ty)
-			len_ptr := field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT))
+			len_off := 8
+			data: Value_ID
+			if fixed {
+				len_off = types.fixed_cap_len_offset(l.tt, elem, types.info_of(l.tt, base_type).array_len)
+				data = as_type(l, field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, ptr_ty)), ptr_ty)
+			} else {
+				data_ptr := field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, ptr_ty))
+				data = load(&l.b, data_ptr, ptr_ty)
+			}
+			len_ptr := field_ptr(&l.b, hdr, len_off, types.add_pointer(l.tt, types.INT))
 			length := load(&l.b, len_ptr, types.INT)
 			idx := lower_expr(l, e.right)
 			if l.failed {
@@ -7975,6 +8055,58 @@ lower_union_construct :: proc(l: ^Lowerer, union_ty, src_ty: types.ID, x: Value_
 	return buf
 }
 
+// lower_cstring_to_string builds a string header from a cstring without
+// copying its bytes. The length is the number of elements before the first
+// NUL; nil has length zero.
+@(private)
+lower_cstring_to_string :: proc(l: ^Lowerer, e: ^checked.Expr, x: Value_ID) -> Value_ID {
+	src := e.left.type
+	dst := e.type
+	is_u16 := types.info_of(l.tt, src).string_encoding == 1
+	elem := types.U8
+	stride := 1
+	if is_u16 {
+		elem = types.U16
+		stride = 2
+	}
+	ptr_ty := types.add_pointer(l.tt, elem)
+	data := as_type(l, x, ptr_ty)
+	zero := const_int(&l.b, types.INT, 0)
+	one := const_int(&l.b, types.INT, 1)
+	nil_bb := create_block(&l.b)
+	loop_bb := create_block(&l.b)
+	body_bb := create_block(&l.b)
+	done_bb := create_block(&l.b)
+	pre := l.b.current
+	is_nil := icmp(&l.b, .Eq, types.BOOL, data, const_int(&l.b, ptr_ty, 0))
+	cond_br(&l.b, is_nil, nil_bb, loop_bb)
+
+	switch_block(&l.b, nil_bb)
+	l.terminated = false
+	br(&l.b, done_bb)
+
+	switch_block(&l.b, loop_bb)
+	l.terminated = false
+	len_phi := phi(&l.b, types.INT, []Value_ID{zero, zero}, []Block_ID{pre, body_bb})
+	addr := elem_ptr(&l.b, data, len_phi, stride, 0, ptr_ty)
+	ch := load(&l.b, addr, elem)
+	is_nul := icmp(&l.b, .Eq, types.BOOL, ch, const_int(&l.b, elem, 0))
+	cond_br(&l.b, is_nul, done_bb, body_bb)
+
+	switch_block(&l.b, body_bb)
+	l.terminated = false
+	next_len := add(&l.b, types.INT, len_phi, one)
+	br(&l.b, loop_bb)
+	len_inst := &l.fn.insts[int(l.fn.values[int(len_phi)].inst)]
+	l.fn.operands[int(len_inst.args_start) + 1] = next_len
+	l.fn.phi_preds[int(len_inst.preds_start) + 1] = body_bb
+
+	switch_block(&l.b, done_bb)
+	l.terminated = false
+	len_result := phi(&l.b, types.INT, []Value_ID{zero, len_phi}, []Block_ID{nil_bb, loop_bb})
+	return make_pair(&l.b, dst, data, len_result)
+}
+
 // lower_bool_conversion reinterprets a bool as a one-byte integer (and back):
 // the IR has no Ext between a bool and an integer, but a bool is a byte.
 @(private)
@@ -8052,6 +8184,9 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	sc := value_class(l.tt, src)
 	dc := value_class(l.tt, dst)
+	if types.kind_of(l.tt, src) == .CString && types.kind_of(l.tt, dst) == .String {
+		return lower_cstring_to_string(l, e, x)
+	}
 	if sc == .Pair_Int && dc == .Int {
 		// 128 -> 64 bits: the low word.
 		return pair_lo(&l.b, dst, x)

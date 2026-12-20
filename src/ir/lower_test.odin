@@ -1568,6 +1568,62 @@ PAIR_CASES := []struct {
 	text: string,
 }{
 	{
+		// Fixed-capacity dynamic arrays store elements inline and their length
+		// after the inline data. Appends truncate to the remaining capacity,
+		// return the number written, and do not need an allocator context.
+		"append_fixed_capacity",
+		`package main
+P :: struct { a, b: int }
+Empty :: struct {}
+
+fixed_probe :: #force_no_inline proc() -> int {
+	f: [dynamic; 4]int
+	if append(&f, 1, 2) != 2 { return 1 }
+	if len(f) != 2 || f[0] != 1 || f[1] != 2 { return 2 }
+	three := []int{3, 4, 5}
+	if append(&f, ..three) != 2 { return 3 }
+	if len(f) != 4 || f[2] != 3 || f[3] != 4 { return 4 }
+	if append(&f, 6) != 0 || f[3] != 4 { return 5 }
+	s := f[:]
+	if len(s) != 4 || s[1] != 2 || s[3] != 4 { return 6 }
+	clear(&f)
+	if append(&f, 7, 8) != 2 || len(f) != 2 || f[0] != 7 || f[1] != 8 { return 7 }
+	return 42
+}
+
+aggregate_probe :: #force_no_inline proc() -> int {
+	a: [dynamic; 2]P
+	if append(&a, P{3, 4}, P{5, 6}) != 2 { return 1 }
+	if len(a) != 2 || a[0].a != 3 || a[1].b != 6 { return 2 }
+	return 42
+}
+
+zero_probe :: #force_no_inline proc() -> int {
+	z: [dynamic; 2]Empty
+	if append(&z, Empty{}, Empty{}) != 2 { return 1 }
+	if len(z) != 2 { return 2 }
+	if append(&z, Empty{}) != 0 || len(z) != 2 { return 3 }
+	return 42
+}
+
+spread_probe :: #force_no_inline proc() -> int {
+	src: [dynamic; 4]int
+	append(&src, 1, 2, 3)
+	dst: [dynamic; 2]int
+	if append(&dst, ..src[:]) != 2 { return 1 }
+	if len(dst) != 2 || dst[0] != 1 || dst[1] != 2 { return 2 }
+	return 42
+}
+
+main :: proc() -> int {
+	if fixed_probe() != 42 { return 1 }
+	if aggregate_probe() != 42 { return 2 }
+	if zero_probe() != 42 { return 3 }
+	if spread_probe() != 42 { return 4 }
+	return 42
+}`,
+	},
+	{
 		// make lowers through the context allocator (an indirect call) and
 		// fills the slice/dynamic-array headers.
 		"make_slice_dynamic",
@@ -3124,6 +3180,32 @@ main :: proc() -> int {
 	p := memchr(&buf[0], 'c', 4)
 	if p == nil { return 3 }
 	if memchr(&buf[0], 'z', 4) != nil { return 4 }
+	return 42
+}`,
+	},
+	{
+		// A foreign cstring result converted to string must retain both the
+		// pointer and the NUL-scanned length, including the nil case.
+		"foreign_cstring_to_string",
+		`package main
+foreign import libc "system:c"
+foreign libc {
+	setenv :: proc(name, value: cstring, overwrite: i32) -> i32 ---
+	getenv :: proc(name: cstring) -> cstring ---
+	unsetenv :: proc(name: cstring) -> i32 ---
+}
+main :: proc() -> int {
+	name := "ODINC_SSA_CSTRING_TEST_7F3A"
+	if setenv(name, "hello", 1) != 0 { return 1 }
+	p := getenv(name)
+	if p == nil { return 2 }
+	s := string(p)
+	if len(s) != 5 || s[0] != 'h' || s[4] != 'o' { return 3 }
+	if unsetenv(name) != 0 { return 4 }
+	missing := getenv(name)
+	if missing != nil { return 5 }
+	empty := string(missing)
+	if len(empty) != 0 { return 6 }
 	return 42
 }`,
 	},
