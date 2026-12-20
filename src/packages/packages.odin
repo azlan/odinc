@@ -13,6 +13,7 @@ import "../diag"
 import "../lexer2"
 import "../parser2"
 import arena "../arena"
+import "../sandbox"
 import "../source"
 
 foreign import libc "system:c"
@@ -1086,23 +1087,19 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 	}
 
 	resolved: string
-	coll_dirs := [3]string{"core", "base", "vendor"}
-	for coll_dir in coll_dirs {
-		prefix_len := len(coll_dir) + 1
-		if len(import_path) > prefix_len && strings.has_prefix(import_path, coll_dir) && import_path[len(coll_dir)] == ':' {
-			rest := import_path[prefix_len:]
-			root, root_ok := collection_root(ctx)
-			if !root_ok {
-				add_at_loc(ctx, parent_loc, pos, "could not find imported package '%s' (set ODIN_ROOT)", import_path)
-				return {}, false
-			}
-			joined, jerr := os.join_path({root, coll_dir, rest}, context.allocator)
+	if i := strings.index_byte(import_path, ':'); i > 0 {
+		name := import_path[:i]
+		rest := import_path[i + 1:]
+		if dir, ok := sandbox.collection_path(name); ok {
+			joined, jerr := os.join_path({dir, rest}, context.allocator)
 			if jerr != nil {
 				add_at_loc(ctx, parent_loc, pos, "could not resolve package import '%s'", import_path)
 				return {}, false
 			}
 			resolved = joined
-			break
+		} else if name == "core" || name == "base" || name == "vendor" {
+			add_at_loc(ctx, parent_loc, pos, "could not find imported package '%s' (set ODIN_ROOT)", import_path)
+			return {}, false
 		}
 	}
 	if resolved == "" && os.is_absolute_path(import_path) {

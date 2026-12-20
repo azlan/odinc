@@ -7,6 +7,7 @@ import "core:sys/linux"
 import "../../src/driver"
 import ir "../../src/ir"
 import "core:strings"
+import "../../src/sandbox"
 import "../../src/spike"
 import x64 "../../src/backend/x64"
 
@@ -92,6 +93,45 @@ apply_noop_arg :: proc(arg: string) -> bool {
 		return true
 	}
 	if strings.has_prefix(arg, "-microarch:") {
+		return true
+	}
+	return false
+}
+
+// apply_sandbox_arg consumes the path-confinement flags:
+// -sandbox-root:<dir> (repeatable) and -collection:<name>=<dir> (repeatable).
+// -no-entry-point only tells the official driver not to require a main
+// procedure; odinc's check never requires one, so it is a no-op.
+apply_sandbox_arg :: proc(arg: string) -> bool {
+	if strings.has_prefix(arg, "-sandbox-root:") {
+		dir := arg[len("-sandbox-root:"):]
+		if dir == "" {
+			fmt.eprintln("-sandbox-root expects a directory")
+			os.exit(2)
+		}
+		if !sandbox.add_sandbox_root(dir) {
+			fmt.eprintfln("-sandbox-root must be a directory, got '%s'", dir)
+			os.exit(2)
+		}
+		return true
+	}
+	if strings.has_prefix(arg, "-collection:") {
+		rest := arg[len("-collection:"):]
+		eq := strings.index_byte(rest, '=')
+		if eq <= 0 {
+			fmt.eprintln("-collection expects name=directory")
+			os.exit(2)
+		}
+		name := rest[:eq]
+		dir := rest[eq + 1:]
+		if !sandbox.add_collection(name, dir) {
+			fmt.eprintfln("Library collection '%s' path must be a directory, got '%s'", name, dir)
+			os.exit(2)
+		}
+		return true
+	}
+	if arg == "-no-entry-point" {
+		driver.set_no_entry_point(true)
 		return true
 	}
 	return false
@@ -266,6 +306,8 @@ main :: proc() {
 				i += 1
 			} else if apply_noop_arg(arg) {
 				i += 1
+			} else if apply_sandbox_arg(arg) {
+				i += 1
 			} else if arg == "-file" {
 				// A file argument is always a self-contained package in odinc,
 				// so the official flag is accepted as a no-op.
@@ -282,6 +324,7 @@ main :: proc() {
 				i += 1
 			}
 		}
+		sandbox.register_collection_roots()
 		if src_path == "" {
 			fmt.eprintln("odinc: no input file")
 			os.exit(2)
@@ -351,6 +394,8 @@ main :: proc() {
 				i += 1
 			} else if apply_noop_arg(arg) {
 				i += 1
+			} else if apply_sandbox_arg(arg) {
+				i += 1
 			} else if arg == "-keep-executable" {
 				keep_exec = true
 				i += 1
@@ -370,6 +415,7 @@ main :: proc() {
 				i += 1
 			}
 		}
+		sandbox.register_collection_roots()
 		if src_path == "" {
 			fmt.eprintln("odinc: no input file")
 			os.exit(2)
@@ -424,6 +470,8 @@ main :: proc() {
 				i += 1
 			} else if apply_noop_arg(arg) {
 				i += 1
+			} else if apply_sandbox_arg(arg) {
+				i += 1
 			} else if arg == "-file" {
 				// A file argument is always a self-contained package in odinc,
 				// so the official flag is accepted as a no-op.
@@ -439,6 +487,7 @@ main :: proc() {
 				os.exit(2)
 			}
 		}
+		sandbox.register_collection_roots()
 		if src_path == "" {
 			fmt.eprintln("odinc: usage: odinc check <file.odin>")
 			os.exit(2)

@@ -21633,8 +21633,8 @@ fi
 # A source file reached through a symlink imports relative to the package
 # directory it was named from, not the file's real location.
 REACHED="$TMP/pkg_reached"
-mkdir -p "$REACHED/d" "$REACHED/src" "$REACHED/helper"
-cat > "$REACHED/helper/helper.odin" <<'EOF'
+mkdir -p "$REACHED/d/helper" "$REACHED/src"
+cat > "$REACHED/d/helper/helper.odin" <<'EOF'
 package helper
 
 H :: 2
@@ -21670,6 +21670,77 @@ if odinc_bin build "$TMP/entry_package_name.odin" -o "$TMP/entry_package_name" 2
 else
 	echo "FAIL entry_package_name" >&2
 	cat "$TMP/entry_package_name.err" >&2 || true
+	fail=$((fail + 1))
+fi
+
+# A package with no procedures checks with -no-entry-point (as the official
+# driver allows for library packages).
+printf '%s\n' 'package main' > "$TMP/empty_package.odin"
+if odinc_bin check "$TMP/empty_package.odin" -no-entry-point 2>"$TMP/empty_package.err"; then
+	echo "ok   empty_package_no_entry_point"
+	pass=$((pass + 1))
+else
+	echo "FAIL empty_package_no_entry_point" >&2
+	cat "$TMP/empty_package.err" >&2 || true
+	fail=$((fail + 1))
+fi
+
+# #exists and -collection in path directives: a collection path names a file
+# under the collection directory; #exists tests rather than reads.
+mkdir -p "$TMP/coll/sub"
+printf 'hi\n' > "$TMP/coll/sub/a.txt"
+cat > "$TMP/exists_collection.odin" <<'EOF'
+package main
+
+A :: #exists("../__no_such_file_anywhere__")
+B :: #exists(#file)
+C :: #load("foo:sub/a.txt", string)
+
+main :: proc() {
+	assert(!A)
+	assert(B)
+	assert(C == "hi\n")
+}
+EOF
+if odinc_bin build "$TMP/exists_collection.odin" "-collection:foo=$TMP/coll" -o "$TMP/exists_collection" 2>"$TMP/exists_collection.err" &&
+   run_bin "$TMP/exists_collection"; then
+	echo "ok   exists_and_collection"
+	pass=$((pass + 1))
+else
+	echo "FAIL exists_and_collection" >&2
+	cat "$TMP/exists_collection.err" >&2 || true
+	fail=$((fail + 1))
+fi
+
+# -sandbox-root confines path directives to the named roots.
+printf 'data\n' > "$TMP/sandbox_data.txt"
+cat > "$TMP/sandboxed.odin" <<'EOF'
+package main
+
+A :: #load("sandbox_data.txt")
+
+main :: proc() {
+	assert(len(A) == 5)
+}
+EOF
+if odinc_bin build "$TMP/sandboxed.odin" "-sandbox-root:$TMP" -o "$TMP/sandboxed" 2>"$TMP/sandboxed.err" &&
+   run_bin "$TMP/sandboxed"; then
+	echo "ok   sandbox_root_inside"
+	pass=$((pass + 1))
+else
+	echo "FAIL sandbox_root_inside" >&2
+	cat "$TMP/sandboxed.err" >&2 || true
+	fail=$((fail + 1))
+fi
+if odinc_bin check "$TMP/sandboxed.odin" "-sandbox-root:$TMP/coll" >"$TMP/sandboxed_out.err" 2>&1; then
+	echo "FAIL sandbox_root_outside: expected rejection" >&2
+	fail=$((fail + 1))
+elif grep -q "is outside every -sandbox-root" "$TMP/sandboxed_out.err"; then
+	echo "ok   sandbox_root_outside (rejected)"
+	pass=$((pass + 1))
+else
+	echo "FAIL sandbox_root_outside: missing diagnostic" >&2
+	cat "$TMP/sandboxed_out.err" >&2
 	fail=$((fail + 1))
 fi
 

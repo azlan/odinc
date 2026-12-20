@@ -6,6 +6,8 @@
 // directives become their dedicated expression kinds.
 package parser2
 
+import "core:os"
+
 import "../ast"
 import "../diag"
 import "../source"
@@ -847,6 +849,8 @@ lower_basic_directive_call :: proc(l: ^Lower, callee: ^Node, args: []^Node) -> ^
 		return lower_load_directive(l, args)
 	case "load_directory":
 		return lower_load_directive(l, args, true)
+	case "exists":
+		return lower_load_directive(l, args, false, true)
 	case "run":
 		if len(args) == 1 {
 			inner := lower_expr(l, args[0])
@@ -884,7 +888,53 @@ lower_basic_directive_call :: proc(l: ^Lower, callee: ^Node, args: []^Node) -> ^
 	return nil
 }
 
-lower_load_directive :: proc(l: ^Lower, args: []^Node, directory: bool = false) -> ^ast.Expr {
+// has_collection_prefix reports a `name:rest` library-collection path.
+has_collection_prefix :: proc(path: string) -> bool {
+	for i in 0 ..< len(path) {
+		if path[i] == '/' {
+			return false
+		}
+		if path[i] == ':' {
+			return i > 0
+		}
+	}
+	return false
+}
+
+// source_dir_abs returns the absolute directory of the source file being
+// lowered (l.src.path may be relative to the process working directory).
+source_dir_abs :: proc(l: ^Lower) -> (dir: string, ok: bool) {
+	last_slash := -1
+	for i in 0 ..< len(l.src.path) {
+		if l.src.path[i] == '/' {
+			last_slash = i
+		}
+	}
+	spelled := "."
+	if last_slash > 0 {
+		spelled = l.src.path[:last_slash]
+	}
+	if os.is_absolute_path(spelled) {
+		return spelled, true
+	}
+	cwd, err := os.get_working_directory(context.allocator)
+	if err != nil {
+		return "", false
+	}
+	defer delete(cwd)
+	joined, jerr := os.join_path({cwd, spelled}, context.allocator)
+	if jerr != nil {
+		return "", false
+	}
+	cleaned, cerr := os.clean_path(joined, context.allocator)
+	delete(joined)
+	if cerr != nil {
+		return "", false
+	}
+	return cleaned, true
+}
+
+lower_load_directive :: proc(l: ^Lower, args: []^Node, directory: bool = false, exists: bool = false) -> ^ast.Expr {
 	e := new_expr_node(l)
 	e.pos = 0
 	if len(args) > 0 {
@@ -892,32 +942,48 @@ lower_load_directive :: proc(l: ^Lower, args: []^Node, directory: bool = false) 
 	}
 	e.kind = .Load
 	e.load_dir = directory
+	e.load_exists = exists
+	// Absolute directory of this source file: relative paths resolve
+	// against it, at parse time (literals) and check time (constants).
+	src_dir, src_dir_ok := source_dir_abs(l)
+	if src_dir_ok {
+		dir_bytes := make([]u8, len(src_dir))
+		copy(dir_bytes, src_dir)
+		append(&l.owned_bytes, dir_bytes)
+		e.load_base = string(dir_bytes)
+	}
 	if len(args) == 0 {
 		return e
 	}
 	path := lower_expr(l, args[0])
 	if path != nil && path.kind == .String_Literal && len(path.string_bytes) > 0 {
 		path_str := string(path.string_bytes)
-		if path_str != l.src.path && path_str[0] != '/' {
-			last_slash := -1
-			for i in 0 ..< len(l.src.path) {
-				if l.src.path[i] == '/' {
-					last_slash = i
+		if path_str == l.src.path {
+			// `#load(#file)`: the file itself, made absolute like the
+			// other literal paths.
+			if src_dir_ok {
+				base := os.base(path_str)
+				joined, jerr := os.join_path({src_dir, base}, context.allocator)
+				if jerr == nil {
+					cleaned, cerr := os.clean_path(joined, context.allocator)
+					delete(joined)
+					if cerr == nil {
+						path.string_bytes = transmute([]u8)cleaned
+					}
 				}
 			}
-			if last_slash > 0 {
-				joined := make([dynamic]u8, 0, last_slash + 1 + len(path_str))
-				for i in 0 ..< last_slash {
-					append(&joined, l.src.path[i])
-				}
-				append(&joined, '/')
-				for i in 0 ..< len(path_str) {
-					append(&joined, path_str[i])
-				}
-				bytes := joined[:]
-				path.string_bytes = bytes
-				// Owned by the expression (destroy_expr), not the file.
+		} else if path_str[0] != '/' && !has_collection_prefix(path_str) && src_dir_ok {
+			joined := make([dynamic]u8, 0, len(src_dir) + 1 + len(path_str))
+			for i in 0 ..< len(src_dir) {
+				append(&joined, src_dir[i])
 			}
+			append(&joined, '/')
+			for i in 0 ..< len(path_str) {
+				append(&joined, path_str[i])
+			}
+			bytes := joined[:]
+			path.string_bytes = bytes
+			// Owned by the expression (destroy_expr), not the file.
 		}
 	}
 	e.args = root_slice(^ast.Expr, l, 1)

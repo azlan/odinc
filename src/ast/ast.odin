@@ -113,6 +113,11 @@ Expr :: struct {
 	// `#load_directory(path)`: the Load expression names a directory whose
 	// entries become a []File_Info value.
 	load_dir: bool,
+	// `#exists(path)`: the Load expression tests the path instead of reading.
+	load_exists: bool,
+	// Directory of the source file the Load directive appears in. Relative
+	// paths resolve against it (and sandbox diagnostics use it as the base).
+	load_base: string,
 	// `#partial` was applied to this expression (compound literals). Only
 	// enumerated array literals consult it: it suppresses the missing-case
 	// diagnostics.

@@ -10,6 +10,7 @@ import "core:time"
 import "../ast"
 import "../checked"
 import "../diag"
+import "../sandbox"
 import "../strtab"
 import "../types"
 
@@ -33,6 +34,15 @@ append_fast :: #force_inline proc(arr: ^[dynamic]$T, v: T) #no_bounds_check {
 
 set_test_mode :: proc(active: bool) {
 	test_mode_active = active
+}
+
+// no_entry_point_active is -no-entry-point: the entry point ("main"
+// procedure) is not required, as when checking a library package.
+@(private)
+no_entry_point_active: bool
+
+set_no_entry_point :: proc(active: bool) {
+	no_entry_point_active = active
 }
 
 @(private)
@@ -4591,13 +4601,31 @@ const_eval_call_multi :: proc(env: ^Const_Env, e: ^ast.Expr) -> ([]Const_Value, 
 }
 
 @(private)
-read_load_file :: proc(env: ^Const_Env, pos: int, path_str: string) -> ([]u8, bool) {
-	// Relative literal paths are absolutized against the source file
-	// directory by the parser; anything still relative resolves vs CWD.
-	full_path := path_str
+// const_path_string reads a constant string of any string kind (string,
+// cstring, string16, cstring16) as path text. Constant string values keep
+// UTF-8 bytes; the encoding is applied when they are materialized.
+const_path_string :: proc(env: ^Const_Env, v: Const_Value) -> (string, bool) {
+	k := types.kind_of(env.tt, v.type)
+	if k != .String && k != .CString {
+		return "", false
+	}
+	return string(v.string_bytes), true
+}
+
+@(private)
+read_load_file :: proc(env: ^Const_Env, pos: int, path_str, base: string) -> ([]u8, bool) {
+	// The parser absolutizes relative literal paths against the source file
+	// directory; anything still relative resolves against it here (a path
+	// computed from a constant). Collection paths and -sandbox-root
+	// confinement go through the shared resolver.
+	full_path, path_ok := sandbox.check_path(path_str, base, pos, env.diags)
+	if !path_ok {
+		return nil, false
+	}
+	defer delete(full_path)
 	data_ld, err_ld := os.read_entire_file(full_path, context.allocator)
 	if err_ld != nil {
-		diag.add(env.diags, pos, "Failed to `#load` file: %s; file cannot be found", full_path)
+		diag.add(env.diags, pos, "Failed to `#load` file: %s; file cannot be found", path_str)
 		return nil, false
 	}
 	return data_ld, true
@@ -4661,8 +4689,13 @@ ensure_load_dir_file_info :: proc(tt: ^types.Table) -> types.ID {
 // name, subdirectories skipped), the shape the reference's
 // `#load_directory` produces for []File_Info.
 @(private)
-read_load_directory :: proc(env: ^Const_Env, pos: int, path_str: string) -> ([]Dir_Entry, bool) {
-	f, ferr := os.open(path_str)
+read_load_directory :: proc(env: ^Const_Env, pos: int, path_str, base: string) -> ([]Dir_Entry, bool) {
+	full_path, path_ok := sandbox.check_path(path_str, base, pos, env.diags)
+	if !path_ok {
+		return nil, false
+	}
+	defer delete(full_path)
+	f, ferr := os.open(full_path)
 	if ferr != nil {
 		diag.add(env.diags, pos, "Failed to `#load_directory`: %s; directory cannot be found", path_str)
 		return nil, false
@@ -4691,10 +4724,10 @@ read_load_directory :: proc(env: ^Const_Env, pos: int, path_str: string) -> ([]D
 			os.file_info_delete(fi, context.allocator)
 			continue
 		}
-		full := make([]u8, len(path_str) + 1 + len(fi.name))
-		copy(full, path_str)
-		full[len(path_str)] = '/'
-		copy(full[len(path_str) + 1:], fi.name)
+		full := make([]u8, len(full_path) + 1 + len(fi.name))
+		copy(full, full_path)
+		full[len(full_path)] = '/'
+		copy(full[len(full_path) + 1:], fi.name)
 		data, rerr := os.read_entire_file(string(full), context.allocator)
 		delete(full)
 		if rerr != nil {
@@ -4724,8 +4757,8 @@ read_load_directory :: proc(env: ^Const_Env, pos: int, path_str: string) -> ([]D
 // File_Info array global and the entry count; an empty directory appends
 // nothing and returns count 0.
 @(private)
-build_load_dir_backing :: proc(program: ^checked.Program, env: ^Const_Env, pos: int, path: string, fi_type: types.ID) -> (info_gi: int, count: int, ok: bool) {
-	entries_ld, entries_ld_ok := read_load_directory(env, pos, path)
+build_load_dir_backing :: proc(program: ^checked.Program, env: ^Const_Env, pos: int, path: string, fi_type: types.ID, base: string = "") -> (info_gi: int, count: int, ok: bool) {
+	entries_ld, entries_ld_ok := read_load_directory(env, pos, path, base)
 	if !entries_ld_ok {
 		return -1, 0, false
 	}
@@ -5220,11 +5253,24 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				return {}, false
 			}
 			pv_ld, pv_ok_ld := const_eval_expr(env, e.args[0], false)
-			if !pv_ok_ld || (pv_ld.type != types.STRING && pv_ld.type != types.CSTRING) {
+			path_ld := ""
+			path_ok_ld := false
+			if pv_ok_ld {
+				path_ld, path_ok_ld = const_path_string(env, pv_ld)
+			}
+			if !path_ok_ld {
 				diag.add(env.diags, e.pos, "'#load' path must be a compile-time string")
 				return {}, false
 			}
-			bytes_ld, bytes_ok_ld := read_load_file(env, e.pos, string(pv_ld.string_bytes))
+			if e.load_exists {
+				exists_path, exists_ok := sandbox.check_path(path_ld, e.load_base, e.pos, env.diags)
+				if !exists_ok {
+					return {}, false
+				}
+				defer delete(exists_path)
+				return Const_Value{type = types.BOOL, bool_value = os.exists(exists_path)}, true
+			}
+			bytes_ld, bytes_ok_ld := read_load_file(env, e.pos, path_ld, e.load_base)
 			if !bytes_ok_ld {
 				return {}, false
 			}
@@ -9785,6 +9831,9 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 		return types.CALLER_LOCATION, true
 
 	case .Load:
+		if e.load_exists {
+			return types.BOOL, true
+		}
 		if e.load_dir {
 			fi_t := ensure_load_dir_file_info(env.tt)
 			return types.add_slice(env.tt, fi_t), true
@@ -26594,16 +26643,34 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				env_ld = &tmp_env_ld
 			}
 			pv_ld, pv_ok_ld := const_eval_expr(env_ld, e.args[0], false)
-			if !pv_ok_ld || (pv_ld.type != types.STRING && pv_ld.type != types.CSTRING) {
+			path_ld := ""
+			path_ok_ld := false
+			if pv_ok_ld {
+				path_ld, path_ok_ld = const_path_string(env_ld, pv_ld)
+			}
+			if !path_ok_ld {
 				diag.add(c.diags, e.pos, "'#load' path must be a compile-time string")
 				return nil
+			}
+			if e.load_exists {
+				exists_path, exists_ok := sandbox.check_path(path_ld, e.load_base, e.pos, c.diags)
+				if !exists_ok {
+					return nil
+				}
+				defer delete(exists_path)
+				out_ex := new_expr(c)
+				out_ex.kind = .Bool_Literal
+				out_ex.bool_value = os.exists(exists_path)
+				out_ex.type = types.BOOL
+				out_ex.pos = e.pos
+				return out_ex
 			}
 			if e.load_dir {
 				// #load_directory in a procedure: the []File_Info entries live
 				// in backing globals (the same layout as a global
 				// #load_directory), and the local value is a slice of them.
 				fi_t_ldd := ensure_load_dir_file_info(&c.program.types)
-				info_gi_ldd, n_ldd, ok_ldd := build_load_dir_backing(c.program, env_ld, e.pos, string(pv_ld.string_bytes), fi_t_ldd)
+				info_gi_ldd, n_ldd, ok_ldd := build_load_dir_backing(c.program, env_ld, e.pos, path_ld, fi_t_ldd, e.load_base)
 				if !ok_ldd {
 					return nil
 				}
@@ -26627,7 +26694,7 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				out_ldd2.pos = e.pos
 				return out_ldd2
 			}
-			bytes_ld, bytes_ok_ld := read_load_file(env_ld, e.pos, string(pv_ld.string_bytes))
+			bytes_ld, bytes_ok_ld := read_load_file(env_ld, e.pos, path_ld, e.load_base)
 			if !bytes_ok_ld {
 				return nil
 			}
@@ -44213,6 +44280,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	for &cd2 in file.consts {
 		append_fast(&when_env.entries, Const_Entry{decl = &cd2, state = .Unresolved})
 	}
+	foreign_libs_ok := true
 	for &fl in file.foreign_libs {
 		spec_text := fl.spec
 		if fl.spec_expr != nil {
@@ -44228,6 +44296,10 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			}
 			diag.destroy(&scratch_fl)
 		}
+		if !sandbox.check_foreign_lib(spec_text, fl.dir, fl.pos, diags) {
+			foreign_libs_ok = false
+			continue
+		}
 		bytes := make([]u8, len(spec_text))
 		copy(bytes, spec_text)
 		dir := strings.clone(fl.dir)
@@ -44236,6 +44308,9 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	// Deferred file-scope `when` branches: keep only the declarations of the
 	// active branch before anything below registers or indexes them.
 	valid := prune_inactive_when_decls(file, &program.types, &enum_infos, diags, iface_consts)
+	if !foreign_libs_ok {
+		valid = false
+	}
 
 	// Top-level names are unique across procedures, constants, and globals.
 	// Presize: the map holds one entry per top-level declaration, and growth
@@ -45636,9 +45711,10 @@ types.add_alias(&program.types, cd.name, tid)
 	ast_needed: []bool
 	if reachable_only {
 		ast_needed = compute_ast_reachable(file, is_template, validated_stdlib if skip_imported_bodies else nil, diags, extra_reach)
-		if ast_needed == nil {
-			// A deferred procedure body failed to parse or lower; its
-			// diagnostics are already in `diags`.
+		// A nil result signals a deferred procedure body that failed to parse
+		// or lower (its diagnostics are already in `diags`). An empty package
+		// has no procedures to reach and legitimately yields a nil slice.
+		if ast_needed == nil && len(file.procs) > 0 {
 			return {}, false
 		}
 		defer delete(ast_needed)
@@ -46030,7 +46106,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 	}
-	if !has_main {
+	if !has_main && !no_entry_point_active {
 		diag.add(diags, file.package_pos, "no 'main' procedure found")
 		valid = false
 	}
@@ -46689,8 +46765,8 @@ types.add_alias(&program.types, cd.name, tid)
 				// point at a backing blob of the file contents.
 				path_ld := ""
 				pv_ld, pv_ld_ok := const_eval_expr(&const_env, gd.expr.args[0], false)
-				if pv_ld_ok && (pv_ld.type == types.STRING || pv_ld.type == types.CSTRING) {
-					path_ld = string(pv_ld.string_bytes)
+				if pv_ld_ok {
+					path_ld, _ = const_path_string(&const_env, pv_ld)
 				}
 				if path_ld == "" {
 					diag.add(diags, gd.pos, "'#load_directory' path must be a compile-time string")
@@ -46698,7 +46774,7 @@ types.add_alias(&program.types, cd.name, tid)
 					continue
 				}
 				fi_type := types.elem_of(&program.types, g.type)
-				info_gi_ld, n_entries_ld, ok_ld := build_load_dir_backing(&program, &const_env, gd.expr.pos, path_ld, fi_type)
+				info_gi_ld, n_entries_ld, ok_ld := build_load_dir_backing(&program, &const_env, gd.expr.pos, path_ld, fi_type, gd.expr.load_base)
 				if !ok_ld {
 					global_valid = false
 					continue

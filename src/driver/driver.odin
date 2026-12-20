@@ -15,6 +15,7 @@ import "../ast"
 import "../sema"
 import "../packages"
 import "../checked"
+import "../sandbox"
 import "../types"
 import ir "../ir"
 import x64 "../backend/x64"
@@ -28,6 +29,12 @@ Llvm_Mode :: enum u8 {
 	Off,
 	Dump,
 	Compile,
+}
+
+// set_no_entry_point forwards -no-entry-point: the checker does not require a
+// "main" procedure (checking a library package).
+set_no_entry_point :: proc(active: bool) {
+	sema.set_no_entry_point(active)
 }
 
 // lazy_bodies defers procedure bodies to on-demand parsing under parser2
@@ -362,10 +369,41 @@ Check_Attempt :: enum {
 	Failed,
 }
 
+// sandbox_main_allowed enforces -sandbox-root on the entry package: the main
+// package directory must lie inside a sandbox root (the same rule and message
+// as the official driver).
+@(private)
+sandbox_main_allowed :: proc(src_path: string) -> bool {
+	if !sandbox.active {
+		return true
+	}
+	dir := os.dir(src_path)
+	if dir == "" {
+		dir = "."
+	}
+	if sandbox.check_main_package(dir) {
+		return true
+	}
+	shown := dir
+	owned := false
+	if abs, err := os.get_absolute_path(dir, context.allocator); err == nil && len(abs) > 0 {
+		shown = abs
+		owned = true
+	}
+	fmt.eprintfln("Error: The main package %s is outside every -sandbox-root", shown)
+	if owned {
+		delete(shown)
+	}
+	return false
+}
+
 // check_file runs lexing, parsing, package loading, and semantic checking
 // without generating code or linking. When the interface cache prunes package
 // sources, a failed or incomplete interface falls back to one full re-check.
 check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
+	if !sandbox_main_allowed(src_path) {
+		return false
+	}
 	sema.set_test_mode(false)
 	t_all := time.tick_now()
 	defer if show_timings {
@@ -890,6 +928,9 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 //   - programs declaring foreign procedures: C-ABI main + built-in dynamic linker
 //     using the system ELF interpreter and libc (no system ld subprocess).
 compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, llvm_mode: Llvm_Mode = .Off, prune: bool = true, use_pkg_cache: bool = true) -> bool {
+	if !sandbox_main_allowed(src_path) {
+		return false
+	}
 	sema.set_test_mode(test_mode)
 	parser2.set_test_mode(test_mode)
 	t_total0 := time.tick_now()
