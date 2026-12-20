@@ -270,9 +270,12 @@ Covered operations (one-word `Int` and `Float` value classes):
   integer ordered compares walk the lanes scalar because SSE2 has no packed
   64-bit compare - see M8.112), lane-wise
   select (built from xor/and/xor), horizontal reductions (and/or/xor by
-  folding, min/max/add/mul by a scalar lane walk), vector literals, lane
-  indexing/extract/replace, SIMD transmutes, and SSE + SSEUP parameters/
-  results as one whole XMM register.
+  folding, min/max/add/mul by a scalar lane walk; f16 lanes reduce through
+  the wide lane loop), vector literals, lane indexing/extract/replace, SIMD
+  transmutes, and SSE + SSEUP parameters/results as one whole XMM register.
+  Half vectors have no packed arithmetic: an arithmetic or negating
+  operation spills the XMM word and runs the wide lane loop (widen to f32,
+  operate, round back).
 - wide SIMD (`#simd[N]T` whose size is not 16, including 8-byte vectors) as a
   memory object: locals/parameters/results, literals, whole-value copies,
   lane indexing, swizzles/shuffles, `simd.extract`/`simd.replace`,
@@ -280,11 +283,11 @@ Covered operations (one-word `Int` and `Float` value classes):
   compound assignment, unary negation and lane-type conversions), mask comparisons
   (`simd.lanes_*`), shifts by a vector or scalar count, `simd.select`,
   horizontal reductions, `simd.min`/`max`, and the bit-gather extracts
-  (see the M8.111 and M8.98 evidence). Remaining fallbacks: f16 `min`/`max`
-  (the direct emitter's f16 arithmetic stores the left operand back), a
-  shift count of float type, `simd.select` whose mask and data lane sizes
-  differ, bit-gather of a set wider than 8 bytes, and 12-byte vectors around
-  calls (SSEUP).
+  (see the M8.111, M8.112 and M8.98 evidence). Half lanes widen to f32 per
+  lane for arithmetic, min/max and reductions. Remaining fallbacks: a shift
+  count of float type, `simd.select` whose mask and data lane sizes differ,
+  bit-gather of a set wider than 8 bytes, and 12-byte vectors around calls
+  (SSEUP).
 
 Everything else falls back per procedure to the direct emitter. The fallback
 count is printed with `-show-timings` as
@@ -850,6 +853,61 @@ Evidence:
 Not fixed here (pre-existing on mainline): a 16-byte float `simd.reduce`
 (`#simd[4]f32`) crashes the compiler - `enc_vec_reduce` feeds float lanes to
 `emit_load_int_from_mem`, which has no float case.
+
+### M8.115 evidence
+
+**Half-precision SIMD arithmetic, reductions and negation.**
+
+SSE has no packed half arithmetic: every half operation widens the lane to
+f32 (exact), operates there, and rounds back to a half. The direct emitter
+already did this per lane for element-wise add/sub/mul/div; the SSA backend
+now matches it and the remaining half operations are corrected on both
+sides:
+
+- 16-byte half vectors (`#simd[8]f16`) fell back with "f16 vector
+  operation": the packed Vec128 path would have added the bit patterns as
+  integers. Half arithmetic on a Vec128 value now spills the operands to
+  temps, runs the same lane loop as the wide memory path, and loads the
+  result back as one XMM word.
+- `simd.min`/`max` of half vectors fell back ("unsupported f16 binary
+  operator"): the direct emitter's half loop had no min/max case and stored
+  the left operand back. Both now compute `minss`/`maxss` on the widened
+  lanes - the second operand wins a NaN or an equal pair, which is exactly
+  the reference compiler's choice (min/max of `{-0.0, 2.0}` and `{+0.0, -0.0}`
+  agree bit for bit).
+- Horizontal half reductions were folded as u16 bit patterns (an integer
+  add of the encodings). Add/mul now widen, operate in f32 and round back to
+  a half after every step (the reference rounds each operation in half
+  precision), starting from the intrinsic's identity (+0.0 / 1.0); min/max
+  use fmin/fmax semantics - a NaN lane is ignored, an accumulator NaN is
+  replaced, and an equal pair keeps the accumulator. and/or/xor stay
+  bitwise folds. 16-byte half vectors reduce through the lane loop as well.
+- Unary negation of half vectors treated each 4-byte group as one f32 and
+  flipped the sign of every second lane: the direct emitter now flips each
+  2-byte lane's sign bit (for arrays, matrices and every SIMD width), and
+  16-byte half vectors lower through the wide lane loop.
+
+Evidence:
+
+- `INTERP_CASES` gained `f16_vec_arith`, `f16_vec_special` and
+  `f16_vec_reduce`: lane-wise add/sub/mul/div and negation on 8-, 16- and
+  32-byte vectors, min/max and arithmetic around NaN, infinities and -0.0
+  (bit-exact checks), and add/mul/min/max reductions on all three widths
+  including a per-step rounding input, the -0.0 identity and NaN in first and
+  last position. They pass interpreted and
+  `test_interp_matches_direct_emitter` builds them with the direct emitter
+  and `-backend:ssa` under linear scan with and without the IR passes and the
+  all-spilled reference allocator: identical exit status and **zero SSA
+  fallbacks** in all three configurations.
+- Oracle agreement: a differential program printing every lane and reduction
+  as hex matches the official compiler on all values except the sign of NaNs
+  produced by invalid operations (e.g. `inf - inf`): x86 yields -NaN
+  (`0xfe00`) there while the reference canonicalizes to +NaN (`0x7e00`). NaN
+  signs are unspecified by IEEE, and the direct emitter is the reference for
+  the SSA subset, so this is documented rather than chased.
+- The old bit-pattern reduce expectation in `wide_simd_masks_folds`
+  (1 + ... + 16 = `0x6E00` as raw encodings) is now `0x5840` (136.0).
+- `src/ir` 39/39, `src/backend/x64` 96/96.
 
 ### M8.100 evidence
 
