@@ -49,6 +49,7 @@ minimized test; known failures are quarantined by name, never silently skipped. 
 - **Unmodified official runtime/core.** No parallel stdlib.
 - **Correct before clever.** The direct stack emitter is the default and bootstrap fallback; an SSA backend (`-backend:ssa`, `src/ir`) must never gate stdlib parity until proven.
 - Prefer smaller logical commits.
+- **Flat rebase merging** (user preference, 2026-12-20): bring branches into main by rebasing/cherry-picking their commits onto main, never `git merge` - history stays linear without merge commits.
 - Keep independent work queued: launch parallel workstreams (subagents in their own worktrees) without waiting to be asked, and merge/verify them as they report.
 - If a tool or permission is needed (perf, network, credentials, an installed binary), always ask the user instead of assuming it is unavailable or silently working around it.
 
