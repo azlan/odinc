@@ -15657,3 +15657,63 @@ main :: proc() -> int {
 	fmt.println("ok")
 	return 0
 }'
+
+# SSE template operands (bound float/#simd parameters and results marshal
+# through XMM/YMM registers): scalar typed-memory forms, packed movaps/addps,
+# pxor zeroing, pinsrb/pextrb, and a VEX vaddps on a 256-bit vector.
+build_and_run asm_simd_template_sse_vex 42 'package main
+load32 :: asm(p: ^f32) -> (r: f32) { movss r, [p]:f32 }
+addps4 :: asm(a, b: #simd[4]f32) -> (r: #simd[4]f32) { movaps r, a; addps r, b }
+zero4 :: asm(a: #simd[4]f32) -> (r: #simd[4]f32) { pxor r, r }
+insert_byte :: asm(v: #simd[16]u8, b: u8) -> (r: #simd[16]u8) { movdqa r, v; pinsrb r, b, 3 }
+extract_byte :: asm(v: #simd[16]u8) -> (r: u8) { pextrb r, v, 3 }
+@(enable_target_feature="avx")
+addv :: asm(a, b: #simd[8]f32) -> (r: #simd[8]f32) { vaddps r, a, b }
+@(enable_target_feature="avx")
+main :: proc() -> int {
+	f: f32 = 3.5
+	if load32(&f) != 3.5 { return 1 }
+	a := #simd[4]f32{1, 2, 3, 4}
+	b := #simd[4]f32{0.5, 1, 1.5, 2}
+	if transmute([4]f32)addps4(a, b) != ([4]f32{1.5, 3, 4.5, 6}) { return 2 }
+	if transmute([4]f32)zero4(a) != ([4]f32{}) { return 3 }
+	v := insert_byte(#simd[16]u8{}, 0xC3)
+	if extract_byte(v) != 0xC3 { return 4 }
+	c := #simd[8]f32{1, 2, 3, 4, 5, 6, 7, 8}
+	if transmute([8]f32)addv(c, 0.5) != ([8]f32{1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5}) { return 5 }
+	return 42
+}'
+
+# x87 template forms with typed memory widths and stack-op mnemonics.
+build_and_run asm_x87_template_memory 42 'package main
+round32 :: asm(p: ^f32) { fld [p]:f32; fstp [p]:f32 }
+add64 :: asm(p: ^f64, q: ^f64) { fld [p]:f64; fadd [q]:f64; fstp [p]:f64 }
+round16 :: asm(p: ^i16) { fild [p]:i16; fistp [p]:i16 }
+sub :: asm(p: ^f64, q: ^f64) { fld [p]:f64; fld [q]:f64; fsubp; fstp [p]:f64 }
+subr :: asm(p: ^f64, q: ^f64) { fld [p]:f64; fld [q]:f64; fsubrp; fstp [p]:f64 }
+div :: asm(p: ^f64, q: ^f64) { fld [p]:f64; fld [q]:f64; fdivp; fstp [p]:f64 }
+divr :: asm(p: ^f64, q: ^f64) { fld [p]:f64; fld [q]:f64; fdivrp; fstp [p]:f64 }
+main :: proc() -> int {
+	f := [2]f32{1.5, 7}
+	round32(&f[0])
+	if f != ([2]f32{1.5, 7}) { return 1 }
+	a, b := 2.25, 0.5
+	add64(&a, &b)
+	if a != 2.75 { return 2 }
+	n := [2]i16{-1234, 99}
+	round16(&n[0])
+	if n != ([2]i16{-1234, 99}) { return 3 }
+	x, y := 10.0, 4.0
+	sub(&x, &y)
+	if x != 6 { return 4 }
+	x = 10
+	subr(&x, &y)
+	if x != -6 { return 5 }
+	x = 10
+	div(&x, &y)
+	if x != 2.5 { return 6 }
+	x = 10
+	divr(&x, &y)
+	if x != 0.4 { return 7 }
+	return 42
+}'
