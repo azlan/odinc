@@ -251,52 +251,70 @@ vr_enc_loc :: proc(kind: M_Loc_Kind, word: int, reg: u8, slot: i32) -> int {
 vr_check_live_set :: proc(fn: ^M_Function, alloc: ^M_Alloc, live: []u64, pos: int, owner: []int, errs: ^[dynamic]string) {
 	touched := make([dynamic]int, context.temp_allocator)
 	defer delete(touched)
-	for v in 0 ..< len(fn.vregs) {
-		if live[v >> 6] & (u64(1) << u64(v & 63)) == 0 {
-			continue
-		}
-		s := ra_seg_seek(alloc.segs, alloc.seg_head[v], pos)
-		if s < 0 {
-			// A segment ending exactly at the back-edge boundary is the
-			// interval model's half-open edge: the value is still live at
-			// the latch (the next read is at the loop header, which the
-			// segment covers). Reads later than `pos` are checked at their
-			// own positions, so accepting this does not hide a real gap.
-			boundary := false
-			for k := alloc.seg_head[v]; k >= 0; k = alloc.segs[k].next {
-				if alloc.segs[k].end == pos {
-					boundary = true
-					break
-				}
+	// Iterate the set bits of the live set: a full vreg scan per position is
+	// O(vregs) and makes verification of a huge procedure quadratic.
+	for wi in 0 ..< len(live) {
+		bits := live[wi]
+		bit := 0
+		for bits != 0 {
+			if bits & 1 != 0 {
+				vr_check_live_vreg(fn, alloc, wi * 64 + bit, pos, owner, errs, &touched)
 			}
-			if !boundary {
-				vr_push(errs, "v%d is live at %d but no segment covers it", v, pos)
-			}
-			continue
-		}
-		if alloc.segs[s].state == .Remat {
-			continue
-		}
-		words := int(ra_vreg_words(fn, v))
-		if alloc.segs[s].loc.kind == .Slot {
-			words = vr_slot_words(fn, v)
-		}
-		for w in 0 ..< words {
-			reg := w == 0 ? alloc.segs[s].loc.reg : alloc.segs[s].loc.reg2
-			key := vr_enc_loc(alloc.segs[s].loc.kind, w, reg, alloc.segs[s].loc.slot)
-			if key < 0 {
-				continue
-			}
-			if owner[key] >= 0 && owner[key] != v {
-				vr_push(errs, "v%d and v%d are both live in location %d at %d", owner[key], v, key, pos)
-			} else if owner[key] < 0 {
-				owner[key] = v
-				append(&touched, key)
-			}
+			bits >>= 1
+			bit += 1
 		}
 	}
 	for k in touched {
 		owner[k] = -1
+	}
+}
+
+// vr_check_live_vreg checks one live vreg at one program point against the
+// allocation (see vr_check_live_set). Location claims are accumulated in
+// `owner` across the whole live set, so they are only released by the caller.
+@(private)
+vr_check_live_vreg :: proc(fn: ^M_Function, alloc: ^M_Alloc, v: int, pos: int, owner: []int, errs: ^[dynamic]string, touched: ^[dynamic]int) {
+	if v >= len(fn.vregs) {
+		return
+	}
+	s := ra_seg_seek(alloc.segs, alloc.seg_head[v], pos)
+	if s < 0 {
+		// A segment ending exactly at the back-edge boundary is the interval
+		// model's half-open edge: the value is still live at the latch (the
+		// next read is at the loop header, which the segment covers). Reads
+		// later than `pos` are checked at their own positions, so accepting
+		// this does not hide a real gap.
+		boundary := false
+		for k := alloc.seg_head[v]; k >= 0; k = alloc.segs[k].next {
+			if alloc.segs[k].end == pos {
+				boundary = true
+				break
+			}
+		}
+		if !boundary {
+			vr_push(errs, "v%d is live at %d but no segment covers it", v, pos)
+		}
+		return
+	}
+	if alloc.segs[s].state == .Remat {
+		return
+	}
+	words := int(ra_vreg_words(fn, v))
+	if alloc.segs[s].loc.kind == .Slot {
+		words = vr_slot_words(fn, v)
+	}
+	for w in 0 ..< words {
+		reg := w == 0 ? alloc.segs[s].loc.reg : alloc.segs[s].loc.reg2
+		key := vr_enc_loc(alloc.segs[s].loc.kind, w, reg, alloc.segs[s].loc.slot)
+		if key < 0 {
+			continue
+		}
+		if owner[key] >= 0 && owner[key] != v {
+			vr_push(errs, "v%d and v%d are both live in location %d at %d", owner[key], v, key, pos)
+		} else if owner[key] < 0 {
+			owner[key] = v
+			append(touched, key)
+		}
 	}
 }
 
