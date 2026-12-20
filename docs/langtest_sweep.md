@@ -14,7 +14,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 
 | suite | classification | detail |
 | --- | --- | --- |
-| `tests/internal` | **PASS** (partial) | 382 tests in 111 platform-relevant files. The merged harness source now checks clean and builds end to end (round 51); it previously stopped at 14 check errors and then at several runtime crashes. The reference itself fails 1 test (`test_type_info_subtype_records`); odinc currently fails 23 test groups and crashes in one `#soa` test (round 51 lists them). Earlier rounds: `#branch_location` (45), the `#unroll` tail errors (45), asm-template XMM/AVX operands (38), asm call targets and negated memory indexes (39), down from 456 check errors before round 35. |
+| `tests/internal` | **PASS** (partial) | 382 tests in 111 platform-relevant files. The merged harness source checks clean and builds end to end (round 51) and now runs to completion without crashing (round 52). The reference itself fails 1 test (`test_type_info_subtype_records`); odinc fails 23 test groups, none of them in the `#soa`/swizzle representation cluster after round 52 (the remaining list is under "Remaining under odinc"). Earlier rounds: `#branch_location` (45), the `#unroll` tail errors (45), asm-template XMM/AVX operands (38), asm call targets and negated memory indexes (39), down from 456 check errors before round 35. |
 | `tests/issues` | **mixed** | 284 directories (round 49 re-run): 159 PASS, 96 PASS (both reject), 17 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 OUR_BUILD_FAIL, 8 SKIP, 2 DIFF (one non-defect, one real). The full table at the end is the round-49 snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
@@ -1386,6 +1386,30 @@ Remaining under odinc in the merged program (the reference fails only
 - `test_rvo_declaration_value`: `@(align=64)` on a local is not represented;
 - `test_type_inference_of_polymorphic_types_from_later_arguments`;
 - `simd_x86_intrinsic_signatures`: `llvm.x86.sse2.*` conversions such as `cvtsd2ss` are not lowered;
-- `#soa` runtime representation bugs: `test_soa_field_sizes`, `test_soa_split_arithmetic`, `test_soa_split_constants_and_conversions`, and a crash in `test_soa_split_fields`;
-- swizzle compound assignment: `test_swizzle_compound_assign_repeated`, `test_swizzle_compound_assign_large`;
-- `multi_assign_large_other_targets` (a `#soa` swap target).
+- union constant tests (`union_constant_as_a_global_initializer`, `union_const_access`, `nested_union_implicit_cast`, `union_named_constants`, `union_static_and_rodata`), `test_variable_align` (`@(align)` on locals), `test_volatile_load_in_any`, `compare_constant_nans_f64` and one expectation of `test_type_info_subtype_base_chains` (see round 52).
+
+### Round 52 (#soa runtime representation, part 3: swizzle compound assignment, cached field-size tables)
+
+The round-51 leftovers in the #soa representation cluster, plus the crash
+that stopped the merged program partway through. Each fix carries an e2e
+regression.
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 1 | `a.xxy += {10, 20, 30}`, `b.yx -= {10, 20}` (`test_swizzle_compound_assign_repeated`, `_large`) | a compound assignment to a multi-lane swizzle went through one address; for non-contiguous or repeated lanes `emit_lvalue_addr` returns the swizzle's value temp, so the read-modify-write updated the temp and nothing was stored | desugar any multi-lane swizzle compound assignment in sema to the plain assignment `x.s = x.s op y` (the scatter path already implements it; last occurrence wins), broadcasting the scalar right-hand side like the binary checker |
+| 2 | `z := e.wzyx + 100` | a swizzle operand consumed the destination hint meant for the enclosing array binary and marked it used, so the assignment stored the swizzle value and dropped the sum | `emit_array_binary` clears the hint while it evaluates its operands, like `emit_simd_binary` |
+| 3 | `intrinsics.type_soa_field_sizes(#soa[dynamic]T) == intrinsics.type_soa_field_sizes(#soa[]T)` (`test_soa_field_sizes`) | the intrinsic materialized a fresh array literal on every call; the reference returns one cached table per element type | intern the table as an anonymous global keyed by the element type's canonical name and return its address |
+| 4 | `s[0], s[1] = s[1], s[0]` with `s: #soa[2]Large` (`multi_assign_large_other_targets`) | a multi-leaf #soa element target has no single address (its lvalue is a gather temp); the multi-assignment stored only the temp | scatter the temp back to the leaf columns after the store, in both the multi-call and the plain multi-assignment paths |
+| 5 | `runtime.type_table[0]`, `runtime.__type_info_of` of an unknown id (crash in `test_type_info_subtype_base_chains`) | the `$type_table` global search stopped one index short (`0 ..< len-11` never reaches the last start), so the runtime type table was never initialized; the dense-table lookup also indexed an out-of-range id unchecked | search the full range, bounds-check the runtime id and fall back to `type_table[0]` like the reference, and give entry 0 a valid zeroed `Type_Info` when the type has none |
+
+`test_soa_split_arithmetic`, `test_soa_split_constants_and_conversions` and
+`test_soa_split_fields` already pass on this main (the round-51 list was
+stale). The merged program now runs to completion without crashing:
+`test_soa_field_sizes`, every `test_soa_split*` and `test_swizzle*` group and
+`multi_assign_large_other_targets` pass. `test_type_info_subtype_base_chains`
+no longer crashes but keeps one failing expectation (`type_table[0]` is the
+type at id 0, `u0`, so its variant is not nil). Newly reachable pre-existing
+failures beyond the round-51 list: `union_*` constant tests,
+`test_variable_align` (`@(align)` on locals, the same category as
+`test_rvo_declaration_value`), `test_volatile_load_in_any` and
+`compare_constant_nans_f64`.

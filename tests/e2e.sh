@@ -9439,16 +9439,20 @@ build_and_run swizzle_compound_assign 42 'package main
 main :: proc() -> int {
 	a := [2]f64{1, 2}
 	a.xxy += {10, 20, 30}
-	if a != [2]f64{21, 32} { return 1 }
+	wa := [2]f64{21, 32}
+	if a != wa { return 1 }
 	b := [4]i32{1, 2, 3, 4}
 	b.wxw -= {10, 20, 30}
-	if b != [4]i32{-19, 2, 3, -26} { return 2 }
+	wb := [4]i32{-19, 2, 3, -26}
+	if b != wb { return 2 }
 	c := [8]f32{1, 2, 3, 4, 5, 6, 7, 8}
 	c.wzyx += 100
-	if c != [8]f32{101, 102, 103, 104, 5, 6, 7, 8} { return 3 }
+	wc := [8]f32{101, 102, 103, 104, 5, 6, 7, 8}
+	if c != wc { return 3 }
 	d := [6]i32{1, 2, 3, 4, 5, 6}
 	swizzle(d, 5, 0, 5) *= {2, 3, 4}
-	if d != [6]i32{3, 2, 3, 4, 5, 24} { return 4 }
+	wd := [6]i32{3, 2, 3, 4, 5, 24}
+	if d != wd { return 4 }
 	return 42
 }'
 
@@ -9458,7 +9462,8 @@ build_and_run array_binary_swizzle_operand_hint 42 'package main
 main :: proc() -> int {
 	e := [8]f32{1, 2, 3, 4, 5, 6, 7, 8}
 	z := e.wzyx + 100
-	if z != [4]f32{104, 103, 102, 101} { return 1 }
+	w := [4]f32{104, 103, 102, 101}
+	if z != w { return 1 }
 	return 42
 }'
 
@@ -15139,11 +15144,13 @@ Soa_Mixed :: struct {
 }
 main :: proc() -> int {
 	sizes := intrinsics.type_soa_field_sizes(#soa[dynamic]Soa_Mixed)
-	if sizes^ != [4]int{1, 8, 6, 8} { return 1 }
+	want := [4]int{1, 8, 6, 8}
+	if sizes^ != want { return 1 }
 	if intrinsics.type_soa_field_sizes(#soa[dynamic]Soa_Mixed) != sizes { return 2 }
 	if intrinsics.type_soa_field_sizes(#soa[]Soa_Mixed) != sizes { return 3 }
 	if intrinsics.type_soa_field_sizes(#soa[7]Soa_Mixed) != sizes { return 4 }
-	if intrinsics.type_soa_field_sizes(#soa[][3]f64)^ != [3]int{8, 8, 8} { return 5 }
+	want2 := [3]int{8, 8, 8}
+	if intrinsics.type_soa_field_sizes(#soa[][3]f64)^ != want2 { return 5 }
 	return 42
 }'
 
