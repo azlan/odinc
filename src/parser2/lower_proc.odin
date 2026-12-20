@@ -104,7 +104,7 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		// represented in the production AST; other conventions (system,
 		// stdcall, ...) leave both fields unset there.
 		conv := proc_convention_text(l, int(type_node.begin))
-		if conv == "contextless" || conv == "c" {
+		if conv == "contextless" || conv == "c" || conv == "naked" {
 			pd.contextless = true
 		}
 		if conv == "c" {
@@ -647,7 +647,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		s.expr = alias
 		return s
 
-	case .Proc_Group:
+	case .Proc_Group, .Asm_Group_Expr:
 		gd := ast.Proc_Group_Decl{
 			name = name_node.text,
 			name_pos = int(name_node.begin),

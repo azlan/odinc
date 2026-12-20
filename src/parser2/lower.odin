@@ -1161,6 +1161,11 @@ lower_foreign_value :: proc(l: ^Lower, n: ^Node, procs: ^[dynamic]ast.Proc, glob
 			pd.is_test = false
 			pd.is_init = false
 			pd.is_fini = false
+			// A foreign procedure defaults to the "c" calling convention (no
+			// hidden context parameter); an explicit "odin" keeps it.
+			if v.a == nil || proc_convention_text(l, int(v.a.begin)) != "odin" {
+				pd.contextless = true
+			}
 			append(procs, pd)
 		}
 	}
@@ -1392,7 +1397,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			append(&l.procs, pd)
 		}
 		return
-	case .Proc_Group:
+	case .Proc_Group, .Asm_Group_Expr:
 		gd := ast.Proc_Group_Decl{
 			name = name,
 			name_pos = int(name_pos),

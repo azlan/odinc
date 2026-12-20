@@ -39940,7 +39940,7 @@ types.add_alias(&program.types, cd.name, tid)
 		cp.context_local = -1
 		cp.variadic_index = -1
 		cp.variadic_elem = types.INVALID
-		cp.has_context = !apd.is_foreign && !apd.contextless
+		cp.has_context = !apd.contextless
 		cp.foreign_link_name = apd.foreign_link_name
 		cp.optional_ok = apd.optional_ok
 

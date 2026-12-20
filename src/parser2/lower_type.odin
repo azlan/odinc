@@ -291,7 +291,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 			te.proc_returns[0] = ast.Param{type_expr = never}
 		}
 		conv := proc_convention_text(l, int(n.begin))
-		te.proc_contextless = conv == "contextless" || conv == "c"
+		te.proc_contextless = conv == "contextless" || conv == "c" || conv == "naked"
 		// No skip when poly_scope is empty: the parameter list itself can
 		// introduce names (`proc($T: type, x: T)`), which the fixup resolves
 		// for later parameters.
