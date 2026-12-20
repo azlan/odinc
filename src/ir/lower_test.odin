@@ -2163,6 +2163,28 @@ main :: proc() -> int {
 }`,
 		42,
 	},
+	{
+		// C varargs: the #c_vararg parameter is a materialized []any, and
+		// c_va_start fabricates a SysV va_list from it (mmap'd save area +
+		// overflow area); c_va_arg reads the values back with the default
+		// promotion of floats to double.
+		"c_va_arg",
+		`package main
+sum :: proc "c" (n: int, #c_vararg args: ..any) -> int {
+	list: c_va_list
+	c_va_start(&list, args)
+	total := n
+	total += c_va_arg(&list, int)
+	total += int(c_va_arg(&list, f64))
+	s := c_va_arg(&list, string)
+	c_va_end(&list)
+	return total + len(s)
+}
+main :: proc() -> int {
+	return sum(1, 2, f64(3.0), "abcd")
+}`,
+		10,
+	},
 }
 
 @(test)
