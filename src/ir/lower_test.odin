@@ -1195,7 +1195,8 @@ main :: proc() -> int {
 	return 42
 }`,
 		42,
-
+	},
+	{
 		// The overflow intrinsics return (wrapped value, did-overflow) for
 		// every integer width; unsigned add/sub/mul.
 		"overflow_add_sub_unsigned",

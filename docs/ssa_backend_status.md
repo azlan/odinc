@@ -555,7 +555,7 @@ as `folded reload(s)`.
 
 ## Evidence
 
-### M8.82 evidence
+### M8.83 evidence
 
 **Foreign (C) variadic calls.**
 
@@ -801,7 +801,7 @@ dynamic literal there falls back - a pre-existing limitation of the make
 lowering, unchanged by this round. A map literal in such a procedure still
 lowers (the map runtime helpers bring the Context type in).
 
-### M8.82 evidence
+### M8.84 evidence
 
 **or_else on every operand form; e2e coverage for the rest of the item-3
 lowerings.**
@@ -929,6 +929,8 @@ Validation: `INTERP_CASES` gained `overflow_add_sub_unsigned`,
 the differential harness with the direct emitter and the three SSA
 configurations (linear scan with/without passes, all-spilled reference)
 with zero fallbacks and identical exit status.
+
+### M8.82 evidence
 
 **String concatenation and pointer indexing.**
 
