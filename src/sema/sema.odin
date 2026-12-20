@@ -40111,6 +40111,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 					}
 				} else if probe.kind == .Deref && probe.left != nil && types.kind_of(&c.program.types, probe.left.type) == .Soa_Pointer {
 					iter_soa_ptr = true
+					// A dereferenced '#soa^' pointer is the element itself:
+					// iterate it through the pointer, indexing it directly.
+					iter_soa_ep = true
 				} else if types.kind_of(&c.program.types, probe.type) == .Soa_Pointer {
 					iter_soa_ptr = true
 					iter_soa_ptr_direct = true
@@ -40718,6 +40721,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			if reindex_ml {
 				iter_by_addr = false
 				iter_soa_ep = false
+				// The element is bound as a value; there is no '#soa^'
+				// pointer to dereference for the length or the address.
+				iter_soa_ptr = false
 			}
 			// A #soa header with inline columns (fixed array and fixed capacity
 			// dynamic) is its own storage: a copy of it can never be the

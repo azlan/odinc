@@ -13488,6 +13488,40 @@ main :: proc() -> int {
 	return 42
 }'
 
+# The element behind a '#soa^' pointer (ep := &soa[i]; for v in ep^ / for &v in ep^)
+# is indexed through the pointer, like an #soa element: the loop used to bind the
+# element by value and then dereference it again, which did not type-check.
+build_and_run soa_pointer_elem_range 42 'package main
+
+main :: proc() -> int {
+	fixed: #soa[3][4]u16
+	fixed[1] = [4]u16{1, 2, 3, 4}
+	ep := &fixed[1]
+
+	got: [4]u16
+	i := 0
+	for v in ep^ {
+		got[i] = v
+		i += 1
+	}
+	want := [4]u16{1, 2, 3, 4}
+	if got != want { return 1 }
+
+	for &v, j in ep^ {
+		v += u16(10 * (j + 1))
+	}
+	want = [4]u16{11, 22, 33, 44}
+	if fixed[1] != want { return 2 }
+
+	fixed[1] = [4]u16{1, 2, 3, 4}
+	for &v in ep {
+		v *= 2
+	}
+	want = [4]u16{2, 4, 6, 8}
+	if fixed[1] != want { return 3 }
+	return 42
+}'
+
 # A #soa pointer is the pair (base, index): equality compares both words
 # (nil comparison is base-only, tested by soa_pointer_nil_compare).
 build_and_run soa_pointer_equality 42 'package main
