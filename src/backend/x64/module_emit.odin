@@ -3874,6 +3874,13 @@ ensure_type_equal :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 	elem_equal_off := -1
 	field_equals := make([dynamic]int, 0, 4)
 	defer delete(field_equals)
+	variant_equals := make([dynamic]int, 0, 4)
+	defer delete(variant_equals)
+	variant_tags := make([dynamic]u64, 0, 4)
+	defer delete(variant_tags)
+	variant_tag_ok := make([dynamic]bool, 0, 4)
+	defer delete(variant_tag_ok)
+	maybe_ptr := false
 	eqb_off := -1
 	eqc_off := -1
 	eqc16_off := -1
@@ -3901,6 +3908,20 @@ ensure_type_equal :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 			eqc16_off = ensure_eq_cstr16_helper(m)
 		} else {
 			eqc_off = ensure_eq_cstr_helper(m)
+		}
+	} else if k == .Union {
+		// A union equals another by comparing the tag and then the active
+		// variant with its own equality (the variant payload starts at
+		// offset 0). This mirrors the reference's equal proc for unions and
+		// keeps equality consistent with the union hasher (tag + active
+		// variant), so raw padding bytes never participate.
+		ud := types.union_data(tt, base_tid_e)
+		maybe_ptr = len(ud.variants) == 1 && type_internally_pointer_like(tt, ud.variants[0])
+		for v in ud.variants {
+			tag, tag_ok := types.union_tag_for_variant(tt, base_tid_e, v)
+			append(&variant_equals, ensure_type_equal(m, v))
+			append(&variant_tags, tag)
+			append(&variant_tag_ok, tag_ok)
 		}
 	} else {
 		eqb_off = ensure_eq_bytes_helper(m)
@@ -3945,6 +3966,56 @@ ensure_type_equal :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 			helper_call(m, eqc16_off)
 		} else {
 			helper_call(m, eqc_off)
+		}
+	} else if k == .Union {
+		ud := types.union_data(tt, base_tid_e)
+		if maybe_ptr {
+			// A single pointer-like variant: the reference stores no tag,
+			// so it compares the variant value itself.
+			mov_r64_m64(e, .RDI, .RBP, -i32(lhs_slot))
+			mov_r64_m64(e, .RSI, .RBP, -i32(rhs_slot))
+			helper_call(m, variant_equals[0])
+		} else {
+			false_l := new_label(&pb)
+			done_l := new_label(&pb)
+			tag_slot := alloc_temp(&pb, 8)
+			mov_r64_m64(e, .RDI, .RBP, -i32(lhs_slot))
+			emit_load_union_tag(e, tt, base_tid_e, .RAX, .RDI, 0)
+			mov_r64_m64(e, .RSI, .RBP, -i32(rhs_slot))
+			emit_load_union_tag(e, tt, base_tid_e, .RCX, .RSI, 0)
+			cmp_r64_r64(e, .RAX, .RCX)
+			emit_jcc(&pb, .NE, false_l)
+			mov_m64_r64(e, .RBP, -i32(tag_slot), .RAX)
+			if !ud.no_nil {
+				dispatch_l := new_label(&pb)
+				test_r64_r64(e, .RAX, .RAX)
+				emit_jcc(&pb, .NE, dispatch_l)
+				// nil == nil
+				mov_r32_imm32(e, .RAX, 1)
+				emit_jmp(&pb, done_l)
+				bind_label(&pb, dispatch_l)
+			}
+			for vi in 0 ..< len(variant_equals) {
+				next_l := new_label(&pb)
+				if variant_tag_ok[vi] {
+					mov_r64_m64(e, .RAX, .RBP, -i32(tag_slot))
+					mov_r64_imm64(e, .RCX, variant_tags[vi])
+					cmp_r64_r64(e, .RAX, .RCX)
+					emit_jcc(&pb, .NE, next_l)
+				} else {
+					// No tag resolved for this variant: it can never match.
+					emit_jmp(&pb, next_l)
+				}
+				mov_r64_m64(e, .RDI, .RBP, -i32(lhs_slot))
+				mov_r64_m64(e, .RSI, .RBP, -i32(rhs_slot))
+				helper_call(m, variant_equals[vi])
+				emit_jmp(&pb, done_l)
+				bind_label(&pb, next_l)
+			}
+			// Unknown tag: unequal.
+			bind_label(&pb, false_l)
+			xor_r32_r32(e, .RAX, .RAX)
+			bind_label(&pb, done_l)
 		}
 	} else if k == .Struct {
 		data := types.struct_data(tt, tid)
