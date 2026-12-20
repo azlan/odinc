@@ -5836,7 +5836,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			lower_fail(l, "to_cstring of unsupported string value")
 			return INVALID_VALUE
 		}
-		return x
+		// The conversion is a no-op at machine level, but the IR value is
+		// typed: keep it as the cstring the expression was checked as.
+		return as_type(l, x, e.type)
 
 	case .Pop:
 		left_ty := e.left.type
