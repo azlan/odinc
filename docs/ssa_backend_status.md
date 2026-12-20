@@ -47,7 +47,8 @@ Covered operations (one-word `Int` and `Float` value classes):
 
 - constants (int/float), `Copy`, `Phi`, `Select`, `Undef`;
 - integer add/sub/mul/div/rem (signed and unsigned), and/or/xor, shifts,
-  negate, complement;
+  negate, complement; a compound assignment (`x /= y`, `x <<= y`, ...) shares
+  the binary lowering, so it covers the same operations and pair classes;
 - float add/sub/mul/div/negate (f32 and f64);
 - integer and float comparisons (`Setcc`, with the unordered handling the
   direct emitter uses; `ICmp` feeding a `Cond_Br` is fused into `Cmp`+`Jcc`
@@ -68,7 +69,8 @@ Covered operations (one-word `Int` and `Float` value classes):
   default, `fallthrough`, non-ref bindings) as a compare-and-branch chain;
 - `Ternary` (`cond ? a : b`) as two blocks joined by a phi (only the taken arm
   evaluates), and the `min`/`max` builtins as a compare plus `Select` (a
-  branch-and-phi for 2-word values, NaN keeps the running best);
+  branch-and-phi for 2-word values, NaN keeps the running best); a `Select` on
+  a 2-word value copies both words of the chosen arm;
 - variadic calls: `Variadic_Pack` stores the extra arguments into an
   alloca-backed array and passes `{data, len}`; `Spread` of a slice passes it
   through;
@@ -113,6 +115,9 @@ Covered operations (one-word `Int` and `Float` value classes):
   the generic message for non-literal operands);
 - `transmute` between aggregates and scalars through a typed temp object, and
   same-word pair transmutes;
+- `real`/`imag`/`jmag`/`kmag` components: the pair words of a complex128, the
+  packed f32 halves of a complex64, and the `[i, j, k, real]` storage slot of a
+  quaternion (quaternion64's f16 components still hit the f16 gap);
 - `raw_data` of slices/strings/dynamic arrays/arrays, `abs` (float sign-bit
   clear, signed-integer select), `count_leading_zeros`/`count_trailing_zeros`
   (zero-masked bsr/bsf at the operand width), `len`/indexing/slicing of
@@ -581,6 +586,48 @@ Validation: `src/backend/x64` 81/81 and `src/ir` 36/36 with
 self-host chain gen1 -> gen2 -> gen3 with `gen2 == gen3` byte-identical, and
 gen2 checks a one-procedure program and builds/runs bst under SSA; full suite
 all unit packages green, e2e 954 passed (the bst timing gate is load-flaky).
+
+### M8.68 evidence
+
+**Fallback-set reduction, round 4: compound assignment, pair select, or-return targets.**
+
+- **Compound assignment shares the binary lowering.** `lower_compound` maps the
+  `Assign_Op` onto its `Binary_Op` and calls `lower_binary`, which owns the
+  pair-class handling. It used to emit raw IR binaries, so `u128 /= b` produced
+  a `UDiv` on a 2-word value that the selector rejects, and `complex128 += z`
+  took the integer carry path instead of the component-wise float add. This
+  closes `_write_digits_128` (fmt's 128-bit digit writer, whose `u /= b` inside
+  the fallback loop was the failing op) and every 128-bit compound `/=`, `%=`,
+  `%%=`, shift and multiply form.
+- **`Select` on a 2-word value** (`sel_pair_select`): one test of the
+  condition, then both words of the chosen arm are moved per branch. Closes
+  `is_integer_negative_128`.
+- **Or-check targets.** A multi-target declaration/assignment whose single
+  expression is a multi-return call with an or-check (`a, b, c := f()
+  or_return`) binds one fewer target than the callee returns: the or-check
+  consumes the trailing error result (`multi_return_target_count`). Closes two
+  `_ftoa_fast` specializations (`sig, num_digits, lead_exp = _to_decimal_fixed(...)
+  or_return`).
+- **Quaternion components.** `real`/`imag`/`jmag`/`kmag` of a quaternion load
+  the `[i, j, k, real]` storage slot of the memory object (the direct emitter's
+  layout, real last). quaternion128/quaternion256 flip; quaternion64's f16
+  components still hit the f16 gap.
+- **Diagnostics.** Both multi-return count mismatches now report the actual
+  target/result counts.
+
+Coverage (`ODINC_DEBUG_SSA`): bst 292 -> 297 emitted (136 -> 131 fell back).
+The remaining `_ftoa_fast` specialization now fails later, at an f16 bitcast
+(f16 support is a separate gap).
+
+New corpus case: `pair_compound_select_or_return` (PAIR_CASES) - 128-bit
+compound division/remainder, pair select, and an or_return 3-of-4 binding with
+a zero-divisor error edge; all four procedures are SSA-emitted and agree with
+the direct emitter under both allocators.
+
+Validation: `src/ir` 36/36 and `src/backend/x64` 86/86; full `tests/run.sh`
+e2e 1044 passed, 0 failed; unit packages green except the paused LLVM
+backend's pre-existing shift-emission failure (untouched by this round); bst
+builds and runs under `-backend:ssa`.
 
 ### M8.63 evidence
 

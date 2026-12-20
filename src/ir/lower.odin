@@ -856,8 +856,8 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 			}
-			if len(stmt.locals) != len(returns) && !(stmt.exprs[0].single_optional && len(stmt.locals) == 1) && !drops_optional_result(l, stmt.exprs[0], len(stmt.locals)) {
-				lower_fail(l, "multi-return initialization count mismatch")
+			if len(stmt.locals) != multi_return_target_count(stmt, len(returns)) && !(stmt.exprs[0].single_optional && len(stmt.locals) == 1) && !drops_optional_result(l, stmt.exprs[0], len(stmt.locals)) {
+				lower_failf(l, "multi-return initialization count mismatch (%d local(s), %d result(s))", len(stmt.locals), len(returns))
 				return
 			}
 			cursor := 0
@@ -1073,8 +1073,8 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 			}
-			if len(addrs) != len(returns) && !(stmt.exprs[0].single_optional && len(addrs) == 1) && !drops_optional_result(l, stmt.exprs[0], len(addrs)) {
-				lower_fail(l, "multi-return assignment count mismatch")
+			if len(addrs) != multi_return_target_count(stmt, len(returns)) && !(stmt.exprs[0].single_optional && len(addrs) == 1) && !drops_optional_result(l, stmt.exprs[0], len(addrs)) {
+				lower_failf(l, "multi-return assignment count mismatch (%d target(s), %d result(s))", len(addrs), len(returns))
 				return
 			}
 			cursor := 0
@@ -3896,6 +3896,14 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			half := convert(&l.b, .Trunc, types.U32, w)
 			return convert(&l.b, .Bitcast, e.type, half)
 		}
+		if ck == .Quaternion64 || ck == .Quaternion128 || ck == .Quaternion256 {
+			// Quaternions are stored [i, j, k, real] (the direct emitter's
+			// layout): real is the last slot, imag/jmag/kmag the first three.
+			comp_size := types.size_of(l.tt, e.type)
+			idx := e.or_index == 0 ? 3 : e.or_index - 1
+			ptr := field_ptr(&l.b, x, idx * comp_size, types.add_pointer(l.tt, e.type))
+			return load(&l.b, ptr, e.type)
+		}
 		lower_failf(l, "component of unsupported type %s", types.name_of(l.tt, e.left.type))
 		return INVALID_VALUE
 
@@ -5936,44 +5944,28 @@ lower_compound :: proc(l: ^Lowerer, op: checked.Assign_Op, type_id: types.ID, x,
 		lower_fail(l, "string concatenation")
 		return INVALID_VALUE
 	}
-	signed := types.is_signed_integer(l.tt, type_id)
-	if types.kind_of(l.tt, type_id) == .Simd {
-		signed = simd_lane_signed(l.tt, type_id)
-	}
-	if types.kind_of(l.tt, type_id) == .F16 {
-		lower_fail(l, "f16 compound assignment")
-		return INVALID_VALUE
-	}
-	is_float := is_float_scalar(types.kind_of(l.tt, type_id))
-	if is_float {
-		#partial switch op {
-		case .Add: return binary(&l.b, .FAdd, type_id, x, y)
-		case .Sub: return binary(&l.b, .FSub, type_id, x, y)
-		case .Mul: return binary(&l.b, .FMul, type_id, x, y)
-		case .Quo: return binary(&l.b, .FDiv, type_id, x, y)
-		case:
-			lower_failf(l, "unsupported float compound assignment: %s", op)
-			return INVALID_VALUE
-		}
-	}
+	// Map the assignment operator onto its binary form and share the binary
+	// lowering: it owns the pair-class handling (128-bit division, shifts,
+	// multiply, complex add/sub), which a raw IR binary would bypass.
+	bop: checked.Binary_Op
 	#partial switch op {
-	case .Add: return binary(&l.b, .Add, type_id, x, y)
-	case .Sub: return binary(&l.b, .Sub, type_id, x, y)
-	case .Mul: return binary(&l.b, .Mul, type_id, x, y)
-	case .Quo: return binary(&l.b, signed ? .SDiv : .UDiv, type_id, x, y)
-	case .Rem, .Mod: return binary(&l.b, signed ? .SRem : .URem, type_id, x, y)
-	case .And: return binary(&l.b, .And, type_id, x, y)
-	case .Or: return binary(&l.b, .Or, type_id, x, y)
-	case .Xor: return binary(&l.b, .Xor, type_id, x, y)
-	case .AndNot:
-		not_y := unary(&l.b, .Not, type_id, y)
-		return binary(&l.b, .And, type_id, x, not_y)
-	case .Shl: return binary(&l.b, .Shl, type_id, x, y)
-	case .Shr: return binary(&l.b, signed ? .Sar : .Shr, type_id, x, y)
+	case .Add: bop = .Add
+	case .Sub: bop = .Sub
+	case .Mul: bop = .Mul
+	case .Quo: bop = .Quo
+	case .Rem: bop = .Rem
+	case .Mod: bop = .Mod
+	case .And: bop = .And
+	case .Or: bop = .Or
+	case .Xor: bop = .Xor
+	case .AndNot: bop = .AndNot
+	case .Shl: bop = .Shl
+	case .Shr: bop = .Shr
 	case:
 		lower_failf(l, "unsupported compound assignment: %s", op)
 		return INVALID_VALUE
 	}
+	return lower_binary(l, bop, type_id, type_id, x, y)
 }
 
 // lower_short_circuit lowers `a && b` / `a || b` into branches and a phi.
@@ -7041,6 +7033,17 @@ multi_call_result_types :: proc(l: ^Lowerer, e: ^checked.Expr) -> (res: []types.
 		return res, true
 	}
 	return types.proc_data(l.tt, e.left.type).returns[:], false
+}
+
+// multi_return_target_count is the number of results a multi-return statement
+// binds: an or-check (`or_return`/`or_break`/`or_continue`) consumes the
+// trailing error result instead of binding it.
+@(private)
+multi_return_target_count :: proc(stmt: ^checked.Stmt, results: int) -> int {
+	if (stmt.or_err_index >= 0 || stmt.or_action != 0) && results > 0 {
+		return results - 1
+	}
+	return results
 }
 
 // drops_optional_result reports whether a multi-result call `e` is used with

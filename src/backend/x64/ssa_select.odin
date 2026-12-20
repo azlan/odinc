@@ -1168,7 +1168,7 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 
 	case .Select:
 		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[1]) || sel_pair_operand(s, args[2]) {
-			sel_fail(s, "select of a 2-word value")
+			sel_pair_select(s, inst)
 			return
 		}
 		v := sel_vreg(s, inst.result)
@@ -1867,6 +1867,38 @@ sel_pair_mov :: proc(s: ^Sel, dst, src: ir.Value_ID) {
 	for w in 0 ..< 2 {
 		m_emit(s.mir, M_Instr{op = .Mov, type = type_id, dst = m_vreg_word(d, w), a = m_vreg_word(x, w), par = par})
 	}
+}
+
+// sel_pair_select legalizes a 2-word select into one branch that moves both
+// words of the chosen arm: the condition is a single word, so the test is
+// shared and each arm copies its two words.
+@(private)
+sel_pair_select :: proc(s: ^Sel, inst: ^ir.Inst) {
+	args := ir.inst_args(s.fn, inst)
+	if !sel_pair_operand(s, inst.result) || !sel_pair_operand(s, args[1]) || !sel_pair_operand(s, args[2]) {
+		sel_fail(s, "select mixing 2-word and 1-word values")
+		return
+	}
+	v := sel_vreg(s, inst.result)
+	cond := sel_vreg(s, args[0])
+	x := sel_vreg(s, args[1])
+	y := sel_vreg(s, args[2])
+	if s.failed {
+		return
+	}
+	then_l := m_new_label(s.mir)
+	done_l := m_new_label(s.mir)
+	m_emit(s.mir, M_Instr{op = .Test, type = s.fn.values[int(args[0])].type, a = m_vreg(cond)})
+	m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(then_l), op2 = u8(ir.Cmp_Pred.Ne)})
+	for w in 0 ..< 2 {
+		m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(v, w), a = m_vreg_word(y, w)})
+	}
+	m_emit(s.mir, M_Instr{op = .Jmp, imm = i64(done_l)})
+	m_emit(s.mir, M_Instr{op = .Label, imm = i64(then_l)})
+	for w in 0 ..< 2 {
+		m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(v, w), a = m_vreg_word(x, w)})
+	}
+	m_emit(s.mir, M_Instr{op = .Label, imm = i64(done_l)})
 }
 
 // sel_pair_addsub legalizes a 2-word add/sub into a low-word Add/Sub (which

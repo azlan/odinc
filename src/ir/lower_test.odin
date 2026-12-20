@@ -1568,6 +1568,67 @@ PAIR_CASES := []struct {
 	text: string,
 }{
 	{
+		// Compound assignment on 128-bit values goes through the same pair
+		// lowering as the binary form (it used to emit a raw UDiv on a pair,
+		// which the selector rejects), a select on a 2-word value copies both
+		// words of the chosen arm, and an or_return multi-target declaration
+		// binds one fewer target than the callee returns.
+		"pair_compound_select_or_return",
+		`package main
+quad :: #force_no_inline proc(a: u128, b: u128) -> (q: u128, r: u128, hi: int, ok: bool) {
+	if b == 0 { return 0, 0, 0, false }
+	return a / b, a % b, int(a >> 64), true
+}
+
+or_probe :: #force_no_inline proc(a: u128, b: u128) -> (sum: u128, ok: bool) {
+	q, r, hi := quad(a, b) or_return
+	sum = q + r + u128(hi)
+	return sum, true
+}
+
+pair_probe :: #force_no_inline proc() -> int {
+	u: u128 = 123456789012345678901234567890
+	u /= 10
+	if u != 12345678901234567890123456789 { return 1 }
+	u %= 7
+	if u != u128(12345678901234567890123456789) % 7 { return 2 }
+	big: u128 = u128(1) << 100
+	small: u128 = 3
+	m := big > small ? big : small
+	if m != big { return 3 }
+	n := big < small ? big : small
+	if n != small { return 4 }
+	return 42
+}
+
+main :: proc() -> int {
+	if pair_probe() != 42 { return 1 }
+	u: u128 = 100
+	s, ok := or_probe(u, 7)
+	if !ok || s != 100/7 + 100%7 { return 2 }
+	_, ok0 := or_probe(u, 0)
+	if ok0 { return 3 }
+	return 42
+}`,
+	},
+	{
+		// Quaternion components are slots of the [i, j, k, real] memory object:
+		// real is the last slot, imag/jmag/kmag the first three.
+		"quaternion_components",
+		`package main
+comp :: #force_no_inline proc(q: quaternion128, r: quaternion256) -> int {
+	if real(q) != 1 || imag(q) != 2 || jmag(q) != 3 || kmag(q) != 4 { return 1 }
+	if real(r) != 5.5 || imag(r) != 6.5 || jmag(r) != 7.5 || kmag(r) != 8.5 { return 2 }
+	return 42
+}
+
+main :: proc() -> int {
+	q := quaternion128(quaternion(w = 1, x = 2, y = 3, z = 4))
+	r := quaternion256(quaternion(w = 5.5, x = 6.5, y = 7.5, z = 8.5))
+	return comp(q, r)
+}`,
+	},
+	{
 		// Fixed-capacity pop uses the same inline layout as append. Safe pop
 		// returns a zero value and false on empty input, including aggregate
 		// elements and when returned through the multi-result ABI.
