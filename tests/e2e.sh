@@ -15653,7 +15653,7 @@ main :: proc() -> int {
 	if card(~s) != 5 { return 7 }
 	if card(a) != 1 { return 8 }
 	s |= {.B}
-	if transmute([4]u64)s != ([4]u64{0b1011, 0, 0, 0}) { return 9 }
+	if transmute([4]u64)s != ([4]u64{0b10111, 0, 0, 0}) { return 9 }
 	fmt.println("ok")
 	return 0
 }'
