@@ -14,7 +14,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 
 | suite | classification | detail |
 | --- | --- | --- |
-| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 39 the merged harness source has 5 check errors left (unroll tail arguments x2, range-loop implicit selectors x2, `#branch_location`; 9 at round 37, 82 before round 35). Round 38 fixed asm-template XMM/AVX operands, which previously marshaled as GPRs and emitted `ud2` for most SSE mnemonics; round 39 fixed asm call targets (file-private/foreign), negated memory indexes and candidate-trial diagnostics. The subset does not yet build end to end, so no pass count is quoted. |
+| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. The merged harness source's remaining known check-error cluster is 2 range-loop implicit selector errors (merge-context artifacts: both repros pass standalone); `#branch_location` (round 45) and the `#unroll` tail errors (round 45's array-length fix) are fixed, down from 456 before round 35. Round 38 fixed asm-template XMM/AVX operands, round 39 asm call targets and negated memory indexes. The subset does not yet build end to end, so no pass count is quoted. |
 | `tests/issues` | **mixed** | 284 directories (round 42 re-run): 152 PASS, 75 PASS (both reject), 38 ORACLE_FAIL (odinc accepts what the oracle rejects), 9 OUR_BUILD_FAIL, 8 SKIP, 2 DIFF (both non-defects). The full table at the end is the round-33 snapshot; the round-42 counts are the latest. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
@@ -1176,10 +1176,13 @@ no longer reports the `#branch_location` check error. e2e:
   e2e: `union_no_nil_single_variant`, `union_no_nil_anon_single_variant`.
 - `return`, `or_return`, `or_break` and `or_continue` inside a `defer` body are
   rejected with the reference's messages. The check reuses the `in_defer`
-  depth added for `#branch_location`, so a nested procedure literal's own
-  `return` is still accepted. `test_issue_8074` matches the oracle under a
-  full check; under the default reachability pruning its procedures are never
-  called, so nothing is checked there (the sweep's ORACLE_FAIL entries for
-  such directories are a checking-mode difference, not a missing rule).
-  e2e: `return_in_defer`, `or_return_in_defer`,
-  `defer_nested_literal_return`.
+  depth added for `#branch_location`: it is reset while an instantiated
+  procedure body is checked (a `defer delete_soa(x)` instantiates inside the
+  defer and its own returns are legal), and an `or_*` diagnostic fails the
+  check instead of being dropped with the successful attempt. A nested
+  procedure literal's own `return` is still accepted. `test_issue_8074`
+  matches the oracle under a full check; under the default reachability
+  pruning its procedures are never called, so nothing is checked there (the
+  sweep's ORACLE_FAIL entries for such directories are a checking-mode
+  difference, not a missing rule). e2e: `return_in_defer`,
+  `or_return_in_defer`, `defer_nested_literal_return`.
