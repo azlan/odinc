@@ -15632,3 +15632,26 @@ main :: proc() -> int {
 	if ~g != (Gap{.A, .C}) { return 5 }
 	return 0
 }'
+
+# Array-backed wide bit_sets: MEMORY-class ABI (stack params, sret returns),
+# per-lane binary ops, subset ordering, and card() through the generic path.
+build_and_run wide_bit_set_ops_and_card 0 'package main
+E :: enum u8 { A, B, C, D, E, F, G, H }
+BS :: bit_set[E; [4]u64]
+ident :: proc(s: BS) -> BS { return s }
+main :: proc() -> int {
+	a := transmute(BS)[4]u64{0, 0, 0, 1 << 63}
+	b := transmute(BS)[4]u64{0, 0, 0, 0}
+	if a == b { return 1 }
+	if ident(a) != a { return 2 }
+	if transmute([4]u64)(a | b) != ([4]u64{0, 0, 0, 1 << 63}) { return 3 }
+	if transmute([4]u64)(a &~ b) != ([4]u64{0, 0, 0, 1 << 63}) { return 4 }
+	if !(b < a) || !(a > b) || (a <= b) { return 5 }
+	s := BS{.A, .C, .E}
+	if card(s) != 3 { return 6 }
+	if card(~s) != 5 { return 7 }
+	if card(a) != 1 { return 8 }
+	s |= {.B}
+	if transmute([4]u64)s != ([4]u64{0b1011, 0, 0, 0}) { return 9 }
+	return 0
+}'

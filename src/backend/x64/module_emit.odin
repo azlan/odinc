@@ -1314,7 +1314,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 	reg_used := 0
 	xmm_used := 0
 	ret_kind := types.kind_of(tt, return_type)
-	uses_sret := force_sret || (!multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix) && types.size_of(tt, return_type) > 16)
+	uses_sret := force_sret || (!multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix || ret_kind == .Bit_Set) && types.size_of(tt, return_type) > 16)
 	if multi_return || uses_sret {
 		reg_used = 1
 	}
@@ -1371,6 +1371,10 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 					stack_bytes = off + align_up_int(size, 8)
 				}
 			}
+		} else if k == .Bit_Set && size > 16 {
+			off := stack_arg_off(tt, id, stack_bytes)
+			locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = (size + 7) / 8, size = size}
+			stack_bytes = off + align_up_int(size, 8)
 		} else if k == .F32 || k == .F64 || k == .F16 {
 			if xmm_used < 8 {
 				locations[i] = Arg_Location{kind = .Register, reg_start = xmm_used, words = 1, size = size, float_reg = true}
@@ -1742,7 +1746,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			} else {
 				movsd_m64_xmm(e, .RBP, -i32(temp), .XMM0)
 			}
-		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Map || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 || arg_kind == .Soa || arg_kind == .Matrix {
+		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Map || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 || arg_kind == .Soa || arg_kind == .Matrix || (arg_kind == .Bit_Set && size > 16) {
 			temp := alloc_temp(p, size)
 			stage_offsets[i] = temp
 			lea_r64_m64(e, .RCX, .RBP, -i32(temp))
@@ -1810,7 +1814,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			} else {
 				emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), 16)
 			}
-		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Map || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 || arg_kind == .Soa || arg_kind == .Matrix {
+		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Map || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 || arg_kind == .Soa || arg_kind == .Matrix || arg_kind == .Bit_Set {
 			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), loc.size)
 		} else {
 			mov_r64_m64(e, .RAX, .RBP, src_disp)
@@ -2099,7 +2103,7 @@ emit_direct_call :: proc(p: ^Proc_Builder, callee_idx: int, arg_offs: []int) -> 
 			} else {
 				emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), 16)
 			}
-		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Map || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 || arg_kind == .Soa || arg_kind == .Matrix {
+		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Map || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 || arg_kind == .Soa || arg_kind == .Matrix || arg_kind == .Bit_Set {
 			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), loc.size)
 		} else {
 			mov_r64_m64(e, .RAX, .RBP, src_disp)
@@ -10100,7 +10104,7 @@ emit_or_return_error :: proc(p: ^Proc_Builder, err_type: types.ID, err_index: in
 		emit_box_union_value(p, err_type, ret_type, err_temp_off)
 		boxed_ptr = true
 	}
-	is_agg_ret := ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix
+	is_agg_ret := ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix || (ret_kind == .Bit_Set && types.size_of(tt, ret_type) > 16)
 	if is_agg_ret {
 		if boxed_ptr {
 			// RAX already points at the boxed union temp.
@@ -12442,6 +12446,86 @@ emit_int128_compound_op :: proc(p: ^Proc_Builder, op: checked.Assign_Op, signed1
 
 
 @(private)
+emit_bitset_wide_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	size := types.size_of(&p.m.program.types, expr.left.type)
+	t1 := alloc_temp(p, size)
+	t2 := alloc_temp(p, size)
+	emit_expr(p, expr.left)
+	emit_store_value_at_rbp(p, expr.left.type, -i32(t1))
+	emit_expr(p, expr.right)
+	emit_store_value_at_rbp(p, expr.right.type, -i32(t2))
+	if expr.binary_op == .Eq || expr.binary_op == .Ne {
+		xor_r32_r32(e, .RAX, .RAX)
+		for off := 0; off < size; off += 8 {
+			mov_r64_m64(e, .RCX, .RBP, -i32(t1) + i32(off))
+			mov_r64_m64(e, .RDX, .RBP, -i32(t2) + i32(off))
+			xor_r64_r64(e, .RCX, .RDX)
+			or_r64_r64(e, .RAX, .RCX)
+		}
+		test_r64_r64(e, .RAX, .RAX)
+		emit_bool_from_flags(e, .E if expr.binary_op == .Eq else .NE)
+		return
+	}
+	if expr.binary_op == .Lt || expr.binary_op == .Le || expr.binary_op == .Gt || expr.binary_op == .Ge {
+		// Subset/superset over the whole value (see the 128-bit path).
+		strict := expr.binary_op == .Lt || expr.binary_op == .Gt
+		subset := expr.binary_op == .Lt || expr.binary_op == .Le
+		false_l := new_label(p)
+		done_l := new_label(p)
+		if strict {
+			xor_r32_r32(e, .RAX, .RAX)
+			for off := 0; off < size; off += 8 {
+				mov_r64_m64(e, .RCX, .RBP, -i32(t1) + i32(off))
+				mov_r64_m64(e, .RDX, .RBP, -i32(t2) + i32(off))
+				xor_r64_r64(e, .RCX, .RDX)
+				or_r64_r64(e, .RAX, .RCX)
+			}
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, false_l)
+		}
+		for off := 0; off < size; off += 8 {
+			mov_r64_m64(e, .RAX, .RBP, -i32(t1) + i32(off))
+			mov_r64_m64(e, .RCX, .RBP, -i32(t2) + i32(off))
+			if subset {
+				not_r64(e, .RCX)
+				and_r64_r64(e, .RAX, .RCX)
+			} else {
+				not_r64(e, .RAX)
+				and_r64_r64(e, .RCX, .RAX)
+				mov_r64_r64(e, .RAX, .RCX)
+			}
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .NE, false_l)
+		}
+		mov_r32_imm32(e, .RAX, 1)
+		emit_jmp(p, done_l)
+		bind_label(p, false_l)
+		xor_r32_r32(e, .RAX, .RAX)
+		bind_label(p, done_l)
+		return
+	}
+	res := alloc_temp(p, size)
+	for off := 0; off < size; off += 8 {
+		mov_r64_m64(e, .RAX, .RBP, -i32(t1) + i32(off))
+		mov_r64_m64(e, .RCX, .RBP, -i32(t2) + i32(off))
+		#partial switch expr.binary_op {
+		case .Add, .Or:
+			or_r64_r64(e, .RAX, .RCX)
+		case .And:
+			and_r64_r64(e, .RAX, .RCX)
+		case .Xor:
+			xor_r64_r64(e, .RAX, .RCX)
+		case .Sub, .AndNot:
+			not_r64(e, .RCX)
+			and_r64_r64(e, .RAX, .RCX)
+		case:
+		}
+		mov_m64_r64(e, .RBP, -i32(res) + i32(off), .RAX)
+	}
+	lea_r64_m64(e, .RAX, .RBP, -i32(res))
+}
+
 emit_bitset128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	t1 := alloc_temp(p, 16)
@@ -15531,6 +15615,14 @@ case .Complex_Construct:
 				return
 			}
 		}
+		if (left_kind == .Bit_Set && types.size_of(&p.m.program.types, expr.left.type) > 16) || (types.kind_of(&p.m.program.types, expr.right.type) == .Bit_Set && types.size_of(&p.m.program.types, expr.right.type) > 16) {
+			bsop_w := expr.binary_op
+			if bsop_w == .Add || bsop_w == .Sub || bsop_w == .And || bsop_w == .Or || bsop_w == .Xor || bsop_w == .AndNot || bsop_w == .Eq || bsop_w == .Ne ||
+			   bsop_w == .Lt || bsop_w == .Le || bsop_w == .Gt || bsop_w == .Ge {
+				emit_bitset_wide_binary(p, expr)
+				return
+			}
+		}
 		if (left_kind == .String || left_kind == .Slice || left_kind == .Any || left_kind == .Dynamic || left_kind == .Map || left_kind == .Soa_Pointer || (left_kind == .Soa && types.type_has_nil(&p.m.program.types, expr.left.type))) && (expr.left.kind == .Nil_Literal || expr.right.kind == .Nil_Literal) {
 			emit_nil_header_comparison(p, expr)
 			return
@@ -17854,7 +17946,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_defers_above(p, 0)
 				mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 				mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + 8)
-			} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix {
+			} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix || (ret_kind == .Bit_Set && types.size_of(&p.m.program.types, p.return_type) > 16) {
 				size := types.size_of(&p.m.program.types, p.return_type)
 				if size > 16 {
 					// Hidden result pointer was passed in rdi; copy into it before
@@ -18767,7 +18859,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	// dedicated frame slot for return statements. Multiple returns use a hidden
 	// result-buffer pointer in rdi occupying the first integer argument slot.
 	ret_kind := types.kind_of(&m.program.types, pd.return_type)
-	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix) && types.size_of(&m.program.types, pd.return_type) > 16
+	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix || ret_kind == .Bit_Set) && types.size_of(&m.program.types, pd.return_type) > 16
 	sret_offset := 0
 	if uses_sret {
 		start := align_up_int(frame_used, 8)
@@ -18954,7 +19046,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		} else if pkind == .F64 {
 			movsd_xmm_m64(&m.e, .XMM0, .RBP, stack_disp)
 			movsd_m64_xmm(&m.e, .RBP, disp, .XMM0)
-		} else if pkind == .String || pkind == .Slice || pkind == .Any || pkind == .Soa_Pointer || pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Dynamic || pkind == .Soa || pkind == .Map || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 || pkind == .Matrix || pkind == .I128 || pkind == .U128 || (pkind == .Bit_Set && types.size_of(&m.program.types, ptype) == 16) {
+		} else if pkind == .String || pkind == .Slice || pkind == .Any || pkind == .Soa_Pointer || pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Dynamic || pkind == .Soa || pkind == .Map || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 || pkind == .Matrix || pkind == .I128 || pkind == .U128 || pkind == .Bit_Set {
 			emit_copy_rbp_to_rbp(&m.e, stack_disp, disp, loc.size)
 		} else {
 			if is_int_scalar_kind(pkind) {
