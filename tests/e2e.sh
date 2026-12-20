@@ -15072,6 +15072,20 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A ternary whose branches are implicit selectors takes its enum from the
+# other operand of a binary operator.
+build_and_run ternary_selector_operand_hint 0 'package main
+E :: enum {A, B, C}
+E2 :: enum {A, B, C}
+main :: proc() -> int {
+	c := true
+	e := E.B
+	if ((.B if c else .C) != e) { return 1 }
+	c = false
+	if ((.A if c else .B) != e) { return 2 }
+	return 0
+}'
+
 # A polymorphic nested procedure's signature may name enclosing locals:
 # type_of(n) and [size_of(n)]T resolve when the enclosing body reaches the
 # declaration instead of at the flat signature pass.

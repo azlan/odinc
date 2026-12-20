@@ -18265,6 +18265,22 @@ u128_mag_to_f64 :: proc(lo: u64, hi: u64) -> f64 {
 }
 
 @(private)
+// ast_ternary_has_selector reports whether a ternary has an implicit selector
+// (or brace literal) branch, so the other operand's type can hint it.
+ast_ternary_has_selector :: proc(e: ^ast.Expr) -> bool {
+	if e == nil || e.kind != .Ternary {
+		return false
+	}
+	if e.right != nil && (e.right.kind == .Implicit_Selector || e.right.kind == .Set_Literal) {
+		return true
+	}
+	if e.low != nil && (e.low.kind == .Implicit_Selector || e.low.kind == .Set_Literal) {
+		return true
+	}
+	return false
+}
+
+@(private)
 wide_literal_neg :: proc(e: ^ast.Expr) -> bool {
 	neg := false
 	cur := e
@@ -22566,7 +22582,9 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 	case .Binary:
 		left: ^checked.Expr = nil
 		right_pre: ^checked.Expr = nil
-		if (e.left.kind == .Implicit_Selector || e.left.kind == .Set_Literal) && e.right.kind != .Implicit_Selector && e.right.kind != .Set_Literal {
+		left_needs_hint := e.left.kind == .Implicit_Selector || e.left.kind == .Set_Literal || ast_ternary_has_selector(e.left)
+		right_needs_hint := e.right.kind == .Implicit_Selector || e.right.kind == .Set_Literal || ast_ternary_has_selector(e.right)
+		if left_needs_hint && !right_needs_hint {
 			saved_exp_bin0 := c.expected_type
 			right_pre = check_expr(c, e.right, false)
 			if right_pre == nil {
@@ -22601,7 +22619,7 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			return nil
 		}
 		saved_exp_bin := c.expected_type
-		if e.right.kind == .Implicit_Selector || e.right.kind == .Set_Literal {
+		if right_needs_hint {
 			c.expected_type = left.type
 			if e.right.kind == .Set_Literal {
 				convert_brace_literal(c, e.right, left.type)
