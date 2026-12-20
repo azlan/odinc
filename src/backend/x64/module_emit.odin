@@ -2142,13 +2142,23 @@ append_deferred_output_call :: proc(p: ^Proc_Builder, callee: ^checked.Procedure
 		}
 	}
 	cursor := 0
+	e := &p.m.e
 	for ret in callee.returns {
 		if len(arg_temps) >= target.param_count {
 			break
 		}
 		if multi {
+			// Copy each result out of the call's return buffer now: the
+			// buffer is only guaranteed to hold them at the call site, not
+			// when the deferred call runs at the end of the scope.
 			slot := return_slot_offset(tt, ret.type, &cursor)
-			append(&arg_temps, ret_temp + slot)
+			sz := types.size_of(tt, ret.type)
+			if sz < 8 {
+				sz = 8
+			}
+			stage := alloc_temp(p, sz)
+			emit_copy_rbp_to_rbp(e, -i32(ret_temp) + i32(slot), -i32(stage), sz)
+			append(&arg_temps, stage)
 		} else {
 			append(&arg_temps, ret_temp)
 		}

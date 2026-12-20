@@ -11720,6 +11720,23 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Every result of a multi-return call reaches @(deferred_out) unchanged: the
+# values are copied out of the return buffer at the call, not read back when
+# the deferred call runs at the end of the scope.
+build_and_run deferred_out_multi_args 42 'package main
+total: int
+@(deferred_out=end_three)
+start_three :: proc() -> (int, int, int) { return 11, 22, 33 }
+end_three :: proc(a, b, c: int) { total = a*10000 + b*100 + c }
+main :: proc() -> int {
+	{
+		x, y, z := start_three()
+		if x != 11 || y != 22 || z != 33 { return 1 }
+	}
+	if total != 112233 { return 2 }
+	return 42
+}'
+
 # @(deferred_out) runs at scope exit with the call's results,
 # @(deferred_in_out) with its inputs and results.
 build_and_run deferred_out_in_out 42 'package main
