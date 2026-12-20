@@ -11180,6 +11180,29 @@ main :: proc() -> int {
 EOF
 run_package_program load_directory_files "$LOAD_DIR_FIX" 42 ""
 
+# #load_directory is usable inside a procedure (not only as a global): the
+# entries live in backing globals and the local is a slice of them.
+LOAD_DIR_PROC_FIX="$TMP/load_dir_proc_fix"
+mkdir -p "$LOAD_DIR_PROC_FIX/data"
+printf 'hello' > "$LOAD_DIR_PROC_FIX/data/b.txt"
+printf 'xy' > "$LOAD_DIR_PROC_FIX/data/a.txt"
+cat > "$LOAD_DIR_PROC_FIX/main.odin" <<'EOF'
+package main
+count_entries :: proc() -> (n: int, first: string, second: string) {
+	entries := #load_directory("data")
+	if len(entries) != 2 { return -1, "", "" }
+	return len(entries), entries[0].name + ":" + string(entries[0].data), entries[1].name + ":" + string(entries[1].data)
+}
+main :: proc() -> int {
+	n, a, b := count_entries()
+	if n != 2 { return 1 }
+	if a != "a.txt:xy" { return 2 }
+	if b != "b.txt:hello" { return 3 }
+	return 42
+}
+EOF
+run_package_program load_directory_in_proc "$LOAD_DIR_PROC_FIX" 42 ""
+
 # #location of an entity (and of the call site) is usable in globals and
 # expressions, and both agree.
 build_and_run location_global_and_expr 42 'package main

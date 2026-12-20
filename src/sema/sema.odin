@@ -4328,7 +4328,19 @@ read_load_directory :: proc(env: ^Const_Env, pos: int, path_str: string) -> ([]D
 	}
 	entries := make([dynamic]Dir_Entry, 0, len(fis))
 	for fi in fis {
-		if fi.type == .Directory {
+		is_dir := fi.type == .Directory
+		if fi.type == .Symlink {
+			// The reference resolves symlinks: a link to a directory is
+			// skipped like a directory, a dangling link is skipped too.
+			st, serr := os.stat(fi.fullpath, context.allocator)
+			if serr != nil {
+				os.file_info_delete(fi, context.allocator)
+				continue
+			}
+			is_dir = st.type == .Directory
+			os.file_info_delete(st, context.allocator)
+		}
+		if is_dir {
 			os.file_info_delete(fi, context.allocator)
 			continue
 		}
@@ -4357,6 +4369,86 @@ read_load_directory :: proc(env: ^Const_Env, pos: int, path_str: string) -> ([]D
 		}
 	}
 	return entries[:], true
+}
+
+// build_load_dir_backing appends the backing globals of one #load_directory
+// value: a blob holding every file's contents and an array of File_Info whose
+// name strings and data slices point into it. Returns the index of the
+// File_Info array global and the entry count; an empty directory appends
+// nothing and returns count 0.
+@(private)
+build_load_dir_backing :: proc(program: ^checked.Program, env: ^Const_Env, pos: int, path: string, fi_type: types.ID) -> (info_gi: int, count: int, ok: bool) {
+	entries_ld, entries_ld_ok := read_load_directory(env, pos, path)
+	if !entries_ld_ok {
+		return -1, 0, false
+	}
+	defer {
+		for en_ld in entries_ld {
+			delete(en_ld.name)
+			delete(en_ld.data)
+		}
+		delete(entries_ld)
+	}
+	if len(entries_ld) == 0 {
+		return -1, 0, true
+	}
+	fi_data := types.struct_data(&program.types, strip_distinct_id(&program.types, fi_type))
+	fi_size := types.size_of(&program.types, fi_type)
+	name_off := 0
+	data_off := 16
+	for f_ld in fi_data.fields {
+		if f_ld.name == "name" { name_off = f_ld.offset }
+		if f_ld.name == "data" { data_off = f_ld.offset }
+	}
+	total_ld := 0
+	for en_ld in entries_ld {
+		total_ld += len(en_ld.data)
+	}
+	blob_ld := make([]u8, total_ld)
+	info_buf_ld := make([]u8, fi_size * len(entries_ld))
+	info_inits_ld := make([dynamic]checked.Global_Init, 0, 2 * len(entries_ld))
+	blob_off_ld := 0
+	for en_ld, ei_ld in entries_ld {
+		if len(en_ld.data) > 0 {
+			copy(blob_ld[blob_off_ld:], en_ld.data)
+		}
+		name_bytes_ld := make([]u8, len(en_ld.name))
+		copy(name_bytes_ld, en_ld.name)
+		append_fast(&info_inits_ld, checked.Global_Init{
+			kind = .String,
+			offset = ei_ld * fi_size + name_off,
+			bytes = name_bytes_ld,
+			length = len(name_bytes_ld),
+		})
+		append_fast(&info_inits_ld, checked.Global_Init{
+			kind = .Slice,
+			offset = ei_ld * fi_size + data_off,
+			target = -1, // patched below to the blob global
+			target_offset = blob_off_ld,
+			length = len(en_ld.data),
+		})
+		blob_off_ld += len(en_ld.data)
+	}
+	blob_gi_ld := len(program.globals)
+	append_fast(&program.globals, checked.Global{
+		name = fmt.aprintf("__load_dir_data_%d", blob_gi_ld),
+		type = types.add_array(&program.types, types.U8, total_ld),
+		aggregate_bytes = blob_ld,
+	})
+	info_gi = len(program.globals)
+	info_arr_t_ld := types.add_array(&program.types, fi_type, len(entries_ld))
+	for &it_ld in info_inits_ld {
+		if it_ld.kind == .Slice {
+			it_ld.target = blob_gi_ld
+		}
+	}
+	append_fast(&program.globals, checked.Global{
+		name = fmt.aprintf("__load_dir_infos_%d", info_gi),
+		type = info_arr_t_ld,
+		aggregate_bytes = info_buf_ld,
+		inits = info_inits_ld,
+	})
+	return info_gi, len(entries_ld), true
 }
 
 string_arg_value :: proc(tt: ^types.Table, e: ^ast.Expr) -> (string, bool) {
@@ -23165,6 +23257,35 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				diag.add(c.diags, e.pos, "'#load' path must be a compile-time string")
 				return nil
 			}
+			if e.load_dir {
+				// #load_directory in a procedure: the []File_Info entries live
+				// in backing globals (the same layout as a global
+				// #load_directory), and the local value is a slice of them.
+				fi_t_ldd := ensure_load_dir_file_info(&c.program.types)
+				info_gi_ldd, n_ldd, ok_ldd := build_load_dir_backing(c.program, env_ld, e.pos, string(pv_ld.string_bytes), fi_t_ldd)
+				if !ok_ldd {
+					return nil
+				}
+				sl_t_ldd := types.add_slice(&c.program.types, fi_t_ldd)
+				if n_ldd == 0 {
+					out_ldd := new_expr(c)
+					out_ldd.kind = .Nil_Literal
+					out_ldd.type = sl_t_ldd
+					out_ldd.pos = e.pos
+					return out_ldd
+				}
+				base_ldd := new_expr(c)
+				base_ldd.kind = .Global
+				base_ldd.global = info_gi_ldd
+				base_ldd.type = c.program.globals[info_gi_ldd].type
+				base_ldd.pos = e.pos
+				out_ldd2 := new_expr(c)
+				out_ldd2.kind = .Slice_Expr
+				out_ldd2.left = base_ldd
+				out_ldd2.type = sl_t_ldd
+				out_ldd2.pos = e.pos
+				return out_ldd2
+			}
 			bytes_ld, bytes_ok_ld := read_load_file(env_ld, e.pos, string(pv_ld.string_bytes))
 			if !bytes_ok_ld {
 				return nil
@@ -41158,82 +41279,15 @@ types.add_alias(&program.types, cd.name, tid)
 					global_valid = false
 					continue
 				}
-				entries_ld, entries_ld_ok := read_load_directory(&const_env, gd.expr.pos, path_ld)
-				if !entries_ld_ok {
+				fi_type := types.elem_of(&program.types, g.type)
+				info_gi_ld, n_entries_ld, ok_ld := build_load_dir_backing(&program, &const_env, gd.expr.pos, path_ld, fi_type)
+				if !ok_ld {
 					global_valid = false
 					continue
 				}
-				fi_type := types.elem_of(&program.types, g.type)
-				fi_data := types.struct_data(&program.types, strip_distinct_id(&program.types, fi_type))
-				fi_size := types.size_of(&program.types, fi_type)
-				name_off := 0
-				data_off := 16
-				for f_ld in fi_data.fields {
-					if f_ld.name == "name" { name_off = f_ld.offset }
-					if f_ld.name == "data" { data_off = f_ld.offset }
-				}
-				if len(entries_ld) == 0 {
-					for en_ld in entries_ld {
-						delete(en_ld.name)
-						delete(en_ld.data)
-					}
-					delete(entries_ld)
+				if n_entries_ld == 0 {
 					continue
 				}
-				total_ld := 0
-				for en_ld in entries_ld {
-					total_ld += len(en_ld.data)
-				}
-				blob_ld := make([]u8, total_ld)
-				info_buf_ld := make([]u8, fi_size * len(entries_ld))
-				info_inits_ld := make([dynamic]checked.Global_Init, 0, 2 * len(entries_ld))
-				blob_off_ld := 0
-				for en_ld, ei_ld in entries_ld {
-					if len(en_ld.data) > 0 {
-						copy(blob_ld[blob_off_ld:], en_ld.data)
-					}
-					name_bytes_ld := make([]u8, len(en_ld.name))
-					copy(name_bytes_ld, en_ld.name)
-					append_fast(&info_inits_ld, checked.Global_Init{
-						kind = .String,
-						offset = ei_ld * fi_size + name_off,
-						bytes = name_bytes_ld,
-						length = len(name_bytes_ld),
-					})
-					append_fast(&info_inits_ld, checked.Global_Init{
-						kind = .Slice,
-						offset = ei_ld * fi_size + data_off,
-						target = -1, // patched below to the blob global
-						target_offset = blob_off_ld,
-						length = len(en_ld.data),
-					})
-					blob_off_ld += len(en_ld.data)
-				}
-				blob_gi_ld := len(program.globals)
-				append_fast(&program.globals, checked.Global{
-					name = fmt.aprintf("__load_dir_data_%d", blob_gi_ld),
-					type = types.add_array(&program.types, types.U8, total_ld),
-					aggregate_bytes = blob_ld,
-				})
-				info_gi_ld := len(program.globals)
-				info_arr_t_ld := types.add_array(&program.types, fi_type, len(entries_ld))
-				for &it_ld in info_inits_ld {
-					if it_ld.kind == .Slice {
-						it_ld.target = blob_gi_ld
-					}
-				}
-				append_fast(&program.globals, checked.Global{
-					name = fmt.aprintf("__load_dir_infos_%d", info_gi_ld),
-					type = info_arr_t_ld,
-					aggregate_bytes = info_buf_ld,
-					inits = info_inits_ld,
-				})
-				n_entries_ld := len(entries_ld)
-				for en_ld in entries_ld {
-					delete(en_ld.name)
-					delete(en_ld.data)
-				}
-				delete(entries_ld)
 				g = &program.globals[i]
 				append_fast(&g.inits, checked.Global_Init{
 					kind = .Slice,
