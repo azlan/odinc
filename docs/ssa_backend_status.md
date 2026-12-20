@@ -892,6 +892,60 @@ SSA-emitted and verifier-clean) cover the same matrix; a wider scratch program
 (9 union shapes) matches the official compiler's output on both backends.
 `odin test src/ir` (39 tests) and `odin test src/backend/x64` (96 tests) pass.
 
+### M8.117 evidence
+
+**#soa leftovers: multi-leaf stores and lanes, swizzle stores,
+`return soa_unzip(x)`, contextless `make` with an explicit allocator, and the
+official runtime `copy` crash.**
+
+- Whole-field stores through a multi-leaf field now land in the columns in
+  both backends, through an #soa index (`s[i].pos = v`) and through a #soa^
+  pair (`p.pos = v`). The SSA lowers them statement-wise (the address path
+  would gather a temporary and lose the write); the direct emitter gained the
+  same for multi-lane swizzle stores (`.yx`, `.xz`, ...), which previously
+  wrote through a gathered temporary - non-contiguous lanes even wrote outside
+  the scatter window.
+- A runtime lane index into a split field (`s[i].col[j]`, `p.col[j]`) is now
+  its real column: inline columns by a dispatch over the staggered offsets,
+  stored column pointers through their eight-byte slots. Both a read and a
+  write.
+- `return soa_unzip(x)` is accepted by the frontend (the return check treated
+  the multi-valued expression as one value) and lowered by the SSA backend
+  from the operand header resolved once.
+- `make(#soa[...], len, cap, alloc)` in a contextless procedure: the Allocator
+  ABI is derived from the argument's type (it lives in the type, not the
+  context), and the allocator call passes a null context like the direct
+  emitter's zeroed context register. A contextless callee reached through a
+  contextful procedure value accepts the caller's trailing context argument
+  (it is dead).
+- The official `tests/core/runtime` chunk-4 crash in `test_copy_soa_blocks`
+  was not #soa-specific: staging a by-value aggregate whose size is not a
+  multiple of eight loaded its partial final eightbyte as a whole 8 bytes,
+  and the test's source ends exactly at an inaccessible page. The selector
+  now stages such aggregates through a padded frame temp (commit 363be8f).
+
+Validation:
+
+- `src/ir` 39/39 and `src/backend/x64` 96/96.
+- `src/ir/lower_test.odin`: new INTERP cases `soa_return_unzip` and
+  `soa_multileaf_index_store` (multi-leaf stores through an index and a #soa^
+  pair, a runtime lane into a split field, a multi-lane swizzle store; all
+  three SSA configurations, zero fallbacks), PAIR cases
+  `soa_contextless_make_alloc` (pinned SSA-emitted by `PAIR_MUST_LOWER` via
+  the debug procedure list) and `partial_eightbyte_arg_guard` (a 12-byte
+  struct ending at a guarded page).
+- All 45 #soa cases extracted from `tests/e2e.sh` exit with their expected
+  code under both backends, including `soa_ptr_split_fields` and
+  `soa_split_ref_iteration` (both were SSA miscompiles at the previous
+  HEAD).
+- The merged official `tests/core/runtime` chunk 4 (17 tests, including
+  `test_copy_soa_blocks`) passes under both backends.
+
+Limitations: compound assignment to a multi-leaf field (`s[i].pos += v`)
+still reports a clean lowering failure in the SSA; a swizzle store whose
+selected lanes are not uniform leaves keeps the old gather-then-write path;
+`#soa[dynamic] for &v` still crashes at runtime (`test_range_snapshot`).
+
 ### M8.111 evidence
 
 **Wide SIMD operations beyond element-wise arithmetic: masks, shifts, select,

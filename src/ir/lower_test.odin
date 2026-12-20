@@ -2899,6 +2899,65 @@ main :: proc() -> int {
 }`,
 		42,
 	},
+	{
+		// return soa_unzip(x): a multi-result return forwards every unzip
+		// slot - one slice per element field, an #soa view per split field.
+		// The views alias the parent, so writes through them land there.
+		"soa_return_unzip",
+		`package main
+P :: struct { #soa_split pos: [2]int, w: int }
+unzip_all :: proc(s: #soa[]P) -> (#soa[][2]int, []int) {
+	return soa_unzip(s)
+}
+main :: proc() -> int {
+	s: #soa[3]P
+	for i in 0 ..< 3 { s[i] = {pos = {i * 10, i * 10 + 1}, w = i * 6} }
+	ps, ws := unzip_all(s[:])
+	if len(ps) != 3 || len(ws) != 3 { return 1 }
+	if ps[2][0] != 20 || ps[2][1] != 21 { return 2 }
+	if ws[1] != 6 { return 3 }
+	ps[0][0] = 77
+	if s[0].pos[0] != 77 { return 4 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Whole multi-leaf field stores through an #soa index scatter into
+		// the real columns (a gathered temporary would lose the write), and
+		// a runtime lane index into a split field is its own column, as is a
+		// multi-lane swizzle store.
+		"soa_multileaf_index_store",
+		`package main
+V :: struct { x, y: f32 }
+SP :: struct { #soa_split pos: V, #soa_split col: [4]u8, id: int }
+g: u8 = 55
+main :: proc() -> int {
+	s: #soa[4]SP
+	i := 2
+	s[i].pos = {1, 2}
+	s[i].col = {5, 6, 7, 8}
+	s[i].id = 9
+	if s[i].pos.x != 1 || s[i].pos.y != 2 { return 1 }
+	w1 := [4]u8{5, 6, 7, 8}
+	if s[i].col != w1 { return 2 }
+	if s[i].id != 9 { return 3 }
+	s[i].col.yx = {9, 8}
+	w2 := [4]u8{8, 9, 7, 8}
+	if s[i].col != w2 { return 4 }
+	j := 2
+	s[i].col[j] = g
+	if s[i].col[2] != g { return 5 }
+	p := &s[i]
+	p.pos = {3, 4}
+	if s[i].pos.x != 3 || s[i].pos.y != 4 { return 6 }
+	p.col.xz = {1, 2}
+	w3 := [4]u8{1, 9, 2, 8}
+	if s[i].col != w3 { return 7 }
+	return 42
+}`,
+		42,
+	},
 }
 
 @(test)
@@ -6383,6 +6442,69 @@ probe :: #force_no_inline proc() -> int {
 
 main :: proc() -> int {
 	return probe()
+}`,
+	},
+	{
+		// make of an #soa with an explicit allocator inside a contextless
+		// procedure: the Allocator ABI comes from the argument's type, and
+		// the allocator call passes a null context (the direct emitter
+		// zeroes that register). PAIR_MUST_LOWER pins that sum_ctxless is
+		// really SSA-emitted, not a fallback.
+		"soa_contextless_make_alloc",
+		`package main
+import "base:runtime"
+P :: struct { x, y: int }
+buf: [4096]byte
+used: int
+bump_alloc :: proc "contextless" (data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		a := (used + alignment - 1) &~ (alignment - 1)
+		if a + size > len(buf) { return nil, .Out_Of_Memory }
+		p := &buf[a]
+		used = a + size
+		return p[:size], .None
+	case .Free, .Free_All:
+		return nil, .None
+	case:
+		return nil, .Mode_Not_Implemented
+	}
+}
+sum_ctxless :: #force_no_inline proc "contextless" (n: int) -> int {
+	d := make(#soa[dynamic]P, n, n, runtime.Allocator{procedure = bump_alloc})
+	s := 0
+	for i in 0 ..< n { d[i] = P{i, 2 * i} }
+	for v in d { s += v.x + v.y }
+	return s
+}
+main :: proc() -> int {
+	if sum_ctxless(4) != 18 { return 1 }
+	return 42
+}`,
+	},
+	{
+		// A by-value aggregate with a partial final eightbyte must not load
+		// past its last byte: the source ends exactly at an inaccessible
+		// page (the guard the official runtime's test_copy_soa_blocks uses).
+		// The SSA selector used to load the last eightbyte whole and fault.
+		"partial_eightbyte_arg_guard",
+		`package main
+import "core:mem"
+import "core:mem/virtual"
+
+E :: struct { a, b, c: f32 }
+
+take :: #force_no_inline proc($T: typeid, v: T) -> f32 { return v.a + v.b + v.c }
+
+main :: proc() -> int {
+	page := mem.PAGE_SIZE
+	region, _ := virtual.reserve_and_commit(uint(page * 2))
+	defer virtual.release(raw_data(region), len(region))
+	virtual.protect(&region[page], uint(page), virtual.Protect_No_Access)
+	aos := ([^]E)(&region[page - size_of(E)])[:1]
+	aos[0] = {1, 2, 3}
+	if take(E, aos[0]) != 6 { return 1 }
+	return 42
 }`,
 	},
 }
