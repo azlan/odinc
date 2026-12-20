@@ -573,6 +573,54 @@ as `folded reload(s)`.
 
 ## Evidence
 
+### M8.96 evidence
+
+**`#soa[dynamic] for &v` under the SSA backend: callee-saved registers in the
+direct SOA fallback.**
+
+Symptom: the official `tests/issues/test_range_snapshot` package (merged into
+one program with `tools/mk_official_test.py`) built with `-backend:ssa`
+segfaults right after `test_soa_header_in_elements`, while the direct build runs
+to the end (with its known `#soa` failures). gdb/valgrind: an invalid read of
+address `0x2` inside SSA-emitted `main`, at a `mov (%rax),%rax` after a call.
+
+Cause: every `#soa` range-loop procedure fails SSA lowering cleanly (`len of
+unsupported type`, `append of unsupported type: Soa`) and falls back to the
+direct emitter - so the crash was in the fallback path, not in the SSA lowering.
+The direct emitter's SOA append scatter (`emit_soa_append` in
+`src/backend/x64/module_emit.odin`) uses R12 as the destination index, but R12
+is callee-saved on x86-64 and the direct procedure prologue only saves RBP. The
+SSA backend legally keeps a long-lived value in R12 across calls (here
+`main`'s address of `failed`); the fallback procedure overwrote it with a small
+column index, and the next `failed += 1` in `main` dereferenced `0x2`. The pure
+direct build never keeps a value in R12 across a call, which is why only the
+mixed SSA/direct build crashed.
+
+Fix: `emit_soa_append` stores R12 into a frame temp on entry and restores it
+before both returns, so the SOA scatter cannot leak a clobber into its caller.
+The SSA lowering still rejects the SOA range loop (correct-or-fall-back); the
+fallback is now ABI-safe.
+
+Validation:
+
+- `src/ir/lower_test.odin`: `PAIR_CASES` gained `soa_range_callee_saved` - an
+  SSA-emitted `main` loop calling a direct-only procedure that appends to and
+  ranges over `#soa[dynamic]` values (plain, spread, and `#soa_split` columns),
+  with a global call guard so a reintroduced corruption fails cleanly (exit 99)
+  instead of running away. Against the pre-fix compiler it fails with
+  `ssa backend exit 99 != direct emitter exit 42` (linear allocator); with the
+  fix both allocators return 42.
+- The merged official package no longer crashes under `-backend:ssa`; it
+  reaches the same known `#soa` failures as the direct build, including the
+  pre-existing `test_soa_loops` bounds trap (identical in isolation under both
+  backends).
+- `src/ir` 38/38, `src/backend/x64` 89/89.
+
+Limitation: the SSA backend still does not lower `#soa` range loops (or `#soa`
+append), so these procedures keep falling back to the direct emitter. A
+related latent ABI issue was observed but not fixed here: the direct emitter's
+wide 128/256-bit division helper uses RBX/R13/R14/R15 without saving them.
+
 ### M8.92 evidence
 
 **Matrices and quaternion construction in the SSA backend.**
