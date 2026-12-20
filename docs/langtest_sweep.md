@@ -1307,3 +1307,26 @@ Remaining: ref iteration over a multi-leaf field (`for &x in s[3].col`, one
 expect in `test_soa_split_fields`), and multi-leaf field access through a
 `#soa^` pointer (a pre-existing latent bug: `sp.pos` reads garbage and
 `sp.pos.x = 4` can fault).
+
+### Round 49 (#soa runtime representation, part 2)
+
+The gaps left by round 48, plus what the official #soa suites exposed:
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 1 | `sp := &s[0]; sp.pos` (a multi-leaf split field through a `#soa^` pointer) | the pointer-field path only handled fields fitting one leaf; wider fields fell through to the generic field path, which used the pointer header itself as the struct address (garbage reads, and `sp.pos = ...` overwrote the pointer) | gather the covered leaves into a temp like the index path, and scatter the temp back after a write (plain aggregate, compound, swizzle) |
+| 2 | `sp.col[j] = v` (runtime lane of a split field) | the lane was only resolved for an Index target, and the old dyn path assumed evenly spaced columns | `Soa_Loc` covers both an Index into an #soa and a `#soa^` pointer; the runtime lane dispatches on each column's real address (page staggering, mixed sizes) |
+| 3 | `s[3].col.w = 7` (`w` is a single-lane swizzle over a split field) | the swizzle lvalue path special-cased only a direct Index base, so it gathered the field to a temp and wrote the temp | resolve the swizzled lane through `Soa_Loc` to its real column |
+| 4 | `for v in soa[i]` with a write in the body | the element was copied once; the reference re-reads it from the columns | iterate through a `#soa^` pointer to the element (`Index(ptr, k)`), so reads are live and the element index is still evaluated once |
+| 5 | `for &x in s[3].col` | the address of a multi-leaf field was a gather temp, so `&x` wrote the temp | index the element expression per iteration (`&field[k]`) when the field is multi-leaf |
+
+e2e: `soa_ptr_split_fields` (+`_ssa`), `soa_element_live_iteration`
+(+`_ssa`), `soa_split_ref_iteration`.
+
+Official #soa internal suites after this round: `test_soa_split`,
+`test_soa_columns`, `test_soa_conversions`, `test_soa_equal`,
+`test_soa_literals`, `test_soa_fixed_stagger`, `test_soa_poly_count` pass.
+`test_soa_field_sizes` still differs on pointer identity: the reference
+returns one cached table per type for `intrinsics.type_soa_field_sizes`, while
+odinc materializes a fresh literal per call (`&[1, 8, 6, 8] == &[1, 8, 6, 8]`
+is false); the contents match.
