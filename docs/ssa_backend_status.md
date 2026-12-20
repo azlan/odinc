@@ -254,7 +254,9 @@ Covered operations (one-word `Int` and `Float` value classes):
   length/index/slicing, append with partial-capacity truncation, and `pop` /
   `pop_safe`. Append and safe pop return counts/status without an allocator
   or context; spread sources are slices such as `a[:]`;
-- static `type_info_of(T)` as a patched Type_Info address, `len` of maps,
+- static `type_info_of(T)` as a patched Type_Info address and the dynamic
+  form `type_info_of(id)` as an index into the generated type-info table
+  (plus the `type_info_base` unwrap of the Named chain), `len` of maps,
   bool <-> integer conversions through the one-byte representation, and nil
   comparison of map/dynamic-array headers (their data word);
 - 16-byte SIMD (`#simd[N]T` whose size is 16) as the `Vec128` value class:
@@ -1001,6 +1003,60 @@ Limitations: compound assignment to a multi-leaf field (`s[i].pos += v`)
 still reports a clean lowering failure in the SSA; a swizzle store whose
 selected lanes are not uniform leaves keeps the old gather-then-write path;
 `#soa[dynamic] for &v` still crashes at runtime (`test_range_snapshot`).
+
+### M8.119 evidence
+
+**Dynamic type information: the Type_Info base unwrap and the runtime type
+reflection helpers.**
+
+- `type_info_of` of a runtime type id already indexed the generated type
+  table (`Type_Info_Dynamic`: table address + id * 8, then a load). The
+  `type_info_base` form (`or_index == 1`) was the remaining fallback: after
+  the table lookup it must strip the `Type_Info_Named` wrappers at runtime.
+  `lower_type_info_base` emits the direct emitter's loop: load the
+  `Type_Info.variant` union tag (at the variant field offset plus the
+  union's tag offset, at the tag's own width), compare it with the Named
+  variant's tag (`union_tag_for_variant`, so `#no_nil` unions agree), and on
+  a match load the Named's `base` pointer and repeat. The loop-carried
+  pointer lives in a slot (a phi cannot reference its own back-edge value
+  before it exists; mem2reg promotes the slot when it can). When the program
+  carries no `$Type_Info`/`$Type_Info_Named` structs, or the variant field is
+  not a union, the value is returned unchanged exactly like the direct
+  emitter; a union tag size other than 1/2/4/8 bytes falls back with a reason.
+- base:runtime is imported wholesale as builtin wrapper procedures, which
+  lowering rejected outright. The type reflection helpers have ordinary
+  Odin bodies with no compiler-lowered shape, so `type_info_base`,
+  `type_info_core`, `typeid_base` and `typeid_core` are now allowed through
+  (`runtime_type_info_helper`) and the rest stay direct. `typeid_base` and
+  `typeid_core` lower the dynamic `type_info_of` plus the unwrap and the
+  `Type_Info.id` read; `type_info_base`/`type_info_core` lower their variant
+  walks.
+- Type switches and assertions on `any` already lower with the dynamic tag
+  (the header's type id): the switch chain is an integer compare per case,
+  binding copies the payload (blit for memory objects, address for ref
+  bindings, the whole header for a default), the `v, ok :=` assertion is a
+  branch and phi so the payload is only read on a tag match. This round adds
+  corpus coverage for `any` values read back from an array with a dynamic
+  tag, not new code.
+
+Evidence:
+
+- **Differential**: the `dynamic_type_info_base` pair case (base/core
+  unwraps through a multi-level Named chain and an enum, `typeid_base`/
+  `typeid_core`, the bare `type_info_base(id)` unwrap, a variant switch on
+  the unwrapped Type_Info, `any` type switches and assertions on array
+  elements) agrees with the direct emitter under linear scan with and
+  without the IR passes and under the all-spilled reference allocator.
+  `src/ir` 42/42, `src/backend/x64` 96/96.
+- **Zero fallbacks**: `test_runtime_type_info_helpers_ssa` builds a
+  reflection program with `ODINC_DEBUG_SSA=1` (plus both verifiers) and
+  asserts that `main`, the probe procedures and `type_info_base`,
+  `type_info_core`, `typeid_base`, `typeid_core` all have `ssa emit:` lines
+  and the program exits 42.
+- **Oracle**: a reflection program using `core:reflect` (`type_info_base`/
+  `type_info_core`, `typeid_base`/`typeid_core`, `type_kind`, a
+  `#partial switch` on `Type_Info.variant`) prints identical output under
+  the official compiler, the direct emitter and SSA (linear scan).
 
 ### M8.111 evidence
 
