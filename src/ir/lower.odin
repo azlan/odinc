@@ -1273,6 +1273,28 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 			}
+		} else if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Soa_Unzip {
+			// a, b := soa_unzip(x): the operand header is resolved once and
+			// every local takes its result slot.
+			unzip := stmt.exprs[0]
+			base, ok := soa_base_of(l, unzip.left)
+			if !ok {
+				if !l.failed {
+					lower_fail(l, "soa_unzip of an unsupported #soa expression")
+				}
+				return
+			}
+			for index, i in stmt.locals {
+				local_type := l.pd.locals[index].type
+				v := soa_unzip_slot_from(l, base, i, local_type)
+				if l.failed {
+					return
+				}
+				store_local_value(l, index, v, local_type)
+				if l.failed {
+					return
+				}
+			}
 		} else if len(stmt.exprs) == len(stmt.locals) {
 			for index, i in stmt.locals {
 				local_type := l.pd.locals[index].type
@@ -1706,6 +1728,35 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				if sw_counts[i] > 0 {
 					lower_swizzle_store(l, addr, sw_lanes[i][:sw_counts[i]], v, target_type)
 					continue
+				}
+				if value_class(l.tt, target_type) == .Mem {
+					blit(&l.b, addr, v, i64(types.size_of(l.tt, target_type)))
+				} else {
+					store(&l.b, addr, v)
+				}
+			}
+			return
+		}
+		if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Soa_Unzip {
+			// a, b = soa_unzip(x): the operand header is resolved once and
+			// every target takes its result slot.
+			unzip := stmt.exprs[0]
+			base, ok := soa_base_of(l, unzip.left)
+			if !ok {
+				if !l.failed {
+					lower_fail(l, "soa_unzip of an unsupported #soa expression")
+				}
+				return
+			}
+			for addr, i in addrs {
+				target_type := stmt.lhs_list[i].type
+				if bf_storage[i] != types.INVALID {
+					lower_fail(l, "soa_unzip assignment to a bit field")
+					return
+				}
+				v := soa_unzip_slot_from(l, base, i, target_type)
+				if l.failed {
+					return
 				}
 				if value_class(l.tt, target_type) == .Mem {
 					blit(&l.b, addr, v, i64(types.size_of(l.tt, target_type)))
@@ -5404,6 +5455,11 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Soa_Zip:
 		return lower_soa_zip(l, e)
+
+	case .Soa_Unzip:
+		// A single-value use of a multi-result unzip takes the first result
+		// (the direct emitter reads slot 0 of its result buffer).
+		return lower_soa_unzip_slot(l, e, 0, e.type)
 
 	case .Index:
 		if is_soa_index_expr(l, e) {
@@ -11350,6 +11406,9 @@ lower_multi_result_slot :: proc(l: ^Lowerer, left: ^checked.Expr, or_index: int,
 			return lower_union_construct(l, slot_type, src_type, src)
 		}
 		return coerce_value_type(l, src, slot_type)
+	}
+	if left.kind == .Soa_Unzip {
+		return lower_soa_unzip_slot(l, left, or_index, slot_type)
 	}
 	if left.kind != .Type_Assert {
 		lower_failf(l, "unsupported multi-result expression")

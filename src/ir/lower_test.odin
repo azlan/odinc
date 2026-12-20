@@ -5624,6 +5624,43 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// soa_unzip of an #soa slice: one slice per element field and an
+		// #soa slice view per #soa_split field. The views alias the parent
+		// storage, the assignment form refills existing slices, and a
+		// single-value use takes the first result.
+		"soa_unzip_multi",
+		`package main
+P :: struct { x, y: int }
+S :: struct { #soa_split pos: [2]int, w: int }
+
+run :: proc(s: #soa[]P, t: #soa[]S) -> int {
+	xs, ys := soa_unzip(s)
+	xs[0] = 50
+	if s[0].x != 50 { return 1 }
+	ys[1] = 60
+	if s[1].y != 60 { return 2 }
+	a, b: []int
+	a, b = soa_unzip(s)
+	if a[0] != 50 || b[1] != 60 { return 3 }
+	ps, ws := soa_unzip(t)
+	if len(ps) != 2 || ws[1] != 6 { return 4 }
+	ps[1][0] = 77
+	if t[1].pos[0] != 77 { return 5 }
+	if len(ws) != 2 { return 6 }
+	first := soa_unzip(t)
+	if len(first) != 2 { return 7 }
+	return 42
+}
+
+main :: proc() -> int {
+	p: #soa[4]P
+	for i in 0 ..< 4 { p[i] = {i, i + 2} }
+	s: #soa[2]S
+	for i in 0 ..< 2 { s[i] = {pos = {i * 10, i * 10 + 1}, w = i * 6} }
+	return run(p[:], s[:])
+}`,
+	},
+	{
 		// Runtime lane indices in chained #soa access: x[i][j] on a fixed
 		// #soa array selects the column dynamically, deeper indices add an
 		// offset inside it, and p[i][j] / p^[i][j] do the same through a
@@ -5725,6 +5762,7 @@ main :: proc() -> int {
 PAIR_MUST_LOWER := []string{
 	"soa_ptr_multi_leaf",
 	"soa_runtime_lane_chain",
+	"soa_unzip_multi",
 }
 
 @(private)

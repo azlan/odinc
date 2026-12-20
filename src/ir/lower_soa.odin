@@ -1723,3 +1723,66 @@ lower_soa_split_view :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	store(&l.b, field_ptr(&l.b, view, types.soa_len_offset(l.tt, view_id), types.add_pointer(l.tt, types.INT)), length)
 	return view
 }
+
+// soa_unzip_slot_from builds result `slot` of `soa_unzip(x)` from the operand's
+// header: a slice {column storage, length} for an element field, or the #soa
+// slice view over a #soa_split field's columns (the direct emitter's
+// emit_soa_unzip buffer slots).
+@(private)
+soa_unzip_slot_from :: proc(l: ^Lowerer, base: Soa_Base, slot: int, slot_type: types.ID) -> Value_ID {
+	rts := types.soa_unzip_result_types(l.tt, base.soa_id)
+	defer delete(rts)
+	if slot < 0 || slot >= len(rts) {
+		lower_failf(l, "soa_unzip result %d out of range", slot)
+		return INVALID_VALUE
+	}
+	column := 0
+	for rt, ri in rts {
+		rt_base := resolve_distinct_type(l.tt, rt)
+		if types.kind_of(l.tt, rt_base) == .Slice {
+			if ri == slot {
+				data := soa_col_base(l, base, column)
+				data = as_type(l, data, types.add_pointer(l.tt, types.elem_of(l.tt, rt_base)))
+				length := soa_len_value(l, base)
+				return make_pair(&l.b, slot_type, data, length)
+			}
+			column += 1
+			continue
+		}
+		k := types.soa_col_count(l.tt, rt_base)
+		if ri == slot {
+			view_id := resolve_distinct_type(l.tt, slot_type)
+			view := alloca_object(l, slot_type)
+			mem_zero(&l.b, view, i64(types.size_of(l.tt, slot_type)))
+			for j in 0 ..< k {
+				col := soa_col_base(l, base, column + j)
+				store(&l.b, field_ptr(&l.b, view, j * 8, types.add_pointer(l.tt, types.RAWPTR)), col)
+			}
+			length := soa_len_value(l, base)
+			store(&l.b, field_ptr(&l.b, view, soa_len_offset_of(l.tt, view_id), types.add_pointer(l.tt, types.INT)), length)
+			return view
+		}
+		column += k
+	}
+	lower_failf(l, "soa_unzip result %d out of range", slot)
+	return INVALID_VALUE
+}
+
+// lower_soa_unzip_slot lowers result `slot` of a `soa_unzip(x)` expression,
+// resolving the operand each time (the shared statement paths resolve it
+// once instead).
+@(private)
+lower_soa_unzip_slot :: proc(l: ^Lowerer, e: ^checked.Expr, slot: int, slot_type: types.ID) -> Value_ID {
+	if e.left == nil {
+		lower_fail(l, "soa_unzip without an operand")
+		return INVALID_VALUE
+	}
+	base, ok := soa_base_of(l, e.left)
+	if !ok {
+		if !l.failed {
+			lower_fail(l, "soa_unzip of an unsupported #soa expression")
+		}
+		return INVALID_VALUE
+	}
+	return soa_unzip_slot_from(l, base, slot, slot_type)
+}
