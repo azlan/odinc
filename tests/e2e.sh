@@ -2972,6 +2972,25 @@ main :: proc() {
 	p := &s.a
 	_ = p
 }'
+
+# Field tags are part of a bit_field's type identity, as they are for a struct.
+expect_reject bit_field_tag_identity "cannot assign value of type" 'package main
+main :: proc() {
+	b1: bit_field u8 {x: u8 | 4 `tag:"one"`}
+	b2: bit_field u8 {x: u8 | 4 `tag:"two"`}
+	b1 = b2
+	_ = b1
+}'
+
+build_and_run bit_field_tag_same 42 'package main
+main :: proc() -> int {
+	b1: bit_field u8 {x: u8 | 4 `tag:"one"`}
+	b3: bit_field u8 {x: u8 | 4 `tag:"one"`}
+	b1.x = 9
+	b3 = b1
+	if b3.x != 9 { return 1 }
+	return 42
+}'
 build_and_run string_len_local 5 'package main
 main :: proc() -> int { s := "hello"; return len(s) }'
 

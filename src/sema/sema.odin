@@ -19374,7 +19374,8 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			key_memo_bf := types.key_memo_init(tt)
 			for fld_bf in data_bf.fields {
 				fkey_bf := types.key_of_memo(tt, fld_bf.type, &key_memo_bf)
-				fmt.sbprintf(&shape_b_bf, "%s:%s:%d:%d;", fld_bf.name, fkey_bf, fld_bf.bit_offset, fld_bf.bit_width)
+				// The field tag is part of the type's identity, like a struct's.
+				fmt.sbprintf(&shape_b_bf, "%s:%s:%d:%d:%s;", fld_bf.name, fkey_bf, fld_bf.bit_offset, fld_bf.bit_width, fld_bf.tag)
 			}
 			types.key_memo_destroy(&key_memo_bf)
 			shape_key_bf := strings.clone(strings.to_string(shape_b_bf))
