@@ -15512,6 +15512,9 @@ main :: proc() -> int {
 	pv := v.pos
 	if typeid_of(type_of(pv)) != typeid_of(#soa[]Split) { return 5 }
 	if pv[1].b != 6 { return 6 }
+	return 0
+}'
+
 # A field promoted through a `using` POINTER field keeps its indirection:
 # selection, implicit struct-to-field conversion and ^Struct upcasts.
 build_and_run using_pointer_promotion 0 'package main
@@ -15661,15 +15664,6 @@ else
 	echo "FAIL check_bst_under_150ms: failed or took ${best_check_ms} ms" >&2
 	cat "$TMP/bst_check.err" >&2
 	fail=$((fail + 1))
-fi
-
-# Report the tests queued after the first flush (the incremental section and
-# everything after it run synchronously in between).
-flush_e2e_jobs
-
-echo "e2e: $pass passed, $fail failed"
-if [[ "$fail" -ne 0 ]]; then
-	exit 1
 fi
 
 # A nested asm template shadows a same-named file-private top-level proc;
@@ -15867,3 +15861,10 @@ main :: proc() -> int {
 expect_reject asm_poly_arg_undeclared "undeclared procedure 'nosuch_proc'" 'package main
 import "core:testing"
 main :: proc() { testing.expect_value(nil, nosuch_proc(2), u64(42)) }'
+
+flush_e2e_jobs
+
+echo "e2e: $pass passed, $fail failed"
+if [[ "$fail" -ne 0 ]]; then
+	exit 1
+fi
