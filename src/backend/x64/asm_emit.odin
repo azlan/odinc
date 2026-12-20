@@ -95,6 +95,9 @@ Asm_State :: struct {
 	consts: []checked.Asm_Const,
 	// Procedures named as call targets in the body.
 	call_targets: []checked.Asm_Call_Target,
+	// A prefix standing alone on its own line (rep/lock/...) applies to
+	// the next instruction line.
+	pending_prefix: u8,
 }
 
 // ---------------------------------------------------------------------------
@@ -1600,7 +1603,8 @@ asm_emit_line :: proc(s: ^Asm_State, line_in: string) {
 	}
 	// Mnemonic and optional instruction prefixes.
 	cur := line
-	prefix: u8 = 0
+	prefix: u8 = s.pending_prefix
+	s.pending_prefix = 0
 	for {
 		end := 0
 		for end < len(cur) && cur[end] != ' ' && cur[end] != '\t' {
@@ -1609,6 +1613,9 @@ asm_emit_line :: proc(s: ^Asm_State, line_in: string) {
 		mnemonic := cur[:end]
 		rest := asm_trim(cur[end:])
 		if len(mnemonic) == 0 {
+			if prefix != 0 {
+				s.pending_prefix = prefix
+			}
 			return
 		}
 		is_prefix := true

@@ -26132,7 +26132,14 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			}
 		}
 		if e.left == nil && e.name != "" && c.proc_aliases != nil {
-			if li_pa := scopes_lookup(&c.scopes, e.name); li_pa >= 0 {
+			li_pa := scopes_lookup(&c.scopes, e.name)
+			if li_pa < 0 {
+				// The callee name may carry a flattening artifact
+				// (fill$file0) while the shadowing alias local stays plain;
+				// the alias-record check below gates the rewrite.
+				li_pa = scopes_lookup(&c.scopes, declared_base_name(e.name))
+			}
+			if li_pa >= 0 {
 				if pi_pa, pa_ok := c.proc_aliases[li_pa]; pa_ok && pi_pa >= 0 && pi_pa < len(c.program.procs) {
 					e_pa := new(ast.Expr)
 					e_pa^ = e^
