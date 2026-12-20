@@ -165,6 +165,13 @@ Covered operations (one-word `Int` and `Float` value classes):
   (including the `v, ok` pair and the or-check forms), and fences as
   no-ops. The memory-order arguments are ignored, exactly like the direct
   emitter;
+- the overflow intrinsics `overflow_add`/`overflow_sub`/`overflow_mul` for
+  every 8/16/32/64-bit integer type: the wrapped result is a plain
+  add/sub/mul and the did-overflow flag is derived with comparisons only
+  (M8.82 evidence). The two-value forms (`v, ok :=`, `v, ok =`,
+  `return overflow_add(...)`, `or_return`/`or_else`, a union target and a
+  multi-result argument) lower through the same pair; 128-bit operands fall
+  back to the direct emitter;
 - thread-local globals (`@(thread_local)`): their address is the direct
   emitter's own TLS sequence - `fs:[0] + offset` with a `Tpoff32`
   relocation in a dynamic executable, the runtime registry helper when
@@ -775,6 +782,49 @@ Validation: `src/ir` 38/38 (including the new
 allocators and compared with the direct emitter), and the full suite: e2e
 1181 passed, 1 failed - only the load-flaky bst 150 ms timing gate
 (373 ms on a loaded machine).
+**Overflow intrinsics (`overflow_add`/`overflow_sub`/`overflow_mul`).**
+
+- The checked node is `.Overflow_Op`: operands in `args`, `or_index`
+  0/1/2 for add/sub/mul, the operand type in `type`, and two results (the
+  wrapped value and a did-overflow bool). `lower_overflow_pair`
+  (`src/ir/lower.odin`) lowers the operands once and returns both.
+- The operands are extended to `i64`/`u64` (by the operand type's
+  signedness) before anything else: sub-64-bit IR arithmetic is only
+  meaningful modulo its width, while the flag identities need the exact
+  value. The wrapped result is a plain `Add`/`Sub`/`Mul` on the 64-bit
+  values, truncated back to the operand type.
+- The flag uses no MIR additions:
+  - below 64 bits the 64-bit result is exact, so it fits the operand type
+    iff `trunc` followed by re-extension is the identity (`ICmp Ne`);
+  - unsigned 64-bit add: `r < a`; sub: `a < b`;
+  - signed 64-bit add: `((a ^ r) & (b ^ r)) < 0`; sub:
+    `((a ^ b) & (a ^ r)) < 0`;
+  - 64-bit multiply: the high word of the unsigned product (`umul_hi`,
+    the same helper the 128-bit pair multiply uses). Unsigned overflows iff
+    it is nonzero; for signed, `hi - sign(a)*b - sign(b)*a` is the signed
+    product's high word, which must equal the sign extension of the low
+    word (`min(i64) * -1` is caught).
+- The two-value statement forms are wired to the pair: `Init_Locals` and
+  `Multi_Assign` (including `or_return`, the union-target boxing through
+  `lower_store_multi_slot`), `Multi_Return` (`return overflow_add(...)`),
+  `Or_Return`/`Or_Else` expression forms (the bool flag is the or-check
+  value; like the direct emitter a bool "error" is ok when true), and
+  `lower_multi_result_slot` for `Multi_Result` wrappers (arguments, array
+  elements, coerced targets).
+- 128-bit operands (`u128`/`i128`, 2-word values) fall back: the IR has
+  pair add/sub but the interpreter has no 2-word integer arithmetic, so the
+  flag path cannot be proven by the differential. Verified clean: a `u128`
+  overflow program reports `1 fell back to direct` and runs correctly.
+
+Validation: `INTERP_CASES` gained `overflow_add_sub_unsigned`,
+`overflow_add_sub_signed`, `overflow_mul_unsigned`, `overflow_mul_signed`
+(all widths, overflow and no-overflow, min/max edges) and `overflow_forms`
+(declaration, assignment, return, `or_return`, `or_else`, union target).
+`src/ir` 38/38 and `src/backend/x64` 89/89 pass; each new case is built by
+the differential harness with the direct emitter and the three SSA
+configurations (linear scan with/without passes, all-spilled reference)
+with zero fallbacks and identical exit status.
+
 **String concatenation and pointer indexing.**
 
 - `s + t` lowers with the context allocator: a buffer of len(s)+len(t)+1

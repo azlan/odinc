@@ -1044,6 +1044,31 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 			}
+		} else if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Overflow_Op {
+			// v, ok := overflow_add(a, b), or v := overflow_add(a, b) or_return.
+			pair, ok := lower_overflow_pair(l, stmt.exprs[0])
+			if !ok {
+				return
+			}
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				lower_or_check(l, types.BOOL, pair.flag, stmt.or_err_index, stmt.or_action, stmt.or_label)
+				if l.failed {
+					return
+				}
+			}
+			for index, i in stmt.locals {
+				local_type := l.pd.locals[index].type
+				addr := local_slot(l, index)
+				if l.failed {
+					return
+				}
+				src := i == 0 ? pair.value : pair.flag
+				src_type := i == 0 ? stmt.exprs[0].type : types.BOOL
+				lower_store_multi_slot(l, src, src_type, local_type, addr)
+				if l.failed {
+					return
+				}
+			}
 		} else if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Type_Assert {
 			// v, ok := u.(T): one multi-valued assertion fills every local.
 			for index, i in stmt.locals {
@@ -1310,6 +1335,33 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				src := i == 0 ? old : ok
 				src_type := i == 0 ? stmt.exprs[0].type : types.BOOL
 				lower_store_multi_slot(l, src, src_type, stmt.lhs_list[i].type, addr)
+				if l.failed {
+					return
+				}
+			}
+			return
+		}
+		if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Overflow_Op {
+			// v, ok = overflow_add(a, b), or v = overflow_add(a, b) or_return.
+			pair, ok := lower_overflow_pair(l, stmt.exprs[0])
+			if !ok {
+				return
+			}
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				lower_or_check(l, types.BOOL, pair.flag, stmt.or_err_index, stmt.or_action, stmt.or_label)
+				if l.failed {
+					return
+				}
+			}
+			for addr, i in addrs {
+				if bf_storage[i] != types.INVALID {
+					lower_fail(l, "overflow assignment to a bit field")
+					return
+				}
+				dst_type := stmt.lhs_list[i].type
+				src := i == 0 ? pair.value : pair.flag
+				src_type := i == 0 ? stmt.exprs[0].type : types.BOOL
+				lower_store_multi_slot(l, src, src_type, dst_type, addr)
 				if l.failed {
 					return
 				}
@@ -2935,6 +2987,20 @@ lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		return old
 	}
+	if left.kind == .Overflow_Op {
+		// The overflow flag is the or-check's error result; the wrapped value
+		// is the expression's value. A bool "error" is ok when true, exactly
+		// like the direct emitter's inverted bool check.
+		pair, ok := lower_overflow_pair(l, left)
+		if !ok {
+			return INVALID_VALUE
+		}
+		lower_or_check(l, types.BOOL, pair.flag, e.or_index, action, e.label)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return pair.value
+	}
 	if is_alloc_multi_expr(left) {
 		// make/append/new carry their own allocator error as the second
 		// result; the or-check consumes it and the first result is the value.
@@ -3054,6 +3120,18 @@ lower_or_else :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		cond_br(&l.b, ok, val_bb, else_bb)
 		open_block(l, val_bb)
 		hot = slot_value(l, buf, val_off, value_type)
+	} else if left.kind == .Overflow_Op {
+		pair, ok := lower_overflow_pair(l, left)
+		if !ok {
+			return INVALID_VALUE
+		}
+		ok_cond := lower_error_ok_cond(l, types.BOOL, pair.flag)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		cond_br(&l.b, ok_cond, val_bb, else_bb)
+		open_block(l, val_bb)
+		hot = pair.value
 	} else {
 		lower_failf(l, "or_else of an unsupported expression: %v", left.kind)
 		return INVALID_VALUE
@@ -4382,6 +4460,121 @@ lower_atomic_pair :: proc(l: ^Lowerer, e: ^checked.Expr) -> (old, ok: Value_ID) 
 	return old, ok
 }
 
+// Overflow_Pair is the two-result value of an overflow intrinsic
+// (overflow_add/sub/mul): the wrapped result and the "did overflow" flag.
+@(private)
+Overflow_Pair :: struct {
+	value: Value_ID,
+	flag:  Value_ID,
+}
+
+// lower_overflow_pair lowers an overflow intrinsic. The wrapped result is a
+// plain Add/Sub/Mul and the flag is derived with comparisons only (no MIR
+// changes): the operands are first extended to 64 bits so the flag identities
+// see the exact value, not a sub-64-bit modulo. Below 64 bits the exact
+// 64-bit result fits the operand type iff it survives a round trip through
+// it; at 64 bits the classic sign/carry identities are used, with the
+// 128-bit product's high word for multiply. 128-bit operands (2-word values)
+// fall back to the direct emitter.
+@(private)
+lower_overflow_pair :: proc(l: ^Lowerer, e: ^checked.Expr) -> (pair: Overflow_Pair, ok: bool) {
+	pair = Overflow_Pair{value = INVALID_VALUE, flag = INVALID_VALUE}
+	if e == nil || e.kind != .Overflow_Op || len(e.args) != 2 {
+		lower_fail(l, "malformed overflow operation")
+		return pair, false
+	}
+	tt := l.tt
+	T := e.type
+	k := types.kind_of(tt, T)
+	#partial switch k {
+	case .Int, .I8, .I16, .I32, .I64, .U8, .U16, .U32, .U64:
+	case:
+		lower_failf(l, "overflow operation of unsupported type %s", types.name_of(tt, T))
+		return pair, false
+	}
+	if e.or_index < 0 || e.or_index > 2 {
+		lower_fail(l, "unknown overflow operation")
+		return pair, false
+	}
+	width := types.size_of(tt, T) * 8
+	signed := types.is_signed_integer(tt, T)
+	wt: types.ID = signed ? types.I64 : types.U64
+	a := lower_expr(l, e.args[0])
+	b := lower_expr(l, e.args[1])
+	if l.failed {
+		return pair, false
+	}
+	a = coerce_operand(l, a, T)
+	b = coerce_operand(l, b, T)
+	if l.failed {
+		return pair, false
+	}
+	a = convert_value(l, a, fn_operand_type(l, a), wt)
+	b = convert_value(l, b, fn_operand_type(l, b), wt)
+	if l.failed {
+		return pair, false
+	}
+	zero := const_int(&l.b, wt, 0)
+	op := e.or_index == 0 ? Inst_Kind.Add : (e.or_index == 1 ? Inst_Kind.Sub : Inst_Kind.Mul)
+	r := binary(&l.b, op, wt, a, b)
+	flag: Value_ID
+	if width < 64 {
+		// The operands fit `width` bits, so the 64-bit result is exact: it
+		// fits the operand type iff truncating and re-extending is identity.
+		rt := convert(&l.b, .Trunc, T, r)
+		re := convert_value(l, rt, T, wt)
+		if l.failed {
+			return pair, false
+		}
+		flag = icmp(&l.b, .Ne, types.BOOL, re, r)
+		pair.value = rt
+	} else {
+		switch e.or_index {
+		case 0:
+			if signed {
+				t := binary(&l.b, .And, wt, binary(&l.b, .Xor, wt, a, r), binary(&l.b, .Xor, wt, b, r))
+				flag = icmp(&l.b, .Lt, types.BOOL, t, zero)
+			} else {
+				flag = icmp(&l.b, .Ult, types.BOOL, r, a)
+			}
+		case 1:
+			if signed {
+				t := binary(&l.b, .And, wt, binary(&l.b, .Xor, wt, a, b), binary(&l.b, .Xor, wt, a, r))
+				flag = icmp(&l.b, .Lt, types.BOOL, t, zero)
+			} else {
+				flag = icmp(&l.b, .Ult, types.BOOL, a, b)
+			}
+		case 2:
+			if signed {
+				// hi(signed product) = hi(a*b) - sign(a)*b - sign(b)*a on
+				// the bit patterns; overflow iff it is not the sign
+				// extension of the low word.
+				au := convert(&l.b, .Bitcast, types.U64, a)
+				bu := convert(&l.b, .Bitcast, types.U64, b)
+				hi := umul_hi(l, au, bu)
+				sa := binary(&l.b, .Sar, wt, a, const_int(&l.b, wt, 63))
+				sb := binary(&l.b, .Sar, wt, b, const_int(&l.b, wt, 63))
+				sau := convert(&l.b, .Bitcast, types.U64, sa)
+				sbu := convert(&l.b, .Bitcast, types.U64, sb)
+				hi = binary(&l.b, .Sub, types.U64, hi, binary(&l.b, .And, types.U64, sau, bu))
+				hi = binary(&l.b, .Sub, types.U64, hi, binary(&l.b, .And, types.U64, sbu, au))
+				lo_sign := binary(&l.b, .Sar, wt, r, const_int(&l.b, wt, 63))
+				lo_sign_u := convert(&l.b, .Bitcast, types.U64, lo_sign)
+				flag = icmp(&l.b, .Ne, types.BOOL, hi, lo_sign_u)
+			} else {
+				hi := umul_hi(l, a, b)
+				flag = icmp(&l.b, .Ne, types.BOOL, hi, zero)
+			}
+		}
+		pair.value = T == wt ? r : convert(&l.b, .Bitcast, T, r)
+	}
+	if l.failed {
+		return pair, false
+	}
+	pair.flag = flag
+	return pair, true
+}
+
 @(private)
 lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if l.failed {
@@ -5005,6 +5198,13 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Atomic:
 		return lower_atomic(l, e)
+
+	case .Overflow_Op:
+		pair, ok := lower_overflow_pair(l, e)
+		if !ok {
+			return INVALID_VALUE
+		}
+		return pair.value
 
 	case .Caller_Location:
 		return lower_caller_location(l, e)
@@ -8315,6 +8515,24 @@ lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		lower_store_multi_slot(l, ok, types.BOOL, returns[1].type, dst1)
 		return
 	}
+	if len(stmt.exprs) == 1 && len(returns) == 2 && stmt.exprs[0].kind == .Overflow_Op {
+		// return overflow_add(a, b): the wrapped value and the flag.
+		pair, ok := lower_overflow_pair(l, stmt.exprs[0])
+		if !ok {
+			return
+		}
+		cursor := 0
+		off0 := multi_return_slot_offset(l.tt, returns[0].type, &cursor)
+		dst0 := field_ptr(&l.b, l.multi_out, off0, types.add_pointer(l.tt, returns[0].type))
+		lower_store_multi_slot(l, pair.value, stmt.exprs[0].type, returns[0].type, dst0)
+		if l.failed {
+			return
+		}
+		off1 := multi_return_slot_offset(l.tt, returns[1].type, &cursor)
+		dst1 := field_ptr(&l.b, l.multi_out, off1, types.add_pointer(l.tt, returns[1].type))
+		lower_store_multi_slot(l, pair.flag, types.BOOL, returns[1].type, dst1)
+		return
+	}
 	if len(stmt.exprs) == 0 {
 		cursor := 0
 		for r in returns {
@@ -9173,6 +9391,25 @@ lower_multi_result :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 // multi-valued expression `left`.
 @(private)
 lower_multi_result_slot :: proc(l: ^Lowerer, left: ^checked.Expr, or_index: int, slot_type: types.ID) -> Value_ID {
+	if left.kind == .Overflow_Op {
+		pair, ok := lower_overflow_pair(l, left)
+		if !ok {
+			return INVALID_VALUE
+		}
+		if or_index != 0 && or_index != 1 {
+			lower_failf(l, "unsupported multi-result slot %d", or_index)
+			return INVALID_VALUE
+		}
+		src := or_index == 0 ? pair.value : pair.flag
+		src_type := or_index == 0 ? left.type : types.BOOL
+		if src_type == slot_type {
+			return src
+		}
+		if types.kind_of(l.tt, slot_type) == .Union {
+			return lower_union_construct(l, slot_type, src_type, src)
+		}
+		return coerce_value_type(l, src, slot_type)
+	}
 	if left.kind != .Type_Assert {
 		lower_failf(l, "unsupported multi-result expression")
 		return INVALID_VALUE

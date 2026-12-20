@@ -1126,6 +1126,146 @@ main :: proc() -> int {
 }`,
 		0,
 	},
+	{
+		// The overflow intrinsics return (wrapped value, did-overflow) for
+		// every integer width; unsigned add/sub/mul.
+		"overflow_add_sub_unsigned",
+		`package main
+main :: proc() -> int {
+	{ v, f := overflow_add(u8(200), u8(100)); if v != 44 || !f { return 1 } }
+	{ v, f := overflow_add(u8(10), u8(20)); if v != 30 || f { return 2 } }
+	{ v, f := overflow_add(u8(255), u8(1)); if v != 0 || !f { return 3 } }
+	{ v, f := overflow_add(u16(65535), u16(1)); if v != 0 || !f { return 4 } }
+	{ v, f := overflow_add(u32(0xFFFFFFFF), u32(1)); if v != 0 || !f { return 5 } }
+	{ v, f := overflow_add(u64(0xFFFFFFFFFFFFFFFF), u64(1)); if v != 0 || !f { return 6 } }
+	{ v, f := overflow_add(u64(1 << 63), u64(1 << 63)); if v != 0 || !f { return 7 } }
+	{ v, f := overflow_add(u64(0xFFFFFFFFFFFFFFFF), u64(0)); if v != 0xFFFFFFFFFFFFFFFF || f { return 8 } }
+	{ v, f := overflow_sub(u8(10), u8(20)); if v != 246 || !f { return 9 } }
+	{ v, f := overflow_sub(u8(20), u8(10)); if v != 10 || f { return 10 } }
+	{ v, f := overflow_sub(u16(0), u16(1)); if v != 65535 || !f { return 11 } }
+	{ v, f := overflow_sub(u32(5), u32(5)); if v != 0 || f { return 12 } }
+	{ v, f := overflow_sub(u64(0), u64(1)); if v != 0xFFFFFFFFFFFFFFFF || !f { return 13 } }
+	{ v, f := overflow_sub(u64(5), u64(5)); if v != 0 || f { return 14 } }
+	return 0
+}`,
+		0,
+	},
+	{
+		// Signed add/sub at every width, including the min/max edges.
+		"overflow_add_sub_signed",
+		`package main
+main :: proc() -> int {
+	{ v, f := overflow_add(i8(100), i8(100)); if v != -56 || !f { return 1 } }
+	{ v, f := overflow_add(i8(100), i8(-100)); if v != 0 || f { return 2 } }
+	{ v, f := overflow_add(i8(-128), i8(-1)); if v != 127 || !f { return 3 } }
+	{ v, f := overflow_add(i8(-5), i8(3)); if v != -2 || f { return 4 } }
+	{ v, f := overflow_add(i16(32767), i16(1)); if v != -32768 || !f { return 5 } }
+	{ v, f := overflow_add(i16(100), i16(200)); if v != 300 || f { return 6 } }
+	{ v, f := overflow_add(i32(0x7FFFFFFF), i32(1)); if v != -2147483648 || !f { return 7 } }
+	{ v, f := overflow_add(i32(-5), i32(5)); if v != 0 || f { return 8 } }
+	{ v, f := overflow_add(i64(0x7FFFFFFFFFFFFFFF), i64(1)); if v != -9223372036854775808 || !f { return 9 } }
+	{ v, f := overflow_add(i64(-9223372036854775808), i64(-1)); if v != 9223372036854775807 || !f { return 10 } }
+	{ v, f := overflow_add(i64(-9223372036854775808), i64(0x7FFFFFFFFFFFFFFF)); if v != -1 || f { return 11 } }
+	{ v, f := overflow_add(i64(-5), i64(3)); if v != -2 || f { return 12 } }
+	{ v, f := overflow_sub(i8(-100), i8(100)); if v != 56 || !f { return 13 } }
+	{ v, f := overflow_sub(i8(-100), i8(-100)); if v != 0 || f { return 14 } }
+	{ v, f := overflow_sub(i8(-128), i8(1)); if v != 127 || !f { return 15 } }
+	{ v, f := overflow_sub(i16(-32768), i16(1)); if v != 32767 || !f { return 16 } }
+	{ v, f := overflow_sub(i32(-2147483648), i32(1)); if v != 2147483647 || !f { return 17 } }
+	{ v, f := overflow_sub(i64(-9223372036854775808), i64(1)); if v != 9223372036854775807 || !f { return 18 } }
+	{ v, f := overflow_sub(i64(0x7FFFFFFFFFFFFFFF), i64(-9223372036854775808)); if v != -1 || !f { return 19 } }
+	{ v, f := overflow_sub(i64(10), i64(20)); if v != -10 || f { return 20 } }
+	return 0
+}`,
+		0,
+	},
+	{
+		// Unsigned multiply: 8/16/32-bit products are exact in 64 bits and
+		// checked by round trip, 64-bit ones by the product's high word.
+		"overflow_mul_unsigned",
+		`package main
+main :: proc() -> int {
+	{ v, f := overflow_mul(u8(20), u8(20)); if v != 144 || !f { return 1 } }
+	{ v, f := overflow_mul(u8(10), u8(20)); if v != 200 || f { return 2 } }
+	{ v, f := overflow_mul(u8(255), u8(255)); if v != 1 || !f { return 3 } }
+	{ v, f := overflow_mul(u8(16), u8(16)); if v != 0 || !f { return 4 } }
+	{ v, f := overflow_mul(u16(0x100), u16(0x100)); if v != 0 || !f { return 5 } }
+	{ v, f := overflow_mul(u16(300), u16(200)); if v != 60000 || f { return 6 } }
+	{ v, f := overflow_mul(u32(0x10000), u32(0x10000)); if v != 0 || !f { return 7 } }
+	{ v, f := overflow_mul(u32(0xFFFF), u32(0xFFFF)); if v != 0xFFFE0001 || f { return 8 } }
+	{ v, f := overflow_mul(u64(0x100000000), u64(0x100000000)); if v != 0 || !f { return 9 } }
+	{ v, f := overflow_mul(u64(0xFFFFFFFF), u64(0xFFFFFFFF)); if v != 0xFFFFFFFE00000001 || f { return 10 } }
+	{ v, f := overflow_mul(u64(1 << 63), u64(2)); if v != 0 || !f { return 11 } }
+	{ v, f := overflow_mul(u64(0), u64(0xFFFFFFFFFFFFFFFF)); if v != 0 || f { return 12 } }
+	return 0
+}`,
+		0,
+	},
+	{
+		// Signed multiply, including min * -1 and the 64-bit high-word
+		// correction for the sign of the operands.
+		"overflow_mul_signed",
+		`package main
+main :: proc() -> int {
+	{ v, f := overflow_mul(i8(100), i8(2)); if v != -56 || !f { return 1 } }
+	{ v, f := overflow_mul(i8(-100), i8(1)); if v != -100 || f { return 2 } }
+	{ v, f := overflow_mul(i8(-100), i8(2)); if v != 56 || !f { return 3 } }
+	{ v, f := overflow_mul(i8(-128), i8(-1)); if v != -128 || !f { return 4 } }
+	{ v, f := overflow_mul(i8(11), i8(11)); if v != 121 || f { return 5 } }
+	{ v, f := overflow_mul(i16(0x100), i16(0x100)); if v != 0 || !f { return 6 } }
+	{ v, f := overflow_mul(i16(100), i16(300)); if v != 30000 || f { return 7 } }
+	{ v, f := overflow_mul(i16(-0x100), i16(0x100)); if v != 0 || !f { return 8 } }
+	{ v, f := overflow_mul(i32(-0x10000), i32(0x10000)); if v != 0 || !f { return 9 } }
+	{ v, f := overflow_mul(i32(46340), i32(46340)); if v != 2147395600 || f { return 10 } }
+	{ v, f := overflow_mul(i32(46341), i32(46341)); if v != -2147479015 || !f { return 11 } }
+	{ v, f := overflow_mul(i64(-9223372036854775808), i64(-1)); if v != -9223372036854775808 || !f { return 12 } }
+	{ v, f := overflow_mul(i64(0x100000000), i64(0x100000000)); if v != 0 || !f { return 13 } }
+	{ v, f := overflow_mul(i64(-2), i64(3)); if v != -6 || f { return 14 } }
+	{ v, f := overflow_mul(i64(0x7FFFFFFFFFFFFFFF), i64(2)); if v != -2 || !f { return 15 } }
+	{ v, f := overflow_mul(i64(-0x100000000), i64(0x100000000)); if v != 0 || !f { return 16 } }
+	return 0
+}`,
+		0,
+	},
+	{
+		// The two-value form in declarations, assignments, returns,
+		// or_return/or_else and a union target.
+		"overflow_forms",
+		`package main
+U :: union { u8, bool }
+ret :: proc(a, b: u8) -> (u8, bool) {
+	return overflow_add(a, b)
+}
+or_proc :: proc(a, b: u8) -> (res: u8, over: bool) {
+	x := overflow_add(a, b) or_return
+	return x, false
+}
+or_else_proc :: proc(a, b: u8) -> u8 {
+	return overflow_add(a, b) or_else 77
+}
+main :: proc() -> int {
+	v: u8
+	ok: bool
+	v, ok = overflow_add(u8(200), u8(100))
+	if v != 44 || !ok { return 1 }
+	r, ro := ret(200, 100)
+	if r != 44 || !ro { return 2 }
+	r, ro = ret(10, 20)
+	if r != 30 || ro { return 3 }
+	o, oo := or_proc(200, 100)
+	if o != 44 || oo { return 4 }
+	o, oo = or_proc(10, 20)
+	if o != 0 || oo { return 5 }
+	if or_else_proc(200, 100) != 44 { return 6 }
+	if or_else_proc(10, 20) != 77 { return 7 }
+	u: U
+	u, ok = overflow_add(u8(200), u8(100))
+	uv, is_u8 := u.(u8)
+	if !is_u8 || uv != 44 || !ok { return 8 }
+	return 0
+}`,
+		0,
+	},
 }
 
 @(test)
