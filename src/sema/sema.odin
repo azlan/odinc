@@ -43592,8 +43592,20 @@ check_proc_group_member_types :: proc(file: ^ast.File, member_index: map[string]
 check_export_foreign_clashes :: proc(file: ^ast.File, program: ^checked.Program, diags: ^diag.List) -> bool {
 	ok := true
 	tt := &program.types
-	foreign_by_name: map[string]int
+	// Foreign declarations are package-scoped entities, so a link-name clash
+	// only counts within one package: two packages may declare one C symbol
+	// with different signatures (core:sys/posix's mmap and an application's
+	// own libc binding, say) and the reference compiler accepts that, while
+	// the same external entity declared twice in one package must agree on
+	// its type.
+	Foreign_Key :: struct {
+		pkg:  int,
+		name: string,
+	}
+	foreign_by_name: map[Foreign_Key]int
+	foreign_by_export: map[string]int
 	defer delete(foreign_by_name)
+	defer delete(foreign_by_export)
 	for &fp, fi in program.procs {
 		if !fp.is_foreign {
 			continue
@@ -43605,7 +43617,11 @@ check_export_foreign_clashes :: proc(file: ^ast.File, program: ^checked.Program,
 		if fname == "" {
 			continue
 		}
-		if prev, exists := foreign_by_name[fname]; exists {
+		if _, has := foreign_by_export[fname]; !has {
+			foreign_by_export[fname] = fi
+		}
+		key := Foreign_Key{pkg = pkg_number(fp.name), name = fname}
+		if prev, exists := foreign_by_name[key]; exists {
 			// The same external entity declared twice must agree on its type.
 			if foreign_signatures_similar(tt, &program.procs[prev], &fp) {
 				continue
@@ -43622,7 +43638,7 @@ check_export_foreign_clashes :: proc(file: ^ast.File, program: ^checked.Program,
 			ok = false
 			continue
 		}
-		foreign_by_name[fname] = fi
+		foreign_by_name[key] = fi
 	}
 	if len(foreign_by_name) == 0 {
 		return true
@@ -43631,7 +43647,7 @@ check_export_foreign_clashes :: proc(file: ^ast.File, program: ^checked.Program,
 		if !ep.is_export || ep.export_name == "" {
 			continue
 		}
-		fi, exists := foreign_by_name[ep.export_name]
+		fi, exists := foreign_by_export[ep.export_name]
 		if !exists {
 			continue
 		}
