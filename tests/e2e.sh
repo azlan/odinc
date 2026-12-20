@@ -16279,6 +16279,85 @@ expect_reject asm_poly_arg_undeclared "undeclared procedure 'nosuch_proc'" 'pack
 import "core:testing"
 main :: proc() { testing.expect_value(nil, nosuch_proc(2), u64(42)) }'
 
+# Constant pointer into a global at an element offset, and a pointer global
+# copying another pointer global's value (not its address).
+build_and_run global_pointer_value_and_element_deref 42 'package main
+VALUES := [3]int{10, 20, 30}
+PTR := &VALUES[1]
+E := PTR^
+Point :: struct { x, y: int }
+P0 := Point{1, 2}
+P_ptr := &P0
+G := P_ptr
+main :: proc() -> int {
+	if E != 20 { return 1 }
+	if G != &P0 { return 2 }
+	return 42
+}'
+
+# Global initializers that call a procedure mutating a global are dynamic
+# (the const interpreter must not fold them into a shadowed local).
+build_and_run global_init_mutating_call_dynamic 42 'package main
+counter: int
+next :: proc "contextless" () -> int { counter += 1; return counter }
+A := next()
+B := next()
+C := A + 10*B
+D := next() + 0*C
+main :: proc() -> int {
+	if A != 1 || B != 2 { return 1 }
+	if C != 21 { return 2 }
+	if D != 3 { return 3 }
+	if counter != 3 { return 4 }
+	return 42
+}'
+
+# Direct calls to an @(disabled) procedure are dropped, but its value can be
+# taken and called indirectly.
+build_and_run disabled_proc_call_dropped 42 'package main
+@(disabled=true)
+disabled_proc :: proc(n: ^int) { n^ += 1 }
+main :: proc() -> int {
+	n := 0
+	disabled_proc(&n)
+	if n != 0 { return 1 }
+	p := disabled_proc
+	p(&n)
+	if n != 1 { return 2 }
+	return 42
+}'
+
+# intrinsics.procedure_of of a polymorphic call: the specialized procedure is a
+# concrete value usable through type_of.
+build_and_run procedure_of_specialized 42 'package main
+import "base:intrinsics"
+double :: proc(x: $T) -> T { return x * 2 }
+double_int :: intrinsics.procedure_of(double(int(0)))
+Holder :: struct { f: type_of(double_int) }
+main :: proc() -> int {
+	h := Holder{double_int}
+	if h.f(4) != 8 { return 1 }
+	if double_int(4) != 8 { return 2 }
+	return 42
+}'
+
+# intrinsics.concatenate: arrays concatenate into one array of the shared
+# element type (zero-filled to each array length), slices keep their type.
+build_and_run intrinsics_concatenate 42 'package main
+import "base:intrinsics"
+ARR :: [2]u8{}
+X :: intrinsics.concatenate(ARR, [1]u8{1}, [2]u8{}, [3]u8{5, 4, 3})
+main :: proc() -> int {
+	arr :: intrinsics.concatenate(ARR, [1]u8{1})
+	if arr != ([3]u8{0, 0, 1}) { return 1 }
+	if X != ([8]u8{0, 0, 1, 0, 0, 5, 4, 3}) { return 2 }
+	s := intrinsics.concatenate([]u8{}, []u8{1}, []u8{2, 3})
+	if len(s) != 3 || s[0] != 1 || s[2] != 3 { return 3 }
+	nested := intrinsics.concatenate(intrinsics.concatenate([0]u8{}, [1]u8{1}), [1]u8{2})
+	if nested != ([2]u8{1, 2}) { return 4 }
+	return 42
+}'
+
 flush_e2e_jobs
 
 echo "e2e: $pass passed, $fail failed"
