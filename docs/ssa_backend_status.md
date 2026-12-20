@@ -244,15 +244,15 @@ guarantees an SSA caller never calls a direct-emitted callee that might use
 its context; a context-free direct callee manages its own calls, foreign
 ones included. Direct code may call SSA procedures (the SSA side ignores the
 context register). Foreign procedures themselves are still rejected by
-lowering.
+lowering (they have no body to emit), though calls to them are supported.
 
-bit-set masking beyond the integer-view forms,
-`for` over 16-bit strings, indirect calls with stack-passed
-aggregate arguments, builtin stub
-(`__builtin$*`) and simd/matrix procedures, and
-anything else the IR lowering does not support fall back today. Aggregate
-hashing is not covered either; matrix/quaternion/simd equality is outside
-the subset.
+Shapes the IR lowering or selector does not model fall back per procedure:
+bit-set operations on sets wider than 16 bytes, indirect variadic calls,
+`@(deferred_out)`/`@(deferred_in_out)`-paired calls, complex32 values,
+`#simd` f16 lanes, sret call conventions the selector does not build, the
+`__builtin$*` stubs, and the simd/matrix/`#soa` builtins outside the covered
+forms. Aggregate hashing is not covered either; matrix/quaternion/simd
+equality is outside the subset.
 
 Map indexing, membership, insertion, deletion and clearing lower through
 `map_lookup_dynamic`/`__dynamic_map_set_without_hash`/`map_erase_dynamic`/
