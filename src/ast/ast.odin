@@ -424,6 +424,8 @@ Proc :: struct {
 	is_foreign: bool,
 	is_stub: bool,
 	is_test: bool,
+	// Position of the `test` identifier in `@(test)` (for the file-scope check).
+	test_pos: int,
 	is_init: bool,
 	is_fini: bool,
 	// `@(export)`: the procedure is a linker root and its symbol is published

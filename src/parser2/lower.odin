@@ -370,6 +370,7 @@ Lower :: struct {
 	pending_privacy_explicit:  bool,
 	pending_privacy:           ast.Privacy,
 	pending_is_test:           bool,
+	pending_is_test_pos:       int,
 	pending_is_init:           bool,
 	pending_is_fini:           bool,
 	pending_is_export:         bool,
@@ -958,7 +959,9 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 			}
 			if elem.kind == .Ident {
 				switch elem.text {
-				case "test":         l.pending_is_test = true
+				case "test":
+					l.pending_is_test = true
+					l.pending_is_test_pos = int(elem.begin)
 				case "init":         l.pending_is_init = true
 				case "fini":         l.pending_is_fini = true
 				case "export":       l.pending_is_export = true
@@ -1093,6 +1096,7 @@ take_private :: proc(l: ^Lower) -> ast.Privacy {
 reset_pending :: proc(l: ^Lower) {
 	l.pending_privacy_explicit = false
 	l.pending_is_test = false
+	l.pending_is_test_pos = 0
 	l.pending_is_init = false
 	l.pending_is_fini = false
 	l.pending_is_export = false

@@ -48,6 +48,7 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		}
 		l.pending_link_name = ""
 		pd.is_test = l.pending_is_test
+		pd.test_pos = l.pending_is_test_pos
 		pd.is_init = l.pending_is_init
 		pd.is_fini = l.pending_is_fini
 		pd.is_export = l.pending_is_export
@@ -70,6 +71,7 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		pd.deferred_kind = l.pending_deferred_kind
 		pd.deferred_name = l.pending_deferred_name
 		l.pending_is_test = false
+		l.pending_is_test_pos = 0
 		l.pending_is_init = false
 		l.pending_is_fini = false
 		l.pending_is_export = false

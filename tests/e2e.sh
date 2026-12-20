@@ -7027,6 +7027,14 @@ main :: proc() -> int {
 	return 42
 }'
 
+expect_reject test_proc_in_proc "@(test) procedures must be declared at the file scope" 'package main
+f :: proc() {
+	@(test)
+	inner :: proc() {}
+	inner()
+}
+main :: proc() { f() }'
+
 TEST_MODE_DIR="$TMP/test_mode"
 mkdir -p "$TEST_MODE_DIR"
 cat > "$TEST_MODE_DIR/tests.odin" <<'EOF'

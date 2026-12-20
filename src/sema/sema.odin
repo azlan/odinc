@@ -42793,6 +42793,13 @@ types.add_alias(&program.types, cd.name, tid)
 	// not part of this program).
 	runtime_prefix_checked := runtime_package_prefix(file)
 	for &apd, apd_index in file.procs {
+		if apd.is_test && apd.parent_proc_name != "" {
+			// @(test) only registers at the file scope; a nested declaration
+			// would never be collected by the test runner.
+			test_pos := apd.test_pos if apd.test_pos > 0 else apd.name_pos
+			diag.add(diags, test_pos, "@(test) procedures must be declared at the file scope")
+			valid = false
+		}
 		if is_template[apd_index] {
 			continue
 		}
