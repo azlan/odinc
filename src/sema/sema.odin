@@ -15664,6 +15664,15 @@ eval_bool_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string]int)
 				return v != 0, true
 			}
 		}
+		if iv, ok := types.lookup_int_subst(tt, e.name); ok {
+			return iv != 0, true
+		}
+		if 1 + len(e.name) <= tt.int_subst_max_len {
+			dbuf_ib: [64]u8
+			if iv2, ok2 := types.lookup_dollar_int(tt, e.name, dbuf_ib[:]); ok2 {
+				return iv2 != 0, true
+			}
+		}
 	}
 	return false, false
 }
@@ -15679,6 +15688,8 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 			return int(i64(e.float_value)), true
 		}
 		return 0, false
+	case .Bool_Literal:
+		return 1 if e.bool_value else 0, true
 	case .Call:
 		callee_name_e2 := e.name
 		if callee_name_e2 == "" && e.left != nil {
