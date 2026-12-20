@@ -7633,6 +7633,79 @@ else
 	echo "FAIL odinc_test_mode_expect_assert: build or first run timed out" >&2
 	fail=$((fail + 1))
 fi
+# Simultaneous traps through the multithreaded runner: four tests trap at the
+# same barrier instant, so several signal handlers contend for the runner's
+# stop-test gate at once. A deferred call whose results are read from a reused
+# return buffer (the @(deferred_out) bug) left the gate locked and the next
+# handler blocked forever in futex - a hang with no CPU. Bounded runs: a hang
+# fails the case by timeout instead of wedging the suite.
+cat > "$TEST_MODE_DIR/simultaneous_traps.odin" <<'EOF'
+package main
+
+import "core:c/libc"
+import "core:testing"
+
+ready: int
+
+wait_all :: proc() {
+	for {
+		if atomic_load(&ready) >= 4 {
+			return
+		}
+	}
+}
+
+@(test)
+trap_signal_0 :: proc(t: ^testing.T) {
+	atomic_add(&ready, 1)
+	wait_all()
+	testing.expect_signal(t, libc.SIGILL)
+	libc.raise(libc.SIGILL)
+}
+
+@(test)
+trap_signal_1 :: proc(t: ^testing.T) {
+	atomic_add(&ready, 1)
+	wait_all()
+	testing.expect_signal(t, libc.SIGILL)
+	libc.raise(libc.SIGILL)
+}
+
+@(test)
+trap_assert_2 :: proc(t: ^testing.T) {
+	atomic_add(&ready, 1)
+	wait_all()
+	testing.expect_assert(t, "simultaneous")
+	assert(false, "simultaneous")
+}
+
+@(test)
+trap_assert_3 :: proc(t: ^testing.T) {
+	atomic_add(&ready, 1)
+	wait_all()
+	testing.expect_assert(t, "simultaneous")
+	assert(false, "simultaneous")
+}
+EOF
+if timeout 60 "$ODIN_BIN" test "$TEST_MODE_DIR/simultaneous_traps.odin" -o "$TEST_MODE_DIR/bin_simultaneous_traps" -keep-executable >/dev/null 2>&1; then
+	st_ok=1
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		if ! timeout 10 "$TEST_MODE_DIR/bin_simultaneous_traps" >/dev/null 2>&1; then
+			st_ok=0
+			break
+		fi
+	done
+	if [ "$st_ok" = 1 ]; then
+		echo "ok   odinc_test_mode_simultaneous_traps (10/10 clean runs)"
+		pass=$((pass + 1))
+	else
+		echo "FAIL odinc_test_mode_simultaneous_traps: produced binary hung" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL odinc_test_mode_simultaneous_traps: build or first run timed out" >&2
+	fail=$((fail + 1))
+fi
 # A constant chain where every link references the previous one twice used to
 # be re-evaluated without memoization: 2^depth evaluations of the same
 # subtree. An unrelated generic instantiation resolving this file's nested
