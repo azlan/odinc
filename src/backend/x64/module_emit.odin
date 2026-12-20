@@ -8499,6 +8499,19 @@ simd_lane_load :: proc(e: ^Emitter, elem_kind: types.Kind, dst: Reg, base: Reg, 
 	}
 }
 
+// simd_lane_load_bits loads one lane of `elem_size` bytes into `dst` as its raw
+// bit pattern, zero-extended to 64 bits. Unlike simd_lane_load it never reads
+// past the lane, whatever the lane's type kind is.
+@(private)
+simd_lane_load_bits :: proc(e: ^Emitter, elem_size: int, dst: Reg, base: Reg, disp: i32) {
+	switch elem_size {
+	case 1: movzx_r64_m8(e, dst, base, disp)
+	case 2: movzx_r64_m16(e, dst, base, disp)
+	case 4: mov_r32_m32(e, dst, base, disp)
+	case:   mov_r64_m64(e, dst, base, disp)
+	}
+}
+
 // Sign-extend a lane loaded by simd_lane_load (which zero-extends) to 64 bits,
 // for signed operations such as division.
 @(private)
@@ -16662,12 +16675,14 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		{
 			tt := &p.m.program.types
 			size := types.size_of(tt, expr.type)
-			mask_off := alloc_temp(p, size)
+			// The mask object is its own type's size, which may differ from the
+			// data's when the mask and data lane sizes differ.
+			mask_size := types.size_of(tt, expr.left.type)
+			mask_off := alloc_temp(p, mask_size)
 			emit_expr(p, expr.left)
 			mov_r64_r64(e, .RCX, .RAX)
 			lea_r64_m64(e, .RCX, .RBP, -i32(mask_off))
-			emit_copy_bytes(e, size)
-			_ = mask_off
+			emit_copy_bytes(e, mask_size)
 			a_off := alloc_temp(p, size)
 			emit_expr(p, expr.args[0])
 			mov_r64_r64(e, .RCX, .RAX)
@@ -16680,24 +16695,30 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_copy_bytes(e, size)
 			out_off := alloc_temp(p, size)
 			lea_r64_m64(e, .RDX, .RBP, -i32(out_off))
-			// Start from the false operand, then overwrite whole lanes the
-			// mask selects: a mask lane is selected when it is non-zero, and
-			// the lanes are copied whole (a b32 lane has only its low byte
-			// set, so a per-byte selection would mix two operands).
+			// Start from the false operand, then overwrite whole data lanes
+			// whose mask lane is non-zero: a mask lane is selected when it is
+			// non-zero, and the data lanes are copied whole (a b32 mask lane
+			// with only its high byte set must not mix two operands byte by
+			// byte). Mask and data lane sizes may differ; lane i of the mask
+			// selects lane i of the data.
 			emit_copy_rbp_to_rbp(e, -i32(b_off), -i32(out_off), size)
 			mask_elem := types.elem_of(tt, strip_distinct_mat(tt, expr.left.type))
 			mask_elem_size := types.size_of(tt, mask_elem)
 			if mask_elem_size < 1 { mask_elem_size = 1 }
-			mask_elem_kind := types.kind_of(tt, mask_elem)
-			for off in 0 ..< size {
-				if off % mask_elem_size != 0 { continue }
-				simd_lane_load(e, mask_elem_kind, .RAX, .RBP, -i32(mask_off) + i32(off))
+			data_elem := types.elem_of(tt, strip_distinct_mat(tt, expr.type))
+			data_elem_size := types.size_of(tt, data_elem)
+			if data_elem_size < 1 { data_elem_size = 1 }
+			lanes := size / data_elem_size
+			for li in 0 ..< lanes {
+				mask_pos := li * mask_elem_size
+				if mask_pos + mask_elem_size > mask_size { break }
+				simd_lane_load_bits(e, mask_elem_size, .RAX, .RBP, -i32(mask_off) + i32(mask_pos))
 				test_r64_r64(e, .RAX, .RAX)
 				je_next := new_label(p)
 				emit_jcc(p, .E, je_next)
-				for k in 0 ..< mask_elem_size {
-					movzx_r64_m8(e, .RCX, .RBP, -i32(a_off) + i32(off + k))
-					mov_m8_r64(e, .RDX, i32(off + k), .RCX)
+				for k in 0 ..< data_elem_size {
+					movzx_r64_m8(e, .RCX, .RBP, -i32(a_off) + i32(li * data_elem_size + k))
+					mov_m8_r64(e, .RDX, i32(li * data_elem_size + k), .RCX)
 				}
 				bind_label(p, je_next)
 			}
