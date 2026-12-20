@@ -21,11 +21,21 @@ import "../types"
 // intrinsic `name`, which accesses values of type `elem`. `writes` is whether
 // the operation stores to it. Returns false when a diagnostic was added.
 atomic_ptr_argument :: proc(c: ^Checker, operand: ^checked.Expr, pos: int, name: string, elem: types.ID, writes: bool) -> bool {
+	tt := &c.program.types
+	// The accessed type must be one atomics can operate on, and lock-free on
+	// this target.
+	if !atomic_is_valid_type(tt, elem) {
+		diag.add(c.diags, pos, "Only an integer, floating-point, boolean, or pointer can be used as an atomic for '%s'", name)
+		return false
+	}
+	if !atomic_is_lock_free(tt, elem) {
+		diag.add(c.diags, pos, "'%s' cannot be used as an atomic for '%s' on this target, as it is not lock-free", type_name(tt, elem), name)
+		return false
+	}
 	address := atomic_address_of(operand)
 	if address == nil || address.left == nil {
 		return true
 	}
-	tt := &c.program.types
 	buf: [dynamic]u8
 	defer delete(buf)
 	atomic_expr_write(c, address.left, &buf)
@@ -115,6 +125,43 @@ atomic_ptr_argument :: proc(c: ^Checker, operand: ^checked.Expr, pos: int, name:
 		}
 	}
 	return true
+}
+
+// atomic_is_valid_type reports whether values of type `id` can be accessed
+// atomically: after unwrapping what the official checker's core_type does
+// (distincts, enums, bit_sets), a pointer-like type or a boolean, integer,
+// float or rune.
+atomic_is_valid_type :: proc(tt: ^types.Table, id: types.ID) -> bool {
+	t := id
+	for {
+		if types.is_distinct(tt, t) || types.is_enum(tt, t) {
+			t = types.elem_of(tt, t)
+			continue
+		}
+		break
+	}
+	k := types.kind_of(tt, t)
+	#partial switch k {
+	case .Pointer, .Multi_Pointer, .Procedure, .CString, .Rawptr:
+		return true
+	case .Bit_Set:
+		// A bit_set is atomic as its backing integer: an explicit backing
+		// must be one (a multi-word array backing is not).
+		under := types.info_of(tt, t).key_elem
+		if under != types.INVALID {
+			return types.is_integer(tt, under)
+		}
+		return true
+	}
+	return types.is_integer(tt, t) || types.is_float(tt, t) || k == .Bool
+}
+
+// atomic_is_lock_free reports whether an atomic access of type `id` is a
+// single hardware operation on this target. x86-64 handles anything up to 16
+// bytes that is naturally aligned (the official amd64 default enables cx16).
+atomic_is_lock_free :: proc(tt: ^types.Table, id: types.ID) -> bool {
+	size := types.size_of(tt, id)
+	return size <= 16 && (size & (size - 1)) == 0 && types.align_of(tt, id) >= size
 }
 
 // atomic_address_of returns the `&x` a pointer argument is, through any
