@@ -27790,6 +27790,16 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 		return out
 
 	case .Or_Return, .Or_Break, .Or_Continue:
+		if c.in_defer > 0 {
+			#partial switch e.kind {
+			case .Or_Return:
+				diag.add(c.diags, e.pos, "'or_return' cannot be used within a defer statement")
+			case .Or_Break:
+				diag.add(c.diags, e.pos, "'or_break' cannot be used within a 'defer'")
+			case .Or_Continue:
+				diag.add(c.diags, e.pos, "'or_continue' cannot be used within a 'defer'")
+			}
+		}
 		if e.kind != .Or_Return && e.name != "" {
 			if e.kind == .Or_Break && !find_label_in(c.break_labels, e.name) {
 				diag.add(c.diags, e.pos, "unknown loop label '%s'", e.name)
@@ -36455,6 +36465,10 @@ diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s
 		return s, true
 
 	case .Return:
+		if c.in_defer > 0 {
+			diag.add(c.diags, stmt.pos, "'return' cannot be used within a defer statement")
+			return nil, false
+		}
 		returns := c.procedure.returns[:]
 		nret := len(returns)
 		expr_count := 0

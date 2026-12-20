@@ -13649,6 +13649,33 @@ main :: proc() {
 	defer do return
 }'
 
+# An exit statement inside a defer is rejected, a nested procedure literal's
+# own return is not.
+expect_reject return_in_defer "'return' cannot be used within a defer statement" 'package main
+f :: proc() -> int {
+	defer { return }
+	return 1
+}
+main :: proc() { _ = f() }'
+
+expect_reject or_return_in_defer "'or_return' cannot be used within a defer statement" 'package main
+g :: proc() -> (int, bool) { return 0, false }
+f :: proc() -> (int, bool) {
+	defer { v := g() or_return; _ = v }
+	return 0, true
+}
+main :: proc() { f() }'
+
+build_and_run defer_nested_literal_return 7 'package main
+f :: proc() -> int {
+	defer {
+		inner := proc() -> int { return 3 }
+		_ = inner()
+	}
+	return 7
+}
+main :: proc() -> int { return f() }'
+
 build_and_run if_do_nested_if 0 'package main
 main :: proc() -> int {
 	x := 0
