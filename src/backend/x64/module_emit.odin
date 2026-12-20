@@ -13,6 +13,24 @@ import "core:os"
 // The output is a code/rodata/data image plus symbols and relocations for the ELF writer.
 
 ARG_REGS := [6]Reg{.RDI, .RSI, .RDX, .RCX, .R8, .R9}
+
+// Runtime procedures the bounds-check failure paths call directly from
+// emitted code; no checked statement references them, so they are seeded as
+// reachable roots in compute_reachable_procs.
+BOUNDS_ERROR_ROOT_NAMES := [12]string{
+	"bounds_check_error_with_context",
+	"bounds_check_error_contextless",
+	"slice_expr_error_hi_with_context",
+	"slice_expr_error_hi_contextless",
+	"slice_expr_error_lo_hi_with_context",
+	"slice_expr_error_lo_hi_contextless",
+	"multi_pointer_slice_expr_error_with_context",
+	"multi_pointer_slice_expr_error_contextless",
+	"assert",
+	"assert_contextless",
+	"panic",
+	"panic_contextless",
+}
 FRAME_SLOT_SIZE :: 8
 FRAME_ALIGNMENT :: 16
 
@@ -227,6 +245,9 @@ Proc_Builder :: struct {
 	// Cached multi-return call result buffers keyed by the call expression, so
 	// several Multi_Result extracts in one expression evaluate the call once.
 	multi_results: map[^checked.Expr]int,
+	// Reused argument slots for runtime bounds-error calls (see
+	// ensure_bounds_temps). Zero means not allocated yet.
+	bounds_temps: [6]int,
 }
 
 @(private)
@@ -2080,6 +2101,243 @@ emit_bounds_failure :: proc(p: ^Proc_Builder) {
 	ud2(&p.m.e)
 }
 
+// proc_base_is reports whether a mangled name's last `$` segment is `base`.
+@(private)
+proc_base_is :: #force_inline proc(name, base: string) -> bool {
+	if len(name) <= len(base) + 1 {
+		return false
+	}
+	if name[len(name) - len(base) - 1] != '$' {
+		return false
+	}
+	return name[len(name) - len(base):] == base
+}
+
+// find_runtime_proc returns the index of the procedure whose mangled name ends
+// in `$<base>`, e.g. "bounds_check_error_with_context", or -1.
+@(private)
+find_runtime_proc :: proc(p: ^Proc_Builder, base: string) -> int {
+	for &pr, i in p.m.program.procs {
+		if proc_base_is(pr.name, base) {
+			return i
+		}
+	}
+	return -1
+}
+
+// emit_error_proc_call emits a call to a runtime error procedure from the
+// values staged in frame temps (one 8-byte word per argument word; a string is
+// two words). Returns false when the procedure is not part of the program.
+@(private)
+emit_error_proc_call :: proc(p: ^Proc_Builder, with_ctx_name, ctxless_name: string, arg_types: []types.ID, arg_temps: []int) -> bool {
+	e := &p.m.e
+	tt := &p.m.program.types
+	pi := -1
+	if p.procedure.context_local >= 0 {
+		pi = find_runtime_proc(p, with_ctx_name)
+	}
+	if pi < 0 {
+		pi = find_runtime_proc(p, ctxless_name)
+	}
+	if pi < 0 {
+		return false
+	}
+	callee_has_ctx := p.procedure.context_local >= 0 && p.m.program.procs[pi].has_context
+	layout := classify_arguments(tt, types.VOID, false, arg_types, callee_has_ctx, false)
+	defer delete(layout.locations)
+	total_stack := layout.stack_bytes
+	if (p.stack_depth + total_stack) % 16 != 0 {
+		total_stack += 8
+	}
+	if total_stack > 0 {
+		sub_r64_imm32(e, .RSP, u32(total_stack))
+	}
+	for loc, i in layout.locations {
+		if loc.kind != .Stack {
+			continue
+		}
+		for w in 0 ..< loc.words {
+			mov_r64_m64(e, .RAX, .RBP, -i32(arg_temps[i]) + i32(w * 8))
+			mov_m64_r64(e, .RSP, i32(loc.stack_offset) + i32(w * 8), .RAX)
+		}
+	}
+	for loc, i in layout.locations {
+		if loc.kind != .Register {
+			continue
+		}
+		for w in 0 ..< loc.words {
+			mov_r64_m64(e, ARG_REGS[loc.word_reg[w]], .RBP, -i32(arg_temps[i]) + i32(w * 8))
+		}
+	}
+	if layout.has_context {
+		if p.procedure.context_local >= 0 {
+			ctx_t := p.procedure.locals[p.procedure.context_local].type
+			if types.kind_of(tt, ctx_t) == .Struct {
+				lea_r64_m64(e, ARG_REGS[layout.context_reg], .RBP, local_disp_of(p, p.procedure.context_local))
+			} else {
+				mov_r64_m64(e, ARG_REGS[layout.context_reg], .RBP, local_disp_of(p, p.procedure.context_local))
+			}
+		} else {
+			mov_r32_imm32(e, ARG_REGS[layout.context_reg], 0)
+		}
+	}
+	off := call_rel32(e)
+	append(&p.m.call_fixups, Call_Fixup{disp_offset = off, callee = pi})
+	return true
+}
+
+// Bounds failure argument slots, shared by every check in a procedure: the
+// failure branches never return, so the slots can be reused.
+@(private)
+ensure_bounds_temps :: proc(p: ^Proc_Builder) -> (file, line, col, v0, v1, v2: int) {
+	if p.bounds_temps[0] == 0 {
+		p.bounds_temps[0] = alloc_temp(p, 16)
+		for i in 1 ..< 6 {
+			p.bounds_temps[i] = alloc_temp(p, 8)
+		}
+		emit_zero_bytes_at_rbp(p, -i32(p.bounds_temps[0]), 16)
+		for i in 1 ..< 6 {
+			emit_zero_bytes_at_rbp(p, -i32(p.bounds_temps[i]), 8)
+		}
+	}
+	return p.bounds_temps[0], p.bounds_temps[1], p.bounds_temps[2], p.bounds_temps[3], p.bounds_temps[4], p.bounds_temps[5]
+}
+
+// emit_bounds_fail_index reports index (rax) out of range 0..<count (rcx)
+// through the runtime, as the reference compiler does.
+@(private)
+emit_bounds_fail_index :: proc(p: ^Proc_Builder) {
+	if p.no_bounds_check {
+		return
+	}
+	e := &p.m.e
+	_, _, _, v0, v1, _ := ensure_bounds_temps(p)
+	mov_m64_r64(e, .RBP, -i32(v0), .RAX)
+	mov_m64_r64(e, .RBP, -i32(v1), .RCX)
+	emit_bounds_fail_index_temps(p, v0, v1)
+}
+
+@(private)
+emit_bounds_fail_index_temps :: proc(p: ^Proc_Builder, idx_temp, cnt_temp: int) {
+	if p.no_bounds_check {
+		return
+	}
+	e := &p.m.e
+	file, line, col, v0, v1, _ := ensure_bounds_temps(p)
+	mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
+	mov_m64_r64(e, .RBP, -i32(v0), .RAX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(cnt_temp))
+	mov_m64_r64(e, .RBP, -i32(v1), .RAX)
+	arg_types := [5]types.ID{types.STRING, types.I32, types.I32, types.INT, types.INT}
+	arg_temps := [5]int{file, line, col, v0, v1}
+	if !emit_error_proc_call(p, "bounds_check_error_with_context", "bounds_check_error_contextless", arg_types[:], arg_temps[:]) {
+		emit_bounds_failure(p)
+		return
+	}
+	ud2(e)
+}
+
+// emit_string_literal_temp writes `bytes` to rodata and returns the frame slot
+// of a {data, len} string header for it.
+@(private)
+emit_string_literal_temp :: proc(p: ^Proc_Builder, bytes: []u8) -> int {
+	e := &p.m.e
+	str_off := len(p.m.rodata)
+	for b in bytes {
+		append(&p.m.rodata, b)
+	}
+	append(&p.m.rodata, 0)
+	temp_off := alloc_temp(p, 16)
+	lea_off := lea_rax_rip(e)
+	append(&p.m.relocations, elf.Relocation{
+		offset = u64(lea_off),
+		kind = .PC32,
+		target = .Rodata,
+		addend = i64(str_off) - 4,
+	})
+	lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+	mov_m64_r64(e, .RCX, 0, .RAX)
+	mov_r64_imm64(e, .RAX, u64(len(bytes)))
+	mov_m64_r64(e, .RCX, 8, .RAX)
+	return temp_off
+}
+
+// emit_string_value_temp evaluates a string expression and returns the frame
+// slot of its {data, len} header.
+@(private)
+emit_string_value_temp :: proc(p: ^Proc_Builder, ex: ^checked.Expr) -> int {
+	e := &p.m.e
+	temp_off := alloc_temp(p, 16)
+	emit_expr(p, ex)
+	mov_r64_m64(e, .RCX, .RAX, 0)
+	mov_m64_r64(e, .RBP, -i32(temp_off), .RCX)
+	mov_r64_m64(e, .RCX, .RAX, 8)
+	mov_m64_r64(e, .RBP, -i32(temp_off) + 8, .RCX)
+	return temp_off
+}
+
+@(private)
+emit_message_temp :: proc(p: ^Proc_Builder, msg_expr: ^checked.Expr, fallback: []u8) -> int {
+	if msg_expr == nil {
+		return emit_string_literal_temp(p, fallback)
+	}
+	if msg_expr.kind == .String_Literal {
+		return emit_string_literal_temp(p, msg_expr.string_bytes)
+	}
+	return emit_string_value_temp(p, msg_expr)
+}
+
+// emit_assert_fail calls the runtime's `assert` procedure with a false
+// condition, so context.assertion_failure_proc reports it (the reference
+// behavior). Returns false when the procedure is not part of the program.
+@(private)
+emit_assert_fail :: proc(p: ^Proc_Builder, msg_expr: ^checked.Expr) -> bool {
+	e := &p.m.e
+	cond_temp := alloc_temp(p, 8)
+	emit_zero_bytes_at_rbp(p, -i32(cond_temp), 8)
+	msg_temp := emit_message_temp(p, msg_expr, transmute([]u8)string("assertion failed"))
+	loc_temp := alloc_temp(p, 40)
+	emit_zero_bytes_at_rbp(p, -i32(loc_temp), 40)
+	arg_types := [3]types.ID{types.BOOL, types.STRING, types.CALLER_LOCATION}
+	arg_temps := [3]int{cond_temp, msg_temp, loc_temp}
+	return emit_error_proc_call(p, "assert", "assert_contextless", arg_types[:], arg_temps[:])
+}
+
+// emit_panic_fail calls the runtime's `panic` procedure with the message.
+@(private)
+emit_panic_fail :: proc(p: ^Proc_Builder, msg_expr: ^checked.Expr) -> bool {
+	e := &p.m.e
+	msg_temp := emit_message_temp(p, msg_expr, transmute([]u8)string("panic"))
+	loc_temp := alloc_temp(p, 40)
+	emit_zero_bytes_at_rbp(p, -i32(loc_temp), 40)
+	arg_types := [2]types.ID{types.STRING, types.CALLER_LOCATION}
+	arg_temps := [2]int{msg_temp, loc_temp}
+	return emit_error_proc_call(p, "panic", "panic_contextless", arg_types[:], arg_temps[:])
+}
+
+// emit_bounds_fail_slice reports lo:hi out of range 0..<len through the runtime.
+@(private)
+emit_bounds_fail_slice :: proc(p: ^Proc_Builder, lo_temp, hi_temp, len_temp: int) {
+	if p.no_bounds_check {
+		return
+	}
+	e := &p.m.e
+	file, line, col, v0, v1, v2 := ensure_bounds_temps(p)
+	mov_r64_m64(e, .RAX, .RBP, -i32(lo_temp))
+	mov_m64_r64(e, .RBP, -i32(v0), .RAX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(hi_temp))
+	mov_m64_r64(e, .RBP, -i32(v1), .RAX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
+	mov_m64_r64(e, .RBP, -i32(v2), .RAX)
+	arg_types := [6]types.ID{types.STRING, types.I32, types.I32, types.INT, types.INT, types.INT}
+	arg_temps := [6]int{file, line, col, v0, v1, v2}
+	if !emit_error_proc_call(p, "slice_expr_error_lo_hi_with_context", "slice_expr_error_lo_hi_contextless", arg_types[:], arg_temps[:]) {
+		emit_bounds_failure(p)
+		return
+	}
+	ud2(e)
+}
+
 @(private)
 emit_direct_call :: proc(p: ^Proc_Builder, callee_idx: int, arg_offs: []int) -> Direct_Call_Result {
 	e := &p.m.e
@@ -3440,20 +3698,22 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		// unchecked and allow negative indices (e.g. ([^]T)(p)[-1]).
 		// Zero-length arrays are flexible-array members and are unchecked.
 		if base_kind != .Pointer && base_kind != .Multi_Pointer && !(base_kind == .Array && arr_info.array_len == 0) {
-			ok_low := new_label(p)
-			test_r64_r64(e, .RAX, .RAX)
-			emit_jcc(p, .GE, ok_low)
-			emit_bounds_failure(p)
-			bind_label(p, ok_low)
+			// The length is loaded before both checks so a failure can report
+			// index and count together (the reference's message).
 			if base_kind == .Slice || base_kind == .String || base_kind == .Dynamic {
 				pop_reg(p, .RCX) // length
 			} else {
 				mov_r32_imm32(e, .RCX, u32(arr_info.array_len))
 			}
+			ok_low := new_label(p)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .GE, ok_low)
+			emit_bounds_fail_index(p)
+			bind_label(p, ok_low)
 			ok_high := new_label(p)
 			cmp_r64_r64(e, .RAX, .RCX)
 			emit_jcc(p, .L, ok_high)
-			emit_bounds_failure(p)
+			emit_bounds_fail_index(p)
 			bind_label(p, ok_high)
 		}
 
@@ -3719,26 +3979,26 @@ emit_soa_setup :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (base_slot: int
 	emit_expr(p, expr.left)
 	mov_m64_r64(e, .RBP, -i32(base_slot), .RAX)
 	emit_expr(p, expr.right)
-	// Bounds check.
-	ok_low_s := new_label(p)
-	test_r64_r64(e, .RAX, .RAX)
-	emit_jcc(p, .GE, ok_low_s)
-	emit_bounds_failure(p)
-	bind_label(p, ok_low_s)
+	// Bounds check. The length is loaded before both checks so a failure can
+	// report index and count together (the reference's message).
 	if info_s.soa_kind == 1 {
-		cmp_r64_imm32(e, .RAX, u32(info_s.array_len))
+		mov_r32_imm32(e, .RCX, u32(info_s.array_len))
 	} else if info_s.soa_kind == 4 {
 		mov_r64_m64(e, .RCX, .RBP, -i32(base_slot))
 		mov_r64_m64(e, .RCX, .RCX, i32(types.size_of(tt, soa_id) - 8))
-		cmp_r64_r64(e, .RAX, .RCX)
 	} else {
 		mov_r64_m64(e, .RCX, .RBP, -i32(base_slot))
 		mov_r64_m64(e, .RCX, .RCX, i32(types.soa_len_offset(tt, soa_id)))
-		cmp_r64_r64(e, .RAX, .RCX)
 	}
+	ok_low_s := new_label(p)
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .GE, ok_low_s)
+	emit_bounds_fail_index(p)
+	bind_label(p, ok_low_s)
 	ok_high_s := new_label(p)
+	cmp_r64_r64(e, .RAX, .RCX)
 	emit_jcc(p, .L, ok_high_s)
-	emit_bounds_failure(p)
+	emit_bounds_fail_index(p)
 	bind_label(p, ok_high_s)
 	mov_m64_r64(e, .RBP, -i32(idx_slot), .RAX)
 	return base_slot, idx_slot, soa_id
@@ -4136,21 +4396,21 @@ emit_soa_slice :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	test_r64_r64(e, .RAX, .RAX)
 	lo_ok := new_label(p)
 	emit_jcc(p, .GE, lo_ok)
-	emit_bounds_failure(p)
+	emit_bounds_fail_slice(p, lo_slot, hi_slot, len_slot)
 	bind_label(p, lo_ok)
 	mov_r64_m64(e, .RAX, .RBP, -i32(lo_slot))
 	mov_r64_m64(e, .RCX, .RBP, -i32(hi_slot))
 	cmp_r64_r64(e, .RAX, .RCX)
 	hi_ok := new_label(p)
 	emit_jcc(p, .BE, hi_ok)
-	emit_bounds_failure(p)
+	emit_bounds_fail_slice(p, lo_slot, hi_slot, len_slot)
 	bind_label(p, hi_ok)
 	mov_r64_m64(e, .RCX, .RBP, -i32(hi_slot))
 	mov_r64_m64(e, .RDX, .RBP, -i32(len_slot))
 	cmp_r64_r64(e, .RCX, .RDX)
 	len_ok := new_label(p)
 	emit_jcc(p, .BE, len_ok)
-	emit_bounds_failure(p)
+	emit_bounds_fail_slice(p, lo_slot, hi_slot, len_slot)
 	bind_label(p, len_ok)
 	res_id := strip_distinct_mat(tt, expr.type)
 	temp_off := alloc_temp(p, types.size_of(tt, expr.type))
@@ -4314,19 +4574,39 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		ok_high := new_label(p)
 		cmp_r64_r64(e, .RAX, .R10)
 		emit_jcc(p, .LE, ok_high)
-		emit_bounds_failure(p)
+		{
+			// low is still on the stack; the high-only failure reports 0:hi.
+			_, _, _, v0, v1, v2 := ensure_bounds_temps(p)
+			mov_r32_imm32(e, .RCX, 0)
+			mov_m64_r64(e, .RBP, -i32(v0), .RCX)
+			mov_m64_r64(e, .RBP, -i32(v1), .RAX)
+			mov_m64_r64(e, .RBP, -i32(v2), .R10)
+			emit_bounds_fail_slice(p, v0, v1, v2)
+		}
 		bind_label(p, ok_high)
 
 		pop_reg(p, .RCX) // low bound; rax = high bound
 		ok_low := new_label(p)
 		test_r64_r64(e, .RCX, .RCX)
 		emit_jcc(p, .GE, ok_low)
-		emit_bounds_failure(p)
+		{
+			_, _, _, v0, v1, v2 := ensure_bounds_temps(p)
+			mov_m64_r64(e, .RBP, -i32(v0), .RCX)
+			mov_m64_r64(e, .RBP, -i32(v1), .RAX)
+			mov_m64_r64(e, .RBP, -i32(v2), .R10)
+			emit_bounds_fail_slice(p, v0, v1, v2)
+		}
 		bind_label(p, ok_low)
 		ok_order := new_label(p)
 		cmp_r64_r64(e, .RCX, .RAX)
 		emit_jcc(p, .LE, ok_order)
-		emit_bounds_failure(p)
+		{
+			_, _, _, v0, v1, v2 := ensure_bounds_temps(p)
+			mov_m64_r64(e, .RBP, -i32(v0), .RCX)
+			mov_m64_r64(e, .RBP, -i32(v1), .RAX)
+			mov_m64_r64(e, .RBP, -i32(v2), .R10)
+			emit_bounds_fail_slice(p, v0, v1, v2)
+		}
 		bind_label(p, ok_order)
 	}
 
@@ -16066,18 +16346,22 @@ case .Complex_Construct:
 		emit_expr(p, expr.left)
 		test_r64_r64(e, .RAX, .RAX)
 		emit_jcc(p, .NE, ok_label)
-		if expr.right != nil && expr.right.kind == .String_Literal {
-			emit_abort_with_message(p, expr.right.string_bytes)
-		} else {
-			emit_abort_with_message(p, transmute([]u8)string("odinc: assertion failed\n"))
+		if !emit_assert_fail(p, expr.right) {
+			if expr.right != nil && expr.right.kind == .String_Literal {
+				emit_abort_with_message(p, expr.right.string_bytes)
+			} else {
+				emit_abort_with_message(p, transmute([]u8)string("odinc: assertion failed\n"))
+			}
 		}
 		bind_label(p, ok_label)
 
 	case .Panic:
-		if expr.left != nil && expr.left.kind == .String_Literal {
-			emit_abort_with_message(p, expr.left.string_bytes)
-		} else {
-			emit_abort_with_message(p, transmute([]u8)string("odinc: panic\n"))
+		if !emit_panic_fail(p, expr.left) {
+			if expr.left != nil && expr.left.kind == .String_Literal {
+				emit_abort_with_message(p, expr.left.string_bytes)
+			} else {
+				emit_abort_with_message(p, transmute([]u8)string("odinc: panic\n"))
+			}
 		}
 
 	case .Trap:
@@ -20639,6 +20923,14 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 		}
 		if !p.is_foreign && !p.has_context && p.param_count == 0 && len(p.returns) == 1 && name_ends_with(p.name, "default_context") {
 			mark_reachable_proc(program, reach, &work, i)
+		}
+		// The bounds-check failure paths call these directly from emitted
+		// code, so no checked statement references them.
+		for br in BOUNDS_ERROR_ROOT_NAMES {
+			if proc_base_is(p.name, br) {
+				mark_reachable_proc(program, reach, &work, i)
+				break
+			}
 		}
 	}
 	for gi_dyn in program.global_init_procs {

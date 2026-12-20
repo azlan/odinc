@@ -38216,6 +38216,39 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 	for n in extra_reach {
 		ast_reach_mark_name(&r, n)
 	}
+	// A failed bounds check calls the runtime's error procedure, which formats
+	// the index and invokes context.assertion_failure_proc; the backend emits
+	// that call directly, so the procedures must be part of the program even
+	// when no user code names them.
+	{
+		bounds_roots := [?]string{
+			"bounds_check_error_with_context",
+			"bounds_check_error_contextless",
+			"slice_expr_error_hi_with_context",
+			"slice_expr_error_hi_contextless",
+			"slice_expr_error_lo_hi_with_context",
+			"slice_expr_error_lo_hi_contextless",
+			"multi_pointer_slice_expr_error_with_context",
+			"multi_pointer_slice_expr_error_contextless",
+			"assert",
+			"assert_contextless",
+			"panic",
+			"panic_contextless",
+		}
+		for &apd_br, i_br in file.procs {
+			if is_template[i_br] || r.needed[i_br] {
+				continue
+			}
+			bn_br := call_base_name(apd_br.name)
+			for br in bounds_roots {
+				if bn_br == br {
+					r.needed[i_br] = true
+					append_fast(&r.work, i_br)
+					break
+				}
+			}
+		}
+	}
 	for &cd in file.consts {
 		ast_reach_expr(&r, cd.expr)
 		ast_reach_expr(&r, cd.when_cond)
@@ -42194,13 +42227,27 @@ types.add_alias(&program.types, cd.name, tid)
 			reach.ast_of_proc[pi_apd] = i_apd
 		}
 	}
-	map_reach_roots := [6]string{
+	map_reach_roots := [18]string{
 		"__dynamic_map_get",
 		"__dynamic_map_set_without_hash",
 		"map_lookup_dynamic",
 		"map_erase_dynamic",
 		"map_clear_dynamic",
 		"map_reserve_dynamic",
+		// The backend calls these on a failed bounds check or assertion; see
+		// compute_ast_reachable.
+		"bounds_check_error_with_context",
+		"bounds_check_error_contextless",
+		"slice_expr_error_hi_with_context",
+		"slice_expr_error_hi_contextless",
+		"slice_expr_error_lo_hi_with_context",
+		"slice_expr_error_lo_hi_contextless",
+		"multi_pointer_slice_expr_error_with_context",
+		"multi_pointer_slice_expr_error_contextless",
+		"assert",
+		"assert_contextless",
+		"panic",
+		"panic_contextless",
 	}
 	for i_root in 0 ..< len(file.procs) {
 		apd_r := &file.procs[i_root]
