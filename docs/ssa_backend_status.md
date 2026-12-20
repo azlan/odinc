@@ -1113,6 +1113,53 @@ the differential harness with the direct emitter and the three SSA
 configurations (linear scan with/without passes, all-spilled reference)
 with zero fallbacks and identical exit status.
 
+### M8.89 evidence
+
+**Matrix, quaternion and SIMD equality.**
+
+The direct emitter compares these shapes through `emit_deep_eq` (top-level
+`==`/`!=` on arrays, structs, matrices and quaternions), or through
+`emit_simd_binary` for `#simd` operands. The SSA lowering now matches it:
+
+- `emit_deep_eq` walks `.Array`, `.Simd` and `.Matrix` elements
+  (`info.array_len` x `info.elem`), quaternion components (four elements),
+  and compares `f32`/`f64` leaves with `ucomiss`/`ucomisd` plus a parity
+  branch: NaN is never equal (not even to itself) and `-0.0` equals `0.0`;
+  integer and bool leaves compare their raw bits.
+- A plain `#simd` comparison (`a == b`, `a != b`) is a bool in the checked
+  tree: the direct emitter compares lane by lane with an early exit and
+  reports whether every lane matched. `simd.lanes_*` intrinsics are the
+  mask-producing form (their result type is a SIMD type) and still take the
+  `Vec_Cmp` path unchanged.
+- Ordered comparisons of `#simd` with a bool result now fail cleanly
+  instead of returning a lane mask where a bool is expected (sema rejects
+  them today, so the path is defensive).
+
+The lowerer handles the memory shapes in `lower_eq_mem_check`
+(`.Matrix`/`.Simd` reuse the array walk, quaternions walk four components),
+16-byte SIMD values in `lower_eq_value_check`/`lower_eq_addr_check` through a
+new lane walk (`lower_eq_simd_check`), and matrix locals are no longer
+rejected up front (`type_is_unsupported_vector` only keeps SIMD wider than
+one XMM register; other matrix operations still fail at their own lowering
+site). The IR interpreter gained 16-byte SIMD load/store (two machine words
+in `Reg.i`/`i2`, plus the Vec128 `Bitcast`) so the differential can execute
+SIMD cases.
+
+New corpus cases: `vec_matrix_eq`, `vec_quaternion_eq`, `vec_simd_f32_eq`,
+`vec_simd_u32_eq`, `vec_nested_struct_eq` (matrix, quaternion, 16-byte SIMD,
+a wider SIMD and an array of SIMD inside one struct) and `vec_nan_eq`
+(NaN/signed-zero for SIMD, matrix and quaternion).
+
+Validation: `src/ir` 38/38 and `src/backend/x64` 89/89 pass; every new case
+is built by the differential harness with the direct emitter and the three
+SSA configurations (linear scan with/without passes, all-spilled reference)
+with zero fallbacks and identical exit status, and the interpreted IR agrees.
+The official compiler agrees on the printed runtime results; its optimizer
+folds some NaN self-comparisons, so the expected exits come from the
+direct emitter's IEEE semantics. `tools/ssa_fuzz.py` 60/0 (seed 42); probes
+for unions with matrix payloads, arrays of matrices and nested SIMD structs
+print identical results under both backends.
+
 ### M8.85 evidence
 
 **String concatenation and pointer indexing.**
@@ -4190,9 +4237,9 @@ self-build (gen2 passes `src/ir` 35/35); the KDF suite (`test_argon2id`'s RFC
 1. Aggregate coverage is partial: no aggregate hashing, no map operations
    beyond `len` (see the builtin-wrapper finding above), no map/dynamic
    aggregate values beyond address passing,
-   matrix/quaternion/simd equality falls back, and Blit/Mem_Zero are
-   word-unrolled only up to 256 bytes (larger copies use `rep movsb`/`rep
-   stosb`). Bit-set values are only lowered up to 16 bytes; a
+   SIMD mask comparisons (`simd.lanes_*`) still fall back, and Blit/Mem_Zero
+   are word-unrolled only up to 256 bytes (larger copies use `rep
+   movsb`/`rep stosb`). Bit-set values are only lowered up to 16 bytes; a
    one-word set can flow through `in` and literals but its own load/store is
    outside the SSA subset.
 2. String/slice ordering/content compare is an IR loop per site; a shared
