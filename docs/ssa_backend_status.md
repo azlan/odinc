@@ -104,8 +104,10 @@ Covered operations (one-word `Int` and `Float` value classes):
   unwinding) and `or_return`/`or_break`/`or_continue` on calls and bool/error
   expressions (multi-return calls through the hidden result buffer, enum/
   int/union/bool errors, defers on the error edge, union boxing of returned
-  errors), and `or_else` (the first result of a multi-result call or type
-  assertion when its trailing ok/error result is ok, else the fallback);
+  errors), and `or_else` (the first result of a multi-result call, type
+  assertion, map index, allocation-family expression or atomic
+  compare-exchange when its trailing ok/error result says success, else the
+  fallback);
 - aggregates as memory objects: padded alloca locals whose value is the
   address, `Blit`/`Mem_Zero` copies (word-unrolled up to 256 bytes,
   `rep movsb`/`rep stosb` above), array indexing and `a[:]` slicing with
@@ -733,6 +735,41 @@ Gap left: a procedure whose body never mentions `context` still cannot lower
 dynamic literal there falls back - a pre-existing limitation of the make
 lowering, unchanged by this round. A map literal in such a procedure still
 lowers (the map runtime helpers bring the Context type in).
+
+### M8.82 evidence
+
+**or_else on every operand form; e2e coverage for the rest of the item-3
+lowerings.**
+
+- `or_else` now also lowers the allocation family (`make`/`append`/`new`,
+  whose second result is the allocator error), a map index (the value and
+  the found flag) and an atomic compare-exchange (the old value and the ok
+  flag), on top of the existing multi-result call and type assertion forms.
+  Each form evaluates its operand once, branches on the trailing ok/error
+  result and joins the first result with the fallback through a phi; a
+  fallback that never completes (a panic) still short-circuits the join.
+- The rest of the old item-3 list was already lowered but not covered by
+  SSA e2e cases. A new `ssa_emit_and_run` helper requires each named
+  procedure to be SSA-emitted (with `ODINC_DEBUG_IR_VERIFY=1
+  ODINC_DEBUG_SSA_VERIFY=1`, so the emission also proves verifier-clean IR)
+  and the self-checking program to exit 42. New cases:
+  `or_else_forms_ssa` (type assertion, scalar and struct map index, CAS,
+  `make` overflow and `append`), `for_string_ssa` (`for` over string,
+  cstring and string16, value+index and value-only), `component_ssa`
+  (real/imag/jmag/kmag on complex64/128 and quaternion64/128/256) and
+  `type_info_dynamic_ssa` (`type_info_of` on a runtime typeid, checking the
+  table entry's `id` and `size`). `ssa_append_ptr` now also appends several
+  values at once and a spread slice after the initial growth.
+
+Coverage: bst is unchanged at 314 emitted / 159 fell back (no bst
+procedure uses the newly lowered or_else forms). The probes for every new
+case run identically under both backends.
+
+Validation: `src/ir` 38/38 (including the new
+`or_else_map_allocation_atomic` pair case, compiled under both register
+allocators and compared with the direct emitter), and the full suite: e2e
+1181 passed, 1 failed - only the load-flaky bst 150 ms timing gate
+(373 ms on a loaded machine).
 
 ### M8.81 evidence
 
@@ -3802,10 +3839,21 @@ self-build (gen2 passes `src/ir` 35/35); the KDF suite (`test_argon2id`'s RFC
 2. String/slice ordering/content compare is an IR loop per site; a shared
    emitted helper (like the direct emitter's ensure_type_equal helpers) would
    reduce IR size on large programs.
-3. More statement/expression lowering: or-else, dynamic type info,
-   `append` (grow/copy through the allocator), atomics, `for` over strings,
-   `component`, and the inline-only builtins the direct emitter expands at
-   the call site (e.g. `c_va_start`).
+3. The inline-only builtins the direct emitter expands at the call site
+   still fall back: `c_va_start`/`c_va_arg`/`c_va_copy`/`c_va_end` (the C
+   va_list register save area), `stack_pointer`, `frame_address`,
+   `return_address`, `address_of_return_address`, `read_cycle_counter`,
+   `x86_cpuid`, `x86_xgetbv`, `debug_trap` and `valgrind_client_request`.
+   They need machine-level state (rsp/rbp, rdtsc, cpuid, int3) that the IR
+   has no operation for; `c_va_start` alone is hundreds of lines of ABI
+   bookkeeping in the direct emitter. The dynamic type info base unwrap
+   (`type_info_base` of a runtime typeid) is not lowered either, but it is
+   unreachable from valid Odin: `runtime.type_info_base` is an ordinary
+   procedure over a `^Type_Info` (the bare builtin name odinc still accepts
+   in user code is an odinc extension the oracle rejects). Everything else
+   on the old list - or-else (all operand forms), runtime type info
+   lookup, `append` growth through the allocator, atomics, `for` over
+   strings and `component` - is lowered and covered by SSA e2e cases.
 4. The SSA-built compiler needs about twice the default stack to compile
    itself (segfaults at 8 MB, passes at 16 MB): SSA frames are larger and the
    compiler recurses deeply.
