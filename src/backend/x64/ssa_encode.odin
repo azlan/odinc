@@ -512,6 +512,36 @@ enc_vec_reduce :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		esize = 1
 	}
 	op := ir.Vec_Reduce_Op(inst.op2)
+	if lane == .F32 || lane == .F64 {
+		// Float lanes fold in XMM0 exactly like the direct emitter: one scalar
+		// SSE load per lane from the red-zone copy and the scalar min/max/add/
+		// mul forms (minss/maxss keep the second operand on NaN or equality).
+		// The checker rejects bitwise reductions of float lanes.
+		is64 := lane == .F64
+		lanes := 16 / esize
+		movups_m128_xmm(e, .RSP, -16, .XMM0)
+		if is64 { movsd_xmm_m64(e, .XMM0, .RSP, -16) } else { movss_xmm_m32(e, .XMM0, .RSP, -16) }
+		for li in 1 ..< lanes {
+			if is64 {
+				movsd_xmm_m64(e, .XMM1, .RSP, -16 + i32(li * esize))
+			} else {
+				movss_xmm_m32(e, .XMM1, .RSP, -16 + i32(li * esize))
+			}
+			#partial switch op {
+			case .Add:
+				if is64 { addsd_xmm_xmm(e, .XMM0, .XMM1) } else { addss_xmm_xmm(e, .XMM0, .XMM1) }
+			case .Mul:
+				if is64 { mulsd_xmm_xmm(e, .XMM0, .XMM1) } else { mulss_xmm_xmm(e, .XMM0, .XMM1) }
+			case .Min:
+				if is64 { minsd_xmm_xmm(e, .XMM0, .XMM1) } else { minss_xmm_xmm(e, .XMM0, .XMM1) }
+			case .Max:
+				if is64 { maxsd_xmm_xmm(e, .XMM0, .XMM1) } else { maxss_xmm_xmm(e, .XMM0, .XMM1) }
+			case:
+			}
+		}
+		enc_store_xmm(s, inst.dst, .XMM0, !is64)
+		return
+	}
 	if esize == 1 && (op == .And || op == .Or || op == .Xor) {
 		// After folding by 8,4,2,1 every byte holds the OR (AND/XOR) of all
 		// bytes, so the low byte is the whole reduction.
