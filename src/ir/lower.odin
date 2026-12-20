@@ -11298,6 +11298,36 @@ lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		lower_store_multi_slot(l, ok, types.BOOL, returns[1].type, dst1)
 		return
 	}
+	if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Soa_Unzip {
+		// return soa_unzip(x): every result slot comes from the operand
+		// header, resolved once.
+		unzip := stmt.exprs[0]
+		base, ok := soa_base_of(l, unzip.left)
+		if !ok {
+			if !l.failed {
+				lower_fail(l, "soa_unzip of an unsupported #soa expression")
+			}
+			return
+		}
+		cursor := 0
+		for r, i in returns {
+			v := soa_unzip_slot_from(l, base, i, r.type)
+			if l.failed {
+				return
+			}
+			off := multi_return_slot_offset(l.tt, r.type, &cursor)
+			dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
+			if value_class(l.tt, r.type) == .Mem {
+				sz := types.size_of(l.tt, r.type)
+				if sz > 0 {
+					blit(&l.b, dst, v, i64(sz))
+				}
+			} else {
+				store(&l.b, dst, v)
+			}
+		}
+		return
+	}
 	if len(stmt.exprs) == 1 && len(returns) == 2 && stmt.exprs[0].kind == .Overflow_Op {
 		// return overflow_add(a, b): the wrapped value and the flag.
 		pair, ok := lower_overflow_pair(l, stmt.exprs[0])

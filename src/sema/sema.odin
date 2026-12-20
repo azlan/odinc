@@ -39756,7 +39756,7 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 				if ce == nil {
 					return nil, false
 				}
-				if ce.kind == .Call || ce.kind == .Type_Assert || ce.kind == .Append || ce.kind == .New_Alloc || ce.kind == .Make || ce.kind == .Overflow_Op || ce.kind == .Atomic || (ce.kind == .Pop && ce.or_index == 1) {
+				if ce.kind == .Call || ce.kind == .Type_Assert || ce.kind == .Append || ce.kind == .New_Alloc || ce.kind == .Make || ce.kind == .Overflow_Op || ce.kind == .Atomic || ce.kind == .Soa_Unzip || (ce.kind == .Pop && ce.or_index == 1) {
 					callee_count := call_return_count(c, ce)
 					if callee_count > 1 {
 						if callee_count != nret {
