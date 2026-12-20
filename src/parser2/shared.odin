@@ -1156,6 +1156,70 @@ mangle_nested_decls :: proc(p: ^Helper, body: []^ast.Stmt, snap_consts, snap_str
 	}
 	processed := make([dynamic]Processed_Entry, 0, 8)
 	defer delete(processed)
+	// Scope of each batch nested proc, from its alias declaration in this
+	// body, so a marker rename only rewrites procs that can actually see
+	// the declaration (same scope or a nested scope under it). Without
+	// this, a same-named decl in a sibling block rewrites the other
+	// block's procs to the wrong mangled type.
+	Proc_Scope_Entry :: struct {
+		proc_idx: int,
+		orig: string,
+		mangled: string,
+		scope_key: uintptr,
+		anc: []uintptr,
+	}
+	proc_scopes := make([dynamic]Proc_Scope_Entry, 0, 8)
+	defer {
+		for pse_free in proc_scopes {
+			delete(pse_free.anc)
+		}
+		delete(proc_scopes)
+	}
+	alias_ancestors := make([dynamic]uintptr, 0, 16)
+	defer delete(alias_ancestors)
+	alias_collect_stmts :: proc(p2: ^Helper, stmts: []^ast.Stmt, scope_key: uintptr, ancestors: ^[dynamic]uintptr, entries: ^[dynamic]Proc_Scope_Entry, snap_procs_a: int) {
+		for stmt in stmts {
+			if stmt != nil && stmt.kind == .Var_Decl && stmt.expr != nil && stmt.expr.kind == .Ident && len(stmt.expr.name) > 15 && stmt.expr.name[:15] == "__odinc_nested_" {
+				for ni_a in snap_procs_a ..< len(p2.nested_procs) {
+					if p2.nested_procs[ni_a].name == stmt.expr.name {
+						anc_copy := make([]uintptr, len(ancestors^))
+						copy(anc_copy, ancestors^[:])
+						append(entries, Proc_Scope_Entry{proc_idx = ni_a, orig = stmt.name, mangled = stmt.expr.name, scope_key = scope_key, anc = anc_copy})
+						break
+					}
+				}
+			}
+			alias_collect_stmt(p2, stmt, scope_key, ancestors, entries, snap_procs_a)
+		}
+	}
+	alias_collect_stmt :: proc(p2: ^Helper, stmt: ^ast.Stmt, scope_key: uintptr, ancestors: ^[dynamic]uintptr, entries: ^[dynamic]Proc_Scope_Entry, snap_procs_a: int) {
+		if stmt == nil { return }
+		if stmt.kind == .When {
+			alias_collect_stmts(p2, stmt.body, scope_key, ancestors, entries, snap_procs_a)
+			alias_collect_stmts(p2, stmt.else_body, scope_key, ancestors, entries, snap_procs_a)
+			if stmt.init != nil { alias_collect_stmt(p2, stmt.init, scope_key, ancestors, entries, snap_procs_a) }
+			if stmt.post != nil { alias_collect_stmt(p2, stmt.post, scope_key, ancestors, entries, snap_procs_a) }
+			return
+		}
+		append(ancestors, uintptr(rawptr(stmt)))
+		alias_collect_stmts(p2, stmt.body, uintptr(rawptr(stmt)), ancestors, entries, snap_procs_a)
+		alias_collect_stmts(p2, stmt.else_body, uintptr(rawptr(stmt)), ancestors, entries, snap_procs_a)
+		for ci_a in 0 ..< len(stmt.cases) {
+			case_key_a := uintptr(rawptr(&stmt.cases[ci_a]))
+			append(ancestors, case_key_a)
+			alias_collect_stmts(p2, stmt.cases[ci_a].body, case_key_a, ancestors, entries, snap_procs_a)
+			pop(ancestors)
+		}
+		pop(ancestors)
+		if stmt.init != nil { alias_collect_stmt(p2, stmt.init, scope_key, ancestors, entries, snap_procs_a) }
+		if stmt.post != nil { alias_collect_stmt(p2, stmt.post, scope_key, ancestors, entries, snap_procs_a) }
+	}
+	alias_collect_stmts(p, body, 0, &alias_ancestors, &proc_scopes, snap_procs)
+	np_has_scope := make([]bool, len(p.nested_procs))
+	defer delete(np_has_scope)
+	for pse_seen in proc_scopes {
+		np_has_scope[pse_seen.proc_idx] = true
+	}
 	for mi in 0 ..< len(markers) {
 		mk := markers[mi]
 		orig := decl_name_of(p, mk.kind, mk.idx)
@@ -1202,8 +1266,34 @@ mangle_nested_decls :: proc(p: ^Helper, body: []^ast.Stmt, snap_consts, snap_str
 					rewrite_decl_exprs(p, m2.kind, m2.idx, orig, mangled)
 				}
 			}
-			// Nested proc bodies in this batch may reference the decl.
+			// Nested proc bodies in this batch may reference the decl, but
+			// only procs declared in this marker's scope (or a nested scope
+			// under it) see it: a same-named decl in a sibling block must
+			// not rewrite them. Procs with no alias in this body keep the
+			// previous unconditional rewrite.
+			for pse_np in proc_scopes {
+				in_s_np := mk.scope_key == 0 || pse_np.scope_key == mk.scope_key
+				if !in_s_np {
+					for anc_np in pse_np.anc {
+						if anc_np == mk.scope_key { in_s_np = true; break }
+					}
+				}
+				if in_s_np {
+					np := &p.nested_procs[pse_np.proc_idx]
+					for &pr in np.params { rewrite_type_ref_name(pr.type_expr, orig, mangled) }
+					for &pr in np.returns { rewrite_type_ref_name(pr.type_expr, orig, mangled) }
+					rewrite_type_ref_name(np.return_type, orig, mangled)
+					{
+						psh4365 := false
+						for prm4365 in np.params { if prm4365.name == orig { psh4365 = true } }
+						rewrite_stmts_ref_name(np.body, orig, mangled, psh4365)
+					}
+				}
+			}
 			for ni in snap_procs ..< len(p.nested_procs) {
+				if np_has_scope[ni] {
+					continue
+				}
 				np := &p.nested_procs[ni]
 				for &pr in np.params { rewrite_type_ref_name(pr.type_expr, orig, mangled) }
 				for &pr in np.returns { rewrite_type_ref_name(pr.type_expr, orig, mangled) }
@@ -1216,6 +1306,67 @@ mangle_nested_decls :: proc(p: ^Helper, body: []^ast.Stmt, snap_consts, snap_str
 			}
 		} else {
 			set_decl_name(p, mk.kind, mk.idx, mangled)
+		}
+	}
+	// A group declared before its member procedures in the same body: at
+	// lowering time the members were not yet in nested_proc_names, so their
+	// names stayed plain instead of the hoisted __odinc_nested_N_<name>.
+	// Now that the whole body is lowered, rewrite this batch's group
+	// members through the body's own nested-proc aliases, falling back to
+	// the file-wide map for members declared in an enclosing body.
+	if len(p.nested_groups) > snap_groups {
+		for gi_a in snap_groups ..< len(p.nested_groups) {
+			// The group's own marker gives its scope; a member proc is
+			// visible to it when declared in the same scope, an enclosing
+			// scope, or a scope nested under the group's.
+			gscope_a: uintptr = 0
+			ganc_off_a, ganc_len_a := 0, 0
+			for mk_g in markers {
+				if mk_g.kind == 8 && mk_g.idx == gi_a {
+					gscope_a = mk_g.scope_key
+					ganc_off_a = mk_g.anc_off
+					ganc_len_a = mk_g.anc_len
+					break
+				}
+			}
+			for &mem_a in p.nested_groups[gi_a].members {
+				found_a := false
+				for pse_g in proc_scopes {
+					if pse_g.orig != mem_a {
+						continue
+					}
+					visible_g := pse_g.scope_key == 0 || pse_g.scope_key == gscope_a
+					if !visible_g {
+						for anc_g in pse_g.anc {
+							if anc_g == gscope_a { visible_g = true; break }
+						}
+					}
+					if !visible_g {
+						for ai_g in ganc_off_a ..< ganc_off_a + ganc_len_a {
+							if anc_pool[ai_g] == pse_g.scope_key { visible_g = true; break }
+						}
+					}
+					if visible_g {
+						mem_a = pse_g.mangled
+						found_a = true
+						break
+					}
+				}
+				if !found_a {
+					for pse_g2 in proc_scopes {
+						if pse_g2.orig == mem_a {
+							mem_a = pse_g2.mangled
+							found_a = true
+							break
+						}
+					}
+				}
+				if !found_a && p.nested_proc_names != nil {
+					if hoisted_a, ok_a := p.nested_proc_names[mem_a]; ok_a {
+						mem_a = hoisted_a
+					}
+				}
+			}
 		}
 	}
 	// Sibling nested procs may call each other by their original names.
