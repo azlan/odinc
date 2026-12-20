@@ -25,6 +25,10 @@ proc_export :: proc(w: ^persist.Writer, p: ^Procedure, ast_proc: ^ast.Proc, file
 	persist.put_u8(w, u8(p.deferred_kind))
 	persist.put_str(w, p.deferred_name)
 	persist.put_int(w, p.deferred_proc)
+	persist.put_u8(w, u8(p.futex))
+	persist.put_int(w, p.futex_parameter)
+	persist.put_u8(w, u8(p.synchronizes))
+	persist.put_bool(w, p.synchronizes_shared)
 	persist.put_int(w, p.return_type)
 
 	persist.put_u32(w, u32(len(p.returns)))
@@ -294,6 +298,10 @@ proc_import :: proc(r: ^persist.Reader, p: ^Procedure, ast_proc: ^ast.Proc, file
 	p.deferred_kind = Deferred_Proc_Kind(persist.get_u8(r))
 	p.deferred_name = persist.get_str(r)
 	p.deferred_proc = persist.get_int(r)
+	p.futex = Futex_Operation(persist.get_u8(r))
+	p.futex_parameter = persist.get_int(r)
+	p.synchronizes = Atomic_Memory_Order(persist.get_u8(r))
+	p.synchronizes_shared = persist.get_bool(r)
 	p.return_type = types.ID(persist.get_int(r))
 	n_returns := int(persist.get_u32(r))
 	if !r.ok {

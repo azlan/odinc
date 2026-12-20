@@ -41024,6 +41024,224 @@ resolve_disabled_exprs :: proc(file: ^ast.File, env: ^Const_Env) -> bool {
 	return ok
 }
 
+// eval_attr_value folds one atomic-attribute value expression, using
+// `expected` as its type hint (the intrinsic enum type). reported is true when
+// the failure already produced a diagnostic: the expression itself was
+// invalid, and the official checker adds no attribute error for it.
+@(private)
+eval_attr_value :: proc(env: ^Const_Env, attr: ast.Atomic_Attr, expected: types.ID) -> (val: Const_Value, val_ok: bool, reported: bool) {
+	if attr.expr == nil {
+		return {}, false, false
+	}
+	saved_expected := env.expected_type
+	env.expected_type = expected
+	saved_diags := len(env.diags.items)
+	val, val_ok = const_eval_expr(env, attr.expr, false)
+	env.expected_type = saved_expected
+	reported = !val_ok && len(env.diags.items) != saved_diags
+	return
+}
+
+// eval_synchronizes_attr validates one `@(synchronizes=...)` or
+// `@(synchronizes_shared=...)`: a constant of intrinsics.Atomic_Memory_Order
+// that is not `.Relaxed`, which synchronizes nothing.
+@(private)
+eval_synchronizes_attr :: proc(env: ^Const_Env, attr: ast.Atomic_Attr, order_t: types.ID, name: string) -> (order: checked.Atomic_Memory_Order, good: bool) {
+	cv, cv_ok, reported := eval_attr_value(env, attr, order_t)
+	if cv_ok && order_t != types.INVALID && cv.type == order_t {
+		if cv.int_value == 0 {
+			diag.add(env.diags, attr.pos, "'%s' cannot be '.Relaxed', which synchronizes nothing", name)
+			return .Relaxed, false
+		}
+		return checked.Atomic_Memory_Order(cv.int_value), true
+	}
+	if !reported {
+		diag.add(env.diags, attr.pos, "Expected a constant of type 'intrinsics.Atomic_Memory_Order' for '%s', e.g. '.Acquire' or '.Release'", name)
+	}
+	return .Relaxed, false
+}
+
+// futex_word_type_is_valid reports whether `pt` is a pointer to an integer,
+// the type `@(futex)` requires of the parameter it waits on or wakes.
+@(private)
+futex_word_type_is_valid :: proc(tt: ^types.Table, pt: types.ID) -> bool {
+	if types.kind_of(tt, pt) != .Pointer {
+		return false
+	}
+	elem := types.elem_of(tt, pt)
+	for types.is_distinct(tt, elem) {
+		elem = types.elem_of(tt, elem)
+	}
+	// An enum's kind is its underlying integer kind here, but the official
+	// checker does not count an enum as an integer for this.
+	if types.is_enum(tt, elem) {
+		return false
+	}
+	return types.is_integer(tt, elem)
+}
+
+// futex_word_is_valid reports whether parameter `param_index` of `pd` is a
+// pointer to an integer, which is what `@(futex)` waits on or wakes. cp is the
+// checked procedure when its signature was resolved. An unreachable
+// declaration has no checked signature under the demand-driven pipeline, so
+// its parameter type expression is resolved on its own; anything that cannot
+// be resolved (a generic template, say) is accepted rather than guessed at.
+@(private)
+futex_word_is_valid :: proc(program: ^checked.Program, cp: ^checked.Procedure, pd: ^ast.Proc, param_index: int) -> bool {
+	if param_index < 0 {
+		return false
+	}
+	if cp != nil && param_index < cp.param_count {
+		return futex_word_type_is_valid(&program.types, cp.locals[param_index].type)
+	}
+	if param_index >= len(pd.params) {
+		return false
+	}
+	p := pd.params[param_index]
+	if p.by_ptr {
+		// A #by_ptr parameter has pointer ABI.
+		return true
+	}
+	if p.type_expr == nil {
+		return true
+	}
+	scratch: diag.List
+	defer diag.destroy(&scratch)
+	tid, tid_ok := resolve_type_expr(&program.types, p.type_expr, &scratch, "parameter type")
+	if tid_ok && tid != types.INVALID {
+		return futex_word_type_is_valid(&program.types, tid)
+	}
+	// Unresolved: a pointer (possibly to a polymorphic element, which the
+	// oracle accepts) can be a futex word, a bare polymorphic parameter
+	// cannot, and anything else is not guessed at.
+	#partial switch p.type_expr.kind {
+	case .Pointer:
+		return true
+	case .Polymorphic:
+		return false
+	}
+	return true
+}
+
+// resolve_atomic_attrs validates the atomic-analysis attributes on every
+// procedure declaration: `@(futex=...)`, `@(futex_parameter=...)`,
+// `@(synchronizes=...)` and `@(synchronizes_shared=...)`, mirroring the
+// official checker's rules and messages. The results are recorded on the
+// checked procedure; none of the attributes affect code generation.
+@(private)
+resolve_atomic_attrs :: proc(file: ^ast.File, env: ^Const_Env, program: ^checked.Program, proc_index_of_apd: []int) -> bool {
+	ok := true
+	futex_t := types.find_named(&program.types, "Futex_Operation")
+	order_t := types.find_named(&program.types, "Atomic_Memory_Order")
+	for &pd, i in file.procs {
+		pi := -1
+		if i < len(proc_index_of_apd) {
+			pi = proc_index_of_apd[i]
+		}
+		cp: ^checked.Procedure
+		if pi >= 0 && pi < len(program.procs) {
+			cp = &program.procs[pi]
+		}
+
+		// @(futex=...): a constant of intrinsics.Futex_Operation.
+		futex := checked.Futex_Operation.None
+		if pd.futex.expr != nil || pd.futex.pos != 0 {
+			cv, cv_ok, reported := eval_attr_value(env, pd.futex, futex_t)
+			if cv_ok && futex_t != types.INVALID && cv.type == futex_t {
+				switch cv.int_value {
+				case 0: futex = .Wait
+				case 1: futex = .Wake
+				}
+			} else {
+				ok = false
+				if !reported {
+					diag.add(env.diags, pd.futex.pos, "Expected a constant of type 'intrinsics.Futex_Operation' for 'futex', i.e. '.Wait' or '.Wake'")
+				}
+			}
+		}
+
+		// @(futex_parameter="name"): the parameter that is the futex word.
+		param_name := ""
+		if pd.futex_parameter.expr != nil || pd.futex_parameter.pos != 0 {
+			cv, cv_ok, reported := eval_attr_value(env, pd.futex_parameter, types.INVALID)
+			if cv_ok && (cv.type == types.STRING || cv.type == types.CSTRING) && len(cv.string_bytes) > 0 {
+				param_name = string(cv.string_bytes)
+			} else {
+				ok = false
+				if !reported {
+					diag.add(env.diags, pd.futex_parameter.pos, "Expected the name of a parameter for 'futex_parameter'")
+				}
+			}
+		}
+		param_index := -1
+		if futex == .None {
+			if param_name != "" {
+				diag.add(env.diags, pd.name_pos, "@(futex_parameter) can only be used with @(futex)")
+				ok = false
+			}
+		} else {
+			for p, pidx in pd.params {
+				if param_name == "" || p.name == param_name {
+					param_index = pidx
+					break
+				}
+			}
+			if param_index < 0 && param_name != "" {
+				// The declared name, not the mangled symbol of a nested proc.
+				diag.add(env.diags, pd.name_pos, "@(futex_parameter) names '%s', which is not a parameter of '%s'", param_name, declared_base_name(pd.name))
+				ok = false
+			} else if !futex_word_is_valid(program, cp, &pd, param_index) {
+				diag.add(env.diags, pd.name_pos, "A procedure with @(futex) must take a pointer to an integer as its first parameter, or the one @(futex_parameter) names, which is what it waits on or wakes")
+				ok = false
+			}
+		}
+
+		// @(synchronizes=...) / @(synchronizes_shared=...): a non-relaxed
+		// intrinsics.Atomic_Memory_Order, and not both at once.
+		sync_order := checked.Atomic_Memory_Order.Relaxed
+		sync_shared := false
+		sync_set := false
+		has_sync := pd.synchronizes.expr != nil || pd.synchronizes.pos != 0
+		has_sync_shared := pd.synchronizes_shared.expr != nil || pd.synchronizes_shared.pos != 0
+		if has_sync {
+			if order, good := eval_synchronizes_attr(env, pd.synchronizes, order_t, "synchronizes"); good {
+				sync_order = order
+				sync_set = true
+			} else {
+				ok = false
+			}
+		}
+		if has_sync_shared {
+			if order, good := eval_synchronizes_attr(env, pd.synchronizes_shared, order_t, "synchronizes_shared"); good {
+				if sync_set {
+					// Both are set: the official checker reports it at
+					// whichever attribute came second.
+					pos := pd.synchronizes_shared.pos
+					if pd.synchronizes.pos > pos {
+						pos = pd.synchronizes.pos
+					}
+					diag.add(env.diags, pos, "'synchronizes' and 'synchronizes_shared' cannot both be used")
+					ok = false
+				} else {
+					sync_order = order
+					sync_shared = true
+					sync_set = true
+				}
+			} else {
+				ok = false
+			}
+		}
+
+		if cp != nil {
+			cp.futex = futex
+			cp.futex_parameter = param_index
+			cp.synchronizes = sync_order
+			cp.synchronizes_shared = sync_shared
+		}
+	}
+	return ok
+}
+
 // resolve_link_name_expr folds a non-literal `@(link_name=EXPR)` value against
 // the constant environment and installs it as the declaration's link name.
 // The symbol fields are the ones the literal form fills in the parser:
@@ -45508,6 +45726,11 @@ types.add_alias(&program.types, cd.name, tid)
 	// `@(disabled = COND)` is evaluated here, after enums are registered: its
 	// condition may name constants that themselves depend on enum members.
 	if !resolve_disabled_exprs(file, &const_env) {
+		valid = false
+	}
+	// The atomic attributes are validated once the signatures exist (the
+	// futex word check reads parameter types) and the constants are known.
+	if !resolve_atomic_attrs(file, &const_env, &program, proc_index_of_apd[:]) {
 		valid = false
 	}
 	for len(reach.queue) > 0 {

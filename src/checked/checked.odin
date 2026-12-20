@@ -171,6 +171,13 @@ Asm_Call_Target :: struct {
 
 Deferred_Proc_Kind :: enum u8 { None, In, Out, In_Out, In_By_Ptr, Out_By_Ptr, In_Out_By_Ptr }
 
+// Atomic-analysis attributes of a procedure (`@(futex=...)`,
+// `@(synchronizes=...)`). The values mirror the members of the intrinsic
+// enums `intrinsics.Futex_Operation` and `intrinsics.Atomic_Memory_Order`.
+// They do not affect code generation.
+Futex_Operation :: enum u8 { None, Wait, Wake }
+Atomic_Memory_Order :: enum u8 { Relaxed, Consume, Acquire, Release, Acq_Rel, Seq_Cst }
+
 Procedure :: struct {
 	name: string,
 	// Materialized from a package interface (signature and flags only, no
@@ -180,6 +187,12 @@ Procedure :: struct {
 	deferred_kind: Deferred_Proc_Kind,
 	deferred_name: string,
 	deferred_proc: int,
+	// Atomic-analysis attributes (see `@(futex=...)` and `@(synchronizes=...)`).
+	futex: Futex_Operation,
+	// Index of the futex word parameter (into the declared parameters), or -1.
+	futex_parameter: int,
+	synchronizes: Atomic_Memory_Order,
+	synchronizes_shared: bool,
 	return_type: types.ID,
 	// All declared results in order. A single legacy return is represented as
 	// one entry and mirrored in return_type; multiple returns use this list.
