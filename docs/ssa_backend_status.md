@@ -801,6 +801,51 @@ dynamic literal there falls back - a pre-existing limitation of the make
 lowering, unchanged by this round. A map literal in such a procedure still
 lowers (the map runtime helpers bring the Context type in).
 
+### M8.82 evidence
+
+**SSA self-host chain re-verified; two nil-header miscompiles found.**
+
+Chain (`ulimit -s 262144`, `ODIN_ROOT` at the official checkout,
+`ODINC_NO_CACHE=1`): the direct-built compiler builds g1 with
+`-backend:ssa`, g1 builds g2, g2 builds g3. **g1 == g2 == g3** (sha256
+`6693302d31d2a28963f2cd03e9a35fe22f44a2873434334927fd3d7590d53de4`), i.e.
+the fixed point is reached one generation earlier than the documented
+`g2 == g3`. Wall times 4m34s / 2m55s / 2m55s, peak RSS 10.9 GB per build.
+Coverage of the self-host build: **4202 proc(s) emitted, 285 fell back**
+(93.6%); bst 314 / 129 (70.9%, binary runs).
+
+The SSA-built compiler was then validated as a compiler, not just for
+byte-identity: the full e2e under g1 is **1061 passed, 1 failed** - only
+`check_bst_under_150ms` (270 ms; the SSA-built compiler is ~1.7x slower on
+bst check, a performance gap, not a correctness one), and `src/ir` 38/38.
+
+Two bugs were found and fixed on the way (commits `54a2441`, `4fae5c6`):
+
+- **`slice == nil` / `string == nil` compared contents.** `lower_deep_eq`
+  compared a slice with nil by length and element contents, so
+  `{data != nil, len = 0}` equalled nil; the direct emitter
+  (`emit_nil_header_comparison`) and the official compiler compare the
+  header words. Repro: `arr: [4]int; s := arr[:0]; s == nil` printed
+  `false` under direct and the oracle, `true` under SSA. In the self-host
+  this made parser2's `if n.list2 != nil` false for a bare `#unroll for`
+  (an empty non-nil list), so every `#unroll` without a count skipped its
+  count-less validation: `#unroll` over a runtime-length `#soa`, a
+  `cstring`, a non-constant string, and the third `lane` name were
+  accepted instead of rejected. The e2e cases `unroll_bare_lane_needs_count`,
+  `unroll_string_nonconst`, `unroll_soa_nocount` and `unroll_cstring` failed
+  under g1 and pass with the fix.
+- **The empty string literal was not the nil header.** `Const_Str`
+  materialized `""` as a `.rodata` address with len 0, while the direct
+  emitter and the oracle give `raw_data("") == nil`; `"" == nil` then
+  differed between backends.
+
+A third blocker was in sema, not the SSA backend: a user procedure named
+like an atomic intrinsic (`src/ir`'s own `atomic_load(b: ^Builder, ...)`)
+was resolved as the builtin, so the SSA self-host failed to check with
+"cannot return value of type Builder from procedure returning Value_ID".
+Fixed by gating the intrinsic path on `!user_named_callee` (commit
+`e6bbc91`); the official compiler lets the declaration shadow the builtin.
+
 ### M8.84 evidence
 
 **or_else on every operand form; e2e coverage for the rest of the item-3
@@ -930,7 +975,7 @@ the differential harness with the direct emitter and the three SSA
 configurations (linear scan with/without passes, all-spilled reference)
 with zero fallbacks and identical exit status.
 
-### M8.82 evidence
+### M8.85 evidence
 
 **String concatenation and pointer indexing.**
 
