@@ -18909,11 +18909,11 @@ stmt_multi_call :: proc(p: ^Proc_Builder, exprs: []^checked.Expr) -> bool {
 
 @(private)
 emit_deep_eq :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne_label: int) {
-	emit_deep_eq_depth(p, type_id, ltemp, rtemp, ne_label, 0)
+	emit_deep_eq_depth(p, type_id, ltemp, rtemp, ne_label)
 }
 
 @(private)
-emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne_label: int, depth: int) {
+emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne_label: int) {
 	e := &p.m.e
 	tt := &p.m.program.types
 	base_tid := type_id
@@ -18921,29 +18921,6 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 		base_tid = types.elem_of(tt, base_tid)
 	}
 	kind := types.kind_of(tt, base_tid)
-	if depth > 8 {
-		sz_bcmp := types.size_of(tt, base_tid)
-		if sz_bcmp > 0 {
-			mov_r64_m64(e, .R8, .RBP, -i32(ltemp))
-			mov_r64_m64(e, .R9, .RBP, -i32(rtemp))
-			off_bcmp := 0
-			for off_bcmp + 8 <= sz_bcmp {
-				mov_r64_m64(e, .RAX, .R8, i32(off_bcmp))
-				mov_r64_m64(e, .RCX, .R9, i32(off_bcmp))
-				cmp_r64_r64(e, .RAX, .RCX)
-				emit_jcc(p, .NE, ne_label)
-				off_bcmp += 8
-			}
-			for off_bcmp < sz_bcmp {
-				movzx_r32_m8(e, .RAX, .R8, i32(off_bcmp))
-				movzx_r32_m8(e, .RCX, .R9, i32(off_bcmp))
-				cmp_r64_r64(e, .RAX, .RCX)
-				emit_jcc(p, .NE, ne_label)
-				off_bcmp += 1
-			}
-		}
-		return
-	}
 	off_amt :: proc(e2: ^Emitter, reg: Reg, amt: i32) {
 		if amt == 0 { return }
 		if amt <= 0x7fffffff {
@@ -18967,7 +18944,7 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 			mov_r64_r64(e, .R10, .R9)
 			off_amt(e, .R10, i32(fld.offset))
 			mov_m64_r64(e, .RBP, -i32(rt2), .R10)
-			emit_deep_eq_depth(p, fld.type, lt2, rt2, ne_label, depth + 1)
+			emit_deep_eq_depth(p, fld.type, lt2, rt2, ne_label)
 		}
 		return
 	case .Array, .Simd, .Matrix:
@@ -19002,7 +18979,7 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 		}
 		add_r64_r64(e, .R9, .R10)
 		mov_m64_r64(e, .RBP, -i32(rt2), .R9)
-		emit_deep_eq_depth(p, elem, lt2, rt2, ne_label, depth + 1)
+		emit_deep_eq_depth(p, elem, lt2, rt2, ne_label)
 		mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
 		add_r64_imm32(e, .RAX, 1)
 		mov_m64_r64(e, .RBP, -i32(idx_temp), .RAX)
@@ -19077,7 +19054,7 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 		}
 		add_r64_r64(e, .R9, .R10)
 		mov_m64_r64(e, .RBP, -i32(rt2), .R9)
-		emit_deep_eq_depth(p, elem, lt2, rt2, ne_label, depth + 1)
+		emit_deep_eq_depth(p, elem, lt2, rt2, ne_label)
 		mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
 		add_r64_imm32(e, .RAX, 1)
 		mov_m64_r64(e, .RBP, -i32(idx_temp), .RAX)
@@ -19086,6 +19063,12 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 		return
 	case .Union:
 		udata := types.union_data(tt, base_tid)
+		if len(udata.variants) == 1 && type_internally_pointer_like(tt, udata.variants[0]) {
+			// The reference ABI elides the tag for a single pointer-like
+			// variant, so a union value is just the variant value.
+			emit_deep_eq_depth(p, udata.variants[0], ltemp, rtemp, ne_label)
+			return
+		}
 		mov_r64_m64(e, .R8, .RBP, -i32(ltemp))
 		mov_r64_m64(e, .R9, .RBP, -i32(rtemp))
 		emit_load_union_tag(e, tt, base_tid, .RAX, .R8, 0)
@@ -19103,7 +19086,7 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 			mov_r64_imm64(e, .RCX, want_u)
 			cmp_r64_r64(e, .RAX, .RCX)
 			emit_jcc(p, .NE, next_u)
-			emit_deep_eq_depth(p, v_u, ltemp, rtemp, ne_label, depth + 1)
+			emit_deep_eq_depth(p, v_u, ltemp, rtemp, ne_label)
 			emit_jmp(p, done_l)
 			bind_label(p, next_u)
 		}
@@ -19125,7 +19108,7 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 			mov_r64_r64(e, .R10, .R9)
 			off_amt(e, .R10, i32(ci * esize))
 			mov_m64_r64(e, .RBP, -i32(rt2), .R10)
-			emit_deep_eq_depth(p, elem, lt2, rt2, ne_label, depth + 1)
+			emit_deep_eq_depth(p, elem, lt2, rt2, ne_label)
 		}
 		return
 	case .Bit_Set:
