@@ -4699,8 +4699,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Component:
 		// real/imag of a complex value (or_index 0/1): the pair words of a
-		// complex128, the two packed f32 halves of a complex64. Quaternions,
-		// matrices and vectors are memory objects and fall back.
+		// complex128, the packed halves of a complex64. A quaternion is a
+		// memory object stored [i, j, k, real], so its components are loaded
+		// by offset. Matrices and vectors fall back.
 		x := lower_expr(l, e.left)
 		if l.failed {
 			return INVALID_VALUE
