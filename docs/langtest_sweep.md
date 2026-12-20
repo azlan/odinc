@@ -134,11 +134,27 @@ Regressions in `tests/e2e.sh`: `range_untyped_index_coercion`,
 `range_narrow_element_terminates`, `range_exclusive_and_empty`,
 `range_i16_u16_extremes`, `range_bound_reread`, `range_unroll_tail_none`.
 
-Known corner: for an inclusive range with a side-effecting end expression the
-end is evaluated once more after the last iteration than under the oracle (the
-post statement cannot be made conditional). Constant invalid intervals
-(`for v in 5..=3`) are still accepted (0 iterations) where the oracle reports
-`Invalid interval range`; runtime-valued empty ranges match.
+Second round (2026-12-20, both corners closed):
+
+- the post statement's upper-bound re-read is conditional for inclusive
+  ranges (`v < end ? end_expr : end`): the oracle exits right after the body of
+  the last inclusive iteration without reading the bound again, so a
+  side-effecting end expression runs exactly as often as under the oracle
+  (`for v in 0..=g()` calls `g` 3 times for 0,1,2 - the exclusive case keeps the
+  unconditional re-read because the oracle does read the failing check's
+  bound: `for v in 0..<f()` calls `f` 4 times for 3 iterations);
+- constant invalid intervals are rejected: both bounds constant and
+  `low <op> end` false gives `invalid interval range` (recorded for the
+  `__range_low_` temp as well as `__range_end_`, compared as i128 with the
+  stored type's signedness so `u64` bounds above `max(i64)` stay valid). The
+  oracle reports `Invalid interval range` for the same programs; runtime-valued
+  empty ranges still run zero times. e2e:
+  `range_invalid_interval_inclusive`, `range_invalid_interval_exclusive`.
+
+Known corner: a range written with `..` is accepted as exclusive where the
+oracle's parser rejects it (`'..' for ranges are not allowed`), and mixed typed
+bounds (`u8(0)..=int(255)`) are accepted where the oracle reports mismatched
+interval types - both pre-existing acceptance divergences, not introduced here.
 
 ## Remaining divergences with minimized repros
 

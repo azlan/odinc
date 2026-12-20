@@ -33799,6 +33799,16 @@ immutable_root :: proc(c: ^Checker, e: ^checked.Expr) -> (name: string, immutabl
 	return "", false
 }
 
+// interval_const_i128 widens a constant range bound for comparison: an
+// unsigned type's stored value is a bit pattern, not a negative number.
+@(private)
+interval_const_i128 :: proc(tt: ^types.Table, id: types.ID, v: i64) -> i128 {
+	if types.is_integer(tt, id) && !types.is_signed_integer(tt, id) {
+		return i128(u64(v))
+	}
+	return i128(v)
+}
+
 check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 	// Internal markers from the range desugar (ranges are desugared before
 	// sema), resolved here because only the checker knows the runtime's name
@@ -33988,7 +33998,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				index := len(c.procedure.locals)
 				has_ci := false
 				ci_val: i64 = 0
-				if len(stmt.names[i]) >= 11 && stmt.names[i][:11] == "__range_end" && i < len(rhs.exprs) && rhs.exprs[i] != nil && rhs.exprs[i].type == types.INT {
+				if (len(stmt.names[i]) >= 11 && (stmt.names[i][:11] == "__range_end" || stmt.names[i][:11] == "__range_low")) && i < len(rhs.exprs) && rhs.exprs[i] != nil && types.is_integer(&c.program.types, rhs.exprs[i].type) {
 					if rhs.exprs[i].kind == .Int_Literal && rhs.exprs[i].int_hi == 0 {
 						has_ci = true
 						ci_val = i64(rhs.exprs[i].int_value)
@@ -34130,7 +34140,7 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 		index := len(c.procedure.locals)
 		has_ci_one := false
 		ci_val_one: i64 = 0
-		if len(stmt.name) >= 11 && stmt.name[:11] == "__range_end" && expr.type == types.INT {
+		if len(stmt.name) >= 11 && (stmt.name[:11] == "__range_end" || stmt.name[:11] == "__range_low") && types.is_integer(&c.program.types, expr.type) {
 			if expr.kind == .Int_Literal && expr.int_hi == 0 {
 				has_ci_one = true
 				ci_val_one = i64(expr.int_value)
@@ -36095,6 +36105,20 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 						} else if init_stmt.expr != nil && (is_const_int_expr(init_stmt.expr) || low_bound_init) {
 							c.procedure.locals[var_idx_r].type = end_type_r
 							init_stmt.expr.type = end_type_r
+						}
+						// Both bounds constant: the interval must be valid,
+						// like the oracle's interval expression check
+						// (`Invalid interval range`): low <= end for an
+						// inclusive range, low < end for an exclusive one.
+						if low_idx_r := scopes_lookup(&c.scopes, stmt.init.expr.name); low_idx_r >= 0 && low_bound_init && c.procedure.locals[end_idx_r].has_const_int && c.procedure.locals[low_idx_r].has_const_int {
+							lo_i := interval_const_i128(&c.program.types, c.procedure.locals[low_idx_r].type, c.procedure.locals[low_idx_r].const_int_value)
+							hi_i := interval_const_i128(&c.program.types, c.procedure.locals[end_idx_r].type, c.procedure.locals[end_idx_r].const_int_value)
+							valid := lo_i <= hi_i if range_cond_r.binary_op == .Le else lo_i < hi_i
+							if !valid {
+								diag.add(c.diags, stmt.pos, "invalid interval range: the range's end is before its start")
+								scopes_pop(&c.scopes)
+								return nil, false
+							}
 						}
 					}
 				}

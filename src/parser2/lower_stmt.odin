@@ -659,8 +659,29 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		post.lhs_list[1] = ident_expr(l, var_name, int(name_pos))
 		post.lhs_list[2] = ident_expr(l, idx_name, idx_pos)
 		post.exprs = arena_slice(^ast.Expr, l, 3)
-		// Re-read the upper bound each iteration, like the oracle.
-		post.exprs[0] = lower_expr(l, rhs.b)
+		// Re-read the upper bound each iteration, like the oracle. For an
+		// inclusive range the oracle exits right after the body of the last
+		// iteration (its wrapping check) without reading the bound again, so
+		// only re-read it while the loop can continue; a side-effecting end
+		// expression must not run once more. The exclusive oracle does read
+		// the failing check's bound, so that case re-reads unconditionally.
+		refresh_end := lower_expr(l, rhs.b)
+		if inclusive {
+			tern := new_expr_node(l)
+			tern.kind = .Ternary
+			tern.pos = int(name_pos)
+			last_cond := new_expr_node(l)
+			last_cond.kind = .Binary
+			last_cond.binary_op = .Lt
+			last_cond.pos = int(name_pos)
+			last_cond.left = ident_expr(l, var_name, int(name_pos))
+			last_cond.right = ident_expr(l, end_name, int(name_pos))
+			tern.left = last_cond
+			tern.right = refresh_end
+			tern.low = ident_expr(l, end_name, int(name_pos))
+			refresh_end = tern
+		}
+		post.exprs[0] = refresh_end
 		inc_v := new_expr_node(l)
 		inc_v.kind = .Binary
 		inc_v.binary_op = .Add

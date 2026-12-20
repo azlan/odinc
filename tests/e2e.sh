@@ -11052,6 +11052,36 @@ main :: proc() -> int {
 	return 0
 }'
 
+# An inclusive range reads its end bound on every check and not again after
+# the last iteration (the oracle exits on its wrapping check): 3 iterations
+# over 0..=2, so the end procedure runs 3 times.
+build_and_run range_inclusive_end_reads 0 'package main
+calls: int
+g :: proc() -> int {
+	calls += 1
+	return 2
+}
+main :: proc() -> int {
+	n := 0
+	for v in 0..=g() { n += 1 }
+	if n != 3 { return 1 }
+	if calls != 3 { return 2 }
+	return 0
+}'
+
+# A constant range whose end is before its start is rejected, like the
+# oracle's interval expression check. Runtime-valued empty ranges still run
+# zero times (range_exclusive_and_empty).
+expect_reject range_invalid_interval_inclusive "invalid interval range" 'package main
+main :: proc() {
+	for v in 5..=3 { _ = v }
+}'
+
+expect_reject range_invalid_interval_exclusive "invalid interval range" 'package main
+main :: proc() {
+	for v in 5..<5 { _ = v }
+}'
+
 # A single value fills an array constant at every nesting level, and a union
 # variant is reached through the union.
 build_and_run const_aggregate_broadcast 42 'package main
