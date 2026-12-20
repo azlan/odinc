@@ -196,7 +196,7 @@ lower_failf :: proc(l: ^Lowerer, format: string, args: ..any) {
 // need the compile-time list). The IR CFG is linear per path, so a scope that
 // already terminated merely truncates its deferred entries.
 
-// Deferred_Call is the captured call of an @(deferred_in) procedure: the
+// Deferred_Call is the captured call of an @(deferred_*) procedure: the
 // callee and its already-evaluated argument values.
 @(private)
 Deferred_Call :: struct {
@@ -220,17 +220,135 @@ register_deferred_call :: proc(l: ^Lowerer, target: int, args: []Value_ID) {
 }
 
 // deferred_call_unsupported reports (and fails the procedure on) a deferred
-// call kind the lowering cannot replay; @(deferred_in) is supported.
+// call kind the lowering cannot replay; @(deferred_in), @(deferred_out) and
+// @(deferred_in_out) are supported.
 @(private)
 deferred_call_unsupported :: proc(l: ^Lowerer, callee: ^checked.Procedure) -> bool {
 	if callee.deferred_kind == .None {
 		return false
 	}
-	if callee.deferred_kind == .In && callee.deferred_proc >= 0 && callee.deferred_proc < len(l.program.procs) {
-		return false
+	#partial switch callee.deferred_kind {
+	case .In, .Out, .In_Out:
+		if callee.deferred_proc >= 0 && callee.deferred_proc < len(l.program.procs) {
+			return false
+		}
 	}
 	lower_failf(l, "unsupported deferred call kind (%s)", callee.name)
 	return true
+}
+
+// capture_deferred_args stages the first `n` argument values of a call for
+// replay by a deferred call. Memory-class arguments are copied: the deferred
+// call runs at scope exit, after the source object may have changed (the
+// direct emitter stages copies for the same reason). Value-class arguments are
+// SSA values and immutable, so they are captured as they are.
+@(private)
+capture_deferred_args :: proc(l: ^Lowerer, args: []Value_ID, n: int) -> []Value_ID {
+	saved := make([]Value_ID, n)
+	for i in 0 ..< n {
+		v := args[i]
+		ty := l.fn.values[int(v)].type
+		if value_class(l.tt, ty) == .Mem {
+			tmp := alloca_object(l, ty)
+			blit(&l.b, tmp, v, i64(types.size_of(l.tt, ty)))
+			v = tmp
+		}
+		saved[i] = v
+	}
+	return saved
+}
+
+// deferred_result_arg prepares one captured result value of type `st` for the
+// deferred call's parameter `pt`, mirroring the direct emitter's frame-temp
+// staging: the staged bytes are consumed as the parameter type. A memory-class
+// parameter takes a copy of the result as its address; a value-class parameter
+// takes the value itself when the ABI class and size agree. Anything else fails
+// the lowering cleanly instead of emitting a call the direct emitter would not
+// make (or would make with reinterpreted bytes).
+@(private)
+deferred_result_arg :: proc(l: ^Lowerer, v: Value_ID, st, pt: types.ID) -> (Value_ID, bool) {
+	vc := value_class(l.tt, st)
+	pc := value_class(l.tt, pt)
+	if vc == .Mem || pc == .Mem {
+		if vc == .Mem && pc == .Mem && st == pt {
+			tmp := alloca_object(l, st)
+			blit(&l.b, tmp, v, i64(types.size_of(l.tt, st)))
+			return tmp, true
+		}
+		lower_failf(l, "deferred call parameter %s does not match result %s", types.name_of(l.tt, pt), types.name_of(l.tt, st))
+		return INVALID_VALUE, false
+	}
+	if vc != pc || types.size_of(l.tt, st) != types.size_of(l.tt, pt) {
+		lower_failf(l, "deferred call parameter %s does not match result %s", types.name_of(l.tt, pt), types.name_of(l.tt, st))
+		return INVALID_VALUE, false
+	}
+	return v, true
+}
+
+// deferred_result_supported reports whether a single-result call of `rt` can
+// feed its result to a deferred call at all: the direct emitter only queues a
+// single-result deferred call for integer-like scalars returned in registers
+// (no sret, no float, string or aggregate result). The other shapes keep the
+// procedure on the direct emitter instead of silently dropping the call.
+@(private)
+deferred_result_supported :: proc(l: ^Lowerer, rt: types.ID) -> bool {
+	if rt == types.INVALID {
+		return false
+	}
+	if types.size_of(l.tt, rt) == 0 {
+		return false
+	}
+	k := types.kind_of(l.tt, rt)
+	return types.is_integer_kind(k) || k == .Bool || k == .F16
+}
+
+// capture_deferred_results stages each result slot of a multi-return call's
+// buffer for the deferred call, starting at parameter `first_param`.
+@(private)
+capture_deferred_results :: proc(l: ^Lowerer, target: int, buf: Value_ID, ret_types: []types.ID, first_param: int) -> []Value_ID {
+	t := &l.program.procs[target]
+	n := len(ret_types)
+	if first_param + n > t.param_count {
+		n = max(t.param_count - first_param, 0)
+	}
+	out := make([]Value_ID, n)
+	cursor := 0
+	for i in 0 ..< n {
+		rt := ret_types[i]
+		off := multi_return_slot_offset(l.tt, rt, &cursor)
+		v := slot_value(l, buf, off, rt)
+		arg, ok := deferred_result_arg(l, v, rt, t.locals[first_param + i].type)
+		if !ok {
+			delete(out)
+			return nil
+		}
+		out[i] = arg
+	}
+	return out
+}
+
+// register_deferred_out_call queues the paired procedure of an
+// @(deferred_out)/@(deferred_in_out) call after the call: the captured input
+// values (in_out only) followed by the results, capped at the target's
+// parameter count.
+@(private)
+register_deferred_out_call :: proc(l: ^Lowerer, target: int, in_args, ret_args: []Value_ID) {
+	t := &l.program.procs[target]
+	args := make([dynamic]Value_ID, 0, t.param_count)
+	defer delete(args)
+	for v in in_args {
+		if len(args) >= t.param_count {
+			break
+		}
+		append(&args, v)
+	}
+	for v in ret_args {
+		if len(args) >= t.param_count {
+			break
+		}
+		append(&args, v)
+	}
+	register_deferred_call(l, target, args[:])
 }
 
 // lower_deferred_call replays a captured deferred call on one exit path.
@@ -8493,6 +8611,14 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	// C callee takes them flat, after its fixed parameters (a foreign
 	// `..any` parameter is not packed into a slice, unlike an Odin one).
 	variadic_from := -1
+	// Deferred-call pairing of this call: the paired procedure index (when the
+	// pairing is @(deferred_out)/@(deferred_in_out), queued after the call)
+	// and the input values captured for @(deferred_in_out) before it runs.
+	deferred_target := -1
+	deferred_in_args: []Value_ID
+	defer if deferred_in_args != nil {
+		delete(deferred_in_args)
+	}
 	if indirect {
 		pd := types.proc_data(l.tt, e.left.type)
 		if pd.is_variadic && pd.variadic_index < 0 {
@@ -8588,29 +8714,27 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if !indirect {
 		callee := &l.program.procs[e.callee]
 		if callee.deferred_kind != .None {
-			// @(deferred_in) call: register the paired procedure with the
-			// argument values captured here, to run at scope exit.
+			// An @(deferred_*) call pairs with another procedure that runs at
+			// scope exit. @(deferred_in) is queued before the call with the
+			// argument values captured here; @(deferred_out) and
+			// @(deferred_in_out) are queued after it, when the result exists.
 			if deferred_call_unsupported(l, callee) {
 				return INVALID_VALUE
 			}
-			target := &l.program.procs[callee.deferred_proc]
-			n := min(len(e.args), target.param_count)
-			// Memory-class arguments are captured by value: the deferred call
-			// runs at scope exit, after the source object may have changed
-			// (the direct emitter stages copies for the same reason).
-			saved := make([]Value_ID, n)
-			defer delete(saved)
-			for i in 0 ..< n {
-				v := args[i]
-				ty := l.fn.values[int(v)].type
-				if value_class(l.tt, ty) == .Mem {
-					tmp := alloca_object(l, ty)
-					blit(&l.b, tmp, v, i64(types.size_of(l.tt, ty)))
-					v = tmp
+			if callee.deferred_kind == .In {
+				target := &l.program.procs[callee.deferred_proc]
+				n := min(len(e.args), target.param_count)
+				saved := capture_deferred_args(l, args[:len(e.args)], n)
+				register_deferred_call(l, callee.deferred_proc, saved)
+				delete(saved)
+			} else {
+				deferred_target = callee.deferred_proc
+				if callee.deferred_kind == .In_Out {
+					target := &l.program.procs[callee.deferred_proc]
+					n := min(len(e.args), target.param_count)
+					deferred_in_args = capture_deferred_args(l, args[:len(e.args)], n)
 				}
-				saved[i] = v
 			}
-			register_deferred_call(l, callee.deferred_proc, saved)
 		}
 	}
 	callee_v: Value_ID
@@ -8623,6 +8747,14 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		callee_v = proc_addr(&l.b, types.RAWPTR, e.callee)
 	}
 	if len(ret_types) == 1 && proc_type_uses_sret(l.tt, ret_types[0]) {
+		if deferred_target >= 0 {
+			// The direct emitter only queues deferred results for multi-return
+			// and integer-like scalar calls, so an sret result never reaches
+			// its paired procedure. Falling back keeps both backends identical
+			// instead of silently dropping the call here.
+			lower_fail(l, "deferred call on an sret result")
+			return INVALID_VALUE
+		}
 		// Sret call: the result arrives in a caller buffer passed as the
 		// hidden first argument; the buffer address is the result value.
 		// The buffer is a typed object (^ret_ty), not a raw byte block: the
@@ -8638,6 +8770,13 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		// at multi_return_slot_offset.
 		buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
 		call_multi(&l.b, callee_v, args, buf)
+		if deferred_target >= 0 {
+			res := capture_deferred_results(l, deferred_target, buf, ret_types, len(deferred_in_args))
+			if !l.failed {
+				register_deferred_out_call(l, deferred_target, deferred_in_args, res)
+			}
+			delete(res)
+		}
 		if e.single_optional {
 			// Used as one value: the first result is the expression value and
 			// the optional allocator error is dropped (the direct emitter's
@@ -8655,7 +8794,28 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if types.kind_of(l.tt, ret_type) == .Void {
 		ret_type = types.INVALID
 	}
-	return call(&l.b, callee_v, args, ret_type)
+	res := call(&l.b, callee_v, args, ret_type)
+	if deferred_target >= 0 {
+		if !deferred_result_supported(l, ret_type) {
+			// The direct emitter drops a deferred call on any single result
+			// that is not an integer-like scalar returned in registers.
+			lower_fail(l, "deferred call on an unsupported single result")
+			return INVALID_VALUE
+		}
+		target := &l.program.procs[deferred_target]
+		if len(deferred_in_args) >= target.param_count {
+			// No parameter left for the result: the direct emitter still
+			// queues the call with the captured inputs.
+			register_deferred_out_call(l, deferred_target, deferred_in_args, nil)
+		} else {
+			arg, ok := deferred_result_arg(l, res, ret_type, target.locals[len(deferred_in_args)].type)
+			if !ok {
+				return INVALID_VALUE
+			}
+			register_deferred_out_call(l, deferred_target, deferred_in_args, []Value_ID{arg})
+		}
+	}
+	return res
 }
 
 // alloca_object reserves a padded frame object of `type_id` and returns its
@@ -8870,30 +9030,34 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		args[len(e.args)] = ctx
 	}
+	// Deferred-call pairing of this call: the paired procedure index (when the
+	// pairing is @(deferred_out)/@(deferred_in_out), queued after the call)
+	// and the input values captured for @(deferred_in_out) before it runs.
+	deferred_target := -1
+	deferred_in_args: []Value_ID
+	defer if deferred_in_args != nil {
+		delete(deferred_in_args)
+	}
 	if !indirect {
 		callee := &l.program.procs[e.callee]
 		if callee.deferred_kind != .None {
 			if deferred_call_unsupported(l, callee) {
 				return INVALID_VALUE
 			}
-			target := &l.program.procs[callee.deferred_proc]
-			n := min(len(e.args), target.param_count)
-			// Memory-class arguments are captured by value: the deferred call
-			// runs at scope exit, after the source object may have changed
-			// (the direct emitter stages copies for the same reason).
-			saved := make([]Value_ID, n)
-			defer delete(saved)
-			for i in 0 ..< n {
-				v := args[i]
-				ty := l.fn.values[int(v)].type
-				if value_class(l.tt, ty) == .Mem {
-					tmp := alloca_object(l, ty)
-					blit(&l.b, tmp, v, i64(types.size_of(l.tt, ty)))
-					v = tmp
+			if callee.deferred_kind == .In {
+				target := &l.program.procs[callee.deferred_proc]
+				n := min(len(e.args), target.param_count)
+				saved := capture_deferred_args(l, args[:len(e.args)], n)
+				register_deferred_call(l, callee.deferred_proc, saved)
+				delete(saved)
+			} else {
+				deferred_target = callee.deferred_proc
+				if callee.deferred_kind == .In_Out {
+					target := &l.program.procs[callee.deferred_proc]
+					n := min(len(e.args), target.param_count)
+					deferred_in_args = capture_deferred_args(l, args[:len(e.args)], n)
 				}
-				saved[i] = v
 			}
-			register_deferred_call(l, callee.deferred_proc, saved)
 		}
 	}
 	if indirect {
@@ -8906,6 +9070,13 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
 	call_multi(&l.b, callee_v, args, buf)
+	if deferred_target >= 0 {
+		res := capture_deferred_results(l, deferred_target, buf, ret_types, len(deferred_in_args))
+		if !l.failed {
+			register_deferred_out_call(l, deferred_target, deferred_in_args, res)
+		}
+		delete(res)
+	}
 	return buf
 }
 
