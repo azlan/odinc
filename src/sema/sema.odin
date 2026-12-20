@@ -6250,10 +6250,14 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				return {}, false
 			}
 			under_tu2: types.ID = types.U64
-			switch types.size_of(env.tt, tu_id) {
-			case 1: under_tu2 = types.U8
-			case 2: under_tu2 = types.U16
-			case 4: under_tu2 = types.U32
+			if bk_tu := strip_distinct_id(env.tt, tu_id); types.kind_of(env.tt, bk_tu) == .Bit_Set && types.info_of(env.tt, bk_tu).key_elem != types.INVALID {
+				under_tu2 = types.info_of(env.tt, bk_tu).key_elem
+			} else {
+				switch types.size_of(env.tt, tu_id) {
+				case 1: under_tu2 = types.U8
+				case 2: under_tu2 = types.U16
+				case 4: under_tu2 = types.U32
+				}
 			}
 			return Const_Value{type = types.TYPEID, int_value = u64(under_tu2)}, true
 		}
@@ -29347,10 +29351,14 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			if tid_tu_ok {
 				under_tu: types.ID = types.U64
 				sz_tu := types.size_of(&c.program.types, tid_tu)
-				switch sz_tu {
-				case 1: under_tu = types.U8
-				case 2: under_tu = types.U16
-				case 4: under_tu = types.U32
+				if bk_tu2 := strip_distinct_id(&c.program.types, tid_tu); types.kind_of(&c.program.types, bk_tu2) == .Bit_Set && types.info_of(&c.program.types, bk_tu2).key_elem != types.INVALID {
+					under_tu = types.info_of(&c.program.types, bk_tu2).key_elem
+				} else {
+					switch sz_tu {
+					case 1: under_tu = types.U8
+					case 2: under_tu = types.U16
+					case 4: under_tu = types.U32
+					}
 				}
 				out := new_expr(c)
 				out.kind = .Int_Literal
@@ -31273,6 +31281,21 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 			}
 			if !is_conversion {
 				target_type, is_conversion = conversion_target(conv_base)
+			}
+			if !is_conversion && strings_contains(e.name, "$nested") {
+				// A nested type referenced by its mangled name: resolve it
+				// exactly (the conv_base fallbacks below would suffix-match
+				// an unrelated imported type of the same base name).
+				te_nested := new(ast.Type_Expr)
+				te_nested.kind = .Named
+				te_nested.name = e.name
+				te_nested.pos = e.pos
+				scratch_nested: diag.List
+				if tid_nested, tid_nested_ok := resolve_type_expr(&c.program.types, te_nested, &scratch_nested, "conversion type"); tid_nested_ok && tid_nested != types.INVALID {
+					target_type = tid_nested
+					is_conversion = true
+				}
+				diag.destroy(&scratch_nested)
 			}
 			if !is_conversion {
 				if tid2, tid2_ok := type_id_from_name(&c.program.types, conv_base); tid2_ok && (types.is_integer(&c.program.types, tid2) || types.is_float(&c.program.types, tid2) || types.kind_of(&c.program.types, tid2) == .Pointer || types.kind_of(&c.program.types, tid2) == .Rawptr || types.kind_of(&c.program.types, tid2) == .Simd || tid2 == types.BOOL || types.kind_of(&c.program.types, tid2) == .Array) {

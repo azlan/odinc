@@ -542,6 +542,38 @@ emit_store_typed_float :: proc(p: ^Proc_Builder, type_id: types.ID, base: Reg, d
 	}
 }
 
+// Mask of the storage bits in `lane` that correspond to named elements
+// of a bit_set type (enum members, or the contiguous range for integer
+// element types). Complement results keep only named bits.
+bitset_named_mask_lane :: proc(p: ^Proc_Builder, type_id: types.ID, lane: int) -> u64 {
+	tt := &p.m.program.types
+	info := types.info_of(tt, strip_distinct_mat(tt, type_id))
+	elem := info.elem
+	mask: u64 = 0
+	if types.is_enum(tt, elem) {
+		if tt.enum_member_values != nil {
+			en_name := types.name_of(tt, elem)
+			for key_nm, val_nm in tt.enum_member_values {
+				if len(key_nm) > len(en_name) && key_nm[:len(en_name)] == en_name && key_nm[len(en_name)] == '.' {
+					bit := i64(val_nm) - info.bitset_lower
+					lb := i64(lane * 64)
+					if bit >= lb && bit < lb + 64 {
+						mask |= u64(1) << uint(bit - lb)
+					}
+				}
+			}
+		}
+		return mask
+	}
+	for b in 0 ..< 64 {
+		v := info.bitset_lower + i64(lane * 64 + b)
+		if v >= info.bitset_lower && v <= info.bitset_upper {
+			mask |= u64(1) << uint(b)
+		}
+	}
+	return mask
+}
+
 @(private)
 emit_mask_bits :: proc(p: ^Proc_Builder, type_id: types.ID) {
 	info := types.info_of(&p.m.program.types, type_id)
@@ -14962,6 +14994,30 @@ case .Complex_Construct:
 			emit_conj_parts(p, .RBP, -i32(temp_cj), expr.type)
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_cj))
 		case .Complement:
+			if types.kind_of(&p.m.program.types, expr.type) == .Bit_Set && types.size_of(&p.m.program.types, expr.type) > 16 {
+				// Wide (array-backed) bit sets evaluate to an address:
+				// copy to a temp, complement lane by lane, and mask off
+				// bits no element names.
+				tt_cb := &p.m.program.types
+				size_cb := types.size_of(tt_cb, expr.type)
+				nbits_cb := types.info_of(tt_cb, expr.type).array_len
+				temp_cb := alloc_temp(p, size_cb)
+				lea_r64_m64(e, .RCX, .RBP, -i32(temp_cb))
+				emit_copy_bytes(e, size_cb)
+				for off_cb := 0; off_cb < size_cb; off_cb += 8 {
+					mov_r64_m64(e, .RCX, .RBP, -i32(temp_cb) + i32(off_cb))
+					not_r64(e, .RCX)
+					mask_cb := bitset_named_mask_lane(p, expr.type, off_cb / 8)
+					_ = nbits_cb
+					if mask_cb != ~u64(0) {
+						mov_r64_imm64(e, .RAX, mask_cb)
+						and_r64_r64(e, .RCX, .RAX)
+					}
+					mov_m64_r64(e, .RBP, -i32(temp_cb) + i32(off_cb), .RCX)
+				}
+				lea_r64_m64(e, .RAX, .RBP, -i32(temp_cb))
+				break
+			}
 			if types.is_simd(&p.m.program.types, expr.type) || types.kind_of(&p.m.program.types, expr.type) == .Array {
 				tt := &p.m.program.types
 				elem := types.elem_of(tt, expr.type)
@@ -14985,8 +15041,25 @@ case .Complex_Construct:
 			} else if types.kind_of(&p.m.program.types, expr.type) == .Bit_Set {
 				if types.size_of(&p.m.program.types, expr.type) == 16 {
 					not_r64(e, .RDX)
+					mask_hi_cb := bitset_named_mask_lane(p, expr.type, 1)
+					if mask_hi_cb == 0 {
+						xor_r32_r32(e, .RDX, .RDX)
+					} else if mask_hi_cb != ~u64(0) {
+						mov_r64_imm64(e, .RCX, mask_hi_cb)
+						and_r64_r64(e, .RDX, .RCX)
+					}
 				}
-				emit_mask_bits(p, expr.type)
+				mask_lo_cb := bitset_named_mask_lane(p, expr.type, 0)
+				if mask_lo_cb == 0 {
+					xor_r32_r32(e, .RAX, .RAX)
+				} else if mask_lo_cb != ~u64(0) {
+					if mask_lo_cb <= 0xffffffff {
+						and_r64_imm32(e, .RAX, u32(mask_lo_cb))
+					} else {
+						mov_r64_imm64(e, .RCX, mask_lo_cb)
+						and_r64_r64(e, .RAX, .RCX)
+					}
+				}
 			} else if is_int_scalar_kind(types.kind_of(&p.m.program.types, expr.type)) {
 				emit_normalize_rax(e, types.kind_of(&p.m.program.types, expr.type))
 			}

@@ -15489,3 +15489,59 @@ echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
 fi
+
+# A nested asm template shadows a same-named file-private top-level proc;
+# a prefix alone on an asm line applies to the next instruction.
+build_and_run shadowed_nested_asm_templates 0 'package main
+@(private="file")
+fill :: proc(buf: []byte, seed: int) { buf[0] = 99 }
+@(private="file")
+big :: proc() -> int { return 1 }
+main :: proc() -> int {
+	fill :: asm(p: rawptr, v: u32, n: u64) [p = %rdi, v = %eax, n = %rcx] { cld; rep; stosd }
+	big :: asm() -> (r: u64) { mov r, 0x1122334455667788; }
+	buf: [6]u32
+	fill(&buf[1], 0xA5A5_5A5A, 4)
+	if buf != ([6]u32{0, 0xA5A5_5A5A, 0xA5A5_5A5A, 0xA5A5_5A5A, 0xA5A5_5A5A, 0}) { return 1 }
+	if big() != 0x1122334455667788 { return 2 }
+	return 0
+}'
+
+# A nested union type used as a conversion target and map key is the same
+# type in both positions.
+build_and_run nested_union_conversion_identity 0 'package main
+main :: proc() -> int {
+	BoneId :: distinct int
+	VertexId :: distinct int
+	Id :: union { BoneId, VertexId }
+	m: map[Id]int
+	defer delete(m)
+	bone_1: BoneId = 69
+	vertex_1: VertexId = 69
+	m[bone_1] = 1
+	m[vertex_1] = 2
+	if !(Id(bone_1) in m) { return 1 }
+	if m[Id(bone_1)] != 1 || m[Id(vertex_1)] != 2 { return 2 }
+	x := Id(bone_1)
+	if type_of(x) != Id { return 3 }
+	return 0
+}'
+
+# Array-backed wide bit_sets: transmute round-trips and complement masks
+# to the named elements.
+build_and_run wide_bit_set_transmute_complement 0 'package main
+E :: enum u8 { A, B, C, D, E, F, G, H }
+Bsa_Arr :: bit_set[E; [4]u64]
+main :: proc() -> int {
+	if size_of(Bsa_Arr) != 32 { return 1 }
+	a := transmute(Bsa_Arr)[4]u64{0b1_0000_0100, 1 << 63, 0, 0}
+	if transmute([4]u64)a != ([4]u64{0b1_0000_0100, 1 << 63, 0, 0}) { return 2 }
+	if transmute([4]u64)(~a) != ([4]u64{251, 0, 0, 0}) { return 3 }
+	s := Bsa_Arr{.A, .C, .E}
+	if transmute([4]u64)(~s) != ([4]u64{234, 0, 0, 0}) { return 4 }
+	Gap_E :: enum u8 { A = 0, C = 2 }
+	Gap :: bit_set[Gap_E; u8]
+	g: Gap = {}
+	if ~g != (Gap{.A, .C}) { return 5 }
+	return 0
+}'
