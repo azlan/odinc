@@ -555,6 +555,58 @@ as `folded reload(s)`.
 
 ## Evidence
 
+### M8.86 evidence
+
+**Forced-SSA e2e sweep: one miscompile found and fixed (narrow bit-set
+complement).**
+
+The whole e2e suite was run with `ODINC_BACKEND=ssa`
+(`ODIN_ROOT=<official checkout> ODINC_BACKEND=ssa ./tests/e2e.sh`), which
+makes SSA the default backend for every build that does not pass an explicit
+`-backend:` flag (the CLI flag still wins; only the two LLVM cases and the
+handful of explicit `-backend:ssa` helpers name a backend). Result after the
+fix: **1051 passed, 14 failed** of 1065 cases. The 14 remaining failures are
+not backend-semantics failures:
+
+- 13 incremental / emission-replay / interface-cache / persistent-session
+  tests (`incremental_main_edit_reuses_semantic_state`,
+  `incremental_emit_replay_matches_full_build`,
+  `incremental_const_edit_matches_full_build`,
+  `emit_replay_{reuses_unchanged_procs,daemon_refreshes_entry,on_by_default}`,
+  `build_iface_{prunes_and_matches,retries_on_replay_miss}` (three rounds
+  each) and `session_resume_after_daemon_restart`). Those features are
+  direct-backend-only by design - `driver.odin` gates interface pruning,
+  session restore/save, package-emit caching and emission replay on
+  `backend == .Direct` - so under a forced SSA default there is no replay or
+  session to assert and the tests fail on their own "replay not reported" /
+  "seed build failed" checks. The same 13 were triaged the same way in the
+  M8.63 evidence.
+- `check_bst_under_150ms` - the known load-flaky timing gate: 157-165 ms
+  while the e2e jobs run concurrently, 53-54 ms on an idle machine
+  (best-of-5). `check` never emits code, so the backend cannot matter.
+
+The one real failure was `wide_bit_set_transmute_complement` (exit 5 instead
+of 0). Minimized: `Gap_E :: enum u8 { A = 0, C = 2 }`, `Gap :: bit_set[Gap_E;
+u8]`, `g: Gap = {}`, `~g` gave `0xFF` where the direct emitter and the
+oracle give `0b101`. `lower_unary` masked the complement only for
+memory-class (wider than 16-byte) sets; a one- or two-word set fell through
+to a plain bitwise `Not` of the backing words, which leaves bits set that no
+element can address. The direct emitter (`module_emit.odin`, `.Complement`)
+masks every lane with `bitset_named_mask_lane`. `lower_bitset_narrow_not`
+does the same in IR: extract the word(s), complement, AND with the lane mask,
+rebuild the value - so `~{}` is the named mask for sparse enums, integer
+element ranges and 2-word sets (high lane included).
+
+Regression: the `narrow_bit_set_complement_mask` INTERP_CASES entry
+(u8-backed sparse enum, a 2-word set with an element above bit 64, and an
+integer range `bit_set[3 ..< 8; u8]`). It asserts the expected exit and
+compares the interpreter, the direct emitter and all three SSA
+configurations with zero fallbacks; without the fix it reports "interpreted
+1, want 0" and "ssa backend exit 1 != direct emitter exit 0", with it the
+suite is green.
+
+Validation: `src/ir` 38/38, `src/backend/x64` 89/89, `src/sema` 42/42.
+
 ### M8.83 evidence
 
 **Foreign (C) variadic calls.**
