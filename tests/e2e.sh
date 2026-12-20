@@ -16487,6 +16487,25 @@ main :: proc() {
 	if Z != 1 { panic("Z") }
 }'
 
+# The committed choice also scopes the type aliases: the unselected `else`
+# branches must not register `int :: i32` / `uint :: u32`, so both stay 8 bytes
+# (the official test_issue_global_when_cycle_accepted shape).
+build_and_run when_cycle_committed_alias_scope 0 'package main
+when size_of(int) == 8 { Y :: 1 }
+when Y == 1 { Z :: 1 } else { int :: i32 }
+SIZE :: size_of(uint)
+when SIZE == 8 { V :: 1 }
+when V == 1 { W :: 2 } else { uint :: u32 }
+when size_of(rawptr) == 8 { when true { N :: 1 } }
+when N != 1 { rawptr :: u32 } else when N == 1 { M :: 3 } else { rawptr :: u16 }
+main :: proc() {
+	if Z != 1 { panic("Z") }
+	if size_of(int) != 8 { panic("int") }
+	if SIZE != 8 { panic("SIZE") }
+	if W != 2 { panic("W") }
+	if M != 3 { panic("M") }
+}'
+
 # min/max/clamp take a selector argument's enum type from a sibling argument.
 build_and_run min_max_clamp_selector_hint 0 'package main
 E :: enum {A, B, C}

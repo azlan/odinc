@@ -17464,6 +17464,38 @@ const_decl_branch_active :: proc(env: ^Const_Env, cd: ast.Const_Decl) -> bool {
 	return cv.bool_value != cd.when_neg
 }
 
+// when_guarded_universe_type returns the Universe type a when-guarded
+// declaration shadows: the packages rewriter scopes main-package declarations
+// of builtin type names as `name$main0`, so `int$main0` shadows `int`.
+@(private)
+when_guarded_universe_type :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
+	idx := strings.index_byte(name, '$')
+	if idx <= 0 {
+		return types.INVALID, false
+	}
+	if id, ok := builtin_type_id_from_name(tt, name[:idx]); ok {
+		return id, true
+	}
+	return types.INVALID, false
+}
+
+// when_alias_other_branch_active reports whether another declaration of the
+// same name could be the selected branch of its when-group. Conservative: an
+// unevaluable condition counts as active.
+@(private)
+when_alias_other_branch_active :: proc(file: ^ast.File, candidates: []int, cd: ^ast.Const_Decl, env: ^Const_Env) -> bool {
+	for ci in candidates {
+		other := &file.consts[ci]
+		if other == cd || other.name != cd.name {
+			continue
+		}
+		if other.when_cond == nil || const_decl_branch_active(env, other^) {
+			return true
+		}
+	}
+	return false
+}
+
 @(private)
 eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bounds_check {
 	changed := false
@@ -41318,6 +41350,18 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 						cd := &file.consts[ci_ac2]
 						if _, already := types.lookup_alias(&program.types, cd.name); already {
 							continue
+						}
+						if cd.when_cond != nil {
+							// A when-guarded shadow of a Universe type name: only the
+							// branch selected by its when-group may register the declared
+							// type. With no selected branch the builtin stays visible
+							// (the group activation registers the chosen branch later).
+							if fallback, fb_ok := when_guarded_universe_type(&program.types, cd.name); fb_ok && !const_decl_branch_active(&when_env, cd^) {
+								if !when_alias_other_branch_active(file, alias_candidates[:], cd, &when_env) {
+									types.add_alias(&program.types, cd.name, fallback)
+								}
+								continue
+							}
 						}
 						cur_infos := len(program.types.infos)
 						if alias_tried_at[cand_pos] == cur_infos {
