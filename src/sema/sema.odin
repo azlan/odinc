@@ -39271,6 +39271,25 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 }
 
 @(private)
+expr_contains_or_break :: proc(e: ^checked.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Or_Break {
+		return true
+	}
+	if expr_contains_or_break(e.left) || expr_contains_or_break(e.right) || expr_contains_or_break(e.low) || expr_contains_or_break(e.high) {
+		return true
+	}
+	for a in e.args {
+		if expr_contains_or_break(a) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
 stmt_contains_own_break :: proc(stmts: []^checked.Stmt, label: string) -> bool {
 	for bs in stmts {
 		if bs == nil {
@@ -39289,6 +39308,15 @@ stmt_contains_own_break :: proc(stmts: []^checked.Stmt, label: string) -> bool {
 		case .Block, .If:
 			if stmt_contains_own_break(bs.body, label) { return true }
 			if stmt_contains_own_break(bs.else_body, label) { return true }
+		case .Expr:
+			// `or_break` exits the enclosing loop too (the reference tracks it
+			// through the expression's viral flags).
+			if expr_contains_or_break(bs.expr) { return true }
+		case .Assign, .Multi_Assign:
+			if expr_contains_or_break(bs.expr) || expr_contains_or_break(bs.lhs) { return true }
+			for e in bs.exprs {
+				if expr_contains_or_break(e) { return true }
+			}
 		}
 		if bs.cases != nil {
 			for cs in bs.cases {

@@ -1798,6 +1798,17 @@ main :: proc() -> int {
 	return f(1)
 }'
 
+# A `for {}` loop left through `or_break` is not terminating: the procedure
+# still needs a return after it.
+expect_reject missing_return_or_break "missing return" 'package main
+f :: proc() -> (int, bool) { return 42, false }
+g :: proc() -> int {
+	for {
+		_ = f() or_else (f() or_break)
+	}
+}
+main :: proc() { _ = g() }'
+
 build_and_run stack_arguments_eight_ints 36 'package main
 sum8 :: proc(a, b, c, d, e, f, g, h: int) -> int { return a + b + c + d + e + f + g + h }
 main :: proc() -> int { return sum8(1, 2, 3, 4, 5, 6, 7, 8) }'
