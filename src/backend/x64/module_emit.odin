@@ -9513,6 +9513,20 @@ emit_simd_permute :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	}
 	lea_r64_m64(e, .RAX, .RBP, -i32(out_off))
 }
+
+// emit_f16_simd_lane loads lane `off` of the f16 vector whose base address is
+// in the stack slot at `base_slot` and widens it to f32 bits in `xmm`. The
+// f16->f32 helper clobbers r8-r11, so the vector base is kept in a stack slot
+// instead of a register while it runs.
+@(private)
+emit_f16_simd_lane :: proc(p: ^Proc_Builder, xmm: Xmm, base_slot: int, off: i32) {
+	e := &p.m.e
+	mov_r64_m64(e, .RAX, .RBP, -i32(base_slot))
+	movzx_r64_m16(e, .RAX, .RAX, off)
+	emit_f16_to_f32_bits_rax(p)
+	movd_xmm_r32(e, xmm, .RAX)
+}
+
 @(private)
 emit_simd_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
@@ -9536,11 +9550,25 @@ emit_simd_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	if (expr.binary_op == .Eq || expr.binary_op == .Ne || expr.binary_op == .Lt || expr.binary_op == .Le || expr.binary_op == .Gt || expr.binary_op == .Ge) && types.kind_of(tt, expr.type) == .Simd {
 		elem_size := types.size_of(tt, elem)
 		out_off := alloc_temp(p, size)
+		// f16 lanes widen to f32 for the compare; the conversion clobbers
+		// r8/r9, so the operand bases move to stack slots first.
+		left_slot, right_slot: int
+		if elem_kind == .F16 {
+			left_slot = alloc_temp(p, 8)
+			right_slot = alloc_temp(p, 8)
+			mov_m64_r64(e, .RBP, -i32(left_slot), .R8)
+			mov_m64_r64(e, .RBP, -i32(right_slot), .R9)
+		}
 		for off := 0; off < size; off += elem_size {
-			if elem_kind == .F32 || elem_kind == .F64 {
+			if elem_kind == .F32 || elem_kind == .F64 || elem_kind == .F16 {
 				is64 := elem_kind == .F64
-				emit_load_complex_part(e, is64, .XMM0, .R8, i32(off))
-				emit_load_complex_part(e, is64, .XMM1, .R9, i32(off))
+				if elem_kind == .F16 {
+					emit_f16_simd_lane(p, .XMM0, left_slot, i32(off))
+					emit_f16_simd_lane(p, .XMM1, right_slot, i32(off))
+				} else {
+					emit_load_complex_part(e, is64, .XMM0, .R8, i32(off))
+					emit_load_complex_part(e, is64, .XMM1, .R9, i32(off))
+				}
 				if is64 { ucomisd_xmm_xmm(e, .XMM0, .XMM1) } else { ucomiss_xmm_xmm(e, .XMM0, .XMM1) }
 				true_l := new_label(p)
 				false_l := new_label(p)
@@ -9617,11 +9645,25 @@ emit_simd_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		elem_size := types.size_of(tt, elem)
 		not_equal := new_label(p)
 		end_label := new_label(p)
+		// See the mask path above: f16 lanes widen to f32 and the conversion
+		// clobbers r8/r9, so the bases live in stack slots.
+		left_slot, right_slot: int
+		if elem_kind == .F16 {
+			left_slot = alloc_temp(p, 8)
+			right_slot = alloc_temp(p, 8)
+			mov_m64_r64(e, .RBP, -i32(left_slot), .R8)
+			mov_m64_r64(e, .RBP, -i32(right_slot), .R9)
+		}
 		for off := 0; off < size; off += elem_size {
-			if elem_kind == .F32 || elem_kind == .F64 {
+			if elem_kind == .F32 || elem_kind == .F64 || elem_kind == .F16 {
 				is64 := elem_kind == .F64
-				emit_load_complex_part(e, is64, .XMM0, .R8, i32(off))
-				emit_load_complex_part(e, is64, .XMM1, .R9, i32(off))
+				if elem_kind == .F16 {
+					emit_f16_simd_lane(p, .XMM0, left_slot, i32(off))
+					emit_f16_simd_lane(p, .XMM1, right_slot, i32(off))
+				} else {
+					emit_load_complex_part(e, is64, .XMM0, .R8, i32(off))
+					emit_load_complex_part(e, is64, .XMM1, .R9, i32(off))
+				}
 				if is64 { ucomisd_xmm_xmm(e, .XMM0, .XMM1) } else { ucomiss_xmm_xmm(e, .XMM0, .XMM1) }
 				emit_jcc(p, .NE, not_equal)
 				emit_jcc(p, .P, not_equal)
