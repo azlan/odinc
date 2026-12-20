@@ -695,10 +695,12 @@ soa_col_offsets :: proc(l: ^Lowerer, soa_id: types.ID, cap: Value_ID) -> (offs: 
 	offs = make([]Value_ID, ncols)
 	offs_buf := alloca_raw(&l.b, max(ncols, 1) * 8, 8)
 	// The loop state (running offset, inner index, stagger start) stays in
-	// memory: the retry edge carries the start unchanged, and promoting it
-	// would build a self-referential phi that the pass pipeline's SSA
-	// construction does not simplify. One indexed access keeps the slots as
-	// memory (the offsets buffer below is indexed for the same reason).
+	// memory: promoting the running offset miscompiles the staggered layout
+	// under the SSA backend (soa_columns_staggered fails with both
+	// allocators), and the retry edge carries the offset unchanged - the
+	// self-referential phi shape trivial-phi elimination in mem2reg cannot
+	// fold. One indexed access keeps the slots as memory (the offsets buffer
+	// below is indexed for the same reason).
 	state := alloca_raw(&l.b, 24, 8)
 	rcx_slot := state
 	j_slot := field_ptr(&l.b, state, 8, types.add_pointer(l.tt, types.INT))
