@@ -2237,12 +2237,28 @@ type_is_simple_compare_rec :: proc(tt: ^types.Table, tid_in: types.ID, depth: in
 	case .Array, .Simd, .Matrix:
 		return type_is_simple_compare_rec(tt, types.elem_of(tt, tid), depth + 1, allow_float)
 	case .Struct:
-		for fld_s in types.struct_data(tt, tid).fields {
+		// A `#simple` struct promises its fields are simple-comparable, so its
+		// bytes (padding included) can be compared/hashed raw. #soa columns can
+		// have padding between them and are never raw-compared.
+		sd := types.struct_data(tt, tid)
+		if types.kind_of(tt, tid) == .Struct && sd.is_simple {
+			return true
+		}
+		for fld_s in sd.fields {
 			if !type_is_simple_compare_rec(tt, fld_s.type, depth + 1, allow_float) {
 				return false
 			}
 		}
 		return true
+	case .Union:
+		ud := types.union_data(tt, tid)
+		for v in ud.variants {
+			if !type_is_simple_compare_rec(tt, v, depth + 1, allow_float) {
+				return false
+			}
+		}
+		// A single-variant union is the only union that is simple compare.
+		return len(ud.variants) == 1
 	}
 	return false
 }
@@ -16844,6 +16860,21 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 	data.complete = true
 	data.is_raw_union = sd.is_raw_union
 	data.is_packed = sd.is_packed
+	// `#simple` promises every field is at least nearly-simple-compare
+	// (memcmp-able, floats allowed). On success the struct compares and hashes
+	// as raw bytes, padding included; on failure it falls back to the ordinary
+	// field-wise behaviour. The error is reported by the final-pass check in
+	// check_file, since trial layouts use a scratch diagnostic list.
+	if sd.is_simple {
+		simple_ok := true
+		for f in data.fields {
+			if !type_is_simple_compare_rec(env.tt, f.type, 0, true) {
+				simple_ok = false
+				break
+			}
+		}
+		data.is_simple = simple_ok
+	}
 	info := types.info_of(env.tt, id)
 	info.size = size
 	info.align = max_align
@@ -17258,6 +17289,24 @@ compute_generic_struct_layout :: proc(tt: ^types.Table, tmpl: ^types.Generic_Str
 	data.complete = ok && complete
 	data.is_raw_union = tmpl.is_raw_union
 	data.is_packed = tmpl.is_packed
+	// `#simple` is validated once the specialization's fields are all
+	// resolved; a partial specialization revalidates on the next layout.
+	if tmpl.is_simple && ok && complete {
+		for f, i in data.fields {
+			if !type_is_simple_compare_rec(tt, f.type, 0, true) {
+				pos := 0
+				if i < len(tmpl.fields) {
+					pos = tmpl.fields[i].name_pos
+				}
+				diag.add(diags, pos, "'struct #simple' requires all fields to be at least 'nearly simple compare', got %s", types.name_of(tt, f.type))
+				// Fail the type so the diagnostic is never dropped by a
+				// speculative instantiation with a scratch diagnostic list.
+				ok = false
+				break
+			}
+		}
+		data.is_simple = ok
+	}
 	data.align_override = tmpl.align_val if !tmpl.is_packed else 0
 	info := types.info_of(tt, id)
 	info.size = size
@@ -20697,12 +20746,28 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		data.complete = all_complete
 		data.is_raw_union = te.struct_raw_union
 		data.is_packed = te.struct_packed
+		// `#simple` on an anonymous struct: same promise and fallback as a
+		// named one (see layout_struct). A bad field makes the type invalid so
+		// the diagnostic cannot be lost in a speculative resolution.
+		if te.struct_simple {
+			for f, i in data.fields {
+				if !type_is_simple_compare_rec(tt, f.type, 0, true) {
+					pos := te.pos
+					if i < len(te.anon_fields) {
+						pos = te.anon_fields[i].type_expr.pos if te.anon_fields[i].type_expr != nil else te.pos
+					}
+					diag.add(diags, pos, "'struct #simple' requires all fields to be at least 'nearly simple compare', got %s", types.name_of(tt, f.type))
+					return types.INVALID, false
+				}
+			}
+			data.is_simple = true
+		}
 		info := types.info_of(tt, id)
 		info.size = size
 		info.align = max_align
 		if all_complete {
 			shape_b := strings.builder_make()
-			fmt.sbprintf(&shape_b, "S|%v|%v|", te.struct_raw_union, te.struct_packed)
+			fmt.sbprintf(&shape_b, "S|%v|%v|%v|", te.struct_raw_union, te.struct_packed, te.struct_simple)
 			// One key memo for all fields: type_key's per-call memo rescans
 			// every named/alias entry for every field.
 			key_memo_sh := types.key_memo_init(tt)
@@ -44613,12 +44678,12 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			struct_ids[i] = types.INVALID
 			gfields := make([]types.Generic_Field, len(sd.fields))
 			for f, fi in sd.fields {
-				gfields[fi] = types.Generic_Field{name = f.name, type_expr = f.type_expr, is_using = f.is_using, is_subtype = f.is_subtype, tag = f.tag}
+				gfields[fi] = types.Generic_Field{name = f.name, name_pos = f.name_pos, type_expr = f.type_expr, is_using = f.is_using, is_subtype = f.is_subtype, tag = f.tag}
 			}
 			if !validate_struct_field_aligns(&when_env, diags, &sd) {
 				valid = false
 			}
-			append_fast(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, is_raw_union = sd.is_raw_union, is_packed = sd.is_packed, align_val = eval_align_expr(&when_env, sd.align_expr), min_field_align_val = eval_align_expr(&when_env, sd.min_field_align_expr), max_field_align_val = eval_align_expr(&when_env, sd.max_field_align_expr), poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields, where_expr = sd.where_expr})
+			append_fast(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, is_raw_union = sd.is_raw_union, is_packed = sd.is_packed, is_simple = sd.is_simple, align_val = eval_align_expr(&when_env, sd.align_expr), min_field_align_val = eval_align_expr(&when_env, sd.min_field_align_expr), max_field_align_val = eval_align_expr(&when_env, sd.max_field_align_expr), poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields, where_expr = sd.where_expr})
 			continue
 		}
 		struct_ids[i] = types.add_struct_placeholder(&program.types, sd.name)
@@ -45202,6 +45267,25 @@ types.add_alias(&program.types, cd.name, tid)
 		union_states[i] = .Unresolved
 		if !layout_union(&layout_env, i) {
 			valid = false
+		}
+	}
+	// `#simple` requires every field to be at least nearly-simple-compare
+	// (memcmp-able, floats allowed). Trial layouts use a scratch diagnostic
+	// list, so validate once the final layout is settled.
+	for &sd_s, i_s in file.structs {
+		if struct_ids[i_s] == types.INVALID || struct_states[i_s] != .Done || !sd_s.is_simple {
+			continue
+		}
+		data_s := types.struct_data(&program.types, struct_ids[i_s])
+		for f_s, fi_s in data_s.fields {
+			if !type_is_simple_compare_rec(&program.types, f_s.type, 0, true) {
+				pos_s := sd_s.name_pos
+				if fi_s < len(sd_s.fields) {
+					pos_s = sd_s.fields[fi_s].name_pos
+				}
+				diag.add(diags, pos_s, "'struct #simple' requires all fields to be at least 'nearly simple compare', got %s", types.name_of(&program.types, f_s.type))
+				valid = false
+			}
 		}
 	}
 	// Names promoted by `using` share the struct's field namespace with the

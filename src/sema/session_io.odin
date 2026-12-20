@@ -70,6 +70,7 @@ tt_data, tt_err := types.export_table(&s.program.types, true)
 		persist.put_str(w, g.name)
 		persist.put_bool(w, g.is_raw_union)
 		persist.put_bool(w, g.is_packed)
+		persist.put_bool(w, g.is_simple)
 		persist.put_int(w, g.align_val)
 		persist.put_int(w, g.min_field_align_val)
 		persist.put_int(w, g.max_field_align_val)
@@ -583,6 +584,7 @@ restore_generic_templates :: proc(s: ^Session, r: ^persist.Reader, file: ^ast.Fi
 		name := persist.get_str(r)
 		is_raw_union := persist.get_bool(r)
 		is_packed := persist.get_bool(r)
+		is_simple := persist.get_bool(r)
 		align_val := persist.get_int(r)
 		min_align := persist.get_int(r)
 		max_align := persist.get_int(r)
@@ -598,12 +600,13 @@ restore_generic_templates :: proc(s: ^Session, r: ^persist.Reader, file: ^ast.Fi
 		}
 		gfields := make([]types.Generic_Field, len(sd.fields))
 		for f, fi in sd.fields {
-			gfields[fi] = types.Generic_Field{name = f.name, type_expr = f.type_expr, is_using = f.is_using, is_subtype = f.is_subtype, tag = f.tag}
+			gfields[fi] = types.Generic_Field{name = f.name, name_pos = f.name_pos, type_expr = f.type_expr, is_using = f.is_using, is_subtype = f.is_subtype, tag = f.tag}
 		}
 		append_fast(&tt.generic_structs, types.Generic_Struct_Info{
 			name = name,
 			is_raw_union = is_raw_union,
 			is_packed = is_packed,
+			is_simple = is_simple,
 			align_val = align_val,
 			min_field_align_val = min_align,
 			max_field_align_val = max_align,
