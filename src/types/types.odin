@@ -1302,8 +1302,61 @@ union_align_up :: proc(v, a: int) -> int {
 	return ((v + a - 1) / a) * a
 }
 
+// is_internally_pointer_like mirrors the reference compiler's
+// is_type_internally_pointer_like: the type is stored as a single
+// pointer-sized word whose zero value means nil. Distinct types count as
+// their base type, like the reference's base_type.
+is_internally_pointer_like :: proc(t: ^Table, id: ID) -> bool {
+	cur := id
+	for is_distinct(t, cur) {
+		next := elem_of(t, cur)
+		if next == cur || next <= 0 {
+			return false
+		}
+		cur = next
+	}
+	#partial switch info_of(t, cur).kind {
+	case .Pointer, .Multi_Pointer, .CString, .Procedure, .Rawptr:
+		return true
+	}
+	return false
+}
+
+// union_is_tagless mirrors the reference's is_type_union_maybe_pointer: a
+// union with exactly one variant that is internally pointer-like stores no
+// tag, just the variant value (nil is the nil pointer).
+union_is_tagless :: proc(t: ^Table, id: ID) -> bool {
+	if id <= 0 || id >= ID(len(t.infos)) || t.infos[id].kind != .Union {
+		return false
+	}
+	data := union_data(t, id)
+	return len(data.variants) == 1 && is_internally_pointer_like(t, data.variants[0])
+}
+
 finalize_union_layout :: proc(t: ^Table, id: ID, max_size, max_align: int, no_nil, shared_nil: bool) {
 	data := union_data(t, id)
+	align := max_align
+	if align < 1 {
+		align = 1
+	}
+	if len(data.variants) == 1 && is_internally_pointer_like(t, data.variants[0]) {
+		// The reference elides the tag for a single pointer-like variant: the
+		// union is the variant value itself and nil is the nil pointer. It
+		// still reports the variant block size as the Type_Info tag offset.
+		size := union_align_up(max_size, align)
+		data.data_size = max_size
+		data.tag_offset = max_size
+		data.tag_size = 0
+		data.no_nil = no_nil
+		data.shared_nil = shared_nil
+		data.size = size
+		data.align = align
+		data.complete = true
+		info := info_of(t, id)
+		info.size = size
+		info.align = align
+		return
+	}
 	count := len(data.variants)
 	tag_align := 1
 	if count >= 256 {
@@ -1325,10 +1378,6 @@ finalize_union_layout :: proc(t: ^Table, id: ID, max_size, max_align: int, no_ni
 	}
 	tag_offset := union_align_up(max_size, tag_size)
 	size := tag_offset + tag_size
-	align := max_align
-	if align < 1 {
-		align = 1
-	}
 	size = union_align_up(size, align)
 	data.data_size = max_size
 	data.tag_offset = tag_offset
@@ -1345,8 +1394,15 @@ finalize_union_layout :: proc(t: ^Table, id: ID, max_size, max_align: int, no_ni
 
 union_tag_for_variant :: proc(t: ^Table, union_id: ID, variant_id: ID) -> (u64, bool) {
 	data := union_data(t, union_id)
+	tagless := len(data.variants) == 1 && is_internally_pointer_like(t, data.variants[0])
 	for v, i in data.variants {
 		if v == variant_id {
+			if tagless {
+				// The tag is not stored; backends derive it from the pointer
+				// (nil -> 0, any non-nil value -> 1). Keep the same logical
+				// numbering for comparisons, including #no_nil unions.
+				return u64(i + 1), true
+			}
 			if data.no_nil {
 				return u64(i), true
 			}
@@ -1376,6 +1432,9 @@ union_tag_for_variant :: proc(t: ^Table, union_id: ID, variant_id: ID) -> (u64, 
 				}
 			}
 			if same_sig {
+				if tagless {
+					return u64(i + 1), true
+				}
 				if data.no_nil {
 					return u64(i), true
 				}
