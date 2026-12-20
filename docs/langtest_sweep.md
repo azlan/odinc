@@ -15,7 +15,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | suite | classification | detail |
 | --- | --- | --- |
 | `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 39 the merged harness source has 5 check errors left (unroll tail arguments x2, range-loop implicit selectors x2, `#branch_location`; 9 at round 37, 82 before round 35). Round 38 fixed asm-template XMM/AVX operands, which previously marshaled as GPRs and emitted `ud2` for most SSE mnemonics; round 39 fixed asm call targets (file-private/foreign), negated memory indexes and candidate-trial diagnostics. The subset does not yet build end to end, so no pass count is quoted. |
-| `tests/issues` | **mixed** | 284 directories (round 33 re-run): 146 PASS, 76 PASS (both reject), 37 ORACLE_FAIL, 15 OUR_BUILD_FAIL, 8 SKIP, 2 DIFF (both non-defects). The full table at the end is the round-33 snapshot. |
+| `tests/issues` | **mixed** | 284 directories (round 40 re-run): 150 PASS, 74 PASS (both reject), 39 ORACLE_FAIL (odinc accepts what the oracle rejects), 11 OUR_BUILD_FAIL, 8 SKIP, 2 DIFF (both non-defects). The full table at the end is the round-40 snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
 | `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
@@ -685,6 +685,62 @@ The 2 remaining DIFFs are the same non-defects as before: `test_issue_8819`
 (the oracle crashes, odinc rejects with a diagnostic) and
 `test_issue_udivmod128_zero_divisor` (both crash, undefined behaviour).
 
+### Round 40 (tests/issues re-sweep: 108 -> 150 PASS)
+
+Full re-run of all 284 `tests/issues` directories (each merged into one
+program, built and run under odinc and the oracle, outputs compared). The
+round-16 snapshot had 108 PASS / 53 OUR_BUILD_FAIL; the sweep now has 150 PASS,
+74 PASS (both reject) and 11 OUR_BUILD_FAIL. The remaining 11 are singletons:
+
+- `test_issue_7167`: a multi-value call as a non-variadic argument
+  (`fmt.printf(filepath.join({}))`).
+- `test_issue_7490`: `intrinsics.concatenate` over nested array arguments.
+- `test_issue_7700`: `#soa` constant fields feeding `expect_value`.
+- `test_issue_decl_order`: a constant aliasing a foreign import name
+  (`lib :: lib_`).
+- `test_issue_disabled_proc_value`: `rawptr(assert)` as a global initializer.
+- `test_issue_global_when_shadowing`: a `when`-shadowed builtin (a
+  `-vet-when-shadowing` case the harness does not pass `-vet` for).
+- `test_issue_poly_proc_dollar_param`: proc-group dispatch with a consumed
+  poly proc argument.
+- `test_issue_procedure_of_specialized`: a constant specialized procedure
+  value in a struct field.
+- `test_issue_split_globals`: initialization order of globals across packages.
+- `test_issue_type_info_variant_shim`: the deprecated
+  `Type_Info.variant.(T)` value assertion (duplicate anon-union identity).
+- `test_range_snapshot`: assignment to a `for &v` variable over a
+  `#soa[dynamic]` pointer.
+
+The 2 DIFFs are non-defects: `test_issue_udivmod128_zero_divisor` (both crash,
+undefined behaviour) and `test_issue_8819` (the oracle crashes, odinc rejects
+with a diagnostic).
+
+Main fixed causes along the way (each minimized against the oracle):
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 99 | `A :: struct { using b: ^B }`, `a.y` with `y` in `B` | promotion only recursed into struct fields, and the selector built one flat offset | promote through pointer fields by building the full field chain (with a cycle guard); the `using` parameter scope lookup and struct-to-field conversions follow the same chain |
+| 100 | `min(1, 2.5)`, `clamp(3, 0.5, 2)`, `min("b", "a")` | every argument was coerced to the first argument's type; the backend compared string min/max as pointers | unify argument types pairwise (untyped constants convert); lexicographic string min/max |
+| 101 | `import "vendor:vulkan"` with a package-level `DWORD` | package flattening did not rewrite the anonymous `bit_field` backing type | rewrite `anon_bit_backing` and the bit widths |
+| 102 | `A :: [3]int; X :: A(1)`, `M :: matrix[2,2]f32; I :: M(1)`, `U: union{S} : S{}` | array/struct/simd/soa constant conversions were missing; matrix broadcast instead of diagonal; a typed empty literal zeroed the union | accept those targets, build the diagonal, select the variant |
+| 103 | `g: S = C` with `C: S : S{name = "x"}` | a global constant's byte image was copied without its runtime init descriptors | carry them (rebased), following using/#subtype fields to the reached sub-object |
+| 104 | `Callback{cast(proc "c" ())p}`, `Raw{p = cast(rawptr)p}` | proc values in aggregate global initializers were only accepted as bare idents | unwrap conversions to a proc index; rawptr fields get a proc-value descriptor |
+| 105 | `$f: $F`, `$f: proc(...)` forwarding | `$f: $F` was not counted/mapped as an argument and dropped as a local; a proc-typed `$param` was consumed by the explicit-typeid pass; `f(...)` resolved as a conversion | treat both as value parameters; resolve `f(...)` through the string substitution |
+| 106 | `transmute(bool)2 == true`, `switch` on it | eq/ne compared raw payloads, switch compared the tag with 1 | bool and b8-family eq/ne/switch compare truthiness |
+| 107 | `any(1)`, `cast(any)X` | `any` was not a conversion target | box the value like an implicit `any` conversion |
+| 108 | `x :: asm { a, b }`, `foreign { f :: proc "odin" () --- }`, `proc "naked"` | asm groups were not lowered; foreign procs were forced contextless; naked procs were contextful | lower asm groups as proc groups; foreign procs default to `"c"` but keep `"odin"`; naked is contextless |
+| 109 | `libc.atexit` | glibc's libc.so.6 does not export `atexit` (it is in libc_nonshared.a) | link libc_nonshared.a and define `__dso_handle` |
+| 110 | `test_s{case0(), 3, 4, 5}` with `case0() -> (u64, u64)` | struct literals counted a multi-value call as one element | multi-value expansion in positional struct literals |
+| 111 | `Array :: struct($T: typeid, $N: int)` nested in a body | `collect_struct_poly_names` replaced the declared poly names | merge instead of replace |
+| 112 | `g :: f` with a nested proc `f` | the hoisted constant referenced the body-local alias | rewrite nested proc references in hoisted constants |
+| 113 | `U :: union{P, int}; []U{f}` with `P :: proc() -> int` | a proc value matched a proc-type variant only by exact type id | match procedure variants by signature |
+| 114 | `f: proc "contextless" (^Base, int) -> i32 = derived_value`, `foo->foo()` | procedure parameter types had to be identical; an arrow-call receiver could not take the address of a value | `proc_assignable` accepts pointer parameters that reach the expected type through offset-zero using/#subtype fields; arrow calls take the receiver's address |
+| 115 | `$f: Callback_i32`, `$f: $F` | a named proc type / bare poly type parameter was neither counted nor mapped as an argument | treat them as value parameters |
+| 116 | `f: type_of(double_int)` in a struct field | struct layout runs before procedures and globals are registered | resolve `type_of(value)` operands from the parsed AST into the type table's scoped expression values |
+| 117 | `g := proc() {}` default parameter | the hoisted literal is not registered yet while signatures resolve | read its type from the AST signature |
+| 118 | `f := some_proc; f(...)` with a wider declared proc type | the local was aliased to the procedure, bypassing the declared type | alias only when the type is identical |
+| 119 | generic proc value with an expected proc type | the first mismatching parameter stopped expected-type inference | keep inferring the other parameters; the final coercion validates |
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where
@@ -701,6 +757,9 @@ type), plus the three asm cases, `test_issue_7853`, `test_issue_7889`,
 
 Current sweep (round 33): 146 PASS, 76 PASS (both reject), 15 OUR_BUILD_FAIL,
 37 ORACLE_FAIL, 8 SKIP and 2 DIFF, neither an odinc defect:
+
+Current sweep (round 40): 150 PASS, 74 PASS (both reject), 11 OUR_BUILD_FAIL,
+39 ORACLE_FAIL, 8 SKIP and 2 DIFF, neither an odinc defect:
 
 - `test_issue_udivmod128_zero_divisor`: both crash on the zero divisor (odinc
   SIGFPE 136, oracle SIGILL 132 from `ud2`) - undefined behaviour.
@@ -724,6 +783,8 @@ is not part of official CI.
 
 Columns: directory, driver mode (`prog` = own main, `test` = @(test) procs,
 `check` = build only), classification, first diagnostic. Round-33 snapshot.
+
+`check` = build only), classification, first diagnostic. Round-40 snapshot.
 
 | directory | mode | classification | detail |
 | --- | --- | --- | --- |
@@ -762,6 +823,8 @@ Columns: directory, driver mode (`prog` = own main, `test` = @(test) procs,
 | test_issue_2959_errors | prog | PASS(both reject) | -  |
 | test_issue_2959 | prog | PASS | exit 0 |
 | test_issue_2975 | prog | OUR_BUILD_FAIL | /var/tmp/langtest_issues/test_issue_2975/src/merged.odin:23:18: error: type_of requires a type name |
+
+| test_issue_2975 | prog | PASS | exit 0 |
 | test_issue_3435 | test | PASS | exit 0 |
 | test_issue_3443 | prog | PASS(both reject) | -  |
 | test_issue_3973 | prog | PASS(both reject) | -  |
@@ -791,6 +854,8 @@ Columns: directory, driver mode (`prog` = own main, `test` = @(test) procs,
 | test_issue_6396 | test | PASS | exit 0 |
 | test_issue_6401 | prog | ORACLE_FAIL | /var/tmp/langtest_issues/test_issue_6401/src/merged.odin(10:12) Error: 	Wrapper($T=B) refers to  |
 | test_issue_6419 | test | OUR_BUILD_FAIL | /var/tmp/langtest_issues/test_issue_6419/src/merged.odin:18:35: error: cannot infer type of parameter 'undo_proc' from its default value; add an ex... |
+
+| test_issue_6419 | test | PASS | exit 0 |
 | test_issue_6484 | check | PASS | exit 0 |
 | test_issue_6594 | prog | PASS(both reject) | -  |
 | test_issue_6621 | prog | PASS(both reject) | -  |
@@ -897,6 +962,8 @@ Columns: directory, driver mode (`prog` = own main, `test` = @(test) procs,
 | test_issue_asm_deferred_errors | prog | ORACLE_FAIL | /var/tmp/langtest_issues/test_issue_asm_deferred_errors/src/merged.odin(13:50) Error: Unknown mnemonic for this target platform: frobnicate  |
 | test_issue_asm_doc_category | check | PASS | exit 0 |
 | test_issue_asm_keyword_mnemonic | prog | PASS | exit 0 |
+
+| test_issue_asm_keyword_mnemonic | prog | PASS | exit 139 |
 | test_issue_asm_named_register_clobbers | test | PASS | exit 0 |
 | test_issue_asm_pinned_clobbers | test | PASS | exit 0 |
 | test_issue_asm_shift_cl_errors | prog | ORACLE_FAIL | /var/tmp/langtest_issues/test_issue_asm_shift_cl_errors/src/merged.odin(16:2) Error: 'shr' operands nearly matched the expected encoding forms  |
@@ -915,6 +982,8 @@ Columns: directory, driver mode (`prog` = own main, `test` = @(test) procs,
 | test_issue_decl_order | test | OUR_BUILD_FAIL | /var/tmp/langtest_issues/test_issue_decl_order/src/merged.odin:86:8: error: 'lib_' is not a compile-time constant |
 | test_issue_define_config_errors | check | PASS | exit 0 |
 | test_issue_define_config | test | PASS | exit 0 |
+
+| test_issue_define_config | test | PASS | exit 1 |
 | test_issue_disabled_proc_value | test | OUR_BUILD_FAIL | /var/tmp/langtest_issues/test_issue_disabled_proc_value/src/merged.odin:18:25: error: 'assert' is not a compile-time constant |
 | test_issue_distinct_constraint | test | PASS | exit 0 |
 | test_issue_dwarf_nocall | prog | PASS | exit 0 |
@@ -936,6 +1005,8 @@ Columns: directory, driver mode (`prog` = own main, `test` = @(test) procs,
 | test_issue_global_address_of_literal | test | PASS | exit 0 |
 | test_issue_global_proc_lits | test | PASS | exit 0 |
 | test_issue_global_when_cycle_accepted | test | OUR_BUILD_FAIL | /var/tmp/langtest_issues/test_issue_global_when_cycle_accepted/src/merged.odin:50:1: error: argument 1 to '__pkg2$copy_slice_raw' has type [^]u8, e... |
+
+| test_issue_global_when_cycle_accepted | test | PASS | exit 0 |
 | test_issue_global_when_cycle_ambiguous | check | PASS(both reject) | -  |
 | test_issue_global_when_cycle | check | PASS(both reject) | -  |
 | test_issue_global_when_order | test | PASS | exit 0 |
@@ -956,6 +1027,8 @@ Columns: directory, driver mode (`prog` = own main, `test` = @(test) procs,
 | test_issue_packed_field_by_value | test | PASS | exit 0 |
 | test_issue_paren_poly_callee | test | PASS | exit 0 |
 | test_issue_poly_proc_dollar_param | test | OUR_BUILD_FAIL | /var/tmp/langtest_issues/test_issue_poly_proc_dollar_param/src/merged.odin:142:2: error: cannot initialize 'f' of type proc with value of type proc |
+
+| test_issue_poly_proc_dollar_param | test | OUR_BUILD_FAIL | /var/tmp/langtest_issues/test_issue_poly_proc_dollar_param/src/merged.odin:117:50: error: argument 1 to 'apply_with_arg$file0' has type i16, expect... |
 | test_issue_poly_proc_value | prog | PASS(both reject) | -  |
 | test_issue_poly_record_unspecialized_field | prog | PASS(both reject) | -  |
 | test_issue_poly_recursion_limit | prog | PASS(both reject) | -  |
@@ -965,7 +1038,7 @@ Columns: directory, driver mode (`prog` = own main, `test` = @(test) procs,
 | test_issue_proc_constant_instantiation | test | PASS | exit 0 |
 | test_issue_procedure_of_specialized | test | OUR_BUILD_FAIL | /var/tmp/langtest_issues/test_issue_procedure_of_specialized/src/merged.odin:31:12: error: type_of requires a type name |
 | test_issue_soa_column_escape | prog | PASS(both reject) | -  |
-| test_issue_soa_column_not_addressable | prog | PASS(both reject) | -  |
+| test_issue_soa_column_not_addressable | prog | ORACLE_FAIL | /var/tmp/langtest_issues/test_issue_soa_column_not_addressable/src/merged.odin(20:9) Error: Cannot take the column 'c.x' of an #soa array, value is... |
 | test_issue_soa_conversion_errors | prog | PASS(both reject) | -  |
 | test_issue_soa_dynamic_literal | prog | PASS(both reject) | -  |
 | test_issue_soa_field_unroll | prog | ORACLE_FAIL | /var/tmp/langtest_issues/test_issue_soa_field_unroll/src/merged.odin(16:19) Error: Cannot iterate over 'array.x' of type '[]f32' in an '#unroll for... |
@@ -974,6 +1047,10 @@ Columns: directory, driver mode (`prog` = own main, `test` = @(test) procs,
 | test_issue_soa_slice_escape | prog | PASS(both reject) | -  |
 | test_issue_soa_split_address | prog | PASS(both reject) | -  |
 | test_issue_soa_split_errors | prog | ORACLE_FAIL | /var/tmp/langtest_issues/test_issue_soa_split_errors/src/merged.odin(21:13) Error: '#soa_split' cannot be applied to the field 'a' of type 'f32', e... |
+
+| test_issue_soa_slice_escape | prog | ORACLE_FAIL | /var/tmp/langtest_issues/test_issue_soa_slice_escape/src/merged.odin(22:9) Error: It is unsafe to return 'a[:]' from a procedure, as it refers to t... |
+| test_issue_soa_split_address | prog | ORACLE_FAIL | /var/tmp/langtest_issues/test_issue_soa_split_address/src/merged.odin(27:6) Error: Cannot take the pointer address of 's[0].v' which is a '#soa_spl... |
+| test_issue_soa_split_errors | prog | PASS(both reject) | -  |
 | test_issue_split_globals | test | OUR_BUILD_FAIL | /var/tmp/langtest_issues/test_issue_split_globals/src/merged.odin:16:18: error: operator requires 'int' operands, got int and <invalid> |
 | test_issue_statics_across_modules | test | PASS | exit 0 |
 | test_issue_swizzle_multi_assign | test | PASS | exit 0 |
@@ -981,6 +1058,8 @@ Columns: directory, driver mode (`prog` = own main, `test` = @(test) procs,
 | test_issue_sysv_wide_vectors | test | PASS(both reject) | -  |
 | test_issue_type_info_variant_shim_duplicate | check | ORACLE_FAIL | /var/tmp/langtest_issues/test_issue_type_info_variant_shim_duplicate/src/merged.odin(16:7) Error: Duplicate type case 'runtime.Type_Info_Struct'  |
 | test_issue_type_info_variant_shim | test | OUR_BUILD_FAIL | /var/tmp/langtest_issues/test_issue_type_info_variant_shim/src/merged.odin:122:18: error: cannot type assert anon_union_11 to __pkg1$Type_Info_Stru... |
+
+| test_issue_type_info_variant_shim | test | OUR_BUILD_FAIL | /var/tmp/langtest_issues/test_issue_type_info_variant_shim/src/merged.odin:93:14: error: type __pkg1$Type_Info_Struct is not a variant of union ano... |
 | test_issue_udivmod128_zero_divisor | test | DIFF | exit odinc=136 oracle=132 |
 | test_issue_wasi_wasm64p32_target | prog | PASS(both reject) | -  |
 | test_issue_wasm_c_vectors | prog | PASS(both reject) | -  |
@@ -995,12 +1074,17 @@ Columns: directory, driver mode (`prog` = own main, `test` = @(test) procs,
 | test_paths_load_directory_subdirs | check | PASS | exit 0 |
 | test_paths_needed | - | SKIP | no top-level .odin files |
 | test_paths_prefix_map | prog | PASS | exit 0 |
+
+| test_paths_prefix_map | prog | PASS | exit 132 |
 | test_paths_quoting | prog | ORACLE_FAIL | /var/tmp/langtest_issues/test_paths_quoting/src/merged.odin(12:1) Error: Compile time assertion: S == "a\"b\""  |
 | test_paths_resource | prog | PASS(both reject) | -  |
 | test_paths_sandbox | - | SKIP | no top-level .odin files |
 | test_paths_tempfiles | prog | PASS | exit 0 |
 | test_pr_6470 | test | OUR_BUILD_FAIL | /var/tmp/langtest_issues/test_pr_6470/src/merged.odin:36:8: error: struct 'IFoo' field 'foo' has type proc, got proc |
 | test_pr_7848 | test | PASS | exit 0 |
+
+| test_pr_6470 | test | PASS | exit 0 |
+| test_pr_7848 | test | PASS | exit 1 |
 | test_range_snapshot | test | OUR_BUILD_FAIL | /var/tmp/langtest_issues/test_range_snapshot/src/merged.odin:510:4: error: Cannot assign to 'v' |
 | test_signature_scope | prog | PASS(both reject) | -  |
 | test_unroll_by_ref_errors | prog | PASS(both reject) | -  |
