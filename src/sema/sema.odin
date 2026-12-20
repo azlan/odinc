@@ -16079,6 +16079,23 @@ nested_name_matches :: proc(tdn, call_name: string) -> bool #no_bounds_check {
 	return false
 }
 
+// local_is_nested_proc reports whether a local slot holds a nested procedure
+// declaration (a compile-time constant) rather than a procedure variable. The
+// nested procedure is hoisted to file scope with a mangled name, but the local
+// keeps the source name and the declaration position.
+@(private)
+local_is_nested_proc :: proc(c: ^Checker, loc: checked.Local) -> bool {
+	if c.ast_file == nil {
+		return false
+	}
+	for &p in c.ast_file.procs {
+		if p.pos == loc.pos && is_nested_decl_name(p.name) && nested_name_matches(p.name, loc.name) {
+			return true
+		}
+	}
+	return false
+}
+
 is_nested_decl_name :: proc(name: string) -> bool #no_bounds_check {
 	if strings_contains(name, "__odinc_nested_") {
 		return true
@@ -30792,8 +30809,13 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							}
 							// A `$` parameter takes a compile-time constant: a
 							// procedure variable is not one (the reference's
-							// Entity_Constant parameters reject it too).
-							if aval_pc.kind != .Proc_Value {
+							// Entity_Constant parameters reject it too), but a
+							// nested procedure declaration is.
+							const_proc_pc := aval_pc.kind == .Proc_Value
+							if !const_proc_pc && aval_pc.kind == .Local && aval_pc.local >= 0 && aval_pc.local < len(c.procedure.locals) {
+								const_proc_pc = local_is_nested_proc(c, c.procedure.locals[aval_pc.local])
+							}
+							if !const_proc_pc {
 								infer_ok = false
 								break
 							}

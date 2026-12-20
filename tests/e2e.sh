@@ -16419,6 +16419,28 @@ main :: proc() -> int {
 	return 0
 }'
 
+# Regression: a nested procedure declaration is a compile-time constant, so it
+# satisfies a `$f: proc(...)` parameter even though it is referenced through a
+# local slot; a procedure variable still does not (issue 5318).
+build_and_run nested_proc_const_poly_arg 20 'package main
+
+common :: proc($f: proc(i64, i64) -> i64) -> i64 { return f(16, 4) }
+
+main :: proc() -> int {
+	internal :: proc(l, r: i64) -> i64 { return l + r }
+	return int(common(internal))
+}'
+
+expect_reject poly_proc_var_not_constant "cannot infer polymorphic type arguments" 'package main
+
+common :: proc($f: proc(i64, i64) -> i64) -> i64 { return f(16, 4) }
+
+main :: proc() {
+	internal :: proc(l, r: i64) -> i64 { return l + r }
+	f := internal
+	_ = common(f)
+}'
+
 # A plain proc-typed local is never redirected to a generic template whose
 # name merely ends with the local's name (the adaptation is only for locals
 # recorded as template aliases).
