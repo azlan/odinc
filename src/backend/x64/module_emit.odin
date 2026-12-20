@@ -12222,6 +12222,11 @@ emit_soa_append :: proc(p: ^Proc_Builder, expr: ^checked.Expr, reserve_req_temp:
 	is_spread := expr.or_index == 1
 	err_temp := alloc_temp(p, 8)
 	emit_zero_bytes_at_rbp(p, -i32(err_temp), 8)
+	// The scatter below uses R12 as the destination index. R12 is
+	// callee-saved on x86-64, so preserve it for the caller: SSA-emitted
+	// code keeps long-lived values in callee-saved registers across calls.
+	r12_save := alloc_temp(p, 8)
+	mov_m64_r64(e, .RBP, -i32(r12_save), .R12)
 	stage_temps := make([dynamic]int, 0, 4)
 	defer delete(stage_temps)
 	spread_temp := 0
@@ -12325,6 +12330,7 @@ emit_soa_append :: proc(p: ^Proc_Builder, expr: ^checked.Expr, reserve_req_temp:
 		mov_r64_m64(e, .RCX, .RBP, -i32(old_len_temp))
 		sub_r64_r64(e, .RAX, .RCX)
 		bind_label(p, done_l)
+		mov_r64_m64(e, .R12, .RBP, -i32(r12_save))
 		return err_temp
 	}
 	if is_spread && spread_id != types.INVALID {
@@ -12553,6 +12559,7 @@ emit_soa_append :: proc(p: ^Proc_Builder, expr: ^checked.Expr, reserve_req_temp:
 	mov_r64_m64(e, .RCX, .RBP, -i32(old_len_temp))
 	sub_r64_r64(e, .RAX, .RCX)
 	bind_label(p, done_l)
+	mov_r64_m64(e, .R12, .RBP, -i32(r12_save))
 	return err_temp
 }
 
