@@ -7042,15 +7042,9 @@ emit_c_va_start :: proc(p: ^Proc_Builder, call: ^checked.Expr) {
 	emit_va_float :: proc(p2: ^Proc_Builder, block_slot2, fp_slot2, ov_slot2, src_slot2, dst_slot2, next_l2: int, fkind: int) {
 		e2 := &p2.m.e
 		ovf_l := new_label(p2)
-		mov_r64_m64(e2, .RAX, .RBP, -i32(fp_slot2))
-		cmp_r64_imm32(e2, .RAX, 8)
-		emit_jcc(p2, .AE, ovf_l)
-		mov_r64_m64(e2, .RCX, .RBP, -i32(block_slot2))
-		mov_r64_m64(e2, .RDX, .RBP, -i32(fp_slot2))
-		shl_r64_imm8(e2, .RDX, 4)
-		add_r64_r64(e2, .RCX, .RDX)
-		add_r64_imm32(e2, .RCX, 48)
-		mov_m64_r64(e2, .RBP, -i32(dst_slot2), .RCX)
+		// The double a va_arg consumer reads (the C default promotion), loaded
+		// once for both destinations: the register save area and the overflow
+		// area keep the same promoted value.
 		mov_r64_m64(e2, .RAX, .RBP, -i32(src_slot2))
 		if fkind == 4 {
 			movsd_xmm_m64(e2, .XMM0, .RAX, 0)
@@ -7063,14 +7057,28 @@ emit_c_va_start :: proc(p: ^Proc_Builder, call: ^checked.Expr) {
 			movd_xmm_r32(e2, .XMM0, .RAX)
 			cvtss2sd_xmm_xmm(e2, .XMM0, .XMM0)
 		}
-		mov_r64_m64(e2, .RCX, .RBP, -i32(dst_slot2))
+		mov_r64_m64(e2, .RAX, .RBP, -i32(fp_slot2))
+		cmp_r64_imm32(e2, .RAX, 8)
+		emit_jcc(p2, .AE, ovf_l)
+		mov_r64_m64(e2, .RCX, .RBP, -i32(block_slot2))
+		mov_r64_m64(e2, .RDX, .RBP, -i32(fp_slot2))
+		shl_r64_imm8(e2, .RDX, 4)
+		add_r64_r64(e2, .RCX, .RDX)
+		add_r64_imm32(e2, .RCX, 48)
 		movsd_m64_xmm(e2, .RCX, 0, .XMM0)
 		mov_r64_m64(e2, .RAX, .RBP, -i32(fp_slot2))
 		add_r64_imm32(e2, .RAX, 1)
 		mov_m64_r64(e2, .RBP, -i32(fp_slot2), .RAX)
 		emit_jmp(p2, next_l2)
 		bind_label(p2, ovf_l)
-		emit_va_ov_copy(p2, block_slot2, ov_slot2, src_slot2, dst_slot2, 8, 8)
+		mov_r64_m64(e2, .RCX, .RBP, -i32(block_slot2))
+		add_r64_imm32(e2, .RCX, 176)
+		mov_r64_m64(e2, .RDX, .RBP, -i32(ov_slot2))
+		add_r64_r64(e2, .RCX, .RDX)
+		movsd_m64_xmm(e2, .RCX, 0, .XMM0)
+		mov_r64_m64(e2, .RAX, .RBP, -i32(ov_slot2))
+		add_r64_imm32(e2, .RAX, 8)
+		mov_m64_r64(e2, .RBP, -i32(ov_slot2), .RAX)
 		emit_jmp(p2, next_l2)
 	}
 
@@ -7257,6 +7265,7 @@ emit_c_va_arg :: proc(p: ^Proc_Builder, call: ^checked.Expr) {
 		add_r64_imm32(e, .RAX, 8)
 		mov_m64_r64(e, .RBP, -i32(ovp_slot), .RAX)
 		emit_jmp(p, done_l)
+		// Both float paths jump here; the other two shapes bind it in place.
 		bind_label(p, done_l)
 	} else if is_pair || tsize > 8 {
 		copy_n := tsize
