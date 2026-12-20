@@ -27672,7 +27672,11 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 			// the exact decimal literals.
 			#partial switch e.binary_op {
 			case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
-				if left.type == types.F64 && right.type == types.F64 && types.is_float(&c.program.types, left.type) && types.is_float(&c.program.types, right.type) {
+				is_f64_cmp := left.type == types.F64 && right.type == types.F64 && types.is_float(&c.program.types, left.type) && types.is_float(&c.program.types, right.type)
+				// The same for complex/quaternion constants: their components
+				// fold exactly, so the comparison must run on the exact values.
+				is_cq_cmp := (e.binary_op == .Eq || e.binary_op == .Ne) && (types.is_complex(&c.program.types, left.type) || types.is_quaternion(&c.program.types, left.type)) && (types.is_complex(&c.program.types, right.type) || types.is_quaternion(&c.program.types, right.type))
+				if is_f64_cmp || is_cq_cmp {
 					saved_nd_cmp := len(c.diags.items)
 					if cv_cmp, cv_cmp_ok := const_eval_expr(c.const_env, e, false); cv_cmp_ok && cv_cmp.type == types.BOOL {
 						resize(&c.diags.items, saved_nd_cmp)
