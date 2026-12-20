@@ -1534,6 +1534,37 @@ const_may_be_type_alias :: proc(e: ^ast.Expr) -> bool {
 	return false
 }
 
+// retry_alias_candidates registers the const type aliases that can now be
+// resolved: a const alias to a type whose layout was completed later (e.g.
+// `type_merge` of two unions) becomes usable under its declared name. Returns
+// true when at least one alias was added.
+@(private)
+retry_alias_candidates :: proc(file: ^ast.File, alias_candidates: []int, tt: ^types.Table, env: ^Const_Env) -> bool {
+	changed := false
+	pending := true
+	for pass in 0 ..< len(file.consts) + 1 {
+		if !pending {
+			break
+		}
+		pending = false
+		for ci in alias_candidates {
+			cd := &file.consts[ci]
+			if _, already := types.lookup_alias(tt, cd.name); already {
+				continue
+			}
+			scratch: diag.List
+			tid, tid_ok := const_decl_type_id(tt, cd, &scratch, env)
+			diag.destroy(&scratch)
+			if tid_ok && tid != types.INVALID && tid != types.VOID {
+				types.add_alias(tt, cd.name, tid)
+				pending = true
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
 @(private)
 merged_union_type :: proc(tt: ^types.Table, u_id, v_id: types.ID, diags: ^diag.List, pos: int) -> (types.ID, bool) {
 	u_base := u_id
@@ -1561,38 +1592,53 @@ merged_union_type :: proc(tt: ^types.Table, u_id, v_id: types.ID, diags: ^diag.L
 	if u_base == v_base {
 		return u_base, true
 	}
+	if !ud1.complete || !ud2.complete {
+		// The operands' layouts are not final yet: this runs while resolving
+		// constants, before the union layout phase fills the variants. Defer
+		// (a later alias attempt after layouts re-evaluates and succeeds)
+		// instead of caching a merge of empty unions.
+		return types.INVALID, false
+	}
+	// Layout queries below can intern types and grow tt.unions, which would
+	// invalidate ud1/ud2 (pointers into it) and a data pointer taken early.
+	// Copy the variant lists and flags out first.
+	no_nil_tm := ud1.no_nil
+	shared_nil_tm := ud1.shared_nil
+	src_variants := make([dynamic]types.ID, 0, len(ud1.variants) + len(ud2.variants))
+	defer delete(src_variants)
+	for vt in ud1.variants { append_fast(&src_variants, vt) }
+	for vt in ud2.variants { append_fast(&src_variants, vt) }
+	max_size := 0
+	max_align := 1
+	for vt in src_variants {
+		vsz := types.size_of(tt, vt)
+		valign := types.align_of(tt, vt)
+		if vsz > max_size {
+			max_size = vsz
+		}
+		if valign > max_align {
+			max_align = valign
+		}
+	}
 	merged_name := fmt.aprintf("type_merge(%s, %s)", types.name_of(tt, u_base), types.name_of(tt, v_base))
 	id := types.find_named(tt, merged_name)
 	if id == types.INVALID {
 		id = types.add_union_placeholder(tt, merged_name)
 	}
 	data := types.union_data(tt, id)
-	max_size := 0
-	max_align := 1
-	for si_tm in 0 ..< 2 {
-		src_data := ud1 if si_tm == 0 else ud2
-		for vt in src_data.variants {
-			found_vt := false
-			for existing_vt in data.variants {
-				if existing_vt == vt {
-					found_vt = true
-					break
-				}
-			}
-			if !found_vt {
-				append_fast(&data.variants, vt)
-			}
-			vsz := types.size_of(tt, vt)
-			valign := types.align_of(tt, vt)
-			if vsz > max_size {
-				max_size = vsz
-			}
-			if valign > max_align {
-				max_align = valign
+	for vt in src_variants {
+		found_vt := false
+		for existing_vt in data.variants {
+			if existing_vt == vt {
+				found_vt = true
+				break
 			}
 		}
+		if !found_vt {
+			append_fast(&data.variants, vt)
+		}
 	}
-	types.finalize_union_layout(tt, id, max_size, max_align, ud1.no_nil, ud1.shared_nil)
+	types.finalize_union_layout(tt, id, max_size, max_align, no_nil_tm, shared_nil_tm)
 	return id, true
 }
 
@@ -39947,7 +39993,8 @@ types.add_alias(&program.types, cd.name, tid)
 		for i in 0 ..< len(file.structs) {
 			if struct_states[i] == .Done { done_after += 1 }
 		}
-		if eval_ran && done_after == done_before && len(program.types.array_len_consts) == consts_len_after_eval {
+		aliases_changed := retry_alias_candidates(file, alias_candidates[:], &program.types, &when_env)
+		if eval_ran && done_after == done_before && len(program.types.array_len_consts) == consts_len_after_eval && !aliases_changed {
 			// Nothing the deterministic const evaluator could observe changed
 			// since its last run, so re-running it cannot resolve anything new.
 			break
@@ -39955,7 +40002,7 @@ types.add_alias(&program.types, cd.name, tid)
 		consts_changed := eval_array_len_consts(file, &program.types)
 		eval_ran = true
 		consts_len_after_eval = len(program.types.array_len_consts)
-		if !consts_changed && done_after == done_before {
+		if !consts_changed && done_after == done_before && !aliases_changed {
 			break
 		}
 	}
@@ -40006,26 +40053,7 @@ types.add_alias(&program.types, cd.name, tid)
 				program.types.array_len_consts[suffix3] = v3
 			}
 		}
-		pending2 := true
-		for pass2 in 0 ..< len(file.consts) + 1 {
-			if !pending2 {
-				break
-			}
-			pending2 = false
-			for ci_ac2 in alias_candidates {
-				cd := &file.consts[ci_ac2]
-				if _, already2 := types.lookup_alias(&program.types, cd.name); already2 {
-					continue
-				}
-				scratch2: diag.List
-				tid2, tid2_ok := const_decl_type_id(&program.types, cd, &scratch2, &when_env)
-				diag.destroy(&scratch2)
-				if tid2_ok && tid2 != types.INVALID && tid2 != types.VOID {
-					types.add_alias(&program.types, cd.name, tid2)
-					pending2 = true
-				}
-			}
-		}
+		_ = retry_alias_candidates(file, alias_candidates[:], &program.types, &when_env)
 	}
 	if !valid {
 		checked.destroy_program(&program)

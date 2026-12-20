@@ -5464,6 +5464,71 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A type_merge of two unions accepts conversions of their variants even
+# though the merged union's const alias resolves before the union layouts
+# finish (the merge must not cache empty variant lists).
+build_and_run type_merge_union_variant 42 'package main
+import "base:intrinsics"
+
+E1 :: enum i32 { A, B }
+E2 :: enum i32 { C, D }
+
+U1 :: union #shared_nil { E1 }
+U2 :: union #shared_nil { E2 }
+M :: intrinsics.type_merge(U1, U2)
+
+classify :: proc(m: M) -> int {
+	switch v in m {
+	case E1: return 1 + int(v)
+	case E2: return 10 + int(v)
+	}
+	return 0
+}
+
+main :: proc() -> int {
+	a := M(E1.B)
+	if classify(a) != 2 { return 1 }
+	b := M(E2.D)
+	if classify(b) != 11 { return 2 }
+	return 42
+}'
+
+# An empty `{}` is the zero value of the other operand's type, including for
+# integers and distinct integers (`socket == {}`), not a bit_set literal.
+build_and_run empty_brace_compares_zero 42 'package main
+
+T :: distinct i64
+S :: struct { a: int, b: f32 }
+
+main :: proc() -> int {
+	x: T
+	if x != {} { return 1 }
+	if !(x == {}) { return 2 }
+	s: S
+	if s != {} { return 3 }
+	y := T(5)
+	if y == {} { return 4 }
+	if !(y != {}) { return 5 }
+	return 42
+}'
+
+# type_of(value) inside an array literal's type expression resolves against
+# the live scope (the literal path primes it like a declared type).
+build_and_run array_literal_type_of_field 42 'package main
+
+S :: struct { mode: enum u8 { None, Ready }, n: int }
+
+main :: proc() -> int {
+	cases := [?]struct { state: type_of(S{}.mode), max: int }{
+		{ .None, 1 },
+		{ .Ready, 2 },
+	}
+	if len(cases) != 2 { return 1 }
+	if cases[1].state != .Ready { return 2 }
+	if cases[0].max != 1 { return 3 }
+	return 42
+}'
+
 build_and_run binding_type_switches 42 'package main
 U :: union { int, string }
 classify_any :: proc(a: any) -> int {
@@ -12812,6 +12877,24 @@ f_poly :: proc(x: $T) -> T { return x }
 
 main :: proc() -> int {
 	return foo_concrete(123, f_poly)
+}'
+
+# A plain proc-typed local is never redirected to a generic template whose
+# name merely ends with the local's name (the adaptation is only for locals
+# recorded as template aliases).
+build_and_run local_proc_not_template_alias 42 'package main
+import "core:os"
+
+map_to_endpoint :: proc(x: $T) -> T { return x }
+
+Handler :: proc(x: int) -> int
+
+take :: proc(f: Handler) -> int { return f(1) }
+
+main :: proc() {
+	endpoint :: proc(x: int) -> int { return x + 100 }
+	if take(endpoint) != 101 { os.exit(1) }
+	os.exit(42)
 }'
 
 # Regression: a record's concrete constant parameters are part of its identity
