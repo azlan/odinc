@@ -15512,6 +15512,101 @@ main :: proc() -> int {
 	pv := v.pos
 	if typeid_of(type_of(pv)) != typeid_of(#soa[]Split) { return 5 }
 	if pv[1].b != 6 { return 6 }
+# A field promoted through a `using` POINTER field keeps its indirection:
+# selection, implicit struct-to-field conversion and ^Struct upcasts.
+build_and_run using_pointer_promotion 0 'package main
+A :: struct { using b: ^B, x: int }
+B :: struct { using d: D, y: int }
+D :: struct { w: int }
+take_d :: proc(d: D) -> int { return d.w }
+main :: proc() -> int {
+	b: B
+	b.w = 5
+	a: A
+	a.b = &b
+	if a.w != 5 { return 1 }
+	if take_d(a) != 5 { return 2 }
+	p := &a
+	pd: ^D = p
+	if pd.w != 5 { return 3 }
+	return 0
+}'
+
+# min/max/clamp unify their argument types (constants convert to the other
+# operand type); strings compare lexicographically.
+build_and_run min_max_type_unification 0 'package main
+main :: proc() -> int {
+	a := min(1, 2.5)
+	if a != 1.0 { return 1 }
+	if typeid_of(type_of(a)) != f64 { return 2 }
+	b := max(-2, f32(0.25), 1)
+	if b != f32(1) { return 3 }
+	c := clamp(3, 0.5, 2)
+	if c != 2.0 { return 4 }
+	s := min("b", "a")
+	if s != "a" { return 5 }
+	return 0
+}'
+
+# Constant conversions: scalar broadcast into an array, diagonal matrix, and a
+# typed empty literal selecting its union variant.
+build_and_run constant_conversions_aggregate 0 'package main
+V :: [3]int
+X :: V(1)
+M :: matrix[2,2]f32
+I :: M(1)
+S :: struct { a: int }
+U :: union { S }
+CU: U : S{}
+main :: proc() -> int {
+	y := V{1, 1, 1}
+	if X != y { return 1 }
+	mi := M{1, 0, 0, 1}
+	if I != mi { return 2 }
+	_, ok := CU.(S)
+	if !ok { return 3 }
+	return 0
+}'
+
+# Booleans compare and switch by truthiness (any non-zero payload is true).
+build_and_run bool_truthiness_compare 0 'package main
+main :: proc() -> int {
+	two: u8 = 2
+	b := transmute(bool)two
+	if !(b == true) { return 1 }
+	if b != true { return 2 }
+	arm := 2
+	switch b {
+	case true:  arm = 1
+	case false: arm = 0
+	}
+	if arm != 1 { return 3 }
+	c := transmute(bool)u8(1)
+	if !(b == c) { return 4 }
+	return 0
+}'
+
+# any(x) and cast(any)x box the value like a variable conversion.
+build_and_run any_conversion_boxes_value 0 'package main
+X :: 5
+main :: proc() -> int {
+	g := any(1)
+	h := cast(any)X
+	a := any(1.5)
+	if a.id != typeid_of(f64) { return 1 }
+	if h.id != typeid_of(int) { return 2 }
+	if g.id != typeid_of(int) { return 3 }
+	return 0
+}'
+
+# A global initialized from a typed constant carries the constant's runtime
+# descriptors (string data) into the new global.
+build_and_run global_from_typed_constant 0 'package main
+S :: struct { name: string }
+C: S : S{name = "x"}
+g: S = C
+main :: proc() -> int {
+	if g.name != "x" { return 1 }
 	return 0
 }'
 

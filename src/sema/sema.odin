@@ -19808,7 +19808,8 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 				if dst_k_up == .Pointer {
 					// The chain may cross a `using` pointer field: build the
 					// selector chain (and take the address of the reached field).
-					if up := using_pointer_upcast(c, expr, want, 0); up != nil {
+					upu_path: [64]types.ID
+					if up := using_pointer_upcast(c, expr, want, 0, upu_path[:]); up != nil {
 						expr^ = up^
 						return true
 					}
@@ -20207,7 +20208,8 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		}
 	}
 	if types.kind_of(tt, expr.type) == .Struct {
-		if conv_use := using_field_conversion(c, expr, want, 0, false); conv_use != nil {
+		ufc_path: [64]types.ID
+		if conv_use := using_field_conversion(c, expr, want, 0, false, ufc_path[:]); conv_use != nil {
 			expr^ = conv_use^
 			return true
 		}
@@ -20224,7 +20226,8 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			src_d.pos = expr.pos
 			src_d.type = types.elem_of(tt, expr.type)
 			src_d.left = deref_d
-			if conv_d := using_field_conversion(c, src_d, want, 0, false); conv_d != nil {
+			ufc_path_d: [64]types.ID
+			if conv_d := using_field_conversion(c, src_d, want, 0, false, ufc_path_d[:]); conv_d != nil {
 				expr^ = conv_d^
 				return true
 			}
@@ -20681,7 +20684,7 @@ find_using_field_offset :: proc(tt: ^types.Table, struct_id: types.ID, target: t
 // reference: the source may be reached through a pointer at an intermediate
 // level, and each level keeps its own field offset in the selector chain.
 @(private)
-using_field_conversion :: proc(c: ^Checker, src: ^checked.Expr, want: types.ID, depth: int, src_is_ptr: bool) -> ^checked.Expr {
+using_field_conversion :: proc(c: ^Checker, src: ^checked.Expr, want: types.ID, depth: int, src_is_ptr: bool, path: []types.ID = nil) -> ^checked.Expr {
 	if depth > 64 {
 		return nil
 	}
@@ -20694,6 +20697,16 @@ using_field_conversion :: proc(c: ^Checker, src: ^checked.Expr, want: types.ID, 
 	src_t = strip_distinct_id(&c.program.types, src_t)
 	if types.kind_of(&c.program.types, src_t) != .Struct {
 		return nil
+	}
+	// A struct reached again on the same path is a cycle: a match below it
+	// would select a chain through the cycle instead of a direct field.
+	for pi_pc in 0 ..< depth {
+		if path != nil && pi_pc < len(path) && path[pi_pc] == src_t {
+			return nil
+		}
+	}
+	if path != nil && depth < len(path) {
+		path[depth] = src_t
 	}
 	for field_use in types.struct_data(&c.program.types, src_t).fields {
 		if !field_use.is_using && !field_use.is_subtype {
@@ -20718,7 +20731,7 @@ using_field_conversion :: proc(c: ^Checker, src: ^checked.Expr, want: types.ID, 
 			out.type = want
 			return out
 		}
-		if r := using_field_conversion(c, step, want, depth + 1, is_ptr); r != nil {
+		if r := using_field_conversion(c, step, want, depth + 1, is_ptr, path); r != nil {
 			return r
 		}
 	}
@@ -20729,7 +20742,7 @@ using_field_conversion :: proc(c: ^Checker, src: ^checked.Expr, want: types.ID, 
 // loads: ^A{using b: ^B}, B{using d: D} coerces to ^D as &a.b.d, which a flat
 // offset cannot express. Returns nil when the target is not reachable.
 @(private)
-using_pointer_upcast :: proc(c: ^Checker, src: ^checked.Expr, want: types.ID, depth: int) -> ^checked.Expr {
+using_pointer_upcast :: proc(c: ^Checker, src: ^checked.Expr, want: types.ID, depth: int, path: []types.ID = nil) -> ^checked.Expr {
 	if depth > 64 {
 		return nil
 	}
@@ -20740,6 +20753,14 @@ using_pointer_upcast :: proc(c: ^Checker, src: ^checked.Expr, want: types.ID, de
 	src_t = strip_distinct_id(&c.program.types, src_t)
 	if types.kind_of(&c.program.types, src_t) != .Struct {
 		return nil
+	}
+	for pi_pu in 0 ..< depth {
+		if path != nil && pi_pu < len(path) && path[pi_pu] == src_t {
+			return nil
+		}
+	}
+	if path != nil && depth < len(path) {
+		path[depth] = src_t
 	}
 	target := types.elem_of(&c.program.types, want)
 	for f in types.struct_data(&c.program.types, src_t).fields {
@@ -20765,7 +20786,7 @@ using_pointer_upcast :: proc(c: ^Checker, src: ^checked.Expr, want: types.ID, de
 			out.type = want
 			return out
 		}
-		if r := using_pointer_upcast(c, step, want, depth + 1); r != nil {
+		if r := using_pointer_upcast(c, step, want, depth + 1, path); r != nil {
 			return r
 		}
 	}
@@ -20897,7 +20918,7 @@ find_promoted_field :: proc(tt: ^types.Table, struct_id_in: types.ID, name: stri
 // emitted as load(a.b) + offset, which a single flattened offset cannot
 // express). Returns nil when the name is not found.
 @(private)
-find_promoted_field_expr :: proc(c: ^Checker, base: ^checked.Expr, struct_id_in: types.ID, name: string, pos: int, depth: int, bit: ^Bit_Field_Info) -> ^checked.Expr {
+find_promoted_field_expr :: proc(c: ^Checker, base: ^checked.Expr, struct_id_in: types.ID, name: string, pos: int, depth: int, bit: ^Bit_Field_Info, path: []types.ID = nil) -> ^checked.Expr {
 	if depth > 64 {
 		return nil
 	}
@@ -20909,6 +20930,16 @@ find_promoted_field_expr :: proc(c: ^Checker, base: ^checked.Expr, struct_id_in:
 	k := types.kind_of(&c.program.types, struct_id)
 	if k != .Struct && k != .Soa {
 		return nil
+	}
+	// A struct reached again on the same path is a cycle: a match below it
+	// would select a chain through the cycle instead of a direct field.
+	for pi_fp in 0 ..< depth {
+		if path != nil && pi_fp < len(path) && path[pi_fp] == struct_id {
+			return nil
+		}
+	}
+	if path != nil && depth < len(path) {
+		path[depth] = struct_id
 	}
 	data := types.struct_data(&c.program.types, struct_id)
 	// Direct fields take precedence.
@@ -20966,7 +20997,7 @@ find_promoted_field_expr :: proc(c: ^Checker, base: ^checked.Expr, struct_id_in:
 		step.left = base
 		step.field_offset = f.offset
 		step.type = f.type
-		if r := find_promoted_field_expr(c, step, f.type, name, pos, depth + 1, bit); r != nil {
+		if r := find_promoted_field_expr(c, step, f.type, name, pos, depth + 1, bit, path); r != nil {
 			return r
 		}
 	}
@@ -22259,7 +22290,8 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				continue
 			}
 			bf_use: Bit_Field_Info
-			if out := find_promoted_field_expr(c, base_expr, struct_id, e.name, e.pos, 0, &bf_use); out != nil {
+			ufp_path: [64]types.ID
+			if out := find_promoted_field_expr(c, base_expr, struct_id, e.name, e.pos, 0, &bf_use, ufp_path[:]); out != nil {
 				return out
 			}
 		}
@@ -24924,7 +24956,8 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			return out
 		}
 		bf_info: Bit_Field_Info
-		if pe := find_promoted_field_expr(c, base, struct_id, e.name, e.pos, 0, &bf_info); pe != nil {
+		pfe_path: [64]types.ID
+		if pe := find_promoted_field_expr(c, base, struct_id, e.name, e.pos, 0, &bf_info, pfe_path[:]); pe != nil {
 			pe.bit_offset = bf_info.bit_offset
 			pe.bit_width = bf_info.bit_width
 			return pe
