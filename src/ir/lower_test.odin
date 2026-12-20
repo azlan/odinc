@@ -2436,6 +2436,165 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// 8-byte (one-word) SIMD vectors: a local, a copy, a literal, static
+		// and dynamic lane access, extraction and replacement, the
+		// element-wise operators for float and integer lanes, mask compares,
+		// lane conversions, a struct field, an array element, and a by-value
+		// parameter/result all keep working on the one-word object.
+		"simd64_local_ops",
+		`package main
+double :: proc(v: #simd[2]f32) -> #simd[2]f32 { return v + v }
+main :: proc() -> int {
+	f := #simd[2]f32{1.5, 4.5}
+	g := #simd[2]f32{2.5, 0.5}
+	h := f
+	if h[0] != 1.5 || h[1] != 4.5 { return 1 }
+	sum := f + g
+	if sum[0] != 4 || sum[1] != 5 { return 2 }
+	diff := f - g
+	if diff[0] != -1 || diff[1] != 4 { return 3 }
+	prod := f * g
+	if prod[0] != 3.75 || prod[1] != 2.25 { return 4 }
+	quot := f / g
+	if quot[0] != 0.6 || quot[1] != 9 { return 5 }
+	neg := -f
+	if neg[0] != -1.5 || neg[1] != -4.5 { return 6 }
+	ab := simd_abs(neg)
+	if ab[0] != 1.5 || ab[1] != 4.5 { return 7 }
+	lo := simd_min(f, g)
+	hi := simd_max(f, g)
+	if lo[0] != 1.5 || lo[1] != 0.5 { return 8 }
+	if hi[0] != 2.5 || hi[1] != 4.5 { return 9 }
+
+	i := #simd[2]i32{-5, 7}
+	j := #simd[2]i32{3, -10}
+	ii := i + j
+	if ii[0] != -2 || ii[1] != -3 { return 10 }
+	im := i * j
+	if im[0] != -15 || im[1] != -70 { return 11 }
+	an := i & j
+	orr := i | j
+	xor := i ~ j
+	if an[0] != 3 || an[1] != 6 { return 12 }
+	if orr[0] != -5 || orr[1] != -9 { return 13 }
+	if xor[0] != -8 || xor[1] != -15 { return 14 }
+	sh := simd_shl(j, #simd[2]u32{1, 2})
+	if sh[0] != 6 || sh[1] != -40 { return 15 }
+	sr := simd_shr(sh, #simd[2]u32{1, 1})
+	if sr[0] != 3 || sr[1] != -20 { return 16 }
+	mn := simd_min(i, j)
+	mx := simd_max(i, j)
+	if mn[0] != -5 || mn[1] != -10 { return 17 }
+	if mx[0] != 3 || mx[1] != 7 { return 18 }
+
+	u := #simd[8]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	uw := u + #simd[8]u8{10, 20, 30, 40, 50, 60, 70, 80}
+	if uw[0] != 11 || uw[7] != 88 { return 19 }
+	h16 := #simd[4]u16{300, 400, 500, 600}
+	h16b := h16 * #simd[4]u16{2, 2, 2, 2}
+	if h16b[0] != 600 || h16b[3] != 1200 { return 20 }
+	q := #simd[1]u64{7}
+	qb := q * #simd[1]u64{6}
+	if qb[0] != 42 { return 21 }
+
+	if simd_extract(f, 1) != 4.5 { return 22 }
+	r := simd_replace(f, 0, 9.0)
+	if r[0] != 9 || f[0] != 1.5 { return 23 }
+	idx := 1
+	if simd_extract(i, idx) != 7 { return 24 }
+	ir := simd_replace(i, idx, 42)
+	if ir[1] != 42 || i[1] != 7 { return 25 }
+
+	m := simd_lanes_lt(f, g)
+	if m[0] == 0 || m[1] != 0 { return 26 }
+
+	ci := (#simd[2]i32)(f)
+	if ci[0] != 1 || ci[1] != 4 { return 27 }
+	cf := (#simd[2]f32)(i)
+	if cf[0] != -5 || cf[1] != 7 { return 28 }
+	tm := transmute(#simd[1]u64)f
+	if tm[0] == 0 { return 29 }
+
+	S :: struct { v: #simd[2]f32, n: int }
+	s: S
+	s.v = f
+	s.n = 3
+	if s.v[1] != 4.5 || s.n != 3 { return 30 }
+	arr: [2]#simd[2]f32
+	arr[0] = f
+	arr[1] = g
+	if arr[1][0] != 2.5 { return 31 }
+
+	d := double(f)
+	if d[0] != 3 || d[1] != 9 { return 32 }
+	if double(f)[1] != 9 { return 37 }
+	pv := &f
+	pv^ = g
+	if f[0] != 2.5 { return 38 }
+
+	if simd_reduce_min(j) != -10 { return 33 }
+	if simd_reduce_max(u) != 8 { return 34 }
+	if simd_reduce_or(i) != -1 { return 35 }
+	f1 := #simd[1]f32{2.5}
+	f1d := f1 * #simd[1]f32{4}
+	if f1d[0] != 10 { return 36 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Ordered lane comparisons of 64-bit lanes: SSE2 has no packed
+		// 64-bit compare, so 16-byte vectors compare their lanes scalar
+		// (signed and unsigned, every ordered predicate), and 32-byte
+		// vectors keep the memory-object lane loop. Boundary values (the
+		// signed extremes, the unsigned sign bit) pin the signedness.
+		"simd_lanes_64bit_ordered",
+		`package main
+main :: proc() -> int {
+	a := #simd[2]i64{-5, 7}
+	b := #simd[2]i64{0, 10}
+	lt := simd_lanes_lt(a, b)
+	if lt[0] == 0 || lt[1] == 0 { return 1 }
+	le := simd_lanes_le(b, a)
+	if le[0] != 0 || le[1] != 0 { return 2 }
+	gt := simd_lanes_gt(b, a)
+	if gt[0] == 0 || gt[1] == 0 { return 3 }
+	ge := simd_lanes_ge(a, a)
+	if ge[0] == 0 || ge[1] == 0 { return 4 }
+
+	h := #simd[2]i64{0x7fffffffffffffff, -0x8000000000000000}
+	k := #simd[2]i64{-1, 0}
+	hl := simd_lanes_lt(h, k)
+	if hl[0] != 0 || hl[1] == 0 { return 5 }
+
+	u := #simd[2]u64{0x8000000000000000, 5}
+	w := #simd[2]u64{1, 6}
+	ul := simd_lanes_lt(u, w)
+	if ul[0] != 0 || ul[1] == 0 { return 6 }
+	ug := simd_lanes_gt(u, w)
+	if ug[0] == 0 || ug[1] != 0 { return 7 }
+	ule := simd_lanes_le(w, #simd[2]u64{0xffffffffffffffff, 0xffffffffffffffff})
+	if ule[0] == 0 || ule[1] == 0 { return 8 }
+
+	x := #simd[4]i64{-1, 5, -5, 0x7fffffffffffffff}
+	y := #simd[4]i64{0, 5, -4, -0x8000000000000000}
+	xl := simd_lanes_lt(x, y)
+	if xl[0] == 0 || xl[1] != 0 || xl[2] == 0 || xl[3] != 0 { return 9 }
+	yu := #simd[4]u64{0xffffffffffffffff, 0, 5, 0x8000000000000000}
+	zv := #simd[4]u64{0, 1, 5, 0x7fffffffffffffff}
+	zg := simd_lanes_ge(yu, zv)
+	if zg[0] == 0 || zg[1] != 0 || zg[2] == 0 || zg[3] == 0 { return 10 }
+
+	msk := simd_lanes_lt(a, b)
+	sel := simd_select(msk, a, b)
+	if sel[0] != -5 || sel[1] != 7 { return 11 }
+	ro := simd_reduce_or(xl)
+	if ro == 0 { return 12 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// make of an #soa inside a contextless procedure: the column block
 		// comes from the mmap allocator (the direct emitter's fallback for a
 		// procedure with no context) and the header keeps a zero allocator.
