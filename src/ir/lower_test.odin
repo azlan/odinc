@@ -2597,6 +2597,28 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// simd.select with mask and data lane sizes that differ: lane i of
+		// the mask selects the whole data lane i, whatever the mask lane
+		// width is (a non-zero mask lane selects, even with a zero low byte).
+		"simd_select_lane_widths",
+		`package main
+main :: proc() -> int {
+	m := #simd[4]u32{1, 0, 1, 1}
+	a := #simd[4]u16{10, 20, 30, 40}
+	b := #simd[4]u16{1, 2, 3, 4}
+	r := simd_select(m, a, b)
+	if r[0] != 10 || r[1] != 2 || r[2] != 30 || r[3] != 40 { return 1 }
+	mw := #simd[8]u32{1, 0, 0, 1, 1, 0, 0, 1}
+	aw := #simd[8]u16{1, 2, 3, 4, 5, 6, 7, 8}
+	bw := #simd[8]u16{11, 12, 13, 14, 15, 16, 17, 18}
+	rw := simd_select(mw, aw, bw)
+	if rw[0] != 1 || rw[1] != 12 || rw[2] != 13 || rw[3] != 4 { return 2 }
+	if rw[4] != 5 || rw[5] != 16 || rw[6] != 17 || rw[7] != 8 { return 3 }
+	mn := #simd[8]u32{0x100, 0, 0x80000000, 0, 0xFF, 0, 0, 0x10000}
+	rn := simd_select(mn, aw, bw)
+	if rn[0] != 1 || rn[1] != 12 || rn[2] != 3 || rn[3] != 14 { return 4 }
+	if rn[4] != 5 || rn[5] != 16 || rn[6] != 17 || rn[7] != 8 { return 5 }
+
 		// 8-byte (one-word) SIMD vectors: a local, a copy, a literal, static
 		// and dynamic lane access, extraction and replacement, the
 		// element-wise operators for float and integer lanes, mask compares,
@@ -2704,6 +2726,98 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// Bit-gather extracts spanning both words of the result: lane bit li
+		// lands in bit li%64 of word li/64. The bit set representation holds
+		// two words, so lanes past 128 are not representable and drop out.
+		"simd_bit_gather_words",
+		`package main
+main :: proc() -> int {
+	v := #simd[128]u8{}
+	for i in 0 ..< 128 { v[i] = u8(i) }
+	bs := simd_extract_lsbs(v)
+	if !(1 in bs) || !(65 in bs) || !(127 in bs) { return 1 }
+	if 0 in bs || 64 in bs || 2 in bs { return 2 }
+	ms := simd_extract_msbs(v)
+	if 0 in ms || 127 in ms { return 3 }
+	h := #simd[128]u8{}
+	h[70] = 0xFF
+	h[100] = 0x80
+	h[101] = 1
+	hbs := simd_extract_lsbs(h)
+	if !(70 in hbs) || 69 in hbs { return 4 }
+	if !(101 in hbs) || 100 in hbs { return 5 }
+	hms := simd_extract_msbs(h)
+	if !(100 in hms) || !(70 in hms) { return 6 }
+	if 101 in hms || 64 in hms || 0 in hms { return 7 }
+	w := #simd[256]u8{}
+	w[3] = 1
+	w[129] = 1
+	wbs := simd_extract_lsbs(w)
+	if !(3 in wbs) || 129 in wbs { return 8 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// A float scalar shift count is a bit-pattern count, like a float
+		// vector count lane: the shift uses the low bits of the float's
+		// representation (1.1f = 0x3F8CCCCD shifts by 13, 2.2f64 by 26).
+		"simd_shift_float_count",
+		`package main
+main :: proc() -> int {
+	y := #simd[8]u32{1, 2, 3, 4, 5, 6, 7, 8}
+	w: f32 = 1.1
+	r3 := simd_shl(y, w)
+	if r3[0] != 8192 || r3[7] != 65536 { return 1 }
+	wd: f64 = 2.2
+	r4 := simd_shl(y, wd)
+	if r4[0] != 67108864 || r4[7] != 536870912 { return 2 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// 12-byte SIMD around calls: SSE + SSEUP is one XMM register in the
+		// ABI, both as an argument and as a result.
+		"simd_vec12_call_abi",
+		`package main
+V3 :: #simd[3]f32
+take :: #force_no_inline proc(v: V3) -> f32 {
+	return v[0] + v[1] * 2 + v[2] * 3
+}
+ret :: #force_no_inline proc() -> V3 {
+	return V3{7, 8, 9}
+}
+mix :: #force_no_inline proc(x: f32, v: V3, y: f32) -> f32 {
+	return x + v[0] + v[1] + v[2] + y
+}
+main :: proc() -> int {
+	v := V3{1.5, 2.5, 3.5}
+	if take(v) != 17 { return 1 }
+	r := ret()
+	if r[0] != 7 || r[1] != 8 || r[2] != 9 { return 2 }
+	if mix(1, v, 2) != 10.5 { return 3 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// 16-byte float horizontal reductions: the Vec128 reduce folds float
+		// lanes with their scalar operations (min/max keep the second operand
+		// on NaN or equality).
+		"simd_reduce_float_16",
+		`package main
+main :: proc() -> int {
+	v := #simd[4]f32{1.5, 2.5, 3.5, 4.5}
+	if simd_reduce_min(v) != 1.5 { return 1 }
+	if simd_reduce_max(v) != 4.5 { return 2 }
+	if simd_reduce_add(v) != 12 { return 3 }
+	if simd_reduce_mul(v) != 1.5 * 2.5 * 3.5 * 4.5 { return 4 }
+	d := #simd[2]f64{1.5, 2.5}
+	if simd_reduce_min(d) != 1.5 { return 5 }
+	if simd_reduce_max(d) != 2.5 { return 6 }
+	if simd_reduce_add(d) != 4 { return 7 }
+
 		// Ordered lane comparisons of 64-bit lanes: SSE2 has no packed
 		// 64-bit compare, so 16-byte vectors compare their lanes scalar
 		// (signed and unsigned, every ordered predicate), and 32-byte
