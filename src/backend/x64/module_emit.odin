@@ -136,6 +136,15 @@ Data_Reloc_Fixup :: struct {
 	tid: types.ID,
 }
 
+// A procedure address stored in a @(rodata) global's static initializer. The
+// procedure's text offset is only known once every procedure is placed, so
+// the relocation's addend is patched in finish_module.
+@(private)
+Rodata_Proc_Fixup :: struct {
+	reloc_index: int,
+	callee:      int,
+}
+
 @(private)
 Direct_Call_Result :: struct {
 	buf_off: int,
@@ -194,6 +203,9 @@ Module_Builder :: struct {
 	reachable_globals: []bool,
 	rodata: [dynamic]u8,
 	data: [dynamic]u8,
+	// Procedure addresses in @(rodata) static initializers, resolved once the
+	// procedure offsets are final (see Rodata_Proc_Fixup).
+	rodata_proc_fixups: [dynamic]Rodata_Proc_Fixup,
 	global_offsets: []int,
 	tls_offsets: []int,
 	tls_template_off: int,
@@ -3163,6 +3175,17 @@ emit_tls_addr :: proc(p: ^Proc_Builder, global_index: int) {
 	pop_r64(e, .RCX)
 }
 
+// global_section is the ELF section a global's storage lives in: @(rodata)
+// globals are placed in the read-only image (see the layout in
+// emit_module_full), everything else in .data.
+@(private)
+global_section :: proc(m: ^Module_Builder, global_index: int) -> elf.Reloc_Target {
+	if global_index >= 0 && global_index < len(m.program.globals) && m.program.globals[global_index].is_rodata && !m.program.globals[global_index].is_thread_local {
+		return .Rodata
+	}
+	return .Data
+}
+
 @(private)
 emit_global_addr_to_rax :: proc(p: ^Proc_Builder, global_index: int) {
 	if p.m.program.globals[global_index].is_foreign {
@@ -3194,7 +3217,7 @@ emit_global_addr_to_rax :: proc(p: ^Proc_Builder, global_index: int) {
 	append(&p.m.relocations, elf.Relocation{
 		offset = u64(off),
 		kind = .PC32,
-		target = .Data,
+		target = global_section(p.m, global_index),
 		addend = i64(p.m.global_offsets[global_index]) - 4,
 	})
 }
@@ -15457,7 +15480,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		} else {
 			off := mov_r64_rip_m64(e, .RAX)
 			append(&p.m.relocations, elf.Relocation{
-				offset = u64(off), kind = .PC32, target = .Data,
+				offset = u64(off), kind = .PC32, target = global_section(p.m, expr.global),
 				addend = i64(p.m.global_offsets[expr.global]) - 4,
 			})
 		}
@@ -21686,10 +21709,122 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 	}
 }
 
+// put_rodata_abs64 records an absolute 64-bit relocation into a @(rodata)
+// global: the field at `field_off` in .rodata takes the address of `target`
+// section plus `addend`.
+@(private)
+put_rodata_abs64 :: proc(m: ^Module_Builder, field_off: int, target: elf.Reloc_Target, addend: int) {
+	append(&m.relocations, elf.Relocation{
+		offset = u64(field_off),
+		kind = .Abs64,
+		target = target,
+		addend = i64(addend),
+		reloc_section = .Rodata,
+	})
+}
+
+// put_rodata_u64 writes an already-final 64-bit value into the read-only image.
+@(private)
+put_rodata_u64 :: proc(m: ^Module_Builder, field_off: int, v: u64) {
+	for k in 0 ..< 8 {
+		m.rodata[field_off + k] = u8(v >> (8 * u32(k)))
+	}
+}
+
+// emit_rodata_global_inits initializes a @(rodata) global statically: its
+// runtime init descriptors become plain bytes plus absolute relocations in the
+// read-only image, since nothing may write it at startup. The checker rejects
+// a @(rodata) global whose initialization cannot be represented this way
+// (see resolve_atomic_attrs' constant-initialization rule).
+@(private)
+emit_rodata_global_inits :: proc(m: ^Module_Builder, i: int, g: ^checked.Global, global_offsets: []int) {
+	tt := &m.program.types
+	base := global_offsets[i]
+	kind := types.kind_of(tt, g.type)
+	is_slice_lit := kind == .Slice && !g.zero_initialized && len(g.string_bytes) > 0
+	if (kind == .CString || kind == .String || is_slice_lit) && !g.zero_initialized && !(kind == .String && len(g.string_bytes) == 0) {
+		str_off := len(m.rodata)
+		for b in g.string_bytes {
+			append(&m.rodata, b)
+		}
+		if !is_slice_lit {
+			append(&m.rodata, 0)
+			append(&m.rodata, 0)
+		}
+		put_rodata_abs64(m, base, .Rodata, str_off)
+		if kind != .CString {
+			len_val := len(g.string_bytes)
+			if types.info_of(tt, g.type).string_encoding == 1 && !is_slice_lit {
+				len_val /= 2
+			}
+			if is_slice_lit {
+				elem_size_sl := types.size_of(tt, types.elem_of(tt, g.type))
+				if elem_size_sl > 0 {
+					len_val /= elem_size_sl
+				}
+			}
+			put_rodata_u64(m, base + 8, u64(len_val))
+		}
+	}
+	for &init in g.inits {
+		field := base + init.offset
+		#partial switch init.kind {
+		case .String, .CString:
+			if init.kind == .String && len(init.bytes) == 0 {
+				break
+			}
+			str_off := len(m.rodata)
+			for b in init.bytes {
+				append(&m.rodata, b)
+			}
+			append(&m.rodata, 0)
+			append(&m.rodata, 0)
+			put_rodata_abs64(m, field, .Rodata, str_off)
+			if init.kind == .String {
+				put_rodata_u64(m, field + 8, u64(init.length))
+			}
+
+		case .Proc_Value:
+			// The procedure's text offset is final only in finish_module.
+			reloc_index := len(m.relocations)
+			put_rodata_abs64(m, field, .Text, 0)
+			append(&m.rodata_proc_fixups, Rodata_Proc_Fixup{reloc_index = reloc_index, callee = init.target})
+
+		case .Pointer:
+			put_rodata_abs64(m, field, global_section(m, init.target), global_offsets[init.target] + init.target_offset)
+
+		case .Slice:
+			put_rodata_abs64(m, field, global_section(m, init.target), global_offsets[init.target] + init.target_offset)
+			put_rodata_u64(m, field + 8, u64(init.length))
+
+		case .Slice_Literal:
+			data_off := len(m.rodata)
+			for b in init.bytes {
+				append(&m.rodata, b)
+			}
+			put_rodata_abs64(m, field, .Rodata, data_off)
+			put_rodata_u64(m, field + 8, u64(init.length))
+
+		case .Soa_Slice:
+			// #soa slice header: one pointer per column, then the length.
+			back_g := &m.program.globals[init.target]
+			bdata := types.struct_data(tt, strip_distinct_mat(tt, back_g.type))
+			for col_b, ci_b in bdata.fields {
+				put_rodata_abs64(m, field + ci_b * 8, global_section(m, init.target), global_offsets[init.target] + col_b.offset)
+			}
+			put_rodata_u64(m, field + len(bdata.fields) * 8, u64(init.length))
+		}
+	}
+}
+
 @(private)
 emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 	for &g, i in m.program.globals {
 		if global_offsets[i] < 0 || g.is_thread_local {
+			continue
+		}
+		if global_section(m, i) == .Rodata {
+			emit_rodata_global_inits(m, i, &g, global_offsets)
 			continue
 		}
 		kind := types.kind_of(&m.program.types, g.type)
@@ -21709,7 +21844,7 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 			})
 			store_off := mov_rip_m64_r64(&m.e, .RAX)
 			append(&m.relocations, elf.Relocation{
-				offset = u64(store_off), kind = .PC32, target = .Data, addend = i64(global_offsets[i]) - 4,
+				offset = u64(store_off), kind = .PC32, target = global_section(m, i), addend = i64(global_offsets[i]) - 4,
 			})
 			if kind != .CString {
 				len_val := len(g.string_bytes)
@@ -21723,7 +21858,7 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 				mov_r64_imm64(&m.e, .RCX, u64(len_val))
 				len_off := mov_rip_m64_r64(&m.e, .RCX)
 				append(&m.relocations, elf.Relocation{
-					offset = u64(len_off), kind = .PC32, target = .Data, addend = i64(global_offsets[i] + 8) - 4,
+					offset = u64(len_off), kind = .PC32, target = global_section(m, i), addend = i64(global_offsets[i] + 8) - 4,
 				})
 			}
 		}
@@ -21746,14 +21881,14 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 				})
 				store_off := mov_rip_m64_r64(&m.e, .RAX)
 				append(&m.relocations, elf.Relocation{
-					offset = u64(store_off), kind = .PC32, target = .Data,
+					offset = u64(store_off), kind = .PC32, target = global_section(m, i),
 					addend = i64(global_offsets[i] + init.offset) - 4,
 				})
 				if init.kind == .String {
 					mov_r64_imm64(&m.e, .RCX, u64(init.length))
 					len_off := mov_rip_m64_r64(&m.e, .RCX)
 					append(&m.relocations, elf.Relocation{
-						offset = u64(len_off), kind = .PC32, target = .Data,
+						offset = u64(len_off), kind = .PC32, target = global_section(m, i),
 						addend = i64(global_offsets[i] + init.offset + 8) - 4,
 					})
 				}
@@ -21776,37 +21911,37 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 				}
 				store_off := mov_rip_m64_r64(&m.e, .RAX)
 				append(&m.relocations, elf.Relocation{
-					offset = u64(store_off), kind = .PC32, target = .Data,
+					offset = u64(store_off), kind = .PC32, target = global_section(m, i),
 					addend = i64(global_offsets[i] + init.offset) - 4,
 				})
 
 			case .Pointer:
 				lea_off := lea_rax_rip(&m.e)
 				append(&m.relocations, elf.Relocation{
-					offset = u64(lea_off), kind = .PC32, target = .Data,
+					offset = u64(lea_off), kind = .PC32, target = global_section(m, init.target),
 					addend = i64(global_offsets[init.target] + init.target_offset) - 4,
 				})
 				store_off := mov_rip_m64_r64(&m.e, .RAX)
 				append(&m.relocations, elf.Relocation{
-					offset = u64(store_off), kind = .PC32, target = .Data,
+					offset = u64(store_off), kind = .PC32, target = global_section(m, i),
 					addend = i64(global_offsets[i] + init.offset) - 4,
 				})
 
 			case .Slice:
 				lea_off := lea_rax_rip(&m.e)
 				append(&m.relocations, elf.Relocation{
-					offset = u64(lea_off), kind = .PC32, target = .Data,
+					offset = u64(lea_off), kind = .PC32, target = global_section(m, init.target),
 					addend = i64(global_offsets[init.target] + init.target_offset) - 4,
 				})
 				store_off := mov_rip_m64_r64(&m.e, .RAX)
 				append(&m.relocations, elf.Relocation{
-					offset = u64(store_off), kind = .PC32, target = .Data,
+					offset = u64(store_off), kind = .PC32, target = global_section(m, i),
 					addend = i64(global_offsets[i] + init.offset) - 4,
 				})
 				mov_r64_imm64(&m.e, .RCX, u64(init.length))
 				len_off := mov_rip_m64_r64(&m.e, .RCX)
 				append(&m.relocations, elf.Relocation{
-					offset = u64(len_off), kind = .PC32, target = .Data,
+					offset = u64(len_off), kind = .PC32, target = global_section(m, i),
 					addend = i64(global_offsets[i] + init.offset + 8) - 4,
 				})
 
@@ -21822,13 +21957,13 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 				})
 				store_off := mov_rip_m64_r64(&m.e, .RAX)
 				append(&m.relocations, elf.Relocation{
-					offset = u64(store_off), kind = .PC32, target = .Data,
+					offset = u64(store_off), kind = .PC32, target = global_section(m, i),
 					addend = i64(global_offsets[i] + init.offset) - 4,
 				})
 				mov_r64_imm64(&m.e, .RCX, u64(init.length))
 				len_off := mov_rip_m64_r64(&m.e, .RCX)
 				append(&m.relocations, elf.Relocation{
-					offset = u64(len_off), kind = .PC32, target = .Data,
+					offset = u64(len_off), kind = .PC32, target = global_section(m, i),
 					addend = i64(global_offsets[i] + init.offset + 8) - 4,
 				})
 
@@ -21839,19 +21974,19 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 				for col_b, ci_b in bdata.fields {
 					lea_off_b := lea_rax_rip(&m.e)
 					append(&m.relocations, elf.Relocation{
-						offset = u64(lea_off_b), kind = .PC32, target = .Data,
+						offset = u64(lea_off_b), kind = .PC32, target = global_section(m, init.target),
 						addend = i64(global_offsets[init.target] + col_b.offset) - 4,
 					})
 					store_off_b := mov_rip_m64_r64(&m.e, .RAX)
 					append(&m.relocations, elf.Relocation{
-						offset = u64(store_off_b), kind = .PC32, target = .Data,
+						offset = u64(store_off_b), kind = .PC32, target = global_section(m, i),
 						addend = i64(global_offsets[i] + init.offset + ci_b * 8) - 4,
 					})
 				}
 				mov_r64_imm64(&m.e, .RCX, u64(init.length))
 				len_off_b := mov_rip_m64_r64(&m.e, .RCX)
 				append(&m.relocations, elf.Relocation{
-					offset = u64(len_off_b), kind = .PC32, target = .Data,
+					offset = u64(len_off_b), kind = .PC32, target = global_section(m, i),
 					addend = i64(global_offsets[i] + init.offset + len(bdata.fields) * 8) - 4,
 				})
 			}
@@ -22323,6 +22458,7 @@ module_builder_deinit :: proc(m: ^Module_Builder) {
 	delete(m.ti_table_relocs)
 	delete(m.rodata)
 	delete(m.data)
+	delete(m.rodata_proc_fixups)
 	delete(m.tls_offsets)
 	delete(m.tls_used)
 	delete(m.relative_calls)
@@ -22352,16 +22488,22 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		if !m.reachable_globals[i] || g.is_foreign {
 			continue
 		}
+		// @(rodata) storage lives in the read-only image (thread-local storage
+		// is a per-thread template in .data instead).
+		img := &m.data
+		if g.is_rodata && !g.is_thread_local {
+			img = &m.rodata
+		}
 		size := types.size_of(&program.types, g.type)
 		align := types.align_of(&program.types, g.type)
 		if align < 1 {
 			align = 1
 		}
-		target := align_up_int(len(m.data), align)
-		for len(m.data) < target {
-			append(&m.data, 0)
+		target := align_up_int(len(img^), align)
+		for len(img^) < target {
+			append(img, 0)
 		}
-		global_offsets[i] = len(m.data)
+		global_offsets[i] = len(img^)
 		kind := types.kind_of(&program.types, g.type)
 		if kind == .Struct || kind == .Array || kind == .Union || kind == .Bit_Set || kind == .Simd || kind == .Map || kind == .Matrix || kind == .Quaternion64 || kind == .Quaternion128 || kind == .Quaternion256 || kind == .Soa || kind == .Any || ((kind == .Pointer || kind == .Multi_Pointer || kind == .Rawptr) && g.aggregate_bytes != nil) {
 			for bi in 0 ..< size {
@@ -22369,7 +22511,7 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 				if bi < len(g.aggregate_bytes) {
 					b = g.aggregate_bytes[bi]
 				}
-				append(&m.data, b)
+				append(img, b)
 			}
 			continue
 		}
@@ -22379,20 +22521,20 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			for pi_cx in 0 ..< 2 {
 				bits_cx: u64 = transmute(u64)parts_cx[pi_cx] if esz_cx == 8 else u64(transmute(u32)f32(parts_cx[pi_cx]))
 				for bi_cx in 0 ..< esz_cx {
-					append(&m.data, u8(bits_cx >> (8 * u32(bi_cx))))
+					append(img, u8(bits_cx >> (8 * u32(bi_cx))))
 				}
 			}
 			continue
 		}
 		if kind == .CString && g.int_value != 0 && g.string_bytes == nil && len(g.inits) == 0 {
 			for bi_cstr in 0 ..< size {
-				append(&m.data, u8(g.int_value >> (8 * u32(bi_cstr))))
+				append(img, u8(g.int_value >> (8 * u32(bi_cstr))))
 			}
 			continue
 		}
 		if kind == .String || kind == .CString {
 			for _ in 0 ..< size {
-				append(&m.data, 0)
+				append(img, 0)
 			}
 			continue
 		}
@@ -22411,7 +22553,7 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		is_be_global := types.info_of(&program.types, g.type).endian == 2 && size <= 8
 		for bi in 0 ..< size {
 			shift_amt := u32(bi) if !is_be_global else u32(size - 1 - bi)
-			append(&m.data, u8(bits >> (8 * shift_amt)))
+			append(img, u8(bits >> (8 * shift_amt)))
 		}
 	}
 
@@ -22784,6 +22926,20 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 		diff := offsets[fix.callee] - (fix.disp_offset + 4)
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
 	}
+	// A procedure address stored in a @(rodata) global is an absolute
+	// relocation into .text: its addend is the procedure's final offset.
+	for fix in m.rodata_proc_fixups {
+		if fix.callee < 0 || fix.callee >= len(offsets) || fix.reloc_index < 0 || fix.reloc_index >= len(m.relocations) {
+			m.unplaced_ref = true
+			continue
+		}
+		if offsets[fix.callee] == 0 {
+			fmt.eprintfln("emit: unplaced rodata proc value %q", m.program.procs[fix.callee].name)
+			m.unplaced_ref = true
+			continue
+		}
+		m.relocations[fix.reloc_index].addend = i64(offsets[fix.callee])
+	}
 	for rc in m.relative_calls {
 		if rc.owner < 0 || rc.owner >= len(offsets) || offsets[rc.owner] == 0 {
 			m.unplaced_ref = true
@@ -22898,9 +23054,13 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 		if !m.reachable_globals[i_sym] || m.global_offsets[i_sym] < 0 {
 			continue
 		}
+		section_sym := elf.Section_Kind.Data
+		if gd_sym.is_rodata && !gd_sym.is_thread_local {
+			section_sym = .Rodata
+		}
 		append(&symbols_buf, elf.Symbol{
 			name = gd_sym.export_name,
-			section = .Data,
+			section = section_sym,
 			value = u64(m.global_offsets[i_sym]),
 			size = u64(types.size_of(&m.program.types, gd_sym.type)),
 			binding = .Global,

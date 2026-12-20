@@ -1426,7 +1426,7 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		}
 		off := lea_reg_rip(e, reg)
 		append(&s.m.relocations, elf.Relocation{
-			offset = u64(off), kind = .PC32, target = .Data, addend = i64(s.m.global_offsets[gi]) - 4,
+			offset = u64(off), kind = .PC32, target = global_section(s.m, gi), addend = i64(s.m.global_offsets[gi]) - 4,
 		})
 		enc_store_gp(s, inst.dst, reg)
 

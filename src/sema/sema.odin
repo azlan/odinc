@@ -46054,6 +46054,46 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		resize(&global_retry, 0)
 	}
+	// @(rodata) storage is placed in a read-only section, so its
+	// initialization must be constant: nothing may write it at startup. The
+	// simple descriptor kinds are emitted statically (see
+	// emit_rodata_global_inits); a dynamic initializer or a foreign procedure
+	// address is not.
+	for &gd_rc, i_rc in file.globals {
+		if !gd_rc.is_rodata || from_interface[i_rc] || i_rc >= len(program.globals) {
+			continue
+		}
+		g_rc := &program.globals[i_rc]
+		if g_rc.is_thread_local || g_rc.is_foreign {
+			continue
+		}
+		needs_runtime_rc := program.dyn_globals != nil && program.dyn_globals[i_rc]
+		if !needs_runtime_rc {
+			for &init_rc in g_rc.inits {
+				#partial switch init_rc.kind {
+				case .String, .CString, .Pointer, .Slice, .Slice_Literal, .Soa_Slice:
+					// Statically relocated in .rodata.
+				case .Proc_Value:
+					if init_rc.target < 0 || init_rc.target >= len(program.procs) || program.procs[init_rc.target].is_foreign {
+						needs_runtime_rc = true
+					}
+				case:
+					needs_runtime_rc = true
+				}
+				if needs_runtime_rc {
+					break
+				}
+			}
+		}
+		if needs_runtime_rc {
+			pos_rc := gd_rc.pos
+			if gd_rc.expr != nil {
+				pos_rc = gd_rc.expr.pos
+			}
+			diag.add(diags, pos_rc, "Variables declared with @(rodata) must have constant initialization")
+			global_valid = false
+		}
+	}
 	if !global_valid {
 		checked.destroy_program(&program)
 		return {}, false

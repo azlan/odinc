@@ -81,12 +81,18 @@ link_static :: proc(image: Static_Image) -> (file: []u8, err: Link_Error) {
 			link_put_u32(image.text, int(rel.offset), u32(i32(value)))
 		case .Abs64:
 			value := u64(i64(base) + rel.addend)
-			if rel.reloc_section == .Data {
+			#partial switch rel.reloc_section {
+			case .Data:
 				if rel.offset + 8 > u64(len(image.data)) {
 					return nil, .Unsupported_Relocation
 				}
 				link_put_u64(image.data, int(rel.offset), value)
-			} else {
+			case .Rodata:
+				if rel.offset + 8 > u64(len(image.rodata)) {
+					return nil, .Unsupported_Relocation
+				}
+				link_put_u64(image.rodata, int(rel.offset), value)
+			case:
 				if rel.offset + 8 > u64(len(image.text)) {
 					return nil, .Unsupported_Relocation
 				}

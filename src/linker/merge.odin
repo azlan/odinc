@@ -440,8 +440,14 @@ merge_archives :: proc(input: Merge_Input) -> (result: Merged, err: Merge_Error)
 	// Program-object relocations.
 	for rel in input.relocations {
 		target := elf.Obj_Section_Kind.Text
-		if rel.kind == .Abs64 && rel.reloc_section == .Data {
-			target = .Data
+		if rel.kind == .Abs64 {
+			// A static initializer written into a data or read-only section
+			// (the field being patched), rather than into code.
+			if rel.reloc_section == .Data {
+				target = .Data
+			} else if rel.reloc_section == .Rodata {
+				target = .Rodata
+			}
 		}
 		p := Pending_Reloc{target = target, offset = rel.offset, rtype = u32(rel.kind), addend = rel.addend}
 		switch rel.target {

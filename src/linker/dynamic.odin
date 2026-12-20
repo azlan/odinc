@@ -613,16 +613,23 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	plt_size := import_count * 16
 	start_stub_size := 33
 
-	// Layout: everything lives in one RWX PT_LOAD mapped at DYNAMIC_BASE.
-	interp_off := 64 + 5 * 56 // ELF header + 5 program headers
+	// Layout: three PT_LOADs mapped at DYNAMIC_BASE, so a write to .rodata
+	// faults like the reference compiler's output. Headers, interpreter
+	// string, symbol tables, PLT, start stub and text are read-only and
+	// executable; .rodata is read-only; the GOT (the dynamic loader writes
+	// it), the dynamic table, data and bss are writable. Each PT_LOAD starts
+	// on a page.
+	rodata_len := len(rodata)
+	n_load := 3 if rodata_len > 0 else 2
+	n_phdr := n_load + 4 // PT_INTERP, PT_DYNAMIC, PT_TLS (or PT_NULL), PT_GNU_STACK
+	page := int(PAGE_SIZE_U64)
+	interp_off := 64 + n_phdr * 56 // ELF header + program headers
 	interp_len := len(image.interpreter) + 1
 	dynstr_off := d_align(interp_off + interp_len, 8)
 	dynsym_off := d_align(dynstr_off + len(dynstr), 8)
 	hash_off := d_align(dynsym_off + dynsym_size, 8)
 	rela_off := d_align(hash_off + hash_size, 8)
-	got_off := d_align(rela_off + rela_size, 8)
-	dynamic_off := d_align(got_off + got_size, 8)
-	plt_off := d_align(dynamic_off + dynamic_size, 16)
+	plt_off := d_align(rela_off + rela_size, 16)
 	start_off := d_align(plt_off + plt_size, 16)
 	text_off := d_align(start_off + start_stub_size, 16)
 	if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
@@ -632,13 +639,15 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 		fmt.eprintfln("link layout: text starts at vaddr 0x%x (module offset 0)", dyn_vaddr(text_off))
 	}
 	text_len := len(text)
-	rodata_off := d_align(text_off + text_len, 16)
-	rodata_len := len(rodata)
+	rodata_off := d_align(text_off + text_len, page)
+	rw_start := d_align(rodata_off + rodata_len, page)
+	got_off := d_align(rw_start, 8)
+	dynamic_off := d_align(got_off + got_size, 8)
 	data_align := 16
 	if tls_align > data_align {
 		data_align = tls_align
 	}
-	data_off := d_align(rodata_off + rodata_len, data_align)
+	data_off := d_align(dynamic_off + dynamic_size, data_align)
 	total := data_off + data_len
 	if total < int(PAGE_SIZE_U64) {
 		total = int(PAGE_SIZE_U64) // ensure at least one page
@@ -665,14 +674,23 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	d_put_u32(buf, 48, 0)
 	d_put_u16(buf, 52, 64)
 	d_put_u16(buf, 54, 56)
-	d_put_u16(buf, 56, 5)
+	d_put_u16(buf, 56, u16(n_phdr))
 	d_put_u16(buf, 58, 0)
 	d_put_u16(buf, 60, 0)
 	d_put_u16(buf, 62, 0)
 
 	// Program headers.
 	ph := 64
-	write_phdr(buf, ph, 1, 7, 0, DYNAMIC_BASE, u64(total), u64(mem_size), PAGE_SIZE_U64) // PT_LOAD RWX
+	// Read-only, executable: everything up to .rodata.
+	write_phdr(buf, ph, 1, 5, 0, DYNAMIC_BASE, u64(rodata_off), u64(rodata_off), PAGE_SIZE_U64)
+	ph += 56
+	if n_load == 3 {
+		// Read-only: .rodata.
+		write_phdr(buf, ph, 1, 4, u64(rodata_off), dyn_vaddr(rodata_off), u64(rw_start - rodata_off), u64(rw_start - rodata_off), PAGE_SIZE_U64)
+		ph += 56
+	}
+	// Read-write: GOT, dynamic table, data and bss.
+	write_phdr(buf, ph, 1, 6, u64(rw_start), dyn_vaddr(rw_start), u64(total - rw_start), u64(mem_size - rw_start), PAGE_SIZE_U64)
 	ph += 56
 	write_phdr(buf, ph, 3, 4, u64(interp_off), dyn_vaddr(interp_off), u64(interp_len), u64(interp_len), 1) // PT_INTERP
 	ph += 56
