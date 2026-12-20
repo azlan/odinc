@@ -13136,6 +13136,44 @@ main :: proc() -> int {
 	return foo_concrete(123, f_poly)
 }'
 
+# Regression: a proc group with polymorphic members dispatches on the argument
+# that decides the member, not on the first member whose inference succeeds
+# (the consumed `$f` argument materializes with its default bounds), and a
+# `$f: proc(^T)` argument adapts to a T bound by an earlier argument.
+build_and_run poly_proc_group_consumed_param 0 'package main
+
+add_one :: proc "contextless" (value: ^$T) -> i32 { return i32(value^) + 1 }
+
+apply_i32 :: proc "contextless" ($f: proc "contextless" (^i32) -> i32, x: i32) -> i32 {
+	v := x
+	return f(&v) + 1000
+}
+
+apply_i16 :: proc "contextless" ($f: proc "contextless" (^i16) -> i32, x: i16) -> i32 {
+	v := x
+	return f(&v) + 2000
+}
+
+apply :: proc{apply_i32, apply_i16}
+apply_rev :: proc{apply_i16, apply_i32}
+
+Box :: struct($T: typeid) { value: T }
+
+apply_box :: proc "contextless" (box: Box($T), $f: proc "contextless" (^T) -> i32) -> i32 {
+	value := box.value
+	return f(&value)
+}
+
+main :: proc() -> int {
+	if apply(add_one, i16(41)) != 2042 { return 1 }
+	if apply(add_one, i32(41)) != 1042 { return 2 }
+	if apply_rev(add_one, i32(41)) != 1042 { return 3 }
+	if apply_rev(add_one, i16(41)) != 2042 { return 4 }
+	if apply_box(Box(i16){41}, add_one) != 42 { return 5 }
+	if apply_box(Box(i32){41}, add_one) != 42 { return 6 }
+	return 0
+}'
+
 # A plain proc-typed local is never redirected to a generic template whose
 # name merely ends with the local's name (the adaptation is only for locals
 # recorded as template aliases).

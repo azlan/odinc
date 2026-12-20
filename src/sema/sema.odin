@@ -11716,6 +11716,48 @@ infer_poly_from_untyped_literal :: proc(c: ^Checker, tmpl: ^Generic_Template, te
 	return true, true
 }
 
+// adapt_generic_proc_arg re-checks a generic procedure argument against an
+// expected procedure type, returning the specialized expression (or nil when
+// the argument is not a generic procedure name or the check fails). A
+// polymorphic procedure used as an argument without an expected type is
+// materialized with its default bounds; overload scoring and generic-call
+// inference need it adapted to the candidate's parameter type instead.
+@(private)
+adapt_generic_proc_arg :: proc(c: ^Checker, arg: ^ast.Expr, want: types.ID) -> ^checked.Expr {
+	if arg == nil || arg.kind != .Ident {
+		return nil
+	}
+	if types.kind_of(&c.program.types, want) != .Procedure {
+		return nil
+	}
+	is_gen := false
+	if find_generic_template(c, arg.name) >= 0 {
+		is_gen = true
+	} else if c.templates != nil {
+		// A nested generic proc is registered under its hoisted name
+		// (__odinc_nested_N_<name>) while the call site still names the
+		// plain declaration.
+		for &t in c.templates^ {
+			dn := t.decl.name
+			an := arg.name
+			if len(dn) > len(an) + 1 && dn[len(dn) - len(an) - 1] == '_' && dn[len(dn) - len(an):] == an {
+				is_gen = true
+				break
+			}
+		}
+	}
+	if !is_gen {
+		return nil
+	}
+	saved_nd := len(c.diags.items)
+	saved_exp := c.expected_type
+	c.expected_type = want
+	out := check_expr(c, arg, false)
+	c.expected_type = saved_exp
+	resize(&c.diags.items, saved_nd)
+	return out
+}
+
 infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type_Expr, at_in: types.ID, bounds: []types.ID, int_bounds: ^[dynamic]Int_Bound, string_bounds: ^[dynamic]String_Bound = nil) -> bool {
 	at := at_in
 	if at == types.CONTEXT {
@@ -28278,7 +28320,23 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 									for ai_ex in 0 ..< len(e.args) {
 										pi_ex := arg_pidx_ex[ai_ex]
 										if pi_ex < 0 { exact_ex = false; break }
-										if arg_compat_score(c, probe_args_ex[ai_ex], cand_ex.locals[pi_ex].type) != 0 { exact_ex = false; break }
+										want_ex := cand_ex.locals[pi_ex].type
+										sc_ex := arg_compat_score(c, probe_args_ex[ai_ex], want_ex)
+										if sc_ex != 0 {
+											// A generic procedure argument
+											// materializes with its default
+											// bounds without an expected type;
+											// adapt it to this member like the
+											// overload scoring does.
+											adapted_ex := adapt_generic_proc_arg(c, e.args[ai_ex], want_ex)
+											if adapted_ex != nil {
+												sc_ex = arg_compat_score(c, adapted_ex, want_ex)
+												// The re-check may have instantiated a
+												// specialization, reallocating procs.
+												cand_ex = &c.program.procs[gm_ex]
+											}
+										}
+										if sc_ex != 0 { exact_ex = false; break }
 									}
 								}
 								delete(arg_pidx_ex)
@@ -28963,7 +29021,36 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						}
 						if poly_param_is_proc_type(&c.program.types, param.type_expr) {
 							aval_pc := checked_args[arg_cursor]
-							if !infer_poly_from_type(c, tmpl, param.type_expr, aval_pc.type, bounds, &int_bounds, &string_bounds) {
+							infer_pc_ok := infer_poly_from_type(c, tmpl, param.type_expr, aval_pc.type, bounds, &int_bounds, &string_bounds)
+							if !infer_pc_ok {
+								// The argument may be a generic procedure
+								// materialized with its default bounds (no
+								// expected type was known when it was checked).
+								// Re-check it against the parameter type resolved
+								// under the bounds inferred so far, e.g. Box($T)
+								// binds T before `$f: proc(^T) -> i32` is reached.
+								saved_sn_pc := len(c.program.types.subst_names)
+								saved_si_pc := len(c.program.types.subst_ids)
+								for pn_r, pi_r in tmpl.poly_names {
+									if bounds[pi_r] != types.INVALID {
+										types.push_subst(&c.program.types, pn_r, bounds[pi_r])
+									}
+								}
+								scratch_pc: diag.List
+								want_pc, want_pc_ok := resolve_type_expr(&c.program.types, param.type_expr, &scratch_pc, "parameter type")
+								diag.destroy(&scratch_pc)
+								resize(&c.program.types.subst_names, saved_sn_pc)
+								resize(&c.program.types.subst_ids, saved_si_pc)
+								if want_pc_ok {
+									if adapted_pc := adapt_generic_proc_arg(c, sorted_raw_args[arg_cursor], want_pc); adapted_pc != nil {
+										if infer_poly_from_type(c, tmpl, param.type_expr, adapted_pc.type, bounds, &int_bounds, &string_bounds) {
+											aval_pc = adapted_pc
+											infer_pc_ok = true
+										}
+									}
+								}
+							}
+							if !infer_pc_ok {
 								infer_ok = false
 								break
 							}
@@ -29449,15 +29536,68 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						continue
 					}
 				}
-				best_tidx = tidx
-				best_bounds = make([]types.ID, len(bounds))
-				copy(best_bounds, bounds)
-				best_int_bounds = make([]Int_Bound, len(int_bounds))
-				copy(best_int_bounds, int_bounds[:])
-				best_string_bounds = make([]String_Bound, len(string_bounds))
-				copy(best_string_bounds, string_bounds[:])
-				_ = best_bounds
-				break
+				// Prefer an exactly matching candidate over a merely
+				// coercible one: keep the first success as a fallback but
+				// keep searching this pass for one every argument matches
+				// exactly (a group call such as apply_with_arg(add_one,
+				// i16(41)) must not select the i32 member just because it
+				// comes first and add_one's default ^int coerces).
+				exact_tidx := true
+				if len(cand_tidxs) > 1 {
+					for param_ex, param_pi_ex in tmpl.decl.params {
+						if param_ex.type_expr == nil || param_pi_ex >= len(param_sorted_idx) || param_sorted_idx[param_pi_ex] < 0 {
+							continue
+						}
+						slot_ex := param_sorted_idx[param_pi_ex]
+						if slot_ex >= len(checked_args) || checked_args[slot_ex] == nil {
+							continue
+						}
+						saved_sn_ex := len(c.program.types.subst_names)
+						saved_si_ex := len(c.program.types.subst_ids)
+						for pn_ex, pi_ex in tmpl.poly_names {
+							if bounds[pi_ex] != types.INVALID {
+								types.push_subst(&c.program.types, pn_ex, bounds[pi_ex])
+							}
+						}
+						scratch_ex: diag.List
+						resolved_ex, resolved_ex_ok := resolve_type_expr(&c.program.types, param_ex.type_expr, &scratch_ex, "parameter type")
+						diag.destroy(&scratch_ex)
+						resize(&c.program.types.subst_names, saved_sn_ex)
+						resize(&c.program.types.subst_ids, saved_si_ex)
+						if !resolved_ex_ok {
+							exact_tidx = false
+							break
+						}
+						sc_ex := arg_compat_score(c, checked_args[slot_ex], resolved_ex)
+						if sc_ex != 0 {
+							if adapted_ex := adapt_generic_proc_arg(c, sorted_raw_args[slot_ex], resolved_ex); adapted_ex != nil {
+								sc_ex = arg_compat_score(c, adapted_ex, resolved_ex)
+							}
+						}
+						if sc_ex != 0 {
+							exact_tidx = false
+							break
+						}
+					}
+				}
+				if exact_tidx || best_tidx < 0 {
+					if best_tidx >= 0 {
+						delete(best_bounds)
+						delete(best_int_bounds)
+						delete(best_string_bounds)
+					}
+					best_tidx = tidx
+					best_bounds = make([]types.ID, len(bounds))
+					copy(best_bounds, bounds)
+					best_int_bounds = make([]Int_Bound, len(int_bounds))
+					copy(best_int_bounds, int_bounds[:])
+					best_string_bounds = make([]String_Bound, len(string_bounds))
+					copy(best_string_bounds, string_bounds[:])
+					_ = best_bounds
+				}
+				if exact_tidx {
+					break
+				}
 			}
 			if best_tidx >= 0 {
 				break
