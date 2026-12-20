@@ -620,6 +620,42 @@ enc_vec_cmp :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_store_vec(s, inst.dst, acc)
 		return
 	}
+	if esize == 8 {
+		// 64-bit lanes: SSE2 has no packed 64-bit compare. Walk the two lanes
+		// scalar through the red zone, exactly like the direct emitter's lane
+		// loop: compare the full 64-bit values, set the condition, and store
+		// an all-ones or zero mask lane.
+		movups_m128_xmm(e, .RSP, -32, acc)
+		movups_m128_xmm(e, .RSP, -16, .XMM1)
+		for i in 0 ..< 2 {
+			off := i32(i * 8)
+			mov_r64_m64(e, .RAX, .RSP, -32 + off)
+			mov_r64_m64(e, .RCX, .RSP, -16 + off)
+			cmp_r64_r64(e, .RAX, .RCX)
+			cond: Condition
+			#partial switch pred {
+			case .Lt:  cond = .L
+			case .Le:  cond = .LE
+			case .Gt:  cond = .G
+			case .Ge:  cond = .GE
+			case .Ult: cond = .B
+			case .Ule: cond = .BE
+			case .Ugt: cond = .A
+			case .Uge: cond = .AE
+			case:
+				panic("ssa: unsupported vector compare predicate")
+			}
+			emit_bool_from_flags(e, cond)
+			// setcc writes the low byte only: the loaded lane still holds its
+			// upper bits in rax, so zero-extend before negating to a mask.
+			movzx_r64_r8(e, .RAX, .RAX)
+			neg_r64(e, .RAX)
+			mov_m64_r64(e, .RSP, -32 + off, .RAX)
+		}
+		movups_xmm_m128(e, acc, .RSP, -32)
+		enc_store_vec(s, inst.dst, acc)
+		return
+	}
 	// Ordered integer predicate: pcmpgt is signed, so unsigned lanes flip
 	// their sign bit first (the only difference between the two orders).
 	signed := pred == .Lt || pred == .Le || pred == .Gt || pred == .Ge
@@ -867,7 +903,13 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 			lane := types.kind_of(tt, types.elem_of(tt, lane_ty))
 			pred := ir.Cmp_Pred(inst.op2)
 			if pred != .Eq && pred != .Ne && lane != .F32 && lane != .F64 && lane != .F16 {
-				gp = mgp(.RAX)
+				// 64-bit ordered compares walk the lanes scalar (rax, rcx);
+				// the narrower ones broadcast their sign mask from rax.
+				if types.size_of(tt, types.elem_of(tt, lane_ty)) == 8 {
+					gp = mgp(.RAX, .RCX)
+				} else {
+					gp = mgp(.RAX)
+				}
 			}
 		}
 	case .FNeg:

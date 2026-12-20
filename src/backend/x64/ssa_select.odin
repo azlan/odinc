@@ -996,10 +996,6 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		#partial switch pred {
 		case .Eq, .Ne:
 		case .Lt, .Le, .Gt, .Ge, .Ult, .Ule, .Ugt, .Uge:
-			if lane != .F32 && lane != .F64 && types.size_of(s.tt, sel_vec_lane(s, inst.type)) == 8 {
-				sel_fail(s, "ordered comparison of 64-bit integer vector lanes")
-				return
-			}
 		case:
 			sel_fail(s, "unsupported vector comparison")
 			return
