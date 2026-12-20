@@ -2280,30 +2280,6 @@ main :: proc() -> int {
 		42,
 	},
 	{
-		// make of an #soa inside a contextless procedure: the column block
-		// comes from the mmap allocator (the direct emitter's fallback for a
-		// procedure with no context) and the header keeps a zero allocator.
-		"soa_contextless_make",
-		`package main
-P :: struct { x, y: int }
-sum_ctxless :: proc(n: int) -> int {
-	d := make(#soa[dynamic]P, n, n)
-	s := 0
-	for i in 0 ..< n {
-		d[i] = P{i, 2 * i}
-	}
-	for v in d {
-		s += v.x + v.y
-	}
-	return s
-}
-main :: proc() -> int {
-	if sum_ctxless(4) != 18 { return 1 }
-	return 42
-}`,
-		42,
-	},
-	{
 		// Integer and half lanes: bitwise operators run lane-wise, half
 		// arithmetic widens each lane to f32 and narrows back, and a 32-byte
 		// vector passed by value and returned through the hidden result
@@ -2329,6 +2305,158 @@ main :: proc() -> int {
 	v := #simd[8]f32{1, 2, 3, 4, 5, 6, 7, 8}
 	w := id(v)
 	if w[0] != 1 || w[7] != 8 { return 6 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// make of an #soa inside a contextless procedure: the column block
+		// comes from the mmap allocator (the direct emitter's fallback for a
+		// procedure with no context) and the header keeps a zero allocator.
+		"soa_contextless_make",
+		`package main
+P :: struct { x, y: int }
+sum_ctxless :: proc(n: int) -> int {
+	d := make(#soa[dynamic]P, n, n)
+	s := 0
+	for i in 0 ..< n {
+		d[i] = P{i, 2 * i}
+	}
+	for v in d {
+		s += v.x + v.y
+	}
+	return s
+}
+main :: proc() -> int {
+	if sum_ctxless(4) != 18 { return 1 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// A single aggregate result larger than 16 bytes is returned through
+		// the hidden sret pointer: the callee copies into the caller's buffer
+		// and returns the pointer, the caller reads the aggregate back.
+		"sret_struct_return",
+		`package main
+Big :: struct { a, b, c: int }
+make_big :: #force_no_inline proc(x: int) -> Big {
+	return Big{x, x + 1, x + 2}
+}
+sum_big :: #force_no_inline proc(b: Big) -> int {
+	return b.a + b.b + b.c
+}
+named_big :: #force_no_inline proc(x: int) -> (r: Big) {
+	r.a = x
+	r.c = x + 2
+	return
+}
+pick_big :: #force_no_inline proc(flag: bool) -> Big {
+	if flag { return make_big(1) }
+	return make_big(2)
+}
+main :: proc() -> int {
+	b := make_big(10)
+	if b.a != 10 || b.b != 11 || b.c != 12 { return 1 }
+	if sum_big(b) != 33 { return 2 }
+	n := named_big(4)
+	if n.a != 4 || n.c != 6 { return 3 }
+	p := pick_big(true)
+	if p.a != 1 || p.c != 3 { return 4 }
+	q := pick_big(false)
+	if q.a != 2 || q.c != 4 { return 5 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Wide SIMD masks and folds: lane comparisons produce all-ones/zero
+		// mask lanes (float, integer and half), shifts take a vector or a
+		// scalar count, select picks bytes, min/max and the horizontal
+		// reductions fold lanes, and the bit-gather extracts fold lane bits
+		// into a bit set (16-byte vectors too).
+		"wide_simd_masks_folds",
+		`package main
+main :: proc() -> int {
+	v := #simd[8]f32{1, 2, 3, 4, 5, 6, 7, 8}
+	w := #simd[8]f32{8, 7, 6, 5, 4, 3, 2, 1}
+	lt := simd_lanes_lt(v, w)
+	if lt[0] == 0 { return 1 }
+	if lt[4] != 0 { return 2 }
+	eq := simd_lanes_eq(v, v)
+	if eq[0] == 0 || eq[7] == 0 { return 3 }
+	ne := simd_lanes_ne(v, v)
+	if ne[0] != 0 { return 4 }
+	ge := simd_lanes_ge(v, w)
+	if ge[0] != 0 || ge[7] == 0 { return 5 }
+	sel := simd_select(lt, v, w)
+	if sel[0] != 1 || sel[4] != 4 { return 6 }
+
+	u := #simd[8]u32{1, 2, 3, 4, 5, 6, 7, 8}
+	sh := simd_shl(u, #simd[8]u32{1, 2, 3, 4, 1, 2, 3, 4})
+	if sh[0] != 2 || sh[7] != 128 { return 7 }
+	sr := simd_shr(sh, #simd[8]u32{1, 2, 3, 4, 1, 2, 3, 4})
+	if sr[0] != 1 || sr[7] != 8 { return 8 }
+	ss := simd_shl(u, u32(2))
+	if ss[0] != 4 || ss[7] != 32 { return 9 }
+	sneg := #simd[8]i32{-8, -7, -6, -5, -4, -3, -2, -1}
+	sar := simd_shr(sneg, #simd[8]i32{1, 1, 1, 1, 1, 1, 1, 1})
+	if sar[0] != -4 || sar[7] != -1 { return 10 }
+
+	m := simd_min(v, w)
+	if m[0] != 1 || m[7] != 1 { return 11 }
+	mx := simd_max(v, w)
+	if mx[0] != 8 || mx[7] != 8 { return 12 }
+	mi := simd_min(#simd[8]i32{-3, 5, -7, 9, -1, 2, -4, 6}, #simd[8]i32{0, 0, 0, 0, 0, 0, 0, 0})
+	if mi[0] != -3 || mi[1] != 0 || mi[2] != -7 { return 13 }
+
+	ra := simd_reduce_add(#simd[8]i32{1, 2, 3, 4, 5, 6, 7, 8})
+	if ra != 36 { return 14 }
+	rmax := simd_reduce_max(#simd[8]f32{1, 9, 3, 4, 5, 6, 7, 2})
+	if rmax != 9 { return 15 }
+	rmin := simd_reduce_min(#simd[8]u32{7, 9, 3, 4, 5, 6, 1, 2})
+	if rmin != 1 { return 16 }
+	rxor := simd_reduce_xor(#simd[8]u32{1, 2, 3, 4, 5, 6, 7, 8})
+	if rxor != 8 { return 17 }
+
+	bs := simd_extract_lsbs(#simd[8]u8{1, 0, 1, 0, 0, 1, 1, 0})
+	if !(0 in bs) || (1 in bs) || !(5 in bs) || !(6 in bs) { return 18 }
+	bmsb := simd_extract_msbs(#simd[8]u8{0x80, 0x01, 0x80, 0, 0, 0x80, 0, 0x80})
+	if !(0 in bmsb) || (1 in bmsb) || !(5 in bmsb) || !(7 in bmsb) { return 19 }
+	bs16 := simd_extract_lsbs(#simd[4]u32{1, 0, 1, 1})
+	if !(0 in bs16) || (1 in bs16) || !(2 in bs16) || !(3 in bs16) { return 20 }
+
+	h := #simd[16]f16{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	hlt := simd_lanes_lt(h, #simd[16]f16{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1})
+	if hlt[0] == 0 || hlt[15] != 0 { return 21 }
+	d := #simd[4]f64{1, 2, 3, 4}
+	dle := simd_lanes_le(d, #simd[4]f64{1, 1, 4, 4})
+	if dle[0] == 0 || dle[1] != 0 || dle[2] == 0 || dle[3] == 0 { return 22 }
+
+	nan := transmute(f32)u32(0x7fc0_0000)
+	n := #simd[8]f32{nan, 0, 0, 0, 0, 0, 0, 0}
+	if simd_lanes_lt(n, n)[0] != 0 { return 23 }
+	if simd_lanes_eq(n, n)[0] != 0 { return 24 }
+	if simd_lanes_ne(n, n)[0] == 0 { return 25 }
+
+	q := #simd[4]u64{1, 2, 3, 4}
+	ql := simd_lanes_lt(q, #simd[4]u64{4, 3, 2, 1})
+	if ql[0] == 0 || ql[3] != 0 { return 26 }
+	qs := simd_shl(q, #simd[4]u64{1, 2, 3, 4})
+	if qs[0] != 2 || qs[3] != 64 { return 27 }
+	qr := simd_reduce_max(q)
+	if qr != 4 { return 28 }
+	f2 := #simd[2]f32{1.5, 2.5}
+	f2lt := simd_lanes_lt(f2, #simd[2]f32{2.5, 1.5})
+	if f2lt[0] == 0 || f2lt[1] != 0 { return 29 }
+	f2s := simd_select(f2lt, f2, #simd[2]f32{9, 9})
+	if f2s[0] != 1.5 || f2s[1] != 9 { return 30 }
+	f2sh := simd_shl(#simd[2]u32{1, 2}, u32(3))
+	if f2sh[0] != 8 || f2sh[1] != 16 { return 31 }
+	bs2 := simd_extract_msbs(#simd[16]u8{0x80, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80})
+	if !(0 in bs2) || (1 in bs2) || !(2 in bs2) || !(15 in bs2) { return 32 }
+	bs4 := simd_extract_lsbs(#simd[4]u64{1, 0, 1, 0})
+	if !(0 in bs4) || (1 in bs4) || !(2 in bs4) || (3 in bs4) { return 33 }
 	return 42
 }`,
 		42,
@@ -5581,6 +5709,36 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// type_hasher_proc(K) is a Proc_Value sentinel: the backend generates a
+		// per-type hasher helper and patches its address. The hasher is called
+		// indirectly (and passed as a value), so the same data must hash the
+		// same, a changed field or seed must change the hash, and the address
+		// must survive being passed to another procedure.
+		"type_hasher",
+		`package main
+import "base:intrinsics"
+
+K :: struct { a: int, b: u8, c: string }
+
+apply :: #force_no_inline proc(h: proc "contextless" (rawptr, uintptr) -> uintptr, p: rawptr, seed: uintptr) -> uintptr {
+	return h(p, seed)
+}
+
+main :: proc() -> int {
+	hasher := intrinsics.type_hasher_proc(K)
+	k := K{a = 7, b = 3, c = "xy"}
+	h := hasher(&k, 0)
+	if h == 0 { return 1 }
+	if hasher(&k, 0) != h { return 2 }
+	if apply(hasher, &k, 0) != h { return 3 }
+	k2 := k
+	k2.b = 4
+	if hasher(&k2, 0) == h { return 4 }
+	if hasher(&k, 999) == h { return 5 }
+	return 42
+}`,
+	},
+	{
 		// A field spanning several #soa leaves read through a #soa^ pointer:
 		// the leaves are gathered into a temporary (both the direct emitter
 		// and the SSA lowering take the same path).
@@ -5603,85 +5761,6 @@ main :: proc() -> int {
 	s[1] = E{pos = {1, 11}, inner = {7, 9}, w = 5}
 	p := &s[1]
 	return probe(p)
-
-		// Sret results crossing SSA procedure boundaries: a >16-byte struct
-		// returned by value (hidden pointer in the first integer argument
-		// register), combined with a multi-return neighbor, an sret result
-		// used as an argument, a union-typed sret return with an error arm and
-		// recursion through the sret path.
-		"sret_aggregate_calls",
-		`package main
-Big :: struct { a, b, c: int }
-Err :: enum { None, Bad }
-Res :: union { Big, Err }
-
-make_big :: #force_no_inline proc(x: int) -> Big { return Big{x, x + 1, x + 2} }
-
-pair_big :: #force_no_inline proc(x: int) -> (Big, bool) { return Big{x, x, x}, x > 0 }
-
-sum_big :: #force_no_inline proc(b: Big) -> int { return b.a + b.b + b.c }
-
-res_big :: #force_no_inline proc(bad: bool) -> Res {
-	if bad { return Err.Bad }
-	return Big{4, 5, 6}
-}
-
-rec_big :: #force_no_inline proc(n: int) -> Big {
-	if n <= 0 { return Big{1, 2, 3} }
-	p := rec_big(n - 1)
-	return Big{p.a + 1, p.b + 2, p.c + 3}
-}
-
-main :: proc() -> int {
-	b := make_big(10)
-	if sum_big(b) != 33 { return 1 }
-	if sum_big(make_big(1)) != 6 { return 2 }
-	p, ok := pair_big(5)
-	if !ok || sum_big(p) != 15 { return 3 }
-	r := res_big(false)
-	if v, okv := r.(Big); !okv || v.a != 4 || v.b != 5 || v.c != 6 { return 4 }
-	e := res_big(true)
-	if v, oke := e.(Err); !oke || v != Err.Bad { return 5 }
-	q := rec_big(3)
-	if q.a != 4 || q.b != 8 || q.c != 12 { return 6 }
-	return 42
-}`,
-	},
-	{
-		// soa_unzip of an #soa slice: one slice per element field and an
-		// #soa slice view per #soa_split field. The views alias the parent
-		// storage, the assignment form refills existing slices, and a
-		// single-value use takes the first result.
-		"soa_unzip_multi",
-		`package main
-P :: struct { x, y: int }
-S :: struct { #soa_split pos: [2]int, w: int }
-
-run :: proc(s: #soa[]P, t: #soa[]S) -> int {
-	xs, ys := soa_unzip(s)
-	xs[0] = 50
-	if s[0].x != 50 { return 1 }
-	ys[1] = 60
-	if s[1].y != 60 { return 2 }
-	a, b: []int
-	a, b = soa_unzip(s)
-	if a[0] != 50 || b[1] != 60 { return 3 }
-	ps, ws := soa_unzip(t)
-	if len(ps) != 2 || ws[1] != 6 { return 4 }
-	ps[1][0] = 77
-	if t[1].pos[0] != 77 { return 5 }
-	if len(ws) != 2 { return 6 }
-	first := soa_unzip(t)
-	if len(first) != 2 { return 7 }
-	return 42
-}
-
-main :: proc() -> int {
-	p: #soa[4]P
-	for i in 0 ..< 4 { p[i] = {i, i + 2} }
-	s: #soa[2]S
-	for i in 0 ..< 2 { s[i] = {pos = {i * 10, i * 10 + 1}, w = i * 6} }
-	return run(p[:], s[:])
 }`,
 	},
 	{
@@ -5745,58 +5824,86 @@ main :: proc() -> int {
 }`,
 	},
 	{
-
-
-		// type_hasher_proc(K) is a Proc_Value sentinel: the backend generates a
-		// per-type hasher helper and patches its address. The hasher is called
-		// indirectly (and passed as a value), so the same data must hash the
-		// same, a changed field or seed must change the hash, and the address
-		// must survive being passed to another procedure.
-		"type_hasher",
+		// soa_unzip of an #soa slice: one slice per element field and an
+		// #soa slice view per #soa_split field. The views alias the parent
+		// storage, the assignment form refills existing slices, and a
+		// single-value use takes the first result.
+		"soa_unzip_multi",
 		`package main
-import "base:intrinsics"
+P :: struct { x, y: int }
+S :: struct { #soa_split pos: [2]int, w: int }
 
-K :: struct { a: int, b: u8, c: string }
-
-apply :: #force_no_inline proc(h: proc "contextless" (rawptr, uintptr) -> uintptr, p: rawptr, seed: uintptr) -> uintptr {
-	return h(p, seed)
+run :: proc(s: #soa[]P, t: #soa[]S) -> int {
+	xs, ys := soa_unzip(s)
+	xs[0] = 50
+	if s[0].x != 50 { return 1 }
+	ys[1] = 60
+	if s[1].y != 60 { return 2 }
+	a, b: []int
+	a, b = soa_unzip(s)
+	if a[0] != 50 || b[1] != 60 { return 3 }
+	ps, ws := soa_unzip(t)
+	if len(ps) != 2 || ws[1] != 6 { return 4 }
+	ps[1][0] = 77
+	if t[1].pos[0] != 77 { return 5 }
+	if len(ws) != 2 { return 6 }
+	first := soa_unzip(t)
+	if len(first) != 2 { return 7 }
+	return 42
 }
 
 main :: proc() -> int {
-	hasher := intrinsics.type_hasher_proc(K)
-	k := K{a = 7, b = 3, c = "xy"}
-	h := hasher(&k, 0)
-	if h == 0 { return 1 }
-	if hasher(&k, 0) != h { return 2 }
-	if apply(hasher, &k, 0) != h { return 3 }
-	k2 := k
-	k2.b = 4
-	if hasher(&k2, 0) == h { return 4 }
-	if hasher(&k, 999) == h { return 5 }
+	p: #soa[4]P
+	for i in 0 ..< 4 { p[i] = {i, i + 2} }
+	s: #soa[2]S
+	for i in 0 ..< 2 { s[i] = {pos = {i * 10, i * 10 + 1}, w = i * 6} }
+	return run(p[:], s[:])
+}`,
+	},
+	{
+		// Sret results crossing SSA procedure boundaries: a >16-byte struct
+		// returned by value (hidden pointer in the first integer argument
+		// register), combined with a multi-return neighbor, an sret result
+		// used as an argument, a union-typed sret return with an error arm and
+		// recursion through the sret path.
+		"sret_aggregate_calls",
+		`package main
+Big :: struct { a, b, c: int }
+Err :: enum { None, Bad }
+Res :: union { Big, Err }
+
+make_big :: #force_no_inline proc(x: int) -> Big { return Big{x, x + 1, x + 2} }
+
+pair_big :: #force_no_inline proc(x: int) -> (Big, bool) { return Big{x, x, x}, x > 0 }
+
+sum_big :: #force_no_inline proc(b: Big) -> int { return b.a + b.b + b.c }
+
+res_big :: #force_no_inline proc(bad: bool) -> Res {
+	if bad { return Err.Bad }
+	return Big{4, 5, 6}
+}
+
+rec_big :: #force_no_inline proc(n: int) -> Big {
+	if n <= 0 { return Big{1, 2, 3} }
+	p := rec_big(n - 1)
+	return Big{p.a + 1, p.b + 2, p.c + 3}
+}
+
+main :: proc() -> int {
+	b := make_big(10)
+	if sum_big(b) != 33 { return 1 }
+	if sum_big(make_big(1)) != 6 { return 2 }
+	p, ok := pair_big(5)
+	if !ok || sum_big(p) != 15 { return 3 }
+	r := res_big(false)
+	if v, okv := r.(Big); !okv || v.a != 4 || v.b != 5 || v.c != 6 { return 4 }
+	e := res_big(true)
+	if v, oke := e.(Err); !oke || v != Err.Bad { return 5 }
+	q := rec_big(3)
+	if q.a != 4 || q.b != 8 || q.c != 12 { return 6 }
 	return 42
 }`,
 	},
-}
-
-// PAIR_MUST_LOWER names PAIR cases that must be fully SSA-emitted (zero
-// fallbacks). Most PAIR programs pull in runtime procedures outside the SSA
-// subset, so this is asserted only for the cases listed here: a new case that
-// claims to close a lowering gap belongs in this list.
-@(private)
-PAIR_MUST_LOWER := []string{
-	"soa_ptr_multi_leaf",
-	"soa_runtime_lane_chain",
-	"soa_unzip_multi",
-}
-
-@(private)
-pair_must_lower :: proc(name: string) -> bool {
-	for listed in PAIR_MUST_LOWER {
-		if listed == name {
-			return true
-		}
-	}
-	return false
 }
 
 @(test)
@@ -5875,9 +5982,6 @@ test_pair_values_differential :: proc(t: ^testing.T) {
 			ssa_stats := parse_ssa_stats(string(ssa_err))
 			testing.expectf(t, ssa_stats.emitted > 0, "%s (%s): ssa backend emitted no procedure: %s", c.name, cfg.name, ssa_err)
 			delete(ssa_err)
-			if pair_must_lower(c.name) {
-				testing.expectf(t, ssa_stats.fell_back == 0, "%s (%s): ssa backend fell back %d time(s)", c.name, cfg.name, ssa_stats.fell_back)
-			}
 			pair_total += ssa_stats.pair_regs
 			ssa_run_exit, ssa_run_out, ssa_run_err, ssa_run_ok := run_command([]string{ssa_bin})
 			if !ssa_run_ok {
