@@ -2022,10 +2022,14 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A constant zero divisor is a check-time error even in a short-circuited
+# branch (the reference checks both operands of && and ||), so the runtime
+# short-circuit test uses a non-constant divisor.
 build_and_run short_circuit 2 'package main
+zero: int
 main :: proc() -> int {
-	if false && (1 / 0 == 0) { return 1 }
-	if true || (1 / 0 == 0) { return 2 }
+	if false && (1 / zero == 0) { return 1 }
+	if true || (1 / zero == 0) { return 2 }
 	return 3
 }'
 
