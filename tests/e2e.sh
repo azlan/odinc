@@ -711,6 +711,210 @@ ODIN_EOF
 	pass=$((pass + 1))
 }
 
+# By-value aggregates across the C ABI through the SSA backend: struct
+# arguments and results in integer and SSE registers, mixed classes, pure
+# padding eightbytes (NO_CLASS), stack-passed aggregates (register
+# exhaustion and >16 bytes), the hidden result pointer for large returns and
+# a 512-byte aggregate through the rep-movsb stack copy. Every check returns
+# a distinct nonzero code on mismatch; the SSA variant additionally asserts
+# that the procedure with the calls was really emitted by the SSA backend
+# instead of silently falling back.
+foreign_aggregate_abi() {
+	local name="foreign_aggregate_abi"
+	if ! command -v cc >/dev/null 2>&1; then
+		echo "ok   $name (skipped: cc not found)"
+		return
+	fi
+	cat > "$TMP/$name.c" <<'CEOF'
+#include <stdint.h>
+typedef struct { uint64_t a, b; } P2;
+typedef struct { double x, y; } D2;
+typedef struct { uint64_t a; double b; } UD;
+typedef struct { uint32_t a, b, c; } U3;
+typedef struct { uint64_t a, b, c; } U24;
+typedef struct { int8_t a; int32_t b; } Pad;
+typedef struct { uint64_t a, b, c, d, e, f; } U48;
+typedef struct { uint64_t x[64]; } Big;
+P2 c_make_p2(uint64_t a, uint64_t b) { P2 p = {a, b}; return p; }
+uint64_t c_sum_p2(P2 p) { return p.a + p.b; }
+D2 c_make_d2(double x, double y) { D2 d = {x, y}; return d; }
+double c_sum_d2(D2 d) { return d.x + d.y; }
+UD c_make_ud(uint64_t a, double b) { UD u = {a, b}; return u; }
+double c_sum_ud(UD u) { return (double)u.a + u.b; }
+U3 c_make_u3(uint32_t a, uint32_t b, uint32_t c) { U3 u = {a,b,c}; return u; }
+uint32_t c_sum_u3(U3 u) { return u.a + u.b + u.c; }
+U24 c_make_u24(uint64_t a, uint64_t b, uint64_t c) { U24 u = {a,b,c}; return u; }
+uint64_t c_sum_u24(U24 u) { return u.a + u.b + u.c; }
+Pad c_make_pad(int8_t a, int32_t b) { Pad p = {a,b}; return p; }
+int32_t c_sum_pad(Pad p) { return p.a + p.b; }
+U48 c_make_u48(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+	U48 u = {a,b,c,d,e,f}; return u;
+}
+uint64_t c_sum_u48(U48 u) { return u.a+u.b+u.c+u.d+u.e+u.f; }
+Big c_make_big(uint64_t seed) { Big b; for (int i = 0; i < 64; i++) b.x[i] = seed + (uint64_t)i; return b; }
+uint64_t c_sum_big(Big b) { uint64_t s = 0; for (int i = 0; i < 64; i++) s += b.x[i]; return s; }
+uint64_t c_many(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, P2 p, D2 q) {
+	return a+b+c+d+e+f + p.a + p.b + (uint64_t)(q.x + q.y);
+}
+uint64_t c_exhaust_int(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, P2 p) {
+	return a+b+c+d+e+f + p.a*100 + p.b;
+}
+double c_exhaust_sse(double a, double b, double c, double d, double e, double f, double g, double h, D2 q) {
+	return a+b+c+d+e+f+g+h + q.x*100 + q.y;
+}
+typedef float v4f __attribute__((vector_size(16)));
+v4f c_id_v4f(v4f v) { return v; }
+typedef struct __attribute__((aligned(16))) { int64_t a; } A16;
+A16 c_make_a16(int64_t a) { A16 s; s.a = a; return s; }
+int64_t c_sum_a16(A16 s) { return s.a; }
+#include <stdarg.h>
+uint64_t c_va_p2(int n, ...) {
+	va_list ap; va_start(ap, n);
+	P2 p = va_arg(ap, P2);
+	double d = va_arg(ap, double);
+	va_end(ap);
+	return p.a + p.b + (uint64_t)d;
+}
+uint64_t c_va_d2(int n, ...) {
+	va_list ap; va_start(ap, n);
+	D2 q = va_arg(ap, D2);
+	va_end(ap);
+	return (uint64_t)(q.x * 10 + q.y);
+}
+CEOF
+	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
+		echo "FAIL $name: C compile failed" >&2
+		cat "$TMP/$name.ccerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	cat > "$TMP/$name.odin" <<ODIN_EOF
+package main
+
+P2  :: struct { a, b: u64 }
+D2  :: struct { x, y: f64 }
+UD  :: struct { a: u64, b: f64 }
+U3  :: struct { a, b, c: u32 }
+U24 :: struct { a, b, c: u64 }
+Pad :: struct { a: i8, b: i32 }
+U48 :: struct { a, b, c, d, e, f: u64 }
+Big :: struct { x: [64]u64 }
+A16 :: struct #align(16) { a: i64 }
+V4F :: #simd[4]f32
+
+foreign import cobj "$name.o"
+
+foreign cobj {
+	c_make_p2  :: proc(a, b: u64) -> P2 ---
+	c_sum_p2   :: proc(p: P2) -> u64 ---
+	c_make_d2  :: proc(x, y: f64) -> D2 ---
+	c_sum_d2   :: proc(d: D2) -> f64 ---
+	c_make_ud  :: proc(a: u64, b: f64) -> UD ---
+	c_sum_ud   :: proc(u: UD) -> f64 ---
+	c_make_u3  :: proc(a, b, c: u32) -> U3 ---
+	c_sum_u3   :: proc(u: U3) -> u32 ---
+	c_make_u24 :: proc(a, b, c: u64) -> U24 ---
+	c_sum_u24  :: proc(u: U24) -> u64 ---
+	c_make_pad :: proc(a: i8, b: i32) -> Pad ---
+	c_sum_pad  :: proc(p: Pad) -> i32 ---
+	c_make_u48 :: proc(a, b, c, d, e, f: u64) -> U48 ---
+	c_sum_u48  :: proc(u: U48) -> u64 ---
+	c_make_big :: proc(seed: u64) -> Big ---
+	c_sum_big  :: proc(b: Big) -> u64 ---
+	c_many     :: proc(a, b, c, d, e, f: u64, p: P2, q: D2) -> u64 ---
+	c_exhaust_int :: proc(a, b, c, d, e, f: u64, p: P2) -> u64 ---
+	c_exhaust_sse :: proc(a, b, c, d, e, f, g, h: f64, q: D2) -> f64 ---
+	c_id_v4f   :: proc(v: V4F) -> V4F ---
+	c_make_a16 :: proc(a: i64) -> A16 ---
+	c_sum_a16  :: proc(s: A16) -> i64 ---
+	c_va_p2    :: proc(n: int, #c_vararg args: ..any) -> u64 ---
+	c_va_d2    :: proc(n: int, #c_vararg args: ..any) -> u64 ---
+}
+
+run_cases :: proc() -> int {
+	p := c_make_p2(11, 22)
+	if p.a != 11 || p.b != 22 { return 1 }
+	if c_sum_p2(P2{3, 4}) != 7 { return 2 }
+	d := c_make_d2(1.5, 2.5)
+	if d.x != 1.5 || d.y != 2.5 { return 3 }
+	if c_sum_d2(D2{0.25, 0.5}) != 0.75 { return 4 }
+	u := c_make_ud(9, 0.5)
+	if u.a != 9 || u.b != 0.5 { return 5 }
+	if c_sum_ud(UD{9, 0.5}) != 9.5 { return 6 }
+	u3 := c_make_u3(1, 2, 3)
+	if u3.a != 1 || u3.b != 2 || u3.c != 3 { return 7 }
+	if c_sum_u3(U3{4, 5, 6}) != 15 { return 8 }
+	u24 := c_make_u24(1, 2, 3)
+	if u24.a != 1 || u24.b != 2 || u24.c != 3 { return 9 }
+	if c_sum_u24(U24{7, 8, 9}) != 24 { return 10 }
+	pad := c_make_pad(-3, 100)
+	if pad.a != -3 || pad.b != 100 { return 11 }
+	if c_sum_pad(Pad{-3, 100}) != 97 { return 12 }
+	u48 := c_make_u48(1, 2, 3, 4, 5, 6)
+	if u48.a != 1 || u48.f != 6 { return 13 }
+	if c_sum_u48(U48{1, 2, 3, 4, 5, 6}) != 21 { return 14 }
+	big := c_make_big(1000)
+	if big.x[0] != 1000 || big.x[63] != 1063 { return 15 }
+	sum: u64
+	for i in 0 ..< 64 { sum += 1000 + u64(i) }
+	if c_sum_big(big) != sum { return 16 }
+	if c_many(1, 2, 3, 4, 5, 6, P2{7, 8}, D2{0.5, 1.5}) != 38 { return 17 }
+	if c_exhaust_int(1, 2, 3, 4, 5, 6, P2{7, 8}) != 729 { return 18 }
+	if c_exhaust_sse(1, 2, 3, 4, 5, 6, 7, 8, D2{0.5, 0.25}) != 86.25 { return 19 }
+	v := c_id_v4f(V4F{5, 6, 7, 8})
+	if v[2] != 7 { return 20 }
+	a := c_make_a16(77)
+	if a.a != 77 { return 21 }
+	raw := transmute([16]u8)a
+	if raw[8] != 0 || raw[9] != 0 || raw[10] != 0 || raw[11] != 0 ||
+	   raw[12] != 0 || raw[13] != 0 || raw[14] != 0 || raw[15] != 0 { return 22 }
+	if c_sum_a16(A16{77}) != 77 { return 23 }
+	if c_va_p2(0, P2{3, 4}, f64(2.0)) != 9 { return 24 }
+	if c_va_d2(0, D2{1.5, 0.25}) != 15 { return 25 }
+	return 0
+}
+
+main :: proc() -> int {
+	return run_cases()
+}
+ODIN_EOF
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (by-value aggregates across the C ABI)"
+	pass=$((pass + 1))
+	if ! ODINC_DEBUG_SSA=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/${name}_ssa" 2>"$TMP/${name}_ssa.err"; then
+		echo "FAIL $name (ssa): compile failed" >&2
+		cat "$TMP/${name}_ssa.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if ! grep -q "ssa emit: run_cases" "$TMP/${name}_ssa.err"; then
+		echo "FAIL $name (ssa): run_cases did not emit through the SSA backend" >&2
+		grep -E "ssa (fallback|select failed|lower failed): run_cases" "$TMP/${name}_ssa.err" >&2 || true
+		fail=$((fail + 1))
+		return
+	fi
+	if run_bin "$TMP/${name}_ssa"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   ${name}_ssa (by-value aggregates across the C ABI through SSA)"
+	pass=$((pass + 1))
+}
+
 # A C object may call the compiler-rt/libgcc helpers the runtime defines with
 # "__" link names (__extendhfsf2 for a _Float16->float conversion, for
 # example). The official compiler keeps those runtime procedures as external
@@ -2867,6 +3071,7 @@ export_c_data
 com_convention_callback
 foreign_multi_return
 f16_c_abi
+foreign_aggregate_abi
 f16_runtime_helpers
 abi_stack_layout
 abi_vector_packing

@@ -4994,6 +4994,46 @@ main :: proc() -> int {
 	return 42
 }`,
 	},
+	{
+		// Foreign (C ABI) aggregate results: libc div/ldiv/lldiv return a
+		// struct by value (div_t is one integer eightbyte in RAX, ldiv_t and
+		// lldiv_t are two in RAX:RDX), so the C call returns a memory-class
+		// value the SSA selector reassembles from the ABI registers. The
+		// struct fields pin down each returned word.
+		"foreign_struct_return",
+		`package main
+import "core:c/libc"
+main :: proc() -> int {
+	d := libc.div(17, 5)
+	if d.quot != 3 || d.rem != 2 { return 1 }
+	l := libc.ldiv(100, 7)
+	if l.quot != 14 || l.rem != 2 { return 2 }
+	ll := libc.lldiv(-9, 2)
+	if ll.quot != -4 || ll.rem != -1 { return 3 }
+	return 42
+}`,
+	},
+	{
+		// A by-value aggregate in a C variadic tail: the lowered argument is
+		// an address, so the lowerer retags it with the aggregate's own type
+		// (the classifier must see the struct, not a pointer). The one-double
+		// struct occupies the same XMM register a plain double would, so
+		// snprintf's %f reads it back exactly.
+		"foreign_variadic_struct",
+		`package main
+foreign import libc "system:c"
+foreign libc {
+	snprintf :: proc(buf: [^]u8, size: uint, fmt: cstring, #c_vararg args: ..any) -> i32 ---
+}
+S :: struct { d: f64 }
+main :: proc() -> int {
+	buf: [64]u8
+	n := snprintf(&buf[0], 64, "%.1f", S{d = 2.5})
+	if n < 0 { return 1 }
+	if string(buf[:n]) != "2.5" { return 2 }
+	return 42
+}`,
+	},
 }
 
 @(test)
