@@ -4405,6 +4405,16 @@ main :: proc() {
 	}
 }'
 
+# Constant case values must be distinct, even in a tagged bool switch.
+expect_reject duplicate_switch_case "Duplicate case 'false'" 'package main
+main :: proc() {
+	value := false
+	switch value {
+	case false:
+	case false:
+	}
+}'
+
 
 # A generic instantiation inside a switch case must not clobber the switch
 # bookkeeping: a later fallthrough in the same procedure is still legal.
@@ -9471,6 +9481,7 @@ import "base:intrinsics"
 IS_FLOAT :: intrinsics.type_is_float
 only_float :: proc(x: $T) -> int where IS_FLOAT(T) { return 0 }
 main :: proc() -> int { return only_float(1) }'
+
 
 build_and_run overflow_intrinsics 42 'package main
 main :: proc() -> int {

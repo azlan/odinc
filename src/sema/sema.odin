@@ -36390,6 +36390,31 @@ switch_base_is_addressable :: proc(c: ^Checker, e: ^checked.Expr) -> bool {
 	}
 }
 
+// switch_case_key identifies a constant switch case value for duplicate
+// detection: the coerced type plus the value's bits.
+@(private)
+switch_case_key :: proc(cv: Const_Value) -> string {
+	if len(cv.string_bytes) > 0 {
+		return fmt.tprintf("s%d:%.*s", cv.type, len(cv.string_bytes), cv.string_bytes)
+	}
+	return fmt.tprintf("v%d:%d:%d:%v:%v", cv.type, cv.int_value, cv.int_hi, cv.bool_value, cv.float_value)
+}
+
+@(private)
+switch_case_value_text :: proc(tt: ^types.Table, cv: Const_Value) -> string {
+	if len(cv.string_bytes) > 0 {
+		return fmt.tprintf("%q", string(cv.string_bytes))
+	}
+	k := types.kind_of(tt, cv.type)
+	if k == .Bool {
+		return "true" if cv.bool_value else "false"
+	}
+	if k == .F16 || k == .F32 || k == .F64 {
+		return fmt.tprintf("%v", cv.float_value)
+	}
+	return fmt.tprintf("%d", i64(cv.int_value))
+}
+
 check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 	// Internal markers from the range desugar (ranges are desugared before
 	// sema), resolved here because only the checker knows the runtime's name
@@ -38922,6 +38947,10 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 		cases := make([dynamic]checked.Switch_Case, 0, len(stmt.cases))
 		has_default := false
 		cases_ok := true
+		// Constant case values must be distinct (the reference checks this
+		// for tagged and conditional switches alike).
+		seen_cases: map[string]int
+		defer delete(seen_cases)
 		for ac in stmt.cases {
 			cc: checked.Switch_Case
 			cc.pos = ac.pos
@@ -39039,6 +39068,36 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 					delete(values)
 					cases_ok = false
 					break
+				}
+				// Constant case values must be distinct, like the reference.
+				// Type-denoting cases (typeid/union/any tags) are skipped:
+				// they are compared by type identity in the reference, and
+				// this compiler's type table folds some distinct builtin
+				// types together (e.g. uintptr and uint).
+				if !is_type_switch && stmt.expr != nil {
+					k_tag := types.kind_of(&c.program.types, tag_type)
+					check_dup := k_tag != .Typeid && k_tag != .Union && k_tag != .Any && k_tag != .Pointer && k_tag != .Multi_Pointer && k_tag != .Rawptr && k_tag != .Procedure
+					for av, vi in ac.values {
+						if !check_dup || av == nil || values[vi] == nil {
+							continue
+						}
+						cv, cv_ok := const_eval_quiet(c, av, tag_type)
+						if !cv_ok {
+							continue
+						}
+						key := switch_case_key(cv)
+						if _, dup := seen_cases[key]; dup {
+							diag.add(c.diags, av.pos, "Duplicate case '%s'", switch_case_value_text(&c.program.types, cv))
+							values_ok = false
+							break
+						}
+						seen_cases[key] = av.pos
+					}
+					if !values_ok {
+						delete(values)
+						cases_ok = false
+						break
+					}
 				}
 				cc.values = values
 				if stmt.switch_var != "" && len(values) != 1 {
