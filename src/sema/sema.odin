@@ -37781,15 +37781,32 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 							values_ok = false
 							break
 						}
+						// tag_tid is the union variant the tag is compared
+						// against: `tid` itself, or `^tid` for the deprecated
+						// Type_Info.variant shim (`case Type_Info_X:` while
+						// the union holds `^Type_Info_X`). The case binding
+						// stays `tid`; the backend dereferences the stored
+						// pointer.
+						tag_tid := tid
 						if types.kind_of(&c.program.types, tag.left.type) == .Union {
 							is_variant := false
 							for v in types.union_data(&c.program.types, tag.left.type).variants {
 								if v == tid { is_variant = true; break }
 							}
 							if !is_variant {
-								diag.add(c.diags, av.pos, "type %s is not a variant of union %s", type_name(&c.program.types, tid), type_name(&c.program.types, tag.left.type))
-								values_ok = false
-								break
+								if type_info_variant_shim_ok(&c.program.types, tag.left.type, tid) {
+									for v in types.union_data(&c.program.types, tag.left.type).variants {
+										elem := strip_distinct_id(&c.program.types, v)
+										if types.kind_of(&c.program.types, elem) == .Pointer && types.elem_of(&c.program.types, elem) == tid {
+											tag_tid = v
+											break
+										}
+									}
+								} else {
+									diag.add(c.diags, av.pos, "type %s is not a variant of union %s", type_name(&c.program.types, tid), type_name(&c.program.types, tag.left.type))
+									values_ok = false
+									break
+								}
 							}
 						}
 						ce := new_expr(c)
@@ -37797,13 +37814,13 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 						ce.type = types.TYPEID
 						ce.pos = av.pos
 						if types.kind_of(&c.program.types, tag.left.type) == .Union {
-							if tv, tv_ok := types.union_tag_for_variant(&c.program.types, tag.left.type, tid); tv_ok {
+							if tv, tv_ok := types.union_tag_for_variant(&c.program.types, tag.left.type, tag_tid); tv_ok {
 								ce.int_value = tv
 							} else {
-								ce.int_value = u64(tid)
+								ce.int_value = u64(tag_tid)
 							}
 						} else {
-							ce.int_value = u64(tid)
+							ce.int_value = u64(tag_tid)
 						}
 						values[vi] = ce
 						bound_type = tid

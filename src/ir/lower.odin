@@ -8917,6 +8917,29 @@ payload_ptr :: proc(l: ^Lowerer, payload: Value_ID, ty: types.ID) -> Value_ID {
 	return field_ptr(&l.b, payload, 0, types.add_pointer(l.tt, ty))
 }
 
+// shim_variant_of: the deprecated Type_Info.variant shim. When `target` is not
+// a variant itself but `^target` is (the union holds pointers), returns the
+// pointer variant; otherwise INVALID.
+@(private)
+shim_variant_of :: proc(l: ^Lowerer, union_id, target: types.ID) -> types.ID {
+	if types.kind_of(l.tt, union_id) != .Union {
+		return types.INVALID
+	}
+	variants := types.union_data(l.tt, union_id).variants
+	for vt in variants {
+		if vt == target {
+			return types.INVALID
+		}
+	}
+	for vt in variants {
+		elem := resolve_distinct_type(l.tt, vt)
+		if types.kind_of(l.tt, elem) == .Pointer && types.elem_of(l.tt, elem) == target {
+			return vt
+		}
+	}
+	return types.INVALID
+}
+
 // lower_type_switch_bind copies a matched type-switch case's payload into its
 // bound local (or aliases it for a ref binding). The default case binds the
 // whole base value.
@@ -8930,11 +8953,28 @@ lower_type_switch_bind :: proc(l: ^Lowerer, c: ^checked.Switch_Case, t: Type_Tag
 	if l.failed {
 		return
 	}
+	// Deprecated Type_Info.variant shim: the payload holds `^T` while the case
+	// binds `T` (value) or `^T` (reference); dereference the stored pointer.
+	shim_ptr := INVALID_VALUE
+	if t.is_union {
+		target := bt
+		if c.bound_ref && types.kind_of(l.tt, target) == .Pointer {
+			target = types.elem_of(l.tt, target)
+		}
+		if shim_variant_of(l, t.base, target) != types.INVALID {
+			ptr_ty := types.add_pointer(l.tt, target)
+			shim_ptr = load(&l.b, payload_ptr(l, t.payload, ptr_ty), ptr_ty)
+		}
+	}
 	if c.bound_ref {
 		// The bound local is a reference: its type is already a pointer to
 		// the payload type (sema declares it ^bound_type), so the stored
 		// value is the payload address retyped to the local's type - not a
 		// pointer to it.
+		if shim_ptr != INVALID_VALUE {
+			store(&l.b, addr, shim_ptr)
+			return
+		}
 		ref_ty := bt
 		if types.kind_of(l.tt, bt) == .Pointer {
 			ref_ty = types.elem_of(l.tt, bt)
@@ -8944,6 +8984,15 @@ lower_type_switch_bind :: proc(l: ^Lowerer, c: ^checked.Switch_Case, t: Type_Tag
 	}
 	if c.is_default && !t.is_union {
 		store(&l.b, addr, t.header)
+		return
+	}
+	if shim_ptr != INVALID_VALUE {
+		if value_class(l.tt, bt) == .Mem {
+			blit(&l.b, addr, shim_ptr, i64(types.size_of(l.tt, bt)))
+		} else {
+			v := load(&l.b, payload_ptr(l, shim_ptr, bt), bt)
+			store(&l.b, addr, v)
+		}
 		return
 	}
 	if value_class(l.tt, bt) == .Mem {
@@ -8972,15 +9021,28 @@ lower_type_assert :: proc(l: ^Lowerer, e: ^checked.Expr) -> (r: Type_Assert_Resu
 		return {}, false
 	}
 	want := u64(e.type)
+	r.payload = t.payload
 	if types.kind_of(l.tt, t.base) == .Union {
 		tv, found := types.union_tag_for_variant(l.tt, t.base, e.type)
 		if !found {
-			lower_failf(l, "type assertion to non-variant type %s", types.name_of(l.tt, e.type))
-			return {}, false
+			// Deprecated Type_Info.variant shim (`.(T)` while the union holds
+			// `^T`): compare against the pointer variant's tag and yield the
+			// stored pointer as the payload address.
+			vt := shim_variant_of(l, t.base, e.type)
+			if vt == types.INVALID {
+				lower_failf(l, "type assertion to non-variant type %s", types.name_of(l.tt, e.type))
+				return {}, false
+			}
+			tv, found = types.union_tag_for_variant(l.tt, t.base, vt)
+			if !found {
+				lower_failf(l, "type assertion to non-variant type %s", types.name_of(l.tt, e.type))
+				return {}, false
+			}
+			ptr_ty := types.add_pointer(l.tt, e.type)
+			r.payload = load(&l.b, payload_ptr(l, t.payload, ptr_ty), ptr_ty)
 		}
 		want = tv
 	}
-	r.payload = t.payload
 	r.ok = icmp(&l.b, .Eq, types.BOOL, t.tag, const_int(&l.b, types.U64, want))
 	return r, true
 }

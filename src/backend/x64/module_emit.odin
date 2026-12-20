@@ -17277,9 +17277,12 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 	emit_expr(p, call.left)
 	push_rax(p)
 	is_union_mo := types.kind_of(tt, call.left.type) == .Union
+	deref_mo := false
 	if is_union_mo {
 		emit_load_union_tag(e, tt, call.left.type, .RCX, .RAX, 0)
-		mov_r64_imm64(e, .RAX, union_variant_tag(tt, call.left.type, target))
+		tag_mo, dr_mo := union_assert_variant(tt, call.left.type, target)
+		deref_mo = dr_mo
+		mov_r64_imm64(e, .RAX, tag_mo)
 	} else {
 		mov_r64_m64(e, .RCX, .RAX, 8)
 		mov_r64_imm64(e, .RAX, u64(target))
@@ -17293,6 +17296,9 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 	emit_jmp(p, done_label)
 	bind_label(p, match_label)
 	if !is_union_mo {
+		mov_r64_m64(e, .RAX, .RAX, 0)
+	}
+	if deref_mo {
 		mov_r64_m64(e, .RAX, .RAX, 0)
 	}
 	emit_load_at_rax(p, target)
@@ -18816,18 +18822,32 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		for c, i in stmt.cases {
 			bind_label(p, body_labels[i])
 			if c.bound_local >= 0 && stmt.switch_base != nil {
+				// The deprecated Type_Info.variant shim (`case Type_Info_X:`
+				// while the union holds `^Type_Info_X`) binds the pointee: the
+				// payload is a `^T` that must be dereferenced once, for value
+				// and reference bindings alike.
+				shim_deref := false
+				if types.kind_of(&p.m.program.types, stmt.switch_base.type) == .Union && c.bound_type != types.INVALID && c.bound_type != types.VOID {
+					deref_target := c.bound_type
+					if c.bound_ref && types.kind_of(&p.m.program.types, deref_target) == .Pointer {
+						deref_target = types.elem_of(&p.m.program.types, deref_target)
+					}
+					if _, dr := union_assert_variant(&p.m.program.types, stmt.switch_base.type, deref_target); dr {
+						shim_deref = true
+					}
+				}
 				if has_base_temp {
 					// Reference bindings must alias the original storage,
 					// not the base temp copy, when the base is an lvalue.
 					base_is_lvalue := stmt.switch_base.kind == .Local || stmt.switch_base.kind == .Global || stmt.switch_base.kind == .Field || stmt.switch_base.kind == .Index || stmt.switch_base.kind == .Deref
 					if c.bound_ref && base_is_lvalue {
 						emit_lvalue_addr(p, stmt.switch_base)
-						if types.kind_of(&p.m.program.types, stmt.switch_base.type) != .Union {
+						if types.kind_of(&p.m.program.types, stmt.switch_base.type) != .Union || shim_deref {
 							mov_r64_m64(e, .RAX, .RAX, 0)
 						}
 					} else {
 						lea_r64_m64(e, .RAX, .RBP, base_disp)
-						if types.kind_of(&p.m.program.types, stmt.switch_base.type) != .Union {
+						if types.kind_of(&p.m.program.types, stmt.switch_base.type) != .Union || shim_deref {
 							mov_r64_m64(e, .RAX, .RAX, 0)
 						}
 						if !c.bound_ref {

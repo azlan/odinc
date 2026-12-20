@@ -7885,6 +7885,62 @@ main :: proc() -> int {
 	return 42
 }'
 
+# The deprecated Type_Info.variant shim: `case Type_Info_X:` on a union that
+# holds `^Type_Info_X` binds the pointee (value and reference bindings), and the
+# tag compares against the pointer variant's tag.
+build_and_run type_info_variant_switch_shim 42 'package main
+import "base:runtime"
+Foo :: struct { a: int, b: f32 }
+main :: proc() -> int {
+	ti := runtime.type_info_base(type_info_of(Foo))
+	matched := 0
+	#partial switch v in ti.variant {
+	case runtime.Type_Info_Struct:
+		if v.field_count != 2 { return 1 }
+		if v.size != size_of(Foo) { return 2 }
+		if v.names[1] != "b" { return 3 }
+		matched += 1
+	case runtime.Type_Info_Union:
+		return 4
+	}
+	#partial switch &w in ti.variant {
+	case runtime.Type_Info_Struct:
+		if &w != ti.variant.(^runtime.Type_Info_Struct) { return 5 }
+		if rawptr(&w) != rawptr(ti) { return 6 }
+		matched += 1
+	}
+	#partial switch u in ti.variant {
+	case runtime.Type_Info_Struct, runtime.Type_Info_Union:
+		if _, ok := u.(^runtime.Type_Info_Struct); !ok { return 7 }
+		matched += 1
+	}
+	s, ok := ti.variant.(runtime.Type_Info_Struct)
+	if !ok || s.field_count != 2 { return 8 }
+	if ti.variant.(runtime.Type_Info_Struct).size != size_of(Foo) { return 9 }
+	p := &ti.variant.(runtime.Type_Info_Struct)
+	if rawptr(p) != rawptr(ti) { return 10 }
+	if matched != 3 { return 11 }
+	return 42
+}'
+
+build_and_run_ssa type_info_variant_switch_shim_ssa 42 'package main
+import "base:runtime"
+Foo :: struct { a: int, b: f32 }
+main :: proc() -> int {
+	ti := runtime.type_info_base(type_info_of(Foo))
+	#partial switch v in ti.variant {
+	case runtime.Type_Info_Struct:
+		if v.field_count != 2 || v.size != size_of(Foo) { return 1 }
+	}
+	#partial switch &w in ti.variant {
+	case runtime.Type_Info_Struct:
+		if &w != ti.variant.(^runtime.Type_Info_Struct) { return 2 }
+	}
+	s, ok := ti.variant.(runtime.Type_Info_Struct)
+	if !ok || s.field_count != 2 { return 3 }
+	return 42
+}'
+
 build_and_run swizzle_multi_assign_swap 42 'package main
 main :: proc() -> int {
 	v := [4]f32{1, 2, 3, 4}
