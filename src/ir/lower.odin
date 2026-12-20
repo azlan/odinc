@@ -4227,6 +4227,16 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Multi_Result:
 		return lower_multi_result(l, e)
 
+	case .Complex_Construct:
+		return lower_complex_construct(l, e)
+
+	case .Imaginary_Literal:
+		if types.kind_of(l.tt, resolve_distinct_type(l.tt, e.type)) == .Complex128 {
+			return make_pair(&l.b, e.type, const_float(&l.b, types.F64, 0), const_float(&l.b, types.F64, e.float_value))
+		}
+		lower_fail(l, "imaginary literal of unsupported type")
+		return INVALID_VALUE
+
 	case .Component:
 		// real/imag of a complex value (or_index 0/1): the pair words of a
 		// complex128, the two packed f32 halves of a complex64. Quaternions,
@@ -4588,6 +4598,18 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 					// whole-XMM move.
 					return convert(&l.b, .Bitcast, e.type, x)
 				}
+			}
+			if sc == .Pair_Float && dc == .Pair_Int {
+				// complex128 <-> u128/i128: the two words cross banks one by
+				// one (a whole pair bitcast has no encoding).
+				lo := convert(&l.b, .Bitcast, types.U64, pair_lo(&l.b, types.F64, x))
+				hi := convert(&l.b, .Bitcast, types.U64, pair_hi(&l.b, types.F64, x))
+				return make_pair(&l.b, e.type, lo, hi)
+			}
+			if sc == .Pair_Int && dc == .Pair_Float {
+				lo := convert(&l.b, .Bitcast, types.F64, pair_lo(&l.b, types.U64, x))
+				hi := convert(&l.b, .Bitcast, types.F64, pair_hi(&l.b, types.U64, x))
+				return make_pair(&l.b, e.type, lo, hi)
 			}
 			lower_fail(l, "transmute of unsupported type")
 			return INVALID_VALUE
@@ -5872,6 +5894,14 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		re := binary(&l.b, word, types.F64, xr, yr)
 		im := binary(&l.b, word, types.F64, xi, yi)
 		return make_pair(&l.b, operand_type, re, im)
+	}
+	if k == .Complex64 && (op == .Add || op == .Sub) {
+		// A complex64 is two packed f32 halves (real low): add them as floats,
+		// not as the integer word they are stored in.
+		word := op == .Add ? Inst_Kind.FAdd : Inst_Kind.FSub
+		re := binary(&l.b, word, types.F32, complex64_part(l, x, false), complex64_part(l, y, false))
+		im := binary(&l.b, word, types.F32, complex64_part(l, x, true), complex64_part(l, y, true))
+		return pack_complex64(l, type_id, re, im)
 	}
 	if k == .I128 || k == .U128 {
 		#partial switch op {
@@ -8636,6 +8666,62 @@ lower_bool_conversion :: proc(l: ^Lowerer, src, dst: types.ID, x: Value_ID) -> V
 		return convert(&l.b, .Bitcast, dst, w)
 	}
 	return convert(&l.b, .Ext, dst, w, 0)
+}
+
+// complex64_part extracts one f32 component of a packed complex64 word.
+@(private)
+complex64_part :: proc(l: ^Lowerer, x: Value_ID, high: bool) -> Value_ID {
+	bits := convert(&l.b, .Bitcast, types.U64, x)
+	w := bits
+	if high {
+		w = binary(&l.b, .Shr, types.U64, bits, const_int(&l.b, types.U64, 32))
+	}
+	half := convert(&l.b, .Trunc, types.U32, w)
+	return convert(&l.b, .Bitcast, types.F32, half)
+}
+
+// pack_complex64 packs two f32 components into a complex64 word (real low).
+@(private)
+pack_complex64 :: proc(l: ^Lowerer, ty: types.ID, re, im: Value_ID) -> Value_ID {
+	lo := convert(&l.b, .Bitcast, types.U32, re)
+	hi := convert(&l.b, .Bitcast, types.U32, im)
+	wide := binary(&l.b, .Or, types.U64,
+		convert(&l.b, .Ext, types.U64, lo, 0),
+		binary(&l.b, .Shl, types.U64, convert(&l.b, .Ext, types.U64, hi, 0), const_int(&l.b, types.U64, 32)))
+	return convert(&l.b, .Bitcast, ty, wide)
+}
+
+// lower_complex_construct builds `complex(re, im)` (and the component form of
+// a complex constant): complex128 is a {real, imag} pair of f64 words,
+// complex64 is the two f32 halves packed into one 8-byte word (real low).
+@(private)
+lower_complex_construct :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	base := resolve_distinct_type(l.tt, e.type)
+	k := types.kind_of(l.tt, base)
+	if k != .Complex64 && k != .Complex128 {
+		lower_failf(l, "complex construction of unsupported type %s", types.name_of(l.tt, e.type))
+		return INVALID_VALUE
+	}
+	elem := types.elem_of(l.tt, base)
+	parts: [2]Value_ID
+	for i in 0 ..< 2 {
+		if i < len(e.args) && e.args[i] != nil {
+			v := lower_expr(l, e.args[i])
+			if l.failed {
+				return INVALID_VALUE
+			}
+			parts[i] = convert_value(l, v, e.args[i].type, elem)
+		} else {
+			parts[i] = const_float(&l.b, elem, 0)
+		}
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
+	if k == .Complex128 {
+		return make_pair(&l.b, e.type, parts[0], parts[1])
+	}
+	return pack_complex64(l, e.type, parts[0], parts[1])
 }
 
 // lower_f16_conversion converts to or from f16. A half is an integer-class

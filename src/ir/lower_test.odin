@@ -1740,6 +1740,40 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// complex64 is one 8-byte XMM word and complex128 a pair of f64 words:
+		// construction, arithmetic, pair loads/stores and word-wise transmutes
+		// between complex128 and u128.
+		"complex_values",
+		`package main
+to_u :: #force_no_inline proc(c: complex128) -> u128 {
+	return transmute(u128)c
+}
+to_c :: #force_no_inline proc(u: u128) -> complex128 {
+	return transmute(complex128)u
+}
+add128 :: #force_no_inline proc(a, b: complex128) -> complex128 {
+	return a + b
+}
+add64 :: #force_no_inline proc(a, b: complex64) -> complex64 {
+	return a + b
+}
+pack64 :: #force_no_inline proc(x: f32, y: f32) -> complex64 {
+	return complex(x, y)
+}
+main :: proc() -> int {
+	c := complex(f64(1.5), f64(2.5))
+	if to_c(to_u(c)) != c { return 1 }
+	if add128(c, c) != complex(f64(3), f64(5)) { return 2 }
+	d := pack64(1.5, 2.5)
+	if real(d) != 1.5 || imag(d) != 2.5 { return 3 }
+	e64 := add64(d, d)
+	if real(e64) != 3 || imag(e64) != 5 { return 4 }
+	e := to_c(u128(0))
+	if e != complex(f64(0), f64(0)) { return 5 }
+	return 42
+}`,
+	},
+	{
 		// `or_else` takes the first result of a multi-result call when its
 		// trailing ok/error result says success, else the fallback; a failed
 		// type assertion is the other form.

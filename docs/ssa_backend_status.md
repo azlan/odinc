@@ -132,6 +132,10 @@ Covered operations (one-word `Int` and `Float` value classes):
 - `real`/`imag`/`jmag`/`kmag` components: the pair words of a complex128, the
   packed f32 halves of a complex64, and the `[i, j, k, real]` storage slot of a
   quaternion (quaternion64's f16 components still hit the f16 gap);
+- complex values: `complex(re, im)` construction and `1i` (complex128 as a
+  {real, imag} pair, complex64 as the packed halves), component-wise add/sub
+  for both widths, loads/stores (complex128 through the pair legalization),
+  and word-wise `transmute` between complex128 and u128/i128;
 - `raw_data` of slices/strings/dynamic arrays/arrays, `abs` (float sign-bit
   clear, signed-integer select), `count_leading_zeros`/`count_trailing_zeros`
   (zero-masked bsr/bsf at the operand width), `len`/indexing/slicing of
@@ -604,6 +608,32 @@ Validation: `src/backend/x64` 81/81 and `src/ir` 36/36 with
 self-host chain gen1 -> gen2 -> gen3 with `gen2 == gen3` byte-identical, and
 gen2 checks a one-procedure program and builds/runs bst under SSA; full suite
 all unit packages green, e2e 954 passed (the bst timing gate is load-flaky).
+
+### M8.74 evidence
+
+**complex64 / complex128 values.**
+
+- complex64 is one 8-byte word held in XMM: loads and stores move it as a
+  float word (`sel_mem_kind_ok` accepts it, the encoder uses `movsd`) instead
+  of failing "load of unsupported type".
+- A complex128 load/store goes through the pair legalization too (its
+  `Pair_Float` words are f64).
+- `complex(re, im)` lowers: complex128 as a {real, imag} pair of f64 words,
+  complex64 as the packed f32 halves (real low); `1i` builds the imag-only
+  pair.
+- complex64 `+`/`-` are component-wise f32 operations on the unpacked halves
+  (complex128 already had the pair form).
+- `transmute` between complex128 and u128/i128 crosses banks word by word
+  (a whole pair bitcast has no encoding).
+- Flips `reflect.as_i64`.
+
+New corpus case: `complex_values` (PAIR_CASES).
+
+Coverage (`ODINC_DEBUG_SSA`): bst 302 -> 307 emitted (121 fell back; the
+f16 round accounts for four of the five flips and this round for `as_i64`).
+
+Validation: `src/ir` 37/37, `src/backend/x64` 87/87; complex64/complex128
+probes print the same values under both backends.
 
 ### M8.73 evidence
 

@@ -267,6 +267,9 @@ sel_mem_kind_ok :: proc(s: ^Sel, type_id: types.ID) -> bool {
 	#partial switch k {
 	case .F32, .F64:
 		return true
+	case .Complex64:
+		// One 8-byte word held in an XMM register (two packed f32 components).
+		return true
 	case .Bit_Set:
 		// One-word sets move as their storage integer; wider sets are 2-word
 		// values and take the pair path instead.
@@ -1081,7 +1084,7 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		if s.failed {
 			return
 		}
-		if ir.value_class(s.tt, inst.type) == .Pair_Int {
+		if vc := ir.value_class(s.tt, inst.type); vc == .Pair_Int || vc == .Pair_Float {
 			sel_pair_load(s, v, p, s.fn.values[int(args[0])].type)
 			return
 		}
@@ -1106,7 +1109,7 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		vt := s.fn.values[int(args[1])].type
-		if ir.value_class(s.tt, vt) == .Pair_Int {
+		if vc := ir.value_class(s.tt, vt); vc == .Pair_Int || vc == .Pair_Float {
 			sel_pair_store(s, p, val, s.fn.values[int(args[0])].type)
 			return
 		}

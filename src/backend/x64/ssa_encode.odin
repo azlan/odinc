@@ -617,7 +617,8 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 	if tt != nil {
 		kind = types.kind_of(tt, inst.type)
 	}
-	is_float := kind == .F32 || kind == .F64
+	// complex64 is one 8-byte word held in XMM as well.
+	is_float := kind == .F32 || kind == .F64 || kind == .Complex64
 	is_vec := tt != nil && ir.value_class(tt, inst.type) == .Vec128
 	#partial switch inst.op {
 	case .Label, .Jmp, .Jcc, .Ret, .Ud2, .Call, .Call_Indirect:
@@ -1514,7 +1515,11 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			enc_store_vec(s, inst.dst, .XMM0)
 			return
 		}
-		if kind == .F32 || kind == .F64 {
+		if kind == .Complex64 {
+			// Two packed f32 components: one 8-byte XMM load.
+			movsd_xmm_m64(e, .XMM0, .RAX, 0)
+			enc_store_xmm(s, inst.dst, .XMM0, false)
+		} else if kind == .F32 || kind == .F64 {
 			emit_load_float_at_reg(e, kind, .RAX, 0)
 			enc_store_xmm(s, inst.dst, .XMM0, is_f32)
 		} else {
@@ -1542,7 +1547,10 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			movups_m128_xmm(e, .R10, 0, .XMM0)
 			return
 		}
-		if kind == .F32 || kind == .F64 {
+		if kind == .Complex64 {
+			enc_load_xmm(s, inst.b, .XMM0, false)
+			movsd_m64_xmm(e, .R10, 0, .XMM0)
+		} else if kind == .F32 || kind == .F64 {
 			enc_load_xmm(s, inst.b, .XMM0, is_f32)
 			emit_store_float_at_reg(e, kind, .R10, 0)
 		} else {
