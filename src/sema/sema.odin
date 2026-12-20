@@ -5000,6 +5000,23 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 						append(&env.pending_global_reads, gi)
 					}
 					gk := types.kind_of(env.tt, g.type)
+					if gk == .Procedure {
+						// A procedure-typed global: its value is a descriptor
+						// emitted with the global's initializer.
+						pv_target := -1
+						for it_pv in g.inits {
+							if it_pv.kind == .Proc_Value {
+								pv_target = it_pv.target
+								break
+							}
+						}
+						if pv_target >= 0 {
+							return Const_Value{type = g.type, int_value = u64(pv_target)}, true
+						}
+						if env.global_init_done != nil && gi < len(env.global_init_done) && !env.global_init_done[gi] {
+							append(&env.pending_global_reads, gi)
+						}
+					}
 					if (gk == .Struct || gk == .Array || gk == .Simd || gk == .Bit_Set || gk == .Matrix) && g.aggregate_bytes != nil {
 						return Const_Value{type = g.type, bytes = g.aggregate_bytes}, true
 					}
@@ -8666,6 +8683,17 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 					return rets[0].type, true
 				}
 			}
+			// A procedure-typed global holds the callee (`callback()` where
+			// callback := proc() -> int).
+			if gi_cb := find_global(env.program, e.name); gi_cb >= 0 {
+				gt_cb := env.program.globals[gi_cb].type
+				if types.kind_of(env.tt, strip_distinct_id(env.tt, gt_cb)) == .Procedure {
+					pd_cb := types.proc_data(env.tt, gt_cb)
+					if len(pd_cb.returns) == 1 {
+						return pd_cb.returns[0], true
+					}
+				}
+			}
 			// The reference may use the declared base name of a package-mangled
 			// procedure ("next" -> "__pkgN$next").
 			base_pi := -1
@@ -8727,6 +8755,17 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 				return proc_type_id_for_checked_proc(env.tt, &env.program.procs[pi]), true
 			}
 		}
+	}
+
+	#partial switch e.kind {
+	case .Deref:
+		if base_t, base_ok := infer_global_type(env, e.left); base_ok {
+			bt := strip_distinct_id(env.tt, base_t)
+			if types.kind_of(env.tt, bt) == .Pointer {
+				return types.elem_of(env.tt, bt), true
+			}
+		}
+		return types.INVALID, false
 	}
 
 	val, val_ok := const_eval_expr(env, e, false)
@@ -41200,18 +41239,18 @@ types.add_alias(&program.types, cd.name, tid)
 				inferred[i] = true
 				continue
 			}
-			t, t_ok := infer_global_type(&const_env, gd.expr)
-			#partial switch gd.expr.kind {
-			case .Address_Of, .Slice_Expr:
-				// Retry until the referenced global type is known.
-			case:
-				inferred[i] = true
+			scratch_inf: diag.List
+			inf_env := const_env
+			inf_env.diags = &scratch_inf
+			t, t_ok := infer_global_type(&inf_env, gd.expr)
+			diag.destroy(&scratch_inf)
+			if !t_ok {
+				// Retry next pass: another global's type may still be pending.
+				continue
 			}
-			if t_ok {
-				program.globals[i].type = t
-				inferred[i] = true
-				changed = true
-			}
+			program.globals[i].type = t
+			inferred[i] = true
+			changed = true
 		}
 		if !changed {
 			break
