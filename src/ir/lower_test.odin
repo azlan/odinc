@@ -782,6 +782,140 @@ main :: proc() -> int {
 		0,
 	},
 	{
+		// Half SIMD lanes compare as widened f32: NaN never equals and -0.0
+		// equals 0.0, like the direct emitter.
+		"vec_simd_f16_eq",
+		`package main
+main :: proc() -> int {
+	a := #simd[8]f16{1, 2, 3, 4, 5, 6, 7, 8}
+	b := a
+	c := #simd[8]f16{1, 2, 3, 4, 5, 6, 7, 9}
+	if a != b { return 1 }
+	if !(a == b) { return 2 }
+	if a == c { return 3 }
+	if !(a != c) { return 4 }
+	nan := transmute(f16)u16(0x7e00)
+	n := #simd[8]f16{nan, 0, 0, 0, 0, 0, 0, 0}
+	if n == n { return 5 }
+	if !(n != n) { return 6 }
+	negz_bits: u16 = 0x8000
+	negz := #simd[8]f16{transmute(f16)negz_bits, 0, 0, 0, 0, 0, 0, 0}
+	if negz != (#simd[8]f16{0, 0, 0, 0, 0, 0, 0, 0}) { return 7 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Mask-valued half comparisons: every predicate widens its lanes and
+		// writes an all-ones or zero mask lane, and the mask drives a select.
+		// The bare intrinsic names stand in for core:simd's wrappers (the unit
+		// test harness checks a single file with no package loader).
+		"vec_simd_f16_mask",
+		`package main
+main :: proc() -> int {
+	a := #simd[8]f16{1, 2, 3, 4, 5, 6, 7, 8}
+	c := #simd[8]f16{1, 2, 3, 4, 5, 6, 7, 9}
+	eq := simd_lanes_eq(a, c)
+	if eq[7] != 0 { return 1 }
+	if eq[0] == 0 { return 2 }
+	ne := simd_lanes_ne(a, c)
+	if ne[7] == 0 { return 3 }
+	if ne[0] != 0 { return 4 }
+	lt := simd_lanes_lt(a, c)
+	if lt[0] != 0 { return 5 }
+	if lt[7] == 0 { return 6 }
+	ge := simd_lanes_ge(a, c)
+	if ge[0] == 0 { return 7 }
+	if ge[7] != 0 { return 8 }
+	s := simd_select(lt, a, c)
+	if s[7] != 8 { return 9 }
+	if s[0] != 1 { return 10 }
+	nan := transmute(f16)u16(0x7e00)
+	n := #simd[8]f16{nan, 0, 0, 0, 0, 0, 0, 0}
+	if simd_lanes_lt(n, n)[0] != 0 { return 11 }
+	if simd_lanes_eq(n, n)[0] != 0 { return 12 }
+	if simd_lanes_ne(n, n)[0] == 0 { return 13 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Mask-valued f32 comparisons for the ordered predicates: the packed
+		// compare uses the legacy SSE immediates (Gt/Ge swap operands), and
+		// NaN matches only Ne.
+		"vec_simd_f32_mask",
+		`package main
+main :: proc() -> int {
+	a := #simd[4]f32{1, 2, 3, 4}
+	b := #simd[4]f32{4, 2, 1, 0}
+	lt := simd_lanes_lt(a, b)
+	if lt[0] == 0 || lt[1] != 0 || lt[2] != 0 || lt[3] != 0 { return 1 }
+	le := simd_lanes_le(a, b)
+	if le[0] == 0 || le[1] == 0 || le[2] != 0 || le[3] != 0 { return 2 }
+	gt := simd_lanes_gt(a, b)
+	if gt[0] != 0 || gt[1] != 0 || gt[2] == 0 || gt[3] == 0 { return 3 }
+	ge := simd_lanes_ge(a, b)
+	if ge[0] != 0 || ge[1] == 0 || ge[2] == 0 || ge[3] == 0 { return 4 }
+	nan := transmute(f32)u32(0x7fc0_0000)
+	n := #simd[4]f32{nan, 0, 0, 0}
+	if simd_lanes_lt(n, n)[0] != 0 { return 5 }
+	if simd_lanes_gt(n, n)[0] != 0 { return 6 }
+	if simd_lanes_ne(n, n)[0] == 0 { return 7 }
+	if simd_lanes_eq(n, n)[0] != 0 { return 8 }
+	s := simd_select(gt, a, b)
+	if s[0] != 4 || s[1] != 2 || s[2] != 3 || s[3] != 4 { return 9 }
+	nan64 := transmute(f64)u64(0x7ff8_0000_0000_0000)
+	p := #simd[2]f64{nan64, -0.0}
+	q := #simd[2]f64{1.0, 0.0}
+	if simd_lanes_lt(p, q)[0] != 0 { return 10 }
+	if simd_lanes_eq(p, q)[1] == 0 { return 11 }
+	if simd_lanes_ge(q, p)[1] == 0 { return 12 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Indexing a SIMD value with no address of its own (a call result)
+		// materializes it into a temp; the mask form goes through the same
+		// element-address path.
+		"vec_index_call",
+		`package main
+id :: proc(v: #simd[4]f32) -> #simd[4]f32 { return v }
+main :: proc() -> int {
+	v := #simd[4]f32{10, 20, 30, 40}
+	if id(v)[2] != 30 { return 1 }
+	if simd_lanes_lt(v, id(v))[1] != 0 { return 2 }
+	if simd_lanes_ge(v, id(v))[3] == 0 { return 3 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Mask-valued integer comparisons: signed lanes use pcmpgt directly,
+		// unsigned lanes flip the sign bit first.
+		"vec_simd_int_mask",
+		`package main
+main :: proc() -> int {
+	a := #simd[4]u32{0, 1, 0xffff_ffff, 0x8000_0000}
+	b := #simd[4]u32{0, 2, 1, 0x8000_0001}
+	lt := simd_lanes_lt(a, b)
+	if lt[0] != 0 || lt[1] == 0 || lt[2] != 0 || lt[3] == 0 { return 1 }
+	gt := simd_lanes_gt(a, b)
+	if gt[0] != 0 || gt[1] != 0 || gt[2] == 0 || gt[3] != 0 { return 2 }
+	x := #simd[4]i32{-5, -1, 0, 7}
+	y := #simd[4]i32{3, -2, 0, 6}
+	slt := simd_lanes_lt(x, y)
+	if slt[0] == 0 || slt[1] != 0 || slt[2] != 0 || slt[3] != 0 { return 3 }
+	bytes_a := #simd[16]u8{0, 255, 128, 127, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+	bytes_b := #simd[16]u8{1, 1, 129, 126, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+	blt := simd_lanes_lt(bytes_a, bytes_b)
+	if blt[0] == 0 || blt[1] != 0 || blt[2] == 0 || blt[3] != 0 { return 4 }
+	if blt[4] != 0 { return 5 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// Nested in a struct: matrix, quaternion, 16-byte SIMD, a wider SIMD
 		// (a memory object) and an array of SIMD all through the aggregate
 		// recursion.
@@ -2076,18 +2210,6 @@ main :: proc() -> int {
 	return 0
 }`,
 			"unsupported",
-		},
-		{
-			// Half-precision SIMD lanes have no lowered comparison.
-			"simd_f16_eq",
-			`package main
-main :: proc() -> int {
-	a := #simd[8]f16{1, 2, 3, 4, 5, 6, 7, 8}
-	b := a
-	if a == b { return 1 }
-	return 0
-}`,
-			"f16",
 		},
 		{
 			// Half arithmetic widens to f32, but a bool conversion of a half

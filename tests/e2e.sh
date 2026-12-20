@@ -1172,7 +1172,7 @@ _e2e_ssa_vec_and_direct() {
 		return
 	fi
 	local want_proc
-	for want_proc in dq_round shift_checks shuffle_checks find_first find_last; do
+	for want_proc in dq_round shift_checks shuffle_checks find_first find_last f16_checks; do
 		if ! grep -q "ssa emit: $want_proc" "$TMP/$name-ssa.err"; then
 			echo "FAIL $name: $want_proc was not SSA-emitted" >&2
 			grep -E "ssa (fallback|lower failed|select failed): $want_proc" "$TMP/$name-ssa.err" >&2 || true
@@ -6996,6 +6996,24 @@ ref_dq :: proc(v0, v1, v2, v3: [4]u32) -> ([4]u32, [4]u32, [4]u32, [4]u32) {
 	return a, b, c, d
 }
 
+// f16 lane comparisons: the bool form widens each lane to f32 and the mask
+// form writes an all-ones or zero lane per predicate.
+f16_checks :: proc() -> int {
+	a := #simd[8]f16{1, 2, 3, 4, 5, 6, 7, 8}
+	b := a
+	c := #simd[8]f16{1, 2, 3, 4, 5, 6, 7, 9}
+	if a != b { return 1 }
+	if !(a == b) { return 2 }
+	if a == c { return 3 }
+	eq := simd.lanes_eq(a, c)
+	if eq[7] != 0 || eq[0] == 0 { return 4 }
+	lt := simd.lanes_lt(a, c)
+	if lt[0] != 0 || lt[7] == 0 { return 5 }
+	sel := simd.select(lt, a, c)
+	if sel[7] != 8 || sel[0] != 1 { return 6 }
+	return 0
+}
+
 main :: proc() -> int {
 	in0 := [4]u32{0x11111111, 0x22222222, 0x33333333, 0x44444444}
 	in1 := [4]u32{0x55555555, 0x66666666, 0x77777777, 0x88888888}
@@ -7016,6 +7034,7 @@ main :: proc() -> int {
 	if rc := shift_checks(); rc != 0 { return rc }
 	if rc := shuffle_checks(); rc != 0 { return rc }
 	if rc := scan_checks(); rc != 0 { return rc }
+	if rc := f16_checks(); rc != 0 { return rc }
 	return 0
 }
 
