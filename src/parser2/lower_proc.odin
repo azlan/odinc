@@ -9,6 +9,21 @@ package parser2
 
 import "../ast"
 
+// take_atomic_attr lowers and consumes one pending atomic attribute. A
+// pending entry is set when it has a value node or a non-zero element
+// position (an attribute element always starts after the `@(`).
+take_atomic_attr :: proc(l: ^Lower, pending: ^Pending_Attr) -> ast.Atomic_Attr {
+	if pending.node == nil && pending.pos == 0 {
+		return {}
+	}
+	attr := ast.Atomic_Attr{pos = pending.pos}
+	if pending.node != nil {
+		attr.expr = lower_expr_heaproot(l, pending.node)
+	}
+	pending^ = {}
+	return attr
+}
+
 // lower_proc_lit converts a parser2 Proc_Lit node into ast.Proc.
 lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl := true, self_name := "", keep_enclosing_name := false) -> ast.Proc {
 	// A hoisted procedure is its own root: its body's slices are interior
@@ -71,6 +86,10 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		pd.deferred_kind = l.pending_deferred_kind
 		pd.deferred_name = l.pending_deferred_name
 		pd.target_features = take_target_features(l)
+		pd.futex = take_atomic_attr(l, &l.pending_futex)
+		pd.futex_parameter = take_atomic_attr(l, &l.pending_futex_parameter)
+		pd.synchronizes = take_atomic_attr(l, &l.pending_synchronizes)
+		pd.synchronizes_shared = take_atomic_attr(l, &l.pending_synchronizes_shared)
 		l.pending_is_test = false
 		l.pending_is_test_pos = 0
 		l.pending_is_init = false
@@ -599,7 +618,15 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	}
 	// A declaration that does not consume the pending target features (a
 	// plain constant, say) must not leak them to the next nested declaration.
-	defer clear(&l.pending_target_features)
+	// The atomic attributes are only consumed by a procedure declaration, so
+	// they are dropped the same way.
+	defer {
+		clear(&l.pending_target_features)
+		l.pending_futex = {}
+		l.pending_futex_parameter = {}
+		l.pending_synchronizes = {}
+		l.pending_synchronizes_shared = {}
+	}
 	if n.is_mutable {
 		return lower_local_decl(l, n)
 	}

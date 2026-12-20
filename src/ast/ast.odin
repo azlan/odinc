@@ -401,6 +401,20 @@ Distinct_Decl :: struct {
 
 Deferred_Proc_Kind :: enum u8 { None, In, Out, In_Out, In_By_Ptr, Out_By_Ptr, In_Out_By_Ptr }
 
+// One atomic-analysis attribute on a procedure (`@(futex=...)`,
+// `@(futex_parameter=...)`, `@(synchronizes=...)`,
+// `@(synchronizes_shared=...)`). The value is kept unevaluated: it is a
+// constant expression the checker folds against the intrinsic enum types.
+// None of these attributes affect code generation.
+Atomic_Attr :: struct {
+	// Attribute value, or nil for a bare `@(name)` (which the checker rejects
+	// for every one of these attributes).
+	expr: ^Expr,
+	// Position of the attribute element (`name=value`), where the official
+	// checker reports a bad value.
+	pos: int,
+}
+
 // Lazy_Body_Hook defers a procedure body until the checker reaches it.
 //
 // It is produced only by the experimental parser2 frontend: the body of a
@@ -495,6 +509,11 @@ Proc :: struct {
 	poly_names: []string,
 	deferred_kind: Deferred_Proc_Kind,
 	deferred_name: string,
+	// Atomic-analysis attributes, validated by the checker (see Atomic_Attr).
+	futex: Atomic_Attr,
+	futex_parameter: Atomic_Attr,
+	synchronizes: Atomic_Attr,
+	synchronizes_shared: Atomic_Attr,
 	// Deferred body (experimental parser2 frontend): zero when the body was
 	// parsed eagerly. See Lazy_Body_Hook.
 	lazy: Lazy_Body_Hook,
@@ -666,6 +685,10 @@ destroy_file :: proc(f: ^File) {
 		delete(pd.poly_names)
 		destroy_expr(pd.export_expr)
 		destroy_expr(pd.link_name_expr)
+		destroy_expr(pd.futex.expr)
+		destroy_expr(pd.futex_parameter.expr)
+		destroy_expr(pd.synchronizes.expr)
+		destroy_expr(pd.synchronizes_shared.expr)
 	}
 	delete(f.procs)
 	delete(f.consts)

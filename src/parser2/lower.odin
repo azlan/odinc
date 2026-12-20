@@ -333,6 +333,14 @@ File_When :: struct {
 	tag:             ast.When_Tag,
 }
 
+// Pending_Attr is an attribute value captured for the next declaration: the
+// value node (nil for a bare `@(name)`) and the position of the attribute
+// element, kept for the checker's diagnostics.
+Pending_Attr :: struct {
+	node: ^Node,
+	pos:  int,
+}
+
 // Lower is the lowering driver state. The embedded `helper` is a production
 // Parser used purely as a workbench for shared helpers: its nested-declaration
 // lists, `when` evaluation maps and polymorphic scope are filled by the
@@ -391,6 +399,12 @@ Lower :: struct {
 	pending_link_prefix:       string,
 	pending_deferred_kind:     ast.Deferred_Proc_Kind,
 	pending_deferred_name:     string,
+	// Atomic-analysis attributes (`@(futex=...)`, `@(synchronizes=...)`, ...)
+	// of the next procedure declaration.
+	pending_futex:               Pending_Attr,
+	pending_futex_parameter:     Pending_Attr,
+	pending_synchronizes:        Pending_Attr,
+	pending_synchronizes_shared: Pending_Attr,
 	// `@(enable_target_feature="...")` values applying to the next declaration.
 	pending_target_features:   [dynamic]string,
 	foreign_alias:             string,
@@ -979,6 +993,10 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 				case "private":
 					l.pending_privacy_explicit = true
 					l.pending_privacy = .Package
+				case "futex":               l.pending_futex = {pos = int(elem.begin)}
+				case "futex_parameter":     l.pending_futex_parameter = {pos = int(elem.begin)}
+				case "synchronizes":        l.pending_synchronizes = {pos = int(elem.begin)}
+				case "synchronizes_shared": l.pending_synchronizes_shared = {pos = int(elem.begin)}
 				}
 				continue
 			}
@@ -1064,6 +1082,14 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 				}
 				l.pending_deferred_kind = dk
 				l.pending_deferred_name = dotted_name(l, value)
+			case "futex":
+				l.pending_futex = {node = value, pos = int(elem.begin)}
+			case "futex_parameter":
+				l.pending_futex_parameter = {node = value, pos = int(elem.begin)}
+			case "synchronizes":
+				l.pending_synchronizes = {node = value, pos = int(elem.begin)}
+			case "synchronizes_shared":
+				l.pending_synchronizes_shared = {node = value, pos = int(elem.begin)}
 			case "enable_target_feature":
 				// `@(enable_target_feature="avx")`: the features this
 				// declaration's code enables. An inline asm template's
@@ -1137,6 +1163,10 @@ reset_pending :: proc(l: ^Lower) {
 	l.pending_link_prefix = ""
 	l.pending_deferred_kind = .None
 	l.pending_deferred_name = ""
+	l.pending_futex = {}
+	l.pending_futex_parameter = {}
+	l.pending_synchronizes = {}
+	l.pending_synchronizes_shared = {}
 	clear(&l.pending_target_features)
 }
 
