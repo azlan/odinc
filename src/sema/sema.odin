@@ -21259,8 +21259,11 @@ is_lvalue :: proc(e: ^checked.Expr) -> bool {
 		return false
 	}
 	#partial switch e.kind {
-	case .Local, .Global, .Deref, .Field, .Index, .Swizzle:
+	case .Local, .Global, .Field, .Index, .Swizzle:
 		return true
+	case .Deref:
+		// A load intrinsic's result is a value, not a place.
+		return !e.is_load_result
 	}
 	return false
 }
@@ -34558,6 +34561,9 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.pos = e.pos
 			out.left = arg
 			out.type = types.elem_of(&c.program.types, arg.type)
+			// The load produces a value, not a place: the reference rejects
+			// assigning to or addressing it, and boxing it into `any` copies.
+			out.is_load_result = true
 			return out
 		}
 		if callee_index < 0 && (call_cb == "unaligned_store" || call_cb == "volatile_store" || call_cb == "non_temporal_store") {

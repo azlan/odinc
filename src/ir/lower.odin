@@ -11545,8 +11545,11 @@ lower_box_any :: proc(l: ^Lowerer, any_ty: types.ID, src: ^checked.Expr) -> Valu
 	addr: Value_ID
 	is_lvalue := false
 	#partial switch src.kind {
-	case .Local, .Global, .Deref, .Field:
+	case .Local, .Global, .Field:
 		is_lvalue = true
+	case .Deref:
+		// A load intrinsic's result is a value: box a copy of it.
+		is_lvalue = !src.is_load_result
 	case .Index:
 		is_lvalue = types.kind_of(l.tt, src.left.type) != .Map
 	}
@@ -11561,8 +11564,16 @@ lower_box_any :: proc(l: ^Lowerer, any_ty: types.ID, src: ^checked.Expr) -> Valu
 			return INVALID_VALUE
 		}
 		if value_class(l.tt, src_ty) == .Mem {
-			// Aggregates already evaluate to their address.
-			addr = v
+			if src.is_load_result {
+				// A load result is a value: copy the loaded bytes so the
+				// `any` does not alias the memory the load read from.
+				tmp := alloca(&l.b, src_ty)
+				blit(&l.b, tmp, v, i64(types.size_of(l.tt, src_ty)))
+				addr = tmp
+			} else {
+				// Aggregates already evaluate to their address.
+				addr = v
+			}
 		} else {
 			tmp := alloca(&l.b, src_ty)
 			store(&l.b, tmp, v)

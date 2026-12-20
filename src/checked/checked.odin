@@ -46,6 +46,10 @@ Expr :: struct {
 	// An #optional_ok call used in a single-value context: backend must invoke
 	// the multi-return ABI and extract the first result.
 	single_optional: bool,
+	// A Deref that is the result of a load intrinsic (unaligned_load,
+	// volatile_load, non_temporal_load): it is a value, not a place, so it
+	// cannot be assigned to or addressed, and boxing it into `any` copies it.
+	is_load_result: bool,
 	// Type_Info_Of with a runtime typeid argument: look up the generated
 	// type table by id (or_index == 1 requests type_info_base unwrapping).
 	dyn_ti: bool,

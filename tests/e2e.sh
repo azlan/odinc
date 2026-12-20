@@ -20886,6 +20886,63 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A load intrinsic (unaligned_load, volatile_load, non_temporal_load) produces
+# a value, not a place: boxing it into `any` must copy the loaded value, so a
+# later write through the source pointer does not change what the `any` sees.
+build_and_run any_load_intrinsic_copies 0 'package main
+
+import "base:intrinsics"
+
+Pair :: struct { a, b: u32 }
+
+read_pair :: #force_no_inline proc(p: ^Pair, x: any) -> Pair {
+	p.a = 99
+	return (^Pair)(x.data)^
+}
+
+via_unaligned :: #force_no_inline proc(p: ^Pair) -> Pair { return read_pair(p, intrinsics.unaligned_load(p)) }
+via_volatile :: #force_no_inline proc(p: ^Pair) -> Pair { return read_pair(p, intrinsics.volatile_load(p)) }
+via_non_temporal :: #force_no_inline proc(p: ^Pair) -> Pair { return read_pair(p, intrinsics.non_temporal_load(p)) }
+
+main :: proc() -> int {
+	expected := Pair{1, 2}
+	pair := Pair{1, 2}
+	if via_unaligned(&pair) != expected { return 1 }
+	pair = {1, 2}
+	if via_volatile(&pair) != expected { return 2 }
+	pair = {1, 2}
+	if via_non_temporal(&pair) != expected { return 3 }
+	return 0
+}'
+
+# Same check through the SSA backend: a memory-class load result is blitted
+# into a fresh temporary before it is boxed.
+build_and_run_ssa any_load_intrinsic_copies_ssa 0 'package main
+
+import "base:intrinsics"
+
+Pair :: struct { a, b: u32 }
+
+read_pair :: #force_no_inline proc(p: ^Pair, x: any) -> Pair {
+	p.a = 99
+	return (^Pair)(x.data)^
+}
+
+via_unaligned :: #force_no_inline proc(p: ^Pair) -> Pair { return read_pair(p, intrinsics.unaligned_load(p)) }
+via_volatile :: #force_no_inline proc(p: ^Pair) -> Pair { return read_pair(p, intrinsics.volatile_load(p)) }
+via_non_temporal :: #force_no_inline proc(p: ^Pair) -> Pair { return read_pair(p, intrinsics.non_temporal_load(p)) }
+
+main :: proc() -> int {
+	expected := Pair{1, 2}
+	pair := Pair{1, 2}
+	if via_unaligned(&pair) != expected { return 1 }
+	pair = {1, 2}
+	if via_volatile(&pair) != expected { return 2 }
+	pair = {1, 2}
+	if via_non_temporal(&pair) != expected { return 3 }
+	return 0
+}'
+
 flush_e2e_jobs
 
 echo "e2e: $pass passed, $fail failed"

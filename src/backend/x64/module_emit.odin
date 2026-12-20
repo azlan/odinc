@@ -11354,8 +11354,11 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		is_lvalue_any := false
 		if !p.in_multi_assign {
 			#partial switch expr.left.kind {
-			case .Local, .Global, .Deref, .Field:
+			case .Local, .Global, .Field:
 				is_lvalue_any = !is_bit_field_any
+			case .Deref:
+				// A load intrinsic's result is a value: box a copy of it.
+				is_lvalue_any = !is_bit_field_any && !expr.left.is_load_result
 			case .Index:
 				is_lvalue_any = types.kind_of(tt, expr.left.left.type) != .Map
 			}
