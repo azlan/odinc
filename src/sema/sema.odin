@@ -20024,6 +20024,34 @@ new_expr :: proc(c: ^Checker) -> ^checked.Expr {
 	return e
 }
 
+// caller_location_expr builds the Source_Code_Location of a call site from the
+// location the parser recorded on the call expression. It is the implicit
+// location argument of assert/panic, so runtime diagnostics and the test
+// runner's expect_assert matching see the real source position.
+@(private)
+caller_location_expr :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
+	out := new_expr(c)
+	out.kind = .Caller_Location
+	out.type = types.CALLER_LOCATION
+	out.pos = e.pos
+	if e.call_loc != nil {
+		out.loc_proc = e.call_loc.proc_name
+		out.int_value = u64(e.call_loc.line)
+		out.or_index = e.call_loc.col
+		out.string_bytes = make([]u8, len(e.call_loc.file))
+		copy(out.string_bytes, e.call_loc.file)
+	}
+	return out
+}
+
+// attach_location_argument stores a call site's location as the single
+// `args` entry of an assert/panic expression.
+@(private)
+attach_location_argument :: proc(c: ^Checker, out: ^checked.Expr, e: ^ast.Expr) {
+	out.args = make([]^checked.Expr, 1)
+	out.args[0] = caller_location_expr(c, e)
+}
+
 @(private)
 new_stmt :: proc(c: ^Checker, kind: checked.Stmt_Kind, pos: int) -> ^checked.Stmt {
 	s := new(checked.Stmt)
@@ -31658,6 +31686,7 @@ diag.add(c.diags, e.pos, "'transmute' requires source and destination types of t
 			out.pos = e.pos
 			out.left = cond
 			out.right = msg
+			attach_location_argument(c, out, e)
 			return out
 		}
 		if callee_index < 0 && e.name == "panic" {
@@ -31683,6 +31712,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			out.type = types.VOID
 			out.pos = e.pos
 			out.left = msg
+			attach_location_argument(c, out, e)
 			return out
 		}
 		if callee_index < 0 && call_cb == "panic_contextless" {
@@ -31764,6 +31794,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			out.pos = e.pos
 			out.left = cond
 			out.right = msg
+			attach_location_argument(c, out, e)
 			return out
 		}
 		if callee_index < 0 && (call_cb == "real" || call_cb == "imag" || call_cb == "jmag" || call_cb == "kmag") {
@@ -43178,6 +43209,13 @@ types.add_alias(&program.types, cd.name, tid)
 				} else if kind_lu3 == .Struct {
 					sd_lu3 := types.struct_data(&program.types, types.ID(uid_lu3))
 					if !sd_lu3.complete { continue }
+					// A bit_field's members all share the backing integer:
+					// its layout is fixed by the declared bit widths, never
+					// by the member types' sizes. Re-laying it out as an
+					// ordinary struct here would push the members to their
+					// natural byte offsets (and inflate the size), corrupting
+					// every later bit_field access.
+					if sd_lu3.is_bit_field { continue }
 					off_lu3 := 0
 					raw_lu3 := 0
 					max_al_lu3 := 1
