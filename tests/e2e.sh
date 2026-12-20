@@ -19892,6 +19892,62 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A boolean switch tag is stored at the type's real width (1 byte for bool)
+# but was reloaded as a full 8-byte word to normalize it to 0/1: the
+# uninitialized upper stack bytes made a `false` payload match `true`
+# whenever a previous call had left something non-zero in that slot. This
+# is the shape cbor.encode_into_bytes hit for a decoded `\xf4` (false).
+build_and_run bool_switch_tag_load_width 0 'package main
+
+import "core:fmt"
+
+U :: union { i64, bool }
+
+enc :: proc(v: U) -> int {
+	switch x in v {
+	case bool:
+		switch x {
+		case true:  return 1
+		case false: return 0
+		}
+	case i64:
+		return int(x)
+	}
+	return -1
+}
+
+main :: proc() -> int {
+	a := enc(U(i64(0x100)))
+	b := enc(U(false))
+	fmt.println(a, b)
+	return b
+}'
+build_and_run_ssa bool_switch_tag_load_width_ssa 0 'package main
+
+import "core:fmt"
+
+U :: union { i64, bool }
+
+enc :: proc(v: U) -> int {
+	switch x in v {
+	case bool:
+		switch x {
+		case true:  return 1
+		case false: return 0
+		}
+	case i64:
+		return int(x)
+	}
+	return -1
+}
+
+main :: proc() -> int {
+	a := enc(U(i64(0x100)))
+	b := enc(U(false))
+	fmt.println(a, b)
+	return b
+}'
+
 # any(x) and cast(any)x box the value like a variable conversion.
 build_and_run any_conversion_boxes_value 0 'package main
 X :: 5

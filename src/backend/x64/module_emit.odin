@@ -20098,8 +20098,19 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_store_value_at_rbp(p, tag.type, tag_disp)
 				if bool_like_type(&p.m.program.types, tag.type) {
 					// Switch on a boolean matches by truthiness (a non-zero
-					// payload is `true`), like `if`.
-					mov_r64_m64(e, .RAX, .RBP, tag_disp)
+					// payload is `true`), like `if`. Load the payload at its
+					// real width: the tag temp is 8 bytes for scalars but the
+					// store above wrote only size_of(tag.type) bytes, so a
+					// full 8-byte load would treat uninitialized stack bytes
+					// as the upper payload (a decoded `false` flipping to
+					// `true` depending on what previously used the slot).
+					tag_size_real := types.size_of(&p.m.program.types, tag.type)
+					switch {
+					case tag_size_real <= 1: movzx_r64_m8(e, .RAX, .RBP, tag_disp)
+					case tag_size_real == 2: movzx_r64_m16(e, .RAX, .RBP, tag_disp)
+					case tag_size_real == 4: mov_r32_m32(e, .RAX, .RBP, tag_disp)
+					case:                   mov_r64_m64(e, .RAX, .RBP, tag_disp)
+					}
 					test_r64_r64(e, .RAX, .RAX)
 					emit_bool_from_flags(e, .NE)
 					mov_m64_r64(e, .RBP, tag_disp, .RAX)
