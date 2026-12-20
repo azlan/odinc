@@ -319,6 +319,8 @@ Struct_Decl :: struct {
 	pos: int,
 	end_pos: int,
 	when_tag: When_Tag,
+	// `struct(...) where cond`: evaluated per instantiation.
+	where_expr: ^Expr,
 }
 
 Enum_Field :: struct {
@@ -373,6 +375,8 @@ Union_Decl :: struct {
 	pos: int,
 	end_pos: int,
 	when_tag: When_Tag,
+	// `union(...) where cond`: evaluated per instantiation.
+	where_expr: ^Expr,
 }
 
 Simd_Decl :: struct {

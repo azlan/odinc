@@ -1704,6 +1704,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			sd.poly_constraints = constraints
 			sd.poly_defaults = defaults
 		}
+		sd.where_expr = lower_where_clauses(l, v.list2)
 		if emit {
 			append(&l.structs, sd)
 		}
@@ -1770,6 +1771,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			ud.poly_constraints = constraints_u
 			ud.poly_defaults = defaults_u
 		}
+		ud.where_expr = lower_where_clauses(l, v.list2)
 		if emit {
 			append(&l.unions, ud)
 		}

@@ -20643,6 +20643,30 @@ main :: proc() {
 	p^ = 9
 }'
 
+# A generic type's `where` clause is evaluated per instantiation: a false one
+# is an error, a true one instantiates normally.
+expect_reject generic_struct_where_false "'where' clause evaluated to false" 'package main
+
+A :: struct($N: int) where N > 0 {
+	items: [N]int,
+}
+
+main :: proc() {
+	a: A(0)
+	_ = a
+}'
+
+build_and_run generic_struct_where_true 0 'package main
+
+A :: struct($N: int) where N > 0 {
+	items: [N]int,
+}
+
+main :: proc() {
+	a: A(3)
+	if len(a.items) != 3 { os.exit(1) }
+}'
+
 flush_e2e_jobs
 
 echo "e2e: $pass passed, $fail failed"

@@ -784,6 +784,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		if len(sd.poly_names) > 0 {
 			inject_nested_struct_poly_params(&sd)
 		}
+		sd.where_expr = lower_where_clauses(l, v.list2)
 		idx := len(l.helper.nested_structs)
 		append(&l.helper.nested_structs, sd)
 		return marker(l, int(name_node.begin), 2, idx, 1)
@@ -847,6 +848,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		}
 		collect_union_poly_names(l, &ud)
 		inject_nested_union_poly_params(&ud)
+		ud.where_expr = lower_where_clauses(l, v.list2)
 		idx := len(l.helper.nested_unions)
 		append(&l.helper.nested_unions, ud)
 		return marker(l, int(name_node.begin), 4, idx, 1)

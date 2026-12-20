@@ -17226,6 +17226,40 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			return types.INVALID, false
 		}
 	}
+	if tmpl.where_expr != nil {
+		// A generic type's `where` clause is evaluated with its arguments
+		// substituted, exactly like a polymorphic procedure's at a call.
+		saved_sn_w := len(tt.subst_names)
+		saved_si_w := len(tt.subst_ids)
+		saved_in_w := len(tt.int_subst_names)
+		saved_it_w := len(tt.int_subst_types)
+		saved_iv_w := len(tt.int_subst_values)
+		for n_w, i_w in tmpl.poly_names {
+			if bounds[i_w] != types.INVALID {
+				types.push_subst(tt, n_w, bounds[i_w])
+			}
+			if has_int[i_w] {
+				it_w := int_types[i_w]
+				if it_w == types.INVALID {
+					it_w = types.INT
+				}
+				types.push_int_subst(tt, n_w, it_w, int_bounds[i_w])
+			}
+		}
+		scratch_w: diag.List
+		env_w := seed_const_env(tt, &scratch_w)
+		cv_w, ok_w := const_eval_expr(&env_w, tmpl.where_expr, false)
+		diag.destroy(&scratch_w)
+		resize(&tt.subst_names, saved_sn_w)
+		resize(&tt.subst_ids, saved_si_w)
+		resize(&tt.int_subst_names, saved_in_w)
+		resize(&tt.int_subst_types, saved_it_w)
+		resize(&tt.int_subst_values, saved_iv_w)
+		if ok_w && cv_w.type == types.BOOL && !cv_w.bool_value && where_expr_trusted(tmpl.where_expr, &env_w) {
+			diag.add(diags, te.pos, "'where' clause evaluated to false")
+			return types.INVALID, false
+		}
+	}
 	for gi in 0 ..< len(tt.generic_insts) {
 		inst := &tt.generic_insts[gi]
 		if inst.name != tmpl_name_gs || len(inst.bounds) != nparams || len(inst.int_bounds) != nparams {
@@ -18884,6 +18918,40 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 			continue
 		}
 		return types.INVALID, false
+	}
+	if tmpl.where_expr != nil {
+		// A generic union's `where` clause is evaluated with its arguments
+		// substituted, exactly like a polymorphic procedure's at a call.
+		saved_sn_w := len(tt.subst_names)
+		saved_si_w := len(tt.subst_ids)
+		saved_in_w := len(tt.int_subst_names)
+		saved_it_w := len(tt.int_subst_types)
+		saved_iv_w := len(tt.int_subst_values)
+		for n_w, i_w in tmpl.poly_names {
+			if bounds[i_w] != types.INVALID {
+				types.push_subst(tt, n_w, bounds[i_w])
+			}
+			if has_int[i_w] {
+				it_w := int_types[i_w]
+				if it_w == types.INVALID {
+					it_w = types.INT
+				}
+				types.push_int_subst(tt, n_w, it_w, int_bounds[i_w])
+			}
+		}
+		scratch_w: diag.List
+		env_w := seed_const_env(tt, &scratch_w)
+		cv_w, ok_w := const_eval_expr(&env_w, tmpl.where_expr, false)
+		diag.destroy(&scratch_w)
+		resize(&tt.subst_names, saved_sn_w)
+		resize(&tt.subst_ids, saved_si_w)
+		resize(&tt.int_subst_names, saved_in_w)
+		resize(&tt.int_subst_types, saved_it_w)
+		resize(&tt.int_subst_values, saved_iv_w)
+		if ok_w && cv_w.type == types.BOOL && !cv_w.bool_value && where_expr_trusted(tmpl.where_expr, &env_w) {
+			diag.add(diags, te.pos, "'where' clause evaluated to false")
+			return types.INVALID, false
+		}
 	}
 	for gi in 0 ..< len(tt.generic_union_insts) {
 		inst := &tt.generic_union_insts[gi]
@@ -43534,7 +43602,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			if !validate_struct_field_aligns(&when_env, diags, &sd) {
 				valid = false
 			}
-			append_fast(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, is_raw_union = sd.is_raw_union, is_packed = sd.is_packed, align_val = eval_align_expr(&when_env, sd.align_expr), min_field_align_val = eval_align_expr(&when_env, sd.min_field_align_expr), max_field_align_val = eval_align_expr(&when_env, sd.max_field_align_expr), poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields})
+			append_fast(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, is_raw_union = sd.is_raw_union, is_packed = sd.is_packed, align_val = eval_align_expr(&when_env, sd.align_expr), min_field_align_val = eval_align_expr(&when_env, sd.min_field_align_expr), max_field_align_val = eval_align_expr(&when_env, sd.max_field_align_expr), poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields, where_expr = sd.where_expr})
 			continue
 		}
 		struct_ids[i] = types.add_struct_placeholder(&program.types, sd.name)
@@ -43563,7 +43631,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 				valid = false
 			}
 			union_ids[i] = types.INVALID
-			append_fast(&program.types.generic_unions, types.Generic_Union_Info{name = ud.name, poly_names = ud.poly_names, no_nil = ud.no_nil, shared_nil = ud.shared_nil, variants = ud.variants})
+			append_fast(&program.types.generic_unions, types.Generic_Union_Info{name = ud.name, poly_names = ud.poly_names, no_nil = ud.no_nil, shared_nil = ud.shared_nil, variants = ud.variants, where_expr = ud.where_expr})
 			continue
 		}
 		union_ids[i] = types.add_union_placeholder(&program.types, ud.name)

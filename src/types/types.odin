@@ -167,6 +167,8 @@ Generic_Struct_Info :: struct {
 	poly_defaults: []^ast.Expr,
 	poly_constraints: []string,
 	fields: []Generic_Field,
+	// `struct(...) where cond`, evaluated per instantiation.
+	where_expr: ^ast.Expr,
 }
 
 Generic_Union_Info :: struct {
@@ -175,6 +177,8 @@ Generic_Union_Info :: struct {
 	no_nil: bool,
 	shared_nil: bool,
 	variants: []^ast.Type_Expr,
+	// `union(...) where cond`, evaluated per instantiation.
+	where_expr: ^ast.Expr,
 }
 
 Generic_Union_Instantiation :: struct {
