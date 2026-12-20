@@ -1031,7 +1031,12 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 	case .FPExt:
 		if sel_kind(s, s.fn.values[int(args[0])].type) == .F16 {
 			// f16 is an integer-class bit pattern: convert the bits, then
-			// reinterpret as f32.
+			// reinterpret as f32. The narrowing/widening pair is built for
+			// exactly f16 <-> f32.
+			if sel_kind(s, inst.type) != .F32 {
+				sel_fail(s, "f16 extension to a non-f32 type")
+				return
+			}
 			bits := m_new_vreg(s.mir, .Int, types.U32)
 			src := sel_vreg(s, args[0])
 			if s.failed {
@@ -1048,6 +1053,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		sel_un(s, inst, .FPExt)
 	case .FPTrunc:
 		if sel_kind(s, inst.type) == .F16 {
+			if sel_kind(s, s.fn.values[int(args[0])].type) != .F32 {
+				sel_fail(s, "f16 truncation from a non-f32 type")
+				return
+			}
 			bits := m_new_vreg(s.mir, .Int, types.U32)
 			src := sel_vreg(s, args[0])
 			if s.failed {

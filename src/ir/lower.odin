@@ -3517,9 +3517,9 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 // lower_make lowers `make(T, len[, cap][, allocator])` for slices and dynamic
 // arrays: allocate the payload, then fill the {data, len[, cap]} header. An
-// overflowing size leaves the zeroed header (the direct emitter reports an
-// allocator error instead; the error value is not observable here because the
-// checked AST discards it outside or_else).
+// overflowing size reports Out_Of_Memory and leaves the zeroed header; a
+// failed allocation keeps it zeroed too (the error is returned when the
+// caller asks for both results).
 @(private)
 lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	v, _ := lower_make_impl(l, e, false)
@@ -7766,7 +7766,22 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			}
 			target := &l.program.procs[callee.deferred_proc]
 			n := min(len(e.args), target.param_count)
-			register_deferred_call(l, callee.deferred_proc, args[:n])
+			// Memory-class arguments are captured by value: the deferred call
+			// runs at scope exit, after the source object may have changed
+			// (the direct emitter stages copies for the same reason).
+			saved := make([]Value_ID, n)
+			defer delete(saved)
+			for i in 0 ..< n {
+				v := args[i]
+				ty := l.fn.values[int(v)].type
+				if value_class(l.tt, ty) == .Mem {
+					tmp := alloca_object(l, ty)
+					blit(&l.b, tmp, v, i64(types.size_of(l.tt, ty)))
+					v = tmp
+				}
+				saved[i] = v
+			}
+			register_deferred_call(l, callee.deferred_proc, saved)
 		}
 	}
 	callee_v: Value_ID
@@ -8030,7 +8045,22 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			}
 			target := &l.program.procs[callee.deferred_proc]
 			n := min(len(e.args), target.param_count)
-			register_deferred_call(l, callee.deferred_proc, args[:n])
+			// Memory-class arguments are captured by value: the deferred call
+			// runs at scope exit, after the source object may have changed
+			// (the direct emitter stages copies for the same reason).
+			saved := make([]Value_ID, n)
+			defer delete(saved)
+			for i in 0 ..< n {
+				v := args[i]
+				ty := l.fn.values[int(v)].type
+				if value_class(l.tt, ty) == .Mem {
+					tmp := alloca_object(l, ty)
+					blit(&l.b, tmp, v, i64(types.size_of(l.tt, ty)))
+					v = tmp
+				}
+				saved[i] = v
+			}
+			register_deferred_call(l, callee.deferred_proc, saved)
 		}
 	}
 	if indirect {
