@@ -234,6 +234,9 @@ Proc_Builder :: struct {
 	frame_imm_offset: int,
 	aligned_frame: bool,
 	sret_offset: int,
+	// The prologue decided this procedure returns through the hidden result
+	// pointer (large aggregate, or a MEMORY-class one with unaligned fields).
+	uses_sret: bool,
 	is_multi_return: bool,
 	no_bounds_check: bool,
 	out_ptr_offset: int,
@@ -279,8 +282,47 @@ align8 :: proc(n: int) -> int {
 // the prologue after the procedure body has been emitted.
 @(private)
 alloc_temp :: proc(p: ^Proc_Builder, size: int) -> int {
-	p.frame_used = align8(p.frame_used) + align8(size)
+	// 16-byte slots by default: XMM-width values (vectors, aggregates holding
+	// them) are the widest thing a temp holds without an explicit alignment,
+	// and aligned SSE moves on a misaligned address fault.
+	p.frame_used = align_up_int(p.frame_used, 16)
+	p.frame_used = p.frame_used + align8(size)
 	return p.frame_used
+}
+
+// alloc_temp_aligned is alloc_temp for a value whose type needs more than the
+// 16-byte default (#simd[8]f32 has align 32, for example). The returned offset
+// is the slot's end; the slot starts at a multiple of `alignment`.
+@(private)
+alloc_temp_aligned :: proc(p: ^Proc_Builder, size, alignment: int) -> int {
+	al := alignment
+	if al < 8 {
+		al = 8
+	}
+	p.frame_used = align_up_int(p.frame_used, al)
+	p.frame_used = p.frame_used + align_up_int(size, al)
+	return p.frame_used
+}
+
+// alloc_temp_type allocates a temp holding a value of type `id`, aligned for
+// that type (over-aligned vectors must not be handed to aligned SSE moves).
+@(private)
+alloc_temp_type :: proc(p: ^Proc_Builder, id: types.ID) -> int {
+	return alloc_temp_aligned(p, types.size_of(&p.m.program.types, id), types.align_of(&p.m.program.types, id))
+}
+
+// returns_max_align is the strictest alignment among a procedure's results,
+// for the buffer that stages them.
+@(private)
+returns_max_align :: proc(tt: ^types.Table, returns: []checked.Return_Info) -> int {
+	a := 8
+	for r in returns {
+		al := types.align_of(tt, r.type)
+		if al > a {
+			a = al
+		}
+	}
+	return a
 }
 
 // Layout slots for the internal multi-return output buffer. Shared with the
@@ -1194,6 +1236,12 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 	case .Simd:
 		{
 			sz := types.size_of(tt, id)
+			if sz < 8 {
+				// 1/2/4-byte vectors travel in integer registers: clang
+				// classifies them INTEGER, not SSE.
+				mark_eightbyte_span(classes, base, sz, .Integer)
+				return
+			}
 			words := (sz + 7) / 8
 			if words > 2 {
 				words = 2
@@ -1218,6 +1266,70 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 		mark_eightbyte_span(classes, base, 16, .Integer)
 	case .Invalid, .Void:
 	}
+}
+
+// aggregate_has_unaligned_field reports whether any field inside an aggregate
+// sits at an offset that is not a multiple of its natural alignment (the
+// flattened absolute offset: a packed struct nested at offset 1 can still have
+// all its own fields aligned). The SysV psABI classifies such an aggregate as
+// MEMORY - passed on the stack and returned through a hidden pointer - and
+// LLVM's classifier implements exactly that rule, so a C compiler disagrees
+// with us otherwise (`struct #packed { a: i8, b: i32 }`).
+@(private)
+aggregate_has_unaligned_field :: proc(tt: ^types.Table, id: types.ID, base: int = 0, depth: int = 0) -> bool {
+	if depth > 16 {
+		return false
+	}
+	a := types.align_of(tt, id)
+	if a > 0 && base % a != 0 {
+		return true
+	}
+	k := types.kind_of(tt, id)
+	#partial switch k {
+	case .Struct, .Soa:
+		for f in types.struct_data(tt, id).fields {
+			if aggregate_has_unaligned_field(tt, f.type, base + f.offset, depth + 1) {
+				return true
+			}
+		}
+	case .Array, .Matrix:
+		info := types.info_of(tt, id)
+		esz := types.size_of(tt, info.elem)
+		if esz == 0 {
+			return false
+		}
+		for i in 0 ..< info.array_len {
+			if aggregate_has_unaligned_field(tt, info.elem, base + i * esz, depth + 1) {
+				return true
+			}
+		}
+	case .Union:
+		for variant in types.union_data(tt, id).variants {
+			if aggregate_has_unaligned_field(tt, variant, base, depth + 1) {
+				return true
+			}
+		}
+	case:
+	}
+	return false
+}
+
+// return_uses_memory implements the SysV return classification: aggregates
+// larger than 16 bytes or with unaligned fields come back through a hidden
+// result pointer, except bare vectors, which are returned in XMM registers
+// (32 bytes in xmm0:xmm1, 64 in xmm0..xmm3).
+@(private)
+return_uses_memory :: proc(tt: ^types.Table, id: types.ID) -> bool {
+	k := types.kind_of(tt, id)
+	sz := types.size_of(tt, id)
+	if k == .Simd {
+		return sz > 64
+	}
+	#partial switch k {
+	case .Struct, .Array, .Union, .Complex64, .Complex128, .Dynamic, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Soa, .Matrix, .Bit_Set:
+		return sz > 16 || aggregate_has_unaligned_field(tt, id)
+	}
+	return false
 }
 
 // Classify a <=16-byte aggregate into one or two eightbytes. A NO_CLASS
@@ -1280,6 +1392,11 @@ foreign_return_layout :: proc(tt: ^types.Table, returns: []checked.Return_Info) 
 		fl.words = 2
 	}
 	fl.uses_memory = fl.size > 16
+	for ret, i in returns {
+		if aggregate_has_unaligned_field(tt, ret.type, fl.offsets[i]) {
+			fl.uses_memory = true
+		}
+	}
 	if !fl.uses_memory {
 		for ret, i in returns {
 			classify_type_into(tt, ret.type, fl.offsets[i], &fl.classes)
@@ -1360,8 +1477,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 	locations := make([]Arg_Location, len(arg_types))
 	reg_used := 0
 	xmm_used := 0
-	ret_kind := types.kind_of(tt, return_type)
-	uses_sret := force_sret || (!multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix || ret_kind == .Bit_Set) && types.size_of(tt, return_type) > 16)
+	uses_sret := force_sret || (!multi_return && return_uses_memory(tt, return_type))
 	if multi_return || uses_sret {
 		reg_used = 1
 	}
@@ -1387,7 +1503,8 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 				stack_bytes = off + 16
 			}
 		} else if k == .Struct || k == .Array || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic || k == .Map || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 || k == .Soa || k == .Matrix {
-			if size > 16 {
+			// An aggregate with an unaligned field is MEMORY class (SysV).
+			if size > 16 || aggregate_has_unaligned_field(tt, id) {
 				off := stack_arg_off(tt, id, stack_bytes)
 				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = (size + 7) / 8, size = size}
 				stack_bytes = off + align_up_int(size, 8)
@@ -1714,9 +1831,9 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	c_ret_off := 0
 	if layout.uses_multi_out {
 		if is_indirect {
-			ret_temp_off = alloc_temp(p, return_buffer_size(tt, indirect_returns[:]))
+			ret_temp_off = alloc_temp_aligned(p, return_buffer_size(tt, indirect_returns[:]), returns_max_align(tt, indirect_returns[:]))
 		} else {
-			ret_temp_off = alloc_temp(p, return_buffer_size(tt, callee_proc.returns[:]))
+			ret_temp_off = alloc_temp_aligned(p, return_buffer_size(tt, callee_proc.returns[:]), returns_max_align(tt, callee_proc.returns[:]))
 		}
 	} else if foreign_multi {
 		// The internal result buffer keeps its own slot layout; the C ABI
@@ -1725,7 +1842,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		ret_temp_off = alloc_temp(p, return_buffer_size(tt, callee_proc.returns[:]))
 		c_ret_off = alloc_temp(p, max(foreign_layout.size, 8))
 	} else if layout.uses_sret {
-		ret_temp_off = alloc_temp(p, types.size_of(tt, ret_type))
+		ret_temp_off = alloc_temp_type(p, ret_type)
 	}
 
 	target_temp_off := 0
@@ -1794,7 +1911,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 				movsd_m64_xmm(e, .RBP, -i32(temp), .XMM0)
 			}
 		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Map || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 || arg_kind == .Soa || arg_kind == .Matrix || (arg_kind == .Bit_Set && size > 16) {
-			temp := alloc_temp(p, size)
+			temp := alloc_temp_aligned(p, size, types.align_of(tt, arg.type))
 			stage_offsets[i] = temp
 			lea_r64_m64(e, .RCX, .RBP, -i32(temp))
 			emit_copy_bytes(e, size)
@@ -2053,33 +2170,44 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 	} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix {
 		size := types.size_of(tt, ret_type)
-		classes, words := classify_aggregate(tt, ret_type)
-		words_map, _, _ := map_aggregate_words(classes, words)
-		temp_off := alloc_temp(p, size)
-		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
-		for w in 0 ..< words {
-			disp := i32(w * 8)
-			wm := words_map[w]
-			if wm.reg < 0 {
-				// Padding eightbyte: no register carries it.
-				xor_r32_r32(e, .R8, .R8)
-				mov_m64_r64(e, .RCX, disp, .R8)
-			} else if wm.is_float {
-				if wm.high {
-					movhps_m64_xmm(e, .RCX, disp, Xmm(u8(wm.reg)))
-				} else {
-					movq_r64_xmm(e, .R8, Xmm(u8(wm.reg)))
+		if ret_kind == .Simd && size > 16 {
+			// 32/64-byte vectors come back in consecutive XMM registers
+			// (the halves of ymm0 / zmm0), not in rax:rdx.
+			temp_off := alloc_temp_aligned(p, size, types.align_of(tt, ret_type))
+			lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+			for chunk in 0 ..< (size + 15) / 16 {
+				movups_m128_xmm(e, .RCX, i32(chunk * 16), Xmm(u8(chunk)))
+			}
+			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+		} else {
+			classes, words := classify_aggregate(tt, ret_type)
+			words_map, _, _ := map_aggregate_words(classes, words)
+			temp_off := alloc_temp(p, size)
+			lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+			for w in 0 ..< words {
+				disp := i32(w * 8)
+				wm := words_map[w]
+				if wm.reg < 0 {
+					// Padding eightbyte: no register carries it.
+					xor_r32_r32(e, .R8, .R8)
 					mov_m64_r64(e, .RCX, disp, .R8)
-				}
-			} else {
-				if wm.reg == 0 {
-					mov_m64_r64(e, .RCX, disp, .RAX)
+				} else if wm.is_float {
+					if wm.high {
+						movhps_m64_xmm(e, .RCX, disp, Xmm(u8(wm.reg)))
+					} else {
+						movq_r64_xmm(e, .R8, Xmm(u8(wm.reg)))
+						mov_m64_r64(e, .RCX, disp, .R8)
+					}
 				} else {
-					mov_m64_r64(e, .RCX, disp, .RDX)
+					if wm.reg == 0 {
+						mov_m64_r64(e, .RCX, disp, .RAX)
+					} else {
+						mov_m64_r64(e, .RCX, disp, .RDX)
+					}
 				}
 			}
+			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 		}
-		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 	}
 	if !is_indirect && callee_proc != nil && (callee_proc.deferred_kind == .Out || callee_proc.deferred_kind == .In_Out) {
 		if !layout.uses_sret && is_int_scalar_kind(types.kind_of(tt, ret_type)) {
@@ -2435,9 +2563,9 @@ emit_direct_call :: proc(p: ^Proc_Builder, callee_idx: int, arg_offs: []int) -> 
 	defer delete(layout.locations)
 	ret_off := 0
 	if layout.uses_multi_out {
-		ret_off = alloc_temp(p, return_buffer_size(tt, callee.returns[:]))
+		ret_off = alloc_temp_aligned(p, return_buffer_size(tt, callee.returns[:]), returns_max_align(tt, callee.returns[:]))
 	} else if layout.uses_sret {
-		ret_off = alloc_temp(p, types.size_of(tt, ret_type))
+		ret_off = alloc_temp_type(p, ret_type)
 	}
 	total_stack := layout.stack_bytes
 	if (p.stack_depth + total_stack) % 16 != 0 {
@@ -10591,12 +10719,12 @@ emit_or_return_error :: proc(p: ^Proc_Builder, err_type: types.ID, err_index: in
 			emit_load_value_from_rbp(p, ret_type, -i32(err_temp_off))
 		}
 		size := types.size_of(tt, ret_type)
-		if size > 16 {
+		if p.uses_sret {
 			mov_r64_m64(e, .RCX, .RBP, -i32(p.sret_offset))
 			emit_copy_bytes(e, size)
 			mov_r64_m64(e, .RAX, .RBP, -i32(p.sret_offset))
 		} else {
-			ret_temp := alloc_temp(p, size)
+			ret_temp := alloc_temp_aligned(p, size, types.align_of(tt, ret_type))
 			lea_r64_m64(e, .RCX, .RBP, -i32(ret_temp))
 			emit_copy_bytes(e, size)
 			classes, words := classify_aggregate(tt, ret_type)
@@ -18485,7 +18613,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + 8)
 			} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix || (ret_kind == .Bit_Set && types.size_of(&p.m.program.types, p.return_type) > 16) {
 				size := types.size_of(&p.m.program.types, p.return_type)
-				if size > 16 {
+				if p.uses_sret {
 					// Hidden result pointer was passed in rdi; copy into it before
 					// defers, then return the pointer in rax as SysV requires.
 					mov_r64_m64(e, .RCX, .RBP, -i32(p.sret_offset))
@@ -18493,29 +18621,37 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					emit_defers_above(p, 0, stmt.pos)
 					mov_r64_m64(e, .RAX, .RBP, -i32(p.sret_offset))
 				} else {
-					temp_off := alloc_temp(p, size)
+					temp_off := alloc_temp_aligned(p, size, types.align_of(&p.m.program.types, p.return_type))
 					lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 					emit_copy_bytes(e, size)
 					emit_defers_above(p, 0, stmt.pos)
-					classes, words := classify_aggregate(&p.m.program.types, p.return_type)
-					words_map, _, _ := map_aggregate_words(classes, words)
-					for w in 0 ..< words {
-						disp := i32(w * 8)
-						wm := words_map[w]
-						if wm.reg < 0 {
-							continue
-						} else if wm.is_float {
-							if wm.high {
-								movhps_xmm_m64(e, Xmm(u8(wm.reg)), .RBP, -i32(temp_off) + disp)
+					if ret_kind == .Simd && size > 16 {
+						// 32/64-byte vectors return in consecutive XMM
+						// registers (the halves of ymm0 / zmm0).
+						for chunk in 0 ..< (size + 15) / 16 {
+							movups_xmm_m128(e, Xmm(u8(chunk)), .RBP, -i32(temp_off) + i32(chunk * 16))
+						}
+					} else {
+						classes, words := classify_aggregate(&p.m.program.types, p.return_type)
+						words_map, _, _ := map_aggregate_words(classes, words)
+						for w in 0 ..< words {
+							disp := i32(w * 8)
+							wm := words_map[w]
+							if wm.reg < 0 {
+								continue
+							} else if wm.is_float {
+								if wm.high {
+									movhps_xmm_m64(e, Xmm(u8(wm.reg)), .RBP, -i32(temp_off) + disp)
+								} else {
+									mov_r64_m64(e, .R8, .RBP, -i32(temp_off) + disp)
+									movq_xmm_r64(e, Xmm(u8(wm.reg)), .R8)
+								}
 							} else {
-								mov_r64_m64(e, .R8, .RBP, -i32(temp_off) + disp)
-								movq_xmm_r64(e, Xmm(u8(wm.reg)), .R8)
-							}
-						} else {
-							if wm.reg == 0 {
-								mov_r64_m64(e, .RAX, .RBP, -i32(temp_off) + disp)
-							} else {
-								mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + disp)
+								if wm.reg == 0 {
+									mov_r64_m64(e, .RAX, .RBP, -i32(temp_off) + disp)
+								} else {
+									mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + disp)
+								}
 							}
 						}
 					}
@@ -19417,8 +19553,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	// Large aggregate returns use a hidden result pointer in rdi, saved in a
 	// dedicated frame slot for return statements. Multiple returns use a hidden
 	// result-buffer pointer in rdi occupying the first integer argument slot.
-	ret_kind := types.kind_of(&m.program.types, pd.return_type)
-	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix || ret_kind == .Bit_Set) && types.size_of(&m.program.types, pd.return_type) > 16
+	uses_sret := !multi_return && return_uses_memory(&m.program.types, pd.return_type)
 	sret_offset := 0
 	if uses_sret {
 		start := align_up_int(frame_used, 8)
@@ -19665,6 +19800,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		frame_imm_offset = frame_imm_offset,
 		aligned_frame = aligned_frame,
 		sret_offset = sret_offset,
+		uses_sret = uses_sret,
 		is_multi_return = multi_return,
 		no_bounds_check = pd.no_bounds_check,
 		out_ptr_offset = out_ptr_offset,
