@@ -391,6 +391,12 @@ copy_prop :: proc(fn: ^Function) -> int {
 		#partial switch inst.kind {
 		case .Copy:
 			args := inst_args(fn, &inst)
+			if fn.values[int(inst.result)].type != fn.values[int(args[0])].type {
+				// A retagging copy (an aggregate address consumed as the
+				// aggregate itself): the operand's type must not replace
+				// the result's, or the by-value type is lost.
+				continue
+			}
 			src := uf_find(parent, args[0])
 			res := uf_find(parent, inst.result)
 			if src != res {

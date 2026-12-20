@@ -8730,6 +8730,19 @@ promote_variadic_arg :: proc(l: ^Lowerer, v: Value_ID, t: types.ID) -> Value_ID 
 	return v
 }
 
+// retag_aggregate gives an aggregate argument value its by-value type back:
+// aggregate values are addresses, and the C variadic tail has no declared
+// parameter type to recover the aggregate from. A genuine pointer argument
+// keeps its pointer type (the checked expression is a pointer, not the
+// aggregate), so only a real by-value aggregate is retagged.
+@(private)
+retag_aggregate :: proc(l: ^Lowerer, v: Value_ID, ty: types.ID) -> Value_ID {
+	if l.fn.values[int(v)].type == ty {
+		return v
+	}
+	return unary(&l.b, .Copy, ty, v)
+}
+
 @(private)
 lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	// A call through a procedure value has no checked callee: its signature
@@ -8836,6 +8849,11 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			v = promote_variadic_arg(l, v, a.type)
 			if l.failed {
 				return INVALID_VALUE
+			}
+			// A by-value aggregate in the C variadic tail: its value is an
+			// address, so retag it as the aggregate the classifier must see.
+			if value_class(l.tt, a.type) == .Mem {
+				v = retag_aggregate(l, v, a.type)
 			}
 		}
 		args[i] = v

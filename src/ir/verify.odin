@@ -459,7 +459,10 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 			verr(errs, "%s: result type must be a float scalar", ctx)
 		}
 	case .Copy:
-		if need_args(errs, ctx, len(args), 1) && arg_type(fn, args[0]) != inst.type {
+		// Aggregate values are addresses: a copy may retag a pointer to an
+		// aggregate as the aggregate itself (the variadic C tail needs the
+		// by-value type back, which the address representation loses).
+		if need_args(errs, ctx, len(args), 1) && !mem_type_match(tt, arg_type(fn, args[0]), inst.type) {
 			verr(errs, "%s: operand type %d does not match result type %d", ctx, arg_type(fn, args[0]), inst.type)
 		}
 	case .Bitcast:
