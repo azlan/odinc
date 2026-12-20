@@ -15717,3 +15717,58 @@ main :: proc() -> int {
 	if x != 0.4 { return 7 }
 	return 42
 }'
+
+# Asm call targets: file-private procedures by name, package-qualified
+# foreign targets (PLT), and indirect calls through register/memory/pointer.
+build_and_run asm_call_targets_private_and_foreign 42 'package main
+import "core:c/libc"
+@(private="file")
+add_c :: proc "c" (a, b: u64) -> u64 { return a + b }
+@(private="file")
+add_by_name :: asm(a, b: u64) -> (r: u64) [a = %rdi, b = %rsi, r = %rax, #volatile, #align_stack] { call add_c }
+@(private="file")
+strlen_by_package :: asm(s: cstring) -> (r: uint) [s = %rdi, r = %rax, #volatile, #align_stack] { call libc.strlen }
+@(private="file")
+add_through_register :: asm(f: rawptr, a, b: u64) -> (r: u64) [f = %r11, a = %rdi, b = %rsi, r = %rax, #volatile, #align_stack] { call %r11 }
+@(private="file")
+add_through_memory :: asm(f: ^rawptr, a, b: u64) -> (r: u64) [a = %rdi, b = %rsi, r = %rax, #volatile, #align_stack] { call [f]:u64 }
+@(private="file")
+add_through_pointer :: asm(f: rawptr, a, b: u64) -> (r: u64) [f = %r11, a = %rdi, b = %rsi, r = %rax, #volatile, #align_stack] { call f }
+main :: proc() -> int {
+	f := rawptr(add_c)
+	if add_by_name(40, 2) != 42 { return 1 }
+	if strlen_by_package("hellope") != 7 { return 2 }
+	if add_through_register(f, 40, 2) != 42 { return 3 }
+	if add_through_memory(&f, 40, 2) != 42 { return 4 }
+	if add_through_pointer(f, 40, 2) != 42 { return 5 }
+	return 42
+}'
+
+# Asm memory operands with RIP-relative labels, displacements, and negated
+# index terms ([p - n + disp] has no SIB form and goes through a scratch).
+build_and_run asm_mem_disp_negative_index 42 'package main
+table :: asm(i: u64) -> (r: u32) [t: u64] { lea t, [.tbl]; mov r, [t + i*4]:u32; jmp .out; .tbl: #byte 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0; .out: }
+data :: asm() -> (r: u64) { mov r, [.d + 2]:u64; jmp .o; .d: #byte 1, 2, 3, 4, 5, 6, 7, 8, 9, 10; .o: }
+at_offset :: asm(p: [^]u64, $n: int) -> (r: u64) { mov r, [p + n] }
+below :: asm(p: [^]u64, $n: int) -> (r: u64) { mov r, [p - n + 24] }
+below_rt :: asm(p: [^]u64, n: u64) -> (r: u64) { mov r, [p - n*8 + 32] }
+adc_rt :: asm(p: [^]u64, n: u64) -> (r: u64) { clc; mov r, 0; adc r, [p - n*8 + 32] }
+main :: proc() -> int {
+	if table(2) != 3 { return 1 }
+	if data() != 0x0A09080706050403 { return 2 }
+	a := [4]u64{1, 2, 3, 4}
+	if at_offset(raw_data(a[:]), 16) != 3 { return 3 }
+	if below(raw_data(a[:]), 8) != 3 { return 4 }
+	// A runtime index: the negation goes through a scratch register. The
+	// adc also proves the rewrite leaves the flags alone: clc must survive
+	// (a `neg` of the non-zero index would set CF and yield 4).
+	if below_rt(raw_data(a[:]), 2) != 3 { return 5 }
+	if adc_rt(raw_data(a[:]), 2) != 3 { return 6 }
+	return 42
+}'
+
+# An undeclared callee inside a polymorphic call argument keeps its own
+# diagnostic (candidate-trial rollback must not swallow it).
+expect_reject asm_poly_arg_undeclared "undeclared procedure 'nosuch_proc'" 'package main
+import "core:testing"
+main :: proc() { testing.expect_value(nil, nosuch_proc(2), u64(42)) }'

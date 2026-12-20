@@ -14,7 +14,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 
 | suite | classification | detail |
 | --- | --- | --- |
-| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 38 the merged harness source has 5 check errors left (unroll tail arguments x2, range-loop implicit selectors x2, `#branch_location`; 9 at round 37, 82 before round 35). Round 38 fixed asm-template XMM/AVX operands, which previously marshaled as GPRs and emitted `ud2` for most SSE mnemonics. The subset does not yet build end to end, so no pass count is quoted. |
+| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 39 the merged harness source has 5 check errors left (unroll tail arguments x2, range-loop implicit selectors x2, `#branch_location`; 9 at round 37, 82 before round 35). Round 38 fixed asm-template XMM/AVX operands, which previously marshaled as GPRs and emitted `ud2` for most SSE mnemonics; round 39 fixed asm call targets (file-private/foreign), negated memory indexes and candidate-trial diagnostics. The subset does not yet build end to end, so no pass count is quoted. |
 | `tests/issues` | **mixed** | 284 directories processed (round 16 re-run): 108 PASS, 78 PASS (both reject), 53 OUR_BUILD_FAIL, 35 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
@@ -577,6 +577,28 @@ tests pass across 12 files (`test_asm_att_spelling` 5, `test_asm_operands`,
 identically with the pre-round-38 main binary (indirect/package call
 targets, negative-index memory operands, lazy-template result inference),
 so they are pre-existing and untouched.
+
+### Round 39 (asm call targets, negated index, poly diagnostics)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 128 | `call add_c` where `add_c` is `@(private="file")`, `call libc.strlen`, `call %r11` / `call [f]:u64` / `call f` (`test_asm_call_targets`) | asm body text names procedures by their declared names, but the registry keys file-private and imported ones by mangled names (`add_c$file0`), so the call target was never registered and the reach walk pruned the callee; a foreign target got an internal call fixup although no body is emitted in this module, leaving a zero disp32 (SIGILL) | match a call target by declared base name when the exact name misses (`find_proc_by_declared_base`, unambiguous only), mark every same-base procedure reachable from asm bodies (`Ast_Reach.base_heads`), and emit a `PLT32` symbol relocation for foreign targets exactly like an ordinary foreign call |
+| 129 | `mov r, [p - n + 24]` (`test_asm_mem_disp`; a `$n` constant folds into the displacement, a runtime index does not) | the memory-operand parser rejected every negative register term, and x86 SIB has no subtract form | record the negated index and rewrite it at line emission: copy it to an unused scratch GP, `not` it, and add the scale to the displacement (`-x == ~x + 1`); `not` rather than `neg` keeps the flags intact for `adc`/`sbb`/`setcc`/`cmovcc` with a negated index |
+| 130 | `testing.expect_value(nil, nosuch_proc(2), u64(42))` | every candidate trial rolls its diagnostics back, so the only surviving message was the generic "cannot infer polymorphic type arguments" | keep the first failing candidate's diagnostics and re-emit them ahead of the generic message |
+
+e2e regressions: `asm_call_targets_private_and_foreign`,
+`asm_mem_disp_negative_index` (runtime negated index plus a flag-reading
+`adc`), `asm_poly_arg_undeclared`. All three repros fail at `fe1db59`: the
+call-target case SIGILLs, the memory case is rejected, and the poly case
+reports only the generic inference error. Official asm test files:
+`test_asm_mem_disp` now passes under `odinc test` (it fails at HEAD), and
+`test_asm_call_targets` reports 7 of the oracle's 8 errors - the remaining one
+("no reachable path that returns ... declare it diverging") needs asm-template
+control-flow analysis, which is not implemented. `test_asm_deferred` passes in
+a merged single-file reproduction both with and without its `#+lazy`
+companion, but that reproduction also passes at HEAD, so it does not
+demonstrate a fix: the lazy-file aspect needs a multi-file package, which
+single-file mode cannot faithfully reproduce.
 
 Remaining in the merged program after round 35 (14): the skipped clusters
 below plus the merged-context name-registration cluster fixed in round 36.

@@ -26446,6 +26446,13 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			}
 			consumed_tid_args := make([dynamic]int, 0, 2)
 			defer delete(consumed_tid_args)
+			// Diagnostics from the first candidate whose argument check
+			// failed (e.g. an undeclared callee name in an argument).
+			// Candidate trials roll their diagnostics back, so without
+			// this the only surviving message would be the generic
+			// inference failure at the end.
+			first_fail_diags: [dynamic]diag.Item
+			defer delete(first_fail_diags)
 			for mode_pass in 0 ..< 2 {
 			explicit_typeid := mode_pass == 0
 			for tidx in cand_tidxs {
@@ -26732,6 +26739,11 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					checked_args[i] = ca
 				}
 				if !args_ok {
+					if len(first_fail_diags) == 0 {
+						for fd in c.diags.items[saved_nd_tidx:] {
+							append(&first_fail_diags, fd)
+						}
+					}
 					resize(&c.diags.items, saved_nd_tidx)
 					delete(checked_args)
 					continue
@@ -27608,7 +27620,10 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							}
 						}
 					}
-diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.name)
+					for fd_restore in first_fail_diags {
+						append(&c.diags.items, fd_restore)
+					}
+					diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.name)
 					return nil
 				}
 			} else {
@@ -36295,6 +36310,12 @@ Ast_Reach :: struct {
 	is_template:   []bool,
 	needed:        []bool,
 	heads:         strtab.Str_Table(Ast_Reach_Entry),
+	// Declared (unmangled) base name -> proc index chain (base_next). Lets
+	// asm-body tokens reach file-private/mangled procedures by the plain
+	// name the template text uses; over-marking same-named procedures is
+	// harmless, under-marking would prune the callee entirely.
+	base_heads:    strtab.Str_Table(int),
+	base_next:     []int,
 	proc_next:     []int,
 	template_next: []int,
 	group_next:    []int,
@@ -36486,6 +36507,24 @@ ast_reach_type_expr :: proc(r: ^Ast_Reach, te: ^ast.Type_Expr) {
 	}
 }
 
+// ast_reach_mark_declared_base marks every procedure whose declared
+// (unmangled) base name equals `name`. Asm body text uses plain names, but
+// file-private and imported procedures live under mangled names in the
+// reach tables, so exact-name marking alone would prune them.
+@(private)
+ast_reach_mark_declared_base :: proc(r: ^Ast_Reach, name: string) #no_bounds_check {
+	head, found := strtab.get(&r.base_heads, name)
+	if !found {
+		return
+	}
+	for idx := head; idx >= 0; idx = r.base_next[idx] {
+		if !r.needed[idx] {
+			r.needed[idx] = true
+			append_fast(&r.work, idx)
+		}
+	}
+}
+
 // ast_reach_asm_body marks the names an asm body mentions: the body is opaque
 // text, so a procedure named as a call target is invisible to the statement
 // walk and would otherwise be pruned before its signature is registered.
@@ -36512,6 +36551,7 @@ ast_reach_asm_body :: proc(r: ^Ast_Reach, body: string) {
 		i = j
 		if ast_reach_plain_maybe(r, tok) {
 			ast_reach_mark_name(r, tok, true)
+			ast_reach_mark_declared_base(r, tok)
 		}
 	}
 }
@@ -36714,6 +36754,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		file = file,
 		is_template = is_template,
 		needed = make([]bool, n),
+		base_next = make([]int, n),
 		proc_next = make([]int, n),
 		template_next = make([]int, n),
 		group_next = make([]int, len(file.proc_groups)),
@@ -36721,6 +36762,9 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 	}
 	strtab.init(&r.heads, n + len(file.proc_groups))
 	defer strtab.destroy(&r.heads)
+	strtab.init(&r.base_heads, n)
+	defer strtab.destroy(&r.base_heads)
+	defer delete(r.base_next)
 	defer delete(r.work)
 	defer delete(r.prefix_names)
 	defer delete(r.proc_next)
@@ -36748,6 +36792,13 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		if has_dollar_name(apd.name) {
 			ast_reach_add_plain_bloom(&r, call_base_name(apd.name))
 		}
+		base_r := declared_base_name(apd.name)
+		r.base_next[i] = -1
+		if bh_r, bex_r := strtab.get(&r.base_heads, base_r); bex_r {
+			r.base_next[i] = bh_r
+		}
+		_, _ = strtab.set(&r.base_heads, base_r, i)
+		ast_reach_add_plain_bloom(&r, base_r)
 	}
 	for &p_rp in file.procs {
 		if call_base_name(p_rp.name) == "mem_free_all" {
@@ -37507,6 +37558,41 @@ asm_check_non_call_operands :: proc(c: ^Checker, text: string, pos: int) {
 	}
 }
 
+// find_proc_by_declared_base finds the unique procedure whose declared
+// (unmangled) name equals `base`, or -1 when there is none or several.
+// File-private procedures are registered under mangled names such as
+// "__pkg0$add_c$file0", which neither find_proc nor call_base_name (the
+// trailing "$file0" segment) can match by the name the asm text uses.
+@(private)
+find_proc_by_declared_base :: proc(program: ^checked.Program, base: string) -> int {
+	found := -1
+	for &pr, i in program.procs {
+		if declared_base_name(pr.name) == base {
+			if found >= 0 {
+				return -1
+			}
+			found = i
+		}
+	}
+	return found
+}
+
+@(private)
+asm_register_call_target :: proc(c: ^Checker, proc_index: int, target: string, pi: int) {
+	p := &c.program.procs[proc_index]
+	for at in p.asm_call_targets {
+		if at.name == target {
+			return
+		}
+	}
+	append(&p.asm_call_targets, checked.Asm_Call_Target{name = strings.clone(target), proc_index = pi})
+	// The body walk cannot see a call written in asm text: mark the
+	// target reachable so its body is checked and emitted.
+	if c.reach != nil {
+		reach_mark_proc(c.reach, pi)
+	}
+}
+
 // resolve_asm_body_calls records the procedures named by `call` instructions
 // in an asm body, and rejects targets whose calling convention needs the
 // hidden context argument that an asm template cannot receive.
@@ -37588,44 +37674,50 @@ resolve_asm_body_calls :: proc(c: ^Checker, proc_index: int, body: string, pos: 
 				c.ok = false
 				continue
 			}
-			p := &c.program.procs[proc_index]
-			already := false
-			for at in p.asm_call_targets {
-				if at.name == target {
-					already = true
-					break
-				}
-			}
-			if !already {
-				append(&p.asm_call_targets, checked.Asm_Call_Target{name = strings.clone(target), proc_index = pi})
-			}
-			// The body walk cannot see a call written in asm text: mark the
-			// target reachable so its body is checked and emitted.
-			if c.reach != nil {
-				reach_mark_proc(c.reach, pi)
-			}
+			asm_register_call_target(c, proc_index, target, pi)
 			continue
 		}
-		// A package-qualified procedure (fmt.println): the qualified name is
-		// not in the registry, so match on the base name. Only reject when
-		// every candidate needs a context, to avoid misnaming a contextless
-		// procedure that shares the base name.
+		// A file-private (or otherwise mangled) procedure: the registry
+		// keys it by its mangled name, so match its declared base name.
+		if pi_d := find_proc_by_declared_base(c.program, target); pi_d >= 0 {
+			if c.program.procs[pi_d].has_context {
+				diag.add(c.diags, pos, "'%s' uses the Odin calling convention, whose hidden 'context' argument an asm template cannot pass; give it another calling convention, such as \"c\" or \"contextless\"", target)
+				c.ok = false
+				continue
+			}
+			asm_register_call_target(c, proc_index, target, pi_d)
+			continue
+		}
+		// A package-qualified procedure (libc.strlen): the qualified name
+		// is not in the registry, so match on the base name. When exactly
+		// one contextless candidate carries that base name, register it
+		// under the qualified spelling the asm text uses; only reject
+		// when every candidate needs a context, to avoid misnaming a
+		// contextless procedure that shares the base name.
 		if di_q := strings.last_index_byte(target, '.'); di_q >= 0 {
 			base_q := target[di_q + 1:]
 			any_q := false
 			all_ctx := true
-			for &pr in c.program.procs {
-				if pr.name == base_q || call_base_name(pr.name) == base_q {
+			candidate_q := -1
+			ambiguous_q := false
+			for &pr, pi_q in c.program.procs {
+				if pr.name == base_q || call_base_name(pr.name) == base_q || declared_base_name(pr.name) == base_q {
 					any_q = true
 					if !pr.has_context {
 						all_ctx = false
-						break
+						if candidate_q >= 0 {
+							ambiguous_q = true
+						} else {
+							candidate_q = pi_q
+						}
 					}
 				}
 			}
 			if any_q && all_ctx {
 				diag.add(c.diags, pos, "'%s' uses the Odin calling convention, whose hidden 'context' argument an asm template cannot pass; give it another calling convention, such as \"c\" or \"contextless\"", base_q)
 				c.ok = false
+			} else if candidate_q >= 0 && !ambiguous_q {
+				asm_register_call_target(c, proc_index, target, candidate_q)
 			}
 			continue
 		}

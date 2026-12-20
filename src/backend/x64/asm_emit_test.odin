@@ -188,3 +188,11 @@ asm_emit_labels :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+asm_emit_negative_index :: proc(t: ^testing.T) {
+	// [base - index + disp]: index is copied to scratch r11 and complemented
+	// (mov r11, rcx; not r11) - not negated, so the flags survive - and the
+	// displacement grows by the scale (~x == -x - 1): 8 + 1 = 9.
+	asm_test_bytes(t, []string{"mov %rax, [%rdi - %rcx + 8]"}, []u8{0x49, 0x89, 0xCB, 0x49, 0xF7, 0xD3, 0x4A, 0x8B, 0x44, 0x1F, 0x09})
+}

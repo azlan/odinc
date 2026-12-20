@@ -19,6 +19,7 @@ import "core:fmt"
 
 import checked "../../checked"
 import types "../../types"
+import elf "../../object/elf"
 
 // ---------------------------------------------------------------------------
 // Operand model
@@ -55,6 +56,9 @@ Asm_Operand :: struct {
 	base: Reg,
 	has_index: bool,
 	index: Reg,
+	// The index term was negated ([base - index*scale + disp]); rewritten
+	// through a scratch register at line emission (no SIB form exists).
+	neg_index: bool,
 	scale: u8,
 	disp: i64,
 	rip_label: string,
@@ -938,7 +942,17 @@ asm_parse_mem_term :: proc(s: ^Asm_State, mem: ^Asm_Operand, term: string, sign:
 				return true
 			case .Reg:
 				if sign < 0 {
-					return false
+					// Negative index term ([base - index + disp]): no SIB
+					// form exists, so record it and let line emission
+					// rewrite it through a negated scratch copy.
+					if mem.has_index || mem.neg_index {
+						return false
+					}
+					mem.index = op.reg
+					mem.has_index = true
+					mem.neg_index = true
+					mem.scale = 1
+					return true
 				}
 				if !mem.has_base {
 					mem.base = op.reg
@@ -984,7 +998,7 @@ asm_parse_mem_term :: proc(s: ^Asm_State, mem: ^Asm_Operand, term: string, sign:
 		} else {
 			return false
 		}
-		if sign < 0 || mem.has_index {
+		if mem.has_index {
 			return false
 		}
 		scale := imm.imm
@@ -993,6 +1007,7 @@ asm_parse_mem_term :: proc(s: ^Asm_State, mem: ^Asm_Operand, term: string, sign:
 		}
 		mem.index = reg.reg
 		mem.has_index = true
+		mem.neg_index = sign < 0
 		mem.scale = u8(scale)
 		return true
 	}
@@ -1890,7 +1905,26 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 			append(&s.fixups, Asm_Fixup{offset = off, label = ops[0].label})
 		} else if ops[0].kind == .Proc {
 			off := call_rel32(e)
-			append(&s.p.m.call_fixups, Call_Fixup{disp_offset = off, callee = ops[0].proc_index})
+			callee_pd := &s.p.m.program.procs[ops[0].proc_index]
+			if callee_pd.is_foreign && !is_stub_runtime_foreign(callee_pd) {
+				// Foreign (extern) target: no body is placed in this
+				// module, so the call goes through the PLT like a normal
+				// direct foreign call instead of an internal fixup.
+				symbol := callee_pd.foreign_link_name
+				if symbol == "" {
+					symbol = callee_pd.name
+				}
+				symbol = foreign_symbol_name(symbol)
+				append(&s.p.m.relocations, elf.Relocation{
+					offset = u64(off),
+					kind = .PLT32,
+					target = .Symbol,
+					symbol = symbol,
+					addend = -4,
+				})
+			} else {
+				append(&s.p.m.call_fixups, Call_Fixup{disp_offset = off, callee = ops[0].proc_index})
+			}
 		} else if ops[0].kind == .Reg {
 			asm_emit_rm(s, 8, 2, ops[0], 0xFF)
 		} else if ops[0].kind == .Mem {
@@ -2327,6 +2361,31 @@ asm_resolve_fixups :: proc(s: ^Asm_State) {
 	}
 }
 
+// asm_pick_index_scratch picks a GP the template does not bind and the
+// current instruction does not otherwise use, for negated-index rewrites.
+@(private)
+asm_pick_index_scratch :: proc(s: ^Asm_State, ops: []Asm_Operand) -> (Reg, bool) {
+	candidates := [8]Reg{.R11, .R10, .R8, .R9, .RCX, .RDX, .RSI, .RDI}
+	for cand in candidates {
+		used := false
+		for b in s.bindings {
+			if !b.is_xmm && b.reg == cand {
+				used = true
+				break
+			}
+		}
+		if used { continue }
+		for op in ops {
+			if op.kind == .Reg && !op.is_xmm && op.reg == cand { used = true; break }
+			if op.kind == .Mem && ((op.has_base && op.base == cand) || (op.has_index && op.index == cand)) { used = true; break }
+		}
+		if !used {
+			return cand, true
+		}
+	}
+	return .RAX, false
+}
+
 // asm_emit_line encodes one statement of the body. Returns false when the
 // statement could not be represented.
 @(private)
@@ -2391,6 +2450,31 @@ asm_emit_line :: proc(s: ^Asm_State, line_in: string) {
 		defer delete(ops)
 		for t, i in op_toks {
 			ops[i] = asm_parse_operand(s, t)
+		}
+		// Rewrite negated index terms through a scratch copy: copy the
+		// index register, bitwise-complement the copy, and use the copy
+		// as the SIB index. Because -x == ~x + 1, the displacement grows
+		// by the scale: [base - index*scale + disp] ==
+		// [base + ~index*scale + disp + scale]. `not` leaves the flags
+		// alone (unlike `neg`), so a flag-reading instruction (adc, sbb,
+		// setcc, cmovcc, jcc, ...) with a negated index stays correct.
+		// The original index register is left untouched.
+		for oi in 0 ..< len(ops) {
+			if ops[oi].kind != .Mem || !ops[oi].neg_index || !ops[oi].has_index {
+				continue
+			}
+			scratch, sok := asm_pick_index_scratch(s, ops)
+			if !sok {
+				asm_fail(s)
+				return
+			}
+			if scratch != ops[oi].index {
+				mov_r64_r64(s.e, scratch, ops[oi].index)
+			}
+			not_r64(s.e, scratch)
+			ops[oi].disp += i64(ops[oi].scale)
+			ops[oi].index = scratch
+			ops[oi].neg_index = false
 		}
 		if len(mnemonic) > 1 && mnemonic[0] == 'j' {
 			if _, is_jcc := asm_condition_from_name(mnemonic[1:]); is_jcc || mnemonic == "jmp" {
