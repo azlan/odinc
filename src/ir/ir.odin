@@ -46,6 +46,7 @@ Inst_Kind :: enum u8 {
 	Const_Str,
 	Global_Addr,
 	Proc_Addr,
+	Hasher_Addr, // address of the generated type hasher for the type in int_value
 	Map_Info,  // address of the runtime map info for the map type in int_value
 	Type_Info, // address of the runtime type info for the type in int_value
 	Type_Info_Dynamic, // runtime type id lookup: args = index; result = type info
@@ -628,6 +629,13 @@ phi :: proc(b: ^Builder, type: types.ID, incoming: []Value_ID, preds: []Block_ID
 
 proc_addr :: proc(b: ^Builder, type: types.ID, proc_index: int) -> Value_ID {
 	return append_inst(b, Inst{kind = .Proc_Addr, type = type, int_value = u64(proc_index)})
+}
+
+// hasher_addr materializes the address of the backend-generated hasher helper
+// for `tid` (the `type_hasher_proc(T)` sentinel): the module builder emits the
+// helper and patches the address like a procedure address.
+hasher_addr :: proc(b: ^Builder, type: types.ID, tid: types.ID) -> Value_ID {
+	return append_inst(b, Inst{kind = .Hasher_Addr, type = type, int_value = u64(tid)})
 }
 
 // map_info materializes the address of the runtime map info for `map_type`

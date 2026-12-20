@@ -122,6 +122,8 @@ dump_inst :: proc(buf: ^strings.Builder, fn: ^Function, inst: ^Inst) {
 		fmt.sbprintf(buf, "global_addr %d", inst.int_value)
 	case .Proc_Addr:
 		fmt.sbprintf(buf, "proc_addr %d", inst.int_value)
+	case .Hasher_Addr:
+		fmt.sbprintf(buf, "hasher_addr %d", inst.int_value)
 	case .Undef:
 		fmt.sbprintf(buf, "undef")
 	case .Copy:

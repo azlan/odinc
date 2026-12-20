@@ -745,7 +745,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
-	case .Alloca, .Global_Addr, .Proc_Addr, .Rodata_Addr, .Map_Info_Addr, .Type_Info_Addr, .Type_Info_Table_Addr:
+	case .Alloca, .Global_Addr, .Proc_Addr, .Hasher_Addr, .Rodata_Addr, .Map_Info_Addr, .Type_Info_Addr, .Type_Info_Table_Addr:
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
@@ -1569,6 +1569,19 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			offset = u64(off), kind = .PC32, target = .Data, addend = 0,
 		})
 		append(&s.m.map_info_fixups, Data_Reloc_Fixup{reloc_index = len(s.m.relocations) - 1, tid = types.ID(inst.imm)})
+		enc_store_gp(s, inst.dst, reg)
+
+	case .Hasher_Addr:
+		// Address of the generated type hasher helper: the helper is emitted
+		// after procedure emission (with the module's other helpers), so the
+		// displacement is patched in finish_module like the direct emitter's
+		// type_hasher_proc sentinel.
+		reg := Reg.RAX
+		if inst.dst.kind == .GP {
+			reg = Reg(u8(inst.dst.id))
+		}
+		off := lea_reg_rip(e, reg)
+		append(&s.m.hasher_value_fixups, Hasher_Fixup{disp_offset = off, tid = types.ID(inst.imm)})
 		enc_store_gp(s, inst.dst, reg)
 
 	case .Type_Info_Addr:

@@ -635,6 +635,13 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		m_emit(s.mir, M_Instr{op = .Map_Info_Addr, dst = m_vreg(v), imm = i64(inst.int_value)})
 
+	case .Hasher_Addr:
+		v := sel_vreg(s, inst.result)
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Hasher_Addr, dst = m_vreg(v), imm = i64(inst.int_value)})
+
 	case .Type_Info:
 		v := sel_vreg(s, inst.result)
 		if s.failed {

@@ -5200,10 +5200,10 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Proc_Value:
 		if e.callee == -3 {
-			// type_hasher_proc sentinel: the direct emitter patches in the
-			// generated per-type hasher after procedure emission.
-			lower_fail(l, "type hasher procedure value")
-			return INVALID_VALUE
+			// type_hasher_proc(T) sentinel: address of the backend-generated
+			// per-type hasher helper (emitted with the module's other helpers
+			// and patched after procedure emission).
+			return hasher_addr(&l.b, e.type, types.ID(e.or_index))
 		}
 		if value_class(l.tt, e.type) != .Int {
 			lower_fail(l, "unsupported procedure value")

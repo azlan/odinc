@@ -104,6 +104,7 @@ M_Op :: enum u8 {
 	Type_Info_Addr, // dst = address of type info `imm` (a types.ID, patched fixup)
 	Type_Info_Table_Addr, // dst = address of the runtime type-info table (patched)
 	Proc_Addr,   // dst = address of procedure `imm` (proc_value fixup)
+	Hasher_Addr, // dst = address of generated type hasher `imm` (a types.ID, patched fixup)
 	Load,        // dst = *[a]; type = loaded type
 	Store,       // *[a] = b; type = stored type
 	Store_Stack, // [rsp + a.disp] = b; type = stored type (outgoing call args)
@@ -300,6 +301,7 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Type_Info_Addr: return "type_info_addr"
 	case .Type_Info_Table_Addr: return "type_info_table_addr"
 	case .Proc_Addr: return "proc_addr"
+	case .Hasher_Addr: return "hasher_addr"
 	case .Load: return "load"
 	case .Store: return "store"
 	case .Store_Stack: return "store_stack"
