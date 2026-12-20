@@ -16,6 +16,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | --- | --- | --- |
 | `tests/internal` | **PASS** (partial) | 382 tests in 111 platform-relevant files. The merged harness source checks clean and builds end to end (round 51) and now runs to completion without crashing (round 52). The reference itself fails 1 test (`test_type_info_subtype_records`); odinc fails 23 test groups, none of them in the `#soa`/swizzle representation cluster after round 52 (the remaining list is under "Remaining under odinc"). Earlier rounds: `#branch_location` (45), the `#unroll` tail errors (45), asm-template XMM/AVX operands (38), asm call targets and negated memory indexes (39), down from 456 check errors before round 35. |
 | `tests/issues` | **mixed** | 284 directories (round 49 re-run): 159 PASS, 96 PASS (both reject), 17 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 OUR_BUILD_FAIL, 8 SKIP, 2 DIFF (one non-defect, one real). The full table at the end is the round-49 snapshot. |
+| `tests/issues` | **mixed** | 284 directories (round 52 re-run, `docs/sweep_round52.tsv`): 162 PASS, 103 PASS (both reject), 10 ORACLE_FAIL, 8 SKIP, 1 DIFF (round 49 was 159/96/17/8/2 plus 2 OUR_BUILD_FAIL). The round-49 table further down is the previous snapshot; the Round 52 section at the end classifies every remaining non-PASS entry. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
 | `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
@@ -798,6 +799,8 @@ Current sweep (round 49, full re-run): 159 PASS, 96 PASS (both reject),
 75 PASS (both reject), 9 OUR_BUILD_FAIL, 38 ORACLE_FAIL, 8 SKIP and 2 DIFF;
 33 directories changed classification:
 
+(After this snapshot the sweep was re-run again as round 52 - see the Round 52 section at the end of this document and `docs/sweep_round52.tsv`: the remaining OUR_BUILD_FAIL and DIFF entries are fixed, 7 more ORACLE_FAIL entries became PASS (both reject) and one PASS regressed and was fixed.)
+
 - 21 ORACLE_FAIL -> PASS (both reject): odinc now rejects programs it used to
   accept where the oracle rejects them too: `test_issue_2042_errors`,
   `test_issue_2395`, `test_issue_2595_errors`, `test_issue_2602`,
@@ -1413,3 +1416,74 @@ failures beyond the round-51 list: `union_*` constant tests,
 `test_variable_align` (`@(align)` on locals, the same category as
 `test_rvo_declaration_value`), `test_volatile_load_in_any` and
 `compare_constant_nans_f64`.
+### Round 52 (tests/issues re-triage, 2026-12-21)
+
+All 284 directories were re-run with the documented merge method on main at
+`312f236`, then again after the fixes below. The new table is
+`docs/sweep_round52.tsv`: **162 PASS, 103 PASS (both reject), 10 ORACLE_FAIL,
+8 SKIP, 1 DIFF** (round 49: 159/96/17/8/2 plus 2 OUR_BUILD_FAIL).
+
+Reclassified to PASS by the round 50/51 work (verified by the re-run):
+
+- `test_issue_7662` (OUR_BUILD_FAIL -> PASS): the `debug_trap` intrinsic is
+  implemented (`355a4f4`).
+- `test_issue_8819` (OUR_BUILD_FAIL -> PASS): a defer reachable through an
+  or-exit is not unreachable (`beaff70`). Both binaries then die with SIGILL on
+  the same test, which is a match, not a fix of the test.
+- `test_issue_7817` (DIFF -> PASS): both merged test binaries now print
+  `PASSED 2` and exit 0.
+- ORACLE_FAIL -> PASS (both reject): `test_issue_2221_errors`,
+  `test_issue_6240` (fixed below), `test_issue_6401`,
+  `test_issue_atomic_errors`, `test_issue_soa_column_escape`,
+  `test_issue_soa_slice_escape`, `test_issue_soa_split_address`.
+
+Regression found and fixed: `test_issue_5318` went PASS -> OUR_BUILD_FAIL after
+`a060f75` (a `$f: proc(...)` parameter rejects anything that is not a
+`.Proc_Value` checked expression, but a nested procedure declaration is
+referenced through a `.Local` slot). Fixed in `3470ed0`: a local slot whose
+position and name match a hoisted nested procedure is a constant; a procedure
+variable is still rejected. e2e: `nested_proc_const_poly_arg`,
+`poly_proc_var_not_constant`.
+
+Fixed this round:
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 148 | `A :: struct($N: int) where N > 0`, then `a: A(0)` | struct/union `where` clauses were parsed but dropped: the AST had no field for them and generic type instantiation never evaluated them | lower the clause into the AST and the generic template info, and evaluate it per instantiation with the arguments substituted (trusted expression shapes only, like the procedure call path); a false clause is an error. e2e: `generic_struct_where_false`, `generic_struct_where_true` |
+| 149 | `bar :: proc(b: $B/bit_set[0 ..< asdf]) {}`; `bar(bit_set[0 ..< 1]{})` (`test_issue_6240`) | `infer_poly_from_type`'s Bit_Set case ignored the interval expressions, so an undeclared bound was never resolved and a mismatched range was never compared | when the bounds name no polymorphic parameter, resolve the constraint and require the argument's element and interval to match. e2e: `poly_bitset_constraint_range` |
+
+Remaining ORACLE_FAIL (10): odinc accepts, the oracle rejects. None of them is
+the reverse (the oracle accepting what odinc rejects), so none is a build gap:
+
+- the diagnostic exists but is only reached under `ODINC_DEBUG_FULL_CHECK=1`:
+  the bodies are unreachable in the merged harness and odinc checks only
+  reachable procedures - `test_issue_7938`, `test_issue_8074`,
+  `test_issue_8097`, `test_issue_asm_clobber_pinned_output`,
+  `test_issue_bit_field_tag_identity`, `test_issue_ellipsis_type_call`,
+  `test_issue_type_info_variant_shim_duplicate`;
+- demand-driven by design: `test_issue_7598_all_entities_checked` (the invalid
+  declarations sit in procedures nothing calls);
+- layout order: `test_issue_7502_cycle` (the where clause is
+  `size_of(T) > 0` on a struct whose layout is mid-cycle in the oracle, which
+  evaluates it to false; odinc completes the pointer-holding struct's layout
+  first, so the clause holds);
+- missing diagnostic: `test_issue_7947` (an unspecialized polymorphic
+  procedure literal is accepted).
+
+Remaining DIFF (1): `test_issue_udivmod128_zero_divisor` - non-defect: integer
+division by zero is undefined; odinc's `div` traps with SIGFPE, the oracle's
+`ud2` with SIGILL.
+
+Remaining SKIP (8): `test_issue_4273` (needs a shared library plus separate
+modules), `test_issue_7442`, `test_issue_7547`, `test_issue_7562`,
+`test_issue_cstring_hasher_no_crt` (Windows-only sources), and
+`test_paths_identity`, `test_paths_needed`, `test_paths_sandbox` (the official
+driver builds several packages with symlink/sandbox flags).
+
+Also found while triaging (not fixed): a **global** const whose initializer is a
+generic type instantiation that fails to resolve is silently dropped - with
+`A :: struct($N: int) where N > 0`, `Y :: A(0)` is accepted (and so is
+`Y :: A("x")`), while the same instantiations in a body are rejected. The alias
+resolution loop retries speculatively and discards the diagnostics, and no
+final pass reports unresolved alias candidates. Using `Y` later fails with
+"undeclared identifier" instead.
