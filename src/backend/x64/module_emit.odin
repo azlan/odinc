@@ -10087,6 +10087,16 @@ emit_simd_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		right_is_simd := types.is_simd(tt, expr.right.type)
 		right_elem_kind := types.kind_of(tt, types.elem_of(tt, expr.right.type)) if right_is_simd else elem_kind
 		right_esize_sh := types.size_of(tt, types.elem_of(tt, expr.right.type)) if right_is_simd else 0
+		if !right_is_simd {
+			// A float scalar count is used as its raw bit pattern, exactly like
+			// a float vector count lane: the value lives in XMM0, so move the
+			// bits into R9 (where an integer count already is).
+			#partial switch types.kind_of(tt, expr.right.type) {
+			case .F32: movd_r32_xmm(e, .R9, .XMM0)
+			case .F64: movq_r64_xmm(e, .R9, .XMM0)
+			case:
+			}
+		}
 		elem_size_sh := types.size_of(tt, elem)
 		use_hint_sh := p.simd_dst_hint != 0 && !p.simd_dst_used && p.simd_dst_size == size
 		shift_temp := use_hint_sh ? p.simd_dst_hint : alloc_temp(p, size)
