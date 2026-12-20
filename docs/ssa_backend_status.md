@@ -318,13 +318,10 @@ lowering (they have no body to emit), though calls to them are supported.
 
 Shapes the IR lowering or selector does not model fall back per procedure:
 bit-set operations on sets wider than 16 bytes, indirect variadic calls,
-`@(deferred_*_by_ptr)`-paired calls and deferred single results the direct
-emitter does not stage, complex32 values,
-
-bit-set operations on sets wider than 16 bytes,
-`@(deferred_out)`/`@(deferred_in_out)`-paired calls, complex32 values,
+deferred calls on a single-result shape the direct emitter does not stage
+(a float scalar, by value or by pointer), complex32 values,
 `#simd` f16 lane arithmetic on 16-byte vectors (f16 comparisons are covered), sret call
-conventions the selector does not build, the
+conventions the selector does not build, unmodeled
 `__builtin$*` stubs, and the simd/matrix builtins outside the covered
 forms. Aggregate hashing is not covered either; matrix/quaternion/simd
 equality is outside the subset.
@@ -761,8 +758,9 @@ The intrinsic stub procedures now lower like ordinary procedures
 stub is still emitted (an indirect call can reach it) and returns zeros
 exactly like the direct emitter's. The C-varargs family was already fully
 lowered (lower_c_va.odin); `debug_trap` and `valgrind_client_request` still
-fall back - the direct emitter does not expand `valgrind_client_request`
-either (it calls the zero-returning stub).
+fall back at this point - the direct emitter does not expand
+`valgrind_client_request` either (it calls the zero-returning stub). M8.120
+lowers both.
 
 Tests: `INTRINSIC_CASES` in `src/ir/lower_test.odin` builds each program with
 the direct emitter and with `-backend:ssa` under the linear-scan and the
@@ -1057,6 +1055,52 @@ Evidence:
   `type_info_core`, `typeid_base`/`typeid_core`, `type_kind`, a
   `#partial switch` on `Type_Info.variant`) prints identical output under
   the official compiler, the direct emitter and SSA (linear scan).
+
+### M8.120 evidence
+
+**By-pointer deferred calls, `debug_trap` and `valgrind_client_request`.**
+
+- *Direct emitter, `@(deferred_in_out_by_ptr)`.* The call was queued twice: an
+  input-only deferred call before the call (the `@(deferred_in_by_ptr)` rule
+  also matched in_out) and the combined input+result one after it. It queues a
+  single call now, with the input addresses first and the result addresses
+  after, exactly like `@(deferred_in_out)` and the reference compiler.
+- *SSA, `@(deferred_in_by_ptr)` / `@(deferred_out_by_ptr)` /
+  `@(deferred_in_out_by_ptr)`.* The lowering reuses the existing deferred-call
+  machinery: by-pointer inputs are captured at the call site and passed as
+  addresses of their own copies; by-pointer results are staged into fresh frame
+  objects and passed as `^T`. `capture_deferred_results` takes the by-pointer
+  flag, the sret buffer is queued for both by-value and by-pointer kinds (the
+  direct emitter already did), and `deferred_call_unsupported` accepts all six
+  kinds. The copy is keyed by the checked argument type, not the IR value
+  type: an aggregate value is represented by a `^T`-typed address, and using
+  the IR type would have stored the address instead of the aggregate.
+- *`debug_trap`.* New IR `Debug_Trap` (no operands, no result, not a
+  terminator) selected to the new MIR `Int3` and encoded as `0xCC` - the direct
+  emitter's instruction, now shared through `encoder.int3`. It is a DCE root
+  (it has a side effect), and the IR interpreter reports it as an error. The
+  call site in `lower_call` expands the builtin; the stub body lowers like any
+  other void procedure.
+- *`valgrind_client_request`.* No inline expansion in either backend: SSA
+  leaves it an ordinary call to its zero-returning stub, and the stub body is
+  now in `intrinsic_stub_name` so it lowers instead of falling back.
+
+Evidence:
+
+- `INTERP_CASES` gained `deferred_by_ptr` (sret, register-returned aggregate,
+  in-out and in-by-ptr with a scalar and an aggregate input - the caller's
+  later writes are not visible to the deferred procedure) and
+  `deferred_by_ptr_multi` (multi-return out, in-out and in-by-ptr). Both pass
+  interpreted and in `test_interp_matches_direct_emitter`: the direct emitter
+  and `-backend:ssa` under linear scan with and without the IR passes and the
+  all-spilled reference allocator produce the same exit status with **zero SSA
+  fallbacks** in all three configurations.
+- `INTRINSIC_CASES` gained `debug_trap_guarded` (the trap sits behind a false
+  global, so it is compiled but never executed; both backends and the stub are
+  SSA-emitted) and `valgrind_stub` (the request returns 0). Zero fallbacks
+  under the linear-scan and all-spilled allocators, exit 42. An unguarded
+  `debug_trap` call exits with SIGTRAP (status 133) under both backends.
+- `src/ir` 41/41, `src/backend/x64` 96/96.
 
 ### M8.111 evidence
 
