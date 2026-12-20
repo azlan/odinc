@@ -663,6 +663,14 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		if s.failed {
 			return
 		}
+		if len(inst.bytes) == 0 && ir.value_class(s.tt, inst.type) == .Pair_Int {
+			// The empty string literal is the nil header, like the direct
+			// emitter and the official compiler (raw_data("") == nil): a
+			// rodata address here would make "" compare unequal to nil.
+			m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.RAWPTR, dst = m_vreg_word(v, 0)})
+			m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg_word(v, 1)})
+			return
+		}
 		str_idx := i64(len(s.mir.strings))
 		append(&s.mir.strings, inst.bytes)
 		m_emit(s.mir, M_Instr{op = .Rodata_Addr, type = inst.type, dst = m_vreg_word(v, 0), imm = str_idx})
