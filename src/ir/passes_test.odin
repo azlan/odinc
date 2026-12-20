@@ -293,6 +293,63 @@ main :: proc() -> int {
 	testing.expect(t, has_phi, "loop header has no phi after mem2reg")
 }
 
+// A loop-invariant slot read across a retry edge: the header phi sees the
+// preheader's stored value and the retry edge, which carries it unchanged.
+// That is the trivial shape %p = phi(X, %p); it must be folded to X, not left
+// self-referential (the allocator cannot order a phi that depends on itself).
+@(test)
+test_mem2reg_removes_trivial_retry_phi :: proc(t: ^testing.T) {
+	tt: types.Table
+	types.table_init(&tt)
+	defer types.table_destroy(&tt)
+	fn: Function
+	function_init(&fn, "retry")
+	defer function_destroy(&fn)
+	b: Builder
+	builder_init(&b, &tt, &fn)
+	entry := create_block(&b)
+	switch_block(&b, entry)
+	slot := alloca(&b, types.INT)
+	one := const_int(&b, types.INT, 1)
+	store(&b, slot, one)
+	cond := const_int(&b, types.BOOL, 1)
+	header := create_block(&b)
+	retry := create_block(&b)
+	done := create_block(&b)
+	br(&b, header)
+	switch_block(&b, header)
+	x := load(&b, slot, types.INT)
+	cond_br(&b, cond, retry, done)
+	switch_block(&b, retry)
+	br(&b, header)
+	switch_block(&b, done)
+	ret(&b, x)
+
+	promoted, _ := mem2reg(&fn, &tt)
+	testing.expect_value(t, promoted, 1)
+	errs := verify(&fn, &tt)
+	for e in errs {
+		testing.expectf(t, false, "verifier: %s", e)
+		delete(e)
+	}
+	delete(errs)
+	for &inst in fn.insts {
+		if inst.kind != .Phi {
+			continue
+		}
+		for a in inst_args(&fn, &inst) {
+			testing.expectf(t, a != inst.result, "phi %%%d still has itself as an operand", u32(inst.result))
+		}
+	}
+	// The returned value is the loop-invariant constant, not the phi.
+	ret_inst := &fn.insts[int(fn.blocks[int(done)].insts[0])]
+	testing.expect(t, ret_inst.kind == .Ret)
+	ret_arg := inst_args(&fn, ret_inst)[0]
+	def := &fn.insts[int(fn.values[int(ret_arg)].inst)]
+	testing.expect_value(t, def.kind, Inst_Kind.Const_Int)
+	testing.expect_value(t, def.int_value, u64(1))
+}
+
 // Local value numbering unifies repeated pure computations in one block.
 @(test)
 test_gvn_unifies_duplicates :: proc(t: ^testing.T) {
