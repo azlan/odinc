@@ -12,8 +12,9 @@ import "core:fmt"
 // IR exists. It is a test/debugging tool, not part of the compiler pipeline.
 //
 // Supported: Int/Float scalar values, integer and float arithmetic,
-// comparisons, scalar conversions, alloca/load/store, field/element pointers,
-// br/cond_br/ret/phi, and direct calls (including recursion).
+// comparisons, scalar conversions, alloca/load/store (16-byte SIMD values as
+// two machine words), field/element pointers, br/cond_br/ret/phi, and direct
+// calls (including recursion).
 
 Reg :: struct {
 	class: Val_Class,
@@ -527,6 +528,10 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 			}
 			return Reg{class = .Float, f = transmute(f64)src.i}, true
 		}
+		if src.class == .Vec128 && value_class(tt, inst.type) == .Vec128 {
+			// One XMM word retyped: keep both halves.
+			return Reg{class = .Vec128, i = src.i, i2 = src.i2}, true
+		}
 		return Reg{class = value_class(tt, inst.type), i = src.i}, true
 	case .Alloca:
 		align := u64(inst.align)
@@ -833,8 +838,12 @@ interp_load :: proc(it: ^Interp, addr: u64, type_id: types.ID) -> (r: Reg, ok: b
 		return {}, false
 	}
 	if cls == .Vec128 {
-		interp_error(it, "load of a 16-byte SIMD value")
-		return {}, false
+		lo, ok1 := mem_read_int(it, addr, 8)
+		hi, ok2 := mem_read_int(it, addr + 8, 8)
+		if !ok1 || !ok2 {
+			return {}, false
+		}
+		return Reg{class = .Vec128, i = lo, i2 = hi}, true
 	}
 	if cls == .Pair_Int || cls == .Pair_Float {
 		lo, ok1 := mem_read_int(it, addr, 8)
@@ -886,8 +895,10 @@ interp_store :: proc(it: ^Interp, addr: u64, type_id: types.ID, r: Reg) -> bool 
 		return false
 	}
 	if cls == .Vec128 {
-		interp_error(it, "store of a 16-byte SIMD value")
-		return false
+		if !mem_write_int(it, addr, 8, r.i) {
+			return false
+		}
+		return mem_write_int(it, addr + 8, 8, r.i2)
 	}
 	if cls == .Pair_Int || cls == .Pair_Float {
 		lo := r.i
