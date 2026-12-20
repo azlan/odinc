@@ -87,6 +87,13 @@ Expr :: struct {
 	float_value: f64,
 	float_bits: u64,
 	float_ndigits: u8,
+	// Exact decimal value of a float literal: value = float_mant * 10^float_exp10
+	// (non-negative; an enclosing unary minus negates it). float_exact is false
+	// when the literal's significant digits do not fit the u128 mantissa.
+	float_mant_lo: u64,
+	float_mant_hi: u64,
+	float_exp10: i32,
+	float_exact: bool,
 	imag_component: int,
 	left: ^Expr,
 	right: ^Expr,

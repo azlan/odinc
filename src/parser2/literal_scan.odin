@@ -759,3 +759,96 @@ scan_int_general :: proc(l: ^Lit_Lexer, start: int) -> Lit_Token #no_bounds_chec
 	}
 	return tok
 }
+
+// exact_decimal_parts extracts the exact decimal value of a float literal
+// text: value = mant * 10^exp10. ok is false when the significant digits do
+// not fit a u128 mantissa (the caller then keeps only the f64 approximation).
+// An imaginary suffix is not part of the number and must already be removed.
+exact_decimal_parts :: proc(text: string) -> (mant_lo, mant_hi: u64, exp10: i32, ok: bool) {
+	n := len(text)
+	first := -1 // index of the first significant (nonzero) digit
+	last := -1 // index of the last significant digit
+	digit_index := 0
+	frac_digits := 0
+	seen_dot := false
+	i := 0
+	for i < n {
+		c := text[i]
+		if c == '_' {
+			i += 1
+			continue
+		}
+		if c == '.' {
+			seen_dot = true
+			i += 1
+			continue
+		}
+		if c == 'e' || c == 'E' || c < '0' || c > '9' {
+			break
+		}
+		if seen_dot {
+			frac_digits += 1
+		}
+		if c != '0' {
+			if first < 0 {
+				first = digit_index
+			}
+			last = digit_index
+		}
+		digit_index += 1
+		i += 1
+	}
+	total_digits := digit_index
+	exp_part: i64 = 0
+	if i < n && (text[i] == 'e' || text[i] == 'E') {
+		i += 1
+		negative := false
+		if i < n && (text[i] == '+' || text[i] == '-') {
+			negative = text[i] == '-'
+			i += 1
+		}
+		for i < n && (text[i] == '_' || (text[i] >= '0' && text[i] <= '9')) {
+			if text[i] != '_' && exp_part < 1_000_000 {
+				exp_part = exp_part * 10 + i64(text[i] - '0')
+			}
+			i += 1
+		}
+		if negative {
+			exp_part = -exp_part
+		}
+	}
+	if first < 0 {
+		return 0, 0, 0, true // zero
+	}
+	if last - first + 1 > 38 {
+		return 0, 0, 0, false
+	}
+	m: u128 = 0
+	digit_index = 0
+	for j := 0; j < n; j += 1 {
+		c := text[j]
+		if c == '_' {
+			continue
+		}
+		if c == '.' {
+			continue
+		}
+		if c == 'e' || c == 'E' || c < '0' || c > '9' {
+			break
+		}
+		if digit_index >= first && digit_index <= last {
+			m = m * 10 + u128(c - '0')
+		}
+		digit_index += 1
+	}
+	// Trailing zeros past the last significant digit are dropped from the
+	// mantissa, so the exponent gains one per dropped digit.
+	exp_total := exp_part - i64(frac_digits) + i64(total_digits - 1 - last)
+	if exp_total > 1_000_000 {
+		exp_total = 1_000_000
+	}
+	if exp_total < -1_000_000 {
+		exp_total = -1_000_000
+	}
+	return u64(m), u64(m >> 64), i32(exp_total), true
+}

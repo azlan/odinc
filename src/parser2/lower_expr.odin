@@ -378,6 +378,10 @@ lower_basic_lit :: proc(l: ^Lower, n: ^Node, e: ^ast.Expr) {
 			e.float_value = tok.num.float.value
 			e.float_bits = tok.num.float.bits
 			e.float_ndigits = tok.float_ndigits
+			lit_text := text_at(l, n)
+			if lit_text != "" {
+				e.float_mant_lo, e.float_mant_hi, e.float_exp10, e.float_exact = exact_decimal_parts(lit_text)
+			}
 		}
 	case .Char_Lit:
 		e.kind = .Char_Literal
