@@ -91,6 +91,8 @@ Lowered_Intrinsic :: enum {
 	Sha256msg2,
 	// SSSE3.
 	Pshufb,
+	// SSE2 scalar conversions.
+	Cvtsd2ss,
 }
 
 @(private)
@@ -115,6 +117,7 @@ lowered_intrinsic :: proc(link_name: string) -> Lowered_Intrinsic {
 	case "llvm.x86.sha256msg1":            return .Sha256msg1
 	case "llvm.x86.sha256msg2":            return .Sha256msg2
 	case "llvm.x86.ssse3.pshuf.b.128":     return .Pshufb
+	case "llvm.x86.sse2.cvtsd2ss":         return .Cvtsd2ss
 	}
 	return .None
 }
@@ -173,6 +176,9 @@ emit_lowered_intrinsic :: proc(p: ^Proc_Builder, call: ^checked.Expr, link_name:
 	case .Sha256rnds2:
 		emit_sha256rnds2(p, stage_offsets)
 		return true
+	case .Cvtsd2ss:
+		emit_cvtsd2ss(p, stage_offsets)
+		return true
 	case .None:
 	}
 	return false
@@ -198,6 +204,17 @@ emit_sse_binop :: proc(p: ^Proc_Builder, stage_offsets: []int, kind: Lowered_Int
 	case .Sha256msg2: sha256msg2_xmm_xmm(e, .XMM0, .XMM1)
 	case:             unreachable()
 	}
+	movhlps_xmm_xmm(e, .XMM1, .XMM0)
+}
+
+// cvtsd2ss: the low f64 of the second operand converts to f32 and replaces the
+// low lane of the first operand; the other lanes come from it unchanged.
+@(private)
+emit_cvtsd2ss :: proc(p: ^Proc_Builder, stage_offsets: []int) {
+	e := &p.m.e
+	movups_xmm_m128(e, .XMM0, .RBP, -i32(stage_offsets[0]))
+	movups_xmm_m128(e, .XMM1, .RBP, -i32(stage_offsets[1]))
+	cvtsd2ss_xmm_xmm(e, .XMM0, .XMM1)
 	movhlps_xmm_xmm(e, .XMM1, .XMM0)
 }
 

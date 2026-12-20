@@ -18851,6 +18851,20 @@ main :: proc() -> int {
 	return 0
 }'
 
+# llvm.x86.sse2.cvtsd2ss lowers to cvtsd2ss: the low f64 of the second operand
+# converts to f32 in the low lane of the first, other lanes unchanged.
+build_and_run sse2_cvtsd2ss_intrinsic 0 'package main
+import x86 "core:simd/x86"
+@(enable_target_feature="sse,sse2")
+f :: proc(a: x86.__m128, b: x86.__m128d) -> [4]f32 {
+	return transmute([4]f32)x86._mm_cvtsd_ss(a, b)
+}
+main :: proc() -> int {
+	r := f(x86.__m128{1, 2, 3, 4}, x86.__m128d{0.5, 9})
+	if r[0] != 0.5 || r[1] != 2 || r[2] != 3 || r[3] != 4 { return 1 }
+	return 0
+}'
+
 # string16 constants: declared-type constants, slicing and len in UTF-16 units.
 build_and_run string16_constant_ops 0 'package main
 Latin : string16 : "héllo"
