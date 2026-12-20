@@ -1543,6 +1543,15 @@ harness for the affected directories:
 | `test_issue_7947` | ORACLE_FAIL (odinc accepts) | **PASS (both reject)** |
 | `test_issue_7502_cycle` | ORACLE_FAIL | ORACLE_FAIL (not fixed, see below) |
 
+A full re-run with fresh merges against the current Odin checkout
+(`docs/sweep_round53.tsv`) is 161 PASS, 104 PASS (both reject), 9 ORACLE_FAIL,
+1 OUR_BUILD_FAIL, 8 SKIP, 1 DIFF. Apart from `test_issue_7947`, the only entry
+that differs from the round-52 table is `test_pr_7848` (PASS -> OUR_BUILD_FAIL,
+`no overload of '__pkg42$err_conv' accepts 1 argument(s)`): it is not a
+regression of this round - the same merged source fails identically with the
+main binary, while the oracle builds it. The round-52 sweep had reused a
+cached merge of an older checkout state for it.
+
 | # | repro | root cause | fix |
 | --- | --- | --- | --- |
 | 165 | `(proc($T: typeid, x: T) -> T { return x })(int, 42)` (`test_issue_7947`) | an anonymous procedure literal is hoisted as `__odinc_literal_<hash>_<counter>` and treated like any generic template, so it specialized on demand. The reference never lets a literal declare its own polymorphic parameters: only a named declaration is a specialization template (`check_proc_info` rejects `is_polymorphic && !is_poly_specialized` with an empty name). | in the template scan, a `__odinc_literal_` procedure whose parameter list declares `$` parameters reports `Unspecialized polymorphic procedure literal` at the `proc` token. Bare references to an enclosing procedure's parameters are not declarations, so a literal inside a generic procedure stays valid. e2e: `poly_proc_literal_unspecialized`, `poly_proc_literal_enclosing_param`, `poly_named_nested_proc_specialized` |
