@@ -29042,7 +29042,13 @@ diag.add(c.diags, e.pos, "slicing requires an array, string, or slice, got %s", 
 		case .Soa:
 			soa_base_ty := strip_distinct_id(&c.program.types, base.type)
 			result_type = types.add_soa(&c.program.types, types.info_of(&c.program.types, soa_base_ty).elem, 2, 0)
-		case .Array, .Slice, .Dynamic:
+		case .Array:
+			if !is_place(&c.program.types, base) {
+				diag.add(c.diags, e.pos, "Cannot slice array '%s', value is not addressable", expr_text(e))
+				return nil
+			}
+			fallthrough
+		case .Slice, .Dynamic:
 			slice_arr_ty := base.type
 			for types.is_distinct(&c.program.types, slice_arr_ty) {
 				slice_arr_ty = types.elem_of(&c.program.types, slice_arr_ty)

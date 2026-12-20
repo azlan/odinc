@@ -21186,6 +21186,13 @@ main :: proc() { f().v.xy = {1, 2} }'
 expect_reject swizzle_multilane_address "swizzle intermediate array value" 'package main
 main :: proc() { v := [4]int{}; p := &v.xy; _ = p }'
 
+# Slicing an array requires addressable storage; slicing a slice value (or
+# through a pointer) does not.
+expect_reject rvalue_array_slice "Cannot slice array 'f().s\\[0:2\\]', value is not addressable" 'package main
+S :: struct { s: [4]int }
+f :: proc() -> S { return S{} }
+main :: proc() { _ = f().s[0:2] }'
+
 # A load intrinsic's result is a value, so selections out of it are values too.
 expect_reject load_intrinsic_field_assign "Cannot assign to 'volatile_load(p).a'" 'package main
 import "base:intrinsics"
