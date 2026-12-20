@@ -1673,6 +1673,56 @@ _e2e_ssa_hasher() {
 	pass=$((pass + 1))
 }
 ssa_hasher() { e2e_run_async _e2e_ssa_hasher "$@"; }
+
+# Machine-state builtins under SSA: stack_pointer, frame_address / return
+# address (with frame levels), read_cycle_counter, debug_trap and the
+# cpuid/xgetbv multi-result builtins must be lowered inline by the SSA backend
+# instead of falling back to the direct emitter. The program is self-checking
+# (exit 42) and both backends must print byte-identical output: cpuid results
+# and the time-stamp counter are machine-specific, so parity is checked against
+# the direct backend on the same machine rather than against literals.
+_e2e_ssa_machine_builtins() {
+	local name="$1" want_procs="$2" text="$3"
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	if ! ODINC_DEBUG_SSA=1 ODINC_DEBUG_SSA_VERIFY=1 ODINC_DEBUG_IR_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -no-cache -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
+		echo "FAIL $name (ssa): compile failed" >&2
+		cat "$TMP/$name-ssa.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local want_proc
+	for want_proc in ${want_procs//,/ }; do
+		if ! grep -q "ssa emit: $want_proc" "$TMP/$name-ssa.err"; then
+			echo "FAIL $name: $want_proc was not SSA-emitted" >&2
+			grep -E "ssa (fallback|lower failed|select failed): $want_proc" "$TMP/$name-ssa.err" >&2 || true
+			fail=$((fail + 1))
+			return
+		fi
+	done
+	if ! odinc_bin build "$TMP/$name.odin" -no-cache -o "$TMP/$name-direct" 2>"$TMP/$name-direct.err"; then
+		echo "FAIL $name (direct): compile failed" >&2
+		cat "$TMP/$name-direct.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local ssa_status=0 direct_status=0
+	run_bin "$TMP/$name-ssa" > "$TMP/$name-ssa.out" || ssa_status=$?
+	run_bin "$TMP/$name-direct" > "$TMP/$name-direct.out" || direct_status=$?
+	if [[ "$ssa_status" -ne 42 || "$direct_status" -ne 42 ]]; then
+		echo "FAIL $name: expected exit 42, got ssa $ssa_status / direct $direct_status" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if ! diff -u "$TMP/$name-direct.out" "$TMP/$name-ssa.out" > "$TMP/$name.diff"; then
+		echo "FAIL $name: SSA output differs from the direct backend" >&2
+		cat "$TMP/$name.diff" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (machine builtins, SSA matches direct)"
+	pass=$((pass + 1))
+}
+ssa_machine_builtins() { e2e_run_async _e2e_ssa_machine_builtins "$@"; }
 expect_dynamic_load_failure() { e2e_run_async _e2e_expect_dynamic_load_failure "$@"; }
 expect_runtime_failure() { e2e_run_async _e2e_expect_runtime_failure "$@"; }
 expect_trap() { e2e_run_async _e2e_expect_trap "$@"; }
@@ -7369,6 +7419,65 @@ main :: proc() -> int {
 	if r := hash_probe(); r != 0 { return r }
 	if r := map_probe(); r != 0 { return 10 + r }
 	return 0
+}'
+
+ssa_machine_builtins ssa_machine_builtins main,recurse,walk,trap_probe,cpuid_probe 'package main
+
+import "base:intrinsics"
+import "core:fmt"
+
+recurse :: #force_no_inline proc(depth: int) -> uintptr {
+	if depth == 0 {
+		return uintptr(intrinsics.frame_address())
+	}
+	return recurse(depth - 1)
+}
+
+walk :: #force_no_inline proc() -> uintptr {
+	return uintptr(intrinsics.frame_address(1))
+}
+
+trap_probe :: #force_no_inline proc(x: int) -> int {
+	if x == 0x7fff_ffff {
+		intrinsics.debug_trap()
+	}
+	return x + 1
+}
+
+cpuid_probe :: #force_no_inline proc(leaf, subleaf: u32) -> (u32, u32, u32, u32) {
+	return intrinsics.x86_cpuid(leaf, subleaf)
+}
+
+main :: proc() -> int {
+	sp := uintptr(intrinsics.stack_pointer())
+	fp := uintptr(intrinsics.frame_address())
+	fmt.printf("sp nonzero %v\n", sp != 0)
+	fmt.printf("fp nonzero %v\n", fp != 0)
+	fmt.printf("walk is caller frame %v\n", walk() == fp)
+	fmt.printf("recurse nonzero %v\n", recurse(2) != 0)
+	ra := uintptr(intrinsics.return_address())
+	ara := uintptr(intrinsics.address_of_return_address())
+	fmt.printf("ra nonzero %v\n", ra != 0)
+	fmt.printf("ara == fp+8 %v\n", ara == fp + 8)
+	fmt.printf("ra == *ara %v\n", ra == uintptr((^rawptr)(ara)^))
+	t1 := intrinsics.read_cycle_counter()
+	t2 := intrinsics.read_cycle_counter()
+	fmt.printf("tsc monotonic %v\n", t2 >= t1)
+	fmt.printf("tsc nonzero %v\n", t1 != 0)
+	pairs := [][2]u32{{0, 0}, {1, 0}, {7, 0}, {7, 1}, {0x8000_0000, 0}}
+	for p in pairs {
+		a, b, c, d := cpuid_probe(p[0], p[1])
+		// Leaf 1 EBX bits 24-31 are the initial APIC id: it identifies the
+		// core, so two processes can legitimately see different values.
+		if p[0] == 1 {
+			b &= 0x00ff_ffff
+		}
+		fmt.printf("cpuid %d %d: %d %d %d %d\n", p[0], p[1], a, b, c, d)
+	}
+	xa, xd := intrinsics.x86_xgetbv(0)
+	fmt.printf("xgetbv nonzero %v\n", xa != 0 || xd != 0)
+	if trap_probe(1) != 2 { return 1 }
+	return 42
 }'
 
 ssa_vec_and_direct vec128_ssa 'package main
@@ -15718,6 +15827,12 @@ main :: proc() { trap() }
 # debug_trap is int3, not ud2: SIGTRAP (bash reports 128+5 = 133) exactly like
 # the oracle.
 expect_trap debug_trap_builtin 133 'package main
+import "base:intrinsics"
+main :: proc() { intrinsics.debug_trap() }
+'
+
+# The same int3 through the SSA backend: Debug_Trap lowers to the Int3 MIR op.
+expect_trap_flags debug_trap_builtin_ssa 133 "-backend:ssa" 'package main
 import "base:intrinsics"
 main :: proc() { intrinsics.debug_trap() }
 '
