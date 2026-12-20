@@ -831,7 +831,13 @@ encode_mir :: proc(m: ^Module_Builder, fn: ^M_Function, alloc: ^M_Alloc) {
 	for i in 0 ..< alloc.saved_count {
 		mov_r64_m64(&m.e, alloc.saved_gp[i], .RBP, -alloc.saved_disp[i])
 	}
-	mov_r64_r64(&m.e, .RSP, .RBP)
+	if alloc.frame_align > 16 {
+		// Over-aligned frame: rbp was rounded down, so the original stack
+		// pointer comes from its save slot.
+		mov_r64_m64(&m.e, .RSP, .RBP, -alloc.rbp_save_disp)
+	} else {
+		mov_r64_r64(&m.e, .RSP, .RBP)
+	}
 	pop_r64(&m.e, .RBP)
 	ret(&m.e)
 	enc_patch(&s)

@@ -3974,6 +3974,174 @@ test_pair_values_differential :: proc(t: ^testing.T) {
 	testing.expectf(t, pair_total > 0, "no 2-word value was allocated to registers")
 }
 
+// ALIGN_CASES are whole programs with over-aligned locals: an alloca aligned
+// beyond 16 bytes makes the SSA frame round rbp down, save the original in a
+// slot and restore rsp from it in the epilogue. Each program returns 42 only
+// when every address and value check passes.
+//
+// direct_reference marks the cases the direct emitter also handles: it only
+// realigns rbp when no argument is passed on the stack, so the stack-argument
+// case is SSA-only (a pre-existing limitation of the reference path, not of
+// the SSA frame).
+@(private)
+ALIGN_CASES := []struct {
+	name:             string,
+	text:             string,
+	direct_reference: bool,
+}{
+	{
+		// 32- and 64-byte aligned locals mixed with 16-byte SIMD values, a
+		// call, a loop and a recursive call from the over-aligned frame.
+		"over_aligned_frame_mixed",
+		`package main
+
+Wide :: struct #align(32) { a, b, c, d: u64 }
+Line :: struct #align(64) { x: u64, y: u64 }
+
+add :: #force_no_inline proc(v: u64, p: ^u64) -> u64 { return v + p^ }
+
+probe :: #force_no_inline proc(n: u64) -> int {
+	w: Wide = {1, 2, 3, 4}
+	l: Line = {10, 20}
+	v: #simd[4]f32 = {1.5, 2.5, 3.5, 4.5}
+	if uintptr(&w) % 32 != 0 { return 1 }
+	if uintptr(&l) % 64 != 0 { return 2 }
+	sum := u64(0)
+	for i in 0 ..< 3 {
+		sum += add(u64(i), &l.x)
+	}
+	if sum != 33 { return 3 }
+	if v.x + v.w != 6.0 { return 4 }
+	if n > 0 {
+		if probe(n - 1) != 42 { return 5 }
+	}
+	if w.a + w.b + w.c + w.d != 10 { return 6 }
+	if uintptr(&w) % 32 != 0 { return 7 }
+	if uintptr(&l) % 64 != 0 { return 8 }
+	return 42
+}
+
+main :: proc() -> int {
+	return probe(2)
+}`,
+		true,
+	},
+	{
+		// More arguments than ABI registers plus a 32-byte aggregate
+		// parameter: the incoming stack words must still be read from the
+		// original rbp after the frame base is rounded down.
+		"over_aligned_frame_stack_args",
+		`package main
+
+Wide :: struct #align(32) { a, b, c, d: u64 }
+Line :: struct #align(64) { x: u64, y: u64 }
+
+many :: #force_no_inline proc(a, b, c, d, e, f, g, h: u64, p: Wide) -> int {
+	l: Line = {7, 11}
+	w: Wide = {1, 2, 3, 4}
+	if uintptr(&l) % 64 != 0 { return 1 }
+	if uintptr(&w) % 32 != 0 { return 2 }
+	if p.a != 100 || p.d != 400 { return 3 }
+	if int(l.x + l.y + g + h + p.a + w.d) != 7 + 11 + 7 + 8 + 100 + 4 { return 4 }
+	return 42
+}
+
+main :: proc() -> int {
+	return many(1, 2, 3, 4, 5, 6, 7, 8, Wide{100, 200, 300, 400})
+}`,
+		false,
+	},
+}
+
+@(test)
+test_over_aligned_frame_differential :: proc(t: ^testing.T) {
+	odinc := os.get_env("ODINC_BIN", context.allocator)
+	if odinc == "" {
+		return
+	}
+	defer delete(odinc)
+	if !os.exists(odinc) {
+		return
+	}
+	base_root, tmp_err := os.temp_directory(context.allocator)
+	if tmp_err != nil {
+		testing.expect(t, false, "no temp directory")
+		return
+	}
+	// Session-unique root: concurrent test runs must not share paths.
+	tmp_root := fmt.aprintf("%s/odinc_test_%d", base_root, os.get_pid())
+	delete(base_root)
+	defer delete(tmp_root)
+
+	for c in ALIGN_CASES {
+		dir := fmt.aprintf("%s/odinc_align_%s", tmp_root, c.name)
+		defer delete(dir)
+		_ = os.remove_all(dir)
+		if dir_err := os.make_directory_all(dir); dir_err != nil {
+			testing.expectf(t, false, "%s: cannot create temp dir", c.name)
+			continue
+		}
+		src_path := fmt.aprintf("%s/main.odin", dir)
+		bin_path := fmt.aprintf("%s/main", dir)
+		defer delete(src_path)
+		defer delete(bin_path)
+		if write_err := os.write_entire_file(src_path, transmute([]u8)c.text); write_err != nil {
+			testing.expectf(t, false, "%s: cannot write source", c.name)
+			continue
+		}
+		if c.direct_reference {
+			direct_exit, direct_out, direct_err, direct_ok := run_command([]string{odinc, "build", src_path, "-o", bin_path})
+			if !direct_ok || direct_exit != 0 {
+				testing.expectf(t, false, "%s: odinc build failed (%d): %s", c.name, direct_exit, direct_err)
+				delete(direct_out)
+				delete(direct_err)
+				continue
+			}
+			delete(direct_out)
+			delete(direct_err)
+			run_exit, run_out, run_err, run_ok := run_command([]string{bin_path})
+			if !run_ok {
+				testing.expectf(t, false, "%s: cannot run compiled binary", c.name)
+				continue
+			}
+			delete(run_out)
+			delete(run_err)
+			testing.expectf(t, run_exit == 42, "%s: direct emitter exit %d, want 42", c.name, run_exit)
+		}
+		ras := []string{"linear", "spill"}
+		for ra in ras {
+			ssa_bin := fmt.aprintf("%s/main_ssa_%s", dir, ra)
+			defer delete(ssa_bin)
+			ra_flag := fmt.aprintf("-ssa-regalloc:%s", ra)
+			defer delete(ra_flag)
+			ssa_exit, ssa_out, ssa_err, ssa_ok := run_command([]string{odinc, "build", src_path, "-o", ssa_bin, "-backend:ssa", ra_flag, "-show-timings", "-no-cache"})
+			if !ssa_ok || ssa_exit != 0 {
+				testing.expectf(t, false, "%s (%s): odinc build -backend:ssa failed (%d): %s", c.name, ra, ssa_exit, ssa_err)
+				delete(ssa_out)
+				delete(ssa_err)
+				continue
+			}
+			delete(ssa_out)
+			ssa_stats := parse_ssa_stats(string(ssa_err))
+			delete(ssa_err)
+			testing.expectf(t, ssa_stats.emitted > 0, "%s (%s): ssa backend emitted no procedure", c.name, ra)
+			// The over-aligned procedure itself must be SSA-emitted, not
+			// quietly served by the direct emitter: nothing in these programs
+			// is outside the SSA subset.
+			testing.expectf(t, ssa_stats.fell_back == 0, "%s (%s): ssa backend fell back %d time(s)", c.name, ra, ssa_stats.fell_back)
+			ssa_run_exit, ssa_run_out, ssa_run_err, ssa_run_ok := run_command([]string{ssa_bin})
+			if !ssa_run_ok {
+				testing.expectf(t, false, "%s (%s): cannot run SSA-compiled binary", c.name, ra)
+				continue
+			}
+			testing.expectf(t, ssa_run_exit == 42, "%s (%s): ssa backend exit %d, want 42", c.name, ra, ssa_run_exit)
+			delete(ssa_run_out)
+			delete(ssa_run_err)
+		}
+		_ = os.remove_all(dir)
+	}
+}
+
 // index_of returns the byte offset of `needle` in `text`, or -1.
 @(private)
 index_of :: proc(text, needle: string) -> int {

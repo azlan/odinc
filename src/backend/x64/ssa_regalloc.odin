@@ -137,6 +137,13 @@ M_Alloc :: struct {
 	slots:      []i32,   // .Spill: per vreg positive distance below rbp
 	locs:       []M_Loc, // per vreg: the location of its first segment
 	frame_size: int,
+	// Over-aligned frame: some alloca needs more than 16-byte alignment.
+	// frame_align is the required alignment (a power of two) and the prologue
+	// rounds rbp down to it, so every slot laid out below rbp is aligned. The
+	// original rbp is saved at [rbp - rbp_save_disp] and the epilogue restores
+	// rsp from that slot. frame_align is 1 (and rbp_save_disp 0) otherwise.
+	frame_align:   int,
+	rbp_save_disp: i32,
 	// Debug only: spill-store provenance recorded by ra_rewrite for the
 	// post-rewrite verifier (ODINC_DEBUG_SSA_VERIFY).
 	prov:       Ra_Prov,
@@ -1120,6 +1127,42 @@ ra_expand_groups :: proc(fn: ^M_Function) {
 	fn.insts = out
 }
 
+// ra_max_alloca_align returns the largest alignment any Alloca in `fn`
+// requires, rounded up to a power of two (the prologue realigns rbp with a
+// mask). 1 when there is no alloca.
+@(private)
+ra_max_alloca_align :: proc(fn: ^M_Function) -> int {
+	align := 1
+	for inst in fn.insts {
+		if inst.op != .Alloca {
+			continue
+		}
+		if a := int(inst.align); a > align {
+			align = a
+		}
+	}
+	pow := 1
+	for pow < align {
+		pow <<= 1
+	}
+	return pow
+}
+
+// ra_layout_frame_align reserves the saved-rbp slot of an over-aligned frame.
+// Returns the starting `used` distance and records frame_align/rbp_save_disp.
+// An alloca aligned beyond 16 cannot be placed relative to a merely
+// 16-byte-aligned rbp, so the prologue rounds rbp down and saves the original
+// value at the top of the frame (the direct emitter's aligned_frame scheme).
+@(private)
+ra_layout_frame_align :: proc(fn: ^M_Function, alloc: ^M_Alloc) -> int {
+	alloc.frame_align = ra_max_alloca_align(fn)
+	if alloc.frame_align <= 16 {
+		return 0
+	}
+	alloc.rbp_save_disp = 8
+	return 8
+}
+
 // ra_allocate_spill is the M8.2 reference allocator: one frame slot per vreg.
 @(private)
 ra_allocate_spill :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
@@ -1128,7 +1171,7 @@ ra_allocate_spill :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 	alloc.slots = make([]i32, len(fn.vregs))
 	alloc.locs = make([]M_Loc, len(fn.vregs))
 	alloc.vregs = len(fn.vregs)
-	used := 0
+	used := ra_layout_frame_align(fn, &alloc)
 	for &slot, i in alloc.slots {
 		used = align_up_int(used + ra_vreg_bytes(fn, i), 8)
 		slot = i32(used)
@@ -1876,10 +1919,12 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 }
 // ra_layout_frame assigns frame offsets: callee-saved save area, spill slots,
 // alloca objects, then the outgoing call area at the bottom. All distances are
-// below rbp.
+// below rbp. An over-aligned frame (some alloca needs more than 16-byte
+// alignment) starts with the saved-rbp slot: the prologue rounds rbp down and
+// every slot below it is aligned to its own requirement.
 @(private)
 ra_layout_frame :: proc(fn: ^M_Function, alloc: ^M_Alloc, slot_list: []Ra_Slot, slot_offs: []i32, outgoing: int) {
-	used := 0
+	used := ra_layout_frame_align(fn, alloc)
 	for i in 0 ..< alloc.saved_count {
 		used = align_up_int(used + 8, 8)
 		alloc.saved_disp[i] = i32(used)

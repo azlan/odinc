@@ -404,8 +404,27 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	e := &m.e
 	push_r64(e, .RBP)
 	mov_r64_r64(e, .RBP, .RSP)
-	if alloc.frame_size > 0 {
-		sub_r64_imm32(e, .RSP, u32(alloc.frame_size))
+	if alloc.frame_align > 16 {
+		// Over-aligned frame: round rbp down so every slot below it keeps its
+		// own alignment (rbp is only 16-byte aligned). The original rbp is
+		// saved at the top of the frame for the epilogue and for incoming
+		// stack arguments.
+		mov_r64_r64(e, .RAX, .RBP)
+		and_r64_imm32(e, .RBP, u32(~u64(alloc.frame_align - 1)))
+	}
+	// rsp is reserved from the original rbp, not from the rounded-down one:
+	// afterwards rsp + frame_size + frame_align is the original rbp, so
+	// incoming stack arguments stay at a fixed rsp-relative displacement and
+	// the extra padding keeps rsp below every frame slot.
+	frame := alloc.frame_size
+	if alloc.frame_align > 16 {
+		frame += alloc.frame_align
+	}
+	if frame > 0 {
+		sub_r64_imm32(e, .RSP, u32(frame))
+	}
+	if alloc.frame_align > 16 {
+		mov_m64_r64(e, .RBP, -alloc.rbp_save_disp, .RAX)
 	}
 	// Save callee-saved registers the allocator used (restored in the
 	// epilogue) before any parameter move can overwrite them.
@@ -425,7 +444,7 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 			type_id := pd.locals[i].type
 			if ir.value_class(tt, type_id) == .Mem {
 				if off := agg_param_frame_off(&mir, &alloc, i); off != 0 {
-					emit_aggregate_param(m, off, loc)
+					emit_aggregate_param(m, &alloc, off, loc)
 				}
 				continue
 			}
@@ -433,7 +452,8 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 				// One whole XMM word: a single 16-byte store into the slot.
 				slot := alloc.slots[int(v)]
 				if loc.kind == .Stack {
-					movups_xmm_m128(e, .XMM0, .RBP, 16 + i32(loc.stack_offset))
+					base, disp := incoming_stack_base(&alloc, i32(loc.stack_offset))
+					movups_xmm_m128(e, .XMM0, base, disp)
 					movups_m128_xmm(e, .RBP, -slot, .XMM0)
 				} else {
 					movups_m128_xmm(e, .RBP, -slot, Xmm(u8(loc.word_reg[0])))
@@ -447,20 +467,21 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 				words = 2
 			}
 			if loc.kind == .Stack {
+				base, base_disp := incoming_stack_base(&alloc, i32(loc.stack_offset))
 				for w in 0 ..< words {
-					disp := 16 + i32(loc.stack_offset) + i32(8 * w)
+					disp := base_disp + i32(8 * w)
 					word_slot := slot - i32(8 * w)
 					if kind == .F32 {
-						movss_xmm_m32(e, .XMM0, .RBP, disp)
+						movss_xmm_m32(e, .XMM0, base, disp)
 						movss_m32_xmm(e, .RBP, -word_slot, .XMM0)
 					} else if kind == .F64 {
-						movsd_xmm_m64(e, .XMM0, .RBP, disp)
+						movsd_xmm_m64(e, .XMM0, base, disp)
 						movsd_m64_xmm(e, .RBP, -word_slot, .XMM0)
 					} else if is_int_scalar_kind(kind) {
-						emit_load_int_from_mem(e, kind, .RBP, disp)
+						emit_load_int_from_mem(e, kind, base, disp)
 						mov_m64_r64(e, .RBP, -word_slot, .RAX)
 					} else {
-						mov_r64_m64(e, .RAX, .RBP, disp)
+						mov_r64_m64(e, .RAX, base, disp)
 						mov_m64_r64(e, .RBP, -word_slot, .RAX)
 					}
 				}
@@ -744,15 +765,30 @@ agg_param_frame_off :: proc(mir: ^M_Function, alloc: ^M_Alloc, i: int) -> i32 {
 	return alloc.alloca_off[int(dst)]
 }
 
+// incoming_stack_base returns the base register and displacement of a word
+// `off` bytes into the caller's outgoing argument area (the incoming stack
+// arguments). Normally they sit above rbp. With an over-aligned frame rbp is
+// rounded down but rsp was reserved from the original rbp, so
+// rsp + frame_size + frame_align is the original rbp and the arguments are
+// addressed from rsp instead.
+@(private)
+incoming_stack_base :: proc(alloc: ^M_Alloc, off: i32) -> (base: Reg, disp: i32) {
+	if alloc.frame_align > 16 {
+		return .RSP, i32(alloc.frame_size + alloc.frame_align) + 16 + off
+	}
+	return .RBP, 16 + off
+}
+
 // emit_aggregate_param copies the ABI words of one aggregate parameter into
 // the frame object of its local alloca (the object is padded to whole words).
 @(private)
-emit_aggregate_param :: proc(m: ^Module_Builder, frame_off: i32, loc: Arg_Location) {
+emit_aggregate_param :: proc(m: ^Module_Builder, alloc: ^M_Alloc, frame_off: i32, loc: Arg_Location) {
 	e := &m.e
 	for w in 0 ..< loc.words {
 		dst := -frame_off + i32(8 * w)
 		if loc.kind == .Stack {
-			mov_r64_m64(e, .RAX, .RBP, 16 + i32(loc.stack_offset) + i32(8 * w))
+			base, disp := incoming_stack_base(alloc, i32(loc.stack_offset) + i32(8 * w))
+			mov_r64_m64(e, .RAX, base, disp)
 			mov_m64_r64(e, .RBP, dst, .RAX)
 		} else if loc.word_reg[w] < 0 {
 			// Padding eightbyte: no register carries it.
@@ -792,7 +828,7 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 		type_id := pd.locals[i].type
 		if ir.value_class(tt, type_id) == .Mem {
 			if off := agg_param_frame_off(mir, alloc, i); off != 0 {
-				emit_aggregate_param(m, off, loc)
+				emit_aggregate_param(m, alloc, off, loc)
 			}
 			continue
 		}
@@ -850,9 +886,9 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 	delete(resolved)
 
 	for sp in stack_params {
-		disp := 16 + i32(sp.loc.stack_offset) + i32(8 * sp.word)
+		base, disp := incoming_stack_base(alloc, i32(sp.loc.stack_offset) + i32(8 * sp.word))
 		if sp.vec {
-			movups_xmm_m128(e, .XMM0, .RBP, disp)
+			movups_xmm_m128(e, .XMM0, base, disp)
 			if sp.dst.kind == .XMM {
 				movups_xmm_xmm(e, Xmm(u8(sp.dst.id)), .XMM0)
 			} else {
@@ -861,28 +897,28 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 			continue
 		}
 		if sp.kind == .F32 {
-			movss_xmm_m32(e, .XMM0, .RBP, disp)
+			movss_xmm_m32(e, .XMM0, base, disp)
 			if sp.dst.kind == .XMM {
 				movss_xmm_xmm(e, Xmm(u8(sp.dst.id)), .XMM0)
 			} else {
 				movss_m32_xmm(e, .RBP, -sp.dst.disp, .XMM0)
 			}
 		} else if sp.kind == .F64 {
-			movsd_xmm_m64(e, .XMM0, .RBP, disp)
+			movsd_xmm_m64(e, .XMM0, base, disp)
 			if sp.dst.kind == .XMM {
 				movsd_xmm_xmm(e, Xmm(u8(sp.dst.id)), .XMM0)
 			} else {
 				movsd_m64_xmm(e, .RBP, -sp.dst.disp, .XMM0)
 			}
 		} else if is_int_scalar_kind(sp.kind) {
-			emit_load_int_from_mem(e, sp.kind, .RBP, disp)
+			emit_load_int_from_mem(e, sp.kind, base, disp)
 			if sp.dst.kind == .GP {
 				mov_r64_r64(e, Reg(u8(sp.dst.id)), .RAX)
 			} else {
 				mov_m64_r64(e, .RBP, -sp.dst.disp, .RAX)
 			}
 		} else {
-			mov_r64_m64(e, .RAX, .RBP, disp)
+			mov_r64_m64(e, .RAX, base, disp)
 			if sp.dst.kind == .GP {
 				mov_r64_r64(e, Reg(u8(sp.dst.id)), .RAX)
 			} else {

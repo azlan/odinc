@@ -531,6 +531,70 @@ as `folded reload(s)`.
 
 ## Evidence
 
+### Over-aligned frames evidence
+
+**Problem.** The selector rejected every `Alloca` with `align > 16`
+("over-aligned alloca"), so any procedure with a 32/64-byte aligned local (a
+`struct #align(32)`/`#align(64)`, a wide SIMD object, an aggregate parameter
+of such a type) fell back to the direct emitter.
+
+**Why the frame base must move.** Frame slots are `[rbp - disp]` and the
+prologue only guarantees rbp is 16-byte aligned (the SysV call aligns rsp to
+16). A slot laid out with `align_up(used + size, 64)` is 64-aligned only
+relative to a 64-aligned rbp, so a merely 16-aligned rbp cannot host it. The
+direct emitter solves this with its `aligned_frame` scheme
+(`src/backend/x64/module_emit.odin`): `mov rax, rbp; and rbp, ~(align-1);
+sub rsp, frame; mov [rbp-8], rax`, and `mov rsp, [rbp-8]` in the epilogue. It
+only does so when nothing is stack-passed, because incoming stack arguments
+are addressed `[rbp + 16 + off]` and rbp has moved.
+
+**SSA design** (`src/backend/x64/ssa_regalloc.odin`, `ssa_emit.odin`,
+`ssa_encode.odin`): the same realignment, plus a reservation that keeps stack
+arguments addressable at a fixed displacement.
+
+- `ra_layout_frame_align` computes `frame_align`: the largest alloca
+  alignment, rounded up to a power of two (1 when every alloca is <= 16
+  aligned). When it exceeds 16 it reserves the first 8 bytes of the frame for
+  the saved rbp (`rbp_save_disp = 8`) and both allocators lay the rest out from
+  there, each slot ending at a multiple of its own alignment below rbp.
+- The prologue rounds rbp down (`mov rax, rbp; and rbp, ~(align-1)`) and then
+  subtracts `frame_size + frame_align` from the **original rsp** (rsp is still
+  the caller's frame pointer there; only rbp was rounded). Afterwards
+  `rsp + frame_size + frame_align == original rbp`, so incoming stack
+  arguments keep a compile-time `rsp`-relative displacement - the reason the
+  SSA backend does not need the direct emitter's stack-argument restriction -
+  and the padding keeps rsp below every slot. The saved rbp goes to
+  `[rbp - 8]`; rsp stays 16-aligned at every call.
+- The epilogue restores rsp from the save slot instead of `mov rsp, rbp`;
+  `pop rbp` and `ret` are unchanged.
+- The selector accepts any alloca alignment.
+
+**Tests.**
+- `test_over_aligned_frame_layout` (`ssa_regalloc_test.odin`): with 8/32/64
+  aligned allocas, both allocators report `frame_align = 64`,
+  `rbp_save_disp = 8`, a call-aligned frame size, and every alloca at a
+  multiple of its own alignment, above the save slot and inside the frame.
+- `ALIGN_CASES` + `test_over_aligned_frame_differential`
+  (`src/ir/lower_test.odin`): two whole programs built with both allocators,
+  asserting zero SSA fallbacks and exit 42. `over_aligned_frame_mixed` has a
+  32-byte and a 64-byte aligned local, a 16-byte SIMD value, a call, a loop
+  and a recursive call from the over-aligned frame; it is also built with the
+  direct emitter and the exits are compared.
+  `over_aligned_frame_stack_args` passes more arguments than ABI registers
+  plus a 32-byte aggregate by value. It is SSA-only because the direct
+  emitter misaligns the local when arguments are stack-passed
+  (`aligned_frame` requires `stack_bytes == 0`): on that program the direct
+  build exits 1 from its address check while the SSA backend and the
+  reference Odin compiler both compute the expected value. (32-byte
+  `#simd` locals are not lowerable at all - "simd/matrix local" - so the
+  32-byte alignment coverage comes from `struct #align(32)`.)
+
+**Validation.** `tests/run.sh` with `ODIN_ROOT` set: every unit package green
+except the paused LLVM backend's `test_emit_llvm_scalar_corpus` (a shift
+type-width failure that also fails without this change), the native spike ok,
+e2e 1057 passed / 0 failed, export-data differential ok, cache checks ok.
+`src/backend/x64` 88/88 and `src/ir` 38/38 with the new tests.
+
 ### M8.65 evidence
 
 **Adc with a spilled first operand** (`src/backend/x64/ssa_encode.odin`). The

@@ -1347,3 +1347,36 @@ test_prov_records_real_allocation :: proc(t: ^testing.T) {
 	testing.expect(t, alloc.spilled > 0, "the fixture no longer spills")
 	testing.expect(t, len(alloc.prov.stores) > 0, "no spill stores recorded")
 }
+
+// An alloca aligned beyond 16 makes the frame over-aligned: the prologue
+// rounds rbp down to the largest alloca alignment, so every slot below it
+// keeps its own alignment, and the original rbp is saved in the first slot.
+// Both allocators lay the frame out the same way.
+@(test)
+test_over_aligned_frame_layout :: proc(t: ^testing.T) {
+	for mode in ([]Regalloc_Mode{.Spill, .Linear}) {
+		fn: M_Function
+		defer m_function_destroy(&fn)
+		for _ in 0 ..< 3 {
+			_ = tv(&fn)
+		}
+		m_emit(&fn, M_Instr{op = .Alloca, size = 12, align = 8})
+		m_emit(&fn, M_Instr{op = .Alloca, size = 32, align = 32})
+		m_emit(&fn, M_Instr{op = .Alloca, size = 8, align = 64})
+
+		alloc := allocate_mir(&fn, 16, mode)
+		testing.expectf(t, alloc.frame_align == 64, "%v: frame_align %d, want 64", mode, alloc.frame_align)
+		testing.expectf(t, alloc.rbp_save_disp == 8, "%v: rbp save slot at %d", mode, alloc.rbp_save_disp)
+		testing.expectf(t, alloc.frame_size % 16 == 0, "%v: frame size %d is not a call-aligned multiple", mode, alloc.frame_size)
+		for inst in fn.insts {
+			if inst.op != .Alloca {
+				continue
+			}
+			// [rbp - imm] with rbp rounded down to 64 satisfies every slot.
+			testing.expectf(t, int(inst.imm) % int(inst.align) == 0, "%v: alloca at %d is not %d-aligned", mode, inst.imm, inst.align)
+			testing.expectf(t, inst.imm > i64(alloc.rbp_save_disp), "%v: alloca at %d overlaps the saved rbp", mode, inst.imm)
+			testing.expectf(t, int(inst.imm) <= alloc.frame_size, "%v: alloca at %d outside the frame", mode, inst.imm)
+		}
+		m_alloc_destroy(&alloc)
+	}
+}

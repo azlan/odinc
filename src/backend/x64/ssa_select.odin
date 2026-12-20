@@ -1068,10 +1068,8 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		if s.failed {
 			return
 		}
-		if inst.align > 16 {
-			sel_fail(s, "over-aligned alloca")
-			return
-		}
+		// Any alignment is accepted: an alloca aligned beyond 16 makes the
+		// frame over-aligned (ra_layout_frame realigns rbp in the prologue).
 		m_emit(s.mir, M_Instr{op = .Alloca, type = inst.type, dst = m_vreg(v), size = inst.size, align = inst.align})
 
 	case .Load:
