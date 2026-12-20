@@ -16441,6 +16441,17 @@ main :: proc() {
 	_ = common(f)
 }'
 
+# A concrete bit_set interval in a polymorphic constraint is resolved and must
+# cover the argument: an undeclared bound is an error, not a silent match
+# (issue 6240).
+expect_reject poly_bitset_constraint_range "cannot infer polymorphic type arguments" 'package main
+
+bar :: proc(b: $B/bit_set[0 ..< asdf]) {}
+
+main :: proc() {
+	bar(bit_set[0 ..< 1]{})
+}'
+
 # A plain proc-typed local is never redirected to a generic template whose
 # name merely ends with the local's name (the adaptation is only for locals
 # recorded as template aliases).

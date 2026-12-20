@@ -12779,6 +12779,25 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 				}
 			}
 		}
+		if te.bitset_lower_expr != nil && te.bitset_upper_expr != nil &&
+		   !expr_names_poly_param(te.bitset_lower_expr, tmpl.poly_names[:]) &&
+		   !expr_names_poly_param(te.bitset_upper_expr, tmpl.poly_names[:]) {
+			// The interval is concrete: it must resolve (an undeclared name is
+			// an error, not a silent match) and cover the argument's range.
+			scratch_bs: diag.List
+			resolved_bs, resolved_bs_ok := resolve_type_expr(&c.program.types, te, &scratch_bs, "bit_set constraint")
+			diag.destroy(&scratch_bs)
+			if !resolved_bs_ok || resolved_bs == types.INVALID {
+				return false
+			}
+			arg_info_bs := types.info_of(&c.program.types, at_base)
+			res_info_bs := types.info_of(&c.program.types, resolved_bs)
+			if types.elem_of(&c.program.types, resolved_bs) != types.elem_of(&c.program.types, at_base) ||
+			   res_info_bs.bitset_lower != arg_info_bs.bitset_lower ||
+			   res_info_bs.bitset_upper != arg_info_bs.bitset_upper {
+				return false
+			}
+		}
 		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds, string_bounds)
 	case .Simd:
 		if types.kind_of(&c.program.types, at_base) != .Simd {
@@ -18214,6 +18233,39 @@ name_is_poly_param :: proc(c: ^Checker, name: string) -> bool {
 	}
 	if _, ok := types.lookup_subst(&c.program.types, name); ok {
 		return true
+	}
+	return false
+}
+
+// expr_names_poly_param is expr_names_poly against an explicit polymorphic
+// name list (a template's, when no procedure is being checked).
+@(private)
+expr_names_poly_param :: proc(e: ^ast.Expr, poly_names: []string) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Ident {
+		for pn in poly_names {
+			if poly_name_eq(pn, e.name) {
+				return true
+			}
+		}
+	}
+	if e.type_expr != nil && type_expr_uses_poly(e.type_expr, poly_names) {
+		return true
+	}
+	if expr_names_poly_param(e.left, poly_names) || expr_names_poly_param(e.right, poly_names) || expr_names_poly_param(e.low, poly_names) || expr_names_poly_param(e.high, poly_names) {
+		return true
+	}
+	for a in e.args {
+		if expr_names_poly_param(a, poly_names) {
+			return true
+		}
+	}
+	for k in e.key_exprs {
+		if expr_names_poly_param(k, poly_names) {
+			return true
+		}
 	}
 	return false
 }
