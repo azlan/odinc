@@ -12214,7 +12214,7 @@ g :: #force_inline proc "contextless" (v: $T) -> (u: intrinsics.type_integer_to_
 }
 f :: proc(x: int) -> uint { return intrinsics.type_integer_to_unsigned(int)(x) }
 main :: proc() -> int {
-	if f(-5) != u64(18446744073709551611) { return 1 }
+	if f(-5) != uint(18446744073709551611) { return 1 }
 	if g(i32(-3)) != u32(2) { return 2 }
 	if g(i32(7)) != u32(7) { return 3 }
 	v4: intrinsics.type_integer_to_unsigned(i32) = 7
@@ -18868,6 +18868,53 @@ import "base:intrinsics"
 main :: proc() -> int {
 	if typeid_of(intrinsics.type_integer_to_unsigned(i16le)) != typeid_of(u16le) { return 1 }
 	if typeid_of(intrinsics.type_integer_to_signed(u32)) != typeid_of(i32) { return 2 }
+	return 0
+}'
+
+# uint is a distinct type from u64 (same kind and size), and the platform-sized
+# integer intrinsics pair int with uint, not with i64/u64.
+build_and_run uint_distinct_from_u64 0 'package main
+import "base:intrinsics"
+main :: proc() -> int {
+	if typeid_of(uint) == typeid_of(u64) { return 1 }
+	if size_of(uint) != 8 || align_of(uint) != 8 { return 2 }
+	if typeid_of(intrinsics.type_integer_to_signed(uint)) != typeid_of(int) { return 3 }
+	if typeid_of(intrinsics.type_integer_to_unsigned(int)) != typeid_of(uint) { return 4 }
+	if typeid_of(intrinsics.type_integer_to_signed(u64)) != typeid_of(i64) { return 5 }
+	if typeid_of(intrinsics.type_integer_to_unsigned(i64)) != typeid_of(u64) { return 6 }
+	x: uint = 5
+	y: u64 = u64(x) + 1
+	if x + 1 != 6 || y != 6 { return 7 }
+	return 0
+}'
+
+# An integer literal beyond 128 bits converts to f64 from its exact digits, not
+# from a saturated 128-bit value.
+build_and_run big_integer_literal_to_f64 0 'package main
+main :: proc() -> int {
+	got := f64(13178926230986450909076205558044537159093795760067206394393)
+	want := 13178926230986451052715257756680845840340565023080535031808.0
+	if transmute(u64)got != transmute(u64)want { return 1 }
+	huge := f64(179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858367)
+	if huge != 1.7976931348623157e308 { return 2 }
+	return 0
+}'
+
+# Untyped complex/quaternion components fold exactly (like 0.1+0.2 == 0.3), and
+# the accessors read the stored lanes: a quaternion is laid out [i, j, k, real]
+# and a complex has no j/k parts.
+build_and_run exact_complex_quaternion_folding 0 'package main
+X :: 0.1 + 0.2i
+Y :: 0.2 + 0.1i
+QX :: 0.1 + 0.2i + 0.3j + 0.4k
+QY :: 0.2 + 0.1i + 0.4j + 0.3k
+main :: proc() -> int {
+	if !(complex128(X + Y) == complex128(0.3 + 0.3i)) { return 1 }
+	if !(quaternion256(QX + QY) == quaternion256(0.3 + 0.3i + 0.7j + 0.7k)) { return 2 }
+	if !(complex128((0.3 + 0.6i) / 3) == complex128(0.1 + 0.2i)) { return 3 }
+	if jmag(3j) != 3 || kmag(3k) != 3 || jmag(3k) != 0 || kmag(3j) != 0 { return 4 }
+	if jmag(3i) != 0 || kmag(3i) != 0 { return 5 }
+	if real(1+2i+3j+4k) != 1 || imag(1+2i+3j+4k) != 2 || jmag(1+2i+3j+4k) != 3 || kmag(1+2i+3j+4k) != 4 { return 6 }
 	return 0
 }'
 

@@ -55,6 +55,9 @@ F16 :: ID(39)
 STRING16 :: ID(40)
 CSTRING16 :: ID(41)
 COMPLEX32 :: ID(42)
+// `uint` is the platform-sized unsigned integer: same size and kind as u64,
+// but a distinct type (the type table appends it right after c_va_list).
+UINT :: ID(44)
 FIRST_DYNAMIC :: ID(24)
 
 Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map, I128, U128, Quaternion64, Quaternion128, Quaternion256, F16, Matrix, Soa, Soa_Pointer }
@@ -421,6 +424,11 @@ table_init :: proc(t: ^Table) {
 		t.aliases[string(key_vl)] = vl
 		register_suffix_name(t, string(key_vl), vl)
 	}
+	// `uint`: the platform-sized unsigned integer, a distinct type from u64
+	// that shares its kind and size (like `int` over the signed kinds). It
+	// must stay the type appended immediately after c_va_list (ID 44).
+	append_fast(&t.infos, Info{kind = .U64, size = 8, align = 8, name = "uint"})
+	register_named_type(t, "uint", UINT)
 	add_endian_type :: proc(t2: ^Table, name: string, underlying: ID, endian: u8) {
 		uinfo := info_of(t2, underlying)
 		name_copy := make([]u8, len(name))

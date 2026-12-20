@@ -1183,8 +1183,10 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 		return types.U16, true
 	case "u32":
 		return types.U32, true
-	case "u64", "uint", "uintptr":
+	case "u64", "uintptr":
 		return types.U64, true
+	case "uint":
+		return types.UINT, true
 	case "rune":
 		return types.RUNE, true
 	case "f32":
@@ -1264,7 +1266,7 @@ builtin_type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, 
 		case "byte":
 			return types.U8, true
 		case "uint":
-			return types.U64, true
+			return types.UINT, true
 		case "long":
 			return types.I64, true
 		case "char":
@@ -2537,7 +2539,8 @@ resolve_type_arg :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, intr
 				case .I8: return integer_type_with_endian(tt, inner_id, types.U8), true
 				case .I16: return integer_type_with_endian(tt, inner_id, types.U16), true
 				case .I32: return integer_type_with_endian(tt, inner_id, types.U32), true
-				case .I64, .Int: return integer_type_with_endian(tt, inner_id, types.U64), true
+				case .I64: return integer_type_with_endian(tt, inner_id, types.U64), true
+				case .Int: return types.UINT, true
 				case .I128: return integer_type_with_endian(tt, inner_id, types.U128), true
 				case .U8, .U16, .U32, .U64, .U128: return inner_id, true
 				}
@@ -2546,7 +2549,11 @@ resolve_type_arg :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, intr
 				case .U8: return integer_type_with_endian(tt, inner_id, types.I8), true
 				case .U16: return integer_type_with_endian(tt, inner_id, types.I16), true
 				case .U32: return integer_type_with_endian(tt, inner_id, types.I32), true
-				case .U64: return integer_type_with_endian(tt, inner_id, types.I64), true
+				case .U64:
+					if inner_id == types.UINT {
+						return types.INT, true
+					}
+					return integer_type_with_endian(tt, inner_id, types.I64), true
 				case .U128: return integer_type_with_endian(tt, inner_id, types.I128), true
 				case .I8, .I16, .I32, .I64, .Int, .I128: return inner_id, true
 				}
@@ -6875,7 +6882,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				value = arg_val.float_value if arg_val.float_value != 0 else const_wide_to_f64(arg_val, wide_literal_neg(e.args[0]))
 			} else if types.is_signed_integer(env.tt, arg_val.type) {
 				value = f64(i64(arg_val.int_value))
-			} else if arg_val.type == types.U64 {
+			} else if types.is_unsigned_integer(env.tt, arg_val.type) && types.integer_size(env.tt, arg_val.type) == 8 {
 				value = f64(arg_val.int_value)
 			} else {
 				value = f64(i64(arg_val.int_value))
@@ -17103,7 +17110,8 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 				case .I8: return integer_type_with_endian(tt, inner_id, types.U8), true
 				case .I16: return integer_type_with_endian(tt, inner_id, types.U16), true
 				case .I32: return integer_type_with_endian(tt, inner_id, types.U32), true
-				case .I64, .Int: return integer_type_with_endian(tt, inner_id, types.U64), true
+				case .I64: return integer_type_with_endian(tt, inner_id, types.U64), true
+				case .Int: return types.UINT, true
 				case .I128: return integer_type_with_endian(tt, inner_id, types.U128), true
 				case .U8, .U16, .U32, .U64, .U128: return inner_id, true
 				}
@@ -17112,7 +17120,11 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 				case .U8: return integer_type_with_endian(tt, inner_id, types.I8), true
 				case .U16: return integer_type_with_endian(tt, inner_id, types.I16), true
 				case .U32: return integer_type_with_endian(tt, inner_id, types.I32), true
-				case .U64: return integer_type_with_endian(tt, inner_id, types.I64), true
+				case .U64:
+					if inner_id == types.UINT {
+						return types.INT, true
+					}
+					return integer_type_with_endian(tt, inner_id, types.I64), true
 				case .U128: return integer_type_with_endian(tt, inner_id, types.I128), true
 				case .I8, .I16, .I32, .I64, .Int, .I128: return inner_id, true
 				}
@@ -23255,7 +23267,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.args = nil
 		return true
 	}
-	if (expr.type == types.INT && want == types.U64) || (expr.type == types.U64 && want == types.INT) {
+	if (expr.type == types.INT && (want == types.U64 || want == types.UINT)) || ((expr.type == types.U64 || expr.type == types.UINT) && want == types.INT) {
 		saved_iu := expr^
 		boxed_iu := new_expr(c)
 		boxed_iu^ = saved_iu
@@ -27284,9 +27296,9 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 		}
 		// len()/cap() results (INT) adapt to a uint operand, matching
 		// official uint op len() mixing (e.g. uint(i) % len(data)).
-		if left.type == types.U64 && right.type == types.INT && (right.kind == .Len || right.kind == .Cap) {
+		if (left.type == types.U64 || left.type == types.UINT) && right.type == types.INT && (right.kind == .Len || right.kind == .Cap) {
 			coerce_expr(c, right, left.type)
-		} else if right.type == types.U64 && left.type == types.INT && (left.kind == .Len || left.kind == .Cap) {
+		} else if (right.type == types.U64 || right.type == types.UINT) && left.type == types.INT && (left.kind == .Len || left.kind == .Cap) {
 			coerce_expr(c, left, right.type)
 		}
 		// #simd op scalar broadcasts the scalar operand (Odin semantics).

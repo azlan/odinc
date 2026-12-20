@@ -2267,7 +2267,7 @@ main :: proc() {}`, &diags)
 	if bu >= 0 && rn >= 0 && un >= 0 && up >= 0 {
 		testing.expect_value(t, program.globals[bu].type, types.U8)
 		testing.expect_value(t, program.globals[rn].type, types.RUNE)
-		testing.expect_value(t, program.globals[un].type, types.U64)
+		testing.expect_value(t, program.globals[un].type, types.UINT)
 		testing.expect_value(t, program.globals[up].type, types.U64)
 		testing.expect_value(t, program.globals[rn].int_value, ~u64(1))
 		testing.expect_value(t, program.globals[un].int_value, ~u64(0))

@@ -1383,9 +1383,7 @@ series of runtime crashes. Every cause below was minimized against the oracle
 Remaining under odinc in the merged program (the reference fails only
 `test_type_info_subtype_records`, and odinc fails it too):
 
-- exact constant arithmetic: `test_integer_literal_to_f64`, `large_integer_literals`, `float_literal_arithmetic`, `constant_complex_exact_folding`, `constant_quaternion_exact_folding`, `untyped_constant_quaternion_accessors` (the constant evaluator is f64/128-bit based, the reference is exact-rational/big-integer);
-- `test_intrinsic_integer_to`: `uint` and `u64` are the same type in odinc's builtin table;
-- proc-group preference with `$` parameters: `test_proc_group_constant_parameter` and its variants, `test_proc_group_polymorphic_precedence`, `test_proc_group_type_and_value_parameters`;
+- `test_intrinsic_integer_to`-adjacent proc-group preference with `$` parameters: `test_proc_group_constant_parameter` and its variants, `test_proc_group_polymorphic_precedence`, `test_proc_group_type_and_value_parameters`;
 - `test_rvo_declaration_value`: `@(align=64)` on a local is not represented;
 - `test_type_inference_of_polymorphic_types_from_later_arguments`;
 - `simd_x86_intrinsic_signatures`: `llvm.x86.sse2.*` conversions such as `cvtsd2ss` are not lowered;
@@ -1487,3 +1485,23 @@ generic type instantiation that fails to resolve is silently dropped - with
 resolution loop retries speculatively and discards the diagnostics, and no
 final pass reports unresolved alias candidates. Using `Y` later fails with
 "undeclared identifier" instead.
+### Round 52 (merged internal suite: exact constant arithmetic, uint)
+
+The exact constant arithmetic cluster and the `uint`/`u64` conflation are
+fixed. The merged program now fails 15 test groups (was 23), none of them
+from this cluster; the reference fails 1, `test_type_info_subtype_records`,
+which odinc fails too. The run still crashes in the `#soa` family
+(`test_soa_split_fields`), so the remaining `#soa` groups are listed from the
+single-file runs.
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 152 | `f64(13178926230986450909076205558044537159093795760067206394393)` (also the 309-digit max-f64 literal) | an integer literal past 128 bits was saturated to `max(u128)` and converted from that, so it became `3.4e38` | the literal scanner re-reads the exact digits into a `big.Int` when the value overflows and stores the correctly rounded f64 on the token (`ast.Expr.float_value`); the overflow conversion paths use it |
+| 153 | `0.1 + 0.2i + 0.2 + 0.1i == 0.3 + 0.3i`, `(0.1+0i) * 3 == 0.3+0i`, `(0.3+0.6i) / 3 == 0.1+0.2i` | complex/quaternion components were folded in f64; the exact rational machinery only covered the real component of plain floats | `Const_Value` carries an exact rational per component (`imag_exact`, `j_exact`, `k_exact`); component add/sub/mul/div, equality and the `real`/`imag`/`jmag`/`kmag` accessors use them, and a conversion to a concrete complex type rounds each component once and drops exactness |
+| 154 | `jmag(3j)`, `kmag(3k)`, `jmag(3i)` | the direct emitter placed an imaginary literal at `(or_index+1)` components, a complex layout, but a quaternion is stored `[i, j, k, real]`; `jmag`/`kmag` of a complex read past its two lanes | quaternion imaginary literals use `or_index` as the lane; `jmag`/`kmag` of a complex answer zero |
+| 155 | `typeid_of(intrinsics.type_integer_to_signed(uint)) == typeid_of(int)` | `uint` was the `u64` type ID in the builtin table, so the platform-sized pair mapped to `i64`/`u64` | `uint` is its own builtin type (kind `U64`, 8 bytes, appended after `c_va_list`); the integer-to-unsigned/signed intrinsics map `int`↔`uint` for the platform pair and `i64`↔`u64` for the fixed-width one |
+
+e2e regressions: `big_integer_literal_to_f64`,
+`exact_complex_quaternion_folding`, `uint_distinct_from_u64` (and
+`type_intrinsic_conversions` updated to compare `uint` with `uint`).
+
