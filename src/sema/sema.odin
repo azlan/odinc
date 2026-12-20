@@ -8508,18 +8508,79 @@ soa_expr_is_stable :: proc(ex: ^checked.Expr) -> bool {
 	return false
 }
 
+@(private)
+soa_id_of_expr :: proc(tt: ^types.Table, ex: ^checked.Expr) -> types.ID {
+	t := ex.type
+	for types.is_distinct(tt, t) {
+		t = types.elem_of(tt, t)
+	}
+	if types.kind_of(tt, t) == .Soa_Pointer {
+		return types.info_of(tt, t).elem
+	}
+	if types.kind_of(tt, t) == .Pointer {
+		t = types.elem_of(tt, t)
+		for types.is_distinct(tt, t) {
+			t = types.elem_of(tt, t)
+		}
+	}
+	return t
+}
+
+// soa_range_is_multileaf counts the SOA leaves covered by [off, off+size).
+@(private)
+soa_range_is_multileaf :: proc(c: ^Checker, soa_id: types.ID, off: int, size: int) -> bool {
+	tt := &c.program.types
+	soa_id := strip_distinct_id(tt, soa_id)
+	if types.kind_of(tt, soa_id) != .Soa {
+		return false
+	}
+	info := types.info_of(tt, soa_id)
+	data := types.soa_data_current(tt, soa_id)
+	leaves := types.soa_flatten_fields(tt, strip_distinct_id(tt, info.elem))
+	defer delete(leaves)
+	n := 0
+	for leaf, li in leaves {
+		if li >= len(data.fields) {
+			break
+		}
+		fsz := types.size_of(tt, leaf.type)
+		if leaf.elem_offset < off + size && off < leaf.elem_offset + fsz {
+			n += 1
+		}
+	}
+	return n > 1
+}
+
 // soa_multileaf_expr reports whether the expression accesses a field of an
 // #soa element that spans more than one leaf column (a whole '#soa_split'
 // field, or an array element of an #soa array): such a value has no single
 // address, so an address-of loop over it must re-index the element instead.
-soa_multileaf_expr :: proc(tt: ^types.Table, ex: ^checked.Expr) -> bool {
+soa_multileaf_expr :: proc(c: ^Checker, ex: ^checked.Expr) -> bool {
+	tt := &c.program.types
 	cur := ex
 	off := 0
 	for cur != nil {
+		// A '#soa^' pointer or an '&'-loop element variable also roots an
+		// #soa element access.
+		if types.kind_of(tt, strip_distinct_id(tt, cur.type)) == .Soa_Pointer {
+			return soa_range_is_multileaf(c, soa_id_of_expr(tt, cur), off, types.size_of(tt, ex.type))
+		}
+		if cur.kind == .Local && cur.local >= 0 && cur.local < len(c.procedure.locals) && c.procedure.locals[cur.local].is_soa_for_ref {
+			lp := c.procedure.locals[cur.local]
+			return soa_range_is_multileaf(c, lp.soa_for_type, off, types.size_of(tt, ex.type))
+		}
 		#partial switch cur.kind {
 		case .Field:
 			off += cur.field_offset
 			cur = cur.left
+		case .Deref:
+			if cur.left == nil {
+				return false
+			}
+			if types.kind_of(tt, strip_distinct_id(tt, cur.left.type)) == .Soa_Pointer {
+				return soa_range_is_multileaf(c, soa_id_of_expr(tt, cur.left), off, types.size_of(tt, ex.type))
+			}
+			return false
 		case .Swizzle:
 			if len(cur.args) != 1 {
 				return false
@@ -8535,22 +8596,7 @@ soa_multileaf_expr :: proc(tt: ^types.Table, ex: ^checked.Expr) -> bool {
 			}
 			base_t = strip_distinct_id(tt, base_t)
 			if types.kind_of(tt, base_t) == .Soa {
-				info := types.info_of(tt, base_t)
-				data := types.soa_data_current(tt, base_t)
-				leaves := types.soa_flatten_fields(tt, strip_distinct_id(tt, info.elem))
-				defer delete(leaves)
-				size := types.size_of(tt, ex.type)
-				n := 0
-				for leaf, li in leaves {
-					if li >= len(data.fields) {
-						break
-					}
-					fsz := types.size_of(tt, leaf.type)
-					if leaf.elem_offset < off + size && off < leaf.elem_offset + fsz {
-						n += 1
-					}
-				}
-				return n > 1
+				return soa_range_is_multileaf(c, base_t, off, types.size_of(tt, ex.type))
 			}
 			if cur.right.kind != .Int_Literal {
 				return false
@@ -15237,6 +15283,199 @@ Using_Entry :: struct {
 	direct: bool,
 }
 
+// return_escape_root finds the local an expression borrows from, walking the
+// place-like nodes only: a dereference or a call result has no local root.
+@(private)
+return_escape_root :: proc(c: ^Checker, e: ^checked.Expr) -> (local: int, ok: bool) {
+	cur := e
+	for cur != nil {
+		#partial switch cur.kind {
+		case .Conversion:
+			cur = cur.left
+		case .Address_Of, .Slice_Expr:
+			cur = cur.left
+		case .Field:
+			cur = cur.left
+		case .Index:
+			cur = cur.left
+		case .Swizzle:
+			if len(cur.args) != 1 {
+				return -1, false
+			}
+			cur = cur.args[0]
+		case .Local:
+			return cur.local, true
+		case:
+			return -1, false
+		}
+	}
+	return -1, false
+}
+
+// local_has_inline_storage reports whether a local's first bytes are the value
+// itself: an #soa fixed array or fixed-capacity dynamic array keeps its columns
+// inline (a plain dynamic #soa's columns live on the heap).
+@(private)
+local_has_inline_storage :: proc(c: ^Checker, local: int) -> bool {
+	if local < 0 || local >= len(c.procedure.locals) {
+		return false
+	}
+	t := c.procedure.locals[local].type
+	for types.is_distinct(&c.program.types, t) {
+		t = types.elem_of(&c.program.types, t)
+	}
+	if types.kind_of(&c.program.types, t) != .Soa {
+		return false
+	}
+	kind := types.info_of(&c.program.types, t).soa_kind
+	return kind == 1 || kind == 4
+}
+
+// check_return_escape rejects returning a value that borrows a local's stack
+// storage (#soa columns and slices, pointers into an element) or a temporary.
+@(private)
+check_return_escape :: proc(c: ^Checker, ast_expr: ^ast.Expr, ex: ^checked.Expr) -> bool {
+	tt := &c.program.types
+	if ex == nil {
+		return false
+	}
+	cur := ex
+	for cur != nil && cur.kind == .Conversion && cur.left != nil {
+		cur = cur.left
+	}
+	if cur == nil {
+		return false
+	}
+	k := types.kind_of(tt, strip_distinct_id(tt, cur.type))
+	borrows := k == .Slice || k == .Soa || k == .Soa_Pointer || k == .Pointer || k == .Multi_Pointer || k == .Rawptr
+	if !borrows {
+		return false
+	}
+	txt := expr_text(ast_expr)
+	pos := ast_expr.pos if ast_expr != nil else cur.pos
+	#partial switch cur.kind {
+	case .Slice_Expr:
+		base := cur.left
+		if base != nil && base.kind == .Array_Literal {
+			diag.add(c.diags, pos, "It is unsafe to return '%s' from a procedure, as it refers to the stack memory of a compound literal", txt)
+			return true
+		}
+		if local, ok := return_escape_root(c, base); ok && local_has_inline_storage(c, local) {
+			diag.add(c.diags, pos, "It is unsafe to return '%s' from the procedure, as it refers to the stack memory of the %s '%s'", txt, escape_entity(c, local), c.procedure.locals[local].name)
+			return true
+		}
+	case .Field:
+		if local, ok := return_escape_root(c, cur); ok && local_has_inline_storage(c, local) {
+			diag.add(c.diags, pos, "It is unsafe to return '%s' from a procedure, as it refers to '%s' in the stack memory of the %s '%s'", txt, txt, escape_entity(c, local), c.procedure.locals[local].name)
+			return true
+		}
+	case .Soa_Pointer_Make:
+		base: ^checked.Expr = nil
+		if cur.left != nil {
+			base = cur.left.left
+		}
+		if base != nil && base.kind == .Slice_Expr {
+			diag.add(c.diags, pos, "It is unsafe to return '%s' from a procedure, as it refers to the stack memory of a temporary value", txt)
+			return true
+		}
+		if base != nil && base.kind == .Field {
+			if local, ok := return_escape_root(c, base.left); ok && !local_has_inline_storage(c, local) {
+				diag.add(c.diags, pos, "It is unsafe to return '%s' from a procedure, as it refers to the stack memory of a temporary value", txt)
+				return true
+			}
+			return false
+		}
+		if local, ok := return_escape_root(c, base); ok && local_has_inline_storage_or_slice(c, local) {
+			diag.add(c.diags, pos, "It is unsafe to return '%s' from a procedure, as it refers to the stack memory of the %s '%s'", txt, escape_entity(c, local), c.procedure.locals[local].name)
+			return true
+		}
+	case .Address_Of:
+		if local, ok := return_escape_root(c, cur); ok && local_has_inline_storage(c, local) {
+			diag.add(c.diags, pos, "It is unsafe to return '%s' from a procedure, as it refers to the stack memory of the %s '%s'", txt, escape_entity(c, local), c.procedure.locals[local].name)
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+escape_entity :: proc(c: ^Checker, local: int) -> string {
+	return "parameter" if local < c.procedure.param_count else "local variable"
+}
+
+// local_has_inline_storage_or_slice: a '#soa^' pointer keeps the address of the
+// #soa header itself, so any #soa local (heap columns included) is stack.
+@(private)
+local_has_inline_storage_or_slice :: proc(c: ^Checker, local: int) -> bool {
+	if local < 0 || local >= len(c.procedure.locals) {
+		return false
+	}
+	t := c.procedure.locals[local].type
+	for types.is_distinct(&c.program.types, t) {
+		t = types.elem_of(&c.program.types, t)
+	}
+	return types.kind_of(&c.program.types, t) == .Soa
+}
+
+// expr_text renders a value expression for a diagnostic. It covers the
+// shapes that appear in escapes and address-of errors; anything else
+// degrades to "<expr>".
+@(private)
+expr_text :: proc(e: ^ast.Expr) -> string {
+	if e == nil {
+		return "<expr>"
+	}
+	#partial switch e.kind {
+	case .Ident:
+		return e.name
+	case .Field:
+		if e.left != nil {
+			return fmt.tprintf("%s.%s", expr_text(e.left), e.name)
+		}
+		return e.name
+	case .Index:
+		return fmt.tprintf("%s[%s]", expr_text(e.left), expr_text(e.right))
+	case .Deref:
+		return fmt.tprintf("%s^", expr_text(e.left))
+	case .Address_Of:
+		return fmt.tprintf("&%s", expr_text(e.left))
+	case .Slice_Expr:
+		lo := ""
+		if e.low != nil {
+			lo = expr_text(e.low)
+		}
+		hi := ""
+		if e.high != nil {
+			hi = expr_text(e.high)
+		}
+		return fmt.tprintf("%s[%s:%s]", expr_text(e.left), lo, hi)
+	case .Array_Literal, .Struct_Literal:
+		args := make([dynamic]string, 0, len(e.args))
+		defer delete(args)
+		for a in e.args {
+			append(&args, expr_text(a))
+		}
+		b := strings.builder_make()
+		strings.write_string(&b, type_expr_text(e.type_expr))
+		strings.write_byte(&b, '{')
+		strings.write_string(&b, strings.join(args[:], ", "))
+		strings.write_byte(&b, '}')
+		return strings.to_string(b)
+	case .Call:
+		if e.name != "" {
+			args := make([dynamic]string, 0, len(e.args))
+			defer delete(args)
+			for a in e.args {
+				append(&args, expr_text(a))
+			}
+			return fmt.tprintf("%s(%s)", e.name, strings.join(args[:], ", "))
+		}
+	case .Int_Literal:
+		return fmt.tprintf("%d", e.int_value)
+	}
+	return "<expr>"
+}
+
 // type_expr_text renders a type expression for a diagnostic. It covers the
 // shapes that appear in struct fields; anything else degrades to "<type>".
 @(private)
@@ -15265,6 +15504,21 @@ type_expr_text :: proc(te: ^ast.Type_Expr) -> string {
 			return fmt.tprintf("[%s]%s", te.array_len_name, type_expr_text(te.elem))
 		}
 		return fmt.tprintf("[%d]%s", te.array_len, type_expr_text(te.elem))
+	case .Soa:
+		if te.soa_ptr {
+			return fmt.tprintf("#soa^%s", type_expr_text(te.elem))
+		}
+		switch te.soa_kind {
+		case 1:
+			return fmt.tprintf("#soa[%d]%s", te.array_len, type_expr_text(te.elem))
+		case 2:
+			return fmt.tprintf("#soa[]%s", type_expr_text(te.elem))
+		case 3:
+			return fmt.tprintf("#soa[dynamic]%s", type_expr_text(te.elem))
+		case 4:
+			return fmt.tprintf("#soa[dynamic; %d]%s", te.array_len, type_expr_text(te.elem))
+		}
+		return "#soa"
 	case .Anonymous_Struct:
 		b := strings.builder_make()
 		strings.write_string(&b, "struct {")
@@ -24779,6 +25033,10 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 							if ef_u.tag[ti_u:ti_u+9] == "soa_split" { is_split_u = true; break }
 						}
 						if is_split_u {
+							if (types.info_of(&c.program.types, soa_id_u).soa_kind == 1 || types.info_of(&c.program.types, soa_id_u).soa_kind == 4) && !soa_column_base_is_addressable(&c.program.types, base_expr) {
+								diag.add(c.diags, e.pos, "Cannot take the column '%s.%s' of an #soa array, value is not addressable", expr_text(e.left), e.name)
+								return nil
+							}
 							out_su := new_expr(c)
 							out_su.kind = .Field
 							out_su.pos = e.pos
@@ -26939,6 +27197,15 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 			diag.add(c.diags, e.pos, "Cannot take the pointer address of a bit_field's field")
 			return nil
 		}
+		if operand.kind == .Field && operand.or_index == 1 && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, operand.type)) == .Soa {
+			// A '#soa_split' field is a view over its columns, not a place.
+			diag.add(c.diags, e.pos, "Cannot take the pointer address of '%s'", expr_text(e.left))
+			return nil
+		}
+		if operand.kind == .Field && soa_multileaf_expr(c, operand) {
+			diag.add(c.diags, e.pos, "Cannot take the pointer address of '%s' which is a '#soa_split' field of an #soa element", expr_text(e.left))
+			return nil
+		}
 		if imm_name, imm := immutable_root(c, operand); imm {
 			diag.add(c.diags, e.pos, "Cannot take the pointer address of '%s'", imm_name)
 			return nil
@@ -27556,6 +27823,10 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 				if types.kind_of(&c.program.types, elem_f) == .Struct {
 					for ef in types.struct_data(&c.program.types, elem_f).fields {
 						if ef.name == e.name {
+							if (soa_info_f.soa_kind == 1 || soa_info_f.soa_kind == 4) && !soa_column_base_is_addressable(&c.program.types, base) {
+								diag.add(c.diags, e.pos, "Cannot take the column '%s.%s' of an #soa array, value is not addressable", expr_text(e.left), e.name)
+								return nil
+							}
 							out_soa_v := new_expr(c)
 							out_soa_v.kind = .Field
 							out_soa_v.pos = e.pos
@@ -37893,6 +38164,9 @@ diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s
 diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, expr.type), type_name(&c.program.types, ret.type))
 				return nil, false
 			}
+			if check_return_escape(c, ast_expr, expr) {
+				return nil, false
+			}
 			s := new_stmt(c, .Return, stmt.pos)
 			s.expr = expr
 			return s, true
@@ -38946,6 +39220,14 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				ck_ib := types.kind_of(&c.program.types, ct_ib)
 				iter_by_addr = ck_ib == .Dynamic
 			}
+			// A '&' loop over a multi-leaf #soa field has no address to take:
+			// keep the collection as a value for its length and address each
+			// lane through the element expression instead.
+			reindex_ml := stmt.iter_ref && !iter_is_soa && probe_checked != nil && soa_multileaf_expr(c, probe_checked)
+			if reindex_ml {
+				iter_by_addr = false
+				iter_soa_ep = false
+			}
 			// A #soa header with inline columns (fixed array and fixed capacity
 			// dynamic) is its own storage: a copy of it can never be the
 			// scatter target, so only heap-column headers are saved.
@@ -39169,7 +39451,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			} else {
 				index_expr.right = synth_ident(idx_name, pos)
 			}
-			if stmt.iter_ref && !soa_ref_iter && probe_checked != nil && soa_multileaf_expr(&c.program.types, probe_checked) {
+			if reindex_ml {
 				// A multi-leaf #soa field has no single address to iterate:
 				// take each lane's address in its real column by indexing the
 				// element expression again.

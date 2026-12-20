@@ -12514,6 +12514,38 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A column of a local '#soa[dynamic; N]T' refers to its stack memory.
+expect_reject soa_column_escape "It is unsafe to return 'c.x' from a procedure" 'package main
+P :: struct { x, y: f32 }
+escapes :: proc() -> []f32 {
+	c: #soa[dynamic; 4]P
+	append(&c, P{1, 2})
+	return c.x
+}
+main :: proc() { c: #soa[dynamic; 4]P; _ = escapes() }'
+
+# A slice of a local '#soa[N]T' refers to its stack memory too.
+expect_reject soa_slice_escape "from the procedure, as it refers to the stack memory of the local variable" 'package main
+P :: struct { x, y: f32 }
+slice_of_local :: proc() -> #soa[]P {
+	a: #soa[4]P
+	return a[:]
+}
+main :: proc() { _ = slice_of_local() }'
+
+# A '#soa_split' field of an #soa element is a view over its columns, not a
+# place: it has no address.
+expect_reject soa_split_address "which is a '#soa_split' field of an #soa element" 'package main
+V :: struct { x, y: f32 }
+P :: struct {
+	#soa_split v: V,
+	w: V,
+}
+main :: proc() {
+	s: #soa[4]P
+	_ = &s[0].v
+}'
+
 # A constant range whose end is before its start is rejected, like the
 # oracle's interval expression check. Runtime-valued empty ranges still run
 # zero times (range_exclusive_and_empty).
