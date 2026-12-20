@@ -847,9 +847,26 @@ interp_load :: proc(it: ^Interp, addr: u64, type_id: types.ID) -> (r: Reg, ok: b
 	}
 	if cls == .Pair_Int || cls == .Pair_Float {
 		lo, ok1 := mem_read_int(it, addr, 8)
-		hi, ok2 := mem_read_int(it, addr + 8, 8)
-		if !ok1 || !ok2 {
+		if !ok1 {
 			return {}, false
+		}
+		hi: u64
+		size := types.size_of(tt, type_id)
+		if k == .Bit_Set && size > 8 && size < 16 {
+			// 9..15-byte set: the high word is the exact tail bytes
+			// zero-extended, not a whole second word (which would read past
+			// the object).
+			tail, ok2 := mem_read_int(it, addr + 8, size - 8)
+			if !ok2 {
+				return {}, false
+			}
+			hi = tail
+		} else {
+			h, ok2 := mem_read_int(it, addr + 8, 8)
+			if !ok2 {
+				return {}, false
+			}
+			hi = h
 		}
 		if types.info_of(tt, type_id).endian == 2 {
 			lo = byte_swap(lo, 8)
@@ -913,6 +930,12 @@ interp_store :: proc(it: ^Interp, addr: u64, type_id: types.ID, r: Reg) -> bool 
 		}
 		if !mem_write_int(it, addr, 8, lo) {
 			return false
+		}
+		size := types.size_of(tt, type_id)
+		if k == .Bit_Set && size > 8 && size < 16 {
+			// 9..15-byte set: store only the exact tail bytes of the high
+			// word, never a whole second word past the object.
+			return mem_write_int(it, addr + 8, size - 8, hi)
 		}
 		return mem_write_int(it, addr + 8, 8, hi)
 	}

@@ -1100,7 +1100,7 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		if vc := ir.value_class(s.tt, inst.type); vc == .Pair_Int || vc == .Pair_Float {
-			sel_pair_load(s, v, p, s.fn.values[int(args[0])].type)
+			sel_pair_load(s, v, p, s.fn.values[int(args[0])].type, inst.type)
 			return
 		}
 		if ir.value_class(s.tt, inst.type) == .Vec128 {
@@ -1125,7 +1125,7 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		vt := s.fn.values[int(args[1])].type
 		if vc := ir.value_class(s.tt, vt); vc == .Pair_Int || vc == .Pair_Float {
-			sel_pair_store(s, p, val, s.fn.values[int(args[0])].type)
+			sel_pair_store(s, p, val, s.fn.values[int(args[0])].type, vt)
 			return
 		}
 		if ir.value_class(s.tt, vt) == .Vec128 {
@@ -2527,8 +2527,122 @@ sel_pair_bitset_icmp :: proc(s: ^Sel, inst: ^ir.Inst, pred: ir.Cmp_Pred) {
 	m_emit(s.mir, M_Instr{op = .And, type = types.BOOL, dst = m_vreg(v), a = m_vreg(sub), b = m_vreg(neq)})
 }
 
+// sel_bitset_range_mask masks a two-word bit set's high word to the set's
+// element range (the direct emitter's emit_mask_bits): with more than one
+// storage word the low word is untouched, and a set whose elements all fit
+// the low word keeps a zero high word.
 @(private)
-sel_pair_load :: proc(s: ^Sel, dst: VReg, addr: VReg, addr_type: types.ID) {
+sel_bitset_range_mask :: proc(s: ^Sel, v: VReg, ty: types.ID) {
+	nbits := types.info_of(s.tt, strip_distinct_mat(s.tt, ty)).array_len
+	if nbits <= 64 {
+		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg_word(v, 1), imm = 0})
+	} else if nbits < 128 {
+		mask := (u64(1) << uint(nbits - 64)) - 1
+		m_emit(s.mir, M_Instr{op = .And, type = types.INT, dst = m_vreg_word(v, 1), a = m_vreg_word(v, 1), b = m_imm(i64(mask))})
+	}
+}
+
+// sel_pair_load_bitset loads a 9..15-byte bit set: the low word, then the
+// exact tail bytes zero-extended into the high word (the direct emitter's
+// emit_load_bitset_tail). Loading a whole second word would read past the
+// object and leave stale bits in the pair; the range mask then clears bits no
+// element names.
+@(private)
+sel_pair_load_bitset :: proc(s: ^Sel, dst: VReg, addr: VReg, addr_type: types.ID, ty: types.ID) {
+	size := types.size_of(s.tt, ty)
+	base := m_new_vreg(s.mir, .Int, addr_type)
+	m_emit(s.mir, M_Instr{op = .Mov, type = addr_type, dst = m_vreg(base), a = m_vreg(addr)})
+	m_emit(s.mir, M_Instr{op = .Load, type = types.INT, dst = m_vreg_word(dst, 0), a = m_vreg(base)})
+	hi := m_vreg_word(dst, 1)
+	remaining := size - 8
+	off := 8
+	shift: u8
+	if remaining >= 4 {
+		a := m_new_vreg(s.mir, .Int, addr_type)
+		m_emit(s.mir, M_Instr{op = .Lea, type = addr_type, dst = m_vreg(a), a = m_vreg(base), imm = i64(off)})
+		m_emit(s.mir, M_Instr{op = .Load, type = types.U32, dst = hi, a = m_vreg(a)})
+		remaining -= 4
+		off += 4
+		shift = 32
+	} else if remaining >= 2 {
+		a := m_new_vreg(s.mir, .Int, addr_type)
+		m_emit(s.mir, M_Instr{op = .Lea, type = addr_type, dst = m_vreg(a), a = m_vreg(base), imm = i64(off)})
+		m_emit(s.mir, M_Instr{op = .Load, type = types.U16, dst = hi, a = m_vreg(a)})
+		remaining -= 2
+		off += 2
+		shift = 16
+	} else {
+		a := m_new_vreg(s.mir, .Int, addr_type)
+		m_emit(s.mir, M_Instr{op = .Lea, type = addr_type, dst = m_vreg(a), a = m_vreg(base), imm = i64(off)})
+		m_emit(s.mir, M_Instr{op = .Load, type = types.U8, dst = hi, a = m_vreg(a)})
+		remaining -= 1
+		off += 1
+		shift = 0
+	}
+	if remaining >= 2 {
+		a := m_new_vreg(s.mir, .Int, addr_type)
+		m_emit(s.mir, M_Instr{op = .Lea, type = addr_type, dst = m_vreg(a), a = m_vreg(base), imm = i64(off)})
+		t := m_new_vreg(s.mir, .Int, types.INT)
+		m_emit(s.mir, M_Instr{op = .Load, type = types.U16, dst = m_vreg(t), a = m_vreg(a)})
+		m_emit(s.mir, M_Instr{op = .Shl, type = types.INT, dst = m_vreg(t), a = m_vreg(t), b = m_imm(i64(shift))})
+		m_emit(s.mir, M_Instr{op = .Or, type = types.INT, dst = hi, a = hi, b = m_vreg(t)})
+		remaining -= 2
+		off += 2
+		shift += 16
+	}
+	if remaining >= 1 {
+		a := m_new_vreg(s.mir, .Int, addr_type)
+		m_emit(s.mir, M_Instr{op = .Lea, type = addr_type, dst = m_vreg(a), a = m_vreg(base), imm = i64(off)})
+		t := m_new_vreg(s.mir, .Int, types.INT)
+		m_emit(s.mir, M_Instr{op = .Load, type = types.U8, dst = m_vreg(t), a = m_vreg(a)})
+		if shift > 0 {
+			m_emit(s.mir, M_Instr{op = .Shl, type = types.INT, dst = m_vreg(t), a = m_vreg(t), b = m_imm(i64(shift))})
+		}
+		m_emit(s.mir, M_Instr{op = .Or, type = types.INT, dst = hi, a = hi, b = m_vreg(t)})
+	}
+	sel_bitset_range_mask(s, dst, ty)
+}
+
+// sel_pair_store_bitset stores a 9..15-byte bit set: the low word, then only
+// the exact tail bytes of the high word - a whole second word would overwrite
+// memory past the object.
+@(private)
+sel_pair_store_bitset :: proc(s: ^Sel, addr: VReg, val: VReg, addr_type: types.ID, ty: types.ID) {
+	size := types.size_of(s.tt, ty)
+	base := m_new_vreg(s.mir, .Int, addr_type)
+	m_emit(s.mir, M_Instr{op = .Mov, type = addr_type, dst = m_vreg(base), a = m_vreg(addr)})
+	m_emit(s.mir, M_Instr{op = .Store, type = types.INT, a = m_vreg(base), b = m_vreg_word(val, 0)})
+	hi := m_new_vreg(s.mir, .Int, types.INT)
+	m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(hi), a = m_vreg_word(val, 1)})
+	remaining := size - 8
+	off := 8
+	for remaining > 0 {
+		a := m_new_vreg(s.mir, .Int, addr_type)
+		m_emit(s.mir, M_Instr{op = .Lea, type = addr_type, dst = m_vreg(a), a = m_vreg(base), imm = i64(off)})
+		if remaining >= 4 {
+			m_emit(s.mir, M_Instr{op = .Store, type = types.U32, a = m_vreg(a), b = m_vreg(hi)})
+			m_emit(s.mir, M_Instr{op = .Shr, type = types.INT, dst = m_vreg(hi), a = m_vreg(hi), b = m_imm(32)})
+			remaining -= 4
+			off += 4
+		} else if remaining >= 2 {
+			m_emit(s.mir, M_Instr{op = .Store, type = types.U16, a = m_vreg(a), b = m_vreg(hi)})
+			m_emit(s.mir, M_Instr{op = .Shr, type = types.INT, dst = m_vreg(hi), a = m_vreg(hi), b = m_imm(16)})
+			remaining -= 2
+			off += 2
+		} else {
+			m_emit(s.mir, M_Instr{op = .Store, type = types.U8, a = m_vreg(a), b = m_vreg(hi)})
+			remaining -= 1
+			off += 1
+		}
+	}
+}
+
+@(private)
+sel_pair_load :: proc(s: ^Sel, dst: VReg, addr: VReg, addr_type: types.ID, val_type: types.ID) {
+	if bitset_is_pair(s.tt, val_type) && types.size_of(s.tt, val_type) < 16 {
+		sel_pair_load_bitset(s, dst, addr, addr_type, val_type)
+		return
+	}
 	// Two address temporaries: the first word's destination may reuse the
 	// address register (their intervals do not overlap), so the second word
 	// must read an address that is still live.
@@ -2545,7 +2659,11 @@ sel_pair_load :: proc(s: ^Sel, dst: VReg, addr: VReg, addr_type: types.ID) {
 }
 
 @(private)
-sel_pair_store :: proc(s: ^Sel, addr: VReg, val: VReg, addr_type: types.ID) {
+sel_pair_store :: proc(s: ^Sel, addr: VReg, val: VReg, addr_type: types.ID, val_type: types.ID) {
+	if bitset_is_pair(s.tt, val_type) && types.size_of(s.tt, val_type) < 16 {
+		sel_pair_store_bitset(s, addr, val, addr_type, val_type)
+		return
+	}
 	lo := m_new_vreg(s.mir, .Int, addr_type)
 	hi := m_new_vreg(s.mir, .Int, addr_type)
 	wt := types.INT
