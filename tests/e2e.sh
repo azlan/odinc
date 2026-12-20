@@ -11720,6 +11720,30 @@ main :: proc() -> int {
 	return 42
 }'
 
+# @(deferred_out) runs at scope exit with the call's results,
+# @(deferred_in_out) with its inputs and results.
+build_and_run deferred_out_in_out 42 'package main
+total: int
+@(deferred_out=end_single)
+start_single :: proc() -> int { return 5 }
+end_single :: proc(v: int) { total = total*10 + v }
+@(deferred_in_out=end_in_out)
+start_in_out :: proc(n: int) -> int { return n*2 }
+end_in_out :: proc(n, doubled: int) { total = total*10 + n*100 + doubled }
+main :: proc() -> int {
+	{
+		x := start_single()
+		if x != 5 { return 1 }
+	}
+	if total != 5 { return 2 }
+	{
+		d := start_in_out(3)
+		if d != 6 { return 3 }
+	}
+	if total != 356 { return 4 }
+	return 42
+}'
+
 # type_soa_field_sizes has one entry per column, `#soa_split` fields and
 # array elements expanded.
 build_and_run soa_field_sizes_split 42 'package main

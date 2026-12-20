@@ -1811,25 +1811,10 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		}
 	}
 
-	if !is_indirect && callee_proc != nil && callee_proc.deferred_kind == .In && callee_proc.deferred_proc >= 0 && callee_proc.deferred_proc < len(p.m.program.procs) {
-		target_dp := &p.m.program.procs[callee_proc.deferred_proc]
-		dp_argc := len(stage_offsets)
-		if target_dp.param_count < dp_argc {
-			dp_argc = target_dp.param_count
-		}
-		dp_args := make([]^checked.Expr, dp_argc)
-		for dpi in 0 ..< dp_argc {
-			dp_args[dpi] = frame_temp_expr(target_dp.locals[dpi].type, stage_offsets[dpi])
-		}
-		dp_call := new(checked.Expr)
-		dp_call.kind = .Call
-		dp_call.callee = callee_proc.deferred_proc
-		dp_call.type = target_dp.return_type if len(target_dp.returns) == 1 else types.VOID
-		dp_call.args = dp_args
-		dp_stmt := new(checked.Stmt)
-		dp_stmt.kind = .Defer
-		dp_stmt.expr = dp_call
-		append(&p.defers, dp_stmt)
+	// @(deferred_in): queue the deferred procedure with the call's input
+	// arguments; @(deferred_in_out) queues once, with both, after the call.
+	if !is_indirect && callee_proc != nil && callee_proc.deferred_kind == .In {
+		append_deferred_input_call(p, callee_proc, stage_offsets[:])
 	}
 	total_stack := layout.stack_bytes
 	if (p.stack_depth + total_stack) % 16 != 0 {
@@ -2036,6 +2021,9 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	}
 
 	if layout.uses_multi_out {
+		if !is_indirect && callee_proc != nil && (callee_proc.deferred_kind == .Out || callee_proc.deferred_kind == .In_Out) {
+			append_deferred_output_call(p, callee_proc, ret_temp_off, stage_offsets[:])
+		}
 		if call_expr.single_optional {
 			first_type := call_return_type_at(p, call_expr, 0)
 			cursor := 0
@@ -2088,7 +2076,84 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		}
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 	}
+	if !is_indirect && callee_proc != nil && (callee_proc.deferred_kind == .Out || callee_proc.deferred_kind == .In_Out) {
+		if !layout.uses_sret && is_int_scalar_kind(types.kind_of(tt, ret_type)) {
+			ret_stage := alloc_temp(p, 8)
+			mov_m64_r64(e, .RBP, -i32(ret_stage), .RAX)
+			append_deferred_output_call(p, callee_proc, ret_stage, stage_offsets[:], false)
+		}
+	}
 	return 0
+}
+
+// append_deferred_call queues a call to the procedure `target` (index
+// `target_idx`) at the end of the current scope, with one frame-temp argument
+// per offset in `arg_temps`.
+@(private)
+append_deferred_call :: proc(p: ^Proc_Builder, target_idx: int, arg_temps: []int) {
+	target := &p.m.program.procs[target_idx]
+	dp_args := make([]^checked.Expr, len(arg_temps))
+	for off, i in arg_temps {
+		dp_args[i] = frame_temp_expr(target.locals[i].type, off)
+	}
+	dp_call := new(checked.Expr)
+	dp_call.kind = .Call
+	dp_call.callee = target_idx
+	dp_call.type = target.return_type if len(target.returns) == 1 else types.VOID
+	dp_call.args = dp_args
+	dp_stmt := new(checked.Stmt)
+	dp_stmt.kind = .Defer
+	dp_stmt.expr = dp_call
+	append(&p.defers, dp_stmt)
+}
+
+// append_deferred_input_call queues @(deferred_in) with the staged inputs.
+@(private)
+append_deferred_input_call :: proc(p: ^Proc_Builder, callee: ^checked.Procedure, in_args: []int) {
+	if callee.deferred_proc < 0 || callee.deferred_proc >= len(p.m.program.procs) {
+		return
+	}
+	target := &p.m.program.procs[callee.deferred_proc]
+	argc := len(in_args)
+	if target.param_count < argc {
+		argc = target.param_count
+	}
+	append_deferred_call(p, callee.deferred_proc, in_args[:argc])
+}
+
+// append_deferred_output_call queues @(deferred_out) (or @(deferred_in_out))
+// with the result values staged in `ret_temp`, keeping the results in the
+// procedure's frame until the scope ends.
+@(private)
+append_deferred_output_call :: proc(p: ^Proc_Builder, callee: ^checked.Procedure, ret_temp: int, in_args: []int, multi: bool = true) {
+	if callee.deferred_proc < 0 || callee.deferred_proc >= len(p.m.program.procs) {
+		return
+	}
+	tt := &p.m.program.types
+	target := &p.m.program.procs[callee.deferred_proc]
+	arg_temps := make([dynamic]int, 0, target.param_count)
+	defer delete(arg_temps)
+	if callee.deferred_kind == .In_Out {
+		for off in in_args {
+			if len(arg_temps) >= target.param_count {
+				break
+			}
+			append(&arg_temps, off)
+		}
+	}
+	cursor := 0
+	for ret in callee.returns {
+		if len(arg_temps) >= target.param_count {
+			break
+		}
+		if multi {
+			slot := return_slot_offset(tt, ret.type, &cursor)
+			append(&arg_temps, ret_temp + slot)
+		} else {
+			append(&arg_temps, ret_temp)
+		}
+	}
+	append_deferred_call(p, callee.deferred_proc, arg_temps[:])
 }
 
 @(private)
