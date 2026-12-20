@@ -22371,12 +22371,32 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 
 	case .Range_Expr:
 	{
-		lo_e := check_expr(c, e.left, false)
-		if lo_e == nil {
-			return nil
+		// An implicit selector bound takes its type from the other bound
+		// (`for e in E.A ..= .C`), so check the typed bound first.
+		saved_exp_r := c.expected_type
+		lo_is_sel := e.left != nil && e.left.kind == .Implicit_Selector
+		hi_is_sel := e.right != nil && e.right.kind == .Implicit_Selector
+		lo_e: ^checked.Expr
+		hi_e: ^checked.Expr
+		if lo_is_sel && !hi_is_sel {
+			hi_e = check_expr(c, e.right, false)
+			if hi_e == nil {
+				return nil
+			}
+			c.expected_type = hi_e.type
+			lo_e = check_expr(c, e.left, false)
+		} else {
+			lo_e = check_expr(c, e.left, false)
+			if lo_e == nil {
+				return nil
+			}
+			if hi_is_sel {
+				c.expected_type = lo_e.type
+			}
+			hi_e = check_expr(c, e.right, false)
 		}
-		hi_e := check_expr(c, e.right, false)
-		if hi_e == nil {
+		c.expected_type = saved_exp_r
+		if lo_e == nil || hi_e == nil {
 			return nil
 		}
 		if lo_e.type == types.INT && is_const_int_expr(lo_e) && types.is_integer(&c.program.types, hi_e.type) && hi_e.type != types.INT {
@@ -23622,13 +23642,20 @@ diag.add(c.diags, e.pos, "cannot take the address of this expression")
 		}
 		if c.expected_type != types.INVALID && c.enums != nil {
 			exp_enum := types.INVALID
-			ek := types.kind_of(&c.program.types, c.expected_type)
-			if types.is_enum(&c.program.types, c.expected_type) {
-				exp_enum = c.expected_type
+			// An aggregate expected type broadcasts the selector into its
+			// elements (`a: [3]E = .B`), so look at the element type.
+			sel_exp := c.expected_type
+			ek := types.kind_of(&c.program.types, sel_exp)
+			for ek == .Array || ek == .Simd || ek == .Matrix {
+				sel_exp = types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, sel_exp))
+				ek = types.kind_of(&c.program.types, sel_exp)
+			}
+			if types.is_enum(&c.program.types, sel_exp) {
+				exp_enum = sel_exp
 			} else if ek == .Bit_Set {
-				exp_enum = types.bitset_elem(&c.program.types, c.expected_type)
-			} else if types.is_distinct(&c.program.types, c.expected_type) {
-				under := types.elem_of(&c.program.types, c.expected_type)
+				exp_enum = types.bitset_elem(&c.program.types, sel_exp)
+			} else if types.is_distinct(&c.program.types, sel_exp) {
+				under := types.elem_of(&c.program.types, sel_exp)
 				if types.is_enum(&c.program.types, under) {
 					exp_enum = under
 				} else if types.kind_of(&c.program.types, under) == .Bit_Set {
@@ -23639,7 +23666,7 @@ diag.add(c.diags, e.pos, "cannot take the address of this expression")
 				if v, ok := find_enum_member(&c.program.types, c.enums, exp_enum, e.name); ok {
 					out := new_expr(c)
 					out.kind = .Int_Literal
-					out.type = exp_enum if (ek == .Bit_Set || (types.is_distinct(&c.program.types, c.expected_type) && types.kind_of(&c.program.types, types.elem_of(&c.program.types, c.expected_type)) == .Bit_Set)) else c.expected_type
+					out.type = exp_enum if (ek == .Bit_Set || (types.is_distinct(&c.program.types, sel_exp) && types.kind_of(&c.program.types, types.elem_of(&c.program.types, sel_exp)) == .Bit_Set)) else sel_exp
 					out.pos = e.pos
 					out.int_value = v
 					return out
@@ -24061,6 +24088,23 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 						out_soa_f.field_offset = f_soa.offset
 						out_soa_f.type = f_soa.type
 						return out_soa_f
+					}
+				}
+				// A `#soa_split` field spans several columns: its value is
+				// the #soa slice view of them (or_index marks the view).
+				elem_f := strip_distinct_id(&c.program.types, types.info_of(&c.program.types, soa_base_f).elem)
+				if types.kind_of(&c.program.types, elem_f) == .Struct {
+					for ef in types.struct_data(&c.program.types, elem_f).fields {
+						if ef.name == e.name {
+							out_soa_v := new_expr(c)
+							out_soa_v.kind = .Field
+							out_soa_v.pos = e.pos
+							out_soa_v.left = base
+							out_soa_v.field_offset = ef.offset
+							out_soa_v.type = types.add_soa(&c.program.types, ef.type, 2, 0)
+							out_soa_v.or_index = 1
+							return out_soa_v
+						}
 					}
 				}
 			}
@@ -26043,6 +26087,30 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				for a, i in e.args {
 					ca: ^checked.Expr = nil
 					saved_nd_argchk := len(c.diags.items)
+					// An implicit selector with no expected type takes the enum
+					// type of a sibling argument that has the member
+					// (`second(.A, e)` binds .A to type_of(e) = E).
+					if a != nil && a.kind == .Implicit_Selector && (i >= len(arg_expected_gt) || arg_expected_gt[i] == types.INVALID) {
+						for j in 0 ..< len(e.args) {
+							if j == i || e.args[j] == nil {
+								continue
+							}
+							saved_nd_h := len(c.diags.items)
+							saved_exp_h := c.expected_type
+							if j < len(arg_expected_gt) {
+								c.expected_type = arg_expected_gt[j]
+							}
+							hint_e := check_expr(c, e.args[j], false)
+							c.expected_type = saved_exp_h
+							resize(&c.diags.items, saved_nd_h)
+							if hint_e != nil && types.is_enum(&c.program.types, hint_e.type) {
+								if _, has_m := find_enum_member(&c.program.types, c.enums, hint_e.type, a.name); has_m {
+									arg_expected_gt[i] = hint_e.type
+									break
+								}
+							}
+						}
+					}
 					if a.kind == .Spread {
 						inner_spread := check_expr(c, a.left, false)
 						if inner_spread != nil {
@@ -26561,6 +26629,32 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					}
 					skip_infer_lit := false
 					brace_infer_failed := false
+					// A later argument with a concrete type decides the same poly
+					// parameter better than this untyped literal (`second(1, x)`
+					// with x: f32 is f32, while `second(1, 2.0)` stays int).
+					later_concrete_lit := false
+					{
+						cur_param_te := param.type_expr
+						for lp_i in param_pi + 1 ..< len(tmpl.decl.params) {
+							if lp_i >= len(param_sorted_idx) || param_sorted_idx[lp_i] < 0 {
+								continue
+							}
+							lc := param_sorted_idx[lp_i]
+							if lc >= len(checked_args) || checked_args[lc] == nil || checked_args[lc].type == types.INVALID {
+								continue
+							}
+							lck := checked_args[lc]
+							if lck.kind == .Int_Literal || lck.kind == .Float_Literal || is_const_int_expr(lck) || is_const_float_expr(c, lck) {
+								continue
+							}
+							for pn_lc, pi_lc in tmpl.poly_names {
+								cur_uses := type_expr_uses_poly(cur_param_te, []string{pn_lc}) || (len(param.name) > 1 && param.name[0] == '$' && param.name[1:] == pn_lc)
+								if bounds[pi_lc] == types.INVALID && cur_uses && type_expr_uses_poly(tmpl.decl.params[lp_i].type_expr, []string{pn_lc}) {
+									later_concrete_lit = true
+								}
+							}
+						}
+					}
 					// An untyped brace literal ({...}) checked without an expected
 					// type defaults to a bit_set/array guess; it must not decide a
 					// poly parameter - the argument check coerces it once the
@@ -26594,7 +26688,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 										}
 									}
 								}
-								if used_brace && all_bound_brace {
+								if used_brace && (all_bound_brace || later_concrete_lit) {
 									skip_infer_lit = true
 								} else if bok_br, bhandled_br := infer_poly_from_untyped_literal(c, tmpl, param.type_expr, e.args[oa], bounds, &int_bounds); bhandled_br {
 									if bok_br {
@@ -26619,11 +26713,12 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								if bounds[pi_skip] == types.INVALID { all_bound_skip = false }
 							}
 						}
-						if used_any_skip && all_bound_skip {
+						if used_any_skip && (all_bound_skip || later_concrete_lit) {
 							skip_infer_lit = true
 							// A skipped literal must still fit the bound type
 							// (e.g. 128 cannot fill a [4]u8 $T).
 							for pn_fit, pi_fit in tmpl.poly_names {
+								if !all_bound_skip { break }
 								if type_expr_uses_poly(param.type_expr, []string{pn_fit}) {
 									bt_fit := bounds[pi_fit]
 									if checked_args[arg_cursor].kind == .Int_Literal {
@@ -26659,6 +26754,14 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 									}
 								}
 							}
+						}
+					}
+					// An implicit selector argument is untyped without a hint: a
+					// later concrete argument decides the same poly parameter.
+					if later_concrete_lit && arg_cursor < len(sorted_orig_args) {
+						soa_ast := sorted_orig_args[arg_cursor]
+						if soa_ast >= 0 && soa_ast < len(e.args) && e.args[soa_ast] != nil && e.args[soa_ast].kind == .Implicit_Selector {
+							skip_infer_lit = true
 						}
 					}
 					if brace_infer_failed {
@@ -30270,6 +30373,30 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			}
 			return out_sz
 		}
+		if callee_index < 0 && call_cb == "soa_unzip" {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'soa_unzip' expects exactly 1 argument, got %d", len(e.args))
+				return nil
+			}
+			arg_uz := check_expr(c, e.args[0], false)
+			if arg_uz == nil {
+				return nil
+			}
+			base_uz := strip_distinct_id(&c.program.types, arg_uz.type)
+			if types.kind_of(&c.program.types, base_uz) != .Soa || types.info_of(&c.program.types, base_uz).soa_kind != 2 {
+				diag.add(c.diags, e.pos, "'soa_unzip' expects an #soa slice, got %s", type_name(&c.program.types, arg_uz.type))
+				return nil
+			}
+			rts_uz := types.soa_unzip_result_types(&c.program.types, base_uz)
+			defer delete(rts_uz)
+			out_uz := new_expr(c)
+			out_uz.kind = .Soa_Unzip
+			out_uz.pos = e.pos
+			out_uz.left = arg_uz
+			out_uz.or_index = len(rts_uz)
+			out_uz.type = rts_uz[0] if len(rts_uz) > 0 else types.VOID
+			return out_uz
+		}
 		if callee_index < 0 && call_cb == "len" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'len' expects exactly 1 argument, got %d", len(e.args))
@@ -31495,6 +31622,9 @@ call_return_count :: proc(c: ^Checker, e: ^checked.Expr) -> int {
 	if e.kind == .Simd_Deinterleave {
 		return e.or_index
 	}
+	if e.kind == .Soa_Unzip {
+		return e.or_index
+	}
 	if e.kind == .Atomic && e.or_index == 6 {
 		return 2
 	}
@@ -31547,6 +31677,14 @@ call_return_type_at :: proc(c: ^Checker, e: ^checked.Expr, index: int) -> types.
 	}
 	if e.kind == .Simd_Deinterleave {
 		return types.add_simd(&c.program.types, types.elem_of(&c.program.types, e.left.type), types.info_of(&c.program.types, e.left.type).array_len / e.or_index)
+	}
+	if e.kind == .Soa_Unzip {
+		rts_su := types.soa_unzip_result_types(&c.program.types, strip_distinct_id(&c.program.types, e.left.type))
+		defer delete(rts_su)
+		if index >= 0 && index < len(rts_su) {
+			return rts_su[index]
+		}
+		return types.VOID
 	}
 	if e.kind == .Type_Assert {
 		return e.type if index == 0 else types.BOOL
@@ -31771,6 +31909,8 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 			assert_target_mo = call_expr_mo.type
 		} else if call_expr_mo.kind == .Simd_Deinterleave {
 			callee_field_mo = -10
+		} else if call_expr_mo.kind == .Soa_Unzip {
+			callee_field_mo = -11
 		} else if call_expr_mo.callee < 0 {
 			rt_types_mo = types.proc_data(&c.program.types, call_expr_mo.left.type).returns[:]
 		}
@@ -31830,6 +31970,8 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 				assert_target = checked_call.type
 			} else if checked_call.kind == .Simd_Deinterleave {
 				callee_field = -10
+			} else if checked_call.kind == .Soa_Unzip {
+				callee_field = -11
 			} else if checked_call.callee < 0 {
 				rt_types = types.proc_data(&c.program.types, checked_call.left.type).returns[:]
 			}

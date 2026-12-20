@@ -15029,6 +15029,70 @@ main :: proc() -> int {
 	return 0
 }'
 
+# soa_unzip returns one slice per element field (an #soa[] view for a
+# #soa_split field).
+build_and_run soa_unzip_columns 0 'package main
+P :: struct { x, y: int, z: f32 }
+Split :: struct { a, b: f32 }
+Only :: struct { #soa_split v: Split }
+main :: proc() -> int {
+	backing := #soa[3]P{{1, 2, 3}, {4, 5, 6}, {7, 8, 9}}
+	sp := backing[:]
+	xs, ys, zs := soa_unzip(sp)
+	if len(xs) != 3 || len(ys) != 3 || len(zs) != 3 { return 1 }
+	if xs[1] != 4 || ys[2] != 8 || zs[0] != 3 { return 2 }
+	o: #soa[2]Only
+	o[1] = {{1, 2}}
+	only := soa_unzip(o[:])
+	if typeid_of(type_of(only)) != typeid_of(#soa[]Split) { return 3 }
+	if only[1] != (Split{1, 2}) { return 4 }
+	return 0
+}'
+
+# Implicit selectors and later arguments decide polymorphic parameters:
+# .A takes its enum from a sibling argument, aggregates broadcast a
+# selector into their elements, and a typed later argument beats an
+# earlier untyped literal.
+build_and_run implicit_selector_inference 0 'package main
+E :: enum {A, B, C}
+E2 :: enum {A, B, C}
+second :: proc(a: $T, b: T) -> T { return b }
+main :: proc() -> int {
+	e := E.C
+	if second(.A, e) != E.C { return 1 }
+	if second(b = e, a = .A) != E.C { return 2 }
+	a: [3]E = .B
+	if a != ([3]E{.B, .B, .B}) { return 3 }
+	b: [2][2]E = .C
+	if b[1][0] != E.C { return 4 }
+	x: f32 = 0.5
+	if second(1, x) != 0.5 { return 5 }
+	v := [2]f32{1, 2}
+	if second({3, 4}, v) != v { return 6 }
+	return 0
+}'
+
+# Accessing a #soa_split field of an #soa value gives the #soa[] view of its
+# columns.
+build_and_run soa_split_field_view 0 'package main
+Split :: struct { a, b: f32 }
+Particle :: struct { #soa_split pos: Split, col: [4]u8 }
+Nested :: struct { #soa_split p: Particle, w: f64 }
+main :: proc() -> int {
+	n: #soa[2]Nested
+	n[1] = {p = {pos = {5, 6}, col = {1, 2, 3, 4}}, w = 1.5}
+	v := n.p
+	if typeid_of(type_of(v)) != typeid_of(#soa[]Particle) { return 1 }
+	if v[1].pos != (Split{5, 6}) { return 2 }
+	if v[1].col[2] != 3 { return 3 }
+	v.pos[0].a = 7
+	if n[0].p.pos.a != 7 { return 4 }
+	pv := v.pos
+	if typeid_of(type_of(pv)) != typeid_of(#soa[]Split) { return 5 }
+	if pv[1].b != 6 { return 6 }
+	return 0
+}'
+
 # stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
 BST_SRC="$ROOT/tests/src/bst.odin"
 if odinc_bin build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TMP/bst_build.err"; then

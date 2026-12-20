@@ -2975,6 +2975,10 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Field:
 		{
+			if expr.or_index == 1 && types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.type)) == .Soa {
+				emit_soa_split_view(p, expr)
+				break
+			}
 			total_off_f := expr.field_offset
 			cur_f := expr.left
 			for cur_f != nil && cur_f.kind == .Field && types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, cur_f.type)) != .Soa_Pointer {
@@ -3420,7 +3424,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(nil_temp))
 
 	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Slice_Expr, .Len, .To_CString, .Assert, .Panic, .Trap, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Replace, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info, .Simd_Deinterleave, .Matrix_Transpose, .Matrix_Hadamard, .Matrix_Outer, .Fixed_Point, .Simd_Approx_Recip, .Simd_Approx_Recip_Sqrt, .Simd_Pairwise:
+	     .Slice_Expr, .Len, .To_CString, .Assert, .Panic, .Trap, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Replace, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info, .Simd_Deinterleave, .Matrix_Transpose, .Matrix_Hadamard, .Matrix_Outer, .Fixed_Point, .Simd_Approx_Recip, .Simd_Approx_Recip_Sqrt, .Simd_Pairwise, .Soa_Unzip:
 		unreachable()
 	}
 }
@@ -3681,6 +3685,62 @@ emit_soa_setup :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (base_slot: int
 	bind_label(p, ok_high_s)
 	mov_m64_r64(e, .RBP, -i32(idx_slot), .RAX)
 	return base_slot, idx_slot, soa_id
+}
+
+@(private)
+// emit_soa_split_view builds the #soa slice header of a `#soa_split` field:
+// one pointer per sub-column plus the parent's length. expr.field_offset is
+// the field's offset in the element struct, so the first column is the first
+// leaf at or after it.
+emit_soa_split_view :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	parent := expr.left.type
+	if types.kind_of(tt, parent) == .Pointer {
+		parent = types.elem_of(tt, parent)
+	}
+	parent = strip_distinct_mat(tt, parent)
+	info_p := types.info_of(tt, parent)
+	data_p := types.struct_data(tt, parent)
+	elem_base := strip_distinct_mat(tt, info_p.elem)
+	leaves := types.soa_flatten_fields(tt, elem_base)
+	defer delete(leaves)
+	base_col := 0
+	for leaf in leaves {
+		if leaf.elem_offset < expr.field_offset {
+			base_col += 1
+		}
+	}
+	view_ncols := types.soa_col_count(tt, strip_distinct_mat(tt, expr.type))
+	temp := alloc_temp(p, view_ncols * 8 + 8)
+	emit_expr(p, expr.left)
+	base_slot := alloc_temp(p, 8)
+	mov_m64_r64(e, .RBP, -i32(base_slot), .RAX)
+	for j in 0 ..< view_ncols {
+		col := base_col + j
+		mov_r64_m64(e, .RCX, .RBP, -i32(base_slot))
+		if col < len(data_p.fields) {
+			if info_p.soa_kind == 1 || info_p.soa_kind == 4 {
+				if data_p.fields[col].offset != 0 {
+					add_r64_imm32(e, .RCX, u32(data_p.fields[col].offset))
+				}
+			} else {
+				mov_r64_m64(e, .RCX, .RCX, i32(data_p.fields[col].offset))
+			}
+		}
+		mov_m64_r64(e, .RBP, -i32(temp) + i32(j*8), .RCX)
+	}
+	if info_p.soa_kind == 1 {
+		mov_r64_imm64(e, .RCX, u64(info_p.array_len))
+	} else if info_p.soa_kind == 4 {
+		mov_r64_m64(e, .RCX, .RBP, -i32(base_slot))
+		mov_r64_m64(e, .RCX, .RCX, i32(types.size_of(tt, parent) - 8))
+	} else {
+		mov_r64_m64(e, .RCX, .RBP, -i32(base_slot))
+		mov_r64_m64(e, .RCX, .RCX, i32(types.soa_len_offset(tt, parent)))
+	}
+	mov_m64_r64(e, .RBP, -i32(temp) + i32(view_ncols*8), .RCX)
+	lea_r64_m64(e, .RAX, .RBP, -i32(temp))
 }
 
 @(private)
@@ -14840,6 +14900,12 @@ case .Complex_Construct:
 
 	case .Multi_Result:
 		emit_multi_result_slot(p, expr.left, expr.or_index)
+
+	case .Soa_Unzip:
+		{
+			buf_uz2 := get_multi_call_buffer(p, expr)
+			emit_load_value_from_rbp(p, expr.type, -i32(buf_uz2))
+		}
 	case .Overflow_Op:
 		{
 			emit_overflow_compute(p, expr, false)
@@ -15775,6 +15841,14 @@ call_return_type_at :: proc(p: ^Proc_Builder, e: ^checked.Expr, index: int) -> t
 	if e.kind == .Simd_Deinterleave {
 		return types.add_simd(&p.m.program.types, types.elem_of(&p.m.program.types, e.left.type), types.info_of(&p.m.program.types, e.left.type).array_len / e.or_index)
 	}
+	if e.kind == .Soa_Unzip {
+		rts_su := types.soa_unzip_result_types(&p.m.program.types, strip_distinct_mat(&p.m.program.types, e.left.type))
+		defer delete(rts_su)
+		if index >= 0 && index < len(rts_su) {
+			return rts_su[index]
+		}
+		return types.VOID
+	}
 	if e.kind == .Type_Assert {
 		return e.type if index == 0 else types.BOOL
 	}
@@ -16351,6 +16425,48 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 	if call.kind == .Simd_Deinterleave {
 		return emit_deinterleave_multi(p, call)
 	}
+	if call.kind == .Soa_Unzip {
+		e := &p.m.e
+		tt := &p.m.program.types
+		soa_uz := strip_distinct_mat(tt, call.left.type)
+		rts_uz := types.soa_unzip_result_types(tt, soa_uz)
+		defer delete(rts_uz)
+		cursor_size_uz := 0
+		for rt_sz in rts_uz {
+			return_slot_offset(tt, rt_sz, &cursor_size_uz)
+		}
+		buf_off_uz := alloc_temp(p, align_up_int(cursor_size_uz, 8))
+		emit_expr(p, call.left)
+		base_uz := alloc_temp(p, 8)
+		mov_m64_r64(e, .RBP, -i32(base_uz), .RAX)
+		len_uz := alloc_temp(p, 8)
+		mov_r64_m64(e, .RCX, .RAX, i32(types.soa_len_offset(tt, soa_uz)))
+		mov_m64_r64(e, .RBP, -i32(len_uz), .RCX)
+		column_uz := 0
+		cursor_uz := 0
+		for rt_uz in rts_uz {
+			slot_uz := return_slot_offset(tt, rt_uz, &cursor_uz)
+			if types.kind_of(tt, strip_distinct_mat(tt, rt_uz)) == .Slice {
+				mov_r64_m64(e, .RCX, .RBP, -i32(base_uz))
+				mov_r64_m64(e, .RCX, .RCX, i32(column_uz * 8))
+				mov_m64_r64(e, .RBP, -i32(buf_off_uz) + i32(slot_uz), .RCX)
+				mov_r64_m64(e, .RCX, .RBP, -i32(len_uz))
+				mov_m64_r64(e, .RBP, -i32(buf_off_uz) + i32(slot_uz) + 8, .RCX)
+				column_uz += 1
+			} else {
+				k_uz := types.soa_col_count(tt, strip_distinct_mat(tt, rt_uz))
+				for j_uz in 0 ..< k_uz {
+					mov_r64_m64(e, .RCX, .RBP, -i32(base_uz))
+					mov_r64_m64(e, .RCX, .RCX, i32((column_uz + j_uz) * 8))
+					mov_m64_r64(e, .RBP, -i32(buf_off_uz) + i32(slot_uz) + i32(j_uz * 8), .RCX)
+				}
+				mov_r64_m64(e, .RCX, .RBP, -i32(len_uz))
+				mov_m64_r64(e, .RBP, -i32(buf_off_uz) + i32(slot_uz) + i32(k_uz * 8), .RCX)
+				column_uz += k_uz
+			}
+		}
+		return buf_off_uz
+	}
 	if call.kind == .New_Alloc {
 		e := &p.m.e
 		tt := &p.m.program.types
@@ -16494,6 +16610,9 @@ stmt_multi_call :: proc(p: ^Proc_Builder, exprs: []^checked.Expr) -> bool {
 	}
 	if e.kind == .Simd_Deinterleave {
 		return true
+	}
+	if e.kind == .Soa_Unzip {
+		return e.or_index > 1
 	}
 	if e.kind == .Atomic && e.or_index == 6 {
 		return true

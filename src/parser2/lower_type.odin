@@ -550,6 +550,19 @@ lower_field_params :: proc(l: ^Lower, fields: []^Node, signature := false) -> []
 				append(&l.owned_bytes, bytes)
 			}
 		}
+		if .Soa_Split in f.flags {
+			// The field attribute is a layout tag: soa_flatten_fields and the
+			// SOA column machinery look for it in the field tag text.
+			if tag == "" {
+				tag = "soa_split"
+			} else {
+				buf := make([]u8, len(tag) + 10)
+				copy(buf, tag)
+				copy(buf[len(tag):], " soa_split")
+				tag = string(buf)
+				append(&l.owned_bytes, buf)
+			}
+		}
 		variadic := .Ellipsis in f.flags
 		if f.a != nil && f.a.kind == .Ellipsis {
 			variadic = true

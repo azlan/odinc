@@ -1700,6 +1700,38 @@ soa_flatten_fields :: proc(t: ^Table, elem: ID) -> []Soa_Leaf {
 	return out[:]
 }
 
+// soa_unzip_result_types returns the result types of `soa_unzip` on an #soa
+// slice: one slice per element field, or the #soa slice view of a #soa_split
+// field's columns. The returned slice is owned by the caller.
+soa_unzip_result_types :: proc(t: ^Table, soa_slice: ID) -> []ID {
+	info := info_of(t, soa_slice)
+	elem := info.elem
+	elem_base := elem
+	for is_distinct(t, elem_base) {
+		elem_base = elem_of(t, elem_base)
+	}
+	out := make([dynamic]ID, 0, 4)
+	if kind_of(t, elem_base) == .Struct {
+		for f in struct_data(t, elem_base).fields {
+			is_split := false
+			for i in 0 ..< len(f.tag) - 8 {
+				if f.tag[i:i+9] == "soa_split" {
+					is_split = true
+					break
+				}
+			}
+			if is_split {
+				append_fast(&out, add_soa(t, f.type, 2, 0))
+			} else {
+				append_fast(&out, add_slice(t, f.type))
+			}
+		}
+	} else {
+		append_fast(&out, add_slice(t, elem))
+	}
+	return out[:]
+}
+
 // SOA subkinds: 1=Fixed, 2=Slice, 3=Dynamic, 4=Fixed_Capacity_Dynamic
 
 // The inline columns of `#soa[N]T` and `#soa[dynamic; N]T` are staggered by the
