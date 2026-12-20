@@ -657,6 +657,55 @@ Evidence:
   incremental/cache tests that are direct-only by design plus pre-existing
   SSA miscompiles - and the load-flaky bst timing gate); no new failure.
 
+### M8.113 evidence
+
+**Union equality: tag plus the active variant's own deep equality, in both
+backends and in the shared map `key_equal` helper.**
+
+The repro (`map[union{i32, string}]` missing a string key whose header address
+differed from the inserted one) was not in the deep-equality paths themselves -
+those already dispatched on the union tag - but in `ensure_type_equal` in
+`src/backend/x64/module_emit.odin`, which the runtime `Map_Info.key_equal`
+points at for both backends (SSA map operations call `map_lookup_dynamic` like
+the direct emitter). It fell through to a raw byte comparison of the whole
+union: the string variant compared data pointers, and the i32 variant compared
+12 bytes of padding past the payload. The union hasher already hashed the tag
+plus the active variant, so hashes agreed while equality did not.
+
+- `ensure_type_equal` now mirrors the reference `lb_equal_proc_generate_body`
+  for unions: compare tags, nil equals nil, then dispatch on the tag to the
+  variant's own generated equal helper at payload offset 0 (strings by content,
+  floats with signed-zero normalization, structs field-wise, nested unions
+  recursively). A single pointer-like variant compares as the variant value
+  (the reference ABI elides that tag), matching the union hasher's prefix hash.
+  Unknown tags are unequal.
+- `emit_deep_eq_depth` (direct) and `lower_eq_union_check` (SSA) already
+  compared tag + variant; they now also take the single-pointer-like-variant
+  path (payload only), so `union{^int}` values that differ only in tag
+  presence (nil tag vs an explicit nil pointer) compare equal like the
+  reference.
+- Padding audit: the direct emitter's `depth > 8` raw-byte fallback was the
+  other leak - a union nested nine aggregates deep compared raw bytes, so a
+  string variant with a different data pointer compared unequal (oracle and
+  SSA both said equal). The fallback is gone: deep equality recurses on the
+  type structure, which is finite (by-value containment cannot cycle), exactly
+  like the SSA lowerer. Struct equality still skips padding field-wise, and
+  union equality never reads past the active variant.
+- The `union{^T}` layout difference stays: odinc keeps a tag (size 16 vs the
+  reference's 8), so `size_of`, reflection and C interop still see the larger
+  type. Equality and hashing special-case it to the reference semantics
+  instead of changing the layout. `emit_map_key_not_equal` (currently
+  unreferenced) still raw-compares non-string keys; simple-compare unions still
+  hash raw bytes including the tag, as the reference does.
+
+Tests: the `union_map_key_deep_equal` PAIR case (string key across pointers,
+dirty padding, struct/array keys, 10-deep nested structs, pointer-union nil) is
+the direct-vs-SSA differential and is pinned to exit 42; the e2e cases
+`union_map_key_deep_equal` and `union_eq_ssa` (asserting `probe` is really
+SSA-emitted and verifier-clean) cover the same matrix; a wider scratch program
+(9 union shapes) matches the official compiler's output on both backends.
+`odin test src/ir` (39 tests) and `odin test src/backend/x64` (96 tests) pass.
+
 ### M8.111 evidence
 
 **Wide SIMD operations beyond element-wise arithmetic: masks, shifts, select,
