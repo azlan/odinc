@@ -44033,10 +44033,11 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	saved_active_file := active_ast_file
 	active_ast_file = file
 	defer active_ast_file = saved_active_file
-	if file.package_name != "main" && !test_mode_active {
-		diag.add(diags, file.package_pos, "only 'package main' is supported for now")
-		return {}, false
-	}
+	// Any package name is accepted: the entry file given on the command line
+	// is a self-contained package, and the official driver builds any package
+	// name as an executable (the entry point is the "main" procedure, not the
+	// package name). `test_mode_active` only changes ODIN_TEST and testing
+	// behavior.
 
 	// Global scratch state is rebuilt from scratch by every full check, but it
 	// outlives one check in this process: the driver retries a check without

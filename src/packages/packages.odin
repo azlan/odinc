@@ -503,11 +503,24 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	// A deferred body keeps the package tables alive for its late rewrite.
 	defer if !ctx.lazy_retained { destroy_context(&ctx) }
 
-	main_abs, abs_ok := make_abs_path(main_path)
-	if !abs_ok {
+	// The main package directory is the spelled directory of the entry file,
+	// canonicalized through symlinks of the DIRECTORY only. A file reached
+	// through a symlink keeps its spelled name: its imports resolve relative
+	// to the directory it was named from (the official driver builds the
+	// package directory, not the file's real location).
+	main_dir_path := os.dir(main_path)
+	if main_dir_path == "" {
+		main_dir_path = "."
+	}
+	main_dir_abs, dir_ok := make_abs_path(main_dir_path)
+	if !dir_ok {
+		main_dir_abs = strings.clone(main_dir_path, context.allocator)
+	}
+	main_abs, join_err := os.join_path({main_dir_abs, os.base(main_path)}, context.allocator)
+	if join_err != nil {
 		main_abs = strings.clone(main_path, context.allocator)
 	}
-	main_dir := strings.clone(os.dir(main_abs), context.allocator)
+	main_dir := main_dir_abs
 	main_uses_map := false
 	if main_text_scan, main_text_ok := fast_read_file(main_path); main_text_ok {
 		if contains_map_bracket(main_text_scan) {
@@ -1112,6 +1125,14 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 			return {}, false
 		}
 		resolved = cleaned
+	}
+	// Canonicalize through symlinks: two import spellings of the same
+	// directory ("../pkg" and "../alias" where alias links to pkg) are one
+	// package, not two. The lexical path stays when the target does not exist
+	// (the error below reports it).
+	if canonical, canon_ok := make_abs_path(resolved); canon_ok {
+		delete(resolved)
+		resolved = canonical
 	}
 	defer delete(resolved)
 

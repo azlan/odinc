@@ -21597,4 +21597,80 @@ main :: proc() -> int {
 	return 0
 }'
 
+# --- package identity and reached paths --------------------------------------
+# (official tests/issues/test_paths_identity) Two import spellings of the same
+# directory - the real name and a symlink to it - are ONE package.
+IDENT="$TMP/pkg_identity"
+mkdir -p "$IDENT/pkg" "$IDENT/main"
+cat > "$IDENT/pkg/pkg.odin" <<'EOF'
+package pkg
+
+T :: struct { x: int }
+X :: 1
+EOF
+ln -s pkg "$IDENT/alias"
+cat > "$IDENT/main/main.odin" <<'EOF'
+package main
+
+import "../pkg"
+import alias "../alias"
+
+main :: proc() {
+	v: pkg.T = alias.T{x = alias.X}
+	assert(v.x == 1)
+}
+EOF
+if odinc_bin build "$IDENT/main/main.odin" -o "$IDENT/main_bin" 2>"$IDENT/err" &&
+   run_bin "$IDENT/main_bin"; then
+	echo "ok   package_identity_symlink_import"
+	pass=$((pass + 1))
+else
+	echo "FAIL package_identity_symlink_import" >&2
+	cat "$IDENT/err" >&2 || true
+	fail=$((fail + 1))
+fi
+
+# A source file reached through a symlink imports relative to the package
+# directory it was named from, not the file's real location.
+REACHED="$TMP/pkg_reached"
+mkdir -p "$REACHED/d" "$REACHED/src" "$REACHED/helper"
+cat > "$REACHED/helper/helper.odin" <<'EOF'
+package helper
+
+H :: 2
+EOF
+cat > "$REACHED/src/f.odin" <<'EOF'
+package main
+
+import "helper"
+
+main :: proc() {
+	assert(helper.H == 2)
+}
+EOF
+ln -s ../src/f.odin "$REACHED/d/f.odin"
+if odinc_bin build "$REACHED/d/f.odin" -o "$REACHED/bin" 2>"$REACHED/err" &&
+   run_bin "$REACHED/bin"; then
+	echo "ok   package_reached_through_symlink"
+	pass=$((pass + 1))
+else
+	echo "FAIL package_reached_through_symlink" >&2
+	cat "$REACHED/err" >&2 || true
+	fail=$((fail + 1))
+fi
+
+# The entry package may have any name (the entry point is the `main` proc).
+printf '%s\n' 'package not_main
+
+main :: proc() -> int { return 0 }' > "$TMP/entry_package_name.odin"
+if odinc_bin build "$TMP/entry_package_name.odin" -o "$TMP/entry_package_name" 2>"$TMP/entry_package_name.err" &&
+   run_bin "$TMP/entry_package_name"; then
+	echo "ok   entry_package_name"
+	pass=$((pass + 1))
+else
+	echo "FAIL entry_package_name" >&2
+	cat "$TMP/entry_package_name.err" >&2 || true
+	fail=$((fail + 1))
+fi
+
 flush_e2e_jobs
