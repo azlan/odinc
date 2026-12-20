@@ -395,7 +395,7 @@ proc_type_uses_sret :: proc(tt: ^types.Table, ret_type: types.ID) -> bool {
 		return false
 	}
 	#partial switch types.kind_of(tt, ret_type) {
-	case .Struct, .Array, .Union, .Complex64, .Complex128, .Simd, .Dynamic, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Soa, .Matrix:
+	case .Struct, .Array, .Union, .Complex64, .Complex128, .Simd, .Dynamic, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Soa, .Matrix, .Bit_Set:
 		return types.size_of(tt, ret_type) > 16
 	}
 	return false
@@ -1155,6 +1155,35 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		}
 		if value_class(l.tt, stmt.lhs.type) == .Mem {
 			if stmt.assign_op != .Set {
+				if types.kind_of(l.tt, resolve_distinct_type(l.tt, stmt.lhs.type)) == .Bit_Set {
+					// Compound assignment on a wide set: the lhs address is the
+					// old value, so the operation is the binary word loop and
+					// the result is copied back over the target.
+					rhs := lower_expr(l, stmt.expr)
+					if l.failed {
+						return
+					}
+					op: Bitset_Op
+					#partial switch stmt.assign_op {
+					case .Add, .Or:
+						op = .Union
+					case .And:
+						op = .Intersect
+					case .Xor:
+						op = .Sym_Diff
+					case .Sub, .AndNot:
+						op = .Difference
+					case:
+						lower_failf(l, "unsupported bit set compound assignment: %s", stmt.assign_op)
+						return
+					}
+					res := lower_bitset_mem_binary(l, stmt.lhs.type, addr, rhs, op)
+					if l.failed {
+						return
+					}
+					blit(&l.b, addr, res, i64(types.size_of(l.tt, stmt.lhs.type)))
+					return
+				}
 				lower_fail(l, "compound assignment on an aggregate")
 				return
 			}
@@ -4757,11 +4786,19 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		// understands them. Everything else (element-wise array arithmetic,
 		// matrix/simd ops, hashing) has no IR form and must fall back to the
 		// direct emitter instead of being lowered as scalar operations on
-		// addresses.
+		// addresses. Wide bit sets are memory objects too, but their
+		// operators lower to word loops over the storage.
 		if value_class(l.tt, e.left.type) == .Mem || value_class(l.tt, e.right.type) == .Mem {
 			is_eq := e.binary_op == .Eq || e.binary_op == .Ne
 			ek := types.kind_of(l.tt, resolve_distinct_type(l.tt, e.left.type))
-			if !is_eq || (ek != .Struct && ek != .Array && ek != .Union) {
+			if ek == .Bit_Set {
+				#partial switch e.binary_op {
+				case .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .Add, .Sub, .And, .Or, .Xor, .AndNot:
+				case:
+					lower_failf(l, "bit set binary operation (%s)", e.binary_op)
+					return INVALID_VALUE
+				}
+			} else if !is_eq || (ek != .Struct && ek != .Array && ek != .Union) {
 				lower_failf(l, "aggregate binary operation (%s)", types.name_of(l.tt, e.left.type))
 				return INVALID_VALUE
 			}
@@ -5937,9 +5974,245 @@ lower_bit_set_cmp :: proc(l: ^Lowerer, op: checked.Binary_Op, ty: types.ID, x, y
 	return sub
 }
 
+// --- wide bit sets ---------------------------------------------------------
+//
+// A bit set wider than 16 bytes is a .Mem value: its value is the address of
+// its backing storage. Its operations are unrolled loops over that storage -
+// whole u64 words, then single bytes for a non-multiple-of-8 tail - matching
+// the direct emitter's emit_bitset_wide_binary (module_emit.odin).
+
+// bitset_mem_size is the storage size of a bit set type in bytes.
+@(private)
+bitset_mem_size :: proc(l: ^Lowerer, ty: types.ID) -> int {
+	return types.size_of(l.tt, resolve_distinct_type(l.tt, ty))
+}
+
+// bitset_alloca reserves an object of a wide bit set type.
+@(private)
+bitset_alloca :: proc(l: ^Lowerer, ty: types.ID) -> Value_ID {
+	return alloca(&l.b, ty)
+}
+
+@(private)
+bitset_word :: proc(l: ^Lowerer, base: Value_ID, wi: int) -> Value_ID {
+	return load(&l.b, field_ptr(&l.b, base, wi * 8, types.add_pointer(l.tt, types.U64)), types.U64)
+}
+
+@(private)
+bitset_word_store :: proc(l: ^Lowerer, base: Value_ID, wi: int, v: Value_ID) {
+	store(&l.b, field_ptr(&l.b, base, wi * 8, types.add_pointer(l.tt, types.U64)), v)
+}
+
+@(private)
+bitset_byte :: proc(l: ^Lowerer, base: Value_ID, bi: int) -> Value_ID {
+	return load(&l.b, field_ptr(&l.b, base, bi, types.add_pointer(l.tt, types.U8)), types.U8)
+}
+
+@(private)
+bitset_byte_store :: proc(l: ^Lowerer, base: Value_ID, bi: int, v: Value_ID) {
+	store(&l.b, field_ptr(&l.b, base, bi, types.add_pointer(l.tt, types.U8)), v)
+}
+
+// Bitset_Op is the bitwise operation of a wide set binary expression, named
+// after its set meaning.
+@(private)
+Bitset_Op :: enum u8 {
+	Union,      // Or
+	Intersect,  // And
+	Sym_Diff,   // Xor
+	Difference, // AndNot
+}
+
+// lower_bitset_mem_binary applies a bitwise set operation to two wide bit sets
+// word by word. Returns the address of the result.
+@(private)
+lower_bitset_mem_binary :: proc(l: ^Lowerer, ty: types.ID, x, y: Value_ID, op: Bitset_Op) -> Value_ID {
+	size := bitset_mem_size(l, ty)
+	res := bitset_alloca(l, ty)
+	for wi in 0 ..< size / 8 {
+		xw := bitset_word(l, x, wi)
+		yw := bitset_word(l, y, wi)
+		bitset_word_store(l, res, wi, bitset_bin_op(l, op, types.U64, xw, yw))
+	}
+	for bi in 0 ..< size % 8 {
+		off := size / 8 * 8 + bi
+		xb := bitset_byte(l, x, off)
+		yb := bitset_byte(l, y, off)
+		bitset_byte_store(l, res, off, bitset_bin_op(l, op, types.U8, xb, yb))
+	}
+	return res
+}
+
+@(private)
+bitset_bin_op :: proc(l: ^Lowerer, op: Bitset_Op, ty: types.ID, x, y: Value_ID) -> Value_ID {
+	#partial switch op {
+	case .Union:
+		return binary(&l.b, .Or, ty, x, y)
+	case .Intersect:
+		return binary(&l.b, .And, ty, x, y)
+	case .Sym_Diff:
+		return binary(&l.b, .Xor, ty, x, y)
+	case .Difference:
+		return binary(&l.b, .And, ty, x, unary(&l.b, .Not, ty, y))
+	}
+	return x
+}
+
+// bitset_named_mask_lane is the mask of storage bits in 64-bit lane `lane`
+// that name an element of the bit set (enum members, or the contiguous range
+// for integer element types), mirroring the direct emitter's
+// bitset_named_mask_lane: a complement keeps only named bits.
+@(private)
+bitset_named_mask_lane :: proc(l: ^Lowerer, ty: types.ID, lane: int) -> u64 {
+	info := types.info_of(l.tt, resolve_distinct_type(l.tt, ty))
+	elem := info.elem
+	mask: u64
+	if types.is_enum(l.tt, elem) {
+		if l.tt.enum_member_values != nil {
+			en_name := types.name_of(l.tt, elem)
+			for key_nm, val_nm in l.tt.enum_member_values {
+				if len(key_nm) > len(en_name) && key_nm[:len(en_name)] == en_name && key_nm[len(en_name)] == '.' {
+					bit := i64(val_nm) - info.bitset_lower
+					lb := i64(lane * 64)
+					if bit >= lb && bit < lb + 64 {
+						mask |= u64(1) << uint(bit - lb)
+					}
+				}
+			}
+		}
+		return mask
+	}
+	for b in 0 ..< 64 {
+		v := info.bitset_lower + i64(lane*64+b)
+		if v >= info.bitset_lower && v <= info.bitset_upper {
+			mask |= u64(1) << uint(b)
+		}
+	}
+	return mask
+}
+
+// lower_bitset_mem_not complements a wide bit set, keeping only the bits that
+// name an element (like the direct emitter's wide complement).
+@(private)
+lower_bitset_mem_not :: proc(l: ^Lowerer, ty: types.ID, x: Value_ID) -> Value_ID {
+	size := bitset_mem_size(l, ty)
+	res := bitset_alloca(l, ty)
+	words := size / 8
+	for wi in 0 ..< words {
+		w := unary(&l.b, .Not, types.U64, bitset_word(l, x, wi))
+		mask := bitset_named_mask_lane(l, ty, wi)
+		if mask != ~u64(0) {
+			w = binary(&l.b, .And, types.U64, w, const_int(&l.b, types.U64, mask))
+		}
+		bitset_word_store(l, res, wi, w)
+	}
+	for bi in 0 ..< size % 8 {
+		off := words * 8 + bi
+		b := unary(&l.b, .Not, types.U8, bitset_byte(l, x, off))
+		mask := u8(bitset_named_mask_lane(l, ty, words) >> uint(bi * 8))
+		if mask != 0xff {
+			b = binary(&l.b, .And, types.U8, b, const_int(&l.b, types.U8, u64(mask)))
+		}
+		bitset_byte_store(l, res, off, b)
+	}
+	return res
+}
+
+// lower_bitset_mem_eq compares two wide bit sets by content: bit equality is
+// word equality (a bit set never carries bits outside its storage).
+@(private)
+lower_bitset_mem_eq :: proc(l: ^Lowerer, ty: types.ID, x, y: Value_ID) -> Value_ID {
+	size := bitset_mem_size(l, ty)
+	eq := const_int(&l.b, types.BOOL, 1)
+	for wi in 0 ..< size / 8 {
+		w := icmp(&l.b, .Eq, types.BOOL, bitset_word(l, x, wi), bitset_word(l, y, wi))
+		eq = binary(&l.b, .And, types.BOOL, eq, w)
+	}
+	for bi in 0 ..< size % 8 {
+		off := size / 8 * 8 + bi
+		b := icmp(&l.b, .Eq, types.BOOL, bitset_byte(l, x, off), bitset_byte(l, y, off))
+		eq = binary(&l.b, .And, types.BOOL, eq, b)
+	}
+	return eq
+}
+
+// lower_bitset_mem_subset computes `x subset of y` ((x &~ y) == 0) word by
+// word, like the direct emitter's wide subset loop.
+@(private)
+lower_bitset_mem_subset :: proc(l: ^Lowerer, ty: types.ID, x, y: Value_ID) -> Value_ID {
+	size := bitset_mem_size(l, ty)
+	acc := const_int(&l.b, types.U64, 0)
+	for wi in 0 ..< size / 8 {
+		d := binary(&l.b, .And, types.U64, bitset_word(l, x, wi), unary(&l.b, .Not, types.U64, bitset_word(l, y, wi)))
+		acc = binary(&l.b, .Or, types.U64, acc, d)
+	}
+	for bi in 0 ..< size % 8 {
+		off := size / 8 * 8 + bi
+		d := binary(&l.b, .And, types.U8, bitset_byte(l, x, off), unary(&l.b, .Not, types.U8, bitset_byte(l, y, off)))
+		acc = binary(&l.b, .Or, types.U64, acc, convert(&l.b, .Ext, types.U64, d))
+	}
+	return icmp(&l.b, .Eq, types.BOOL, acc, const_int(&l.b, types.U64, 0))
+}
+
+// lower_bitset_mem_cmp lowers the comparison operators of a wide bit set:
+// content equality, and subset/superset for the orderings (strict forms also
+// require inequality), never the numeric order of the backing words.
+@(private)
+lower_bitset_mem_cmp :: proc(l: ^Lowerer, op: checked.Binary_Op, ty: types.ID, x, y: Value_ID) -> Value_ID {
+	if op == .Eq || op == .Ne {
+		return invert_bool_if(l, lower_bitset_mem_eq(l, ty, x, y), op == .Ne)
+	}
+	sub := lower_bitset_mem_subset(l, ty, x, y)
+	#partial switch op {
+	case .Le:
+		return sub
+	case .Ge:
+		return lower_bitset_mem_subset(l, ty, y, x)
+	case .Lt:
+		neq := invert_bool_if(l, lower_bitset_mem_eq(l, ty, x, y), true)
+		return binary(&l.b, .And, types.BOOL, sub, neq)
+	case .Gt:
+		sup := lower_bitset_mem_subset(l, ty, y, x)
+		neq := invert_bool_if(l, lower_bitset_mem_eq(l, ty, x, y), true)
+		return binary(&l.b, .And, types.BOOL, sup, neq)
+	}
+	return sub
+}
+
+// lower_bitset_mem_literal lowers a wide bit-set literal: a zeroed object with
+// each listed element's bit OR-ed in, byte-addressed so any backing element
+// type works. An element outside the storage range is ignored (a clamped
+// address with a zero mask, so the store stays in bounds), like the direct
+// emitter's shift masking.
+@(private)
+lower_bitset_mem_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	size := bitset_mem_size(l, e.type)
+	obj := bitset_alloca(l, e.type)
+	mem_zero(&l.b, obj, i64(size))
+	for arg in e.args {
+		idx := lower_bit_set_index(l, arg, e.type)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		in_range := icmp(&l.b, .Ult, types.BOOL, idx, const_int(&l.b, types.U64, u64(size * 8)))
+		off := binary(&l.b, .Shr, types.U64, idx, const_int(&l.b, types.U64, 3))
+		safe_off := select_value(&l.b, types.U64, in_range, off, const_int(&l.b, types.U64, 0))
+		addr := elem_ptr(&l.b, obj, safe_off, 1, 0, types.add_pointer(l.tt, types.U8))
+		bit := binary(&l.b, .And, types.U64, idx, const_int(&l.b, types.U64, 7))
+		mask64 := binary(&l.b, .Shl, types.U64, const_int(&l.b, types.U64, 1), bit)
+		gated := select_value(&l.b, types.U64, in_range, mask64, const_int(&l.b, types.U64, 0))
+		mask := convert(&l.b, .Trunc, types.U8, gated)
+		old := load(&l.b, addr, types.U8)
+		store(&l.b, addr, binary(&l.b, .Or, types.U8, old, mask))
+	}
+	return obj
+}
+
 // lower_bit_set_in lowers `elem in set` for bit sets. The 128-bit form picks
 // the high word when the index is >= 64 (the direct emitter's branch) and both
-// forms mask the shift count to 63 like the x86 shift does.
+// forms mask the shift count to 63 like the x86 shift does. A wide set is
+// addressed by bytes: bit `idx` lives in byte `idx / 8` (little endian), with
+// the index bounds-checked against the whole storage like the direct emitter.
 @(private)
 lower_bit_set_in :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	base := resolve_distinct_type(l.tt, e.right.type)
@@ -5951,6 +6224,19 @@ lower_bit_set_in :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	set := lower_expr(l, e.right)
 	if l.failed {
 		return INVALID_VALUE
+	}
+	if value_class(l.tt, e.right.type) == .Mem {
+		in_range := icmp(&l.b, .Ult, types.BOOL, idx, const_int(&l.b, types.U64, u64(size * 8)))
+		off := binary(&l.b, .Shr, types.U64, idx, const_int(&l.b, types.U64, 3))
+		// Clamp the address so the load is always in bounds; the range flag
+		// gates the result instead.
+		safe_off := select_value(&l.b, types.U64, in_range, off, const_int(&l.b, types.U64, 0))
+		addr := elem_ptr(&l.b, set, safe_off, 1, 0, types.add_pointer(l.tt, types.U8))
+		byte := convert(&l.b, .Ext, types.U64, load(&l.b, addr, types.U8))
+		shift := binary(&l.b, .And, types.U64, idx, const_int(&l.b, types.U64, 7))
+		bit := binary(&l.b, .And, types.U64, binary(&l.b, .Shr, types.U64, byte, shift), const_int(&l.b, types.U64, 1))
+		present := icmp(&l.b, .Ne, types.BOOL, bit, const_int(&l.b, types.U64, 0))
+		return binary(&l.b, .And, types.BOOL, in_range, present)
 	}
 	word: Value_ID
 	if size == 16 {
@@ -5973,7 +6259,8 @@ lower_bit_set_in :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 // lower_set_literal lowers a bit-set literal `T{a, b, ...}`: the bits of the
 // listed elements are OR-ed into an accumulator (a word for <= 64-bit sets,
-// an alloca-backed two-word value for 128-bit sets, promoted by mem2reg).
+// an alloca-backed two-word value for 128-bit sets, promoted by mem2reg; a
+// set wider than 16 bytes is a zeroed memory object written byte by byte).
 @(private)
 lower_set_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	base := resolve_distinct_type(l.tt, e.type)
@@ -5992,6 +6279,10 @@ lower_set_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return INVALID_VALUE
 	}
 	size := types.size_of(l.tt, base)
+	if value_class(l.tt, e.type) == .Mem {
+		// Wider than 16 bytes: an address-typed memory object.
+		return lower_bitset_mem_literal(l, e)
+	}
 	if size <= 8 {
 		acc := const_int(&l.b, types.U64, 0)
 		for arg in e.args {
@@ -6427,6 +6718,11 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 		}
 		return unary(&l.b, .Neg, e.type, x)
 	case .Not:
+		if types.kind_of(l.tt, resolve_distinct_type(l.tt, e.type)) == .Bit_Set && value_class(l.tt, e.type) == .Mem {
+			// `!set` on a bit set is its complement; a wide set is a memory
+			// object complemented word by word.
+			return lower_bitset_mem_not(l, e.type, x_in)
+		}
 		x = coerce_operand(l, x, e.type)
 		if l.failed {
 			return INVALID_VALUE
@@ -6446,6 +6742,9 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 		}
 		return unary(&l.b, .Not, e.type, x)
 	case .Complement:
+		if types.kind_of(l.tt, resolve_distinct_type(l.tt, e.type)) == .Bit_Set && value_class(l.tt, e.type) == .Mem {
+			return lower_bitset_mem_not(l, e.type, x_in)
+		}
 		if value_class(l.tt, e.type) == .Pair_Int {
 			return lower_not_pair(l, x, e.type)
 		}
@@ -6638,6 +6937,23 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		return lower_string_concat(l, operand_type, type_id, x, y)
 	}
 	if k == .Bit_Set {
+		if value_class(l.tt, operand_type) == .Mem {
+			// Wide set: a memory object, so every operator is a word loop.
+			#partial switch op {
+			case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+				return lower_bitset_mem_cmp(l, op, operand_type, x, y)
+			case .Add, .Or:
+				return lower_bitset_mem_binary(l, operand_type, x, y, .Union)
+			case .And:
+				return lower_bitset_mem_binary(l, operand_type, x, y, .Intersect)
+			case .Xor:
+				return lower_bitset_mem_binary(l, operand_type, x, y, .Sym_Diff)
+			case .Sub, .AndNot:
+				return lower_bitset_mem_binary(l, operand_type, x, y, .Difference)
+			}
+			lower_failf(l, "unsupported bit set binary operator: %s", op)
+			return INVALID_VALUE
+		}
 		#partial switch op {
 		case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 			return lower_bit_set_cmp(l, op, operand_type, x, y)
@@ -7512,6 +7828,10 @@ lower_eq_mem_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Value
 		}
 	case .Array:
 		lower_eq_array_check(l, base_ty, x_addr, y_addr, fail_bb)
+	case .Bit_Set:
+		// Nested in an aggregate: content equality is word equality.
+		eq := lower_bitset_mem_eq(l, base_ty, x_addr, y_addr)
+		eq_branch_if_mismatch(l, invert_bool_if(l, eq, true), fail_bb)
 	case .Union:
 		lower_eq_union_check(l, base_ty, x_addr, y_addr, fail_bb)
 	case .Dynamic:
@@ -9880,6 +10200,17 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	sc := value_class(l.tt, src)
 	dc := value_class(l.tt, dst)
+	if sc == .Mem && dc == .Mem {
+		// Aggregate-to-aggregate conversion: the value is an address and the
+		// storage is the same size, so it stands for the target type as is
+		// (a distinct retag or a same-size reinterpret; consumers match
+		// memory values structurally).
+		if types.size_of(l.tt, src) == types.size_of(l.tt, dst) {
+			return x
+		}
+		lower_failf(l, "aggregate conversion of different sizes (%s -> %s)", types.name_of(l.tt, src), types.name_of(l.tt, dst))
+		return INVALID_VALUE
+	}
 	if types.kind_of(l.tt, src) == .CString && types.kind_of(l.tt, dst) == .String {
 		return lower_cstring_to_string(l, e, x)
 	}

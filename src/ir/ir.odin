@@ -258,6 +258,12 @@ value_class :: proc(tt: ^types.Table, id: types.ID) -> Val_Class {
 	case .String, .Slice, .Any, .I128, .U128:
 		return .Pair_Int
 	case .Bit_Set:
+		if size > 16 {
+			// A set wider than 16 bytes is a memory object: its value is the
+			// address of its backing storage (the direct emitter's aggregate
+			// convention), and its operations are word loops over it.
+			return .Mem
+		}
 		if size > 8 {
 			return .Pair_Int
 		}
