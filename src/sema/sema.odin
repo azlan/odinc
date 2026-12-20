@@ -22351,41 +22351,61 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				struct_id = types.info_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)).elem
 				struct_id = types.info_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)).elem
 			}
-			if types.kind_of(&c.program.types, struct_id) != .Struct && types.kind_of(&c.program.types, struct_id) != .Soa {
+			if types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)) == .Soa {
+				// `using s: #soa[]P` promotes P's columns by name.
+				soa_id_u := strip_distinct_id(&c.program.types, struct_id)
+				for col_u in types.struct_data(&c.program.types, soa_id_u).fields {
+					if col_u.name == e.name {
+						out_u := new_expr(c)
+						out_u.kind = .Field
+						out_u.pos = e.pos
+						out_u.left = base_expr
+						out_u.field_offset = col_u.offset
+						out_u.type = col_u.type
+						if types.info_of(&c.program.types, soa_id_u).soa_kind != 1 {
+							// A column of an #soa slice/dynamic array is a slice of its
+							// `len` elements; #soa[dynamic; N]T stores them inline.
+							fk_u := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, col_u.type))
+							if fk_u == .Array || fk_u == .Multi_Pointer {
+								if types.info_of(&c.program.types, soa_id_u).soa_kind == 4 && !soa_column_base_is_addressable(&c.program.types, base_expr) {
+									diag.add(c.diags, e.pos, "Cannot take the column '%s' of an #soa array, value is not addressable", e.name)
+									return nil
+								}
+								out_u.is_soa_column = true
+								out_u.type = types.add_slice(&c.program.types, types.elem_of(&c.program.types, col_u.type))
+							}
+						}
+						return out_u
+					}
+				}
+				elem_u := strip_distinct_id(&c.program.types, types.info_of(&c.program.types, soa_id_u).elem)
+				if types.kind_of(&c.program.types, elem_u) == .Struct {
+					for ef_u in types.struct_data(&c.program.types, elem_u).fields {
+						if ef_u.name != e.name { continue }
+						is_split_u := false
+						for ti_u in 0 ..< len(ef_u.tag) - 8 {
+							if ef_u.tag[ti_u:ti_u+9] == "soa_split" { is_split_u = true; break }
+						}
+						if is_split_u {
+							out_su := new_expr(c)
+							out_su.kind = .Field
+							out_su.pos = e.pos
+							out_su.left = base_expr
+							out_su.field_offset = ef_u.offset
+							out_su.type = types.add_soa(&c.program.types, ef_u.type, 2, 0)
+							out_su.or_index = 1
+							return out_su
+						}
+					}
+				}
+				continue
+			}
+			if types.kind_of(&c.program.types, struct_id) != .Struct {
 				continue
 			}
 			bf_use: Bit_Field_Info
-			col_use: Soa_Column_Info
-			if off, ft, ok := find_promoted_field(&c.program.types, struct_id, e.name, 0, 0, &bf_use, &col_use); ok {
-				base_field := base_expr
-				if col_use.type != types.INVALID {
-					if types.info_of(&c.program.types, col_use.type).soa_kind == 4 && !soa_column_base_is_addressable(&c.program.types, base_expr) {
-						diag.add(c.diags, e.pos, "Cannot take the column '%s' of an #soa array, value is not addressable", e.name)
-						return nil
-					}
-					inner_use := new_expr(c)
-					inner_use.kind = .Field
-					inner_use.pos = e.pos
-					inner_use.left = base_expr
-					inner_use.field_offset = col_use.offset
-					inner_use.type = col_use.type
-					base_field = inner_use
-					off -= col_use.offset
-				}
-				out := new_expr(c)
-				out.kind = .Field
-				out.pos = e.pos
-				out.left = base_field
-				out.field_offset = off
-				out.type = ft
-				if col_use.type != types.INVALID {
-					out.is_soa_column = true
-					out.type = types.add_slice(&c.program.types, types.elem_of(&c.program.types, ft))
-				}
-				if bf_use.bit_width > 0 {
-					out.bit_offset = bf_use.bit_offset
-					out.bit_width = bf_use.bit_width
-				}
+			ufp_path: [64]types.ID
+			if out := find_promoted_field_expr(c, base_expr, struct_id, e.name, e.pos, 0, &bf_use, ufp_path[:]); out != nil {
 				return out
 			}
 		}
@@ -25066,38 +25086,11 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			return out
 		}
 		bf_info: Bit_Field_Info
-		col_prom: Soa_Column_Info
-		if off, ft, ok := find_promoted_field(&c.program.types, struct_id, e.name, 0, 0, &bf_info, &col_prom); ok {
-			base_field_p := base
-			if col_prom.type != types.INVALID {
-				if types.info_of(&c.program.types, col_prom.type).soa_kind == 4 && !soa_column_base_is_addressable(&c.program.types, base) {
-					diag.add(c.diags, e.pos, "Cannot take the column '%s' of an #soa array, value is not addressable", e.name)
-					return nil
-				}
-				inner_p := new_expr(c)
-				inner_p.kind = .Field
-				inner_p.pos = e.pos
-				inner_p.left = base
-				inner_p.field_offset = col_prom.offset
-				inner_p.type = col_prom.type
-				base_field_p = inner_p
-				off -= col_prom.offset
-			}
-			out := new_expr(c)
-			out.kind = .Field
-			out.pos = e.pos
-			out.left = base_field_p
-			out.field_offset = off
-			out.type = ft
-			if col_prom.type != types.INVALID {
-				out.is_soa_column = true
-				out.type = types.add_slice(&c.program.types, types.elem_of(&c.program.types, ft))
-			}
-			if bf_info.bit_width > 0 {
-				out.bit_offset = bf_info.bit_offset
-				out.bit_width = bf_info.bit_width
-			}
-			return out
+		pfe_path: [64]types.ID
+		if pe := find_promoted_field_expr(c, base, struct_id, e.name, e.pos, 0, &bf_info, pfe_path[:]); pe != nil {
+			pe.bit_offset = bf_info.bit_offset
+			pe.bit_width = bf_info.bit_width
+			return pe
 		}
 		diag.add(c.diags, e.pos, "struct '%s' has no field '%s'", types.name_of(&c.program.types, struct_id), e.name)
 		return nil
