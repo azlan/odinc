@@ -20789,6 +20789,17 @@ find_context_init_proc :: proc(tt: ^types.Table, program: ^checked.Program, ctx_
 	return -1
 }
 
+// local_align_of is a local's stack alignment: its type's natural alignment
+// raised by an `@(align=N)` attribute on the declaration.
+@(private)
+local_align_of :: proc(tt: ^types.Table, local: checked.Local) -> int {
+	alignment := types.align_of(tt, local.type)
+	if local.align > alignment {
+		alignment = local.align
+	}
+	return alignment
+}
+
 @(private)
 emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^checked.Procedure) {
 	offsets[index] = len(m.e.code)
@@ -20796,9 +20807,10 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 
 	// Lay out locals using type sizes/alignment, rounding each slot up to an
 	// 8-byte frame allocation so rbp-relative offsets stay aligned.
+	// `@(align=N)` on a declaration raises its slot's alignment.
 	max_local_align := 1
 	for local in pd.locals {
-		alignment := types.align_of(&m.program.types, local.type)
+		alignment := local_align_of(&m.program.types, local)
 		if alignment > max_local_align {
 			max_local_align = alignment
 		}
@@ -20821,7 +20833,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		frame_used = 16
 	}
 	for &local, i in pd.locals {
-		alignment := types.align_of(&m.program.types, local.type)
+		alignment := local_align_of(&m.program.types, local)
 		if alignment < 8 {
 			alignment = 8
 		}
@@ -20829,8 +20841,13 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		if alloc_size < 8 {
 			alloc_size = 8
 		}
+		// A local is addressed at the top of its slot (rbp - offset), so the
+		// slot's end must be aligned, not its start.
 		start := align_up_int(frame_used, alignment)
 		frame_used = start + alloc_size
+		if alignment > 8 {
+			frame_used = align_up_int(frame_used, alignment)
+		}
 		local_offsets[i] = frame_used
 	}
 

@@ -193,6 +193,8 @@ Stmt :: struct {
 	name_pos: int,
 	label: string,
 	type_expr: ^Type_Expr,
+	// `@(align=N)` on a variable declaration, evaluated by the checker.
+	align_expr: ^Expr,
 	lhs: ^Expr,
 	expr: ^Expr,
 	cond: ^Expr,

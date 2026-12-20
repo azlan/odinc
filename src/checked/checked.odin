@@ -137,6 +137,8 @@ Local :: struct {
 	any_int: bool,
 	has_const_int: bool,
 	const_int_value: i64,
+	// `@(align=N)` on the declaration: 0 = the type's natural alignment.
+	align: int,
 	name: string,
 	type: types.ID,
 	pos: int,

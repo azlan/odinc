@@ -3126,6 +3126,30 @@ main :: proc() -> int {
 	return 1 if bad != 0 else 42
 }'
 
+# @(align=N) on a local declaration raises its stack slot's alignment (the
+# slot is addressed at its top, so the end of the slot is aligned too), and
+# the frame pointer is realigned for it. The expression may use poly params.
+build_and_run local_align_attribute 0 'package main
+Big :: struct { a, b, c, d: int, tag: u8 }
+make_big :: #force_no_inline proc(n: int) -> Big { return {n, n+1, n+2, n+3, u8(n)} }
+generic_local :: proc($T: typeid) -> uintptr {
+	@(align=max(64, align_of(T))) x: T
+	return uintptr(&x)
+}
+main :: proc() -> int {
+	@(align=64) z := make_big(7)
+	if uintptr(&z) % 64 != 0 { return 1 }
+	if z != make_big(7) { return 2 }
+	@(align=512) w: int
+	if uintptr(&w) % 512 != 0 { return 3 }
+	@(align=64) a1, b1 := 1, 2
+	if uintptr(&a1) % 64 != 0 || uintptr(&b1) % 64 != 0 { return 4 }
+	if a1 != 1 || b1 != 2 { return 5 }
+	if generic_local(u8) % 64 != 0 { return 6 }
+	if generic_local(#simd[32]f32) % 128 != 0 { return 7 }
+	return 0
+}'
+
 build_and_run ternary_typed_branch_keeps_type 42 'package main
 main :: proc() -> int {
 	p: [dynamic]u8

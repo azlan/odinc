@@ -15451,7 +15451,54 @@ diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_n
 @(private)
 Struct_Layout_State :: enum { Unresolved, InProgress, Done, Failed, Deferred }
 
+// fold_align_int folds a checked constant integer expression, including the
+// min/max builtin (`@(align=max(64, align_of(T)))`).
 @(private)
+fold_align_int :: proc(expr: ^checked.Expr) -> (int, bool) {
+	if expr == nil {
+		return 0, false
+	}
+	if expr.kind == .Min_Max && len(expr.args) == 2 {
+		if a, a_ok := fold_align_int(expr.args[0]); a_ok {
+			if b, b_ok := fold_align_int(expr.args[1]); b_ok {
+				if expr.or_index == 1 {
+					return int(max(i64(a), i64(b))), true
+				}
+				return int(min(i64(a), i64(b))), true
+			}
+		}
+		return 0, false
+	}
+	if v, ok := checked_const_int_value(expr); ok {
+		return int(i64(v)), true
+	}
+	return 0, false
+}
+
+// eval_local_align checks an `@(align=N)` expression on a local variable
+// declaration and returns the alignment (0 = the type's natural alignment).
+@(private)
+eval_local_align :: proc(c: ^Checker, align_expr: ^ast.Expr) -> int {
+	if align_expr == nil {
+		return 0
+	}
+
+	al := check_expr(c, align_expr, false)
+	if al == nil {
+		return 0
+	}
+	av, av_ok := fold_align_int(al)
+	if !av_ok {
+		diag.add(c.diags, align_expr.pos, "Expected a constant integer for 'align'")
+		return 0
+	}
+	if av <= 0 || av & (av - 1) != 0 || av > (1 << 31) {
+		diag.add(c.diags, align_expr.pos, "'align' must be a power of 2 no greater than 2^31, got %d", av)
+		return 0
+	}
+	return av
+}
+
 eval_align_expr :: proc(env: ^Const_Env, e: ^ast.Expr) -> int {
 	if e == nil || env == nil {
 		return 0
@@ -38170,6 +38217,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 	defer if nbc_added { c.no_bounds_depth -= 1 }
 	#partial switch stmt.kind {
 	case .Var_Decl:
+		align_v := eval_local_align(c, stmt.align_expr)
 		if stmt.is_rodata && !stmt.is_static {
 			// `@(rodata)` applies to globals and @(static) locals only.
 			if stmt.names != nil {
@@ -38232,7 +38280,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				local_indices := make([]int, n)
 				for i in 0 ..< n {
 					index := len(c.procedure.locals)
-					append_fast(&c.procedure.locals, checked.Local{name = stmt.names[i], type = declared_type, pos = stmt.name_positions[i], immutable = stmt.loop_var})
+					append_fast(&c.procedure.locals, checked.Local{name = stmt.names[i], type = declared_type, pos = stmt.name_positions[i], immutable = stmt.loop_var, align = align_v})
 					if stmt.names[i] != "_" {
 						scopes_declare(&c.scopes, stmt.names[i], index)
 						if stmt.is_static || stmt.is_thread_local {
@@ -38316,7 +38364,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 						ci_val = i64(cv_ci)
 					}
 				}
-				append_fast(&c.procedure.locals, checked.Local{name = stmt.names[i], type = local_types[i], pos = stmt.name_positions[i], immutable = stmt.loop_var, has_const_int = has_ci, const_int_value = ci_val})
+				append_fast(&c.procedure.locals, checked.Local{name = stmt.names[i], type = local_types[i], pos = stmt.name_positions[i], immutable = stmt.loop_var, has_const_int = has_ci, const_int_value = ci_val, align = align_v})
 				static_gis[i] = -1
 				if stmt.names[i] != "_" {
 					scopes_declare(&c.scopes, stmt.names[i], index)
@@ -38395,7 +38443,7 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 				return nil, false
 			}
 			index := len(c.procedure.locals)
-			append_fast(&c.procedure.locals, checked.Local{name = stmt.name, type = declared_type, pos = stmt.name_pos, immutable = stmt.loop_var})
+			append_fast(&c.procedure.locals, checked.Local{name = stmt.name, type = declared_type, pos = stmt.name_pos, immutable = stmt.loop_var, align = align_v})
 			if stmt.name != "_" {
 				scopes_declare(&c.scopes, stmt.name, index)
 				if stmt.is_static || stmt.is_thread_local {
@@ -38458,7 +38506,7 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 				ci_val_one = i64(cv_ci)
 			}
 		}
-		append_fast(&c.procedure.locals, checked.Local{name = stmt.name, type = local_type, pos = stmt.name_pos, is_ref = stmt.iter_ref, immutable = stmt.loop_var, has_const_int = has_ci_one, const_int_value = ci_val_one})
+		append_fast(&c.procedure.locals, checked.Local{name = stmt.name, type = local_type, pos = stmt.name_pos, is_ref = stmt.iter_ref, immutable = stmt.loop_var, has_const_int = has_ci_one, const_int_value = ci_val_one, align = align_v})
 		if stmt.soa_for_base_name != "" && len(c.procedure.locals) > 0 {
 			li_sf := len(c.procedure.locals) - 1
 			base_sf := -1

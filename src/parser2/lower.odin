@@ -391,6 +391,8 @@ Lower :: struct {
 	pending_is_thread_local:   bool,
 	pending_is_rodata:         bool,
 	pending_is_builtin:        bool,
+	// `@(align=EXPR)` on the next declaration, lowered where it is consumed.
+	pending_align_expr:        ^ast.Expr,
 	pending_link_name:         string,
 	// `@(link_name=EXPR)` value node when the attribute is not a literal
 	// string; resolved by the checker against the constant environment.
@@ -1068,6 +1070,12 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 					}
 					l.pending_disabled_node = value
 				}
+			case "align":
+				// `@(align=EXPR)` on a variable declaration: the checker
+				// evaluates the expression (it may name poly parameters).
+				if value != nil {
+					l.pending_align_expr = lower_expr(l, value)
+				}
 			case "private":
 				raw := ""
 				if value != nil && value.kind == .Basic_Lit {
@@ -1192,6 +1200,7 @@ reset_pending :: proc(l: ^Lower) {
 	l.pending_is_thread_local = false
 	l.pending_is_rodata = false
 	l.pending_is_builtin = false
+	l.pending_align_expr = nil
 	l.pending_link_name = ""
 	l.pending_link_name_node = nil
 	l.pending_link_prefix = ""

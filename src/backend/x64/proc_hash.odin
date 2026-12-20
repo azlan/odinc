@@ -268,6 +268,7 @@ proc_content_hash :: proc(p: ^checked.Procedure) -> Proc_Hash {
 		hs_bool(&h, l.any_int)
 		hs_bool(&h, l.has_const_int)
 		hs_u64(&h, u64(l.const_int_value))
+		hs_int(&h, l.align)
 		hs_str(&h, l.name)
 		hs_u64(&h, u64(l.type))
 		hs_int(&h, l.pos)
