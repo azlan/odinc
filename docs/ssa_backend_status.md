@@ -158,9 +158,9 @@ Covered operations (one-word `Int` and `Float` value classes):
   before the grow and its bytes copied after the length), and `clear` of
   slices, dynamic arrays and SOA containers (the length word is zeroed);
 - fixed-capacity dynamic arrays (`[dynamic; N]T`): inline element storage,
-  length/index/slicing, and append with partial-capacity truncation. Append
-  returns the number written and needs no allocator or context; spread sources
-  are slices such as `a[:]`;
+  length/index/slicing, append with partial-capacity truncation, and `pop` /
+  `pop_safe`. Append and safe pop return counts/status without an allocator
+  or context; spread sources are slices such as `a[:]`;
 - static `type_info_of(T)` as a patched Type_Info address, `len` of maps,
   bool <-> integer conversions through the one-byte representation, and nil
   comparison of map/dynamic-array headers (their data word);
@@ -194,8 +194,8 @@ context register). Foreign procedures themselves are still rejected by
 lowering.
 
 F16 arithmetic, bit-set masking beyond the integer-view forms, dynamic type
-info (a runtime type id), foreign calls, atomics, fixed-capacity `pop`,
-or-else, `for` over 16-bit strings, indirect calls with stack-passed
+info (a runtime type id), foreign calls, atomics, or-else,
+`for` over 16-bit strings, indirect calls with stack-passed
 aggregate arguments, map literals, builtin stub
 (`__builtin$*`) and simd/matrix procedures, and
 anything else the IR lowering does not support fall back today. Aggregate

@@ -1568,6 +1568,82 @@ PAIR_CASES := []struct {
 	text: string,
 }{
 	{
+		// Fixed-capacity pop uses the same inline layout as append. Safe pop
+		// returns a zero value and false on empty input, including aggregate
+		// elements and when returned through the multi-result ABI.
+		"pop_fixed_capacity",
+		`package main
+P :: struct { a, b: int }
+Empty :: struct {}
+
+pop_probe :: #force_no_inline proc() -> int {
+	f: [dynamic; 3]int
+	append(&f, 1, 2, 3)
+	if pop(&f) != 3 { return 1 }
+	if len(f) != 2 || f[1] != 2 { return 2 }
+	if pop(&f) != 2 { return 3 }
+	if pop(&f) != 1 { return 4 }
+	if len(f) != 0 { return 5 }
+	a: [dynamic; 2]P
+	append(&a, P{3, 4}, P{5, 6})
+	p := pop(&a)
+	if p.a != 5 || p.b != 6 || len(a) != 1 || a[0].a != 3 { return 6 }
+	return 42
+}
+
+safe_probe :: #force_no_inline proc() -> int {
+	f: [dynamic; 2]int
+	append(&f, 4, 5)
+	v, ok := pop_safe(&f)
+	if !ok || v != 5 || len(f) != 1 { return 1 }
+	v, ok = pop_safe(&f)
+	if !ok || v != 4 || len(f) != 0 { return 2 }
+	v, ok = pop_safe(&f)
+	if ok || v != 0 || len(f) != 0 { return 3 }
+	return 42
+}
+
+aggregate_safe :: #force_no_inline proc() -> int {
+	a: [dynamic; 2]P
+	append(&a, P{3, 4}, P{5, 6})
+	p, ok := pop_safe(&a)
+	if !ok || p.a != 5 || p.b != 6 || len(a) != 1 { return 1 }
+	p, ok = pop_safe(&a)
+	if !ok || p.a != 3 || p.b != 4 || len(a) != 0 { return 2 }
+	p, ok = pop_safe(&a)
+	if ok || p.a != 0 || p.b != 0 || len(a) != 0 { return 3 }
+	return 42
+}
+
+zero_safe :: #force_no_inline proc() -> int {
+	z: [dynamic; 2]Empty
+	append(&z, Empty{}, Empty{})
+	_, ok := pop_safe(&z)
+	if !ok || len(z) != 1 { return 1 }
+	_, ok = pop_safe(&z)
+	if !ok || len(z) != 0 { return 2 }
+	_, ok = pop_safe(&z)
+	if ok || len(z) != 0 { return 3 }
+	return 42
+}
+
+return_safe :: #force_no_inline proc() -> (int, bool) {
+	f: [dynamic; 2]int
+	append(&f, 7, 8)
+	return pop_safe(&f)
+}
+
+main :: proc() -> int {
+	if pop_probe() != 42 { return 1 }
+	if safe_probe() != 42 { return 2 }
+	if aggregate_safe() != 42 { return 3 }
+	if zero_safe() != 42 { return 4 }
+	v, ok := return_safe()
+	if !ok || v != 8 { return 5 }
+	return 42
+}`,
+	},
+	{
 		// Fixed-capacity dynamic arrays store elements inline and their length
 		// after the inline data. Appends truncate to the remaining capacity,
 		// return the number written, and do not need an allocator context.

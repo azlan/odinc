@@ -4054,32 +4054,27 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			lower_failf(l, "pop of unsupported type: %s", left_kind)
 			return INVALID_VALUE
 		}
-		if left_kind == .Dynamic && types.info_of(l.tt, left_ty).is_fixed_cap {
-			lower_fail(l, "pop of fixed-capacity dynamic array")
-			return INVALID_VALUE
+		if e.or_index == 1 {
+			return lower_pop_safe(l, e)
 		}
 		elem_type := types.elem_of(l.tt, left_ty)
-		elem_size := types.size_of(l.tt, elem_type)
-		if elem_size < 1 {
-			elem_size = 1
-		}
-		base := e.left
-		if base.kind == .Address_Of && base.left != nil {
-			base = base.left
-		}
-		addr := lower_addr(l, base)
+		elem_size := max(types.size_of(l.tt, elem_type), 1)
+		addr, len_off, fixed := lower_pop_addr(l, e)
 		if l.failed {
 			return INVALID_VALUE
 		}
-		// Header {data, len[, cap]}: take len-1, store it back, then load the
-		// element at data + (len-1)*elem_size (the direct emitter's layout).
-		len_ptr := field_ptr(&l.b, addr, 8, types.add_pointer(l.tt, types.INT))
+		len_ptr := field_ptr(&l.b, addr, len_off, types.add_pointer(l.tt, types.INT))
 		ln := load(&l.b, len_ptr, types.INT)
 		idx := sub(&l.b, types.INT, ln, const_int(&l.b, types.INT, 1))
 		store(&l.b, len_ptr, idx)
 		ptr_ty := types.add_pointer(l.tt, elem_type)
-		data_ptr := field_ptr(&l.b, addr, 0, types.add_pointer(l.tt, ptr_ty))
-		data := load(&l.b, data_ptr, ptr_ty)
+		data: Value_ID
+		if fixed {
+			data = as_type(l, addr, ptr_ty)
+		} else {
+			data_ptr := field_ptr(&l.b, addr, 0, types.add_pointer(l.tt, ptr_ty))
+			data = load(&l.b, data_ptr, ptr_ty)
+		}
 		ep := elem_ptr(&l.b, data, idx, elem_size, 0, ptr_ty)
 		if value_class(l.tt, elem_type) == .Mem {
 			return ep
@@ -7006,6 +7001,9 @@ lower_variadic_pack :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 // than one result (direct, or through a procedure value whose type has them).
 @(private)
 is_multi_call_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> bool {
+	if e.kind == .Pop && e.or_index == 1 {
+		return true
+	}
 	if e.kind != .Call {
 		return false
 	}
@@ -7020,6 +7018,12 @@ is_multi_call_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> bool {
 // call. The slice is caller-owned only when `owned` is set.
 @(private)
 multi_call_result_types :: proc(l: ^Lowerer, e: ^checked.Expr) -> (res: []types.ID, owned: bool) {
+	if e.kind == .Pop && e.or_index == 1 {
+		res = make([]types.ID, 2)
+		res[0] = e.type
+		res[1] = types.BOOL
+		return res, true
+	}
 	if e.callee >= 0 && e.callee < len(l.program.procs) {
 		returns := l.program.procs[e.callee].returns
 		res = make([]types.ID, len(returns))
@@ -7050,6 +7054,9 @@ drops_optional_result :: proc(l: ^Lowerer, e: ^checked.Expr, targets: int) -> bo
 lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if l.failed {
 		return INVALID_VALUE
+	}
+	if e.kind == .Pop && e.or_index == 1 {
+		return lower_pop_safe(l, e)
 	}
 	indirect := e.callee < 0 || e.callee >= len(l.program.procs)
 	has_context := false
@@ -7275,6 +7282,78 @@ lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
 		store(&l.b, dst, vals[i])
 	}
+}
+
+// lower_pop_addr returns the header address and length offset for a pop target.
+@(private)
+lower_pop_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> (addr: Value_ID, len_off: int, fixed: bool) {
+	base := e.left
+	if base.kind == .Address_Of && base.left != nil {
+		base = base.left
+	}
+	addr = lower_addr(l, base)
+	if l.failed {
+		return INVALID_VALUE, 0, false
+	}
+	base_type := resolve_distinct_type(l.tt, e.left.type)
+	fixed = types.kind_of(l.tt, base_type) == .Dynamic && types.info_of(l.tt, base_type).is_fixed_cap
+	len_off = 8
+	if fixed {
+		len_off = types.fixed_cap_len_offset(l.tt, types.elem_of(l.tt, base_type), types.info_of(l.tt, base_type).array_len)
+	}
+	return addr, len_off, fixed
+}
+
+// lower_pop_safe builds the (value, ok) result buffer for pop_safe. Empty
+// input leaves the zeroed value and false ok; otherwise it decrements the
+// inline length and reads the last element.
+@(private)
+lower_pop_safe :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	addr, len_off, fixed := lower_pop_addr(l, e)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	ret_types := [2]types.ID{e.type, types.BOOL}
+	buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types[:]), 8)
+	mem_zero(&l.b, buf, i64(multi_return_buffer_size(l.tt, ret_types[:])))
+	len_ptr := field_ptr(&l.b, addr, len_off, types.add_pointer(l.tt, types.INT))
+	ln := load(&l.b, len_ptr, types.INT)
+	has := icmp(&l.b, .Ne, types.BOOL, ln, const_int(&l.b, types.INT, 0))
+	pop_bb := create_block(&l.b)
+	done_bb := create_block(&l.b)
+	cond_br(&l.b, has, pop_bb, done_bb)
+
+	switch_block(&l.b, pop_bb)
+	l.terminated = false
+	idx := sub(&l.b, types.INT, ln, const_int(&l.b, types.INT, 1))
+	store(&l.b, len_ptr, idx)
+	elem_type := e.type
+	elem_size := max(types.size_of(l.tt, elem_type), 1)
+	ptr_ty := types.add_pointer(l.tt, elem_type)
+	data: Value_ID
+	if fixed {
+		data = as_type(l, addr, ptr_ty)
+	} else {
+		data_ptr := field_ptr(&l.b, addr, 0, types.add_pointer(l.tt, ptr_ty))
+		data = load(&l.b, data_ptr, ptr_ty)
+	}
+	ep := elem_ptr(&l.b, data, idx, elem_size, 0, ptr_ty)
+	value_cursor := 0
+	value_off := multi_return_slot_offset(l.tt, e.type, &value_cursor)
+	value_dst := field_ptr(&l.b, buf, value_off, types.add_pointer(l.tt, e.type))
+	if value_class(l.tt, e.type) == .Mem {
+		blit(&l.b, value_dst, ep, i64(types.size_of(l.tt, e.type)))
+	} else {
+		store(&l.b, value_dst, load(&l.b, ep, e.type))
+	}
+	ok_off := multi_return_slot_offset(l.tt, types.BOOL, &value_cursor)
+	ok_dst := field_ptr(&l.b, buf, ok_off, types.add_pointer(l.tt, types.BOOL))
+	store(&l.b, ok_dst, const_int(&l.b, types.BOOL, 1))
+	br(&l.b, done_bb)
+
+	switch_block(&l.b, done_bb)
+	l.terminated = false
+	return buf
 }
 
 // --- Maps ---
