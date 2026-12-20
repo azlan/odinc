@@ -8638,30 +8638,46 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		}
 	}
 	if (kind == .Struct || kind == .Array || kind == .Simd || kind == .Matrix || kind == .Union) && e.kind != .Struct_Literal && e.kind != .Array_Literal && e.kind != .Set_Literal {
-		if val, val_ok := const_eval_expr(env, e, false); val_ok && val.type == expected && (val.bytes != nil || types.size_of(env.tt, expected) == 0) {
-			n := len(val.bytes)
-			if n > len(dst) - base { n = len(dst) - base }
-			if n > 0 {
-				copy(dst[base:base + n], val.bytes[:n])
-			}
-			// A global constant's byte image holds raw addresses (string data,
-			// procedure values): carry its runtime descriptors over, rebased to
-			// the destination, so the copied fields stay valid.
-			if env.program != nil && e.kind == .Ident {
-				if gi_src := find_global(env.program, e.name); gi_src >= 0 {
-					for it_src in env.program.globals[gi_src].inits {
-						it_cp := it_src
-						it_cp.offset = base + it_src.offset
-						if it_src.bytes != nil {
-							cp_b := make([]u8, len(it_src.bytes))
-							copy(cp_b, it_src.bytes)
-							it_cp.bytes = cp_b
-						}
-						append(inits, it_cp)
-					}
+		if val, val_ok := const_eval_expr(env, e, false); val_ok && (val.bytes != nil || types.size_of(env.tt, expected) == 0) {
+			src_bytes := val.bytes
+			src_base := 0
+			src_t := val.type
+			if src_t != expected && types.kind_of(env.tt, strip_distinct_id(env.tt, src_t)) == .Struct && types.kind_of(env.tt, strip_distinct_id(env.tt, expected)) == .Struct {
+				// A struct constant converts to a field reached through
+				// `using`/`#subtype` fields (`A_CONST : A : D_CONST`).
+				if off_cv, found_cv := find_using_field_offset(env.tt, strip_distinct_id(env.tt, src_t), strip_distinct_id(env.tt, expected), 0); found_cv {
+					src_base = off_cv
+					src_t = expected
 				}
 			}
-			return true
+			if src_t == expected {
+				n := len(src_bytes) - src_base
+				if n > len(dst) - base { n = len(dst) - base }
+				if n > 0 {
+					copy(dst[base:base + n], src_bytes[src_base:src_base + n])
+				}
+				// A global constant's byte image holds raw addresses (string
+				// data, procedure values): carry its runtime descriptors over,
+				// rebased to the destination, so the copied fields stay valid.
+				if env.program != nil && e.kind == .Ident {
+					if gi_src := find_global(env.program, e.name); gi_src >= 0 {
+						for it_src in env.program.globals[gi_src].inits {
+							if it_src.offset < src_base || it_src.offset >= src_base + n {
+								continue
+							}
+							it_cp := it_src
+							it_cp.offset = base + it_src.offset - src_base
+							if it_src.bytes != nil {
+								cp_b := make([]u8, len(it_src.bytes))
+								copy(cp_b, it_src.bytes)
+								it_cp.bytes = cp_b
+							}
+							append(inits, it_cp)
+						}
+					}
+				}
+				return true
+			}
 		}
 	}
 	switch kind {
@@ -20181,6 +20197,24 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			return true
 		}
 	}
+	if types.kind_of(tt, expr.type) == .Pointer && types.kind_of(tt, strip_distinct_id(tt, want)) == .Struct {
+		// ^S -> T through S's `using`/`#subtype` fields: dereference, then
+		// extract the reached field (`unknown_tag(p3)` with p3: ^IObject3).
+		elem_d := strip_distinct_id(tt, types.elem_of(tt, expr.type))
+		if types.kind_of(tt, elem_d) == .Struct {
+			deref_d := new_expr(c)
+			deref_d^ = expr^
+			src_d := new_expr(c)
+			src_d.kind = .Deref
+			src_d.pos = expr.pos
+			src_d.type = types.elem_of(tt, expr.type)
+			src_d.left = deref_d
+			if conv_d := using_field_conversion(c, src_d, want, 0, false); conv_d != nil {
+				expr^ = conv_d^
+				return true
+			}
+		}
+	}
 	if want == types.RAWPTR && (types.kind_of(tt, expr.type) == .Pointer || types.kind_of(tt, expr.type) == .Multi_Pointer || types.kind_of(tt, expr.type) == .CString) {
 		saved_rp := expr^
 		boxed_rp := new_expr(c)
@@ -20609,7 +20643,7 @@ find_using_field_offset :: proc(tt: ^types.Table, struct_id: types.ID, target: t
 	}
 	data := types.struct_data(tt, struct_id)
 	for f in data.fields {
-		if !f.is_using {
+		if !f.is_using && !f.is_subtype {
 			continue
 		}
 		ft_base := strip_distinct_id(tt, f.type)
@@ -20647,7 +20681,7 @@ using_field_conversion :: proc(c: ^Checker, src: ^checked.Expr, want: types.ID, 
 		return nil
 	}
 	for field_use in types.struct_data(&c.program.types, src_t).fields {
-		if !field_use.is_using {
+		if !field_use.is_using && !field_use.is_subtype {
 			continue
 		}
 		inner_use := new_expr(c)
@@ -24103,6 +24137,14 @@ diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and 
 				coerce_expr(c, left, right.type)
 			} else if types.is_distinct(&c.program.types, right.type) && types.elem_of(&c.program.types, right.type) == left.type {
 				coerce_expr(c, right, left.type)
+			}
+			// A b8-family value compares with bool as its truthiness.
+			if left.type != right.type {
+				if is_b8_type(&c.program.types, left.type) && right.type == types.BOOL {
+					coerce_expr(c, right, left.type)
+				} else if is_b8_type(&c.program.types, right.type) && left.type == types.BOOL {
+					coerce_expr(c, left, right.type)
+				}
 			}
 			if types.kind_of(&c.program.types, left.type) == .Union && left.type != right.type {
 				for variant_eq in types.union_data(&c.program.types, left.type).variants {

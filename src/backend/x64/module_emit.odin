@@ -294,6 +294,27 @@ is_int_scalar_kind :: proc(k: types.Kind) -> bool {
 	return types.is_integer_kind(k) || k == .Bool || k == .F16
 }
 
+// Boolean-like types for eq/ne: `bool` and the b8/b16/b32/b64 family (distinct
+// integer types with boolean semantics).
+@(private)
+bool_like_type :: proc(tt: ^types.Table, id: types.ID) -> bool {
+	cur := id
+	for _ in 0 ..< 8 {
+		if types.kind_of(tt, cur) == .Bool {
+			return true
+		}
+		if !types.is_distinct(tt, cur) {
+			return false
+		}
+		n := types.name_of(tt, cur)
+		if n == "b8" || n == "b16" || n == "b32" || n == "b64" {
+			return true
+		}
+		cur = types.elem_of(tt, cur)
+	}
+	return false
+}
+
 @(private)
 int_scalar_size :: proc(k: types.Kind) -> int {
 	#partial switch k {
@@ -15890,6 +15911,17 @@ case .Complex_Construct:
 					emit_bitset_compare(p, expr)
 					break
 				}
+				if expr.binary_op == .Eq || expr.binary_op == .Ne {
+					// A boolean compares by truthiness (any non-zero payload
+					// is true), not by its raw payload.
+					if bool_like_type(&p.m.program.types, expr.left.type) {
+						test_r64_r64(e, .RCX, .RCX)
+						emit_bool_from_flags_r11(e, .NE)
+						test_r64_r64(e, .RAX, .RAX)
+						emit_bool_from_flags(e, .NE)
+						mov_r64_r64(e, .RCX, .R11)
+					}
+				}
 				cmp_r64_r64(e, .RAX, .RCX)
 				cond: Condition
 				#partial switch expr.binary_op {
@@ -18154,6 +18186,14 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			} else {
 				emit_expr(p, tag)
 				emit_store_value_at_rbp(p, tag.type, tag_disp)
+				if bool_like_type(&p.m.program.types, tag.type) {
+					// Switch on a boolean matches by truthiness (a non-zero
+					// payload is `true`), like `if`.
+					mov_r64_m64(e, .RAX, .RBP, tag_disp)
+					test_r64_r64(e, .RAX, .RAX)
+					emit_bool_from_flags(e, .NE)
+					mov_m64_r64(e, .RBP, tag_disp, .RAX)
+				}
 			}
 			for c, i in stmt.cases {
 				if c.is_default {
