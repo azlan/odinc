@@ -332,8 +332,9 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node, is_decl := true) -
 	if sig != nil && sig.kind == .Proc_Type {
 		if sig.a != nil {
 			pd.params = lower_field_list_node(l, sig.a, true)
-			// The production asm parser types a name uintptr unless the very
-			// next token after it is ':' (so `a, b: T` types a as uintptr).
+			// The production asm parser types a bare name uintptr, but a
+			// grouped `a, b: T` shares the declared type like a normal
+			// signature (only a genuinely untyped parameter defaults).
 			for &prm in pd.params {
 				if len(prm.name) > 0 && prm.name[0] == '$' {
 					// The production asm parser skips the `$` of a polymorphic
@@ -342,15 +343,7 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node, is_decl := true) -
 					prm.name = prm.name[1:]
 					prm.name_pos += 1
 				}
-				declared := false
-				if prm.name != "" {
-					i := prm.name_pos + len(prm.name)
-					for i < len(l.src.text) && (l.src.text[i] == ' ' || l.src.text[i] == '\t') {
-						i += 1
-					}
-					declared = i < len(l.src.text) && l.src.text[i] == ':'
-				}
-				if !declared {
+				if prm.type_expr == nil {
 					te := new_type_node(l)
 					te.kind = .Named
 					te.name = "uintptr"

@@ -8008,6 +8008,12 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 			env.tt.array_len_consts = make(map[string]int)
 		}
 		env.tt.array_len_consts[entry.decl.name] = int(val.int_value)
+	} else if types.is_float(env.tt, val.type) && val.float_value == val.float_value && val.float_value >= -9.0e18 && val.float_value <= 9.0e18 && val.float_value == f64(i64(val.float_value)) {
+		// An integral float constant is a valid array length.
+		if env.tt.array_len_consts == nil {
+			env.tt.array_len_consts = make(map[string]int)
+		}
+		env.tt.array_len_consts[entry.decl.name] = int(i64(val.float_value))
 	}
 	return true
 }
@@ -11612,6 +11618,11 @@ resolve_when_nested_value :: proc(c: ^Checker, gname: string, decl: ^ast.Const_D
 			}
 		} else if cv_ig.type == types.BOOL {
 			types.push_int_subst(tt, gname, types.BOOL, 1 if cv_ig.bool_value else 0)
+		} else if types.is_float(tt, cv_ig.type) && cv_ig.float_value == cv_ig.float_value && cv_ig.float_value >= -9.0e18 && cv_ig.float_value <= 9.0e18 && cv_ig.float_value == f64(i64(cv_ig.float_value)) {
+			if tt.array_len_consts == nil {
+				tt.array_len_consts = make(map[string]int)
+			}
+			tt.array_len_consts[gname] = int(i64(cv_ig.float_value))
 		} else if cv_ig.type == types.TYPEID {
 			if tt.aliases == nil {
 				tt.aliases = make(map[string]int)
@@ -11740,6 +11751,11 @@ resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc, mo
 					}
 				} else if cv_nc.type == types.BOOL {
 					types.push_int_subst(tt, entry_nc.decl.name, types.BOOL, 1 if cv_nc.bool_value else 0)
+				} else if types.is_float(tt, cv_nc.type) && cv_nc.float_value == cv_nc.float_value && cv_nc.float_value >= -9.0e18 && cv_nc.float_value <= 9.0e18 && cv_nc.float_value == f64(i64(cv_nc.float_value)) {
+					if tt.array_len_consts == nil {
+						tt.array_len_consts = make(map[string]int)
+					}
+					tt.array_len_consts[entry_nc.decl.name] = int(i64(cv_nc.float_value))
 				} else if cv_nc.type == types.TYPEID {
 					if tt.aliases == nil {
 						tt.aliases = make(map[string]int)
@@ -15222,6 +15238,12 @@ eval_array_len_expr :: proc(e: ^ast.Expr, consts: ^map[string]int) -> (int, bool
 	#partial switch e.kind {
 	case .Int_Literal:
 		return int(e.int_value), true
+	case .Float_Literal:
+		// An integral float constant is a valid array length.
+		if e.float_value == e.float_value && e.float_value >= -9.0e18 && e.float_value <= 9.0e18 && e.float_value == f64(i64(e.float_value)) {
+			return int(i64(e.float_value)), true
+		}
+		return 0, false
 	case .Char_Literal:
 		return int(e.int_value), true
 	case .Ident:
@@ -15438,6 +15460,11 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 		return 0, false
 	}
 	#partial switch e.kind {
+	case .Float_Literal:
+		if e.float_value == e.float_value && e.float_value >= -9.0e18 && e.float_value <= 9.0e18 && e.float_value == f64(i64(e.float_value)) {
+			return int(i64(e.float_value)), true
+		}
+		return 0, false
 	case .Call:
 		callee_name_e2 := e.name
 		if callee_name_e2 == "" && e.left != nil {

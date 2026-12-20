@@ -964,6 +964,35 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 			return
 		}
 		asm_fail(s)
+	case "vaddps", "vaddpd", "vsubps", "vsubpd", "vmulps", "vmulpd", "vdivps", "vdivpd":
+		if len(ops) != 3 || ops[0].kind != .Reg || !ops[0].is_xmm || ops[1].kind != .Reg || !ops[1].is_xmm || !(ops[2].kind == .Reg && ops[2].is_xmm || ops[2].kind == .Mem) {
+			asm_fail(s)
+			return
+		}
+		vex_op: u8 = 0x58
+		switch mnemonic {
+		case "vaddps", "vaddpd": vex_op = 0x58
+		case "vsubps", "vsubpd": vex_op = 0x5C
+		case "vmulps", "vmulpd": vex_op = 0x59
+		case "vdivps", "vdivpd": vex_op = 0x5E
+		}
+		pp_v: u8 = 1 if mnemonic == "vaddpd" || mnemonic == "vsubpd" || mnemonic == "vmulpd" || mnemonic == "vdivpd" else 0
+		l_v: u8 = 1 if (ops[0].width == 32 || ops[1].width == 32 || ops[2].width == 32) else 0
+		r_v := (u8(ops[0].xmm) >> 3) & 1
+		x_v: u8 = 0
+		b_v: u8 = 0
+		if ops[2].kind == .Reg {
+			b_v = (u8(ops[2].xmm) >> 3) & 1
+		} else {
+			if ops[2].has_index { x_v = (u8(ops[2].index) >> 3) & 1 }
+			if ops[2].has_base { b_v = (u8(ops[2].base) >> 3) & 1 }
+		}
+		asm_put(e, 0xC4, ((1 - r_v) << 7) | ((1 - x_v) << 6) | ((1 - b_v) << 5) | 1, ((~(u8(ops[1].xmm) & 0xF) & 0xF) << 3) | (l_v << 2) | pp_v, vex_op)
+		if ops[2].kind == .Reg {
+			asm_put(e, 0xC0 | ((u8(ops[0].xmm) & 7) << 3) | (u8(ops[2].xmm) & 7))
+		} else {
+			asm_emit_mem(s, u8(ops[0].xmm), ops[2])
+		}
 	case "xorps", "xorpd":
 		if len(ops) != 2 || ops[0].kind != .Reg || !ops[0].is_xmm || ops[1].kind != .Reg || !ops[1].is_xmm {
 			asm_fail(s)
