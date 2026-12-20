@@ -12356,6 +12356,164 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Reading and writing a '#soa_split' field through a '#soa^' pointer: a whole
+# field, a lane, a runtime lane, a swizzle, across fixed (inline), dynamic
+# (heap) and fixed-capacity columns.
+build_and_run soa_ptr_split_fields 42 'package main
+
+V :: struct { x, y, z: f32 }
+SP :: struct {
+	#soa_split pos: V,
+	#soa_split col: [4]u8,
+	id: i64,
+}
+
+check :: proc(ep: #soa^#soa[]SP) -> int {
+	w1 := V{1, 2, 3}
+	if ep.pos != w1 { return 1 }
+	ep.pos = {7, 8, 9}
+	ep.col = {4, 3, 2, 1}
+	ep.id = 77
+	w2 := V{7, 8, 9}
+	if ep.pos != w2 { return 2 }
+	j := 2
+	ep.col[j] = 55
+	ep.pos.y = 44
+	w3 := [4]u8{4, 3, 55, 1}
+	if ep.col != w3 { return 3 }
+	w4 := V{7, 44, 9}
+	if ep.pos != w4 { return 4 }
+	ep.col.yx = {9, 8}
+	w5 := [4]u8{8, 9, 55, 1}
+	if ep.col != w5 { return 5 }
+	return 0
+}
+
+main :: proc() -> int {
+	fixed: #soa[4]SP
+	fixed[1] = {{1, 2, 3}, {1, 2, 3, 4}, 5}
+	fs := fixed[:]
+	if r := check(&fs[1]); r != 0 { return 10 + r }
+	dyn: #soa[dynamic]SP
+	defer delete(dyn)
+	append(&dyn, SP{{1, 2, 3}, {1, 2, 3, 4}, 5})
+	append(&dyn, SP{{1, 2, 3}, {1, 2, 3, 4}, 5})
+	ds := dyn[:]
+	if r := check(&ds[1]); r != 0 { return 30 + r }
+	cap: #soa[dynamic; 8]SP
+	append(&cap, SP{{1, 2, 3}, {1, 2, 3, 4}, 5})
+	cs := cap[:]
+	if r := check(&cs[0]); r != 0 { return 40 + r }
+	return 42
+}'
+
+build_and_run_ssa soa_ptr_split_fields_ssa 42 'package main
+
+V :: struct { x, y, z: f32 }
+SP :: struct {
+	#soa_split pos: V,
+	#soa_split col: [4]u8,
+	id: i64,
+}
+
+main :: proc() -> int {
+	s: #soa[4]SP
+	ss := s[:]
+	ep := &ss[1]
+	ep.pos = {7, 8, 9}
+	ep.col = {4, 3, 2, 1}
+	w := V{7, 8, 9}
+	if ep.pos != w { return 1 }
+	wc := [4]u8{4, 3, 2, 1}
+	if ep.col != wc { return 2 }
+	return 42
+}'
+
+# Iterating an element of an #soa array re-reads it live: a write to the
+# collection in the body is seen by later iterations, and the element index is
+# evaluated once. The loop variable of a '&' loop addresses the real lanes.
+build_and_run soa_element_live_iteration 42 'package main
+
+main :: proc() -> int {
+	fixed: #soa[3][4]int
+	fixed[1] = {10, 11, 12, 13}
+	seen: [4]int
+	for v, j in fixed[1] {
+		seen[j] = v
+		if j == 0 { fixed[1][2] = 99 }
+	}
+	w1 := [4]int{10, 11, 99, 13}
+	if seen != w1 { return 1 }
+
+	d, _ := make(#soa[dynamic][4]int, 2)
+	defer delete(d)
+	d[1] = {1, 2, 3, 4}
+	seen2: [4]int
+	for v, j in d[1] {
+		seen2[j] = v
+		if j == 0 { d[1][1] = 77 }
+	}
+	w2 := [4]int{1, 77, 3, 4}
+	if seen2 != w2 { return 2 }
+
+	i := 1
+	d[0] = {5, 6, 7, 8}
+	seen3: [4]int
+	for v, j in d[i] {
+		seen3[j] = v
+		i = 0
+	}
+	w3 := [4]int{1, 77, 3, 4}
+	if seen3 != w3 { return 3 }
+
+	for &x, j in d[1] { x += j }
+	w4 := [4]int{1, 78, 5, 7}
+	if d[1] != w4 { return 4 }
+	return 42
+}'
+
+build_and_run_ssa soa_element_live_iteration_ssa 42 'package main
+
+main :: proc() -> int {
+	d, _ := make(#soa[dynamic][4]int, 2)
+	defer delete(d)
+	d[1] = {1, 2, 3, 4}
+	seen: [4]int
+	for v, j in d[1] {
+		seen[j] = v
+		if j == 0 { d[1][1] = 77 }
+	}
+	w := [4]int{1, 77, 3, 4}
+	if seen != w { return 1 }
+	return 42
+}'
+
+# '&' iteration over a multi-leaf '#soa_split' field writes the real columns.
+build_and_run soa_split_ref_iteration 42 'package main
+
+V :: struct { x, y: f32 }
+SP :: struct {
+	#soa_split col: [4]u8,
+	#soa_split pos: V,
+}
+
+main :: proc() -> int {
+	s: #soa[4]SP
+	for &x in s[3].col { x = 5 }
+	w1 := [4]u8{5, 5, 5, 5}
+	if s[3].col != w1 { return 1 }
+
+	for &x, k in s[2].col { x = u8(10 + k) }
+	w2 := [4]u8{10, 11, 12, 13}
+	if s[2].col != w2 { return 2 }
+
+	p := &s[1]
+	p.col = {1, 2, 3, 4}
+	j := 2
+	if s[1].col[j] != 3 { return 3 }
+	return 42
+}'
+
 # A constant range whose end is before its start is rejected, like the
 # oracle's interval expression check. Runtime-valued empty ranges still run
 # zero times (range_exclusive_and_empty).

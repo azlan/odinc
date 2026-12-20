@@ -8508,6 +8508,62 @@ soa_expr_is_stable :: proc(ex: ^checked.Expr) -> bool {
 	return false
 }
 
+// soa_multileaf_expr reports whether the expression accesses a field of an
+// #soa element that spans more than one leaf column (a whole '#soa_split'
+// field, or an array element of an #soa array): such a value has no single
+// address, so an address-of loop over it must re-index the element instead.
+soa_multileaf_expr :: proc(tt: ^types.Table, ex: ^checked.Expr) -> bool {
+	cur := ex
+	off := 0
+	for cur != nil {
+		#partial switch cur.kind {
+		case .Field:
+			off += cur.field_offset
+			cur = cur.left
+		case .Swizzle:
+			if len(cur.args) != 1 {
+				return false
+			}
+			cur = cur.args[0]
+		case .Index:
+			if cur.left == nil || cur.right == nil {
+				return false
+			}
+			base_t := cur.left.type
+			if types.kind_of(tt, base_t) == .Pointer {
+				base_t = types.elem_of(tt, base_t)
+			}
+			base_t = strip_distinct_id(tt, base_t)
+			if types.kind_of(tt, base_t) == .Soa {
+				info := types.info_of(tt, base_t)
+				data := types.soa_data_current(tt, base_t)
+				leaves := types.soa_flatten_fields(tt, strip_distinct_id(tt, info.elem))
+				defer delete(leaves)
+				size := types.size_of(tt, ex.type)
+				n := 0
+				for leaf, li in leaves {
+					if li >= len(data.fields) {
+						break
+					}
+					fsz := types.size_of(tt, leaf.type)
+					if leaf.elem_offset < off + size && off < leaf.elem_offset + fsz {
+						n += 1
+					}
+				}
+				return n > 1
+			}
+			if cur.right.kind != .Int_Literal {
+				return false
+			}
+			off += int(cur.right.int_value) * types.size_of(tt, types.elem_of(tt, base_t))
+			cur = cur.left
+		case:
+			return false
+		}
+	}
+	return false
+}
+
 // transpose_soa_aos copies between an AoS array image and the SoA column
 // image of the same bytes. `from_soa` selects the direction; dst must be at
 // least as large as src.
@@ -38226,6 +38282,8 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		iter_soa_col_value := false
 		iter_soa_ptr := false
 		iter_soa_ptr_direct := false
+		iter_soa_ep := false
+		probe_checked: ^checked.Expr = nil
 		probe_ty_outer: types.ID = types.INVALID
 		enum_probe_id: types.ID = types.INVALID
 		nret := 0
@@ -38251,6 +38309,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 		} else {
 			probe := check_expr(c, stmt.expr, false)
+			probe_checked = probe
 			if probe != nil { probe_ty_outer = probe.type }
 			if probe != nil && probe.kind == .Int_Literal && probe.type == types.TYPEID {
 				enum_probe_id = types.ID(probe.int_value)
@@ -38270,7 +38329,23 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				if types.kind_of(&c.program.types, probe_base_is) == .Soa {
 					iter_is_soa = true
 				}
-				if probe.kind == .Deref && probe.left != nil && types.kind_of(&c.program.types, probe.left.type) == .Soa_Pointer {
+				if probe.kind == .Index && probe.left != nil {
+					bt_ep := probe.left.type
+					if types.kind_of(&c.program.types, bt_ep) == .Pointer {
+						bt_ep = types.elem_of(&c.program.types, bt_ep)
+					}
+					bt_ep = strip_distinct_id(&c.program.types, bt_ep)
+					if types.kind_of(&c.program.types, bt_ep) == .Soa {
+						// An element of an #soa array: iterate it through a
+						// '#soa^' pointer so the element is re-read live from
+						// its columns (a one-time copy would be stale after a
+						// write in the body).
+						ek_ep := stmt.expr.kind
+						if ek_ep == .Ident || ek_ep == .Field || ek_ep == .Index || ek_ep == .Deref {
+							iter_soa_ep = true
+						}
+					}
+				} else if probe.kind == .Deref && probe.left != nil && types.kind_of(&c.program.types, probe.left.type) == .Soa_Pointer {
 					iter_soa_ptr = true
 				} else if types.kind_of(&c.program.types, probe.type) == .Soa_Pointer {
 					iter_soa_ptr = true
@@ -38863,7 +38938,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			// only for &-loops (a plain slice loop keeps its header copy,
 			// like the reference).
 			iter_by_addr := !iter_soa_col && !iter_soa_col_value && !iter_soa_ptr_direct
-			if iter_by_addr && !stmt.iter_ref && !iter_is_soa {
+			if iter_by_addr && !stmt.iter_ref && !iter_is_soa && !iter_soa_ep {
 				ct_ib := coll_t
 				for types.kind_of(&c.program.types, ct_ib) == .Pointer {
 					ct_ib = types.elem_of(&c.program.types, ct_ib)
@@ -38935,7 +39010,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			} else {
 				idx_init.expr = synth_int(0, pos)
 			}
-			make_len :: proc(iter_n: string, soa_base: string, soa_col, ref, soa_ptr: bool, p: int) -> ^ast.Expr {
+			make_len :: proc(iter_n: string, soa_base: string, soa_col, ref, soa_ptr, ep: bool, p: int) -> ^ast.Expr {
 				e := new(ast.Expr)
 				e.kind = .Call
 				e.pos = p
@@ -38943,7 +39018,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				args := make([]^ast.Expr, 1)
 				if soa_col {
 					args[0] = synth_ident(soa_base, p)
-				} else if ref || soa_ptr {
+				} else if ref || soa_ptr || ep {
 					d := new(ast.Expr)
 					d.kind = .Deref
 					d.pos = p
@@ -38960,7 +39035,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			cond_expr.pos = pos
 			cond_expr.binary_op = .Ge if stmt.reverse else .Lt
 			cond_expr.left = synth_ident(idx_name, pos)
-			cond_expr.right = make_len(iter_name, soa_col_base_name, iter_soa_col, iter_by_addr, iter_soa_ptr, pos)
+			cond_expr.right = make_len(iter_name, soa_col_base_name, iter_soa_col, iter_by_addr, iter_soa_ptr, iter_soa_ep, pos)
 			if stmt.reverse {
 				cond_expr.right = synth_int(0, pos)
 			}
@@ -38989,9 +39064,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			loop_body := make([]^ast.Stmt, prepend_count + 1 + (2 if soa_ref_iter else 0) + (1 if soa_ref_iter && iter_by_addr && !soa_cols_inline else 0) + (1 if tail_stmt else 0))
 			lbi := 0
 			if tail_stmt {
-				len_a := make_len(iter_name, soa_col_base_name, iter_soa_col, iter_by_addr, iter_soa_ptr, pos)
-				len_b := make_len(iter_name, soa_col_base_name, iter_soa_col, iter_by_addr, iter_soa_ptr, pos)
-				len_c := make_len(iter_name, soa_col_base_name, iter_soa_col, iter_by_addr, iter_soa_ptr, pos)
+				len_a := make_len(iter_name, soa_col_base_name, iter_soa_col, iter_by_addr, iter_soa_ptr, iter_soa_ep, pos)
+				len_b := make_len(iter_name, soa_col_base_name, iter_soa_col, iter_by_addr, iter_soa_ptr, iter_soa_ep, pos)
+				len_c := make_len(iter_name, soa_col_base_name, iter_soa_col, iter_by_addr, iter_soa_ptr, iter_soa_ep, pos)
 				remainder := new(ast.Expr)
 				remainder.kind = .Binary
 				remainder.pos = pos
@@ -39078,7 +39153,10 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			index_expr := new(ast.Expr)
 			index_expr.kind = .Index
 			index_expr.pos = pos
-			if iter_by_addr || iter_soa_ptr {
+			if iter_soa_ep {
+				// __iter_ is a '#soa^' pointer to the element: index it directly.
+				index_expr.left = synth_ident(iter_name, pos)
+			} else if iter_by_addr || iter_soa_ptr {
 				deref_base := new(ast.Expr)
 				deref_base.kind = .Deref
 				deref_base.pos = pos
@@ -39092,7 +39170,25 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			} else {
 				index_expr.right = synth_ident(idx_name, pos)
 			}
-			if stmt.iter_ref && !soa_ref_iter {
+			if stmt.iter_ref && !soa_ref_iter && probe_checked != nil && soa_multileaf_expr(&c.program.types, probe_checked) {
+				// A multi-leaf #soa field has no single address to iterate:
+				// take each lane's address in its real column by indexing the
+				// element expression again.
+				re_idx := new(ast.Expr)
+				re_idx.kind = .Index
+				re_idx.pos = pos
+				re_idx.left = stmt.expr
+				if key_enum_ty != types.INVALID {
+					re_idx.right = enum_index_expr(&c.program.types, key_enum_ty, idx_name, pos)
+				} else {
+					re_idx.right = synth_ident(idx_name, pos)
+				}
+				addr_expr := new(ast.Expr)
+				addr_expr.kind = .Address_Of
+				addr_expr.pos = pos
+				addr_expr.left = re_idx
+				value_decl.expr = addr_expr
+			} else if stmt.iter_ref && !soa_ref_iter {
 				addr_expr := new(ast.Expr)
 				addr_expr.kind = .Address_Of
 				addr_expr.pos = pos
