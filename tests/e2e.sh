@@ -14375,6 +14375,25 @@ main :: proc() -> int {
 	return int(p.f(3))
 }'
 
+# A type switch case that is an instantiation with a still-polymorphic
+# argument (`Box(T)`) is valid, and must match the constructed variant at
+# runtime.
+build_and_run poly_union_type_switch 42 'package main
+Box :: struct($T: typeid) { value: T }
+Either :: union($T: typeid) #no_nil { T, Box(T) }
+depth :: proc(e: Either(Box($T))) -> int {
+	switch _ in e {
+	case Box(T):      return 1
+	case Box(Box(T)): return 2
+	}
+	return 0
+}
+main :: proc() -> int {
+	if depth(Either(Box(int))(Box(int){1})) != 1 { return 1 }
+	if depth(Either(Box(int))(Box(Box(int)){})) != 2 { return 2 }
+	return 42
+}'
+
 # Two group members with the same type (up to polymorphic renaming) can never
 # be disambiguated by a call.
 expect_reject proc_group_same_type "has the same type as another procedure" 'package main

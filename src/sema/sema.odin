@@ -36868,30 +36868,20 @@ type_expr_is_polymorphic :: proc(tt: ^types.Table, te: ^ast.Type_Expr) -> bool {
 		return false
 	}
 	#partial switch te.kind {
-	case .Polymorphic:
-		return true
 	case .Named:
-		if te.pkg == "" && generic_template_named(tt, te.name) {
+		// Only a bare template name is certainly unspecialized: `Box(T)`
+		// with a still-polymorphic argument is specialized per instantiation.
+		if te.pkg == "" && len(te.type_args) == 0 && generic_template_named(tt, te.name) {
 			return true
-		}
-		for ta in te.type_args {
-			if type_expr_is_polymorphic(tt, ta) {
-				return true
-			}
 		}
 	case .Pointer, .Multi_Pointer, .Slice, .Dynamic, .Array:
 		return type_expr_is_polymorphic(tt, te.elem)
 	case .Procedure:
+		// A `$T` parameter *declares* a polymorphic parameter of this proc
+		// type; a parameter whose type merely names an enclosing `$T` is
+		// substituted when the enclosing procedure is specialized.
 		for &p in te.proc_params {
 			if len(p.name) > 0 && p.name[0] == '$' {
-				return true
-			}
-			if type_expr_is_polymorphic(tt, p.type_expr) {
-				return true
-			}
-		}
-		for &p in te.proc_returns {
-			if type_expr_is_polymorphic(tt, p.type_expr) {
 				return true
 			}
 		}
@@ -36910,7 +36900,10 @@ polymorphic_type_case_text :: proc(tt: ^types.Table, av: ^ast.Expr) -> (string, 
 	if av.kind == .Ident && generic_template_named(tt, av.name) {
 		return av.name, true
 	}
-	if av.type_expr != nil && type_expr_is_polymorphic(tt, av.type_expr) {
+	// An instantiation call (`Box(T)`, `Box(int)`) is specialized even when an
+	// argument is still polymorphic at this point; the reference only rejects
+	// the type it resolves to, and that is checked after resolution.
+	if av.kind != .Call && av.type_expr != nil && type_expr_is_polymorphic(tt, av.type_expr) {
 		return type_expr_text(av.type_expr), true
 	}
 	return "", false
