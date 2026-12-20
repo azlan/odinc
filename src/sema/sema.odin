@@ -140,6 +140,98 @@ wrap_int_value :: proc(tt: ^types.Table, id: types.ID, value: u64) -> u64 {
 }
 
 @(private)
+const_sqrt_f64 :: proc(x: f64) -> f64 {
+	if !(x > 0) {
+		return x
+	}
+	// Exponent-halving seed from the bit pattern, then Newton refinement
+	// with exact correction so perfect squares stay exact.
+	bits := transmute(u64)x
+	seed_bits := (bits >> 1) + 0x1ff7a3bea91b9b1b
+	r := transmute(f64)seed_bits
+	for _ in 0 ..< 12 {
+		np := 0.5 * (r + x / r)
+		if np == r {
+			break
+		}
+		r = np
+	}
+	// Correct by at most a few ulps using multiplication comparisons
+	// (scaled to avoid overflow for extreme exponents).
+	if r > 0 && r < 1.0e150 {
+		for r * r > x {
+			r = transmute(f64)(transmute(u64)r - 1)
+		}
+		for {
+			up := transmute(f64)(transmute(u64)r + 1)
+			if up * up <= x {
+				r = up
+			} else {
+				break
+			}
+		}
+	}
+	return r
+}
+
+@(private)
+const_abs_value :: proc(tt: ^types.Table, v: Const_Value) -> (Const_Value, bool) {
+	if types.is_integer(tt, v.type) || types.is_enum(tt, v.type) {
+		out := v
+		if types.is_signed_integer(tt, v.type) || types.is_enum(tt, v.type) {
+			sv: i64
+			sz := types.integer_size(tt, v.type)
+			if sz >= 16 {
+				// 128-bit: negate the magnitude pair.
+				if v.int_hi != 0 || i64(v.int_value) < 0 {
+					lo := 0 - v.int_value
+					carry := u64(1) if lo != 0 else u64(0)
+					_ = carry
+					out.int_value = lo
+					out.int_hi = 0 - v.int_hi - (u64(1) if v.int_value != 0 else u64(0))
+					return out, true
+				}
+				return out, true
+			}
+			bits := uint(sz * 8)
+			raw := v.int_value & ((u64(1) << bits) - 1) if bits < 64 else v.int_value
+			if bits < 64 && (raw & (u64(1) << (bits - 1))) != 0 {
+				sv = i64(raw | (~u64(0) << bits))
+			} else {
+				sv = i64(raw)
+			}
+			_ = sv
+			if sv < 0 {
+				mag := u64(-sv) if sv != -(1 << 63) else u64(1) << 63
+				out.int_value = wrap_int_value(tt, v.type, mag)
+			}
+			return out, true
+		}
+		return out, true
+	}
+	if types.is_float(tt, v.type) {
+		out := v
+		if out.float_value < 0 {
+			out.float_value = -out.float_value
+		}
+		return out, true
+	}
+	if types.is_complex(tt, v.type) || types.is_quaternion(tt, v.type) {
+		elem := types.elem_of(tt, strip_distinct_id(tt, v.type))
+		sq := v.float_value * v.float_value + v.imag_value * v.imag_value
+		if types.is_quaternion(tt, v.type) {
+			sq += v.j_value * v.j_value + v.k_value * v.k_value
+		}
+		out := Const_Value{type = elem, float_value = const_sqrt_f64(sq)}
+		if elem == types.F32 {
+			out.float_value = f64(f32(out.float_value))
+		}
+		return out, true
+	}
+	return {}, false
+}
+
+@(private)
 int_literal_fits_type128 :: proc(tt: ^types.Table, raw_lo, raw_hi: u64, target: types.ID) -> bool {
 	if !types.is_integer(tt, target) {
 		return false
@@ -6164,6 +6256,13 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			case 4: under_tu2 = types.U32
 			}
 			return Const_Value{type = types.TYPEID, int_value = u64(under_tu2)}, true
+		}
+		if ce_cb == "abs" && len(e.args) == 1 {
+			av_abs, av_abs_ok := const_eval_expr(env, e.args[0], false)
+			if !av_abs_ok {
+				return {}, false
+			}
+			return const_abs_value(env.tt, av_abs)
 		}
 		if (ce_cb == "min" || ce_cb == "max") && len(e.args) >= 1 {
 			is_max_ce := ce_cb == "max"
@@ -28607,7 +28706,9 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				diag.add(c.diags, e.pos, "'make' expects a type and optional length/capacity/allocator arguments, got %d", len(e.args))
 				return nil
 			}
+			ste_mk := scoped_type_expr_begin(c, e.args[0].type_expr)
 			target, target_ok := resolve_type_arg(&c.program.types, e.args[0], c.diags, "make")
+			scoped_type_expr_end(c, &ste_mk)
 			if !target_ok {
 				return nil
 			}
@@ -31173,12 +31274,6 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 				}
 			}
 			if !is_conversion {
-				if sid2, sok2 := types.lookup_subst(&c.program.types, e.name); sok2 {
-					target_type = sid2
-					is_conversion = true
-				}
-			}
-			if !is_conversion {
 				enum_id := find_enum_by_name(&c.program.types, c.enums, e.name)
 				if enum_id != types.INVALID {
 					target_type = enum_id
@@ -31189,6 +31284,12 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 						target_type = named_id
 						is_conversion = true
 					}
+				}
+			}
+			if !is_conversion {
+				if sid2, sok2 := types.lookup_subst(&c.program.types, e.name); sok2 {
+					target_type = sid2
+					is_conversion = true
 				}
 			}
 			if !is_conversion {
