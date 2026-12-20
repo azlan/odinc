@@ -9417,6 +9417,35 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run swizzle_compound_assign 42 'package main
+// `x.s op= y` reads every lane before any store, so a repeated lane keeps its
+// last occurrence, and a scalar right-hand side broadcasts over the lanes.
+main :: proc() -> int {
+	a := [2]f64{1, 2}
+	a.xxy += {10, 20, 30}
+	if a != [2]f64{21, 32} { return 1 }
+	b := [4]i32{1, 2, 3, 4}
+	b.wxw -= {10, 20, 30}
+	if b != [4]i32{-19, 2, 3, -26} { return 2 }
+	c := [8]f32{1, 2, 3, 4, 5, 6, 7, 8}
+	c.wzyx += 100
+	if c != [8]f32{101, 102, 103, 104, 5, 6, 7, 8} { return 3 }
+	d := [6]i32{1, 2, 3, 4, 5, 6}
+	swizzle(d, 5, 0, 5) *= {2, 3, 4}
+	if d != [6]i32{3, 2, 3, 4, 5, 24} { return 4 }
+	return 42
+}'
+
+# A swizzle operand of an array binary must not consume the destination hint
+# of the enclosing assignment: the binary's result is what lands there.
+build_and_run array_binary_swizzle_operand_hint 42 'package main
+main :: proc() -> int {
+	e := [8]f32{1, 2, 3, 4, 5, 6, 7, 8}
+	z := e.wzyx + 100
+	if z != [4]f32{104, 103, 102, 101} { return 1 }
+	return 42
+}'
+
 build_and_run bit_set_pair_sizes 42 'package main
 K :: enum u32 { A = 0, F = 65, J = 95 }
 S12 :: bit_set[K; [3]u32]

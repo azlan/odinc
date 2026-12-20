@@ -9363,9 +9363,15 @@ emit_array_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
 	size := types.size_of(tt, expr.left.type)
+	// Only the outermost vector operation may consume the destination hint:
+	// a nested one (this array op is an operand of an enclosing op) must not
+	// write the destination before the enclosing op has read it.
+	saved_hint_ab := p.simd_dst_hint
+	p.simd_dst_hint = 0
 	emit_expr(p, expr.left)
 	snap_ab := snapshot_aggregate(p, expr.left.type)
 	emit_expr(p, expr.right)
+	p.simd_dst_hint = saved_hint_ab
 	mov_r64_r64(e, .R9, .RAX)
 	lea_r64_m64(e, .R8, .RBP, -i32(snap_ab))
 	temp_off := alloc_temp(p, size)
