@@ -13631,6 +13631,27 @@ expect_trap trap_builtin 132 'package main
 main :: proc() { trap() }
 '
 
+# debug_trap is int3, not ud2: SIGTRAP (bash reports 128+5 = 133) exactly like
+# the oracle.
+expect_trap debug_trap_builtin 133 'package main
+import "base:intrinsics"
+main :: proc() { intrinsics.debug_trap() }
+'
+
+# An intrinsic taken as a value (vendor:sdl3 aliases TriggerBreakpoint to
+# intrinsics.debug_trap) must resolve through its runtime/base declaration even
+# though base:intrinsics is an "empty" package whose references are
+# __builtin$-prefixed.
+build_and_run intrinsic_proc_value_alias 0 'package main
+import "base:intrinsics"
+bp :: intrinsics.debug_trap
+main :: proc() {
+	if false {
+		bp()
+	}
+}
+'
+
 expect_trap unroll_tail_none_traps 132 'package main
 import "core:fmt"
 main :: proc() {

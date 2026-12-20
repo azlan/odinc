@@ -1776,6 +1776,10 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		or_r64_r64(e, .RAX, .RCX)
 		return 0
 	}
+	if callee_proc != nil && callee_proc.name == "__builtin$debug_trap" {
+		append(&e.code, 0xCC) // int3: the reference's debug trap
+		return 0
+	}
 	if callee_proc != nil && (callee_proc.name == "__builtin$stack_pointer" || callee_proc.name == "__builtin$frame_address" || callee_proc.name == "__builtin$return_address" || callee_proc.name == "__builtin$address_of_return_address") {
 		level := int(call_expr.int_value)
 		if call_expr.or_index == 0 {

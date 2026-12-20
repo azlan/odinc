@@ -35186,7 +35186,7 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 				}
 			}
 		}
-		if callee_index < 0 && (e.name == "__builtin$x86_cpuid" || e.name == "__builtin$x86_xgetbv" || e.name == "__builtin$read_cycle_counter" || e.name == "__builtin$valgrind_client_request") {
+		if callee_index < 0 && (e.name == "__builtin$x86_cpuid" || e.name == "__builtin$x86_xgetbv" || e.name == "__builtin$read_cycle_counter" || e.name == "__builtin$valgrind_client_request" || e.name == "__builtin$debug_trap") {
 			callee_index = ensure_stub_proc(c, e.name)
 		}
 		if callee_index < 0 {
@@ -40566,6 +40566,8 @@ ensure_stub_proc :: proc(c: ^Checker, name: string) -> int {
 		make_stub_proc(c.program, tt_s, name, []types.ID{types.U32}, []types.ID{types.U32, types.U32}, -1, types.INVALID)
 	case "__builtin$read_cycle_counter":
 		make_stub_proc(c.program, tt_s, name, []types.ID{}, []types.ID{types.I64}, -1, types.INVALID)
+	case "__builtin$debug_trap":
+		make_stub_proc(c.program, tt_s, name, []types.ID{}, []types.ID{}, -1, types.INVALID)
 	case "__builtin$valgrind_client_request":
 		make_stub_proc(c.program, tt_s, name, []types.ID{types.U64, types.U64}, []types.ID{types.U64}, 1, types.U64)
 	case "__builtin$c_va_start":
@@ -41222,6 +41224,13 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		}
 		for &apd_br, i_br in file.procs {
 			if is_template[i_br] || r.needed[i_br] {
+				continue
+			}
+			// The backend emits calls to the runtime's error procedures: only
+			// those are roots. A same-named procedure in another package
+			// (vendor:sdl3 also declares `assert`) is ordinary reachable code
+			// and must not be pulled in by the name alone.
+			if !name_has_prefix(apd_br.name, r.runtime_prefix) {
 				continue
 			}
 			bn_br := call_base_name(apd_br.name)
@@ -45952,7 +45961,9 @@ types.add_alias(&program.types, cd.name, tid)
 			seed_ctx_root = true
 		}
 		seed_map_root := false
-		if proc_index_of_apd[i_root] >= 0 {
+		if proc_index_of_apd[i_root] >= 0 && name_has_prefix(apd_r.name, runtime_prefix_reach) {
+			// Backend-called runtime procedures only: a same-named proc in
+			// another package is not a root.
 			base_name_root := call_base_name(apd_r.name)
 			for mr_root in map_reach_roots {
 				if base_name_root == mr_root {
