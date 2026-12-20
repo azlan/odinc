@@ -1114,6 +1114,80 @@ emitter behaves like this backend). Runtime lane indices over a staggered
 or heterogeneous column layout fall back with a reason instead of
 computing a wrong address. `return soa_unzip(x)` is rejected by the
 frontend before lowering (the official compiler accepts it).
+
+### M8.110 evidence
+
+**Oracle-identical hash values from the per-type hasher helpers.**
+
+`intrinsics.type_hasher_proc(T)` exposes the same helper the map machinery
+uses, so its values are user-visible: they must match the reference
+compiler, not merely stay self-consistent. A differential program (109
+values x 5 seeds, kept as the `type_hasher_oracle_values` e2e case) printed
+the hashes for every key shape and was compiled with both compilers,
+measuring first.
+
+Divergence set before the port (measured on the direct backend; the SSA
+backend shares these helpers and diverged on the same shapes, plus a
+padding-dependent difference for unions that the tag switch removes):
+
+- f16 and f32 hashed their native 2/4 bytes instead of widening to f64,
+  which also moved every aggregate containing one (SIMD lanes, matrix
+  elements, struct fields, complex/quaternion components).
+- cstring used the legacy FNV-1a byte loop instead of default_hasher_fixed
+  over cstring_len bytes.
+- unions hashed their raw bytes (tag, payload and padding) instead of
+  dispatching on the tag; a nil union hashed the zeroed bytes instead of
+  returning the seed.
+- structs whose fields are all simple-compare hashed field by field
+  (padding skipped) instead of the raw bytes (padding included).
+- SIMD vectors of simple elements hashed per element instead of raw.
+- matrices of non-simple elements hashed raw instead of per element.
+- complex and quaternion values hashed raw instead of component by
+  component through default_hasher_f64.
+
+Already matching: integers, bool, enums, bit sets, strings,
+string16/cstring16, f64 (including -0.0 and NaN), arrays of simple
+elements and distinct types. `typeid` and pointer *values* are excluded
+from the battery: the typeid numbering is compiler-internal and a live
+address differs per process, so only the hasher input would differ, not the
+rule.
+
+Ported rules (`ensure_type_hasher` now mirrors lb_hasher_proc_for_type):
+
+- `type_simple_compare` mirrors is_type_simple_compare (arrays, SIMD
+  vectors, matrices and structs recurse; pointers, procs, bit sets and
+  integers are raw; a single-variant union of simple variants is raw).
+- Simple-compare types hash their raw bytes with default_hasher_fixed. A
+  single pointer-like union variant hashes only the variant prefix: the
+  reference stores no tag there, while odinc keeps one.
+- Structs hash each field at its offset, zero-sized fields included.
+- Unions load the tag and switch to the active variant's hasher at the
+  union base; nil (or an unknown tag) leaves the seed untouched.
+- Arrays, SIMD vectors and matrices hash each element through its element
+  hasher.
+- cstrings scan to the NUL and hash exactly those bytes (cstring16 keeps
+  its u16 scan and doubles the length).
+- Floats widen f16 -> f32 -> f64 or f32 -> f64, signed zeros hash as +0 and
+  NaN by (widened) bit pattern. The component hashers are the canonical
+  f16/f32/f64 type hashers, so they share the existing `hasher_offsets`
+  cache.
+- Complex and quaternion values hash each component with the widened
+  component hasher, in order.
+
+Validation:
+
+- The 545-line differential output is byte-identical to the official
+  compiler's under both the direct and the SSA backend, and stable across
+  runs.
+- `src/ir` 39/39 and `src/backend/x64` 96/96.
+- Map smoke test (f32, struct and union keys) built twice through the emit
+  cache: the fresh and the replayed build agree.
+
+Limitations: the `#simple` struct attribute is not modelled in the type
+table, so a `#simple` struct with a non-simple field hashes field by field
+instead of raw. `#soa` struct keys keep the raw-byte fallback. The cstring
+equality helper is unchanged; only hashing moved to default_hasher_fixed.
+
 ### M8.97 evidence
 
 **Matrices and quaternion construction in the SSA backend.**
