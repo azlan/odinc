@@ -575,6 +575,120 @@ as `folded reload(s)`.
 
 ### M8.92 evidence
 
+**Matrices and quaternion construction in the SSA backend.**
+
+`lower_literal` now accepts `.Matrix`: a memory aggregate of `rows*cols`
+scalar elements, stored column-major unless the type is `#row_major`. The
+checker already emits matrix literal arguments in storage-slot order, so the
+existing array-literal path (zeroed alloca, per-element store, address as the
+value) applies unchanged. On top of that:
+
+- `lower_matrix_index_addr` lowers `m[i]` (a column, or a row for
+  `#row_major`) and `m[i, j]`, with the direct emitter's bounds checks,
+  including indexing through `^matrix` pointers.
+- `lower_matrix_binary` unrolls matrix+matrix (element-wise), matrix*matrix,
+  matrix*vector, vector*matrix and matrix*scalar for integer and f32/f64
+  elements. Matrix compound assignment (`m *= 2`) computes the binary result
+  and copies it back over the target; `-m` negates element-wise.
+- The `transpose`, `hadamard_product` and `outer_product` intrinsics
+  (`.Matrix_Transpose`, `.Matrix_Hadamard`, `.Matrix_Outer` checked node
+  kinds) unroll over the static dimensions, honouring majorness.
+- `Complex_Construct` also builds quaternions (memory objects stored
+  `[i, j, k, real]`, the direct emitter's layout), so `1 + 2i + 3j + 4k` no
+  longer falls back for quaternion128/256/64.
+
+Unmodeled shapes fall back with a precise reason rather than emitting a
+scalar instruction on an address: f16 or complex elements (`matrix operation
+on f16 elements`, `matrix operation on unsupported element type ...`),
+unsupported operators (`unsupported matrix binary operator: ...`), and unary
+`!`/`~` on aggregates.
+
+Verified against the official compiler on probe programs covering literal
+layout (raw storage via `transmute`), `m*m`, `m*v`, `v*m`, `m+m`, `m-m`,
+`m*scalar`, `scalar+m`, `m[i, j]`, `m[i]`, pointer indexing, `#row_major`
+matrices, transpose/hadamard/outer product, compound assignment, negation and
+quaternion construction: identical output on every line. Tests: the new
+`matrix_arith_lit` INTERP_CASES entry (differential - direct emitter vs the 3
+SSA configurations, zero fallbacks; the official compiler is the oracle for
+the checked values). Validation: `src/ir` 38/38, `src/backend/x64` 89/89.
+
+**By-value aggregates across the C ABI: foreign calls with struct arguments
+and struct results now select in the SSA backend.**
+
+`sel_call` used to reject any foreign argument or result whose
+`ir.value_class` was `.Pair_Int`, `.Pair_Float` or `.Mem`
+("foreign call argument/result of unsupported type"), so every procedure
+calling a C function that takes or returns a struct by value stayed on the
+direct emitter (raylib, sdl2, glfw and `core:c/libc`'s `div`/`ldiv`/`lldiv`
+all have such calls).
+
+**What changed.**
+
+- The rejection is gone. The layout was already the shared
+  `classify_arguments` (the same procedure the direct emitter calls, and
+  `is_foreign` does not change its decisions), so the ABI decisions match by
+  construction: integer/SSE eightbytes per aggregate word, whole-aggregate
+  stack spill when a bank is exhausted, natural stack alignment, the hidden
+  result pointer in RDI for returns larger than 16 bytes and `SSE + SSEUP` in
+  one XMM for 16-byte SIMD.
+- Aggregate arguments reuse the existing `.Mem` staging: each ABI eightbyte
+  is loaded from the value's address into a temp before the parallel
+  argument moves (so an argument's destination register cannot clobber
+  another argument's source address), then moved into its GP/XMM register or
+  stored to its outgoing stack slot; a stack aggregate over 256 bytes is one
+  `rep movsb` into the outgoing area. `Pair_Int`/`Pair_Float` arguments
+  (`i128`, `string`, `slice`, `any`, `complex128`) go through the same
+  per-word moves.
+- Aggregate results: a small aggregate arrives in rax:rdx/xmm0:xmm1 and is
+  reassembled into a temp object whose address is the result value. The
+  padding eightbyte of a `NO_CLASS` word is now stored as zero, like the
+  direct emitter does (an aligned 16-byte struct returning one field used to
+  leave 8 garbage bytes reachable through a transmute), and the temp object
+  is at least one eightbyte even for a zero-sized aggregate. A >16-byte
+  return goes through the hidden buffer (`call_multi` from `lower_call`'s
+  sret path; the C ABI and the Odin multi-out ABI both pass it first).
+- A by-value aggregate in a C variadic tail keeps its by-value type: the
+  lowered argument is an address (`^T`), so `lower_call` retags it with the
+  aggregate type through a `Copy` (`retag_aggregate`). The verifier's `Copy`
+  rule now uses `mem_type_match` (the same address-as-aggregate convention as
+  phi arms and returns), and `copy_prop` no longer unifies a `Copy` whose
+  operand and result types differ - it used to rewrite the argument back to
+  the `^T` value and the classifier saw a pointer (a `P2` struct went to one
+  integer register instead of two).
+
+**Tests.**
+
+- `tests/e2e.sh`: new `foreign_aggregate_abi` case. A C object provides
+  struct arguments and results in the integer bank (`P2`), SSE bank (`D2`),
+  mixed (`UD`), one-word (`U3`, `Pad`), stack-spilled by register exhaustion,
+  >16-byte stack arguments, hidden-pointer returns (`U24`, `U48`, a 512-byte
+  `Big` through `rep movsb`), 16-byte SIMD (`v4f`), a NO_CLASS padding
+  eightbyte checked by transmute, and two C variadic functions reading a
+  struct from `...`. The direct build must exit 0; the SSA build
+  (`-backend:ssa`, `ODINC_DEBUG_SSA=1`) must exit 0 *and* its log must
+  contain `ssa emit: run_cases`, so the case cannot silently pass by falling
+  back.
+- `src/ir/lower_test.odin` `PAIR_CASES` gained `foreign_struct_return`
+  (`libc.div`/`ldiv`/`lldiv`, 1- and 2-word struct returns from C) and
+  `foreign_variadic_struct` (a one-double struct through `snprintf`'s C
+  variadic tail). Both build and run under the direct emitter and SSA with
+  the linear-scan and spill allocators, comparing exits.
+- The existing `f16_c_abi_ssa` case now really exercises aggregate foreign
+  calls: its `Pair16`/`Trio`/`quaternion64` parameters and results used to be
+  direct-emitter work under an SSA build.
+
+**Validation.** `src/ir` 38/38, `src/backend/x64` 89/89. Full `tests/e2e.sh`:
+1072 passed, 1 failed - only `check_bst_under_150ms`, the load-flaky timing
+gate (`check` never emits code, so the backend cannot affect it).
+
+**Limitations (clean fallbacks, never wrong code).** An aggregate with a
+vector member (`SSEUP` beyond a whole 16-byte SIMD value) still fails with
+`SSEUP call argument`/`SSEUP call result`. Foreign multi-result calls (the C
+tuple return layout differs from the Odin result-buffer slots) are still
+rejected by the lowerer and stay on the direct emitter.
+
+### M8.95 evidence
+
 **By-value aggregates across the C ABI: foreign calls with struct arguments
 and struct results now select in the SSA backend.**
 
