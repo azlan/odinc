@@ -8913,6 +8913,60 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Wide bit sets under SSA: the same iteration checks, plus the cases the
+# direct emitter gets wrong (a wide set nested in a struct compared for
+# equality compares the whole backing storage, and switch dispatches on the
+# full set). The program is self-checking: a silent fallback to the direct
+# emitter would fail it.
+build_and_run_ssa bit_set_wide_ssa 42 'package main
+Key :: enum { A = 0, B = 63, C = 64, D = 200, E = 348 }
+Set :: bit_set[Key; [6]u64]
+W :: struct { s: Set, k: int }
+pick :: proc(s: Set) -> int {
+	switch s {
+	case {}:
+		return 10
+	case {.A, .E}:
+		return 20
+	case:
+		return 30
+	}
+}
+main :: proc() -> int {
+	set := Set{.A, .B, .C, .E}
+	if size_of(Set) != 48 { return 1 }
+	if !(.E in set) { return 2 }
+	if .D in set { return 3 }
+	n := 0
+	for k in set { n += 1 }
+	if n != 4 { return 4 }
+	w1 := W{Set{.A, .E}, 3}
+	w2 := W{Set{.A, .E}, 3}
+	w3 := W{Set{.A}, 3}
+	if w1 != w2 { return 5 }
+	if w1 == w3 { return 6 }
+	if pick(Set{}) != 10 { return 7 }
+	if pick(Set{.A, .E}) != 20 { return 8 }
+	if pick(Set{.B}) != 30 { return 9 }
+	u := set | Set{.D}
+	if .D not_in u || .A not_in u { return 11 }
+	i2 := set & Set{.A, .D}
+	if .A not_in i2 || .D in i2 { return 12 }
+	d := set - Set{.A}
+	if .A in d || .C not_in d { return 13 }
+	c := ~Set{}
+	if .A not_in c || .E not_in c { return 14 }
+	zero := Set{}
+	if ~c != zero { return 15 }
+	a := Set{.A}
+	if !(a <= set) || set <= a { return 16 }
+	cs := Set{.A}
+	cs |= Set{.B, .E}
+	cs &= Set{.B}
+	if cs != (Set{.B}) { return 17 }
+	return 42
+}'
+
 build_and_run swizzle_of_swizzle_assign 42 'package main
 main :: proc() -> int {
 	c := [3]int{0, 1, 2}

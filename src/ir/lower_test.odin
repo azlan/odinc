@@ -1127,6 +1127,75 @@ main :: proc() -> int {
 		0,
 	},
 	{
+		// Sets wider than 16 bytes are memory objects: their literals,
+		// membership, equality, algebra, complement (masked to named bits),
+		// orderings, iteration and compound assignment all lower to word
+		// loops over the backing storage.
+		"wide_bit_set_ops",
+		`package main
+Key :: enum { A = 0, B = 63, C = 64, D = 200, E = 348 }
+Set :: bit_set[Key; [6]u64]
+Num :: bit_set[5 ..< 130; [3]u64]
+Tail :: bit_set[0 ..< 150; [5]u32]
+count :: #force_no_inline proc(s: Set) -> int {
+	n := 0
+	for k in s {
+		_ = k
+		n += 1
+	}
+	return n
+}
+main :: proc() -> int {
+	set := Set{.A, .B, .C, .E}
+	if size_of(Set) != 48 { return 1 }
+	if !(.E in set) || .D in set { return 2 }
+	abcE := Set{.A, .B, .C, .E}
+	if set != abcE { return 3 }
+	u := set | Set{.D}
+	if .D not_in u || .A not_in u { return 4 }
+	i := set & Set{.A, .D}
+	if .A not_in i || .D in i { return 5 }
+	d := set - Set{.A}
+	if .A in d || .C not_in d { return 6 }
+	x := set ~ Set{.A, .D}
+	if .A in x || .D not_in x { return 7 }
+	c := ~Set{}
+	if .A not_in c || .E not_in c { return 8 }
+	if count(c) != 5 { return 9 }
+	if count(~set) != 1 { return 10 }
+	a := Set{.A}
+	if !(a <= set) || set <= a { return 11 }
+	if set < a { return 12 }
+	cs := Set{.A}
+	cs |= Set{.B, .E}
+	cs &= Set{.B}
+	b := Set{.B}
+	if cs != b { return 13 }
+	cs ~= Set{.C}
+	bc := Set{.B, .C}
+	if cs != bc { return 14 }
+	cs -= Set{.C}
+	if cs != b { return 15 }
+	n := 0
+	for k in set {
+		_ = k
+		n += 1
+	}
+	if n != 4 { return 16 }
+	n2 := Num{5, 69, 129}
+	tot := 0
+	for v in n2 { tot += v }
+	if tot != 203 { return 17 }
+	if 4 in n2 || 130 in n2 { return 18 }
+	t := Tail{0, 70, 149}
+	if 0 not_in t || 70 not_in t || 149 not_in t { return 19 }
+	if 1 in t || 71 in t { return 20 }
+	tc := ~t
+	if 0 in tc || 70 in tc || 1 not_in tc { return 21 }
+	return 42
+}`,
+		42,
+
 		// The overflow intrinsics return (wrapped value, did-overflow) for
 		// every integer width; unsigned add/sub/mul.
 		"overflow_add_sub_unsigned",
