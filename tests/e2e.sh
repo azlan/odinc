@@ -12612,6 +12612,26 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A call with an associated deferred procedure may not appear where it might
+# not be evaluated: the deferred call runs at scope exit regardless.
+expect_reject deferred_call_in_ternary "not allowed within ternary expressions" 'package main
+@(deferred_out = finish)
+start :: proc(x: int) -> int { return x }
+finish :: proc(_: int) {}
+main :: proc() {
+	flag := true
+	_ = start(1) if flag else 2
+}'
+
+expect_reject deferred_call_in_or_else "not allowed on the right-hand side of 'or_else'" 'package main
+@(deferred_out = finish)
+start :: proc(x: int) -> int { return x }
+finish :: proc(_: int) {}
+maybe :: proc(x: int) -> (int, bool) { return x, x > 0 }
+main :: proc() {
+	_ = maybe(1) or_else start(2)
+}'
+
 # @(deferred_out) runs at scope exit with the call's results,
 # @(deferred_in_out) with its inputs and results.
 build_and_run deferred_out_in_out 42 'package main

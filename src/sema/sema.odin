@@ -25526,6 +25526,16 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 				return nil
 			}
 		}
+		// A deferred procedure would run at the end of the scope, not where
+		// the ternary picks it, so the reference forbids it here.
+		if expr_contains_deferred_call(c, then_e) {
+			diag.add(c.diags, then_e.pos, "Procedure calls that have an associated deferred procedure are not allowed within ternary expressions")
+			return nil
+		}
+		if expr_contains_deferred_call(c, else_e) {
+			diag.add(c.diags, else_e.pos, "Procedure calls that have an associated deferred procedure are not allowed within ternary expressions")
+			return nil
+		}
 		result_type := then_e.type
 		if result_type != else_e.type {
 			if then_e.kind == .Nil_Literal && else_e.type != types.INVALID {
@@ -26362,6 +26372,16 @@ diag.add(c.diags, e.pos, "operator requires 'int' operands, got %s and %s", type
 			}
 			out.type = types.BOOL
 		case .LAnd, .LOr:
+			// The short-circuit may skip the call, but its deferred procedure
+			// would still run at the end of the scope.
+			if expr_contains_deferred_call(c, left) {
+				diag.add(c.diags, left.pos, "Procedure calls that have an associated deferred procedure are not allowed within logical binary expressions")
+				return nil
+			}
+			if expr_contains_deferred_call(c, right) {
+				diag.add(c.diags, right.pos, "Procedure calls that have an associated deferred procedure are not allowed within logical binary expressions")
+				return nil
+			}
 			if is_b8_type(&c.program.types, left.type) || is_b8_type(&c.program.types, right.type) {
 				if (left.type == types.BOOL || is_b8_type(&c.program.types, left.type)) && (right.type == types.BOOL || is_b8_type(&c.program.types, right.type)) {
 					out.type = left.type if is_b8_type(&c.program.types, left.type) else right.type
@@ -28633,6 +28653,10 @@ diag.add(c.diags, e.pos, "'or_return' error type %s is not returned by the enclo
 		fallback := check_expr(c, e.right, false)
 		c.expected_type = saved_exp_oe
 		if fallback == nil {
+			return nil
+		}
+		if expr_contains_deferred_call(c, fallback) {
+			diag.add(c.diags, fallback.pos, "Procedure calls that have an associated deferred procedure are not allowed on the right-hand side of 'or_else'")
 			return nil
 		}
 		if len(fallback.args) == 0 && (fallback.kind == .Array_Literal || fallback.kind == .Set_Literal || fallback.kind == .Struct_Literal) && types.is_integer(&c.program.types, value_type) {
@@ -39175,6 +39199,11 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 					ce := check_expr(c, av, false)
 					c.expected_type = saved_exp_sw
 					if ce == nil {
+						values_ok = false
+						break
+					}
+					if expr_contains_deferred_call(c, ce) {
+						diag.add(c.diags, av.pos, "Procedure calls that have an associated deferred procedure are not allowed within case clauses")
 						values_ok = false
 						break
 					}
