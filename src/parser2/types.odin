@@ -772,9 +772,11 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		n.b = min_field_align_expr
 		n.c = max_field_align_expr
 		// Keep the directives the official AST stores on the StructType node:
-		// the lowering maps them to ast.Type_Expr.struct_raw_union/struct_packed.
+		// the lowering maps them to ast.Type_Expr.struct_raw_union/struct_packed/
+		// struct_simple.
 		if is_raw_union { n.tags |= 1 }
 		if is_packed { n.tags |= 2 }
+		if is_simple { n.tags |= 4 }
 		return n
 
 	case .Token_union:

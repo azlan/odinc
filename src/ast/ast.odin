@@ -16,6 +16,7 @@ Type_Expr :: struct {
 	union_shared_nil: bool,
 	struct_raw_union: bool,
 	struct_packed: bool,
+	struct_simple: bool,
 	pos: int,
 	elem: ^Type_Expr,
 	key_elem: ^Type_Expr,
@@ -309,6 +310,7 @@ Struct_Decl :: struct {
 	privacy: Privacy,
 	is_raw_union: bool,
 	is_packed: bool,
+	is_simple: bool,
 	align_expr: ^Expr,
 	// `#min_field_align(N)` / `#max_field_align(N)`: clamp on every field's
 	// alignment (`#field_align` is the deprecated spelling of the minimum).

@@ -275,7 +275,7 @@ dump_type :: proc(d: ^Dump, t: ^ast.Type_Expr) {
 			if f.is_subtype { w(d, " subtype") }
 			if f.variadic { w(d, " variadic") }
 		}
-		w(d, "} raw=%v packed=%v", t.struct_raw_union, t.struct_packed)
+		w(d, "} raw=%v packed=%v simple=%v", t.struct_raw_union, t.struct_packed, t.struct_simple)
 	case .Anonymous_Union:
 		w(d, "{{")
 		for v, i in t.anon_variants {
@@ -535,6 +535,7 @@ dump_ast_file :: proc(f: ^ast.File) -> string {
 		if sd.privacy != .Public { w(&d, " private=%v", sd.privacy) }
 		if sd.is_raw_union { w(&d, " raw_union") }
 		if sd.is_packed { w(&d, " packed") }
+		if sd.is_simple { w(&d, " simple") }
 		if sd.poly_names != nil { w(&d, " poly=%v", sd.poly_names) }
 		w(&d, " fields [")
 		for p, i in sd.fields {

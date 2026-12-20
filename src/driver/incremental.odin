@@ -160,6 +160,7 @@ hash_type_expr_opt :: proc(fp: ^packages.Fingerprint, te: ^ast.Type_Expr) {
 	hash_bool(fp, te.union_shared_nil)
 	hash_bool(fp, te.struct_raw_union)
 	hash_bool(fp, te.struct_packed)
+	hash_bool(fp, te.struct_simple)
 	hash_bool(fp, te.is_sparse)
 	hash_bool(fp, te.bitset_inclusive)
 	hash_bool(fp, te.mat_row_major)

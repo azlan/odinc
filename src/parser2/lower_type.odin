@@ -175,6 +175,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 		te.anon_fields = lower_field_params(l, n.list)
 		te.struct_raw_union = n.tags & 1 != 0
 		te.struct_packed = n.tags & 2 != 0
+		te.struct_simple = n.tags & 4 != 0
 		declared_as := poly_param_names(l, n.a, true)
 		// A field may introduce its own poly parameter (`struct{x: $T, y: T}`)
 		// which the following fields can name: accumulate left to right.
