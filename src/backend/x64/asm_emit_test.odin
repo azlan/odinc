@@ -104,7 +104,62 @@ asm_emit_specials :: proc(t: ^testing.T) {
 	asm_test_bytes(t, []string{"lock xadd [%rdi], %rax"}, []u8{0xF0, 0x48, 0x0F, 0xC1, 0x07})
 	asm_test_bytes(t, []string{"lock cmpxchg [%rdi], %rcx"}, []u8{0xF0, 0x48, 0x0F, 0xB1, 0x0F})
 	asm_test_bytes(t, []string{"rep movsb"}, []u8{0xF3, 0xA4})
+	asm_test_bytes(t, []string{"crc32 %rax, %rcx"}, []u8{0xF2, 0x48, 0x0F, 0x38, 0xF1, 0xC1})
+	asm_test_bytes(t, []string{"crc32 %eax, %cl"}, []u8{0xF2, 0x0F, 0x38, 0xF0, 0xC1})
+	asm_test_bytes(t, []string{"pushf"}, []u8{0x66, 0x9C})
+	asm_test_bytes(t, []string{"pushfq"}, []u8{0x9C})
 	asm_test_bytes(t, []string{"cqo"}, []u8{0x48, 0x99})
+}
+
+@(test)
+asm_emit_sse :: proc(t: ^testing.T) {
+	// Scalar moves/arithmetic carry F3 (ss) / F2 (sd) mandatory prefixes.
+	asm_test_bytes(t, []string{"movss %xmm1, %xmm2"}, []u8{0xF3, 0x0F, 0x10, 0xCA})
+	asm_test_bytes(t, []string{"movsd %xmm1, %xmm2"}, []u8{0xF2, 0x0F, 0x10, 0xCA})
+	asm_test_bytes(t, []string{"addsd %xmm2, [%rax + 8]"}, []u8{0xF2, 0x0F, 0x58, 0x50, 0x08})
+	// Packed arithmetic/logic and moves.
+	asm_test_bytes(t, []string{"addps %xmm9, %xmm10"}, []u8{0x45, 0x0F, 0x58, 0xCA})
+	asm_test_bytes(t, []string{"pxor %xmm0, %xmm0"}, []u8{0x66, 0x0F, 0xEF, 0xC0})
+	asm_test_bytes(t, []string{"movaps %xmm3, %xmm4"}, []u8{0x0F, 0x28, 0xDC})
+	asm_test_bytes(t, []string{"movdqa %xmm1, [%rdi]"}, []u8{0x66, 0x0F, 0x6F, 0x0F})
+	// Conversions and GP<->XMM moves.
+	asm_test_bytes(t, []string{"cvtss2sd %xmm1, %xmm2"}, []u8{0xF3, 0x0F, 0x5A, 0xCA})
+	asm_test_bytes(t, []string{"cvtsi2sd %xmm1, %rax"}, []u8{0xF2, 0x48, 0x0F, 0x2A, 0xC8})
+	asm_test_bytes(t, []string{"movd %xmm1, %rax"}, []u8{0x66, 0x0F, 0x6E, 0xC8})
+	asm_test_bytes(t, []string{"movq %xmm1, %rax"}, []u8{0x66, 0x48, 0x0F, 0x6E, 0xC8})
+	asm_test_bytes(t, []string{"movq %xmm1, %xmm2"}, []u8{0xF3, 0x0F, 0x7E, 0xD1})
+	// Byte insert/extract with an immediate.
+	asm_test_bytes(t, []string{"pinsrb %xmm1, %rax, 3"}, []u8{0x66, 0x0F, 0x3A, 0x20, 0xC8, 0x03})
+	asm_test_bytes(t, []string{"pextrb %rax, %xmm1, 3"}, []u8{0x66, 0x0F, 0x3A, 0x14, 0xC8, 0x03})
+}
+
+@(test)
+asm_emit_vex :: proc(t: ^testing.T) {
+	// Three-operand VEX (3-byte form): dst, src1 (vvvv), src2.
+	asm_test_bytes(t, []string{"vaddps %xmm1, %xmm2, %xmm3"}, []u8{0xC4, 0xE1, 0x68, 0x58, 0xCB})
+	asm_test_bytes(t, []string{"vaddps %ymm1, %ymm2, %ymm3"}, []u8{0xC4, 0xE1, 0x6C, 0x58, 0xCB})
+	asm_test_bytes(t, []string{"vxorps %xmm8, %xmm9, %xmm10"}, []u8{0xC4, 0x41, 0x30, 0x57, 0xC2})
+	asm_test_bytes(t, []string{"vpxor %xmm1, %xmm2, %xmm3"}, []u8{0xC4, 0xE1, 0x69, 0xEF, 0xCB})
+	asm_test_bytes(t, []string{"vmovaps %ymm1, %ymm2"}, []u8{0xC4, 0xE1, 0x7C, 0x28, 0xCA})
+	asm_test_bytes(t, []string{"vzeroupper"}, []u8{0xC5, 0xF8, 0x77})
+}
+
+@(test)
+asm_emit_x87 :: proc(t: ^testing.T) {
+	asm_test_bytes(t, []string{"fld [%rax]:f32"}, []u8{0xD9, 0x00})
+	asm_test_bytes(t, []string{"fld [%rax]:f64"}, []u8{0xDD, 0x00})
+	asm_test_bytes(t, []string{"fstp [%rax]:f32"}, []u8{0xD9, 0x18})
+	asm_test_bytes(t, []string{"fstp [%rax]:f64"}, []u8{0xDD, 0x18})
+	asm_test_bytes(t, []string{"fild [%rax]:i16"}, []u8{0xDF, 0x00})
+	asm_test_bytes(t, []string{"fild [%rax]:i32"}, []u8{0xDB, 0x00})
+	asm_test_bytes(t, []string{"fistp [%rax]:i16"}, []u8{0xDF, 0x18})
+	asm_test_bytes(t, []string{"fadd [%rax]:f64"}, []u8{0xDC, 0x00})
+	asm_test_bytes(t, []string{"fsubp"}, []u8{0xDE, 0xE9})
+	asm_test_bytes(t, []string{"fsubrp"}, []u8{0xDE, 0xE1})
+	asm_test_bytes(t, []string{"fdivp"}, []u8{0xDE, 0xF9})
+	asm_test_bytes(t, []string{"fdivrp"}, []u8{0xDE, 0xF1})
+	asm_test_bytes(t, []string{"fld %st(1)"}, []u8{0xD9, 0xC1})
+	asm_test_bytes(t, []string{"fstp %st(1)"}, []u8{0xDD, 0xD9})
 }
 
 @(test)

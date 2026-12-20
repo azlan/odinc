@@ -9,9 +9,11 @@ package x64
 // and encodes the instructions with the shared Emitter.
 //
 // The supported subset is the integer/address core of the ISA used by
-// syscall, atomic, cpuid and rdtsc style code. Anything that cannot be encoded
-// emits UD2 so unsupported code faults loudly instead of silently running the
-// wrong instruction.
+// syscall, atomic, cpuid and rdtsc style code, plus the common SSE/AVX
+// scalar and packed forms (float and #simd operands marshal through
+// XMM/YMM registers) and the basic x87 memory/stack forms. Anything that
+// cannot be encoded emits UD2 so unsupported code faults loudly instead of
+// silently running the wrong instruction.
 
 import "core:fmt"
 
@@ -42,6 +44,9 @@ Asm_Operand :: struct {
 	is_xmm: bool,
 	xmm: Xmm,
 	is_cr: bool,
+	// x87 stack register st(i); `st` is the index.
+	is_st: bool,
+	st: u8,
 	// Immediate operand.
 	imm: i64,
 	// Memory operand: [base + index*scale + disp], or RIP-relative to a
@@ -180,26 +185,61 @@ asm_gpr_from_name :: proc(name: string) -> (Reg, u8, bool) {
 }
 
 @(private)
-asm_xmm_from_name :: proc(name: string) -> (Xmm, bool) {
+asm_simd_reg_from_name :: proc(name: string) -> (Xmm, u8, bool) {
 	n := name
 	if len(n) > 0 && n[0] == '%' {
 		n = n[1:]
 	}
-	if len(n) < 4 || n[0] != 'x' || n[1] != 'm' || n[2] != 'm' {
-		return .XMM0, false
+	width: u8
+	digits: string
+	if len(n) >= 4 && n[0] == 'x' && n[1] == 'm' && n[2] == 'm' {
+		width = 16
+		digits = n[3:]
+	} else if len(n) >= 4 && n[0] == 'y' && n[1] == 'm' && n[2] == 'm' {
+		width = 32
+		digits = n[3:]
+	} else {
+		return .XMM0, 0, false
 	}
-	digits := n[3:]
 	v := 0
 	for c in digits {
 		if c < '0' || c > '9' {
-			return .XMM0, false
+			return .XMM0, 0, false
 		}
 		v = v * 10 + int(c - '0')
 	}
 	if v > 15 {
-		return .XMM0, false
+		return .XMM0, 0, false
 	}
-	return Xmm(v), true
+	return Xmm(v), width, true
+}
+
+@(private)
+asm_xmm_from_name :: proc(name: string) -> (Xmm, bool) {
+	x, _, ok := asm_simd_reg_from_name(name)
+	return x, ok
+}
+
+@(private)
+asm_st_from_name :: proc(name: string) -> (u8, bool) {
+	n := name
+	if len(n) > 0 && n[0] == '%' {
+		n = n[1:]
+	}
+	if len(n) < 2 || n[0] != 's' || n[1] != 't' {
+		return 0, false
+	}
+	if len(n) == 2 {
+		return 0, true
+	}
+	rest := n[2:]
+	if len(rest) == 1 && rest[0] >= '0' && rest[0] <= '7' {
+		return rest[0] - '0', true
+	}
+	if len(rest) == 3 && rest[0] == '(' && rest[2] == ')' && rest[1] >= '0' && rest[1] <= '7' {
+		return rest[1] - '0', true
+	}
+	return 0, false
 }
 
 @(private)
@@ -380,6 +420,91 @@ asm_emit_mem :: proc(s: ^Asm_State, reg_field: u8, mem: Asm_Operand) {
 	} else if mod == 2 || (mod == 0 && (!has_base || (u8(mem.base) & 0x07) == 5)) {
 		emit_u32(e, u32(i32(disp)))
 	}
+}
+
+// asm_rm_reg_num returns the hardware number of a register operand, whether
+// it names a GPR or an XMM/YMM register.
+@(private)
+asm_rm_reg_num :: proc(op: Asm_Operand) -> u8 {
+	if op.is_xmm {
+		return u8(op.xmm)
+	}
+	return u8(op.reg)
+}
+
+// asm_emit_sse_rm emits a legacy SSE instruction: optional mandatory prefix,
+// REX (R from `reg_field`, X/B from the r/m operand), opcode bytes, then the
+// ModRM/SIB/displacement for `rm`. `reg_field` is a hardware register number
+// (GPR or XMM); `wide` sets REX.W.
+@(private)
+asm_emit_sse_rm :: proc(s: ^Asm_State, prefix: u8, reg_field: u8, rm: Asm_Operand, wide: bool, opcode: ..u8) {
+	e := s.e
+	if prefix != 0 {
+		append(&e.code, prefix)
+	}
+	rex_r := (reg_field & 0x08) != 0
+	rex_x := false
+	rex_b := false
+	if rm.kind == .Reg {
+		rex_b = (asm_rm_reg_num(rm) & 0x08) != 0
+	} else if rm.kind == .Mem {
+		if rm.has_base { rex_b = (u8(rm.base) & 0x08) != 0 }
+		if rm.has_index { rex_x = (u8(rm.index) & 0x08) != 0 }
+	}
+	asm_rex(s, wide, rex_r, rex_x, rex_b, false)
+	for b in opcode {
+		append(&e.code, b)
+	}
+	if rm.kind == .Reg {
+		append(&e.code, 0xC0 | ((reg_field & 0x07) << 3) | (asm_rm_reg_num(rm) & 0x07))
+	} else {
+		asm_emit_mem(s, reg_field, rm)
+	}
+}
+
+@(private)
+asm_emit_sse_rm_imm :: proc(s: ^Asm_State, prefix: u8, reg_field: u8, rm: Asm_Operand, wide: bool, imm: u8, opcode: ..u8) {
+	asm_emit_sse_rm(s, prefix, reg_field, rm, wide, ..opcode)
+	append(&s.e.code, imm)
+}
+
+// asm_emit_vex_rm emits a 3-byte-VEX instruction. `vex_map` is the opcode-map
+// selector (1 = 0F, 2 = 0F38, 3 = 0F3A), `pp` the mandatory-prefix selector
+// (0 none, 1 66, 2 F3, 3 F2). `dst` is the ModRM.reg operand; for three-
+// operand forms `src1` goes in VEX.vvvv, otherwise vvvv is all ones.
+@(private)
+asm_emit_vex_rm :: proc(s: ^Asm_State, vex_map: u8, w: bool, l: bool, pp: u8, dst: Xmm, src1: Xmm, has_src1: bool, rm: Asm_Operand, opcode: ..u8) {
+	e := s.e
+	r_bit := (u8(dst) >> 3) & 1
+	x_bit: u8 = 0
+	b_bit: u8 = 0
+	if rm.kind == .Reg {
+		b_bit = (asm_rm_reg_num(rm) >> 3) & 1
+	} else if rm.kind == .Mem {
+		if rm.has_index { x_bit = (u8(rm.index) >> 3) & 1 }
+		if rm.has_base { b_bit = (u8(rm.base) >> 3) & 1 }
+	}
+	byte2 := ((1 - r_bit) << 7) | ((1 - x_bit) << 6) | ((1 - b_bit) << 5) | (vex_map & 3)
+	vvvv: u8 = 0x0F
+	if has_src1 {
+		vvvv = (~u8(src1)) & 0x0F
+	}
+	byte3 := (u8(1 if w else 0) << 7) | (vvvv << 3) | (u8(1 if l else 0) << 2) | (pp & 3)
+	asm_put(e, 0xC4, byte2, byte3)
+	for b in opcode {
+		append(&e.code, b)
+	}
+	if rm.kind == .Reg {
+		append(&e.code, 0xC0 | ((u8(dst) & 7) << 3) | (asm_rm_reg_num(rm) & 0x07))
+	} else {
+		asm_emit_mem(s, u8(dst), rm)
+	}
+}
+
+@(private)
+asm_emit_vex_rm_imm :: proc(s: ^Asm_State, vex_map: u8, w: bool, l: bool, pp: u8, dst: Xmm, src1: Xmm, has_src1: bool, rm: Asm_Operand, imm: u8, opcode: ..u8) {
+	asm_emit_vex_rm(s, vex_map, w, l, pp, dst, src1, has_src1, rm, ..opcode)
+	append(&s.e.code, imm)
 }
 
 @(private)
@@ -669,8 +794,11 @@ asm_parse_register_operand :: proc(text: string) -> (Asm_Operand, bool) {
 	if r, w, ok := asm_gpr_from_name(text); ok {
 		return Asm_Operand{kind = .Reg, reg = r, width = w}, true
 	}
-	if x, ok := asm_xmm_from_name(text); ok {
-		return Asm_Operand{kind = .Reg, is_xmm = true, xmm = x, width = 16}, true
+	if x, w, ok := asm_simd_reg_from_name(text); ok {
+		return Asm_Operand{kind = .Reg, is_xmm = true, xmm = x, width = w}, true
+	}
+	if st, ok := asm_st_from_name(text); ok {
+		return Asm_Operand{kind = .Reg, is_st = true, st = st}, true
 	}
 	if cr, ok := asm_cr_from_name(text); ok {
 		return Asm_Operand{kind = .Reg, is_cr = true, reg = Reg(cr), width = 8}, true
@@ -872,6 +1000,586 @@ asm_parse_mem_term :: proc(s: ^Asm_State, mem: ^Asm_Operand, term: string, sign:
 }
 
 // ---------------------------------------------------------------------------
+// SSE / AVX / x87 dispatch
+// ---------------------------------------------------------------------------
+
+@(private)
+asm_is_xmm_reg :: proc(op: Asm_Operand) -> bool {
+	return op.kind == .Reg && op.is_xmm
+}
+
+@(private)
+asm_is_xmm_rm :: proc(op: Asm_Operand) -> bool {
+	return (op.kind == .Reg && op.is_xmm) || op.kind == .Mem
+}
+
+@(private)
+asm_is_gp_reg :: proc(op: Asm_Operand) -> bool {
+	return op.kind == .Reg && !op.is_xmm && !op.is_cr && !op.is_st
+}
+
+@(private)
+asm_is_256 :: proc(ops: []Asm_Operand) -> bool {
+	for op in ops {
+		if op.width == 32 {
+			return true
+		}
+	}
+	return false
+}
+
+// Legacy packed-integer opcode (0F map, 66 prefix) by mnemonic, shared by the
+// SSE2 and VEX (leading 'v') forms.
+@(private)
+asm_packed_int_opcode :: proc(mnemonic: string) -> (u8, bool) {
+	switch mnemonic {
+	case "paddb": return 0xFC, true
+	case "paddw": return 0xFD, true
+	case "paddd": return 0xFE, true
+	case "paddq": return 0xD4, true
+	case "psubb": return 0xF8, true
+	case "psubw": return 0xF9, true
+	case "psubd": return 0xFA, true
+	case "psubq": return 0xFB, true
+	case "pand":  return 0xDB, true
+	case "pandn": return 0xDF, true
+	case "por":   return 0xEB, true
+	case "pxor":  return 0xEF, true
+	case "pcmpeqb": return 0x74, true
+	case "pcmpeqw": return 0x75, true
+	case "pcmpeqd": return 0x76, true
+	case "pcmpgtb": return 0x64, true
+	case "pcmpgtw": return 0x65, true
+	case "pcmpgtd": return 0x66, true
+	}
+	return 0, false
+}
+
+// asm_dispatch_simd handles SSE/AVX/x87 mnemonics; returns false when the
+// mnemonic is not one of them (the caller then falls through to the integer
+// dispatch). A recognized mnemonic with bad operands emits UD2.
+@(private)
+asm_dispatch_simd :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand) -> bool {
+	// x87 zero-operand stack forms and constants.
+	if len(ops) == 0 {
+		switch mnemonic {
+		case "faddp":  asm_put(s.e, 0xDE, 0xC1); return true
+		case "fmulp":  asm_put(s.e, 0xDE, 0xC9); return true
+		case "fsubrp": asm_put(s.e, 0xDE, 0xE1); return true
+		case "fsubp":  asm_put(s.e, 0xDE, 0xE9); return true
+		case "fdivrp": asm_put(s.e, 0xDE, 0xF1); return true
+		case "fdivp":  asm_put(s.e, 0xDE, 0xF9); return true
+		case "fld1":   asm_put(s.e, 0xD9, 0xE8); return true
+		case "fldl2t": asm_put(s.e, 0xD9, 0xE9); return true
+		case "fldl2e": asm_put(s.e, 0xD9, 0xEA); return true
+		case "fldpi":  asm_put(s.e, 0xD9, 0xEB); return true
+		case "fldlg2": asm_put(s.e, 0xD9, 0xEC); return true
+		case "fldln2": asm_put(s.e, 0xD9, 0xED); return true
+		case "fldz":   asm_put(s.e, 0xD9, 0xEE); return true
+		case "fyl2x":  asm_put(s.e, 0xD9, 0xE1); return true
+		case "f2xm1":  asm_put(s.e, 0xD9, 0xF0); return true
+		case "fprem":  asm_put(s.e, 0xD9, 0xF8); return true
+		case "fincstp": asm_put(s.e, 0xD9, 0xF7); return true
+		case "fdecstp": asm_put(s.e, 0xD9, 0xF6); return true
+		case "fnop": asm_put(s.e, 0xD9, 0xD0); return true
+		case "finit", "fninit": asm_put(s.e, 0xDB, 0xE3); return true
+		case "vzeroupper": asm_put(s.e, 0xC5, 0xF8, 0x77); return true
+		case "vzeroall": asm_put(s.e, 0xC5, 0xFC, 0x77); return true
+		case "emms": asm_put(s.e, 0x0F, 0x77); return true
+		}
+		return false
+	}
+
+	// x87 forms.
+	{
+		x87_mem_op: u8 = 0
+		x87_mem_ext: u8 = 0
+		is_x87 := true
+		switch mnemonic {
+		case "fld":    x87_mem_op, x87_mem_ext = 0xD9, 0
+		case "fstp":   x87_mem_op, x87_mem_ext = 0xD9, 3
+		case "fst":    x87_mem_op, x87_mem_ext = 0xD9, 2
+		case "fild":   x87_mem_op, x87_mem_ext = 0xDB, 0
+		case "fistp":  x87_mem_op, x87_mem_ext = 0xDB, 3
+		case "fist":   x87_mem_op, x87_mem_ext = 0xDB, 2
+		case "fadd":   x87_mem_op, x87_mem_ext = 0xD8, 0
+		case "fmul":   x87_mem_op, x87_mem_ext = 0xD8, 1
+		case "fcom":   x87_mem_op, x87_mem_ext = 0xD8, 2
+		case "fcomp":  x87_mem_op, x87_mem_ext = 0xD8, 3
+		case "fsub":   x87_mem_op, x87_mem_ext = 0xD8, 4
+		case "fsubr":  x87_mem_op, x87_mem_ext = 0xD8, 5
+		case "fdiv":   x87_mem_op, x87_mem_ext = 0xD8, 6
+		case "fdivr":  x87_mem_op, x87_mem_ext = 0xD8, 7
+		case: is_x87 = false
+		}
+		if is_x87 {
+			if len(ops) == 2 && ops[0].kind == .Reg && ops[0].is_st && ops[1].kind == .Reg && ops[1].is_st && ops[1].st == 0 && x87_mem_op == 0xD8 {
+				asm_put(s.e, 0xDC, 0xC0 | (x87_mem_ext << 3) | ops[0].st)
+				return true
+			}
+			if len(ops) != 1 { asm_fail(s); return true }
+			op := ops[0]
+			if op.kind == .Reg && op.is_st {
+				// Register-stack forms (D8/DC/DE/D9/DD with mod=11).
+				switch mnemonic {
+				case "fld":  asm_put(s.e, 0xD9, 0xC0 | op.st)
+				case "fstp": asm_put(s.e, 0xDD, 0xD8 | op.st)
+				case "fst":  asm_put(s.e, 0xDD, 0xD0 | op.st)
+				case "fadd": asm_put(s.e, 0xD8, 0xC0 | op.st)
+				case "fmul": asm_put(s.e, 0xD8, 0xC8 | op.st)
+				case "fcom": asm_put(s.e, 0xD8, 0xD0 | op.st)
+				case "fcomp": asm_put(s.e, 0xD8, 0xD8 | op.st)
+				case "fsub": asm_put(s.e, 0xD8, 0xE0 | op.st)
+				case "fsubr": asm_put(s.e, 0xD8, 0xE8 | op.st)
+				case "fdiv": asm_put(s.e, 0xD8, 0xF0 | op.st)
+				case "fdivr": asm_put(s.e, 0xD8, 0xF8 | op.st)
+				case: asm_fail(s)
+				}
+				return true
+			}
+			if op.kind != .Mem { asm_fail(s); return true }
+			w := op.width
+			base := x87_mem_op
+			ext := x87_mem_ext
+			switch mnemonic {
+			case "fld", "fstp", "fst":
+				if w == 4 {
+					base = 0xD9
+				} else if w == 10 {
+					base = 0xDB
+					ext = 5 if mnemonic == "fld" else (7 if mnemonic == "fstp" else 6)
+				} else {
+					base = 0xDD
+				}
+			case "fild", "fistp", "fist":
+				if w == 2 {
+					base = 0xDF
+					ext = 0 if mnemonic == "fild" else (3 if mnemonic == "fistp" else 2)
+				} else if w == 8 {
+					base = 0xDF
+					ext = 5 if mnemonic == "fild" else (7 if mnemonic == "fistp" else 6)
+				} else {
+					base = 0xDB
+				}
+			case "fadd", "fmul", "fcom", "fcomp", "fsub", "fsubr", "fdiv", "fdivr":
+				base = 0xDC if w == 8 else 0xD8
+			}
+			asm_emit_sse_rm(s, 0, ext, op, false, base)
+			return true
+		}
+		// *p stack forms with an explicit st(i), and misc st(i) forms.
+		st_ext: u8 = 0
+		st_map: u8 = 0
+		switch mnemonic {
+		case "faddp":  st_map, st_ext = 0xDE, 0
+		case "fmulp":  st_map, st_ext = 0xDE, 1
+		case "fsubrp": st_map, st_ext = 0xDE, 4
+		case "fsubp":  st_map, st_ext = 0xDE, 5
+		case "fdivrp": st_map, st_ext = 0xDE, 6
+		case "fdivp":  st_map, st_ext = 0xDE, 7
+		case "fxch":   st_map, st_ext = 0xD9, 1
+		case "ffree":  st_map, st_ext = 0xDD, 0
+		case "fucomip": st_map, st_ext = 0xDF, 5
+		case "fcomip": st_map, st_ext = 0xDF, 6
+		}
+		if st_map != 0 {
+			if len(ops) == 1 && ops[0].kind == .Reg && ops[0].is_st {
+				asm_put(s.e, st_map, 0xC0 | (st_ext << 3) | ops[0].st)
+			} else if len(ops) == 2 && ops[0].kind == .Reg && ops[0].is_st && ops[1].kind == .Reg && ops[1].is_st && ops[1].st == 0 {
+				asm_put(s.e, st_map, 0xC0 | (st_ext << 3) | ops[0].st)
+			} else {
+				asm_fail(s)
+			}
+			return true
+		}
+		if mnemonic == "fadd" || mnemonic == "fmul" || mnemonic == "fsub" || mnemonic == "fsubr" || mnemonic == "fdiv" || mnemonic == "fdivr" {
+			// Two-operand st(i), st forms (DC map).
+			if len(ops) == 2 && ops[0].is_st && ops[1].is_st && ops[1].st == 0 {
+				ext2: u8 = 0
+				switch mnemonic {
+				case "fadd": ext2 = 0
+				case "fmul": ext2 = 1
+				case "fsub": ext2 = 4
+				case "fsubr": ext2 = 5
+				case "fdiv": ext2 = 6
+				case "fdivr": ext2 = 7
+				}
+				asm_put(s.e, 0xDC, 0xC0 | (ext2 << 3) | ops[0].st)
+				return true
+			}
+		}
+	}
+
+	// VEX forms (leading 'v'): three-operand FP arithmetic, packed-integer
+	// arithmetic, two-operand moves/sqrt and scalar move merges.
+	if len(mnemonic) > 1 && mnemonic[0] == 'v' {
+		rest := mnemonic[1:]
+		// Moves: vmovaps/vm ovupd/... and vmovss/vmovsd (2- or 3-operand).
+		move_load: u8 = 0
+		move_store: u8 = 0
+		move_pp: u8 = 0
+		is_move := true
+		switch rest {
+		case "movaps": move_load, move_store, move_pp = 0x28, 0x29, 0
+		case "movapd": move_load, move_store, move_pp = 0x28, 0x29, 1
+		case "movups": move_load, move_store, move_pp = 0x10, 0x11, 0
+		case "movupd": move_load, move_store, move_pp = 0x10, 0x11, 1
+		case "movdqa": move_load, move_store, move_pp = 0x6F, 0x7F, 1
+		case "movdqu": move_load, move_store, move_pp = 0x6F, 0x7F, 2
+		case "movss":  move_load, move_store, move_pp = 0x10, 0x11, 2
+		case "movsd":  move_load, move_store, move_pp = 0x10, 0x11, 3
+		case "movlps": move_load, move_store, move_pp = 0x12, 0x13, 0
+		case "movhps": move_load, move_store, move_pp = 0x16, 0x17, 0
+		case: is_move = false
+		}
+		if is_move {
+			l := asm_is_256(ops)
+			if len(ops) == 3 && (rest == "movss" || rest == "movsd") {
+				if asm_is_xmm_reg(ops[0]) && asm_is_xmm_reg(ops[1]) && asm_is_xmm_rm(ops[2]) {
+					asm_emit_vex_rm(s, 1, false, false, move_pp, ops[0].xmm, ops[1].xmm, true, ops[2], move_load)
+				} else { asm_fail(s) }
+				return true
+			}
+			if len(ops) == 2 && asm_is_xmm_reg(ops[0]) && asm_is_xmm_rm(ops[1]) {
+				asm_emit_vex_rm(s, 1, false, l, move_pp, ops[0].xmm, .XMM0, false, ops[1], move_load)
+			} else if len(ops) == 2 && ops[0].kind == .Mem && asm_is_xmm_reg(ops[1]) {
+				asm_emit_vex_rm(s, 1, false, l, move_pp, ops[1].xmm, .XMM0, false, ops[0], move_store)
+			} else { asm_fail(s) }
+			return true
+		}
+		// Three-operand FP arithmetic/logic and packed-integer arithmetic.
+		pp: u8 = 0
+		vex_op: u8 = 0
+		is_vex3 := true
+		suffix := ""
+		if len(rest) >= 2 {
+			suffix = rest[len(rest) - 2:]
+		}
+		base_name := rest
+		if len(rest) > 2 {
+			base_name = rest[:len(rest) - 2]
+		}
+		switch suffix {
+		case "ps": pp = 0
+		case "pd": pp = 1
+		case "ss": pp = 2
+		case "sd": pp = 3
+		case: is_vex3 = false
+		}
+		if is_vex3 {
+			switch base_name {
+			case "add": vex_op = 0x58
+			case "sub": vex_op = 0x5C
+			case "mul": vex_op = 0x59
+			case "div": vex_op = 0x5E
+			case "min": vex_op = 0x5D
+			case "max": vex_op = 0x5F
+			case "and": vex_op = 0x54
+			case "or": vex_op = 0x56
+			case "andn": vex_op = 0x55
+			case "xor": vex_op = 0x57
+			case: is_vex3 = false
+			}
+			// Scalar logic ops do not exist; only packed forms.
+			if is_vex3 && (suffix == "ss" || suffix == "sd") && (base_name == "and" || base_name == "or" || base_name == "andn" || base_name == "xor") {
+				is_vex3 = false
+			}
+		}
+		if is_vex3 && mnemonic == "vpxor" {
+			is_vex3 = false
+		}
+		if is_vex3 {
+			if len(ops) == 3 && asm_is_xmm_reg(ops[0]) && asm_is_xmm_reg(ops[1]) && asm_is_xmm_rm(ops[2]) {
+				l := asm_is_256(ops)
+				if (suffix == "ss" || suffix == "sd") && l { asm_fail(s); return true }
+				asm_emit_vex_rm(s, 1, false, l, pp, ops[0].xmm, ops[1].xmm, true, ops[2], vex_op)
+			} else { asm_fail(s) }
+			return true
+		}
+		if opcode_i, ok := asm_packed_int_opcode(rest); ok {
+			if len(ops) == 3 && asm_is_xmm_reg(ops[0]) && asm_is_xmm_reg(ops[1]) && asm_is_xmm_rm(ops[2]) {
+				asm_emit_vex_rm(s, 1, false, asm_is_256(ops), 1, ops[0].xmm, ops[1].xmm, true, ops[2], opcode_i)
+			} else { asm_fail(s) }
+			return true
+		}
+		// Two-operand VEX sqrt / ucomi / converts (packed forms).
+		{
+			vp: u8 = 0
+			vop: u8 = 0
+			vok := true
+			switch rest {
+			case "sqrtps": vp, vop = 0, 0x51
+			case "sqrtpd": vp, vop = 1, 0x51
+			case "ucomiss": vp, vop = 0, 0x2E
+			case "ucomisd": vp, vop = 1, 0x2E
+			case "comiss": vp, vop = 0, 0x2F
+			case "comisd": vp, vop = 1, 0x2F
+			case "cvtps2pd": vp, vop = 0, 0x5A
+			case "cvtpd2ps": vp, vop = 1, 0x5A
+			case "cvtps2dq": vp, vop = 1, 0x5B
+			case "cvttps2dq": vp, vop = 2, 0x5B
+			case "cvtdq2ps": vp, vop = 0, 0x5B
+			case: vok = false
+			}
+			if vok {
+				if len(ops) == 2 && asm_is_xmm_reg(ops[0]) && asm_is_xmm_rm(ops[1]) {
+					asm_emit_vex_rm(s, 1, false, asm_is_256(ops), vp, ops[0].xmm, .XMM0, false, ops[1], vop)
+				} else { asm_fail(s) }
+				return true
+			}
+		}
+		// Scalar sqrt / converts are three-operand VEX forms.
+		{
+			vp: u8 = 0
+			vop: u8 = 0
+			vok := true
+			switch rest {
+			case "sqrtss": vp, vop = 2, 0x51
+			case "sqrtsd": vp, vop = 3, 0x51
+			case "cvtss2sd": vp, vop = 2, 0x5A
+			case "cvtsd2ss": vp, vop = 3, 0x5A
+			case: vok = false
+			}
+			if vok {
+				if len(ops) == 3 && asm_is_xmm_reg(ops[0]) && asm_is_xmm_reg(ops[1]) && asm_is_xmm_rm(ops[2]) {
+					asm_emit_vex_rm(s, 1, false, false, vp, ops[0].xmm, ops[1].xmm, true, ops[2], vop)
+				} else if len(ops) == 2 && asm_is_xmm_reg(ops[0]) && asm_is_xmm_rm(ops[1]) {
+					asm_emit_vex_rm(s, 1, false, false, vp, ops[0].xmm, .XMM0, false, ops[1], vop)
+				} else { asm_fail(s) }
+				return true
+			}
+		}
+		// Unrecognized VEX mnemonic: fall through to UD2 in the caller.
+		return false
+	}
+
+	// Legacy SSE moves (load/store direction by operand kinds).
+	{
+		mv_load: u8 = 0
+		mv_store: u8 = 0
+		mv_prefix: u8 = 0
+		is_mv := true
+		switch mnemonic {
+		case "movss":  mv_load, mv_store, mv_prefix = 0x10, 0x11, 0xF3
+		case "movsd":  mv_load, mv_store, mv_prefix = 0x10, 0x11, 0xF2
+		case "movaps": mv_load, mv_store, mv_prefix = 0x28, 0x29, 0
+		case "movapd": mv_load, mv_store, mv_prefix = 0x28, 0x29, 0x66
+		case "movups": mv_load, mv_store, mv_prefix = 0x10, 0x11, 0
+		case "movupd": mv_load, mv_store, mv_prefix = 0x10, 0x11, 0x66
+		case "movdqa": mv_load, mv_store, mv_prefix = 0x6F, 0x7F, 0x66
+		case "movdqu": mv_load, mv_store, mv_prefix = 0x6F, 0x7F, 0xF3
+		case "movlps": mv_load, mv_store, mv_prefix = 0x12, 0x13, 0
+		case "movhps": mv_load, mv_store, mv_prefix = 0x16, 0x17, 0
+		case "movlhps": mv_load, mv_store, mv_prefix = 0x12, 0x12, 0
+		case: is_mv = false
+		}
+		if is_mv {
+			if len(ops) == 2 && asm_is_xmm_reg(ops[0]) && asm_is_xmm_rm(ops[1]) {
+				asm_emit_sse_rm(s, mv_prefix, u8(ops[0].xmm), ops[1], false, 0x0F, mv_load)
+			} else if len(ops) == 2 && ops[0].kind == .Mem && asm_is_xmm_reg(ops[1]) {
+				asm_emit_sse_rm(s, mv_prefix, u8(ops[1].xmm), ops[0], false, 0x0F, mv_store)
+			} else { asm_fail(s) }
+			return true
+		}
+	}
+
+	// Legacy SSE two-operand arithmetic/logic/converts: dst xmm, src xmm/mem.
+	{
+		prefix: u8 = 0
+		opcode: u8 = 0
+		is_sse2 := true
+		switch mnemonic {
+		case "addss": prefix, opcode = 0xF3, 0x58
+		case "addsd": prefix, opcode = 0xF2, 0x58
+		case "subss": prefix, opcode = 0xF3, 0x5C
+		case "subsd": prefix, opcode = 0xF2, 0x5C
+		case "mulss": prefix, opcode = 0xF3, 0x59
+		case "mulsd": prefix, opcode = 0xF2, 0x59
+		case "divss": prefix, opcode = 0xF3, 0x5E
+		case "divsd": prefix, opcode = 0xF2, 0x5E
+		case "minss": prefix, opcode = 0xF3, 0x5D
+		case "maxss": prefix, opcode = 0xF3, 0x5F
+		case "minsd": prefix, opcode = 0xF2, 0x5D
+		case "maxsd": prefix, opcode = 0xF2, 0x5F
+		case "sqrtss": prefix, opcode = 0xF3, 0x51
+		case "sqrtsd": prefix, opcode = 0xF2, 0x51
+		case "addps": prefix, opcode = 0, 0x58
+		case "addpd": prefix, opcode = 0x66, 0x58
+		case "subps": prefix, opcode = 0, 0x5C
+		case "subpd": prefix, opcode = 0x66, 0x5C
+		case "mulps": prefix, opcode = 0, 0x59
+		case "mulpd": prefix, opcode = 0x66, 0x59
+		case "divps": prefix, opcode = 0, 0x5E
+		case "divpd": prefix, opcode = 0x66, 0x5E
+		case "minps": prefix, opcode = 0, 0x5D
+		case "minpd": prefix, opcode = 0x66, 0x5D
+		case "maxps": prefix, opcode = 0, 0x5F
+		case "maxpd": prefix, opcode = 0x66, 0x5F
+		case "sqrtps": prefix, opcode = 0, 0x51
+		case "sqrtpd": prefix, opcode = 0x66, 0x51
+		case "andps": prefix, opcode = 0, 0x54
+		case "andpd": prefix, opcode = 0x66, 0x54
+		case "orps": prefix, opcode = 0, 0x56
+		case "orpd": prefix, opcode = 0x66, 0x56
+		case "andnps": prefix, opcode = 0, 0x55
+		case "andnpd": prefix, opcode = 0x66, 0x55
+		case "xorps": prefix, opcode = 0, 0x57
+		case "xorpd": prefix, opcode = 0x66, 0x57
+		case "cvtss2sd": prefix, opcode = 0xF3, 0x5A
+		case "cvtsd2ss": prefix, opcode = 0xF2, 0x5A
+		case "cvtps2pd": prefix, opcode = 0, 0x5A
+		case "cvtpd2ps": prefix, opcode = 0x66, 0x5A
+		case "cvttps2dq": prefix, opcode = 0xF3, 0x5B
+		case "cvtps2dq": prefix, opcode = 0x66, 0x5B
+		case "cvtdq2ps": prefix, opcode = 0, 0x5B
+		case "ucomiss": prefix, opcode = 0, 0x2E
+		case "ucomisd": prefix, opcode = 0x66, 0x2E
+		case "comiss": prefix, opcode = 0, 0x2F
+		case "comisd": prefix, opcode = 0x66, 0x2F
+		case: is_sse2 = false
+		}
+		if !is_sse2 {
+			if opcode_i, ok := asm_packed_int_opcode(mnemonic); ok {
+				prefix, opcode, is_sse2 = 0x66, opcode_i, true
+			}
+		}
+		if is_sse2 {
+			if len(ops) == 2 && asm_is_xmm_reg(ops[0]) && asm_is_xmm_rm(ops[1]) {
+				asm_emit_sse_rm(s, prefix, u8(ops[0].xmm), ops[1], false, 0x0F, opcode)
+			} else { asm_fail(s) }
+			return true
+		}
+	}
+
+	// GP <-> XMM moves and converts.
+	switch mnemonic {
+	case "movd", "movq":
+		wide := mnemonic == "movq"
+		if len(ops) == 2 && asm_is_xmm_reg(ops[0]) && !ops[1].is_st && (asm_is_gp_reg(ops[1]) || ops[1].kind == .Mem) {
+			if ops[1].kind == .Reg && ops[1].is_xmm { asm_fail(s); return true }
+			asm_emit_sse_rm(s, 0x66, u8(ops[0].xmm), ops[1], wide, 0x0F, 0x6E)
+		} else if len(ops) == 2 && asm_is_xmm_reg(ops[1]) && (asm_is_gp_reg(ops[0]) || ops[0].kind == .Mem) {
+			asm_emit_sse_rm(s, 0x66, u8(ops[1].xmm), ops[0], wide, 0x0F, 0x7E)
+		} else if len(ops) == 2 && asm_is_xmm_reg(ops[0]) && asm_is_xmm_reg(ops[1]) && wide {
+			// movq xmm, xmm: F3 0F 7E.
+			asm_emit_sse_rm(s, 0xF3, u8(ops[1].xmm), ops[0], false, 0x0F, 0x7E)
+		} else { asm_fail(s) }
+		return true
+	case "cvtsi2ss", "cvtsi2sd":
+		prefix: u8 = 0xF3 if mnemonic == "cvtsi2ss" else 0xF2
+		if len(ops) == 2 && asm_is_xmm_reg(ops[0]) && (asm_is_gp_reg(ops[1]) || ops[1].kind == .Mem) {
+			wide := ops[1].width == 8
+			asm_emit_sse_rm(s, prefix, u8(ops[0].xmm), ops[1], wide, 0x0F, 0x2A)
+		} else { asm_fail(s) }
+		return true
+	case "cvtss2si", "cvtsd2si", "cvttss2si", "cvttsd2si":
+		prefix: u8 = 0
+		opcode: u8 = 0x2D
+		switch mnemonic {
+		case "cvtss2si": prefix, opcode = 0xF3, 0x2D
+		case "cvtsd2si": prefix, opcode = 0xF2, 0x2D
+		case "cvttss2si": prefix, opcode = 0xF3, 0x2C
+		case "cvttsd2si": prefix, opcode = 0xF2, 0x2C
+		}
+		if len(ops) == 2 && asm_is_gp_reg(ops[0]) && asm_is_xmm_rm(ops[1]) {
+			wide := ops[0].width == 8
+			asm_emit_sse_rm(s, prefix, u8(ops[0].reg), ops[1], wide, 0x0F, opcode)
+		} else { asm_fail(s) }
+		return true
+	case "movmskps", "movmskpd":
+		prefix: u8 = 0x66 if mnemonic == "movmskpd" else 0
+		if len(ops) == 2 && asm_is_gp_reg(ops[0]) && asm_is_xmm_reg(ops[1]) {
+			asm_emit_sse_rm(s, prefix, u8(ops[0].reg), ops[1], false, 0x0F, 0x50)
+		} else { asm_fail(s) }
+		return true
+	case "pmovmskb":
+		if len(ops) == 2 && asm_is_gp_reg(ops[0]) && asm_is_xmm_reg(ops[1]) {
+			asm_emit_sse_rm(s, 0x66, u8(ops[0].reg), ops[1], false, 0x0F, 0xD7)
+		} else { asm_fail(s) }
+		return true
+	}
+
+	// Immediate forms: dst, src, imm8.
+	if len(ops) == 3 && ops[2].kind == .Imm {
+		imm := u8(ops[2].imm)
+		switch mnemonic {
+		case "pinsrb":
+			if asm_is_xmm_reg(ops[0]) && (asm_is_gp_reg(ops[1]) || ops[1].kind == .Mem) {
+				asm_emit_sse_rm_imm(s, 0x66, u8(ops[0].xmm), ops[1], false, imm, 0x0F, 0x3A, 0x20)
+			} else { asm_fail(s) }
+			return true
+		case "pextrb":
+			if asm_is_xmm_reg(ops[1]) && (asm_is_gp_reg(ops[0]) || ops[0].kind == .Mem) {
+				asm_emit_sse_rm_imm(s, 0x66, u8(ops[1].xmm), ops[0], false, imm, 0x0F, 0x3A, 0x14)
+			} else { asm_fail(s) }
+			return true
+		case "pinsrw":
+			if asm_is_xmm_reg(ops[0]) && (asm_is_gp_reg(ops[1]) || ops[1].kind == .Mem) {
+				asm_emit_sse_rm_imm(s, 0x66, u8(ops[0].xmm), ops[1], false, imm, 0x0F, 0xC4)
+			} else { asm_fail(s) }
+			return true
+		case "pextrw":
+			if asm_is_xmm_reg(ops[1]) && (asm_is_gp_reg(ops[0]) || ops[0].kind == .Mem) {
+				asm_emit_sse_rm_imm(s, 0x66, u8(ops[1].xmm), ops[0], false, imm, 0x0F, 0xC5)
+			} else { asm_fail(s) }
+			return true
+		case "pinsrd", "pinsrq":
+			if asm_is_xmm_reg(ops[0]) && (asm_is_gp_reg(ops[1]) || ops[1].kind == .Mem) {
+				asm_emit_sse_rm_imm(s, 0x66, u8(ops[0].xmm), ops[1], mnemonic == "pinsrq", imm, 0x0F, 0x3A, 0x22)
+			} else { asm_fail(s) }
+			return true
+		case "pextrd", "pextrq":
+			if asm_is_xmm_reg(ops[1]) && (asm_is_gp_reg(ops[0]) || ops[0].kind == .Mem) {
+				asm_emit_sse_rm_imm(s, 0x66, u8(ops[1].xmm), ops[0], mnemonic == "pextrq", imm, 0x0F, 0x3A, 0x16)
+			} else { asm_fail(s) }
+			return true
+		case "pshufd", "pshuflw", "pshufhw":
+			prefix: u8 = 0x66
+			if mnemonic == "pshuflw" { prefix = 0xF2 }
+			if mnemonic == "pshufhw" { prefix = 0xF3 }
+			if asm_is_xmm_reg(ops[0]) && asm_is_xmm_rm(ops[1]) {
+				asm_emit_sse_rm_imm(s, prefix, u8(ops[0].xmm), ops[1], false, imm, 0x0F, 0x70)
+			} else { asm_fail(s) }
+			return true
+		case "shufps", "shufpd", "cmpps", "cmppd", "cmpss", "cmpsd":
+			prefix: u8 = 0
+			opcode: u8 = 0xC6
+			switch mnemonic {
+			case "shufpd": prefix = 0x66
+			case "cmppd": prefix, opcode = 0x66, 0xC2
+			case "cmpps": opcode = 0xC2
+			case "cmpss": prefix, opcode = 0xF3, 0xC2
+			case "cmpsd": prefix, opcode = 0xF2, 0xC2
+			}
+			if asm_is_xmm_reg(ops[0]) && asm_is_xmm_rm(ops[1]) {
+				asm_emit_sse_rm_imm(s, prefix, u8(ops[0].xmm), ops[1], false, imm, 0x0F, opcode)
+			} else { asm_fail(s) }
+			return true
+		case "roundps", "roundpd", "blendps", "blendpd":
+			opcode: u8 = 0x08
+			switch mnemonic {
+			case "roundpd": opcode = 0x09
+			case "blendps": opcode = 0x0C
+			case "blendpd": opcode = 0x0D
+			}
+			if asm_is_xmm_reg(ops[0]) && asm_is_xmm_rm(ops[1]) {
+				asm_emit_sse_rm_imm(s, 0x66, u8(ops[0].xmm), ops[1], false, imm, 0x0F, 0x3A, opcode)
+			} else { asm_fail(s) }
+			return true
+		}
+	}
+
+	// Whole-register immediate shifts: psrldq/pslldq xmm, imm8.
+	if (mnemonic == "psrldq" || mnemonic == "pslldq") && len(ops) == 2 && asm_is_xmm_reg(ops[0]) && ops[1].kind == .Imm {
+		ext: u8 = 3 if mnemonic == "psrldq" else 7
+		asm_emit_sse_rm_imm(s, 0x66, ext, ops[0], false, u8(ops[1].imm), 0x0F, 0x73)
+		return true
+	}
+
+	return false
+}
+
+// ---------------------------------------------------------------------------
 // Instruction dispatch
 // ---------------------------------------------------------------------------
 
@@ -882,9 +1590,9 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 	// overlap with SSE and extension forms that take operands.
 	if len(ops) == 0 {
 		switch mnemonic {
-		case "movsb", "movsw", "movsd", "movsq", "stosb", "stosw", "stosd", "stosq",
-		     "lodsb", "lodsw", "lodsd", "lodsq", "scasb", "scasw", "scasd", "scasq",
-		     "cmpsb", "cmpsw", "cmpsd", "cmpsq":
+		case "movsb", "movsw", "movsd", "movsq", "movs", "stosb", "stosw", "stosd", "stosq", "stos",
+		     "lodsb", "lodsw", "lodsd", "lodsq", "lods", "scasb", "scasw", "scasd", "scasq", "scas",
+		     "cmpsb", "cmpsw", "cmpsd", "cmpsq", "cmps":
 			if prefix != 0 {
 				append(&e.code, prefix)
 			}
@@ -903,6 +1611,10 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 		} else {
 			asm_fail(s)
 		}
+		return
+	}
+
+	if asm_dispatch_simd(s, mnemonic, ops) {
 		return
 	}
 
@@ -1243,9 +1955,15 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 		asm_put(e, 0xF9)
 	case "cmc":
 		asm_put(e, 0xF5)
-	case "pushf", "pushfq":
+	case "pushf":
+		// Unsuffixed pushf is the 16-bit form (66 9C), as in the reference
+		// assembler's AT&T-style defaults; pushfq is the 64-bit form.
+		asm_put(e, 0x66, 0x9C)
+	case "pushfq":
 		asm_put(e, 0x9C)
-	case "popf", "popfq":
+	case "popf":
+		asm_put(e, 0x66, 0x9D)
+	case "popfq":
 		asm_put(e, 0x9D)
 	case "xgetbv":
 		asm_put(e, 0x0F, 0x01, 0xD0)
@@ -1269,19 +1987,32 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 		asm_put(e, 0x98)
 	case "cdqe":
 		asm_put(e, 0x48, 0x98)
-	case "movsb", "movsw", "movsd", "movsq":
+	case "movsb", "movsw", "movsd", "movsq", "movs":
 		if len(ops) == 0 {
 			asm_string_op(s, mnemonic)
 		} else {
 			asm_fail(s)
 		}
-	case "stosb", "stosw", "stosd", "stosq":
+	case "crc32":
+		// crc32 r32/r64, r/m8|16|32|64: F2 0F38 F0 (8-bit) / F1 (others).
+		// asm_emit_sse_rm gives the right REX.R (dst) and REX.B/X (src).
+		if len(ops) == 2 && asm_is_gp_reg(ops[0]) && (asm_is_gp_reg(ops[1]) || ops[1].kind == .Mem) {
+			sw := ops[1].width
+			op2: u8 = 0xF0 if sw == 1 else 0xF1
+			if sw == 2 {
+				asm_put(e, 0x66)
+			}
+			asm_emit_sse_rm(s, 0xF2, u8(ops[0].reg), ops[1], sw == 8, 0x0F, 0x38, op2)
+		} else {
+			asm_fail(s)
+		}
+	case "stosb", "stosw", "stosd", "stosq", "stos":
 		asm_string_op(s, mnemonic)
-	case "lodsb", "lodsw", "lodsd", "lodsq":
+	case "lodsb", "lodsw", "lodsd", "lodsq", "lods":
 		asm_string_op(s, mnemonic)
-	case "scasb", "scasw", "scasd", "scasq":
+	case "scasb", "scasw", "scasd", "scasq", "scas":
 		asm_string_op(s, mnemonic)
-	case "cmpsb", "cmpsw", "cmpsd", "cmpsq":
+	case "cmpsb", "cmpsw", "cmpsd", "cmpsq", "cmps":
 		if len(ops) == 0 {
 			asm_string_op(s, mnemonic)
 		} else {
@@ -1385,23 +2116,23 @@ asm_string_op :: proc(s: ^Asm_State, mnemonic: string) {
 	op: u8
 	w: u8 = 0
 	switch mnemonic {
-	case "movsb": op = 0xA4
+	case "movsb", "movs": op = 0xA4
 	case "movsw": op = 0xA5; w = 2
 	case "movsd": op = 0xA5
 	case "movsq": op = 0xA5; w = 8
-	case "stosb": op = 0xAA
+	case "stosb", "stos": op = 0xAA
 	case "stosw": op = 0xAB; w = 2
 	case "stosd": op = 0xAB
 	case "stosq": op = 0xAB; w = 8
-	case "lodsb": op = 0xAC
+	case "lodsb", "lods": op = 0xAC
 	case "lodsw": op = 0xAD; w = 2
 	case "lodsd": op = 0xAD
 	case "lodsq": op = 0xAD; w = 8
-	case "scasb": op = 0xAE
+	case "scasb", "scas": op = 0xAE
 	case "scasw": op = 0xAF; w = 2
 	case "scasd": op = 0xAF
 	case "scasq": op = 0xAF; w = 8
-	case "cmpsb": op = 0xA6
+	case "cmpsb", "cmps": op = 0xA6
 	case "cmpsw": op = 0xA7; w = 2
 	case "cmpsd": op = 0xA7
 	case "cmpsq": op = 0xA7; w = 8
@@ -1438,13 +2169,14 @@ asm_emit_mov :: proc(s: ^Asm_State, ops: []Asm_Operand) {
 		return
 	}
 
+	if (dst.kind == .Reg && dst.is_xmm) || (src.kind == .Reg && src.is_xmm) {
+		asm_emit_mov_xmm(s, dst, src)
+		return
+	}
+
 	width := asm_pick_width(ops)
 
 	if dst.kind == .Reg && src.kind == .Reg {
-		if dst.is_xmm || src.is_xmm {
-			asm_emit_mov_xmm(s, dst, src)
-			return
-		}
 		asm_emit_rm(s, width, u8(src.reg), dst, 0x88 + (1 if width != 1 else 0))
 	} else if dst.kind == .Reg && src.kind == .Mem {
 		asm_emit_rm(s, width, u8(dst.reg), src, 0x8A + (1 if width != 1 else 0))
@@ -1483,25 +2215,43 @@ asm_emit_mov :: proc(s: ^Asm_State, ops: []Asm_Operand) {
 
 @(private)
 asm_emit_mov_xmm :: proc(s: ^Asm_State, dst, src: Asm_Operand) {
-	e := s.e
-	if dst.kind == .Reg && src.kind == .Reg && dst.is_xmm && src.is_xmm {
-		// movaps xmm, xmm
-		asm_rex(s, false, (u8(dst.xmm) & 8) != 0, false, (u8(src.xmm) & 8) != 0, false)
-		asm_put(e, 0x0F, 0x28, 0xC0 | ((u8(dst.xmm) & 7) << 3) | (u8(src.xmm) & 7))
+	// xmm <- xmm/mem (loads), mem <- xmm (stores), xmm <-> GP (movd/movq).
+	if asm_is_xmm_reg(dst) && asm_is_xmm_rm(src) {
+		w := src.width if src.width != 0 else dst.width
+		switch w {
+		case 4:  asm_emit_sse_rm(s, 0xF3, u8(dst.xmm), src, false, 0x0F, 0x10)
+		case 8:  asm_emit_sse_rm(s, 0xF2, u8(dst.xmm), src, false, 0x0F, 0x10)
+		case 32: asm_emit_vex_rm(s, 1, false, true, 0, dst.xmm, .XMM0, false, src, 0x10)
+		case:    asm_emit_sse_rm(s, 0, u8(dst.xmm), src, false, 0x0F, 0x28)
+		}
 		return
 	}
-	if dst.kind == .Reg && dst.is_xmm && src.kind == .Reg && !src.is_xmm {
-		// movq xmm, r64
-		asm_put(e, 0x66)
-		asm_rex(s, true, (u8(dst.xmm) & 8) != 0, false, (u8(src.reg) & 8) != 0, false)
-		asm_put(e, 0x0F, 0x6E, 0xC0 | ((u8(dst.xmm) & 7) << 3) | (u8(src.reg) & 7))
+	if dst.kind == .Mem && asm_is_xmm_reg(src) {
+		w := dst.width if dst.width != 0 else src.width
+		switch w {
+		case 4:  asm_emit_sse_rm(s, 0xF3, u8(src.xmm), dst, false, 0x0F, 0x11)
+		case 8:  asm_emit_sse_rm(s, 0xF2, u8(src.xmm), dst, false, 0x0F, 0x11)
+		case 32: asm_emit_vex_rm(s, 1, false, true, 0, src.xmm, .XMM0, false, dst, 0x11)
+		case:    asm_emit_sse_rm(s, 0, u8(src.xmm), dst, false, 0x0F, 0x29)
+		}
 		return
 	}
-	if dst.kind == .Reg && !dst.is_xmm && src.kind == .Reg && src.is_xmm {
-		// movq r64, xmm
-		asm_put(e, 0x66)
-		asm_rex(s, true, (u8(src.xmm) & 8) != 0, false, (u8(dst.reg) & 8) != 0, false)
-		asm_put(e, 0x0F, 0x7E, 0xC0 | ((u8(src.xmm) & 7) << 3) | (u8(dst.reg) & 7))
+	if asm_is_xmm_reg(dst) && asm_is_gp_reg(src) {
+		w := src.width
+		if w == 4 {
+			asm_emit_sse_rm(s, 0x66, u8(dst.xmm), src, false, 0x0F, 0x6E)
+		} else if w == 8 {
+			asm_emit_sse_rm(s, 0x66, u8(dst.xmm), src, true, 0x0F, 0x6E)
+		} else { asm_fail(s) }
+		return
+	}
+	if asm_is_gp_reg(dst) && asm_is_xmm_reg(src) {
+		w := dst.width
+		if w == 4 {
+			asm_emit_sse_rm(s, 0x66, u8(src.xmm), dst, false, 0x0F, 0x7E)
+		} else if w == 8 {
+			asm_emit_sse_rm(s, 0x66, u8(src.xmm), dst, true, 0x0F, 0x7E)
+		} else { asm_fail(s) }
 		return
 	}
 	asm_fail(s)
@@ -1710,6 +2460,105 @@ asm_local_width :: proc(tt: ^types.Table, type_id: types.ID) -> u8 {
 	}
 }
 
+// asm_is_xmm_type reports whether values of this type marshal through an
+// XMM/YMM register in an asm template: scalar floats and vectors. Other
+// sizes fall back to the GP path.
+@(private)
+asm_is_xmm_type :: proc(tt: ^types.Table, type_id: types.ID) -> bool {
+	kind := types.kind_of(tt, type_id)
+	if kind != .F32 && kind != .F64 && kind != .Simd {
+		return false
+	}
+	switch types.size_of(tt, type_id) {
+	case 4, 8, 16, 32: return true
+	}
+	return false
+}
+
+@(private)
+asm_type_size_width :: proc(tt: ^types.Table, type_id: types.ID) -> u8 {
+	switch types.size_of(tt, type_id) {
+	case 1: return 1
+	case 2: return 2
+	case 4: return 4
+	case 8: return 8
+	case 16: return 16
+	case 32: return 32
+	case: return 8
+	}
+}
+
+@(private)
+asm_pick_free_xmm :: proc(used: []bool, prefer: Xmm) -> Xmm {
+	if !used[u8(prefer)] {
+		used[u8(prefer)] = true
+		return prefer
+	}
+	for i in 0 ..< 16 {
+		if !used[i] {
+			used[i] = true
+			return Xmm(i)
+		}
+	}
+	return prefer
+}
+
+@(private)
+asm_mem_rbp :: proc(disp: i32, width: u8) -> Asm_Operand {
+	return Asm_Operand{kind = .Mem, scale = 1, has_base = true, base = .RBP, disp = i64(disp), width = width}
+}
+
+// Load one xmm-class parameter from its frame slot.
+@(private)
+asm_load_param_xmm :: proc(s: ^Asm_State, pd: ^checked.Procedure, local: int, dst: Xmm, local_offsets: []int) {
+	size := types.size_of(s.tt, pd.locals[local].type)
+	disp := -i32(local_offsets[local])
+	mem := asm_mem_rbp(disp, u8(size))
+	switch size {
+	case 4:  asm_emit_sse_rm(s, 0xF3, u8(dst), mem, false, 0x0F, 0x10)
+	case 8:  asm_emit_sse_rm(s, 0xF2, u8(dst), mem, false, 0x0F, 0x10)
+	case 16: asm_emit_sse_rm(s, 0, u8(dst), mem, false, 0x0F, 0x10)
+	case 32: asm_emit_vex_rm(s, 1, false, true, 0, dst, .XMM0, false, mem, 0x10)
+	case:
+		mov_r64_m64(s.e, .RAX, .RBP, disp)
+		if size <= 4 {
+			movd_xmm_r32(s.e, dst, .RAX)
+		} else {
+			movq_xmm_r64(s.e, dst, .RAX)
+		}
+	}
+}
+
+// Store one xmm-class result to its named-result slot (or the multi-result
+// buffer when there is no local).
+@(private)
+asm_store_result_xmm :: proc(s: ^Asm_State, pd: ^checked.Procedure, p: ^Proc_Builder, ret_index: int, src: Xmm, local_offsets: []int) {
+	ret := pd.returns[ret_index]
+	size := types.size_of(s.tt, ret.type)
+	mem: Asm_Operand
+	if ret.local >= 0 {
+		mem = asm_mem_rbp(-i32(local_offsets[ret.local]), u8(size))
+	} else if p.is_multi_return {
+		mov_r64_m64(s.e, .RCX, .RBP, -i32(p.out_ptr_offset))
+		mem = Asm_Operand{kind = .Mem, scale = 1, has_base = true, base = .RCX, disp = i64(p.return_offsets[ret_index]), width = u8(size)}
+	} else {
+		return
+	}
+	switch size {
+	case 4:  asm_emit_sse_rm(s, 0xF3, u8(src), mem, false, 0x0F, 0x11)
+	case 8:  asm_emit_sse_rm(s, 0xF2, u8(src), mem, false, 0x0F, 0x11)
+	case 16: asm_emit_sse_rm(s, 0, u8(src), mem, false, 0x0F, 0x11)
+	case 32: asm_emit_vex_rm(s, 1, false, true, 0, src, .XMM0, false, mem, 0x11)
+	case:
+		if size <= 4 {
+			movd_r32_xmm(s.e, .RAX, src)
+		} else {
+			movq_r64_xmm(s.e, .RAX, src)
+		}
+		mov_m64_r64(s.e, mem.base, i32(mem.disp), .RAX)
+	}
+}
+
 @(private)
 asm_load_param :: proc(s: ^Asm_State, pd: ^checked.Procedure, local: int, dst: Reg, local_offsets: []int) {
 	e := s.e
@@ -1819,17 +2668,32 @@ asm_emit_procedure :: proc(p: ^Proc_Builder, pd: ^checked.Procedure, local_offse
 	defer delete(out_regs)
 	out_assigned := make([]bool, n_rets)
 	defer delete(out_assigned)
+	in_is_xmm := make([]bool, n_params)
+	defer delete(in_is_xmm)
+	in_xmms := make([]Xmm, n_params)
+	defer delete(in_xmms)
+	out_is_xmm := make([]bool, n_rets)
+	defer delete(out_is_xmm)
+	out_xmms := make([]Xmm, n_rets)
+	defer delete(out_xmms)
 	used := make([]bool, 16)
 	defer delete(used)
+	used_xmm := make([]bool, 16)
+	defer delete(used_xmm)
 
 	pool := [8]Reg{.RCX, .RDX, .RSI, .RDI, .R8, .R9, .R10, .R11}
 
-	// Explicitly pinned operands.
+	// Explicitly pinned operands (GP or XMM/YMM register).
 	for m in pd.asm_ins {
 		if m.is_scratch { continue }
 		idx := asm_find_param(pd, m.name)
 		if idx < 0 { continue }
-		if r, _, ok := asm_gpr_from_name(m.reg); ok {
+		if x, _, ok := asm_simd_reg_from_name(m.reg); ok {
+			in_xmms[idx] = x
+			in_is_xmm[idx] = true
+			in_assigned[idx] = true
+			used_xmm[u8(x)] = true
+		} else if r, _, ok := asm_gpr_from_name(m.reg); ok {
 			in_regs[idx] = r
 			in_assigned[idx] = true
 			used[u8(r)] = true
@@ -1838,7 +2702,12 @@ asm_emit_procedure :: proc(p: ^Proc_Builder, pd: ^checked.Procedure, local_offse
 	for m in pd.asm_outs {
 		idx := asm_find_return(pd, m.name)
 		if idx < 0 { continue }
-		if r, _, ok := asm_gpr_from_name(m.reg); ok {
+		if x, _, ok := asm_simd_reg_from_name(m.reg); ok {
+			out_xmms[idx] = x
+			out_is_xmm[idx] = true
+			out_assigned[idx] = true
+			used_xmm[u8(x)] = true
+		} else if r, _, ok := asm_gpr_from_name(m.reg); ok {
 			out_regs[idx] = r
 			out_assigned[idx] = true
 			used[u8(r)] = true
@@ -1851,29 +2720,54 @@ asm_emit_procedure :: proc(p: ^Proc_Builder, pd: ^checked.Procedure, local_offse
 		ri := asm_find_return(pd, m.pair)
 		if pi < 0 || ri < 0 { continue }
 		if in_assigned[pi] && !out_assigned[ri] {
+			out_is_xmm[ri] = in_is_xmm[pi]
+			out_xmms[ri] = in_xmms[pi]
 			out_regs[ri] = in_regs[pi]
 			out_assigned[ri] = true
 		} else if !in_assigned[pi] && out_assigned[ri] {
+			in_is_xmm[pi] = out_is_xmm[ri]
+			in_xmms[pi] = out_xmms[ri]
 			in_regs[pi] = out_regs[ri]
 			in_assigned[pi] = true
 		} else if !in_assigned[pi] && !out_assigned[ri] {
-			r := asm_pick_free(used, .RCX, pool[:])
-			in_regs[pi] = r
-			in_assigned[pi] = true
-			out_regs[ri] = r
-			out_assigned[ri] = true
+			if asm_is_xmm_type(s.tt, pd.locals[pi].type) || asm_is_xmm_type(s.tt, pd.returns[ri].type) {
+				x := asm_pick_free_xmm(used_xmm, .XMM0)
+				in_xmms[pi] = x
+				in_is_xmm[pi] = true
+				in_assigned[pi] = true
+				out_xmms[ri] = x
+				out_is_xmm[ri] = true
+				out_assigned[ri] = true
+			} else {
+				r := asm_pick_free(used, .RCX, pool[:])
+				in_regs[pi] = r
+				in_assigned[pi] = true
+				out_regs[ri] = r
+				out_assigned[ri] = true
+			}
 		}
 	}
-	// Remaining results default to RAX (then the pool).
+	// Remaining results default to RAX (then the pool); float/vector
+	// results take XMM registers.
 	for i in 0 ..< n_rets {
 		if out_assigned[i] { continue }
-		out_regs[i] = asm_pick_free(used, .RAX, pool[:])
+		if asm_is_xmm_type(s.tt, pd.returns[i].type) {
+			out_xmms[i] = asm_pick_free_xmm(used_xmm, .XMM0)
+			out_is_xmm[i] = true
+		} else {
+			out_regs[i] = asm_pick_free(used, .RAX, pool[:])
+		}
 		out_assigned[i] = true
 	}
 	// Remaining parameters take free registers.
 	for i in 0 ..< n_params {
 		if in_assigned[i] { continue }
-		in_regs[i] = asm_pick_free(used, .RCX, pool[:])
+		if asm_is_xmm_type(s.tt, pd.locals[i].type) {
+			in_xmms[i] = asm_pick_free_xmm(used_xmm, .XMM0)
+			in_is_xmm[i] = true
+		} else {
+			in_regs[i] = asm_pick_free(used, .RCX, pool[:])
+		}
 		in_assigned[i] = true
 	}
 
@@ -1882,29 +2776,61 @@ asm_emit_procedure :: proc(p: ^Proc_Builder, pd: ^checked.Procedure, local_offse
 	for i in 0 ..< n_params {
 		name := pd.locals[i].name
 		if name == "" || name == "_" { continue }
-		append(&s.bindings, Asm_Binding{
-			name = name,
-			reg = in_regs[i],
-			width = asm_local_width(s.tt, pd.locals[i].type),
-		})
+		if in_is_xmm[i] {
+			append(&s.bindings, Asm_Binding{
+				name = name,
+				reg = in_regs[i],
+				width = asm_type_size_width(s.tt, pd.locals[i].type),
+				is_xmm = true,
+				xmm = in_xmms[i],
+			})
+		} else {
+			append(&s.bindings, Asm_Binding{
+				name = name,
+				reg = in_regs[i],
+				width = asm_local_width(s.tt, pd.locals[i].type),
+			})
+		}
 	}
 	for i in 0 ..< n_rets {
 		name := pd.returns[i].name
 		if name == "" || name == "_" { continue }
-		append(&s.bindings, Asm_Binding{
-			name = name,
-			reg = out_regs[i],
-			width = asm_local_width(s.tt, pd.returns[i].type),
-		})
+		if out_is_xmm[i] {
+			append(&s.bindings, Asm_Binding{
+				name = name,
+				reg = out_regs[i],
+				width = asm_type_size_width(s.tt, pd.returns[i].type),
+				is_xmm = true,
+				xmm = out_xmms[i],
+			})
+		} else {
+			append(&s.bindings, Asm_Binding{
+				name = name,
+				reg = out_regs[i],
+				width = asm_local_width(s.tt, pd.returns[i].type),
+			})
+		}
 	}
 	for m in pd.asm_ins {
 		if !m.is_scratch { continue }
 		if m.reg != "" {
-			if rr, ww, ok := asm_gpr_from_name(m.reg); ok {
+			if x, ww, ok := asm_simd_reg_from_name(m.reg); ok {
+				used_xmm[u8(x)] = true
+				w := ww
+				if m.view_type != types.INVALID && asm_is_xmm_type(s.tt, m.view_type) {
+					w = asm_type_size_width(s.tt, m.view_type)
+				}
+				asm_set_binding(&s, Asm_Binding{name = m.name, width = w, is_xmm = true, xmm = x, is_scratch = true})
+			} else if rr, ww, ok := asm_gpr_from_name(m.reg); ok {
 				used[u8(rr)] = true
 				asm_set_binding(&s, Asm_Binding{name = m.name, reg = rr, width = ww, is_scratch = true})
 			}
 			// Otherwise it is a register view (`sd: u32 = s`), resolved below.
+			continue
+		}
+		if m.view_type != types.INVALID && asm_is_xmm_type(s.tt, m.view_type) {
+			x := asm_pick_free_xmm(used_xmm, .XMM0)
+			asm_set_binding(&s, Asm_Binding{name = m.name, width = asm_type_size_width(s.tt, m.view_type), is_xmm = true, xmm = x, is_scratch = true})
 			continue
 		}
 		r := asm_pick_free(used, .RCX, pool[:])
@@ -1928,9 +2854,20 @@ asm_emit_procedure :: proc(p: ^Proc_Builder, pd: ^checked.Procedure, local_offse
 			if b, ok := asm_find_binding(&s, m.reg); ok {
 				w := b.width
 				if m.view_type != types.INVALID {
-					w = asm_local_width(s.tt, m.view_type)
+					if b.is_xmm && asm_is_xmm_type(s.tt, m.view_type) {
+						w = asm_type_size_width(s.tt, m.view_type)
+					} else if !b.is_xmm {
+						w = asm_local_width(s.tt, m.view_type)
+					}
 				}
 				append(&s.bindings, Asm_Binding{name = m.name, reg = b.reg, width = w, is_xmm = b.is_xmm, xmm = b.xmm})
+				progress = true
+			} else if x, ww, ok := asm_simd_reg_from_name(m.reg); ok {
+				w := ww
+				if m.view_type != types.INVALID && asm_is_xmm_type(s.tt, m.view_type) {
+					w = asm_type_size_width(s.tt, m.view_type)
+				}
+				append(&s.bindings, Asm_Binding{name = m.name, width = w, is_xmm = true, xmm = x})
 				progress = true
 			} else if r, w, ok := asm_gpr_from_name(m.reg); ok {
 				if m.view_type != types.INVALID {
@@ -2005,6 +2942,11 @@ asm_emit_procedure :: proc(p: ^Proc_Builder, pd: ^checked.Procedure, local_offse
 	// rax as scratch cannot clobber a live input.
 	for pass in 0 ..< 2 {
 		for i in 0 ..< n_params {
+			if in_is_xmm[i] {
+				if pass == 1 { continue }
+				asm_load_param_xmm(&s, pd, i, in_xmms[i], local_offsets)
+				continue
+			}
 			is_rax := in_regs[i] == .RAX
 			if pass == 0 && is_rax { continue }
 			if pass == 1 && !is_rax { continue }
@@ -2050,7 +2992,11 @@ asm_emit_procedure :: proc(p: ^Proc_Builder, pd: ^checked.Procedure, local_offse
 
 	// Store results.
 	for i in 0 ..< n_rets {
-		asm_store_result(&s, pd, p, i, out_regs[i], local_offsets)
+		if out_is_xmm[i] {
+			asm_store_result_xmm(&s, pd, p, i, out_xmms[i], local_offsets)
+		} else {
+			asm_store_result(&s, pd, p, i, out_regs[i], local_offsets)
+		}
 	}
 
 	// Restore preserved registers.
