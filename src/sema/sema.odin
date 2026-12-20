@@ -26466,6 +26466,11 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 		return out
 
 	case .Array_Literal:
+		// The literal's own type expression can contain `type_of(value)`
+		// operands (e.g. `[?]struct{ state: type_of(S{}._state) }{...}`):
+		// prime them against the live scope before resolving it.
+		ste_al_lit := scoped_type_expr_begin(c, e.type_expr)
+		defer scoped_type_expr_end(c, &ste_al_lit)
 		// Const declarations (and other speculative parses) tag every
 		// `Type{...}` literal as Array_Literal. Named struct/map/bit_set/
 		// union types must go through Struct_Literal handling instead;
