@@ -12144,6 +12144,17 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 				}
 				if !in_template {
 					keep_runtime = true
+				} else if param.type_expr.kind == .Polymorphic {
+					// `$f: $F` is a VALUE parameter whose type is polymorphic:
+					// keep it unless the argument was a type itself.
+					for pn_k, pi_k in tmpl.poly_names {
+						if pn_k == param.name[1:] {
+							if pi_k >= len(bounds_in) || bounds_in[pi_k] != types.TYPEID {
+								keep_runtime = true
+							}
+							break
+						}
+					}
 				}
 			}
 			if !keep_runtime {
@@ -26774,6 +26785,13 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						} else if explicit_typeid {
 							counts_p = true
 						}
+					} else if dp.type_expr == nil {
+						// A bare $F is bound from an argument value: it is a
+						// runtime parameter in both passes.
+						counts_p = true
+					} else if dp.type_expr.kind == .Polymorphic {
+						// `$f: $F` is a value parameter of a polymorphic type.
+						counts_p = true
 					} else if explicit_typeid {
 						counts_p = true
 					}
@@ -27114,6 +27132,9 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								if tid_na, tid_na_ok := type_id_from_name(&c.program.types, param_na2.type_expr.name); tid_na_ok && (types.is_integer(&c.program.types, tid_na) || types.is_enum(&c.program.types, tid_na) || tid_na == types.BOOL) {
 									consumes_na = true
 								}
+							} else if param_na2.type_expr != nil && param_na2.type_expr.kind == .Polymorphic {
+								// `$f: $F` is a value parameter of a polymorphic type.
+								consumes_na = true
 							}
 						} else {
 							consumes_na = true
@@ -27211,6 +27232,8 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 									}
 								} else if param2.type_expr != nil && param2.type_expr.kind == .Procedure {
 									consumes2 = true
+								} else if param2.type_expr != nil && param2.type_expr.kind == .Polymorphic {
+									consumes2 = true
 								} else if param2.type_expr == nil {
 									consumes2 = true
 								}
@@ -27245,22 +27268,41 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						continue
 					}
 					if len(param.name) > 0 && param.name[0] == '$' {
-						if !explicit_typeid && param.type_expr == nil && arg_cursor < len(checked_args) {
+						if !explicit_typeid && (param.type_expr == nil || param.type_expr.kind == .Polymorphic) && arg_cursor < len(checked_args) {
 							aval_t := checked_args[arg_cursor]
-							if aval_t.type != types.INVALID {
+							bind_name := param.name[1:]
+							if param.type_expr != nil {
+								bind_name = param.type_expr.name
+							}
+							if aval_t != nil && aval_t.type != types.INVALID {
 								for pn_t, pi_t in tmpl.poly_names {
-									if pn_t == param.name[1:] {
+									if pn_t == bind_name || pn_t == param.name[1:] {
 										if bounds[pi_t] == types.INVALID {
 											bounds[pi_t] = aval_t.type
 										}
-										break
+									}
+								}
+								if param.type_expr != nil && aval_t.kind == .Proc_Value {
+									// `$f: $F` given a procedure value: record the
+									// procedure under f so the candidate counts
+									// as fully bound (f stays a runtime param).
+									proc_name_pp := sorted_raw_args[arg_cursor].name
+									if aval_t.callee >= 0 && aval_t.callee < len(c.program.procs) {
+										proc_name_pp = c.program.procs[aval_t.callee].name
+									}
+									if proc_name_pp != "" {
+										sb_exists_pp := false
+										for sb_pp in string_bounds { if sb_pp.name == param.name { sb_exists_pp = true } }
+										if !sb_exists_pp {
+											append_fast(&string_bounds, String_Bound{name = param.name, value = proc_name_pp})
+										}
 									}
 								}
 							}
 							arg_cursor += 1
 							continue
 						}
-						if explicit_typeid && arg_cursor < len(e.args) {
+						if explicit_typeid && arg_cursor < len(e.args) && !(param.type_expr != nil && (param.type_expr.kind == .Procedure || param.type_expr.kind == .Polymorphic)) {
 							scratch_t2: diag.List
 							bound_tid2, bound_ok2 := resolve_type_arg(&c.program.types, sorted_raw_args[arg_cursor], &scratch_t2, "typeid argument")
 							diag.destroy(&scratch_t2)
