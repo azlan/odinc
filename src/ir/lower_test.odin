@@ -1800,6 +1800,46 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// @(deferred_in) calls run their paired procedure at scope exit: the
+		// SSA lowering used to drop it entirely, so a locked mutex was never
+		// unlocked.
+		"deferred_in_scope_exit",
+		`package main
+held: int
+
+acquire :: proc() -> bool {
+	held += 1
+	return true
+}
+
+release :: proc() {
+	held -= 1
+}
+
+@(deferred_in=release)
+guard :: proc() -> bool {
+	return acquire()
+}
+
+use :: #force_no_inline proc() -> int {
+	guard()
+	if held != 1 { return 1 }
+	for i in 0 ..< 3 {
+		guard()
+		if held != 2 { return 2 }
+		break
+	}
+	if held != 1 { return 3 }
+	return 42
+}
+
+main :: proc() -> int {
+	if use() != 42 { return 1 }
+	if held != 0 { return 2 }
+	return 42
+}`,
+	},
+	{
 		// `or_else` takes the first result of a multi-result call when its
 		// trailing ok/error result says success, else the fallback; a failed
 		// type assertion is the other form.

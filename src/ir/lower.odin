@@ -140,6 +140,11 @@ Lowerer :: struct {
 	loops:      [dynamic]Loop_Target,
 	// Active defer statements (compile-time stack, mirroring Proc_Builder's).
 	defers:     [dynamic]^checked.Stmt,
+	// Deferred entries registered by an @(deferred_in) call (e.g. the
+	// mutex_unlock of sync.mutex_guard), keyed by their synthetic defer stmt:
+	// the call's argument values are captured at the call site and replayed
+	// on every exit path.
+	deferred_calls: map[^checked.Stmt]Deferred_Call,
 	// Fallthrough target of the case body currently being lowered
 	// (INVALID_BLOCK outside a switch case).
 	fallthrough_bb: Block_ID,
@@ -187,8 +192,62 @@ lower_failf :: proc(l: ^Lowerer, format: string, args: ..any) {
 // need the compile-time list). The IR CFG is linear per path, so a scope that
 // already terminated merely truncates its deferred entries.
 
+// Deferred_Call is the captured call of an @(deferred_in) procedure: the
+// callee and its already-evaluated argument values.
+@(private)
+Deferred_Call :: struct {
+	callee: int,
+	args:   []Value_ID,
+}
+
+// lower_deferred_call replays a captured deferred call on one exit path.
+@(private)
+lower_deferred_call :: proc(l: ^Lowerer, dc: Deferred_Call) {
+	target := &l.program.procs[dc.callee]
+	has_context := target.has_context
+	args := make([]Value_ID, len(dc.args) + (1 if has_context else 0))
+	defer delete(args)
+	copy(args, dc.args)
+	if has_context {
+		ctx := context_value(l)
+		if ctx == INVALID_VALUE {
+			lower_fail(l, "deferred call needs a context this procedure has none for")
+			return
+		}
+		args[len(dc.args)] = ctx
+	}
+	callee_v := proc_addr(&l.b, types.RAWPTR, dc.callee)
+	ret_types := make([]types.ID, len(target.returns))
+	defer delete(ret_types)
+	for r, i in target.returns {
+		ret_types[i] = r.type
+	}
+	if len(ret_types) == 1 && proc_type_uses_sret(l.tt, ret_types[0]) {
+		buf := alloca_object(l, ret_types[0])
+		call_multi(&l.b, callee_v, args, buf)
+		return
+	}
+	if len(ret_types) > 1 {
+		buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
+		call_multi(&l.b, callee_v, args, buf)
+		return
+	}
+	ret_type: types.ID = types.INVALID
+	if len(target.returns) == 1 {
+		ret_type = target.returns[0].type
+	}
+	if types.kind_of(l.tt, ret_type) == .Void {
+		ret_type = types.INVALID
+	}
+	_ = call(&l.b, callee_v, args, ret_type)
+}
+
 @(private)
 lower_defer_stmt :: proc(l: ^Lowerer, d: ^checked.Stmt) {
+	if dc, is_deferred_call := l.deferred_calls[d]; is_deferred_call {
+		lower_deferred_call(l, dc)
+		return
+	}
 	if d.expr != nil {
 		_ = lower_expr(l, d.expr)
 		return
@@ -316,6 +375,14 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 	defer delete(l.loops)
 	defer delete(l.defers)
 	defer delete(l.unsupported_seen)
+	l.deferred_calls = make(map[^checked.Stmt]Deferred_Call)
+	defer {
+		for k, v in l.deferred_calls {
+			delete(v.args)
+			free(k)
+		}
+		delete(l.deferred_calls)
+	}
 	for &a in l.local_addr {
 		a = INVALID_VALUE
 	}
@@ -2696,18 +2763,37 @@ lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	} else if e.kind == .Or_Continue {
 		action = 3
 	}
-	if left.kind == .Call && left.callee >= 0 && left.callee < len(l.program.procs) {
-		callee := &l.program.procs[left.callee]
-		nret := len(callee.returns)
+	// Result types of a call, direct or through a procedure value.
+	call_rets: []types.ID
+	call_rets_owned := false
+	if left.kind == .Call {
+		if left.callee >= 0 && left.callee < len(l.program.procs) {
+			callee_rets := l.program.procs[left.callee].returns
+			call_rets = make([]types.ID, len(callee_rets))
+			for r, i in callee_rets {
+				call_rets[i] = r.type
+			}
+			call_rets_owned = true
+		} else {
+			pd := types.proc_data(tt, left.left.type)
+			if pd.is_variadic {
+				lower_fail(l, "or_* on an indirect variadic call")
+				return INVALID_VALUE
+			}
+			call_rets = pd.returns[:]
+		}
+	}
+	if call_rets != nil {
+		defer if call_rets_owned {
+			delete(call_rets)
+		}
+		nret := len(call_rets)
 		if nret == 0 {
 			lower_fail(l, "or_* on a call with no results")
 			return INVALID_VALUE
 		}
 		if nret > 1 {
-			if left.callee >= 0 && len(callee.returns) != nret {
-				return INVALID_VALUE
-			}
-			if !allows_or_multi_return(l, callee) {
+			if !allows_or_multi_return(l, call_rets) {
 				lower_fail(l, "or_* on an unsupported multi-return call")
 				return INVALID_VALUE
 			}
@@ -2718,22 +2804,21 @@ lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			cursor := 0
 			first_off := 0
 			last_off := 0
-			err_type := callee.returns[nret - 1].type
-			for r, i in callee.returns {
-				off := multi_return_slot_offset(tt, r.type, &cursor)
+			err_type := call_rets[nret - 1]
+			for rt, i in call_rets {
+				off := multi_return_slot_offset(tt, rt, &cursor)
 				if i == 0 {
 					first_off = off
 				}
 				if i == nret - 1 {
 					last_off = off
-					err_type = r.type
+					err_type = rt
 				}
 			}
 			err_val := slot_value(l, buf, last_off, err_type)
 			result_val := INVALID_VALUE
 			if e.type != types.INVALID && types.kind_of(tt, e.type) != .Void {
-				res_type := callee.returns[0].type
-				result_val = slot_value(l, buf, first_off, res_type)
+				result_val = slot_value(l, buf, first_off, call_rets[0])
 			}
 			lower_or_check(l, err_type, err_val, e.or_index, action, e.label)
 			return result_val
@@ -2743,8 +2828,7 @@ lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if l.failed {
 			return INVALID_VALUE
 		}
-		err_type := callee.returns[0].type
-		lower_or_check(l, err_type, err_val, e.or_index, action, e.label)
+		lower_or_check(l, call_rets[0], err_val, e.or_index, action, e.label)
 		return INVALID_VALUE
 	}
 	if left.kind == .Atomic && left.or_index == 6 {
@@ -2878,16 +2962,16 @@ lower_or_else :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 // included - it is read through a pointer to the result buffer). Every other
 // result becomes a value, so it keeps the strict check.
 @(private)
-allows_or_multi_return :: proc(l: ^Lowerer, callee: ^checked.Procedure) -> bool {
-	if len(callee.returns) == 0 {
+allows_or_multi_return :: proc(l: ^Lowerer, rets: []types.ID) -> bool {
+	if len(rets) == 0 {
 		return false
 	}
-	last := len(callee.returns) - 1
-	for r, i in callee.returns {
+	last := len(rets) - 1
+	for rt, i in rets {
 		if i == last {
 			continue
 		}
-		#partial switch value_class(l.tt, r.type) {
+		#partial switch value_class(l.tt, rt) {
 		case .Int, .Float, .Pair_Int, .Pair_Float:
 		case:
 			return false
@@ -7472,6 +7556,25 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 		args[len(e.args)] = ctx
+	}
+	if !indirect {
+		callee := &l.program.procs[e.callee]
+		if callee.deferred_kind != .None {
+			// @(deferred_in)-style call: register the paired procedure with
+			// the argument values captured here, to run at scope exit.
+			if callee.deferred_kind != .In || callee.deferred_proc < 0 || callee.deferred_proc >= len(l.program.procs) {
+				lower_failf(l, "unsupported deferred call kind (%s)", callee.name)
+				return INVALID_VALUE
+			}
+			target := &l.program.procs[callee.deferred_proc]
+			n := min(len(e.args), target.param_count)
+			saved := make([]Value_ID, n)
+			copy(saved, args[:n])
+			key := new(checked.Stmt)
+			key.kind = .Defer
+			l.deferred_calls[key] = Deferred_Call{callee = callee.deferred_proc, args = saved}
+			append(&l.defers, key)
+		}
 	}
 	callee_v: Value_ID
 	if indirect {

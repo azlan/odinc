@@ -616,6 +616,31 @@ self-host chain gen1 -> gen2 -> gen3 with `gen2 == gen3` byte-identical, and
 gen2 checks a one-procedure program and builds/runs bst under SSA; full suite
 all unit packages green, e2e 954 passed (the bst timing gate is load-flaky).
 
+### M8.76 evidence
+
+**`@(deferred_in)` calls.**
+
+- The SSA lowering never registered the paired procedure of an
+  `@(deferred_in=...)` call (the direct emitter does), so an SSA-emitted
+  procedure calling e.g. `sync.mutex_guard(&m)` locked the mutex and never
+  unlocked it: the second allocation through a `mem.Tracking_Allocator`
+  deadlocked on its own mutex (the mutex word stuck at 2, the thread waiting
+  in futex).
+- A call to such a procedure now captures its argument values and pushes a
+  synthetic defer that replays the paired call (same argument values, the
+  context appended when the callee takes one) on every exit path - normal
+  fallthrough, return, break, continue - through the existing defer
+  machinery. The captured values are SSA values from the call site, which
+  dominate the exits that run the defer.
+- Other deferred kinds (`@(deferred_in_out)` and friends) still fall back
+  with `unsupported deferred call kind`.
+
+New corpus case: `deferred_in_scope_exit` (PAIR_CASES) - a guard/release
+pair at procedure scope and in a loop body left by `break`.
+
+Validation: `src/ir` 37/37; a tracking-allocator probe that deadlocked
+under `-backend:ssa` runs again.
+
 ### M8.75 evidence
 
 **Atomics.**
