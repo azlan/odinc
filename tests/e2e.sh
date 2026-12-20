@@ -9390,6 +9390,33 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A multi-lane swizzle target has no single address: every lane class (byte
+# array, float array, chained swizzle, small/16-byte/wide SIMD) must scatter
+# into its selected slot instead of storing to a temporary copy.
+build_and_run swizzle_lane_store 42 'package main
+main :: proc() -> int {
+	a := [3]u8{1, 2, 3}
+	a.xy = {7, 6}
+	if a[0] != 7 || a[1] != 6 || a[2] != 3 { return 1 }
+	v := [4]f32{1, 2, 3, 4}
+	v.xy = v.zw
+	if v[0] != 3 || v[1] != 4 { return 2 }
+	c := [4]int{1, 2, 3, 4}
+	c.zyx.xy = {9, 8}
+	if c[0] != 1 || c[1] != 8 || c[2] != 9 || c[3] != 4 { return 3 }
+	s := #simd[4]f32{1, 2, 3, 4}
+	s.xy = #simd[2]f32{7, 6}
+	if s.x != 7 || s.y != 6 || s.z != 3 { return 4 }
+	w := #simd[8]f32{1, 2, 3, 4, 5, 6, 7, 8}
+	w.zw = #simd[2]f32{9, 10}
+	if w.z != 9 || w.w != 10 || w.x != 1 { return 5 }
+	x := [4]f32{1, 2, 3, 4}
+	p := &x
+	p.xy, p.zw = p.zw, p.xy
+	if x[0] != 3 || x[1] != 4 || x[2] != 1 || x[3] != 2 { return 6 }
+	return 42
+}'
+
 build_and_run bit_set_pair_sizes 42 'package main
 K :: enum u32 { A = 0, F = 65, J = 95 }
 S12 :: bit_set[K; [3]u32]
