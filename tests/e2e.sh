@@ -3691,6 +3691,41 @@ main :: proc() -> int {
 	return 42
 }'
 
+# C variadic call through a procedure value: the tail stays flat and promoted,
+# and AL is set for the indirect call too (snprintf reads the float from XMM0
+# only when AL says the vector registers are live).
+build_and_run foreign_variadic_indirect_snprintf 42 'package main
+foreign import libc "system:c"
+foreign libc {
+	snprintf :: proc(buf: [^]u8, size: uint, fmt: cstring, #c_vararg args: ..any) -> i32 ---
+}
+invoke :: proc(f: $F, buf: [^]u8) -> i32 {
+	return f(buf, 128, "%d %u %s %.1f", 42, u32(7), cstring("hi"), f32(2.5))
+}
+main :: proc() -> int {
+	buf: [128]u8
+	n := invoke(snprintf, &buf[0])
+	if n < 0 { return 1 }
+	if string(buf[:n]) != "42 7 hi 2.5" { return 2 }
+	return 42
+}'
+
+build_and_run_ssa foreign_variadic_indirect_snprintf_ssa 42 'package main
+foreign import libc "system:c"
+foreign libc {
+	snprintf :: proc(buf: [^]u8, size: uint, fmt: cstring, #c_vararg args: ..any) -> i32 ---
+}
+invoke :: proc(f: $F, buf: [^]u8) -> i32 {
+	return f(buf, 128, "%d %u %s %.1f", 42, u32(7), cstring("hi"), f32(2.5))
+}
+main :: proc() -> int {
+	buf: [128]u8
+	n := invoke(snprintf, &buf[0])
+	if n < 0 { return 1 }
+	if string(buf[:n]) != "42 7 hi 2.5" { return 2 }
+	return 42
+}'
+
 build_and_run_ssa f16_scalar_ops_ssa 42 'package main
 main :: proc() -> int {
 	a: f16 = 6.0
@@ -8122,6 +8157,25 @@ main :: proc() -> int {
 	if f(40, 2) != 42 { return 1 }
 	g: proc(..int) -> int = sum_all
 	if g(1, 2, 3) != 6 { return 2 }
+	return 42
+}'
+
+build_and_run_ssa variadic_proc_values_ssa 42 'package main
+sum_all :: proc(args: ..int) -> int {
+	total := 0
+	for a in args { total += a }
+	return total
+}
+apply :: proc(f: proc(..int) -> int, extra: []int) -> int {
+	return f(1, 2) + f() + f(..extra)
+}
+main :: proc() -> int {
+	f := sum_all
+	if f(40, 2) != 42 { return 1 }
+	g: proc(..int) -> int = sum_all
+	if g(1, 2, 3) != 6 { return 2 }
+	extra := []int{10, 30}
+	if apply(sum_all, extra) != 43 { return 3 }
 	return 42
 }'
 

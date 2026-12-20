@@ -1370,6 +1370,43 @@ main :: proc() -> int {
 }`,
 		0,
 	},
+	{
+		// Indirect variadic calls through procedure values: an Odin `..T`
+		// procedure type packs its tail into one slice argument (with
+		// arguments, empty and spread forms), and a foreign procedure value
+		// keeps its C variadic tail flat. The snprintf call is compiled on
+		// every backend but not executed - the interpreter cannot run C
+		// calls; its runtime behavior is covered by the foreign_variadic
+		// pair differential and the e2e case.
+		"indirect_variadic",
+		`package main
+foreign import libc "system:c"
+foreign libc {
+	snprintf :: proc(buf: [^]u8, size: uint, fmt: cstring, #c_vararg args: ..any) -> i32 ---
+}
+sum :: proc(args: ..int) -> int {
+	total := 0
+	for a in args { total += a }
+	return total
+}
+apply :: proc(f: proc(..int) -> int, extra: []int) -> int {
+	return f(1, 2) + f() + f(..extra)
+}
+call_c :: proc(f: $F, buf: [^]u8, on: bool) -> i32 {
+	if on {
+		return f(buf, 64, "%d %.1f", 42, f32(2.5))
+	}
+	return 0
+}
+main :: proc() -> int {
+	buf: [128]u8
+	if call_c(snprintf, &buf[0], false) != 0 { return 1 }
+	extra := []int{10, 30}
+	if apply(sum, extra) != 43 { return 2 }
+	return 42
+}`,
+		42,
+	},
 }
 
 @(test)
@@ -4209,6 +4246,34 @@ main :: proc() -> int {
 	if n < 0 { return 1 }
 	if string(buf[:n]) != "42 7 -3 hi x 2.50" { return 2 }
 	m := snprintf(&buf[0], 128, "%d %d %d %d %d %d %d %d %d", 1, 2, 3, 4, 5, 6, 7, 8, 9)
+	if m < 0 { return 3 }
+	if string(buf[:m]) != "1 2 3 4 5 6 7 8 9" { return 4 }
+	return 42
+}`,
+	},
+	{
+		// Foreign (C) variadic calls through a procedure value: the tail is
+		// still flat and promoted, and AL is set for the indirect call too.
+		// The exact output pins the promotions down; the nine-int line spills
+		// arguments to the stack.
+		"foreign_variadic_indirect",
+		`package main
+foreign import libc "system:c"
+foreign libc {
+	snprintf :: proc(buf: [^]u8, size: uint, fmt: cstring, #c_vararg args: ..any) -> i32 ---
+}
+invoke :: proc(f: $F, buf: [^]u8) -> i32 {
+	return f(buf, 128, "%d %u %s %.1f", 42, u32(7), cstring("hi"), f32(2.5))
+}
+invoke_ints :: proc(f: $F, buf: [^]u8) -> i32 {
+	return f(buf, 128, "%d %d %d %d %d %d %d %d %d", 1, 2, 3, 4, 5, 6, 7, 8, 9)
+}
+main :: proc() -> int {
+	buf: [128]u8
+	n := invoke(snprintf, &buf[0])
+	if n < 0 { return 1 }
+	if string(buf[:n]) != "42 7 hi 2.5" { return 2 }
+	m := invoke_ints(snprintf, &buf[0])
 	if m < 0 { return 3 }
 	if string(buf[:m]) != "1 2 3 4 5 6 7 8 9" { return 4 }
 	return 42
