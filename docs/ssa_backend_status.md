@@ -75,7 +75,8 @@ Covered operations (one-word `Int` and `Float` value classes):
   `f64`; narrow integers are already canonical 64-bit sign/zero-extended
   words, i.e. the promoted `int` in the low 32 bits) and classified by the
   same SysV classifier; AL is set to the argument SSE-register count (at most
-  8) before the call. Pair/memory-class arguments in the tail (a `string`,
+  8) before the call. The same holds through a foreign procedure value
+  (indirect call). Pair/memory-class arguments in the tail (a `string`,
   `any` or by-value aggregate) keep the direct emitter;
 - `Br`, `Cond_Br`, `Ret`, `Unreachable`; phis become edge copies with
   trampolines for conditional edges;
@@ -87,7 +88,8 @@ Covered operations (one-word `Int` and `Float` value classes):
   a 2-word value copies both words of the chosen arm;
 - variadic calls: `Variadic_Pack` stores the extra arguments into an
   alloca-backed array and passes `{data, len}`; `Spread` of a slice passes it
-  through;
+  through; the same through a variadic procedure value (indirect call), with
+  the foreign flat tail handled like a direct C variadic call;
 - a labeled `Block`/`If` is a break target: the frontend inliner wraps a
   spliced callee body in a labeled block and turns its returns into
   `break __odinc_inline$`; break/continue resolution mirrors the direct
@@ -265,7 +267,7 @@ context register). Foreign procedures themselves are still rejected by
 lowering (they have no body to emit), though calls to them are supported.
 
 Shapes the IR lowering or selector does not model fall back per procedure:
-bit-set operations on sets wider than 16 bytes, indirect variadic calls,
+bit-set operations on sets wider than 16 bytes,
 `@(deferred_out)`/`@(deferred_in_out)`-paired calls, complex32 values,
 `#simd` f16 lanes, sret call conventions the selector does not build, the
 `__builtin$*` stubs, and the simd/matrix/`#soa` builtins outside the covered
@@ -555,6 +557,57 @@ as `folded reload(s)`.
 
 ## Evidence
 
+### M8.86 evidence
+
+**Indirect variadic calls.**
+
+- A call through a procedure value whose procedure type is variadic no
+  longer falls back. The lowerer and the selector derive the signature from
+  the callee's procedure type (`types.proc_data` of the pointer's element
+  type), like every other indirect call.
+- Two shapes are distinguished by `variadic_index`:
+  - `variadic_index >= 0` (an Odin `..T` procedure type, also a `#c_vararg`
+    type expression): the checker already packed the tail into one slice
+    argument at `variadic_index`, so the call has exactly `len(params)`
+    arguments and the slice is an ordinary pair argument
+    (`Variadic_Pack`/`Spread` lower to `{data, len}`).
+  - `variadic_index < 0` (a foreign procedure value: sema keeps a foreign
+    `..T` flat and excludes it from the parameters): the tail is flat after
+    the fixed parameters, so `arg_count >= param_count` is accepted, the
+    fixed parameters are classified by their declared types and the tail by
+    the lowered value types, the C default argument promotions apply (`f32`
+    -> `f64`, in the lowerer), and AL holds the SSE-register count before
+    the call. AL is emitted after the callee address is moved to R11: the
+    callee value may live in RAX, which the AL write clobbers.
+- The direct emitter had the same hole for the AL rule: it only set AL for a
+  direct foreign callee, so an indirect C variadic call with a float
+  argument formatted garbage (the callee skips saving XMM registers when AL
+  is zero). `emit_call` now sets AL for a flat variadic procedure value too.
+- Multi-return calls through a packed variadic procedure type lower through
+  the hidden result buffer (`lower_multi_call`); the `or_*` guard only
+  rejects the flat foreign shape.
+
+**Tests.**
+
+- `src/ir/lower_test.odin`: `INTERP_CASES` gained `indirect_variadic` - an
+  Odin `..int` procedure value called with arguments, empty and spread
+  (executed and interpreted), plus a foreign `snprintf` call through a `$F`
+  procedure value in a not-taken branch (compiled and SSA-emitted, zero
+  fallbacks, not executed: the interpreter cannot run C calls).
+  `PAIR_CASES` gained `foreign_variadic_indirect` - `snprintf` through a
+  `$F` procedure value with mixed integer/string/float arguments and a
+  nine-int line (stack arguments), executed and compared between the direct
+  emitter and both SSA allocators.
+- `tests/e2e.sh`: `foreign_variadic_indirect_snprintf` (direct) and
+  `foreign_variadic_indirect_snprintf_ssa`; `variadic_proc_values_ssa` adds
+  the SSA twin of the packed-tail case with arguments, empty, spread and a
+  call from another procedure.
+
+**Validation.** `src/ir` 38/38, `src/backend/x64` 89/89; each new case
+agrees with the direct emitter under the three SSA configurations (linear
+with and without passes, all-spilled) with zero fallbacks. Full
+`tests/run.sh` is left to the merge.
+
 ### M8.87 evidence
 
 **9..15-byte bit sets completed as two-word pair values (direct emitter and
@@ -588,7 +641,7 @@ literals, membership, `card`, equality, ordering, set algebra, compound
 assignment, transmute, struct nesting, multi-returns, arrays, slices and
 `any` - identical output. `src/ir` 38/38, `src/backend/x64` 89/89.
 
-### M8.86 evidence
+### M8.88 evidence
 
 **Forced-SSA e2e sweep: one miscompile found and fixed (narrow bit-set
 complement).**
