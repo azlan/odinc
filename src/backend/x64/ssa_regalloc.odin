@@ -1731,16 +1731,25 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 }
 
 // ra_seg_seek returns the segment of a chain covering position `pos` (or -1).
+// With inclusive_end (definition positions, which sit exactly at an interval's
+// end) a segment that strictly contains the position wins over one that merely
+// ends there: at a split point both exist, and the value defined at `pos`
+// belongs to the part that starts there, not to the one that just ended.
 @(private)
 ra_seg_seek :: proc(segs: []Ra_Seg, head: int, pos: int, inclusive_end := false) -> int {
-	s := head
-	for s >= 0 && (segs[s].end < pos || (segs[s].end == pos && !inclusive_end)) {
-		s = segs[s].next
+	touching := -1
+	for s := head; s >= 0; s = segs[s].next {
+		if segs[s].start > pos {
+			break
+		}
+		if pos < segs[s].end {
+			return s
+		}
+		if inclusive_end && pos == segs[s].end && touching < 0 {
+			touching = s
+		}
 	}
-	if s >= 0 && segs[s].start <= pos {
-		return s
-	}
-	return -1
+	return touching
 }
 
 // ra_split_unsafe reports whether splitting a segment of a value whose
