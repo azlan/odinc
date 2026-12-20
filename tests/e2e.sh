@@ -7419,6 +7419,28 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A shift keeps the left operand's type (the amount never retypes it) and its
+# exact value: masks past 128 bits keep the low bits, float bounds keep the
+# magnitude.
+build_and_run shift_result_type_and_wide_const 42 'package main
+f :: proc($W: uint) -> f64 {
+	return f64(3) / (1<<W)
+}
+main :: proc() -> int {
+	FW :: uint(4)
+	a := 1 << FW
+	b: int = a
+	if b != 16 { return 1 }
+	if f(128) * f64(1 << 127) != 1.5 { return 2 }
+	m: u128 = 1<<128 - 1
+	if m != max(u128) { return 3 }
+	x: f64 = 1 << 128
+	if transmute(u64)x != 0x47F0_0000_0000_0000 { return 4 }
+	if (u128(1) << uint(100)) != u128(1) << 100 { return 5 }
+	if (i128(-8) >> uint(1)) != -4 { return 6 }
+	return 42
+}'
+
 build_and_run soa_slice_global_literal 42 'package main
 P :: struct { x, y: f32 }
 g := #soa[]P{0 = {1, 2}, 3 = {9, 10}}

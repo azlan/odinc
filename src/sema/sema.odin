@@ -2455,6 +2455,21 @@ const_from_u128 :: proc(type_id: types.ID, v: u128, wide: bool = false) -> Const
 	return Const_Value{type = type_id, int_value = u64(v), int_hi = u64(v >> 64), int_wide = wide}
 }
 
+// const_shl_beyond_128 represents an untyped int left shift whose exact value
+// no longer fits the 128-bit constant representation: the low 128 bits are
+// zero (exact modulo 2^128, so masks like `1 << 128 - 1` still work) and the
+// float magnitude is kept for float contexts (`1 << 128` as an f64 bound).
+@(private)
+const_shl_beyond_128 :: proc(v: Const_Value, amount: u128) -> Const_Value {
+	wf := const_wide_to_f64(v, false)
+	n_wf := amount
+	if n_wf > 2100 { n_wf = 2100 }
+	for _ in u128(0)..<n_wf {
+		wf *= 2
+	}
+	return Const_Value{type = types.INT, int_value = 0, int_hi = 0, int_wide = true, float_value = wf}
+}
+
 // A bit_set constant is stored as a 128-bit value in int_value/int_hi, bit i
 // of the set at bit i of the pair. Returns the masks for the set's declared
 // width so operations keep bits outside the set clear in both words.
@@ -5074,6 +5089,54 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			}
 		}
 
+		// A shift takes the left operand's type: the amount must never be
+		// coerced to it (`1 << uint(4)` is an untyped int constant, not uint,
+		// and coercing the amount would also wrap it for narrow left types).
+		if (e.binary_op == .Shl || e.binary_op == .Shr) && left.type != right.type && types.is_integer(env.tt, left.type) && types.is_integer(env.tt, right.type) {
+			if types.is_signed_integer(env.tt, right.type) && const_small_value_is_negative(env.tt, right) {
+				diag.add(env.diags, e.pos, "shift amount out of range in constant expression")
+				return {}, false
+			}
+			res_type := left.type
+			amount := const_to_u128(right)
+			ua := const_to_u128(left)
+			if types.is_signed_integer(env.tt, left.type) && !left.int_wide && i64(left.int_value) < 0 {
+				// Sign-extend a negative constant: only its low word is stored.
+				ua = (u128(~u64(0)) << 64) | u128(left.int_value)
+			}
+			signed_res := types.is_signed_integer(env.tt, res_type)
+			sv: u128
+			if e.binary_op == .Shl {
+				if amount >= 128 {
+					// Beyond the 128-bit constant representation; keep the
+					// low bits exact and the float magnitude for bounds.
+					if res_type == types.INT && !left.int_wide && i64(left.int_value) >= 0 {
+						return const_shl_beyond_128(left, amount), true
+					}
+					sv = 0
+				} else {
+					sv = ua << uint(amount)
+				}
+			} else if signed_res {
+				sa := transmute(i128)ua
+				sv = transmute(u128)(sa >> 127) if amount >= 128 else transmute(u128)(sa >> uint(amount))
+			} else {
+				sv = 0 if amount >= 128 else ua >> uint(amount)
+			}
+			if res_type == types.INT {
+				// Keep the exact 128-bit value; a sign-extended i64 stays
+				// canonical (int_wide false).
+				if (sv >> 64 == 0 && sv <= u128(max(i64))) || (sv >> 64 == u128(~u64(0)) && i64(u64(sv)) < 0) {
+					return Const_Value{type = types.INT, int_value = u64(sv)}, true
+				}
+				return Const_Value{type = types.INT, int_value = u64(sv), int_hi = u64(sv >> 64), int_wide = true}, true
+			}
+			if types.integer_size(env.tt, res_type) >= 16 {
+				return const_from_u128(res_type, sv), true
+			}
+			return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, u64(sv))}, true
+		}
+
 		// Coerce an untyped INT constant/literal to the other integer operand's
 		// fixed-width type when the value fits.
 		if types.is_integer(env.tt, left.type) && types.is_integer(env.tt, right.type) && left.type != right.type {
@@ -5129,10 +5192,11 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 						return {}, false
 					}
 					if rb_w >= 128 {
-						if la_w != 0 {
-							// Beyond the 128-bit constant representation; saturate
-							// so float bounds (e.g. `1 << 128`) stay ordered.
-							return Const_Value{type = types.INT, int_value = ~u64(0), int_hi = ~u64(0), int_wide = true}, true
+						if la_w > 0 {
+							// Beyond the 128-bit constant representation:
+							// exact low bits plus a float magnitude so float
+							// bounds (e.g. `1 << 128`) stay ordered.
+							return const_shl_beyond_128(left, u128(rb_w)), true
 						}
 						res128_w = 0
 					} else {
@@ -5410,9 +5474,10 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					if b >= 64 {
 						if res_type == types.INT && e.binary_op == .Shl && i64(a) >= 0 {
 							if b >= 128 {
-								// Beyond the 128-bit constant representation; saturate
-								// so float bounds (e.g. `1 << 128`) stay ordered.
-								return Const_Value{type = types.INT, int_value = ~u64(0), int_hi = ~u64(0), int_wide = true}, true
+								// Beyond the 128-bit constant representation:
+								// exact low bits plus a float magnitude so float
+								// bounds (e.g. `1 << 128`) stay ordered.
+								return const_shl_beyond_128(left, u128(b)), true
 							}
 							hi_sw := a << u8(b - 64)
 							return Const_Value{type = types.INT, int_value = 0, int_hi = hi_sw, int_wide = true}, true
@@ -19092,6 +19157,10 @@ checked_const_float_value :: proc(c: ^Checker, expr: ^checked.Expr) -> (f64, boo
 	case .Float_Literal:
 		return expr.float_value, true
 	case .Int_Literal:
+		if expr.int_wide && expr.float_value != 0 {
+			// Beyond 128 bits: only the float magnitude is known.
+			return expr.float_value, true
+		}
 		if expr.int_hi != 0 { return 0, false }
 		return f64(i64(expr.int_value)), true
 	case .Unary:
@@ -20257,9 +20326,15 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			return true
 		}
 		if types.is_float(tt, want) {
+			fv_li := const128_mag_to_f64(expr.int_value, expr.int_hi, false)
+			if expr.int_wide && expr.float_value != 0 {
+				// An untyped value beyond 128 bits: the stored low bits are
+				// exact but the magnitude is only known as a float.
+				fv_li = expr.float_value
+			}
 			expr.kind = .Float_Literal
 			expr.type = want
-			expr.float_value = const128_mag_to_f64(expr.int_value, expr.int_hi, false)
+			expr.float_value = fv_li
 			return true
 		}
 	}
@@ -21507,6 +21582,9 @@ checked_expr_from_const_value :: proc(c: ^Checker, pos: int, name: string, v: Co
 			out.int_value = v.int_value
 			out.int_hi = v.int_hi
 			out.int_wide = v.int_wide
+			// An untyped value beyond 128 bits keeps its float magnitude for
+			// float contexts (its low 128 bits are the exact modulo value).
+			out.float_value = v.float_value
 		}
 	} else if types.kind_of(&c.program.types, v.type) == .Slice {
 		// A slice const backed by a single synthesized global would be
@@ -24339,18 +24417,26 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 		}
 		if types.is_float(&c.program.types, left.type) && is_const_int_expr(right) {
 			if lo_bi, hi_bi, neg_bi, ok_bi := checked_const_int_value128(right); ok_bi {
+				fv_bi := const128_mag_to_f64(lo_bi, hi_bi, neg_bi)
+				if right.kind == .Int_Literal && right.int_wide && right.float_value != 0 {
+					fv_bi = right.float_value
+				}
 				right.kind = .Float_Literal
 				right.type = left.type
-				right.float_value = const128_mag_to_f64(lo_bi, hi_bi, neg_bi)
+				right.float_value = fv_bi
 				right.left = nil
 				right.right = nil
 				right.args = nil
 			}
 		} else if types.is_float(&c.program.types, right.type) && is_const_int_expr(left) {
 			if lo_bi2, hi_bi2, neg_bi2, ok_bi2 := checked_const_int_value128(left); ok_bi2 {
+				fv_bi2 := const128_mag_to_f64(lo_bi2, hi_bi2, neg_bi2)
+				if left.kind == .Int_Literal && left.int_wide && left.float_value != 0 {
+					fv_bi2 = left.float_value
+				}
 				left.kind = .Float_Literal
 				left.type = right.type
-				left.float_value = const128_mag_to_f64(lo_bi2, hi_bi2, neg_bi2)
+				left.float_value = fv_bi2
 				left.left = nil
 				left.right = nil
 				left.args = nil
@@ -24359,7 +24445,11 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 		// Fold constant integer arithmetic/comparisons through const-eval
 		// so wide untyped values (e.g. 1 << 64) keep precise semantics
 		// instead of wrapping at the backend's 64-bit emission.
-		if c.const_env != nil && (saved_exp_bin == types.INVALID || saved_exp_bin == types.INT) && e.binary_op != .LAnd && e.binary_op != .LOr && e.binary_op != .In && e.binary_op != .Not_In {
+		// A shift's result type never comes from the expected type: the left
+		// operand already took it (or stayed untyped), so fold shifts even
+		// under a non-integer expectation (e.g. `f64(x) / (1 << FW)`).
+		is_shift_bin := e.binary_op == .Shl || e.binary_op == .Shr
+		if c.const_env != nil && (saved_exp_bin == types.INVALID || saved_exp_bin == types.INT || is_shift_bin) && e.binary_op != .LAnd && e.binary_op != .LOr && e.binary_op != .In && e.binary_op != .Not_In {
 			if _, _, _, lok_cf := checked_const_int_value128(left); lok_cf {
 				if _, _, _, rok_cf := checked_const_int_value128(right); rok_cf {
 					saved_nd_cf := len(c.diags.items)
