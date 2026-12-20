@@ -33269,7 +33269,19 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			if a := stmt.expr.args[4]; a != nil && a.kind == .Int_Literal {
 				col = i32(a.int_value)
 			}
-			return check_stmt(c, make_unroll_tail_error(c, stmt.pos, stmt.expr.args[0], stmt.expr.args[1], loc_file, line, col))
+			// The remainder is typed like the range's element (e.g. u8); the
+			// runtime tail check takes an int.
+			left_expr := stmt.expr.args[0]
+			if left_expr != nil {
+				conv := new(ast.Expr)
+				conv.kind = .Call
+				conv.pos = stmt.pos
+				conv.name = "int"
+				conv.args = make([]^ast.Expr, 1)
+				conv.args[0] = left_expr
+				left_expr = conv
+			}
+			return check_stmt(c, make_unroll_tail_error(c, stmt.pos, left_expr, stmt.expr.args[1], loc_file, line, col))
 		}
 		if stmt.expr.name == "__unroll_tail_count_check" && len(stmt.expr.args) == 4 {
 			// #unroll(N, tail=.None) over a constant range: the length must be
@@ -35514,17 +35526,23 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				return nil, false
 			}
 			// Synthesized range loops: unify loop variable type with the end-bound temp type.
-			if stmt.init.kind == .Var_Decl && stmt.cond != nil && stmt.cond.kind == .Binary && (stmt.cond.binary_op == .Lt || stmt.cond.binary_op == .Le) && stmt.cond.left != nil && stmt.cond.left.kind == .Ident && stmt.cond.left.name == stmt.init.name && stmt.cond.right != nil && stmt.cond.right.kind == .Ident && len(stmt.cond.right.name) >= 11 && stmt.cond.right.name[:11] == "__range_end" {
-				if end_idx_r := scopes_lookup(&c.scopes, stmt.cond.right.name); end_idx_r >= 0 {
+			range_cond_r := stmt.cond
+			if range_cond_r != nil && range_cond_r.kind == .Binary && range_cond_r.binary_op == .LAnd {
+				// `value <op> end && idx < len`: unify from the value part.
+				range_cond_r = range_cond_r.left
+			}
+			if stmt.init.kind == .Var_Decl && range_cond_r != nil && range_cond_r.kind == .Binary && (range_cond_r.binary_op == .Lt || range_cond_r.binary_op == .Le) && range_cond_r.left != nil && range_cond_r.left.kind == .Ident && range_cond_r.left.name == stmt.init.name && range_cond_r.right != nil && range_cond_r.right.kind == .Ident && len(range_cond_r.right.name) >= 11 && range_cond_r.right.name[:11] == "__range_end" {
+				if end_idx_r := scopes_lookup(&c.scopes, range_cond_r.right.name); end_idx_r >= 0 {
 					end_type_r := c.procedure.locals[end_idx_r].type
 					if var_idx_r := scopes_lookup(&c.scopes, stmt.init.name); var_idx_r >= 0 && types.is_integer(&c.program.types, end_type_r) {
 						var_type_r := c.procedure.locals[var_idx_r].type
+						low_bound_init := stmt.init.expr != nil && stmt.init.expr.kind == .Ident && len(stmt.init.expr.name) >= 11 && stmt.init.expr.name[:11] == "__range_low"
 						if end_type_r == types.INT && var_type_r != types.INT && types.is_integer(&c.program.types, var_type_r) && c.procedure.locals[end_idx_r].has_const_int {
 							uval := u64(c.procedure.locals[end_idx_r].const_int_value)
 							if int_literal_fits_type(&c.program.types, uval, var_type_r) {
 								c.procedure.locals[end_idx_r].type = var_type_r
 							}
-						} else if init_stmt.expr != nil && is_const_int_expr(init_stmt.expr) {
+						} else if init_stmt.expr != nil && (is_const_int_expr(init_stmt.expr) || low_bound_init) {
 							c.procedure.locals[var_idx_r].type = end_type_r
 							init_stmt.expr.type = end_type_r
 						}

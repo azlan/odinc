@@ -4694,7 +4694,9 @@ main :: proc() -> int {
 	if s != 55 { return 2 }
 	t := 0
 	for i in 0..<bound() { t += i }
-	if calls != 1 || t != 10 { return 3 }
+	// The end bound is re-read on every condition check, like the oracle:
+	// 5 iterations plus the final failing check.
+	if calls != 6 || t != 10 { return 3 }
 	if sum_inclusive(10) != 55 { return 4 }
 	return 42
 }'
@@ -10962,6 +10964,91 @@ main :: proc() -> int {
 	if q != nil { return 2 }
 	z: #soa^#soa[]Pair
 	if z != nil { return 3 }
+	return 0
+}'
+
+# A range loop value keeps the low bound type: an untyped integer index
+# still coerces into a uintptr expression inside the body.
+build_and_run range_untyped_index_coercion 0 'package main
+main :: proc() -> int {
+	size: uintptr = 8
+	offset: uintptr = 2
+	total: uintptr
+	for i in 0..<size {
+		j := i + offset
+		total += j
+	}
+	if total != 44 { return 1 }
+	return 0
+}'
+
+# A range over a narrow element type terminates: the value wraps at the top of
+# u8, so the loop must be bounded by more than the value comparison.
+build_and_run range_narrow_element_terminates 0 'package main
+main :: proc() -> int {
+	count := 0
+	sum := 0
+	for v in u8(0)..=255 {
+		count += 1
+		sum += int(v)
+	}
+	if count != 256 { return 1 }
+	if sum != 32640 { return 2 }
+	return 0
+}'
+
+# Exclusive and empty ranges run the expected number of times (the empty
+# bounds are runtime values: a constant invalid interval is a compile error).
+build_and_run range_exclusive_and_empty 0 'package main
+main :: proc() -> int {
+	n := 0
+	for v in u8(0)..<255 { n += 1 }
+	if n != 255 { return 1 }
+	low := 5
+	high := 3
+	for v in low..=high { n += 1 }
+	if n != 255 { return 2 }
+	a := u8(200)
+	b := u8(200)
+	for v in a..<b { n += 1 }
+	if n != 255 { return 3 }
+	return 0
+}'
+
+# Ranges over signed and unsigned narrow types near their extremes.
+build_and_run range_i16_u16_extremes 0 'package main
+main :: proc() -> int {
+	n := 0
+	last: i16
+	for v in i16(-3)..=i16(3) { n += 1; last = v }
+	if n != 7 || last != 3 { return 1 }
+	m := 0
+	first: u16
+	for v in u16(65530)..=u16(65535) { if m == 0 { first = v }; m += 1 }
+	if m != 6 || first != 65530 { return 2 }
+	return 0
+}'
+
+# The end bound is re-read on every iteration, the low bound only once.
+build_and_run range_bound_reread 0 'package main
+main :: proc() -> int {
+	end := 3
+	n := 0
+	for v in 0..<end { end = 1; n += 1 }
+	if n != 1 { return 1 }
+	low := 0
+	m := 0
+	for v in low..<3 { low = 2; m += 1 }
+	if m != 3 { return 2 }
+	return 0
+}'
+
+# An unrolled range with tail=.None visits exactly what the plain loop does.
+build_and_run range_unroll_tail_none 0 'package main
+main :: proc() -> int {
+	n := 0
+	#unroll(2, tail=.None) for v, i in u8(0)..=255 { n += 1 }
+	if n != 256 { return 1 }
 	return 0
 }'
 

@@ -100,6 +100,46 @@ Also fixed in the merge harness (`tools/mk_official_test.py`, commit `a455ef8`):
 proper `#+build` boolean evaluation for linux/amd64, attribute-aware top-level
 renaming, dropping `#+private` file tags, and `MERGE_NO_MAIN=1`.
 
+## Round: range interval counters (2026-12-20)
+
+`for v in u8(0)..=255` never terminated: the desugar drove the loop by the
+element value, which wraps at the top of `u8`, so `v <= end` stayed true.
+
+Root cause: the desugared loop condition was the value comparison alone and the
+post statement incremented `v` in the element type. The oracle
+(`lb_build_range_interval` in `llvm_backend_stmt.cpp`) keeps the value
+condition but re-reads the upper bound on every condition check, advances an
+`int` index next to the value, and adds a wrapping check after the body for
+inclusive ranges.
+
+Fix (`src/parser2/lower_stmt.odin`, `src/sema/sema.odin`):
+
+- the low bound is read once into `__range_low_`; the upper bound is read into
+  `__range_end_` before the loop and again in the loop's post statement, so the
+  end expression is evaluated exactly once per condition check (the oracle
+  re-evaluates it each time - `for v in 0..<end` with `end` changed in the body
+  stops after one iteration, as under the oracle);
+- the post statement advances the value and the index together
+  (`__range_idx_`, or the loop's second name);
+- inclusive ranges guard with `idx < int(end) - int(low) + 1`, so the value
+  wrapping cannot loop forever while the end expression is still evaluated
+  only once per check;
+- sema's For-loop unification looks through the `&&` guard and accepts the
+  `__range_low_` initializer, so `for i in 0..<size` with `size: uintptr` still
+  unifies `i` to `uintptr` (the `core:fmt` `read_bits` pattern);
+- the `#unroll` tail marker's remainder is converted to `int` (the range element
+  can be narrow, e.g. `u8`).
+
+Regressions in `tests/e2e.sh`: `range_untyped_index_coercion`,
+`range_narrow_element_terminates`, `range_exclusive_and_empty`,
+`range_i16_u16_extremes`, `range_bound_reread`, `range_unroll_tail_none`.
+
+Known corner: for an inclusive range with a side-effecting end expression the
+end is evaluated once more after the last iteration than under the oracle (the
+post statement cannot be made conditional). Constant invalid intervals
+(`for v in 5..=3`) are still accepted (0 iterations) where the oracle reports
+`Invalid interval range`; runtime-valued empty ranges match.
+
 ## Remaining divergences with minimized repros
 
 ### tests/internal (all verified against this odinc; the oracle accepts each)
