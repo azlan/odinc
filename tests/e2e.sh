@@ -4302,6 +4302,22 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A runtime typeid outside the type table falls back to type_table[0] (like
+# the reference's __type_info_of) instead of indexing out of bounds; the
+# table's first entry is a valid Type_Info, never nil.
+build_and_run type_info_dynamic_out_of_range 42 'package main
+
+import "base:runtime"
+
+main :: proc() -> int {
+	if type_info_of(int) == nil { return 1 }
+	if len(runtime.type_table) == 0 { return 2 }
+	unknown := runtime.__type_info_of(transmute(typeid)u64(0x0123_4567_89ab_cdef))
+	if unknown != runtime.type_table[0] { return 3 }
+	_ = unknown.variant
+	return 42
+}'
+
 build_and_run f16_scalar_ops 42 'package main
 main :: proc() -> int {
 	a: f16 = 6.0

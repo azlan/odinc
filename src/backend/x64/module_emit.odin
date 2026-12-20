@@ -16224,9 +16224,25 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					offset = u64(disp_off), kind = .PC32, target = .Data, addend = -4,
 				})
 				append(&p.m.ti_table_relocs, len(p.m.relocations) - 1)
-				shl_r64_imm8(e, .RCX, 3)
-				add_r64_r64(e, .RAX, .RCX)
-				mov_r64_m64(e, .RAX, .RAX, 0)
+				// The table is dense over type ids, but a runtime typeid may be
+				// out of range (or name a type without info): fall back to
+				// type_table[0] like the reference's __type_info_of instead of
+				// reading out of bounds.
+				mov_r64_r64(e, .RDX, .RAX) // table base
+				mov_r64_m64(e, .R8, .RDX, 8) // table length
+				cmp_r64_r64(e, .RCX, .R8)
+				invalid_l := new_label(p)
+				done_l := new_label(p)
+				emit_jcc(p, .AE, invalid_l)
+				mov_r64_r64(e, .R9, .RCX)
+				shl_r64_imm8(e, .R9, 3)
+				add_r64_r64(e, .R9, .RDX)
+				mov_r64_m64(e, .RAX, .R9, 0)
+				test_r64_r64(e, .RAX, .RAX)
+				emit_jcc(p, .NE, done_l)
+				bind_label(p, invalid_l)
+				mov_r64_m64(e, .RAX, .RDX, 0)
+				bind_label(p, done_l)
 				if expr.or_index == 1 {
 					ti_struct_b := types.find_by_suffix(tt, "$Type_Info")
 					named_b := types.find_by_suffix(tt, "$Type_Info_Named")
@@ -22044,6 +22060,12 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 		table_off := ti_alloc_data(m, len(tt.infos) * 8, 8)
 		for tid_i in 0 ..< len(tt.infos) {
 			off_ti := ti_alloc(m, types.ID(tid_i), ti_struct)
+			if off_ti < 0 && tid_i == 0 && ti_struct != types.INVALID {
+				// type_table[0] is the invalid type: __type_info_of returns it
+				// for unknown ids and callers inspect its variant, so it must be
+				// a valid zeroed Type_Info, never nil.
+				off_ti = ti_alloc_data(m, types.size_of(tt, ti_struct), types.align_of(tt, ti_struct))
+			}
 			if off_ti >= 0 {
 				ti_put_ptr(m, table_off + tid_i * 8, off_ti)
 			}
@@ -22058,8 +22080,10 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 				if types.kind_of(tt, g_tt.type) == .Slice {
 					nm_tt := g_tt.name
 					is_tt := false
-					for ci_tt in 0 ..< len(nm_tt) - 11 {
-						if nm_tt[ci_tt:ci_tt+11] == "$type_table" { is_tt = true; break }
+					if len(nm_tt) >= 11 {
+						for ci_tt in 0 ..= len(nm_tt) - 11 {
+							if nm_tt[ci_tt:ci_tt+11] == "$type_table" { is_tt = true; break }
+						}
 					}
 					if is_tt && gi_tt >= 0 && gi_tt < len(m.global_offsets) && m.global_offsets[gi_tt] >= 0 {
 						ti_put_ptr(m, m.global_offsets[gi_tt], table_off)
