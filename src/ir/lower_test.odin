@@ -5036,6 +5036,61 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// A direct-emitted procedure which appends to an #soa[dynamic] array
+		// must preserve the callee-saved registers it borrows: the SSA
+		// backend keeps long-lived values (here the loop counter) in R12
+		// across calls, and the SOA scatter index used R12 without saving it,
+		// so the caller's loop ran away. The global call guard turns a
+		// reintroduced corruption into a bounded, clean failure (99) instead
+		// of an unbounded allocation loop.
+		"soa_range_callee_saved",
+		`package main
+
+V :: struct {
+	x: int,
+	y: int,
+}
+
+S :: struct {
+	#soa_split pos: [2]int,
+	w: int,
+}
+
+g_calls: int
+
+soa_collect :: proc() -> int {
+	h: #soa[dynamic]V
+	append(&h, V{1, 2}, V{3, 4}, V{5, 6})
+	more: #soa[dynamic]V
+	append(&more, V{7, 8}, V{9, 10})
+	append(&h, ..more[:])
+	sum := 0
+	for &v in h {
+		sum += v.x
+	}
+	delete(more)
+	delete(h)
+	s: #soa[dynamic]S
+	append(&s, S{pos = {1, 2}, w = 3}, S{pos = {4, 5}, w = 6})
+	for &e in s {
+		e.w += e.pos.x
+	}
+	split_sum := s[0].w + s[1].w
+	delete(s)
+	return sum + split_sum
+}
+
+main :: proc() -> int {
+	total := 0
+	for i in 0..<64 {
+		g_calls += 1
+		if g_calls > 1000 {
+			return 99
+		}
+		total += soa_collect()
+	}
+	if total != 39 * 64 { return 1 }
+
 		// Foreign (C ABI) aggregate results: libc div/ldiv/lldiv return a
 		// struct by value (div_t is one integer eightbyte in RAX, ldiv_t and
 		// lldiv_t are two in RAX:RDX), so the C call returns a memory-class
