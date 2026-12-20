@@ -267,6 +267,10 @@ context register). Foreign procedures themselves are still rejected by
 lowering (they have no body to emit), though calls to them are supported.
 
 Shapes the IR lowering or selector does not model fall back per procedure:
+bit-set operations on sets wider than 16 bytes, indirect variadic calls,
+`@(deferred_*_by_ptr)`-paired calls and deferred single results the direct
+emitter does not stage, complex32 values,
+
 bit-set operations on sets wider than 16 bytes,
 `@(deferred_out)`/`@(deferred_in_out)`-paired calls, complex32 values,
 `#simd` f16 lanes, sret call conventions the selector does not build, the
@@ -1112,6 +1116,45 @@ Validation: `INTERP_CASES` gained `overflow_add_sub_unsigned`,
 the differential harness with the direct emitter and the three SSA
 configurations (linear scan with/without passes, all-spilled reference)
 with zero fallbacks and identical exit status.
+
+### M8.90 evidence
+
+**`@(deferred_out)` and `@(deferred_in_out)` calls.**
+
+- The deferred-call machinery only replayed `@(deferred_in)`: an
+  `@(deferred_out=...)` call never queued its paired procedure, so cleanup of
+  a call's result was dropped under SSA (a procedure with such a call fell
+  back to the direct emitter).
+- A call now queues its pairing after the call returns, with the result
+  values captured at the call site (the direct emitter's frame-temp staging):
+  `@(deferred_out)` passes the results, `@(deferred_in_out)` passes the input
+  arguments first and then the results, both capped at the paired procedure's
+  parameter count. Multi-return calls stage every result out of the hidden
+  result buffer (a memory-class struct result is copied and passed by
+  address); single results are staged for the integer-like scalar kinds the
+  direct emitter supports. Memory-class results are copied so the deferred
+  call sees the value from the call site, and the entry goes through the
+  existing defer stack: it runs at scope exit in LIFO order on every exit
+  path (fallthrough, return, break, continue) and in nested scopes.
+- Shapes the direct emitter drops stay on the direct emitter: a single
+  non-integer-like result (float, string, pointer, aggregate/sret) fails
+  lowering with a precise reason, as do the `*_by_ptr` kinds.
+- The reach passes skipped a paired procedure at index 0 (`deferred_proc > 0`
+  read the unset default as a sentinel), so such a program failed to link
+  with an unplaced call target; `mark_reachable_proc` and the checker's
+  `reach_mark_proc` now test `>= 0`.
+
+New corpus cases (INTERP_CASES): `deferred_out_result_variable`,
+`deferred_out_discarded`, `deferred_in_out`, `deferred_out_lifo`,
+`deferred_out_early_return`, `deferred_out_nested_scopes`,
+`deferred_out_multi_mem` (a struct result passed by address) and
+`deferred_out_return_call` (registered while lowering a return expression).
+Each is built
+by the direct emitter and the three SSA configurations with zero fallbacks
+and an identical exit status, and each program was also run under the
+official Odin compiler as the semantic oracle (same exit status).
+
+Validation: `src/ir` 38/38 and `src/backend/x64` 89/89 pass.
 
 ### M8.89 evidence
 
