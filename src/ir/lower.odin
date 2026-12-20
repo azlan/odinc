@@ -5368,8 +5368,10 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Simd_Reduce:
 		// Horizontal reduction to one lane. The op index matches the direct
-		// emitter (add, mul, min, max, and, or, xor).
-		if value_class(l.tt, e.left.type) == .Mem {
+		// emitter (add, mul, min, max, and, or, xor). Half lanes always fold
+		// lane by lane - there is no packed half reduction - so a 16-byte
+		// half vector takes the memory path too.
+		if value_class(l.tt, e.left.type) == .Mem || is_f16_simd(l, e.left.type) {
 			return lower_simd_mem_reduce(l, e)
 		}
 		if value_class(l.tt, e.left.type) != .Vec128 || e.or_index < 0 || e.or_index > 6 {
@@ -7963,6 +7965,17 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 			lower_failf(l, "negation of unsupported aggregate %s", types.name_of(l.tt, e.type))
 			return INVALID_VALUE
 		}
+		if value_class(l.tt, e.type) == .Vec128 && is_f16_simd(l, e.type) {
+			// A 16-byte half vector negates lane by lane on the sign bits:
+			// spill it and reuse the wide-vector lane loop.
+			slot := alloca(&l.b, e.type)
+			store(&l.b, slot, x_in)
+			neg := lower_simd_mem_neg(l, e.type, slot)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			return load(&l.b, neg, e.type)
+		}
 		x = coerce_operand(l, x, e.type)
 		if l.failed {
 			return INVALID_VALUE
@@ -8139,7 +8152,9 @@ lower_string_concat :: proc(l: ^Lowerer, operand_type, type_id: types.ID, x_in, 
 
 // lower_f16_binary computes a half operation by widening both operands to f32
 // (exact), operating there, and narrowing back (round to nearest even) - the
-// direct emitter's emit_f16_binary. Comparisons stay in f32.
+// direct emitter's emit_f16_binary. Comparisons stay in f32, and min/max keep
+// the direct emitter's minss/maxss choice: the second operand wins a NaN or an
+// equal pair.
 @(private)
 lower_f16_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: types.ID, x_in, y_in: Value_ID) -> Value_ID {
 	x := coerce_operand(l, x_in, operand_type)
@@ -8154,6 +8169,10 @@ lower_f16_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_
 	case .Sub: return convert(&l.b, .FPTrunc, type_id, binary(&l.b, .FSub, types.F32, xf, yf))
 	case .Mul: return convert(&l.b, .FPTrunc, type_id, binary(&l.b, .FMul, types.F32, xf, yf))
 	case .Quo: return convert(&l.b, .FPTrunc, type_id, binary(&l.b, .FDiv, types.F32, xf, yf))
+	case .Min:
+		return convert(&l.b, .FPTrunc, type_id, select_value(&l.b, types.F32, fcmp(&l.b, .Lt, xf, yf), xf, yf))
+	case .Max:
+		return convert(&l.b, .FPTrunc, type_id, select_value(&l.b, types.F32, fcmp(&l.b, .Gt, xf, yf), xf, yf))
 	case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 		return fcmp(&l.b, cmp_pred(op, true), xf, yf)
 	}
@@ -8484,9 +8503,19 @@ lower_simd_mem_reduce :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if l.failed {
 		return INVALID_VALUE
 	}
+	if value_class(l.tt, e.left.type) == .Vec128 {
+		// A 16-byte vector is one XMM word: spill it so its lanes are
+		// addressable like a memory object's.
+		slot := alloca(&l.b, e.left.type)
+		store(&l.b, slot, x)
+		x = slot
+	}
 	if !is_address_value(l, x) {
 		lower_fail(l, "simd reduce of unsupported type")
 		return INVALID_VALUE
+	}
+	if ek == .F16 && (op == .Add || op == .Mul || op == .Min || op == .Max) {
+		return lower_f16_reduce(l, e, x, elem, esize, lanes)
 	}
 	if ek == .F32 || ek == .F64 {
 		acc := load(&l.b, field_ptr(&l.b, x, 0, ptr_elem), elem)
@@ -8516,8 +8545,9 @@ lower_simd_mem_reduce :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	// The direct emitter loads every lane 64-bit-extended (sign for signed
 	// integers, zero otherwise) and folds there, normalizing to the lane
-	// width only once at the end. Half lanes are bit patterns: they load as
-	// u16 and fold unsigned, like the direct emitter's integer path.
+	// width only once at the end. Half lanes left here are bitwise
+	// (and/or/xor): they load as u16 and fold unsigned on their bit patterns,
+	// like the direct emitter's integer path.
 	signed := is_int && types.is_signed_integer(l.tt, elem)
 	lane_ty := is_half ? types.U16 : elem
 	ptr_lane := types.add_pointer(l.tt, lane_ty)
@@ -8556,6 +8586,47 @@ lower_simd_mem_reduce :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return as_type(l, res, e.type)
 	}
 	return as_type(l, acc, e.type)
+}
+
+// lower_f16_reduce folds the half lanes at address `x` as floating point by
+// widening each lane to f32, matching the reference compiler's half reduction:
+// add/mul start from their identity and round back to a half after every step
+// (each operation is rounded in half precision), while min/max ignore a NaN
+// lane, replace an accumulator NaN and keep the accumulator on an equal pair.
+@(private)
+lower_f16_reduce :: proc(l: ^Lowerer, e: ^checked.Expr, x: Value_ID, elem: types.ID, esize, lanes: int) -> Value_ID {
+	op := Vec_Reduce_Op(e.or_index)
+	ptr_elem := types.add_pointer(l.tt, elem)
+	acc: Value_ID
+	first := 0
+	#partial switch op {
+	case .Add:
+		acc = const_float(&l.b, types.F32, 0)
+	case .Mul:
+		acc = const_float(&l.b, types.F32, 1)
+	case .Min, .Max:
+		acc = convert(&l.b, .FPExt, types.F32, load(&l.b, field_ptr(&l.b, x, 0, ptr_elem), elem))
+		first = 1
+	}
+	for i in first ..< lanes {
+		vf := convert(&l.b, .FPExt, types.F32, load(&l.b, field_ptr(&l.b, x, i * esize, ptr_elem), elem))
+		#partial switch op {
+		case .Add:
+			acc = binary(&l.b, .FAdd, types.F32, acc, vf)
+		case .Mul:
+			acc = binary(&l.b, .FMul, types.F32, acc, vf)
+		case .Min, .Max:
+			// fmin/fmax: a NaN lane is ignored, an accumulator NaN is
+			// replaced, and an equal pair keeps the accumulator.
+			r := select_value(&l.b, types.F32, fcmp(&l.b, op == .Min ? .Le : .Ge, acc, vf), acc, vf)
+			r = select_value(&l.b, types.F32, fcmp(&l.b, .Ne, vf, vf), acc, r)
+			acc = select_value(&l.b, types.F32, fcmp(&l.b, .Ne, acc, acc), vf, r)
+		}
+		if op == .Add || op == .Mul {
+			acc = convert(&l.b, .FPExt, types.F32, convert(&l.b, .FPTrunc, elem, acc))
+		}
+	}
+	return convert(&l.b, .FPTrunc, e.type, acc)
 }
 
 // lower_simd_bit_gather lowers simd_extract_msbs/lsbs (or_index 0/1): lane 0
@@ -8675,6 +8746,28 @@ lower_simd_mem_lane_op :: proc(l: ^Lowerer, op: checked.Binary_Op, elem: types.I
 	return INVALID_VALUE
 }
 
+// is_f16_simd reports whether a SIMD type's lanes are halves.
+@(private)
+is_f16_simd :: proc(l: ^Lowerer, type_id: types.ID) -> bool {
+	elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, type_id))
+	return types.kind_of(l.tt, resolve_distinct_type(l.tt, elem)) == .F16
+}
+
+// is_f16_lane_arith_op reports whether `op` is a half arithmetic operation on
+// a SIMD type: the lane loop widens each half to f32 and handles these, while
+// bitwise and shift operators stay on the integer bit-pattern paths.
+@(private)
+is_f16_lane_arith_op :: proc(l: ^Lowerer, type_id: types.ID, op: checked.Binary_Op) -> bool {
+	if !is_f16_simd(l, type_id) {
+		return false
+	}
+	#partial switch op {
+	case .Add, .Sub, .Mul, .Quo, .Min, .Max:
+		return true
+	}
+	return false
+}
+
 // lower_simd_mem_binary lowers an element-wise operation on a wide SIMD value
 // (a memory object): every lane is loaded as a scalar, combined, and stored
 // into a fresh result object whose address is the value. The 16-byte Vec128
@@ -8765,6 +8858,20 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 			lower_failf(l, "ordered comparison of %s values", types.name_of(l.tt, operand_type))
 			return INVALID_VALUE
 		}
+	}
+	if k == .Simd && !is_cmp && value_class(l.tt, operand_type) == .Vec128 && is_f16_lane_arith_op(l, operand_type, op) {
+		// 16-byte half vectors have no packed arithmetic (SSE has no half
+		// forms), so the lane loop runs over memory temps exactly like the
+		// wide path - the direct emitter widens and narrows every lane too.
+		xs := alloca(&l.b, operand_type)
+		ys := alloca(&l.b, operand_type)
+		store(&l.b, xs, x)
+		store(&l.b, ys, y)
+		buf := lower_simd_mem_binary(l, op, operand_type, type_id, xs, ys)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return load(&l.b, buf, type_id)
 	}
 	if k == .Simd && !is_cmp && value_class(l.tt, operand_type) == .Mem {
 		if op == .Shl || op == .Shr {
