@@ -1165,3 +1165,21 @@ package renamed to main for single-file mode) and the merged internal program
 no longer reports the `#branch_location` check error. e2e:
 `branch_location_defer`, `branch_location_defer_ssa`,
 `branch_location_outside_defer`.
+
+### Round 46 (#no_nil variants, exits in defers)
+
+- A `#no_nil` union with fewer than two variants is rejected like the
+  reference (`A union with #no_nil must have at least 2 variants`): at
+  declaration for named unions (a generic template counts its declared
+  variants, a polymorphic one included), at generic instantiation and for
+  anonymous unions. `test_issue_2395` now produces the oracle's two errors.
+  e2e: `union_no_nil_single_variant`, `union_no_nil_anon_single_variant`.
+- `return`, `or_return`, `or_break` and `or_continue` inside a `defer` body are
+  rejected with the reference's messages. The check reuses the `in_defer`
+  depth added for `#branch_location`, so a nested procedure literal's own
+  `return` is still accepted. `test_issue_8074` matches the oracle under a
+  full check; under the default reachability pruning its procedures are never
+  called, so nothing is checked there (the sweep's ORACLE_FAIL entries for
+  such directories are a checking-mode difference, not a missing rule).
+  e2e: `return_in_defer`, `or_return_in_defer`,
+  `defer_nested_literal_return`.
