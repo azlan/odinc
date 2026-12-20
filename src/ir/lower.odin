@@ -497,6 +497,22 @@ proc_type_uses_sret :: proc(tt: ^types.Table, ret_type: types.ID) -> bool {
 	return false
 }
 
+// runtime_type_info_helper reports whether a base:runtime procedure is one of
+// the type reflection helpers whose ordinary Odin bodies the SSA backend can
+// lower. Every runtime procedure is flagged a builtin wrapper; these four have
+// no compiler-lowered shape (the direct emitter emits their bodies as
+// written), so lowering them is safe as long as their bodies stay in the
+// subset.
+@(private)
+runtime_type_info_helper :: proc(name: string) -> bool {
+	for base in ([4]string{"type_info_base", "type_info_core", "typeid_base", "typeid_core"}) {
+		if len(name) > len(base) + 1 && name[len(name) - len(base) - 1] == '$' && name[len(name) - len(base):] == base {
+			return true
+		}
+	}
+	return false
+}
+
 // builtin_stub_lowerable reports whether a compiler-builtin stub's checked
 // body can be lowered. Every direct call site of these is expanded inline by
 // the backend, so the stub is dead code, but lowering its trivial body keeps
@@ -546,7 +562,13 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 	}
 	l.multi_out = INVALID_VALUE
 	l.no_bounds_check = pd.no_bounds_check
-	if pd.is_foreign || pd.is_asm || pd.is_stub || pd.is_builtin_wrapper {
+	if pd.is_foreign || pd.is_asm || pd.is_stub {
+		return false, fmt.aprintf("unsupported procedure kind (%s)", pd.name)
+	}
+	if pd.is_builtin_wrapper && !runtime_type_info_helper(pd.name) {
+		// Every base:runtime procedure carries the builtin-wrapper flag; the
+		// type reflection helpers have ordinary Odin bodies, the rest are
+		// left to the direct emitter.
 		return false, fmt.aprintf("unsupported procedure kind (%s)", pd.name)
 	}
 	if len(pd.name) >= 10 && pd.name[:10] == "__builtin$" && !builtin_stub_lowerable(pd.name) {
@@ -5865,15 +5887,16 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		// The static type info address is patched like a procedure address;
 		// a runtime type id indexes the generated type table.
 		if e.dyn_ti {
-			if e.or_index == 1 {
-				lower_fail(l, "type_info_of of a runtime type id (base unwrap)")
-				return INVALID_VALUE
-			}
 			idx := lower_expr(l, e.left)
 			if l.failed {
 				return INVALID_VALUE
 			}
-			return type_info_dynamic(&l.b, e.type, idx)
+			ti := type_info_dynamic(&l.b, e.type, idx)
+			if e.or_index == 1 {
+				// type_info_base: strip the Named wrappers at runtime.
+				return lower_type_info_base(l, ti, e.type)
+			}
+			return ti
 		}
 		return type_info(&l.b, types.RAWPTR, types.ID(e.int_value))
 
@@ -12051,6 +12074,107 @@ lower_type_tag :: proc(l: ^Lowerer, base: ^checked.Expr) -> (t: Type_Tag, ok: bo
 	}
 	lower_failf(l, "type operation on unsupported type %s", types.name_of(l.tt, base.type))
 	return {}, false
+}
+
+// lower_type_info_base implements type_info_base for a runtime `^Type_Info`:
+// while the value's variant tag is Type_Info_Named, follow the Named's base
+// pointer. This is the direct emitter's or_index == 1 loop of Type_Info_Of,
+// expressed with a loop-carried slot. When the program carries no RTTI
+// structures (or the variant/base fields cannot be resolved) the value is
+// returned unchanged, exactly like the direct emitter.
+@(private)
+lower_type_info_base :: proc(l: ^Lowerer, ti: Value_ID, result_ty: types.ID) -> Value_ID {
+	tt := l.tt
+	ti_struct := types.find_by_suffix(tt, "$Type_Info")
+	named := types.find_by_suffix(tt, "$Type_Info_Named")
+	if ti_struct == types.INVALID || named == types.INVALID {
+		return ti
+	}
+	variant_off := -1
+	union_id := types.INVALID
+	for f in types.struct_data(tt, ti_struct).fields {
+		if f.name == "variant" {
+			variant_off = f.offset
+			union_id = f.type
+			break
+		}
+	}
+	if variant_off < 0 || types.kind_of(tt, union_id) != .Union {
+		return ti
+	}
+	base_off := -1
+	base_ty := types.INVALID
+	for f in types.struct_data(tt, named).fields {
+		if f.name == "base" {
+			base_off = f.offset
+			base_ty = f.type
+			break
+		}
+	}
+	if base_off < 0 {
+		return ti
+	}
+	udata := types.union_data(tt, union_id)
+	named_tag: u64
+	for v in udata.variants {
+		cand := v
+		if types.kind_of(tt, cand) == .Pointer {
+			cand = types.elem_of(tt, cand)
+		}
+		if cand == named {
+			named_tag, _ = types.union_tag_for_variant(tt, union_id, v)
+			break
+		}
+	}
+	tag_ty: types.ID
+	switch udata.tag_size {
+	case 1: tag_ty = types.U8
+	case 2: tag_ty = types.U16
+	case 4: tag_ty = types.U32
+	case 8: tag_ty = types.U64
+	case:
+		lower_failf(l, "type_info_base: %d-byte union tag", udata.tag_size)
+		return INVALID_VALUE
+	}
+	tag_ptr_ty := types.add_pointer(tt, tag_ty)
+	base_ptr_ty := types.add_pointer(tt, base_ty)
+
+	// The loop-carried pointer lives in a slot: the back edge stores the
+	// unwrapped base, the header reloads it. (A phi would need its second
+	// incoming before that value exists; mem2reg promotes the slot later
+	// when it can.)
+	slot := alloca(&l.b, result_ty)
+	store(&l.b, slot, ti)
+	loop_bb := create_block(&l.b)
+	unwrap_bb := create_block(&l.b)
+	exit_bb := create_block(&l.b)
+	br(&l.b, loop_bb)
+	switch_block(&l.b, loop_bb)
+	l.terminated = false
+	cur := load(&l.b, slot, result_ty)
+	tag_ptr := field_ptr(&l.b, cur, variant_off + udata.tag_offset, tag_ptr_ty)
+	tag := load(&l.b, tag_ptr, tag_ty)
+	tag64 := convert_value(l, tag, tag_ty, types.U64)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	is_named := icmp(&l.b, .Eq, types.BOOL, tag64, const_int(&l.b, types.U64, named_tag))
+	cond_br(&l.b, is_named, unwrap_bb, exit_bb)
+	switch_block(&l.b, unwrap_bb)
+	l.terminated = false
+	base_ptr := field_ptr(&l.b, cur, base_off, base_ptr_ty)
+	base := load(&l.b, base_ptr, base_ty)
+	if base_ty != result_ty {
+		base = convert_value(l, base, base_ty, result_ty)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
+	store(&l.b, slot, base)
+	br(&l.b, loop_bb)
+	switch_block(&l.b, exit_bb)
+	l.terminated = false
+	return load(&l.b, slot, result_ty)
 }
 
 // payload_ptr re-types a payload address as a pointer to `ty` at offset 0, so
