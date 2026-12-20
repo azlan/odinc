@@ -15086,6 +15086,30 @@ main :: proc() -> int {
 	return 0
 }'
 
+# File-scope `when` branches: a false branch's constants are not visible, the
+# taken `else` branch's are.
+build_and_run when_else_branch_const 0 'package main
+C :: 1
+when C == 0 {
+	FIRST :: 1
+} else {
+	SECOND :: 2
+}
+main :: proc() -> int {
+	if SECOND != 2 { return 1 }
+	return 0
+}'
+
+expect_reject when_false_branch_const "undeclared identifier" 'package main
+C :: 1
+when C == 0 {
+	FIRST :: 1
+} else {
+}
+main :: proc() {
+	_ = FIRST
+}'
+
 # A polymorphic nested procedure's signature may name enclosing locals:
 # type_of(n) and [size_of(n)]T resolve when the enclosing body reaches the
 # declaration instead of at the flat signature pass.

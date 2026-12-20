@@ -14,7 +14,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 
 | suite | classification | detail |
 | --- | --- | --- |
-| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 33 the merged harness source has 84 check errors left (456 before round 31; see rounds 31-33 for the remaining clusters). The subset does not yet build end to end, so no pass count is quoted. |
+| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 34 the merged harness source has 82 check errors left (456 before round 31; see rounds 31-34 for the remaining clusters). The subset does not yet build end to end, so no pass count is quoted. |
 | `tests/issues` | **mixed** | 284 directories processed (round 16 re-run): 108 PASS, 78 PASS (both reject), 53 OUR_BUILD_FAIL, 35 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
@@ -442,6 +442,17 @@ this round and is at 84 after it (106 after the selector work, 90 after the
 
 e2e regressions: `implicit_selector_inference`,
 `signature_scope_polymorphic`, `nested_template_shadowing`.
+
+### Round 34 (file-scope `when` branch constants)
+
+The merged `tests/internal` program was at 83 check errors at the start of
+this round and is at 82 after it.
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 103 | `C :: 1`; `when C == 0 { FIRST :: 1 } else { SECOND :: 2 }` | the parser's `when` evaluator classed the comparison as parse-time safe but had no key for the constant operand, so it assumed the condition true: the first branch always won at parse time, the `else` branch's declarations were never lowered, and a false branch's constants stayed visible | `when_operand_key` resolves an already-folded integer constant to its value, so the comparison is numeric and the right branch is selected |
+
+e2e regressions: `when_else_branch_const`, `when_false_branch_const`.
 
 ### tests/issues
 

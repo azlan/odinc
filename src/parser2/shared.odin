@@ -484,6 +484,13 @@ when_operand_key :: proc(p: ^Helper, e: ^ast.Expr) -> (string, bool) {
 		case "ODIN_PLATFORM_SUBTARGET": return "freestanding", true
 		case "ODIN_NO_RTTI": return "false", true
 		}
+		// A constant the parser already folded is a concrete operand:
+		// comparing it with a literal must not assume the branch is taken.
+		if p.const_ints != nil {
+			if v, ok := p.const_ints[e.name]; ok {
+				return fmt.aprintf("%d", v), true
+			}
+		}
 		return "", false
 	case .Field:
 		if v, ok := parser_when_field_bool(e); ok {
