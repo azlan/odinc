@@ -2092,9 +2092,11 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		}
 	}
 
-	// @(deferred_in): queue the deferred procedure with the call's input
-	// arguments; @(deferred_in_out) queues once, with both, after the call.
-	if !is_indirect && callee_proc != nil && (callee_proc.deferred_kind == .In || callee_proc.deferred_kind == .In_By_Ptr || callee_proc.deferred_kind == .In_Out_By_Ptr) {
+	// @(deferred_in) / @(deferred_in_by_ptr): queue the deferred procedure
+	// with the call's input arguments. @(deferred_in_out) and
+	// @(deferred_in_out_by_ptr) queue a single call after the call, with both
+	// inputs and results (the input temps are captured here, before the call).
+	if !is_indirect && callee_proc != nil && (callee_proc.deferred_kind == .In || callee_proc.deferred_kind == .In_By_Ptr) {
 		append_deferred_input_call(p, callee_proc, stage_offsets[:])
 	}
 	total_stack := layout.stack_bytes
