@@ -40693,6 +40693,180 @@ proc_signatures_similar :: proc(tt: ^types.Table, a, b: ^checked.Procedure) -> b
 	return true
 }
 
+// Poly_Map renames polymorphic parameters between two declarations being
+// compared, both ways, so independent parameters stay independent and a
+// parameter repeated in one declaration must repeat in the other.
+@(private)
+Poly_Map :: struct {
+	a_to_b: map[string]string,
+	b_to_a: map[string]string,
+}
+
+// type_exprs_identical compares two parsed types up to polymorphic renaming.
+// Anything it cannot compare exactly (constant bounds, anonymous aggregates)
+// is treated as different: a missed duplicate is harmless, a false one is not.
+@(private)
+type_exprs_identical :: proc(a, b: ^ast.Type_Expr, m: ^Poly_Map) -> bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.kind != b.kind {
+		return false
+	}
+	#partial switch a.kind {
+	case .Named:
+		if a.pkg != b.pkg || a.name != b.name || len(a.type_args) != len(b.type_args) {
+			return false
+		}
+		for ta, i in a.type_args {
+			if !type_exprs_identical(ta, b.type_args[i], m) {
+				return false
+			}
+		}
+		return true
+	case .Polymorphic:
+		ab, a_mapped := m.a_to_b[a.name]
+		ba, b_mapped := m.b_to_a[b.name]
+		if a_mapped || b_mapped {
+			return a_mapped && b_mapped && ab == b.name && ba == a.name
+		}
+		m.a_to_b[a.name] = b.name
+		m.b_to_a[b.name] = a.name
+		return type_exprs_identical(a.elem, b.elem, m)
+	case .Pointer, .Multi_Pointer, .Slice:
+		return type_exprs_identical(a.elem, b.elem, m)
+	case .Dynamic:
+		// [dynamic] vs fixed-capacity [dynamic, N].
+		if a.dyn_fixed != b.dyn_fixed || a.array_len != b.array_len || a.array_len_name != b.array_len_name {
+			return false
+		}
+		return type_exprs_identical(a.elem, b.elem, m)
+	case .Array:
+		if a.array_len != b.array_len || a.array_len_expr != nil || b.array_len_expr != nil {
+			return false
+		}
+		if a.array_len_name != b.array_len_name {
+			return false
+		}
+		return type_exprs_identical(a.elem, b.elem, m)
+	case .Map:
+		return type_exprs_identical(a.key_elem, b.key_elem, m) && type_exprs_identical(a.elem, b.elem, m)
+	case .Soa:
+		return a.soa_kind == b.soa_kind && a.soa_ptr == b.soa_ptr && type_exprs_identical(a.elem, b.elem, m)
+	case .Procedure:
+		if a.proc_contextless != b.proc_contextless || a.proc_variadic != b.proc_variadic || len(a.proc_params) != len(b.proc_params) || len(a.proc_returns) != len(b.proc_returns) {
+			return false
+		}
+		for &pa, i in a.proc_params {
+			pb := &b.proc_params[i]
+			if (len(pa.name) > 0 && pa.name[0] == '$') != (len(pb.name) > 0 && pb.name[0] == '$') {
+				return false
+			}
+			if pa.variadic != pb.variadic || pa.by_ptr != pb.by_ptr || pa.any_int != pb.any_int {
+				return false
+			}
+			if !type_exprs_identical(pa.type_expr, pb.type_expr, m) {
+				return false
+			}
+		}
+		for &ra, i in a.proc_returns {
+			if !type_exprs_identical(ra.type_expr, b.proc_returns[i].type_expr, m) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// proc_decls_identical_type reports whether two procedure declarations denote
+// the same procedure type.
+@(private)
+proc_decls_identical_type :: proc(a, b: ^ast.Proc) -> bool {
+	if a.contextless != b.contextless || a.variadic != b.variadic || len(a.params) != len(b.params) || len(a.returns) != len(b.returns) {
+		return false
+	}
+	m: Poly_Map
+	defer {
+		delete(m.a_to_b)
+		delete(m.b_to_a)
+	}
+	for &pa, i in a.params {
+		pb := &b.params[i]
+		if (len(pa.name) > 0 && pa.name[0] == '$') != (len(pb.name) > 0 && pb.name[0] == '$') {
+			return false
+		}
+		if pa.variadic != pb.variadic || pa.by_ptr != pb.by_ptr || pa.any_int != pb.any_int {
+			return false
+		}
+		if !type_exprs_identical(pa.type_expr, pb.type_expr, &m) {
+			return false
+		}
+	}
+	for &ra, i in a.returns {
+		if !type_exprs_identical(ra.type_expr, b.returns[i].type_expr, &m) {
+			return false
+		}
+	}
+	return type_exprs_identical(a.return_type, b.return_type, &m)
+}
+
+@(private)
+find_ast_proc_index :: proc(file: ^ast.File, name: string) -> int {
+	for &apd, i in file.procs {
+		if apd.name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+// ast_proc_name_index maps procedure names to their AST index in one pass, so
+// per-name lookups (procedure groups, duplicated foreign link names) do not
+// each scan the whole procedure list.
+@(private)
+ast_proc_name_index :: proc(file: ^ast.File) -> map[string]int {
+	index := make(map[string]int, len(file.procs))
+	for &apd, i in file.procs {
+		if _, exists := index[apd.name]; !exists {
+			index[apd.name] = i
+		}
+	}
+	return index
+}
+
+// check_proc_group_member_types diagnoses members of a procedure group that
+// have the same type: overload resolution could never pick one. Like the
+// reference, members that are both polymorphic and constrained by a where
+// clause are allowed to collide.
+@(private)
+check_proc_group_member_types :: proc(file: ^ast.File, member_index: map[string]int, gd: ^ast.Proc_Group_Decl, diags: ^diag.List) -> bool {
+	ok := true
+	for i in 0 ..< len(gd.members) {
+		ai, has_ai := member_index[gd.members[i]]
+		if !has_ai || ai < 0 {
+			continue
+		}
+		a := &file.procs[ai]
+		for j in i + 1 ..< len(gd.members) {
+			aj, has_aj := member_index[gd.members[j]]
+			if !has_aj || aj < 0 {
+				continue
+			}
+			b := &file.procs[aj]
+			if a.where_expr != nil && b.where_expr != nil && (len(a.poly_names) > 0 || len(b.poly_names) > 0) {
+				continue
+			}
+			if !proc_decls_identical_type(a, b) {
+				continue
+			}
+			diag.add_note(diags, a.name_pos, b.name_pos, "Overloaded procedure '%s' has the same type as another procedure in the procedure group '%s'", gd.members[i], gd.name)
+			ok = false
+		}
+	}
+	return ok
+}
+
 // check_export_foreign_clashes diagnoses an exported procedure and a foreign
 // declaration sharing one link name with different signatures. The oracle
 // allows the pair when the signatures agree (the export interposes the foreign
@@ -44316,7 +44490,15 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		delete(proc_groups)
 	}
+	group_member_index: map[string]int
+	if len(file.proc_groups) > 0 {
+		group_member_index = ast_proc_name_index(file)
+	}
+	defer delete(group_member_index)
 	for &gd in file.proc_groups {
+		if !check_proc_group_member_types(file, group_member_index, &gd, diags) {
+			valid = false
+		}
 		ginfo := Proc_Group_Info{name = gd.name, is_builtin_wrapper = gd.is_builtin_wrapper}
 		for member_name in gd.members {
 			mi := find_proc(&program, member_name)
