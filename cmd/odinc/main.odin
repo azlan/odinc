@@ -67,6 +67,21 @@ apply_define_arg :: proc(arg: string) -> bool {
 	return true
 }
 
+// apply_int_div_zero_arg consumes
+// "-integer-division-by-zero:trap|zero|self|all-bits": the defined result of
+// an integer division or modulo by zero (see checked.Int_Div_Zero_Mode).
+apply_int_div_zero_arg :: proc(arg: string) -> bool {
+	prefix :: "-integer-division-by-zero:"
+	if !strings.has_prefix(arg, prefix) {
+		return false
+	}
+	if !driver.set_int_div_zero_mode(arg[len(prefix):]) {
+		fmt.eprintln("odinc: -integer-division-by-zero options are 'trap', 'zero', 'self', and 'all-bits'")
+		os.exit(2)
+	}
+	return true
+}
+
 // apply_noop_arg accepts official CLI flags that do not change what odinc
 // produces: vet/style diagnostics it does not model, the unused-defineables
 // warning (odinc never warns about them), and microarchitecture selection
@@ -247,6 +262,8 @@ main :: proc() {
 				i += 1
 			} else if apply_define_arg(arg) {
 				i += 1
+			} else if apply_int_div_zero_arg(arg) {
+				i += 1
 			} else if apply_noop_arg(arg) {
 				i += 1
 			} else if arg == "-file" {
@@ -330,6 +347,8 @@ main :: proc() {
 				i += 1
 			} else if apply_define_arg(arg) {
 				i += 1
+			} else if apply_int_div_zero_arg(arg) {
+				i += 1
 			} else if apply_noop_arg(arg) {
 				i += 1
 			} else if arg == "-keep-executable" {
@@ -400,6 +419,8 @@ main :: proc() {
 			} else if apply_lazy_bodies_arg(arg) {
 				i += 1
 			} else if apply_define_arg(arg) {
+				i += 1
+			} else if apply_int_div_zero_arg(arg) {
 				i += 1
 			} else if apply_noop_arg(arg) {
 				i += 1

@@ -46,6 +46,20 @@ add_define :: proc(name, value: string) {
 	parser2.add_define(name, value)
 }
 
+// set_int_div_zero_mode applies one -integer-division-by-zero:<mode> value.
+// The setting is process-wide: the checker (constant folding) and both
+// backends read it, and compiler_fingerprint keys all caches on it.
+set_int_div_zero_mode :: proc(name: string) -> bool {
+	switch name {
+	case "trap":     checked.int_div_zero_mode = .Trap
+	case "zero":     checked.int_div_zero_mode = .Zero
+	case "self":     checked.int_div_zero_mode = .Self
+	case "all-bits": checked.int_div_zero_mode = .AllBits
+	case:            return false
+	}
+	return true
+}
+
 @(private)
 parse_main_file :: proc(file: ^src.File, diags: ^diag.List) -> (^ast.File, bool) {
 	// parser2 consumes the official-shaped lexer2 stream directly (comments

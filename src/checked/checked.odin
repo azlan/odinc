@@ -7,6 +7,20 @@ import "../types"
 // Procedure-local checked tree. This is the last representation before machine
 // code; it exists only for one procedure at a time and is discarded after emission.
 
+// Int_Div_Zero_Mode is Odin's -integer-division-by-zero build setting: the
+// defined result of an integer division or modulo whose divisor is zero.
+//   trap:     no result; the code faults with ud2 (SIGILL), like the reference
+//   zero:     x/0 == 0, x%0 == x, x%%0 == x
+//   self:     x/0 == x, x%0 == 0, x%%0 == 0
+//   all-bits: x/0 == ~T(0), x%0 == x, x%%0 == x
+Int_Div_Zero_Mode :: enum u8 { Trap, Zero, Self, AllBits }
+
+// int_div_zero_mode is process-wide build configuration: the driver sets it
+// from the command line before anything is checked or emitted, and the checker
+// and both backends read it. It is part of the compiler fingerprint, so cache
+// entries, daemon sockets and persisted sessions never mix modes.
+int_div_zero_mode: Int_Div_Zero_Mode
+
 Unary_Op :: enum { Neg, Not, Complement, Abs, Sqrt, Count_Leading_Zeros, Count_Trailing_Zeros, Byte_Swap, Count_Ones, Count_Zeros, Conj }
 Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr, In, AndNot, Shl, Shr, Not_In, Mod, Min, Max }
 Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor, AndNot, Shl, Shr, LAnd, LOr, Mod }

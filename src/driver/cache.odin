@@ -5,6 +5,7 @@ import "core:os"
 import "core:strings"
 import "core:time"
 import "core:sys/linux"
+import "../checked"
 import "../packages"
 import "../parser2"
 
@@ -256,6 +257,12 @@ compiler_fingerprint :: proc() -> packages.Fingerprint {
 		packages.fingerprint_add_string(&fp, "define")
 		packages.fingerprint_add_string(&fp, d.name)
 		packages.fingerprint_add_string(&fp, d.value)
+	}
+	// -integer-division-by-zero changes constant folding and the emitted
+	// divide guards, so it is part of the build identity too.
+	if checked.int_div_zero_mode != .Trap {
+		packages.fingerprint_add_string(&fp, "integer-division-by-zero")
+		packages.fingerprint_add_u64(&fp, u64(checked.int_div_zero_mode))
 	}
 	return fp
 }
