@@ -26769,6 +26769,13 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								// arguments already bound every poly parameter this
 								// parameter uses; a literal that is the only
 								// determinant still infers from its elements.
+								//
+								// A *named* composite literal (`P{...}`) is not
+								// untyped: its checked type is already known, so
+								// element-wise inference must not override it
+								// (P :: [4]u8; f(a: [$N]$T) called with P{...}
+								// must bind T = u8, not the elements' int).
+								named_brace := e.args[oa].kind == .Struct_Literal && e.args[oa].name != "" && infer_arg_type != types.INVALID && infer_arg_type != types.VOID
 								used_brace := false
 								all_bound_brace := true
 								for pn_br, pi_br in tmpl.poly_names {
@@ -26779,7 +26786,10 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 										}
 									}
 								}
-								if used_brace && (all_bound_brace || later_concrete_lit) {
+								if named_brace {
+									// Fall through to infer_poly_from_type
+									// with the literal's checked type.
+								} else if used_brace && (all_bound_brace || later_concrete_lit) {
 									skip_infer_lit = true
 								} else if bok_br, bhandled_br := infer_poly_from_untyped_literal(c, tmpl, param.type_expr, e.args[oa], bounds, &int_bounds); bhandled_br {
 									if bok_br {

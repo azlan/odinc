@@ -1105,6 +1105,17 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run poly_named_literal 42 'package main
+P :: [4]u8
+f :: proc(a: [$N]$T) -> [N]T { return a }
+main :: proc() -> int {
+	// A named composite literal has a known type: it must drive the
+	// polymorphic inference (T = u8), not its untyped elements (int).
+	x := f(P{1, 2, 3, 4})
+	if x != (P{1, 2, 3, 4}) { return 1 }
+	return 42
+}'
+
 llvm_and_run llvm_scalar 29 'package main
 main :: proc() -> int {
 	x := 0
