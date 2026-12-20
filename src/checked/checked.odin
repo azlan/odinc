@@ -18,7 +18,9 @@ Int_Div_Zero_Mode :: enum u8 { Trap, Zero, Self, AllBits }
 // int_div_zero_mode is process-wide build configuration: the driver sets it
 // from the command line before anything is checked or emitted, and the checker
 // and both backends read it. It is part of the compiler fingerprint, so cache
-// entries, daemon sockets and persisted sessions never mix modes.
+// entries, daemon sockets and persisted sessions never mix modes. A per-file
+// `#+feature integer-division-by-zero:` override is parsed but not applied:
+// odinc merges a package's files and keeps no file identity on expressions.
 int_div_zero_mode: Int_Div_Zero_Mode
 
 Unary_Op :: enum { Neg, Not, Complement, Abs, Sqrt, Count_Leading_Zeros, Count_Trailing_Zeros, Byte_Swap, Count_Ones, Count_Zeros, Conj }
