@@ -3599,6 +3599,7 @@ allocator_call_from :: proc(l: ^Lowerer, info: Allocator_Info, callee_v, data_v:
 	args[3] = align
 	args[4] = old_ptr
 	args[5] = old_size
+
 	if argc == 7 {
 		// Caller location: the checked program keeps no source table for an
 		// arbitrary expression position, so it is zeroed; the allocator uses
@@ -5245,6 +5246,12 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Soa_Pointer_Make:
 		return lower_soa_pointer_make(l, e)
 
+	case .Reserve_Soa:
+		return lower_soa_reserve(l, e)
+
+	case .Soa_Zip:
+		return lower_soa_zip(l, e)
+
 	case .Index:
 		if is_soa_index_expr(l, e) {
 			return lower_soa_index_value(l, e)
@@ -6048,6 +6055,9 @@ lower_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		lower_fail(l, "any literal with more than two fields")
 		return INVALID_VALUE
+	}
+	if kind == .Soa {
+		return lower_soa_literal(l, e)
 	}
 	is_vec := value_class(l.tt, lit_ty) == .Vec128
 	// A wide SIMD literal is a memory object like a matrix: its lanes are

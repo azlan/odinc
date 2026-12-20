@@ -5436,6 +5436,66 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Spread append: from another #soa header's slice view (columns are
+		// staged, so growth cannot free the source), from the array itself,
+		// and from a flat slice.
+		"soa_append_spread",
+		`package main
+P :: struct { x, y: int }
+main :: proc() -> int {
+	_ = context.allocator
+	d := make(#soa[dynamic]P, 0, 2)
+	defer delete(d)
+	for i in 0 ..< 4 { append(&d, P{i, i * 10}) }
+	o := make(#soa[dynamic]P, 0, 3)
+	defer delete(o)
+	for i in 0 ..< 3 { append(&o, P{100 + i, 0}) }
+	append(&d, ..o[:])
+	if len(d) != 7 || d[5].x != 101 { return 1 }
+	n := len(d)
+	append(&d, ..d[:n])
+	if len(d) != 2 * n || d[n].x != d[0].x || d[2 * n - 1].y != d[n - 1].y { return 2 }
+	fl := []P{{7, 8}, {9, 10}}
+	append(&d, ..fl)
+	if len(d) != 2 * n + 2 || d[2 * n].x != 7 || d[2 * n + 1].y != 10 { return 3 }
+	fc: #soa[dynamic; 4]P
+	append(&fc, ..o[:])
+	append(&fc, ..o[:])
+	if len(fc) != 4 || fc[3].x != 102 { return 4 }
+	return 42
+}`,
+	},
+	{
+		// reserve grows without elements, soa_zip views existing slices, and
+		// #soa array literals fill inline columns (with a length for the
+		// fixed-capacity dynamic kind).
+		"soa_reserve_zip_literal",
+		`package main
+P :: struct { x, y: int }
+main :: proc() -> int {
+	_ = context.allocator
+	d := make(#soa[dynamic]P, 0, 2)
+	defer delete(d)
+	append(&d, P{1, 2}, P{3, 4})
+	reserve(&d, 50)
+	if cap(d) < 50 || len(d) != 2 { return 1 }
+	if d[1].x != 3 { return 2 }
+	append(&d, P{5, 6})
+	if d[2].y != 6 { return 3 }
+	xs := []int{1, 2, 3}
+	ys := []int{0, 0, 0}
+	z := soa_zip(x = xs, y = ys)
+	if len(z) != 3 { return 4 }
+	for &e in z { e.y = e.x * 2 }
+	if ys[2] != 6 || xs[1] != 2 { return 5 }
+	f := #soa[3]P{{1, 2}, {3, 4}, {5, 6}}
+	if f[0].x != 1 || f[2].y != 6 { return 6 }
+	g: #soa[dynamic; 4]P = {{1, 2}, {3, 4}}
+	if len(g) != 2 || g[1].y != 4 { return 7 }
+	return 42
+}`,
+	},
+	{
 		// The &ref loop merge keeps direct column writes: a leaf the body
 		// did not touch through the element copy is not clobbered by the
 		// scatter-back, and only changed leaves are written.
