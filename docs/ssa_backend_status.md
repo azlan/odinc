@@ -266,7 +266,9 @@ Covered operations (one-word `Int` and `Float` value classes):
   lane-granular shuffles (multi-source, sub-dword) through memory temps,
   lane-wise compares to a mask for every predicate (`pcmpeq*`/`pcmpgt*` for
   integer lanes, the sign-bit flip for unsigned ones, `cmpps`/`cmppd` for
-  float lanes; f16 lanes widen to f32 lane by lane at lowering), lane-wise
+  float lanes; f16 lanes widen to f32 lane by lane at lowering, and 64-bit
+  integer ordered compares walk the lanes scalar because SSE2 has no packed
+  64-bit compare - see M8.112), lane-wise
   select (built from xor/and/xor), horizontal reductions (and/or/xor by
   folding, min/max/add/mul by a scalar lane walk), vector literals, lane
   indexing/extract/replace, SIMD transmutes, and SSE + SSEUP parameters/
@@ -275,7 +277,7 @@ Covered operations (one-word `Int` and `Float` value classes):
   memory object: locals/parameters/results, literals, whole-value copies,
   lane indexing, swizzles/shuffles, `simd.extract`/`simd.replace`,
   element-wise add/sub/mul/div/rem/bitwise as unrolled lane loops (plus
-  compound assignment and unary negation), mask comparisons
+  compound assignment, unary negation and lane-type conversions), mask comparisons
   (`simd.lanes_*`), shifts by a vector or scalar count, `simd.select`,
   horizontal reductions, `simd.min`/`max`, and the bit-gather extracts
   (see the M8.111 and M8.98 evidence). Remaining fallbacks: f16 `min`/`max`
@@ -596,7 +598,73 @@ as `folded reload(s)`.
 
 ## Evidence
 
-### M8.112 evidence
+### M8.113 evidence
+
+**8-byte SIMD values end to end; ordered compares of 64-bit integer lanes.**
+
+8-byte (one-word) SIMD vectors (`#simd[2]f32`, `#simd[2]i32`, `#simd[1]u64`,
+`#simd[8]u8`, `#simd[4]u16`, ...) lower as `Mem` values. The representation
+decision is to keep that class instead of introducing a one-word integer
+class: every memory-object SIMD operator (mask compares, shifts, select,
+reduce, min/max, negate, bit-gather, extract/replace, lane conversion) is
+written against an address and shared with the wider vectors, while a
+one-word integer class would either duplicate all of it or silently make
+lane-wise arithmetic scalar word arithmetic (wrong for every multi-lane
+vector). The ABI still classifies the object as its one machine word
+exactly like the direct emitter. What was actually missing: an 8-byte
+vector lane conversion (`(#simd[2]i32)(v)`) fell back because `convert_value`
+had no float <-> integer scalar forms; it now mirrors `lower_conversion`
+(`FPToSI`/`FPToUI`, `SIToFP`/`UIToFP`).
+
+64-bit integer ordered lane compares (`simd.lanes_lt/le/gt/ge` on
+`#simd[N]i64/u64`) had no packed form: SSE2 has no 64-bit compare. On
+16-byte vectors (`Vec128`) `enc_vec_cmp` now walks the two lanes scalar
+through the red zone - load the full 64-bit lanes, `cmp`, the predicate's
+signed or unsigned condition via `setcc`, zero-extend, negate to an
+all-ones mask - exactly the direct emitter's lane loop, and
+`m_instr_scratch` declares `rax`/`rcx` for it. The selector's `ordered
+comparison of 64-bit integer vector lanes` fallback is gone. Wider vectors
+already used the memory-object lane loop.
+
+The direct emitter moved 16-byte `movups` chunks over float vectors
+narrower than 16 bytes (8-byte vectors, 4-byte f32), reading and writing
+past the object; the chunk width is now `min(16, remaining)`
+(`movups`/`movsd`/`movss`). It showed up as a wrong `#simd[2]f32` multiply
+result.
+
+Evidence:
+
+- `INTERP_CASES` gained `simd64_local_ops`: 8-byte locals, copies and
+  literals, static and dynamic lane access, `simd_extract`/`simd_replace`,
+  float and integer arithmetic/bitwise/shift/min/max/negate/abs, mask
+  compares, lane conversions both ways, a transmute, a struct field, an
+  array element, a pointer store, indexing an rvalue result, a by-value
+  parameter/result, reductions, and a 4-byte `#simd[1]f32` multiply.
+- `INTERP_CASES` gained `simd_lanes_64bit_ordered`: signed and unsigned
+  lt/le/gt/ge on 16-byte vectors with boundary values (the signed extremes
+  and the unsigned sign bit), 32-byte i64/u64 compares, select and a
+  32-byte mask reduction.
+- Both pass interpreted (`test_interp_scalar_cases`,
+  `test_passes_preserve_interp_results`) and are built with the direct
+  emitter and with `-backend:ssa` under linear scan with and without the IR
+  passes and the all-spilled reference allocator: identical exit status and
+  **zero SSA fallbacks** in all three configurations.
+- Oracle agreement: the same computations written with `core:simd`
+  (`extract` instead of lane indexing) return the same values under the
+  official compiler, and a boundary-value sweep over all eight predicates
+  (every pair of 0, +-1, +-5, `INT64_MAX`/`MIN`, the unsigned sign bit, ...)
+  matched scalar `i64`/`u64` expectations under SSA.
+- `src/ir` 39 tests, all but the pre-existing `test_pair_values_differential`
+  direct-emitter SIGSEGV cases (also failing with the pre-change compiler);
+  `src/backend/x64` 96/96.
+
+Known limitation (pre-existing, not introduced here): 16-byte `Vec128`
+`simd.select` is a bitwise blend while the direct emitter's select copies
+whole non-zero mask lanes, so a non-canonical mask literal selects
+differently; comparison-produced masks (all-ones lanes) agree. The direct
+emitter also mis-reads an 8-byte mask lane in some stack layouts
+(`simd.select` after another mask/extract sequence), reproduced on the
+pre-change compiler.
 
 **Machine-state builtins under SSA: stack/frame addresses, rdtsc,
 cpuid/xgetbv and the debug trap.**
