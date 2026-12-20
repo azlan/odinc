@@ -474,6 +474,9 @@ Proc :: struct {
 	is_stdlib: bool,
 	is_builtin_wrapper: bool,
 	asm_body: string,
+	// Byte offset of asm_body within the flattened source, so a checker can map
+	// an offset inside the body text to a source position.
+	asm_body_pos: int,
 	asm_ins: []Asm_Map,
 	asm_outs: []Asm_Map,
 	// Register names listed by `#clobber` in the asm constraint list.
@@ -481,6 +484,10 @@ Proc :: struct {
 	// `#align_stack` in the asm constraint list: the template may use the
 	// stack (push/call/write the stack pointer).
 	asm_align_stack: bool,
+	// Target features this procedure enables (`@(enable_target_feature="...")`).
+	// An inline asm template carrying features is only inlined where they are
+	// enabled, so calls to it are checked against the caller's set.
+	target_features: []string,
 	// Identity of the source file this procedure was parsed from (0 when
 	// unknown). Positions are file-relative, so a source-range comparison is
 	// only meaningful between declarations of the same source file.

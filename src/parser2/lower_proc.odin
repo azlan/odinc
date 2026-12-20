@@ -70,6 +70,7 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		}
 		pd.deferred_kind = l.pending_deferred_kind
 		pd.deferred_name = l.pending_deferred_name
+		pd.target_features = take_target_features(l)
 		l.pending_is_test = false
 		l.pending_is_test_pos = 0
 		l.pending_is_init = false
@@ -369,6 +370,14 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node, is_decl := true) -
 				pd.returns = results
 			}
 		}
+		if sig.diverging {
+			// `-> !`: the template never falls through to its caller.
+			te := new_type_node(l)
+			te.kind = .Named
+			te.name = "never"
+			te.pos = int(sig.begin)
+			pd.return_type = te
+		}
 	}
 	ins := arena_slice(ast.Asm_Map, l, len(v.list))
 	outs := arena_slice(ast.Asm_Map, l, len(v.list))
@@ -442,8 +451,35 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node, is_decl := true) -
 	pd.asm_outs = outs[:no]
 	pd.asm_clobbers = clobbers[:nc]
 	pd.asm_body = v.text
+	if v.text != "" {
+		// The body text is a slice of the source; recover where it starts so
+		// body-relative offsets can be turned into source positions.
+		if off := substr_index(l.src.text[int(v.begin):int(v.end)], v.text); off >= 0 {
+			pd.asm_body_pos = int(v.begin) + off
+		}
+	}
+	if is_decl {
+		pd.target_features = take_target_features(l)
+	}
 	pd.end_pos = int(v.end)
 	return pd
+}
+
+// substr_index finds the first occurrence of needle in haystack, or -1.
+@(private)
+substr_index :: proc(haystack, needle: string) -> int {
+	if len(needle) == 0 {
+		return 0
+	}
+	if len(needle) > len(haystack) {
+		return -1
+	}
+	for i in 0 ..= len(haystack) - len(needle) {
+		if haystack[i:i+len(needle)] == needle {
+			return i
+		}
+	}
+	return -1
 }
 
 // lower_where_clauses joins `where` clause expressions with `&&`, matching the
@@ -561,6 +597,9 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	if attrs := node_attributes(l.p2, n); len(attrs) > 0 {
 		process_attributes(l, attrs)
 	}
+	// A declaration that does not consume the pending target features (a
+	// plain constant, say) must not leak them to the next nested declaration.
+	defer clear(&l.pending_target_features)
 	if n.is_mutable {
 		return lower_local_decl(l, n)
 	}

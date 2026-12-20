@@ -233,6 +233,8 @@ Procedure :: struct {
 	asm_clobbers: [dynamic]string,
 	// `#align_stack`: the body may use the stack, so the emitter aligns it.
 	asm_align_stack: bool,
+	// Target features enabled by `@(enable_target_feature)` on this procedure.
+	target_features: [dynamic]string,
 	// Constants named by the asm body, resolved to immediates by the emitter.
 	asm_consts: [dynamic]Asm_Const,
 	// Procedures named by `call` instructions in the asm body.
@@ -445,6 +447,10 @@ destroy_procedure :: proc(p: ^Procedure) {
 		delete(at.name)
 	}
 	delete(p.asm_call_targets)
+	for tf in p.target_features {
+		delete(tf)
+	}
+	delete(p.target_features)
 	delete(p.stmts)
 	p^ = Procedure{}
 }

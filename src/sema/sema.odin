@@ -31273,6 +31273,7 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 				callee_index = -1
 			}
 		}
+		asm_check_call_site_features(c, callee_index, e.name, e.pos)
 		if callee_index < 0 && e.name == "typeid_of" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'typeid_of' expects exactly 1 argument, got %d", len(e.args))
@@ -41926,7 +41927,7 @@ resolve_asm_body_calls :: proc(c: ^Checker, proc_index: int, body: string, pos: 
 				continue
 			}
 			if c.program.procs[pi].has_context {
-				diag.add(c.diags, pos, "'%s' uses the Odin calling convention, whose hidden 'context' argument an asm template cannot pass; give it another calling convention, such as \"c\" or \"contextless\"", target)
+				diag.add(c.diags, pos, "'%s' uses the Odin calling convention, whose hidden 'context' argument an 'asm' template cannot pass; give it another calling convention, such as \"c\" or \"contextless\"", target)
 				c.ok = false
 				continue
 			}
@@ -41937,7 +41938,7 @@ resolve_asm_body_calls :: proc(c: ^Checker, proc_index: int, body: string, pos: 
 		// keys it by its mangled name, so match its declared base name.
 		if pi_d := find_proc_by_declared_base(c.program, target); pi_d >= 0 {
 			if c.program.procs[pi_d].has_context {
-				diag.add(c.diags, pos, "'%s' uses the Odin calling convention, whose hidden 'context' argument an asm template cannot pass; give it another calling convention, such as \"c\" or \"contextless\"", target)
+				diag.add(c.diags, pos, "'%s' uses the Odin calling convention, whose hidden 'context' argument an 'asm' template cannot pass; give it another calling convention, such as \"c\" or \"contextless\"", target)
 				c.ok = false
 				continue
 			}
@@ -41970,7 +41971,7 @@ resolve_asm_body_calls :: proc(c: ^Checker, proc_index: int, body: string, pos: 
 				}
 			}
 			if any_q && all_ctx {
-				diag.add(c.diags, pos, "'%s' uses the Odin calling convention, whose hidden 'context' argument an asm template cannot pass; give it another calling convention, such as \"c\" or \"contextless\"", base_q)
+				diag.add(c.diags, pos, "'%s' uses the Odin calling convention, whose hidden 'context' argument an 'asm' template cannot pass; give it another calling convention, such as \"c\" or \"contextless\"", base_q)
 				c.ok = false
 			} else if candidate_q >= 0 && !ambiguous_q {
 				asm_register_call_target(c, proc_index, target, candidate_q)
@@ -41984,7 +41985,7 @@ resolve_asm_body_calls :: proc(c: ^Checker, proc_index: int, body: string, pos: 
 				continue
 			}
 			if types.kind_of(tt, loc.type) == .Procedure && !types.proc_data(tt, loc.type).is_contextless {
-				diag.add(c.diags, pos, "'%s' uses the Odin calling convention, whose hidden 'context' argument an asm template cannot pass; give it another calling convention, such as \"c\" or \"contextless\"", target)
+				diag.add(c.diags, pos, "'%s' uses the Odin calling convention, whose hidden 'context' argument an 'asm' template cannot pass; give it another calling convention, such as \"c\" or \"contextless\"", target)
 				c.ok = false
 			}
 			break
@@ -43787,6 +43788,9 @@ types.add_alias(&program.types, cd.name, tid)
 			append_fast(&cp.asm_clobbers, cname)
 		}
 		cp.asm_align_stack = apd.asm_align_stack
+		for tf in apd.target_features {
+			append_fast(&cp.target_features, strings.clone(tf))
+		}
 		if apd.is_asm {
 			// A template that pushes, calls or writes the stack pointer must
 			// declare #align_stack: without it the stack need not be aligned
@@ -43938,7 +43942,9 @@ types.add_alias(&program.types, cd.name, tid)
 				valid = false
 				rtype = types.INVALID
 			}
-			append_fast(&cp.returns, checked.Return_Info{type = rtype, name = "", local = -1})
+			if !cp.is_never {
+				append_fast(&cp.returns, checked.Return_Info{type = rtype, name = "", local = -1})
+			}
 		}
 
 		if len(cp.returns) == 0 {
@@ -45364,8 +45370,12 @@ types.add_alias(&program.types, cd.name, tid)
 				pd_start_d := len(const_env.pending_global_reads)
 				saved_exp_dyn := c.expected_type
 				c.expected_type = gtype_dyn
+				c.ok = true
 				val_dyn := check_expr(&c, expr_dyn, false)
 				c.expected_type = saved_exp_dyn
+				if !c.ok {
+					valid = false
+				}
 				c.procedure = &program.procs[dyn_idx]
 				tainted_d := false
 				for pti in pd_start_d ..< len(const_env.pending_global_reads) {
@@ -45559,6 +45569,7 @@ types.add_alias(&program.types, cd.name, tid)
 			// it are immediate operands at emission.
 			resolve_asm_body_consts(&c, proc_index_of_apd[i], i, apd.asm_body, apd.pos)
 			resolve_asm_body_calls(&c, proc_index_of_apd[i], apd.asm_body, apd.pos)
+			validate_asm_template(&c, apd, &c.program.procs[proc_index_of_apd[i]])
 			all_named := len(c.procedure.returns) > 0
 			for r in c.procedure.returns {
 				if r.name == "" {

@@ -237,6 +237,10 @@ proc_content_hash :: proc(p: ^checked.Procedure) -> Proc_Hash {
 		hs_str(&h, c)
 	}
 	hs_bool(&h, p.asm_align_stack)
+	hs_u64(&h, u64(len(p.target_features)))
+	for tf in p.target_features {
+		hs_str(&h, tf)
+	}
 	hs_u64(&h, u64(len(p.branch_line_starts)))
 	for s in p.branch_line_starts {
 		hs_int(&h, s)

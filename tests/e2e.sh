@@ -8229,6 +8229,10 @@ expect_reject asm_clobber_pinned_output "which '#clobber' also names" 'package m
 f :: asm(x: u32) -> (r: u32) [r = %eax, #clobber %rax] { mov r, x }
 main :: proc() { _ = f(1) }'
 
+expect_reject asm_clobber_tied_output "which '#clobber' also names" 'package main
+f :: asm(x: u64) -> (r: u64) [x -> r = %rdx, #clobber %rdx] { add r, 1 }
+main :: proc() { _ = f(1) }'
+
 # A named Odin procedure is a valid direct call target as long as its calling
 # convention has no hidden context argument.
 build_and_run asm_call_named_proc 42 'package main
@@ -8271,6 +8275,111 @@ get7 :: asm() -> (r: u64) [r = %rax, #preserve %rbx, #volatile, #align_stack] {
 }
 main :: proc() -> int {
 	if get7() != 7 { return 1 }
+	return 42
+}'
+
+# Asm template validation: a mnemonic that does not exist on the target, an
+# operand list matching no encoding form, an output not written on every
+# returning path, and control flow contradicting the declared signature are
+# compile errors, not silent UD2 / garbage register contents.
+expect_reject asm_unknown_mnemonic "Unknown mnemonic for this target platform: frobnicate" 'package main
+f :: asm(x: u64) -> (r: u64) [x -> r] { frobnicate r }
+main :: proc() { _ = f(1) }'
+
+expect_reject asm_unknown_mnemonic_prefix "Unknown mnemonic/prefix for this target platform" 'package main
+f :: asm() { frobnicate }
+main :: proc() { f() }'
+
+expect_reject asm_implicit_accumulator "takes no implicit accumulator" 'package main
+f :: asm(x: u64) -> (r: u64) [x -> r = %rax] { add 5 }
+main :: proc() { _ = f(1) }'
+
+expect_reject asm_shift_count_must_be_cl "must be %cl or an 8-bit operand pinned to %rcx" 'package main
+f :: asm(x: u64, c: u64) -> (r: u64) [x -> r, c = %rcx] { shr r, c }
+main :: proc() { _ = f(1, 1) }'
+
+expect_reject asm_operand_wrong_register_class "wrong register class" 'package main
+f :: asm(x: u64) [x = %rax] { mov %xmm0, %xmm1 }
+main :: proc() { f(1) }'
+
+expect_reject asm_double_shift_operand_count "expects 3 operands, got 2" 'package main
+f :: asm(a: u64, b: u64) -> (r: u64) [a -> r] { shld r, b }
+main :: proc() { _ = f(1, 1) }'
+
+expect_reject asm_writeback_unsupported "#pre/#post asm memory operands are not supported" 'package main
+f :: asm(p: [^]u64, a: u64) [#volatile] { mov a, #post [p] }
+main :: proc() { f(nil, 1) }'
+
+expect_reject asm_output_not_assigned "is not assigned on all paths" 'package main
+f :: asm() -> (r: u64) { nop }
+main :: proc() { _ = f() }'
+
+expect_reject asm_output_not_assigned_on_branch "is not assigned on all paths" 'package main
+f :: asm(x: u64) -> (r: u64) [x = %rcx, r = %rax] {
+	cmp %rcx, 0
+	je .skip
+	mov %rax, 1
+.skip:
+}
+main :: proc() { _ = f(1) }'
+
+# The same template with the assignment on every path is accepted.
+build_and_run asm_output_assigned_on_all_branches 42 'package main
+g :: asm(x: u64) -> (r: u64) [x = %rcx, r = %rax] {
+	cmp %rcx, 0
+	je .done
+	mov %rax, 1
+.done:
+	mov %rax, 2
+}
+main :: proc() -> int {
+	if g(1) != 2 { return 1 }
+	return 42
+}'
+
+expect_reject asm_diverging_falls_through "declared diverging (-> !) but a reachable path can fall through" 'package main
+not_never :: proc "c" () {}
+f :: asm(g: proc "c" ()) -> ! [#volatile, #align_stack] { call g }
+main :: proc() { f(not_never) }'
+
+expect_reject asm_no_return_path "no reachable path that returns" 'package main
+f :: asm() [#volatile] { ret }
+main :: proc() { f() }'
+
+expect_reject asm_control_self_loop "forms an unconditional self-loop" 'package main
+f :: asm() [#volatile] { .spin: jmp .spin }
+main :: proc() { f() }'
+
+expect_reject asm_template_target_feature "requires the target feature 'avx'" 'package main
+f :: asm(a, b: #simd[8]f32) -> (r: #simd[8]f32) { vaddps r, a, b }
+main :: proc() { _ = f(1, 2) }'
+
+expect_reject asm_call_site_target_feature "requires the calling procedure to at least enable the same feature" 'package main
+@(enable_target_feature="avx")
+f :: asm(a, b: #simd[8]f32) -> (r: #simd[8]f32) { vaddps r, a, b }
+g :: proc() -> #simd[8]f32 { return f(1, 2) }
+main :: proc() { _ = g() }'
+
+expect_reject asm_call_site_target_feature_file_scope "must be enabled globally" 'package main
+@(enable_target_feature="avx")
+f :: asm(a, b: #simd[8]f32) -> (r: #simd[8]f32) { vaddps r, a, b }
+k := f(1, 2)
+main :: proc() { _ = k }'
+
+# A call to an internal label is a real subroutine: the call returns, and a
+# `ret` inside it returns to the call site (all of this is a valid template).
+build_and_run asm_call_label_subroutine 42 'package main
+quad :: asm(x: u64) -> (r: u64) [x -> r = %rax, #align_stack] {
+	call .double
+	call .double
+	jmp .done
+.double:
+	add %rax, %rax
+	ret
+.done:
+}
+main :: proc() -> int {
+	if quad(10) != 40 { return 1 }
 	return 42
 }'
 

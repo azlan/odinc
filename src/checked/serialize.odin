@@ -118,6 +118,10 @@ proc_export :: proc(w: ^persist.Writer, p: ^Procedure, ast_proc: ^ast.Proc, file
 		persist.put_str(w, s)
 	}
 	persist.put_bool(w, p.asm_align_stack)
+	persist.put_u32(w, u32(len(p.target_features)))
+	for s in p.target_features {
+		persist.put_str(w, s)
+	}
 	persist.put_u32(w, u32(len(p.asm_consts)))
 	for &ac in p.asm_consts {
 		persist.put_str(w, ac.name)
@@ -449,6 +453,15 @@ proc_import :: proc(r: ^persist.Reader, p: ^Procedure, ast_proc: ^ast.Proc, file
 		p.asm_clobbers[i] = persist.get_str(r)
 	}
 	p.asm_align_stack = persist.get_bool(r)
+	n_tf := int(persist.get_u32(r))
+	if !r.ok || n_tf < 0 || n_tf > 1 << 24 {
+		return pfail(stage)
+	}
+	stage = "target_features"
+	p.target_features = make([dynamic]string, n_tf)
+	for i in 0 ..< n_tf {
+		p.target_features[i] = persist.get_str(r)
+	}
 	n_ac := int(persist.get_u32(r))
 	if !r.ok || n_ac < 0 || n_ac > 1 << 24 {
 		return pfail(stage)

@@ -391,6 +391,8 @@ Lower :: struct {
 	pending_link_prefix:       string,
 	pending_deferred_kind:     ast.Deferred_Proc_Kind,
 	pending_deferred_name:     string,
+	// `@(enable_target_feature="...")` values applying to the next declaration.
+	pending_target_features:   [dynamic]string,
 	foreign_alias:             string,
 	// `@(link_prefix=...)` captured at the current foreign block's start.
 	foreign_link_prefix:       string,
@@ -1062,6 +1064,25 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 				}
 				l.pending_deferred_kind = dk
 				l.pending_deferred_name = dotted_name(l, value)
+			case "enable_target_feature":
+				// `@(enable_target_feature="avx")`: the features this
+				// declaration's code enables. An inline asm template's
+				// features are checked at every call site, since the
+				// template is inlined there.
+				if value != nil && value.kind == .Basic_Lit {
+					if bytes, ok := decode_raw_string(l, value.text); ok {
+						s := string(bytes)
+						start := 0
+						for i in 0 ..= len(s) {
+							if i == len(s) || s[i] == ',' || s[i] == ' ' {
+								if i > start {
+									append(&l.pending_target_features, s[start:i])
+								}
+								start = i + 1
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1116,6 +1137,20 @@ reset_pending :: proc(l: ^Lower) {
 	l.pending_link_prefix = ""
 	l.pending_deferred_kind = .None
 	l.pending_deferred_name = ""
+	clear(&l.pending_target_features)
+}
+
+// take_target_features hands the pending @(enable_target_feature) values to the
+// declaration being lowered.
+take_target_features :: proc(l: ^Lower) -> []string {
+	n := len(l.pending_target_features)
+	if n == 0 {
+		return nil
+	}
+	out := arena_slice(string, l, n)
+	copy(out, l.pending_target_features[:])
+	clear(&l.pending_target_features)
+	return out
 }
 
 // ---------------------------------------------------------------------------
