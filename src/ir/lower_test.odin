@@ -1197,6 +1197,40 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// A narrow bit set's complement keeps only the bits that name an
+		// element: sparse enum values and an integer element range both
+		// mask, and a 2-word set masks the high lane too - a plain bitwise
+		// complement of the backing words would leave bits no element can
+		// address.
+		"narrow_bit_set_complement_mask",
+		`package main
+E8 :: enum u8 { A = 0, C = 2, F = 5 }
+S8 :: bit_set[E8; u8]
+E16 :: enum u16 { A = 0, C = 2, F = 9 }
+S16 :: bit_set[E16; u16]
+E64 :: enum u64 { A = 0, C = 2, Z = 60 }
+S64 :: bit_set[E64; u64]
+E128 :: enum u8 { A = 0, C = 2, Z = 100 }
+S128 :: bit_set[E128; [2]u64]
+R :: bit_set[3 ..< 8; u8]
+main :: proc() -> int {
+	a: S8 = {}
+	if transmute(u8)(~a) != 0b10_0101 { return 1 }
+	if transmute(u8)(~S8{.A}) != 0b10_0100 { return 2 }
+	w: S128 = {}
+	if ~w != (S128{.A, .C, .Z}) { return 3 }
+	if ~(S128{.Z}) != (S128{.A, .C}) { return 4 }
+	r: R = {3, 5}
+	if transmute(u8)(~r) != 0b1_1010 { return 5 }
+	h: S16 = {}
+	if transmute(u16)(~h) != 0b10_0000_0101 { return 6 }
+	q: S64 = {}
+	if transmute(u64)(~q) != ((u64(1) << 60) | 5) { return 7 }
+	return 0
+}`,
+		0,
+	},
+	{
 		// The overflow intrinsics return (wrapped value, did-overflow) for
 		// every integer width; unsigned add/sub/mul.
 		"overflow_add_sub_unsigned",
