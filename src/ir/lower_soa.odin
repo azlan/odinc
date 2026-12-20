@@ -642,11 +642,24 @@ lower_soa_ptr_field_addr :: proc(l: ^Lowerer, e: ^checked.Expr, ptr_expr: ^check
 		lower_fail(l, "field not inside an #soa column")
 		return INVALID_VALUE
 	}
-	if !direct {
-		lower_fail(l, "multi-leaf field through an #soa pointer")
-		return INVALID_VALUE
-	}
 	leaves_p := types.soa_flatten_fields(l.tt, elem_base)
+	defer delete(leaves_p)
+	if !direct {
+		// The field spans leaves: gather its leaves into a temporary, the
+		// same materialization a multi-leaf field of an #soa index uses.
+		tmp := alloca_object(l, e.type)
+		mem_zero(&l.b, tmp, i64(field_size))
+		for leaf_g, li_g in leaves_p {
+			if leaf_g.elem_offset < total_off || leaf_g.elem_offset >= total_off + field_size {
+				continue
+			}
+			fsz := types.size_of(l.tt, leaf_g.type)
+			src := soa_col_elem_addr(l, base, li_g, idx, leaf_g.type)
+			dst := field_ptr(&l.b, tmp, leaf_g.elem_offset - total_off, types.add_pointer(l.tt, leaf_g.type))
+			blit(&l.b, dst, src, i64(fsz))
+		}
+		return tmp
+	}
 	leaf_type := e.type
 	for leaf_p, li_p in leaves_p {
 		if li_p == col {
@@ -654,7 +667,6 @@ lower_soa_ptr_field_addr :: proc(l: ^Lowerer, e: ^checked.Expr, ptr_expr: ^check
 			break
 		}
 	}
-	delete(leaves_p)
 	addr := soa_col_elem_addr(l, base, col, idx, leaf_type)
 	if sub != 0 {
 		return field_ptr(&l.b, addr, sub, types.add_pointer(l.tt, e.type))

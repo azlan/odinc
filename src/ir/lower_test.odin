@@ -5557,6 +5557,74 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// A field spanning several #soa leaves read through a #soa^ pointer:
+		// the leaves are gathered into a temporary (both the direct emitter
+		// and the SSA lowering take the same path).
+		"soa_ptr_multi_leaf",
+		`package main
+
+Inner :: struct { x, y: int }
+E :: struct { #soa_split pos: [2]int, inner: Inner, w: int }
+
+probe :: #force_no_inline proc(p: #soa^#soa[3]E) -> int {
+	v := p.pos
+	if v[0] != 1 || v[1] != 11 { return 1 }
+	iv := p.inner
+	if iv.x != 7 || iv.y != 9 { return 2 }
+	return 42
+}
+
+main :: proc() -> int {
+	s: #soa[3]E
+	s[1] = E{pos = {1, 11}, inner = {7, 9}, w = 5}
+	p := &s[1]
+	return probe(p)
+
+		// Sret results crossing SSA procedure boundaries: a >16-byte struct
+		// returned by value (hidden pointer in the first integer argument
+		// register), combined with a multi-return neighbor, an sret result
+		// used as an argument, a union-typed sret return with an error arm and
+		// recursion through the sret path.
+		"sret_aggregate_calls",
+		`package main
+Big :: struct { a, b, c: int }
+Err :: enum { None, Bad }
+Res :: union { Big, Err }
+
+make_big :: #force_no_inline proc(x: int) -> Big { return Big{x, x + 1, x + 2} }
+
+pair_big :: #force_no_inline proc(x: int) -> (Big, bool) { return Big{x, x, x}, x > 0 }
+
+sum_big :: #force_no_inline proc(b: Big) -> int { return b.a + b.b + b.c }
+
+res_big :: #force_no_inline proc(bad: bool) -> Res {
+	if bad { return Err.Bad }
+	return Big{4, 5, 6}
+}
+
+rec_big :: #force_no_inline proc(n: int) -> Big {
+	if n <= 0 { return Big{1, 2, 3} }
+	p := rec_big(n - 1)
+	return Big{p.a + 1, p.b + 2, p.c + 3}
+}
+
+main :: proc() -> int {
+	b := make_big(10)
+	if sum_big(b) != 33 { return 1 }
+	if sum_big(make_big(1)) != 6 { return 2 }
+	p, ok := pair_big(5)
+	if !ok || sum_big(p) != 15 { return 3 }
+	r := res_big(false)
+	if v, okv := r.(Big); !okv || v.a != 4 || v.b != 5 || v.c != 6 { return 4 }
+	e := res_big(true)
+	if v, oke := e.(Err); !oke || v != Err.Bad { return 5 }
+	q := rec_big(3)
+	if q.a != 4 || q.b != 8 || q.c != 12 { return 6 }
+	return 42
+}`,
+	},
+	{
+
 		// type_hasher_proc(K) is a Proc_Value sentinel: the backend generates a
 		// per-type hasher helper and patches its address. The hasher is called
 		// indirectly (and passed as a value), so the same data must hash the
@@ -5586,6 +5654,25 @@ main :: proc() -> int {
 	return 42
 }`,
 	},
+}
+
+// PAIR_MUST_LOWER names PAIR cases that must be fully SSA-emitted (zero
+// fallbacks). Most PAIR programs pull in runtime procedures outside the SSA
+// subset, so this is asserted only for the cases listed here: a new case that
+// claims to close a lowering gap belongs in this list.
+@(private)
+PAIR_MUST_LOWER := []string{
+	"soa_ptr_multi_leaf",
+}
+
+@(private)
+pair_must_lower :: proc(name: string) -> bool {
+	for listed in PAIR_MUST_LOWER {
+		if listed == name {
+			return true
+		}
+	}
+	return false
 }
 
 @(test)
@@ -5664,6 +5751,9 @@ test_pair_values_differential :: proc(t: ^testing.T) {
 			ssa_stats := parse_ssa_stats(string(ssa_err))
 			testing.expectf(t, ssa_stats.emitted > 0, "%s (%s): ssa backend emitted no procedure: %s", c.name, cfg.name, ssa_err)
 			delete(ssa_err)
+			if pair_must_lower(c.name) {
+				testing.expectf(t, ssa_stats.fell_back == 0, "%s (%s): ssa backend fell back %d time(s)", c.name, cfg.name, ssa_stats.fell_back)
+			}
 			pair_total += ssa_stats.pair_regs
 			ssa_run_exit, ssa_run_out, ssa_run_err, ssa_run_ok := run_command([]string{ssa_bin})
 			if !ssa_run_ok {
