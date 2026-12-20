@@ -14,7 +14,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 
 | suite | classification | detail |
 | --- | --- | --- |
-| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 37 the merged harness source still has 9 check errors left (all skipped clusters: unroll tail, range selectors, `#branch_location`; 82 before round 35). Round 37 fixed runtime bit_set bugs instead: wide (>16-byte) bit_sets now use MEMORY-class ABI and per-lane ops, so `card()` and wide binary ops produce correct values. The subset does not yet build end to end, so no pass count is quoted. |
+| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 38 the merged harness source has 5 check errors left (unroll tail arguments x2, range-loop implicit selectors x2, `#branch_location`; 9 at round 37, 82 before round 35). Round 38 fixed asm-template XMM/AVX operands, which previously marshaled as GPRs and emitted `ud2` for most SSE mnemonics. The subset does not yet build end to end, so no pass count is quoted. |
 | `tests/issues` | **mixed** | 284 directories processed (round 16 re-run): 108 PASS, 78 PASS (both reject), 53 OUR_BUILD_FAIL, 35 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
@@ -558,6 +558,25 @@ compare incorrectly past 16 bytes.
 e2e regression: `wide_bit_set_ops_and_card`. The remaining `card()` and
 wide-op results now match the oracle; wide bit_set complement (round 36)
 also verified against the oracle including gap-element masking.
+
+### Round 38 (asm template XMM/AVX operands)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 126 | asm templates over `f32`/`f64`/`#simd[...]` operands SIGILL at runtime (check passes): `movss r, [p]:f32`, `movaps`/`addps`/`pxor` on vectors, `vaddps` on `#simd[8]f32` | float/simd operands were allocated GPRs and loaded/stored as words, and most SSE mnemonics were missing from the asm dispatcher (only `xorps`/`xorpd`, reg-reg `mov` and one VEX case existed), so the rest emitted `ud2`; `%ymm` names and explicit `%xmm` pins were unhandled | xmm marshaling in `asm_emit_procedure` (separate XMM allocation, `%xmm`/`%ymm` pins, tied pairs share a register, slot load/store by size); generic legacy-SSE and VEX emitters in `asm_dispatch_simd` covering scalar/packed moves and arithmetic, logic, conversions, `pinsrb`/`pextrb` family, `movmsk*`, shuffles, VEX 2- and 3-operand forms, and basic x87 memory/stack forms |
+| 127 | official `test_asm_att_spelling` gaps: `crc32` UD2, unsuffixed `stos`/`lods` unhandled, `pushf` delta 8 instead of 2 | `crc32` had no asm case; string ops required suffixes; `pushf`/`popf` encoded the 64-bit form instead of the 16-bit default | `crc32` case (F2 0F38 F0/F1), unsuffixed string-op aliases, `pushf`/`popf` = `66 9C`/`66 9D` (`pushfq`/`popfq` unchanged) |
+
+e2e regressions: `asm_simd_template_sse_vex`, `asm_x87_template_memory`.
+Official amd64 asm test files run individually under `odinc test`: 24/24
+tests pass across 12 files (`test_asm_att_spelling` 5, `test_asm_operands`,
+`test_asm_target_features`, `test_asm_call`, `test_asm_extend`,
+`test_asm_imm64`, `test_asm_label` 2, `test_asm_opmask`,
+`test_asm_param_reads` 2, `test_asm_reg_width`, `test_asm_shift_cl` 4,
+`test_asm_stack_pointer_reads` 4). `test_asm_call_targets`,
+`test_asm_mem_disp` and `test_asm_deferred` still fail; each reproduces
+identically with the pre-round-38 main binary (indirect/package call
+targets, negative-index memory operands, lazy-template result inference),
+so they are pre-existing and untouched.
 
 Remaining in the merged program after round 35 (14): the skipped clusters
 below plus the merged-context name-registration cluster fixed in round 36.
