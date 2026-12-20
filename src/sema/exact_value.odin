@@ -372,13 +372,74 @@ exact_text_of_literal :: proc(env: ^Const_Env, e: ^ast.Expr, depth: int) -> (tex
 	b := strings.builder_make()
 	strings.write_byte(&b, '{')
 	first := true
-	for i in 0 ..< len(e.args) {
-		if e.args[i] == nil { continue }
-		if !first { strings.write_byte(&b, ',') }
-		first = false
-		t, _, aok := exact_text_of_expr(env, e.args[i], depth + 1)
-		if !aok { return "", types.INVALID, false }
-		strings.write_string(&b, t)
+	lit_base_et := strip_distinct_id(tt, lit_t)
+	if (e.kind == .Struct_Literal || e.kind == .Set_Literal) && types.kind_of(tt, lit_base_et) == .Struct {
+		// A struct literal is normalized to field order with the zero value
+		// for omitted fields, so every spelling of one value shares the text.
+		data_et := types.struct_data(tt, lit_base_et)
+		ordered := make([]^ast.Expr, len(data_et.fields))
+		defer delete(ordered)
+		next_pos := 0
+		for arg, i in e.args {
+			if arg == nil { continue }
+			name_et := ""
+			if e.arg_names != nil && i < len(e.arg_names) {
+				name_et = e.arg_names[i]
+			}
+			fi_et := -1
+			if name_et != "" {
+				for f, k in data_et.fields {
+					if f.name == name_et {
+						fi_et = k
+						break
+					}
+				}
+			} else {
+				for k in next_pos ..< len(data_et.fields) {
+					if ordered[k] == nil {
+						fi_et = k
+						break
+					}
+				}
+				next_pos = fi_et + 1 if fi_et >= 0 else next_pos
+			}
+			if fi_et >= 0 {
+				ordered[fi_et] = arg
+			}
+		}
+		for f_et, i in data_et.fields {
+			if i > 0 { strings.write_byte(&b, ',') }
+			if ordered[i] != nil {
+				t_et, _, aok_et := exact_text_of_expr(env, ordered[i], depth + 1)
+				if !aok_et { return "", types.INVALID, false }
+				strings.write_string(&b, t_et)
+			} else {
+				z_et, zok_et := exact_text_zero_of_type(tt, f_et.type, depth + 1)
+				if !zok_et { return "", types.INVALID, false }
+				strings.write_string(&b, z_et)
+			}
+		}
+	} else {
+		// Guide the elements with the aggregate's element type so nested
+		// untyped braces resolve (a #soa of structs, an array of arrays).
+		elem_et: types.ID = types.INVALID
+		#partial switch types.kind_of(tt, lit_base_et) {
+		case .Array, .Simd, .Matrix, .Soa:
+			elem_et = types.info_of(tt, lit_base_et).elem
+		}
+		saved_expected_et := env.expected_type
+		defer env.expected_type = saved_expected_et
+		for i in 0 ..< len(e.args) {
+			if e.args[i] == nil { continue }
+			if !first { strings.write_byte(&b, ',') }
+			first = false
+			if elem_et != types.INVALID {
+				env.expected_type = elem_et
+			}
+			t, _, aok := exact_text_of_expr(env, e.args[i], depth + 1)
+			if !aok { return "", types.INVALID, false }
+			strings.write_string(&b, t)
+		}
 	}
 	strings.write_byte(&b, '}')
 	return strings.to_string(b), lit_t, true
