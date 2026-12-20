@@ -1008,6 +1008,69 @@ alu_fold_plan :: proc(op: M_Op, a_kind, b_kind: M_Operand_Kind) -> (fold: bool, 
 	return false, false
 }
 
+// enc_mov_high merges 8 bytes into the upper half of the destination XMM
+// register (the low half, loaded by an earlier move, stays). Sources may be a
+// second XMM register (punpcklqdq), memory, a GP register or an immediate; the
+// GP and immediate forms stage through the red zone so no register other than
+// the declared destination is clobbered (parallel-move groups rely on that).
+@(private)
+enc_mov_high :: proc(s: ^M_Encoder, inst: ^M_Instr) {
+	e := &s.m.e
+	dst := Xmm(u8(inst.dst.id))
+	switch inst.a.kind {
+	case .XMM:
+		punpcklqdq_xmm_xmm(e, dst, Xmm(u8(inst.a.id)))
+	case .VReg:
+		// All-spilled reference: the source lives in its frame slot.
+		movhps_xmm_m64(e, dst, .RBP, enc_slot_disp(s, inst.a.id, inst.a.word))
+	case .Frame:
+		movhps_xmm_m64(e, dst, .RBP, -inst.a.disp)
+	case .Stack:
+		movhps_xmm_m64(e, dst, .RSP, inst.a.disp)
+	case .GP:
+		mov_m64_r64(e, .RSP, -8, Reg(u8(inst.a.id)))
+		movhps_xmm_m64(e, dst, .RSP, -8)
+	case .Imm:
+		push_r64(e, .RAX)
+		mov_imm_gp(e, .RAX, u64(inst.a.imm))
+		mov_m64_r64(e, .RSP, -8, .RAX)
+		movhps_xmm_m64(e, dst, .RSP, -8)
+		pop_r64(e, .RAX)
+	case .None:
+		panic("ssa: invalid mov_high source")
+	}
+}
+
+// enc_high_out captures the upper eightbytes of the XMM register `a` into the
+// low half of `dst` (the inverse of Mov_High). A GP destination stages through
+// the red zone.
+@(private)
+enc_high_out :: proc(s: ^M_Encoder, inst: ^M_Instr) {
+	e := &s.m.e
+	src := Xmm(u8(inst.a.id))
+	switch inst.dst.kind {
+	case .XMM:
+		d := Xmm(u8(inst.dst.id))
+		if d == src {
+			pshufd_xmm_xmm_imm(e, d, src, 0x4E)
+		} else {
+			movhlps_xmm_xmm(e, d, src)
+		}
+	case .VReg:
+		// All-spilled reference: the destination lives in its frame slot.
+		movhps_m64_xmm(e, .RBP, enc_slot_disp(s, inst.dst.id, inst.dst.word), src)
+	case .Frame:
+		movhps_m64_xmm(e, .RBP, -inst.dst.disp, src)
+	case .Stack:
+		movhps_m64_xmm(e, .RSP, inst.dst.disp, src)
+	case .GP:
+		movhps_m64_xmm(e, .RSP, -8, src)
+		mov_r64_m64(e, Reg(u8(inst.dst.id)), .RSP, -8)
+	case .Imm, .None:
+		panic("ssa: invalid high_out destination")
+	}
+}
+
 @(private)
 enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	e := &s.m.e
@@ -1143,6 +1206,12 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			mov_imm_gp(e, .RAX, u64(inst.imm))
 			enc_store_gp(s, inst.dst, .RAX)
 		}
+
+	case .Mov_High:
+		enc_mov_high(s, inst)
+
+	case .High_Out:
+		enc_high_out(s, inst)
 
 	case .Lea:
 		// Accumulate in the destination when it is a register: no scratch.

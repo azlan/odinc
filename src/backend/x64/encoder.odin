@@ -656,6 +656,12 @@ movhlps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) {
 	emit_sse_rr(e, 0, 0x12, u8(dst), u8(src), false)
 }
 
+// punpcklqdq xmm1, xmm2: xmm1 = {xmm1[63:0], xmm2[63:0]} (interleave the low
+// quadwords: the low half is kept and the high half becomes xmm2's low half).
+punpcklqdq_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) {
+	emit_sse_rr(e, 0x66, 0x6C, u8(dst), u8(src), false)
+}
+
 // movdqa xmm1, xmm2.
 movdqa_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) {
 	emit_sse_rr(e, 0x66, 0x6F, u8(dst), u8(src), false)

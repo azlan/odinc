@@ -53,6 +53,14 @@ M_Op :: enum u8 {
 	// Data movement.
 	Mov,     // dst = a; `type` selects integer or float moves
 	Mov_Imm, // dst = imm (integer, or float bit pattern when `type` is float)
+	// Mov_High: dst is an XMM register and only its upper eightbyte is
+	// written from a (the low half loaded earlier stays). This is the SysV
+	// SSEUP rule: the upper eightbyte of a vector shares the XMM register of
+	// the lower one.
+	Mov_High,
+	// High_Out: dst receives the upper eightbytes of the XMM register a, in
+	// its low half (the inverse of Mov_High, used to capture call results).
+	High_Out,
 	Lea,     // dst = a + imm
 	Alloca,  // dst = frame address of the object; size/align; imm set by regalloc
 
@@ -238,6 +246,8 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Setcc_F: return "setcc_f"
 	case .Mov: return "mov"
 	case .Mov_Imm: return "mov_imm"
+	case .Mov_High: return "mov_high"
+	case .High_Out: return "high_out"
 	case .Lea: return "lea"
 	case .Alloca: return "alloca"
 	case .Add: return "add"

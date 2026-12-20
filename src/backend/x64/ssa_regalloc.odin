@@ -1110,14 +1110,14 @@ ra_expand_groups :: proc(fn: ^M_Function) {
 		}
 		moves := make([]M_Move, j - i)
 		for k in i ..< j {
-			moves[k - i] = M_Move{dst = fn.insts[k].dst, src = fn.insts[k].a, type_id = fn.insts[k].type}
+			moves[k - i] = M_Move{dst = fn.insts[k].dst, src = fn.insts[k].a, type_id = fn.insts[k].type, op = fn.insts[k].op}
 		}
 		resolved := resolve_moves(moves)
 		for mv in resolved {
 			if ra_operand_eq(mv.dst, mv.src) {
 				continue
 			}
-			append(&out, M_Instr{op = .Mov, type = mv.type_id, dst = mv.dst, a = mv.src})
+			append(&out, M_Instr{op = mv.op, type = mv.type_id, dst = mv.dst, a = mv.src})
 		}
 		delete(resolved)
 		delete(moves)
@@ -1975,6 +1975,11 @@ M_Move :: struct {
 	dst:     M_Operand,
 	src:     M_Operand,
 	type_id: types.ID,
+	// The MIR op this move came from. A parallel group is normally plain
+	// Moves, but a member can be a merging move (High_Out) whose encoding
+	// differs from a plain move; the op travels with the move through the
+	// parallel resolution so the rewrite emits it back unchanged.
+	op:      M_Op,
 }
 
 @(private)
@@ -2145,7 +2150,7 @@ resolve_moves :: proc(moves: []M_Move, scratch_override: M_Operand = {}) -> [dyn
 				break
 			}
 		}
-		append(&out, M_Move{dst = scratch, src = work[save].dst, type_id = save_type})
+		append(&out, M_Move{dst = scratch, src = work[save].dst, type_id = save_type, op = .Mov})
 		for i in 0 ..< len(work) {
 			if done[i] {
 				continue
@@ -2262,7 +2267,7 @@ ra_boundary_moves :: proc(fn: ^M_Function, moves: ^[dynamic]M_Move, b: Ra_Bounda
 		} else if ra_operand_eq(dst, src) {
 			continue
 		}
-		append(moves, M_Move{dst = dst, src = src, type_id = b.type_id})
+		append(moves, M_Move{dst = dst, src = src, type_id = b.type_id, op = .Mov})
 	}
 }
 
@@ -2330,7 +2335,7 @@ ra_emit_boundaries :: proc(fn: ^M_Function, alloc: ^M_Alloc, out: ^[dynamic]M_In
 		}
 		out_idx[ri] = batch_start + k
 		k += 1
-		append(out, M_Instr{op = .Mov, type = mv.type_id, dst = mv.dst, a = mv.src})
+		append(out, M_Instr{op = mv.op, type = mv.type_id, dst = mv.dst, a = mv.src})
 	}
 	if prov_stores != nil || prov_reads != nil {
 		for b in boundaries[first_b:bi^] {
@@ -2628,7 +2633,7 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 						append(&def_dst, M_Operand{kind = dst.kind, id = dst.id, word = fn.insts[k].dst.word, disp = dst.disp, imm = dst.imm})
 					}
 				}
-				moves[k - i] = M_Move{dst = dst, src = src, type_id = fn.insts[k].type}
+				moves[k - i] = M_Move{dst = dst, src = src, type_id = fn.insts[k].type, op = fn.insts[k].op}
 			}
 			resolved := resolve_moves(moves, m_frame(int(alloc.scratch_off)))
 			batch := len(out)
@@ -2641,7 +2646,7 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 				}
 				pos_of[ri] = batch + k
 				k += 1
-				append(&out, M_Instr{op = .Mov, type = mv.type_id, dst = mv.dst, a = mv.src})
+				append(&out, M_Instr{op = mv.op, type = mv.type_id, dst = mv.dst, a = mv.src})
 			}
 			if record_prov {
 				for op, ri in read_op {
