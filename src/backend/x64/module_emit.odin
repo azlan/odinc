@@ -5441,9 +5441,64 @@ emit_soa_field_scatter :: proc(p: ^Proc_Builder, loc: Soa_Loc, src_slot: int) {
 	}
 }
 
+// emit_soa_swizzle_store writes a multi-lane swizzle assigned to an #soa
+// element field (`s[i].col.yx = v`, `p.pos.yx = v`): each lane goes to its own
+// leaf column. Reports whether it handled the target (the lanes must be
+// uniform leaves of the field).
 @(private)
-emit_soa_scatter :: proc(p: ^Proc_Builder, expr: ^checked.Expr, src_slot: int) {
+emit_soa_swizzle_store :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) -> bool {
 	e := &p.m.e
+	tt := &p.m.program.types
+	sw := stmt.lhs
+	loc, ok := soa_target(p, sw.args[0])
+	if !ok || loc.dyn != nil {
+		return false
+	}
+	soa_id := soa_loc_id(tt, loc)
+	info := types.info_of(tt, soa_id)
+	leaves := types.soa_flatten_fields(tt, strip_distinct_mat(tt, info.elem))
+	defer delete(leaves)
+	first := -1
+	for leaf, li in leaves {
+		if leaf.elem_offset == loc.elem_off {
+			first = li
+			break
+		}
+	}
+	if first < 0 {
+		return false
+	}
+	lane_sz := types.size_of(tt, types.elem_of(tt, strip_distinct_mat(tt, sw.type)))
+	nlanes := 0
+	for k := 0; first + k < len(leaves); k += 1 {
+		leaf := leaves[first + k]
+		if lane_sz == 0 || leaf.elem_offset != loc.elem_off + k * lane_sz || types.size_of(tt, leaf.type) != lane_sz {
+			break
+		}
+		nlanes += 1
+	}
+	for lane_i in sw.indices {
+		if lane_i < 0 || lane_i >= nlanes {
+			return false
+		}
+	}
+	rhs_sz := types.size_of(tt, sw.type)
+	rhs_off := alloc_temp(p, rhs_sz)
+	emit_expr(p, stmt.expr)
+	lea_r64_m64(e, .RCX, .RBP, -i32(rhs_off))
+	emit_copy_bytes(e, rhs_sz)
+	base_slot, idx_slot, _ := soa_loc_prepare(p, loc)
+	for lane_i, k in sw.indices {
+		emit_soa_col_addr(p, base_slot, idx_slot, soa_id, first + lane_i)
+		mov_r64_r64(e, .RCX, .RAX)
+		lea_r64_m64(e, .RAX, .RBP, -i32(rhs_off) + i32(k * lane_sz))
+		emit_copy_bytes(e, lane_sz)
+	}
+	return true
+}
+
+@(private)
+emit_soa_scatter :: proc(p: ^Proc_Builder, expr: ^checked.Expr, src_slot: int) {	e := &p.m.e
 	tt := &p.m.program.types
 	base_slot, idx_slot, soa_id := emit_soa_setup(p, expr)
 	info_s := types.info_of(tt, soa_id)
@@ -19830,6 +19885,8 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				lea_r64_m64(e, .RAX, .RBP, -i32(sw_rhs_off_scp) + i32(sw_lane_scp * sw_elem_sz_scp))
 				emit_copy_bytes(e, sw_elem_sz_scp)
 			}
+		} else if stmt.lhs.kind == .Swizzle && stmt.assign_op == .Set && len(stmt.lhs.indices) > 1 && len(stmt.lhs.args) > 0 && emit_soa_swizzle_store(p, stmt) {
+			// The lanes were written to their real #soa columns.
 		} else if stmt.lhs.kind == .Swizzle && stmt.assign_op == .Set && len(stmt.lhs.indices) > 1 && len(stmt.lhs.args) > 0 {
 			sw_base_off := alloc_temp(p, 8)
 			sw_lanes: [16]int
