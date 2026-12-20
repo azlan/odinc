@@ -4808,7 +4808,7 @@ builtin_const_defs := [24]Builtin_Const_Def{
 	{"ODIN_NO_CRT", "bool", 0},
 	{"ODIN_USE_SEPARATE_MODULES", "bool", 0},
 	{"ODIN_NO_ENTRY_POINT", "bool", 0},
-	{"__ODIN_LLVM_F16_SUPPORTED", "bool", 0},
+	{"__ODIN_LLVM_F16_SUPPORTED", "bool", 1},
 	{"ODIN_NO_RTTI", "bool", 0},
 	{"ODIN_DISABLE_ASSERT", "bool", 0},
 	{"ODIN_ERROR_POS_STYLE", "Error_Pos_Style", 0},
@@ -24627,7 +24627,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		{
 			bc_names := [24]string{"ODIN_ARCH", "ODIN_OS", "ODIN_ENDIAN", "ODIN_PLATFORM_SUBTARGET", "ODIN_DEFAULT_TO_NIL_ALLOCATOR", "ODIN_BEDROCK", "ODIN_NO_CRT", "ODIN_USE_SEPARATE_MODULES", "ODIN_NO_ENTRY_POINT", "__ODIN_LLVM_F16_SUPPORTED", "ODIN_NO_RTTI", "ODIN_DISABLE_ASSERT", "ODIN_ERROR_POS_STYLE", "ODIN_OPTIMIZATION_MODE", "ODIN_BUILD_MODE", "NO_DEFAULT_TEMP_ALLOCATOR", "ODIN_SANITIZER_FLAGS", "ODIN_VALGRIND_SUPPORT", "ODIN_NO_BOUNDS_CHECK", "ODIN_NO_TYPE_ASSERT", "ODIN_DEFAULT_TO_PANIC_ALLOCATOR", "ODIN_TEST", "__ODIN_INTERNAL_BY_REFERENCE", "ODIN_DEBUG"}
 			bc_types := [24]string{"Odin_Arch", "Odin_OS", "Odin_Endian", "Odin_Platform_Subtarget", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "Error_Pos_Style", "Odin_Optimization_Mode", "Odin_Build_Mode", "bool", "Odin_Sanitizer_Flags", "bool", "bool", "bool", "bool", "bool", "bool", "bool"}
-			bc_vals := [24]u64{1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+			bc_vals := [24]u64{1, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 			for bc_i in 0 ..< len(bc_names) {
 				if e.name == bc_names[bc_i] {
 					btid := types.BOOL if bc_types[bc_i] == "bool" else types.find_named(&c.program.types, bc_types[bc_i])
@@ -39839,6 +39839,24 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 			}
 		}
 	}
+	// Runtime helpers with exported "__" link names (compiler-rt/libgcc
+	// symbols such as __extendhfsf2 or __divti3) are linker roots in the
+	// official compiler: it gives them external linkage, so they survive dead
+	// code elimination even when nothing in the Odin program names them. That
+	// is what lets C objects linked into the program resolve those symbols, so
+	// seed them like exported procedures.
+	if r.runtime_prefix != "" {
+		for &apd_rt, i_rt in file.procs {
+			if is_template[i_rt] || r.needed[i_rt] {
+				continue
+			}
+			if !runtime_linker_helper(&apd_rt, r.runtime_prefix) {
+				continue
+			}
+			r.needed[i_rt] = true
+			append_fast(&r.work, i_rt)
+		}
+	}
 	for &cd in file.consts {
 		ast_reach_expr(&r, cd.expr)
 		ast_reach_expr(&r, cd.when_cond)
@@ -39918,6 +39936,32 @@ runtime_package_prefix :: proc(file: ^ast.File) -> string {
 @(private)
 name_has_prefix :: #force_inline proc(name, prefix: string) -> bool {
 	return len(prefix) > 0 && len(name) >= len(prefix) && name[:len(prefix)] == prefix
+}
+
+// runtime_linker_helper reports whether APD is a runtime procedure that the
+// official compiler keeps as an externally visible symbol: a file-scope helper
+// with a "__" link name (the compiler-rt/libgcc ABI helpers declared in
+// base/runtime/internal*.odin). Such procedures are linker roots even when no
+// Odin code names them, because foreign objects linked into the program may
+// reference the symbol (a C compiler emits __extendhfsf2 for a _Float16
+// conversion, for example).
+@(private)
+runtime_linker_helper :: proc(apd: ^ast.Proc, runtime_prefix: string) -> bool {
+	if apd == nil || runtime_prefix == "" {
+		return false
+	}
+	if apd.is_foreign {
+		// A declaration without a body (foreign, or `---`) publishes no code;
+		// the official compiler's external-linkage rule also requires a body.
+		return false
+	}
+	if apd.parent_proc_name != "" || apd.export_name == "" {
+		return false
+	}
+	if !strings.has_prefix(apd.export_name, "__") {
+		return false
+	}
+	return name_has_prefix(apd.name, runtime_prefix)
 }
 
 // resolve_export_expr evaluates one deferred `@(export=EXPR)` value against the
@@ -40806,7 +40850,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	saved_active_file := active_ast_file
 	active_ast_file = file
 	defer active_ast_file = saved_active_file
-	if file.package_name != "main" {
+	if file.package_name != "main" && !test_mode_active {
 		diag.add(diags, file.package_pos, "only 'package main' is supported for now")
 		return {}, false
 	}
@@ -42413,6 +42457,9 @@ types.add_alias(&program.types, cd.name, tid)
 		strtab.init(&program.proc_count_by_name, len(file.procs))
 		strtab.init(&program.proc_base_index, len(file.procs))
 	}
+	// Runtime prefix for the linker-root rule below ("" when the runtime is
+	// not part of this program).
+	runtime_prefix_checked := runtime_package_prefix(file)
 	for &apd, apd_index in file.procs {
 		if is_template[apd_index] {
 			continue
@@ -42451,6 +42498,16 @@ types.add_alias(&program.types, cd.name, tid)
 		cp.is_fini = apd.is_fini
 		cp.is_export = apd.is_export && apd.parent_proc_name == ""
 		cp.export_name = apd.export_name if cp.is_export else ""
+		// Runtime helpers with "__" link names (compiler-rt/libgcc symbols
+		// such as __extendhfsf2) keep external linkage in the official
+		// compiler even without @(export), so C objects linked into the
+		// program resolve them. Publish the symbol like an export; the AST
+		// declaration itself stays unexported (reachability seeds it
+		// separately in compute_ast_reachable).
+		if !cp.is_export && runtime_linker_helper(&apd, runtime_prefix_checked) {
+			cp.is_export = true
+			cp.export_name = apd.export_name
+		}
 		cp.is_asm = apd.is_asm
 		cp.is_naked = apd.naked
 		cp.is_disabled = apd.is_disabled
@@ -43943,6 +44000,7 @@ types.add_alias(&program.types, cd.name, tid)
 		"panic",
 		"panic_contextless",
 	}
+	runtime_prefix_reach := runtime_package_prefix(file)
 	for i_root in 0 ..< len(file.procs) {
 		apd_r := &file.procs[i_root]
 		seed_ctx_root := false
@@ -43961,7 +44019,11 @@ types.add_alias(&program.types, cd.name, tid)
 				}
 			}
 		}
-		if !reachable_only || apd_r.name == "main" || apd_r.is_init || apd_r.is_fini || seed_ctx_root || seed_map_root || (apd_r.is_export && apd_r.parent_proc_name == "") {
+		// Runtime "__" link-name helpers are linker roots (see
+		// compute_ast_reachable): their bodies must be checked and emitted
+		// even when no Odin code calls them.
+		seed_runtime_helper := proc_index_of_apd[i_root] >= 0 && runtime_linker_helper(apd_r, runtime_prefix_reach)
+		if !reachable_only || apd_r.name == "main" || apd_r.is_init || apd_r.is_fini || seed_ctx_root || seed_map_root || seed_runtime_helper || (apd_r.is_export && apd_r.parent_proc_name == "") {
 			if !reach.needed[i_root] {
 				reach.needed[i_root] = true
 				append_fast(&reach.queue, i_root)

@@ -522,6 +522,17 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 		}
 		delete(main_text_scan)
 	}
+	// A foreign object/archive/shared library linked into the program may
+	// reference the runtime's exported "__" ABI helpers (__extendhfsf2 and
+	// friends, the compiler-rt/libgcc entry points): the official compiler
+	// always has them, so load the runtime when one is imported. System
+	// libraries never call back into the Odin runtime.
+	for &fl in main_file.foreign_libs {
+		if fl.spec_expr != nil || (fl.spec != "" && !strings.has_prefix(fl.spec, "system:")) {
+			ctx.needs_runtime = true
+			break
+		}
+	}
 
 	ctx.sym_cache = new([1024]Sym_Cache)
 	// Deferred bodies keep the rewrite state (and this cache) alive past
