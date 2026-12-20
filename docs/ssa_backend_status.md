@@ -62,7 +62,9 @@ Covered operations (one-word `Int` and `Float` value classes):
 - scalar conversions: extend/truncate, bitcast int<->float, int<->float,
   f32<->f64;
 - `Alloca`, `Load`, `Store`, `Field_Ptr`, `Elem_Ptr` (base + index*stride +
-  offset), `Global_Addr`, `Proc_Addr`, and `Const_Str` (the selector emits a
+  offset), `Global_Addr`, `Proc_Addr`, `Hasher_Addr` (the
+  `type_hasher_proc(T)` helper address, patched like the direct emitter's), and
+  `Const_Str` (the selector emits a
   `Rodata_Addr` MIR op whose bytes are appended to `.rodata` at encode time);
 - direct calls with the shared SysV classifier (`classify_arguments`):
   register and stack arguments, integer and SSE banks, context slot, scalar
@@ -4787,9 +4789,66 @@ g1 built with both verifiers and zero verifier failures over the whole
 self-build (gen2 passes `src/ir` 35/35); the KDF suite (`test_argon2id`'s RFC
 9106 vector) under `-backend:ssa`.
 
+### M8.99 evidence
+
+**Aggregate hashing: `type_hasher_proc(T)` procedure values in SSA procedures.**
+
+`intrinsics.type_hasher_proc(T)` (the intrinsic behind `core:diff`'s value
+hashing) is a `Proc_Value` with `callee == -3` and the type id in `or_index`: a
+sentinel for a per-type hasher helper that only exists after the module builder
+generates it. `ensure_type_hasher` emits a context-free
+`proc "contextless" (data: rawptr, seed: uintptr) -> uintptr` that chains the
+fields' / elements' hashers and the shared byte-hash helpers, and the direct
+emitter materializes the sentinel as a `lea rax, [rip+disp]` patched from
+`hasher_value_fixups` after procedure emission. The SSA lowering rejected the
+sentinel ("type hasher procedure value"), so every procedure hashing a
+composite value stayed on the direct emitter.
+
+**What changed.**
+
+- `ir.Hasher_Addr` is a first-class IR address instruction (`ir.hasher_addr`,
+  payload = the type id). It lowers to the new MIR `Hasher_Addr` op, encoded as
+  `lea reg, [rip+disp]` with a `Hasher_Fixup` appended to the module's existing
+  `hasher_value_fixups` list. `finish_module` generates the helper
+  (`ensure_type_hasher`) and patches every fixup, so an SSA procedure and a
+  direct one share one helper per type, and the `hasher_offsets` memo makes a
+  second reference free.
+- No call-graph change is needed: the helper address is only ever called
+  indirectly (through a register), so the procedure still calls nothing the
+  plan must see. The helper itself is context-free and calls only other
+  helpers, exactly the mixed-module rule the call-graph fixpoint applies to
+  direct-emitted callees.
+- Caching needs no new format: the fixups live in the same per-procedure spans
+  as the direct emitter's, so emit replay / `Emit_Cache` re-base and
+  re-patch them identically.
+
+**Verified.** A generic `hash_of(x: $T)` over a struct with padding, an array,
+a string and a float, plus `hasher(&k, seed)` with changed fields and seeds and
+a hasher passed to another procedure: odinc's direct and SSA builds agree, and
+the official compiler passes the same property checks. A `map[K]V` with a
+struct key (insert / lookup / overwrite / delete, string and float fields)
+behaves identically under both backends and the official compiler. Hash
+*values* are the direct emitter's FNV-based algorithm, which predates this
+milestone and is not bit-identical to the official compiler's
+`default_hasher_fixed`; the map is self-consistent because the hasher and the
+map runtime agree within one binary, and map-visible behavior matches the
+oracle.
+
+Tests: new `PAIR_CASES` entries `struct_map_keys` (struct-keyed map plus a
+direct hasher call) and `type_hasher` (a hasher probe with a changed field, a
+changed seed and a hasher passed as a value), each built and compared against
+the direct emitter with the linear-scan and all-spilled allocators; new e2e
+case `ssa_hasher_modes`, which asserts `ssa emit: hash_probe` and
+`ssa emit: apply` under `ODINC_DEBUG_SSA=1 ODINC_DEBUG_SSA_VERIFY=1
+ODINC_DEBUG_IR_VERIFY=1` and runs the binary, with a struct-keyed map in the
+same program. The unit-test checker has no import loader, so `type_hasher_proc`
+(`base:intrinsics`) cannot appear in an `INTERP_CASES` program; the PAIR
+differential is the corpus coverage. Validation: `src/ir` 38/38,
+`src/backend/x64` 89/89.
+
 ## Known gaps / next
 
-1. Aggregate coverage is partial: no aggregate hashing, no map operations
+1. Aggregate coverage is partial: no map operations
    beyond `len` (see the builtin-wrapper finding above), no map/dynamic
    aggregate values beyond address passing,
    SIMD mask comparisons (`simd.lanes_*`) still fall back, and Blit/Mem_Zero
