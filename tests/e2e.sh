@@ -18905,6 +18905,43 @@ main :: proc() {
 	_ = intrinsics.atomic_load(&b)
 }'
 
+# A direct assignment to a @(rodata) variable is rejected like the oracle; a
+# write through a pointer (or to a field) still compiles and faults instead.
+expect_reject rodata_assign "Assignment to variable 'x' marked as @(rodata) is not allowed" 'package main
+
+@(rodata) x: u32 = 1
+
+main :: proc() {
+	x = 2
+}'
+
+expect_reject rodata_assign_index "Assignment to variable 't' marked as @(rodata) is not allowed" 'package main
+
+@(rodata) t: [4]u32 = {1, 2, 3, 4}
+
+main :: proc() {
+	t[0] = 9
+}'
+
+expect_reject rodata_static_local_assign "Assignment to variable 'k' marked as @(rodata) is not allowed" 'package main
+
+main :: proc() {
+	@(static) @(rodata) k: u32 = 7
+	k = 3
+	_ = k
+}'
+
+build_and_run rodata_field_write_faults 139 'package main
+
+S :: struct { a: u32, b: u32 }
+
+@(rodata) s: S = {1, 2}
+
+main :: proc() {
+	p := &s.a
+	p^ = 9
+}'
+
 flush_e2e_jobs
 
 echo "e2e: $pass passed, $fail failed"

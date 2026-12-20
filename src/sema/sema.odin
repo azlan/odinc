@@ -37535,6 +37535,38 @@ switch_case_key :: proc(cv: Const_Value) -> string {
 	return fmt.tprintf("v%d:%d:%d:%v:%v", cv.type, cv.int_value, cv.int_hi, cv.bool_value, cv.float_value)
 }
 
+// rodata_assign_root names the variable an assignment target ultimately stores
+// into, when that storage is @(rodata): `x = ...`, `x += ...`, `t[0] = ...` and
+// `sl[0] = ...` name their base variable, while a field selection or a
+// dereference does not. The official checker only diagnoses a direct variable
+// target; a write through a pointer to @(rodata) faults at run time instead.
+@(private)
+rodata_assign_root :: proc(c: ^Checker, e: ^checked.Expr) -> (name: string, pos: int, is_rodata: bool) {
+	x := e
+	for x != nil && x.kind == .Index && x.left != nil {
+		x = x.left
+	}
+	if x == nil {
+		return "", 0, false
+	}
+	if x.kind == .Global {
+		if x.global < 0 || x.global >= len(c.program.globals) {
+			return "", 0, false
+		}
+		g := &c.program.globals[x.global]
+		if !g.is_rodata || g.is_thread_local {
+			return "", 0, false
+		}
+		return atomic_global_name(c, x.global), x.pos, true
+	}
+	if x.kind == .Local && c.procedure != nil && x.local >= 0 && x.local < len(c.procedure.locals) {
+		if gi, has := c.procedure.static_globals[x.local]; has && gi >= 0 && gi < len(c.program.globals) && c.program.globals[gi].is_rodata {
+			return c.procedure.locals[x.local].name, x.pos, true
+		}
+	}
+	return "", 0, false
+}
+
 @(private)
 switch_case_value_text :: proc(tt: ^types.Table, cv: Const_Value) -> string {
 	if len(cv.string_bytes) > 0 {
@@ -38063,6 +38095,10 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 					diag.add(c.diags, a.pos, "cannot assign to a string element")
 					return nil, false
 				}
+				if ra_name, ra_pos, ra := rodata_assign_root(c, lhs); ra {
+					diag.add(c.diags, ra_pos, "Assignment to variable '%s' marked as @(rodata) is not allowed", ra_name)
+					return nil, false
+				}
 				if lhs.kind == .Global && lhs.global >= 0 && lhs.global < len(c.program.globals) && c.program.globals[lhs.global].is_const {
 					diag.add(c.diags, a.pos, "Cannot assign to '%s'", c.program.globals[lhs.global].name)
 					return nil, false
@@ -38158,6 +38194,10 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 		}
 		if lhs.kind == .Index && types.kind_of(&c.program.types, lhs.left.type) == .String {
 			diag.add(c.diags, stmt.lhs.pos, "cannot assign to a string element")
+			return nil, false
+		}
+		if ra_name, ra_pos, ra := rodata_assign_root(c, lhs); ra {
+			diag.add(c.diags, ra_pos, "Assignment to variable '%s' marked as @(rodata) is not allowed", ra_name)
 			return nil, false
 		}
 		if lhs.kind == .Global && lhs.global >= 0 && lhs.global < len(c.program.globals) && c.program.globals[lhs.global].is_const {
