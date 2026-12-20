@@ -2498,3 +2498,37 @@ check_switch_bindings :: proc(t: ^testing.T, stmts: []^checked.Stmt, found: ^int
 		}
 	}
 }
+
+// call_base_name_is must agree with call_base_name(name) == base for every
+// name shape: plain, package-prefixed, poly-suffixed, multi-suffixed, empty.
+@(test)
+test_call_base_name_is :: proc(t: ^testing.T) {
+	names := []string{
+		"",
+		"$",
+		"foo",
+		"foo$T=int",
+		"__pkg1$foo",
+		"__pkg1$foo$file0",
+		"foo$file0$T=int",
+		"a$b",
+	}
+	bases := []string{
+		"",
+		"$",
+		"foo",
+		"T=int",
+		"file0",
+		"bar",
+		"a",
+		"b",
+		"__pkg1$foo",
+	}
+	for name in names {
+		for base in bases {
+			want := call_base_name(name) == base
+			got := call_base_name_is(name, base)
+			testing.expectf(t, got == want, "call_base_name_is(%q, %q) = %v, want %v (call_base_name = %q)", name, base, got, want, call_base_name(name))
+		}
+	}
+}

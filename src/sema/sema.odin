@@ -3638,20 +3638,21 @@ const_env_find_ast_proc :: proc(env: ^Const_Env, callee: string) -> ^ast.Proc {
 		// resolve a handful of names: scan linearly and only build after
 		// enough lookups that the index pays for itself.
 		env.ast_proc_scans += 1
+		// One pass: an exact match wins and ends the scan, otherwise the
+		// first non-polymorphic base-name match is kept.
+		base := call_base_name(callee)
+		base_i := -1
 		for &cand, cand_i in env.ast_file.procs {
 			if cand.name == callee {
 				pi = cand_i
 				break
 			}
+			if base_i < 0 && len(cand.poly_names) == 0 && call_base_name_is(cand.name, base) {
+				base_i = cand_i
+			}
 		}
 		if pi < 0 {
-			base := call_base_name(callee)
-			for &cand, cand_i in env.ast_file.procs {
-				if len(cand.poly_names) == 0 && call_base_name(cand.name) == base {
-					pi = cand_i
-					break
-				}
-			}
+			pi = base_i
 		}
 	} else {
 		if env.ast_proc_by_name != nil { delete(env.ast_proc_by_name) }
@@ -11364,6 +11365,26 @@ call_base_name :: #force_inline proc(name: string) -> string #no_bounds_check {
 		}
 	}
 	return name
+}
+
+// call_base_name_is reports `call_base_name(name) == base` without scanning
+// `name`: the base is a suffix and, when it is not the whole name, the byte
+// before it is the '$' that starts it.
+@(private)
+call_base_name_is :: #force_inline proc(name, base: string) -> bool #no_bounds_check {
+	if len(base) > len(name) {
+		return false
+	}
+	i := len(name)
+	for j := len(base) - 1; j >= 0; j -= 1 {
+		i -= 1
+		// call_base_name never returns a '$'-bearing segment: if base has
+		// one it cannot be the base name.
+		if base[j] == '$' || name[i] != base[j] {
+			return false
+		}
+	}
+	return i == 0 || name[i - 1] == '$'
 }
 
 // declared_base_name is the declared name of a possibly mangled symbol: the
