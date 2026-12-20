@@ -1514,11 +1514,6 @@ their declared alignment, and the union constant cluster is fixed: the merged
 `union_*` groups and `test_variable_align` closed; the reference fails only
 `test_type_info_subtype_records`).
 
-`test_variable_align` passes in the merged `tests/internal` program (it had 7
-failing expectations). The merged program now fails 9 test groups (was 10):
-`compare_constant_nans_f64`, `test_type_info_subtype_records` (the reference
-fails it too), `test_type_info_subtype_base_chains`, the five `union_*`
-constant tests and `test_volatile_load_in_any`.
 | # | repro | root cause | fix |
 | --- | --- | --- | --- |
 | 156 | `@(align=4096) g: [64]u8`, `@(align=32, thread_local) g_tls: int` | `@(align=N)` on a package-level variable was parsed and dropped: `Global_Decl` had no field for it, so neither the storage alignment nor the TLS template layout saw it | `Global_Decl.align_expr` (one lowered copy per declared name) is evaluated by the checker into `checked.Global.align`; the x64 global/TLS layout uses the raised alignment, the TLS block alignment includes it, and the value is carried by the package interface and the checked-program serialization |
@@ -1538,3 +1533,48 @@ e2e regressions: `global_align_attribute`, `local_align_attribute_ssa`,
 e2e regressions: `union_constant_declared_type`,
 `union_aggregate_constants`, `union_string_global_initializer`,
 `static_union_string_pointer`.
+### Round 53 (tests/issues residuals: poly procedure literals, failing global const instantiations, the 7502 cycle)
+
+Re-triaged with the oracle on main `6a4fb02` and re-run through the merge
+harness for the affected directories:
+
+| dir | round 52 | round 53 |
+| --- | --- | --- |
+| `test_issue_7947` | ORACLE_FAIL (odinc accepts) | **PASS (both reject)** |
+| `test_issue_7502_cycle` | ORACLE_FAIL | ORACLE_FAIL (not fixed, see below) |
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 165 | `(proc($T: typeid, x: T) -> T { return x })(int, 42)` (`test_issue_7947`) | an anonymous procedure literal is hoisted as `__odinc_literal_<hash>_<counter>` and treated like any generic template, so it specialized on demand. The reference never lets a literal declare its own polymorphic parameters: only a named declaration is a specialization template (`check_proc_info` rejects `is_polymorphic && !is_poly_specialized` with an empty name). | in the template scan, a `__odinc_literal_` procedure whose parameter list declares `$` parameters reports `Unspecialized polymorphic procedure literal` at the `proc` token. Bare references to an enclosing procedure's parameters are not declarations, so a literal inside a generic procedure stays valid. e2e: `poly_proc_literal_unspecialized`, `poly_proc_literal_enclosing_param`, `poly_named_nested_proc_specialized` |
+| 166 | `A :: struct($N: int) where N > 0`; `Y :: A(0)` as a global const | alias candidates are resolved speculatively with scratch diagnostics, and every attempt is discarded: when the instantiation fails the constant is left unresolved with no diagnostic, and no final pass reported it. Using `Y` then failed the check with no diagnostic at all (`semantic check failed without a diagnostic`), or with `undeclared identifier` in other contexts; `Y :: A("x")` was accepted silently. | after the last alias retry (layouts are final by then), each still-unresolved candidate of an active `when` branch is re-evaluated and the diagnostics it produces are reported. e2e: `global_const_failed_generic_where`, `global_const_failed_generic_arg`, `global_const_generic_instantiation` |
+
+#### `test_issue_7502_cycle`: why the oracle's ordering is not reproduced
+
+The test declares, inside a procedure, `View :: struct { name: string, ctx: ^Context }`
+first and `Context :: struct { views: Array(View, 33) }` second, where
+`Array :: struct($T: typeid, $N: int) where size_of(T) > 0, N > 0`. The oracle
+reports `'where' clause evaluated to false` (for `size_of(View)` = 0) and
+`Illegal type declaration cycle of View`.
+
+The reference checker is eager and recursive: checking `View`'s field
+`^Context` checks `Context`'s declaration, whose `Array(View, 33)` evaluates
+the `where` clause while `View` is still mid-check, so `size_of(View)` is 0.
+odinc's layout is a demand-driven fixpoint: laying out `View` never forces
+`Context` (a pointer does not need a complete pointee - `struct_dependencies_ready`
+returns true for `.Pointer`), `View` completes at 24 bytes, and the fixpoint's
+next pass resolves `Array(View, 33)` with `size_of(View) = 24`; the failed
+speculative attempts discard their diagnostics by design.
+
+This oracle behavior is itself order-dependent: with `Context` declared before
+`View` the oracle accepts the same program (verified), because checking
+`Context` first completes `View` from inside the `where` evaluation. Matching
+it would require two foundational changes: pointer fields forcing their
+pointee's layout eagerly (like the reference's check-on-reference, which would
+also turn legal pointer cycles such as `Node :: struct { next: ^Node }` into
+layout recursion), and a `where`-clause failure observed during a cycle to be
+permanent instead of retried once the layout completes. Both would undo the
+fixpoint's documented repairs (stale unions, fixed-capacity dynamic arrays,
+`#soa` rebuilds, generic instantiations frozen mid-layout) for an oracle
+outcome that depends on declaration order, so it is left as is.
+
+
