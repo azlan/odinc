@@ -3103,6 +3103,30 @@ run_command :: proc(cmd: []string) -> (exit: int, stdout, stderr: []u8, ok: bool
 	return state.exit_code, out, err_out, true
 }
 
+// run_command_env runs `cmd` with the process environment plus `extra`
+// ("KEY=VALUE" entries), for the debug knobs a single case must enable.
+run_command_env :: proc(cmd: []string, extra: []string) -> (exit: int, stdout, stderr: []u8, ok: bool) {
+	env, env_err := os.environ(context.allocator)
+	if env_err != nil {
+		return -1, nil, nil, false
+	}
+	defer {
+		for e in env {
+			delete(e)
+		}
+		delete(env)
+	}
+	full := make([]string, len(env) + len(extra))
+	defer delete(full)
+	copy(full, env)
+	copy(full[len(env):], extra)
+	state, out, err_out, err := os.process_exec(os.Process_Desc{command = cmd, env = full}, context.allocator)
+	if err != nil {
+		return -1, nil, nil, false
+	}
+	return state.exit_code, out, err_out, true
+}
+
 // parse_ssa_stats extracts the counters from the SSA backend timing line:
 // "timings: ssa backend: N proc(s) emitted, M fell back to direct, V vreg(s),
 //  S spilled, R in register(s)".
@@ -3317,6 +3341,121 @@ test_interp_matches_direct_emitter :: proc(t: ^testing.T) {
 	testing.expectf(t, total_spilled[spill_passes] > 0, "spill reference allocated nothing")
 	testing.expectf(t, total_spilled[linear_passes] < total_spilled[spill_passes], "linear scan spilled %d vreg(s), reference %d: no allocation improvement", total_spilled[linear_passes], total_spilled[spill_passes])
 	testing.expectf(t, total_in_regs[linear_passes] > 0, "linear scan kept no value in a register")
+}
+
+// test_runtime_type_info_helpers_ssa builds a reflection program with the real
+// compiler and checks that the base:runtime type reflection helpers are really
+// SSA-emitted, not silently demoted. Every runtime procedure carries the
+// builtin-wrapper flag; these four have ordinary Odin bodies (a variant walk
+// for the base/core unwrap, the dynamic type-info lookup plus the base unwrap
+// for typeid_base/typeid_core). The program also reads `any` values back from
+// an array, so the type switch and assertion paths run on a dynamic tag, and
+// calls the bare `type_info_base` builtin on a runtime type id, which is the
+// dynamic base unwrap of a Type_Info_Of expression.
+@(test)
+test_runtime_type_info_helpers_ssa :: proc(t: ^testing.T) {
+	odinc := os.get_env("ODINC_BIN", context.allocator)
+	if odinc == "" {
+		return
+	}
+	defer delete(odinc)
+	if !os.exists(odinc) {
+		return
+	}
+	text := `package main
+import "base:runtime"
+Named :: distinct int
+Named2 :: distinct Named
+S :: struct { a: int, b: f32 }
+base_of :: #force_no_inline proc(id: typeid) -> typeid {
+	return runtime.type_info_base(type_info_of(id)).id
+}
+loose_base :: #force_no_inline proc(id: typeid) -> typeid {
+	return type_info_base(id).id
+}
+core_stuff :: #force_no_inline proc(id: typeid) -> int {
+	c := runtime.type_info_core(type_info_of(id))
+	if runtime.typeid_base(id) != typeid_of(int) { return 1 }
+	if runtime.typeid_core(id) != typeid_of(int) { return 2 }
+	if c.id != typeid_of(int) { return 3 }
+	return 0
+}
+any_kind :: #force_no_inline proc(a: any) -> int {
+	switch v in a {
+	case int:
+		return 1
+	case Named:
+		return 2
+	case S:
+		return 3
+	}
+	return 0
+}
+main :: proc() -> int {
+	if base_of(typeid_of(Named2)) != typeid_of(int) { return 1 }
+	if loose_base(typeid_of(Named2)) != typeid_of(int) { return 2 }
+	if core_stuff(typeid_of(Named2)) != 0 { return 3 }
+	xs := [3]any{int(1), Named(2), S{3, 4}}
+	if any_kind(xs[0]) != 1 { return 4 }
+	if any_kind(xs[1]) != 2 { return 5 }
+	if any_kind(xs[2]) != 3 { return 6 }
+	if v, ok := xs[2].(S); !ok || v.a != 3 { return 7 }
+	return 42
+}`
+	base_root, tmp_err := os.temp_directory(context.allocator)
+	if tmp_err != nil {
+		testing.expect(t, false, "no temp directory")
+		return
+	}
+	defer delete(base_root)
+	dir := fmt.aprintf("%s/odinc_ti_%d", base_root, os.get_pid())
+	defer delete(dir)
+	defer os.remove_all(dir)
+	if dir_err := os.make_directory_all(dir); dir_err != nil {
+		testing.expect(t, false, "cannot create temp dir")
+		return
+	}
+	src_path := fmt.aprintf("%s/main.odin", dir)
+	bin_path := fmt.aprintf("%s/main", dir)
+	defer delete(src_path)
+	defer delete(bin_path)
+	if write_err := os.write_entire_file(src_path, transmute([]u8)text); write_err != nil {
+		testing.expect(t, false, "cannot write source")
+		return
+	}
+	args := []string{odinc, "build", src_path, "-o", bin_path, "-backend:ssa", "-no-cache", "-show-timings"}
+	debug_env := []string{"ODINC_DEBUG_SSA=1", "ODINC_DEBUG_SSA_VERIFY=1", "ODINC_DEBUG_IR_VERIFY=1"}
+	exit, out, err_out, ok := run_command_env(args, debug_env)
+	defer delete(out)
+	defer delete(err_out)
+	if !ok || exit != 0 {
+		testing.expectf(t, false, "odinc build -backend:ssa failed (%d): %s", exit, err_out)
+		return
+	}
+	log := string(err_out)
+	for want in ([9]string{"main", "base_of", "loose_base", "core_stuff", "any_kind",
+	                       "$type_info_base", "$type_info_core", "$typeid_base", "$typeid_core"}) {
+		testing.expectf(t, ssa_emitted(log, want), "%s was not SSA-emitted", want)
+	}
+	run_exit, run_out, run_err, run_ok := run_command([]string{bin_path})
+	defer delete(run_out)
+	defer delete(run_err)
+	testing.expectf(t, run_ok && run_exit == 42, "program exit %d, want 42", run_exit)
+}
+
+// ssa_emitted reports whether the ODINC_DEBUG_SSA log has an emission line for
+// a procedure whose name ends with `base` (a "$base @" suffix, so runtime
+// procedures match whatever package index they got).
+@(private)
+ssa_emitted :: proc(log, base: string) -> bool {
+	want := base
+	if base[0] != '$' {
+		want = fmt.aprintf(": %s @", base)
+	} else {
+		want = fmt.aprintf("%s @", base)
+	}
+	defer delete(want)
+	return index_of(log, want) >= 0
 }
 
 // test_vec128_transmute_retypes pins the Vec128 transmute lowering: a 16-byte
@@ -5651,6 +5790,75 @@ main :: proc() -> int {
 	tf := look(typeid(f32))
 	if tf == nil { return 3 }
 	if tf.size != size_of(f32) { return 4 }
+	return 42
+}`,
+	},
+	{
+		// Runtime type reflection on a dynamic type id: the base/core
+		// unwraps walk the generated type-info table (a multi-level Named
+		// chain for the base, Named + Enum for the core), typeid_base/
+		// typeid_core go through the base:runtime helpers, a variant switch
+		// reads the unwrapped Type_Info, and type switches/assertions read
+		// any values back from memory (array elements).
+		"dynamic_type_info_base",
+		`package main
+import "base:runtime"
+Named :: distinct int
+Named2 :: distinct Named
+Color :: enum { Red, Green, Blue }
+DistColor :: distinct Color
+S :: struct { a: int, b: f32 }
+base_of :: #force_no_inline proc(id: typeid) -> typeid {
+	return runtime.type_info_base(type_info_of(id)).id
+}
+core_of :: #force_no_inline proc(id: typeid) -> typeid {
+	return runtime.type_info_core(type_info_of(id)).id
+}
+loose_base :: #force_no_inline proc(id: typeid) -> typeid {
+	return type_info_base(id).id
+}
+variant_kind :: #force_no_inline proc(id: typeid) -> int {
+	#partial switch v in type_info_base(id).variant {
+	case ^runtime.Type_Info_Integer:
+		return 1
+	case ^runtime.Type_Info_Enum:
+		return 2
+	case ^runtime.Type_Info_Struct:
+		return 3
+	}
+	return 0
+}
+any_kind :: #force_no_inline proc(a: any) -> int {
+	switch v in a {
+	case int:
+		return 1
+	case Named:
+		return 2
+	case S:
+		return 3 + v.a
+	case string:
+		return 4
+	case:
+		return 0
+	}
+}
+main :: proc() -> int {
+	if base_of(typeid_of(Named2)) != typeid_of(int) { return 1 }
+	if core_of(typeid_of(DistColor)) != typeid_of(int) { return 2 }
+	if loose_base(typeid_of(Named2)) != typeid_of(int) { return 3 }
+	if runtime.typeid_base(typeid_of(Named2)) != typeid_of(int) { return 4 }
+	if runtime.typeid_core(typeid_of(DistColor)) != typeid_of(int) { return 5 }
+	if variant_kind(typeid_of(int)) != 1 { return 6 }
+	if variant_kind(typeid_of(Color)) != 2 { return 7 }
+	if variant_kind(typeid_of(S)) != 3 { return 8 }
+	xs := [4]any{int(1), Named(2), S{3, 4}, "x"}
+	if any_kind(xs[0]) != 1 { return 9 }
+	if any_kind(xs[1]) != 2 { return 10 }
+	if any_kind(xs[2]) != 6 { return 11 }
+	if any_kind(xs[3]) != 4 { return 12 }
+	if v, ok := xs[2].(S); !ok || v.a != 3 || v.b != 4 { return 13 }
+	if _, ok := xs[1].(int); ok { return 14 }
+	if runtime.type_info_base(type_info_of(xs[1].id)).id != typeid_of(int) { return 15 }
 	return 42
 }`,
 	},
