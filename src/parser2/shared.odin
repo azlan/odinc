@@ -126,10 +126,10 @@ when_cond_parse_time_safe :: proc(p: ^Helper, e: ^ast.Expr) -> bool {
 			"ODIN_DEBUG", "__ODIN_LLVM_F16_SUPPORTED", "NO_DEFAULT_TEMP_ALLOCATOR", "ODIN_NO_CRT", "ODIN_BEDROCK", "ODIN_VALGRIND_SUPPORT", "ODIN_NO_BOUNDS_CHECK", "ODIN_NO_TYPE_ASSERT", "ODIN_DEFAULT_TO_PANIC_ALLOCATOR", "ODIN_DEFAULT_TO_NIL_ALLOCATOR", "__ODIN_INTERNAL_BY_REFERENCE":
 			return true
 		}
-		if p.const_ints != nil {
-			_, ok := p.const_ints[e.name]
-			return ok
-		}
+		// A file-scope constant is not a parse-time fact: it may be declared
+		// later, under a `when`, or changed by one. Such conditions are
+		// deferred to sema, which evaluates them with the full constant
+		// environment (and detects cycles between `when` branches).
 		return false
 	case .Unary:
 		return when_cond_parse_time_safe(p, e.left)
@@ -147,13 +147,6 @@ when_cond_parse_time_safe :: proc(p: ^Helper, e: ^ast.Expr) -> bool {
 			return false
 		}
 		return when_cond_parse_time_safe(p, e.left) && when_cond_parse_time_safe(p, e.right)
-	case .Call:
-		for a in e.args {
-			if !when_cond_parse_time_safe(p, a) {
-				return false
-			}
-		}
-		return true
 	case .Bool_Literal, .Int_Literal, .Char_Literal, .Nil_Literal:
 		return true
 	case .Field:
@@ -484,13 +477,6 @@ when_operand_key :: proc(p: ^Helper, e: ^ast.Expr) -> (string, bool) {
 		case "ODIN_PLATFORM_SUBTARGET": return "freestanding", true
 		case "ODIN_NO_RTTI": return "false", true
 		}
-		// A constant the parser already folded is a concrete operand:
-		// comparing it with a literal must not assume the branch is taken.
-		if p.const_ints != nil {
-			if v, ok := p.const_ints[e.name]; ok {
-				return fmt.aprintf("%d", v), true
-			}
-		}
 		return "", false
 	case .Field:
 		if v, ok := parser_when_field_bool(e); ok {
@@ -509,31 +495,6 @@ when_operand_key :: proc(p: ^Helper, e: ^ast.Expr) -> (string, bool) {
 		return fmt.aprintf("%d", i64(e.int_value)), true
 	case .String_Literal:
 		return string(e.string_bytes), true
-	case .Call:
-		if e.name == "size_of" && len(e.args) == 1 {
-			tname := ""
-			if e.args[0].type_expr != nil && e.args[0].type_expr.kind == .Named {
-				tname = e.args[0].type_expr.name
-			} else if e.args[0].kind == .Ident {
-				tname = e.args[0].name
-			}
-			switch tname {
-			case "rawptr", "int", "i64", "u64", "uintptr", "f64", "typeid":
-				return "8", true
-			case "string", "any", "slice":
-				return "16", true
-			case "i32", "u32", "f32", "rune":
-				return "4", true
-			case "i16", "u16":
-				return "2", true
-			case "i8", "u8", "byte", "bool":
-				return "1", true
-			}
-			if e.args[0].type_expr != nil && e.args[0].type_expr.kind == .Pointer {
-				return "8", true
-			}
-		}
-		return "", false
 	}
 	return "", false
 }

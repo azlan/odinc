@@ -783,6 +783,9 @@ const_entry_active :: #force_inline proc(env: ^Const_Env, idx: int) -> bool {
 		return true
 	}
 	if env.entries[idx].when_checked {
+		if when_trial_state != nil && env.entries[idx].when_active {
+			when_trial_note_entry(idx)
+		}
 		return env.entries[idx].when_active
 	}
 	if env.call_depth > 16 {
@@ -811,6 +814,9 @@ const_entry_active :: #force_inline proc(env: ^Const_Env, idx: int) -> bool {
 	}
 	if bv_ok_c && idx >= 0 && idx < len(env.entries) {
 		env.entries[idx].when_active = bv_c ~ when_neg_c
+		if when_trial_state != nil && env.entries[idx].when_active {
+			when_trial_note_entry(idx)
+		}
 		return env.entries[idx].when_active
 	}
 	return true
@@ -828,9 +834,15 @@ When_Tag_State :: enum u8 {
 }
 
 @(private)
-when_tag_state :: proc(env: ^Const_Env, tag: ast.When_Tag, memo: ^map[^ast.Expr]When_Tag_State) -> When_Tag_State {
+when_tag_state :: proc(env: ^Const_Env, tag: ast.When_Tag, memo: ^map[^ast.Expr]When_Tag_State, committed: map[^ast.Expr]bool) -> When_Tag_State {
 	if tag.cond == nil {
 		return .Active
+	}
+	// A branch choice decided by a cycle search is final.
+	if committed != nil {
+		if active, ok := committed[tag.cond]; ok {
+			return .Active if active else .Inactive
+		}
 	}
 	if st, ok := memo[tag.cond]; ok {
 		return st
@@ -860,7 +872,7 @@ when_tag_state :: proc(env: ^Const_Env, tag: ast.When_Tag, memo: ^map[^ast.Expr]
 // every loaded package, so `when some_imported_const` resolves exactly like
 // the oracle's checker-side collection.
 @(private)
-prune_inactive_when_decls :: proc(file: ^ast.File, tt: ^types.Table, enums: ^[dynamic]Enum_Info, diags: ^diag.List, iface_consts: map[string]types.Interface_Const_Value) {
+prune_inactive_when_decls :: proc(file: ^ast.File, tt: ^types.Table, enums: ^[dynamic]Enum_Info, diags: ^diag.List, iface_consts: map[string]types.Interface_Const_Value) -> bool {
 	env: Const_Env
 	defer delete(env.entries)
 	defer {
@@ -892,12 +904,18 @@ prune_inactive_when_decls :: proc(file: ^ast.File, tt: ^types.Table, enums: ^[dy
 	memo: map[^ast.Expr]When_Tag_State
 	defer delete(memo)
 
+	// A set of mutually dependent branches is decided as a whole before the
+	// per-declaration evaluation below: the committed choices are final.
+	committed_whens: map[^ast.Expr]bool
+	defer delete(committed_whens)
+	when_cycles_ok := resolve_when_cycles(&env, file, &committed_whens)
+
 	// In-place compaction: every declaration list keeps its allocation and
 	// only the kept entries remain.
-	compact :: proc(list: []$T, env: ^Const_Env, memo: ^map[^ast.Expr]When_Tag_State) -> []T {
+	compact :: proc(list: []$T, env: ^Const_Env, memo: ^map[^ast.Expr]When_Tag_State, committed: map[^ast.Expr]bool) -> []T {
 		dst := 0
 		for i in 0 ..< len(list) {
-			state := when_tag_state(env, list[i].when_tag, memo)
+			state := when_tag_state(env, list[i].when_tag, memo, committed)
 			if state == .Inactive || state == .Unknown_Drop {
 				continue
 			}
@@ -909,17 +927,18 @@ prune_inactive_when_decls :: proc(file: ^ast.File, tt: ^types.Table, enums: ^[dy
 		return list[:dst]
 	}
 
-	file.procs = compact(file.procs, &env, &memo)
-	file.globals = compact(file.globals, &env, &memo)
-	file.structs = compact(file.structs, &env, &memo)
-	file.enums = compact(file.enums, &env, &memo)
-	file.distincts = compact(file.distincts, &env, &memo)
-	file.proc_types = compact(file.proc_types, &env, &memo)
-	file.proc_groups = compact(file.proc_groups, &env, &memo)
-	file.unions = compact(file.unions, &env, &memo)
-	file.bit_sets = compact(file.bit_sets, &env, &memo)
-	file.simd_types = compact(file.simd_types, &env, &memo)
-	file.foreign_libs = compact(file.foreign_libs, &env, &memo)
+	file.procs = compact(file.procs, &env, &memo, committed_whens)
+	file.globals = compact(file.globals, &env, &memo, committed_whens)
+	file.structs = compact(file.structs, &env, &memo, committed_whens)
+	file.enums = compact(file.enums, &env, &memo, committed_whens)
+	file.distincts = compact(file.distincts, &env, &memo, committed_whens)
+	file.proc_types = compact(file.proc_types, &env, &memo, committed_whens)
+	file.proc_groups = compact(file.proc_groups, &env, &memo, committed_whens)
+	file.unions = compact(file.unions, &env, &memo, committed_whens)
+	file.bit_sets = compact(file.bit_sets, &env, &memo, committed_whens)
+	file.simd_types = compact(file.simd_types, &env, &memo, committed_whens)
+	file.foreign_libs = compact(file.foreign_libs, &env, &memo, committed_whens)
+	return when_cycles_ok
 }
 
 // First active entry with this name, or -1.
@@ -1327,6 +1346,21 @@ builtin_type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, 
 type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 	if len(name) > 10 && name[:10] == "__builtin$" {
 		return type_id_from_name(tt, name[10:])
+	}
+	// While a cycle of global 'when's is being decided, a chosen branch's
+	// type declaration shadows the builtin for that choice; a branch that is
+	// not chosen leaves the plain (unmangled) name visible.
+	if when_trial_state != nil {
+		for ov in when_trial_state.type_overrides {
+			if when_name_matches(ov.name, name) {
+				return ov.id, true
+			}
+		}
+		if idx := strings.index_byte(name, '$'); idx > 0 {
+			if id, ok := type_id_from_name(tt, name[:idx]); ok {
+				return id, true
+			}
+		}
 	}
 	// The builtin-name switch below only has plain, short labels. Most calls
 	// pass mangled names (long, with '$'), which can never match: skip the
@@ -8477,6 +8511,11 @@ write_const_value_bytes :: proc(tt: ^types.Table, dst: []u8, off: int, v: Const_
 @(private)
 try_lower_slice_const :: proc(env: ^Const_Env, entry: ^Const_Entry) -> bool {
 	if env == nil || env.program == nil || entry == nil || entry.decl.expr == nil {
+		return false
+	}
+	// A cycle trial must not add backing globals for branches that may not be
+	// chosen: leave the constant unresolved there.
+	if when_trial_state != nil {
 		return false
 	}
 	e := entry.decl.expr
@@ -40910,8 +40949,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	}
 	// Deferred file-scope `when` branches: keep only the declarations of the
 	// active branch before anything below registers or indexes them.
-	prune_inactive_when_decls(file, &program.types, &enum_infos, diags, iface_consts)
-	valid := true
+	valid := prune_inactive_when_decls(file, &program.types, &enum_infos, diags, iface_consts)
 
 	// Top-level names are unique across procedures, constants, and globals.
 	// Presize: the map holds one entry per top-level declaration, and growth

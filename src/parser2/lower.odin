@@ -26,6 +26,113 @@ set_test_mode :: proc(active: bool) {
 	test_mode_active = active
 }
 
+// when_collect_guarded_names records every name a file-scope `when` branch may
+// declare, descending into nested `when`s and foreign blocks.
+when_collect_guarded_names :: proc(n: ^Node, under_when: bool, names: ^map[string]bool) {
+	if n == nil {
+		return
+	}
+	#partial switch n.kind {
+	case .When_Stmt:
+		when_collect_guarded_names(n.b, true, names)
+		when_collect_guarded_names(n.c, true, names)
+		return
+	case .Foreign_Block_Decl:
+		when_collect_guarded_names(n.b, under_when, names)
+		return
+	case .Block_Stmt:
+		for c in n.list {
+			when_collect_guarded_names(c, under_when, names)
+		}
+		return
+	case .Value_Decl:
+		if under_when {
+			for nm in n.list {
+				if nm != nil && nm.text != "" {
+					names[nm.text] = true
+				}
+			}
+		}
+	}
+}
+
+when_type_mentions_guarded :: proc(l: ^Lower, te: ^ast.Type_Expr) -> bool {
+	if te == nil {
+		return false
+	}
+	if te.name != "" && l.when_declared_names[te.name] {
+		return true
+	}
+	if when_type_mentions_guarded(l, te.elem) || when_type_mentions_guarded(l, te.key_elem) ||
+	   when_type_mentions_guarded(l, te.array_index_type) || when_type_mentions_guarded(l, te.when_else) {
+		return true
+	}
+	if when_cond_mentions_guarded(l, te.array_len_expr) || when_cond_mentions_guarded(l, te.const_expr) ||
+	   when_cond_mentions_guarded(l, te.when_cond) || when_cond_mentions_guarded(l, te.bitset_lower_expr) ||
+	   when_cond_mentions_guarded(l, te.bitset_upper_expr) || when_cond_mentions_guarded(l, te.mat_cols_expr) {
+		return true
+	}
+	for ta in te.type_args {
+		if when_type_mentions_guarded(l, ta) {
+			return true
+		}
+	}
+	for pr in te.proc_params {
+		if when_type_mentions_guarded(l, pr.type_expr) {
+			return true
+		}
+	}
+	for pr in te.proc_returns {
+		if when_type_mentions_guarded(l, pr.type_expr) {
+			return true
+		}
+	}
+	for fld in te.anon_fields {
+		if when_type_mentions_guarded(l, fld.type_expr) {
+			return true
+		}
+	}
+	for v in te.anon_variants {
+		if when_type_mentions_guarded(l, v) {
+			return true
+		}
+	}
+	return false
+}
+
+// when_cond_mentions_guarded reports whether a condition reads a name that a
+// `when` branch may declare: deciding it in source order could contradict a
+// branch declared later, so sema decides the whole set instead.
+when_cond_mentions_guarded :: proc(l: ^Lower, e: ^ast.Expr) -> bool {
+	if e == nil || len(l.when_declared_names) == 0 {
+		return false
+	}
+	if e.name != "" && l.when_declared_names[e.name] {
+		#partial switch e.kind {
+		case .Ident, .Field, .Implicit_Selector, .Call:
+			return true
+		}
+	}
+	if when_type_mentions_guarded(l, e.type_expr) {
+		return true
+	}
+	if when_cond_mentions_guarded(l, e.left) || when_cond_mentions_guarded(l, e.right) ||
+	   when_cond_mentions_guarded(l, e.low) || when_cond_mentions_guarded(l, e.high) {
+		return true
+	}
+	for a in e.args {
+		if when_cond_mentions_guarded(l, a) {
+			return true
+		}
+	}
+	for a in e.key_exprs {
+		if when_cond_mentions_guarded(l, a) {
+			return true
+		}
+	}
+	return false
+}
+
 // when_cond_eval evaluates a file-scope `when` condition like the production
 // parser's eval_when_cond, except that ODIN_TEST reflects the current build.
 // ok is false when the condition is not parse-time evaluable; the branch is
@@ -33,6 +140,9 @@ set_test_mode :: proc(active: bool) {
 when_cond_eval :: proc(l: ^Lower, e: ^ast.Expr) -> (val: bool, ok: bool) {
 	if e == nil {
 		return true, true
+	}
+	if when_cond_mentions_guarded(l, e) {
+		return false, false
 	}
 	#partial switch e.kind {
 	case .Ident:
@@ -288,6 +398,10 @@ Lower :: struct {
 	// mirroring the production parser's cur_when_cond/cur_when_neg.
 	when_cond:                 ^ast.Expr,
 	when_neg:                  bool,
+	// Every name a file-scope `when` branch may declare anywhere in the file.
+	// A condition that mentions one of them may be part of a cycle between
+	// branches, so it is deferred to sema instead of being decided here.
+	when_declared_names:       map[string]bool,
 	force_array_lit:           bool,
 	// Inside a `where` clause: type-shaped operands become the special
 	// `__type_expr` identifier, as in parse_primary's where handling.
@@ -538,6 +652,14 @@ lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_name
 			idx += 1
 		}
 		f.package_pos = idx
+	}
+
+	// Names that `when` branches may declare anywhere in the file: conditions
+	// mentioning them are left to sema, which detects cycles between branches.
+	l.when_declared_names = make(map[string]bool)
+	defer delete(l.when_declared_names)
+	for decl in p2.decls {
+		when_collect_guarded_names(decl, false, &l.when_declared_names)
 	}
 
 	ctx := File_When{included = true, consts_included = true}
