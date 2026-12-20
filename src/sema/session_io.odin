@@ -10,6 +10,7 @@
 package sema
 
 import "core:fmt"
+import big "core:math/big"
 import "core:slice"
 import "../ast"
 import "../diag"
@@ -332,6 +333,14 @@ put_cv :: proc(w: ^persist.Writer, v: Const_Value) {
 	persist.put_bool(w, v.int_wide)
 	persist.put_bool(w, v.bool_value)
 	persist.put_f64(w, v.float_value)
+	persist.put_bool(w, v.float_rounded)
+	persist.put_bool(w, v.exact != nil)
+	if v.exact != nil {
+		a_str, _ := big.int_to_string(&v.exact.a)
+		b_str, _ := big.int_to_string(&v.exact.b)
+		persist.put_str(w, a_str)
+		persist.put_str(w, b_str)
+	}
 	persist.put_f64(w, v.imag_value)
 	persist.put_f64(w, v.j_value)
 	persist.put_f64(w, v.k_value)
@@ -350,6 +359,17 @@ get_cv :: proc(r: ^persist.Reader, env: ^Const_Env) -> Const_Value {
 	v.int_wide = persist.get_bool(r)
 	v.bool_value = persist.get_bool(r)
 	v.float_value = persist.get_f64(r)
+	v.float_rounded = persist.get_bool(r)
+	if persist.get_bool(r) {
+		as := persist.get_str(r)
+		bs := persist.get_str(r)
+		a, b: big.Int
+		big.string_to_int(&a, as, 10)
+		big.string_to_int(&b, bs, 10)
+		rr := new(big.Rat)
+		big.rat_set_frac_int(rr, &a, &b)
+		v.exact = rr
+	}
 	v.imag_value = persist.get_f64(r)
 	v.j_value = persist.get_f64(r)
 	v.k_value = persist.get_f64(r)

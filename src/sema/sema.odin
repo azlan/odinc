@@ -2,6 +2,7 @@ package sema
 
 import "base:runtime"
 import "core:fmt"
+import big "core:math/big"
 import "core:os"
 import "core:slice"
 import "core:strings"
@@ -111,6 +112,10 @@ Const_Value :: struct {
 	// True for a non-negative INT literal whose magnitude exceeds signed i64.
 	int_wide: bool,
 	bool_value: bool,
+	// The f64 is only a rounded magnitude: a wide integer coerced to float, a
+	// typed float, or an exact value dropped by the folding cap. Exact
+	// arithmetic must not reconstruct an exact value from it.
+	float_rounded: bool,
 	float_value: f64,
 	imag_value: f64,
 	j_value: f64,
@@ -119,6 +124,10 @@ Const_Value :: struct {
 	string_bytes: []u8,
 	// Aggregate (array/struct) constant payload in target layout.
 	bytes: []u8,
+	// Exact rational value of an untyped float constant when the f64 is not
+	// the true value (see exact_float.odin). The f64 is always its correctly
+	// rounded image. Last so the struct stays 8 bytes over its old size.
+	exact: ^big.Rat,
 }
 
 @(private)
@@ -211,6 +220,11 @@ const_abs_value :: proc(tt: ^types.Table, v: Const_Value) -> (Const_Value, bool)
 	}
 	if types.is_float(tt, v.type) {
 		out := v
+		if out.exact != nil {
+			out.exact = exact_abs(out.exact)
+			out.float_value = exact_to_f64(out.exact)
+			return out, true
+		}
 		if out.float_value < 0 {
 			out.float_value = -out.float_value
 		}
@@ -3229,6 +3243,9 @@ const_values_equal :: proc(a, b: Const_Value) -> bool {
 	if a.type == types.BOOL || b.type == types.BOOL {
 		return a.bool_value == b.bool_value
 	}
+	if a.exact != nil && b.exact != nil {
+		return exact_compare(a.exact, b.exact) == 0
+	}
 	// Mixed int/float comparisons are rare in switch tags; ints compare bitwise.
 	return a.int_value == b.int_value && a.float_value == b.float_value
 }
@@ -5163,7 +5180,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		return Const_Value{type = types.COMPLEX128, float_value = 0, imag_value = e.float_value}, true
 
 	case .Float_Literal:
-		return Const_Value{type = types.F64, float_value = e.float_value}, true
+		return const_float_literal(e), true
 
 	case .Char_Literal:
 		return Const_Value{type = types.RUNE, int_value = e.int_value}, true
@@ -5488,7 +5505,11 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			return {}, false
 		case .Neg:
 			if types.is_float(env.tt, left.type) {
-				return Const_Value{type = left.type, float_value = -left.float_value}, true
+				out := Const_Value{type = left.type, float_value = -left.float_value, float_rounded = left.float_rounded}
+				if left.exact != nil {
+					out.exact = exact_neg(left.exact)
+				}
+				return out, true
 			}
 			if !types.is_integer(env.tt, left.type) {
 				diag.add(env.diags, e.pos, "unary '-' requires an integer or float operand, got %s", type_name(env.tt, left.type))
@@ -5585,14 +5606,14 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		if types.is_float(env.tt, left.type) && right.type == types.INT {
 			if right.int_wide {
 				rfv := right.float_value if right.float_value != 0 else const_wide_to_f64(right, wide_literal_neg(e.right))
-				right = Const_Value{type = left.type, float_value = rfv}
+				right = Const_Value{type = left.type, float_value = rfv, float_rounded = true}
 			} else {
 				right = Const_Value{type = left.type, float_value = f64(i64(right.int_value))}
 			}
 		} else if types.is_float(env.tt, right.type) && left.type == types.INT {
 			if left.int_wide {
 				lfv := left.float_value if left.float_value != 0 else const_wide_to_f64(left, wide_literal_neg(e.left))
-				left = Const_Value{type = right.type, float_value = lfv}
+				left = Const_Value{type = right.type, float_value = lfv, float_rounded = true}
 			} else {
 				left = Const_Value{type = right.type, float_value = f64(i64(left.int_value))}
 			}
@@ -6071,18 +6092,25 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				}
 			} else if types.is_float(env.tt, left.type) && left.type == right.type {
 				switch e.binary_op {
-				case .Add:
-					return Const_Value{type = left.type, float_value = left.float_value + right.float_value}, true
-				case .Sub:
-					return Const_Value{type = left.type, float_value = left.float_value - right.float_value}, true
-				case .Mul:
-					return Const_Value{type = left.type, float_value = left.float_value * right.float_value}, true
-				case .Quo:
-					if right.float_value == 0.0 {
-diag.add(env.diags, e.pos, "division by zero in constant expression")
+				case .Add, .Sub, .Mul, .Quo:
+					right_is_zero := right.float_value == 0.0 && right.exact == nil
+					if e.binary_op == .Quo && right_is_zero {
+						diag.add(env.diags, e.pos, "division by zero in constant expression")
 						return {}, false
 					}
-					return Const_Value{type = left.type, float_value = left.float_value / right.float_value}, true
+					if ev, ev_ok := const_float_binary_exact(e.binary_op, left, right, left.type); ev_ok {
+						return ev, true
+					}
+					#partial switch e.binary_op {
+					case .Add:
+						return Const_Value{type = left.type, float_value = left.float_value + right.float_value}, true
+					case .Sub:
+						return Const_Value{type = left.type, float_value = left.float_value - right.float_value}, true
+					case .Mul:
+						return Const_Value{type = left.type, float_value = left.float_value * right.float_value}, true
+					case .Quo:
+						return Const_Value{type = left.type, float_value = left.float_value / right.float_value}, true
+					}
 				case .Mod:
 					if right.float_value == 0.0 {
 diag.add(env.diags, e.pos, "division by zero in constant expression")
@@ -6131,7 +6159,11 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			if is_bitset_eq {
 				equal = left.int_value == right.int_value && left.int_hi == right.int_hi
 			} else if types.is_float(env.tt, left.type) {
-				equal = left.float_value == right.float_value
+				if cmp, cmp_ok := const_float_compare(left, right); cmp_ok {
+					equal = cmp == 0
+				} else {
+					equal = left.float_value == right.float_value
+				}
 			} else if types.is_integer(env.tt, left.type) || left.type == types.TYPEID {
 				equal = left.int_value == right.int_value && left.int_hi == right.int_hi
 			} else if left.type == types.BOOL {
@@ -6198,11 +6230,19 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				case .Ge: result = cmp >= 0
 				}
 			} else if types.is_float(env.tt, left.type) {
+				cmp := 0
+				if cc, cc_ok := const_float_compare(left, right); cc_ok {
+					cmp = cc
+				} else if left.float_value < right.float_value {
+					cmp = -1
+				} else if left.float_value > right.float_value {
+					cmp = 1
+				}
 				#partial switch e.binary_op {
-				case .Lt: result = left.float_value < right.float_value
-				case .Le: result = left.float_value <= right.float_value
-				case .Gt: result = left.float_value > right.float_value
-				case .Ge: result = left.float_value >= right.float_value
+				case .Lt: result = cmp < 0
+				case .Le: result = cmp <= 0
+				case .Gt: result = cmp > 0
+				case .Ge: result = cmp >= 0
 				}
 			} else if types.is_signed_integer(env.tt, left.type) {
 				cmp128 := 0
@@ -6678,6 +6718,23 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				converted_hi: u64 = 0
 				if (arg_kind == .F16 || arg_kind == .F32 || arg_kind == .F64) {
 					converted = u64(i64(arg_val.float_value))
+					if r_cv, r_cv_ok := exact_of_const(arg_val); r_cv_ok {
+						if lo_cv, hi_cv, neg_cv, ex_cv_ok := exact_to_u128(r_cv); ex_cv_ok {
+							if neg_cv {
+								mag_cv := (u128(hi_cv) << 64) | u128(lo_cv)
+								twos_cv := u128(0) - mag_cv
+								converted = u64(twos_cv)
+								if target_type == types.I128 || target_type == types.U128 {
+									converted_hi = u64(twos_cv >> 64)
+								}
+							} else {
+								converted = lo_cv
+								if target_type == types.I128 || target_type == types.U128 {
+									converted_hi = hi_cv
+								}
+							}
+						}
+					}
 				} else {
 					converted = arg_val.int_value
 					if target_type == types.I128 || target_type == types.U128 {
@@ -6693,7 +6750,16 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			}
 			value: f64
 			if (arg_kind == .F16 || arg_kind == .F32 || arg_kind == .F64) {
-				value = arg_val.float_value
+				if arg_val.exact != nil {
+					value = exact_round_to_kind(arg_val.exact, target_kind)
+				} else {
+					value = arg_val.float_value
+					if target_kind == .F16 {
+						value = types.f16_bits_to_f64(types.f64_to_f16_bits(value))
+					} else if target_kind == .F32 {
+						value = f64(f32(value))
+					}
+				}
 			} else if arg_val.int_wide {
 				value = arg_val.float_value if arg_val.float_value != 0 else const_wide_to_f64(arg_val, wide_literal_neg(e.args[0]))
 			} else if types.is_signed_integer(env.tt, arg_val.type) {
@@ -6708,7 +6774,9 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			} else if target_kind == .F32 {
 				value = f64(f32(value))
 			}
-			return Const_Value{type = target_type, float_value = value}, true
+			// A conversion to a float type yields a typed value: its f64 is
+			// authoritative and no longer an exact untyped constant.
+			return Const_Value{type = target_type, float_value = value, float_rounded = true}, true
 		}
 		// `complex(real, imag)` and `quaternion(imag, jmag, kmag, real)` are
 		// builtin constructors (base/builtin declares them with a `---` body),
@@ -7096,6 +7164,28 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					} else if best_ce.type == types.INT && types.is_integer(env.tt, v_ce.type) && v_ce.type != types.INT {
 					if cc3, cc_ok3 := const_int_to_type(env.tt, best_ce, v_ce.type); cc_ok3 { best_ce = cc3 }
 					}
+				if types.is_float(env.tt, best_ce.type) || types.is_float(env.tt, v_ce.type) {
+					// A mixed int/float min/max converts the integer operand,
+					// exactly when possible.
+					if !types.is_float(env.tt, best_ce.type) {
+						best_ce = const_int_to_untyped_float(env.tt, best_ce)
+					}
+					if !types.is_float(env.tt, v_ce.type) {
+						v_ce = const_int_to_untyped_float(env.tt, v_ce)
+					}
+					cmpf := 0
+					if cf, cf_ok := const_float_compare(v_ce, best_ce); cf_ok {
+						cmpf = cf
+					} else if v_ce.float_value < best_ce.float_value {
+						cmpf = -1
+					} else if v_ce.float_value > best_ce.float_value {
+						cmpf = 1
+					}
+					if (is_max_ce && cmpf > 0) || (!is_max_ce && cmpf < 0) {
+						best_ce = v_ce
+					}
+					continue
+				}
 				cmpv := i64(v_ce.int_value)
 				cmpb := i64(best_ce.int_value)
 				if !types.is_signed_integer(env.tt, best_ce.type) {
@@ -7107,6 +7197,46 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				}
 			}
 			return best_ce, true
+		}
+		if ce_cb == "clamp" && len(e.args) == 3 {
+			v_cl, v_ok_cl := const_eval_expr(env, e.args[0], false)
+			lo_cl, lo_ok_cl := const_eval_expr(env, e.args[1], false)
+			hi_cl, hi_ok_cl := const_eval_expr(env, e.args[2], false)
+			if !v_ok_cl || !lo_ok_cl || !hi_ok_cl {
+				return {}, false
+			}
+			is_float_cl := types.is_float(env.tt, v_cl.type) || types.is_float(env.tt, lo_cl.type) || types.is_float(env.tt, hi_cl.type)
+			if is_float_cl {
+				// Unify to the float operand's type like the checked path:
+				// an integer constant converts to the float type.
+				target_cl := v_cl.type
+				for t in ([]types.ID{lo_cl.type, hi_cl.type, v_cl.type}) {
+					if types.is_float(env.tt, t) {
+						target_cl = t
+						break
+					}
+				}
+				vals_cl := [3]Const_Value{v_cl, lo_cl, hi_cl}
+				for &vv in vals_cl {
+					if types.is_integer(env.tt, vv.type) {
+						vv = const_int_to_untyped_float(env.tt, vv)
+					}
+					if vv.type != target_cl {
+						vv.type = target_cl
+					}
+				}
+				cmp_cl :: proc(a, b: Const_Value) -> int {
+					if c, c_ok := const_float_compare(a, b); c_ok {
+						return c
+					}
+					if a.float_value < b.float_value { return -1 }
+					if a.float_value > b.float_value { return 1 }
+					return 0
+				}
+				lower := vals_cl[1] if cmp_cl(vals_cl[0], vals_cl[1]) < 0 else vals_cl[0]
+				res_cl := lower if cmp_cl(lower, vals_cl[2]) <= 0 else vals_cl[2]
+				return res_cl, true
+			}
 		}
 		if e.name == "transmute" && len(e.args) == 2 {
 			tt_target, tt_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "transmute")
@@ -8512,19 +8642,25 @@ write_const_value_bytes :: proc(tt: ^types.Table, dst: []u8, off: int, v: Const_
 	}
 	{
 		v_end := types.info_of(tt, v.type).endian
+		// A value carrying an exact rational rounds once, directly to the
+		// slot's precision.
+		fv_w := v.float_value
+		if v.exact != nil && (k == .F16 || k == .F32) {
+			fv_w = exact_round_to_kind(v.exact, k)
+		}
 		if k == .F16 {
-			write_int_endian(dst, off, 2, u64(types.f64_to_f16_bits(v.float_value)), v_end)
+			write_int_endian(dst, off, 2, u64(types.f64_to_f16_bits(fv_w)), v_end)
 			return true
 		}
 		if k == .F32 {
-			write_int_endian(dst, off, 4, u64(transmute(u32)f32(v.float_value)), v_end)
+			write_int_endian(dst, off, 4, u64(transmute(u32)f32(fv_w)), v_end)
 			return true
 		}
 		if k == .F64 {
 			if size == 4 {
-				write_int_endian(dst, off, 4, u64(transmute(u32)f32(v.float_value)), v_end)
+				write_int_endian(dst, off, 4, u64(transmute(u32)f32(fv_w)), v_end)
 			} else {
-				write_int_endian(dst, off, 8, transmute(u64)v.float_value, v_end)
+				write_int_endian(dst, off, 8, transmute(u64)fv_w, v_end)
 			}
 			return true
 		}
@@ -26588,6 +26724,26 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 			}
 			out.type = types.BOOL
 		}
+		if c.const_env != nil {
+			// Fold comparisons of untyped float constants exactly: the
+			// checked nodes only carry the f64 images, so `0.1 + 0.2 == 0.3`
+			// would otherwise compare the rounded sum. The AST still holds
+			// the exact decimal literals.
+			#partial switch e.binary_op {
+			case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+				if left.type == types.F64 && right.type == types.F64 && types.is_float(&c.program.types, left.type) && types.is_float(&c.program.types, right.type) {
+					saved_nd_cmp := len(c.diags.items)
+					if cv_cmp, cv_cmp_ok := const_eval_expr(c.const_env, e, false); cv_cmp_ok && cv_cmp.type == types.BOOL {
+						resize(&c.diags.items, saved_nd_cmp)
+						if folded_cmp := checked_expr_from_const_value(c, e.pos, "", cv_cmp); folded_cmp != nil {
+							return folded_cmp
+						}
+					} else {
+						resize(&c.diags.items, saved_nd_cmp)
+					}
+				}
+			}
+		}
 		return out
 
 	case .Address_Of:
@@ -34311,6 +34467,36 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 				if types.is_integer(&c.program.types, target_type) && is_const_int_expr(arg) {
 					if fold_const_int_conversion(c, arg, target_type) {
 						return arg
+					}
+				}
+				if types.is_integer(&c.program.types, target_type) && is_const_float_expr(c, arg) && c.const_env != nil {
+					// A constant float converts to an integer exactly: the
+					// exact decimal value, not its f64 image (`u128(1e38)`).
+					saved_nd_cv := len(c.diags.items)
+					if cv_cv, cv_cv_ok := const_eval_expr(c.const_env, e, false); cv_cv_ok && types.is_integer(&c.program.types, cv_cv.type) {
+						resize(&c.diags.items, saved_nd_cv)
+						if folded_cv := checked_expr_from_const_value(c, e.pos, "", cv_cv); folded_cv != nil {
+							return folded_cv
+						}
+					} else {
+						resize(&c.diags.items, saved_nd_cv)
+					}
+				}
+				if types.is_float(&c.program.types, target_type) && is_const_float_expr(c, arg) && c.const_env != nil {
+					// A constant float converts to a narrower float type by
+					// rounding its exact value once (`f32(0.1)`), not by
+					// double rounding through f64.
+					tk_cv := types.kind_of(&c.program.types, target_type)
+					if tk_cv == .F16 || tk_cv == .F32 {
+						saved_nd_fv := len(c.diags.items)
+						if cv_fv, cv_fv_ok := const_eval_expr(c.const_env, e, false); cv_fv_ok && types.is_float(&c.program.types, cv_fv.type) {
+							resize(&c.diags.items, saved_nd_fv)
+							if folded_fv := checked_expr_from_const_value(c, e.pos, "", cv_fv); folded_fv != nil {
+								return folded_fv
+							}
+						} else {
+							resize(&c.diags.items, saved_nd_fv)
+						}
 					}
 				}
 				arg_kind := types.kind_of(&c.program.types, arg.type)

@@ -1,0 +1,558 @@
+// Exact untyped-float constants.
+//
+// An untyped float constant is exact in Odin: `0.1 + 0.2 == 0.3` holds
+// because the decimal values are exact decimal fractions, not their f64
+// approximations. f64 alone cannot represent most decimal fractions, so a
+// Const_Value carries an optional exact rational (`Const_Value.exact`) next
+// to the f64. The f64 is always the correctly rounded value of the exact
+// one; it is what every consumer that does not ask for exactness sees.
+//
+// To keep the constant evaluator fast, `exact` is only populated for values
+// that are NOT exactly representable as f64, or for results computed from
+// such a value. A value without `exact` whose f64 is the true value converts
+// back to an exact rational on demand (`exact_of_const`).
+//
+// Folding is bounded: past EXACT_FLOAT_MAX_BITS the exact value is dropped
+// and the constant continues as its rounded f64 (`float_rounded`), so a
+// pathological expression (repeatedly squaring a non-dyadic fraction) cannot
+// grow the numerator/denominator without limit.
+
+package sema
+
+import big "core:math/big"
+import "../ast"
+import "../types"
+
+// Maximum combined bit length of an exact rational's numerator and
+// denominator. A few kilobytes per value; past it folding falls back to f64.
+EXACT_FLOAT_MAX_BITS :: 4096
+
+// exact_new_rat allocates an empty rational from the compilation allocator
+// (an arena in the driver, so it lives as long as the other const payloads).
+@(private)
+exact_new_rat :: proc() -> ^big.Rat {
+	return new(big.Rat)
+}
+
+// exact_from_f64 returns the exact rational value of a finite f64, or nil for
+// an infinity or NaN.
+@(private)
+exact_from_f64 :: proc(f: f64) -> ^big.Rat {
+	if f != f || (f - f) != 0 {
+		return nil
+	}
+	r := exact_new_rat()
+	big.rat_set_f64(r, f)
+	return r
+}
+
+// exact_from_u128 returns hi*2^64+lo as an exact rational, negated if asked.
+@(private)
+exact_from_u128 :: proc(lo, hi: u64, negative: bool) -> ^big.Rat {
+	m := (u128(hi) << 64) | u128(lo)
+	if m == 0 {
+		return exact_from_f64(0)
+	}
+	num: big.Int
+	buf: [40]u8
+	digits := u128_to_decimal(buf[:], m)
+	big.string_to_int(&num, digits, 10)
+	r := exact_new_rat()
+	big.rat_set_int(r, &num)
+	if negative {
+		big.rat_neg(r, r)
+	}
+	return r
+}
+
+@(private)
+u128_to_decimal :: proc(buf: []u8, v: u128) -> string {
+	// Decimal digits, most significant first, without core:fmt's formatting
+	// machinery (this is only ever a plain unsigned integer).
+	if v == 0 {
+		buf[0] = '0'
+		return string(buf[:1])
+	}
+	tmp: [40]u8
+	n := 0
+	rest := v
+	for rest > 0 {
+		tmp[n] = u8('0' + u8(rest % 10))
+		n += 1
+		rest /= 10
+	}
+	for i in 0 ..< n {
+		buf[i] = tmp[n - 1 - i]
+	}
+	return string(buf[:n])
+}
+
+// exact_int_mul_pow10 multiplies x by 10^k.
+@(private)
+exact_int_mul_pow10 :: proc(x: ^big.Int, k: int) {
+	left := k
+	for left >= 19 {
+		big.int_mul_digit(x, x, big.DIGIT(10_000_000_000_000_000_000))
+		left -= 19
+	}
+	if left <= 0 {
+		return
+	}
+	p: u64 = 1
+	for _ in 0 ..< left {
+		p *= 10
+	}
+	big.int_mul_digit(x, x, big.DIGIT(p))
+}
+
+// decimal_is_f64_exact is a cheap sufficient test that m * 10^exp is exactly
+// representable as f64. It is conservative: false only means "unknown", the
+// caller then checks the full rational.
+@(private)
+decimal_is_f64_exact :: proc(mant: u128, exp: i32) -> bool {
+	m := mant
+	e := i64(exp)
+	if m == 0 {
+		return true
+	}
+	for m % 10 == 0 {
+		m /= 10
+		e += 1
+	}
+	c2 := i64(0)
+	for m % 2 == 0 {
+		m /= 2
+		c2 += 1
+	}
+	c5 := i64(0)
+	for m % 5 == 0 {
+		m /= 5
+		c5 += 1
+	}
+	k5 := c5 + e
+	e2 := c2 + e
+	if k5 < 0 {
+		return false
+	}
+	for _ in 0 ..< k5 {
+		if m > max(u128) / 5 {
+			return false
+		}
+		m *= 5
+	}
+	// Stay well inside the normal f64 range: outside it the simple 53-bit
+	// significand test is no longer sufficient (subnormals, overflow).
+	if m >= (u128(1) << 53) || e2 < -1000 || e2 > 900 {
+		return false
+	}
+	return true
+}
+
+// exact_from_decimal builds mant * 10^exp exactly, or nil when the value cannot
+// be held within the folding cap (so the caller keeps the f64).
+@(private)
+exact_from_decimal :: proc(mant_lo, mant_hi: u64, exp: i32) -> ^big.Rat {
+	m := (u128(mant_hi) << 64) | u128(mant_lo)
+	if m == 0 {
+		return exact_from_f64(0)
+	}
+	abs_exp := i64(exp) if exp >= 0 else -i64(exp)
+	// 4 bits per decimal digit is an upper bound for log2(10) = 3.32.
+	if abs_exp * 4 + 128 > EXACT_FLOAT_MAX_BITS {
+		return nil
+	}
+	num, den: big.Int
+	buf: [40]u8
+	big.string_to_int(&num, u128_to_decimal(buf[:], m), 10)
+	big.set(&den, u64(1))
+	if exp >= 0 {
+		exact_int_mul_pow10(&num, int(exp))
+	} else {
+		exact_int_mul_pow10(&den, int(-exp))
+	}
+	r := exact_new_rat()
+	big.rat_set_frac_int(r, &num, &den)
+	return r
+}
+
+@(private)
+exact_clone :: proc(r: ^big.Rat) -> ^big.Rat {
+	out := exact_new_rat()
+	big.rat_set_rat(out, r)
+	return out
+}
+
+@(private)
+exact_is_zero :: proc(r: ^big.Rat) -> bool {
+	return big.rat_is_zero(r)
+}
+
+@(private)
+exact_is_negative :: proc(r: ^big.Rat) -> bool {
+	return r.a.sign == .Negative
+}
+
+// exact_binary applies one rational arithmetic operator; nil only when the
+// operator is not an arithmetic one.
+@(private)
+exact_binary :: proc(op: ast.Binary_Op, a, b: ^big.Rat) -> ^big.Rat {
+	res := exact_new_rat()
+	#partial switch op {
+	case .Add:
+		big.rat_add_rat(res, a, b)
+	case .Sub:
+		big.rat_sub_rat(res, a, b)
+	case .Mul:
+		big.rat_mul_rat(res, a, b)
+	case .Quo:
+		big.rat_div_rat(res, a, b)
+	case:
+		return nil
+	}
+	return res
+}
+
+@(private)
+exact_neg :: proc(r: ^big.Rat) -> ^big.Rat {
+	out := exact_new_rat()
+	big.rat_neg(out, r)
+	return out
+}
+
+@(private)
+exact_abs :: proc(r: ^big.Rat) -> ^big.Rat {
+	out := exact_new_rat()
+	big.rat_abs(out, r)
+	return out
+}
+
+// exact_compare returns -1, 0 or 1 for a < b, a == b, a > b.
+@(private)
+exact_compare :: proc(a, b: ^big.Rat) -> int {
+	cmp, _ := big.rat_compare(a, b)
+	return cmp
+}
+
+// exact_to_f64 rounds to the nearest f64 (ties to even), correctly.
+@(private)
+exact_to_f64 :: proc(r: ^big.Rat) -> f64 {
+	f, _, _ := big.rat_to_f64(r)
+	return f
+}
+
+// exact_over_cap reports whether the numerator plus denominator outgrew the
+// folding cap.
+@(private)
+exact_over_cap :: proc(r: ^big.Rat) -> bool {
+	nb, _ := big.count_bits(&r.a)
+	db, _ := big.count_bits(&r.b)
+	return nb + db > EXACT_FLOAT_MAX_BITS
+}
+
+// exact_to_u128 truncates toward zero and reports whether the magnitude fits
+// 128 bits. `negative` is the value's sign.
+@(private)
+exact_to_u128 :: proc(r: ^big.Rat) -> (lo, hi: u64, negative: bool, ok: bool) {
+	negative = exact_is_negative(r)
+	if exact_is_zero(r) {
+		return 0, 0, false, true
+	}
+	mag := exact_abs(r)
+	q, rem: big.Int
+	big.int_divmod(&q, &rem, &mag.a, &mag.b)
+	if bits, _ := big.count_bits(&q); bits > 128 {
+		return 0, 0, negative, false
+	}
+	digits, _ := big.int_to_string(&q)
+	v: u128
+	for ch in digits {
+		if ch < '0' || ch > '9' {
+			continue
+		}
+		d := u128(ch - '0')
+		if v > (max(u128) - d) / 10 {
+			return 0, 0, negative, false
+		}
+		v = v * 10 + d
+	}
+	return u64(v), u64(v >> 64), negative, true
+}
+
+// exact_midpoint returns the exact midpoint of two finite f64 values.
+@(private)
+exact_midpoint :: proc(lo, hi: f64) -> ^big.Rat {
+	a := exact_from_f64(lo)
+	b := exact_from_f64(hi)
+	sum := exact_new_rat()
+	big.rat_add_rat(sum, a, b)
+	two := exact_new_rat()
+	big.rat_set_u64(two, 2)
+	out := exact_new_rat()
+	big.rat_div_rat(out, sum, two)
+	return out
+}
+
+@(private)
+f32_next_up :: proc(x: f32) -> f32 {
+	return transmute(f32)(transmute(u32)x + 1)
+}
+
+@(private)
+f32_prev_down :: proc(x: f32) -> f32 {
+	return transmute(f32)(transmute(u32)x - 1)
+}
+
+// exact_round_f32 rounds the magnitude of r (non-negative) to the nearest
+// f32, ties to even, in one step (no double rounding through f64).
+@(private)
+exact_round_f32 :: proc(r: ^big.Rat) -> f32 {
+	f := exact_to_f64(r)
+	c := f32(f)
+	if (f - f) != 0 || (f64(c) - f64(c)) != 0 { // infinity
+		return c
+	}
+	for {
+		cr := exact_from_f64(f64(c))
+		cmp := exact_compare(r, cr)
+		if cmp == 0 {
+			return c
+		}
+		if cmp > 0 {
+			next := f32_next_up(c)
+			if (f64(next) - f64(next)) != 0 {
+				return c
+			}
+			mid := exact_midpoint(f64(c), f64(next))
+			mc := exact_compare(r, mid)
+			if mc < 0 {
+				return c
+			}
+			if mc > 0 {
+				c = next
+				continue
+			}
+			return next if (transmute(u32)c & 1) == 1 else c
+		}
+		prev := f32_prev_down(c)
+		mid := exact_midpoint(f64(prev), f64(c))
+		mc := exact_compare(r, mid)
+		if mc > 0 {
+			return c
+		}
+		if mc < 0 {
+			c = prev
+			continue
+		}
+		return c if (transmute(u32)c & 1) == 0 else prev
+	}
+}
+
+@(private)
+f16_next_up :: proc(x: f16) -> f16 {
+	return transmute(f16)(transmute(u16)x + 1)
+}
+
+@(private)
+f16_prev_down :: proc(x: f16) -> f16 {
+	return transmute(f16)(transmute(u16)x - 1)
+}
+
+// exact_round_f16 rounds the magnitude of r (non-negative) to the nearest
+// f16, ties to even, in one step.
+@(private)
+exact_round_f16 :: proc(r: ^big.Rat) -> f16 {
+	f := exact_to_f64(r)
+	c := transmute(f16)u16(types.f64_to_f16_bits(f))
+	if (f - f) != 0 || (types.f16_bits_to_f64(transmute(u16)c) - types.f16_bits_to_f64(transmute(u16)c)) != 0 { // infinity
+		return c
+	}
+	for {
+		cr := exact_from_f64(types.f16_bits_to_f64(transmute(u16)c))
+		cmp := exact_compare(r, cr)
+		if cmp == 0 {
+			return c
+		}
+		if cmp > 0 {
+			next := f16_next_up(c)
+			if (types.f16_bits_to_f64(transmute(u16)next) - types.f16_bits_to_f64(transmute(u16)next)) != 0 {
+				return c
+			}
+			mid := exact_midpoint(types.f16_bits_to_f64(transmute(u16)c), types.f16_bits_to_f64(transmute(u16)next))
+			mc := exact_compare(r, mid)
+			if mc < 0 {
+				return c
+			}
+			if mc > 0 {
+				c = next
+				continue
+			}
+			return next if (transmute(u16)c & 1) == 1 else c
+		}
+		prev := f16_prev_down(c)
+		mid := exact_midpoint(types.f16_bits_to_f64(transmute(u16)prev), types.f16_bits_to_f64(transmute(u16)c))
+		mc := exact_compare(r, mid)
+		if mc > 0 {
+			return c
+		}
+		if mc < 0 {
+			c = prev
+			continue
+		}
+		return c if (transmute(u16)c & 1) == 0 else prev
+	}
+}
+
+// exact_round_to_kind rounds r to the precision of an F16/F32/F64 type,
+// returning the f64 image of the rounded value.
+@(private)
+exact_round_to_kind :: proc(r: ^big.Rat, kind: types.Kind) -> f64 {
+	negative := exact_is_negative(r)
+	mag := exact_abs(r)
+	value: f64
+	#partial switch kind {
+	case .F16:
+		value = types.f16_bits_to_f64(transmute(u16)exact_round_f16(mag))
+	case .F32:
+		value = f64(exact_round_f32(mag))
+	case:
+		value = exact_to_f64(mag)
+	}
+	return -value if negative else value
+}
+
+// exact_of_const returns the exact rational value of a float Const_Value, or
+// false when only a rounded f64 magnitude is known (a wide integer coerced to
+// float, a typed float, or a value dropped by the folding cap).
+@(private)
+exact_of_const :: proc(v: Const_Value) -> (^big.Rat, bool) {
+	if v.exact != nil {
+		return v.exact, true
+	}
+	if v.float_rounded {
+		return nil, false
+	}
+	r := exact_from_f64(v.float_value)
+	if r == nil {
+		return nil, false
+	}
+	return r, true
+}
+
+// const_with_exact wraps a rational result as a float Const_Value of the
+// given type, applying the folding cap.
+@(private)
+const_with_exact :: proc(type_id: types.ID, r: ^big.Rat) -> Const_Value {
+	out := Const_Value {
+		type        = type_id,
+		float_value = exact_to_f64(r),
+		exact       = r,
+	}
+	if exact_over_cap(r) {
+		out.exact = nil
+		out.float_rounded = true
+	}
+	return out
+}
+
+// const_float_literal builds the Const_Value of a float literal, keeping the
+// exact decimal value only when f64 is not exact.
+@(private)
+const_float_literal :: proc(e: ^ast.Expr) -> Const_Value {
+	out := Const_Value{type = types.F64, float_value = e.float_value}
+	if !e.float_exact {
+		return out
+	}
+	mant := (u128(e.float_mant_hi) << 64) | u128(e.float_mant_lo)
+	if decimal_is_f64_exact(mant, e.float_exp10) {
+		// The f64 is the exact value: keep the fast path.
+		return out
+	}
+	r := exact_from_decimal(e.float_mant_lo, e.float_mant_hi, e.float_exp10)
+	if r == nil {
+		return out
+	}
+	fv, is_exact, _ := big.rat_to_f64(r)
+	if is_exact {
+		return out
+	}
+	out.float_value = fv
+	out.exact = r
+	return out
+}
+
+// const_float_compare compares two float constants exactly when at least one
+// carries an exact value; ok=false means fall back to the f64 images.
+@(private)
+const_float_compare :: proc(a, b: Const_Value) -> (cmp: int, ok: bool) {
+	if a.exact == nil && b.exact == nil {
+		return 0, false
+	}
+	ar, a_ok := exact_of_const(a)
+	if !a_ok {
+		return 0, false
+	}
+	br, b_ok := exact_of_const(b)
+	if !b_ok {
+		return 0, false
+	}
+	return exact_compare(ar, br), true
+}
+
+// const_float_binary_exact evaluates an arithmetic operator exactly when at
+// least one operand carries an exact value.
+@(private)
+const_float_binary_exact :: proc(op: ast.Binary_Op, a, b: Const_Value, type_id: types.ID) -> (Const_Value, bool) {
+	if a.exact == nil && b.exact == nil {
+		return {}, false
+	}
+	ar, a_ok := exact_of_const(a)
+	if !a_ok {
+		return {}, false
+	}
+	br, b_ok := exact_of_const(b)
+	if !b_ok {
+		return {}, false
+	}
+	r := exact_binary(op, ar, br)
+	if r == nil {
+		return {}, false
+	}
+	return const_with_exact(type_id, r), true
+}
+
+// const_int_to_untyped_float converts an integer constant to an untyped float
+// constant, exactly when the integer's value is exactly known.
+@(private)
+const_int_to_untyped_float :: proc(tt: ^types.Table, v: Const_Value) -> Const_Value {
+	if types.is_float(tt, v.type) {
+		return v
+	}
+	out := Const_Value{type = types.F64}
+	if v.int_wide && v.float_value != 0 {
+		// Beyond 128 bits: only the float magnitude is known.
+		out.float_value = v.float_value
+		out.float_rounded = true
+		return out
+	}
+	neg := types.is_signed_integer(tt, v.type) && !v.int_wide && i64(v.int_value) < 0
+	lo, hi := v.int_value, v.int_hi
+	if neg {
+		if types.integer_size(tt, v.type) < 16 {
+			// Narrow values are sign-extended in the low word.
+			m := u128(-i128(i64(v.int_value)))
+			lo, hi = u64(m), u64(m >> 64)
+		} else {
+			m_lo := 0 - lo
+			m_hi := 0 - hi - (u64(1) if lo != 0 else u64(0))
+			lo, hi = m_lo, m_hi
+		}
+	}
+	if r := exact_from_u128(lo, hi, neg); r != nil {
+		out.exact = r
+		out.float_value = exact_to_f64(r)
+	} else {
+		out.float_value = v.float_value
+		out.float_rounded = true
+	}
+	return out
+}
