@@ -18276,6 +18276,352 @@ expect_reject atomic_duplicate_attr "Previous declaration of" 'package main
 @(futex=.Wait, futex=.Wake) wait :: proc(w: ^u32) {}
 
 main :: proc() {}'
+# Range over an #soa element (`a[1]`): the element is a value, not an address, so a plain value loop must not dereference it.
+build_and_run soa_element_range 42 'package main
+
+main :: proc() -> int {
+	a, _ := make(#soa[dynamic][4]int, 2)
+	defer delete(a)
+	a[0] = {1, 2, 3, 4}
+	a[1] = {5, 6, 7, 8}
+	sum := 0
+	for v, i in a[1] {
+		sum += v * (i + 1)
+	}
+	if sum != 5*1 + 6*2 + 7*3 + 8*4 { return 1 }
+	return 42
+}'
+
+# A bit_field keeps its bit-packed size when the program also has #soa types: the aggregate size fixpoint must skip bit_fields (their fields carry bit offsets, not byte offsets).
+build_and_run bit_field_size_with_soa 42 'package main
+
+P :: struct { x, y: f32 }
+
+main :: proc() -> int {
+	s, _ := make(#soa[dynamic]P, 1)
+	defer delete(s)
+	s[0] = {1, 2}
+	BF :: bit_field u32 { a: bool | 1, b: bool | 1, f: u32 | 30 }
+	x := u32(0xDEAD_BEEF)
+	v := transmute(BF)x
+	if size_of(BF) != 4 { return 1 }
+	if transmute(u32)v != x { return 2 }
+	if v.a != true || v.f != (x >> 2) { return 3 }
+	return 42
+}'
+
+# An array length written as fractional float arithmetic (`1.5 + 1.5`) folds to its integral value.
+build_and_run array_len_float_arithmetic 42 'package main
+
+main :: proc() -> int {
+	Summed :: 1.5 + 1.5
+	if len([Summed]u8{}) != 3 { return 1 }
+	Scaled :: 1.5 * 2
+	if size_of([Scaled]u32) != 12 { return 2 }
+	Diff :: 5.5 - 2.5
+	if len([Diff]u16{}) != 3 { return 3 }
+	return 42
+}'
+
+# A `$N: int` bound does not consume a typed value of another integer type (`u8(7)`): the call resolves to the nested generic instead.
+build_and_run poly_int_bound_typed_argument 42 'package main
+
+make_array :: #force_no_inline proc($N: int, v: int) -> (r: [N]int) {
+	for &e, i in r {
+		e = v + i
+	}
+	return
+}
+
+main :: proc() -> int {
+	if make_array(8, 3)[0] != 3 { return 1 }
+	n: i32
+	{
+		make_array :: proc(x: $T, y: type_of(n)) -> (res: [size_of(n)]T) {
+			for &r in res {
+				r = x
+			}
+			_ = y
+			return
+		}
+		b := make_array(u8(7), 2)
+		if len(b) != 4 || b[3] != 7 { return 2 }
+	}
+	return 42
+}'
+
+# Procedure-group call with a constant argument: the member taking a `$` parameter wins over the runtime one, and the consumed type argument belongs to the winning candidate.
+build_and_run proc_group_type_and_value_parameter 42 'package main
+
+main :: proc() -> int {
+	{
+		proc_type  :: proc($T: typeid) -> int { return 1 }
+		proc_value :: proc(x: $T)      -> int { return 2 }
+		group :: proc{proc_type, proc_value}
+
+		if group(int) != 1 { return 1 }
+		if group(7) != 2 { return 2 }
+	}
+	return 42
+}'
+
+# An implicit selector range bound takes its enum from the other bound (`for e in E.A ..= .C`), even with another enum of the same member names in scope.
+build_and_run range_bound_selector_sibling 42 'package main
+
+Other :: enum { A, B, C }
+
+main :: proc() -> int {
+	E :: enum { A, B, C }
+	seen := 0
+	for e in E.A ..= .C {
+		if e != E(seen) { return 1 }
+		seen += 1
+	}
+	if seen != 3 { return 2 }
+	n := 0
+	for _ in .A ..< E.C {
+		n += 1
+	}
+	if n != 2 { return 3 }
+	return 42
+}'
+
+# `c_va_arg` of f16 reads the promoted double and narrows it; the label of its done block is bound so the emitter's fixup resolves.
+build_and_run c_vararg_f16 42 'package main
+import "base:intrinsics"
+import "core:c"
+
+read_h :: proc "c" (#c_vararg args: ..any) -> f16 {
+	list: c.va_list
+	intrinsics.c_va_start(&list, args)
+	defer intrinsics.c_va_end(&list)
+	return intrinsics.c_va_arg(&list, f16)
+}
+
+read_d :: proc "c" (#c_vararg args: ..any) -> f64 {
+	list: c.va_list
+	intrinsics.c_va_start(&list, args)
+	defer intrinsics.c_va_end(&list)
+	return intrinsics.c_va_arg(&list, f64)
+}
+
+main :: proc() -> int {
+	if read_h(f16(-1.5)) != -1.5 { return 1 }
+	if read_d(f16(-1.5)) != -1.5 { return 2 }
+	if read_h(f32(2.25)) != f16(2.25) { return 3 }
+	return 42
+}'
+
+# min(T) / -1 and %% -1 wrap instead of trapping in idiv; unsigned %% is plain %.
+build_and_run signed_div_mod_exceptions 42 'package main
+
+no_fold :: #force_no_inline proc(v: $T) -> T { return v }
+
+main :: proc() -> int {
+	check :: proc($T: typeid) -> int {
+		x, y := no_fold(min(T)), no_fold(T(-1))
+		if x / y != min(T) { return 1 }
+		if x % y != 0 { return 2 }
+		if x / -1 != min(T) { return 3 }
+		if x %% y != 0 { return 4 }
+		return 0
+	}
+	if r := check(i8); r != 0 { return 10 + r }
+	if r := check(i16); r != 0 { return 20 + r }
+	if r := check(i32); r != 0 { return 30 + r }
+	if r := check(i64); r != 0 { return 40 + r }
+
+	// unsigned %% is plain %
+	if no_fold(max(u64)) %% no_fold(u64(1)) != 0 { return 5 }
+	if no_fold(u64(1)) %% no_fold(max(u64)) != 1 { return 6 }
+	if no_fold(u64(1)) %% no_fold(u64(1) << 63) != 1 { return 7 }
+	return 42
+}'
+
+# A map target of a multi-assignment gets a real cell (a missing key is inserted) and the right-hand side is copied before the targets are written.
+build_and_run multi_assign_map_target 42 'package main
+
+Large :: struct {
+	values: [32]u32,
+	tag:    u8,
+}
+
+large :: proc(tag: u8) -> (l: Large) {
+	for &v, i in l.values {
+		v = u32(tag)*1000 + u32(i)
+	}
+	l.tag = tag
+	return
+}
+
+large_tagged :: proc(l: Large) -> u8 {
+	for v, i in l.values {
+		if v != u32(l.tag)*1000 + u32(i) {
+			return 0
+		}
+	}
+	return l.tag
+}
+
+large_bump :: proc(l: ^Large) -> Large {
+	l.tag += 100
+	return l^
+}
+
+main :: proc() -> int {
+	m := make(map[int]Large)
+	defer delete(m)
+	b := large(5)
+	m[0], _ = b, large_bump(&b)
+	if large_tagged(m[0]) != 5 { return 1 }
+	if b.tag != 105 { return 2 }
+
+	n := make(map[int]int)
+	defer delete(n)
+	x := 6
+	n[0], _ = x, x + 100
+	if n[0] != 6 { return 3 }
+	return 42
+}'
+
+# A multi-assignment copies its right-hand side first: an `any` target boxes the snapshot, not the source variable.
+build_and_run multi_assign_any_target 42 'package main
+
+Large :: struct {
+	values: [32]u32,
+	tag:    u8,
+}
+
+large_tagged :: proc(l: Large) -> u8 { return l.tag }
+
+main :: proc() -> int {
+	a := Large{tag = 1}
+	b := Large{tag = 2}
+	v: any
+	v, a = a, b
+	a, b = b, a
+	c := Large{tag = 3}
+	a, b, c = c, a, b
+	if (^Large)(v.data).tag != 1 { return 1 }
+	if large_tagged(a) != 3 { return 2 }
+	if large_tagged(b) != 2 { return 3 }
+	if large_tagged(c) != 2 { return 4 }
+	return 42
+}'
+
+# @(deferred_out_by_ptr) runs the release procedure with a pointer to the staged result, for sret and register-returned aggregates alike.
+build_and_run deferred_out_by_ptr 42 'package main
+
+Big :: struct { a, b, c, d: int, tag: u8 }
+
+released: [4]int
+released_count: int
+
+release :: proc(v: ^Big) {
+	released[released_count] = v.a
+	released_count += 1
+}
+
+@(deferred_out_by_ptr=release)
+acquire :: #force_no_inline proc(n: int) -> Big {
+	return {a = n}
+}
+
+main :: proc() -> int {
+	released_count = 0
+	{
+		y := acquire(2)
+		y.a = 200
+	}
+	if released_count != 1 { return 1 }
+	if released[0] != 2 { return 2 }
+	return 42
+}'
+
+# simd_select selects whole lanes: a b32 mask lane has only its low byte set, so a per-byte selection would mix the two operands.
+build_and_run simd_select_bool_mask 42 'package main
+import "base:intrinsics"
+
+main :: proc() -> int {
+	mask: #simd[4]i32 = {7, 0, -1, 0}
+	x:    #simd[4]i32 = {1, 2, 3, 4}
+	y:    #simd[4]i32 = {5, 6, 7, 8}
+	if transmute([4]i32)intrinsics.simd_select(mask, x, y) != ([4]i32{1, 6, 3, 8}) { return 1 }
+
+	bmask: #simd[4]b32 = {false, true, true, false}
+	fx:    #simd[4]f32 = {1.5, 2.5, 3.5, 4.5}
+	fy:    #simd[4]f32 = {-1, -2, -3, -4}
+	if transmute([4]f32)intrinsics.simd_select(bmask, fx, fy) != ([4]f32{-1, 2.5, 3.5, -4}) { return 2 }
+	return 42
+}'
+
+# Lane-wise signed %% sign-extends each lane, wraps min/-1 and only floors signed remainders; unsigned %% is plain %.
+build_and_run mod_vec_lanes 42 'package main
+
+floor_mod :: proc(a, b: i32) -> i32 {
+	r := a % b
+	if r != 0 && (r < 0) != (b < 0) {
+		r += b
+	}
+	return r
+}
+
+main :: proc() -> int {
+	x := [4]i32{max(i32) - 1, -7, 7, 126}
+	y := [4]i32{max(i32), 3, -3, 127}
+	r := x %% y
+	for i in 0 ..< 4 {
+		if r[i] != floor_mod(x[i], y[i]) { return 1 + i }
+	}
+	// unsigned %% is plain %: no floor adjustment
+	if max(u64) %% u64(1) != 0 { return 10 }
+	if u64(1) %% max(u64) != 1 { return 11 }
+	if u64(1) %% (u64(1) << 63) != 1 { return 12 }
+	return 42
+}'
+
+# string16/cstring16 map keys hash the UTF-16 code units (len*2 bytes) and compare whole code units.
+build_and_run map_string16_keys 42 'package main
+
+main :: proc() -> int {
+	a: string16 = "abcd"
+	b: string16 = "abXY"
+	m: map[string16]int
+	defer delete(m)
+	m[a] = 1
+	m[b] = 2
+	if m[a] != 1 || m[b] != 2 { return 1 }
+	if len(m) != 2 { return 2 }
+
+	mc: map[cstring16]int
+	defer delete(mc)
+	c: cstring16 = "abcd"
+	d: cstring16 = "abXY"
+	mc[c] = 1
+	mc[d] = 2
+	if len(mc) != 2 { return 3 }
+	if mc[c] != 1 || mc[d] != 2 { return 4 }
+
+	// hashing covers the UTF-16 code units: the two keys differ
+	if m[a] == m[b] && a != b { return 5 }
+	return 42
+}'
+
+# simd_neg lowers to the unary negation; simd.sqrt keeps the vector type and takes the per-lane square root.
+build_and_run simd_neg_and_sqrt_type 42 'package main
+import "core:simd"
+
+main :: proc() -> int {
+	v: simd.i32x4 = {-1, 2, -3, 4}
+	n := simd.neg(v)
+	if transmute([4]i32)n != ([4]i32{1, -2, 3, -4}) { return 1 }
+	f: simd.f32x4 = {1.0, 4.0, 9.0, 4.0}
+	s := simd.sqrt(f)
+	want := simd.f32x4{1.0, 2.0, 3.0, 2.0}
+	if s != want { return 2 }
+	if type_of(s) != simd.f32x4 { return 3 }
+	return 42
+}'
 
 flush_e2e_jobs
 

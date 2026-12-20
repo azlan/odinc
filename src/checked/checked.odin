@@ -61,6 +61,10 @@ Expr :: struct {
 	high: ^Expr,
 	args: []^Expr,
 	indices: []int,
+	// Source evaluation order of `args` when named arguments reordered them:
+	// arg_order[source_index] is the slot in `args` the argument filled. The
+	// arguments are evaluated in source order, like the reference.
+	arg_order: []int,
 }
 
 Stmt_Kind :: enum { Init_Local, Init_Locals, Assign, Multi_Assign, Return, Expr, If, For, For_Map, Switch, Block, Break, Continue, Defer, Fallthrough, For_String, Soa_Merge }

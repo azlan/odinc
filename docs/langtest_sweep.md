@@ -14,7 +14,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 
 | suite | classification | detail |
 | --- | --- | --- |
-| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. The merged harness source (with `test_custom_linkage` and `test_imported_proc_groups` next to it) now reports 111 check errors with `ODINC_NO_CACHE=1` (118 with the default cache); the oracle checks the same merged program cleanly. Largest cluster: 96 `constant '' has no value` errors (4 per line on 24 `abs(not_const__pf4(f32/f32le/f32be(...)))` `expect_value` lines), then 5 `expect_value` poly-inference errors, 2 range-loop implicit selector errors and 8 singles (`make_array` signature scope, a nested proc group, a `#unroll` array length, 5 `transmute` size mismatches). The subset does not yet build end to end, so no pass count is quoted. |
+| `tests/internal` | **PASS** (partial) | 382 tests in 111 platform-relevant files. The merged harness source now checks clean and builds end to end (round 51); it previously stopped at 14 check errors and then at several runtime crashes. The reference itself fails 1 test (`test_type_info_subtype_records`); odinc currently fails 23 test groups and crashes in one `#soa` test (round 51 lists them). Earlier rounds: `#branch_location` (45), the `#unroll` tail errors (45), asm-template XMM/AVX operands (38), asm call targets and negated memory indexes (39), down from 456 check errors before round 35. |
 | `tests/issues` | **mixed** | 284 directories (round 49 re-run): 159 PASS, 96 PASS (both reject), 17 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 OUR_BUILD_FAIL, 8 SKIP, 2 DIFF (one non-defect, one real). The full table at the end is the round-49 snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
@@ -1349,3 +1349,43 @@ Remaining: the escape check covers the #soa shapes above; plain
 pointer/slice returns are still not diagnosed. As before, a block stops at
 its first error, so odinc reports fewer errors than the oracle for the same
 file (the same statements are rejected).
+
+### Round 51 (merged internal suite: clean check, first full build and run)
+
+The merged `tests/internal` program (382 tests, 111 files) now checks clean
+and builds end to end; before this round it had 14 check errors and then a
+series of runtime crashes. Every cause below was minimized against the oracle
+(which accepts every repro) and carries an e2e regression.
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 131 | `for x, i in a[1]` with `a: #soa[dynamic][4]int` | the range lowering dereferenced `__iter_` whenever the iterated expression indexed an `#soa` base, but `__iter_` only holds an address when the loop iterates by address (it holds the value for a plain array element) | `len` and the element access dereference only `iter_by_addr`; `make_len` lost its separate `soa_ptr` parameter |
+| 132 | `transmute(BF)x` of a `bit_field u32` in a program that also has `#soa` types | the post-check aggregate size fixpoint (for unions/generics/soa) re-laid out EVERY complete struct as an ordinary struct; a bit_field's fields carry bit offsets, so it grew to the byte-packed size | the fixpoint skips `is_bit_field` structs |
+| 133 | `Summed :: 1.5 + 1.5; len([Summed]u8{})` | the array-length evaluator only understood integral operands (it truncates each float operand), so a fractional intermediate failed even when the final value is integral | a floating-point fallback evaluation of the expression, accepted when the result is integral |
+| 134 | `make_array(u8(7), 2)` with a file-level `make_array($N: int, v: int)` and a nested `make_array(x: $T, y: type_of(n))` | the explicit `$N: int` bound consumed a typed `u8` argument (the value 7 was read regardless of its type), then the filtered call was one argument short | a `$` integer bound only consumes an untyped constant (integer, rune, integral float) or a value of exactly the parameter type |
+| 135 | `group :: proc{proc_type, proc_value}` with `group([]int)`, `proc_type :: proc($T: typeid/[]$E)` | the list of arguments consumed as explicit type arguments was kept for the LAST candidate tried, not the winning one, so a winning candidate that consumed an argument kept it in the call | the consumed list is saved with the best candidate |
+| 136 | `group :: proc{foo_concrete, foo_impossible}` called with a polymorphic proc value for a `$less: proc(...)` parameter | a procedure variable was accepted for a `$` parameter (the reference requires a constant) | a `$` proc-typed parameter rejects non-`Proc_Value` arguments |
+| 137 | `c_va_arg(&list, f16)` | the float branch of `c_va_arg` left its `done` label unbound (assert at emission), and the f16 bits were lost to the offset bookkeeping | bind the label, park the f16 bits in a temp, and restore them as the result |
+| 138 | `min(i64) / -1`, `%% -1`, `min(i32)` lanes | `idiv` raises #DE for the one overflowing case; the reference wraps. Lane-wise signed division also treated zero-extended lanes as unsigned, the floored-modulo adjust clobbered the operand base register and RAX, and unsigned `%%` applied the signed floor adjust | a divisor of -1 is handled by negation (or a zero remainder) in every division path, lanes are sign-extended first, the adjust uses R11 and preserves RAX, and the scalar/lane floor adjust is signed-only |
+| 139 | `simd_select(bmask, fx, fy)` with `bmask: #simd[4]b32` | the selection was byte-wise; a b32 mask lane has only its low byte set, so lanes were mixed from both operands | select whole lanes, testing each mask lane as a whole |
+| 140 | `simd.sqrt(v)`, `simd.neg(v)` | `sqrt` gave a non-float operand the type f64 (so a vector call returned f64), the vector `.Sqrt` case had no per-lane lowering, and `simd_neg` had no intrinsic handler | keep the vector type, lower `.Sqrt` per lane for simd/array/matrix, lower `simd_neg` to unary negation |
+| 141 | `g_arr + bump_arr()`, `g_big == bump(&g_big)` | an aggregate binary operand kept the ADDRESS of the left operand across the right operand's evaluation, so a right-hand call mutating the left's storage changed the already-read value | aggregate binary/equality paths snapshot the left value into a frame temp before evaluating the right |
+| 142 | `m[0], _ = b, large_bump(&b)` | a map target of a multi-assignment has no cell before its key exists: the pre-computed address was nil and the store crashed | the lookup inserts a zero entry for a missing key (bounded retry, refreshing the header copy) |
+| 143 | `v, a = a, b` with `v: any` | the implicit `any` conversion aliased the source lvalue, so later writes to it changed what `v` saw; the reference copies each right-hand side first | inside a multi-assignment the conversion boxes a copy |
+| 144 | `named(b = note(1), a = note(2))` | arguments were evaluated in parameter order | the checked call records the source order of its slots (`arg_order`) and the emitter stages them in that order |
+| 145 | `type_enum_is_contiguous(enum{A=1, B=3})` | anonymous enums were never found (their members live in `anon_enum_members`), values were ordered as unsigned (negatives), and duplicates/gaps were not distinguished | anonymous members are read, values are ordered by the backing type's signedness, and only gaps (>1) reject |
+| 146 | `for e in E.A ..= .C` with another enum of the same member names in scope | the range's two bounds were declared as separate statements, so the selector bound was resolved alone | both bounds are declared together and the selector takes the other bound's type |
+| 147 | `@(deferred_out_by_ptr=release)` | the deferred call was queued only for `Out`/`In_Out` and only for scalar or sret results; a `deferred_proc` index of 0 was treated as unset by both reachability walks | all by-pointer kinds are wired, the deferred call is staged for aggregate results, and index 0 is a valid target |
+
+Remaining under odinc in the merged program (the reference fails only
+`test_type_info_subtype_records`, and odinc fails it too):
+
+- exact constant arithmetic: `test_integer_literal_to_f64`, `large_integer_literals`, `float_literal_arithmetic`, `constant_complex_exact_folding`, `constant_quaternion_exact_folding`, `untyped_constant_quaternion_accessors` (the constant evaluator is f64/128-bit based, the reference is exact-rational/big-integer);
+- `test_intrinsic_integer_to`: `uint` and `u64` are the same type in odinc's builtin table;
+- proc-group preference with `$` parameters: `test_proc_group_constant_parameter` and its variants, `test_proc_group_polymorphic_precedence`, `test_proc_group_type_and_value_parameters`;
+- `test_rvo_declaration_value`: `@(align=64)` on a local is not represented;
+- `test_type_inference_of_polymorphic_types_from_later_arguments`;
+- `simd_x86_intrinsic_signatures`: `llvm.x86.sse2.*` conversions such as `cvtsd2ss` are not lowered;
+- `#soa` runtime representation bugs: `test_soa_field_sizes`, `test_soa_split_arithmetic`, `test_soa_split_constants_and_conversions`, and a crash in `test_soa_split_fields`;
+- swizzle compound assignment: `test_swizzle_compound_assign_repeated`, `test_swizzle_compound_assign_large`;
+- `multi_assign_large_other_targets` (a `#soa` swap target).

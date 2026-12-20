@@ -2217,20 +2217,41 @@ type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> b
 	case "type_is_enum": return types.is_enum(tt, tid)
 	case "type_enum_is_contiguous":
 		{
-			if !types.is_enum(tt, tid) || tt.enum_member_values == nil {
+			if !types.is_enum(tt, tid) {
 				return false
 			}
-			prefix_ec := fmt.aprintf("%s.", types.name_of(tt, tid))
 			vals_ec := make([dynamic]u64, 0, 8)
 			defer delete(vals_ec)
-			for key_ec, val_ec in tt.enum_member_values {
-				if len(key_ec) > len(prefix_ec) && key_ec[:len(prefix_ec)] == prefix_ec {
-					append_fast(&vals_ec, val_ec)
+			if tt.enum_member_values != nil {
+				prefix_ec := fmt.aprintf("%s.", types.name_of(tt, tid))
+				defer delete(prefix_ec)
+				for key_ec, val_ec in tt.enum_member_values {
+					if len(key_ec) > len(prefix_ec) && key_ec[:len(prefix_ec)] == prefix_ec {
+						append_fast(&vals_ec, val_ec)
+					}
 				}
+			}
+			if len(vals_ec) == 0 && tt.anon_enum_members != nil {
+				if members_ec, ok_ec := tt.anon_enum_members[tid]; ok_ec {
+					for m_ec in members_ec {
+						append_fast(&vals_ec, m_ec.value)
+					}
+				}
+			}
+			// Member values are stored as u64 bit patterns: order them the way
+			// the enum's backing integer is interpreted (negatives are large
+			// unsigned values).
+			backing_ec := types.elem_of(tt, tid)
+			signed_ec := true
+			if types.is_integer(tt, backing_ec) {
+				signed_ec = types.is_signed_integer(tt, backing_ec)
+			}
+			less_ec :: proc(a, b: u64, signed: bool) -> bool {
+				return i64(a) < i64(b) if signed else a < b
 			}
 			for i_ec in 1 ..< len(vals_ec) {
 				j_ec := i_ec
-				for j_ec > 0 && vals_ec[j_ec - 1] > vals_ec[j_ec] {
+				for j_ec > 0 && less_ec(vals_ec[j_ec], vals_ec[j_ec - 1], signed_ec) {
 					tmp_ec := vals_ec[j_ec - 1]
 					vals_ec[j_ec - 1] = vals_ec[j_ec]
 					vals_ec[j_ec] = tmp_ec
@@ -2239,6 +2260,10 @@ type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> b
 			}
 			for i_ec in 1 ..< len(vals_ec) {
 				diff_ec := vals_ec[i_ec] - vals_ec[i_ec - 1]
+				if signed_ec {
+					diff_ec = u64(i64(vals_ec[i_ec]) - i64(vals_ec[i_ec - 1]))
+				}
+				// Duplicates are allowed; a gap means a missing value.
 				if diff_ec > 1 {
 					return false
 				}
@@ -11090,7 +11115,7 @@ reach_mark_proc :: proc(st: ^Reach_State, checked_idx: int) {
 	}
 	if st.prog != nil && checked_idx < len(st.prog.procs) {
 		cp_dp := &st.prog.procs[checked_idx]
-		if cp_dp.deferred_kind != .None && cp_dp.deferred_proc > 0 && cp_dp.deferred_proc != checked_idx && cp_dp.deferred_proc < len(st.ast_of_proc) {
+		if cp_dp.deferred_kind != .None && cp_dp.deferred_proc >= 0 && cp_dp.deferred_proc != checked_idx && cp_dp.deferred_proc < len(st.ast_of_proc) {
 			reach_mark_proc(st, cp_dp.deferred_proc)
 		}
 	}
@@ -14564,6 +14589,30 @@ check_simd_intrinsic :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 		out.type = tid
 		out.int_value = u64(tid)
 		return out
+	case "simd_neg":
+		if len(e.args) != 1 {
+			diag.add(c.diags, e.pos, "'simd_neg' expects exactly 1 argument, got %d", len(e.args))
+			c.ok = false
+			return nil
+		}
+		arg_n := check_expr(c, e.args[0], false)
+		if arg_n == nil {
+			c.ok = false
+			return nil
+		}
+		arg_nk := types.kind_of(tt, strip_distinct_id(tt, arg_n.type))
+		if arg_nk != .Simd && arg_nk != .Array && arg_nk != .Matrix {
+			diag.add(c.diags, e.pos, "'simd_neg' expects a SIMD vector argument, got %s", type_name(tt, arg_n.type))
+			c.ok = false
+			return nil
+		}
+		out_n := new_expr(c)
+		out_n.kind = .Unary
+		out_n.unary_op = .Neg
+		out_n.pos = e.pos
+		out_n.left = arg_n
+		out_n.type = arg_n.type
+		return out_n
 	case "simd_abs":
 		if len(e.args) != 1 {
 			diag.add(c.diags, e.pos, "'simd_abs' expects exactly 1 argument, got %d", len(e.args))
@@ -14583,7 +14632,9 @@ check_simd_intrinsic :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 		simd_broadcast_coerce(c, zero_a, v.type)
 		lt_a := new_expr(c)
 		lt_a.kind = .Binary
-		lt_a.binary_op = .Lt
+		// For float lanes `<= 0` also matches -0.0, whose sign must be
+		// cleared like fabs does (`< 0` is false for both zeros).
+		lt_a.binary_op = .Le if types.is_float(tt, types.elem_of(tt, strip_distinct_id(tt, v.type))) else .Lt
 		lt_a.pos = e.pos
 		lt_a.left = v
 		lt_a.right = zero_a
@@ -15068,6 +15119,19 @@ diag.add(c.diags, e.pos, "procedure expects %d argument(s), got %d", len(pd.para
 	filled_ni := make([]bool, len(pd.params))
 	defer delete(filled_ni)
 	next_pos_ni := 0
+	// Source order of the arguments per slot, recorded when a named argument
+	// reorders them: the call evaluates its arguments in source order.
+	arg_order_ni: []int = nil
+	any_named_ni := false
+	for an_ni in e.arg_names {
+		if an_ni != "" {
+			any_named_ni = true
+			break
+		}
+	}
+	if any_named_ni {
+		arg_order_ni = make([]int, len(e.args))
+	}
 	for arg, i in e.args {
 		aname := ""
 		if i < len(e.arg_names) {
@@ -15183,7 +15247,11 @@ diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_n
 			return nil
 		}
 		out.args[target] = checked_arg
+		if arg_order_ni != nil && i < len(arg_order_ni) {
+			arg_order_ni[i] = target
+		}
 	}
+	out.arg_order = arg_order_ni
 	for fi_fill in 0 ..< len(pd.params) {
 		if out.args[fi_fill] != nil {
 			continue
@@ -17895,6 +17963,13 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 		lv, lok := eval_array_len_expr2(tt, e.left, consts)
 		rv, rok := eval_array_len_expr2(tt, e.right, consts)
 		if !lok || !rok {
+			// Fractional operands (`Summed :: 1.5 + 1.5`): the integer
+			// evaluator cannot represent the intermediate values, so retry
+			// the whole expression in floating point and accept an integral
+			// result.
+			if fv_fl, fok_fl := eval_array_len_float(tt, e, consts); fok_fl && fv_fl == fv_fl && fv_fl >= -9.0e18 && fv_fl <= 9.0e18 && fv_fl == f64(i64(fv_fl)) {
+				return int(i64(fv_fl)), true
+			}
 			return 0, false
 		}
 		#partial switch e.binary_op {
@@ -17948,6 +18023,60 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 		}
 	}
 	return eval_array_len_expr(e, consts)
+}
+
+// Floating-point view of an array length expression, for counts written as
+// fractional arithmetic (`[1.5 + 1.5]u8`). Only the arithmetic that the
+// integer evaluator cannot do exactly is covered; the caller verifies that
+// the result is integral.
+@(private)
+eval_array_len_float :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string]int) -> (f64, bool) {
+	if e == nil {
+		return 0, false
+	}
+	#partial switch e.kind {
+	case .Float_Literal:
+		return e.float_value, true
+	case .Int_Literal:
+		if e.int_hi == 0 {
+			return f64(e.int_value), true
+		}
+		return 0, false
+	case .Ident:
+		if consts != nil {
+			if v, ok := consts^[e.name]; ok {
+				return f64(v), true
+			}
+		}
+		return 0, false
+	case .Unary:
+		v, ok := eval_array_len_float(tt, e.left, consts)
+		if !ok {
+			return 0, false
+		}
+		if e.unary_op == .Neg {
+			return -v, true
+		}
+		return 0, false
+	case .Binary:
+		l, lok := eval_array_len_float(tt, e.left, consts)
+		r, rok := eval_array_len_float(tt, e.right, consts)
+		if !lok || !rok {
+			return 0, false
+		}
+		#partial switch e.binary_op {
+		case .Add: return l + r, true
+		case .Sub: return l - r, true
+		case .Mul: return l * r, true
+		case .Quo:
+			if r == 0 {
+				return 0, false
+			}
+			return l / r, true
+		}
+		return 0, false
+	}
+	return 0, false
 }
 
 @(private)
@@ -29780,6 +29909,12 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			best_bounds: []types.ID = nil
 			best_int_bounds: []Int_Bound = nil
 			best_string_bounds: []String_Bound = nil
+			// Arguments consumed as explicit type arguments by the best
+			// candidate: they are dropped from the call after instantiation.
+			// Kept per candidate because the trial loop resets the working
+			// list for every candidate it tries.
+			best_consumed: [dynamic]int
+			defer delete(best_consumed)
 			cand_tidxs := make([dynamic]int, 0, 4)
 			defer delete(cand_tidxs)
 			if call_has_dollar {
@@ -30634,6 +30769,13 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								infer_ok = false
 								break
 							}
+							// A `$` parameter takes a compile-time constant: a
+							// procedure variable is not one (the reference's
+							// Entity_Constant parameters reject it too).
+							if aval_pc.kind != .Proc_Value {
+								infer_ok = false
+								break
+							}
 							for pn_pc, pi_pc in tmpl.poly_names {
 								if pn_pc == param.name[1:] {
 									if bounds[pi_pc] == types.INVALID {
@@ -30672,11 +30814,30 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						}
 						if is_explicit_int {
 							aval := checked_args[arg_cursor]
+							// The bound must be assignable to the parameter type:
+							// an untyped constant or a value of exactly that
+							// type. A typed value of another integer type
+							// (`u8(7)` for `$N: int`) does not implicitly convert.
+							param_int_tid := types.INVALID
+							if tid_pi, tid_pi_ok := type_id_from_name(&c.program.types, param.type_expr.name); tid_pi_ok {
+								param_int_tid = tid_pi
+							}
+							untyped_arg := ast_is_untyped_int_const(c, sorted_raw_args[arg_cursor]) || ast_is_untyped_float_const(c, sorted_raw_args[arg_cursor])
+							if aval.type != param_int_tid && !untyped_arg {
+								infer_ok = false
+								break
+							}
 							iv: int
 							iv_ok := false
 							if aval.kind == .Int_Literal {
 								iv = int(aval.int_value)
 								iv_ok = true
+							} else if aval.kind == .Float_Literal {
+								// An untyped float constant with an integral value.
+								if aval.float_value == aval.float_value && aval.float_value >= -9.0e18 && aval.float_value <= 9.0e18 && aval.float_value == f64(i64(aval.float_value)) {
+									iv = int(i64(aval.float_value))
+									iv_ok = true
+								}
 							} else if aval.kind == .Unary && aval.unary_op == .Neg && aval.left != nil && aval.left.kind == .Int_Literal {
 								iv = -int(aval.left.int_value)
 								iv_ok = true
@@ -31149,6 +31310,13 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							break
 						}
 						sc_ex := arg_compat_score(c, checked_args[slot_ex], resolved_ex)
+						// A `$` parameter only accepts a constant argument (the
+						// candidate's inference proved it), so it matches it
+						// exactly: the reference prefers the constant overload
+						// over a runtime one for a constant argument.
+						if len(param_ex.name) > 0 && param_ex.name[0] == '$' {
+							sc_ex = 0
+						}
 						if sc_ex != 0 {
 							if adapted_ex := adapt_generic_proc_arg(c, sorted_raw_args[slot_ex], resolved_ex); adapted_ex != nil {
 								sc_ex = arg_compat_score(c, adapted_ex, resolved_ex)
@@ -31173,6 +31341,8 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					copy(best_int_bounds, int_bounds[:])
 					best_string_bounds = make([]String_Bound, len(string_bounds))
 					copy(best_string_bounds, string_bounds[:])
+					resize(&best_consumed, 0)
+					append(&best_consumed, ..consumed_tid_args[:])
 					_ = best_bounds
 				}
 				if exact_tidx {
@@ -31238,12 +31408,12 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			}
 			callee_index = inst_idx
 			generic_resolved = true
-			if len(consumed_tid_args) > 0 {
+			if len(best_consumed) > 0 {
 				filtered_args := make([dynamic]^ast.Expr, 0, len(e.args))
 				filtered_names := make([dynamic]string, 0, len(e.args))
 				for a2, ai2 in e.args {
 					skip_a := false
-					for ci2 in consumed_tid_args {
+					for ci2 in best_consumed {
 						if ci2 == ai2 {
 							skip_a = true
 							break
@@ -33501,7 +33671,9 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				}
 			case "sqrt":
 				out.unary_op = .Sqrt
-				out.type = arg.type if types.is_float(&c.program.types, arg.type) else types.F64
+				// A SIMD/array operand keeps its type: the per-lane square root
+				// is still a vector of the same shape.
+				out.type = arg.type if (types.is_float(&c.program.types, arg.type) || types.is_simd(&c.program.types, arg.type) || types.kind_of(&c.program.types, arg.type) == .Array) else types.F64
 			case "count_leading_zeros":
 				out.unary_op = .Count_Leading_Zeros
 				out.type = arg.type
@@ -35454,10 +35626,26 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 		if total_out > 0 {
 			out.args = make([]^checked.Expr, total_out)
 		}
+		// Source order of the arguments per slot, when named arguments
+		// reordered them: the call evaluates its arguments in source order.
+		any_named_dc := false
+		for an_dc in e.arg_names {
+			if an_dc != "" {
+				any_named_dc = true
+				break
+			}
+		}
+		arg_order_dc: []int = nil
+		if any_named_dc {
+			arg_order_dc = make([]int, len(e.args))
+		}
 		pack_extras := make([dynamic]^checked.Expr, 0, 4)
 		defer delete(pack_extras)
 		for arg, ai in e.args {
 			ti := targets[ai]
+			if arg_order_dc != nil {
+				arg_order_dc[ai] = ti
+			}
 			if internal_variadic && ti == -1 && ai != spread_ai {
 				saved_exp_arg := c.expected_type
 				c.expected_type = callee.variadic_elem
@@ -35637,6 +35825,7 @@ diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 
 			}
 			out.args[ti] = checked_arg
 		}
+		out.arg_order = arg_order_dc
 		if internal_variadic {
 			slice_type := types.add_slice(&c.program.types, callee.variadic_elem)
 			if spread_ai >= 0 {
@@ -36378,7 +36567,7 @@ multi_rhs_value_type :: proc(c: ^Checker, rhs: Multi_RHS, index: int) -> types.I
 // call returning multiple values may supply all values; otherwise the
 // comma-separated expression list must have exactly `count` single values.
 @(private)
-check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, count: int, label: string, pos: int, expected: []types.ID = nil) -> (rhs: Multi_RHS, ok: bool) {
+check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, count: int, label: string, pos: int, expected: []types.ID = nil, range_bounds: bool = false) -> (rhs: Multi_RHS, ok: bool) {
 	ast_list: []^ast.Expr
 	temp_list: []^ast.Expr = nil
 	if ast_exprs != nil {
@@ -36616,10 +36805,39 @@ diag.add(c.diags, pos, "%s mismatch: %d target(s) but expression provides 1 valu
 		return {}, false
 	}
 	exprs := make([]^checked.Expr, count)
+	// Range bounds: an implicit selector bound takes its type from the other
+	// bound (`for e in E.A ..= .C`). The other bound is checked first and its
+	// result reused, so nothing is checked twice and the emitted order is
+	// unchanged.
+	sel_idx := -1
+	sel_hint := types.INVALID
+	if range_bounds && count == 2 && len(ast_list) == 2 {
+		if ast_list[0].kind == .Implicit_Selector && ast_list[1].kind != .Implicit_Selector {
+			sel_idx = 0
+		} else if ast_list[1].kind == .Implicit_Selector && ast_list[0].kind != .Implicit_Selector {
+			sel_idx = 1
+		}
+		if sel_idx >= 0 {
+			other_idx := 1 - sel_idx
+			ce_hint := check_expr(c, ast_list[other_idx], false)
+			if ce_hint == nil {
+				delete(exprs)
+				return {}, false
+			}
+			exprs[other_idx] = ce_hint
+			sel_hint = ce_hint.type
+		}
+	}
 	for a, i in ast_list {
+		if exprs[i] != nil {
+			continue
+		}
 		saved_exp_mrhs := c.expected_type
 		if expected != nil && i < len(expected) && expected[i] != types.INVALID {
 			c.expected_type = expected[i]
+		}
+		if i == sel_idx && sel_hint != types.INVALID {
+			c.expected_type = sel_hint
 		}
 		ce := check_expr(c, a, false)
 		c.expected_type = saved_exp_mrhs
@@ -37493,7 +37711,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			if stmt.expr != nil && declared_type != types.INVALID {
 				convert_brace_literal(c, stmt.expr, declared_type)
 			}
-			rhs, rhs_ok := check_multi_rhs(c, stmt.exprs, stmt.expr, n, "declaration", stmt.pos)
+			rhs, rhs_ok := check_multi_rhs(c, stmt.exprs, stmt.expr, n, "declaration", stmt.pos, range_bounds = stmt.names != nil && len(stmt.names) == 2 && len(stmt.names[0]) >= 11 && stmt.names[0][:11] == "__range_low" && len(stmt.names[1]) >= 11 && stmt.names[1][:11] == "__range_end")
 			c.expected_type = saved_expected
 			if !rhs_ok {
 				return nil, false
@@ -38693,6 +38911,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		iter_soa_col_value := false
 		iter_soa_ptr := false
 		iter_soa_ptr_direct := false
+		coll_is_map_index := false
 		iter_soa_ep := false
 		probe_checked: ^checked.Expr = nil
 		probe_ty_outer: types.ID = types.INVALID
@@ -38755,6 +38974,12 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 						if ek_ep == .Ident || ek_ep == .Field || ek_ep == .Index || ek_ep == .Deref {
 							iter_soa_ep = true
 						}
+					}
+					// A map index is a value, not a stable place: a missing
+					// key has no cell to address, so the loop must iterate
+					// over a bound copy (like the reference's snapshot).
+					if types.kind_of(&c.program.types, bt_ep) == .Map {
+						coll_is_map_index = true
 					}
 				} else if probe.kind == .Deref && probe.left != nil && types.kind_of(&c.program.types, probe.left.type) == .Soa_Pointer {
 					iter_soa_ptr = true
@@ -39386,7 +39611,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				addr_decl.kind = .Address_Of
 				addr_decl.pos = pos
 				addr_decl.left = stmt.expr
-				if stmt.expr.kind != .Ident && stmt.expr.kind != .Field && stmt.expr.kind != .Index && stmt.expr.kind != .Deref {
+				if stmt.expr.kind != .Ident && stmt.expr.kind != .Field && stmt.expr.kind != .Index && stmt.expr.kind != .Deref || coll_is_map_index {
 					coll_temp_name = synth_name("__coll_", counter)
 					hidden_ident := new(ast.Expr)
 					hidden_ident.kind = .Ident
@@ -39409,7 +39634,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				len_args_i := make([]^ast.Expr, 1)
 				if iter_soa_col {
 					len_args_i[0] = synth_ident(soa_col_base_name, pos)
-				} else if iter_by_addr || iter_soa_ptr {
+				} else if iter_by_addr {
 					dl := new(ast.Expr)
 					dl.kind = .Deref
 					dl.pos = pos

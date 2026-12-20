@@ -593,19 +593,22 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		// loop's post statement. The oracle re-evaluates the end expression on
 		// every condition check (the range's upper bound is read each time),
 		// while the low bound is only read for the initial value.
-		low_decl := new_stmt_node(l)
-		low_decl.kind = .Var_Decl
-		low_decl.pos = int(name_pos)
-		low_decl.name = low_name
-		low_decl.name_pos = int(name_pos)
-		low_decl.expr = iter_expr
-
-		end_decl := new_stmt_node(l)
-		end_decl.kind = .Var_Decl
-		end_decl.pos = int(name_pos)
-		end_decl.name = end_name
-		end_decl.name_pos = int(name_pos)
-		end_decl.expr = end_expr
+		// Both bounds are declared by one statement so the checker sees them
+		// together and an implicit selector bound can take its type from the
+		// other one (`for e in E.A ..= .C`), like the oracle's interval
+		// expression. The initializers stay in source order (low first).
+		bounds_decl := new_stmt_node(l)
+		bounds_decl.kind = .Var_Decl
+		bounds_decl.pos = int(name_pos)
+		bounds_decl.names = arena_slice(string, l, 2)
+		bounds_decl.names[0] = low_name
+		bounds_decl.names[1] = end_name
+		bounds_decl.name_positions = arena_slice(int, l, 2)
+		bounds_decl.name_positions[0] = int(name_pos)
+		bounds_decl.name_positions[1] = int(name_pos)
+		bounds_decl.exprs = arena_slice(^ast.Expr, l, 2)
+		bounds_decl.exprs[0] = iter_expr
+		bounds_decl.exprs[1] = end_expr
 
 		// The checker verifies the interval bounds' types (they must agree
 		// after untyped constants adopt the other side); the original
@@ -887,7 +890,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			count_check.pos = int(n.begin)
 			count_check.expr = call
 		}
-		count := 4
+		count := 3
 		if idx_decl != nil {
 			count += 1
 		}
@@ -911,10 +914,9 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			bl[off] = count_check
 			off += 1
 		}
-		bl[off] = low_decl
-		bl[off + 1] = end_decl
-		bl[off + 2] = bounds_check
-		bl[off + 3] = loop
+		bl[off] = bounds_decl
+		bl[off + 1] = bounds_check
+		bl[off + 2] = loop
 		block.body = bl
 		// The range loop is desugared into a block wrapping the real loop:
 		// the source label belongs to the loop (continue/break label), not
