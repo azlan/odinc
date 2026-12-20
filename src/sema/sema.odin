@@ -19791,6 +19791,40 @@ is_untyped_cq_literal :: proc(e: ^checked.Expr) -> bool {
 	return false
 }
 
+// const_string_expr_bytes evaluates a constant string expression: a string
+// literal, or a concatenation of constant strings. Used to decide whether a
+// string expression may implicitly convert to cstring.
+@(private)
+const_string_expr_bytes :: proc(tt: ^types.Table, expr: ^checked.Expr) -> ([]u8, bool) {
+	if expr == nil {
+		return nil, false
+	}
+	#partial switch expr.kind {
+	case .String_Literal:
+		return expr.string_bytes, true
+	case .Binary:
+		if expr.binary_op != .Add || expr.left == nil || expr.right == nil {
+			return nil, false
+		}
+		if types.kind_of(tt, expr.left.type) != .String || types.kind_of(tt, expr.right.type) != .String {
+			return nil, false
+		}
+		lb, lb_ok := const_string_expr_bytes(tt, expr.left)
+		if !lb_ok {
+			return nil, false
+		}
+		rb, rb_ok := const_string_expr_bytes(tt, expr.right)
+		if !rb_ok {
+			return nil, false
+		}
+		out := make([]u8, len(lb) + len(rb))
+		copy(out, lb)
+		copy(out[len(lb):], rb)
+		return out, true
+	}
+	return nil, false
+}
+
 coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 	if expr.type == types.INT && want == types.INT {
 		if expr.kind == .Int_Literal {
@@ -20251,6 +20285,18 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 				expr.left.type = want
 			}
 			return true
+		}
+	}
+	// A constant string expression that is not a bare literal ("a" + "b",
+	// #directory + "/x") converts to cstring like a literal: its bytes are
+	// static data. Runtime strings stay rejected.
+	if expr.kind != .String_Literal && types.kind_of(tt, expr.type) == .String && types.kind_of(tt, want) == .CString {
+		if bytes_cs, ok_cs := const_string_expr_bytes(tt, expr); ok_cs {
+			expr.kind = .String_Literal
+			expr.string_bytes = bytes_cs
+			expr.left = nil
+			expr.right = nil
+			expr.args = nil
 		}
 	}
 	if expr.kind == .String_Literal && types.kind_of(tt, expr.type) == .String {

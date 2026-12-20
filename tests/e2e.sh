@@ -11203,6 +11203,36 @@ main :: proc() -> int {
 EOF
 run_package_program load_directory_in_proc "$LOAD_DIR_PROC_FIX" 42 ""
 
+# A constant string expression ("a" + "b", a #directory prefix) implicitly
+# converts to cstring, for a variadic element and for a plain parameter.
+build_and_run const_string_to_cstring 42 'package main
+SUFFIX :: "/b"
+take :: proc(s: cstring) -> bool {
+	return s == "a/b"
+}
+collect :: proc(args: ..cstring) -> int {
+	if len(args) != 2 { return 1 }
+	if args[0] == nil || args[1] != nil { return 2 }
+	return 42
+}
+main :: proc() -> int {
+	if !take("a" + SUFFIX) { return 3 }
+	return collect("a" + SUFFIX, nil)
+}'
+
+# A foreign procedure call accepts a constant string expression for a
+# cstring parameter.
+build_and_run_output foreign_variadic_const_cstring 0 "ok" 'package main
+
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+}
+
+main :: proc() {
+	puts("o" + "k")
+}'
+
 # #location of an entity (and of the call site) is usable in globals and
 # expressions, and both agree.
 build_and_run location_global_and_expr 42 'package main
