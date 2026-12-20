@@ -1176,6 +1176,64 @@ running under `ulimit -s 4096`.
 per-site layout (only linear scan colors alloca objects); the reference
 is for allocator differentials, not frame size.
 
+### M8.104 evidence
+
+**Forced-SSA e2e sweep, round 4: one miscompile found and fixed (multi-lane
+swizzle assignment targets).**
+
+The whole e2e suite was run with `ODINC_BACKEND=ssa`
+(`ODIN_ROOT=<official checkout> ODINC_BACKEND=ssa ./tests/e2e.sh`), which
+makes SSA the default backend for every build that does not pass an explicit
+`-backend:` flag (the CLI flag still wins; only the two LLVM cases and the
+handful of explicit `-backend:ssa` helpers name a backend). Same methodology
+as the M8.100, M8.91 and M8.88 sweeps, on a tree that gained `#soa` lowering,
+aggregate hashing, SSEUP/foreign multi-result calls, wide SIMD values and
+spill-slot/alloca frame reuse. Result after the fix: **1062 passed, 14
+failed** of 1076 cases; the same run with the all-spilled reference allocator
+(`ODINC_BACKEND=ssa ODINC_SSA_REGALLOC=spill`) produced the identical result
+- 1062 passed, 14 failed, the same 14. The 14 remaining failures are not
+backend-semantics failures:
+
+- 13 incremental / emission-replay / interface-cache / persistent-session
+  tests (`incremental_main_edit_reuses_semantic_state`,
+  `incremental_emit_replay_matches_full_build`,
+  `incremental_const_edit_matches_full_build`,
+  `emit_replay_{reuses_unchanged_procs,daemon_refreshes_entry,on_by_default}`,
+  `build_iface_{prunes_and_matches,retries_on_replay_miss}` (three rounds
+  each) and `session_resume_after_daemon_restart`). They are
+  direct-backend-only by design: `driver.odin` gates interface pruning,
+  session restore/save, package-emit caching and emission replay on
+  `backend == .Direct`, so under a forced SSA default there is no replay or
+  session to assert and the tests fail on their own "replay not reported" /
+  "seed build failed" checks. Same triage as M8.100.
+- `check_bst_under_150ms` - the known load-flaky timing gate: 151 ms during
+  the linear sweep and 164 ms during the spill sweep, on a machine shared
+  with other build jobs (best-of-5 at the time of writing was 180 ms with a
+  load average of ~2 from other workstreams). `check` never emits code, so
+  the backend cannot matter.
+
+The one real failure was multi-lane swizzle assignment: `v := [4]f32{1, 2, 3, 4};
+v.xy = v.zw` left `v` unchanged under SSA (the direct emitter gives
+`{3, 4, 3, 4}`), and the two e2e cases covering it failed
+(`swizzle_multi_assign_swap`: exit 1 instead of 42;
+`const_slices_128bit_using_allocator_and_swizzle`: stdout mismatch on
+`a.xy = {7, 6}`). `lower_addr` on a multi-lane swizzle goes through
+`lower_swizzle_addr`/`swizzle_from_base`, which materializes a temporary copy
+of the selected lanes - correct for an rvalue, but a store through it was
+silently dropped. The direct emitter's Assign path addresses the base
+storage once, evaluates the value and scatters each lane into its selected
+slot; the lowering now does the same (`lower_swizzle_target`/
+`lower_swizzle_store`) for `Assign` and `Multi_Assign`, with the same
+chained-swizzle flattening (`c.zyx.xy` -> base `c`, lanes {2, 1}) and for
+every lane class (byte array, float array, small `Int`, 16-byte `Vec128` and
+wide memory SIMD). `#soa`-rooted swizzles keep their column addressing, and
+the scalar-pair assignment paths (allocation/atomic/overflow results) reject
+a multi-lane target instead of treating the base as one whole value.
+
+Regression: the `swizzle_lane_store` e2e case (every lane class, a chained
+swizzle and a pointer base). Unit suites: `src/ir` 38, `src/backend/x64` 96
+and `src/sema` 42 tests, all passing.
+
 ### M8.95 evidence
 
 **By-value aggregates across the C ABI: foreign calls with struct arguments
