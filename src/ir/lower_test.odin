@@ -5155,6 +5155,88 @@ main :: proc() -> int {
 	return 42
 }`,
 	},
+	{
+		// Struct keys: the map info's hasher/equal are backend-generated
+		// helpers over the key type (a struct with padding and a string
+		// field), and type_hasher_proc(K) in user code shares the same
+		// machinery. Inserts, lookups, overwrites and deletes must agree
+		// between the SSA and direct backends.
+		"struct_map_keys",
+		`package main
+import "base:intrinsics"
+
+K :: struct { a: int, b: u8, tag: string }
+V :: struct { n: int, w: f32 }
+
+main :: proc() -> int {
+	m := make(map[K]V)
+	defer delete(m)
+	keys := [8]K{
+		{a = 1, b = 1, tag = "one"},
+		{a = 2, b = 2, tag = "two"},
+		{a = 3, b = 3, tag = "three"},
+		{a = 4, b = 4, tag = "four"},
+		{a = 5, b = 5, tag = "five"},
+		{a = 6, b = 6, tag = "six"},
+		{a = 7, b = 7, tag = "seven"},
+		{a = 8, b = 8, tag = "eight"},
+	}
+	for k, i in keys {
+		m[k] = V{n = i * 3, w = f32(i) * 0.5}
+	}
+	if len(m) != 8 { return 1 }
+	for k, i in keys {
+		v, ok := m[k]
+		if !ok || v.n != i * 3 || v.w != f32(i) * 0.5 { return 2 }
+	}
+	m[keys[0]] = V{n = 100, w = 1}
+	if m[keys[0]].n != 100 { return 3 }
+	for i in 0 ..< 4 {
+		delete_key(&m, keys[i])
+	}
+	if len(m) != 4 { return 4 }
+	for k, i in keys {
+		_, ok := m[k]
+		if i < 4 && ok { return 5 }
+		if i >= 4 && !ok { return 6 }
+	}
+	h := intrinsics.type_hasher_proc(K)
+	hh := h(&keys[5], 0)
+	if hh == 0 { return 7 }
+	if h(&keys[5], 0) != hh { return 8 }
+	return 42
+}`,
+	},
+	{
+		// type_hasher_proc(K) is a Proc_Value sentinel: the backend generates a
+		// per-type hasher helper and patches its address. The hasher is called
+		// indirectly (and passed as a value), so the same data must hash the
+		// same, a changed field or seed must change the hash, and the address
+		// must survive being passed to another procedure.
+		"type_hasher",
+		`package main
+import "base:intrinsics"
+
+K :: struct { a: int, b: u8, c: string }
+
+apply :: #force_no_inline proc(h: proc "contextless" (rawptr, uintptr) -> uintptr, p: rawptr, seed: uintptr) -> uintptr {
+	return h(p, seed)
+}
+
+main :: proc() -> int {
+	hasher := intrinsics.type_hasher_proc(K)
+	k := K{a = 7, b = 3, c = "xy"}
+	h := hasher(&k, 0)
+	if h == 0 { return 1 }
+	if hasher(&k, 0) != h { return 2 }
+	if apply(hasher, &k, 0) != h { return 3 }
+	k2 := k
+	k2.b = 4
+	if hasher(&k2, 0) == h { return 4 }
+	if hasher(&k, 999) == h { return 5 }
+	return 42
+}`,
+	},
 }
 
 @(test)

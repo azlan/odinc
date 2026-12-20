@@ -1514,6 +1514,41 @@ _e2e_ssa_c_vararg() {
 }
 
 ssa_c_vararg() { e2e_run_async _e2e_ssa_c_vararg "$@"; }
+
+# Aggregate hashing under SSA: type_hasher_proc(K) is a Proc_Value sentinel the
+# backend resolves to a generated per-type hasher helper (patched after
+# procedure emission); the SSA backend must lower it to the helper's address
+# instead of falling back. A struct-key map in the same program exercises the
+# map info's hasher/equal helpers on the SSA path too.
+_e2e_ssa_hasher() {
+	local name="$1" text="$2"
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	if ! ODINC_DEBUG_SSA=1 ODINC_DEBUG_SSA_VERIFY=1 ODINC_DEBUG_IR_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -no-cache -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
+		echo "FAIL $name (ssa): compile failed" >&2
+		cat "$TMP/$name-ssa.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local want_proc
+	for want_proc in hash_probe apply; do
+		if ! grep -q "ssa emit: $want_proc" "$TMP/$name-ssa.err"; then
+			echo "FAIL $name: $want_proc was not SSA-emitted" >&2
+			grep -E "ssa (fallback|lower failed|select failed): $want_proc" "$TMP/$name-ssa.err" >&2 || true
+			fail=$((fail + 1))
+			return
+		fi
+	done
+	local got
+	if run_bin "$TMP/$name-ssa"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (aggregate hashing, SSA)"
+	pass=$((pass + 1))
+}
+ssa_hasher() { e2e_run_async _e2e_ssa_hasher "$@"; }
 expect_dynamic_load_failure() { e2e_run_async _e2e_expect_dynamic_load_failure "$@"; }
 expect_runtime_failure() { e2e_run_async _e2e_expect_runtime_failure "$@"; }
 expect_trap() { e2e_run_async _e2e_expect_trap "$@"; }
@@ -7030,6 +7065,87 @@ append_probe :: #force_no_inline proc() -> int {
 
 main :: proc() -> int {
 	return append_probe()
+}'
+
+ssa_c_vararg ssa_c_va_arg 'package main
+
+import "base:intrinsics"
+import "core:c/libc"
+
+format :: proc "c" (buf: []u8, fmt_str: cstring, #c_vararg args: ..any) -> libc.int {
+	list: libc.va_list
+	libc.va_start(&list, args)
+	defer libc.va_end(&list)
+	return libc.vsnprintf(raw_data(buf), libc.size_t(len(buf)), fmt_str, &list)
+}
+
+sum :: proc "c" (n: int, #c_vararg args: ..any) -> int {
+	list: libc.va_list
+	libc.va_start(&list, args)
+	total := n
+	total += intrinsics.c_va_arg(&list, int)
+	total += int(intrinsics.c_va_arg(&list, f64))
+	s := intrinsics.c_va_arg(&list, string)
+	libc.va_end(&list)
+	return total + len(s)
+}
+
+main :: proc() -> int {
+	buf: [128]u8
+	n := format(buf[:], "%d %s %.3f", i32(42), cstring("str"), f64(3.14159))
+	if int(n) != 12 || string(buf[:int(n)]) != "42 str 3.142" { return 1 }
+	if sum(1, 2, f64(3.0), "abcd") != 10 { return 2 }
+	n = format(buf[:], "%d %d %d %d %d %d %d %d %d", i32(1), i32(2), i32(3), i32(4), i32(5), i32(6), i32(7), i32(8), i32(9))
+	if string(buf[:int(n)]) != "1 2 3 4 5 6 7 8 9" { return 3 }
+	n = format(buf[:], "%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f", f32(1), f32(2), f32(3), f32(4), f32(5), f32(6), f32(7), f32(8), f32(9), f32(10))
+	if string(buf[:int(n)]) != "1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0" { return 4 }
+	return 0
+}'
+
+ssa_hasher ssa_hasher_modes 'package main
+
+import "base:intrinsics"
+
+K :: struct { a: int, b: u8, tag: string }
+
+Hash_Proc :: #type proc "contextless" (data: rawptr, seed: uintptr) -> uintptr
+
+apply :: #force_no_inline proc(h: Hash_Proc, p: rawptr, seed: uintptr) -> uintptr {
+	return h(p, seed)
+}
+
+hash_probe :: #force_no_inline proc() -> int {
+	hasher := intrinsics.type_hasher_proc(K)
+	k := K{a = 7, b = 3, tag = "xy"}
+	h := hasher(&k, 0)
+	if h == 0 { return 1 }
+	if hasher(&k, 0) != h { return 2 }
+	if apply(hasher, &k, 0) != h { return 3 }
+	k2 := k
+	k2.b = 4
+	if hasher(&k2, 0) == h { return 4 }
+	if hasher(&k, 999) == h { return 5 }
+	return 0
+}
+
+map_probe :: #force_no_inline proc() -> int {
+	m := make(map[K]int)
+	defer delete(m)
+	keys := [8]K{{1, 1, "one"}, {2, 2, "two"}, {3, 3, "three"}, {4, 4, "four"}, {5, 5, "five"}, {6, 6, "six"}, {7, 7, "seven"}, {8, 8, "eight"}}
+	for k, i in keys { m[k] = i + 10 }
+	for k, i in keys {
+		v, ok := m[k]
+		if !ok || v != i + 10 { return 1 }
+	}
+	for i in 0 ..< 4 { delete_key(&m, keys[i]) }
+	if len(m) != 4 { return 2 }
+	return 0
+}
+
+main :: proc() -> int {
+	if r := hash_probe(); r != 0 { return r }
+	if r := map_probe(); r != 0 { return 10 + r }
+	return 0
 }'
 
 ssa_vec_and_direct vec128_ssa 'package main
