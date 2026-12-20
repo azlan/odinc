@@ -1088,6 +1088,94 @@ vector member (`SSEUP` beyond a whole 16-byte SIMD value) still fails with
 tuple return layout differs from the Odin result-buffer slots) are still
 rejected by the lowerer and stay on the direct emitter.
 
+### M8.103 evidence
+
+**Frame sizing: SSA frames were already smaller than direct ones, and the
+frame is now ~31% smaller still.**
+
+**Measurement.** `ODINC_DEBUG_FRAME` now also prints on the SSA path:
+`frame: NAME total=N vregs=N spilled=N slots=N allocas=N outgoing=N`
+(the composition is recorded in `M_Alloc.frame_slots`/`frame_allocas`).
+On the full SSA self build at HEAD (4272 of 4555 procedures SSA-emitted):
+SSA frame sum 3.60 MB, of which alloca objects are 59.4%, spill slots
+31.3% and the outgoing call area 3.9%. The largest SSA frame is 185,056 B
+(`check_impl`), then `check_expr_impl` 175,360 and `const_eval_expr`
+88,032. Compared with the direct emitter on the same source, SSA frames
+are already about half as large (median ratio 0.50), and the SSA-built
+compiler runs a full SSA self build at the default 8 MB stack: the
+`ulimit -s 262144` note from the M8.63 era was stale. Measured floors for
+`check cmd/odinc/main.odin`: direct build 10.4 MB, SSA build 5.3 MB.
+
+**Spill-slot reuse** (`ra_color_slots`). A slot is storage: two spilled
+segments that can never be live at the same point may share it. Each
+segment's span is its own range widened to whole blocks and to the
+value's full loop-extended interval - the same interference range
+register assignment already trusts - and requests are colored greedily
+by span start (per size class, earliest-ending expired slot first).
+Segments of one value never share a slot. The provenance verifier now
+treats a slot word's owners as a list: a second owner is an error only
+when its segment overlaps an existing one, and a read is an error only
+when an owner overlaps the reader.
+
+**Alloca object sharing** (`ra_layout_allocas`). Alloca objects were one
+frame area each, and they are the biggest frame component. Address
+classes follow Mov/Lea edges outward from each Alloca dst, so a class is
+exactly the pointers derived from one object. A class is confined when
+every use is a memory access through it (`Load`/`Store` address,
+`Rep_Copy`/`Rep_Zero` operand), a copy/Lea inside the class, or the
+Alloca definition; the ABI prologue's aggregate-parameter objects, the
+hidden result pointer and the context are never reused. A class's span
+is every position where a member is used, extended to every block where
+a member is live, and objects with disjoint spans share a slot (a shared
+slot's size and alignment are the maxima of its occupants).
+
+Two span bugs were found the hard way - the SSA-built compiler segfaulted
+on real inputs while the alloca pool was shared, and the forced-SSA e2e
+suite was clean (except the known non-semantic failures) once fixed:
+1. a use-only span misses a value live across a back edge with no use
+   inside the loop (its next use is after the loop), so the span now
+   includes live blocks;
+2. the live-block scan attributed every set bit after the first in a
+   64-bit word to the wrong vreg (the bit index was relative to the
+   shifted word), under-extending exactly the spans it was meant to
+   protect.
+Both have unit regressions (`test_alloca_span_includes_loop_carried_liveness`,
+`test_alloca_objects_share_disjoint_slots`).
+
+**Results** (same source, full SSA self build, common procedures):
+
+| metric | before | after |
+|---|---|---|
+| SSA frame sum (3940 common procs) | 3,367,008 B | 2,319,712 B (-31.1%) |
+| max SSA frame | 185,056 B | 93,232 B |
+| `check_expr_impl` | 175,360 B | 69,216 B (-61%) |
+| `check_impl` | 185,056 B | 93,232 B (-50%) |
+| spill-slot bytes, all SSA procs | 1,127,104 B | 486,208 B (-57%) |
+| alloca bytes, all SSA procs | 2,137,337 B | 1,761,393 B (-18%) |
+| stack floor, `check cmd/odinc/main.odin` | 5,286-5,348 KB | 2,248-2,310 KB |
+| stack floor, `check tests/src/bst.odin` | 1,256-1,318 KB | 884-946 KB |
+
+The self build still peaks at 11.3 GB RSS in 4:35 (unchanged within noise:
+allocation time and memory are not the bottleneck); the stack is what
+shrank.
+
+**Validation.** `src/ir` 38/38 (every case built with linear+passes,
+linear without passes and the all-spilled reference, exits compared) and
+`src/backend/x64` 96/96; `src/ir` again with `ODINC_DEBUG_SSA_VERIFY=1`
+(true-liveness machine verification) and with the SSA-built compiler as
+`ODINC_BIN`. The verifier's live-set scan now iterates the set bits of
+each word instead of every vreg, which is what makes verification of a
+55k-vreg procedure practical. Full `tests/e2e.sh` with
+`ODINC_BACKEND=ssa` and the SSA-built compiler as `ODIN_BIN`: 1059
+passed, 14 failed - only the incremental/daemon/cache tests (bypassed
+under forced SSA) and the load-flaky bst timing gate. Finally the
+SSA-built compiler reproduces itself byte-identically (`g2 == g1`) while
+running under `ulimit -s 4096`.
+
+**Limitation.** Alloca sharing keeps the .Spill reference allocator's
+per-site layout (only linear scan colors alloca objects); the reference
+is for allocator differentials, not frame size.
+
 ### M8.95 evidence
 
 **By-value aggregates across the C ABI: foreign calls with struct arguments
