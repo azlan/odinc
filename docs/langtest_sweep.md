@@ -156,6 +156,31 @@ oracle's parser rejects it (`'..' for ranges are not allowed`), and mixed typed
 bounds (`u8(0)..=int(255)`) are accepted where the oracle reports mismatched
 interval types - both pre-existing acceptance divergences, not introduced here.
 
+## Round: #sparse enum array iteration (2026-12-20)
+
+Iterating a `#sparse` array whose key enum has a non-zero or gapped minimum
+(`Gappy :: enum {A = 2, B = 5, C = 6}`) panicked with `index out of bounds`, and
+the panic hung the multithreaded test runner (the official
+`tests/internal/test_unroll.odin` cases `unroll_full_arrays`,
+`unroll_n_matches_plain_loop`, `unroll_n_unrolled_tail_matches_plain_loop`).
+
+Root cause: the for-in desugar iterates the array's dense range with an integer
+counter and synthesized `key := Key_Type(idx)` (no `+ min`) and
+`value := arr[idx]`. The array index path subtracts the enum's minimum for
+enum-keyed arrays, so `arr[idx]` addresses before the array, and the key values
+were shifted down by the minimum.
+
+Fix (`src/sema/sema.odin`): `enum_index_expr` synthesizes `Key_Type(idx + min)`
+for both the index variable and the element access, so the dense counter is
+converted exactly once. `#sparse[Gappy]int` now yields the same entries and keys
+as the oracle (`.A, 3, 4, .B, .C`) and the three official tests terminate.
+
+Remaining in those tests (pre-existing, exposed once the hang was gone):
+`unroll_full_arrays` fails on `&p` pointer identity for `#soa` element
+iteration (already wrong without `#unroll`), and `unroll_by_ref` fails to find
+an element through a returned `&p` in an unrolled body. Neither involves
+enum-keyed arrays.
+
 ## Remaining divergences with minimized repros
 
 ### tests/internal (all verified against this odinc; the oracle accepts each)

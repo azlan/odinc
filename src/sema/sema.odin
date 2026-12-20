@@ -35120,6 +35120,40 @@ lane_expr :: proc(idx_name: string, count: i64, pos: int) -> ^ast.Expr {
 	return mod
 }
 
+// enum_index_expr synthesizes `Key_Type(idx + min)`: an enumerated array's
+// dense iteration counter as the enum value it addresses. The array index
+// path subtracts the enum's minimum again, so indexing with the dense counter
+// itself would address before the array.
+@(private)
+enum_index_expr :: proc(tt: ^types.Table, key_enum: types.ID, idx_name: string, pos: int) -> ^ast.Expr {
+	min_v := types.info_of(tt, key_enum).enum_min_value
+	arg := synth_ident(idx_name, pos)
+	if min_v > 0 {
+		add := new(ast.Expr)
+		add.kind = .Binary
+		add.pos = pos
+		add.binary_op = .Add
+		add.left = arg
+		add.right = synth_int(u64(min_v), pos)
+		arg = add
+	} else if min_v < 0 {
+		sub := new(ast.Expr)
+		sub.kind = .Binary
+		sub.pos = pos
+		sub.binary_op = .Sub
+		sub.left = arg
+		sub.right = synth_int(u64(-min_v), pos)
+		arg = sub
+	}
+	conv := new(ast.Expr)
+	conv.kind = .Call
+	conv.pos = pos
+	conv.name = type_name(tt, key_enum)
+	conv.args = make([]^ast.Expr, 1)
+	conv.args[0] = arg
+	return conv
+}
+
 // assign_target_map_rvalue reports whether an assignment target reads through
 // a map index whose value is an rvalue: `m[k] = v` is a map set, but
 // `m[k].field = v`, `m[k][i] = v` (and a set through a map index that is
@@ -37325,14 +37359,11 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				loop_body[lbi] = tail_if
 				lbi += 1
 			}
-			if len(stmt.names) >= 2 {
-				index_decl := synth_stmt(.Var_Decl, stmt.name_positions[1])
-				index_decl.loop_var = true
-				index_decl.name = stmt.names[1]
-				index_decl.name_pos = stmt.name_positions[1]
-				index_decl.expr = synth_ident(idx_name, pos)
-				// Enum-indexed arrays: the index variable has the key enum
-				// type, converted from the integer counter.
+			// Enum-indexed arrays: the counter is a dense position, while
+			// both the index variable and the element access take the enum
+			// value it maps to.
+			key_enum_ty: types.ID = types.INVALID
+			{
 				kb_ty := probe_ty_outer
 				if types.kind_of(&c.program.types, kb_ty) == .Pointer {
 					kb_ty = types.elem_of(&c.program.types, kb_ty)
@@ -37341,14 +37372,19 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				if types.kind_of(&c.program.types, kb_ty) == .Array {
 					ke_ty := types.info_of(&c.program.types, kb_ty).key_elem
 					if ke_ty != types.INVALID && types.is_enum(&c.program.types, ke_ty) {
-						conv_ke := new(ast.Expr)
-						conv_ke.kind = .Call
-						conv_ke.pos = pos
-						conv_ke.name = type_name(&c.program.types, ke_ty)
-						conv_ke.args = make([]^ast.Expr, 1)
-						conv_ke.args[0] = synth_ident(idx_name, pos)
-						index_decl.expr = conv_ke
+						key_enum_ty = ke_ty
 					}
+				}
+			}
+			if len(stmt.names) >= 2 {
+				index_decl := synth_stmt(.Var_Decl, stmt.name_positions[1])
+				index_decl.loop_var = true
+				index_decl.name = stmt.names[1]
+				index_decl.name_pos = stmt.name_positions[1]
+				if key_enum_ty != types.INVALID {
+					index_decl.expr = enum_index_expr(&c.program.types, key_enum_ty, idx_name, pos)
+				} else {
+					index_decl.expr = synth_ident(idx_name, pos)
 				}
 				loop_body[lbi] = index_decl
 				lbi += 1
@@ -37374,7 +37410,11 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			} else {
 				index_expr.left = synth_ident(iter_name, pos)
 			}
-			index_expr.right = synth_ident(idx_name, pos)
+			if key_enum_ty != types.INVALID {
+				index_expr.right = enum_index_expr(&c.program.types, key_enum_ty, idx_name, pos)
+			} else {
+				index_expr.right = synth_ident(idx_name, pos)
+			}
 			if stmt.iter_ref && !soa_ref_iter {
 				addr_expr := new(ast.Expr)
 				addr_expr.kind = .Address_Of

@@ -11250,6 +11250,28 @@ main :: proc() {
 	for v in 5..<5 { _ = v }
 }'
 
+# Two typed interval bounds must agree in type (untyped constants adopt the
+# Iterating a #sparse enum array walks its dense range: the index variable and
+# the element access both use the enum value (offset by the enum's minimum).
+# The harness timeout bounds this in case the loop ever fails to terminate.
+build_and_run sparse_enum_iteration 0 'package main
+Gappy :: enum {A = 2, B = 5, C = 6}
+main :: proc() -> int {
+	g: #sparse[Gappy]int = {.A = 1, .B = 2, .C = 3}
+	n := 0
+	sum := 0
+	for x, k in g {
+		n += 1
+		sum += x
+		if int(k) != 2 + n - 1 { return 1 }
+	}
+	if n != 5 { return 2 }
+	if sum != 6 { return 3 }
+	#unroll for &x, k in g { x += 1 }
+	for x in g { if x == 0 { return 4 } }
+	return 0
+}'
+
 # A single value fills an array constant at every nesting level, and a union
 # variant is reached through the union.
 build_and_run const_aggregate_broadcast 42 'package main
