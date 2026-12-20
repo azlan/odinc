@@ -9215,6 +9215,28 @@ lane_scalar_kind :: proc(k: types.Kind) -> bool {
 emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
+	if expr.or_index == 2 && expr.left != nil && expr.left.kind == .Field && expr.left.left != nil {
+		// #soa slice/dynamic column used as a slice: build the header
+		// from the column pointer slot and the SOA length slot.
+		field_c := expr.left
+		parent_c := field_c.left.type
+		if types.kind_of(tt, parent_c) == .Pointer {
+			parent_c = types.elem_of(tt, parent_c)
+		}
+		parent_c = strip_distinct_mat(tt, parent_c)
+		temp_c := alloc_temp(p, 16)
+		emit_expr(p, field_c.left)
+		base_slot_c := alloc_temp(p, 8)
+		mov_m64_r64(e, .RBP, -i32(base_slot_c), .RAX)
+		mov_r64_m64(e, .RCX, .RBP, -i32(base_slot_c))
+		mov_r64_m64(e, .RCX, .RCX, i32(field_c.field_offset))
+		mov_m64_r64(e, .RBP, -i32(temp_c), .RCX)
+		mov_r64_m64(e, .RCX, .RBP, -i32(base_slot_c))
+		mov_r64_m64(e, .RCX, .RCX, i32(types.soa_len_offset(tt, parent_c)))
+		mov_m64_r64(e, .RBP, -i32(temp_c) + 8, .RCX)
+		lea_r64_m64(e, .RAX, .RBP, -i32(temp_c))
+		return
+	}
 	src := types.kind_of(tt, expr.left.type)
 	dst := types.kind_of(tt, expr.type)
 	if dst == .Union && expr.left.kind == .Nil_Literal && (expr.left.type == types.INVALID || expr.left.type == expr.type) {

@@ -5775,7 +5775,13 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					buf_agg := make([]u8, types.size_of(env.tt, target_type))
 					inits_agg := make([dynamic]checked.Global_Init, 0, 4)
 					ok_agg := const_eval_aggregate_into(env, e.args[0], target_type, buf_agg, 0, &inits_agg)
-					if ok_agg && len(inits_agg) == 0 {
+					if ok_agg && (len(inits_agg) == 0 || tgt_k_agg == .Union) {
+						// A union payload needing runtime descriptors (a
+						// string variant) cannot live in a Const_Value, but
+						// materialization re-checks the declaration
+						// expression when the bytes contain pointers, so
+						// the byte image alone is enough here.
+						delete(inits_agg)
 						return Const_Value{type = target_type, bytes = buf_agg}, true
 					}
 					delete(buf_agg)
@@ -8490,8 +8496,8 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			}
 		}
 	}
-	if (kind == .Struct || kind == .Array || kind == .Simd || kind == .Matrix) && e.kind != .Struct_Literal && e.kind != .Array_Literal && e.kind != .Set_Literal {
-		if val, val_ok := const_eval_expr(env, e, false); val_ok && val.bytes != nil && val.type == expected {
+	if (kind == .Struct || kind == .Array || kind == .Simd || kind == .Matrix || kind == .Union) && e.kind != .Struct_Literal && e.kind != .Array_Literal && e.kind != .Set_Literal {
+		if val, val_ok := const_eval_expr(env, e, false); val_ok && val.type == expected && (val.bytes != nil || types.size_of(env.tt, expected) == 0) {
 			n := len(val.bytes)
 			if n > len(dst) - base { n = len(dst) - base }
 			if n > 0 {
@@ -10033,7 +10039,7 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 			// (e.g. save(nil, img) picks the buffer overload).
 			return 2
 		}
-		if wk == .Pointer || wk == .Multi_Pointer || wk == .Slice || wk == .Procedure || wk == .Rawptr || wk == .Any {
+		if wk == .Pointer || wk == .Multi_Pointer || wk == .Slice || wk == .Procedure || wk == .Rawptr || wk == .Any || wk == .Map || wk == .Dynamic {
 			return 1
 		}
 		if wk == .Union {
@@ -10068,7 +10074,12 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 		if types.is_integer(&c.program.types, want) && int_literal_fits_type128(&c.program.types, arg.int_value, arg.int_hi, want) {
 			return 1
 		}
+		// An untyped integer prefers an integer parameter over a float
+		// one of the same family overloads (group(1) picks i64 over f64).
 		if types.is_float(&c.program.types, want) {
+			return 2
+		}
+		if types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, want)) == .Matrix {
 			return 1
 		}
 		if types.is_enum(&c.program.types, want) {
@@ -10081,11 +10092,14 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 			return 1
 		}
 		if types.is_float(&c.program.types, want) {
-			return 1
+			return 2
 		}
 		return -1
 	}
 	if arg.kind == .Float_Literal && types.is_float(&c.program.types, want) {
+		return 1
+	}
+	if arg.kind == .Float_Literal && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, want)) == .Matrix {
 		return 1
 	}
 	if arg.kind == .String_Literal && (want == types.STRING || want == types.CSTRING) {
@@ -10518,7 +10532,11 @@ soa_elem_field_count :: proc(tt: ^types.Table, tid: types.ID) -> (int, bool) {
 	}
 	sk := types.kind_of(tt, sid)
 	if sk == .Struct {
-		return len(types.struct_data(tt, sid).fields), true
+		// #soa_split fields contribute one column per sub-field/lane.
+		leaves_fc := types.soa_flatten_fields(tt, sid)
+		n_fc := len(leaves_fc)
+		delete(leaves_fc)
+		return n_fc, true
 	}
 	if sk == .Array || sk == .Simd {
 		return types.info_of(tt, sid).array_len, true
@@ -19196,6 +19214,28 @@ mat_broadcast_op :: proc(c: ^Checker, left, right: ^checked.Expr, op: ast.Binary
 	return bin
 }
 
+// An untyped complex literal expression (2+3i and friends, built only
+// from literals): the reference promotes these to a complex/quaternion
+// operand type, unlike typed complex values.
+is_untyped_cq_literal :: proc(e: ^checked.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	#partial switch e.kind {
+	case .Complex_Construct, .Imaginary_Literal, .Int_Literal, .Float_Literal:
+		return true
+	case .Binary:
+		return is_untyped_cq_literal(e.left) && is_untyped_cq_literal(e.right)
+	case .Conversion:
+		// A scalar component converted to complex as part of the literal
+		// tree; a whole-value cast (complex128(2+3i)) stays typed.
+		return e.left != nil && (e.left.kind == .Int_Literal || e.left.kind == .Float_Literal)
+	case .Unary:
+		return e.unary_op == .Neg && is_untyped_cq_literal(e.left)
+	}
+	return false
+}
+
 coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 	if expr.type == types.INT && want == types.INT {
 		if expr.kind == .Int_Literal {
@@ -19813,6 +19853,45 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.args = nil
 		return true
 	}
+	if expr.kind == .Field && expr.left != nil && types.kind_of(tt, want) == .Slice && types.kind_of(tt, expr.type) == .Multi_Pointer {
+		// An #soa slice/dynamic column used as a slice: wrap in a marked
+		// conversion (or_index 2) so the backend builds the slice header
+		// from the column pointer and the SOA length.
+		base_sc2 := expr.left.type
+		if types.kind_of(tt, base_sc2) == .Pointer {
+			base_sc2 = types.elem_of(tt, base_sc2)
+		}
+		base_sc2 = strip_distinct_id(tt, base_sc2)
+		if types.kind_of(tt, base_sc2) == .Soa {
+			sk_sc2 := types.info_of(tt, base_sc2).soa_kind
+			if (sk_sc2 == 2 || sk_sc2 == 3) && types.elem_of(tt, expr.type) == types.elem_of(tt, want) {
+				saved_sc2 := expr^
+				boxed_sc2 := new_expr(c)
+				boxed_sc2^ = saved_sc2
+				expr.kind = .Conversion
+				expr.type = want
+				expr.left = boxed_sc2
+				expr.right = nil
+				expr.args = nil
+				expr.or_index = 2
+				return true
+			}
+		}
+	}
+	if ((types.is_quaternion(tt, want) && types.is_complex(tt, expr.type)) || (types.is_complex(tt, want) && types.is_quaternion(tt, expr.type))) && expr.type != want && is_untyped_cq_literal(expr) {
+		// An untyped complex literal promotes to a quaternion (and an
+		// untyped quaternion literal to a complex): the unused
+		// components are zero. Typed values do not implicitly convert.
+		saved_cq := expr^
+		boxed_cq := new_expr(c)
+		boxed_cq^ = saved_cq
+		expr.kind = .Conversion
+		expr.type = want
+		expr.left = boxed_cq
+		expr.right = nil
+		expr.args = nil
+		return true
+	}
 	if expr.kind == .Imaginary_Literal && types.is_quaternion(tt, want) {
 		expr.type = want
 		return true
@@ -20269,6 +20348,18 @@ find_soa_ptr_chain :: proc(tt: ^types.Table, struct_id: types.ID, name: string, 
 					append_fast(&chain, f.offset)
 					append_fast(&chain_types, f.type)
 					return chain, chain_types, off2, ft2, sp_info.elem, true
+				}
+			}
+		} else if types.kind_of(tt, ft_base) == .Soa {
+			// A `using` #soa slice/dynamic/fixed field promotes its
+			// element struct's columns (the synthesized column struct).
+			for col_c in types.struct_data(tt, ft_base).fields {
+				if col_c.name == name {
+					chain = make([dynamic]int, 0, 2)
+					chain_types = make([dynamic]types.ID, 0, 2)
+					append_fast(&chain, f.offset)
+					append_fast(&chain_types, f.type)
+					return chain, chain_types, col_c.offset, col_c.type, ft_base, true
 				}
 			}
 		} else if types.kind_of(tt, ft_base) == .Struct {
@@ -21389,6 +21480,50 @@ check_keyed_array_literal :: proc(c: ^Checker, e: ^ast.Expr, elem: types.ID, arr
 }
 
 @(private)
+// Speculative enum-type hint for an implicit selector argument: the enum type
+// of a sibling argument that has the selector's member (`max(.A, e, .C)` binds
+// `.A`/`.C` to type_of(e)). Errors from the speculative checks are rolled back.
+selector_sibling_enum_hint :: proc(c: ^Checker, args: []^ast.Expr, i: int) -> types.ID {
+	a := args[i]
+	if a == nil || a.kind != .Implicit_Selector || c.enums == nil {
+		return types.INVALID
+	}
+	for j in 0 ..< len(args) {
+		if j == i || args[j] == nil {
+			continue
+		}
+		saved_nd := len(c.diags.items)
+		saved_exp := c.expected_type
+		c.expected_type = types.INVALID
+		hint := check_expr(c, args[j], false)
+		c.expected_type = saved_exp
+		resize(&c.diags.items, saved_nd)
+		if hint != nil && types.is_enum(&c.program.types, hint.type) {
+			if _, has := find_enum_member(&c.program.types, c.enums, hint.type, a.name); has {
+				return hint.type
+			}
+		}
+	}
+	return types.INVALID
+}
+
+// check_expr with the sibling enum hint applied to a selector-shaped argument.
+check_expr_sel_hint :: proc(c: ^Checker, args: []^ast.Expr, i: int) -> ^checked.Expr {
+	saved := c.expected_type
+	set := false
+	if saved == types.INVALID && i < len(args) && args[i] != nil && args[i].kind == .Implicit_Selector {
+		if h := selector_sibling_enum_hint(c, args, i); h != types.INVALID {
+			c.expected_type = h
+			set = true
+		}
+	}
+	res := check_expr(c, args[i], false)
+	if set {
+		c.expected_type = saved
+	}
+	return res
+}
+
 check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool, allow_multi: bool) -> ^checked.Expr {
 	if e.is_run {
 		return check_run_directive(c, e)
@@ -21497,6 +21632,36 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		}
 		index := scopes_lookup(&c.scopes, e.name)
 		if index >= 0 {
+			// A nested generic procedure referenced through its alias
+			// local: the local's type is the unspecialized placeholder, so
+			// with a concrete procedure expected type, adapt the template
+			// (registered under its hoisted name) like a direct reference.
+			if !c.procedure.locals[index].is_static && c.expected_type != types.INVALID && c.expected_type != c.procedure.locals[index].type && types.kind_of(&c.program.types, c.expected_type) == .Procedure && types.kind_of(&c.program.types, c.procedure.locals[index].type) == .Procedure && c.templates != nil {
+				gen_name_ad := ""
+				if find_generic_template(c, e.name) >= 0 {
+					gen_name_ad = e.name
+				} else {
+					for &t_ad in c.templates^ {
+						dn_ad := t_ad.decl.name
+						if len(dn_ad) > len(e.name) + 1 && dn_ad[len(dn_ad) - len(e.name) - 1] == '_' && dn_ad[len(dn_ad) - len(e.name):] == e.name {
+							gen_name_ad = dn_ad
+							break
+						}
+					}
+				}
+				if gen_name_ad != "" && gen_name_ad != e.name {
+					synth_ad := new(ast.Expr)
+					synth_ad.kind = .Ident
+					synth_ad.name = gen_name_ad
+					synth_ad.pos = e.pos
+					saved_exp_ad := c.expected_type
+					res_ad := check_expr(c, synth_ad, false)
+					c.expected_type = saved_exp_ad
+					if res_ad != nil {
+						return res_ad
+					}
+				}
+			}
 			out := new_expr(c)
 			out.pos = e.pos
 			out.type = c.procedure.locals[index].type
@@ -21604,6 +21769,42 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			if types.kind_of(&c.program.types, struct_id) == .Soa_Pointer {
 				struct_id = types.info_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)).elem
 				struct_id = types.info_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)).elem
+			}
+			if types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)) == .Soa {
+				// `using s: #soa[]P` promotes P's columns by name.
+				soa_id_u := strip_distinct_id(&c.program.types, struct_id)
+				for col_u in types.struct_data(&c.program.types, soa_id_u).fields {
+					if col_u.name == e.name {
+						out_u := new_expr(c)
+						out_u.kind = .Field
+						out_u.pos = e.pos
+						out_u.left = base_expr
+						out_u.field_offset = col_u.offset
+						out_u.type = col_u.type
+						return out_u
+					}
+				}
+				elem_u := strip_distinct_id(&c.program.types, types.info_of(&c.program.types, soa_id_u).elem)
+				if types.kind_of(&c.program.types, elem_u) == .Struct {
+					for ef_u in types.struct_data(&c.program.types, elem_u).fields {
+						if ef_u.name != e.name { continue }
+						is_split_u := false
+						for ti_u in 0 ..< len(ef_u.tag) - 8 {
+							if ef_u.tag[ti_u:ti_u+9] == "soa_split" { is_split_u = true; break }
+						}
+						if is_split_u {
+							out_su := new_expr(c)
+							out_su.kind = .Field
+							out_su.pos = e.pos
+							out_su.left = base_expr
+							out_su.field_offset = ef_u.offset
+							out_su.type = types.add_soa(&c.program.types, ef_u.type, 2, 0)
+							out_su.or_index = 1
+							return out_su
+						}
+					}
+				}
+				continue
 			}
 			if types.kind_of(&c.program.types, struct_id) != .Struct {
 				continue
@@ -23253,6 +23454,16 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 					coerce_expr(c, left, quat_elem_st)
 				}
 			}
+			// An untyped complex literal operand promotes to a quaternion
+			// operand; a typed complex value does not.
+			is_quat_complex := (types.is_quaternion(&c.program.types, left.type) && types.is_complex(&c.program.types, right.type) && is_untyped_cq_literal(right)) || (types.is_quaternion(&c.program.types, right.type) && types.is_complex(&c.program.types, left.type) && is_untyped_cq_literal(left))
+			if is_quat_complex {
+				if types.is_quaternion(&c.program.types, left.type) {
+					coerce_expr(c, right, left.type)
+				} else {
+					coerce_expr(c, left, right.type)
+				}
+			}
 			simd_elem := types.elem_of(&c.program.types, left.type) if types.is_simd(&c.program.types, left.type) else types.INVALID
 			is_simd_op := types.is_simd(&c.program.types, left.type) && left.type == right.type && (types.is_float(&c.program.types, simd_elem) || (e.binary_op != .Quo && types.is_integer(&c.program.types, simd_elem)))
 			arr_elem_ao := types.elem_of(&c.program.types, left.type) if types.kind_of(&c.program.types, left.type) == .Array else types.INVALID
@@ -23260,12 +23471,15 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			is_ptr_diff := e.binary_op == .Sub && (types.kind_of(&c.program.types, left.type) == .Pointer || types.kind_of(&c.program.types, left.type) == .Multi_Pointer) && left.type == right.type
 			if is_ptr_diff {
 				out.type = types.INT
-			} else if !is_quat_scalar && (left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !is_string_add && !is_complex_op && !is_quat_op && !is_simd_op && !is_array_op && !is_bitset_add)) {
+			} else if !is_quat_scalar && !is_quat_complex && (left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !is_string_add && !is_complex_op && !is_quat_op && !is_simd_op && !is_array_op && !is_bitset_add)) {
 diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
 			out.type = left.type
 			if is_quat_scalar && types.is_quaternion(&c.program.types, right.type) {
+				out.type = right.type
+			}
+			if is_quat_complex && types.is_quaternion(&c.program.types, right.type) {
 				out.type = right.type
 			}
 		case .Shl, .Shr:
@@ -23372,10 +23586,29 @@ diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and 
 				is_cq :: proc(k: types.Kind) -> bool {
 					return k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 || k == .Complex64 || k == .Complex128
 				}
+				is_quat_k :: proc(k: types.Kind) -> bool {
+					return k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256
+				}
+				// An untyped complex literal (2+3i) promotes to the other
+				// operand's complex/quaternion type; a typed complex value
+				// does not (the reference rejects those comparisons).
+				is_cq_lit :: proc(e2: ^checked.Expr) -> bool {
+					return is_untyped_cq_literal(e2)
+				}
 				if left.type != right.type && is_cq(lk_qe) && !is_cq(rk_qe) && (is_const_int_expr(right) || is_const_float_expr(c, right)) {
 					coerce_expr(c, right, left.type)
 				} else if left.type != right.type && is_cq(rk_qe) && !is_cq(lk_qe) && (is_const_int_expr(left) || is_const_float_expr(c, left)) {
 					coerce_expr(c, left, right.type)
+				} else if left.type != right.type && is_cq(lk_qe) && is_cq(rk_qe) && is_quat_k(lk_qe) && !is_quat_k(rk_qe) && is_cq_lit(right) {
+					coerce_expr(c, right, left.type)
+				} else if left.type != right.type && is_cq(lk_qe) && is_cq(rk_qe) && is_quat_k(rk_qe) && !is_quat_k(lk_qe) && is_cq_lit(left) {
+					coerce_expr(c, left, right.type)
+				} else if left.type != right.type && is_cq(lk_qe) && is_cq(rk_qe) && !is_quat_k(lk_qe) && !is_quat_k(rk_qe) {
+					if is_cq_lit(right) {
+						coerce_expr(c, right, left.type)
+					} else if is_cq_lit(left) {
+						coerce_expr(c, left, right.type)
+					}
 				}
 			}
 			if left.kind == .String_Literal && types.kind_of(&c.program.types, right.type) == .CString {
@@ -24639,7 +24872,7 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 					named_struct_sc = true
 				}
 			}
-			if !named_struct_sc && (ek_sc == .Array || ek_sc == .Simd || ek_sc == .Slice || ek_sc == .Soa) {
+			if !named_struct_sc && (ek_sc == .Array || ek_sc == .Simd || ek_sc == .Slice || ek_sc == .Soa || ek_sc == .Dynamic) {
 				copy_sc := new(ast.Expr)
 				copy_sc^ = e^
 				copy_sc.kind = .Array_Literal
@@ -25015,6 +25248,11 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 		if has_symbolic_keys {
 			expected_arr_id2: types.ID = types.INVALID
 			elem_id2: types.ID = types.INVALID
+			// A keyed literal expected as a slice/dynamic builds an array
+			// of the highest designator + 1 first, then wraps it like the
+			// positional path does.
+			wrap_slice_id2: types.ID = types.INVALID
+			wrap_dyn_id2: types.ID = types.INVALID
 			if e.type_expr != nil {
 				if e.type_expr.kind == .Simd || (e.type_expr.kind == .Array && e.type_expr.array_len_name == "?") {
 					elem_res2, elem_ok2 := resolve_type_expr(&c.program.types, e.type_expr.elem, c.diags, "array element type")
@@ -25032,6 +25270,15 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 					if exp_kind2 == .Array || exp_kind2 == .Simd || exp_kind2 == .Soa {
 						expected_arr_id2 = arr_res2
 						elem_id2 = types.elem_of(&c.program.types, exp_base2)
+					} else if exp_kind2 == .Slice {
+						elem_id2 = types.elem_of(&c.program.types, exp_base2)
+						wrap_slice_id2 = arr_res2 if types.kind_of(&c.program.types, arr_res2) == .Slice else types.add_slice(&c.program.types, elem_id2)
+					} else if exp_kind2 == .Dynamic && types.info_of(&c.program.types, exp_base2).is_fixed_cap {
+						expected_arr_id2 = arr_res2
+						elem_id2 = types.elem_of(&c.program.types, exp_base2)
+					} else if exp_kind2 == .Dynamic {
+						elem_id2 = types.elem_of(&c.program.types, exp_base2)
+						wrap_dyn_id2 = arr_res2
 					}
 				}
 			} else if c.expected_type != types.INVALID {
@@ -25040,6 +25287,30 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 				if exp_kind2 == .Array || exp_kind2 == .Simd || exp_kind2 == .Soa {
 					expected_arr_id2 = c.expected_type
 					elem_id2 = types.elem_of(&c.program.types, exp_base2)
+				} else if exp_kind2 == .Slice {
+					elem_id2 = types.elem_of(&c.program.types, exp_base2)
+					wrap_slice_id2 = c.expected_type if types.kind_of(&c.program.types, c.expected_type) == .Slice else types.add_slice(&c.program.types, elem_id2)
+				} else if exp_kind2 == .Dynamic && types.info_of(&c.program.types, exp_base2).is_fixed_cap {
+					expected_arr_id2 = c.expected_type
+					elem_id2 = types.elem_of(&c.program.types, exp_base2)
+				} else if exp_kind2 == .Dynamic {
+					elem_id2 = types.elem_of(&c.program.types, exp_base2)
+					wrap_dyn_id2 = c.expected_type
+				}
+			} else if e.name != "" {
+				if nid_2 := types.find_named(&c.program.types, e.name); nid_2 != types.INVALID {
+					nb_2 := strip_distinct_id(&c.program.types, nid_2)
+					nk_2 := types.kind_of(&c.program.types, nb_2)
+					if nk_2 == .Slice {
+						elem_id2 = types.elem_of(&c.program.types, nb_2)
+						wrap_slice_id2 = nid_2 if types.kind_of(&c.program.types, nid_2) == .Slice else types.add_slice(&c.program.types, elem_id2)
+					} else if nk_2 == .Dynamic && !types.info_of(&c.program.types, nb_2).is_fixed_cap {
+						elem_id2 = types.elem_of(&c.program.types, nb_2)
+						wrap_dyn_id2 = nid_2
+					} else if nk_2 == .Dynamic {
+						expected_arr_id2 = nid_2
+						elem_id2 = types.elem_of(&c.program.types, nb_2)
+					}
 				}
 			}
 			if elem_id2 == types.INVALID {
@@ -25060,7 +25331,27 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 					expected_arr_id2 = types.add_array(&c.program.types, elem_id2, dn)
 				}
 			}
-			return check_keyed_array_literal(c, e, elem_id2, expected_arr_id2, false)
+			keyed_out2 := check_keyed_array_literal(c, e, elem_id2, expected_arr_id2, false)
+			if keyed_out2 == nil {
+				return nil
+			}
+			if wrap_slice_id2 != types.INVALID {
+				wrapped2 := new_expr(c)
+				wrapped2.kind = .Conversion
+				wrapped2.type = wrap_slice_id2
+				wrapped2.pos = e.pos
+				wrapped2.left = keyed_out2
+				return wrapped2
+			}
+			if wrap_dyn_id2 != types.INVALID {
+				wrapped_dyn2 := new_expr(c)
+				wrapped_dyn2.kind = .Dynamic_Literal
+				wrapped_dyn2.type = wrap_dyn_id2
+				wrapped_dyn2.pos = e.pos
+				wrapped_dyn2.args = keyed_out2.args
+				return wrapped_dyn2
+			}
+			return keyed_out2
 		}
 		arr_id: types.ID = types.INVALID
 		arr_ok := true
@@ -26653,6 +26944,10 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							} else if cv_i, cv_i_ok := checked_const_int_value(aval); cv_i_ok {
 								iv = int(i64(cv_i))
 								iv_ok = true
+							} else if aval.kind == .Global && aval.global >= 0 && aval.global < len(c.program.globals) && c.program.globals[aval.global].is_const {
+								// An imported constant checks as a const global.
+								iv = int(i64(c.program.globals[aval.global].int_value))
+								iv_ok = true
 							}
 							if !iv_ok || !bind_int_bound(&int_bounds, param.name, iv) {
 								infer_ok = false
@@ -26666,6 +26961,9 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							bv_ok := false
 							if bval, bok := checked_const_bool_value(aval); bok {
 								bv = 1 if bval else 0
+								bv_ok = true
+							} else if aval.kind == .Global && aval.global >= 0 && aval.global < len(c.program.globals) && c.program.globals[aval.global].is_const {
+								bv = 1 if c.program.globals[aval.global].bool_value else 0
 								bv_ok = true
 							}
 							if !bv_ok || !bind_int_bound(&int_bounds, param.name, bv) {
@@ -26720,6 +27018,9 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					}
 					skip_infer_lit := false
 					brace_infer_failed := false
+					// Type of a later same-parameter argument that decides a
+					// poly parameter this (untyped) argument must not bind.
+					same_param_decide_type: types.ID = types.INVALID
 					// A later argument with a concrete type decides the same poly
 					// parameter better than this untyped literal (`second(1, x)`
 					// with x: f32 is f32, while `second(1, 2.0)` stays int).
@@ -26746,6 +27047,36 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							}
 						}
 					}
+					// Same-parameter later slots (extra variadic arguments,
+					// or a multi-value expansion): a typed variadic element
+					// decides the element type over an earlier untyped
+					// literal (`first(1, y)` with y: f32 binds f32).
+					if !later_concrete_lit && param_pi < len(param_sorted_idx) {
+						end_slot_lc := len(checked_args)
+						for lp2_i in param_pi + 1 ..< len(tmpl.decl.params) {
+							if lp2_i < len(param_sorted_idx) && param_sorted_idx[lp2_i] >= 0 && param_sorted_idx[lp2_i] < end_slot_lc {
+								end_slot_lc = param_sorted_idx[lp2_i]
+							}
+						}
+						for lc2 in arg_cursor + 1 ..< end_slot_lc {
+							if lc2 >= len(checked_args) || checked_args[lc2] == nil || checked_args[lc2].type == types.INVALID {
+								continue
+							}
+							lck2 := checked_args[lc2]
+							if lck2.kind == .Int_Literal || lck2.kind == .Float_Literal || is_const_int_expr(lck2) || is_const_float_expr(c, lck2) {
+								continue
+							}
+							for pn_lc2, pi_lc2 in tmpl.poly_names {
+								cur_uses2 := type_expr_uses_poly(param.type_expr, []string{pn_lc2}) || (len(param.name) > 1 && param.name[0] == '$' && param.name[1:] == pn_lc2)
+								if bounds[pi_lc2] == types.INVALID && cur_uses2 {
+									later_concrete_lit = true
+									if same_param_decide_type == types.INVALID {
+										same_param_decide_type = lck2.type
+									}
+								}
+							}
+						}
+					}
 					// An untyped brace literal ({...}) checked without an expected
 					// type defaults to a bit_set/array guess; it must not decide a
 					// poly parameter - the argument check coerces it once the
@@ -26753,7 +27084,24 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					if arg_cursor < len(sorted_orig_args) {
 						oa := sorted_orig_args[arg_cursor]
 						if oa >= 0 && oa < len(e.args) && e.args[oa] != nil && e.args[oa].type_expr == nil {
-							#partial switch e.args[oa].kind {
+							// `&{...}` defers like the brace literal inside it:
+							// checked without an expected type it defaults to
+							// a pointer to a bit_set guess and must not decide
+							// a poly parameter bound by a sibling argument.
+							brace_kind_br := e.args[oa].kind
+							brace_ast_br := e.args[oa]
+							if brace_kind_br == .Address_Of && e.args[oa].left != nil {
+								lk_br := e.args[oa].left.kind
+								if lk_br == .Set_Literal || lk_br == .Struct_Literal || lk_br == .Array_Literal {
+									brace_kind_br = lk_br
+									brace_ast_br = e.args[oa].left
+								}
+							}
+							// Only a truly untyped brace (no name, no written
+							// type) defers: a named literal like `S{}` has a
+							// concrete checked type and must bind normally.
+							if brace_ast_br.type_expr == nil && brace_ast_br.name == "" {
+							#partial switch brace_kind_br {
 							case .Ternary:
 								// A ternary of untyped compound literals has no
 								// default type: like a bare brace literal it
@@ -26791,13 +27139,14 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 									// with the literal's checked type.
 								} else if used_brace && (all_bound_brace || later_concrete_lit) {
 									skip_infer_lit = true
-								} else if bok_br, bhandled_br := infer_poly_from_untyped_literal(c, tmpl, param.type_expr, e.args[oa], bounds, &int_bounds); bhandled_br {
+								} else if bok_br, bhandled_br := infer_poly_from_untyped_literal(c, tmpl, param.type_expr, brace_ast_br, bounds, &int_bounds); bhandled_br {
 									if bok_br {
 										skip_infer_lit = true
 									} else {
 										brace_infer_failed = true
 									}
 								}
+							}
 							}
 						}
 					}
@@ -26935,6 +27284,12 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							infer_ok = false
 							break
 						}
+					}
+					// The deciding typed argument of this same (variadic)
+					// parameter binds what the skipped untyped argument
+					// must not.
+					if skip_infer_lit && same_param_decide_type != types.INVALID {
+						infer_poly_from_type(c, tmpl, param.type_expr, same_param_decide_type, bounds, &int_bounds, &string_bounds)
 					}
 					arg_cursor += 1
 				}
@@ -27195,12 +27550,20 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 			for a, i in e.args {
 				saved_nd_arg := len(c.diags.items)
 				ca := check_expr_impl(c, a, false, true)
-				if ca == nil && (a.kind == .Set_Literal || a.kind == .Struct_Literal || a.kind == .Array_Literal || a.kind == .Implicit_Selector) && group_members != nil {
+				if ca == nil && (a.kind == .Set_Literal || a.kind == .Struct_Literal || a.kind == .Array_Literal || a.kind == .Implicit_Selector || (a.kind == .Address_Of && a.left != nil && (a.left.kind == .Set_Literal || a.left.kind == .Struct_Literal || a.left.kind == .Array_Literal))) && group_members != nil {
 					// Brace literals and implicit selectors need a
 					// candidate's parameter type as expected type; retry
 					// against each group member.
 					resize(&c.diags.items, saved_nd_arg)
 					saved_kind_arg := a.kind
+					inner_arg: ^ast.Expr = nil
+					inner_kind_arg: ast.Expr_Kind
+					inner_name_arg := ""
+					if a.kind == .Address_Of && a.left != nil {
+						inner_arg = a.left
+						inner_kind_arg = inner_arg.kind
+						inner_name_arg = inner_arg.name
+					}
 					for mi_arg in group_members {
 						if mi_arg < 0 { continue }
 						cand_arg := &c.program.procs[mi_arg]
@@ -27213,6 +27576,10 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 						ca_try := check_expr(c, a, false)
 						c.expected_type = saved_exp_try
 						a.kind = saved_kind_arg
+						if inner_arg != nil {
+							inner_arg.kind = inner_kind_arg
+							inner_arg.name = inner_name_arg
+						}
 						if ca_try != nil {
 							ca = ca_try
 							break
@@ -27297,6 +27664,11 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 			}
 			best := -1
 			best_score := 1 << 30
+			// Synthesised arguments (defaults filled in, or an empty variadic
+			// tail) are not evidence of a better match: the reference
+			// discounts them so an exact-arity overload wins. Tracked as a
+			// tie-break key below the per-argument compatibility score.
+			best_synth := 1 << 30
 			tied := false
 			if !skip_scoring {
 			for ci in 0 ..< len(c.program.procs) {
@@ -27402,7 +27774,25 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 						continue
 					}
 					sc := arg_compat_score(c, score_args[si_s], want_arg)
-					if sc < 0 && i < len(e.args) && e.args[i] != nil && score_args[si_s].kind == .Proc_Value && e.args[i].kind == .Ident && types.kind_of(&c.program.types, score_args[si_s].type) == .Procedure && types.kind_of(&c.program.types, want_arg) == .Procedure && find_generic_template(c, e.args[i].name) >= 0 {
+					is_gen_pp := false
+					if i < len(e.args) && e.args[i] != nil && e.args[i].kind == .Ident {
+						if find_generic_template(c, e.args[i].name) >= 0 {
+							is_gen_pp = true
+						} else if c.templates != nil {
+							// A nested generic proc is registered under its
+							// hoisted name (__odinc_nested_N_<name>) while the
+							// call site still names the plain declaration.
+							for &t_pp in c.templates^ {
+								dn_pp := t_pp.decl.name
+								an_pp := e.args[i].name
+								if len(dn_pp) > len(an_pp) + 1 && dn_pp[len(dn_pp) - len(an_pp) - 1] == '_' && dn_pp[len(dn_pp) - len(an_pp):] == an_pp {
+									is_gen_pp = true
+									break
+								}
+							}
+						}
+					}
+					if sc < 0 && i < len(e.args) && e.args[i] != nil && (score_args[si_s].kind == .Proc_Value || score_args[si_s].kind == .Local) && e.args[i].kind == .Ident && types.kind_of(&c.program.types, score_args[si_s].type) == .Procedure && types.kind_of(&c.program.types, want_arg) == .Procedure && is_gen_pp {
 						// A polymorphic procedure used as an argument adapts to
 						// the candidate's expected procedure type (like a direct
 						// call's argument check). Without one it was materialized
@@ -27509,11 +27899,30 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 				if cand.is_variadic && len(score_args) > fixed_count {
 					score += 1
 				}
-				if score < best_score {
+				synth := 0
+				for pi_synth in 0 ..< fixed_count {
+					if !used_p[pi_synth] && proc_has_default(cand, pi_synth) {
+						synth += 1
+					}
+				}
+				if cand.is_variadic {
+					var_supplied_synth := false
+					for ap_synth in arg_pidx {
+						if ap_synth == -2 || ap_synth >= fixed_count {
+							var_supplied_synth = true
+							break
+						}
+					}
+					if !var_supplied_synth {
+						synth += 1
+					}
+				}
+				if score < best_score || (score == best_score && synth < best_synth) {
 					best_score = score
+					best_synth = synth
 					best = ci
 					tied = false
-				} else if score == best_score {
+				} else if score == best_score && synth == best_synth {
 					same_sig_tie := false
 					if best >= 0 {
 						bcand_tie := &c.program.procs[best]
@@ -28704,13 +29113,14 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 						lit_sf.args = make([]^checked.Expr, fc_sf)
 						sk_sf := types.kind_of(&c.program.types, sid_sf)
 						if sk_sf == .Struct {
-							fdata_sf := types.struct_data(&c.program.types, sid_sf)
+							leaves_sf := types.soa_flatten_fields(&c.program.types, sid_sf)
+							defer delete(leaves_sf)
 							for fi_sf in 0 ..< fc_sf {
 								sz_node_sf := new_expr(c)
 								sz_node_sf.kind = .Int_Literal
 								sz_node_sf.pos = e.pos
 								sz_node_sf.type = types.INT
-								sz_node_sf.int_value = u64(types.size_of(&c.program.types, fdata_sf.fields[fi_sf].type))
+								sz_node_sf.int_value = u64(types.size_of(&c.program.types, leaves_sf[fi_sf].type))
 								lit_sf.args[fi_sf] = sz_node_sf
 							}
 						} else {
@@ -29846,9 +30256,9 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				diag.add(c.diags, e.pos, "'clamp' expects exactly 3 arguments, got %d", len(e.args))
 				return nil
 			}
-			cv := check_expr(c, e.args[0], false)
-			lo := check_expr(c, e.args[1], false)
-			hi := check_expr(c, e.args[2], false)
+			cv := check_expr_sel_hint(c, e.args, 0)
+			lo := check_expr_sel_hint(c, e.args, 1)
+			hi := check_expr_sel_hint(c, e.args, 2)
 			if cv == nil || lo == nil || hi == nil {
 				return nil
 			}
@@ -29962,12 +30372,12 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 					return out_mm
 				}
 			}
-			first := check_expr(c, e.args[0], false)
+			first := check_expr_sel_hint(c, e.args, 0)
 			if first == nil {
 				return nil
 			}
 			if first.type == types.INT && is_const_int_expr(first) && len(e.args) > 1 {
-				second_mm := check_expr(c, e.args[1], false)
+				second_mm := check_expr_sel_hint(c, e.args, 1)
 				if second_mm != nil && types.is_integer(&c.program.types, second_mm.type) && second_mm.type != types.INT {
 					if !coerce_expr(c, first, second_mm.type) { first.type = second_mm.type }
 					out_mm2 := new_expr(c)
@@ -30027,7 +30437,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.args = make([]^checked.Expr, len(e.args))
 			out.args[0] = first
 			for a, i in e.args[1:] {
-				ca := check_expr(c, a, false)
+				ca := check_expr_sel_hint(c, e.args, i + 1)
 				if ca == nil {
 					return nil
 				}
@@ -33923,6 +34333,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		iter_is_string := false
 		iter_is_soa := false
 		iter_soa_col := false
+		soa_col_base_ast: ^ast.Expr = nil
 		iter_soa_ptr := false
 		iter_soa_ptr_direct := false
 		probe_ty_outer: types.ID = types.INVALID
@@ -33984,7 +34395,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 					iter_soa_ptr = true
 					iter_soa_ptr_direct = true
 				}
-				if probe.kind == .Field && probe.left != nil && stmt.expr.left != nil && (stmt.expr.left.kind == .Ident || stmt.expr.left.kind == .Field || stmt.expr.left.kind == .Index || stmt.expr.left.kind == .Deref) {
+				if probe.kind == .Field && probe.left != nil {
 					bt_sc := probe.left.type
 					if types.kind_of(&c.program.types, bt_sc) == .Pointer {
 						bt_sc = types.elem_of(&c.program.types, bt_sc)
@@ -33992,6 +34403,19 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 					bt_sc = strip_distinct_id(&c.program.types, bt_sc)
 					if types.kind_of(&c.program.types, bt_sc) == .Soa && types.info_of(&c.program.types, bt_sc).soa_kind != 1 {
 						iter_soa_col = true
+						if stmt.expr.left != nil && (stmt.expr.left.kind == .Ident || stmt.expr.left.kind == .Field || stmt.expr.left.kind == .Index || stmt.expr.left.kind == .Deref) {
+							soa_col_base_ast = stmt.expr.left
+						} else {
+							// A column promoted through `using` (`for &v in x`
+							// with x a column of a using #soa parameter): the
+							// AST has no base expression, so recover the base
+							// local's name from the checked probe chain.
+							bn_sc := probe.left
+							for bn_sc != nil && bn_sc.kind == .Field { bn_sc = bn_sc.left }
+							if bn_sc != nil && bn_sc.kind == .Local && bn_sc.local >= 0 && bn_sc.local < len(c.procedure.locals) {
+								soa_col_base_ast = synth_ident(c.procedure.locals[bn_sc.local].name, pos)
+							}
+						}
 					}
 				}
 			}
@@ -34812,7 +35236,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				base_decl_sc = synth_stmt(.Var_Decl, pos)
 				base_decl_sc.name = soa_col_base_name
 				base_decl_sc.name_pos = pos
-				base_decl_sc.expr = stmt.expr.left
+				base_decl_sc.expr = soa_col_base_ast if soa_col_base_ast != nil else stmt.expr.left
 			}
 			if coll_temp_name != "" {
 				coll_decl := synth_stmt(.Var_Decl, pos)
