@@ -44773,6 +44773,33 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 		_ = retry_alias_candidates(file, alias_candidates[:], &program.types, &when_env)
+		// Alias candidates above are tried speculatively, and every attempt's
+		// diagnostics are discarded: a constant that only becomes a type alias
+		// once its target is fully laid out must not error while it is still
+		// pending. Layouts are final now, so an unresolved candidate that still
+		// fails is a real error (e.g. a generic instantiation whose `where`
+		// clause is false). Report it instead of silently dropping the constant
+		// and failing later with "undeclared identifier" at its use.
+		for ci_ac3 in alias_candidates {
+			cd := &file.consts[ci_ac3]
+			if _, already := types.lookup_alias(&program.types, cd.name); already {
+				continue
+			}
+			if cd.when_cond != nil && !const_decl_branch_active(&when_env, cd^) {
+				continue
+			}
+			scratch_ac3: diag.List
+			_, _ = const_decl_type_id(&program.types, cd, &scratch_ac3, &when_env)
+			if len(scratch_ac3.items) > 0 {
+				for item in scratch_ac3.items {
+					append(&diags.items, item)
+				}
+				delete(scratch_ac3.items)
+				valid = false
+			} else {
+				diag.destroy(&scratch_ac3)
+			}
+		}
 	}
 	if !valid {
 		checked.destroy_program(&program)

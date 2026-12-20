@@ -21082,4 +21082,45 @@ main :: proc() {
 	if f(string, "a") != "a" { os.exit(1) }
 }'
 
+# A global constant whose initializer is a failing generic instantiation must
+# report the instantiation error: alias candidates are resolved speculatively,
+# and the discarded diagnostics used to leave the constant silently dropped
+# (a later use failed with "undeclared identifier" instead).
+expect_reject global_const_failed_generic_where "'where' clause evaluated to false" 'package main
+
+A :: struct($N: int) where N > 0 {
+	items: [N]int,
+}
+
+Y :: A(0)
+
+main :: proc() {}'
+
+expect_reject global_const_failed_generic_arg "generic type 'A' argument 1 must be a constant integer" 'package main
+
+A :: struct($N: int) {
+	items: [N]int,
+}
+
+Y :: A("x")
+
+main :: proc() {}'
+
+# The same speculative resolution must still accept a global constant that is a
+# valid generic instantiation.
+build_and_run global_const_generic_instantiation 0 'package main
+
+import "core:os"
+
+A :: struct($N: int) where N > 0 {
+	items: [N]int,
+}
+
+Y :: A(2)
+
+main :: proc() {
+	y: Y
+	if len(y.items) != 2 { os.exit(1) }
+}'
+
 flush_e2e_jobs
