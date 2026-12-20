@@ -1102,6 +1102,60 @@ Evidence:
   `debug_trap` call exits with SIGTRAP (status 133) under both backends.
 - `src/ir` 41/41, `src/backend/x64` 96/96.
 
+### M8.121 evidence
+
+**Tagless unions: the reference layout for a single pointer-like variant.**
+
+The reference elides a union's tag exactly when the union has one variant and
+that variant is internally pointer-like (`^T`, `[^]T`, `cstring`,
+`cstring16`, `proc`, `rawptr`; a named distinct type through to its base).
+It is not "all variants pointer-like" and not "max variant size <= 8":
+`union{^int, ^f64}` and `union{uintptr}` keep a tag (16 bytes), while
+`union{^int}`, `union{rawptr}`, `union{cstring}`, `union{proc()}`,
+`union{[^]int}` and `union{MyDistinctPtr}` are 8 bytes, `size_of(variant)`.
+Nil is the nil pointer; `#no_nil`/`#shared_nil` do not change the rule (the
+reference predicate ignores the union kind).
+
+- `types`: `is_internally_pointer_like` and `union_is_tagless` mirror the
+  reference predicate; `finalize_union_layout` stores no tag for such a union
+  (size = align_up(max variant size, union align), align = max variant align,
+  `tag_offset = max variant size` - the reference `Type_Info_Union.tag_offset`
+  reports the variant block size even without a tag). `union_tag_for_variant`
+  returns the logical tag 1 (the tag is not stored; backends derive it).
+- Both backends derive the effective tag from the stored pointer (non-nil ->
+  1, nil -> 0) and skip tag stores, so assertions, `.(type)` switches,
+  `or_return`/`or_else` nil checks, `u == nil` and the `type_of` switch tag
+  all agree with the layout by construction. The union-equality round's
+  duplicated "single pointer-like variant" special cases are gone: equality,
+  deep equality and hashing branch on `tag_size == 0`.
+- Type info: a single-variant union of simple variants is Simple_Compare (so
+  no `equal` proc), matching the reference; `proc`, `bit_set` and
+  `Soa_Pointer` are simple compare and `cstring` is not, as in the reference.
+- The SysV classifier no longer marks a tag eightbyte: `union{^int}` is one
+  INTEGER eightbyte, and a struct field, a by-value union argument and a
+  union-plus-int pair match a gcc-built C shared library under both backends.
+
+Found on the way: nil `cstring` deep equality dereferenced address 0 in the
+direct emitter (now equal pointers are equal and nil only equals nil, like
+`cstring ==`), and aggregate cstring equality in the SSA lowering compared
+pointers instead of content.
+
+Validation: a differential program (shapes, `size_of`/`align_of`, type-info
+flags/tag offset/`equal`, nil and non-nil comparisons, single- and two-result
+assertions, switches, map keys, `type_hasher_proc` values for fixed fake
+pointers, union-in-struct/array/any) is byte-identical to the official
+compiler under both backends, as is a second program for `#shared_nil`,
+`or_return` and tagless error unions; `src/types` 19/19, `src/sema` 44/44,
+`src/ir` 41/41 and `src/backend/x64` 96/96.
+
+Limitations: the official compiler crashes generating a hasher for a tagless
+union with a non-simple variant (`union{cstring}`); odinc hashes the variant
+content. `union{}` is accepted by the reference (0 bytes) but still rejected
+by odinc. `union #align(N)` is dropped by odinc's parser (pre-existing:
+`union #align(16) {^int}` is 16/16 in the reference, 8/8 in odinc). The
+displayed `tag_type` name differs (`uint` vs `u64`) because odinc folds
+`uint`/`uintptr`/`u64` into one builtin type id.
+
 ### M8.111 evidence
 
 **Wide SIMD operations beyond element-wise arithmetic: masks, shifts, select,
