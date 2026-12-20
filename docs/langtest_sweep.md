@@ -1593,3 +1593,33 @@ fixpoint's documented repairs (stale unions, fixed-capacity dynamic arrays,
 outcome that depends on declaration order, so it is left as is.
 
 
+### Round 54 (operand modes and a direct-emitter switch tag; `test_pr_7848` restored to PASS)
+
+The `tests/issues` sweep is back to **162 PASS / 104 PASS (both reject) / 9
+ORACLE_FAIL / 8 SKIP / 1 DIFF** with **0 OUR_BUILD_FAIL**: round 52's PASS for
+`test_pr_7848` had reused a cached merge, and round 53's fresh merge exposed a
+real build failure which is now fixed and re-verified (odinc builds, the
+oracle builds, both binaries run with byte-identical output). The remaining
+non-PASS entries are unchanged and documented above (checking-mode differences,
+the declaration-order-dependent 7502 cycle, environment SKIPs, the UB DIFF).
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 170 | `conv(two()) or_return` where `two() -> ([]byte, E)` and `conv` is a group `{plain(err: E), poly(v: $T, err: E)}` (`test_pr_7848`, `core:encoding/cbor`'s `err_conv`) | a multi-return call argument spreads into one argument per result, but the template trial that ranks polymorphic group members against plain ones built its probe list with one entry per AST argument: the 2-value call looked like 1 argument, so a 1-parameter plain member scored as exact, beat the template, and overload scoring then had only plain members | the plain-member probe expands multi-return call arguments into one probe entry per result (the same rule as the overload scoring), so the polymorphic member is kept |
+| 171 | `U :: union { i64, bool }`; `switch x in v { case bool: switch x { case true: ... case false: ... } }` - the cbor encode of a decoded `\xf4` emitted `\xf5` | the switch tag was stored into an 8-byte temp at its real width (1 byte for `bool`) but reloaded with a raw 64-bit load for the truthiness test, so 7 uninitialized stack bytes were part of the payload: `false` matched `true` whenever the stale bytes were non-zero (context-dependent) | the tag is reloaded at `types.size_of(tag.type)` (`movzx` m8/m16, `mov` r32/r64) before the truthiness test. The official `core:encoding/cbor` merged suite now passes 82/82, identical to the oracle (it previously failed `test_encode_simples` and `test_review_appendix_a_scalars`) |
+| 172 | `f().a = 5`, `&f().a`, `f()[0] = 5`, `f().v.xy = 5`, `volatile_load(p).a = 5` (oracle rejects; odinc accepted) | `is_lvalue` treated every `Field`/`Index`/`Swizzle` as a place without looking at its base: selecting out of an rvalue (call result, load result) is a value | `is_lvalue` recurses through the checked tree (`is_place`) like the reference's operand modes; map targets now match the oracle's two diagnostics (`Cannot assign to the value of a map ...`, `Cannot assign to struct field ... in map`); slice fields, pointer fields, `^S`-returning calls, map index assignment and `&f().sl[0]` stay legal (oracle-verified). Slicing an rvalue array (`f().s[0:2]`) is rejected too |
+| 173 | `d.len = 5`, `x := d.len`, `d.data`, `d.cap` on `[dynamic]T`; `.allocator` on `[dynamic; N]T` | odinc exposed the dynamic array's internal fields as pseudo-fields; the oracle exposes only `.allocator`, and only on true dynamic arrays (not fixed-capacity) | the field set matches the oracle: only `.allocator` (read/assign) on `[dynamic]T` and `^[dynamic]T`, plus map `.allocator`; `data`/`len`/`cap` and fixed-cap `.allocator` are rejected |
+| 174 | `sv[0] = 1`, `sv[0] += 1`, `&sv[0]`, `v.x = 1`, `&v.xy` on `#simd` values | `#simd` lanes were treated as addressable storage | lanes are not places: every write/address form is rejected (oracle accept/reject parity; reads remain accepted, a deliberate divergence - the oracle rejects lane reads too with a `simd.extract` suggestion, which would make the SIMD backend untestable from source), matrix indexing/assignment and `[^]#simd` assignment stay legal |
+
+e2e regressions: `proc_group_multi_return_expansion`,
+`bool_switch_tag_load_width` (+ `_ssa`), `rvalue_field_assign`,
+`rvalue_nested_field_assign`, `rvalue_field_address`, `rvalue_index_assign`,
+`rvalue_array_field_index_assign`, `rvalue_map_field_index_assign`,
+`rvalue_swizzle_assign`, `swizzle_multilane_address`, `rvalue_array_slice`,
+`load_intrinsic_field_assign`, `load_intrinsic_index_assign`,
+`load_intrinsic_field_address`, `rvalue_selection_legal`,
+`simd_index_assign`, `simd_index_compound_assign`, `simd_index_address`,
+`simd_pointer_index_assign`, `simd_field_assign`,
+`simd_field_compound_assign`, `simd_swizzle_assign`, `simd_field_address`,
+`simd_lane_reads`, `dynamic_array_len_assign`, `dynamic_array_cap_assign`,
+`dynamic_array_data_assign`, `dynamic_array_allocator_field`.
