@@ -10740,14 +10740,14 @@ soa_elem_field_count :: proc(tt: ^types.Table, tid: types.ID) -> (int, bool) {
 		return 0, false
 	}
 	sk := types.kind_of(tt, sid)
-	if sk == .Struct {
-		// #soa_split fields contribute one column per sub-field/lane.
-		leaves_fc := types.soa_flatten_fields(tt, sid)
-		n_fc := len(leaves_fc)
-		delete(leaves_fc)
-		return n_fc, true
+	if sk == .Struct || sk == .Array {
+		// One column per leaf: `#soa_split` fields and array elements are split
+		// into their own columns.
+		leaves := types.soa_flatten_fields(tt, sid)
+		defer delete(leaves)
+		return len(leaves), true
 	}
-	if sk == .Array || sk == .Simd {
+	if sk == .Simd {
 		return types.info_of(tt, sid).array_len, true
 	}
 	return 0, true
@@ -29909,7 +29909,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 					if sid_sf != types.INVALID && fc_sf > 0 {
 						lit_sf.args = make([]^checked.Expr, fc_sf)
 						sk_sf := types.kind_of(&c.program.types, sid_sf)
-						if sk_sf == .Struct {
+						if sk_sf == .Struct || sk_sf == .Array {
 							leaves_sf := types.soa_flatten_fields(&c.program.types, sid_sf)
 							defer delete(leaves_sf)
 							for fi_sf in 0 ..< fc_sf {
@@ -39479,6 +39479,24 @@ types.add_alias(&program.types, cd.name, tid)
 		resize(&program.types.int_subst_values, saved_isv_sw)
 		program.types.generic_insts[gi_sw].in_progress = !comp_sw
 	}
+	// #soa types interned while their element type was still incomplete froze
+	// a column layout (and size) from the partial element; rebuild them now
+	// that every named type is laid out, so structs containing them get the
+	// final size in the fixpoint below.
+	soa_changed_lu := false
+	has_soa_lu := false
+	for sid_lu in types.FIRST_DYNAMIC ..< len(program.types.infos) {
+		sinf_lu := &program.types.infos[sid_lu]
+		if sinf_lu.kind != .Soa {
+			continue
+		}
+		has_soa_lu = true
+		old_sz_lu := sinf_lu.size
+		types.soa_rebuild_fields(&program.types, types.ID(sid_lu))
+		if sinf_lu.size != old_sz_lu {
+			soa_changed_lu = true
+		}
+	}
 	// Generic unions may have been instantiated while a variant struct
 	// was still incomplete (size 0); recompute their layout now that
 	// all named structs are laid out.
@@ -39517,7 +39535,7 @@ types.add_alias(&program.types, cd.name, tid)
 			dyn_changed_lu = true
 		}
 	}
-	if union_changed_lu || generic_changed_sw || dyn_changed_lu {
+	if union_changed_lu || generic_changed_sw || dyn_changed_lu || soa_changed_lu || has_soa_lu {
 		// Structs containing such unions were laid out with the stale
 		// size; recompute struct/union sizes from the types table
 		// (field types are all resolved by now), iterating to a fixpoint.
@@ -39533,6 +39551,10 @@ types.add_alias(&program.types, cd.name, tid)
 						if al3 := types.align_of(&program.types, var_lu3); al3 > max_al3 { max_al3 = al3 }
 					}
 					types.finalize_union_layout(&program.types, types.ID(uid_lu3), max_sz3, max_al3, ud_lu3.no_nil, ud_lu3.shared_nil)
+				} else if kind_lu3 == .Soa {
+					// A column's size can change with its element type (inline
+					// columns of #soa[dynamic; N]T), so rebuild every pass.
+					types.soa_rebuild_fields(&program.types, types.ID(uid_lu3))
 				} else if kind_lu3 == .Struct {
 					sd_lu3 := types.struct_data(&program.types, types.ID(uid_lu3))
 					if !sd_lu3.complete { continue }

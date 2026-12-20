@@ -3758,7 +3758,7 @@ emit_soa_split_view :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	}
 	parent = strip_distinct_mat(tt, parent)
 	info_p := types.info_of(tt, parent)
-	data_p := types.struct_data(tt, parent)
+	data_p := types.soa_data_current(tt, parent)
 	elem_base := strip_distinct_mat(tt, info_p.elem)
 	leaves := types.soa_flatten_fields(tt, elem_base)
 	defer delete(leaves)
@@ -3876,7 +3876,7 @@ emit_soa_col_addr_dyn :: proc(p: ^Proc_Builder, base_slot: int, idx_slot: int, s
 	e := &p.m.e
 	tt := &p.m.program.types
 	info_s := types.info_of(tt, soa_id)
-	data_s := types.struct_data(tt, soa_id)
+	data_s := types.soa_data_current(tt, soa_id)
 	if len(data_s.fields) == 0 {
 		xor_r32_r32(e, .RAX, .RAX)
 		return
@@ -4009,7 +4009,7 @@ emit_soa_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	tt := &p.m.program.types
 	soa_id := strip_distinct_mat(tt, expr.type)
 	info_s := types.info_of(tt, soa_id)
-	data_s := types.struct_data(tt, soa_id)
+	data_s := types.soa_data_current(tt, soa_id)
 	elem_base := strip_distinct_mat(tt, info_s.elem)
 	temp_off := alloc_temp(p, types.size_of(tt, expr.type))
 	emit_zero_bytes_at_rbp(p, -i32(temp_off), types.size_of(tt, expr.type))
@@ -4103,7 +4103,7 @@ emit_soa_slice :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	tt := &p.m.program.types
 	soa_id := strip_distinct_mat(tt, expr.left.type)
 	info_s := types.info_of(tt, soa_id)
-	data_s := types.struct_data(tt, soa_id)
+	data_s := types.soa_data_current(tt, soa_id)
 	base_slot := alloc_temp(p, 8)
 	emit_expr(p, expr.left)
 	mov_m64_r64(e, .RBP, -i32(base_slot), .RAX)
@@ -10675,7 +10675,7 @@ soa_align_up_reg :: proc(p: ^Proc_Builder, reg: Reg, align_v: int) {
 soa_col_offsets_runtime :: proc(p: ^Proc_Builder, soa_id: types.ID, cap_temp: int) -> (off_temps: []int, total_temp: int) {
 	e := &p.m.e
 	tt := &p.m.program.types
-	data_s := types.struct_data(tt, soa_id)
+	data_s := types.soa_data_current(tt, soa_id)
 	info_s := types.info_of(tt, soa_id)
 	off_temps = make([]int, types.soa_col_count(tt, soa_id))
 	total_temp = alloc_temp(p, 8)
@@ -10827,7 +10827,7 @@ emit_soa_make :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	}
 	off_temps, total_temp := soa_col_offsets_runtime(p, soa_id, cap_temp)
 	max_align := 1
-	data_s := types.struct_data(tt, soa_id)
+	data_s := types.soa_data_current(tt, soa_id)
 	for fld_m in data_s.fields {
 		fal_m := types.align_of(tt, types.elem_of(tt, fld_m.type))
 		if fal_m > max_align { max_align = fal_m }
@@ -10861,7 +10861,7 @@ emit_soa_append :: proc(p: ^Proc_Builder, expr: ^checked.Expr, reserve_req_temp:
 	tt := &p.m.program.types
 	soa_id := strip_distinct_mat(tt, expr.left.type)
 	soa_info := types.info_of(tt, soa_id)
-	data_s := types.struct_data(tt, soa_id)
+	data_s := types.soa_data_current(tt, soa_id)
 	elem_base := strip_distinct_mat(tt, soa_info.elem)
 	elem_size := types.size_of(tt, soa_info.elem)
 	is_spread := expr.or_index == 1
@@ -11215,7 +11215,7 @@ emit_soa_scatter_at :: proc(p: ^Proc_Builder, hdr_slot: int, soa_id: types.ID, s
 	e := &p.m.e
 	tt := &p.m.program.types
 	info_s := types.info_of(tt, soa_id)
-	data_s := types.struct_data(tt, soa_id)
+	data_s := types.soa_data_current(tt, soa_id)
 	elem_base := strip_distinct_mat(tt, info_s.elem)
 	is_spread_src := src_soa != types.INVALID
 	leaves_a := types.soa_flatten_fields(tt, elem_base)
@@ -11237,7 +11237,7 @@ emit_soa_scatter_at :: proc(p: ^Proc_Builder, hdr_slot: int, soa_id: types.ID, s
 		add_r64_r64(e, .RCX, .RAX)
 		if is_spread_src {
 			src_col_off := col_f.offset
-			src_data_a := types.struct_data(tt, src_soa)
+			src_data_a := types.soa_data_current(tt, src_soa)
 			if li_a < len(src_data_a.fields) { src_col_off = src_data_a.fields[li_a].offset }
 			mov_r64_m64(e, .RAX, .RBP, -i32(src_temp) + i32(src_col_off))
 			mov_r64_r64(e, .RDX, src_idx_reg)

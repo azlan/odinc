@@ -11520,6 +11520,44 @@ main :: proc() -> int {
 	return 42
 }'
 
+# An #soa type first built while its element type was incomplete keeps a
+# column layout and size from the partial element; the final layout must
+# count every column and feed dependent struct sizes.
+build_and_run soa_recursive_layout 42 'package main
+import "base:runtime"
+_ :: runtime
+A :: struct { b: #soa[dynamic]B }
+B :: struct { a: A, v: f64 }
+main :: proc() -> int {
+	if size_of(A) != 48 { return 1 }
+	if size_of(B) != 56 { return 2 }
+	a: A
+	resize(&a.b, 2)
+	resize(&a.b, 4)
+	if len(a.b) != 4 { return 3 }
+	if len(a.b.a) != 4 || len(a.b.v) != 4 { return 4 }
+	return 42
+}'
+
+# type_soa_field_sizes has one entry per column, `#soa_split` fields and
+# array elements expanded.
+build_and_run soa_field_sizes_split 42 'package main
+import "base:intrinsics"
+Split_Vec :: struct { x, y, z: f32 }
+Split_Particle :: struct {
+	#soa_split pos: Split_Vec,
+	#soa_split col: [4]u8,
+	mass: f32,
+	id: int,
+}
+main :: proc() -> int {
+	got := intrinsics.type_soa_field_sizes(#soa[]Split_Particle)^
+	want := [9]int{4, 4, 4, 1, 1, 1, 1, 4, 8}
+	if got != want { return 1 }
+	if len(intrinsics.type_soa_field_sizes(#soa[dynamic]Split_Particle)^) != 9 { return 2 }
+	return 42
+}'
+
 # `#unroll(N)` third loop variable `lane`: the iteration index within the
 # unroll group, i.e. index % N (the oracle's observable value for both the
 # default tail=.Loop and tail=.Unrolled).
