@@ -13711,6 +13711,752 @@ main :: proc() -> int {
 	return 42
 }'
 
+# type_hasher_proc values are pinned against the official compiler: the
+# generated per-type hasher helpers must reproduce the reference's
+# lb_hasher_proc_for_type exactly - default_hasher_fixed over raw bytes for
+# simple-compare types (padding included), per-field structs, tag-switched
+# unions (nil leaves the seed), per-element arrays/SIMD vectors/matrices,
+# f16/f32 widened to f64, f64-normalized complex/quaternion components,
+# cstring NUL scans and UTF-16 string lengths.
+build_and_run_output type_hasher_oracle_values 0 $'i8                    |0|6052b361e92bc811
+i8                    |1|20b56cf48c0ca2d8
+i8                    |12345|525732f2881b7c0d
+i8                    |3735928559|428b43ded051c6ae
+i8                    |18446744073709551615|7e82024dd2a3f481
+i16                   |0|0cb413164dc1cf50
+i16                   |1|4d1c4884ae24a108
+i16                   |12345|6d5bc6d1d1bb2570
+i16                   |3735928559|7c6c6b5568465b4a
+i16                   |18446744073709551615|0d0562540dba1020
+i32                   |0|20a1da1e43709b4b
+i32                   |1|607912b3665de581
+i32                   |12345|660efa56c6d4491c
+i32                   |3735928559|6dd859d05f00df56
+i32                   |18446744073709551615|2111dbc01b7ac24b
+i64                   |0|7dab9f7900b2afba
+i64                   |1|3d13d8d4e5578573
+i64                   |12345|3dc8c58f3bd553a6
+i64                   |3735928559|43c2c0a625641a2d
+i64                   |18446744073709551615|7d281e75da8b2fba
+i128                  |0|4cb6c20f20d1a3a9
+i128                  |1|0f1e9b9a47be8950
+i128                  |12345|395c96e0959f2f8b
+i128                  |3735928559|3c0bd78cfb6cd03f
+i128                  |18446744073709551615|4e46d36faaa5b308
+u8                    |0|336b55dbed607b9e
+u8                    |1|70c31c4e08849e27
+u8                    |12345|729835e4691cfb4d
+u8                    |3735928559|2d58587d9c7b5aa2
+u8                    |18446744073709551615|324a459be17e7b1e
+u16                   |0|25d85293d7cc922f
+u16                   |1|64319b66c8d3ac96
+u16                   |12345|69e105ee79bae5fc
+u16                   |3735928559|41311769f8be31f3
+u16                   |18446744073709551615|259960db272ecace
+u32                   |0|11050577cf616a12
+u32                   |1|51adcdc2e28a40cb
+u32                   |12345|430f87c0ee91fed8
+u32                   |3735928559|3535492c45e40a95
+u32                   |18446744073709551615|125276778e6d6a8d
+u64                   |0|7f66615e6ccb435c
+u64                   |1|300ea8ed4fd02914
+u64                   |12345|3ed381171028148b
+u64                   |3735928559|00e8274eb22ccbb2
+u64                   |18446744073709551615|7f75700072eb335c
+u128                  |0|3fdaeba1db71cfef
+u128                  |1|7e825316f86a21b6
+u128                  |12345|6c246d10fc418313
+u128                  |3735928559|70e1fdd2a9a88b99
+u128                  |18446744073709551615|3fda0b841b4d0fce
+int                   |0|0c5f12bf4cfba483
+int                   |1|4f275bcc6b9f4e49
+int                   |12345|174d8f62c32e1f8e
+int                   |3735928559|5d6acbcfb21a886b
+int                   |18446744073709551615|0f1fe2bc8ee3b2f3
+uint                  |0|2f2c531708ed9556
+uint                  |1|6ccb9b826bf2b31e
+uint                  |12345|5929dd84679e71a3
+uint                  |3735928559|7ec4b70c6043998e
+uint                  |18446744073709551615|2e2c5cc746edc667
+uintptr               |0|0d46143bb9535ab3
+uintptr               |1|4dbe5d8cddb67f7a
+uintptr               |12345|6b4a244aa62fb68a
+uintptr               |3735928559|643c64d66e2df92f
+uintptr               |18446744073709551615|0196a543bd2b6223
+rune                  |0|711ab58b525d4ade
+rune                  |1|30b27a164db1a116
+rune                  |12345|24e25a8ae4aa6adb
+rune                  |3735928559|4412f82a3052a837
+rune                  |18446744073709551615|705a01e3a89c84de
+bool-true             |0|6f47b8674ae59dc2
+bool-true             |1|2faff0caa600b81a
+bool-true             |12345|2dfa982cc688c5ad
+bool-true             |3735928559|0397854e57036672
+bool-true             |18446744073709551615|6f943b870cf159d2
+bool-false            |0|2035e2cc637f5704
+bool-false            |1|615a395f4058ad5d
+bool-false            |12345|0fbff42f15fc9896
+bool-false            |3735928559|19f518217955e26d
+bool-false            |18446744073709551615|2325f2ab7a7f6494
+enum                  |0|6f47b8674ae59dc2
+enum                  |1|2faff0caa600b81a
+enum                  |12345|2dfa982cc688c5ad
+enum                  |3735928559|0397854e57036672
+enum                  |18446744073709551615|6f943b870cf159d2
+enum-signed           |0|5111e25fec837f85
+enum-signed           |1|10b9baaa0fac11cf
+enum-signed           |12345|1ef5534796d0c637
+enum-signed           |3735928559|6340259a5d2cd3e5
+enum-signed           |18446744073709551615|5061f31ff24b7e35
+bit_set               |0|43251dcc2f92cb55
+bit_set               |1|038d65510af7e463
+bit_set               |12345|519638c691f4685c
+bit_set               |3735928559|11ecb6c7ea9b3562
+bit_set               |18446744073709551615|4236dde22fe88225
+bit_field             |0|168223fa2d2b953c
+bit_field             |1|5529db0d49d4f384
+bit_field             |12345|42f9bafae2fecd79
+bit_field             |3735928559|1955f512a97d26ce
+bit_field             |18446744073709551615|177dd3f40d23e1bc
+ptr-nil               |0|05afd15bdbf2ba21
+ptr-nil               |1|44f789c8f8999c6b
+ptr-nil               |12345|4f3215b7fcee72cb
+ptr-nil               |3735928559|55ef96cce111285d
+ptr-nil               |18446744073709551615|050fc05a1bfc82b1
+f16-1.5               |0|29bff95e340963aa
+f16-1.5               |1|68d700c311659962
+f16-1.5               |12345|603ef11f272f5cc4
+f16-1.5               |3735928559|7a4c56142819428a
+f16-1.5               |18446744073709551615|293ff850364e732a
+f16-subnormal         |0|6aa6899df79fd92e
+f16-subnormal         |1|2a0e402a0aa2f367
+f16-subnormal         |12345|04a00a2c16cf1518
+f16-subnormal         |3735928559|4d74e5565af9e879
+f16-subnormal         |18446744073709551615|6c15299df05f1d8e
+f16-negzero           |0|05afd15bdbf2ba21
+f16-negzero           |1|44f789c8f8999c6b
+f16-negzero           |12345|4f3215b7fcee72cb
+f16-negzero           |3735928559|55ef96cce111285d
+f16-negzero           |18446744073709551615|050fc05a1bfc82b1
+f16-nan               |0|163876296586fbf5
+f16-nan               |1|69c0cec400ade52f
+f16-nan               |12345|6b37e53ea33530f9
+f16-nan               |3735928559|6e5e555cc5bdb702
+f16-nan               |18446744073709551615|28b8875165b003e5
+f16-inf               |0|21ac52e31338c60c
+f16-inf               |1|5ef41a4c7057dc44
+f16-inf               |12345|7fa0a2b20abc4b04
+f16-inf               |3735928559|5242eeec95c9dc48
+f16-inf               |18446744073709551615|212b24fb6b2286ad
+f32-1.5               |0|29bff95e340963aa
+f32-1.5               |1|68d700c311659962
+f32-1.5               |12345|603ef11f272f5cc4
+f32-1.5               |3735928559|7a4c56142819428a
+f32-1.5               |18446744073709551615|293ff850364e732a
+f32-negzero           |0|05afd15bdbf2ba21
+f32-negzero           |1|44f789c8f8999c6b
+f32-negzero           |12345|4f3215b7fcee72cb
+f32-negzero           |3735928559|55ef96cce111285d
+f32-negzero           |18446744073709551615|050fc05a1bfc82b1
+f32-zero              |0|05afd15bdbf2ba21
+f32-zero              |1|44f789c8f8999c6b
+f32-zero              |12345|4f3215b7fcee72cb
+f32-zero              |3735928559|55ef96cce111285d
+f32-zero              |18446744073709551615|050fc05a1bfc82b1
+f32-nan               |0|33d2e10c5c522640
+f32-nan               |1|7c0a289141bdc988
+f32-nan               |12345|7d435de98a3a87cd
+f32-nan               |3735928559|669c15db298bf978
+f32-nan               |18446744073709551615|3ba2f06e5e98d750
+f32-inf               |0|21ac52e31338c60c
+f32-inf               |1|5ef41a4c7057dc44
+f32-inf               |12345|7fa0a2b20abc4b04
+f32-inf               |3735928559|5242eeec95c9dc48
+f32-inf               |18446744073709551615|212b24fb6b2286ad
+f64-1.5               |0|29bff95e340963aa
+f64-1.5               |1|68d700c311659962
+f64-1.5               |12345|603ef11f272f5cc4
+f64-1.5               |3735928559|7a4c56142819428a
+f64-1.5               |18446744073709551615|293ff850364e732a
+f64-negzero           |0|05afd15bdbf2ba21
+f64-negzero           |1|44f789c8f8999c6b
+f64-negzero           |12345|4f3215b7fcee72cb
+f64-negzero           |3735928559|55ef96cce111285d
+f64-negzero           |18446744073709551615|050fc05a1bfc82b1
+f64-zero              |0|05afd15bdbf2ba21
+f64-zero              |1|44f789c8f8999c6b
+f64-zero              |12345|4f3215b7fcee72cb
+f64-zero              |3735928559|55ef96cce111285d
+f64-zero              |18446744073709551615|050fc05a1bfc82b1
+f64-nan               |0|1ffe51550d4e55be
+f64-nan               |1|50a616b8686b7e07
+f64-nan               |12345|3060871588c5125e
+f64-nan               |3735928559|33ca97c54b06f8db
+f64-nan               |18446744073709551615|1fff20912e8c013e
+f64-inf               |0|21ac52e31338c60c
+f64-inf               |1|5ef41a4c7057dc44
+f64-inf               |12345|7fa0a2b20abc4b04
+f64-inf               |3735928559|5242eeec95c9dc48
+f64-inf               |18446744073709551615|212b24fb6b2286ad
+f64-neginf            |0|660786fae039d08b
+f64-neginf            |1|21dfce55831d2a41
+f64-neginf            |12345|1baa55f22a694019
+f64-neginf            |3735928559|750df54dc963b4a8
+f64-neginf            |18446744073709551615|617716e0e6300c0b
+string-0              |0|0000000000000001
+string-0              |1|3f58476d1ce4e5b9
+string-0              |12345|280c5cb65a09f23a
+string-0              |3735928559|0c38b0352e46aef8
+string-0              |18446744073709551615|7fffffffffffffff
+string-1              |0|373cf51ad3092844
+string-1              |1|74d44cafb0ec16fd
+string-1              |12345|7993c8a6bc3d005c
+string-1              |3735928559|21522dd17db51822
+string-1              |18446744073709551615|37bee61b1bc5acb4
+string-2              |0|329c1fed5a51fbaa
+string-2              |1|73645753bf4ce1f3
+string-2              |12345|6d9088f818c43c54
+string-2              |3735928559|022c636706bf8306
+string-2              |18446744073709551615|34dc9fc09c69fc09
+string-3              |0|7925c63fa93e8cc2
+string-3              |1|387d8eaaca11928b
+string-3              |12345|272637e880b9f67b
+string-3              |3735928559|4233df14415ee7b4
+string-3              |18446744073709551615|76d9b73fa14042d2
+string-4              |0|6010615d38994904
+string-4              |1|20e89ac8147462bd
+string-4              |12345|058e57f84a17a2aa
+string-4              |3735928559|6f6f2166a325476e
+string-4              |18446744073709551615|61609090c64572f4
+string-5              |0|4f869776d4723050
+string-5              |1|0f2e5cc3336d0a18
+string-5              |12345|6a10a19306f0f941
+string-5              |3735928559|61ab0e6220b4a305
+string-5              |18446744073709551615|4c76e47416482c60
+string-6              |0|1f4d0c6ccf99338c
+string-6              |1|5ef6c4f9ab725555
+string-6              |12345|0c019e0d4272f9a3
+string-6              |3735928559|33741dc101522950
+string-6              |18446744073709551615|1fae8d0a8c56ab2f
+string-7              |0|24dbd51ac54c293b
+string-7              |1|6b001d8de0293765
+string-7              |12345|1c5b4fbdec6212a9
+string-7              |3735928559|71deb3118682033b
+string-7              |18446744073709551615|251bc4d4896a2dbc
+string-8              |0|0264a65ac62a41c2
+string-8              |1|43cc1ecfe137ae0a
+string-8              |12345|571cfe337a2dbd31
+string-8              |3735928559|0df87f88312cf101
+string-8              |18446744073709551615|0375109cf7ac15d3
+string-9              |0|771d959254a215e6
+string-9              |1|37b54e3d33bf0fae
+string-9              |12345|5448f77ee614d6de
+string-9              |3735928559|38edb78dbc8402bd
+string-9              |18446744073709551615|76dd09a8169be9d6
+string-10             |0|7972752a80c93246
+string-10             |1|39da0e9fbfd65c0e
+string-10             |12345|1776655de84e94df
+string-10             |3735928559|0d001c3c0a0c28d6
+string-10             |18446744073709551615|796364ccda812376
+string-11             |0|214b8ea639bc27e6
+string-11             |1|6012360b1c87c22e
+string-11             |12345|08b97a6d85489b54
+string-11             |3735928559|794f7b176069c3af
+string-11             |18446744073709551615|220b0840bd3a37d6
+cstring-0             |0|0000000000000001
+cstring-0             |1|3f58476d1ce4e5b9
+cstring-0             |12345|280c5cb65a09f23a
+cstring-0             |3735928559|0c38b0352e46aef8
+cstring-0             |18446744073709551615|7fffffffffffffff
+cstring-1             |0|373cf51ad3092844
+cstring-1             |1|74d44cafb0ec16fd
+cstring-1             |12345|7993c8a6bc3d005c
+cstring-1             |3735928559|21522dd17db51822
+cstring-1             |18446744073709551615|37bee61b1bc5acb4
+cstring-2             |0|329c1fed5a51fbaa
+cstring-2             |1|73645753bf4ce1f3
+cstring-2             |12345|6d9088f818c43c54
+cstring-2             |3735928559|022c636706bf8306
+cstring-2             |18446744073709551615|34dc9fc09c69fc09
+cstring-3             |0|7925c63fa93e8cc2
+cstring-3             |1|387d8eaaca11928b
+cstring-3             |12345|272637e880b9f67b
+cstring-3             |3735928559|4233df14415ee7b4
+cstring-3             |18446744073709551615|76d9b73fa14042d2
+cstring-4             |0|6010615d38994904
+cstring-4             |1|20e89ac8147462bd
+cstring-4             |12345|058e57f84a17a2aa
+cstring-4             |3735928559|6f6f2166a325476e
+cstring-4             |18446744073709551615|61609090c64572f4
+cstring-5             |0|4f869776d4723050
+cstring-5             |1|0f2e5cc3336d0a18
+cstring-5             |12345|6a10a19306f0f941
+cstring-5             |3735928559|61ab0e6220b4a305
+cstring-5             |18446744073709551615|4c76e47416482c60
+cstring-6             |0|24dbd51ac54c293b
+cstring-6             |1|6b001d8de0293765
+cstring-6             |12345|1c5b4fbdec6212a9
+cstring-6             |3735928559|71deb3118682033b
+cstring-6             |18446744073709551615|251bc4d4896a2dbc
+cstring-7             |0|0264a65ac62a41c2
+cstring-7             |1|43cc1ecfe137ae0a
+cstring-7             |12345|571cfe337a2dbd31
+cstring-7             |3735928559|0df87f88312cf101
+cstring-7             |18446744073709551615|0375109cf7ac15d3
+cstring-8             |0|7972752a80c93246
+cstring-8             |1|39da0e9fbfd65c0e
+cstring-8             |12345|1776655de84e94df
+cstring-8             |3735928559|0d001c3c0a0c28d6
+cstring-8             |18446744073709551615|796364ccda812376
+cstring-nil           |0|0000000000000001
+cstring-nil           |1|3f58476d1ce4e5b9
+cstring-nil           |12345|280c5cb65a09f23a
+cstring-nil           |3735928559|0c38b0352e46aef8
+cstring-nil           |18446744073709551615|7fffffffffffffff
+string16              |0|3b09e8da90331c86
+string16              |1|7a515028731c36ce
+string16              |12345|7766b1a0c22289d0
+string16              |3735928559|0d160738a6ea4d33
+string16              |18446744073709551615|3449ead057bad917
+string16-empty        |0|0000000000000001
+string16-empty        |1|3f58476d1ce4e5b9
+string16-empty        |12345|280c5cb65a09f23a
+string16-empty        |3735928559|0c38b0352e46aef8
+string16-empty        |18446744073709551615|7fffffffffffffff
+string16-long         |0|347ac8ba66c048bd
+string16-long         |1|73121117432552e3
+string16-long         |12345|07c2b69fd27d221d
+string16-long         |3735928559|1e7783196272bb53
+string16-long         |18446744073709551615|357ac8bb94be043a
+cstring16             |0|3b09e8da90331c86
+cstring16             |1|7a515028731c36ce
+cstring16             |12345|7766b1a0c22289d0
+cstring16             |3735928559|0d160738a6ea4d33
+cstring16             |18446744073709551615|3449ead057bad917
+cstring16-empty       |0|0000000000000001
+cstring16-empty       |1|3f58476d1ce4e5b9
+cstring16-empty       |12345|280c5cb65a09f23a
+cstring16-empty       |3735928559|0c38b0352e46aef8
+cstring16-empty       |18446744073709551615|7fffffffffffffff
+array-4-u8            |0|58ce834ba360499d
+array-4-u8            |1|1b313ad8867f73d4
+array-4-u8            |12345|321874c883c596b7
+array-4-u8            |3735928559|6ff4068c424b3a5a
+array-4-u8            |18446744073709551615|5b0e7070235a0c1d
+array-3-i32           |0|39c3246e06efb156
+array-3-i32           |1|796b9c831bc4db1e
+array-3-i32           |12345|5014ce93270a37e9
+array-3-i32           |3735928559|0e9b6964fe88a8b2
+array-3-i32           |18446744073709551615|4533954840efbc47
+array-3-f32           |0|6f6d84d76af3b0ed
+array-3-f32           |1|0ab2588a213eee54
+array-3-f32           |12345|572fce657806f080
+array-3-f32           |3735928559|015e9a1888255462
+array-3-f32           |18446744073709551615|1740430b8a714e2d
+array-2-padded        |0|233eff53e2eff623
+array-2-padded        |1|639738fec600d1e9
+array-2-padded        |12345|59daae5b2f5c7fb1
+array-2-padded        |3735928559|2d8aab0425fe8d80
+array-2-padded        |18446744073709551615|223cf06bdaeff7b3
+array-2-f64           |0|307784ab7ac30f6f
+array-2-f64           |1|69d383480cdb117d
+array-2-f64           |12345|7c5bc126643ffc41
+array-2-f64           |3735928559|2e1be548ab998e18
+array-2-f64           |18446744073709551615|70f3566f9fdf2bc3
+padded                |0|1e15ff21303a7f85
+padded                |1|5ebda6541727594f
+padded                |12345|75e4e8a4139e859a
+padded                |3735928559|4eb69e3f500bd1d5
+padded                |18446744073709551615|1fc9fc054a3c7ff6
+padded-zero           |0|0a1d52b6fe6e7284
+padded-zero           |1|4b652b041a894c3d
+padded-zero           |12345|757075b08189807e
+padded-zero           |3735928559|0ced581ca5e3d700
+padded-zero           |18446744073709551615|04d242c4f0688374
+padded-raw-zero       |0|0a1d52b6fe6e7284
+padded-raw-zero       |1|4b652b041a894c3d
+padded-raw-zero       |12345|757075b08189807e
+padded-raw-zero       |3735928559|0ced581ca5e3d700
+padded-raw-zero       |18446744073709551615|04d242c4f0688374
+padded-raw-nonzero    |0|66dd48fa5b98d80e
+padded-raw-nonzero    |1|2765f00f7e8736c7
+padded-raw-nonzero    |12345|3886333f44e07b21
+padded-raw-nonzero    |3735928559|7618e2c985d1ec2d
+padded-raw-nonzero    |18446744073709551615|669d46c01c52dcee
+nested                |0|138da8ab2a5f1783
+nested                |1|0881d0219d016f5d
+nested                |12345|39b9d09776560fac
+nested                |3735928559|49b18021422375ac
+nested                |18446744073709551615|76b7f096f10bf4f9
+strfloat              |0|6df90af5f2c23a35
+strfloat              |1|743ba9a7d1d02857
+strfloat              |12345|7fd721e0dcf8dd0d
+strfloat              |3735928559|783d8ff7b50e207f
+strfloat              |18446744073709551615|01c1c4be148e1392
+zero-field-struct     |0|5cf9596b554c4d5f
+zero-field-struct     |1|1d91209849a72b11
+zero-field-struct     |12345|28d6ac9135965846
+zero-field-struct     |3735928559|1ad880070ed81524
+zero-field-struct     |18446744073709551615|5cf85a40916d8e5f
+zero-field-nonsimple  |0|4105aadbca372aba
+zero-field-nonsimple  |1|211d2f66bf50ff0e
+zero-field-nonsimple  |12345|0b1c8daa8ce4d3ed
+zero-field-nonsimple  |3735928559|2ed4b326045ece04
+zero-field-nonsimple  |18446744073709551615|1a49577017f9218e
+cstring-struct        |0|313f2b1de461f77f
+cstring-struct        |1|2a5b1204830e83bf
+cstring-struct        |12345|29ebb2010b313cbb
+cstring-struct        |3735928559|333e4aff66a50b87
+cstring-struct        |18446744073709551615|493f511c61363cb5
+distinct-padded       |0|33add4f72e19d31c
+distinct-padded       |1|73159d643172b945
+distinct-padded       |12345|53dc02b7d180ddfc
+distinct-padded       |3735928559|6f199114f8e5415d
+distinct-padded       |18446744073709551615|3b29e6e7a841289c
+union-nil             |0|0000000000000000
+union-nil             |1|0000000000000001
+union-nil             |12345|0000000000003039
+union-nil             |3735928559|00000000deadbeef
+union-nil             |18446744073709551615|ffffffffffffffff
+union-i32             |0|5cf9596b554c4d5f
+union-i32             |1|1d91209849a72b11
+union-i32             |12345|28d6ac9135965846
+union-i32             |3735928559|1ad880070ed81524
+union-i32             |18446744073709551615|5cf85a40916d8e5f
+union-string          |0|38f6119d797e0324
+union-string          |1|784fd92e5d9939ec
+union-string          |12345|1703b4671f4bcd42
+union-string          |3735928559|462fd81ce332bad4
+union-string          |18446744073709551615|3ec7819a8579cbb4
+union-f64-negzero     |0|05afd15bdbf2ba21
+union-f64-negzero     |1|44f789c8f8999c6b
+union-f64-negzero     |12345|4f3215b7fcee72cb
+union-f64-negzero     |3735928559|55ef96cce111285d
+union-f64-negzero     |18446744073709551615|050fc05a1bfc82b1
+union1-nil            |0|05afd15bdbf2ba21
+union1-nil            |1|44f789c8f8999c6b
+union1-nil            |12345|4f3215b7fcee72cb
+union1-nil            |3735928559|55ef96cce111285d
+union1-nil            |18446744073709551615|050fc05a1bfc82b1
+union1-i32            |0|4b41e61f03190cb9
+union1-i32            |1|0cfa3eac200216e3
+union1-i32            |12345|0db34b636e819c34
+union1-i32            |3735928559|6ef77699d0769b2d
+union1-i32            |18446744073709551615|4a11f7dfdb51cb39
+union-ptr-nil         |0|05afd15bdbf2ba21
+union-ptr-nil         |1|44f789c8f8999c6b
+union-ptr-nil         |12345|4f3215b7fcee72cb
+union-ptr-nil         |3735928559|55ef96cce111285d
+union-ptr-nil         |18446744073709551615|050fc05a1bfc82b1
+union-ptr-target      |0|05afd15bdbf2ba21
+union-ptr-target      |1|44f789c8f8999c6b
+union-ptr-target      |12345|4f3215b7fcee72cb
+union-ptr-target      |3735928559|55ef96cce111285d
+union-ptr-target      |18446744073709551615|050fc05a1bfc82b1
+union-f32-negzero     |0|05afd15bdbf2ba21
+union-f32-negzero     |1|44f789c8f8999c6b
+union-f32-negzero     |12345|4f3215b7fcee72cb
+union-f32-negzero     |3735928559|55ef96cce111285d
+union-f32-negzero     |18446744073709551615|050fc05a1bfc82b1
+union-f32-i32         |0|71028b50cdfc1ab1
+union-f32-i32         |1|307ac3c5d2d97f6f
+union-f32-i32         |12345|51ae2afb9f31a47f
+union-f32-i32         |3735928559|458a740bfea533de
+union-f32-i32         |18446744073709551615|76d114150dfe5a41
+union-f32-struct      |0|58ef55f9002a26e1
+union-f32-struct      |1|1b879d6a23113ca8
+union-f32-struct      |12345|32de4f7a2f479b67
+union-f32-struct      |3735928559|55b8e1344f8b53cb
+union-f32-struct      |18446744073709551615|5a90a5e14fa02491
+union-shared-nil      |0|0000000000000000
+union-shared-nil      |1|0000000000000001
+union-shared-nil      |12345|0000000000003039
+union-shared-nil      |3735928559|00000000deadbeef
+union-shared-nil      |18446744073709551615|ffffffffffffffff
+union-shared-ptr      |0|0000000000000000
+union-shared-ptr      |1|0000000000000001
+union-shared-ptr      |12345|0000000000003039
+union-shared-ptr      |3735928559|00000000deadbeef
+union-shared-ptr      |18446744073709551615|ffffffffffffffff
+union-nested-struct   |0|7433736df2450f8c
+union-nested-struct   |1|3b2c1bc7eecd626a
+union-nested-struct   |12345|1b05408fad08d9fd
+union-nested-struct   |3735928559|131af47bc8e211e6
+union-nested-struct   |18446744073709551615|7f4bda1af2f30c46
+complex32             |0|3814c9808f3546f1
+complex32             |1|3d20a4ff2219c33f
+complex32             |12345|1262db539ebd9eed
+complex32             |3735928559|563d90d1a004e592
+complex32             |18446744073709551615|72fdfd54f52836e5
+complex64             |0|3814c9808f3546f1
+complex64             |1|3d20a4ff2219c33f
+complex64             |12345|1262db539ebd9eed
+complex64             |3735928559|563d90d1a004e592
+complex64             |18446744073709551615|72fdfd54f52836e5
+complex128-negzero    |0|307784ab7ac30f6f
+complex128-negzero    |1|69d383480cdb117d
+complex128-negzero    |12345|7c5bc126643ffc41
+complex128-negzero    |3735928559|2e1be548ab998e18
+complex128-negzero    |18446744073709551615|70f3566f9fdf2bc3
+quaternion64          |0|25bda3004b46a6f3
+quaternion64          |1|5ba1bc94ca974b61
+quaternion64          |12345|143f8e1b846ec960
+quaternion64          |3735928559|3769f22a5d9e2cd3
+quaternion64          |18446744073709551615|2c96df89aeb7f831
+quaternion128         |0|66e05d4cb588fb4d
+quaternion128         |1|673386968aa54f62
+quaternion128         |12345|24442c1b6fd4c7fb
+quaternion128         |3735928559|018d671c1374600a
+quaternion128         |18446744073709551615|1d94d34e3099ffd9
+quaternion256         |0|66e05d4cb588fb4d
+quaternion256         |1|673386968aa54f62
+quaternion256         |12345|24442c1b6fd4c7fb
+quaternion256         |3735928559|018d671c1374600a
+quaternion256         |18446744073709551615|1d94d34e3099ffd9
+simd4-f32             |0|568e78aae3371c54
+simd4-f32             |1|1053f46dfcbbad7e
+simd4-f32             |12345|5ee4166b0ba28d4d
+simd4-f32             |3735928559|177bdc868488a4cb
+simd4-f32             |18446744073709551615|36fe197ac02dd4ee
+simd2-f64             |0|307784ab7ac30f6f
+simd2-f64             |1|69d383480cdb117d
+simd2-f64             |12345|7c5bc126643ffc41
+simd2-f64             |3735928559|2e1be548ab998e18
+simd2-f64             |18446744073709551615|70f3566f9fdf2bc3
+simd4-i32             |0|4b8a3f703b33ffd1
+simd4-i32             |1|0a52e7ddd81e05a7
+simd4-i32             |12345|75ef8e784142772f
+simd4-i32             |3735928559|0c036a5d42d2133a
+simd4-i32             |18446744073709551615|484abf6e32bbffc1
+simd2-f16             |0|307784ab7ac30f6f
+simd2-f16             |1|69d383480cdb117d
+simd2-f16             |12345|7c5bc126643ffc41
+simd2-f16             |3735928559|2e1be548ab998e18
+simd2-f16             |18446744073709551615|70f3566f9fdf2bc3
+matrix-2x3-f32        |0|3b76b6d343118bc7
+matrix-2x3-f32        |1|41224de06625cee4
+matrix-2x3-f32        |12345|7ae55cb15f6cdc3a
+matrix-2x3-f32        |3735928559|23ed88801fe9350b
+matrix-2x3-f32        |18446744073709551615|2b9e9dbff800cc34
+matrix-2x2-f64        |0|48b515dd2e48ae2c
+matrix-2x2-f64        |1|63de657fef734b7d
+matrix-2x2-f64        |12345|759930255277ec42
+matrix-2x2-f64        |3735928559|0f4f19488e3ac708
+matrix-2x2-f64        |18446744073709551615|33695bce3d2ddcaa
+matrix-3x2-f64        |0|4a6b1f001e06daca
+matrix-3x2-f64        |1|7cbbd9c32f5d65a6
+matrix-3x2-f64        |12345|002a8c3d80a68e3e
+matrix-3x2-f64        |3735928559|08c9f6a0860bab71
+matrix-3x2-f64        |18446744073709551615|2d7294f9a44a5f5f
+matrix-rowmajor-f32   |0|4c971ac0610972fd
+matrix-rowmajor-f32   |1|7331b6d4069e3893
+matrix-rowmajor-f32   |12345|6cad807c58ab6588
+matrix-rowmajor-f32   |3735928559|5d79920939e110aa
+matrix-rowmajor-f32   |18446744073709551615|60a527039d5796ce
+distinct-int          |0|7aab66e15d674a5c
+distinct-int          |1|3df0be527e485094
+distinct-int          |12345|41c35ec6c1667d68
+distinct-int          |3735928559|57bb5b1303a96a90
+distinct-int          |18446744073709551615|782b78891d67025c
+distinct-string       |0|11de0b909949d676
+distinct-string       |1|5176b303bc52fc2f
+distinct-string       |12345|51b94e5a86d78262
+distinct-string       |3735928559|1561a2daefc07856
+distinct-string       |18446744073709551615|121d6b96d135e669' 'package main
+
+import "core:fmt"
+import "core:math"
+import "base:intrinsics"
+
+// Hash-value parity battery for intrinsics.type_hasher_proc: every value is
+// hashed with several seeds and printed as name|seed|hash. The same program is
+// built with the official compiler and with odinc; the outputs must match
+// line for line. Values are chosen so each hasher rule is exercised:
+// branch-covering string lengths, padded and nested structs, unions (nil,
+// each variant, maybe-pointer, #shared_nil), arrays, SIMD vectors, matrices,
+// complex/quaternion components, f16/f32 widening, signed zeros and NaNs.
+//
+// typeid is deliberately absent: the numeric typeid values are internal to
+// each compiler, so hashing them would measure the id assignment, not the
+// hasher.
+
+seeds := []uintptr{0, 1, 12345, 0xdead_beef, max(uintptr)}
+
+show :: proc(name: string, ptr: ^$T) {
+	hasher := intrinsics.type_hasher_proc(T)
+	for seed in seeds {
+		h := hasher(rawptr(ptr), seed)
+		fmt.printf("%-22s|%d|%016x\n", name, seed, u64(h))
+	}
+}
+
+Color :: enum u8 { Red, Green, Blue }
+Signed :: enum i16 { Neg = -5, Zero = 0, Pos = 7 }
+Flag :: enum u8 { A, B, C }
+Flags :: bit_set[Flag; u8]
+
+Padded :: struct { a: u8, b: u32, c: u16 }
+Nested :: struct { p: Padded, s: string, f: f32, g: f64 }
+StrFloat :: struct { s: string, f32v: f32, f64v: f64 }
+Empty :: struct {}
+ZField :: struct { e: Empty, x: i32 }
+ZStr :: struct { s: string, e: Empty, x: i32 }
+CStr_Struct :: struct { c: cstring, x: u16 }
+Packed :: bit_field u16 { a: i32 | 3, b: bool | 1, c: u8 | 4 }
+
+U :: union { i32, string, f64 }
+U1 :: union { i32 }
+UPtr :: union { ^int }
+UF32 :: union { f32, i32, Padded }
+UShared :: union #shared_nil { ^int, ^f32 }
+UNested :: struct { u: U, s: string }
+
+Distinct_Int :: distinct i32
+Distinct_Str :: distinct string
+Distinct_Padded :: distinct Padded
+
+main :: proc() {
+	// integers of every width
+	i8v := i8(-5);          show("i8", &i8v)
+	i16v := i16(-1234);     show("i16", &i16v)
+	i32v := i32(-123456);   show("i32", &i32v)
+	i64v := i64(-123456789); show("i64", &i64v)
+	i128v := i128(-123456789123456789); show("i128", &i128v)
+	u8v := u8(200);         show("u8", &u8v)
+	u16v := u16(65535);     show("u16", &u16v)
+	u32v := u32(4000000000); show("u32", &u32v)
+	u64v := u64(1 << 63 | 7); show("u64", &u64v)
+	u128v := u128(1) << 100 | 3; show("u128", &u128v)
+	intv := int(-42);      show("int", &intv)
+	uintv := uint(42);     show("uint", &uintv)
+	upv := uintptr(0x1234_5678); show("uintptr", &upv)
+	runev := rune(120);    show("rune", &runev)
+
+	// bool / enum / bit_set / bit_field
+	b := true;             show("bool-true", &b)
+	b = false;             show("bool-false", &b)
+	c := Color.Green;      show("enum", &c)
+	sg := Signed.Neg;      show("enum-signed", &sg)
+	fl := Flags{.A, .C};    show("bit_set", &fl)
+	pk := Packed{a = 3, b = true, c = 9}; show("bit_field", &pk)
+
+	// pointer values: only the stable nil pointer; a live address differs
+	pv: ^int
+	show("ptr-nil", &pv)
+
+	// floats
+	f16a := f16(1.5);      show("f16-1.5", &f16a)
+	f16b := f16(0.0001);    show("f16-subnormal", &f16b)
+	f16c := f16(-0.0);      show("f16-negzero", &f16c)
+	f16d := transmute(f16)u16(0x7e01); show("f16-nan", &f16d)
+	f16e := transmute(f16)u16(0x7c00); show("f16-inf", &f16e)
+	f32a := f32(1.5);      show("f32-1.5", &f32a)
+	f32b := f32(-0.0);     show("f32-negzero", &f32b)
+	f32c := f32(0.0);      show("f32-zero", &f32c)
+	f32d := transmute(f32)u32(0x7fc0_0001); show("f32-nan", &f32d)
+	f32e := f32(math.INF_F32); show("f32-inf", &f32e)
+	f64a := f64(1.5);      show("f64-1.5", &f64a)
+	f64b := f64(-0.0);     show("f64-negzero", &f64b)
+	f64c := f64(0.0);      show("f64-zero", &f64c)
+	f64d := transmute(f64)u64(0x7ff8_0000_0000_0001); show("f64-nan", &f64d)
+	f64e := f64(math.INF_F64); show("f64-inf", &f64e)
+	f64f := f64(-math.INF_F64); show("f64-neginf", &f64f)
+
+	// strings, cstrings: branch-covering lengths
+	strs := []string{"", "a", "ab", "abc", "abcd", "abcde", "abcdefg", "abcdefgh",
+		"abcdefghi", "0123456789abcde", "0123456789abcdef", "0123456789abcdefg"}
+	for s, i in strs {
+		name := fmt.tprintf("string-%d", i)
+		show(name, &strs[i])
+	}
+	cstrs := []cstring{"", "a", "ab", "abc", "abcd", "abcde", "abcdefgh", "abcdefghi", "0123456789abcdef"}
+	for s, i in cstrs {
+		name := fmt.tprintf("cstring-%d", i)
+		show(name, &cstrs[i])
+	}
+	nilcs: cstring
+	show("cstring-nil", &nilcs)
+
+	// string16 / cstring16
+	s16 := string16("abcdef")
+	show("string16", &s16)
+	s16b := string16("")
+	show("string16-empty", &s16b)
+	s16c := string16("0123456789abcdefg")
+	show("string16-long", &s16c)
+	cs16 := cstring16("abcdef")
+	show("cstring16", &cs16)
+	cs16b := cstring16("")
+	show("cstring16-empty", &cs16b)
+
+	// arrays
+	a1: [4]u8 = {1, 2, 3, 4};         show("array-4-u8", &a1)
+	a2: [3]i32 = {-1, 0, 1};          show("array-3-i32", &a2)
+	a3: [3]f32 = {1, -0.0, 2.5};      show("array-3-f32", &a3)
+	a4: [2]Padded = {{1, 2, 3}, {4, 5, 6}}; show("array-2-padded", &a4)
+	a5: [2]f64 = {1.5, -0.0};         show("array-2-f64", &a5)
+
+	// structs
+	pd := Padded{1, 0x11223344, 5};   show("padded", &pd)
+	pd0: Padded;                     show("padded-zero", &pd0)
+	bytes: [size_of(Padded)]u8
+	pd2 := transmute(Padded)bytes;    show("padded-raw-zero", &pd2)
+	fill := [size_of(Padded)]u8{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66}
+	pd3 := transmute(Padded)fill;     show("padded-raw-nonzero", &pd3)
+	n := Nested{{1, 2, 3}, "hi", 1.25, -0.0}; show("nested", &n)
+	sf := StrFloat{"abc", 1.5, 2.5};   show("strfloat", &sf)
+	zf := ZField{{}, 7};              show("zero-field-struct", &zf)
+	zs := ZStr{"xy", {}, 8};          show("zero-field-nonsimple", &zs)
+	css := CStr_Struct{"xyz", 9};     show("cstring-struct", &css)
+	dp := Distinct_Padded{7, 8, 9};   show("distinct-padded", &dp)
+
+	// unions
+	un: U
+	show("union-nil", &un)
+	un = i32(7);                     show("union-i32", &un)
+	un = "hello";                    show("union-string", &un)
+	un = f64(-0.0);                  show("union-f64-negzero", &un)
+	un1: U1
+	show("union1-nil", &un1)
+	un1 = i32(3);                    show("union1-i32", &un1)
+	up: UPtr
+	show("union-ptr-nil", &up)
+	upt: ^int
+	up = upt;                        show("union-ptr-target", &up)
+	uf := UF32(f32(-0.0));            show("union-f32-negzero", &uf)
+	uf = i32(5);                     show("union-f32-i32", &uf)
+	uf = Padded{1, 2, 3};             show("union-f32-struct", &uf)
+	us: UShared
+	show("union-shared-nil", &us)
+	us = upt;                        show("union-shared-ptr", &us)
+	unest := UNested{u = "in-union", s = "field"}; show("union-nested-struct", &unest)
+
+	// complex / quaternion
+	c32 := complex32(complex(f16(1.5), f16(2.5))); show("complex32", &c32)
+	c64 := complex64(complex(f32(1.5), f32(2.5))); show("complex64", &c64)
+	c128 := complex128(complex(1.5, -0.0));        show("complex128-negzero", &c128)
+	q64 := quaternion64(quaternion(imag = f16(2), jmag = f16(3), kmag = f16(4), real = f16(1)))
+	show("quaternion64", &q64)
+	q128 := quaternion128(quaternion(imag = f32(2.5), jmag = f32(3.5), kmag = f32(4.5), real = f32(1.5)))
+	show("quaternion128", &q128)
+	q256 := quaternion256(quaternion(imag = 2.5, jmag = 3.5, kmag = 4.5, real = 1.5))
+	show("quaternion256", &q256)
+
+	// SIMD / matrix
+	v1 := #simd[4]f32{1, -0.0, 3, 4};  show("simd4-f32", &v1)
+	v2 := #simd[2]f64{1.5, -0.0};      show("simd2-f64", &v2)
+	v3 := #simd[4]i32{1, 2, 3, 4};     show("simd4-i32", &v3)
+	v4 := #simd[2]f16{1.5, -0.0};      show("simd2-f16", &v4)
+	m1 := matrix[2, 3]f32{1, 2, 3, 4, 5, 6}; show("matrix-2x3-f32", &m1)
+	m2 := matrix[2, 2]f64{1.5, -0.0, 3.5, 4.5}; show("matrix-2x2-f64", &m2)
+	m3 := matrix[3, 2]f64{1, 2, 3, 4, 5, 6}; show("matrix-3x2-f64", &m3)
+	m4 := #row_major matrix[2, 3]f32{1, 2, 3, 4, 5, 6}; show("matrix-rowmajor-f32", &m4)
+
+	// distinct
+	di := Distinct_Int(-9);          show("distinct-int", &di)
+	ds := Distinct_Str("distinct!");  show("distinct-string", &ds)
+}'
+
 # A #load without an explicit type may not be the operand of cast/transmute:
 # the file would be read as the target type, so the reference requires the
 # type on the #load itself.
