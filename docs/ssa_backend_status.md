@@ -156,9 +156,12 @@ Covered operations (one-word `Int` and `Float` value classes):
 - `raw_data` of slices/strings/dynamic arrays/arrays, `abs` (float sign-bit
   clear, signed-integer select), `count_leading_zeros`/`count_trailing_zeros`
   (zero-masked bsr/bsf at the operand width), `len`/indexing/slicing of
-  dynamic arrays, and bit-set membership/`in` plus set literals for sets up
-  to 16 bytes (one-word sets work through a Bitcast to their storage
-  integer);
+  dynamic arrays, and bit sets of any width: membership/`in`, literals,
+  equality, subset orderings, union/intersection/difference/complement and
+  compound assignment. Sets up to 16 bytes are one/two integer words
+  (one-word sets work through a Bitcast to their storage integer); wider sets
+  are memory objects whose operations are word loops over the backing
+  storage;
 - union and `any` type switches (`switch v in u`) with per-case payload
   binding (value copy, blit for memory objects, address for ref bindings,
   whole-value default), type assertions `u.(T)` both aborting and as the
@@ -833,6 +836,57 @@ Validation: `src/ir` 38/38 (including the new
 allocators and compared with the direct emitter), and the full suite: e2e
 1181 passed, 1 failed - only the load-flaky bst 150 ms timing gate
 (373 ms on a loaded machine).
+**Wide bit sets: memory objects with word-loop operations.**
+
+- `ir.value_class` now maps a bit set larger than 16 bytes to `.Mem` (it
+  claimed `.Pair_Int` for every set over 8 bytes, which only fits 16-byte
+  sets): the value is the address of the backing storage, matching the direct
+  emitter's aggregate convention and the SysV MEMORY-class ABI that
+  `classify_arguments` already assigned to >16-byte sets. Parameters, returns
+  through the hidden result buffer, and by-value copies reuse the aggregate
+  paths (`proc_type_uses_sret` now classifies a wide set return like the
+  direct emitter).
+- New lowerings in `src/ir/lower.odin`, unrolled word loops over the backing
+  storage plus byte loops for a non-multiple-of-8 tail (the direct emitter
+  steps whole words only and overreads the object there):
+  - set literals: a zeroed object with each element's bit OR-ed in at
+    `byte = idx / 8`, `bit = idx % 8`; an element outside the storage uses a
+    clamped address and a zero mask, so the store never goes out of bounds;
+  - membership (`x in set` / `not_in`): a byte load with the index
+    bounds-checked against `size * 8`, exactly the direct emitter's wide `in`;
+  - `==`/`!=`: word equality (unused bits are zero on both sides);
+  - subset/superset orderings (`<`, `<=`, `>`, `>=`): `(x &~ y) == 0`, strict
+    forms also require inequality;
+  - union/intersection/symmetric difference/difference (`+`/`|`, `&`, binary
+    `~`, `-`/`&~`): per-word operations into a fresh object;
+  - complement (`~set`, which the frontend spells `!set` for bit sets too):
+    per-word not masked to the bits that name an element, mirroring the direct
+    emitter's `bitset_named_mask_lane` (enum members, or the contiguous range),
+    so `~Set{}` iterates exactly the named elements;
+  - compound assignment (`s |= x`, `s &= x`, `s ~= x`, `s -= x`): the binary
+    loop on the lhs address, then a copy back;
+  - nested aggregate equality (a wide set inside a struct/array/union) through
+    `lower_eq_mem_check`, and aggregate-to-aggregate conversions (a distinct
+    set retag) returning the same address;
+  - `for k in set` / `#reverse for k in set` need no dedicated lowering: sema
+    desugars them into an index loop with `not_in` tests.
+- Validation: the new `INTERP_CASES` program `wide_bit_set_ops` (48-byte enum
+  set with member gaps, 24-byte range-backed set with a lower bound, 20-byte
+  `[5]u32` set with a 4-byte tail) is interpreted, compared against the direct
+  emitter, and built with `-backend:ssa` under linear scan, the spill
+  reference and `-ssa-passes:off` with zero fallbacks; the e2e
+  `bit_set_wide_ssa` covers nested struct equality, `switch` on a wide set,
+  algebra, complement and compound assignment under SSA; the existing
+  `bit_set_wide_backing` case passes unchanged. `src/ir` 38/38,
+  `src/backend/x64` 89/89, full e2e green apart from the load-flaky bst timing
+  gate.
+- Pre-existing direct-emitter bugs found on the way (the SSA path is correct
+  and the e2e pins it): deep equality of a wide set nested in an aggregate
+  compares the two addresses instead of the storage, and `switch` on a wide
+  set always takes the default case. Out-of-range `in` also differs from the
+  official compiler: odinc returns false (bounds-checked), the oracle reads
+  past the object.
+
 **Overflow intrinsics (`overflow_add`/`overflow_sub`/`overflow_mul`).**
 
 - The checked node is `.Overflow_Op`: operands in `args`, `or_index`
