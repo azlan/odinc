@@ -1162,19 +1162,6 @@ main :: proc() -> int {
 			"utf-16",
 		},
 		{
-			"foreign_call",
-			`package main
-foreign import libc "system:c"
-foreign libc {
-	puts :: proc(s: cstring) -> i32 ---
-}
-main :: proc() -> int {
-	puts("hi")
-	return 0
-}`,
-			"foreign",
-		},
-		{
 			// No half arithmetic in the IR subset: f16 operations fall back
 			// instead of lowering to integer ops on the bit pattern.
 			"f16_arithmetic",
@@ -3115,6 +3102,47 @@ main :: proc() -> int {
 	c, d := f2(4)
 	if c != 4 || d != 8 { return 2 }
 	f(5)
+	return 42
+}`,
+	},
+	{
+		// Foreign (C) calls with scalar arguments and result: the callee has
+		// no code in the module, so the call displacement and the procedure
+		// address are external symbol references.
+		"foreign_call",
+		`package main
+foreign import libc "system:c"
+foreign libc {
+	strlen :: proc(s: cstring) -> uint ---
+	puts :: proc(s: cstring) -> i32 ---
+	memchr :: proc(p: rawptr, c: int, n: int) -> rawptr ---
+}
+main :: proc() -> int {
+	if strlen(cstring("hello")) != 5 { return 1 }
+	if puts("hi") < 0 { return 2 }
+	buf := [4]u8{'a', 'b', 'c', 'd'}
+	p := memchr(&buf[0], 'c', 4)
+	if p == nil { return 3 }
+	if memchr(&buf[0], 'z', 4) != nil { return 4 }
+	return 42
+}`,
+	},
+	{
+		// mem_copy / mem_move / mem_zero: forward copy, overlap-aware move
+		// (backward when the destination is above the source) and zero fill.
+		"mem_ops",
+		`package main
+main :: proc() -> int {
+	a: [8]u8 = {1, 2, 3, 4, 5, 6, 7, 8}
+	mem_move(&a[1], &a[0], 7)
+	if a[1] != 1 || a[7] != 7 { return 1 }
+	mem_move(&a[0], &a[2], 5)
+	if a[0] != 2 || a[4] != 6 { return 2 }
+	b: [8]u8
+	mem_copy(&b[0], &a[0], 8)
+	if b[3] != 5 { return 3 }
+	mem_zero(&b[0], 8)
+	if b[0] != 0 || b[7] != 0 { return 4 }
 	return 42
 }`,
 	},

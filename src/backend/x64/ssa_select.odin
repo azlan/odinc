@@ -1156,7 +1156,7 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		pi := int(inst.int_value)
-		if pi < 0 || pi >= len(s.m.program.procs) || s.m.program.procs[pi].is_foreign {
+		if pi < 0 || pi >= len(s.m.program.procs) {
 			sel_fail(s, "unsupported procedure address")
 			return
 		}
@@ -1254,6 +1254,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	}
 	callee_name := "<indirect>"
 	has_ctx := false
+	is_foreign := false
 	ret_type := types.VOID
 	param_count := 0
 	arg_types: []types.ID
@@ -1267,8 +1268,13 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		callee := &s.m.program.procs[callee_idx]
-		if callee.is_foreign || callee.is_asm || callee.is_stub {
+		if callee.is_asm || callee.is_stub || (callee.is_foreign && is_stub_runtime_foreign(callee)) {
 			sel_fail(s, fmt.aprintf("call to unsupported procedure kind (%s)", callee.name))
+			return
+		}
+		is_foreign = callee.is_foreign
+		if is_foreign && callee.is_variadic {
+			sel_fail(s, "foreign variadic call")
 			return
 		}
 		if len(callee.returns) > 1 && !has_out {
@@ -1317,7 +1323,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		sel_fail(s, "call argument count mismatch")
 		return
 	}
-	layout := classify_arguments(s.tt, ret_type, has_out, arg_types, has_ctx, false)
+	layout := classify_arguments(s.tt, ret_type, has_out, arg_types, has_ctx, is_foreign)
 	defer delete(layout.locations)
 	// Indirect calls with stack-passed aggregate arguments are emitted: the
 	// comparator call of the sort network (two stack aggregates) used to
@@ -1330,6 +1336,23 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	for at in arg_types {
 		if sel_kind(s, at) == .F16 || (aggregate_has_sseup(s.tt, at) && ir.value_class(s.tt, at) != .Vec128) {
 			sel_fail(s, "f16/SSEUP call argument")
+			return
+		}
+		if is_foreign {
+			// The C ABI path is built for scalar one-word arguments and
+			// results: aggregates (by-value structs, pairs) keep the direct
+			// emitter.
+			cls := ir.value_class(s.tt, at)
+			if cls == .Pair_Int || cls == .Pair_Float || cls == .Mem {
+				sel_fail(s, "foreign call argument of unsupported type")
+				return
+			}
+		}
+	}
+	if is_foreign {
+		cls := ir.value_class(s.tt, ret_type)
+		if cls == .Pair_Int || cls == .Pair_Float || cls == .Mem {
+			sel_fail(s, "foreign call result of unsupported type")
 			return
 		}
 	}

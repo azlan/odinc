@@ -3210,6 +3210,109 @@ lower_copy_bytes :: proc(l: ^Lowerer, dst, src, size: Value_ID) {
 	l.terminated = false
 }
 
+// lower_copy_bytes_backward copies `size` bytes from `src` to `dst` (both
+// pointers) with a byte loop walking down: the overlapping case of a memmove
+// whose destination lies above the source.
+@(private)
+lower_copy_bytes_backward :: proc(l: ^Lowerer, dst, src, size: Value_ID) {
+	zero := const_int(&l.b, types.INT, 0)
+	one := const_int(&l.b, types.INT, 1)
+	head := l.b.current
+	loop_bb := create_block(&l.b)
+	done_bb := create_block(&l.b)
+	cond := icmp(&l.b, .Gt, types.BOOL, size, zero)
+	cond_br(&l.b, cond, loop_bb, done_bb)
+	switch_block(&l.b, loop_bb)
+	l.terminated = false
+	i := phi(&l.b, types.INT, []Value_ID{size, zero}, []Block_ID{head, loop_bb})
+	next_v := sub(&l.b, types.INT, i, one)
+	byte_ty := types.add_pointer(l.tt, types.U8)
+	src_p := elem_ptr(&l.b, src, next_v, 1, 0, byte_ty)
+	dst_p := elem_ptr(&l.b, dst, next_v, 1, 0, byte_ty)
+	byte := load(&l.b, src_p, types.U8)
+	store(&l.b, dst_p, byte)
+	still := icmp(&l.b, .Gt, types.BOOL, next_v, zero)
+	cond_br(&l.b, still, loop_bb, done_bb)
+	// The phi's back-edge incoming is only known after the body: patch it.
+	i_inst := &l.fn.insts[int(l.fn.values[int(i)].inst)]
+	l.fn.operands[int(i_inst.args_start) + 1] = next_v
+	l.fn.phi_preds[int(i_inst.preds_start) + 1] = loop_bb
+	switch_block(&l.b, done_bb)
+	l.terminated = false
+}
+
+// lower_zero_bytes writes `size` zero bytes at `dst` with a byte loop.
+@(private)
+lower_zero_bytes :: proc(l: ^Lowerer, dst, size: Value_ID) {
+	zero := const_int(&l.b, types.INT, 0)
+	one := const_int(&l.b, types.INT, 1)
+	head := l.b.current
+	loop_bb := create_block(&l.b)
+	done_bb := create_block(&l.b)
+	cond := icmp(&l.b, .Gt, types.BOOL, size, zero)
+	cond_br(&l.b, cond, loop_bb, done_bb)
+	switch_block(&l.b, loop_bb)
+	l.terminated = false
+	i := phi(&l.b, types.INT, []Value_ID{zero, zero}, []Block_ID{head, loop_bb})
+	next_v := add(&l.b, types.INT, i, one)
+	byte_ty := types.add_pointer(l.tt, types.U8)
+	dst_p := elem_ptr(&l.b, dst, i, 1, 0, byte_ty)
+	store(&l.b, dst_p, const_int(&l.b, types.U8, 0))
+	still := icmp(&l.b, .Lt, types.BOOL, next_v, size)
+	cond_br(&l.b, still, loop_bb, done_bb)
+	i_inst := &l.fn.insts[int(l.fn.values[int(i)].inst)]
+	l.fn.operands[int(i_inst.args_start) + 1] = next_v
+	l.fn.phi_preds[int(i_inst.preds_start) + 1] = loop_bb
+	switch_block(&l.b, done_bb)
+	l.terminated = false
+}
+
+// lower_mem_op lowers the mem_copy/mem_move/mem_zero builtins: a forward byte
+// copy, an overlap-aware move (backward when the destination is above the
+// source, like the direct emitter) or a zero fill. The result is the
+// destination pointer.
+@(private)
+lower_mem_op :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	dst := lower_expr(l, e.left)
+	src := e.right != nil ? lower_expr(l, e.right) : INVALID_VALUE
+	size := convert_value(l, lower_expr(l, e.args[0]), e.args[0].type, types.INT)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	dst_raw := coerce_operand(l, dst, types.RAWPTR)
+	src_raw := coerce_operand(l, src, types.RAWPTR)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	#partial switch e.kind {
+	case .Mem_Copy:
+		lower_copy_bytes(l, dst_raw, src_raw, size)
+	case .Mem_Zero:
+		lower_zero_bytes(l, dst_raw, size)
+	case .Mem_Move:
+		fwd_bb := create_block(&l.b)
+		back_bb := create_block(&l.b)
+		done_bb := create_block(&l.b)
+		// Overlap only matters when the destination lies above the source.
+		cond := icmp(&l.b, .Ugt, types.BOOL, dst_raw, src_raw)
+		cond_br(&l.b, cond, back_bb, fwd_bb)
+		switch_block(&l.b, fwd_bb)
+		l.terminated = false
+		lower_copy_bytes(l, dst_raw, src_raw, size)
+		br(&l.b, done_bb)
+		switch_block(&l.b, back_bb)
+		l.terminated = false
+		lower_copy_bytes_backward(l, dst_raw, src_raw, size)
+		br(&l.b, done_bb)
+		switch_block(&l.b, done_bb)
+		l.terminated = false
+	case:
+		lower_fail(l, "unsupported memory operation")
+		return INVALID_VALUE
+	}
+	return dst
+}
+
 // lower_append lowers `append(&d, x, ...)` for a dynamic array: stage the
 // values, grow the buffer through the header's allocator (or the context's)
 // when the capacity is short, copy, and bump the length. The append result
@@ -3929,6 +4032,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Free:
 		return lower_free(l, e)
+
+	case .Mem_Copy, .Mem_Move, .Mem_Zero:
+		return lower_mem_op(l, e)
 
 	case .Struct_Literal, .Array_Literal:
 		return lower_literal(l, e)
@@ -6645,10 +6751,13 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	} else {
 		callee := &l.program.procs[e.callee]
 		if callee.is_foreign {
-			lower_failf(l, "foreign call to '%s'", callee.name)
-			return INVALID_VALUE
-		}
-		if len(callee.name) >= 10 && callee.name[:10] == "__builtin$" {
+			// A C call: no context, the platform ABI. The selector rejects
+			// the shapes it cannot encode (variadic, aggregates, f16).
+			if callee.is_variadic {
+				lower_failf(l, "foreign variadic call to '%s'", callee.name)
+				return INVALID_VALUE
+			}
+		} else if len(callee.name) >= 10 && callee.name[:10] == "__builtin$" {
 			// Compiler builtins are expanded inline at the call site by the direct
 			// emitter (e.g. __builtin$c_va_start); their stub bodies are zeros.
 			lower_failf(l, "call to builtin '%s'", callee.name)
@@ -6878,6 +6987,8 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	} else {
 		callee := &l.program.procs[e.callee]
 		if callee.is_foreign {
+			// Foreign multi-result calls use the C ABI's return layout, not
+			// the Odin hidden-buffer one.
 			lower_failf(l, "foreign call to '%s'", callee.name)
 			return INVALID_VALUE
 		}

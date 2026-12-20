@@ -1391,7 +1391,27 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			reg = Reg(u8(inst.dst.id))
 		}
 		off := lea_reg_rip(e, reg)
-		append(&s.m.proc_value_fixups, Call_Fixup{disp_offset = off, callee = int(inst.imm)})
+		callee := int(inst.imm)
+		if callee >= 0 && callee < len(s.m.program.procs) && s.m.program.procs[callee].is_foreign {
+			// A C callee has no code in this module: the address is an
+			// external symbol reference, like the direct emitter's
+			// Proc_Value path.
+			cp := &s.m.program.procs[callee]
+			symbol := cp.foreign_link_name
+			if symbol == "" {
+				symbol = cp.name
+			}
+			symbol = foreign_symbol_name(symbol)
+			append(&s.m.relocations, elf.Relocation{
+				offset = u64(off),
+				kind = .PLT32,
+				target = .Symbol,
+				symbol = symbol,
+				addend = -4,
+			})
+		} else {
+			append(&s.m.proc_value_fixups, Call_Fixup{disp_offset = off, callee = callee})
+		}
 		enc_store_gp(s, inst.dst, reg)
 
 	case .Load:
@@ -1488,7 +1508,26 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 
 	case .Call:
 		off := call_rel32(e)
-		append(&s.m.call_fixups, Call_Fixup{disp_offset = off, callee = int(inst.imm)})
+		callee := int(inst.imm)
+		if callee >= 0 && callee < len(s.m.program.procs) && s.m.program.procs[callee].is_foreign {
+			// A C callee has no code in this module: patch the displacement as
+			// an external symbol reference, like the direct emitter.
+			cp := &s.m.program.procs[callee]
+			symbol := cp.foreign_link_name
+			if symbol == "" {
+				symbol = cp.name
+			}
+			symbol = foreign_symbol_name(symbol)
+			append(&s.m.relocations, elf.Relocation{
+				offset = u64(off),
+				kind = .PLT32,
+				target = .Symbol,
+				symbol = symbol,
+				addend = -4,
+			})
+		} else {
+			append(&s.m.call_fixups, Call_Fixup{disp_offset = off, callee = callee})
+		}
 
 	case .Call_Indirect:
 		call_r64(e, Reg(u8(inst.a.id)))
