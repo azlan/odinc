@@ -7935,7 +7935,16 @@ convert_value :: proc(l: ^Lowerer, v: Value_ID, from, to: types.ID) -> Value_ID 
 		op: u8 = types.is_signed_integer(l.tt, from) ? 1 : 0
 		return convert(&l.b, .Ext, to, v, op)
 	}
-	lower_fail(l, "incompatible operand types")
+	if is_float_scalar(fk) && types.is_integer(l.tt, to) {
+		// Float to integer, like lower_conversion: the target's signedness
+		// picks the truncating conversion.
+		return convert(&l.b, types.is_signed_integer(l.tt, to) ? .FPToSI : .FPToUI, to, v)
+	}
+	if is_float_scalar(tk) && types.is_integer(l.tt, from) {
+		// Integer to float: signed sources sign-extend, unsigned zero-extend.
+		return convert(&l.b, types.is_signed_integer(l.tt, from) ? .SIToFP : .UIToFP, to, v)
+	}
+	lower_failf(l, "incompatible operand types (%s -> %s)", types.name_of(l.tt, from), types.name_of(l.tt, to))
 	return INVALID_VALUE
 }
 
