@@ -36227,6 +36227,45 @@ range_bound_definitely_typed :: proc(e: ^ast.Expr) -> bool {
 	return false
 }
 
+// switch_base_is_addressable mirrors the reference's operand mode test for the
+// base of `switch &v in base`: parameters and loop variables are values, a
+// pointer is always fine, and fields/indices inherit addressability from the
+// value they select from (slice and dynamic-array elements are addressable
+// through their data pointer).
+@(private)
+switch_base_is_addressable :: proc(c: ^Checker, e: ^checked.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	if types.kind_of(&c.program.types, e.type) == .Pointer {
+		return true
+	}
+	#partial switch e.kind {
+	case .Local:
+		idx := e.local
+		if idx >= 0 && idx < len(c.procedure.locals) {
+			if idx < c.procedure.param_count || c.procedure.locals[idx].immutable {
+				return false
+			}
+		}
+		return true
+	case .Global, .Deref, .Proc_Value:
+		return true
+	case .Field:
+		return switch_base_is_addressable(c, e.left)
+	case .Index:
+		if e.left != nil {
+			k := types.kind_of(&c.program.types, e.left.type)
+			if k == .Slice || k == .Dynamic {
+				return true
+			}
+		}
+		return switch_base_is_addressable(c, e.left)
+	case:
+		return false
+	}
+}
+
 check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 	// Internal markers from the range desugar (ranges are desugared before
 	// sema), resolved here because only the checker knows the runtime's name
@@ -38723,6 +38762,10 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			base = deref_ref_local(c, base)
 			if base.type != types.ANY && types.kind_of(&c.program.types, base.type) != .Union {
 				diag.add(c.diags, stmt.expr.pos, "type switch requires an 'any' or union value, got %s", type_name(&c.program.types, base.type))
+				return nil, false
+			}
+			if stmt.iter_ref && types.kind_of(&c.program.types, base.type) == .Union && !switch_base_is_addressable(c, base) {
+				diag.add(c.diags, stmt.switch_var_pos, "The element variable '%s' cannot be made addressable", stmt.switch_var)
 				return nil, false
 			}
 			tag = new_expr(c)

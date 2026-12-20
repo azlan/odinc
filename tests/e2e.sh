@@ -13398,6 +13398,16 @@ main :: proc() -> int {
 	return 42
 }'
 
+expect_reject type_switch_address_of_param "cannot be made addressable" 'package main
+U :: union { int, f32 }
+f :: proc(u: U) {
+	switch &v in u {
+	case int: _ = v
+	case f32: _ = v
+	}
+}
+main :: proc() { f(1) }'
+
 build_and_run cbor_ref_switch_union 42 'package main
 Value :: union {
 	string,
