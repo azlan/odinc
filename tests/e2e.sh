@@ -11250,7 +11250,19 @@ main :: proc() {
 	for v in 5..<5 { _ = v }
 }'
 
+# '..' is not a valid for-range operator, like the oracle's parser.
+expect_reject range_ellipsis_operator "'..' for ranges are not allowed" 'package main
+main :: proc() {
+	for v in 0..3 { _ = v }
+}'
+
 # Two typed interval bounds must agree in type (untyped constants adopt the
+# other side, so literals are not affected).
+expect_reject range_mixed_bound_types "mismatched types in interval expression" 'package main
+main :: proc() {
+	for v in u8(0)..=int(255) { _ = v }
+}'
+
 # Iterating a #sparse enum array walks its dense range: the index variable and
 # the element access both use the enum value (offset by the enum's minimum).
 # The harness timeout bounds this in case the loop ever fails to terminate.

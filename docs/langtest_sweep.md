@@ -151,10 +151,21 @@ Second round (2026-12-20, both corners closed):
   empty ranges still run zero times. e2e:
   `range_invalid_interval_inclusive`, `range_invalid_interval_exclusive`.
 
-Known corner: a range written with `..` is accepted as exclusive where the
-oracle's parser rejects it (`'..' for ranges are not allowed`), and mixed typed
-bounds (`u8(0)..=int(255)`) are accepted where the oracle reports mismatched
-interval types - both pre-existing acceptance divergences, not introduced here.
+Third round (2026-12-20, the last two divergences closed):
+
+- `..` in a for range is rejected like the oracle's parser
+  (`'..' for ranges are not allowed, did you mean '..<' or '..='?`); it used to
+  be accepted as exclusive;
+- two typed bounds of different types are rejected
+  (`mismatched types in interval expression`): the desugar keeps the original
+  bound expressions in a `__range_bounds_check` marker (the temps have lost
+  their untyped form) and the checker compares them when both forms can only
+  be typed - literals, identifiers and operator expressions still adopt the
+  other side, so `0..<size` with `size: uintptr` stays valid. A named constant
+  or call result mixed with a typed bound is still accepted (untyped-ness of
+  checked constants is lost).
+
+e2e: `range_ellipsis_operator`, `range_mixed_bound_types`.
 
 ## Round: #sparse enum array iteration (2026-12-20)
 

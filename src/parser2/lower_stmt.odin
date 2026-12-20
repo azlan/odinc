@@ -451,6 +451,15 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	body := lower_block_stmts(l, n.c)
 	rhs := n.b
 	if rhs != nil && rhs.kind == .Binary_Expr && is_range_op(rhs.op) {
+		if rhs.op == .Token_Ellipsis {
+			// The official parser only allows '..<' and '..=' in for ranges.
+			op_pos := int(rhs.begin)
+			if rhs.a != nil {
+				op_pos = int(rhs.a.end)
+			}
+			diag.add(l.diags, op_pos, "'..' for ranges are not allowed, did you mean '..<' or '..='?")
+			l.failed = true
+		}
 		iter_expr := lower_expr(l, rhs.a)
 		end_expr := lower_expr(l, rhs.b)
 		inclusive := rhs.op == .Token_RangeFull
@@ -599,6 +608,24 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		end_decl.name = end_name
 		end_decl.name_pos = int(name_pos)
 		end_decl.expr = end_expr
+
+		// The checker verifies the interval bounds' types (they must agree
+		// after untyped constants adopt the other side); the original
+		// expressions are kept in a marker because the temps have lost their
+		// untyped form. Dropped after checking, like the tail count check.
+		bounds_check := new_stmt_node(l)
+		bounds_check.kind = .Expr
+		bounds_check.pos = int(name_pos)
+		{
+			call := new_expr_node(l)
+			call.kind = .Call
+			call.pos = int(name_pos)
+			call.name = "__range_bounds_check"
+			call.args = arena_slice(^ast.Expr, l, 2)
+			call.args[0] = lower_expr(l, rhs.a)
+			call.args[1] = lower_expr(l, rhs.b)
+			bounds_check.expr = call
+		}
 
 		loop_init := new_stmt_node(l)
 		loop_init.kind = .Var_Decl
@@ -862,7 +889,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			count_check.pos = int(n.begin)
 			count_check.expr = call
 		}
-		count := 3
+		count := 4
 		if idx_decl != nil {
 			count += 1
 		}
@@ -888,7 +915,8 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		}
 		bl[off] = low_decl
 		bl[off + 1] = end_decl
-		bl[off + 2] = loop
+		bl[off + 2] = bounds_check
+		bl[off + 3] = loop
 		block.body = bl
 		// The range loop is desugared into a block wrapping the real loop:
 		// the source label belongs to the loop (continue/break label), not

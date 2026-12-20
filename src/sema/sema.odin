@@ -35248,6 +35248,18 @@ interval_const_i128 :: proc(tt: ^types.Table, id: types.ID, v: i64) -> i128 {
 	return i128(v)
 }
 
+// range_bound_definitely_typed reports whether a range bound's AST form can
+// only be a typed expression: literals, identifiers and operator expressions
+// may be untyped constants, which the oracle converts to the other bound.
+@(private)
+range_bound_definitely_typed :: proc(e: ^ast.Expr) -> bool {
+	#partial switch e.kind {
+	case .Call, .Index, .Field, .Deref, .Slice_Expr, .Type_Assert, .Cast:
+		return true
+	}
+	return false
+}
+
 check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 	// Internal markers from the range desugar (ranges are desugared before
 	// sema), resolved here because only the checker knows the runtime's name
@@ -35297,6 +35309,24 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				n_cc := i64(count_v.int_value)
 				if n_cc > 1 && total >= 0 && total % n_cc != 0 {
 					diag.add(c.diags, stmt.pos, "#unroll(%d, tail=.None) needs a count that is a multiple of %d, got %d", n_cc, n_cc, total)
+					return nil, false
+				}
+			}
+			return new_stmt(c, .Block, stmt.pos), true
+		}
+		if stmt.expr.name == "__range_bounds_check" && len(stmt.expr.args) == 2 {
+			// A range's bounds must agree in type after untyped constants
+			// adopt the other side (the oracle's interval expression rule),
+			// so two typed bounds of different types are rejected. Whether a
+			// bound is an untyped constant is only visible in its AST form
+			// here, so only definitely-typed forms are compared.
+			lo_bc := stmt.expr.args[0]
+			hi_bc := stmt.expr.args[1]
+			if lo_bc != nil && hi_bc != nil && range_bound_definitely_typed(lo_bc) && range_bound_definitely_typed(hi_bc) {
+				lo_c := check_expr(c, lo_bc, false)
+				hi_c := check_expr(c, hi_bc, false)
+				if lo_c != nil && hi_c != nil && lo_c.type != hi_c.type {
+					diag.add(c.diags, stmt.pos, "mismatched types in interval expression: %s vs %s", type_name(&c.program.types, lo_c.type), type_name(&c.program.types, hi_c.type))
 					return nil, false
 				}
 			}
