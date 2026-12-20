@@ -98,4 +98,5 @@ main :: proc() {
   odinc build ...` succeeds, for both static and libc-using programs. The system
   dynamic loader and shared libraries are used only at run time by the produced
   executable.
-- The compiler is self-hosting: `odinc` can build itself from source.
+- The official Odin compiler is the supported way to build `odinc`; self-host
+  builds work but are not a production path.

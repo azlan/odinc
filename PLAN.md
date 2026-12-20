@@ -199,8 +199,7 @@ intrinsics, and then official runtime/core work.
 - **No external assembler or C compiler in the normal pipeline.** System `ld`/`lld`
   is allowed only as a temporary linker during bring-up; the built-in linker replaces
   it.
-- **Linux x86-64 first.** Windows x64 and ARM64 come only after real programs and
-  self-hosting work.
+- **Linux x86-64 first.** Windows x64 and ARM64 come only after real programs work.
 - **Unmodified official runtime/core.** Do not build a parallel Odin standard
   library. A tiny embedded startup stub is used only until the official runtime works.
 - **Correct before clever.** The backend uses a simple stack-machine value model.
