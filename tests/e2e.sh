@@ -279,6 +279,54 @@ _e2e_expect_trap() {
 	pass=$((pass + 1))
 }
 
+# _e2e_expect_trap_flags is _e2e_expect_trap with extra compiler flags.
+_e2e_expect_trap_flags() {
+	local name="$1" want="$2" flags="$3" text="$4"
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	# shellcheck disable=SC2086
+	if ! odinc_bin build "$TMP/$name.odin" $flags -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: expected build to succeed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	set +e
+	"$TMP/$name" >"$TMP/$name.out" 2>"$TMP/$name.runerr"
+	got=$?
+	set -e
+	if [[ "$got" -ne "$want" ]]; then
+		echo "FAIL $name: expected signal exit $want, got $got" >&2
+		cat "$TMP/$name.runerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (flags $flags, trapped, exit $got)"
+	pass=$((pass + 1))
+}
+
+# _e2e_build_and_run_flags is _e2e_build_and_run with extra compiler flags.
+_e2e_build_and_run_flags() {
+	local name="$1" want="$2" flags="$3" text="$4"
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	# shellcheck disable=SC2086
+	if ! odinc_bin build "$TMP/$name.odin" $flags -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne "$want" ]]; then
+		echo "FAIL $name: expected exit $want, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (flags $flags, exit $got)"
+	pass=$((pass + 1))
+}
+
 static_build_without_tools() {
 	local name="static_no_external_tools"
 	printf '%s\n' 'package main
@@ -1628,6 +1676,8 @@ ssa_hasher() { e2e_run_async _e2e_ssa_hasher "$@"; }
 expect_dynamic_load_failure() { e2e_run_async _e2e_expect_dynamic_load_failure "$@"; }
 expect_runtime_failure() { e2e_run_async _e2e_expect_runtime_failure "$@"; }
 expect_trap() { e2e_run_async _e2e_expect_trap "$@"; }
+expect_trap_flags() { e2e_run_async _e2e_expect_trap_flags "$@"; }
+build_and_run_flags() { e2e_run_async _e2e_build_and_run_flags "$@"; }
 
 build_and_run ret42 42 'package main
 main :: proc() -> int {
@@ -15603,6 +15653,175 @@ expect_trap debug_trap_builtin 133 'package main
 import "base:intrinsics"
 main :: proc() { intrinsics.debug_trap() }
 '
+
+# Integer division by zero defaults to -integer-division-by-zero:trap: the
+# emitted ud2 raises SIGILL (bash reports 128+4), like the oracle, instead of
+# the hardware divide's #DE (SIGFPE, 136). Both backends and both the 64-bit
+# divide and the inline 128-bit path are covered.
+expect_trap int_div_zero_trap 132 'package main
+import "base:intrinsics"
+zero: int
+main :: proc() -> int {
+	d := intrinsics.volatile_load(&zero)
+	x := 7
+	return x / d
+}'
+
+expect_trap int_div_zero_trap_128 132 'package main
+import "base:intrinsics"
+zero: u128
+main :: proc() -> int {
+	d := intrinsics.volatile_load(&zero)
+	x := u128(7)
+	return int(x / d)
+}'
+
+expect_trap_flags int_div_zero_trap_ssa 132 "-backend:ssa" 'package main
+import "base:intrinsics"
+zero: int
+main :: proc() -> int {
+	d := intrinsics.volatile_load(&zero)
+	x := 7
+	return x % d
+}'
+
+expect_trap_flags int_div_zero_trap_128_ssa 132 "-backend:ssa" 'package main
+import "base:intrinsics"
+zero: u128
+main :: proc() -> int {
+	d := intrinsics.volatile_load(&zero)
+	x := u128(7)
+	return int(x / d)
+}'
+
+# -integer-division-by-zero:zero: x/0 == 0 and x%0 == x%%0 == x, for 64-bit,
+# 128-bit, array lanes, compound assignment and fixed-point division.
+build_and_run_flags int_div_zero_mode_zero 42 '-integer-division-by-zero:zero' 'package main
+import "base:intrinsics"
+zero: i64
+main :: proc() -> int {
+	d := intrinsics.volatile_load(&zero)
+	x := i64(-7)
+	if x / d != 0 { return 1 }
+	if x % d != -7 { return 2 }
+	if x %% d != -7 { return 3 }
+	if u128(5) / u128(d) != 0 { return 4 }
+	a := [2]i64{-7, 7}
+	b := [2]i64{d, d}
+	a /= b
+	if a[0] != 0 || a[1] != 0 { return 5 }
+	c := i64(-9)
+	c %%= d
+	if c != -9 { return 6 }
+	if intrinsics.fixed_point_div(i64(3) << 8, d, 8) != 0 { return 7 }
+	return 42
+}'
+
+# -integer-division-by-zero:self: x/0 == x and x%0 == x%%0 == 0.
+build_and_run_flags int_div_zero_mode_self 42 '-integer-division-by-zero:self' 'package main
+import "base:intrinsics"
+zero: i64
+main :: proc() -> int {
+	d := intrinsics.volatile_load(&zero)
+	x := i64(-7)
+	if x / d != -7 { return 1 }
+	if x % d != 0 { return 2 }
+	if x %% d != 0 { return 3 }
+	if u128(5) / u128(d) != 5 { return 4 }
+	a := [2]i64{-7, 7}
+	b := [2]i64{d, d}
+	a /= b
+	if a[0] != -7 || a[1] != 7 { return 5 }
+	c := i64(-9)
+	c %%= d
+	if c != 0 { return 6 }
+	if intrinsics.fixed_point_div(i64(-3) << 8, d, 8) != -768 { return 7 }
+	return 42
+}'
+
+# -integer-division-by-zero:all-bits: x/0 == ~T(0) and x%0 == x%%0 == x.
+build_and_run_flags int_div_zero_mode_all_bits 42 '-integer-division-by-zero:all-bits' 'package main
+import "base:intrinsics"
+zero: i64
+main :: proc() -> int {
+	d := intrinsics.volatile_load(&zero)
+	x := i64(-7)
+	if x / d != -1 { return 1 }
+	if x % d != -7 { return 2 }
+	if x %% d != -7 { return 3 }
+	if u128(5) / u128(d) != max(u128) { return 4 }
+	a := [2]i64{-7, 7}
+	b := [2]i64{d, d}
+	a /= b
+	if a[0] != -1 || a[1] != -1 { return 5 }
+	c := i64(-9)
+	c %%= d
+	if c != -9 { return 6 }
+	if intrinsics.fixed_point_div(u64(3) << 8, u64(d), 8) != max(u64) { return 7 }
+	return 42
+}'
+
+build_and_run_flags int_div_zero_mode_zero_ssa 42 '-backend:ssa -integer-division-by-zero:zero' 'package main
+import "base:intrinsics"
+zero: i64
+main :: proc() -> int {
+	d := intrinsics.volatile_load(&zero)
+	x := i64(-7)
+	if x / d != 0 { return 1 }
+	if x % d != -7 { return 2 }
+	if u128(5) / u128(d) != 0 { return 3 }
+	return 42
+}'
+
+build_and_run_flags int_div_zero_mode_all_bits_ssa 42 '-backend:ssa -integer-division-by-zero:all-bits' 'package main
+import "base:intrinsics"
+zero: i64
+main :: proc() -> int {
+	d := intrinsics.volatile_load(&zero)
+	x := i64(-7)
+	if x / d != -1 { return 1 }
+	if x % d != -7 { return 2 }
+	if u128(5) / u128(d) != max(u128) { return 3 }
+	return 42
+}'
+
+# Constant folding follows the mode too (the default trap mode rejects a
+# constant division by zero, covered by const_div_zero above).
+build_and_run_flags int_div_zero_const_zero 42 '-integer-division-by-zero:zero' 'package main
+Q :: 7 / 0
+R :: 7 % 0
+M :: 7 %% 0
+W :: u8(200) / u8(0)
+main :: proc() -> int {
+	if Q != 0 { return 1 }
+	if R != 7 { return 2 }
+	if M != 7 { return 3 }
+	if W != 0 { return 4 }
+	return 42
+}'
+
+build_and_run_flags int_div_zero_const_all_bits 42 '-integer-division-by-zero:all-bits' 'package main
+Q :: 7 / 0
+R :: 7 % 0
+M :: 7 %% 0
+W :: u8(200) / u8(0)
+main :: proc() -> int {
+	if Q != -1 { return 1 }
+	if R != 7 { return 2 }
+	if M != 7 { return 3 }
+	if W != 255 { return 4 }
+	return 42
+}'
+
+# min(T) / -1 wraps instead of raising #DE, on both backends.
+build_and_run_ssa int_div_min_neg_one_ssa 42 'package main
+main :: proc() -> int {
+	x := min(i64)
+	d := i64(-1)
+	if x / d != min(i64) { return 1 }
+	if x % d != 0 { return 2 }
+	return 42
+}'
 
 # An intrinsic taken as a value (vendor:sdl3 aliases TriggerBreakpoint to
 # intrinsics.debug_trap) must resolve through its runtime/base declaration even
