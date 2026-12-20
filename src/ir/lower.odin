@@ -200,6 +200,35 @@ Deferred_Call :: struct {
 	args:   []Value_ID,
 }
 
+// register_deferred_call queues a call to `target` with the given argument
+// values at the end of the current scope (an @(deferred_*) call's pairing).
+@(private)
+register_deferred_call :: proc(l: ^Lowerer, target: int, args: []Value_ID) {
+	if target < 0 || target >= len(l.program.procs) {
+		return
+	}
+	saved := make([]Value_ID, len(args))
+	copy(saved, args)
+	key := new(checked.Stmt)
+	key.kind = .Defer
+	l.deferred_calls[key] = Deferred_Call{callee = target, args = saved}
+	append(&l.defers, key)
+}
+
+// deferred_call_unsupported reports (and fails the procedure on) a deferred
+// call kind the lowering cannot replay; @(deferred_in) is supported.
+@(private)
+deferred_call_unsupported :: proc(l: ^Lowerer, callee: ^checked.Procedure) -> bool {
+	if callee.deferred_kind == .None {
+		return false
+	}
+	if callee.deferred_kind == .In && callee.deferred_proc >= 0 && callee.deferred_proc < len(l.program.procs) {
+		return false
+	}
+	lower_failf(l, "unsupported deferred call kind (%s)", callee.name)
+	return true
+}
+
 // lower_deferred_call replays a captured deferred call on one exit path.
 @(private)
 lower_deferred_call :: proc(l: ^Lowerer, dc: Deferred_Call) {
@@ -2380,6 +2409,12 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			return
 		}
 		tag_type = stmt.expr.type
+		if types.kind_of(l.tt, tag_type) == .Bool {
+			// A bool byte is truthy (transmute can make it 2): match the
+			// direct emitter's canonicalized switch tag.
+			tag = icmp(&l.b, .Ne, types.BOOL, tag, const_int(&l.b, types.BOOL, 0))
+			tag_type = types.BOOL
+		}
 	}
 	exit_bb := create_block(&l.b)
 	body_bbs := make([]Block_ID, len(stmt.cases))
@@ -4074,6 +4109,21 @@ lower_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (val
 	}
 	store(&l.b, field_ptr(&l.b, hdr, 0, data_ty), newdata)
 	store(&l.b, field_ptr(&l.b, hdr, 16, int_ty), newcap)
+	// A spread source may point into the buffer we just moved and freed
+	// (append(&d, ..d[:])): after a successful grow, remap an in-range source
+	// into the new buffer, which holds a copy of the old bytes at offset 0.
+	spread_src: Value_ID = spread_data
+	if is_spread {
+		sp := as_type(l, spread_data, types.INT)
+		d0 := as_type(l, data0, types.INT)
+		nd := as_type(l, newdata, types.INT)
+		end := binary(&l.b, .Add, types.INT, d0, old_size)
+		in_lo := icmp(&l.b, .Uge, types.BOOL, sp, d0)
+		in_hi := icmp(&l.b, .Ult, types.BOOL, sp, end)
+		in_old := binary(&l.b, .And, types.BOOL, in_lo, in_hi)
+		remapped := binary(&l.b, .Add, types.INT, nd, binary(&l.b, .Sub, types.INT, sp, d0))
+		spread_src = as_type(l, select_value(&l.b, types.INT, in_old, remapped, sp), types.RAWPTR)
+	}
 	copy_end := l.b.current
 	br(&l.b, join_bb)
 	switch_block(&l.b, fail_bb)
@@ -4083,6 +4133,9 @@ lower_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (val
 	l.terminated = false
 	if want_err {
 		err = phi(&l.b, err_t, []Value_ID{zero_err, err_grow, err_grow}, []Block_ID{entry_end, copy_end, fail_bb})
+	}
+	if is_spread {
+		spread_data = phi(&l.b, types.RAWPTR, []Value_ID{spread_data, spread_src, spread_data}, []Block_ID{entry_end, copy_end, fail_bb})
 	}
 	// Fill the staged values (or the spread source) after the current length.
 	// Both paths meet here with the header holding the buffer they write to,
@@ -4256,7 +4309,15 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Float_Literal:
 		if types.kind_of(l.tt, e.type) == .F16 {
 			// f16 is carried as its raw 16-bit pattern in an integer word.
-			return const_int(&l.b, e.type, u64(types.f64_to_f16_bits(e.float_value)))
+			// Keep a literal's exact bits (a signaling NaN must not be
+			// quieted by a round trip through f64), as the direct emitter does.
+			bits: u16
+			if e.float_ndigits > 0 && e.float_ndigits <= 4 {
+				bits = u16(e.float_bits)
+			} else {
+				bits = types.f64_to_f16_bits(e.float_value)
+			}
+			return const_int(&l.b, e.type, u64(bits))
 		}
 		if value_class(l.tt, e.type) != .Float {
 			lower_fail(l, "float literal of unsupported type")
@@ -6296,7 +6357,17 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 			}
 			return lower_cstring_cmp(l, x, y, op)
 		}
-		return icmp(&l.b, cmp_pred(op, signed), type_id, coerce_operand(l, x, operand_type), coerce_operand(l, y, operand_type))
+		xa := coerce_operand(l, x, operand_type)
+		ya := coerce_operand(l, y, operand_type)
+		if is_boolean_type(l.tt, operand_type) {
+			// A bool byte is truthy, not just 0/1 (transmute can make it 2):
+			// canonicalize both sides before comparing, like the direct
+			// emitter's test + setne.
+			zero := zero_value(l, operand_type)
+			xa = icmp(&l.b, .Ne, types.BOOL, xa, zero)
+			ya = icmp(&l.b, .Ne, types.BOOL, ya, zero)
+		}
+		return icmp(&l.b, cmp_pred(op, signed), type_id, xa, ya)
 	case:
 		lower_failf(l, "unsupported binary operator: %s", op)
 		return INVALID_VALUE
@@ -7609,20 +7680,14 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if !indirect {
 		callee := &l.program.procs[e.callee]
 		if callee.deferred_kind != .None {
-			// @(deferred_in)-style call: register the paired procedure with
-			// the argument values captured here, to run at scope exit.
-			if callee.deferred_kind != .In || callee.deferred_proc < 0 || callee.deferred_proc >= len(l.program.procs) {
-				lower_failf(l, "unsupported deferred call kind (%s)", callee.name)
+			// @(deferred_in) call: register the paired procedure with the
+			// argument values captured here, to run at scope exit.
+			if deferred_call_unsupported(l, callee) {
 				return INVALID_VALUE
 			}
 			target := &l.program.procs[callee.deferred_proc]
 			n := min(len(e.args), target.param_count)
-			saved := make([]Value_ID, n)
-			copy(saved, args[:n])
-			key := new(checked.Stmt)
-			key.kind = .Defer
-			l.deferred_calls[key] = Deferred_Call{callee = callee.deferred_proc, args = saved}
-			append(&l.defers, key)
+			register_deferred_call(l, callee.deferred_proc, args[:n])
 		}
 	}
 	callee_v: Value_ID
@@ -7877,6 +7942,17 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 		args[len(e.args)] = ctx
+	}
+	if !indirect {
+		callee := &l.program.procs[e.callee]
+		if callee.deferred_kind != .None {
+			if deferred_call_unsupported(l, callee) {
+				return INVALID_VALUE
+			}
+			target := &l.program.procs[callee.deferred_proc]
+			n := min(len(e.args), target.param_count)
+			register_deferred_call(l, callee.deferred_proc, args[:n])
+		}
 	}
 	if indirect {
 		callee_v = lower_expr(l, e.left)
