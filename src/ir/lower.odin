@@ -6133,6 +6133,40 @@ lower_bitset_mem_not :: proc(l: ^Lowerer, ty: types.ID, x: Value_ID) -> Value_ID
 	return res
 }
 
+// lower_bitset_narrow_not complements a one- or two-word bit set, keeping only
+// the bits that name an element (like the direct emitter's complement): a
+// plain bitwise complement of the backing word would leave bits set that no
+// element of the set can ever address - visible with sparse enum values or an
+// integer element range, where `~{}` is the named mask, not all ones.
+@(private)
+lower_bitset_narrow_not :: proc(l: ^Lowerer, ty: types.ID, x: Value_ID) -> Value_ID {
+	if value_class(l.tt, ty) == .Pair_Int {
+		lo := unary(&l.b, .Not, types.U64, pair_lo(&l.b, types.U64, x))
+		hi := unary(&l.b, .Not, types.U64, pair_hi(&l.b, types.U64, x))
+		mask_lo := bitset_named_mask_lane(l, ty, 0)
+		mask_hi := bitset_named_mask_lane(l, ty, 1)
+		if mask_lo != ~u64(0) {
+			lo = binary(&l.b, .And, types.U64, lo, const_int(&l.b, types.U64, mask_lo))
+		}
+		if mask_hi != ~u64(0) {
+			hi = binary(&l.b, .And, types.U64, hi, const_int(&l.b, types.U64, mask_hi))
+		}
+		return make_pair(&l.b, ty, lo, hi)
+	}
+	size := types.size_of(l.tt, resolve_distinct_type(l.tt, ty))
+	w := unary(&l.b, .Not, types.U64, bit_set_word(l, x, size))
+	mask := bitset_named_mask_lane(l, ty, 0)
+	if mask != ~u64(0) {
+		w = binary(&l.b, .And, types.U64, w, const_int(&l.b, types.U64, mask))
+	}
+	storage := bit_set_storage_type(size)
+	sw := w
+	if storage != types.U64 {
+		sw = convert(&l.b, .Trunc, storage, w)
+	}
+	return convert(&l.b, .Bitcast, ty, sw)
+}
+
 // lower_bitset_mem_eq compares two wide bit sets by content: bit equality is
 // word equality (a bit set never carries bits outside its storage).
 @(private)
@@ -6757,8 +6791,11 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 		}
 		return unary(&l.b, .Not, e.type, x)
 	case .Complement:
-		if types.kind_of(l.tt, resolve_distinct_type(l.tt, e.type)) == .Bit_Set && value_class(l.tt, e.type) == .Mem {
-			return lower_bitset_mem_not(l, e.type, x_in)
+		if types.kind_of(l.tt, resolve_distinct_type(l.tt, e.type)) == .Bit_Set {
+			if value_class(l.tt, e.type) == .Mem {
+				return lower_bitset_mem_not(l, e.type, x_in)
+			}
+			return lower_bitset_narrow_not(l, e.type, x_in)
 		}
 		if value_class(l.tt, e.type) == .Pair_Int {
 			return lower_not_pair(l, x, e.type)
