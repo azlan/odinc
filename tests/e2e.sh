@@ -1241,6 +1241,45 @@ _e2e_ssa_append() {
 	pass=$((pass + 1))
 }
 ssa_append() { e2e_run_async _e2e_ssa_append "$@"; }
+
+# ssa_emit_and_run <name> <want_procs> <text>: the program is self-checking
+# (exit 42 = every check passed). Each comma-separated procedure in want_procs
+# must really be SSA-emitted, not silently fallen back to the direct emitter,
+# and the program must run and exit 42.
+#
+# ODINC_DEBUG_IR_VERIFY / ODINC_DEBUG_SSA_VERIFY: the strict IR verifier runs
+# before every SSA pass and the allocation verifier after regalloc; a procedure
+# whose IR fails them silently falls back, so the emission check also proves
+# the lowered IR is verifier-clean, not just correct.
+_e2e_ssa_emit_and_run() {
+	local name="$1" want_procs="$2" text="$3"
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	if ! ODINC_DEBUG_SSA=1 ODINC_DEBUG_SSA_VERIFY=1 ODINC_DEBUG_IR_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
+		echo "FAIL $name (ssa): compile failed" >&2
+		cat "$TMP/$name-ssa.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local want_proc
+	for want_proc in ${want_procs//,/ }; do
+		if ! grep -q "ssa emit: $want_proc" "$TMP/$name-ssa.err"; then
+			echo "FAIL $name: $want_proc was not SSA-emitted" >&2
+			grep -E "ssa (fallback|lower failed|select failed): $want_proc" "$TMP/$name-ssa.err" >&2 || true
+			fail=$((fail + 1))
+			return
+		fi
+	done
+	local got
+	if run_bin "$TMP/$name-ssa"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 42 ]]; then
+		echo "FAIL $name (ssa): expected exit 42, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (SSA)"
+	pass=$((pass + 1))
+}
+ssa_emit_and_run() { e2e_run_async _e2e_ssa_emit_and_run "$@"; }
 expect_dynamic_load_failure() { e2e_run_async _e2e_expect_dynamic_load_failure "$@"; }
 expect_runtime_failure() { e2e_run_async _e2e_expect_runtime_failure "$@"; }
 expect_trap() { e2e_run_async _e2e_expect_trap "$@"; }
@@ -3667,6 +3706,159 @@ main :: proc() -> int {
 	}
 	if shared != 20_000 { return 1 }
 	if flipped % 2 != 0 { return 2 }
+	return 42
+}'
+
+# or_else on every operand form the SSA lowering handles: a type assertion, a
+# map index (scalar and aggregate value), an atomic compare-exchange and the
+# allocation family (make/append), including the failure arm.
+ssa_emit_and_run or_else_forms_ssa map_else,cas_else,alloc_else,assert_else 'package main
+
+Pair :: struct { a, b: int }
+
+map_else :: #force_no_inline proc() -> int {
+	m := map[string]Pair{"x" = {1, 2}}
+	defer delete(m)
+	p := m["x"] or_else Pair{7, 7}
+	q := m["y"] or_else Pair{8, 8}
+	if p.a != 1 || p.b != 2 { return 1 }
+	if q.a != 8 || q.b != 8 { return 2 }
+	return 0
+}
+
+cas_else :: #force_no_inline proc() -> int {
+	n := 10
+	old := atomic_compare_exchange_strong(&n, 10, 20) or_else -1
+	if old != 10 || n != 20 { return 3 }
+	miss := atomic_compare_exchange_strong(&n, 10, 30) or_else -1
+	if miss != -1 || n != 20 { return 4 }
+	return 0
+}
+
+alloc_else :: #force_no_inline proc() -> int {
+	s := make([]int, max(int)) or_else nil
+	if s != nil { return 5 }
+	d: [dynamic]int
+	defer delete(d)
+	n := append(&d, 4) or_else -1
+	if n != 1 || len(d) != 1 || d[0] != 4 { return 6 }
+	return 0
+}
+
+assert_else :: #force_no_inline proc() -> int {
+	a: any = 42
+	x := a.(int) or_else -9
+	if x != 42 { return 7 }
+	y := a.(f64) or_else 9.5
+	if y != 9.5 { return 8 }
+	return 0
+}
+
+main :: proc() -> int {
+	if r := map_else(); r != 0 { return r }
+	if r := cas_else(); r != 0 { return r }
+	if r := alloc_else(); r != 0 { return r }
+	if r := assert_else(); r != 0 { return r }
+	return 42
+}'
+
+# for over a string (rune value + byte index), over a cstring (the runtime NUL
+# walk) and over a string16 (UTF-16 code units), including multi-byte runes.
+ssa_emit_and_run for_string_ssa count,total,cstr_sum,s16_sum 'package main
+
+count :: #force_no_inline proc(s: string) -> (runes: int, last: int) {
+	for c, i in s {
+		runes += 1
+		last = i + int(c) - int(c)
+	}
+	return
+}
+
+total :: #force_no_inline proc(s: string) -> int {
+	n := 0
+	for c in s {
+		n += int(c)
+	}
+	return n
+}
+
+cstr_sum :: #force_no_inline proc(s: cstring) -> int {
+	n := 0
+	for c, i in s {
+		n += i + int(c)
+	}
+	return n
+}
+
+s16_sum :: #force_no_inline proc(s: string16) -> (n: int, last: int) {
+	for c, i in s {
+		n += int(c)
+		last = i
+	}
+	return
+}
+
+main :: proc() -> int {
+	r, b := count("héllo")
+	if r != 5 { return 1 }
+	if b != 5 { return 2 }
+	if total("héllo") != 664 { return 3 }
+	if cstr_sum("abc") != 297 { return 4 }
+	n, last := s16_sum("héllo 世界")
+	if n <= 0 { return 5 }
+	if last != 7 { return 6 }
+	return 42
+}'
+
+# component extraction (.x/.y/.z/.w through real/imag/jmag/kmag) on every
+# complex and quaternion width.
+ssa_emit_and_run component_ssa ca,cb,qa,qb,qc 'package main
+
+ca :: #force_no_inline proc(z: complex128) -> f64 {
+	return real(z) + imag(z)
+}
+
+cb :: #force_no_inline proc(z: complex64) -> f32 {
+	return real(z) * imag(z)
+}
+
+qa :: #force_no_inline proc(q: quaternion256) -> f64 {
+	return real(q) + imag(q) * 10 + jmag(q) * 100 + kmag(q) * 1000
+}
+
+qb :: #force_no_inline proc(q: quaternion128) -> f32 {
+	return real(q) + imag(q) * 10 + jmag(q) * 100 + kmag(q) * 1000
+}
+
+qc :: #force_no_inline proc(q: quaternion64) -> f16 {
+	return real(q) + imag(q) + jmag(q) + kmag(q)
+}
+
+main :: proc() -> int {
+	if ca(complex128(1.5 + 2.5i)) != 4 { return 1 }
+	if cb(complex64(3 + 4i)) != 12 { return 2 }
+	if qa(quaternion256(quaternion(1, 2, 3, 4))) != 4321 { return 3 }
+	if qb(quaternion128(quaternion(1, 2, 3, 4))) != 4321 { return 4 }
+	if qc(quaternion64(quaternion(1, 2, 3, 4))) != 10 { return 5 }
+	return 42
+}'
+
+# type_info_of with a runtime typeid: the generated type-info table lookup.
+ssa_emit_and_run type_info_dynamic_ssa probe 'package main
+
+import "base:runtime"
+
+probe :: #force_no_inline proc(t: typeid, want: int) -> int {
+	ti := (^runtime.Type_Info)(type_info_of(t))
+	if ti == nil { return 1 }
+	if ti.id != t { return 2 }
+	if ti.size != want { return 3 }
+	return 0
+}
+
+main :: proc() -> int {
+	if r := probe(typeid_of(int), size_of(int)); r != 0 { return r }
+	if r := probe(typeid_of(string), size_of(string)); r != 0 { return r }
 	return 42
 }'
 
@@ -6498,6 +6690,12 @@ append_probe :: #force_no_inline proc() -> int {
 	if n != 3 { return 1 }
 	if len(d) != 3 { return 2 }
 	if d[0] != 10 || d[1] != 20 || d[2] != 30 { return 3 }
+	_ = append(&d, 40, 50)
+	if len(d) != 5 { return 4 }
+	if d[3] != 40 || d[4] != 50 { return 5 }
+	append(&d, ..[]int{60, 70})
+	if len(d) != 7 { return 6 }
+	if d[5] != 60 || d[6] != 70 { return 7 }
 	return 0
 }
 
