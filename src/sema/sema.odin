@@ -22727,18 +22727,13 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			// local: the local's type is the unspecialized placeholder, so
 			// with a concrete procedure expected type, adapt the template
 			// (registered under its hoisted name) like a direct reference.
-			if !c.procedure.locals[index].is_static && c.expected_type != types.INVALID && c.expected_type != c.procedure.locals[index].type && types.kind_of(&c.program.types, c.expected_type) == .Procedure && types.kind_of(&c.program.types, c.procedure.locals[index].type) == .Procedure && c.templates != nil {
+			// Only a local recorded as a template alias qualifies: a plain
+			// proc-typed local must never be redirected to an unrelated
+			// template whose name merely ends with the local's name.
+			if !c.procedure.locals[index].is_static && c.alias_templates != nil && c.expected_type != types.INVALID && c.expected_type != c.procedure.locals[index].type && types.kind_of(&c.program.types, c.expected_type) == .Procedure && types.kind_of(&c.program.types, c.procedure.locals[index].type) == .Procedure && c.templates != nil {
 				gen_name_ad := ""
-				if find_generic_template(c, e.name) >= 0 {
-					gen_name_ad = e.name
-				} else {
-					for &t_ad in c.templates^ {
-						dn_ad := t_ad.decl.name
-						if len(dn_ad) > len(e.name) + 1 && dn_ad[len(dn_ad) - len(e.name) - 1] == '_' && dn_ad[len(dn_ad) - len(e.name):] == e.name {
-							gen_name_ad = dn_ad
-							break
-						}
-					}
+				if al_rec_ad, al_ok_ad := c.alias_templates[index]; al_ok_ad && al_rec_ad.tidx >= 0 && al_rec_ad.tidx < len(c.templates^) {
+					gen_name_ad = c.templates^[al_rec_ad.tidx].decl.name
 				}
 				if gen_name_ad != "" && gen_name_ad != e.name {
 					synth_ad := new(ast.Expr)
