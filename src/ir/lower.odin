@@ -5350,13 +5350,29 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Simd_Select:
 		// Lane-wise select: mask ? a : b. The mask is a comparison's vector
 		// (all-ones or all-zeros per lane).
-		if value_class(l.tt, e.type) == .Mem {
-			return lower_simd_mem_select(l, e)
-		}
-		if value_class(l.tt, e.type) != .Vec128 || value_class(l.tt, e.left.type) != .Vec128 ||
-		   len(e.args) != 2 {
+		if len(e.args) != 2 {
 			lower_fail(l, "simd select of unsupported type")
 			return INVALID_VALUE
+		}
+		// The packed bitwise select needs both operands in one XMM word and
+		// mask and data lanes of the same width. Otherwise (a memory-class
+		// operand, or a narrower mask lane that covers part of a data lane)
+		// go through the lane loop: the direct emitter selects whole data
+		// lanes on a non-zero mask lane.
+		lane_select := value_class(l.tt, e.type) == .Mem || value_class(l.tt, e.left.type) == .Mem
+		if !lane_select {
+			if value_class(l.tt, e.type) != .Vec128 || value_class(l.tt, e.left.type) != .Vec128 {
+				lower_fail(l, "simd select of unsupported type")
+				return INVALID_VALUE
+			}
+			mask_elem, _ := simd_elem(l, e.left.type)
+			data_elem, _ := simd_elem(l, e.type)
+			mask_esize := mask_elem == types.INVALID ? 0 : types.size_of(l.tt, mask_elem)
+			data_esize := data_elem == types.INVALID ? 0 : types.size_of(l.tt, data_elem)
+			lane_select = mask_esize != data_esize
+		}
+		if lane_select {
+			return lower_simd_mem_select(l, e)
 		}
 		mask := lower_expr(l, e.left)
 		x := lower_expr(l, e.args[0])
@@ -6149,10 +6165,18 @@ shuffle_source_addr :: proc(l: ^Lowerer, a: ^checked.Expr) -> Value_ID {
 	if l.failed {
 		return INVALID_VALUE
 	}
-	if value_class(l.tt, a.type) == .Mem {
+	return simd_value_addr(l, v, a.type)
+}
+
+// simd_value_addr returns an address holding `v`: a memory-class value already
+// is one, a register-class value (16-byte vector, pair, scalar) is stored into
+// a fresh temp object.
+@(private)
+simd_value_addr :: proc(l: ^Lowerer, v: Value_ID, type_id: types.ID) -> Value_ID {
+	if value_class(l.tt, type_id) == .Mem {
 		return v
 	}
-	tmp := alloca(&l.b, a.type)
+	tmp := alloca(&l.b, type_id)
 	store(&l.b, tmp, v)
 	return tmp
 }
@@ -8431,24 +8455,24 @@ lower_simd_mem_shift :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, t
 	return buf
 }
 
-// lower_simd_mem_select lowers simd.select on a wide SIMD value exactly like
-// the direct emitter: start from the false operand and overwrite whole mask
-// lanes the mask selects - a mask lane is selected when its raw bits are
-// non-zero, and a whole lane is copied (a b32 lane has only its low byte set,
-// so a per-byte selection would mix two operands). The mask lane size must
-// match the data lane size; anything else falls back.
+// lower_simd_mem_select lowers simd.select lane by lane exactly like the
+// direct emitter: start from the false operand and overwrite whole data lanes
+// whose mask lane is non-zero (a b32 mask lane has only its low byte set, so a
+// per-byte selection would mix two operands). Mask and data lane sizes may
+// differ; lane i of the mask selects lane i of the data. The operands may be
+// memory objects or register-class vectors (materialized into temps).
 @(private)
 lower_simd_mem_select :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	size := types.size_of(l.tt, e.type)
-	if size <= 0 || len(e.args) != 2 || value_class(l.tt, e.left.type) != .Mem {
+	if size <= 0 || len(e.args) != 2 {
 		lower_fail(l, "simd select of unsupported type")
 		return INVALID_VALUE
 	}
-	mask_elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, e.left.type))
-	data_elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, e.type))
-	mask_esize := types.size_of(l.tt, mask_elem)
-	data_esize := types.size_of(l.tt, data_elem)
-	if mask_esize <= 0 || mask_esize > 8 || mask_esize != data_esize || size % mask_esize != 0 {
+	mask_elem, mask_lanes := simd_elem(l, e.left.type)
+	data_elem, data_lanes := simd_elem(l, e.type)
+	mask_esize := mask_elem == types.INVALID ? 0 : types.size_of(l.tt, mask_elem)
+	data_esize := data_elem == types.INVALID ? 0 : types.size_of(l.tt, data_elem)
+	if mask_esize <= 0 || mask_esize > 8 || data_esize <= 0 || data_esize > 8 || mask_lanes != data_lanes {
 		lower_fail(l, "simd select of unsupported type")
 		return INVALID_VALUE
 	}
@@ -8458,28 +8482,29 @@ lower_simd_mem_select :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if l.failed {
 		return INVALID_VALUE
 	}
-	mask := simd_operand_addr(l, mask_v, e.left.type)
-	x := simd_operand_addr(l, x_v, e.args[0].type)
-	y := simd_operand_addr(l, y_v, e.args[1].type)
-	if l.failed {
-		return INVALID_VALUE
-	}
+	mask := simd_value_addr(l, mask_v, e.left.type)
+	x := simd_value_addr(l, x_v, e.args[0].type)
+	y := simd_value_addr(l, y_v, e.args[1].type)
 	buf := alloca(&l.b, e.type)
 	blit(&l.b, buf, y, i64(size))
 	lane_bits := simd_lane_bits_type(mask_esize)
 	ptr_mask := types.add_pointer(l.tt, lane_bits)
 	ptr_u8 := types.add_pointer(l.tt, types.U8)
 	zero := const_int(&l.b, lane_bits, 0)
-	for off := 0; off < size; off += mask_esize {
-		mb := load(&l.b, field_ptr(&l.b, mask, off, ptr_mask), lane_bits)
+	for li in 0 ..< data_lanes {
+		mb := load(&l.b, field_ptr(&l.b, mask, li * mask_esize, ptr_mask), lane_bits)
 		cond := icmp(&l.b, .Ne, types.BOOL, mb, zero)
-		for k in 0 ..< mask_esize {
-			xb := load(&l.b, field_ptr(&l.b, x, off + k, ptr_u8), types.U8)
-			yb := load(&l.b, field_ptr(&l.b, y, off + k, ptr_u8), types.U8)
-			store(&l.b, field_ptr(&l.b, buf, off + k, ptr_u8), select_value(&l.b, types.U8, cond, xb, yb))
+		for k in 0 ..< data_esize {
+			xb := load(&l.b, field_ptr(&l.b, x, li * data_esize + k, ptr_u8), types.U8)
+			yb := load(&l.b, field_ptr(&l.b, y, li * data_esize + k, ptr_u8), types.U8)
+			store(&l.b, field_ptr(&l.b, buf, li * data_esize + k, ptr_u8), select_value(&l.b, types.U8, cond, xb, yb))
 		}
 	}
-	return buf
+	if value_class(l.tt, e.type) == .Mem {
+		return buf
+	}
+	// A register-class result (16-byte vector): load it back.
+	return load(&l.b, buf, e.type)
 }
 
 // lower_simd_mem_reduce lowers a horizontal reduction of a wide SIMD value
