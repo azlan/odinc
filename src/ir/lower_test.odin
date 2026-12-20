@@ -2208,7 +2208,11 @@ main :: proc() -> int {
 	s = 0
 	for e, i in a { s += e.x * f32(i) }
 	if s != 614 { return 5 }
-
+	return 42
+}`,
+		42,
+	},
+	{
 		// A wide SIMD vector is a memory object in this IR: the local is an
 		// alloca, copies are blits, and every lane-wise operation is a scalar
 		// load/op/store loop. The literal fills the object, static and dynamic
@@ -2271,7 +2275,11 @@ main :: proc() -> int {
 	if s != 12 { return 2 }
 	a[1].x = 50
 	if a[1].x != 50 || a[0].x != 0 { return 3 }
-
+	return 42
+}`,
+		42,
+	},
+	{
 		// Integer and half lanes: bitwise operators run lane-wise, half
 		// arithmetic widens each lane to f32 and narrows back, and a 32-byte
 		// vector passed by value and returned through the hidden result
@@ -5307,7 +5315,10 @@ main :: proc() -> int {
 	if d[2].x != 33 { return 11 }
 	d[5] = P{55, 66}
 	if d[5].x != 55 || d[5].y != 66 { return 12 }
-
+	return 42
+}`,
+	},
+	{
 		// SSEUP aggregates between SSA procedures: a 16-byte vector struct
 		// is SSE + SSEUP in one XMM register as an argument and as a result,
 		// and a struct with a vector member at a non-zero offset exercises
@@ -5542,7 +5553,10 @@ main :: proc() -> int {
 	if d[0].x != 10 || d[0].y != 99 { return 1 }
 	if d[1].x != 11 || d[1].y != 1 { return 2 }
 	if d[2].x != 12 || d[2].y != 2 { return 3 }
-
+	return 42
+}`,
+	},
+	{
 		// type_hasher_proc(K) is a Proc_Value sentinel: the backend generates a
 		// per-type hasher helper and patches its address. The hasher is called
 		// indirectly (and passed as a value), so the same data must hash the
