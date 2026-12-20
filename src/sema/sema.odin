@@ -23063,6 +23063,13 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				}
 			}
 		}
+		if tk == .Any {
+			// cast(any)x boxes the value like an implicit any conversion.
+			if !coerce_expr(c, operand, target) {
+				return nil
+			}
+			return operand
+		}
 		if types.size_of(&c.program.types, operand.type) == types.size_of(&c.program.types, target) && valid_cast_kind(ak) && valid_cast_kind(tk) {
 			out := new_expr(c)
 			out.kind = .Transmute
@@ -31685,7 +31692,7 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 			conv_base := declared_base_name(e.name)
 			target_type, is_conversion := conversion_target(e.name)
 			if !is_conversion {
-				if tid, tid_ok := type_id_from_name(&c.program.types, e.name); tid_ok && (types.is_integer(&c.program.types, tid) || types.is_float(&c.program.types, tid) || types.kind_of(&c.program.types, tid) == .Bool || types.kind_of(&c.program.types, tid) == .Pointer || types.kind_of(&c.program.types, tid) == .Rawptr || types.kind_of(&c.program.types, tid) == .Simd || types.kind_of(&c.program.types, tid) == .Struct || types.kind_of(&c.program.types, tid) == .String || types.kind_of(&c.program.types, tid) == .CString || types.kind_of(&c.program.types, tid) == .Slice || types.kind_of(&c.program.types, tid) == .Array || types.kind_of(&c.program.types, tid) == .Bit_Set || types.kind_of(&c.program.types, tid) == .Dynamic || types.kind_of(&c.program.types, tid) == .Map || types.kind_of(&c.program.types, tid) == .Quaternion64 || types.kind_of(&c.program.types, tid) == .Quaternion128 || types.kind_of(&c.program.types, tid) == .Quaternion256 || types.kind_of(&c.program.types, tid) == .Complex64 || types.kind_of(&c.program.types, tid) == .Complex128 || types.kind_of(&c.program.types, tid) == .Matrix) {
+				if tid, tid_ok := type_id_from_name(&c.program.types, e.name); tid_ok && (types.is_integer(&c.program.types, tid) || types.is_float(&c.program.types, tid) || types.kind_of(&c.program.types, tid) == .Bool || types.kind_of(&c.program.types, tid) == .Pointer || types.kind_of(&c.program.types, tid) == .Rawptr || types.kind_of(&c.program.types, tid) == .Simd || types.kind_of(&c.program.types, tid) == .Struct || types.kind_of(&c.program.types, tid) == .String || types.kind_of(&c.program.types, tid) == .CString || types.kind_of(&c.program.types, tid) == .Slice || types.kind_of(&c.program.types, tid) == .Array || types.kind_of(&c.program.types, tid) == .Bit_Set || types.kind_of(&c.program.types, tid) == .Dynamic || types.kind_of(&c.program.types, tid) == .Map || types.kind_of(&c.program.types, tid) == .Quaternion64 || types.kind_of(&c.program.types, tid) == .Quaternion128 || types.kind_of(&c.program.types, tid) == .Quaternion256 || types.kind_of(&c.program.types, tid) == .Complex64 || types.kind_of(&c.program.types, tid) == .Complex128 || types.kind_of(&c.program.types, tid) == .Matrix || types.kind_of(&c.program.types, tid) == .Any) {
 					target_type = tid
 					is_conversion = true
 				}
@@ -31872,6 +31879,13 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 					out.pos = e.pos
 					out.left = arg
 					return out
+				}
+				if target_kind_str == .Any {
+					// Box the value: any(x) is the same conversion as cast(any)x.
+					if !coerce_expr(c, arg, target_type) {
+						return nil
+					}
+					return arg
 				}
 				if !types.is_integer_kind(arg_kind) && (arg_kind != .F16 && arg_kind != .F32 && arg_kind != .F64) && arg_kind != .Typeid && arg_kind != .Context && !types.is_enum(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, arg.type) && arg_kind != .Bit_Set && !(arg_kind == .Simd && types.kind_of(&c.program.types, target_type) == .Simd) && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(&c.program.types, target_type))) && !(types.is_integer_kind(types.kind_of(&c.program.types, target_type)) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString)) && !(types.is_complex(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type)) && !(types.is_quaternion(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) && !((types.is_complex(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) || (types.is_quaternion(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type))) && !(target_type == types.RAWPTR && arg_kind == .Procedure) && !(types.kind_of(&c.program.types, target_type) == .Bool && arg_kind == .Bool) && !(types.is_distinct(&c.program.types, target_type) && types.elem_of(&c.program.types, target_type) == arg.type) && !(arg_kind == .Array && target_kind_str == .Array) && arg.type != target_type {
 diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(&c.program.types, arg.type))
