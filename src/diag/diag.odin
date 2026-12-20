@@ -20,6 +20,9 @@ append_fast :: #force_inline proc(arr: ^[dynamic]$T, v: T) #no_bounds_check {
 
 Item :: struct {
 	pos: int,
+	// Optional second source position, rendered by the driver as a follow-up
+	// "\tat file(line:col)" line (note diagnostics like redeclarations).
+	note_pos: int,
 	// Optional explicit location. If file is empty, the driver falls back to
 	// mapping pos against the main source file.
 	file: string,
@@ -61,6 +64,15 @@ add :: proc(list: ^List, pos: int, format: string, args: ..any) {
 
 add_message :: proc(list: ^List, pos: int, message: string) {
 	append_fast(&list.items, Item{pos = pos, message = message})
+}
+
+// add_note is add() with a second source position, rendered by the driver as a
+// follow-up "\tat file(line:col)" line.
+add_note :: proc(list: ^List, pos, note_pos: int, format: string, args: ..any) {
+	add(list, pos, format, ..args)
+	if len(list.items) > 0 {
+		list.items[len(list.items) - 1].note_pos = note_pos
+	}
 }
 
 add_at :: proc(list: ^List, file: string, line, col: int, format: string, args: ..any) {

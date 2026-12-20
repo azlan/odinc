@@ -14971,6 +14971,241 @@ align_up_int :: proc(n, alignment: int) -> int {
 	return ((n + alignment - 1) / alignment) * alignment
 }
 
+// `using` field-name promotion: a name promoted through a `using` field
+// shares the struct's field namespace with the direct fields, so a collision
+// is an error. The reference reports it from whichever side is declared
+// second, with a different message each way, and walks the promoted set
+// recursively (a `using` chain may be cyclic). The walk below follows the AST
+// of the enclosing file, so every promoted entry keeps its source position.
+@(private)
+Using_Entry :: struct {
+	name: string,
+	pos: int,
+	// Identity of the field entity for the cycle guard, mirroring the
+	// reference's "same entity" test: (struct type id, field index).
+	origin_id: types.ID,
+	origin_field: int,
+	direct: bool,
+}
+
+// type_expr_text renders a type expression for a diagnostic. It covers the
+// shapes that appear in struct fields; anything else degrades to "<type>".
+@(private)
+type_expr_text :: proc(te: ^ast.Type_Expr) -> string {
+	if te == nil {
+		return "<invalid>"
+	}
+	#partial switch te.kind {
+	case .Named:
+		if te.pkg != "" {
+			return fmt.tprintf("%s.%s", te.pkg, te.name)
+		}
+		return te.name
+	case .Pointer:
+		return fmt.tprintf("^%s", type_expr_text(te.elem))
+	case .Multi_Pointer:
+		return fmt.tprintf("[^]%s", type_expr_text(te.elem))
+	case .Slice:
+		return fmt.tprintf("[]%s", type_expr_text(te.elem))
+	case .Dynamic:
+		return fmt.tprintf("[dynamic]%s", type_expr_text(te.elem))
+	case .Map:
+		return fmt.tprintf("map[%s]%s", type_expr_text(te.key_elem), type_expr_text(te.elem))
+	case .Array:
+		if te.array_len_name != "" {
+			return fmt.tprintf("[%s]%s", te.array_len_name, type_expr_text(te.elem))
+		}
+		return fmt.tprintf("[%d]%s", te.array_len, type_expr_text(te.elem))
+	case .Anonymous_Struct:
+		b := strings.builder_make()
+		strings.write_string(&b, "struct {")
+		for f, i in te.anon_fields {
+			if i > 0 {
+				strings.write_string(&b, ", ")
+			}
+			if f.is_using {
+				strings.write_string(&b, "using ")
+			}
+			if f.name != "" {
+				strings.write_string(&b, f.name)
+				strings.write_string(&b, ": ")
+			}
+			strings.write_string(&b, type_expr_text(f.type_expr))
+		}
+		strings.write_string(&b, "}")
+		return strings.to_string(b)
+	case .Anonymous_Union:
+		b := strings.builder_make()
+		strings.write_string(&b, "union {")
+		for v, i in te.anon_variants {
+			if i > 0 {
+				strings.write_string(&b, ", ")
+			}
+			strings.write_string(&b, type_expr_text(v))
+		}
+		strings.write_string(&b, "}")
+		return strings.to_string(b)
+	}
+	return "<type>"
+}
+
+@(private)
+struct_shape_text :: proc(sd: ^ast.Struct_Decl) -> string {
+	b := strings.builder_make()
+	strings.write_string(&b, "struct {")
+	for f, i in sd.fields {
+		if i > 0 {
+			strings.write_string(&b, ", ")
+		}
+		if f.is_using {
+			strings.write_string(&b, "using ")
+		}
+		if f.name != "" {
+			strings.write_string(&b, f.name)
+			strings.write_string(&b, ": ")
+		}
+		strings.write_string(&b, type_expr_text(f.type_expr))
+	}
+	strings.write_string(&b, "}")
+	return strings.to_string(b)
+}
+
+@(private)
+local_struct_decl_index :: proc(env: ^Struct_Layout_Env, id: types.ID) -> (int, bool) {
+	for decl_id, i in env.ids {
+		if decl_id == id {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// promote_using_entries adds the field names reachable through `id` (deref
+// pointers, then a struct's fields, recursively through its own using fields)
+// to `scope`. A name already present that is not the same field entity is a
+// collision, reported like the reference: at the existing entry, naming the
+// enclosing struct and the type of the `using` field that promoted it.
+// Returns false when a collision was reported.
+@(private)
+promote_using_entries :: proc(env: ^Struct_Layout_Env, scope: ^[dynamic]Using_Entry, id: types.ID, from_te: ^ast.Type_Expr, shape: string) -> bool {
+	tid := id
+	for types.kind_of(env.tt, tid) == .Pointer {
+		tid = types.elem_of(env.tt, tid)
+	}
+	tid = strip_distinct_id(env.tt, tid)
+	if types.kind_of(env.tt, tid) != .Struct {
+		return true
+	}
+	index, is_local := local_struct_decl_index(env, tid)
+	if !is_local {
+		// Not declared in this file: its fields have no source positions
+		// here, so a collision could not be reported at the right place.
+		return true
+	}
+	sd := &env.decls[index]
+	ok := true
+	for &g, gi in sd.fields {
+		if g.name == "" || g.name == "_" {
+			continue
+		}
+		existing := -1
+		for e, ei in scope^ {
+			if e.name == g.name {
+				existing = ei
+				break
+			}
+		}
+		if existing >= 0 {
+			e := scope[existing]
+			if e.origin_id == tid && e.origin_field == gi {
+				// This field entity is already promoted: a using cycle.
+				continue
+			}
+			diag.add(env.diags, e.pos, "'%s' is already declared in '%s', through 'using' from '%s'", g.name, shape, type_expr_text(from_te))
+			ok = false
+			continue
+		}
+		append(scope, Using_Entry{name = g.name, pos = g.name_pos, origin_id = tid, origin_field = gi})
+		if g.is_using {
+			scratch: diag.List
+			gtid, g_ok := resolve_type_expr(env.tt, g.type_expr, &scratch, "field type")
+			diag.destroy(&scratch)
+			if g_ok && gtid != types.INVALID {
+				if !promote_using_entries(env, scope, gtid, g.type_expr, shape) {
+					ok = false
+				}
+			}
+		}
+	}
+	return ok
+}
+
+@(private)
+check_struct_using_names :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
+	sd := &env.decls[index]
+	has_using := false
+	for &f in sd.fields {
+		if f.is_using {
+			has_using = true
+			break
+		}
+	}
+	if !has_using {
+		return true
+	}
+	id := env.ids[index]
+	scope: [dynamic]Using_Entry
+	defer delete(scope)
+	shape := struct_shape_text(sd)
+	defer delete(shape)
+	ok := true
+	for &f, fi in sd.fields {
+		if f.name == "" {
+			continue
+		}
+		if f.name != "_" {
+			existing := -1
+			for e, ei in scope {
+				if e.name == f.name {
+					existing = ei
+					break
+				}
+			}
+			if existing >= 0 {
+				e := scope[existing]
+				if e.origin_id == id && e.origin_field == fi {
+					// The same field entity is already in scope: a using
+					// cycle re-visited from the other side.
+				} else if !e.direct {
+					// A direct field redeclares a promoted one: report the
+					// later position and note the earlier, like the
+					// reference's position-ordered redeclaration error.
+					p1, p2 := e.pos, f.name_pos
+					if p2 < p1 {
+						p1, p2 = p2, p1
+					}
+					diag.add_note(env.diags, p2, p1, "Redeclaration of '%s' in this scope", f.name)
+					ok = false
+				}
+				// Direct duplicates are reported by the layout pass.
+			} else {
+				append(&scope, Using_Entry{name = f.name, pos = f.name_pos, origin_id = id, origin_field = fi, direct = true})
+			}
+		}
+		if f.is_using {
+			scratch: diag.List
+			tid, t_ok := resolve_type_expr(env.tt, f.type_expr, &scratch, "field type")
+			diag.destroy(&scratch)
+			if t_ok && tid != types.INVALID {
+				if !promote_using_entries(env, &scope, tid, f.type_expr, shape) {
+					ok = false
+				}
+			}
+		}
+	}
+	return ok
+}
+
 @(private)
 type_expr_has_single_upper_unresolved :: proc(tt: ^types.Table, te: ^ast.Type_Expr) -> bool {
 	if te == nil {
@@ -41782,6 +42017,16 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		union_states[i] = .Unresolved
 		if !layout_union(&layout_env, i) {
+			valid = false
+		}
+	}
+	// Names promoted by `using` share the struct's field namespace with the
+	// direct fields; check them once every target layout exists.
+	for &sd_uc, i_uc in file.structs {
+		if struct_ids[i_uc] == types.INVALID || struct_states[i_uc] != .Done {
+			continue
+		}
+		if !check_struct_using_names(&layout_env, i_uc) {
 			valid = false
 		}
 	}

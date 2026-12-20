@@ -398,6 +398,25 @@ main :: proc() -> int {
 }
 
 @(test)
+test_struct_using_cycle_is_allowed :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	// The promoted-name walk must terminate on a using cycle; distinct names
+	// are legal.
+	program, ok := check_text(&file, `package main
+A :: struct { using b: ^B, ax: int }
+B :: struct { using a: ^A, by: int }
+main :: proc() {}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	testing.expect_value(t, len(diags.items), 0)
+}
+
+@(test)
 test_check_procs_bools_and_loops :: proc(t: ^testing.T) {
 	file: source.File
 	defer source.file_destroy(&file)

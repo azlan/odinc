@@ -2767,6 +2767,16 @@ expect_reject struct_duplicate_field "duplicate field" 'package main
 P :: struct { x: int, x: int }
 main :: proc() {}'
 
+expect_reject struct_using_promoted_redeclared "Redeclaration of 'x' in this scope" 'package main
+A :: struct { x: int }
+B :: struct { using a: A, x: int }
+main :: proc() {}'
+
+expect_reject struct_using_promoted_collision "is already declared in" 'package main
+A :: struct { x: int }
+B :: struct { x: int, using a: A }
+main :: proc() {}'
+
 expect_reject len_non_container "'len' is only supported for arrays, strings, slices, and cstrings" 'package main
 main :: proc() { x := len(1) }'
 
