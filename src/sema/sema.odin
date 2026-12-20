@@ -21975,11 +21975,13 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			if ov_decl := find_nested_override(c.const_env, e.name); ov_decl != nil && ov_decl.expr != nil && !(ov_decl.expr.kind == .Ident && ov_decl.expr.name == e.name) {
 				saved_exp_ov := c.expected_type
 				saved_nd_ov := len(c.diags.items)
+				declared_tid_ov: types.ID = types.INVALID
 				if cv_ov, cv_ov_ok := const_eval_expr(c.const_env, ov_decl.expr, false); cv_ov_ok {
 					resize(&c.diags.items, saved_nd_ov)
 					if ov_decl.type_expr != nil {
 						scratch_ov: diag.List
 						if tid_ov, tid_ov_ok := resolve_type_expr(&c.program.types, ov_decl.type_expr, &scratch_ov, "type"); tid_ov_ok {
+							declared_tid_ov = tid_ov
 							cv_ov = const_value_with_declared_type(c.const_env, ov_decl.expr, tid_ov, cv_ov)
 						}
 						diag.destroy(&scratch_ov)
@@ -21991,9 +21993,26 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				} else {
 					resize(&c.diags.items, saved_nd_ov)
 				}
+				// The re-check must see the declared type: a union-typed
+				// constant whose bytes contain pointers materializes by
+				// re-checking, and the initializer alone would type as
+				// the bare variant.
+				if declared_tid_ov == types.INVALID && ov_decl.type_expr != nil {
+					scratch_ov2: diag.List
+					if tid_ov2, tid_ov2_ok := resolve_type_expr(&c.program.types, ov_decl.type_expr, &scratch_ov2, "type"); tid_ov2_ok {
+						declared_tid_ov = tid_ov2
+					}
+					diag.destroy(&scratch_ov2)
+				}
+				if declared_tid_ov != types.INVALID {
+					c.expected_type = declared_tid_ov
+				}
 				out_ov := check_expr(c, ov_decl.expr, false)
 				c.expected_type = saved_exp_ov
 				if out_ov != nil {
+					if declared_tid_ov != types.INVALID && out_ov.type != declared_tid_ov {
+						coerce_expr(c, out_ov, declared_tid_ov)
+					}
 					return out_ov
 				}
 			}
@@ -22008,9 +22027,20 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 						return out_const
 					}
 					saved_exp_decl := c.expected_type
+					if c.const_env.entries[ci].decl.type_expr != nil {
+						scratch_ed: diag.List
+						if tid_ed, tid_ed_ok := resolve_type_expr(&c.program.types, c.const_env.entries[ci].decl.type_expr, &scratch_ed, "type"); tid_ed_ok {
+							c.expected_type = tid_ed
+						}
+						diag.destroy(&scratch_ed)
+					}
 					out_decl := check_expr(c, c.const_env.entries[ci].decl.expr, false)
+					decl_tid_ci := c.expected_type == saved_exp_decl ? types.INVALID : c.expected_type
 					c.expected_type = saved_exp_decl
 					if out_decl != nil {
+						if decl_tid_ci != types.INVALID && out_decl.type != decl_tid_ci {
+							coerce_expr(c, out_decl, decl_tid_ci)
+						}
 						return out_decl
 					}
 					return nil
@@ -22847,12 +22877,19 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			} else if types.kind_of(&c.program.types, exp_left_in) == .Map {
 				exp_left_in = types.info_of(&c.program.types, exp_left_in).key_elem
 			}
-			c.expected_type = exp_left_in
-			if e.left.kind == .Set_Literal {
-				convert_brace_literal(c, e.left, right_pre.type)
+			// A scalar sibling (s in `{1, 2} * s`) must not override the
+			// declared result type (`u: V2 = ...`): the brace keeps the
+			// outer expected type and broadcasts against the scalar.
+			if e.left.kind == .Set_Literal && (((types.is_integer_kind(types.kind_of(&c.program.types, exp_left_in)) && !types.is_enum(&c.program.types, exp_left_in))) || types.is_float(&c.program.types, exp_left_in)) {
+				left = check_expr(c, e.left, false)
+			} else {
+				c.expected_type = exp_left_in
+				if e.left.kind == .Set_Literal {
+					convert_brace_literal(c, e.left, right_pre.type)
+				}
+				left = check_expr(c, e.left, false)
+				c.expected_type = saved_exp_bin0
 			}
-			left = check_expr(c, e.left, false)
-			c.expected_type = saved_exp_bin0
 		} else {
 			if e.left.kind == .Binary && ast_is_untyped_int_const(c, e.left) {
 				saved_exp_lbin := c.expected_type
@@ -22868,9 +22905,11 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 		}
 		saved_exp_bin := c.expected_type
 		if right_needs_hint {
-			c.expected_type = left.type
-			if e.right.kind == .Set_Literal {
-				convert_brace_literal(c, e.right, left.type)
+			if e.right.kind != .Set_Literal || (!((types.is_integer_kind(types.kind_of(&c.program.types, left.type)) && !types.is_enum(&c.program.types, left.type))) && !types.is_float(&c.program.types, left.type)) {
+				c.expected_type = left.type
+				if e.right.kind == .Set_Literal {
+					convert_brace_literal(c, e.right, left.type)
+				}
 			}
 		} else if types.is_integer(&c.program.types, left.type) {
 			c.expected_type = left.type
@@ -29310,6 +29349,26 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			scratch_ti: diag.List
 			tid_ti, tid_ti_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_ti, "type_is")
 			diag.destroy(&scratch_ti)
+			if !tid_ti_ok && e.args[0] != nil && e.args[0].kind == .Call {
+				// type_of(value): resolve the operand as a value (like
+				// typeid_of does) since the type table alone cannot see
+				// locals.
+				operand_ti: ^ast.Expr = nil
+				if e.args[0].type_expr != nil && e.args[0].type_expr.kind == .Type_Of_Expr {
+					operand_ti = e.args[0].type_expr.array_len_expr
+				} else if len(e.args[0].args) == 1 && (call_base_name(e.args[0].name) == "type_of" || (e.args[0].left != nil && call_base_name(e.args[0].left.name) == "type_of")) {
+					operand_ti = e.args[0].args[0]
+				}
+				if operand_ti != nil {
+					saved_nd_ti := len(c.diags.items)
+					if ce_ti := check_expr(c, operand_ti, false); ce_ti != nil && ce_ti.type != types.INVALID {
+						tid_ti = ce_ti.type
+						tid_ti_ok = true
+					} else {
+						resize(&c.diags.items, saved_nd_ti)
+					}
+				}
+			}
 			if tid_ti_ok {
 				res_ti := type_is_predicate(&c.program.types, call_cb, tid_ti)
 				out := new_expr(c)
