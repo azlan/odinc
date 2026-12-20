@@ -329,11 +329,18 @@ soa_leaf_for_offset :: proc(l: ^Lowerer, elem_base: types.ID, off, size: int) ->
 
 // soa_root_index walks down a Field/Swizzle chain to the #soa Index (or #soa
 // pointer) it is rooted at, accumulating the offset within the element. A
-// single-lane swizzle contributes the lane's byte offset.
+// single-lane swizzle contributes the lane's byte offset, and a #soa^ pair (a
+// field or a local holding one) is the base of the path: its own offset is
+// not part of the element.
 @(private)
 soa_root_index :: proc(l: ^Lowerer, e: ^checked.Expr) -> (root: ^checked.Expr, total_off: int) {
 	cur := e
+	first := true
 	for cur != nil {
+		if !first && types.kind_of(l.tt, resolve_distinct_type(l.tt, cur.type)) == .Soa_Pointer {
+			break
+		}
+		first = false
 		if cur.kind == .Field {
 			total_off += cur.field_offset
 			cur = cur.left
