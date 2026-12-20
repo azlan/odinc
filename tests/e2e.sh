@@ -11233,6 +11233,28 @@ main :: proc() {
 	puts("o" + "k")
 }'
 
+# A foreign procedure parameter default is checked at every call site that
+# omits it, so the entities it references must survive reachability pruning.
+build_and_run foreign_default_reaches_referenced_proc 42 'package main
+
+foreign import libc "system:c"
+foreign libc {
+	qsort :: proc(base: rawptr, nmemb: int, size: int, compar: proc "c" (rawptr, rawptr) -> int = cmp_int) ---
+}
+
+cmp_int :: proc "c" (a, b: rawptr) -> int {
+	return (^int)(a)^ - (^int)(b)^
+}
+
+main :: proc() -> int {
+	arr := [4]int{4, 1, 3, 2}
+	qsort(raw_data(arr[:]), len(arr), size_of(int))
+	for v, i in arr {
+		if v != i + 1 { return i + 1 }
+	}
+	return 42
+}'
+
 # #location of an entity (and of the call site) is usable in globals and
 # expressions, and both agree.
 build_and_run location_global_and_expr 42 'package main

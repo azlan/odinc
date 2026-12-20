@@ -37972,6 +37972,13 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		resize(&r.work, len(r.work) - 1)
 		apd := &file.procs[ai]
 		if apd.is_foreign {
+			// A foreign procedure has no body to walk, but its parameter
+			// defaults are checked at every call site that omits them, so
+			// what they reference must stay reachable (e.g. scandir's
+			// `compar: ... = alphasort`).
+			for &param in apd.params {
+				ast_reach_expr(&r, param.default_expr)
+			}
 			continue
 		}
 		// Deferred body (experimental parser2 frontend): parse and lower it
