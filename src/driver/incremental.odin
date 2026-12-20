@@ -11,6 +11,7 @@ import "../ast"
 import "../diag"
 import "../lexer2"
 import "../packages"
+import "../sandbox"
 import "../sema"
 import x64 "../backend/x64"
 import src "../source"
@@ -608,6 +609,15 @@ collect_load_expr :: proc(e: ^ast.Expr, f: ^ast.File, sink: ^load_sink) {
 	if e.kind == .Load {
 		path, path_ok := resolve_load_path(e.args[0] if len(e.args) == 1 else nil, f, 0)
 		if path_ok {
+			// The target may still be relative (a path computed from a
+			// constant) or use a library collection: resolve it exactly like
+			// the checker does before reading. #exists targets are hashed by
+			// content when they are readable files, and stay conservative
+			// (unresolvable) otherwise.
+			full, _, resolved := sandbox.resolve_path(path, e.load_base)
+			if resolved {
+				path = full
+			}
 			if e.load_dir {
 				append(&sink.dirs, path)
 			} else {
