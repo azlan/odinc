@@ -2185,6 +2185,82 @@ main :: proc() -> int {
 }`,
 		10,
 	},
+	{
+		// A wide SIMD vector is a memory object in this IR: the local is an
+		// alloca, copies are blits, and every lane-wise operation is a scalar
+		// load/op/store loop. The literal fills the object, static and dynamic
+		// indexing read and write single lanes, and + - * / (plus bitwise on
+		// integer lanes) run over all lanes.
+		"wide_simd_local_ops",
+		`package main
+main :: proc() -> int {
+	v := #simd[8]f32{1, 2, 3, 4, 5, 6, 7, 8}
+	w := v
+	w[0] = 10
+	w[3] -= 1
+	sum := v + w
+	if sum[0] != 11 { return 1 }
+	if sum[3] != 7 { return 2 }
+	prod := v * w
+	if prod[0] != 10 { return 3 }
+	if prod[7] != 64 { return 4 }
+	diff := v - w
+	if diff[0] != -9 { return 5 }
+	quot := #simd[8]f32{2, 4, 6, 8, 10, 12, 14, 16} / #simd[8]f32{2, 2, 2, 2, 2, 2, 2, 2}
+	if quot[0] != 1 || quot[7] != 8 { return 6 }
+	acc := f32(0)
+	for i in 0 ..< 8 {
+		w[i] = f32(i)
+	}
+	for i in 0 ..< 8 {
+		acc += w[i]
+	}
+	if acc != 28 { return 7 }
+	if len(v) != 8 { return 8 }
+	if v != v { return 9 }
+	if v == w { return 10 }
+	c := v + v
+	c += v
+	if c[0] != 3 { return 11 }
+	q := v.zyxw
+	if q[0] != 3 || q[3] != 4 { return 12 }
+	if simd_extract(v, 5) != 6 { return 13 }
+	r := simd_replace(v, 0, 42)
+	if r[0] != 42 || v[0] != 1 { return 14 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Integer and half lanes: bitwise operators run lane-wise, half
+		// arithmetic widens each lane to f32 and narrows back, and a 32-byte
+		// vector passed by value and returned through the hidden result
+		// buffer keeps its lanes.
+		"wide_simd_lanes_abi",
+		`package main
+id :: #force_no_inline proc(v: #simd[8]f32) -> #simd[8]f32 {
+	return v
+}
+main :: proc() -> int {
+	a := #simd[8]u32{1, 2, 3, 4, 5, 6, 7, 8}
+	b := a & #simd[8]u32{255, 255, 255, 255, 255, 255, 255, 255}
+	if b[4] != 5 { return 1 }
+	c := a | #simd[8]u32{16, 16, 16, 16, 16, 16, 16, 16}
+	if c[0] != 17 { return 2 }
+	d := a ~ #simd[8]u32{1, 1, 1, 1, 1, 1, 1, 1}
+	if d[1] != 3 { return 3 }
+	h := #simd[16]f16{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}
+	h2 := h + h
+	if h2[0] != 2 || h2[15] != 32 { return 4 }
+	hd := h / #simd[16]f16{2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2}
+	if hd[1] != 1 || hd[7] != 4 { return 5 }
+	v := #simd[8]f32{1, 2, 3, 4, 5, 6, 7, 8}
+	w := id(v)
+	if w[0] != 1 || w[7] != 8 { return 6 }
+	return 42
+}`,
+		42,
+	},
 }
 
 @(test)
@@ -5717,5 +5793,6 @@ main :: proc() -> int {
 `
 	testing.expect_value(t, got, want)
 }
+
 
 
