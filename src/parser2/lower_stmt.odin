@@ -60,8 +60,6 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		}
 		if inner != nil && inner.kind == .Call_Expr && inner.a != nil && inner.a.kind == .Basic_Directive {
 			switch inner.a.text {
-			case "assert":
-				return empty_marker(l, int(n.begin))
 			case "panic":
 				s.kind = .Expr
 				s.expr = lower_expr(l, inner)

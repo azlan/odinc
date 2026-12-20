@@ -684,7 +684,7 @@ walk_file_decl :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
 		// directives reach here. Mirror the production parser, which drops
 		// #assert and keeps nothing else.
 		if ctx.included {
-			lower_file_expr_stmt(l, n)
+			lower_file_expr_stmt(l, n, ctx)
 		}
 		reset_pending(l)
 	case .Empty_Stmt:
@@ -1797,12 +1797,22 @@ collect_union_poly_names :: proc(l: ^Lower, ud: ^ast.Union_Decl) {
 	delete(extra)
 }
 
-// lower_file_expr_stmt drops file-scope `#assert(...)` expressions like the
-// production parser.
-lower_file_expr_stmt :: proc(l: ^Lower, n: ^Node) {
+// lower_file_expr_stmt keeps file-scope `#assert(...)` as a synthetic constant
+// declaration (the constant machinery evaluates it and reports false
+// assertions) and drops nothing else.
+lower_file_expr_stmt :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
 	if n.a != nil && n.a.kind == .Call_Expr && n.a.a != nil && n.a.a.kind == .Basic_Directive {
 		switch n.a.a.text {
 		case "assert":
+			cd := ast.Const_Decl{
+				name = arena_str_int(l, "__assert_ct_", u64(n.begin)),
+				name_pos = int(n.begin),
+				pos = int(n.begin),
+				expr = lower_expr(l, n.a),
+				when_cond = ctx.when_cond,
+				when_neg = ctx.when_neg,
+			}
+			append(&l.consts, cd)
 			return
 		case "panic":
 			st := new_stmt_node(l)

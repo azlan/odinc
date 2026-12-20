@@ -13708,6 +13708,24 @@ main :: proc() {
 	defer do return
 }'
 
+# #assert is evaluated at compile time: a true condition is a no-op, a false
+# one is an error with the condition text and the optional message.
+build_and_run compile_time_assert 0 'package main
+main :: proc() -> int {
+	#assert(1 + 1 == 2)
+	#assert(size_of(int) == 8)
+	return 0
+}'
+
+expect_reject compile_time_assert_false "Compile time assertion: false" 'package main
+main :: proc() {
+	#assert(false)
+}'
+
+expect_reject compile_time_assert_message "one is not two" 'package main
+#assert(1 == 2, "one is not two")
+main :: proc() {}'
+
 # An exit statement inside a defer is rejected, a nested procedure literal's
 # own return is not.
 expect_reject return_in_defer "'return' cannot be used within a defer statement" 'package main

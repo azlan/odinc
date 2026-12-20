@@ -4366,6 +4366,10 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	#partial switch e.kind {
 	case .Int_Literal:
+		if e.type == types.VOID {
+			// No-op marker (a satisfied compile-time #assert).
+			return INVALID_VALUE
+		}
 		if value_class(l.tt, e.type) == .Pair_Int {
 			// 2-word literal: low word plus the high word sema computed.
 			lo := const_int(&l.b, types.U64, e.int_value)

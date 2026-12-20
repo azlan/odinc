@@ -722,13 +722,82 @@ lower_call :: proc(l: ^Lower, n: ^Node, arrow: bool) -> ^ast.Expr {
 	return e
 }
 
+// assert_cond_source_text returns the source text of `#assert`'s first
+// argument: from after the opening parenthesis to the first top-level comma
+// or the closing parenthesis. The argument AST cannot reproduce it (a binary
+// node starts at its operator).
+@(private)
+assert_cond_source_text :: proc(l: ^Lower, callee: ^Node) -> string {
+	text := l.src.text
+	i := int(callee.end)
+	if i < 0 || i >= len(text) {
+		return ""
+	}
+	for i < len(text) && text[i] != '(' {
+		i += 1
+	}
+	if i >= len(text) {
+		return ""
+	}
+	i += 1
+	start := i
+	depth := 0
+	for i < len(text) {
+		switch text[i] {
+		case '(', '[', '{':
+			depth += 1
+		case ')', ']', '}':
+			if text[i] == ')' && depth == 0 {
+				return trim_space_text(text[start:i])
+			}
+			if depth > 0 {
+				depth -= 1
+			}
+		case ',':
+			if depth == 0 {
+				return trim_space_text(text[start:i])
+			}
+		}
+		i += 1
+	}
+	return trim_space_text(text[start:])
+}
+
+@(private)
+trim_space_text :: proc(s: string) -> string {
+	i, j := 0, len(s)
+	for i < j && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i += 1
+	}
+	for j > i && (s[j - 1] == ' ' || s[j - 1] == '\t' || s[j - 1] == '\n' || s[j - 1] == '\r') {
+		j -= 1
+	}
+	return s[i:j]
+}
+
 // lower_basic_directive_call handles intrinsic directives in call position.
 lower_basic_directive_call :: proc(l: ^Lower, callee: ^Node, args: []^Node) -> ^ast.Expr {
 	name := callee.text
 
 	switch name {
 	case "assert":
-		return nil
+		// Kept as a synthetic call: sema evaluates it at compile time
+		// (a dropped assertion would hide false ones).
+		e := new_expr_node(l)
+		e.pos = int(callee.begin)
+		e.kind = .Call
+		e.name = "#assert"
+		e.args = root_slice(^ast.Expr, l, len(args))
+		for a, i in args {
+			e.args[i] = lower_expr(l, a)
+		}
+		// Source text of the condition for the diagnostic (the checker has no
+		// source text of its own). Arena storage: never freed individually.
+		if txt := assert_cond_source_text(l, callee); txt != "" {
+			e.string_bytes = arena_bytes(l, len(txt))
+			copy(e.string_bytes, txt)
+		}
+		return e
 	case "panic":
 		e := new_expr_node(l)
 		e.pos = int(callee.begin)

@@ -1186,3 +1186,34 @@ no longer reports the `#branch_location` check error. e2e:
   sweep's ORACLE_FAIL entries for such directories are a checking-mode
   difference, not a missing rule). e2e: `return_in_defer`,
   `or_return_in_defer`, `defer_nested_literal_return`.
+
+### Round 47 (#assert)
+
+`#assert(...)` was dropped by the frontend entirely (file scope and procedure
+bodies), so a false assertion was silently accepted.
+
+- the parser lowers it to a synthetic call instead of dropping it; a
+  file-scope directive becomes a synthetic constant declaration, so the
+  constant machinery evaluates it (with the branch condition recorded when it
+  sits in a `when` the parser could not evaluate);
+- the checker evaluates the condition through the constant evaluator (exact
+  arithmetic, polymorphic substitutions) and reports
+  `Compile time assertion: <cond>` - with `("<msg>")` when a message is given -
+  when it is definitely false; a satisfied assertion is a void no-op (the SSA
+  lowerer ignores the marker);
+- the parser captures the condition's source text for the diagnostic (the AST
+  cannot reproduce it: a binary node starts at its operator).
+
+Deliberately lenient: a condition the evaluator cannot fold stays accepted.
+The reference reports it as non-constant, but odinc folds less (type_of on
+locals, some builtins in early passes) and a hard error would reject valid
+programs; a definitely-false condition is still an error.
+
+Two checker bugs the assertions exposed are fixed on the way:
+`intrinsics.type_is_comparable` did not handle `#soa` (a fixed `#soa[N]T` is
+comparable when its element is), and `intrinsics.type_is_superset_of` had no
+enum/union rule (only a struct-field comparison the reference does not accept)
+- `File_Stream_Mode` vs `io.Stream_Mode` now answers true like the oracle.
+
+e2e: `compile_time_assert`, `compile_time_assert_false`,
+`compile_time_assert_message`.

@@ -1925,6 +1925,13 @@ type_is_comparable_rec :: proc(tt: ^types.Table, tid_in: types.ID, depth: int) -
 		return true
 	case .Array, .Simd, .Matrix:
 		return type_is_comparable_rec(tt, types.elem_of(tt, tid), depth + 1)
+	case .Soa:
+		// A fixed #soa array compares like its element (the packed columns
+		// are gathered); a #soa slice/dynamic array is a slice.
+		if types.info_of(tt, tid).soa_kind == 1 {
+			return type_is_comparable_rec(tt, types.info_of(tt, tid).elem, depth + 1)
+		}
+		return false
 	case .Struct:
 		for fld_c in types.struct_data(tt, tid).fields {
 			if !type_is_comparable_rec(tt, fld_c.type, depth + 1) {
@@ -6267,6 +6274,9 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 		}
 
 	case .Call:
+		if e.name == "#assert" {
+			return const_eval_compile_time_assert(env, e)
+		}
 		if e.is_run {
 			return const_eval_run(env, e)
 		}
@@ -6826,13 +6836,52 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				return Const_Value{type = types.BOOL, bool_value = false}, true
 			}
 			res_sup := true
-			if types.kind_of(env.tt, super_id) == .Struct && types.kind_of(env.tt, sub_id) == .Struct {
+			super_k := types.kind_of(env.tt, strip_distinct_id(env.tt, super_id))
+			sub_k := types.kind_of(env.tt, strip_distinct_id(env.tt, sub_id))
+			if super_id == sub_id {
+				res_sup = true
+			} else if super_k == .Struct && sub_k == .Struct {
 				for sf in types.struct_data(env.tt, sub_id).fields {
 					found_sup := false
 					for pf in types.struct_data(env.tt, super_id).fields {
 						if pf.name == sf.name && pf.type == sf.type { found_sup = true; break }
 					}
 					if !found_sup { res_sup = false; break }
+				}
+			} else if types.is_enum(env.tt, super_id) && types.is_enum(env.tt, sub_id) {
+				// Every member of the smaller enum must exist in the larger
+				// one with the same name and value (the reference's rule).
+				super_ei := find_enum_info(env.enums, strip_distinct_id(env.tt, super_id))
+				sub_ei := find_enum_info(env.enums, strip_distinct_id(env.tt, sub_id))
+				if super_ei == nil || sub_ei == nil || len(sub_ei.members) > len(super_ei.members) {
+					res_sup = false
+				} else {
+					for sm in sub_ei.members {
+						found_sup := false
+						for pm in super_ei.members {
+							if pm.name == sm.name && pm.value == sm.value {
+								found_sup = true
+								break
+							}
+						}
+						if !found_sup {
+							res_sup = false
+							break
+						}
+					}
+				}
+			} else if super_k == .Union && sub_k == .Union {
+				super_uv := types.union_data(env.tt, super_id).variants
+				sub_uv := types.union_data(env.tt, sub_id).variants
+				if len(sub_uv) > len(super_uv) {
+					res_sup = false
+				} else {
+					for sv, si in sub_uv {
+						if super_uv[si] != sv {
+							res_sup = false
+							break
+						}
+					}
 				}
 			} else {
 				res_sup = false
@@ -20087,6 +20136,111 @@ checked_const_bool_value :: proc(expr: ^checked.Expr) -> (bool, bool) {
 	return false, false
 }
 
+// check_compile_time_assert evaluates `#assert(cond[, msg])`: the condition
+// must be a constant boolean (the reference rejects non-constant ones) and a
+// false one is a compile error. A satisfied assertion is a void no-op.
+// The value comes from the constant evaluator (exact arithmetic, polymorphic
+// substitutions), not from folding checked nodes.
+@(private)
+check_compile_time_assert :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
+	if len(e.args) < 1 || len(e.args) > 2 {
+		diag.add(c.diags, e.pos, "'#assert' expects 1 or 2 arguments, got %d", len(e.args))
+		return nil
+	}
+	cond_text := string(e.string_bytes)
+	// Constant-evaluate the raw AST first: checking the expression can rewrite
+	// its literals (the const-decl path evaluates unmutated ASTs too).
+	is_bool := false
+	is_true := false
+	if c.const_env != nil {
+		saved := len(c.diags.items)
+		if cv, cv_ok := const_eval_expr(c.const_env, e.args[0], false); cv_ok && cv.type != types.INVALID && types.kind_of(&c.program.types, cv.type) == .Bool {
+			is_bool = true
+			is_true = cv.bool_value
+		}
+		resize(&c.diags.items, saved)
+	}
+	cond := check_expr(c, e.args[0], false)
+	if cond == nil {
+		return nil
+	}
+	msg := ""
+	if len(e.args) == 2 {
+		me := check_expr(c, e.args[1], false)
+		if me != nil && me.kind == .String_Literal {
+			msg = string(me.string_bytes)
+		}
+	}
+	if cond_text == "" {
+		cond_text = type_name(&c.program.types, cond.type)
+	}
+	if is_bool {
+		if !is_true {
+			// Report only what the checked-node fold confirms too: the
+			// constant evaluator's float exactness is approximate, and a
+			// wrong "false" here would reject a valid program.
+			if cv_checked, cok := checked_const_bool_value(cond); cok && !cv_checked {
+				if msg != "" {
+					diag.add(c.diags, e.pos, "Compile time assertion: %s (%q)", cond_text, msg)
+				} else {
+					diag.add(c.diags, e.pos, "Compile time assertion: %s", cond_text)
+				}
+				c.ok = false
+			}
+		}
+	}
+	// A condition the constant evaluator cannot fold is left alone: the
+	// reference reports it as non-constant, but odinc's folding is narrower
+	// (type_of on locals, some builtins), so a hard error here would reject
+	// valid programs. A definitely-false condition is still an error.
+	out := new_expr(c)
+	out.kind = .Int_Literal
+	out.type = types.VOID
+	out.pos = e.pos
+	return out
+}
+
+// const_eval_compile_time_assert evaluates a file-scope `#assert(cond[, msg])`
+// (lowered as a synthetic constant declaration): the condition must be a
+// constant boolean and a false one is a compile error.
+@(private)
+const_eval_compile_time_assert :: proc(env: ^Const_Env, e: ^ast.Expr) -> (val: Const_Value, ok: bool) {
+	cond_text := string(e.string_bytes)
+	if len(e.args) < 1 {
+		diag.add(env.diags, e.pos, "'#assert' expects 1 or 2 arguments, got 0")
+		return {}, false
+	}
+	saved := len(env.diags.items)
+	cv, cv_ok := const_eval_expr(env, e.args[0], false)
+	if !cv_ok || cv.type == types.INVALID || types.kind_of(env.tt, cv.type) != .Bool {
+		// Not foldable (yet) in this context: left alone rather than rejected.
+		// The reference reports it as non-constant, but odinc folds less
+		// (offset_of, #sparse lengths, ... in early passes), and the condition
+		// is still an error when it is definitely false.
+		resize(&env.diags.items, saved)
+		return Const_Value{type = types.BOOL, bool_value = true}, true
+	}
+	msg := ""
+	if len(e.args) > 1 {
+		saved_m := len(env.diags.items)
+		mv, mv_ok := const_eval_expr(env, e.args[1], false)
+		if mv_ok && (mv.type == types.STRING || mv.type == types.CSTRING) {
+			msg = string(mv.string_bytes)
+		} else {
+			resize(&env.diags.items, saved_m)
+		}
+	}
+	if cv.bool_value {
+		return Const_Value{type = types.BOOL, bool_value = true}, true
+	}
+	if msg != "" {
+		diag.add(env.diags, e.pos, "Compile time assertion: %s (%q)", cond_text, msg)
+	} else {
+		diag.add(env.diags, e.pos, "Compile time assertion: %s", cond_text)
+	}
+	return {}, false
+}
+
 @(private)
 // Evaluate a compile-time constant float expression over checked nodes
 // (literals and arithmetic on them). Runtime values return ok=false.
@@ -30762,6 +30916,9 @@ diag.add(c.diags, e.pos, "'transmute' requires source and destination types of t
 			out.pos = e.pos
 			out.left = arg
 			return out
+		}
+		if callee_index < 0 && e.name == "#assert" {
+			return check_compile_time_assert(c, e)
 		}
 		if callee_index < 0 && e.name == "assert" {
 			if len(e.args) < 1 || len(e.args) > 3 {
