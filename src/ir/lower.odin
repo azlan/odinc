@@ -8194,6 +8194,73 @@ lower_simd_mem_neg :: proc(l: ^Lowerer, type_id: types.ID, x: Value_ID) -> Value
 	return buf
 }
 
+// simd_lane_bits_type is the unsigned integer type with the same size as a
+// SIMD lane: mask lanes and bit-gathered lanes are read and written as raw
+// bits of that width.
+@(private)
+simd_lane_bits_type :: proc(esize: int) -> types.ID {
+	switch esize {
+	case 1:
+		return types.U8
+	case 2:
+		return types.U16
+	case 4:
+		return types.U32
+	}
+	return types.U64
+}
+
+// lower_simd_mem_mask_cmp builds the lane mask of a comparison between two
+// wide SIMD values (memory objects): every lane compares as the equivalent
+// scalar comparison and an all-ones or zero mask lane of the lane's bit width
+// is stored into a fresh result object, exactly like emit_simd_binary's mask
+// path. Float lanes use IEEE comparisons (NaN never matches for eq/lt/le/gt/ge
+// and always matches ne, -0.0 equals 0.0), half lanes widen to f32, integer
+// lanes compare at their own width with their own signedness.
+@(private)
+lower_simd_mem_mask_cmp :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: types.ID, x, y: Value_ID) -> Value_ID {
+	elem, lanes := simd_elem(l, operand_type)
+	esize := elem == types.INVALID ? 0 : types.size_of(l.tt, elem)
+	if esize <= 0 || esize > 8 || lanes <= 0 || !is_address_value(l, x) || !is_address_value(l, y) {
+		lower_failf(l, "mask comparison of unsupported type %s", types.name_of(l.tt, operand_type))
+		return INVALID_VALUE
+	}
+	ek := types.kind_of(l.tt, resolve_distinct_type(l.tt, elem))
+	is_float := ek == .F32 || ek == .F64
+	is_half := ek == .F16
+	signed := types.is_signed_integer(l.tt, elem)
+	if !is_float && !is_half && !types.is_integer(l.tt, elem) {
+		lower_failf(l, "mask comparison of unsupported type %s", types.name_of(l.tt, operand_type))
+		return INVALID_VALUE
+	}
+	buf := alloca(&l.b, type_id)
+	ptr_elem := types.add_pointer(l.tt, elem)
+	bits := simd_lane_bits_type(esize)
+	ptr_bits := types.add_pointer(l.tt, bits)
+	ones := const_int(&l.b, bits, ~u64(0))
+	zero := const_int(&l.b, bits, 0)
+	for i in 0 ..< lanes {
+		off := i * esize
+		cond: Value_ID
+		if is_float || is_half {
+			xv := load(&l.b, field_ptr(&l.b, x, off, ptr_elem), elem)
+			yv := load(&l.b, field_ptr(&l.b, y, off, ptr_elem), elem)
+			if is_half {
+				xv = convert(&l.b, .FPExt, types.F32, xv)
+				yv = convert(&l.b, .FPExt, types.F32, yv)
+			}
+			cond = fcmp(&l.b, cmp_pred(op, true), xv, yv)
+		} else {
+			xv := load(&l.b, field_ptr(&l.b, x, off, ptr_elem), elem)
+			yv := load(&l.b, field_ptr(&l.b, y, off, ptr_elem), elem)
+			cond = icmp(&l.b, cmp_pred(op, signed), types.BOOL, xv, yv)
+		}
+		mask := select_value(&l.b, bits, cond, ones, zero)
+		store(&l.b, field_ptr(&l.b, buf, off, ptr_bits), mask)
+	}
+	return buf
+}
+
 // simd_elem returns the lane type and lane count of a SIMD type (through
 // distincts), or INVALID/0 when it is not a SIMD type.
 @(private)
@@ -8226,6 +8293,12 @@ lower_simd_mem_lane_op :: proc(l: ^Lowerer, op: checked.Binary_Op, elem: types.I
 			return binary(&l.b, .FMul, elem, x, y)
 		case .Quo:
 			return binary(&l.b, .FDiv, elem, x, y)
+		case .Min:
+			// minss/maxss return the second operand when the first is NaN or
+			// the two are equal: exactly `x < y ? x : y` (and `x > y` for max).
+			return select_value(&l.b, elem, fcmp(&l.b, .Lt, x, y), x, y)
+		case .Max:
+			return select_value(&l.b, elem, fcmp(&l.b, .Gt, x, y), x, y)
 		}
 	} else {
 		signed := types.is_signed_integer(l.tt, elem)
@@ -8249,6 +8322,11 @@ lower_simd_mem_lane_op :: proc(l: ^Lowerer, op: checked.Binary_Op, elem: types.I
 		case .AndNot:
 			ny := unary(&l.b, .Not, elem, y)
 			return binary(&l.b, .And, elem, x, ny)
+		case .Min:
+			// The direct emitter keeps the left lane on equality (jcc .LE).
+			return select_value(&l.b, elem, icmp(&l.b, signed ? .Le : .Ule, types.BOOL, x, y), x, y)
+		case .Max:
+			return select_value(&l.b, elem, icmp(&l.b, signed ? .Ge : .Uge, types.BOOL, x, y), x, y)
 		}
 	}
 	lower_failf(l, "unsupported SIMD lane operator: %s", op)
@@ -8358,9 +8436,13 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 	if k == .Simd && types.kind_of(l.tt, type_id) == .Simd {
 		// A mask-valued comparison of a vector that is not one 16-byte XMM
 		// word (8-byte SIMD lives in a GP word, wider vectors are memory
-		// objects): the packed mask forms are all Vec128.
+		// objects): the packed mask forms are all Vec128, so a memory-class
+		// vector compares lane by lane.
 		#partial switch op {
 		case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+			if value_class(l.tt, operand_type) == .Mem {
+				return lower_simd_mem_mask_cmp(l, op, operand_type, type_id, x, y)
+			}
 			lower_failf(l, "mask comparison of %s values", types.name_of(l.tt, operand_type))
 			return INVALID_VALUE
 		}
