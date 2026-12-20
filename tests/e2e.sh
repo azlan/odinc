@@ -2788,6 +2788,27 @@ A :: struct { x: int }
 B :: struct { x: int, using a: A }
 main :: proc() {}'
 
+# The same foreign symbol declared twice must agree on its procedure type ...
+expect_reject foreign_redeclaration_mismatch "Redeclaration of foreign procedure" 'package main
+foreign import libc "system:c"
+foreign libc {
+	@(link_name="puts") puts_a :: proc(s: cstring) -> i32 ---
+	@(link_name="puts") puts_b :: proc(x: int) -> i32 ---
+}
+main :: proc() {}'
+
+# ... while identical redeclarations are allowed (and link once).
+build_and_run foreign_redeclaration_same 42 'package main
+foreign import libc "system:c"
+foreign libc {
+	@(link_name="puts") puts_a :: proc(s: cstring) -> i32 ---
+	@(link_name="puts") puts_b :: proc(s: cstring) -> i32 ---
+}
+main :: proc() -> int {
+	puts_b("foreign redecl ok")
+	return 42
+}'
+
 expect_reject len_non_container "'len' is only supported for arrays, strings, slices, and cstrings" 'package main
 main :: proc() { x := len(1) }'
 

@@ -40817,6 +40817,88 @@ check_export_link_names :: proc(file: ^ast.File, is_template: []bool, diags: ^di
 	return ok
 }
 
+// foreign_param_similar is the reference's lenient parameter comparison for
+// one foreign entity declared with several signatures: integers of the same
+// size (signedness and bool/bit_set included), the pointer-like family,
+// cstring vs byte pointers, slices element-wise, and equal structs.
+@(private)
+foreign_param_similar :: proc(tt: ^types.Table, x_in, y_in: types.ID) -> bool {
+	x := strip_distinct_id(tt, x_in)
+	y := strip_distinct_id(tt, y_in)
+	if x == y {
+		return true
+	}
+	kx := types.kind_of(tt, x)
+	ky := types.kind_of(tt, y)
+
+	x_int_like := types.is_integer_kind(kx) || kx == .Bool || kx == .Bit_Set || kx == .Typeid
+	y_int_like := types.is_integer_kind(ky) || ky == .Bool || ky == .Bit_Set || ky == .Typeid
+	if x_int_like && y_int_like {
+		return types.size_of(tt, x) == types.size_of(tt, y)
+	}
+
+	x_ptr_like := kx == .Pointer || kx == .Multi_Pointer || kx == .Procedure
+	y_ptr_like := ky == .Pointer || ky == .Multi_Pointer || ky == .Procedure
+	if x_ptr_like && y_ptr_like {
+		return true
+	}
+	if kx == .CString && ky == .CString {
+		return true
+	}
+	if kx == .CString || ky == .CString {
+		other := y if kx == .CString else x
+		ok := types.kind_of(tt, other) == .Pointer || types.kind_of(tt, other) == .Multi_Pointer
+		return ok && types.size_of(tt, types.elem_of(tt, other)) == 1
+	}
+	if kx == .Rawptr || ky == .Rawptr {
+		return types.size_of(tt, x) == types.size_of(tt, y)
+	}
+	if kx == .Slice && ky == .Slice {
+		return foreign_param_similar(tt, types.elem_of(tt, x), types.elem_of(tt, y))
+	}
+	if kx == .Struct && ky == .Struct {
+		xd := types.struct_data(tt, x)
+		yd := types.struct_data(tt, y)
+		xs := types.size_of(tt, x)
+		if xs != types.size_of(tt, y) || types.align_of(tt, x) != types.align_of(tt, y) || xd.is_raw_union != yd.is_raw_union {
+			return false
+		}
+		if xs > 16 || xd.is_raw_union {
+			return true
+		}
+		if len(xd.fields) == len(yd.fields) {
+			for i in 0 ..< len(xd.fields) {
+				if !foreign_param_similar(tt, xd.fields[i].type, yd.fields[i].type) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// foreign_signatures_similar mirrors are_signatures_similar_enough: the same
+// parameter and result counts, variadic shape, and leniently similar params.
+@(private)
+foreign_signatures_similar :: proc(tt: ^types.Table, a, b: ^checked.Procedure) -> bool {
+	if a.param_count != b.param_count || len(a.returns) != len(b.returns) {
+		return false
+	}
+	if a.is_variadic != b.is_variadic {
+		return false
+	}
+	if a.is_variadic && a.variadic_index != b.variadic_index {
+		return false
+	}
+	for i in 0 ..< a.param_count {
+		if !foreign_param_similar(tt, a.locals[i].type, b.locals[i].type) {
+			return false
+		}
+	}
+	return true
+}
+
 // proc_signatures_similar reports whether two checked procedures have the same
 // shape for link-name clash purposes: parameter and result counts and
 // structurally equal parameter/result types.
@@ -41020,6 +41102,7 @@ check_proc_group_member_types :: proc(file: ^ast.File, member_index: map[string]
 @(private)
 check_export_foreign_clashes :: proc(file: ^ast.File, program: ^checked.Program, diags: ^diag.List) -> bool {
 	ok := true
+	tt := &program.types
 	foreign_by_name: map[string]int
 	defer delete(foreign_by_name)
 	for &fp, fi in program.procs {
@@ -41033,14 +41116,28 @@ check_export_foreign_clashes :: proc(file: ^ast.File, program: ^checked.Program,
 		if fname == "" {
 			continue
 		}
-		if _, exists := foreign_by_name[fname]; !exists {
-			foreign_by_name[fname] = fi
+		if prev, exists := foreign_by_name[fname]; exists {
+			// The same external entity declared twice must agree on its type.
+			if foreign_signatures_similar(tt, &program.procs[prev], &fp) {
+				continue
+			}
+			pos := 0
+			if ai := find_ast_proc_index(file, fp.name); ai >= 0 {
+				pos = file.procs[ai].name_pos
+			}
+			prev_pos := 0
+			if ai := find_ast_proc_index(file, program.procs[prev].name); ai >= 0 {
+				prev_pos = file.procs[ai].name_pos
+			}
+			diag.add_note(diags, pos, prev_pos, "Redeclaration of foreign procedure '%s' with different type signatures", fname)
+			ok = false
+			continue
 		}
+		foreign_by_name[fname] = fi
 	}
 	if len(foreign_by_name) == 0 {
 		return true
 	}
-	tt := &program.types
 	for &ep, _ in program.procs {
 		if !ep.is_export || ep.export_name == "" {
 			continue
@@ -43333,7 +43430,10 @@ types.add_alias(&program.types, cd.name, tid)
 		if is_template[apd_index] {
 			continue
 		}
-		if reachable_only && !ast_needed[apd_index] {
+		if reachable_only && !ast_needed[apd_index] && !apd.is_foreign {
+			// Foreign declarations are checked even when nothing calls them:
+			// their signatures are package surface, and several declarations
+			// of one external symbol must agree on their type.
 			continue
 		}
 		if rec_pi, ok_pi := iface_procs[apd.name]; ok_pi && rec_pi.param_count == len(apd.params) && iface_package_skipped(interfaces, apd.name) {
