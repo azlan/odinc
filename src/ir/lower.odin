@@ -8657,7 +8657,8 @@ lower_f16_reduce :: proc(l: ^Lowerer, e: ^checked.Expr, x: Value_ID, elem: types
 // lower_simd_bit_gather lowers simd_extract_msbs/lsbs (or_index 0/1): lane 0
 // becomes the lowest bit of the result and each later lane the next one up,
 // reading the top or low bit of every lane - the direct emitter's fold. The
-// result must fit one machine word (the direct emitter only ever fills RAX).
+// result accumulates one u64 word at a time, so a two-word bit set keeps every
+// lane bit.
 @(private)
 lower_simd_bit_gather :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	x := lower_expr(l, e.left)
@@ -8673,30 +8674,46 @@ lower_simd_bit_gather :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	esize := types.size_of(l.tt, elem)
 	lanes := info.array_len
 	res_size := types.size_of(l.tt, e.type)
-	if esize <= 0 || esize > 8 || lanes > 64 || res_size > 8 {
+	words := (res_size + 7) / 8
+	if esize <= 0 || esize > 8 || lanes <= 0 || words < 1 || words > 2 {
 		lower_fail(l, "simd bit-gather extract")
 		return INVALID_VALUE
 	}
+	// The bit set representation holds at most two words; lane bits past the
+	// storage are not representable and drop out (the direct emitter's
+	// accumulator has the same width).
+	count := min(lanes, words * 64)
 	lane_ty := simd_lane_bits_type(esize)
 	ptr_lane := types.add_pointer(l.tt, lane_ty)
-	acc := const_int(&l.b, types.U64, 0)
-	for li := lanes - 1; li >= 0; li -= 1 {
+	acc := make([]Value_ID, words)
+	defer delete(acc)
+	for w in 0 ..< words {
+		acc[w] = const_int(&l.b, types.U64, 0)
+	}
+	for li in 0 ..< count {
 		lane := load(&l.b, field_ptr(&l.b, addr, li * esize, ptr_lane), lane_ty)
 		bit := lane
 		if e.or_index == 0 {
 			bit = binary(&l.b, .Shr, lane_ty, bit, const_int(&l.b, lane_ty, u64(esize * 8 - 1)))
 		}
 		bit = binary(&l.b, .And, lane_ty, bit, const_int(&l.b, lane_ty, 1))
-		acc = binary(&l.b, .Shl, types.U64, acc, const_int(&l.b, types.U64, 1))
-		acc = binary(&l.b, .Or, types.U64, acc, convert_value(l, bit, lane_ty, types.U64))
+		b64 := convert_value(l, bit, lane_ty, types.U64)
 		if l.failed {
 			return INVALID_VALUE
 		}
+		if bi := li % 64; bi > 0 {
+			b64 = binary(&l.b, .Shl, types.U64, b64, const_int(&l.b, types.U64, u64(bi)))
+		}
+		acc[li / 64] = binary(&l.b, .Or, types.U64, acc[li / 64], b64)
 	}
+	if words > 1 {
+		return make_pair(&l.b, e.type, acc[0], acc[1])
+	}
+	low := acc[0]
 	if res_size < 8 {
-		acc = convert(&l.b, .Trunc, simd_lane_bits_type(res_size), acc)
+		low = convert(&l.b, .Trunc, simd_lane_bits_type(res_size), low)
 	}
-	return as_type(l, acc, e.type)
+	return as_type(l, low, e.type)
 }
 
 // simd_elem returns the lane type and lane count of a SIMD type (through
