@@ -19001,6 +19001,10 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 					diag.add(diags, te.pos, "bit_set interval bounds must be integers")
 					return types.INVALID, false
 				}
+				if upper_cv.int_wide || upper_cv.int_value > u64(max(i64)) {
+					diag.add(diags, te.bitset_upper_expr.pos, "%d is not representable by int", upper_cv.int_value)
+					return types.INVALID, false
+				}
 				upper_i = i64(upper_cv.int_value)
 			} else if uv_bs, uv_ok_bs := eval_array_len_expr2(tt, te.bitset_upper_expr, &tt.array_len_consts); uv_ok_bs {
 				upper_i = i64(uv_bs)

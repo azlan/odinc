@@ -13070,6 +13070,11 @@ main :: proc() {
 	for v, i in bs { _, _ = v, i }
 }'
 
+# A bit_set bound is an `int`: a literal that only fits u64 is rejected.
+expect_reject bitset_bound_not_representable "is not representable by int" 'package main
+Bad :: bit_set[-1 ..< 9223372036854775808]
+main :: proc() {}'
+
 # A map index is an rvalue: only a direct `m[k] = v` set is allowed, and its map
 # operand must be addressable.
 build_and_run map_set_through_array_elem 42 'package main
@@ -13746,6 +13751,16 @@ main :: proc() -> int {
 	p := P{sq}
 	return int(p.f(3))
 }'
+
+# Two group members with the same type (up to polymorphic renaming) can never
+# be disambiguated by a call.
+expect_reject proc_group_same_type "has the same type as another procedure" 'package main
+
+dup_1 :: proc(a: $T) {}
+dup_2 :: proc(b: $U) {}
+dup :: proc {dup_1, dup_2}
+
+main :: proc() {}'
 
 # Regression: a polymorphic procedure value passed as an argument adapts to
 # the candidate's expected procedure type during overload-group scoring, so
