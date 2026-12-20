@@ -220,15 +220,16 @@ register_deferred_call :: proc(l: ^Lowerer, target: int, args: []Value_ID) {
 }
 
 // deferred_call_unsupported reports (and fails the procedure on) a deferred
-// call kind the lowering cannot replay; @(deferred_in), @(deferred_out) and
-// @(deferred_in_out) are supported.
+// call kind the lowering cannot replay; every kind the direct emitter queues
+// (@(deferred_in), @(deferred_out), @(deferred_in_out) and their by-pointer
+// forms) is supported.
 @(private)
 deferred_call_unsupported :: proc(l: ^Lowerer, callee: ^checked.Procedure) -> bool {
 	if callee.deferred_kind == .None {
 		return false
 	}
 	#partial switch callee.deferred_kind {
-	case .In, .Out, .In_Out:
+	case .In, .Out, .In_Out, .In_By_Ptr, .Out_By_Ptr, .In_Out_By_Ptr:
 		if callee.deferred_proc >= 0 && callee.deferred_proc < len(l.program.procs) {
 			return false
 		}
@@ -256,6 +257,36 @@ capture_deferred_args :: proc(l: ^Lowerer, args: []Value_ID, n: int) -> []Value_
 		saved[i] = v
 	}
 	return saved
+}
+
+// capture_deferred_ptr_args is capture_deferred_args for the by-pointer
+// deferred kinds: each captured input is passed as an address of its own
+// call-site copy (the paired procedure's parameter is ^T, not T). The checked
+// argument type, not the IR value type, decides the copy: an aggregate value
+// is represented by a ^T-typed address, but its logical type is T.
+@(private)
+capture_deferred_ptr_args :: proc(l: ^Lowerer, args: []Value_ID, exprs: []^checked.Expr, n: int) -> []Value_ID {
+	saved := make([]Value_ID, n)
+	for i in 0 ..< n {
+		saved[i] = deferred_ptr_arg(l, args[i], exprs[i].type)
+	}
+	return saved
+}
+
+// deferred_ptr_arg stages `v` (of type `ty`) in a fresh frame object and
+// returns its address, for by-pointer deferred procedures. The copy pins the
+// value as it was when the call returned: the deferred procedure runs at scope
+// exit, after the source object may have changed (the direct emitter stages
+// frame temps for the same reason).
+@(private)
+deferred_ptr_arg :: proc(l: ^Lowerer, v: Value_ID, ty: types.ID) -> Value_ID {
+	tmp := alloca_object(l, ty)
+	if value_class(l.tt, ty) == .Mem {
+		blit(&l.b, tmp, v, i64(types.size_of(l.tt, ty)))
+	} else {
+		store(&l.b, tmp, v)
+	}
+	return tmp
 }
 
 // deferred_result_arg prepares one captured result value of type `st` for the
@@ -302,10 +333,32 @@ deferred_result_supported :: proc(l: ^Lowerer, rt: types.ID) -> bool {
 	return types.is_integer_kind(k) || k == .Bool || k == .F16
 }
 
-// capture_deferred_results stages each result slot of a multi-return call's
-// buffer for the deferred call, starting at parameter `first_param`.
+// deferred_ptr_result_supported reports whether a single-result call of `rt`
+// can feed a by-pointer deferred call: the direct emitter stages integer-like
+// scalars and aggregate/header results (including the sret buffer) and passes
+// their address, but silently drops a float scalar, so the lowering fails that
+// shape instead of queuing a call the direct emitter would not make.
 @(private)
-capture_deferred_results :: proc(l: ^Lowerer, target: int, buf: Value_ID, ret_types: []types.ID, first_param: int) -> []Value_ID {
+deferred_ptr_result_supported :: proc(l: ^Lowerer, rt: types.ID) -> bool {
+	if rt == types.INVALID {
+		return false
+	}
+	k := types.kind_of(l.tt, rt)
+	if types.is_integer_kind(k) || k == .Bool || k == .F16 {
+		return true
+	}
+	#partial switch k {
+	case .String, .Slice, .Any, .Soa_Pointer, .Struct, .Array, .Union, .Complex64, .Complex128, .Simd, .Dynamic, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Soa, .Matrix:
+		return true
+	}
+	return false
+}
+
+// capture_deferred_results stages each result slot of a multi-return call's
+// buffer for the deferred call, starting at parameter `first_param`. With
+// `by_ptr`, each result is passed as the address of its call-site copy.
+@(private)
+capture_deferred_results :: proc(l: ^Lowerer, target: int, buf: Value_ID, ret_types: []types.ID, first_param: int, by_ptr: bool = false) -> []Value_ID {
 	t := &l.program.procs[target]
 	n := len(ret_types)
 	if first_param + n > t.param_count {
@@ -317,6 +370,10 @@ capture_deferred_results :: proc(l: ^Lowerer, target: int, buf: Value_ID, ret_ty
 		rt := ret_types[i]
 		off := multi_return_slot_offset(l.tt, rt, &cursor)
 		v := slot_value(l, buf, off, rt)
+		if by_ptr {
+			out[i] = deferred_ptr_arg(l, v, rt)
+			continue
+		}
 		arg, ok := deferred_result_arg(l, v, rt, t.locals[first_param + i].type)
 		if !ok {
 			delete(out)
@@ -10728,8 +10785,6 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				// identical (the real valgrind request sequence is unimplemented).
 				return const_int(&l.b, e.type, 0)
 			}
-			lower_failf(l, "call to builtin '%s'", callee.name)
-			return INVALID_VALUE
 		}
 		if len(callee.returns) > 1 {
 			// A multi-result call used as a single value (an optional
@@ -10794,24 +10849,36 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		callee := &l.program.procs[e.callee]
 		if callee.deferred_kind != .None {
 			// An @(deferred_*) call pairs with another procedure that runs at
-			// scope exit. @(deferred_in) is queued before the call with the
-			// argument values captured here; @(deferred_out) and
-			// @(deferred_in_out) are queued after it, when the result exists.
+			// scope exit. @(deferred_in) / @(deferred_in_by_ptr) are queued
+			// before the call with the argument values captured here;
+			// @(deferred_out) / @(deferred_in_out) and their by-pointer forms
+			// are queued after it, when the result exists.
 			if deferred_call_unsupported(l, callee) {
 				return INVALID_VALUE
 			}
-			if callee.deferred_kind == .In {
+			by_ptr := callee.deferred_kind == .In_By_Ptr || callee.deferred_kind == .Out_By_Ptr || callee.deferred_kind == .In_Out_By_Ptr
+			if callee.deferred_kind == .In || callee.deferred_kind == .In_By_Ptr {
 				target := &l.program.procs[callee.deferred_proc]
 				n := min(len(e.args), target.param_count)
-				saved := capture_deferred_args(l, args[:len(e.args)], n)
+				saved: []Value_ID
+				if by_ptr {
+					saved = capture_deferred_ptr_args(l, args[:len(e.args)], e.args, n)
+				} else {
+					saved = capture_deferred_args(l, args[:len(e.args)], n)
+				}
 				register_deferred_call(l, callee.deferred_proc, saved)
 				delete(saved)
 			} else {
 				deferred_target = callee.deferred_proc
-				if callee.deferred_kind == .In_Out {
+				deferred_by_ptr = by_ptr
+				if callee.deferred_kind == .In_Out || callee.deferred_kind == .In_Out_By_Ptr {
 					target := &l.program.procs[callee.deferred_proc]
 					n := min(len(e.args), target.param_count)
-					deferred_in_args = capture_deferred_args(l, args[:len(e.args)], n)
+					if by_ptr {
+						deferred_in_args = capture_deferred_ptr_args(l, args[:len(e.args)], e.args, n)
+					} else {
+						deferred_in_args = capture_deferred_args(l, args[:len(e.args)], n)
+					}
 				}
 			}
 		}
@@ -10826,14 +10893,6 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		callee_v = proc_addr(&l.b, types.RAWPTR, e.callee)
 	}
 	if len(ret_types) == 1 && proc_type_uses_sret(l.tt, ret_types[0]) {
-		if deferred_target >= 0 {
-			// The direct emitter only queues deferred results for multi-return
-			// and integer-like scalar calls, so an sret result never reaches
-			// its paired procedure. Falling back keeps both backends identical
-			// instead of silently dropping the call here.
-			lower_fail(l, "deferred call on an sret result")
-			return INVALID_VALUE
-		}
 		// Sret call: the result arrives in a caller buffer passed as the
 		// hidden first argument; the buffer address is the result value.
 		// The buffer is a typed object (^ret_ty), not a raw byte block: the
@@ -10842,6 +10901,23 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		ret_ty := ret_types[0]
 		buf := alloca_object(l, ret_ty)
 		call_multi(&l.b, callee_v, args, buf)
+		if deferred_target >= 0 {
+			// The direct emitter queues the sret buffer for both the
+			// by-pointer kind (as ^T) and the by-value kind (as the
+			// aggregate value, whose representation is that address).
+			target := &l.program.procs[deferred_target]
+			if len(deferred_in_args) >= target.param_count {
+				register_deferred_out_call(l, deferred_target, deferred_in_args, nil)
+			} else if deferred_by_ptr {
+				register_deferred_out_call(l, deferred_target, deferred_in_args, []Value_ID{buf})
+			} else {
+				arg, ok := deferred_result_arg(l, buf, ret_ty, target.locals[len(deferred_in_args)].type)
+				if !ok {
+					return INVALID_VALUE
+				}
+				register_deferred_out_call(l, deferred_target, deferred_in_args, []Value_ID{arg})
+			}
+		}
 		return buf
 	}
 	if len(ret_types) > 1 {
@@ -10850,7 +10926,7 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
 		call_multi(&l.b, callee_v, args, buf)
 		if deferred_target >= 0 {
-			res := capture_deferred_results(l, deferred_target, buf, ret_types, len(deferred_in_args))
+			res := capture_deferred_results(l, deferred_target, buf, ret_types, len(deferred_in_args), deferred_by_ptr)
 			if !l.failed {
 				register_deferred_out_call(l, deferred_target, deferred_in_args, res)
 			}
@@ -10874,7 +10950,22 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		ret_type = types.INVALID
 	}
 	res := call(&l.b, callee_v, args, ret_type)
-	if deferred_target >= 0 {
+	if deferred_target >= 0 && deferred_by_ptr {
+		if !deferred_ptr_result_supported(l, ret_type) {
+			// The direct emitter drops a by-pointer deferred call on a float
+			// scalar (and other shapes it never stages); fall back instead of
+			// queuing a call it would not make.
+			lower_fail(l, "by-pointer deferred call on an unsupported single result")
+			return INVALID_VALUE
+		}
+		target := &l.program.procs[deferred_target]
+		if len(deferred_in_args) >= target.param_count {
+			register_deferred_out_call(l, deferred_target, deferred_in_args, nil)
+		} else {
+			arg := deferred_ptr_arg(l, res, ret_type)
+			register_deferred_out_call(l, deferred_target, deferred_in_args, []Value_ID{arg})
+		}
+	} else if deferred_target >= 0 {
 		if !deferred_result_supported(l, ret_type) {
 			// The direct emitter drops a deferred call on any single result
 			// that is not an integer-like scalar returned in registers.
@@ -11162,6 +11253,7 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	// pairing is @(deferred_out)/@(deferred_in_out), queued after the call)
 	// and the input values captured for @(deferred_in_out) before it runs.
 	deferred_target := -1
+	deferred_by_ptr := false
 	deferred_in_args: []Value_ID
 	defer if deferred_in_args != nil {
 		delete(deferred_in_args)
@@ -11172,10 +11264,16 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			if deferred_call_unsupported(l, callee) {
 				return INVALID_VALUE
 			}
-			if callee.deferred_kind == .In {
+			by_ptr := callee.deferred_kind == .In_By_Ptr || callee.deferred_kind == .Out_By_Ptr || callee.deferred_kind == .In_Out_By_Ptr
+			if callee.deferred_kind == .In || callee.deferred_kind == .In_By_Ptr {
 				target := &l.program.procs[callee.deferred_proc]
 				n := min(len(e.args), target.param_count)
-				saved := capture_deferred_args(l, args[:len(e.args)], n)
+				saved: []Value_ID
+				if by_ptr {
+					saved = capture_deferred_ptr_args(l, args[:len(e.args)], e.args, n)
+				} else {
+					saved = capture_deferred_args(l, args[:len(e.args)], n)
+				}
 				register_deferred_call(l, callee.deferred_proc, saved)
 				delete(saved)
 			} else if !foreign_multi {
@@ -11183,10 +11281,15 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				// before queuing its @(deferred_out) / @(deferred_in_out)
 				// call, so the SSA lowering does not register one either.
 				deferred_target = callee.deferred_proc
-				if callee.deferred_kind == .In_Out {
+				deferred_by_ptr = by_ptr
+				if callee.deferred_kind == .In_Out || callee.deferred_kind == .In_Out_By_Ptr {
 					target := &l.program.procs[callee.deferred_proc]
 					n := min(len(e.args), target.param_count)
-					deferred_in_args = capture_deferred_args(l, args[:len(e.args)], n)
+					if by_ptr {
+						deferred_in_args = capture_deferred_ptr_args(l, args[:len(e.args)], e.args, n)
+					} else {
+						deferred_in_args = capture_deferred_args(l, args[:len(e.args)], n)
+					}
 				}
 			}
 		}
@@ -11206,7 +11309,7 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		call_multi(&l.b, callee_v, args, buf)
 	}
 	if deferred_target >= 0 {
-		res := capture_deferred_results(l, deferred_target, buf, ret_types, len(deferred_in_args))
+		res := capture_deferred_results(l, deferred_target, buf, ret_types, len(deferred_in_args), deferred_by_ptr)
 		if !l.failed {
 			register_deferred_out_call(l, deferred_target, deferred_in_args, res)
 		}
