@@ -281,6 +281,9 @@ Table :: struct {
 	// back. Keyed by AST expr address; sema removes the entries it added
 	// when the scoped resolution ends.
 	scoped_expr_values: map[uintptr]Scoped_Expr_Value,
+	// Name of the main package, printed as the qualifier of its types in
+	// canonical type names. Display only: not part of any type identity.
+	package_name: string,
 }
 
 // One evaluated expression in type position. `has_int` distinguishes a

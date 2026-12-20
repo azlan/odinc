@@ -11098,6 +11098,65 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A field of a constant #soa array keeps its contents, strings included: the
+# const byte image cannot hold string data, so the declaration is re-checked
+# at the use site (gaps, range keys and named elements included).
+build_and_run soa_const_field_extraction 42 'package main
+Field :: struct { name: string, type: typeid, n: int }
+F1 :: Field{"x", int, 7}
+STUFF  :: #soa[3]Field{{"i", i64, 1}, {"f", f64, 2}, {"p", rawptr, 3}}
+NAMED  :: #soa[3]Field{{name = "a"}, {type = f32, n = 2}, {name = "c", type = bool}}
+GAPS   :: #soa[4]Field{1 = {"b", u8, 1}, 3 = {"d", u16, 3}}
+RANGES :: #soa[4]Field{0..<2 = {"r", i8, 5}, 3 = F1}
+VECS   :: #soa[3][2]f32{{1, 2}, {3, 4}, {5, 6}}
+main :: proc() -> int {
+	if STUFF.name != ([3]string{"i", "f", "p"}) { return 1 }
+	if STUFF.type != ([3]typeid{i64, f64, rawptr}) { return 2 }
+	if STUFF.n != ([3]int{1, 2, 3}) { return 3 }
+	if NAMED.name != ([3]string{"a", "", "c"}) { return 4 }
+	if NAMED.type != ([3]typeid{nil, f32, bool}) { return 5 }
+	if NAMED.n != ([3]int{0, 2, 0}) { return 6 }
+	if GAPS.name != ([4]string{"", "b", "", "d"}) { return 7 }
+	if GAPS.type != ([4]typeid{nil, u8, nil, u16}) { return 8 }
+	if RANGES.name != ([4]string{"r", "r", "", "x"}) { return 9 }
+	if RANGES.n != ([4]int{5, 5, 0, 7}) { return 10 }
+	if VECS.x != ([3]f32{1, 3, 5}) { return 11 }
+	if VECS.y != ([3]f32{2, 4, 6}) { return 12 }
+	return 42
+}'
+
+# Aggregate constant parameters specialize by exact value: the const text is
+# the identity, so two values never share a specialization.
+build_and_run poly_aggregate_const_param 42 'package main
+Strings :: struct($strings: [3]string) {}
+Types   :: struct($types: [3]typeid) {}
+strings_proc :: proc($s: [3]string) -> [3]string { return s }
+main :: proc() -> int {
+	if typeid_of(Strings([3]string{"i", "f", "p"})) != typeid_of(Strings([3]string{"i", "f", "p"})) { return 1 }
+	if typeid_of(Strings([3]string{"i", "f", "p"})) == typeid_of(Strings([3]string{"a", "b", "c"})) { return 2 }
+	ta := typeid_of(Types([3]typeid{i64, f64, rawptr}))
+	tb := typeid_of(Types([3]typeid{i64, f64, rawptr}))
+	tc := typeid_of(Types([3]typeid{int, int, int}))
+	if ta != tb { return 3 }
+	if ta == tc { return 4 }
+	if strings_proc([3]string{"x", "y", "z"}) != ([3]string{"x", "y", "z"}) { return 5 }
+	return 42
+}'
+
+# intrinsics.type_canonical_name: the reference canonical type spelling.
+build_and_run intrinsic_type_canonical_name 42 'package main
+import "base:intrinsics"
+Strings :: struct($strings: [3]string) {}
+Named :: struct { a: int, b: string }
+main :: proc() -> int {
+	if intrinsics.type_canonical_name([3]int) != "[3]int" { return 1 }
+	if intrinsics.type_canonical_name(^int) != "^int" { return 2 }
+	if intrinsics.type_canonical_name(map[string][2]f32) != "map[string][2]f32" { return 3 }
+	if intrinsics.type_canonical_name(Named) != "main::Named" { return 4 }
+	if intrinsics.type_canonical_name(Strings([3]string{"i", "f", "p"})) != `main::Strings(strings:$${"i","f","p"})` { return 5 }
+	return 42
+}'
+
 # (#soa[N]T)(a) and ([N]T)(s) transpose between the element and column
 # layouts (mixed field sizes, constants and globals included).
 build_and_run soa_array_conversions 42 'package main

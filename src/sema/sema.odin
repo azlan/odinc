@@ -540,22 +540,33 @@ active_const_env: ^Const_Env
 @(private)
 active_ast_file: ^ast.File
 
+// check_const_env is the constant environment of the check currently running.
+// Unlike active_const_env, which is only set while one constant declaration is
+// resolved, it stays set for the whole check, so type resolution inside
+// procedure bodies can fold constant type arguments (`T(K)` with `K :: ...`).
+@(private)
+check_const_env: ^Const_Env
+
 @(private)
 seed_const_env :: proc(tt: ^types.Table, diags: ^diag.List) -> Const_Env {
 	env := Const_Env{tt = tt, diags = diags, ast_file = active_ast_file}
-	if active_const_env != nil {
-		env.entries = active_const_env.entries
-		env.entry_indices_by_name = active_const_env.entry_indices_by_name
-		env.nested_overrides = active_const_env.nested_overrides
-		env.nested_override_index = active_const_env.nested_override_index
-		env.global_consts = active_const_env.global_consts
-		env.program = active_const_env.program
-		env.enums = active_const_env.enums
-		if active_const_env.ast_file != nil {
-			env.ast_file = active_const_env.ast_file
+	src := active_const_env
+	if src == nil {
+		src = check_const_env
+	}
+	if src != nil {
+		env.entries = src.entries
+		env.entry_indices_by_name = src.entry_indices_by_name
+		env.nested_overrides = src.nested_overrides
+		env.nested_override_index = src.nested_override_index
+		env.global_consts = src.global_consts
+		env.program = src.program
+		env.enums = src.enums
+		if src.ast_file != nil {
+			env.ast_file = src.ast_file
 		}
-		env.locals = active_const_env.locals
-		env.allow_proc_calls = active_const_env.allow_proc_calls
+		env.locals = src.locals
+		env.allow_proc_calls = src.allow_proc_calls
 	}
 	return env
 }
@@ -2180,6 +2191,15 @@ type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> b
 type_expr_from_expr :: proc(tt: ^types.Table, e: ^ast.Expr) -> (^ast.Type_Expr, bool) {
 	if e == nil {
 		return nil, false
+	}
+	if e.kind == .Array_Literal || e.kind == .Struct_Literal || e.kind == .Set_Literal {
+		// A compound literal is a value, not a type: keep the expression so
+		// aggregate constant parameters can bind its exact contents.
+		te := new(ast.Type_Expr)
+		te.kind = .Expr_Arg
+		te.const_expr = e
+		te.pos = e.pos
+		return te, true
 	}
 	if e.type_expr != nil {
 		return e.type_expr, true
@@ -6375,6 +6395,14 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				return {}, false
 			}
 			return Const_Value{type = types.TYPEID, int_value = u64(tid_to)}, true
+		}
+		if ce_cb == "type_canonical_name" && len(e.args) == 1 {
+			tid_cn, tid_cn_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "type_canonical_name")
+			if !tid_cn_ok {
+				return {}, false
+			}
+			nm_cn := types.canonical_type_name(env.tt, tid_cn)
+			return Const_Value{type = types.STRING, string_bytes = transmute([]u8)nm_cn}, true
 		}
 		if ce_cb == "offset_of_by_string" && len(e.args) == 2 {
 			tid_os, tid_os_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "offset_of_by_string")
@@ -15679,6 +15707,68 @@ interface_generic_lookup :: proc(tt: ^types.Table, te: ^ast.Type_Expr) -> (id: t
 	return types.INVALID, false
 }
 
+// exact_text_of_type_arg renders a generic argument that names a constant
+// value (not a type) exactly, for parameters whose type is not a scalar.
+@(private)
+exact_text_of_type_arg :: proc(env: ^Const_Env, ta: ^ast.Type_Expr) -> (text: string, tid: types.ID, ok: bool) {
+	if ta == nil || env == nil {
+		return "", types.INVALID, false
+	}
+	#partial switch ta.kind {
+	case .Expr_Arg:
+		if ta.const_expr == nil {
+			return "", types.INVALID, false
+		}
+		return exact_text_of_expr(env, ta.const_expr, 0)
+	case .Named:
+		ex := ast_expr_from_dotted_name(ta.name, ta.pos, ta.pkg)
+		if ex == nil {
+			return "", types.INVALID, false
+		}
+		return exact_text_of_expr(env, ex, 0)
+	}
+	return "", types.INVALID, false
+}
+
+// exact_bind_allowed reports whether a generic parameter's declared type can
+// hold a non-scalar exact value: scalar constraints (int, bool, string, typeid)
+// are bound by the dedicated int/string/type paths.
+@(private)
+exact_bind_allowed :: proc(tt: ^types.Table, constraint: string) -> bool {
+	if constraint == "" {
+		return true
+	}
+	tid, ok := type_id_from_name(tt, constraint)
+	if !ok {
+		return true
+	}
+	k := types.kind_of(tt, strip_distinct_id(tt, tid))
+	if types.is_integer_kind(k) || k == .Bool || k == .String || k == .Typeid {
+		return false
+	}
+	return true
+}
+
+// try_bind_exact_str_arg evaluates a constant aggregate argument and stores
+// its exact text as the string bound of parameter i.
+@(private)
+try_bind_exact_str_arg :: proc(tt: ^types.Table, ta: ^ast.Type_Expr, constraint: string, i: int, str_values: []string, str_set: []bool, bounds: []types.ID) -> bool {
+	if !exact_bind_allowed(tt, constraint) {
+		return false
+	}
+	scratch: diag.List
+	defer diag.destroy(&scratch)
+	env := seed_const_env(tt, &scratch)
+	txt, _, ok := exact_text_of_type_arg(&env, ta)
+	if !ok {
+		return false
+	}
+	str_values[i] = strings.concatenate([]string{types.EXACT_TEXT_MARKER, txt})
+	str_set[i] = true
+	bounds[i] = types.INVALID
+	return true
+}
+
 instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List, infer_from_substs: bool = false) -> (types.ID, bool) {
 	if call_base_name(te.name) == "type_elem_type" && len(te.type_args) == 1 {
 		inner_id, inner_ok := resolve_type_expr(tt, te.type_args[0], diags, "type_elem_type")
@@ -15829,6 +15919,12 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			}
 		}
 		if ta.kind == .Expr_Arg && ta.const_expr != nil {
+			// An explicitly typed compound literal is a value, not a type:
+			// bind its exact contents to a non-scalar polymorphic parameter.
+			is_value_lit := ta.const_expr.kind == .Array_Literal || ta.const_expr.kind == .Struct_Literal || ta.const_expr.kind == .Set_Literal
+			if is_value_lit && try_bind_exact_str_arg(tt, ta, constraint, i, str_values, str_set, bounds) {
+				continue
+			}
 			scratch_ta: diag.List
 			tid_ta, tid_ta_ok := resolve_type_arg(tt, ta.const_expr, &scratch_ta, "type argument")
 			diag.destroy(&scratch_ta)
@@ -15841,11 +15937,17 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 				bounds[i] = types.ID(val)
 				continue
 			}
+			if try_bind_exact_str_arg(tt, ta, constraint, i, str_values, str_set, bounds) {
+				continue
+			}
 			diag.add(diags, ta.pos, "unknown generic type argument for '%s'", te.name)
 			return types.INVALID, false
 		}
 		bt, bt_ok := resolve_type_expr(tt, ta, diags, "type argument")
 		if !bt_ok || bt == types.INVALID || bt == types.VOID {
+			if try_bind_exact_str_arg(tt, ta, constraint, i, str_values, str_set, bounds) {
+				continue
+			}
 			return types.INVALID, false
 		}
 		bounds[i] = bt
@@ -22521,7 +22623,12 @@ type_contains_const_ptr :: proc(tt: ^types.Table, tid: types.ID, depth: int) -> 
 		// A procedure constant's byte image stores its proc index, not an
 		// address: the value is only meaningful after relocation.
 		return true
-	case .Array, .Simd:
+	case .Array, .Simd, .Matrix:
+		return type_contains_const_ptr(tt, types.info_of(tt, base).elem, depth + 1)
+	case .Soa:
+		// An #soa value splits its element into columns, so a descriptor
+		// (string/pointer) inside the element is stored in a column of the
+		// const byte image: the image keeps no string/pointer data.
 		return type_contains_const_ptr(tt, types.info_of(tt, base).elem, depth + 1)
 	case .Struct:
 		for fld in types.struct_data(tt, base).fields {
@@ -31496,6 +31603,20 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.type = aid
 			return out
 		}
+		if callee_index < 0 && call_cb == "type_canonical_name" && len(e.args) == 1 {
+			scratch_cn: diag.List
+			tid_cn, tid_cn_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_cn, "type_canonical_name")
+			diag.destroy(&scratch_cn)
+			if tid_cn_ok {
+				nm_cn := types.canonical_type_name(&c.program.types, tid_cn)
+				out_cn := new_expr(c)
+				out_cn.kind = .String_Literal
+				out_cn.pos = e.pos
+				out_cn.type = types.STRING
+				out_cn.string_bytes = transmute([]u8)nm_cn
+				return out_cn
+			}
+		}
 		if callee_index < 0 && call_cb == "type_soa_field_sizes" && len(e.args) == 1 {
 			scratch_sf: diag.List
 			tid_sf, tid_sf_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_sf, "type_soa_field_sizes")
@@ -40360,6 +40481,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	reset_cross_check_state()
 
 	types.table_init(&program.types)
+	program.types.package_name = file.package_name
 	// Prechecked package interfaces: import them before any declaration is
 	// collected, so every later phase can reuse the existing types. The import
 	// is all-or-nothing: every interface is first materialized into a scratch
@@ -43517,6 +43639,9 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 	}
 	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals, ast_file = file, reach = &reach, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets, deferred_nested_sigs = &deferred_nested_sigs}
+	saved_check_env := check_const_env
+	check_const_env = &const_env
+	defer check_const_env = saved_check_env
 	c.group_by_name = make(map[string]int, len(proc_groups))
 	c.group_by_base = make(map[string]int, len(proc_groups))
 	for &g_ix, gi_ix in proc_groups {

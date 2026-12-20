@@ -20237,7 +20237,7 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 		}
 		put_field_ptr(m, off, variant_id, "base", base_off)
 		if foff := ti_field_off(tt, variant_id, "name"); foff >= 0 {
-			short_name := ti_display_type_name(types.name_of(tt, tid))
+			short_name := types.short_display_type_name(tt, tid)
 			str_off := len(m.data)
 			for i_sn in 0 ..< len(short_name) {
 				append(&m.data, short_name[i_sn])
