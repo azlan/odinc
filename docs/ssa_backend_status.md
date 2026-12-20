@@ -98,7 +98,8 @@ Covered operations (one-word `Int` and `Float` value classes):
   unwinding) and `or_return`/`or_break`/`or_continue` on calls and bool/error
   expressions (multi-return calls through the hidden result buffer, enum/
   int/union/bool errors, defers on the error edge, union boxing of returned
-  errors);
+  errors), and `or_else` (the first result of a multi-result call or type
+  assertion when its trailing ok/error result is ok, else the fallback);
 - aggregates as memory objects: padded alloca locals whose value is the
   address, `Blit`/`Mem_Zero` copies (word-unrolled up to 256 bytes,
   `rep movsb`/`rep stosb` above), array indexing and `a[:]` slicing with
@@ -592,6 +593,27 @@ Validation: `src/backend/x64` 81/81 and `src/ir` 36/36 with
 self-host chain gen1 -> gen2 -> gen3 with `gen2 == gen3` byte-identical, and
 gen2 checks a one-procedure program and builds/runs bst under SSA; full suite
 all unit packages green, e2e 954 passed (the bst timing gate is load-flaky).
+
+### M8.71 evidence
+
+**`or_else`.**
+
+- `x or_else fallback` evaluates `x` once and yields its first result when
+  the trailing ok/error result says success, else the fallback. Both source
+  forms lower: a multi-result call (the hidden result buffer, slot 0 as the
+  value, the last slot tested with the same ok condition as `or_return`) and
+  a type assertion (`v.(T) or_else d`, reusing `lower_type_assert`'s tag
+  compare and payload pointer, so a mismatch takes the fallback instead of
+  aborting).
+- A terminating fallback (a `panic`) skips the join phi.
+- Flips `os.error_to_io_error` (`ferr.(io.Error) or_else .Unknown`).
+
+New corpus case: `or_else_value_and_error` (PAIR_CASES) - the call form with
+both outcomes, and the assertion form on a hit and a miss.
+
+Coverage (`ODINC_DEBUG_SSA`): bst 299 -> 300 emitted (129 -> 128 fell back).
+
+Validation: `src/ir` 36/36.
 
 ### M8.70 evidence
 

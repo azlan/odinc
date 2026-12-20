@@ -1637,6 +1637,33 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// `or_else` takes the first result of a multi-result call when its
+		// trailing ok/error result says success, else the fallback; a failed
+		// type assertion is the other form.
+		"or_else_value_and_error",
+		`package main
+f :: #force_no_inline proc(x: int) -> (int, bool) {
+	if x < 0 { return 0, false }
+	return x * 2, true
+}
+
+g :: #force_no_inline proc(x: int) -> int {
+	return f(x) or_else -1
+}
+
+h :: #force_no_inline proc(v: any) -> int {
+	return v.(int) or_else 99
+}
+
+main :: proc() -> int {
+	if g(5) != 10 { return 1 }
+	if g(-1) != -1 { return 2 }
+	if h(any(7)) != 7 { return 3 }
+	if h(any("s")) != 99 { return 4 }
+	return 42
+}`,
+	},
+	{
 		// A thread-local global is addressed fs-relative (PT_TLS offset), not
 		// through .data: scalar and aggregate accesses, a compound update and
 		// an address-of all read and write the same block.

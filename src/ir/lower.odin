@@ -2654,6 +2654,95 @@ lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return INVALID_VALUE
 }
 
+// lower_or_else lowers `x or_else fallback`: evaluate `x` once, take its first
+// result when the trailing ok/error result says success, else the fallback.
+// Today `x` is a type assertion (value + ok slots) or a multi-result call.
+@(private)
+lower_or_else :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	left := e.left
+	if left == nil {
+		lower_fail(l, "or_else without an operand")
+		return INVALID_VALUE
+	}
+	value_type := e.type
+	val_bb := create_block(&l.b)
+	else_bb := create_block(&l.b)
+	join_bb := create_block(&l.b)
+	hot: Value_ID
+	if left.kind == .Type_Assert {
+		r, asserted := lower_type_assert(l, left)
+		if !asserted {
+			return INVALID_VALUE
+		}
+		cond_br(&l.b, r.ok, val_bb, else_bb)
+		open_block(l, val_bb)
+		if value_class(l.tt, value_type) == .Mem {
+			hot = r.payload
+		} else {
+			hot = load(&l.b, payload_ptr(l, r.payload, value_type), value_type)
+		}
+	} else if is_multi_call_expr(l, left) {
+		buf := lower_multi_call(l, left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		returns, owned := multi_call_result_types(l, left)
+		defer if owned {
+			delete(returns)
+		}
+		if len(returns) < 2 {
+			lower_fail(l, "or_else of a call with fewer than two results")
+			return INVALID_VALUE
+		}
+		cursor := 0
+		val_off := 0
+		err_off := 0
+		err_type := returns[len(returns) - 1]
+		for rt, i in returns {
+			off := multi_return_slot_offset(l.tt, rt, &cursor)
+			if i == 0 {
+				val_off = off
+			}
+			if i == len(returns) - 1 {
+				err_off = off
+				err_type = rt
+			}
+		}
+		err_val := slot_value(l, buf, err_off, err_type)
+		ok := lower_error_ok_cond(l, err_type, err_val)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		cond_br(&l.b, ok, val_bb, else_bb)
+		open_block(l, val_bb)
+		hot = slot_value(l, buf, val_off, value_type)
+	} else {
+		lower_failf(l, "or_else of an unsupported expression: %v", left.kind)
+		return INVALID_VALUE
+	}
+	if l.failed {
+		return INVALID_VALUE
+	}
+	hot_end := l.b.current
+	br(&l.b, join_bb)
+	open_block(l, else_bb)
+	cold := lower_expr(l, e.right)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	else_terminated := l.terminated
+	if !else_terminated {
+		cold_end := l.b.current
+		br(&l.b, join_bb)
+		open_block(l, join_bb)
+		return phi(&l.b, value_type, []Value_ID{hot, cold}, []Block_ID{hot_end, cold_end})
+	}
+	// The fallback never completes (a panic): the join is reached only from
+	// the value arm.
+	open_block(l, join_bb)
+	return hot
+}
+
 // allows_or_multi_return mirrors lower_procedure's multi-return result check
 // for the or_* form: the trailing result is the error, consumed by the check
 // itself, so it may be any type lower_error_ok_cond understands (a union
@@ -3887,6 +3976,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Or_Return, .Or_Break, .Or_Continue:
 		return lower_or_expr(l, e)
+
+	case .Or_Else:
+		return lower_or_else(l, e)
 
 	case .Conversion:
 		if e.left != nil && e.left.type != e.type && types.kind_of(l.tt, e.type) == .Any {
