@@ -9482,6 +9482,10 @@ IS_FLOAT :: intrinsics.type_is_float
 only_float :: proc(x: $T) -> int where IS_FLOAT(T) { return 0 }
 main :: proc() -> int { return only_float(1) }'
 
+# A type parameter cannot carry a default value (a value parameter can).
+expect_reject poly_type_param_default "A type parameter may not have a default value" 'package main
+Pair :: struct($T: typeid = int) { a: T }
+main :: proc() {}'
 
 build_and_run overflow_intrinsics 42 'package main
 main :: proc() -> int {

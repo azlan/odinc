@@ -346,6 +346,10 @@ Proc_Type_Decl :: struct {
 
 Union_Decl :: struct {
 	poly_names: []string,
+	// Constraint text and default expression per polymorphic parameter,
+	// parallel to poly_names.
+	poly_constraints: []string,
+	poly_defaults: []^Expr,
 	name: string,
 	privacy: Privacy,
 	name_pos: int,

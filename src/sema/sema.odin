@@ -14971,6 +14971,24 @@ align_up_int :: proc(n, alignment: int) -> int {
 	return ((n + alignment - 1) / alignment) * alignment
 }
 
+// A polymorphic *type* parameter ($T: typeid) cannot have a default value: the
+// default would have to be a type known at declaration time. Value parameters
+// ($N: int = 4) may.
+@(private)
+check_poly_type_param_defaults :: proc(diags: ^diag.List, constraints: []string, defaults: []^ast.Expr) -> bool {
+	ok := true
+	for def, i in defaults {
+		if def == nil {
+			continue
+		}
+		if i < len(constraints) && constraints[i] == "typeid" {
+			diag.add(diags, def.pos, "A type parameter may not have a default value")
+			ok = false
+		}
+	}
+	return ok
+}
+
 // `using` field-name promotion: a name promoted through a `using` field
 // shares the struct's field namespace with the direct fields, so a collision
 // is an error. The reference reports it from whichever side is declared
@@ -41655,6 +41673,9 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			}
 		}
 		if len(sd.poly_names) > 0 {
+			if !check_poly_type_param_defaults(diags, sd.poly_constraints, sd.poly_defaults) {
+				valid = false
+			}
 			struct_ids[i] = types.INVALID
 			gfields := make([]types.Generic_Field, len(sd.fields))
 			for f, fi in sd.fields {
@@ -41686,6 +41707,9 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			// variant counts).
 			if ud.no_nil && len(ud.variants) < 2 {
 				diag.add(diags, ud.name_pos, "A union with #no_nil must have at least 2 variants")
+				valid = false
+			}
+			if !check_poly_type_param_defaults(diags, ud.poly_constraints, ud.poly_defaults) {
 				valid = false
 			}
 			union_ids[i] = types.INVALID

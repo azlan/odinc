@@ -1658,6 +1658,11 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 		}
 		if len(declared_u) > 0 {
 			ud.poly_names = declared_u[:]
+			constraints_u := arena_slice(string, l, len(declared_u))
+			defaults_u := arena_slice(^ast.Expr, l, len(declared_u))
+			poly_param_constraints(l, v.a, constraints_u, defaults_u)
+			ud.poly_constraints = constraints_u
+			ud.poly_defaults = defaults_u
 		}
 		if emit {
 			append(&l.unions, ud)
