@@ -5410,6 +5410,29 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// A #soa_split field of a fixed #soa array is an #soa[] view over its
+		// sub-columns: writing through the view reaches the parent storage.
+		"soa_split_field_view",
+		`package main
+Split :: struct { a, b: f32 }
+Particle :: struct { #soa_split pos: Split, col: [4]u8 }
+Nested :: struct { #soa_split p: Particle, w: f64 }
+main :: proc() -> int {
+	n: #soa[2]Nested
+	n[1] = {p = {pos = {5, 6}, col = {1, 2, 3, 4}}, w = 1.5}
+	v := n.p
+	if typeid_of(type_of(v)) != typeid_of(#soa[]Particle) { return 1 }
+	if v[1].pos != (Split{5, 6}) { return 2 }
+	if v[1].col[2] != 3 { return 3 }
+	v.pos[0].a = 7
+	if n[0].p.pos.a != 7 { return 4 }
+	pv := v.pos
+	if typeid_of(type_of(pv)) != typeid_of(#soa[]Split) { return 5 }
+	if pv[1].b != 6 { return 6 }
+	return 42
+}`,
+	},
+	{
 		// #soa column staggering: power-of-two capacities would otherwise
 		// start every column at the same offset modulo 4 KiB.
 		"soa_columns_staggered",

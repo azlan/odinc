@@ -7316,6 +7316,11 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return lower_expr(l, e)
 
 	case .Field:
+		if e.or_index == 1 {
+			if soa_id_fl, _ := soa_type_of(l.tt, e.type); soa_id_fl != types.INVALID {
+				return lower_soa_split_view(l, e)
+			}
+		}
 		if e.is_soa_column {
 			return lower_soa_column_view(l, e)
 		}
@@ -7360,6 +7365,23 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			// location to write.
 			lower_fail(l, "element store through an #soa index")
 			return INVALID_VALUE
+		}
+		{
+			// Chained access into an #soa element (x[i][j].f, p[i][j]...):
+			// the constant lane offset folds into the element offset.
+			root_c, off_c := soa_root_index(l, e)
+			if root_c != nil && root_c.kind == .Index && is_soa_index_expr(l, root_c) {
+				return lower_soa_field_addr(l, e, root_c, off_c)
+			}
+			ptr_c: ^checked.Expr = nil
+			if root_c != nil && types.kind_of(l.tt, resolve_distinct_type(l.tt, root_c.type)) == .Soa_Pointer {
+				ptr_c = root_c
+			} else if root_c != nil && root_c.kind == .Deref && root_c.left != nil && types.kind_of(l.tt, resolve_distinct_type(l.tt, root_c.left.type)) == .Soa_Pointer {
+				ptr_c = root_c.left
+			}
+			if ptr_c != nil {
+				return lower_soa_ptr_field_addr(l, e, ptr_c, off_c)
+			}
 		}
 		if is_map_type(l, base.type) {
 			return lower_map_index_addr(l, e)

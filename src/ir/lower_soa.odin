@@ -348,6 +348,13 @@ soa_root_index :: proc(l: ^Lowerer, e: ^checked.Expr) -> (root: ^checked.Expr, t
 			cur = cur.left
 			continue
 		}
+		// A constant index into a leaf array stays inside the element.
+		if cur.kind == .Index && !is_soa_index_expr(l, cur) && cur.right != nil && cur.right.kind == .Int_Literal {
+			esz := types.size_of(l.tt, cur.type)
+			total_off += int(cur.right.int_value) * esz
+			cur = cur.left
+			continue
+		}
 		if cur.kind == .Swizzle && len(cur.indices) == 1 && len(cur.args) > 0 {
 			at := cur.args[0].type
 			for types.is_distinct(l.tt, at) {
@@ -1495,4 +1502,46 @@ lower_soa_zip :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 	}
 	return hdr
+}
+
+// lower_soa_split_view builds the #soa slice header of a `#soa_split` field:
+// one pointer per sub-column plus the parent's length (the direct emitter's
+// emit_soa_split_view). The view's columns are contiguous in the parent's
+// flattened leaf list starting at the first leaf at or after the field.
+@(private)
+lower_soa_split_view :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	parent_id, _ := soa_type_of(l.tt, e.left.type)
+	if parent_id == types.INVALID {
+		lower_fail(l, "split view of an unsupported #soa expression")
+		return INVALID_VALUE
+	}
+	parent, ok := soa_base_of(l, e.left)
+	if !ok {
+		return INVALID_VALUE
+	}
+	view_id := resolve_distinct_type(l.tt, e.type)
+	view_ncols := types.soa_col_count(l.tt, view_id)
+	parent_elem := resolve_distinct_type(l.tt, types.info_of(l.tt, parent_id).elem)
+	parent_leaves := types.soa_flatten_fields(l.tt, parent_elem)
+	defer delete(parent_leaves)
+	base_col := 0
+	for leaf in parent_leaves {
+		if leaf.elem_offset < e.field_offset {
+			base_col += 1
+		}
+	}
+	view_sz := view_ncols * 8 + 8
+	view := alloca_raw(&l.b, (view_sz + 7) &~ 7, 8)
+	for j in 0 ..< view_ncols {
+		col := base_col + j
+		if col >= types.soa_col_count(l.tt, parent_id) {
+			lower_fail(l, "split view past the parent's columns")
+			return INVALID_VALUE
+		}
+		src := soa_col_base(l, parent, col)
+		store(&l.b, field_ptr(&l.b, view, j * 8, types.add_pointer(l.tt, types.RAWPTR)), src)
+	}
+	length := soa_len_value(l, parent)
+	store(&l.b, field_ptr(&l.b, view, types.soa_len_offset(l.tt, view_id), types.add_pointer(l.tt, types.INT)), length)
+	return view
 }
