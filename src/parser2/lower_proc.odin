@@ -108,10 +108,13 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		// represented in the production AST; other conventions (system,
 		// stdcall, ...) leave both fields unset there.
 		conv := proc_convention_text(l, int(type_node.begin))
-		if conv == "contextless" || conv == "c" || conv == "naked" {
+		if conv != "" && conv != "odin" {
+			// Every explicit convention but "odin" is C-like: no implicit
+			// context parameter ("com" on Linux is the Itanium C++ method
+			// ABI, "system" is the platform C convention).
 			pd.contextless = true
 		}
-		if conv == "c" {
+		if conv == "c" || conv == "com" || conv == "system" {
 			pd.c_conv = true
 		}
 		if conv == "naked" {
