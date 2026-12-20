@@ -6663,7 +6663,23 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			// check against the fixed length unless #no_bounds_check, then
 			// element address. A vector's lanes are indexed like array elements.
 			base_is_object := bk == .Array || bk == .Simd
-			base_addr := base_is_object && is_lvalue_kind(base.kind) ? lower_addr(l, base) : lower_expr(l, base)
+			base_addr: Value_ID
+			if base_is_object && is_lvalue_kind(base.kind) {
+				base_addr = lower_addr(l, base)
+			} else if bk == .Simd && value_class(l.tt, base.type) != .Mem {
+				// A 16-byte (or narrower) SIMD value lives in registers and
+				// has no address of its own (e.g. indexing a call result):
+				// materialize it into a temp first.
+				v := lower_expr(l, base)
+				if l.failed {
+					return INVALID_VALUE
+				}
+				tmp := alloca(&l.b, base.type)
+				store(&l.b, tmp, v)
+				base_addr = tmp
+			} else {
+				base_addr = lower_expr(l, base)
+			}
 			if l.failed {
 				return INVALID_VALUE
 			}
