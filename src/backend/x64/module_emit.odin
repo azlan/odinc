@@ -8719,6 +8719,10 @@ emit_f16_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, size, elem_s
 		case .Sub: subss_xmm_xmm(e, .XMM0, .XMM1)
 		case .Mul: mulss_xmm_xmm(e, .XMM0, .XMM1)
 		case .Quo: divss_xmm_xmm(e, .XMM0, .XMM1)
+		// minss/maxss return the second operand on a NaN or an equal pair:
+		// the same per-lane choice the reference compiler makes.
+		case .Min: minss_xmm_xmm(e, .XMM0, .XMM1)
+		case .Max: maxss_xmm_xmm(e, .XMM0, .XMM1)
 		case:
 		}
 		movd_r32_xmm(e, .RAX, .XMM0)
@@ -8726,6 +8730,37 @@ emit_f16_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, size, elem_s
 		mov_r64_m64(e, .RCX, .RBP, -i32(d_off))
 		mov_m16_r64(e, .RCX, i32(off), .RAX)
 	}
+}
+
+// emit_f16_reduce_minmax folds the widened lane in XMM1 into the widened
+// accumulator XMM0 with fmin/fmax semantics, matching the reference compiler's
+// half reduction: a NaN lane is ignored, an accumulator NaN is replaced by the
+// lane, and an equal pair keeps the accumulator (so -0.0 beats a later 0.0).
+@(private)
+emit_f16_reduce_minmax :: proc(p: ^Proc_Builder, is_max: bool) {
+	e := &p.m.e
+	v_nan := new_label(p)
+	a_nan := new_label(p)
+	keep := new_label(p)
+	done := new_label(p)
+	ucomiss_xmm_xmm(e, .XMM1, .XMM1)
+	emit_jcc(p, .P, v_nan)
+	ucomiss_xmm_xmm(e, .XMM0, .XMM0)
+	emit_jcc(p, .P, a_nan)
+	ucomiss_xmm_xmm(e, .XMM0, .XMM1)
+	if is_max {
+		emit_jcc(p, .AE, keep)
+	} else {
+		emit_jcc(p, .BE, keep)
+	}
+	movaps_xmm_xmm(e, .XMM0, .XMM1)
+	emit_jmp(p, done)
+	bind_label(p, v_nan)
+	emit_jmp(p, done)
+	bind_label(p, a_nan)
+	movaps_xmm_xmm(e, .XMM0, .XMM1)
+	bind_label(p, keep)
+	bind_label(p, done)
 }
 
 // Negate the sign bit of a 2/4/8-byte float component at base+off.
@@ -16808,8 +16843,46 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			lea_r64_m64(e, .RCX, .RBP, -i32(tmp_off))
 			emit_copy_bytes(e, types.size_of(tt, expr.left.type))
 			ek := types.kind_of(tt, info.elem)
+			// Half lanes are folded as floating point too, but there is no
+			// scalar half arithmetic: every step widens to f32. Only the
+			// arithmetic reductions take this path - bitwise and/or/xor stay
+			// on the integer bit pattern below.
+			is_half := ek == .F16 && expr.or_index <= 3
 			is_float := ek == .F32 || ek == .F64
-			if is_float {
+			if is_half {
+				if expr.or_index == 0 {
+					mov_r32_imm32(e, .RAX, 0) // +0.0
+					movd_xmm_r32(e, .XMM0, .RAX)
+				} else if expr.or_index == 1 {
+					mov_r32_imm32(e, .RAX, 0x3F80_0000) // 1.0
+					movd_xmm_r32(e, .XMM0, .RAX)
+				} else {
+					movzx_r64_m16(e, .RAX, .RBP, -i32(tmp_off))
+					emit_f16_to_f32_bits_rax(p)
+					movd_xmm_r32(e, .XMM0, .RAX)
+				}
+				first := (expr.or_index == 0 || expr.or_index == 1) ? 0 : 1
+				for li in first ..< info.array_len {
+					movzx_r64_m16(e, .RAX, .RBP, -i32(tmp_off) + i32(li * elem_size))
+					emit_f16_to_f32_bits_rax(p)
+					movd_xmm_r32(e, .XMM1, .RAX)
+					switch expr.or_index {
+					case 0, 1:
+						if expr.or_index == 0 { addss_xmm_xmm(e, .XMM0, .XMM1) } else { mulss_xmm_xmm(e, .XMM0, .XMM1) }
+						// Round back to a half after every step (the reference
+						// rounds each operation in half precision), then widen
+						// again for the next one.
+						movd_r32_xmm(e, .RAX, .XMM0)
+						emit_f32_to_f16_bits_rax(p)
+						emit_f16_to_f32_bits_rax(p)
+						movd_xmm_r32(e, .XMM0, .RAX)
+					case 2, 3:
+						emit_f16_reduce_minmax(p, expr.or_index == 3)
+					}
+				}
+				movd_r32_xmm(e, .RAX, .XMM0)
+				emit_f32_to_f16_bits_rax(p)
+			} else if is_float {
 				if ek == .F32 {
 					movss_xmm_m32(e, .XMM0, .RBP, -i32(tmp_off))
 				} else {
@@ -17153,6 +17226,22 @@ case .Complex_Construct:
 						simd_lane_load(e, elem_kind, .RCX, .RAX, i32(off))
 						neg_r64(e, .RCX)
 						simd_lane_store(e, elem_size, .RBP, -i32(temp_off - off), .RCX)
+					}
+					lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+					break
+				}
+				if elem_kind == .F16 {
+					// A half negates by flipping its sign bit (no f16 negation
+					// exists); the 4-byte float path below would flip the sign
+					// of every second lane instead.
+					elem_size := types.size_of(tt, types.elem_of(tt, expr.left.type))
+					size := types.size_of(tt, expr.left.type)
+					temp_off := alloc_temp(p, size)
+					for off := 0; off < size; off += elem_size {
+						movzx_r64_m16(e, .RCX, .RAX, i32(off))
+						mov_r32_imm32(e, .RDX, 0x8000)
+						xor_r64_r64(e, .RCX, .RDX)
+						mov_m16_r64(e, .RBP, -i32(temp_off - off), .RCX)
 					}
 					lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 					break
