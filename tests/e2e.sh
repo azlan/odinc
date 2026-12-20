@@ -18173,6 +18173,76 @@ expect_reject atomic_synchronizes_both "cannot both be used" 'package main
 
 main :: proc() {}'
 
+# Atomic pointer arguments: alignment, #packed storage and @(rodata) writes.
+build_and_run atomic_ptr_ok 42 'package main
+
+import "base:intrinsics"
+
+@(rodata) table: [4]u32 = {1, 2, 3, 4}
+counter: u32
+
+main :: proc() -> int {
+	if intrinsics.atomic_load(&table[0]) != 1 { return 1 }
+	intrinsics.atomic_store(&counter, 5)
+	if intrinsics.atomic_load(&counter) != 5 { return 2 }
+	@(static) @(rodata) k: u32 = 7
+	if intrinsics.atomic_load(&k) != 7 { return 3 }
+	return 42
+}'
+
+expect_reject atomic_rodata_store "'read_only' is @(rodata), which faults when written" 'package main
+
+import "base:intrinsics"
+
+@(rodata) read_only: u32 = 1
+
+main :: proc() {
+	intrinsics.atomic_store(&read_only, 2)
+}'
+
+expect_reject atomic_misaligned_load "may be misaligned for 'atomic_load' of 'u64'" 'package main
+
+import "base:intrinsics"
+
+narrow: u32
+
+main :: proc() {
+	_ = intrinsics.atomic_load((^u64)(&narrow))
+}'
+
+expect_reject atomic_packed_field "as it is within a #packed struct" 'package main
+
+import "base:intrinsics"
+
+P :: struct #packed {
+	a: u8,
+	b: u64,
+}
+p: P
+
+main :: proc() {
+	_ = intrinsics.atomic_load(&p.b)
+}'
+
+expect_reject atomic_rodata_local "Only global or @(static) variables can have @(rodata) applied" 'package main
+
+main :: proc() {
+	@(rodata) x: int
+	_ = x
+}'
+
+expect_reject atomic_rodata_parameter "'rodata' does not have any parameters" 'package main
+
+@(rodata=1) g: u32 = 1
+
+main :: proc() {}'
+
+expect_reject atomic_duplicate_attr "Previous declaration of" 'package main
+
+@(futex=.Wait, futex=.Wake) wait :: proc(w: ^u32) {}
+
+main :: proc() {}'
+
 flush_e2e_jobs
 
 echo "e2e: $pass passed, $fail failed"
