@@ -1088,6 +1088,63 @@ vector member (`SSEUP` beyond a whole 16-byte SIMD value) still fails with
 tuple return layout differs from the Odin result-buffer slots) are still
 rejected by the lowerer and stay on the direct emitter.
 
+### M8.106 evidence
+
+**mem2reg now eliminates trivial phis, so a slot read across a retry edge
+cannot stay self-referential.**
+
+**The bug.** `m2r_fill_phi` appended each predecessor's reaching value,
+including the phi itself when a back edge carries the variable unchanged
+(`%p = phi(X, %p)`). Nothing removed that shape, so the phi stayed in the IR
+and the allocator had to order a value that depends on itself. It went
+unnoticed until the `#soa` lowering hit it: a loop-invariant slot read in a
+loop header, on a retry edge that does not write the slot, produces exactly
+`%p = phi(X, %p)`.
+
+**The fix** (`m2r_try_remove_trivial_phi`, Braun et al. section 3). A phi
+whose incoming values - resolved through the existing replacement map - are
+only itself and one other value X is equivalent to X: `repl[phi] = X`, and
+the final operand rewrite forwards every use to X. A per-phi users list
+(`phi_users`, filled as phi operands are appended) drives the recursion:
+removing a phi can make a phi that used it trivial, so each user is retried;
+an already-replaced phi returns its resolved value, which terminates use
+cycles. A phi whose incoming values are all itself (an unreachable merge)
+is left alone - there is no better representative.
+
+**Regression test.** `test_mem2reg_removes_trivial_retry_phi` builds the
+minimal shape by hand (preheader store, loop header load, retry edge with no
+store) and asserts no phi has itself as an operand and that the returned
+value is the invariant constant. Before the fix it fails with
+`phi %2 still has itself as an operand`; after it, it passes.
+
+**The `#soa` workaround was re-verified and stays.** With the loop-state
+slots restored to plain promotable allocas, the loop-invariant *start* phi is
+now folded (`%26 = phi [@entry: %23, @b4: %23, @b6: %23]`, later removed by
+`copy_prop`), but the running-offset phi remains genuinely non-trivial:
+`%24 = phi [@entry: %23, @b4: %24, @b6: %33]` has two distinct non-self
+incoming values, so Braun's rule does not fold it. Promoting the running
+offset still miscompiles `soa_columns_staggered` under the SSA backend with
+both allocators (exit 1 instead of 42). Probing further: a restructured retry
+loop that re-reads the offset at a retry header removes the self-reference
+entirely (`%24 = phi [@entry: %23, @b7: %34]`) and still miscompiles with
+mem2reg as the only pass, so a separate backend bug in selecting/allocating
+the promoted loop state remains - not something trivial-phi elimination can
+fix. Skipping the `%v = %v` edge move at selection does not help either.
+`soa_col_offsets` therefore keeps its loop state in one non-promoted alloca
+(the comment there records why); its `offs_buf` stays memory for the same
+indexed-access reason.
+
+**Validation.** `src/ir` 39/39 and `src/backend/x64` 96/96; `src/ir` again
+with `ODINC_DEBUG_SSA_VERIFY=1` (machine-level allocation verification, 39/39).
+The `#soa` stagger case also runs under linear+passes, linear without passes
+and the all-spilled reference: 42 in all three.
+
+**Limitation.** This is Braun's local rule, so mutually recursive trivial phis
+(`%a = phi(%b, X)`, `%b = phi(%a, X)`) are not collapsed; neither is a
+self-reference with two or more distinct other incoming values (the
+running-offset shape above). Both are valid SSA that consumers must handle;
+the backend's trouble with the latter is a separate, open issue.
+
 ### M8.103 evidence
 
 **Frame sizing: SSA frames were already smaller than direct ones, and the
