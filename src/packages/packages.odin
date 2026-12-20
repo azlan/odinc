@@ -2486,6 +2486,34 @@ symbol_lookup_cached :: #force_inline proc(ctx: ^Load_Context, pkg_index: int, n
 	return v, ok
 }
 
+// universe_type_name reports whether `name` is a type name of the Universe
+// scope (the builtin types the checker resolves by bare name, see sema's
+// builtin_type_id_from_name). A package-level declaration may shadow one, but
+// only inside its own package: references from other packages keep resolving
+// the builtin.
+@(private)
+universe_type_name :: proc(name: string) -> bool {
+	switch name {
+	case "bool", "int", "uint", "uintptr", "intptr", "i8", "i16", "i32", "i64", "i128",
+	     "u8", "u16", "u32", "u64", "u128", "f16", "f32", "f64", "byte", "rune",
+	     "string", "cstring", "string16", "cstring16", "rawptr", "any", "typeid",
+	     "context", "Context", "complex32", "complex64", "complex128", "quaternion64",
+	     "quaternion128", "quaternion256", "never", "c_va_list", "Source_Code_Location",
+	     "char", "short", "ushort", "long", "ulong", "longlong", "ulonglong", "float",
+	     "uchar", "schar", "wchar_t", "size_t", "ssize_t", "ptrdiff_t", "intptr_t",
+	     "uintptr_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t",
+	     "uint32_t", "uint64_t":
+		return true
+	}
+	return false
+}
+
+// register_symbol records a public file-scope declaration. The main package's
+// names are prefix-less, so a declaration that shadows a Universe type name
+// would otherwise shadow the builtin for every package checked afterwards (the
+// checker's alias/named-type tables are program-wide). Give it a scoped name
+// instead: references inside the main package are rewritten to it like any
+// other package's, so the shadowing stays local to the main package.
 @(private)
 register_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) #no_bounds_check {
 	if orig == "" {
@@ -2498,7 +2526,13 @@ register_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) #no_bo
 		return
 	}
 	if pkg_index == 0 {
-		pkg.symbols[orig] = orig
+		if universe_type_name(orig) {
+			// A '$'-bearing suffix keeps the builtin's own name out of the
+			// global suffix table ("main0", not "uint").
+			pkg.symbols[orig] = mangle_name(ctx, "", orig, "$main0")
+		} else {
+			pkg.symbols[orig] = orig
+		}
 		return
 	}
 
@@ -2547,7 +2581,13 @@ register_private_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string
 		return
 	}
 	if pkg_index == 0 {
-		pkg.private_symbols[orig] = orig
+		// Same Universe-name rule as register_symbol: a private declaration
+		// that shadows a builtin type stays scoped to the main package.
+		if universe_type_name(orig) {
+			pkg.private_symbols[orig] = mangle_name(ctx, "", orig, "$main0")
+		} else {
+			pkg.private_symbols[orig] = orig
+		}
 		return
 	}
 	// Same mangling as a public symbol: `call_base_name` (and other users of

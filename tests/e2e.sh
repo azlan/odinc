@@ -5274,6 +5274,30 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A package-level declaration that shadows a Universe type name is scoped to its
+# own package: main sees the shadow, imported packages (whose own code uses
+# `uint`) keep the builtin. Same shape as the official
+# test_issue_global_when_shadowing.
+build_and_run when_guarded_builtin_alias_scope 42 'package main
+
+import "core:mem"
+
+when true { uint :: u32 }
+
+main :: proc() -> int {
+	if size_of(uint) != 4 {
+		return 1
+	}
+	arena: mem.Arena
+	backing: [256]byte
+	mem.arena_init(&arena, backing[:])
+	p, err := mem.arena_alloc(&arena, 8)
+	if err != .None || p == nil {
+		return 2
+	}
+	return 42
+}'
+
 build_and_run if_switch_init_statements 42 'package main
 main :: proc() -> int {
 	x := 0
