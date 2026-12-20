@@ -804,6 +804,46 @@ test_spill_store_after_group_definition :: proc(t: ^testing.T) {
 	testing.expectf(t, store_idx >= 0 && store_idx <= 3, "slot store for group-defined v at rewritten index %d, want right after the group", store_idx)
 }
 
+// A split whose remainder has no uses must still keep the remainder when a
+// definition lives there: the definition writes the vreg and the encoder needs
+// a location for every operand. Without mem2reg dead definitions survive
+// (phi edge copies, call-argument groups), and dropping the tail left them as
+// bare vregs ("MIR vreg has no slot" in enc_slot_disp).
+@(test)
+test_split_keeps_dead_definition_location :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	v := tv(&fn)
+	sum := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(v), a = m_gp(.RSI)})
+	vals: [18]VReg
+	for i in 0 ..< 18 {
+		vals[i] = tv(&fn)
+		m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(vals[i]), a = m_gp(.RDI)})
+	}
+	// Dead re-definition of v: under the pressure of the 18 temps the allocator
+	// splits v at a position before this definition and the remainder has no
+	// uses at all.
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(v), a = m_gp(.RDX)})
+	for vreg in vals {
+		for _ in 0 ..< 3 {
+			m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(sum), a = m_vreg(sum), b = m_vreg(vreg)})
+		}
+	}
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+
+	// Every operand must have been rewritten to a concrete location: a
+	// leftover vreg aborts the encoder.
+	for inst in fn.insts {
+		for op in ([3]M_Operand{inst.dst, inst.a, inst.b}) {
+			testing.expectf(t, op.kind != .VReg, "%v still has a vreg operand after allocation", inst.op)
+		}
+	}
+}
+
 // ra_split_victim's dominance check must use the block that really
 // executes the boundary store. Boundaries at a label are emitted after
 // the label, i.e. in the label's block - including when the header label
@@ -853,10 +893,14 @@ test_split_at_header_label_following_latch :: proc(t: ^testing.T) {
 	seg_last[1] = -1
 	slot_list := make([dynamic]Ra_Slot)
 	defer delete(slot_list)
+	last_def := make([]int, 2)
+	defer delete(last_def)
+	last_def[0] = 1
+	last_def[1] = -1
 	alloc: M_Alloc
 
 	// Split exactly at the header label (doubled position 2*3).
-	ok := ra_split_victim(&fn, &segs, seg_last, &slot_list, &alloc, &use_idx, intervals[:], &lv, 0, 2 * 3)
+	ok := ra_split_victim(&fn, &segs, seg_last, &slot_list, &alloc, &use_idx, last_def, intervals[:], &lv, 0, 2 * 3)
 	testing.expect(t, ok, "split at a header label following the latch was declined")
 	testing.expect_value(t, segs[0].end, 6)
 	testing.expect_value(t, len(segs), 2)

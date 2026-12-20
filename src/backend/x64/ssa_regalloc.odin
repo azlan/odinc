@@ -1234,6 +1234,14 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 	// instruction, so it is only sound for a vreg with exactly one definition.
 	def_count := make([]int, nv)
 	defer delete(def_count)
+	// last_def[v] is the doubled position of v's last definition, or -1: a
+	// split at p may only drop the remainder when no definition lives in
+	// [p, end) (the encoder needs a location for every written operand).
+	last_def := make([]int, nv)
+	defer delete(last_def)
+	for &d in last_def {
+		d = -1
+	}
 	it := Ra_Unit_Iter{insts = fn.insts[:]}
 	for {
 		pos, is_group, ok := ra_unit_next(&it, &uses, &defs)
@@ -1277,6 +1285,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 				def_inst[d] = pos
 			}
 			def_count[d] += 1
+			last_def[d] = def_pos
 		}
 	}
 	// Bucket the uses by vreg, preserving the walk order.
@@ -1595,7 +1604,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 			}
 			if victim >= 0 && segs[victim].start < segs[si].start {
 				can_split := allow_split && !ra_split_unsafe(intervals[segs[victim].vreg].start, segs[si].start, lv.loops[:])
-				if can_split && ra_split_victim(fn, &segs, seg_last, &slot_list, &alloc, &use_idx, intervals[:], &lv, victim, segs[si].start) {
+				if can_split && ra_split_victim(fn, &segs, seg_last, &slot_list, &alloc, &use_idx, last_def, intervals[:], &lv, victim, segs[si].start) {
 					ra_release(segs[victim].loc, &gp_used, &xmm_used)
 					ra_active_remove(&active, victim)
 					continue
@@ -1807,7 +1816,7 @@ ra_tail_dominated :: proc(use_idx: ^Ra_Use_Index, v, lo, hi: int, lv: ^Ra_Livene
 // the slot held before - a loop header reached without passing the store is
 // the usual case.
 @(private)
-ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int, slot_list: ^[dynamic]Ra_Slot, alloc: ^M_Alloc, use_idx: ^Ra_Use_Index, intervals: []Ra_Interval, lv: ^Ra_Liveness, vi: int, p: int) -> bool {
+ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int, slot_list: ^[dynamic]Ra_Slot, alloc: ^M_Alloc, use_idx: ^Ra_Use_Index, last_def: []int, intervals: []Ra_Interval, lv: ^Ra_Liveness, vi: int, p: int) -> bool {
 	v := segs[vi].vreg
 	end := segs[vi].end
 	iv := &intervals[v]
@@ -1832,6 +1841,19 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 	segs[vi].end = p
 	alloc.splits += 1
 	if u >= end {
+		// No use of the victim remains in [p, end), but a definition in that
+		// range still writes the vreg, and the encoder needs a location for
+		// every operand: without mem2reg dead definitions survive (phi edge
+		// copies, call-argument groups), so dropping the remainder would
+		// leave them as bare vregs ("MIR vreg has no slot"). Keep the dead
+		// range as a spilled segment instead.
+		if last_def[v] >= p {
+			ti := len(segs)
+			append(segs, Ra_Seg{vreg = v, start = p, end = end, slot_id = -1, next = -1, state = .Spilled, remat_inst = -1})
+			segs[seg_last[v]].next = ti
+			seg_last[v] = ti
+			ra_spill_seg(fn, &segs[ti], slot_list)
+		}
 		return true
 	}
 	if iv.remat == .Const && segs[vi].start > iv.start {
