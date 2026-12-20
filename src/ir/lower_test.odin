@@ -2310,6 +2310,116 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// Wide SIMD masks and folds: lane comparisons produce all-ones/zero
+		// mask lanes (float, integer and half), shifts take a vector or a
+		// scalar count, select copies whole mask lanes, min/max and the
+		// horizontal reductions fold lanes, and the bit-gather extracts fold
+		// lane bits into a bit set.
+		"wide_simd_masks_folds",
+		`package main
+main :: proc() -> int {
+	v := #simd[8]f32{1, 2, 3, 4, 5, 6, 7, 8}
+	w := #simd[8]f32{8, 7, 6, 5, 4, 3, 2, 1}
+	lt := simd_lanes_lt(v, w)
+	if lt[0] == 0 { return 1 }
+	if lt[4] != 0 { return 2 }
+	eq := simd_lanes_eq(v, v)
+	if eq[0] == 0 || eq[7] == 0 { return 3 }
+	ne := simd_lanes_ne(v, v)
+	if ne[0] != 0 { return 4 }
+	ge := simd_lanes_ge(v, w)
+	if ge[0] != 0 || ge[7] == 0 { return 5 }
+	sel := simd_select(lt, v, w)
+	if sel[0] != 1 || sel[4] != 4 { return 6 }
+
+	// select copies whole mask lanes: a non-zero mask lane with a zero low
+	// byte still picks the whole true lane
+	aa := #simd[8]u32{0x11111111, 0x22222222, 0x33333333, 0x44444444, 0x55555555, 0x66666666, 0x77777777, 0x88888888}
+	bb := #simd[8]u32{0xAAAAAAAA, 0xBBBBBBBB, 0xCCCCCCCC, 0xDDDDDDDD, 0xEEEEEEEE, 0xFFFFFFFF, 0x12345678, 0x9ABCDEF0}
+	mm := #simd[8]u32{0x100, 0, 0x80000000, 0, 0xFF, 0x10000, 0, 0x1000000}
+	ssel := simd_select(mm, aa, bb)
+	if ssel[0] != 0x11111111 || ssel[1] != 0xBBBBBBBB || ssel[2] != 0x33333333 { return 34 }
+	if ssel[4] != 0x55555555 || ssel[5] != 0x66666666 || ssel[7] != 0x88888888 { return 35 }
+
+	u := #simd[8]u32{1, 2, 3, 4, 5, 6, 7, 8}
+	sh := simd_shl(u, #simd[8]u32{1, 2, 3, 4, 1, 2, 3, 4})
+	if sh[0] != 2 || sh[7] != 128 { return 7 }
+	sr := simd_shr(sh, #simd[8]u32{1, 2, 3, 4, 1, 2, 3, 4})
+	if sr[0] != 1 || sr[7] != 8 { return 8 }
+	ss := simd_shl(u, u32(2))
+	if ss[0] != 4 || ss[7] != 32 { return 9 }
+	sneg := #simd[8]i32{-8, -7, -6, -5, -4, -3, -2, -1}
+	sar := simd_shr(sneg, #simd[8]i32{1, 1, 1, 1, 1, 1, 1, 1})
+	if sar[0] != -4 || sar[7] != -1 { return 10 }
+	// counts past the lane width: the 64-bit shift then truncates
+	big := simd_shl(#simd[8]u8{1, 1, 1, 1, 1, 1, 1, 1}, #simd[8]u8{8, 9, 16, 7, 32, 33, 63, 64})
+	if big[0] != 0 || big[3] != 0x80 || big[4] != 0 || big[7] != 1 { return 36 }
+
+	m := simd_min(v, w)
+	if m[0] != 1 || m[7] != 1 { return 11 }
+	mx := simd_max(v, w)
+	if mx[0] != 8 || mx[7] != 8 { return 12 }
+	mi := simd_min(#simd[8]i32{-3, 5, -7, 9, -1, 2, -4, 6}, #simd[8]i32{0, 0, 0, 0, 0, 0, 0, 0})
+	if mi[0] != -3 || mi[1] != 0 || mi[2] != -7 { return 13 }
+
+	ra := simd_reduce_add(#simd[8]i32{1, 2, 3, 4, 5, 6, 7, 8})
+	if ra != 36 { return 14 }
+	rmax := simd_reduce_max(#simd[8]f32{1, 9, 3, 4, 5, 6, 7, 2})
+	if rmax != 9 { return 15 }
+	rmin := simd_reduce_min(#simd[8]u32{7, 9, 3, 4, 5, 6, 1, 2})
+	if rmin != 1 { return 16 }
+	rxor := simd_reduce_xor(#simd[8]u32{1, 2, 3, 4, 5, 6, 7, 8})
+	if rxor != 8 { return 17 }
+	r8 := simd_reduce_min(#simd[8]i8{-5, 3, -1, 2, 7, -9, 0, 4})
+	if r8 != -9 { return 37 }
+
+	bs := simd_extract_lsbs(#simd[8]u8{1, 0, 1, 0, 0, 1, 1, 0})
+	if !(0 in bs) || (1 in bs) || !(5 in bs) || !(6 in bs) { return 18 }
+	bmsb := simd_extract_msbs(#simd[8]u8{0x80, 0x01, 0x80, 0, 0, 0x80, 0, 0x80})
+	if !(0 in bmsb) || (1 in bmsb) || !(5 in bmsb) || !(7 in bmsb) { return 19 }
+	bs16 := simd_extract_lsbs(#simd[4]u32{1, 0, 1, 1})
+	if !(0 in bs16) || (1 in bs16) || !(2 in bs16) || !(3 in bs16) { return 20 }
+
+	h := #simd[16]f16{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	hlt := simd_lanes_lt(h, #simd[16]f16{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1})
+	if hlt[0] == 0 || hlt[15] != 0 { return 21 }
+	hr := simd_reduce_add(h)
+	if transmute(u16)hr != 0x6E00 { return 38 }
+	d := #simd[4]f64{1, 2, 3, 4}
+	dle := simd_lanes_le(d, #simd[4]f64{1, 1, 4, 4})
+	if dle[0] == 0 || dle[1] != 0 || dle[2] == 0 || dle[3] == 0 { return 22 }
+
+	nan := transmute(f32)u32(0x7fc0_0000)
+	n := #simd[8]f32{nan, 0, 0, 0, 0, 0, 0, 0}
+	if simd_lanes_lt(n, n)[0] != 0 { return 23 }
+	if simd_lanes_eq(n, n)[0] != 0 { return 24 }
+	if simd_lanes_ne(n, n)[0] == 0 { return 25 }
+	nmax := simd_reduce_max(#simd[8]f32{1, nan, 3, 0, 2, 5, 4, 6})
+	if nmax != 6 { return 39 }
+
+	q := #simd[4]u64{1, 2, 3, 4}
+	ql := simd_lanes_lt(q, #simd[4]u64{4, 3, 2, 1})
+	if ql[0] == 0 || ql[3] != 0 { return 26 }
+	qs := simd_shl(q, #simd[4]u64{1, 2, 3, 4})
+	if qs[0] != 2 || qs[3] != 64 { return 27 }
+	qr := simd_reduce_max(q)
+	if qr != 4 { return 28 }
+	f2 := #simd[2]f32{1.5, 2.5}
+	f2lt := simd_lanes_lt(f2, #simd[2]f32{2.5, 1.5})
+	if f2lt[0] == 0 || f2lt[1] != 0 { return 29 }
+	f2s := simd_select(f2lt, f2, #simd[2]f32{9, 9})
+	if f2s[0] != 1.5 || f2s[1] != 9 { return 30 }
+	f2sh := simd_shl(#simd[2]u32{1, 2}, u32(3))
+	if f2sh[0] != 8 || f2sh[1] != 16 { return 31 }
+	bs2 := simd_extract_msbs(#simd[16]u8{0x80, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80})
+	if !(0 in bs2) || (1 in bs2) || !(2 in bs2) || !(15 in bs2) { return 32 }
+	bs4 := simd_extract_lsbs(#simd[4]u64{1, 0, 1, 0})
+	if !(0 in bs4) || (1 in bs4) || !(2 in bs4) || (3 in bs4) { return 33 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// make of an #soa inside a contextless procedure: the column block
 		// comes from the mmap allocator (the direct emitter's fallback for a
 		// procedure with no context) and the header keeps a zero allocator.
