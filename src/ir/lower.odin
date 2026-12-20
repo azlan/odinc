@@ -551,9 +551,11 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 	if pd.is_foreign || pd.is_asm || pd.is_stub || pd.is_builtin_wrapper {
 		return false, fmt.aprintf("unsupported procedure kind (%s)", pd.name)
 	}
-	if len(pd.name) >= 10 && pd.name[:10] == "__builtin$" {
+	if len(pd.name) >= 10 && pd.name[:10] == "__builtin$" && !cva_stub_name(pd.name) {
 		// Compiler builtin stubs (cpuid, xgetbv, ...): the direct emitter
-		// implements them by name; the checked stub body returns zeros.
+		// implements them by name; the checked stub body returns zeros. The
+		// C-varargs stubs are fully modeled (lower_c_va expands every direct
+		// call site), so their bodies lower like any other body.
 		return false, fmt.aprintf("builtin stub procedure (%s)", pd.name)
 	}
 	for local in pd.locals {
@@ -9275,8 +9277,22 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				variadic_from = callee.param_count
 			}
 		} else if len(callee.name) >= 10 && callee.name[:10] == "__builtin$" {
-			// Compiler builtins are expanded inline at the call site by the direct
-			// emitter (e.g. __builtin$c_va_start); their stub bodies are zeros.
+			// Compiler builtins are expanded inline at the call site by the
+			// direct emitter; their stub bodies are zeros. The C-varargs
+			// family is lowered by lower_c_va.odin, the rest falls back.
+			switch callee.name {
+			case "__builtin$c_va_start":
+				return lower_c_va_start(l, e)
+			case "__builtin$c_va_arg":
+				return lower_c_va_arg(l, e)
+			case "__builtin$c_va_copy":
+				return lower_c_va_copy(l, e)
+			case "__builtin$c_va_end":
+				if len(e.args) > 0 {
+					_ = lower_expr(l, e.args[0])
+				}
+				return INVALID_VALUE
+			}
 			lower_failf(l, "call to builtin '%s'", callee.name)
 			return INVALID_VALUE
 		}
