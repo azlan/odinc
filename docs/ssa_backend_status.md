@@ -295,7 +295,7 @@ bit-set operations on sets wider than 16 bytes,
 `@(deferred_out)`/`@(deferred_in_out)`-paired calls, complex32 values,
 `#simd` f16 lane arithmetic on 16-byte vectors (f16 comparisons are covered), sret call
 conventions the selector does not build, the
-`__builtin$*` stubs, and the simd/matrix/`#soa` builtins outside the covered
+`__builtin$*` stubs, and the simd/matrix builtins outside the covered
 forms. Aggregate hashing is not covered either; matrix/quaternion/simd
 equality is outside the subset.
 
@@ -898,6 +898,81 @@ Limitation: the SSA backend still does not lower `#soa` range loops (or `#soa`
 append), so these procedures keep falling back to the direct emitter. A
 related latent ABI issue was observed but not fixed here: the direct emitter's
 wide 128/256-bit division helper uses RBX/R13/R14/R15 without saving them.
+
+### M8.102 evidence
+
+**#soa operations lowered by the SSA backend.**
+
+Symptom: every procedure touching an #soa value fell back to the direct
+emitter - `len of unsupported type`, `append of unsupported type: Soa`,
+`make of unsupported type: Soa`, `unsupported statement: Soa_Merge`,
+`unsupported expression: Soa_Zip`, `unsupported lvalue: Swizzle` - so #soa
+range loops, columns, appends and the iteration write-back were always
+direct-emitted (M8.96 only made that fallback ABI-safe).
+
+Fix (`src/ir/lower_soa.odin` plus dispatch in `lower.odin`), following the
+direct emitter's layout rules:
+
+- `len`/`cap` read the #soa length/capacity words (fixed arrays are
+  constant); `x[i]` gathers an element from its columns with a bounds
+  check; `x[i] = v` scatters one; `x[i].f` addresses the column element
+  directly (a field spanning leaves materializes a temporary, like the
+  direct emitter); `x.col` builds a column slice view; `#soa_split` field
+  reads build the #soa slice view over the sub-columns.
+- `&x[i]` builds the #soa^ `{header, index}` pair, `p^` and `p.f` gather /
+  address through it, and a path rooted at a #soa^ field stops the offset
+  walk at the pair.
+- `Soa_Merge` (the `for &v in soa` write-back) stores each leaf whose
+  bytes differ from the iteration snapshot, so it does not clobber direct
+  column writes.
+- `make` allocates the staggered column block (the reference's
+  `_soa_layout`: aligned columns with 4 KiB page staggering), fills the
+  column pointers, length, capacity and allocator; `append` stages the
+  elements, grows through the header allocator (copying columns and
+  freeing the old block), scatters, and bumps the length; `append(..src)`
+  stages an #soa source into a private block first (growth frees the
+  destination block the source may alias); `delete` frees the block and
+  zeroes the header; `reserve` reuses the growth; `soa_zip` builds the
+  header over the argument slices; #soa array literals fill the inline
+  columns.
+- A constant lane index in a chained access (`x[i][j].f`, `p[i][j]`)
+  folds into the element offset.
+
+A column's offset is stored after its page-stagger adjustment, and the
+retry loop's state lives in a non-promoted alloca: the retry edge carries
+the stagger start unchanged, a self-referential phi that the pass
+pipeline's SSA construction does not simplify (mem2reg lacks
+`tryRemoveTrivialPhi`; the workaround keeps the slots in memory instead of
+touching the pass).
+
+Validation:
+
+- `src/ir` 38/38 and `src/backend/x64` 89/89.
+- `src/ir/lower_test.odin` gains #soa INTERP_CASES (`soa_fixed_ops`,
+  `soa_fixed_cap`) and PAIR_CASES (`soa_dynamic_ops`, `soa_merge_snapshot`,
+  `soa_columns_staggered`, `soa_append_spread`, `soa_reserve_zip_literal`,
+  `soa_split_field_view`): direct vs both SSA allocators (and the 3-config
+  differential for the interpreted cases).
+- The 27 #soa e2e cases from `tests/e2e.sh` all exit with their expected
+  code under both backends.
+- The official `tests/core/runtime` suite (merged by
+  `tools/mk_official_test.py`, split in 4 chunks): chunks 1-3 pass every
+  test (chunk 1 used to fail `test_soa_columns_staggered`); chunk 4 still
+  crashes in `test_copy_soa_blocks`, the same pre-existing crash as before
+  this round.
+- `tests/issues/test_range_snapshot`: `test_soa_header_in_elements` and
+  `test_soa_header_in_split_column` pass under SSA (they fail under the
+  direct emitter); the remaining 9 failures are the same list as before
+  this round, 2 of them failing under the direct emitter too.
+
+Limitations: the frontend's copy-in/copy-out desugaring re-reads the #soa
+header for the merge, so a loop that reassigns the array inside the body
+merges into the new columns (the official compiler merges into the
+iteration's columns; the direct emitter behaves like this backend). The
+`for &v in h` merge through a `^#soa` parameter is correct here but broken
+in the direct emitter. `soa_unzip` (multi-result), multi-leaf fields
+through a #soa^ pointer, runtime lane indices in chained access, and
+`make` in a contextless procedure still fall back with their own reasons.
 
 ### M8.97 evidence
 
