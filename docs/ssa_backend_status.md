@@ -1163,6 +1163,54 @@ the differential harness with the direct emitter and the three SSA
 configurations (linear scan with/without passes, all-spilled reference)
 with zero fallbacks and identical exit status.
 
+### M8.92 evidence
+
+**9..15-byte bit sets as two-word pairs.**
+
+- A bit set with more than one and at most 16 bytes travels as the
+  `Pair_Int` value `RAX:RDX`; for 9..15-byte storage the high word is
+  exactly the tail bytes zero-extended. The SSA lowering only handled the
+  16-byte case: membership failed with "membership test of 12-byte bit set"
+  and set literals with "unsupported set literal (12-byte bit set)", while
+  `+`/`-` fell through to pair integer add/subtract, whose carry and borrow
+  are wrong for set union and difference.
+- `lower_bit_set_in` (`src/ir/lower.odin`) now handles every pair size: it
+  picks the word holding the bit for indices >= 64, masks the shift count to
+  63 like the x86 shift, and bounds the index by the storage size in bits
+  exactly like the direct emitter's byte index.
+- `lower_set_literal` reuses the 16-byte pair builder (a zeroed 16-byte
+  temp, each element's bit OR-ed into the low or high word) for every pair
+  size and masks the result to the element range.
+- `lower_binary` maps a pair set's `+`/`|` to union, `&` to intersection,
+  `~` to symmetric difference and `-`/`&~` to difference word by word, with
+  the element-range mask the direct emitter's `emit_bitset128_binary`
+  applies. Compound assignment (`|=`, `&=`, `~=`, `-=`, `+=`) shares the
+  mapping through `lower_compound`, comparisons keep the set
+  equality/subset lowering over both words, and nested aggregate equality
+  already compared a field's bit set word by word through its address.
+- `sel_pair_load`/`sel_pair_store` (`src/backend/x64/ssa_select.odin`) no
+  longer move a whole second word for a 9..15-byte set: the load reads the
+  low word plus the exact tail bytes (zero-extended) and applies the
+  element-range mask, and the store writes the low word plus only the tail
+  bytes. A whole word would read past the object, leave stale bits in the
+  pair, and overwrite memory past the destination. The IR interpreter's pair
+  load/store is byte-exact for the same reason.
+
+New corpus cases (INTERP_CASES): `bit_set_pair_9`, `bit_set_pair_12`,
+`bit_set_pair_15` - membership/`not_in`, literals, `==`/`!=`, the four
+subset orderings, union/intersection/xor/difference, complement (named-bit
+mask on both words), compound assignment, iteration, pair arguments and
+returns, and nested aggregate equality. Each is run through the IR
+interpreter and built by the direct emitter and the three SSA
+configurations (linear scan with/without passes, all-spilled reference)
+with zero fallbacks and an identical exit status.
+
+Validation: `src/ir` 38/38 and `src/backend/x64` 89/89 pass. Programs with
+9/10/12/15-byte sets, sparse enum elements, nonzero lower bounds, 8-argument
+pair calls (stack-passed), mixed integer/float/string/pair signatures, pair
+returns and struct/array nesting were also checked against the official
+compiler's result under `-backend:ssa`.
+
 ### M8.90 evidence
 
 **`@(deferred_out)` and `@(deferred_in_out)` calls.**
