@@ -9851,6 +9851,19 @@ lower_eq_mem_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Value
 lower_eq_union_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Value_ID, fail_bb: Block_ID) {
 	tt := l.tt
 	udata := types.union_data(tt, base_ty)
+	if len(udata.variants) == 1 {
+		v := udata.variants[0]
+		vk := types.kind_of(tt, resolve_distinct_type(tt, v))
+		if vk == .Pointer || vk == .Multi_Pointer || vk == .CString || vk == .Procedure {
+			// The reference ABI elides the tag for a single pointer-like
+			// variant, so a union value is just the variant value.
+			ptr_ty := types.add_pointer(tt, v)
+			vx := field_ptr(&l.b, x_addr, 0, ptr_ty)
+			vy := field_ptr(&l.b, y_addr, 0, ptr_ty)
+			lower_eq_addr_check(l, v, vx, vy, fail_bb)
+			return
+		}
+	}
 	tag_ty := union_tag_type(udata.tag_size)
 	tag_ptr := types.add_pointer(tt, tag_ty)
 	x_tag_addr := field_ptr(&l.b, x_addr, udata.tag_offset, tag_ptr)
