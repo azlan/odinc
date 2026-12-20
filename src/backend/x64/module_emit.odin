@@ -8560,8 +8560,22 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 	if elem_kind == .F32 || elem_kind == .F64 {
 		is64 := elem_kind == .F64
 		for off := 0; off < size; off += 16 {
-			movups_xmm_m128(e, .XMM0, left_base, i32(off))
-			movups_xmm_m128(e, .XMM1, right_base, i32(off))
+			// A vector narrower than 16 bytes (one #simd word: 8-byte
+			// vectors, or 4-byte f32) must move exactly its own width:
+			// a 16-byte movups would read and write past the object.
+			switch min(16, size - off) {
+			case 16:
+				movups_xmm_m128(e, .XMM0, left_base, i32(off))
+				movups_xmm_m128(e, .XMM1, right_base, i32(off))
+			case 8:
+				movsd_xmm_m64(e, .XMM0, left_base, i32(off))
+				movsd_xmm_m64(e, .XMM1, right_base, i32(off))
+			case 4:
+				movss_xmm_m32(e, .XMM0, left_base, i32(off))
+				movss_xmm_m32(e, .XMM1, right_base, i32(off))
+			case:
+				panic("simd: partial float vector chunk")
+			}
 			if is64 {
 				#partial switch op {
 				case .Add: addpd_xmm_xmm(e, .XMM0, .XMM1)
@@ -8583,7 +8597,14 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 				case:
 				}
 			}
-			movups_m128_xmm(e, dst_base, i32(off), .XMM0)
+			switch min(16, size - off) {
+			case 16:
+				movups_m128_xmm(e, dst_base, i32(off), .XMM0)
+			case 8:
+				movsd_m64_xmm(e, dst_base, i32(off), .XMM0)
+			case 4:
+				movss_m32_xmm(e, dst_base, i32(off), .XMM0)
+			}
 		}
 		return
 	}
