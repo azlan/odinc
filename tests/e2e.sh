@@ -18404,7 +18404,7 @@ main :: proc() -> int {
 	if transmute([4]u64)(a &~ b) != ([4]u64{0, 0, 0, 1 << 63}) { return 4 }
 	if !(b < a) || !(a > b) || (a <= b) { return 5 }
 	s := BS{.A, .C, .E}
-	if count(s) != 3 { return 6 }
+	if card(s) != 3 { return 6 }
 	if card(~s) != 5 { return 7 }
 	if card(a) != 1 { return 8 }
 	s |= {.B}
