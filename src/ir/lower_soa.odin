@@ -370,6 +370,46 @@ soa_root_index :: proc(l: ^Lowerer, e: ^checked.Expr) -> (root: ^checked.Expr, t
 	return cur, total_off
 }
 
+// soa_elem_base_of_root resolves the {collection, element index} a path root
+// addresses: an index into an #soa value or a #soa^ pair (directly or through
+// a deref).
+@(private)
+soa_elem_base_of_root :: proc(l: ^Lowerer, root: ^checked.Expr) -> (base: Soa_Base, idx: Value_ID, ok: bool) {
+	if root == nil {
+		return {}, INVALID_VALUE, false
+	}
+	if types.kind_of(l.tt, resolve_distinct_type(l.tt, root.type)) == .Soa_Pointer {
+		soa_id := resolve_distinct_type(l.tt, types.info_of(l.tt, resolve_distinct_type(l.tt, root.type)).elem)
+		pv := lower_expr(l, root)
+		if l.failed {
+			return {}, INVALID_VALUE, false
+		}
+		hdr, idx_p := soa_pointer_parts(l, pv)
+		return Soa_Base{hdr = hdr, soa_id = soa_id}, idx_p, true
+	}
+	if root.kind == .Deref && root.left != nil && types.kind_of(l.tt, resolve_distinct_type(l.tt, root.left.type)) == .Soa_Pointer {
+		soa_id := resolve_distinct_type(l.tt, types.info_of(l.tt, resolve_distinct_type(l.tt, root.left.type)).elem)
+		pv := lower_expr(l, root.left)
+		if l.failed {
+			return {}, INVALID_VALUE, false
+		}
+		hdr, idx_p := soa_pointer_parts(l, pv)
+		return Soa_Base{hdr = hdr, soa_id = soa_id}, idx_p, true
+	}
+	if is_soa_index_expr(l, root) {
+		b, bok := soa_base_of(l, root.left)
+		if !bok {
+			return {}, INVALID_VALUE, false
+		}
+		idx_i := soa_index_int(l, root.right)
+		if l.failed {
+			return {}, INVALID_VALUE, false
+		}
+		return b, idx_i, true
+	}
+	return {}, INVALID_VALUE, false
+}
+
 // lower_soa_field_addr lowers the address of `x[i].f` (or `x[i].f.g`...):
 // the column element address plus the offset inside the leaf. A field that
 // spans several leaves materializes a temporary instead (like the direct
@@ -432,6 +472,118 @@ lower_soa_field_addr :: proc(l: ^Lowerer, e: ^checked.Expr, root: ^checked.Expr,
 	return tmp
 }
 
+// lower_soa_lane_col_base returns the storage of column `first + lane` for a
+// runtime lane index: stored column pointers through their eight-byte slots,
+// inline columns through a dispatch over their staggered offsets.
+@(private)
+lower_soa_lane_col_base :: proc(l: ^Lowerer, base: Soa_Base, first: int, lane: Value_ID, nlanes: int) -> Value_ID {
+	info := types.info_of(l.tt, base.soa_id)
+	data := types.soa_data_current(l.tt, base.soa_id)
+	if info.soa_kind != 1 && info.soa_kind != 4 {
+		slot := field_ptr(&l.b, base.hdr, data.fields[first].offset, types.add_pointer(l.tt, types.RAWPTR))
+		slot = elem_ptr(&l.b, slot, lane, 8, 0, types.add_pointer(l.tt, types.RAWPTR))
+		return load(&l.b, slot, types.RAWPTR)
+	}
+	done_bb := create_block(&l.b)
+	vals := make([dynamic]Value_ID, 0, nlanes + 1)
+	defer delete(vals)
+	blocks := make([dynamic]Block_ID, 0, nlanes + 1)
+	defer delete(blocks)
+	for k in 0 ..< nlanes {
+		hit := create_block(&l.b)
+		miss := create_block(&l.b)
+		cond := icmp(&l.b, .Eq, types.BOOL, lane, const_int(&l.b, types.INT, u64(k)))
+		cond_br(&l.b, cond, hit, miss)
+		switch_block(&l.b, hit)
+		l.terminated = false
+		append(&vals, as_type(l, soa_col_base(l, base, first + k), types.RAWPTR))
+		append(&blocks, l.b.current)
+		br(&l.b, done_bb)
+		switch_block(&l.b, miss)
+		l.terminated = false
+	}
+	// The lane bounds check makes this path unreachable; it still joins.
+	append(&vals, const_int(&l.b, types.RAWPTR, 0))
+	append(&blocks, l.b.current)
+	br(&l.b, done_bb)
+	switch_block(&l.b, done_bb)
+	l.terminated = false
+	return phi(&l.b, types.RAWPTR, vals[:], blocks[:])
+}
+
+// lower_soa_multileaf_lane_addr addresses one lane of a multi-leaf #soa field
+// at a runtime lane index (`s[i].pos[j]`, `p.pos[j]`): every lane is its own
+// leaf column, so the address is the lane's real column element, not a gather
+// temporary. Reports handled=false when the lanes are not uniform leaves (the
+// ordinary gather path then applies).
+@(private)
+lower_soa_multileaf_lane_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> (addr: Value_ID, handled: bool) {
+	if e == nil || e.kind != .Index || e.left == nil || e.right == nil || e.left.kind != .Field {
+		return INVALID_VALUE, false
+	}
+	root, total_off := soa_root_index(l, e.left)
+	if root == nil {
+		return INVALID_VALUE, false
+	}
+	soa_id := types.INVALID
+	if types.kind_of(l.tt, resolve_distinct_type(l.tt, root.type)) == .Soa_Pointer {
+		soa_id = resolve_distinct_type(l.tt, types.info_of(l.tt, resolve_distinct_type(l.tt, root.type)).elem)
+	} else if root.kind == .Deref && root.left != nil && types.kind_of(l.tt, resolve_distinct_type(l.tt, root.left.type)) == .Soa_Pointer {
+		soa_id = resolve_distinct_type(l.tt, types.info_of(l.tt, resolve_distinct_type(l.tt, root.left.type)).elem)
+	} else if is_soa_index_expr(l, root) {
+		soa_id, _ = soa_type_of(l.tt, root.left.type)
+	}
+	if soa_id == types.INVALID {
+		return INVALID_VALUE, false
+	}
+	elem_base := resolve_distinct_type(l.tt, types.info_of(l.tt, soa_id).elem)
+	leaves := types.soa_flatten_fields(l.tt, elem_base)
+	defer delete(leaves)
+	first := -1
+	for leaf, li in leaves {
+		if leaf.elem_offset == total_off {
+			first = li
+			break
+		}
+	}
+	if first < 0 {
+		return INVALID_VALUE, false
+	}
+	lane_size := types.size_of(l.tt, e.type)
+	nlanes := 0
+	for k := 0; first + k < len(leaves); k += 1 {
+		leaf := leaves[first + k]
+		if lane_size == 0 || leaf.elem_offset != total_off + k * lane_size || types.size_of(l.tt, leaf.type) != lane_size {
+			break
+		}
+		nlanes += 1
+	}
+	if nlanes < 2 {
+		return INVALID_VALUE, false
+	}
+	base, idx, ok := soa_elem_base_of_root(l, root)
+	if !ok {
+		return INVALID_VALUE, l.failed
+	}
+	soa_bounds_check(l, base, idx)
+	limit := nlanes
+	if lt := resolve_distinct_type(l.tt, e.left.type); types.kind_of(l.tt, lt) == .Array {
+		if al := types.info_of(l.tt, lt).array_len; al > 0 && al < limit {
+			limit = al
+		}
+	}
+	lane := soa_index_int(l, e.right)
+	if l.failed {
+		return INVALID_VALUE, true
+	}
+	soa_bounds_check_limit(l, lane, limit)
+	col := lower_soa_lane_col_base(l, base, first, lane, nlanes)
+	if l.failed {
+		return INVALID_VALUE, true
+	}
+	return elem_ptr(&l.b, col, idx, lane_size, 0, types.add_pointer(l.tt, e.type)), true
+}
+
 // lower_soa_column_view builds the slice header of a column access `x.col`
 // on a slice/dynamic/fixed-capacity #soa: {column storage, #soa length}.
 @(private)
@@ -458,9 +610,91 @@ lower_soa_column_view :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	col_addr := soa_col_base(l, base, col)
 	length := soa_len_value(l, base)
 	view := alloca_raw(&l.b, 16, 8)
-	store(&l.b, field_ptr(&l.b, view, 0, types.add_pointer(l.tt, types.RAWPTR)), col_addr)
+	store(&l.b, field_ptr(&l.b, view, 0, types.add_pointer(l.tt, types.RAWPTR)), as_type(l, col_addr, types.RAWPTR))
 	store(&l.b, field_ptr(&l.b, view, 8, types.add_pointer(l.tt, types.INT)), length)
 	return view
+}
+
+// lower_soa_swizzle_store handles a multi-lane swizzle assignment whose target
+// is rooted at an #soa element (`s[i].col.yx = v`, `p.pos.yx = v`): each lane
+// is written to its real leaf column. Returns false when the ordinary address
+// path applies (the swizzle is not #soa-rooted, or its lanes are not uniform
+// leaves).
+@(private)
+lower_soa_swizzle_store :: proc(l: ^Lowerer, stmt: ^checked.Stmt) -> bool {
+	e := stmt.lhs
+	if e == nil || e.kind != .Swizzle || len(e.indices) < 2 || len(e.args) == 0 {
+		return false
+	}
+	// The lanes select leaves of the swizzle operand, so the path is the
+	// operand's.
+	root, total_off := soa_root_index(l, e.args[0])
+	if root == nil {
+		return false
+	}
+	soa_id := types.INVALID
+	if types.kind_of(l.tt, resolve_distinct_type(l.tt, root.type)) == .Soa_Pointer {
+		soa_id = resolve_distinct_type(l.tt, types.info_of(l.tt, resolve_distinct_type(l.tt, root.type)).elem)
+	} else if root.kind == .Deref && root.left != nil && types.kind_of(l.tt, resolve_distinct_type(l.tt, root.left.type)) == .Soa_Pointer {
+		soa_id = resolve_distinct_type(l.tt, types.info_of(l.tt, resolve_distinct_type(l.tt, root.left.type)).elem)
+	} else if is_soa_index_expr(l, root) {
+		soa_id, _ = soa_type_of(l.tt, root.left.type)
+	}
+	if soa_id == types.INVALID {
+		return false
+	}
+	elem_base := resolve_distinct_type(l.tt, types.info_of(l.tt, soa_id).elem)
+	leaves := types.soa_flatten_fields(l.tt, elem_base)
+	defer delete(leaves)
+	first := -1
+	for leaf, li in leaves {
+		if leaf.elem_offset == total_off {
+			first = li
+			break
+		}
+	}
+	if first < 0 {
+		return false
+	}
+	lane_size := types.size_of(l.tt, types.elem_of(l.tt, e.type))
+	nlanes := 0
+	for k := 0; first + k < len(leaves); k += 1 {
+		leaf := leaves[first + k]
+		if lane_size == 0 || leaf.elem_offset != total_off + k * lane_size || types.size_of(l.tt, leaf.type) != lane_size {
+			break
+		}
+		nlanes += 1
+	}
+	for lane_i in e.indices {
+		if lane_i < 0 || lane_i >= nlanes {
+			return false
+		}
+	}
+	base, idx, ok := soa_elem_base_of_root(l, root)
+	if !ok {
+		if !l.failed {
+			lower_fail(l, "swizzle store through an unsupported #soa expression")
+		}
+		return true
+	}
+	soa_bounds_check(l, base, idx)
+	rhs := lower_expr(l, stmt.expr)
+	if l.failed {
+		return true
+	}
+	src := rhs
+	if value_class(l.tt, stmt.expr.type) != .Mem {
+		tmp := alloca_object(l, stmt.expr.type)
+		store(&l.b, tmp, rhs)
+		src = tmp
+	}
+	lane_ty := types.add_pointer(l.tt, types.elem_of(l.tt, e.type))
+	for lane_i, k in e.indices {
+		dst := soa_col_elem_addr(l, base, first + lane_i, idx, leaves[first + lane_i].type)
+		sp := field_ptr(&l.b, src, k * lane_size, lane_ty)
+		blit(&l.b, dst, sp, i64(lane_size))
+	}
+	return true
 }
 
 // lower_soa_merge lowers the write-back of a `for &v in soa` iteration: each
@@ -591,7 +825,7 @@ lower_soa_pointer_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	soa_bounds_check(l, base, idx)
 	pair := alloca_raw(&l.b, 16, 8)
-	store(&l.b, field_ptr(&l.b, pair, 0, types.add_pointer(l.tt, types.RAWPTR)), base.hdr)
+	store(&l.b, field_ptr(&l.b, pair, 0, types.add_pointer(l.tt, types.RAWPTR)), as_type(l, base.hdr, types.RAWPTR))
 	store(&l.b, field_ptr(&l.b, pair, 8, types.add_pointer(l.tt, types.INT)), idx)
 	return pair
 }
@@ -1477,9 +1711,8 @@ lower_soa_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr, soa_id: types.ID) ->
 	for ci in 0 ..< ncols {
 		src := soa_col_base(l, base, ci)
 		fsz := soa_leaf_size_of(l, soa_id, ci)
-		delta := binary(&l.b, .Mul, types.INT, low, const_int(&l.b, types.INT, u64(fsz)))
-		col := add(&l.b, types.RAWPTR, src, delta)
-		store(&l.b, field_ptr(&l.b, view, ci * 8, types.add_pointer(l.tt, types.RAWPTR)), col)
+		col := elem_ptr(&l.b, src, low, fsz, 0, types.add_pointer(l.tt, types.U8))
+		store(&l.b, field_ptr(&l.b, view, ci * 8, types.add_pointer(l.tt, types.RAWPTR)), as_type(l, col, types.RAWPTR))
 	}
 	len_off := types.soa_len_offset(l.tt, res_id)
 	store(&l.b, field_ptr(&l.b, view, len_off, types.add_pointer(l.tt, types.INT)), n)
@@ -1740,7 +1973,7 @@ lower_soa_split_view :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 		src := soa_col_base(l, parent, col)
-		store(&l.b, field_ptr(&l.b, view, j * 8, types.add_pointer(l.tt, types.RAWPTR)), src)
+		store(&l.b, field_ptr(&l.b, view, j * 8, types.add_pointer(l.tt, types.RAWPTR)), as_type(l, src, types.RAWPTR))
 	}
 	length := soa_len_value(l, parent)
 	store(&l.b, field_ptr(&l.b, view, types.soa_len_offset(l.tt, view_id), types.add_pointer(l.tt, types.INT)), length)
@@ -1779,7 +2012,7 @@ soa_unzip_slot_from :: proc(l: ^Lowerer, base: Soa_Base, slot: int, slot_type: t
 			mem_zero(&l.b, view, i64(types.size_of(l.tt, slot_type)))
 			for j in 0 ..< k {
 				col := soa_col_base(l, base, column + j)
-				store(&l.b, field_ptr(&l.b, view, j * 8, types.add_pointer(l.tt, types.RAWPTR)), col)
+				store(&l.b, field_ptr(&l.b, view, j * 8, types.add_pointer(l.tt, types.RAWPTR)), as_type(l, col, types.RAWPTR))
 			}
 			length := soa_len_value(l, base)
 			store(&l.b, field_ptr(&l.b, view, soa_len_offset_of(l.tt, view_id), types.add_pointer(l.tt, types.INT)), length)
@@ -1810,30 +2043,37 @@ lower_soa_unzip_slot :: proc(l: ^Lowerer, e: ^checked.Expr, slot: int, slot_type
 	return soa_unzip_slot_from(l, base, slot, slot_type)
 }
 
-// lower_soa_ptr_field_store handles a whole-field assignment through a #soa^
-// pointer when the field spans several leaves: the address path would gather
-// the field into a temporary and the write would be lost, so the value is
-// scattered leaf by leaf instead (the direct emitter's scatter). Returns false
-// when the ordinary address path applies (a single-leaf field); a form it does
-// not model reports a clean lowering failure instead of writing the wrong
-// place.
+// lower_soa_multileaf_field_store handles a whole-field assignment whose
+// target spans several leaves, addressed through a #soa^ pointer
+// (`p.pos = v`) or an #soa index (`s[i].pos = v`): the address path would
+// gather the field into a temporary and the write would be lost, so the value
+// is scattered leaf by leaf instead (the direct emitter's scatter). Returns
+// false when the ordinary address path applies (a single-leaf field); a form
+// it does not model reports a clean lowering failure instead of writing the
+// wrong place.
 @(private)
-lower_soa_ptr_field_store :: proc(l: ^Lowerer, stmt: ^checked.Stmt) -> bool {
+lower_soa_multileaf_field_store :: proc(l: ^Lowerer, stmt: ^checked.Stmt) -> bool {
 	e := stmt.lhs
 	root, total_off := soa_root_index(l, e)
 	if root == nil {
 		return false
 	}
-	ptr_expr: ^checked.Expr = nil
+	// Resolve the collection and element offset of the path without emitting
+	// anything yet: a single-leaf field takes the ordinary address path.
+	soa_id := types.INVALID
 	if types.kind_of(l.tt, resolve_distinct_type(l.tt, root.type)) == .Soa_Pointer {
-		ptr_expr = root
+		// p.f = v: p is the {header, index} pair.
+		soa_id = resolve_distinct_type(l.tt, types.info_of(l.tt, resolve_distinct_type(l.tt, root.type)).elem)
 	} else if root.kind == .Deref && root.left != nil && types.kind_of(l.tt, resolve_distinct_type(l.tt, root.left.type)) == .Soa_Pointer {
-		ptr_expr = root.left
+		// p^.f = v through the pair as well.
+		soa_id = resolve_distinct_type(l.tt, types.info_of(l.tt, resolve_distinct_type(l.tt, root.left.type)).elem)
+	} else if is_soa_index_expr(l, root) {
+		// s[i].f = v: the element is the i-th one of the #soa value.
+		soa_id, _ = soa_type_of(l.tt, root.left.type)
 	}
-	if ptr_expr == nil {
+	if soa_id == types.INVALID {
 		return false
 	}
-	soa_id := resolve_distinct_type(l.tt, types.info_of(l.tt, resolve_distinct_type(l.tt, ptr_expr.type)).elem)
 	elem_base := resolve_distinct_type(l.tt, types.info_of(l.tt, soa_id).elem)
 	field_size := types.size_of(l.tt, e.type)
 	col, _, direct := soa_leaf_for_offset(l, elem_base, total_off, field_size)
@@ -1846,12 +2086,13 @@ lower_soa_ptr_field_store :: proc(l: ^Lowerer, stmt: ^checked.Stmt) -> bool {
 	}
 	// Address the element first (the bounds check runs where the ordinary
 	// address path would run it), then evaluate and scatter the value.
-	pv := lower_expr(l, ptr_expr)
-	if l.failed {
+	base, idx, ok := soa_elem_base_of_root(l, root)
+	if !ok {
+		if !l.failed {
+			lower_fail(l, "store through an unsupported #soa expression")
+		}
 		return true
 	}
-	hdr, idx := soa_pointer_parts(l, pv)
-	base := Soa_Base{hdr = hdr, soa_id = soa_id}
 	soa_bounds_check(l, base, idx)
 	val := lower_expr(l, stmt.expr)
 	if l.failed {

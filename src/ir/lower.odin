@@ -1350,7 +1350,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			return
 		}
 		if stmt.lhs != nil && stmt.lhs.kind == .Field {
-			if handled := lower_soa_ptr_field_store(l, stmt); handled {
+			if handled := lower_soa_multileaf_field_store(l, stmt); handled {
 				return
 			}
 			if l.failed {
@@ -1396,7 +1396,14 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		}
 		if stmt.assign_op == .Set {
 			// A multi-lane swizzle target has no single address: address the
-			// storage once, then scatter the lanes of the value.
+			// storage once, then scatter the lanes of the value. An #soa-rooted
+			// swizzle scatters into its real leaf columns.
+			if handled := lower_soa_swizzle_store(l, stmt); handled {
+				return
+			}
+			if l.failed {
+				return
+			}
 			sw_lanes: [16]int
 			if sw_base, sw_count, sw_ok := lower_swizzle_target(l, stmt.lhs, &sw_lanes); sw_ok {
 				v := lower_expr(l, stmt.expr)
@@ -7637,6 +7644,16 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			// location to write.
 			lower_fail(l, "element store through an #soa index")
 			return INVALID_VALUE
+		}
+		{
+			// A runtime lane index into a multi-leaf #soa field
+			// (s[i].pos[j], p.pos[j]): the lane is its own column.
+			if a, done := lower_soa_multileaf_lane_addr(l, e); done {
+				return a
+			}
+			if l.failed {
+				return INVALID_VALUE
+			}
 		}
 		{
 			// Chained access into an #soa element (x[i][j].f, p[i][j]...):
