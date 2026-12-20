@@ -15190,7 +15190,8 @@ main :: proc() -> int {
 }'
 
 # Keyed brace literals expected as a slice or dynamic array.
-build_and_run keyed_slice_dynamic_literals 0 'package main
+build_and_run keyed_slice_dynamic_literals 0 '#+feature dynamic-literals
+package main
 main :: proc() -> int {
 	x: []u8 = {0=1, 1=2, 2=3}
 	if len(x) != 3 || x[1] != 2 { return 1 }
@@ -15288,7 +15289,8 @@ main :: proc() -> int {
 	group :: proc{proc_s, proc_t}
 	if group(&{a = 4}) != 4 { return 1 }
 	poly :: proc(a: $E, p: ^E) -> E { return p^ }
-	if poly(S{}, &{5, 6}) != S{5, 6} { return 2 }
+	got := poly(S{}, &{5, 6})
+	if got.x != 5 || got.y != 6 { return 2 }
 	return 0
 }'
 
