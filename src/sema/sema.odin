@@ -8026,12 +8026,9 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 						ok_ac = false
 						break
 					}
-					saved_exp_ac := env.expected_type
-					env.expected_type = info_ac.elem
-					av_ac, av_ac_ok := const_eval_expr(env, arg_ac, false)
-					env.expected_type = saved_exp_ac
-					if av_ac_ok { av_ac = const_value_coerce_scalar(env.tt, av_ac, info_ac.elem) }
-					if !av_ac_ok {
+					elem_img := make([]u8, stride_ac)
+					if !const_eval_slot_into(env, arg_ac, info_ac.elem, elem_img, 0, stride_ac) {
+						delete(elem_img)
 						ok_ac = false
 						break
 					}
@@ -8043,11 +8040,14 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 						if is_mat_ac && info_ac.mat_cols > 0 {
 							sidx_ac = slot_ac if info_ac.mat_row_major else (slot_ac % info_ac.mat_cols) * info_ac.mat_rows + slot_ac / info_ac.mat_cols
 						}
-						if !write_const_value_bytes(env.tt, buf_ac, sidx_ac*stride_ac, av_ac, stride_ac) {
+						slot_off_ac := sidx_ac*stride_ac
+						if slot_off_ac + stride_ac > len(buf_ac) {
 							ok_ac = false
 							break
 						}
+						copy(buf_ac[slot_off_ac:slot_off_ac+stride_ac], elem_img)
 					}
+					delete(elem_img)
 					if !ok_ac {
 						break
 					}
@@ -8269,12 +8269,9 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 				stride_lit := types.size_of(env.tt, info_lit.elem)
 				for arg_lit, i_lit in e.args {
 					if arg_lit == nil { continue }
-					saved_exp_lit := env.expected_type
-					env.expected_type = info_lit.elem
-					av_lit, av_lit_ok := const_eval_expr(env, arg_lit, false)
-					env.expected_type = saved_exp_lit
-					if av_lit_ok { av_lit = const_value_coerce_scalar(env.tt, av_lit, info_lit.elem) }
-					if !av_lit_ok {
+					elem_img_lit := make([]u8, stride_lit)
+					if !const_eval_slot_into(env, arg_lit, info_lit.elem, elem_img_lit, 0, stride_lit) {
+						delete(elem_img_lit)
 						ok_lit = false
 						break
 					}
@@ -8286,11 +8283,14 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 						if is_mat_lit_ce && info_lit.mat_cols > 0 {
 							slot_lit_ce = slot_lit if info_lit.mat_row_major else (slot_lit % info_lit.mat_cols) * info_lit.mat_rows + slot_lit / info_lit.mat_cols
 						}
-						if !write_const_value_bytes(env.tt, buf_lit, slot_lit_ce * stride_lit, av_lit, stride_lit) {
+						slot_off_lit := slot_lit_ce * stride_lit
+						if slot_off_lit + stride_lit > len(buf_lit) {
 							ok_lit = false
 							break
 						}
+						copy(buf_lit[slot_off_lit:slot_off_lit+stride_lit], elem_img_lit)
 					}
+					delete(elem_img_lit)
 					if !ok_lit {
 						break
 					}
@@ -8310,12 +8310,7 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 			ok_simd := true
 			for arg_s, i_s in e.args {
 				if arg_s == nil { continue }
-				saved_exp_s := env.expected_type
-				env.expected_type = sinfo.elem
-				av_s, av_s_ok := const_eval_expr(env, arg_s, false)
-				env.expected_type = saved_exp_s
-				if av_s_ok { av_s = const_value_coerce_scalar(env.tt, av_s, sinfo.elem) }
-				if !av_s_ok || i_s >= sinfo.array_len || !write_const_value_bytes(env.tt, buf_simd, i_s * stride_simd, av_s, stride_simd) {
+				if i_s >= sinfo.array_len || !const_eval_slot_into(env, arg_s, sinfo.elem, buf_simd, i_s * stride_simd, stride_simd) {
 					ok_simd = false
 					break
 				}
@@ -8371,11 +8366,7 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 						// A key promoted through a `using` field writes at
 						// the reached offset (arrays via x/y/z/w included).
 						if off_pr, ft_pr, ok_pr := find_promoted_field(env.tt, bid, kn2_sc, 0, 0); ok_pr {
-							saved_exp_pr := env.expected_type
-							env.expected_type = ft_pr
-							av_pr, av_pr_ok := const_eval_expr(env, arg_sc, false)
-							env.expected_type = saved_exp_pr
-							if !av_pr_ok || !write_const_value_bytes(env.tt, buf_sc, off_pr, av_pr, types.size_of(env.tt, ft_pr)) {
+							if !const_eval_slot_into(env, arg_sc, ft_pr, buf_sc, off_pr, types.size_of(env.tt, ft_pr)) {
 								ok_sc = false
 								break
 							}
@@ -8387,11 +8378,7 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 					ok_sc = false
 					break
 				}
-				saved_exp_sc := env.expected_type
-				env.expected_type = data_ac.fields[fi_sc].type
-				av_sc, av_sc_ok := const_eval_expr(env, arg_sc, false)
-				env.expected_type = saved_exp_sc
-				if !av_sc_ok || !write_const_value_bytes(env.tt, buf_sc, data_ac.fields[fi_sc].offset, av_sc, types.size_of(env.tt, data_ac.fields[fi_sc].type)) {
+				if !const_eval_slot_into(env, arg_sc, data_ac.fields[fi_sc].type, buf_sc, data_ac.fields[fi_sc].offset, types.size_of(env.tt, data_ac.fields[fi_sc].type)) {
 					ok_sc = false
 					break
 				}
@@ -8837,6 +8824,46 @@ read_const_value_at :: proc(tt: ^types.Table, type_id: types.ID, bytes: []u8, of
 	return Const_Value{type = type_id, int_value = lo, int_hi = hi}, true
 }
 
+// const_eval_slot_into evaluates one aggregate element or field initializer
+// into dst at off for a slot of type target. A plain value writes its scalar
+// bytes; a value that implicitly converts to an aggregate target (a scalar
+// initializing a union variant, say) is built like a literal of that type so
+// the variant/tag layout is right. Descriptor-bearing results cannot be
+// represented in a Const_Value, so they fail the constant and materialization
+// re-checks the declaration instead.
+@(private)
+const_eval_slot_into :: proc(env: ^Const_Env, arg: ^ast.Expr, target: types.ID, dst: []u8, off: int, slot_size: int) -> bool {
+	saved_exp := env.expected_type
+	env.expected_type = target
+	av, av_ok := const_eval_expr(env, arg, false)
+	env.expected_type = saved_exp
+	if !av_ok {
+		return false
+	}
+	av = const_value_coerce_scalar(env.tt, av, target)
+	if av.type != target {
+		tk := types.kind_of(env.tt, strip_distinct_id(env.tt, target))
+		#partial switch tk {
+		case .Union, .Struct, .Array, .Simd, .Matrix, .Soa:
+			tmp_inits := make([dynamic]checked.Global_Init, 0, 4)
+			scratch: diag.List
+			env_s := env^
+			env_s.diags = &scratch
+			ok := const_eval_aggregate_into(&env_s, arg, target, dst, off, &tmp_inits)
+			diag.destroy(&scratch)
+			has_inits := len(tmp_inits) > 0
+			for it in tmp_inits {
+				if it.bytes != nil {
+					delete(it.bytes)
+				}
+			}
+			delete(tmp_inits)
+			return ok && !has_inits
+		}
+	}
+	return write_const_value_bytes(env.tt, dst, off, av, slot_size)
+}
+
 @(private)
 const_value_coerce_scalar :: proc(tt: ^types.Table, v: Const_Value, target: types.ID) -> Const_Value {
 	if target == types.INVALID || v.type == target {
@@ -9234,7 +9261,7 @@ const_value_with_declared_type :: proc(env: ^Const_Env, decl_expr: ^ast.Expr, de
 	if cv_tc, cv_tc_ok := const_int_to_type(env.tt, val, declared_tid); cv_tc_ok {
 		return cv_tc
 	}
-	if types.kind_of(env.tt, declared_tid) == types.kind_of(env.tt, val.type) {
+	if types.kind_of(env.tt, declared_tid) == types.kind_of(env.tt, val.type) && types.size_of(env.tt, declared_tid) == types.size_of(env.tt, val.type) && types.kind_of(env.tt, declared_tid) != .Union {
 		val.type = declared_tid
 		return val
 	}
@@ -9932,7 +9959,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 						re_expr = cp_re
 					}
 					re_try = true
-				case .Struct_Literal, .Set_Literal, .Ident, .Load:
+				case .Struct_Literal, .Set_Literal, .Ident, .Load, .Call:
 					re_try = true
 				}
 				if re_try {
@@ -9971,32 +9998,63 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 				}
 			}
 			if src_t == expected {
-				n := len(src_bytes) - src_base
-				if n > len(dst) - base { n = len(dst) - base }
-				if n > 0 {
-					copy(dst[base:base + n], src_bytes[src_base:src_base + n])
-				}
-				// A global constant's byte image holds raw addresses (string
-				// data, procedure values): carry its runtime descriptors over,
-				// rebased to the destination, so the copied fields stay valid.
-				if env.program != nil && e.kind == .Ident {
-					if gi_src := find_global(env.program, e.name); gi_src >= 0 {
-						for it_src in env.program.globals[gi_src].inits {
-							if it_src.offset < src_base || it_src.offset >= src_base + n {
-								continue
-							}
-							it_cp := it_src
-							it_cp.offset = base + it_src.offset - src_base
-							if it_src.bytes != nil {
-								cp_b := make([]u8, len(it_src.bytes))
-								copy(cp_b, it_src.bytes)
-								it_cp.bytes = cp_b
-							}
-							append(inits, it_cp)
+				shortcut_ok := true
+				if kind == .Union && env.program != nil && type_contains_const_ptr(env.tt, expected, 0) {
+					if env.recheck_depth > 0 {
+						// Inside such a retry: the aggregate path is being
+						// tried, never take the byte-image shortcut again.
+						shortcut_ok = false
+					} else if e.kind != .Ident {
+						// A union value's byte image cannot hold the runtime
+						// descriptors a string/pointer payload needs. Give
+						// the aggregate path first a chance to rebuild the
+						// value with real descriptors; its failure falls
+						// back to this image.
+						saved_inits_pt := len(inits)
+						saved_nd_pt := len(env.diags.items)
+						env.recheck_depth += 1
+						retry_ok := const_eval_aggregate_into(env, e, expected, dst, base, inits)
+						env.recheck_depth -= 1
+						if retry_ok {
+							return true
 						}
+						resize(&env.diags.items, saved_nd_pt)
+						for i_pt in saved_inits_pt ..< len(inits) {
+							if inits[i_pt].bytes != nil {
+								delete(inits[i_pt].bytes)
+							}
+						}
+						resize(inits, saved_inits_pt)
 					}
 				}
-				return true
+				if shortcut_ok {
+					n := len(src_bytes) - src_base
+					if n > len(dst) - base { n = len(dst) - base }
+					if n > 0 {
+						copy(dst[base:base + n], src_bytes[src_base:src_base + n])
+					}
+					// A global constant's byte image holds raw addresses (string
+					// data, procedure values): carry its runtime descriptors over,
+					// rebased to the destination, so the copied fields stay valid.
+					if env.program != nil && e.kind == .Ident {
+						if gi_src := find_global(env.program, e.name); gi_src >= 0 {
+							for it_src in env.program.globals[gi_src].inits {
+								if it_src.offset < src_base || it_src.offset >= src_base + n {
+									continue
+								}
+								it_cp := it_src
+								it_cp.offset = base + it_src.offset - src_base
+								if it_src.bytes != nil {
+									cp_b := make([]u8, len(it_src.bytes))
+									copy(cp_b, it_src.bytes)
+									it_cp.bytes = cp_b
+								}
+								append(inits, it_cp)
+							}
+						}
+					}
+					return true
+				}
 			}
 		}
 	}

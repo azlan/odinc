@@ -19563,6 +19563,78 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A union constant keeps its declared type: a variant value with a different
+# layout is converted into the declared union instead of being relabeled, and
+# implicit element conversions in constant aggregates build the variant image.
+build_and_run union_constant_declared_type 0 'package main
+A :: union {B, bool}
+B :: union {C, int}
+C :: struct{}
+E :: enum {y}
+main :: proc() -> int {
+	Av: A: Bv
+	Bv: B: Cv
+	Cv: C: {}
+	if Av != A(B(C{})) { return 1 }
+	Y : [E]A : {.y = true}
+	if v, ok := Y[.y].(bool); !ok || !v { return 2 }
+	X :: struct{x: A}{B(C{})}
+	if X.x != A(B(C{})) { return 3 }
+	Z : [E]A : {.y = B(C{})}
+	if v, ok := Z[.y].(B); !ok || v != B(C{}) { return 4 }
+	return 0
+}'
+
+# A union global initializer with a string payload records the string's runtime
+# descriptor, directly and through a constant reference.
+build_and_run union_string_global_initializer 0 'package main
+U_G :: union { string, int }
+G  := U_G(int(3))
+GS := U_G("hello")
+GS_CONST :: U_G("hello")
+GS2 := GS_CONST
+main :: proc() -> int {
+	if v, ok := G.(int); !ok || v != 3 { return 1 }
+	if v, ok := GS.(string); !ok || v != "hello" { return 2 }
+	if v, ok := GS2.(string); !ok || v != "hello" { return 3 }
+	return 0
+}'
+
+
+# Union constants inside enum-keyed arrays, fixed-capacity dynamic arrays and
+# promoted struct fields.
+build_and_run union_aggregate_constants 0 'package main
+Left :: enum { a, b }
+Right :: enum { c, d }
+Inner :: union { Left, Right }
+Outer :: union { Inner, int }
+Outer_Index :: enum { first }
+main :: proc() -> int {
+	INDEXED :: [1]Outer{0 = Inner(Left.a)}
+	RANGED :: [1]Outer{0..=0 = Inner(Left.a)}
+	ENUMERATED :: [Outer_Index]Outer{.first = Inner(Left.a)}
+	FIXED :: [dynamic; 1]Outer{0 = Inner(Left.a)}
+	POSITIONAL :: [dynamic; 1]Outer{Inner(Left.a)}
+	for u, i in ([?]Outer{INDEXED[0], RANGED[0], ENUMERATED[.first]}) {
+		v, ok := u.(Inner)
+		if !ok { return 1 + i }
+		w, wok := v.(Left)
+		if !wok || w != .a { return 10 + i }
+	}
+	f := FIXED
+	if u, ok := f[0].(Inner); !ok {
+		return 20
+	} else if v, vok := u.(Left); !vok || v != .a {
+		return 21
+	}
+	if u, ok := POSITIONAL[0].(Inner); !ok {
+		return 22
+	} else if v, vok := u.(Left); !vok || v != .a {
+		return 23
+	}
+	return 0
+}'
+
 # An address-of brace literal defers through poly inference and group scoring.
 build_and_run addr_brace_literal_inference 0 'package main
 main :: proc() -> int {
