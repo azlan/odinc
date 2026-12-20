@@ -3522,6 +3522,50 @@ main :: proc() -> int {
 	return 0
 }'
 
+# Untyped float constants are exact decimal fractions, not f64 images:
+# `0.1 + 0.2 == 0.3` holds at compile time, distinct decimals stay distinct,
+# and a typed conversion rounds the exact value once.
+build_and_run float_exact_const_arithmetic 0 'package main
+#assert(0.1 + 0.2 == 0.3)
+#assert(!(0.1 + 0.2 != 0.3))
+#assert(0.1 != 0.2)
+#assert((1.0/3.0) * 3.0 == 1.0)
+#assert(1e-300 < 1e300)
+#assert(f64(0.1) == 0.1)
+main :: proc() -> int { return 0 }'
+
+build_and_run float_exact_const_minmax 0 'package main
+X :: max(0.1, 0.2)
+Y :: min(0.1, 0.2)
+#assert(X == 0.2)
+#assert(X != 0.1)
+#assert(Y == 0.1)
+#assert(max(-0.3, -0.1) == -0.1)
+#assert(min(-0.3, -0.1) == -0.3)
+#assert(clamp(1.5, 0.0, 1.0) == 1.0)
+#assert(abs(0.3 - 0.5) == 0.2)
+main :: proc() -> int { return 0 }'
+
+build_and_run float_exact_const_wide_int 0 'package main
+#assert(u128(1e38) == 100000000000000000000000000000000000000)
+#assert(u128(1e38) / u128(1e19) == u128(1e19))
+main :: proc() -> int {
+	if u128(1e38) / u128(1e19) != u128(1e19) { return 1 }
+	if u128(1e38) != 100000000000000000000000000000000000000 { return 2 }
+	return 0
+}'
+
+build_and_run float_exact_typed_rounding 0 'package main
+// 1.0000000596046448 is just above the f32 midpoint between 1.0 and the next
+// f32: rounding once from the exact decimal rounds up, while double rounding
+// through f64 (which lands exactly on the midpoint) would round to even (1.0).
+X :: f32(1.0000000596046448)
+#assert(transmute(u32)X == 0x3f80_0001)
+main :: proc() -> int {
+	if transmute(u32)f32(1.0000000596046448) != 0x3f80_0001 { return 1 }
+	return 0
+}'
+
 build_and_run float_foreign_libm 53 'package main
 foreign import libm "system:m"
 foreign libm {
