@@ -78,7 +78,8 @@ Covered operations (one-word `Int` and `Float` value classes):
   spliced callee body in a labeled block and turns its returns into
   `break __odinc_inline$`; break/continue resolution mirrors the direct
   emitter (innermost target, continue skips break-only targets);
-- `len` of a fixed array (or a pointer to one) is a constant; a procedure
+- `len` of a fixed array (or a pointer to one) is a constant, and `len` of a
+  cstring/cstring16 is a runtime NUL walk (bytes, or 16-bit units; nil is 0); a procedure
   whose body was pruned by the frontend (already validated stdlib) emits a
   zero return instead of falling back.
 - string equality (`==`/`!=`) as a byte-comparison loop (distinct string
@@ -586,6 +587,30 @@ Validation: `src/backend/x64` 81/81 and `src/ir` 36/36 with
 self-host chain gen1 -> gen2 -> gen3 with `gen2 == gen3` byte-identical, and
 gen2 checks a one-procedure program and builds/runs bst under SSA; full suite
 all unit packages green, e2e 954 passed (the bst timing gate is load-flaky).
+
+### M8.69 evidence
+
+**`len` of a cstring; never a bitcast across string encodings.**
+
+- `len(cstring)` / `len(cstring16)` is a runtime NUL walk with the direct
+  emitter's semantics: byte units for cstring, 16-bit units for cstring16
+  (the encoding decides the element type and stride), and a nil pointer is
+  length 0. Flips `reflect.length`.
+- A conversion between string types of different encodings (`string16(s)`,
+  `string(s16)`) is a transcode, not a reinterpretation. The pair-bitcast path
+  that retypes `{data, len}` now fails the procedure instead of passing the
+  UTF-8 bytes through as UTF-16 units, which produced a garbage pointer and a
+  wrong length under `-backend:ssa` (`cstring16(string16("hello"))` counted 9
+  instead of 5).
+
+New corpus case: `cstring_len_and_encoding` (PAIR_CASES) - len over cstring
+and cstring16 (including nil and a temporary string16), and the encoding
+conversion that must not be bitcast.
+
+Coverage (`ODINC_DEBUG_SSA`): bst 297 -> 298 emitted (131 -> 130 fell back).
+
+Validation: `src/ir` 36/36; `src/backend/x64` 86/86; the full `tests/run.sh`
+suite is re-run with the next round.
 
 ### M8.68 evidence
 

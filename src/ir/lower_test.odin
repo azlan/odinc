@@ -1612,6 +1612,31 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// len of a cstring/cstring16 is a runtime NUL walk, and a string
+		// encoding change (string -> string16) must never be lowered as a
+		// same-size pair bitcast: it is a transcode, so it falls back.
+		"cstring_len_and_encoding",
+		`package main
+len_c :: #force_no_inline proc(s: cstring) -> int {
+	return len(s)
+}
+
+len_c16 :: #force_no_inline proc(s: cstring16) -> int {
+	return len(s)
+}
+
+main :: proc() -> int {
+	s: cstring = "hello"
+	if len_c(s) != 5 { return 1 }
+	if len_c(nil) != 0 { return 2 }
+	st: string16 = "hello"
+	if len_c16(cstring16(st)) != 5 { return 3 }
+	x := cstring16(string16("hello"))
+	if len_c16(x) != 5 { return 4 }
+	return 42
+}`,
+	},
+	{
 		// Quaternion components are slots of the [i, j, k, real] memory object:
 		// real is the last slot, imag/jmag/kmag the first three.
 		"quaternion_components",

@@ -1951,6 +1951,33 @@ lower_decode_utf8 :: proc(l: ^Lowerer, addr, rem, cp_temp, width_temp: Value_ID)
 	open_block(l, done)
 }
 
+// lower_cstring_len counts the units of a NUL-terminated string (bytes for
+// cstring, 16-bit units for cstring16) with the direct emitter's strlen walk.
+@(private)
+lower_cstring_len :: proc(l: ^Lowerer, ptr: Value_ID, elem_type, result_type: types.ID) -> Value_ID {
+	ptr_temp := alloca(&l.b, types.U64)
+	len_temp := alloca(&l.b, types.U64)
+	store(&l.b, ptr_temp, as_type(l, ptr, types.U64))
+	store(&l.b, len_temp, const_int(&l.b, types.U64, 0))
+	loop_bb := create_block(&l.b)
+	more_bb := create_block(&l.b)
+	done_bb := create_block(&l.b)
+	base0 := load(&l.b, ptr_temp, types.U64)
+	cond_br(&l.b, icmp(&l.b, .Ne, types.BOOL, base0, const_int(&l.b, types.U64, 0)), loop_bb, done_bb)
+	esize := max(types.size_of(l.tt, elem_type), 1)
+	open_block(l, loop_bb)
+	base := load(&l.b, ptr_temp, types.U64)
+	n := load(&l.b, len_temp, types.U64)
+	off := binary(&l.b, .Mul, types.U64, n, const_int(&l.b, types.U64, u64(esize)))
+	c := load_scalar_at(l, base, off, elem_type)
+	cond_br(&l.b, icmp(&l.b, .Ne, types.BOOL, convert_value(l, c, elem_type, types.U64), const_int(&l.b, types.U64, 0)), more_bb, done_bb)
+	open_block(l, more_bb)
+	store(&l.b, len_temp, binary(&l.b, .Add, types.U64, n, const_int(&l.b, types.U64, 1)))
+	br(&l.b, loop_bb)
+	open_block(l, done_bb)
+	return convert_value(l, load(&l.b, len_temp, types.U64), types.U64, result_type)
+}
+
 // lower_for_string lowers `for c, i in s` over string/cstring (and pointers to
 // them), matching the direct emitter: the value is the decoded rune and the
 // key the byte index, advancing by the rune's width.
@@ -4008,6 +4035,15 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		x := lower_expr(l, e.left)
 		if l.failed {
 			return INVALID_VALUE
+		}
+		if left_kind == .CString {
+			// NUL-terminated: count units until the terminator at run time
+			// (UTF-16 cstrings count 16-bit units).
+			elem := types.U8
+			if types.info_of(l.tt, e.left.type).string_encoding == 1 {
+				elem = types.U16
+			}
+			return lower_cstring_len(l, x, elem, e.type)
 		}
 		if value_class(l.tt, e.left.type) == .Pair_Int {
 			// string/slice/any: the length is the second machine word.
@@ -8294,7 +8330,14 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	if sc == .Pair_Int && dc == .Pair_Int {
 		// Same machine representation ({data, len}): retype the words so the
-		// IR value carries the target type (returns check it).
+		// IR value carries the target type (returns check it). A string
+		// encoding change (string <-> string16) is a transcode, not a
+		// reinterpret: the bits must not be passed through.
+		if types.kind_of(l.tt, src) == .String && types.kind_of(l.tt, dst) == .String &&
+		   types.info_of(l.tt, src).string_encoding != types.info_of(l.tt, dst).string_encoding {
+			lower_fail(l, "string encoding conversion")
+			return INVALID_VALUE
+		}
 		return convert(&l.b, .Bitcast, dst, x)
 	}
 	sk := types.kind_of(l.tt, src)
