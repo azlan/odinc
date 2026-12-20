@@ -20314,6 +20314,42 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A multi-assignment #soa element target spans several leaf columns: the value
+# is staged in a gather temp and the columns are written back after the store.
+build_and_run multi_assign_soa_target 42 'package main
+
+Large :: struct {
+	values: [32]u32,
+	tag:    u8,
+}
+
+large :: proc(tag: u8) -> (l: Large) {
+	for &v, i in l.values {
+		v = u32(tag)*1000 + u32(i)
+	}
+	l.tag = tag
+	return
+}
+
+large_tagged :: proc(l: Large) -> u8 {
+	for v, i in l.values {
+		if v != u32(l.tag)*1000 + u32(i) {
+			return 0
+		}
+	}
+	return l.tag
+}
+
+main :: proc() -> int {
+	s: #soa[2]Large
+	s[0], s[1] = large(14), large(15)
+	s[0], s[1] = s[1], s[0]
+	if large_tagged(s[0]) != 15 { return 1 }
+	if large_tagged(s[1]) != 14 { return 2 }
+	return 42
+}'
+
+
 # A multi-assignment copies its right-hand side first: an `any` target boxes the snapshot, not the source variable.
 build_and_run multi_assign_any_target 42 'package main
 

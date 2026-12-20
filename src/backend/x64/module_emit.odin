@@ -19280,8 +19280,24 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			}
 		}
 		lhs_slots_off := 0
+		// A multi-leaf #soa target has no single address: its lvalue is a
+		// gather temp, so the columns are written back after the store.
+		lhs_soa_locs: []Soa_Loc = nil
+		lhs_soa_ok: []bool = nil
 		if !direct {
 			lhs_slots_off = alloc_temp(p, n * 8)
+			lhs_soa_locs = make([]Soa_Loc, n)
+			lhs_soa_ok = make([]bool, n)
+			defer {
+				delete(lhs_soa_locs)
+				delete(lhs_soa_ok)
+			}
+			for lhs, i in stmt.lhs_list {
+				if loc_ms, ok_ms := soa_multileaf_target(p, lhs); ok_ms {
+					lhs_soa_locs[i] = loc_ms
+					lhs_soa_ok[i] = true
+				}
+			}
 			for lhs, i in stmt.lhs_list {
 				// A multi-lane swizzle has no single address: keep the base
 				// address and scatter the lanes from the result temp below.
@@ -19332,6 +19348,9 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 						emit_bit_field_store(p, stmt.lhs_list[i], slot_tmp)
 					} else {
 						emit_store_value_via_ptr_slot(p, target_type, -i32(lhs_slots_off) + i32(i * 8), 0)
+						if lhs_soa_ok != nil && lhs_soa_ok[i] {
+							emit_soa_field_scatter(p, lhs_soa_locs[i], lhs_slots_off - i * 8)
+						}
 					}
 				}
 			}
@@ -19371,6 +19390,9 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 						emit_bit_field_store(p, lhs, slot_tmp)
 					} else {
 						emit_store_value_via_ptr_slot(p, lhs.type, -i32(lhs_slots_off) + i32(i * 8), 0)
+						if lhs_soa_ok != nil && lhs_soa_ok[i] {
+							emit_soa_field_scatter(p, lhs_soa_locs[i], lhs_slots_off - i * 8)
+						}
 					}
 				}
 			}
