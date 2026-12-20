@@ -1347,7 +1347,9 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 					classes[w] = merged
 				}
 			}
-			mark_eightbyte_span(classes, base + udata.tag_offset, udata.tag_size, .Integer)
+			if udata.tag_size > 0 {
+				mark_eightbyte_span(classes, base + udata.tag_offset, udata.tag_size, .Integer)
+			}
 		}
 	case .Quaternion64:
 		// Four f16 components (8 bytes): mark every component's eightbyte so a
@@ -3597,17 +3599,6 @@ type_simple_compare :: proc(tt: ^types.Table, tid: types.ID, depth: int = 0) -> 
 	return false
 }
 
-// is_type_internally_pointer_like: the reference stores no union tag for a
-// single-variant union of one of these.
-@(private)
-type_internally_pointer_like :: proc(tt: ^types.Table, tid: types.ID) -> bool {
-	#partial switch types.kind_of(tt, type_core(tt, tid)) {
-	case .Pointer, .Multi_Pointer, .CString, .Procedure:
-		return true
-	}
-	return false
-}
-
 // call hasher(data + field_off, seed), keeping the returned seed.
 @(private)
 emit_hasher_call :: proc(m: ^Module_Builder, target: int, data_slot, seed_slot, field_off: int) {
@@ -3674,7 +3665,7 @@ ensure_type_hasher :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 			}
 		case .Union:
 			ud := types.union_data(tt, base_tid_h)
-			maybe_ptr = len(ud.variants) == 1 && type_internally_pointer_like(tt, ud.variants[0])
+			maybe_ptr = types.union_is_tagless(tt, base_tid_h)
 			for v in ud.variants {
 				tag, ok := types.union_tag_for_variant(tt, base_tid_h, v)
 				append(&variant_hashers, ensure_type_hasher(m, v))
@@ -3703,19 +3694,9 @@ ensure_type_hasher :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 	mov_m64_r64(e, .RBP, -i32(seed_slot), .RSI)
 	end_l := new_label(&pb)
 	if simple {
-		hash_size := size
-		if k == .Union {
-			// The reference stores no tag for a single pointer-like
-			// variant, so its raw hash covers just the variant bytes;
-			// odinc keeps the tag, so hash the same prefix.
-			ud := types.union_data(tt, base_tid_h)
-			if len(ud.variants) == 1 && type_internally_pointer_like(tt, ud.variants[0]) {
-				hash_size = types.size_of(tt, ud.variants[0])
-			}
-		}
 		mov_r64_m64(e, .RDI, .RBP, -i32(data_slot))
 		mov_r64_m64(e, .RSI, .RBP, -i32(seed_slot))
-		mov_r64_imm64(e, .RDX, u64(hash_size))
+		mov_r64_imm64(e, .RDX, u64(size))
 		helper_call(m, hb_off)
 	} else {
 		#partial switch k {
@@ -3927,7 +3908,7 @@ ensure_type_equal :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 		// keeps equality consistent with the union hasher (tag + active
 		// variant), so raw padding bytes never participate.
 		ud := types.union_data(tt, base_tid_e)
-		maybe_ptr = len(ud.variants) == 1 && type_internally_pointer_like(tt, ud.variants[0])
+		maybe_ptr = types.union_is_tagless(tt, base_tid_e)
 		for v in ud.variants {
 			tag, tag_ok := types.union_tag_for_variant(tt, base_tid_e, v)
 			append(&variant_equals, ensure_type_equal(m, v))
@@ -10654,12 +10635,26 @@ union_assert_variant :: proc(tt: ^types.Table, union_id, target: types.ID) -> (t
 @(private)
 emit_load_union_tag :: proc(e: ^Emitter, tt: ^types.Table, union_id: types.ID, dst, base: Reg, disp: i32) {
 	udata := types.union_data(tt, union_id)
+	if udata.tag_size == 0 {
+		// Tagless union: the value is the single pointer-like variant, so the
+		// effective tag is 1 for a non-nil pointer and 0 for nil (the
+		// reference derives the same condition from the pointer itself).
+		mov_r64_m64(e, dst, base, disp)
+		neg_r64(e, dst)
+		sbb_r64_r64(e, dst, dst)
+		neg_r64(e, dst)
+		return
+	}
 	emit_load_int_from_mem_to_reg(e, union_tag_kind(udata.tag_size), dst, base, disp + i32(udata.tag_offset))
 }
 
 @(private)
 emit_store_union_tag :: proc(e: ^Emitter, tt: ^types.Table, union_id: types.ID, base: Reg, disp: i32, src: Reg) {
 	udata := types.union_data(tt, union_id)
+	if udata.tag_size == 0 {
+		// Tagless union: the payload store already wrote the pointer value.
+		return
+	}
 	emit_store_int_reg_to_mem(e, union_tag_kind(udata.tag_size), base, disp + i32(udata.tag_offset), src)
 }
 
@@ -19333,9 +19328,9 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 		return
 	case .Union:
 		udata := types.union_data(tt, base_tid)
-		if len(udata.variants) == 1 && type_internally_pointer_like(tt, udata.variants[0]) {
-			// The reference ABI elides the tag for a single pointer-like
-			// variant, so a union value is just the variant value.
+		if types.union_is_tagless(tt, base_tid) {
+			// A tagless union stores just the variant value (nil is the nil
+			// pointer), so compare the variant itself.
 			emit_deep_eq_depth(p, udata.variants[0], ltemp, rtemp, ne_label)
 			return
 		}
@@ -19481,6 +19476,14 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 		mov_r64_m64(e, .R9, .R9, 0)
 		cs_loop := new_label(p)
 		cs_done := new_label(p)
+		// Match `cstring ==`: equal pointers are equal, and a nil pointer
+		// only equals another nil pointer (never a non-nil empty string).
+		cmp_r64_r64(e, .R8, .R9)
+		emit_jcc(p, .E, cs_done)
+		test_r64_r64(e, .R8, .R8)
+		emit_jcc(p, .E, ne_label)
+		test_r64_r64(e, .R9, .R9)
+		emit_jcc(p, .E, ne_label)
 		bind_label(p, cs_loop)
 		if is_u16_cs {
 			movzx_r64_m16(e, .RAX, .R8, 0)
@@ -21969,6 +21972,14 @@ ti_simple_compare :: proc(tt: ^types.Table, tid: types.ID, depth: int) -> bool {
 		return true
 	case .Array, .Simd, .Matrix:
 		return ti_simple_compare(tt, types.elem_of(tt, tid), depth + 1)
+	case .Union:
+		data := types.union_data(tt, tid)
+		for v in data.variants {
+			if !ti_simple_compare(tt, v, depth + 1) {
+				return false
+			}
+		}
+		return len(data.variants) == 1
 	case .Struct:
 		data := types.struct_data(tt, tid)
 		if !data.complete {
@@ -21983,14 +21994,6 @@ ti_simple_compare :: proc(tt: ^types.Table, tid: types.ID, depth: int) -> bool {
 			}
 		}
 		return true
-	case .Union:
-		ud := types.union_data(tt, tid)
-		for v in ud.variants {
-			if !ti_simple_compare(tt, v, depth + 1) {
-				return false
-			}
-		}
-		return len(ud.variants) == 1
 	}
 	return false
 }
@@ -22445,8 +22448,10 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 		put_field_ptr(m, off, variant_id, "tag_type", ti_off_of(m, tag_tid, ti_struct))
 		put_field_u8(m, off, variant_id, "no_nil", 1 if udata.no_nil else 0)
 		put_field_u8(m, off, variant_id, "shared_nil", 1 if udata.shared_nil else 0)
-		if foff_eq := ti_field_off(tt, variant_id, "equal"); foff_eq >= 0 {
-			ti_put_code_ptr(m, off + foff_eq, ensure_type_equal(m, tid))
+		if comparable && !ti_simple_compare(tt, tid, 0) {
+			if foff_eq := ti_field_off(tt, variant_id, "equal"); foff_eq >= 0 {
+				ti_put_code_ptr(m, off + foff_eq, ensure_type_equal(m, tid))
+			}
 		}
 	case .Procedure:
 		pd := types.proc_data(tt, tid)
@@ -23681,7 +23686,7 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			mov_m64_r64(&m.e, .RAX, 0, .RCX)
 			mov_r64_m64(&m.e, .RCX, .RBP, -8)
 			mov_m64_r64(&m.e, .RAX, 8, .RCX)
-			if tag_ar, tag_ar_ok := types.union_tag_for_variant(&program.types, g_ar.type, variant_ar); tag_ar_ok {
+			if tag_ar, tag_ar_ok := types.union_tag_for_variant(&program.types, g_ar.type, variant_ar); tag_ar_ok && udata_ar.tag_size > 0 {
 				mov_r64_imm64(&m.e, .RCX, tag_ar)
 				emit_store_int_reg_to_mem(&m.e, union_tag_kind(udata_ar.tag_size), .RAX, i32(udata_ar.tag_offset), .RCX)
 			}
