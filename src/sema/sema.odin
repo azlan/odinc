@@ -607,6 +607,10 @@ Const_Env :: struct {
 	// Foreign import aliases of the file (alias -> library spec): a constant
 	// may alias one (`lib :: lib_`).
 	foreign_lib_aliases: map[string]string,
+	// Global initializer ordering: which globals are initialized, and which
+	// ones a constant evaluation read while they were still pending.
+	global_init_done:    []bool,
+	pending_global_reads: [dynamic]int,
 	// Indexes over ast_file.procs, rebuilt when the file changes.
 	ast_proc_by_name:          map[string]int,
 	ast_proc_by_base_nonpoly:  map[string]int,
@@ -1039,11 +1043,39 @@ find_global :: proc(program: ^checked.Program, name: string) -> int {
 		if idx, ok := program.global_index[name]; ok {
 			return idx
 		}
+		if name != "" && strings.index_byte(name, '$') < 0 {
+			// A reference may use the declared base name of a package-mangled
+			// global: accept a unique match.
+			found := -1
+			count := 0
+			for gi in 0 ..< len(program.globals) {
+				if declared_base_name(program.globals[gi].name) == name {
+					found = gi
+					count += 1
+				}
+			}
+			if count == 1 {
+				return found
+			}
+		}
 		return -1
 	}
 	for i in 0 ..< len(program.globals) {
 		if program.globals[i].name == name {
 			return i
+		}
+	}
+	if name != "" && strings.index_byte(name, '$') < 0 {
+		found := -1
+		count := 0
+		for i in 0 ..< len(program.globals) {
+			if declared_base_name(program.globals[i].name) == name {
+				found = i
+				count += 1
+			}
+		}
+		if count == 1 {
+			return found
 		}
 	}
 	return -1
@@ -4918,6 +4950,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 						return {}, false
 					}
 					g := &env.program.globals[gi]
+					if env.global_init_done != nil && gi < len(env.global_init_done) && !env.global_init_done[gi] {
+						append(&env.pending_global_reads, gi)
+					}
 					gk := types.kind_of(env.tt, g.type)
 					if (gk == .Struct || gk == .Array || gk == .Simd || gk == .Bit_Set || gk == .Matrix) && g.aggregate_bytes != nil {
 						return Const_Value{type = g.type, bytes = g.aggregate_bytes}, true
@@ -8584,6 +8619,19 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 				if len(rets) == 1 {
 					return rets[0].type, true
 				}
+			}
+			// The reference may use the declared base name of a package-mangled
+			// procedure ("next" -> "__pkgN$next").
+			base_pi := -1
+			base_count := 0
+			for pi2 in 0 ..< len(env.program.procs) {
+				if declared_base_name(env.program.procs[pi2].name) == e.name {
+					base_pi = pi2
+					base_count += 1
+				}
+			}
+			if base_count == 1 && len(env.program.procs[base_pi].returns) == 1 {
+				return env.program.procs[base_pi].returns[0].type, true
 			}
 		}
 		return types.INVALID, false
@@ -41167,7 +41215,26 @@ types.add_alias(&program.types, cd.name, tid)
 	defer delete(dyn_global_indices)
 	dyn_global_exprs: [dynamic]^ast.Expr
 	defer delete(dyn_global_exprs)
+	// Globals whose initializer reads another global that is not initialized
+	// yet are evaluated again after the first pass (dependency order instead
+	// of source order).
+	global_init_done := make([]bool, len(file.globals))
+	defer delete(global_init_done)
+	const_env.global_init_done = global_init_done
+	global_retry: [dynamic]int
+	defer delete(global_retry)
+	global_retry_set: map[int]bool
+	defer delete(global_retry_set)
+	global_retry_pass := 0
+	global_first_pass := true
+	for {
 	for &gd, i in file.globals {
+		if !global_first_pass {
+			if _, is_retry := global_retry_set[i]; !is_retry {
+				continue
+			}
+		}
+		global_init_done[i] = true
 		if from_interface[i] {
 			continue
 		}
@@ -41209,16 +41276,41 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		if gd.expr.kind == .Call && gd.expr.name != "transmute" {
 			if pi_dyn := find_proc(&program, gd.expr.name); pi_dyn >= 0 && !program.procs[pi_dyn].has_context {
-				// Dynamic global initializer (e.g. `args := get_args()`): run a
-				// synthetic initialization procedure at startup before main.
-				append_fast(&dyn_global_indices, i)
-				append_fast(&dyn_global_exprs, gd.expr)
-				if program.dyn_globals == nil {
-					program.dyn_globals = make(map[int]bool)
+				// A contextless call over constants is constant: try it first,
+				// so a global that only reads another (pending) global can be
+				// retried and folded instead of becoming dynamic.
+				scratch_dn: diag.List
+				env_dn := const_env
+				env_dn.diags = &scratch_dn
+				pd_dn := len(env_dn.pending_global_reads)
+				val_dn, ok_dn := const_eval_expr(&env_dn, gd.expr, false)
+				tainted_dn := false
+				for pti_dn in pd_dn ..< len(env_dn.pending_global_reads) {
+					gti_dn := env_dn.pending_global_reads[pti_dn]
+					if gti_dn != i && gti_dn < len(global_init_done) && !global_init_done[gti_dn] {
+						tainted_dn = true
+					}
 				}
-				program.dyn_globals[i] = true
-				g.zero_initialized = true
-				continue
+				resize(&const_env.pending_global_reads, pd_dn)
+				diag.destroy(&scratch_dn)
+				if ok_dn && !tainted_dn {
+					// Folded: the ordinary constant path below commits it.
+				} else if tainted_dn && global_retry_pass < 32 {
+					global_init_done[i] = false
+					append(&global_retry, i)
+					continue
+				} else {
+					// Dynamic global initializer (e.g. `args := get_args()`): run
+					// a synthetic initialization procedure at startup before main.
+					append_fast(&dyn_global_indices, i)
+					append_fast(&dyn_global_exprs, gd.expr)
+					if program.dyn_globals == nil {
+						program.dyn_globals = make(map[int]bool)
+					}
+					program.dyn_globals[i] = true
+					g.zero_initialized = true
+					continue
+				}
 			}
 		}
 		#partial switch kind {
@@ -41638,7 +41730,25 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 
 		nd_gd := len(diags.items)
+		pd_start := len(const_env.pending_global_reads)
 		val, val_ok := const_eval_expr(&const_env, gd.expr, false)
+		{
+			tainted_g := false
+			for pi_t in pd_start ..< len(const_env.pending_global_reads) {
+				gti := const_env.pending_global_reads[pi_t]
+				if gti != i && gti < len(global_init_done) && !global_init_done[gti] {
+					tainted_g = true
+				}
+			}
+			resize(&const_env.pending_global_reads, pd_start)
+			if tainted_g && global_retry_pass < 32 {
+				// A dependency is not initialized yet: retry after this pass.
+				global_init_done[i] = false
+				resize(&diags.items, nd_gd)
+				append(&global_retry, i)
+				continue
+			}
+		}
 		if !val_ok {
 			if len(diags.items) == nd_gd {
 				if gd.expr != nil && gd.expr.is_run {
@@ -41766,6 +41876,21 @@ types.add_alias(&program.types, cd.name, tid)
 			global_valid = false
 			continue
 		}
+	}
+		if global_first_pass {
+			global_first_pass = false
+		} else {
+			global_retry_pass += 1
+		}
+		if len(global_retry) == 0 || global_retry_pass > 32 {
+			break
+		}
+		delete(global_retry_set)
+		global_retry_set = make(map[int]bool, len(global_retry))
+		for ri in global_retry {
+			global_retry_set[ri] = true
+		}
+		resize(&global_retry, 0)
 	}
 	if !global_valid {
 		checked.destroy_program(&program)
@@ -42066,35 +42191,81 @@ types.add_alias(&program.types, cd.name, tid)
 		c.scopes = Scopes{}
 		scopes_push(&c.scopes)
 		scopes_declare(&c.scopes, "context", 0)
-		for dyn_i in 0 ..< len(dyn_global_indices) {
-			gi_dyn := dyn_global_indices[dyn_i]
-			expr_dyn := dyn_global_exprs[dyn_i]
-			gtype_dyn := program.globals[gi_dyn].type
-			saved_exp_dyn := c.expected_type
-			c.expected_type = gtype_dyn
-			val_dyn := check_expr(&c, expr_dyn, false)
-			c.expected_type = saved_exp_dyn
-			c.procedure = &program.procs[dyn_idx]
-			if val_dyn == nil {
-				valid = false
-				continue
-			}
-			if !coerce_expr(&c, val_dyn, gtype_dyn) {
-				diag.add(diags, expr_dyn.pos, "cannot initialize global '%s' of type %s with value of type %s", program.globals[gi_dyn].name, type_name(&program.types, gtype_dyn), type_name(&program.types, val_dyn.type))
-				valid = false
-				continue
-			}
-			lhs_dyn := new_expr(&c)
-			lhs_dyn.kind = .Global
-			lhs_dyn.global = gi_dyn
-			lhs_dyn.type = gtype_dyn
-			lhs_dyn.pos = expr_dyn.pos
-			st_dyn := new_stmt(&c, .Assign, expr_dyn.pos)
-			st_dyn.lhs = lhs_dyn
-			st_dyn.expr = val_dyn
-			st_dyn.assign_op = .Set
-			append_fast(&program.procs[dyn_idx].stmts, st_dyn)
+		// Dynamic globals are assigned in dependency order: an initializer that
+		// reads another dynamic global is retried after it (a pass cap keeps
+		// cycles terminating in source order).
+		dyn_pending: [dynamic]int
+		defer delete(dyn_pending)
+		for pi_d in 0 ..< len(dyn_global_indices) {
+			append(&dyn_pending, pi_d)
 		}
+		dyn_done_flags := make([]bool, len(program.globals))
+		defer delete(dyn_done_flags)
+		for fi_d in 0 ..< len(dyn_done_flags) {
+			dyn_done_flags[fi_d] = true
+		}
+		for gi_p in dyn_global_indices {
+			if gi_p >= 0 && gi_p < len(dyn_done_flags) {
+				dyn_done_flags[gi_p] = false
+			}
+		}
+		saved_done_dyn := const_env.global_init_done
+		const_env.global_init_done = dyn_done_flags
+		for pass_d in 0 ..< 33 {
+			if len(dyn_pending) == 0 {
+				break
+			}
+			cur_d := make([]int, len(dyn_pending))
+			copy(cur_d, dyn_pending[:])
+			resize(&dyn_pending, 0)
+			for dyn_i in cur_d {
+				gi_dyn := dyn_global_indices[dyn_i]
+				expr_dyn := dyn_global_exprs[dyn_i]
+				gtype_dyn := program.globals[gi_dyn].type
+				nd_dyn := len(diags.items)
+				pd_start_d := len(const_env.pending_global_reads)
+				saved_exp_dyn := c.expected_type
+				c.expected_type = gtype_dyn
+				val_dyn := check_expr(&c, expr_dyn, false)
+				c.expected_type = saved_exp_dyn
+				c.procedure = &program.procs[dyn_idx]
+				tainted_d := false
+				for pti in pd_start_d ..< len(const_env.pending_global_reads) {
+					gti_d := const_env.pending_global_reads[pti]
+					if gti_d != gi_dyn && gti_d < len(dyn_done_flags) && !dyn_done_flags[gti_d] {
+						tainted_d = true
+					}
+				}
+				resize(&const_env.pending_global_reads, pd_start_d)
+				if tainted_d && pass_d < 32 {
+					resize(&diags.items, nd_dyn)
+					append(&dyn_pending, dyn_i)
+					continue
+				}
+				if val_dyn == nil {
+					valid = false
+					continue
+				}
+				if !coerce_expr(&c, val_dyn, gtype_dyn) {
+					diag.add(diags, expr_dyn.pos, "cannot initialize global '%s' of type %s with value of type %s", program.globals[gi_dyn].name, type_name(&program.types, gtype_dyn), type_name(&program.types, val_dyn.type))
+					valid = false
+					continue
+				}
+				dyn_done_flags[gi_dyn] = true
+				lhs_dyn := new_expr(&c)
+				lhs_dyn.kind = .Global
+				lhs_dyn.global = gi_dyn
+				lhs_dyn.type = gtype_dyn
+				lhs_dyn.pos = expr_dyn.pos
+				st_dyn := new_stmt(&c, .Assign, expr_dyn.pos)
+				st_dyn.lhs = lhs_dyn
+				st_dyn.expr = val_dyn
+				st_dyn.assign_op = .Set
+				append_fast(&program.procs[dyn_idx].stmts, st_dyn)
+			}
+			delete(cur_d)
+		}
+		const_env.global_init_done = saved_done_dyn
 		c.procedure = &program.procs[dyn_idx]
 		if len(program.procs[dyn_idx].stmts) > 0 {
 			append_fast(&program.global_init_procs, dyn_idx)
