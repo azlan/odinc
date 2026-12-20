@@ -15327,6 +15327,11 @@ layout_union :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 			max_align = vinfo_align
 		}
 	}
+	if ud.no_nil && len(data.variants) < 2 {
+		diag.add(env.diags, ud.name_pos, "A union with #no_nil must have at least 2 variants")
+		env.union_state[index] = .Failed
+		return false
+	}
 	types.finalize_union_layout(env.tt, id, max_size, max_align, ud.no_nil, ud.shared_nil)
 	env.union_state[index] = .Done
 	return true
@@ -17614,6 +17619,10 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 			max_align = vinfo_align
 		}
 	}
+	if tmpl.no_nil && len(data.variants) < 2 {
+		diag.add(diags, te.pos, "A union with #no_nil must have at least 2 variants")
+		ok = false
+	}
 	resize(&tt.subst_names, saved_names_len)
 	resize(&tt.subst_ids, saved_ids_len)
 	resize(&tt.int_subst_names, saved_int_names_gu)
@@ -18333,6 +18342,10 @@ add_anon_union_from_variants :: proc(tt: ^types.Table, variants: []types.ID, max
 		}
 		data := types.union_data(tt, id)
 		append_fast(&data.variants, vt)
+	}
+	if no_nil && len(variants) < 2 {
+		diag.add(diags, pos, "A union with #no_nil must have at least 2 variants")
+		return types.INVALID
 	}
 	types.finalize_union_layout(tt, id, max_size, max_align, no_nil, shared_nil)
 	return id
@@ -40654,6 +40667,13 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			}
 		}
 		if len(ud.poly_names) > 0 {
+			// A #no_nil template is checked at declaration like the reference:
+			// its declared variants must number at least two (a polymorphic
+			// variant counts).
+			if ud.no_nil && len(ud.variants) < 2 {
+				diag.add(diags, ud.name_pos, "A union with #no_nil must have at least 2 variants")
+				valid = false
+			}
 			union_ids[i] = types.INVALID
 			append_fast(&program.types.generic_unions, types.Generic_Union_Info{name = ud.name, poly_names = ud.poly_names, no_nil = ud.no_nil, shared_nil = ud.shared_nil, variants = ud.variants})
 			continue

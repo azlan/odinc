@@ -5577,6 +5577,19 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A #no_nil union needs at least two variants: one variant is rejected at
+# declaration, and a polymorphic variant counts (union($T) #no_nil {T, f32}
+# stays valid).
+expect_reject union_no_nil_single_variant "A union with #no_nil must have at least 2 variants" 'package main
+U :: union($T: typeid) #no_nil { T }
+main :: proc() {}'
+
+expect_reject union_no_nil_anon_single_variant "A union with #no_nil must have at least 2 variants" 'package main
+main :: proc() {
+	x: union #no_nil { int }
+	_ = x
+}'
+
 build_and_run union_compare_empty_const 42 'package main
 U :: union { int, string }
 EMPTY :: U{}
