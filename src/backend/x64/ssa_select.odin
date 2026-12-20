@@ -1381,7 +1381,12 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	callee_name := "<indirect>"
 	has_ctx := false
 	is_foreign := false
+	// variadic_foreign: the variadic tail is passed flat, after the fixed
+	// parameters (a C variadic call), so more arguments than parameters are
+	// legal. variadic_al: AL carries the vector-register count before the call
+	// (SysV AMD64 requires it for every variadic C call).
 	variadic_foreign := false
+	variadic_al := false
 	ret_type := types.VOID
 	param_count := 0
 	arg_types: []types.ID
@@ -1403,6 +1408,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		// A variadic C callee takes the extra arguments flat, after the fixed
 		// parameters (the lowerer keeps them that way and promotes them).
 		variadic_foreign = is_foreign && callee.is_variadic
+		variadic_al = variadic_foreign
 		if len(callee.returns) > 1 && !has_out {
 			sel_fail(s, "call with multiple results")
 			return
@@ -1422,10 +1428,19 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		pd := types.proc_data(s.tt, cty)
-		if pd.is_variadic {
-			sel_fail(s, "indirect variadic call")
-			return
+		if pd.is_variadic && pd.variadic_index < 0 {
+			// A foreign procedure value: the C variadic tail is flat after
+			// the fixed parameters, like a direct C variadic call.
+			if !pd.is_contextless {
+				sel_fail(s, "indirect variadic call to a procedure with a context")
+				return
+			}
+			variadic_foreign = true
+			variadic_al = true
 		}
+		// A variadic procedure type with variadic_index >= 0 passes its tail
+		// packed as one slice argument (an Odin `..T` parameter): it is an
+		// ordinary argument and needs neither the count exception nor AL.
 		if len(pd.returns) > 1 && !has_out {
 			sel_fail(s, "call with multiple results")
 			return
@@ -1457,6 +1472,19 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		for i in param_count ..< arg_count {
 			arg_types[i] = s.fn.values[int(args[arg_base + i])].type
 		}
+	} else if arg_count > param_count {
+		// The same flat C variadic tail on a procedure value: the fixed
+		// parameters keep the procedure type's declared types, the tail is
+		// classified from the lowered value types.
+		ext := make([]types.ID, arg_count)
+		arg_types_owned = true
+		for i in 0 ..< param_count {
+			ext[i] = arg_types[i]
+		}
+		for i in param_count ..< arg_count {
+			ext[i] = s.fn.values[int(args[arg_base + i])].type
+		}
+		arg_types = ext
 	}
 	layout := classify_arguments(s.tt, ret_type, has_out, arg_types, has_ctx, is_foreign)
 	defer delete(layout.locations)
@@ -1682,32 +1710,10 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(ARG_REGS[layout.context_reg]), a = m_vreg(ctx_v), par = par})
 	}
-	if variadic_foreign {
-		// SysV AMD64: for a variadic C call AL holds the number of vector
-		// registers used by the arguments (an upper bound - the callee may
-		// spill all of XMM0-XMM7 - clamped to 8). RAX is not an argument
-		// register, and nothing is live in it here: the call clobbers it.
-		xmm_used := 0
-		for loc in layout.locations {
-			if loc.kind != .Register {
-				continue
-			}
-			if loc.float_reg {
-				xmm_used += 1
-			} else {
-				for w in 0 ..< loc.words {
-					if loc.word_is_float[w] {
-						xmm_used += 1
-					}
-				}
-			}
-		}
-		if xmm_used > 8 {
-			xmm_used = 8
-		}
-		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.U32, dst = m_gp(.RAX), imm = i64(xmm_used)})
-	}
 	if callee_idx >= 0 {
+		if variadic_al {
+			sel_emit_variadic_al(s, layout)
+		}
 		m_emit(s.mir, M_Instr{op = .Call, imm = i64(callee_idx)})
 	} else {
 		// The callee address goes through R11 in the same parallel group, so
@@ -1717,6 +1723,11 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(.R11), a = m_vreg(cv), par = par})
+		if variadic_al {
+			// After the callee move: the callee value may live in RAX, and
+			// the AL write clobbers it.
+			sel_emit_variadic_al(s, layout)
+		}
 		m_emit(s.mir, M_Instr{op = .Call_Indirect, a = m_gp(.R11)})
 	}
 
@@ -1803,6 +1814,33 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			}
 		}
 	}
+}
+
+// sel_emit_variadic_al sets AL to the number of vector registers used by the
+// arguments of a variadic C call. SysV AMD64 requires it so the callee's
+// va_start knows where the register save area ends; it is an upper bound (the
+// callee may spill all of XMM0-XMM7), clamped to 8.
+@(private)
+sel_emit_variadic_al :: proc(s: ^Sel, layout: Call_Layout) {
+	xmm_used := 0
+	for loc in layout.locations {
+		if loc.kind != .Register {
+			continue
+		}
+		if loc.float_reg {
+			xmm_used += 1
+		} else {
+			for w in 0 ..< loc.words {
+				if loc.word_is_float[w] {
+					xmm_used += 1
+				}
+			}
+		}
+	}
+	if xmm_used > 8 {
+		xmm_used = 8
+	}
+	m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.U32, dst = m_gp(.RAX), imm = i64(xmm_used)})
 }
 
 // --- Terminators ---

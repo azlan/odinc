@@ -2948,8 +2948,10 @@ lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			call_rets_owned = true
 		} else {
 			pd := types.proc_data(tt, left.left.type)
-			if pd.is_variadic {
-				lower_fail(l, "or_* on an indirect variadic call")
+			if pd.is_variadic && pd.variadic_index < 0 {
+				// The flat C variadic tail is lowered by lower_call, not by
+				// the multi-return path the or-check needs.
+				lower_fail(l, "or_* on an indirect foreign variadic call")
 				return INVALID_VALUE
 			}
 			call_rets = pd.returns[:]
@@ -8400,10 +8402,24 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	variadic_from := -1
 	if indirect {
 		pd := types.proc_data(l.tt, e.left.type)
-		if pd.is_variadic {
-			lower_fail(l, "indirect variadic call")
-			return INVALID_VALUE
+		if pd.is_variadic && pd.variadic_index < 0 {
+			// A foreign procedure value: its variadic tail is flat after
+			// the fixed parameters, exactly like a direct C variadic call
+			// (the checker keeps it flat for a foreign declaration), with
+			// the C default argument promotions.
+			if !pd.is_contextless {
+				lower_fail(l, "indirect variadic call to a procedure with a context")
+				return INVALID_VALUE
+			}
+			if len(e.args) < len(pd.params) {
+				lower_fail(l, "indirect variadic call with missing fixed arguments")
+				return INVALID_VALUE
+			}
+			variadic_from = len(pd.params)
 		}
+		// Otherwise a variadic procedure type has its tail packed into one
+		// slice argument at variadic_index (an Odin `..T` parameter): it is
+		// an ordinary argument (lower_variadic_pack builds the slice).
 		has_context = !pd.is_contextless
 		ret_types = pd.returns[:]
 	} else {
@@ -8695,10 +8711,14 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	ret_types_owned := false
 	if indirect {
 		pd := types.proc_data(l.tt, e.left.type)
-		if pd.is_variadic {
-			lower_fail(l, "indirect variadic multi-return call")
+		if pd.is_variadic && pd.variadic_index < 0 {
+			// A foreign procedure value's flat C variadic tail is only
+			// modeled by lower_call; foreign procedures have one result.
+			lower_fail(l, "indirect foreign variadic multi-return call")
 			return INVALID_VALUE
 		}
+		// A packed variadic tail (an Odin `..T` parameter) is an ordinary
+		// slice argument, so multi-return calls through such a type work.
 		has_context = !pd.is_contextless
 		ret_types = pd.returns[:]
 	} else {
