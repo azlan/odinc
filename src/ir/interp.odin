@@ -581,6 +581,8 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 
 	case .Vec_Cmp:
 		return interp_vec_cmp(it, inst, arg(values, args, 0), arg(values, args, 1))
+	case .Vec_Reduce:
+		return interp_vec_reduce(it, inst, arg(values, args, 0))
 	case .Vec_Select:
 		// Bitwise select: mask lanes are all ones or all zeros.
 		m := arg(values, args, 0)
@@ -1092,6 +1094,81 @@ interp_float_pred :: proc(a, b: f64, pred: Cmp_Pred) -> bool {
 	case .Ge, .Uge: return a >= b
 	}
 	return false
+}
+
+// interp_vec_reduce folds every lane of a 16-byte vector to one scalar lane,
+// mirroring the backend: float lanes fold with their scalar operations (f32
+// rounds per step; min/max keep the second operand on NaN or equality, like
+// minss/maxss), integer and half lanes fold at 64 bits (sign-extended for
+// signed lanes) and normalize to the lane width once.
+@(private)
+interp_vec_reduce :: proc(it: ^Interp, inst: ^Inst, a: Reg) -> (r: Reg, ok: bool) {
+	tt := it.m.tt
+	res_ty := inst.type
+	lane := types.kind_of(tt, res_ty)
+	esize := types.size_of(tt, res_ty)
+	if esize <= 0 || esize > 8 || 16 % esize != 0 {
+		interp_error(it, "vec_reduce of unsupported lane size %d", esize)
+		return {}, false
+	}
+	lanes := 16 / esize
+	words := [2]u64{a.i, a.i2}
+	op := Vec_Reduce_Op(inst.op)
+	if lane == .F32 || lane == .F64 {
+		is_f32 := lane == .F32
+		acc: f64
+		for i in 0 ..< lanes {
+			w := interp_lane_word(words, i, esize)
+			v := is_f32 ? f64(transmute(f32)u32(w)) : transmute(f64)w
+			if i == 0 {
+				acc = v
+				continue
+			}
+			#partial switch op {
+			case .Add:
+				acc = is_f32 ? f64(f32(acc + v)) : acc + v
+			case .Mul:
+				acc = is_f32 ? f64(f32(acc * v)) : acc * v
+			case .Min:
+				acc = acc < v ? acc : v
+			case .Max:
+				acc = acc > v ? acc : v
+			case:
+			}
+		}
+		return reg_float(it, res_ty, acc), true
+	}
+	signed := types.is_signed_integer(tt, res_ty)
+	acc: i64
+	for i in 0 ..< lanes {
+		w := interp_lane_word(words, i, esize)
+		v := i64(w)
+		if esize < 8 && signed {
+			sh := u64(64 - esize * 8)
+			v = (i64(w) << sh) >> sh
+		}
+		if i == 0 {
+			acc = v
+			continue
+		}
+		#partial switch op {
+		case .Add:
+			acc = acc + v
+		case .Mul:
+			acc = acc * v
+		case .And:
+			acc = acc & v
+		case .Or:
+			acc = acc | v
+		case .Xor:
+			acc = acc ~ v
+		case .Min:
+			if signed { acc = acc <= v ? acc : v } else { acc = u64(acc) <= u64(v) ? acc : v }
+		case .Max:
+			if signed { acc = acc >= v ? acc : v } else { acc = u64(acc) >= u64(v) ? acc : v }
+		}
+	}
+	return reg_int(it, res_ty, u64(acc)), true
 }
 
 // interp_int_pred applies a comparison predicate to integer lanes of `esize`
