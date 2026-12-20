@@ -1285,27 +1285,34 @@ lower_soa_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (v
 	}
 	if !alloc.available {
 		if len(e.args) > 0 && e.args[0] != nil {
-			lower_fail(l, "make of an #soa with an explicit allocator needs a context in this procedure")
-			return INVALID_VALUE, INVALID_VALUE
+			// A contextless procedure can still allocate through an explicit
+			// allocator argument: the Allocator ABI comes from the argument's
+			// type, not from the context.
+			alloc = allocator_info_from_type(l, allocator_type_of(l.tt, e.args[0].type))
+			if !alloc.available {
+				lower_fail(l, "make of an #soa with an explicit allocator of an unsupported type")
+				return INVALID_VALUE, INVALID_VALUE
+			}
+		} else {
+			// No context (a contextless procedure): the direct emitter allocates
+			// the column block with mmap, and the header keeps a zero allocator.
+			offs_mm, total_mm := soa_col_offsets(l, soa_id, cap_v)
+			defer delete(offs_mm)
+			block := cva_mmap(l, total_mm)
+			byte_ty := types.add_pointer(l.tt, types.U8)
+			for ci in 0 ..< types.soa_col_count(l.tt, soa_id) {
+				col := elem_ptr(&l.b, block, offs_mm[ci], 1, 0, byte_ty)
+				store(&l.b, field_ptr(&l.b, hdr, ci * 8, types.add_pointer(l.tt, types.RAWPTR)), as_type(l, col, types.RAWPTR))
+			}
+			store(&l.b, field_ptr(&l.b, hdr, soa_len_offset_of(l.tt, soa_id), types.add_pointer(l.tt, types.INT)), len_v)
+			if info.soa_kind == 3 {
+				store(&l.b, field_ptr(&l.b, hdr, types.soa_cap_offset(l.tt, soa_id), types.add_pointer(l.tt, types.INT)), cap_v)
+			}
+			if want_err {
+				err = zero_value(l, err_t)
+			}
+			return hdr, err
 		}
-		// No context (a contextless procedure): the direct emitter allocates
-		// the column block with mmap, and the header keeps a zero allocator.
-		offs_mm, total_mm := soa_col_offsets(l, soa_id, cap_v)
-		defer delete(offs_mm)
-		block := cva_mmap(l, total_mm)
-		byte_ty := types.add_pointer(l.tt, types.U8)
-		for ci in 0 ..< types.soa_col_count(l.tt, soa_id) {
-			col := elem_ptr(&l.b, block, offs_mm[ci], 1, 0, byte_ty)
-			store(&l.b, field_ptr(&l.b, hdr, ci * 8, types.add_pointer(l.tt, types.RAWPTR)), as_type(l, col, types.RAWPTR))
-		}
-		store(&l.b, field_ptr(&l.b, hdr, soa_len_offset_of(l.tt, soa_id), types.add_pointer(l.tt, types.INT)), len_v)
-		if info.soa_kind == 3 {
-			store(&l.b, field_ptr(&l.b, hdr, types.soa_cap_offset(l.tt, soa_id), types.add_pointer(l.tt, types.INT)), cap_v)
-		}
-		if want_err {
-			err = zero_value(l, err_t)
-		}
-		return hdr, err
 	}
 	offs, total := soa_col_offsets(l, soa_id, cap_v)
 	defer delete(offs)
@@ -1333,8 +1340,8 @@ lower_soa_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (v
 	}
 	data := load(&l.b, field_ptr(&l.b, buf, alloc.ret_data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
 	for ci in 0 ..< types.soa_col_count(l.tt, soa_id) {
-		col := add(&l.b, types.RAWPTR, data, offs[ci])
-		store(&l.b, field_ptr(&l.b, hdr, ci * 8, types.add_pointer(l.tt, types.RAWPTR)), col)
+		col := elem_ptr(&l.b, data, offs[ci], 1, 0, types.add_pointer(l.tt, types.U8))
+		store(&l.b, field_ptr(&l.b, hdr, ci * 8, types.add_pointer(l.tt, types.RAWPTR)), as_type(l, col, types.RAWPTR))
 	}
 	store(&l.b, field_ptr(&l.b, hdr, soa_len_offset_of(l.tt, soa_id), types.add_pointer(l.tt, types.INT)), len_v)
 	if info.soa_kind == 3 {
@@ -1498,8 +1505,8 @@ lower_soa_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool, res
 			stage_hdr := alloca_raw(&l.b, types.size_of(l.tt, src_soa_id), max(types.align_of(l.tt, src_soa_id), 8))
 			mem_zero(&l.b, stage_hdr, i64(types.size_of(l.tt, src_soa_id)))
 			for ci in 0 ..< types.soa_col_count(l.tt, src_soa_id) {
-				col := add(&l.b, types.RAWPTR, stage_block, offs[ci])
-				store(&l.b, field_ptr(&l.b, stage_hdr, ci * 8, types.add_pointer(l.tt, types.RAWPTR)), col)
+				col := elem_ptr(&l.b, stage_block, offs[ci], 1, 0, types.add_pointer(l.tt, types.U8))
+				store(&l.b, field_ptr(&l.b, stage_hdr, ci * 8, types.add_pointer(l.tt, types.RAWPTR)), as_type(l, col, types.RAWPTR))
 			}
 			store(&l.b, field_ptr(&l.b, stage_hdr, soa_len_offset_of(l.tt, src_soa_id), types.add_pointer(l.tt, types.INT)), count)
 			src = Soa_Base{hdr = stage_hdr, soa_id = src_soa_id}

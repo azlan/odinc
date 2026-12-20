@@ -1552,6 +1552,12 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	// A context-taking callee gets one extra IR argument at the end: the
 	// address of the caller's context local.
 	arg_count := len(args) - arg_base - (1 if has_ctx else 0)
+	if callee_idx >= 0 && !has_ctx && !variadic_foreign && arg_count == param_count + 1 {
+		// A contextless callee called through a contextful procedure value
+		// (an Allocator_Proc field holding a contextless allocator): the
+		// caller passed a trailing context the callee ignores.
+		arg_count -= 1
+	}
 	if arg_count < param_count || (arg_count != param_count && !variadic_foreign) {
 		sel_fail(s, "call argument count mismatch")
 		return

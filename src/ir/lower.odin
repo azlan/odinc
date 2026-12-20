@@ -3649,9 +3649,10 @@ allocator_info :: proc(l: ^Lowerer) -> Allocator_Info {
 		return info
 	}
 	alloc_type: types.ID = types.INVALID
+	alloc_field_off := 0
 	for f in types.struct_data(l.tt, ctx_id).fields {
 		if f.name == "allocator" {
-			info.alloc_field_off = f.offset
+			alloc_field_off = f.offset
 			alloc_type = f.type
 			break
 		}
@@ -3659,6 +3660,21 @@ allocator_info :: proc(l: ^Lowerer) -> Allocator_Info {
 	if alloc_type == types.INVALID {
 		alloc_type = types.find_by_suffix(l.tt, "$Allocator")
 	}
+	info = allocator_info_from_type(l, alloc_type)
+	info.alloc_field_off = alloc_field_off
+	return info
+}
+
+// allocator_info_from_type derives the Allocator ABI from the allocator's
+// struct type. The ABI lives in the type, not the context, so a contextless
+// procedure with an explicit allocator argument can resolve it too.
+@(private)
+allocator_info_from_type :: proc(l: ^Lowerer, alloc_type_in: types.ID) -> Allocator_Info {
+	info := Allocator_Info{
+		alloc_type = types.INVALID, proc_type = types.INVALID,
+		loc_type = types.INVALID, ret_err_type = types.INVALID,
+	}
+	alloc_type := alloc_type_in
 	if alloc_type == types.INVALID || types.kind_of(l.tt, alloc_type) != .Struct {
 		return info
 	}
@@ -3690,6 +3706,40 @@ allocator_info :: proc(l: ^Lowerer) -> Allocator_Info {
 	info.ret_err_type = pd.returns[1]
 	info.ret_err_off = multi_return_slot_offset(l.tt, pd.returns[1], &cursor)
 	return info
+}
+
+// allocator_type_of finds the Allocator struct inside `t`: the struct itself
+// when it carries the procedure/data fields, else the first field containing
+// one (a wrapper with `using allocator: Allocator`).
+@(private)
+allocator_type_of :: proc(tt: ^types.Table, t_in: types.ID, depth := 0) -> types.ID {
+	t := t_in
+	if t == types.INVALID || depth > 4 {
+		return types.INVALID
+	}
+	for types.is_distinct(tt, t) {
+		t = types.elem_of(tt, t)
+	}
+	if types.kind_of(tt, t) != .Struct {
+		return types.INVALID
+	}
+	has_proc, has_data := false, false
+	for f in types.struct_data(tt, t).fields {
+		if f.name == "procedure" && types.kind_of(tt, f.type) == .Procedure {
+			has_proc = true
+		} else if f.name == "data" {
+			has_data = true
+		}
+	}
+	if has_proc && has_data {
+		return t
+	}
+	for f in types.struct_data(tt, t).fields {
+		if r := allocator_type_of(tt, f.type, depth + 1); r != types.INVALID {
+			return r
+		}
+	}
+	return types.INVALID
 }
 
 // allocator_error_type is the checked-tree error type of make/append/new
@@ -3849,7 +3899,13 @@ allocator_call_from :: proc(l: ^Lowerer, info: Allocator_Info, callee_v, data_v:
 		args[6] = loc
 	}
 	if !info.contextless {
-		args[argc] = context_value(l)
+		ctx := context_value(l)
+		if ctx == INVALID_VALUE {
+			// A contextless caller passes a null context (the direct emitter
+			// zeroes the context register); the allocator proc may ignore it.
+			ctx = const_int(&l.b, types.RAWPTR, 0)
+		}
+		args[argc] = ctx
 	}
 	ret_types := []types.ID{info.ret_data_type, info.ret_err_type}
 	buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
