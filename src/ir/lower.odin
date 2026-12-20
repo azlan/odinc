@@ -6288,6 +6288,38 @@ lower_bitset_narrow_not :: proc(l: ^Lowerer, ty: types.ID, x: Value_ID) -> Value
 	return convert(&l.b, .Bitcast, ty, sw)
 }
 
+// bitset_pair_range_mask builds a two-word bit-set value from its integer
+// words, clearing bits outside the set's element range. It mirrors the direct
+// emitter's emit_mask_bits: with more than one storage word only the high word
+// is masked (zeroed when every element fits the low word), so the pair's high
+// word is the exact tail zero-extended.
+@(private)
+bitset_pair_range_mask :: proc(l: ^Lowerer, ty: types.ID, lo, hi_in: Value_ID) -> Value_ID {
+	hi := hi_in
+	nbits := types.info_of(l.tt, resolve_distinct_type(l.tt, ty)).array_len
+	if nbits <= 64 {
+		hi = const_int(&l.b, types.U64, 0)
+	} else if nbits < 128 {
+		mask := (u64(1) << uint(nbits - 64)) - 1
+		hi = binary(&l.b, .And, types.U64, hi, const_int(&l.b, types.U64, mask))
+	}
+	return make_pair(&l.b, ty, lo, hi)
+}
+
+// lower_bitset_pair_binary applies a bitwise set operation to two two-word bit
+// sets (9..16-byte storage travels as the RAX:RDX pair), word by word, and
+// keeps only in-range bits like the direct emitter's emit_bitset128_binary.
+@(private)
+lower_bitset_pair_binary :: proc(l: ^Lowerer, ty: types.ID, x, y: Value_ID, op: Bitset_Op) -> Value_ID {
+	xlo := pair_lo(&l.b, types.U64, x)
+	xhi := pair_hi(&l.b, types.U64, x)
+	ylo := pair_lo(&l.b, types.U64, y)
+	yhi := pair_hi(&l.b, types.U64, y)
+	lo := bitset_bin_op(l, op, types.U64, xlo, ylo)
+	hi := bitset_bin_op(l, op, types.U64, xhi, yhi)
+	return bitset_pair_range_mask(l, ty, lo, hi)
+}
+
 // lower_bitset_mem_eq compares two wide bit sets by content: bit equality is
 // word equality (a bit set never carries bits outside its storage).
 @(private)
@@ -6408,19 +6440,28 @@ lower_bit_set_in :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		present := icmp(&l.b, .Ne, types.BOOL, bit, const_int(&l.b, types.U64, 0))
 		return binary(&l.b, .And, types.BOOL, in_range, present)
 	}
-	word: Value_ID
-	if size == 16 {
+	if value_class(l.tt, e.right.type) == .Pair_Int {
+		// 9..16-byte set: two words. Pick the word holding the bit (the
+		// direct emitter's branch) and mask the shift count to 63 like the
+		// x86 shift. The index is bounded by the storage size in bits, as the
+		// direct emitter bounds its byte index; the high word carries only
+		// the exact tail bytes, so an index past them reads zero.
 		lo := pair_lo(&l.b, types.U64, set)
 		hi := pair_hi(&l.b, types.U64, set)
 		is_hi := icmp(&l.b, .Uge, types.BOOL, idx, const_int(&l.b, types.U64, 64))
-		word = select_value(&l.b, types.U64, is_hi, hi, lo)
-		idx = binary(&l.b, .And, types.U64, idx, const_int(&l.b, types.U64, 63))
-	} else if size <= 8 {
-		word = bit_set_word(l, set, size)
-	} else {
+		word := select_value(&l.b, types.U64, is_hi, hi, lo)
+		shift := binary(&l.b, .And, types.U64, idx, const_int(&l.b, types.U64, 63))
+		mask := binary(&l.b, .Shl, types.U64, const_int(&l.b, types.U64, 1), shift)
+		bit := binary(&l.b, .And, types.U64, word, mask)
+		present := icmp(&l.b, .Ne, types.BOOL, bit, const_int(&l.b, types.U64, 0))
+		in_range := icmp(&l.b, .Ult, types.BOOL, idx, const_int(&l.b, types.U64, u64(size * 8)))
+		return binary(&l.b, .And, types.BOOL, in_range, present)
+	}
+	if size > 8 {
 		lower_failf(l, "membership test of %d-byte bit set", size)
 		return INVALID_VALUE
 	}
+	word := bit_set_word(l, set, size)
 	one := const_int(&l.b, types.U64, 1)
 	mask := binary(&l.b, .Shl, types.U64, one, idx)
 	bit := binary(&l.b, .And, types.U64, word, mask)
@@ -6473,7 +6514,7 @@ lower_set_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		return convert(&l.b, .Bitcast, e.type, word)
 	}
-	if size != 16 {
+	if value_class(l.tt, e.type) != .Pair_Int {
 		lower_failf(l, "unsupported set literal (%d-byte bit set)", size)
 		return INVALID_VALUE
 	}
@@ -6513,7 +6554,7 @@ lower_set_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	lo := load(&l.b, lo_ptr, types.U64)
 	hi := load(&l.b, hi_ptr, types.U64)
-	return make_pair(&l.b, e.type, lo, hi)
+	return bitset_pair_range_mask(l, e.type, lo, hi)
 }
 
 // lower_pair_index_addr indexes a 2-word value (string/slice): an unsigned
@@ -7134,6 +7175,25 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 				return lower_bitset_mem_binary(l, operand_type, x, y, .Sym_Diff)
 			case .Sub, .AndNot:
 				return lower_bitset_mem_binary(l, operand_type, x, y, .Difference)
+			}
+			lower_failf(l, "unsupported bit set binary operator: %s", op)
+			return INVALID_VALUE
+		}
+		if value_class(l.tt, operand_type) == .Pair_Int {
+			// Two-word set: the words carry the set, so `+`/`-` are union and
+			// difference (not pair integer add/subtract with carry), and the
+			// bitwise operators combine word by word.
+			#partial switch op {
+			case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+				return lower_bit_set_cmp(l, op, operand_type, x, y)
+			case .Add, .Or:
+				return lower_bitset_pair_binary(l, operand_type, x, y, .Union)
+			case .And:
+				return lower_bitset_pair_binary(l, operand_type, x, y, .Intersect)
+			case .Xor:
+				return lower_bitset_pair_binary(l, operand_type, x, y, .Sym_Diff)
+			case .Sub, .AndNot:
+				return lower_bitset_pair_binary(l, operand_type, x, y, .Difference)
 			}
 			lower_failf(l, "unsupported bit set binary operator: %s", op)
 			return INVALID_VALUE
