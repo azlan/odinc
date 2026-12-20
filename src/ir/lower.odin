@@ -4758,6 +4758,21 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				cmp := icmp(&l.b, .Eq, types.BOOL, data, const_int(&l.b, types.U64, 0))
 				return invert_bool_if(l, cmp, e.binary_op == .Ne)
 			}
+			if nk == .Slice || nk == .String {
+				// A slice or string is nil when both header words are zero,
+				// exactly like the direct emitter's nil header comparison: a
+				// zero-length value over live storage is not nil, and content
+				// equality would call it equal to nil.
+				v := lower_expr(l, non_nil)
+				if l.failed {
+					return INVALID_VALUE
+				}
+				lo := pair_lo(&l.b, types.U64, v)
+				hi := pair_hi(&l.b, types.U64, v)
+				both := binary(&l.b, .Or, types.U64, lo, hi)
+				cmp := icmp(&l.b, .Eq, types.BOOL, both, const_int(&l.b, types.U64, 0))
+				return invert_bool_if(l, cmp, e.binary_op == .Ne)
+			}
 		}
 		if e.binary_op == .In || e.binary_op == .Not_In {
 			if is_map_type(l, e.right.type) {
