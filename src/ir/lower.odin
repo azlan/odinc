@@ -457,27 +457,6 @@ truncate_defers :: proc(l: ^Lowerer, mark: int) {
 	}
 }
 
-// type_is_unsupported_vector reports whether a type (through pointers and
-// distincts) is a SIMD vector wider than one XMM register: those values have no
-// IR value class. 16-byte SIMD lowers as .Vec128 and matrices are .Mem
-// aggregate objects (their equality lowers element-wise; other matrix
-// operations still fail at their own lowering site).
-@(private)
-type_is_unsupported_vector :: proc(tt: ^types.Table, type_id: types.ID) -> bool {
-	t := type_id
-	if t == types.INVALID {
-		return false
-	}
-	if types.kind_of(tt, t) == .Pointer {
-		t = types.elem_of(tt, t)
-	}
-	for types.is_distinct(tt, t) {
-		t = types.elem_of(tt, t)
-	}
-	k := types.kind_of(tt, t)
-	return k == .Simd && value_class(tt, t) != .Vec128
-}
-
 // is_boolean_type reports whether a type is a boolean: `bool` or one of the
 // distinct b8/b16/b32/b64 forms (distinct over an integer kind).
 @(private)
@@ -557,16 +536,6 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 		// C-varargs stubs are fully modeled (lower_c_va expands every direct
 		// call site), so their bodies lower like any other body.
 		return false, fmt.aprintf("builtin stub procedure (%s)", pd.name)
-	}
-	for local in pd.locals {
-		if type_is_unsupported_vector(tt, local.type) {
-			return false, fmt.aprintf("simd/matrix local in '%s'", pd.name)
-		}
-	}
-	for r in pd.returns {
-		if type_is_unsupported_vector(tt, r.type) {
-			return false, fmt.aprintf("simd/matrix result in '%s'", pd.name)
-		}
 	}
 	multi := len(pd.returns) > 1 || (len(pd.returns) == 1 && proc_type_uses_sret(tt, pd.returns[0].type))
 	if multi {
@@ -1320,6 +1289,44 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 						return
 					}
 					res := lower_bitset_mem_binary(l, stmt.lhs.type, addr, rhs, op)
+					if l.failed {
+						return
+					}
+					blit(&l.b, addr, res, i64(types.size_of(l.tt, stmt.lhs.type)))
+					return
+				}
+				if types.kind_of(l.tt, resolve_distinct_type(l.tt, stmt.lhs.type)) == .Simd {
+					// Compound assignment on a wide SIMD value: compute the
+					// lane-wise result and copy it back over the target.
+					op: checked.Binary_Op
+					#partial switch stmt.assign_op {
+					case .Add:
+						op = .Add
+					case .Sub:
+						op = .Sub
+					case .Mul:
+						op = .Mul
+					case .Quo:
+						op = .Quo
+					case .Rem:
+						op = .Rem
+					case .And:
+						op = .And
+					case .Or:
+						op = .Or
+					case .Xor:
+						op = .Xor
+					case .AndNot:
+						op = .AndNot
+					case:
+						lower_failf(l, "unsupported SIMD compound assignment: %s", stmt.assign_op)
+						return
+					}
+					rhs := lower_expr(l, stmt.expr)
+					if l.failed {
+						return
+					}
+					res := lower_simd_mem_binary(l, op, stmt.lhs.type, stmt.lhs.type, addr, rhs)
 					if l.failed {
 						return
 					}
@@ -4958,6 +4965,7 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if value_class(l.tt, e.left.type) == .Mem || value_class(l.tt, e.right.type) == .Mem {
 			is_eq := e.binary_op == .Eq || e.binary_op == .Ne
 			ek := types.kind_of(l.tt, resolve_distinct_type(l.tt, e.left.type))
+			rk := types.kind_of(l.tt, resolve_distinct_type(l.tt, e.right.type))
 			if ek == .Bit_Set {
 				#partial switch e.binary_op {
 				case .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .Add, .Sub, .And, .Or, .Xor, .AndNot:
@@ -4965,6 +4973,10 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 					lower_failf(l, "bit set binary operation (%s)", e.binary_op)
 					return INVALID_VALUE
 				}
+			} else if !is_eq && (ek == .Simd || rk == .Simd) {
+				// Wide SIMD arithmetic (a memory object): lower_binary lowers
+				// the supported lane-wise operators and fails the rest with a
+				// precise reason.
 			} else if !is_eq || (ek != .Struct && ek != .Array && ek != .Union &&
 			                     ek != .Matrix && ek != .Simd &&
 			                     ek != .Quaternion64 && ek != .Quaternion128 && ek != .Quaternion256) {
@@ -4982,6 +4994,22 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if e.or_index != 2 {
 			lower_fail(l, "simd bit-gather extract")
 			return INVALID_VALUE
+		}
+		if value_class(l.tt, e.left.type) == .Mem {
+			// A wide vector is a memory object: its value is the address the
+			// lane is loaded from, no temp needed.
+			x := lower_expr(l, e.left)
+			idx := lower_expr(l, e.right)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			idx_int := convert_value(l, idx, e.right.type, types.INT)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			esize := types.size_of(l.tt, e.type)
+			ptr := elem_ptr(&l.b, x, idx_int, esize, 0, types.add_pointer(l.tt, e.type))
+			return load(&l.b, ptr, e.type)
 		}
 		if value_class(l.tt, e.left.type) != .Vec128 {
 			lower_fail(l, "simd extract of unsupported type")
@@ -5003,11 +5031,33 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return load(&l.b, ptr, e.type)
 
 	case .Simd_Replace:
-		// Lane write v[i] = x (or_index 2): same temp-object route, then the
-		// whole vector is reloaded.
-		if e.or_index != 2 || len(e.args) < 1 {
+		// Lane write v[i] = x: same temp-object route, then the whole vector
+		// is reloaded. The lane index is a plain operand (or_index carries no
+		// form selector here).
+		if len(e.args) < 1 {
 			lower_fail(l, "simd replace of unsupported form")
 			return INVALID_VALUE
+		}
+		if value_class(l.tt, e.left.type) == .Mem {
+			// A wide vector is a memory object: copy it (replace is a value
+			// operation, the source must not change), write the lane, and the
+			// copy's address is the result.
+			x := lower_expr(l, e.left)
+			idx := lower_expr(l, e.right)
+			val := lower_expr(l, e.args[0])
+			if l.failed {
+				return INVALID_VALUE
+			}
+			idx_int := convert_value(l, idx, e.right.type, types.INT)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			buf := alloca(&l.b, e.type)
+			blit(&l.b, buf, x, i64(types.size_of(l.tt, e.type)))
+			esize := types.size_of(l.tt, types.elem_of(l.tt, resolve_distinct_type(l.tt, e.left.type)))
+			ptr := elem_ptr(&l.b, buf, idx_int, esize, 0, types.add_pointer(l.tt, e.args[0].type))
+			store(&l.b, ptr, val)
+			return buf
 		}
 		if value_class(l.tt, e.left.type) != .Vec128 {
 			lower_fail(l, "simd replace of unsupported type")
@@ -5233,6 +5283,11 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			}
 			len_ptr := field_ptr(&l.b, h, 8, types.add_pointer(l.tt, types.INT))
 			return load(&l.b, len_ptr, e.type)
+		}
+		if left_kind == .Simd {
+			// A vector's length is its lane count, known statically.
+			lanes := types.info_of(l.tt, resolve_distinct_type(l.tt, e.left.type)).array_len
+			return const_int(&l.b, e.type, u64(lanes))
 		}
 		if left_kind == .Dynamic {
 			base := resolve_distinct_type(l.tt, e.left.type)
@@ -5699,6 +5754,97 @@ lower_syscall :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return append_inst(&l.b, Inst{kind = .Syscall, type = ret_type, args_start = start, args_len = u16(len(vals))})
 }
 
+// lower_lane_shuffle lowers a swizzle/shuffle lane by lane: every source is
+// an address (memory objects already are; register vectors are materialized
+// into a temp), every output lane is one lane-sized load from the selected
+// source lane and a store into a fresh result object. Used when the 16-byte
+// packed forms do not apply (wide vectors, single-lane swizzles).
+@(private)
+lower_lane_shuffle :: proc(l: ^Lowerer, e: ^checked.Expr, ty: types.ID, elem: types.ID, esize: int) -> Value_ID {
+	if esize <= 0 || len(e.args) == 0 || len(e.indices) == 0 {
+		lower_fail(l, "unsupported shuffle")
+		return INVALID_VALUE
+	}
+	res_k := types.kind_of(l.tt, ty)
+	if res_k != .Simd {
+		// Single-lane swizzle (v.x picks one lane): a scalar lane load.
+		if len(e.indices) != 1 {
+			lower_fail(l, "unsupported shuffle")
+			return INVALID_VALUE
+		}
+		selem, lanes := simd_elem(l, e.args[0].type)
+		idx := e.indices[0]
+		if selem == types.INVALID || idx < 0 || idx >= lanes || types.size_of(l.tt, selem) != esize {
+			lower_fail(l, "unsupported shuffle")
+			return INVALID_VALUE
+		}
+		x := shuffle_source_addr(l, e.args[0])
+		if l.failed {
+			return INVALID_VALUE
+		}
+		v := load(&l.b, field_ptr(&l.b, x, idx * esize, types.add_pointer(l.tt, selem)), selem)
+		return coerce_value_type(l, v, e.type)
+	}
+	out_lanes := types.info_of(l.tt, ty).array_len
+	if len(e.indices) != out_lanes {
+		lower_fail(l, "unsupported shuffle")
+		return INVALID_VALUE
+	}
+	sources := make([]Value_ID, len(e.args))
+	defer delete(sources)
+	src_lanes := 0
+	for a, i in e.args {
+		selem, lanes := simd_elem(l, a.type)
+		if selem == types.INVALID || types.size_of(l.tt, selem) != esize || (i > 0 && lanes != src_lanes) {
+			lower_fail(l, "shuffle of a non-vector operand")
+			return INVALID_VALUE
+		}
+		src_lanes = lanes
+		sources[i] = shuffle_source_addr(l, a)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
+	buf := alloca(&l.b, e.type)
+	out_ptr := types.add_pointer(l.tt, elem)
+	for idx, lane in e.indices {
+		if idx < 0 || idx >= src_lanes * len(sources) {
+			lower_fail(l, "shuffle lane out of range")
+			return INVALID_VALUE
+		}
+		oi := idx / src_lanes
+		sl := idx % src_lanes
+		selem := types.elem_of(l.tt, resolve_distinct_type(l.tt, e.args[oi].type))
+		v := load(&l.b, field_ptr(&l.b, sources[oi], sl * esize, types.add_pointer(l.tt, selem)), selem)
+		v = coerce_value_type(l, v, elem)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		store(&l.b, field_ptr(&l.b, buf, lane * esize, out_ptr), v)
+	}
+	if value_class(l.tt, e.type) == .Mem {
+		return buf
+	}
+	// A register-class result (16-byte or narrower vector): load it back.
+	return load(&l.b, buf, e.type)
+}
+
+// shuffle_source_addr returns the address of one shuffle source: a memory
+// object is already an address, a register value is stored into a temp.
+@(private)
+shuffle_source_addr :: proc(l: ^Lowerer, a: ^checked.Expr) -> Value_ID {
+	v := lower_expr(l, a)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	if value_class(l.tt, a.type) == .Mem {
+		return v
+	}
+	tmp := alloca(&l.b, a.type)
+	store(&l.b, tmp, v)
+	return tmp
+}
+
 // lower_shuffle lowers a whole-vector shuffle (Swizzle or 2-source Shuffle).
 // A 4-lane dword shuffle whose lanes all come from one operand becomes the
 // pshufd form (Vec_Shuffle with an imm8); any other lane-granular shuffle
@@ -5710,8 +5856,24 @@ lower_shuffle :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	for types.is_distinct(l.tt, ty) {
 		ty = types.elem_of(l.tt, ty)
 	}
-	elem := types.elem_of(l.tt, ty)
+	res_k := types.kind_of(l.tt, ty)
+	elem := res_k == .Simd ? types.elem_of(l.tt, ty) : ty
 	esize := types.size_of(l.tt, elem)
+	// The packed forms are 16-byte Vec128 only: everything else (a wide
+	// memory object, a register vector of another width, a single-lane
+	// swizzle) lowers as a lane copy loop.
+	lane_path := res_k != .Simd || value_class(l.tt, e.type) != .Vec128
+	if !lane_path {
+		for a in e.args {
+			if value_class(l.tt, a.type) != .Vec128 {
+				lane_path = true
+				break
+			}
+		}
+	}
+	if lane_path && len(e.args) > 0 {
+		return lower_lane_shuffle(l, e, ty, elem, esize)
+	}
 	if types.size_of(l.tt, e.type) != 16 || esize <= 0 || esize > 8 || 16 % esize != 0 ||
 	   len(e.indices) != 16 / esize || len(e.args) == 0 {
 		lower_fail(l, "unsupported shuffle")
@@ -5831,7 +5993,9 @@ lower_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return INVALID_VALUE
 	}
 	is_vec := value_class(l.tt, lit_ty) == .Vec128
-	if kind != .Struct && kind != .Array && kind != .Matrix && !(kind == .Simd && is_vec) {
+	// A wide SIMD literal is a memory object like a matrix: its lanes are
+	// stored into the alloca and the address is the value.
+	if kind != .Struct && kind != .Array && kind != .Matrix && kind != .Simd {
 		lower_failf(l, "literal of unsupported aggregate kind (%s, kind %v)", types.name_of(l.tt, e.type), kind)
 		return INVALID_VALUE
 	}
@@ -7305,6 +7469,22 @@ fn_operand_type :: proc(l: ^Lowerer, v: Value_ID) -> types.ID {
 	return l.fn.values[int(v)].type
 }
 
+// is_address_value reports whether `v` is address-like: a memory object (its
+// value is an address) or a pointer-typed word (a local's slot value is typed
+// ^T even though the object it addresses is a memory aggregate).
+@(private)
+is_address_value :: proc(l: ^Lowerer, v: Value_ID) -> bool {
+	if v == INVALID_VALUE || int(v) >= len(l.fn.values) {
+		return false
+	}
+	t := l.fn.values[int(v)].type
+	if value_class(l.tt, t) == .Mem {
+		return true
+	}
+	k := types.kind_of(l.tt, t)
+	return k == .Pointer || k == .Multi_Pointer || k == .Rawptr
+}
+
 // coerce_operand retypes `v` to `to` for an instruction whose operand slots
 // require one representation: a bitcast when the size and value class already
 // agree (pointer <-> rawptr, int <-> uint of the same width, i128 <-> u128),
@@ -7386,6 +7566,9 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 			return lower_matrix_neg(l, e.type, x_in)
 		}
 		if value_class(l.tt, e.type) == .Mem {
+			if types.kind_of(l.tt, resolve_distinct_type(l.tt, e.type)) == .Simd {
+				return lower_simd_mem_neg(l, e.type, x_in)
+			}
 			lower_failf(l, "negation of unsupported aggregate %s", types.name_of(l.tt, e.type))
 			return INVALID_VALUE
 		}
@@ -7623,6 +7806,128 @@ lower_f16_simd_mask_cmp :: proc(l: ^Lowerer, op: checked.Binary_Op, ty: types.ID
 	return load(&l.b, r_addr, ty)
 }
 
+// lower_simd_mem_neg negates a wide SIMD value lane by lane: floats flip with
+// FNeg, halves flip their sign bit (keeping NaN payloads, like the scalar
+// path), integer lanes subtract from zero.
+@(private)
+lower_simd_mem_neg :: proc(l: ^Lowerer, type_id: types.ID, x: Value_ID) -> Value_ID {
+	elem, lanes := simd_elem(l, type_id)
+	esize := elem == types.INVALID ? 0 : types.size_of(l.tt, elem)
+	if esize <= 0 || lanes <= 0 {
+		lower_failf(l, "negation of unsupported aggregate %s", types.name_of(l.tt, type_id))
+		return INVALID_VALUE
+	}
+	ptr_ty := types.add_pointer(l.tt, elem)
+	buf := alloca(&l.b, type_id)
+	k := types.kind_of(l.tt, resolve_distinct_type(l.tt, elem))
+	zero := zero_value(l, elem)
+	for i in 0 ..< lanes {
+		xv := load(&l.b, field_ptr(&l.b, x, i * esize, ptr_ty), elem)
+		rv: Value_ID
+		if k == .F16 {
+			bits := convert(&l.b, .Bitcast, types.U16, xv)
+			flipped := binary(&l.b, .Xor, types.U16, bits, const_int(&l.b, types.U16, 0x8000))
+			rv = convert(&l.b, .Bitcast, elem, flipped)
+		} else if is_float_scalar(k) {
+			rv = unary(&l.b, .FNeg, elem, xv)
+		} else if types.is_integer(l.tt, elem) {
+			rv = binary(&l.b, .Sub, elem, zero, xv)
+		} else {
+			lower_failf(l, "negation of unsupported lane type %s", types.name_of(l.tt, elem))
+			return INVALID_VALUE
+		}
+		store(&l.b, field_ptr(&l.b, buf, i * esize, ptr_ty), rv)
+	}
+	return buf
+}
+
+// simd_elem returns the lane type and lane count of a SIMD type (through
+// distincts), or INVALID/0 when it is not a SIMD type.
+@(private)
+simd_elem :: proc(l: ^Lowerer, id: types.ID) -> (elem: types.ID, lanes: int) {
+	base := resolve_distinct_type(l.tt, id)
+	if types.kind_of(l.tt, base) != .Simd {
+		return types.INVALID, 0
+	}
+	info := types.info_of(l.tt, base)
+	return info.elem, info.array_len
+}
+
+// lower_simd_mem_lane_op lowers one lane of an element-wise wide SIMD
+// operation as the equivalent scalar operation on the lane type. The set
+// mirrors what the direct emitter's lane loop supports; anything else fails
+// with a precise reason instead of emitting an address-space operation.
+@(private)
+lower_simd_mem_lane_op :: proc(l: ^Lowerer, op: checked.Binary_Op, elem: types.ID, x, y: Value_ID) -> Value_ID {
+	k := types.kind_of(l.tt, resolve_distinct_type(l.tt, elem))
+	if k == .F16 {
+		return lower_f16_binary(l, op, elem, elem, x, y)
+	}
+	if is_float_scalar(k) {
+		#partial switch op {
+		case .Add:
+			return binary(&l.b, .FAdd, elem, x, y)
+		case .Sub:
+			return binary(&l.b, .FSub, elem, x, y)
+		case .Mul:
+			return binary(&l.b, .FMul, elem, x, y)
+		case .Quo:
+			return binary(&l.b, .FDiv, elem, x, y)
+		}
+	} else {
+		signed := types.is_signed_integer(l.tt, elem)
+		#partial switch op {
+		case .Add:
+			return binary(&l.b, .Add, elem, x, y)
+		case .Sub:
+			return binary(&l.b, .Sub, elem, x, y)
+		case .Mul:
+			return binary(&l.b, .Mul, elem, x, y)
+		case .Quo:
+			return binary(&l.b, signed ? .SDiv : .UDiv, elem, x, y)
+		case .Rem:
+			return binary(&l.b, signed ? .SRem : .URem, elem, x, y)
+		case .And:
+			return binary(&l.b, .And, elem, x, y)
+		case .Or:
+			return binary(&l.b, .Or, elem, x, y)
+		case .Xor:
+			return binary(&l.b, .Xor, elem, x, y)
+		case .AndNot:
+			ny := unary(&l.b, .Not, elem, y)
+			return binary(&l.b, .And, elem, x, ny)
+		}
+	}
+	lower_failf(l, "unsupported SIMD lane operator: %s", op)
+	return INVALID_VALUE
+}
+
+// lower_simd_mem_binary lowers an element-wise operation on a wide SIMD value
+// (a memory object): every lane is loaded as a scalar, combined, and stored
+// into a fresh result object whose address is the value. The 16-byte Vec128
+// path keeps its packed SSE instruction forms.
+@(private)
+lower_simd_mem_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: types.ID, x, y: Value_ID) -> Value_ID {
+	elem, lanes := simd_elem(l, operand_type)
+	esize := elem == types.INVALID ? 0 : types.size_of(l.tt, elem)
+	if esize <= 0 || lanes <= 0 {
+		lower_failf(l, "SIMD operation of unsupported type %s", types.name_of(l.tt, operand_type))
+		return INVALID_VALUE
+	}
+	buf := alloca(&l.b, type_id)
+	ptr_ty := types.add_pointer(l.tt, elem)
+	for i in 0 ..< lanes {
+		xv := load(&l.b, field_ptr(&l.b, x, i * esize, ptr_ty), elem)
+		yv := load(&l.b, field_ptr(&l.b, y, i * esize, ptr_ty), elem)
+		rv := lower_simd_mem_lane_op(l, op, elem, xv, yv)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		store(&l.b, field_ptr(&l.b, buf, i * esize, ptr_ty), rv)
+	}
+	return buf
+}
+
 @(private)
 cmp_pred :: proc(op: checked.Binary_Op, signed: bool) -> Cmp_Pred {
 	#partial switch op {
@@ -7687,6 +7992,15 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 			lower_failf(l, "ordered comparison of %s values", types.name_of(l.tt, operand_type))
 			return INVALID_VALUE
 		}
+	}
+	if k == .Simd && !is_cmp && value_class(l.tt, operand_type) == .Mem {
+		// Wide SIMD arithmetic: the vector is a memory object, so each lane is
+		// a scalar load/op/store into a fresh result object.
+		if !is_address_value(l, x) || !is_address_value(l, y) {
+			lower_failf(l, "SIMD operation with a non-vector operand (%s)", types.name_of(l.tt, operand_type))
+			return INVALID_VALUE
+		}
+		return lower_simd_mem_binary(l, op, operand_type, type_id, x, y)
 	}
 	if k == .Simd && types.kind_of(l.tt, type_id) == .Simd {
 		// A mask-valued comparison of a vector that is not one 16-byte XMM
@@ -9147,6 +9461,12 @@ lower_min_max :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 @(private)
 lower_min_max_step :: proc(l: ^Lowerer, e: ^checked.Expr, best, v: Value_ID, is_max: bool) -> Value_ID {
 	cls := value_class(l.tt, e.type)
+	if cls == .Mem {
+		// Aggregate operands are addresses: a scalar compare would compare
+		// addresses, and the vector min/max sequence is not lowered yet.
+		lower_failf(l, "min/max of unsupported aggregate %s", types.name_of(l.tt, e.type))
+		return INVALID_VALUE
+	}
 	if types.kind_of(l.tt, e.type) == .F16 {
 		// Compare the widened halves: false on unordered keeps the best, as
 		// for the other floats.
@@ -11205,6 +11525,36 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	sc := value_class(l.tt, src)
 	dc := value_class(l.tt, dst)
 	if sc == .Mem && dc == .Mem {
+		sk := types.kind_of(l.tt, resolve_distinct_type(l.tt, src))
+		dk := types.kind_of(l.tt, resolve_distinct_type(l.tt, dst))
+		if sk == .Simd && dk == .Simd {
+			// A vector-to-vector conversion changes the lane type, which a
+			// same-size reinterpret would silently get wrong: convert lane by
+			// lane when the shapes line up, and refuse otherwise.
+			selem, slanes := simd_elem(l, src)
+			delem, dlanes := simd_elem(l, dst)
+			if selem == delem && slanes == dlanes {
+				return x
+			}
+			if slanes == dlanes && slanes > 0 {
+				buf := alloca(&l.b, dst)
+				sptr := types.add_pointer(l.tt, selem)
+				dptr := types.add_pointer(l.tt, delem)
+				ssz := types.size_of(l.tt, selem)
+				dsz := types.size_of(l.tt, delem)
+				for i in 0 ..< slanes {
+					sv := load(&l.b, field_ptr(&l.b, x, i * ssz, sptr), selem)
+					dv := convert_component(l, sv, selem, delem)
+					if l.failed {
+						return INVALID_VALUE
+					}
+					store(&l.b, field_ptr(&l.b, buf, i * dsz, dptr), dv)
+				}
+				return buf
+			}
+			lower_failf(l, "SIMD conversion of unsupported shapes (%s -> %s)", types.name_of(l.tt, src), types.name_of(l.tt, dst))
+			return INVALID_VALUE
+		}
 		// Aggregate-to-aggregate conversion: the value is an address and the
 		// storage is the same size, so it stands for the target type as is
 		// (a distinct retag or a same-size reinterpret; consumers match
