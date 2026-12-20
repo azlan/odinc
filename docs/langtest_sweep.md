@@ -1505,3 +1505,22 @@ e2e regressions: `big_integer_literal_to_f64`,
 `exact_complex_quaternion_folding`, `uint_distinct_from_u64` (and
 `type_intrinsic_conversions` updated to compare `uint` with `uint`).
 
+
+### Round 53 (merged internal suite: @(align=N) on globals and static locals)
+
+`test_variable_align` passes in the merged `tests/internal` program (it had 7
+failing expectations). The merged program now fails 9 test groups (was 10):
+`compare_constant_nans_f64`, `test_type_info_subtype_records` (the reference
+fails it too), `test_type_info_subtype_base_chains`, the five `union_*`
+constant tests and `test_volatile_load_in_any`.
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 156 | `@(align=4096) g: [64]u8`, `@(align=32, thread_local) g_tls: int` | `@(align=N)` on a package-level variable was parsed and dropped: `Global_Decl` had no field for it, so neither the storage alignment nor the TLS template layout saw it | `Global_Decl.align_expr` (one lowered copy per declared name) is evaluated by the checker into `checked.Global.align`; the x64 global/TLS layout uses the raised alignment, the TLS block alignment includes it, and the value is carried by the package interface and the checked-program serialization |
+| 157 | the same global | even with an aligned offset inside `.data`, the section base was only page aligned by accident of the image layout | the driver reports the largest `.rodata`/`.data` alignment to the linker: the static linker aligns the segment virtual addresses (free), the dynamic linker solves `(DYNAMIC_BASE + data_off) % align == 0` for its identity offset/vaddr mapping and accounts for archive section alignments |
+| 158 | `@(static, align=256) s: int`, `@(thread_local, align=128) tl: int` | a static local's storage is a synthesized backing global, created by `register_static_local` without the declaration's alignment | the backing global carries `checked.Local.align` |
+| 159 | `@(align=512) x: int` under `-backend:ssa` | the SSA backend's frame allocas were built with `align_of(type)` only; its frame allocator (slot coloring, over-aligned prologue) already reads the alloca alignment | `alloca_aligned` raises the alloca's alignment from `checked.Local.align` for both scalar and padded aggregate locals |
+| 160 | `@(align=3) x: int` | `eval_local_align` reported the diagnostic but never marked the check failed, so the diagnostic was discarded and the alignment silently ignored | mark the checker failed (`c.ok = false`) for an invalid alignment, like the reference's error |
+
+e2e regressions: `global_align_attribute`, `local_align_attribute_ssa`,
+`global_align_not_power_of_two`, `local_align_not_power_of_two`.

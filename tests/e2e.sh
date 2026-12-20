@@ -3150,6 +3150,59 @@ main :: proc() -> int {
 	return 0
 }'
 
+# @(align=N) also applies to package-level variables, @(thread_local) globals,
+# and @(static)/@(thread_local) locals (whose storage is a backing global): the
+# global's storage alignment is the type's raised by the attribute, and the
+# linker places each section base accordingly.
+build_and_run global_align_attribute 0 'package main
+@(align=4096) g_page: int
+@(align=128) g_a: int
+@(align=64) g_init := [4]int{1, 2, 3, 4}
+@(align=32, thread_local) g_tls: int
+@(rodata, align=1024) g_ro: int = 9
+aligned :: proc(p: rawptr, n: uintptr) -> bool { return uintptr(p) % n == 0 }
+main :: proc() -> int {
+	if !aligned(&g_page, 4096) { return 1 }
+	if !aligned(&g_a, 128) { return 2 }
+	if !aligned(&g_init, 64) || g_init[2] != 3 { return 3 }
+	if !aligned(&g_tls, 32) { return 4 }
+	if !aligned(&g_ro, 1024) || g_ro != 9 { return 8 }
+	@(static, align=256) s: int
+	if !aligned(&s, 256) { return 5 }
+	@(thread_local, align=128) tl: int
+	if !aligned(&tl, 128) { return 6 }
+	return 0
+}'
+
+# An @(align=N) that is not a power of two is rejected (the reference does the
+# same), for globals and locals alike.
+expect_reject global_align_not_power_of_two "must be a power of 2" 'package main
+@(align=3) g: int
+main :: proc() { _ = g }'
+expect_reject local_align_not_power_of_two "must be a power of 2" 'package main
+main :: proc() {
+	@(align=3) x: int
+	_ = x
+}'
+
+# The SSA backend's frame allocator reads the alloca alignment, so an
+# @(align=N) local is honored there too (the direct emitter has its own slot
+# layout).
+build_and_run_ssa local_align_attribute_ssa 0 'package main
+generic_local :: proc($T: typeid) -> uintptr {
+	@(align=max(64, align_of(T))) x: T
+	return uintptr(&x)
+}
+main :: proc() -> int {
+	@(align=512) w: int
+	if uintptr(&w) % 512 != 0 { return 1 }
+	@(align=64) a1, b1 := 1, 2
+	if uintptr(&a1) % 64 != 0 || uintptr(&b1) % 64 != 0 { return 2 }
+	if generic_local(u8) % 64 != 0 { return 3 }
+	if generic_local(#simd[32]f32) % 128 != 0 { return 4 }
+	return 0
+}'
+
 build_and_run ternary_typed_branch_keeps_type 42 'package main
 main :: proc() -> int {
 	p: [dynamic]u8
