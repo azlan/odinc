@@ -610,6 +610,62 @@ as `folded reload(s)`.
 
 ## Evidence
 
+### M8.118 evidence
+
+**`#simple` structs: the attribute reaches the type table and the raw-byte
+compare/hash decisions.**
+
+The reference marks a struct `is_simple` when `#simple` is present and every
+field is at least *nearly* simple compare (memcmp-able, floats allowed) and
+then treats the struct as simple compare: hashed as raw bytes (padding
+included), compared with memcmp, and reported as `Simple_Compare` in its type
+info. odinc parsed the tag but dropped it, so a `#simple` struct with a field
+that is not simple on its own (a float, complex, nested union, ...) was hashed
+and compared field by field.
+
+- `src/parser2` stores the tag on the struct node (`tags` bit 4); the
+  lowering carries it to `ast.Type_Expr.struct_simple` and
+  `ast.Struct_Decl.is_simple`, and the incremental fingerprint hashes it.
+- `types.Struct_Data.is_simple` (plus `Generic_Struct_Info.is_simple`) is part
+  of the type identity: the key, export/import data, package-interface
+  payload, session template data and the anonymous-struct shape key all carry
+  it, so `struct #simple { x: f32 }` and `struct { x: f32 }` stay distinct
+  types.
+- sema validates the promise: each field must pass the nearly-simple rule
+  (`type_is_simple_compare_rec(..., allow_float = true)`), with the
+  reference's diagnostic and field position; an invalid `#simple` named
+  struct reports it and falls back to field-wise behaviour. The helper itself
+  now models `#simple` structs and single-variant unions like the reference.
+- consumers: sema's `type_is_simple_compare`/`type_is_nearly_simple_compare`
+  builtins, the direct backend's `type_simple_compare` (hasher selection,
+  deep-equality raw compare, `type_raw_key_safe`) and `ti_simple_compare`
+  (`Simple_Compare` type info, the `.equal` slot), the map key hasher/equal
+  helpers, and the SSA lowering's deep equality (a byte loop for `#simple`
+  structs).
+
+Evidence:
+
+- Differential program built with the official compiler and odinc: a
+  `#simple` struct with padding dirtied by hand through `transmute` compares
+  unequal (the oracle memcmps), its hash differs from the clean value, a
+  `#simple` float field compares NaN-equal and `-0.0` distinct while a plain
+  float struct does the opposite, a map keyed by the padded struct misses the
+  dirty-padding key, and `type_is_simple_compare`/type-info flags agree with
+  the oracle for `#simple` and plain structs - identical output line for
+  line on both backends (`tests/e2e.sh` case `simple_attr`, SSA variant
+  `simple_attr_ssa`).
+- `#simple` with a `string` field is rejected with the reference's message
+  and position (e2e `simple_attr_bad_field`).
+- `src/ir` 41/41, `src/backend/x64` 96/96, `src/types` 19/19,
+  `src/parser2` 19/19, `src/sema` 44/44.
+
+Limitations: an invalid `#simple` on an *anonymous* struct or a generic
+specialization fails the type (the precise `#simple` diagnostic plus one
+cascading "undeclared" error) instead of the oracle's single error, because
+the diagnostic must not be lost in a speculative resolution; the runtime's
+`Type_Info_Struct_Flag.simple` bit is left unset exactly like the reference
+compiler, which never fills it.
+
 ### M8.116 evidence
 
 **Wide SIMD leftovers: lane-width select, multi-word bit-gather, float shift
