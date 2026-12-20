@@ -884,6 +884,31 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				v := load(&l.b, src, ret_type)
 				store(&l.b, addr, v)
 			}
+		} else if len(stmt.exprs) == 1 && is_alloc_multi_expr(stmt.exprs[0]) && len(stmt.locals) == multi_return_target_count(stmt, 2) {
+			// p, err := make(...) / n, err := append(...) / p, err := new(...).
+			pair := lower_alloc_pair(l, stmt.exprs[0], true)
+			if l.failed {
+				return
+			}
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				lower_or_check(l, pair.err_type, pair.err, stmt.or_err_index, stmt.or_action, stmt.or_label)
+				if l.failed {
+					return
+				}
+			}
+			for index, i in stmt.locals {
+				local_type := l.pd.locals[index].type
+				addr := local_slot(l, index)
+				if l.failed {
+					return
+				}
+				src := i == 0 ? pair.value : pair.err
+				src_type := i == 0 ? pair.value_type : pair.err_type
+				lower_store_multi_slot(l, src, src_type, local_type, addr)
+				if l.failed {
+					return
+				}
+			}
 		} else if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Type_Assert {
 			// v, ok := u.(T): one multi-valued assertion fills every local.
 			for index, i in stmt.locals {
@@ -1100,6 +1125,33 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				}
 				v := load(&l.b, src, ret_type)
 				store(&l.b, addr, v)
+			}
+			return
+		}
+		if len(stmt.exprs) == 1 && is_alloc_multi_expr(stmt.exprs[0]) && len(addrs) == multi_return_target_count(stmt, 2) {
+			// p, err = make(...) / n, err = append(...) / p, err = new(...).
+			pair := lower_alloc_pair(l, stmt.exprs[0], true)
+			if l.failed {
+				return
+			}
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				lower_or_check(l, pair.err_type, pair.err, stmt.or_err_index, stmt.or_action, stmt.or_label)
+				if l.failed {
+					return
+				}
+			}
+			for addr, i in addrs {
+				if bf_storage[i] != types.INVALID {
+					lower_fail(l, "allocation assignment to a bit field")
+					return
+				}
+				dst_type := stmt.lhs_list[i].type
+				src := i == 0 ? pair.value : pair.err
+				src_type := i == 0 ? pair.value_type : pair.err_type
+				lower_store_multi_slot(l, src, src_type, dst_type, addr)
+				if l.failed {
+					return
+				}
 			}
 			return
 		}
@@ -2644,6 +2696,19 @@ lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_or_check(l, err_type, err_val, e.or_index, action, e.label)
 		return INVALID_VALUE
 	}
+	if is_alloc_multi_expr(left) {
+		// make/append/new carry their own allocator error as the second
+		// result; the or-check consumes it and the first result is the value.
+		pair := lower_alloc_pair(l, left, true)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		lower_or_check(l, pair.err_type, pair.err, e.or_index, action, e.label)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return pair.value
+	}
 	// Non-call expression (e.g. a bool or error-typed expression used with
 	// or_return): evaluate it directly as the error value.
 	err_val := lower_expr(l, left)
@@ -2850,6 +2915,88 @@ allocator_info :: proc(l: ^Lowerer) -> Allocator_Info {
 	return info
 }
 
+// allocator_error_type is the checked-tree error type of make/append/new
+// (the runtime's Allocator_Error, or a raw pointer fallback).
+@(private)
+allocator_error_type :: proc(tt: ^types.Table) -> types.ID {
+	if ae := types.find_by_suffix(tt, "$Allocator_Error"); ae != types.INVALID {
+		return ae
+	}
+	return types.RAWPTR
+}
+
+// Alloc_Pair is the (value, error) result of an allocation-family expression
+// (make/append/new) when both results are requested.
+@(private)
+Alloc_Pair :: struct {
+	value:      Value_ID,
+	value_type: types.ID,
+	err:        Value_ID, // INVALID_VALUE when the error was not requested
+	err_type:   types.ID, // INVALID when the error was not requested
+}
+
+// is_alloc_multi_expr mirrors the direct emitter's allocation-family entries
+// in stmt_multi_call: these expressions supply two results from one node.
+@(private)
+is_alloc_multi_expr :: proc(e: ^checked.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	return e.kind == .Append || (e.kind == .Make && e.or_index == 1) || e.kind == .New_Alloc
+}
+
+// lower_alloc_pair lowers an allocation-family expression once, yielding both
+// its value and (when want_err) its allocator error.
+@(private)
+lower_alloc_pair :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> Alloc_Pair {
+	p := Alloc_Pair{value = INVALID_VALUE, err = INVALID_VALUE, value_type = e.type}
+	if want_err {
+		p.err_type = allocator_error_type(l.tt)
+	}
+	#partial switch e.kind {
+	case .Append:
+		p.value_type = types.INT
+		p.value, p.err = lower_append_impl(l, e, want_err)
+	case .Make:
+		p.value, p.err = lower_make_impl(l, e, want_err)
+	case .New_Alloc:
+		p.value, p.err = lower_new_impl(l, e, want_err)
+	case:
+		lower_failf(l, "unsupported allocation expression: %v", e.kind)
+	}
+	if !want_err {
+		p.err_type = types.INVALID
+	}
+	return p
+}
+
+// lower_store_multi_slot stores one logical result into `dst`, boxing a scalar
+// source into a union target (the direct emitter's emit_box_union_value).
+@(private)
+lower_store_multi_slot :: proc(l: ^Lowerer, src: Value_ID, src_type, dst_type: types.ID, dst: Value_ID) {
+	if src_type == dst_type {
+		if value_class(l.tt, dst_type) == .Mem {
+			if sz := types.size_of(l.tt, dst_type); sz > 0 {
+				blit(&l.b, dst, src, i64(sz))
+			}
+		} else {
+			store(&l.b, dst, src)
+		}
+		return
+	}
+	if types.kind_of(l.tt, dst_type) == .Union {
+		boxed := lower_union_construct(l, dst_type, src_type, src)
+		if l.failed {
+			return
+		}
+		if sz := types.size_of(l.tt, dst_type); sz > 0 {
+			blit(&l.b, dst, boxed, i64(sz))
+		}
+		return
+	}
+	lower_failf(l, "multi-return slot of unsupported type (%s -> %s)", types.name_of(l.tt, src_type), types.name_of(l.tt, dst_type))
+}
+
 // allocator_call invokes the context allocator and returns the result buffer
 // holding ([]byte, Allocator_Error) at the multi-return slots. `mode` is the
 // Allocator_Mode value (0 alloc, 1 free, 2 resize).
@@ -2936,10 +3083,19 @@ allocator_call_from :: proc(l: ^Lowerer, info: Allocator_Info, callee_v, data_v:
 // return its address.
 @(private)
 lower_new :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	v, _ := lower_new_impl(l, e, false)
+	return v
+}
+
+// lower_new_impl lowers a `new`; when want_err it also yields the allocator
+// error. The zeroing of the object happens only on success.
+@(private)
+lower_new_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value: Value_ID, err: Value_ID) {
+	err = INVALID_VALUE
 	info := allocator_info(l)
 	if !info.available {
 		lower_fail(l, "new without an available context allocator")
-		return INVALID_VALUE
+		return INVALID_VALUE, INVALID_VALUE
 	}
 	elem_type := types.elem_of(l.tt, e.type)
 	size := types.size_of(l.tt, elem_type)
@@ -2953,13 +3109,13 @@ lower_new :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if len(e.args) > 0 && e.args[0] != nil {
 		alloc_proc, alloc_data, _ = allocator_words(l, e.args[0], info)
 		if l.failed {
-			return INVALID_VALUE
+			return INVALID_VALUE, INVALID_VALUE
 		}
 	} else {
 		ctx := context_value(l)
 		if ctx == INVALID_VALUE {
 			lower_fail(l, "new needs a context this procedure has none for")
-			return INVALID_VALUE
+			return INVALID_VALUE, INVALID_VALUE
 		}
 		alloc_ptr := field_ptr(&l.b, ctx, info.alloc_field_off, types.add_pointer(l.tt, info.alloc_type))
 		alloc_proc = load(&l.b, field_ptr(&l.b, alloc_ptr, info.proc_off, types.add_pointer(l.tt, info.proc_type)), info.proc_type)
@@ -2967,9 +3123,15 @@ lower_new :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	buf := allocator_call_from(l, info, alloc_proc, alloc_data, 0, size_v, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
 	if l.failed {
-		return INVALID_VALUE
+		return INVALID_VALUE, INVALID_VALUE
 	}
 	data := load(&l.b, field_ptr(&l.b, buf, info.ret_data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	if want_err {
+		err = coerce_operand(l, slot_value(l, buf, info.ret_err_off, info.ret_err_type), allocator_error_type(l.tt))
+		if l.failed {
+			return INVALID_VALUE, INVALID_VALUE
+		}
+	}
 	// Zero the object on success (a failed allocation returns nil).
 	zero_bb := create_block(&l.b)
 	done_bb := create_block(&l.b)
@@ -2981,7 +3143,7 @@ lower_new :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	br(&l.b, done_bb)
 	switch_block(&l.b, done_bb)
 	l.terminated = false
-	return coerce_operand(l, data, e.type)
+	return coerce_operand(l, data, e.type), err
 }
 
 // lower_free lowers `free(x[, allocator])` and `delete(x[, allocator])` for
@@ -3135,6 +3297,17 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 // checked AST discards it outside or_else).
 @(private)
 lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	v, _ := lower_make_impl(l, e, false)
+	return v
+}
+
+// lower_make_impl lowers a make; when want_err it also yields the allocator
+// error (Out_Of_Memory for an overflowing size, the allocator's error when the
+// allocation failed, zero otherwise). On failure the header stays zeroed.
+@(private)
+lower_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value: Value_ID, err: Value_ID) {
+	err = INVALID_VALUE
+	err_t := allocator_error_type(l.tt)
 	info := allocator_info(l)
 	make_base := e.type
 	for types.is_distinct(l.tt, make_base) {
@@ -3142,19 +3315,20 @@ lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	k := types.kind_of(l.tt, make_base)
 	if k == .Map {
-		return lower_make_map(l, e, info)
+		value = lower_make_map(l, e, info)
+		return value, want_err ? zero_value(l, err_t) : INVALID_VALUE
 	}
 	if !info.available {
 		lower_fail(l, "make without an available context allocator")
-		return INVALID_VALUE
+		return INVALID_VALUE, INVALID_VALUE
 	}
 	if k != .Slice && k != .Dynamic {
 		lower_failf(l, "make of unsupported type: %s", k)
-		return INVALID_VALUE
+		return INVALID_VALUE, INVALID_VALUE
 	}
 	if k == .Dynamic && types.info_of(l.tt, e.type).is_fixed_cap {
 		lower_fail(l, "make of a fixed-capacity dynamic array")
-		return INVALID_VALUE
+		return INVALID_VALUE, INVALID_VALUE
 	}
 	elem_type := types.elem_of(l.tt, make_base)
 	elem_size := types.size_of(l.tt, elem_type)
@@ -3165,11 +3339,11 @@ lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if e.left != nil {
 		len_v = lower_expr(l, e.left)
 		if l.failed {
-			return INVALID_VALUE
+			return INVALID_VALUE, INVALID_VALUE
 		}
 		len_v = convert_value(l, len_v, e.left.type, types.INT)
 		if l.failed {
-			return INVALID_VALUE
+			return INVALID_VALUE, INVALID_VALUE
 		}
 	} else {
 		len_v = const_int(&l.b, types.INT, 0)
@@ -3178,11 +3352,11 @@ lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if e.right != nil {
 		cap_v = lower_expr(l, e.right)
 		if l.failed {
-			return INVALID_VALUE
+			return INVALID_VALUE, INVALID_VALUE
 		}
 		cap_v = convert_value(l, cap_v, e.right.type, types.INT)
 		if l.failed {
-			return INVALID_VALUE
+			return INVALID_VALUE, INVALID_VALUE
 		}
 	}
 	hdr_ty := k == .Dynamic ? e.type : e.type
@@ -3203,6 +3377,8 @@ lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	alloc_bb := create_block(&l.b)
 	done_bb := create_block(&l.b)
+	oom := const_int(&l.b, err_t, 1) // Allocator_Error.Out_Of_Memory
+	entry_end := l.b.current
 	cond_br(&l.b, ovf, done_bb, alloc_bb)
 	switch_block(&l.b, alloc_bb)
 	l.terminated = false
@@ -3213,13 +3389,13 @@ lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if len(e.args) > 0 && e.args[0] != nil {
 		alloc_proc, alloc_data, _ = allocator_words(l, e.args[0], info)
 		if l.failed {
-			return INVALID_VALUE
+			return INVALID_VALUE, INVALID_VALUE
 		}
 	} else {
 		ctx := context_value(l)
 		if ctx == INVALID_VALUE {
 			lower_fail(l, "make needs a context this procedure has none for")
-			return INVALID_VALUE
+			return INVALID_VALUE, INVALID_VALUE
 		}
 		alloc_ptr := field_ptr(&l.b, ctx, info.alloc_field_off, types.add_pointer(l.tt, info.alloc_type))
 		alloc_proc = load(&l.b, field_ptr(&l.b, alloc_ptr, info.proc_off, types.add_pointer(l.tt, info.proc_type)), info.proc_type)
@@ -3232,26 +3408,47 @@ lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	align_v := const_int(&l.b, types.INT, u64(max(types.align_of(l.tt, elem_type), 1)))
 	buf := allocator_call_from(l, info, alloc_proc, alloc_data, 0, size, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
 	if l.failed {
-		return INVALID_VALUE
+		return INVALID_VALUE, INVALID_VALUE
 	}
 	data := load(&l.b, field_ptr(&l.b, buf, info.ret_data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	alloc_err: Value_ID
+	alloc_end := l.b.current
 	data_slot := field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, types.RAWPTR))
-	store(&l.b, data_slot, data)
 	len_slot := field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT))
-	store(&l.b, len_slot, len_v)
-	if k == .Dynamic {
-		cap_slot := field_ptr(&l.b, hdr, 16, types.add_pointer(l.tt, types.INT))
-		store(&l.b, cap_slot, cap_v)
+	if want_err {
+		// The direct emitter jumps over the header stores on error: keep the
+		// zeroed header by storing zeros when the allocation failed.
+		alloc_err = coerce_operand(l, slot_value(l, buf, info.ret_err_off, info.ret_err_type), err_t)
+		if l.failed {
+			return INVALID_VALUE, INVALID_VALUE
+		}
+		ok := icmp(&l.b, .Eq, types.BOOL, alloc_err, const_int(&l.b, err_t, 0))
+		store(&l.b, data_slot, select_value(&l.b, types.RAWPTR, ok, data, const_int(&l.b, types.RAWPTR, 0)))
+		store(&l.b, len_slot, select_value(&l.b, types.INT, ok, len_v, const_int(&l.b, types.INT, 0)))
+		if k == .Dynamic {
+			cap_slot := field_ptr(&l.b, hdr, 16, types.add_pointer(l.tt, types.INT))
+			store(&l.b, cap_slot, select_value(&l.b, types.INT, ok, cap_v, const_int(&l.b, types.INT, 0)))
+		}
+	} else {
+		store(&l.b, data_slot, data)
+		store(&l.b, len_slot, len_v)
+		if k == .Dynamic {
+			cap_slot := field_ptr(&l.b, hdr, 16, types.add_pointer(l.tt, types.INT))
+			store(&l.b, cap_slot, cap_v)
+		}
 	}
 	br(&l.b, done_bb)
 	switch_block(&l.b, done_bb)
 	l.terminated = false
+	if want_err {
+		err = phi(&l.b, err_t, []Value_ID{oom, alloc_err}, []Block_ID{entry_end, alloc_end})
+	}
 	if k == .Dynamic {
-		return hdr
+		return hdr, err
 	}
 	lo := load(&l.b, field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
 	hi := load(&l.b, field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT)), types.INT)
-	return make_pair(&l.b, e.type, lo, hi)
+	return make_pair(&l.b, e.type, lo, hi), err
 }
 
 // lower_make_map lowers `make(map[K]V[, allocator])` exactly like the direct
@@ -3476,6 +3673,15 @@ lower_append_fixed :: proc(l: ^Lowerer, hdr: Value_ID, data: Value_ID, len0: Val
 // appended, not the updated length.
 @(private)
 lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	v, _ := lower_append_impl(l, e, false)
+	return v
+}
+
+// lower_append_impl lowers an append; when want_err it also yields the
+// allocator error (zero when nothing was allocated or the allocation worked).
+@(private)
+lower_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value: Value_ID, err: Value_ID) {
+	err = INVALID_VALUE
 	base := e.left.type
 	for types.is_distinct(l.tt, base) {
 		base = types.elem_of(l.tt, base)
@@ -3483,7 +3689,7 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	k := types.kind_of(l.tt, base)
 	if k != .Dynamic {
 		lower_failf(l, "append of unsupported type: %s", k)
-		return INVALID_VALUE
+		return INVALID_VALUE, INVALID_VALUE
 	}
 	fixed_cap := types.info_of(l.tt, base).is_fixed_cap
 	info: Allocator_Info
@@ -3491,7 +3697,7 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		info = allocator_info(l)
 		if !info.available {
 			lower_fail(l, "append without an available context allocator")
-			return INVALID_VALUE
+			return INVALID_VALUE, INVALID_VALUE
 		}
 	}
 	is_spread := e.or_index == 1
@@ -3504,11 +3710,11 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	spread_len: Value_ID
 	if is_spread && len(e.args) != 1 {
 		lower_fail(l, "append spread without exactly one argument")
-		return INVALID_VALUE
+		return INVALID_VALUE, INVALID_VALUE
 	}
 	hdr := lower_addr(l, e.left)
 	if l.failed {
-		return INVALID_VALUE
+		return INVALID_VALUE, INVALID_VALUE
 	}
 	// Stage the values: growing may move the buffer, and an argument may read
 	// the array itself.
@@ -3520,7 +3726,7 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		arg := e.args[0]
 		src := lower_expr(l, arg)
 		if l.failed {
-			return INVALID_VALUE
+			return INVALID_VALUE, INVALID_VALUE
 		}
 		src_base := resolve_distinct_type(l.tt, arg.type)
 		if types.kind_of(l.tt, src_base) == .Dynamic {
@@ -3538,18 +3744,18 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			spread_len = pair_hi(&l.b, types.INT, src)
 		} else {
 			lower_fail(l, "append spread of an unsupported source")
-			return INVALID_VALUE
+			return INVALID_VALUE, INVALID_VALUE
 		}
 		count_v = spread_len
 	} else {
 		for arg, i in e.args {
 			v := lower_expr(l, arg)
 			if l.failed {
-				return INVALID_VALUE
+				return INVALID_VALUE, INVALID_VALUE
 			}
 			v = convert_value(l, v, arg.type, elem_type)
 			if l.failed {
-				return INVALID_VALUE
+				return INVALID_VALUE, INVALID_VALUE
 			}
 			// A typed staging slot, not a raw ^u8 byte slot: the verifier
 			// checks that a stored value's type is the slot's pointee. A
@@ -3587,13 +3793,17 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	len0 := load(&l.b, field_ptr(&l.b, hdr, len_off, int_ty), types.INT)
 	if fixed_cap {
-		return lower_append_fixed(l, hdr, data0, len0, count_v, stages, is_spread, spread_data, elem_type, cap_fx, len_off)
+		v := lower_append_fixed(l, hdr, data0, len0, count_v, stages, is_spread, spread_data, elem_type, cap_fx, len_off)
+		return v, want_err ? zero_value(l, allocator_error_type(l.tt)) : INVALID_VALUE
 	}
 	cap0 := load(&l.b, field_ptr(&l.b, hdr, 16, int_ty), types.INT)
 	needed := add(&l.b, types.INT, len0, count_v)
 	grow_bb := create_block(&l.b)
 	join_bb := create_block(&l.b)
 	need_grow := icmp(&l.b, .Gt, types.BOOL, needed, cap0)
+	err_t := allocator_error_type(l.tt)
+	zero_err := want_err ? zero_value(l, err_t) : INVALID_VALUE
+	entry_end := l.b.current
 	cond_br(&l.b, need_grow, grow_bb, join_bb)
 
 	switch_block(&l.b, grow_bb)
@@ -3629,7 +3839,7 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	ctx := context_value(l)
 	if ctx == INVALID_VALUE {
 		lower_fail(l, "append needs a context this procedure has none for")
-		return INVALID_VALUE
+		return INVALID_VALUE, INVALID_VALUE
 	}
 	ctx_alloc := field_ptr(&l.b, ctx, info.alloc_field_off, types.add_pointer(l.tt, info.alloc_type))
 	ctx_proc := load(&l.b, field_ptr(&l.b, ctx_alloc, info.proc_off, proc_ty), info.proc_type)
@@ -3641,10 +3851,27 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	align_v := const_int(&l.b, types.INT, u64(elem_align))
 	buf := allocator_call_from(l, info, use_proc, use_data, 0, size, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
 	if l.failed {
-		return INVALID_VALUE
+		return INVALID_VALUE, INVALID_VALUE
 	}
 	newdata := load(&l.b, field_ptr(&l.b, buf, info.ret_data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
-	alloc_ok := icmp(&l.b, .Ne, types.BOOL, newdata, const_int(&l.b, types.RAWPTR, 0))
+	alloc_ok: Value_ID
+	err_grow: Value_ID
+	if want_err {
+		// The grow failed when the allocator reported an error, or when it
+		// returned no data for a non-zero request without one (the direct
+		// emitter forces Out_Of_Memory for the latter).
+		alloc_err := coerce_operand(l, slot_value(l, buf, info.ret_err_off, info.ret_err_type), err_t)
+		if l.failed {
+			return INVALID_VALUE, INVALID_VALUE
+		}
+		size_nz := icmp(&l.b, .Ne, types.BOOL, size, const_int(&l.b, types.INT, 0))
+		data_nil := icmp(&l.b, .Eq, types.BOOL, newdata, const_int(&l.b, types.RAWPTR, 0))
+		bad_data := binary(&l.b, .And, types.BOOL, size_nz, data_nil)
+		err_grow = select_value(&l.b, err_t, bad_data, const_int(&l.b, err_t, 1), alloc_err)
+		alloc_ok = icmp(&l.b, .Eq, types.BOOL, err_grow, zero_err)
+	} else {
+		alloc_ok = icmp(&l.b, .Ne, types.BOOL, newdata, const_int(&l.b, types.RAWPTR, 0))
+	}
 	copy_bb := create_block(&l.b)
 	fail_bb := create_block(&l.b)
 	cond_br(&l.b, alloc_ok, copy_bb, fail_bb)
@@ -3653,16 +3880,20 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	lower_copy_bytes(l, newdata, data0, old_size)
 	_ = allocator_call_from(l, info, use_proc, use_data, 1, const_int(&l.b, types.INT, 0), const_int(&l.b, types.INT, 0), data0, old_size)
 	if l.failed {
-		return INVALID_VALUE
+		return INVALID_VALUE, INVALID_VALUE
 	}
 	store(&l.b, field_ptr(&l.b, hdr, 0, data_ty), newdata)
 	store(&l.b, field_ptr(&l.b, hdr, 16, int_ty), newcap)
+	copy_end := l.b.current
 	br(&l.b, join_bb)
 	switch_block(&l.b, fail_bb)
 	l.terminated = false
 	br(&l.b, join_bb)
 	switch_block(&l.b, join_bb)
 	l.terminated = false
+	if want_err {
+		err = phi(&l.b, err_t, []Value_ID{zero_err, err_grow, err_grow}, []Block_ID{entry_end, copy_end, fail_bb})
+	}
 	// Fill the staged values (or the spread source) after the current length.
 	// Both paths meet here with the header holding the buffer they write to,
 	// so one rule covers both: write min(want, cap - len) elements and bump
@@ -3683,7 +3914,7 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		bytes := binary(&l.b, .Mul, types.INT, write_count, const_int(&l.b, types.INT, u64(elem_size)))
 		lower_copy_bytes(l, dst, spread_data, bytes)
 		if l.failed {
-			return INVALID_VALUE
+			return INVALID_VALUE, INVALID_VALUE
 		}
 	} else {
 		for stage, i in stages {
@@ -3707,7 +3938,7 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	store(&l.b, field_ptr(&l.b, hdr, 8, int_ty), add(&l.b, types.INT, len1, write_count))
 	// The append expression's value is the number of elements appended
 	// (the direct emitter's RAX), not the allocator error.
-	return write_count
+	return write_count, err
 }
 
 @(private)
@@ -7359,6 +7590,24 @@ lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			v := load(&l.b, src, r.type)
 			store(&l.b, dst, v)
 		}
+		return
+	}
+	if len(stmt.exprs) == 1 && len(returns) == 2 && is_alloc_multi_expr(stmt.exprs[0]) {
+		// One allocation expression supplies both results (value, error).
+		pair := lower_alloc_pair(l, stmt.exprs[0], true)
+		if l.failed {
+			return
+		}
+		cursor := 0
+		off0 := multi_return_slot_offset(l.tt, returns[0].type, &cursor)
+		dst0 := field_ptr(&l.b, l.multi_out, off0, types.add_pointer(l.tt, returns[0].type))
+		lower_store_multi_slot(l, pair.value, pair.value_type, returns[0].type, dst0)
+		if l.failed {
+			return
+		}
+		off1 := multi_return_slot_offset(l.tt, returns[1].type, &cursor)
+		dst1 := field_ptr(&l.b, l.multi_out, off1, types.add_pointer(l.tt, returns[1].type))
+		lower_store_multi_slot(l, pair.err, pair.err_type, returns[1].type, dst1)
 		return
 	}
 	if len(stmt.exprs) == 0 {

@@ -1637,6 +1637,66 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// make/append/new supply both their value and their allocator error
+		// from one evaluation: `return append(...)` from a two-result
+		// procedure, `make(...) or_return`, and the two-target forms. The
+		// failing allocator drives the error edges (a zeroed header, a zero
+		// append count).
+		"alloc_error_paths",
+		`package main
+import "base:runtime"
+
+fail_alloc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	if size == 0 && old_memory == nil { return nil, .None }
+	return nil, .Out_Of_Memory
+}
+
+write_bytes :: #force_no_inline proc(d: ^[dynamic]int, xs: []int) -> (n: int, err: runtime.Allocator_Error) {
+	return append(d, ..xs)
+}
+
+make_or :: #force_no_inline proc(n: int, alloc: runtime.Allocator) -> (s: []int, err: runtime.Allocator_Error) {
+	s = make([]int, n, alloc) or_return
+	return
+}
+
+make_two :: #force_no_inline proc(n: int, alloc: runtime.Allocator) -> int {
+	p, err := make([]int, n, alloc)
+	if err != .None { return 1 }
+	if len(p) != n { return 2 }
+	return 0
+}
+
+append_two :: #force_no_inline proc(alloc: runtime.Allocator) -> int {
+	d := make([dynamic]int, 0, 0, alloc)
+	n, err := append(&d, 4, 5)
+	if err != .Out_Of_Memory { return 1 }
+	if n != 0 { return 2 }
+	return 0
+}
+
+new_two :: #force_no_inline proc(alloc: runtime.Allocator) -> int {
+	p, err := new(int, alloc)
+	if err != .Out_Of_Memory { return 1 }
+	if p != nil { return 2 }
+	return 0
+}
+
+main :: proc() -> int {
+	fail := runtime.Allocator{procedure = fail_alloc, data = nil}
+	d: [dynamic]int
+	n, err := write_bytes(&d, []int{1, 2, 3})
+	if err != .None || n != 3 || len(d) != 3 { return 1 }
+	s, e := make_or(4, fail)
+	if e != .Out_Of_Memory || len(s) != 0 { return 2 }
+	if make_two(4, fail) != 1 { return 3 }
+	if make_two(4, context.allocator) != 0 { return 4 }
+	if append_two(fail) != 0 { return 5 }
+	if new_two(fail) != 0 { return 6 }
+	return 42
+}`,
+	},
+	{
 		// `or_else` takes the first result of a multi-result call when its
 		// trailing ok/error result says success, else the fallback; a failed
 		// type assertion is the other form.
@@ -3718,6 +3778,56 @@ main :: proc() -> int {
 	lower_module_init(&m, &program)
 	defer lower_module_destroy(&m)
 	for name in ([]string{"loop_map", "loop_str", "make_one", "main"}) {
+		idx := -1
+		for &p, i in program.procs {
+			if base_proc_name(p.name) == name {
+				idx = i
+				break
+			}
+		}
+		testing.expectf(t, idx >= 0, "%s not found", name)
+		if idx < 0 {
+			continue
+		}
+		_, lowered, reason := lower_module_proc(&m, idx)
+		testing.expectf(t, lowered, "%s did not lower: %s", name, reason)
+	}
+}
+
+// test_alloc_error_shapes_lower pins that an allocation expression supplies
+// both its value and its allocator error on the SSA path (the fixed-capacity
+// append needs no allocator context, so it reaches the pair path here).
+@(test)
+test_alloc_error_shapes_lower :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+	// The harness cannot resolve imports, so this uses the fixed-capacity
+	// append (no allocator context needed) to reach the (value, error) pair
+	// path: the error is the zero value when nothing is allocated.
+	program, checked_ok := check_text(&file, `package main
+
+fixed_two :: #force_no_inline proc() -> int {
+	f: [dynamic; 4]int
+	n, err := append(&f, 1, 2)
+	if int(err) != 0 { return 1 }
+	return n
+}
+main :: proc() -> int {
+	return 0
+}`, &diags)
+	defer checked.destroy_program(&program)
+	if !checked_ok {
+		for d in diags.items {
+			testing.expectf(t, false, "check failed: %s", d.message)
+		}
+		return
+	}
+	m: Lower_Module
+	lower_module_init(&m, &program)
+	defer lower_module_destroy(&m)
+	for name in ([]string{"fixed_two"}) {
 		idx := -1
 		for &p, i in program.procs {
 			if base_proc_name(p.name) == name {

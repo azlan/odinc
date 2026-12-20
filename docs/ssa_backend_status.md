@@ -108,6 +108,12 @@ Covered operations (one-word `Int` and `Float` value classes):
   words copied into the parameter alloca in the prologue), small aggregate
   returns in rax:rdx/xmm registers, and sret returns through the hidden
   result buffer;
+- the allocator error of `make`/`append`/`new` as the second result of the
+  same evaluation: `p, err := make(...)`, `n, err := append(...)`,
+  `return append(...)` from a two-result procedure, and `make(...) or_return`.
+  A failed grow keeps the old header (the count is the partial fill), a
+  failed make keeps the zeroed header, and a nil payload for a non-zero
+  size reports `Out_Of_Memory`;
 - multi-result procedures whose hidden result buffer holds aggregate
   (memory-object) results too: the callee blits each aggregate into its slot
   and callers address/blit the slots, so union error types flow through
@@ -593,6 +599,41 @@ Validation: `src/backend/x64` 81/81 and `src/ir` 36/36 with
 self-host chain gen1 -> gen2 -> gen3 with `gen2 == gen3` byte-identical, and
 gen2 checks a one-procedure program and builds/runs bst under SSA; full suite
 all unit packages green, e2e 954 passed (the bst timing gate is load-flaky).
+
+### M8.72 evidence
+
+**The allocation family's optional error.**
+
+- `make`/`append`/`new` now lower once and yield both results: the value and
+  the allocator error. Before, the error slot of the allocator result buffer
+  was discarded, so `p, err := make(...)`, `n, err := append(...)`,
+  `return append(...)` from a two-result procedure and `make(...) or_return`
+  all fell back (the or_return form also took the data value as the error and
+  failed boxing a `[]u8` into the error union).
+- append: the error is a phi at the join of the grow decision - zero from the
+  no-grow entry, and from the grow path either the allocator's error or a
+  forced `Out_Of_Memory` (nil payload for a non-zero request). A failed grow
+  keeps the old header and fills only the remaining capacity, so the count is
+  the direct emitter's partial count.
+- make: an overflowing size reports `Out_Of_Memory`; a failed allocation
+  keeps the zeroed header (the header stores are predicated on success).
+- new: the allocator's error is carried; the object is zeroed only on success.
+- Statement shapes: two-target declarations/assignments (`p, err :=` / `=`,
+  a union target boxed by `lower_store_multi_slot`), the single-expression
+  multi-return (`return append(...)`), and or-checks (`make(...) or_return`
+  consumes the error).
+
+Coverage (`ODINC_DEBUG_SSA`): bst 300 -> 302 emitted (128 -> 126 fell back;
+`write_bytes` and `_read_link_cstr` flip).
+
+New corpus entries: `alloc_error_paths` (PAIR_CASES - differential against
+the direct emitter with a failing allocator across all the shapes) and
+`test_alloc_error_shapes_lower` (the fixed-capacity append pair path; the
+harness cannot resolve imports, so allocator-dependent shapes live in the
+PAIR case).
+
+Validation: `src/ir` 37/37, `src/backend/x64` 86/86; the failing-allocator
+probe prints identical results under both backends.
 
 ### M8.71 evidence
 
