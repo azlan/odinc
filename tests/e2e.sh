@@ -13716,6 +13716,46 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Ranging over an element through a '#soa^' pointer (`ep^`): the loop indexes
+# through the pointer, so a `for &v` body writes the element's real columns,
+# and the plain value loop reads them.
+build_and_run soa_pointer_deref_range 42 'package main
+
+main :: proc() -> int {
+	fixed: #soa[3][4]int
+	fixed[0] = [4]int{90, 91, 92, 93}
+	fixed[1] = [4]int{1, 2, 3, 4}
+	ep := &fixed[1]
+
+	sum := 0
+	for v in ep^ {
+		sum += v
+	}
+	if sum != 10 { return 1 }
+
+	for &v, j in ep^ {
+		v += 10 * (j + 1)
+	}
+	if fixed[1] != ([4]int{11, 22, 33, 44}) { return 2 }
+	if fixed[0] != ([4]int{90, 91, 92, 93}) { return 3 }
+
+	#reverse for &v in ep^ {
+		v *= 2
+	}
+	if fixed[1] != ([4]int{22, 44, 66, 88}) { return 4 }
+
+	sum = 0
+	for v in ep {
+		sum += v
+	}
+	if sum != 220 { return 5 }
+	for &v in ep {
+		v += 1
+	}
+	if fixed[1] != ([4]int{23, 45, 67, 89}) { return 6 }
+	return 42
+}'
+
 # A value loop over an #soa array moves onto the new columns when the body
 # overwrites the array.
 build_and_run soa_value_header_reread 42 'package main
