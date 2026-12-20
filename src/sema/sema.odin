@@ -37847,7 +37847,40 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			// A column of an #soa slice/dynamic array is itself a slice value,
 			// not a place: bind it by value and index the bound slice.
 			iter_ref_value := stmt.iter_ref && (iter_soa_col || iter_soa_col_value)
-			if (stmt.iter_ref && !iter_ref_value) || (iter_soa_ptr && !iter_soa_ptr_direct) {
+			// Whether the loop indexes through `__iter_` holding the
+			// collection's address. The element and the condition then re-read
+			// the header each iteration, so a body that changes the array
+			// (directly, through a call, or through an aliasing write) is
+			// observed the way the reference compiler observes it. Dynamic
+			// arrays and #soa arrays are always read that way; other kinds
+			// only for &-loops (a plain slice loop keeps its header copy,
+			// like the reference).
+			iter_by_addr := !iter_soa_col && !iter_soa_col_value && !iter_soa_ptr_direct
+			if iter_by_addr && !stmt.iter_ref && !iter_is_soa {
+				ct_ib := coll_t
+				for types.kind_of(&c.program.types, ct_ib) == .Pointer {
+					ct_ib = types.elem_of(&c.program.types, ct_ib)
+				}
+				ct_ib = strip_distinct_id(&c.program.types, ct_ib)
+				ck_ib := types.kind_of(&c.program.types, ct_ib)
+				iter_by_addr = ck_ib == .Dynamic
+			}
+			// A #soa header with inline columns (fixed array and fixed capacity
+			// dynamic) is its own storage: a copy of it can never be the
+			// scatter target, so only heap-column headers are saved.
+			soa_cols_inline := false
+			if iter_is_soa {
+				st_ib := coll_t
+				for types.kind_of(&c.program.types, st_ib) == .Pointer {
+					st_ib = types.elem_of(&c.program.types, st_ib)
+				}
+				st_ib = strip_distinct_id(&c.program.types, st_ib)
+				if types.kind_of(&c.program.types, st_ib) == .Soa {
+					sk_ib := types.info_of(&c.program.types, st_ib).soa_kind
+					soa_cols_inline = sk_ib == 1 || sk_ib == 4
+				}
+			}
+			if iter_by_addr {
 				addr_decl := new(ast.Expr)
 				addr_decl.kind = .Address_Of
 				addr_decl.pos = pos
@@ -37875,7 +37908,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				len_args_i := make([]^ast.Expr, 1)
 				if iter_soa_col {
 					len_args_i[0] = synth_ident(soa_col_base_name, pos)
-				} else if (stmt.iter_ref && !iter_ref_value) || iter_soa_ptr {
+				} else if iter_by_addr || iter_soa_ptr {
 					dl := new(ast.Expr)
 					dl.kind = .Deref
 					dl.pos = pos
@@ -37920,7 +37953,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			cond_expr.pos = pos
 			cond_expr.binary_op = .Ge if stmt.reverse else .Lt
 			cond_expr.left = synth_ident(idx_name, pos)
-			cond_expr.right = make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref && !iter_ref_value, iter_soa_ptr, pos)
+			cond_expr.right = make_len(iter_name, soa_col_base_name, iter_soa_col, iter_by_addr, iter_soa_ptr, pos)
 			if stmt.reverse {
 				cond_expr.right = synth_int(0, pos)
 			}
@@ -37946,12 +37979,12 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			// a tail=.None loop instead of running them.
 			tail_break := tail_none && !tail_check
 			tail_stmt := tail_check || tail_break
-			loop_body := make([]^ast.Stmt, prepend_count + 1 + (2 if soa_ref_iter else 0) + (1 if tail_stmt else 0))
+			loop_body := make([]^ast.Stmt, prepend_count + 1 + (2 if soa_ref_iter else 0) + (1 if soa_ref_iter && iter_by_addr && !soa_cols_inline else 0) + (1 if tail_stmt else 0))
 			lbi := 0
 			if tail_stmt {
-				len_a := make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref && !iter_ref_value, iter_soa_ptr, pos)
-				len_b := make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref && !iter_ref_value, iter_soa_ptr, pos)
-				len_c := make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref && !iter_ref_value, iter_soa_ptr, pos)
+				len_a := make_len(iter_name, soa_col_base_name, iter_soa_col, iter_by_addr, iter_soa_ptr, pos)
+				len_b := make_len(iter_name, soa_col_base_name, iter_soa_col, iter_by_addr, iter_soa_ptr, pos)
+				len_c := make_len(iter_name, soa_col_base_name, iter_soa_col, iter_by_addr, iter_soa_ptr, pos)
 				remainder := new(ast.Expr)
 				remainder.kind = .Binary
 				remainder.pos = pos
@@ -38038,7 +38071,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			index_expr := new(ast.Expr)
 			index_expr.kind = .Index
 			index_expr.pos = pos
-			if (stmt.iter_ref && !iter_ref_value) || iter_soa_ptr {
+			if iter_by_addr || iter_soa_ptr {
 				deref_base := new(ast.Expr)
 				deref_base.kind = .Deref
 				deref_base.pos = pos
@@ -38089,29 +38122,51 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				snap_decl.expr = synth_ident(stmt.names[0], pos)
 				loop_body[lbi] = snap_decl
 				lbi += 1
+				// The element's address is the one it had when the iteration
+				// started: capture the base (and index) before the body can
+				// change the collection, like the reference compiler's
+				// per-iteration element address.
+				scatter_base := synth_ident(iter_name, pos)
+				if iter_by_addr && !soa_cols_inline {
+					save_name := synth_name("__soasave_", counter)
+					save_decl := synth_stmt(.Var_Decl, pos)
+					save_decl.name = save_name
+					save_decl.name_pos = pos
+					save_base := new(ast.Expr)
+					save_base.kind = .Deref
+					save_base.pos = pos
+					save_base.left = synth_ident(iter_name, pos)
+					save_decl.expr = save_base
+					loop_body[lbi] = save_decl
+					lbi += 1
+					scatter_base = synth_ident(save_name, pos)
+				}
+				scatter_lhs := new(ast.Expr)
+				scatter_lhs.kind = .Index
+				scatter_lhs.pos = pos
+				scatter_lhs.left = scatter_base
+				scatter_lhs.right = synth_ident(idx_name, pos)
+				scatter_stmt := synth_stmt(.Assign, pos)
+				scatter_stmt.soa_scatter_merge = true
+				scatter_stmt.soa_snap_name = soa_snap_name
+				scatter_stmt.lhs = scatter_lhs
+				scatter_stmt.expr = synth_ident(stmt.names[0], pos)
+				// Scatter back as a defer of the body scope: `continue`,
+				// `break` and `return` leave the scope and must still write
+				// what the body did to the element. It is declared before
+				// the body so it is active at every exit point, and runs
+				// last (after the body's own defers).
+				scatter_defer := synth_stmt(.Defer, pos)
+				scatter_defer.body = make([]^ast.Stmt, 1)
+				scatter_defer.body[0] = scatter_stmt
+				loop_body[lbi] = scatter_defer
+				lbi += 1
 			}
 			inner_blk_coll := synth_stmt(.Block, pos)
 			inner_blk_coll.body = stmt.body
 			inner_blk_coll.range_body = true
 			loop_body[lbi] = inner_blk_coll
 			lbi += 1
-			if soa_ref_iter {
-				scatter_lhs := new(ast.Expr)
-				scatter_lhs.kind = .Index
-				scatter_lhs.pos = pos
-				scatter_lhs.left = synth_ident(iter_name, pos)
-				scatter_lhs.right = synth_ident(idx_name, pos)
-				if stmt.expr.kind != .Ident && stmt.expr.kind != .Field && stmt.expr.kind != .Index && stmt.expr.kind != .Deref {
-					scatter_lhs.left = synth_ident(coll_temp_name, pos)
-				}
-				scatter_stmt := synth_stmt(.Assign, pos)
-				scatter_stmt.soa_scatter_merge = true
-				scatter_stmt.soa_snap_name = soa_snap_name
-				scatter_stmt.lhs = scatter_lhs
-				scatter_stmt.expr = synth_ident(stmt.names[0], pos)
-				loop_body[lbi] = scatter_stmt
-				lbi += 1
-			}
 			loop := synth_stmt(.For, pos)
 			loop.label = stmt.label
 			loop.init = idx_init

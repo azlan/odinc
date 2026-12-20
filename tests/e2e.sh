@@ -11434,6 +11434,249 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A range loop over a dynamic array re-reads its header for each element: a
+# call in the body that appends or shortens the array is observed (the oracle
+# only snapshots the header when nothing in the body can reach it).
+build_and_run range_dynamic_header_reread 42 'package main
+
+Holder :: struct {
+	items: [dynamic]int,
+}
+
+append_if_three :: proc(h: ^Holder) {
+	if len(h.items) == 3 {
+		append(&h.items, 100)
+	}
+}
+
+shorten :: proc(d: ^[dynamic]int) {
+	(^int)(uintptr(d) + size_of(rawptr))^ = 1 // its length
+}
+
+g: [dynamic]int
+
+main :: proc() -> int {
+	h: Holder
+	defer delete(h.items)
+	append(&h.items, 1, 2, 3)
+	n := 0
+	for x in h.items {
+		append_if_three(&h)
+		n += x
+	}
+	if n != 1 + 2 + 3 + 100 { return 1 }
+
+	defer delete(g)
+	append(&g, 0, 1, 2, 3)
+	m := 0
+	for _, i in g {
+		m += 1
+		if i == 1 {
+			shorten(&g)
+		}
+	}
+	if m != 2 { return 2 }
+	return 42
+}'
+
+# A write through an alias of the array's header (a slice of it, unchecked or
+# wrapping past the data) is observed by the loop condition.
+build_and_run range_header_alias_write 42 'package main
+
+Buffered :: struct {
+	buf: [4]int,
+	d:   [dynamic]int,
+}
+
+main :: proc() -> int {
+	d: [dynamic]int
+	defer delete(d)
+	append(&d, 0, 1, 2, 3, 4, 5, 6, 7)
+	header := ([^]int)(&d)[:3]
+	n := 0
+	for _, i in d {
+		n += 1
+		if i == 1 {
+			header[1] = 3 // the length of `d`
+		}
+	}
+	if n != 3 { return 1 }
+
+	s: Buffered
+	defer delete(s.d)
+	append(&s.d, 0, 1, 2, 3, 4, 5, 6, 7)
+	out := s.buf[:]
+	m := 0
+	#no_bounds_check for _, i in s.d {
+		m += 1
+		if i == 0 {
+			out[5] = 2 // the length of `s.d`
+		}
+	}
+	if m != 2 { return 2 }
+
+	s2: Buffered
+	defer delete(s2.d)
+	append(&s2.d, 0, 1, 2, 3, 4, 5, 6, 7)
+	big := ([^]int)(&s2.buf[0])[:(max(int) - 1)/4]
+	k := 0
+	for _, i in s2.d {
+		k += 1
+		if i == 0 {
+			big[5] = 2 // the length of `s2.d`
+		}
+	}
+	if k != 2 { return 3 }
+	return 42
+}'
+
+# The scatter-back of a `for &v` loop over #soa writes through the element's
+# base even when the collection is reached through a pointer.
+build_and_run soa_for_ref_pointer_base 42 'package main
+
+V :: struct {
+	x: int,
+	y: f32,
+}
+
+main :: proc() -> int {
+	h: #soa[dynamic]V
+	defer delete(h)
+	append(&h, V{x = 1}, V{x = 2}, V{x = 3})
+	p := &h
+	for &v, i in p {
+		v.x += 100
+		v.y = f32(i)
+	}
+	for i in 0 ..< 3 {
+		if h[i].x != 101 + i { return 1 }
+		if h[i].y != f32(i) { return 2 }
+	}
+	return 42
+}'
+
+# ... and it still runs on `continue`/`break` out of the body (including from
+# a nested loop), like the body's own defers.
+build_and_run soa_for_ref_branch_scatter 42 'package main
+
+V :: struct {
+	x: int,
+}
+
+main :: proc() -> int {
+	h: #soa[dynamic]V
+	defer delete(h)
+	append(&h, V{0}, V{1}, V{2}, V{3}, V{4})
+	outer: for &v, i in h {
+		if i == 1 { continue outer }
+		for j in 0 ..< 3 {
+			if j == 2 && i == 3 { continue outer }
+			v.x += j
+		}
+		if i == 4 { break outer }
+	}
+	if h[0].x != 3 { return 1 }
+	if h[1].x != 1 { return 2 }
+	if h[2].x != 5 { return 3 }
+	if h[3].x != 4 { return 4 }
+	if h[4].x != 7 { return 5 }
+	return 42
+}'
+
+# The element a `for &v` iteration writes is the one it read: the base is the
+# one from the start of the iteration, even if the body overwrites the array.
+build_and_run soa_for_ref_base_snapshot 42 'package main
+
+V :: struct {
+	x: int,
+	y: f32,
+}
+
+fill :: proc(a: ^#soa[dynamic]V, scale: int) {
+	for i in 0 ..< 5 {
+		append(a, V{x = i*scale})
+	}
+}
+
+main :: proc() -> int {
+	local, other: #soa[dynamic]V
+	fill(&local, 1)
+	fill(&other, 10)
+	saved := local
+	defer delete(saved)
+	defer delete(other)
+	sum, n := 0, 0
+	for &v in local {
+		sum += v.x
+		v.y = 1
+		n += 1
+		if n == 2 {
+			local = other
+		}
+	}
+	if sum != 0 + 1 + 20 + 30 + 40 { return 1 }
+	if saved[1].y != 1 { return 2 }
+	if other[4].y != 1 { return 3 }
+	return 42
+}'
+
+# A value loop over an #soa array moves onto the new columns when the body
+# overwrites the array.
+build_and_run soa_value_header_reread 42 'package main
+
+V :: struct {
+	x: int,
+}
+
+fill :: proc(a: ^#soa[dynamic]V, scale: int) {
+	for i in 0 ..< 5 {
+		append(a, V{x = i*scale})
+	}
+}
+
+main :: proc() -> int {
+	local, other: #soa[dynamic]V
+	fill(&local, 1)
+	fill(&other, 10)
+	saved := local
+	defer delete(saved)
+	defer delete(other)
+	sum, n := 0, 0
+	for v in local {
+		sum += v.x
+		n += 1
+		if n == 2 {
+			local = other
+		}
+	}
+	if sum != 0 + 1 + 20 + 30 + 40 { return 1 }
+	return 42
+}'
+
+# Fixed capacity and fixed #soa arrays keep their inline columns as the
+# scatter target.
+build_and_run soa_for_ref_inline_columns 42 'package main
+
+V :: struct {
+	x: int,
+	y: f32,
+}
+
+main :: proc() -> int {
+	fixed: #soa[dynamic; 4]V
+	append(&fixed, V{x = 1}, V{x = 2}, V{x = 3})
+	for &v in fixed {
+		v.x *= 2
+	}
+	if fixed[2].x != 6 { return 1 }
+	array: #soa[5]V
+	for &v, i in array {
+		v.x = i*i
+	}
+	if array[4].x != 16 { return 2 }
+	return 42
+}'
+
 # A constant range whose end is before its start is rejected, like the
 # oracle's interval expression check. Runtime-valued empty ranges still run
 # zero times (range_exclusive_and_empty).
