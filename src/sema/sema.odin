@@ -14392,7 +14392,13 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 			env.state[index] = .Unresolved
 			return false
 		}
+		ste_field: [dynamic]uintptr
+		prime_type_of_ast(env, field.type_expr, &ste_field)
 		ft, ft_ok := resolve_type_expr(env.tt, field.type_expr, env.diags, "field type")
+		for k_field in ste_field {
+			delete_key(&env.tt.scoped_expr_values, k_field)
+		}
+		delete(ste_field)
 		data = types.struct_data(env.tt, id)
 		if !ft_ok || ft == types.VOID {
 			env.state[index] = .Unresolved
@@ -15443,23 +15449,7 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 		// while signatures are resolved: read its type from the AST signature.
 		if e.kind == .Ident && ck.const_env != nil {
 			if apd_di := const_env_find_ast_proc(ck.const_env, e.name); apd_di != nil {
-				te_di := ast.Type_Expr{
-					kind = .Procedure,
-					pos = e.pos,
-					proc_params = apd_di.params,
-					proc_returns = apd_di.returns,
-					proc_variadic = apd_di.variadic,
-					proc_contextless = apd_di.contextless,
-				}
-				ret_di: [1]ast.Param
-				if apd_di.return_type != nil && len(te_di.proc_returns) == 0 {
-					ret_di[0] = ast.Param{type_expr = apd_di.return_type}
-					te_di.proc_returns = ret_di[:]
-				}
-				scratch_di: diag.List
-				tid_di, tid_di_ok := resolve_type_expr(tt, &te_di, &scratch_di, "parameter type")
-				diag.destroy(&scratch_di)
-				if tid_di_ok && tid_di != types.INVALID && tid_di != types.VOID {
+				if tid_di := proc_type_from_ast_sig(tt, apd_di, e.pos); tid_di != types.INVALID {
 					return tid_di, true
 				}
 			}
@@ -15474,6 +15464,34 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 	}
 	diag.add(diags, param_pos, "cannot infer type of parameter '%s' from its default value; add an explicit type", param_name)
 	return types.INVALID, false
+}
+
+@(private)
+// proc_type_from_ast_sig builds a procedure type from a parsed signature.
+proc_type_from_ast_sig :: proc(tt: ^types.Table, apd: ^ast.Proc, pos: int) -> types.ID {
+	if apd == nil {
+		return types.INVALID
+	}
+	te_di := ast.Type_Expr{
+		kind = .Procedure,
+		pos = pos,
+		proc_params = apd.params,
+		proc_returns = apd.returns,
+		proc_variadic = apd.variadic,
+		proc_contextless = apd.contextless,
+	}
+	ret_di: [1]ast.Param
+	if apd.return_type != nil && len(te_di.proc_returns) == 0 {
+		ret_di[0] = ast.Param{type_expr = apd.return_type}
+		te_di.proc_returns = ret_di[:]
+	}
+	scratch_di: diag.List
+	tid_di, tid_di_ok := resolve_type_expr(tt, &te_di, &scratch_di, "parameter type")
+	diag.destroy(&scratch_di)
+	if tid_di_ok && tid_di != types.INVALID && tid_di != types.VOID {
+		return tid_di
+	}
+	return types.INVALID
 }
 
 @(private)
@@ -17175,6 +17193,84 @@ scoped_expr_run :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 	res := check_expr(&cc, e, false)
 	diag.destroy(&scratch)
 	return res
+}
+
+// prime_type_of_ast resolves `type_of(value)` operands of a type expression
+// that name a procedure or a global from the AST. Struct layout runs before the
+// checked procedure/global tables exist, so the operand is resolved from the
+// parsed declarations instead of the live checker scope. Added keys are
+// recorded in `added` (the caller clears them after resolution).
+@(private)
+prime_type_of_ast :: proc(env: ^Struct_Layout_Env, te: ^ast.Type_Expr, added: ^[dynamic]uintptr) {
+	if te == nil {
+		return
+	}
+	if te.kind == .Type_Of_Expr && te.array_len_expr != nil {
+		e := te.array_len_expr
+		key := uintptr(e)
+		if _, exists := env.tt.scoped_expr_values[key]; !exists {
+			tid := types.INVALID
+			if e.kind == .Ident {
+				if env.const_env != nil && env.const_env.program != nil {
+					if pi := find_proc(env.const_env.program, e.name); pi >= 0 {
+						tid = proc_type_id_for_checked_proc(env.tt, &env.const_env.program.procs[pi])
+					} else if gi := find_global(env.const_env.program, e.name); gi >= 0 {
+						tid = env.const_env.program.globals[gi].type
+					}
+				}
+				if tid == types.INVALID && env.const_env != nil && env.const_env.ast_file != nil {
+					if apd := const_env_find_ast_proc(env.const_env, e.name); apd != nil {
+						tid = proc_type_from_ast_sig(env.tt, apd, e.pos)
+					} else {
+						for &gd in env.const_env.ast_file.globals {
+							if gd.name != e.name {
+								continue
+							}
+							scratch_g: diag.List
+							if gd.type_expr != nil {
+								if gt, gt_ok := resolve_type_expr(env.tt, gd.type_expr, &scratch_g, "global type"); gt_ok {
+									tid = gt
+								}
+							} else if gd.expr != nil && gd.expr.type_expr != nil {
+								if gt2, gt2_ok := resolve_type_expr(env.tt, gd.expr.type_expr, &scratch_g, "global type"); gt2_ok {
+									tid = gt2
+								}
+							}
+							diag.destroy(&scratch_g)
+							break
+						}
+					}
+				}
+				if tid == types.INVALID && env.const_env != nil {
+					// A constant (e.g. a specialized procedure value).
+					if ci_to := find_const_at(env.const_env, e.name, e.pos); ci_to >= 0 {
+						scratch_c: diag.List
+						env_c := env.const_env^
+						env_c.diags = &scratch_c
+						if resolve_const(&env_c, ci_to) {
+							cv_to := env_c.entries[ci_to].value
+							if cv_to.type != types.INVALID {
+								tid = cv_to.type
+							}
+						}
+						diag.destroy(&scratch_c)
+					}
+				}
+			}
+			if tid != types.INVALID {
+				env.tt.scoped_expr_values[key] = types.Scoped_Expr_Value{type = tid}
+				append(added, key)
+			}
+		}
+	}
+	prime_type_of_ast(env, te.elem, added)
+	prime_type_of_ast(env, te.key_elem, added)
+	prime_type_of_ast(env, te.bitset_underlying_te, added)
+	for ta in te.type_args {
+		prime_type_of_ast(env, ta, added)
+	}
+	prime_type_of_ast(env, te.anon_bit_backing, added)
+	prime_type_of_ast(env, te.when_else, added)
 }
 
 @(private)
@@ -38784,6 +38880,8 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	when_env.diags = diags
 	when_env.tt = &program.types
 	when_env.enums = &enum_infos
+	when_env.program = &program
+	when_env.ast_file = file
 	when_env.entries = make([dynamic]Const_Entry, 0, len(file.consts))
 	defer delete(when_env.entries)
 	for &cd2 in file.consts {
