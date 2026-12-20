@@ -1357,6 +1357,205 @@ main :: proc() -> int {
 		0,
 	},
 	{
+		// A 9-byte bit set is a two-word pair whose high word is exactly the
+		// single tail byte: membership, literals, equality, orderings, set
+		// algebra, complement (named mask), compound assignment, iteration
+		// and nested aggregate equality all lower to word operations.
+		"bit_set_pair_9",
+		`package main
+
+E :: enum u8 { A = 0, B = 63, C = 64, D = 71 }
+S :: bit_set[E; [9]u8]
+
+id :: proc(v: S) -> S { return v }
+
+cmp :: proc(a, b: S) -> int {
+	n := 0
+	if a < b { n += 1 }
+	if a <= b { n += 2 }
+	if a > b { n += 4 }
+	if a >= b { n += 8 }
+	return n
+}
+
+main :: proc() -> int {
+	if size_of(S) != 9 { return 1 }
+	s := S{.A, .B, .C, .D}
+	if .A not_in s || .D not_in s { return 2 }
+	c := ~s
+	if .A in c || .B in c { return 3 }
+	u := s | S{.A}
+	if u != s { return 5 }
+	i := s & S{.A, .B}
+	w := S{.A, .B}
+	if i != w { return 6 }
+	d := s - S{.A}
+	if .A in d || .B not_in d { return 7 }
+	x := s ~ S{.A, .B}
+	if .A in x || .B in x || .C not_in x || .D not_in x { return 8 }
+	n := 0
+	for k in s { _ = k; n += 1 }
+	if n != 4 { return 9 }
+	cs := S{}
+	cs |= S{.A, .C}
+	cs &= S{.C, .D}
+	q := S{.C}
+	if cs != q { return 10 }
+	cs ~= S{.D}
+	q2 := S{.C, .D}
+	if cs != q2 { return 11 }
+	cs -= S{.C}
+	q3 := S{.D}
+	if cs != q3 { return 12 }
+	cs += S{.A}
+	q4 := S{.A, .D}
+	if cs != q4 { return 13 }
+	if cmp(S{.A}, S{.A, .B}) != 3 { return 14 }
+	if cmp(S{.A, .B}, S{.A}) != 12 { return 15 }
+	if cmp(S{.A}, S{.A}) != 10 { return 16 }
+	P :: struct { tag: int, s: S }
+	p := P{1, S{.A, .D}}
+	pp := P{1, S{.A, .D}}
+	r := P{1, S{.A}}
+	if p != pp || p == r { return 17 }
+	z := id(S{.C})
+	zq := S{.C}
+	if z != zq { return 18 }
+	z0: S
+	if s == z0 { return 19 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// A 12-byte pair set (four tail bytes), including an integer element
+		// range with a nonzero lower bound: the high word is the tail
+		// zero-extended and comparisons take both words into account.
+		"bit_set_pair_12",
+		`package main
+
+S :: bit_set[0 ..< 96; [3]u32]
+T :: bit_set[5 ..< 101; [12]u8]
+
+id :: proc(v: S) -> S { return v }
+
+main :: proc() -> int {
+	if size_of(S) != 12 || size_of(T) != 12 { return 1 }
+	a := S{1, 70, 95}
+	b := S{1, 70}
+	if 1 not_in a || 95 not_in a || 2 in a { return 2 }
+	if b > a || !(b <= a) || a <= b { return 3 }
+	if !(a > b) || !(a >= b) { return 4 }
+	if a == b || !(a != b) { return 5 }
+	u := a | S{2}
+	if 2 not_in u || 1 not_in u { return 6 }
+	i := a & b
+	if i != b { return 7 }
+	d := a - b
+	qd := S{95}
+	if d != qd { return 8 }
+	x := a ~ b
+	if x != qd { return 9 }
+	c := ~a
+	if 1 in c || 0 not_in c || 94 not_in c { return 10 }
+	n := 0
+	for k in a { _ = k; n += 1 }
+	if n != 3 { return 11 }
+	cs := S{1}
+	cs |= S{70}
+	cs &= S{1, 70, 2}
+	q := S{1, 70}
+	if cs != q { return 12 }
+	cs ~= S{1}
+	q2 := S{70}
+	if cs != q2 { return 13 }
+	cs -= S{70}
+	z0: S
+	if cs != z0 { return 14 }
+	t: T = {5, 6, 100}
+	if 5 not_in t || 100 not_in t || 4 in t { return 15 }
+	t |= T{7}
+	if 7 not_in t { return 16 }
+	tt := T{5}
+	if !(tt <= t) || t <= tt { return 17 }
+	P :: struct { tag: int, s: S }
+	p := P{1, S{1, 70}}
+	pp := P{1, S{1, 70}}
+	r := P{2, S{1, 70}}
+	if p != pp || p == r { return 18 }
+	z := id(S{64, 65})
+	zq := S{64, 65}
+	if z != zq { return 19 }
+	z2: S
+	z3: S
+	if z2 != z3 { return 20 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// A 15-byte pair set (seven tail bytes), integer and sparse enum
+		// elements: complement masks the high word to the named bits.
+		"bit_set_pair_15",
+		`package main
+
+S :: bit_set[0 ..< 120; [15]u8]
+E :: enum u16 { A = 0, M = 70, Z = 119 }
+SE :: bit_set[E; [15]u8]
+
+id :: proc(v: S) -> S { return v }
+
+main :: proc() -> int {
+	if size_of(S) != 15 || size_of(SE) != 15 { return 1 }
+	a := S{7, 64, 119}
+	if 7 not_in a || 64 not_in a || 119 not_in a || 8 in a { return 2 }
+	c := ~a
+	if 7 in c || 64 in c || 8 not_in c || 118 not_in c { return 3 }
+	b := S{7, 64}
+	if b > a || !(b <= a) || a <= b { return 4 }
+	if !(a > b) { return 5 }
+	u := a | b
+	if u != a { return 6 }
+	i := a & b
+	if i != b { return 7 }
+	d := a - b
+	qd := S{119}
+	if d != qd { return 8 }
+	x := a ~ b
+	if x != qd { return 9 }
+	n := 0
+	for k in a { _ = k; n += 1 }
+	if n != 3 { return 10 }
+	cs := S{0}
+	cs |= S{70}
+	cs &= S{0, 70, 119}
+	q := S{0, 70}
+	if cs != q { return 11 }
+	cs ~= S{0}
+	q2 := S{70}
+	if cs != q2 { return 12 }
+	cs -= S{70}
+	z0: S
+	if cs != z0 { return 13 }
+	se: SE = {.A, .M, .Z}
+	if .A not_in se || .Z not_in se || .M not_in se { return 14 }
+	sc := ~se
+	if .A in sc || .M in sc || .Z in sc { return 15 }
+	se2 := se | SE{.A}
+	if se2 != se { return 16 }
+	P :: struct { tag: int, s: S, e: SE }
+	p := P{1, S{1, 119}, SE{.M}}
+	pp := P{1, S{1, 119}, SE{.M}}
+	r := P{1, S{1, 119}, SE{.A}}
+	if p != pp || p == r { return 17 }
+	z := id(S{72})
+	zq := S{72}
+	if z != zq { return 18 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// The overflow intrinsics return (wrapped value, did-overflow) for
 		// every integer width; unsigned add/sub/mul.
 		"overflow_add_sub_unsigned",
