@@ -553,6 +553,49 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 			return {}, false
 		}
 		return {}, true
+	case .Atomic_Load:
+		return interp_load(it, arg(values, args, 0).i, inst.type)
+	case .Atomic_Store:
+		if !interp_store(it, arg(values, args, 0).i, fn.values[int(args[1])].type, arg(values, args, 1)) {
+			return {}, false
+		}
+		return {}, true
+	case .Atomic_RMW:
+		addr := arg(values, args, 0).i
+		val := arg(values, args, 1)
+		old, ok := interp_load(it, addr, inst.type)
+		if !ok {
+			return {}, false
+		}
+		new := old
+		switch Atomic_RMW_Op(inst.op) {
+		case .Add: new.i = old.i + val.i
+		case .Sub: new.i = old.i - val.i
+		case .And: new.i = old.i & val.i
+		case .Or:  new.i = old.i | val.i
+		case .Xor: new.i = old.i ~ val.i
+		case .Xchg: new = val
+		}
+		if !interp_store(it, addr, inst.type, new) {
+			return {}, false
+		}
+		return old, true
+	case .Atomic_CAS:
+		addr := arg(values, args, 0).i
+		expected := arg(values, args, 1)
+		new := arg(values, args, 2)
+		old, ok := interp_load(it, addr, inst.type)
+		if !ok {
+			return {}, false
+		}
+		if old.i == expected.i && old.f == expected.f {
+			if !interp_store(it, addr, inst.type, new) {
+				return {}, false
+			}
+		}
+		return old, true
+	case .Atomic_Fence:
+		return {}, true
 	case .Blit:
 		dst := arg(values, args, 0).i
 		src := arg(values, args, 1).i

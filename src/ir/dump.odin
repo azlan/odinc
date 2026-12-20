@@ -169,6 +169,16 @@ dump_inst :: proc(buf: ^strings.Builder, fn: ^Function, inst: ^Inst) {
 		fmt.sbprintf(buf, "elem_ptr %%%d, %%%d, stride %d, offset %d", u32(args[0]), u32(args[1]), inst.size, inst.align)
 	case .Field_Ptr:
 		fmt.sbprintf(buf, "field_ptr %%%d, offset %d", u32(args[0]), inst.size)
+	case .Atomic_Load:
+		fmt.sbprintf(buf, "atomic_load %%%d", u32(args[0]))
+	case .Atomic_Store:
+		fmt.sbprintf(buf, "atomic_store %%%d, %%%d", u32(args[0]), u32(args[1]))
+	case .Atomic_RMW:
+		fmt.sbprintf(buf, "atomic_rmw %v %%%d, %%%d", Atomic_RMW_Op(inst.op), u32(args[0]), u32(args[1]))
+	case .Atomic_CAS:
+		fmt.sbprintf(buf, "atomic_cas %%%d, %%%d, %%%d", u32(args[0]), u32(args[1]), u32(args[2]))
+	case .Atomic_Fence:
+		fmt.sbprintf(buf, "atomic_fence")
 	case .Make_Pair:
 		fmt.sbprintf(buf, "make_pair %%%d, %%%d", u32(args[0]), u32(args[1]))
 	case .Pair_Lo:

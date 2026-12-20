@@ -1269,6 +1269,68 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(v), a = m_gp(.RAX)})
 		}
 
+	case .Atomic_Load:
+		v := sel_vreg(s, inst.result)
+		p := sel_vreg(s, args[0])
+		if s.failed {
+			return
+		}
+		if !sel_mem_kind_ok(s, inst.type) {
+			sel_fail(s, fmt.aprintf("atomic load of unsupported type (%s)", types.name_of(s.tt, inst.type)))
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Load, type = inst.type, dst = m_vreg(v), a = m_vreg(p)})
+
+	case .Atomic_Store:
+		p := sel_vreg(s, args[0])
+		val := sel_vreg(s, args[1])
+		if s.failed {
+			return
+		}
+		vt := s.fn.values[int(args[1])].type
+		if !sel_mem_kind_ok(s, vt) {
+			sel_fail(s, fmt.aprintf("atomic store of unsupported type (%s)", types.name_of(s.tt, vt)))
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Store, type = vt, a = m_vreg(p), b = m_vreg(val)})
+
+	case .Atomic_RMW:
+		if sel_pair_operand(s, inst.result) || !sel_arith_type_ok(s, inst.type) {
+			sel_fail(s, "atomic read-modify-write of unsupported type")
+			return
+		}
+		v := sel_vreg(s, inst.result)
+		p := sel_vreg(s, args[0])
+		val := sel_vreg(s, args[1])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Atomic_RMW, type = inst.type, dst = m_vreg(v), a = m_vreg(p), b = m_vreg(val), op2 = inst.op})
+
+	case .Atomic_CAS:
+		if sel_pair_operand(s, inst.result) || !sel_arith_type_ok(s, inst.type) {
+			sel_fail(s, "atomic compare-exchange of unsupported type")
+			return
+		}
+		v := sel_vreg(s, inst.result)
+		p := sel_vreg(s, args[0])
+		expected := sel_vreg(s, args[1])
+		new := sel_vreg(s, args[2])
+		if s.failed {
+			return
+		}
+		// The expected/new values stage into the ABI registers as one
+		// parallel group; the CAS itself reads them and writes the old value.
+		s.mir.next_par += 1
+		par := s.mir.next_par
+		m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_gp(.RAX), a = m_vreg(expected), par = par})
+		m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_gp(.RDX), a = m_vreg(new), par = par})
+		m_emit(s.mir, M_Instr{op = .Atomic_CAS, type = inst.type, dst = m_vreg(v), a = m_vreg(p)})
+
+	case .Atomic_Fence:
+		// x86-64: a plain load is an acquire and a plain store a release; a
+		// locked RMW is seq_cst. A standalone fence needs no instruction.
+
 	case .Call:
 		sel_call(s, inst)
 

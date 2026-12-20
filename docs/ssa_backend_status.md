@@ -149,6 +149,13 @@ Covered operations (one-word `Int` and `Float` value classes):
   source aliases its address, like the direct emitter);
 - `syscall(number, args...)` with up to six arguments moved into the ABI
   registers as one parallel group, and `#caller_location`;
+- atomics: `atomic_load`/`atomic_store` as plain word accesses (acquire/
+  release on x86-64), `atomic_add`/`atomic_sub` as `lock xadd`,
+  `atomic_exchange` as `lock xchg`, `atomic_and`/`or`/`xor` as a
+  `lock cmpxchg` retry loop, the compare-exchange as `lock cmpxchg`
+  (including the `v, ok` pair and the or-check forms), and fences as
+  no-ops. The memory-order arguments are ignored, exactly like the direct
+  emitter;
 - thread-local globals (`@(thread_local)`): their address is the direct
   emitter's own TLS sequence - `fs:[0] + offset` with a `Tpoff32`
   relocation in a dynamic executable, the runtime registry helper when
@@ -221,7 +228,7 @@ ones included. Direct code may call SSA procedures (the SSA side ignores the
 context register). Foreign procedures themselves are still rejected by
 lowering.
 
-bit-set masking beyond the integer-view forms, atomics,
+bit-set masking beyond the integer-view forms,
 `for` over 16-bit strings, indirect calls with stack-passed
 aggregate arguments, map literals, builtin stub
 (`__builtin$*`) and simd/matrix procedures, and
@@ -608,6 +615,39 @@ Validation: `src/backend/x64` 81/81 and `src/ir` 36/36 with
 self-host chain gen1 -> gen2 -> gen3 with `gen2 == gen3` byte-identical, and
 gen2 checks a one-procedure program and builds/runs bst under SSA; full suite
 all unit packages green, e2e 954 passed (the bst timing gate is load-flaky).
+
+### M8.75 evidence
+
+**Atomics.**
+
+- New IR kinds `Atomic_Load`, `Atomic_Store`, `Atomic_RMW` (op = `Add/Sub/
+  And/Or/Xor/Xchg`), `Atomic_CAS` and `Atomic_Fence`, with builder helpers,
+  verifier rules, dump text, interpreter semantics and DCE/forwarding
+  treatment (an atomic is never removed and never forwarded across).
+- Lowering: `.Atomic` dispatches on the checked `or_index` (0 add, 1 sub,
+  2 and, 3 or, 4 xor, 5 exchange, 6 compare-exchange, 7 load, 8 store; the
+  add form with no value argument is a fence). The compare-exchange's ok flag
+  is derived as `old == expected`, so one execution serves the single-value,
+  `v, ok` pair, or-check and `return` forms.
+- Selection/encoding: load/store reuse the MIR word load/store; RMW and CAS
+  are new MIR ops. `lock xadd` (the sub form negates first), `lock xchg`, and
+  a `lock cmpxchg` retry loop for and/or/xor; the CAS stages expected/new
+  into RAX/RDX as one parallel group (the Syscall pattern) and leaves the old
+  value in RAX. `m_instr_scratch` masks the fixed registers, and the peephole
+  invalidates its facts at the new ops.
+- 16-byte/pair atomics and float RMW still fall back (the selector rejects a
+  non-Int class).
+
+Tests: `INTERP_CASES` `atomic_ops` (all operations, the pair, a fence; run
+through the interpreter, the direct emitter and all three SSA configurations
+with zero fallbacks), and the e2e `atomic_threads_ssa` (two threads doing
+`atomic_add` and the `atomic_xor` CAS loop; the counts must be exact).
+
+Coverage (`ODINC_DEBUG_SSA`): bst 307 -> 311 emitted (121 -> 117 fell back;
+`futex_wait`, `atomic_mutex_lock/unlock` and the nested slow lock flip).
+
+Validation: `src/ir` 37/37, `src/backend/x64` 87/87; the threaded probe runs
+clean repeatedly under SSA.
 
 ### M8.74 evidence
 

@@ -3355,6 +3355,33 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Atomics under the SSA backend, executed concurrently: xadd and the CAS-loop
+# forms must be correct under contention.
+build_and_run_ssa atomic_threads_ssa 42 'package main
+import "core:thread"
+shared: u64
+flipped: u64
+worker :: proc(t: ^thread.Thread) {
+	for _ in 0 ..< 10_000 {
+		atomic_add(&shared, 1)
+		atomic_xor(&flipped, 1)
+	}
+}
+main :: proc() -> int {
+	ts: [2]^thread.Thread
+	for i in 0 ..< 2 {
+		ts[i] = thread.create(worker)
+		thread.start(ts[i])
+	}
+	for i in 0 ..< 2 {
+		thread.join(ts[i])
+		thread.destroy(ts[i])
+	}
+	if shared != 20_000 { return 1 }
+	if flipped % 2 != 0 { return 2 }
+	return 42
+}'
+
 build_and_run f16_scalar_ops 42 'package main
 main :: proc() -> int {
 	a: f16 = 6.0

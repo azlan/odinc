@@ -613,6 +613,40 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 		} else if types.elem_of(tt, pt) != arg_type(fn, args[1]) {
 			verr(errs, "%s: stored type %d is not the pointee of %%%d (%d)", ctx, arg_type(fn, args[1]), u32(args[0]), types.elem_of(tt, pt))
 		}
+	case .Atomic_Load:
+		if !need_args(errs, ctx, len(args), 1) { return }
+		pt := arg_type(fn, args[0])
+		if types.kind_of(tt, pt) != .Pointer {
+			verr(errs, "%s: operand %%%d is not a pointer (type %d)", ctx, u32(args[0]), pt)
+		} else if types.elem_of(tt, pt) != inst.type {
+			verr(errs, "%s: result type %s is not the pointee of %%%d (%s)", ctx, types.name_of(tt, inst.type), u32(args[0]), types.name_of(tt, types.elem_of(tt, pt)))
+		}
+	case .Atomic_Store:
+		if !need_args(errs, ctx, len(args), 2) { return }
+		pt := arg_type(fn, args[0])
+		if types.kind_of(tt, pt) != .Pointer {
+			verr(errs, "%s: operand %%%d is not a pointer (type %d)", ctx, u32(args[0]), pt)
+		} else if types.elem_of(tt, pt) != arg_type(fn, args[1]) {
+			verr(errs, "%s: stored type %d is not the pointee of %%%d (%d)", ctx, arg_type(fn, args[1]), u32(args[0]), types.elem_of(tt, pt))
+		}
+	case .Atomic_RMW:
+		if !need_args(errs, ctx, len(args), 2) { return }
+		pt := arg_type(fn, args[0])
+		if types.kind_of(tt, pt) != .Pointer {
+			verr(errs, "%s: operand %%%d is not a pointer (type %d)", ctx, u32(args[0]), pt)
+		} else if types.elem_of(tt, pt) != inst.type || arg_type(fn, args[1]) != inst.type {
+			verr(errs, "%s: operand and result types must be the pointee of %%%d", ctx, u32(args[0]))
+		}
+	case .Atomic_CAS:
+		if !need_args(errs, ctx, len(args), 3) { return }
+		pt := arg_type(fn, args[0])
+		if types.kind_of(tt, pt) != .Pointer {
+			verr(errs, "%s: operand %%%d is not a pointer (type %d)", ctx, u32(args[0]), pt)
+		} else if types.elem_of(tt, pt) != inst.type || arg_type(fn, args[1]) != inst.type || arg_type(fn, args[2]) != inst.type {
+			verr(errs, "%s: operands and result must be the pointee of %%%d", ctx, u32(args[0]))
+		}
+	case .Atomic_Fence:
+		if !need_args(errs, ctx, len(args), 0) { return }
 	case .Field_Ptr:
 		if !need_args(errs, ctx, len(args), 1) { return }
 		if types.kind_of(tt, inst.type) != .Pointer {

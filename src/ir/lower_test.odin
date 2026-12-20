@@ -198,6 +198,32 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// Atomic intrinsics: xadd for add/sub, xchg, the CAS loop for
+		// and/or/xor, word load/store, the compare-exchange pair and a fence.
+		"atomic_ops",
+		`package main
+main :: proc() -> int {
+	x: u64 = 5
+	if atomic_add(&x, 3) != 5 || x != 8 { return 1 }
+	if atomic_sub(&x, 2) != 8 || x != 6 { return 2 }
+	if atomic_exchange(&x, 10) != 6 || x != 10 { return 3 }
+	if atomic_and(&x, 0xC) != 10 || x != 8 { return 4 }
+	if atomic_or(&x, 3) != 8 || x != 11 { return 5 }
+	if atomic_xor(&x, 1) != 11 || x != 10 { return 6 }
+	atomic_store(&x, 7)
+	if atomic_load(&x) != 7 { return 7 }
+	old, ok := atomic_compare_exchange_strong(&x, 7, 9)
+	if !ok || old != 7 || x != 9 { return 8 }
+	old, ok = atomic_compare_exchange_strong(&x, 7, 1)
+	if ok || old != 9 || x != 9 { return 9 }
+	atomic_thread_fence(.Seq_Cst)
+	if atomic_compare_exchange_strong(&x, 9, 10) != 9 { return 10 }
+	if x != 10 { return 11 }
+	return 42
+}`,
+		42,
+	},
+	{
 		"if_no_else",
 		`package main
 main :: proc() -> int {

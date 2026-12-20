@@ -909,6 +909,31 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 			}
+		} else if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Atomic && stmt.exprs[0].or_index == 6 && len(stmt.locals) == multi_return_target_count(stmt, 2) {
+			// v, ok := atomic_compare_exchange(...).
+			old, ok := lower_atomic_pair(l, stmt.exprs[0])
+			if l.failed {
+				return
+			}
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				lower_or_check(l, types.BOOL, ok, stmt.or_err_index, stmt.or_action, stmt.or_label)
+				if l.failed {
+					return
+				}
+			}
+			for index, i in stmt.locals {
+				local_type := l.pd.locals[index].type
+				addr := local_slot(l, index)
+				if l.failed {
+					return
+				}
+				src := i == 0 ? old : ok
+				src_type := i == 0 ? stmt.exprs[0].type : types.BOOL
+				lower_store_multi_slot(l, src, src_type, local_type, addr)
+				if l.failed {
+					return
+				}
+			}
 		} else if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Type_Assert {
 			// v, ok := u.(T): one multi-valued assertion fills every local.
 			for index, i in stmt.locals {
@@ -1149,6 +1174,32 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				src := i == 0 ? pair.value : pair.err
 				src_type := i == 0 ? pair.value_type : pair.err_type
 				lower_store_multi_slot(l, src, src_type, dst_type, addr)
+				if l.failed {
+					return
+				}
+			}
+			return
+		}
+		if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Atomic && stmt.exprs[0].or_index == 6 && len(addrs) == multi_return_target_count(stmt, 2) {
+			// v, ok = atomic_compare_exchange(...).
+			old, ok := lower_atomic_pair(l, stmt.exprs[0])
+			if l.failed {
+				return
+			}
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				lower_or_check(l, types.BOOL, ok, stmt.or_err_index, stmt.or_action, stmt.or_label)
+				if l.failed {
+					return
+				}
+			}
+			for addr, i in addrs {
+				if bf_storage[i] != types.INVALID {
+					lower_fail(l, "atomic assignment to a bit field")
+					return
+				}
+				src := i == 0 ? old : ok
+				src_type := i == 0 ? stmt.exprs[0].type : types.BOOL
+				lower_store_multi_slot(l, src, src_type, stmt.lhs_list[i].type, addr)
 				if l.failed {
 					return
 				}
@@ -2696,6 +2747,19 @@ lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_or_check(l, err_type, err_val, e.or_index, action, e.label)
 		return INVALID_VALUE
 	}
+	if left.kind == .Atomic && left.or_index == 6 {
+		// The compare-exchange's second result is the ok flag; the or-check
+		// consumes it and the old memory value is the expression's value.
+		old, ok := lower_atomic_pair(l, left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		lower_or_check(l, types.BOOL, ok, e.or_index, action, e.label)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return old
+	}
 	if is_alloc_multi_expr(left) {
 		// make/append/new carry their own allocator error as the second
 		// result; the or-check consumes it and the first result is the value.
@@ -3941,6 +4005,101 @@ lower_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (val
 	return write_count, err
 }
 
+// lower_atomic lowers one atomic intrinsic. or_index selects the operation
+// (0 add, 1 sub, 2 and, 3 or, 4 xor, 5 exchange, 6 compare-exchange, 7 load,
+// 8 store); a fence is the add form with no value argument. The memory order
+// arguments are ignored on x86-64 (locked RMWs are seq_cst, word loads and
+// stores are acquire/release), exactly like the direct emitter.
+@(private)
+lower_atomic :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	if e.or_index == 0 && len(e.args) == 0 {
+		atomic_fence(&l.b)
+		return INVALID_VALUE
+	}
+	if value_class(l.tt, e.type) != .Int {
+		lower_failf(l, "atomic of unsupported type %s", types.name_of(l.tt, e.type))
+		return INVALID_VALUE
+	}
+	ptr := lower_expr(l, e.left)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	ptr = as_type(l, ptr, types.add_pointer(l.tt, e.type))
+	switch e.or_index {
+	case 7: // load
+		return atomic_load(&l.b, e.type, ptr)
+	case 8: // store
+		if len(e.args) < 1 {
+			lower_fail(l, "atomic store without a value")
+			return INVALID_VALUE
+		}
+		v := lower_expr(l, e.args[0])
+		if l.failed {
+			return INVALID_VALUE
+		}
+		atomic_store(&l.b, ptr, coerce_value_type(l, v, e.type))
+		return INVALID_VALUE
+	case 0, 1, 2, 3, 4, 5: // read-modify-write
+		if len(e.args) < 1 {
+			lower_fail(l, "atomic read-modify-write without a value")
+			return INVALID_VALUE
+		}
+		v := lower_expr(l, e.args[0])
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return atomic_rmw(&l.b, e.type, Atomic_RMW_Op(e.or_index), ptr, coerce_value_type(l, v, e.type))
+	case 6: // compare-exchange
+		if len(e.args) < 2 {
+			lower_fail(l, "atomic compare-exchange without operands")
+			return INVALID_VALUE
+		}
+		expected := lower_expr(l, e.args[0])
+		new := lower_expr(l, e.args[1])
+		if l.failed {
+			return INVALID_VALUE
+		}
+		expected = coerce_value_type(l, expected, e.type)
+		new = coerce_value_type(l, new, e.type)
+		return atomic_cas(&l.b, e.type, ptr, expected, new)
+	}
+	lower_failf(l, "unsupported atomic operation %d", e.or_index)
+	return INVALID_VALUE
+}
+
+// lower_atomic_pair lowers the two-result compare-exchange: the old memory
+// value and the ok flag (the old value equals the expected one).
+@(private)
+lower_atomic_pair :: proc(l: ^Lowerer, e: ^checked.Expr) -> (old, ok: Value_ID) {
+	if e.kind != .Atomic || e.or_index != 6 {
+		lower_fail(l, "unsupported multi-result atomic")
+		return INVALID_VALUE, INVALID_VALUE
+	}
+	if value_class(l.tt, e.type) != .Int {
+		lower_failf(l, "atomic of unsupported type %s", types.name_of(l.tt, e.type))
+		return INVALID_VALUE, INVALID_VALUE
+	}
+	ptr := lower_expr(l, e.left)
+	if l.failed {
+		return INVALID_VALUE, INVALID_VALUE
+	}
+	ptr = as_type(l, ptr, types.add_pointer(l.tt, e.type))
+	if len(e.args) < 2 {
+		lower_fail(l, "atomic compare-exchange without operands")
+		return INVALID_VALUE, INVALID_VALUE
+	}
+	expected := lower_expr(l, e.args[0])
+	new := lower_expr(l, e.args[1])
+	if l.failed {
+		return INVALID_VALUE, INVALID_VALUE
+	}
+	expected = coerce_value_type(l, expected, e.type)
+	new = coerce_value_type(l, new, e.type)
+	old = atomic_cas(&l.b, e.type, ptr, expected, new)
+	ok = icmp(&l.b, .Eq, types.BOOL, old, expected)
+	return old, ok
+}
+
 @(private)
 lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if l.failed {
@@ -4519,6 +4678,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Syscall:
 		return lower_syscall(l, e)
+
+	case .Atomic:
+		return lower_atomic(l, e)
 
 	case .Caller_Location:
 		return lower_caller_location(l, e)
@@ -7673,6 +7835,24 @@ lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		off1 := multi_return_slot_offset(l.tt, returns[1].type, &cursor)
 		dst1 := field_ptr(&l.b, l.multi_out, off1, types.add_pointer(l.tt, returns[1].type))
 		lower_store_multi_slot(l, pair.err, pair.err_type, returns[1].type, dst1)
+		return
+	}
+	if len(stmt.exprs) == 1 && len(returns) == 2 && stmt.exprs[0].kind == .Atomic && stmt.exprs[0].or_index == 6 {
+		// return atomic_compare_exchange(...): the old value and the flag.
+		old, ok := lower_atomic_pair(l, stmt.exprs[0])
+		if l.failed {
+			return
+		}
+		cursor := 0
+		off0 := multi_return_slot_offset(l.tt, returns[0].type, &cursor)
+		dst0 := field_ptr(&l.b, l.multi_out, off0, types.add_pointer(l.tt, returns[0].type))
+		lower_store_multi_slot(l, old, stmt.exprs[0].type, returns[0].type, dst0)
+		if l.failed {
+			return
+		}
+		off1 := multi_return_slot_offset(l.tt, returns[1].type, &cursor)
+		dst1 := field_ptr(&l.b, l.multi_out, off1, types.add_pointer(l.tt, returns[1].type))
+		lower_store_multi_slot(l, ok, types.BOOL, returns[1].type, dst1)
 		return
 	}
 	if len(stmt.exprs) == 0 {

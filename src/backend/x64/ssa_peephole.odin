@@ -23,7 +23,7 @@ import types "../../types"
 @(private)
 m_op_writes_flags :: proc(op: M_Op) -> bool {
 	#partial switch op {
-	case .Cmp, .UCmp, .Test, .Add, .Sub, .Adc, .Sbb, .IMul, .Div, .Rem, .And, .Or, .Xor, .Shl, .Shr, .Sar, .Neg, .Not, .Call, .Call_Indirect, .Rep_Zero:
+	case .Cmp, .UCmp, .Test, .Add, .Sub, .Adc, .Sbb, .IMul, .Div, .Rem, .And, .Or, .Xor, .Shl, .Shr, .Sar, .Neg, .Not, .Call, .Call_Indirect, .Rep_Zero, .Atomic_RMW, .Atomic_CAS:
 		return true
 	}
 	return false
@@ -144,7 +144,7 @@ ra_peephole_normalize :: proc(fn: ^M_Function, alloc: ^M_Alloc, tt: ^types.Table
 			if has_dst {
 				set_fact(&facts, dst_reg, Ext_Fact{})
 			}
-			if inst.op == .Call || inst.op == .Call_Indirect {
+			if inst.op == .Call || inst.op == .Call_Indirect || inst.op == .Atomic_RMW || inst.op == .Atomic_CAS {
 				for &f in facts {
 					f = Ext_Fact{}
 				}

@@ -106,6 +106,15 @@ Inst_Kind :: enum u8 {
 	Elem_Ptr,
 	Field_Ptr,
 
+	// Atomic memory operations. x86-64 gives seq_cst for the lock-prefixed
+	// read-modify-writes and acquire/release for plain word loads/stores, so
+	// the memory order carried by the source is not an IR operand.
+	Atomic_Load,  // args = ptr; result = value
+	Atomic_Store, // args = ptr, value
+	Atomic_RMW,   // op = Atomic_RMW_Op; args = ptr, value; result = old value
+	Atomic_CAS,   // args = ptr, expected, new; result = old memory value
+	Atomic_Fence, // no operands, no result (x86 has no instruction for it)
+
 	// Two-word values.
 	Make_Pair,
 	Pair_Lo,
@@ -136,6 +145,17 @@ Inst_Kind :: enum u8 {
 
 // Vec_Reduce_Op selects the horizontal reduction of a vector to a lane. The
 // order matches the checked node's or_index (add, mul, min, max, and, or, xor).
+// Atomic_RMW_Op is the read-modify-write operation (the checked tree's
+// atomic intrinsic index 0..5).
+Atomic_RMW_Op :: enum u8 {
+	Add,
+	Sub,
+	And,
+	Or,
+	Xor,
+	Xchg,
+}
+
 Vec_Reduce_Op :: enum u8 {
 	Add,
 	Mul,
@@ -469,6 +489,30 @@ load :: proc(b: ^Builder, ptr: Value_ID, type: types.ID) -> Value_ID {
 store :: proc(b: ^Builder, ptr: Value_ID, value: Value_ID) {
 	start, n := push_operands(b, []Value_ID{ptr, value})
 	_ = append_inst(b, Inst{kind = .Store, args_start = start, args_len = n})
+}
+
+atomic_load :: proc(b: ^Builder, type: types.ID, ptr: Value_ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{ptr})
+	return append_inst(b, Inst{kind = .Atomic_Load, type = type, args_start = start, args_len = n})
+}
+
+atomic_store :: proc(b: ^Builder, ptr, value: Value_ID) {
+	start, n := push_operands(b, []Value_ID{ptr, value})
+	_ = append_inst(b, Inst{kind = .Atomic_Store, args_start = start, args_len = n})
+}
+
+atomic_rmw :: proc(b: ^Builder, type: types.ID, op: Atomic_RMW_Op, ptr, value: Value_ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{ptr, value})
+	return append_inst(b, Inst{kind = .Atomic_RMW, type = type, op = u8(op), args_start = start, args_len = n})
+}
+
+atomic_cas :: proc(b: ^Builder, type: types.ID, ptr, expected, new: Value_ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{ptr, expected, new})
+	return append_inst(b, Inst{kind = .Atomic_CAS, type = type, args_start = start, args_len = n})
+}
+
+atomic_fence :: proc(b: ^Builder) {
+	_ = append_inst(b, Inst{kind = .Atomic_Fence})
 }
 
 // blit copies `size` bytes from the address `src` to the address `dst`.

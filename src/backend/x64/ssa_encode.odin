@@ -691,6 +691,13 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 	case .F16_To_F32_Bits, .F32_To_F16_Bits:
 		// The shared conversion helpers use most of the GP file.
 		gp = MASK_ALL_GP
+	case .Atomic_RMW:
+		// rax = value/result, rcx = address; the and/or/xor loop also uses
+		// rdx and r8.
+		gp = mgp(.RAX, .RCX, .RDX, .R8)
+	case .Atomic_CAS:
+		// rax = expected/result, rdx = new, rcx = address.
+		gp = mgp(.RAX, .RDX, .RCX)
 	case .Add, .Sub, .Adc, .Sbb, .IMul, .And, .Or, .Xor:
 		if inst.dst.kind == .GP {
 			gp = mgp(.RCX) // accumulator is the destination
@@ -1417,6 +1424,50 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			panic("ssa: thread-local global without a TLS offset")
 		}
 		emit_tls_addr(&s.tmp_pb, gi)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Atomic_RMW:
+		asz := int(types.size_of(s.tt, inst.type))
+		enc_load_gp(s, inst.a, .RCX)
+		enc_load_gp(s, inst.b, .RAX)
+		#partial switch ir.Atomic_RMW_Op(inst.op2) {
+		case .Add:
+			emit_lock_xadd_rcx(e, .RAX, asz)
+		case .Sub:
+			neg_r64(e, .RAX)
+			emit_lock_xadd_rcx(e, .RAX, asz)
+		case .Xchg:
+			emit_lock_xchg_mem_rcx(e, .RAX, asz)
+		case .And, .Or, .Xor:
+			// lock or/and/xor do not return the old value: a CAS loop.
+			mov_r64_r64(e, .R8, .RAX)
+			emit_load_int_from_mem_to_reg(e, kind, .RAX, .RCX, 0)
+			loop := enc_new_label(s)
+			enc_bind(s, loop)
+			mov_r64_r64(e, .RDX, .RAX)
+			#partial switch ir.Atomic_RMW_Op(inst.op2) {
+			case .And: and_r64_r64(e, .RDX, .R8)
+			case .Or:  or_r64_r64(e, .RDX, .R8)
+			case .Xor: xor_r64_r64(e, .RDX, .R8)
+			case:     panic("ssa: invalid atomic operation")
+			}
+			emit_lock_cmpxchg_mem_rcx(e, .RDX, asz)
+			enc_jcc(s, .NE, loop)
+		}
+		if is_int_scalar_kind(kind) {
+			emit_normalize_rax(e, kind)
+		}
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Atomic_CAS:
+		// expected is in RAX and new in RDX (the parallel group before this);
+		// cmpxchg leaves the old memory value in RAX either way.
+		asz := int(types.size_of(s.tt, inst.type))
+		enc_load_gp(s, inst.a, .RCX)
+		emit_lock_cmpxchg_mem_rcx(e, .RDX, asz)
+		if is_int_scalar_kind(kind) {
+			emit_normalize_rax(e, kind)
+		}
 		enc_store_gp(s, inst.dst, .RAX)
 
 	case .Map_Info_Addr:
