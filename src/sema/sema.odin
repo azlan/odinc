@@ -13312,6 +13312,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	if !check_named_return_defaults(c) {
 		c.ok = false
 	}
+	saved_in_defer_inst := c.in_defer
+	c.in_defer = 0
 	for &ast_stmt in decl.body {
 		saved_exp_inst_stmt := c.expected_type
 		cs, cs_ok := check_stmt(c, ast_stmt)
@@ -13323,6 +13325,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		}
 		append_fast(&c.procedure.stmts, cs)
 	}
+	c.in_defer = saved_in_defer_inst
 	if c.ok && c.procedure.return_type != types.VOID && len(c.procedure.returns) <= 1 && !sequence_always_returns(c.procedure.stmts[:]) {
 		diag.add(c.diags, decl.end_pos, "missing return statement in procedure '%s'", decl.name)
 		c.ok = false
@@ -27799,6 +27802,7 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 			case .Or_Continue:
 				diag.add(c.diags, e.pos, "'or_continue' cannot be used within a 'defer'")
 			}
+			c.ok = false
 		}
 		if e.kind != .Or_Return && e.name != "" {
 			if e.kind == .Or_Break && !find_label_in(c.break_labels, e.name) {
