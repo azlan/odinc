@@ -4088,6 +4088,28 @@ main :: proc() -> int {
 	return 42
 }`,
 	},
+	{
+		// Foreign (C) variadic calls: the variadic tail is flat, promoted
+		// (f32 -> f64) and classified by the C ABI with AL holding the SSE
+		// register count. snprintf's exact output pins the promotions down;
+		// the nine-int line spills arguments to the stack.
+		"foreign_variadic",
+		`package main
+foreign import libc "system:c"
+foreign libc {
+	snprintf :: proc(buf: [^]u8, size: uint, fmt: cstring, args: ..any) -> i32 ---
+}
+main :: proc() -> int {
+	buf: [128]u8
+	n := snprintf(&buf[0], 128, "%d %u %ld %s %c %.2f", 42, u32(7), i64(-3), cstring("hi"), 120, f32(2.5))
+	if n < 0 { return 1 }
+	if string(buf[:n]) != "42 7 -3 hi x 2.50" { return 2 }
+	m := snprintf(&buf[0], 128, "%d %d %d %d %d %d %d %d %d", 1, 2, 3, 4, 5, 6, 7, 8, 9)
+	if m < 0 { return 3 }
+	if string(buf[:m]) != "1 2 3 4 5 6 7 8 9" { return 4 }
+	return 42
+}`,
+	},
 }
 
 @(test)

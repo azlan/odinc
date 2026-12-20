@@ -69,6 +69,14 @@ Covered operations (one-word `Int` and `Float` value classes):
   scalar result, and multi-return calls through the hidden result-buffer
   pointer (the callee stores each result at `ir.multi_return_slot_offset` and
   returns void; `:=`, `=` and `return f()` forms are lowered);
+- foreign (C) variadic calls (`printf`, `snprintf`, ...): the variadic tail is
+  a flat list after the fixed parameters (a foreign `..T` parameter is not a
+  packed slice), lowered with the C default argument promotions (`f32` ->
+  `f64`; narrow integers are already canonical 64-bit sign/zero-extended
+  words, i.e. the promoted `int` in the low 32 bits) and classified by the
+  same SysV classifier; AL is set to the argument SSE-register count (at most
+  8) before the call. Pair/memory-class arguments in the tail (a `string`,
+  `any` or by-value aggregate) keep the direct emitter;
 - `Br`, `Cond_Br`, `Ret`, `Unreachable`; phis become edge copies with
   trampolines for conditional edges;
 - `Switch` lowering (integer, enum, string and boolean tags, range cases,
@@ -543,6 +551,49 @@ first) operand into the instruction's memory form; the fold count is reported
 as `folded reload(s)`.
 
 ## Evidence
+
+### M8.82 evidence
+
+**Foreign (C) variadic calls.**
+
+- The lowerer no longer rejects a variadic foreign callee (`foreign
+  variadic call to '%s'` is gone). A foreign `..T` parameter is not a packed
+  slice: sema keeps the variadic arguments flat after the fixed parameters
+  (`param_count` excludes the variadic one, `variadic_index` stays -1), so
+  they lower like ordinary arguments and the selector sees them as extra
+  arguments past `param_count`.
+- The lowering applies the C default argument promotions to the variadic
+  tail: `f32` becomes `f64` (`FPExt`). Narrow integers need no instruction:
+  an SSA value is canonical (sign- or zero-extended to 64 bits), which is
+  exactly the C promoted `int` in the low 32 bits, and the selector moves
+  the whole word.
+- The selector accepts `arg_count >= param_count` for a variadic foreign
+  callee, builds the classifier input from the fixed parameters' declared
+  types plus the lowered value types of the tail (already promoted), and
+  emits `mov eax, <xmm count>` (clamped to 8) right before the call: SysV
+  requires AL to hold the number of vector registers used by a variadic
+  call, and the direct emitter does the same. RAX is not an argument
+  register and is dead at that point (the call clobbers it).
+- Shapes that stay on the direct emitter: pair/memory-class variadic
+  arguments (a `string`, `any` or by-value aggregate in the tail - the
+  existing foreign-argument restriction), indirect variadic calls, and
+  `f16` varargs (no promotion, exactly like the direct emitter).
+
+**Tests.** `tests/e2e.sh`: `foreign_variadic_snprintf` (direct) and
+`foreign_variadic_snprintf_ssa` build the same program - `snprintf` with
+`%d %u %ld %s %c %.2f` over mixed integer/float arguments (the `f32` must
+arrive as a double) and a nine-integer line (stack arguments) - and require
+exit 42; `foreign_variadic_printf_ssa` prints through `printf`.
+`src/ir/lower_test.odin`: the PAIR_CASES program `foreign_variadic` builds
+the snprintf program with the direct emitter and with the SSA backend under
+both allocators, comparing exits.
+
+**Validation.** `tests/run.sh`: every unit package green (`src/ir` 38/38,
+`src/backend/x64` 89/89) except the paused LLVM backend's pre-existing shift
+type-width failure, the native spike ok, e2e 1064 passed / 1 failed - the
+known load-flaky bst 150 ms timing gate (188 ms with the unit suites
+running concurrently), unrelated to this change - and the export-data
+differential and cache checks ok.
 
 ### Over-aligned frames evidence
 

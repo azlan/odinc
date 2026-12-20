@@ -1373,6 +1373,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	callee_name := "<indirect>"
 	has_ctx := false
 	is_foreign := false
+	variadic_foreign := false
 	ret_type := types.VOID
 	param_count := 0
 	arg_types: []types.ID
@@ -1391,10 +1392,9 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		is_foreign = callee.is_foreign
-		if is_foreign && callee.is_variadic {
-			sel_fail(s, "foreign variadic call")
-			return
-		}
+		// A variadic C callee takes the extra arguments flat, after the fixed
+		// parameters (the lowerer keeps them that way and promotes them).
+		variadic_foreign = is_foreign && callee.is_variadic
 		if len(callee.returns) > 1 && !has_out {
 			sel_fail(s, "call with multiple results")
 			return
@@ -1403,11 +1403,6 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		has_ctx = callee.has_context
 		ret_type = callee.return_type
 		param_count = callee.param_count
-		arg_types = make([]types.ID, param_count)
-		arg_types_owned = true
-		for i in 0 ..< param_count {
-			arg_types[i] = callee.locals[i].type
-		}
 		append(&s.mir.calls, callee_idx)
 	} else {
 		cty := s.fn.values[int(callee_v)].type
@@ -1437,9 +1432,23 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	// A context-taking callee gets one extra IR argument at the end: the
 	// address of the caller's context local.
 	arg_count := len(args) - arg_base - (1 if has_ctx else 0)
-	if arg_count != param_count {
+	if arg_count < param_count || (arg_count != param_count && !variadic_foreign) {
 		sel_fail(s, "call argument count mismatch")
 		return
+	}
+	if callee_idx >= 0 {
+		// The fixed parameters take their declared types; the variadic tail
+		// of a C call is classified from the lowered value types (already
+		// carrying the default argument promotions).
+		callee := &s.m.program.procs[callee_idx]
+		arg_types = make([]types.ID, arg_count)
+		arg_types_owned = true
+		for i in 0 ..< param_count {
+			arg_types[i] = callee.locals[i].type
+		}
+		for i in param_count ..< arg_count {
+			arg_types[i] = s.fn.values[int(args[arg_base + i])].type
+		}
 	}
 	layout := classify_arguments(s.tt, ret_type, has_out, arg_types, has_ctx, is_foreign)
 	defer delete(layout.locations)
@@ -1664,6 +1673,31 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(ARG_REGS[layout.context_reg]), a = m_vreg(ctx_v), par = par})
+	}
+	if variadic_foreign {
+		// SysV AMD64: for a variadic C call AL holds the number of vector
+		// registers used by the arguments (an upper bound - the callee may
+		// spill all of XMM0-XMM7 - clamped to 8). RAX is not an argument
+		// register, and nothing is live in it here: the call clobbers it.
+		xmm_used := 0
+		for loc in layout.locations {
+			if loc.kind != .Register {
+				continue
+			}
+			if loc.float_reg {
+				xmm_used += 1
+			} else {
+				for w in 0 ..< loc.words {
+					if loc.word_is_float[w] {
+						xmm_used += 1
+					}
+				}
+			}
+		}
+		if xmm_used > 8 {
+			xmm_used = 8
+		}
+		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.U32, dst = m_gp(.RAX), imm = i64(xmm_used)})
 	}
 	if callee_idx >= 0 {
 		m_emit(s.mir, M_Instr{op = .Call, imm = i64(callee_idx)})

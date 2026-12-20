@@ -7993,6 +7993,19 @@ lower_min_max_step :: proc(l: ^Lowerer, e: ^checked.Expr, best, v: Value_ID, is_
 	return select_value(&l.b, e.type, cond, v, best)
 }
 
+// promote_variadic_arg applies the C default argument promotions to one
+// argument of a foreign variadic call: a float is passed as a double.
+// Narrow integers need no instruction: an SSA value is kept in its canonical
+// 64-bit form (sign- or zero-extended to its type), which already is the
+// promoted `int` value in the low 32 bits.
+@(private)
+promote_variadic_arg :: proc(l: ^Lowerer, v: Value_ID, t: types.ID) -> Value_ID {
+	if types.kind_of(l.tt, t) == .F32 {
+		return convert_value(l, v, t, types.F64)
+	}
+	return v
+}
+
 @(private)
 lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	// A call through a procedure value has no checked callee: its signature
@@ -8009,6 +8022,10 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	ret_types: []types.ID
 	ret_types_owned := false
 	has_context := false
+	// First argument index of a foreign variadic call's variadic part: the
+	// C callee takes them flat, after its fixed parameters (a foreign
+	// `..any` parameter is not packed into a slice, unlike an Odin one).
+	variadic_from := -1
 	if indirect {
 		pd := types.proc_data(l.tt, e.left.type)
 		if pd.is_variadic {
@@ -8021,10 +8038,11 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		callee := &l.program.procs[e.callee]
 		if callee.is_foreign {
 			// A C call: no context, the platform ABI. The selector rejects
-			// the shapes it cannot encode (variadic, aggregates, f16).
+			// the shapes it cannot encode (aggregates, f16). A variadic C
+			// callee takes its extra arguments flat, after the fixed ones,
+			// with the C default argument promotions.
 			if callee.is_variadic {
-				lower_failf(l, "foreign variadic call to '%s'", callee.name)
-				return INVALID_VALUE
+				variadic_from = callee.param_count
 			}
 		} else if len(callee.name) >= 10 && callee.name[:10] == "__builtin$" {
 			// Compiler builtins are expanded inline at the call site by the direct
@@ -8064,10 +8082,17 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	args := make([]Value_ID, n_args)
 	defer delete(args)
 	for a, i in e.args {
-		args[i] = lower_arg(l, a)
+		v := lower_arg(l, a)
 		if l.failed {
 			return INVALID_VALUE
 		}
+		if variadic_from >= 0 && i >= variadic_from {
+			v = promote_variadic_arg(l, v, a.type)
+			if l.failed {
+				return INVALID_VALUE
+			}
+		}
+		args[i] = v
 	}
 	if has_context {
 		// The context is passed as the address of the caller's context local

@@ -3644,6 +3644,53 @@ main :: proc() -> int {
 	return 53
 }'
 
+# C variadic calls: the variadic tail is passed flat with the default argument
+# promotions (f32 -> f64) and AL holds the vector-register count. The program
+# checks snprintf's exact output, so a wrong promotion or a missing AL fails it.
+build_and_run foreign_variadic_snprintf 42 'package main
+import "core:c"
+foreign import libc "system:c"
+foreign libc {
+	snprintf :: proc(buf: [^]u8, size: uint, fmt: cstring, args: ..any) -> i32 ---
+}
+main :: proc() -> int {
+	buf: [128]u8
+	n := snprintf(&buf[0], 128, "%d %u %ld %s %c %.2f", 42, u32(7), i64(-3), cstring("hi"), 120, f32(2.5))
+	if n < 0 { return 1 }
+	if string(buf[:n]) != "42 7 -3 hi x 2.50" { return 2 }
+	m := snprintf(&buf[0], 128, "%d %d %d %d %d %d %d %d %d", 1, 2, 3, 4, 5, 6, 7, 8, 9)
+	if m < 0 { return 3 }
+	if string(buf[:m]) != "1 2 3 4 5 6 7 8 9" { return 4 }
+	return 42
+}'
+
+build_and_run_ssa foreign_variadic_snprintf_ssa 42 'package main
+import "core:c"
+foreign import libc "system:c"
+foreign libc {
+	snprintf :: proc(buf: [^]u8, size: uint, fmt: cstring, args: ..any) -> i32 ---
+}
+main :: proc() -> int {
+	buf: [128]u8
+	n := snprintf(&buf[0], 128, "%d %u %ld %s %c %.2f", 42, u32(7), i64(-3), cstring("hi"), 120, f32(2.5))
+	if n < 0 { return 1 }
+	if string(buf[:n]) != "42 7 -3 hi x 2.50" { return 2 }
+	m := snprintf(&buf[0], 128, "%d %d %d %d %d %d %d %d %d", 1, 2, 3, 4, 5, 6, 7, 8, 9)
+	if m < 0 { return 3 }
+	if string(buf[:m]) != "1 2 3 4 5 6 7 8 9" { return 4 }
+	return 42
+}'
+
+build_and_run_ssa foreign_variadic_printf_ssa 42 'package main
+foreign import libc "system:c"
+foreign libc {
+	printf :: proc(fmt: cstring, args: ..any) -> i32 ---
+}
+main :: proc() -> int {
+	printf("x = %d\n", 42)
+	return 42
+}'
+
 build_and_run_ssa f16_scalar_ops_ssa 42 'package main
 main :: proc() -> int {
 	a: f16 = 6.0
