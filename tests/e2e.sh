@@ -15636,6 +15636,7 @@ main :: proc() -> int {
 # Array-backed wide bit_sets: MEMORY-class ABI (stack params, sret returns),
 # per-lane binary ops, subset ordering, and card() through the generic path.
 build_and_run wide_bit_set_ops_and_card 0 'package main
+import "core:fmt"
 E :: enum u8 { A, B, C, D, E, F, G, H }
 BS :: bit_set[E; [4]u64]
 ident :: proc(s: BS) -> BS { return s }
@@ -15653,5 +15654,6 @@ main :: proc() -> int {
 	if card(a) != 1 { return 8 }
 	s |= {.B}
 	if transmute([4]u64)s != ([4]u64{0b1011, 0, 0, 0}) { return 9 }
+	fmt.println("ok")
 	return 0
 }'
