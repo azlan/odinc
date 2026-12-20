@@ -604,6 +604,9 @@ Const_Env :: struct {
 	enum_scope_members: []Enum_Member_Info,
 	expected_type: types.ID,
 	ast_file: ^ast.File,
+	// Foreign import aliases of the file (alias -> library spec): a constant
+	// may alias one (`lib :: lib_`).
+	foreign_lib_aliases: map[string]string,
 	// Indexes over ast_file.procs, rebuilt when the file changes.
 	ast_proc_by_name:          map[string]int,
 	ast_proc_by_base_nonpoly:  map[string]int,
@@ -4948,6 +4951,13 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			}
 			if e.name == "intrinsics" || e.name == "builtin" {
 				return {}, false
+			}
+			if env.foreign_lib_aliases != nil {
+				if spec_fa, ok_fa := env.foreign_lib_aliases[e.name]; ok_fa {
+					// A foreign import name is an entity: as a constant it is
+					// the library spec text (`lib :: lib_`).
+					return Const_Value{type = types.STRING, string_bytes = transmute([]u8)spec_fa}, true
+				}
 			}
 			diag.add(env.diags, e.pos, "'%s' is not a compile-time constant", e.name)
 			return {}, false
@@ -32763,6 +32773,21 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 						filled[next_pos + sj] = true
 					}
 					next_pos += spread_cnt
+				} else if spread_cnt > 1 && internal_variadic && next_pos <= callee.variadic_index {
+					// A multi-value call argument fills the remaining fixed
+					// parameters and spills into the variadic part
+					// (`printf(join({}))`).
+					targets[ai] = next_pos
+					spread_counts[ai] = spread_cnt
+					for sj in 0 ..< spread_cnt {
+						if next_pos + sj < param_count {
+							filled[next_pos + sj] = true
+						}
+					}
+					next_pos += spread_cnt
+					if next_pos > param_count {
+						next_pos = param_count
+					}
 				} else if next_pos < param_count && !(internal_variadic && next_pos >= callee.variadic_index) {
 					targets[ai] = next_pos
 					filled[next_pos] = true
@@ -32868,27 +32893,42 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 			if checked_arg == nil {
 				return nil
 			}
-			if spread_counts[ai] > 1 && ti >= 0 && ti < param_count {
+			if spread_counts[ai] > 1 && ti >= 0 {
 				cnt_sp := call_return_count(c, checked_arg)
 				if cnt_sp != spread_counts[ai] {
 					diag.add(c.diags, arg.pos, "procedure call returns %d value(s), but %d argument(s) remain", cnt_sp, spread_counts[ai])
 					return nil
 				}
 				for sj in 0 ..< cnt_sp {
-					pt_sp := callee.locals[ti + sj].type
-					rt_sp := call_return_type_at(c, checked_arg, sj)
-					mr_node := new_expr(c)
-					mr_node.kind = .Multi_Result
-					mr_node.pos = arg.pos
-					mr_node.left = checked_arg
-					mr_node.or_index = sj
-					mr_node.type = rt_sp
-					if !coerce_expr(c, mr_node, pt_sp) {
-						diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 1 + sj, e.name, type_name(&c.program.types, rt_sp), type_name(&c.program.types, pt_sp))
-						return nil
+					if ti + sj < param_count && !(internal_variadic && ti + sj == callee.variadic_index) {
+						pt_sp := callee.locals[ti + sj].type
+						rt_sp := call_return_type_at(c, checked_arg, sj)
+						mr_node := new_expr(c)
+						mr_node.kind = .Multi_Result
+						mr_node.pos = arg.pos
+						mr_node.left = checked_arg
+						mr_node.or_index = sj
+						mr_node.type = rt_sp
+						if !coerce_expr(c, mr_node, pt_sp) {
+							diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 1 + sj, e.name, type_name(&c.program.types, rt_sp), type_name(&c.program.types, pt_sp))
+							return nil
+						}
+						mr_node.type = pt_sp
+						out.args[ti + sj] = mr_node
+					} else if internal_variadic {
+						rt_v := call_return_type_at(c, checked_arg, sj)
+						mr_v := new_expr(c)
+						mr_v.kind = .Multi_Result
+						mr_v.pos = arg.pos
+						mr_v.left = checked_arg
+						mr_v.or_index = sj
+						mr_v.type = rt_v
+						if !coerce_expr(c, mr_v, callee.variadic_elem) {
+							diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has type %s, expected %s", ai + 1, e.name, type_name(&c.program.types, rt_v), type_name(&c.program.types, callee.variadic_elem))
+							return nil
+						}
+						append_fast(&pack_extras, mr_v)
 					}
-					mr_node.type = pt_sp
-					out.args[ti + sj] = mr_node
 				}
 				continue
 			}
@@ -40112,6 +40152,13 @@ types.add_alias(&program.types, cd.name, tid)
 	const_env.diags = diags
 	const_env.tt = &program.types
 	const_env.ast_file = file
+	const_env.foreign_lib_aliases = make(map[string]string, len(file.foreign_libs))
+	defer delete(const_env.foreign_lib_aliases)
+	for &fl_fa in file.foreign_libs {
+		if fl_fa.alias != "" {
+			const_env.foreign_lib_aliases[fl_fa.alias] = fl_fa.spec
+		}
+	}
 	defer delete(const_env.entries)
 	defer {
 		for &grp_ng2 in const_env.when_nested_groups {
