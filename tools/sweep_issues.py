@@ -384,6 +384,11 @@ def sweep_one(ctx, name):
     if ctx.rebuild or not src.exists():
         shutil.rmtree(wd, ignore_errors=True)
         shutil.copytree(src_dir, src)
+    # The merge tool writes a synthetic main even when every file was
+    # filtered; remember that outcome so a reused work dir stays SKIP.
+    filtered_marker = wd / 'filtered'
+    if filtered_marker.exists():
+        return (name, '-', 'SKIP', 'all files filtered for linux/amd64')
     merged = src / 'merged.odin'
     if ctx.rebuild or not merged.exists():
         txt = '\n'.join(f.read_text() for f in odin_files)
@@ -396,6 +401,8 @@ def sweep_one(ctx, name):
         if p.returncode != 0:
             return (name, '-', 'SKIP', 'merge failed: ' + p.stderr.strip()[:150])
         if 'files=0' in p.stdout:
+            merged.unlink(missing_ok=True)
+            filtered_marker.write_text('')
             return (name, '-', 'SKIP', 'all files filtered for linux/amd64')
     mtxt = merged.read_text()
     no_main = 'main :: proc() {\n\tfailed := 0' not in mtxt
