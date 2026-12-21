@@ -12839,6 +12839,28 @@ main :: proc() -> int {
 	return 42
 }`,
 	},
+	{
+		// A multi-result call returned from a procedure whose declared
+		// results need a conversion (M8.179): `inner` returns an enum
+		// error and `outer` declares a union. The result buffer is laid
+		// out by the callee's types, so each slot must be read with the
+		// source type and converted into the destination slot; a raw
+		// destination-sized copy reads the union tag out of the next
+		// source slot (here the padding zero, making the union nil).
+		"multi_return_slot_conversion",
+		`package main
+E :: enum u32 { A = 3 }
+U :: union { E, i32 }
+inner :: #force_no_inline proc() -> (E, i32) { return .A, 0 }
+outer :: #force_no_inline proc() -> (u: U, pad: i32) { return inner() }
+main :: proc() -> int {
+	u, pad := outer()
+	if pad != 0 { return 1 }
+	if u == nil { return 2 }
+	if v, ok := u.(E); !ok || v != .A { return 3 }
+	return 42
+}`,
+	},
 }
 
 // PAIR_SSA_ONLY lists PAIR cases whose direct-emitter reference is

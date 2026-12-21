@@ -12646,21 +12646,32 @@ lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		if l.failed {
 			return
 		}
-		cursor := 0
-		for r in returns {
-			off := multi_return_slot_offset(l.tt, r.type, &cursor)
-			src := field_ptr(&l.b, buf, off, types.add_pointer(l.tt, r.type))
-			dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
-			if value_class(l.tt, r.type) == .Mem {
-				// Aggregate result: the buffer slot holds the object itself.
-				sz := types.size_of(l.tt, r.type)
-				if sz > 0 {
-					blit(&l.b, dst, src, i64(sz))
-				}
-				continue
+		src_types, src_owned := multi_call_result_types(l, stmt.exprs[0])
+		defer if src_owned {
+			delete(src_types)
+		}
+		// The result buffer is laid out by the callee's result types, which
+		// need not match the declared returns (an `Allocator_Error` result
+		// returned as an `os.Error` union): walk the source slots with the
+		// source cursor and convert each one into its destination slot.
+		if len(src_types) < len(returns) {
+			lower_failf(l, "multi-return call result count mismatch (%d result slot(s), %d result(s))", len(returns), len(src_types))
+			return
+		}
+		src_cursor := 0
+		dst_cursor := 0
+		for r, i in returns {
+			src_off := multi_return_slot_offset(l.tt, src_types[i], &src_cursor)
+			dst_off := multi_return_slot_offset(l.tt, r.type, &dst_cursor)
+			src := slot_value(l, buf, src_off, src_types[i])
+			if l.failed {
+				return
 			}
-			v := load(&l.b, src, r.type)
-			store(&l.b, dst, v)
+			dst := field_ptr(&l.b, l.multi_out, dst_off, types.add_pointer(l.tt, r.type))
+			lower_store_multi_slot(l, src, src_types[i], r.type, dst)
+			if l.failed {
+				return
+			}
 		}
 		return
 	}
