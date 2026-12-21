@@ -122,3 +122,15 @@ the remaining shapes.
   no procedure text at all (the backend lowers them from name and signature).
 - A pruned image is stored in its own whole-program key space, never the full
   build's.
+- The "a pruned package declares this unresolved call name" test is a
+  heuristic over a union of names, not a proof: a plain builtin call
+  (`make`, `len`, `delete`, ...) or a conversion into a pruned package's type
+  is lowered identically with or without the package's AST, so it never marks
+  the interface incomplete (the conversion branch resolves its target from the
+  type payload). Any other unresolved name stays a retry.
+- For builds, the remaining structural-edit blocker is the package emission
+  store, not the payload: `pkg_proc_cacheable` rejects procedures with
+  unclassifiable relocations or helper fixups, and a pruned build that reaches
+  one aborts by design and retries from source (measured on bst: 624 rejected
+  procedures across 24 packages). Closing that is the Phase 4 work above; the
+  `check` path, which has no emission, completes pruned.
