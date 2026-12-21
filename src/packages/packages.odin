@@ -232,8 +232,11 @@ Fingerprint_Precheck :: struct {
 }
 
 Manifest_Paths :: struct {
-	files: [dynamic]string,
-	dirs:  [dynamic]string,
+	files:  [dynamic]string,
+	dirs:   [dynamic]string,
+	// Paths whose bytes are baked into the image but are not source (#load
+	// targets): the image cache validates them by stat only.
+	strict: [dynamic]string,
 }
 
 // Prune_Dep is one direct import of a pruned package: the alias as written in

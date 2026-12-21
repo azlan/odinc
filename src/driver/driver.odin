@@ -1346,7 +1346,11 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		}
 		if cache_fast_hit(&cc) {
 			if show_timings {
-				fmt.eprintfln("timings: cache hit")
+				if cc.hit_code_identity {
+					fmt.eprintfln("timings: cache hit (code identity)")
+				} else {
+					fmt.eprintfln("timings: cache hit")
+				}
 				fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_total0, time.tick_now())))
 			}
 			return true
@@ -1462,8 +1466,8 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		load_files, load_dirs := collect_load_targets(ast_file)
 		for lf in load_files {
 			found := false
-			for ef in manifest_paths.files { if ef == lf { found = true; break } }
-			if !found { append(&manifest_paths.files, strings.clone(lf, context.allocator)) }
+			for ef in manifest_paths.strict { if ef == lf { found = true; break } }
+			if !found { append(&manifest_paths.strict, strings.clone(lf, context.allocator)) }
 		}
 		for ld in load_dirs {
 			found := false
@@ -1474,11 +1478,17 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		delete(load_dirs)
 	}
 	if cc.hit {
-		if cache_on {
+		// An exact hit already matches the manifest; an identity hit has stale
+		// stats behind it, so refresh them.
+		if cache_on && cc.hit_code_identity {
 			cache_write_manifest(&cc, manifest_ptr)
 		}
 		if show_timings {
-			fmt.eprintfln("timings: cache hit")
+			if cc.hit_code_identity {
+				fmt.eprintfln("timings: cache hit (code identity)")
+			} else {
+				fmt.eprintfln("timings: cache hit")
+			}
 			fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_total0, time.tick_now())))
 		}
 		return true
@@ -1688,7 +1698,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		if new_ast != nil {
 			skel_now := fp_with_flattened_loads(hash_file_skeleton(new_ast, main_counts_before), ast_file)
 			t_sl0 := time.tick_now()
-			session_entry = session_persist_load(abs_src, cc.compiler_fp, test_mode, loaded.imports_fp, skel_now, main_counts_before.procs)
+			session_entry = session_persist_load(abs_src, cc.compiler_fp, test_mode, loaded.imports_fp, skel_now, main_counts_before.procs, &loaded)
 			if show_timings {
 				fmt.eprintfln("timings: session entry load %.1f ms", time.duration_milliseconds(time.tick_diff(t_sl0, time.tick_now())))
 			}

@@ -2,6 +2,7 @@ package driver
 
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:time"
 import "core:sys/linux"
@@ -15,8 +16,12 @@ CACHE_FORMAT_VERSION :: "odinc-cache-v3"
 @(private)
 CACHE_HEADER_SIZE :: 32
 
+// Manifest v3 adds the comment-insensitive code identity of the main text and
+// of every source file, plus a strict (stat-only) section for #load targets.
+// magic(8) + content key(16) + main content hash(16) + main code identity(16)
+// + file count(4) + dir count(4) + strict count(4) + reserved(4)
 @(private)
-MANIFEST_HEADER_SIZE :: 48
+MANIFEST_HEADER_SIZE :: 72
 
 @(private)
 Cache_Context :: struct {
@@ -25,9 +30,17 @@ Cache_Context :: struct {
 	compiler_fp:  packages.Fingerprint,
 	context_key:  packages.Fingerprint,
 	main_hash:    packages.Fingerprint,
+	// Comment-insensitive identity of the main text, computed on demand
+	// (only when the stored content hash differs).
+	main_code:    packages.Fingerprint,
+	main_code_ok: bool,
+	main_text:    string,
 	seed_fp:      packages.Fingerprint,
 	key:          packages.Fingerprint,
 	hit:          bool,
+	// Set when the manifest matched by code identity rather than by exact
+	// content/stat (diagnostics and tests).
+	hit_code_identity: bool,
 }
 
 @(private)
@@ -274,6 +287,7 @@ compiler_fingerprint :: proc() -> packages.Fingerprint {
 @(private)
 cache_prepare_context_known :: proc(cc: ^Cache_Context, src_path, text: string, test_mode: bool, compiler_fp: packages.Fingerprint) {
 	cc.compiler_fp = compiler_fp
+	cc.main_text = text
 	cc.context_key = compiler_fp
 	flag: [1]u8
 	flag[0] = 1 if test_mode else 0
@@ -360,18 +374,78 @@ write_image_output :: proc(cc: ^Cache_Context, data: []u8) -> bool {
 	return true
 }
 
+// main_code_identity is the comment-insensitive identity of the main text,
+// computed once on demand (the exact content hash is tried first).
 @(private)
-manifest_validate :: proc(key: packages.Fingerprint, main_hash: packages.Fingerprint) -> (packages.Fingerprint, bool) {
-	dir := cache_dir()
-	path := manifest_path(dir, key)
-	buf, err := os.read_entire_file(path, context.allocator)
+main_code_identity :: proc(cc: ^Cache_Context) -> (packages.Fingerprint, bool) {
+	if !cc.main_code_ok {
+		fp, ok := code_identity_text(cc.main_text)
+		if !ok {
+			return {}, false
+		}
+		cc.main_code = fp
+		cc.main_code_ok = true
+	}
+	return cc.main_code, true
+}
+
+@(private)
+manifest_read_meta :: proc(buf: []u8, pos: int) -> (meta: File_Meta) {
+	meta = File_Meta{
+		size       = read_u64_le(buf, pos),
+		mtime_sec  = read_u64_le(buf, pos + 8),
+		mtime_nsec = read_u64_le(buf, pos + 16),
+		ctime_sec  = read_u64_le(buf, pos + 24),
+		ctime_nsec = read_u64_le(buf, pos + 32),
+		inode      = read_u64_le(buf, pos + 40),
+	}
+	return
+}
+
+// dir_listing_fp fingerprints a directory's entry names (sorted, every entry,
+// not only .odin files): a directory is part of the cached program's identity
+// because adding or removing a file there can change what is loaded, and a
+// data directory (#load_directory) has no other identity at all. Names, not
+// stats: an editor's rename-save updates the directory mtime without changing
+// the listing, and that must not invalidate the image.
+@(private)
+dir_listing_fp :: proc(path: string) -> (packages.Fingerprint, bool) {
+	fis, err := os.read_all_directory_by_path(path, context.allocator)
 	if err != nil {
 		return {}, false
 	}
-	if len(buf) < MANIFEST_HEADER_SIZE {
+	defer os.file_info_slice_delete(fis, context.allocator)
+	names := make([]string, len(fis))
+	defer delete(names)
+	for fi, i in fis {
+		names[i] = fi.name
+	}
+	slice.sort(names)
+	fp := packages.fingerprint_new()
+	for n in names {
+		packages.fingerprint_add_string(&fp, n)
+	}
+	return fp, true
+}
+
+// manifest_validate checks the manifest for this context and returns the
+// content key of the image it describes. The main text and every source file
+// are matched by exact content first (a stat match needs no read); a mismatch
+// is accepted when the code identity (comments/whitespace ignored) still
+// matches. #load targets are always matched by stat: their bytes are baked
+// into the image and there is no identity that could tell an irrelevant edit
+// from a relevant one. Directories are matched by stat, then by entry-name
+// listing.
+@(private)
+manifest_validate :: proc(cc: ^Cache_Context) -> (packages.Fingerprint, bool) {
+	dir := cache_dir()
+	path := manifest_path(dir, cc.context_key)
+	buf, err := os.read_entire_file(path, context.allocator)
+	defer delete(buf)
+	if err != nil || len(buf) < MANIFEST_HEADER_SIZE {
 		return {}, false
 	}
-	magic := [8]u8{'O', 'D', 'I', 'N', 'C', 'M', '0', '2'}
+	magic := [8]u8{'O', 'D', 'I', 'N', 'C', 'M', '0', '3'}
 	for i in 0 ..< 8 {
 		if buf[i] != magic[i] {
 			return {}, false
@@ -381,11 +455,19 @@ manifest_validate :: proc(key: packages.Fingerprint, main_hash: packages.Fingerp
 	content_key.a = read_u64_le(buf, 8)
 	content_key.b = read_u64_le(buf, 16)
 	stored_main := packages.Fingerprint{a = read_u64_le(buf, 24), b = read_u64_le(buf, 32)}
-	if stored_main.a != main_hash.a || stored_main.b != main_hash.b {
+	main_ok := stored_main.a == cc.main_hash.a && stored_main.b == cc.main_hash.b
+	if !main_ok {
+		stored_main_code := packages.Fingerprint{a = read_u64_le(buf, 40), b = read_u64_le(buf, 48)}
+		code, code_ok := main_code_identity(cc)
+		main_ok = code_ok && code.a == stored_main_code.a && code.b == stored_main_code.b
+		cc.hit_code_identity = main_ok
+	}
+	if !main_ok {
 		return {}, false
 	}
-	file_count := int(read_u32_le(buf, 40))
-	dir_count := int(read_u32_le(buf, 44))
+	file_count := int(read_u32_le(buf, 56))
+	dir_count := int(read_u32_le(buf, 60))
+	strict_count := int(read_u32_le(buf, 64))
 	pos := MANIFEST_HEADER_SIZE
 	for i in 0 ..< file_count {
 		if pos + 4 > len(buf) {
@@ -393,47 +475,57 @@ manifest_validate :: proc(key: packages.Fingerprint, main_hash: packages.Fingerp
 		}
 		plen := int(read_u32_le(buf, pos))
 		pos += 4
-		if plen <= 0 || pos + plen + 48 > len(buf) {
+		if plen <= 0 || pos + plen + 48 + 16 > len(buf) {
 			return {}, false
 		}
 		path_str := string(buf[pos:pos + plen])
 		pos += plen
-		stored := File_Meta{
-			size       = read_u64_le(buf, pos),
-			mtime_sec  = read_u64_le(buf, pos + 8),
-			mtime_nsec = read_u64_le(buf, pos + 16),
-			ctime_sec  = read_u64_le(buf, pos + 24),
-			ctime_nsec = read_u64_le(buf, pos + 32),
-			inode      = read_u64_le(buf, pos + 40),
-		}
+		stored := manifest_read_meta(buf, pos)
 		pos += 48
+		stored_code := packages.Fingerprint{a = read_u64_le(buf, pos), b = read_u64_le(buf, pos + 8)}
+		pos += 16
 		meta, ok := fast_stat(path_str)
-		if !ok || !meta_matches_file(meta, stored) {
+		if ok && meta_matches_file(meta, stored) {
+			continue
+		}
+		// The file changed (or moved): comments and whitespace are the only
+		// edits the cached image tolerates.
+		code, code_ok := code_identity_file(path_str)
+		if !code_ok || code.a != stored_code.a || code.b != stored_code.b {
 			return {}, false
 		}
+		cc.hit_code_identity = true
 	}
-	for i in 0 ..< dir_count {
+	for i in 0 ..< dir_count + strict_count {
 		if pos + 4 > len(buf) {
 			return {}, false
 		}
 		plen := int(read_u32_le(buf, pos))
 		pos += 4
-		if plen <= 0 || pos + plen + 48 > len(buf) {
+		is_dir := i < dir_count
+		if plen <= 0 || pos + plen + 48 + (16 if is_dir else 0) > len(buf) {
 			return {}, false
 		}
 		path_str := string(buf[pos:pos + plen])
 		pos += plen
-		stored := File_Meta{
-			size       = read_u64_le(buf, pos),
-			mtime_sec  = read_u64_le(buf, pos + 8),
-			mtime_nsec = read_u64_le(buf, pos + 16),
-			ctime_sec  = read_u64_le(buf, pos + 24),
-			ctime_nsec = read_u64_le(buf, pos + 32),
-			inode      = read_u64_le(buf, pos + 40),
-		}
+		stored := manifest_read_meta(buf, pos)
 		pos += 48
 		meta, ok := fast_stat(path_str)
-		if !ok || !meta_matches_dir(meta, stored) {
+		if is_dir {
+			stored_listing := packages.Fingerprint{a = read_u64_le(buf, pos), b = read_u64_le(buf, pos + 8)}
+			pos += 16
+			if ok && meta_matches_dir(meta, stored) {
+				continue
+			}
+			// The directory moved (an editor's rename-save touches its
+			// mtime): the listing decides, not the stat.
+			listing, list_ok := dir_listing_fp(path_str)
+			if !list_ok || listing.a != stored_listing.a || listing.b != stored_listing.b {
+				return {}, false
+			}
+			continue
+		}
+		if !ok || !meta_matches_file(meta, stored) {
 			return {}, false
 		}
 	}
@@ -446,7 +538,7 @@ manifest_validate :: proc(key: packages.Fingerprint, main_hash: packages.Fingerp
 @(private)
 cache_fast_hit :: proc(cc: ^Cache_Context) -> bool {
 	dir := cache_dir()
-	content_key, ok := manifest_validate(cc.context_key, cc.main_hash)
+	content_key, ok := manifest_validate(cc)
 	if !ok {
 		return false
 	}
@@ -469,7 +561,7 @@ cache_precheck :: proc(user_data: rawptr, fp: packages.Fingerprint) -> bool {
 	// not source imports): vet the hit against the manifest metas, which
 	// stat every registered file including load targets, like the
 	// fast-hit path does.
-	if _, ok := manifest_validate(cc.context_key, cc.main_hash); !ok {
+	if _, ok := manifest_validate(cc); !ok {
 		return false
 	}
 	data, ok := cache_try_load(cc, fp)
@@ -526,52 +618,171 @@ write_meta_entry :: proc(buf: []u8, pos: int, path: string, meta: File_Meta) -> 
 }
 
 @(private)
-manifest_write :: proc(context_key: packages.Fingerprint, content_key: packages.Fingerprint, main_hash: packages.Fingerprint, paths: ^packages.Manifest_Paths) {
+Manifest_Code_Record :: struct {
+	path: string,
+	meta: File_Meta,
+	code: packages.Fingerprint,
+}
+
+// manifest_prev_code_records reads the source-file records of the previous
+// manifest for this context (path views into the returned buffer plus their
+// code identities). manifest_write reuses them for files whose stat is
+// unchanged, so a rebuild only tokenizes the files that actually changed.
+// Both returned values are empty when there is no readable manifest.
+@(private)
+manifest_prev_code_records :: proc(context_key: packages.Fingerprint) -> (buf: []u8, records: []Manifest_Code_Record) {
+	dir := cache_dir()
+	path := manifest_path(dir, context_key)
+	data, err := os.read_entire_file(path, context.allocator)
+	if err != nil || len(data) < MANIFEST_HEADER_SIZE {
+		return nil, nil
+	}
+	magic := [8]u8{'O', 'D', 'I', 'N', 'C', 'M', '0', '3'}
+	for i in 0 ..< 8 {
+		if data[i] != magic[i] {
+			delete(data)
+			return nil, nil
+		}
+	}
+	file_count := int(read_u32_le(data, 56))
+	if file_count < 0 || file_count > len(data) {
+		delete(data)
+		return nil, nil
+	}
+	out := make([]Manifest_Code_Record, file_count)
+	pos := MANIFEST_HEADER_SIZE
+	for i in 0 ..< file_count {
+		if pos + 4 > len(data) {
+			delete(out)
+			delete(data)
+			return nil, nil
+		}
+		plen := int(read_u32_le(data, pos))
+		pos += 4
+		if plen <= 0 || pos + plen + 48 + 16 > len(data) {
+			delete(out)
+			delete(data)
+			return nil, nil
+		}
+		out[i].path = string(data[pos:pos + plen])
+		pos += plen
+		out[i].meta = manifest_read_meta(data, pos)
+		pos += 48
+		out[i].code.a = read_u64_le(data, pos)
+		out[i].code.b = read_u64_le(data, pos + 8)
+		pos += 16
+	}
+	return data, out
+}
+
+@(private)
+manifest_write :: proc(context_key: packages.Fingerprint, content_key: packages.Fingerprint, cc: ^Cache_Context, paths: ^packages.Manifest_Paths) {
 	if paths == nil {
 		return
 	}
+	main_code, main_code_ok := main_code_identity(cc)
+	if !main_code_ok {
+		return
+	}
+	prev_buf, prev_records := manifest_prev_code_records(context_key)
+	defer {
+		delete(prev_records)
+		delete(prev_buf)
+	}
 	file_count := len(paths.files)
 	dir_count := len(paths.dirs)
+	strict_count := len(paths.strict)
 	file_metas := make([]File_Meta, file_count)
+	defer delete(file_metas)
+	file_codes := make([]packages.Fingerprint, file_count)
+	defer delete(file_codes)
 	for path, i in paths.files {
 		meta, ok := fast_stat(path)
 		if !ok {
 			return
 		}
 		file_metas[i] = meta
+		code: packages.Fingerprint
+		code_ok := false
+		for rec in prev_records {
+			if rec.path == path && meta_matches_file(meta, rec.meta) {
+				code = rec.code
+				code_ok = true
+				break
+			}
+		}
+		if !code_ok {
+			code, code_ok = code_identity_file(path)
+			if !code_ok {
+				return
+			}
+		}
+		file_codes[i] = code
 	}
 	dir_metas := make([]File_Meta, dir_count)
+	defer delete(dir_metas)
+	dir_listings := make([]packages.Fingerprint, dir_count)
+	defer delete(dir_listings)
 	for path, i in paths.dirs {
 		meta, ok := fast_stat(path)
 		if !ok {
 			return
 		}
 		dir_metas[i] = meta
+		listing, list_ok := dir_listing_fp(path)
+		if !list_ok {
+			return
+		}
+		dir_listings[i] = listing
+	}
+	strict_metas := make([]File_Meta, strict_count)
+	defer delete(strict_metas)
+	for path, i in paths.strict {
+		meta, ok := fast_stat(path)
+		if !ok {
+			return
+		}
+		strict_metas[i] = meta
 	}
 	total := MANIFEST_HEADER_SIZE
 	for path in paths.files {
-		total += 4 + len(path) + 48
+		total += 4 + len(path) + 48 + 16
 	}
 	for path in paths.dirs {
+		total += 4 + len(path) + 48 + 16
+	}
+	for path in paths.strict {
 		total += 4 + len(path) + 48
 	}
 	buf := make([]u8, total)
-	magic := [8]u8{'O', 'D', 'I', 'N', 'C', 'M', '0', '2'}
+	magic := [8]u8{'O', 'D', 'I', 'N', 'C', 'M', '0', '3'}
 	for i in 0 ..< 8 {
 		buf[i] = magic[i]
 	}
 	write_u64_le(buf, 8, content_key.a)
 	write_u64_le(buf, 16, content_key.b)
-	write_u64_le(buf, 24, main_hash.a)
-	write_u64_le(buf, 32, main_hash.b)
-	write_u32_le(buf, 40, u32(file_count))
-	write_u32_le(buf, 44, u32(dir_count))
+	write_u64_le(buf, 24, cc.main_hash.a)
+	write_u64_le(buf, 32, cc.main_hash.b)
+	write_u64_le(buf, 40, main_code.a)
+	write_u64_le(buf, 48, main_code.b)
+	write_u32_le(buf, 56, u32(file_count))
+	write_u32_le(buf, 60, u32(dir_count))
+	write_u32_le(buf, 64, u32(strict_count))
 	pos := MANIFEST_HEADER_SIZE
 	for path, i in paths.files {
 		pos = write_meta_entry(buf, pos, path, file_metas[i])
+		write_u64_le(buf, pos, file_codes[i].a)
+		write_u64_le(buf, pos + 8, file_codes[i].b)
+		pos += 16
 	}
 	for path, i in paths.dirs {
 		pos = write_meta_entry(buf, pos, path, dir_metas[i])
+		write_u64_le(buf, pos, dir_listings[i].a)
+		write_u64_le(buf, pos + 8, dir_listings[i].b)
+		pos += 16
+	}
+	for path, i in paths.strict {
+		pos = write_meta_entry(buf, pos, path, strict_metas[i])
 	}
 	dir := cache_dir()
 	os.make_directory_all(dir)
@@ -588,5 +799,5 @@ manifest_write :: proc(context_key: packages.Fingerprint, content_key: packages.
 
 @(private)
 cache_write_manifest :: proc(cc: ^Cache_Context, paths: ^packages.Manifest_Paths) {
-	manifest_write(cc.context_key, cc.key, cc.main_hash, paths)
+	manifest_write(cc.context_key, cc.key, cc, paths)
 }

@@ -20160,6 +20160,50 @@ else
 	fail=$((fail + 1))
 fi
 
+# 1b. A comment-only edit keeps the image cache entry: the manifest accepts a
+# stat/content mismatch when the file's code identity (token stream, comments
+# and whitespace ignored) still matches, and the image is byte-identical.
+printf '\n// comment only\n' >> "$INC_DIR/dep/dep.odin"
+if inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc1b.out" 2>"$TMP/inc1b.err" &&
+   grep -qF "timings: cache hit (code identity)" "$TMP/inc1b.err" &&
+   cmp -s "$INC_DIR/prog" "$TMP/inc_prog_first" &&
+   inc_run_exit "$INC_DIR/prog" 7; then
+	echo "ok   incremental_comment_edit_image_cache_hit"
+	pass=$((pass + 1))
+else
+	echo "FAIL incremental_comment_edit_image_cache_hit" >&2
+	cat "$TMP/inc1b.err" >&2
+	fail=$((fail + 1))
+fi
+
+# 1c. A #load target's bytes are baked into the image and are not source: any
+# change to it (even one the tokenizer would ignore) must miss the cache.
+mkdir -p "$INC_DIR/load"
+printf 'first' > "$INC_DIR/load/data.txt"
+cat > "$INC_DIR/load/main.odin" <<'EOF'
+package main
+data :: #load("data.txt", string)
+main :: proc() -> int { return len(data) }
+EOF
+if inc_build build "$INC_DIR/load/main.odin" -o "$INC_DIR/load/prog" >"$TMP/inc1c.out" 2>"$TMP/inc1c.err" &&
+   inc_run_exit "$INC_DIR/load/prog" 5; then
+	printf 'second' > "$INC_DIR/load/data.txt"
+	if inc_build build -show-timings "$INC_DIR/load/main.odin" -o "$INC_DIR/load/prog" >"$TMP/inc1c2.out" 2>"$TMP/inc1c2.err" &&
+	   ! grep -q "timings: cache hit" "$TMP/inc1c2.err" &&
+	   inc_run_exit "$INC_DIR/load/prog" 6; then
+		echo "ok   incremental_load_target_edit_invalidates"
+		pass=$((pass + 1))
+	else
+		echo "FAIL incremental_load_target_edit_invalidates" >&2
+		cat "$TMP/inc1c2.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_load_target_edit_invalidates: initial build failed" >&2
+	cat "$TMP/inc1c.err" >&2
+	fail=$((fail + 1))
+fi
+
 # 2. Editing the main source invalidates the manifest and rebuilds.
 sed -i 's/return dep.value()/return dep.value() + 2/' "$INC_DIR/main.odin"
 if inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc2.out" 2>"$TMP/inc2.err" &&
@@ -20621,6 +20665,11 @@ fi
 ep_build_daemon() {
 	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" "$ODIN_BIN" "$@"
 }
+# The whole-program image cache serves comment edits by code identity now (it
+# answers before the daemon is even contacted), so drop its entries: this case
+# is about the daemon's emission entry refresh. Doing it before the warm build
+# also guarantees the daemon is actually spawned there.
+rm -f "$EP_CACHE"/*.bin "$EP_CACHE"/*.man
 printf '\n// daemon warm\n' >> "$EP_DIR/main.odin"
 ep_build_daemon build "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep7.out" 2>"$TMP/ep7.err" || true
 ep_max_mtime() {
@@ -20635,6 +20684,10 @@ ep_max_mtime() {
 }
 before_mtime=$(ep_max_mtime)
 sleep 1.1
+# The whole-program image cache now serves comment edits by code identity
+# (it would answer before the daemon is even contacted), so drop its entries:
+# this case is about the daemon's emission entry refresh.
+rm -f "$EP_CACHE"/*.bin "$EP_CACHE"/*.man
 printf '\n// daemon serve\n' >> "$EP_DIR/main.odin"
 ep_build_daemon build "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep8.out" 2>"$TMP/ep8.err" || true
 # The daemon writes the refreshed entry after replying (it is off the client's
@@ -20708,6 +20761,9 @@ main :: proc() -> int {
 }
 EOF
 if ep_build build "$EP_DIR/helpers.odin" -o "$EP_DIR/helpers" >"$TMP/ep5b0.out" 2>"$TMP/ep5b0.err"; then
+	# The image cache would serve this comment edit by code identity before
+	# the emission replay runs; clear it so the replay layer is exercised.
+	rm -f "$EP_CACHE"/*.bin "$EP_CACHE"/*.man
 	printf '\n// comment only\n' >> "$EP_DIR/helpers.odin"
 	if ODINC_DEBUG_EMIT_REPLAY=1 ep_build build -show-timings "$EP_DIR/helpers.odin" -o "$EP_DIR/helpers" >"$TMP/ep5b.out" 2>"$TMP/ep5b.err" &&
 	   ep_run_exit "$EP_DIR/helpers" 3 &&
@@ -21007,6 +21063,9 @@ if sp_build build "$SP_DIR/main.odin" -o "$SP_DIR/prog" >"$TMP/sp1.out" 2>"$TMP/
 	for f in "$SP_CACHE"/session/*.bin; do
 		[[ -e "$f" ]] && printf 'corrupt-session-entry' > "$f"
 	done
+	# The comment below would now be served by the image cache on code
+	# identity alone; drop its entries so the corrupt session is really read.
+	rm -f "$SP_CACHE"/*.bin "$SP_CACHE"/*.man
 	printf '\n// corrupt round\n' >> "$SP_DIR/main.odin"
 	if sp_build build -show-timings "$SP_DIR/main.odin" -o "$SP_DIR/prog" >"$TMP/sp3.out" 2>"$TMP/sp3.err" &&
 	   sp_run_exit "$SP_DIR/prog" 43 &&
