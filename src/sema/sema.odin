@@ -35792,8 +35792,34 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 		// program's meaning (e.g. type_info_base as the builtin instead of
 		// runtime's procedure). The interface is not provably complete, so
 		// mark it and let the driver retry from source - never a silent hit.
+		//
+		// pruned_names is a union over every skipped package, so a name hit
+		// alone is not evidence that the payload is at fault. Two lowerings
+		// below are decided without the pruned package's AST:
+		//   - a handled intrinsic (make/len/append/delete/...) or a name
+		//     rewritten to the builtin namespace: the branch only depends on
+		//     callee_index < 0 and the caller's own scope, which holds the
+		//     same declarations with or without pruning;
+		//   - a conversion to a type the payload carries: a type and a
+		//     procedure cannot share one package-level name, so the
+		//     conversion branch resolves the same in both runs.
+		// Every other unresolved name a pruned package declares stays a
+		// retry: a full run could have resolved it to a real procedure.
 		if callee_index < 0 && c.interfaces != nil && len(c.interfaces.skipped) > 0 && c.interfaces.pruned_names[call_cb] {
-			c.interfaces.incomplete = true
+			exempt := handled_intrinsic || call_is_builtin
+			if !exempt {
+				if id := types.find_named(&c.program.types, e.name); id != types.INVALID {
+					exempt = types.is_distinct(&c.program.types, id) ||
+						types.kind_of(&c.program.types, id) == .Union ||
+						types.is_enum(&c.program.types, id)
+				}
+			}
+			if !exempt {
+				exempt = find_enum_by_name(&c.program.types, c.enums, e.name) != types.INVALID
+			}
+			if !exempt {
+				c.interfaces.incomplete = true
+			}
 		}
 		if callee_index < 0 && e.name == "typeid_of" {
 			if len(e.args) != 1 {
