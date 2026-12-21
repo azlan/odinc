@@ -10349,6 +10349,73 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A chained swizzle store over an #soa element composes the lane indices
+# through every swizzle layer before scattering into the real leaf columns
+# (`s[1].zyx.xy` writes base lanes {2, 1}, not {0, 1}).
+build_and_run soa_chained_swizzle_store 42 'package main
+SP :: struct { #soa_split pos: [3]int, id: int }
+S :: struct { p: [3]int, q: int }
+main :: proc() -> int {
+	s := #soa[2][3]int{}
+	s[1] = {0, 1, 2}
+	s[1].zyx.xy = {8, 9}
+	w := [3]int{0, 9, 8}
+	if s[1] != w { return 1 }
+	s2 := #soa[2][3]int{}
+	s2[1] = {0, 1, 2}
+	s2[1].zyx.yx = {9, 8}
+	if s2[1] != w { return 2 }
+	s3 := #soa[2][3]int{}
+	s3[1] = {0, 1, 2}
+	s3[1].zyx = {8, 9, 7}
+	w3 := [3]int{7, 9, 8}
+	if s3[1] != w3 { return 3 }
+	s4 := #soa[2][3]int{}
+	s4[1] = {0, 1, 2}
+	s4[1].zyx.x = 7
+	w4 := [3]int{0, 1, 7}
+	if s4[1] != w4 { return 4 }
+	s5 := #soa[2][4]int{}
+	s5[1] = {0, 1, 2, 3}
+	s5[1].wzyx.xy = {8, 9}
+	w5 := [4]int{0, 1, 9, 8}
+	if s5[1] != w5 { return 5 }
+	s6 := #soa[2][4]int{}
+	s6[1] = {0, 1, 2, 3}
+	s6[1].wzyx.xz = {8, 9}
+	w6 := [4]int{0, 9, 2, 8}
+	if s6[1] != w6 { return 6 }
+	s7 := #soa[2][3]int{}
+	s7[1] = {0, 1, 2}
+	i := 1
+	s7[i].zyx.xy = {8, 9}
+	if s7[1] != w { return 7 }
+	s8 := #soa[2][3]int{}
+	s8[1] = {0, 1, 2}
+	s8[1].xz = {8, 9}
+	w8 := [3]int{8, 1, 9}
+	if s8[1] != w8 { return 8 }
+	st := #soa[2]S{}
+	st[1] = {{0, 1, 2}, 5}
+	st[1].p.zyx.xy = {8, 9}
+	wst := S{{0, 9, 8}, 5}
+	if st[1] != wst { return 9 }
+	sp := #soa[2]SP{}
+	sp[1] = {{0, 1, 2}, 5}
+	sp[1].pos.zyx.xy = {8, 9}
+	wsp := SP{{0, 9, 8}, 5}
+	if sp[1] != wsp { return 10 }
+	sp[1].pos.xz = {8, 9}
+	wsp2 := SP{{8, 9, 9}, 5}
+	if sp[1] != wsp2 { return 11 }
+	sp2 := #soa[2]SP{}
+	sp2[1] = {{0, 1, 2}, 5}
+	sp2[1].pos.xz = {8, 9}
+	wsp3 := SP{{8, 1, 9}, 5}
+	if sp2[1] != wsp3 { return 12 }
+	return 42
+}'
+
 build_and_run cstring_range_switch 42 'package main
 classify :: proc(text: cstring) -> int {
 	switch text {
@@ -14346,6 +14413,37 @@ main :: proc() -> int {
 	wc := [4]u8{4, 3, 2, 1}
 	if ep.col != wc { return 2 }
 	return 42
+}'
+
+# Chained swizzle stores over #soa columns are lowered natively by the SSA
+# backend (no direct fallback) and compose the lanes like the direct emitter.
+ssa_emit_and_run soa_chained_swizzle_store_ssa check_soa_swizzle 'package main
+SP :: struct { #soa_split pos: [3]int, id: int }
+
+check_soa_swizzle :: proc() -> int {
+	s := #soa[2][4]int{}
+	s[1].wzyx = {3, 2, 1, 0}
+	s[1].wzyx.xy = {8, 9}
+	w := [4]int{0, 1, 9, 8}
+	if s[1] != w { return 1 }
+	s[1].wzyx = {3, 2, 1, 0}
+	s[1].wzyx.xz = {8, 9}
+	w2 := [4]int{0, 9, 2, 8}
+	if s[1] != w2 { return 2 }
+	s[1].wzyx = {3, 2, 1, 0}
+	s[1].wzyx.yx = {8, 9}
+	w3 := [4]int{0, 1, 8, 9}
+	if s[1] != w3 { return 3 }
+	sp := #soa[2]SP{}
+	sp[1].pos.zyx = {3, 2, 1}
+	sp[1].pos.zyx.xy = {8, 9}
+	wsp := SP{{1, 9, 8}, 0}
+	if sp[1] != wsp { return 4 }
+	return 42
+}
+
+main :: proc() -> int {
+	return check_soa_swizzle()
 }'
 
 # Iterating an element of an #soa array re-reads it live: a write to the
