@@ -14,8 +14,9 @@ import "core:math"
 //
 // Supported: Int/Float scalar values, integer and float arithmetic,
 // comparisons, scalar conversions, alloca/load/store (16-byte SIMD values as
-// two machine words), field/element pointers, br/cond_br/ret/phi, and direct
-// calls (including recursion).
+// two machine words, with lane-wise Vec128 arithmetic, shuffles, compares,
+// selects and reductions), field/element pointers, br/cond_br/ret/phi, and
+// direct calls (including recursion).
 
 Reg :: struct {
 	class: Val_Class,
@@ -374,6 +375,12 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 	#partial switch inst.kind {
 	case .Const_Int:
 		cls := value_class(tt, inst.type)
+		if cls == .Vec128 && inst.int_value != 0 {
+			// Only the all-zero vector has a Const_Int form (selection
+			// declines a non-zero vector constant the same way).
+			interp_error(it, "%s: non-zero vector constant", fn.name)
+			return {}, false
+		}
 		if cls == .Pair_Int {
 			return Reg{class = .Pair_Int, i = inst.int_value}, true
 		}
@@ -393,6 +400,9 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 	case .Add:
 		a := arg(values, args, 0)
 		b := arg(values, args, 1)
+		if a.class == .Vec128 || b.class == .Vec128 {
+			return interp_vec_bin(it, fn, inst, a, b, fn.values[int(args[1])].type)
+		}
 		if a.class == .Pair_Float || b.class == .Pair_Float {
 			interp_error(it, "%s: arithmetic on a float pair value (%v)", fn.name, inst.kind)
 			return {}, false
@@ -411,6 +421,9 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 	case .Sub:
 		a := arg(values, args, 0)
 		b := arg(values, args, 1)
+		if a.class == .Vec128 || b.class == .Vec128 {
+			return interp_vec_bin(it, fn, inst, a, b, fn.values[int(args[1])].type)
+		}
 		if a.class == .Pair_Float || b.class == .Pair_Float {
 			interp_error(it, "%s: arithmetic on a float pair value (%v)", fn.name, inst.kind)
 			return {}, false
@@ -428,6 +441,9 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 	case .Mul:
 		a := arg(values, args, 0)
 		b := arg(values, args, 1)
+		if a.class == .Vec128 || b.class == .Vec128 {
+			return interp_vec_bin(it, fn, inst, a, b, fn.values[int(args[1])].type)
+		}
 		if a.class == .Pair_Float || b.class == .Pair_Float {
 			interp_error(it, "%s: complex multiply on a 2-word value", fn.name)
 			return {}, false
@@ -443,6 +459,9 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		// low words.
 		a := arg(values, args, 0)
 		b := arg(values, args, 1)
+		if a.class == .Vec128 || b.class == .Vec128 {
+			return interp_vec_bin(it, fn, inst, a, b, fn.values[int(args[1])].type)
+		}
 		if interp_is_pair(a) || interp_is_pair(b) {
 			interp_error(it, "%s: arithmetic on a 2-word value (%v)", fn.name, inst.kind)
 			return {}, false
@@ -470,6 +489,9 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 	case .And, .Or, .Xor:
 		a := arg(values, args, 0)
 		b := arg(values, args, 1)
+		if a.class == .Vec128 || b.class == .Vec128 {
+			return interp_vec_bin(it, fn, inst, a, b, fn.values[int(args[1])].type)
+		}
 		if interp_is_pair(a) || interp_is_pair(b) {
 			alo, ahi := interp_pair_words(a)
 			blo, bhi := interp_pair_words(b)
@@ -491,6 +513,9 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 	case .Shl, .Shr, .Sar:
 		a := arg(values, args, 0)
 		b := arg(values, args, 1)
+		if a.class == .Vec128 || b.class == .Vec128 || value_class(tt, inst.type) == .Vec128 {
+			return interp_vec_bin(it, fn, inst, a, b, fn.values[int(args[1])].type)
+		}
 		if interp_is_pair(a) {
 			if a.class == .Pair_Float || b.class == .Pair_Float {
 				interp_error(it, "%s: shift of a float pair", fn.name)
@@ -526,6 +551,9 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return reg_int(it, inst.type, u64(i64(a.i) >> (b.i & 63))), true
 	case .Neg:
 		a := arg(values, args, 0)
+		if a.class == .Vec128 {
+			return interp_vec_neg(it, fn, inst, a)
+		}
 		if a.class == .Pair_Float {
 			// Complex128 negation: component-wise (sel_pair_neg).
 			return Reg{class = .Pair_Float, f = -a.f, f2 = -a.f2}, true
@@ -536,6 +564,11 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return reg_int(it, inst.type, 0 - a.i), true
 	case .Not:
 		a := arg(values, args, 0)
+		if a.class == .Vec128 {
+			// Whole-word complement: lane-agnostic, like the direct
+			// emitter's pand/pnot on the bit patterns.
+			return Reg{class = .Vec128, i = ~a.i, i2 = ~a.i2}, true
+		}
 		if a.class == .Pair_Float {
 			interp_error(it, "%s: not of a float pair value", fn.name)
 			return {}, false
@@ -546,6 +579,10 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return reg_int(it, inst.type, ~a.i), true
 	case .Clz, .Ctz, .Popcount:
 		a := arg(values, args, 0)
+		if a.class == .Vec128 {
+			interp_error(it, "%s: unsupported vector unary operation (%v)", fn.name, inst.kind)
+			return {}, false
+		}
 		if a.class == .Pair_Float {
 			interp_error(it, "%s: %v of a float pair value", fn.name, inst.kind)
 			return {}, false
@@ -572,6 +609,10 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return reg_int(it, inst.type, count), true
 	case .Byte_Swap:
 		a := arg(values, args, 0)
+		if a.class == .Vec128 {
+			interp_error(it, "%s: unsupported vector unary operation (%v)", fn.name, inst.kind)
+			return {}, false
+		}
 		if a.class == .Pair_Float {
 			interp_error(it, "%s: byte swap of a float pair value", fn.name)
 			return {}, false
@@ -609,6 +650,9 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		// silently using the first component.
 		a := arg(values, args, 0)
 		b := arg(values, args, 1)
+		if a.class == .Vec128 || b.class == .Vec128 {
+			return interp_vec_bin(it, fn, inst, a, b, fn.values[int(args[1])].type)
+		}
 		if interp_is_pair(a) || interp_is_pair(b) {
 			interp_error(it, "%s: float arithmetic on a 2-word value", fn.name)
 			return {}, false
@@ -623,6 +667,9 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return reg_float(it, inst.type, fres), true
 	case .FNeg:
 		a := arg(values, args, 0)
+		if a.class == .Vec128 {
+			return interp_vec_neg(it, fn, inst, a)
+		}
 		if a.class == .Pair_Float {
 			return Reg{class = .Pair_Float, f = -a.f, f2 = -a.f2}, true
 		}
@@ -633,6 +680,10 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return reg_float(it, inst.type, -a.f), true
 	case .Sqrt:
 		a := arg(values, args, 0)
+		if a.class == .Vec128 {
+			interp_error(it, "%s: unsupported vector unary operation (%v)", fn.name, inst.kind)
+			return {}, false
+		}
 		if interp_is_pair(a) {
 			interp_error(it, "%s: sqrt of a 2-word value", fn.name)
 			return {}, false
@@ -641,6 +692,12 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 	case .ICmp:
 		av := arg(values, args, 0)
 		bv := arg(values, args, 1)
+		if av.class == .Vec128 || bv.class == .Vec128 {
+			// Selection declines a scalar compare of vectors; lane
+			// compares arrive as Vec_Cmp masks instead.
+			interp_error(it, "%s: vector comparison (%v)", fn.name, inst.kind)
+			return {}, false
+		}
 		res: bool
 		if av.class == .Pair_Int {
 			res = interp_pair_icmp(Cmp_Pred(inst.op), av, bv, types.kind_of(tt, fn.values[int(args[0])].type) == .Bit_Set)
@@ -671,6 +728,10 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		}
 		return Reg{class = .Int, i = res ? 1 : 0}, true
 	case .FCmp:
+		if arg(values, args, 0).class == .Vec128 || arg(values, args, 1).class == .Vec128 {
+			interp_error(it, "%s: vector comparison (%v)", fn.name, inst.kind)
+			return {}, false
+		}
 		if interp_is_pair(arg(values, args, 0)) || interp_is_pair(arg(values, args, 1)) {
 			interp_error(it, "%s: float comparison of a 2-word value", fn.name)
 			return {}, false
@@ -703,6 +764,10 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return arg(values, args, 2), true
 	case .Ext, .Trunc:
 		src := arg(values, args, 0)
+		if src.class == .Vec128 || value_class(tt, inst.type) == .Vec128 {
+			interp_error(it, "%s: %s of a vector value", fn.name, inst.kind == .Ext ? "extend" : "truncate")
+			return {}, false
+		}
 		if inst.kind == .Ext {
 			// Widening to a 2-word integer: the high word is the source's
 			// sign extension (or its own high word for a 128->128 retype).
@@ -736,6 +801,10 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return reg_int(it, inst.type, src.i), true
 	case .SIToFP, .UIToFP:
 		src := arg(values, args, 0)
+		if src.class == .Vec128 || value_class(tt, inst.type) == .Vec128 {
+			interp_error(it, "%s: conversion of a vector value (%v)", fn.name, inst.kind)
+			return {}, false
+		}
 		if src.class == .Pair_Float {
 			interp_error(it, "%s: conversion of a float pair value", fn.name)
 			return {}, false
@@ -761,6 +830,10 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return reg_float(it, inst.type, f64(src.i)), true
 	case .FPToSI, .FPToUI:
 		src := arg(values, args, 0)
+		if src.class == .Vec128 || value_class(tt, inst.type) == .Vec128 {
+			interp_error(it, "%s: conversion of a vector value (%v)", fn.name, inst.kind)
+			return {}, false
+		}
 		if src.class == .Pair_Float {
 			interp_error(it, "%s: conversion of a float pair value", fn.name)
 			return {}, false
@@ -789,6 +862,10 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return reg_int(it, inst.type, u64(i64(src.f))), true
 	case .FPExt:
 		src := arg(values, args, 0)
+		if src.class == .Vec128 || value_class(tt, inst.type) == .Vec128 {
+			interp_error(it, "%s: conversion of a vector value (%v)", fn.name, inst.kind)
+			return {}, false
+		}
 		if interp_is_pair(src) {
 			interp_error(it, "%s: float extension of a 2-word value", fn.name)
 			return {}, false
@@ -801,6 +878,10 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return reg_float(it, inst.type, src.f), true
 	case .FPTrunc:
 		src := arg(values, args, 0)
+		if src.class == .Vec128 || value_class(tt, inst.type) == .Vec128 {
+			interp_error(it, "%s: conversion of a vector value (%v)", fn.name, inst.kind)
+			return {}, false
+		}
 		if interp_is_pair(src) {
 			interp_error(it, "%s: float truncation of a 2-word value", fn.name)
 			return {}, false
@@ -830,6 +911,13 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 				r.f = transmute(f64)bits
 			}
 			return r, true
+		}
+		if (src.class == .Vec128 || value_class(tt, inst.type) == .Vec128) &&
+		   !(src.class == .Vec128 && value_class(tt, inst.type) == .Vec128) {
+			// Selection declines a vector <-> non-vector reinterpretation;
+			// vector <-> vector is the whole-XMM move handled below.
+			interp_error(it, "%s: bitcast between a vector and a non-vector value", fn.name)
+			return {}, false
 		}
 		if src.class == .Float {
 			if types.size_of(tt, inst.type) == 4 {
@@ -879,11 +967,17 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return interp_vec_cmp(it, inst, arg(values, args, 0), arg(values, args, 1))
 	case .Vec_Reduce:
 		return interp_vec_reduce(it, inst, arg(values, args, 0))
+	case .Vec_Shuffle:
+		return interp_vec_shuffle(it, fn, inst, args, values)
 	case .Vec_Select:
 		// Bitwise select: mask lanes are all ones or all zeros.
 		m := arg(values, args, 0)
 		x := arg(values, args, 1)
 		y := arg(values, args, 2)
+		if m.class != .Vec128 || x.class != .Vec128 || y.class != .Vec128 {
+			interp_error(it, "%s: vec_select of non-vector operands", fn.name)
+			return {}, false
+		}
 		return Reg{class = .Vec128, i = (x.i & m.i) | (y.i & ~m.i), i2 = (x.i2 & m.i2) | (y.i2 & ~m.i2)}, true
 	case .Alloca:
 		align := u64(inst.align)
@@ -1729,6 +1823,302 @@ interp_float_pred :: proc(a, b: f64, pred: Cmp_Pred) -> bool {
 	return false
 }
 
+// interp_set_lane_word writes the low `esize` bytes of `v` into lane `i` of a
+// 16-byte value held as two machine words.
+@(private)
+interp_set_lane_word :: proc(words: ^[2]u64, i, esize: int, v: u64) {
+	mask := (u64(1) << u64(esize * 8)) - 1
+	byte := i * esize
+	sh := u64((byte % 8) * 8)
+	words[byte / 8] = words[byte / 8] & ~(mask << sh) | (v & mask) << sh
+}
+
+// interp_vec_lane returns the lane facts of a 16-byte SIMD type (through
+// distincts): element type, lane byte size, lane count and lane kind.
+@(private)
+interp_vec_lane :: proc(tt: ^types.Table, type_id: types.ID) -> (elem: types.ID, esize: int, lanes: int, kind: types.Kind, ok: bool) {
+	t := type_id
+	for types.is_distinct(tt, t) {
+		t = types.elem_of(tt, t)
+	}
+	if types.kind_of(tt, t) != .Simd {
+		return
+	}
+	info := types.info_of(tt, t)
+	elem = info.elem
+	esize = types.size_of(tt, elem)
+	lanes = info.array_len
+	kind = types.kind_of(tt, elem)
+	if esize <= 0 || esize > 8 || esize&(esize - 1) != 0 || lanes <= 0 || lanes * esize != 16 {
+		return elem, 0, 0, kind, false
+	}
+	return elem, esize, lanes, kind, true
+}
+
+// interp_lane_sign_extend sign-extends a lane word from its lane width.
+@(private)
+interp_lane_sign_extend :: proc(w: u64, esize: int) -> i64 {
+	if esize >= 8 {
+		return i64(w)
+	}
+	sh := u64(64 - esize * 8)
+	return (i64(w) << sh) >> sh
+}
+
+// interp_lane_f64 decodes a float lane's bit pattern to a host f64 (f32 lanes
+// widen exactly; the operation rounds back at the lane width on encode).
+@(private)
+interp_lane_f64 :: proc(w: u64, kind: types.Kind) -> f64 {
+	#partial switch kind {
+	case .F32:
+		return f64(transmute(f32)u32(w))
+	case .F16:
+		return types.f16_bits_to_f64(u16(w))
+	case:
+		return transmute(f64)w
+	}
+}
+
+// interp_lane_bits encodes a host f64 result back into a float lane's bit
+// pattern at the lane width (f32 rounds to single precision).
+@(private)
+interp_lane_bits :: proc(v: f64, kind: types.Kind) -> u64 {
+	#partial switch kind {
+	case .F32:
+		return u64(transmute(u32)f32(v))
+	case .F16:
+		return u64(types.f64_to_f16_bits(v))
+	case:
+		return transmute(u64)v
+	}
+}
+
+// interp_vec_bin executes one scalar IR binary operation on Vec128 operands
+// lane by lane, mirroring the packed MIR forms the selector emits (Vec_Add
+// and friends) and, for the shapes selection declines (integer multiply,
+// float-lane and f16-lane shifts), the direct emitter's lane loop. f16
+// arithmetic never reaches here as a scalar op (lowering diverts it to the
+// lane loop) and is declined with the selector's message.
+@(private)
+interp_vec_bin :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, a, b: Reg, b_type: types.ID) -> (r: Reg, ok: bool) {
+	tt := it.m.tt
+	elem, esize, lanes, lane_kind, lane_ok := interp_vec_lane(tt, inst.type)
+	is_shift := inst.kind == .Shl || inst.kind == .Shr || inst.kind == .Sar
+	if !lane_ok {
+		interp_error(it, "%s: unsupported vector element type (%v)", fn.name, inst.kind)
+		return {}, false
+	}
+	if a.class != .Vec128 || (!is_shift && b.class != .Vec128) {
+		interp_error(it, "%s: scalar operand to a vector operation (%v)", fn.name, inst.kind)
+		return {}, false
+	}
+	// Bitwise ops are lane-agnostic whole-word operations on the patterns.
+	#partial switch inst.kind {
+	case .And:
+		return Reg{class = .Vec128, i = a.i & b.i, i2 = a.i2 & b.i2}, true
+	case .Or:
+		return Reg{class = .Vec128, i = a.i | b.i, i2 = a.i2 | b.i2}, true
+	case .Xor:
+		return Reg{class = .Vec128, i = a.i ~ b.i, i2 = a.i2 ~ b.i2}, true
+	}
+	is_float := lane_kind == .F32 || lane_kind == .F64
+	is_half := lane_kind == .F16
+	if is_half {
+		#partial switch inst.kind {
+		case .Add, .Sub, .Mul, .SDiv, .UDiv, .SRem, .URem, .FAdd, .FSub, .FMul, .FDiv:
+			interp_error(it, "%s: f16 vector operation (%v)", fn.name, inst.kind)
+			return {}, false
+		}
+	} else if is_float {
+		#partial switch inst.kind {
+		case .Add, .Sub, .Mul, .SDiv, .UDiv, .FAdd, .FSub, .FMul, .FDiv, .Shl, .Shr, .Sar:
+		case:
+			interp_error(it, "%s: unsupported float vector operation (%v)", fn.name, inst.kind)
+			return {}, false
+		}
+	} else if !types.is_integer(tt, elem) {
+		interp_error(it, "%s: unsupported vector element type (%v)", fn.name, inst.kind)
+		return {}, false
+	}
+	b_esize := esize
+	if b.class == .Vec128 {
+		_, bes, _, _, bok := interp_vec_lane(tt, b_type)
+		if !bok {
+			interp_error(it, "%s: unsupported vector element type (%v)", fn.name, inst.kind)
+			return {}, false
+		}
+		b_esize = bes
+	}
+	aw := [2]u64{a.i, a.i2}
+	bw := [2]u64{b.i, b.i2}
+	out: [2]u64
+	for i in 0 ..< lanes {
+		av := interp_lane_word(aw, i, esize)
+		if is_float && !is_shift {
+			af := interp_lane_f64(av, lane_kind)
+			bf := interp_lane_f64(interp_lane_word(bw, i, esize), lane_kind)
+			res: f64
+			#partial switch inst.kind {
+			case .Add, .FAdd: res = af + bf
+			case .Sub, .FSub: res = af - bf
+			case .Mul, .FMul: res = af * bf
+			case .SDiv, .UDiv, .FDiv: res = af / bf
+			case:
+				interp_error(it, "%s: unsupported float vector operation (%v)", fn.name, inst.kind)
+				return {}, false
+			}
+			interp_set_lane_word(&out, i, esize, interp_lane_bits(res, lane_kind))
+			continue
+		}
+		if is_shift {
+			// The packed encoder and the direct emitter's lane loop agree:
+			// the lane widens to 64 bits (sign-extended for Sar), the
+			// count is masked to 6 bits, and the result truncates back.
+			cnt: u64
+			if b.class == .Vec128 {
+				cnt = interp_lane_word(bw, i, b_esize)
+			} else if b.class == .Float {
+				if types.kind_of(tt, b_type) == .F32 {
+					cnt = u64(transmute(u32)f32(b.f))
+				} else {
+					cnt = transmute(u64)b.f
+				}
+			} else {
+				cnt = b.i
+			}
+			cnt &= 63
+			res: u64
+			#partial switch inst.kind {
+			case .Shl: res = av << cnt
+			case .Shr: res = av >> cnt
+			case .Sar: res = u64(interp_lane_sign_extend(av, esize) >> cnt)
+			}
+			interp_set_lane_word(&out, i, esize, res)
+			continue
+		}
+		bv := interp_lane_word(bw, i, esize)
+		res: u64
+		#partial switch inst.kind {
+		case .Add, .FAdd: res = av + bv
+		case .Sub, .FSub: res = av - bv
+		case .Mul, .FMul: res = av * bv
+		case .SDiv, .SRem:
+			sa := i128(interp_lane_sign_extend(av, esize))
+			sb := i128(interp_lane_sign_extend(bv, esize))
+			if sb == 0 {
+				interp_error(it, "%s: integer %s by zero in lane %d (%v)", fn.name, inst.kind == .SDiv ? "division" : "remainder", i, inst.kind)
+				return {}, false
+			}
+			res = u64(sa / sb) if inst.kind == .SDiv else u64(sa % sb)
+		case .UDiv, .URem:
+			if bv == 0 {
+				interp_error(it, "%s: integer %s by zero in lane %d (%v)", fn.name, inst.kind == .UDiv ? "division" : "remainder", i, inst.kind)
+				return {}, false
+			}
+			res = av / bv if inst.kind == .UDiv else av % bv
+		case:
+			interp_error(it, "%s: unsupported vector operation (%v)", fn.name, inst.kind)
+			return {}, false
+		}
+		interp_set_lane_word(&out, i, esize, res)
+	}
+	return Reg{class = .Vec128, i = out[0], i2 = out[1]}, true
+}
+
+// interp_vec_neg negates a Vec128 lane by lane: integer lanes wrap, float
+// (and half) lanes flip their sign bit, matching the direct emitter. The
+// selector declines vector unary operations, so compiled code falls back to
+// the direct emitter for these shapes; the interpreter still executes them.
+@(private)
+interp_vec_neg :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, a: Reg) -> (r: Reg, ok: bool) {
+	tt := it.m.tt
+	elem, esize, lanes, lane_kind, lane_ok := interp_vec_lane(tt, inst.type)
+	if !lane_ok {
+		interp_error(it, "%s: unsupported vector element type (%v)", fn.name, inst.kind)
+		return {}, false
+	}
+	is_float_bits := lane_kind == .F32 || lane_kind == .F64 || lane_kind == .F16
+	if inst.kind == .FNeg && !is_float_bits {
+		interp_error(it, "%s: float negation of a vector value", fn.name)
+		return {}, false
+	}
+	if !is_float_bits && !types.is_integer(tt, elem) {
+		// A non-integer, non-float lane kind (bool) has no negation.
+		interp_error(it, "%s: unsupported vector element type (%v)", fn.name, inst.kind)
+		return {}, false
+	}
+	aw := [2]u64{a.i, a.i2}
+	out: [2]u64
+	for i in 0 ..< lanes {
+		w := interp_lane_word(aw, i, esize)
+		res: u64
+		if is_float_bits {
+			res = w ~ (u64(1) << u64(esize * 8 - 1))
+		} else {
+			res = 0 - w
+		}
+		interp_set_lane_word(&out, i, esize, res)
+	}
+	return Reg{class = .Vec128, i = out[0], i2 = out[1]}, true
+}
+
+// interp_vec_shuffle executes a Vec_Shuffle: the packed pshufd form (imm8
+// dword selector over one source) and the general lane form (per-lane source
+// indices over the concatenated sources), as the selector expands them.
+@(private)
+interp_vec_shuffle :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, args: []Value_ID, values: []Reg) -> (r: Reg, ok: bool) {
+	word_of :: proc(values: []Reg, args: []Value_ID, i: int) -> Reg {
+		if i >= len(args) || int(args[i]) >= len(values) {
+			return Reg{}
+		}
+		return values[int(args[i])]
+	}
+	if inst.bytes == nil {
+		if len(args) != 1 || word_of(values, args, 0).class != .Vec128 {
+			interp_error(it, "%s: vec_shuffle of a non-vector value", fn.name)
+			return {}, false
+		}
+		src := word_of(values, args, 0)
+		sw := [2]u64{src.i, src.i2}
+		out: [2]u64
+		for i in 0 ..< 4 {
+			sel := int((inst.op >> u8(2 * i)) & 3)
+			interp_set_lane_word(&out, i, 4, interp_lane_word(sw, sel, 4))
+		}
+		return Reg{class = .Vec128, i = out[0], i2 = out[1]}, true
+	}
+	esize := int(inst.size)
+	if esize <= 0 || esize > 8 || esize&(esize - 1) != 0 || 16 % esize != 0 {
+		interp_error(it, "%s: unsupported general shuffle (%v)", fn.name, inst.kind)
+		return {}, false
+	}
+	lanes := 16 / esize
+	if len(inst.bytes) != lanes {
+		interp_error(it, "%s: unsupported general shuffle (%v)", fn.name, inst.kind)
+		return {}, false
+	}
+	for a in args {
+		if values[int(a)].class != .Vec128 {
+			interp_error(it, "%s: general shuffle of a non-vector operand", fn.name)
+			return {}, false
+		}
+	}
+	out: [2]u64
+	for idxb, j in inst.bytes {
+		idx := int(idxb)
+		s := idx / lanes
+		l := idx % lanes
+		if s < 0 || s >= len(args) {
+			interp_error(it, "%s: vec_shuffle lane out of range", fn.name)
+			return {}, false
+		}
+		sv := values[int(args[s])]
+		sw := [2]u64{sv.i, sv.i2}
+		interp_set_lane_word(&out, j, esize, interp_lane_word(sw, l, esize))
+	}
+	return Reg{class = .Vec128, i = out[0], i2 = out[1]}, true
+}
+
 // interp_vec_reduce folds every lane of a 16-byte vector to one scalar lane,
 // mirroring the backend: float lanes fold with their scalar operations (f32
 // rounds per step; min/max keep the second operand on NaN or equality, like
@@ -1736,6 +2126,10 @@ interp_float_pred :: proc(a, b: f64, pred: Cmp_Pred) -> bool {
 // signed lanes) and normalize to the lane width once.
 @(private)
 interp_vec_reduce :: proc(it: ^Interp, inst: ^Inst, a: Reg) -> (r: Reg, ok: bool) {
+	if a.class != .Vec128 {
+		interp_error(it, "vec_reduce of a non-vector value")
+		return {}, false
+	}
 	tt := it.m.tt
 	res_ty := inst.type
 	lane := types.kind_of(tt, res_ty)
@@ -1835,6 +2229,10 @@ interp_int_pred :: proc(a, b: u64, pred: Cmp_Pred, esize: int) -> bool {
 // encodes.
 @(private)
 interp_vec_cmp :: proc(it: ^Interp, inst: ^Inst, a, b: Reg) -> (r: Reg, ok: bool) {
+	if a.class != .Vec128 || b.class != .Vec128 {
+		interp_error(it, "vec_cmp of a non-vector value")
+		return {}, false
+	}
 	tt := it.m.tt
 	ty := inst.type
 	for types.is_distinct(tt, ty) {
