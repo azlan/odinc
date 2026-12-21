@@ -10128,3 +10128,87 @@ including the huge and subnormal divisions the naive formula NaN'd).
 emitter and the oracle negate both components), and complex64 `==`/`!=` still
 declines `comparison of complex64 values` while the direct emitter compares
 components. Both are outside the mul/div shapes of this milestone.
+## M8.181 (tentative) f16 -> complex/quaternion conversions; the direct complex path fixed
+
+**Census first** (M8.137/M8.175 method: `ODINC_NO_CACHE=1 ODINC_DEBUG_SSA=1`,
+`ssa emit` / `ssa fallback` lines joined to their `ssa lower failed` /
+`ssa select failed` reasons, this worktree at `05bf046`):
+
+| census | SSA-emitted / fallbacks | non-procedure-kind reasons |
+| --- | --- | --- |
+| `tests/src/bst.odin` | 318 / 155 | none (every fallback is a `(plan)` demotion rooted in `unsupported procedure kind` runtime leaves) |
+| json synthetic (fmt/strings/strconv/encoding-json/hash/math-big/..., u128/i128/f16/complex/quaternion struct fields unmarshalled, parsed and marshalled) | 799 / 158 | none |
+
+So the M8.137 census's 16 `UIToFP/FPToSI/FPToUI` 2-word sites
+(`parse_float`, `unmarshal_scalar`, `assign_int`, `integer_fits`) are already
+gone: 150 instances of those four procedure families SSA-emit since M8.147,
+and no i128/u128 <-> f32/f64 shape declines any more. i128/u128 -> complex is
+**unreachable**: the checker rejects `complex128(i128_val)`,
+`quaternion128(i128_val)` and the implicit assignment forms, also in generic
+instantiations ("Cannot cast ... from 'i128'"), so the `is_complex` branch's
+2-word guard is defensive only.
+
+What did remain were the f16 and aggregate-float conversion edges, found with
+focused probes:
+
+- f16 -> complex64/complex128 (`unsupported f16 conversion`), while
+  f16 -> complex32 already lowered (its component is a half: a bitcast);
+- f16/f32/f64 -> quaternion64/128/256 (`unsupported f16 conversion`,
+  `unsupported float conversion`);
+- complex64/complex128 -> quaternion64/128/256 (`unsupported conversion`).
+
+**SSA fix** (`src/ir/lower_2wordconv.odin`, wired into `lower_conversion`):
+`conv2w_f16_to_complex` widens the half through f32 (`lower_f16_conversion`)
+to the complex component and packs it with +0; `conv2w_scalar_to_quaternion`
+and `conv2w_complex_to_quaternion` fill a zeroed `[i, j, k, real]` object with
+the converted source at the real slot (and the imaginary part at slot i for a
+complex source). All components reuse `convert_component`, so the f16 edges go
+through the same F16_To_F32_Bits/F32_To_F16_Bits helpers as the rest of the
+backend.
+
+**Direct fix** (`src/backend/x64/module_emit.odin`, `emit_conversion`). The
+numeric -> complex path handed an f16's raw bits to `cvtsi2ss`/`cvtsi2sd`:
+`complex128(f16(1.5))` was `15872+0i` (the bit pattern read as an integer) and
+`complex64(f16(1.5))` was `f32(15872)`, for every non-zero half. A half now
+widens through f32 like every other f16 -> f32 conversion. Its quaternion path
+already converted halves correctly.
+
+**Bit-exactness** (three-way compiled differential oracle/direct/SSA, bit
+patterns printed by `transmute`). Two corpora:
+
+- f16 sources: 16 half patterns (0, -0, min/max subnormal, min normal, 0.333,
+  1, 1.5, -1, max finite, +/-inf, qNaN, qNaN with payload, sNaN, all-ones NaN)
+  through complex32/64/128 and quaternion64/128/256, plus f32/f64 ->
+  quaternion128/256: 22 lines. Before, SSA fell back on all of them and direct
+  differed from the oracle on all 32 complex64/128 component words. After, the
+  oracle and SSA agree on all 22 lines; direct agrees with them except
+  quaternion64/quaternion128 from the signaling NaN 0x7c01, where direct keeps
+  the signaling bit while the oracle (and SSA) quiet it - a pre-existing
+  direct quaternion quirk, untouched.
+- complex sources: complex128 and complex64 through quaternion64/128/256
+  (finite, signed zero, huge/tiny, NaN/inf components), 6 lines: oracle ==
+  direct == SSA on every line.
+- The json synthetic program itself prints identically under oracle, direct
+  and SSA.
+
+**Regression coverage** (`src/ir/lower_test.odin`): INTERP case
+`f16_complex_quaternion_conversions` (exact bit patterns for the f16 edges,
+including subnormals, infinities, NaN payloads, -0, and complex -> quaternion)
+and the PAIR case of the same name (a loop over the pattern table comparing the
+packed bit patterns against the scalar f16 -> f32/f64 conversion, plus f32/f64
+-> quaternion, f16 quaternion slots and complex -> quaternion).
+
+**E2E harness race.** The full-suite run exposed a pre-existing race:
+`build_and_run` and `build_and_run_ssa` cases of the same name run
+concurrently (`E2E_JOBS`) and shared `$TMP/$name` as source, binary and error
+path, so the SSA build could fail with `ETXTBSY` while the direct binary was
+executing (`make_map_capacity_non_nil` hit it). The SSA helper now uses
+`$TMP/${name}_ssa`.
+
+**Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
+`ODINC_BIN` set): `odin test src/ir` 53/53, `odin test src/backend/x64`
+115/115, and `tests/run.sh` with every package and e2e case green except the
+paused LLVM backend's `llvm.test_emit_llvm_scalar_corpus`, which fails
+identically at the clean base checkout (dde11a1) when the unit packages run
+concurrently and passes standalone - a pre-existing concurrency flake,
+unrelated to this change.
