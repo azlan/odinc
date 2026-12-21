@@ -1334,6 +1334,31 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 			}
+		} else if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Address_Of && stmt.exprs[0].or_index == 1 && len(stmt.locals) == multi_return_target_count(stmt, 2) {
+			// p, ok := &m[k] / &v.(T), or p := (&m[k]) or_continue.
+			ptr_v, ok_v, pair_ok := lower_addr_ok_pair(l, stmt.exprs[0])
+			if !pair_ok {
+				return
+			}
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				lower_or_check(l, types.BOOL, ok_v, stmt.or_err_index, stmt.or_action, stmt.or_label)
+				if l.failed {
+					return
+				}
+			}
+			for index, i in stmt.locals {
+				local_type := l.pd.locals[index].type
+				addr := local_slot(l, index)
+				if l.failed {
+					return
+				}
+				src := i == 0 ? ptr_v : ok_v
+				src_type := i == 0 ? stmt.exprs[0].type : types.BOOL
+				lower_store_multi_slot(l, src, src_type, local_type, addr)
+				if l.failed {
+					return
+				}
+			}
 		} else if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Overflow_Op {
 			// v, ok := overflow_add(a, b), or v := overflow_add(a, b) or_return.
 			pair, ok := lower_overflow_pair(l, stmt.exprs[0])
@@ -1361,15 +1386,44 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			}
 		} else if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Type_Assert {
 			// v, ok := u.(T): one multi-valued assertion fills every local.
-			for index, i in stmt.locals {
-				local_type := l.pd.locals[index].type
-				v := lower_multi_result_slot(l, stmt.exprs[0], i, local_type)
+			// With an or_* check the single local takes the payload and the
+			// ok flag drives the branch, evaluating the base once.
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				if len(stmt.locals) != 1 {
+					lower_fail(l, "type assertion or_check with multiple targets")
+					return
+				}
+				r, asserted := lower_type_assert(l, stmt.exprs[0])
+				if !asserted {
+					return
+				}
+				lower_or_check(l, types.BOOL, r.ok, stmt.or_err_index, stmt.or_action, stmt.or_label)
 				if l.failed {
 					return
+				}
+				index := stmt.locals[0]
+				local_type := l.pd.locals[index].type
+				v: Value_ID
+				if value_class(l.tt, local_type) == .Mem {
+					v = payload_ptr(l, r.payload, local_type)
+				} else {
+					v = load(&l.b, payload_ptr(l, r.payload, local_type), local_type)
 				}
 				store_local_value(l, index, v, local_type)
 				if l.failed {
 					return
+				}
+			} else {
+				for index, i in stmt.locals {
+					local_type := l.pd.locals[index].type
+					v := lower_multi_result_slot(l, stmt.exprs[0], i, local_type)
+					if l.failed {
+						return
+					}
+					store_local_value(l, index, v, local_type)
+					if l.failed {
+						return
+					}
 				}
 			}
 		} else if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Soa_Unzip {
@@ -1836,8 +1890,62 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			}
 			return
 		}
+		if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Address_Of && stmt.exprs[0].or_index == 1 && len(addrs) == multi_return_target_count(stmt, 2) {
+			// p, ok = &m[k] / &v.(T), or p = (&m[k]) or_break.
+			ptr_v, ok_v, pair_ok := lower_addr_ok_pair(l, stmt.exprs[0])
+			if !pair_ok {
+				return
+			}
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				lower_or_check(l, types.BOOL, ok_v, stmt.or_err_index, stmt.or_action, stmt.or_label)
+				if l.failed {
+					return
+				}
+			}
+			for addr, i in addrs {
+				if bf_storage[i] != types.INVALID {
+					lower_fail(l, "address-of assignment to a bit field")
+					return
+				}
+				if sw_counts[i] > 0 {
+					lower_fail(l, "address-of assignment to a multi-lane swizzle")
+					return
+				}
+				src := i == 0 ? ptr_v : ok_v
+				src_type := i == 0 ? stmt.exprs[0].type : types.BOOL
+				lower_store_multi_slot(l, src, src_type, stmt.lhs_list[i].type, addr)
+				if l.failed {
+					return
+				}
+			}
+			return
+		}
 		if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Type_Assert {
 			// v, ok = u.(T): one multi-valued assertion fills every target.
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				if len(addrs) != 1 {
+					lower_fail(l, "type assertion or_check with multiple targets")
+					return
+				}
+				r, asserted := lower_type_assert(l, stmt.exprs[0])
+				if !asserted {
+					return
+				}
+				lower_or_check(l, types.BOOL, r.ok, stmt.or_err_index, stmt.or_action, stmt.or_label)
+				if l.failed {
+					return
+				}
+				target_type := stmt.lhs_list[0].type
+				v: Value_ID
+				if value_class(l.tt, target_type) == .Mem {
+					v = payload_ptr(l, r.payload, target_type)
+					blit(&l.b, addrs[0], v, i64(types.size_of(l.tt, target_type)))
+				} else {
+					v = load(&l.b, payload_ptr(l, r.payload, target_type), target_type)
+					store(&l.b, addrs[0], v)
+				}
+				return
+			}
 			for addr, i in addrs {
 				target_type := stmt.lhs_list[i].type
 				v := lower_multi_result_slot(l, stmt.exprs[0], i, target_type)
@@ -3531,6 +3639,36 @@ lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		return pair.value
 	}
+	if left.kind == .Type_Assert {
+		// The tag-match flag is the or-check's error result; the payload is
+		// the expression's value (evaluated once, like lower_or_else).
+		r, asserted := lower_type_assert(l, left)
+		if !asserted {
+			return INVALID_VALUE
+		}
+		lower_or_check(l, types.BOOL, r.ok, e.or_index, action, e.label)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		if e.type == types.INVALID || types.kind_of(tt, e.type) == .Void {
+			return INVALID_VALUE
+		}
+		if value_class(tt, e.type) == .Mem {
+			return payload_ptr(l, r.payload, e.type)
+		}
+		return load(&l.b, payload_ptr(l, r.payload, e.type), e.type)
+	}
+	if left.kind == .Address_Of && left.or_index == 1 {
+		ptr_v, ok_v, pair_ok := lower_addr_ok_pair(l, left)
+		if !pair_ok {
+			return INVALID_VALUE
+		}
+		lower_or_check(l, types.BOOL, ok_v, e.or_index, action, e.label)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return ptr_v
+	}
 	// Non-call expression (e.g. a bool or error-typed expression used with
 	// or_return): evaluate it directly as the error value.
 	err_val := lower_expr(l, left)
@@ -3649,6 +3787,16 @@ lower_or_else :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		cond_br(&l.b, ok_cond, val_bb, else_bb)
 		open_block(l, val_bb)
 		hot = pair.value
+	} else if left.kind == .Address_Of && left.or_index == 1 {
+		// `(&m[k]) or_else fallback` / `(&v.(T)) or_else fallback`: the
+		// ok flag selects between the pointer and the fallback.
+		ptr_v, ok_v, pair_ok := lower_addr_ok_pair(l, left)
+		if !pair_ok {
+			return INVALID_VALUE
+		}
+		cond_br(&l.b, ok_v, val_bb, else_bb)
+		open_block(l, val_bb)
+		hot = ptr_v
 	} else {
 		lower_failf(l, "or_else of an unsupported expression: %v", left.kind)
 		return INVALID_VALUE
@@ -5076,6 +5224,33 @@ lower_atomic_pair :: proc(l: ^Lowerer, e: ^checked.Expr) -> (old, ok: Value_ID) 
 		ok = icmp(&l.b, .Eq, types.BOOL, old, expected)
 	}
 	return old, ok
+}
+
+// lower_addr_ok_pair lowers a comma-ok address-of (`&m[k]` / `&v.(T)` with
+// or_index 1): the pointer value and the ok flag.
+@(private)
+lower_addr_ok_pair :: proc(l: ^Lowerer, e: ^checked.Expr) -> (ptr, ok: Value_ID, success: bool) {
+	if e == nil || e.kind != .Address_Of || e.or_index != 1 || e.left == nil {
+		lower_fail(l, "unsupported multi-result address-of")
+		return INVALID_VALUE, INVALID_VALUE, false
+	}
+	inner := e.left
+	if inner.kind == .Type_Assert {
+		r, asserted := lower_type_assert(l, inner)
+		if !asserted {
+			return INVALID_VALUE, INVALID_VALUE, false
+		}
+		return payload_ptr(l, r.payload, inner.type), r.ok, true
+	}
+	if inner.kind == .Index && inner.left != nil && is_map_type(l, inner.left.type) {
+		r, found := lower_map_lookup(l, inner.left, inner.right)
+		if !found {
+			return INVALID_VALUE, INVALID_VALUE, false
+		}
+		return payload_ptr(l, r.value, inner.type), r.found, true
+	}
+	lower_fail(l, "unsupported multi-result address-of operand")
+	return INVALID_VALUE, INVALID_VALUE, false
 }
 
 // Overflow_Pair is the two-result value of an overflow intrinsic
