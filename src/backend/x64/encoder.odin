@@ -438,6 +438,39 @@ lea_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	emit_mem_op(e, 0x8D, dst, base, disp, true)
 }
 
+// lea r64, [base + index*scale + disp] (SIB form). `index` must not be RSP.
+lea_r64_m64_indexed :: proc(e: ^Emitter, dst, base, index: Reg, scale: u8, disp: i32) {
+	emit_rex_bits(e, true, (u8(dst) & 0x08) != 0, (u8(index) & 0x08) != 0, (u8(base) & 0x08) != 0)
+	append(&e.code, 0x8D)
+	base_low := u8(base) & 0x07
+	mod := u8(0x00)
+	if disp == 0 && base_low != 5 {
+		mod = 0x00
+	} else if disp >= -128 && disp <= 127 {
+		mod = 0x40
+	} else {
+		mod = 0x80
+	}
+	append(&e.code, mod | ((u8(dst) & 0x07) << 3) | 0x04) // rm = 100: SIB follows
+	sc: u8
+	switch scale {
+	case 1:
+		sc = 0
+	case 2:
+		sc = 1
+	case 4:
+		sc = 2
+	case 8:
+		sc = 3
+	}
+	append(&e.code, (sc << 6) | ((u8(index) & 0x07) << 3) | base_low)
+	if mod == 0x40 {
+		append(&e.code, u8(i8(disp)))
+	} else if mod == 0x80 {
+		emit_u32(e, u32(disp))
+	}
+}
+
 // mov r64, [base + disp]
 mov_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	emit_mem_op(e, 0x8B, dst, base, disp, true)

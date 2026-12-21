@@ -353,6 +353,15 @@ Proc_Builder :: struct {
 	// cuts over, which is always semantics-preserving.
 	eq_stack: [64]types.ID,
 	eq_depth: int,
+	// Branch-context flags (M8.187): a statement that branches on a boolean
+	// sets want_branch_flags before evaluating the condition; the generic
+	// comparison tail then leaves the flags live and records the condition
+	// in pending_cc instead of materializing a 0/1 value, so the consumer
+	// can emit cmp + jcc directly. Both are consumed by the first emit_expr
+	// entered, so they can never leak into a nested expression.
+	want_branch_flags: bool,
+	pending_cc:        Condition,
+	pending_cc_valid:  bool,
 }
 
 @(private)
@@ -5174,8 +5183,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				add_r64_r64(e, .RAX, .RCX)
 				return
 			}
-			mov_r64_imm64(e, .RCX, u64(elem_size))
-			imul_r64_r64(e, .RAX, .RCX)
+			emit_scale_reg(p, .RAX, elem_size)
 			pop_reg(p, .RCX)
 			add_r64_r64(e, .RAX, .RCX)
 			return
@@ -5185,30 +5193,50 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			return
 		}
 		emit_expr(p, expr.left)
-		if base_kind == .Dynamic && types.info_of(&p.m.program.types, arr_type).is_fixed_cap {
+		slice_like := base_kind == .Slice || base_kind == .String || base_kind == .Dynamic
+		fixed_cap := base_kind == .Dynamic && types.info_of(&p.m.program.types, arr_type).is_fixed_cap
+		// M8.187: a leaf index (literal or scalar local) is evaluated straight
+		// into RDX, so the base pointer and length stay in RAX/RCX instead of
+		// round-tripping through the machine stack.
+		fast_index := false
+		if fixed_cap {
 			mov_r64_m64(e, .RCX, .RAX, i32(types.fixed_cap_len_offset(&p.m.program.types, types.elem_of(&p.m.program.types, arr_type), types.info_of(&p.m.program.types, arr_type).array_len)))
 			push_rax(p)
 			push_reg(p, .RCX)
-		} else if base_kind == .Slice || base_kind == .String || base_kind == .Dynamic {
+		} else if slice_like {
 			mov_r64_m64(e, .RCX, .RAX, 8) // length
 			mov_r64_m64(e, .RAX, .RAX, 0) // data pointer
-			push_rax(p)
-			push_reg(p, .RCX)
+			if emit_simple_operand_to_reg(p, expr.right, .RDX) {
+				fast_index = true
+			} else {
+				push_rax(p)
+				push_reg(p, .RCX)
+			}
+		} else if base_kind == .Array || base_kind == .Pointer || base_kind == .Multi_Pointer {
+			if emit_simple_operand_to_reg(p, expr.right, .RDX) {
+				fast_index = true
+			} else {
+				push_rax(p)
+			}
 		} else {
 			push_rax(p)
 		}
-		emit_expr(p, expr.right) // rax = index
+		idx_reg := Reg.RDX if fast_index else Reg.RAX
+		if !fast_index {
+			emit_expr(p, expr.right) // rax = index
+		}
 		if arr_info.key_elem != types.INVALID && types.is_enum(&p.m.program.types, arr_info.key_elem) {
 			min_idx := types.info_of(&p.m.program.types, arr_info.key_elem).enum_min_value
 			if min_idx > 0 {
-				sub_r64_imm32(e, .RAX, u32(min_idx))
+				sub_r64_imm32(e, idx_reg, u32(min_idx))
 			} else if min_idx < 0 {
 				add_val := -min_idx
 				if add_val <= 0x7fffffff {
-					add_r64_imm32(e, .RAX, u32(add_val))
+					add_r64_imm32(e, idx_reg, u32(add_val))
 				} else {
-					mov_r64_imm64(e, .RCX, u64(add_val))
-					add_r64_r64(e, .RAX, .RCX)
+					// idx_reg is RDX or RAX, never R11.
+					mov_r64_imm64(e, .R11, u64(add_val))
+					add_r64_r64(e, idx_reg, .R11)
 				}
 			}
 		}
@@ -5219,27 +5247,46 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		if base_kind != .Pointer && base_kind != .Multi_Pointer && !(base_kind == .Array && arr_info.array_len == 0) {
 			// The length is loaded before both checks so a failure can report
 			// index and count together (the reference's message).
-			if base_kind == .Slice || base_kind == .String || base_kind == .Dynamic {
+			if !fast_index && slice_like {
 				pop_reg(p, .RCX) // length
-			} else {
+			} else if !slice_like {
 				mov_r32_imm32(e, .RCX, u32(arr_info.array_len))
 			}
 			ok_low := new_label(p)
-			test_r64_r64(e, .RAX, .RAX)
+			test_r64_r64(e, idx_reg, idx_reg)
 			emit_jcc(p, .GE, ok_low)
+			if idx_reg != .RAX && !p.no_bounds_check {
+				// The failure report reads index/count from RAX/RCX; the
+				// base pointer in RAX is dead once it never returns.
+				mov_r64_r64(e, .RAX, idx_reg)
+			}
 			emit_bounds_fail_index(p)
 			bind_label(p, ok_low)
 			ok_high := new_label(p)
-			cmp_r64_r64(e, .RAX, .RCX)
+			cmp_r64_r64(e, idx_reg, .RCX)
 			emit_jcc(p, .L, ok_high)
+			if idx_reg != .RAX && !p.no_bounds_check {
+				mov_r64_r64(e, .RAX, idx_reg)
+			}
 			emit_bounds_fail_index(p)
 			bind_label(p, ok_high)
 		}
 
-		mov_r64_imm64(e, .RCX, u64(elem_size))
-		imul_r64_r64(e, .RAX, .RCX)
-		pop_reg(p, .RCX)
-		add_r64_r64(e, .RAX, .RCX)
+		if fast_index {
+			switch elem_size {
+			case 1:
+				add_r64_r64(e, .RAX, .RDX)
+			case 2, 4, 8:
+				lea_r64_m64_indexed(e, .RAX, .RAX, .RDX, u8(elem_size), 0)
+			case:
+				emit_scale_reg(p, .RDX, elem_size)
+				add_r64_r64(e, .RAX, .RDX)
+			}
+		} else {
+			emit_scale_reg(p, .RAX, elem_size)
+			pop_reg(p, .RCX)
+			add_r64_r64(e, .RAX, .RCX)
+		}
 
 	case .Array_Literal, .Struct_Literal, .Set_Literal, .Map_Literal, .Dynamic_Literal, .Simd_Permute, .Simd_Round, .Fused_Mul_Add, .Load_Data, .Reserve_Soa, .Soa_Pointer_Make:
 		emit_expr(p, expr)
@@ -14931,8 +14978,7 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 			emit_jcc(p, .AE, done_write_fx)
 			mov_r64_m64(e, .RAX, .RBP, -i32(spread_temp))
 			mov_r64_r64(e, .RDX, .R11)
-			mov_r64_imm64(e, .RCX, u64(elem_size))
-			imul_r64_r64(e, .RDX, .RCX)
+			emit_scale_reg(p, .RDX, elem_size)
 			add_r64_r64(e, .RAX, .RDX)
 			mov_r64_m64(e, .RCX, .R9, len_off_fx)
 			add_r64_r64(e, .RCX, .R11)
@@ -14945,8 +14991,7 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 			bind_label(p, done_write_fx)
 		} else {
 			mov_r64_m64(e, .R10, .R9, len_off_fx)
-			mov_r64_imm64(e, .RCX, u64(elem_size))
-			imul_r64_r64(e, .R10, .RCX)
+			emit_scale_reg(p, .R10, elem_size)
 			for stage_t, si_fx in stage_temps {
 				skip_i := new_label(p)
 				mov_r64_imm64(e, .RCX, u64(cap_fx))
@@ -15073,8 +15118,7 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		proc_temp := alloc_temp(p, 8)
 		data_temp := alloc_temp(p, 8)
 		zero_temp := alloc_temp(p, 8)
-		mov_r64_imm64(e, .RCX, u64(elem_size))
-		imul_r64_r64(e, .RAX, .RCX)
+		emit_scale_reg(p, .RAX, elem_size)
 		mov_m64_r64(e, .RBP, -i32(size_temp), .RAX)
 		align_val := types.align_of(tt, elem_type)
 		if align_val < 1 { align_val = 1 }
@@ -15204,8 +15248,7 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		mov_r64_m64(e, .RAX, .RBP, -i32(newcap_temp))
 		mov_m64_r64(e, .R9, 16, .RAX)
 	} else {
-		mov_r64_imm64(e, .RCX, u64(elem_size))
-		imul_r64_r64(e, .RAX, .RCX)
+		emit_scale_reg(p, .RAX, elem_size)
 		mov_r64_r64(e, .RSI, .RAX)
 		mov_r32_imm32(e, .RDI, 0)
 		mov_r32_imm32(e, .RDX, 3)
@@ -16990,9 +17033,132 @@ emit_bit_field_assign :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	emit_bit_field_store(p, lhs, addr_off)
 }
 
+// invert_condition flips a condition code to its logical negation.
+@(private)
+invert_condition :: proc(cc: Condition) -> Condition {
+	inverted := cc
+	#partial switch cc {
+	case .E:
+		inverted = .NE
+	case .NE:
+		inverted = .E
+	case .L:
+		inverted = .GE
+	case .GE:
+		inverted = .L
+	case .LE:
+		inverted = .G
+	case .G:
+		inverted = .LE
+	case .B:
+		inverted = .AE
+	case .AE:
+		inverted = .B
+	case .BE:
+		inverted = .A
+	case .A:
+		inverted = .BE
+	}
+	return inverted
+}
+
+// emit_scale_reg multiplies `reg` by a constant stride: a shift for powers of
+// two, an immediate multiply otherwise (RCX is scratch in the last case).
+@(private)
+emit_scale_reg :: proc(p: ^Proc_Builder, reg: Reg, scale: int) {
+	if scale <= 1 {
+		return
+	}
+	e := &p.m.e
+	if scale & (scale - 1) == 0 {
+		sh: u8
+		v := scale
+		for v > 1 {
+			v >>= 1
+			sh += 1
+		}
+		shl_r64_imm8(e, reg, sh)
+	} else if scale <= 0x7fff_ffff {
+		imul_r64_r64_imm32(e, reg, reg, u32(scale))
+	} else {
+		mov_r64_imm64(e, .RCX, u64(scale))
+		imul_r64_r64(e, reg, .RCX)
+	}
+}
+
+// emit_simple_operand_to_reg evaluates a leaf operand (a literal or a scalar
+// local) directly into `dst`, without touching RAX or the machine stack, so a
+// binary operation can read its right operand without push/evaluate/pop.
+// Returns false - having emitted nothing - when the shape is not handled.
+@(private)
+emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: Reg) -> bool {
+	e := &p.m.e
+	tt := &p.m.program.types
+	#partial switch expr.kind {
+	case .Int_Literal:
+		if expr.int_hi != 0 {
+			return false
+		}
+		if expr.int_value == 0 {
+			xor_r32_r32(e, dst, dst)
+		} else if expr.int_value <= 0xffffffff {
+			mov_r32_imm32(e, dst, u32(expr.int_value))
+		} else {
+			mov_r64_imm64(e, dst, expr.int_value)
+		}
+		lit_kind := types.kind_of(tt, expr.type)
+		if expr.int_value != 0 && is_int_scalar_kind(lit_kind) {
+			emit_normalize_reg(e, lit_kind, dst)
+		}
+		return true
+	case .Bool_Literal:
+		mov_r32_imm32(e, dst, 1 if expr.bool_value else 0)
+		return true
+	case .Local:
+		kind := types.kind_of(tt, expr.type)
+		if is_aggregate_type(p, expr.type) || kind == .Bit_Set || kind == .I128 || kind == .U128 || is_float_kind(kind) {
+			return false
+		}
+		if effective_endian(tt, expr.type) == 2 {
+			return false
+		}
+		disp := local_disp_of(p, expr.local)
+		if is_int_scalar_kind(kind) {
+			emit_load_int_from_mem_to_reg(e, kind, dst, .RBP, disp)
+		} else {
+			mov_r64_m64(e, dst, .RBP, disp)
+		}
+		return true
+	}
+	return false
+}
+
+// emit_cond_jump branches on a boolean condition. When the condition lowered
+// to a plain comparison the flags are still live (see want_branch_flags), so a
+// single jcc replaces setcc + movzx + test + jcc; otherwise the value is tested.
+@(private)
+emit_cond_jump :: proc(p: ^Proc_Builder, target: int, jump_if_true: bool) {
+	if p.pending_cc_valid {
+		cc := p.pending_cc
+		if !jump_if_true {
+			cc = invert_condition(cc)
+		}
+		emit_jcc(p, cc, target)
+		p.pending_cc_valid = false
+		return
+	}
+	e := &p.m.e
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .NE if jump_if_true else .E, target)
+}
+
 @(private)
 emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
+	// A branch context applies to this expression only: consuming it here
+	// means nested expressions (operands, arguments) never see it.
+	want_flags := p.want_branch_flags
+	p.want_branch_flags = false
 	switch expr.kind {
 	case .Fixed_Point:
 		emit_fixed_point(p, expr)
@@ -17012,7 +17178,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			} else {
 				mov_r64_imm64(e, .RDX, expr.int_hi)
 			}
-		} else if is_int_scalar_kind(lit_kind) {
+		} else if is_int_scalar_kind(lit_kind) && expr.int_value != 0 {
+			// Zero is already canonical in a 64-bit register (xor clears it
+			// all), so it needs no sign/zero extension.
 			emit_normalize_rax(e, lit_kind)
 		}
 
@@ -17840,8 +18008,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			if !is_fixed_pop {
 				mov_r64_m64(e, .RAX, .RAX, 0)
 			}
-			mov_r64_imm64(e, .RCX, u64(elem_size))
-			imul_r64_r64(e, .RDX, .RCX)
+			emit_scale_reg(p, .RDX, elem_size)
 			add_r64_r64(e, .RAX, .RDX)
 			emit_load_at_rax(p, elem_type)
 		}
@@ -18034,8 +18201,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				emit_expr(p, expr.left)
 				mov_m64_r64(e, .RBP, -i32(base_off), .RAX)
 				emit_expr(p, expr.right)
-				mov_r64_imm64(e, .RCX, u64(elem_size))
-				imul_r64_r64(e, .RAX, .RCX)
+				emit_scale_reg(p, .RAX, elem_size)
 				mov_r64_m64(e, .RCX, .RBP, -i32(base_off))
 				add_r64_r64(e, .RAX, .RCX)
 				emit_load_at_rax(p, info.elem)
@@ -18113,8 +18279,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_store_value_at_rbp(p, elem_type, -i32(elem_off))
 			dest_slot := alloc_temp(p, 8)
 			mov_r64_m64(e, .RAX, .RBP, -i32(idx_off))
-			mov_r64_imm64(e, .RCX, u64(elem_size))
-			imul_r64_r64(e, .RAX, .RCX)
+			emit_scale_reg(p, .RAX, elem_size)
 			lea_r64_m64(e, .RCX, .RBP, -i32(out_off))
 			add_r64_r64(e, .RCX, .RAX)
 			mov_m64_r64(e, .RBP, -i32(dest_slot), .RCX)
@@ -18323,10 +18488,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			lea_r64_m64(e, .R11, .RBP, -i32(v_off))
 			for bi in 0 ..< info.array_len {
 				emit_load_int_from_mem(e, ek, .RBP, -i32(idx_off) + i32(bi * elem_size))
-				if elem_size != 1 {
-					mov_r64_imm64(e, .RCX, u64(elem_size))
-					imul_r64_r64(e, .RAX, .RCX)
-				}
+				emit_scale_reg(p, .RAX, elem_size)
 				add_r64_r64(e, .RAX, .R11)
 				emit_load_int_from_mem_to_reg(e, ek, .RCX, .RAX, 0)
 				emit_store_int_reg_to_mem(e, ek, .RDX, i32(bi * elem_size), .RCX)
@@ -19521,10 +19683,12 @@ case .Complex_Construct:
 		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor, .AndNot, .Shl, .Shr, .Mod,
 		     .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 			emit_expr(p, expr.left)
-			push_rax(p)
-			emit_expr(p, expr.right)
-			mov_r64_r64(e, .RCX, .RAX)
-			pop_reg(p, .RAX)
+			if !emit_simple_operand_to_reg(p, expr.right, .RCX) {
+				push_rax(p)
+				emit_expr(p, expr.right)
+				mov_r64_r64(e, .RCX, .RAX)
+				pop_reg(p, .RAX)
+			}
 
 			int_signed := is_signed_int_kind(left_kind)
 			switch expr.binary_op {
@@ -19673,7 +19837,13 @@ case .Complex_Construct:
 				case .Gt: cond = int_signed ? .G : .A
 				case .Ge: cond = int_signed ? .GE : .AE
 				}
-				emit_bool_from_flags(e, cond)
+				if want_flags {
+					// The consumer branches: leave the flags live.
+					p.pending_cc = cond
+					p.pending_cc_valid = true
+				} else {
+					emit_bool_from_flags(e, cond)
+				}
 			case .Min, .Max:
 				unreachable()
 			case .LAnd, .LOr, .In:
@@ -22159,9 +22329,9 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		if stmt.label != "" {
 			append(&p.loops, Loop_Target{break_label = after_label, continue_label = -1, defer_mark = if_mark, is_switch = true, label = stmt.label})
 		}
+		p.want_branch_flags = true
 		emit_expr(p, stmt.cond)
-		test_r64_r64(e, .RAX, .RAX)
-		emit_jcc(p, .E, else_label)
+		emit_cond_jump(p, else_label, false)
 		then_mark := len(p.defers)
 		for s in stmt.body {
 			emit_stmt(p, s)
@@ -22770,9 +22940,9 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		}
 		bind_label(p, cond_label)
 		if stmt.cond != nil {
+			p.want_branch_flags = true
 			emit_expr(p, stmt.cond)
-			test_r64_r64(e, .RAX, .RAX)
-			emit_jcc(p, .E, end_label)
+			emit_cond_jump(p, end_label, false)
 		}
 		loop_defer_mark := len(p.defers)
 		append(&p.loops, Loop_Target{break_label = end_label, continue_label = post_label, defer_mark = loop_defer_mark, unlabeled_break = true, label = stmt.label})
