@@ -9678,7 +9678,12 @@ main :: proc() -> int {
 		// complex128, a packed complex64, an odd-size [3]u8, a [2]u64
 		// aggregate, a 32-byte wide SIMD value, a one-word bit set
 		// through a mismatched pointer
-		// destination, and the aliasing aggregate snapshot.
+		// destination, and the aliasing aggregate snapshot. M8.162 adds
+		// runtime-value endian forms: BE/LE scalars, u128be/i128be pairs
+		// (byte-swapped high word first; regular store and load readback
+		// included), f32be/f64be (and LE) floats, endian-field aggregates
+		// and arrays, and BE bit sets (stored raw bytes only - the direct
+		// emitter's typed BE bit-set load diverges pre-existing).
 		"unaligned_store_widths",
 		`package main
 import "base:intrinsics"
@@ -9743,6 +9748,149 @@ Endian_Probe :: #force_no_inline proc(off: int) -> int {
 	return 42
 }
 
+// Runtime-value endian scalars (M8.162): the constant Endian_Probe above
+// only exercises compile-time values; these convert runtime parameters.
+EndianScalarRT_Probe :: #force_no_inline proc(off: int, a: u16, b: i32, c: u64) -> int {
+	buf: [64]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	base := rawptr(uintptr(&buf[0]) + uintptr(off))
+	intrinsics.unaligned_store((^u16be)(base), u16be(a))
+	ub := transmute(u32)b
+	intrinsics.unaligned_store((^i32be)(rawptr(uintptr(base) + 3)), i32be(b))
+	intrinsics.unaligned_store((^u64be)(rawptr(uintptr(base) + 8)), u64be(c))
+	intrinsics.unaligned_store((^u64le)(rawptr(uintptr(base) + 17)), u64le(c))
+	if buf[off] != u8(a >> 8) || buf[off + 1] != u8(a) { return 1 }
+	for j in 0 ..< 4 {
+		if buf[off + 3 + j] != u8(ub >> uint(24 - 8 * j)) { return 2 + j }
+	}
+	for j in 0 ..< 8 {
+		if buf[off + 8 + j] != u8(c >> uint(56 - 8 * j)) { return 10 + j }
+		if buf[off + 17 + j] != u8(c >> uint(8 * j)) { return 20 + j }
+	}
+	return 42
+}
+
+// Big-endian 128-bit pairs (M8.162): the SSA pair store/load used to drop
+// the endian swap entirely (host-order words), and the interpreter swapped
+// each word without exchanging them. BE memory order is the swapped high
+// word first, then the swapped low word.
+EndianPair_Probe :: #force_no_inline proc(off: int, lo, hi: u64) -> int {
+	buf: [96]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	base := rawptr(uintptr(&buf[0]) + uintptr(off))
+	v128: u128 = transmute(u128)([2]u64{lo, hi})
+	intrinsics.unaligned_store((^u128be)(base), u128be(v128))
+	for j in 0 ..< 8 {
+		if buf[off + j] != u8(hi >> uint(56 - 8 * j)) { return 1 + j }
+		if buf[off + 8 + j] != u8(lo >> uint(56 - 8 * j)) { return 10 + j }
+	}
+	got := intrinsics.unaligned_load((^u128be)(base))
+	if u128(got) != v128 { return 30 }
+	// Little-endian pair: host order, low word first.
+	intrinsics.unaligned_store((^u128le)(base), u128le(v128))
+	for j in 0 ..< 8 {
+		if buf[off + j] != u8(lo >> uint(8 * j)) { return 31 + j }
+		if buf[off + 8 + j] != u8(hi >> uint(8 * j)) { return 40 + j }
+	}
+	// A regular (non-intrinsic) store of the BE pair must agree.
+	p := (^u128be)(rawptr(uintptr(base) + 20))
+	p^ = u128be(v128)
+	for j in 0 ..< 8 {
+		if buf[off + 20 + j] != u8(hi >> uint(56 - 8 * j)) { return 50 + j }
+		if buf[off + 28 + j] != u8(lo >> uint(56 - 8 * j)) { return 60 + j }
+	}
+	if u128(p^) != v128 { return 70 }
+	// Negative i128be, computed at runtime: hi word all ones, low word
+	// 0xFFFFFFFFFFFFCFC7 -12345.
+	intrinsics.unaligned_store((^i128be)(rawptr(uintptr(base) + 40)), i128be(i128(-12345)))
+	for j in 0 ..< 8 {
+		if buf[off + 40 + j] != 0xFF { return 71 + j }
+	}
+	for j in 0 ..< 6 {
+		if buf[off + 48 + j] != 0xFF { return 80 + j }
+	}
+	if buf[off + 54] != 0xCF || buf[off + 55] != 0xC7 { return 90 }
+	neg := intrinsics.unaligned_load((^i128be)(rawptr(uintptr(base) + 40)))
+	if i128(neg) != i128(-12345) { return 91 }
+	return 42
+}
+
+// Big-endian floats (M8.162): f32be/f64be values are byte-swapped in
+// memory. The SSA float store/load never swapped, nor did the
+// interpreter, nor did the direct emitter's unaligned float store.
+EndianFloat_Probe :: #force_no_inline proc(off: int, fb: u32, db: u64) -> int {
+	buf: [64]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	base := rawptr(uintptr(&buf[0]) + uintptr(off))
+	intrinsics.unaligned_store((^f32be)(base), f32be(transmute(f32)fb))
+	intrinsics.unaligned_store((^f64be)(rawptr(uintptr(base) + 5)), f64be(transmute(f64)db))
+	intrinsics.unaligned_store((^f32le)(rawptr(uintptr(base) + 14)), f32le(transmute(f32)fb))
+	intrinsics.unaligned_store((^f64le)(rawptr(uintptr(base) + 19)), f64le(transmute(f64)db))
+	for j in 0 ..< 4 {
+		if buf[off + j] != u8(fb >> uint(24 - 8 * j)) { return 1 + j }
+		if buf[off + 14 + j] != u8(fb >> uint(8 * j)) { return 10 + j }
+	}
+	for j in 0 ..< 8 {
+		if buf[off + 5 + j] != u8(db >> uint(56 - 8 * j)) { return 20 + j }
+		if buf[off + 19 + j] != u8(db >> uint(8 * j)) { return 30 + j }
+	}
+	g32 := intrinsics.unaligned_load((^f32be)(base))
+	if transmute(u32)f32(g32) != fb { return 40 }
+	g64 := intrinsics.unaligned_load((^f64be)(rawptr(uintptr(base) + 5)))
+	if transmute(u64)f64(g64) != db { return 41 }
+	// Regular BE float variables hold swapped bytes too.
+	w32: f32be = f32be(transmute(f32)fb)
+	w64: f64be = f64be(transmute(f64)db)
+	r32 := transmute(^[4]u8)(&w32)
+	r64 := transmute(^[8]u8)(&w64)
+	for j in 0 ..< 4 {
+		if r32[j] != u8(fb >> uint(24 - 8 * j)) { return 42 + j }
+	}
+	for j in 0 ..< 8 {
+		if r64[j] != u8(db >> uint(56 - 8 * j)) { return 50 + j }
+	}
+	if transmute(u32)f32(w32) != fb || transmute(u64)f64(w64) != db { return 60 }
+	return 42
+}
+
+// Endian fields inside memory-class aggregates (M8.162): the aggregate's
+// memory bytes are the fields' endian encodings (the u128be field goes
+// through the pair store). Also BE bit sets: only the stored raw bytes
+// are asserted - the direct emitter's typed BE bit-set load is a
+// pre-existing divergence outside this case.
+EndianAgg_Probe :: #force_no_inline proc(off: int, lo, hi: u64, x: u32) -> int {
+	buf: [128]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	base := rawptr(uintptr(&buf[0]) + uintptr(off))
+	v128: u128 = transmute(u128)([2]u64{lo, hi})
+	v := AggBE{a = u128be(v128), b = u32be(x)}
+	intrinsics.unaligned_store((^AggBE)(base), v)
+	for j in 0 ..< 8 {
+		if buf[off + j] != u8(hi >> uint(56 - 8 * j)) { return 1 + j }
+		if buf[off + 8 + j] != u8(lo >> uint(56 - 8 * j)) { return 10 + j }
+	}
+	for j in 0 ..< 4 {
+		if buf[off + 16 + j] != u8(x >> uint(24 - 8 * j)) { return 20 + j }
+	}
+	// Pair-element array of BE values.
+	arr := [2]u128be{u128be(v128), u128be(v128)}
+	intrinsics.unaligned_store((^[2]u128be)(rawptr(uintptr(base) + 24)), arr)
+	for e in 0 ..< 2 {
+		for j in 0 ..< 8 {
+			if buf[off + 24 + e * 16 + j] != u8(hi >> uint(56 - 8 * j)) { return 30 + e * 8 + j }
+			if buf[off + 24 + e * 16 + 8 + j] != u8(lo >> uint(56 - 8 * j)) { return 50 + e * 8 + j }
+		}
+	}
+	// BE bit sets: raw stored bytes only (see the comment above).
+	bs16: BS16BE = {.A, .Z}
+	intrinsics.unaligned_store((^BS16BE)(rawptr(uintptr(base) + 60)), bs16)
+	if buf[off + 60] != 0 || buf[off + 71] != 0 || buf[off + 72] != 2 || buf[off + 75] != 1 { return 70 }
+	bs4: BS4BE = {.A, .Z}
+	intrinsics.unaligned_store((^BS4BE)(rawptr(uintptr(base) + 80)), bs4)
+	if buf[off + 80] != 2 || buf[off + 81] != 0 || buf[off + 82] != 0 || buf[off + 83] != 1 { return 71 }
+	return 42
+}
+
 Pair_Probe :: #force_no_inline proc(off: int, lo: u64, hi: u64, cb: u64) -> int {
 	buf: [64]u8
 	for i in 0 ..< len(buf) { buf[i] = 0xEE }
@@ -9767,6 +9915,10 @@ Pair_Probe :: #force_no_inline proc(off: int, lo: u64, hi: u64, cb: u64) -> int 
 Agg :: struct { a, b: u32 }
 Mode :: enum { Read, Write, Exec, Seek, Trunc, Append, Create, Temp }
 BS :: bit_set[Mode; u8]
+Letters :: enum { A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z }
+AggBE :: struct { a: u128be, b: u32be }
+BS16BE :: bit_set[Letters; u128be]
+BS4BE :: bit_set[Letters; u32be]
 
 Agg_Probe :: #force_no_inline proc(off: int) -> int {
 	buf: [128]u8
@@ -9807,6 +9959,12 @@ main :: proc() -> int {
 	if Float_Probe(6, 0x7F7FFFFF, 0x3FF0000000000000) != 42 { return 4 }
 	if Endian_Probe(1) != 42 { return 5 }
 	if Endian_Probe(3) != 42 { return 6 }
+	if EndianScalarRT_Probe(3, 0x1122, -0x01020304, 0x0102030405060708) != 42 { return 13 }
+	if EndianPair_Probe(1, 0x0123456789ABCDEF, 0xFEDCBA9876543210) != 42 { return 14 }
+	if EndianPair_Probe(3, 0x8000000000000001, 0x00000000000000FF) != 42 { return 15 }
+	if EndianFloat_Probe(2, 0x40200000, 0xC00C000000000000) != 42 { return 16 }
+	if EndianFloat_Probe(6, 0x7F7FFFFF, 0x3FF0000000000000) != 42 { return 17 }
+	if EndianAgg_Probe(1, 0x0123456789ABCDEF, 0xFEDCBA9876543210, 0xAABBCCDD) != 42 { return 18 }
 	if Pair_Probe(3, 0x0123456789ABCDEF, 0xFEDCBA9876543210, 0xC02000003FC00000) != 42 { return 7 }
 	if Agg_Probe(2) != 42 { return 8 }
 	if Agg_Probe(7) != 42 { return 9 }

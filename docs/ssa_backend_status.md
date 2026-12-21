@@ -8847,3 +8847,45 @@ direct-emitter `.256` lowering and the CPUID VAES unmasking above,
 the `.512` VAES/pclmulqdq forms (precise declines; the lane pattern
 would generalize to a validated 64-byte signature), and runtime-imm8
 `pclmulqdq.256` (precise decline, unchanged since M8.153).
+## M8.162 (tentative) endian-correct SSA pair/float stores (Unaligned_Store follow-up)
+
+The M8.158 follow-up noted "SSA stores u128be host-order — a pre-existing
+divergence". Byte probes (odd offsets, oracle vs direct vs SSA, runtime
+values) localized three drops: (1) `sel_pair_store`/`sel_pair_load` split
+BE pairs (u128be/i128be, 16-byte BE bit sets) into host-order INT word
+ops — no byte swap and no word exchange, so regular pair stores were
+wrong too, not just `unaligned_store`; (2) the SSA encoder's F32/F64
+Store/Load never swapped f32be/f64be (regular stores included);
+(3) the interpreter swapped each pair word in place without exchanging
+them and never swapped BE floats; BE bit sets also needed the effective
+(key-element) endianness the direct emitter uses.
+
+Fixes: selection emits Bswap word ops in exchanged order for BE pairs;
+the encoder float Load/Store byte-swaps via the integer register
+(the direct emitter's typed-float sequences); the interpreter exchanges
+BE pair words (16-byte), swaps BE floats, and uses effective endianness
+(including global images). No lowering change was needed:
+`lower_unaligned_store`'s plain store/blit inherit the corrected forms,
+and memory-class aggregates were already byte-correct once their pair
+fields store correctly. LE forms were already host-order-correct
+everywhere; BE SIMD lanes are rejected by the oracle; 9..15-byte BE bit
+sets are unreachable (endian underlying types are 1/2/4/8/16 bytes), so
+nothing is declined.
+
+Direct-emitter divergence found and fixed in passing: the direct
+`.Unaligned_Store` float branch stored host-order (f32be/f64be wrong vs
+the oracle; regular stores were correct); it now uses
+`emit_store_typed_float`. Left pre-existing: the direct typed BE bit-set
+*load* returns wrong bits (stored bytes are correct in all backends);
+the PAIR case asserts raw bytes only for BE bit sets.
+
+**Evidence.** Probes (u16be..u64be/i32be, u128be/i128be/u128le/i128le,
+f32be/f64be/f32le/f64le, endian-field aggregates and arrays, regular
+stores/loads, BE bit sets) at odd offsets: before, SSA diverged on
+u128be/i128be and f32be/f64be (and the direct emitter on f32be/f64be
+unaligned stores); after, SSA == oracle == direct on every section
+except the direct BE bit-set typed load noted above. Extended PAIR case
+`unaligned_store_widths` (runtime endian scalars, BE pairs with regular
+store + load readback, BE/LE floats with readback, BE aggregates/arrays,
+BE bit-set raw bytes). Suites under flock: `odin test src/ir` with
+ODINC_BIN 47/47, `odin test src/backend/x64` 114/114.
