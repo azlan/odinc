@@ -8168,3 +8168,94 @@ both the staging and the callee frame out of the blocks.
   (32-byte constant and 64-byte dynamic alignment, SSA-only since the
   direct emitter guarantees only 16).
 - Suites: `src/ir` 45/45, `src/backend/x64` 109/109 (`ODINC_BIN` set).
+
+## M8.152 Vec128 lane arithmetic in the IR interpreter
+
+The interpreter held a Vec128 value as two machine words (`Reg.i`/`Reg.i2`)
+but dispatched the scalar IR ops on it through the one-word paths:
+`Add`/`Sub`/`Mul`/`And`/`Or`/`Xor`/shifts/`Neg`/`Not` computed on the low
+word and dropped the high word, `FAdd`..`FDiv` read the unused float fields
+(zero), integer div/rem divided the low words, `Vec_Shuffle` was not
+implemented at all ("unsupported instruction"), and `ICmp`/`FCmp`/
+conversions/counts compared or converted the low word only. Selection
+(`sel_vec_bin`) lowers the same scalar IR ops on a Vec128 class to the
+packed MIR forms (`Vec_Add` .. `Vec_Xor`, packed shifts), so the
+interpreter now executes them lane-wise (`interp_vec_bin` /
+`interp_vec_neg` / `interp_vec_shuffle` in `src/ir/interp.odin`), mirroring
+the packed forms where selection emits them and the direct emitter's lane
+loop where selection declines the shape (the procedure then falls back to
+the direct emitter when compiled, so compiled results are the direct
+ones). Facts that pin the semantics:
+
+- Float lanes arrive as the integer IR ops: lowering emits `Add`/`Sub`/
+  `Mul`/`UDiv` (not `FAdd`..) on a float Vec128, and selection maps them to
+  `Vec_Add`/`Vec_Sub`/`Vec_Mul`/`Vec_Div` packed float forms. The
+  interpreter therefore computes float lanes for those ops (and for the
+  `F*` spellings, should they ever appear), rounding f32 lanes per lane.
+- Shifts follow the encoder's scalar fallback, which is also the direct
+  emitter's lane loop: the lane widens to 64 bits (zero-extended, or
+  sign-extended for `Sar`), the count - a scalar U64 or a per-lane count
+  vector, read as the lane's bit pattern - is masked to 6 bits, and the
+  result truncates to the lane width. Probed on the direct emitter (and
+  identical under `-backend:ssa`): counts 32/33/63/64/65/127/128/255 on
+  u8/u16/i32/u64 lanes wrap through the mask (e.g. `1 << 64 == 1`,
+  `-8 >> 65 == -4`), and an f32 count lane shifts by its bit pattern
+  (`1.1f` shifts by 13).
+- f16 arithmetic (`+ - * /`, min/max, negation) never reaches the
+  interpreter as a scalar op: lowering diverts it to the memory lane loop.
+  A scalar op on f16 lanes that did reach it is declined with selection's
+  "f16 vector operation" message; f16 bitwise/shift shapes stay on the
+  integer bit-pattern paths (whole-word bitwise, 16-bit pattern shifts).
+
+Op table (scalar IR ops on Vec128 operands):
+
+| IR op | lanes | interpreter | selection |
+|-------|-------|-------------|-----------|
+| Add, Sub | int (wrap), f32/f64 | lane-wise | Vec_Add/Vec_Sub packed |
+| Mul | f32/f64 | lane-wise | Vec_Mul packed |
+| Mul | int | lane-wise (standalone test) | declines ("unsupported integer vector operation") |
+| SDiv/UDiv (float `/`) | f32/f64 | lane-wise float div | Vec_Div packed |
+| SDiv/UDiv/SRem/URem | int | lane-wise (unreachable from checker-legal source: int simd `/`/`%` are rejected) | declines |
+| FAdd/FSub/FMul/FDiv | f32/f64 | lane-wise (not emitted by lowering today) | Vec_* via sel_bin |
+| And, Or, Xor | any (incl. f16 patterns) | whole-word bitwise | Vec_And/Or/Xor (declines f16) |
+| Shl, Shr, Sar | int lanes, scalar or vector counts | 64-bit widen + count&63 + truncate | Vec_Shl/Shr/Shr_A |
+| Shl, Shr, Sar | float/f16 lane patterns | bit-pattern shifts (standalone test) | declines |
+| Neg | int wrap, float/f16 sign flip | lane-wise (standalone test) | declines ("unsupported vector unary operation") |
+| Not (`~`, `&~` half) | any | whole-word complement (standalone test) | declines |
+| Add/Sub/Mul/div/rem | f16 lanes | declined: "f16 vector operation" | declines (lowering diverts) |
+| Rem/Mod | float lanes | declined: "unsupported float vector operation" | declines |
+| Vec_Shuffle | packed pshufd + general lane form | implemented | Vec_Shuffle / memory expansion |
+| Vec_Cmp, Vec_Select, Vec_Reduce | - | already lane-wise; non-vector operands now declined precisely | matching declines |
+| ICmp, FCmp | - | declined: "vector comparison" (lane compares are Vec_Cmp) | declines |
+| Ext, Trunc | - | declined: "extend/truncate of a vector value" | declines |
+| SIToFP/UIToFP/FPToSI/FPToUI/FPExt/FPTrunc | - | declined: "conversion of a vector value" | declines |
+| Clz/Ctz/Popcount, Byte_Swap, Sqrt | - | declined: "unsupported vector unary operation" | declines |
+| Bitcast | Vec128 <-> Vec128 | whole-word move (already) | whole-XMM move |
+| Bitcast | Vec128 <-> non-vector | declined: "bitcast between a vector and a non-vector value" | declines |
+| Const_Int | non-zero Vec128 | declined: "non-zero vector constant" | declines |
+| Make_Pair/Pair_Lo/Pair_Hi, Select, Copy, calls | - | unchanged (whole Reg passes through) | whole-value moves |
+
+A scalar (non-Vec128) operand to a non-shift vector op is declined with
+selection's "scalar operand to a vector operation"; per-lane integer
+division by zero errors with the lane index. Nothing computes on the low
+word any more.
+
+Regression coverage in `src/ir/lower_test.odin`: three INTERP cases
+(selection-supported shapes, so the compiled-differential harness asserts
+zero SSA fallbacks under linear/passes, linear/no-passes and spill/passes
+and compares against the direct emitter) - `vec128_int_arith` (i32/u8/u16/
+i64/u64 add/sub/bitwise plus scalar and vector shift counts past the lane
+width), `vec128_float_arith` (f32/f64 add/sub/mul/div, per-lane f32
+rounding, infinities and NaN lanes) and `vec128_shuffle` (pshufd swizzle,
+mixed-source and narrow-lane general shuffles, lane extract/replace) - and
+`test_interp_vec128_scalar_ops` for the selection-declined shapes the
+interpreter still executes (integer multiply, negation/complement/`&~`,
+float/f16 bit-pattern shifts), following the M8.145 pair pattern.
+
+Before/after (new cases against the pre-change interpreter, stashed):
+`vec128_int_arith` interpreted 1, `vec128_float_arith` interpreted 1,
+`vec128_shuffle` failed with "unsupported instruction Vec_Shuffle", and
+all four standalone cases returned their early failure codes (1/2). After:
+every lane check returns 42.
+
+Suites: `src/ir` 47/47 (`ODINC_BIN` set), `src/backend/x64` 111/111.
