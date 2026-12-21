@@ -5806,6 +5806,21 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if left_kind == .Array {
 			return const_int(&l.b, e.type, u64(types.info_of(l.tt, e.left.type).array_len))
 		}
+		if left_kind == .Map {
+			// The map handle points at the runtime Raw_Map: the data word's
+			// low six bits hold log2(capacity), and a nil map has capacity 0.
+			hdr := lower_expr(l, e.left)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			data_ptr := field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, types.U64))
+			data := load(&l.b, data_ptr, types.U64)
+			low := binary(&l.b, .And, types.U64, data, const_int(&l.b, types.U64, 63))
+			one := binary(&l.b, .Shl, types.U64, const_int(&l.b, types.U64, 1), low)
+			nonzero := icmp(&l.b, .Ne, types.BOOL, data, const_int(&l.b, types.U64, 0))
+			capacity := select_value(&l.b, types.U64, nonzero, one, const_int(&l.b, types.U64, 0))
+			return convert_value(l, capacity, types.U64, e.type)
+		}
 		if left_kind == .Dynamic {
 			if types.info_of(l.tt, e.left.type).is_fixed_cap {
 				return const_int(&l.b, e.type, u64(types.info_of(l.tt, e.left.type).array_len))
