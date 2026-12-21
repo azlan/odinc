@@ -5919,7 +5919,35 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		return const_eval_expr(env, e.low, false)
 
 	case .Binary:
-		left, left_ok := const_eval_expr(env, e.left, false)
+		// An untyped brace literal operand takes its bit_set type from the
+		// other operand when that operand is a bit_set (`{200} | S{1}` as
+		// well as `S{1} | {200}`); evaluate the typed side first there.
+		left_needs_bs_hint_c := e.left.kind == .Set_Literal && e.left.type_expr == nil
+		right_needs_bs_hint_c := e.right.kind == .Set_Literal && e.right.type_expr == nil
+		right_pre_c: Const_Value
+		right_pre_done_c := false
+		left: Const_Value
+		left_ok := false
+		bin_pre_eval_c := left_needs_bs_hint_c && !right_needs_bs_hint_c && e.right.kind != .Implicit_Selector && e.binary_op != .LAnd && e.binary_op != .LOr
+		if bin_pre_eval_c {
+			saved_exp_c := env.expected_type
+			rv_c, rv_c_ok := const_eval_expr(env, e.right, false)
+			env.expected_type = saved_exp_c
+			if !rv_c_ok {
+				return {}, false
+			}
+			right_pre_c = rv_c
+			right_pre_done_c = true
+			if types.kind_of(env.tt, strip_distinct_id(env.tt, rv_c.type)) == .Bit_Set {
+				env.expected_type = rv_c.type
+				left, left_ok = const_eval_expr(env, e.left, false)
+				env.expected_type = saved_exp_c
+			} else {
+				left, left_ok = const_eval_expr(env, e.left, false)
+			}
+		} else {
+			left, left_ok = const_eval_expr(env, e.left, false)
+		}
 		if !left_ok {
 			return {}, false
 		}
@@ -5964,7 +5992,19 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				}
 			}
 		}
-		if !right_ok {
+		if right_pre_done_c {
+			right = right_pre_c
+			right_ok = true
+		}
+		right_hinted_c := false
+		if !right_ok && right_needs_bs_hint_c && types.kind_of(env.tt, strip_distinct_id(env.tt, left.type)) == .Bit_Set {
+			saved_exp_r_c := env.expected_type
+			env.expected_type = left.type
+			right, right_ok = const_eval_expr(env, e.right, false)
+			env.expected_type = saved_exp_r_c
+			right_hinted_c = true
+		}
+		if !right_ok && !right_hinted_c {
 			right, right_ok = const_eval_expr(env, e.right, false)
 		}
 		if !right_ok {
@@ -6760,6 +6800,19 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			if expected_elem == types.INVALID && env.expected_type != types.INVALID && types.kind_of(env.tt, env.expected_type) == .Bit_Set {
 				expected_elem = types.bitset_elem(env.tt, env.expected_type)
 				expected_bs_id = env.expected_type
+			}
+			if expected_bs_id == types.INVALID && e.type_expr == nil {
+				// An untyped brace literal with no bit_set (or aggregate,
+				// handled above) type in context has no determinable type:
+				// the reference rejects it ("Missing type in compound
+				// literal") instead of defaulting to bit_set[0..=63].
+				// `{}` against an expected type is its zero value, and a
+				// union expected type determines the variant downstream.
+				exp_is_union_sl := env.expected_type != types.INVALID && types.kind_of(env.tt, strip_distinct_id(env.tt, env.expected_type)) == .Union
+				if !(len(e.args) == 0 && env.expected_type != types.INVALID) && !exp_is_union_sl {
+					diag.add(env.diags, e.pos, "Missing type in compound literal")
+					return {}, false
+				}
 			}
 			bs_lower: i64 = 0
 			bs_img_sl: []u8
@@ -28002,15 +28055,20 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			for types.kind_of(&c.program.types, exp_left_in) == .Pointer || types.is_distinct(&c.program.types, exp_left_in) {
 				exp_left_in = types.elem_of(&c.program.types, exp_left_in)
 			}
+			exp_bs_in_bin := exp_left_in
 			if types.kind_of(&c.program.types, exp_left_in) == .Bit_Set {
 				exp_left_in = types.elem_of(&c.program.types, exp_left_in)
 			} else if types.kind_of(&c.program.types, exp_left_in) == .Map {
 				exp_left_in = types.info_of(&c.program.types, exp_left_in).key_elem
 			}
-			// A scalar sibling (s in `{1, 2} * s`) must not override the
-			// declared result type (`u: V2 = ...`): the brace keeps the
-			// outer expected type and broadcasts against the scalar.
-			if e.left.kind == .Set_Literal && (((types.is_integer_kind(types.kind_of(&c.program.types, exp_left_in)) && !types.is_enum(&c.program.types, exp_left_in))) || types.is_float(&c.program.types, exp_left_in)) {
+			// A brace literal against a bit_set sibling takes the sibling's
+			// full bit_set type (`{200} | S{1}`), not its element type.
+			if e.left.kind == .Set_Literal && types.kind_of(&c.program.types, exp_bs_in_bin) == .Bit_Set {
+				c.expected_type = exp_bs_in_bin
+				convert_brace_literal(c, e.left, right_pre.type)
+				left = check_expr(c, e.left, false)
+				c.expected_type = saved_exp_bin0
+			} else if e.left.kind == .Set_Literal && (((types.is_integer_kind(types.kind_of(&c.program.types, exp_left_in)) && !types.is_enum(&c.program.types, exp_left_in))) || types.is_float(&c.program.types, exp_left_in)) {
 				left = check_expr(c, e.left, false)
 			} else {
 				c.expected_type = exp_left_in
@@ -30102,6 +30160,18 @@ diag.add(c.diags, e.pos, "slicing requires an array, string, or slice, got %s", 
 				out_sl2 := check_expr_impl(c, copy_sl2, allow_i64_min_magnitude, allow_multi)
 				c.expected_type = saved_exp_sl2
 				return out_sl2
+			}
+		}
+		if expected_bs_sl == types.INVALID && e.type_expr == nil {
+			// No bit_set type in context (typed literal, expected type or
+			// sibling operand): the reference rejects the literal instead
+			// of defaulting to bit_set[elem; 64]. `{}` against any expected
+			// type is its zero value, and a union expected type determines
+			// the variant downstream, so both keep the legacy paths below.
+			exp_is_union_sl2 := c.expected_type != types.INVALID && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, c.expected_type)) == .Union
+			if !(len(e.args) == 0 && c.expected_type != types.INVALID) && !exp_is_union_sl2 {
+				diag.add(c.diags, e.pos, "Missing type in compound literal")
+				return nil
 			}
 		}
 		for arg, i in e.args {
@@ -47642,6 +47712,10 @@ types.add_alias(&program.types, cd.name, tid)
 					diag.add(diags, gd.expr.pos, "slice global initializer must be based on a global array")
 				case .Nil_Literal:
 					diag.add(diags, gd.expr.pos, "cannot infer type for global '%s' from 'nil'", gd.name)
+				case .Set_Literal:
+					if gd.expr.type_expr == nil {
+						diag.add(diags, gd.expr.pos, "Missing type in compound literal")
+					}
 				}
 			}
 			if len(diags.items) == nd_gi {
