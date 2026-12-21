@@ -1914,12 +1914,32 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 
 	case .Global_Addr:
 		gi := int(inst.imm)
-		if gi < 0 || s.m.global_offsets == nil || gi >= len(s.m.global_offsets) {
+		if gi < 0 || gi >= len(s.m.program.globals) {
 			panic("ssa: global index out of range")
 		}
 		reg := Reg.RAX
 		if inst.dst.kind == .GP {
 			reg = Reg(u8(inst.dst.id))
+		}
+		if s.m.program.globals[gi].is_foreign {
+			// An imported data symbol has no storage in this module: load its
+			// address from the GOT slot, exactly like the direct emitter's
+			// foreign-global path.
+			g := &s.m.program.globals[gi]
+			symbol := g.foreign_link_name
+			if symbol == "" {
+				symbol = g.name
+			}
+			symbol = foreign_symbol_name(symbol)
+			off := mov_r64_rip_m64(e, reg)
+			append(&s.m.relocations, elf.Relocation{
+				offset = u64(off), kind = .GOTPCREL, target = .Symbol, symbol = symbol, addend = -4,
+			})
+			enc_store_gp(s, inst.dst, reg)
+			return
+		}
+		if gi < 0 || s.m.global_offsets == nil || gi >= len(s.m.global_offsets) {
+			panic("ssa: global index out of range")
 		}
 		off := lea_reg_rip(e, reg)
 		append(&s.m.relocations, elf.Relocation{

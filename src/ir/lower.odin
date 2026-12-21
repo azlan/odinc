@@ -5885,10 +5885,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 		g := &l.program.globals[e.global]
-		if g.is_foreign {
-			lower_failf(l, "unsupported global '%s'", g.name)
-			return INVALID_VALUE
-		}
+		// A foreign global is an imported data symbol: its address comes from
+		// a GOT slot (the selector emits the direct emitter's GOTPCREL load),
+		// so it is addressed like any other global here.
 		// A thread-local global is addressed like any other here: the
 		// selector emits the fs-relative TLS address instead of a .data one.
 		ptr := global_addr(&l.b, types.add_pointer(l.tt, g.type), e.global)
@@ -8788,14 +8787,34 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 		g := &l.program.globals[e.global]
-		if g.is_foreign {
-			lower_failf(l, "unsupported global '%s'", g.name)
-			return INVALID_VALUE
-		}
+		// Foreign globals are imported data symbols, addressed through their
+		// GOT slot by the selector (the direct emitter's GOTPCREL load).
 		return global_addr(&l.b, types.add_pointer(l.tt, g.type), e.global)
 
 	case .Deref:
 		return lower_expr(l, e.left)
+
+	case .Type_Assert:
+		// &u.(T): the payload address after the tag check, like the direct
+		// emitter's emit_type_assert_addr. The single-value form aborts on a
+		// tag mismatch (the same trap as lower_type_assert_abort).
+		if e.or_index != 0 {
+			lower_fail(l, "address of a multi-result type assertion")
+			return INVALID_VALUE
+		}
+		r, asserted := lower_type_assert(l, e)
+		if !asserted {
+			return INVALID_VALUE
+		}
+		ok_bb := create_block(&l.b)
+		fail_bb := create_block(&l.b)
+		cond_br(&l.b, r.ok, ok_bb, fail_bb)
+		switch_block(&l.b, fail_bb)
+		l.terminated = false
+		lower_abort(l, nil, .Type_Assertion)
+		switch_block(&l.b, ok_bb)
+		l.terminated = false
+		return payload_ptr(l, r.payload, e.type)
 
 	case .Struct_Literal, .Array_Literal:
 		// A literal has no lvalue of its own: materialize it and use the
@@ -14356,6 +14375,30 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		re := convert_component(l, complex_component(l, x, src, 0), selem, delem)
 		im := convert_component(l, complex_component(l, x, src, 1), selem, delem)
 		return complex_pack(l, dst, re, im)
+	}
+	if types.is_complex(l.tt, dst) {
+		// Numeric -> complex (complex32 is declined by the gate above): the
+		// real component is the converted source and the imaginary one +0,
+		// as the direct emitter stores them. f16 (an integer-class bit
+		// pattern here) and 2-word integer sources are not modelled: the
+		// direct emitter feeds their raw low word to cvtsi2sd, which this
+		// IR cannot mirror, so they keep falling back to it.
+		sk_c := types.kind_of(l.tt, src)
+		if sk_c != .F16 && !conv128_is_i128(l, src) {
+			delem := types.elem_of(l.tt, resolve_distinct_type(l.tt, dst))
+			re: Value_ID = INVALID_VALUE
+			if is_float_scalar(sk_c) {
+				re = convert_value(l, x, src, delem)
+			} else if types.is_integer(l.tt, src) {
+				re = convert(&l.b, types.is_signed_integer(l.tt, src) ? .SIToFP : .UIToFP, delem, x)
+			}
+			if l.failed {
+				return INVALID_VALUE
+			}
+			if re != INVALID_VALUE {
+				return complex_pack(l, dst, re, const_float(&l.b, delem, 0))
+			}
+		}
 	}
 	if types.kind_of(l.tt, src) == .F16 || types.kind_of(l.tt, dst) == .F16 {
 		return lower_f16_conversion(l, src, dst, x)

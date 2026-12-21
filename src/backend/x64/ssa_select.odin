@@ -1347,8 +1347,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		// Emit-layout offsets are known before procedures are emitted; a
 		// negative offset means the global was not laid out (unreachable), in
-		// which case the direct emitter is the safe path.
-		if s.m.global_offsets != nil && (gi >= len(s.m.global_offsets) || s.m.global_offsets[gi] < 0) {
+		// which case the direct emitter is the safe path. A foreign global has
+		// no emit slot by design: its address is a GOT load of the imported
+		// symbol, which the encoder emits.
+		if !s.m.program.globals[gi].is_foreign && s.m.global_offsets != nil && (gi >= len(s.m.global_offsets) || s.m.global_offsets[gi] < 0) {
 			sel_fail(s, "global without an emit slot")
 			return
 		}
