@@ -331,7 +331,9 @@ lowering (they have no body to emit), though calls to them are supported.
 Shapes the IR lowering or selector does not model fall back per procedure:
 bit-set operations on sets wider than 16 bytes, indirect variadic calls,
 deferred calls on a single-result shape the direct emitter does not stage
-(a float scalar, by value or by pointer), complex32 values,
+(a float scalar, by value or by pointer), complex32 shapes that need
+the f16 components (arithmetic, component access, comparisons and
+scalar conversions; pure movement of the 4-byte word lowers, M8.142),
 `#simd` f16 lane arithmetic on 16-byte vectors (f16 comparisons are covered), sret call
 conventions the selector does not build, unmodeled
 `__builtin$*` stubs, and the simd/matrix builtins outside the covered
@@ -1142,6 +1144,121 @@ Evidence:
   interpreter order for unit-vs-byte, later-unit, prefix, equal, empty
   and nil operands).
 - `src/backend/x64` 102/102.
+
+### M8.142 evidence
+
+**complex32 movement-only lowering (the blanket guard narrowed).**
+
+`lower_expr` used to decline every expression whose type is `complex32`
+(two f16 halves packed in one 4-byte word, kind `Complex64` at half width)
+with the single reason "complex32 values", so a procedure that merely
+moved a complex32 value - a parameter, a return, a local copy - fell back
+even though no f16 component was ever touched. The M8.138 fallback census
+counted 9 such fallbacks (`_fmt_arg` in essentially every program,
+`_marshal_to_writer`, `assign_float`).
+
+The guard is now a movement gate keyed on the distinct-resolved type
+(`is_complex32_type` in `src/ir/lower.odin`), with a precise decline per
+shape:
+
+- **Allowed (opaque-word movement):** `Local`, `Global`, `Deref`, `Index`,
+  `Field`, `Call`, `Multi_Result`, `Ternary` (phi), `Pop`, and the
+  `Or_Return`/`Or_Break`/`Or_Continue`/`Or_Else` result extractions. The
+  value rides the ordinary Float-class paths (one XMM word, like
+  complex64 at half width): parameter/return ABI classification is the
+  shared SysV classifier's aggregate branch (one SSE eightbyte), locals
+  load/store at 4 bytes, struct fields and array elements are memory
+  traffic at the field's own width. This also re-enables the struct-field
+  traffic whose M8.81 miscompile motivated the blanket guard; the narrow
+  load/store encodings that fixed it are still in place and covered.
+- **Allowed (already modelled):** `Complex_Construct` (the existing
+  `complex_pack` f16-halves packing) and complex<->complex conversions
+  (`complex128(c32)`, `complex32(c64)`: the existing component-wise
+  `complex_component`/`convert_component` helpers, unchanged), plus
+  same-size `Transmute` reinterpretation through the existing bitcast
+  path.
+- **Declined, precise reasons:** arithmetic (`Binary`/`Overflow_Op`/
+  `Fused_Mul_Add` and compound assignments, which reach `lower_binary`
+  directly: "complex32 arithmetic"), unary ops ("complex32 unary
+  operation"), literals ("complex32 literal"), min/max ("complex32
+  min/max"), atomics ("complex32 atomic operation"), direct
+  `real()`/`imag()` component access ("complex32 component access" - the
+  halves are only unpacked by the modelled conversion path), scalar
+  conversions to/from complex32 ("conversion to complex32 from %s" /
+  "conversion involving complex32 (%s -> %s)"), comparisons (the existing
+  "comparison of complex32 values" decline, including deep equality of
+  aggregates holding a complex32 field), and anything else with that
+  result type ("complex32 expression: %s").
+
+Backend audit findings, all in the narrow paths complex32 now exercises:
+
+- The encoder already had size-narrow forms for complex32: `Mov_Imm`
+  (movd), `Load` (movss) and `Store` (movss). `Store_Stack` had no
+  Complex64 branch at all: a stack-passed packed complex word went down
+  the GP path and panicked on an XMM-bank vreg (`enc_load_gp`). It now
+  stores at the value's own width, like `Store`.
+- `Mov` and the two `Bitcast` directions treated complex32 as a full
+  64-bit float word, propagating stale upper slot bits that a later
+  widening read (a GP compare after a transmute) could observe. All
+  three now move complex32 at f32 width so the bits above the low dword
+  stay canonical zero.
+- Two pre-existing linear-scan crashes for stack-passed packed complex
+  parameters (complex64 reproduced identically before this change):
+  `emit_param_moves_linear` indexed `ARG_REGS` with an XMM register
+  number for float words in the 7th/8th XMM slot (bounds-check panic),
+  and its stack-parameter loader had no Complex64 case, storing through
+  a bogus displacement for XMM destinations (runtime segfault). Both
+  fixed; the spill allocator path was already correct.
+- The IR interpreter carries a packed complex word in the integer field
+  of its `Reg` on the load/store paths, but `Bitcast` reconstructed it
+  in the float field - so a constructed complex32 stored back as zero.
+  Bitcasts to/from a Complex64-kind type now preserve the word bits in
+  the integer field (plain-float sources still convert through `f`).
+
+Census expectation: procedures whose only complex32 contact is movement
+now emit (the `_fmt_arg`-class fallbacks: a complex argument is only
+boxed/forwarded), so most of the 9 counted fallbacks should flip where
+the rest of the procedure is in the subset; procedures that do f16
+component arithmetic keep falling back, now with a named reason instead
+of the blanket one. (The census itself lives on the fallback branch and
+was not re-run here.)
+
+Evidence (probes are throwaway programs built direct vs `-backend:ssa`
+under linear/basic, linear/off and spill/basic, exits compared):
+
+- movement (param/return/local/if-join/ternary): 3 emitted / 0 fell
+  back in all three configurations, exit 42 (baseline: 0/3).
+- conversions complex32<->complex128, complex64->complex32 and a
+  distinct-over-complex32 identity: 4/0, exit 42 (baseline: 0/4).
+- struct by value (construct, field read, array element store/read):
+  3/0, exit 42 (baseline: 0/3).
+- stack-passed arguments (10 complex32 parameters, the last two on the
+  stack) and the complex64 twin: 2/0, exit 42 in all configurations
+  (baseline: 0/2; linear mode crashed in the compiler before the two
+  `ssa_emit` fixes above).
+- arithmetic/component/negation/equality probes decline at lowering
+  with the reasons listed above (`complex32 arithmetic`, `complex32
+  unary operation`, `complex32 component access`, `comparison of
+  complex32 values`) and run identically through the direct fallback.
+
+Found on the way (pre-existing, not this change): odinc's sema rejects
+`a += a` on complex32 ("compound assignment requires 'int' operands")
+where the oracle accepts and evaluates it - both odinc backends reject
+the program at check time, so the `lower_binary` compound guard above
+is currently defense-in-depth only. Also pre-existing: two linear-mode
+crashes on stack-passed packed-complex parameters (above), reproduced
+with complex64.
+
+Suites (with `ODINC_BIN` set): `src/ir` 44/44 (new INTERP case
+`complex32_move`, new PAIR case `complex32_move_pair`, the
+`test_complex32_movement_emitted` emission pin, and the precise-decline
+cases in `test_lower_unsupported_cleanly`) and `src/backend/x64`
+102/102, green with a fresh cache dir and with `ODINC_NO_CACHE=1`. One
+earlier full run failed `partial_eightbyte_arg_guard` with the direct
+binary exiting 4 in-suite while passing standalone: a torn home-cache
+entry from concurrent test-thread builds, replayed deterministically
+until the cache was bypassed - unrelated to this change (the canonical
+suite invocation runs with `ODINC_NO_CACHE=1`).
 
 ### M8.126 evidence
 
