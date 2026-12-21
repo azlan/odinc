@@ -4789,6 +4789,36 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// A complex128 (2-word float class) read out of a map, copied and
+		// joined through a phi: every word must move (the phi edge and Copy
+		// used to move only the first word, keeping the real part and losing
+		// the imaginary one).
+		"pair_float_map_phi",
+		`package main
+read_or :: #force_no_inline proc(m: map[int]complex128, k: int, b: bool, d: complex128) -> complex128 {
+	v := m[k]
+	x: complex128
+	if b {
+		x = v
+	} else {
+		x = d
+	}
+	y := x
+	return y
+}
+main :: proc() -> int {
+	m: map[int]complex128
+	m[1] = 3 + 4i
+	r := read_or(m, 1, true, 1 + 1i)
+	if real(r) != 3 { return 1 }
+	if imag(r) != 4 { return 2 }
+	r2 := read_or(m, 2, false, 5 + 6i)
+	if real(r2) != 5 { return 3 }
+	if imag(r2) != 6 { return 4 }
+	return 42
+}`,
+	},
+	{
 		"pair_call_pressure",
 		`package main
 helper :: proc() -> int {
@@ -5587,6 +5617,54 @@ main :: proc() -> int {
 	if len(m) != 1 { return 7 }
 	clear(&m)
 	if len(m) != 0 { return 8 }
+	return 42
+}`,
+	},
+	{
+		// cap of a map: the data word's low six bits hold log2(capacity), so
+		// an empty map is 0 and a grown one is a power of two. The header read
+		// is the direct emitter's sequence.
+		"map_cap",
+		`package main
+get_cap :: #force_no_inline proc(m: map[int]int) -> int {
+	return cap(m)
+}
+main :: proc() -> int {
+	m: map[int]int
+	if get_cap(m) != 0 { return 1 }
+	for i in 0 ..< 100 {
+		m[i] = i
+	}
+	c := get_cap(m)
+	if c < 100 { return 2 }
+	if c & (c - 1) != 0 { return 3 }
+	if get_cap(m) != c { return 4 }
+	return 42
+}`,
+	},
+	{
+		// A map index in a multi-assignment target has no address until the
+		// key exists: a missing key is inserted with a zero value first and
+		// looked up again, the direct emitter's rule. (The official compiler
+		// rejects the form; odinc's direct backend implements it, so SSA must
+		// match it instead of storing through a nil address.)
+		"map_multi_assign_insert",
+		`package main
+two :: #force_no_inline proc(m: map[int]int) -> int {
+	a, b := 10, 20
+	m[1], m[2] = a, b
+	return m[1] + m[2]
+}
+swap_two :: #force_no_inline proc(m: map[int]int) -> int {
+	m[1], m[2] = m[2], m[1]
+	return m[1] * 100 + m[2]
+}
+main :: proc() -> int {
+	m: map[int]int
+	if two(m) != 30 { return 1 }
+	m[1] = 3
+	m[2] = 4
+	if swap_two(m) != 403 { return 2 }
 	return 42
 }`,
 	},
