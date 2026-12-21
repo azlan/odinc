@@ -774,12 +774,15 @@ Const_Env :: struct {
 	// Declared type of each local the const interpreter knows about, so
 	// assignments wrap to the local's type exactly like the runtime would.
 	local_types: map[string]types.ID,
-	// Parameters of the procedure whose body is being checked. `size_of(x)`
-	// and `align_of(x)` accept a value expression and use its type; in a
-	// local constant declaration the reference resolves parameter names (and
-	// package globals) from the declaration's type, while local variables
-	// remain out of scope for constants.
-	scope_params: []checked.Local,
+	// One plus the program.procs index of the procedure whose body is being
+	// checked (0 = none). `size_of(x)` and `align_of(x)` accept a value
+	// expression and use its type; in a local constant declaration the
+	// reference resolves parameter names (and package globals) from the
+	// declaration's type, while local variables remain out of scope for
+	// constants. The index is looked up rather than caching a slice pointer
+	// because procedure locals are appended (and may reallocate) during body
+	// checking.
+	scope_proc_index: int,
 	call_depth: int,
 	// Depth of constant-declaration re-checks while materializing an
 	// aggregate initializer (bounds Ident chains like A :: B; B :: A).
@@ -10299,10 +10302,14 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 		}
 
 	case .Ident:
-		if len(env.scope_params) > 0 {
-			for &prm_it in env.scope_params {
-				if prm_it.name == e.name && prm_it.type != types.INVALID {
-					return prm_it.type, true
+		if env.scope_proc_index > 0 && env.program != nil {
+			pi_sp := env.scope_proc_index - 1
+			if pi_sp >= 0 && pi_sp < len(env.program.procs) {
+				cp_sp := &env.program.procs[pi_sp]
+				for i_sp in 0 ..< cp_sp.param_count {
+					if i_sp < len(cp_sp.locals) && cp_sp.locals[i_sp].name == e.name && cp_sp.locals[i_sp].type != types.INVALID {
+						return cp_sp.locals[i_sp].type, true
+					}
 				}
 			}
 		}
@@ -14717,14 +14724,10 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	saved_switch := c.switch_depth
 	saved_ok := c.ok
 	c.procedure = &c.program.procs[new_idx]
-	saved_scope_params_inst: []checked.Local
+	saved_scope_proc_inst := 0
 	if c.const_env != nil {
-		saved_scope_params_inst = c.const_env.scope_params
-		if c.procedure.param_count > 0 && c.procedure.param_count <= len(c.procedure.locals) {
-			c.const_env.scope_params = c.procedure.locals[:c.procedure.param_count]
-		} else {
-			c.const_env.scope_params = nil
-		}
+		saved_scope_proc_inst = c.const_env.scope_proc_index
+		c.const_env.scope_proc_index = new_idx + 1
 	}
 	saved_alias_templates := c.alias_templates
 	c.alias_templates = nil
@@ -14931,7 +14934,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	c.proc_aliases = saved_proc_aliases
 	if c.const_env != nil {
 		resize(&c.const_env.nested_overrides, saved_over_start)
-		c.const_env.scope_params = saved_scope_params_inst
+		c.const_env.scope_proc_index = saved_scope_proc_inst
 	}
 	if caller_idx >= 0 {
 		c.procedure = &c.program.procs[caller_idx]
@@ -20956,6 +20959,21 @@ validate_written_poly_expr_shallow :: proc(diags: ^diag.List, e: ^ast.Expr) -> b
 }
 
 @(private)
+proc_has_default_expr :: proc(apd: ^ast.Proc) -> bool {
+	for &p_hd in apd.params {
+		if p_hd.default_expr != nil {
+			return true
+		}
+	}
+	for &rp_hd in apd.returns {
+		if rp_hd.default_expr != nil {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
 proc_defaults_written_poly_validate :: proc(diags: ^diag.List, apd: ^ast.Proc, shallow := false) -> bool {
 	found := false
 	for &p_def in apd.params {
@@ -21066,34 +21084,39 @@ check_nested_poly_redecls_for_decl :: proc(c: ^Checker, decl: ^ast.Proc) {
 		if apd.pos < decl.pos || apd.pos >= decl.end_pos {
 			continue
 		}
-		if proc_check_poly_redecl(c.diags, &apd) {
+		apd_has_poly := len(apd.poly_names) > 0 || len(apd.enclosing_poly_names) > 0
+		if len(apd.poly_names) > 0 && proc_check_poly_redecl(c.diags, &apd) {
 			c.ok = false
 		}
-		if is_anon_literal_name(apd.name) {
-			// Anonymous procedure literals can never declare polymorphic
-			// parameters: a named `$T: typeid` parameter is unspecialized,
-			// and a written `$T` in the signature is not a type.
-			if proc_declares_poly_params(&apd) {
-				diag.add(c.diags, apd.pos, "Unspecialized polymorphic procedure literal")
-				c.ok = false
-			} else if proc_literal_written_poly_validate(c.diags, &apd) {
-				c.ok = false
-			}
-		} else {
-			for &rp_n in apd.returns {
-				if return_type_poly_walk(c.diags, rp_n.type_expr) {
+		if apd_has_poly {
+			if is_anon_literal_name(apd.name) {
+				// Anonymous procedure literals can never declare polymorphic
+				// parameters: a named `$T: typeid` parameter is unspecialized,
+				// and a written `$T` in the signature is not a type.
+				if proc_declares_poly_params(&apd) {
+					diag.add(c.diags, apd.pos, "Unspecialized polymorphic procedure literal")
+					c.ok = false
+				} else if proc_literal_written_poly_validate(c.diags, &apd) {
+					c.ok = false
+				}
+			} else if len(apd.poly_names) > 0 {
+				for &rp_n in apd.returns {
+					if return_type_poly_walk(c.diags, rp_n.type_expr) {
+						c.ok = false
+					}
+				}
+				if return_type_poly_walk(c.diags, apd.return_type) {
 					c.ok = false
 				}
 			}
-			if return_type_poly_walk(c.diags, apd.return_type) {
+		}
+		if proc_has_default_expr(&apd) {
+			if proc_defaults_written_poly_validate(c.diags, &apd) {
 				c.ok = false
 			}
-		}
-		if proc_defaults_written_poly_validate(c.diags, &apd) {
-			c.ok = false
-		}
-		if proc_default_param_refs_validate(c.diags, &apd) {
-			c.ok = false
+			if proc_default_param_refs_validate(c.diags, &apd) {
+				c.ok = false
+			}
 		}
 	}
 }
@@ -46719,17 +46742,17 @@ resolve_asm_body_consts :: proc(c: ^Checker, proc_index: int, ast_index: int, bo
 // override activation/resizing, asm-body handling after the call,
 // the missing-return diagnostic, validity and reach collection.
 check_apd_body :: proc(c: ^Checker, apd: ^ast.Proc, pi: int) {
-	saved_scope_params: []checked.Local
+	saved_scope_proc := 0
 	if c.const_env != nil {
-		saved_scope_params = c.const_env.scope_params
-		if c.procedure != nil && c.procedure.param_count > 0 && c.procedure.param_count <= len(c.procedure.locals) {
-			c.const_env.scope_params = c.procedure.locals[:c.procedure.param_count]
+		saved_scope_proc = c.const_env.scope_proc_index
+		if c.procedure != nil && pi >= 0 {
+			c.const_env.scope_proc_index = pi + 1
 		} else {
-			c.const_env.scope_params = nil
+			c.const_env.scope_proc_index = 0
 		}
 	}
 	defer if c.const_env != nil {
-		c.const_env.scope_params = saved_scope_params
+		c.const_env.scope_proc_index = saved_scope_proc
 	}
 	scopes_push(&c.scopes)
 	for pi in 0 ..< c.procedure.param_count {
@@ -48398,46 +48421,54 @@ types.add_alias(&program.types, cd.name, tid)
 		if apd.name == "main" {
 			has_main = true
 		}
-		inside_tpl := proc_inside_template_decl(file, apd_index)
-		// Duplicate written `$T` declarations in a procedure signature are
-		// rejected at declaration time; nested declarations inside an
-		// uninstantiated generic procedure are checked when it instantiates.
-		if !inside_tpl {
-			if proc_check_poly_redecl(diags, &apd) {
-				valid = false
-			}
-		}
-		// A written `$Name` in a named procedure's return type is rejected at
-		// declaration time (the return must use the bare parameter name).
-		if !inside_tpl && !is_anon_literal_name(apd.name) {
-			for &rp_rp in apd.returns {
-				if return_type_poly_walk(diags, rp_rp.type_expr) {
+		has_poly_names := len(apd.poly_names) > 0 || len(apd.enclosing_poly_names) > 0
+		// Cheap path: procedures with no polymorphic names and no default
+		// expressions skip all the declaration-time validation below.
+		if has_poly_names || proc_has_default_expr(&apd) {
+			inside_tpl := proc_inside_template_decl(file, apd_index)
+			// Duplicate written `$T` declarations in a procedure signature are
+			// rejected at declaration time; nested declarations inside an
+			// uninstantiated generic procedure are checked when it instantiates.
+			if !inside_tpl && len(apd.poly_names) > 0 {
+				if proc_check_poly_redecl(diags, &apd) {
 					valid = false
 				}
 			}
-			if return_type_poly_walk(diags, apd.return_type) {
-				valid = false
-			}
-		}
-		if !inside_tpl {
-			// An anonymous procedure literal that declares its own polymorphic
-			// parameters can never be specialized in place: the reference
-			// checker rejects it even when it is immediately called (only a
-			// named declaration is a specialization template). A written `$T`
-			// in a literal signature is not a type either.
-			if is_anon_literal_name(apd.name) {
-				if proc_declares_poly_params(&apd) {
-					diag.add(diags, apd.pos, "Unspecialized polymorphic procedure literal")
-					valid = false
-				} else if proc_literal_written_poly_validate(diags, &apd) {
+			// A written `$Name` in a named procedure's return type is rejected
+			// at declaration time (the return must use the bare parameter name).
+			if !inside_tpl && len(apd.poly_names) > 0 && !is_anon_literal_name(apd.name) {
+				for &rp_rp in apd.returns {
+					if return_type_poly_walk(diags, rp_rp.type_expr) {
+						valid = false
+					}
+				}
+				if return_type_poly_walk(diags, apd.return_type) {
 					valid = false
 				}
 			}
-			if proc_defaults_written_poly_validate(diags, &apd, len(apd.poly_names) > 0 || len(apd.enclosing_poly_names) > 0) {
-				valid = false
-			}
-			if proc_default_param_refs_validate(diags, &apd) {
-				valid = false
+			if !inside_tpl {
+				// An anonymous procedure literal that declares its own
+				// polymorphic parameters can never be specialized in place:
+				// the reference checker rejects it even when it is immediately
+				// called (only a named declaration is a specialization
+				// template). A written `$T` in a literal signature is not a
+				// type either.
+				if is_anon_literal_name(apd.name) && has_poly_names {
+					if proc_declares_poly_params(&apd) {
+						diag.add(diags, apd.pos, "Unspecialized polymorphic procedure literal")
+						valid = false
+					} else if proc_literal_written_poly_validate(diags, &apd) {
+						valid = false
+					}
+				}
+				if proc_has_default_expr(&apd) {
+					if proc_defaults_written_poly_validate(diags, &apd, has_poly_names) {
+						valid = false
+					}
+					if proc_default_param_refs_validate(diags, &apd) {
+						valid = false
+					}
+				}
 			}
 		}
 		if len(apd.poly_names) == 0 && len(apd.enclosing_poly_names) == 0 {
