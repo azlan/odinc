@@ -125,8 +125,9 @@ Covered operations (one-word `Int` and `Float` value classes):
   call to a shared backend helper (one per unit-size/mode class, M8.127):
   string equality and ordering (distinct string types resolve to their base
   element type first; unsigned elements, shorter prefix first, string16
-  element stride), cstring/cstring16 (one-byte units only; cstring16 still
-  falls back), and raw-safe slice elements in deep equality;
+  element stride), cstring/cstring16 (units until a zero unit: bytes, or
+  16-bit units for cstring16, M8.136), and raw-safe slice elements in deep
+  equality;
 - aggregate content equality (`==`/`!=`) as an early-exit deep-compare CFG:
   structs field by field, arrays and slices with counted loops, unions by tag
   plus active-variant payload, complex128 by numeric components; floats use
@@ -996,6 +997,67 @@ Evidence:
 - The `ODINC_DEBUG_IR_VERIFY=1` phi-type failure in
   `__pkg16$tracking_allocator_proc` on bst reproduces identically at
   dee33b5 - pre-existing, unrelated to this change.
+
+### M8.136 evidence
+
+**cstring16 comparison in SSA lowering.**
+
+Comparison of `cstring16` values used to fall back to the direct emitter at
+both lowering sites: the binary-op path in `lower_binary` and the
+deep-equality path in `lower_eq_value_check` both rejected
+`string_encoding == 1` with "cstring16 comparison" (the M8.131 note above
+records the state then). The mechanism already in place made this a small
+extension rather than a new IR loop: `Mem_Cmp` carries the unit size in
+`Inst.size` and the Lex helpers already emit two-byte units for string16,
+the verifier accepts any unit in {1,2,4,8} with either mode, and the IR
+interpreter's C_Str walk is already unit-generic (little-endian unsigned
+units via `mem_read_int`). What was missing was the C_Str helper's unit
+generality in the native backend and the lowering's unit selection.
+
+- `lower_cstring_cmp` now takes the operand type, resolves distinct types,
+  and derives the unit from `string_encoding` (1 byte for cstring, 2 bytes
+  for cstring16), emitting `Mem_Cmp{.C_Str, unit}`. Both rejection sites
+  are gone, so `==`, `!=`, `<`, `<=`, `>`, `>=` on cstring16, and deep
+  equality of aggregates holding a cstring16 (struct/array fields, union
+  payloads), lower to the same one-helper-call shape as cstring.
+  Semantics mirror the direct emitter's `emit_cstring_comparison`
+  (runtime.cstring16_cmp): equal pointers are equal, nil sorts first
+  (nil equals only nil, not the empty string), then unsigned 16-bit units
+  compare until a zero unit - so a proper prefix sorts first (0x0000
+  < the next unit) and unit order is not byte order (0x0100 > 0x00FF).
+- `sel_mem_cmp` drops its "one-byte units only" rejection, and
+  `ensure_memcmp_helper`'s C_Str loop loads the inst's unit size
+  (zero-extended byte/u16 loads, 32/64-bit loads for units 4/8) and steps
+  by the unit, so a new helper class (C_Str, 2) is emitted once per
+  program like the others. The one-byte form is byte-identical to before.
+- Fixed on the way: a cstring16 switch *range* case already routed through
+  `lower_cstring_cmp` at unit 1 (byte comparison - wrong for units whose
+  high byte differs); it now passes the tag type, so range arms compare
+  in 2-byte units. The equality arm went through `lower_binary` and fell
+  back; it emits now too.
+
+Declined shapes: none for cstring16 comparison itself. (A `main` that
+transcodes string->string16 still falls back for that conversion, as
+before; that is the encoding-change rejection, not comparison.)
+
+Evidence:
+
+- Manual differential (odinc direct vs `-backend:ssa` vs the official
+  compiler on a `proc()`-main variant printing each result): identical
+  output on all shapes - later-unit difference, equal distinct buffers,
+  prefix both ways, empty vs "a", nil ordering/equality, 0x0100 vs 0x00FF
+  units, struct deep equality. The comparison helpers SSA-emit with zero
+  fallbacks (8 emitted / 0 fell back on the operator probe).
+- `src/ir` 43/43 with `ODINC_BIN` set (direct + three SSA configurations
+  per case): new INTERP case `cstring16_cmp_ops` (all six operators,
+  prefix, empty, nil, whole-unit ordering, struct deep equality; exact
+  exit 42, and probe-verified non-vacuous by flipping the expected exit),
+  new PAIR case `cstring16_cmp_array_distinct_switch` (`[2]cstring16`
+  deep equality, distinct cstring16, switch range + equality cases), and
+  unit-2 C_Str cases in `test_mem_cmp_insts` (builder/verifier shape plus
+  interpreter order for unit-vs-byte, later-unit, prefix, equal, empty
+  and nil operands).
+- `src/backend/x64` 102/102.
 
 ### M8.126 evidence
 
