@@ -22713,6 +22713,142 @@ main :: proc() -> int {
 	return 0
 }'
 
+# Direct emitter: intrinsics.unaligned_store of a 16-byte i128/u128 pair
+# value staged only the low word (RAX) into the temp before the byte copy,
+# dropping the high word (RDX) -- the high half stored garbage/zero instead
+# of the value (found by the SSA Unaligned_Store work, M8.158 follow-up;
+# complex128 was unaffected because it takes the aggregate copy path).
+# Covers u128/i128 at offsets 0/1/8, a computed negative i128, and a
+# complex128 pair.
+build_and_run unaligned_store_pair_int128 42 'package main
+
+import "base:intrinsics"
+
+U128_Probe :: #force_no_inline proc(off: int, lo: u64, hi: u64) -> int {
+	buf: [64]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	v: u128 = transmute(u128)([2]u64{lo, hi})
+	base := rawptr(uintptr(&buf[0]) + uintptr(off))
+	intrinsics.unaligned_store((^u128)(base), v)
+	if off > 0 && buf[off - 1] != 0xEE { return 1 }
+	for j in 0 ..< 8 {
+		if buf[off + j] != u8(lo >> uint(8 * j)) { return 2 + j }
+		if buf[off + 8 + j] != u8(hi >> uint(8 * j)) { return 10 + j }
+	}
+	if buf[off + 16] != 0xEE { return 40 }
+	return 42
+}
+
+I128_Probe :: #force_no_inline proc(off: int, lo: u64, hi: u64) -> int {
+	buf: [64]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	v: i128 = transmute(i128)([2]u64{lo, hi})
+	base := rawptr(uintptr(&buf[0]) + uintptr(off))
+	intrinsics.unaligned_store((^i128)(base), v)
+	if off > 0 && buf[off - 1] != 0xEE { return 1 }
+	for j in 0 ..< 8 {
+		if buf[off + j] != u8(lo >> uint(8 * j)) { return 2 + j }
+		if buf[off + 8 + j] != u8(hi >> uint(8 * j)) { return 10 + j }
+	}
+	if buf[off + 16] != 0xEE { return 40 }
+	// A computed runtime value: -12345 has low word 0xFFFFFFFFFFFFCFC7
+	// and an all-ones high word.
+	intrinsics.unaligned_store((^i128)(rawptr(uintptr(base) + 17)), i128(-12345))
+	got := transmute([2]u64)(intrinsics.unaligned_load((^i128)(rawptr(uintptr(base) + 17))))
+	if got[0] != 0xFFFFFFFFFFFFCFC7 { return 50 }
+	if got[1] != 0xFFFFFFFFFFFFFFFF { return 51 }
+	return 42
+}
+
+C128_Probe :: #force_no_inline proc(off: int, lo: u64, hi: u64) -> int {
+	buf: [64]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	v: complex128 = transmute(complex128)([2]u64{lo, hi})
+	base := rawptr(uintptr(&buf[0]) + uintptr(off))
+	intrinsics.unaligned_store((^complex128)(base), v)
+	for j in 0 ..< 8 {
+		if buf[off + j] != u8(lo >> uint(8 * j)) { return 1 + j }
+		if buf[off + 8 + j] != u8(hi >> uint(8 * j)) { return 10 + j }
+	}
+	return 42
+}
+
+main :: proc() -> int {
+	if U128_Probe(0, 0x0123456789ABCDEF, 0xFEDCBA9876543210) != 42 { return 1 }
+	if U128_Probe(1, 0x0123456789ABCDEF, 0xFEDCBA9876543210) != 42 { return 2 }
+	if U128_Probe(8, 0x8000000000000001, 0x00000000000000FF) != 42 { return 3 }
+	if I128_Probe(0, 0x8000000000000001, 0xFFFFFFFFFFFFFFFF) != 42 { return 4 }
+	if I128_Probe(1, 0x0123456789ABCDEF, 0xFEDCBA9876543210) != 42 { return 5 }
+	if I128_Probe(8, 0xFFFFFFFFFFFFCFC7, 0xFFFFFFFFFFFFFFFF) != 42 { return 6 }
+	if C128_Probe(1, 0x0123456789ABCDEF, 0xFEDCBA9876543210) != 42 { return 7 }
+	if C128_Probe(8, 0x0123456789ABCDEF, 0xFEDCBA9876543210) != 42 { return 8 }
+	return 42
+}'
+
+# Same pair-width stores through the SSA backend (already correct there).
+build_and_run_ssa unaligned_store_pair_int128_ssa 42 'package main
+
+import "base:intrinsics"
+
+U128_Probe :: #force_no_inline proc(off: int, lo: u64, hi: u64) -> int {
+	buf: [64]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	v: u128 = transmute(u128)([2]u64{lo, hi})
+	base := rawptr(uintptr(&buf[0]) + uintptr(off))
+	intrinsics.unaligned_store((^u128)(base), v)
+	if off > 0 && buf[off - 1] != 0xEE { return 1 }
+	for j in 0 ..< 8 {
+		if buf[off + j] != u8(lo >> uint(8 * j)) { return 2 + j }
+		if buf[off + 8 + j] != u8(hi >> uint(8 * j)) { return 10 + j }
+	}
+	if buf[off + 16] != 0xEE { return 40 }
+	return 42
+}
+
+I128_Probe :: #force_no_inline proc(off: int, lo: u64, hi: u64) -> int {
+	buf: [64]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	v: i128 = transmute(i128)([2]u64{lo, hi})
+	base := rawptr(uintptr(&buf[0]) + uintptr(off))
+	intrinsics.unaligned_store((^i128)(base), v)
+	if off > 0 && buf[off - 1] != 0xEE { return 1 }
+	for j in 0 ..< 8 {
+		if buf[off + j] != u8(lo >> uint(8 * j)) { return 2 + j }
+		if buf[off + 8 + j] != u8(hi >> uint(8 * j)) { return 10 + j }
+	}
+	if buf[off + 16] != 0xEE { return 40 }
+	intrinsics.unaligned_store((^i128)(rawptr(uintptr(base) + 17)), i128(-12345))
+	got := transmute([2]u64)(intrinsics.unaligned_load((^i128)(rawptr(uintptr(base) + 17))))
+	if got[0] != 0xFFFFFFFFFFFFCFC7 { return 50 }
+	if got[1] != 0xFFFFFFFFFFFFFFFF { return 51 }
+	return 42
+}
+
+C128_Probe :: #force_no_inline proc(off: int, lo: u64, hi: u64) -> int {
+	buf: [64]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	v: complex128 = transmute(complex128)([2]u64{lo, hi})
+	base := rawptr(uintptr(&buf[0]) + uintptr(off))
+	intrinsics.unaligned_store((^complex128)(base), v)
+	for j in 0 ..< 8 {
+		if buf[off + j] != u8(lo >> uint(8 * j)) { return 1 + j }
+		if buf[off + 8 + j] != u8(hi >> uint(8 * j)) { return 10 + j }
+	}
+	return 42
+}
+
+main :: proc() -> int {
+	if U128_Probe(0, 0x0123456789ABCDEF, 0xFEDCBA9876543210) != 42 { return 1 }
+	if U128_Probe(1, 0x0123456789ABCDEF, 0xFEDCBA9876543210) != 42 { return 2 }
+	if U128_Probe(8, 0x8000000000000001, 0x00000000000000FF) != 42 { return 3 }
+	if I128_Probe(0, 0x8000000000000001, 0xFFFFFFFFFFFFFFFF) != 42 { return 4 }
+	if I128_Probe(1, 0x0123456789ABCDEF, 0xFEDCBA9876543210) != 42 { return 5 }
+	if I128_Probe(8, 0xFFFFFFFFFFFFCFC7, 0xFFFFFFFFFFFFFFFF) != 42 { return 6 }
+	if C128_Probe(1, 0x0123456789ABCDEF, 0xFEDCBA9876543210) != 42 { return 7 }
+	if C128_Probe(8, 0x0123456789ABCDEF, 0xFEDCBA9876543210) != 42 { return 8 }
+	return 42
+}'
+
 # type_table[0] is the invalid type: a zeroed Type_Info with no variant, which
 # __type_info_of returns for unknown ids.
 build_and_run type_table_zero_variant_nil 0 'package main
