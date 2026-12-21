@@ -46041,6 +46041,92 @@ resolve_asm_body_consts :: proc(c: ^Checker, proc_index: int, ast_index: int, bo
 }
 
 @(private)
+// check_apd_body runs the per-procedure body sequence shared by the
+// serial loop and the parallel pure-body workers: scope setup,
+// parent-statics locals, named-return defaults, statement checks,
+// unreachable-defer validation and unused local-constant forcing.
+// The caller owns the surrounding state: alias cleanup, when-group
+// override activation/resizing, asm-body handling after the call,
+// the missing-return diagnostic, validity and reach collection.
+check_apd_body :: proc(c: ^Checker, apd: ^ast.Proc, pi: int) {
+	scopes_push(&c.scopes)
+	for pi in 0 ..< c.procedure.param_count {
+		scopes_declare(&c.scopes, c.procedure.locals[pi].name, pi)
+	}
+	for ri in 0 ..< len(c.procedure.returns) {
+		ret := c.procedure.returns[ri]
+		if ret.local >= 0 {
+			scopes_declare(&c.scopes, c.procedure.locals[ret.local].name, ret.local)
+		}
+	}
+	if c.procedure.context_local >= 0 {
+		scopes_declare(&c.scopes, "context", c.procedure.context_local)
+	}
+	if apd.parent_proc_name != "" && parent_statics_registry != nil {
+		parent_key := ""
+		// Build the "$name" needle once instead of once per registry entry.
+		parent_needle := fmt.aprintf("$%s", apd.parent_proc_name)
+		defer delete(parent_needle)
+		for kk in parent_statics_registry {
+			if kk == apd.parent_proc_name {
+				parent_key = kk
+				break
+			}
+			if len(kk) > len(apd.parent_proc_name) && kk[len(kk) - len(apd.parent_proc_name) - 1:] == parent_needle {
+				parent_key = kk
+				break
+			}
+		}
+	if parent_key != "" {
+			src_ps2 := select_parent_statics(parent_key, apd.pos)
+			for vname_ps, gi_ps in src_ps2 {
+				idx_ps := len(c.procedure.locals)
+				append_fast(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = apd.pos, is_static = true})
+				scopes_declare(&c.scopes, vname_ps, idx_ps)
+				if c.procedure.static_globals == nil {
+					c.procedure.static_globals = make(map[int]int)
+				}
+				c.procedure.static_globals[idx_ps] = gi_ps
+			}
+		}
+	}
+	scopes_push(&c.scopes)
+	for pi_u2 in 0 ..< c.procedure.param_count {
+		if pi_u2 < len(apd.params) && apd.params[pi_u2].is_using {
+			ue_u2 := new_expr(c)
+			ue_u2.kind = .Local
+			ue_u2.pos = apd.params[pi_u2].name_pos
+			ue_u2.local = pi_u2
+			ue_u2.type = c.procedure.locals[pi_u2].type
+			append_fast(&c.scopes.usings, ue_u2)
+		}
+	}
+	if !check_named_return_defaults(c) {
+		c.ok = false
+	}
+	c.expected_type = types.INVALID
+	saved_lcm_proc := len(c.local_const_marks)
+	for &ast_stmt in apd.body {
+		saved_exp_body := c.expected_type
+		cs, cs_ok := check_stmt(c, ast_stmt)
+		c.expected_type = saved_exp_body
+		c.procedure = &c.program.procs[pi]
+		if !cs_ok {
+			c.ok = false
+			continue
+		}
+		append_fast(&c.procedure.stmts, cs)
+	}
+	if !check_unreachable_defers(c, c.procedure.stmts[:]) {
+		c.ok = false
+	}
+	// Unused local constants of this body are resolved now, while the
+	// body's nested overrides are still active.
+	if !force_local_const_marks(c, saved_lcm_proc) {
+		c.ok = false
+	}
+}
+
 check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false, extra_reach: []string = nil, full_entry_package: bool = false) -> (program: checked.Program, ok: bool) #no_bounds_check {
 	saved_active_file := active_ast_file
 	active_ast_file = file
@@ -49653,82 +49739,7 @@ types.add_alias(&program.types, cd.name, tid)
 			activate_when_nested_overrides(&c, apd)
 		}
 
-		scopes_push(&c.scopes)
-		for pi in 0 ..< c.procedure.param_count {
-			scopes_declare(&c.scopes, c.procedure.locals[pi].name, pi)
-		}
-		for ri in 0 ..< len(c.procedure.returns) {
-			ret := c.procedure.returns[ri]
-			if ret.local >= 0 {
-				scopes_declare(&c.scopes, c.procedure.locals[ret.local].name, ret.local)
-			}
-		}
-		if c.procedure.context_local >= 0 {
-			scopes_declare(&c.scopes, "context", c.procedure.context_local)
-		}
-		if apd.parent_proc_name != "" && parent_statics_registry != nil {
-			parent_key := ""
-			// Build the "$name" needle once instead of once per registry entry.
-			parent_needle := fmt.aprintf("$%s", apd.parent_proc_name)
-			defer delete(parent_needle)
-			for kk in parent_statics_registry {
-				if kk == apd.parent_proc_name {
-					parent_key = kk
-					break
-				}
-				if len(kk) > len(apd.parent_proc_name) && kk[len(kk) - len(apd.parent_proc_name) - 1:] == parent_needle {
-					parent_key = kk
-					break
-				}
-			}
-		if parent_key != "" {
-				src_ps2 := select_parent_statics(parent_key, apd.pos)
-				for vname_ps, gi_ps in src_ps2 {
-					idx_ps := len(c.procedure.locals)
-					append_fast(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = apd.pos, is_static = true})
-					scopes_declare(&c.scopes, vname_ps, idx_ps)
-					if c.procedure.static_globals == nil {
-						c.procedure.static_globals = make(map[int]int)
-					}
-					c.procedure.static_globals[idx_ps] = gi_ps
-				}
-			}
-		}
-		scopes_push(&c.scopes)
-		for pi_u2 in 0 ..< c.procedure.param_count {
-			if pi_u2 < len(apd.params) && apd.params[pi_u2].is_using {
-				ue_u2 := new_expr(&c)
-				ue_u2.kind = .Local
-				ue_u2.pos = apd.params[pi_u2].name_pos
-				ue_u2.local = pi_u2
-				ue_u2.type = c.procedure.locals[pi_u2].type
-				append_fast(&c.scopes.usings, ue_u2)
-			}
-		}
-		if !check_named_return_defaults(&c) {
-			c.ok = false
-		}
-		c.expected_type = types.INVALID
-		saved_lcm_proc := len(c.local_const_marks)
-		for &ast_stmt in apd.body {
-			saved_exp_body := c.expected_type
-			cs, cs_ok := check_stmt(&c, ast_stmt)
-			c.expected_type = saved_exp_body
-			c.procedure = &program.procs[proc_index_of_apd[i]]
-			if !cs_ok {
-				c.ok = false
-				continue
-			}
-			append_fast(&c.procedure.stmts, cs)
-		}
-		if !check_unreachable_defers(&c, c.procedure.stmts[:]) {
-			c.ok = false
-		}
-		// Unused local constants of this body are resolved now, while the
-		// body's nested overrides are still active.
-		if !force_local_const_marks(&c, saved_lcm_proc) {
-			c.ok = false
-		}
+		check_apd_body(&c, apd, proc_index_of_apd[i])
 
 		if c.const_env != nil {
 			resize(&c.const_env.nested_overrides, saved_over_proc)
