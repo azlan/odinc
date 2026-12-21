@@ -2956,12 +2956,22 @@ ensure_bounds_temps :: proc(p: ^Proc_Builder) -> (file, line, col, v0, v1, v2: i
 		for i in 1 ..< 6 {
 			p.bounds_temps[i] = alloc_temp(p, 8)
 		}
-		emit_zero_bytes_at_rbp(p, -i32(p.bounds_temps[0]), 16)
-		for i in 1 ..< 6 {
-			emit_zero_bytes_at_rbp(p, -i32(p.bounds_temps[i]), 8)
-		}
 	}
 	return p.bounds_temps[0], p.bounds_temps[1], p.bounds_temps[2], p.bounds_temps[3], p.bounds_temps[4], p.bounds_temps[5]
+}
+
+// zero_bounds_location clears the location words of a bounds failure. The
+// slots are shared by every check in the procedure, and the first emitted
+// check may sit on a path that never executes at runtime, so a one-time
+// initialization at that site would leave later failures reporting through
+// garbage file/line/column values (an uninitialized string whose data pointer
+// is then dereferenced while printing). Zero them on every failure path
+// instead; the callers stage index/count first, so clobbering RAX is fine.
+@(private)
+zero_bounds_location :: proc(p: ^Proc_Builder) {
+	emit_zero_bytes_at_rbp(p, -i32(p.bounds_temps[0]), 16)
+	emit_zero_bytes_at_rbp(p, -i32(p.bounds_temps[1]), 8)
+	emit_zero_bytes_at_rbp(p, -i32(p.bounds_temps[2]), 8)
 }
 
 // emit_bounds_fail_index reports index (rax) out of range 0..<count (rcx)
@@ -2989,6 +2999,7 @@ emit_bounds_fail_index_temps :: proc(p: ^Proc_Builder, idx_temp, cnt_temp: int) 
 	mov_m64_r64(e, .RBP, -i32(v0), .RAX)
 	mov_r64_m64(e, .RAX, .RBP, -i32(cnt_temp))
 	mov_m64_r64(e, .RBP, -i32(v1), .RAX)
+	zero_bounds_location(p)
 	arg_types := [5]types.ID{types.STRING, types.I32, types.I32, types.INT, types.INT}
 	arg_temps := [5]int{file, line, col, v0, v1}
 	if !emit_error_proc_call(p, "bounds_check_error_with_context", "bounds_check_error_contextless", arg_types[:], arg_temps[:]) {
@@ -3129,6 +3140,7 @@ emit_bounds_fail_slice :: proc(p: ^Proc_Builder, lo_temp, hi_temp, len_temp: int
 	mov_m64_r64(e, .RBP, -i32(v1), .RAX)
 	mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
 	mov_m64_r64(e, .RBP, -i32(v2), .RAX)
+	zero_bounds_location(p)
 	arg_types := [6]types.ID{types.STRING, types.I32, types.I32, types.INT, types.INT, types.INT}
 	arg_temps := [6]int{file, line, col, v0, v1, v2}
 	if !emit_error_proc_call(p, "slice_expr_error_lo_hi_with_context", "slice_expr_error_lo_hi_contextless", arg_types[:], arg_temps[:]) {
