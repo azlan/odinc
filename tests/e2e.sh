@@ -4213,6 +4213,19 @@ main :: proc() {
 	if s[i] == 'x' { puts(\"bad\") }
 }"
 
+# The runtime bounds-error location slots must be initialized on every failure
+# path. They used to be zeroed only in the first (negative-index) branch, so a
+# high-index failure read uninitialized frame memory as a string and crashed
+# the error logger. odinc has no file identity on expressions yet, so the
+# location is empty - but it must be *this* empty location, not garbage.
+expect_runtime_failure bounds_error_location_initialized "(0) Bounds check failed: 0 is out of range 0..<0" 'package main
+import "core:os"
+main :: proc() {
+	n := len(os.args) - 1
+	s: []int
+	_ = s[n]
+}'
+
 build_and_run bounds_valid_boundaries 6 'package main
 main :: proc() -> int {
 	a := [4]int{1, 2, 3, 4}
