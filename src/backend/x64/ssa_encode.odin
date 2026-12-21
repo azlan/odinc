@@ -1264,10 +1264,14 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		// concrete locations: boundary moves run next to instructions that
 		// still read fixed ABI registers (a call's return in RAX/XMM0), and a
 		// scratch write would destroy the value.
+		// A complex32 word moves at f32 width: only its low 4 bytes are
+		// the value, and narrow moves keep everything above them
+		// canonical zero instead of propagating stale slot bits.
+		mov_narrow := is_f32 || (kind == .Complex64 && types.size_of(s.tt, inst.type) <= 4)
 		if inst.dst.kind == .XMM {
-			enc_load_xmm(s, inst.a, Xmm(u8(inst.dst.id)), is_f32)
+			enc_load_xmm(s, inst.a, Xmm(u8(inst.dst.id)), mov_narrow)
 		} else if inst.a.kind == .XMM {
-			enc_store_xmm(s, inst.dst, Xmm(u8(inst.a.id)), is_f32)
+			enc_store_xmm(s, inst.dst, Xmm(u8(inst.a.id)), mov_narrow)
 		} else if inst.dst.kind == .GP {
 			enc_load_gp(s, inst.a, Reg(u8(inst.dst.id)))
 		} else if inst.a.kind == .GP {
@@ -1283,7 +1287,7 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			dd := dst.kind == .Stack ? dst.disp + 8 : -dst.disp
 			sb := src.kind == .Stack ? Reg.RSP : Reg.RBP
 			db := dst.kind == .Stack ? Reg.RSP : Reg.RBP
-			if is_f32 {
+			if mov_narrow {
 				mov_r32_m32(e, .RAX, sb, sd)
 				mov_m32_r64(e, db, dd, .RAX)
 			} else {
@@ -1291,9 +1295,9 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 				mov_m64_r64(e, db, dd, .RAX)
 			}
 			pop_r64(e, .RAX)
-		} else if kind == .F32 || kind == .F64 {
-			enc_load_xmm(s, inst.a, .XMM0, is_f32)
-			enc_store_xmm(s, inst.dst, .XMM0, is_f32)
+		} else if kind == .F32 || kind == .F64 || kind == .Complex64 {
+			enc_load_xmm(s, inst.a, .XMM0, mov_narrow)
+			enc_store_xmm(s, inst.dst, .XMM0, mov_narrow)
 		} else {
 			enc_load_gp(s, inst.a, .RAX)
 			enc_store_gp(s, inst.dst, .RAX)
@@ -1653,16 +1657,21 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_store_gp(s, inst.dst, .RAX)
 
 	case .Bitcast_Int_Float:
+		// A complex32 destination is one 4-byte XMM word like f32: move
+		// only the low dword so the upper bits stay canonical zero.
+		narrow_dst := is_f32 || (kind == .Complex64 && types.size_of(s.tt, inst.type) <= 4)
 		enc_load_gp(s, inst.a, .RAX)
-		if is_f32 {
+		if narrow_dst {
 			movd_xmm_r32(e, .XMM0, .RAX)
 		} else {
 			movq_xmm_r64(e, .XMM0, .RAX)
 		}
-		enc_store_xmm(s, inst.dst, .XMM0, is_f32)
+		enc_store_xmm(s, inst.dst, .XMM0, narrow_dst)
 
 	case .Bitcast_Float_Int:
-		src_f32 := types.kind_of(s.tt, inst.type2) == .F32
+		// A complex32 source is one 4-byte XMM word like f32.
+		src_f32 := types.kind_of(s.tt, inst.type2) == .F32 ||
+			(types.kind_of(s.tt, inst.type2) == .Complex64 && types.size_of(s.tt, inst.type2) <= 4)
 		enc_load_xmm(s, inst.a, .XMM0, src_f32)
 		if src_f32 {
 			movd_r32_xmm(e, .RAX, .XMM0)
@@ -1989,7 +1998,17 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 
 	case .Store_Stack:
 		disp := inst.a.disp
-		if kind == .F32 || kind == .F64 {
+		if kind == .Complex64 {
+			// A stack-passed packed complex word: complex32 is 4 bytes
+			// (movss), complex64 one 8 (movsd) - like .Store.
+			narrow := types.size_of(s.tt, inst.type) <= 4
+			enc_load_xmm(s, inst.b, .XMM0, narrow)
+			if narrow {
+				movss_m32_xmm(e, .RSP, disp, .XMM0)
+			} else {
+				movsd_m64_xmm(e, .RSP, disp, .XMM0)
+			}
+		} else if kind == .F32 || kind == .F64 {
 			enc_load_xmm(s, inst.b, .XMM0, is_f32)
 			if is_f32 {
 				movss_m32_xmm(e, .RSP, disp, .XMM0)
