@@ -15060,6 +15060,17 @@ emit_int128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	}
 	if expr.binary_op == .Shl || expr.binary_op == .Shr {
 		emit_expr(p, expr.right)
+		// A 2-word count saturates when its high word is nonzero, exactly
+		// like the compound-assignment path (emit_int128_compound_op) and
+		// the literal path above: the count is one unsigned 128-bit number.
+		if types.size_of(tt128, expr.right.type) == 16 {
+			count_high_zero_l := new_label(p)
+			test_r64_r64(e, .RDX, .RDX)
+			emit_jcc(p, .E, count_high_zero_l)
+			mov_r32_imm32(e, .RAX, 128)
+			emit_jmp(p, count_high_zero_l)
+			bind_label(p, count_high_zero_l)
+		}
 		signed_right := expr.binary_op == .Shr && signed128
 		emit_int128_dynamic_shift_slots(p, expr.binary_op == .Shl, signed_right, t1)
 		return
