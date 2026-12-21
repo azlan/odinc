@@ -1063,9 +1063,14 @@ is_type_shaped :: proc(n: ^Node) -> bool {
 	case .Call_Expr:
 		// The production intrinsic probe parses `Name(args)` as a type
 		// whenever it starts with an identifier; argument shapes only decide
-		// between type arguments and expression arguments inside it.
+		// between type arguments and expression arguments inside it. A
+		// zero-argument call is the exception: `g()` is an expression, not a
+		// type or generic instantiation (`size_of(g)` vs `size_of(g())`).
 		if n.a != nil && n.a.kind == .Ident && n.a.text == "type_of" {
 			return true
+		}
+		if len(n.list) == 0 {
+			return false
 		}
 		return n.a != nil && (n.a.kind == .Ident || n.a.kind == .Selector_Expr)
 	case .Paren_Expr:

@@ -2723,6 +2723,66 @@ main :: proc() -> int {
 	return a + b + helper()
 }'
 
+# size_of/align_of accept a value expression and use its type: in a local
+# constant declaration the reference resolves parameters and package globals
+# (local variables stay out of scope for constants).
+build_and_run size_of_param_local_const 0 'package main
+
+import "core:os"
+
+f :: proc(x: u16) -> int {
+	N :: size_of(x)
+	M :: align_of(x)
+	A :: [N]u8
+	a: A
+	if len(a) != 2 { os.exit(1) }
+	if M != 2 { os.exit(2) }
+	return N
+}
+
+main :: proc() {
+	if f(1) != 2 { os.exit(3) }
+}'
+
+build_and_run size_of_global_local_const 0 'package main
+
+import "core:os"
+
+g: u32
+N :: size_of(g)
+
+main :: proc() {
+	M :: size_of(g)
+	if N != 4 || M != 4 { os.exit(1) }
+}'
+
+expect_reject size_of_local_var_const "unknown type 'v' in size_of" 'package main
+
+main :: proc() {
+	v: int
+	N :: size_of(v)
+	_ = N
+}'
+
+expect_reject size_of_context_call_const "expects a type name" 'package main
+
+g :: proc() -> int { return 1 }
+
+main :: proc() {
+	N :: size_of(g())
+	_ = N
+}'
+
+expect_reject offset_of_value_const "unknown type 'v' in offset_of" 'package main
+
+S :: struct { a: u8, b: int }
+
+main :: proc() {
+	v: S
+	N :: offset_of(v, b)
+	_ = N
+}'
+
 expect_reject assign_global_type "cannot assign value of type bool to target of type int" 'package main
 g: int = 0
 main :: proc() {

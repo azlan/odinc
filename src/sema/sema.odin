@@ -686,6 +686,8 @@ Const_Memo_Entry :: struct {
 // procedure bodies can fold constant type arguments (`T(K)` with `K :: ...`).
 @(private)
 @thread_local check_const_env: ^Const_Env
+@(private)
+@thread_local nested_alias_depth: int
 
 @(private)
 seed_const_env :: proc(tt: ^types.Table, diags: ^diag.List) -> Const_Env {
@@ -772,6 +774,12 @@ Const_Env :: struct {
 	// Declared type of each local the const interpreter knows about, so
 	// assignments wrap to the local's type exactly like the runtime would.
 	local_types: map[string]types.ID,
+	// Parameters of the procedure whose body is being checked. `size_of(x)`
+	// and `align_of(x)` accept a value expression and use its type; in a
+	// local constant declaration the reference resolves parameter names (and
+	// package globals) from the declaration's type, while local variables
+	// remain out of scope for constants.
+	scope_params: []checked.Local,
 	call_depth: int,
 	// Depth of constant-declaration re-checks while materializing an
 	// aggregate initializer (bounds Ident chains like A :: B; B :: A).
@@ -7449,6 +7457,67 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					}
 				}
 			}
+			if e.name != "offset_of" && len(e.args) == 1 {
+				// `size_of`/`align_of` accept a type or a value expression:
+				// resolve the type form silently first, then the type of the
+				// value form (a parameter, global, constant, literal or
+				// expression) before reporting a type-only diagnostic.
+				scratch_tq: diag.List
+				tid_tq, tid_ok_tq := resolve_type_arg(env.tt, e.args[0], &scratch_tq, e.name)
+				diag.destroy(&scratch_tq)
+				if tid_ok_tq && tid_tq != types.INVALID && tid_tq != types.VOID {
+					value_tq := types.size_of(env.tt, tid_tq)
+					if e.name == "align_of" {
+						value_tq = types.align_of(env.tt, tid_tq)
+					}
+					return Const_Value{type = types.INT, int_value = u64(value_tq)}, true
+				}
+				env_vt := env^
+				scratch_vt: diag.List
+				env_vt.diags = &scratch_vt
+				// A first argument parsed as a type-shaped operand (`x`,
+				// `pkg.x`) that is not a type names a value instead.
+				arg_sz := e.args[0]
+				val_expr_sz: ^ast.Expr = arg_sz
+				tmp_ident_sz: ast.Expr
+				if arg_sz.type_expr != nil {
+					te_sz := arg_sz.type_expr
+					if te_sz.kind == .Named && te_sz.pkg == "" && len(te_sz.type_args) == 0 && te_sz.name != "" {
+						tmp_ident_sz = ast.Expr{kind = .Ident, name = te_sz.name, pos = te_sz.pos}
+						val_expr_sz = &tmp_ident_sz
+					} else {
+						val_expr_sz = nil
+					}
+				}
+				vt_tq: types.ID = types.INVALID
+				vt_ok_tq := false
+				if val_expr_sz != nil {
+					// A procedure call in a constant expression needs a
+					// context unless the callee is contextless; the reference
+					// rejects `size_of(g())` for a normal procedure.
+					allow_call_sz := true
+					if val_expr_sz.kind == .Call && env.program != nil {
+						callee_sz := call_base_name(val_expr_sz.name)
+						if callee_sz == "" && val_expr_sz.left != nil {
+							callee_sz = call_base_name(val_expr_sz.left.name)
+						}
+						if pi_sz := find_proc(env.program, callee_sz); pi_sz >= 0 && env.program.procs[pi_sz].has_context {
+							allow_call_sz = false
+						}
+					}
+					if allow_call_sz {
+						vt_tq, vt_ok_tq = infer_global_type(&env_vt, val_expr_sz)
+					}
+				}
+				diag.destroy(&scratch_vt)
+				if vt_ok_tq && vt_tq != types.INVALID && vt_tq != types.VOID {
+					value_vt := types.size_of(env.tt, vt_tq)
+					if e.name == "align_of" {
+						value_vt = types.align_of(env.tt, vt_tq)
+					}
+					return Const_Value{type = types.INT, int_value = u64(value_vt)}, true
+				}
+			}
 			value, value_ok := eval_type_query_intrinsic(env.tt, e, env.diags)
 			if !value_ok {
 				return {}, false
@@ -10230,9 +10299,22 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 		}
 
 	case .Ident:
+		if len(env.scope_params) > 0 {
+			for &prm_it in env.scope_params {
+				if prm_it.name == e.name && prm_it.type != types.INVALID {
+					return prm_it.type, true
+				}
+			}
+		}
 		if env.program != nil {
 			if pi := find_proc(env.program, e.name); pi >= 0 {
 				return proc_type_id_for_checked_proc(env.tt, &env.program.procs[pi]), true
+			}
+			if gi := find_global(env.program, e.name); gi >= 0 {
+				gt := env.program.globals[gi].type
+				if gt != types.INVALID {
+					return gt, true
+				}
 			}
 		}
 	}
@@ -14620,6 +14702,15 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	saved_switch := c.switch_depth
 	saved_ok := c.ok
 	c.procedure = &c.program.procs[new_idx]
+	saved_scope_params_inst: []checked.Local
+	if c.const_env != nil {
+		saved_scope_params_inst = c.const_env.scope_params
+		if c.procedure.param_count > 0 && c.procedure.param_count <= len(c.procedure.locals) {
+			c.const_env.scope_params = c.procedure.locals[:c.procedure.param_count]
+		} else {
+			c.const_env.scope_params = nil
+		}
+	}
 	saved_alias_templates := c.alias_templates
 	c.alias_templates = nil
 	saved_proc_aliases := c.proc_aliases
@@ -14821,6 +14912,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	c.proc_aliases = saved_proc_aliases
 	if c.const_env != nil {
 		resize(&c.const_env.nested_overrides, saved_over_start)
+		c.const_env.scope_params = saved_scope_params_inst
 	}
 	if caller_idx >= 0 {
 		c.procedure = &c.program.procs[caller_idx]
@@ -19584,6 +19676,22 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			tt.array_len_consts = make(map[string]int)
 		}
 		v, ok := tt.array_len_consts[te.array_len_name]
+		if !ok && is_nested_decl_name(te.array_len_name) && check_const_env != nil {
+			// A local constant used as an array length is resolved on demand
+			// while its body is checked (`A :: [N]u8` with `N :: size_of(x)`).
+			if ci_ar := find_const(check_const_env, te.array_len_name); ci_ar >= 0 {
+				env_ar := check_const_env^
+				env_ar.tt = tt
+				env_ar.diags = diags
+				if resolve_const(&env_ar, ci_ar) {
+					if v_ar, ok_ar := tt.array_len_consts[te.array_len_name]; ok_ar {
+						return v_ar, true
+					}
+				} else {
+					return 0, false
+				}
+			}
+		}
 		if !ok {
 			if eid := types.find_named(tt, te.array_len_name); eid != types.INVALID && types.is_enum(tt, eid) {
 				return types.info_of(tt, eid).array_len, true
@@ -20599,12 +20707,23 @@ poly_names_first_duplicate :: proc(names: []string) -> string {
 proc_check_poly_redecl :: proc(diags: ^diag.List, apd: ^ast.Proc) -> bool {
 	seen := make(map[string]bool, len(apd.poly_names) + 2)
 	defer delete(seen)
+	// Grouped parameters (`dst, src: $T/[]$E`) share one type expression: a
+	// declaration written once is still one declaration.
+	walked_te: map[uintptr]bool
+	defer delete(walked_te)
 	found := false
 	for &p in apd.params {
 		if len(p.name) > 1 && p.name[0] == '$' {
 			if poly_redecl_add(diags, &seen, p.name[1:], p.name_pos) {
 				found = true
 			}
+		}
+		if p.type_expr != nil {
+			key := uintptr(p.type_expr)
+			if walked_te[key] {
+				continue
+			}
+			walked_te[key] = true
 		}
 		if poly_redecl_walk_te(diags, p.type_expr, &seen) {
 			found = true
@@ -21322,6 +21441,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		diag.add(diags, te.pos, "undeclared polymorphic parameter '%s'", te.name)
 		return types.INVALID, false
 	}
+
 	if te.mat_row_major && te.kind != .Matrix {
 		saved_rm := te.mat_row_major
 		te.mat_row_major = false
@@ -22168,6 +22288,29 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		if te.name == "__pkg32$__m256i" || te.name == "__m256i" {
 			}
 		return id, true
+	}
+	if is_nested_decl_name(te.name) && check_const_env != nil && nested_alias_depth < 32 {
+		// A procedure-local type alias (`A :: [N]u8`) is resolved on demand
+		// when its body reaches a use of the name; the reference treats local
+		// constants as declarations in scope for the whole body.
+		if ci_na := find_const(check_const_env, te.name); ci_na >= 0 {
+			if decl_na := check_const_env.entries[ci_na].decl; decl_na != nil && decl_na.expr != nil {
+				env_na := check_const_env^
+				env_na.tt = tt
+				env_na.diags = diags
+				nested_alias_depth += 1
+				tid_na, tid_na_ok := const_decl_type_id(tt, decl_na, diags, &env_na)
+				nested_alias_depth -= 1
+				if tid_na_ok && tid_na != types.INVALID && tid_na != types.VOID {
+					if tt.aliases == nil {
+						tt.aliases = make(map[string]int)
+					}
+					tt.aliases[te.name] = int(tid_na)
+					types.invalidate_nominal_names(tt)
+					return tid_na, true
+				}
+			}
+		}
 	}
 	diag.add(diags, te.pos, "unsupported %s '%s'", label, te.name)
 	return types.INVALID, false
@@ -38678,6 +38821,7 @@ force_local_const_entry :: proc(c: ^Checker, name: string, pos: int) -> bool {
 			return true
 		}
 	}
+
 	if expr_mentions_proc(expr, c.program) && !expr_has_proc_call(expr, c.program) {
 		return true
 	}
@@ -46266,6 +46410,18 @@ resolve_asm_body_consts :: proc(c: ^Checker, proc_index: int, ast_index: int, bo
 // override activation/resizing, asm-body handling after the call,
 // the missing-return diagnostic, validity and reach collection.
 check_apd_body :: proc(c: ^Checker, apd: ^ast.Proc, pi: int) {
+	saved_scope_params: []checked.Local
+	if c.const_env != nil {
+		saved_scope_params = c.const_env.scope_params
+		if c.procedure != nil && c.procedure.param_count > 0 && c.procedure.param_count <= len(c.procedure.locals) {
+			c.const_env.scope_params = c.procedure.locals[:c.procedure.param_count]
+		} else {
+			c.const_env.scope_params = nil
+		}
+	}
+	defer if c.const_env != nil {
+		c.const_env.scope_params = saved_scope_params
+	}
 	scopes_push(&c.scopes)
 	for pi in 0 ..< c.procedure.param_count {
 		scopes_declare(&c.scopes, c.procedure.locals[pi].name, pi)
@@ -47342,6 +47498,12 @@ types.add_alias(&program.types, cd.name, tid)
 		// and failing later with "undeclared identifier" at its use.
 		for ci_ac3 in alias_candidates {
 			cd := &file.consts[ci_ac3]
+			if is_nested_decl_name(cd.name) {
+				// A procedure-local constant or type alias is resolved while
+				// its body is checked (where sibling local constants and the
+				// procedure's parameters are in scope).
+				continue
+			}
 			if _, already := types.lookup_alias(&program.types, cd.name); already {
 				continue
 			}
