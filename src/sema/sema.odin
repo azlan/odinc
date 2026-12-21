@@ -11547,6 +11547,13 @@ Checker :: struct {
 	template_index: map[string]int,
 	template_index_count: int,
 	template_by_base: map[string]int,
+	// Indexes built by ensure_template_scan_indexes (one watermark pass):
+	// templates by call_base_name(decl.name), nested templates with a
+	// parent proc, and every decl.name suffix after a '_' at position > 0.
+	template_base_buckets: map[string][dynamic]int,
+	template_scan_indexed: int,
+	nested_template_idxs: [dynamic]int,
+	template_suffixes: map[string]bool,
 	group_by_name: map[string]int,
 	group_by_base: map[string]int,
 	program: ^checked.Program,
@@ -12187,6 +12194,71 @@ proc_poly_param_is_runtime_aggregate :: proc(tt: ^types.Table, apd: ^ast.Proc, p
 	return false
 }
 
+// ensure_template_scan_indexes backfills the template_base_buckets /
+// nested_template_idxs / template_suffixes indexes up to the current
+// template count. Templates are only appended during a check and their
+// decl names are not renamed after registration (the same assumption
+// find_generic_template's index makes), so the watermark stays valid; a
+// shrunken template list rebuilds from scratch.
+ensure_template_scan_indexes :: proc(c: ^Checker) {
+	if c.templates == nil {
+		return
+	}
+	if c.template_scan_indexed > len(c.templates^) {
+		for _, bucket in c.template_base_buckets {
+			delete(bucket)
+		}
+		clear(&c.template_base_buckets)
+		clear(&c.template_suffixes)
+		resize(&c.nested_template_idxs, 0)
+		c.template_scan_indexed = 0
+	}
+	if c.template_base_buckets == nil {
+		c.template_base_buckets = make(map[string][dynamic]int, len(c.templates^) + 16)
+		c.template_suffixes = make(map[string]bool, len(c.templates^) + 16)
+	}
+	for ti in c.template_scan_indexed ..< len(c.templates^) {
+		dn := c.templates^[ti].decl.name
+		base := call_base_name(dn)
+		bucket, exists_b := c.template_base_buckets[base]
+		if !exists_b {
+			bucket = make([dynamic]int, 0, 4)
+		}
+		append_fast(&bucket, ti)
+		c.template_base_buckets[base] = bucket
+		if is_nested_decl_name(dn) && c.templates^[ti].decl.parent_proc_name != "" {
+			append_fast(&c.nested_template_idxs, ti)
+		}
+		for p in 1 ..< len(dn) {
+			if dn[p] == '_' {
+				c.template_suffixes[dn[p+1:]] = true
+			}
+		}
+	}
+	c.template_scan_indexed = len(c.templates^)
+}
+
+destroy_template_scan_indexes :: proc(c: ^Checker) {
+	for _, bucket in c.template_base_buckets {
+		delete(bucket)
+	}
+	if c.template_base_buckets != nil { delete(c.template_base_buckets) }
+	if c.template_suffixes != nil { delete(c.template_suffixes) }
+	delete(c.nested_template_idxs)
+}
+
+// template_has_suffix_arg reports whether some registered template name is
+// "<prefix>_<an>" with a non-empty prefix — the predicate the nested
+// generic-proc argument probes scan all templates for.
+template_has_suffix_arg :: proc(c: ^Checker, an: string) -> bool {
+	if c.templates == nil {
+		return false
+	}
+	ensure_template_scan_indexes(c)
+	_, ok := c.template_suffixes[an]
+	return ok
+}
+
 find_generic_template :: proc(c: ^Checker, name: string) -> int {
 	if c.templates == nil {
 		return -1
@@ -12313,9 +12385,15 @@ has_runtime_template_base :: proc(c: ^Checker, name: string) -> bool {
 	// Any same-base builtin wrapper template qualifies (runtime's own
 	// procs are __builtin$-prefixed while the type-derived prefix is the
 	// runtime package's mangled name, so prefix matching alone misses).
-	for &tmpl_ht in c.templates^ {
-		if tmpl_ht.decl.is_builtin_wrapper && same_base_name(tmpl_ht.decl.name, name) {
-			return true
+	// `name` has no '$' here, so same_base_name against it requires
+	// call_base_name(decl.name) == name: scan only that bucket.
+	ensure_template_scan_indexes(c)
+	if bucket_ht, bok_ht := c.template_base_buckets[name]; bok_ht {
+		for tidx_ht in bucket_ht {
+			tmpl_ht := &c.templates^[tidx_ht]
+			if tmpl_ht.decl.is_builtin_wrapper && same_base_name(tmpl_ht.decl.name, name) {
+				return true
+			}
 		}
 	}
 	if _ = find_generic_template(c, name); c.template_by_base != nil {
@@ -12655,14 +12733,7 @@ adapt_generic_proc_arg :: proc(c: ^Checker, arg: ^ast.Expr, want: types.ID) -> ^
 		// A nested generic proc is registered under its hoisted name
 		// (__odinc_nested_N_<name>) while the call site still names the
 		// plain declaration.
-		for &t in c.templates^ {
-			dn := t.decl.name
-			an := arg.name
-			if len(dn) > len(an) + 1 && dn[len(dn) - len(an) - 1] == '_' && dn[len(dn) - len(an):] == an {
-				is_gen = true
-				break
-			}
-		}
+		is_gen = template_has_suffix_arg(c, arg.name)
 	}
 	if !is_gen {
 		return nil
@@ -31190,10 +31261,19 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				}
 			} else {
 				rp_cd := runtime_name_prefix(c)
-				for tidx2 in 0 ..< len(c.templates^) {
-					tdn := c.templates^[tidx2].decl.name
-					if tdn == e.name || (rp_cd != "" && len(tdn) > len(rp_cd) && tdn[:len(rp_cd)] == rp_cd && same_base_name(tdn, e.name)) || (c.templates^[tidx2].decl.is_builtin_wrapper && same_base_name(tdn, e.name)) {
-						append_fast(&cand_tidxs, tidx2)
+				// e.name has no '$' in this branch, so every template the
+				// predicate below can accept has
+				// call_base_name(decl.name) == e.name (an exact name
+				// trivially; same_base_name against a single-segment
+				// name requires the last segment to equal it). Scan
+				// only that bucket, applying the predicate verbatim.
+				ensure_template_scan_indexes(c)
+				if bucket_cd, bok_cd := c.template_base_buckets[e.name]; bok_cd {
+					for tidx2 in bucket_cd {
+						tdn := c.templates^[tidx2].decl.name
+						if tdn == e.name || (rp_cd != "" && len(tdn) > len(rp_cd) && tdn[:len(rp_cd)] == rp_cd && same_base_name(tdn, e.name)) || (c.templates^[tidx2].decl.is_builtin_wrapper && same_base_name(tdn, e.name)) {
+							append_fast(&cand_tidxs, tidx2)
+						}
 					}
 				}
 			}
@@ -31212,11 +31292,14 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			if c.procedure != nil {
 				best_nt := -1
 				best_nt_pos := -1
-				for &t_nt, ti_nt in c.templates^ {
+				// nested_template_idxs holds exactly the templates the
+				// old scan kept (nested name, non-empty parent), in
+				// registration order, so the nearest-preceding pick
+				// below is unchanged.
+				ensure_template_scan_indexes(c)
+				for ti_nt in c.nested_template_idxs {
+					t_nt := &c.templates^[ti_nt]
 					tdn_nt := t_nt.decl.name
-					if !is_nested_decl_name(tdn_nt) || t_nt.decl.parent_proc_name == "" {
-						continue
-					}
 					if !nested_name_matches(tdn_nt, e.name) {
 						continue
 					}
@@ -33148,14 +33231,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							// A nested generic proc is registered under its
 							// hoisted name (__odinc_nested_N_<name>) while the
 							// call site still names the plain declaration.
-							for &t_pp in c.templates^ {
-								dn_pp := t_pp.decl.name
-								an_pp := e.args[i].name
-								if len(dn_pp) > len(an_pp) + 1 && dn_pp[len(dn_pp) - len(an_pp) - 1] == '_' && dn_pp[len(dn_pp) - len(an_pp):] == an_pp {
-									is_gen_pp = true
-									break
-								}
-							}
+							is_gen_pp = template_has_suffix_arg(c, e.args[i].name)
 						}
 					}
 					if sc < 0 && i < len(e.args) && e.args[i] != nil && (score_args[si_s].kind == .Proc_Value || score_args[si_s].kind == .Local) && e.args[i].kind == .Ident && types.kind_of(&c.program.types, score_args[si_s].type) == .Procedure && types.kind_of(&c.program.types, want_arg) == .Procedure && is_gen_pp {
@@ -48816,12 +48892,14 @@ types.add_alias(&program.types, cd.name, tid)
 
 	if c.template_index != nil { delete(c.template_index) }
 	if c.template_by_base != nil { delete(c.template_by_base) }
+	destroy_template_scan_indexes(&c)
 	if c.group_by_name != nil { delete(c.group_by_name) }
 	if c.group_by_base != nil { delete(c.group_by_base) }
 	if c.inst_index != nil { delete(c.inst_index) }
 	delete(c.inst_key)
 	if tmp_c.template_index != nil { delete(tmp_c.template_index) }
 	if tmp_c.template_by_base != nil { delete(tmp_c.template_by_base) }
+	destroy_template_scan_indexes(&tmp_c)
 	if !check_export_foreign_clashes(file, &program, diags) {
 		valid = false
 	}
@@ -48943,6 +49021,7 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 	defer {
 		if c.template_index != nil { delete(c.template_index) }
 		if c.template_by_base != nil { delete(c.template_by_base) }
+		destroy_template_scan_indexes(&c)
 		if c.group_by_name != nil { delete(c.group_by_name) }
 		if c.group_by_base != nil { delete(c.group_by_base) }
 		if c.inst_index != nil { delete(c.inst_index) }
