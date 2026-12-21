@@ -309,12 +309,10 @@ sel_arith_type_ok :: proc(s: ^Sel, type_id: types.ID) -> bool {
 // SSA backend (docs/ssa_backend_status.md M8.130): the 16-byte unroll wins
 // for copies up to 512 bytes (768 B is within noise, 1024 B rep movsb is
 // ahead) and for zero fills up to 1024 bytes (rep stosb startup dominates
-// well past 512 B there). The aggregate-argument staging below keeps its
-// own smaller cap (AGG_STAGE_MAX): it materializes one temp per word, so
-// its cost model differs from a plain copy.
+// well past 512 B there). Stack-passed aggregate arguments stage through
+// the same sel_blit copy (M8.135), so they share the copy cap.
 BLIT_MAX_UNROLL :: i64(512)
 ZERO_MAX_UNROLL :: i64(1024)
-AGG_STAGE_MAX :: i64(256)
 
 // sel_blit copies `size` bytes from the address `src` to the address `dst`:
 // 16-byte Vec128 load/store pairs (one movups each way, like the direct
@@ -1731,23 +1729,24 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(c_ptr), size = i64(c_size), align = 8})
 	}
 
-	// Aggregate arguments are addresses: load each ABI word into a temp
-	// first (before any parallel argument move can overwrite the address
-	// register), then move or store the temps like scalar arguments. A large
-	// stack-passed aggregate skips the temps: it is one `rep movsb` copy
-	// straight to the outgoing area (see the stack-argument pass below).
+	// Register-passed aggregate arguments are addresses: load each ABI word
+	// into a temp first (before any parallel argument move can overwrite the
+	// address register), then move the temps like scalar arguments.
+	// Stack-passed aggregates skip the temps at every size: the
+	// stack-argument pass below copies them straight to the outgoing area
+	// with sel_blit (Vec128 unroll up to BLIT_MAX_UNROLL, one `rep movsb`
+	// above it), so no size cap applies (M8.135).
 	agg_total := 0
 	agg_off := make([]int, arg_count)
 	defer delete(agg_off)
 	for loc, i in layout.locations {
 		agg_off[i] = -1
-		if ir.value_class(s.tt, arg_types[i]) == .Mem {
-			if loc.size > int(AGG_STAGE_MAX) && loc.kind != .Stack {
-				sel_fail(s, "aggregate argument too large")
+		if ir.value_class(s.tt, arg_types[i]) == .Mem && loc.kind == .Register {
+			if loc.size > 16 {
+				// The classifier only register-passes aggregates of at most
+				// 16 bytes (two eightbytes); anything wider is on the stack.
+				sel_fail(s, "register-passed aggregate wider than 16 bytes")
 				return
-			}
-			if loc.size > int(AGG_STAGE_MAX) {
-				continue
 			}
 			agg_off[i] = agg_total
 			agg_total += loc.words
@@ -1795,21 +1794,23 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		if loc.kind != .Stack {
 			continue
 		}
-		if ir.value_class(s.tt, arg_types[i]) == .Mem && loc.size > int(AGG_STAGE_MAX) {
-			// Large by-value aggregate: one rep movsb into the outgoing area
-			// (the same compact form sel_blit uses for big local copies). The
-			// source address is a live vreg at this instruction, so the
-			// allocator keeps it out of the rdi/rsi/rcx scratch set.
+		if ir.value_class(s.tt, arg_types[i]) == .Mem {
+			// Stack-passed by-value aggregate of any size: materialize the
+			// outgoing slot's address (a Lea off rsp) and copy with sel_blit
+			// - 16-byte Vec128 pairs up to BLIT_MAX_UNROLL, one rep movsb
+			// above it, exact byte tails for partial eightbytes (no read
+			// past the value). The source address is a live vreg at these
+			// instructions, so the allocator keeps it out of the scratch
+			// sets the copies use.
 			av := sel_vreg(s, args[arg_base + i])
 			if s.failed {
 				return
 			}
-			m_emit(s.mir, M_Instr{op = .Rep_Copy, a = m_stack(loc.stack_offset), b = m_vreg(av), imm = i64(loc.size)})
-			continue
-		}
-		if agg_off[i] >= 0 {
-			for w in 0 ..< loc.words {
-				m_emit(s.mir, M_Instr{op = .Store_Stack, type = types.INT, a = m_stack(loc.stack_offset + 8 * w), b = m_vreg(agg_temps[agg_off[i] + w])})
+			dst := m_new_vreg(s.mir, .Int, types.RAWPTR)
+			m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(dst), a = m_stack(loc.stack_offset)})
+			if !sel_blit(s, dst, av, i64(loc.size)) {
+				sel_fail(s, "stack aggregate argument copy failed")
+				return
 			}
 			continue
 		}

@@ -1340,14 +1340,20 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		if inst.dst.kind == .GP {
 			acc = Reg(u8(inst.dst.id))
 		}
-		if inst.a.kind == .Frame {
-			// The base lives in a spill slot: load its value, not its address.
-			mov_r64_m64(e, acc, .RBP, -inst.a.disp)
+		if inst.a.kind == .Stack {
+			// The address of an outgoing stack slot (aggregate argument
+			// staging): lea rsp+disp, not the value stored there.
+			lea_r64_m64(e, acc, .RSP, inst.a.disp + i32(inst.imm))
 		} else {
-			enc_load_gp(s, inst.a, acc)
-		}
-		if inst.imm != 0 {
-			lea_r64_m64(e, acc, acc, i32(inst.imm))
+			if inst.a.kind == .Frame {
+				// The base lives in a spill slot: load its value, not its address.
+				mov_r64_m64(e, acc, .RBP, -inst.a.disp)
+			} else {
+				enc_load_gp(s, inst.a, acc)
+			}
+			if inst.imm != 0 {
+				lea_r64_m64(e, acc, acc, i32(inst.imm))
+			}
 		}
 		enc_store_gp(s, inst.dst, acc)
 
