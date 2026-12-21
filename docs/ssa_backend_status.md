@@ -7146,7 +7146,8 @@ Evidence:
   `atomic_bit_set_widths` (u16/u32/u64 backings + implicit 2-byte, CAS
   on the 4-byte form, exchange on the 8-byte form, sentinels at every
   width), each interpreted and compiled with zero fallbacks asserted.
-- `src/backend/x64` 102/102.
+- `src/backend/x64` 103/103 on the merged tree (102/102 at this
+  milestone's base).
 
 Remaining precise declines: bit_sets wider than one word (9–16 byte
 pairs and memory sets) and i128/u128 atomics — declined in lowering
