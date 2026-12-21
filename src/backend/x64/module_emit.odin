@@ -16053,7 +16053,7 @@ imm32_exact :: proc(v: u64) -> (imm: u32, ok: bool) {
 // generic push/evaluate/pop sequence. Returns false when the shape is not
 // handled and the generic path should run.
 @(private)
-emit_binary_const_right :: proc(p: ^Proc_Builder, expr: ^checked.Expr, left_kind: types.Kind) -> bool {
+emit_binary_const_right :: proc(p: ^Proc_Builder, expr: ^checked.Expr, left_kind: types.Kind, want_flags: bool) -> bool {
 	e := &p.m.e
 	if expr.right.int_hi != 0 {
 		return false
@@ -16123,7 +16123,12 @@ emit_binary_const_right :: proc(p: ^Proc_Builder, expr: ^checked.Expr, left_kind
 		case .Gt: cond = signed ? .G : .A
 		case .Ge: cond = signed ? .GE : .AE
 		}
-		emit_bool_from_flags(e, cond)
+		if want_flags {
+			p.pending_cc = cond
+			p.pending_cc_valid = true
+		} else {
+			emit_bool_from_flags(e, cond)
+		}
 		return true
 	}
 	emit_normalize_rax(e, left_kind)
@@ -19656,7 +19661,7 @@ case .Complex_Construct:
 			emit_float_binary(p, expr)
 			break
 		}
-		if expr.right.kind == .Int_Literal && emit_binary_const_right(p, expr, left_kind) {
+		if expr.right.kind == .Int_Literal && emit_binary_const_right(p, expr, left_kind, want_flags) {
 			break
 		}
 		switch expr.binary_op {
@@ -22059,6 +22064,21 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			} else {
 				mov_m64_r64(e, .RBP, dst_l, .RAX)
 			}
+		} else if stmt.lhs.kind == .Local && is_int_scalar_kind(types.kind_of(&p.m.program.types, stmt.lhs.type)) && types.kind_of(&p.m.program.types, stmt.lhs.type) != .F16 {
+			// Compound assignment to a simple local: same direct store, and the
+			// old value comes straight from the slot (no address temp). The old
+			// value is still read before the RHS runs: the RHS could alias the
+			// slot through a pointer.
+			lhs_kind_c := types.kind_of(&p.m.program.types, stmt.lhs.type)
+			dst_c := local_disp_of(p, stmt.lhs.local)
+			old_c := alloc_temp(p, 8)
+			emit_load_value_from_rbp(p, stmt.lhs.type, dst_c)
+			mov_m64_r64(e, .RBP, -i32(old_c), .RAX)
+			emit_expr(p, stmt.expr)
+			mov_r64_r64(e, .RCX, .RAX)
+			mov_r64_m64(e, .RAX, .RBP, -i32(old_c))
+			emit_compound_op(p, stmt.assign_op, lhs_kind_c)
+			emit_store_int_result_to_mem(p, stmt.lhs.type, .RBP, dst_c)
 		} else {
 			assign_s_off := alloc_temp(p, 8)
 			emit_lvalue_addr(p, stmt.lhs)
