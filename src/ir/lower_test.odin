@@ -7965,6 +7965,79 @@ main :: proc() -> int {
 	return 42
 }`,
 	},
+	{
+		// Loop-carried split of a 2-word value (M8.137): `acc` is a u128
+		// (Pair_Int) phi live at the loop header, both words are read at the
+		// top of the body and both are rewritten by the update after the
+		// pressure point, under the pressure of the 20 body values (their
+		// sums are emitted twice so they stay expensive to spill). The
+		// linear allocator splits acc inside the loop - register pair at
+		// the header, 16-byte slot pair in the body - and restores both
+		// words at the latch. This is a PAIR case, not an INTERP case: the
+		// interpreter computes whole-pair u128 arithmetic on the low word
+		// only, so execution proof is the compiled direct/linear/spill
+		// agreement here. The constants are oracle-checked; a wrong word-0
+		// or word-1 restore changes the next iteration's header reads and
+		// therefore every result. acc is deliberately not read after the
+		// loop: a post-loop read is reachable through the header exit
+		// without passing the split store, so ra_split_victim would decline
+		// the split (the M8.129 whole-segment fallback).
+		"loop_carried_split_pair",
+		`package main
+probe :: #force_no_inline proc(seed: int) -> int {
+	acc: u128 = (u128(seed + seed) << 64) + u128(seed + seed)
+	out := 0
+	n := 0
+	for n < 40 {
+		out += int(acc >> 64) + int(acc & 7)
+		a00 := seed + 1
+		a01 := seed + 2
+		a02 := seed + 3
+		a03 := seed + 4
+		a04 := seed + 5
+		a05 := seed + 6
+		a06 := seed + 7
+		a07 := seed + 8
+		a08 := seed + 9
+		a09 := seed + 10
+		a10 := seed + 11
+		a11 := seed + 12
+		a12 := seed + 13
+		a13 := seed + 14
+		a14 := seed + 15
+		a15 := seed + 16
+		a16 := seed + 17
+		a17 := seed + 18
+		a18 := seed + 19
+		a19 := seed + 20
+		out += a00 + a01 + a02 + a03 + a04 + a05 + a06 + a07 + a08 + a09
+		out += a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19
+		out += a03 + a04 + a05 + a06 + a07 + a08 + a09 + a10 + a11 + a12
+		out += a13 + a14 + a15 + a16 + a17 + a18 + a19 + a00 + a01 + a02
+		out += a06 + a07 + a08 + a09 + a10 + a11 + a12 + a13 + a14 + a15
+		out += a16 + a17 + a18 + a19 + a00 + a01 + a02 + a03 + a04 + a05
+		out += a09 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18
+		out += a19 + a00 + a01 + a02 + a03 + a04 + a05 + a06 + a07 + a08
+		out += a00 + a01 + a02 + a03 + a04 + a05 + a06 + a07 + a08 + a09
+		out += a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19
+		out += a03 + a04 + a05 + a06 + a07 + a08 + a09 + a10 + a11 + a12
+		out += a13 + a14 + a15 + a16 + a17 + a18 + a19 + a00 + a01 + a02
+		out += a06 + a07 + a08 + a09 + a10 + a11 + a12 + a13 + a14 + a15
+		out += a16 + a17 + a18 + a19 + a00 + a01 + a02 + a03 + a04 + a05
+		out += a09 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18
+		out += a19 + a00 + a01 + a02 + a03 + a04 + a05 + a06 + a07 + a08
+		acc += u128(out % 10007 + seed) + (u128(1) << 64)
+		n += 1
+	}
+	return out
+}
+main :: proc() -> int {
+	if probe(3) != 87577 { return 1 }
+	if probe(0) != 68114 { return 2 }
+	if probe(7) != 113492 { return 3 }
+	return 42
+}`,
+	},
 }
 
 @(test)
