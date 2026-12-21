@@ -10452,3 +10452,93 @@ also lowers in contextless procedures.
 **Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
 `ODINC_BIN` set, `ODIN_TEST_THREADS=2`): `odin test src/ir` 54/54 and
 `odin test src/backend/x64` 115/115.
+## M8.190 (tentative) Unified frame pool: spill slots and Alloca objects packed together
+
+**Summary.** The SSA frame layout placed the two kinds of storage it manages -
+colored spill slots and Alloca objects - in two separate pools, one after the
+other, so the smaller kind could never fill the other's gaps. `ra_layout_frame`
+now also builds both kinds as one request list and packs it with a best-fit
+free list, keeping the unified layout only when it is strictly smaller than the
+separate layout, so no procedure's frame can grow. Alloca layout was split into
+`ra_alloca_plan` / `ra_alloca_place` / `ra_alloca_commit` so the plan is
+reusable by both layouts.
+
+**Measurement.** `ODINC_DEBUG_FRAME=1` already printed one line per emitted
+procedure; this milestone extended it to bind the layout's own debug lines to a
+procedure (`frame-begin: <name>` before allocation), to print every Alloca item
+of 128 bytes or more with its type name (so an aggregate temporary is
+distinguishable from a genuine local), and to print the unified pool's area next
+to the separate layout's (`pool=... base=...`). Corpus: `tests/src/bst.odin`,
+the `src/ir` test binary, and the official `tests/core/math` suite, all built
+with `-backend:ssa`, `ODINC_NO_CACHE=1` (a cached build replays procedures and
+prints no frame lines).
+
+**Where the bytes are** (before, SSA builds): the Alloca area dominates every
+corpus - 25.0 KB of 54.8 KB total on bst, 636 KB of 969 KB on the `src/ir`
+tests, 173 KB of 268 KB on `tests/core/math` - followed by spill slots (12.6 /
+160 / 36 KB), the outgoing call area, and the fixed prologue parts
+(callee-saved saves, the parallel-move scratch temp, 16-byte rounding). The
+largest frames are large *long-lived* objects, not layout waste:
+
+| frame | type of the largest alloca | what it is |
+| --- | --- | --- |
+| `asm_check_outputs_assigned` 34,288 B | `[4096]u64` | a genuine 32 KB local bit set, live for the whole procedure |
+| `asm_report_unknown_mnemonic` 21,328 B | `[1241]string` | array-value iteration copy (`for m, idx in asm_amd64_mnemonics`) |
+| `asm_is_known_mnemonic` 19,904 B | `[1241]string` | same iteration copy in a 27-vreg procedure |
+| `hodgepodge_cold_sort$32` 16,560 B | - | genuine 16 KB test local in `tests/core/math` |
+
+The `[1241]string` copies come from sema's range desugar binding an array
+collection by value (`__iter_ := collection`); the reference backend takes the
+address of an addressable array for iteration instead. That is a frontend fix
+(shared by both backends, observable only when the loop body mutates the
+iterated array), not a frame-layout one, and is left open here.
+
+**Change.** Requests are `(span, size, align, share)`: a colored spill slot uses
+its slot span (already doubled positions, already widened to whole blocks), an
+Alloca item uses its class span doubled. `ra_frame_pack` processes requests by
+span start (larger first on ties), expires regions at `end <= start`, and
+allocates from the smallest free block that fits with the request's alignment,
+splitting the block; a request that finds no block extends the area and keeps
+the alignment gap as a free block. Unshareable requests (escaped address
+classes) may take already-free bytes but their own region is never returned,
+matching the coloring's rule that an escaped address may outlive every local
+use. Mixed alignments and mixed sizes coexist in one pool, so an 8-byte spill
+can take half of a freed 16-byte XMM slot or the tail of a freed 64-byte object.
+Under `ODINC_DEBUG_SSA_VERIFY` the chosen packing is checked pairwise
+(`ra_frame_pack_verify`): overlapping spans never overlap in memory, and a
+region is only reused by a later request when its earlier occupant was
+shareable and already ended.
+
+**Evidence** (frame bytes per corpus, SSA builds; "wins/ties/losses" compares
+each procedure's final frame with the same procedure's frame at the base
+commit):
+
+| corpus | procs | before | after | delta | wins/ties/losses | procs >= 4 KB |
+| --- | --- | --- | --- | --- | --- | --- |
+| `tests/src/bst.odin` | 318 | 56,160 B | 54,720 B | -1,440 (-2.56%) | 46/272/0 | 0 -> 0 |
+| `src/ir` tests | 2,276 | 992,592 B | 930,896 B | -61,696 (-6.22%) | 658/1,618/0 | 30 -> 27 |
+| `tests/core/math` | 980 | 273,936 B | 266,368 B | -7,568 (-2.76%) | 107/873/0 | 6 -> 6 |
+
+On bst the unified pool's summed area is 37,199 B against 38,419 B for the
+separate layout (56 of 318 procedures choose it; the 25 procedures where it is
+larger keep the separate layout and are included in the "ties"). The largest
+single win is `tracking_allocator_proc` 896 -> 624 B. Medians are unchanged
+(88 B bst, 176 B `src/ir`, 96 B math) and the largest frames barely move
+(bst 1,856 -> 1,840 B, `src/ir` 34,384 -> 34,288 B; math's 16,560 B is one
+long-lived test local) because the biggest frames are dominated by objects
+that are live for the whole procedure, which no layout can share.
+
+**Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
+`ODINC_BIN` set, `ODIN_TEST_THREADS=2`): `odin test src/backend/x64` 120/120
+(5 new packer tests: cross-kind sharing, overlap exclusion, unshareable
+non-reuse, alignment, and a 2,000-request randomized invariant), `odin test
+src/ir` 54/54, and the full `tests/e2e.sh` 1,465 cases, 0 failures. A
+`-backend:ssa` build of bst with `ODINC_DEBUG_SSA_VERIFY=1` verifies every
+procedure and runs.
+
+**Remaining big frames.** They are long-lived large locals and frontend
+temporaries, not layout waste: the 32 KB bit set above, the 19.8 KB array
+iteration copies (a sema fix, see above), and 16 KB test locals. The same
+`src/ir` test build has a pre-existing SSA compile crash at the end
+(`ra_build_liveness`, invalid slice indices) that predates and is unrelated to
+this layout work.
