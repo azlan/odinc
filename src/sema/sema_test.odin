@@ -2911,3 +2911,54 @@ test_ast_proc_index_survives_proc_compaction :: proc(t: ^testing.T) {
 	_, exists := cache.files[&file]
 	testing.expect(t, !exists)
 }
+
+// A procedure-group call resolves per argument: a type argument (int) only
+// fits the member whose parameter is `$T: typeid`, a value argument (7) only
+// fits the polymorphic value member `x: $T`. The consumed argument belongs to
+// the winning candidate.
+@(test)
+test_proc_group_type_and_value_parameter :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+proc_type  :: #force_no_inline proc($T: typeid) -> int { return 1 }
+proc_value :: #force_no_inline proc(x: $T)      -> int { return 2 }
+group :: proc{proc_type, proc_value}
+main :: proc() -> int {
+	a := group(int)
+	b := group(7)
+	return a + b
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	mi := proc_index(&program, "main")
+	testing.expect(t, mi >= 0)
+	if mi < 0 {
+		return
+	}
+	main_p := &program.procs[mi]
+	// The members are specialized as "proc_type$0" / "proc_value$1", so match
+	// the base name by prefix.
+	base_index :: proc(program: ^checked.Program, base: string) -> int {
+		for i in 0 ..< len(program.procs) {
+			if strings.has_prefix(program.procs[i].name, base) {
+				return i
+			}
+		}
+		return -1
+	}
+	// group(int): the typeid member wins.
+	pt_i := base_index(&program, "proc_type")
+	testing.expect(t, pt_i >= 0 && stmts_have_call(main_p.stmts[:], pt_i), "group(int) did not resolve to proc_type")
+	// group(7): the polymorphic value member wins.
+	pv_i := base_index(&program, "proc_value")
+	testing.expect(t, pv_i >= 0 && stmts_have_call(main_p.stmts[:], pv_i), "group(7) did not resolve to proc_value")
+}
