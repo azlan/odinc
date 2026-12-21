@@ -6888,6 +6888,114 @@ same program. The unit-test checker has no import loader, so `type_hasher_proc`
 differential is the corpus coverage. Validation: `src/ir` 38/38,
 `src/backend/x64` 89/89.
 
+## M8.138 fallback census and the scalar sqrt op
+
+**Census method.** The direct-built `bin/odinc` (rebuilt at `707b857` + this
+milestone's commits) compiled five programs with `-backend:ssa` and
+`ODINC_DEBUG_SSA=1`, `ODINC_NO_CACHE=1`, one flock-serialized run each
+(wall 0-2 s per program on a quiet machine, load average ~0.5):
+`tests/src/bst.odin` plus four synthetic programs exercising text
+(fmt/strings/strconv/bytes/slice/utf8/filepath), data
+(encoding/json+hex+base64, hash, math/big, math/rand, time), sys
+(sync/thread/reflect/small_array) and language shapes (struct-keyed maps,
+unions, bit sets, complex/quaternion, linalg, simd, #soa, generics) - all
+first verified to check and run identically under the direct emitter. A
+sixth run repeated bst with `ODINC_DEBUG_IR_VERIFY=1
+ODINC_DEBUG_SSA_VERIFY=1`. The tally joins each emitted fallback
+(`ssa fallback: <proc> (plan)`) to its own `ssa lower failed` /
+`ssa select failed` reason, so dead checked procedures (which the plan
+attempts but nothing emits) do not inflate the counts; raw plan-attempt
+counts are noted where they differ materially.
+
+**Headline numbers (pre-fix).** 3046 emitted procedure instances across the
+five programs: 2215 SSA-emitted (72.7%), 831 direct fallbacks (27.3%). The
+plan attempted 11092 procedure instances; 5729 failed lowering/selection,
+of which 5671 were the single gate below (most never emitted).
+
+| fallback reason (emitted-joined) | count | example procs |
+| --- | --- | --- |
+| `unsupported procedure kind` (lower gate: foreign/asm/stub/builtin-wrapper) | 775 | `default_logger_proc`, `default_context`, `_startup_runtime`, `exit`, `signal` |
+| select: unary op on a 2-word value (UIToFP/FPToSI/FPToUI) | 16 | `parse_float`, `unmarshal_scalar`, `assign_int`, `integer_fits` (all encoding/json) |
+| `complex32 values` (lower guard) | 9 | `_fmt_arg` (every program), `_marshal_to_writer`, `assign_float` |
+| select: call to unsupported procedure kind (intrinsics wrappers) | 6 emitted (12 raw) | `crc32_fold_128`, `_mm_clmulepi64_si128`, `adler32_simd` |
+| 128-bit shift by a 2-word count | 4 | `internal_small_pow`, `_private_int_mul_comba` (math/big) |
+| **unsupported unary operator: Sqrt** | **3** | **`dist_sum`, `sqrt_f32`, `sqrt_f64`** |
+| select: atomic RMW of unsupported type | 3 | `_start`, `_join`, unix thread entry (core:thread) |
+| unsupported expression: Alloca | 2 | `scan_duplicate_keys`, `unmarshal_struct` (encoding/json) |
+| singles: multi-return type mismatches (3 json procs), `adler32` Bytes->Lanes conversion, p4 `main` int->complex128 conversion, select comparison of unsupported type, cstring16 comparison (owned elsewhere) | 1 each | `decode`, `unmarshal_array_storage`, `enum_name_from_value_any` |
+| no own failure (call-graph/context demotion) | 5 | `get_args` (once per program) |
+
+`AGG_STAGE_MAX`/staging-cap failures: zero occurrences in this corpus
+(grep-verified). Verifier run (bst, both verify knobs): exactly one
+verifier-invalid procedure, `tracking_allocator_proc` (pre-pass input:
+`Phi: incoming value type 15 does not match phi type 17`); it falls back
+via `IR passes produced invalid IR` (bst emits 315 with verify vs 316
+without). No other verifier failures in any program.
+
+**Per-reason decline analysis** (everything above the fix, in frequency
+order):
+
+- *775x procedure kind* is structural, not a lowering gap: foreign, asm,
+  stub and builtin-wrapper procedures have no Odin body to lower (the
+  direct emitter implements them by name/linkage). An SSA caller may still
+  call a contextless one; only the leaf itself falls back.
+- *16x 2-word conversions* declined: the direct emitter converts i128/u128
+  to and from floats with branched, exactly-rounded sequences
+  (`emit_i128_mag_to_f64` normalizes with a shift loop; the reverse
+  direction has its own multi-step sequence). The selector emits blocks
+  linearly and has no block-splitting machinery for this; a branchless
+  `hi*2^64 + lo` composition double-rounds and disagrees with the direct
+  emitter on edge values. Mirroring the exact algorithms at IR level is a
+  dedicated numerics milestone, not a census fix.
+- *9x complex32* declined: the blanket guard at `lower_expr` entry is the
+  only thing keeping f16-component values out of paths that assume
+  f32/f64 components. Narrowing it to "movement only" needs an audit of
+  every path that can touch a complex32-typed value ensuring component
+  and arithmetic uses still fail precisely; the win is one `_fmt_arg`
+  instance per program.
+- *6x intrinsics-wrapper calls* declined: each needs its own asm-template
+  emission in the selector (pclmulqdq and friends); narrow and crc32-only
+  in this corpus.
+- *4x shift by a 2-word count* declined: correct lowering needs the
+  >=128-count guard plus masked-count semantics at IR level; the count is
+  small and math/big-internal here.
+- *3x atomic RMW type* and *2x Alloca* declined: the first needs a
+  selector/direct-emitter width audit for the thread state's atomic type;
+  the second is frame-layout work (excluded from this milestone).
+- *tracking_allocator Phi types* (verifier, 1 proc) not fixed: the shape
+  is diagnosed only to "incoming phi operands carry a different type id
+  than the phi" (types 15 vs 17); coercing phi operands in the lowering
+  for this one shape without the others is not yet justified.
+
+**Fix: scalar sqrt.** The highest-frequency *tractable* reason:
+`sqrt(x)` for scalar f32/f64 (and int operands, which sema types as f64)
+now lowers through a new `Sqrt` IR op, selected to `sqrtss`/`sqrtsd` -
+bit-exact with the direct emitter by construction (same hardware
+instruction). Changes: `ir.Sqrt` kind + verifier rule (f32/f64 result,
+operand type must match), dump text, constant folding (correctly rounded
+via the host sqrt + `round_to_type`, mirroring FNeg), CSE eligibility,
+the IR interpreter (`math.sqrt`), the lowering case (precise failures
+kept for f16 and per-lane aggregate operands: `sqrt of unsupported type
+%s`), the MIR op and its name, selection via `sel_un`, encode
+(`sqrtss_xmm_xmm`/`sqrtsd_xmm_xmm`, with the FNeg register-clobber
+profile), and a precise decline case in the paused LLVM backend. No
+staging-cap, cstring16, regalloc-split or frame-layout code touched.
+
+**Evidence.** Post-fix with both verify knobs: p1 emits 403 SSA procs
+(was 402; `dist_sum` now SSA-emitted) and p4 emits 296 (was 294;
+`sqrt_f32` and `sqrt_f64` now SSA-emitted), zero `Sqrt` failures, zero
+new verifier failures (bst keeps its one pre-existing
+tracking_allocator failure), and p1/p4 outputs byte-identical to their
+direct builds. f16 and `#simd` sqrt still fall back with the precise
+reasons above and run correctly. Regression coverage: `sqrt_scalar`
+INTERP case (parameters keep the sqrt runtime in the interpreter) and
+`sqrt_scalar_pair` PAIR case (bit-exact f32/f64 patterns for 2.0, +-0,
++inf, subnormal minimum and NaN-from-negative, plus int operands).
+Suites under flock: `src/ir` 43/43, `src/backend/x64` 102/102. The
+`src/backend/llvm` failure (`unsigned_shift`/`signed_shift`/`u8_shift`
+type mismatches) is pre-existing at `707b857` - reproduced identically
+with this milestone's LLVM diff stashed - and unrelated.
+
 ## Known gaps / next
 
 1. Aggregate coverage is partial: Blit/Mem_Zero
@@ -6908,9 +7016,9 @@ differential is the corpus coverage. Validation: `src/ir` 38/38,
    is lowered too (M8.119), including the `type_info_base`/`type_info_core`/
    `typeid_base`/`typeid_core` helpers. Everything on the old list -
    or-else (all operand forms), runtime type info lookup, `append` growth
-   through the allocator, atomics, `for` over strings, `component`, the
-   C-varargs family and the machine-state builtins - is lowered and covered
-   by SSA e2e cases.
+   through the allocator, atomics, scalar sqrt (M8.138), `for` over
+   strings, `component`, the C-varargs family and the machine-state
+   builtins - is lowered and covered by SSA e2e cases.
 4. The SSA-built compiler needs about twice the default stack to compile
    itself (segfaults at 8 MB, passes at 16 MB): SSA frames are larger and the
    compiler recurses deeply. (M8.130 widened alloca sharing slightly - probe
@@ -6928,3 +7036,13 @@ differential is the corpus coverage. Validation: `src/ir` 38/38,
    variants of realistic loops (core:slice sort, single-invariant-op and
    invariant-load loops) show 0-7% headroom and sort's hot loops contain
    no invariant arithmetic, so no LICM was added.
+7. Fallback census (M8.138): of 831 emitted fallbacks across five
+   programs, 775 are structural procedure-kind leaves (foreign/asm/stub/
+   builtin-wrapper). The remaining tractable-shaped declines, in order:
+   2-word float conversions (16 emitted; needs the direct emitter's exact
+   branched algorithms mirrored at IR level), complex32 (9; narrowing the
+   blanket guard needs a full value-path audit), intrinsics-wrapper calls
+   (6 emitted), 128-bit shifts by 2-word counts (4), atomic RMW operand
+   type in core:thread (3), the alloca builtin (2). One bst verifier
+   failure remains open: `tracking_allocator_proc` phi operands carry
+   type 15 into type-17 phis in the lowered (pre-pass) IR.
