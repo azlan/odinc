@@ -2646,3 +2646,49 @@ main :: proc() -> int {
 	testing.expect(t, ok)
 	testing.expect_value(t, len(diags.items), 0)
 }
+
+@(test)
+test_check_pointer_using_equality :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	// Pointer equality upcasts a derived pointer to a base reached through
+	// `using` fields (either operand order, `!=`, transitively, and at a
+	// nonzero offset), matching the return/argument conversion.
+	program, ok := check_text(&file, `package main
+Base :: struct { x: int }
+Mid :: struct { using b: Base, y: int }
+Derived :: struct { using m: Mid, z: int }
+OffBase :: struct { x: int }
+OffDerived :: struct { pad: [2]int, using b: OffBase, w: int }
+f :: proc(p: ^Derived, q: ^Base) -> bool { return p == q }
+g :: proc(p: ^Base, q: ^Derived) -> bool { return p != q }
+h :: proc(p: ^OffDerived, q: ^OffBase) -> bool { return p == q }
+i :: proc(p: ^OffBase, q: ^OffDerived) -> bool { return p == q }
+main :: proc() {}
+`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	testing.expect_value(t, len(diags.items), 0)
+
+	// Unrelated pointer types still cannot be compared for equality.
+	file2: source.File
+	defer source.file_destroy(&file2)
+	diags2: diag.List
+	defer diag.destroy(&diags2)
+
+	program2, ok2 := check_text(&file2, `package main
+Base :: struct { x: int }
+Derived :: struct { using b: Base, y: int }
+Other :: struct { x: int }
+f :: proc(p: ^Derived, q: ^Other) -> bool { return p == q }
+main :: proc() {}
+`, &diags2)
+	defer checked.destroy_program(&program2)
+
+	testing.expect(t, !ok2)
+	testing.expect(t, len(diags2.items) > 0)
+}

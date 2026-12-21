@@ -29806,7 +29806,13 @@ diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and 
 				} else if right.kind == .Int_Literal && is_const_int_expr(right) && ptr_family_eq(lk_eq) {
 					if cv0, ok0 := checked_const_int_value(right); ok0 && cv0 == 0 { right.type = left.type }
 				} else if ptr_family_eq(lk_eq) && ptr_family_eq(rk_eq) && left.type != right.type {
-					coerce_expr(c, right, left.type)
+					if !coerce_expr(c, right, left.type) && lk_eq == .Pointer && rk_eq == .Pointer {
+						// Right-to-left is a downcast when the left
+						// operand is the derived pointer: upcast it to
+						// the right operand's base type instead (any
+						// `using` offset included), like the reference.
+						coerce_expr(c, left, right.type)
+					}
 				}
 			}
 			if types.is_distinct(&c.program.types, left.type) && types.elem_of(&c.program.types, left.type) == right.type {
