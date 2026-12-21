@@ -240,3 +240,173 @@ The provably-safe subset covers only ~20% of slice instantiation time and its
 clone admission exceeds the instruction budget and cannot preserve the existing
 non-generic parallel-body cost model. Recorded as a documented negative result;
 the branch carries only this audit note.
+
+## Third pass: threaded instantiation checking (journal + ordered replay)
+
+Date: 2026-12-21. Branch `perf/threaded-inst`. This pass re-audits the
+instantiation path, specifies the deterministic merge protocol, and
+prototypes its validation core. Result: the protocol is sound only with a
+complete read journal and an owner-pruned duplicate remap; the prototype
+without them merges many bodies but demonstrably changes output, so it is
+not kept. The section records the design, the measurements and the exact
+remaining blockers.
+
+### Required invariant
+
+The final program state after a parallel check must be **exactly the serial
+one**: same `program.procs` order and contents, same type IDs and table
+append order (every `[dynamic]` and every interning map of `types.Table`),
+same `instantiations` order, same const-entry states/values, same alias
+values, same reach order, same diagnostics in the same order.
+
+### Measurements (speed build, `ODINC_NO_CACHE=1`, 8 cores)
+
+Baseline for the merged core:slice check: odinc 2.19 s / 7.40 B
+instructions, oracle threaded 0.47 s / 5.92 B, oracle
+`-no-threaded-checker` 1.47 s / 5.90 B.
+
+A probe around depth-0 `instantiate_generic` calls (81 roots) attributes
+1883 ms of the 2190 ms wall to instantiation subtrees. Per queue body:
+
+| body | instantiation ms | roots | created insts |
+|---|---:|---:|---:|
+| test_sort_element_sizes | 978 | 11 | 6572 |
+| test_sort_integers | 437 | 11 | 3053 |
+| test_sort_patterns | 116 | 2 | 737 |
+| test_sort_ordered_stable | 111 | 3 | 770 |
+| test_sort_huge_nearly_sorted | 93 | 2 | 714 |
+| rest | 148 | 52 | 777 |
+
+The type surface created by roots is small and concentrated: 1663 infos
+of only 8 kinds (`Procedure` 1226, `Array` 184, `Pointer` 74, `Struct` 54,
+`Multi_Pointer` 49, `Slice` 43, `Simd` 32, `Bit_Set` 1), 1102 proc-type
+payloads, 51 generic instantiations, 58 named ids, 19 aliases, 9
+array-length consts, 12623 procedures/instantiations and 9929 const-state
+writes (all into existing entries; no new const entry, global, static or
+pending read appears).
+
+### Architecture
+
+The parallel unit is a **queue body** (the existing `par_check_bodies`
+unit; session-mode checks stay serial). Workers check bodies against a
+clone of the frozen pre-phase snapshot; the serial loop merges each
+accepted body at its exact queue position.
+
+**Constant shift.** The clone's tables start as an exact copy of the
+global tables. If a body's replay performs only appends (every interning
+call appends the same entry in the same order), every local entity index
+`i >= base` maps to `i + shift` with a single per-table constant
+`shift = len(global) - base` at merge time - no per-ID permutation. The
+checked-tree remap is then `id >= base ? id + shift : id` over each
+procedure's ownership lists (`Procedure.exprs` / `stmt_nodes` / `stmts`,
+locals, returns, `poly_bounds`, `variadic_elem`, switch-case `bound_type`,
+asm view types, default values).
+
+**Journal capture.** At the end of a speculative check the worker diffs
+its clone against the snapshot: table lengths, map growth/overwrites,
+const-entry states. Growth of anything outside the supported surface
+(globals, templates, enums, deferred signatures, parent statics, pending
+reads, scoped expression values, substitution stacks) rejects the body.
+
+**Merge validation.** For each new type info in order the merge
+reconstructs the interning call from the `Info` record (e.g. `.Pointer`
+-> `add_pointer(elem')`, `.Array` -> `add_array(elem', len)` or
+`add_enumerated_array` when `key_elem` is set, `.Procedure` ->
+`add_proc_type` from the cloned `Proc_Data`) and calls the real
+`types.add_*` function on the global table with shifted references. The
+result must be exactly `local_id + shift`; an existing ID (a hit the clone
+did not see) rejects the body. Const-entry changes apply only when the
+entry is still in its base state or already holds an equal remapped value;
+alias writes likewise. Procedures append only when their instantiation
+key is absent globally, with the checked tree remapped.
+
+### Prototype outcome (measured, not kept)
+
+A prototype of this protocol (diff-captured journal, replay through the
+`types.add_*` functions, constant-shift remap of `Procedure.exprs` /
+`stmt_nodes`, const and alias validation) was built and exercised with
+`ODINC_PAR_INST=1`:
+
+- A small two-generic program merges 147 bodies (including bodies that
+  create procedures) and produces a byte-identical binary to serial.
+- The merged core:slice build produces a **deterministic but wrong**
+  binary: three journaled runs agree with each other
+  (`c3c21dc9...`) and differ from serial (`e047e548...`). With merges
+  disabled (`ODINC_DEBUG_PAR_MAX_APD=0`) the binary is identical to
+  serial, so the difference comes from an accepted merge, not from the
+  pool.
+
+The cause is the residual gap below, not a table-replay bug: a body
+checked against a stale snapshot can take different decisions that leave
+no table trace, and the merge accepts them.
+
+### Remaining blockers
+
+1. **Stale snapshot reads (fundamental).** The pool snapshot is frozen
+   before the body loop. When body k is checked, the clone lacks every
+   effect of bodies merged serially before it. Any *read* of that state
+   that changes a decision without a write is undetectable by table-diff
+   validation: name/proc lookups (`find_proc`, `find_global`,
+   `find_named`), const-entry reads of already-resolved entries, alias
+   reads, `generic_insts` scans. The slice binary difference above is
+   this case. Closing it needs a read journal at every access to mutable
+   shared state (the `Par_Snap` surface), validated in order at merge - or
+   exact clones, which forbids overlapping bodies.
+2. **Duplicate instantiations across bodies.** Bodies do share
+   instantiations (`test_sort_integers` in the pool re-creates keys that
+   earlier bodies created: template 220 bounds `[1677, 2]`, template 27
+   bounds `[11]`, ...). Serial hits them; a stale clone misses and checks
+   the body again. Rejecting loses the body; accepting needs an
+   owner-pruned journal: each entry tagged with the instantiation whose
+   subtree created it, duplicates replayed as hits (never appends), their
+   checked bodies discarded and their proc indices remapped to the
+   existing ones, their const/alias effects verified as no-ops.
+3. **Makespan.** Even with perfect merging of whole bodies, the floor is
+   the largest body: `test_sort_element_sizes` alone is 978 ms, so slice
+   wall lands around 1.3 s - a strict improvement over 2.19 s but not
+   below the 1 s target. Going below requires splitting one body across
+   workers, i.e. root-level speculation inside a body with the caller
+   continuation re-checked serially (and the same read-journal
+   requirement).
+4. **Mangled names.** `$serial` suffixes are `len(instantiations)` at
+   creation; the merge re-serializes `Procedure.name` from the global
+   index, but any journaled string key derived from a serial would need
+   rebuilding or rejection (no such key appeared in the measured
+   workloads; `named_ids`/`aliases` deltas were plain structural names).
+5. **Instruction budget.** The prototype pool cost 468 ms of speculative
+   checking for 8 candidate bodies on slice with 7 workers, plus a clone
+   rebuild per task (the journal needs each task to start from the exact
+   snapshot). If most bodies merged, total instructions would be roughly
+   unchanged; every rejected body is paid twice, so the acceptance rate is
+   what keeps it inside +2%.
+
+### Conclusion
+
+The journal/replay architecture is the right shape - replaying through
+the real `types.add_*` functions validates read and write of the type
+table in one step, and constant shifts avoid any per-ID permutation of
+checked trees - but determinism is only achieved once *all* mutable-state
+reads are journaled and duplicate instantiation subtrees are replayed as
+hits with owner tracking. Both are prerequisites for enabling this path;
+without them the prototype merges bodies on a small program yet changes
+the slice binary, so it is not kept.
+
+### Code references (current tree)
+
+- `instantiate_generic`: `src/sema/sema.odin:14498` (re-located; the older
+  sections above cite the pre-refactor 14277). Body loop `:15012-15035`;
+  proc/instantiation append `:14848-14861`; substitution push/pop
+  `:14570-14575`, `:14636`, `:15062-15066`.
+- Substitution stacks and scoped expression values stored in the shared
+  table: `src/types/types.odin:226-232`, `:293`.
+- Nested-type alias writes during an instantiation:
+  `src/sema/sema.odin:14927`, `:14958`, `:14976`.
+- Constant first-touch: `resolve_const` `src/sema/sema.odin:9976`.
+- Proc name index: `register_proc_index` `src/sema/sema.odin:12354`.
+- Reach: `reach_mark_proc` `:12018`; collect after an instantiation
+  `:15038`.
+- Speculative pool: `par_check_bodies` `src/sema/parallel.odin:833`;
+  merge at queue position `src/sema/sema.odin:51664`.
+- Type interning maps: `src/types/types.odin:214-297` (`Table`),
+  `add_pointer` `:1061`, `add_array` `:1075`, `add_proc_type` `:1225`,
+  `add_struct_placeholder` `:1173`.
