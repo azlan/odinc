@@ -12159,8 +12159,13 @@ reach_collect_stmts :: proc(stmts: []^checked.Stmt, st: ^Reach_State) {
 Template_Scan_State :: struct {
 	buckets:  map[string][dynamic]int,
 	suffixes: map[string]bool,
-	nested:   [dynamic]int,
-	indexed:  int,
+	// Every suffix of every nested template name -> the templates whose name
+	// ends with it, in registration order. Buckets are supersets of
+	// nested_name_matches' two conditions (the caller re-checks each
+	// candidate), turning the per-call scan over all nested templates into
+	// two map probes.
+	nested_suffixes: map[string][dynamic]int,
+	indexed:         int,
 }
 
 Ast_Nested_State :: struct {
@@ -12853,12 +12858,16 @@ ensure_template_scan_indexes :: proc(c: ^Checker) {
 		}
 		clear(&st.buckets)
 		clear(&st.suffixes)
-		resize(&st.nested, 0)
+		for _, bucket_ns in st.nested_suffixes {
+			delete(bucket_ns)
+		}
+		clear(&st.nested_suffixes)
 		st.indexed = 0
 	}
 	if st.buckets == nil {
 		st.buckets = make(map[string][dynamic]int, len(c.templates^) + 16)
 		st.suffixes = make(map[string]bool, len(c.templates^) + 16)
+		st.nested_suffixes = make(map[string][dynamic]int, 64)
 	}
 	for ti in st.indexed ..< len(c.templates^) {
 		dn := c.templates^[ti].decl.name
@@ -12870,7 +12879,11 @@ ensure_template_scan_indexes :: proc(c: ^Checker) {
 		append_fast(&bucket, ti)
 		st.buckets[base] = bucket
 		if is_nested_decl_name(dn) && c.templates^[ti].decl.parent_proc_name != "" {
-			append_fast(&st.nested, ti)
+			for p_ns in 1 ..< len(dn) {
+				bucket_ns := st.nested_suffixes[dn[p_ns:]]
+				append_fast(&bucket_ns, ti)
+				st.nested_suffixes[dn[p_ns:]] = bucket_ns
+			}
 		}
 		for p in 1 ..< len(dn) {
 			if dn[p] == '_' {
@@ -12891,7 +12904,10 @@ destroy_template_scan_indexes :: proc(c: ^Checker) {
 	}
 	if st.buckets != nil { delete(st.buckets) }
 	if st.suffixes != nil { delete(st.suffixes) }
-	delete(st.nested)
+	for _, bucket_ns in st.nested_suffixes {
+		delete(bucket_ns)
+	}
+	if st.nested_suffixes != nil { delete(st.nested_suffixes) }
 	free(st)
 }
 
@@ -33287,33 +33303,40 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			if c.procedure != nil {
 				best_nt := -1
 				best_nt_pos := -1
-				// template_scan.nested holds exactly the templates the
-				// old scan kept (nested name, non-empty parent), in
-				// registration order, so the nearest-preceding pick
-				// below is unchanged.
+				// nested_suffixes buckets every suffix of every nested
+				// template name, so the two keys below are a superset of
+				// nested_name_matches' matches; each candidate is
+				// re-checked. Candidates from both buckets may repeat -
+				// harmless, since the nearest-preceding pick is strict.
 				ensure_template_scan_indexes(c)
-				nested_nt: []int = nil
-				if c.template_scan != nil {
-					nested_nt = c.template_scan.nested[:]
-				}
-				for ti_nt in nested_nt {
-					t_nt := &c.templates^[ti_nt]
-					tdn_nt := t_nt.decl.name
-					if !nested_name_matches(tdn_nt, e.name) {
-						continue
+				base_nt := declared_base_name(e.name)
+				keys_nt := [2]string{e.name, base_nt}
+				for key_nt in keys_nt {
+					if c.template_scan == nil {
+						break
 					}
-					par_nt := t_nt.decl.parent_proc_name
-					proc_nm := c.procedure.name
-					parent_is_proc := par_nt == proc_nm || same_base_name(par_nt, proc_nm) || par_nt == declared_base_name(proc_nm)
-					if !parent_is_proc && len(proc_nm) > len(par_nt) + 1 && proc_nm[len(proc_nm) - len(par_nt):] == par_nt && proc_nm[len(proc_nm) - len(par_nt) - 1] == '_' {
-						parent_is_proc = true
+					for ti_nt in c.template_scan.nested_suffixes[key_nt] {
+						t_nt := &c.templates^[ti_nt]
+						tdn_nt := t_nt.decl.name
+						if !nested_name_matches(tdn_nt, e.name) {
+							continue
+						}
+						par_nt := t_nt.decl.parent_proc_name
+						proc_nm := c.procedure.name
+						parent_is_proc := par_nt == proc_nm || same_base_name(par_nt, proc_nm) || par_nt == declared_base_name(proc_nm)
+						if !parent_is_proc && len(proc_nm) > len(par_nt) + 1 && proc_nm[len(proc_nm) - len(par_nt):] == par_nt && proc_nm[len(proc_nm) - len(par_nt) - 1] == '_' {
+							parent_is_proc = true
+						}
+						if !parent_is_proc {
+							continue
+						}
+						if t_nt.decl.pos <= e.pos && t_nt.decl.pos > best_nt_pos {
+							best_nt_pos = t_nt.decl.pos
+							best_nt = ti_nt
+						}
 					}
-					if !parent_is_proc {
-						continue
-					}
-					if t_nt.decl.pos <= e.pos && t_nt.decl.pos > best_nt_pos {
-						best_nt_pos = t_nt.decl.pos
-						best_nt = ti_nt
+					if base_nt == e.name {
+						break
 					}
 				}
 				if best_nt >= 0 {
