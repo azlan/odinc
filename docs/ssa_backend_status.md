@@ -623,6 +623,44 @@ as `folded reload(s)`.
 
 ## Evidence
 
+### M8.130 evidence
+
+**Direct-emitter wide bit sets: byte tails, switch, nested equality**
+(the three M8.125 findings outside SSA, now closed in the direct emitter;
+SSA behavior unchanged).
+
+Before: on a 17-byte set `s == t` and `t <= s` came out false for equal /
+subset operands (the word loops compared the garbage bytes past byte 17
+in the operand temps); `switch` on a 17- or 48-byte set always took the
+default, and on a 12-byte pair set matched the low word only (`{1}`
+matched `{1, 95}`); equal values compared unequal when the set sat in an
+array, a union, or a struct made non-simple by a float field (the deep
+equality compared storage addresses); and `w.s &~= ...` on a struct field
+overwrote the `u8` fields after the set. The oracle and SSA were correct
+in all of these.
+
+After (identical output/exits across oracle, direct and SSA): the wide
+binary, complement and compound-assignment loops move the trailing chunk
+with the exact tail bytes (`emit_load_mem_chunk` / `emit_store_mem_chunk`
+over `emit_load_bitset_tail` / `emit_store_bitset_tail`); the switch tag
+temp is sized to the set and pair/memory-class cases compare backing
+bytes chunk by chunk; deep equality over a >16-byte set compares the
+backing bytes from the operand pointers instead of loading the
+memory-class address as a register pair. The pre-existing masked-pair
+semantics for exotic transmuted pair sets carrying unnamed bits are
+unchanged (direct and SSA agree there; the oracle compares raw storage).
+
+Evidence:
+
+- `tests/e2e.sh`: `bit_set_wide_tail` and `bit_set_wide_tail_ssa`, exit
+  42 on both backends (17/20/23-byte tails, 12-byte pair switch, 48-byte
+  switch, nested struct/array/union equality, guard-field compound
+  assignment). The `bit_set_wide_ssa` program now also passes under the
+  direct emitter.
+- `src/ir` 42/42 with the new PAIR case `wide_bit_set_tail_pair` (direct
+  and SSA agree under linear/spill x passes on/off; 5 procedures emitted,
+  0 fallbacks); `src/backend/x64` 100/100; `src/sema` 46/46.
+
 ### M8.127 evidence
 
 **Nil dynamic headers in append/clear (the `&m[k]` missing-key crash).**
@@ -1272,12 +1310,12 @@ Validation:
 
 Findings left outside SSA (documented, not regressions):
 
-- The direct emitter still diverges on wide sets whose storage size is not a
-  multiple of 8: its comparison and algebra loops step whole u64 words and
+- The direct emitter still diverged on wide sets whose storage size is not a
+  multiple of 8: its comparison and algebra loops stepped whole u64 words and
   read/write past the object (a 17-byte `s <= t` can see stack garbage), and
   the M8.84-noted `switch`-on-a-wide-set and nested-aggregate equality bugs
-  remain. The SSA lowering is correct in all three (the e2e `bit_set_wide_ssa`
-  pins it).
+  applied. All three are closed by M8.130 below (the e2e `bit_set_wide_ssa`
+  pins the SSA side; `bit_set_wide_tail` pins the direct side).
 - The frontend's bit-set constant was 128 bits wide: a literal with an element
   above bit 127 was rejected ("bit_set element is out of range") in a
   constant-required context (a `::` constant or a file-scope global
