@@ -8435,3 +8435,83 @@ Suites under flock (`ODIN_ROOT=/home/yuzer/code/Odin ODINC_NO_CACHE=1`,
 renewed), `odin test src/ir` with `ODINC_BIN=$PWD/bin/odinc` 46/46
 (16.6 s, including the new PAIR case in all SSA configurations);
 `odin test src/backend/x64` 111/111.
+## M8.155 scalar SSE4.2/AES/SHA/pshufb/cvtsd2ss intrinsics select in SSA
+
+The M8.146 report left the scalar intrinsics the direct emitter lowers
+at call sites (`intrinsics.odin`: `emit_crc32`, `emit_sse_binop` for
+AES-NI/`pshufb`/SHA-NI, `emit_aesimc`, `emit_aeskeygenassist`,
+`emit_sha1rnds4`, `emit_sha256rnds2`, `emit_cvtsd2ss`) as precise
+fallbacks. Audit (repro program with a `#force_no_inline` probe per
+family calling `_mm_crc32_u8/u16/u32/u64`, `_mm_aesenc/aesenclast/
+aesdec/aesdeclast/aesimc/aeskeygenassist_si128`, `_mm_shuffle_epi8`,
+`_mm_cvtsd_ss`, and the `_mm_sha1msg1/msg2/nexte/rnds4` +
+`_mm_sha256msg1/msg2/rnds2_epu32` wrappers, built `-backend:ssa
+ODINC_DEBUG_SSA=1`): 24 select-failed lines at the wrapper procs and
+the probes, all `call to unsupported LLVM intrinsic
+(llvm.x86.sse42.crc32.* / llvm.x86.aesni.* / llvm.x86.ssse3.pshuf.b.128
+/ llvm.x86.sse2.cvtsd2ss / llvm.x86.sha*)`.
+
+Fix (selection + encoding only, following the M8.146 intercept):
+`sel_llvm_scalar_intrinsics` in `ssa_select.odin` intercepts direct
+calls to those exact stub-runtime foreign link names before the
+generic rejection and validates the shape precisely (no hidden result
+buffer, no context argument, exact argument count, 128-bit Vec128
+operands for the vector forms, `u32`/`u64` accumulator with matching
+source byte size 1/2/4/8 for crc32, constant imm8 via `sel_const_u8`
+for `aeskeygenassist`/`sha1rnds4`). New MIR ops appended at the end of
+`M_Op` (`Vec_Aesenc/aesenclast/aesdec/aesdeclast/aesimc/
+aeskeygenassist/pshufb/sha1nexte/sha1msg1/sha1msg2/sha256msg1/
+sha256msg2/sha1rnds4/sha256rnds2/cvtsd2ss`, `Crc32` with imm = source
+size) encode through `enc_vec_alu` (binary forms), a unary helper
+(`aesimc`/`aeskeygenassist` in place), a ternary helper for
+`sha256rnds2` (k staged in xmm0, a in xmm1, b in xmm2, result in xmm1,
+mirroring `emit_sha256rnds2`), and `crc32_reg_reg` with the
+accumulator in rax and the source in rcx - all reusing the existing
+`encoder.odin` helpers, unconditionally like the direct emitter (the
+programmer opted in by calling the intrinsic; no cpuid gate). Scratch
+clobbers are declared per shape in `m_instr_scratch` (RAX/RCX for
+crc32; XMM0/XMM1/XMM2 minus an explicit XMM destination for
+sha256rnds2). One encode fix was needed: an inlined wrapper leaves a
+dead `Proc_Addr` for the stub callee, whose external-symbol encoding
+(`foreign_symbol_name(link)` = `x86.aesni`) never resolves; the
+`Proc_Addr` encoder now treats stub-runtime foreign callees as
+internal procs (proc-value fixup to the emitted stub), matching the
+direct emitter.
+
+Audit table (repro x before/after; select-failed lines: 24 before, 0
+after):
+
+| intrinsic (link name) | before | after |
+|---|---|---|
+| `_mm_crc32_u8/u16/u32` (`llvm.x86.sse42.crc32.32.8/.16/.32`), `_mm_crc32_u64` (`.64.64`) | select failed at wrappers and probe | SSA-emitted; all widths match a bitwise CRC32C reference and the `0xE3069283` check value |
+| `_mm_aesenc/aesenclast/aesdec/aesdeclast_si128` | select failed | SSA-emitted; fixed-operand vectors match direct, and FIPS-197 AES-128 encrypt+decrypt through `core:crypto/aes` matches the known answers under direct, SSA linear and SSA spill |
+| `_mm_aesimc_si128` | select failed | SSA-emitted (unary) |
+| `_mm_aeskeygenassist_si128` (imm8 `0x00/0x01/0x1b/0xff`) | select failed | SSA-emitted with constant imm8; a runtime imm8 declines precisely and falls back (direct traps with `ud2`, unchanged) |
+| `_mm_shuffle_epi8` (runtime index operand) | select failed | SSA-emitted; matches a byte-wise software shuffle including `0x80` zeroing |
+| `_mm_cvtsd_ss` (`llvm.x86.sse2.cvtsd2ss`) | select failed | SSA-emitted; low-lane conversion and lane preservation match the `f32(f64)` cast and direct on 0.5/-0.0/inf/NaN/subnormal inputs |
+| `_mm_sha1msg1/msg2/nexte_epu32`, `_mm_sha256msg1/msg2_epu32` | select failed | SSA-emitted; fixed-operand vectors match direct |
+| `_mm_sha1rnds4_epu32` (func 0..3) | select failed | SSA-emitted with constant imm8 (masked `& 3` like direct); runtime imm declines precisely (`intrinsic with a non-constant immediate (llvm.x86.sha1rnds4)`), direct 4-way dispatch by fallback |
+| `_mm_sha256rnds2_epu32(a, b, k)` | select failed | SSA-emitted (ternary, k in xmm0); both operand orders match direct; SHA-256("abc") and SHA-1("abc") known answers pass through `core:crypto/sha2` / `core:crypto/legacy/sha1` |
+| `_mm256_aesenc_epi128` and other `.256`/`.512` forms | select failed (generic names the intrinsic) | unchanged precise decline (`llvm.x86.aesni.aesenc.256`; wider vectors are memory objects) |
+
+Coverage: new PAIR cases `scalar_crc32_pshufb_cvtsd2ss` (crc32 vs the
+bitwise reference at every width over seeded data plus the known
+check value, pshufb vs the software shuffle over three index vectors,
+cvtsd2ss over eight bit patterns) and `aes_sha_intrinsics` (every
+AES-NI and SHA-NI instruction on fixed operands against vectors
+generated from the direct emitter, both `sha256rnds2` orders, plus
+the FIPS-197 AES-128 and SHA-256("abc") stdlib known answers) in
+`src/ir/lower_test.odin` (PAIR only - the interpreter does not execute
+these instructions); direct and SSA exits agree under linear/basic,
+linear/off and spill/basic. Standalone known-answer checks (FIPS
+AES-128 plus the all-zero vector, SHA-1/SHA-256 digests) exit 0 under
+direct, SSA linear and SSA spill.
+
+Suites under flock (`ODIN_ROOT=/home/$USER/code/Odin
+ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, binary rebuilt via
+`./build.sh`): `odin test src/backend/x64` 114/114 and `odin test
+src/ir` 46/46 (with the two new PAIR cases). Remaining in this family,
+unchanged: the 256/512-bit AES (VAES) and pclmulqdq forms (precise
+declines), and runtime imm8 operands for `aeskeygenassist` (declined;
+direct traps) and `sha1rnds4` (declined; direct runtime dispatch by
+fallback).
