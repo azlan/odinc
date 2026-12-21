@@ -290,6 +290,34 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// Scalar complex64 negation and equality (M8.184): negation is a sign
+		// flip of both packed f32 halves (signed zeros and NaN payloads
+		// preserved), equality compares the halves as IEEE f32 (NaN never
+		// equal, +0 equals -0). Patterns are oracle-produced.
+		"complex64_neg_eq",
+		`package main
+mk64 :: proc(re, im: u32) -> complex64 { return transmute(complex64)((u64(im) << 32) | u64(re)) }
+main :: proc() -> int {
+	z := mk64(0x00000000, 0x00000000)
+	if transmute(u64)(-z) != 0x8000000080000000 { return 1 }
+	s := mk64(0x7fa00001, 0x7fa00002)
+	if transmute(u64)(-s) != 0xffa00002ffa00001 { return 2 }
+	a := mk64(0x7fc00001, 0x40000000)
+	if a == a { return 3 }
+	p := mk64(0x00000000, 0x3fc00000)
+	n := mk64(0x80000000, 0x3fc00000)
+	if !(p == n) { return 4 }
+	if p != n { return 5 }
+	q := mk64(0x3fc00000, 0x40000000)
+	if !(q == q) || q != q { return 6 }
+	r := mk64(0x3fc00000, 0x40000000)
+	w := mk64(0x3fc00000, 0x40400000)
+	if r == w || !(r != w) { return 7 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// Slicing a rawptr (M8.180): odinc's sema types
 		// intrinsics.alloca as rawptr (the oracle's is [^]u8), so
 		// core:io's _copy_buffer slices a rawptr base. The lowering
@@ -5905,6 +5933,105 @@ main :: proc() -> int {
 	}
 }
 
+// test_complex64_neg_eq_emitted pins M8.184: scalar complex64 negation (a
+// sign flip, which used to select an integer Neg on an XMM value and PANIC
+// the encoder), complex64 equality, and matrix negation over complex64/128
+// lanes are SSA-emitted under both allocators.
+@(test)
+test_complex64_neg_eq_emitted :: proc(t: ^testing.T) {
+	odinc := os.get_env("ODINC_BIN", context.allocator)
+	if odinc == "" {
+		return
+	}
+	defer delete(odinc)
+	if !os.exists(odinc) {
+		return
+	}
+	text := `package main
+mk64 :: proc(re, im: u32) -> complex64 { return transmute(complex64)((u64(im) << 32) | u64(re)) }
+mk128 :: proc(re, im: u64) -> complex128 { return transmute(complex128)([2]u64{re, im}) }
+
+neg64_probe :: #force_no_inline proc() -> complex64 {
+	z := mk64(0x00000000, 0x00000000)
+	return -z
+}
+eq64_probe :: #force_no_inline proc(a, b: complex64) -> bool { return a == b }
+neg128_probe :: #force_no_inline proc() -> complex128 {
+	z := mk128(0x0000000000000000, 0x8000000000000000)
+	return -z
+}
+eq128_probe :: #force_no_inline proc(a, b: complex128) -> bool { return a == b }
+mat64_probe :: #force_no_inline proc() -> matrix[2, 2]complex64 {
+	M : matrix[2, 2]complex64
+	M[0, 0] = mk64(0x80000000, 0x00000000)
+	M[1, 1] = mk64(0x7fa00001, 0x7fa00002)
+	return -M
+}
+mat128_probe :: #force_no_inline proc() -> matrix[2, 2]complex128 {
+	M : matrix[2, 2]complex128
+	M[0, 0] = mk128(0x8000000000000000, 0x0000000000000000)
+	M[1, 1] = mk128(0x7ff4000000000001, 0x7ff4000000000002)
+	return -M
+}
+
+main :: proc() -> int {
+	if transmute(u64)(neg64_probe()) != 0x8000000080000000 { return 1 }
+	if eq64_probe(mk64(0x00000000, 0x00000000), mk64(0x80000000, 0x00000000)) == false { return 2 }
+	if eq64_probe(mk64(0x7fc00001, 0x00000000), mk64(0x7fc00001, 0x00000000)) { return 3 }
+	z128 := transmute([2]u64)(neg128_probe())
+	if z128[0] != 0x8000000000000000 || z128[1] != 0x0000000000000000 { return 4 }
+	if eq128_probe(mk128(0x0000000000000000, 0), mk128(0x8000000000000000, 0)) == false { return 5 }
+	if transmute(u64)(mat64_probe()[0, 0]) != 0 { return 6 }
+	if transmute(u64)(mat64_probe()[1, 1]) != 0x7fe000027fe00001 { return 7 }
+	m8 := mat128_probe()
+	if transmute([2]u64)(m8[0, 0]) != ([2]u64{0, 0}) { return 8 }
+	if transmute([2]u64)(m8[1, 1]) != ([2]u64{0x7ffc000000000001, 0x7ffc000000000002}) { return 9 }
+	return 42
+}`
+	base_root, tmp_err := os.temp_directory(context.allocator)
+	if tmp_err != nil {
+		testing.expect(t, false, "no temp directory")
+		return
+	}
+	defer delete(base_root)
+	dir := fmt.aprintf("%s/odinc_c64neg_%d", base_root, os.get_pid())
+	defer delete(dir)
+	defer os.remove_all(dir)
+	if dir_err := os.make_directory_all(dir); dir_err != nil {
+		testing.expect(t, false, "cannot create temp dir")
+		return
+	}
+	src_path := fmt.aprintf("%s/main.odin", dir)
+	defer delete(src_path)
+	if write_err := os.write_entire_file(src_path, transmute([]u8)text); write_err != nil {
+		testing.expect(t, false, "cannot write source")
+		return
+	}
+	debug_env := []string{"ODINC_DEBUG_SSA=1", "ODINC_DEBUG_SSA_VERIFY=1", "ODINC_DEBUG_IR_VERIFY=1"}
+	for ra in ([2]string{"linear", "spill"}) {
+		bin_path := fmt.aprintf("%s/main_%s", dir, ra)
+		defer delete(bin_path)
+		ra_flag := fmt.aprintf("-ssa-regalloc:%s", ra)
+		defer delete(ra_flag)
+		args := []string{odinc, "build", src_path, "-o", bin_path, "-backend:ssa", ra_flag, "-no-cache", "-show-timings"}
+		exit, out, err_out, ok := run_command_env(args, debug_env)
+		defer delete(out)
+		defer delete(err_out)
+		if !ok || exit != 0 {
+			testing.expectf(t, false, "odinc build -backend:ssa (%s) failed (%d): %s", ra, exit, err_out)
+			continue
+		}
+		log := string(err_out)
+		for want in ([6]string{"neg64_probe", "eq64_probe", "neg128_probe", "eq128_probe", "mat64_probe", "mat128_probe"}) {
+			testing.expectf(t, ssa_emitted(log, want), "%s was not SSA-emitted (%s)", want, ra)
+		}
+		run_exit, run_out, run_err, run_ok := run_command([]string{bin_path})
+		defer delete(run_out)
+		defer delete(run_err)
+		testing.expectf(t, run_ok && run_exit == 42, "program exit %d, want 42 (%s)", run_exit, ra)
+	}
+}
+
 // test_contextless_own_context_ssa pins M8.168: a contextless procedure
 // that materializes its own context (`context = runtime.default_context()`,
 // including a `proc "c"` thread entry and `__odinc_global_init`) has a
@@ -10862,6 +10989,125 @@ main :: proc() -> int {
 		q := div128(a, b)
 		if q[0] != c.div_r || q[1] != c.div_i { return 90 + idx }
 	}
+	return 42
+}`,
+	},
+	{
+		// complex64/128 negation and equality (M8.184). Scalar negation is a
+		// sign flip of both components (signed zeros and NaN payloads kept);
+		// a MATRIX lane negates as 0 - a per component, which turns -0 into
+		// +0 and quiets signaling NaNs (the reference's aggregate rule - it
+		// differs from a scalar or an array element, both sign flips).
+		// Equality compares components as IEEE floats: NaN never equals,
+		// +0 equals -0, also through struct/array deep equality. Every
+		// pattern below is oracle-produced.
+		"complex64_neg_eq_pair",
+		`package main
+
+bits64 :: proc(c: complex64) -> u64 { return transmute(u64)c }
+bits128 :: proc(c: complex128) -> [2]u64 { return transmute([2]u64)c }
+mk64 :: proc(re, im: u32) -> complex64 { return transmute(complex64)((u64(im) << 32) | u64(re)) }
+mk128 :: proc(re, im: u64) -> complex128 { return transmute(complex128)([2]u64{re, im}) }
+v2_is :: proc(got, want: [2]u64) -> bool { return got == want }
+
+m64_is :: proc(m: matrix[2, 2]complex64, want: [4]u64) -> bool {
+	return [4]u64{bits64(m[0, 0]), bits64(m[0, 1]), bits64(m[1, 0]), bits64(m[1, 1])} == want
+}
+m128_is :: proc(m: matrix[2, 2]complex128, want: [8]u64) -> bool {
+	return [8]u64{
+		bits128(m[0, 0])[0], bits128(m[0, 0])[1],
+		bits128(m[0, 1])[0], bits128(m[0, 1])[1],
+		bits128(m[1, 0])[0], bits128(m[1, 0])[1],
+		bits128(m[1, 1])[0], bits128(m[1, 1])[1],
+	} == want
+}
+
+neg_probe :: #force_no_inline proc() -> int {
+	if bits64(-mk64(0x00000000, 0x00000000)) != 0x8000000080000000 { return 1 }
+	if bits64(-mk64(0x80000000, 0x80000000)) != 0x0000000000000000 { return 2 }
+	if bits64(-mk64(0x00000000, 0x80000000)) != 0x0000000080000000 { return 3 }
+	if bits64(-mk64(0x7fa00001, 0x7fa00002)) != 0xffa00002ffa00001 { return 4 }
+	if bits64(-mk64(0xffa00001, 0xffa00002)) != 0x7fa000027fa00001 { return 5 }
+	if bits64(-mk64(0x3fc00000, 0xc0200000)) != 0x40200000bfc00000 { return 6 }
+	if bits64(-mk64(0x7f800000, 0xff800000)) != 0x7f800000ff800000 { return 7 }
+	if !v2_is(bits128(-mk128(0x0000000000000000, 0x8000000000000000)), [2]u64{0x8000000000000000, 0x0000000000000000}) { return 8 }
+	if !v2_is(bits128(-mk128(0x7ff4000000000001, 0xfff4000000000002)), [2]u64{0xfff4000000000001, 0x7ff4000000000002}) { return 9 }
+
+	M : matrix[2, 2]complex64
+	M[0, 0] = mk64(0x00000000, 0x00000000)
+	M[0, 1] = mk64(0x80000000, 0x40400000)
+	M[1, 0] = mk64(0x7fa00001, 0xffa00002)
+	M[1, 1] = mk64(0x3fc00000, 0xc0200000)
+	if !m64_is(-M, [4]u64{0x0000000000000000, 0xc040000000000000, 0xffe000027fe00001, 0x40200000bfc00000}) { return 10 }
+	M8 : matrix[2, 2]complex128
+	M8[0, 0] = mk128(0x0000000000000000, 0x0000000000000000)
+	M8[0, 1] = mk128(0x8000000000000000, 0x4008000000000000)
+	M8[1, 0] = mk128(0x7ff4000000000001, 0xfff4000000000002)
+	M8[1, 1] = mk128(0x3ff8000000000000, 0xc004000000000000)
+	if !m128_is(-M8, [8]u64{0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0xc008000000000000, 0x7ffc000000000001, 0xfffc000000000002, 0xbff8000000000000, 0x4004000000000000}) { return 11 }
+	C64 :: distinct complex64
+	DM : matrix[1, 2]C64
+	DM[0, 0] = C64(mk64(0x80000000, 0x00000000))
+	DM[0, 1] = C64(mk64(0x7fa00001, 0x7fa00002))
+	NDM := -DM
+	if transmute(u64)NDM[0, 0] != 0x0000000000000000 { return 12 }
+	if transmute(u64)NDM[0, 1] != 0x7fe000027fe00001 { return 13 }
+
+	// An ARRAY negates by sign flips (like a scalar), not as 0 - a: the
+	// matrix rule above must not leak into arrays.
+	aa : [2]complex64
+	aa[0] = mk64(0x00000000, 0x00000000)
+	aa[1] = mk64(0x7fa00001, 0x7fa00002)
+	naa := -aa
+	if bits64(naa[0]) != 0x8000000080000000 { return 14 }
+	if bits64(naa[1]) != 0xffa00002ffa00001 { return 15 }
+	ab : [2]complex128
+	ab[0] = mk128(0x0000000000000000, 0x8000000000000000)
+	ab[1] = mk128(0x7ff4000000000001, 0x7ff4000000000002)
+	nab := -ab
+	if !v2_is(bits128(nab[0]), [2]u64{0x8000000000000000, 0x0000000000000000}) { return 16 }
+	if !v2_is(bits128(nab[1]), [2]u64{0xfff4000000000001, 0xfff4000000000002}) { return 17 }
+	return 0
+}
+
+eq_probe :: #force_no_inline proc() -> int {
+	nan := mk64(0x7fc00001, 0x7fc00002)
+	pz := mk64(0x00000000, 0x00000000)
+	nz := mk64(0x80000000, 0x80000000)
+	one := mk64(0x3fc00000, 0x40000000)
+	oneb := mk64(0x3fc00000, 0x40400000)
+	if nan == nan || !(nan != nan) { return 1 }
+	if !(pz == nz) || pz != nz { return 2 }
+	if !(one == one) || one == oneb || !(one != oneb) { return 3 }
+	if mk64(0x3fc00000, 0x7fc00001) == mk64(0x3fc00000, 0x7fc00002) { return 4 }
+	nan8 := mk128(0x7ff8000000000001, 0x7ff8000000000002)
+	pz8 := mk128(0x0000000000000000, 0x0000000000000000)
+	nz8 := mk128(0x8000000000000000, 0x8000000000000000)
+	one8 := mk128(0x3ff8000000000000, 0x4000000000000000)
+	one8b := mk128(0x3ff8000000000000, 0x4008000000000000)
+	if nan8 == nan8 || !(nan8 != nan8) { return 5 }
+	if !(pz8 == nz8) || pz8 != nz8 { return 6 }
+	if !(one8 == one8) || one8 == one8b || !(one8 != one8b) { return 7 }
+	S :: struct { a: int, c: complex64 }
+	s1 := S{1, nan}
+	s2 := S{1, nan}
+	if s1 == s2 { return 8 }
+	s3 := S{2, pz}
+	s4 := S{2, nz}
+	if !(s3 == s4) { return 9 }
+	arr1 := [2]complex64{pz, one}
+	arr2 := [2]complex64{nz, one}
+	if !(arr1 == arr2) { return 10 }
+	AS :: struct { c: complex64 }
+	as1 := [2]AS{{pz}, {one}}
+	as2 := [2]AS{{nz}, {one}}
+	if (as1 == as2) == false { return 11 }
+	return 0
+}
+
+main :: proc() -> int {
+	if r := neg_probe(); r != 0 { return r }
+	if r := eq_probe(); r != 0 { return r }
 	return 42
 }`,
 	},
