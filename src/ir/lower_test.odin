@@ -1552,6 +1552,137 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// A wide bit set is a memory object, so its load/store is a value
+		// copy: global, struct-field (non-zero offset), array element, slice
+		// and pointer forms; by-value and #by_ptr parameters, sret returns,
+		// multi-returns and or_return of a set result; union boxing with a
+		// payload copy; transmute to the backing array and back; and the
+		// whole-word plus tail-byte loops on odd-sized storage.
+		"wide_bit_set_memory",
+		`package main
+
+Key :: enum u16 { A = 0, B = 63, C = 64, D = 200, E = 348 }
+Set :: bit_set[Key; [6]u64]
+Tail :: bit_set[0 ..< 150; [5]u32] // 20-byte storage: a 4-byte tail
+Odd :: bit_set[0 ..< 136; [17]u8]  // 17-byte storage: a 1-byte tail
+Wide :: bit_set[0 ..< 256; [4]u64]
+
+gset: Set
+gtail: Tail
+gwide: Wide
+
+Holder :: struct { pad: int, s: Set, n: int }
+
+take_set :: #force_no_inline proc(s: Set) -> int {
+	if .C in s { return 1 }
+	return 0
+}
+
+take_ptr :: #force_no_inline proc(#by_ptr s: Set) -> int {
+	if .E in s { return 1 }
+	return 0
+}
+
+make_set :: #force_no_inline proc() -> Set {
+	return Set{.B, .D}
+}
+
+multi :: #force_no_inline proc() -> (Set, int) {
+	return Set{.A, .E}, 7
+}
+
+or_set :: #force_no_inline proc(ok: bool) -> (Set, bool) {
+	if !ok { return {}, false }
+	return Set{.C}, true
+}
+
+or_use :: #force_no_inline proc() -> (n: int, ok: bool) {
+	s := or_set(true) or_return
+	if .C not_in s { return 1, true }
+	return 0, true
+}
+
+main :: proc() -> int {
+	// Global set load/store through the data section.
+	gset = Set{.A, .E}
+	if .E not_in gset || .B in gset { return 1 }
+	gtail = Tail{3, 149}
+	if 3 not_in gtail || 149 not_in gtail { return 2 }
+	gwide = Wide{0, 255}
+	if 0 not_in gwide || 255 not_in gwide { return 3 }
+
+	// A struct field at a non-zero offset, an array element, a slice and a
+	// pointer indirection.
+	h: Holder
+	h.pad = 9
+	h.s = gset
+	h.n = 4
+	if h.pad != 9 || h.n != 4 || .A not_in h.s || .E not_in h.s { return 4 }
+	arr: [3]Set
+	arr[2] = h.s
+	arr[2] |= {.B}
+	if .B not_in arr[2] || .B in arr[0] { return 5 }
+	p := &arr[1]
+	p^ = Set{.D}
+	if .D not_in arr[1] { return 6 }
+	sl := arr[:]
+	sl[0] = Set{.C}
+	if .C not_in arr[0] { return 7 }
+
+	// Loads and stores copy: a compound assignment through one copy leaves
+	// the source untouched.
+	a := Set{.A}
+	b := a
+	b |= {.B}
+	if .B in a { return 8 }
+	c := arr[2]
+	c &= ~Set{.B}
+	if .B not_in arr[2] { return 9 }
+
+	// By-value and #by_ptr parameters, sret returns, multi-returns and
+	// or_return of a set result.
+	if take_set(Set{.C}) != 1 { return 10 }
+	if take_set(Set{.A}) != 0 { return 11 }
+	pe := Set{.E}
+	if take_ptr(pe) != 1 { return 12 }
+	m := make_set()
+	if .B not_in m || .D not_in m || .A in m { return 13 }
+	mm, n := multi()
+	if n != 7 || .A not_in mm || .E not_in mm { return 14 }
+	if n2, ok := or_use(); n2 != 0 || !ok { return 15 }
+
+	// Union boxing and a type assertion payload copy.
+	U :: union { Set, Tail, int }
+	u: U = Set{.D}
+	if v, vok := u.(Set); vok {
+		if .D not_in v { return 16 }
+	} else { return 17 }
+	u = 5
+	if v, vok := u.(int); vok {
+		if v != 5 { return 18 }
+	} else { return 19 }
+
+	// Transmute to the backing array and back.
+	words := transmute([6]u64) Set{.B}
+	if words[0] != (u64(1) << 63) { return 20 }
+	back := transmute(Set) words
+	if .B not_in back { return 21 }
+
+	// Odd-sized storage: membership and complement walk whole words plus
+	// the tail bytes.
+	o := Odd{0, 8, 128, 135}
+	if 135 not_in o || 127 in o { return 22 }
+	o2 := o
+	o2 |= Odd{64}
+	if 64 not_in o2 || 64 in o { return 23 }
+	t := Tail{0, 70, 149}
+	tc := ~t
+	if 0 in tc || 70 in tc || 1 not_in tc { return 24 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// A narrow bit set's complement keeps only the bits that name an
 		// element: sparse enum values and an integer element range both
 		// mask, and a 2-word set masks the high lane too - a plain bitwise
@@ -6993,6 +7124,52 @@ main :: proc() -> int {
 	aos := ([^]E)(&region[page - size_of(E)])[:1]
 	aos[0] = {1, 2, 3}
 	if take(E, aos[0]) != 6 { return 1 }
+	return 42
+}`,
+	},
+	{
+		// Wide bit sets as map values, union variants and any payloads: each
+		// store and load moves a memory object through the container paths.
+		"wide_bit_set_containers",
+		`package main
+
+Key :: enum u16 { A = 0, B = 63, C = 64, D = 200, E = 348 }
+Set :: bit_set[Key; [6]u64]
+
+Box :: struct {
+	m: map[Key]Set,
+	u: union { Set, int },
+	a: any,
+}
+
+// Wide sets as map values, union variants and any payloads: every store and
+// load moves a memory object.
+probe :: #force_no_inline proc(b: ^Box) -> int {
+	b.m[.A] = Set{.B}
+	b.m[.A] |= {.D}
+	if .D not_in b.m[.A] || .B not_in b.m[.A] { return 1 }
+	if .C in b.m[.A] { return 2 }
+	v, ok := b.m[.A]
+	if !ok || .B not_in v { return 3 }
+	b.m[.E] = v
+	delete_key(&b.m, .A)
+	if .A in b.m { return 4 }
+	if .D not_in b.m[.E] { return 5 }
+	b.u = Set{.E}
+	if s, uok := b.u.(Set); uok {
+		if .E not_in s { return 6 }
+	} else { return 7 }
+	b.a = Set{.C}
+	if s, aok := b.a.(Set); aok {
+		if .C not_in s { return 8 }
+	} else { return 9 }
+	return 0
+}
+
+main :: proc() -> int {
+	b: Box
+	defer delete(b.m)
+	if r := probe(&b); r != 0 { return r }
 	return 42
 }`,
 	},
