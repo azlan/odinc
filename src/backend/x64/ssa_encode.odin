@@ -2072,7 +2072,22 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 				enc_store_xmm(s, inst.dst, .XMM0, false)
 			}
 		} else if kind == .F32 || kind == .F64 {
-			emit_load_float_at_reg(e, kind, .RAX, disp)
+			if types.info_of(s.tt, inst.type).endian == 2 {
+				// Big-endian float (f32be/f64be): load the bits as an
+				// integer, byte-swap to host order, then move to XMM
+				// (the direct emitter's emit_load_typed_float).
+				if kind == .F32 {
+					mov_r32_m32(e, .RAX, .RAX, disp)
+					emit_endian_mem_swap(&s.tmp_pb, inst.type)
+					movd_xmm_r32(e, .XMM0, .RAX)
+				} else {
+					mov_r64_m64(e, .RAX, .RAX, disp)
+					emit_endian_mem_swap(&s.tmp_pb, inst.type)
+					movq_xmm_r64(e, .XMM0, .RAX)
+				}
+			} else {
+				emit_load_float_at_reg(e, kind, .RAX, disp)
+			}
 			enc_store_xmm(s, inst.dst, .XMM0, is_f32)
 		} else {
 			#partial switch kind {
@@ -2111,7 +2126,22 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			}
 		} else if kind == .F32 || kind == .F64 {
 			enc_load_xmm(s, inst.b, .XMM0, is_f32)
-			emit_store_float_at_reg(e, kind, .R10, disp)
+			if types.info_of(s.tt, inst.type).endian == 2 {
+				// Big-endian float (f32be/f64be): move the bits to an
+				// integer register, byte-swap to memory order, store
+				// (the direct emitter's emit_store_typed_float).
+				if kind == .F32 {
+					movd_r32_xmm(e, .RAX, .XMM0)
+					emit_endian_mem_swap(&s.tmp_pb, inst.type)
+					mov_m32_r64(e, .R10, disp, .RAX)
+				} else {
+					movq_r64_xmm(e, .RAX, .XMM0)
+					emit_endian_mem_swap(&s.tmp_pb, inst.type)
+					mov_m64_r64(e, .R10, disp, .RAX)
+				}
+			} else {
+				emit_store_float_at_reg(e, kind, .R10, disp)
+			}
 		} else {
 			enc_load_gp(s, inst.b, .RAX)
 			emit_endian_mem_swap(&s.tmp_pb, inst.type)

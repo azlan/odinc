@@ -3413,6 +3413,19 @@ sel_pair_load :: proc(s: ^Sel, dst: VReg, addr: VReg, addr_type: types.ID, val_t
 	}
 	m_emit(s.mir, M_Instr{op = .Mov, type = addr_type, dst = m_vreg(lo), a = m_vreg(addr)})
 	m_emit(s.mir, M_Instr{op = .Lea, type = addr_type, dst = m_vreg(hi), a = m_vreg(lo), imm = 8})
+	if wt == types.INT && effective_endian(s.tt, val_type) == 2 {
+		// Big-endian pair (u128be/i128be, 16-byte BE bit set): the high
+		// word's bytes come first, each word byte-swapped - the direct
+		// emitter's 16-byte endian swap. The word stores below are plain
+		// host-order INT stores, so the swap happens here.
+		w0 := m_new_vreg(s.mir, .Int, types.U64)
+		w1 := m_new_vreg(s.mir, .Int, types.U64)
+		m_emit(s.mir, M_Instr{op = .Load, type = wt, dst = m_vreg(w0), a = m_vreg(lo)})
+		m_emit(s.mir, M_Instr{op = .Load, type = wt, dst = m_vreg(w1), a = m_vreg(hi)})
+		m_emit(s.mir, M_Instr{op = .Bswap, type = types.U64, dst = m_vreg_word(dst, 0), a = m_vreg(w1)})
+		m_emit(s.mir, M_Instr{op = .Bswap, type = types.U64, dst = m_vreg_word(dst, 1), a = m_vreg(w0)})
+		return
+	}
 	m_emit(s.mir, M_Instr{op = .Load, type = wt, dst = m_vreg_word(dst, 0), a = m_vreg(lo)})
 	m_emit(s.mir, M_Instr{op = .Load, type = wt, dst = m_vreg_word(dst, 1), a = m_vreg(hi)})
 }
@@ -3431,6 +3444,19 @@ sel_pair_store :: proc(s: ^Sel, addr: VReg, val: VReg, addr_type: types.ID, val_
 	}
 	m_emit(s.mir, M_Instr{op = .Mov, type = addr_type, dst = m_vreg(lo), a = m_vreg(addr)})
 	m_emit(s.mir, M_Instr{op = .Lea, type = addr_type, dst = m_vreg(hi), a = m_vreg(lo), imm = 8})
+	if wt == types.INT && effective_endian(s.tt, val_type) == 2 {
+		// Big-endian pair (u128be/i128be, 16-byte BE bit set): store the
+		// byte-swapped high word first, then the byte-swapped low word
+		// (the direct emitter's 16-byte endian swap). The word stores
+		// are plain host-order INT stores, so swap here.
+		w0 := m_new_vreg(s.mir, .Int, types.U64)
+		w1 := m_new_vreg(s.mir, .Int, types.U64)
+		m_emit(s.mir, M_Instr{op = .Bswap, type = types.U64, dst = m_vreg(w0), a = m_vreg_word(val, 1)})
+		m_emit(s.mir, M_Instr{op = .Bswap, type = types.U64, dst = m_vreg(w1), a = m_vreg_word(val, 0)})
+		m_emit(s.mir, M_Instr{op = .Store, type = wt, a = m_vreg(lo), b = m_vreg(w0)})
+		m_emit(s.mir, M_Instr{op = .Store, type = wt, a = m_vreg(hi), b = m_vreg(w1)})
+		return
+	}
 	m_emit(s.mir, M_Instr{op = .Store, type = wt, a = m_vreg(lo), b = m_vreg_word(val, 0)})
 	m_emit(s.mir, M_Instr{op = .Store, type = wt, a = m_vreg(hi), b = m_vreg_word(val, 1)})
 }
