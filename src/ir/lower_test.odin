@@ -13107,6 +13107,34 @@ main :: proc() -> int {
 	return 42
 }`,
 	},
+	{
+		// String concatenation does not consume context.allocator: the
+		// direct emitter mmaps its buffer, so a failing context allocator
+		// must still produce the full string. The operands are parameters
+		// so the concatenation cannot be constant-folded.
+		"string_concat_allocator",
+		`package main
+import "base:runtime"
+fail_alloc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	if mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed {
+		return nil, .Out_Of_Memory
+	}
+	return nil, nil
+}
+probe :: #force_no_inline proc(a, b: string) -> int {
+	s: string
+	{
+		context.allocator = runtime.Allocator{fail_alloc, nil}
+		s = a + b
+	}
+	if len(s) != len(a) + len(b) { return 1 }
+	if s != "hello world" { return 2 }
+	return 42
+}
+main :: proc() -> int {
+	return probe("hello", " world")
+}`,
+	},
 }
 
 // PAIR_SSA_ONLY lists PAIR cases whose direct-emitter reference is

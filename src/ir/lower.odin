@@ -9621,17 +9621,13 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 	}
 }
 
-// lower_string_concat lowers `s + t`: allocate len(s)+len(t)+1 bytes from the
-// context allocator, copy both, terminate with NUL (so a cstring conversion of
-// the result stays valid), and yield the {data, len} pair. An allocation
-// failure yields the empty string.
+// lower_string_concat lowers `s + t` like the direct emitter: the bytes live
+// in a fresh anonymous mapping (never freed; the OS reclaims it at process
+// exit), so no context allocator is involved. Copy both operands, terminate
+// with NUL (so a cstring conversion of the result stays valid), and yield the
+// {data, len} pair.
 @(private)
 lower_string_concat :: proc(l: ^Lowerer, operand_type, type_id: types.ID, x_in, y_in: Value_ID) -> Value_ID {
-	info := allocator_info(l)
-	if !info.available {
-		lower_fail(l, "string concatenation without an available context allocator")
-		return INVALID_VALUE
-	}
 	x := coerce_operand(l, x_in, operand_type)
 	y := coerce_operand(l, y_in, operand_type)
 	if l.failed {
@@ -9643,19 +9639,20 @@ lower_string_concat :: proc(l: ^Lowerer, operand_type, type_id: types.ID, x_in, 
 	yl := pair_hi(&l.b, types.INT, y)
 	total := binary(&l.b, .Add, types.INT, xl, yl)
 	size := binary(&l.b, .Add, types.INT, total, const_int(&l.b, types.INT, 1))
-	zero_i := const_int(&l.b, types.INT, 0)
-	buf := allocator_call(l, info, 0, size, const_int(&l.b, types.INT, 1), const_int(&l.b, types.RAWPTR, 0), zero_i)
-	if l.failed {
-		return INVALID_VALUE
+	// mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+	mmap_args := [7]Value_ID{
+		const_int(&l.b, types.INT, 9),
+		const_int(&l.b, types.INT, 0),
+		size,
+		const_int(&l.b, types.INT, 3),
+		const_int(&l.b, types.INT, 0x22),
+		const_int(&l.b, types.INT, ~u64(0)),
+		const_int(&l.b, types.INT, 0),
 	}
-	data := load(&l.b, field_ptr(&l.b, buf, info.ret_data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
-	alloc_ok := icmp(&l.b, .Ne, types.BOOL, data, const_int(&l.b, types.RAWPTR, 0))
-	res_data := select_value(&l.b, types.RAWPTR, alloc_ok, data, const_int(&l.b, types.RAWPTR, 0))
-	res_len := select_value(&l.b, types.INT, alloc_ok, total, zero_i)
-	copy_bb := create_block(&l.b)
-	done_bb := create_block(&l.b)
-	cond_br(&l.b, alloc_ok, copy_bb, done_bb)
-	open_block(l, copy_bb)
+	start := u32(len(l.fn.operands))
+	append(&l.fn.operands, ..mmap_args[:])
+	base := append_inst(&l.b, Inst{kind = .Syscall, type = types.INT, args_start = start, args_len = u16(len(mmap_args))})
+	data := as_type(l, base, types.RAWPTR)
 	lower_copy_bytes(l, data, xd, xl)
 	if l.failed {
 		return INVALID_VALUE
@@ -9668,9 +9665,7 @@ lower_string_concat :: proc(l: ^Lowerer, operand_type, type_id: types.ID, x_in, 
 	}
 	tail := elem_ptr(&l.b, data, total, 1, 0, byte_ty)
 	store(&l.b, tail, const_int(&l.b, types.U8, 0))
-	br(&l.b, done_bb)
-	open_block(l, done_bb)
-	return make_pair(&l.b, type_id, res_data, res_len)
+	return make_pair(&l.b, type_id, data, total)
 }
 
 // lower_f16_binary computes a half operation by widening both operands to f32
