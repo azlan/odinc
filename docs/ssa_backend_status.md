@@ -700,7 +700,7 @@ Evidence:
   official compiler, so its reference is odinc's direct emitter (same exit
   status under direct and SSA).
 
-### M8.127 evidence
+### M8.128 evidence
 
 **Wide bit_set constants: the 128-bit frontend limit is closed.**
 
