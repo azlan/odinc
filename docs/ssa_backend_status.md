@@ -7832,7 +7832,7 @@ the low word, and the selection declines above (compiled u128 `&~`, pair
 counts and float<->pair conversions still fall back to the direct emitter;
 the interpreter is now ahead of selection on those shapes).
 
-## M8.148 pclmulqdq intrinsics wrappers select in SSA (crc32 fold path)
+## M8.146 pclmulqdq intrinsics wrappers select in SSA (crc32 fold path)
 
 The M8.137 census counted the intrinsics-wrapper family as emitted
 fallbacks (`select: call to unsupported procedure kind`) at
