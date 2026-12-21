@@ -10212,3 +10212,71 @@ paused LLVM backend's `llvm.test_emit_llvm_scalar_corpus`, which fails
 identically at the clean base checkout (dde11a1) when the unit packages run
 concurrently and passes standalone - a pre-existing concurrency flake,
 unrelated to this change.
+
+## M8.179 OLS SSA suite completes: multi-return result conversion in the return path
+
+**Root cause (the OLS bounds failure).** The full OLS test binary under
+`-backend:ssa` hung: every test-runner thread died in `fmt_union` with
+`odinc: index out of bounds`, and odinc's bounds helper ends the *thread*
+(`SYS_exit`), not the process, so the runner waited forever. The failing
+check was `info.variants[tag-1]` on an `os.Error` union with four variants
+while `tag` was `0x7fff`. OLS reaches it through
+`os.get_executable_directory` logged by `get_executable_path`:
+`_get_executable_path` returns `(string, Allocator_Error)` (a 1-byte enum
+error), and `get_executable_directory` declares `(string, os.Error)` (an
+8-byte union whose tag sits at offset 4) and returns the call directly.
+
+`lower_multi_return`'s multi-call branch iterated the DESTINATION returns and
+read each slot of the callee's result buffer with the destination type and
+offset (`load(src, r.type)`, or a blit of `size_of(r.type)` for memory-class
+results). The buffer is laid out by the CALLEE's result types, so the 1-byte
+enum slot was read as an 8-byte union: the union tag came from whatever
+followed the enum in the buffer (here a pointer's high half), the union
+compared non-nil, and `fmt_union` indexed `variants[tag-1]` out of bounds.
+
+**Fix** (`src/ir/lower.odin`, `lower_multi_return`): resolve the call's result
+types with the existing `multi_call_result_types`, walk the SOURCE slots with
+a source cursor, and convert each slot into its destination slot with
+`lower_store_multi_slot` - the helper the allocation, atomic and overflow
+branches already use (it boxes into a union, blits aggregates, and retypes
+representation-compatible scalars). A result-count guard keeps a call with
+fewer results than the declared returns a precise decline instead of reading
+past the buffer.
+
+**Minimal repro.**
+```odin
+package main
+
+import "core:fmt"
+import "core:os"
+
+main :: proc() {
+	dir, err := os.get_executable_directory(context.temp_allocator)
+	fmt.println("dir:", dir, "err:", err, "isnil:", err == nil)
+}
+```
+Pre-fix the SSA build printed a garbage `err` union and then died in
+`fmt_union`; the direct build prints `dir: /tmp/opencode err: nil isnil: true`.
+Post-fix SSA matches direct. The regression is PAIR case
+`multi_return_slot_conversion` in `src/ir/lower_test.odin` (an enum error
+returned as a union; the case returns 2 when the union comes out nil and 42
+otherwise).
+
+**OLS after the fix.** The full SSA OLS test binary no longer hangs and runs
+all 1113 tests to completion. What remains are per-test memory reports
+(below), not wrong completion results.
+
+**The 25-byte leak (open).** With `ODIN_TEST_FAIL_ON_BAD_MEMORY`, many tests
+report `1 leak and 0 bad frees`: one 25-byte allocation. A single-test binary
+(`ODIN_TEST_NAMES=tests.ast_assign_to_global_function`) reproduces it - SSA
+reports `< 25B/ 42.12MiB> ... (12139/12140)` with one leak, direct reports
+`(11161/11161)` clean. Bisecting `ODINC_DEBUG_SSA_SKIP` over the program's
+7410 procedures converges on `__pkg48$get_completion_list`: skipping it makes
+the leak disappear, skipping any other final candidate keeps it (the same
+procedure the M8.178 bisection found). `-ssa-passes:off` and
+`-ssa-regalloc:spill` do not change it. Classification so far: one tracked
+sub-allocation inside OLS's arenas never returns to the tracking allocator;
+valgrind only sees the arena chunks (as `possibly lost`), so it cannot say
+whether the 25 bytes are still live. It is a bookkeeping leak in
+`get_completion_list`'s SSA code, not a crash and not a wrong result; more
+bisection inside that procedure is needed to find the missed free.
