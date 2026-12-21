@@ -18748,6 +18748,33 @@ case .Complex_Construct:
 					lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_c32))
 					break
 				}
+				if types.kind_of(tt, strip_distinct_mat(tt, expr.left.type)) == .Matrix {
+					cx_kind := types.kind_of(tt, elem_base_c32)
+					if (cx_kind == .Complex64 || cx_kind == .Complex128) && types.kind_of(tt, types.elem_of(tt, elem_base_c32)) != .F16 {
+						// Matrix lanes of complex64/complex128: the oracle
+						// negates a matrix elementwise as 0 - a per component
+						// (signed zeros become +0, signaling NaNs quiet), not
+						// by sign flips like a scalar or an array element. The
+						// float loop below also flips only the low f32 of each
+						// f64 component, corrupting every complex128 lane.
+						is128_cx := cx_kind == .Complex128
+						comp_size_cx := 8 if is128_cx else 4
+						elem_size_cx := comp_size_cx * 2
+						size_cx := types.size_of(tt, expr.left.type)
+						temp_off_cx := alloc_temp(p, size_cx)
+						for off_cx := 0; off_cx < size_cx; off_cx += elem_size_cx {
+							for part_cx in 0 ..< 2 {
+								emit_load_complex_part(e, is128_cx, .XMM0, .RAX, i32(off_cx + part_cx * comp_size_cx))
+								xor_r32_r32(e, .RCX, .RCX)
+								movd_xmm_r32(e, .XMM1, .RCX)
+								emit_complex_arith(e, .Sub, is128_cx, .XMM1, .XMM0)
+								emit_store_complex_part(e, is128_cx, .RBP, -i32(temp_off_cx - off_cx) + i32(part_cx * comp_size_cx), .XMM1)
+							}
+						}
+						lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_cx))
+						break
+					}
+				}
 				is64 := elem_kind == .F64
 				comp_size := 8 if is64 else 4
 				size := types.size_of(tt, expr.left.type)
