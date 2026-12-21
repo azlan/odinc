@@ -88,14 +88,14 @@ test_intrinsic_insts :: proc(t: ^testing.T) {
 	buf := alloca_raw(&b, 32, 8)
 	leaf := const_int(&b, types.U32, 0)
 	subleaf := const_int(&b, types.U32, 0)
-	cpuid(&b, buf, leaf, subleaf)
-	xgetbv(&b, buf, leaf)
+	cpuid(&b, leaf, subleaf, buf, 0)
+	xgetbv(&b, leaf, buf, 0)
 
-	fp := frame_addr(&b, types.RAWPTR, .Frame_Address, 0)
-	sp := frame_addr(&b, types.RAWPTR, .Stack_Pointer, 0)
-	ra := frame_addr(&b, types.RAWPTR, .Return_Address, 1)
-	ara := frame_addr(&b, types.add_pointer(&tt, types.RAWPTR), .Address_Of_Return_Address, 0)
-	cycles := rdtsc(&b, types.I64)
+	fp := stack_addr(&b, types.RAWPTR, .Frame_Address, 0)
+	sp := stack_addr(&b, types.RAWPTR, .Stack_Pointer, 0)
+	ra := stack_addr(&b, types.RAWPTR, .Return_Address, 1)
+	ara := stack_addr(&b, types.add_pointer(&tt, types.RAWPTR), .Address_Of_Return_Address, 0)
+	cycles := read_cycle_counter(&b, types.I64)
 	_ = sp
 	_ = ra
 	_ = ara
@@ -113,8 +113,8 @@ test_intrinsic_insts :: proc(t: ^testing.T) {
 
 	text := dump_function(&fn, &tt)
 	defer delete(text)
-	testing.expect(t, index_of(text, "frame_addr") >= 0)
-	testing.expect(t, index_of(text, "rdtsc") >= 0)
+	testing.expect(t, index_of(text, "stack_addr") >= 0)
+	testing.expect(t, index_of(text, "read_cycle_counter") >= 0)
 	testing.expect(t, index_of(text, "cpuid") >= 0)
 	testing.expect(t, index_of(text, "xgetbv") >= 0)
 }

@@ -2987,26 +2987,29 @@ main :: proc() -> int {
 		"simd_bit_gather_words",
 		`package main
 main :: proc() -> int {
-	v := #simd[128]u8{}
-	for i in 0 ..< 128 { v[i] = u8(i) }
+	vb: [128]u8
+	for i in 0 ..< 128 { vb[i] = u8(i) }
+	v := transmute(#simd[128]u8)vb
 	bs := simd_extract_lsbs(v)
 	if !(1 in bs) || !(65 in bs) || !(127 in bs) { return 1 }
 	if 0 in bs || 64 in bs || 2 in bs { return 2 }
 	ms := simd_extract_msbs(v)
 	if 0 in ms || 127 in ms { return 3 }
-	h := #simd[128]u8{}
-	h[70] = 0xFF
-	h[100] = 0x80
-	h[101] = 1
+	hb: [128]u8
+	hb[70] = 0xFF
+	hb[100] = 0x80
+	hb[101] = 1
+	h := transmute(#simd[128]u8)hb
 	hbs := simd_extract_lsbs(h)
 	if !(70 in hbs) || 69 in hbs { return 4 }
 	if !(101 in hbs) || 100 in hbs { return 5 }
 	hms := simd_extract_msbs(h)
 	if !(100 in hms) || !(70 in hms) { return 6 }
 	if 101 in hms || 64 in hms || 0 in hms { return 7 }
-	w := #simd[256]u8{}
-	w[3] = 1
-	w[129] = 1
+	wb: [256]u8
+	wb[3] = 1
+	wb[129] = 1
+	w := transmute(#simd[256]u8)wb
 	wbs := simd_extract_lsbs(w)
 	if !(3 in wbs) || 129 in wbs { return 8 }
 	return 42
