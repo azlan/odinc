@@ -350,6 +350,18 @@ lower_basic_lit :: proc(l: ^Lower, n: ^Node, e: ^ast.Expr) {
 				e.int_value = u64(text[1])
 				return
 			}
+			// Well-formed quoted string: decode straight from the node span.
+			// The lexer already validated the token (an unterminated string
+			// fails the file before lowering), and decode_string_literal owns
+			// the escape diagnostics, so the literal re-scan would only
+			// re-walk the same bytes to find the same end.
+			if (q == '`' || q == '"') && text[len(text) - 1] == q {
+				e.kind = .String_Literal
+				if bytes, bytes_ok := decode_string_literal(&l.helper, l.src, Shared_Token{pos = n.begin, end = n.end}); bytes_ok {
+					e.string_bytes = bytes
+				}
+				return
+			}
 		}
 	}
 	tok, ok := literal_token(l, int(n.begin))
