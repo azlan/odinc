@@ -51,9 +51,10 @@ One file per program identity under `<cache>/session/`:
   main skeleton hash, type-table fingerprint, main proc count, program
   shape counts, pre-load skeleton fingerprint) + identity block
   (per-main-proc body hashes, per-proc checked-content hashes) + payload
-  (the session export below). Format v4 appends the pre-load fingerprint
-  at header offset 100; every earlier field keeps its offset and the
-  payload is unchanged from v3.
+  (the session export below). Format v4 appended the pre-load fingerprint
+  at header offset 100; every earlier field keeps its offset. Format v5
+  ends the identity block with per-package identity records (below); the
+  pre-load field keeps its v4 offset.
 
 The payload (`sema.session_export`) is, in order: the AST-proc mapping
 (`proc_index_of_apd`), the type table (`types.export_table` with generic
@@ -176,7 +177,7 @@ This exposed three latent format bugs, fixed along the way:
   export it wrote, and a delta export that copies every record reproduces the
   full export byte for byte; recheck against the imported session works).
   `driver.test_session_persist_probe` / `driver.test_preload_skeleton_fp`
-  pin the header classification (valid v4 vs certainly-rejected) and the
+  pin the header classification (valid current-version vs certainly-rejected) and the
   gate fingerprint's edit semantics (body edits keep it; signature, const
   and import edits change it; unparseable mains yield none).
 - E2E (`tests/e2e.sh`): `session_resume_after_daemon_restart` (kill daemon,
@@ -278,7 +279,7 @@ emission replay work:
 
 1. **Any edit rejected the entry.** The header stored the imported graph's
    content fingerprint, so a comment edit in a dependency made the session
-   unreachable and the whole program was re-checked. Entry format v4 ends the
+   unreachable and the whole program was re-checked. Entry format v5 ends the
    identity section with one record per loaded package: resolved path, content
    fingerprint, and the package's *code identity* (token stream of its files,
    comments dropped and whitespace absent; `src/driver/code_identity.odin`).

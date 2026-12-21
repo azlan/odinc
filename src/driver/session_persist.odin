@@ -298,7 +298,7 @@ session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint,
 	}
 	// Identity section: body hashes (parallel to the main procedures) then
 	// one checked-content hash per program procedure, then one record per
-	// loaded package (v4).
+	// loaded package (v5).
 	r := persist.reader_make(buf[SESSION_PERSIST_HEADER:])
 	n_body := int(persist.get_u32(&r))
 	n_procs := int(persist.get_u32(&r))
@@ -588,7 +588,7 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 	// Without the pre-load fingerprint the entry could not be gated before
 	// loading; refusing the save keeps the exists-implies-candidate
 	// fallback for the next build from ever trusting a fingerprint-less
-	// header (and never writes a v4 header with a zero preload field).
+	// header (and never writes a v5 header with a zero preload field).
 	if !preload_ok {
 		if debug { fmt.eprintln("session persist: no preload fingerprint, not saving") }
 		return false
@@ -709,7 +709,7 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 		persist.put_u64(&ident, h.a)
 		persist.put_u64(&ident, h.b)
 	}
-	// Per-package identity records (v4). Reuse a previous record when the
+	// Per-package identity records (v5). Reuse a previous record when the
 	// package content is unchanged: its code identity cannot have moved then.
 	n_pkg := 0
 	keep_prev_records := false
