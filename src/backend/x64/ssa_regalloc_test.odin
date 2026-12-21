@@ -1823,6 +1823,134 @@ test_alloca_objects_share_disjoint_slots :: proc(t: ^testing.T) {
 	testing.expect_value(t, alloc.alloca_off[int(b)], i32(32))
 }
 
+// A compiler-generated result buffer handed to a callee through RDI
+// (M_Instr.sret, marked by selection for callees whose convention ends
+// the buffer's lifetime at the return) does not escape its class: two
+// sequential buffers with disjoint spans share one slot, and the slot
+// covers the post-call reads of the callee-written contents.
+@(test)
+test_alloca_sret_buffers_share_disjoint_slots :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	a := tv(&fn)
+	b := tv(&fn)
+	out_a := tv(&fn)
+	out_b := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(a), size = 32, align = 8}) // 0
+	m_emit(&fn, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(.RDI), a = m_vreg(a), par = 1, sret = true}) // 1
+	m_emit(&fn, M_Instr{op = .Call, imm = 0})                                                          // 2
+	m_emit(&fn, M_Instr{op = .Load, type = types.INT, dst = m_vreg(out_a), a = m_vreg(a)})              // 3
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(b), size = 32, align = 8}) // 4
+	m_emit(&fn, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(.RDI), a = m_vreg(b), par = 2, sret = true}) // 5
+	m_emit(&fn, M_Instr{op = .Call, imm = 0})                                                          // 6
+	m_emit(&fn, M_Instr{op = .Load, type = types.INT, dst = m_vreg(out_b), a = m_vreg(b)})              // 7
+	m_emit(&fn, M_Instr{op = .Ret})                                                                    // 8
+
+	alloc := M_Alloc{}
+	defer m_alloc_destroy(&alloc)
+	lv := ra_build_liveness(&fn)
+	defer ra_liveness_destroy(&lv)
+	used := ra_layout_allocas(&fn, &alloc, 0, &lv)
+	testing.expect_value(t, used, 32)
+	testing.expect(t, fn.insts[0].imm == fn.insts[4].imm, "sequential sret buffers did not share a slot")
+}
+
+// The same sequential buffers without the sret marking (a user pointer
+// handed to a call) genuinely escape: the callee may retain the address
+// past the return, so the slots must not be shared.
+@(test)
+test_alloca_unmarked_call_arg_keeps_own_slot :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	a := tv(&fn)
+	b := tv(&fn)
+	out_a := tv(&fn)
+	out_b := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(a), size = 32, align = 8}) // 0
+	m_emit(&fn, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(.RDI), a = m_vreg(a), par = 1}) // 1 unmarked: escapes
+	m_emit(&fn, M_Instr{op = .Call, imm = 0})                                                          // 2
+	m_emit(&fn, M_Instr{op = .Load, type = types.INT, dst = m_vreg(out_a), a = m_vreg(a)})              // 3
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(b), size = 32, align = 8}) // 4
+	m_emit(&fn, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(.RDI), a = m_vreg(b), par = 2}) // 5 unmarked: escapes
+	m_emit(&fn, M_Instr{op = .Call, imm = 0})                                                          // 6
+	m_emit(&fn, M_Instr{op = .Load, type = types.INT, dst = m_vreg(out_b), a = m_vreg(b)})              // 7
+	m_emit(&fn, M_Instr{op = .Ret})                                                                    // 8
+
+	alloc := M_Alloc{}
+	defer m_alloc_destroy(&alloc)
+	lv := ra_build_liveness(&fn)
+	defer ra_liveness_destroy(&lv)
+	used := ra_layout_allocas(&fn, &alloc, 0, &lv)
+	testing.expect_value(t, used, 64)
+	testing.expect(t, fn.insts[0].imm != fn.insts[4].imm, "escaping call-arg objects shared a slot")
+}
+
+// Two sret buffers live across the same call have overlapping spans:
+// the sret marking makes them shareable in principle, but overlapping
+// occupants must never share a slot.
+@(test)
+test_alloca_sret_buffers_overlapping_do_not_share :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	a := tv(&fn)
+	b := tv(&fn)
+	out_a := tv(&fn)
+	out_b := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(a), size = 32, align = 8}) // 0
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(b), size = 32, align = 8}) // 1
+	m_emit(&fn, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(.RDI), a = m_vreg(a), par = 1, sret = true}) // 2
+	m_emit(&fn, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(.RSI), a = m_vreg(b), par = 1, sret = true}) // 3
+	m_emit(&fn, M_Instr{op = .Call, imm = 0})                                                          // 4
+	m_emit(&fn, M_Instr{op = .Load, type = types.INT, dst = m_vreg(out_a), a = m_vreg(a)})              // 5
+	m_emit(&fn, M_Instr{op = .Load, type = types.INT, dst = m_vreg(out_b), a = m_vreg(b)})              // 6
+	m_emit(&fn, M_Instr{op = .Ret})                                                                    // 7
+
+	alloc := M_Alloc{}
+	defer m_alloc_destroy(&alloc)
+	lv := ra_build_liveness(&fn)
+	defer ra_liveness_destroy(&lv)
+	used := ra_layout_allocas(&fn, &alloc, 0, &lv)
+	testing.expect_value(t, used, 64)
+	testing.expect(t, fn.insts[0].imm != fn.insts[1].imm, "overlapping sret buffers shared a slot")
+}
+
+// The sret marking excuses only the result-buffer move: a buffer whose
+// address is also stored as a value still escapes and keeps its slot.
+@(test)
+test_alloca_sret_buffer_with_other_escape_keeps_slot :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	a := tv(&fn)
+	b := tv(&fn)
+	out_a := tv(&fn)
+	holder := tv(&fn)
+	val := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(a), size = 32, align = 8}) // 0
+	m_emit(&fn, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(.RDI), a = m_vreg(a), par = 1, sret = true}) // 1
+	m_emit(&fn, M_Instr{op = .Call, imm = 0})                                                          // 2
+	m_emit(&fn, M_Instr{op = .Load, type = types.INT, dst = m_vreg(out_a), a = m_vreg(a)})              // 3
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(holder), b = m_vreg(a)})            // 4 escapes
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(b), size = 32, align = 8}) // 5
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(b), b = m_vreg(val)})              // 6
+	m_emit(&fn, M_Instr{op = .Ret})                                                                    // 7
+
+	alloc := M_Alloc{}
+	defer m_alloc_destroy(&alloc)
+	lv := ra_build_liveness(&fn)
+	defer ra_liveness_destroy(&lv)
+	used := ra_layout_allocas(&fn, &alloc, 0, &lv)
+	testing.expect_value(t, used, 64)
+	testing.expect(t, fn.insts[0].imm != fn.insts[5].imm, "sret buffer with another escape shared a slot")
+}
+
 // An object whose address escapes (here stored as a value) keeps its own slot,
 // and a Lea-derived pointer extends the object's span.
 @(test)

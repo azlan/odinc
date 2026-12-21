@@ -1565,6 +1565,15 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	callee_name := "<indirect>"
 	has_ctx := false
 	is_foreign := false
+	// sret_ok: the callee's hidden result-buffer pointer (RDI) cannot be
+	// retained past the return, so the frame layout may share the
+	// buffer's slot outside its span (M8.139). Set for direct internal
+	// callees (the hidden pointer is not user-visible in the callee) and
+	// for indirect multi-return callees (a conforming callee implements
+	// the Odin hidden-buffer convention, which only Odin-generated procs
+	// do). Left clear for direct foreign and indirect single-result
+	// callees, where a C SysV sret callee is possible (conservative).
+	sret_ok := false
 	// variadic_foreign: the variadic tail is passed flat, after the fixed
 	// parameters (a C variadic call), so more arguments than parameters are
 	// legal. variadic_al: AL carries the vector-register count before the call
@@ -1595,6 +1604,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		is_foreign = callee.is_foreign
+		sret_ok = !is_foreign
 		if foreign_multi {
 			if !is_foreign {
 				sel_fail(s, "foreign multi-result call to a non-foreign procedure")
@@ -1643,6 +1653,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		has_ctx = !pd.is_contextless
+		sret_ok = len(pd.returns) > 1
 		if len(pd.returns) == 1 {
 			ret_type = pd.returns[0]
 		}
@@ -1933,10 +1944,13 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		// back in registers.
 		if foreign_multi {
 			if foreign_layout.uses_memory {
-				m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(ARG_REGS[0]), a = m_vreg(c_ptr), par = par})
+				m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(ARG_REGS[0]), a = m_vreg(c_ptr), par = par, sret = true})
 			}
 		} else {
-			m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(ARG_REGS[0]), a = m_vreg_word(out_ptr, 0), par = par})
+			// sret_ok (computed during callee resolution) marks the
+			// callees whose hidden-buffer pointer cannot be retained
+			// past the return (M8.139); see sel_call.
+			m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(ARG_REGS[0]), a = m_vreg_word(out_ptr, 0), par = par, sret = sret_ok})
 		}
 	}
 	if layout.has_context {

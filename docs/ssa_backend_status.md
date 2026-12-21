@@ -1666,6 +1666,102 @@ Known gap 4 (the SSA-built compiler's stack need) is essentially unchanged:
 recursion depth and the large direct-checker frames dominate, and alloca
 sharing is at its sound limit given call-argument escapes.
 
+### M8.139 evidence
+
+**SSA frame shrink, call-argument escapes: compiler-generated result
+buffers handed over through the hidden sret pointer (RDI) no longer
+escape their alloca class, so sequential result buffers (above all the
+multi-return allocator-call buffers) share frame slots with confined
+objects outside their spans.**
+
+Reproduction of the M8.130 probe at this branch's base (707b857): the
+temporary frame-probe program was reconstructed (`tools/frame_probe`:
+a main that parses a file with parser2 and checks it with `sema.check`,
+reaching the large sema procedures; bounded `-backend:ssa` build with
+`ODINC_DEBUG_FRAME=1` under an 8 GB RSS guard, peak ~7.5 GB). It does
+not reproduce M8.130's exact baseline (1,254 procs, 799,968 B then;
+`const_eval_expr` 108,624 B): the probe main is not the original and 24
+later commits changed sema/selection/regalloc. At HEAD the same probe
+gives 2,110 common SSA procedures, frame sum 1,303,056 B (allocas
+983,944 B, spill slots 162,328 B); `const_eval_expr` 51,968 B,
+`check_expr_impl` 59,552 B, `check_impl` 81,792 B. All A/B numbers
+below are on this probe at HEAD.
+
+Escape histogram at HEAD before (29,216 alloca items over the probe,
+temporary instrumentation, removed after measuring): confined/
+shareable 15,771 items / 855,914 aligned B; escaping only through a
+parallel-group `Mov` to a register (a call argument) 10,951 /
+463,566 B - the M8.130 wall, dominated by `Mov` call arguments;
+escaping as a stored value only 1,833 / 38,558 B; prologue objects
+(aggregate parameters, hidden result pointer, context) 471 / 18,280 B,
+never shared; everything else 200 items / ~21 KB combined.
+
+The call-argument shape splits into two very different cases. A user
+pointer argument (`f(&local)`, `f(ptr)`) genuinely escapes: the callee
+may retain the address past the return, so those classes stay
+unshareable. A compiler-generated result buffer is different: the
+buffer is created by the caller for one call, its address reaches the
+callee only as the hidden sret pointer in RDI, it is not user-visible
+in the callee (multi-return results are values the callee's generated
+code stores through the pointer; no user expression can name it), and
+its storage lifetime ends at the return. Sequential buffers therefore
+have disjoint spans and may share a slot - the same discipline as
+confined-object sharing, with the span still covering the post-call
+reads of the callee-written contents.
+
+Implementation: selection marks the hidden-buffer `Mov` with a new
+`M_Instr.sret` flag, and the escape analysis in `ra_layout_allocas`
+treats a marked move's source as a confined use (the class's other
+uses still count - a buffer also stored as a value still escapes).
+Marking policy in `sel_call`:
+
+- direct internal callees (`callee_idx >= 0 && !is_foreign`): marked;
+- indirect multi-return callees (proc type with >1 results): marked -
+  a conforming callee implements the Odin hidden-buffer convention,
+  which only Odin-generated procs do (an indirect foreign callee for
+  such a proc type would already be ABI-incompatible with the hidden
+  buffer passed in RDI). This is the allocator-proc shape and the
+  largest single contributor;
+- foreign multi-result MEMORY-class calls (the C staging image passed
+  as the SysV sret pointer): marked (SysV sret lifetime is the call);
+- direct foreign single-result sret and indirect single-result sret:
+  left unmarked (conservative; a C SysV sret callee is possible).
+  Measured on the probe either way: marking them too changes the sums
+  by 0 B.
+
+Probe A/B (2,110 common procedures): total 1,303,056 -> 1,102,656 B
+(-200,400, -15.4%); allocas 983,944 -> 783,430 B (-200,514, -20.4%);
+spill slots unchanged; 622 procedures shrink. Direct-internal marking
+alone: -76,688 B (3,013 items); the indirect-multi allocator shape
+adds -123,712 B. `const_eval_expr` 51,968 -> 24,496 B (-52.9%),
+`check_expr_impl` 59,552 -> 32,224 B (-45.9%), `check_impl` 81,792 ->
+58,272 B (-28.7%). After the change, 8,571 sret-only items (250,592
+aligned B) share slots; the remaining call-argument-only escapes are
+2,372 items / 212,398 B, essentially all genuine user pointer
+arguments (declined: the callee may retain them).
+
+Rejected after measurement (not landed):
+
+- Marking `Mem_Cmp` helper-call arguments (generated helpers only
+  read): 0 B on the probe - compared objects are long-lived or escape
+  elsewhere. The flag stays sret-only.
+
+Tests: new unit tests `test_alloca_sret_buffers_share_disjoint_slots`,
+`test_alloca_unmarked_call_arg_keeps_own_slot`,
+`test_alloca_sret_buffers_overlapping_do_not_share` and
+`test_alloca_sret_buffer_with_other_escape_keeps_slot`;
+`odin test src/backend/x64` and `odin test src/ir` pass (see the commit
+message for counts). The probe program built with `-backend:ssa` runs
+and checks a self-contained program cleanly (bare `sema.check` cannot
+resolve `core:` imports, so `tests/src/bst.odin` is not usable input
+for it).
+
+Known gap 4 update: the SSA-built compiler's stack need shrinks with
+these frames (the large sema procedures above are direct-emitter
+frames in a self-build, not SSA frames, so the self-build stack floor
+is only indirectly helped); the remaining call-argument escapes are
+genuine user pointer escapes.
+
 ### M8.122 evidence
 
 **#soa element ranges through a `#soa^` pointer (`for v in ep^`,
@@ -7181,8 +7277,10 @@ were already emitted at every width above via `sel_mem_kind_ok`.
 4. The SSA-built compiler needs about twice the default stack to compile
    itself (segfaults at 8 MB, passes at 16 MB): SSA frames are larger and the
    compiler recurses deeply. (M8.130 widened alloca sharing slightly - probe
-   frame sum -2.24% - but the remaining blocker is call-argument escapes, so
-   this is essentially unchanged.)
+   frame sum -2.24%. M8.139 closed the compiler-generated half of the
+   remaining call-argument escapes: sequential sret result buffers share
+   slots, probe frame sum -15.4% / allocas -20.4% at HEAD. The rest are
+   genuine user pointer arguments, which stay unshareable.)
 5. Splitting inside loops for loop-carried values is supported for the
    unconditional-latch shapes, for 1-word and 2-word values alike (M8.129:
    per-range locations - register at the header, spill slot in the body -

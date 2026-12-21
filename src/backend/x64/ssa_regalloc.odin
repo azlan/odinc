@@ -2549,6 +2549,9 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 	// address, a copy/Lea inside the class, or the Alloca definition itself.
 	// Anything else (the address stored as a value, passed to a call, cast,
 	// compared, returned, spilled to a frame slot...) makes the class escape.
+	// The one exception is a compiler-generated result buffer handed to a
+	// callee through RDI (M_Instr.sret, M8.139): selection marks only the
+	// callees whose convention ends the buffer's lifetime at the return.
 	escaped := make([]bool, nv)
 	defer delete(escaped)
 	for inst in fn.insts {
@@ -2576,6 +2579,15 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 					inst.dst.kind == .VReg && inst.a.kind == .VReg &&
 					inst.dst.word == 0 && inst.a.word == 0 &&
 					ra_alloca_find(parent, int(inst.dst.id)) == ra_alloca_find(parent, int(inst.a.id))
+				if inst.sret && oi == 1 && op.word == 0 {
+					// A compiler-generated result buffer handed over
+					// through RDI (M_Instr.sret): the callee writes the
+					// results through it and the storage lifetime ends
+					// at the return, so this move does not escape the
+					// class. Selection marks only callees whose
+					// convention guarantees that (M8.139).
+					safe = true
+				}
 			case .Lea, .Elem_Ptr:
 				// The base is read; the result (if any) is in the class.
 				safe = oi == 1

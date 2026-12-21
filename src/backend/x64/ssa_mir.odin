@@ -181,6 +181,12 @@ M_Instr :: struct {
 	// scratch register); all-spilled allocation can emit them in order
 	// because every vreg operand is a distinct memory slot.
 	par: u32,
+	// Mov only: the source is a compiler-generated result buffer handed to
+	// a callee through the hidden sret pointer (RDI). The buffer's address
+	// is not user-visible in the callee, and its storage lifetime ends at
+	// the return, so the frame layout may treat the move as a confined use
+	// of the source's alloca class (the class's other uses still count).
+	sret: bool,
 }
 
 M_Function :: struct {
