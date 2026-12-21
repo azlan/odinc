@@ -1659,6 +1659,143 @@ sel_deep_eq :: proc(s: ^Sel, inst: ^ir.Inst) {
 	m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(v), a = m_gp(.RAX)})
 }
 
+// sel_is_wide256_addr reports whether value `v` is a single-word
+// address (the operand/result shape of a 256-bit SIMD intrinsic call:
+// the lowering stages wide operands in 32-byte allocas and passes
+// their addresses, sometimes through a transmute to ^u8, so the
+// 32-byte shape is validated on the callee signature instead).
+@(private)
+sel_is_wide256_addr :: proc(s: ^Sel, v: ir.Value_ID) -> bool {
+	if int(v) >= len(s.fn.values) {
+		return false
+	}
+	cls, ok := sel_class(s, s.fn.values[int(v)].type)
+	return ok && cls == .Int
+}
+
+// sel_llvm_adler_intrinsic selects the packed multiply-add / absolute-sum
+// intrinsics behind adler32_simd (M8.149), following the pclmulqdq
+// intercept above: the 128-bit SSE2/SSSE3 forms (_mm_sad_epu8,
+// _mm_madd_epi16, _mm_maddubs_epi16) select to one Vec_Psadbw /
+// Vec_Pmaddwd / Vec_Pmaddubsw MIR instruction over Vec128 values, and
+// the 256-bit AVX2 forms (_mm256_sad_epu8, _mm256_madd_epi16,
+// _mm256_maddubs_epi16, _mm256_clmulepi64_epi128) select as two
+// lane-wise applications of the same 128-bit ops: a 256-bit value is a
+// memory object in the IR and the AVX2 instructions are lane-local, so
+// each 16-byte lane is loaded from the operand address, operated on,
+// and stored to the hidden result buffer lane (read-before-write per
+// lane, so an output buffer aliasing an input still behaves). Returns
+// false without failing when the callee is not one of these intrinsics;
+// a recognized intrinsic whose call shape cannot be encoded fails
+// selection with a precise reason so the procedure falls back whole.
+@(private)
+sel_llvm_adler_intrinsic :: proc(s: ^Sel, inst: ^ir.Inst, args: []ir.Value_ID, callee_idx: int) -> bool {
+	callee := &s.m.program.procs[callee_idx]
+	link := callee.foreign_link_name
+	op: M_Op
+	wide := false
+	has_imm := false
+	switch link {
+	case "llvm.x86.sse2.psad.bw":         op = .Vec_Psadbw
+	case "llvm.x86.sse2.pmadd.wd":        op = .Vec_Pmaddwd
+	case "llvm.x86.ssse3.pmadd.ub.sw.128": op = .Vec_Pmaddubsw
+	case "llvm.x86.avx2.psad.bw":         op = .Vec_Psadbw; wide = true
+	case "llvm.x86.avx2.pmadd.wd":        op = .Vec_Pmaddwd; wide = true
+	case "llvm.x86.avx2.pmadd.ub.sw":     op = .Vec_Pmaddubsw; wide = true
+	case "llvm.x86.pclmulqdq.256":        op = .Vec_Pclmulqdq; wide = true; has_imm = true
+	case: return false
+	}
+	if callee.has_context {
+		sel_fail(s, fmt.aprintf("intrinsic call with a context argument (%s)", link))
+		return true
+	}
+	if !wide {
+		if inst.op == 1 || inst.op == 2 || inst.result == ir.INVALID_VALUE {
+			sel_fail(s, fmt.aprintf("intrinsic call with a hidden result buffer (%s)", link))
+			return true
+		}
+		if len(args) != 3 {
+			sel_fail(s, fmt.aprintf("intrinsic call with %d arguments (%s)", len(args) - 1, link))
+			return true
+		}
+		a_v, b_v := args[1], args[2]
+		if !sel_is_vec(s, a_v) || !sel_is_vec(s, b_v) || !sel_is_vec(s, inst.result) {
+			sel_fail(s, fmt.aprintf("intrinsic on a non-128-bit operand (%s)", link))
+			return true
+		}
+		v := sel_vreg(s, inst.result)
+		a := sel_vreg(s, a_v)
+		b := sel_vreg(s, b_v)
+		if s.failed {
+			return true
+		}
+		m_emit(s.mir, M_Instr{op = op, type = inst.type, dst = m_vreg(v), a = m_vreg(a), b = m_vreg(b)})
+		return true
+	}
+	// Wide form: the foreign intrinsic returns a 32-byte memory object
+	// through a hidden result buffer (args[1]), with the two operands
+	// as 32-byte memory objects behind it.
+	if inst.op != 1 || inst.result != ir.INVALID_VALUE {
+		sel_fail(s, fmt.aprintf("wide intrinsic without a hidden result buffer (%s)", link))
+		return true
+	}
+	want := 4
+	if has_imm {
+		want = 5
+	}
+	if len(args) != want {
+		sel_fail(s, fmt.aprintf("wide intrinsic call with %d arguments (%s)", len(args) - 1, link))
+		return true
+	}
+	out_v, a_v, b_v := args[1], args[2], args[3]
+	// The 32-byte shape lives on the callee signature (two 32-byte
+	// vector parameters, a 32-byte result, plus the imm8 byte for
+	// pclmulqdq.256); the call operands are single-word addresses.
+	sig_ok := types.size_of(s.tt, callee.return_type) == 32 && callee.param_count == want - 2 && len(callee.locals) >= callee.param_count
+	if sig_ok {
+		for i in 0 ..< callee.param_count {
+			want_size := 32
+			if has_imm && i == callee.param_count - 1 {
+				want_size = 1
+			}
+			if types.size_of(s.tt, callee.locals[i].type) != want_size {
+				sig_ok = false
+			}
+		}
+	}
+	if !sig_ok || !sel_is_wide256_addr(s, out_v) || !sel_is_wide256_addr(s, a_v) || !sel_is_wide256_addr(s, b_v) {
+		sel_fail(s, fmt.aprintf("wide intrinsic on a non-256-bit operand (%s)", link))
+		return true
+	}
+	imm: u8 = 0
+	if has_imm {
+		ok: bool
+		imm, ok = sel_const_u8(s, args[4])
+		if !ok {
+			sel_fail(s, fmt.aprintf("wide intrinsic with a non-constant immediate (%s)", link))
+			return true
+		}
+	}
+	out_r := sel_vreg(s, out_v)
+	a_r := sel_vreg(s, a_v)
+	b_r := sel_vreg(s, b_v)
+	if s.failed {
+		return true
+	}
+	vec_t := types.add_simd(s.tt, types.U8, 16)
+	for lane in 0 ..< 2 {
+		off := i64(lane * 16)
+		av := m_new_vreg(s.mir, .Vec128, vec_t)
+		bv := m_new_vreg(s.mir, .Vec128, vec_t)
+		rv := m_new_vreg(s.mir, .Vec128, vec_t)
+		m_emit(s.mir, M_Instr{op = .Load, type = vec_t, dst = m_vreg(av), a = m_vreg(a_r), imm = off})
+		m_emit(s.mir, M_Instr{op = .Load, type = vec_t, dst = m_vreg(bv), a = m_vreg(b_r), imm = off})
+		m_emit(s.mir, M_Instr{op = op, type = vec_t, dst = m_vreg(rv), a = m_vreg(av), b = m_vreg(bv), imm = i64(imm)})
+		m_emit(s.mir, M_Instr{op = .Store, type = vec_t, a = m_vreg(out_r), b = m_vreg(rv), imm = off})
+	}
+	return true
+}
+
 sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	args := ir.inst_args(s.fn, inst)
 	if len(args) < 1 {
@@ -1722,10 +1859,12 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		callee := &s.m.program.procs[callee_idx]
-		// The 128-bit pclmulqdq intrinsic lowers inline (M8.148); every
-		// other stub-runtime foreign callee keeps the precise decline
-		// below, naming its LLVM intrinsic when it has one.
-		if callee.is_foreign && is_stub_runtime_foreign(callee) && sel_llvm_pclmulqdq(s, inst, args, callee_idx) {
+		// The 128-bit pclmulqdq intrinsic lowers inline (M8.148) and the
+		// packed sad/madd intrinsics behind adler32_simd lower inline in
+		// both widths (M8.149); every other stub-runtime foreign callee
+		// keeps the precise decline below, naming its LLVM intrinsic
+		// when it has one.
+		if callee.is_foreign && is_stub_runtime_foreign(callee) && (sel_llvm_pclmulqdq(s, inst, args, callee_idx) || sel_llvm_adler_intrinsic(s, inst, args, callee_idx)) {
 			return
 		}
 		if callee.is_asm || callee.is_stub || (callee.is_foreign && is_stub_runtime_foreign(callee)) {

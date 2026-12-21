@@ -150,6 +150,18 @@ M_Op :: enum u8 {
 	// wrapper shape). Appended at the end so existing op values do not
 	// move.
 	Vec_Pclmulqdq,
+	// Vec_Psadbw / Vec_Pmaddwd / Vec_Pmaddubsw: the 128-bit packed byte
+	// absolute-difference sum, i16-pair multiply-add and saturating
+	// unsigned-by-signed byte multiply-add selected for calls to the
+	// stub-runtime foreign intrinsics llvm.x86.sse2.psad.bw,
+	// llvm.x86.sse2.pmadd.wd and llvm.x86.ssse3.pmadd.ub.sw.128 (the
+	// _mm_sad_epu8 / _mm_madd_epi16 / _mm_maddubs_epi16 wrappers). The
+	// 256-bit AVX2 forms select as two lane-wise applications of these
+	// ops (the AVX2 instructions are lane-local). Appended after
+	// Vec_Pclmulqdq so existing op values do not move.
+	Vec_Psadbw,
+	Vec_Pmaddwd,
+	Vec_Pmaddubsw,
 }
 
 M_Operand_Kind :: enum u8 { None, VReg, GP, XMM, Frame, Stack, Imm }
@@ -381,6 +393,9 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Abort: return "abort"
 	case .Ud2: return "ud2"
 	case .Vec_Pclmulqdq: return "vec_pclmulqdq"
+	case .Vec_Psadbw: return "vec_psadbw"
+	case .Vec_Pmaddwd: return "vec_pmaddwd"
+	case .Vec_Pmaddubsw: return "vec_pmaddubsw"
 	}
 	return "?"
 }

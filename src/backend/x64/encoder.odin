@@ -702,6 +702,18 @@ aeskeygenassist_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm, imm: u8) { emit_sse_
 // SSSE3 byte shuffle (PSHUFB).
 pshufb_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_map_rr(e, 0x66, 0x38, 0x00, u8(dst), u8(src)) }
 
+// SSE2 sum of absolute byte differences (PSADBW): per 64-bit lane, the sum
+// of the eight unsigned byte-pair absolute differences in the low word.
+psadbw_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xF6, u8(dst), u8(src), false) }
+
+// SSE2 multiply-add of packed i16 pairs (PMADDWD): adjacent pair products
+// summed into packed i32 lanes.
+pmaddwd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xF5, u8(dst), u8(src), false) }
+
+// SSSE3 multiply-add of unsigned bytes by signed bytes (PMADDUBSW):
+// adjacent pair products summed and saturated into packed i16 lanes.
+pmaddubsw_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_map_rr(e, 0x66, 0x38, 0x04, u8(dst), u8(src)) }
+
 // SHA-NI: one message-schedule or two-round SHA-1/SHA-256 step. SHA256RNDS2
 // takes its message/constant operand implicitly in XMM0.
 sha1nexte_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_map_rr(e, 0, 0x38, 0xC8, u8(dst), u8(src)) }

@@ -91,6 +91,16 @@ Lowered_Intrinsic :: enum {
 	Sha256msg2,
 	// SSSE3.
 	Pshufb,
+	// SSE2/SSSE3 packed sad/madd (the _mm_sad_epu8 / _mm_madd_epi16 /
+	// _mm_maddubs_epi16 wrappers) and their AVX2 256-bit forms behind
+	// adler32_simd, plus VPCLMULQDQ (M8.149).
+	Psadbw,
+	Pmaddwd,
+	Pmaddubsw,
+	Psadbw256,
+	Pmaddwd256,
+	Pmaddubsw256,
+	Pclmulqdq256,
 	// SSE2 scalar conversions.
 	Cvtsd2ss,
 }
@@ -117,6 +127,13 @@ lowered_intrinsic :: proc(link_name: string) -> Lowered_Intrinsic {
 	case "llvm.x86.sha256msg1":            return .Sha256msg1
 	case "llvm.x86.sha256msg2":            return .Sha256msg2
 	case "llvm.x86.ssse3.pshuf.b.128":     return .Pshufb
+	case "llvm.x86.sse2.psad.bw":          return .Psadbw
+	case "llvm.x86.sse2.pmadd.wd":         return .Pmaddwd
+	case "llvm.x86.ssse3.pmadd.ub.sw.128": return .Pmaddubsw
+	case "llvm.x86.avx2.psad.bw":          return .Psadbw256
+	case "llvm.x86.avx2.pmadd.wd":         return .Pmaddwd256
+	case "llvm.x86.avx2.pmadd.ub.sw":      return .Pmaddubsw256
+	case "llvm.x86.pclmulqdq.256":         return .Pclmulqdq256
 	case "llvm.x86.sse2.cvtsd2ss":         return .Cvtsd2ss
 	}
 	return .None
@@ -161,9 +178,15 @@ emit_lowered_intrinsic :: proc(p: ^Proc_Builder, call: ^checked.Expr, link_name:
 		emit_crc32(p, stage_offsets, 8)
 		return true
 	case .Aesenc, .Aesenclast, .Aesdec, .Aesdeclast, .Pshufb,
-	     .Sha1nexte, .Sha1msg1, .Sha1msg2, .Sha256msg1, .Sha256msg2:
+	     .Sha1nexte, .Sha1msg1, .Sha1msg2, .Sha256msg1, .Sha256msg2,
+	     .Psadbw, .Pmaddwd, .Pmaddubsw:
 		emit_sse_binop(p, stage_offsets, lowered_intrinsic(link_name))
 		return true
+	case .Psadbw256, .Pmaddwd256, .Pmaddubsw256:
+		emit_sse_binop256(p, stage_offsets, lowered_intrinsic(link_name))
+		return true
+	case .Pclmulqdq256:
+		return emit_pclmulqdq256(p, call, stage_offsets)
 	case .Aesimc:
 		emit_aesimc(p, stage_offsets)
 		return true
@@ -202,9 +225,64 @@ emit_sse_binop :: proc(p: ^Proc_Builder, stage_offsets: []int, kind: Lowered_Int
 	case .Sha1msg2:   sha1msg2_xmm_xmm(e, .XMM0, .XMM1)
 	case .Sha256msg1: sha256msg1_xmm_xmm(e, .XMM0, .XMM1)
 	case .Sha256msg2: sha256msg2_xmm_xmm(e, .XMM0, .XMM1)
+	case .Psadbw:     psadbw_xmm_xmm(e, .XMM0, .XMM1)
+	case .Pmaddwd:    pmaddwd_xmm_xmm(e, .XMM0, .XMM1)
+	case .Pmaddubsw:  pmaddubsw_xmm_xmm(e, .XMM0, .XMM1)
 	case:             unreachable()
 	}
 	movhlps_xmm_xmm(e, .XMM1, .XMM0)
+}
+
+@(private)
+emit_sad_madd256_op :: proc(e: ^Emitter, kind: Lowered_Intrinsic, dst, src: Xmm) {
+	#partial switch kind {
+	case .Psadbw256:    psadbw_xmm_xmm(e, dst, src)
+	case .Pmaddwd256:   pmaddwd_xmm_xmm(e, dst, src)
+	case .Pmaddubsw256: pmaddubsw_xmm_xmm(e, dst, src)
+	case: unreachable()
+	}
+}
+
+// Two-operand 256-bit SIMD intrinsic (M8.149): the AVX2 instruction is
+// lane-local, so each 128-bit lane is computed with the SSE2/SSSE3 form.
+// The low lane result is left in xmm0 and the high lane in xmm1, matching
+// the caller's materialization of a >16-byte SIMD return (chunks from
+// consecutive XMM registers). Operands are staged as 32-byte slots.
+@(private)
+emit_sse_binop256 :: proc(p: ^Proc_Builder, stage_offsets: []int, kind: Lowered_Intrinsic) {
+	e := &p.m.e
+	off_a := i32(stage_offsets[0])
+	off_b := i32(stage_offsets[1])
+	// Low lane: xmm0 = op(a.lo, b.lo).
+	movups_xmm_m128(e, .XMM0, .RBP, -off_a)
+	movups_xmm_m128(e, .XMM1, .RBP, -off_b)
+	emit_sad_madd256_op(e, kind, .XMM0, .XMM1)
+	// High lane: xmm1 = op(a.hi, b.hi).
+	movups_xmm_m128(e, .XMM1, .RBP, -off_a + 16)
+	movups_xmm_m128(e, .XMM2, .RBP, -off_b + 16)
+	emit_sad_madd256_op(e, kind, .XMM1, .XMM2)
+}
+
+// vpclmulqdq: lane-wise carry-less multiply (M8.149), low lane in xmm0 and
+// high lane in xmm1 like emit_sse_binop256. Only a constant imm8 is lowered
+// (the runtime-immediate dispatch works on xmm0/xmm1 only); a runtime
+// immediate declines before emitting anything so the stub call stands.
+@(private)
+emit_pclmulqdq256 :: proc(p: ^Proc_Builder, call: ^checked.Expr, stage_offsets: []int) -> bool {
+	imm, ok := int_const_value(call.args[2])
+	if !ok {
+		return false
+	}
+	e := &p.m.e
+	off_a := i32(stage_offsets[0])
+	off_b := i32(stage_offsets[1])
+	movups_xmm_m128(e, .XMM0, .RBP, -off_a)
+	movups_xmm_m128(e, .XMM1, .RBP, -off_b)
+	pclmulqdq_xmm_xmm(e, .XMM0, .XMM1, u8(imm))
+	movups_xmm_m128(e, .XMM1, .RBP, -off_a + 16)
+	movups_xmm_m128(e, .XMM2, .RBP, -off_b + 16)
+	pclmulqdq_xmm_xmm(e, .XMM1, .XMM2, u8(imm))
+	return true
 }
 
 // cvtsd2ss: the low f64 of the second operand converts to f32 and replaces the
