@@ -3370,6 +3370,60 @@ main :: proc() -> int {
 }`,
 		42,
 	},
+	{
+		// Loop-carried split (M8.127): `acc` is live at the loop header and
+		// used again after the pressure point in the body; under the pressure
+		// of the 20 body values the linear allocator splits it inside the
+		// loop (register at the header, spill slot in the body) and restores
+		// the register at the latch. Both allocators and the direct emitter
+		// must compute the same values (oracle-checked).
+		"loop_carried_split",
+		`package main
+probe :: #force_no_inline proc(seed: int) -> int {
+	acc := seed + seed
+	out := 0
+	for acc < 100000 {
+		out += acc + seed
+		a00 := seed + 1
+		a01 := seed + 2
+		a02 := seed + 3
+		a03 := seed + 4
+		a04 := seed + 5
+		a05 := seed + 6
+		a06 := seed + 7
+		a07 := seed + 8
+		a08 := seed + 9
+		a09 := seed + 10
+		a10 := seed + 11
+		a11 := seed + 12
+		a12 := seed + 13
+		a13 := seed + 14
+		a14 := seed + 15
+		a15 := seed + 16
+		a16 := seed + 17
+		a17 := seed + 18
+		a18 := seed + 19
+		a19 := seed + 20
+		out += a00 + a01 + a02 + a03 + a04 + a05 + a06 + a07 + a08 + a09
+		out += a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19
+		out += a03 + a04 + a05 + a06 + a07 + a08 + a09 + a10 + a11 + a12
+		out += a13 + a14 + a15 + a16 + a17 + a18 + a19 + a00 + a01 + a02
+		out += a06 + a07 + a08 + a09 + a10 + a11 + a12 + a13 + a14 + a15
+		out += a16 + a17 + a18 + a19 + a00 + a01 + a02 + a03 + a04 + a05
+		out += a09 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18
+		out += a19 + a00 + a01 + a02 + a03 + a04 + a05 + a06 + a07 + a08
+		acc += (out % 10007) + seed
+	}
+	return out
+}
+main :: proc() -> int {
+	if probe(3) != 923371 { return 1 }
+	if probe(0) != 833357 { return 2 }
+	if probe(7) != 796982 { return 3 }
+	return 42
+}`,
+		42,
+	},
 }
 
 @(test)

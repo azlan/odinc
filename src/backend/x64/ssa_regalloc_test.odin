@@ -257,11 +257,138 @@ test_scratch_registers_respected :: proc(t: ^testing.T) {
 
 // --- Loop-aware splitting ---
 
-// A value live at a loop header must keep one location across the whole loop
-// (the next iteration reads positions before any split point), so it is never
-// split inside it - even under pressure that splits other values.
+// A value live at a loop header splits inside the loop when the restore plan
+// proves it sound (ra_loop_split_plan): the head segment keeps its register
+// up to the split point (header-region uses read it), the tail lives in its
+// spill slot (body uses fold to slot operands and the register is freed for
+// body values), and the rewrite emits a slot->register restore before the
+// unconditional latch jump so the next iteration reads the header location
+// again. `carried` is used once at the header and once after the pressure
+// point, so it is the cheapest eviction victim; the 20 body values are used
+// four times each and stay expensive.
 @(test)
-test_loop_carried_value_never_splits_inside_loop :: proc(t: ^testing.T) {
+test_loop_carried_value_splits_inside_loop :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	seed := tv(&fn)
+	carried := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(seed), imm = 3})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(carried), a = m_vreg(seed), b = m_vreg(seed)})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	// Header-region use of carried (before any split point inside the loop).
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(carried), b = m_vreg(seed)})
+	vals: [20]VReg
+	for i in 0 ..< 20 {
+		vals[i] = tv(&fn)
+		m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[i]), a = m_vreg(seed), b = m_vreg(seed)})
+	}
+	for _ in 0 ..< 4 {
+		for v in vals {
+			m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(v)})
+		}
+	}
+	// Tail use of carried, after the pressure point, in the same block.
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(carried)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 1})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+
+	head := alloc.seg_head[int(carried)]
+	testing.expect(t, head >= 0, "carried has no segment")
+	if head < 0 {
+		return
+	}
+	testing.expect(t, alloc.segs[head].loop_split, "carried head is not marked as a loop split")
+	testing.expect_value(t, alloc.segs[head].state, Ra_Seg_State.Active)
+	testing.expect_value(t, alloc.segs[head].loc.kind, M_Loc_Kind.GP)
+	tail := alloc.segs[head].next
+	testing.expect(t, tail >= 0, "carried was not split inside the loop")
+	if tail < 0 {
+		return
+	}
+	testing.expect_value(t, alloc.segs[tail].state, Ra_Seg_State.Spilled)
+	testing.expect_value(t, alloc.segs[tail].loc.kind, M_Loc_Kind.Slot)
+	testing.expect_value(t, alloc.segs[tail].next, -1)
+	testing.expect(t, alloc.splits >= 1, "no split was recorded")
+	head_reg := alloc.segs[head].loc.reg
+	slot := alloc.segs[tail].loc.slot
+
+	// The freed header register is reused by a body value.
+	reused := false
+	for v in vals {
+		s := alloc.seg_head[int(v)]
+		if s >= 0 && alloc.segs[s].state == .Active && alloc.segs[s].loc.kind == .GP && alloc.segs[s].loc.reg == head_reg {
+			reused = true
+		}
+	}
+	testing.expect(t, reused, "no body value reused the freed header register")
+
+	// The restore move sits immediately before the latch jump: slot -> head
+	// register, in the latch block, after every body instruction.
+	restore_at := -1
+	for inst, i in fn.insts {
+		if inst.op == .Jmp && inst.imm == 1 && i > 0 {
+			prev := fn.insts[i - 1]
+			if prev.op == .Mov && ra_operand_eq(prev.dst, m_gp(Reg(head_reg))) && prev.a.kind == .Frame && prev.a.disp == slot {
+				restore_at = i
+			}
+		}
+	}
+	testing.expect(t, restore_at >= 0, "no slot->register restore before the latch jump")
+}
+
+// The same shape with a conditional back edge (Jcc to the header) is declined
+// by ra_loop_split_plan: restoring the header register only on the taken edge
+// would need an edge trampoline the rewrite does not build, so the value
+// keeps one segment (kept in its register or spilled as a whole).
+@(test)
+test_loop_carried_value_never_splits_on_conditional_latch :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	seed := tv(&fn)
+	carried := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(seed), imm = 3})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(carried), a = m_vreg(seed), b = m_vreg(seed)})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(carried), b = m_vreg(seed)})
+	vals: [20]VReg
+	for i in 0 ..< 20 {
+		vals[i] = tv(&fn)
+		m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[i]), a = m_vreg(seed), b = m_vreg(seed)})
+	}
+	for _ in 0 ..< 4 {
+		for v in vals {
+			m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(v)})
+		}
+	}
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(carried)})
+	m_emit(&fn, M_Instr{op = .Test, type = types.INT, a = m_vreg(out)})
+	m_emit(&fn, M_Instr{op = .Jcc, imm = 1, op2 = u8(ir.Cmp_Pred.Ne)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+
+	count := 0
+	s := alloc.seg_head[int(carried)]
+	for s >= 0 {
+		count += 1
+		testing.expectf(t, !alloc.segs[s].loop_split, "conditional latch segment %d is marked as a loop split", s)
+		s = alloc.segs[s].next
+	}
+	testing.expect_value(t, count, 1)
+}
+
+// A rematerializable loop-carried constant never splits inside the loop: its
+// split tail would not be a spill slot to restore from (ra_loop_split_plan
+// declines rematerializable values). This is the original shape: one use of
+// the constant, inside the loop body.
+@(test)
+test_loop_carried_const_never_splits_inside_loop :: proc(t: ^testing.T) {
 	fn: M_Function
 	defer m_function_destroy(&fn)
 	carried := tv(&fn)
@@ -288,6 +415,47 @@ test_loop_carried_value_never_splits_inside_loop :: proc(t: ^testing.T) {
 	s := alloc.seg_head[int(carried)]
 	for s >= 0 {
 		count += 1
+		s = alloc.segs[s].next
+	}
+	testing.expect_value(t, count, 1)
+}
+
+// A 2-word loop-carried value never splits inside the loop either:
+// ra_loop_split_plan declines it (the restore would have to move both words
+// and reserve both registers; the whole-segment fallback stays correct).
+@(test)
+test_loop_carried_pair_never_splits_inside_loop :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	seed := tv(&fn)
+	carried := tv(&fn, .Pair_Int)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(seed), imm = 3})
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(carried), imm = 1})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(carried), b = m_vreg(seed)})
+	vals: [20]VReg
+	for i in 0 ..< 20 {
+		vals[i] = tv(&fn)
+		m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[i]), a = m_vreg(seed), b = m_vreg(seed)})
+	}
+	for _ in 0 ..< 4 {
+		for v in vals {
+			m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(v)})
+		}
+	}
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(carried)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 1})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear, false)
+	defer m_alloc_destroy(&alloc)
+
+	count := 0
+	s := alloc.seg_head[int(carried)]
+	for s >= 0 {
+		count += 1
+		testing.expectf(t, !alloc.segs[s].loop_split, "2-word segment %d is marked as a loop split", s)
 		s = alloc.segs[s].next
 	}
 	testing.expect_value(t, count, 1)
