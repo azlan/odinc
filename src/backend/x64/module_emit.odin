@@ -18690,9 +18690,20 @@ case .Complex_Construct:
 			}
 			if types.is_simd(&p.m.program.types, expr.left.type) || types.kind_of(&p.m.program.types, expr.left.type) == .Array || types.kind_of(&p.m.program.types, expr.left.type) == .Matrix {
 				tt := &p.m.program.types
-				elem_kind := types.kind_of(tt, types.elem_of(tt, expr.left.type))
-				if types.is_integer(tt, types.elem_of(tt, expr.left.type)) {
-					elem_size := types.size_of(tt, types.elem_of(tt, expr.left.type))
+				is_mat_neg := types.kind_of(tt, strip_distinct_mat(tt, expr.left.type)) == .Matrix
+				elem_neg := types.elem_of(tt, expr.left.type)
+				if is_mat_neg {
+					// A distinct matrix (or a matrix of a distinct element)
+					// hides the real element type behind the wrapper; the
+					// lane decisions below need the underlying kind.
+					elem_neg = types.elem_of(tt, strip_distinct_mat(tt, expr.left.type))
+					for types.is_distinct(tt, elem_neg) {
+						elem_neg = types.elem_of(tt, elem_neg)
+					}
+				}
+				elem_kind := types.kind_of(tt, elem_neg)
+				if types.is_integer(tt, elem_neg) {
+					elem_size := types.size_of(tt, elem_neg)
 					size := types.size_of(tt, expr.left.type)
 					temp_off := alloc_temp(p, size)
 					for off := 0; off < size; off += elem_size {
@@ -18701,6 +18712,33 @@ case .Complex_Construct:
 						simd_lane_store(e, elem_size, .RBP, -i32(temp_off - off), .RCX)
 					}
 					lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+					break
+				}
+				if is_mat_neg && elem_kind == .F16 {
+					// A matrix of halves negates as 0 - a per lane (M8.184
+					// follow-up): the reference turns matrix negation into
+					// element-wise subtraction from zero, so +0 stays +0 and a
+					// signaling NaN quiets keeping its sign - unlike the sign
+					// flip an array or #simd value gets. Widen to f32, subtract
+					// from zero, narrow back. The f16 helpers clobber R8-R11,
+					// so reload the matrix base each lane.
+					size_m16 := types.size_of(tt, expr.left.type)
+					temp_off_m16 := alloc_temp(p, size_m16)
+					base_off_m16 := alloc_temp(p, 8)
+					mov_m64_r64(e, .RBP, -i32(base_off_m16), .RAX)
+					for off_m16 := 0; off_m16 < size_m16; off_m16 += 2 {
+						mov_r64_m64(e, .RCX, .RBP, -i32(base_off_m16))
+						movzx_r64_m16(e, .RAX, .RCX, i32(off_m16))
+						emit_f16_to_f32_bits_rax(p)
+						movd_xmm_r32(e, .XMM0, .RAX)
+						xor_r32_r32(e, .RCX, .RCX)
+						movd_xmm_r32(e, .XMM1, .RCX)
+						subss_xmm_xmm(e, .XMM1, .XMM0)
+						movd_r32_xmm(e, .RAX, .XMM1)
+						emit_f32_to_f16_bits_rax(p)
+						mov_m16_r64(e, .RBP, -i32(temp_off_m16 - off_m16), .RAX)
+					}
+					lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_m16))
 					break
 				}
 				if elem_kind == .F16 {
@@ -18782,6 +18820,22 @@ case .Complex_Construct:
 				lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 				for off := 0; off < size; off += comp_size {
 					emit_load_complex_part(e, is64, .XMM0, .RAX, i32(off))
+					if is_mat_neg {
+						// Matrix float lanes negate as 0 - a (M8.184 follow-up),
+						// matching the reference's element-wise subtraction:
+						// +0 stays +0 and a signaling NaN quiets keeping its
+						// sign, where a sign flip would give -0 and keep the
+						// signaling payload.
+						xor_r32_r32(e, .RDX, .RDX)
+						movd_xmm_r32(e, .XMM1, .RDX)
+						if is64 {
+							subsd_xmm_xmm(e, .XMM1, .XMM0)
+						} else {
+							subss_xmm_xmm(e, .XMM1, .XMM0)
+						}
+						emit_store_complex_part(e, is64, .RCX, i32(off), .XMM1)
+						continue
+					}
 					if is64 {
 						movq_r64_xmm(e, .RDX, .XMM0)
 						mov_r64_imm64(e, .R8, 0x8000000000000000)
