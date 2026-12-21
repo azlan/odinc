@@ -4214,6 +4214,92 @@ main :: proc() -> int {
 }`,
 		42,
 	},
+	{
+		// SIMD lane conversions across value classes (M8.156): the
+		// core:hash adler32 shape (#simd[16]u8 -> #simd[16]u32, a Vec128
+		// source and a wide memory target), its reverse, and both
+		// directions between 16-byte vectors of different lane types.
+		// Conversion is per-lane numeric (300 truncates to 44 in u8).
+		"simd_cast_lanes",
+		`package main
+up16 :: #force_no_inline proc(v: #simd[16]u8) -> #simd[16]u32 { return cast(#simd[16]u32)v }
+down16 :: #force_no_inline proc(v: #simd[16]u32) -> #simd[16]u8 { return cast(#simd[16]u8)v }
+up4 :: #force_no_inline proc(v: #simd[4]u8) -> #simd[4]u32 { return cast(#simd[4]u32)v }
+down4 :: #force_no_inline proc(v: #simd[4]u32) -> #simd[4]u8 { return cast(#simd[4]u8)v }
+main :: proc() -> int {
+	b := #simd[16]u8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	u := up16(b)
+	if u[0] != 1 || u[3] != 4 || u[15] != 16 { return 1 }
+	d := down16(u)
+	if d[0] != 1 || d[15] != 16 { return 2 }
+	s := up4(#simd[4]u8{9, 8, 7, 6})
+	if s[0] != 9 || s[2] != 7 || s[3] != 6 { return 3 }
+	t := down4(#simd[4]u32{300, 2, 3, 4})
+	if t[0] != 44 || t[1] != 2 || t[3] != 4 { return 4 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Deep equality over one-word bit-set and f16 fields (M8.156):
+		// the set compares as its masked storage word (never a raw ICmp
+		// on the set type, which selection declines) and the half widens
+		// to f32 for an IEEE compare (+0 equals -0.0, NaN equals nothing).
+		"deep_eq_bitset_f16",
+		`package main
+BS :: bit_set[enum{A, B, C, D}; u8]
+SB :: struct { s: BS, n: int }
+SF :: struct { f: f16, n: int }
+eq_sb :: #force_no_inline proc(a, b: SB) -> bool { return a == b }
+eq_sf :: #force_no_inline proc(a, b: SF) -> bool { return a == b }
+eq_arr :: #force_no_inline proc(a, b: [3]BS) -> bool { return a == b }
+main :: proc() -> int {
+	if !eq_sb({{.A, .C}, 1}, {{.A, .C}, 1}) { return 1 }
+	if eq_sb({{.A}, 1}, {{.B}, 1}) { return 2 }
+	if eq_sb({{.A}, 1}, {{.A}, 2}) { return 3 }
+	if !eq_arr({{.A}, {.B}, {}}, {{.A}, {.B}, {}}) { return 4 }
+	if eq_arr({{.A}, {}, {}}, {{.B}, {}, {}}) { return 5 }
+	if !eq_sf({f16(1.5), 1}, {f16(1.5), 1}) { return 6 }
+	if eq_sf({f16(1.5), 1}, {f16(2.5), 1}) { return 7 }
+	neg_zero := transmute(f16)u16(0x8000)
+	pos_zero := transmute(f16)u16(0x0000)
+	if !eq_sf({neg_zero, 0}, {pos_zero, 0}) { return 8 }
+	nan := transmute(f16)u16(0x7e00)
+	if eq_sf({nan, 0}, {nan, 0}) { return 9 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Multi-return assignment into a union-typed target boxes the
+		// variant (M8.156): the core:encoding/base64 decode shape, where
+		// `decoded, err = decode_impl(...)` assigns an enum result into
+		// an Error union named result. #shared_nil: the zero variant is
+		// the nil error.
+		"multi_return_union_assign",
+		`package main
+Err :: enum { None, Bad, Short }
+Other :: enum { Ok, Hmm }
+Full :: union #shared_nil { Err, Other }
+pair :: #force_no_inline proc(ok: bool) -> (n: int, err: Err) {
+	if ok { return 7, .None }
+	return 0, .Bad
+}
+wrap :: #force_no_inline proc(ok: bool) -> (n: int, err: Full) {
+	n, err = pair(ok)
+	return
+}
+main :: proc() -> int {
+	n1, e1 := wrap(true)
+	if n1 != 7 || e1 != nil { return 1 }
+	n2, e2 := wrap(false)
+	if n2 != 0 || e2 == nil { return 2 }
+	v, is_err := e2.(Err)
+	if !is_err || v != .Bad { return 3 }
+	return 42
+}`,
+		42,
+	},
 }
 
 @(test)
@@ -10063,6 +10149,30 @@ main :: proc() -> int {
 	if probe_addr_c(3) != 43560 { return 4 }
 	if probe_addr_c(0) != 33600 { return 5 }
 	if probe_addr_c(7) != 56840 { return 6 }
+	return 42
+}`,
+	},
+	{
+		// A static type_info_of in a multi-return result slot (M8.156):
+		// the lowered value is typed rawptr while the slot is
+		// ^runtime.Type_Info (the core:encoding/json
+		// unmarshal_array_storage shape, `return v.data,
+		// type_info_of(f16), 2, nil`). The slot store retypes the value
+		// by bitcast instead of declining the procedure.
+		"multi_return_type_info",
+		`package main
+import "base:runtime"
+probe :: #force_no_inline proc(wide: bool) -> (raw: rawptr, ti: ^runtime.Type_Info, n: int) {
+	if wide {
+		return nil, type_info_of(f64), 8
+	}
+	return nil, type_info_of(f16), 2
+}
+main :: proc() -> int {
+	_, ti1, n1 := probe(false)
+	if ti1 == nil || ti1.id != typeid_of(f16) || ti1.size != 2 || n1 != 2 { return 1 }
+	_, ti2, n2 := probe(true)
+	if ti2 == nil || ti2.id != typeid_of(f64) || ti2.size != 8 || n2 != 8 { return 2 }
 	return 42
 }`,
 	},

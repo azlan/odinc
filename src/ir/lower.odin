@@ -1274,7 +1274,8 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				ret_type := returns[i]
 				off := multi_return_slot_offset(l.tt, ret_type, &cursor)
 				local_type := l.pd.locals[index].type
-				if local_type != ret_type {
+				if local_type != ret_type && !multi_slot_types_compatible(l.tt, ret_type, local_type) &&
+				   types.kind_of(l.tt, resolve_distinct_type(l.tt, local_type)) != .Union {
 					lower_fail(l, "multi-return initialization type mismatch")
 					return
 				}
@@ -1283,6 +1284,18 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 				src := field_ptr(&l.b, buf, off, types.add_pointer(l.tt, ret_type))
+				if local_type != ret_type && types.kind_of(l.tt, resolve_distinct_type(l.tt, local_type)) == .Union {
+					v := src
+					if value_class(l.tt, ret_type) != .Mem {
+						v = load(&l.b, src, ret_type)
+					}
+					boxed := lower_union_construct(l, local_type, ret_type, v)
+					if l.failed {
+						return
+					}
+					blit(&l.b, addr, boxed, i64(types.size_of(l.tt, local_type)))
+					continue
+				}
 				if value_class(l.tt, ret_type) == .Mem {
 					sz := types.size_of(l.tt, ret_type)
 					if sz > 0 {
@@ -1291,6 +1304,9 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					continue
 				}
 				v := load(&l.b, src, ret_type)
+				if local_type != ret_type {
+					v = as_type(l, v, local_type)
+				}
 				store(&l.b, addr, v)
 			}
 		} else if len(stmt.exprs) == 1 && is_alloc_multi_expr(stmt.exprs[0]) && len(stmt.locals) == multi_return_target_count(stmt, 2) {
@@ -1781,7 +1797,8 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			for addr, i in addrs {
 				ret_type := returns[i]
 				off := multi_return_slot_offset(l.tt, ret_type, &cursor)
-				if stmt.lhs_list[i].type != ret_type {
+				if stmt.lhs_list[i].type != ret_type && !multi_slot_types_compatible(l.tt, ret_type, stmt.lhs_list[i].type) &&
+				   types.kind_of(l.tt, resolve_distinct_type(l.tt, stmt.lhs_list[i].type)) != .Union {
 					lower_fail(l, "multi-return assignment type mismatch")
 					return
 				}
@@ -1795,6 +1812,21 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					lower_swizzle_store(l, addr, sw_lanes[i][:sw_counts[i]], src, ret_type)
 					continue
 				}
+				if stmt.lhs_list[i].type != ret_type && types.kind_of(l.tt, resolve_distinct_type(l.tt, stmt.lhs_list[i].type)) == .Union {
+					// A union target boxes the variant result (base64
+					// decode's `decoded, err = decode_impl(...)` into an
+					// Error union named result), like lower_store_multi_slot.
+					v := src
+					if value_class(l.tt, ret_type) != .Mem {
+						v = load(&l.b, src, ret_type)
+					}
+					boxed := lower_union_construct(l, stmt.lhs_list[i].type, ret_type, v)
+					if l.failed {
+						return
+					}
+					blit(&l.b, addr, boxed, i64(types.size_of(l.tt, stmt.lhs_list[i].type)))
+					continue
+				}
 				if value_class(l.tt, ret_type) == .Mem {
 					sz := types.size_of(l.tt, ret_type)
 					if sz > 0 {
@@ -1803,6 +1835,9 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					continue
 				}
 				v := load(&l.b, src, ret_type)
+				if stmt.lhs_list[i].type != ret_type {
+					v = as_type(l, v, stmt.lhs_list[i].type)
+				}
 				store(&l.b, addr, v)
 			}
 			return
@@ -4076,6 +4111,22 @@ lower_alloc_pair :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> Alloc
 	return p
 }
 
+// multi_slot_types_compatible reports whether a multi-return slot value of
+// type `from` can be stored into a slot or local of type `to` by
+// representation alone: equal sizes, and either both memory objects (the
+// store is a sized blit) or the same value class (the store is a bitcast
+// retype). Sema has already approved the assignment; a lowered producer may
+// simply carry a compatible type (rawptr for a static type_info_of, a
+// distinct type through its base) (M8.156).
+@(private)
+multi_slot_types_compatible :: proc(tt: ^types.Table, from, to: types.ID) -> bool {
+	if types.size_of(tt, from) != types.size_of(tt, to) {
+		return false
+	}
+	fc := value_class(tt, from)
+	return fc == value_class(tt, to) || (fc == .Mem && value_class(tt, to) == .Mem)
+}
+
 // lower_store_multi_slot stores one logical result into `dst`, boxing a scalar
 // source into a union target (the direct emitter's emit_box_union_value).
 @(private)
@@ -4098,6 +4149,12 @@ lower_store_multi_slot :: proc(l: ^Lowerer, src: Value_ID, src_type, dst_type: t
 		if sz := types.size_of(l.tt, dst_type); sz > 0 {
 			blit(&l.b, dst, boxed, i64(sz))
 		}
+		return
+	}
+	if multi_slot_types_compatible(l.tt, src_type, dst_type) && value_class(l.tt, dst_type) != .Mem {
+		// Representation-compatible retype (rawptr/distinct producers), as
+		// in the generic multi-return paths (M8.156).
+		store(&l.b, dst, as_type(l, src, dst_type))
 		return
 	}
 	lower_failf(l, "multi-return slot of unsupported type (%s -> %s)", types.name_of(l.tt, src_type), types.name_of(l.tt, dst_type))
@@ -10353,7 +10410,7 @@ lower_eq_addr_check_inner :: proc(l: ^Lowerer, ty: types.ID, x_addr, y_addr: Val
 		lower_eq_mem_check(l, base, x_addr, y_addr, fail_bb)
 		return
 	}
-	if kind == .F16 || kind == .Complex64 {
+	if kind == .Complex64 {
 		lower_failf(l, "comparison of %s values", types.name_of(l.tt, ty))
 		return
 	}
@@ -10399,8 +10456,26 @@ lower_eq_value_check :: proc(l: ^Lowerer, ty: types.ID, x, y: Value_ID, fail_bb:
 		lower_eq_mem_check(l, base, x, y, fail_bb)
 		return
 	}
-	if kind == .F16 || kind == .Complex64 {
+	if kind == .Complex64 {
 		lower_failf(l, "comparison of %s values", types.name_of(l.tt, ty))
+		return
+	}
+	if kind == .F16 {
+		// Half fields widen to f32 (exact) and compare IEEE-style, like the
+		// direct emitter's .F16 deep-equality case and the lane check in
+		// lower_eq_scalar_check below: NaN never equals, -0.0 equals 0.0.
+		xf := convert(&l.b, .FPExt, types.F32, x)
+		yf := convert(&l.b, .FPExt, types.F32, y)
+		ne := fcmp(&l.b, .Ne, xf, yf)
+		eq_branch_if_mismatch(l, ne, fail_bb)
+		return
+	}
+	if kind == .Bit_Set && cls == .Int {
+		// A one-word set compares as its masked storage word (bit_set_eq),
+		// not as a raw ICmp on the set type: selection rightly declines
+		// ICmp on a Bit_Set operand type (M8.156).
+		ne := invert_bool_if(l, bit_set_eq(l, x, y, ty), true)
+		eq_branch_if_mismatch(l, ne, fail_bb)
 		return
 	}
 	if kind == .CString {
@@ -10521,6 +10596,13 @@ lower_eq_scalar_check :: proc(l: ^Lowerer, elem: types.ID, x_ptr, y_ptr: Value_I
 	}
 	if kind == .F32 || kind == .F64 {
 		ne := fcmp(&l.b, .Ne, xv, yv)
+		eq_branch_if_mismatch(l, ne, fail_bb)
+		return
+	}
+	if kind == .Bit_Set {
+		// Compare the masked storage word(s), never a raw ICmp on the set
+		// type (selection declines that operand type).
+		ne := invert_bool_if(l, bit_set_eq(l, xv, yv, elem), true)
 		eq_branch_if_mismatch(l, ne, fail_bb)
 		return
 	}
@@ -11866,12 +11948,22 @@ lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			}
 			continue
 		}
-		if vt := l.fn.values[int(vals[i])].type; vt != r.type {
-			lower_failf(l, "multi-return value type mismatch (%s vs %s, expr %s)", types.name_of(l.tt, vt), types.name_of(l.tt, r.type), stmt.exprs[i].kind)
-			return
+		v := vals[i]
+		if vt := l.fn.values[int(v)].type; vt != r.type {
+			// The lowered value may carry a representation-compatible type
+			// the slot does not (a static type_info_of is typed rawptr, a
+			// distinct result resolves through its base, ...): sema has
+			// already approved the assignment, so a same-class, same-size
+			// bitcast retype is the whole conversion. Anything else keeps
+			// the precise decline (M8.156).
+			if value_class(l.tt, vt) != value_class(l.tt, r.type) || types.size_of(l.tt, vt) != types.size_of(l.tt, r.type) {
+				lower_failf(l, "multi-return value type mismatch (%s vs %s, expr %s)", types.name_of(l.tt, vt), types.name_of(l.tt, r.type), stmt.exprs[i].kind)
+				return
+			}
+			v = as_type(l, v, r.type)
 		}
 		dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
-		store(&l.b, dst, vals[i])
+		store(&l.b, dst, v)
 	}
 }
 
@@ -13404,37 +13496,60 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	sc := value_class(l.tt, src)
 	dc := value_class(l.tt, dst)
-	if sc == .Mem && dc == .Mem {
-		sk := types.kind_of(l.tt, resolve_distinct_type(l.tt, src))
-		dk := types.kind_of(l.tt, resolve_distinct_type(l.tt, dst))
-		if sk == .Simd && dk == .Simd {
-			// A vector-to-vector conversion changes the lane type, which a
-			// same-size reinterpret would silently get wrong: convert lane by
-			// lane when the shapes line up, and refuse otherwise.
-			selem, slanes := simd_elem(l, src)
-			delem, dlanes := simd_elem(l, dst)
-			if selem == delem && slanes == dlanes {
-				return x
-			}
-			if slanes == dlanes && slanes > 0 {
-				buf := alloca(&l.b, dst)
-				sptr := types.add_pointer(l.tt, selem)
-				dptr := types.add_pointer(l.tt, delem)
-				ssz := types.size_of(l.tt, selem)
-				dsz := types.size_of(l.tt, delem)
-				for i in 0 ..< slanes {
-					sv := load(&l.b, field_ptr(&l.b, x, i * ssz, sptr), selem)
-					dv := convert_component(l, sv, selem, delem)
-					if l.failed {
-						return INVALID_VALUE
+	if types.kind_of(l.tt, resolve_distinct_type(l.tt, src)) == .Simd &&
+	   types.kind_of(l.tt, resolve_distinct_type(l.tt, dst)) == .Simd {
+		// A vector-to-vector conversion changes the lane type, which a
+		// same-size reinterpret would silently get wrong: convert lane by
+		// lane when the lane counts line up, and refuse otherwise. The
+		// source and target may sit in different value classes (a 16-byte
+		// Vec128 against a wide memory vector, as in core:hash adler32's
+		// #simd[16]u8 -> #simd[16]u32 cast): a Vec128 source is staged into
+		// a memory temp for the lane loads, and a Vec128 target is reloaded
+		// from its temp (M8.156).
+		selem, slanes := simd_elem(l, src)
+		delem, dlanes := simd_elem(l, dst)
+		if slanes == dlanes && slanes > 0 {
+			if selem == delem {
+				if sc == .Mem {
+					if dc == .Mem {
+						return x
 					}
-					store(&l.b, field_ptr(&l.b, buf, i * dsz, dptr), dv)
+					return load(&l.b, x, dst)
 				}
+				if dc == .Mem {
+					buf := alloca(&l.b, dst)
+					store(&l.b, buf, x)
+					return buf
+				}
+				return as_type(l, x, dst)
+			}
+			src_addr := x
+			if sc != .Mem {
+				src_addr = alloca(&l.b, src)
+				store(&l.b, src_addr, x)
+			}
+			buf := alloca(&l.b, dst)
+			sptr := types.add_pointer(l.tt, selem)
+			dptr := types.add_pointer(l.tt, delem)
+			ssz := types.size_of(l.tt, selem)
+			dsz := types.size_of(l.tt, delem)
+			for i in 0 ..< slanes {
+				sv := load(&l.b, field_ptr(&l.b, src_addr, i * ssz, sptr), selem)
+				dv := convert_component(l, sv, selem, delem)
+				if l.failed {
+					return INVALID_VALUE
+				}
+				store(&l.b, field_ptr(&l.b, buf, i * dsz, dptr), dv)
+			}
+			if dc == .Mem {
 				return buf
 			}
-			lower_failf(l, "SIMD conversion of unsupported shapes (%s -> %s)", types.name_of(l.tt, src), types.name_of(l.tt, dst))
-			return INVALID_VALUE
+			return load(&l.b, buf, dst)
 		}
+		lower_failf(l, "SIMD conversion of unsupported shapes (%s -> %s)", types.name_of(l.tt, src), types.name_of(l.tt, dst))
+		return INVALID_VALUE
+	}
+	if sc == .Mem && dc == .Mem {
 		// Aggregate-to-aggregate conversion: the value is an address and the
 		// storage is the same size, so it stands for the target type as is
 		// (a distinct retag or a same-size reinterpret; consumers match
