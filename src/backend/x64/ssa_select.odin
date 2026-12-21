@@ -1802,7 +1802,7 @@ sel_is_wide256_addr :: proc(s: ^Sel, v: ir.Value_ID) -> bool {
 
 // sel_llvm_wide_intrinsic selects the packed multiply-add / absolute-sum
 // intrinsics behind adler32_simd (M8.149) and the VAES 256-bit AES-NI
-// forms (M8.161), following the pclmulqdq intercept above: the 128-bit
+// forms (M8.159), following the pclmulqdq intercept above: the 128-bit
 // SSE2/SSSE3 forms (_mm_sad_epu8, _mm_madd_epi16, _mm_maddubs_epi16)
 // select to one Vec_Psadbw / Vec_Pmaddwd / Vec_Pmaddubsw MIR instruction
 // over Vec128 values, and the 256-bit AVX2/VAES forms (_mm256_sad_epu8,
@@ -1998,7 +1998,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		// The 128-bit pclmulqdq intrinsic lowers inline (M8.148) and the
 		// packed sad/madd intrinsics behind adler32_simd and the VAES
 		// 256-bit AES intrinsics lower inline in both widths (M8.149,
-		// M8.161); every other stub-runtime foreign callee keeps the
+		// M8.159); every other stub-runtime foreign callee keeps the
 		// precise decline below, naming its LLVM intrinsic when it has one.
 		if callee.is_foreign && is_stub_runtime_foreign(callee) && (sel_llvm_pclmulqdq(s, inst, args, callee_idx) || sel_llvm_wide_intrinsic(s, inst, args, callee_idx)) {
 			return

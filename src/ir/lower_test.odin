@@ -10229,7 +10229,7 @@ main :: proc() -> int {
 }`,
 	},
 	{
-		// The VAES 256-bit AES-NI intrinsics select in SSA (M8.161) as
+		// The VAES 256-bit AES-NI intrinsics select in SSA (M8.159) as
 		// two lane-wise applications of the 128-bit Vec_Aes* ops through
 		// the hidden result buffer: every _mm256_aes* wrapper is checked
 		// against the per-lane 128-bit reference (distinct data per
