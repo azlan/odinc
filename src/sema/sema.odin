@@ -18834,6 +18834,101 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 		}
 		resize(&diags.items, saved_diags)
 	}
+	if e.kind == .Field {
+		// Rescue for field-chain defaults (`cfg.f.g`, `pkg.g.f...`) when
+		// checking the expression failed above (signature passes run
+		// without full body scopes): resolve the root global's type, then
+		// walk struct fields. Only plain struct fields are walked; any
+		// other shape keeps the diagnostic below.
+		chain_names: [dynamic]string
+		defer delete(chain_names)
+		root_e := e
+		for root_e != nil && root_e.kind == .Field {
+			append_fast(&chain_names, root_e.name)
+			root_e = root_e.left
+		}
+		if root_e != nil && root_e.kind == .Ident && len(chain_names) > 0 {
+			for ci_sw in 0 ..< len(chain_names) / 2 {
+				cj_sw := len(chain_names) - 1 - ci_sw
+				tmp_sw := chain_names[ci_sw]
+				chain_names[ci_sw] = chain_names[cj_sw]
+				chain_names[cj_sw] = tmp_sw
+			}
+			root_type: types.ID = types.INVALID
+			consumed := 0
+			if program != nil {
+				if gi_fw := find_global(program, root_e.name); gi_fw >= 0 && program.globals[gi_fw].type != types.INVALID {
+					root_type = program.globals[gi_fw].type
+				}
+			}
+			if root_type == types.INVALID && ck != nil {
+				for &gd_fw in ck.file_globals {
+					if gd_fw.name == root_e.name && gd_fw.type_expr != nil {
+						scratch_fw: diag.List
+						if tid_fw, ok_fw := resolve_type_expr(tt, gd_fw.type_expr, &scratch_fw, "global type"); ok_fw && tid_fw != types.INVALID {
+							root_type = tid_fw
+						}
+						diag.destroy(&scratch_fw)
+						break
+					}
+				}
+			}
+			if root_type == types.INVALID && ck != nil && ck.const_env != nil {
+				if ci_fw := find_const(ck.const_env, root_e.name); ci_fw >= 0 {
+					entry_fw := ck.const_env.entries[ci_fw]
+					if entry_fw.value.type != types.INVALID {
+						root_type = entry_fw.value.type
+					} else if entry_fw.decl.expr != nil && entry_fw.decl.expr.type_expr != nil {
+						scratch_fw2: diag.List
+						if tid_fw2, ok_fw2 := resolve_type_expr(tt, entry_fw.decl.expr.type_expr, &scratch_fw2, "global type"); ok_fw2 && tid_fw2 != types.INVALID {
+							root_type = tid_fw2
+						}
+						diag.destroy(&scratch_fw2)
+					}
+				}
+			}
+			if root_type == types.INVALID && program != nil {
+				// Package-qualified root (`pkg.global.field...`): the
+				// first field names the imported package's global (the
+				// unique-name rule find_global applies to references).
+				if gi_fw := find_global(program, chain_names[0]); gi_fw >= 0 && program.globals[gi_fw].type != types.INVALID {
+					root_type = program.globals[gi_fw].type
+					consumed = 1
+				}
+			}
+			if root_type != types.INVALID {
+				cur_type := root_type
+				walk_ok := true
+				for fi_fw in consumed ..< len(chain_names) {
+					base_fw := strip_distinct_id(tt, cur_type)
+					if types.kind_of(tt, base_fw) == .Pointer {
+						cur_type = types.elem_of(tt, base_fw)
+						base_fw = strip_distinct_id(tt, cur_type)
+					}
+					if types.kind_of(tt, base_fw) != .Struct {
+						walk_ok = false
+						break
+					}
+					data_fw := types.struct_data(tt, base_fw)
+					found_fw := false
+					for &f_fw in data_fw.fields {
+						if f_fw.name == chain_names[fi_fw] {
+							cur_type = f_fw.type
+							found_fw = true
+							break
+						}
+					}
+					if !found_fw {
+						walk_ok = false
+						break
+					}
+				}
+				if walk_ok && cur_type != types.INVALID && cur_type != types.VOID {
+					return cur_type, true
+				}
+			}
+		}
+	}
 	diag.add(diags, param_pos, "cannot infer type of parameter '%s' from its default value; add an explicit type", param_name)
 	return types.INVALID, false
 }
@@ -42724,12 +42819,21 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 					soa_cols_inline = sk_ib == 1 || sk_ib == 4
 				}
 			}
+			// An immutable iteration variable (or a selection rooted at
+			// one) cannot be addressed for the by-address snapshot, but
+			// iterating over it is fine: bind it by value first, exactly
+			// like the non-place shapes below.
+			iter_immutable := false
+			if probe_checked != nil {
+				_, imm_ip := immutable_root(c, probe_checked)
+				iter_immutable = imm_ip
+			}
 			if iter_by_addr {
 				addr_decl := new(ast.Expr)
 				addr_decl.kind = .Address_Of
 				addr_decl.pos = pos
 				addr_decl.left = stmt.expr
-				if stmt.expr.kind != .Ident && stmt.expr.kind != .Field && stmt.expr.kind != .Index && stmt.expr.kind != .Deref || coll_is_map_index {
+				if stmt.expr.kind != .Ident && stmt.expr.kind != .Field && stmt.expr.kind != .Index && stmt.expr.kind != .Deref || coll_is_map_index || iter_immutable {
 					coll_temp_name = synth_name("__coll_", counter)
 					hidden_ident := new(ast.Expr)
 					hidden_ident.kind = .Ident
@@ -46989,6 +47093,14 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			ei := Enum_Info{id = id}
 			for m, mi in members {
 				append_fast(&ei.members, Enum_Member_Info{name = m, value = u64(mi)})
+			}
+			if len(members) > 0 {
+				// Mirror the source-enum registration below: enumerated
+				// arrays take their length from the enum type's info.
+				info_be := types.info_of(tt, id)
+				info_be.enum_min_value = 0
+				info_be.enum_max_value = i64(len(members) - 1)
+				info_be.array_len = len(members)
 			}
 			append(enum_infos, ei)
 		}
