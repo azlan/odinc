@@ -13718,7 +13718,7 @@ expr_references_names :: proc(e: ^ast.Expr, names: map[string]bool, depth := 0) 
 }
 
 @(private)
-resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc, mode := Nested_Resolve_Mode.All) {
+resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc, mode := Nested_Resolve_Mode.All) #no_bounds_check {
 	tt := &c.program.types
 	decl_pkg := pkg_number(decl.name)
 	entry_pkgs, _ := nested_pkgs(c)
