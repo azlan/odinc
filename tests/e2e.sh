@@ -1790,6 +1790,32 @@ main :: proc() -> int {
 	if x != (P{1, 2, 3, 4}) { return 1 }
 	return 42
 }'
+build_and_run typeid_constraint_group_pick 42 'package main
+nz_slice :: proc($T: typeid/[]$E, n: int) -> (res: T) {
+	res = make([]E, n)
+	return
+}
+nz_dyn :: proc($T: typeid/[dynamic]$E, n: int) -> (res: T) {
+	res = make([dynamic]E, n)
+	return
+}
+nz_group :: proc {
+	nz_slice,
+	nz_dyn,
+}
+pick :: proc($E: typeid, n: int) -> int {
+	// [dynamic]E must select the [dynamic] member: a []E value assigned
+	// into a dynamic array keeps only data and len (cap and allocator are
+	// lost), so later appends overflow the allocation.
+	x := nz_group([dynamic]E, n)
+	defer delete(x)
+	if cap(x) != 1 { return 1 }
+	return 0
+}
+main :: proc() -> int {
+	if r := pick(int, 1); r != 0 { return r }
+	return 42
+}'
 
 llvm_and_run llvm_scalar 29 'package main
 main :: proc() -> int {

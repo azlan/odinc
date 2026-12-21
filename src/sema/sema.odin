@@ -33932,6 +33932,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 										break
 									}
 								}
+								constraint_mismatch := false
 								if bound_ok_t2 {
 									if param.type_expr != nil && param.type_expr.kind == .Polymorphic && param.type_expr.elem != nil {
 										if !infer_poly_from_type(c, tmpl, param.type_expr.elem, bound_tid2, bounds, &int_bounds, &string_bounds) {
@@ -33939,11 +33940,30 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 										}
 									}
 									if bound_ok_t2 && param.type_expr != nil {
-										infer_poly_from_type(c, tmpl, param.type_expr, bound_tid2, bounds, &int_bounds, &string_bounds)
+										if !infer_poly_from_type(c, tmpl, param.type_expr, bound_tid2, bounds, &int_bounds, &string_bounds) {
+											// A `typeid/Constraint` parameter only accepts a
+											// type that matches the constraint (a
+											// [dynamic]E argument does not satisfy
+											// typeid/[]E). A bare `$T: typeid` is
+											// handled by its own branch below.
+											if !(param.type_expr.kind == .Named && param.type_expr.name == "typeid") {
+												bound_ok_t2 = false
+												constraint_mismatch = true
+											}
+										}
 									}
-									append_fast(&consumed_tid_args, sorted_orig_args[arg_cursor])
-									arg_cursor += 1
-									continue
+									if bound_ok_t2 {
+										append_fast(&consumed_tid_args, sorted_orig_args[arg_cursor])
+										arg_cursor += 1
+										continue
+									}
+								}
+								if constraint_mismatch {
+									// `$T` was already bound to the argument type: do
+									// not let the generic path below accept this
+									// member with a constraint-violating binding.
+									infer_ok = false
+									break
 								}
 							}
 						}
