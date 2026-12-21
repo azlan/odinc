@@ -509,7 +509,7 @@ check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.Fil
 	if cache_on {
 		fp_ptr = &imports_fp
 	}
-	loaded, loaded_ok := packages.load_program(src_path, ast_file, diags, show_timings, packages.Fingerprint_Precheck{}, packages.Fingerprint{}, fp_ptr, nil, nil, pruner)
+	loaded, loaded_ok := packages.load_program(src_path, ast_file, diags, show_timings, packages.Fingerprint_Precheck{}, packages.Fingerprint{}, fp_ptr, nil, nil, pruner, file.text)
 	if !loaded_ok {
 		return .Failed
 	}
@@ -1128,7 +1128,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	}
 	defer interface_pruner_destroy(&pruner_state)
 	t_load0 := time.tick_now()
-	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, precheck, cc.seed_fp, fp_ptr, manifest_ptr, rewrite_out, pruner)
+	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, precheck, cc.seed_fp, fp_ptr, manifest_ptr, rewrite_out, pruner, text)
 	if manifest_ptr != nil && loaded_ok {
 		// #load targets are baked into the image but are not source files:
 		// register them in the manifest so cache validation and the daemon

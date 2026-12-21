@@ -97,6 +97,18 @@ Parse_Pool :: struct {
 	next_job:      int,
 	done:          bool,
 	abort:         bool,
+	// Read+scan barrier queue for prepare_package_files: workers drain
+	// prep_jobs ahead of parse jobs while the discovering thread waits
+	// for prep_done to reach len(prep_jobs), then clears the queue.
+	prep_jobs:     [dynamic]Prep_Task,
+	prep_next:     int,
+	prep_done:     int,
+}
+
+@(private)
+Prep_Task :: struct {
+	file_path: string,
+	res:       ^Prep_Result,
 }
 
 Fingerprint :: struct {
@@ -153,6 +165,48 @@ fingerprint_add_bytes :: proc(fp: ^Fingerprint, data: []u8) {
 
 fingerprint_add_string :: proc(fp: ^Fingerprint, s: string) {
 	fingerprint_add_bytes(fp, transmute([]u8)s)
+}
+
+// fingerprint_add_bytes_both updates two fingerprints with the same byte
+// sequence in a single pass over the data. The result is identical to
+// calling fingerprint_add_bytes on each in turn (same per-call mix points);
+// the two chains share one load of every word instead of two passes over
+// the file bytes. The two fingerprints must not alias.
+fingerprint_add_bytes_both :: proc(fpx: ^Fingerprint, fpy: ^Fingerprint, data: []u8) #no_bounds_check {
+	n := len(data)
+	ax := mix64(fpx.a ~ u64(n))
+	bx := mix64(fpx.b + u64(n) * 0x9e3779b97f4a7c15)
+	ay := mix64(fpy.a ~ u64(n))
+	by := mix64(fpy.b + u64(n) * 0x9e3779b97f4a7c15)
+	h1x, h2x := ax, bx
+	h1y, h2y := ay, by
+	i := 0
+	ptr := uintptr(raw_data(data))
+	for i + 8 <= n {
+		w := (cast(^u64)(rawptr(ptr + uintptr(i))))^
+		h1x = (h1x ~ w) * 0x9E3779B185EBCA87
+		h2x = (h2x + w) * 0xC2B2AE3D27D4EB4F
+		h1y = (h1y ~ w) * 0x9E3779B185EBCA87
+		h2y = (h2y + w) * 0xC2B2AE3D27D4EB4F
+		i += 8
+	}
+	if i < n {
+		tail := u64(0)
+		shift := uint(0)
+		for i < n {
+			tail |= u64(data[i]) << shift
+			shift += 8
+			i += 1
+		}
+		h1x = (h1x ~ tail) * 0x9E3779B185EBCA87
+		h2x = (h2x + tail) * 0xC2B2AE3D27D4EB4F
+		h1y = (h1y ~ tail) * 0x9E3779B185EBCA87
+		h2y = (h2y + tail) * 0xC2B2AE3D27D4EB4F
+	}
+	fpx.a = mix64(h1x ~ u64(n))
+	fpx.b = mix64(h2x + u64(n) * 0x85ebca6b)
+	fpy.a = mix64(h1y ~ u64(n))
+	fpy.b = mix64(h2y + u64(n) * 0x85ebca6b)
 }
 
 fingerprint_add_u64 :: proc(fp: ^Fingerprint, v: u64) {
@@ -433,6 +487,12 @@ Load_Context :: struct {
 	packages:   [dynamic]Package,
 	by_path:    map[string]int,
 	spec_cache: map[string]string,
+	// abs_cache memoizes make_abs_path (symlink-resolving realpath) results
+	// for the duration of one load: package identity is already fixed by
+	// by_path dedup within a load, so resolving the same spelling twice
+	// cannot yield a second identity. Process-local only; a later process
+	// re-resolves from the filesystem.
+	abs_cache:  map[string]string,
 	loaded:     ^Loaded,
 	diags:      ^diag.List,
 	main_file:  ^ast.File,
@@ -484,7 +544,7 @@ destroy_loaded :: proc(l: ^Loaded) {
 // Mutates main_file in place: recursively loads imports, flattens all imported
 // declarations into main_file with mangled top-level names, rewrites qualified
 // and unqualified references, and moves ownership lists into main_file.
-load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List, show_timings: bool = false, precheck := Fingerprint_Precheck{}, seed_fp := Fingerprint{}, fingerprint_out: ^Fingerprint = nil, manifest_paths: ^Manifest_Paths = nil, rewrite_out: ^Rewriting_Context = nil, pruner := Package_Pruner{}) -> (loaded: Loaded, ok: bool) {
+load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List, show_timings: bool = false, precheck := Fingerprint_Precheck{}, seed_fp := Fingerprint{}, fingerprint_out: ^Fingerprint = nil, manifest_paths: ^Manifest_Paths = nil, rewrite_out: ^Rewriting_Context = nil, pruner := Package_Pruner{}, main_text: string = "") -> (loaded: Loaded, ok: bool) {
 	if main_file == nil {
 		diag.add(diags, 0, "cannot load packages for a missing main file")
 		return loaded, false
@@ -523,7 +583,18 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	}
 	main_dir := main_dir_abs
 	main_uses_map := false
-	if main_text_scan, main_text_ok := fast_read_file(main_path); main_text_ok {
+	// The driver already read and parsed the entry text; reuse it for the
+	// runtime-need scan instead of reading the file a second time. Callers
+	// without the text keep the re-read fallback.
+	main_text_scan: []u8
+	main_text_owned := false
+	if main_text != "" {
+		main_text_scan = transmute([]u8)main_text
+	} else if scanned, scanned_ok := fast_read_file(main_path); scanned_ok {
+		main_text_scan = scanned
+		main_text_owned = true
+	}
+	if len(main_text_scan) > 0 {
 		if contains_map_bracket(main_text_scan) {
 			ctx.needs_runtime = true
 			main_uses_map = true
@@ -534,6 +605,8 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 		if contains_context_selector(main_text_scan) {
 			ctx.needs_runtime = true
 		}
+	}
+	if main_text_owned {
 		delete(main_text_scan)
 	}
 	// A foreign object/archive/shared library linked into the program may
@@ -639,6 +712,7 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 			pthread_mutex_destroy(rawptr(&pool.mutex_storage))
 			pthread_cond_destroy(rawptr(&pool.cond_storage))
 			delete(pool.jobs)
+			delete(pool.prep_jobs)
 			ctx.parse_pool = nil
 			cleanup_pending_after(&ctx, 1, 0)
 			destroy_imported_files(&ctx)
@@ -677,6 +751,7 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	pthread_mutex_destroy(rawptr(&pool.mutex_storage))
 	pthread_cond_destroy(rawptr(&pool.cond_storage))
 	delete(pool.jobs)
+	delete(pool.prep_jobs)
 	ctx.parse_pool = nil
 	if ctx.ok && !merge_pending_packages(&ctx) {
 		ctx.ok = false
@@ -972,6 +1047,13 @@ destroy_context :: proc(ctx: ^Load_Context) {
 	}
 	delete(ctx.packages)
 	delete(ctx.by_path)
+	if ctx.abs_cache != nil {
+		for k, v in ctx.abs_cache {
+			delete(k)
+			delete(v)
+		}
+		delete(ctx.abs_cache)
+	}
 	if ctx.spec_cache != nil {
 		for k, v in ctx.spec_cache {
 			delete(k)
@@ -1008,6 +1090,25 @@ make_abs_path :: proc(path: string) -> (string, bool) {
 		return "", false
 	}
 	return joined, true
+}
+
+// make_abs_path_cached is make_abs_path memoized per load (see abs_cache).
+@(private)
+make_abs_path_cached :: proc(ctx: ^Load_Context, path: string) -> (string, bool) {
+	if ctx.abs_cache != nil {
+		if v, ok := ctx.abs_cache[path]; ok {
+			return strings.clone(v, context.allocator), true
+		}
+	}
+	abs, ok := make_abs_path(path)
+	if !ok {
+		return abs, false
+	}
+	if ctx.abs_cache == nil {
+		ctx.abs_cache = make(map[string]string)
+	}
+	ctx.abs_cache[strings.clone(path, context.allocator)] = strings.clone(abs, context.allocator)
+	return abs, true
 }
 
 @(private)
@@ -1127,7 +1228,7 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 	// directory ("../pkg" and "../alias" where alias links to pkg) are one
 	// package, not two. The lexical path stays when the target does not exist
 	// (the error below reports it).
-	if canonical, canon_ok := make_abs_path(resolved); canon_ok {
+	if canonical, canon_ok := make_abs_path_cached(ctx, resolved); canon_ok {
 		delete(resolved)
 		resolved = canonical
 	}
@@ -1209,7 +1310,7 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 		candidate := fmt.aprintf("%s.odin", resolved)
 		defer delete(candidate)
 		if file_readable(candidate) {
-			abs, ok := make_abs_path(candidate)
+			abs, ok := make_abs_path_cached(ctx, candidate)
 			if !ok {
 				return make_single_file_target(candidate)
 			}
@@ -1408,19 +1509,7 @@ skip_import_space :: proc(text: string, p_in: int) -> int #no_bounds_check {
 }
 
 // Scans top-level package import declarations without a full parse.
-@(private)
-meta_total: int
-@(private)
-meta_calls: int
-
-@(private)
-meta_dump :: proc() {
-	fmt.eprintfln("META: %d calls, %d bytes", meta_calls, meta_total)
-}
-
 scan_source_meta :: proc(text: string, names: ^[dynamic]string, type_names: ^[dynamic]string, value_names: ^[dynamic]string, imports: ^[dynamic]Scanned_Import) #no_bounds_check {
-	meta_calls += 1
-	meta_total += len(text)
 	n := len(text)
 	base := uintptr(raw_data(text))
 	pos := 0
@@ -1821,18 +1910,94 @@ file_readable :: proc(path: string) -> bool {
 	return true
 }
 
+// Prep_Result is the per-file output of the read+scan phase of
+// prepare_package_files: the file bytes, inclusion flag and the scanned
+// name/import lists (slices into the bytes, owned by Pending_File after
+// the serial phase adopts them).
 @(private)
+Prep_Result :: struct {
+	data:           []u8,
+	read_ok:        bool,
+	included:       bool,
+	scan_names:     [dynamic]string,
+	scan_type_names: [dynamic]string,
+	scan_value_names: [dynamic]string,
+	imports:        [dynamic]Scanned_Import,
+}
 
+@(private)
+prep_one_file :: proc(file_path: string, res: ^Prep_Result) {
+	data, read_ok := fast_read_file(file_path)
+	res.data = data
+	res.read_ok = read_ok
+	if !read_ok {
+		return
+	}
+	text := string(data)
+	if !build_directive_excludes(text) && !filename_suffix_excludes(file_path) {
+		res.included = true
+		scan_source_meta(text, &res.scan_names, &res.scan_type_names, &res.scan_value_names, &res.imports)
+	}
+}
+
+@(private)
 prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]string, parent_loc: ^File_Loc, pos: int, import_path: string) -> bool {
 	ctx.packages[idx].defined_names = make(map[string]bool)
 	ctx.packages[idx].type_names = make(map[string]bool)
 	ctx.packages[idx].value_names = make(map[string]bool)
 	ctx.packages[idx].import_parent_loc = parent_loc
 	ctx.packages[idx].import_parent_pos = pos
+	// Phase 1: read and scan every file. The per-file work is independent
+	// (pure functions of the path and bytes, disjoint result slots), so
+	// larger packages fan it out over the existing parse pool (no new
+	// threads per package; workers prioritize prep jobs while this thread
+	// waits at the barrier, and this thread helps drain the queue so a
+	// zero-worker pool still works). Buffers a worker allocates live in
+	// its arena, exactly like parsed files. The serial phase below adopts
+	// the results in the original file order, so all observable state
+	// (texts, locs, fingerprints, pending order) is identical to the
+	// serial loop. Small packages stay on this thread: queueing them
+	// would cost more than the reads it parallelizes.
+	results := make([]Prep_Result, len(paths))
+	defer delete(results)
+	pool := ctx.parse_pool
+	if len(paths) >= 8 && pool != nil {
+		pthread_mutex_lock(rawptr(&pool.mutex_storage))
+		for fi in 0 ..< len(paths) {
+			append_fast(&pool.prep_jobs, Prep_Task{file_path = paths[fi], res = &results[fi]})
+		}
+		pthread_cond_broadcast(rawptr(&pool.cond_storage))
+		for {
+			if pool.prep_done >= len(pool.prep_jobs) {
+				break
+			}
+			if pool.prep_next < len(pool.prep_jobs) {
+				task := pool.prep_jobs[pool.prep_next]
+				pool.prep_next += 1
+				pthread_mutex_unlock(rawptr(&pool.mutex_storage))
+				prep_one_file(task.file_path, task.res)
+				pthread_mutex_lock(rawptr(&pool.mutex_storage))
+				pool.prep_done += 1
+				pthread_cond_broadcast(rawptr(&pool.cond_storage))
+				continue
+			}
+			pthread_cond_wait(rawptr(&pool.cond_storage), rawptr(&pool.mutex_storage))
+		}
+		clear(&pool.prep_jobs)
+		pool.prep_next = 0
+		pool.prep_done = 0
+		pthread_mutex_unlock(rawptr(&pool.mutex_storage))
+	} else {
+		for fi in 0 ..< len(paths) {
+			prep_one_file(paths[fi], &results[fi])
+		}
+	}
+	// Phase 2 (serial, original order): adopt results, build locs and
+	// pending files, and accumulate the fingerprints.
 	for fi in 0 ..< len(paths) {
 		file_path := paths[fi]
-		data, read_ok := fast_read_file(file_path)
-		if !read_ok {
+		res := &results[fi]
+		if !res.read_ok {
 			add_at_loc(ctx, parent_loc, pos, "could not read imported file '%s'", import_path)
 			delete(file_path)
 			for rj in fi + 1 ..< len(paths) {
@@ -1840,6 +2005,7 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 			}
 			return false
 		}
+		data := res.data
 		if contains_map_bracket(data) {
 			ctx.packages[idx].needs_runtime = true
 			if !strings.contains(file_path, "/core/") && !strings.contains(file_path, "/base/") && !strings.contains(file_path, "/vendor/") {
@@ -1857,19 +2023,22 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 		pf: Pending_File
 		pf.loc = loc
 		pf.task_index = -1
-		if !build_directive_excludes(loc.text) && !filename_suffix_excludes(file_path) {
-			pf.included = true
-			scan_source_meta(loc.text, &pf.scan_names, &pf.scan_type_names, &pf.scan_value_names, &pf.imports)
-		}
+		pf.included = res.included
+		pf.scan_names = res.scan_names
+		pf.scan_type_names = res.scan_type_names
+		pf.scan_value_names = res.scan_value_names
+		pf.imports = res.imports
+		res.scan_names = nil
+		res.scan_type_names = nil
+		res.scan_value_names = nil
+		res.imports = nil
 		if ctx.do_fingerprint {
-			fingerprint_add_string(&ctx.fingerprint, loc.path)
 			flag: [1]u8
 			flag[0] = 1 if pf.included else 0
-			fingerprint_add_bytes(&ctx.fingerprint, flag[:])
-			fingerprint_add_bytes(&ctx.fingerprint, data)
-			fingerprint_add_string(&ctx.packages[idx].fp, loc.path)
-			fingerprint_add_bytes(&ctx.packages[idx].fp, flag[:])
-			fingerprint_add_bytes(&ctx.packages[idx].fp, data)
+			pkg_fp := &ctx.packages[idx].fp
+			fingerprint_add_bytes_both(&ctx.fingerprint, pkg_fp, transmute([]u8)loc.path)
+			fingerprint_add_bytes_both(&ctx.fingerprint, pkg_fp, flag[:])
+			fingerprint_add_bytes_both(&ctx.fingerprint, pkg_fp, data)
 		}
 		append_fast(&ctx.packages[idx].pending, pf)
 	}
@@ -2265,8 +2434,21 @@ parse_pool_worker_entry :: proc "c" (arg: rawptr) -> rawptr {
 	pool := cast(^Parse_Pool)arg
 	for {
 		pthread_mutex_lock(rawptr(&pool.mutex_storage))
-		for !pool.done && pool.next_job >= len(pool.jobs) {
+		for !pool.done && pool.prep_next >= len(pool.prep_jobs) && pool.next_job >= len(pool.jobs) {
 			pthread_cond_wait(rawptr(&pool.cond_storage), rawptr(&pool.mutex_storage))
+		}
+		if pool.prep_next < len(pool.prep_jobs) {
+			// Prep jobs come first: the discovering thread is blocked at
+			// the barrier waiting for them, while parse jobs keep.
+			ptask := pool.prep_jobs[pool.prep_next]
+			pool.prep_next += 1
+			pthread_mutex_unlock(rawptr(&pool.mutex_storage))
+			prep_one_file(ptask.file_path, ptask.res)
+			pthread_mutex_lock(rawptr(&pool.mutex_storage))
+			pool.prep_done += 1
+			pthread_cond_broadcast(rawptr(&pool.cond_storage))
+			pthread_mutex_unlock(rawptr(&pool.mutex_storage))
+			continue
 		}
 		if pool.abort || (pool.next_job >= len(pool.jobs) && pool.done) {
 			pthread_mutex_unlock(rawptr(&pool.mutex_storage))
