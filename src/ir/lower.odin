@@ -6407,7 +6407,7 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 }
 
 // lower_alloca lowers the user's intrinsics.alloca(size[, align]): a stack
-// object whose lifetime runs to procedure exit (M8.146). A constant size up
+// object whose lifetime runs to procedure exit (M8.149). A constant size up
 // to 1 MiB becomes a static frame slot at the requested alignment (the
 // direct emitter aligns to 16; when the source asks for more, the SSA frame
 // honors it); a runtime size (or an oversized constant) becomes the dynamic
