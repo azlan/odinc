@@ -245,6 +245,111 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// core:thread's Thread.flags is a bit_set[Thread_State; u8]
+		// driven by atomic_or (_start/_join/unix entry fell back in SSA
+		// selection, M8.137 census). Every RMW op plus load/store/CAS
+		// on that one-byte field, with a sentinel neighbour byte the
+		// narrowed lock operations must not touch. add/sub are integer
+		// RMWs on the storage byte (the direct emitter's xadd), so
+		// adding {.Started} to {.Started, .Joined} carries into .Done.
+		"atomic_bit_set_u8_thread",
+		`package main
+Thread_State :: enum u8 {
+	Started,
+	Done,
+	Joined,
+	Self_Cleanup,
+}
+T :: struct {
+	flags: bit_set[Thread_State; u8],
+	other: u8,
+}
+main :: proc() -> int {
+	t: T
+	t.other = 0xA5
+	old := atomic_or(&t.flags, {.Started})
+	if old != {} { return 1 }
+	if .Started not_in t.flags { return 2 }
+	old = atomic_or(&t.flags, {.Done, .Self_Cleanup})
+	if old != {.Started} { return 3 }
+	if .Joined in old { return 4 }
+	if t.flags != {.Started, .Done, .Self_Cleanup} { return 5 }
+	if .Joined in atomic_or(&t.flags, {.Joined}) { return 6 }
+	if t.flags != {.Started, .Done, .Joined, .Self_Cleanup} { return 7 }
+	old = atomic_and(&t.flags, {.Started, .Done})
+	if old != {.Started, .Done, .Joined, .Self_Cleanup} { return 8 }
+	if t.flags != {.Started, .Done} { return 9 }
+	old = atomic_xor(&t.flags, {.Done, .Joined})
+	if old != {.Started, .Done} || t.flags != {.Started, .Joined} { return 10 }
+	old = atomic_add(&t.flags, {.Started})
+	if old != {.Started, .Joined} || t.flags != {.Done, .Joined} { return 11 }
+	old = atomic_sub(&t.flags, {.Started})
+	if old != {.Done, .Joined} || t.flags != {.Started, .Joined} { return 12 }
+	old = atomic_exchange(&t.flags, {.Done})
+	if old != {.Started, .Joined} || t.flags != {.Done} { return 13 }
+	atomic_store(&t.flags, {.Joined})
+	if atomic_load(&t.flags) != {.Joined} { return 14 }
+	o, ok := atomic_compare_exchange_strong(&t.flags, {.Joined}, {.Started})
+	if !ok || o != {.Joined} || t.flags != {.Started} { return 15 }
+	o, ok = atomic_compare_exchange_strong(&t.flags, {.Joined}, {.Done})
+	if ok || o != {.Started} || t.flags != {.Started} { return 16 }
+	if t.other != 0xA5 { return 17 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// One-word bit sets at the remaining storage widths: explicit
+		// u16/u32/u64 backings and the implicit backing for 9 members
+		// (2 bytes). CAS on the 4-byte form, exchange on the 8-byte
+		// form, xchg/xor/and/or elsewhere; sentinel neighbours guard
+		// the narrowed lock operations at every width.
+		"atomic_bit_set_widths",
+		`package main
+S2 :: struct {
+	flags: bit_set[0..<9; u16],
+	other: u16,
+}
+S4 :: struct {
+	flags: bit_set[0..<32; u32],
+	other: u32,
+}
+S8 :: struct {
+	flags: bit_set[0..<40; u64],
+	other: u64,
+}
+main :: proc() -> int {
+	s2: S2
+	s2.other = 0xBEEF
+	o2 := atomic_or(&s2.flags, {0, 8})
+	if o2 != {} { return 1 }
+	if s2.flags != {0, 8} || s2.other != 0xBEEF { return 2 }
+	o2 = atomic_xor(&s2.flags, {0})
+	if o2 != {0, 8} || s2.flags != {8} { return 3 }
+	o2 = atomic_and(&s2.flags, {8})
+	if o2 != {8} || s2.flags != {8} { return 4 }
+	ix: bit_set[0..<9]
+	if atomic_exchange(&ix, {3}) != {} || ix != {3} { return 5 }
+
+	s4: S4
+	s4.other = 0xDEADBEEF
+	atomic_or(&s4.flags, {0, 31})
+	if s4.flags != {0, 31} || s4.other != 0xDEADBEEF { return 6 }
+	o4, ok4 := atomic_compare_exchange_strong(&s4.flags, {0, 31}, {1})
+	if !ok4 || o4 != {0, 31} || s4.flags != {1} || s4.other != 0xDEADBEEF { return 7 }
+	o4, ok4 = atomic_compare_exchange_strong(&s4.flags, {0, 31}, {2})
+	if ok4 || o4 != {1} || s4.flags != {1} { return 8 }
+
+	s8: S8
+	s8.other = 0x0123456789ABCDEF
+	atomic_or(&s8.flags, {39})
+	o8 := atomic_exchange(&s8.flags, {0})
+	if o8 != {39} || s8.flags != {0} || s8.other != 0x0123456789ABCDEF { return 9 }
+	return 42
+}`,
+		42,
+	},
+	{
 		"if_no_else",
 		`package main
 main :: proc() -> int {
