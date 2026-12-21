@@ -11542,6 +11542,19 @@ reach_collect_stmts :: proc(stmts: []^checked.Stmt, st: ^Reach_State) {
 	}
 }
 
+Template_Scan_State :: struct {
+	buckets:  map[string][dynamic]int,
+	suffixes: map[string]bool,
+	nested:   [dynamic]int,
+	indexed:  int,
+}
+
+Ast_Nested_State :: struct {
+	origins: map[string]bool,
+	file:    ^ast.File,
+	indexed: int,
+}
+
 Checker :: struct {
 	reach: ^Reach_State,
 	template_index: map[string]int,
@@ -11550,10 +11563,9 @@ Checker :: struct {
 	// Indexes built by ensure_template_scan_indexes (one watermark pass):
 	// templates by call_base_name(decl.name), nested templates with a
 	// parent proc, and every decl.name suffix after a '_' at position > 0.
-	template_base_buckets: map[string][dynamic]int,
-	template_scan_indexed: int,
-	nested_template_idxs: [dynamic]int,
-	template_suffixes: map[string]bool,
+	// Behind a shared pointer: scoped_expr_run copies the Checker by
+	// value, and a copied watermark would desync from the shared maps.
+	template_scan: ^Template_Scan_State,
 	group_by_name: map[string]int,
 	group_by_base: map[string]int,
 	program: ^checked.Program,
@@ -11619,11 +11631,10 @@ Checker :: struct {
 	// Nesting depth of instantiation bodies being checked: polymorphic
 	// nested constants only resolve under an instantiation's substitutions.
 	instantiation_depth: int,
-	// Original names of the nested procs in ast_nested_index_file, built
-	// lazily by ensure_ast_nested_origins (watermark ast_nested_indexed).
-	ast_nested_origins: map[string]bool,
-	ast_nested_index_file: ^ast.File,
-	ast_nested_indexed: int,
+	// Original names of the nested procs in the current ast_file, built
+	// lazily by ensure_ast_nested_origins. Shared pointer for the same
+	// Checker-copy reason as template_scan.
+	ast_nested: ^Ast_Nested_State,
 	// Nested type declarations of the main file, filtered once per check.
 	nested_simd_types: [dynamic]^ast.Simd_Decl,
 	nested_distincts:  [dynamic]^ast.Distinct_Decl,
@@ -12199,9 +12210,9 @@ proc_poly_param_is_runtime_aggregate :: proc(tt: ^types.Table, apd: ^ast.Proc, p
 	return false
 }
 
-// ensure_template_scan_indexes backfills the template_base_buckets /
-// nested_template_idxs / template_suffixes indexes up to the current
-// template count. Templates are only appended during a check and their
+// ensure_template_scan_indexes backfills the template_scan indexes
+// (base buckets, nested list, suffix set) up to the current template
+// count. Templates are only appended during a check and their
 // decl names are not renamed after registration (the same assumption
 // find_generic_template's index makes), so the watermark stays valid; a
 // shrunken template list rebuilds from scratch.
@@ -12209,47 +12220,57 @@ ensure_template_scan_indexes :: proc(c: ^Checker) {
 	if c.templates == nil {
 		return
 	}
-	if c.template_scan_indexed > len(c.templates^) {
-		for _, bucket in c.template_base_buckets {
+	st := c.template_scan
+	if st == nil {
+		st = new(Template_Scan_State)
+		c.template_scan = st
+	}
+	if st.indexed > len(c.templates^) {
+		for _, bucket in st.buckets {
 			delete(bucket)
 		}
-		clear(&c.template_base_buckets)
-		clear(&c.template_suffixes)
-		resize(&c.nested_template_idxs, 0)
-		c.template_scan_indexed = 0
+		clear(&st.buckets)
+		clear(&st.suffixes)
+		resize(&st.nested, 0)
+		st.indexed = 0
 	}
-	if c.template_base_buckets == nil {
-		c.template_base_buckets = make(map[string][dynamic]int, len(c.templates^) + 16)
-		c.template_suffixes = make(map[string]bool, len(c.templates^) + 16)
+	if st.buckets == nil {
+		st.buckets = make(map[string][dynamic]int, len(c.templates^) + 16)
+		st.suffixes = make(map[string]bool, len(c.templates^) + 16)
 	}
-	for ti in c.template_scan_indexed ..< len(c.templates^) {
+	for ti in st.indexed ..< len(c.templates^) {
 		dn := c.templates^[ti].decl.name
 		base := call_base_name(dn)
-		bucket, exists_b := c.template_base_buckets[base]
+		bucket, exists_b := st.buckets[base]
 		if !exists_b {
 			bucket = make([dynamic]int, 0, 4)
 		}
 		append_fast(&bucket, ti)
-		c.template_base_buckets[base] = bucket
+		st.buckets[base] = bucket
 		if is_nested_decl_name(dn) && c.templates^[ti].decl.parent_proc_name != "" {
-			append_fast(&c.nested_template_idxs, ti)
+			append_fast(&st.nested, ti)
 		}
 		for p in 1 ..< len(dn) {
 			if dn[p] == '_' {
-				c.template_suffixes[dn[p+1:]] = true
+				st.suffixes[dn[p+1:]] = true
 			}
 		}
 	}
-	c.template_scan_indexed = len(c.templates^)
+	st.indexed = len(c.templates^)
 }
 
 destroy_template_scan_indexes :: proc(c: ^Checker) {
-	for _, bucket in c.template_base_buckets {
+	st := c.template_scan
+	if st == nil {
+		return
+	}
+	for _, bucket in st.buckets {
 		delete(bucket)
 	}
-	if c.template_base_buckets != nil { delete(c.template_base_buckets) }
-	if c.template_suffixes != nil { delete(c.template_suffixes) }
-	delete(c.nested_template_idxs)
+	if st.buckets != nil { delete(st.buckets) }
+	if st.suffixes != nil { delete(st.suffixes) }
+	delete(st.nested)
+	free(st)
 }
 
 // template_has_suffix_arg reports whether some registered template name is
@@ -12260,7 +12281,7 @@ template_has_suffix_arg :: proc(c: ^Checker, an: string) -> bool {
 		return false
 	}
 	ensure_template_scan_indexes(c)
-	_, ok := c.template_suffixes[an]
+	_, ok := c.template_scan.suffixes[an]
 	return ok
 }
 
@@ -12393,7 +12414,7 @@ has_runtime_template_base :: proc(c: ^Checker, name: string) -> bool {
 	// `name` has no '$' here, so same_base_name against it requires
 	// call_base_name(decl.name) == name: scan only that bucket.
 	ensure_template_scan_indexes(c)
-	if bucket_ht, bok_ht := c.template_base_buckets[name]; bok_ht {
+	if bucket_ht, bok_ht := c.template_scan.buckets[name]; bok_ht {
 		for tidx_ht in bucket_ht {
 			tmpl_ht := &c.templates^[tidx_ht]
 			if tmpl_ht.decl.is_builtin_wrapper && same_base_name(tmpl_ht.decl.name, name) {
@@ -31273,12 +31294,14 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				// name requires the last segment to equal it). Scan
 				// only that bucket, applying the predicate verbatim.
 				ensure_template_scan_indexes(c)
-				if bucket_cd, bok_cd := c.template_base_buckets[e.name]; bok_cd {
-					for tidx2 in bucket_cd {
-						tdn := c.templates^[tidx2].decl.name
-						if tdn == e.name || (rp_cd != "" && len(tdn) > len(rp_cd) && tdn[:len(rp_cd)] == rp_cd && same_base_name(tdn, e.name)) || (c.templates^[tidx2].decl.is_builtin_wrapper && same_base_name(tdn, e.name)) {
-							append_fast(&cand_tidxs, tidx2)
-						}
+				bucket_cd: []int = nil
+				if c.template_scan != nil {
+					bucket_cd = c.template_scan.buckets[e.name][:]
+				}
+				for tidx2 in bucket_cd {
+					tdn := c.templates^[tidx2].decl.name
+					if tdn == e.name || (rp_cd != "" && len(tdn) > len(rp_cd) && tdn[:len(rp_cd)] == rp_cd && same_base_name(tdn, e.name)) || (c.templates^[tidx2].decl.is_builtin_wrapper && same_base_name(tdn, e.name)) {
+						append_fast(&cand_tidxs, tidx2)
 					}
 				}
 			}
@@ -31297,12 +31320,16 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			if c.procedure != nil {
 				best_nt := -1
 				best_nt_pos := -1
-				// nested_template_idxs holds exactly the templates the
+				// template_scan.nested holds exactly the templates the
 				// old scan kept (nested name, non-empty parent), in
 				// registration order, so the nearest-preceding pick
 				// below is unchanged.
 				ensure_template_scan_indexes(c)
-				for ti_nt in c.nested_template_idxs {
+				nested_nt: []int = nil
+				if c.template_scan != nil {
+					nested_nt = c.template_scan.nested[:]
+				}
+				for ti_nt in nested_nt {
 					t_nt := &c.templates^[ti_nt]
 					tdn_nt := t_nt.decl.name
 					if !nested_name_matches(tdn_nt, e.name) {
@@ -37887,7 +37914,7 @@ local_const_cycles_via_overrides :: proc(c: ^Checker, decl: ^ast.Const_Decl) -> 
 	return st.cyclic
 }
 
-// ensure_ast_nested_origins backfills c.ast_nested_origins (original names
+// ensure_ast_nested_origins backfills ast_nested.origins (original names
 // of nested procs in c.ast_file) up to the file's current proc count. File
 // proc lists are compacted before body checking and only appended to
 // afterwards, so the watermark (keyed by file pointer) stays valid.
@@ -37896,27 +37923,37 @@ ensure_ast_nested_origins :: proc(c: ^Checker) {
 	if file == nil {
 		return
 	}
-	if c.ast_nested_index_file != file || c.ast_nested_indexed > len(file.procs) {
-		if c.ast_nested_origins != nil {
-			clear(&c.ast_nested_origins)
+	st := c.ast_nested
+	if st == nil {
+		st = new(Ast_Nested_State)
+		c.ast_nested = st
+	}
+	if st.file != file || st.indexed > len(file.procs) {
+		if st.origins != nil {
+			clear(&st.origins)
 		}
-		c.ast_nested_index_file = file
-		c.ast_nested_indexed = 0
+		st.file = file
+		st.indexed = 0
 	}
-	if c.ast_nested_origins == nil {
-		c.ast_nested_origins = make(map[string]bool, len(file.procs) + 16)
+	if st.origins == nil {
+		st.origins = make(map[string]bool, len(file.procs) + 16)
 	}
-	for pi in c.ast_nested_indexed ..< len(file.procs) {
+	for pi in st.indexed ..< len(file.procs) {
 		pd := &file.procs[pi]
 		if is_nested_decl_name(pd.name) {
-			c.ast_nested_origins[nested_decl_orig_name(pd.name)] = true
+			st.origins[nested_decl_orig_name(pd.name)] = true
 		}
 	}
-	c.ast_nested_indexed = len(file.procs)
+	st.indexed = len(file.procs)
 }
 
 destroy_ast_nested_origins :: proc(c: ^Checker) {
-	if c.ast_nested_origins != nil { delete(c.ast_nested_origins) }
+	st := c.ast_nested
+	if st == nil {
+		return
+	}
+	if st.origins != nil { delete(st.origins) }
+	free(st)
 }
 
 // force_local_const_entry resolves one visited local constant declaration
@@ -37962,7 +37999,7 @@ force_local_const_entry :: proc(c: ^Checker, name: string, pos: int) -> bool {
 		// A forward reference to a nested procedure declared later in the
 		// same body was not rewritten to its hoisted name.
 		ensure_ast_nested_origins(c)
-		if c.ast_nested_origins[expr.name] {
+		if c.ast_nested.origins[expr.name] {
 			return true
 		}
 	}
