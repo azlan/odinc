@@ -3675,7 +3675,9 @@ lower_or_else :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 // for the or_* form: the trailing result is the error, consumed by the check
 // itself, so it may be any type lower_error_ok_cond understands (a union
 // included - it is read through a pointer to the result buffer). Every other
-// result becomes a value, so it keeps the strict check.
+// result becomes a value, so it keeps the strict check - widened to the
+// memory-object class, which slot_value hands out as the address of its
+// buffer slot (a wide bit set or any other aggregate result).
 @(private)
 allows_or_multi_return :: proc(l: ^Lowerer, rets: []types.ID) -> bool {
 	if len(rets) == 0 {
@@ -3687,7 +3689,7 @@ allows_or_multi_return :: proc(l: ^Lowerer, rets: []types.ID) -> bool {
 			continue
 		}
 		#partial switch value_class(l.tt, rt) {
-		case .Int, .Float, .Pair_Int, .Pair_Float:
+		case .Int, .Float, .Pair_Int, .Pair_Float, .Mem:
 		case:
 			return false
 		}
