@@ -8406,11 +8406,18 @@ convert_value :: proc(l: ^Lowerer, v: Value_ID, from, to: types.ID) -> Value_ID 
 	}
 	if is_float_scalar(fk) && types.is_integer(l.tt, to) {
 		// Float to integer, like lower_conversion: the target's signedness
-		// picks the truncating conversion.
+		// picks the truncating conversion. 128-bit targets expand to the
+		// exact word sequence (lower_i128conv.odin).
+		if conv128_is_i128(l, to) {
+			return conv128_from_float(l, v, from, to)
+		}
 		return convert(&l.b, types.is_signed_integer(l.tt, to) ? .FPToSI : .FPToUI, to, v)
 	}
 	if is_float_scalar(tk) && types.is_integer(l.tt, from) {
 		// Integer to float: signed sources sign-extend, unsigned zero-extend.
+		if conv128_is_i128(l, from) {
+			return conv128_to_float(l, v, from, to)
+		}
 		return convert(&l.b, types.is_signed_integer(l.tt, from) ? .SIToFP : .UIToFP, to, v)
 	}
 	lower_failf(l, "incompatible operand types (%s -> %s)", types.name_of(l.tt, from), types.name_of(l.tt, to))
@@ -13152,6 +13159,9 @@ lower_f16_conversion :: proc(l: ^Lowerer, src, dst: types.ID, x: Value_ID) -> Va
 			return convert(&l.b, .FPExt, dst, x32)
 		}
 		if types.is_integer(l.tt, dst) {
+			if conv128_is_i128(l, dst) {
+				return conv128_from_float(l, x32, types.F32, dst)
+			}
 			return convert(&l.b, types.is_signed_integer(l.tt, dst) ? .FPToSI : .FPToUI, dst, x32)
 		}
 		lower_failf(l, "unsupported f16 conversion (%s -> %s)", types.name_of(l.tt, src), types.name_of(l.tt, dst))
@@ -13160,6 +13170,9 @@ lower_f16_conversion :: proc(l: ^Lowerer, src, dst: types.ID, x: Value_ID) -> Va
 	x32 := x
 	if sk == .F64 {
 		x32 = convert(&l.b, .FPTrunc, types.F32, x)
+	} else if conv128_is_i128(l, src) {
+		// The direct emitter goes i128 -> f64 -> f32 -> f16 bits.
+		x32 = conv128_to_float(l, x, src, types.F32)
 	} else if types.is_integer(l.tt, src) {
 		x32 = convert(&l.b, types.is_signed_integer(l.tt, src) ? .SIToFP : .UIToFP, types.F32, x)
 	}
@@ -13341,6 +13354,9 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return convert(&l.b, .Bitcast, dst, x)
 		}
 		if is_int_rep(l.tt, dst) {
+			if conv128_is_i128(l, dst) {
+				return conv128_from_float(l, x, src, dst)
+			}
 			if types.is_signed_integer(l.tt, dst) {
 				return convert(&l.b, .FPToSI, dst, x)
 			}
@@ -13350,6 +13366,9 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return INVALID_VALUE
 	}
 	if is_float_scalar(dk) {
+		if conv128_is_i128(l, src) {
+			return conv128_to_float(l, x, src, dst)
+		}
 		if types.is_signed_integer(l.tt, src) {
 			return convert(&l.b, .SIToFP, dst, x)
 		}

@@ -841,6 +841,16 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 			// One XMM word retyped: keep both halves.
 			return Reg{class = .Vec128, i = src.i, i2 = src.i2}, true
 		}
+		dst_cls := value_class(tt, inst.type)
+		if (src.class == .Pair_Int || src.class == .Pair_Float) && (dst_cls == .Pair_Int || dst_cls == .Pair_Float) {
+			// A 2-word reinterpretation (i128 <-> u128, ...) keeps both
+			// words, reinterpreting the bit patterns across classes.
+			lo_i := src.class == .Pair_Int ? src.i : transmute(u64)src.f
+			hi_i := src.class == .Pair_Int ? src.i2 : transmute(u64)src.f2
+			lo_f := src.class == .Pair_Float ? src.f : transmute(f64)src.i
+			hi_f := src.class == .Pair_Float ? src.f2 : transmute(f64)src.i2
+			return Reg{class = dst_cls, i = lo_i, i2 = hi_i, f = lo_f, f2 = hi_f}, true
+		}
 		return Reg{class = value_class(tt, inst.type), i = src.i}, true
 	case .Syscall:
 		// Only the mmap the C-varargs block allocation uses: hand out zeroed
