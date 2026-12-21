@@ -10280,3 +10280,105 @@ valgrind only sees the arena chunks (as `possibly lost`), so it cannot say
 whether the 25 bytes are still live. It is a bookkeeping leak in
 `get_completion_list`'s SSA code, not a crash and not a wrong result; more
 bisection inside that procedure is needed to find the missed free.
+## M8.184 (tentative) complex64 negation (encoder panic), complex64 equality, matrix negation over complex lanes
+
+**Shapes before -> after** (this worktree, `ODINC_DEBUG_SSA=1`):
+
+| shape | before | after |
+| --- | --- | --- |
+| `-z` complex64 scalar | **PANIC**: `ssa: invalid GP operand` (encoder) | SSA-emitted (packed sign flip) |
+| `-z` complex128 scalar | SSA-emitted (pair `FNeg` per word) | unchanged |
+| `z == w`, `z != w` complex64 | `ssa lower failed: main (comparison of complex64 values)` | SSA-emitted (component IEEE compare) |
+| complex64 field in a struct/array compared with `==` | same decline through the deep-equality walk | SSA-emitted |
+| `-M` matrix[.,.]complex64 | `negation of matrix with unsupported element type complex64` | SSA-emitted (`0 - a` per component) |
+| `-M` matrix[.,.]complex128 | `negation of matrix with unsupported element type complex128` | SSA-emitted |
+| `-M` matrix complex64/128, direct emitter | wrong (complex64 sign-flips every lane; complex128 flips only the low f32 half of each f64) | oracle-matching |
+
+**Root causes.**
+
+1. *The panic.* `lower_unary`'s `.Neg` had no complex64 arm, so a complex64
+   (value class `.Float`: one packed XMM word) fell through to the integer
+   `Neg` IR op. The MIR `.Neg` encoder is GP-only (`enc_load_gp` / `neg_r64`);
+   given an XMM-class operand it hit the `panic("ssa: invalid GP operand")`
+   arm. A hard bug: the encoder must never be handed an unencodable shape.
+2. *complex64 equality* had no lowering at all: the `Complex64` comparison
+   case in `lower_binary` declined, and the deep-equality walkers declined a
+   complex64 field before loading it.
+3. *Matrix negation*: `lower_matrix_neg`'s element gate had no 8-byte complex
+   arm. The direct emitter's aggregate negation loop is typed on
+   `elem_kind == .F64`, so complex lanes fell into the raw 4-byte f32 chunk
+   loop - a sign flip per packed half for complex64 (diverging from the
+   reference on signed zeros and signaling NaNs) and plain corruption for
+   complex128 (the low mantissa half of every f64 flipped).
+
+**Reference semantics probed first** (oracle, bit patterns printed by
+`transmute`):
+
+- Scalar `-z` is a **sign flip** of both components: `-(+0,+0)` is `(-0,-0)`,
+  the sNaN `(0x7fa00001, 0x7fa00002)` negates to `(0xffa00001, 0xffa00002)`
+  (payload kept, sign toggled). The direct emitter already matched.
+- A **matrix lane** negates as `0 - a` per component, for every float lane
+  type: a `+0` lane becomes `+0`, `-0` becomes `+0`, and a sNaN lane quiets to
+  `0x7fe0...` (payload and sign of the NaN kept). Arrays are not part of this
+  path - the checker expands `-array` into scalar element negations (the SSA
+  dump shows no aggregate decline for them and the result is a sign flip) -
+  so scalar, array and matrix negation genuinely differ in the reference.
+- Equality compares components as IEEE floats: NaN never equals (even with
+  equal payloads), `+0` equals `-0`, and either component mismatching makes
+  the values unequal. Probe corpus: `nan==nan` false, `+0==-0` true,
+  equal/differing components, NaN in one component only.
+
+**Fix.**
+
+- `src/ir/lower.odin`, `lower_unary` `.Neg`: a 8-byte complex64 (complex32 is
+  handled above) lowers to a packed sign flip - `bitcast u64`, `xor
+  0x8000_0000_8000_0000`, `bitcast` back - matching the oracle and the direct
+  emitter, and keeping signed zeros and NaN payloads. complex128 already went
+  through the pair `FNeg` path (a sign flip per f64 word).
+- `lower_complex_eq_value`: component-wise `FCmp Eq` on both halves and an
+  `And`; complex32's f16 halves keep the precise M8.164 decline. Wired into
+  `lower_binary`'s `Complex64` comparison case, `lower_eq_value_check` (fields
+  of aggregates) and `lower_eq_scalar_check`; `lower_eq_addr_check_inner` no
+  longer declines complex64 before loading, so the generic load-and-compare
+  path handles it.
+- `lower_matrix_neg`: 8-byte complex lanes negate through `lower_complex_neg`
+  (`0 - a` per component, the zero as the subtraction's first operand, exactly
+  like the M8.173 complex32 arm).
+- Direct emitter (`module_emit.odin`): a Matrix-only complex64/128 arm in the
+  aggregate negation loop does `0 - a` per f32/f64 component; the complex32
+  arm above is unchanged, and array negation does not reach this code.
+- Defensive selector guard (`ssa_select.odin`, `sel_un`): the GP-only unary
+  ops (`.Neg`, `.Not`, `.Clz`, `.Ctz`, `.Popcnt`, `.Bswap`) decline a
+  Float-class operand with `integer unary operation on a float value (...)`
+  instead of reaching the encoder. Correct-or-decline, never panic.
+
+**Bit-exactness** (three-way oracle/direct/SSA differential on the compiled
+binaries, plus the PAIR case under `-ssa-regalloc:linear|spill` x passes
+on/off): scalar negation of both widths over `+0`/`-0` combinations, `inf`,
+sNaN and qNaN payloads with both signs, normals; matrix negation over
+complex64/complex128 with signed zeros, sNaN lanes and a distinct element
+type; equality over NaN/NaN, `+0`/`-0`, equal and differing components, a
+real-only match with different NaN payloads in the imaginary part, for both
+widths, plus struct and array deep equality. Before the change, direct
+diverged on every matrix complex128 lane and on signed-zero/sNaN complex64
+lanes, and SSA panicked or declined; after, oracle == direct == SSA on every
+line.
+
+**Regression coverage** (`src/ir/lower_test.odin`): INTERP case
+`complex64_neg_eq` (scalar sign-flip patterns and the equality edges through
+the interpreter); PAIR case `complex64_neg_eq_pair` (17 negation assertions -
+scalar both widths, matrix both widths, distinct element type, and array
+discriminators pinning that arrays keep sign-flipping while matrix lanes use
+`0 - a` - and 11 equality assertions); `test_complex64_neg_eq_emitted` builds
+with `ODINC_DEBUG_SSA=1` and asserts `neg64_probe`, `eq64_probe`,
+`neg128_probe`, `eq128_probe`, `mat64_probe` and `mat128_probe` are really
+SSA-emitted under both allocators, exit 42.
+
+**Remaining declines.** complex32 equality keeps its precise decline
+(unchanged). Pre-existing, observed while probing and left alone: matrix
+negation of *f16/f32/f64* lanes also sign-flips in direct and SSA where the
+reference does `0 - a` (not a complex shape).
+
+**Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
+`ODINC_BIN` set, `ODIN_TEST_THREADS=2`): `odin test src/ir` 54/54 and
+`odin test src/backend/x64` 115/115.
