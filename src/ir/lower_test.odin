@@ -5665,6 +5665,103 @@ main :: proc() -> int {
 	}
 }
 
+// test_matrix_complex64_emitted pins M8.176: matrix arithmetic over 8-byte
+// complex lanes (complex64/complex128) is SSA-emitted, not fallen back at the
+// element gate - matmul, elementwise add/sub, scalar products, hadamard and
+// conjugate, under both allocators.
+@(test)
+test_matrix_complex64_emitted :: proc(t: ^testing.T) {
+	odinc := os.get_env("ODINC_BIN", context.allocator)
+	if odinc == "" {
+		return
+	}
+	defer delete(odinc)
+	if !os.exists(odinc) {
+		return
+	}
+	text := `package main
+import "base:intrinsics"
+mk64 :: proc(re, im: u32) -> complex64 { return transmute(complex64)((u64(im) << 32) | u64(re)) }
+bits64 :: proc(c: complex64) -> u64 { return transmute(u64)c }
+mk128 :: proc(re, im: u64) -> complex128 { return transmute(complex128)([2]u64{re, im}) }
+bits128 :: proc(c: complex128) -> [2]u64 { return transmute([2]u64)c }
+
+matrix64_probe :: #force_no_inline proc() -> complex64 {
+	A : matrix[2,2]complex64
+	A[0,0]=mk64(0x3fc00000,0x40100000); A[0,1]=mk64(0xc0000000,0x40000000); A[1,0]=mk64(0x00000000,0x80000000); A[1,1]=mk64(0x7f800000,0x3f800000)
+	B : matrix[2,2]complex64
+	B[0,0]=mk64(0x40000000,0xc0000000); B[0,1]=mk64(0xbf800000,0x3f000000); B[1,0]=mk64(0x3f800000,0x00000000); B[1,1]=mk64(0x00000000,0x80000000)
+	m := A*B + A - B
+	s := m * 2 + A * complex64(2)
+	h := intrinsics.hadamard_product(A, B)
+	cj := conj(A)
+	return s[0,0] + s[1,1] + h[0,0] + cj[1,0]
+}
+
+matrix128_probe :: #force_no_inline proc() -> complex128 {
+	A : matrix[2,2]complex128
+	A[0,0]=mk128(0x3ff8000000000000,0x4002000000000000); A[0,1]=mk128(0xc000000000000000,0x4000000000000000)
+	A[1,0]=mk128(0x0000000000000000,0x8000000000000000); A[1,1]=mk128(0x7ff0000000000000,0x3ff0000000000000)
+	B : matrix[2,2]complex128
+	B[0,0]=mk128(0x4000000000000000,0xc000000000000000); B[0,1]=mk128(0xbff0000000000000,0x3fe0000000000000)
+	B[1,0]=mk128(0x3ff0000000000000,0x0000000000000000); B[1,1]=mk128(0x0000000000000000,0x8000000000000000)
+	m := A*B + A - B
+	s := m + 1
+	h := intrinsics.hadamard_product(A, B)
+	cj := conj(A)
+	return s[0,0] + s[1,1] + h[0,0] + cj[1,0]
+}
+
+main :: proc() -> int {
+	if bits64(matrix64_probe()) == 0 { return 1 }
+	z: [2]u64
+	if bits128(matrix128_probe()) == z { return 2 }
+	return 42
+}`
+	base_root, tmp_err := os.temp_directory(context.allocator)
+	if tmp_err != nil {
+		testing.expect(t, false, "no temp directory")
+		return
+	}
+	defer delete(base_root)
+	dir := fmt.aprintf("%s/odinc_m64_%d", base_root, os.get_pid())
+	defer delete(dir)
+	defer os.remove_all(dir)
+	if dir_err := os.make_directory_all(dir); dir_err != nil {
+		testing.expect(t, false, "cannot create temp dir")
+		return
+	}
+	src_path := fmt.aprintf("%s/main.odin", dir)
+	defer delete(src_path)
+	if write_err := os.write_entire_file(src_path, transmute([]u8)text); write_err != nil {
+		testing.expect(t, false, "cannot write source")
+		return
+	}
+	debug_env := []string{"ODINC_DEBUG_SSA=1", "ODINC_DEBUG_SSA_VERIFY=1", "ODINC_DEBUG_IR_VERIFY=1"}
+	for ra in ([2]string{"linear", "spill"}) {
+		bin_path := fmt.aprintf("%s/main_%s", dir, ra)
+		defer delete(bin_path)
+		ra_flag := fmt.aprintf("-ssa-regalloc:%s", ra)
+		defer delete(ra_flag)
+		args := []string{odinc, "build", src_path, "-o", bin_path, "-backend:ssa", ra_flag, "-no-cache", "-show-timings"}
+		exit, out, err_out, ok := run_command_env(args, debug_env)
+		defer delete(out)
+		defer delete(err_out)
+		if !ok || exit != 0 {
+			testing.expectf(t, false, "odinc build -backend:ssa (%s) failed (%d): %s", ra, exit, err_out)
+			continue
+		}
+		log := string(err_out)
+		for want in ([3]string{"matrix64_probe", "matrix128_probe", "main"}) {
+			testing.expectf(t, ssa_emitted(log, want), "%s was not SSA-emitted (%s)", want, ra)
+		}
+		run_exit, run_out, run_err, run_ok := run_command([]string{bin_path})
+		defer delete(run_out)
+		defer delete(run_err)
+		testing.expectf(t, run_ok && run_exit == 42, "program exit %d, want 42 (%s)", run_exit, ra)
+	}
+}
+
 // test_contextless_own_context_ssa pins M8.168: a contextless procedure
 // that materializes its own context (`context = runtime.default_context()`,
 // including a `proc "c"` thread entry and `__odinc_global_init`) has a
@@ -10326,6 +10423,227 @@ matrix32_probe :: #force_no_inline proc() -> int {
 
 main :: proc() -> int {
 	if r := matrix32_probe(); r != 0 { return r }
+	return 42
+}`,
+	},
+	{
+		// Matrix-of-complex64/128 arithmetic (M8.176): 8-byte complex lanes
+		// lower natively in SSA instead of falling back at the element gate.
+		// Matmul mirrors the direct emitter's sequential accumulation
+		// (acc = acc + prod per component, imaginary product order
+		// (a_im*b_re) + (a_re*b_im)); elementwise add/sub and the
+		// hadamard/outer product use its per-component sequences. Covers
+		// 2x2 and 3x3 products, matrix*vector and vector*matrix, scalar
+		// add/sub/mul on both sides (untyped literals included: the direct
+		// emitter treats them elementwise for 8-byte lanes, unlike the
+		// reference's diagonal rule), compound assignment, #row_major
+		// layouts, distinct element types, conjugate, and NaN/inf lanes -
+		// the NaN cases pin the exact operand order of the product and
+		// accumulation. NA/NB have different NaN payloads in every part so
+		// a swapped operand shows up as a wrong bit pattern. The probe is
+		// #force_no_inline so this exercises the SSA matrix lowering.
+		"complex64_matrix_pair",
+		`package main
+
+import "base:intrinsics"
+
+bits64 :: proc(c: complex64) -> u64 { return transmute(u64)c }
+bits128 :: proc(c: complex128) -> [2]u64 { return transmute([2]u64)c }
+mk64 :: proc(re, im: u32) -> complex64 { return transmute(complex64)((u64(im) << 32) | u64(re)) }
+mk128 :: proc(re, im: u64) -> complex128 { return transmute(complex128)([2]u64{re, im}) }
+
+v2_is :: proc(got: [2]u64, want: [2]u64) -> bool { return got == want }
+v4_is :: proc(got: [4]u64, want: [4]u64) -> bool { return got == want }
+
+m64_is :: proc(m: matrix[2, 2]complex64, want: [4]u64) -> bool {
+	return [4]u64{bits64(m[0, 0]), bits64(m[0, 1]), bits64(m[1, 0]), bits64(m[1, 1])} == want
+}
+
+m128_is :: proc(m: matrix[2, 2]complex128, want: [8]u64) -> bool {
+	return [8]u64{
+		bits128(m[0, 0])[0], bits128(m[0, 0])[1],
+		bits128(m[0, 1])[0], bits128(m[0, 1])[1],
+		bits128(m[1, 0])[0], bits128(m[1, 0])[1],
+		bits128(m[1, 1])[0], bits128(m[1, 1])[1],
+	} == want
+}
+
+matrix_complex_probe :: #force_no_inline proc() -> int {
+	// --- complex64 2x2 ---
+	A : matrix[2, 2]complex64
+	A[0, 0] = mk64(0x3fc00000, 0x40100000) // 1.5 + 2.25i
+	A[0, 1] = mk64(0xc0000000, 0x40000000) // -2 + 2i
+	A[1, 0] = mk64(0x00000000, 0x80000000) // +0 - 0i
+	A[1, 1] = mk64(0x7f800000, 0x3f800000) // +inf + 1i
+	B : matrix[2, 2]complex64
+	B[0, 0] = mk64(0x40000000, 0xc0000000) // 2 - 2i
+	B[0, 1] = mk64(0xbf800000, 0x3f000000) // -1 + 0.5i
+	B[1, 0] = mk64(0x3f800000, 0x00000000) // 1 + 0i
+	B[1, 1] = mk64(0x00000000, 0x80000000) // +0 - 0i
+	if m64_is(A, [4]u64{0x401000003fc00000, 0x40000000c0000000, 0x8000000000000000, 0x3f8000007f800000}) == false { return 1 }
+	if m64_is(B, [4]u64{0xc000000040000000, 0x3f000000bf800000, 0x000000003f800000, 0x8000000000000000}) == false { return 2 }
+	if m64_is(A * B, [4]u64{0x4060000040b00000, 0xbfc00000c0280000, 0xffc000007f800000, 0xffc00000ffc00000}) == false { return 3 }
+	if m64_is(A + B, [4]u64{0x3e80000040600000, 0x40200000c0400000, 0x000000003f800000, 0x3f8000007f800000}) == false { return 4 }
+	if m64_is(A - B, [4]u64{0x40880000bf000000, 0x3fc00000bf800000, 0x80000000bf800000, 0x3f8000007f800000}) == false { return 5 }
+	if m64_is(B - A, [4]u64{0xc08800003f000000, 0xbfc000003f800000, 0x000000003f800000, 0xbf800000ff800000}) == false { return 6 }
+	if m64_is(A * 2, [4]u64{0x4090000040400000, 0x40800000c0800000, 0x0000000000000000, 0xffc000007f800000}) == false { return 7 }
+	if m64_is(2 * A, [4]u64{0x4090000040400000, 0x40800000c0800000, 0x0000000000000000, 0xffc000007f800000}) == false { return 8 }
+	if m64_is(A * 2.0, [4]u64{0x4090000040400000, 0x40800000c0800000, 0x0000000000000000, 0xffc000007f800000}) == false { return 9 }
+	if m64_is(A + 1, [4]u64{0x4010000040200000, 0x40000000c0000000, 0x0000000000000000, 0x3f8000007f800000}) == false { return 10 }
+	if m64_is(1 - A, [4]u64{0xc0100000bf000000, 0xc000000040000000, 0x0000000000000000, 0xbf800000ff800000}) == false { return 11 }
+	if m64_is(A - 1, [4]u64{0x401000003f000000, 0x40000000c0000000, 0x8000000000000000, 0x3f8000007f800000}) == false { return 12 }
+	if m64_is(conj(A), [4]u64{0xc01000003fc00000, 0xc0000000c0000000, 0x0000000000000000, 0xbf8000007f800000}) == false { return 13 }
+	if m64_is(intrinsics.hadamard_product(A, B), [4]u64{0x3fc0000040f00000, 0xc04000003f800000, 0x0000000000000000, 0xffc00000ffc00000}) == false { return 14 }
+	va : [2]complex64
+	va[0] = mk64(0x3fc00000, 0x40100000)
+	va[1] = mk64(0x00000000, 0x80000000)
+	vb : [2]complex64
+	vb[0] = mk64(0x40000000, 0xc0000000)
+	vb[1] = mk64(0xbf800000, 0x3f000000)
+	if m64_is(intrinsics.outer_product(va, vb), [4]u64{0x3fc0000040f00000, 0xbfc00000c0280000, 0x8000000000000000, 0x0000000000000000}) == false { return 15 }
+	mv := A * va
+	if v2_is([2]u64{bits64(mv[0]), bits64(mv[1])}, [2]u64{0x40d80000c0340000, 0xffc00000ffc00000}) == false { return 16 }
+	vm := va * A
+	if v2_is([2]u64{bits64(vm[0]), bits64(vm[1])}, [2]u64{0x40d80000c0340000, 0xffc00000ffc00000}) == false { return 17 }
+	C := A
+	C *= B
+	if m64_is(C, [4]u64{0x4060000040b00000, 0xbfc00000c0280000, 0xffc000007f800000, 0xffc00000ffc00000}) == false { return 18 }
+	C = A
+	C += B
+	if m64_is(C, [4]u64{0x3e80000040600000, 0x40200000c0400000, 0x000000003f800000, 0x3f8000007f800000}) == false { return 19 }
+	C = A
+	C -= B
+	if m64_is(C, [4]u64{0x40880000bf000000, 0x3fc00000bf800000, 0x80000000bf800000, 0x3f8000007f800000}) == false { return 20 }
+	C = A
+	C *= 2
+	if m64_is(C, [4]u64{0x4090000040400000, 0x40800000c0800000, 0x0000000000000000, 0xffc000007f800000}) == false { return 21 }
+	// NaN payloads: both operands NaN with different payloads.
+	NA : matrix[2, 2]complex64
+	NA[0, 0] = mk64(0x7fc00001, 0x7fc00002)
+	NA[0, 1] = mk64(0x7fc00003, 0x7fc00004)
+	NA[1, 0] = mk64(0xffc00005, 0x7fc00006)
+	NA[1, 1] = mk64(0x7fc00007, 0xffc00008)
+	NB : matrix[2, 2]complex64
+	NB[0, 0] = mk64(0x7fc00011, 0x7fc00012)
+	NB[0, 1] = mk64(0x7fc00013, 0x7fc00014)
+	NB[1, 0] = mk64(0x7fc00015, 0x7fc00016)
+	NB[1, 1] = mk64(0x7fc00017, 0xffc00018)
+	if m64_is(NA * NB, [4]u64{0x7fc000027fc00001, 0x7fc000027fc00001, 0x7fc00006ffc00005, 0x7fc00006ffc00005}) == false { return 22 }
+	if m64_is(NA + NB, [4]u64{0x7fc000027fc00001, 0x7fc000047fc00003, 0x7fc00006ffc00005, 0xffc000087fc00007}) == false { return 23 }
+	if m64_is(intrinsics.hadamard_product(NA, NB), [4]u64{0x7fc000017fc00001, 0x7fc000037fc00003, 0xffc00005ffc00005, 0x7fc000077fc00007}) == false { return 24 }
+	if m64_is(NA * 2, [4]u64{0x7fc000017fc00001, 0x7fc000037fc00003, 0xffc00005ffc00005, 0x7fc000077fc00007}) == false { return 25 }
+
+	// --- complex64 non-square ---
+	A23 : matrix[2, 3]complex64
+	for i in 0 ..< 2 { for j in 0 ..< 3 { A23[i, j] = mk64(u32(0x3f800000 + i * 0x100000 + j * 0x10000), u32(0x40000000 - j * 0x100000)) } }
+	B32 : matrix[3, 2]complex64
+	for i in 0 ..< 3 { for j in 0 ..< 2 { B32[i, j] = mk64(u32(0xbf800000 + i * 0x20000), u32(0x3f000000 + j * 0x40000)) } }
+	Q := A23 * B32
+	if v4_is([4]u64{bits64(Q[0, 0]), bits64(Q[0, 1]), bits64(Q[1, 0]), bits64(Q[1, 1])}, [4]u64{0xc0865000c0bc4500, 0xc084cd00c0bf1500, 0xc0805000c0c87500, 0xc07d3a00c0cb4500}) == false { return 1 }
+	// row-major
+	RA : #row_major matrix[2, 2]complex64
+	RA[0, 0] = A[0, 0]; RA[0, 1] = A[0, 1]; RA[1, 0] = A[1, 0]; RA[1, 1] = A[1, 1]
+	RB : #row_major matrix[2, 2]complex64
+	RB[0, 0] = B[0, 0]; RB[0, 1] = B[0, 1]; RB[1, 0] = B[1, 0]; RB[1, 1] = B[1, 1]
+	RP := RA * RB
+	if v4_is([4]u64{bits64(RP[0, 0]), bits64(RP[0, 1]), bits64(RP[1, 0]), bits64(RP[1, 1])}, [4]u64{0x4060000040b00000, 0xbfc00000c0280000, 0xffc000007f800000, 0xffc00000ffc00000}) == false { return 1 }
+	RS := RA + RB
+	if v4_is([4]u64{bits64(RS[0, 0]), bits64(RS[0, 1]), bits64(RS[1, 0]), bits64(RS[1, 1])}, [4]u64{0x3e80000040600000, 0x40200000c0400000, 0x000000003f800000, 0x3f8000007f800000}) == false { return 1 }
+	// distinct
+	C64 :: distinct complex64
+	DA : matrix[2, 2]C64
+	DA[0, 0] = C64(A[0, 0]); DA[0, 1] = C64(A[0, 1]); DA[1, 0] = C64(A[1, 0]); DA[1, 1] = C64(A[1, 1])
+	DB : matrix[2, 2]C64
+	DB[0, 0] = C64(B[0, 0]); DB[0, 1] = C64(B[0, 1]); DB[1, 0] = C64(B[1, 0]); DB[1, 1] = C64(B[1, 1])
+	DP := DA * DB
+	if v4_is([4]u64{transmute(u64)DP[0, 0], transmute(u64)DP[0, 1], transmute(u64)DP[1, 0], transmute(u64)DP[1, 1]}, [4]u64{0x4060000040b00000, 0xbfc00000c0280000, 0xffc000007f800000, 0xffc00000ffc00000}) == false { return 1 }
+
+	// --- complex128 2x2 ---
+	A8 : matrix[2, 2]complex128
+	A8[0, 0] = mk128(0x3ff8000000000000, 0x4002000000000000)
+	A8[0, 1] = mk128(0xc000000000000000, 0x4000000000000000)
+	A8[1, 0] = mk128(0x0000000000000000, 0x8000000000000000)
+	A8[1, 1] = mk128(0x7ff0000000000000, 0x3ff0000000000000)
+	B8 : matrix[2, 2]complex128
+	B8[0, 0] = mk128(0x4000000000000000, 0xc000000000000000)
+	B8[0, 1] = mk128(0xbff0000000000000, 0x3fe0000000000000)
+	B8[1, 0] = mk128(0x3ff0000000000000, 0x0000000000000000)
+	B8[1, 1] = mk128(0x0000000000000000, 0x8000000000000000)
+	if m128_is(A8, [8]u64{0x3ff8000000000000, 0x4002000000000000, 0xc000000000000000, 0x4000000000000000, 0x0000000000000000, 0x8000000000000000, 0x7ff0000000000000, 0x3ff0000000000000}) == false { return 26 }
+	if m128_is(A8 * B8, [8]u64{0x4016000000000000, 0x400c000000000000, 0xc005000000000000, 0xbff8000000000000, 0x7ff0000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000}) == false { return 27 }
+	if m128_is(A8 + B8, [8]u64{0x400c000000000000, 0x3fd0000000000000, 0xc008000000000000, 0x4004000000000000, 0x3ff0000000000000, 0x0000000000000000, 0x7ff0000000000000, 0x3ff0000000000000}) == false { return 28 }
+	if m128_is(A8 - B8, [8]u64{0xbfe0000000000000, 0x4011000000000000, 0xbff0000000000000, 0x3ff8000000000000, 0xbff0000000000000, 0x8000000000000000, 0x7ff0000000000000, 0x3ff0000000000000}) == false { return 29 }
+	if m128_is(B8 - A8, [8]u64{0x3fe0000000000000, 0xc011000000000000, 0x3ff0000000000000, 0xbff8000000000000, 0x3ff0000000000000, 0x0000000000000000, 0xfff0000000000000, 0xbff0000000000000}) == false { return 30 }
+	if m128_is(A8 * 2, [8]u64{0x4008000000000000, 0x4012000000000000, 0xc010000000000000, 0x4010000000000000, 0x0000000000000000, 0x0000000000000000, 0x7ff0000000000000, 0xfff8000000000000}) == false { return 31 }
+	if m128_is(2 * A8, [8]u64{0x4008000000000000, 0x4012000000000000, 0xc010000000000000, 0x4010000000000000, 0x0000000000000000, 0x0000000000000000, 0x7ff0000000000000, 0xfff8000000000000}) == false { return 32 }
+	if m128_is(A8 + 1, [8]u64{0x4004000000000000, 0x4002000000000000, 0xc000000000000000, 0x4000000000000000, 0x0000000000000000, 0x0000000000000000, 0x7ff0000000000000, 0x3ff0000000000000}) == false { return 33 }
+	if m128_is(1 - A8, [8]u64{0xbfe0000000000000, 0xc002000000000000, 0x4000000000000000, 0xc000000000000000, 0x0000000000000000, 0x0000000000000000, 0xfff0000000000000, 0xbff0000000000000}) == false { return 34 }
+	if m128_is(conj(A8), [8]u64{0x3ff8000000000000, 0xc002000000000000, 0xc000000000000000, 0xc000000000000000, 0x0000000000000000, 0x0000000000000000, 0x7ff0000000000000, 0xbff0000000000000}) == false { return 35 }
+	if m128_is(intrinsics.hadamard_product(A8, B8), [8]u64{0x401e000000000000, 0x3ff8000000000000, 0x3ff0000000000000, 0xc008000000000000, 0x0000000000000000, 0x0000000000000000, 0xfff8000000000000, 0xfff8000000000000}) == false { return 36 }
+	va8 : [2]complex128
+	va8[0] = A8[0, 0]
+	va8[1] = A8[1, 0]
+	vb8 : [2]complex128
+	vb8[0] = B8[0, 0]
+	vb8[1] = B8[0, 1]
+	if m128_is(intrinsics.outer_product(va8, vb8), [8]u64{0x401e000000000000, 0x3ff8000000000000, 0xc005000000000000, 0xbff8000000000000, 0x0000000000000000, 0x8000000000000000, 0x0000000000000000, 0x0000000000000000}) == false { return 37 }
+	mv8 := A8 * va8
+	if v4_is([4]u64{bits128(mv8[0])[0], bits128(mv8[0])[1], bits128(mv8[1])[0], bits128(mv8[1])[1]}, [4]u64{0xc006800000000000, 0x401b000000000000, 0xfff8000000000000, 0xfff8000000000000}) == false { return 38 }
+	vm8 := va8 * A8
+	if v4_is([4]u64{bits128(vm8[0])[0], bits128(vm8[0])[1], bits128(vm8[1])[0], bits128(vm8[1])[1]}, [4]u64{0xc006800000000000, 0x401b000000000000, 0xfff8000000000000, 0xfff8000000000000}) == false { return 39 }
+	C8 := A8
+	C8 *= B8
+	if m128_is(C8, [8]u64{0x4016000000000000, 0x400c000000000000, 0xc005000000000000, 0xbff8000000000000, 0x7ff0000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000}) == false { return 40 }
+	C8 = A8
+	C8 += B8
+	if m128_is(C8, [8]u64{0x400c000000000000, 0x3fd0000000000000, 0xc008000000000000, 0x4004000000000000, 0x3ff0000000000000, 0x0000000000000000, 0x7ff0000000000000, 0x3ff0000000000000}) == false { return 41 }
+	NA8 : matrix[2, 2]complex128
+	NA8[0, 0] = mk128(0x7ff8000000000001, 0x7ff8000000000002)
+	NA8[0, 1] = mk128(0x7ff8000000000003, 0xfff8000000000004)
+	NA8[1, 0] = mk128(0xfff8000000000005, 0x7ff8000000000006)
+	NA8[1, 1] = mk128(0x7ff8000000000007, 0x7ff8000000000008)
+	NB8 : matrix[2, 2]complex128
+	NB8[0, 0] = mk128(0x7ff8000000000011, 0x7ff8000000000012)
+	NB8[0, 1] = mk128(0x7ff8000000000013, 0x7ff8000000000014)
+	NB8[1, 0] = mk128(0x7ff8000000000015, 0x7ff8000000000016)
+	NB8[1, 1] = mk128(0x7ff8000000000017, 0xfff8000000000018)
+	if m128_is(NA8 * NB8, [8]u64{0x7ff8000000000001, 0x7ff8000000000002, 0x7ff8000000000001, 0x7ff8000000000002, 0xfff8000000000005, 0x7ff8000000000006, 0xfff8000000000005, 0x7ff8000000000006}) == false { return 42 }
+	if m128_is(NA8 + NB8, [8]u64{0x7ff8000000000001, 0x7ff8000000000002, 0x7ff8000000000003, 0xfff8000000000004, 0xfff8000000000005, 0x7ff8000000000006, 0x7ff8000000000007, 0x7ff8000000000008}) == false { return 43 }
+	if m128_is(intrinsics.hadamard_product(NA8, NB8), [8]u64{0x7ff8000000000001, 0x7ff8000000000001, 0x7ff8000000000003, 0x7ff8000000000003, 0xfff8000000000005, 0xfff8000000000005, 0x7ff8000000000007, 0x7ff8000000000007}) == false { return 44 }
+	// 3x3
+	M3 : matrix[3, 3]complex128
+	N3 : matrix[3, 3]complex128
+	for i in 0 ..< 3 { for j in 0 ..< 3 {
+		M3[i, j] = mk128(0x3ff0000000000000 + u64(i * 0x100000000000) - u64(j * 0x20000000000), 0x4000000000000000 + u64(j * 0x100000000000))
+		N3[i, j] = mk128(0xbff0000000000000 + u64(j * 0x30000000000), 0x3fe0000000000000 - u64(i * 0x100000000000))
+	} }
+	P3 := M3 * N3
+	// per-element checks generated below
+	if v2_is(bits128(P3[0, 0]), [2]u64{0xc018053600000000, 0xc0121b5fb0000000}) == false { return 45 }
+	if v2_is(bits128(P3[0, 1]), [2]u64{0xc0180775dc000000, 0xc0121fe430000000}) == false { return 46 }
+	if v2_is(bits128(P3[0, 2]), [2]u64{0xc01809b5b8000000, 0xc0122468b0000000}) == false { return 47 }
+	if v2_is(bits128(P3[1, 0]), [2]u64{0xc018107600000000, 0xc01215c260000000}) == false { return 48 }
+	if v2_is(bits128(P3[1, 1]), [2]u64{0xc01812b7f8000000, 0xc0121a46e0000000}) == false { return 49 }
+	if v2_is(bits128(P3[1, 2]), [2]u64{0xc01814f9f0000000, 0xc0121ecb60000000}) == false { return 50 }
+	if v2_is(bits128(P3[2, 0]), [2]u64{0xc0181c7600000000, 0xc0120fc560000000}) == false { return 51 }
+	if v2_is(bits128(P3[2, 1]), [2]u64{0xc0181eba38000000, 0xc0121449e0000000}) == false { return 52 }
+	if v2_is(bits128(P3[2, 2]), [2]u64{0xc01820fe70000000, 0xc01218ce60000000}) == false { return 53 }
+	S3 := M3 + N3
+	// per-element checks generated below
+	if v2_is(bits128(S3[0, 0]), [2]u64{0x0000000000000000, 0x4004000000000000}) == false { return 54 }
+	if v2_is(bits128(S3[0, 1]), [2]u64{0xbf50000000000000, 0x4004100000000000}) == false { return 55 }
+	if v2_is(bits128(S3[0, 2]), [2]u64{0xbf60000000000000, 0x4004200000000000}) == false { return 56 }
+	if v2_is(bits128(S3[1, 0]), [2]u64{0x3f70000000000000, 0x4003fe0000000000}) == false { return 57 }
+	if v2_is(bits128(S3[1, 1]), [2]u64{0x3f66000000000000, 0x40040e0000000000}) == false { return 58 }
+	if v2_is(bits128(S3[1, 2]), [2]u64{0x3f58000000000000, 0x40041e0000000000}) == false { return 59 }
+	if v2_is(bits128(S3[2, 0]), [2]u64{0x3f80000000000000, 0x4003fc0000000000}) == false { return 60 }
+	if v2_is(bits128(S3[2, 1]), [2]u64{0x3f7b000000000000, 0x40040c0000000000}) == false { return 61 }
+	if v2_is(bits128(S3[2, 2]), [2]u64{0x3f76000000000000, 0x40041c0000000000}) == false { return 62 }
+	return 0
+}
+
+main :: proc() -> int {
+	if r := matrix_complex_probe(); r != 0 { return r }
 	return 42
 }`,
 	},

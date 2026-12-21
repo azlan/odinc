@@ -9850,3 +9850,102 @@ Decision: NOT matched. It is a proven oracle bug (A ignored, non-square
 asserts, inconsistent with the oracle's own runtime-scalar and f32
 behaviour), and matching it would deliberately break a currently sane
 operation. The existing literal-scalar diagonal-product emulation is kept.
+## M8.177 matrix-of-complex64/128 arithmetic and conjugate lower natively in SSA
+
+**Root cause.** `lower_matrix_binary`'s element gate accepted float scalars,
+<=8-byte integer representations and complex32 only. A complex64/complex128
+lane is neither (`is_int_rep` excludes `Complex64`/`Complex128`), so every
+matrix expression over those lanes declined whole with `matrix operation on
+unsupported element type complex64`, although the direct emitter handles them
+through its per-component complex paths (`emit_matrix_binary`'s
+`is_cplx_elem` arms and `emit_elem_mul`). `conj` had the same shape:
+`lower_matrix_conj` was modelled for complex32 lanes only and declined
+complex64/128 with `conjugate of matrix with unsupported element type`.
+
+**Fix** (`src/ir/lower.odin`, matrix/complex regions only):
+
+- The element gate accepts 8-byte complex lanes (`is_cplx64`).
+  `matrix_element_op` routes them through `matrix_complex64_op`: add/sub are
+  per-component f32/f64 adds, mul is the direct emitter's product order
+  (`re = a_re*b_re - a_im*b_im`, `im = a_re*b_im + a_im*b_re`) - the shared
+  sequence of hadamard/outer products and the scalar-product path.
+- Matmul accumulates exactly like the direct emitter's buffer loop: one
+  helper (`matrix_complex64_matmul_step`) computes the product and does
+  `acc = acc + prod` per component, the accumulator being the first addend,
+  with the imaginary product order `(a_im*b_re) + (a_re*b_im)` - different
+  from the elementwise product above. The accumulator starts at `+0`/`+0`
+  (the direct emitter zeroes its result buffer), so a `-0` product picks up
+  the reference's `+0 + -0 = +0` first step; the packed round trip the direct
+  emitter does through that buffer is exact bit movement.
+- Scalar products read the matrix lane as the first product operand
+  whichever side the scalar is written on (the direct emitter loads the
+  matrix into `t0/t1` and the scalar into `t2/t3` before the mul), while
+  add/sub keep the written order (`1 - M` is scalar-minus-matrix).
+- `conj` flips the imaginary component's sign bit per lane at f32/f64 width
+  (`flip_component_sign`), the reference aggregate conjugate.
+- `complex_component_op` applies the operation at the component type (f64 for
+  complex128) instead of a hardcoded f32.
+
+**Shapes** (all fell back whole before, all SSA-emitted after; the direct
+emitter is the reference): 2x2/3x3/2x3x2 matmul, matrix*vector and
+vector*matrix, elementwise add/sub (both operand orders), scalar add/sub/mul
+on either side (untyped int and float literals, typed complex and float
+constructor scalars), hadamard and outer products, compound `*= += -=`,
+`#row_major` operands and results, distinct complex element types, 1x1
+products, transpose (already generic), and `conj`. complex32 keeps every
+M8.173 path unchanged.
+
+**Evidence** (flock-serialized, `ODINC_NO_CACHE=1`): a 66-value element dump
+(2x2/3x3/2x3x2 products, vectors, row-major and distinct types, scalar ops
+both sides, hadamard/outer, compound, conjugate, NaN/inf lanes with distinct
+NaN payloads in every part so a swapped operand shows up) is byte-identical
+between the direct emitter and SSA under `-ssa-regalloc:linear|spill` x
+passes on/off. The direct-vs-`ssa emit` transition for the merged main is
+`matrix operation on unsupported element type complex64` (then
+`conjugate ... complex64` for the conj-only variant) before, `ssa emit: main`
+after. Two new merged e2e programs (`complex64_matrix_arith`,
+`complex128_matrix_arith`, each with its `_ssa` twin) assert oracle-checked
+bit patterns for the shapes above; the oracle, the direct emitter and SSA all
+exit 42.
+
+**Direct-vs-reference divergences found while extending the e2e** (all
+pre-existing in the direct emitter, unchanged here, excluded from the e2e
+patterns and pinned against the direct emitter in the PAIR case instead):
+
+1. `M * untyped-literal` for 8-byte complex lanes: the reference treats the
+   literal scalar as a diagonal matrix (`M * 2` is a matmul), the direct
+   emitter does an elementwise product. complex32 has the diagonal rule
+   (M8.173); complex64/128 do not.
+2. Aggregate negation `-A`: the reference negates as `0 - a` per component
+   (complex32 matches since M8.173); the direct emitter sign-flips every
+   4-byte chunk, which is wrong for complex128 (it flips the low mantissa
+   word) and turns `-0` into `+0` differently for complex64. SSA keeps
+   `negation of matrix with unsupported element type complex64` as a precise
+   decline.
+3. NaN payload selection of complex products/adds differs between the direct
+   emitter and the reference (operand-order dependent); SSA reproduces the
+   direct emitter exactly, and the PAIR case pins it.
+
+**Regression coverage** (`src/ir/lower_test.odin`): PAIR case
+`complex64_matrix_pair` (62 asserted bit patterns over the shapes above,
+including the literal-scalar products and NaN payloads; probe
+`#force_no_inline`) and `test_matrix_complex64_emitted` (builds with
+`ODINC_DEBUG_SSA=1` and asserts `matrix64_probe`, `matrix128_probe` and
+`main` are really SSA-emitted under both allocators, exit 42).
+
+**(c) conversions FROM complex32.** Probed against both compilers: the only
+casts from complex32 the checker accepts are complex32 -> complex64,
+complex32 -> complex128 and complex32 -> distinct complex32; complex32 -> f32,
+f64, f16, i32, u32 and i64 are rejected by the reference and by odinc's
+checker alike, so there is no direct-emitter behaviour to mirror for them.
+The legal ones already lower natively in SSA (the complex<->complex
+conversion branch) and are bit-identical to the direct emitter and the
+reference (`c32->c64 402000003fc00000`, `c32->c128 (1.5, 2.5)` from
+`0x41003e00`). The `conversion involving complex32` decline in
+`lower_conversion` therefore stays as an unreachable-shape precise reason.
+`real`/`imag` of complex32 were already handled by the generic `.Component`
+path (they are f16-typed, so the complex32 entry gate does not apply).
+
+**Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin
+ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set):
+`odin test src/ir` 53/53 and `odin test src/backend/x64` 115/115.
