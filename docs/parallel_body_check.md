@@ -128,3 +128,115 @@ back before returning (requires a complete type-id occurrence audit
 including `src/types` internals and session serialization). Both are
 multi-week refactors with miscompile risk; the pure-body subset above is
 the largest provably-safe separable piece in the current architecture.
+
+## Second pass: parallel instantiation checking audit (negative result)
+
+Date: 2026-12-21. Tree: main `12726df`, branch `perf/parallel-instantiations`.
+No compiler source changes were kept; this pass measures the blocker list above
+and the "safe subset" (pure instantiation bodies) and concludes that neither a
+full instantiation-body parallelization nor the safe subset is economical in
+the current architecture.
+
+Baseline (unmodified `-o:speed` binary from main, `ODINC_NO_CACHE=1`,
+`ODIN_ROOT=/home/server/code/Odin`, load ~0.6-1.1 on 8 cores, `perf stat
+instructions:u`):
+
+| workload | wall | instructions |
+|---|---:|---:|
+| core:slice merged `check` | 1923 ms (bodies 1802 ms) | 6.739 B |
+| bst `check` | 104.5 ms (bodies 0.5 ms) | 455.3 M |
+| odinc self-check (`cmd/odinc/main.odin`) | 989 ms (bodies 601 ms) | 3.360 B |
+
+### Instantiation census (temporary probe, removed)
+
+A temporary probe around `instantiate_generic` recorded call/miss counts,
+timestamps per frame with child-time subtraction, and a `Par_Snap`-style table
+census at header completion and after body checking restored its own state.
+
+core:slice merged check:
+
+- **56,749 cache hits, 12,623 created instantiations.** The DFS reaches depth
+  15 (depth-0 roots: 81; depth 1: 85; ... depth 10: 1561; depth 13: 1466;
+  depth 15: 91). Almost every internal node has children: 6,095 leaves and
+  6,528 internal nodes (child-count histogram: 0→477 ms exclusive, 1→525 ms,
+  2→295 ms, 3→96 ms, 4→153 ms, 5→69 ms, 6-7→20 ms).
+- **Inclusive time in `instantiate_generic` ≈ 1.59-1.65 s of the 1.81 s body
+  phase** (~86% of check wall). Signature/pre-body work is ~0.36 s; body
+  checking itself is ~1.19 s exclusive of child instantiations.
+- The 81 depth-0 roots come from 44 distinct templates/procs and are very
+  unbalanced: `check_sorts` ×10 = 964.5 ms inclusive, `__odinc_nested_28_check`
+  ×11 = 391.5 ms, `sort_items` = 80.7 ms, `..._floats` = 73.8 ms, the rest
+  ≤28 ms each. The work is a single deep DFS cascade rooted in test-helper
+  generic procedures, not many independent queue bodies.
+- Tables during the body phase: `types.infos` 1833→3561 (+1728 type IDs),
+  `structs` 441→498, `proc_types` 44→1157, `program.procs` 1932→14555
+  (+12,623), `instantiations` 0→12623, `const_state_epoch` 248→15311 (+15,063
+  const-state writes), `nested_overrides` pushed in 1,852 bodies.
+- **Safe subset measurement (pure instantiation bodies: no table growth, no
+  diagnostics, restored state): 6,010 / 12,623 bodies (47.6%) but only
+  ~318-324 ms of body-check time ≈ 20% of instantiation time (17.6% of the
+  body phase, 16.5% of check wall).** Subtracting child deltas and reversible
+  restores, 9,997 nodes have zero own-body census growth (633 ms own-body
+  time), but 4,072 of those are internal nodes whose own work merely sequences
+  new child instantiations (423 ms); the 2,621 nonzero nodes own 570 ms of body
+  work (923 intern types, 1,629 resolve/replay consts, 1,852 push
+  `nested_overrides`). Only 5,925 leaves are net-zero without children.
+- Self-check: 5,660 hits / 1,346 misses, 162 ms inclusive instantiation time of
+  692 ms bodies (~23%); 988 net-zero bodies (56 ms) / 353 nonzero (63 ms); top
+  root `sort_by_runtime` ×12 = 123 ms. bst creates zero instantiations.
+
+### Determinism constraints verified experimentally
+
+- **Procedure order matters to emitted bytes.** Swapping the declaration order
+  of two `@(no_inline)` procedures in a small program changes the binary
+  (sha256 differs); `program.procs` indices drive text emission order.
+- **Type IDs matter to emitted bytes.** Pre-interning one unused pointer type
+  before checking changes bytes of a small program's binary; pre-interning an
+  unused distinct type changes its size. Type-ID assignment order cannot be
+  permuted without remapping.
+- **Reach-queue order matters.** Draining `reach.queue` FIFO instead of LIFO
+  changes the core:slice build sha256 (`a8a3d0de…` vs `9602459a…`); the
+  unmodified build of the same instrumented binary matches the baseline sha256,
+  so the difference is the reach order alone.
+- Instantiation mangled-name serial suffixes are *not* emitted: adding 100,000
+  to the `$serial` suffix leaves a small program's binary identical. The
+  blocker is proc/type slot and const/reach ordering, not the spelling.
+
+### Economics of the safe subset
+
+- Even perfect parallel checking of all pure instantiation bodies saves at most
+  ~320 ms of wall (floor ~1.6 s, far from the <1 s target), because the
+  remaining 80% is in internal nodes that create child instantiations/types/const
+  state in serial DFS order and the ~0.36 s header/signature work must stay
+  synchronous.
+- The existing clone machinery is already too expensive in instructions for the
+  +2% budget: forced engagement on self-check (5,977-proc state) gives serial
+  988.6 ms / 3.360 B instr, 1 worker 1101 ms / 3.436 B (+2.26%), 7 workers
+  1054 ms / 3.470 B (+3.27%, clone+classify ~5.7 M instr per extra worker,
+  pool 40.5 ms) with worse wall than serial. Forcing it on core:slice queues
+  only 7 candidates: 6 accepted pure, 1 huge impure body fell back after clone
+  checking, pool 390 ms, total 2.314 s and 8.16 B instructions (+21%), because
+  speculative clone work on an impure body is thrown away and re-checked
+  serially.
+- The static candidate scan cannot recover the pure bodies: pure leaf templates
+  call other generic templates that are cache hits in serial (e.g.
+  `hodgepodge_parity_swap_seven` calls `hodgepodge_order_pair`,
+  `hodgepodge_greater`, `hodgepodge_swap_if`); `par_scan_expr` rejects any call
+  matching a template name. Only clone-census admission can distinguish hits,
+  which requires the clone snapshot to already contain types/procs created
+  earlier in the body phase (e.g. `[]E` interned by header resolution), so a
+  pre-body frozen clone rejects them and refreshing snapshots per batch
+  re-pays the clone cost measured above.
+- Deferring pure bodies asynchronously also reorders their `reach_collect_stmts`
+  additions and `const_state_epoch` interactions, both of which are observable
+  (reach order changes the binary, above).
+
+### Conclusion
+
+The full design still requires a deterministic per-thread registry merge and a
+complete type-ID/proc-index/global-index remap of checked trees, type table
+entries, const values and program tables (the multi-week refactor noted above).
+The provably-safe subset covers only ~20% of slice instantiation time and its
+clone admission exceeds the instruction budget and cannot preserve the existing
+non-generic parallel-body cost model. Recorded as a documented negative result;
+the branch carries only this audit note.
