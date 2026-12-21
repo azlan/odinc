@@ -482,7 +482,21 @@ main :: proc() {
 				_ = os.remove(out_path)
 			}
 			if status != 0 {
-				os.exit(int(status >> 8) & 0xff)
+				// system() returns a raw wait status, not an exit code: a
+				// signal death (the test binary crashes and the shell
+				// re-raises the signal) has the signal in the low 7 bits and
+				// a zero high byte, so `status >> 8` alone would report 0.
+				wait_status := u32(status)
+				if linux.WIFSIGNALED(wait_status) {
+					sig := linux.WTERMSIG(wait_status)
+					fmt.eprintfln("odinc: test binary terminated by signal %d (%v)", sig, linux.Signal(sig))
+					// Shells report a signal death as 128+signal; do the same.
+					os.exit(128 + int(sig))
+				}
+				if linux.WIFEXITED(wait_status) {
+					os.exit(int(linux.WEXITSTATUS(wait_status)))
+				}
+				os.exit(1)
 			}
 		}
 

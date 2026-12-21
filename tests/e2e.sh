@@ -9385,6 +9385,26 @@ else
 	echo "ok   odinc_test_mode_runner_failures (nonzero exit)"
 	pass=$((pass + 1))
 fi
+# A test binary killed by a signal must fail the run. system() returns a wait
+# status with the signal in the low 7 bits, so reading only the exit-code byte
+# reports 0 and a crashing suite would look successful.
+cat > "$TEST_MODE_DIR/crashing.odin" <<'EOF'
+package main
+@(test)
+test_crash :: proc() {
+	ptr: ^int
+	ptr^ = 1
+}
+EOF
+crash_rc=0
+odinc_bin test "$TEST_MODE_DIR/crashing.odin" -o "$TEST_MODE_DIR/bin_crash" >/dev/null 2>&1 || crash_rc=$?
+if [[ "$crash_rc" -eq 0 ]]; then
+	echo "FAIL odinc_test_mode_signal_death: expected nonzero exit for a crashing test binary" >&2
+	fail=$((fail + 1))
+else
+	echo "ok   odinc_test_mode_signal_death (exit $crash_rc)"
+	pass=$((pass + 1))
+fi
 # A test file's package need not be `main`: the official `odin test x.odin -file`
 # accepts any package name and synthesizes the runner in the same package.
 cat > "$TEST_MODE_DIR/pkgname.odin" <<'EOF'
