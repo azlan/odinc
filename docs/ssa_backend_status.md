@@ -9585,3 +9585,81 @@ Remaining alloca divergences are sema-level, not SSA: odinc
 accepts the one-argument form and types the result `rawptr`
 where the oracle requires both operands and returns `[^]u8`;
 the direct emitter still ignores the alignment operand (16 only).
+
+## M8.171 (tentative) map identity equality and pair truncation in SSA
+
+**Census rebuilt first** (M8.137/M8.154 method, this worktree at `f0e5f03`,
+`ODINC_NO_CACHE=1 ODINC_DEBUG_SSA=1`): `tests/src/bst.odin`; one synthetic
+program importing fmt/strings/strconv/encoding-json/hash/math-big/math-rand/
+time/sync/reflect/math-linalg and exercising bit sets (one-word and 128-bit),
+unions, struct-valued maps, multi-returns, complex/quaternion, matrices,
+`#simd`, `#soa` arrays and generics; and the full OLS build with the M8.154
+flags. Each emitted `ssa fallback: <proc> (...)` line is joined to the same
+procedure's `ssa lower failed` / `ssa select failed` reason (dead planned
+procedures do not inflate counts).
+
+| census | SSA-emitted / emitted | fallbacks | non-procedure-kind reasons |
+| --- | --- | --- | --- |
+| bst | 318 / 473 | 155 | none (all foreign/asm/stub leaves) |
+| synthetic | 912 / 1091 | 179 | 1x `unsupported conversion (int -> complex128)`; 1 select failure |
+| OLS (M8.154 flags) | 3170 / 3515 | 345 | 3x `comparison of map[..] values`, 1x `slice of unsupported type`, 1x `unsupported global '__pkg17$environ'`, 1x `unsupported lvalue: Type_Assert` |
+
+The two picks are the top tractable reasons not owned by another milestone:
+**map-value comparison** (3 OLS instances, the most frequent non-structural
+reason) and **`truncate of a 2-word value`** (the only select decline left in
+the synthetic census).
+
+**1. Map identity equality.** Sites: `get_full_symbol_from_selector` /
+`get_full_symbol_from_identifier` (`symbol.value != nil`) and `unmarshal`
+(`Value` union), all `comparison of map[int]^__pkg36$Expr values` /
+`comparison of map[string]__pkg44$Value values`. Root cause:
+`lower_eq_mem_check` (`src/ir/lower.odin`) has cases for structs, arrays,
+matrices/SIMD, quaternions, bit sets, unions and dynamic arrays, but a Map
+value fell into the final `case:` decline. The direct emitter's deep equality
+(`emit_deep_eq_depth_inner`, `.Map`) loads the map data pointer - word 0 of
+the header - from each operand and compares those words: a map compares by
+identity. The reference rejects comparing two maps directly, so the shape
+only arrives through union/aggregate equality. Fix: a `.Map` case loading word
+0 of each address as `u64` through a `^u64` field pointer and branching to the
+fail block on `ICmp Ne`. Probed against the oracle on `union{int,map} == nil`
+for a zero union, an int variant, a non-empty map and an empty-but-assigned
+map: oracle, direct and SSA agree on all four.
+
+**2. Pair truncation.** Site: `math/big.int_itoa_raw` indexes `RADIX_TABLE`
+with a `_WORD` (`distinct u128`) expression; the checked index conversion to
+`int` lowers (`convert_value` in the array/pointer/slice/dynamic index paths)
+to a `.Trunc` whose operand is a 2-word value, which selection declined
+(`truncate of a 2-word value`, `ssa_select.odin`). The IR was already legal
+and understood: the verifier accepts an integer pair source with a one-word
+integer result, and the interpreter computes exactly the low word
+(`interp.odin`, `.Ext, .Trunc`: "Truncating a pair to one word is its low
+word"). Fix (selection only): a `Pair_Int` operand with a one-word result
+emits `Mov` of the operand's word 0 at the result type - two's complement
+truncation is the low word for both signednesses. A 2-word *result* and a
+`Pair_Float` operand (complex128) keep the precise decline, matching the
+interpreter's rejection of a float-pair truncate.
+
+**Census delta after both fixes.**
+
+| census | SSA-emitted | fallbacks | map comparisons | trunc select failures |
+| --- | --- | --- | --- | --- |
+| synthetic | 912 -> **913** | 179 -> **178** | 0 | 1 -> **0** |
+| OLS | 3170 -> **3173** | 345 -> **342** | 3 -> **0** | 0 |
+| bst | 318 | 155 | 0 | 0 |
+
+The OLS build still exits 0 and `ols version dev` runs; bst is byte-for-byte
+the same tally. Remaining non-structural reasons: the one
+`int -> complex128` conversion (left: complex conversion family),
+`slice of unsupported type`, `unsupported global '__pkg17$environ'` and
+`unsupported lvalue: Type_Assert`.
+
+**Regression coverage** (`src/ir/lower_test.odin`, PAIR cases): 
+`map_union_equality` (union holding a map compared with nil and with another
+union over the same map, plus an int variant; the probe must SSA-emit) and
+`pair_trunc_index` (array indexing with `u128 % 16` and `i128 & 15` indices -
+the implicit index Trunc - plus explicit `int`/`u64`/narrow pair casts, with
+known answers for a high-word-set u128 and a negative i128).
+
+**Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
+`-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set): `odin test src/ir` 51/51 and
+`odin test src/backend/x64` 115/115.

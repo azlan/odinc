@@ -10438,6 +10438,66 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Map identity equality (M8.171): a union holding a map compared
+		// with nil / another union reaches the map's deep equality, which
+		// the direct emitter implements as the map data pointer (word 0 of
+		// the header). lower_eq_mem_check had no Map case and fell back
+		// ("comparison of map[..] values", OLS census 2x). The reference
+		// rejects comparing two maps directly; union equality is legal.
+		"map_union_equality",
+		`package main
+V :: union { int, map[int]^int }
+probe :: #force_no_inline proc(v: V, m: map[int]^int) -> int {
+	if v == nil {
+		return 1
+	}
+	if V(m) == v {
+		return 2
+	}
+	return 42
+}
+main :: proc() -> int {
+	m := make(map[int]^int)
+	defer delete(m)
+	p := new(int)
+	defer free(p)
+	m[1] = p
+	if probe(m, m) != 2 { return 1 }
+	empty: V
+	if probe(empty, nil) != 1 { return 2 }
+	if probe(5, m) != 42 { return 3 }
+	return 42
+}`,
+	},
+	{
+		// Pair truncation (M8.171): indexing an array with a 2-word integer
+		// index converts the index to int - a Trunc whose operand is a
+		// pair. Selection declined it ("truncate of a 2-word value", synth
+		// census 1x in math/big int_itoa_raw) although the interpreter
+		// already computed the low word and the verifier accepts it: the
+		// low word is the truncated value for both signednesses.
+		"pair_trunc_index",
+		`package main
+probe :: #force_no_inline proc(w: u128, s: i128, tbl: [16]int) -> int {
+	a := tbl[w % 16]
+	b := tbl[s & 15]
+	c := int(w)
+	d := int(s)
+	e := u64(w)
+	f := int(u8(w)) + int(u16(w)) + int(u32(w))
+	return a + b + c + d + int(e) + f
+}
+main :: proc() -> int {
+	tbl: [16]int
+	for i in 0 ..< 16 {
+		tbl[i] = i + 1
+	}
+	if probe(0x1_0000_0000_0000_0005, -3, tbl) != 42 { return 1 }
+	if probe(7, 7, tbl) != 8 + 8 + 7 + 7 + 7 + 21 { return 2 }
+	return 42
+}`,
+	},
+	{
 		// intrinsics.unaligned_store at misaligned destinations (M8.158):
 		// the checked .Unaligned_Store had no lowering case, so every
 		// procedure using it (OLS census: 7 fallbacks via core:encoding
