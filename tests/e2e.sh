@@ -6983,6 +6983,46 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Cyclic type graphs: the union variant struct holds a slice (and a dynamic
+# array) of a struct that holds the union again, so the inline deep-equality
+# expansion has no compile-time base case and must cut over to the per-type
+# equality helper on the repeat (regression: unbounded recursion overflowed
+# the compiler stack building OLS). Values compare by content at every
+# nesting level, across different slice backing pointers.
+build_and_run cyclic_union_deep_equal 42 'package main
+Cyc :: union { int, Agg }
+Agg :: struct { name: string, items: []Cyc2, dyn: [dynamic]Cyc }
+Cyc2 :: struct { n: int, v: Cyc }
+eq :: proc(a, b: $T) -> bool { return a == b }
+main :: proc() -> int {
+	d1: [dynamic]Cyc
+	append(&d1, Cyc(1), Cyc(Agg{name = "y"}))
+	d2: [dynamic]Cyc
+	append(&d2, Cyc(1), Cyc(Agg{name = "y"}))
+	d3: [dynamic]Cyc
+	append(&d3, Cyc(1), Cyc(Agg{name = "z"}))
+	a := Cyc(Agg{name = "x", items = []Cyc2{{n = 1, v = Cyc(7)}, {n = 2, v = Cyc(Agg{name = "w"})}}, dyn = d1})
+	b := Cyc(Agg{name = "x", items = []Cyc2{{n = 1, v = Cyc(7)}, {n = 2, v = Cyc(Agg{name = "w"})}}, dyn = d2})
+	c := Cyc(Agg{name = "x", items = []Cyc2{{n = 1, v = Cyc(7)}, {n = 3, v = Cyc(Agg{name = "w"})}}, dyn = d1})
+	d := Cyc(Agg{name = "x", items = []Cyc2{{n = 1, v = Cyc(7)}}, dyn = d3})
+	if a != b { return 1 }
+	if !(eq(a, b)) { return 2 }
+	if a == c { return 3 }
+	if a == d { return 4 }
+	e := Cyc(7)
+	if e == a { return 5 }
+	g: Cyc
+	h: Cyc
+	if g != h { return 6 }
+	if g == e { return 7 }
+	na := Cyc(Agg{name = "e"})
+	nb := Cyc(Agg{name = "e", items = {}})
+	if na != nb { return 8 }
+	nc := Cyc(Agg{name = "e", items = {{n = 5, v = Cyc(0)}}})
+	if na == nc { return 9 }
+	return 42
+}'
+
 # The same union deep-equality semantics under the SSA backend: `probe` must be
 # SSA-emitted (not silently fallen back), verifier-clean, and exit 42.
 ssa_emit_and_run union_eq_ssa probe 'package main
