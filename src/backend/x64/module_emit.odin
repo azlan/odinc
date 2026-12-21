@@ -11000,11 +11000,25 @@ emit_quaternion_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 }
 
+// One complex32 multiply product: f32 operands at a_disp/b_disp (RBP-relative
+// widened parts), f32 multiply, narrowed to f16 bits stored at dst_disp.
+// Mirrors one SSA complex_component_op .FMul step in lower_complex32_binary.
+@(private)
+emit_complex32_product_narrowed :: proc(p: ^Proc_Builder, a_disp, b_disp, dst_disp: i32) {
+	e := &p.m.e
+	movss_xmm_m32(e, .XMM0, .RBP, a_disp)
+	movss_xmm_m32(e, .XMM1, .RBP, b_disp)
+	emit_complex_arith(e, .Mul, false, .XMM0, .XMM1)
+	movd_r32_xmm(e, .RAX, .XMM0)
+	emit_f32_to_f16_bits_rax(p)
+	mov_m16_r64(e, .RBP, dst_disp, .RAX)
+}
+
 @(private)
 emit_complex_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
-	if types.kind_of(tt, types.elem_of(tt, expr.left.type)) == .F16 {
+	if types.kind_of(tt, types.elem_of(tt, strip_distinct_mat(tt, expr.left.type))) == .F16 {
 		ltmp := alloc_temp(p, 8)
 		rtmp := alloc_temp(p, 8)
 		emit_expr(p, expr.left)
@@ -11026,6 +11040,49 @@ emit_complex_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_f16_to_f32_bits_rax(p)
 			movd_xmm_r32(e, .XMM0, .RAX)
 			movss_m32_xmm(e, .RBP, -i32(rtmp) + i32(part_i * 4), .XMM0)
+		}
+		if expr.binary_op == .Mul {
+			// complex32 multiply narrows every step to f16 (M8.164
+			// follow-up, mirroring lower_complex32_binary in src/ir):
+			// re = narrow(narrow(ar*br) - narrow(ai*bi)) and
+			// im = narrow(narrow(ar*bi) + narrow(ai*br)), with the
+			// widened f32 parts in ltmp/rtmp above. Keeping the
+			// products at f32 (the generic path below) diverges from
+			// the oracle whenever a product overflows f16 or low bits
+			// later cancel. Add/Sub/Quo keep the single final narrowing.
+			prod_re1 := alloc_temp(p, 2)
+			prod_im1 := alloc_temp(p, 2)
+			prod_re2 := alloc_temp(p, 2)
+			prod_im2 := alloc_temp(p, 2)
+			res_tmp_m := alloc_temp(p, 4)
+			emit_complex32_product_narrowed(p, -i32(ltmp), -i32(rtmp), -i32(prod_re1))
+			emit_complex32_product_narrowed(p, -i32(ltmp) + 4, -i32(rtmp) + 4, -i32(prod_im1))
+			emit_complex32_product_narrowed(p, -i32(ltmp), -i32(rtmp) + 4, -i32(prod_re2))
+			emit_complex32_product_narrowed(p, -i32(ltmp) + 4, -i32(rtmp), -i32(prod_im2))
+			// re = prod_re1 - prod_im1, narrowed to f16.
+			movzx_r64_m16(e, .RAX, .RBP, -i32(prod_re1))
+			emit_f16_to_f32_bits_rax(p)
+			movd_xmm_r32(e, .XMM0, .RAX)
+			movzx_r64_m16(e, .RAX, .RBP, -i32(prod_im1))
+			emit_f16_to_f32_bits_rax(p)
+			movd_xmm_r32(e, .XMM1, .RAX)
+			emit_complex_arith(e, .Sub, false, .XMM0, .XMM1)
+			movd_r32_xmm(e, .RAX, .XMM0)
+			emit_f32_to_f16_bits_rax(p)
+			mov_m16_r64(e, .RBP, -i32(res_tmp_m), .RAX)
+			// im = prod_re2 + prod_im2, narrowed to f16.
+			movzx_r64_m16(e, .RAX, .RBP, -i32(prod_re2))
+			emit_f16_to_f32_bits_rax(p)
+			movd_xmm_r32(e, .XMM0, .RAX)
+			movzx_r64_m16(e, .RAX, .RBP, -i32(prod_im2))
+			emit_f16_to_f32_bits_rax(p)
+			movd_xmm_r32(e, .XMM1, .RAX)
+			emit_complex_arith(e, .Add, false, .XMM0, .XMM1)
+			movd_r32_xmm(e, .RAX, .XMM0)
+			emit_f32_to_f16_bits_rax(p)
+			mov_m16_r64(e, .RBP, -i32(res_tmp_m) + 2, .RAX)
+			lea_r64_m64(e, .RAX, .RBP, -i32(res_tmp_m))
+			return
 		}
 		fake := new(checked.Expr)
 		fake.kind = .Binary
@@ -17994,6 +18051,35 @@ case .Complex_Construct:
 					lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 					break
 				}
+				elem_base_c32 := strip_distinct_mat(tt, types.elem_of(tt, strip_distinct_mat(tt, expr.left.type)))
+				if types.kind_of(tt, elem_base_c32) == .Complex64 && types.kind_of(tt, types.elem_of(tt, elem_base_c32)) == .F16 {
+					// Aggregate of complex32 (matrix lanes): the oracle
+					// negates elementwise as 0 - a (signed-zero imag and
+					// sNaN quieting included), not by sign flips; the
+					// float loop below would also flip only the imag sign
+					// of each f32-width chunk. The f16 helpers clobber
+					// registers, so reload the base each half.
+					size_c32 := types.size_of(tt, expr.left.type)
+					temp_off_c32 := alloc_temp(p, size_c32)
+					base_off_c32 := alloc_temp(p, 8)
+					mov_m64_r64(e, .RBP, -i32(base_off_c32), .RAX)
+					for off_c32 := 0; off_c32 < size_c32; off_c32 += 4 {
+						for part_c32 in 0 ..< 2 {
+							mov_r64_m64(e, .R10, .RBP, -i32(base_off_c32))
+							movzx_r64_m16(e, .RAX, .R10, i32(off_c32 + part_c32 * 2))
+							emit_f16_to_f32_bits_rax(p)
+							movd_xmm_r32(e, .XMM0, .RAX)
+							xor_r32_r32(e, .RCX, .RCX)
+							movd_xmm_r32(e, .XMM1, .RCX)
+							emit_complex_arith(e, .Sub, false, .XMM1, .XMM0)
+							movd_r32_xmm(e, .RAX, .XMM1)
+							emit_f32_to_f16_bits_rax(p)
+							mov_m16_r64(e, .RBP, -i32(temp_off_c32 - off_c32) + i32(part_c32 * 2), .RAX)
+						}
+					}
+					lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_c32))
+					break
+				}
 				is64 := elem_kind == .F64
 				comp_size := 8 if is64 else 4
 				size := types.size_of(tt, expr.left.type)
@@ -18018,6 +18104,19 @@ case .Complex_Construct:
 				break
 			}
 			if types.is_complex(&p.m.program.types, expr.left.type) {
+				tt_neg := &p.m.program.types
+				if types.kind_of(tt_neg, types.elem_of(tt_neg, strip_distinct_mat(tt_neg, expr.left.type))) == .F16 {
+					// complex32 negation flips both f16 sign bits (M8.164
+					// follow-up): one 4-byte word load/store, no over-read
+					// past the packed value and no f32 part loads.
+					temp_off32 := alloc_temp(p, 4)
+					mov_r32_m32(e, .RCX, .RAX, 0)
+					mov_r32_imm32(e, .RDX, 0x80008000)
+					xor_r32_r32(e, .RCX, .RDX)
+					mov_m32_r64(e, .RBP, -i32(temp_off32), .RCX)
+					lea_r64_m64(e, .RAX, .RBP, -i32(temp_off32))
+					break
+				}
 				is128 := types.kind_of(&p.m.program.types, expr.left.type) == .Complex128
 				comp_size := 8 if is128 else 4
 				temp_off := alloc_temp(p, 16 if is128 else 8)
