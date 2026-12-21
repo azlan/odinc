@@ -20130,15 +20130,21 @@ else
 fi
 
 # 10b. Editing the main procedure body uses the incremental compiler server.
+# The daemon's baseline can predate another case's file changes (a dependency
+# edit or a new file in a package directory makes it reply "fallback" and the
+# full build respawns it), so the first edit only warms it: the second edit is
+# the one that must be served in-process, under 15 ms.
 sed -i 's/return dep.value() + 2/return dep.value() + 3/' "$INC_DIR/main.odin"
+inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc10b0.out" 2>"$TMP/inc10b0.err" || true
+sed -i 's/return dep.value() + 3/return dep.value() + 4/' "$INC_DIR/main.odin"
 if inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc10b.out" 2>"$TMP/inc10b.err" &&
-   inc_run_exit "$INC_DIR/prog" 15 &&
+   inc_run_exit "$INC_DIR/prog" 16 &&
    grep -q "timings: incremental" "$TMP/inc10b.err" &&
    ! grep -q "timings: sema" "$TMP/inc10b.err" &&
    awk '/timings: total/ { if ($3 + 0 < 15.0) ok = 1 } END { exit !ok }' "$TMP/inc10b.err" &&
    inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog" 2>"$TMP/inc10b_hit.err" &&
    grep -q "timings: cache hit" "$TMP/inc10b_hit.err" &&
-   inc_run_exit "$INC_DIR/prog" 15; then
+   inc_run_exit "$INC_DIR/prog" 16; then
 	echo "ok   incremental_main_edit_reuses_semantic_state (<15 ms internal)"
 	pass=$((pass + 1))
 else
@@ -20307,7 +20313,7 @@ fi
 if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog_nocache" >"$TMP/inc10.out" 2>"$TMP/inc10.err" &&
    ! grep -q "timings: cache hit" "$TMP/inc10.err" &&
    grep -q "timings: sema" "$TMP/inc10.err" &&
-   inc_run_exit "$INC_DIR/prog_nocache" 15; then
+   inc_run_exit "$INC_DIR/prog_nocache" 16; then
 	echo "ok   incremental_no_cache_bypass"
 	pass=$((pass + 1))
 else
@@ -20393,18 +20399,29 @@ else
 fi
 sed -i 's/return x + 6/return x + 2/' "$EP_DIR/main.odin" 2>/dev/null || true
 
-# 2. Editing a dependency invalidates the entry (its content is part of the
-# key): the rebuild must not replay and must produce the new result.
+# 2. Editing a dependency keeps the entry reachable: the entry key is the
+# source layout, not file contents, and the per-procedure hashes decide what is
+# re-emitted. The rebuild replays the unchanged procedures, produces the new
+# result, and matches a full build of the same source byte for byte.
 cp "$EP_DIR/prog" "$TMP/ep_prog_before"
 sed -i 's/return 10/return 40/' "$EP_DIR/dep/dep.odin"
 if ep_build build -show-timings "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep5.out" 2>"$TMP/ep5.err" &&
    ep_run_exit "$EP_DIR/prog" 43 &&
-   ! grep -q "timings: emit replay (" "$TMP/ep5.err" &&
+   grep -q "timings: emit replay (" "$TMP/ep5.err" &&
    ! cmp -s "$EP_DIR/prog" "$TMP/ep_prog_before"; then
-	echo "ok   emit_replay_dep_edit_invalidates"
-	pass=$((pass + 1))
+	mkdir -p "$EP_DIR/alt2"
+	cp "$EP_DIR/main.odin" "$EP_DIR/alt2/main.odin"
+	cp -r "$EP_DIR/dep" "$EP_DIR/alt2/dep"
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$EP_DIR/alt2/main.odin" -o "$EP_DIR/prog_dep_full" >/dev/null 2>&1
+	if cmp -s "$EP_DIR/prog" "$EP_DIR/prog_dep_full"; then
+		echo "ok   emit_replay_dep_edit_replays_changed_procs"
+		pass=$((pass + 1))
+	else
+		echo "FAIL emit_replay_dep_edit_replays_changed_procs: binary differs from full build" >&2
+		fail=$((fail + 1))
+	fi
 else
-	echo "FAIL emit_replay_dep_edit_invalidates" >&2
+	echo "FAIL emit_replay_dep_edit_replays_changed_procs" >&2
 	cat "$TMP/ep5.err" >&2
 	fail=$((fail + 1))
 fi
@@ -20495,6 +20512,51 @@ if ep_build build "$EP_DIR/stat.odin" -o "$EP_DIR/stat" >/dev/null 2>&1 &&
 	fi
 else
 	echo "FAIL emit_replay_static_local_invalidates: initial builds failed" >&2
+	fail=$((fail + 1))
+fi
+
+# 5b. A comment-only edit in a program whose emission contains shared helper
+# code (map hashing/equality, type info) still replays every procedure: the
+# entry key is the source layout, and a program with no changed procedure is
+# reused whole - helper layout included - as long as the module validates.
+cat > "$EP_DIR/helpers.odin" <<'EOF'
+package main
+
+table: map[string]int
+
+helper :: proc(x: int) -> int {
+	return x + 1
+}
+
+main :: proc() -> int {
+	table["a"] = 1
+	table["b"] = 2
+	return len(table) + table["a"] + helper(0) - 1
+}
+EOF
+if ep_build build "$EP_DIR/helpers.odin" -o "$EP_DIR/helpers" >"$TMP/ep5b0.out" 2>"$TMP/ep5b0.err"; then
+	printf '\n// comment only\n' >> "$EP_DIR/helpers.odin"
+	if ODINC_DEBUG_EMIT_REPLAY=1 ep_build build -show-timings "$EP_DIR/helpers.odin" -o "$EP_DIR/helpers" >"$TMP/ep5b.out" 2>"$TMP/ep5b.err" &&
+	   ep_run_exit "$EP_DIR/helpers" 3 &&
+	   grep -qE "emit replay \([0-9]+ replayed, 0 emitted\)" "$TMP/ep5b.err"; then
+		mkdir -p "$EP_DIR/alt3"
+		cp "$EP_DIR/helpers.odin" "$EP_DIR/alt3/helpers.odin"
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$EP_DIR/alt3/helpers.odin" -o "$EP_DIR/helpers_full" >/dev/null 2>&1
+		if cmp -s "$EP_DIR/helpers" "$EP_DIR/helpers_full"; then
+			echo "ok   emit_replay_comment_edit_replays_all"
+			pass=$((pass + 1))
+		else
+			echo "FAIL emit_replay_comment_edit_replays_all: binary differs from full build" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL emit_replay_comment_edit_replays_all: no full replay reported" >&2
+		cat "$TMP/ep5b.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL emit_replay_comment_edit_replays_all: initial build failed" >&2
+	cat "$TMP/ep5b0.err" >&2
 	fail=$((fail + 1))
 fi
 
