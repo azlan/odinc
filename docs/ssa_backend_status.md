@@ -1229,6 +1229,69 @@ SSA-emitted and verifier-clean) cover the same matrix; a wider scratch program
 (9 union shapes) matches the official compiler's output on both backends.
 `odin test src/ir` (39 tests) and `odin test src/backend/x64` (96 tests) pass.
 
+### M8.130 evidence
+
+**SSA frame shrink: `Elem_Ptr`-derived pointers stay in their object's class,
+destination operands are definitions (not leaks), `Cmp`/`Test` reads and the
+`Rep_Zero` address are safe, and alloca layout places the strictest alignment
+first.**
+
+Baseline (full SSA build of `cmd/odinc` with `ODINC_DEBUG_FRAME=1`, before
+this change): 4,935 procedures with full frame lines, frame sum 2,904,256 B -
+allocas 2,041,049 B (70%), spill slots 477,504 B, outgoing 157,552 B. Largest
+frame: `const_eval_expr` at 108,624 B (allocas 104,792 B). The escape histogram
+is dominated by `Mov` call arguments (~19k events over the partial run), then
+`Elem_Ptr`, `Store` and `Store_Stack`: an address handed to a call genuinely
+escapes, so alloca sharing is near its sound limit and the wins below are the
+cases the old rules misclassified.
+
+- `Elem_Ptr` is a class edge like `Mov`/`Lea` (the result points inside, or
+  one past the end of, the same object); the base is a safe read and the
+  result is safe exactly when it is in the base's class.
+- A class member as an instruction's `dst` is a definition, not a leak: the
+  computed value lands in a vreg whose uses are all checked. (A pointer moved
+  into a physical register or frame slot is the `Mov` *source*, still caught
+  by the `Mov` rule.) This was the biggest single win.
+- `Cmp`/`Test` are read-safe (nil checks compare an address without leaking
+  it) and `Rep_Zero`'s address operand is safe like `Store`'s.
+- Alloca layout orders colors by descending alignment (stable within a
+  class), so strict requirements are met while `used` is small and padding
+  waste on milder alignments shrinks.
+
+Rejected after measurement (not landed):
+
+- Merging the 8/16-byte spill-slot size classes into one heap: +0.55% total
+  frame bytes on the probe (slots +3.9%) - growing an 8-byte color to 16
+  costs more area than the extra reuse saves; `check_expr_impl` alone grew
+  1,824 B.
+- Breaking class merges at parameter vregs: no frame change at all.
+- A unified slot+alloca pool: even with every item shareable, the combined
+  ceiling equals the sum of the separate ceilings (`const_eval_expr`:
+  slots+allocas 108,102 B vs combined ceiling 79,720 B; the theoretical
+  alloca-only ceiling is 76,136 B) - the spans barely interleave, and the
+  residual is prologue objects plus call-argument escapes, which no layout
+  pass can share.
+
+Probe A/B (bounded SSA build of the temporary frame-probe program, which
+reaches the large sema procedures; peak RSS ~5.1 GB): 1,254 common procedures,
+total 799,968 -> 782,080 B (-17,888, -2.24%); allocas 597,688 -> 579,645 B
+(-3.02%); slots and outgoing unchanged. `const_eval_expr` 108,624 -> 95,632 B
+(-12.8%), `check_expr_impl` 66,096 -> 65,312 B.
+
+Tests: new unit tests `test_alloca_elem_ptr_stays_confined` and
+`test_alloca_layout_places_stricter_alignment_first`; `odin test
+src/backend/x64` (99 tests) and `src/ir` (42 tests) pass; `tools/ssa_fuzz.py
+--count 150 --seed 7` reports 0 failures; a `-backend:ssa` build of
+`tests/src/bst.odin` builds and runs.
+
+Limitation: the full `-backend:ssa` build of `cmd/odinc` needs ~11-12 GB RSS
+(killed by the 8 GB guard used for these measurements), so there is no
+full-program after number - the probe above is the before/after evidence, and
+its `const_eval_expr` baseline (108,624 B) matches the full-build baseline.
+Known gap 4 (the SSA-built compiler's stack need) is essentially unchanged:
+recursion depth and the large direct-checker frames dominate, and alloca
+sharing is at its sound limit given call-argument escapes.
+
 ### M8.122 evidence
 
 **#soa element ranges through a `#soa^` pointer (`for v in ep^`,
@@ -6474,9 +6537,11 @@ differential is the corpus coverage. Validation: `src/ir` 38/38,
    by SSA e2e cases.
 4. The SSA-built compiler needs about twice the default stack to compile
    itself (segfaults at 8 MB, passes at 16 MB): SSA frames are larger and the
-   compiler recurses deeply.
+   compiler recurses deeply. (M8.130 widened alloca sharing slightly - probe
+   frame sum -2.24% - but the remaining blocker is call-argument escapes, so
+   this is essentially unchanged.)
 5. Splitting inside loops for loop-carried values is supported for the
-   unconditional-latch shapes (M8.127: per-range locations - register at the
+   unconditional-latch shapes (M8.129: per-range locations - register at the
    header, spill slot in the body - with a restore move at the latch). Still
    declined, with precise reasons in `ra_loop_split_plan`: conditional
    tail->head edges (a taken-edge-only restore would need an edge
