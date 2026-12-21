@@ -5193,6 +5193,20 @@ lower_overflow_pair :: proc(l: ^Lowerer, e: ^checked.Expr) -> (pair: Overflow_Pa
 	return pair, true
 }
 
+// is_complex32_type reports whether `ty` is complex32 or a distinct type
+// over it: two f16 halves packed in one 4-byte word (the Complex64 kind at
+// half width). The SSA backend carries it as one opaque XMM word, exactly
+// like complex64 at half the width; only shapes that need the f16
+// components themselves are declined (see the lower_expr entry gate).
+@(private)
+is_complex32_type :: proc(tt: ^types.Table, ty: types.ID) -> bool {
+	if ty == types.INVALID {
+		return false
+	}
+	base := resolve_distinct_type(tt, ty)
+	return types.kind_of(tt, base) == .Complex64 && types.size_of(tt, base) == 4
+}
+
 @(private)
 lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if l.failed {
@@ -5202,12 +5216,48 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_fail(l, "missing expression")
 		return INVALID_VALUE
 	}
-	if e.type != types.INVALID && types.kind_of(l.tt, e.type) == .Complex64 && types.size_of(l.tt, e.type) == 4 {
-		// complex32 (two f16 halves in a 4-byte word) is not modelled
-		// correctly by the SSA value paths: fall back rather than emit a
-		// wrong value (complex64 and complex128 are supported).
-		lower_fail(l, "complex32 values")
-		return INVALID_VALUE
+	if e.type != types.INVALID && is_complex32_type(l.tt, e.type) {
+		// complex32 movement gate (M8.140): the 4-byte value rides through
+		// the ordinary Float-class word paths as an opaque word - locals,
+		// globals, derefs, fields, indices, calls, multi-results, phis
+		// (ternary), pops and or_* results are pure movement and lower
+		// unchanged. Construction and complex<->complex conversions keep
+		// their existing component-wise helpers (complex_pack /
+		// complex_component handle the f16 halves). Everything that needs
+		// the components themselves - arithmetic, unary ops, literals,
+		// min/max, atomics - declines here with a precise reason instead
+		// of falling through to a path that assumes f32/f64 components.
+		#partial switch e.kind {
+		case .Local, .Global, .Deref, .Index, .Field, .Call, .Multi_Result,
+		     .Ternary, .Pop, .Or_Return, .Or_Break, .Or_Continue, .Or_Else,
+		     .Complex_Construct, .Transmute:
+			// Movement (or the modelled construction/reinterpret): fall through.
+		case .Conversion:
+			// complex<->complex is modelled component-wise in
+			// lower_conversion; any other source is not.
+			if e.left == nil || !types.is_complex(l.tt, e.left.type) {
+				lower_failf(l, "conversion to complex32 from %s", e.left != nil ? types.name_of(l.tt, e.left.type) : "<none>")
+				return INVALID_VALUE
+			}
+		case .Binary, .Overflow_Op, .Fused_Mul_Add:
+			lower_fail(l, "complex32 arithmetic")
+			return INVALID_VALUE
+		case .Unary:
+			lower_fail(l, "complex32 unary operation")
+			return INVALID_VALUE
+		case .Int_Literal, .Float_Literal, .Imaginary_Literal:
+			lower_fail(l, "complex32 literal")
+			return INVALID_VALUE
+		case .Min_Max:
+			lower_fail(l, "complex32 min/max")
+			return INVALID_VALUE
+		case .Atomic:
+			lower_fail(l, "complex32 atomic operation")
+			return INVALID_VALUE
+		case:
+			lower_failf(l, "complex32 expression: %s", e.kind)
+			return INVALID_VALUE
+		}
 	}
 	#partial switch e.kind {
 	case .Int_Literal:
@@ -5629,7 +5679,14 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return pair_hi(&l.b, e.type, x)
 		}
 		if ck == .Complex64 {
-			// complex64 is two packed f32 halves, complex32 two f16 halves.
+			if types.size_of(l.tt, base) == 4 {
+				// Direct real()/imag() access on a complex32 declines
+				// (M8.140 gate): the f16 halves are only unpacked by the
+				// modelled complex<->complex conversion path.
+				lower_fail(l, "complex32 component access")
+				return INVALID_VALUE
+			}
+			// complex64 is two packed f32 halves.
 			elem := types.elem_of(l.tt, base)
 			esize := types.size_of(l.tt, elem)
 			wty: types.ID = types.size_of(l.tt, base) == 4 ? types.U32 : types.U64
@@ -9099,6 +9156,18 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 	if k == .F16 {
 		return lower_f16_binary(l, op, operand_type, type_id, x_in, y_in)
 	}
+	if is_complex32_type(l.tt, operand_type) {
+		// Arithmetic on complex32 declines here too: the .Binary entry gate
+		// cannot see compound assignments, which arrive through
+		// lower_compound. Comparisons fall through to the precise
+		// Complex64 comparison decline below.
+		#partial switch op {
+		case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+		case:
+			lower_fail(l, "complex32 arithmetic")
+			return INVALID_VALUE
+		}
+	}
 	signed := types.is_signed_integer(l.tt, operand_type)
 	is_cmp := op == .Eq || op == .Ne || op == .Lt || op == .Le || op == .Gt || op == .Ge
 	if !is_cmp {
@@ -9243,9 +9312,9 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		return make_pair(&l.b, operand_type, re, im)
 	}
 	if k == .Complex64 && (op == .Add || op == .Sub) {
-		// A complex64 is two packed f32 halves and a complex32 two f16 halves
-		// (real low): add them as floats, not as the integer word they are
-		// stored in.
+		// A complex64 is two packed f32 halves (real low): add them as
+		// floats, not as the integer word they are stored in. (complex32
+		// arithmetic declines at the top of this procedure.)
 		elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, operand_type))
 		word := op == .Add ? Inst_Kind.FAdd : Inst_Kind.FSub
 		re := complex_component_op(l, word, elem, complex_component(l, x, operand_type, 0), complex_component(l, y, operand_type, 0))
@@ -12974,6 +13043,15 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			store(&l.b, field_ptr(&l.b, buf, idx * dsize, types.add_pointer(l.tt, delem)), dv)
 		}
 		return as_type(l, buf, types.add_pointer(l.tt, dst))
+	}
+	if (is_complex32_type(l.tt, src) || is_complex32_type(l.tt, dst)) &&
+	   !(types.is_complex(l.tt, src) && types.is_complex(l.tt, dst)) {
+		// Scalar <-> complex32 conversions are not modelled (the entry
+		// gate declines conversions TO complex32 from a non-complex
+		// source; this covers the FROM direction, e.g. through
+		// convert_value-shaped paths).
+		lower_failf(l, "conversion involving complex32 (%s -> %s)", types.name_of(l.tt, src), types.name_of(l.tt, dst))
+		return INVALID_VALUE
 	}
 	if types.is_complex(l.tt, src) && types.is_complex(l.tt, dst) {
 		// complex32/64/128 differ only in their component types (f16, f32, f64)
