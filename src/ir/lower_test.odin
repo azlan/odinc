@@ -3796,7 +3796,7 @@ main :: proc() -> int {
 		42,
 	},
 	{
-		// The user's intrinsics.alloca (M8.146): a constant-size scratch
+		// The user's intrinsics.alloca (M8.149): a constant-size scratch
 		// buffer and two runtime-sized ones, one filled through a
 		// #force_no_inline callee and read back after a second allocation
 		// (every block lives to procedure exit). The interp-match harness
@@ -8963,7 +8963,7 @@ main :: proc() -> int {
 	},
 	{
 		// Dynamic alloca in a loop followed by a call whose arguments do
-		// not all fit in registers (M8.146): the lowered rsp must not
+		// not all fit in registers (M8.149): the lowered rsp must not
 		// corrupt the outgoing staging or the live alloca block, and each
 		// iteration's block stays readable after the call.
 		"alloca_dynamic_stack_args_pair",
@@ -9579,7 +9579,7 @@ main :: proc() -> int {
 		false,
 	},
 	{
-		// The user's intrinsics.alloca with alignments beyond 16 (M8.146):
+		// The user's intrinsics.alloca with alignments beyond 16 (M8.149):
 		// a constant-size block at 32 and a runtime-sized block at 64. The
 		// direct emitter only guarantees 16-byte alignment for alloca, so
 		// this case is SSA-only.
