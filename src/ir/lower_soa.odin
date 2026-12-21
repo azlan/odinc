@@ -1443,7 +1443,8 @@ lower_soa_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool, res
 	base := Soa_Base{hdr = hdr, soa_id = soa_id}
 	len_off := soa_len_offset_of(l.tt, soa_id)
 	len_ptr := field_ptr(&l.b, hdr, len_off, types.add_pointer(l.tt, types.INT))
-	len0 := load(&l.b, len_ptr, types.INT)
+	// The length is loaded after the arguments are staged (below), so the
+	// nil-header guard can branch around every header dereference.
 	elem := info.elem
 	count: Value_ID
 	// The spread source: either a staged #soa header (columns copied out, so
@@ -1541,6 +1542,46 @@ lower_soa_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool, res
 		}
 		count = const_int(&l.b, types.INT, u64(n))
 	}
+	// A nil header (a missing map key's &m[k], or a nil ^#soa[dynamic]T)
+	// appends nothing: the runtime _append_soa_elems/_reserve_soa nil-check
+	// its array pointer and report (0, nil). Fixed-capacity SOA append has
+	// no such check and stays unguarded.
+	soa_done_bb := Block_ID(0)
+	soa_nil_end := Block_ID(0)
+	soa_nil_zero := INVALID_VALUE
+	soa_nil_err := INVALID_VALUE
+	if kind == 3 {
+		nil_bb := create_block(&l.b)
+		body_bb := create_block(&l.b)
+		soa_done_bb = create_block(&l.b)
+		hdr_nil := icmp(&l.b, .Eq, types.BOOL, as_type(l, hdr, types.RAWPTR), const_int(&l.b, types.RAWPTR, 0))
+		cond_br(&l.b, hdr_nil, nil_bb, body_bb)
+		open_block(l, nil_bb)
+		soa_nil_zero = const_int(&l.b, types.INT, 0)
+		if want_err {
+			soa_nil_err = zero_value(l, allocator_error_type(l.tt))
+		}
+		if stage_block != INVALID_VALUE {
+			// Release the staged spread source, as on the append path.
+			ctx_nil := context_value(l)
+			if ctx_nil == INVALID_VALUE {
+				lower_fail(l, "append to an #soa needs a context this procedure has none for")
+				return INVALID_VALUE, INVALID_VALUE
+			}
+			alloc_nil := allocator_info(l)
+			alloc_ptr_nil := field_ptr(&l.b, ctx_nil, alloc_nil.alloc_field_off, types.add_pointer(l.tt, alloc_nil.alloc_type))
+			alloc_proc_nil := load(&l.b, field_ptr(&l.b, alloc_ptr_nil, alloc_nil.proc_off, types.add_pointer(l.tt, alloc_nil.proc_type)), alloc_nil.proc_type)
+			alloc_data_nil := load(&l.b, field_ptr(&l.b, alloc_ptr_nil, alloc_nil.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+			_ = allocator_call_from(l, alloc_nil, alloc_proc_nil, alloc_data_nil, 1, const_int(&l.b, types.INT, 0), const_int(&l.b, types.INT, 0), stage_block, stage_total)
+			if l.failed {
+				return INVALID_VALUE, INVALID_VALUE
+			}
+		}
+		br(&l.b, soa_done_bb)
+		soa_nil_end = l.b.current
+		open_block(l, body_bb)
+	}
+	len0 := load(&l.b, len_ptr, types.INT)
 	if kind == 4 {
 		avail := sub(&l.b, types.INT, const_int(&l.b, types.INT, u64(info.array_len)), len0)
 		no_room := icmp(&l.b, .Uge, types.BOOL, count, avail)
@@ -1666,6 +1707,16 @@ lower_soa_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool, res
 	}
 	if want_err {
 		err = zero_value(l, allocator_error_type(l.tt))
+	}
+	if kind == 3 {
+		body_end := l.b.current
+		br(&l.b, soa_done_bb)
+		open_block(l, soa_done_bb)
+		value = phi(&l.b, types.INT, []Value_ID{count, soa_nil_zero}, []Block_ID{body_end, soa_nil_end})
+		if want_err {
+			err = phi(&l.b, allocator_error_type(l.tt), []Value_ID{err, soa_nil_err}, []Block_ID{body_end, soa_nil_end})
+		}
+		return value, err
 	}
 	return count, err
 }

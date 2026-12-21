@@ -4737,6 +4737,31 @@ lower_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (val
 	}
 	data_ty := types.add_pointer(l.tt, types.RAWPTR)
 	int_ty := types.add_pointer(l.tt, types.INT)
+	// A nil header (a missing map key's &m[k], or a nil ^[dynamic]T) appends
+	// nothing: the runtime append_elem/_elems nil-checks its array pointer
+	// and reports (0, nil), and &m[k] for a missing key is nil without
+	// inserting. Fixed-capacity append has no such runtime check and stays
+	// unguarded. The element/spread arguments above are already evaluated,
+	// as in a call to the runtime procedure.
+	append_done_bb := Block_ID(0)
+	append_nil_end := Block_ID(0)
+	append_nil_zero := INVALID_VALUE
+	append_nil_err := INVALID_VALUE
+	if !fixed_cap {
+		nil_bb := create_block(&l.b)
+		body_bb := create_block(&l.b)
+		append_done_bb = create_block(&l.b)
+		hdr_nil := icmp(&l.b, .Eq, types.BOOL, as_type(l, hdr, types.RAWPTR), const_int(&l.b, types.RAWPTR, 0))
+		cond_br(&l.b, hdr_nil, nil_bb, body_bb)
+		open_block(l, nil_bb)
+		append_nil_zero = const_int(&l.b, types.INT, 0)
+		if want_err {
+			append_nil_err = zero_value(l, allocator_error_type(l.tt))
+		}
+		br(&l.b, append_done_bb)
+		append_nil_end = l.b.current
+		open_block(l, body_bb)
+	}
 	data0: Value_ID
 	if fixed_cap {
 		data0 = as_type(l, field_ptr(&l.b, hdr, 0, data_ty), types.RAWPTR)
@@ -4908,6 +4933,16 @@ lower_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (val
 	store(&l.b, field_ptr(&l.b, hdr, 8, int_ty), add(&l.b, types.INT, len1, write_count))
 	// The append expression's value is the number of elements appended
 	// (the direct emitter's RAX), not the allocator error.
+	if !fixed_cap {
+		body_end := l.b.current
+		br(&l.b, append_done_bb)
+		open_block(l, append_done_bb)
+		value = phi(&l.b, types.INT, []Value_ID{write_count, append_nil_zero}, []Block_ID{body_end, append_nil_end})
+		if want_err {
+			err = phi(&l.b, err_t, []Value_ID{err, append_nil_err}, []Block_ID{body_end, append_nil_end})
+		}
+		return value, err
+	}
 	return write_count, err
 }
 
@@ -5952,7 +5987,16 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			off = types.fixed_cap_len_offset(l.tt, types.elem_of(l.tt, base), types.info_of(l.tt, base).array_len)
 		}
 		len_ptr := field_ptr(&l.b, addr, off, types.add_pointer(l.tt, types.INT))
+		// The runtime clear_* procedures nil-check their array pointer (a
+		// missing map key's &m[k] is nil): clearing nil is a no-op.
+		clear_store_bb := create_block(&l.b)
+		clear_done_bb := create_block(&l.b)
+		addr_nil := icmp(&l.b, .Eq, types.BOOL, as_type(l, addr, types.RAWPTR), const_int(&l.b, types.RAWPTR, 0))
+		cond_br(&l.b, addr_nil, clear_done_bb, clear_store_bb)
+		open_block(l, clear_store_bb)
 		store(&l.b, len_ptr, const_int(&l.b, types.INT, 0))
+		br(&l.b, clear_done_bb)
+		open_block(l, clear_done_bb)
 		return INVALID_VALUE
 
 	case .Syscall:
