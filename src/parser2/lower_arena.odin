@@ -164,6 +164,45 @@ arena_str_int :: proc(l: ^Lower, prefix: string, v: u64) -> string {
 	return string(bytes)
 }
 
+// arena_assert_name builds the synthetic name of a file-scope `#assert`
+// constant: "__assert_ct_<hash>_<pos>". Token positions restart in every file
+// of a package, so the package name and the file's base name are folded into
+// the hash; both are stable across invocations (unlike absolute paths).
+arena_assert_name :: proc(l: ^Lower, pos: int) -> string {
+	h: u64 = 1469598103934665603
+	if l.out != nil {
+		for i in 0 ..< len(l.out.package_name) {
+			h = (h ~ u64(l.out.package_name[i])) * 1099511628211
+		}
+	}
+	path := l.src.path if l.src != nil else ""
+	base_start := 0
+	for i in 0 ..< len(path) {
+		if path[i] == '/' || path[i] == '\\' {
+			base_start = i + 1
+		}
+	}
+	for i in base_start ..< len(path) {
+		h = (h ~ u64(path[i])) * 1099511628211
+	}
+	return arena_str_two_ints(l, "__assert_ct_", h, u64(pos))
+}
+
+// arena_str_two_ints builds prefix + decimal(a) + "_" + decimal(b), e.g.
+// "__assert_ct_123000_48". File-scope synthetic names must be unique across
+// the files of a package: the first component is the per-file lowering seed,
+// the second a position inside that file.
+arena_str_two_ints :: proc(l: ^Lower, prefix: string, a, b: u64) -> string {
+	da := arena_decimal_len(a)
+	db := arena_decimal_len(b)
+	bytes := arena_bytes(l, len(prefix) + da + 1 + db)
+	copy(bytes, prefix)
+	append_decimal(bytes[len(prefix):], a)
+	bytes[len(prefix) + da] = '_'
+	append_decimal(bytes[len(prefix) + da + 1:], b)
+	return string(bytes)
+}
+
 // arena_nested_name builds "__odinc_nested_<counter>_<name>".
 arena_nested_name :: proc(l: ^Lower, counter: u64, name: string) -> string {
 	prefix := "__odinc_nested_"

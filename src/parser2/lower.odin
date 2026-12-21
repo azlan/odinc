@@ -2066,7 +2066,7 @@ lower_file_expr_stmt :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
 		switch n.a.a.text {
 		case "assert":
 			cd := ast.Const_Decl{
-				name = arena_str_int(l, "__assert_ct_", u64(n.begin)),
+				name = arena_assert_name(l, int(n.begin)),
 				name_pos = int(n.begin),
 				pos = int(n.begin),
 				expr = lower_expr(l, n.a),
