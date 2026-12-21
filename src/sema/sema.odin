@@ -11619,6 +11619,11 @@ Checker :: struct {
 	// Nesting depth of instantiation bodies being checked: polymorphic
 	// nested constants only resolve under an instantiation's substitutions.
 	instantiation_depth: int,
+	// Original names of the nested procs in ast_nested_index_file, built
+	// lazily by ensure_ast_nested_origins (watermark ast_nested_indexed).
+	ast_nested_origins: map[string]bool,
+	ast_nested_index_file: ^ast.File,
+	ast_nested_indexed: int,
 	// Nested type declarations of the main file, filtered once per check.
 	nested_simd_types: [dynamic]^ast.Simd_Decl,
 	nested_distincts:  [dynamic]^ast.Distinct_Decl,
@@ -37882,6 +37887,38 @@ local_const_cycles_via_overrides :: proc(c: ^Checker, decl: ^ast.Const_Decl) -> 
 	return st.cyclic
 }
 
+// ensure_ast_nested_origins backfills c.ast_nested_origins (original names
+// of nested procs in c.ast_file) up to the file's current proc count. File
+// proc lists are compacted before body checking and only appended to
+// afterwards, so the watermark (keyed by file pointer) stays valid.
+ensure_ast_nested_origins :: proc(c: ^Checker) {
+	file := c.ast_file
+	if file == nil {
+		return
+	}
+	if c.ast_nested_index_file != file || c.ast_nested_indexed > len(file.procs) {
+		if c.ast_nested_origins != nil {
+			clear(&c.ast_nested_origins)
+		}
+		c.ast_nested_index_file = file
+		c.ast_nested_indexed = 0
+	}
+	if c.ast_nested_origins == nil {
+		c.ast_nested_origins = make(map[string]bool, len(file.procs) + 16)
+	}
+	for pi in c.ast_nested_indexed ..< len(file.procs) {
+		pd := &file.procs[pi]
+		if is_nested_decl_name(pd.name) {
+			c.ast_nested_origins[nested_decl_orig_name(pd.name)] = true
+		}
+	}
+	c.ast_nested_indexed = len(file.procs)
+}
+
+destroy_ast_nested_origins :: proc(c: ^Checker) {
+	if c.ast_nested_origins != nil { delete(c.ast_nested_origins) }
+}
+
 // force_local_const_entry resolves one visited local constant declaration
 // with real diagnostics, so an unused invalid declaration is rejected
 // like the oracle. Valid type/procedure aliases (which have no value
@@ -37924,10 +37961,9 @@ force_local_const_entry :: proc(c: ^Checker, name: string, pos: int) -> bool {
 	if expr.kind == .Ident && c.ast_file != nil {
 		// A forward reference to a nested procedure declared later in the
 		// same body was not rewritten to its hoisted name.
-		for &p_np in c.ast_file.procs {
-			if is_nested_decl_name(p_np.name) && nested_decl_orig_name(p_np.name) == expr.name {
-				return true
-			}
+		ensure_ast_nested_origins(c)
+		if c.ast_nested_origins[expr.name] {
+			return true
 		}
 	}
 	if expr_mentions_proc(expr, c.program) && !expr_has_proc_call(expr, c.program) {
@@ -48918,6 +48954,7 @@ types.add_alias(&program.types, cd.name, tid)
 	if c.template_index != nil { delete(c.template_index) }
 	if c.template_by_base != nil { delete(c.template_by_base) }
 	destroy_template_scan_indexes(&c)
+	destroy_ast_nested_origins(&c)
 	if c.group_by_name != nil { delete(c.group_by_name) }
 	if c.group_by_base != nil { delete(c.group_by_base) }
 	if c.inst_index != nil { delete(c.inst_index) }
@@ -48925,6 +48962,7 @@ types.add_alias(&program.types, cd.name, tid)
 	if tmp_c.template_index != nil { delete(tmp_c.template_index) }
 	if tmp_c.template_by_base != nil { delete(tmp_c.template_by_base) }
 	destroy_template_scan_indexes(&tmp_c)
+	destroy_ast_nested_origins(&tmp_c)
 	if !check_export_foreign_clashes(file, &program, diags) {
 		valid = false
 	}
@@ -49047,6 +49085,7 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 		if c.template_index != nil { delete(c.template_index) }
 		if c.template_by_base != nil { delete(c.template_by_base) }
 		destroy_template_scan_indexes(&c)
+		destroy_ast_nested_origins(&c)
 		if c.group_by_name != nil { delete(c.group_by_name) }
 		if c.group_by_base != nil { delete(c.group_by_base) }
 		if c.inst_index != nil { delete(c.inst_index) }
