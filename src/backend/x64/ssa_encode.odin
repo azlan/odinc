@@ -2072,16 +2072,13 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 
 	case .Rodata_Addr:
 		// Emitted at encode time (selection runs during planning too, so
-		// appending to .rodata there would duplicate bytes).
+		// appending to .rodata there would duplicate bytes). Intern by
+		// content through the module's shared map like the direct emitter:
+		// the same literal in a static initializer and in code must have one
+		// address (the reference merges constants, and a union's byte
+		// representation is observable through transmute).
 		bytes := s.fn.strings[int(inst.imm)]
-		str_off := len(s.m.rodata)
-		for b in bytes {
-			append(&s.m.rodata, b)
-		}
-		append(&s.m.rodata, 0)
-		if types.info_of(&s.m.program.types, inst.type).string_encoding == 1 {
-			append(&s.m.rodata, 0)
-		}
+		str_off := rodata_string(s.m, bytes)
 		reg := Reg.RAX
 		if inst.dst.kind == .GP {
 			reg = Reg(u8(inst.dst.id))

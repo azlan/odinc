@@ -722,19 +722,35 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 
 	case .Type_Info_Dynamic:
 		// ti_table[id]: the table base is a linker-patched address, entries
-		// are pointers.
+		// are pointers. The table is dense over type ids, but a runtime id may
+		// be out of range (or name a type without info): fall back to
+		// type_table[0] like the direct emitter and the reference's
+		// __type_info_of instead of reading out of bounds.
 		idx := sel_vreg(s, args[0])
 		v := sel_vreg(s, inst.result)
 		if s.failed {
 			return
 		}
 		tab := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		len_addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		len_v := m_new_vreg(s.mir, .Int, types.U64)
 		scaled := m_new_vreg(s.mir, .Int, types.U64)
 		addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		invalid_l := m_new_label(s.mir)
+		done_l := m_new_label(s.mir)
 		m_emit(s.mir, M_Instr{op = .Type_Info_Table_Addr, type = types.RAWPTR, dst = m_vreg(tab)})
+		m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(len_addr), a = m_vreg(tab), imm = 8})
+		m_emit(s.mir, M_Instr{op = .Load, type = types.U64, dst = m_vreg(len_v), a = m_vreg(len_addr)})
+		m_emit(s.mir, M_Instr{op = .Cmp, type = types.U64, a = m_vreg(idx), b = m_vreg(len_v)})
+		m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(invalid_l), op2 = u8(ir.Cmp_Pred.Uge)})
 		m_emit(s.mir, M_Instr{op = .Shl, type = types.U64, dst = m_vreg(scaled), a = m_vreg(idx), b = m_imm(3)})
 		m_emit(s.mir, M_Instr{op = .Add, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(tab), b = m_vreg(scaled)})
 		m_emit(s.mir, M_Instr{op = .Load, type = inst.type, dst = m_vreg(v), a = m_vreg(addr)})
+		m_emit(s.mir, M_Instr{op = .Cmp, type = types.U64, a = m_vreg(v), b = m_imm(0)})
+		m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(done_l), op2 = u8(ir.Cmp_Pred.Ne)})
+		m_emit(s.mir, M_Instr{op = .Label, imm = i64(invalid_l)})
+		m_emit(s.mir, M_Instr{op = .Load, type = inst.type, dst = m_vreg(v), a = m_vreg(tab)})
+		m_emit(s.mir, M_Instr{op = .Label, imm = i64(done_l)})
 
 	case .Const_Str:
 		v := sel_vreg(s, inst.result)
