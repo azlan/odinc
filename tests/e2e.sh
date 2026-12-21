@@ -4674,6 +4674,7 @@ main :: proc() -> int {
 	{ s := qa + qa; t := transmute([4]u32)s[1]; if t[0] != 0x40000000 || t[1] != 0x40800000 || t[2] != 0xc0000000 || t[3] != 0 { return 35 } }
 	{ c := qa; c *= q; t := transmute([4]u32)c[2]; if t[0] != 0 || t[1] != 0 || t[2] != 0 || t[3] != 0xc0c00000 { return 36 } }
 	{ m := make(map[string]complex64); m["a"] = a64; m["a"] *= b64; m["a"] += 1; if bits64(m["a"]) != 0x4058000041080000 { return 37 } }
+	return 42
 }'
 
 # Matrix-of-complex32 arithmetic (M8.164 follow-up): per-element complex32
