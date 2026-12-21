@@ -149,6 +149,14 @@ Lowerer :: struct {
 	// the call's argument values are captured at the call site and replayed
 	// on every exit path.
 	deferred_calls: map[^checked.Stmt]Deferred_Call,
+	// Result buffers of multi-result calls already materialized by the
+	// current statement, keyed by the underlying call expression: sema
+	// expands a spread call (`use2(pair())`, a struct/array literal field,
+	// a variadic pack entry) into one Multi_Result extract per result, all
+	// sharing the call node, and the call must run exactly once (the direct
+	// emitter's get_multi_call_buffer cache). Cleared at every statement
+	// boundary so a replayed defer re-evaluates its call in its own block.
+	multi_buffers: map[^checked.Expr]Value_ID,
 	// Fallthrough target of the case body currently being lowered
 	// (INVALID_BLOCK outside a switch case).
 	fallthrough_bb: Block_ID,
@@ -623,6 +631,8 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 		}
 		delete(l.deferred_calls)
 	}
+	l.multi_buffers = make(map[^checked.Expr]Value_ID)
+	defer delete(l.multi_buffers)
 	for &a in l.local_addr {
 		a = INVALID_VALUE
 	}
@@ -1187,6 +1197,11 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		l.no_bounds_check = true
 	}
 	defer if nbc { l.no_bounds_check = false }
+	// Multi-result call buffers are per-statement (see Lowerer.multi_buffers):
+	// the shared call node of a spread evaluation lives in one statement tree.
+	if len(l.multi_buffers) > 0 {
+		clear(&l.multi_buffers)
+	}
 	#partial switch stmt.kind {
 	case .Init_Local:
 		local_type := l.pd.locals[stmt.local].type
@@ -13017,8 +13032,9 @@ lower_type_assert_abort :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return load(&l.b, payload_ptr(l, r.payload, e.type), e.type)
 }
 
-// lower_multi_result lowers one slot of a multi-result expression: today the
-// value/ok slots of a type assertion.
+// lower_multi_result lowers one slot of a multi-result expression: a result
+// extract of a spread multi-return call, or the value/ok slots of a type
+// assertion.
 @(private)
 lower_multi_result :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if e.left == nil {
@@ -13054,8 +13070,50 @@ lower_multi_result_slot :: proc(l: ^Lowerer, left: ^checked.Expr, or_index: int,
 	if left.kind == .Soa_Unzip {
 		return lower_soa_unzip_slot(l, left, or_index, slot_type)
 	}
+	if is_multi_call_expr(l, left) {
+		// A spread multi-return call used as a subexpression (call arguments,
+		// a struct/array literal expansion, a variadic pack, return
+		// forwarding through another call): sema emits one Multi_Result
+		// extract per result, all sharing this call node. Materialize the
+		// call once into its result buffer (cached per statement, like the
+		// direct emitter's get_multi_call_buffer) and read the slot, so the
+		// callee runs exactly once.
+		rets, rets_owned := multi_call_result_types(l, left)
+		defer if rets_owned {
+			delete(rets)
+		}
+		if or_index < 0 || or_index >= len(rets) {
+			lower_failf(l, "unsupported multi-result slot %d", or_index)
+			return INVALID_VALUE
+		}
+		buf, cached := l.multi_buffers[left]
+		if !cached {
+			buf = lower_multi_call(l, left)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			l.multi_buffers[left] = buf
+		}
+		cursor := 0
+		off := 0
+		for rt, i in rets {
+			o := multi_return_slot_offset(l.tt, rt, &cursor)
+			if i == or_index {
+				off = o
+			}
+		}
+		src_type := rets[or_index]
+		src := slot_value(l, buf, off, src_type)
+		if src_type == slot_type {
+			return src
+		}
+		if types.kind_of(l.tt, slot_type) == .Union {
+			return lower_union_construct(l, slot_type, src_type, src)
+		}
+		return coerce_value_type(l, src, slot_type)
+	}
 	if left.kind != .Type_Assert {
-		lower_failf(l, "unsupported multi-result expression")
+		lower_failf(l, "unsupported multi-result expression: %v", left.kind)
 		return INVALID_VALUE
 	}
 	r, asserted := lower_type_assert(l, left)
