@@ -700,6 +700,49 @@ Evidence:
   official compiler, so its reference is odinc's direct emitter (same exit
   status under direct and SSA).
 
+### M8.127 evidence
+
+**Wide bit_set constants: the 128-bit frontend limit is closed.**
+
+A bit_set constant is now stored uniformly as a little-endian byte image
+of `size_of(type)` in `Const_Value.bytes` when the backing storage is
+wider than 16 bytes (sets of at most 16 bytes keep the
+`int_value`/`int_hi` form), with `bitset_const_from_image` /
+`bitset_const_image` converting between the forms. Every constant
+operation goes through the image: literal construction (set, struct and
+array literal forms and the named call form), `| & ~ ^ + -`, `in`,
+equality and subset ordering, complement masking (to the valid range,
+and for enum elements to the members' bits, matching the runtime
+complement), aggregate materialization into globals and struct/array
+slots, fields read back out of constant aggregates
+(`read_const_value_at`), switch-case keys, and materialization at use
+sites (`decode_const_value_expr` now decodes a bit_set to a wide
+`Set_Literal` instead of a 128-bit `Int_Literal` - the old scalar form
+also segfaulted at run time for constants whose backing exceeds 16
+bytes even when every element was below bit 128). Session persistence
+and the package-interface const value already carried `bytes`, so no
+format changed. Element bounds are the type's valid range
+(`bitset_upper - bitset_lower + 1`), widened to the element enum's full
+member range for compiler-defined enum bit_sets (`Odin_OS_Types` and
+kin, whose upper bound is patched to the scalar storage width);
+out-of-range elements are now rejected in the aggregate/global
+initializer path too, where they were silently dropped. Type-level
+rules now match the reference: a range wider than its backing type is
+rejected, and an enum range over 128 bits without a backing type is
+rejected (previously accepted and truncated).
+
+Validation: `src/sema` 46/46 (two new wide-constant tests), `src/types`
+21/21, `src/ir` 42/42, `src/backend/x64` 97/97; the e2e cases
+`bit_set_wide_const` / `bit_set_wide_const_ssa` (constant and global
+wide sets incl. the 127/128 boundary, enum elements, nested constant
+struct/array slots) and the neighbouring wide-bit_set cases pass under
+both backends, and the repro matrix against the official
+compiler agrees except for two pre-existing divergences outside this
+change: an untyped `{200}` constant is accepted (with an empty value)
+where the reference rejects the missing type, and `switch` on a wide
+set still selects the default case under the direct emitter (the
+M8.125/M8.84 direct-emitter bug above; correct under SSA).
+
 ### M8.118 evidence
 
 **`#simple` structs: the attribute reaches the type table and the raw-byte
@@ -1070,11 +1113,12 @@ Findings left outside SSA (documented, not regressions):
   the M8.84-noted `switch`-on-a-wide-set and nested-aggregate equality bugs
   remain. The SSA lowering is correct in all three (the e2e `bit_set_wide_ssa`
   pins it).
-- The frontend's bit-set constant is 128 bits wide: a literal with an element
-  above bit 127 is rejected ("bit_set element is out of range") in a
+- The frontend's bit-set constant was 128 bits wide: a literal with an element
+  above bit 127 was rejected ("bit_set element is out of range") in a
   constant-required context (a `::` constant or a file-scope global
   initializer) although the official compiler accepts it. Runtime literals of
-  any width work. This is a frontend representation limit, not an SSA one.
+  any width worked. This was a frontend representation limit, not an SSA one;
+  it is closed by M8.127 below.
 
 ### M8.123 evidence
 
