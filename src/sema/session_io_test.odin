@@ -66,6 +66,12 @@ Shape :: union { int, f32 }
 
 Color :: enum u8 { Red, Green = 3, Blue }
 
+Box :: struct($T: typeid) {
+	v: T,
+}
+
+Maybe :: union($T: typeid) { T, int }
+
 KEYS: [LIMIT]string
 
 double :: proc(x: int) -> int {
@@ -86,7 +92,11 @@ main :: proc() -> int {
 	_ = p
 	xs := []int{1, 2, 3}
 	s: Shape = int(7)
+	b: Box(int) = {9}
+	m: Maybe(f32) = f32(1.5)
 	_ = s
+	_ = b
+	_ = m
 	_ = Color.Green
 	_ = KEYS[0]
 	return 0

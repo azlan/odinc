@@ -234,3 +234,7 @@ change.
 - Save cost is now ~34 ms on bst (section 7), dominated by the type-table
   export the entry has to write and fingerprint; a cheaper table identity
   (or storing the table once and reusing it) would be the next step.
+- A restored session is not perfectly identical to a fresh one: a daemon
+  spawned from a resumed session emits a binary that differs from a fresh
+  build's by a few 16-byte globals (same behavior; pre-existing, reported
+  by `tools/incr_stream.py` as a size difference).
