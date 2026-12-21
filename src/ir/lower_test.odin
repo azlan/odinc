@@ -1581,6 +1581,79 @@ main :: proc() -> int {
 		0,
 	},
 	{
+		// A multi-result call spread into another call's arguments (M8.157):
+		// sema expands it into per-result Multi_Result extracts sharing the
+		// call node; lowering materializes the call once into its result
+		// buffer and reads each slot, for direct and indirect calls, mixed
+		// with plain arguments, and forwarded back through a return.
+		"multi_result_spread_args",
+		`package main
+calls: int
+pair :: #force_no_inline proc(x: int) -> (int, int) { calls += 1; return x + 1, x + 2 }
+use2 :: #force_no_inline proc(a, b: int) -> int { return a + b }
+use3 :: #force_no_inline proc(a, b, c: int) -> int { return a + b + c }
+conv :: #force_no_inline proc(a, b: int) -> (int, int) { return a, b }
+probe :: #force_no_inline proc(x: int) -> int {
+	if use2(pair(x)) != 85 { return 1 }
+	if calls != 1 { return 2 }
+	if use3(1, pair(x)) != 86 { return 3 }
+	if calls != 2 { return 4 }
+	return 0
+}
+probe_indirect :: #force_no_inline proc(p: proc(int) -> (int, int)) -> int {
+	if use2(p(41)) != 85 { return 5 }
+	if calls != 3 { return 6 }
+	return 0
+}
+probe_forward :: #force_no_inline proc(x: int) -> (int, int) {
+	return conv(pair(x))
+}
+main :: proc() -> int {
+	calls = 0
+	if probe(41) != 0 { return 1 }
+	if probe_indirect(pair) != 0 { return 2 }
+	a, b := probe_forward(41)
+	if a + b != 85 { return 3 }
+	if calls != 4 { return 4 }
+	return 0
+}`,
+		0,
+	},
+	{
+		// Spread into struct/array literal fields, and spreads whose results
+		// are memory-class (a struct, a slice): the shared call still runs
+		// exactly once per evaluation (M8.157).
+		"multi_result_spread_literal",
+		`package main
+calls: int
+backing := [1]int{41}
+S :: struct { f: int }
+pair :: #force_no_inline proc(x: int) -> (int, int) { calls += 1; return x + 1, x + 2 }
+pair_struct :: #force_no_inline proc() -> (S, int) { calls += 1; return S{f = 41}, 1 }
+pair_slice :: #force_no_inline proc() -> ([]int, int) { calls += 1; return backing[:], 1 }
+use_struct :: #force_no_inline proc(s: S, n: int) -> int { return s.f + n }
+use_slice :: #force_no_inline proc(s: []int, n: int) -> int { return s[0] + n }
+probe :: #force_no_inline proc() -> int {
+	T :: struct { a, b: int }
+	t := T{pair(41)}
+	if t.a + t.b != 85 { return 1 }
+	if calls != 1 { return 2 }
+	arr := [2]int{pair(41)}
+	if arr[0] + arr[1] != 85 { return 3 }
+	if calls != 2 { return 4 }
+	if use_struct(pair_struct()) != 42 { return 5 }
+	if calls != 3 { return 6 }
+	if use_slice(pair_slice()) != 42 { return 7 }
+	if calls != 4 { return 8 }
+	return 0
+}
+main :: proc() -> int {
+	calls = 0
+	return probe()
+}`,
+		0,
+	},
+	{
 		"indirect_call",
 		`package main
 twice :: proc(x: int) -> int { return x * 2 }
@@ -7812,6 +7885,36 @@ main :: proc() -> int {
 	if c != 4 || d != 8 { return 2 }
 	f(5)
 	return 42
+}`,
+	},
+	{
+		// Spread multi-result calls whose results are 2-word pair values
+		// (string, slice), plus a spread into a variadic pack: the extracts
+		// share one materialized call, and the pair slots travel like any
+		// other multi-result (M8.157). PAIR only: the interpreter does not
+		// execute the variadic-pack spread.
+		"multi_result_spread_pair",
+		`package main
+calls: int
+backing := [2]int{40, 1}
+pair_str :: #force_no_inline proc() -> (string, int) { calls += 1; return "hello", 37 }
+pair_slice :: #force_no_inline proc() -> ([]int, int) { calls += 1; return backing[:], 1 }
+use_str :: #force_no_inline proc(s: string, n: int) -> int { return len(s) + n }
+use_slice :: #force_no_inline proc(s: []int, n: int) -> int { return s[0] + s[1] + n }
+pair_int :: #force_no_inline proc(x: int) -> (int, int) { calls += 1; return x + 1, x + 2 }
+sum_pack :: #force_no_inline proc(xs: ..int) -> int { r := 0; for v in xs { r += v }; return r }
+probe :: #force_no_inline proc() -> int {
+	if use_str(pair_str()) != 42 { return 1 }
+	if calls != 1 { return 2 }
+	if use_slice(pair_slice()) != 42 { return 3 }
+	if calls != 2 { return 4 }
+	if sum_pack(pair_int(41)) != 85 { return 5 }
+	if calls != 3 { return 6 }
+	return 42
+}
+main :: proc() -> int {
+	calls = 0
+	return probe()
 }`,
 	},
 	{
