@@ -52,29 +52,33 @@ checked content, so its emitted bytes are reusable.
 
 ```
 emit_key = H(compiler fingerprint,
-             "odinc-emit-replay-v1",
+             "odinc-emit-replay-v2",
              backend, regalloc, passes,
              test-mode flag,
-             imported package graph fingerprint,
-             main file skeleton hash)
+             source layout identity)
 path = <cache>/emit/<emit_key>.bin
 ```
 
-- The **imported graph fingerprint** is the one `packages.load_program`
-  already accumulates for the whole-program cache: for every imported file its
-  resolved path, included flag and contents, transitively. It is the
-  dependency closure - editing any dependency, adding a file, changing a build
-  tag or `ODIN_ROOT` changes it.
-- The **skeleton hash** is the daemon's `hash_file_skeleton`: every main-file
-  declaration's skeleton (procedure signatures and flags, type declarations,
-  constants with their values, globals, imports, foreign specs) but *not*
-  procedure bodies. A body edit keeps the entry valid; a declaration edit does
-  not.
-- Backend flags and the test flag are explicit; the compiler fingerprint
-  already binds the parser mode and the compiler binary.
+The key is a **bucket**, not the program identity, and it deliberately
+contains no file contents:
 
-The main file's path is not in the key: the entry is a function of the program,
-not of where it lives, and the skeleton plus the import graph pin the program.
+- The **source layout identity** is the imported package graph's *structure*
+  fingerprint - every imported file's resolved path and included flag, in
+  discovery order, never its bytes - plus the entry package's file paths and
+  absolute main path. Editing any file keeps it; adding, removing or renaming
+  a file or package, or changing a build tag, changes it.
+- File contents and the main-file skeleton are deliberately absent: a comment,
+  a body edit or a declaration edit must keep the entry reachable. The entry is
+  validated field by field against the freshly checked program before a byte
+  is replayed (section 4), so the key does not have to be the identity.
+- Backend flags and the test flag are explicit; the compiler fingerprint
+  already binds the parser mode, `-define` values, the integer-division mode,
+  `-no-bounds-check` and the compiler binary.
+
+Earlier entries (`odinc-emit-replay-v1`) keyed on the imported graph's content
+fingerprint and the skeleton hash, so *any* edit invalidated the entry. That is
+the bug this key fixes: on OLS (5931 procedures) a comment edit re-emitted
+everything (~300 ms) instead of replaying.
 
 ## 4. Validation (why a stale binary is impossible)
 
@@ -99,6 +103,10 @@ byte is replayed:
    replayed; the changed ones are re-emitted, and the replay itself refuses
    (falling back to a full emission) if a changed procedure moves `.data` or
    `.rodata`, if reachability changed, or if a helper target cannot be remapped.
+6. **Pure replay (no changed procedure)**: every reachable procedure must have
+   a valid cached range, and the cached module is returned verbatim - shared
+   helper code included (section 5.1). A non-empty changed list still requires
+   a helper-free previous emission.
 
 Even when all checks pass, the replay only produces the same bytes the emitter
 would: the e2e test compares the replayed binary with a full build byte for
@@ -108,13 +116,33 @@ byte.
 
 | change | effect |
 | --- | --- |
-| procedure body (main) | same key; only that procedure (and dependents by hash) re-emitted |
-| declaration, constant, type, import list | skeleton hash changes -> new key, full build |
-| any imported file | import graph fingerprint changes -> new key, full build |
+| comment / formatting | same key; no changed procedure: the whole module is replayed |
+| procedure body | same key; only that procedure (and dependents by hash) re-emitted |
+| declaration, constant, type | same key; changed procedures re-emitted, or a full build if the shape moved |
+| any other file content | same key: contents are not part of it |
+| file or package added/removed/renamed, build tag | layout identity changes -> new bucket, full build |
 | compiler rebuilt | compiler fingerprint changes -> new key |
 | backend/regalloc/passes/test mode | key changes |
 | corrupt/truncated entry | rejected by the reader, full build |
 | program shape changed | shape validation fails, full build |
+
+### 5.1 Pure replay
+
+When no reachable procedure's content hash changed, the entry's module is
+returned verbatim (text, rodata, data, relocations, symbol offsets, TLS
+fields). Nothing is re-emitted, so a module that contains shared helper code
+(type hashers/equality, map info and cells, type info, bounds helper) is
+reusable too: every helper byte is already in the entry at its final offset.
+This used to be refused outright (`helpers_empty`), which made replay
+impossible for any real program that uses maps - OLS never replayed a byte,
+even for a build with no source change at all.
+
+A *partial* replay (some procedures changed) still requires a helper-free
+previous emission: a changed procedure could need a helper whose code or data
+would be duplicated or shifted, and the replay cannot reproduce that layout.
+
+A pure replay also skips the entry save: the on-disk entry already holds this
+module, so the export and write would be wasted (~25-80 ms).
 
 ## 6. Format
 
@@ -342,7 +370,11 @@ dead placement difference does not hide a live one.
 - `tests/e2e.sh` "persistent emission replay":
   - a body edit in a fresh process reports `emit replay (...)` and the replayed
     binary is byte-identical to a full build;
-  - editing a dependency invalidates the entry (no replay, new result);
+  - a dependency edit keeps the entry reachable, replays the unchanged
+    procedures, re-emits the changed ones, and the binary is byte-identical to
+    a full build of the same source;
+  - a comment-only edit reports `(N replayed, 0 emitted)` and is byte-identical
+    to a full build;
   - a corrupted entry is rejected and the build still succeeds;
   - a daemon-served rebuild refreshes the on-disk entry;
   - a `@static` local initializer edit invalidates the entry (globals
@@ -355,10 +387,11 @@ dead placement difference does not hide a live one.
 
 ## 10. Limits
 
-- Replay is skipped when the previous emission used shared helper code
-  (`helpers_empty`), and the daemon's replay compatibility rules apply
-  (same shape, type table and reach sets). A changed procedure that moves
-  `.data`/`.rodata` also forces a full emission.
+- A *partial* replay (some procedures changed) is skipped when the previous
+  emission used shared helper code (`helpers_empty`), and the daemon's replay
+  compatibility rules apply (same shape, type table and reach sets). A changed
+  procedure that moves `.data`/`.rodata` also forces a full emission. A pure
+  replay (nothing changed) reuses the module whole, helpers included.
 - Store maintenance: entries older than 14 days are removed and at most 16 are
   kept (oldest first), trimmed after each save. The entry is refreshed by full
   builds and by daemon-served rebuilds, so a restarted daemon resumes from the
@@ -416,4 +449,53 @@ byte-identical to an independent full build, and an entry is re-validated
 before any byte is replayed, so a stale binary is impossible by construction.
 The cost is one entry write per program identity (about 5 ms and 1.7 MB for a
 fmt-importing program), paid back by the next build of the same program.
+
+## 12. Incremental compilation of a real program (OLS)
+
+OLS (Odin language server, 5931 procedures, 3787 reachable) is the first real
+program this cache was measured on. It exposed three independent reasons a
+one-file edit re-emitted everything:
+
+1. **The key was the program identity.** It folded the imported graph's
+   *content* fingerprint and the main skeleton, so any text edit - a comment
+   included - changed the key and the entry was never even loaded.
+2. **`helpers_empty` was required.** OLS's emission contains shared helper code
+   (type hashers/equality, map info and cells, type info), which made replay
+   ineligible *even for a build with no source change*: load the entry, refuse
+   it, re-emit. The daemon's in-memory replay had the same restriction, so a
+   main-file edit there re-emitted too.
+3. **The daemon dependency check is stat-based.** Any edit of an imported file
+   (mtime/size change) makes the daemon reply "fallback" and exit, and a
+   directory entry (`odinc build src/`) never uses the daemon or the session at
+   all.
+
+The key is now the source layout identity and a pure replay (no changed
+procedure) reuses the module whole, helpers included (sections 3, 5.1).
+Measured on OLS with a private cache, directory entry, no daemon, 7
+interleaved rounds, medians:
+
+| build | before ms | after ms |
+| --- | ---: | ---: |
+| cold | 1432 | 1422 |
+| warm no-op (image cache hit) | 18 | 18 |
+| comment edit in a dependency | 1264 | **906** |
+| one-proc code edit in a dependency | 1258 | 1258 |
+
+The comment edit's emission drops from ~335 ms to 7 ms (`3787 replayed, 0
+emitted`) and its entry save is skipped; the code edit still re-emits because a
+*partial* replay with helper code is refused. What the remaining 906 ms is:
+package load 94, sema 436, entry load + procedure hashing 70, emission 7,
+dynamic link 138, session save 193, image write 12.
+
+The daemon path (file entry) tells the same story: after its first request
+fills the in-memory cache, a main-file comment edit replays
+(`emit+link 146 ms, 3787 replayed, 0 emitted`, of which 137 is the dynamic
+link) where it used to re-emit (440 ms). A main-file *code* edit re-emits, and a
+dependency edit still falls back out of the daemon.
+
+Remaining work, in order of size: a partial replay that can seed helper state
+(the code-edit case), daemon support for imported-file edits (it is the only
+path that can reach tens of milliseconds for OLS: check is 14 ms there),
+session resume being cheaper than the full check it replaces (534 vs 445 ms
+on OLS today), and the dynamic link (138 ms) which no replay can remove.
 
