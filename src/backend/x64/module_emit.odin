@@ -12729,6 +12729,16 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		temp_off := alloc_temp(p, types.size_of(tt, expr.type))
 		if src == .F32 || src == .F64 {
 			// xmm0 already holds the real component.
+		} else if src == .F16 {
+			// A half is a raw 16-bit pattern: widen it through f32 like every
+			// other f16 -> f32 conversion (M8.181). Feeding the bits to
+			// cvtsi2ss/sd as an integer made complex128(f16(1.5)) 15872+0i.
+			and_r64_imm32(e, .RAX, 0xFFFF)
+			emit_f16_to_f32_bits_rax(p)
+			movd_xmm_r32(e, .XMM0, .RAX)
+			if types.elem_of(tt, expr.type) == types.F64 {
+				cvtss2sd_xmm_xmm(e, .XMM0, .XMM0)
+			}
 		} else if src == .U64 {
 			emit_u64_to_float(p, types.elem_of(tt, expr.type) == types.F32)
 		} else if types.elem_of(tt, expr.type) == types.F32 {
