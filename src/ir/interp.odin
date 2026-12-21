@@ -891,7 +891,12 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 			align = 8
 		}
 		addr := align_up_u64(it.stack_top, align)
+		// size == -1: the runtime-sized form takes its byte count from the
+		// single operand.
 		size := u64(inst.size)
+		if inst.size < 0 {
+			size = arg(values, args, 0).i
+		}
 		if size == 0 {
 			size = 1
 		}

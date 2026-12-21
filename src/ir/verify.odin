@@ -603,10 +603,20 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 			}
 		}
 	case .Alloca:
+		// size == -1 with one operand is the runtime-sized form (the user's
+		// intrinsics.alloca, whose result is a rawptr); any other negative
+		// size is malformed.
 		if inst.size < 0 {
-			verr(errs, "%s: negative size", ctx)
+			if inst.size != -1 || len(args) != 1 {
+				verr(errs, "%s: negative size", ctx)
+			} else if !types.is_integer(tt, arg_type(fn, args[0])) {
+				verr(errs, "%s: dynamic size operand must be an integer", ctx)
+			}
+		} else if len(args) != 0 {
+			verr(errs, "%s: static alloca takes no operands", ctx)
 		}
-		if types.kind_of(tt, inst.type) != .Pointer {
+		rk := types.kind_of(tt, inst.type)
+		if rk != .Pointer && rk != .Multi_Pointer && rk != .Rawptr {
 			verr(errs, "%s: result must be a pointer", ctx)
 		}
 	case .Load:

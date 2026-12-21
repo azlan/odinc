@@ -6386,6 +6386,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		return INVALID_VALUE
 
+	case .Alloca:
+		return lower_alloca(l, e)
+
 	case:
 		if os.get_env("ODINC_DEBUG_IR_COLLECT", context.temp_allocator) != "" {
 			seen := false
@@ -6401,6 +6404,60 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_failf(l, "unsupported expression: %s", e.kind)
 		return INVALID_VALUE
 	}
+}
+
+// lower_alloca lowers the user's intrinsics.alloca(size[, align]): a stack
+// object whose lifetime runs to procedure exit (M8.146). A constant size up
+// to 1 MiB becomes a static frame slot at the requested alignment (the
+// direct emitter aligns to 16; when the source asks for more, the SSA frame
+// honors it); a runtime size (or an oversized constant) becomes the dynamic
+// alloca form, which lowers rsp at the allocation point. The checked node
+// carries the size in args[0] and, when written, the alignment expression
+// in args[1] (sema keeps it; the direct emitter ignores it).
+@(private)
+lower_alloca :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	if len(e.args) < 1 || e.args[0] == nil {
+		lower_fail(l, "alloca without a size operand")
+		return INVALID_VALUE
+	}
+	align: i64 = 16
+	if len(e.args) > 1 && e.args[1] != nil {
+		ae := e.args[1]
+		if ae.kind != .Int_Literal {
+			lower_fail(l, "alloca with a non-constant alignment")
+			return INVALID_VALUE
+		}
+		a := i64(ae.int_value)
+		if a <= 0 || (a & (a - 1)) != 0 {
+			lower_fail(l, "alloca alignment must be a power of two")
+			return INVALID_VALUE
+		}
+		if a > align {
+			align = a
+		}
+	}
+	size_expr := e.args[0]
+	if size_expr.kind == .Int_Literal && size_expr.int_value <= (1 << 20) {
+		sz := i64(size_expr.int_value)
+		if sz < 1 {
+			sz = 1
+		}
+		return append_inst(&l.b, Inst{
+			kind = .Alloca,
+			type = e.type,
+			size = sz,
+			align = align,
+		})
+	}
+	sz_val := lower_expr(l, size_expr)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	if !types.is_integer(l.tt, size_expr.type) {
+		lower_fail(l, "alloca size is not an integer")
+		return INVALID_VALUE
+	}
+	return alloca_dyn(&l.b, e.type, sz_val, align)
 }
 
 // lower_abort terminates the current block with a diagnostic write and

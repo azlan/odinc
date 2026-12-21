@@ -36487,14 +36487,25 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			if sz_al == nil {
 				return nil
 			}
+			// Keep the alignment operand (args[1] when present): the SSA
+			// backend honors it, the direct emitter rounds to 16 bytes.
+			al_al: ^checked.Expr
 			if len(e.args) == 2 {
-				_ = check_expr(c, e.args[1], false)
+				al_al = check_expr(c, e.args[1], false)
+				if al_al == nil {
+					return nil
+				}
 			}
 			out := new_expr(c)
 			out.kind = .Alloca
 			out.type = types.RAWPTR
 			out.pos = e.pos
-			out.args = make([]^checked.Expr, 1)
+			if al_al != nil {
+				out.args = make([]^checked.Expr, 2)
+				out.args[1] = al_al
+			} else {
+				out.args = make([]^checked.Expr, 1)
+			}
 			out.args[0] = sz_al
 			return out
 		}

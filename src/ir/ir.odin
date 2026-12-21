@@ -99,7 +99,9 @@ Inst_Kind :: enum u8 {
 	FPExt,
 	FPTrunc,
 
-	// Memory.
+	// Memory. Alloca reserves a stack object of `size` bytes (immediate) at
+	// `align` alignment; a runtime size is `size == -1` with the byte count
+	// as the single operand (the user's intrinsics.alloca).
 	Alloca,
 	Load,
 	Store,
@@ -539,6 +541,22 @@ alloca_aligned :: proc(b: ^Builder, type: types.ID, alignment: int) -> Value_ID 
 		kind = .Alloca,
 		type = types.add_pointer(b.tt, type),
 		size = i64(types.size_of(b.tt, type)),
+		align = align,
+	})
+}
+
+// alloca_dyn reserves a runtime-sized stack object (the user's
+// intrinsics.alloca): `size_value` is the byte count, `align` the requested
+// alignment in bytes. The result type is the given pointer type (rawptr for
+// the builtin); `size == -1` marks the dynamic form.
+alloca_dyn :: proc(b: ^Builder, type: types.ID, size_value: Value_ID, align: i64) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{size_value})
+	return append_inst(b, Inst{
+		kind = .Alloca,
+		type = type,
+		args_start = start,
+		args_len = n,
+		size = -1,
 		align = align,
 	})
 }
