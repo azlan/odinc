@@ -1666,7 +1666,7 @@ Known gap 4 (the SSA-built compiler's stack need) is essentially unchanged:
 recursion depth and the large direct-checker frames dominate, and alloca
 sharing is at its sound limit given call-argument escapes.
 
-### M8.139 evidence
+### M8.140 evidence
 
 **SSA frame shrink, call-argument escapes: compiler-generated result
 buffers handed over through the hidden sret pointer (RDI) no longer
@@ -7277,7 +7277,7 @@ were already emitted at every width above via `sel_mem_kind_ok`.
 4. The SSA-built compiler needs about twice the default stack to compile
    itself (segfaults at 8 MB, passes at 16 MB): SSA frames are larger and the
    compiler recurses deeply. (M8.130 widened alloca sharing slightly - probe
-   frame sum -2.24%. M8.139 closed the compiler-generated half of the
+   frame sum -2.24%. M8.140 closed the compiler-generated half of the
    remaining call-argument escapes: sequential sret result buffers share
    slots, probe frame sum -15.4% / allocas -20.4% at HEAD. The rest are
    genuine user pointer arguments, which stay unshareable.)
