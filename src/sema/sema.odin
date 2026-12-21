@@ -12876,7 +12876,7 @@ where_expr_trusted :: proc(e: ^ast.Expr, env: ^Const_Env) -> bool {
 			cb = intrinsic_alias_base(env, callee_wt, e.pos)
 		}
 		switch cb {
-		case "type_is_float", "type_is_integer", "type_is_complex", "type_is_quaternion", "type_is_boolean", "type_is_numeric", "type_is_number", "type_is_unsigned", "type_is_signed", "type_is_array":
+		case "type_is_float", "type_is_integer", "type_is_complex", "type_is_quaternion", "type_is_boolean", "type_is_numeric", "type_is_number", "type_is_unsigned", "type_is_signed", "type_is_array", "size_of", "align_of", "offset_of":
 			return true
 		}
 		return false
@@ -14258,6 +14258,11 @@ resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc, mo
 	}
 	for ei_nc in owned {
 		entry_nc := &c.const_env.entries[ei_nc]
+		if entry_nc.decl.expr != nil && entry_nc.decl.expr.kind == .Int_Literal && entry_nc.decl.expr.type_expr != nil {
+			if validate_written_poly_te(c.diags, entry_nc.decl.expr.type_expr) {
+				c.ok = false
+			}
+		}
 		if mode != .All {
 			is_dep := group_dep[entry_nc.decl.name]
 			if mode == .Without_Group_Deps && is_dep { continue }
@@ -14379,6 +14384,16 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	// the enclosing template is instantiated (duplicate polymorphic
 	// parameters report there, not while the template is unspecialized).
 	check_nested_poly_redecls_for_decl(c, decl)
+	for &p_inst_d in decl.params {
+		if p_inst_d.default_expr != nil && validate_written_poly_expr(c.diags, p_inst_d.default_expr) {
+			c.ok = false
+		}
+	}
+	for &rp_inst_d in decl.returns {
+		if rp_inst_d.default_expr != nil && validate_written_poly_expr(c.diags, rp_inst_d.default_expr) {
+			c.ok = false
+		}
+	}
 	// Build mangled name: decl.name + "$" + serial
 	serial := len(c.instantiations^) if c.instantiations != nil else 0
 	name_buf := make([dynamic]u8, 0, len(decl.name) + 8)
@@ -14756,6 +14771,10 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		}
 		for dd_ns in c.nested_distincts {
 			if dd_ns.pos < decl.pos || dd_ns.pos > decl.end_pos {
+				continue
+			}
+			if validate_written_poly_te(c.diags, dd_ns.underlying) {
+				c.ok = false
 				continue
 			}
 			scratch_dn: diag.List
@@ -18441,6 +18460,14 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			return types.INVALID, false
 		}
 	}
+	if validate_written_poly_expr(diags, tmpl.where_expr) {
+		return types.INVALID, false
+	}
+	for &fld_gs_v in tmpl.fields {
+		if validate_written_poly_te(diags, fld_gs_v.type_expr) {
+			return types.INVALID, false
+		}
+	}
 	if tmpl.where_expr != nil {
 		// A generic type's `where` clause is evaluated with its arguments
 		// substituted, exactly like a polymorphic procedure's at a call.
@@ -20190,6 +20217,14 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 		}
 		return types.INVALID, false
 	}
+	if validate_written_poly_expr(diags, tmpl.where_expr) {
+		return types.INVALID, false
+	}
+	for vte_gu_v in tmpl.variants {
+		if validate_written_poly_te(diags, vte_gu_v) {
+			return types.INVALID, false
+		}
+	}
 	if tmpl.where_expr != nil {
 		// A generic union's `where` clause is evaluated with its arguments
 		// substituted, exactly like a polymorphic procedure's at a call.
@@ -20688,6 +20723,94 @@ poly_redecl_walk_te :: proc(diags: ^diag.List, te: ^ast.Type_Expr, seen: ^map[st
 // declarations in a procedure's parameter list (`proc(x: $T, y: $T)`,
 // `proc($T: typeid, x: $T)`, `proc(x: [$N]int, y: [$N]int)`). Return types
 // are not declarations: a written `$T` there is diagnosed separately.
+// validate_written_poly_te diagnoses written `$Name` polymorphic references in
+// a type expression where the reference is not a polymorphic parameter
+// declaration (`F :: proc(x: $T) -> $T`, a proc literal, a struct field or
+// `where` clause, a local proc type alias). Bare poly names (`T`) are not
+// written references and stay valid inside an instantiated enclosing scope.
+@(private)
+written_poly_name_diag :: proc(diags: ^diag.List, name: string, pos: int) -> bool {
+	if name == "" {
+		return false
+	}
+	diag.add(diags, pos, "'$%s' is not a type", name)
+	return true
+}
+
+@(private)
+validate_written_poly_te :: proc(diags: ^diag.List, te: ^ast.Type_Expr) -> bool {
+	if te == nil {
+		return false
+	}
+	found := false
+	if te.kind == .Polymorphic && te.poly_ident_pos > 0 {
+		pos_n := te.poly_ident_pos
+		if written_poly_name_diag(diags, te.name, pos_n) {
+			found = true
+		}
+	}
+	if len(te.array_len_name) > 1 && te.array_len_name[0] == '$' {
+		pos_n := te.poly_ident_pos if te.poly_ident_pos > 0 else te.pos
+		if written_poly_name_diag(diags, te.array_len_name[1:], pos_n) {
+			found = true
+		}
+	}
+	if len(te.mat_cols_name) > 1 && te.mat_cols_name[0] == '$' {
+		pos_n := te.poly_ident_pos if te.poly_ident_pos > 0 else te.pos
+		if written_poly_name_diag(diags, te.mat_cols_name[1:], pos_n) {
+			found = true
+		}
+	}
+	if te.kind == .Bit_Set && len(te.bitset_underlying) > 1 && te.bitset_underlying[0] == '$' {
+		pos_n := te.poly_ident_pos if te.poly_ident_pos > 0 else te.pos
+		if written_poly_name_diag(diags, te.bitset_underlying[1:], pos_n) {
+			found = true
+		}
+	}
+	if validate_written_poly_te(diags, te.elem) { found = true }
+	if validate_written_poly_te(diags, te.key_elem) { found = true }
+	if validate_written_poly_te(diags, te.anon_bit_backing) { found = true }
+	if validate_written_poly_te(diags, te.array_index_type) { found = true }
+	if validate_written_poly_te(diags, te.bitset_underlying_te) { found = true }
+	if validate_written_poly_te(diags, te.when_else) { found = true }
+	for ta in te.type_args {
+		if validate_written_poly_te(diags, ta) { found = true }
+	}
+	for &pr in te.proc_params {
+		if validate_written_poly_te(diags, pr.type_expr) { found = true }
+	}
+	for &pr in te.proc_returns {
+		if validate_written_poly_te(diags, pr.type_expr) { found = true }
+	}
+	for &fld in te.anon_fields {
+		if validate_written_poly_te(diags, fld.type_expr) { found = true }
+	}
+	for tv in te.anon_variants {
+		if validate_written_poly_te(diags, tv) { found = true }
+	}
+	return found
+}
+
+@(private)
+validate_written_poly_expr :: proc(diags: ^diag.List, e: ^ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	found := false
+	if validate_written_poly_te(diags, e.type_expr) { found = true }
+	if validate_written_poly_expr(diags, e.left) { found = true }
+	if validate_written_poly_expr(diags, e.right) { found = true }
+	if validate_written_poly_expr(diags, e.low) { found = true }
+	if validate_written_poly_expr(diags, e.high) { found = true }
+	for a in e.args {
+		if validate_written_poly_expr(diags, a) { found = true }
+	}
+	for k in e.key_exprs {
+		if validate_written_poly_expr(diags, k) { found = true }
+	}
+	return found
+}
+
 @(private)
 poly_names_first_duplicate :: proc(names: []string) -> string {
 	if len(names) < 2 {
@@ -20763,6 +20886,161 @@ proc_inside_template_decl :: proc(file: ^ast.File, apd_index: int) -> bool {
 }
 
 @(private)
+proc_literal_written_poly_validate :: proc(diags: ^diag.List, apd: ^ast.Proc) -> bool {
+	found := false
+	for &p_lit in apd.params {
+		if validate_written_poly_te(diags, p_lit.type_expr) {
+			found = true
+		}
+	}
+	for &rp_lit in apd.returns {
+		if validate_written_poly_te(diags, rp_lit.type_expr) {
+			found = true
+		}
+	}
+	if validate_written_poly_te(diags, apd.return_type) {
+		found = true
+	}
+	return found
+}
+
+@(private)
+is_type_operand_intrinsic_name :: proc(name: string) -> bool {
+	cb := call_base_name(name)
+	switch cb {
+	case "size_of", "align_of", "offset_of", "typeid_of", "type_of", "transmute",
+	     "type_elem_type", "type_base_type", "type_core_type", "type_bit_set_elem_type",
+	     "type_integer_to_unsigned", "type_integer_to_signed",
+	     "type_proc_return_type", "type_proc_parameter_type", "type_merge":
+		return true
+	}
+	return false
+}
+
+// validate_written_poly_expr_shallow mirrors the reference's eager check of a
+// template's default expression: type-shaped operands of intrinsics, array
+// literal types, binary/ternary operands and direct `$T` values are rejected
+// at declaration time, while a `$T` nested in a non-intrinsic call or a
+// composite literal's field value is only rejected when the template
+// instantiates (validate_written_poly_expr runs then).
+@(private)
+validate_written_poly_expr_shallow :: proc(diags: ^diag.List, e: ^ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	found := false
+	if validate_written_poly_te(diags, e.type_expr) { found = true }
+	#partial switch e.kind {
+	case .Call:
+		if is_type_operand_intrinsic_name(e.name) || (e.name == "" && e.left != nil && e.left.kind == .Ident && is_type_operand_intrinsic_name(e.left.name)) {
+			for a in e.args {
+				if validate_written_poly_expr_shallow(diags, a) { found = true }
+			}
+		}
+	case .Struct_Literal, .Array_Literal, .Set_Literal:
+		// The literal's own type expression is checked above; field/element
+		// values wait for instantiation.
+	case:
+		if validate_written_poly_expr(diags, e.left) { found = true }
+		if validate_written_poly_expr(diags, e.right) { found = true }
+		if validate_written_poly_expr(diags, e.low) { found = true }
+		if validate_written_poly_expr(diags, e.high) { found = true }
+		for a in e.args {
+			if validate_written_poly_expr(diags, a) { found = true }
+		}
+		for k in e.key_exprs {
+			if validate_written_poly_expr(diags, k) { found = true }
+		}
+	}
+	return found
+}
+
+@(private)
+proc_defaults_written_poly_validate :: proc(diags: ^diag.List, apd: ^ast.Proc, shallow := false) -> bool {
+	found := false
+	for &p_def in apd.params {
+		if p_def.default_expr == nil {
+			continue
+		}
+		if shallow {
+			if validate_written_poly_expr_shallow(diags, p_def.default_expr) { found = true }
+		} else if validate_written_poly_expr(diags, p_def.default_expr) {
+			found = true
+		}
+	}
+	for &rp_def in apd.returns {
+		if rp_def.default_expr == nil {
+			continue
+		}
+		if shallow {
+			if validate_written_poly_expr_shallow(diags, rp_def.default_expr) { found = true }
+		} else if validate_written_poly_expr(diags, rp_def.default_expr) {
+			found = true
+		}
+	}
+	return found
+}
+
+@(private)
+expr_param_name_walk :: proc(e: ^ast.Expr, names: map[string]bool) -> (string, int, bool) {
+	if e == nil {
+		return "", 0, false
+	}
+	if e.kind == .Ident && names[e.name] {
+		return e.name, e.pos, true
+	}
+	if e.kind == .Call && e.name != "" && names[e.name] {
+		return e.name, e.pos, true
+	}
+	if n, p, ok := expr_param_name_walk(e.left, names); ok { return n, p, true }
+	if n, p, ok := expr_param_name_walk(e.right, names); ok { return n, p, true }
+	if n, p, ok := expr_param_name_walk(e.low, names); ok { return n, p, true }
+	if n, p, ok := expr_param_name_walk(e.high, names); ok { return n, p, true }
+	for a in e.args {
+		if n, p, ok := expr_param_name_walk(a, names); ok { return n, p, true }
+	}
+	for k in e.key_exprs {
+		if n, p, ok := expr_param_name_walk(k, names); ok { return n, p, true }
+	}
+	return "", 0, false
+}
+
+@(private)
+proc_default_param_refs_validate :: proc(diags: ^diag.List, apd: ^ast.Proc) -> bool {
+	names := make(map[string]bool, len(apd.params))
+	defer delete(names)
+	for &p_ref in apd.params {
+		if p_ref.name == "" || p_ref.name == "_" || p_ref.name[0] == '$' {
+			continue
+		}
+		names[p_ref.name] = true
+	}
+	if len(names) == 0 {
+		return false
+	}
+	found := false
+	for &p_def2 in apd.params {
+		if p_def2.default_expr == nil {
+			continue
+		}
+		if _, pos_ref, ok_ref := expr_param_name_walk(p_def2.default_expr, names); ok_ref {
+			diag.add(diags, pos_ref, "Default parameter cannot be another parameter")
+			found = true
+		}
+	}
+	for &rp_def2 in apd.returns {
+		if rp_def2.default_expr == nil {
+			continue
+		}
+		if _, pos_ref, ok_ref := expr_param_name_walk(rp_def2.default_expr, names); ok_ref {
+			diag.add(diags, pos_ref, "Default parameter cannot be another parameter")
+			found = true
+		}
+	}
+	return found
+}
+
+@(private)
 check_nested_poly_redecls_for_decl :: proc(c: ^Checker, decl: ^ast.Proc) {
 	file := c.ast_file
 	if file == nil || decl == nil {
@@ -20788,11 +21066,33 @@ check_nested_poly_redecls_for_decl :: proc(c: ^Checker, decl: ^ast.Proc) {
 		if apd.pos < decl.pos || apd.pos >= decl.end_pos {
 			continue
 		}
-		enc := enclosing_proc_index(file, apd.pos, pkg_number(apd.name), ai)
-		if enc != decl_index {
-			continue
-		}
 		if proc_check_poly_redecl(c.diags, &apd) {
+			c.ok = false
+		}
+		if is_anon_literal_name(apd.name) {
+			// Anonymous procedure literals can never declare polymorphic
+			// parameters: a named `$T: typeid` parameter is unspecialized,
+			// and a written `$T` in the signature is not a type.
+			if proc_declares_poly_params(&apd) {
+				diag.add(c.diags, apd.pos, "Unspecialized polymorphic procedure literal")
+				c.ok = false
+			} else if proc_literal_written_poly_validate(c.diags, &apd) {
+				c.ok = false
+			}
+		} else {
+			for &rp_n in apd.returns {
+				if return_type_poly_walk(c.diags, rp_n.type_expr) {
+					c.ok = false
+				}
+			}
+			if return_type_poly_walk(c.diags, apd.return_type) {
+				c.ok = false
+			}
+		}
+		if proc_defaults_written_poly_validate(c.diags, &apd) {
+			c.ok = false
+		}
+		if proc_default_param_refs_validate(c.diags, &apd) {
 			c.ok = false
 		}
 	}
@@ -22295,6 +22595,11 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		// constants as declarations in scope for the whole body.
 		if ci_na := find_const(check_const_env, te.name); ci_na >= 0 {
 			if decl_na := check_const_env.entries[ci_na].decl; decl_na != nil && decl_na.expr != nil {
+				if decl_na.expr.kind == .Int_Literal && decl_na.expr.type_expr != nil {
+					if validate_written_poly_te(diags, decl_na.expr.type_expr) {
+						return types.INVALID, false
+					}
+				}
 				env_na := check_const_env^
 				env_na.tt = tt
 				env_na.diags = diags
@@ -33527,6 +33832,10 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					continue
 				}
 				if tmpl.decl.where_expr != nil {
+					if validate_written_poly_expr(c.diags, tmpl.decl.where_expr) {
+						c.ok = false
+						continue
+					}
 					saved_sn_w := len(c.program.types.subst_names)
 					saved_si_w := len(c.program.types.subst_ids)
 					saved_in_w := len(c.program.types.int_subst_names)
@@ -47204,6 +47513,10 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 		for &dd, i in file.distincts {
+			if validate_written_poly_te(diags, dd.underlying) {
+				valid = false
+				continue
+			}
 			if !distinct_done[i] && type_expr_has_polymorphic(dd.underlying) {
 				if is_nested_decl_name(dd.name) {
 					continue
@@ -47224,10 +47537,17 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 		for &ptd, i in file.proc_types {
-			if !pt_done[i] && (type_expr_has_polymorphic(ptd.type_expr) || type_expr_has_unresolved_named(&program.types, ptd.type_expr)) {
+			if validate_written_poly_te(diags, ptd.type_expr) {
+				valid = false
 				continue
 			}
 			if !pt_done[i] {
+				if type_expr_has_polymorphic(ptd.type_expr) {
+					// A generic procedure type declaration (`proc($T: typeid,
+					// x: T)`) is accepted as a declaration; using it as a
+					// variable type is rejected when the name is resolved.
+					continue
+				}
 				pt, pt_ok := resolve_type_expr(&program.types, ptd.type_expr, diags, "procedure type")
 				if !pt_ok || pt == types.INVALID || types.kind_of(&program.types, pt) != .Procedure {
 					valid = false
@@ -48078,21 +48398,18 @@ types.add_alias(&program.types, cd.name, tid)
 		if apd.name == "main" {
 			has_main = true
 		}
+		inside_tpl := proc_inside_template_decl(file, apd_index)
 		// Duplicate written `$T` declarations in a procedure signature are
 		// rejected at declaration time; nested declarations inside an
 		// uninstantiated generic procedure are checked when it instantiates.
-		if !proc_inside_template_decl(file, apd_index) {
+		if !inside_tpl {
 			if proc_check_poly_redecl(diags, &apd) {
 				valid = false
 			}
 		}
-		// A written `$Name` in a return type is rejected at declaration time
-		// by the reference checker (the return must use the bare parameter
-		// name). Templates are never signature-resolved unless instantiated,
-		// so diagnose here, exactly once, for every top-level declaration.
-		// Nested procedure literals are checked in the enclosing scope,
-		// where an enclosing polymorphic parameter may be named with `$`.
-		if apd.parent_proc_name == "" && !is_anon_literal_name(apd.name) {
+		// A written `$Name` in a named procedure's return type is rejected at
+		// declaration time (the return must use the bare parameter name).
+		if !inside_tpl && !is_anon_literal_name(apd.name) {
 			for &rp_rp in apd.returns {
 				if return_type_poly_walk(diags, rp_rp.type_expr) {
 					valid = false
@@ -48102,18 +48419,29 @@ types.add_alias(&program.types, cd.name, tid)
 				valid = false
 			}
 		}
+		if !inside_tpl {
+			// An anonymous procedure literal that declares its own polymorphic
+			// parameters can never be specialized in place: the reference
+			// checker rejects it even when it is immediately called (only a
+			// named declaration is a specialization template). A written `$T`
+			// in a literal signature is not a type either.
+			if is_anon_literal_name(apd.name) {
+				if proc_declares_poly_params(&apd) {
+					diag.add(diags, apd.pos, "Unspecialized polymorphic procedure literal")
+					valid = false
+				} else if proc_literal_written_poly_validate(diags, &apd) {
+					valid = false
+				}
+			}
+			if proc_defaults_written_poly_validate(diags, &apd, len(apd.poly_names) > 0 || len(apd.enclosing_poly_names) > 0) {
+				valid = false
+			}
+			if proc_default_param_refs_validate(diags, &apd) {
+				valid = false
+			}
+		}
 		if len(apd.poly_names) == 0 && len(apd.enclosing_poly_names) == 0 {
 			continue
-		}
-		// An anonymous procedure literal that declares its own polymorphic
-		// parameters can never be specialized in place: the reference checker
-		// rejects it even when it is immediately called (only a named
-		// declaration is a specialization template). Bare references to an
-		// enclosing procedure's parameters are fine: the literal is checked
-		// per instantiation of the enclosing procedure.
-		if is_anon_literal_name(apd.name) && proc_declares_poly_params(&apd) {
-			diag.add(diags, apd.pos, "Unspecialized polymorphic procedure literal")
-			valid = false
 		}
 		poly_names := make([dynamic]string, 0, len(apd.poly_names) + len(apd.enclosing_poly_names))
 		for en in apd.enclosing_poly_names {
