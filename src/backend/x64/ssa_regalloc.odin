@@ -235,12 +235,15 @@ Ra_Block :: struct {
 }
 
 // Ra_Loop is one natural loop in instruction positions: every block from the
-// header to the latch. Used to keep splits out of the back edge (a value live
-// at the header must keep one location for the whole loop).
+// header to the latch. A split inside the loop for a value live at the header
+// needs the restore plan of ra_loop_split_plan; without it the split is
+// declined and the value spills (or keeps its register) as a whole segment.
 @(private)
 Ra_Loop :: struct {
-	header:    int, // doubled position of the header block's first instruction
-	latch_end: int, // doubled position after the latch block's last instruction
+	header:        int, // doubled position of the header block's first instruction
+	latch_end:     int, // doubled position after the latch block's last instruction
+	header_block:  int, // block index of the header
+	latch_block:   int, // block index of the latch (the back-edge source)
 }
 
 @(private)
@@ -452,6 +455,8 @@ ra_build_liveness :: proc(fn: ^M_Function) -> Ra_Liveness {
 			append(&lv.loops, Ra_Loop{
 				header = 2 * lv.blocks[s].first,
 				latch_end = 2 * lv.blocks[b].last + 1,
+				header_block = s,
+				latch_block = b,
 			})
 			for k in s ..= b {
 				lv.loop_depth[k] += 1
@@ -693,7 +698,7 @@ Ra_Interval :: struct {
 	remat:         Remat_Kind,
 	remat_inst:    int, // MIR index of the defining instruction (remat template)
 	remat_imm:     i64, // constant value for Remat_Kind.Const
-	loop_carried:  bool, // extended across a back edge: splitting is unsafe
+	loop_carried:  bool, // extended across a back edge: splitting needs the ra_loop_split_plan restore plan
 }
 
 // Ra_Slot is one storage slot for a spilled segment. The span is the segment's
@@ -735,6 +740,13 @@ Ra_Seg :: struct {
 	crossed_calls: int, // call clobber points inside [start, end)
 	gp_mask:      u16, // registers clobbered by the encoding inside [start, end)
 	xmm_mask:     u16,
+	// loop_split marks the head segment of a split inside a loop the value is
+	// live-in to (ra_loop_split_plan): the head keeps its register up to the
+	// split point, the next segment is the spill slot, and ra_rewrite emits a
+	// slot->register restore move before every unconditional jump from the
+	// tail segment back to a head-segment block (the latch), so the next
+	// iteration reads the header location again.
+	loop_split:   bool,
 }
 
 @(private)
@@ -1004,12 +1016,44 @@ ra_spill_seg :: proc(fn: ^M_Function, seg: ^Ra_Seg, slot_list: ^[dynamic]Ra_Slot
 	seg.slot_id = len(slot_list^) - 1
 }
 
+// Ra_Reservation is the header register of one loop-carried split
+// (ra_loop_split_plan) held back from values that are live-in to a spanned
+// loop header: such a value reads its header location in the next iteration,
+// and the restore move at the latch writes the reserved register with the
+// split value, so no other live-in value may sit there. Values that are not
+// live-in to any spanned header (their segment starts inside the loop and
+// they are dead, or redefined, before any header-region read) may reuse the
+// register in the loop body - freeing it is the point of the split.
+@(private)
+Ra_Reservation :: struct {
+	reg:     u8,
+	kind:    M_Loc_Kind,
+	until:   int, // doubled latch_end of the outermost spanned loop
+	vreg:    int,
+	blocked: []bool, // per vreg: live-in to a spanned header (or the split value)
+}
+
+// ra_reservation_blocks reports whether `reg` of bank `kind` is reserved
+// against the segment starting at `cur_start` of vreg `cur_vreg`.
+@(private)
+ra_reservation_blocks :: proc(reservations: []Ra_Reservation, kind: M_Loc_Kind, reg: u8, cur_vreg, cur_start: int) -> bool {
+	for r in reservations {
+		if r.kind == kind && r.reg == reg && cur_start < r.until && cur_vreg >= 0 && cur_vreg < len(r.blocked) && r.blocked[cur_vreg] {
+			return true
+		}
+	}
+	return false
+}
+
 // ra_find_partner picks the second register of a 2-word segment.
 @(private)
-ra_find_partner :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra_Seg, gp_used, xmm_used: ^[16]bool, first: u8) -> u8 {
+ra_find_partner :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra_Seg, gp_used, xmm_used: ^[16]bool, first: u8, reservations: []Ra_Reservation = nil) -> u8 {
 	if ra_vreg_is_float(fn, cur.vreg) {
 		for x in XMM_ALLOCATABLE {
 			if xmm_used[x] || u8(x) == first {
+				continue
+			}
+			if ra_reservation_blocks(reservations, .XMM, u8(x), cur.vreg, cur.start) {
 				continue
 			}
 			if ra_seg_reg_ok(u8(x), .XMM, active, segs, cur) {
@@ -1019,6 +1063,9 @@ ra_find_partner :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra
 	} else {
 		for r in GP_ALLOCATABLE {
 			if gp_used[r] || u8(r) == first {
+				continue
+			}
+			if ra_reservation_blocks(reservations, .GP, u8(r), cur.vreg, cur.start) {
 				continue
 			}
 			if ra_seg_reg_ok(u8(r), .GP, active, segs, cur) {
@@ -1033,16 +1080,16 @@ ra_find_partner :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra
 // a vreg's first segment), then any free register of the right bank, then a
 // partner register for 2-word values.
 @(private)
-ra_pick_regs :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra_Seg, gp_used, xmm_used: ^[16]bool, hint: M_Loc, has_hint: bool) -> (M_Loc, bool) {
+ra_pick_regs :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra_Seg, gp_used, xmm_used: ^[16]bool, hint: M_Loc, has_hint: bool, reservations: []Ra_Reservation = nil) -> (M_Loc, bool) {
 	is_float := ra_vreg_is_float(fn, cur.vreg)
 	words := int(ra_vreg_words(fn, cur.vreg))
 	picked := M_Loc{}
 	if has_hint {
 		bank_ok := (is_float && hint.kind == .XMM) || (!is_float && hint.kind == .GP)
-		if bank_ok && ra_seg_loc_ok(hint, active, segs, cur) {
+		if bank_ok && !ra_reservation_blocks(reservations, hint.kind, hint.reg, cur.vreg, cur.start) && ra_seg_loc_ok(hint, active, segs, cur) {
 			picked = M_Loc{kind = hint.kind, reg = hint.reg}
 			if words == 2 {
-				picked.reg2 = ra_find_partner(fn, cur, active, segs, gp_used, xmm_used, picked.reg)
+				picked.reg2 = ra_find_partner(fn, cur, active, segs, gp_used, xmm_used, picked.reg, reservations)
 				if picked.reg2 == 0 {
 					picked = M_Loc{}
 				}
@@ -1057,6 +1104,9 @@ ra_pick_regs :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra_Se
 			if xmm_used[x] {
 				continue
 			}
+			if ra_reservation_blocks(reservations, .XMM, u8(x), cur.vreg, cur.start) {
+				continue
+			}
 			if ra_seg_reg_ok(u8(x), .XMM, active, segs, cur) {
 				picked = M_Loc{kind = .XMM, reg = u8(x)}
 				break
@@ -1065,6 +1115,9 @@ ra_pick_regs :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra_Se
 	} else {
 		for r in GP_ALLOCATABLE {
 			if gp_used[r] {
+				continue
+			}
+			if ra_reservation_blocks(reservations, .GP, u8(r), cur.vreg, cur.start) {
 				continue
 			}
 			if ra_seg_reg_ok(u8(r), .GP, active, segs, cur) {
@@ -1077,7 +1130,7 @@ ra_pick_regs :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra_Se
 		return M_Loc{}, false
 	}
 	if words == 2 {
-		picked.reg2 = ra_find_partner(fn, cur, active, segs, gp_used, xmm_used, picked.reg)
+		picked.reg2 = ra_find_partner(fn, cur, active, segs, gp_used, xmm_used, picked.reg, reservations)
 		if picked.reg2 == 0 {
 			return M_Loc{}, false
 		}
@@ -1608,6 +1661,18 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 	xmm_used := [16]bool{}
 	slot_list := make([dynamic]Ra_Slot)
 	defer delete(slot_list)
+	// Header-register reservations of loop-carried splits (ra_loop_split_plan):
+	// the register stays unavailable to values live-in to a spanned header
+	// until the outermost spanned latch.
+	reservations := make([dynamic]Ra_Reservation)
+	defer {
+		for r in reservations {
+			delete(r.blocked)
+		}
+		delete(reservations)
+	}
+	loop_header_blocks := make([dynamic]int)
+	defer delete(loop_header_blocks)
 
 	for len(heap.items) > 0 {
 		si := ra_heap_pop(&heap, segs[:])
@@ -1647,7 +1712,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 			}
 		}
 		for {
-			loc, ok := ra_pick_regs(fn, &segs[si], active[:], segs[:], &gp_used, &xmm_used, hint, has_hint)
+			loc, ok := ra_pick_regs(fn, &segs[si], active[:], segs[:], &gp_used, &xmm_used, hint, has_hint, reservations[:])
 			if ok {
 				segs[si].loc = loc
 				segs[si].state = .Active
@@ -1682,15 +1747,45 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 				}
 			}
 			if victim >= 0 && segs[victim].start < segs[si].start {
-				can_split := allow_split && !ra_split_unsafe(intervals[segs[victim].vreg].start, segs[si].start, lv.loops[:])
+				vv := segs[victim].vreg
+				// A split inside a spanned loop is declined by ra_split_unsafe
+				// unless the restore plan (ra_loop_split_plan) proves the
+				// slot->register restore at the latch sound; on any decline
+				// the victim spills as a whole segment below, as before.
+				unsafe_loop := ra_split_unsafe(intervals[vv].start, segs[si].start, lv.loops[:])
+				loop_plan := false
+				if unsafe_loop {
+					loop_plan = ra_loop_split_plan(fn, &lv, intervals[:], segs[:], seg_head, &use_idx, last_def, victim, segs[si].start, &loop_header_blocks)
+				}
+				can_split := allow_split && (!unsafe_loop || loop_plan)
 				if can_split && ra_split_victim(fn, &segs, seg_last, &slot_list, &alloc, &use_idx, last_def, intervals[:], &lv, victim, segs[si].start) {
+					if loop_plan && seg_last[vv] >= 0 && segs[seg_last[vv]].state == .Spilled {
+						segs[victim].loop_split = true
+						until := 0
+						blocked := make([]bool, nv)
+						for hb in loop_header_blocks {
+							for lp in lv.loops {
+								if lp.header_block == hb && lp.latch_end > until {
+									until = lp.latch_end
+								}
+							}
+							for w in 0 ..< nv {
+								if ra_bits_has(lv.live_in[hb * lv.words:][:lv.words], w) {
+									blocked[w] = true
+								}
+							}
+						}
+						blocked[vv] = true
+						append(&reservations, Ra_Reservation{reg = segs[victim].loc.reg, kind = segs[victim].loc.kind, until = until, vreg = vv, blocked = blocked})
+					}
 					ra_release(segs[victim].loc, &gp_used, &xmm_used)
 					ra_active_remove(&active, victim)
 					continue
 				}
 				// A victim that cannot be split (loop-carried across the back
-				// edge, or a split whose spill store would not dominate its
-				// reloads) is moved to a slot as a whole segment: its defs and
+				// edge without a restore plan from ra_loop_split_plan, or a
+				// split whose spill store would not dominate its reloads) is
+				// moved to a slot as a whole segment: its defs and
 				// uses all map to the slot, no boundary move is introduced,
 				// and its register goes to the higher-weight interval.
 				ra_release(segs[victim].loc, &gp_used, &xmm_used)
@@ -1853,11 +1948,13 @@ ra_seg_seek :: proc(segs: []Ra_Seg, head: int, pos: int, inclusive_end := false)
 }
 
 // ra_split_unsafe reports whether splitting a segment of a value whose
-// interval starts at `iv_start` at position `p` would break the back edge. A
-// value live at a loop header keeps flowing around the loop: after the back
-// edge the next iteration reads positions before `p`, which would map to the
-// head's (clobbered) register. Splits at or before the header, or after the
-// latch, are safe - the whole loop stays in one part.
+// interval starts at `iv_start` at position `p` would break the back edge
+// without a restore plan. A value live at a loop header keeps flowing around
+// the loop: after the back edge the next iteration reads positions before
+// `p`, which would map to the head's (clobbered) register. Splits at or
+// before the header, or after the latch, are safe - the whole loop stays in
+// one part. Inside the loop, ra_loop_split_plan may still approve the split
+// with a slot->register restore move at the latch (see Ra_Seg.loop_split).
 //
 // The loop-carried property belongs to the value's interval, not to the
 // current segment: an earlier allowed split (at the header) leaves a tail that
@@ -1871,6 +1968,129 @@ ra_split_unsafe :: proc(iv_start: int, p: int, loops: []Ra_Loop) -> bool {
 		}
 	}
 	return false
+}
+
+// ra_label_blocks maps every label immediate to its block index (the same
+// correspondence ra_build_liveness uses for successors).
+@(private)
+ra_label_blocks :: proc(fn: ^M_Function, lv: ^Ra_Liveness) -> map[u32]int {
+	m := make(map[u32]int)
+	for b in 0 ..< len(lv.blocks) {
+		fi := lv.blocks[b].first
+		if fi >= 0 && fi < len(fn.insts) && fn.insts[fi].op == .Label {
+			m[u32(fn.insts[fi].imm)] = b
+		}
+	}
+	return m
+}
+
+// ra_loop_split_plan reports whether cutting the active segment `vi` at `p`
+// (inside a loop the value's interval spans, the case ra_split_unsafe
+// declines) can be made sound with per-range locations: the head segment
+// keeps its register in [iv.start, p), the tail lives in its spill slot in
+// [p, end), and ra_rewrite emits a slot->register restore move before every
+// unconditional jump from the tail back to a head block, so the next
+// iteration reads the header location again. The slot is canonical between
+// definitions (ra_rewrite's at-def stores), so exits from the head region to
+// a post-loop read of the slot stay correct without an edge move; the
+// dominance checks in ra_split_victim still gate the tail reads.
+//
+// Declines (the caller then falls back to spilling or keeping the whole
+// segment, exactly as before this plan existed):
+//   - the victim is not the value's first segment;
+//   - the value is rematerializable (its split tail would not be a slot to
+//     restore from), is a 2-word value, or is a Vec128 (one register but a
+//     16-byte slot: the per-word boundary machinery does not cover it here);
+//   - no tail segment would exist (no use at or after `p` and no definition
+//     at or after `p`): there is nothing to restore from at the latch;
+//   - the value is not live-in to every spanned loop's header (the header
+//     reads are then redefined from definitions inside the loop and this
+//     plan's restore does not describe them);
+//   - a spanned loop's latch block has no unconditional jump to its header;
+//   - a conditional jump in the tail region targets a head-region block:
+//     restoring only on the taken edge needs an edge trampoline, which the
+//     rewrite does not build for these moves.
+//
+// On success `header_blocks` receives the header block of every spanned loop.
+@(private)
+ra_loop_split_plan :: proc(fn: ^M_Function, lv: ^Ra_Liveness, intervals: []Ra_Interval, segs: []Ra_Seg, seg_head: []int, use_idx: ^Ra_Use_Index, last_def: []int, vi: int, p: int, header_blocks: ^[dynamic]int) -> bool {
+	v := segs[vi].vreg
+	if v < 0 || v >= len(intervals) || seg_head[v] != vi {
+		return false
+	}
+	iv := &intervals[v]
+	if iv.remat != .None || ra_vreg_words(fn, v) != 1 || fn.vregs[v].class == .Vec128 {
+		return false
+	}
+	if segs[vi].loc.kind != .GP && segs[vi].loc.kind != .XMM {
+		return false
+	}
+	if ra_next_use(use_idx, v, p, segs[vi].end) >= segs[vi].end && last_def[v] < p {
+		return false
+	}
+	clear(header_blocks)
+	any_spanned := false
+	for lp in lv.loops {
+		if iv.start > lp.header || p <= lp.header || p > lp.latch_end {
+			continue
+		}
+		any_spanned = true
+		if lp.header_block < 0 || lp.header_block >= len(lv.blocks) {
+			return false
+		}
+		if !ra_bits_has(lv.live_in[lp.header_block * lv.words:][:lv.words], v) {
+			return false
+		}
+		append(header_blocks, lp.header_block)
+	}
+	if !any_spanned {
+		return false
+	}
+	label_block := ra_label_blocks(fn, lv)
+	defer delete(label_block)
+	for &inst, i in fn.insts {
+		if inst.op != .Jmp && inst.op != .Jcc {
+			continue
+		}
+		t, found := label_block[u32(inst.imm)]
+		if !found {
+			continue
+		}
+		tpos := 2 * lv.blocks[t].first
+		if inst.op == .Jcc && 2*i >= p && tpos >= iv.start && tpos < p {
+			return false
+		}
+	}
+	for lp in lv.loops {
+		spanned := false
+		for hb in header_blocks^ {
+			if hb == lp.header_block && iv.start <= lp.header && p > lp.header && p <= lp.latch_end {
+				spanned = true
+				break
+			}
+		}
+		if !spanned {
+			continue
+		}
+		if lp.latch_block < 0 || lp.latch_block >= len(lv.blocks) {
+			return false
+		}
+		has_jmp := false
+		for i in lv.blocks[lp.latch_block].first ..= lv.blocks[lp.latch_block].last {
+			inst := &fn.insts[i]
+			if inst.op != .Jmp {
+				continue
+			}
+			if t, found := label_block[u32(inst.imm)]; found && t == lp.header_block {
+				has_jmp = true
+				break
+			}
+		}
+		if !has_jmp {
+			return false
+		}
+	}
+	return true
 }
 
 // ra_tail_dominated reports whether the store block dominates every read of
@@ -1898,7 +2118,9 @@ ra_tail_dominated :: proc(use_idx: ^Ra_Use_Index, v, lo, hi: int, lv: ^Ra_Livene
 // register: the tail's short segments then need a restore move at the loop
 // latch, which measured worse than the folded reloads a plain spill gets
 // (pressure_loop 244M vs 210M retired instructions; fib and call_heavy
-// unchanged, pressure_straight 182 vs 156).
+// unchanged, pressure_straight 182 vs 156). A loop-carried split approved by
+// ra_loop_split_plan is the one exception: its tail is the plain spill slot
+// (never re-queued) and ra_rewrite restores the head register at the latch.
 //
 // Returns false (leaving the segment untouched) when the split would separate
 // the spill store from a reload: the store at `p` must dominate every read of
@@ -3164,6 +3386,64 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 				append(&boundaries, bd)
 			}
 			s = n
+		}
+	}
+	// Loop-carried splits (segs marked loop_split by ra_loop_split_plan): the
+	// tail segment lives in the slot from the split point on, but the next
+	// iteration reads the head segment's register at the loop header. Emit a
+	// slot->register restore before every unconditional jump from the tail
+	// segment to a head-segment block (the latch), executed after the phi
+	// copies in that block. Conditional back edges are declined by the plan,
+	// so no restore is ever owed on a fallthrough path. Exits need no move:
+	// the at-def stores above keep the slot canonical at every definition, so
+	// a post-loop read of the slot sees the current value on every path.
+	{
+		has_loop_split := false
+		for v in 0 ..< len(alloc.seg_head) {
+			if h := alloc.seg_head[v]; h >= 0 && alloc.segs[h].loop_split {
+				has_loop_split = true
+				break
+			}
+		}
+		if has_loop_split {
+			lv2 := ra_build_liveness(fn)
+			defer ra_liveness_destroy(&lv2)
+			label_block := ra_label_blocks(fn, &lv2)
+			defer delete(label_block)
+			for v in 0 ..< len(alloc.seg_head) {
+				h := alloc.seg_head[v]
+				if h < 0 || !alloc.segs[h].loop_split {
+					continue
+				}
+				t := alloc.segs[h].next
+				if t < 0 || alloc.segs[t].state != .Spilled || alloc.segs[t].loc.kind != .Slot {
+					continue
+				}
+				for &inst, i in fn.insts {
+					if inst.op != .Jmp {
+						continue
+					}
+					tb, found := label_block[u32(inst.imm)]
+					if !found {
+						continue
+					}
+					if ra_seg_seek(alloc.segs, h, 2 * i) != t {
+						continue
+					}
+					if ra_seg_seek(alloc.segs, h, 2 * lv2.blocks[tb].first) != h {
+						continue
+					}
+					bd := Ra_Boundary{
+						inst = i, vreg = v, from = alloc.segs[t].loc, to = alloc.segs[h].loc,
+						words = ra_vreg_words(fn, v), type_id = fn.vregs[v].type, remat_inst = -1,
+						seg = t,
+					}
+					if record_prov {
+						bd.block = ra_region_of(fn.insts[:], i)
+					}
+					append(&boundaries, bd)
+				}
+			}
 		}
 	}
 	slice.sort_by(boundaries[:], ra_boundary_cmp)
