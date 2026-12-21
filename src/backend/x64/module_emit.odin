@@ -9547,6 +9547,106 @@ strip_distinct_mat :: proc(tt: ^types.Table, id: types.ID) -> types.ID {
 	return cur
 }
 
+// Complex32 matrix helpers (M8.164 follow-up): matrix lanes are packed
+// f16 halves, so every element goes through the same widen/narrow steps as
+// scalar complex32 (emit_complex_binary / SSA lower_complex32_binary). The
+// f16 conversion helpers clobber R8-R11/RCX/RDX/RAX, so buffer bases live in
+// stack slots and are reloaded per half; widened parts and results stage in
+// RBP temps.
+
+// Widen the f16 half at base+disp into XMM dst as f32. The base register is
+// consumed before the conversion helpers clobber it; callers needing it again
+// must reload it (or address through a slot / RBP).
+@(private)
+emit_c32_widen_half_xmm :: proc(p: ^Proc_Builder, base: Reg, disp: i32, dst: Xmm) {
+	e := &p.m.e
+	movzx_r64_m16(e, .RAX, base, disp)
+	emit_f16_to_f32_bits_rax(p)
+	movd_xmm_r32(e, dst, .RAX)
+}
+
+// Store XMM src narrowed to f16 at RBP+disp.
+@(private)
+emit_c32_narrow_xmm_to_rbp :: proc(p: ^Proc_Builder, src: Xmm, disp: i32) {
+	e := &p.m.e
+	movd_r32_xmm(e, .RAX, src)
+	emit_f32_to_f16_bits_rax(p)
+	mov_m16_r64(e, .RBP, disp, .RAX)
+}
+
+// Widen both halves of the complex32 at RBP+disp into f32 temps.
+@(private)
+emit_c32_widen_elem_rbp :: proc(p: ^Proc_Builder, disp, re_disp, im_disp: i32) {
+	e := &p.m.e
+	emit_c32_widen_half_xmm(p, .RBP, disp, .XMM0)
+	movss_m32_xmm(e, .RBP, re_disp, .XMM0)
+	emit_c32_widen_half_xmm(p, .RBP, disp + 2, .XMM0)
+	movss_m32_xmm(e, .RBP, im_disp, .XMM0)
+}
+
+// Widen both halves of the complex32 at [slot]+off, where the RBP-relative
+// slot holds the buffer base; the base is reloaded per half.
+@(private)
+emit_c32_widen_elem_slot :: proc(p: ^Proc_Builder, slot_disp, off, re_disp, im_disp: i32) {
+	e := &p.m.e
+	mov_r64_m64(e, .R10, .RBP, slot_disp)
+	emit_c32_widen_half_xmm(p, .R10, off, .XMM0)
+	movss_m32_xmm(e, .RBP, re_disp, .XMM0)
+	mov_r64_m64(e, .R10, .RBP, slot_disp)
+	emit_c32_widen_half_xmm(p, .R10, off + 2, .XMM0)
+	movss_m32_xmm(e, .RBP, im_disp, .XMM0)
+}
+
+// Complex32 multiply on widened f32 temps (ar/ai/br/bi are RBP disps): every
+// product and the final sum/difference narrowed to f16, mirroring
+// emit_complex_binary's complex32 Mul. The 4-byte result lands at
+// RBP+dst_disp.
+@(private)
+emit_c32_mul_widened :: proc(p: ^Proc_Builder, ar, ai, br, bi, dst_disp: i32) {
+	e := &p.m.e
+	prod_re1 := alloc_temp(p, 2)
+	prod_im1 := alloc_temp(p, 2)
+	prod_re2 := alloc_temp(p, 2)
+	prod_im2 := alloc_temp(p, 2)
+	emit_complex32_product_narrowed(p, ar, br, -i32(prod_re1))
+	emit_complex32_product_narrowed(p, ai, bi, -i32(prod_im1))
+	emit_complex32_product_narrowed(p, ar, bi, -i32(prod_re2))
+	emit_complex32_product_narrowed(p, ai, br, -i32(prod_im2))
+	emit_c32_widen_half_xmm(p, .RBP, -i32(prod_re1), .XMM0)
+	emit_c32_widen_half_xmm(p, .RBP, -i32(prod_im1), .XMM1)
+	emit_complex_arith(e, .Sub, false, .XMM0, .XMM1)
+	emit_c32_narrow_xmm_to_rbp(p, .XMM0, dst_disp)
+	emit_c32_widen_half_xmm(p, .RBP, -i32(prod_re2), .XMM0)
+	emit_c32_widen_half_xmm(p, .RBP, -i32(prod_im2), .XMM1)
+	emit_complex_arith(e, .Add, false, .XMM0, .XMM1)
+	emit_c32_narrow_xmm_to_rbp(p, .XMM0, dst_disp + 2)
+}
+
+// Complex32 add/sub on widened f32 temps: one f32 op per part, narrowed once
+// (mirrors emit_complex_binary's complex32 Add/Sub).
+@(private)
+emit_c32_addsub_widened :: proc(p: ^Proc_Builder, op: checked.Binary_Op, ar, ai, br, bi, dst_disp: i32) {
+	e := &p.m.e
+	movss_xmm_m32(e, .XMM0, .RBP, ar)
+	movss_xmm_m32(e, .XMM1, .RBP, br)
+	emit_complex_arith(e, op, false, .XMM0, .XMM1)
+	emit_c32_narrow_xmm_to_rbp(p, .XMM0, dst_disp)
+	movss_xmm_m32(e, .XMM0, .RBP, ai)
+	movss_xmm_m32(e, .XMM1, .RBP, bi)
+	emit_complex_arith(e, op, false, .XMM0, .XMM1)
+	emit_c32_narrow_xmm_to_rbp(p, .XMM0, dst_disp + 2)
+}
+
+// Copy the 4-byte complex32 at RBP+src_disp into the buffer whose base is in
+// the stack slot at dst_slot_disp, at byte offset off.
+@(private)
+emit_c32_copy_to_slot :: proc(p: ^Proc_Builder, src_disp, dst_slot_disp, off: i32) {
+	e := &p.m.e
+	mov_r32_m32(e, .RAX, .RBP, src_disp)
+	mov_r64_m64(e, .RCX, .RBP, dst_slot_disp)
+	mov_m32_r64(e, .RCX, off, .RAX)
+}
+
 @(private)
 emit_matrix_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
@@ -9566,6 +9666,9 @@ emit_matrix_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	is_f64 := ek == .F64 || ek == .Complex128
 	is_float_elem := ek == .F32 || ek == .F64
 	is_cplx_elem := ek == .Complex64 || ek == .Complex128
+	// complex32 lanes are packed f16 halves (4 bytes), not f32 parts: the
+	// generic complex paths below load/store them at f32 width and diverge.
+	is_c32_elem := ek == .Complex64 && types.kind_of(tt, types.elem_of(tt, elem_id)) == .F16
 	op := expr.binary_op
 
 	scalar_right := lk == .Matrix && rk != .Matrix && rk != .Array
@@ -9607,7 +9710,86 @@ emit_matrix_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		// Matrix (in R8) op scalar (stored at RBP-scalar_off).
 		mat_off_base: Reg = .R8
 		part_size := 8 if is_f64 else 4
-		if is_cplx_elem && op == .Mul {
+		if is_c32_elem && (op == .Add || op == .Sub || op == .Mul) {
+			// An untyped literal scalar operand initializes a diagonal
+			// matrix in the reference checker, so `M * 2` / `2 * M` (and
+			// `M *= 2`) are diagonal-matrix products: the off-diagonal zero
+			// terms participate with their 0*inf -> NaN and signed-zero
+			// contributions. A typed scalar (variable or construct) stays
+			// an elementwise scalar operation.
+			c32_diag_scalar := false
+			if op == .Mul {
+				sc_ex := scalar_left ? expr.left : expr.right
+				for sc_ex.kind == .Conversion && sc_ex.left != nil {
+					sc_ex = sc_ex.left
+				}
+				c32_diag_scalar = sc_ex.kind == .Int_Literal || sc_ex.kind == .Float_Literal
+			}
+			// Per-element scalar complex32 op with per-step f16 narrowing
+			// (M8.164 follow-up), operand order following scalar_left.
+			mbase := alloc_temp(p, 8)
+			dbase := alloc_temp(p, 8)
+			mov_m64_r64(e, .RBP, -i32(mbase), mat_off_base)
+			mov_m64_r64(e, .RBP, -i32(dbase), .R10)
+			c32_ar := alloc_temp(p, 4)
+			c32_ai := alloc_temp(p, 4)
+			c32_br := alloc_temp(p, 4)
+			c32_bi := alloc_temp(p, 4)
+			c32_dst := alloc_temp(p, 4)
+			if op == .Mul && c32_diag_scalar {
+				// Diagonal-matrix product: result[i,j] accumulates
+				// M[i,k]*D[k,j] (right scalar) or D[i,k]*M[k,j] (left
+				// scalar) over k, with D diagonal = the scalar and
+				// off-diagonal entries +0, exactly like matrix multiply.
+				zero_t := alloc_temp(p, 4)
+				emit_zero_bytes_at_rbp(p, -i32(zero_t), 4)
+				c32_acc := alloc_temp(p, 4)
+				nn := rinfo.mat_rows if scalar_left else linfo.mat_rows
+				for r in 0 ..< nn {
+					for c in 0 ..< nn {
+						ooff := mat_storage_off(oinfo, 4, r, c)
+						for k in 0 ..< nn {
+							if scalar_left {
+								if k == r {
+									emit_c32_widen_elem_rbp(p, -i32(scalar_off), -i32(c32_ar), -i32(c32_ai))
+								} else {
+									emit_c32_widen_elem_rbp(p, -i32(zero_t), -i32(c32_ar), -i32(c32_ai))
+								}
+								emit_c32_widen_elem_slot(p, -i32(mbase), mat_storage_off(rinfo, 4, k, c), -i32(c32_br), -i32(c32_bi))
+							} else {
+								emit_c32_widen_elem_slot(p, -i32(mbase), mat_storage_off(linfo, 4, r, k), -i32(c32_ar), -i32(c32_ai))
+								if k == c {
+									emit_c32_widen_elem_rbp(p, -i32(scalar_off), -i32(c32_br), -i32(c32_bi))
+								} else {
+									emit_c32_widen_elem_rbp(p, -i32(zero_t), -i32(c32_br), -i32(c32_bi))
+								}
+							}
+							emit_c32_mul_widened(p, -i32(c32_ar), -i32(c32_ai), -i32(c32_br), -i32(c32_bi), -i32(c32_dst))
+							emit_c32_widen_elem_rbp(p, -i32(c32_dst), -i32(c32_ar), -i32(c32_ai))
+							emit_c32_widen_elem_slot(p, -i32(dbase), ooff, -i32(c32_br), -i32(c32_bi))
+							emit_c32_addsub_widened(p, .Add, -i32(c32_ar), -i32(c32_ai), -i32(c32_br), -i32(c32_bi), -i32(c32_acc))
+							emit_c32_copy_to_slot(p, -i32(c32_acc), -i32(dbase), ooff)
+						}
+					}
+				}
+			} else {
+				for off := 0; off < result_size; off += 4 {
+					if scalar_left {
+						emit_c32_widen_elem_rbp(p, -i32(scalar_off), -i32(c32_ar), -i32(c32_ai))
+						emit_c32_widen_elem_slot(p, -i32(mbase), i32(off), -i32(c32_br), -i32(c32_bi))
+					} else {
+						emit_c32_widen_elem_slot(p, -i32(mbase), i32(off), -i32(c32_ar), -i32(c32_ai))
+						emit_c32_widen_elem_rbp(p, -i32(scalar_off), -i32(c32_br), -i32(c32_bi))
+					}
+					if op == .Mul {
+						emit_c32_mul_widened(p, -i32(c32_ar), -i32(c32_ai), -i32(c32_br), -i32(c32_bi), -i32(c32_dst))
+					} else {
+						emit_c32_addsub_widened(p, op, -i32(c32_ar), -i32(c32_ai), -i32(c32_br), -i32(c32_bi), -i32(c32_dst))
+					}
+					emit_c32_copy_to_slot(p, -i32(c32_dst), -i32(dbase), i32(off))
+				}
+			}
+		} else if is_cplx_elem && op == .Mul {
 			t0 := alloc_temp(p, 8)
 			t1 := alloc_temp(p, 8)
 			t2 := alloc_temp(p, 8)
@@ -9769,6 +9951,30 @@ emit_matrix_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_m64_r64(e, .RBP, -i32(f16_r), .R9)
 			mov_m64_r64(e, .RBP, -i32(f16_d), .R10)
 		}
+		// complex32 lanes likewise spill their bases for the f16 helpers.
+		c32_l := 0
+		c32_r := 0
+		c32_d := 0
+		c32_ar := 0
+		c32_ai := 0
+		c32_br := 0
+		c32_bi := 0
+		c32_prod := 0
+		c32_acc := 0
+		if is_c32_elem {
+			c32_l = alloc_temp(p, 8)
+			c32_r = alloc_temp(p, 8)
+			c32_d = alloc_temp(p, 8)
+			mov_m64_r64(e, .RBP, -i32(c32_l), .R8)
+			mov_m64_r64(e, .RBP, -i32(c32_r), .R9)
+			mov_m64_r64(e, .RBP, -i32(c32_d), .R10)
+			c32_ar = alloc_temp(p, 4)
+			c32_ai = alloc_temp(p, 4)
+			c32_br = alloc_temp(p, 4)
+			c32_bi = alloc_temp(p, 4)
+			c32_prod = alloc_temp(p, 4)
+			c32_acc = alloc_temp(p, 4)
+		}
 		for r in 0 ..< rows_r {
 			for c in 0 ..< cols_r {
 				ooff := mat_storage_off(oinfo, elem_size, r, c) if lk == .Matrix && rk == .Matrix else (i32(r * elem_size) if lk == .Matrix else i32(c * elem_size))
@@ -9792,6 +9998,20 @@ emit_matrix_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 						emit_load_complex_part(e, is_f64, .XMM1, .R10, ooff)
 						if is_f64 { addsd_xmm_xmm(e, .XMM0, .XMM1) } else { addss_xmm_xmm(e, .XMM0, .XMM1) }
 						emit_store_complex_part(e, is_f64, .R10, ooff, .XMM0)
+					} else if is_c32_elem {
+						// prod = a*b as scalar complex32 (per-step f16
+						// narrowing), then acc += prod as scalar complex32
+						// add, sequentially over k (the result buffer starts
+						// zeroed): the oracle's accumulation order.
+						emit_c32_widen_elem_slot(p, -i32(c32_l), aoff, -i32(c32_ar), -i32(c32_ai))
+						emit_c32_widen_elem_slot(p, -i32(c32_r), boff, -i32(c32_br), -i32(c32_bi))
+						emit_c32_mul_widened(p, -i32(c32_ar), -i32(c32_ai), -i32(c32_br), -i32(c32_bi), -i32(c32_prod))
+						emit_c32_widen_elem_rbp(p, -i32(c32_prod), -i32(c32_ar), -i32(c32_ai))
+						emit_c32_widen_elem_slot(p, -i32(c32_d), ooff, -i32(c32_br), -i32(c32_bi))
+						// prod + acc (the oracle's accumulation order: both-NaN
+						// payload selection follows the product operand).
+						emit_c32_addsub_widened(p, .Add, -i32(c32_ar), -i32(c32_ai), -i32(c32_br), -i32(c32_bi), -i32(c32_acc))
+						emit_c32_copy_to_slot(p, -i32(c32_acc), -i32(c32_d), ooff)
 					} else if is_cplx_elem {
 						emit_load_complex_part(e, is_f64, .XMM0, .R8, aoff)
 						emit_store_complex_part(e, is_f64, .RBP, -i32(t0), .XMM0)
@@ -9869,6 +10089,27 @@ emit_matrix_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	part_size := 8 if is_f64 else 4
 	if ek == .F16 {
 		emit_f16_arith_mem(p, op, result_size, elem_size, .R8, .R9, .R10)
+	} else if is_c32_elem {
+		// Elementwise complex32 add/sub: widen both halves, one f32 op,
+		// narrow once (the f32-width loop below would add the packed halves
+		// as one f32).
+		c32_l := alloc_temp(p, 8)
+		c32_r := alloc_temp(p, 8)
+		c32_d := alloc_temp(p, 8)
+		mov_m64_r64(e, .RBP, -i32(c32_l), .R8)
+		mov_m64_r64(e, .RBP, -i32(c32_r), .R9)
+		mov_m64_r64(e, .RBP, -i32(c32_d), .R10)
+		c32_ar := alloc_temp(p, 4)
+		c32_ai := alloc_temp(p, 4)
+		c32_br := alloc_temp(p, 4)
+		c32_bi := alloc_temp(p, 4)
+		c32_dst := alloc_temp(p, 4)
+		for off := 0; off < result_size; off += 4 {
+			emit_c32_widen_elem_slot(p, -i32(c32_l), i32(off), -i32(c32_ar), -i32(c32_ai))
+			emit_c32_widen_elem_slot(p, -i32(c32_r), i32(off), -i32(c32_br), -i32(c32_bi))
+			emit_c32_addsub_widened(p, op, -i32(c32_ar), -i32(c32_ai), -i32(c32_br), -i32(c32_bi), -i32(c32_dst))
+			emit_c32_copy_to_slot(p, -i32(c32_dst), -i32(c32_d), i32(off))
+		}
 	} else if is_float_elem {
 		for off := 0; off < result_size; off += elem_size {
 			emit_load_complex_part(e, is_f64, .XMM0, .R8, i32(off))
@@ -9990,40 +10231,54 @@ emit_elem_mul :: proc(p: ^Proc_Builder, elem: types.ID, lb: Reg, lo: i32, rb: Re
 		mov_m16_r64(e, .RCX, doff, .RAX)
 	case .Complex64, .Complex128:
 		is128 := ek == .Complex128
-		part := 8 if is128 else 4
-		mov_r64_m64(e, .R8, .RBP, -i32(l_s))
-		mov_r64_m64(e, .R9, .RBP, -i32(r_s))
-		emit_load_complex_part(e, is128, .XMM0, .R8, lo)
-		emit_load_complex_part(e, is128, .XMM1, .R8, lo + i32(part))
-		emit_load_complex_part(e, is128, .XMM2, .R9, ro)
-		emit_load_complex_part(e, is128, .XMM3, .R9, ro + i32(part))
-		// re = are*bre - aim*bim
-		if is128 {
-			movsd_xmm_xmm(e, .XMM4, .XMM0)
-			movsd_xmm_xmm(e, .XMM5, .XMM1)
-			mulsd_xmm_xmm(e, .XMM4, .XMM2)
-			mulsd_xmm_xmm(e, .XMM5, .XMM3)
-			subsd_xmm_xmm(e, .XMM4, .XMM5)
+		if !is128 && types.kind_of(tt, types.elem_of(tt, base)) == .F16 {
+			// complex32 element multiply (hadamard/outer/array lanes):
+			// scalar complex32 narrowing per product and sum.
+			c32_ar := alloc_temp(p, 4)
+			c32_ai := alloc_temp(p, 4)
+			c32_br := alloc_temp(p, 4)
+			c32_bi := alloc_temp(p, 4)
+			c32_dst := alloc_temp(p, 4)
+			emit_c32_widen_elem_slot(p, -i32(l_s), lo, -i32(c32_ar), -i32(c32_ai))
+			emit_c32_widen_elem_slot(p, -i32(r_s), ro, -i32(c32_br), -i32(c32_bi))
+			emit_c32_mul_widened(p, -i32(c32_ar), -i32(c32_ai), -i32(c32_br), -i32(c32_bi), -i32(c32_dst))
+			emit_c32_copy_to_slot(p, -i32(c32_dst), -i32(d_s), doff)
 		} else {
-			movss_xmm_xmm(e, .XMM4, .XMM0)
-			movss_xmm_xmm(e, .XMM5, .XMM1)
-			mulss_xmm_xmm(e, .XMM4, .XMM2)
-			mulss_xmm_xmm(e, .XMM5, .XMM3)
-			subss_xmm_xmm(e, .XMM4, .XMM5)
+			part := 8 if is128 else 4
+			mov_r64_m64(e, .R8, .RBP, -i32(l_s))
+			mov_r64_m64(e, .R9, .RBP, -i32(r_s))
+			emit_load_complex_part(e, is128, .XMM0, .R8, lo)
+			emit_load_complex_part(e, is128, .XMM1, .R8, lo + i32(part))
+			emit_load_complex_part(e, is128, .XMM2, .R9, ro)
+			emit_load_complex_part(e, is128, .XMM3, .R9, ro + i32(part))
+			// re = are*bre - aim*bim
+			if is128 {
+				movsd_xmm_xmm(e, .XMM4, .XMM0)
+				movsd_xmm_xmm(e, .XMM5, .XMM1)
+				mulsd_xmm_xmm(e, .XMM4, .XMM2)
+				mulsd_xmm_xmm(e, .XMM5, .XMM3)
+				subsd_xmm_xmm(e, .XMM4, .XMM5)
+			} else {
+				movss_xmm_xmm(e, .XMM4, .XMM0)
+				movss_xmm_xmm(e, .XMM5, .XMM1)
+				mulss_xmm_xmm(e, .XMM4, .XMM2)
+				mulss_xmm_xmm(e, .XMM5, .XMM3)
+				subss_xmm_xmm(e, .XMM4, .XMM5)
+			}
+			mov_r64_m64(e, .R10, .RBP, -i32(d_s))
+			emit_store_complex_part(e, is128, .R10, doff, .XMM4)
+			// im = are*bim + aim*bre
+			if is128 {
+				mulsd_xmm_xmm(e, .XMM0, .XMM3)
+				mulsd_xmm_xmm(e, .XMM1, .XMM2)
+				addsd_xmm_xmm(e, .XMM0, .XMM1)
+			} else {
+				mulss_xmm_xmm(e, .XMM0, .XMM3)
+				mulss_xmm_xmm(e, .XMM1, .XMM2)
+				addss_xmm_xmm(e, .XMM0, .XMM1)
+			}
+			emit_store_complex_part(e, is128, .R10, doff + i32(part), .XMM0)
 		}
-		mov_r64_m64(e, .R10, .RBP, -i32(d_s))
-		emit_store_complex_part(e, is128, .R10, doff, .XMM4)
-		// im = are*bim + aim*bre
-		if is128 {
-			mulsd_xmm_xmm(e, .XMM0, .XMM3)
-			mulsd_xmm_xmm(e, .XMM1, .XMM2)
-			addsd_xmm_xmm(e, .XMM0, .XMM1)
-		} else {
-			mulss_xmm_xmm(e, .XMM0, .XMM3)
-			mulss_xmm_xmm(e, .XMM1, .XMM2)
-			addss_xmm_xmm(e, .XMM0, .XMM1)
-		}
-		emit_store_complex_part(e, is128, .R10, doff + i32(part), .XMM0)
 	case .Array, .Simd:
 		einfo := types.info_of(tt, base)
 		sub := einfo.elem
