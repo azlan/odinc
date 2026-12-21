@@ -34580,6 +34580,12 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				constraint_inexact := false
 				for param in tmpl.decl.params {
 					if len(param.name) > 1 && param.name[0] == '$' {
+						// `$T: typeid` binds a type by construction; `typeid` is a
+						// value type, so re-matching it against the bound type
+						// would always fail and wrongly demote the candidate.
+						if param.type_expr != nil && param.type_expr.kind == .Named && param.type_expr.name == "typeid" {
+							continue
+						}
 						for pn, pi2 in tmpl.poly_names {
 							if pn == param.name[1:] && bounds[pi2] != types.INVALID {
 								if !infer_poly_from_type(c, tmpl, param.type_expr, bounds[pi2], bounds, &int_bounds, &string_bounds) {
