@@ -13836,11 +13836,70 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	if make_kind == .Map {
 		temp_off := alloc_temp(p, 32)
 		emit_zero_bytes_at_rbp(p, -i32(temp_off), 32)
+		// A capacity argument (positional in left, named cap/capacity in
+		// right) reserves the bucket block, mirroring the reference
+		// make_map_cap: the resulting map is non-nil, which nil checks
+		// after the make observe. Evaluate it before the allocator,
+		// matching the builtin's argument order.
+		cap_expr := expr.left
+		if cap_expr == nil {
+			cap_expr = expr.right
+		}
+		cap_temp := 0
+		if cap_expr != nil {
+			cap_temp = alloc_temp(p, 8)
+			emit_expr(p, cap_expr)
+			mov_m64_r64(e, .RBP, -i32(cap_temp), .RAX)
+		}
 		if info.available {
 			proc_temp := alloc_temp(p, 8)
 			data_temp := alloc_temp(p, 8)
 			if emit_allocator_to_temps(p, info, alloc_expr, proc_temp, data_temp) {
 				emit_allocator_temps_to_disp(p, info, -i32(temp_off), 16, proc_temp, data_temp)
+			}
+		}
+		if cap_temp > 0 {
+			if reserve_idx := get_proc_by_base(p.m, "map_reserve_dynamic"); reserve_idx >= 0 {
+				callee := &p.m.program.procs[reserve_idx]
+				neg_l := new_label(p)
+				ok_l := new_label(p)
+				mov_r64_m64(e, .RAX, .RBP, -i32(cap_temp))
+				test_r64_r64(e, .RAX, .RAX)
+				emit_jcc(p, .S, neg_l)
+				emit_jmp(p, ok_l)
+				bind_label(p, neg_l)
+				if !p.no_bounds_check {
+					emit_trap_with_message(p, transmute([]u8)string("Invalid map capacity for make\n"))
+					// emit_trap_with_message does not return; the
+					// error store below is for the no-bounds path.
+				}
+				mov_r64_imm64(e, .RAX, 3) // Allocator_Error.Invalid_Argument
+				mov_m64_r64(e, .RBP, -i32(err_temp), .RAX)
+				emit_jmp(p, ok_l)
+				bind_label(p, ok_l)
+				// Only reserve a non-negative capacity (zero is a
+				// no-op in the runtime and keeps the map nil).
+				mov_r64_m64(e, .RAX, .RBP, -i32(cap_temp))
+				test_r64_r64(e, .RAX, .RAX)
+				skip_l := new_label(p)
+				emit_jcc(p, .E, skip_l)
+				map_ptr_temp := alloc_temp(p, 8)
+				lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+				mov_m64_r64(e, .RBP, -i32(map_ptr_temp), .RAX)
+				info_temp := alloc_temp(p, 8)
+				emit_map_info_ref(p, make_base)
+				mov_m64_r64(e, .RBP, -i32(info_temp), .RAX)
+				loc_temp := 0
+				if callee.param_count >= 4 {
+					loc_size := types.size_of(tt, callee.locals[3].type)
+					if loc_size < 1 { loc_size = 1 }
+					loc_temp = alloc_temp(p, loc_size)
+					emit_zero_bytes_at_rbp(p, -i32(loc_temp), loc_size)
+				}
+				arg_offs := [4]int{map_ptr_temp, info_temp, cap_temp, loc_temp}
+				nargs := 4 if callee.param_count >= 4 else callee.param_count
+				_ = emit_direct_call(p, reserve_idx, arg_offs[:nargs])
+				bind_label(p, skip_l)
 			}
 		}
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
