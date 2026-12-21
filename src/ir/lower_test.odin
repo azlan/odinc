@@ -3796,6 +3796,73 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// 128-bit int <-> float conversions (M8.147): the lowering expands
+		// them to the direct emitter's exact word sequences (guard/sticky
+		// ties-to-even for int -> float, hi/lo reconstruction with
+		// saturation for float -> int). NaN follows the direct emitter:
+		// the cvtt indefinite value leaks through the unordered path, so
+		// +NaN reads as 2^63 in magnitude (the oracle saturates NaN by
+		// sign instead; that divergence is the direct backend's).
+		"i128_float_conversions",
+		`package main
+to_f64_u :: #force_no_inline proc(x: u128) -> f64 { return f64(x) }
+to_f32_u :: #force_no_inline proc(x: u128) -> f32 { return f32(x) }
+to_f64_s :: #force_no_inline proc(x: i128) -> f64 { return f64(x) }
+to_i128 :: #force_no_inline proc(x: f64) -> i128 { return i128(x) }
+to_u128 :: #force_no_inline proc(x: f64) -> u128 { return u128(x) }
+to_i128_32 :: #force_no_inline proc(x: f32) -> i128 { return i128(x) }
+to_u128_32 :: #force_no_inline proc(x: f32) -> u128 { return u128(x) }
+main :: proc() -> int {
+	// int -> float: ties-to-even at the guard bit, mantissa overflow
+	if transmute(u64)to_f64_u(0x1_00000000_00000800) != 0x43f0000000000000 { return 1 }
+	if transmute(u64)to_f64_u(0x1_00000000_00001800) != 0x43f0000000000002 { return 2 }
+	if transmute(u64)to_f64_u(0x1fffff_ffffffff_ffffffff_ffffffff) != 0x4740000000000000 { return 3 }
+	if transmute(u32)to_f32_u(0x1fffff_ffffffff_ffffffff_ffffffff) != 0x7a000000 { return 4 }
+	if transmute(u64)to_f64_u(0xffffffff_ffffffff_ffffffff_ffffffff) != 0x47f0000000000000 { return 5 }
+	if transmute(u32)to_f32_u(0xffffffff_ffffffff_ffffffff_ffffffff) != 0x7f800000 { return 6 }
+	if transmute(u64)to_f64_u(0) != 0 { return 7 }
+	// int -> f32 goes through f64 (double rounding), like both backends:
+	// 2^100 + 2^77 + 2^76 - 1 is just below an f32 tie that rounds up.
+	if transmute(u32)to_f32_u(0x10_00002fff_ffffffff_ffffffff) != 0x71800002 { return 8 }
+	// signed: magnitude negation + sign bit (patterns via transmute: a
+	// unary minus on a pair is a pre-existing interp limitation)
+	min128 := transmute(i128)u128(0x80000000_00000000_00000000_00000000)
+	if transmute(u64)to_f64_s(min128) != 0xc7e0000000000000 { return 9 }
+	neg64 := transmute(i128)u128(0xffffffff_fffffffe_ffffffff_ffffffff)
+	if transmute(u64)to_f64_s(neg64) != 0xc3f0000000000000 { return 10 }
+	// float -> int: exact hi/lo reconstruction across the 2^64 split
+	if transmute(u128)to_i128(transmute(f64)0x43f0000000000001) != u128(0x1_00000000_00001000) { return 11 }
+	if to_u128(transmute(f64)0x43f0000000000001) != u128(0x1_00000000_00001000) { return 12 }
+	if transmute(u128)to_i128(transmute(f64)0xc630000000010000) != u128(0xffffffef_ffffffff_00000000_00000000) { return 13 }
+	// saturation at the target limits (signed 2^127, unsigned 2^128)
+	if transmute(u128)to_i128(transmute(f64)0x47e0000000000000) != u128(0x7fffffffffffffff_ffffffffffffffff) { return 14 }
+	if to_u128(transmute(f64)0x47e0000000000000) != u128(0x80000000_00000000_00000000_00000000) { return 15 }
+	if transmute(u128)to_i128(transmute(f64)0xc7e0000000000000) != u128(0x80000000_00000000_00000000_00000000) { return 16 }
+	if to_u128(transmute(f64)0xc7e0000000000000) != 0 { return 17 }
+	if to_u128(transmute(f64)0x47f0000000000000) != u128(0xffffffff_ffffffff_ffffffff_ffffffff) { return 18 }
+	if transmute(u128)to_i128(transmute(f64)0x47f0000000000000) != u128(0x7fffffffffffffff_ffffffffffffffff) { return 19 }
+	// truncation toward zero
+	if transmute(u128)to_i128(transmute(f64)0x3ffffbe76c8b4396) != 1 { return 20 }
+	if transmute(u128)to_i128(transmute(f64)0xbffffbe76c8b4396) != u128(0xffffffffffffffff_ffffffffffffffff) { return 21 }
+	if to_u128(transmute(f64)0xbffffbe76c8b4396) != 0 { return 22 }
+	// infinities saturate by sign
+	if transmute(u128)to_i128(transmute(f64)0x7ff0000000000000) != u128(0x7fffffffffffffff_ffffffffffffffff) { return 23 }
+	if to_u128(transmute(f64)0x7ff0000000000000) != u128(0xffffffff_ffffffff_ffffffff_ffffffff) { return 24 }
+	if transmute(u128)to_i128(transmute(f64)0xfff0000000000000) != u128(0x80000000_00000000_00000000_00000000) { return 25 }
+	if to_u128(transmute(f64)0xfff0000000000000) != 0 { return 26 }
+	// NaN: direct-emitter semantics (see the case comment)
+	if transmute(u128)to_i128(transmute(f64)0x7ff8000000000000) != u128(0x8000000000000000) { return 27 }
+	if to_u128(transmute(f64)0x7ff8000000000000) != u128(0x8000000000000000) { return 28 }
+	if transmute(u128)to_i128(transmute(f64)0xfff8000000000000) != u128(0xffffffffffffffff_8000000000000000) { return 29 }
+	if to_u128(transmute(f64)0xfff8000000000000) != 0 { return 30 }
+	// f32 sources widen to f64 first
+	if transmute(u128)to_i128_32(transmute(f32)u32(0x71800000)) != u128(0x10_00000000_00000000_00000000) { return 31 }
+	if to_u128_32(transmute(f32)u32(0x7f7fffff)) != u128(0xffffff00_00000000_00000000_00000000) { return 32 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// Scalar IR ops on 2-word (Pair_Int) values: `lower_binary` emits one
 		// scalar Add/Sub/And/Or/Xor on the pair for u128/i128 (shifts, mul and
 		// div/rem are diverted to word sequences), negation of an i128 pair,
@@ -8809,6 +8876,47 @@ main :: proc() -> int {
 	if probe(3) != 87577 { return 1 }
 	if probe(0) != 68114 { return 2 }
 	if probe(7) != 113492 { return 3 }
+	return 42
+}`,
+	},
+	{
+		// 128-bit int <-> float conversions (M8.147): the SSA lowering
+		// expands them to the direct emitter's exact sequences, so this
+		// checks exit-code equivalence of the two compiled backends over
+		// the tie/saturation/NaN edges (direct NaN semantics included).
+		"i128_float_conversions",
+		`package main
+to_f64_u :: #force_no_inline proc(x: u128) -> f64 { return f64(x) }
+to_f32_u :: #force_no_inline proc(x: u128) -> f32 { return f32(x) }
+to_f64_s :: #force_no_inline proc(x: i128) -> f64 { return f64(x) }
+to_f32_s :: #force_no_inline proc(x: i128) -> f32 { return f32(x) }
+to_f16_s :: #force_no_inline proc(x: i128) -> f16 { return f16(x) }
+to_i128 :: #force_no_inline proc(x: f64) -> i128 { return i128(x) }
+to_u128 :: #force_no_inline proc(x: f64) -> u128 { return u128(x) }
+to_i128_32 :: #force_no_inline proc(x: f32) -> i128 { return i128(x) }
+to_i128_16 :: #force_no_inline proc(x: f16) -> i128 { return i128(x) }
+main :: proc() -> int {
+	if transmute(u64)to_f64_u(0x1_00000000_00000800) != 0x43f0000000000000 { return 1 }
+	if transmute(u64)to_f64_u(0x1_00000000_00001800) != 0x43f0000000000002 { return 2 }
+	if transmute(u64)to_f64_u(0x1fffff_ffffffff_ffffffff_ffffffff) != 0x4740000000000000 { return 3 }
+	if transmute(u32)to_f32_u(0x1fffff_ffffffff_ffffffff_ffffffff) != 0x7a000000 { return 4 }
+	if transmute(u64)to_f64_u(0xffffffff_ffffffff_ffffffff_ffffffff) != 0x47f0000000000000 { return 5 }
+	if transmute(u32)to_f32_u(0xffffffff_ffffffff_ffffffff_ffffffff) != 0x7f800000 { return 6 }
+	if transmute(u32)to_f32_u(0x10_00002fff_ffffffff_ffffffff) != 0x71800002 { return 8 }
+	min128: i128 = -0x80000000_00000000_00000000_00000000
+	if transmute(u64)to_f64_s(min128) != 0xc7e0000000000000 { return 9 }
+	if transmute(u32)to_f32_s(min128) != 0xff000000 { return 10 }
+	neg64: i128 = -0x1_00000000_00000001
+	if transmute(u64)to_f64_s(neg64) != 0xc3f0000000000000 { return 11 }
+	if transmute(u16)to_f16_s(neg64) != 0xfc00 { return 12 }
+	if transmute(u128)to_i128(transmute(f64)0x43f0000000000001) != u128(0x1_00000000_00001000) { return 13 }
+	if transmute(u128)to_i128(transmute(f64)0xc630000000010000) != u128(0xffffffef_ffffffff_00000000_00000000) { return 14 }
+	if transmute(u128)to_i128(transmute(f64)0x47e0000000000000) != u128(0x7fffffffffffffff_ffffffffffffffff) { return 15 }
+	if to_u128(transmute(f64)0x47f0000000000000) != u128(0xffffffff_ffffffff_ffffffff_ffffffff) { return 16 }
+	if transmute(u128)to_i128(transmute(f64)0x7ff8000000000000) != u128(0x8000000000000000) { return 17 }
+	if transmute(u128)to_i128(transmute(f64)0xfff8000000000000) != u128(0xffffffffffffffff_8000000000000000) { return 18 }
+	if transmute(u128)to_i128_32(transmute(f32)u32(0x71800000)) != u128(0x10_00000000_00000000_00000000) { return 19 }
+	if transmute(u128)to_i128_16(transmute(f16)u16(0x7bff)) != 65504 { return 20 }
 	return 42
 }`,
 	},
