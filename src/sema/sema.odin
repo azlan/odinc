@@ -34569,11 +34569,20 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				if !infer_ok {
 					continue
 				}
+				// Re-run each bound parameter's constraint against its bound.
+				// A failure does not reject the candidate: a dynamic array
+				// converts to a slice, so `$T/[]$E` with T = [dynamic]int is a
+				// viable (but not exact) call. It only demotes exactness below,
+				// so a same-kind overload (`$T/[dynamic]$E`) wins, which is
+				// what the reference ranks.
+				constraint_inexact := false
 				for param in tmpl.decl.params {
 					if len(param.name) > 1 && param.name[0] == '$' {
 						for pn, pi2 in tmpl.poly_names {
 							if pn == param.name[1:] && bounds[pi2] != types.INVALID {
-								infer_poly_from_type(c, tmpl, param.type_expr, bounds[pi2], bounds, &int_bounds, &string_bounds)
+								if !infer_poly_from_type(c, tmpl, param.type_expr, bounds[pi2], bounds, &int_bounds, &string_bounds) {
+									constraint_inexact = true
+								}
 							}
 						}
 					}
@@ -34659,7 +34668,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				// exactly (a group call such as apply_with_arg(add_one,
 				// i16(41)) must not select the i32 member just because it
 				// comes first and add_one's default ^int coerces).
-				exact_tidx := true
+				exact_tidx := !constraint_inexact
 				if len(cand_tidxs) > 1 || plain_best_score < (1 << 30) {
 					for param_ex, param_pi_ex in tmpl.decl.params {
 						if param_ex.type_expr == nil || param_pi_ex >= len(param_sorted_idx) || param_sorted_idx[param_pi_ex] < 0 {

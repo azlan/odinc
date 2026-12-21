@@ -4222,6 +4222,47 @@ main :: proc() -> int {
 	return s[0] + t[3] + len(u)
 }'
 
+# The location words of a bounds failure are shared by every check in a
+# procedure. When the first emitted check sits on a path that never runs, a
+# later failure used to report through uninitialized stack words: the log
+# formatter then dereferenced a garbage file-path pointer (regression: OLS
+# hover segfaulted inside do_location_header). `prime` dirties the stack
+# area the target frame reuses so the stale words are never accidentally
+# zero.
+expect_runtime_failure bounds_location_initialized "clean-location" 'package main
+import "base:runtime"
+import "core:fmt"
+
+prime :: proc() {
+	junk: [768]u64
+	for i in 0 ..< len(junk) { junk[i] = 0xAAAAAAAAAAAAAAAA }
+	if junk[0] == 0 { fmt.eprintln("unreachable") }
+}
+
+report :: proc(prefix, message: string, loc: runtime.Source_Code_Location) -> ! {
+	if len(loc.file_path) == 0 && loc.line == 0 && loc.column == 0 {
+		fmt.eprintln("clean-location")
+	} else {
+		fmt.eprintfln("dirty-location filelen=%d line=%d col=%d", len(loc.file_path), loc.line, loc.column)
+	}
+	runtime.trap()
+}
+
+target :: proc(flag: bool) {
+	if flag {
+		a := []int{1}
+		_ = a[0]
+	}
+	b := []int{}
+	_ = b[0]
+}
+
+main :: proc() {
+	context.assertion_failure_proc = report
+	prime()
+	target(false)
+}'
+
 build_and_run stack_string_arguments 10 'package main
 cat :: proc(a, b, c, d: string) -> int { return len(a) + len(b) + len(c) + len(d) }
 main :: proc() -> int { return cat("a", "bb", "ccc", "dddd") }'
@@ -21278,6 +21319,25 @@ main :: proc() -> int {
 	if g([]int{1, 2}) != 2 { return 2 }
 	if g([]int{}) != 2 { return 3 }
 	return 0
+}'
+
+# A [dynamic] type argument converts to a []$E constraint but is not an exact
+# match, so the [dynamic]$E member still outranks the slice member. Picking
+# the slice member made slice.to_dynamic return a slice-shaped header: the
+# dynamic array lost its capacity and allocator (regression: OLS hover
+# crashed indexing an empty field-type list).
+build_and_run_output proc_group_typeid_dynamic_over_slice 0 "ok" 'package main
+import "core:fmt"
+import "core:slice"
+which_slice :: proc($T: typeid/[]$E) -> string { return "slice" }
+which_dyn :: proc($T: typeid/[dynamic]$E) -> string { return "dynamic" }
+which :: proc { which_slice, which_dyn }
+g :: proc($E: typeid) -> string { return which([dynamic]E) }
+main :: proc() {
+	if g(int) != "dynamic" { fmt.print("wrong-group"); return }
+	d := slice.to_dynamic([]int{1, 2})
+	if len(d) != 2 || cap(d) != 2 { fmt.print("wrong-header"); return }
+	fmt.print("ok")
 }'
 
 # A `where` condition on a procedure-group member gates it (and its
