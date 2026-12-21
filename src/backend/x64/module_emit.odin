@@ -266,6 +266,10 @@ Proc_Builder :: struct {
 	jump_fixups: [dynamic]Jump_Fixup,
 	loops: [dynamic]Loop_Target,
 	defers: [dynamic]^checked.Stmt,
+	// defer_ctx_offs[i] is the frame temp holding the context captured when
+	// defers[i] was registered (0 = nothing captured); Odin defers run with
+	// the context as of the defer statement, so execute_defer restores it.
+	defer_ctx_offs: [dynamic]int,
 	// `#branch_location`: position of the branch statement whose defers are
 	// currently being emitted. Set around execute_defer by the defer emission
 	// helpers and read by the branch-location expression.
@@ -2752,7 +2756,7 @@ append_deferred_call :: proc(p: ^Proc_Builder, target_idx: int, arg_temps: []int
 	dp_stmt := new(checked.Stmt)
 	dp_stmt.kind = .Defer
 	dp_stmt.expr = dp_call
-	append(&p.defers, dp_stmt)
+	register_defer(p, dp_stmt)
 }
 
 // stage_temp_addr returns a frame temp holding the address of the staged
@@ -19071,19 +19075,92 @@ case .Complex_Construct:
 	}
 }
 
+// defer_context_info locates this procedure's implicit context slot: the
+// rbp displacement of its first byte and its size in bytes. It is the slot
+// a deferred statement must observe as of its defer statement.
 @(private)
-execute_defer :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
+defer_context_info :: proc(p: ^Proc_Builder) -> (disp: i32, size: int, ok: bool) {
+	if p.procedure == nil || p.procedure.context_local < 0 || p.procedure.context_local >= len(p.local_offsets) {
+		return 0, 0, false
+	}
+	ctx_type := p.procedure.locals[p.procedure.context_local].type
+	size = types.size_of(&p.m.program.types, ctx_type)
+	if size <= 0 {
+		return 0, 0, false
+	}
+	return local_disp_of(p, p.procedure.context_local), size, true
+}
+
+// emit_copy_rbp_slots copies size bytes between two rbp-relative slots
+// (src in rax, dst in rcx, per emit_copy_bytes).
+@(private)
+emit_copy_rbp_slots :: proc(p: ^Proc_Builder, dst, src: i32, size: int) {
+	e := &p.m.e
+	lea_r64_m64(e, .RAX, .RBP, src)
+	lea_r64_m64(e, .RCX, .RBP, dst)
+	emit_copy_bytes(e, size)
+}
+
+// register_defer queues a deferred statement, capturing the current
+// context into a frame temp first: Odin defers run with the context as it
+// was at the defer statement (the reference backend restores its context
+// stack per defer), so a later `context.allocator = ...` (or any other
+// context field write) in the same scope must not change what the
+// deferred statement observes.
+@(private)
+register_defer :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
+	append(&p.defers, stmt)
+	ctx_off := 0
+	if disp, size, ok := defer_context_info(p); ok {
+		ctx_off = alloc_temp(p, size)
+		// The copy clobbers rax/rcx/r8/xmm15 (emit_copy_bytes scratch). At
+		// a defer statement those registers are dead, but the
+		// @(deferred_*) registration site is mid-expression (rax can
+		// address the call's result temp), so preserve them.
+		e := &p.m.e
+		push_r64(e, .RAX)
+		push_r64(e, .RCX)
+		push_r64(e, .R8)
+		sub_r64_imm32(e, .RSP, 16)
+		movups_m128_xmm(e, .RSP, 0, .XMM15)
+		emit_copy_rbp_slots(p, -i32(ctx_off), disp, size)
+		movups_xmm_m128(e, .XMM15, .RSP, 0)
+		add_r64_imm32(e, .RSP, 16)
+		pop_r64(e, .R8)
+		pop_r64(e, .RCX)
+		pop_r64(e, .RAX)
+	}
+	append(&p.defer_ctx_offs, ctx_off)
+}
+
+@(private)
+execute_defer :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt, ctx_off: int = 0) {
+	// Run the deferred statement with the context captured at its defer
+	// statement, then restore the context in effect at this exit point.
+	disp, size, swapped := i32(0), 0, false
+	saved_off := 0
+	if ctx_off > 0 {
+		if d, s, ok := defer_context_info(p); ok {
+			disp, size, swapped = d, s, true
+			saved_off = alloc_temp(p, size)
+			emit_copy_rbp_slots(p, -i32(saved_off), disp, size)
+			emit_copy_rbp_slots(p, disp, -i32(ctx_off), size)
+		}
+	}
 	if stmt.expr != nil {
 		emit_expr(p, stmt.expr)
-		return
+	} else {
+		mark := len(p.defers)
+		for s in stmt.body {
+			emit_stmt(p, s)
+		}
+		// Defers registered inside a deferred block run in LIFO order when that
+		// block finishes executing.
+		emit_and_pop_defers(p, mark)
 	}
-	mark := len(p.defers)
-	for s in stmt.body {
-		emit_stmt(p, s)
+	if swapped {
+		emit_copy_rbp_slots(p, disp, -i32(saved_off), size)
 	}
-	// Defers registered inside a deferred block run in LIFO order when that
-	// block finishes executing.
-	emit_and_pop_defers(p, mark)
 }
 
 // Emit active defers above mark in LIFO order without removing them from the
@@ -19104,7 +19181,7 @@ emit_defers_above :: proc(p: ^Proc_Builder, mark: int, branch_pos: int = -1) {
 	}
 	count := len(p.defers)
 	for i := count - 1; i >= mark; i -= 1 {
-		execute_defer(p, p.defers[i])
+		execute_defer(p, p.defers[i], p.defer_ctx_offs[i])
 	}
 }
 
@@ -19115,8 +19192,10 @@ emit_and_pop_defers :: proc(p: ^Proc_Builder, mark: int) {
 	for len(p.defers) > mark {
 		idx := len(p.defers) - 1
 		d := p.defers[idx]
+		ctx_off := p.defer_ctx_offs[idx]
 		resize(&p.defers, idx)
-		execute_defer(p, d)
+		resize(&p.defer_ctx_offs, idx)
+		execute_defer(p, d, ctx_off)
 	}
 }
 
@@ -21330,7 +21409,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		emit_expr(p, stmt.expr)
 
 	case .Defer:
-		append(&p.defers, stmt)
+		register_defer(p, stmt)
 
 	case .Block:
 		block_end := new_label(p)
@@ -22312,6 +22391,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		delete(pb.jump_fixups)
 		delete(pb.loops)
 		delete(pb.defers)
+		delete(pb.defer_ctx_offs)
 		if pb.multi_results != nil {
 			delete(pb.multi_results)
 		}
@@ -22552,6 +22632,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	delete(pb.jump_fixups)
 	delete(pb.loops)
 	delete(pb.defers)
+	delete(pb.defer_ctx_offs)
 	if pb.multi_results != nil {
 		delete(pb.multi_results)
 	}
