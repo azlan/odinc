@@ -106,7 +106,7 @@ test_issue_7566	test	PASS	exit 0
 test_issue_7587	test	PASS	exit 0
 test_issue_7596	prog	PASS	exit 0
 test_issue_7598	test	PASS	exit 0
-test_issue_7598_all_entities_checked	prog	ORACLE_FAIL	/var/tmp/odinc_sweep/test_issue_7598_all_entities_checked/src/merged.odin(29:8) Error: Undeclared name: undeclared_name_5
+test_issue_7598_all_entities_checked	prog	PASS(both reject)	-
 test_issue_7662	prog	PASS	exit 0
 test_issue_7689	prog	PASS	exit 0
 test_issue_7700	test	PASS	exit 1
@@ -122,15 +122,15 @@ test_issue_7822	test	PASS	exit 0
 test_issue_7853	test	PASS	exit 0
 test_issue_7875_7471	test	PASS	exit 0
 test_issue_7889	test	PASS	exit 0
-test_issue_7938	check	ORACLE_FAIL	/var/tmp/odinc_sweep/test_issue_7938/src/merged.odin(23:1) Error: Missing return statement at the end of the procedure 'or_else_fallback'
+test_issue_7938	check	PASS(both reject)	-
 test_issue_7947	prog	PASS(both reject)	-
 test_issue_7975_7976	test	PASS	exit 0
 test_issue_7975_7976_mismatch	prog	PASS(both reject)	-
 test_issue_7980	prog	PASS(both reject)	-
 test_issue_7990	prog	PASS(both reject)	-
 test_issue_8072	test	PASS	exit 0
-test_issue_8074	check	ORACLE_FAIL	/var/tmp/odinc_sweep/test_issue_8074/src/merged.odin(21:10) Error: 'return' cannot be used within a defer statement
-test_issue_8097	check	ORACLE_FAIL	/var/tmp/odinc_sweep/test_issue_8097/src/merged.odin(24:7) Error: Invalid use of a polymorphic type 'proc($T: typeid)' in a type switch case
+test_issue_8074	check	PASS(both reject)	-
+test_issue_8097	check	PASS(both reject)	-
 test_issue_8102	test	PASS	exit 0
 test_issue_8152	test	PASS	exit 0
 test_issue_8156	prog	PASS	exit 0
@@ -164,7 +164,7 @@ test_issue_asm_baseless_riscv	prog	PASS(both reject)	-
 test_issue_asm_call_clobbers	test	PASS	exit 0
 test_issue_asm_call_flow	prog	PASS(both reject)	-
 test_issue_asm_call_targets	prog	PASS(both reject)	-
-test_issue_asm_clobber_pinned_output	check	ORACLE_FAIL	/var/tmp/odinc_sweep/test_issue_asm_clobber_pinned_output/src/merged.odin(11:34) Error: 'asm' output 'r' is pinned to %rax, which '#clobber' also names; an output's register is already written, so remove the '#clobber'
+test_issue_asm_clobber_pinned_output	check	PASS(both reject)	-
 test_issue_asm_deferred_errors	prog	PASS(both reject)	-
 test_issue_asm_doc_category	check	PASS	both accept
 test_issue_asm_keyword_mnemonic	prog	PASS	exit -11
@@ -178,7 +178,7 @@ test_issue_atomic_access	check	PASS	both accept
 test_issue_atomic_errors	check	PASS(both reject)	-
 test_issue_atomic_orderings	check	PASS	both accept
 test_issue_avx512_vector_abi	test	PASS(both reject)	-
-test_issue_bit_field_tag_identity	check	ORACLE_FAIL	/var/tmp/odinc_sweep/test_issue_bit_field_tag_identity/src/merged.odin(14:7) Error: Cannot assign value 'b2' of type 'bit_field u8 {x: u8 | 4 }' to 'bit_field u8 {x: u8 | 4 }' in assignment
+test_issue_bit_field_tag_identity	check	PASS(both reject)	-
 test_issue_bool_comparison_truthiness	test	PASS	exit 0
 test_issue_bool_to_be_conversion	test	PASS	exit 0
 test_issue_const_array_broadcast	test	PASS	exit 0
@@ -189,7 +189,7 @@ test_issue_define_config_errors	check	PASS	both accept
 test_issue_disabled_proc_value	test	PASS	exit 0
 test_issue_distinct_constraint	test	PASS	exit 0
 test_issue_dwarf_nocall	prog	PASS	exit 0
-test_issue_ellipsis_type_call	check	ORACLE_FAIL	/var/tmp/odinc_sweep/test_issue_ellipsis_type_call/src/merged.odin(20:5) Error: Too few polymorphic type arguments, expected 1, got 0
+test_issue_ellipsis_type_call	check	PASS(both reject)	-
 test_issue_equal_proc_dependencies	test	PASS	exit 0
 test_issue_escape_cleared_stores	check	PASS	both accept
 test_issue_escape_deferred_procs	check	PASS	both accept
@@ -251,7 +251,7 @@ test_issue_swizzle_multi_assign	test	PASS	exit 0
 test_issue_sysv_abi	test	PASS(both reject)	-
 test_issue_sysv_wide_vectors	test	PASS(both reject)	-
 test_issue_type_info_variant_shim	test	PASS	exit 0
-test_issue_type_info_variant_shim_duplicate	check	ORACLE_FAIL	/var/tmp/odinc_sweep/test_issue_type_info_variant_shim_duplicate/src/merged.odin(16:7) Error: Duplicate type case 'runtime.Type_Info_Struct'
+test_issue_type_info_variant_shim_duplicate	check	PASS(both reject)	-
 test_issue_udivmod128_zero_divisor	test	PASS	exit -4
 test_issue_wasi_wasm64p32_target	prog	PASS(both reject)	-
 test_issue_wasm_c_vectors	prog	PASS(both reject)	-

@@ -17,7 +17,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | `tests/internal` | **PASS** (partial) | 382 tests in 111 platform-relevant files. The merged harness source checks clean and builds end to end (round 51) and now runs to completion without crashing (round 52). The reference itself fails 1 test (`test_type_info_subtype_records`); odinc fails 23 test groups, none of them in the `#soa`/swizzle representation cluster after round 52 (the remaining list is under "Remaining under odinc"). Earlier rounds: `#branch_location` (45), the `#unroll` tail errors (45), asm-template XMM/AVX operands (38), asm call targets and negated memory indexes (39), down from 456 check errors before round 35. |
 | `tests/issues` | **mixed** | 284 directories (round 49 re-run): 159 PASS, 96 PASS (both reject), 17 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 OUR_BUILD_FAIL, 8 SKIP, 2 DIFF (one non-defect, one real). The full table at the end is the round-49 snapshot. |
 | `tests/issues` | **mixed** | 284 directories (round 52 re-run, `docs/sweep_round52.tsv`): 162 PASS, 103 PASS (both reject), 10 ORACLE_FAIL, 8 SKIP, 1 DIFF (round 49 was 159/96/17/8/2 plus 2 OUR_BUILD_FAIL). The round-49 table further down is the previous snapshot; the Round 52 section at the end classifies every remaining non-PASS entry. |
-| `tests/issues` | **mixed** | Round 55 re-ran all 284 directories (`docs/sweep_round55.tsv`): **167 PASS, 104 PASS (both reject), 9 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF**. The ordinary directories are unchanged from round 54; the difference is the 4 multi-package recipe directories: `test_paths_identity` and `test_paths_sandbox` now **PASS** their official run.sh recipes, while `test_paths_needed` and `test_issue_4273` are **BLOCKED** on shared-library output (`-build-mode:dll`, documented in the Round 55 section). The 4 remaining SKIPs are Windows-only directories. |
+| `tests/issues` | **mixed** | Round 55 re-ran all 284 directories (`docs/sweep_round55.tsv`): **167 PASS, 104 PASS (both reject), 9 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF**. The ordinary directories are unchanged from round 54; the difference is the 4 multi-package recipe directories: `test_paths_identity` and `test_paths_sandbox` now **PASS** their official run.sh recipes, while `test_paths_needed` and `test_issue_4273` are **BLOCKED** on shared-library output (`-build-mode:dll`, documented in the Round 55 section). The 4 remaining SKIPs are Windows-only directories. A later round (57) closed 8 of the 9 ORACLE_FAILs: **167 PASS, 112 PASS (both reject), 1 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF**. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
 | `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
@@ -1722,3 +1722,41 @@ Windows-only directories).
 e2e regressions: `shared_library_export_init` (an exported library procedure
 sees `@(init)`-initialized state, and the app finds the library through
 `$ORIGIN`), `shared_library_no_rpath`.
+
+### Round 57 (entry-package full check; forced local constants)
+
+8 of the 9 remaining ORACLE_FAILs are closed; `test_issue_7502_cycle` is the
+sole remaining one (its oracle outcome is declaration-order-dependent - see
+round 53 - and is deliberately not reproduced).
+
+- **The entry package is checked whole by default.** A `full_entry_package`
+  parameter seeds every procedure of the entry package in the AST-reach walk
+  and the body-check queue (entry detection: package number <= 0, i.e. no
+  `__pkgN$` prefix); imported packages stay reachable-only, and
+  `ODINC_DEBUG_FULL_CHECK=1` keeps its stronger meaning (check everything).
+  Dead entry procedures are checked but not emitted (hello/bst binaries
+  byte-identical; bst and `core:slice`-import checks within ~0.1% noise).
+  The checker session gains the flag (on-disk format v3; older sessions are
+  rejected/re-validated rather than trusted). This flips
+  `test_issue_7938`, `test_issue_8074`, `test_issue_8097`,
+  `test_issue_asm_clobber_pinned_output`,
+  `test_issue_bit_field_tag_identity`, `test_issue_ellipsis_type_call` and
+  `test_issue_type_info_variant_shim_duplicate` to PASS (both reject) - the
+  diagnostics already existed under full check. e2e:
+  `check_dead_entry_proc_rejects`, `build_dead_entry_proc_rejected`,
+  `dead_entry_proc_valid`.
+- **Unused local constants are force-resolved.** Local `name :: expr`
+  declarations are recorded during body checking and resolved with real
+  diagnostics at the enclosing block/body end (all three body loops),
+  mirroring the oracle: forward references to later local consts/types stay
+  legal, inactive `when` branches are not checked, and unspecialized
+  templates are unaffected. This flips
+  `test_issue_7598_all_entities_checked` to PASS (both reject). e2e:
+  `local_const_unused_undeclared`, `local_const_unused_div_zero`,
+  `local_const_self_cycle`, `local_const_instantiated_generic`,
+  `local_const_unused_valid`.
+
+Final classification: **167 PASS, 112 PASS (both reject), 1 ORACLE_FAIL
+(`test_issue_7502_cycle`), 4 SKIP (Windows-only), 0 BLOCKED, 0 DIFF** -
+279/284 (98.2%) oracle agreement, 279/280 (99.6%) excluding the
+Windows-only directories.
