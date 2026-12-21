@@ -10735,6 +10735,7 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	// pairing is @(deferred_out)/@(deferred_in_out), queued after the call)
 	// and the input values captured for @(deferred_in_out) before it runs.
 	deferred_target := -1
+	deferred_by_ptr := false
 	deferred_in_args: []Value_ID
 	defer if deferred_in_args != nil {
 		delete(deferred_in_args)
