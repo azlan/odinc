@@ -2752,3 +2752,122 @@ main :: proc() {}
 	testing.expect(t, !ok2)
 	testing.expect(t, len(diags2.items) > 0)
 }
+
+// Complex/quaternion arithmetic the reference accepts: compound assignment
+// on scalars, element-wise binary/unary/compound operations on arrays
+// (including nested arrays, scalar broadcasts by element/component type or
+// literal, and distinct element types). The checked tree desugars the
+// array forms per element and scalar complex compound assignment to a
+// plain binary assignment, which both backends already emit.
+@(test)
+test_check_complex_compound_and_array_arith :: proc(t: ^testing.T) {
+	cases := []string{
+		`package main
+main :: proc() { a: complex32; b: complex32; a += b; a -= b; a *= b; a /= b; _ = a }`,
+		`package main
+main :: proc() { a: complex64; b: complex64; a += b; a -= b; a *= b; a /= b; _ = a }`,
+		`package main
+main :: proc() { a: complex128; b: complex128; a += b; a -= b; a *= b; a /= b; _ = a }`,
+		`package main
+main :: proc() { a: complex64; a += 1; a *= 2.5; a += -1; a += complex(1, 2); a += 1 + 2i; _ = a }`,
+		`package main
+main :: proc() { a: [3]complex32; b: [3]complex32; _ = a + b; _ = a - b; _ = a * b; _ = a / b; _ = -a }`,
+		`package main
+main :: proc() { a: [3]complex64; b: [3]complex64; _ = a + b; _ = a - b; _ = a * b; _ = a / b; _ = -a }`,
+		`package main
+main :: proc() { a: [3]complex128; b: [3]complex128; _ = a + b; _ = a * b; _ = -a }`,
+		`package main
+main :: proc() { a: [3]quaternion128; b: [3]quaternion128; _ = a + b; _ = a * b; _ = a / b; _ = -a }`,
+		`package main
+main :: proc() { a: [3]quaternion256; b: [3]quaternion256; _ = a + b; _ = a * b; _ = -a }`,
+		`package main
+main :: proc() { a: [3]complex64; a += a; a -= a; a *= a; a /= a; _ = a }`,
+		`package main
+main :: proc() { a: [3]quaternion128; a += a; a *= a; a /= a; _ = a }`,
+		`package main
+main :: proc() { a: [3]complex64; b: complex64; _ = a + b; _ = b + a; _ = a * b; _ = b / a; a += b; a *= b; _ = a }`,
+		`package main
+main :: proc() { a: [3]complex64; f: f32; _ = a + f; a += f; _ = a }`,
+		`package main
+main :: proc() { a: [3]complex32; f: f16; _ = a + f; _ = a }`,
+		`package main
+main :: proc() { a: [3]quaternion128; f: f32; _ = a + f; a += f; _ = a }`,
+		`package main
+main :: proc() { a: [3]complex64; _ = a + 1; _ = a + complex(1, 2); _ = a + (1 + 2i); a += 1; a += 1 + 2i; _ = a }`,
+		`package main
+main :: proc() { a: [2][3]complex64; b: [2][3]complex64; c: complex64; _ = a + b; _ = a * b; _ = -a; a += b; a += c; _ = a }`,
+		`package main
+MyC :: distinct complex64
+main :: proc() { a: MyC; b: MyC; a += b; a *= b; _ = a; x: [3]MyC; _ = x + x; _ = -x; x += x; _ = x }`,
+		`package main
+A :: -[3]complex64{1, 2, 3}
+main :: proc() { _ = A }`,
+		`package main
+main :: proc() { m := make(map[string]complex64); m["a"] = complex(1, 1); m["a"] *= complex(0, 1); m["a"] += 1; _ = m["a"] }`,
+		`package main
+main :: proc() { m := make(map[string][3]complex64); b: [3]complex64; m["a"] += b; _ = m["a"] }`,
+	}
+	for text in cases {
+		f: source.File
+		d: diag.List
+		p, p_ok := check_text(&f, text, &d)
+		testing.expectf(t, p_ok && len(d.items) == 0, "complex arith case unexpectedly rejected:\n%s", text)
+		checked.destroy_program(&p)
+		diag.destroy(&d)
+		source.file_destroy(&f)
+	}
+}
+
+// The still-rejected complex/quaternion forms: remainder compound
+// assignment, mismatched scalar broadcasts (a wider float or integer
+// variable is not the element/component type), mismatched array shapes,
+// and map compound assignment with a mismatched operand.
+@(test)
+test_check_complex_arith_rejected :: proc(t: ^testing.T) {
+	cases := []struct {
+		text:   string,
+		needle: string,
+	}{
+		{`package main
+main :: proc() { a: complex64; b: complex64; a %= b; _ = a }`, "compound assignment requires"},
+		{`package main
+main :: proc() { a: [3]complex64; b: [3]complex64; a %= b; _ = a }`, "compound assignment requires"},
+		{`package main
+main :: proc() { a: complex64; b: f64; a += b; _ = a }`, "compound assignment requires"},
+		{`package main
+main :: proc() { a: [3]complex64; b: f64; _ = a + b }`, "operator requires"},
+		{`package main
+main :: proc() { a: [3]complex64; b: i32; _ = a + b }`, "operator requires"},
+		{`package main
+main :: proc() { a: [3]complex64; b: complex128; _ = a + b }`, "operator requires"},
+		{`package main
+main :: proc() { a: [3]complex64; b: [2]complex64; _ = a + b }`, "operator requires"},
+		{`package main
+main :: proc() { a: [3]quaternion128; b: f64; _ = a + b }`, "operator requires"},
+		{`package main
+main :: proc() { m := make(map[string]complex64); b: f32; m["a"] += b; _ = m["a"] }`, "compound assignment requires"},
+	}
+	for tc in cases {
+		f: source.File
+		d: diag.List
+		p, p_ok := check_text(&f, tc.text, &d)
+		testing.expect(t, !p_ok, tc.needle)
+		checked.destroy_program(&p)
+		found := false
+		for item in d.items {
+			if len(item.message) >= len(tc.needle) {
+				for i in 0 ..< len(item.message) - len(tc.needle) + 1 {
+					if item.message[i:i + len(tc.needle)] == tc.needle {
+						found = true
+						break
+					}
+				}
+			}
+		}
+		if !found {
+			testing.expectf(t, false, "missing diagnostic containing %q", tc.needle)
+		}
+		diag.destroy(&d)
+		source.file_destroy(&f)
+	}
+}

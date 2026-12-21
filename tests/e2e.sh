@@ -4579,6 +4579,104 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Complex compound assignment and element-wise array arithmetic (sema used
+# to reject all of these; the checked tree now desugars scalar complex
+# `op=` to a binary assignment and array ops per element, matching the
+# oracle bit patterns on both backends). Division checks use exact cases
+# only: the general complex division formula already diverges by 1 ulp
+# from the oracle in scalar form (pre-existing).
+build_and_run complex_compound_array 42 'package main
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+bits64 :: proc(c: complex64) -> u64 { return transmute(u64)c }
+main :: proc() -> int {
+	a32 := mk32(0xc010, 0x3fc0)
+	b32 := mk32(0x4000, 0x3800)
+	{ c := a32; c += b32; if bits32(c) != 0xa80040e0 { return 1 } }
+	{ c := a32; c -= b32; if bits32(c) != 0xc4083dc0 { return 2 } }
+	{ c := a32; c *= b32; if bits32(c) != 0x41b84508 { return 3 } }
+	{ c := a32; c /= b32; if bits32(c) != 0xbc9ab9d3 { return 4 } }
+	x32 := [3]complex32{a32, b32, mk32(0x8000, 0)}
+	y32 := [3]complex32{b32, a32, mk32(0, 0x8000)}
+	{ n := -x32; if bits32(n[0]) != 0x4010bfc0 { return 5 }; if bits32(n[1]) != 0xc000b800 { return 6 }; if bits32(n[2]) != 0x00008000 { return 7 } }
+	{ s := x32 + y32; if bits32(s[0]) != 0xa80040e0 { return 8 }; if bits32(s[2]) != 0 { return 9 } }
+	{ s := x32 * y32; if bits32(s[0]) != 0x41b84508 { return 10 }; if bits32(s[2]) != 0 { return 11 } }
+	{ c := x32; c *= y32; if bits32(c[1]) != 0x41b84508 { return 12 }; c += y32; if bits32(c[0]) != 0x44dc4588 { return 13 } }
+	a64 := transmute(complex64)(u64(0xC01000003FC00000))
+	b64 := transmute(complex64)(u64(0x404000003F000000))
+	{ c := a64; c += b64; if bits64(c) != 0x3f40000040000000 { return 14 } }
+	{ c := a64; c -= b64; if bits64(c) != 0xc0a800003f800000 { return 15 } }
+	{ c := a64; c *= b64; if bits64(c) != 0x4058000040f00000 { return 16 } }
+	{ c := a64; c /= complex(2, 0); if bits64(c) != 0xbf9000003f400000 { return 17 } }
+	{ c := a64; c += 1; if bits64(c) != 0xc010000040200000 { return 18 } }
+	{ c := a64; c *= -1.5; if bits64(c) != 0x40580000c0100000 { return 19 } }
+	{ c := a64; c += complex(1, 2); if bits64(c) != 0xbe80000040200000 { return 20 } }
+	x64 := [3]complex64{a64, b64, transmute(complex64)(u64(0x8000000000000000))}
+	y64 := [3]complex64{b64, a64, transmute(complex64)(u64(0x0000000080000000))}
+	{ n := -x64; if bits64(n[0]) != 0x40100000bfc00000 { return 21 }; if bits64(n[2]) != 0x80000000 { return 22 } }
+	{ s := x64 + y64; if bits64(s[0]) != 0x3f40000040000000 { return 23 }; if bits64(s[2]) != 0 { return 24 } }
+	{ s := x64 - y64; if bits64(s[1]) != 0x40a80000bf800000 { return 25 } }
+	{ s := x64 * y64; if bits64(s[0]) != 0x4058000040f00000 { return 26 } }
+	{ c := x64; c += y64; if bits64(c[0]) != 0x3f40000040000000 { return 27 }; c = x64; c *= b64; if bits64(c[2]) != 0 { return 28 } }
+	{ f: f32 = 0.5; s := x64 + f; if bits64(s[0]) != 0xc010000040000000 { return 29 }; c := x64; c += f; if bits64(c[1]) != 0x404000003f800000 { return 30 } }
+	na := [2][2]complex64{{a64, a64}, {a64, a64}}
+	{ n := -na; if bits64(n[0][1]) != 0x40100000bfc00000 { return 31 }; s := na + na; if bits64(s[1][0]) != 0xc090000040400000 { return 32 } }
+	{ c := na; c += b64; if bits64(c[0][0]) != 0x3f40000040000000 { return 33 } }
+	q := transmute(quaternion128)([4]u32{0x3f800000, 0x40000000, 0xbf800000, 0})
+	qa := [3]quaternion128{q, q, q}
+	{ n := -qa; t := transmute([4]u32)n[0]; if t[0] != 0xbf800000 || t[1] != 0xc0000000 || t[2] != 0x3f800000 || t[3] != 0x80000000 { return 34 } }
+	{ s := qa + qa; t := transmute([4]u32)s[1]; if t[0] != 0x40000000 || t[1] != 0x40800000 || t[2] != 0xc0000000 || t[3] != 0 { return 35 } }
+	{ c := qa; c *= q; t := transmute([4]u32)c[2]; if t[0] != 0 || t[1] != 0 || t[2] != 0 || t[3] != 0xc0c00000 { return 36 } }
+	{ m := make(map[string]complex64); m["a"] = a64; m["a"] *= b64; m["a"] += 1; if bits64(m["a"]) != 0x4058000041080000 { return 37 } }
+	return 42
+}'
+
+build_and_run_ssa complex_compound_array_ssa 42 'package main
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+bits64 :: proc(c: complex64) -> u64 { return transmute(u64)c }
+main :: proc() -> int {
+	a32 := mk32(0xc010, 0x3fc0)
+	b32 := mk32(0x4000, 0x3800)
+	{ c := a32; c += b32; if bits32(c) != 0xa80040e0 { return 1 } }
+	{ c := a32; c -= b32; if bits32(c) != 0xc4083dc0 { return 2 } }
+	{ c := a32; c *= b32; if bits32(c) != 0x41b84508 { return 3 } }
+	{ c := a32; c /= b32; if bits32(c) != 0xbc9ab9d3 { return 4 } }
+	x32 := [3]complex32{a32, b32, mk32(0x8000, 0)}
+	y32 := [3]complex32{b32, a32, mk32(0, 0x8000)}
+	{ n := -x32; if bits32(n[0]) != 0x4010bfc0 { return 5 }; if bits32(n[1]) != 0xc000b800 { return 6 }; if bits32(n[2]) != 0x00008000 { return 7 } }
+	{ s := x32 + y32; if bits32(s[0]) != 0xa80040e0 { return 8 }; if bits32(s[2]) != 0 { return 9 } }
+	{ s := x32 * y32; if bits32(s[0]) != 0x41b84508 { return 10 }; if bits32(s[2]) != 0 { return 11 } }
+	{ c := x32; c *= y32; if bits32(c[1]) != 0x41b84508 { return 12 }; c += y32; if bits32(c[0]) != 0x44dc4588 { return 13 } }
+	a64 := transmute(complex64)(u64(0xC01000003FC00000))
+	b64 := transmute(complex64)(u64(0x404000003F000000))
+	{ c := a64; c += b64; if bits64(c) != 0x3f40000040000000 { return 14 } }
+	{ c := a64; c -= b64; if bits64(c) != 0xc0a800003f800000 { return 15 } }
+	{ c := a64; c *= b64; if bits64(c) != 0x4058000040f00000 { return 16 } }
+	{ c := a64; c /= complex(2, 0); if bits64(c) != 0xbf9000003f400000 { return 17 } }
+	{ c := a64; c += 1; if bits64(c) != 0xc010000040200000 { return 18 } }
+	{ c := a64; c *= -1.5; if bits64(c) != 0x40580000c0100000 { return 19 } }
+	{ c := a64; c += complex(1, 2); if bits64(c) != 0xbe80000040200000 { return 20 } }
+	x64 := [3]complex64{a64, b64, transmute(complex64)(u64(0x8000000000000000))}
+	y64 := [3]complex64{b64, a64, transmute(complex64)(u64(0x0000000080000000))}
+	{ n := -x64; if bits64(n[0]) != 0x40100000bfc00000 { return 21 }; if bits64(n[2]) != 0x80000000 { return 22 } }
+	{ s := x64 + y64; if bits64(s[0]) != 0x3f40000040000000 { return 23 }; if bits64(s[2]) != 0 { return 24 } }
+	{ s := x64 - y64; if bits64(s[1]) != 0x40a80000bf800000 { return 25 } }
+	{ s := x64 * y64; if bits64(s[0]) != 0x4058000040f00000 { return 26 } }
+	{ c := x64; c += y64; if bits64(c[0]) != 0x3f40000040000000 { return 27 }; c = x64; c *= b64; if bits64(c[2]) != 0 { return 28 } }
+	{ f: f32 = 0.5; s := x64 + f; if bits64(s[0]) != 0xc010000040000000 { return 29 }; c := x64; c += f; if bits64(c[1]) != 0x404000003f800000 { return 30 } }
+	na := [2][2]complex64{{a64, a64}, {a64, a64}}
+	{ n := -na; if bits64(n[0][1]) != 0x40100000bfc00000 { return 31 }; s := na + na; if bits64(s[1][0]) != 0xc090000040400000 { return 32 } }
+	{ c := na; c += b64; if bits64(c[0][0]) != 0x3f40000040000000 { return 33 } }
+	q := transmute(quaternion128)([4]u32{0x3f800000, 0x40000000, 0xbf800000, 0})
+	qa := [3]quaternion128{q, q, q}
+	{ n := -qa; t := transmute([4]u32)n[0]; if t[0] != 0xbf800000 || t[1] != 0xc0000000 || t[2] != 0x3f800000 || t[3] != 0x80000000 { return 34 } }
+	{ s := qa + qa; t := transmute([4]u32)s[1]; if t[0] != 0x40000000 || t[1] != 0x40800000 || t[2] != 0xc0000000 || t[3] != 0 { return 35 } }
+	{ c := qa; c *= q; t := transmute([4]u32)c[2]; if t[0] != 0 || t[1] != 0 || t[2] != 0 || t[3] != 0xc0c00000 { return 36 } }
+	{ m := make(map[string]complex64); m["a"] = a64; m["a"] *= b64; m["a"] += 1; if bits64(m["a"]) != 0x4058000041080000 { return 37 } }
+	return 42
+}'
+
 # Atomics under the SSA backend, executed concurrently: xadd and the CAS-loop
 # forms must be correct under contention.
 build_and_run_ssa atomic_threads_ssa 42 'package main

@@ -5906,6 +5906,51 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			diag.add(env.diags, e.pos, "unary '~' requires an integer operand in a constant expression")
 			return {}, false
 		case .Neg:
+			// Aggregate negation in a constant expression: the reference
+			// folds array negation element-wise, so flip each float
+			// component's sign bit (or wrap-negate each integer lane) in
+			// the byte image. Only little-endian lanes are handled; other
+			// constants fall through to the scalar rejection below.
+			if left.bytes != nil {
+				arr_base_ce := strip_distinct_id(env.tt, left.type)
+				if types.kind_of(env.tt, arr_base_ce) == .Array {
+					ult_ce := arr_base_ce
+					for types.kind_of(env.tt, strip_distinct_id(env.tt, ult_ce)) == .Array {
+						ult_ce = types.elem_of(env.tt, strip_distinct_id(env.tt, ult_ce))
+					}
+					ult_base_ce := strip_distinct_id(env.tt, ult_ce)
+					out_ce := make([]u8, len(left.bytes))
+					copy(out_ce, left.bytes)
+					ce_handled := false
+					if types.is_integer(env.tt, ult_base_ce) {
+						es_ce := types.size_of(env.tt, ult_base_ce)
+						if es_ce > 0 && es_ce <= 8 && types.info_of(env.tt, ult_base_ce).endian != 2 && len(out_ce) % es_ce == 0 {
+							ce_handled = true
+							mask_ce: u64 = ~u64(0)
+							if es_ce < 8 { mask_ce = (u64(1) << uint(es_ce * 8)) - 1 }
+							for off_ce := 0; off_ce < len(out_ce); off_ce += es_ce {
+								v_ce := read_le_u64_sized(out_ce, off_ce, es_ce) & mask_ce
+								write_le_int(out_ce, off_ce, es_ce, (u64(0) - v_ce) & mask_ce)
+							}
+						}
+					} else if types.is_float(env.tt, ult_base_ce) || types.is_complex(env.tt, ult_base_ce) || types.is_quaternion(env.tt, ult_base_ce) {
+						comp_ce := ult_base_ce if types.is_float(env.tt, ult_base_ce) else types.elem_of(env.tt, ult_base_ce)
+						cs_ce := types.size_of(env.tt, comp_ce)
+						if cs_ce > 0 && cs_ce <= 8 && types.info_of(env.tt, comp_ce).endian != 2 && len(out_ce) % cs_ce == 0 {
+							ce_handled = true
+							sign_ce := u64(1) << uint(cs_ce * 8 - 1)
+							for off_ce := 0; off_ce < len(out_ce); off_ce += cs_ce {
+								v_ce := read_le_u64_sized(out_ce, off_ce, cs_ce)
+								write_le_int(out_ce, off_ce, cs_ce, v_ce ~ sign_ce)
+							}
+						}
+					}
+					if ce_handled {
+						return Const_Value{type = left.type, bytes = out_ce}, true
+					}
+					delete(out_ce)
+				}
+			}
 			if types.is_float(env.tt, left.type) {
 				out := Const_Value{type = left.type, float_value = -left.float_value, float_rounded = left.float_rounded}
 				if left.exact != nil {
@@ -24732,6 +24777,138 @@ mat_broadcast_op :: proc(c: ^Checker, left, right: ^checked.Expr, op: ast.Binary
 	return bin
 }
 
+// cq_array_elem reports whether tid is an array (possibly nested and/or
+// distinct) whose ultimate element is complex or quaternion, returning the
+// ultimate element type as declared (distinct preserved).
+@(private)
+cq_array_elem :: proc(tt: ^types.Table, tid: types.ID) -> (types.ID, bool) {
+	cur := strip_distinct_id(tt, tid)
+	if types.kind_of(tt, cur) != .Array {
+		return types.INVALID, false
+	}
+	for types.kind_of(tt, cur) == .Array {
+		cur = types.elem_of(tt, cur)
+		if types.kind_of(tt, strip_distinct_id(tt, cur)) != .Array {
+			break
+		}
+		cur = strip_distinct_id(tt, cur)
+	}
+	// cur is now the declared ultimate element (first non-array stripped
+	// identity is recomputed below for the kind test only).
+	if types.is_complex(tt, strip_distinct_id(tt, cur)) || types.is_quaternion(tt, strip_distinct_id(tt, cur)) {
+		return cur, true
+	}
+	return types.INVALID, false
+}
+
+// cq_scalar_prepare adapts a scalar operand for element-wise complex/
+// quaternion array arithmetic against the declared element type elem: an
+// exact-type operand passes through, an untyped numeric/complex literal
+// coerces to elem, and a component-float operand wraps into a construct
+// with the scalar as the real part. Anything else is a type mismatch.
+@(private)
+cq_scalar_prepare :: proc(c: ^Checker, scalar: ^checked.Expr, elem: types.ID) -> (^checked.Expr, bool) {
+	if scalar.type == elem {
+		return scalar, true
+	}
+	if is_untyped_cq_literal(scalar) && coerce_expr(c, scalar, elem) && scalar.type == elem {
+		return scalar, true
+	}
+	comp := types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, elem))
+	if comp != types.INVALID && scalar.type == comp {
+		wrap := new_expr(c)
+		wrap.kind = .Complex_Construct
+		wrap.pos = scalar.pos
+		wrap.type = elem
+		wrap.args = make([]^checked.Expr, 4)
+		wrap.args[0] = scalar
+		return wrap, true
+	}
+	// A typed complex/quaternion literal construct of another width
+	// (e.g. complex(1, 2) checked without an expected type) still coerces.
+	if (types.is_complex(&c.program.types, scalar.type) || types.is_quaternion(&c.program.types, scalar.type)) && is_untyped_cq_literal(scalar) {
+		if coerce_expr(c, scalar, elem) && scalar.type == elem {
+			return scalar, true
+		}
+	}
+	return nil, false
+}
+
+// cq_elem_binary builds one element (or nested sub-array) of a desugared
+// element-wise complex/quaternion array operation.
+@(private)
+cq_elem_binary :: proc(c: ^Checker, left, right: ^checked.Expr, op: ast.Binary_Op, pos: int, elem: types.ID) -> ^checked.Expr {
+	tt := &c.program.types
+	lb := strip_distinct_id(tt, left.type)
+	rb := strip_distinct_id(tt, right.type)
+	l_arr := types.kind_of(tt, lb) == .Array
+	r_arr := types.kind_of(tt, rb) == .Array
+	if l_arr || r_arr {
+		linfo := types.info_of(tt, lb)
+		rinfo := types.info_of(tt, rb)
+		n := linfo.array_len if l_arr else rinfo.array_len
+		out := new_expr(c)
+		out.kind = .Array_Literal
+		out.pos = pos
+		out.type = left.type if l_arr else right.type
+		out.args = make([]^checked.Expr, n)
+		for i in 0 ..< n {
+			el := mat_broadcast_index(c, left, linfo.elem, i, pos) if l_arr else left
+			er := mat_broadcast_index(c, right, rinfo.elem, i, pos) if r_arr else right
+			out.args[i] = cq_elem_binary(c, el, er, op, pos, elem)
+		}
+		return out
+	}
+	bin := new_expr(c)
+	bin.kind = .Binary
+	bin.pos = pos
+	bin.binary_op = checked.Binary_Op(op)
+	bin.left = left
+	bin.right = right
+	bin.type = elem
+	return bin
+}
+
+// cq_array_binary desugars an element-wise arithmetic operation on an
+// array (possibly nested) of complex/quaternion elements into an array
+// literal of scalar operations, which both backends already emit. The
+// caller has validated the operand shapes (matching array types, or a
+// scalar already prepared by cq_scalar_prepare).
+@(private)
+cq_array_binary :: proc(c: ^Checker, left, right: ^checked.Expr, op: ast.Binary_Op, pos: int, elem: types.ID) -> ^checked.Expr {
+	return cq_elem_binary(c, left, right, op, pos, elem)
+}
+
+// cq_array_neg desugars unary negation of a complex/quaternion array into
+// an array literal of per-element scalar negations (the reference negates
+// aggregate elements with the scalar operation).
+@(private)
+cq_array_neg :: proc(c: ^Checker, expr: ^checked.Expr, pos: int) -> ^checked.Expr {
+	tt := &c.program.types
+	base := strip_distinct_id(tt, expr.type)
+	info := types.info_of(tt, base)
+	out := new_expr(c)
+	out.kind = .Array_Literal
+	out.pos = pos
+	out.type = expr.type
+	out.args = make([]^checked.Expr, info.array_len)
+	for i in 0 ..< info.array_len {
+		el := mat_broadcast_index(c, expr, info.elem, i, pos)
+		if types.kind_of(tt, strip_distinct_id(tt, info.elem)) == .Array {
+			out.args[i] = cq_array_neg(c, el, pos)
+		} else {
+			neg := new_expr(c)
+			neg.kind = .Unary
+			neg.pos = pos
+			neg.unary_op = .Neg
+			neg.left = el
+			neg.type = info.elem
+			out.args[i] = neg
+		}
+	}
+	return out
+}
+
 // An untyped complex literal expression (2+3i and friends, built only
 // from literals): the reference promotes these to a complex/quaternion
 // operand type, unlike typed complex values.
@@ -28321,6 +28498,14 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 		if left == nil {
 			return nil
 		}
+		// Negation of a complex/quaternion array desugars per element (see
+		// the binary intercept in .Binary): the direct emitter's aggregate
+		// negation does not land component-aligned results for these.
+		if e.unary_op == .Neg {
+			if _, is_cq_arr_neg := cq_array_elem(&c.program.types, left.type); is_cq_arr_neg {
+				return cq_array_neg(c, left, e.pos)
+			}
+		}
 		out := new_expr(c)
 		out.kind = .Unary
 		out.pos = e.pos
@@ -28335,7 +28520,7 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 			}
 			out.type = left.type
 		case .Neg:
-			if !types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !types.is_complex(&c.program.types, left.type) && !types.is_quaternion(&c.program.types, left.type) && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, left.type)) != .Matrix && !((types.is_simd(&c.program.types, left.type) || types.kind_of(&c.program.types, left.type) == .Array) && (types.is_float(&c.program.types, types.elem_of(&c.program.types, left.type)) || types.is_integer(&c.program.types, types.elem_of(&c.program.types, left.type)))) {
+			if !types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !types.is_complex(&c.program.types, left.type) && !types.is_quaternion(&c.program.types, left.type) && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, left.type)) != .Matrix && !((types.is_simd(&c.program.types, left.type) || types.kind_of(&c.program.types, left.type) == .Array) && (types.is_float(&c.program.types, types.elem_of(&c.program.types, left.type)) || types.is_integer(&c.program.types, types.elem_of(&c.program.types, left.type)))) && !(types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, left.type)) == .Array && (types.is_complex(&c.program.types, types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, left.type))) || types.is_quaternion(&c.program.types, types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, left.type))))) {
 				diag.add(c.diags, e.pos, "unary '-' requires an integer or float operand, got %s", type_name(&c.program.types, left.type))
 				return nil
 			}
@@ -29337,6 +29522,44 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 				}
 			}
 		}
+		// Element-wise arithmetic on arrays of complex/quaternion elements
+		// desugars to per-element scalar operations: the direct emitter's
+		// array kernel only handles int/float/f16 lanes, so a checked
+		// array binary node would miscompile there. Shapes mirror the
+		// reference: both arrays must have identical types; a scalar
+		// operand must be the element type, its component float type, or
+		// an untyped numeric/complex literal.
+		if e.binary_op == .Add || e.binary_op == .Sub || e.binary_op == .Mul || e.binary_op == .Quo {
+			l_elem_cq, l_cq := cq_array_elem(&c.program.types, left.type)
+			r_elem_cq, r_cq := cq_array_elem(&c.program.types, right.type)
+			if l_cq || r_cq {
+				tt_cq := &c.program.types
+				l_arr_cq := types.kind_of(tt_cq, strip_distinct_id(tt_cq, left.type)) == .Array
+				r_arr_cq := types.kind_of(tt_cq, strip_distinct_id(tt_cq, right.type)) == .Array
+				elem_cq := l_elem_cq if l_arr_cq else r_elem_cq
+				if l_arr_cq && r_arr_cq {
+					if left.type != right.type {
+						diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float operands, got %s and %s", type_name(tt_cq, left.type), type_name(tt_cq, right.type))
+						return nil
+					}
+					return cq_array_binary(c, left, right, e.binary_op, e.pos, elem_cq)
+				}
+				if l_arr_cq {
+					prepped_r_cq, ok_r_cq := cq_scalar_prepare(c, right, elem_cq)
+					if !ok_r_cq {
+						diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float operands, got %s and %s", type_name(tt_cq, left.type), type_name(tt_cq, right.type))
+						return nil
+					}
+					return cq_array_binary(c, left, prepped_r_cq, e.binary_op, e.pos, elem_cq)
+				}
+				prepped_l_cq, ok_l_cq := cq_scalar_prepare(c, left, elem_cq)
+				if !ok_l_cq {
+					diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float operands, got %s and %s", type_name(tt_cq, left.type), type_name(tt_cq, right.type))
+					return nil
+				}
+				return cq_array_binary(c, prepped_l_cq, right, e.binary_op, e.pos, elem_cq)
+			}
+		}
 		// Untyped integer literals (and negative literal forms) coerce to the other
 		// integer operand's fixed-width type when the value fits.
 		is_int_literal_like := proc(c: ^Checker, expr: ^checked.Expr) -> bool {
@@ -29653,8 +29876,9 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			}
 			simd_elem := types.elem_of(&c.program.types, left.type) if types.is_simd(&c.program.types, left.type) else types.INVALID
 			is_simd_op := types.is_simd(&c.program.types, left.type) && left.type == right.type && (types.is_float(&c.program.types, simd_elem) || (e.binary_op != .Quo && types.is_integer(&c.program.types, simd_elem)))
-			arr_elem_ao := types.elem_of(&c.program.types, left.type) if types.kind_of(&c.program.types, left.type) == .Array else types.INVALID
-			is_array_op := types.kind_of(&c.program.types, left.type) == .Array && left.type == right.type && (types.is_float(&c.program.types, arr_elem_ao) || types.is_integer(&c.program.types, arr_elem_ao))
+			arr_base_ao := strip_distinct_id(&c.program.types, left.type)
+			arr_elem_ao := types.elem_of(&c.program.types, arr_base_ao) if types.kind_of(&c.program.types, arr_base_ao) == .Array else types.INVALID
+			is_array_op := types.kind_of(&c.program.types, arr_base_ao) == .Array && left.type == right.type && (types.is_float(&c.program.types, arr_elem_ao) || types.is_integer(&c.program.types, arr_elem_ao) || types.is_complex(&c.program.types, arr_elem_ao) || types.is_quaternion(&c.program.types, arr_elem_ao))
 			is_ptr_diff := e.binary_op == .Sub && (types.kind_of(&c.program.types, left.type) == .Pointer || types.kind_of(&c.program.types, left.type) == .Multi_Pointer) && left.type == right.type
 			if is_ptr_diff {
 				out.type = types.INT
@@ -41542,6 +41766,43 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 			}
 			final_rhs := rhs
 			if stmt.assign_op != .Set {
+				// Complex/quaternion map values: the hand-built binary below
+				// bypasses the binary checker's literal coercion and shape
+				// validation, so prepare the operand here (exact type or an
+				// untyped literal for scalars; the element-wise desugar for
+				// arrays) and reject anything else.
+				vt_base_map := strip_distinct_id(&c.program.types, value_type)
+				is_cq_scalar_map := types.is_complex(&c.program.types, vt_base_map) || types.is_quaternion(&c.program.types, vt_base_map)
+				elem_cq_map, is_cq_arr_map := cq_array_elem(&c.program.types, value_type)
+				handled_map_cq := false
+				if is_cq_scalar_map || is_cq_arr_map {
+					is_arith_map := stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo
+					if !is_arith_map {
+						diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, value_type), type_name(&c.program.types, rhs.type))
+						return nil, false
+					}
+					if is_cq_scalar_map {
+						if rhs.type != value_type && !(is_untyped_cq_literal(rhs) && coerce_expr(c, rhs, value_type) && rhs.type == value_type) {
+							diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, value_type), type_name(&c.program.types, rhs.type))
+							return nil, false
+						}
+					} else {
+						bin_op_map := ast.Binary_Op.Add
+						if stmt.assign_op == .Sub { bin_op_map = .Sub } else if stmt.assign_op == .Mul { bin_op_map = .Mul } else if stmt.assign_op == .Quo { bin_op_map = .Quo }
+						rhs_map := rhs
+						if rhs.type != value_type {
+							prepped_map, ok_map := cq_scalar_prepare(c, rhs, elem_cq_map)
+							if !ok_map {
+								diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, value_type), type_name(&c.program.types, rhs.type))
+								return nil, false
+							}
+							rhs_map = prepped_map
+						}
+						final_rhs = cq_array_binary(c, lhs, rhs_map, bin_op_map, stmt.pos, elem_cq_map)
+						handled_map_cq = true
+					}
+				}
+				if !handled_map_cq {
 				bin := new_expr(c)
 				bin.kind = .Binary
 				bin.pos = stmt.pos
@@ -41566,6 +41827,7 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 				bin.right = rhs
 				bin.type = value_type
 				final_rhs = bin
+				}
 			}
 			if !coerce_expr(c, final_rhs, value_type) {
 				diag.add(c.diags, stmt.pos, "cannot assign value of type %s to map element of type %s", type_name(&c.program.types, final_rhs.type), type_name(&c.program.types, value_type))
@@ -41580,7 +41842,7 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 		saved_expected3 := c.expected_type
 		lk_exp3 := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type))
 		rhs_needs_ctx := stmt.assign_op == .Set || lk_exp3 == .Bit_Set || lk_exp3 == .Array || lk_exp3 == .Simd || lk_exp3 == .Matrix || lk_exp3 == .Struct || lk_exp3 == .Dynamic || lk_exp3 == .Soa
-		if !rhs_needs_ctx && (types.is_integer(&c.program.types, lhs.type) || types.is_float(&c.program.types, lhs.type) || types.is_quaternion(&c.program.types, lhs.type)) {
+		if !rhs_needs_ctx && (types.is_integer(&c.program.types, lhs.type) || types.is_float(&c.program.types, lhs.type) || types.is_quaternion(&c.program.types, lhs.type) || types.is_complex(&c.program.types, lhs.type)) {
 			// Propagate expected type for non-literal RHS (e.g. shifts whose
 			// left operand is an untyped constant) but keep plain literal
 			// increments/coercions on the existing specialized path.
@@ -41767,6 +42029,37 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 				rhs.args = nil
 				s.expr = rhs
 			}
+			// Compound assignment on a complex/quaternion array desugars to
+			// a plain assignment of the per-element binary operation (see
+			// the .Binary intercept); the direct emitter's array compound
+			// kernel cannot do complex/quaternion lanes.
+			if stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo {
+				if elem_ca, is_cq_arr_ca := cq_array_elem(&c.program.types, lhs.type); is_cq_arr_ca {
+					bin_op_ca := ast.Binary_Op.Add
+					if stmt.assign_op == .Sub { bin_op_ca = .Sub } else if stmt.assign_op == .Mul { bin_op_ca = .Mul } else if stmt.assign_op == .Quo { bin_op_ca = .Quo }
+					lhs_ca := check_expr(c, stmt.lhs, false)
+					if lhs_ca == nil {
+						return nil, false
+					}
+					rhs_ca := rhs
+					if rhs.type != lhs.type {
+						prepped_ca, ok_ca := cq_scalar_prepare(c, rhs, elem_ca)
+						if !ok_ca {
+							diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, lhs.type), type_name(&c.program.types, rhs.type))
+							return nil, false
+						}
+						rhs_ca = prepped_ca
+					}
+					built_ca := cq_array_binary(c, lhs_ca, rhs_ca, bin_op_ca, stmt.pos, elem_ca)
+					if !coerce_expr(c, built_ca, lhs.type) {
+						diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s", type_name(&c.program.types, built_ca.type), type_name(&c.program.types, lhs.type))
+						return nil, false
+					}
+					s.assign_op = .Set
+					s.expr = built_ca
+					return s, true
+				}
+			}
 			if (types.is_simd(&c.program.types, lhs.type) || types.kind_of(&c.program.types, lhs.type) == .Array) && lhs.type != rhs.type {
 				simd_broadcast_coerce(c, rhs, lhs.type)
 			}
@@ -41779,8 +42072,9 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 			is_arithmetic_op := stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo
 			simd_elem3 := types.elem_of(&c.program.types, lhs.type) if types.is_simd(&c.program.types, lhs.type) else types.INVALID
 			is_simd_compound := types.is_simd(&c.program.types, lhs.type) && lhs.type == rhs.type && ((stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul) && (types.is_float(&c.program.types, simd_elem3) || types.is_integer(&c.program.types, simd_elem3)) || (stmt.assign_op == .Quo && types.is_float(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot) && types.is_integer(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or) && types.kind_of(&c.program.types, simd_elem3) == .Bool))
-			arr_elem_cp := types.elem_of(&c.program.types, lhs.type) if types.kind_of(&c.program.types, lhs.type) == .Array else types.INVALID
-			is_array_compound := types.kind_of(&c.program.types, lhs.type) == .Array && lhs.type == rhs.type && (((stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo) && (types.is_float(&c.program.types, arr_elem_cp) || types.is_integer(&c.program.types, arr_elem_cp))) || ((stmt.assign_op == .Rem || stmt.assign_op == .Mod) && types.is_integer(&c.program.types, arr_elem_cp)) || ((stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot) && types.is_integer(&c.program.types, arr_elem_cp)) || ((stmt.assign_op == .And || stmt.assign_op == .Or) && types.kind_of(&c.program.types, arr_elem_cp) == .Bool))
+			arr_base_cp := strip_distinct_id(&c.program.types, lhs.type)
+			arr_elem_cp := types.elem_of(&c.program.types, arr_base_cp) if types.kind_of(&c.program.types, arr_base_cp) == .Array else types.INVALID
+			is_array_compound := types.kind_of(&c.program.types, arr_base_cp) == .Array && lhs.type == rhs.type && (((stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo) && (types.is_float(&c.program.types, arr_elem_cp) || types.is_integer(&c.program.types, arr_elem_cp) || types.is_complex(&c.program.types, arr_elem_cp) || types.is_quaternion(&c.program.types, arr_elem_cp))) || ((stmt.assign_op == .Rem || stmt.assign_op == .Mod) && types.is_integer(&c.program.types, arr_elem_cp)) || ((stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot) && types.is_integer(&c.program.types, arr_elem_cp)) || ((stmt.assign_op == .And || stmt.assign_op == .Or) && types.kind_of(&c.program.types, arr_elem_cp) == .Bool))
 			if types.is_integer(&c.program.types, lhs.type) && rhs.kind == .Float_Literal {
 				fv_ca := rhs.float_value
 				iv_ca := i64(fv_ca)
@@ -41804,11 +42098,37 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 				coerce_expr(c, rhs, types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type)))
 			}
 			is_quat_compound := types.is_quaternion(&c.program.types, lhs.type) && ((lhs.type == rhs.type && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo)) || (rhs.type == types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type)) && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo)))
+			if types.is_complex(&c.program.types, lhs.type) && (is_untyped_cq_literal(rhs) || (rhs.kind == .Unary && rhs.unary_op == .Neg && rhs.left != nil && (rhs.left.kind == .Int_Literal || rhs.left.kind == .Float_Literal || rhs.left.kind == .Imaginary_Literal))) {
+				coerce_expr(c, rhs, lhs.type)
+			}
 			is_matrix_compound := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type)) == .Matrix && ((stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul) && strip_distinct_id(&c.program.types, rhs.type) == strip_distinct_id(&c.program.types, lhs.type) || (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul) && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type)).mat_rows == types.info_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type)).mat_cols && rhs.type == types.info_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type)).elem)
-			valid_operand := is_quat_compound || is_matrix_compound || (lhs.type == rhs.type && ((lhs.type == types.BOOL && rhs.type == types.BOOL && (stmt.assign_op == .LAnd || stmt.assign_op == .LOr || stmt.assign_op == .And || stmt.assign_op == .Or)) || types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)) || (types.kind_of(&c.program.types, lhs.type) == .Bit_Set && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot)) || is_simd_compound || is_array_compound)) || ((stmt.assign_op == .Shl || stmt.assign_op == .Shr) && types.is_integer(&c.program.types, lhs.type) && types.is_integer(&c.program.types, rhs.type))
+			valid_operand := is_quat_compound || is_matrix_compound || (lhs.type == rhs.type && ((lhs.type == types.BOOL && rhs.type == types.BOOL && (stmt.assign_op == .LAnd || stmt.assign_op == .LOr || stmt.assign_op == .And || stmt.assign_op == .Or)) || types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && (types.is_float(&c.program.types, lhs.type) || types.is_complex(&c.program.types, lhs.type))) || (types.kind_of(&c.program.types, lhs.type) == .Bit_Set && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot)) || is_simd_compound || is_array_compound)) || ((stmt.assign_op == .Shl || stmt.assign_op == .Shr) && types.is_integer(&c.program.types, lhs.type) && types.is_integer(&c.program.types, rhs.type))
 			if !valid_operand {
 diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, lhs.type), type_name(&c.program.types, rhs.type))
 				return nil, false
+			}
+			// Scalar complex compound assignment desugars to a plain
+			// assignment of the binary operation: the direct emitter has
+			// no complex compound kernel (its aggregate assign would copy
+			// the right operand), while the scalar binary forms are
+			// emitted by both backends.
+			if is_arithmetic_op && types.is_complex(&c.program.types, lhs.type) && lhs.type == rhs.type {
+				bin_op_sc := ast.Binary_Op.Add
+				if stmt.assign_op == .Sub { bin_op_sc = .Sub } else if stmt.assign_op == .Mul { bin_op_sc = .Mul } else if stmt.assign_op == .Quo { bin_op_sc = .Quo }
+				lhs_sc := check_expr(c, stmt.lhs, false)
+				if lhs_sc == nil {
+					return nil, false
+				}
+				bin_sc := new_expr(c)
+				bin_sc.kind = .Binary
+				bin_sc.pos = stmt.pos
+				bin_sc.binary_op = checked.Binary_Op(bin_op_sc)
+				bin_sc.left = lhs_sc
+				bin_sc.right = rhs
+				bin_sc.type = lhs.type
+				s.assign_op = .Set
+				s.expr = bin_sc
+				return s, true
 			}
 		}
 		return s, true
