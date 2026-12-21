@@ -7520,6 +7520,59 @@ lower_matrix_index_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return elem_ptr(&l.b, base_addr, first_i, stride, 0, types.add_pointer(l.tt, e.type))
 }
 
+// matrix_complex64_op applies one scalar operator to two 8-byte complex lanes
+// (complex64 f32 halves, complex128 f64 pairs), mirroring the direct
+// emitter's elementwise sequences: add/sub are component-wise, mul is the
+// full complex product in its operand order (im = a_re*b_im + a_im*b_re).
+@(private)
+matrix_complex64_op :: proc(l: ^Lowerer, op: checked.Binary_Op, elem: types.ID, a, b: Value_ID) -> Value_ID {
+	celem := types.elem_of(l.tt, resolve_distinct_type(l.tt, elem))
+	are := complex_component(l, a, elem, 0)
+	aim := complex_component(l, a, elem, 1)
+	bre := complex_component(l, b, elem, 0)
+	bim := complex_component(l, b, elem, 1)
+	#partial switch op {
+	case .Add, .Sub:
+		word := op == .Add ? Inst_Kind.FAdd : Inst_Kind.FSub
+		re := complex_component_op(l, word, celem, are, bre)
+		im := complex_component_op(l, word, celem, aim, bim)
+		return complex_pack(l, elem, re, im)
+	case .Mul:
+		p1 := complex_component_op(l, .FMul, celem, are, bre)
+		p2 := complex_component_op(l, .FMul, celem, aim, bim)
+		re := complex_component_op(l, .FSub, celem, p1, p2)
+		p3 := complex_component_op(l, .FMul, celem, are, bim)
+		p4 := complex_component_op(l, .FMul, celem, aim, bre)
+		im := complex_component_op(l, .FAdd, celem, p3, p4)
+		return complex_pack(l, elem, re, im)
+	case:
+		lower_failf(l, "unsupported matrix complex operator: %s", op)
+		return INVALID_VALUE
+	}
+}
+
+// matrix_complex64_matmul_step accumulates one product into a complex lane
+// exactly like the direct emitter's matmul: acc = acc + prod per component
+// (the accumulator is the first addend), and the imaginary product is
+// (a_im*b_re) + (a_re*b_im) - the operand order there differs from the
+// elementwise product above.
+@(private)
+matrix_complex64_matmul_step :: proc(l: ^Lowerer, elem: types.ID, a, b: Value_ID, acc_re, acc_im: Value_ID) -> (re, im: Value_ID) {
+	celem := types.elem_of(l.tt, resolve_distinct_type(l.tt, elem))
+	are := complex_component(l, a, elem, 0)
+	aim := complex_component(l, a, elem, 1)
+	bre := complex_component(l, b, elem, 0)
+	bim := complex_component(l, b, elem, 1)
+	p1 := complex_component_op(l, .FMul, celem, are, bre)
+	p2 := complex_component_op(l, .FMul, celem, aim, bim)
+	re_prod := complex_component_op(l, .FSub, celem, p1, p2)
+	p3 := complex_component_op(l, .FMul, celem, are, bim)
+	p4 := complex_component_op(l, .FMul, celem, aim, bre)
+	im_prod := complex_component_op(l, .FAdd, celem, p4, p3)
+	return complex_component_op(l, .FAdd, celem, acc_re, re_prod),
+	       complex_component_op(l, .FAdd, celem, acc_im, im_prod)
+}
+
 // matrix_element_op applies one scalar operator to two matrix elements.
 @(private)
 matrix_element_op :: proc(l: ^Lowerer, op: checked.Binary_Op, elem: types.ID, a, b: Value_ID) -> Value_ID {
@@ -7536,6 +7589,11 @@ matrix_element_op :: proc(l: ^Lowerer, op: checked.Binary_Op, elem: types.ID, a,
 		}
 	}
 	ek := types.kind_of(l.tt, elem)
+	if ek == .Complex64 || ek == .Complex128 {
+		// 8-byte complex lanes (M8.176): elementwise add/sub/mul mirror the
+		// direct emitter's per-component sequences (complex32 is above).
+		return matrix_complex64_op(l, op, elem, a, b)
+	}
 	if is_float_scalar(ek) {
 		kind: Inst_Kind
 		#partial switch op {
@@ -7607,7 +7665,10 @@ lower_matrix_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, lty, rty, oty: t
 	elem = resolve_distinct_type(l.tt, elem)
 	ek := types.kind_of(l.tt, elem)
 	is_c32 := is_complex32_type(l.tt, elem)
-	if !is_float_scalar(ek) && !(is_int_rep(l.tt, elem) && types.size_of(l.tt, elem) <= 8) && !is_c32 {
+	// 8-byte complex lanes (complex64/128): the direct emitter routes them
+	// through its per-component float sequences (M8.176).
+	is_cplx64 := !is_c32 && (ek == .Complex64 || ek == .Complex128)
+	if !is_float_scalar(ek) && !(is_int_rep(l.tt, elem) && types.size_of(l.tt, elem) <= 8) && !is_c32 && !is_cplx64 {
 		lower_failf(l, "matrix operation on unsupported element type %s", types.name_of(l.tt, elem))
 		return INVALID_VALUE
 	}
@@ -7643,6 +7704,12 @@ lower_matrix_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, lty, rty, oty: t
 			a, b := mv, sv
 			if scalar_left {
 				a, b = sv, mv
+			}
+			if is_cplx64 && op == .Mul {
+				// The direct emitter's 8-byte complex scalar product always
+				// reads the matrix lane as the first operand, whichever side
+				// the scalar is written on (unlike Add/Sub).
+				a, b = mv, sv
 			}
 			v := matrix_element_op(l, op, elem, a, b)
 			if l.failed {
@@ -7685,11 +7752,28 @@ lower_matrix_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, lty, rty, oty: t
 					ooff = c * esize
 				}
 				acc := zero_value(l, elem)
+				acc_re, acc_im: Value_ID
+				if is_cplx64 {
+					// 8-byte complex lanes accumulate component-wise like the
+					// direct emitter (acc = acc + prod, imag product order
+					// (a_im*b_re) + (a_re*b_im)); the packed round trip it
+					// does through the result buffer is exact bit movement.
+					celem := types.elem_of(l.tt, resolve_distinct_type(l.tt, elem))
+					acc_re = const_float(&l.b, celem, 0)
+					acc_im = const_float(&l.b, celem, 0)
+				}
 				for k in 0 ..< inner {
 					aoff := left_mat ? matrix_storage_index(linfo, r, k) * esize : k * esize
 					boff := right_mat ? matrix_storage_index(rinfo, k, c) * esize : k * esize
 					a := matrix_load(l, x, aoff, elem)
 					b := matrix_load(l, y, boff, elem)
+					if is_cplx64 {
+						acc_re, acc_im = matrix_complex64_matmul_step(l, elem, a, b, acc_re, acc_im)
+						if l.failed {
+							return INVALID_VALUE
+						}
+						continue
+					}
 					prod := matrix_element_op(l, .Mul, elem, a, b)
 					if l.failed {
 						return INVALID_VALUE
@@ -7705,6 +7789,9 @@ lower_matrix_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, lty, rty, oty: t
 					if l.failed {
 						return INVALID_VALUE
 					}
+				}
+				if is_cplx64 {
+					acc = complex_pack(l, elem, acc_re, acc_im)
 				}
 				matrix_store(l, buf, ooff, elem, acc)
 			}
@@ -7772,30 +7859,55 @@ lower_matrix_c32_diagonal_mul :: proc(l: ^Lowerer, mb, sv: Value_ID, oty, elem: 
 	return buf
 }
 
-// lower_matrix_conj conjugates every complex32 lane of a matrix: the
-// imaginary f16 sign bit is flipped, exactly like the reference's aggregate
-// conjugate (NaN payloads and signed zeros ride along unchanged). Other
-// element types keep their existing decline.
+// flip_component_sign flips the sign bit of one f32/f64 component (the
+// aggregate conjugate's operation on an imaginary part).
+@(private)
+flip_component_sign :: proc(l: ^Lowerer, elem: types.ID, v: Value_ID) -> Value_ID {
+	sz := types.size_of(l.tt, elem)
+	wty: types.ID = sz == 8 ? types.U64 : types.U32
+	mask := sz == 8 ? u64(0x8000_0000_0000_0000) : u64(0x8000_0000)
+	bits := convert(&l.b, .Bitcast, wty, v)
+	flipped := binary(&l.b, .Xor, wty, bits, const_int(&l.b, wty, mask))
+	return convert(&l.b, .Bitcast, elem, flipped)
+}
+
+// lower_matrix_conj conjugates every complex lane of a matrix: the
+// imaginary part's sign bit is flipped, exactly like the reference's
+// aggregate conjugate (NaN payloads and signed zeros ride along
+// unchanged). Quaternion lanes keep their existing decline.
 @(private)
 lower_matrix_conj :: proc(l: ^Lowerer, ty: types.ID, x: Value_ID) -> Value_ID {
 	bt := resolve_distinct_type(l.tt, ty)
 	info := types.info_of(l.tt, bt)
 	elem := resolve_distinct_type(l.tt, info.elem)
-	if !is_complex32_type(l.tt, elem) {
-		lower_failf(l, "conjugate of matrix with unsupported element type %s", types.name_of(l.tt, elem))
-		return INVALID_VALUE
-	}
-	half := types.elem_of(l.tt, resolve_distinct_type(l.tt, elem))
 	esize := types.size_of(l.tt, elem)
 	osize := types.size_of(l.tt, ty)
 	buf := alloca(&l.b, ty)
-	for off := 0; off < osize; off += esize {
-		v := matrix_load(l, x, off, elem)
-		re := complex_component(l, v, elem, 0)
-		im := f16_flip_sign(l, half, complex_component(l, v, elem, 1))
-		matrix_store(l, buf, off, elem, complex_pack(l, elem, re, im))
+	if is_complex32_type(l.tt, elem) {
+		half := types.elem_of(l.tt, resolve_distinct_type(l.tt, elem))
+		for off := 0; off < osize; off += esize {
+			v := matrix_load(l, x, off, elem)
+			re := complex_component(l, v, elem, 0)
+			im := f16_flip_sign(l, half, complex_component(l, v, elem, 1))
+			matrix_store(l, buf, off, elem, complex_pack(l, elem, re, im))
+		}
+		return buf
 	}
-	return buf
+	ek := types.kind_of(l.tt, elem)
+	if ek == .Complex64 || ek == .Complex128 {
+		// 8-byte complex lanes (M8.176): the same imaginary sign flip at the
+		// f32/f64 component width.
+		celem := types.elem_of(l.tt, elem)
+		for off := 0; off < osize; off += esize {
+			v := matrix_load(l, x, off, elem)
+			re := complex_component(l, v, elem, 0)
+			im := flip_component_sign(l, celem, complex_component(l, v, elem, 1))
+			matrix_store(l, buf, off, elem, complex_pack(l, elem, re, im))
+		}
+		return buf
+	}
+	lower_failf(l, "conjugate of matrix with unsupported element type %s", types.name_of(l.tt, elem))
+	return INVALID_VALUE
 }
 
 // lower_matrix_neg negates every element of a matrix.
@@ -14045,7 +14157,7 @@ complex_pack :: proc(l: ^Lowerer, ty: types.ID, re, im: Value_ID) -> Value_ID {
 	return convert(&l.b, .Bitcast, ty, wide)
 }
 
-// complex_component_op applies a float operation to two components: f32
+// complex_component_op applies a float operation to two components: f32/f64
 // halves run directly, f16 halves widen and narrow back.
 @(private)
 complex_component_op :: proc(l: ^Lowerer, word: Inst_Kind, elem: types.ID, a, b: Value_ID) -> Value_ID {
@@ -14055,7 +14167,7 @@ complex_component_op :: proc(l: ^Lowerer, word: Inst_Kind, elem: types.ID, a, b:
 		r := binary(&l.b, word, types.F32, af, bf)
 		return convert(&l.b, .FPTrunc, elem, r)
 	}
-	return binary(&l.b, word, types.F32, a, b)
+	return binary(&l.b, word, elem, a, b)
 }
 
 // f16_flip_sign flips one half's sign bit, keeping NaN payloads.
