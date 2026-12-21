@@ -596,12 +596,15 @@ slot->register restore move runs before every unconditional latch jump back
 to a head block, and the header register stays reserved against values
 live-in to a spanned header (their next-iteration reads come from that
 register), while body-local values may reuse it. `ra_loop_split_plan` proves
-the shape or declines with a precise reason (rematerializable or 2-word or
-Vec128 values, a value not live-in to every spanned header, a latch without
-an unconditional jump to its header, or a conditional tail->head edge, which
+the shape or declines with a precise reason (rematerializable or Vec128
+values, a value not live-in to every spanned header, a latch without an
+unconditional jump to its header, or a conditional tail->head edge, which
 would need an edge trampoline); declines keep the whole-segment spill
-fallback. The earlier reasoning here - that the head register could never be
-freed - no longer holds: it is freed for the body on every iteration and
+fallback. 2-word values are covered since M8.137: the head keeps both
+registers, the tail is the 16-byte slot pair, both head registers are
+reserved the same way, and the latch restore moves both words. The earlier
+reasoning here - that the head register could never be freed - no longer
+holds: it is freed for the body on every iteration and
 restored at the latch, which is what `test_loop_carried_value_splits_inside_loop`
 asserts. Splits at/before the header or after the latch remain the plain
 segment-boundary case.
@@ -6888,6 +6891,7 @@ same program. The unit-test checker has no import loader, so `type_hasher_proc`
 differential is the corpus coverage. Validation: `src/ir` 38/38,
 `src/backend/x64` 89/89.
 
+<<<<<<< HEAD
 ## M8.137 fallback census and the scalar sqrt op
 
 **Census method.** The direct-built `bin/odinc` (rebuilt at `707b857` + this
@@ -6995,6 +6999,56 @@ Suites under flock: `src/ir` 43/43, `src/backend/x64` 102/102. The
 `src/backend/llvm` failure (`unsigned_shift`/`signed_shift`/`u8_shift`
 type mismatches) is pre-existing at `707b857` - reproduced identically
 with this milestone's LLVM diff stashed - and unrelated.
+## M8.138 two-word loop-carried splits
+
+**2-word values split inside loops, restoring both words at the latch.**
+
+Known gap 5's 2-word decline is closed. `ra_loop_split_plan` now approves a
+Pair_Int/Pair_Float victim (a pair head without a second register is still
+declined): the head keeps its register pair, the tail takes its 16-byte
+slot pair (`ra_vreg_bytes`, colored in the 16-byte size class), and the
+existing restore boundary in `ra_rewrite` already carries `words=2`, so
+both registers are restored from the slot pair (word 1 from slot-8) in the
+same parallel batch before every unconditional latch jump. The one piece
+the single-word shape did not need is the header reservation: the split
+site now appends one `Ra_Reservation` per word register (the blocked set
+copied), so no header-live-in value can sit in the second register either.
+The at-def stores keep both slot words canonical at every definition, so
+post-loop slot reads need no move - but a post-loop read still declines
+the split in `ra_split_victim` (the split store does not dominate the
+header-exit path to it), exactly as for 1-word values since M8.129.
+Still declined, unchanged: Vec128 values (one register, 16-byte slot - the
+per-word boundary machinery does not cover them), rematerializable values,
+values not live-in to a spanned header, latches without an unconditional
+jump, and conditional tail->head edges.
+
+Repro (before/after on the same program: a `#force_no_inline` u128
+accumulator phi, both words read at the body top and rewritten after the
+pressure of 20 body values, not read after the loop): before, the phi was
+one whole-spilled segment; after, it is a head segment in a register pair
+plus a spilled tail, the body reuses both freed registers, and the latch
+restores both words. In the compiled program below the dump shows the acc
+phi as head `[42,173)` in GP 3/12 plus tail `[173,391)` spilled (slot 80).
+
+Evidence:
+
+- `src/backend/x64` 102/102: `test_loop_carried_pair_splits_inside_loop`
+  (the flipped decline test: loop_split head register pair, spilled tail,
+  both slot words in rewritten operands, both freed registers reused, both
+  restore moves immediately before the latch jump; verifier on), with the
+  conditional-latch, rematerializable-constant and store/reload dominance
+  declines unchanged.
+- `src/ir` 43/43 plain and 43/43 with `ODINC_BIN` set (the compiled
+  differentials run), including the new PAIR case
+  `loop_carried_split_pair` (the repro shape as a whole program, checked
+  under the direct emitter, linear scan with passes on/off and the
+  all-spilled reference). It is a PAIR case rather than an INTERP case
+  because the interpreter computes whole-pair u128 arithmetic on the low
+  word only.
+- Oracle: `probe(3) = 87577`, `probe(0) = 68114`, `probe(7) = 113492` agree
+  across the official compiler, odinc's direct emitter and both SSA
+  allocators; `ODINC_DEBUG_SSA_VERIFY=1` passes on the program.
+>>>>>>> ea9104f (docs: M8.137 two-word loop-carried splits evidence)
 
 ## Known gaps / next
 
@@ -7025,12 +7079,16 @@ with this milestone's LLVM diff stashed - and unrelated.
    frame sum -2.24% - but the remaining blocker is call-argument escapes, so
    this is essentially unchanged.)
 5. Splitting inside loops for loop-carried values is supported for the
-   unconditional-latch shapes (M8.129: per-range locations - register at the
-   header, spill slot in the body - with a restore move at the latch). Still
-   declined, with precise reasons in `ra_loop_split_plan`: conditional
-   tail->head edges (a taken-edge-only restore would need an edge
-   trampoline), rematerializable values, 2-word and Vec128 values, and
-   values not live-in to a spanned header.
+   unconditional-latch shapes, for 1-word and 2-word values alike (M8.129:
+   per-range locations - register at the header, spill slot in the body -
+   with a restore move at the latch; M8.137: a Pair_Int/Pair_Float head
+   keeps both registers, its tail is the 16-byte slot pair and both words
+   are restored). Still declined, with precise reasons in
+   `ra_loop_split_plan`: conditional tail->head edges (a taken-edge-only
+   restore would need an edge trampoline), rematerializable values, Vec128
+   values, values not live-in to a spanned header, and splits whose tail
+   reads `ra_split_victim`'s dominance check rejects (for example a
+   post-loop read reachable through the header exit).
 6. GVN, LICM or other global passes only behind measurements; the current
    list is deliberately minimal. Measured in M8.134: hand-hoisted
    variants of realistic loops (core:slice sort, single-invariant-op and
