@@ -10201,11 +10201,9 @@ main :: proc() -> int {
 	return 42
 }'
 
-# Wide bit sets under SSA: the same iteration checks, plus the cases the
-# direct emitter gets wrong (a wide set nested in a struct compared for
-# equality compares the whole backing storage, and switch dispatches on the
-# full set). The program is self-checking: a silent fallback to the direct
-# emitter would fail it.
+# Wide bit sets under SSA: the same iteration checks, plus nested-struct
+# equality over the whole backing storage and switch dispatch on the full
+# set (the direct emitter handles both too; see bit_set_wide_tail).
 build_and_run_ssa bit_set_wide_ssa 42 'package main
 Key :: enum { A = 0, B = 63, C = 64, D = 200, E = 348 }
 Set :: bit_set[Key; [6]u64]
@@ -21102,6 +21100,203 @@ main :: proc() -> int {
 	case:
 		return 2
 	}
+}'
+
+# Wide bit sets whose storage is not a multiple of 8 bytes (17/20/23-byte
+# sets): comparisons, algebra, complement and compound assignment must not
+# read or write past the tail chunk; switch dispatches on the full backing
+# bytes (pair and memory-class sets alike) and nested aggregates compare
+# the set bytes, not the storage address. Both backends must agree.
+build_and_run bit_set_wide_tail 42 'package main
+S17 :: bit_set[0..<136; [17]u8]
+S20 :: bit_set[0..<160; [20]u8]
+S23 :: bit_set[0..<184; [23]u8]
+S12 :: bit_set[0..<96; [12]u8]
+S48 :: bit_set[0..<349; [6]u64]
+WF :: struct { s: S17, f: f32 }
+GUARD :: struct { s: S17, g: u8, h: u8 }
+pick17 :: proc(s: S17) -> int {
+	switch s {
+	case {}: return 10
+	case {1, 130}: return 20
+	case: return 30
+	}
+}
+pick12 :: proc(s: S12) -> int {
+	switch s {
+	case {}: return 10
+	case {1, 95}: return 20
+	case: return 30
+	}
+}
+pick48 :: proc(s: S48) -> int {
+	switch s {
+	case {}: return 10
+	case {1, 348}: return 20
+	case: return 30
+	}
+}
+main :: proc() -> int {
+	if size_of(S17) != 17 || size_of(S20) != 20 || size_of(S23) != 23 || size_of(S48) != 48 { return 1 }
+	s := S17{1, 130}
+	t := S17{1, 130}
+	u := S17{1}
+	if s != t { return 2 }
+	if s == u { return 3 }
+	if !(u <= s) { return 4 }
+	if s <= u { return 5 }
+	if !(u < s) || u > s { return 6 }
+	if !(s >= t) || s > t || s < t { return 7 }
+	if (s | u) != s { return 8 }
+	if (s & u) != u { return 9 }
+	if (s - u) != (S17{130}) { return 10 }
+	if (s &~ u) != (S17{130}) { return 11 }
+	if (s ~ u) != (S17{130}) { return 12 }
+	c := ~S17{}
+	if !(0 in c) || !(135 in c) || (1 not_in c) { return 13 }
+	x20 := S20{1, 159}
+	x20b := S20{1, 159}
+	y20 := S20{1}
+	if x20 != x20b || x20 <= y20 { return 14 }
+	if !(y20 <= x20) { return 15 }
+	z23 := S23{1, 183}
+	w23 := S23{183}
+	x23b := S23{1, 183}
+	if z23 != x23b { return 160 }
+	if z23 == w23 { return 161 }
+	if !(w23 <= z23) { return 16 }
+	if pick17(S17{}) != 10 { return 17 }
+	if pick17(S17{1, 130}) != 20 { return 18 }
+	if pick17(S17{1}) != 30 { return 19 }
+	if pick17(S17{130}) != 30 { return 20 }
+	if pick12(S12{}) != 10 { return 21 }
+	if pick12(S12{1, 95}) != 20 { return 22 }
+	if pick12(S12{1}) != 30 { return 23 }
+	if pick12(S12{95}) != 30 { return 24 }
+	if pick48(S48{1, 348}) != 20 { return 25 }
+	if pick48(S48{1}) != 30 { return 26 }
+	w1 := WF{S17{1, 130}, 1.5}
+	w2 := WF{S17{1, 130}, 1.5}
+	w3 := WF{S17{1}, 1.5}
+	if w1 != w2 { return 27 }
+	if w1 == w3 { return 28 }
+	a1 := [2]S17{S17{1, 130}, S17{5}}
+	a2 := [2]S17{S17{1, 130}, S17{5}}
+	a3 := [2]S17{S17{1, 130}, S17{6}}
+	if a1 != a2 { return 29 }
+	if a1 == a3 { return 30 }
+	u1: union { S17, int } = S17{1, 130}
+	u2: union { S17, int } = S17{1, 130}
+	u3: union { S17, int } = S17{1}
+	if u1 != u2 { return 31 }
+	if u1 == u3 { return 32 }
+	v1 := [2]S48{S48{1, 348}, S48{5}}
+	v2 := [2]S48{S48{1, 348}, S48{5}}
+	if v1 != v2 { return 33 }
+	g := GUARD{S17{1, 130}, 0xAB, 0xCD}
+	g.s &~= S17{130}
+	if g.g != 0xAB || g.h != 0xCD { return 34 }
+	if g.s != (S17{1}) { return 35 }
+	g.s |= S17{130}
+	if g.g != 0xAB || g.h != 0xCD { return 36 }
+	if g.s != (S17{1, 130}) { return 37 }
+	return 42
+}'
+
+build_and_run_ssa bit_set_wide_tail_ssa 42 'package main
+S17 :: bit_set[0..<136; [17]u8]
+S20 :: bit_set[0..<160; [20]u8]
+S23 :: bit_set[0..<184; [23]u8]
+S12 :: bit_set[0..<96; [12]u8]
+S48 :: bit_set[0..<349; [6]u64]
+WF :: struct { s: S17, f: f32 }
+GUARD :: struct { s: S17, g: u8, h: u8 }
+pick17 :: proc(s: S17) -> int {
+	switch s {
+	case {}: return 10
+	case {1, 130}: return 20
+	case: return 30
+	}
+}
+pick12 :: proc(s: S12) -> int {
+	switch s {
+	case {}: return 10
+	case {1, 95}: return 20
+	case: return 30
+	}
+}
+pick48 :: proc(s: S48) -> int {
+	switch s {
+	case {}: return 10
+	case {1, 348}: return 20
+	case: return 30
+	}
+}
+main :: proc() -> int {
+	if size_of(S17) != 17 || size_of(S20) != 20 || size_of(S23) != 23 || size_of(S48) != 48 { return 1 }
+	s := S17{1, 130}
+	t := S17{1, 130}
+	u := S17{1}
+	if s != t { return 2 }
+	if s == u { return 3 }
+	if !(u <= s) { return 4 }
+	if s <= u { return 5 }
+	if !(u < s) || u > s { return 6 }
+	if !(s >= t) || s > t || s < t { return 7 }
+	if (s | u) != s { return 8 }
+	if (s & u) != u { return 9 }
+	if (s - u) != (S17{130}) { return 10 }
+	if (s &~ u) != (S17{130}) { return 11 }
+	if (s ~ u) != (S17{130}) { return 12 }
+	c := ~S17{}
+	if !(0 in c) || !(135 in c) || (1 not_in c) { return 13 }
+	x20 := S20{1, 159}
+	x20b := S20{1, 159}
+	y20 := S20{1}
+	if x20 != x20b || x20 <= y20 { return 14 }
+	if !(y20 <= x20) { return 15 }
+	z23 := S23{1, 183}
+	w23 := S23{183}
+	x23b := S23{1, 183}
+	if z23 != x23b { return 160 }
+	if z23 == w23 { return 161 }
+	if !(w23 <= z23) { return 16 }
+	if pick17(S17{}) != 10 { return 17 }
+	if pick17(S17{1, 130}) != 20 { return 18 }
+	if pick17(S17{1}) != 30 { return 19 }
+	if pick17(S17{130}) != 30 { return 20 }
+	if pick12(S12{}) != 10 { return 21 }
+	if pick12(S12{1, 95}) != 20 { return 22 }
+	if pick12(S12{1}) != 30 { return 23 }
+	if pick12(S12{95}) != 30 { return 24 }
+	if pick48(S48{1, 348}) != 20 { return 25 }
+	if pick48(S48{1}) != 30 { return 26 }
+	w1 := WF{S17{1, 130}, 1.5}
+	w2 := WF{S17{1, 130}, 1.5}
+	w3 := WF{S17{1}, 1.5}
+	if w1 != w2 { return 27 }
+	if w1 == w3 { return 28 }
+	a1 := [2]S17{S17{1, 130}, S17{5}}
+	a2 := [2]S17{S17{1, 130}, S17{5}}
+	a3 := [2]S17{S17{1, 130}, S17{6}}
+	if a1 != a2 { return 29 }
+	if a1 == a3 { return 30 }
+	u1: union { S17, int } = S17{1, 130}
+	u2: union { S17, int } = S17{1, 130}
+	u3: union { S17, int } = S17{1}
+	if u1 != u2 { return 31 }
+	if u1 == u3 { return 32 }
+	v1 := [2]S48{S48{1, 348}, S48{5}}
+	v2 := [2]S48{S48{1, 348}, S48{5}}
+	if v1 != v2 { return 33 }
+	g := GUARD{S17{1, 130}, 0xAB, 0xCD}
+	g.s &~= S17{130}
+	if g.g != 0xAB || g.h != 0xCD { return 34 }
+	if g.s != (S17{1}) { return 35 }
+	g.s |= S17{130}
+	if g.g != 0xAB || g.h != 0xCD { return 36 }
+	if g.s != (S17{1, 130}) { return 37 }
+	return 42
 }'
 
 expect_reject bit_set_wide_const_oob "bit_set element is out of range" 'package main
