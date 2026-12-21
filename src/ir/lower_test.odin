@@ -3683,6 +3683,70 @@ main :: proc() -> int {
 }`,
 		42,
 	},
+	{
+		// 128-bit shifts by a 2-word (u128) count: the count is one unsigned
+		// 128-bit number, so a nonzero high word saturates (0, or the sign
+		// fill for a signed right shift) even when the low word is small.
+		// The negative i128 operand is a typed constant: a unary-minus
+		// literal lowers to a scalar IR Sub on pair values, which the
+		// interpreter executes on the low word only (a pre-existing interp
+		// limitation), while a constant materializes as a word pair.
+		"pair_shift_wide_count",
+		`package main
+Y :: i128(-0x1000000000000000_0000000000000001)
+M1 :: i128(-1)
+shl_u :: #force_no_inline proc(a: u128, n: u128) -> u128 { return a << n }
+shr_u :: #force_no_inline proc(a: u128, n: u128) -> u128 { return a >> n }
+shl_i :: #force_no_inline proc(a: i128, n: u128) -> i128 { return a << n }
+shr_i :: #force_no_inline proc(a: i128, n: u128) -> i128 { return a >> n }
+shla_u :: #force_no_inline proc(a: u128, n: u128) -> u128 { x := a; x <<= n; return x }
+shra_i :: #force_no_inline proc(a: i128, n: u128) -> i128 { x := a; x >>= n; return x }
+main :: proc() -> int {
+	x := u128(0x123456789abcdef0_fedcba9876543210)
+	y: i128 = Y
+	// Hex literals, not (1 << 64) | 5: a pair '|' lowers to one scalar IR
+	// Or on pair values, which the interpreter executes on the low word
+	// only (a pre-existing interp limitation; compiled paths are correct).
+	w: u128 = 0x1_0000_0000_0000_0005
+	w64: u128 = 0x1_0000_0000_0000_0000
+	w63: u128 = 0x1_0000_0000_0000_003f
+	if shl_u(x, 0) != x { return 1 }
+	if shr_u(x, 0) != x { return 2 }
+	if shl_u(x, 63) != 0x7f6e5d4c3b2a1908_0000000000000000 { return 3 }
+	if shr_u(x, 63) != 0x2468acf13579bde1 { return 4 }
+	if shl_u(x, 64) != 0xfedcba9876543210_0000000000000000 { return 5 }
+	if shr_u(x, 64) != 0x123456789abcdef0 { return 6 }
+	if shl_u(x, 127) != 0 { return 7 }
+	if shr_u(x, 127) != 0 { return 8 }
+	if shl_u(x, 128) != 0 { return 9 }
+	if shr_u(x, 200) != 0 { return 10 }
+	if shl_u(x, w) != 0 { return 11 }
+	if shr_u(x, w) != 0 { return 12 }
+	if shl_u(x, w64) != 0 { return 13 }
+	if shr_u(x, w63) != 0 { return 14 }
+	if shl_u(x, 5) != 0x468acf13579bde1f_db97530eca864200 { return 15 }
+	if shr_u(x, 4) != 0x0123456789abcdef_0fedcba987654321 { return 16 }
+	if shr_i(y, 0) != y { return 17 }
+	if shr_i(y, 127) != M1 { return 18 }
+	if shr_i(y, 128) != M1 { return 19 }
+	if shr_i(y, 200) != M1 { return 20 }
+	if shr_i(y, w) != M1 { return 21 }
+	if shr_i(y, w64) != M1 { return 22 }
+	if shl_i(y, 128) != 0 { return 23 }
+	if shl_i(y, w) != 0 { return 24 }
+	if u64(shl_i(y, 63)) != 0x8000000000000000 || u64(shl_i(y, 63) >> 64) != 0xffffffffffffffff { return 25 }
+	if u64(shr_i(y, 63)) != 0xdfffffffffffffff || u64(shr_i(y, 63) >> 64) != 0xffffffffffffffff { return 26 }
+	if u64(shl_i(y, 64)) != 0 || u64(shl_i(y, 64) >> 64) != 0xffffffffffffffff { return 27 }
+	if shla_u(x, w) != 0 { return 28 }
+	if shla_u(x, 5) != 0x468acf13579bde1f_db97530eca864200 { return 29 }
+	if shra_i(y, w) != M1 { return 30 }
+	if shra_i(y, w64) != M1 { return 31 }
+	if shla_u(x, 0) != x { return 32 }
+	if shra_i(y, 0) != y { return 33 }
+	return 42
+}`,
+		42,
+	},
 }
 
 @(test)
@@ -6972,6 +7036,73 @@ main :: proc() -> int {
 	if sar(y, 100) != -1 { return 14 }
 	if sar(y, 200) != -1 { return 15 }
 	if sar(i128(x), 4) != 0x0123456789abcdef_0fedcba987654321 { return 16 }
+	return 42
+}`,
+	},
+	{
+		// 128-bit shifts by a 2-word (u128) count, binary and compound forms:
+		// counts at or above 128 (a nonzero high word, or a low word >= 128)
+		// saturate to zero or the sign fill; small low words under a zero high
+		// word shift normally. SSA must match the direct emitter (and the
+		// oracle) on every boundary count.
+		"pair_shift_wide_count",
+		`package main
+shl_u :: #force_no_inline proc(a: u128, n: u128) -> u128 { return a << n }
+shr_u :: #force_no_inline proc(a: u128, n: u128) -> u128 { return a >> n }
+shl_i :: #force_no_inline proc(a: i128, n: u128) -> i128 { return a << n }
+shr_i :: #force_no_inline proc(a: i128, n: u128) -> i128 { return a >> n }
+shla_u :: #force_no_inline proc(a: u128, n: u128) -> u128 { x := a; x <<= n; return x }
+shra_i :: #force_no_inline proc(a: i128, n: u128) -> i128 { x := a; x >>= n; return x }
+shl_us :: #force_no_inline proc(a: u128, n: i128) -> u128 { return a << transmute(u128)n }
+shr_is :: #force_no_inline proc(a: i128, n: i128) -> i128 { return a >> transmute(u128)n }
+main :: proc() -> int {
+	x := u128(0x123456789abcdef0_fedcba9876543210)
+	y: i128 = -0x1000000000000000_0000000000000001
+	w: u128 = (u128(1) << 64) | 5
+	w64: u128 = u128(1) << 64
+	w63: u128 = (u128(1) << 64) | 63
+	w128: u128 = (u128(1) << 64) | 128
+	if shl_u(x, 0) != x { return 1 }
+	if shr_u(x, 0) != x { return 2 }
+	if shl_u(x, 63) != 0x7f6e5d4c3b2a1908_0000000000000000 { return 3 }
+	if shr_u(x, 63) != 0x2468acf13579bde1 { return 4 }
+	if shl_u(x, 64) != 0xfedcba9876543210_0000000000000000 { return 5 }
+	if shr_u(x, 64) != 0x123456789abcdef0 { return 6 }
+	if shl_u(x, 127) != 0 { return 7 }
+	if shr_u(x, 127) != 0 { return 8 }
+	if shl_u(x, 128) != 0 { return 9 }
+	if shr_u(x, 200) != 0 { return 10 }
+	if shl_u(x, w) != 0 { return 11 }
+	if shr_u(x, w) != 0 { return 12 }
+	if shl_u(x, w64) != 0 { return 13 }
+	if shr_u(x, w63) != 0 { return 14 }
+	if shl_u(x, w128) != 0 { return 15 }
+	if shl_u(x, 5) != 0x468acf13579bde1f_db97530eca864200 { return 16 }
+	if shr_u(x, 4) != 0x0123456789abcdef_0fedcba987654321 { return 17 }
+	if shr_i(y, 0) != y { return 18 }
+	if shr_i(y, 127) != -1 { return 19 }
+	if shr_i(y, 128) != -1 { return 20 }
+	if shr_i(y, 200) != -1 { return 21 }
+	if shr_i(y, w) != -1 { return 22 }
+	if shr_i(y, w64) != -1 { return 23 }
+	if shl_i(y, 128) != 0 { return 24 }
+	if shl_i(y, w) != 0 { return 25 }
+	if transmute(u128)shl_i(y, 63) != 0xffffffffffffffff_8000000000000000 { return 26 }
+	if transmute(u128)shr_i(y, 63) != 0xffffffffffffffff_dfffffffffffffff { return 27 }
+	if transmute(u128)shl_i(y, 64) != 0xffffffffffffffff_0000000000000000 { return 28 }
+	if shla_u(x, w) != 0 { return 29 }
+	if shla_u(x, 5) != 0x468acf13579bde1f_db97530eca864200 { return 30 }
+	if shra_i(y, w) != -1 { return 31 }
+	if shra_i(y, w64) != -1 { return 32 }
+	if shla_u(x, 0) != x { return 33 }
+	if shra_i(y, 0) != y { return 34 }
+	negc: i128 = -2
+	neghi: i128 = -(i128(1) << 64) + 5
+	if shl_us(x, negc) != 0 { return 35 }
+	if shr_is(y, negc) != -1 { return 36 }
+	if shl_us(x, neghi) != 0 { return 37 }
+	if shr_is(y, neghi) != -1 { return 38 }
+	if shl_us(x, 5) != 0x468acf13579bde1f_db97530eca864200 { return 39 }
 	return 42
 }`,
 	},
