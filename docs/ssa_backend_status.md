@@ -7047,6 +7047,113 @@ Evidence:
 - Oracle: `probe(3) = 87577`, `probe(0) = 68114`, `probe(7) = 113492` agree
   across the official compiler, odinc's direct emitter and both SSA
   allocators; `ODINC_DEBUG_SSA_VERIFY=1` passes on the program.
+## M8.139 atomic RMW/CAS on bit_set and f16 in SSA selection
+
+**Atomic RMW/CAS on one-word bit sets (and f16) in SSA selection.**
+The M8.137 fallback census counted 3 emitted fallbacks of
+`select: atomic RMW of unsupported type` — `_start`, `_join`, and the unix
+thread entry in core:thread. All three are `atomic_or` on
+`Thread.flags: bit_set[Thread_State; u8]` (1-byte storage,
+`sync.atomic_or`/`intrinsics.atomic_or`). Lowering already accepted the
+shape (one-word bit sets are `.Int` class), but selection gated both RMW
+and CAS on `sel_arith_type_ok`, which rejects every `.Bit_Set` (range
+masking is the arithmetic gate's concern) and every `.F16` (float
+legalization). The audit against the direct emitter (`module_emit.odin`
+`.Atomic` case, dispatching on `size_of(elem_of(ptr))` into the shared
+`emit_lock_xadd_rcx` / `emit_lock_xchg_mem_rcx` /
+`emit_lock_cmpxchg_mem_rcx` helpers, widths 1/2/4/8):
+
+| type (storage) | ops | direct | SSA before | SSA after |
+|---|---|---|---|---|
+| bool (1) | xchg/CAS/RMW | byte lock ops | emitted | emitted |
+| u8/i8 (1), u16/i16 (2), u32/i32 (4), int/u64 (8), pointers (8) | all | lock ops at width | emitted | emitted |
+| enum over u8/u32 | xchg/CAS | lock ops at underlying width | emitted | emitted |
+| bit_set, backing u8/u16/u32/u64 or implicit (1/2/4/8) | all RMW + CAS pair | lock ops at storage width | **declined (selector)** | emitted |
+| bit_set, distinct wrapper of the above | or/CAS | lock ops at storage width | **declined (selector)** | emitted |
+| f16 (2) | RMW/CAS/load/store | lock ops on the bits (add is bitwise xadd, not float add) | **declined (selector)** | emitted |
+| f32/f64 | RMW/CAS | size-dispatched GP lock ops (bitwise) | declined at lowering (`atomic of unsupported type <t>`, value_class gate) | declined at lowering (unchanged) |
+| bit_set 16 bytes (implicit 128-member / pair), i128/u128 | RMW/CAS | helpers truncate to the low 8 bytes (no correct width) | declined (lowering class / pair guard) | declined (unchanged, precise type-named message) |
+| complex128/simd/wide aggregates | — | sema rejects as atomic types | — | — |
+
+Fix:
+
+- `sel_atomic_type_ok` (new, `ssa_select.odin`) gates only
+  `Atomic_RMW`/`Atomic_CAS`: one-word bit sets at sizes 1/2/4/8 and f16
+  at size 2 are admitted; everything else keeps the
+  `sel_arith_type_ok` verdict, and wider bit sets stay declined. Both
+  fail messages now name the type (`atomic read-modify-write of
+  unsupported type (%s)`), matching the load/store messages.
+- Encoder (`ssa_encode.odin`): the And/Or/Xor CAS loop now loads a
+  bit_set at its storage width via `enc_load_bitset_raw`
+  (zero-extended 1/2/4/8-byte load) instead of the 8-byte read
+  `emit_load_int_from_mem_to_reg`'s fallback made for `.Bit_Set` — the
+  bytes after a narrow set are a neighbouring field and must not enter
+  the compare or leak into the result. (The direct emitter's loop
+  still reads a full word; its compare/write widths already match
+  asz, so memory semantics agree — only the leaked high bytes in an
+  inline result differ, and SSA masks them away, next bullet.)
+- RMW and CAS results for bit_sets are masked to the member bits with
+  `emit_mask_bits` after the lock operation, the same invariant every
+  SSA bit-set load maintains (the int-scalar normalize does not apply
+  to `.Bit_Set` kind). The CAS-loop compare itself is deliberately not
+  masked: expected must match memory bit-for-bit or the loop would
+  never converge on out-of-range bits written by other means.
+- `lower_atomic_pair` (`ir/lower.odin`) now computes the CAS `ok` flag
+  by bit equality through the same helpers user equality uses —
+  `bit_set_eq` word comparison for bit sets, a u16 bitcast comparison
+  for f16 — instead of a bare icmp on the bit_set/f16 operand types,
+  which selection rejects. (That icmp was the second gate the repros
+  hit once RMW selection passed; user-level bit_set equality already
+  went through `bit_set_eq`.)
+- f16 needs no encoder change: values are GP bit patterns, the lock
+  helpers take the 2-byte forms, and `emit_normalize_rax(.F16)` already
+  zero-extends the result to 16 bits.
+
+Semantics notes: atomic_and/or/xor on a bit_set are bitwise on the
+storage word in both emitters; atomic_add/sub are integer add/sub of
+the storage word (xadd, with a negated operand for sub), so e.g.
+`atomic_add(&flags, {.Started})` on `{.Started, .Joined}` carries into
+`.Done` — identical in direct, SSA, and the IR interpreter, and covered
+by the new u8 test case. Narrow signed results: SSA sign/zero-extends
+per kind (`emit_normalize_rax`) where the direct emitter leaves the
+operand's high bytes in RAX for inline use (assignment through a sized
+local store cleans both) — pre-existing for the integer kinds,
+unchanged here.
+
+Evidence:
+
+- Minimized repro (core:thread shape: `bit_set[enum u8; u8]` flags with
+  a sentinel neighbour byte, atomic_or/and/xor/add/sub/exchange/
+  load/store/CAS-pair): direct exit 42; SSA before this change logged
+  `ssa select failed: main (atomic read-modify-write of unsupported
+  type)` and fell back (still 42 via direct); SSA after: `ssa emit:
+  main`, exit 42. Same for a distinct bit_set wrapper, and for explicit
+  u16/u32/u64 backings plus the implicit 2-byte form (sentinels intact
+  at every width).
+- f16 probe: direct `atomic_add` on f16 is bitwise (old bits returned,
+  summed as u16); SSA after matches (exit 128 = low byte of the old
+  f16 bits, identical direct/SSA, no selector failure).
+- core:thread package demo (create/start/join/destroy): SSA build logs
+  `ssa emit: __pkg31$_start` and `ssa emit: __pkg31$_join` and zero
+  `atomic read-modify-write` failures in the whole build; the unix
+  thread entry still falls back, now precisely for an unrelated plan
+  demotion (its callee `_maybe_destroy_default_temp_allocator` needs a
+  context the contextless entry cannot pass). Program runs identically
+  (`worker ran` / `done 42`).
+- `src/ir` 43/43 with `ODINC_BIN` set (direct + three SSA configurations
+  per case): new INTERP cases `atomic_bit_set_u8_thread` (all RMW ops +
+  load/store/CAS pair on the u8 thread shape, sentinel byte) and
+  `atomic_bit_set_widths` (u16/u32/u64 backings + implicit 2-byte, CAS
+  on the 4-byte form, exchange on the 8-byte form, sentinels at every
+  width), each interpreted and compiled with zero fallbacks asserted.
+- `src/backend/x64` 102/102.
+
+Remaining precise declines: bit_sets wider than one word (9–16 byte
+pairs and memory sets) and i128/u128 atomics — declined in lowering
+(`atomic of unsupported type`) or by the pair guard with the type
+named; f32/f64 RMW/CAS declined in lowering as before. Load/store
+were already emitted at every width above via `sel_mem_kind_ok`.
+
 ## Known gaps / next
 
 1. Aggregate coverage is partial: Blit/Mem_Zero
