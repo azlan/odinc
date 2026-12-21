@@ -2962,3 +2962,47 @@ main :: proc() -> int {
 	pv_i := base_index(&program, "proc_value")
 	testing.expect(t, pv_i >= 0 && stmts_have_call(main_p.stmts[:], pv_i), "group(7) did not resolve to proc_value")
 }
+
+@(test)
+test_main_package_names_scoped_to_main :: proc(t: ^testing.T) {
+	// Main-package declarations are plain-named; imported packages are
+	// "__pkgN$"-prefixed. An imported package's unqualified lookup must not
+	// resolve the main package's declarations (the official compiler scopes
+	// them to the main package), while the main package itself resolves both.
+	program := checked.Program{}
+	append(&program.procs, checked.Procedure{name = "unreachable"})
+	append(&program.procs, checked.Procedure{name = "__pkg1$probe"})
+	defer delete(program.procs)
+	append(&program.globals, checked.Global{name = "counter"})
+	append(&program.globals, checked.Global{name = "__pkg1$counter"})
+	defer delete(program.globals)
+	wrap_decl := ast.Proc{name = "wrap"}
+	wrap_imported := ast.Proc{name = "__pkg1$wrap"}
+	templates: [dynamic]Generic_Template
+	append(&templates, Generic_Template{decl = &wrap_decl})
+	append(&templates, Generic_Template{decl = &wrap_imported})
+	defer delete(templates)
+
+	c := Checker{program = &program, templates = &templates}
+	defer {
+		delete(c.template_index)
+		delete(c.template_by_base)
+	}
+
+	main_p := &program.procs[0]
+	imported_p := &program.procs[1]
+
+	c.procedure = main_p
+	testing.expect_value(t, find_proc_in_scope(&c, "unreachable"), 0)
+	testing.expect_value(t, find_proc_in_scope(&c, "__pkg1$probe"), 1)
+	testing.expect_value(t, find_global_in_scope(&c, "counter"), 0)
+	testing.expect_value(t, find_generic_template_in_scope(&c, "wrap"), 0)
+
+	c.procedure = imported_p
+	testing.expect_value(t, find_proc_in_scope(&c, "unreachable"), -1)
+	testing.expect_value(t, find_proc_in_scope(&c, "__pkg1$probe"), 1)
+	testing.expect_value(t, find_global_in_scope(&c, "counter"), -1)
+	testing.expect_value(t, find_global_in_scope(&c, "__pkg1$counter"), 1)
+	testing.expect_value(t, find_generic_template_in_scope(&c, "wrap"), -1)
+	testing.expect_value(t, find_generic_template_in_scope(&c, "__pkg1$wrap"), 1)
+}

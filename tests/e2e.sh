@@ -25535,4 +25535,48 @@ else
 	fail=$((fail + 1))
 fi
 
+# The main package's declarations must not leak into imported packages: an
+# imported package's unqualified `len`/`min`/`size_of`/`unreachable` stay the
+# builtins even when the main package declares same-named procedures (the
+# official compiler scopes them to the main package; src/ir declares
+# `unreachable` and core packages call the builtin).
+mkdir -p "$TMP/shadow_builtins/shadow_helper"
+cat > "$TMP/shadow_builtins/shadow_helper/helper.odin" <<'ODIN'
+package shadow_helper
+
+probe :: proc(xs: []int) -> (n, lo, sz: int) {
+	return len(xs), min(1, 2), size_of(int)
+}
+
+never :: proc() {
+	unreachable()
+}
+ODIN
+cat > "$TMP/shadow_builtins/main.odin" <<'ODIN'
+package main
+
+import "core:fmt"
+import "shadow_helper"
+
+len :: proc(x: int) -> int { return x }
+min :: proc(x: int) -> int { return x }
+size_of :: proc(x: int) -> int { return x }
+unreachable :: proc(x: int) { _ = x }
+
+main :: proc() {
+	n, lo, sz := shadow_helper.probe([]int{1, 2, 3})
+	fmt.println(n, lo, sz)
+	_ = shadow_helper.never
+}
+ODIN
+if odinc_bin build "$TMP/shadow_builtins/main.odin" -o "$TMP/shadow_builtins/bin" 2>"$TMP/shadow_builtins.err" &&
+   [ "$(run_bin "$TMP/shadow_builtins/bin")" = "3 1 8" ]; then
+	echo "ok   main_package_shadowing_scoped"
+	pass=$((pass + 1))
+else
+	echo "FAIL main_package_shadowing_scoped" >&2
+	cat "$TMP/shadow_builtins.err" >&2 || true
+	fail=$((fail + 1))
+fi
+
 flush_e2e_jobs

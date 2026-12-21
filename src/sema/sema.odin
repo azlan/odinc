@@ -12973,6 +12973,71 @@ proc_name_is_imported :: proc(name: string) -> bool {
 	return len(name) >= 5 && name[0] == '_' && name[1] == '_' && name[2] == 'p' && name[3] == 'k' && name[4] == 'g'
 }
 
+// package_prefix_of_name returns the flattened package prefix of a mangled
+// name ("__pkg3$Foo$file0" -> "__pkg3$"), or "" for the main package (whose
+// declarations stay unmangled) and the shared builtin namespace.
+@(private)
+package_prefix_of_name :: proc(name: string) -> string #no_bounds_check {
+	if len(name) < 6 || name[:5] != "__pkg" {
+		return ""
+	}
+	for i in 5 ..< len(name) {
+		if name[i] == '$' {
+			return name[:i+1]
+		}
+	}
+	return ""
+}
+
+// name_in_caller_scope reports whether a declaration name found by exact
+// match is visible unqualified from the procedure being checked. Main-package
+// declarations carry no flattening prefix, so an imported package's code must
+// not resolve them: the official compiler's package scope hides them there.
+// Prefixed names (__pkgN$, __builtin$, synthesized names) keep their meaning.
+@(private)
+name_in_caller_scope :: proc(c: ^Checker, name: string) -> bool {
+	if c.procedure == nil {
+		return true
+	}
+	if package_prefix_of_name(name) != "" || strings.has_prefix(name, "__builtin$") {
+		return true
+	}
+	return !proc_name_is_imported(c.procedure.name)
+}
+
+// find_proc_in_scope resolves an unqualified procedure name from the
+// procedure being checked (see name_in_caller_scope).
+@(private)
+find_proc_in_scope :: proc(c: ^Checker, name: string) -> int {
+	pi := find_proc(c.program, name)
+	if pi >= 0 && !name_in_caller_scope(c, c.program.procs[pi].name) {
+		return -1
+	}
+	return pi
+}
+
+// find_generic_template_in_scope resolves an unqualified template name from
+// the procedure being checked (see name_in_caller_scope).
+@(private)
+find_generic_template_in_scope :: proc(c: ^Checker, name: string) -> int {
+	ti := find_generic_template(c, name)
+	if ti >= 0 && !name_in_caller_scope(c, c.templates^[ti].decl.name) {
+		return -1
+	}
+	return ti
+}
+
+// find_global_in_scope resolves an unqualified global name from the
+// procedure being checked (see name_in_caller_scope).
+@(private)
+find_global_in_scope :: proc(c: ^Checker, name: string) -> int {
+	gi := find_global(c.program, name)
+	if gi >= 0 && !name_in_caller_scope(c, c.program.globals[gi].name) {
+		return -1
+	}
+	return gi
+}
+
 @(private)
 is_plain_core_intrinsic_name :: proc(name: string) -> bool {
 	return name == "append" || name == "pop" || name == "clear" || name == "len" || name == "cap" || name == "make" || name == "make_slice" || name == "new" || name == "delete" || name == "free"
@@ -28747,7 +28812,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 		}
 
-		gi := find_global(c.program, e.name)
+		gi := find_global_in_scope(c, e.name)
 		if gi >= 0 {
 			out := new_expr(c)
 			out.kind = .Global
@@ -33129,7 +33194,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					if e.left != nil || e.name == ci_bs_name {
 						cur_bs := decl_bs.expr.name
 						for hop_bs in 0 ..< 4 {
-							if find_generic_template(c, cur_bs) >= 0 || find_proc(c.program, cur_bs) >= 0 || is_builtin_name(cur_bs) {
+							if find_generic_template_in_scope(c, cur_bs) >= 0 || find_proc_in_scope(c, cur_bs) >= 0 || is_builtin_name(cur_bs) {
 								e.name = cur_bs
 								e.left = nil
 								break
@@ -33159,7 +33224,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				}
 			}
 		}
-		if e.left != nil && e.left.kind == .Ident && find_proc(c.program, e.left.name) >= 0 {
+		if e.left != nil && e.left.kind == .Ident && find_proc_in_scope(c, e.left.name) >= 0 {
 			e.name = e.left.name
 			e.left = nil
 		} else if e.left != nil && e.left.kind == .Ident && c.proc_groups != nil {
@@ -33200,7 +33265,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			if is_builtin_name(e.left.name) {
 				is_intrinsic_left = true
 			}
-			if find_generic_template(c, e.left.name) >= 0 || (is_intrinsic_left && scopes_lookup(&c.scopes, e.left.name) < 0) {
+			if find_generic_template_in_scope(c, e.left.name) >= 0 || (is_intrinsic_left && scopes_lookup(&c.scopes, e.left.name) < 0) {
 				e.name = e.left.name
 				e.left = nil
 			}
@@ -33230,8 +33295,8 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			}
 			return check_indirect_call(c, e, callee_expr, allow_multi)
 		}
-		if find_proc(c.program, e.name) < 0 {
-			if gi := find_global(c.program, e.name); gi >= 0 {
+		if find_proc_in_scope(c, e.name) < 0 {
+			if gi := find_global_in_scope(c, e.name); gi >= 0 {
 				callee_expr := new_expr(c)
 				callee_expr.kind = .Global
 				callee_expr.pos = e.pos
@@ -33271,9 +33336,9 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 		user_named_callee := false
 		caller_imported_plain := c.procedure != nil && proc_name_is_imported(c.procedure.name) && is_plain_core_intrinsic_name(e.name)
 		if e.left == nil && !call_is_builtin && !caller_imported_plain {
-			if pi_un := find_proc(c.program, e.name); pi_un >= 0 {
+			if pi_un := find_proc_in_scope(c, e.name); pi_un >= 0 {
 				if !c.program.procs[pi_un].is_builtin_wrapper { user_named_callee = true }
-			} else if ti_un := find_generic_template(c, e.name); ti_un >= 0 {
+			} else if ti_un := find_generic_template_in_scope(c, e.name); ti_un >= 0 {
 				if !c.templates^[ti_un].decl.is_builtin_wrapper { user_named_callee = true }
 			} else {
 				gi_un := -1
@@ -33352,7 +33417,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				}
 			}
 		}
-		if e.left == nil && callee_index < 0 && !call_is_builtin && !handled_intrinsic && (find_generic_template(c, e.name) >= 0 || has_group_templates || (find_proc(c.program, e.name) < 0 && has_runtime_template_base(c, e.name))) {
+		if e.left == nil && callee_index < 0 && !call_is_builtin && !handled_intrinsic && (find_generic_template_in_scope(c, e.name) >= 0 || has_group_templates || (find_proc_in_scope(c, e.name) < 0 && has_runtime_template_base(c, e.name))) {
 			// Try each same-name template (or proc-group template member); first successful inference wins.
 			best_tidx := -1
 			// Rank of the best candidate (see template_poly_rank) and whether
@@ -33378,7 +33443,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			cand_tidxs := make([dynamic]int, 0, 4)
 			defer delete(cand_tidxs)
 			if call_has_dollar {
-				if tidx_ex := find_generic_template(c, e.name); tidx_ex >= 0 {
+				if tidx_ex := find_generic_template_in_scope(c, e.name); tidx_ex >= 0 {
 					append_fast(&cand_tidxs, tidx_ex)
 				}
 			} else {
@@ -35138,7 +35203,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			}
 		}
 		if !generic_resolved && group_members == nil {
-			callee_index = find_proc(c.program, e.name)
+			callee_index = find_proc_in_scope(c, e.name)
 			if callee_index >= 0 && handled_intrinsic && caller_imported_plain {
 				callee_index = -1
 			}
@@ -35498,7 +35563,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					sc := arg_compat_score(c, score_args[si_s], want_arg)
 					is_gen_pp := false
 					if i < len(e.args) && e.args[i] != nil && e.args[i].kind == .Ident {
-						if find_generic_template(c, e.args[i].name) >= 0 {
+						if find_generic_template_in_scope(c, e.args[i].name) >= 0 {
 							is_gen_pp = true
 						} else if c.templates != nil {
 							// A nested generic proc is registered under its
