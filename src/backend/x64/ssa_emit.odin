@@ -16,10 +16,10 @@ import "core:os"
 //      shared epilogue via the encoder (ssa_encode.odin).
 //
 // Procedures outside the covered subset fall back to the direct emitter. To
-// keep mixed modules sound, an SSA procedure may only call procedures that are
-// themselves SSA-emitted: the SSA caller does not carry a context value, so it
-// never hands one to a direct-emitted callee that might use it. The fallback
-// count is reported through Emitted_Module and printed with -show-timings.
+// keep mixed modules sound, an SSA procedure may call a direct-emitted
+// callee only when the call needs no context the caller cannot supply
+// from a context local (see ssa_plan). The fallback count is reported
+// through Emitted_Module and printed with -show-timings.
 
 @(private)
 SSA_Proc_State :: enum u8 {
@@ -127,15 +127,20 @@ ssa_function :: proc(m: ^Module_Builder, index: int) -> (fn: ^ir.Function, ok: b
 }
 
 // ssa_plan decides once per module which procedures the SSA backend emits.
-// A procedure is SSA-emittable when it lowers, selects, and every procedure it
-// calls is either SSA-emittable or cannot use a context (greatest fixpoint over
+// A procedure is SSA-emittable when it lowers, selects, and it can hand a
+// context to every context-taking callee it calls (greatest fixpoint over
 // the call graph, so recursive cycles are fine as long as every member is
 // emittable).
 //
-// The second condition is what keeps mixed modules sound: an SSA procedure
-// carries no context value, so it may only call a direct-emitted callee that
-// does not take one either (`has_context == false`). Such a callee manages its
-// own calls (including foreign ones) and never reads a context register.
+// Handing a context needs a context local (`context_local >= 0`), not an
+// incoming one: a contextless procedure that materializes its own context
+// (`context = runtime.default_context()` bodies, `"c"` thread entries,
+// `__odinc_global_init`) initializes the local exactly like the direct
+// emitter and passes its address, so it may call direct-emitted
+// context-taking callees (M8.168). A procedure with no context local
+// cannot: lowering already fails those calls precisely ("call needs a
+// context this procedure has none for"), and this fixpoint is the
+// belt-and-braces guard for any call shape lowering might not check.
 // Foreign procedures themselves are still rejected by lowering.
 @(private)
 ssa_plan :: proc(m: ^Module_Builder) {
@@ -224,11 +229,14 @@ ssa_plan :: proc(m: ^Module_Builder) {
 					continue
 				}
 				// A callee that needs a context is callable when this
-				// procedure has one to hand it: the lowering passes the
-				// address of the caller's context local. Only a contextless
-				// procedure demotes. The linear-scan bugs the wider set
-				// exposed are fixed (docs/ssa_backend_status.md M8.52).
-				if m.program.procs[c].has_context && !m.program.procs[i].has_context {
+				// procedure has a context local to hand it: the lowering
+				// passes the address of that local (materialized and
+				// initialized like the direct emitter's, for contextful
+				// and self-initializing contextless procedures alike).
+				// Only a procedure with no context local demotes. The
+				// linear-scan bugs the wider set exposed are fixed
+				// (docs/ssa_backend_status.md M8.52, M8.168).
+				if m.program.procs[c].has_context && m.program.procs[i].context_local < 0 {
 					if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
 						fmt.eprintfln("ssa plan: demote %s (callee %s needs a context)", m.program.procs[i].name, m.program.procs[c].name)
 					}

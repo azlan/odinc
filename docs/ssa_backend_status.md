@@ -9277,3 +9277,75 @@ in every SSA configuration.
 **Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin
 ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set):
 `odin test src/ir` 49/49 and `odin test src/backend/x64` 114/114.
+
+## M8.168 contextless callers with their own context no longer demote
+
+**Outcome.** The last "no own failure (call-graph/context demotion)"
+class in the OLS census is closed: plan demotions go 5 -> 0, OLS SSA
+emission 3165 -> 3170 emitted / 350 -> 345 fallbacks. The demotion
+rule was sound but keyed on the wrong caller field.
+
+**The five demoted procedures** (OLS build at 53e5101,
+`-backend:ssa ODINC_DEBUG_SSA=1`, emitted-joined; each lowers and
+selects cleanly, then demotes at plan):
+
+| caller | demoting callee | shape |
+| --- | --- | --- |
+| `core:os` `get_args$file21` | `runtime.mem_alloc_non_zeroed` | `proc "contextless"`, `context = runtime.default_context()` |
+| `core:encoding/cbor` `tag_register_type` | `runtime.__dynamic_map_set_without_hash` | same |
+| `core:encoding/cbor` `tag_register_number` | same | same |
+| `core:thread` `__unix_thread_entry_proc` | `runtime.run_thread_local_cleaners` | nested `proc "c"`, `context = _select_context_for_thread(..)`, deferred cleaner call |
+| `__odinc_global_init` | `runtime.__dynamic_map_set_without_hash` | synthetic (context local 0 by construction) |
+
+**Root cause.** The plan fixpoint in `src/backend/x64/ssa_emit.odin`
+demoted a caller when `callee.has_context && !caller.has_context`.
+`has_context` means "receives an incoming context", but handing one
+to a callee needs only a *local*: every one of the five materializes
+its own context local (sema gives a contextless procedure a local
+when its body uses `context`; `__odinc_global_init` always has one),
+and the SSA lowering initializes it exactly like the direct emitter
+(`lower.odin` context prologue vs `module_emit.odin`'s: copy the
+incoming register for receivers, `default_context` init or zero for
+the rest). Every lowering call path already fails precisely when no
+local exists - direct (`lower_call`), multi-result, `call_helper`
+(map helpers) and deferred calls all route through `context_value`
+and decline with "call needs a context this procedure has none for" -
+and the selector re-checks the argument count. So a procedure that
+reaches the fixpoint with `.Ok` has a valid context argument at
+every context-taking call; the demotion only discarded coverage.
+
+**Fix.** The fixpoint now demotes on
+`callee.has_context && caller.context_local < 0` (kept as a guard for
+any future call shape lowering might not check). No lowering,
+selection or allocator change. Negative control: a contextless
+procedure with no context local calling a contextful helper still
+lower-fails precisely and falls back whole (the oracle rejects the
+shape outright).
+
+**Evidence (flock-serialized, `ODINC_NO_CACHE=1`).** Minimized repro
+(contextless `context = default_context()` caller -> direct
+`runtime.mem_alloc_non_zeroed`; contextless map assignment and
+deferred map assignment -> `__dynamic_map_set_without_hash`; a
+`proc "c"` entry with a deferred contextful call; a global map
+literal driving `__odinc_global_init`): pre-fix all four demote
+(`ssa plan: demote ... needs a context`, `ssa fallback: ... (plan)`);
+post-fix all SSA-emit and exit 42 under linear, spill, passes-off and
+both verifiers, matching direct. Callers observe the installed
+allocator sentinel (`context.allocator.data` = 0x12340/0x23450/
+0x45670/0x56780 per shape), so a zeroed/default context would fail.
+
+**OLS census (M8.154 method, identical flags, fresh process,
+`ODINC_NO_INCREMENTAL=1`).** Pre-fix at 53e5101: 3165 SSA-emitted /
+350 direct fallbacks / 5 plan demotions. Post-fix: 3170 / 345 / 0;
+the fallback diff is exactly the five procedures above. Build exit
+0 (~3.27 GB max RSS), `ols version dev` runs.
+
+**Tests:** `test_contextless_own_context_ssa` in
+`src/ir/lower_test.odin` (builds the repro with the real compiler
+under both verifiers, asserts SSA emission and no demotion for every
+shape including `__odinc_global_init`, runs exit 42).
+
+**Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin
+ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set,
+binary rebuilt via `./build.sh`): `odin test src/ir` 50/50 and
+`odin test src/backend/x64` 115/115.

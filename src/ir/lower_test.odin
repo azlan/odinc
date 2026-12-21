@@ -5423,6 +5423,125 @@ main :: proc() -> int {
 	testing.expectf(t, run_ok && run_exit == 42, "program exit %d, want 42", run_exit)
 }
 
+// test_contextless_own_context_ssa pins M8.168: a contextless procedure
+// that materializes its own context (`context = runtime.default_context()`,
+// including a `proc "c"` thread entry and `__odinc_global_init`) has a
+// context local to hand to direct-emitted context-taking callees
+// (runtime.mem_alloc_non_zeroed, __dynamic_map_set_without_hash), so the
+// plan must not demote it for lacking an incoming context. The callees
+// observe the caller's installed allocator data, so a zeroed/default
+// context would fail the run.
+@(test)
+test_contextless_own_context_ssa :: proc(t: ^testing.T) {
+	odinc := os.get_env("ODINC_BIN", context.allocator)
+	if odinc == "" {
+		return
+	}
+	defer delete(odinc)
+	if !os.exists(odinc) {
+		return
+	}
+	text := `package main
+import "base:runtime"
+defer_seen: uintptr
+m: map[int]int
+gmap := map[int]int{1 = 42}
+helper :: #force_no_inline proc() -> uintptr {
+	return uintptr(context.allocator.data)
+}
+caller :: #force_no_inline proc "contextless" () -> uintptr {
+	context = runtime.default_context()
+	context.allocator.data = cast(rawptr)uintptr(0x12340)
+	return helper()
+}
+alloc_caller :: #force_no_inline proc "contextless" () -> int {
+	context = runtime.default_context()
+	context.allocator.data = cast(rawptr)uintptr(0x45670)
+	block, err := runtime.mem_alloc_non_zeroed(8, 8, context.allocator)
+	if err != .None { return 1 }
+	if len(block) != 8 { return 2 }
+	if helper() != 0x45670 { return 3 }
+	return 0
+}
+register :: #force_no_inline proc "contextless" (k, v: int) -> int {
+	context = runtime.default_context()
+	m[k] = v
+	return m[k]
+}
+with_defer :: #force_no_inline proc "contextless" () -> int {
+	context = runtime.default_context()
+	context.allocator.data = cast(rawptr)uintptr(0x23450)
+	defer defer_seen = helper()
+	return 0
+}
+defer_map :: #force_no_inline proc "contextless" () -> int {
+	context = runtime.default_context()
+	defer { m[9] = 99 }
+	return 0
+}
+c_caller :: #force_no_inline proc "c" () -> uintptr {
+	context = runtime.default_context()
+	context.allocator.data = cast(rawptr)uintptr(0x56780)
+	defer defer_seen = helper()
+	return helper()
+}
+main :: proc() -> int {
+	if gmap[1] != 42 { return 10 }
+	if caller() != 0x12340 { return 1 }
+	if alloc_caller() != 0 { return 2 }
+	if with_defer() != 0 { return 3 }
+	if defer_seen != 0x23450 { return 4 }
+	m = make(map[int]int)
+	if register(7, 42) != 42 { return 5 }
+	if defer_map() != 0 { return 6 }
+	if m[9] != 99 { return 7 }
+	if c_caller() != 0x56780 { return 8 }
+	if defer_seen != 0x56780 { return 9 }
+	return 42
+}`
+	base_root, tmp_err := os.temp_directory(context.allocator)
+	if tmp_err != nil {
+		testing.expect(t, false, "no temp directory")
+		return
+	}
+	defer delete(base_root)
+	dir := fmt.aprintf("%s/odinc_ctxless_%d", base_root, os.get_pid())
+	defer delete(dir)
+	defer os.remove_all(dir)
+	if dir_err := os.make_directory_all(dir); dir_err != nil {
+		testing.expect(t, false, "cannot create temp dir")
+		return
+	}
+	src_path := fmt.aprintf("%s/main.odin", dir)
+	bin_path := fmt.aprintf("%s/main", dir)
+	defer delete(src_path)
+	defer delete(bin_path)
+	if write_err := os.write_entire_file(src_path, transmute([]u8)text); write_err != nil {
+		testing.expect(t, false, "cannot write source")
+		return
+	}
+	args := []string{odinc, "build", src_path, "-o", bin_path, "-backend:ssa", "-no-cache", "-show-timings"}
+	debug_env := []string{"ODINC_DEBUG_SSA=1", "ODINC_DEBUG_SSA_VERIFY=1", "ODINC_DEBUG_IR_VERIFY=1"}
+	exit, out, err_out, ok := run_command_env(args, debug_env)
+	defer delete(out)
+	defer delete(err_out)
+	if !ok || exit != 0 {
+		testing.expectf(t, false, "odinc build -backend:ssa failed (%d): %s", exit, err_out)
+		return
+	}
+	log := string(err_out)
+	for want in ([8]string{"caller", "alloc_caller", "register", "with_defer", "defer_map", "c_caller", "__odinc_global_init", "main"}) {
+		testing.expectf(t, ssa_emitted(log, want), "%s was not SSA-emitted", want)
+		demote := fmt.aprintf("ssa plan: demote %s ", want)
+		testing.expectf(t, index_of(log, demote) < 0, "%s was demoted at plan time", want)
+		delete(demote)
+	}
+	run_exit, run_out, run_err, run_ok := run_command([]string{bin_path})
+	defer delete(run_out)
+	defer delete(run_err)
+	testing.expectf(t, run_ok && run_exit == 42, "program exit %d, want 42", run_exit)
+}
+
 // The strict IR verifier is the lowering contract: each of these programs
 // used to lower to IR it rejects, which under ODINC_DEBUG_IR_VERIFY=1 silently
 // demoted the procedure to the direct emitter (and would have emitted
