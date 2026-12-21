@@ -3590,9 +3590,9 @@ ensure_memcmp_helper :: proc(m: ^Module_Builder, key: int) -> int {
 		}
 		left_done_l := new_label(&pb)
 		bind_label(&pb, header_l)
-		test_r64_r64(e, .RCX, .RCX)
-		emit_jcc(&pb, .E, left_done_l)
 		test_r64_r64(e, .RDX, .RDX)
+		emit_jcc(&pb, .E, left_done_l)
+		test_r64_r64(e, .RCX, .RCX)
 		emit_jcc(&pb, .E, greater_l)
 		switch unit {
 		case 1:
