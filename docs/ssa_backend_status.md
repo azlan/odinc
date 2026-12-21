@@ -8259,3 +8259,91 @@ all four standalone cases returned their early failure codes (1/2). After:
 every lane check returns 42.
 
 Suites: `src/ir` 47/47 (`ODINC_BIN` set), `src/backend/x64` 111/111.
+## M8.153 adler256 sad/madd intrinsics select in SSA (256-bit lane decomposition)
+
+The four remaining census declines from M8.148 were the 256-bit
+intrinsics behind `core:hash` `adler32_simd`
+(`core/hash/adler32_amd64.odin`): `_mm256_sad_epu8`, `_mm256_maddubs_epi16`
+and `_mm256_madd_epi16` (plus its `_mm256_add_epi64`/`set*`/`loadu`
+companions, which are ordinary SIMD ops, not foreign intrinsics), the
+runtime-imm8 form of `llvm.x86.pclmulqdq`, and `llvm.x86.pclmulqdq.256`
+behind `crc32_hw_256`. Audit repro (one `#force_no_inline` wrapper per
+intrinsic plus `hash.adler32` over 600 bytes, `-backend:ssa
+ODINC_DEBUG_SSA=1`): 15 `select failed` lines before, each wrapper
+rejected at `sel_call`'s stub-runtime-foreign gate naming
+`llvm.x86.avx2.psad.bw` / `pmadd.ub.sw` / `pmadd.wd` /
+`llvm.x86.pclmulqdq.256` and the 128-bit `llvm.x86.sse2.psad.bw` /
+`pmadd.wd` / `llvm.x86.ssse3.pmadd.ub.sw.128` forms. The direct emitter
+stubbed all of them to zero/garbage (the AVX2 CPUID bit stays masked
+in `intrinsics.odin`, so stdlib runtime-detected paths never execute
+them; only explicit `enable_target_feature` callers saw the stub).
+
+Fix (selection + encoding, no IR/lowering change): new MIR ops
+`Vec_Psadbw`, `Vec_Pmaddwd`, `Vec_Pmaddubsw` appended after
+`Vec_Pclmulqdq` in `ssa_mir.odin`, encoded in `enc_vec_alu` through new
+`psadbw_xmm_xmm` / `pmaddwd_xmm_xmm` / `pmaddubsw_xmm_xmm` helpers in
+`encoder.odin` (66 0F F6, 66 0F F5, 66 0F38 04). `sel_llvm_adler_intrinsic`
+in `ssa_select.odin` intercepts the exact foreign link names before the
+generic rejection, following the M8.146 pclmulqdq pattern:
+
+- 128-bit forms validate the pclmulqdq shape (no hidden buffer, no
+  context, two Vec128 operands, Vec128 result) and select to one MIR op.
+- 256-bit forms validate the wide shape instead: hidden result buffer
+  (op 1, no SSA result), the callee signature is two 32-byte vector
+  parameters (plus a 1-byte imm8 for `pclmulqdq.256`) returning 32
+  bytes, and out/a/b are single-word addresses (Mem values or their
+  staged pointers; the lowering passes ^u8 after the wrappers'
+  transmutes, so the 32-byte shape is checked on the signature).
+  Each form then selects as two lane-wise applications of the 128-bit
+  op - load lane from [addr+16*lane], operate, store to the result
+  buffer lane - which matches the lane-local AVX2 semantics, is
+  alias-safe per lane (read-before-write), and handles `pclmulqdq.256`
+  through the existing `Vec_Pclmulqdq` with a constant imm8 resolved by
+  `sel_const_u8`. Anything else fails selection with a precise reason.
+
+The direct emitter lowers the same link names in `intrinsics.odin`
+(`emit_sse_binop` for the 128-bit forms; new `emit_sse_binop256` /
+`emit_pclmulqdq256` computing both lanes into xmm0/xmm1, the caller's
+>16-byte SIMD return convention), so direct and SSA now agree with the
+oracle instead of the stub. `pclmulqdq.256` with a runtime imm8 declines
+in both (direct returns false before emitting, leaving the pre-existing
+stub call; SSA declines precisely) - unchanged behavior.
+
+Audit table (wrapper x before/after; select-failed lines in the repro
+program: 15 before, 0 after):
+
+| wrapper | before | after |
+|---|---|---|
+| `_mm256_sad_epu8` (`llvm.x86.avx2.psad.bw`) | select failed; direct stub zero/garbage | SSA-emitted (2 lane ops through the hidden buffer); direct == oracle |
+| `_mm256_maddubs_epi16` (`llvm.x86.avx2.pmadd.ub.sw`) | select failed; direct stub | SSA-emitted; saturation matches scalar reference |
+| `_mm256_madd_epi16` (`llvm.x86.avx2.pmadd.wd`) | select failed; direct stub | SSA-emitted; direct == oracle |
+| `_mm256_clmulepi64_epi128` (`llvm.x86.pclmulqdq.256`, imm8 0x00/0x11) | select failed (`pclmulqdq.256` decline) | SSA-emitted lane-wise via `Vec_Pclmulqdq`; direct == oracle |
+| `_mm_sad_epu8` / `_mm_madd_epi16` / `_mm_maddubs_epi16` (128-bit) | select failed; direct stub | SSA-emitted (1 MIR op); direct == oracle |
+| `adler32_simd` (whole proc) | select failed at `psad.bw` | SSA-emitted (and `_mm256_add_epi64`); still not executed under odinc since the CPUID AVX2 mask routes `hash.adler32` to its scalar path |
+| `hash.adler32` (entry proc) | lower failed (Bytes->Lanes conversion), direct fallback | unchanged fallback for that unrelated conversion; result identical |
+| runtime-imm8 `llvm.x86.pclmulqdq` / `.256` | precise decline (128) / stub (256) | unchanged precise declines; 128-bit direct dispatch by fallback still runs the extracted e2e case |
+| `llvm.x86.pclmulqdq.512`, `mpsadbw` forms | precise/generic decline | unchanged precise declines naming the intrinsic |
+
+Coverage: new PAIR case `adler256_intrinsics` in `src/ir/lower_test.odin`
+(PAIR only - the interpreter does not execute these instructions):
+all three 256-bit and three 128-bit wrappers plus both pclmulqdq.256
+imm8 selections against scalar references inside a
+`#force_no_inline` probe (including pmaddubsw saturation and the
+sign-mixed patterns), plus `hash.adler32` over 600 bytes against a
+scalar Adler loop; direct, SSA and oracle exits agree (verified
+standalone under linear, spill and the oracle). The extracted existing
+e2e cases `crc32_hw_matches_bitwise`, `crc32c_instruction`,
+`pclmul_runtime_immediate`, `sse2_cvtsd2ss_intrinsic` and `vec128_ssa`
+build and run exit 0 under both backends; the repro and pair programs
+are clean under `ODINC_DEBUG_SSA_VERIFY=1` + `ODINC_DEBUG_IR_VERIFY=1`.
+
+Suites under flock (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
+`-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set): after
+`ODIN=/home/$USER/code/Odin/odin ./build.sh` (exit 0, binary renewed),
+`odin test src/backend/x64` 111/111 and `odin test src/ir` 46/46
+(including the new PAIR case, confirmed in-suite by a temporary
+syntax-break mutation naming `adler256_intrinsics`). Remaining in this
+family: runtime-imm8 pclmulqdq (128 and 256 forms, precise declines,
+direct 128-bit dispatch by fallback), `pclmulqdq.512`, the `mpsadbw`
+forms, and lifting the CPUID AVX2 mask only when the rest of the AVX2
+intrinsic surface is lowered.
