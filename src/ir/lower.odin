@@ -8972,7 +8972,7 @@ lower_pair_index_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	trap_block := create_block(&l.b)
 	cond_br(&l.b, cond, ok_block, trap_block)
 	switch_block(&l.b, trap_block)
-	trap(&l.b, .Bounds)
+	bounds_fail(l, idx_int, length)
 	switch_block(&l.b, ok_block)
 	l.terminated = false
 	return elem_ptr(&l.b, data, idx_int, stride, 0, ptr_type)
@@ -9212,7 +9212,7 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				trap_block := create_block(&l.b)
 				cond_br(&l.b, cond, ok_block, trap_block)
 				switch_block(&l.b, trap_block)
-				trap(&l.b, .Bounds)
+				bounds_fail(l, idx_int, length)
 				switch_block(&l.b, ok_block)
 				l.terminated = false
 			}
@@ -9256,7 +9256,7 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				trap_block := create_block(&l.b)
 				cond_br(&l.b, cond, ok_block, trap_block)
 				switch_block(&l.b, trap_block)
-				trap(&l.b, .Bounds)
+				bounds_fail(l, idx_int, length)
 				switch_block(&l.b, ok_block)
 				l.terminated = false
 			}
@@ -13067,6 +13067,75 @@ find_proc_by_base :: proc(l: ^Lowerer, base: string) -> int {
 	return -1
 }
 
+// to_int_value converts a one-word integer value to INT; INVALID when the
+// value is not a one-word integer.
+@(private)
+to_int_value :: proc(l: ^Lowerer, v: Value_ID) -> Value_ID {
+	if v == INVALID_VALUE {
+		return INVALID_VALUE
+	}
+	vt := l.fn.values[int(v)].type
+	if vt == types.INT {
+		return v
+	}
+	if value_class(l.tt, vt) != .Int {
+		return INVALID_VALUE
+	}
+	return convert_value(l, v, vt, types.INT)
+}
+
+// bounds_fail lowers a failed index bounds check exactly like the direct
+// emitter: when the runtime's bounds error procedure is part of the program,
+// call it with a zero source location and the checked index/count (it reports
+// through context.assertion_failure_proc and prints the index and range);
+// otherwise terminate with the plain bounds trap. The direct emitter's
+// preference order is mirrored: with_context when this procedure has a
+// context, else the contextless variant.
+@(private)
+bounds_fail :: proc(l: ^Lowerer, index, count: Value_ID) {
+	if l.no_bounds_check {
+		return
+	}
+	idx := to_int_value(l, index)
+	cnt := to_int_value(l, count)
+	if l.failed || idx == INVALID_VALUE || cnt == INVALID_VALUE {
+		trap(&l.b, .Bounds)
+		return
+	}
+	pi := -1
+	has_ctx_local := context_addr(l) != INVALID_VALUE
+	if has_ctx_local {
+		pi = find_proc_by_base(l, "bounds_check_error_with_context")
+	}
+	if pi < 0 {
+		pi = find_proc_by_base(l, "bounds_check_error_contextless")
+	}
+	if pi < 0 {
+		trap(&l.b, .Bounds)
+		return
+	}
+	callee := &l.program.procs[pi]
+	args := make([dynamic]Value_ID, 0, 6)
+	defer delete(args)
+	append(&args, zero_value(l, types.STRING))
+	append(&args, const_int(&l.b, types.I32, 0))
+	append(&args, const_int(&l.b, types.I32, 0))
+	append(&args, idx)
+	append(&args, cnt)
+	if has_ctx_local && callee.has_context {
+		// The implicit context is the last argument (lower_call's order).
+		ctx := context_value(l)
+		if ctx == INVALID_VALUE {
+			trap(&l.b, .Bounds)
+			return
+		}
+		append(&args, ctx)
+	}
+	callee_v := proc_addr(&l.b, types.RAWPTR, pi)
+	_ = call(&l.b, callee_v, args[:], types.INVALID)
+	unreachable(&l.b)
+}
+
 // call_helper emits a call to procedure `callee_idx` with explicit argument
 // values. Multi-result helpers return the address of their result buffer;
 // single-result ones return the result (INVALID for void).
@@ -14820,6 +14889,30 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return INVALID_VALUE
 	}
 	if sc == .Mem && dc == .Mem {
+		// Matrix layout conversion (#row_major <-> column major): the storage
+		// order changes even though the size does not, so every element moves
+		// to its logical position in the destination layout (the direct
+		// emitter's layout-changing arm).
+		if types.kind_of(l.tt, resolve_distinct_type(l.tt, src)) == .Matrix &&
+		   types.kind_of(l.tt, resolve_distinct_type(l.tt, dst)) == .Matrix {
+			sinfo := types.info_of(l.tt, resolve_distinct_type(l.tt, src))
+			dinfo := types.info_of(l.tt, resolve_distinct_type(l.tt, dst))
+			if sinfo.elem == dinfo.elem && sinfo.mat_rows == dinfo.mat_rows &&
+			   sinfo.mat_cols == dinfo.mat_cols && sinfo.mat_row_major != dinfo.mat_row_major {
+				esize := types.size_of(l.tt, sinfo.elem)
+				ptr_elem := types.add_pointer(l.tt, sinfo.elem)
+				buf := alloca_object(l, dst)
+				for r in 0 ..< sinfo.mat_rows {
+					for c in 0 ..< sinfo.mat_cols {
+						soff := matrix_storage_index(sinfo, r, c) * esize
+						doff := matrix_storage_index(dinfo, r, c) * esize
+						v := load(&l.b, field_ptr(&l.b, x, soff, ptr_elem), sinfo.elem)
+						store(&l.b, field_ptr(&l.b, buf, doff, ptr_elem), v)
+					}
+				}
+				return buf
+			}
+		}
 		// Aggregate-to-aggregate conversion: the value is an address and the
 		// storage is the same size, so it stands for the target type as is
 		// (a distinct retag or a same-size reinterpret; consumers match

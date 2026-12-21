@@ -157,7 +157,7 @@ soa_bounds_check :: proc(l: ^Lowerer, base: Soa_Base, idx: Value_ID) {
 	trap_block := create_block(&l.b)
 	cond_br(&l.b, cond, ok_block, trap_block)
 	switch_block(&l.b, trap_block)
-	trap(&l.b, .Bounds)
+	bounds_fail(l, idx, length)
 	switch_block(&l.b, ok_block)
 	l.terminated = false
 }
@@ -942,12 +942,13 @@ soa_bounds_check_limit :: proc(l: ^Lowerer, idx: Value_ID, limit: int) {
 	if l.no_bounds_check || limit <= 0 {
 		return
 	}
-	cond := icmp(&l.b, .Ult, types.BOOL, idx, const_int(&l.b, types.INT, u64(limit)))
+	lim := const_int(&l.b, types.INT, u64(limit))
+	cond := icmp(&l.b, .Ult, types.BOOL, idx, lim)
 	ok_block := create_block(&l.b)
 	trap_block := create_block(&l.b)
 	cond_br(&l.b, cond, ok_block, trap_block)
 	switch_block(&l.b, trap_block)
-	trap(&l.b, .Bounds)
+	bounds_fail(l, idx, lim)
 	switch_block(&l.b, ok_block)
 	l.terminated = false
 }
