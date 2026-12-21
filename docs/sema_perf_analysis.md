@@ -1,0 +1,374 @@
+# Why odinc's sema is slower than the oracle's — measurement and root causes
+
+Date: 2026-12-21. Tree: odinc `32f5aa3` (branch `analysis/sema-perf`, analysis only,
+no source changes). Oracle: `/home/server/code/Odin/odin` (`dev-2026-12:210bf08f5`).
+odinc binary used for all numbers below: a **-o:speed** build in the worktree
+(`./build.sh speed`, 7.2 MB) — *not* the minimal binary the bst gate measures.
+All profiles (`perf record`) are from that same speed binary; the oracle binary is
+unstripped, so its symbols resolve too.
+
+Machine note: this box was shared and loaded throughout (load average 5–12 on
+8 cores, other agents building/testing concurrently), so absolute wall times vary
+run to run by up to 2×. All wall numbers are therefore **best-of-N interleaved A/B**
+(odinc/oracle alternating order), and **`perf stat` instruction counts are the
+primary metric** — they are load-independent (verified: oracle threaded vs
+`-no-threaded-checker` instruction counts agree within 2%, see §2).
+
+## 1. Workloads and headline ratios
+
+Commands (cold odinc: `ODINC_NO_CACHE=1`, `ODIN_ROOT=/home/server/code/Odin`;
+oracle has no cache in `check` mode):
+
+| workload | odinc | oracle |
+|---|---|---|
+| bst | `odinc check tests/src/bst.odin -show-timings` | `odin check tests/src/bst.odin -file -show-timings -show-more-timings` |
+| hello+fmt | `odinc check hello.odin -show-timings` (hello imports `core:fmt`, prints) | same with oracle flags |
+| slice | `odinc check slice.odin -show-timings` | same with oracle flags |
+
+`slice.odin` is the official `tests/core/slice` suite merged into one file with
+`tools/mk_official_test.py` (the harness `tools/ssa_bench.sh` uses), checked as a
+plain program by both compilers — not `odin test` mode. Note the semantic
+difference this creates: since round 57 odinc's `check` checks the **whole entry
+package** but only *reachable* imported bodies, while the oracle additionally runs
+its escape analysis over checked bodies (≈15% of its slice time, §3) which odinc's
+checker does not do at all in `check` mode. The instruction ratio below therefore
+*understates* odinc's per-unit checking overhead; excluding oracle escapes, the
+slice work ratio is ≈3.9× rather than 3.28×.
+
+| workload | wall best-of-N odinc | wall best oracle | wall ratio | instructions odinc | instructions oracle | instr. ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| bst (N=7) | 128.2 ms | 106.8 ms | **1.20×** | 673.8 M | 1121.9 M | **0.60×** |
+| hello (N=7) | 123.0 ms | 99.6 ms | **1.24×** | 673.4 M | 1118.9 M | **0.60×** |
+| slice (N=3) | 4856 ms | 534.2 ms | **9.09×** | 22 494.9 M | 6857.3 M | **3.28×** |
+
+Wall rounds (ms): bst odinc 129.6/131.1/128.2/133.4/145.7/159.7/133.8 vs oracle
+114.5/108.4/111.0/110.9/112.9/106.8/109.0; hello similar spread (one 313 ms odinc
+and two ~270 ms oracle outliers under load spikes); slice odinc 4856/9668/10398
+vs oracle 534/545/1304.
+
+Warm-cache odinc (interface cache on, the default): bst best ≈108 ms (26 iface
+hits, `ast_reach` drops 20→7.6 ms), hello ≈89.5 ms. Cache helps small workloads
+~15%; cold numbers are used below per protocol.
+
+**The bst/hello result is the surprise:** odinc executes *40% fewer instructions*
+than the oracle on both small workloads (both are dominated by parsing/checking
+the same `core:fmt`+runtime import graph, which the oracle does *more* of), yet
+still loses on wall clock. §2 shows that deficit is entirely parallelism + fixed
+costs, not sema work per se. The real sema gap is slice-scale work (bodies).
+
+## 2. The parallelism control: oracle `-no-threaded-checker`
+
+The oracle checks procedure bodies on its global thread pool
+(`check_procedure_bodies`, `/home/server/code/Odin/src/checker.cpp:7366`, worker
+`check_procedure_bodies_worker_proc` at `:7295`; `-no-threaded-checker` forces
+`thread_count = 1` at `:7370-7372`). Re-running the oracle with that flag:
+
+| workload | oracle wall (threaded checker) | oracle wall (`-no-threaded-checker`) | parallelism gain | oracle instr. (ST) |
+|---|---:|---:|---:|---:|
+| bst | 106.8 ms | 219.8 ms | 2.06× | 1101.9 M |
+| hello | 99.6 ms | 239.7 ms | 2.41× | — |
+| slice | 534.2 ms | 2024.7 ms | 3.79× | 6697.1 M |
+
+Consequences:
+
+- bst/hello: odinc (128 ms) is **faster than the single-threaded-checker oracle
+  (220 ms)**. Its wall deficit vs the threaded oracle is parallelism, full stop.
+- slice: odinc/oracle-ST wall ratio is 4856/2025 = **2.40×**, while the
+  instruction (work) ratio is 22495/6697 = **3.36×**. I.e. of the 9.09× wall gap,
+  ~3.8× is the oracle's parallel body checking that odinc does not have, and the
+  remaining ~3.4× is genuinely more work per checked body (§4, cause 1–2).
+  odinc's sema is entirely single-threaded — the body loop is a plain queue drain
+  (`src/sema/sema.odin:48254`); only package *parsing* is parallel (7 workers,
+  `src/packages/packages.odin:573`).
+
+## 3. Phase breakdown (`-show-timings` / `-show-more-timings`)
+
+### slice — bodies are 96.5% of odinc's time
+
+odinc (one run, total 10 217 ms under load; proportions are stable across runs):
+
+| phase | ms | % |
+|---|---:|---:|
+| parse (entry file) | 11.9 | 0.1 |
+| packages: discover / parse / symbols / rewrite / merge | 120.1 / 64.1 / 3.7 / 15.2 / 2.7 | 2.0 |
+| sema names / array_lengths / placeholders | 9.7 / 10.7 / 0.7 | 0.2 |
+| sema decls / array_lens / layout / const_eval | 21.3 / 3.3 / 16.8 / 10.8 | 0.5 |
+| sema enums / templates | 1.4 / 1.0 | 0.0 |
+| sema ast_reach | 32.9 | 0.3 |
+| sema signatures / globals / proc_prep | 14.0 / 4.3 / 4.8 | 0.2 |
+| **sema bodies** | **9856.7** | **96.5** |
+
+Oracle same workload (run total 1202.9 ms): parse files 72.4 (6.0%), check groups
+(build 6.8 + check 41.5), **check procedure bodies 827.6 (68.8%)**, check escapes
+185.6 (15.4%), minimum-dependency-set 21.6, everything else <11 ms combined.
+Odinc has no escapes phase; excluding it, oracle bodies+groups ≈ 876 ms vs
+odinc bodies 9857 ms in the same load window.
+
+### bst / hello — fixed whole-program phases dominate odinc
+
+odinc bst (total 137.6 ms run): parse 0.2; packages discover **28.5**, parse 15.1,
+symbols 2.5, rewrite 6.9, merge 1.8; sema names 4.4, array_lengths 4.4, decls 10.8,
+layout 7.7, const_eval 5.4, ast_reach **20.5**, signatures 8.7, bodies **1.0**.
+Hello is the same shape (discover 32.1 of 116.6 ms). Oracle bst (82.2 ms run):
+init (thread pool + universal + proc queues) ≈8.4, parse 26.3, groups 14.5,
+bodies 17.8, escapes 6.4. Here odinc's bodies are trivial (reachable-only imports
++ 164-line entry file) — the gap is the fixed phases at the left of the table:
+`packages discover` runs on every cold check (and still costs 13–39 ms warm),
+`ast_reach` builds three name indexes over *all* flattened procs before any body
+is checked, and decl registration is ~10 sequential whole-program passes
+(names → array_lengths → placeholders → decls → array_lens → layout → const_eval
+→ enums → templates → signatures → globals). The oracle collects declarations
+during parsing (`check_collect_package_entities_worker_proc`,
+`/home/server/code/Odin/src/main.cpp:4880`) and has no reachability pre-pass;
+reachability emerges from its checking queues.
+
+## 4. Profiles (`perf record -g -F 999`)
+
+odinc profiles: speed binary, `perf record` over one slice check (6919 samples)
+and 25 bst checks in a loop. Oracle: one slice check (3599 samples), 15 bst checks.
+Flat (self) time, `--no-children`. Kernel `[unknown]` samples (~3–12%) are
+syscall/context-switch time under load and are excluded from comparisons.
+
+### odinc, slice — two name-scanning helpers are 35% of everything
+
+| % | symbol |
+|---:|---|
+| 20.92 | `sema::strings_contains` |
+| 14.00 | `sema::is_nested_decl_name` |
+| 13.92 | `sema::check_expr_impl` |
+| 4.78 | `sema::find_global` |
+| 1.80 | `arena::arena_proc` |
+| 1.62 | `sema::find_proc_or_runtime` |
+| 1.31 | `__$hasher$$string` |
+| 1.24 | `__$map_get$$map[string]int` |
+| 1.08 | `sema::inline_walk_expr` |
+| 0.95 | `sema::check_stmt` |
+| 0.90 | `sema::force_local_const_entry` |
+| 0.82 | `__memmove_avx_unaligned_erms` (libc) |
+| 0.79 | `sema::nested_name_matches` |
+| 0.74 | `runtime::string_eq` |
+| 0.70 | `types::find_by_suffix` |
+| 0.63 | `sema::scopes_lookup` |
+| 0.62 | `sema::find_proc_group_index` |
+| 0.60 | `strtab::get` |
+
+### oracle, slice — diffuse, no hotspot above 5.6%
+
+| % | symbol |
+|---:|---|
+| 5.57 | `clone_ast` |
+| 5.19 | `add_type_and_value` |
+| 3.32 | `check_expr_base` |
+| 3.11 | `find_or_generate_polymorphic_procedure` |
+| 2.94 | `scope_lookup_parent` |
+| 2.33 | `arena_alloc` |
+| 1.86 | `is_type_polymorphic` |
+| 1.73 | `escape_scan` |
+| 1.66 | `check_ident` |
+| 1.10 | `string_interner_insert` |
+
+### bst (both diffuse; fixed costs spread over lexer/parser/packages)
+
+odinc: `const_env_find_ast_proc` 5.50, `lexer2::lex_tokens` 5.07,
+`packages::rewrite_expr` 2.41, `sema::check_impl` 2.16, `__$hasher$$string` 1.57,
+`sema::ast_reach_expr` 1.21, `find_global` 0.94.
+Oracle: `tokenizer_get_token` 5.38, `string_interner_insert` 2.67,
+`add_type_and_value` 2.97, `scope_lookup_parent` 2.10, `arena_alloc` 2.13.
+
+Binary evidence for bounds checks: disassembling `sema::check_expr_impl` in the
+speed binary shows **162 call sites** to
+`runtime::bounds_check_error_with_context.handle_error` and 22 to
+`slice_handle_error_with_context`, plus 419 `runtime::string_eq` sites and 122
+`runtime::mem_free_with_size` sites (the `defer delete` in speculative paths).
+
+## 5. Ranked causes
+
+Separation used below: **algorithmic** = extra passes/scans/retries the oracle
+does not perform (cost grows superlinearly or with program size); **constant
+factor** = same work, slower primitive (hashing, allocation, bounds checks).
+
+### 1. (Algorithmic — dominant on slice) Linear miss-fallback scans over whole-program name tables, classifying every candidate name by substring search
+
+Evidence: `strings_contains` 20.92% + `is_nested_decl_name` 14.00% +
+`find_global` 4.78% + `find_proc_or_runtime` 1.62% + `nested_name_matches` 0.79%
+≈ **42% of all slice samples**. The flattened slice program contains several
+thousand procedures (the *direct* imports alone declare ~2388 procs:
+core:os ~947, core:mem ~207, … plus transitive fmt/testing/runtime graph), so
+each O(n) scan costs O(10³–10⁴) with a string operation per element:
+
+- `find_proc_or_runtime` (`src/sema/sema.odin:10004`): on a name miss it scans
+  **all** `program.procs`, computing `declared_base_name` (a '$'-scan) per proc.
+  Called from `proc_value_index` (`:10055`, speculative const-eval probes — most
+  idents are *not* procs, so the miss path is the common path), ident checking
+  (`:26701`) and global-init handling (`:47182`). The program already has the
+  right index — `proc_base_index` (unique base name → idx, `-1` if ambiguous),
+  built at `:46425` and used in exactly one place (`:32628`) — this proc doesn't
+  use it.
+- `find_global` (`:1189`): on miss with a '$'-less name, scans all globals the
+  same way.
+- `force_local_const_entry` (`:37606`): for every Ident-valued local const
+  (round-57 forced resolution), scans **all** `ast_file.procs` calling
+  `is_nested_decl_name` on each.
+- Template-nested scan (`:30996`): per ident argument, scans all templates
+  calling `is_nested_decl_name` + `nested_name_matches`.
+- `local_is_nested_proc` (`:16565`), overload scoring loop (`:32808`, iterates
+  all procs per suffixed/group call, membership via inner linear scan), and
+  `const_env_find_ast_proc` (`:3726`, linear scan until 64 lookups trigger index
+  build; 5.50% — the top symbol — on bst).
+- The classifier itself is expensive: `is_nested_decl_name` (`:16596`) runs
+  `strings_contains(name, "__odinc_nested_")` (`:42208`, a memchr-loop substring
+  search) *and* a byte loop hunting `"$nested"`. Mangled names are full of '$'
+  separators, so `strings_contains(name, "$nested")` (`find_const_at`, `:1116` —
+  executed before *every* const-index map probe) finds a candidate at nearly
+  every '$' and byte-compares each time. The oracle never classifies names at
+  lookup time: nested-ness is structural (scope parentage), names are interned
+  u32 ids (`/home/server/code/Odin/src/string_interner.cpp:8-12`), and scope
+  lookup is `scope_map_get` comparing stored u32 hash + u32 id
+  (`/home/server/code/Odin/src/checker.hpp:478-504`) — `scope_lookup_parent` is
+  2.94% of the oracle profile vs ~42% for the equivalent odinc family.
+
+Fix sketch: (a) make `find_proc_or_runtime`/`find_global` consult a base-name
+index (extend `proc_base_index` semantics; add `global_base_index` built beside
+`global_index` at `:46799`); (b) record nested/has-dollar flags on AST decls where names are minted
+(`__odinc_nested_` names originate in `src/parser2/lower_arena.odin:167`;
+package-mangled `$` names in the packages rewrite pass,
+`src/packages/packages.odin:3174ff`), and replace
+`strings_contains`/`is_nested_decl_name` at lookup sites with the flag;
+(c) iterate `group_members` directly in the scoring loop at `:32808`.
+Upside: 25–40% of slice check time (≈1.2–2.0 s of the 4.86 s best), ~5% bst.
+Risk: low–medium — the indexes already exist with the right ambiguity semantics
+(unique-match-or-nothing); flags must be set at every mangling site (packages
+rewrite, lazy materialization, session import) or lookups silently change.
+Guard with the e2e suite + a slice timing re-check.
+
+### 2. (Algorithmic/wall) No parallel body checking
+
+Evidence: §2 — oracle threaded vs single-threaded checker differs 3.79× on slice
+wall with identical instruction counts; odinc's body loop (`:48254`) is
+sequential, its only parallelism is 7 parse workers (`packages.odin:573`).
+This is 3.79× of the 9.09× slice wall ratio and *all* of the bst/hello wall
+deficit (odinc does 0.60× the oracle's work there).
+
+Fix sketch: oracle-style — per-thread `Checker` instances over `reach.queue`,
+types table read-mostly during bodies (signatures/layouts already complete),
+per-procedure outputs appended under a lock or merged. Upside: up to ~2.5× slice
+wall on a quiet 8-core box (bodies are 96.5% of check; ~0× on bst where bodies
+are 1 ms). Risk: **high** — checker state is one big mutable structure (global
+maps in the type table, `active_ast_file`, cross-check caches at `:44730`);
+odinc's own history (heap-corruption bugs from shared tables) says this needs a
+careful audit. Strategic, not quick.
+
+### 3. (Algorithmic — dominant on bst/hello) Fixed whole-program pre-passes the oracle doesn't have
+
+Evidence: §3 bst table. `packages discover` (`src/packages/packages.odin:1901`,
+reads + `scan_source_meta`s every file in every imported package) costs
+28.5 ms cold / 13–39 ms warm on bst — the single biggest fixed cost, paid on
+every small check. `compute_ast_reachable` (`src/sema/sema.odin:43006`, phase
+timing at `:46419`) builds three strtab indexes over all flattened procs plus a
+worklist walk (20.5 ms cold bst; 7–8 ms with iface hits because skipped packages
+contribute no procs). Then ~10 sequential decl passes (each O(decls)) precede
+bodies; the fixpoint loops inside them (`:45189` placeholders with an inner
+`len(consts)+1` alias pass, `:1713` `retry_alias_candidates`, `:19224`
+`eval_array_len_consts`, `:45493` array_lens, `:45836` layout) are *not* hot on
+slice (decls+layout+const_eval = 0.5%) but the passes themselves are the bst
+cost. The oracle folds decl collection into parsing and discovers reachability
+through its checking queues — no equivalent phases exist.
+
+Fix sketch: cache discover results (directory listings + scanned import lists)
+in the cache dir keyed by directory mtimes; build the ast_reach indexes during
+the packages merge pass (one walk, reused by signatures); merge `names` +
+`array_lengths` walks. Upside: bst/hello 25–40% of total (≈30–45 ms), slice <2%.
+Risk: low for the discover cache; medium for folding ast_reach (lazy-body
+materialization ordering is subtle, see `:46390ff`).
+
+### 4. (Constant factor) `check_expr_impl` and friends run with bounds checks on
+
+Evidence: `check_expr_impl` spans `:25976–37231` (~11 255 lines, one proc plus
+anonymous inner procs) and carries **no** `#no_bounds_check`; neither do
+`check_stmt` (`:39069`) or `const_eval_expr` (`:5256`). The `#no_bounds_check`
+on `check_impl` (`:44715`) does not propagate to callees in Odin — only 29 procs
+in the file have it, mostly leaf helpers. Disassembly of the speed binary:
+162 bounds-check error call sites inside `check_expr_impl` alone. Self time
+13.92% (slice) includes this branch+setup overhead on every indexing operation
+in the hottest proc in the compiler.
+
+Fix sketch: `#no_bounds_check` blocks (block-level attribute) around the
+index-heavy sections, or on the few hot procs wholesale. Upside: est. 3–8% of
+slice bodies. Risk: medium — a checker bug becomes a segfault instead of a
+panic; given odinc's history of memory-corruption bugs found *by* bounds checks
+(AGENTS.md notes several), block-scoped application on proven-hot, simple loops
+is preferable to proc-wide.
+
+### 5. (Algorithmic) Speculative re-checking in call resolution
+
+Evidence: in the proc-group/overload path (`:32665ff`) arguments are checked,
+then brace-literal arguments are **re-checked per candidate** (`:32690ff`),
+a fallback scoring loop re-scores (`:32744`), the main scoring loop scans all
+procs (`:32808`, see cause 1) with a per-argument template scan (`:32925ff`)
+and re-checks generic-proc arguments against candidate types (`:32960ff`);
+`clone_expr` (`:24183`) deep-copies expression trees for speculative coercions.
+This is all inside `check_expr_impl`'s 13.92% self time and is not separately
+attributed by the flat profile. The oracle resolves calls against the chosen
+entity's type directly and materializes poly specializations without
+per-candidate rechecks of this form (`find_or_generate_polymorphic_procedure`,
+3.11% of its profile, is its equivalent hotspot and is still 7× smaller than
+odinc's name-scan family).
+
+Fix sketch: memoize (arg expr ptr, candidate type id) → compat score within one
+call resolution; only recheck candidates that survive scoring; iterate
+`group_members` (cause 1c). Upside: est. 2–5% on slice. Risk: medium — overload
+tie-breaking order is oracle-matched behavior (round 53/54 work); any change
+needs the langtest sweep.
+
+### 6. (Constant factor) String-keyed maps without interning — *hypothesis mostly refuted for the current tree*
+
+Evidence: `__$hasher$$string` 1.31% + `__$map_get$$map[string]int` 1.24% +
+`string_eq` 0.74% + `strtab::get` 0.60% + `map_set` 0.46% ≈ **4–5% combined** on
+slice — real, but an order of magnitude below cause 1. (The "~26% map hashing"
+figure in AGENTS.md predates the current tree; on today's code the map-miss
+*fallbacks* that hashing leads into — cause 1's linear scans — were the actual
+cost, and still are.) Secondary factor: `types.find_named`
+(`src/types/types.odin:921`) probes up to three string maps sequentially
+(aliases → named_ids → suffix_ids), and `find_by_suffix` (`:856`) is a linear
+scan over all types (0.70% slice). The oracle hashes each identifier once at
+intern time (`string_interner_insert`, 1.10% of its profile) and thereafter
+compares integers.
+
+Fix sketch: intern identifiers in lexer2 (name → small integer id + cached
+hash), key strtabs by id; cheap interim step: single-probe `find_named` by
+merging alias entries into `named_ids`. Upside: 2–4%. Risk: high (touches every
+name string in ast/sema/types). Do only after cause 1.
+
+### 7. (Constant factor) Per-node allocation through the allocator vtable
+
+Evidence: `new_expr`/`new_stmt` (`:21263`, `:21298`) allocate one checked node
+per call via `new()` (context-allocator vtable call + zeroing); 221
+`defer delete` sites in `sema.odin`; 122 `mem_free` call sites in
+`check_expr_impl`. Mitigating factor: the driver wraps the whole check in an
+arena (`src/driver/driver.odin:436,976`), so these are bump allocations —
+`arena_proc` is 1.80% vs the oracle's `arena_alloc` 2.33%, i.e. parity.
+Upside from per-proc block allocation: 1–2%. Risk: low. Not worth doing before
+causes 1–4.
+
+## 6. Recommended order of attack
+
+1. **Cause 1** (base-name indexes + nested flags + member-list scoring): removes
+   ~35–40% of slice samples; localized, indexes already exist. Re-profile after.
+2. **Cause 4** (bounds-check blocks in `check_expr_impl` hot sections): quick,
+   measurable with `perf stat` on slice.
+3. **Cause 3** (discover cache, ast_reach fold): the bst/hello gate (discover is
+   13–39 ms of every small check, cache or not).
+4. **Cause 5** (score memoization): small, but do it with cause 1's scoring-loop
+   rewrite since they touch the same code.
+5. **Cause 2** (parallel bodies): the only remaining big wall factor on slice
+   (~3.8×), but high-risk; revisit once 1–4 land and the profile is diffuse.
+6. Causes 6–7: constant-factor polish; interning is a project, not a patch.
+
+Expected combined effect of 1+3+4+5 on slice: check wall 4856 ms → roughly
+2.6–3.2 s (instruction ratio vs oracle ≈1.9–2.3×), still behind on wall until
+cause 2. On bst: ≈128 ms → ≈90–100 ms cold, i.e. at oracle parity *without*
+needing threads, and comfortably inside the 150 ms gate on a loaded box.
+
+Note on priorities: AGENTS.md records a user decision (2026-12-18) to stop
+perf work on lexer/parser/sema after in-flight rounds. This analysis supplies
+the evidence; acting on it is the user's call.
