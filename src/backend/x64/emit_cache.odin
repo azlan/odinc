@@ -482,32 +482,143 @@ span_bytes_equal :: proc(live: []u8, now: Span, old: []u8, was: Span) -> bool {
 }
 
 @(private)
-cache_compatible :: proc(cache: ^Emit_Cache, program: ^checked.Program, freestanding: bool, backend: Backend) -> bool {
+cache_compatible :: proc(cache: ^Emit_Cache, program: ^checked.Program, freestanding: bool, backend: Backend, allow_helpers := false) -> bool {
+	dbg := false
+	if v, ok := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator); ok && v != "" && v != "0" {
+		dbg = true
+	}
 	if cache == nil || !cache.valid {
+		if dbg { fmt.eprintln("emit replay: cache invalid") }
 		return false
 	}
-	if cache.freestanding != freestanding || cache.backend != backend || !cache.helpers_empty {
+	if cache.freestanding != freestanding || cache.backend != backend {
+		if dbg { fmt.eprintfln("emit replay: mode mismatch (freestanding %v/%v backend %v/%v)", cache.freestanding, freestanding, cache.backend, backend) }
+		return false
+	}
+	if !cache.helpers_empty && !allow_helpers {
+		if dbg { fmt.eprintln("emit replay: previous emission used shared helper code") }
 		return false
 	}
 	if cache.proc_count != len(program.procs) || cache.global_count != len(program.globals) {
+		if dbg { fmt.eprintfln("emit replay: count mismatch (procs %d/%d globals %d/%d)", cache.proc_count, len(program.procs), cache.global_count, len(program.globals)) }
 		return false
 	}
 	if cache.type_count != len(program.types.infos) {
+		if dbg { fmt.eprintfln("emit replay: type count mismatch (%d/%d)", cache.type_count, len(program.types.infos)) }
 		return false
 	}
 	if cache.types_fp != types_fingerprint(program) {
+		if dbg { fmt.eprintln("emit replay: type table fingerprint mismatch") }
 		return false
 	}
 	if len(cache.offsets) != len(program.procs) || len(cache.proc_ranges) != len(program.procs) {
+		if dbg { fmt.eprintln("emit replay: offsets/ranges length mismatch") }
 		return false
 	}
 	if len(cache.global_offsets) != len(program.globals) || len(cache.tls_offsets) != len(program.globals) {
+		if dbg { fmt.eprintln("emit replay: global offsets length mismatch") }
 		return false
 	}
 	if len(cache.reach) != len(program.procs) || len(cache.reach_globals) != len(program.globals) {
+		if dbg { fmt.eprintln("emit replay: reach length mismatch") }
 		return false
 	}
 	return true
+}
+
+// emit_module_identity_replay returns the cached module verbatim when the
+// caller has established that the checked program is identical to the one the
+// cache was captured from (every reachable procedure's content hash matches,
+// globals and type table match, reach sets match). Nothing is re-emitted, so a
+// previous emission that contains shared helper code is reusable too: the
+// cached text already holds the final helper layout, and a full emit of the
+// same program would produce exactly these bytes. Clones the cached sections
+// (the caller owns and frees the result; the cache stays live).
+@(private)
+emit_module_identity_replay :: proc(program: ^checked.Program, cache: ^Emit_Cache, shared: bool, stats: ^Emit_Stats) -> (image: Emitted_Module, ok: bool) {
+	if !cache.entry.valid {
+		return {}, false
+	}
+	reachable := 0
+	for i in 0 ..< len(program.procs) {
+		if !cache.reach[i] {
+			continue
+		}
+		if !cache.proc_ranges[i].valid {
+			return {}, false
+		}
+		reachable += 1
+	}
+	if !cache.helpers_empty {
+		if v, dbg := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator); dbg && v != "" && v != "0" {
+			fmt.eprintln("emit replay: pure replay over a module with shared helper code")
+		}
+	}
+	image.text = make([]u8, len(cache.text))
+	copy(image.text, cache.text)
+	image.rodata = make([]u8, len(cache.rodata))
+	copy(image.rodata, cache.rodata)
+	image.data = make([]u8, len(cache.data))
+	copy(image.data, cache.data)
+	image.relocations = make([]elf.Relocation, len(cache.relocations))
+	copy(image.relocations, cache.relocations)
+	symbols_buf: [dynamic]elf.Symbol
+	if !shared {
+		append(&symbols_buf, elf.Symbol{
+			name = "main",
+			section = .Text,
+			value = 0,
+			size = 0,
+			binding = .Global,
+			sym_type = .Func,
+		})
+	}
+	for &pd, i in program.procs {
+		if !pd.is_export || pd.export_name == "" || !cache.reach[i] {
+			continue
+		}
+		if cache.offsets[i] <= 0 {
+			continue
+		}
+		append(&symbols_buf, elf.Symbol{
+			name = pd.export_name,
+			section = .Text,
+			value = u64(cache.offsets[i]),
+			size = 0,
+			binding = .Global,
+			sym_type = .Func,
+		})
+	}
+	for &gd, i in program.globals {
+		if !gd.is_export || gd.export_name == "" || gd.is_foreign {
+			continue
+		}
+		if !cache.reach_globals[i] || cache.global_offsets[i] < 0 {
+			continue
+		}
+		section := elf.Section_Kind.Data
+		if gd.is_rodata && !gd.is_thread_local {
+			section = .Rodata
+		}
+		append(&symbols_buf, elf.Symbol{
+			name = gd.export_name,
+			section = section,
+			value = u64(cache.global_offsets[i]),
+			size = u64(types.size_of(&program.types, gd.type)),
+			binding = .Global,
+			sym_type = .Object,
+		})
+	}
+	image.symbols = symbols_buf[:]
+	image.entry_offset = 0
+	image.tls_template_off = cache.tls_template_off
+	image.tls_template_size = cache.tls_template_size
+	image.tls_align = cache.tls_align
+	if stats != nil {
+		stats.replayed = true
+		stats.procs_replayed = reachable
+	}
+	return image, true
 }
 
 @(private)
@@ -541,18 +652,31 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 
 	// A shared-library build has a different entry shape and symbol set than an
 	// executable one, so a plain emit cache is never replayed for it.
-	if cache != nil && !shared && cache_compatible(cache, program, freestanding, backend) {
-		capture: Emit_Capture
-		capture.proc_ranges = make([]Proc_Emit_Range, proc_count)
-		defer delete(capture.proc_ranges)
-		image, ok := emit_module_replay(&m, offsets, cache, changed, &capture, stats)
-		if ok {
-					old_alloc := context.allocator
-			context.allocator = cache_alloc
-			store_cache(cache, &m, offsets, &capture, freestanding)
-			context.allocator = old_alloc
-			dump_sym_map(program, offsets)
-			return image
+	//
+	// Two replay modes. A pure replay (no procedure changed) accepts a module
+	// that contains shared helper code and returns the cached module verbatim:
+	// nothing is re-emitted, so no helper layout can move. A partial replay
+	// still requires a helper-free previous emission (a changed procedure could
+	// need a helper whose code or data would then be duplicated or shifted).
+	if cache != nil && !shared && cache_compatible(cache, program, freestanding, backend, len(changed) == 0) {
+		if len(changed) == 0 {
+			if image, ok := emit_module_identity_replay(program, cache, shared, stats); ok {
+				dump_sym_map(program, cache.offsets)
+				return image
+			}
+		} else if cache.helpers_empty {
+			capture: Emit_Capture
+			capture.proc_ranges = make([]Proc_Emit_Range, proc_count)
+			defer delete(capture.proc_ranges)
+			image, ok := emit_module_replay(&m, offsets, cache, changed, &capture, stats)
+			if ok {
+						old_alloc := context.allocator
+				context.allocator = cache_alloc
+				store_cache(cache, &m, offsets, &capture, freestanding)
+				context.allocator = old_alloc
+				dump_sym_map(program, offsets)
+				return image
+			}
 		}
 		module_builder_reset(&m)
 	}

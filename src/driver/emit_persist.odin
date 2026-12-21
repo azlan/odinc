@@ -420,10 +420,16 @@ emit_persist_usable :: proc(e: ^Emit_Persist, program: ^checked.Program, backend
 		return nil, false
 	}
 	freestanding := x64.emit_program_freestanding(program)
-	if !x64.emit_cache_compatible(&e.cache, program, freestanding, backend) {
+	if !x64.emit_cache_compatible(&e.cache, program, freestanding, backend, true) {
 		if e.debug { fmt.eprintln("emit replay: cached state is not compatible with the program shape") }
 		return nil, false
 	}
+	// The changed list decides how much may be reused. A pure replay (nothing
+	// changed) can reuse a module that contains shared helper code: with no
+	// procedure re-emitted every byte comes from the entry and the finalize
+	// passes are seeded from it. A partial replay still requires a helper-free
+	// previous emission (a changed procedure could need helper code or data
+	// whose duplication or shift the replay cannot reproduce).
 	dyn := make([dynamic]int, 0, 8)
 	for &p, i in program.procs {
 		if !e.cache.reach[i] {
@@ -432,6 +438,10 @@ emit_persist_usable :: proc(e: ^Emit_Persist, program: ^checked.Program, backend
 		if proc_hash_memo_get(memo, program, i) != e.hashes[i] {
 			append(&dyn, i)
 		}
+	}
+	if len(dyn) > 0 && !e.cache.helpers_empty {
+		if e.debug { fmt.eprintln("emit replay: previous emission used shared helper code") }
+		return nil, false
 	}
 	if e.debug {
 		fmt.eprintfln("emit replay: %d of %d reachable proc(s) changed", len(dyn), len(program.procs))

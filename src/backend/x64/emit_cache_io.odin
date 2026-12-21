@@ -551,10 +551,13 @@ emit_cache_import :: proc(data: []u8, cache: ^Emit_Cache, hashes: ^[]Proc_Hash, 
 }
 
 // emit_cache_compatible reports whether a loaded cache matches the program
-// being emitted: same shape, type table and reach sets. The replay itself
+// being emitted: same shape, type table and reach sets. allow_helpers admits a
+// previous emission that used shared helper code; it is only sound for a pure
+// replay (the caller passes true when no procedure changed), where every byte
+// comes from the entry and no new helper can be emitted. The replay itself
 // re-verifies reachability of the changed procedures (emit_module_replay).
-emit_cache_compatible :: proc(cache: ^Emit_Cache, program: ^checked.Program, freestanding: bool, backend: Backend) -> bool {
-	return cache_compatible(cache, program, freestanding, backend)
+emit_cache_compatible :: proc(cache: ^Emit_Cache, program: ^checked.Program, freestanding: bool, backend: Backend, allow_helpers := false) -> bool {
+	return cache_compatible(cache, program, freestanding, backend, allow_helpers)
 }
 
 // emit_program_freestanding reports whether the program links with no foreign

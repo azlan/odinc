@@ -1845,10 +1845,14 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		return false
 	}
 	if persist_on {
-		t_ps0 := time.tick_now()
-		emit_persist_save(persist_key, emit_cache_ptr, &program, &memo)
-		if show_timings {
-			fmt.eprintfln("timings: emit replay save %.1f ms", time.duration_milliseconds(time.tick_diff(t_ps0, time.tick_now())))
+		// A pure replay produced no new bytes: the entry on disk already holds
+		// this module, so rewriting it would only cost the export and write.
+		if !(emit_stats.replayed && emit_stats.procs_emitted == 0) {
+			t_ps0 := time.tick_now()
+			emit_persist_save(persist_key, emit_cache_ptr, &program, &memo)
+			if show_timings {
+				fmt.eprintfln("timings: emit replay save %.1f ms", time.duration_milliseconds(time.tick_diff(t_ps0, time.tick_now())))
+			}
 		}
 	}
 	if cache_on && inc_state != nil && !has_skips && session_persist_enabled() && !load_gate_blocked(ast_file, main_counts_before) {
