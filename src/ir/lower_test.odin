@@ -3424,6 +3424,39 @@ main :: proc() -> int {
 }`,
 		42,
 	},
+	{
+		// String ordering and cstring ordering through the Mem_Cmp helper
+		// (M8.127): prefix rules both ways, equal operands, empty strings,
+		// and nil cstrings first. Expect 1+2+4+8+16+64+128 = 223.
+		"string_cmp_cstring_ops",
+		`package main
+lt :: #force_no_inline proc(a, b: string) -> bool { return a < b }
+le :: #force_no_inline proc(a, b: string) -> bool { return a <= b }
+gt :: #force_no_inline proc(a, b: string) -> bool { return a > b }
+ge :: #force_no_inline proc(a, b: string) -> bool { return a >= b }
+eqs :: #force_no_inline proc(a, b: string) -> bool { return a == b }
+nes :: #force_no_inline proc(a, b: string) -> bool { return a != b }
+clt :: #force_no_inline proc(a, b: cstring) -> bool { return a < b }
+cgt :: #force_no_inline proc(a, b: cstring) -> bool { return a > b }
+main :: proc() -> int {
+	r := 0
+	a := "alpha-alpha"
+	b := "alpha-alphb"
+	if lt(a, b) { r += 1 }
+	if lt("ab", "abc") { r += 2 }
+	if gt("abc", "ab") { r += 4 }
+	if le(a, a) { r += 8 }
+	if ge(a, b) { r += 16 }
+	if eqs(a, b) { r += 32 }
+	if nes(a, b) { r += 64 }
+	cs1: cstring = "gamma"
+	cs2: cstring = "delta"
+	if cgt(cs1, cs2) { r += 128 }
+	if !clt(cs1, cs2) { r += 16 }
+	return r
+}`,
+		223,
+	},
 }
 
 @(test)
@@ -4963,6 +4996,150 @@ main :: proc() -> int {
 	if !eqs(sa, sc) { r += 4 }
 	if !eqs(sa, sa[:2]) { r += 8 }
 	return r
+}`,
+	},
+	{
+		// Ordering over runtime buffers: prefix rules in both directions,
+		// empty operands, differences in the second word and at the last
+		// byte (the one-byte helper's word path), string16 units, and a
+		// string switch (per-case equality through the same helper).
+		"pair_string_order",
+		`package main
+lt :: #force_no_inline proc(a, b: string) -> bool { return a < b }
+le :: #force_no_inline proc(a, b: string) -> bool { return a <= b }
+gt :: #force_no_inline proc(a, b: string) -> bool { return a > b }
+ge :: #force_no_inline proc(a, b: string) -> bool { return a >= b }
+lt16 :: #force_no_inline proc(a, b: string16) -> bool { return a < b }
+gt16 :: #force_no_inline proc(a, b: string16) -> bool { return a > b }
+pick :: #force_no_inline proc(s: string) -> int {
+	switch s {
+	case "alpha": return 1
+	case "beta": return 2
+	case: return 3
+	}
+}
+main :: proc() -> int {
+	a := [20]u8{'0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f','g','h','i','j'}
+	b := [20]u8{'0','1','2','3','4','5','6','7','X','9','a','b','c','d','e','f','g','h','i','j'}
+	c := [20]u8{'0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f','g','h','i','k'}
+	sa := transmute(string)a[:]
+	sb := transmute(string)b[:]
+	sc := transmute(string)c[:]
+	if !lt(sa, sb) { return 1 }
+	if !gt(sb, sa) { return 2 }
+	if !lt(sa, sc) { return 3 }
+	if !le(sa, sa) { return 4 }
+	if !ge(sc, sa) { return 5 }
+	if !lt(sa[:19], sa) { return 6 }
+	if !gt(sa, sa[:19]) { return 7 }
+	if !lt("", sa) { return 8 }
+	if !gt(sa, "") { return 9 }
+	if lt("", "") || !le("", "") { return 10 }
+	x16 := [3]u16{'a', 'b', 'c'}
+	y16 := [2]u16{'a', 'b'}
+	z16 := [3]u16{'a', 'b', 'x'}
+	sx := transmute(string16)x16[:]
+	sy := transmute(string16)y16[:]
+	sz := transmute(string16)z16[:]
+	if !gt16(sx, sy) { return 11 }
+	if !lt16(sy, sx) { return 12 }
+	if !lt16(sx, sz) { return 13 }
+	if pick("beta") != 2 { return 14 }
+	if pick(sa) != 3 { return 15 }
+	return 0
+}`,
+	},
+	{
+		// C ordering through the helper: distinct buffers with equal
+		// contents, byte differences, empty strings, and nil sorting
+		// before every non-nil value (including "").
+		"pair_cstring_order",
+		`package main
+lt :: #force_no_inline proc(a, b: cstring) -> bool { return a < b }
+le :: #force_no_inline proc(a, b: cstring) -> bool { return a <= b }
+gt :: #force_no_inline proc(a, b: cstring) -> bool { return a > b }
+ge :: #force_no_inline proc(a, b: cstring) -> bool { return a >= b }
+eqs :: #force_no_inline proc(a, b: cstring) -> bool { return a == b }
+nes :: #force_no_inline proc(a, b: cstring) -> bool { return a != b }
+main :: proc() -> int {
+	ba := [6]u8{'g', 'a', 'm', 'm', 'a', 0}
+	bb := [6]u8{'d', 'e', 'l', 't', 'a', 0}
+	bc := [6]u8{'g', 'a', 'm', 'm', 'a', 0}
+	ca := transmute(cstring)rawptr(&ba[0])
+	cb := transmute(cstring)rawptr(&bb[0])
+	cc := transmute(cstring)rawptr(&bc[0])
+	if !gt(ca, cb) { return 1 }
+	if !lt(cb, ca) { return 2 }
+	if !eqs(ca, cc) { return 3 }
+	if !nes(ca, cb) { return 4 }
+	if !le(ca, cc) || !ge(ca, cc) { return 5 }
+	empty: cstring = ""
+	none: cstring = nil
+	if !lt(none, empty) { return 6 }
+	if !lt(empty, ca) { return 7 }
+	if !gt(ca, empty) { return 8 }
+	if lt(empty, none) { return 9 }
+	if !eqs(none, none) { return 10 }
+	if !nes(none, empty) { return 11 }
+	if eqs(none, empty) { return 12 }
+	return 0
+}`,
+	},
+	{
+		// Nested compares: string, string16 and cstring fields inside
+		// aggregates go through the same helper from the deep-equal path.
+		"pair_agg_string_cstring_eq",
+		`package main
+WS :: struct { s: string }
+WC :: struct { c: cstring, s16: string16 }
+eq_ws :: #force_no_inline proc(a, b: WS) -> bool { return a == b }
+eq_wc :: #force_no_inline proc(a, b: WC) -> bool { return a == b }
+main :: proc() -> int {
+	ba := [6]u8{'g', 'a', 'm', 'm', 'a', 0}
+	bb := [6]u8{'g', 'a', 'm', 'm', 'b', 0}
+	ca := transmute(cstring)rawptr(&ba[0])
+	cb := transmute(cstring)rawptr(&bb[0])
+	if !eq_ws(WS{"field-value"}, WS{"field-value"}) { return 1 }
+	if eq_ws(WS{"field-value"}, WS{"field-valuf"}) { return 2 }
+	if !eq_ws(WS{""}, WS{""}) { return 3 }
+	arr1 := [2]string{"one", "two"}
+	arr2 := [2]string{"one", "three"}
+	if arr1 == arr2 { return 4 }
+	x16 := [2]u16{'a', 'b'}
+	y16 := [2]u16{'a', 'c'}
+	w1 := WC{ca, transmute(string16)x16[:]}
+	w2 := WC{ca, transmute(string16)y16[:]}
+	w3 := WC{cb, transmute(string16)x16[:]}
+	if !eq_wc(w1, w1) { return 6 }
+	if eq_wc(w1, w2) { return 7 }
+	if eq_wc(w1, w3) { return 8 }
+	return 0
+}`,
+	},
+	{
+		// Empty versus nil where the comparison is legal: a zero-length
+		// slice over live storage is not nil, a nil slice is, "" is the
+		// empty string (never nil-comparable), and a nil cstring is not
+		// the empty cstring. Content slice equality is not legal Odin
+		// (the official compiler rejects []T == []T), so slices appear
+		// here only in the nil-header shape.
+		"pair_slice_nil_empty",
+		`package main
+main :: proc() -> int {
+	buf := [4]u8{1, 2, 3, 4}
+	sl := buf[:0]
+	nil_sl: []u8
+	if sl == nil { return 1 }
+	if nil_sl != nil { return 2 }
+	if len(buf[:0]) != 0 { return 3 }
+	if len(sl) != 0 || len(nil_sl) != 0 { return 4 }
+	s := ""
+	if s != "" { return 5 }
+	zero_s: string
+	if zero_s != "" { return 6 }
+	ce: cstring = ""
+	if ce == nil { return 7 }
+	return 0
 }`,
 	},
 	{
