@@ -2237,15 +2237,19 @@ ra_tail_dominated :: proc(use_idx: ^Ra_Use_Index, v, lo, hi: int, lv: ^Ra_Livene
 // the tail. The first reload must be on one straight-line path (same block),
 // and a later read in a block the store does not dominate would see whatever
 // the slot held before - a loop header reached without passing the store is
-// the usual case.
+// the usual case. A rematerialized tail reads no store, but the machine
+// verifier still names the tail start as the last location boundary before
+// every tail use, so an undominated rematerialized tail declines the same
+// way (M8.165): the caller spills the whole segment instead.
 @(private)
 ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int, slot_list: ^[dynamic]Ra_Slot, alloc: ^M_Alloc, use_idx: ^Ra_Use_Index, last_def: []int, intervals: []Ra_Interval, lv: ^Ra_Liveness, vi: int, p: int, loop_remat := false) -> bool {
 	v := segs[vi].vreg
 	end := segs[vi].end
 	iv := &intervals[v]
-	// A rematerialized tail reads no store: its uses are immediates, so
-	// neither the same-block first-reload check nor the dominance check
-	// below applies to it (loop_remat is the M8.151 first-split case).
+	// A rematerialized tail reads no store: its uses are immediates, so the
+	// same-block first-reload check below does not apply to it (loop_remat
+	// is the M8.151 first-split case). Its boundary-dominance check does:
+	// the tail start is the last location boundary the verifier sees.
 	remat_tail := iv.remat == .Const && (loop_remat || segs[vi].start > iv.start)
 	u := ra_next_use(use_idx, v, p, end)
 	// The boundary store for this split is emitted before instruction p/2,
@@ -2262,6 +2266,20 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 	if u < end && !remat_tail {
 		ra_build_dominators(lv)
 		if !ra_tail_dominated(use_idx, v, u, end, lv, store_block) {
+			return false
+		}
+	}
+	if u < end && remat_tail {
+		// The tail start (`p` for a loop-carried split, the first tail use
+		// otherwise) is the last location boundary before every tail use,
+		// so its block must dominate them all - an early-exit block laid
+		// out after the split point but reached from before it is the
+		// usual counterexample (M8.165, OLS add_return_hints). Declining
+		// here spills the whole segment, whose at-def store dominates
+		// every read.
+		ra_build_dominators(lv)
+		tail_start := loop_remat ? p : u
+		if !ra_tail_dominated(use_idx, v, tail_start, end, lv, lv.block_of[tail_start / 2]) {
 			return false
 		}
 	}

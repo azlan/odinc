@@ -706,6 +706,65 @@ test_loop_carried_const_splits_on_conditional_latch :: proc(t: ^testing.T) {
 	testing.expect_value(t, fn.insts[tramp_at + 2].imm, i64(1))
 }
 
+// A loop-carried constant whose rematerialized tail would also serve a use
+// in a block the split point does not dominate (the early-exit block below,
+// reached by a branch from before the loop and laid out after it - the OLS
+// add_return_hints shape, M8.165) must not split rematerialized: the
+// boundary-dominance invariant the machine verifier checks (every use
+// dominated by the last location boundary before it) cannot be proven for
+// the tail, so the split declines and the value spills as a whole segment
+// instead (its at-def store dominates every read). Allocation runs with
+// the verifier on, as in the M8.151 shapes above.
+@(test)
+test_loop_carried_const_undominated_tail_use_declines_remat_split :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	seed := tv(&fn)
+	carried := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(seed), a = m_gp(.RSI)})
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(carried), imm = 9})
+	m_emit(&fn, M_Instr{op = .Test, type = types.INT, a = m_vreg(seed)})
+	m_emit(&fn, M_Instr{op = .Jcc, imm = 2, op2 = u8(ir.Cmp_Pred.Ne)})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(carried), b = m_vreg(seed)})
+	vals: [20]VReg
+	for i in 0 ..< 20 {
+		vals[i] = tv(&fn)
+		m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[i]), a = m_vreg(seed), b = m_vreg(seed)})
+	}
+	for _ in 0 ..< 4 {
+		for v in vals {
+			m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(v)})
+		}
+	}
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(carried)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 1})
+	m_emit(&fn, M_Instr{op = .Label, imm = 2})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(carried)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+
+	head := alloc.seg_head[int(carried)]
+	testing.expect(t, head >= 0, "carried has no segment")
+	if head < 0 {
+		return
+	}
+	// No rematerialized tail and no loop-split marking: the whole value
+	// spilled, so every use reads the slot its at-def store wrote.
+	count := 0
+	for s := head; s >= 0; s = alloc.segs[s].next {
+		count += 1
+		testing.expectf(t, alloc.segs[s].state != Ra_Seg_State.Remat, "carried segment %d is rematerialized despite the undominated tail use", s)
+		testing.expectf(t, !alloc.segs[s].loop_split, "carried segment %d is marked as a loop split", s)
+	}
+	testing.expect_value(t, count, 1)
+	testing.expect_value(t, alloc.segs[head].state, Ra_Seg_State.Spilled)
+	testing.expect_value(t, alloc.segs[head].loc.kind, M_Loc_Kind.Slot)
+}
+
 // The Addr shape of the rematerialized split (M8.151): an Alloca-defined
 // loop-carried value. Its tail keeps the plain spill slot (the at-def
 // store feeds the tail-region uses, and a .Remat tail cannot serve Addr
