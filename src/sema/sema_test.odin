@@ -2590,3 +2590,59 @@ main :: proc() {}`, // >128 bits without a backing type
 		testing.expectf(t, !ok && len(diags.items) > 0, "wide bit_set case unexpectedly accepted:\n%s", text)
 	}
 }
+
+// An untyped brace literal with no bit_set type in context is rejected
+// ("Missing type in compound literal"), in constant and runtime contexts
+// alike; a bit_set type from an expected type or a typed sibling operand
+// still determines it, wide elements included.
+@(test)
+test_check_untyped_bit_set_literal_rejected :: proc(t: ^testing.T) {
+	cases := []string{
+		`package main
+X :: {200}
+main :: proc() {}`, // untyped constant declaration
+		`package main
+X :: {}
+main :: proc() {}`, // untyped empty constant declaration
+		`package main
+X :: {1} + {2}
+main :: proc() {}`, // no typed operand to infer from
+		`package main
+main :: proc() { x := {1, 2}; _ = x }`, // inferred local variable
+		`package main
+X := {200}
+main :: proc() {}`, // inferred global
+	}
+	for text in cases {
+		file: source.File
+		defer source.file_destroy(&file)
+		diags: diag.List
+		defer diag.destroy(&diags)
+		program, ok := check_text(&file, text, &diags)
+		defer checked.destroy_program(&program)
+		testing.expectf(t, !ok && len(diags.items) > 0, "untyped bit_set case unexpectedly accepted:\n%s", text)
+	}
+}
+
+@(test)
+test_check_bit_set_literal_sibling_inference :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+S :: bit_set[0..<256; [4]u64]
+X :: S{1} | {200}
+Y :: {200} | S{1}
+Z :: {200} <= S{200, 1}
+main :: proc() -> int {
+	x: S = {200}
+	if !(200 in X) || !(200 in Y) || !Z || !(200 in x) { return 1 }
+	return 0
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	testing.expect_value(t, len(diags.items), 0)
+}

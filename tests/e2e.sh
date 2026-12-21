@@ -21116,6 +21116,36 @@ S :: bit_set[E]
 main :: proc() {}
 '
 
+# An untyped brace literal with no bit_set type in context is rejected
+# ("Missing type in compound literal"), not defaulted to bit_set[0..=63]
+# with out-of-range elements dropped. Typed forms and sibling-operand
+# inference (either side) keep working, wide elements included.
+expect_reject bit_set_untyped_const_missing_type "Missing type in compound literal" 'package main
+X :: {200}
+main :: proc() {}
+'
+
+expect_reject bit_set_untyped_empty_const_missing_type "Missing type in compound literal" 'package main
+X :: {}
+main :: proc() {}
+'
+
+expect_reject bit_set_untyped_local_missing_type "Missing type in compound literal" 'package main
+main :: proc() { x := {1, 2}; _ = x }
+'
+
+build_and_run bit_set_sibling_inference_wide 42 'package main
+S :: bit_set[0..<256; [4]u64]
+X :: S{1} | {200}
+Y :: {200} | S{1}
+Z :: {200} <= S{200, 1}
+main :: proc() -> int {
+	x: S = {200}
+	if !(200 in X) || !(200 in Y) || !Z || !(200 in x) { return 1 }
+	if !(200 in ({200} | S{1})) || !(200 in (S{1} | {200})) { return 2 }
+	return 42
+}'
+
 # SSE template operands (bound float/#simd parameters and results marshal
 # through XMM/YMM registers): scalar typed-memory forms, packed movaps/addps,
 # pxor zeroing, pinsrb/pextrb, and a VEX vaddps on a 256-bit vector.
