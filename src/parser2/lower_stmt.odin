@@ -568,6 +568,47 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		}
 		tail_none_needed := count_node != nil && unroll_tail_is_none(n.list2)
 		tail_check_needed := tail_none_needed && n.state_flags & STATE_FLAG_NO_BOUNDS_CHECK == 0
+		// Range values that are not plain identifiers (`for typeid in a..<b`)
+		// are a checker error in the reference ("A variable declaration must
+		// be an identifier"). The desugar drops them, so carry them in a
+		// marker statement: sema reports it only when the statement is
+		// reached, i.e. not inside a pruned `when` branch.
+		var_check: ^ast.Stmt = nil
+		{
+			bad_count := 0
+			for v in n.list {
+				if v == nil || v.kind == .Ident || v.kind == .Implicit {
+					continue
+				}
+				if v.kind == .Unary_Expr && v.op == .Token_And {
+					// Already rejected as not addressable.
+					continue
+				}
+				bad_count += 1
+			}
+			if bad_count > 0 {
+				var_check = new_stmt_node(l)
+				var_check.kind = .Expr
+				var_check.pos = int(name_pos)
+				call := new_expr_node(l)
+				call.kind = .Call
+				call.pos = int(name_pos)
+				call.name = "__range_var_check"
+				call.args = arena_slice(^ast.Expr, l, bad_count)
+				bi := 0
+				for v in n.list {
+					if v == nil || v.kind == .Ident || v.kind == .Implicit {
+						continue
+					}
+					if v.kind == .Unary_Expr && v.op == .Token_And {
+						continue
+					}
+					call.args[bi] = lower_expr(l, v)
+					bi += 1
+				}
+				var_check.expr = call
+			}
+		}
 		if idx_name == "" {
 			// Keep a hidden index even without an index variable, a lane or a
 			// tail check: it is the loop counter the post statement advances
@@ -904,6 +945,9 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		if count_check != nil {
 			count += 1
 		}
+		if var_check != nil {
+			count += 1
+		}
 		bl := arena_slice(^ast.Stmt, l, count)
 		off := 0
 		if init != nil {
@@ -920,7 +964,12 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		}
 		bl[off] = bounds_decl
 		bl[off + 1] = bounds_check
-		bl[off + 2] = loop
+		off += 2
+		if var_check != nil {
+			bl[off] = var_check
+			off += 1
+		}
+		bl[off] = loop
 		block.body = bl
 		// The range loop is desugared into a block wrapping the real loop:
 		// the source label belongs to the loop (continue/break label), not
@@ -946,6 +995,8 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	if len(n.list) > 0 {
 		names := arena_slice(string, l, len(n.list))
 		positions := arena_slice(int, l, len(n.list))
+		value_exprs := arena_slice(^ast.Expr, l, len(n.list))
+		have_value_exprs := false
 		for v, i in n.list {
 			if v == nil {
 				continue
@@ -968,10 +1019,18 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			if node.kind == .Ident || node.kind == .Implicit {
 				names[i] = node.text
 				positions[i] = int(node.begin)
+			} else {
+				// The reference keeps any expression here and rejects it in
+				// the checker: carry it for the same diagnostic.
+				value_exprs[i] = lower_expr(l, node)
+				have_value_exprs = true
 			}
 		}
 		s.names = names
 		s.name_positions = positions
+		if have_value_exprs {
+			s.value_exprs = value_exprs
+		}
 	}
 	return s
 }

@@ -3104,6 +3104,35 @@ main :: proc() {
 		_ = i
 	}
 }`, "A label's name cannot be a blank identifier"},
+		// Non-identifier range/iterator values: the reference keeps the value
+		// expressions and rejects the non-identifier ones.
+		{`package main
+main :: proc() {
+	s := []int{1}
+	for typeid in s {
+	}
+}`, "A variable declaration must be an identifier, got 'typeid'"},
+		{`package main
+main :: proc() {
+	for typeid in 0..<3 {
+	}
+}`, "A variable declaration must be an identifier, got 'typeid'"},
+		{`package main
+main :: proc() {
+	s := []int{1}
+	for x.a in s {
+	}
+}`, "A variable declaration must be an identifier, got 'x.a'"},
+		{`package main
+main :: proc() {
+	for 1 in 0..<3 {
+	}
+}`, "A variable declaration must be an identifier, got '1'"},
+		// A keyword where the field list expects a type: rejected like the
+		// reference, and it must not crash the parser.
+		{`package main
+f :: proc(enum: int) {}
+main :: proc() { f(1) }`, "Expected a type, got ':'"},
 	}
 	for tc in reject {
 		file: source.File
@@ -3162,6 +3191,35 @@ main :: proc() {
 		`package main
 main :: proc() {
 	_ :: 3
+}`,
+		// A blank declaration declares nothing: a nearby `_ =` stays a
+		// discard (the nested-const mangling must not rewrite it).
+		`package main
+main :: proc() {
+	_ = 3
+	_ :: 3
+}`,
+		`package main
+main :: proc() {
+	_ :: 3
+	_ = 3
+}`,
+		`package main
+main :: proc() {
+	_ :: 3
+	_ :: 4
+	_ = 3
+}`,
+		// A non-identifier loop value in an inactive `when` branch is not
+		// checked.
+		`package main
+main :: proc() {
+	when false {
+		for typeid in 0..<3 {
+		}
+		for 1 in 0..<3 {
+		}
+	}
 }`,
 		`package main
 _ :: 3

@@ -1259,15 +1259,21 @@ mangle_nested_decls :: proc(p: ^Helper, body: []^ast.Stmt, snap_consts, snap_str
 			set_decl_name(p, mk.kind, mk.idx, mangled)
 			append_fast(&processed, Processed_Entry{scope_key = mk.scope_key, orig = orig, mangled = mangled})
 			// Body references: scope subtree (or whole body for root scope).
-			if mk.scope_stmt != nil {
-				rewrite_stmt_ref_name(mk.scope_stmt, orig, mangled)
-			} else if mk.scope_stmts != nil {
-				for cs in mk.scope_stmts {
-					rewrite_stmt_ref_name(cs, orig, mangled)
-				}
-			} else {
-				for bs in body {
-					rewrite_stmt_ref_name(bs, orig, mangled)
+			// The blank identifier is never a reference to the declaration:
+			// `_ :: 3` declares nothing, so `_ = 3` must not be rewritten to
+			// the mangled name (the reference would then be an assignment to
+			// a constant).
+			if orig != "_" {
+				if mk.scope_stmt != nil {
+					rewrite_stmt_ref_name(mk.scope_stmt, orig, mangled)
+				} else if mk.scope_stmts != nil {
+					for cs in mk.scope_stmts {
+						rewrite_stmt_ref_name(cs, orig, mangled)
+					}
+				} else {
+					for bs in body {
+						rewrite_stmt_ref_name(bs, orig, mangled)
+					}
 				}
 			}
 			// Declaration expressions of decls in this scope or nested scopes.
@@ -1279,7 +1285,7 @@ mangle_nested_decls :: proc(p: ^Helper, body: []^ast.Stmt, snap_consts, snap_str
 						if anc_pool[ai] == mk.scope_key { in_scope = true; break }
 					}
 				}
-				if in_scope {
+				if in_scope && orig != "_" {
 					rewrite_decl_exprs(p, m2.kind, m2.idx, orig, mangled)
 				}
 			}
@@ -1295,7 +1301,7 @@ mangle_nested_decls :: proc(p: ^Helper, body: []^ast.Stmt, snap_consts, snap_str
 						if anc_np == mk.scope_key { in_s_np = true; break }
 					}
 				}
-				if in_s_np {
+				if in_s_np && orig != "_" {
 					np := &p.nested_procs[pse_np.proc_idx]
 					for &pr in np.params { rewrite_type_ref_name(pr.type_expr, orig, mangled) }
 					for &pr in np.returns { rewrite_type_ref_name(pr.type_expr, orig, mangled) }
@@ -1308,7 +1314,7 @@ mangle_nested_decls :: proc(p: ^Helper, body: []^ast.Stmt, snap_consts, snap_str
 				}
 			}
 			for ni in snap_procs ..< len(p.nested_procs) {
-				if np_has_scope[ni] {
+				if np_has_scope[ni] || orig == "_" {
 					continue
 				}
 				np := &p.nested_procs[ni]

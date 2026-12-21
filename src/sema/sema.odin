@@ -17090,9 +17090,39 @@ expr_text :: proc(e: ^ast.Expr) -> string {
 			return fmt.tprintf("%s(%s)", callee, strings.join(args[:], ", "))
 		}
 	case .Int_Literal:
+		if e.type_expr != nil {
+			// A type used as a value, e.g. `typeid`.
+			return type_expr_text(e.type_expr)
+		}
 		return fmt.tprintf("%d", e.int_value)
+	case .Bool_Literal:
+		return e.bool_value ? "true" : "false"
+	case .Nil_Literal:
+		return "nil"
 	}
 	return "<expr>"
+}
+
+// value_pos mirrors the reference checker's error position for a value
+// expression: `ast_token` of a postfix chain (selector, index, slice, call)
+// is the token of its leftmost operand, not the operator that the lowered
+// node is anchored on.
+@(private)
+value_pos :: proc(e: ^ast.Expr) -> int {
+	if e == nil {
+		return 0
+	}
+	#partial switch e.kind {
+	case .Field, .Index, .Slice_Expr:
+		if e.left != nil {
+			return value_pos(e.left)
+		}
+	case .Call:
+		if e.left != nil {
+			return value_pos(e.left)
+		}
+	}
+	return e.pos
 }
 
 // type_expr_text renders a type expression for a diagnostic. It covers the
@@ -42091,6 +42121,23 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) #no_bo
 			}
 			return new_stmt(c, .Block, stmt.pos), true
 		}
+		if stmt.expr.name == "__range_var_check" {
+			// Range values that were not identifiers in the source (the
+			// desugar dropped them): the reference rejects each one. Kept as
+			// a marker so a pruned `when` branch never reports it.
+			ok_rv := true
+			for arg in stmt.expr.args {
+				if arg == nil || arg.kind == .Ident {
+					continue
+				}
+				diag.add(c.diags, value_pos(arg), "A variable declaration must be an identifier, got '%s'", expr_text(arg))
+				ok_rv = false
+			}
+			if !ok_rv {
+				return nil, false
+			}
+			return new_stmt(c, .Block, stmt.pos), true
+		}
 	}
 	// NOTE: defer inside the if-block would run at if-scope exit, not here.
 	nbc_added := stmt.no_bounds_check
@@ -43574,6 +43621,15 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				diag.add(c.diags, stmt.name_positions[i], "A variable declaration must be an identifier, got 'context'")
 				return nil, false
 			}
+		}
+		// Values that were not identifiers in the source: the reference keeps
+		// every value expression and rejects the non-identifier ones here.
+		for e in stmt.value_exprs {
+			if e == nil {
+				continue
+			}
+			diag.add(c.diags, value_pos(e), "A variable declaration must be an identifier, got '%s'", expr_text(e))
+			return nil, false
 		}
 		unroll := Unroll_Info{count = -1}
 		if stmt.unroll {

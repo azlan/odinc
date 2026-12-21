@@ -955,7 +955,16 @@ ast_compound_lit :: proc(p: ^Parser, type_: ^Node, elems: []^Node, open: Token, 
 }
 
 ast_enum_field_value :: proc(p: ^Parser, name: ^Node, value: ^Node) -> ^Node {
-	n := new_node(p.out, .Enum_Field_Value, u32(name.begin))
+	// A field list can reach here after a syntax error left no name
+	// (`proc(enum: int)` reads `enum` as a type): keep the node like the
+	// reference parser instead of dereferencing nil.
+	pos: u32
+	if name != nil {
+		pos = u32(name.begin)
+	} else if value != nil {
+		pos = u32(value.begin)
+	}
+	n := new_node(p.out, .Enum_Field_Value, pos)
 	n.a = name
 	n.b = value
 	return n

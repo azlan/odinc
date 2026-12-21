@@ -222,6 +222,12 @@ Stmt :: struct {
 	// Single-name declarations continue to use name/name_pos.
 	names: []string,
 	name_positions: []int,
+	// For_Iter value list entries that are not plain identifiers, already
+	// lowered. The reference parser keeps every value expression and its
+	// checker rejects the non-identifier ones ("A variable declaration must
+	// be an identifier, got '...'"); the desugaring here keeps them only to
+	// reproduce that diagnostic after `when` pruning. Indexed like `names`.
+	value_exprs: []^Expr,
 	// Multi-assignment targets (`a, b = ...`). Single assignment uses lhs.
 	lhs_list: []^Expr,
 	// Multiple expressions (return values or multi RHS values).
