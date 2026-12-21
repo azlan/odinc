@@ -1667,6 +1667,11 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				addrs[i] = base
 				sw_counts[i] = count
 				bf_storage[i] = types.INVALID
+			} else if lhs.kind == .Index && lhs.left != nil && is_map_type(l, lhs.left.type) {
+				// A map target has no address until its key exists: insert a
+				// zero entry for a missing key (the direct emitter's rule).
+				addrs[i] = lower_map_index_addr_insert(l, lhs)
+				bf_storage[i] = types.INVALID
 			} else {
 				addrs[i] = lower_addr(l, lhs)
 				bf_storage[i] = types.INVALID
@@ -11813,55 +11818,82 @@ Map_Lookup :: struct {
 	value:   Value_ID,
 }
 
+// Map_Lookup_Prep is the one-time part of a map lookup: the key temp, the map
+// handle and the helper. A retrying lookup (an assignment target that inserts
+// a missing key) re-runs only the helper and address math, so the key and map
+// expressions are evaluated exactly once, like the direct emitter's retry loop.
 @(private)
-lower_map_lookup :: proc(l: ^Lowerer, map_expr, key_expr: ^checked.Expr) -> (r: Map_Lookup, ok: bool) {
+Map_Lookup_Prep :: struct {
+	base_map: types.ID,
+	key:      Value_ID,
+	handle:   Value_ID,
+	raw_map:  Value_ID,
+	raw_size: int,
+	lookup:   int,
+}
+
+@(private)
+lower_map_lookup_prepare :: proc(l: ^Lowerer, map_expr, key_expr: ^checked.Expr) -> (p: Map_Lookup_Prep, ok: bool) {
 	tt := l.tt
-	base_map := map_base_type(l, map_expr.type)
-	if types.kind_of(tt, base_map) != .Map {
+	p.base_map = map_base_type(l, map_expr.type)
+	if types.kind_of(tt, p.base_map) != .Map {
 		lower_fail(l, "map operation on a non-map type")
 		return {}, false
 	}
-	minfo := types.info_of(tt, base_map)
+	minfo := types.info_of(tt, p.base_map)
 	key_type := minfo.key_elem
-	value_type := minfo.elem
-	lookup := find_proc_by_base(l, "map_lookup_dynamic")
-	if lookup < 0 {
+	p.lookup = find_proc_by_base(l, "map_lookup_dynamic")
+	if p.lookup < 0 {
 		lower_fail(l, "unsupported map operation (lookup helper not found)")
 		return {}, false
 	}
-	callee := &l.program.procs[lookup]
+	callee := &l.program.procs[p.lookup]
 	if callee.param_count < 3 || len(callee.returns) < 2 {
 		lower_fail(l, "map lookup helper signature")
 		return {}, false
 	}
 	raw_ty := callee.locals[0].type
-	raw_size := types.size_of(tt, raw_ty)
-	if raw_size < 1 {
-		raw_size = 32
+	p.raw_size = types.size_of(tt, raw_ty)
+	if p.raw_size < 1 {
+		p.raw_size = 32
 	}
-	if raw_size > 256 {
+	if p.raw_size > 256 {
 		lower_fail(l, "map header too large")
 		return {}, false
 	}
 	// Key temp, evaluated first (the direct emitter's order is key, map).
-	r.key = typed_temp(l, key_type)
+	p.key = typed_temp(l, key_type)
 	kv := lower_expr(l, key_expr)
 	if l.failed {
 		return {}, false
 	}
-	store_typed(l, r.key, kv, key_type)
+	store_typed(l, p.key, kv, key_type)
 	// The raw header copy the helper takes by value.
-	handle := lower_expr(l, map_expr)
+	p.handle = lower_expr(l, map_expr)
 	if l.failed {
 		return {}, false
 	}
-	r.raw_map = typed_temp(l, raw_ty)
-	blit(&l.b, r.raw_map, handle, i64(raw_size))
-	info := map_info(&l.b, types.RAWPTR, base_map)
-	buf, _ := call_helper(l, lookup, []Value_ID{r.raw_map, info, r.key})
+	p.raw_map = typed_temp(l, raw_ty)
+	return p, true
+}
+
+@(private)
+lower_map_lookup_run :: proc(l: ^Lowerer, p: Map_Lookup_Prep) -> (r: Map_Lookup, ok: bool) {
+	tt := l.tt
+	minfo := types.info_of(tt, p.base_map)
+	key_type := minfo.key_elem
+	value_type := minfo.elem
+	callee := &l.program.procs[p.lookup]
+	// The header may have changed since the previous run (an insert can grow
+	// or rehash the map), so copy it fresh from the handle every time.
+	blit(&l.b, p.raw_map, p.handle, i64(p.raw_size))
+	info := map_info(&l.b, types.RAWPTR, p.base_map)
+	buf, _ := call_helper(l, p.lookup, []Value_ID{p.raw_map, info, p.key})
 	if l.failed {
 		return {}, false
 	}
+	r.key = p.key
+	r.raw_map = p.raw_map
 	cursor := 0
 	idx_off := multi_return_slot_offset(tt, callee.returns[0].type, &cursor)
 	ok_off := multi_return_slot_offset(tt, callee.returns[1].type, &cursor)
@@ -11883,6 +11915,15 @@ lower_map_lookup :: proc(l: ^Lowerer, map_expr, key_expr: ^checked.Expr) -> (r: 
 	addr := binary(&l.b, .Add, types.U64, base, val_off)
 	r.value = addr
 	return r, true
+}
+
+@(private)
+lower_map_lookup :: proc(l: ^Lowerer, map_expr, key_expr: ^checked.Expr) -> (r: Map_Lookup, ok: bool) {
+	p, prepared := lower_map_lookup_prepare(l, map_expr, key_expr)
+	if !prepared {
+		return {}, false
+	}
+	return lower_map_lookup_run(l, p)
 }
 
 // lower_guarded_load loads a value from `addr` when `cond` holds and yields the
@@ -11986,6 +12027,53 @@ lower_map_set_core :: proc(l: ^Lowerer, base_map: types.ID, map_v, key_v, val_v:
 	mem_zero(&l.b, loc, i64((types.size_of(tt, types.CALLER_LOCATION) + 7) &~ 7))
 	_, _ = call_helper(l, setter, []Value_ID{map_v, info, key_addr, val_addr, loc})
 	return !l.failed
+}
+
+// lower_map_index_addr_insert lowers a map index used as a multi-assignment
+// target: a missing key is inserted with a zero value and looked up again (the
+// direct emitter's emit_map_index_addr(insert_missing=true)), so the returned
+// address is always writable. The retry is bounded to one insert, like the
+// direct emitter.
+@(private)
+lower_map_index_addr_insert :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	tt := l.tt
+	p, prepared := lower_map_lookup_prepare(l, e.left, e.right)
+	if !prepared {
+		return INVALID_VALUE
+	}
+	minfo := types.info_of(tt, p.base_map)
+	setter := find_proc_by_base(l, "__dynamic_map_set_without_hash")
+	if setter < 0 {
+		lower_fail(l, "map set helper not found")
+		return INVALID_VALUE
+	}
+	retry := alloca(&l.b, types.BOOL)
+	store(&l.b, retry, const_int(&l.b, types.BOOL, 0))
+	lookup_bb := create_block(&l.b)
+	insert_bb := create_block(&l.b)
+	done_bb := create_block(&l.b)
+	br(&l.b, lookup_bb)
+	open_block(l, lookup_bb)
+	r, ran := lower_map_lookup_run(l, p)
+	if !ran {
+		return INVALID_VALUE
+	}
+	retried := load(&l.b, retry, types.BOOL)
+	stop := binary(&l.b, .Or, types.BOOL, r.found, retried)
+	cond_br(&l.b, stop, done_bb, insert_bb)
+	open_block(l, insert_bb)
+	store(&l.b, retry, const_int(&l.b, types.BOOL, 1))
+	zero := zero_mem_value(l, minfo.elem)
+	info := map_info(&l.b, types.RAWPTR, p.base_map)
+	loc := typed_temp(l, types.CALLER_LOCATION)
+	mem_zero(&l.b, loc, i64((types.size_of(tt, types.CALLER_LOCATION) + 7) &~ 7))
+	_, _ = call_helper(l, setter, []Value_ID{p.handle, info, p.key, zero, loc})
+	if l.failed {
+		return INVALID_VALUE
+	}
+	br(&l.b, lookup_bb)
+	open_block(l, done_bb)
+	return select_value(&l.b, types.RAWPTR, r.found, r.value, const_int(&l.b, types.RAWPTR, 0))
 }
 
 // lower_map_insert lowers `m[k] = v` through the set helper.
