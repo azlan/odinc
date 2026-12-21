@@ -26628,14 +26628,17 @@ template_poly_rank :: proc(tt: ^types.Table, tmpl: ^Generic_Template) -> int {
 	has_value := false
 	has_specialized := false
 	for param in tmpl.decl.params {
+		// A constrained type parameter (`x: $T/[]$E`, `p: $A/^D`) sits on a
+		// plain-named value parameter, so check it before the `$`-name guard
+		// that only applies to value parameters (`$x: int`).
+		if param.type_expr != nil && param.type_expr.kind == .Polymorphic && param.type_expr.elem != nil {
+			has_specialized = true
+		}
 		if len(param.name) == 0 || param.name[0] != '$' {
 			continue
 		}
 		if poly_param_is_value(tt, param) {
 			has_value = true
-		}
-		if param.type_expr != nil && param.type_expr.kind == .Polymorphic && param.type_expr.elem != nil {
-			has_specialized = true
 		}
 	}
 	if has_value {
