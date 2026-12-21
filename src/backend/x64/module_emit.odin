@@ -1352,9 +1352,25 @@ ensure_aggregate_loadable :: proc(p: ^Proc_Builder, size: int) {
 	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 }
 
-// Copy size bytes from [rax] to [rcx] using r8 as scratch.
+// Copy `size` bytes from [RAX] to [RCX]. Small copies are unrolled; a large
+// one becomes `rep movsb`, whose fixed setup is a few bytes where the unrolled
+// form would be one load/store pair per 8-16 bytes. RSI/RDI/RCX are saved so
+// callers see the same clobber set as the unrolled form (R8/R9/XMM15 aside).
 @(private)
 emit_copy_bytes :: proc(e: ^Emitter, size: int) {
+	if size >= 48 {
+		push_r64(e, .RSI)
+		push_r64(e, .RDI)
+		push_r64(e, .RCX)
+		mov_r64_r64(e, .RSI, .RAX)
+		mov_r64_r64(e, .RDI, .RCX)
+		mov_r32_imm32(e, .RCX, u32(size))
+		append(&e.code, 0xF3, 0xA4) // rep movsb
+		pop_r64(e, .RCX)
+		pop_r64(e, .RDI)
+		pop_r64(e, .RSI)
+		return
+	}
 	off := 0
 	// 16-byte blocks go through an XMM scratch register: one load/store pair
 	// instead of two GPR pairs. XMM15 is not used anywhere else in the direct
