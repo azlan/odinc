@@ -391,73 +391,210 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 	case .Proc_Addr:
 		return Reg{class = .Int, i = inst.int_value}, true
 	case .Add:
-		return reg_int(it, inst.type, arg(values, args, 0).i + arg(values, args, 1).i), true
+		a := arg(values, args, 0)
+		b := arg(values, args, 1)
+		if a.class == .Pair_Float || b.class == .Pair_Float {
+			interp_error(it, "%s: arithmetic on a float pair value (%v)", fn.name, inst.kind)
+			return {}, false
+		}
+		if a.class == .Pair_Int || b.class == .Pair_Int {
+			// One scalar IR op on a 2-word value (the lower_binary
+			// fallthrough for u128/i128 +/-): selection legalizes it as a
+			// 128-bit add with carry, except on a bit set, where Add is
+			// union (word-wise Or) like the direct emitter.
+			if types.kind_of(tt, inst.type) == .Bit_Set {
+				return interp_reg_pair(it, inst.type, a.i | b.i, a.i2 | b.i2), true
+			}
+			return interp_reg_pair_u128(it, inst.type, interp_pair_u128(a) + interp_pair_u128(b)), true
+		}
+		return reg_int(it, inst.type, a.i + b.i), true
 	case .Sub:
-		return reg_int(it, inst.type, arg(values, args, 0).i - arg(values, args, 1).i), true
+		a := arg(values, args, 0)
+		b := arg(values, args, 1)
+		if a.class == .Pair_Float || b.class == .Pair_Float {
+			interp_error(it, "%s: arithmetic on a float pair value (%v)", fn.name, inst.kind)
+			return {}, false
+		}
+		if a.class == .Pair_Int || b.class == .Pair_Int {
+			// Pair subtraction with borrow; on a bit set it is the
+			// difference (word-wise AndNot), as in selection. Pair
+			// negation also arrives here (Sub from zero).
+			if types.kind_of(tt, inst.type) == .Bit_Set {
+				return interp_reg_pair(it, inst.type, a.i &~ b.i, a.i2 &~ b.i2), true
+			}
+			return interp_reg_pair_u128(it, inst.type, interp_pair_u128(a) - interp_pair_u128(b)), true
+		}
+		return reg_int(it, inst.type, a.i - b.i), true
 	case .Mul:
-		return reg_int(it, inst.type, arg(values, args, 0).i * arg(values, args, 1).i), true
-	case .SDiv:
-		a := i128(i64(arg(values, args, 0).i))
-		b := i128(i64(arg(values, args, 1).i))
-		if b == 0 {
-			interp_error(it, "%s: integer division by zero", fn.name)
+		a := arg(values, args, 0)
+		b := arg(values, args, 1)
+		if a.class == .Pair_Float || b.class == .Pair_Float {
+			interp_error(it, "%s: complex multiply on a 2-word value", fn.name)
 			return {}, false
 		}
-		return reg_int(it, inst.type, u64(a / b)), true
-	case .UDiv:
-		a := arg(values, args, 0).i
-		b := arg(values, args, 1).i
-		if b == 0 {
-			interp_error(it, "%s: integer division by zero", fn.name)
+		if a.class == .Pair_Int || b.class == .Pair_Int {
+			return interp_reg_pair_u128(it, inst.type, interp_pair_u128(a) * interp_pair_u128(b)), true
+		}
+		return reg_int(it, inst.type, a.i * b.i), true
+	case .SDiv, .UDiv, .SRem, .URem:
+		// Lowering expands 128-bit division/remainder word by word and
+		// selection declines a scalar div/rem on a pair, so one reaching
+		// the interpreter is declined precisely instead of dividing the
+		// low words.
+		a := arg(values, args, 0)
+		b := arg(values, args, 1)
+		if interp_is_pair(a) || interp_is_pair(b) {
+			interp_error(it, "%s: arithmetic on a 2-word value (%v)", fn.name, inst.kind)
 			return {}, false
 		}
-		return reg_int(it, inst.type, a / b), true
-	case .SRem:
-		a := i128(i64(arg(values, args, 0).i))
-		b := i128(i64(arg(values, args, 1).i))
-		if b == 0 {
-			interp_error(it, "%s: integer remainder by zero", fn.name)
+		if inst.kind == .SDiv || inst.kind == .SRem {
+			sa := i128(i64(a.i))
+			sb := i128(i64(b.i))
+			if sb == 0 {
+				interp_error(it, "%s: integer %s by zero", fn.name, inst.kind == .SDiv ? "division" : "remainder")
+				return {}, false
+			}
+			if inst.kind == .SDiv {
+				return reg_int(it, inst.type, u64(sa / sb)), true
+			}
+			return reg_int(it, inst.type, u64(sa % sb)), true
+		}
+		if b.i == 0 {
+			interp_error(it, "%s: integer %s by zero", fn.name, inst.kind == .UDiv ? "division" : "remainder")
 			return {}, false
 		}
-		return reg_int(it, inst.type, u64(a % b)), true
-	case .URem:
-		a := arg(values, args, 0).i
-		b := arg(values, args, 1).i
-		if b == 0 {
-			interp_error(it, "%s: integer remainder by zero", fn.name)
-			return {}, false
+		if inst.kind == .UDiv {
+			return reg_int(it, inst.type, a.i / b.i), true
 		}
-		return reg_int(it, inst.type, a % b), true
-	case .And:
-		return reg_int(it, inst.type, arg(values, args, 0).i & arg(values, args, 1).i), true
-	case .Or:
-		return reg_int(it, inst.type, arg(values, args, 0).i | arg(values, args, 1).i), true
-	case .Xor:
-		return reg_int(it, inst.type, arg(values, args, 0).i ~ arg(values, args, 1).i), true
-	case .Shl:
-		return reg_int(it, inst.type, arg(values, args, 0).i << (arg(values, args, 1).i & 63)), true
-	case .Shr:
-		return reg_int(it, inst.type, arg(values, args, 0).i >> (arg(values, args, 1).i & 63)), true
-	case .Sar:
-		return reg_int(it, inst.type, u64(i64(arg(values, args, 0).i) >> (arg(values, args, 1).i & 63))), true
+		return reg_int(it, inst.type, a.i % b.i), true
+	case .And, .Or, .Xor:
+		a := arg(values, args, 0)
+		b := arg(values, args, 1)
+		if interp_is_pair(a) || interp_is_pair(b) {
+			alo, ahi := interp_pair_words(a)
+			blo, bhi := interp_pair_words(b)
+			lo, hi: u64
+			#partial switch inst.kind {
+			case .And: lo, hi = alo & blo, ahi & bhi
+			case .Or:  lo, hi = alo | blo, ahi | bhi
+			case .Xor: lo, hi = alo ~ blo, ahi ~ bhi
+			}
+			return interp_reg_pair(it, inst.type, lo, hi), true
+		}
+		if inst.kind == .And {
+			return reg_int(it, inst.type, a.i & b.i), true
+		}
+		if inst.kind == .Or {
+			return reg_int(it, inst.type, a.i | b.i), true
+		}
+		return reg_int(it, inst.type, a.i ~ b.i), true
+	case .Shl, .Shr, .Sar:
+		a := arg(values, args, 0)
+		b := arg(values, args, 1)
+		if interp_is_pair(a) {
+			if a.class == .Pair_Float || b.class == .Pair_Float {
+				interp_error(it, "%s: shift of a float pair", fn.name)
+				return {}, false
+			}
+			// Mirrors sel_pair_shift: the count is a one-word unsigned
+			// number (lowering diverts 2-word counts to lower_shift_pair),
+			// 0 is the identity and >= 128 saturates (zero, or the sign
+			// fill for an arithmetic right shift).
+			cnt := b.i
+			v := interp_pair_u128(a)
+			if cnt >= 128 {
+				if inst.kind == .Sar && i64(a.i2) < 0 {
+					return interp_reg_pair_u128(it, inst.type, ~u128(0)), true
+				}
+				return interp_reg_pair_u128(it, inst.type, 0), true
+			}
+			#partial switch inst.kind {
+			case .Shl:
+				return interp_reg_pair_u128(it, inst.type, v << cnt), true
+			case .Shr:
+				return interp_reg_pair_u128(it, inst.type, v >> cnt), true
+			case .Sar:
+				return interp_reg_pair_u128(it, inst.type, transmute(u128)(transmute(i128)v >> cnt)), true
+			}
+		}
+		if inst.kind == .Shl {
+			return reg_int(it, inst.type, a.i << (b.i & 63)), true
+		}
+		if inst.kind == .Shr {
+			return reg_int(it, inst.type, a.i >> (b.i & 63)), true
+		}
+		return reg_int(it, inst.type, u64(i64(a.i) >> (b.i & 63))), true
 	case .Neg:
-		return reg_int(it, inst.type, 0 - arg(values, args, 0).i), true
-	case .Not:
-		return reg_int(it, inst.type, ~arg(values, args, 0).i), true
-	case .Popcount:
-		v := arg(values, args, 0).i
-		bits := types.size_of(it.m.tt, fn.values[int(args[0])].type) * 8
-		if bits > 0 && bits < 64 {
-			v &= (u64(1) << u64(bits)) - 1
+		a := arg(values, args, 0)
+		if a.class == .Pair_Float {
+			// Complex128 negation: component-wise (sel_pair_neg).
+			return Reg{class = .Pair_Float, f = -a.f, f2 = -a.f2}, true
 		}
-		count := u64(0)
-		for v != 0 {
-			v &= v - 1
-			count += 1
+		if a.class == .Pair_Int {
+			return interp_reg_pair_u128(it, inst.type, 0 - interp_pair_u128(a)), true
+		}
+		return reg_int(it, inst.type, 0 - a.i), true
+	case .Not:
+		a := arg(values, args, 0)
+		if a.class == .Pair_Float {
+			interp_error(it, "%s: not of a float pair value", fn.name)
+			return {}, false
+		}
+		if a.class == .Pair_Int {
+			return interp_reg_pair(it, inst.type, ~a.i, ~a.i2), true
+		}
+		return reg_int(it, inst.type, ~a.i), true
+	case .Clz, .Ctz, .Popcount:
+		a := arg(values, args, 0)
+		if a.class == .Pair_Float {
+			interp_error(it, "%s: %v of a float pair value", fn.name, inst.kind)
+			return {}, false
+		}
+		// Counts are within the operand's bit width (128 for a pair);
+		// a zero operand counts at the width.
+		lo, hi, bits := interp_count_words(it, fn.values[int(args[0])].type, a)
+		count: u64
+		#partial switch inst.kind {
+		case .Clz:
+			n128 := hi != 0 ? count_leading_zeros64(hi) : 64 + count_leading_zeros64(lo)
+			count = n128 - u64(128 - bits)
+		case .Ctz:
+			if lo != 0 {
+				count = count_trailing_zeros64(lo)
+			} else if bits > 64 && hi != 0 {
+				count = 64 + count_trailing_zeros64(hi)
+			} else {
+				count = u64(bits)
+			}
+		case .Popcount:
+			count = count_ones64(lo) + count_ones64(hi)
 		}
 		return reg_int(it, inst.type, count), true
 	case .Byte_Swap:
-		v := arg(values, args, 0).i
+		a := arg(values, args, 0)
+		if a.class == .Pair_Float {
+			interp_error(it, "%s: byte swap of a float pair value", fn.name)
+			return {}, false
+		}
+		if a.class == .Pair_Int {
+			// Reverse the operand's bytes across both words (16 bytes
+			// for a 128-bit pair; sel_pair_byte_swap exchanges the words
+			// and byte-swaps each).
+			n := types.size_of(tt, inst.type)
+			res_lo, res_hi: u64
+			for i in 0 ..< n {
+				src := n - 1 - i
+				sw := src < 8 ? a.i : a.i2
+				sb := (sw >> u64((src % 8) * 8)) & 0xff
+				if i < 8 {
+					res_lo |= sb << u64(i * 8)
+				} else {
+					res_hi |= sb << u64((i - 8) * 8)
+				}
+			}
+			return interp_reg_pair(it, inst.type, res_lo, res_hi), true
+		}
+		v := a.i
 		bits := types.size_of(it.m.tt, inst.type) * 8
 		bytes := bits / 8
 		res := u64(0)
@@ -465,24 +602,57 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 			res = (res << 8) | ((v >> (8 * u64(i))) & 0xff)
 		}
 		return reg_int(it, inst.type, res), true
-	case .FAdd:
-		return reg_float(it, inst.type, arg(values, args, 0).f + arg(values, args, 1).f), true
-	case .FSub:
-		return reg_float(it, inst.type, arg(values, args, 0).f - arg(values, args, 1).f), true
-	case .FMul:
-		return reg_float(it, inst.type, arg(values, args, 0).f * arg(values, args, 1).f), true
-	case .FDiv:
-		return reg_float(it, inst.type, arg(values, args, 0).f / arg(values, args, 1).f), true
+	case .FAdd, .FSub, .FMul, .FDiv:
+		// Complex128 add/sub divert to component FAdd/FSub on scalar
+		// floats at lowering; a float op on a pair operand reaching the
+		// interpreter is declined (selection declines it too) instead of
+		// silently using the first component.
+		a := arg(values, args, 0)
+		b := arg(values, args, 1)
+		if interp_is_pair(a) || interp_is_pair(b) {
+			interp_error(it, "%s: float arithmetic on a 2-word value", fn.name)
+			return {}, false
+		}
+		fres: f64
+		#partial switch inst.kind {
+		case .FAdd: fres = a.f + b.f
+		case .FSub: fres = a.f - b.f
+		case .FMul: fres = a.f * b.f
+		case .FDiv: fres = a.f / b.f
+		}
+		return reg_float(it, inst.type, fres), true
 	case .FNeg:
-		return reg_float(it, inst.type, -arg(values, args, 0).f), true
+		a := arg(values, args, 0)
+		if a.class == .Pair_Float {
+			return Reg{class = .Pair_Float, f = -a.f, f2 = -a.f2}, true
+		}
+		if a.class == .Pair_Int {
+			interp_error(it, "%s: float negation of an integer pair value", fn.name)
+			return {}, false
+		}
+		return reg_float(it, inst.type, -a.f), true
 	case .Sqrt:
-		return reg_float(it, inst.type, math.sqrt(arg(values, args, 0).f)), true
+		a := arg(values, args, 0)
+		if interp_is_pair(a) {
+			interp_error(it, "%s: sqrt of a 2-word value", fn.name)
+			return {}, false
+		}
+		return reg_float(it, inst.type, math.sqrt(a.f)), true
 	case .ICmp:
 		av := arg(values, args, 0)
 		bv := arg(values, args, 1)
 		res: bool
 		if av.class == .Pair_Int {
 			res = interp_pair_icmp(Cmp_Pred(inst.op), av, bv, types.kind_of(tt, fn.values[int(args[0])].type) == .Bit_Set)
+			return Reg{class = .Int, i = res ? 1 : 0}, true
+		}
+		if av.class == .Pair_Float || bv.class == .Pair_Float {
+			// Selection compares a float pair's words as GP words; mirror
+			// it on the components' bit patterns (lowering diverts user
+			// complex compares to deep equality, so this is internal).
+			alo, ahi := interp_pair_words(av)
+			blo, bhi := interp_pair_words(bv)
+			res = interp_pair_icmp(Cmp_Pred(inst.op), Reg{class = .Pair_Int, i = alo, i2 = ahi}, Reg{class = .Pair_Int, i = blo, i2 = bhi}, false)
 			return Reg{class = .Int, i = res ? 1 : 0}, true
 		}
 		a := av.i
@@ -501,6 +671,10 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		}
 		return Reg{class = .Int, i = res ? 1 : 0}, true
 	case .FCmp:
+		if interp_is_pair(arg(values, args, 0)) || interp_is_pair(arg(values, args, 1)) {
+			interp_error(it, "%s: float comparison of a 2-word value", fn.name)
+			return {}, false
+		}
 		a := arg(values, args, 0).f
 		b := arg(values, args, 1).f
 		res: bool
@@ -522,20 +696,97 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		}
 		return arg(values, args, 2), true
 	case .Ext, .Trunc:
-		k := types.kind_of(tt, inst.type)
-		return reg_int(it, inst.type, arg(values, args, 0).i), true
-	case .SIToFP:
-		return reg_float(it, inst.type, f64(i64(arg(values, args, 0).i))), true
-	case .UIToFP:
-		return reg_float(it, inst.type, f64(arg(values, args, 0).i)), true
-	case .FPToSI:
-		v := i64(arg(values, args, 0).f)
-		return reg_int(it, inst.type, u64(v)), true
-	case .FPToUI:
-		v := u64(i64(arg(values, args, 0).f))
-		return reg_int(it, inst.type, v), true
+		src := arg(values, args, 0)
+		if inst.kind == .Ext {
+			// Widening to a 2-word integer: the high word is the source's
+			// sign extension (or its own high word for a 128->128 retype).
+			// Selection declines pair Ext/Trunc and lowering diverts user
+			// casts around them (Make_Pair / Pair_Lo), so this only fires
+			// for internal coercions.
+			if value_class(tt, inst.type) == .Pair_Int {
+				if src.class == .Pair_Int {
+					return interp_reg_pair(it, inst.type, src.i, src.i2), true
+				}
+				if src.class == .Pair_Float {
+					interp_error(it, "%s: extend of a float pair value", fn.name)
+					return {}, false
+				}
+				hi: u64
+				if inst.op & 1 != 0 && i64(src.i) < 0 {
+					hi = ~u64(0)
+				}
+				return interp_reg_pair(it, inst.type, src.i, hi), true
+			}
+			if src.class == .Pair_Float || value_class(tt, inst.type) == .Pair_Float {
+				interp_error(it, "%s: extend of a 2-word value", fn.name)
+				return {}, false
+			}
+		} else if src.class == .Pair_Float {
+			interp_error(it, "%s: truncate of a float pair value", fn.name)
+			return {}, false
+		}
+		// Truncating a pair to one word is its low word (Pair_Lo at
+		// lowering for user casts; the low-word Reg field here).
+		return reg_int(it, inst.type, src.i), true
+	case .SIToFP, .UIToFP:
+		src := arg(values, args, 0)
+		if src.class == .Pair_Float {
+			interp_error(it, "%s: conversion of a float pair value", fn.name)
+			return {}, false
+		}
+		if src.class == .Pair_Int {
+			// The host 128-bit conversion, cast at the destination
+			// precision (no f64->f32 double rounding): probed identical
+			// in the direct emitter and the oracle, correctly rounded.
+			if types.kind_of(tt, inst.type) == .F32 {
+				if inst.kind == .SIToFP {
+					return Reg{class = .Float, f = f64(f32(transmute(i128)interp_pair_u128(src)))}, true
+				}
+				return Reg{class = .Float, f = f64(f32(interp_pair_u128(src)))}, true
+			}
+			if inst.kind == .SIToFP {
+				return reg_float(it, inst.type, f64(transmute(i128)interp_pair_u128(src))), true
+			}
+			return reg_float(it, inst.type, f64(interp_pair_u128(src))), true
+		}
+		if inst.kind == .SIToFP {
+			return reg_float(it, inst.type, f64(i64(src.i))), true
+		}
+		return reg_float(it, inst.type, f64(src.i)), true
+	case .FPToSI, .FPToUI:
+		src := arg(values, args, 0)
+		if src.class == .Pair_Float {
+			interp_error(it, "%s: conversion of a float pair value", fn.name)
+			return {}, false
+		}
+		if value_class(tt, inst.type) == .Pair_Int {
+			// Host 128-bit conversion at the source precision: probed
+			// identical in the direct emitter and the oracle for every
+			// finite value and infinities (saturating). NaN is declined:
+			// the two compilers disagree there (the direct emitter keeps
+			// the cvttsd2si sentinel bits, the oracle saturates).
+			if src.f != src.f {
+				interp_error(it, "%s: float to 128-bit conversion of NaN", fn.name)
+				return {}, false
+			}
+			src32 := types.kind_of(tt, fn.values[int(args[0])].type) == .F32
+			if inst.kind == .FPToSI {
+				v: i128 = src32 ? i128(f32(src.f)) : i128(src.f)
+				return interp_reg_pair_u128(it, inst.type, transmute(u128)v), true
+			}
+			v: u128 = src32 ? u128(f32(src.f)) : u128(src.f)
+			return interp_reg_pair_u128(it, inst.type, v), true
+		}
+		if inst.kind == .FPToSI {
+			return reg_int(it, inst.type, u64(i64(src.f))), true
+		}
+		return reg_int(it, inst.type, u64(i64(src.f))), true
 	case .FPExt:
 		src := arg(values, args, 0)
+		if interp_is_pair(src) {
+			interp_error(it, "%s: float extension of a 2-word value", fn.name)
+			return {}, false
+		}
 		if src.class == .Int {
 			// f16 is the raw 16-bit pattern in an integer word (the only
 			// integer-class source of a float extension).
@@ -544,6 +795,10 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return reg_float(it, inst.type, src.f), true
 	case .FPTrunc:
 		src := arg(values, args, 0)
+		if interp_is_pair(src) {
+			interp_error(it, "%s: float truncation of a 2-word value", fn.name)
+			return {}, false
+		}
 		if types.kind_of(tt, inst.type) == .F16 {
 			return Reg{class = .Int, i = u64(types.f64_to_f16_bits(src.f))}, true
 		}
@@ -684,27 +939,35 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 			return {}, false
 		}
 		return {}, true
-	case .Atomic_RMW:
-		addr := arg(values, args, 0).i
-		val := arg(values, args, 1)
-		old, ok := interp_load(it, addr, inst.type)
-		if !ok {
+	case .Atomic_RMW, .Atomic_CAS:
+		// Lowering and selection both decline atomics on 2-word values;
+		// decline precisely instead of operating on the low word only.
+		if cls := value_class(tt, inst.type); cls == .Pair_Int || cls == .Pair_Float || cls == .Vec128 {
+			interp_error(it, "%s: atomic operation on a 2-word value", fn.name)
 			return {}, false
 		}
-		new := old
-		switch Atomic_RMW_Op(inst.op) {
-		case .Add: new.i = old.i + val.i
-		case .Sub: new.i = old.i - val.i
-		case .And: new.i = old.i & val.i
-		case .Or:  new.i = old.i | val.i
-		case .Xor: new.i = old.i ~ val.i
-		case .Xchg: new = val
+		if inst.kind == .Atomic_RMW {
+			addr := arg(values, args, 0).i
+			val := arg(values, args, 1)
+			old, ok := interp_load(it, addr, inst.type)
+			if !ok {
+				return {}, false
+			}
+			new := old
+			switch Atomic_RMW_Op(inst.op) {
+			case .Add: new.i = old.i + val.i
+			case .Sub: new.i = old.i - val.i
+			case .And: new.i = old.i & val.i
+			case .Or:  new.i = old.i | val.i
+			case .Xor: new.i = old.i ~ val.i
+			case .Xchg: new = val
+			}
+			if !interp_store(it, addr, inst.type, new) {
+				return {}, false
+			}
+			return old, true
 		}
-		if !interp_store(it, addr, inst.type, new) {
-			return {}, false
-		}
-		return old, true
-	case .Atomic_CAS:
+		// Atomic_CAS (the RMW shape returned above).
 		addr := arg(values, args, 0).i
 		expected := arg(values, args, 1)
 		new := arg(values, args, 2)
@@ -926,6 +1189,99 @@ interp_const_str :: proc(it: ^Interp, inst: ^Inst) -> Reg {
 		return Reg{class = .Pair_Int, i = addr, i2 = u64(len(inst.bytes) / esize)}
 	}
 	return Reg{class = cls, i = addr}
+}
+
+// interp_is_pair reports whether a register holds a 2-word value.
+@(private)
+interp_is_pair :: proc(r: Reg) -> bool {
+	return r.class == .Pair_Int || r.class == .Pair_Float
+}
+
+// interp_pair_u128 combines a Pair_Int register's words into one 128-bit
+// integer (low word in Reg.i, high word in Reg.i2).
+@(private)
+interp_pair_u128 :: proc(r: Reg) -> u128 {
+	return u128(r.i2) << 64 | u128(r.i)
+}
+
+// interp_pair_words returns the two machine words of a 2-word register:
+// the GP words of a Pair_Int, the bit patterns of a Pair_Float's
+// components. A one-word register's high word reads as zero.
+@(private)
+interp_pair_words :: proc(r: Reg) -> (lo, hi: u64) {
+	if r.class == .Pair_Float {
+		return transmute(u64)r.f, transmute(u64)r.f2
+	}
+	return r.i, r.i2
+}
+
+// interp_reg_pair builds a 2-word result of `type_id`'s class from two
+// words, masking a narrow (9..15-byte) bit set's high word to its exact
+// tail bits.
+@(private)
+interp_reg_pair :: proc(it: ^Interp, type_id: types.ID, lo, hi_in: u64) -> Reg {
+	tt := it.m.tt
+	hi := hi_in
+	if value_class(tt, type_id) == .Pair_Float {
+		return Reg{class = .Pair_Float, f = transmute(f64)lo, f2 = transmute(f64)hi}
+	}
+	if types.kind_of(tt, type_id) == .Bit_Set {
+		if size := types.size_of(tt, type_id); size > 8 && size < 16 {
+			hi &= (u64(1) << u64((size - 8) * 8)) - 1
+		}
+	}
+	return Reg{class = .Pair_Int, i = lo, i2 = hi}
+}
+
+@(private)
+interp_reg_pair_u128 :: proc(it: ^Interp, type_id: types.ID, v: u128) -> Reg {
+	return interp_reg_pair(it, type_id, u64(v), u64(v >> 64))
+}
+
+@(private)
+count_leading_zeros64 :: proc(v: u64) -> u64 {
+	n := u64(0)
+	for n < 64 && (v >> (63 - n)) & 1 == 0 {
+		n += 1
+	}
+	return n
+}
+
+@(private)
+count_trailing_zeros64 :: proc(v: u64) -> u64 {
+	n := u64(0)
+	for n < 64 && (v >> n) & 1 == 0 {
+		n += 1
+	}
+	return n
+}
+
+@(private)
+count_ones64 :: proc(v_in: u64) -> u64 {
+	v := v_in
+	n := u64(0)
+	for v != 0 {
+		v &= v - 1
+		n += 1
+	}
+	return n
+}
+
+// interp_count_words returns an operand's words masked to its bit width
+// (the operand type's storage width: 128 for a pair, at most 64 for a
+// scalar) together with that width, for the count builtins.
+@(private)
+interp_count_words :: proc(it: ^Interp, operand_type: types.ID, r: Reg) -> (lo, hi: u64, bits: int) {
+	tt := it.m.tt
+	bits = types.size_of(tt, operand_type) * 8
+	lo, hi = interp_pair_words(r)
+	if bits < 64 {
+		lo &= (u64(1) << u64(bits)) - 1
+		hi = 0
+	} else if bits > 64 && bits < 128 {
+		hi &= (u64(1) << u64(bits - 64)) - 1
+	}
+	return
 }
 
 @(private)

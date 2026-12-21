@@ -3735,10 +3735,10 @@ main :: proc() -> int {
 		// 128-bit shifts by a 2-word (u128) count: the count is one unsigned
 		// 128-bit number, so a nonzero high word saturates (0, or the sign
 		// fill for a signed right shift) even when the low word is small.
-		// The negative i128 operand is a typed constant: a unary-minus
-		// literal lowers to a scalar IR Sub on pair values, which the
-		// interpreter executes on the low word only (a pre-existing interp
-		// limitation), while a constant materializes as a word pair.
+		// The negative i128 operand is a typed constant, which materializes
+		// as a word pair. (Scalar pair ops execute word-wise in the
+		// interpreter since M8.145; the natural runtime forms are covered
+		// by pair_scalar_ops.)
 		"pair_shift_wide_count",
 		`package main
 Y :: i128(-0x1000000000000000_0000000000000001)
@@ -3752,9 +3752,9 @@ shra_i :: #force_no_inline proc(a: i128, n: u128) -> i128 { x := a; x >>= n; ret
 main :: proc() -> int {
 	x := u128(0x123456789abcdef0_fedcba9876543210)
 	y: i128 = Y
-	// Hex literals, not (1 << 64) | 5: a pair '|' lowers to one scalar IR
-	// Or on pair values, which the interpreter executes on the low word
-	// only (a pre-existing interp limitation; compiled paths are correct).
+	// Hex literals form the counts here (the M8.141 repro shape); the
+	// natural (1 << 64) | 5 runtime form is covered by pair_scalar_ops
+	// since the interpreter executes pair scalar ops word-wise (M8.145).
 	w: u128 = 0x1_0000_0000_0000_0005
 	w64: u128 = 0x1_0000_0000_0000_0000
 	w63: u128 = 0x1_0000_0000_0000_003f
@@ -3795,6 +3795,102 @@ main :: proc() -> int {
 }`,
 		42,
 	},
+	{
+		// Scalar IR ops on 2-word (Pair_Int) values: `lower_binary` emits one
+		// scalar Add/Sub/And/Or/Xor on the pair for u128/i128 (shifts, mul and
+		// div/rem are diverted to word sequences), negation of an i128 pair,
+		// and abs through a scalar Neg. The interpreter executes those ops
+		// word-wise (M8.145) instead of on the low word only. Every shape
+		// here also SSA-emits with zero fallbacks (the compiled-differential
+		// harness below asserts it): `&~` on a pair, the count builtins on a
+		// pair and float<->pair conversions decline in selection, so those
+		// live in test_interp_pair_scalar_ops instead.
+		"pair_scalar_ops",
+		`package main
+add_u :: #force_no_inline proc(a, b: u128) -> u128 { return a + b }
+sub_u :: #force_no_inline proc(a, b: u128) -> u128 { return a - b }
+or_u :: #force_no_inline proc(a, b: u128) -> u128 { return a | b }
+and_u :: #force_no_inline proc(a, b: u128) -> u128 { return a & b }
+xor_u :: #force_no_inline proc(a, b: u128) -> u128 { return a ~ b }
+neg_i :: #force_no_inline proc(a: i128) -> i128 { return -a }
+abs_i :: #force_no_inline proc(a: i128) -> i128 { return abs(a) }
+lt_i :: #force_no_inline proc(a, b: i128) -> bool { return a < b }
+gt_u :: #force_no_inline proc(a, b: u128) -> bool { return a > b }
+shl_u :: #force_no_inline proc(a: u128, n: u128) -> u128 { return a << n }
+shr_i :: #force_no_inline proc(a: i128, n: u128) -> i128 { return a >> n }
+wide_count :: #force_no_inline proc(t: u128) -> u128 { return (t << 64) | 5 }
+neg_count :: #force_no_inline proc(t: u128) -> u128 { return 0 - t }
+min_i :: #force_no_inline proc(a: i128) -> i128 { return a << 127 }
+mk_c :: #force_no_inline proc(r, im: f64) -> complex128 { return complex(r, im) }
+neg_c :: #force_no_inline proc(z: complex128) -> complex128 { return -z }
+swap_u :: #force_no_inline proc(a: u128) -> u128 { return byte_swap(a) }
+main :: proc() -> int {
+	x := u128(0x123456789abcdef0_fedcba9876543210)
+	y := u128(0xfedcba9876543210_0123456789abcdef)
+	if add_u(x, y) != 0x1111111111111100ffffffffffffffff { return 1 }
+	if sub_u(x, y) != 0x13579be02468ace0fdb97530eca86421 { return 2 }
+	if sub_u(y, x) != 0xeca8641fdb97531f02468acf13579bdf { return 3 }
+	if or_u(x, y) != 0xfefcfef8fefcfef0ffffffffffffffff { return 4 }
+	if and_u(x, y) != 0x12141218121412100000000000000000 { return 5 }
+	if xor_u(x, y) != 0xece8ece0ece8ece0ffffffffffffffff { return 6 }
+	a: i128 = -0x123456789abcdef0_fedcba9876543210
+	if neg_i(a) != 0x123456789abcdef0_fedcba9876543210 { return 7 }
+	if neg_i(neg_i(a)) != a { return 8 }
+	m := min_i(1)
+	if neg_i(m) != m { return 9 }
+	if abs_i(a) != -a { return 10 }
+	if abs_i(m) != m { return 11 }
+	if !lt_i(-5, 3) { return 12 }
+	if !lt_i(0x0000000000000001_ffffffffffffffff, 0x0000000000000002_0000000000000000) { return 13 }
+	if !lt_i(0x0000000000000001_0000000000000000, 0x0000000000000001_0000000000000001) { return 14 }
+	if lt_i(0x0000000000000001_0000000000000001, 0x0000000000000001_0000000000000000) { return 15 }
+	if !gt_u(0xffffffffffffffff_0000000000000000, 0x7fffffffffffffff_ffffffffffffffff) { return 16 }
+	if !gt_u(0x0000000000000001_0000000000000000, 0x0000000000000000_ffffffffffffffff) { return 17 }
+	if shl_u(x, wide_count(1)) != 0 { return 18 }
+	if shl_u(x, wide_count(0)) != 0x468acf13579bde1fdb97530eca864200 { return 19 }
+	if shl_u(x, neg_count(1)) != 0 { return 20 }
+	if shr_i(a, wide_count(1)) != -1 { return 21 }
+	if shr_i(a, 127) != -1 { return 22 }
+	z := neg_c(mk_c(3, 4))
+	if real(z) != -3 { return 23 }
+	if imag(z) != -4 { return 24 }
+	if swap_u(x) != 0x1032547698badcfef0debc9a78563412 { return 25 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Scalar count builtins through the interpreter (Clz/Ctz were
+		// unsupported instructions there): counts are within the operand
+		// width, zero counts at the width.
+		"count_zeros_interp",
+		`package main
+clz64 :: #force_no_inline proc(x: u64) -> int { return count_leading_zeros(x) }
+clz32 :: #force_no_inline proc(x: u32) -> int { return int(count_leading_zeros(x)) }
+clz8 :: #force_no_inline proc(x: u8) -> int { return int(count_leading_zeros(x)) }
+ctz64 :: #force_no_inline proc(x: u64) -> int { return count_trailing_zeros(x) }
+ctz16 :: #force_no_inline proc(x: u16) -> int { return int(count_trailing_zeros(x)) }
+co64 :: #force_no_inline proc(x: u64) -> int { return int(count_ones(x)) }
+co8 :: #force_no_inline proc(x: u8) -> int { return int(count_ones(x)) }
+main :: proc() -> int {
+	if clz64(1) != 63 { return 1 }
+	if clz64(0) != 64 { return 2 }
+	if clz64(0x8000000000000000) != 0 { return 3 }
+	if clz32(1) != 31 { return 4 }
+	if clz32(0) != 32 { return 5 }
+	if clz8(1) != 7 { return 6 }
+	if clz8(0) != 8 { return 7 }
+	if ctz64(0x80) != 7 { return 8 }
+	if ctz64(0) != 64 { return 9 }
+	if ctz16(0x8000) != 15 { return 10 }
+	if ctz16(0) != 16 { return 11 }
+	if co64(0xff00ff00ff00ff00) != 32 { return 12 }
+	if co64(0) != 0 { return 13 }
+	if co8(0b10110111) != 6 { return 14 }
+	return 42
+}`,
+		42,
+	},
 }
 
 @(test)
@@ -3805,6 +3901,100 @@ test_interp_scalar_cases :: proc(t: ^testing.T) {
 			continue
 		}
 		testing.expectf(t, got & 0xff == c.exit & 0xff, "%s: interpreted %d, want %d", c.name, got, c.exit)
+	}
+}
+
+// test_interp_pair_scalar_ops covers pair scalar-op shapes the interpreter
+// executes (M8.145) but selection does not emit yet, so they cannot join
+// INTERP_CASES (whose compiled-differential harness asserts zero SSA
+// fallbacks): `&~` on a pair (scalar Not + And; selection declines the Not),
+// the count builtins on a u128 (selection declines the pair Clz/Ctz/Popcount),
+// and float conversions to/from a pair (selection declines those too).
+// Expected values are the direct emitter's (probed identical to the oracle
+// on every value here except NaN inputs, which the interpreter declines).
+@(test)
+test_interp_pair_scalar_ops :: proc(t: ^testing.T) {
+	cases := []struct {
+		name: string,
+		text: string,
+	}{
+		{
+			"pair_andnot",
+			`package main
+andnot_u :: #force_no_inline proc(a, b: u128) -> u128 { return a &~ b }
+andnot_min :: #force_no_inline proc(a: i128) -> i128 { m := a << 127; return i128(-1) &~ m }
+main :: proc() -> int {
+	x := u128(0x123456789abcdef0_fedcba9876543210)
+	y := u128(0xfedcba9876543210_0123456789abcdef)
+	if andnot_u(x, y) != 0x20446088a8cce0fedcba9876543210 { return 1 }
+	if andnot_min(1) != 0x7fffffffffffffff_ffffffffffffffff { return 2 }
+	return 42
+}`,
+		},
+		{
+			"pair_counts",
+			`package main
+clz :: #force_no_inline proc(x: u128) -> int { return int(count_leading_zeros(x)) }
+ctz :: #force_no_inline proc(x: u128) -> int { return int(count_trailing_zeros(x)) }
+co :: #force_no_inline proc(x: u128) -> int { return int(count_ones(x)) }
+main :: proc() -> int {
+	x := u128(0x123456789abcdef0_fedcba9876543210)
+	if clz(0) != 128 { return 1 }
+	if ctz(0) != 128 { return 2 }
+	if co(0) != 0 { return 3 }
+	if clz(x) != 3 { return 4 }
+	if ctz(x) != 4 { return 5 }
+	if co(x) != 64 { return 6 }
+	if clz(1) != 127 { return 7 }
+	if ctz(1) != 0 { return 8 }
+	if clz(0x8000000000000000_0000000000000000) != 0 { return 9 }
+	if ctz(0x8000000000000000_0000000000000000) != 127 { return 10 }
+	if co(0x8000000000000000_0000000000000001) != 2 { return 11 }
+	return 42
+}`,
+		},
+		{
+			"pair_float_conv",
+			`package main
+u2f64 :: #force_no_inline proc(a: u128) -> u64 { return transmute(u64)f64(a) }
+u2f32 :: #force_no_inline proc(a: u128) -> u32 { return transmute(u32)f32(a) }
+i2f64 :: #force_no_inline proc(a: i128) -> u64 { return transmute(u64)f64(a) }
+i2f32 :: #force_no_inline proc(a: i128) -> u32 { return transmute(u32)f32(a) }
+f2u :: #force_no_inline proc(v: f64) -> u128 { return u128(v) }
+f2i :: #force_no_inline proc(v: f64) -> i128 { return i128(v) }
+f2u32 :: #force_no_inline proc(v: f32) -> u128 { return u128(v) }
+f2i32 :: #force_no_inline proc(v: f32) -> i128 { return i128(v) }
+main :: proc() -> int {
+	maxu := u128(0xffffffffffffffff_ffffffffffffffff)
+	if u2f64(maxu) != 0x47f0000000000000 { return 1 }
+	if u2f32(maxu) != 0x7f800000 { return 2 }
+	tie_lo := (u128(1) << 64) | (u128(1) << 10)
+	if u2f64(tie_lo) != 0x43f0000000000000 { return 3 }
+	tie_hi := (u128(1) << 64) | (3 << 10)
+	if u2f64(tie_hi) != 0x43f0000000000001 { return 4 }
+	m: i128 = i128(1) << 127
+	if i2f64(m) != 0xc7e0000000000000 { return 5 }
+	if i2f32(m) != 0xff000000 { return 6 }
+	if i2f64(-0x1_0000000000000001) != 0xc3f0000000000000 { return 7 }
+	if u64(f2u(-0.5)) != 0 || u64(f2u(-0.5) >> 64) != 0 { return 8 }
+	if u64(f2u(1e300)) != 0xffffffffffffffff || u64(f2u(1e300) >> 64) != 0xffffffffffffffff { return 9 }
+	if u64(f2i(-0.5)) != 0 || u64(f2i(-0.5) >> 64) != 0 { return 10 }
+	if u64(f2i(-1.5)) != 0xffffffffffffffff || u64(f2i(-1.5) >> 64) != 0xffffffffffffffff { return 10 }
+	if u64(f2i(1e300)) != 0xffffffffffffffff || u64(f2i(1e300) >> 64) != 0x7fffffffffffffff { return 11 }
+	if u64(f2i(-1e300)) != 0 || u64(f2i(-1e300) >> 64) != 0x8000000000000000 { return 12 }
+	v32: f32 = 1e30
+	if u64(f2u32(v32)) != 0 || u64(f2u32(v32) >> 64) != 0x0000000c9f2ca000 { return 13 }
+	if u64(f2i32(-v32)) != 0 || u64(f2i32(-v32) >> 64) != 0xfffffff360d36000 { return 14 }
+	return 42
+}`,
+		},
+	}
+	for c in cases {
+		got, ok := interp_source(t, c.name, c.text)
+		if !ok {
+			continue
+		}
+		testing.expectf(t, got & 0xff == 42, "%s: interpreted %d, want 42", c.name, got)
 	}
 }
 
