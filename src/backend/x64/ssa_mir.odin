@@ -124,7 +124,8 @@ M_Op :: enum u8 {
 	// Calls and returns.
 	Call,    // imm = callee procedure index
 	Call_Indirect, // a = callee address register (moved there by a parallel group)
-	// Helper_Call: call to a shared backend helper (imm = memcmp_key). The
+	// Helper_Call: call to a shared backend helper (imm = memcmp_key for a
+	// memcmp helper, or deep_eq_key for a per-type equality helper). The
 	// arguments were moved into RDI/RSI/RDX/RCX by a parallel group and the
 	// result is in RAX; like Call it is a call-clobber point for allocation.
 	Helper_Call,
@@ -245,6 +246,15 @@ m_imm :: proc(v: i64) -> M_Operand { return M_Operand{kind = .Imm, imm = v} }
 // key the encoder records in a Memcmp_Fixup: one shared helper per key.
 memcmp_key :: proc(unit: int, mode: ir.Mem_Cmp_Mode) -> int {
 	return unit + 256 * int(mode)
+}
+
+// deep_eq_key packs a compared type id into the Helper_Call class key for a
+// per-type equality helper call (ensure_type_equal): negative, so it can
+// never collide with a memcmp_key (always >= 0). The encoder records these
+// in Module_Builder.deep_eq_pending, converted to helper calls in
+// finish_module like the direct emitter's cyclic cut-overs.
+deep_eq_key :: proc(tid: int) -> int {
+	return -1 - tid
 }
 
 // --- MIR helpers ---

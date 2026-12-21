@@ -743,6 +743,17 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 				break
 			}
 		}
+	case .Deep_Eq:
+		if !need_args(errs, ctx, len(args), 2) { return }
+		if value_class(tt, inst.type) != .Int {
+			verr(errs, "%s: result must be a one-word integer", ctx)
+		}
+		for a in args {
+			if value_class(tt, arg_type(fn, a)) != .Int {
+				verr(errs, "%s: operands must be one-word integer addresses", ctx)
+				break
+			}
+		}
 	case .Call:
 		if len(args) < 1 {
 			verr(errs, "%s: missing callee operand", ctx)

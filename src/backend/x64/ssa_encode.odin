@@ -2099,10 +2099,17 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		call_r64(e, Reg(u8(inst.a.id)))
 
 	case .Helper_Call:
-		// Call to a shared memcmp helper emitted in finish_module (one per
-		// class key); the displacement is patched there like a hasher call.
+		// Call to a shared helper emitted in finish_module: a memcmp helper
+		// (one per class key, displacement patched there like a hasher
+		// call), or — for a negative deep_eq_key — a per-type equality
+		// helper, recorded in deep_eq_pending and materialized by
+		// ensure_type_equal there, like the direct emitter's cut-overs.
 		off := call_rel32(e)
-		append(&s.m.memcmp_fixups, Memcmp_Fixup{disp_offset = off, key = int(inst.imm)})
+		if inst.imm < 0 {
+			append(&s.m.deep_eq_pending, Deep_Eq_Pending{disp_offset = off, tid = types.ID(-1 - int(inst.imm))})
+		} else {
+			append(&s.m.memcmp_fixups, Memcmp_Fixup{disp_offset = off, key = int(inst.imm)})
+		}
 
 	case .Syscall:
 		syscall(e)

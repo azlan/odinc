@@ -162,6 +162,16 @@ Inst_Kind :: enum u8 {
 	// args = a_ptr, b_ptr, a_len, b_len (lengths in units); size = unit size
 	// in bytes (1, 2, 4 or 8); op = Mem_Cmp_Mode. Result (INT) is -1, 0 or 1.
 	Mem_Cmp,
+
+	// Deep equality of two objects at addresses, lowered to one call to the
+	// per-type equality helper (`ensure_type_equal` in the x64 backend).
+	// args = lhs_addr, rhs_addr; int_value = the compared type (a types.ID).
+	// Result (INT) is 1 when equal and 0 otherwise. Lowering emits this only
+	// where the inline deep-equality expansion cannot terminate (a type
+	// already on its expansion path - a cyclic type graph - or past its
+	// depth cap) and for dynamic-array fields, whose header word layout the
+	// element-wise helper already handles.
+	Deep_Eq,
 }
 
 // Mem_Cmp_Mode selects the sequence semantics of a Mem_Cmp result.
@@ -648,6 +658,13 @@ vec_select :: proc(b: ^Builder, type: types.ID, mask, x, y: Value_ID) -> Value_I
 mem_cmp :: proc(b: ^Builder, mode: Mem_Cmp_Mode, unit: int, a_ptr, b_ptr, a_len, b_len: Value_ID) -> Value_ID {
 	start, n := push_operands(b, []Value_ID{a_ptr, b_ptr, a_len, b_len})
 	return append_inst(b, Inst{kind = .Mem_Cmp, type = types.INT, op = u8(mode), size = i64(unit), args_start = start, args_len = n})
+}
+
+// deep_eq compares the objects at two addresses by their type's deep-equality
+// semantics and yields 1 (equal) or 0 (INT).
+deep_eq :: proc(b: ^Builder, tid: types.ID, lhs_addr, rhs_addr: Value_ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{lhs_addr, rhs_addr})
+	return append_inst(b, Inst{kind = .Deep_Eq, type = types.INT, int_value = u64(tid), args_start = start, args_len = n})
 }
 
 // vec_reduce reduces a vector to one lane (the result type is the lane type).

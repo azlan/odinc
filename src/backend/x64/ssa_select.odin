@@ -1494,6 +1494,8 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 
 	case .Mem_Cmp:
 		sel_mem_cmp(s, inst)
+	case .Deep_Eq:
+		sel_deep_eq(s, inst)
 	case .Call:
 		sel_call(s, inst)
 
@@ -1613,6 +1615,31 @@ sel_llvm_pclmulqdq :: proc(s: ^Sel, inst: ^ir.Inst, args: []ir.Value_ID, callee_
 	}
 	m_emit(s.mir, M_Instr{op = .Vec_Pclmulqdq, type = inst.type, dst = m_vreg(v), a = m_vreg(a), b = m_vreg(b), imm = i64(imm)})
 	return true
+}
+// sel_deep_eq selects a Deep_Eq to one parallel move of the two object
+// addresses into the per-type equality helper's argument registers (RDI,
+// RSI), a Helper_Call keyed by the compared type id, and the 1/0 result
+// move out of RAX — the shared-helper shape of M8.127, with the helper ABI
+// (lhs_addr, rhs_addr) -> bool of ensure_type_equal.
+@(private)
+sel_deep_eq :: proc(s: ^Sel, inst: ^ir.Inst) {
+	args := ir.inst_args(s.fn, inst)
+	if len(args) != 2 {
+		sel_fail(s, "deep_eq without two operands")
+		return
+	}
+	v := sel_vreg(s, inst.result)
+	s.mir.next_par += 1
+	par := s.mir.next_par
+	for i in 0 ..< 2 {
+		av := sel_vreg(s, args[i])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_gp(ARG_REGS[i]), a = m_vreg(av), par = par})
+	}
+	m_emit(s.mir, M_Instr{op = .Helper_Call, imm = i64(deep_eq_key(int(inst.int_value)))})
+	m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(v), a = m_gp(.RAX)})
 }
 
 sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
