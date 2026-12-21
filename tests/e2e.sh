@@ -11066,6 +11066,165 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Deferred statements run with the context captured at the defer statement:
+# a later context.allocator switch in the same scope must not change what
+# the deferred delete frees through (found via the OLS test suite, where
+# every session test leaked its builtin-path clone).
+build_and_run defer_context_capture 42 'package main
+import "core:mem"
+import "core:mem/virtual"
+import "core:strings"
+arena: virtual.Arena
+setup_like :: proc() -> bool {
+	s := strings.clone("0123456789012345678901234567890123456789012")
+	defer delete(s)
+	context.allocator = virtual.arena_allocator(&arena)
+	return true
+}
+main :: proc() -> int {
+	_ = virtual.arena_init_growing(&arena)
+	ta: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&ta, context.allocator)
+	defer mem.tracking_allocator_destroy(&ta)
+	context.allocator = mem.tracking_allocator(&ta)
+	if !setup_like() { return 1 }
+	if len(ta.allocation_map) != 0 { return 2 }
+	return 42
+}'
+
+build_and_run_ssa defer_context_capture 42 'package main
+import "core:mem"
+import "core:mem/virtual"
+import "core:strings"
+arena: virtual.Arena
+setup_like :: proc() -> bool {
+	s := strings.clone("0123456789012345678901234567890123456789012")
+	defer delete(s)
+	context.allocator = virtual.arena_allocator(&arena)
+	return true
+}
+main :: proc() -> int {
+	_ = virtual.arena_init_growing(&arena)
+	ta: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&ta, context.allocator)
+	defer mem.tracking_allocator_destroy(&ta)
+	context.allocator = mem.tracking_allocator(&ta)
+	if !setup_like() { return 1 }
+	if len(ta.allocation_map) != 0 { return 2 }
+	return 42
+}'
+
+# make(map, capacity) reserves the bucket block (make_map_cap): the map is
+# non-nil afterwards and `fields == nil` guards after a make stay false,
+# so builders that lazily create sub-maps do not reset them on re-entry.
+build_and_run make_map_capacity_non_nil 42 'package main
+Pkg :: struct { syms: map[string]int, doc: map[string]string }
+get :: proc(m: ^map[string]Pkg, name: string) -> ^Pkg {
+	pkg := &m[name]
+	if pkg == nil || pkg.syms == nil {
+		m[name] = {}
+		pkg = &m[name]
+		pkg.syms = make(map[string]int, 100)
+		pkg.doc = make(map[string]string, 16)
+	}
+	return pkg
+}
+main :: proc() -> int {
+	empty := make(map[string]int)
+	if empty != nil { return 1 }
+	sized := make(map[string]int, 16)
+	if sized == nil { return 2 }
+	outer := make(map[string]Pkg, 16)
+	p1 := get(&outer, "x")
+	p1.doc["d"] = "v"
+	p1.syms["s"] = 1
+	p2 := get(&outer, "x")
+	if len(p2.doc) != 1 { return 3 }
+	if len(p2.syms) != 1 { return 4 }
+	delete(p2.syms)
+	delete(p2.doc)
+	delete(outer)
+	return 42
+}'
+
+build_and_run_ssa make_map_capacity_non_nil 42 'package main
+Pkg :: struct { syms: map[string]int, doc: map[string]string }
+get :: proc(m: ^map[string]Pkg, name: string) -> ^Pkg {
+	pkg := &m[name]
+	if pkg == nil || pkg.syms == nil {
+		m[name] = {}
+		pkg = &m[name]
+		pkg.syms = make(map[string]int, 100)
+		pkg.doc = make(map[string]string, 16)
+	}
+	return pkg
+}
+main :: proc() -> int {
+	empty := make(map[string]int)
+	if empty != nil { return 1 }
+	sized := make(map[string]int, 16)
+	if sized == nil { return 2 }
+	outer := make(map[string]Pkg, 16)
+	p1 := get(&outer, "x")
+	p1.doc["d"] = "v"
+	p1.syms["s"] = 1
+	p2 := get(&outer, "x")
+	if len(p2.doc) != 1 { return 3 }
+	if len(p2.syms) != 1 { return 4 }
+	delete(p2.syms)
+	delete(p2.doc)
+	delete(outer)
+	return 42
+}'
+
+# `**` expand_values unpacks a struct/array operand into its fields in
+# multi-assignment, call arguments and returns.
+build_and_run expand_values 42 'package main
+Position :: struct { line, character: int }
+Range :: struct { start, end: Position }
+sum2 :: proc(a, b: Position) -> int { return a.line + a.character + b.line + b.character }
+ret_expand :: proc(r: Range) -> (Position, Position) { return **r }
+main :: proc() -> int {
+	r := Range{{1, 2}, {3, 4}}
+	if sum2(**r) != 10 { return 1 }
+	a, b := **r
+	if a != Position{1, 2} || b != Position{3, 4} { return 2 }
+	arr := [2]Position{{5, 6}, {7, 8}}
+	c, d := **arr
+	if c.line != 5 || d.character != 8 { return 3 }
+	if sum2(**arr) != 26 { return 4 }
+	e, f := ret_expand(r)
+	if e.line != 1 || f.line != 3 { return 5 }
+	return 42
+}'
+
+build_and_run_ssa expand_values 42 'package main
+Position :: struct { line, character: int }
+Range :: struct { start, end: Position }
+sum2 :: proc(a, b: Position) -> int { return a.line + a.character + b.line + b.character }
+ret_expand :: proc(r: Range) -> (Position, Position) { return **r }
+main :: proc() -> int {
+	r := Range{{1, 2}, {3, 4}}
+	if sum2(**r) != 10 { return 1 }
+	a, b := **r
+	if a != Position{1, 2} || b != Position{3, 4} { return 2 }
+	arr := [2]Position{{5, 6}, {7, 8}}
+	c, d := **arr
+	if c.line != 5 || d.character != 8 { return 3 }
+	if sum2(**arr) != 26 { return 4 }
+	e, f := ret_expand(r)
+	if e.line != 1 || f.line != 3 { return 5 }
+	return 42
+}'
+
+expect_reject expand_values_single_value "expand_values" 'package main
+P :: struct { x, y: int }
+main :: proc() {
+	p := P{1, 2}
+	x := **p
+	_ = x
+}'
+
 build_and_run min_max_builtins 42 'package main
 main :: proc() -> int {
 	if min(3, 1, 2) != 1 { return 1 }
