@@ -9081,9 +9081,9 @@ and runs `emit_complex_binary`'s complex64 formulas:
 - div: the naive formula `((ar*br + ai*bi)/d, (ai*br - ar*bi)/d)`,
   `d = br*br + bi*bi`, all f32 with one final narrowing (not a scaled
   algorithm). SSA == direct on the whole fuzz corpus below; the
-  oracle diverges on 53 signed-zero imag results (exact-zero
-  numerator over a negative... over its denominator sign), documented
-  divergence, SSA keeps the direct formula.
+  oracle diverges on 53 cases where the imag component is an exact
+  zero: the oracle returns -0, direct/SSA +0. Documented divergence,
+  SSA keeps the direct formula.
 - mul: `(ar*br - ai*bi, ar*bi + ai*br)` with every product, sum and
   difference narrowed to f16 (`complex_component_op` per step) - the
   oracle's scalar-f16-op semantics. The direct emitter instead keeps
