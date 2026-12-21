@@ -128,9 +128,17 @@ interp_init_global :: proc(it: ^Interp, g: ^checked.Global, addr: u64) {
 	}
 	if is_float_scalar(k) {
 		if k == .F32 {
-			_ = mem_write_int(it, addr, 4, u64(transmute(u32)f32(g.float_value)))
+			bits := u64(transmute(u32)f32(g.float_value))
+			if interp_endian_be(tt, g.type) {
+				bits = byte_swap(bits, 4)
+			}
+			_ = mem_write_int(it, addr, 4, bits)
 		} else {
-			_ = mem_write_int(it, addr, 8, transmute(u64)g.float_value)
+			bits := transmute(u64)g.float_value
+			if interp_endian_be(tt, g.type) {
+				bits = byte_swap(bits, 8)
+			}
+			_ = mem_write_int(it, addr, 8, bits)
 		}
 		return
 	}
@@ -143,7 +151,7 @@ interp_init_global :: proc(it: ^Interp, g: ^checked.Global, addr: u64) {
 	}
 	if size <= 8 {
 		v := g.int_value
-		if types.info_of(tt, g.type).endian == 2 {
+		if interp_endian_be(tt, g.type) {
 			v = byte_swap(v, size)
 		}
 		_ = mem_write_int(it, addr, size, v)
@@ -1649,6 +1657,18 @@ interp_deep_eq_at :: proc(it: ^Interp, ty: types.ID, a, b: u64, depth: int) -> (
 	return interp_bytes_eq(it, a, b, size)
 }
 
+// interp_endian_be reports whether values of type_id use big-endian
+// memory order (a bit set takes its underlying type's endianness, like
+// the direct emitter's effective_endian).
+@(private)
+interp_endian_be :: proc(tt: ^types.Table, type_id: types.ID) -> bool {
+	info := types.info_of(tt, type_id)
+	if info.kind == .Bit_Set && info.key_elem != types.INVALID {
+		return types.info_of(tt, info.key_elem).endian == 2
+	}
+	return info.endian == 2
+}
+
 @(private)
 interp_load :: proc(it: ^Interp, addr: u64, type_id: types.ID) -> (r: Reg, ok: bool) {
 	tt := it.m.tt
@@ -1689,9 +1709,14 @@ interp_load :: proc(it: ^Interp, addr: u64, type_id: types.ID) -> (r: Reg, ok: b
 			}
 			hi = h
 		}
-		if types.info_of(tt, type_id).endian == 2 {
-			lo = byte_swap(lo, 8)
-			hi = byte_swap(hi, 8)
+		if interp_endian_be(tt, type_id) {
+			if size == 16 {
+				// Big-endian pair: the high word's bytes come first.
+				lo, hi = byte_swap(hi, 8), byte_swap(lo, 8)
+			} else {
+				lo = byte_swap(lo, 8)
+				hi = byte_swap(hi, 8)
+			}
 		}
 		if cls == .Pair_Float {
 			return Reg{class = .Pair_Float, f = transmute(f64)lo, f2 = transmute(f64)hi}, true
@@ -1704,6 +1729,9 @@ interp_load :: proc(it: ^Interp, addr: u64, type_id: types.ID) -> (r: Reg, ok: b
 		if !read_ok {
 			return {}, false
 		}
+		if interp_endian_be(tt, type_id) {
+			v = byte_swap(v, 4)
+		}
 		return Reg{class = .Float, f = f64(transmute(f32)u32(v))}, true
 	}
 	if k == .F64 {
@@ -1711,13 +1739,16 @@ interp_load :: proc(it: ^Interp, addr: u64, type_id: types.ID) -> (r: Reg, ok: b
 		if !read_ok {
 			return {}, false
 		}
+		if interp_endian_be(tt, type_id) {
+			v = byte_swap(v, 8)
+		}
 		return Reg{class = .Float, f = transmute(f64)v}, true
 	}
 	v, read_ok := mem_read_int(it, addr, size)
 	if !read_ok {
 		return {}, false
 	}
-	if types.info_of(tt, type_id).endian == 2 {
+	if interp_endian_be(tt, type_id) {
 		v = byte_swap(v, size)
 	}
 	return Reg{class = cls, i = normalize_int_bits(k, v)}, true
@@ -1745,14 +1776,22 @@ interp_store :: proc(it: ^Interp, addr: u64, type_id: types.ID, r: Reg) -> bool 
 			lo = transmute(u64)r.f
 			hi = transmute(u64)r.f2
 		}
-		if types.info_of(tt, type_id).endian == 2 {
-			lo = byte_swap(lo, 8)
-			hi = byte_swap(hi, 8)
+		size := types.size_of(tt, type_id)
+		w_lo, w_hi := lo, hi
+		if interp_endian_be(tt, type_id) {
+			if size == 16 {
+				// Big-endian pair: the swapped high word goes first.
+				w_lo = byte_swap(hi, 8)
+				w_hi = byte_swap(lo, 8)
+			} else {
+				w_lo = byte_swap(lo, 8)
+				w_hi = byte_swap(hi, 8)
+			}
 		}
-		if !mem_write_int(it, addr, 8, lo) {
+		if !mem_write_int(it, addr, 8, w_lo) {
 			return false
 		}
-		size := types.size_of(tt, type_id)
+		lo, hi = w_lo, w_hi
 		if k == .Bit_Set && size > 8 && size < 16 {
 			// 9..15-byte set: store only the exact tail bytes of the high
 			// word, never a whole second word past the object.
@@ -1762,13 +1801,21 @@ interp_store :: proc(it: ^Interp, addr: u64, type_id: types.ID, r: Reg) -> bool 
 	}
 	size := types.size_of(tt, type_id)
 	if k == .F32 {
-		return mem_write_int(it, addr, 4, u64(transmute(u32)f32(r.f)))
+		bits := u64(transmute(u32)f32(r.f))
+		if interp_endian_be(tt, type_id) {
+			bits = byte_swap(bits, 4)
+		}
+		return mem_write_int(it, addr, 4, bits)
 	}
 	if k == .F64 {
-		return mem_write_int(it, addr, 8, transmute(u64)r.f)
+		bits := transmute(u64)r.f
+		if interp_endian_be(tt, type_id) {
+			bits = byte_swap(bits, 8)
+		}
+		return mem_write_int(it, addr, 8, bits)
 	}
 	v := r.i
-	if types.info_of(tt, type_id).endian == 2 {
+	if interp_endian_be(tt, type_id) {
 		v = byte_swap(v, size)
 	}
 	return mem_write_int(it, addr, size, v)
