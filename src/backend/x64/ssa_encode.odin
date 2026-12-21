@@ -1694,22 +1694,20 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 
 	case .FAdd, .FSub, .FMul, .FDiv:
 		// Same shape as the integer ALU case: accumulate in the destination
-		// XMM register when there is one, and fold a spilled operand into the
-		// SSE memory form (for commutative ops either side can be folded).
+		// XMM register when there is one, and fold a spilled second operand
+		// into the SSE memory form. Unlike integer adds, float adds are NOT
+		// order-free even when commutative: when both operands are NaN the
+		// destination operand's payload wins, so folding a spilled `a` as the
+		// memory operand (with `b` loaded into the destination) would flip
+		// the result bits against the direct emitter. Only `b` is folded.
 		acc := Xmm.XMM0
 		have_acc := inst.dst.kind == .XMM
 		if have_acc {
 			acc = Xmm(u8(inst.dst.id))
 		}
-		commutative := inst.op == .FAdd || inst.op == .FMul
 		fold := inst.b.kind == .Frame
-		swapped := false
-		if !fold && commutative && inst.a.kind == .Frame {
-			fold = true
-			swapped = true
-		}
 		if fold {
-			enc_load_xmm(s, swapped ? inst.b : inst.a, acc, is_f32)
+			enc_load_xmm(s, inst.a, acc, is_f32)
 		} else if have_acc {
 			enc_load_xmm(s, inst.b, .XMM1, is_f32)
 			enc_load_xmm(s, inst.a, acc, is_f32)
@@ -1718,23 +1716,19 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			enc_load_xmm(s, inst.b, .XMM1, is_f32)
 		}
 		if fold {
-			mem := inst.b
-			if swapped {
-				mem = inst.a
-			}
 			if is_f32 {
 				#partial switch inst.op {
-				case .FAdd: addss_xmm_m32(e, acc, .RBP, -mem.disp)
-				case .FSub: subss_xmm_m32(e, acc, .RBP, -mem.disp)
-				case .FMul: mulss_xmm_m32(e, acc, .RBP, -mem.disp)
-				case .FDiv: divss_xmm_m32(e, acc, .RBP, -mem.disp)
+				case .FAdd: addss_xmm_m32(e, acc, .RBP, -inst.b.disp)
+				case .FSub: subss_xmm_m32(e, acc, .RBP, -inst.b.disp)
+				case .FMul: mulss_xmm_m32(e, acc, .RBP, -inst.b.disp)
+				case .FDiv: divss_xmm_m32(e, acc, .RBP, -inst.b.disp)
 				}
 			} else {
 				#partial switch inst.op {
-				case .FAdd: addsd_xmm_m64(e, acc, .RBP, -mem.disp)
-				case .FSub: subsd_xmm_m64(e, acc, .RBP, -mem.disp)
-				case .FMul: mulsd_xmm_m64(e, acc, .RBP, -mem.disp)
-				case .FDiv: divsd_xmm_m64(e, acc, .RBP, -mem.disp)
+				case .FAdd: addsd_xmm_m64(e, acc, .RBP, -inst.b.disp)
+				case .FSub: subsd_xmm_m64(e, acc, .RBP, -inst.b.disp)
+				case .FMul: mulsd_xmm_m64(e, acc, .RBP, -inst.b.disp)
+				case .FDiv: divsd_xmm_m64(e, acc, .RBP, -inst.b.disp)
 				}
 			}
 			s.folds += 1

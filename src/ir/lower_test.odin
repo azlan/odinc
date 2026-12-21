@@ -5551,6 +5551,85 @@ main :: proc() -> int {
 	testing.expectf(t, run_ok && run_exit == 42, "program exit %d, want 42", run_exit)
 }
 
+// test_matrix_complex32_emitted pins M8.173: matrix-of-complex32 arithmetic
+// (mul/add/sub/neg/scalar/diagonal scalar/hadamard/outer/conj) SSA-emits
+// instead of falling back at the element gate, and the compiled result is
+// correct under both allocators.
+@(test)
+test_matrix_complex32_emitted :: proc(t: ^testing.T) {
+	odinc := os.get_env("ODINC_BIN", context.allocator)
+	if odinc == "" {
+		return
+	}
+	defer delete(odinc)
+	if !os.exists(odinc) {
+		return
+	}
+	text := `package main
+import "base:intrinsics"
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+
+matrix32_probe :: #force_no_inline proc() -> complex32 {
+	A : matrix[2,2]complex32
+	A[0,0]=mk32(0x3c00,0x3c00); A[0,1]=mk32(0x4000,0x3c00); A[1,0]=mk32(0x0001,0x8000); A[1,1]=mk32(0x7c00,0x3c00)
+	B : matrix[2,2]complex32
+	B[0,0]=mk32(0x4000,0x4000); B[0,1]=mk32(0xbc00,0x4000); B[1,0]=mk32(0x3c00,0x3800); B[1,1]=mk32(0x0000,0x8000)
+	m := A*B + A - B - A
+	s := m * 2 + A * complex32(f16(2))
+	h := intrinsics.hadamard_product(A, B)
+	cj := conj(A)
+	return s[0,0] + s[1,1] + h[0,0] + cj[1,0] + (-A)[1,0]
+}
+
+main :: proc() -> int {
+	if bits32(matrix32_probe()) == 0 { return 1 }
+	return 42
+}`
+	base_root, tmp_err := os.temp_directory(context.allocator)
+	if tmp_err != nil {
+		testing.expect(t, false, "no temp directory")
+		return
+	}
+	defer delete(base_root)
+	dir := fmt.aprintf("%s/odinc_m32_%d", base_root, os.get_pid())
+	defer delete(dir)
+	defer os.remove_all(dir)
+	if dir_err := os.make_directory_all(dir); dir_err != nil {
+		testing.expect(t, false, "cannot create temp dir")
+		return
+	}
+	src_path := fmt.aprintf("%s/main.odin", dir)
+	defer delete(src_path)
+	if write_err := os.write_entire_file(src_path, transmute([]u8)text); write_err != nil {
+		testing.expect(t, false, "cannot write source")
+		return
+	}
+	debug_env := []string{"ODINC_DEBUG_SSA=1", "ODINC_DEBUG_SSA_VERIFY=1", "ODINC_DEBUG_IR_VERIFY=1"}
+	for ra in ([2]string{"linear", "spill"}) {
+		bin_path := fmt.aprintf("%s/main_%s", dir, ra)
+		defer delete(bin_path)
+		ra_flag := fmt.aprintf("-ssa-regalloc:%s", ra)
+		defer delete(ra_flag)
+		args := []string{odinc, "build", src_path, "-o", bin_path, "-backend:ssa", ra_flag, "-no-cache", "-show-timings"}
+		exit, out, err_out, ok := run_command_env(args, debug_env)
+		defer delete(out)
+		defer delete(err_out)
+		if !ok || exit != 0 {
+			testing.expectf(t, false, "odinc build -backend:ssa (%s) failed (%d): %s", ra, exit, err_out)
+			continue
+		}
+		log := string(err_out)
+		for want in ([2]string{"matrix32_probe", "main"}) {
+			testing.expectf(t, ssa_emitted(log, want), "%s was not SSA-emitted (%s)", want, ra)
+		}
+		run_exit, run_out, run_err, run_ok := run_command([]string{bin_path})
+		defer delete(run_out)
+		defer delete(run_err)
+		testing.expectf(t, run_ok && run_exit == 42, "program exit %d, want 42 (%s)", run_exit, ra)
+	}
+}
+
 // test_contextless_own_context_ssa pins M8.168: a contextless procedure
 // that materializes its own context (`context = runtime.default_context()`,
 // including a `proc "c"` thread entry and `__odinc_global_init`) has a
@@ -10086,6 +10165,132 @@ probe :: #force_no_inline proc() -> int {
 
 main :: proc() -> int {
 	if r := probe(); r != 0 { return r }
+	return 42
+}`,
+	},
+	{
+		// Matrix-of-complex32 arithmetic (M8.173): the SSA backend lowers
+		// matmul, elementwise add/sub, aggregate negation, scalar products
+		// (untyped literal = diagonal-matrix product, typed scalar =
+		// elementwise), hadamard/outer products, matrix*vector, compound
+		// assignment, row-major layouts, distinct element types, transpose
+		// and conjugate natively instead of falling back whole to the
+		// direct emitter. Every expected pattern below is the direct
+		// emitter's (oracle-checked) output, and the probe is
+		// #force_no_inline so this case exercises the SSA matrix lowering
+		// rather than an inlined copy.
+		"complex32_matrix_pair",
+		`package main
+import "base:intrinsics"
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+
+matrix32_probe :: #force_no_inline proc() -> int {
+	A : matrix[2,2]complex32
+	A[0,0]=mk32(0x7bff,0x7bff); A[0,1]=mk32(0x4000,0x3c00); A[1,0]=mk32(0x0001,0x8000); A[1,1]=mk32(0x7c00,0x3c00)
+	B : matrix[2,2]complex32
+	B[0,0]=mk32(0x4000,0x4000); B[0,1]=mk32(0xbc00,0x4000); B[1,0]=mk32(0x3c00,0x3800); B[1,1]=mk32(0x0000,0x8000)
+	P := A*B
+	if bits32(P[0,0]) != 0x7c00fe00 { return 1 }
+	if bits32(P[0,1]) != 0x7c007c00 { return 2 }
+	if bits32(P[1,0]) != 0x7c00fc00 { return 3 }
+	if bits32(P[1,1]) != 0xfe00fe00 { return 4 }
+	S := A+B
+	if bits32(S[0,0]) != 0x7bff7bff { return 5 }
+	if bits32(S[0,1]) != 0x3c004200 { return 6 }
+	if bits32(S[1,1]) != 0x7c003c00 { return 7 }
+	D := A-B
+	if bits32(D[0,1]) != 0x4200bc00 { return 8 }
+	if bits32(D[1,0]) != 0xbc00b800 { return 9 }
+	N := -A
+	if bits32(N[0,0]) != 0xfbfffbff { return 10 }
+	if bits32(N[1,0]) != 0x80010000 { return 11 }
+	// Aggregate negation is 0 - a per half, not a sign flip: a -0 imag
+	// becomes +0 (B[1,1] is (0, -0)).
+	NB := -B
+	if bits32(NB[1,1]) != 0x00000000 { return 12 }
+	// An untyped literal scalar is a diagonal-matrix product ...
+	M2 := A*2
+	if bits32(M2[0,0]) != 0x7c007c00 { return 13 }
+	if bits32(M2[0,1]) != 0x44004000 { return 14 }
+	if bits32(M2[1,0]) != 0xfe00fe00 { return 15 }
+	M2l := 2*A
+	if bits32(M2l[0,1]) != 0xfe00fe00 { return 16 }
+	if bits32(M2l[1,0]) != 0x00020000 { return 17 }
+	M2f := A*2.0
+	if bits32(M2f[1,0]) != 0xfe00fe00 { return 18 }
+	// ... while a typed scalar stays elementwise.
+	s := mk32(0x4000,0x4000)
+	Ms := A*s
+	if bits32(Ms[0,1]) != 0x4600c000 { return 19 }
+	if bits32(Ms[1,0]) != 0x00028002 { return 20 }
+	Ms2 := s*A
+	if bits32(Ms2[1,0]) != 0x00028002 { return 21 }
+	Msa := A+s
+	if bits32(Msa[1,1]) != 0x7c004200 { return 22 }
+	Mss := s-A
+	if bits32(Mss[1,1]) != 0xfc003c00 { return 23 }
+	H := intrinsics.hadamard_product(A, B)
+	if bits32(H[0,1]) != 0x42004400 { return 24 }
+	if bits32(H[1,0]) != 0x00008001 { return 25 }
+	va : [2]complex32; va[0]=mk32(0x7bff,0x7bff); va[1]=mk32(0x4000,0x3c00)
+	vb : [2]complex32; vb[0]=mk32(0x4000,0x4000); vb[1]=mk32(0xbc00,0x4000)
+	O := intrinsics.outer_product(va, vb)
+	if bits32(O[1,0]) != 0x4600c000 { return 26 }
+	if bits32(O[1,1]) != 0x42004400 { return 27 }
+	mv := A*va
+	if bits32(mv[0]) != 0x7c00fe00 { return 28 }
+	vm := va*A
+	if bits32(vm[1]) != 0x7c00fc00 { return 29 }
+	one : matrix[1,1]complex32; one[0,0]=mk32(0x8000,0x8000)
+	two : matrix[1,1]complex32; two[0,0]=mk32(0x0000,0x3c00)
+	if bits32((one*two)[0,0]) != 0x00000000 { return 30 }
+	C := A; C *= B
+	if bits32(C[1,1]) != 0xfe00fe00 { return 31 }
+	C = A; C += B
+	if bits32(C[0,1]) != 0x3c004200 { return 32 }
+	C = A; C *= 2
+	if bits32(C[0,0]) != 0x7c007c00 { return 33 }
+	A23 : matrix[2,3]complex32
+	A23[0,0]=mk32(0x7bff,0x7bff); A23[0,1]=mk32(0x4000,0x3c00); A23[0,2]=mk32(0x0001,0x8000)
+	A23[1,0]=mk32(0x0000,0x3c00); A23[1,1]=mk32(0x0000,0x4000); A23[1,2]=mk32(0x0000,0xbc00)
+	B32 : matrix[3,2]complex32
+	B32[0,0]=mk32(0x4000,0x4000); B32[0,1]=mk32(0xbc00,0x4000)
+	B32[1,0]=mk32(0x3c00,0x3800); B32[1,1]=mk32(0x0000,0x8000)
+	B32[2,0]=mk32(0x7e01,0x3c00); B32[2,1]=mk32(0x4000,0x4000)
+	Q := A23*B32
+	if bits32(Q[0,0]) != 0x7e017e01 { return 34 }
+	if bits32(Q[1,0]) != 0x7e017e01 { return 35 }
+	if bits32(Q[1,1]) != 0xc2000000 { return 36 }
+	RA : #row_major matrix[2,2]complex32
+	RA[0,0]=A[0,0]; RA[0,1]=A[0,1]; RA[1,0]=A[1,0]; RA[1,1]=A[1,1]
+	RB : #row_major matrix[2,2]complex32
+	RB[0,0]=B[0,0]; RB[0,1]=B[0,1]; RB[1,0]=B[1,0]; RB[1,1]=B[1,1]
+	RP := RA*RB
+	if bits32(RP[0,1]) != 0x7c007c00 { return 37 }
+	if bits32(RP[1,0]) != 0x7c00fc00 { return 38 }
+	RS := RA+RB
+	if bits32(RS[0,1]) != 0x3c004200 { return 39 }
+	C32 :: distinct complex32
+	DA : matrix[2,2]C32
+	DA[0,0]=C32(A[0,0]); DA[0,1]=C32(A[0,1]); DA[1,0]=C32(A[1,0]); DA[1,1]=C32(A[1,1])
+	DB : matrix[2,2]C32
+	DB[0,0]=C32(B[0,0]); DB[0,1]=C32(B[0,1]); DB[1,0]=C32(B[1,0]); DB[1,1]=C32(B[1,1])
+	DP := DA*DB
+	if transmute(u32)DP[1,1] != 0xfe00fe00 { return 40 }
+	DS := DA+DB
+	if transmute(u32)DS[0,1] != 0x3c004200 { return 41 }
+	T := transpose(A)
+	if bits32(T[0,1]) != 0x00018000 { return 42 }
+	if bits32(T[1,0]) != 0x40003c00 { return 43 }
+	CJ := conj(A)
+	if bits32(CJ[0,0]) != 0xfbff7bff { return 44 }
+	if bits32(CJ[1,0]) != 0x80018000 { return 45 }
+	return 0
+}
+
+main :: proc() -> int {
+	if r := matrix32_probe(); r != 0 { return r }
 	return 42
 }`,
 	},

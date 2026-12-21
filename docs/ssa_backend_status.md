@@ -9663,3 +9663,76 @@ known answers for a high-word-set u128 and a negative i128).
 **Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
 `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set): `odin test src/ir` 51/51 and
 `odin test src/backend/x64` 115/115.
+## M8.173 matrix-of-complex32 arithmetic lowers natively in SSA
+
+**Root cause.** `lower_matrix_binary` gates on the matrix element type
+(`is_float_scalar` or an integer representation of at most 8 bytes). A
+complex32 lane is `Complex64` at 4 bytes - neither - so every matrix
+expression over complex32 lanes declined whole with `matrix operation on
+unsupported element type complex32`, even though scalar complex32
+arithmetic has lowered since M8.164. The scalar operand of `M * 2` also
+declined earlier: the checker coerces the literal to the element type as a
+`Conversion` to complex32, and the complex32 entry gate only accepted
+complex sources (`conversion to complex32 from int`).
+
+**Fix** (`src/ir/lower.odin`, matrix/complex32 regions only):
+
+- The element gate accepts complex32 lanes; `matrix_element_op` routes
+  their Add/Sub/Mul through `lower_complex32_binary` (M8.164), so
+  elementwise add/sub, hadamard and outer products reuse the same
+  per-half widen/op/narrow sequence as the direct emitter's
+  `emit_c32_addsub_widened` / `emit_c32_mul_widened`.
+- Matmul keeps the direct emitter's accumulation order: each product is
+  f16-narrowed per step and `acc = prod + acc` (the product is the first
+  addend, which decides the NaN payload when both are NaN).
+- `M * 2` with an untyped numeric literal (conversions peeled, exactly
+  like the direct emitter's `c32_diag_scalar`) is a diagonal-matrix
+  product: nested r/c/k loops with the off-diagonal terms zero and the
+  running sum read back each step. A typed scalar stays elementwise, and
+  `2 * M`, `M * 2.0` and `M *= 2` follow the same distinction.
+- Aggregate negation is `0 - a` per f16 half (signed zeros become +0,
+  signaling NaNs quiet), not a sign flip: a matrix is an aggregate and the
+  reference's aggregate path negates arithmetically. Scalar complex32
+  negation keeps its M8.164 sign flip.
+- `conj` on a complex32 matrix flips each lane's imaginary sign bit (the
+  reference copies the aggregate and flips the same bit).
+- Integer/float -> complex32 conversions now lower (real part through the
+  ordinary half conversion, imaginary part +0), which is how the checker
+  represents matrix scalar operands and explicit `complex32(x)`.
+
+**Encoder fix** (`src/backend/x64/ssa_encode.odin`, float ALU): the
+commutative memory-fold used to swap a spilled first operand with the
+second (`addss b, [a]`), which flips the NaN payload when both operands
+are NaN. FAdd/FMul are value-commutative but not payload-commutative, so
+only the second operand is folded now. This is backend-wide, not
+matrix-specific, and it is what makes the merged NaN-payload cases match
+the direct emitter under every allocator.
+
+**Evidence** (flock-serialized, `ODINC_NO_CACHE=1`): the merged e2e
+programs `complex32_matrix_neg`, `complex32_matrix_arith` and
+`complex32_matrix_scalar` (oracle-checked bit patterns, extracted from
+`tests/e2e.sh`) now log `ssa emit: main` and exit 42 under both
+`-ssa-regalloc:linear` and `-ssa-regalloc:spill`; before the change all
+three fell back at the element gate (arith also needed the conj case).
+A full element dump (2x2/3x3/2x3/3x2/vector/1x1 products, row-major and
+distinct element types, add/sub/neg/scalar literal both sides/float
+literal/typed scalar/hadamard/outer/transpose/conj/compound ops) is
+byte-identical between direct and SSA under both allocators. All 42
+SSA e2e cases extracted from `tests/e2e.sh` pass.
+
+**Regression coverage** (`src/ir/lower_test.odin`):
+`complex32_matrix_pair` PAIR case (all shapes above with the direct
+emitter's expected patterns, probe `#force_no_inline`; direct == SSA for
+linear/spill x passes on/off) and `test_matrix_complex32_emitted` (builds
+with `ODINC_DEBUG_SSA=1` and asserts `matrix32_probe` and `main` are
+really SSA-emitted under both allocators, exit 42).
+
+**Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin
+ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set):
+`odin test src/ir` 52/52 and `odin test src/backend/x64` 115/115.
+
+**Remaining declines** (unchanged): matrix lanes whose element is an
+8-byte complex64/complex128 still decline at the element gate; `conj` is
+modelled only for complex32 matrices; scalar complex32 abs/min/max/
+literals/atomics and conversions FROM complex32 keep their M8.164
+precise declines.

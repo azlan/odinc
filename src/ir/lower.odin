@@ -1686,7 +1686,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					if l.failed {
 						return
 					}
-					res := lower_matrix_binary(l, op, stmt.lhs.type, stmt.expr.type, stmt.lhs.type, addr, rhs)
+					res := lower_matrix_binary(l, op, stmt.lhs.type, stmt.expr.type, stmt.lhs.type, addr, rhs, op == .Mul ? stmt.expr : nil)
 					if l.failed {
 						return
 					}
@@ -5749,8 +5749,11 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			// Movement (or the modelled construction/reinterpret): fall through.
 		case .Conversion:
 			// complex<->complex is modelled component-wise in
-			// lower_conversion; any other source is not.
-			if e.left == nil || !types.is_complex(l.tt, e.left.type) {
+			// lower_conversion, and an integer/float source converts to
+			// the real part (the checker converts matrix scalar operands
+			// that way, M8.173); any other source is not.
+			if e.left == nil || (!types.is_complex(l.tt, e.left.type) &&
+			   !types.is_integer(l.tt, e.left.type) && !types.is_float(l.tt, e.left.type)) {
 				lower_failf(l, "conversion to complex32 from %s", e.left != nil ? types.name_of(l.tt, e.left.type) : "<none>")
 				return INVALID_VALUE
 			}
@@ -5966,7 +5969,21 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if e.binary_op != .Eq && e.binary_op != .Ne &&
 		   (types.kind_of(l.tt, resolve_distinct_type(l.tt, e.left.type)) == .Matrix ||
 		    types.kind_of(l.tt, resolve_distinct_type(l.tt, e.right.type)) == .Matrix) {
-			return lower_matrix_binary(l, e.binary_op, e.left.type, e.right.type, e.type, x, y)
+			// The scalar operand's checked expression distinguishes the
+			// reference's diagonal-matrix interpretation of an untyped
+			// numeric literal (`M * 2`) from an elementwise typed scalar
+			// (M8.173).
+			scalar_expr: ^checked.Expr = nil
+			if e.binary_op == .Mul {
+				lk_m := types.kind_of(l.tt, resolve_distinct_type(l.tt, e.left.type))
+				rk_m := types.kind_of(l.tt, resolve_distinct_type(l.tt, e.right.type))
+				if lk_m == .Matrix && rk_m != .Matrix && rk_m != .Array {
+					scalar_expr = e.right
+				} else if rk_m == .Matrix && lk_m != .Matrix && lk_m != .Array {
+					scalar_expr = e.left
+				}
+			}
+			return lower_matrix_binary(l, e.binary_op, e.left.type, e.right.type, e.type, x, y, scalar_expr)
 		}
 		// Aggregate operands: only the content-equality path of lower_binary
 		// understands them. Everything else (element-wise array arithmetic,
@@ -7507,6 +7524,18 @@ lower_matrix_index_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 // matrix_element_op applies one scalar operator to two matrix elements.
 @(private)
 matrix_element_op :: proc(l: ^Lowerer, op: checked.Binary_Op, elem: types.ID, a, b: Value_ID) -> Value_ID {
+	if is_complex32_type(l.tt, elem) {
+		// complex32 lanes are packed f16 halves: add/sub/mul run the same
+		// per-part widen/op/narrow sequence as scalar complex32 (M8.164),
+		// which is what the direct emitter's matrix helpers do (M8.173).
+		#partial switch op {
+		case .Add, .Sub, .Mul:
+			return lower_complex32_binary(l, op, elem, elem, a, b)
+		case:
+			lower_failf(l, "unsupported matrix complex32 operator: %s", op)
+			return INVALID_VALUE
+		}
+	}
 	ek := types.kind_of(l.tt, elem)
 	if is_float_scalar(ek) {
 		kind: Inst_Kind
@@ -7543,11 +7572,30 @@ matrix_element_op :: proc(l: ^Lowerer, op: checked.Binary_Op, elem: types.ID, a,
 	return INVALID_VALUE
 }
 
+// matrix_scalar_literal reports whether a matrix scalar operand is an untyped
+// numeric literal (possibly wrapped in conversions), which the reference
+// checker turns into a diagonal matrix: `M * 2` is a diagonal-matrix product,
+// not an elementwise scalar multiply.
+@(private)
+matrix_scalar_literal :: proc(e: ^checked.Expr) -> bool {
+	sc := e
+	for sc != nil && sc.kind == .Conversion && sc.left != nil {
+		sc = sc.left
+	}
+	if sc == nil {
+		return false
+	}
+	return sc.kind == .Int_Literal || sc.kind == .Float_Literal
+}
+
 // lower_matrix_binary lowers matrix arithmetic: matrix (op) matrix,
 // matrix (op) vector, and matrix (op) scalar. lty/rty/oty are the operand and
 // result types; x/y are the lowered operands (addresses for aggregates).
+// scalar_expr is the scalar operand's checked expression for a matrix (op)
+// scalar product (nil when unknown): an untyped literal there means a
+// diagonal-matrix product.
 @(private)
-lower_matrix_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, lty, rty, oty: types.ID, x, y: Value_ID) -> Value_ID {
+lower_matrix_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, lty, rty, oty: types.ID, x, y: Value_ID, scalar_expr: ^checked.Expr = nil) -> Value_ID {
 	lt := resolve_distinct_type(l.tt, lty)
 	rt := resolve_distinct_type(l.tt, rty)
 	ot := resolve_distinct_type(l.tt, oty)
@@ -7559,7 +7607,8 @@ lower_matrix_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, lty, rty, oty: t
 	elem: types.ID = linfo.elem if lk == .Matrix else rinfo.elem
 	elem = resolve_distinct_type(l.tt, elem)
 	ek := types.kind_of(l.tt, elem)
-	if !is_float_scalar(ek) && !(is_int_rep(l.tt, elem) && types.size_of(l.tt, elem) <= 8) {
+	is_c32 := is_complex32_type(l.tt, elem)
+	if !is_float_scalar(ek) && !(is_int_rep(l.tt, elem) && types.size_of(l.tt, elem) <= 8) && !is_c32 {
 		lower_failf(l, "matrix operation on unsupported element type %s", types.name_of(l.tt, elem))
 		return INVALID_VALUE
 	}
@@ -7581,6 +7630,13 @@ lower_matrix_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, lty, rty, oty: t
 			return INVALID_VALUE
 		}
 		mb := y if scalar_left else x
+		if is_c32 && op == .Mul && matrix_scalar_literal(scalar_expr) {
+			// An untyped literal scalar initializes a diagonal matrix in the
+			// reference checker, so this is a diagonal-matrix product: each
+			// result element accumulates over k with the off-diagonal terms
+			// zero, exactly like the direct emitter (M8.173).
+			return lower_matrix_c32_diagonal_mul(l, mb, sv, oty, elem, linfo, rinfo, oinfo, esize, scalar_left)
+		}
 		osize := types.size_of(l.tt, oty)
 		buf := alloca(&l.b, oty)
 		for off := 0; off < osize; off += esize {
@@ -7639,7 +7695,14 @@ lower_matrix_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, lty, rty, oty: t
 					if l.failed {
 						return INVALID_VALUE
 					}
-					acc = matrix_element_op(l, .Add, elem, acc, prod)
+					if is_c32 {
+						// complex32 accumulation is prod + acc: the product is
+						// the first addend, which decides the NaN payload
+						// when both are NaN (the direct emitter's order).
+						acc = matrix_element_op(l, .Add, elem, prod, acc)
+					} else {
+						acc = matrix_element_op(l, .Add, elem, acc, prod)
+					}
 					if l.failed {
 						return INVALID_VALUE
 					}
@@ -7671,6 +7734,71 @@ lower_matrix_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, lty, rty, oty: t
 	return INVALID_VALUE
 }
 
+// lower_matrix_c32_diagonal_mul mirrors the direct emitter's diagonal-matrix
+// product: an untyped literal scalar initializes a diagonal matrix, so every
+// result element accumulates M[r,k] * (k == c ? s : 0) (right scalar) or
+// (k == r ? s : 0) * M[k,c] (left scalar) over k, each complex32 product and
+// sum rounded to f16 like the scalar operations (M8.173). The reference walks
+// a square matrix; sema admits scalar products on square matrices only.
+@(private)
+lower_matrix_c32_diagonal_mul :: proc(l: ^Lowerer, mb, sv: Value_ID, oty, elem: types.ID, linfo, rinfo, oinfo: ^types.Info, esize: int, scalar_left: bool) -> Value_ID {
+	zero := zero_value(l, elem)
+	buf := alloca(&l.b, oty)
+	nn := rinfo.mat_rows if scalar_left else linfo.mat_rows
+	for r in 0 ..< nn {
+		for c in 0 ..< nn {
+			ooff := matrix_storage_index(oinfo, r, c) * esize
+			acc := zero
+			for k in 0 ..< nn {
+				a, b: Value_ID
+				if scalar_left {
+					a = k == r ? sv : zero
+					b = matrix_load(l, mb, matrix_storage_index(rinfo, k, c) * esize, elem)
+				} else {
+					a = matrix_load(l, mb, matrix_storage_index(linfo, r, k) * esize, elem)
+					b = k == c ? sv : zero
+				}
+				prod := matrix_element_op(l, .Mul, elem, a, b)
+				if l.failed {
+					return INVALID_VALUE
+				}
+				acc = matrix_element_op(l, .Add, elem, prod, acc)
+				if l.failed {
+					return INVALID_VALUE
+				}
+			}
+			matrix_store(l, buf, ooff, elem, acc)
+		}
+	}
+	return buf
+}
+
+// lower_matrix_conj conjugates every complex32 lane of a matrix: the
+// imaginary f16 sign bit is flipped, exactly like the reference's aggregate
+// conjugate (NaN payloads and signed zeros ride along unchanged). Other
+// element types keep their existing decline.
+@(private)
+lower_matrix_conj :: proc(l: ^Lowerer, ty: types.ID, x: Value_ID) -> Value_ID {
+	bt := resolve_distinct_type(l.tt, ty)
+	info := types.info_of(l.tt, bt)
+	elem := resolve_distinct_type(l.tt, info.elem)
+	if !is_complex32_type(l.tt, elem) {
+		lower_failf(l, "conjugate of matrix with unsupported element type %s", types.name_of(l.tt, elem))
+		return INVALID_VALUE
+	}
+	half := types.elem_of(l.tt, resolve_distinct_type(l.tt, elem))
+	esize := types.size_of(l.tt, elem)
+	osize := types.size_of(l.tt, ty)
+	buf := alloca(&l.b, ty)
+	for off := 0; off < osize; off += esize {
+		v := matrix_load(l, x, off, elem)
+		re := complex_component(l, v, elem, 0)
+		im := f16_flip_sign(l, half, complex_component(l, v, elem, 1))
+		matrix_store(l, buf, off, elem, complex_pack(l, elem, re, im))
+	}
+	return buf
+}
+
 // lower_matrix_neg negates every element of a matrix.
 @(private)
 lower_matrix_neg :: proc(l: ^Lowerer, ty: types.ID, x: Value_ID) -> Value_ID {
@@ -7681,6 +7809,21 @@ lower_matrix_neg :: proc(l: ^Lowerer, ty: types.ID, x: Value_ID) -> Value_ID {
 	esize := types.size_of(l.tt, elem)
 	osize := types.size_of(l.tt, ty)
 	buf := alloca(&l.b, ty)
+	if is_complex32_type(l.tt, elem) {
+		// The reference negates complex32 matrix lanes as 0 - a per f16 part
+		// (not a sign flip): signed zeros become +0 and signaling NaNs quiet,
+		// one f32 op and one narrowing each (M8.173).
+		zero := zero_value(l, elem)
+		for off := 0; off < osize; off += esize {
+			v := matrix_load(l, x, off, elem)
+			nv := lower_complex32_binary(l, .Sub, elem, elem, zero, v)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			matrix_store(l, buf, off, elem, nv)
+		}
+		return buf
+	}
 	for off := 0; off < osize; off += esize {
 		v := matrix_load(l, x, off, elem)
 		nv: Value_ID
@@ -9254,6 +9397,12 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 			return INVALID_VALUE
 		}
 		return unary(&l.b, .Sqrt, e.type, x)
+	case .Conj:
+		if types.kind_of(l.tt, resolve_distinct_type(l.tt, e.type)) == .Matrix {
+			return lower_matrix_conj(l, e.type, x_in)
+		}
+		lower_failf(l, "unsupported unary operator: %s", e.unary_op)
+		return INVALID_VALUE
 	case:
 		lower_failf(l, "unsupported unary operator: %s", e.unary_op)
 		return INVALID_VALUE
@@ -14176,6 +14325,19 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			store(&l.b, field_ptr(&l.b, buf, idx * dsize, types.add_pointer(l.tt, delem)), dv)
 		}
 		return as_type(l, buf, types.add_pointer(l.tt, dst))
+	}
+	if is_complex32_type(l.tt, dst) && !types.is_complex(l.tt, src) {
+		// Scalar to complex32 (M8.173): the real part is the ordinary half
+		// conversion and the imaginary part is +0. The checker converts
+		// matrix scalar operands this way (`M * 2`).
+		if types.is_integer(l.tt, src) || types.is_float(l.tt, src) {
+			elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, dst))
+			re := lower_f16_conversion(l, src, elem, x)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			return complex_pack(l, dst, re, zero_value(l, elem))
+		}
 	}
 	if (is_complex32_type(l.tt, src) || is_complex32_type(l.tt, dst)) &&
 	   !(types.is_complex(l.tt, src) && types.is_complex(l.tt, dst)) {
