@@ -4674,6 +4674,384 @@ main :: proc() -> int {
 	{ s := qa + qa; t := transmute([4]u32)s[1]; if t[0] != 0x40000000 || t[1] != 0x40800000 || t[2] != 0xc0000000 || t[3] != 0 { return 35 } }
 	{ c := qa; c *= q; t := transmute([4]u32)c[2]; if t[0] != 0 || t[1] != 0 || t[2] != 0 || t[3] != 0xc0c00000 { return 36 } }
 	{ m := make(map[string]complex64); m["a"] = a64; m["a"] *= b64; m["a"] += 1; if bits64(m["a"]) != 0x4058000041080000 { return 37 } }
+
+# Matrix-of-complex32 arithmetic (M8.164 follow-up): per-element complex32
+# ops with per-step f16 narrowing, matmul accumulating prod+acc sequentially
+# over k from a zeroed accumulator. Oracle-checked bit patterns incl.
+# overflow-to-inf intermediates, subnormals, signed zeros and inf lanes.
+build_and_run complex32_matrix_arith 42 'package main
+import "base:intrinsics"
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+RE :: proc(lo: u16) -> complex32 { return mk32(0x0000, lo) }
+IM :: proc(hi: u16) -> complex32 { return mk32(hi, 0x0000) }
+main :: proc() -> int {
+	A : matrix[2,2]complex32
+	A[0,0]=mk32(0x7bff,0x7bff); A[0,1]=mk32(0x4000,0x3c00); A[1,0]=mk32(0x0001,0x8000); A[1,1]=mk32(0x7c00,0x3c00)
+	B : matrix[2,2]complex32
+	B[0,0]=mk32(0x4000,0x4000); B[0,1]=mk32(0xbc00,0x4000); B[1,0]=mk32(0x3c00,0x3800); B[1,1]=mk32(0x0000,0x8000)
+	P := A*B
+	if bits32(P[0,0]) != 0x7c00fe00 { return 100 }
+	if bits32(P[0,1]) != 0x7c007c00 { return 101 }
+	if bits32(P[1,0]) != 0x7c00fc00 { return 102 }
+	if bits32(P[1,1]) != 0xfe00fe00 { return 103 }
+	S := A+B
+	if bits32(S[0,0]) != 0x7bff7bff { return 104 }
+	if bits32(S[0,1]) != 0x3c004200 { return 105 }
+	if bits32(S[1,0]) != 0x3c003800 { return 106 }
+	if bits32(S[1,1]) != 0x7c003c00 { return 107 }
+	D := A-B
+	if bits32(D[0,0]) != 0x7bff7bff { return 108 }
+	if bits32(D[0,1]) != 0x4200bc00 { return 109 }
+	if bits32(D[1,0]) != 0xbc00b800 { return 110 }
+	if bits32(D[1,1]) != 0x7c003c00 { return 111 }
+	D2 := B-A
+	if bits32(D2[0,0]) != 0xfbfffbff { return 112 }
+	if bits32(D2[0,1]) != 0xc2003c00 { return 113 }
+	if bits32(D2[1,1]) != 0xfc00bc00 { return 114 }
+	N := -A
+	if bits32(N[0,0]) != 0xfbfffbff { return 115 }
+	if bits32(N[0,1]) != 0xc000bc00 { return 116 }
+	if bits32(N[1,0]) != 0x80010000 { return 117 }
+	if bits32(N[1,1]) != 0xfc00bc00 { return 118 }
+	CJ := conj(A)
+	if bits32(CJ[0,0]) != 0xfbff7bff { return 119 }
+	if bits32(CJ[0,1]) != 0xc0003c00 { return 120 }
+	if bits32(CJ[1,0]) != 0x80018000 { return 121 }
+	if bits32(CJ[1,1]) != 0xfc003c00 { return 122 }
+	HA := A; HA[1,1]=mk32(0x3c00,0x3800)
+	H := intrinsics.hadamard_product(HA, B)
+	if bits32(H[0,0]) != 0x7c00fe00 { return 123 }
+	if bits32(H[0,1]) != 0x42004400 { return 124 }
+	if bits32(H[1,0]) != 0x00008001 { return 125 }
+	if bits32(H[1,1]) != 0x00008000 { return 126 }
+	va : [2]complex32; va[0]=mk32(0x7bff,0x7bff); va[1]=mk32(0x4000,0x3c00)
+	vb : [2]complex32; vb[0]=mk32(0x4000,0x4000); vb[1]=mk32(0xbc00,0x4000)
+	O := intrinsics.outer_product(va, vb)
+	if bits32(O[0,0]) != 0x7c00fe00 { return 127 }
+	if bits32(O[0,1]) != 0x7c007c00 { return 128 }
+	if bits32(O[1,0]) != 0x4600c000 { return 129 }
+	if bits32(O[1,1]) != 0x42004400 { return 130 }
+	r13 : matrix[1,3]complex32
+	r13[0,0]=RE(0x3c00); r13[0,1]=RE(0x3c00); r13[0,2]=RE(0x3c00)
+	c1 : matrix[3,1]complex32
+	c1[0,0]=RE(0x3c00); c1[1,0]=RE(0x1000); c1[2,0]=RE(0x1000)
+	if bits32((r13*c1)[0,0]) != 0x00003c00 { return 131 }
+	c2 : matrix[3,1]complex32
+	c2[0,0]=RE(0x1000); c2[1,0]=RE(0x1000); c2[2,0]=RE(0x3c00)
+	if bits32((r13*c2)[0,0]) != 0x00003c01 { return 132 }
+	c3 : matrix[3,1]complex32
+	c3[0,0]=RE(0x7bff); c3[1,0]=RE(0x7bff); c3[2,0]=RE(0xfbff)
+	if bits32((r13*c3)[0,0]) != 0x00007c00 { return 133 }
+	c4 : matrix[3,1]complex32
+	c4[0,0]=IM(0x3c00); c4[1,0]=IM(0x1000); c4[2,0]=IM(0x1000)
+	if bits32((r13*c4)[0,0]) != 0x3c000000 { return 134 }
+	A23 : matrix[2,3]complex32
+	A23[0,0]=mk32(0x7bff,0x7bff); A23[0,1]=mk32(0x4000,0x3c00); A23[0,2]=mk32(0x0001,0x8000)
+	A23[1,0]=RE(0x3c00); A23[1,1]=RE(0x4000); A23[1,2]=RE(0xbc00)
+	B32 : matrix[3,2]complex32
+	B32[0,0]=mk32(0x4000,0x4000); B32[0,1]=mk32(0xbc00,0x4000)
+	B32[1,0]=mk32(0x3c00,0x3800); B32[1,1]=mk32(0x0000,0x8000)
+	B32[2,0]=mk32(0x7e01,0x3c00); B32[2,1]=mk32(0x4000,0x4000)
+	Q := A23*B32
+	if bits32(Q[0,0]) != 0x7e017e01 { return 135 }
+	if bits32(Q[0,1]) != 0x7c007c00 { return 136 }
+	if bits32(Q[1,0]) != 0x7e017e01 { return 137 }
+	if bits32(Q[1,1]) != 0xc2000000 { return 138 }
+	C3 : matrix[3,3]complex32
+	for i in 0..<3 { for j in 0..<3 { C3[i,j] = mk32(u16(0x3c00 + i*0x100 + j*0x10), u16(0x4000 - i*0x100 - j*0x20)) } }
+	C3[1,1] = mk32(0x7bff, 0x7bff)
+	D3 := C3
+	D3[0,2] = mk32(0x0001, 0x03ff); D3[2,0] = mk32(0xfc00, 0x7c00)
+	P3 := C3*D3
+	want3 := []u32{0xfe007c00,0x7c00fe00,0x48584274, 0xfe00fe00,0x7c00fe00,0x7c00fe00, 0xfe007c00,0x7c00fe00,0x486c3428}
+	for i in 0..<3 { for j in 0..<3 {
+		if bits32(P3[i,j]) != want3[i*3+j] { return 139 + i*3 + j }
+	} }
+	S3 := C3+D3
+	wantS3 := []u32{0x40004400,0x401043e0,0x3c203fc0, 0x41004300,0x7c007c00,0x412042c0, 0xfc007c00,0x421041e0,0x422041c0}
+	for i in 0..<3 { for j in 0..<3 {
+		if bits32(S3[i,j]) != wantS3[i*3+j] { return 148 + i*3 + j }
+	} }
+	RA : #row_major matrix[2,2]complex32
+	RA[0,0]=A[0,0]; RA[0,1]=A[0,1]; RA[1,0]=A[1,0]; RA[1,1]=A[1,1]
+	RB : #row_major matrix[2,2]complex32
+	RB[0,0]=B[0,0]; RB[0,1]=B[0,1]; RB[1,0]=B[1,0]; RB[1,1]=B[1,1]
+	RP := RA*RB
+	if bits32(RP[0,0]) != 0x7c00fe00 { return 157 }
+	if bits32(RP[0,1]) != 0x7c007c00 { return 158 }
+	if bits32(RP[1,0]) != 0x7c00fc00 { return 159 }
+	if bits32(RP[1,1]) != 0xfe00fe00 { return 160 }
+	C32 :: distinct complex32
+	DA : matrix[2,2]C32
+	DA[0,0]=C32(mk32(0x7bff,0x7bff)); DA[0,1]=C32(mk32(0x4000,0x3c00)); DA[1,0]=C32(mk32(0x0001,0x8000)); DA[1,1]=C32(mk32(0x7c00,0x3c00))
+	DB : matrix[2,2]C32
+	DB[0,0]=C32(mk32(0x4000,0x4000)); DB[0,1]=C32(mk32(0xbc00,0x4000)); DB[1,0]=C32(mk32(0x3c00,0x3800)); DB[1,1]=C32(mk32(0x0000,0x8000))
+	DP := DA*DB
+	if transmute(u32)DP[0,0] != 0x7c00fe00 { return 161 }
+	if transmute(u32)DP[0,1] != 0x7c007c00 { return 162 }
+	if transmute(u32)DP[1,0] != 0x7c00fc00 { return 163 }
+	if transmute(u32)DP[1,1] != 0xfe00fe00 { return 164 }
+	Mm : matrix[3,3]complex32
+	for i in 0..<3 { for j in 0..<3 { Mm[i,j]=mk32(u16(0x3c00+i*0x100+j*0x10), u16(0x4000-j*0x100)) } }
+	va3 : [3]complex32; va3[0]=mk32(0x7bff,0x7bff); va3[1]=mk32(0x4000,0x3c00); va3[2]=mk32(0x0001,0x8000)
+	mv := Mm*va3
+	if bits32(mv[0]) != 0x7c007c00 { return 165 }
+	if bits32(mv[1]) != 0x7c00fe00 { return 166 }
+	if bits32(mv[2]) != 0x7c00fe00 { return 167 }
+	vm := va3*Mm
+	if bits32(vm[0]) != 0x7c007c00 { return 168 }
+	if bits32(vm[1]) != 0x7c00fe00 { return 169 }
+	if bits32(vm[2]) != 0x7c00fe00 { return 170 }
+	one : matrix[1,1]complex32; one[0,0]=mk32(0x8000,0x8000)
+	two : matrix[1,1]complex32; two[0,0]=mk32(0x0000,0x3c00)
+	if bits32((one*two)[0,0]) != 0x00000000 { return 171 }
+	if bits32(one[0,0]*two[0,0]) != 0x80000000 { return 172 }
+	C := A; C *= B
+	if bits32(C[0,0]) != 0x7c00fe00 { return 173 }
+	if bits32(C[1,1]) != 0xfe00fe00 { return 174 }
+	C = A; C += B
+	if bits32(C[0,1]) != 0x3c004200 { return 175 }
+	C = A; C -= B
+	if bits32(C[1,0]) != 0xbc00b800 { return 176 }
+	return 42
+}'
+
+build_and_run_ssa complex32_matrix_arith_ssa 42 'package main
+import "base:intrinsics"
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+RE :: proc(lo: u16) -> complex32 { return mk32(0x0000, lo) }
+IM :: proc(hi: u16) -> complex32 { return mk32(hi, 0x0000) }
+main :: proc() -> int {
+	A : matrix[2,2]complex32
+	A[0,0]=mk32(0x7bff,0x7bff); A[0,1]=mk32(0x4000,0x3c00); A[1,0]=mk32(0x0001,0x8000); A[1,1]=mk32(0x7c00,0x3c00)
+	B : matrix[2,2]complex32
+	B[0,0]=mk32(0x4000,0x4000); B[0,1]=mk32(0xbc00,0x4000); B[1,0]=mk32(0x3c00,0x3800); B[1,1]=mk32(0x0000,0x8000)
+	P := A*B
+	if bits32(P[0,0]) != 0x7c00fe00 { return 100 }
+	if bits32(P[0,1]) != 0x7c007c00 { return 101 }
+	if bits32(P[1,0]) != 0x7c00fc00 { return 102 }
+	if bits32(P[1,1]) != 0xfe00fe00 { return 103 }
+	S := A+B
+	if bits32(S[0,0]) != 0x7bff7bff { return 104 }
+	if bits32(S[0,1]) != 0x3c004200 { return 105 }
+	if bits32(S[1,0]) != 0x3c003800 { return 106 }
+	if bits32(S[1,1]) != 0x7c003c00 { return 107 }
+	D := A-B
+	if bits32(D[0,0]) != 0x7bff7bff { return 108 }
+	if bits32(D[0,1]) != 0x4200bc00 { return 109 }
+	if bits32(D[1,0]) != 0xbc00b800 { return 110 }
+	if bits32(D[1,1]) != 0x7c003c00 { return 111 }
+	D2 := B-A
+	if bits32(D2[0,0]) != 0xfbfffbff { return 112 }
+	if bits32(D2[0,1]) != 0xc2003c00 { return 113 }
+	if bits32(D2[1,1]) != 0xfc00bc00 { return 114 }
+	N := -A
+	if bits32(N[0,0]) != 0xfbfffbff { return 115 }
+	if bits32(N[0,1]) != 0xc000bc00 { return 116 }
+	if bits32(N[1,0]) != 0x80010000 { return 117 }
+	if bits32(N[1,1]) != 0xfc00bc00 { return 118 }
+	CJ := conj(A)
+	if bits32(CJ[0,0]) != 0xfbff7bff { return 119 }
+	if bits32(CJ[0,1]) != 0xc0003c00 { return 120 }
+	if bits32(CJ[1,0]) != 0x80018000 { return 121 }
+	if bits32(CJ[1,1]) != 0xfc003c00 { return 122 }
+	HA := A; HA[1,1]=mk32(0x3c00,0x3800)
+	H := intrinsics.hadamard_product(HA, B)
+	if bits32(H[0,0]) != 0x7c00fe00 { return 123 }
+	if bits32(H[0,1]) != 0x42004400 { return 124 }
+	if bits32(H[1,0]) != 0x00008001 { return 125 }
+	if bits32(H[1,1]) != 0x00008000 { return 126 }
+	va : [2]complex32; va[0]=mk32(0x7bff,0x7bff); va[1]=mk32(0x4000,0x3c00)
+	vb : [2]complex32; vb[0]=mk32(0x4000,0x4000); vb[1]=mk32(0xbc00,0x4000)
+	O := intrinsics.outer_product(va, vb)
+	if bits32(O[0,0]) != 0x7c00fe00 { return 127 }
+	if bits32(O[0,1]) != 0x7c007c00 { return 128 }
+	if bits32(O[1,0]) != 0x4600c000 { return 129 }
+	if bits32(O[1,1]) != 0x42004400 { return 130 }
+	r13 : matrix[1,3]complex32
+	r13[0,0]=RE(0x3c00); r13[0,1]=RE(0x3c00); r13[0,2]=RE(0x3c00)
+	c1 : matrix[3,1]complex32
+	c1[0,0]=RE(0x3c00); c1[1,0]=RE(0x1000); c1[2,0]=RE(0x1000)
+	if bits32((r13*c1)[0,0]) != 0x00003c00 { return 131 }
+	c2 : matrix[3,1]complex32
+	c2[0,0]=RE(0x1000); c2[1,0]=RE(0x1000); c2[2,0]=RE(0x3c00)
+	if bits32((r13*c2)[0,0]) != 0x00003c01 { return 132 }
+	c3 : matrix[3,1]complex32
+	c3[0,0]=RE(0x7bff); c3[1,0]=RE(0x7bff); c3[2,0]=RE(0xfbff)
+	if bits32((r13*c3)[0,0]) != 0x00007c00 { return 133 }
+	c4 : matrix[3,1]complex32
+	c4[0,0]=IM(0x3c00); c4[1,0]=IM(0x1000); c4[2,0]=IM(0x1000)
+	if bits32((r13*c4)[0,0]) != 0x3c000000 { return 134 }
+	A23 : matrix[2,3]complex32
+	A23[0,0]=mk32(0x7bff,0x7bff); A23[0,1]=mk32(0x4000,0x3c00); A23[0,2]=mk32(0x0001,0x8000)
+	A23[1,0]=RE(0x3c00); A23[1,1]=RE(0x4000); A23[1,2]=RE(0xbc00)
+	B32 : matrix[3,2]complex32
+	B32[0,0]=mk32(0x4000,0x4000); B32[0,1]=mk32(0xbc00,0x4000)
+	B32[1,0]=mk32(0x3c00,0x3800); B32[1,1]=mk32(0x0000,0x8000)
+	B32[2,0]=mk32(0x7e01,0x3c00); B32[2,1]=mk32(0x4000,0x4000)
+	Q := A23*B32
+	if bits32(Q[0,0]) != 0x7e017e01 { return 135 }
+	if bits32(Q[0,1]) != 0x7c007c00 { return 136 }
+	if bits32(Q[1,0]) != 0x7e017e01 { return 137 }
+	if bits32(Q[1,1]) != 0xc2000000 { return 138 }
+	C3 : matrix[3,3]complex32
+	for i in 0..<3 { for j in 0..<3 { C3[i,j] = mk32(u16(0x3c00 + i*0x100 + j*0x10), u16(0x4000 - i*0x100 - j*0x20)) } }
+	C3[1,1] = mk32(0x7bff, 0x7bff)
+	D3 := C3
+	D3[0,2] = mk32(0x0001, 0x03ff); D3[2,0] = mk32(0xfc00, 0x7c00)
+	P3 := C3*D3
+	want3 := []u32{0xfe007c00,0x7c00fe00,0x48584274, 0xfe00fe00,0x7c00fe00,0x7c00fe00, 0xfe007c00,0x7c00fe00,0x486c3428}
+	for i in 0..<3 { for j in 0..<3 {
+		if bits32(P3[i,j]) != want3[i*3+j] { return 139 + i*3 + j }
+	} }
+	S3 := C3+D3
+	wantS3 := []u32{0x40004400,0x401043e0,0x3c203fc0, 0x41004300,0x7c007c00,0x412042c0, 0xfc007c00,0x421041e0,0x422041c0}
+	for i in 0..<3 { for j in 0..<3 {
+		if bits32(S3[i,j]) != wantS3[i*3+j] { return 148 + i*3 + j }
+	} }
+	RA : #row_major matrix[2,2]complex32
+	RA[0,0]=A[0,0]; RA[0,1]=A[0,1]; RA[1,0]=A[1,0]; RA[1,1]=A[1,1]
+	RB : #row_major matrix[2,2]complex32
+	RB[0,0]=B[0,0]; RB[0,1]=B[0,1]; RB[1,0]=B[1,0]; RB[1,1]=B[1,1]
+	RP := RA*RB
+	if bits32(RP[0,0]) != 0x7c00fe00 { return 157 }
+	if bits32(RP[0,1]) != 0x7c007c00 { return 158 }
+	if bits32(RP[1,0]) != 0x7c00fc00 { return 159 }
+	if bits32(RP[1,1]) != 0xfe00fe00 { return 160 }
+	C32 :: distinct complex32
+	DA : matrix[2,2]C32
+	DA[0,0]=C32(mk32(0x7bff,0x7bff)); DA[0,1]=C32(mk32(0x4000,0x3c00)); DA[1,0]=C32(mk32(0x0001,0x8000)); DA[1,1]=C32(mk32(0x7c00,0x3c00))
+	DB : matrix[2,2]C32
+	DB[0,0]=C32(mk32(0x4000,0x4000)); DB[0,1]=C32(mk32(0xbc00,0x4000)); DB[1,0]=C32(mk32(0x3c00,0x3800)); DB[1,1]=C32(mk32(0x0000,0x8000))
+	DP := DA*DB
+	if transmute(u32)DP[0,0] != 0x7c00fe00 { return 161 }
+	if transmute(u32)DP[0,1] != 0x7c007c00 { return 162 }
+	if transmute(u32)DP[1,0] != 0x7c00fc00 { return 163 }
+	if transmute(u32)DP[1,1] != 0xfe00fe00 { return 164 }
+	Mm : matrix[3,3]complex32
+	for i in 0..<3 { for j in 0..<3 { Mm[i,j]=mk32(u16(0x3c00+i*0x100+j*0x10), u16(0x4000-j*0x100)) } }
+	va3 : [3]complex32; va3[0]=mk32(0x7bff,0x7bff); va3[1]=mk32(0x4000,0x3c00); va3[2]=mk32(0x0001,0x8000)
+	mv := Mm*va3
+	if bits32(mv[0]) != 0x7c007c00 { return 165 }
+	if bits32(mv[1]) != 0x7c00fe00 { return 166 }
+	if bits32(mv[2]) != 0x7c00fe00 { return 167 }
+	vm := va3*Mm
+	if bits32(vm[0]) != 0x7c007c00 { return 168 }
+	if bits32(vm[1]) != 0x7c00fe00 { return 169 }
+	if bits32(vm[2]) != 0x7c00fe00 { return 170 }
+	one : matrix[1,1]complex32; one[0,0]=mk32(0x8000,0x8000)
+	two : matrix[1,1]complex32; two[0,0]=mk32(0x0000,0x3c00)
+	if bits32((one*two)[0,0]) != 0x00000000 { return 171 }
+	if bits32(one[0,0]*two[0,0]) != 0x80000000 { return 172 }
+	C := A; C *= B
+	if bits32(C[0,0]) != 0x7c00fe00 { return 173 }
+	if bits32(C[1,1]) != 0xfe00fe00 { return 174 }
+	C = A; C += B
+	if bits32(C[0,1]) != 0x3c004200 { return 175 }
+	C = A; C -= B
+	if bits32(C[1,0]) != 0xbc00b800 { return 176 }
+	return 42
+}'
+
+build_and_run complex32_matrix_scalar 42 'package main
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+main :: proc() -> int {
+	A : matrix[2,2]complex32
+	A[0,0]=mk32(0x7bff,0x7bff); A[0,1]=mk32(0x4000,0x3c00); A[1,0]=mk32(0x0001,0x8000); A[1,1]=mk32(0x7c00,0x3c00)
+	s := mk32(0x4000,0x4000)
+	P := s*A
+	if bits32(P[0,0]) != 0x7c00fe00 { return 100 }
+	if bits32(P[0,1]) != 0x4600c000 { return 101 }
+	if bits32(P[1,0]) != 0x00028002 { return 102 }
+	if bits32(P[1,1]) != 0x7c00fc00 { return 103 }
+	P = A*2
+	if bits32(P[0,0]) != 0x7c007c00 { return 104 }
+	if bits32(P[0,1]) != 0x44004000 { return 105 }
+	if bits32(P[1,0]) != 0xfe00fe00 { return 106 }
+	if bits32(P[1,1]) != 0x7c00fe00 { return 107 }
+	P = 2*A
+	if bits32(P[0,0]) != 0x7c007c00 { return 108 }
+	if bits32(P[0,1]) != 0xfe00fe00 { return 109 }
+	if bits32(P[1,0]) != 0x00020000 { return 110 }
+	if bits32(P[1,1]) != 0x7c00fe00 { return 111 }
+	P = A*2.0
+	if bits32(P[0,0]) != 0x7c007c00 { return 112 }
+	if bits32(P[1,0]) != 0xfe00fe00 { return 113 }
+	P = A+2
+	if bits32(P[0,0]) != 0x7bff7bff { return 114 }
+	if bits32(P[0,1]) != 0x40003c00 { return 115 }
+	if bits32(P[1,0]) != 0x00010000 { return 116 }
+	if bits32(P[1,1]) != 0x7c004200 { return 117 }
+	P = 2+A
+	if bits32(P[1,1]) != 0x7c004200 { return 118 }
+	P = A-2
+	if bits32(P[0,1]) != 0x40003c00 { return 119 }
+	if bits32(P[1,0]) != 0x00018000 { return 120 }
+	if bits32(P[1,1]) != 0x7c00bc00 { return 121 }
+	P = 2-A
+	if bits32(P[0,0]) != 0xfbfffbff { return 122 }
+	if bits32(P[0,1]) != 0xc000bc00 { return 123 }
+	if bits32(P[1,0]) != 0x80010000 { return 124 }
+	if bits32(P[1,1]) != 0xfc003c00 { return 125 }
+	C := A; C *= 2
+	if bits32(C[0,0]) != 0x7c007c00 { return 126 }
+	if bits32(C[1,0]) != 0xfe00fe00 { return 127 }
+	C = A; C *= 2.0
+	if bits32(C[0,1]) != 0x44004000 { return 128 }
+	if bits32(C[1,1]) != 0x7c00fe00 { return 129 }
+	return 42
+}'
+
+build_and_run_ssa complex32_matrix_scalar_ssa 42 'package main
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+main :: proc() -> int {
+	A : matrix[2,2]complex32
+	A[0,0]=mk32(0x7bff,0x7bff); A[0,1]=mk32(0x4000,0x3c00); A[1,0]=mk32(0x0001,0x8000); A[1,1]=mk32(0x7c00,0x3c00)
+	s := mk32(0x4000,0x4000)
+	P := s*A
+	if bits32(P[0,0]) != 0x7c00fe00 { return 100 }
+	if bits32(P[0,1]) != 0x4600c000 { return 101 }
+	if bits32(P[1,0]) != 0x00028002 { return 102 }
+	if bits32(P[1,1]) != 0x7c00fc00 { return 103 }
+	P = A*2
+	if bits32(P[0,0]) != 0x7c007c00 { return 104 }
+	if bits32(P[0,1]) != 0x44004000 { return 105 }
+	if bits32(P[1,0]) != 0xfe00fe00 { return 106 }
+	if bits32(P[1,1]) != 0x7c00fe00 { return 107 }
+	P = 2*A
+	if bits32(P[0,0]) != 0x7c007c00 { return 108 }
+	if bits32(P[0,1]) != 0xfe00fe00 { return 109 }
+	if bits32(P[1,0]) != 0x00020000 { return 110 }
+	if bits32(P[1,1]) != 0x7c00fe00 { return 111 }
+	P = A*2.0
+	if bits32(P[0,0]) != 0x7c007c00 { return 112 }
+	if bits32(P[1,0]) != 0xfe00fe00 { return 113 }
+	P = A+2
+	if bits32(P[0,0]) != 0x7bff7bff { return 114 }
+	if bits32(P[0,1]) != 0x40003c00 { return 115 }
+	if bits32(P[1,0]) != 0x00010000 { return 116 }
+	if bits32(P[1,1]) != 0x7c004200 { return 117 }
+	P = 2+A
+	if bits32(P[1,1]) != 0x7c004200 { return 118 }
+	P = A-2
+	if bits32(P[0,1]) != 0x40003c00 { return 119 }
+	if bits32(P[1,0]) != 0x00018000 { return 120 }
+	if bits32(P[1,1]) != 0x7c00bc00 { return 121 }
+	P = 2-A
+	if bits32(P[0,0]) != 0xfbfffbff { return 122 }
+	if bits32(P[0,1]) != 0xc000bc00 { return 123 }
+	if bits32(P[1,0]) != 0x80010000 { return 124 }
+	if bits32(P[1,1]) != 0xfc003c00 { return 125 }
+	C := A; C *= 2
+	if bits32(C[0,0]) != 0x7c007c00 { return 126 }
+	if bits32(C[1,0]) != 0xfe00fe00 { return 127 }
+	C = A; C *= 2.0
+	if bits32(C[0,1]) != 0x44004000 { return 128 }
+	if bits32(C[1,1]) != 0x7c00fe00 { return 129 }
 	return 42
 }'
 
