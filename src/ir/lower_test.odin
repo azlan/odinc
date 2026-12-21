@@ -1129,6 +1129,35 @@ main :: proc() -> int {
 		0,
 	},
 	{
+		// Runtime-size mem_copy/mem_zero in the interpreter: counts 0, 1,
+		// odd and large, sentinel past the count preserved.
+		"dyn_mem_interp",
+		`package main
+work :: proc(n: int) -> int {
+	src: [4096]u8
+	dst: [4096]u8
+	for i in 0 ..< 4096 { src[i] = u8(i * 11 + 5) }
+	for i in 0 ..< 4096 { dst[i] = 0xAB }
+	mem_copy(&dst[0], &src[0], n)
+	for i in 0 ..< n {
+		if dst[i] != src[i] { return 1 }
+	}
+	mem_zero(&dst[0], n)
+	for i in 0 ..< n {
+		if dst[i] != 0 { return 2 }
+	}
+	return 0
+}
+main :: proc() -> int {
+	sizes := [8]int{0, 1, 3, 8, 17, 100, 999, 4096}
+	for n in sizes {
+		if work(n) != 0 { return 3 }
+	}
+	return 0
+}`,
+		0,
+	},
+	{
 		// By-value aggregate arguments at and above the selector's unrolled
 		// cap (256 bytes): the outgoing copy is one rep movsb above it, and
 		// the callee's writes to its parameter must not reach the caller.
@@ -6480,6 +6509,111 @@ main :: proc() -> int {
 	if b[3] != 5 { return 3 }
 	mem_zero(&b[0], 8)
 	if b[0] != 0 || b[7] != 0 { return 4 }
+	return 42
+}`,
+	},
+	{
+		// Fixed-size aggregate copies at and above the selector's unrolled
+		// caps (512 copy / 1024 zero): Vec128 blocks, GP-word and byte
+		// tails, and the rep movsb/rep stosb paths above them. Sizes are
+		// in the type, so each assignment lowers to one Blit/Mem_Zero.
+		"blit_size_caps",
+		`package main
+chk :: #force_no_inline proc(src, dst: []u8) -> bool {
+	if len(src) != len(dst) { return false }
+	for i in 0 ..< len(src) {
+		if src[i] != dst[i] { return false }
+	}
+	return true
+}
+fill :: #force_no_inline proc(dst: []u8) {
+	for i in 0 ..< len(dst) { dst[i] = u8(i * 31 + 7) }
+}
+main :: proc() -> int {
+	a7: [7]u8
+	a8: [8]u8
+	a17: [17]u8
+	a24: [24]u8
+	a25: [25]u8
+	a512: [512]u8
+	a513: [513]u8
+	a520: [520]u8
+	a1032: [1032]u8
+	fill(a7[:])
+	fill(a8[:])
+	fill(a17[:])
+	fill(a24[:])
+	fill(a25[:])
+	fill(a512[:])
+	fill(a513[:])
+	fill(a520[:])
+	fill(a1032[:])
+	b7 := a7
+	b8 := a8
+	b17 := a17
+	b24 := a24
+	b25 := a25
+	b512 := a512
+	b513 := a513
+	b520 := a520
+	b1032 := a1032
+	if !chk(a7[:], b7[:]) { return 1 }
+	if !chk(a8[:], b8[:]) { return 2 }
+	if !chk(a17[:], b17[:]) { return 3 }
+	if !chk(a24[:], b24[:]) { return 4 }
+	if !chk(a25[:], b25[:]) { return 5 }
+	if !chk(a512[:], b512[:]) { return 6 }
+	if !chk(a513[:], b513[:]) { return 7 }
+	if !chk(a520[:], b520[:]) { return 8 }
+	if !chk(a1032[:], b1032[:]) { return 9 }
+	z1024: [1024]u8
+	z1025: [1025]u8
+	z16: [16]u8
+	z17: [17]u8
+	for v in z1024 { if v != 0 { return 10 } }
+	for v in z1025 { if v != 0 { return 11 } }
+	for v in z16 { if v != 0 { return 12 } }
+	for v in z17 { if v != 0 { return 13 } }
+	z1025[1024] = 5
+	if z1025[0] != 0 || z1025[1024] != 5 { return 14 }
+	return 42
+}`,
+	},
+	{
+		// Runtime-size mem_copy/mem_zero (the dynamic rep ops): empty,
+		// single-byte, odd and large counts, with a sentinel byte past
+		// the count that must survive; backward mem_move still overlaps.
+		"dyn_mem_sizes",
+		`package main
+work :: #force_no_inline proc(n: int) -> int {
+	src: [8192]u8
+	dst: [8192]u8
+	for i in 0 ..< 8192 { src[i] = u8(i * 13 + 3) }
+	for i in 0 ..< 8192 { dst[i] = 0xEE }
+	mem_copy(&dst[0], &src[0], n)
+	for i in 0 ..< n {
+		if dst[i] != src[i] { return 100 + i % 50 }
+	}
+	if dst[n] != 0xEE { return 1 }
+	mem_zero(&dst[0], n)
+	for i in 0 ..< n {
+		if dst[i] != 0 { return 2 }
+	}
+	if n < 8192 && dst[n] != 0xEE { return 3 }
+	return 42
+}
+main :: proc() -> int {
+	sizes := [18]int{0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 64, 100, 255, 256, 257, 512, 1000, 4097}
+	for n in sizes {
+		if work(n) != 42 { return n % 97 + 1 }
+	}
+	a: [16]u8 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	mem_move(&a[3], &a[0], 13)
+	if a[3] != 1 || a[15] != 13 || a[2] != 3 { return 90 }
+	// String concatenation copies through the same dynamic copy.
+	x := ""
+	for i in 0 ..< 300 { x = x + "ab" }
+	if len(x) != 600 || x[599] != 'b' || x[300] != 'a' { return 91 }
 	return 42
 }`,
 	},
