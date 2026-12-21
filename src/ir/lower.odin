@@ -3601,12 +3601,16 @@ lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return result_val
 		}
 		// Single-result call: the result itself is the error value (or a bool).
+		// Used for its value, the expression yields that result.
 		err_val := lower_expr(l, left)
 		if l.failed {
 			return INVALID_VALUE
 		}
 		lower_or_check(l, call_rets[0], err_val, e.or_index, action, e.label)
-		return INVALID_VALUE
+		if e.type == types.INVALID || types.kind_of(tt, e.type) == .Void {
+			return INVALID_VALUE
+		}
+		return err_val
 	}
 	if left.kind == .Atomic && left.or_index == 6 {
 		// The compare-exchange's second result is the ok flag; the or-check
@@ -3678,14 +3682,39 @@ lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		return ptr_v
 	}
+	if left.kind == .Index && left.left != nil && is_map_type(l, left.left.type) {
+		// `m[k] or_*`: the found flag is the error result and the entry is
+		// the value (evaluated once, like lower_or_else's map case). The
+		// generic tail below would check the value itself as an aggregate
+		// error and hand back no value at all.
+		r, found := lower_map_lookup(l, left.left, left.right)
+		if !found {
+			return INVALID_VALUE
+		}
+		lower_or_check(l, types.BOOL, r.found, e.or_index, action, e.label)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		if e.type == types.INVALID || types.kind_of(tt, e.type) == .Void {
+			return INVALID_VALUE
+		}
+		if value_class(l.tt, e.type) == .Mem {
+			return payload_ptr(l, r.value, e.type)
+		}
+		return load(&l.b, payload_ptr(l, r.value, e.type), e.type)
+	}
 	// Non-call expression (e.g. a bool or error-typed expression used with
-	// or_return): evaluate it directly as the error value.
+	// or_return): evaluate it directly as the error value. Used for its
+	// value, the expression yields that evaluated operand.
 	err_val := lower_expr(l, left)
 	if l.failed {
 		return INVALID_VALUE
 	}
 	lower_or_check(l, left.type, err_val, e.or_index, action, e.label)
-	return INVALID_VALUE
+	if e.type == types.INVALID || types.kind_of(tt, e.type) == .Void {
+		return INVALID_VALUE
+	}
+	return err_val
 }
 
 // lower_or_else lowers `x or_else fallback`: evaluate `x` once, take its first
