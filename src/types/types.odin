@@ -381,13 +381,13 @@ table_init :: proc(t: ^Table) {
 		t.aliases[string(key2)] = fmfs
 		register_suffix_name(t, string(key2), fmfs)
 	}
-	add_enum(t, "Calling_Convention", U8)
-	add_enum(t, "Odin_Arch", INT)
-	add_enum(t, "Odin_OS", INT)
-	add_enum(t, "Odin_Platform_Subtarget", INT)
-	add_enum(t, "Odin_Endian", INT)
+	add_enum_sized(t, "Calling_Convention", U8, 6)
+	add_enum_sized(t, "Odin_Arch", INT, 8)
+	add_enum_sized(t, "Odin_OS", INT, 12)
+	add_enum_sized(t, "Odin_Platform_Subtarget", INT, 5)
+	add_enum_sized(t, "Odin_Endian", INT, 2)
 	{
-		sf := add_enum(t, "Odin_Sanitizer_Flag", U32)
+		sf := add_enum_sized(t, "Odin_Sanitizer_Flag", U32, 3)
 		add_named_bit_set(t, "Odin_Sanitizer_Flags", sf, 32)
 	}
 	append_fast(&t.infos, Info{kind = .Quaternion64, size = 8, align = 2, elem = F16, name = "quaternion64"})
@@ -470,16 +470,16 @@ table_init :: proc(t: ^Table) {
 	add_endian_type(t, "f16be", F16, 2)
 	add_endian_type(t, "f32be", F32, 2)
 	add_endian_type(t, "f64be", F64, 2)
-	add_enum(t, "Error_Pos_Style", INT)
-	add_enum(t, "Odin_Optimization_Mode", INT)
-	add_enum(t, "Odin_Build_Mode", INT)
+	add_enum_sized(t, "Error_Pos_Style", INT, 3)
+	add_enum_sized(t, "Odin_Optimization_Mode", INT, 4)
+	add_enum_sized(t, "Odin_Build_Mode", INT, 6)
 	add_distinct(t, "b8", U8)
 	add_distinct(t, "b16", U16)
 	add_distinct(t, "b32", U32)
 	add_distinct(t, "b64", U64)
-	add_enum(t, "Atomic_Memory_Order", INT)
-	add_enum(t, "Unroll_Tail", INT)
-	add_enum(t, "Futex_Operation", INT)
+	add_enum_sized(t, "Atomic_Memory_Order", INT, 6)
+	add_enum_sized(t, "Unroll_Tail", INT, 3)
+	add_enum_sized(t, "Futex_Operation", INT, 2)
 }
 
 table_destroy :: proc(t: ^Table) {
@@ -1042,6 +1042,20 @@ add_enum :: proc(t: ^Table, name: string, underlying: ID) -> ID {
 	_id := ID(len(t.infos) - 1)
 	register_named_type(t, owned_name, _id)
 	return _id
+}
+
+// add_enum_sized is add_enum for compiler-known builtin enums whose
+// members are the sequential values 0..<member_count: it records the
+// span in the info (as source-enum registration does) so enumerated
+// arrays and the export builtin prefix agree in every fresh table.
+// Counts must match the member lists in sema's append_builtin_enum.
+add_enum_sized :: proc(t: ^Table, name: string, underlying: ID, member_count: int) -> ID {
+	id := add_enum(t, name, underlying)
+	info := info_of(t, id)
+	info.enum_min_value = 0
+	info.enum_max_value = i64(member_count - 1)
+	info.array_len = member_count
+	return id
 }
 
 add_pointer :: proc(t: ^Table, elem: ID) -> ID {
