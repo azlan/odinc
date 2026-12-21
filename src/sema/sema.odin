@@ -33832,6 +33832,27 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 									// with the literal's checked type.
 								} else if used_brace && (all_bound_brace || later_concrete_lit) {
 									skip_infer_lit = true
+								} else if param.variadic && oa < len(e.arg_names) && e.arg_names[oa] != "" && named_param_matches(param.name, e.arg_names[oa]) {
+									// A named variadic argument supplies the
+									// whole slice (`elems = {1, 2}` for
+									// `..$T`): bind the element type from
+									// the literal's elements, like a slice
+									// parameter.
+									bok_vv := true
+									for arg_vv in brace_ast_br.args {
+										if arg_vv == nil { continue }
+										et_vv := untyped_literal_elem_type(c, arg_vv)
+										if et_vv == types.INVALID { continue }
+										if !infer_poly_from_type(c, tmpl, param.type_expr, et_vv, bounds, &int_bounds) {
+											bok_vv = false
+											break
+										}
+									}
+									if bok_vv {
+										skip_infer_lit = true
+									} else {
+										brace_infer_failed = true
+									}
 								} else if bok_br, bhandled_br := infer_poly_from_untyped_literal(c, tmpl, param.type_expr, brace_ast_br, bounds, &int_bounds); bhandled_br {
 									if bok_br {
 										skip_infer_lit = true
@@ -38725,7 +38746,15 @@ diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 
 			if spread_ai >= 0 {
 				spread_src := e.args[spread_ai]
 				if spread_src.kind == .Spread { spread_src = spread_src.left }
+				// A named variadic argument (`elems = {...}`) supplies the
+				// whole slice, so a bare brace literal takes the slice type
+				// as its expected type (the reference accepts it there,
+				// unlike a positional variadic brace argument).
+				saved_exp_spr := c.expected_type
+				c.expected_type = slice_type
+				convert_brace_literal(c, spread_src, slice_type)
 				inner := check_expr(c, spread_src, false)
+				c.expected_type = saved_exp_spr
 				if inner == nil {
 					return nil
 				}
