@@ -1942,7 +1942,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 			memo_s = proc_hash_memo_init(&inc_state.session.program)
 			fresh_memo = true
 		}
-		if session_persist_save(&inc_state.session, ast_file, main_counts_before, inc_state.body_hashes, loaded.imports_fp, cc.compiler_fp, inc_state.skel_hash, test_mode, abs_src, &memo_s, preload_fp, preload_ok) {
+		if session_persist_save(&inc_state.session, ast_file, main_counts_before, inc_state.body_hashes, loaded.imports_fp, cc.compiler_fp, inc_state.skel_hash, test_mode, abs_src, &memo_s, preload_fp, preload_ok, &loaded) {
 			session_persist_trim()
 		}
 		if fresh_memo {

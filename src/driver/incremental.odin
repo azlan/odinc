@@ -86,6 +86,7 @@ Incremental_State :: struct {
 	persistent_alloc: runtime.Allocator,
 	file_metas:      []File_Meta,
 	dir_metas:       []File_Meta,
+	strict_metas:    []File_Meta,
 	build_count:     int,
 	emit_cache:      x64.Emit_Cache,
 	cache_arena:     arena.Arena,
@@ -1555,6 +1556,13 @@ incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File
 			state.dir_metas[i] = meta
 		}
 	}
+	state.strict_metas = make([]File_Meta, len(manifest_paths.strict))
+	for path, i in manifest_paths.strict {
+		meta, ok := fast_stat(path)
+		if ok {
+			state.strict_metas[i] = meta
+		}
+	}
 }
 
 @(private)
@@ -1570,6 +1578,13 @@ incremental_deps_unchanged :: proc(state: ^Incremental_State) -> bool {
 		meta, ok := fast_stat(path)
 		if !ok || !meta_matches_dir(meta, state.dir_metas[i]) {
 			inc_debug_log("dependency dir changed: %s", path)
+			return false
+		}
+	}
+	for path, i in state.manifest_paths.strict {
+		meta, ok := fast_stat(path)
+		if !ok || !meta_matches_file(meta, state.strict_metas[i]) {
+			inc_debug_log("dependency load target changed: %s", path)
 			return false
 		}
 	}
@@ -2050,7 +2065,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	cache_prepare_context_known(&cc2, src_req, text, state.test_mode, state.compiler_fp)
 	cc2.key = packages.combine_fingerprints(cc2.seed_fp, state.imports_fp)
 	if cache_store(cc2.key, image) {
-		manifest_write(cc2.context_key, cc2.key, cc2.main_hash, &state.manifest_paths)
+		manifest_write(cc2.context_key, cc2.key, &cc2, &state.manifest_paths)
 	}
 	msg := ""
 	if show_timings {

@@ -42,7 +42,7 @@ import x64 "../backend/x64"
 SESSION_PERSIST_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'S', 'E', 'S', '1'}
 
 @(private)
-SESSION_PERSIST_VERSION :: u16(4)
+SESSION_PERSIST_VERSION :: u16(5)
 
 // magic(8) + version(2) + flags(2) + slot(16) + payload length(8) +
 // imports(16) + skeleton(16) + type-table fingerprint(8) + main proc count(4)
@@ -53,12 +53,21 @@ SESSION_PERSIST_VERSION :: u16(4)
 // flag. The version bump rejects every entry saved under the old
 // reachable-only entry semantics (dead entry procedures were never checked
 // in them), so a resumed build re-checks from source instead of trusting a
-// stale session that skipped those bodies. v4: the header gains the
-// pre-load skeleton fingerprint (see preload_skeleton_fp): appended at the
-// end so every earlier field keeps its offset and the payload (identity
-// block + session export) is byte-identical to v3. The version bump also
-// makes the candidate check reject v3 headers by itself: a v3 entry can
-// never be resumed by this compiler, so it must not disable pruning.
+// stale session that skipped those bodies.
+// v4: the header gains the pre-load skeleton fingerprint (see
+// preload_skeleton_fp): appended at the end so every earlier field keeps its
+// offset and the payload (identity block + session export) is byte-identical
+// to v3. The version bump also makes the candidate check reject v3 headers by
+// itself: a v3 entry can never be resumed by this compiler, so it must not
+// disable pruning.
+// v5: the identity section ends with one record per loaded package (path,
+// content fingerprint, code fingerprint - the comment/whitespace-insensitive
+// token identity of session_identity.odin). An entry whose imported graph
+// changed only in comments or whitespace is now accepted instead of forcing a
+// full re-check; the header's import fingerprint stays as a fast path and may
+// be stale after such a resume (records decide validity, never the header).
+// v5 exists because v4 was claimed by two different layouts (preload-only and
+// package-records-only); the preload field keeps its v4 offset.
 @(private)
 SESSION_PERSIST_HEADER :: 116
 
@@ -211,6 +220,7 @@ Session_Persist :: struct {
 	proc_count:      int,
 	global_count:    int,
 	type_count:      int,
+	pkg_records:     []Session_Pkg_Record,
 	valid:           bool,
 	debug:           bool,
 }
@@ -218,13 +228,18 @@ Session_Persist :: struct {
 session_persist_destroy :: proc(s: ^Session_Persist) {
 	delete(s.body_hashes)
 	delete(s.proc_hashes)
+	delete(s.pkg_records)
 	delete(s.buffer)
 	s^ = {}
 }
 
 // session_persist_load reads and header-validates the entry for this program
 // identity. The session payload itself is only read by session_persist_import.
-session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint, test_mode: bool, imports_fp: packages.Fingerprint, skel_hash: packages.Fingerprint, main_proc_count: int) -> Session_Persist {
+// `loaded` is the freshly loaded package graph: when the header's content
+// fingerprint changed, the per-package code identity decides whether the edit
+// was comments/whitespace only. `exclude` is the entry file path (covered by
+// the skeleton hash, not by the package records).
+session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint, test_mode: bool, imports_fp: packages.Fingerprint, skel_hash: packages.Fingerprint, main_proc_count: int, loaded: ^packages.Loaded = nil) -> Session_Persist {
 	e: Session_Persist
 	e.debug = session_persist_debug()
 	slot := session_slot_key(compiler_fp, abs_src, test_mode)
@@ -264,11 +279,7 @@ session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint,
 		delete(buf)
 		return e
 	}
-	if read_u64_le(buf, 36) != imports_fp.a || read_u64_le(buf, 44) != imports_fp.b {
-		if e.debug { fmt.eprintln("session persist: import graph fingerprint mismatch") }
-		delete(buf)
-		return e
-	}
+	imports_match := read_u64_le(buf, 36) == imports_fp.a && read_u64_le(buf, 44) == imports_fp.b
 	if read_u64_le(buf, 52) != skel_hash.a || read_u64_le(buf, 60) != skel_hash.b {
 		if e.debug { fmt.eprintln("session persist: skeleton hash mismatch") }
 		delete(buf)
@@ -286,7 +297,8 @@ session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint,
 		return e
 	}
 	// Identity section: body hashes (parallel to the main procedures) then
-	// one checked-content hash per program procedure.
+	// one checked-content hash per program procedure, then one record per
+	// loaded package (v4).
 	r := persist.reader_make(buf[SESSION_PERSIST_HEADER:])
 	n_body := int(persist.get_u32(&r))
 	n_procs := int(persist.get_u32(&r))
@@ -304,9 +316,36 @@ session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint,
 		e.proc_hashes[i].a = persist.get_u64(&r)
 		e.proc_hashes[i].b = persist.get_u64(&r)
 	}
+	n_pkg := int(persist.get_u32(&r))
+	if !r.ok || n_pkg < 0 || n_pkg > len(buf) {
+		delete(buf)
+		return e
+	}
+	e.pkg_records = make([]Session_Pkg_Record, n_pkg)
+	for i in 0 ..< n_pkg {
+		e.pkg_records[i].path = persist.get_str_view(&r)
+		e.pkg_records[i].content.a = persist.get_u64(&r)
+		e.pkg_records[i].content.b = persist.get_u64(&r)
+		e.pkg_records[i].code.a = persist.get_u64(&r)
+		e.pkg_records[i].code.b = persist.get_u64(&r)
+	}
 	if !r.ok {
 		delete(buf)
 		return e
+	}
+	if !imports_match {
+		// The imported graph's content fingerprint changed. The entry is
+		// still valid when every package's code identity (token stream,
+		// comments and whitespace ignored) is unchanged: a comment-only
+		// edit re-checks nothing.
+		matched, checked := session_graph_records_match(e.pkg_records, loaded, abs_src)
+		if e.debug {
+			fmt.eprintfln("session persist: import graph fingerprint mismatch (code identity %v, %d package(s) re-tokenized)", matched, checked)
+		}
+		if !matched {
+			delete(buf)
+			return e
+		}
 	}
 	e.reader = r
 	e.buffer = buf
@@ -328,10 +367,12 @@ session_persist_import :: proc(e: ^Session_Persist, session: ^sema.Session, file
 		sema.session_io_debug = false
 		checked.serialize_debug = false
 	}
+	t_imp := time.tick_now()
 	if !sema.session_import(session, &e.reader, sema.Session_Import_Env{file = file, diags = diags}) {
 		if e.debug { fmt.eprintln("session persist: session import failed") }
 		return false
 	}
+	t_imp_end := time.tick_now()
 	// The producing check must have covered the whole entry package (the
 	// driver's builds always ask for that): a session that is neither a
 	// full check nor a full-entry check never checked dead entry
@@ -361,6 +402,7 @@ session_persist_import :: proc(e: ^Session_Persist, session: ^sema.Session, file
 		if e.debug { fmt.eprintln("session persist: type table fingerprint mismatch") }
 		return false
 	}
+	t_tt := time.tick_now()
 	// Every procedure's checked content must be exactly the stored one. The
 	// memo keeps the hashes for the emission replay that follows (the stored
 	// hashes are reused there, so nothing is hashed twice).
@@ -372,6 +414,14 @@ session_persist_import :: proc(e: ^Session_Persist, session: ^sema.Session, file
 			proc_hash_memo_destroy(memo)
 			return false
 		}
+	}
+	if e.debug {
+		t_end := time.tick_now()
+		fmt.eprintfln("session persist import: payload %.1f ms, type table %.1f ms, %d proc hash(es) %.1f ms",
+			time.duration_milliseconds(time.tick_diff(t_imp, t_imp_end)),
+			time.duration_milliseconds(time.tick_diff(t_imp_end, t_tt)),
+			len(session.program.procs),
+			time.duration_milliseconds(time.tick_diff(t_tt, t_end)))
 	}
 	return true
 }
@@ -400,77 +450,137 @@ normalized_table_fp :: proc(data: []u8) -> u64 {
 	return fp
 }
 
+// Session_Prev is the previous entry for a slot, read for dirty-only delta
+// saves and for the unchanged-entry save skip.
+Session_Prev :: struct {
+	buf:             []u8,
+	payload:         []u8,
+	hashes:          []x64.Proc_Hash,
+	body_hashes:     []packages.Fingerprint,
+	pkg_records:     []Session_Pkg_Record,
+	imports_fp:      packages.Fingerprint,
+	types_fp:        u64,
+	raw_tt_fp:       u64,
+	skel_hash:       packages.Fingerprint,
+	main_proc_count: int,
+	proc_count:      int,
+	global_count:    int,
+	type_count:      int,
+	ok:              bool,
+}
+
+@(private)
+session_prev_destroy :: proc(p: ^Session_Prev) {
+	delete(p.hashes)
+	delete(p.body_hashes)
+	delete(p.pkg_records)
+	delete(p.buf)
+	p^ = {}
+}
+
 // session_persist_read_prev reads the previous entry for a slot for
 // dirty-only delta saves: its payload bytes, per-procedure hashes and
 // type-table fingerprints. Any inconsistency returns ok=false and the
 // caller writes a full entry instead.
 @(private)
-session_persist_read_prev :: proc(slot: packages.Fingerprint) -> (buf: []u8, payload: []u8, hashes: []x64.Proc_Hash, types_fp: u64, raw_tt_fp: u64, ok: bool) {
+session_persist_read_prev :: proc(slot: packages.Fingerprint) -> (prev: Session_Prev) {
 	path := session_persist_path(slot)
 	defer delete(path)
 	data, err := os.read_entire_file(path, context.allocator)
 	if err != nil || len(data) < SESSION_PERSIST_HEADER {
-		return nil, nil, nil, 0, 0, false
+		return
+	}
+	fail :: proc(prev: ^Session_Prev) {
+		delete(prev.hashes)
+		delete(prev.body_hashes)
+		delete(prev.pkg_records)
+		delete(prev.buf)
+		prev^ = {}
 	}
 	magic := SESSION_PERSIST_MAGIC
 	for i in 0 ..< 8 {
 		if data[i] != magic[i] {
 			delete(data)
-			return nil, nil, nil, 0, 0, false
+			return
 		}
 	}
 	if u16(data[8]) | u16(data[9]) << 8 != SESSION_PERSIST_VERSION {
 		delete(data)
-		return nil, nil, nil, 0, 0, false
+		return
 	}
 	if read_u64_le(data, 12) != slot.a || read_u64_le(data, 20) != slot.b {
 		delete(data)
-		return nil, nil, nil, 0, 0, false
+		return
 	}
 	payload_len := int(read_u64_le(data, 28))
 	if payload_len < 0 || SESSION_PERSIST_HEADER + payload_len != len(data) {
 		delete(data)
-		return nil, nil, nil, 0, 0, false
+		return
 	}
-	main_count := int(read_u32_le(data, 76))
-	proc_count := int(read_u32_le(data, 80))
-	if main_count < 0 || main_count > 1 << 24 || proc_count < 0 || proc_count > 1 << 24 {
-		delete(data)
-		return nil, nil, nil, 0, 0, false
-	}
-	ident_len := 8 + (main_count + proc_count) * 16
-	if SESSION_PERSIST_HEADER + ident_len > len(data) {
-		delete(data)
-		return nil, nil, nil, 0, 0, false
+	prev.buf = data
+	prev.imports_fp.a = read_u64_le(data, 36)
+	prev.imports_fp.b = read_u64_le(data, 44)
+	prev.skel_hash.a = read_u64_le(data, 52)
+	prev.skel_hash.b = read_u64_le(data, 60)
+	prev.types_fp = read_u64_le(data, 68)
+	prev.main_proc_count = int(read_u32_le(data, 76))
+	prev.proc_count = int(read_u32_le(data, 80))
+	prev.global_count = int(read_u32_le(data, 84))
+	prev.type_count = int(read_u32_le(data, 88))
+	prev.raw_tt_fp = read_u64_le(data, 92)
+	if prev.main_proc_count < 0 || prev.main_proc_count > 1 << 24 ||
+	   prev.proc_count < 0 || prev.proc_count > 1 << 24 {
+		fail(&prev)
+		return
 	}
 	r := persist.reader_make(data[SESSION_PERSIST_HEADER:])
 	n_body := int(persist.get_u32(&r))
 	n_procs := int(persist.get_u32(&r))
-	if !r.ok || n_body != main_count || n_procs != proc_count {
-		delete(data)
-		return nil, nil, nil, 0, 0, false
+	if !r.ok || n_body != prev.main_proc_count || n_procs != prev.proc_count {
+		fail(&prev)
+		return
 	}
-	for _ in 0 ..< n_body {
-		persist.get_u64(&r)
-		persist.get_u64(&r)
+	prev.body_hashes = make([]packages.Fingerprint, n_body)
+	for i in 0 ..< n_body {
+		prev.body_hashes[i].a = persist.get_u64(&r)
+		prev.body_hashes[i].b = persist.get_u64(&r)
 	}
-	hashes = make([]x64.Proc_Hash, n_procs)
+	prev.hashes = make([]x64.Proc_Hash, n_procs)
 	for i in 0 ..< n_procs {
-		hashes[i].a = persist.get_u64(&r)
-		hashes[i].b = persist.get_u64(&r)
+		prev.hashes[i].a = persist.get_u64(&r)
+		prev.hashes[i].b = persist.get_u64(&r)
 	}
-	if !r.ok || r.off != ident_len {
-		delete(hashes)
-		delete(data)
-		return nil, nil, nil, 0, 0, false
+	n_pkg := int(persist.get_u32(&r))
+	if !r.ok || n_pkg < 0 || n_pkg > len(data) {
+		fail(&prev)
+		return
 	}
-	return data, data[SESSION_PERSIST_HEADER + ident_len:], hashes, read_u64_le(data, 68), read_u64_le(data, 92), true
+	prev.pkg_records = make([]Session_Pkg_Record, n_pkg)
+	for i in 0 ..< n_pkg {
+		prev.pkg_records[i].path = persist.get_str_view(&r)
+		prev.pkg_records[i].content.a = persist.get_u64(&r)
+		prev.pkg_records[i].content.b = persist.get_u64(&r)
+		prev.pkg_records[i].code.a = persist.get_u64(&r)
+		prev.pkg_records[i].code.b = persist.get_u64(&r)
+	}
+	if !r.ok {
+		fail(&prev)
+		return
+	}
+	prev.payload = data[SESSION_PERSIST_HEADER + r.off:]
+	prev.ok = true
+	return
 }
 
 // session_persist_save stores the current session for this program identity.
 // The write is atomic (temp file + rename); a failure leaves the previous
-// entry untouched.
-session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Main_Counts, body_hashes: []packages.Fingerprint, imports_fp: packages.Fingerprint, compiler_fp: packages.Fingerprint, skel_hash: packages.Fingerprint, test_mode: bool, abs_src: string, memo: ^Proc_Hash_Memo, preload_fp: packages.Fingerprint, preload_ok: bool) -> bool {
+// entry untouched. When the previous entry already stores exactly what this
+// save would write, nothing is written (the entry stays valid for its own
+// source identity, so a later load re-validates it like any other).
+// `loaded` is the package graph of a driver build: it supplies the per-package
+// identity records. The daemon passes nil and keeps the previous records when
+// they describe the same imported graph.
+session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Main_Counts, body_hashes: []packages.Fingerprint, imports_fp: packages.Fingerprint, compiler_fp: packages.Fingerprint, skel_hash: packages.Fingerprint, test_mode: bool, abs_src: string, memo: ^Proc_Hash_Memo, preload_fp: packages.Fingerprint, preload_ok: bool, loaded: ^packages.Loaded = nil) -> bool {
 	if !session_persist_enabled() || session == nil || file == nil {
 		return false
 	}
@@ -496,20 +606,43 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 	// detection is the same per-procedure content hash the entry itself is
 	// validated with, so a copied record is exactly the record a full
 	// export would write. Any doubt falls back to a full export.
-	prev_buf, prev_payload, prev_hashes, prev_types_fp, prev_raw_tt, have_prev := session_persist_read_prev(slot)
-	defer {
-		delete(prev_hashes)
-		delete(prev_buf)
-	}
+	prev := session_persist_read_prev(slot)
+	defer session_prev_destroy(&prev)
+	have_prev := prev.ok
 	changed: []bool
 	prev_ranges: [][2]int
 	if have_prev {
 		changed = make([]bool, len(session.program.procs))
+		any_changed := false
 		for i in 0 ..< len(session.program.procs) {
 			h := proc_hash_memo_get(memo, &session.program, i)
-			if i >= len(prev_hashes) || h != prev_hashes[i] {
+			if i >= len(prev.hashes) || h != prev.hashes[i] {
 				changed[i] = true
+				any_changed = true
 			}
+		}
+		same_body := len(prev.body_hashes) == len(body_hashes) && len(prev.body_hashes) == counts.procs
+		if same_body {
+			for i in 0 ..< counts.procs {
+				if !fingerprints_equal(prev.body_hashes[i], body_hashes[i]) {
+					same_body = false
+					break
+				}
+			}
+		}
+		if !any_changed && same_body &&
+		   counts.procs == prev.main_proc_count &&
+		   len(session.program.procs) == prev.proc_count &&
+		   len(session.program.globals) == prev.global_count &&
+		   len(session.program.types.infos) == prev.type_count &&
+		   fingerprints_equal(skel_hash, prev.skel_hash) {
+			// Every stored identity is unchanged: the entry on disk is the
+			// exact bytes this save would write. Skip the export and the
+			// write (the payload export is the save's dominant cost).
+			if debug {
+				fmt.eprintfln("session persist save: unchanged entry, skipped (%.1f ms)", time.duration_milliseconds(time.tick_diff(t0, time.tick_now())))
+			}
+			return true
 		}
 	}
 	defer delete(changed)
@@ -517,15 +650,15 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 	if have_prev {
 		ranges: [][2]int
 		ranges_ok: bool
-		ranges, ranges_ok = sema.session_prev_proc_ranges(prev_payload)
-		if ranges_ok && len(ranges) == len(prev_hashes) {
+		ranges, ranges_ok = sema.session_prev_proc_ranges(prev.payload)
+		if ranges_ok && len(ranges) == len(prev.hashes) {
 			use_delta = true
 			prev_ranges = ranges
 		} else {
 			delete(ranges)
 		}
 		if debug {
-			fmt.eprintfln("session persist save: prev proc hashes %d, ranges ok %v (%d), delta %v", len(prev_hashes), ranges_ok, len(prev_ranges), use_delta)
+			fmt.eprintfln("session persist save: prev proc hashes %d, ranges ok %v (%d), delta %v", len(prev.hashes), ranges_ok, len(prev_ranges), use_delta)
 		}
 	}
 	defer delete(prev_ranges)
@@ -534,7 +667,7 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 	tt_data: []u8
 	export_ok := false
 	if use_delta {
-		export_ok = sema.session_export_delta(session, &payload, &tt_data, prev_payload, prev_ranges, changed)
+		export_ok = sema.session_export_delta(session, &payload, &tt_data, prev.payload, prev_ranges, changed)
 	}
 	if !export_ok {
 		export_ok = sema.session_export(session, &payload, &tt_data)
@@ -557,8 +690,8 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 	// when they are unchanged from the previous entry, its stored value is
 	// reused and the (import + re-export) normalization is skipped.
 	table_fp: u64
-	if have_prev && raw_tt_fp == prev_raw_tt {
-		table_fp = prev_types_fp
+	if have_prev && raw_tt_fp == prev.raw_tt_fp {
+		table_fp = prev.types_fp
 	} else {
 		table_fp = normalized_table_fp(tt_data)
 	}
@@ -575,6 +708,52 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 		h := proc_hash_memo_get(memo, &session.program, i)
 		persist.put_u64(&ident, h.a)
 		persist.put_u64(&ident, h.b)
+	}
+	// Per-package identity records (v4). Reuse a previous record when the
+	// package content is unchanged: its code identity cannot have moved then.
+	n_pkg := 0
+	keep_prev_records := false
+	if loaded != nil {
+		n_pkg = len(loaded.packages)
+	} else if have_prev && fingerprints_equal(imports_fp, prev.imports_fp) {
+		// The daemon has no package graph at hand: keep the previous records
+		// only when they describe the same imported graph.
+		n_pkg = len(prev.pkg_records)
+		keep_prev_records = true
+	}
+	persist.put_u32(&ident, u32(n_pkg))
+	if loaded != nil {
+		code_checked := 0
+		for lp, i in loaded.packages {
+			persist.put_str(&ident, lp.path)
+			persist.put_u64(&ident, lp.fp.a)
+			persist.put_u64(&ident, lp.fp.b)
+			code: packages.Fingerprint
+			if have_prev && i < len(prev.pkg_records) && prev.pkg_records[i].path == lp.path && prev.pkg_records[i].content == lp.fp {
+				code = prev.pkg_records[i].code
+			} else {
+				c, code_ok := session_pkg_code_fp(lp.path, abs_src)
+				// An unreadable package stores a value that can never match:
+				// the next load rejects and re-checks from source.
+				if code_ok {
+					code = c
+				}
+				code_checked += 1
+			}
+			persist.put_u64(&ident, code.a)
+			persist.put_u64(&ident, code.b)
+		}
+		if debug {
+			fmt.eprintfln("session persist save: %d package record(s), %d code identity(ies) computed", n_pkg, code_checked)
+		}
+	} else if keep_prev_records {
+		for rec in prev.pkg_records {
+			persist.put_str(&ident, rec.path)
+			persist.put_u64(&ident, rec.content.a)
+			persist.put_u64(&ident, rec.content.b)
+			persist.put_u64(&ident, rec.code.a)
+			persist.put_u64(&ident, rec.code.b)
+		}
 	}
 	id_bytes := persist.writer_bytes(&ident)
 	ses_bytes := persist.writer_bytes(&payload)
