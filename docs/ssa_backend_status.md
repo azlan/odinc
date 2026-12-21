@@ -9348,4 +9348,88 @@ shape including `__odinc_global_init`, runs exit 42).
 **Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin
 ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set,
 binary rebuilt via `./build.sh`): `odin test src/ir` 50/50 and
+## M8.167 complex32 division runs the oracle's scaled formula in both backends
+
+**Outcome.** The 53 signed-zero imag divergences documented under
+M8.164 are closed: complex32 division in the direct emitter and in
+SSA lowering now runs the oracle's scaled division instead of the
+naive formula both used to share. SSA no longer merely mirrors the
+direct emitter here; both mirror `quo_complex32`.
+
+**Oracle algorithm (inferred, then verified against the runtime
+source).** The oracle does not divide complex values inline: its
+`lb_emit_arith` calls `quo_complex32` (base/runtime/internal.odin)
+for complex32 `Token_Quo`. That proc widens both operands to f32
+and branches on magnitudes:
+
+    if abs(mr) >= abs(mi) {
+        ratio := mi / mr
+        denom := mr + ratio*mi
+        e = (nr + ni*ratio) / denom
+        f = (ni - nr*ratio) / denom
+    } else {
+        ratio := mr / mi
+        denom := mi + ratio*mr
+        e = (nr*ratio + ni) / denom
+        f = (ni*ratio - nr) / denom
+    }
+    return complex(f16(e), f16(f))
+
+(the complex64/128 procs are the same shape at f32/f64; this change
+is confined to complex32.) A numpy f32 model over a 456,976-case
+runtime corpus (below) showed this is the only candidate with zero
+non-NaN differences from the oracle: the shared naive formula
+differed on 83,888 lines (1,096 real and 1,096 imag signed-zero
+components, plus 27,440 lines per component where an infinite
+denominator made the naive form return NaN where the scaled form
+returns a finite signed zero), and a per-step-f16-narrowing naive
+variant differed far more (151,814 lines against the same probe's
+oracle). At f32 precision the scaled and naive forms agree after
+the final f16 narrowing almost everywhere, which is why M8.164
+saw only the signed-zero cases on its sparser corpus.
+
+**Fix.** Direct: `emit_complex32_div_scaled` in module_emit.odin
+runs both arms on the already-widened f32 frame temps (abs compare
+via sign-bit clear + ucomiss, unordered falling to the second arm),
+writing the un-narrowed f32 pair for the existing f16 narrowing
+loop; the `.Quo` case of the f16 branch no longer recurses into the
+fake complex64 naive sequence. SSA: `lower_complex32_div_scaled`
+in lower.odin evaluates both arms as f32 IR ops and selects on an
+ordered `FCmp Ge` of the sign-cleared divisor halves (unordered
+selects the second arm, exactly as the runtime proc's `>=` does;
+the discarded arm is pure values, so branchless selection is
+bit-identical to branching), then the existing single FPTrunc to
+f16. No interp.odin change: bitcast/and/fcmp/select/fdiv shapes
+already execute there.
+
+**Evidence.** Runtime-value probe (operand halves passed via argv,
+so neither the oracle's nor SSA's constant folding can rewrite the
+corpus; 26 half patterns - signed zeros, subnormals incl. min/max,
+±0.5/1/2, max, ±inf, quiet/signaling NaNs with payloads - all
+26^4 operand-component combinations = 456,976 divisions, by bit
+pattern): pre-fix direct differed from the oracle on 83,888 lines;
+post-fix direct differs on 51,820 lines, every differing component
+an oracle NaN payload/sign (31,140 real / 25,112 imag component
+incidences - the pre-existing competing-NaN operand-order class
+from M8.164, where an add/mul feeding the division has NaN inputs
+on both sides and each backend propagates its destination
+operand's payload), with zero signed-zero, zero other-value and
+zero infinity differences. Post-fix SSA matched the runtime oracle
+on all 456,976 lines in this shape. A seeded randomized sweep
+(32 half patterns: edges plus a fixed-seed random tail with
+finite/inf halves only, no NaN inputs) gives oracle == direct ==
+SSA bit-exact on all 1,048,576 cases.
+
+**Tests:** INTERP case `complex32_arith` gains both-arms signed-zero
+divisions (nonzero numerators reaching an exact -0 imag in each
+arm, zero numerators reaching -0 real/imag, and signed zeros from
+an infinite divisor) and PAIR case `complex32_arith_pair` gains the
+two nonzero-numerator arm cases; the stale "division keeps the
+shared naive formula" note in `test_interp_complex32_ops` is
+updated. The minimized program was also run standalone under
+oracle, direct and SSA (all exit 42-equivalent).
+
+**Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin
+ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set to
+the rebuilt binary): `odin test src/ir` 49/49 and
 `odin test src/backend/x64` 115/115.
