@@ -928,7 +928,9 @@ zero-extended byte compare - and store the all-ones/zero byte mask. The
   f32 with a NaN and a -0.0 lane, f64, f16 and i64 vectors) are interpreted,
   built by the direct emitter and built by the SSA backend under linear scan
   with and without the IR passes and with the all-spilled reference allocator;
-  every configuration exits 42 with zero fallbacks.
+  every configuration exits 42 with zero fallbacks. Rewritten with
+  `core:simd` (lane reads through `simd.extract`), the same program exits 42
+  under the official compiler.
 - `src/ir` 42/42, `src/backend/x64` 97/97.
 
 ### M8.123 evidence
