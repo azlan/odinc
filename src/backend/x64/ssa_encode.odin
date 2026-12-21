@@ -1768,7 +1768,17 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		case .And, .Or, .Xor:
 			// lock or/and/xor do not return the old value: a CAS loop.
 			mov_r64_r64(e, .R8, .RAX)
-			emit_load_int_from_mem_to_reg(e, kind, .RAX, .RCX, 0)
+			if kind == .Bit_Set {
+				// Load at the storage width (zero-extended), never the
+				// 8-byte read the kind fallback below would make: the
+				// bytes past a narrow set belong to a neighbouring
+				// field and must not enter the result or the compare
+				// (the direct emitter's loop reads a full word here;
+				// the compare/write widths already match asz).
+				enc_load_bitset_raw(s, inst.type, .RCX, 0)
+			} else {
+				emit_load_int_from_mem_to_reg(e, kind, .RAX, .RCX, 0)
+			}
 			loop := enc_new_label(s)
 			enc_bind(s, loop)
 			mov_r64_r64(e, .RDX, .RAX)
@@ -1781,7 +1791,12 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			emit_lock_cmpxchg_mem_rcx(e, .RDX, asz)
 			enc_jcc(s, .NE, loop)
 		}
-		if is_int_scalar_kind(kind) {
+		if kind == .Bit_Set {
+			// The old value leaves the operation in the low storage
+			// bytes only; mask to the set's member bits like every
+			// SSA bit-set load does.
+			emit_mask_bits(&s.tmp_pb, inst.type)
+		} else if is_int_scalar_kind(kind) {
 			emit_normalize_rax(e, kind)
 		}
 		enc_store_gp(s, inst.dst, .RAX)
@@ -1792,7 +1807,9 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		asz := int(types.size_of(s.tt, inst.type))
 		enc_load_gp(s, inst.a, .RCX)
 		emit_lock_cmpxchg_mem_rcx(e, .RDX, asz)
-		if is_int_scalar_kind(kind) {
+		if kind == .Bit_Set {
+			emit_mask_bits(&s.tmp_pb, inst.type)
+		} else if is_int_scalar_kind(kind) {
 			emit_normalize_rax(e, kind)
 		}
 		enc_store_gp(s, inst.dst, .RAX)

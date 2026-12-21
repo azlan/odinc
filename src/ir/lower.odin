@@ -5055,7 +5055,26 @@ lower_atomic_pair :: proc(l: ^Lowerer, e: ^checked.Expr) -> (old, ok: Value_ID) 
 	expected = coerce_value_type(l, expected, e.type)
 	new = coerce_value_type(l, new, e.type)
 	old = atomic_cas(&l.b, e.type, ptr, expected, new)
-	ok = icmp(&l.b, .Eq, types.BOOL, old, expected)
+	// The ok flag is bit equality of the old and expected values. For a
+	// bit set that is the word-wise comparison user equality uses, and
+	// for f16 a bitcast to the u16 bit pattern: a bare icmp on either
+	// operand type is rejected by selection (M8.142).
+	#partial switch types.kind_of(l.tt, resolve_distinct_type(l.tt, e.type)) {
+	case .Bit_Set:
+		ok = bit_set_eq(l, old, expected, e.type)
+	case .F16:
+		ob := old
+		if fn_operand_type(l, ob) != types.U16 {
+			ob = convert(&l.b, .Bitcast, types.U16, ob)
+		}
+		eb := expected
+		if fn_operand_type(l, eb) != types.U16 {
+			eb = convert(&l.b, .Bitcast, types.U16, eb)
+		}
+		ok = icmp(&l.b, .Eq, types.BOOL, ob, eb)
+	case:
+		ok = icmp(&l.b, .Eq, types.BOOL, old, expected)
+	}
 	return old, ok
 }
 

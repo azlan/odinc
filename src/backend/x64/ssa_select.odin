@@ -302,6 +302,30 @@ sel_arith_type_ok :: proc(s: ^Sel, type_id: types.ID) -> bool {
 	return true
 }
 
+// sel_atomic_type_ok reports whether Atomic_RMW/Atomic_CAS can encode this
+// type. Unlike sel_arith_type_ok it admits one-word bit sets (the lock
+// operations work on the storage word at widths 1/2/4/8, exactly like the
+// direct emitter's size_of(elem) dispatch — core:thread's
+// bit_set[Thread_State; u8] flags are the motivating case, M8.142) and f16
+// (the lock operations work on its bits and the encoder normalizes the
+// result to 16 bits). Bit sets wider than one word stay declined: the
+// direct emitter's helpers silently truncate those to 8 bytes, so there is
+// no correct width to match.
+@(private)
+sel_atomic_type_ok :: proc(s: ^Sel, type_id: types.ID) -> bool {
+	#partial switch sel_kind(s, type_id) {
+	case .Bit_Set:
+		switch types.size_of(s.tt, type_id) {
+		case 1, 2, 4, 8:
+			return true
+		}
+		return false
+	case .F16:
+		return types.size_of(s.tt, type_id) == 2
+	}
+	return sel_arith_type_ok(s, type_id)
+}
+
 // BLIT_MAX_UNROLL / ZERO_MAX_UNROLL bound the unrolled expansion of
 // Blit/Mem_Zero into MIR: larger copies use the compact `rep movsb`/
 // `rep stosb` MIR ops instead of bloating the code with unrolled
@@ -1432,8 +1456,8 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Store, type = vt, a = m_vreg(p), b = m_vreg(val)})
 
 	case .Atomic_RMW:
-		if sel_pair_operand(s, inst.result) || !sel_arith_type_ok(s, inst.type) {
-			sel_fail(s, "atomic read-modify-write of unsupported type")
+		if sel_pair_operand(s, inst.result) || !sel_atomic_type_ok(s, inst.type) {
+			sel_fail(s, fmt.aprintf("atomic read-modify-write of unsupported type (%s)", types.name_of(s.tt, inst.type)))
 			return
 		}
 		v := sel_vreg(s, inst.result)
@@ -1445,8 +1469,8 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Atomic_RMW, type = inst.type, dst = m_vreg(v), a = m_vreg(p), b = m_vreg(val), op2 = inst.op})
 
 	case .Atomic_CAS:
-		if sel_pair_operand(s, inst.result) || !sel_arith_type_ok(s, inst.type) {
-			sel_fail(s, "atomic compare-exchange of unsupported type")
+		if sel_pair_operand(s, inst.result) || !sel_atomic_type_ok(s, inst.type) {
+			sel_fail(s, fmt.aprintf("atomic compare-exchange of unsupported type (%s)", types.name_of(s.tt, inst.type)))
 			return
 		}
 		v := sel_vreg(s, inst.result)
