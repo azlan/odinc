@@ -40541,6 +40541,34 @@ range_bound_definitely_typed :: proc(e: ^ast.Expr) -> bool {
 	return false
 }
 
+// type_switch_ptr_base wraps a pointer type-switch subject in a dereference
+// when it points at a union or `any` (through distinct wrappers): the
+// reference accepts `switch v in p` for `p: ^U` (U a union) and `p: ^any`,
+// dereferencing p exactly once, so `^^U`, `^^any` and `^struct` subjects
+// stay invalid. The wrapped base makes the tag, case-variant and binding
+// checks see the union/`any` value type, like a source-level `p^`.
+@(private)
+type_switch_ptr_base :: proc(c: ^Checker, base: ^checked.Expr) -> ^checked.Expr {
+	if base == nil || base.type <= 0 {
+		return base
+	}
+	tt := &c.program.types
+	ptr_id := strip_distinct_id(tt, base.type)
+	if types.kind_of(tt, ptr_id) != .Pointer {
+		return base
+	}
+	elem := types.elem_of(tt, ptr_id)
+	if elem != types.ANY && types.kind_of(tt, elem) != .Union {
+		return base
+	}
+	d := new_expr(c)
+	d.kind = .Deref
+	d.pos = base.pos
+	d.left = base
+	d.type = elem
+	return d
+}
+
 // switch_base_is_addressable mirrors the reference's operand mode test for the
 // base of `switch &v in base`: parameters and loop variables are values, a
 // pointer is always fine, and fields/indices inherit addressability from the
@@ -43306,7 +43334,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			if base == nil {
 				return nil, false
 			}
-			base = deref_ref_local(c, base)
+			base = type_switch_ptr_base(c, deref_ref_local(c, base))
 			if base.type != types.ANY && types.kind_of(&c.program.types, base.type) != .Union {
 				diag.add(c.diags, stmt.expr.pos, "type switch requires an 'any' or union value, got %s", type_name(&c.program.types, base.type))
 				return nil, false
@@ -43325,7 +43353,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			if base == nil {
 				return nil, false
 			}
-			base = deref_ref_local(c, base)
+			base = type_switch_ptr_base(c, deref_ref_local(c, base))
 			if base.type != types.ANY && types.kind_of(&c.program.types, base.type) != .Union {
 				diag.add(c.diags, stmt.expr.pos, "type switch requires an 'any' or union value, got %s", type_name(&c.program.types, base.type))
 				return nil, false
