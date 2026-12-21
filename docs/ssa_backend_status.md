@@ -600,9 +600,12 @@ live-in to a spanned header (their next-iteration reads come from that
 register), while body-local values may reuse it. `ra_loop_split_plan` proves
 the shape or declines with a precise reason (rematerializable or Vec128
 values, a value not live-in to every spanned header, a latch without an
-unconditional jump to its header, or a conditional tail->head edge, which
-would need an edge trampoline); declines keep the whole-segment spill
-fallback. 2-word values are covered since M8.137: the head keeps both
+edge to its header, or a conditional tail->head edge whose taken-edge
+trampoline cannot be placed safely); declines keep the whole-segment spill
+fallback. Conditional tail->head edges restore on a trampoline block the
+rewrite appends at the end of the function (M8.144): the Jcc is redirected
+there, the slot->register restore runs only on the taken edge, and the
+fallthrough exit path is untouched. 2-word values are covered since M8.137: the head keeps both
 registers, the tail is the 16-byte slot pair, both head registers are
 reserved the same way, and the latch restore moves both words. The earlier
 reasoning here - that the head register could never be freed - no longer
@@ -7449,6 +7452,93 @@ pairs and memory sets) and i128/u128 atomics — declined in lowering
 named; f32/f64 RMW/CAS declined in lowering as before. Load/store
 were already emitted at every width above via `sel_mem_kind_ok`.
 
+### M8.144 evidence
+
+**Loop-carried splits on conditional latch edges, via an edge trampoline.**
+
+Known gap 5's conditional-edge decline is closed. `ra_loop_split_plan` no
+longer declines a Jcc in the tail region that targets a head-region block,
+and a spanned loop's latch block now only needs an edge (Jmp or Jcc) to its
+header. The mechanism is option (a) of the design survey - split the edge
+in the rewrite: `ra_rewrite` redirects the Jcc to a fresh trampoline block
+appended at the end of the rewritten function holding the slot->register
+restore moves (both words of a 2-word value, collected per Jcc over every
+split value whose tail covers it) followed by a jump to the Jcc's original
+target. The alternatives were rejected for the shapes they cannot cover:
+
+- Restoring before the Jcc (the unconditional-latch boundary moved to the
+  branch) executes on the fallthrough exit too. The restore itself is
+  flag-preserving, and post-loop reads of the split value come from the
+  canonical slot, but it would clobber whatever live-out value the freed
+  head register holds for the exit path - exactly the reuse the split
+  exists to enable.
+- A latch flag checked at the header adds state and a branch on every
+  iteration, and still has to distinguish first entry from loop-carried
+  entry.
+- Store-through alone (option (c)) is already true - the at-def stores
+  keep the slot canonical - but it only makes slot reads correct. The
+  header reads come from the head register, which body values reuse after
+  the split point, so a taken back edge without a restore reads a stale
+  or foreign register.
+
+Soundness, per edge case: first iteration entry reads the head register
+filled by the initial definition (its at-def store also seeds the slot
+before the header) before any body reuse; a taken conditional edge runs
+the trampoline restore (slot is canonical: every definition reaching the
+edge stored to it right after executing, including preheader phi copies
+and entry parameters) and then the original target; the fallthrough exit
+never enters the trampoline, reads the split value from the slot where
+its position maps to the tail, and keeps any live-out value in the freed
+register; exits through other branches are unchanged (slot reads,
+dominance still gated by `ra_split_victim`); multiple split values on one
+edge share one trampoline as one parallel batch (their head registers are
+distinct - both heads cover the spanned header position); nested loops
+take the per-value predicate (segment at the edge is the tail, target
+before the split point), so an inner conditional edge to an outer header
+restores for the outer loop too. The selector's own phi trampolines are
+unchanged: a Cond_Br to a phi-bearing header already targets a trampoline
+block after the split point, whose unconditional latch jump keeps the
+existing restore after its phi copies - the new trampolines only take the
+bare Jcc-to-head-region edges.
+
+Remaining precise declines in `ra_loop_split_plan` (whole-segment spill
+fallback retained): rematerializable values, Vec128 values, a value not
+live-in to every spanned header, no tail segment, a latch block with no
+edge to its header, and a conditional tail->head edge whose trampoline
+cannot be placed safely - the function's last instruction can fall
+through (appended blocks would be entered on that path; selector output
+always ends in Ret/Ud2/Jmp, so this is hand-built MIR only), the Jcc sits
+in a parallel group, or the target block opens with parallel phi copies
+the restore would precede. The fallthrough-end shape is pinned by
+`test_loop_carried_value_never_splits_on_fallthrough_conditional_latch`.
+
+Evidence:
+
+- `src/backend/x64` 109/109: the former decline test flipped to
+  `test_loop_carried_value_splits_inside_loop`'s conditional twin
+  `test_loop_carried_value_splits_on_conditional_latch` (head `loop_split`,
+  tail spilled, freed register reused, Jcc redirected, Test still feeding
+  it, trampoline after the fallthrough Ret holding slot->head restore then
+  Jmp to the header) plus `test_loop_carried_pair_splits_on_conditional_latch`
+  (both words restored in the trampoline, word 1 from slot-8). All run
+  with the machine verifier (`verify=true`, pre- and post-rewrite).
+- `src/ir` 43/43 with the new PAIR case `loop_carried_split_pair_cond_latch`
+  (u128 accumulator under the 20-value pressure shape, infinite loop with
+  a conditional `continue` at the tail and `break` otherwise): direct and
+  SSA (linear/spill x passes on/off) agree on exit 42; constants
+  probe(3)=87577, probe(0)=68114, probe(7)=113492 oracle-checked
+  (the oracle rejects `proc() -> int` mains, so the oracle check used an
+  os.exit wrapper). Linear/basic reports 10 splits for the build and the
+  slot->register restores on the continue edge; `ODINC_DEBUG_SSA_VERIFY=1`
+  passes on the case. Note the source shape reaches its header through
+  the selector's phi trampoline (the unconditional restore after the phi
+  copies); the appended-trampoline path itself is pinned by the hand-built
+  MIR unit tests above, since selection trampolines every phi-bearing
+  conditional edge before the allocator sees it.
+- Before this change the flipped unit shape kept one segment (no
+  `loop_split` mark, whole-register or whole-slot placement); after, it
+  splits with the restore on the taken edge only.
+
 ## Known gaps / next
 
 1. Aggregate coverage is partial: Blit/Mem_Zero
@@ -7484,12 +7574,18 @@ were already emitted at every width above via `sel_mem_kind_ok`.
    per-range locations - register at the header, spill slot in the body -
    with a restore move at the latch; M8.137: a Pair_Int/Pair_Float head
    keeps both registers, its tail is the 16-byte slot pair and both words
-   are restored). Still declined, with precise reasons in
-   `ra_loop_split_plan`: conditional tail->head edges (a taken-edge-only
-   restore would need an edge trampoline), rematerializable values, Vec128
-   values, values not live-in to a spanned header, and splits whose tail
-   reads `ra_split_victim`'s dominance check rejects (for example a
-   post-loop read reachable through the header exit).
+   are restored), and for conditional tail->head edges since M8.144: the
+   rewrite redirects the Jcc to a trampoline appended at the end of the
+   function that restores the head register(s) from the slot and jumps to
+   the original target, so only the taken edge restores. Still declined,
+   with precise reasons in `ra_loop_split_plan`: conditional edges whose
+   trampoline cannot be placed safely (the function's last instruction
+   can fall through into the appended blocks, the Jcc is in a parallel
+   group, or the target block opens with parallel phi copies),
+   rematerializable values, Vec128 values, values not live-in to a spanned
+   header, and splits whose tail reads `ra_split_victim`'s dominance check
+   rejects (for example a post-loop read reachable through the header
+   exit).
 6. GVN, LICM or other global passes only behind measurements; the current
    list is deliberately minimal. Measured in M8.134: hand-hoisted
    variants of realistic loops (core:slice sort, single-invariant-op and
