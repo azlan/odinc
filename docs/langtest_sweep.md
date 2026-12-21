@@ -1760,3 +1760,34 @@ Final classification: **167 PASS, 112 PASS (both reject), 1 ORACLE_FAIL
 (`test_issue_7502_cycle`), 4 SKIP (Windows-only), 0 BLOCKED, 0 DIFF** -
 279/284 (98.2%) oracle agreement, 279/280 (99.6%) excluding the
 Windows-only directories.
+
+### Round 58 (conformance residuals; the #soa chained-swizzle regression)
+
+A cluster of pre-existing accept/reject divergences surfaced by earlier
+workstreams was closed (7 commits, e2e `poly_type_alias_dollar`,
+`poly_literal_dollar_params`, `poly_duplicate_dollar_param`,
+`poly_where_dollar`, `size_of_value_in_const`, `local_const_forward_nested_proc`,
+`poly_default_dollar` and friends):
+
+- a written `$T` in proc-type declarations, local procedure literals' own
+  parameters, struct `where` clauses, and default values is rejected like the
+  oracle (the oracle's rule: a written `$Name` reference is only legal where
+  the name is declared by the enclosing scopes; bare `T` stays legal);
+- a duplicate written `$T` anywhere in one parameter signature
+  (`proc(x: $T, y: $T)`) is `Redeclaration`, while bare `T` references and
+  grouped `x, y: $T` stay legal;
+- `size_of`/`align_of` of a parameter or global inside a constant resolve
+  (local variables stay rejected, like the oracle);
+- a local constant may alias a nested procedure declared later in the same
+  body (forward references resolve at body end).
+
+Separately, origin-side commit `8f183cd` (multi-lane #soa swizzle store
+scatter) had regressed `test_issue_7889` to a DIFF: a chained swizzle target
+(`s[1].zyx.xy = {8, 9}`) wrote the outermost lanes at base columns instead of
+the composed ones. Both backends skipped nested swizzle nodes when taking the
+SOA location; they now flatten through the composed lanes (direct
+`emit_soa_swizzle_store`, SSA `lower_soa_swizzle_store` - the SSA path had
+silently fallen back to the direct emitter). e2e: `soa_chained_swizzle_store`,
+`soa_chained_swizzle_store_ssa`. `test_issue_7889` and
+`test_issue_swizzle_multi_assign` are PASS again, so the classification is
+back to **167 PASS, 112 PASS (both reject), 1 ORACLE_FAIL, 4 SKIP, 0 DIFF**.
