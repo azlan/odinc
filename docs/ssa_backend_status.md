@@ -8889,3 +8889,80 @@ except the direct BE bit-set typed load noted above. Extended PAIR case
 store + load readback, BE/LE floats with readback, BE aggregates/arrays,
 BE bit-set raw bytes). Suites under flock: `odin test src/ir` with
 ODINC_BIN 47/47, `odin test src/backend/x64` 114/114.
+
+## M8.163 simd_deinterleave lowers in statement position
+
+**Outcome.** The `simd_deinterleave` statement decline left open by
+M8.157 is gone: `a, b := simd_deinterleave(x, 2)` and the assignment
+form now SSA-emit. Before, the minimized repro's `main` failed with
+`multi-value initialization (1 expr(s), first Simd_Deinterleave, 2
+local(s))` under `-backend:ssa`; after, `main` SSA-emits and the
+program's output is byte-identical under the direct emitter, SSA, and
+the oracle (on every shape the oracle admits).
+
+**Semantics** (direct emitter's `emit_deinterleave_multi`): the stride
+`n` (`or_index`) is the output count, each output has `lanes / n`
+lanes, and output `g` lane `j` is input lane `g + j * n`. Forms probed
+against both checkers: declaration and assignment statement forms
+(lower now); a single-target use, which odinc admits and reads slot 0
+of the direct emitter's result buffer (the oracle rejects the count
+mismatch; SSA mirrors the direct emitter); `or_return`/`or_else` on a
+deinterleave, rejected by both semas because the last result is a
+vector, not an error-like value (the new branches decline precisely
+if such a form ever reaches lowering); a discarded deinterleave
+statement, rejected by both. Spreads into call arguments and struct
+literals and return forwarding are accepted by the oracle but
+rejected by odinc's sema today (pre-existing sema gaps, both probed):
+the slot lowering is wired into `lower_multi_result_slot` so a
+future sema change needs no backend work, while return forwarding
+still hits the generic multi-return count decline, unreachable
+through the current checker.
+
+**Fix** (`src/ir/lower.odin` only; no selection change - lane
+loads/stores into a fresh object select as-is). `lower_deinterleave_slot`
+builds one output lane by lane, exactly like `lower_lane_shuffle`:
+the operand is evaluated once per statement (cached in
+`multi_buffers`, the M8.157 spread discipline, so a call operand runs
+exactly once however many slots bind) and snapshotted when it is a
+memory-class vector, so an aliased store through an overlay pointer
+cannot clobber a later slot's source - probed against the direct
+emitter (`r` came out `<3, 7, 6, 8>` before the snapshot, `<2, 4, 6,
+8>` matching direct after). Memory-class results return the object
+address; Vec128 results load back. Statement branches mirror the
+Soa_Unzip ones in Init_Locals and Assign (bit-field and multi-lane
+swizzle targets decline precisely), `lower_expr` takes slot 0 for
+single-value uses, and `lower_multi_result_slot` routes extracts to
+the same helper.
+
+**Shapes verified** (direct == SSA everywhere; == oracle where the
+oracle admits the form): 2-way f32 (memory-class outputs), 3-way on
+`#simd[6]i32` (odinc admits the lane count, the oracle's power-of-two
+rule rejects it - direct/SSA only), 4-way u8/i8/bool, f16 lanes, u64
+lanes (Vec128 outputs), 256-bit inputs splitting to both Vec128
+(stride 2) and memory-class (stride 4) outputs, stride 1, stride ==
+lanes, a distinct result type (odinc-only; the oracle rejects
+`distinct #simd`), the `core:image/jpeg` shape (`#simd[64]u8` split 4
+ways, last output discarded), and call operands evaluated exactly
+once in both statement forms.
+
+**OLS census.** Identical-flags build (`-collection:src=...`,
+`-no-bounds-check -o:speed -define:VERSION=dev -backend:ssa`,
+`ODINC_NO_CACHE=1`, `ODINC_DEBUG_SSA=1`) with `src/ir/lower.odin`
+stashed vs applied: exit 0 both, 3162 `ssa emit` lines and 3541 emit
+instances both, no `deinterleave` or `multi-value initialization`
+lines in either log, and the two binaries are byte-identical - no
+reachable deinterleave sits in the OLS graph, so the delta is proven
+by the minimized repro and corpus instead.
+
+**Corpus.** INTERP `simd_deinterleave_stmt` (f32 declaration and
+assignment forms, call-once counter, stride 1, stride == lanes) and
+`simd_deinterleave_wide` (3-way, 4-way u8, 256-bit inputs, the jpeg
+shape), PAIR `simd_deinterleave_pair` (f16, u64, bool lanes, distinct
+result type, single-target slot 0, the aliasing overlay). Suites
+under flock (`ODIN_ROOT=/home/yuzer/code/Odin ODINC_NO_CACHE=1`,
+`-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set): after `./build.sh`
+(exit 0, binary renewed), `odin test src/ir` 47/47 (20.5 s, including
+the new cases in all SSA configurations);
+`odin test src/backend/x64` 114/114. Remaining declines in this
+family: the sema-gated spreads/return forwarding above, and `or_*`
+forms (rejected by both checkers before lowering).
