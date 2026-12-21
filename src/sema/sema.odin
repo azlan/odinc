@@ -666,6 +666,13 @@ Const_Memo_Entry :: struct {
 @(private)
 @thread_local const_memo: map[Const_Memo_Key]Const_Memo_Entry
 
+// Bumped at every Const_Entry state write. The parallel body checker
+// (parallel.odin) snapshots this instead of scanning all entries after
+// each speculative body: any state transition during a body (a constant
+// resolution) makes the body order-dependent.
+@(private)
+@thread_local const_state_epoch: u64
+
 // AST file of the check currently running (or of the incremental session).
 // Type resolution can ask for a constant environment without being inside a
 // constant declaration; attaching the file lets #run in those positions find
@@ -9434,6 +9441,7 @@ try_lower_slice_const :: proc(env: ^Const_Env, entry: ^Const_Entry) -> bool {
 		// resolvable with its type; the use site re-checks the literal.
 		entry.value = Const_Value{type = slice_t}
 		entry.state = .Resolved
+		const_state_epoch += 1
 		return true
 	}
 	elem_t: types.ID
@@ -9477,6 +9485,7 @@ try_lower_slice_const :: proc(env: ^Const_Env, entry: ^Const_Entry) -> bool {
 	})
 	entry.value = Const_Value{type = slice_t, int_value = u64(slice_gi)}
 	entry.state = .Resolved
+	const_state_epoch += 1
 	return true
 }
 
@@ -9786,6 +9795,7 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 		}
 		entry.fail_count += 1
 		entry.state = .Unresolved
+		const_state_epoch += 1
 		is_retry = true
 	case .Evaluating:
 		diag.add(env.diags, entry.decl.name_pos, "constant '%s' depends on itself", entry.decl.name)
@@ -9793,10 +9803,12 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 	case .Unresolved:
 	}
 	entry.state = .Evaluating
+	const_state_epoch += 1
 	if entry.decl.expr != nil && entry.decl.expr.kind == .Address_Of && entry.decl.expr.left != nil && entry.decl.expr.left.kind == .Ident && env.program != nil {
 		if gi := find_global(env.program, entry.decl.expr.left.name); gi >= 0 {
 			entry.value = Const_Value{type = types.add_pointer(env.tt, env.program.globals[gi].type), int_value = u64(gi)}
 			entry.state = .Resolved
+			const_state_epoch += 1
 			return true
 		}
 	}
@@ -9820,6 +9832,7 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 			resize(&env.diags.items, saved_nd_retry)
 		}
 		entry.state = .Failed
+		const_state_epoch += 1
 		return false
 	}
 	if declared_tid != types.INVALID && declared_tid != val.type {
@@ -9828,6 +9841,7 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 
 	entry.value = val
 	entry.state = .Resolved
+	const_state_epoch += 1
 	if types.is_integer(env.tt, val.type) {
 		if env.tt.array_len_consts == nil {
 			env.tt.array_len_consts = make(map[string]int)
@@ -38503,6 +38517,7 @@ force_local_const_entry :: proc(c: ^Checker, name: string, pos: int) -> bool {
 		// The value is per-instantiation: do not cache it across
 		// instantiations with different substitutions.
 		c.const_env.entries[ei].state = .Unresolved
+		const_state_epoch += 1
 		c.const_env.entries[ei].value = {}
 	}
 	if !ok {
@@ -47374,6 +47389,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 			if v_ic, ok_ic := iface_consts[entry_ic.decl.name]; ok_ic {
 				entry_ic.state = .Resolved
+				const_state_epoch += 1
 				entry_ic.value = const_value_from_interface(&const_env, v_ic)
 			}
 		}
@@ -49694,6 +49710,20 @@ types.add_alias(&program.types, cd.name, tid)
 	if !resolve_atomic_attrs(file, &const_env, &program, proc_index_of_apd[:]) {
 		valid = false
 	}
+	// Speculative parallel check of independent bodies on cloned checker
+	// state (see parallel.odin); accepted results merge in the loop below
+	// at their exact serial queue positions.
+	par_results := par_check_bodies(file, &program, &const_env, &enum_infos, &templates, &instantiations, &proc_groups, &deferred_nested_sigs, proc_index_of_apd[:], iface_apd, ast_needed, &c, reach.ast_of_proc, session_out != nil, skip_imported_bodies, validated_stdlib)
+	par_merged := 0
+	par_max_apd := -1
+	if os.get_env("ODINC_DEBUG_PAR_MAX_APD", context.temp_allocator) != "" {
+		par_max_apd = 0
+		for ch in os.get_env("ODINC_DEBUG_PAR_MAX_APD", context.temp_allocator) {
+			if ch >= '0' && ch <= '9' {
+				par_max_apd = par_max_apd * 10 + int(ch - '0')
+			}
+		}
+	}
 	for len(reach.queue) > 0 {
 		i := reach.queue[len(reach.queue) - 1]
 		resize(&reach.queue, len(reach.queue) - 1)
@@ -49719,6 +49749,30 @@ types.add_alias(&program.types, cd.name, tid)
 			if validated_stdlib == nil || validated_stdlib[apd.name] {
 				continue
 			}
+		}
+		if par_results != nil && par_results[i].done && (par_max_apd < 0 || i < par_max_apd) {
+			// Accepted pure body (clone census unchanged, no diagnostics):
+			// merge its checked procedure, diagnostics and reach
+			// discoveries exactly where serial checking would place them.
+			res_par := &par_results[i]
+			par_merged += 1
+			program.procs[proc_index_of_apd[i]] = res_par.cproc
+			for d_par in res_par.diags {
+				append_fast(&diags.items, d_par)
+			}
+			if !res_par.ok {
+				valid = false
+			}
+			if checked_stdlib_out != nil && apd.is_stdlib {
+				append(checked_stdlib_out, apd.name)
+			}
+			for ai_par in res_par.discoveries {
+				if ai_par >= 0 && ai_par < len(reach.needed) && !reach.needed[ai_par] {
+					reach.needed[ai_par] = true
+					append_fast(&reach.queue, ai_par)
+				}
+			}
+			continue
 		}
 		c.procedure = &program.procs[proc_index_of_apd[i]]
 		delete(c.alias_templates)
@@ -49791,6 +49845,10 @@ types.add_alias(&program.types, cd.name, tid)
 			reach_collect_stmts(program.procs[proc_index_of_apd[i]].stmts[:], &reach)
 		}
 	}
+	if par_results != nil && os.get_env("ODINC_DEBUG_PAR_CHECK", context.temp_allocator) == "1" {
+		fmt.eprintfln("parcheck: merged %d popped pure bodies", par_merged)
+	}
+	par_free_results(par_results)
 	delete(reach.queue)
 	delete(reach.needed)
 	delete(reach.ast_of_proc)
@@ -50324,6 +50382,7 @@ apply_session_const_edits :: proc(s: ^Session, new_consts: []ast.Const_Decl, aff
 	for idx in affected {
 		entry := &s.const_env.entries[idx]
 		entry.state = .Unresolved
+		const_state_epoch += 1
 		entry.value = {}
 		entry.fail_count = 0
 		entry.when_checked = false
