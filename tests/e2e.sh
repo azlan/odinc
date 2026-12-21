@@ -20620,6 +20620,55 @@ EOF
 	fi
 done
 
+# A stored package interface carries the declarations its storing run reached,
+# not the package's whole surface. A call to a name the pruned package declares
+# but the payload did not carry must be detected as an incomplete interface and
+# retried from source: the checker's builtin fallback would otherwise lower it
+# silently (type_info_base as the compiler builtin instead of runtime's
+# procedure), and the package emission store can let that pruned attempt
+# complete into a wrong binary. Invariant: a cache hit never changes the
+# program's meaning.
+TI_DIR="$TMP/ti_incomplete"
+TI_CACHE="$TMP/ti_incomplete_cache"
+mkdir -p "$TI_DIR"
+ti_build() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$TI_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_CACHE=all,-session_persist ODINC_DEBUG_EMIT_REPLAY=1 "$ODIN_BIN" "$@"
+}
+# Seeds runtime's interface: this program never reaches type_info_base, so the
+# payload does not carry it.
+cat > "$TI_DIR/seed.odin" <<'EOF'
+package main
+import "base:runtime"
+main :: proc() -> int {
+	c := runtime.default_context()
+	_ = c
+	return 7
+}
+EOF
+cat > "$TI_DIR/use.odin" <<'EOF'
+package main
+import "base:runtime"
+S :: struct { s: string }
+main :: proc() -> int {
+	ti := runtime.type_info_base(type_info_of(^S)).variant.(^runtime.Type_Info_Pointer).elem
+	if runtime.type_info_base(ti).variant.(^runtime.Type_Info_Struct).field_count != 1 {
+		return 1
+	}
+	return 42
+}
+EOF
+if ti_build build "$TI_DIR/seed.odin" -o "$TI_DIR/seed" >/dev/null 2>&1 &&
+   ti_build build "$TI_DIR/use.odin" -o "$TI_DIR/use" 2>"$TMP/ti_incomplete.err" &&
+   ep_run_exit "$TI_DIR/use" 42 &&
+   grep -q "incomplete=true, retrying" "$TMP/ti_incomplete.err"; then
+	echo "ok   build_iface_incomplete_decl_retries"
+	pass=$((pass + 1))
+else
+	echo "FAIL build_iface_incomplete_decl_retries: expected the incomplete-interface retry" >&2
+	cat "$TMP/ti_incomplete.err" >&2
+	fail=$((fail + 1))
+fi
+
 # Persistent daemon session (ODINC_CACHE=all): the daemon's checker
 # session is written to disk, so the first build after a daemon restart resumes
 # it instead of re-checking the whole program. Every resumed build must match
