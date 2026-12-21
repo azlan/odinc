@@ -117,10 +117,12 @@ Covered operations (one-word `Int` and `Float` value classes):
   len(s)+len(t)+1 bytes, both operands copied, NUL-terminated (so a cstring
   conversion of the result stays valid); empty operands work and a failed
   allocation yields the empty string;
-- string equality (`==`/`!=`) as a byte-comparison loop (distinct string
-  types resolve to their base element type first), and string ordering
-  (`<`/`<=`/`>`/`>=`) as a lexicographic element loop (unsigned elements,
-  shorter prefix first, string16 element stride);
+- string/cstring content comparison as one `Mem_Cmp` IR op, selected to a
+  call to a shared backend helper (one per unit-size/mode class, M8.127):
+  string equality and ordering (distinct string types resolve to their base
+  element type first; unsigned elements, shorter prefix first, string16
+  element stride), cstring/cstring16 (one-byte units only; cstring16 still
+  falls back), and raw-safe slice elements in deep equality;
 - aggregate content equality (`==`/`!=`) as an early-exit deep-compare CFG:
   structs field by field, arrays and slices with counted loops, unions by tag
   plus active-variant payload, complex128 by numeric components; floats use
@@ -714,6 +716,82 @@ Evidence:
 - Oracle: `probe(3) = 923371`, `probe(0) = 833357`, `probe(7) = 796982` agree
   across the official compiler, odinc's direct emitter and both SSA
   allocators.
+
+### M8.131 evidence
+
+**String/slice/cstring content compares are one shared helper call.**
+
+String equality/ordering and cstring comparison used to expand to a
+per-site IR loop (7-12 blocks and ~20-30 instructions each). They now lower
+to a single new IR op, `Mem_Cmp` (`src/ir/ir.odin`): operands are the two
+data pointers and the two unit counts, `size` is the unit in bytes
+(1/2/4/8), `op` is the `Mem_Cmp_Mode` (lexicographic unsigned with a
+shorter prefix first, or NUL-terminated units with nil first), and the INT
+result is -1/0/1. The interpreter, verifier and dump support the op;
+`lower_string_eq`, `lower_string_cmp` and `lower_cstring_cmp` each emit one
+compare plus the predicate test, and nested string/cstring compares inside
+aggregate deep equality go through the same functions.
+
+Selection (`sel_mem_cmp`) moves the four operands into RDI/RSI/RDX/RCX as
+one parallel group, emits the new `Helper_Call` MIR op - a call-clobber
+point for the linear allocator, the machine verifier and the peepholes,
+exactly like `Call` - and moves RAX out. The encoder records a
+`Memcmp_Fixup`; `finish_module` ensures one helper per class key
+(`ensure_memcmp_helper` in `module_emit.odin`, beside `ensure_eq_bytes`)
+and patches the displacements there, like the hasher fixups. The one-byte
+lexicographic helper keeps a whole-word fast path (eight bytes at a time,
+byte loop on a differing word); the found prefix-case bug (left/right
+lengths swapped) is covered by `pair_string_eq_edges`-style prefix checks
+in the new cases. Memcmp fixups ride both emit caches' span plumbing (emit
+cache format v3, pkg emit v7), so replayed procedures re-ensure and
+re-patch their helpers; a cache-on edit rebuild of the benchmark below is
+byte-identical to a no-cache build.
+
+Slice equality: the deep-equal slice check uses the same helper over the
+byte ranges when the element is raw-compare-safe (integers, pointers, bit
+sets, raw arrays/SIMD, `#simple` structs - the direct emitter's
+`type_raw_key_safe` rule); floats, complex, nested strings/slices and
+padded structs keep the element loop, since their equality is not byte
+equality. Content slice equality is in fact unreachable from source:
+the official compiler rejects `[]T == []T`, struct/array-of-slice equality
+and generic specializations thereof ("not simply comparable",
+oracle-verified), and slice ordering is likewise illegal - so the helper
+path covers the internal deep-equal shape and is exercised by the
+hand-built IR test (`test_mem_cmp_insts`: builder, verifier, dump and
+interpreter, including the slice-shaped byte-range use over multi-word
+buffers). Slice-vs-nil and empty-string shapes are covered by
+`pair_slice_nil_empty` and `pair_string_eq_edges`.
+
+cstring16 comparison still falls back: the C_Str helper is emitted for
+one-byte units only (`sel_mem_cmp` rejects other units, and the lowering
+keeps its existing "cstring16 comparison" rejection), so procedures using
+it stay on the direct emitter unchanged.
+
+Bug found and fixed on the way: the direct emitter's deep equality
+compared string16 fields byte-by-byte with step 1, so `"ab"` vs `"ac"`
+as u16 units compared equal inside structs/arrays. It now loads u16
+units and steps by two (`emit_deep_eq_depth`'s String case); oracle,
+direct and SSA agree on the repro shapes.
+
+Evidence (benchmark: 17 small procedures over runtime string/string16/
+cstring values plus a `fmt` main, built `-backend:ssa`):
+
+- Binary size 1,094,192 -> 1,077,808 bytes (-16,384); SSA vregs
+  32,404 -> 31,155 (-1,249); full IR dump 784,391 -> 748,479 lines
+  (-35,912); fallback count unchanged (130). Output `10 100` matches the
+  official compiler (the baseline printed `9 100` through the direct
+  string16 deep-eq bug above, in fallback-emitted procedures).
+- `src/ir` 43/43: new PAIR cases `pair_string_order` (all six operators,
+  prefixes both ways, empty operands, word-boundary differences,
+  string16 units, string switch), `pair_cstring_order` (nil ordering,
+  distinct equal buffers), `pair_agg_string_cstring_eq` (nested fields),
+  `pair_slice_nil_empty`, one INTERP case with an exact exit, and
+  `test_mem_cmp_insts`. `src/backend/x64` 97/97.
+
+Limitations: a helper call replaces the inline loop even for very short
+strings (accepted for the size win; the word path bounds the cost);
+`Mem_Cmp` is not GVN'd (it reads memory, like `Load`); cstring16 and
+non-raw slice/struct elements keep their previous shapes as above.
 
 ### M8.126 evidence
 
@@ -6525,9 +6603,10 @@ differential is the corpus coverage. Validation: `src/ir` 38/38,
    they are one/two integer words, wider ones are memory objects with
    word-loop operations (M8.84), and `or_*` results of any memory class,
    wide sets included, lower too (M8.125).
-2. String/slice ordering/content compare is an IR loop per site; a shared
+2. ~~String/slice ordering/content compare is an IR loop per site; a shared
    emitted helper (like the direct emitter's ensure_type_equal helpers) would
-   reduce IR size on large programs.
+   reduce IR size on large programs.~~ Closed by M8.131: `Mem_Cmp` lowers
+   to one helper call per site (one emitted helper per unit/mode class).
 3. The dynamic type info base unwrap (`type_info_base` of a runtime typeid)
    is lowered too (M8.119), including the `type_info_base`/`type_info_core`/
    `typeid_base`/`typeid_core` helpers. Everything on the old list -
