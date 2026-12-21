@@ -19410,6 +19410,9 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 		bind_label(p, done_l)
 		return
 	case .String:
+		// string16 lengths count u16 code units: loads and steps are two
+		// bytes (comparing `len` bytes would only inspect half the units).
+		is_u16_str := types.info_of(tt, base_tid).string_encoding == 1
 		mov_r64_m64(e, .R8, .RBP, -i32(ltemp))
 		mov_r64_m64(e, .R9, .RBP, -i32(rtemp))
 		mov_r64_m64(e, .RAX, .R8, 8)
@@ -19424,12 +19427,17 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 		mov_r64_r64(e, .R10, .RAX)
 		loop_l := new_label(p)
 		bind_label(p, loop_l)
-		movzx_r32_m8(e, .RAX, .R8, 0)
-		movzx_r32_m8(e, .RCX, .R9, 0)
+		if is_u16_str {
+			movzx_r64_m16(e, .RAX, .R8, 0)
+			movzx_r64_m16(e, .RCX, .R9, 0)
+		} else {
+			movzx_r32_m8(e, .RAX, .R8, 0)
+			movzx_r32_m8(e, .RCX, .R9, 0)
+		}
 		cmp_r64_r64(e, .RAX, .RCX)
 		emit_jcc(p, .NE, ne_label)
-		add_r64_imm32(e, .R8, 1)
-		add_r64_imm32(e, .R9, 1)
+		add_r64_imm32(e, .R8, 2 if is_u16_str else 1)
+		add_r64_imm32(e, .R9, 2 if is_u16_str else 1)
 		sub_r64_imm32(e, .R10, 1)
 		emit_jcc(p, .NE, loop_l)
 		bind_label(p, done_l)
