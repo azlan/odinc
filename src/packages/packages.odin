@@ -3155,6 +3155,14 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 		}
 		rewrite_type(ctx, pkg_index, pd.return_type, loc)
 		for &ret in pd.returns {
+			// Named results are locals too: mangle them like parameters
+			// so their uses (rewritten by rewrite_expr) stay consistent
+			// when the name collides with a package-level symbol.
+			if ret.name != "" && ret.name != "_" {
+				if mangled, ok := package_symbol_lookup(&ctx.packages[pkg_index], ret.name); ok {
+					ret.name = mangled
+				}
+			}
 			rewrite_type(ctx, pkg_index, ret.type_expr, loc)
 		}
 		rewrite_expr(ctx, pkg_index, pd.where_expr, loc)
@@ -3294,6 +3302,23 @@ rewrite_stmt :: proc(ctx: ^Load_Context, pkg_index: int, s: ^ast.Stmt, loc: ^Fil
 	if s.kind == .Var_Decl && s.name != "" {
 		if mangled, ok := package_symbol_lookup(&ctx.packages[pkg_index], s.name); ok {
 			s.name = mangled
+		}
+	}
+	// Multi-name declarations (`a, b := ...`) and loop variables carry
+	// their names in `names`, not `name`: mangle those too, or the
+	// shadow declaration stays unmangled while its uses are rewritten
+	// to the package symbol's mangled name and resolve to an outer
+	// (parameter) binding instead.
+	for &nm in s.names {
+		if nm != "" && nm != "_" {
+			if mangled, ok := package_symbol_lookup(&ctx.packages[pkg_index], nm); ok {
+				nm = mangled
+			}
+		}
+	}
+	if s.switch_var != "" {
+		if mangled, ok := package_symbol_lookup(&ctx.packages[pkg_index], s.switch_var); ok {
+			s.switch_var = mangled
 		}
 	}
 
