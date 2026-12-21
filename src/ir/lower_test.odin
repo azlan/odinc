@@ -9548,6 +9548,212 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// The scalar SSE4.2 crc32 widths, SSSE3 pshufb with a runtime
+		// index vector, and SSE2 cvtsd2ss intrinsics select in SSA
+		// (M8.154): crc32 checks against a bitwise CRC32C reference at
+		// every width and the known "123456789" vector, pshufb against a
+		// byte-wise software shuffle (including 0x80 zeroing), cvtsd2ss
+		// lane-preservation and the low-lane conversion against Odin's
+		// f64->f32 cast. PAIR only: the interpreter does not execute
+		// these instructions.
+		"scalar_crc32_pshufb_cvtsd2ss",
+		`package main
+import x86 "core:simd/x86"
+import simd "core:simd"
+
+crc32c_bitwise :: proc(crc: u32, data: []byte) -> u32 {
+	c := crc
+	for b in data {
+		c ~= u32(b)
+		for _ in 0 ..< 8 {
+			c = (c >> 1) ~ (0x82F63B78 if c & 1 != 0 else 0)
+		}
+	}
+	return c
+}
+
+bytes16 :: proc(v: x86.__m128i) -> [16]u8 {
+	return transmute([16]u8)(transmute(#simd[2]u64)v)
+}
+
+@(enable_target_feature="sse4.2")
+probe_crc :: #force_no_inline proc(seed: u32) -> int {
+	data: [40]byte
+	for i in 0 ..< len(data) { data[i] = byte(i * 37 + 11) + byte(seed) }
+	init := u32(0xFFFFFFFF) ~ seed
+	crc := init
+	ref := init
+	for i in 0 ..< 5 { crc = x86._mm_crc32_u8(crc, data[i]) }
+	ref = crc32c_bitwise(ref, data[:5])
+	if crc != ref { return 11 }
+	for i in 0 ..< 5 {
+		v16 := u16(data[5 + 2 * i]) | u16(data[6 + 2 * i]) << 8
+		crc = x86._mm_crc32_u16(crc, v16)
+	}
+	ref = crc32c_bitwise(ref, data[5:15])
+	if crc != ref { return 12 }
+	for i in 0 ..< 5 {
+		v32 := u32(data[15 + 4 * i]) | u32(data[16 + 4 * i]) << 8 | u32(data[17 + 4 * i]) << 16 | u32(data[18 + 4 * i]) << 24
+		crc = x86._mm_crc32_u32(crc, v32)
+	}
+	ref = crc32c_bitwise(ref, data[15:35])
+	if crc != ref { return 13 }
+	raw: [8]byte
+	copy(raw[:], data[35:])
+	w := x86._mm_crc32_u64(u64(crc), transmute(u64)raw)
+	ref = crc32c_bitwise(ref, raw[:])
+	if u32(w) != ref { return 14 }
+	w2 := x86._mm_crc32_u64(u64(init), transmute(u64)raw)
+	if u32(w2) != crc32c_bitwise(init, raw[:]) { return 15 }
+	// Known CRC32C check value of "123456789".
+	msg := [9]byte{'1', '2', '3', '4', '5', '6', '7', '8', '9'}
+	c := u32(0xFFFFFFFF)
+	for b in msg { c = x86._mm_crc32_u8(c, b) }
+	if ~c != 0xE3069283 { return 16 }
+	return 42
+}
+
+@(enable_target_feature="ssse3")
+probe_pshufb :: #force_no_inline proc(a, b: x86.__m128i) -> int {
+	got := bytes16(x86._mm_shuffle_epi8(a, b))
+	av := bytes16(a)
+	bv := bytes16(b)
+	for i in 0 ..< 16 {
+		idx := bv[i]
+		want: u8 = 0 if idx & 0x80 != 0 else av[idx & 0x0f]
+		if got[i] != want { return 20 + i }
+	}
+	return 42
+}
+
+@(enable_target_feature="sse,sse2")
+probe_cvtsd :: #force_no_inline proc(a: x86.__m128, bits: u64) -> int {
+	b := x86.__m128d{transmute(f64)bits, 9.0}
+	r := transmute([4]f32)x86._mm_cvtsd_ss(a, b)
+	if transmute(u32)r[0] != transmute(u32)f32(transmute(f64)bits) { return 30 }
+	aa := transmute([4]f32)a
+	if transmute(u32)r[1] != transmute(u32)aa[1] { return 31 }
+	if transmute(u32)r[2] != transmute(u32)aa[2] { return 32 }
+	if transmute(u32)r[3] != transmute(u32)aa[3] { return 33 }
+	return 42
+}
+
+main :: proc() -> int {
+	for seed in ([]u32{0, 1, 0x12345678, 0xFFFFFFFF}) {
+		if r := probe_crc(seed); r != 42 { return r }
+	}
+	a := x86.__m128i{i64(cast(u64)0x0011223344556677), i64(cast(u64)0x8899aabbccddeeff)}
+	idxs := [3]simd.u8x16{
+		{15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0},
+		{0x80, 3, 0x81, 1, 0, 15, 14, 0x82, 2, 4, 5, 6, 7, 8, 9, 10},
+		{0, 0, 0, 17, 18, 0xff, 0x7f, 0x0f, 3, 3, 9, 0x80, 200, 1, 2, 0},
+	}
+	for idx in idxs {
+		if r := probe_pshufb(a, transmute(x86.__m128i)idx); r != 42 { return r }
+	}
+	av := x86.__m128{-0.0, 2.5, -3.25, 1e30}
+	for bits in ([]u64{
+		0x3FE0000000000000, // 0.5
+		0x8000000000000000, // -0.0
+		0x7FF0000000000000, // +inf
+		0xFFF0000000000000, // -inf
+		0x7FF8000000000001, // NaN
+		transmute(u64)1e40,
+		transmute(u64)1e-320,
+		transmute(u64)-1234.5678,
+	}) {
+		if r := probe_cvtsd(av, bits); r != 42 { return r }
+	}
+	return 42
+}`,
+	},
+	{
+		// The AES-NI and SHA-NI intrinsics select in SSA (M8.154): each
+		// instruction against vectors generated from the direct emitter
+		// on fixed operands (both operand orders for sha256rnds2, every
+		// sha1rnds4 func, several aeskeygenassist immediates), plus the
+		// FIPS-197 AES-128 and SHA-256("abc") known answers through the
+		// stdlib hardware paths. PAIR only: the interpreter does not
+		// execute these instructions.
+		"aes_sha_intrinsics",
+		`package main
+import x86 "core:simd/x86"
+import "core:crypto/aes"
+import sha2 "core:crypto/sha2"
+
+bytes16 :: proc(v: x86.__m128i) -> [16]byte {
+	return transmute([16]byte)(transmute(#simd[2]u64)v)
+}
+
+chk :: proc(v: x86.__m128i, want: [16]byte, code: int) -> int {
+	if bytes16(v) != want { return code }
+	return 42
+}
+
+@(enable_target_feature="aes")
+probe_aes :: #force_no_inline proc(a, b: x86.__m128i) -> int {
+	if r := chk(x86._mm_aesenc_si128(a, b), [16]byte{0x52, 0x5d, 0xa2, 0xce, 0x1c, 0xac, 0x0f, 0xa1, 0x5c, 0x28, 0xfe, 0xaf, 0x57, 0x5f, 0x1d, 0x05}, 11); r != 42 { return r }
+	if r := chk(x86._mm_aesenclast_si128(a, b), [16]byte{0xfd, 0x9a, 0xcb, 0xcf, 0xcf, 0x25, 0xe0, 0x14, 0x16, 0xad, 0xfe, 0x60, 0xee, 0x36, 0x84, 0x4c}, 12); r != 42 { return r }
+	if r := chk(x86._mm_aesdec_si128(a, b), [16]byte{0xa9, 0x84, 0x8d, 0x5b, 0x4f, 0x69, 0x04, 0x49, 0xa5, 0x0c, 0x0a, 0x30, 0x52, 0x06, 0x49, 0x1f}, 13); r != 42 { return r }
+	if r := chk(x86._mm_aesdeclast_si128(a, b), [16]byte{0x0a, 0x6b, 0xc3, 0x59, 0x6a, 0xde, 0xf7, 0x28, 0x7d, 0x95, 0xef, 0x94, 0xfa, 0x9c, 0xe5, 0x81}, 14); r != 42 { return r }
+	if r := chk(x86._mm_aesimc_si128(a), [16]byte{0xdd, 0x88, 0xff, 0xaa, 0x99, 0xcc, 0xbb, 0xee, 0x55, 0x00, 0x77, 0x22, 0x11, 0x44, 0x33, 0x66}, 15); r != 42 { return r }
+	if r := chk(x86._mm_aeskeygenassist_si128(a, 0x00), [16]byte{0xc3, 0x93, 0x82, 0x63, 0x93, 0x82, 0x63, 0xc3, 0xea, 0xac, 0xee, 0xc4, 0xac, 0xee, 0xc4, 0xea}, 16); r != 42 { return r }
+	if r := chk(x86._mm_aeskeygenassist_si128(a, 0x01), [16]byte{0xc3, 0x93, 0x82, 0x63, 0x92, 0x82, 0x63, 0xc3, 0xea, 0xac, 0xee, 0xc4, 0xad, 0xee, 0xc4, 0xea}, 17); r != 42 { return r }
+	if r := chk(x86._mm_aeskeygenassist_si128(a, 0x1b), [16]byte{0xc3, 0x93, 0x82, 0x63, 0x88, 0x82, 0x63, 0xc3, 0xea, 0xac, 0xee, 0xc4, 0xb7, 0xee, 0xc4, 0xea}, 18); r != 42 { return r }
+	if r := chk(x86._mm_aeskeygenassist_si128(a, 0xff), [16]byte{0xc3, 0x93, 0x82, 0x63, 0x6c, 0x82, 0x63, 0xc3, 0xea, 0xac, 0xee, 0xc4, 0x53, 0xee, 0xc4, 0xea}, 19); r != 42 { return r }
+	return 42
+}
+
+@(enable_target_feature="sha")
+probe_sha :: #force_no_inline proc(a, b, k: x86.__m128i) -> int {
+	if r := chk(x86._mm_sha1msg1_epu32(a, b), [16]byte{0x77, 0x67, 0x57, 0x47, 0x37, 0x27, 0x17, 0x07, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88}, 21); r != 42 { return r }
+	if r := chk(x86._mm_sha1msg2_epu32(a, b), [16]byte{0x00, 0x62, 0xc4, 0xa6, 0x76, 0x56, 0x36, 0x16, 0xe7, 0xc7, 0xa7, 0x87, 0x77, 0x57, 0x37, 0x17}, 22); r != 42 { return r }
+	if r := chk(x86._mm_sha1nexte_epu32(a, b), [16]byte{0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x00, 0x01, 0x02, 0x03, 0xb2, 0x6f, 0x2c, 0xe9}, 23); r != 42 { return r }
+	if r := chk(x86._mm_sha1rnds4_epu32(a, b, 0), [16]byte{0x10, 0xbe, 0x33, 0x5d, 0xfe, 0x84, 0xf2, 0x6e, 0xcd, 0x93, 0x1b, 0xc6, 0x2e, 0xf2, 0x5c, 0x75}, 24); r != 42 { return r }
+	if r := chk(x86._mm_sha1rnds4_epu32(a, b, 1), [16]byte{0xb4, 0xbc, 0x6b, 0x44, 0x1c, 0xe8, 0xf3, 0x59, 0xcc, 0x0c, 0xad, 0x78, 0x62, 0x80, 0x3f, 0x44}, 25); r != 42 { return r }
+	if r := chk(x86._mm_sha1rnds4_epu32(a, b, 2), [16]byte{0xf2, 0x1f, 0x6b, 0x3b, 0x0a, 0x12, 0x05, 0xc3, 0x2a, 0x6d, 0xea, 0x03, 0x8d, 0x31, 0xd1, 0x34}, 26); r != 42 { return r }
+	if r := chk(x86._mm_sha1rnds4_epu32(a, b, 3), [16]byte{0x41, 0xf2, 0x4d, 0x9b, 0x54, 0xcf, 0x1c, 0x4d, 0x52, 0x73, 0x10, 0xe4, 0xb7, 0x56, 0xcb, 0x97}, 27); r != 42 { return r }
+	if r := chk(x86._mm_sha256msg1_epu32(a, b), [16]byte{0x7d, 0x2c, 0xe4, 0x72, 0x68, 0x17, 0xcf, 0x9d, 0x23, 0xd3, 0x8a, 0xd9, 0xac, 0x02, 0xcf, 0x1b}, 28); r != 42 { return r }
+	if r := chk(x86._mm_sha256msg2_epu32(a, b), [16]byte{0xd8, 0x27, 0xf6, 0x84, 0x15, 0x65, 0x34, 0xc2, 0x6b, 0x5e, 0x14, 0xa4, 0x00, 0x7f, 0xb2, 0x46}, 29); r != 42 { return r }
+	if r := chk(x86._mm_sha256rnds2_epu32(a, b, k), [16]byte{0x2b, 0x7a, 0xb4, 0xee, 0x52, 0xc6, 0xa1, 0x48, 0x99, 0x35, 0xce, 0x56, 0xe3, 0x7e, 0xbd, 0x88}, 30); r != 42 { return r }
+	if r := chk(x86._mm_sha256rnds2_epu32(b, a, k), [16]byte{0xfb, 0x31, 0xc7, 0x5b, 0x9f, 0xef, 0xb0, 0x4b, 0xfb, 0x9f, 0xb3, 0xb6, 0x4e, 0x56, 0x53, 0xad}, 31); r != 42 { return r }
+	return 42
+}
+
+main :: proc() -> int {
+	a := x86.__m128i{i64(cast(u64)0x0011223344556677), i64(cast(u64)0x8899aabbccddeeff)}
+	b := x86.__m128i{i64(cast(u64)0x0f0e0d0c0b0a0908), i64(cast(u64)0x0706050403020100)}
+	k := x86.__m128i{i64(cast(u64)0xffeeddccbbaa9988), i64(cast(u64)0x7766554433221100)}
+	if r := probe_aes(a, b); r != 42 { return r }
+	if r := probe_sha(a, b, k); r != 42 { return r }
+	// FIPS-197 AES-128 ECB known answer through the hardware path.
+	{
+		key := [16]byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f}
+		plain := [16]byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+		want := [16]byte{0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a}
+		ctx: aes.Context_ECB
+		aes.init_ecb(&ctx, key[:])
+		got: [16]byte
+		aes.encrypt_ecb(&ctx, got[:], plain[:])
+		if got != want { return 41 }
+		back: [16]byte
+		aes.decrypt_ecb(&ctx, back[:], got[:])
+		if back != plain { return 44 }
+	}
+	// SHA-256("abc") known answer through the hardware path.
+	{
+		c: sha2.Context_256
+		sha2.init_256(&c)
+		sha2.update(&c, transmute([]byte)string("abc"))
+		h: [32]byte
+		sha2.final(&c, h[:])
+		want256 := [32]byte{0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad}
+		if h != want256 { return 43 }
+	}
+	return 42
+}`,
+	},
+	{
 		// The sad/madd intrinsics behind adler32_simd select in SSA
 		// (M8.149): the 128-bit SSE2/SSSE3 forms to one Vec_Psadbw /
 		// Vec_Pmaddwd / Vec_Pmaddubsw, the 256-bit AVX2 forms and
