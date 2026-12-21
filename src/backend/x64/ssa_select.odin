@@ -713,7 +713,7 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = inst.type, dst = m_vreg(v)})
 
 	case .Copy:
-		if ir.value_class(s.tt, inst.type) == .Pair_Int {
+		if is_pair_class(ir.value_class(s.tt, inst.type)) {
 			sel_pair_mov(s, inst.result, args[0])
 		} else {
 			sel_un(s, inst, .Mov)
@@ -2112,7 +2112,7 @@ sel_phi_copies :: proc(s: ^Sel, from, to: ir.Block_ID, edge: int) {
 				par = s.mir.next_par
 				has_par = true
 			}
-			if ir.value_class(s.tt, inst.type) == .Pair_Int {
+			if is_pair_class(ir.value_class(s.tt, inst.type)) {
 				for w in 0 ..< 2 {
 					m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(dst, w), a = m_vreg_word(src, w), par = par})
 				}
