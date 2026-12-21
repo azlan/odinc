@@ -210,6 +210,8 @@ DISPATCH_NUMBER :: 254
 @(private)
 DISPATCH_SWITCH :: 253
 @(private)
+DISPATCH_RUNE :: 252
+@(private)
 DISPATCH_CLASS: [256]u8
 @(private)
 DISPATCH_CLASS_PTR: [^]u8
@@ -482,6 +484,7 @@ add_keyword_hash_entry :: proc "contextless" (s: string, kind: Token_Kind) {
 @(init)
 init_keyword_hash_table :: proc "contextless" () {
 	init_semicolon_table()
+	init_digit_value_table()
 	KEYWORD_SLOT_ADDR = uintptr(&KEYWORD_SLOT_TABLE[0])
 	for k := int(Token_Kind.Token__KeywordBegin) + 1; k < int(Token_Kind.Token__KeywordEnd); k = k + 1 {
 		kind := Token_Kind(k)
@@ -646,13 +649,50 @@ digit_value :: #force_inline proc(r: rune) -> int {
 	return 16 // Larger than any possible base
 }
 
+// DIGIT_VALUE is digit_value for one byte: 0-15 for a digit, 16 otherwise
+// (including every byte >= 0x80, so a byte loop stops on non-ASCII and leaves
+// it to the rune machine).
 @(private)
-scan_mantissa :: proc(t: ^Lexer, base: int, force_base: bool) {
+DIGIT_VALUE: [256]u8
+
+@(private)
+init_digit_value_table :: proc "contextless" () {
+	for c in 0 ..< 256 {
+		v: u8 = 16
+		switch {
+		case c >= '0' && c <= '9':
+			v = u8(c - '0')
+		case c >= 'a' && c <= 'f':
+			v = u8(c - 'a') + 10
+		case c >= 'A' && c <= 'F':
+			v = u8(c - 'A') + 10
+		}
+		DIGIT_VALUE[c] = v
+	}
+}
+
+@(private)
+scan_mantissa :: proc(t: ^Lexer, base: int, force_base: bool) #no_bounds_check {
 	b := base
 	if !force_base {
 		b = 16 // always check for any possible letter
 	}
-	for digit_value(t.curr_rune) < b || t.curr_rune == '_' {
+	// Byte loop over the (ASCII) mantissa: the rune machine costs a full
+	// advance per digit. Non-ASCII bytes and NUL stop it and are then handled
+	// by the rune machine exactly as before.
+	p := t.curr
+	text := t.file.text
+	end := t.end
+	for p < end {
+		c := text[p]
+		if int(DIGIT_VALUE[c]) >= b && c != '_' {
+			break
+		}
+		p = p + 1
+	}
+	if p > t.curr {
+		// Sync the rune machine as if it had walked the consumed bytes.
+		tokenizer_skip_ascii_to(t, p)
 		advance_to_next_rune(t)
 	}
 }
@@ -1036,6 +1076,12 @@ init_semicolon_table :: proc "contextless" () {
 	for c := '0'; c <= '9'; c = c + 1 {
 		DISPATCH_CLASS[c] = DISPATCH_NUMBER
 	}
+	// NUL (padding past EOF, or an embedded NUL) and non-ASCII bytes need the
+	// rune machine.
+	DISPATCH_CLASS[0] = DISPATCH_RUNE
+	for c := 0x80; c < 256; c = c + 1 {
+		DISPATCH_CLASS[c] = DISPATCH_RUNE
+	}
 	SEMICOLON_AFTER_PTR = &SEMICOLON_AFTER[0]
 	ASCII_IDENT_CONTINUE_PTR = &ASCII_IDENT_CONTINUE[0]
 	ASCII_IDENT_CONTINUE2_PTR = &ASCII_IDENT_CONTINUE2[0]
@@ -1206,6 +1252,7 @@ zero_byte_mask :: #force_inline proc(w: u64) -> u64 {
 	t := (w & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f
 	return ~(t | w | 0x7f7f7f7f7f7f7f7f)
 }
+
 
 // scan_block_comment_token expects t at the `*` of the opening `/*`.
 // The comment is scanned as bytes: nesting only depends on '*' and '/', which
@@ -1424,7 +1471,8 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 		// zero-initializes, so no explicit initialization is needed here.
 		kind: Token_Kind
 		next_p: int
-		if u32(b0) - 1 >= 127 {
+		d := (cast(^u8)(dispatch_addr + uintptr(b0)))^
+		if d == DISPATCH_RUNE {
 			if curr >= end {
 				if (cast(^u8)(semi_addr + uintptr(u8(prev_kind))))^ == 1 {
 					token.kind = .Token_Semicolon
@@ -1492,15 +1540,27 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 			continue lex_loop
 		}
 
-		d := (cast(^u8)(dispatch_addr + uintptr(b0)))^
 		if d == DISPATCH_IDENT {
+				// Scan the identifier four bytes at a time: two independent
+				// u16 table lookups, each giving how many of its two bytes
+				// continue an identifier (0, 1 or 2). When both pairs are
+				// continuations the whole word is consumed; otherwise the
+				// already-loaded values resolve the exact stop position. The
+				// source buffer is zero padded, so the reads stay in bounds.
 				p := curr + 1
 				for {
-					v := (cast(^u8)(ident_cont2_addr + uintptr((cast(^u16)(scan_base + uintptr(p)))^)))^
-					p = p + int(v)
-					if v != 2 {
+					v0 := (cast(^u8)(ident_cont2_addr + uintptr((cast(^u16)(scan_base + uintptr(p)))^)))^
+					v1 := (cast(^u8)(ident_cont2_addr + uintptr((cast(^u16)(scan_base + uintptr(p + 2)))^)))^
+					if v0 & v1 == 2 {
+						p = p + 4
+						continue
+					}
+					p = p + int(v0)
+					if v0 != 2 {
 						break
 					}
+					p = p + int(v1)
+					break
 				}
 				q := p
 				if (cast(^u8)(scan_base + uintptr(q)))^ >= 0x80 {
