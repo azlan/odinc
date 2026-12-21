@@ -3684,6 +3684,54 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// complex32 movement only (M8.142): the 4-byte word rides the
+		// Float-class paths as an opaque word through a parameter, a
+		// return, locals, an if-join reassignment, a ternary phi and a
+		// distinct type. No component access on the complex32 itself:
+		// verification goes through the modelled complex128 conversion.
+		"complex32_move",
+		`package main
+ident32 :: #force_no_inline proc(c: complex32) -> complex32 {
+	return c
+}
+
+branchy32 :: #force_no_inline proc(c: complex32, use_alt: bool, alt: complex32) -> complex32 {
+	r := c
+	if use_alt {
+		r = alt
+	}
+	s := use_alt ? alt : c
+	t := ident32(r)
+	if use_alt { return t }
+	return s
+}
+
+C32 :: distinct complex32
+
+identd32 :: #force_no_inline proc(c: C32) -> C32 {
+	return c
+}
+
+main :: proc() -> int {
+	a := complex(f16(1.5), f16(2.5))
+	b := complex(f16(-3.25), f16(0.5))
+	r := branchy32(a, false, b)
+	q := complex128(r)
+	if real(q) != 1.5 || imag(q) != 2.5 { return 1 }
+	r2 := branchy32(a, true, b)
+	q2 := complex128(r2)
+	if real(q2) != -3.25 || imag(q2) != 0.5 { return 2 }
+	d := identd32(C32(a))
+	q3 := complex128(complex32(d))
+	if real(q3) != 1.5 || imag(q3) != 2.5 { return 3 }
+	local := ident32(b)
+	q4 := complex128(local)
+	if real(q4) != -3.25 || imag(q4) != 0.5 { return 4 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// 128-bit shifts by a 2-word (u128) count: the count is one unsigned
 		// 128-bit number, so a nonzero high word saturates (0, or the sign
 		// fill for a signed right shift) even when the low word is small.
@@ -3847,6 +3895,54 @@ main :: proc() -> int {
 	return int(b)
 }`,
 			"f16",
+		},
+		{
+			// complex32 arithmetic declines at the M8.142 gate with its own
+			// reason, even though the f16 halves could be unpacked.
+			"complex32_add",
+			`package main
+main :: proc() -> int {
+	a: complex32
+	b := a + a
+	_ = b
+	return 0
+}`,
+			"complex32 arithmetic",
+		},
+		{
+			"complex32_neg",
+			`package main
+main :: proc() -> int {
+	a: complex32
+	b := -a
+	_ = b
+	return 0
+}`,
+			"complex32 unary operation",
+		},
+		{
+			// Direct component access on complex32 declines; only the
+			// modelled complex<->complex conversion unpacks the halves.
+			"complex32_component",
+			`package main
+main :: proc() -> int {
+	a: complex32
+	r := real(a)
+	return int(r)
+}`,
+			"complex32 component access",
+		},
+		{
+			// Comparison needs the components: the Complex64 comparison
+			// decline names the operand type.
+			"complex32_eq",
+			`package main
+main :: proc() -> int {
+	a: complex32
+	if a == a { return 1 }
+	return 0
+}`,
+			"comparison of complex32 values",
 		},
 	}
 
@@ -4263,6 +4359,98 @@ main :: proc() -> int {
 	r := f()
 	return int(r[0])
 }`)
+}
+
+// test_complex32_movement_emitted pins the M8.142 gate: complex32 values
+// that only move (parameter, return, local, if-join, ternary phi, struct
+// field, stack-passed argument, distinct type) SSA-emit instead of hitting
+// the old blanket "complex32 values" fallback.
+@(test)
+test_complex32_movement_emitted :: proc(t: ^testing.T) {
+	odinc := os.get_env("ODINC_BIN", context.allocator)
+	if odinc == "" {
+		return
+	}
+	defer delete(odinc)
+	if !os.exists(odinc) {
+		return
+	}
+	text := `package main
+S32e :: struct {
+	c: complex32,
+	n: int,
+}
+
+get32e :: #force_no_inline proc(s: S32e) -> complex32 {
+	return s.c
+}
+
+many32e :: #force_no_inline proc(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9: complex32) -> complex32 {
+	return a9
+}
+
+branchy32e :: #force_no_inline proc(c: complex32, use_alt: bool, alt: complex32) -> complex32 {
+	r := c
+	if use_alt {
+		r = alt
+	}
+	s := use_alt ? alt : c
+	if use_alt { return r }
+	return s
+}
+
+main :: proc() -> int {
+	a := complex(f16(1.5), f16(2.5))
+	b := complex(f16(-3.25), f16(0.5))
+	r := branchy32e(a, false, b)
+	q := complex128(r)
+	if real(q) != 1.5 || imag(q) != 2.5 { return 1 }
+	s := S32e{a, 7}
+	q2 := complex128(get32e(s))
+	if real(q2) != 1.5 || imag(q2) != 2.5 { return 2 }
+	z := complex(f16(0), f16(0))
+	q3 := complex128(many32e(z, z, z, z, z, z, z, z, z, b))
+	if real(q3) != -3.25 || imag(q3) != 0.5 { return 3 }
+	return 42
+}`
+	base_root, tmp_err := os.temp_directory(context.allocator)
+	if tmp_err != nil {
+		testing.expect(t, false, "no temp directory")
+		return
+	}
+	defer delete(base_root)
+	dir := fmt.aprintf("%s/odinc_c32_%d", base_root, os.get_pid())
+	defer delete(dir)
+	defer os.remove_all(dir)
+	if dir_err := os.make_directory_all(dir); dir_err != nil {
+		testing.expect(t, false, "cannot create temp dir")
+		return
+	}
+	src_path := fmt.aprintf("%s/main.odin", dir)
+	bin_path := fmt.aprintf("%s/main", dir)
+	defer delete(src_path)
+	defer delete(bin_path)
+	if write_err := os.write_entire_file(src_path, transmute([]u8)text); write_err != nil {
+		testing.expect(t, false, "cannot write source")
+		return
+	}
+	args := []string{odinc, "build", src_path, "-o", bin_path, "-backend:ssa", "-no-cache", "-show-timings"}
+	debug_env := []string{"ODINC_DEBUG_SSA=1", "ODINC_DEBUG_SSA_VERIFY=1", "ODINC_DEBUG_IR_VERIFY=1"}
+	exit, out, err_out, ok := run_command_env(args, debug_env)
+	defer delete(out)
+	defer delete(err_out)
+	if !ok || exit != 0 {
+		testing.expectf(t, false, "odinc build -backend:ssa failed (%d): %s", exit, err_out)
+		return
+	}
+	log := string(err_out)
+	for want in ([4]string{"get32e", "many32e", "branchy32e", "main"}) {
+		testing.expectf(t, ssa_emitted(log, want), "%s was not SSA-emitted", want)
+	}
+	run_exit, run_out, run_err, run_ok := run_command([]string{bin_path})
+	defer delete(run_out)
+	defer delete(run_err)
+	testing.expectf(t, run_ok && run_exit == 42, "program exit %d, want 42", run_exit)
 }
 
 // The strict IR verifier is the lowering contract: each of these programs
@@ -8193,6 +8381,69 @@ probe :: #force_no_inline proc() -> int {
 	g.s |= S17{130}
 	if g.g != 0xAB || g.h != 0xCD { return 36 }
 	if g.s != (S17{1, 130}) { return 37 }
+	return 0
+}
+
+main :: proc() -> int {
+	if r := probe(); r != 0 { return r }
+	return 42
+}`,
+	},
+	{
+		// complex32 movement (M8.142): the 4-byte word is carried as an
+		// opaque Float-class word through parameters (register and stack),
+		// returns, locals, a struct field, an array element, a distinct
+		// type and a global. Component access on the complex32 itself is
+		// not used; verification goes through complex128 conversion.
+		"complex32_move_pair",
+		`package main
+S32 :: struct {
+	c: complex32,
+	n: int,
+}
+
+C32 :: distinct complex32
+
+g32: complex32
+
+get32 :: #force_no_inline proc(s: S32) -> complex32 {
+	return s.c
+}
+
+mk32 :: #force_no_inline proc(c: complex32, n: int) -> S32 {
+	return S32{c, n}
+}
+
+many32 :: #force_no_inline proc(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9: complex32) -> complex32 {
+	// a8/a9 are stack-passed (only 8 XMM argument registers).
+	return a9
+}
+
+identd32 :: #force_no_inline proc(c: C32) -> C32 {
+	return c
+}
+
+probe :: #force_no_inline proc() -> int {
+	a := complex(f16(1.5), f16(2.5))
+	b := complex(f16(-3.25), f16(0.5))
+	s := mk32(a, 7)
+	if s.n != 7 { return 1 }
+	q := complex128(get32(s))
+	if real(q) != 1.5 || imag(q) != 2.5 { return 2 }
+	arr: [3]complex32
+	arr[0] = b
+	arr[2] = complex32(identd32(C32(a)))
+	q2 := complex128(arr[0])
+	if real(q2) != -3.25 || imag(q2) != 0.5 { return 3 }
+	q2b := complex128(arr[2])
+	if real(q2b) != 1.5 || imag(q2b) != 2.5 { return 33 }
+	g32 = a
+	q3 := complex128(g32)
+	if real(q3) != 1.5 || imag(q3) != 2.5 { return 4 }
+	z := complex(f16(0), f16(0))
+	t := complex(f16(4.5), f16(6.5))
+	q4 := complex128(many32(z, z, z, z, z, z, z, z, z, t))
+	if real(q4) != 4.5 || imag(q4) != 6.5 { return 5 }
 	return 0
 }
 
