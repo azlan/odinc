@@ -2815,21 +2815,186 @@ const_shl_beyond_128 :: proc(v: Const_Value, amount: u128) -> Const_Value {
 	return Const_Value{type = types.INT, int_value = 0, int_hi = 0, int_wide = true, float_value = wf}
 }
 
-// A bit_set constant is stored as a 128-bit value in int_value/int_hi, bit i
-// of the set at bit i of the pair. Returns the masks for the set's declared
-// width so operations keep bits outside the set clear in both words.
+// A bit_set constant whose storage is at most 16 bytes is stored as a
+// 128-bit value in int_value/int_hi, bit i of the set at bit i of the pair.
+// A wider bit_set (an explicit backing type larger than 128 bits, e.g.
+// bit_set[0..<256; [4]u64]) is stored as a little-endian byte image of
+// size_of(type) in bytes instead, so constants cover the full backing
+// width. bitset_const_from_image/bitset_const_image convert between the
+// two forms, and every operation goes through the image so both forms
+// (and backing types wider than the valid element range) behave alike.
 @(private)
-bitset_const_mask :: proc(tt: ^types.Table, id: types.ID) -> (lo: u64, hi: u64) {
-	nbits := types.info_of(tt, strip_distinct_id(tt, id)).array_len
-	lo = ~u64(0)
-	hi = ~u64(0)
-	if nbits < 64 {
-		lo = (u64(1) << uint(nbits)) - 1
-		hi = 0
-	} else if nbits < 128 {
-		hi = (u64(1) << uint(nbits - 64)) - 1
+bitset_valid_bits :: proc(tt: ^types.Table, id: types.ID) -> int {
+	info := types.info_of(tt, strip_distinct_id(tt, id))
+	if info.kind != .Bit_Set {
+		return 0
 	}
-	return
+	// bitset_upper/lower hold the valid element range; array_len is the
+	// backing width for enum sets with an explicit backing type and can
+	// exceed the valid range.
+	valid := int(info.bitset_upper - info.bitset_lower + 1)
+	if valid < 0 {
+		return 0
+	}
+	return valid
+}
+
+// The bound a bit_set literal element must satisfy: the valid range,
+// widened to the element enum's full member range. Compiler-defined
+// enum bit_sets (bit_set[Odin_OS_Type] and kin) get their upper bound
+// patched to the scalar storage width at type resolution, which can be
+// narrower than the member range; their members must stay writable.
+@(private)
+bitset_literal_bits :: proc(tt: ^types.Table, enums: ^[dynamic]Enum_Info, id: types.ID) -> int {
+	valid := bitset_valid_bits(tt, id)
+	if enums == nil {
+		return valid
+	}
+	elem := types.bitset_elem(tt, id)
+	if !types.is_enum(tt, elem) {
+		return valid
+	}
+	_, mx, have := enum_member_minmax(enums, tt, elem)
+	if !have {
+		return valid
+	}
+	lower := types.info_of(tt, strip_distinct_id(tt, id)).bitset_lower
+	enum_bound := int(i64(mx) - lower + 1)
+	if enum_bound > valid {
+		return enum_bound
+	}
+	return valid
+}
+
+@(private)
+bitset_const_from_image :: proc(tt: ^types.Table, id: types.ID, image: []u8) -> Const_Value {
+	size := types.size_of(tt, id)
+	if size <= 16 {
+		lo, hi: u64
+		n := len(image)
+		if n > size { n = size }
+		for i in 0 ..< n {
+			b := u64(image[i])
+			if i < 8 {
+				lo |= b << (8 * uint(i))
+			} else {
+				hi |= b << (8 * uint(i - 8))
+			}
+		}
+		return Const_Value{type = id, int_value = lo, int_hi = hi}
+	}
+	b := make([]u8, size)
+	copy(b, image)
+	return Const_Value{type = id, bytes = b}
+}
+
+@(private)
+bitset_const_image :: proc(tt: ^types.Table, v: Const_Value) -> []u8 {
+	size := types.size_of(tt, v.type)
+	if v.bytes != nil {
+		if len(v.bytes) == size {
+			return v.bytes
+		}
+		b := make([]u8, size)
+		copy(b, v.bytes)
+		return b
+	}
+	b := make([]u8, size)
+	for i in 0 ..< size {
+		word := v.int_value if i < 8 else v.int_hi
+		b[i] = u8(word >> (8 * uint(i % 8)))
+	}
+	return b
+}
+
+@(private)
+bitset_const_mask_image :: proc(tt: ^types.Table, id: types.ID, image: []u8) {
+	valid := bitset_valid_bits(tt, id)
+	for i in 0 ..< len(image) {
+		for bit in 0 ..< 8 {
+			if i * 8 + bit >= valid {
+				image[i] &= ~(u8(1) << uint(bit))
+			}
+		}
+	}
+}
+
+// Complementing an enum bit_set flips only the members' bits: positions
+// in the element range that no member occupies stay clear (the runtime
+// complement does the same). Range bit_sets mask to the valid range.
+@(private)
+bitset_const_mask_members :: proc(tt: ^types.Table, enums: ^[dynamic]Enum_Info, id: types.ID, image: []u8) {
+	if enums == nil {
+		return
+	}
+	elem := types.bitset_elem(tt, id)
+	if !types.is_enum(tt, elem) {
+		return
+	}
+	ei := find_enum_info(enums, elem)
+	if ei == nil {
+		return
+	}
+	lower := types.info_of(tt, strip_distinct_id(tt, id)).bitset_lower
+	mask := make([]u8, len(image))
+	defer delete(mask)
+	for m in ei.members {
+		idx := i64(m.value) - lower
+		if idx >= 0 && int(idx) / 8 < len(mask) {
+			mask[int(idx) / 8] |= u8(1) << uint(idx % 8)
+		}
+	}
+	for i in 0 ..< len(image) {
+		image[i] &= mask[i]
+	}
+}
+
+@(private)
+bitset_const_get :: proc(v: Const_Value, idx: int) -> bool {
+	if idx < 0 {
+		return false
+	}
+	if v.bytes != nil {
+		bi := idx / 8
+		if bi >= len(v.bytes) {
+			return false
+		}
+		return ((v.bytes[bi] >> uint(idx % 8)) & 1) == 1
+	}
+	if idx < 64 {
+		return ((v.int_value >> uint(idx)) & 1) == 1
+	}
+	if idx < 128 {
+		return ((v.int_hi >> uint(idx - 64)) & 1) == 1
+	}
+	return false
+}
+
+@(private)
+bitset_const_is_zero :: proc(v: Const_Value) -> bool {
+	if v.bytes != nil {
+		for b in v.bytes {
+			if b != 0 { return false }
+		}
+		return true
+	}
+	return v.int_value == 0 && v.int_hi == 0
+}
+
+@(private)
+bitset_const_equal :: proc(tt: ^types.Table, a, b: Const_Value) -> bool {
+	if a.bytes == nil && b.bytes == nil {
+		return a.int_value == b.int_value && a.int_hi == b.int_hi
+	}
+	ai := bitset_const_image(tt, a)
+	bi := bitset_const_image(tt, b)
+	if len(ai) != len(bi) {
+		return false
+	}
+	for i in 0 ..< len(ai) {
+		if ai[i] != bi[i] { return false }
+	}
+	return true
 }
 
 // Fold a constant integer conversion such as `u128(1 << 127)` into a typed
@@ -5622,6 +5787,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 							append(&env.pending_global_reads, gi)
 						}
 					}
+					if gk == .Bit_Set && g.aggregate_bytes != nil {
+						return bitset_const_from_image(env.tt, g.type, g.aggregate_bytes), true
+					}
 					if (gk == .Struct || gk == .Array || gk == .Simd || gk == .Bit_Set || gk == .Matrix) && g.aggregate_bytes != nil {
 						return Const_Value{type = g.type, bytes = g.aggregate_bytes}, true
 					}
@@ -5693,8 +5861,14 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				return Const_Value{type = left.type, int_value = ~left.int_value}, true
 			}
 			if types.kind_of(env.tt, strip_distinct_id(env.tt, left.type)) == .Bit_Set {
-				lo_m, hi_m := bitset_const_mask(env.tt, left.type)
-				return Const_Value{type = left.type, int_value = ~left.int_value & lo_m, int_hi = ~left.int_hi & hi_m}, true
+				img_c := bitset_const_image(env.tt, left)
+				out_c := make([]u8, len(img_c))
+				for i in 0 ..< len(img_c) {
+					out_c[i] = ~img_c[i]
+				}
+				bitset_const_mask_image(env.tt, left.type, out_c)
+				bitset_const_mask_members(env.tt, env.enums, left.type, out_c)
+				return bitset_const_from_image(env.tt, left.type, out_c), true
 			}
 			diag.add(env.diags, e.pos, "unary '~' requires an integer operand in a constant expression")
 			return {}, false
@@ -5971,38 +6145,31 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		left_bs_c := strip_distinct_id(env.tt, left.type)
 		right_bs_c := strip_distinct_id(env.tt, right.type)
 		if types.kind_of(env.tt, left_bs_c) == .Bit_Set && types.kind_of(env.tt, right_bs_c) == .Bit_Set && types.bitset_elem(env.tt, left_bs_c) == types.bitset_elem(env.tt, right_bs_c) && types.info_of(env.tt, left_bs_c).bitset_lower == types.info_of(env.tt, right_bs_c).bitset_lower && (e.binary_op == .Or || e.binary_op == .And || e.binary_op == .Xor || e.binary_op == .Add || e.binary_op == .Sub) {
-			// Both words of the 128-bit constant participate: a bit_set can be
-			// up to 128 bits wide, so operating on int_value alone dropped
-			// every element at bit index >= 64.
-			lo_mask, hi_mask := bitset_const_mask(env.tt, left.type)
-			res_lo, res_hi: u64
-			#partial switch e.binary_op {
-			case .Or, .Add:
-				res_lo = left.int_value | right.int_value
-				res_hi = left.int_hi | right.int_hi
-			case .And:
-				res_lo = left.int_value & right.int_value
-				res_hi = left.int_hi & right.int_hi
-			case .Sub:
-				res_lo = left.int_value &~ right.int_value
-				res_hi = left.int_hi &~ right.int_hi
-			case .Xor:
-				res_lo = left.int_value ~ right.int_value
-				res_hi = left.int_hi ~ right.int_hi
+			// Operate on the full byte image: a bit_set constant can be
+			// wider than 128 bits (explicit backing type), so operating on
+			// int_value/int_hi alone dropped every element at bit >= 128.
+			li_bs := bitset_const_image(env.tt, left)
+			ri_bs := bitset_const_image(env.tt, right)
+			res_bs := make([]u8, len(li_bs))
+			for i_bs in 0 ..< len(li_bs) {
+				rb_bs: u8 = ri_bs[i_bs] if i_bs < len(ri_bs) else 0
+				#partial switch e.binary_op {
+				case .Or, .Add: res_bs[i_bs] = li_bs[i_bs] | rb_bs
+				case .And: res_bs[i_bs] = li_bs[i_bs] & rb_bs
+				case .Sub: res_bs[i_bs] = li_bs[i_bs] &~ rb_bs
+				case .Xor: res_bs[i_bs] = li_bs[i_bs] ~ rb_bs
+				}
 			}
-			return Const_Value{type = left.type, int_value = res_lo & lo_mask, int_hi = res_hi & hi_mask}, true
+			bitset_const_mask_image(env.tt, left.type, res_bs)
+			return bitset_const_from_image(env.tt, left.type, res_bs), true
 		}
 		if (e.binary_op == .In || e.binary_op == .Not_In) && types.kind_of(env.tt, strip_distinct_id(env.tt, right.type)) == .Bit_Set {
-			lower_in := types.info_of(env.tt, right.type).bitset_lower
+			lower_in := types.info_of(env.tt, strip_distinct_id(env.tt, right.type)).bitset_lower
 			bit_in := i64(left.int_value) - lower_in
-			nbits_in := types.info_of(env.tt, right.type).array_len
+			nbits_in := bitset_valid_bits(env.tt, right.type)
 			found_in := false
 			if bit_in >= 0 && bit_in < i64(nbits_in) {
-				if bit_in < 64 {
-					found_in = ((right.int_value >> uint(bit_in)) & 1) == 1
-				} else {
-					found_in = ((right.int_hi >> uint(bit_in - 64)) & 1) == 1
-				}
+				found_in = bitset_const_get(right, int(bit_in))
 			}
 			if e.binary_op == .Not_In {
 				found_in = !found_in
@@ -6394,7 +6561,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 		case .Eq, .Ne:
 			if (left.type == types.INVALID && types.kind_of(env.tt, right.type) == .Bit_Set) || (right.type == types.INVALID && types.kind_of(env.tt, left.type) == .Bit_Set) {
 				other := right if left.type == types.INVALID else left
-				is_zero := other.int_value == 0 && other.int_hi == 0
+				is_zero := bitset_const_is_zero(other)
 				return Const_Value{type = types.BOOL, bool_value = is_zero == (e.binary_op == .Eq)}, true
 			}
 			is_bitset_eq := types.kind_of(env.tt, strip_distinct_id(env.tt, left.type)) == .Bit_Set && bit_set_types_identical(env.tt, left.type, right.type)
@@ -6404,7 +6571,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			}
 			equal := false
 			if is_bitset_eq {
-				equal = left.int_value == right.int_value && left.int_hi == right.int_hi
+				equal = bitset_const_equal(env.tt, left, right)
 			} else if types.is_float(env.tt, left.type) {
 				if cmp, cmp_ok := const_float_compare(left, right); cmp_ok {
 					equal = cmp == 0
@@ -6433,9 +6600,17 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				// Bit set ordering is subset/superset, matching the runtime
 				// path: `<=` is (lhs &~ rhs) == {}, `>=` the reverse, and the
 				// strict forms additionally require lhs != rhs.
-				equal := left.int_value == right.int_value && left.int_hi == right.int_hi
-				subset := (left.int_value &~ right.int_value) == 0 && (left.int_hi &~ right.int_hi) == 0
-				superset := (right.int_value &~ left.int_value) == 0 && (right.int_hi &~ left.int_hi) == 0
+				equal := bitset_const_equal(env.tt, left, right)
+				li_ord := bitset_const_image(env.tt, left)
+				ri_ord := bitset_const_image(env.tt, right)
+				subset := true
+				superset := true
+				for i_ord in 0 ..< max(len(li_ord), len(ri_ord)) {
+					lb_ord: u8 = li_ord[i_ord] if i_ord < len(li_ord) else 0
+					rb_ord: u8 = ri_ord[i_ord] if i_ord < len(ri_ord) else 0
+					if (lb_ord &~ rb_ord) != 0 { subset = false }
+					if (rb_ord &~ lb_ord) != 0 { superset = false }
+				}
 				bs_result := false
 				#partial switch e.binary_op {
 				case .Lt: bs_result = subset && !equal
@@ -6587,9 +6762,16 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				expected_bs_id = env.expected_type
 			}
 			bs_lower: i64 = 0
+			bs_img_sl: []u8
+			bs_valid_sl := 0
 			if expected_bs_id != types.INVALID {
-				bs_lower = types.info_of(env.tt, expected_bs_id).bitset_lower
+				bs_lower = types.info_of(env.tt, strip_distinct_id(env.tt, expected_bs_id)).bitset_lower
+				bs_valid_sl = bitset_literal_bits(env.tt, env.enums, expected_bs_id)
+				bs_img_sz_sl := types.size_of(env.tt, expected_bs_id)
+				if need_sz_sl := (bs_valid_sl + 7) / 8; need_sz_sl > bs_img_sz_sl { bs_img_sz_sl = need_sz_sl }
+				bs_img_sl = make([]u8, bs_img_sz_sl)
 			}
+			defer if bs_img_sl != nil { delete(bs_img_sl) }
 			bits: u64 = 0
 			bits_hi: u64 = 0
 			for arg in e.args {
@@ -6598,7 +6780,13 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					if mv_ok {
 						if elem_type == types.INVALID { elem_type = expected_elem }
 						bit_sel := i64(mv) - bs_lower
-						if bit_sel >= 0 && bit_sel < 64 { bits |= u64(1) << uint(bit_sel) } else if bit_sel >= 64 && bit_sel < 128 { bits_hi |= u64(1) << uint(bit_sel - 64) }
+						if bs_img_sl != nil {
+							if bit_sel < 0 || bit_sel >= i64(bs_valid_sl) || int(bit_sel) / 8 >= len(bs_img_sl) {
+								diag.add(env.diags, arg.pos, "bit_set element is out of range")
+								return {}, false
+							}
+							bs_img_sl[int(bit_sel) / 8] |= u8(1) << uint(bit_sel % 8)
+						} else if bit_sel >= 0 && bit_sel < 64 { bits |= u64(1) << uint(bit_sel) } else if bit_sel >= 64 && bit_sel < 128 { bits_hi |= u64(1) << uint(bit_sel - 64) }
 						continue
 					}
 				}
@@ -6617,23 +6805,24 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					return {}, false
 				}
 				bit_v := i64(v.int_value) - bs_lower
+				if bs_img_sl != nil {
+					if bit_v < 0 || bit_v >= i64(bs_valid_sl) || int(bit_v) / 8 >= len(bs_img_sl) {
+						diag.add(env.diags, arg.pos, "bit_set element is out of range")
+						return {}, false
+					}
+					bs_img_sl[int(bit_v) / 8] |= u8(1) << uint(bit_v % 8)
+					continue
+				}
 				if bit_v < 0 || bit_v >= 128 {
 					continue
 				}
 				if bit_v < 64 { bits |= u64(1) << uint(bit_v) } else { bits_hi |= u64(1) << uint(bit_v - 64) }
 			}
+			if expected_bs_id != types.INVALID {
+				return bitset_const_from_image(env.tt, expected_bs_id, bs_img_sl), true
+			}
 			if elem_type == types.INVALID {
 				return Const_Value{type = types.INVALID, int_value = 0}, true
-			}
-			if expected_bs_id != types.INVALID {
-				nbits := types.info_of(env.tt, expected_bs_id).array_len
-				if nbits < 64 {
-					bits &= (u64(1) << uint(nbits)) - 1
-					bits_hi = 0
-				} else if nbits < 128 {
-					bits_hi &= (u64(1) << uint(nbits - 64)) - 1
-				}
-				return Const_Value{type = expected_bs_id, int_value = bits, int_hi = bits_hi}, true
 			}
 			nbits := types.size_of(env.tt, elem_type) * 8
 			if nbits > 64 {
@@ -7560,22 +7749,34 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 		if e.left != nil && e.left.kind == .Ident {
 			if bt_id2 := types.find_named(env.tt, e.left.name); bt_id2 != types.INVALID && types.kind_of(env.tt, bt_id2) == .Bit_Set {
 				elem_t2 := types.elem_of(env.tt, bt_id2)
-				bits2: u64 = 0
+				lower2 := types.info_of(env.tt, strip_distinct_id(env.tt, bt_id2)).bitset_lower
+				valid2 := bitset_literal_bits(env.tt, env.enums, bt_id2)
+				bits2_sz2 := types.size_of(env.tt, bt_id2)
+				if need_sz2 := (valid2 + 7) / 8; need_sz2 > bits2_sz2 { bits2_sz2 = need_sz2 }
+				bits2 := make([]u8, bits2_sz2)
+				defer delete(bits2)
 				all_ok2 := true
 				for arg2 in e.args {
+					bit2: i64
 					if arg2.kind == .Implicit_Selector && env.enums != nil {
 						mv2, mv_ok2 := find_enum_member(env.tt, env.enums, elem_t2, arg2.name)
 						if mv_ok2 {
-							if mv2 < 64 { bits2 |= u64(1) << uint(mv2) }
-							continue
+							bit2 = i64(mv2) - lower2
+						} else {
+							v2, v_ok2 := const_eval_expr(env, arg2, false)
+							if !v_ok2 { all_ok2 = false; break }
+							bit2 = i64(v2.int_value) - lower2
 						}
+					} else {
+						v2, v_ok2 := const_eval_expr(env, arg2, false)
+						if !v_ok2 { all_ok2 = false; break }
+						bit2 = i64(v2.int_value) - lower2
 					}
-					v2, v_ok2 := const_eval_expr(env, arg2, false)
-					if !v_ok2 { all_ok2 = false; break }
-					if v2.int_value < 64 { bits2 |= u64(1) << uint(v2.int_value) }
+					if bit2 < 0 || bit2 >= i64(valid2) || int(bit2) / 8 >= len(bits2) { all_ok2 = false; break }
+					bits2[int(bit2) / 8] |= u8(1) << uint(bit2 % 8)
 				}
 				if all_ok2 {
-					return Const_Value{type = bt_id2, int_value = bits2}, true
+					return bitset_const_from_image(env.tt, bt_id2, bits2), true
 				}
 			}
 		}
@@ -8009,9 +8210,12 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 			bid, bid_ok := resolve_type_expr(env.tt, e.type_expr, env.diags, "bit_set type")
 			if bid_ok && types.kind_of(env.tt, bid) == .Bit_Set {
 				elem := types.bitset_elem(env.tt, bid)
-				lower_ar := types.info_of(env.tt, bid).bitset_lower
-				bits: u64 = 0
-				bits_hi_ar: u64 = 0
+				lower_ar := types.info_of(env.tt, strip_distinct_id(env.tt, bid)).bitset_lower
+				valid_ar := bitset_literal_bits(env.tt, env.enums, bid)
+				bits_ar_sz := types.size_of(env.tt, bid)
+				if need_sz_ar := (valid_ar + 7) / 8; need_sz_ar > bits_ar_sz { bits_ar_sz = need_sz_ar }
+				bits_ar := make([]u8, bits_ar_sz)
+				defer delete(bits_ar)
 				for arg in e.args {
 					bit_raw: i64
 					if (arg.kind == .Field && arg.left == nil || arg.kind == .Implicit_Selector) && env.enums != nil && types.is_enum(env.tt, elem) {
@@ -8029,13 +8233,13 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 						bit_raw = i64(av.int_value)
 					}
 					bit_idx := bit_raw - lower_ar
-					if bit_idx < 0 || bit_idx >= 128 {
+					if bit_idx < 0 || bit_idx >= i64(valid_ar) || int(bit_idx) / 8 >= len(bits_ar) {
 						diag.add(env.diags, arg.pos, "bit_set element is out of range")
 						return {}, false
 					}
-					if bit_idx < 64 { bits |= u64(1) << uint(bit_idx) } else { bits_hi_ar |= u64(1) << uint(bit_idx - 64) }
+					bits_ar[int(bit_idx) / 8] |= u8(1) << uint(bit_idx % 8)
 				}
-				return Const_Value{type = bid, int_value = bits, int_hi = bits_hi_ar}, true
+				return bitset_const_from_image(env.tt, bid, bits_ar), true
 			}
 		}
 		{
@@ -8259,20 +8463,23 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 			}
 		}
 		if bid != types.INVALID && types.kind_of(env.tt, bid) == .Bit_Set {
-			bits: u64 = 0
-			bits_hi_bs: u64 = 0
-			binfo_bs := types.info_of(env.tt, bid)
+			binfo_bs := types.info_of(env.tt, strip_distinct_id(env.tt, bid))
 			lower_bs := binfo_bs.bitset_lower
+			valid_bs := bitset_literal_bits(env.tt, env.enums, bid)
+			bits_bs_sz := types.size_of(env.tt, bid)
+			if need_sz_bs := (valid_bs + 7) / 8; need_sz_bs > bits_bs_sz { bits_bs_sz = need_sz_bs }
+			bits_bs := make([]u8, bits_bs_sz)
+			defer delete(bits_bs)
 			for arg in e.args {
 				if arg.kind == .Implicit_Selector && env.enums != nil {
 					elem_id := types.bitset_elem(env.tt, bid)
 					if mv, mv_ok := find_enum_member(env.tt, env.enums, elem_id, arg.name); mv_ok {
 						bit_mv := i64(mv) - lower_bs
-						if bit_mv < 0 || bit_mv >= 128 {
+						if bit_mv < 0 || bit_mv >= i64(valid_bs) || int(bit_mv) / 8 >= len(bits_bs) {
 							diag.add(env.diags, arg.pos, "bit_set element is out of range")
 							return {}, false
 						}
-						if bit_mv < 64 { bits |= u64(1) << uint(bit_mv) } else { bits_hi_bs |= u64(1) << uint(bit_mv - 64) }
+						bits_bs[int(bit_mv) / 8] |= u8(1) << uint(bit_mv % 8)
 						continue
 					}
 					diag.add(env.diags, arg.pos, "enum has no member '%s'", arg.name)
@@ -8283,13 +8490,13 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 					return {}, false
 				}
 				bit_av := i64(av.int_value) - lower_bs
-				if bit_av < 0 || bit_av >= 128 {
+				if bit_av < 0 || bit_av >= i64(valid_bs) || int(bit_av) / 8 >= len(bits_bs) {
 					diag.add(env.diags, arg.pos, "bit_set element is out of range")
 					return {}, false
 				}
-				if bit_av < 64 { bits |= u64(1) << uint(bit_av) } else { bits_hi_bs |= u64(1) << uint(bit_av - 64) }
+				bits_bs[int(bit_av) / 8] |= u8(1) << uint(bit_av % 8)
 			}
-			return Const_Value{type = bid, int_value = bits, int_hi = bits_hi_bs}, true
+			return bitset_const_from_image(env.tt, bid, bits_bs), true
 		}
 		if bid != types.INVALID && (types.kind_of(env.tt, bid) == .Array || types.kind_of(env.tt, bid) == .Slice || types.kind_of(env.tt, bid) == .Matrix) {
 			bid_base := strip_distinct_id(env.tt, bid)
@@ -8945,6 +9152,8 @@ read_const_value_at :: proc(tt: ^types.Table, type_id: types.ID, bytes: []u8, of
 		b := make([]u8, size)
 		copy(b, bytes[off:off + size])
 		return Const_Value{type = type_id, bytes = b}, true
+	case .Bit_Set:
+		return bitset_const_from_image(tt, type_id, bytes[off:off + size]), true
 	case .Bool:
 		if size < 1 { return {}, false }
 		return Const_Value{type = type_id, bool_value = bytes[off] != 0}, true
@@ -9389,6 +9598,50 @@ decode_const_value_expr :: proc(c: ^Checker, type_id: types.ID, bytes: []u8, off
 		out.int_value = lo_d
 		out.int_hi = hi_d
 		return out
+	case .Bit_Set:
+		// Decode to a set literal of the set bits: the checked Int_Literal
+		// form only carries 128 bits, while a bit_set constant can span
+		// its full backing width.
+		out.kind = .Set_Literal
+		info_bs_d := types.info_of(tt, type_id)
+		elem_bs_d := types.bitset_elem(tt, type_id)
+		lower_bs_d := info_bs_d.bitset_lower
+		valid_bs_d := bitset_valid_bits(tt, type_id)
+		count_bs_d := 0
+		for idx_bs_d in 0 ..< valid_bs_d {
+			bi_bs_d := off + idx_bs_d / 8
+			if bi_bs_d < len(bytes) && ((bytes[bi_bs_d] >> uint(idx_bs_d % 8)) & 1) == 1 {
+				count_bs_d += 1
+			}
+		}
+		if count_bs_d > 0 {
+			out.args = make([]^checked.Expr, count_bs_d)
+			fi_bs_d := 0
+			for idx_bs_d in 0 ..< valid_bs_d {
+				bi_bs_d := off + idx_bs_d / 8
+				if bi_bs_d >= len(bytes) || ((bytes[bi_bs_d] >> uint(idx_bs_d % 8)) & 1) != 1 {
+					continue
+				}
+				val_bs_d := lower_bs_d + i64(idx_bs_d)
+				arg_bs_d := new_expr(c)
+				arg_bs_d.type = elem_bs_d
+				if val_bs_d < 0 && elem_bs_d == types.INT {
+					mag_bs_d := new_expr(c)
+					mag_bs_d.kind = .Int_Literal
+					mag_bs_d.type = elem_bs_d
+					mag_bs_d.int_value = u64(-(val_bs_d + 1)) + 1
+					arg_bs_d.kind = .Unary
+					arg_bs_d.unary_op = .Neg
+					arg_bs_d.left = mag_bs_d
+				} else {
+					arg_bs_d.kind = .Int_Literal
+					arg_bs_d.int_value = u64(val_bs_d)
+				}
+				out.args[fi_bs_d] = arg_bs_d
+				fi_bs_d += 1
+			}
+		}
+		return out
 	case .String:
 		out.kind = .String_Literal
 		len_s: u64 = 0
@@ -9434,7 +9687,7 @@ const_value_with_declared_type :: proc(env: ^Const_Env, decl_expr: ^ast.Expr, de
 		return val
 	}
 	dk_tc := types.kind_of(env.tt, declared_tid)
-	if dk_tc == .Array || dk_tc == .Struct || dk_tc == .Simd || dk_tc == .Matrix || dk_tc == .Soa || dk_tc == .Union {
+	if dk_tc == .Array || dk_tc == .Struct || dk_tc == .Simd || dk_tc == .Matrix || dk_tc == .Soa || dk_tc == .Union || dk_tc == .Bit_Set {
 		buf_tc := make([]u8, types.size_of(env.tt, declared_tid))
 		inits_tc := make([dynamic]checked.Global_Init, 0, 4)
 		scratch_tc: diag.List
@@ -11239,7 +11492,8 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		{
 			if e.kind == .Set_Literal {
 				elem_id := types.bitset_elem(env.tt, expected)
-				lower_agg := types.info_of(env.tt, expected).bitset_lower
+				lower_agg := types.info_of(env.tt, strip_distinct_id(env.tt, expected)).bitset_lower
+				valid_agg := bitset_literal_bits(env.tt, env.enums, expected)
 				bsz_agg := types.size_of(env.tt, expected)
 				for arg in e.args {
 					bit_idx: u64
@@ -11259,8 +11513,9 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 					}
 					bit_adj := i64(bit_idx) - lower_agg
 					// Any backing width: set the bit in its byte (little endian).
-					if bit_adj < 0 || bit_adj >= i64(bsz_agg) * 8 {
-						continue
+					if bit_adj < 0 || bit_adj >= i64(valid_agg) {
+						diag.add(env.diags, arg.pos, "bit_set element is out of range")
+						return false
 					}
 					bi_agg := int(bit_adj / 8)
 					bb_agg := u8(bit_adj % 8)
@@ -11274,15 +11529,17 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			if !val_ok {
 				return false
 			}
-			if types.kind_of(env.tt, val.type) == .Bit_Set {
-				if types.elem_of(env.tt, val.type) != types.elem_of(env.tt, expected) {
+			if types.kind_of(env.tt, strip_distinct_id(env.tt, val.type)) == .Bit_Set {
+				if types.bitset_elem(env.tt, val.type) != types.bitset_elem(env.tt, expected) {
 					diag.add(env.diags, e.pos, "cannot initialize bit_set field with value of type %s", type_name(env.tt, val.type))
 					return false
 				}
+				img_val := bitset_const_image(env.tt, val)
 				bsz_val := types.size_of(env.tt, expected)
-				write_le_int(dst, base, 8 if bsz_val > 8 else bsz_val, val.int_value)
-				if bsz_val > 8 {
-					write_le_int(dst, base + 8, bsz_val - 8, val.int_hi)
+				n_val := len(img_val)
+				if n_val > bsz_val { n_val = bsz_val }
+				if base + n_val <= len(dst) {
+					copy(dst[base:base + n_val], img_val[:n_val])
 				}
 				return true
 			}
@@ -20859,6 +21116,10 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				diag.add(diags, te.pos, "bit_set range requires more than 128 bits")
 				return types.INVALID, false
 			}
+			if bs_under_bs != types.INVALID && nbits_bs > types.size_of(tt, bs_under_bs) * 8 {
+				diag.add(diags, te.pos, "bit_set range is greater than %d bits, %d bits are required", types.size_of(tt, bs_under_bs) * 8, nbits_bs)
+				return types.INVALID, false
+			}
 			return types.add_bit_set(tt, elem_bs, nbits_bs, lower_i, upper_i, true, bs_under_bs), true
 		}
 		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
@@ -20932,6 +21193,16 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		}
 		if !has_upper_bs && nbits > 0 {
 			upper_bs = lower_bs + i64(nbits) - 1
+		}
+		if bs_under2 == types.INVALID && nbits > 0 {
+			// Without an explicit backing type the set is a 128-bit
+			// scalar: wider element ranges are rejected like the
+			// reference (the range form above does the same).
+			valid_r := int(upper_bs - lower_bs + 1)
+			if valid_r > 128 {
+				diag.add(diags, te.pos, "bit_set range requires more than 128 bits")
+				return types.INVALID, false
+			}
 		}
 		return types.add_bit_set(tt, elem, nbits, lower_bs, upper_bs, has_upper_bs || nbits > 0, bs_under2), true
 	}
@@ -39411,6 +39682,9 @@ switch_case_key :: proc(cv: Const_Value) -> string {
 	if len(cv.string_bytes) > 0 {
 		return fmt.tprintf("s%d:%.*s", cv.type, len(cv.string_bytes), cv.string_bytes)
 	}
+	if len(cv.bytes) > 0 {
+		return fmt.tprintf("b%d:%.*s", cv.type, len(cv.bytes), cv.bytes)
+	}
 	return fmt.tprintf("v%d:%d:%d:%v:%v", cv.type, cv.int_value, cv.int_hi, cv.bool_value, cv.float_value)
 }
 
@@ -48102,7 +48376,14 @@ types.add_alias(&program.types, cd.name, tid)
 
 		// const_eval_expr may also have appended backing globals.
 		g = &program.globals[i]
-		if types.is_enum(&program.types, global_type) || types.is_distinct(&program.types, global_type) || types.kind_of(&program.types, global_type) == .Bit_Set {
+		if types.kind_of(&program.types, global_type) == .Bit_Set && val.bytes != nil {
+			// A wide bit_set constant keeps its full byte image; the
+			// scalar int_value field cannot hold backing types > 128 bits.
+			img_g := bitset_const_image(&program.types, val)
+			buf_g := make([]u8, types.size_of(&program.types, global_type))
+			copy(buf_g, img_g)
+			g.aggregate_bytes = buf_g
+		} else if types.is_enum(&program.types, global_type) || types.is_distinct(&program.types, global_type) || types.kind_of(&program.types, global_type) == .Bit_Set {
 			g.int_value = final_int_value
 		} else if types.is_integer(&program.types, global_type) || global_type == types.TYPEID || global_type == types.RAWPTR || types.kind_of(&program.types, global_type) == .Pointer || types.kind_of(&program.types, global_type) == .Multi_Pointer {
 			g.int_value = final_int_value
