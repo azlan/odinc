@@ -91,15 +91,19 @@ _e2e_build_and_run() {
 
 _e2e_build_and_run_ssa() {
 	local name="$1" want="$2" text="$3"
-	printf '%s\n' "$text" > "$TMP/$name.odin"
-	if ! odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name" 2>"$TMP/$name.err"; then
+	# The SSA twin of a case runs concurrently with the direct one (E2E_JOBS),
+	# so it must not share its source, binary or error paths: writing the
+	# binary while the direct run executes it fails with ETXTBSY.
+	local ssa="${name}_ssa"
+	printf '%s\n' "$text" > "$TMP/$ssa.odin"
+	if ! odinc_bin build "$TMP/$ssa.odin" -backend:ssa -o "$TMP/$ssa" 2>"$TMP/$ssa.err"; then
 		echo "FAIL $name (ssa): compile failed" >&2
-		cat "$TMP/$name.err" >&2
+		cat "$TMP/$ssa.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	local got
-	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
+	if run_bin "$TMP/$ssa"; then got=0; else got=$?; fi
 	if [[ "$got" -ne "$want" ]]; then
 		echo "FAIL $name (ssa): expected exit $want, got $got" >&2
 		fail=$((fail + 1))
