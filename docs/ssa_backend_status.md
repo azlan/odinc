@@ -8761,3 +8761,89 @@ the new INTERP/PAIR cases in all SSA configurations);
 `multi-value initialization` decline, untouched), and the masked
 `complex32 component access` decline now exposed in
 `_marshal_into_encoder`.
+the diff is the lowering case, the PAIR case and this entry.
+
+## M8.159 VAES 256-bit AES intrinsics select in SSA (lane-wise)
+
+The M8.155 report left the 256-bit VAES forms as precise declines
+(`llvm.x86.aesni.aesenc.256` etc.; `pclmulqdq.256` itself was already
+taken by M8.153). Audit repro (one `#force_no_inline` wrapper per
+`_mm256_aesenc/aesenclast/aesdec/aesdeclast_epi128`, each checked
+against the per-lane 128-bit reference, `-backend:ssa
+ODINC_DEBUG_SSA=1`): before, 10 select-failed lines - the four
+wrappers and the four inlined `_mm256_*` bodies naming
+`llvm.x86.aesni.aesenc.256` / `aesenclast.256` / `aesdec.256` /
+`aesdeclast.256`, plus an `_mm512_aesenc_epi128` probe naming
+`aesenc.512` - and the SSA binary fell back to the direct emitter,
+exiting 11 (first lane check). The oracle exits 42 on the same
+program (per-lane 128-bit semantics). After: all four wrappers
+SSA-emit, run exit 42, clean under `ODINC_DEBUG_SSA_VERIFY=1` +
+`ODINC_DEBUG_IR_VERIFY=1`; the `.512` probe still declines precisely.
+
+Fix (selection only, no new MIR op or encoding): `sel_llvm_adler_intrinsic`
+is renamed `sel_llvm_wide_intrinsic` and gains the four VAES cases,
+mapping each `.256` link name to the existing M8.155 128-bit op
+(`Vec_Aesenc` / `Vec_Aesenclast` / `Vec_Aesdec` / `Vec_Aesdeclast`,
+already encoded in `enc_vec_alu`). They reuse the M8.153 wide path
+unchanged: hidden result buffer (op 1, no SSA result), no context,
+callee signature validated as two 32-byte vector parameters returning
+32 bytes, operands single-word addresses, then load lane ->
+128-bit op -> store result lane for each 16-byte lane
+(read-before-write per lane, alias-safe). No immediate is involved:
+core:simd/x86 declares no `aesimc.256`/`aeskeygenassist.256` forms
+(the unary AES intrinsics exist only at 128 bits there), so the four
+binary ops are the whole `.256` AES surface. Stale "`.256` stays
+unsupported" comments on the pclmulqdq/scalar intercepts are corrected
+to match.
+
+Direct-emitter divergence (found, not fixed here - read-only for this
+milestone): `intrinsics.odin` `lowered_intrinsic` has no `.256` AES
+case (only the 128-bit forms, `pclmulqdq.256` and the AVX2 sad/madd
+forms), so `emit_lowered_intrinsic` returns false and the stub call
+stands, returning zero for the whole `__m256i` - direct exits 11 on
+the repro where the oracle and SSA exit 42. The VAES CPUID bit (leaf
+7 subleaf 0 ECX bit 9, with the AVX/AVX2 bits) also stays masked in
+`CPU_FEATURE_CLEARS`, applied by both backends
+(`emit_cpuid_feature_filter` / `enc_cpuid_feature_filter`), so
+runtime-detected stdlib VAES paths (`core:crypto/_aes/hw`
+`is_vaes_supported`, `aes_ctr_vaes`) are still not selected under
+odinc; only explicit `enable_target_feature="vaes"` callers reach
+these intrinsics. The direct fix is the `emit_sse_binop256` shape
+with `aesenc_xmm_xmm` & friends per lane; flagged for its owner.
+
+Audit table (wrapper x before/after):
+
+| wrapper | before | after |
+|---|---|---|
+| `_mm256_aesenc_epi128` (`llvm.x86.aesni.aesenc.256`) | select failed; direct stub zero (exit 11) | SSA-emitted (2 lane ops through the hidden buffer); == oracle |
+| `_mm256_aesenclast_epi128` (`aesenclast.256`) | select failed; direct stub zero | SSA-emitted; == oracle |
+| `_mm256_aesdec_epi128` (`aesdec.256`) | select failed; direct stub zero | SSA-emitted; == oracle |
+| `_mm256_aesdeclast_epi128` (`aesdeclast.256`) | select failed; direct stub zero | SSA-emitted; == oracle |
+| `_mm_aesenc/aesenclast/aesdec/aesdeclast_si128` (128-bit) | SSA-emitted since M8.155 | unchanged; used as the lane reference |
+| `_mm512_aesenc_epi128` (`aesenc.512`) and the other `.512` forms | select failed naming the intrinsic | unchanged precise decline (64-byte shape not validated; host has no AVX-512F) |
+| `aesimc.256` / `aeskeygenassist.256` | do not exist in core:simd/x86 | nothing to lower; 128-bit unary forms unchanged (M8.155) |
+
+Coverage: new PAIR case `vaes256_intrinsics` in
+`src/ir/lower_test.odin` - all four `.256` wrappers against the
+per-lane 128-bit reference (distinct data per lane plus a lane-swap
+case), plus a full AES round-trip with arbitrary round keys
+(xor K0, enc K1..K9, enclast K10, xor K10, dec imc(K9)..imc(K1),
+declast K0 - the `core:crypto/aes` `decrypt_block_hw` sequence, first
+validated at 128 bits under oracle/direct/SSA) whose ciphertext also
+matches the 128-bit lane encryption; PAIR only (the interpreter does
+not execute these). Because the direct reference stubs these names
+to zero, the case is in the new `PAIR_SSA_ONLY` list: the PAIR
+harness asserts SSA exit 42 in all three configs (linear-passes,
+linear-no-passes, spill-passes) instead of direct equality - remove
+the name when direct lowers `.256`. Non-vacuous in-suite, mutation
+evidence: with the `PAIR_SSA_ONLY` entry renamed away, all three
+configs fail naming `vaes256_intrinsics` (SSA 42 != direct 11).
+
+Suites under flock (`ODIN_ROOT=/home/yuzer/code/Odin ODINC_NO_CACHE=1`,
+`-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set): after `./build.sh`
+(exit 0, binary renewed), `odin test src/ir` 47/47 and
+`odin test src/backend/x64` 114/114. Remaining in this family: the
+direct-emitter `.256` lowering and the CPUID VAES unmasking above,
+the `.512` VAES/pclmulqdq forms (precise declines; the lane pattern
+would generalize to a validated 64-byte signature), and runtime-imm8
+`pclmulqdq.256` (precise decline, unchanged since M8.153).
