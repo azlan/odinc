@@ -8883,6 +8883,80 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// The pclmulqdq intrinsic wrapper (_mm_clmulepi64_si128, and the
+		// crc32 fold built on it) selects to Vec_Pclmulqdq in the SSA
+		// backend (M8.146): every imm8 half selection, the fold xor, and
+		// core:hash crc32 (hardware fold path, seeded splits and the copy
+		// form) agree with a software carry-less multiply and with the
+		// direct emitter. PAIR only: the interpreter does not execute
+		// the instruction.
+		"pclmulqdq_crc32_fold",
+		`package main
+import x86 "core:simd/x86"
+import "core:hash"
+
+clmul64 :: proc(a, b: u64) -> (lo, hi: u64) {
+	p: u128 = 0
+	aa: u128 = u128(a)
+	bb := b
+	for bb != 0 {
+		if bb & 1 != 0 { p ~= aa }
+		aa <<= 1
+		bb >>= 1
+	}
+	return u64(p), u64(p >> 64)
+}
+
+@(enable_target_feature="sse2,pclmul")
+cl00 :: proc(a, b: x86.__m128i) -> x86.__m128i { return x86._mm_clmulepi64_si128(a, b, 0x00) }
+@(enable_target_feature="sse2,pclmul")
+cl01 :: proc(a, b: x86.__m128i) -> x86.__m128i { return x86._mm_clmulepi64_si128(a, b, 0x01) }
+@(enable_target_feature="sse2,pclmul")
+cl10 :: proc(a, b: x86.__m128i) -> x86.__m128i { return x86._mm_clmulepi64_si128(a, b, 0x10) }
+@(enable_target_feature="sse2,pclmul")
+cl11 :: proc(a, b: x86.__m128i) -> x86.__m128i { return x86._mm_clmulepi64_si128(a, b, 0x11) }
+@(enable_target_feature="sse2,pclmul")
+fold128 :: proc(x, k: x86.__m128i) -> x86.__m128i {
+	return x86._mm_xor_si128(x86._mm_clmulepi64_si128(x, k, 0x00), x86._mm_clmulepi64_si128(x, k, 0x11))
+}
+
+check4 :: proc(got: x86.__m128i, glo, ghi: u64, code: int) -> int {
+	g := transmute(#simd[2]u64)got
+	if g[0] != glo || g[1] != ghi { return code }
+	return 42
+}
+
+probe :: #force_no_inline proc() -> int {
+	cases := [][2]u64{{0, 0}, {1, 1}, {0xffffffffffffffff, 0xffffffffffffffff}, {0x0123456789abcdef, 0xfedcba9876543210}, {0x8000000000000000, 3}, {6, 7}, {0xdeadbeefcafe, 0x123456789}}
+	for c in cases {
+		a := x86.__m128i{i64(c[0]), i64(c[1])}
+		b := x86.__m128i{i64(c[1]), i64(c[0])}
+		llo, lhi := clmul64(c[0], c[1])
+		hlo, hhi := clmul64(c[1], c[0])
+		dlo, dhi := clmul64(c[0], c[0])
+		elo, ehi := clmul64(c[1], c[1])
+		if r := check4(cl00(a, b), llo, lhi, 11); r != 42 { return r }
+		if r := check4(cl01(a, b), elo, ehi, 12); r != 42 { return r }
+		if r := check4(cl10(a, b), dlo, dhi, 13); r != 42 { return r }
+		if r := check4(cl11(a, b), hlo, hhi, 14); r != 42 { return r }
+		if r := check4(fold128(a, b), llo ~ hlo, lhi ~ hhi, 16); r != 42 { return r }
+	}
+	return 42
+}
+
+main :: proc() -> int {
+	if r := probe(); r != 42 { return r }
+	if hash.crc32(transmute([]byte)string("123456789")) != 0xCBF43926 { return 3 }
+	data: [600]byte
+	for i in 0 ..< len(data) { data[i] = byte(i * 37 + 11) }
+	if hash.crc32(data[123:], hash.crc32(data[:123])) != hash.crc32(data[:]) { return 4 }
+	dst: [600]byte
+	if hash.crc32_copy(dst[:], data[:]) != hash.crc32(data[:]) { return 5 }
+	for i in 0 ..< len(data) { if dst[i] != data[i] { return 6 } }
+	return 42
+}`,
+	},
+	{
 		// Loop-carried split of a Vec128 value (M8.145): `acc` is a
 		// #simd[4]f32 (Vec128) phi live at the loop header, both lane
 		// extracts read it at the top of the body and the update rewrites
