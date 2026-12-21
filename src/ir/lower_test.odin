@@ -4555,6 +4555,62 @@ test_interp_scalar_cases :: proc(t: ^testing.T) {
 	}
 }
 
+// test_interp_be_bitset_globals covers the interpreter's BE bit-set memory
+// image (M8.166): global aggregate images are permuted to the BE memory
+// layout at init, typed word/pair loads and stores chunk-swap per backing
+// element, and wide sets are built/read at mirrored byte offsets - the same
+// bytes the native backends produce (see the be_bitset_globals PAIR case).
+// Interpreter-only: the compiled-differential harness is the PAIR case.
+@(test)
+test_interp_be_bitset_globals :: proc(t: ^testing.T) {
+	text := `package main
+
+Letters :: enum {A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z}
+BS4BE :: bit_set[Letters; u32be]
+BS16BE :: bit_set[Letters; u128be]
+ArrBE :: bit_set[Letters; [2]u16be]
+Arr12 :: bit_set[0..<90; [3]u32be]
+WideBE :: bit_set[0..<200; [4]u64be]
+
+g4: BS4BE = {.A, .Z}
+g16: BS16BE = {.A, .Z}
+ga: ArrBE = {.A, .Z}
+ga12: Arr12 = {0, 9, 64, 89}
+gw: WideBE = {0, 9, 64, 199}
+
+main :: proc() -> int {
+	if .A not_in g4 || .Z not_in g4 || g4 != (BS4BE{.A, .Z}) { return 1 }
+	if .A not_in g16 || .Z not_in g16 || g16 != (BS16BE{.A, .Z}) { return 2 }
+	if .A not_in ga || .Z not_in ga || ga != (ArrBE{.A, .Z}) { return 3 }
+	rga := transmute(^[4]u8)(&ga)
+	if rga[0] != 0 || rga[1] != 1 || rga[2] != 2 || rga[3] != 0 { return 4 }
+	if 0 not_in ga12 || 9 not_in ga12 || 64 not_in ga12 || 89 not_in ga12 { return 5 }
+	rg12 := transmute(^[12]u8)(&ga12)
+	if rg12[3] != 1 || rg12[8] != 2 || rg12[11] != 1 { return 6 }
+	if 0 not_in gw || 9 not_in gw || 64 not_in gw || 199 not_in gw || 1 in gw { return 7 }
+	rgw := transmute(^[32]u8)(&gw)
+	if rgw[6] != 2 || rgw[7] != 1 || rgw[15] != 1 || rgw[31] != 0x80 || rgw[0] != 0 { return 8 }
+	cw := ~gw
+	if 1 not_in cw || 0 in cw || 199 in cw { return 9 }
+	rcw := transmute(^[32]u8)(&cw)
+	if rcw[6] != 0xfd || rcw[7] != 0xfe { return 10 }
+	gw = {1, 65}
+	if 1 not_in gw || 65 not_in gw || 0 in gw { return 11 }
+	rgw2 := transmute(^[32]u8)(&gw)
+	if rgw2[7] != 2 || rgw2[15] != 2 { return 12 }
+	lw: WideBE = {0, 9, 64, 199}
+	if 0 not_in lw || 199 not_in lw { return 13 }
+	rlw := transmute(^[32]u8)(&lw)
+	if rlw[6] != 2 || rlw[31] != 0x80 { return 14 }
+	return 42
+}`
+	got, ok := interp_source(t, "be_bitset_globals_interp", text)
+	if !ok {
+		return
+	}
+	testing.expectf(t, got & 0xff == 42, "be_bitset_globals_interp: interpreted %d, want 42", got & 0xff)
+}
+
 // test_interp_pair_scalar_ops covers pair scalar-op shapes the interpreter
 // executes (M8.145) but selection does not emit yet, so they cannot join
 // INTERP_CASES (whose compiled-differential harness asserts zero SSA
@@ -10607,11 +10663,11 @@ main :: proc() -> int {
 		// no BE form and serve as the LE control), distinct sets over
 		// them, pointer loads of hand-built BE bytes, parameter and
 		// return boundaries, binary-op results stored to variables, a
-		// memory-class wide set over [4]u64be (membership only: the
+		// memory-class wide set over [4]u64be (membership only here: the
 		// reference itself indexes array-backed BE images LE-ly for
-		// `in`, and the SSA raw image for array backings is host order,
-		// so raw bytes cannot be a direct==SSA assertion), and LE
-		// controls. Oracle-verified for the scalar forms.
+		// `in`; raw-byte and global assertions for array backings are in
+		// be_bitset_globals), and LE controls. Oracle-verified for the
+		// scalar forms.
 		"be_bitset_load",
 		`package main
 
@@ -10741,6 +10797,202 @@ main :: proc() -> int {
 	if .A not_in r4 || .Z not_in r4 { return 10 }
 	r16 := get16()
 	if .A not_in r16 || .Z not_in r16 { return 11 }
+	return 42
+}`,
+	},
+	{
+		// BE bit-set globals and array-backed shapes in the SSA backend
+		// (M8.166): the shared module builder already permutes global/TLS
+		// images, but SSA loads of array-backed sets read the BE image
+		// little-endianly (membership always false) and SSA stores wrote
+		// host-order bytes to locals/globals/struct fields, so raw bytes
+		// diverged from the direct emitter. Covers scalar BE globals
+		// (membership/raw; BS8BE equality excluded - the direct emitter's
+		// full-width chunk swap ORs host|BE and answers eq wrong there),
+		// array-backed word/pair/wide globals (raw bytes are per-element
+		// BE in both backends), struct/array/union/distinct/TLS fields,
+		// runtime stores to globals, hand-built BE pointer loads, wide
+		// complement/binary results, and stack-passed parameters. The
+		// reference compiler indexes array-backed BE images LE-ly for
+		// `in` (membership differs there by design; raw bytes agree).
+		"be_bitset_globals",
+		`package main
+
+Letters :: enum {A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z}
+Small :: enum {A,B,C,D,E,F,G,H}
+BS2BE :: bit_set[Small; u16be]
+BS4BE :: bit_set[Letters; u32be]
+BS8BE :: bit_set[Letters; u64be]
+BS16BE :: bit_set[Letters; u128be]
+DBS4 :: distinct bit_set[Letters; u32be]
+ArrBE :: bit_set[Letters; [2]u16be]
+DArrBE :: distinct bit_set[Letters; [2]u16be]
+Arr12 :: bit_set[0..<90; [3]u32be]
+Arr10 :: bit_set[0..<70; [5]u16be]
+Arr16 :: bit_set[0..<100; [2]u64be]
+WideBE :: bit_set[0..<200; [4]u64be]
+DWide :: distinct bit_set[0..<200; [4]u64be]
+
+Holder :: struct { bs: BS4BE, n: u32 }
+HolderW :: struct { w: WideBE, n: u32 }
+Arr6U :: bit_set[0..<40; [3]u16be]
+U :: union { u32, Arr6U }
+
+g2: BS2BE = {.A, .F}
+g4: BS4BE = {.A, .Z}
+g8: BS8BE = {.A, .Z}
+g16: BS16BE = {.A, .Z}
+gd4: DBS4 = {.A, .Z}
+ga: ArrBE = {.A, .Z}
+gda: DArrBE = {.A, .Z}
+ga12: Arr12 = {0, 9, 64, 89}
+ga10: Arr10 = {0, 9, 64, 69}
+ga16: Arr16 = {0, 9, 64, 99}
+gw: WideBE = {0, 9, 64, 199}
+gdw: DWide = {0, 64}
+g_holder: Holder = {bs = {.A, .Z}, n = 7}
+g_holderw: HolderW = {w = {0, 64}, n = 9}
+g_arr: [2]BS4BE = {{.A, .Z}, {.B}}
+g_arrw: [2]WideBE = {{0, 9}, {64}}
+gu: U = Arr6U{0, 9, 39}
+
+@(thread_local)
+gt4: BS4BE
+@(thread_local)
+gtw: WideBE
+
+scanA :: #force_no_inline proc(bs: ArrBE) -> int {
+	if .A not_in bs || .Z not_in bs || .B in bs || bs != (ArrBE{.A, .Z}) { return 1 }
+	return 42
+}
+scan12 :: #force_no_inline proc(bs: Arr12) -> int {
+	if 0 not_in bs || 9 not_in bs || 64 not_in bs || 89 not_in bs || bs != (Arr12{0, 9, 64, 89}) { return 2 }
+	return 42
+}
+scan16A :: #force_no_inline proc(bs: Arr16) -> bool {
+	return 0 in bs && 9 in bs && 64 in bs && 99 in bs && 1 not_in bs
+}
+scanW :: #force_no_inline proc(bs: WideBE) -> int {
+	if 0 not_in bs || 9 not_in bs || 64 not_in bs || 199 not_in bs || 1 in bs || bs != (WideBE{0, 9, 64, 199}) { return 3 }
+	return 42
+}
+get12 :: #force_no_inline proc() -> Arr12 { return {0, 9, 64, 89} }
+get10 :: #force_no_inline proc() -> Arr10 { return {0, 9, 64, 69} }
+
+stacky4 :: #force_no_inline proc(a,b,c,d,e,f,g,h,i: u64, bs: BS4BE) -> int {
+	if a+b+c+d+e+f+g+h+i != 45 || .A not_in bs || .Z not_in bs { return 4 }
+	return 42
+}
+stackyA :: #force_no_inline proc(a,b,c,d,e,f,g,h,i: u64, bs: ArrBE) -> int {
+	if a+b+c+d+e+f+g+h+i != 45 { return 5 }
+	return scanA(bs)
+}
+stacky12 :: #force_no_inline proc(a,b,c,d,e,f,g,h,i: u64, bs: Arr12) -> int {
+	if a+b+c+d+e+f+g+h+i != 45 { return 6 }
+	return scan12(bs)
+}
+stacky16A :: #force_no_inline proc(a,b,c,d,e,f,g,h,i: u64, bs: Arr16) -> int {
+	if a+b+c+d+e+f+g+h+i != 45 || !scan16A(bs) { return 7 }
+	return 42
+}
+stackyW :: #force_no_inline proc(a,b,c,d,e,f,g,h,i: u64, bs: WideBE) -> int {
+	if a+b+c+d+e+f+g+h+i != 45 { return 8 }
+	return scanW(bs)
+}
+
+main :: proc() -> int {
+	// Scalar BE globals: membership and raw BE bytes.
+	if .A not_in g2 || .F not_in g2 { return 10 }
+	if .A not_in g4 || .Z not_in g4 || g4 != (BS4BE{.A, .Z}) { return 11 }
+	if .A not_in g8 || .Z not_in g8 { return 12 }
+	if .A not_in g16 || .Z not_in g16 || g16 != (BS16BE{.A, .Z}) { return 13 }
+	if .A not_in gd4 || .Z not_in gd4 { return 14 }
+	rg8 := transmute(^[8]u8)(&g8)
+	if rg8[4] != 2 || rg8[7] != 1 || rg8[0] != 0 { return 15 }
+	// Array-backed globals: membership, equality (where the direct
+	// emitter's word swaps are exact), and per-element BE raw bytes.
+	if scanA(ga) != 42 { return 16 }
+	if .A not_in gda || .Z not_in gda { return 17 }
+	if scan12(ga12) != 42 { return 18 }
+	if 0 not_in ga10 || 9 not_in ga10 || 64 not_in ga10 || 69 not_in ga10 || ga10 != (Arr10{0, 9, 64, 69}) { return 19 }
+	if !scan16A(ga16) { return 20 }
+	if scanW(gw) != 42 { return 21 }
+	if 0 not_in gdw || 64 not_in gdw { return 22 }
+	rga := transmute(^[4]u8)(&ga)
+	if rga[0] != 0 || rga[1] != 1 || rga[2] != 2 || rga[3] != 0 { return 23 }
+	rgw := transmute(^[32]u8)(&gw)
+	if rgw[0] != 0 || rgw[6] != 2 || rgw[7] != 1 || rgw[15] != 1 || rgw[31] != 0x80 { return 24 }
+	rgdw := transmute(^[32]u8)(&gdw)
+	if rgdw[7] != 1 || rgdw[15] != 1 { return 25 }
+	rg12 := transmute(^[12]u8)(&ga12)
+	if rg12[2] != 2 || rg12[3] != 1 || rg12[8] != 2 || rg12[11] != 1 { return 26 }
+	rg10 := transmute(^[10]u8)(&ga10)
+	if rg10[0] != 2 || rg10[1] != 1 || rg10[8] != 0 || rg10[9] != 0x21 { return 27 }
+	rg16 := transmute(^[16]u8)(&ga16)
+	if rg16[6] != 2 || rg16[7] != 1 || rg16[11] != 8 || rg16[15] != 1 || rg16[0] != 0 { return 28 }
+	// Struct/array/union field globals.
+	if .A not_in g_holder.bs || .Z not_in g_holder.bs || g_holder.n != 7 { return 29 }
+	if 0 not_in g_holderw.w || 64 not_in g_holderw.w || g_holderw.n != 9 { return 30 }
+	rhw := transmute(^[36]u8)(&g_holderw)
+	if rhw[7] != 1 || rhw[15] != 1 { return 31 }
+	if .A not_in g_arr[0] || .Z not_in g_arr[0] || .B not_in g_arr[1] || .A in g_arr[1] { return 32 }
+	if 0 not_in g_arrw[0] || 9 not_in g_arrw[0] || 64 in g_arrw[0] || 64 not_in g_arrw[1] || 0 in g_arrw[1] { return 33 }
+	gubs := gu.(Arr6U)
+	if 0 not_in gubs || 9 not_in gubs || 39 not_in gubs { return 34 }
+	rgu := transmute(^[8]u8)(&gu)
+	if rgu[0] != 2 || rgu[1] != 1 || rgu[5] != 0x80 { return 35 }
+	// TLS globals (assigned at runtime; TLS cannot be initialized).
+	gt4 = {.A, .Z}
+	gtw = {0, 64}
+	if .A not_in gt4 || .Z not_in gt4 { return 36 }
+	rt4 := transmute(^[4]u8)(&gt4)
+	if rt4[0] != 2 || rt4[3] != 1 { return 37 }
+	if 0 not_in gtw || 64 not_in gtw { return 38 }
+	rtw := transmute(^[32]u8)(&gtw)
+	if rtw[7] != 1 || rtw[15] != 1 || rtw[0] != 0 { return 39 }
+	// Runtime stores to globals write the BE image.
+	g4 = {.B, .C}
+	if .B not_in g4 || .C not_in g4 || .A in g4 { return 40 }
+	rg4 := transmute(^[4]u8)(&g4)
+	if rg4[0] != 0 || rg4[3] != 6 { return 41 }
+	gw = {1, 65}
+	if 1 not_in gw || 65 not_in gw || 0 in gw { return 42 }
+	rgw2 := transmute(^[32]u8)(&gw)
+	if rgw2[7] != 2 || rgw2[15] != 2 || rgw2[0] != 0 { return 43 }
+	ga = {.B}
+	if .B not_in ga || .A in ga { return 44 }
+	rga2 := transmute(^[4]u8)(&ga)
+	if rga2[0] != 0 || rga2[1] != 2 { return 45 }
+	g_holder.bs = {.B}
+	if .B not_in g_holder.bs || .A in g_holder.bs || g_holder.n != 7 { return 46 }
+	// Wide complement and binary results keep the BE image.
+	cw := ~WideBE{0, 9, 64, 199}
+	if 1 not_in cw || 2 not_in cw || 0 in cw || 199 in cw { return 47 }
+	rcw := transmute(^[32]u8)(&cw)
+	if rcw[6] != 0xfd || rcw[7] != 0xfe || rcw[31] != 0x7f { return 48 }
+	bu := WideBE{0, 9, 64, 199} | WideBE{1}
+	if 0 not_in bu || 1 not_in bu || 64 not_in bu { return 49 }
+	rbu := transmute(^[32]u8)(&bu)
+	if rbu[7] != 3 || rbu[15] != 1 { return 50 }
+	// Hand-built BE pointer loads (wide and pair<16).
+	bufw: [32]u8
+	bufw[6] = 2; bufw[7] = 1; bufw[15] = 1
+	hw := (^WideBE)(&bufw[0])^
+	if 0 not_in hw || 9 not_in hw || 64 not_in hw || 1 in hw { return 51 }
+	buf12: [12]u8 = {0, 0, 2, 1, 0, 0, 0, 0, 2, 0, 0, 1}
+	h12 := (^Arr12)(&buf12[0])^
+	if 0 not_in h12 || 9 not_in h12 || 64 not_in h12 || 89 not_in h12 { return 52 }
+	// Locals, returns, and stack-passed parameters.
+	l12: Arr12 = {0, 9, 64, 89}
+	rl12 := transmute(^[12]u8)(&l12)
+	if rl12[3] != 1 || rl12[8] != 2 { return 53 }
+	if scan12(get12()) != 42 { return 54 }
+	if get10() != (Arr10{0, 9, 64, 69}) { return 55 }
+	if stacky4(1,2,3,4,5,6,7,8,9, {.A, .Z}) != 42 { return 56 }
+	if stackyA(1,2,3,4,5,6,7,8,9, {.A, .Z}) != 42 { return 57 }
+	if stacky12(1,2,3,4,5,6,7,8,9, {0, 9, 64, 89}) != 42 { return 58 }
+	if stacky16A(1,2,3,4,5,6,7,8,9, {0, 9, 64, 99}) != 42 { return 59 }
+	if stackyW(1,2,3,4,5,6,7,8,9, {0, 9, 64, 199}) != 42 { return 60 }
 	return 42
 }`,
 	},
