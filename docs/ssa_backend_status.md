@@ -899,6 +899,36 @@ Evidence:
   incremental/cache tests that are direct-only by design plus pre-existing
   SSA miscompiles - and the load-flaky bst timing gate); no new failure.
 
+### M8.124 evidence
+
+**Mask comparisons: every lane kind the frontend accepts is lowered, bool
+lanes included.**
+
+`simd.lanes_eq/ne/lt/le/gt/ge` were already lowered for integer (signed and
+unsigned, 1/2/4/8-byte), f16, f32 and f64 lanes at every vector size: the
+packed `Vec_Cmp` forms for 16-byte vectors, the lane loop over the memory
+object otherwise (M8.111). A differential matrix of 12 lane types across
+vector sizes 4/8/12/16/32 bytes (each program compares two distinct operands
+and then re-runs every predicate against itself), built with the direct
+emitter and with `-backend:ssa`, produced identical exit codes and zero SSA
+fallbacks for every lane type except `bool`. That was the one fallback left:
+`#simd[N]bool` on a non-16-byte vector, where `lower_simd_mem_mask_cmp`
+rejected bool because it has no integer kind. Bool lanes now load through the
+lane's raw bit type and compare unsigned - exactly the direct emitter's
+zero-extended byte compare - and store the all-ones/zero byte mask. The
+16-byte bool vector already went through the packed path.
+
+- The official compiler rejects `simd.lanes_*` on bool vectors ("expected a
+  #simd type with an integer or floating point element"), so bool SIMD lanes
+  are an odinc extension and their oracle is the direct emitter, which
+  already accepted and emitted `#simd[N]bool`.
+- Tests: the new `simd_bool_mask_lanes` INTERP case - all six predicates on
+  4-, 8-, 12-, 16- and 32-byte bool vectors - is interpreted, built by the
+  direct emitter and built by the SSA backend under linear scan with and
+  without the IR passes and with the all-spilled reference allocator; every
+  configuration exits 42 with zero fallbacks.
+- `src/ir` 42/42, `src/backend/x64` 97/97.
+
 ### M8.123 evidence
 
 **Union equality: tag plus the active variant's own deep equality, in both
@@ -6178,7 +6208,7 @@ differential is the corpus coverage. Validation: `src/ir` 38/38,
 1. Aggregate coverage is partial: no map operations
    beyond `len` (see the builtin-wrapper finding above), no map/dynamic
    aggregate values beyond address passing,
-   SIMD mask comparisons (`simd.lanes_*`) still fall back, and Blit/Mem_Zero
+   and Blit/Mem_Zero
    are word-unrolled only up to 256 bytes (larger copies use `rep
    movsb`/`rep stosb`). Bit-set values are only lowered up to 16 bytes; a
    one-word set can flow through `in` and literals but its own load/store is
