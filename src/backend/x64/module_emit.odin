@@ -824,6 +824,28 @@ emit_store_bitset_tail :: proc(e: ^Emitter, src: Reg, base: Reg, disp: i32, coun
 	}
 }
 
+// Load `count` (1..8) bytes at [base + disp] into `dst`, zero-extended: a
+// full word for count == 8, exactly the trailing bytes otherwise. `dst`
+// must differ from `base` (the byte path zeroes `dst` first).
+@(private)
+emit_load_mem_chunk :: proc(e: ^Emitter, dst: Reg, base: Reg, disp: i32, count: int) {
+	if count == 8 {
+		mov_r64_m64(e, dst, base, disp)
+	} else {
+		emit_load_bitset_tail(e, dst, base, disp, count)
+	}
+}
+
+// Store the low `count` (1..8) bytes of `src` at [base + disp].
+@(private)
+emit_store_mem_chunk :: proc(e: ^Emitter, src: Reg, base: Reg, disp: i32, count: int) {
+	if count == 8 {
+		mov_m64_r64(e, base, disp, src)
+	} else {
+		emit_store_bitset_tail(e, src, base, disp, count)
+	}
+}
+
 @(private)
 emit_load_bitset_from_mem :: proc(p: ^Proc_Builder, type_id: types.ID, base: Reg, disp: i32) {
 	e := &p.m.e
@@ -14623,8 +14645,10 @@ emit_bitset_wide_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	if expr.binary_op == .Eq || expr.binary_op == .Ne {
 		xor_r32_r32(e, .RAX, .RAX)
 		for off := 0; off < size; off += 8 {
-			mov_r64_m64(e, .RCX, .RBP, -i32(t1) + i32(off))
-			mov_r64_m64(e, .RDX, .RBP, -i32(t2) + i32(off))
+			chunk_wb := size - off
+			if chunk_wb > 8 { chunk_wb = 8 }
+			emit_load_mem_chunk(e, .RCX, .RBP, -i32(t1) + i32(off), chunk_wb)
+			emit_load_mem_chunk(e, .RDX, .RBP, -i32(t2) + i32(off), chunk_wb)
 			xor_r64_r64(e, .RCX, .RDX)
 			or_r64_r64(e, .RAX, .RCX)
 		}
@@ -14641,8 +14665,10 @@ emit_bitset_wide_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		if strict {
 			xor_r32_r32(e, .RAX, .RAX)
 			for off := 0; off < size; off += 8 {
-				mov_r64_m64(e, .RCX, .RBP, -i32(t1) + i32(off))
-				mov_r64_m64(e, .RDX, .RBP, -i32(t2) + i32(off))
+				chunk_wb := size - off
+				if chunk_wb > 8 { chunk_wb = 8 }
+				emit_load_mem_chunk(e, .RCX, .RBP, -i32(t1) + i32(off), chunk_wb)
+				emit_load_mem_chunk(e, .RDX, .RBP, -i32(t2) + i32(off), chunk_wb)
 				xor_r64_r64(e, .RCX, .RDX)
 				or_r64_r64(e, .RAX, .RCX)
 			}
@@ -14650,8 +14676,10 @@ emit_bitset_wide_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_jcc(p, .E, false_l)
 		}
 		for off := 0; off < size; off += 8 {
-			mov_r64_m64(e, .RAX, .RBP, -i32(t1) + i32(off))
-			mov_r64_m64(e, .RCX, .RBP, -i32(t2) + i32(off))
+			chunk_wb := size - off
+			if chunk_wb > 8 { chunk_wb = 8 }
+			emit_load_mem_chunk(e, .RAX, .RBP, -i32(t1) + i32(off), chunk_wb)
+			emit_load_mem_chunk(e, .RCX, .RBP, -i32(t2) + i32(off), chunk_wb)
 			if subset {
 				not_r64(e, .RCX)
 				and_r64_r64(e, .RAX, .RCX)
@@ -14672,8 +14700,10 @@ emit_bitset_wide_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	}
 	res := alloc_temp(p, size)
 	for off := 0; off < size; off += 8 {
-		mov_r64_m64(e, .RAX, .RBP, -i32(t1) + i32(off))
-		mov_r64_m64(e, .RCX, .RBP, -i32(t2) + i32(off))
+		chunk_wb := size - off
+		if chunk_wb > 8 { chunk_wb = 8 }
+		emit_load_mem_chunk(e, .RAX, .RBP, -i32(t1) + i32(off), chunk_wb)
+		emit_load_mem_chunk(e, .RCX, .RBP, -i32(t2) + i32(off), chunk_wb)
 		#partial switch expr.binary_op {
 		case .Add, .Or:
 			or_r64_r64(e, .RAX, .RCX)
@@ -14686,7 +14716,7 @@ emit_bitset_wide_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			and_r64_r64(e, .RAX, .RCX)
 		case:
 		}
-		mov_m64_r64(e, .RBP, -i32(res) + i32(off), .RAX)
+		emit_store_mem_chunk(e, .RAX, .RBP, -i32(res) + i32(off), chunk_wb)
 	}
 	lea_r64_m64(e, .RAX, .RBP, -i32(res))
 }
@@ -17413,7 +17443,9 @@ case .Complex_Construct:
 				lea_r64_m64(e, .RCX, .RBP, -i32(temp_cb))
 				emit_copy_bytes(e, size_cb)
 				for off_cb := 0; off_cb < size_cb; off_cb += 8 {
-					mov_r64_m64(e, .RCX, .RBP, -i32(temp_cb) + i32(off_cb))
+					chunk_cb := size_cb - off_cb
+					if chunk_cb > 8 { chunk_cb = 8 }
+					emit_load_mem_chunk(e, .RCX, .RBP, -i32(temp_cb) + i32(off_cb), chunk_cb)
 					not_r64(e, .RCX)
 					mask_cb := bitset_named_mask_lane(p, expr.type, off_cb / 8)
 					_ = nbits_cb
@@ -17421,7 +17453,7 @@ case .Complex_Construct:
 						mov_r64_imm64(e, .RAX, mask_cb)
 						and_r64_r64(e, .RCX, .RAX)
 					}
-					mov_m64_r64(e, .RBP, -i32(temp_cb) + i32(off_cb), .RCX)
+					emit_store_mem_chunk(e, .RCX, .RBP, -i32(temp_cb) + i32(off_cb), chunk_cb)
 				}
 				lea_r64_m64(e, .RAX, .RBP, -i32(temp_cb))
 				break
@@ -19544,6 +19576,22 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 		return
 	case .Bit_Set:
 		bsz := types.size_of(tt, base_tid)
+		if bsz > 16 {
+			// Memory-class sets load as their address, not a register
+			// pair: compare the backing bytes chunk by chunk (the tail
+			// chunk reads exactly the remaining bytes).
+			mov_r64_m64(e, .R8, .RBP, -i32(ltemp))
+			mov_r64_m64(e, .R9, .RBP, -i32(rtemp))
+			for off_bs := 0; off_bs < bsz; off_bs += 8 {
+				chunk_bs := bsz - off_bs
+				if chunk_bs > 8 { chunk_bs = 8 }
+				emit_load_mem_chunk(e, .RAX, .R8, i32(off_bs), chunk_bs)
+				emit_load_mem_chunk(e, .RCX, .R9, i32(off_bs), chunk_bs)
+				cmp_r64_r64(e, .RAX, .RCX)
+				emit_jcc(p, .NE, ne_label)
+			}
+			return
+		}
 		save_t := alloc_temp(p, 16)
 		mov_r64_m64(e, .R8, .RBP, -i32(ltemp))
 		emit_load_bitset_from_mem(p, base_tid, .R8, 0)
@@ -20382,9 +20430,11 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_expr(p, stmt.expr)
 				bs_w_sz := types.size_of(&p.m.program.types, stmt.lhs.type)
 				for w_bs := 0; w_bs < bs_w_sz; w_bs += 8 {
-					mov_r64_m64(e, .R8, .RAX, i32(w_bs))
-					mov_r64_m64(e, .R9, .RBP, -i32(assign_s_off))
-					mov_r64_m64(e, .R9, .R9, i32(w_bs))
+					chunk_bs := bs_w_sz - w_bs
+					if chunk_bs > 8 { chunk_bs = 8 }
+					emit_load_mem_chunk(e, .R8, .RAX, i32(w_bs), chunk_bs)
+					mov_r64_m64(e, .R10, .RBP, -i32(assign_s_off))
+					emit_load_mem_chunk(e, .R9, .R10, i32(w_bs), chunk_bs)
 					#partial switch stmt.assign_op {
 					case .And: and_r64_r64(e, .R9, .R8)
 					case .Xor: xor_r64_r64(e, .R9, .R8)
@@ -20394,7 +20444,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					case: or_r64_r64(e, .R9, .R8)
 					}
 					mov_r64_m64(e, .R10, .RBP, -i32(assign_s_off))
-					mov_m64_r64(e, .R10, i32(w_bs), .R9)
+					emit_store_mem_chunk(e, .R9, .R10, i32(w_bs), chunk_bs)
 				}
 				break
 			}
@@ -20704,7 +20754,9 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		if stmt.expr != nil {
 			tag := stmt.expr
 			tag_kind := types.kind_of(&p.m.program.types, tag.type)
+			tag_bs_size := types.size_of(&p.m.program.types, tag.type) if tag_kind == .Bit_Set else 0
 			tag_size := 16 if tag_kind == .String else (types.size_of(&p.m.program.types, tag.type) if tag_kind == .Union else 8)
+			if tag_bs_size > tag_size { tag_size = tag_bs_size }
 			tag_off = alloc_temp(p, tag_size)
 			tag_disp = -i32(tag_off)
 			if has_base_temp {
@@ -20841,6 +20893,23 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 						emit_string_match_from_temp(p, tag_disp, body_labels[i])
 					} else if tag_kind == .CString {
 						emit_cstring_match_from_temp(p, tag_disp, body_labels[i])
+					} else if tag_kind == .Bit_Set && tag_bs_size > 8 {
+						// Pair and memory-class sets compare by their
+						// backing bytes: materialize the case value next
+						// to the tag temp and compare chunk by chunk.
+						bound_bs_off := alloc_temp(p, tag_bs_size)
+						emit_store_value_at_rbp(p, value.type, -i32(bound_bs_off))
+						next_bs_l := new_label(p)
+						for off_bs := 0; off_bs < tag_bs_size; off_bs += 8 {
+							chunk_bs := tag_bs_size - off_bs
+							if chunk_bs > 8 { chunk_bs = 8 }
+							emit_load_mem_chunk(e, .RAX, .RBP, tag_disp + i32(off_bs), chunk_bs)
+							emit_load_mem_chunk(e, .RCX, .RBP, -i32(bound_bs_off) + i32(off_bs), chunk_bs)
+							cmp_r64_r64(e, .RAX, .RCX)
+							emit_jcc(p, .NE, next_bs_l)
+						}
+						emit_jmp(p, body_labels[i])
+						bind_label(p, next_bs_l)
 					} else if is_float_kind(tag_kind) {
 						emit_float_bits_to_rcx(e, tag_kind)
 						emit_load_float_at_reg(e, tag_kind, .RBP, tag_disp)
