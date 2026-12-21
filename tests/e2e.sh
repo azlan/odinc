@@ -20922,7 +20922,7 @@ SP_CACHE="$TMP/sess_cache"
 mkdir -p "$SP_DIR"
 
 sp_build() {
-	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" "$@"
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP_CACHE" ODINC_CACHE=all,-build_iface ODINC_DEBUG_SESSION=1 "$ODIN_BIN" "$@"
 }
 
 sp_run_exit() {
@@ -20954,7 +20954,9 @@ if sp_build build "$SP_DIR/main.odin" -o "$SP_DIR/prog" >"$TMP/sp1.out" 2>"$TMP/
 	sed -i 's/return double(20) + 1/return double(21) + 1/' "$SP_DIR/main.odin"
 	if sp_build build -show-timings "$SP_DIR/main.odin" -o "$SP_DIR/prog" >"$TMP/sp2.out" 2>"$TMP/sp2.err" &&
 	   sp_run_exit "$SP_DIR/prog" 43 &&
+	   grep -q "preload fingerprint matches" "$TMP/sp2.err" &&
 	   grep -q "timings: session resume" "$TMP/sp2.err" &&
+	   ! grep -q "session resume.*(rejected)" "$TMP/sp2.err" &&
 	   ! grep -q "timings: sema" "$TMP/sp2.err"; then
 		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP_CACHE.ref" ODINC_CACHE=all,-build_iface ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$SP_DIR/main.odin" -o "$SP_DIR/prog_ref" >/dev/null 2>&1
 		if cmp -s "$SP_DIR/prog" "$SP_DIR/prog_ref"; then
@@ -20988,6 +20990,55 @@ if sp_build build "$SP_DIR/main.odin" -o "$SP_DIR/prog" >"$TMP/sp1.out" 2>"$TMP/
 else
 	echo "FAIL session_resume_after_daemon_restart: seed build failed" >&2
 	cat "$TMP/sp1.err" >&2
+	fail=$((fail + 1))
+fi
+pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+
+# A structural edit after a session save cannot resume: the entry's
+# declaration skeleton no longer matches. The pre-load gate must retire the
+# candidate before loading (so the build prunes instead of paying an
+# unpruned check whose session import is then rejected), and the result
+# must behave exactly like a clean build of the edited source.
+SP2_DIR="$TMP/sess_struct_proj"
+SP2_CACHE="$TMP/sess_struct_cache"
+mkdir -p "$SP2_DIR"
+cat > "$SP2_DIR/main.odin" <<'ODINEOF'
+package main
+
+import "core:fmt"
+
+double :: proc(x: int) -> int {
+	return x * 2
+}
+
+main :: proc() {
+	fmt.println(double(20) + 1)
+}
+ODINEOF
+if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP2_CACHE" ODINC_CACHE=all,-build_iface ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$SP2_DIR/main.odin" -o "$SP2_DIR/prog" >/dev/null 2>&1 &&
+   find "$SP2_CACHE/session" -name '*.bin' 2>/dev/null | grep -q .; then
+	sed -i 's/double :: proc(x: int)/double :: proc(x, y: int)/; s/return x \* 2/return x * 2 + y/; s/double(20)/double(20, 1)/' "$SP2_DIR/main.odin"
+	if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP2_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_DEBUG_SESSION=1 "$ODIN_BIN" build -show-timings "$SP2_DIR/main.odin" -o "$SP2_DIR/prog" >"$TMP/sp_struct.out" 2>"$TMP/sp_struct.err" &&
+	   grep -q "preload fingerprint mismatch" "$TMP/sp_struct.err" &&
+	   grep -q "timings: interface load" "$TMP/sp_struct.err" &&
+	   ! grep -q "session resume" "$TMP/sp_struct.err"; then
+		got_out="$("$SP2_DIR/prog")"
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$TMP/sess_struct_ref" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$SP2_DIR/main.odin" -o "$SP2_DIR/prog_ref" >/dev/null 2>&1
+		ref_out="$("$SP2_DIR/prog_ref")"
+		if [[ "$got_out" == "42" && "$got_out" == "$ref_out" ]]; then
+			echo "ok   session_structural_edit_prunes"
+			pass=$((pass + 1))
+		else
+			echo "FAIL session_structural_edit_prunes: output '$got_out' != clean '$ref_out'" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL session_structural_edit_prunes: stale entry was not gated before loading" >&2
+		cat "$TMP/sp_struct.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL session_structural_edit_prunes: seed build failed" >&2
 	fail=$((fail + 1))
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
