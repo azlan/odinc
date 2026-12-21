@@ -2613,6 +2613,53 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// Bool lanes have no integer kind: the mask lane is a byte that is
+		// all ones or zero, compared unsigned (the direct emitter loads the
+		// byte zero-extended and never treats it as signed). 4-, 8-, 12- and
+		// 32-byte vectors are memory objects; the 16-byte one goes through
+		// the packed Vec128 form.
+		"simd_bool_mask_lanes",
+		`package main
+main :: proc() -> int {
+	a := #simd[8]bool{true, false, true, false, true, false, true, false}
+	b := #simd[8]bool{false, false, true, true, false, false, true, true}
+	eq := simd_lanes_eq(a, b)
+	if eq[0] != false || eq[1] != true || eq[3] != false { return 1 }
+	ne := simd_lanes_ne(a, b)
+	if ne[0] != true || ne[2] != false || ne[3] != true { return 2 }
+	lt := simd_lanes_lt(a, b)
+	if lt[0] != false || lt[3] != true || lt[7] != true { return 3 }
+	le := simd_lanes_le(a, b)
+	if le[0] != false || le[1] != true || le[7] != true { return 4 }
+	gt := simd_lanes_gt(a, b)
+	if gt[0] != true || gt[3] != false || gt[4] != true { return 5 }
+	ge := simd_lanes_ge(a, b)
+	if ge[0] != true || ge[3] != false || ge[7] != false { return 6 }
+
+	c := #simd[16]bool{true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false}
+	d := #simd[16]bool{false, false, true, true, false, false, true, true, false, false, true, true, false, false, true, true}
+	if simd_lanes_eq(c, d)[0] != false || simd_lanes_eq(c, d)[2] != true { return 7 }
+	if simd_lanes_lt(c, d)[3] != true || simd_lanes_gt(c, d)[4] != true { return 8 }
+
+	e := #simd[4]bool{true, true, false, false}
+	f := #simd[4]bool{false, true, true, false}
+	if simd_lanes_eq(e, f)[0] != false || simd_lanes_eq(e, f)[1] != true { return 9 }
+	if simd_lanes_le(e, f)[2] != true || simd_lanes_ge(e, f)[3] != true { return 10 }
+
+	g := #simd[12]bool{true, false, true, false, true, false, true, false, true, false, true, false}
+	h := #simd[12]bool{false, false, true, true, false, false, true, true, false, false, true, true}
+	if simd_lanes_eq(g, h)[0] != false || simd_lanes_eq(g, h)[10] != true { return 11 }
+	if simd_lanes_lt(g, h)[3] != true || simd_lanes_gt(g, h)[3] != false { return 12 }
+
+	i := #simd[32]bool{true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false}
+	j := #simd[32]bool{false, false, true, true, false, false, true, true, false, false, true, true, false, false, true, true, false, false, true, true, false, false, true, true, false, false, true, true, false, false, true, true}
+	if simd_lanes_eq(i, j)[0] != false || simd_lanes_eq(i, j)[30] != true { return 13 }
+	if simd_lanes_lt(i, j)[3] != true || simd_lanes_gt(i, j)[3] != false { return 14 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// make of an #soa inside a contextless procedure: the column block
 		// comes from the mmap allocator (the direct emitter's fallback for a
 		// procedure with no context) and the header keeps a zero allocator.

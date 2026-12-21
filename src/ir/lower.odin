@@ -8476,7 +8476,9 @@ simd_operand_addr :: proc(l: ^Lowerer, v: Value_ID, ty: types.ID) -> Value_ID {
 // is stored into a fresh result object, exactly like emit_simd_binary's mask
 // path. Float lanes use IEEE comparisons (NaN never matches for eq/lt/le/gt/ge
 // and always matches ne, -0.0 equals 0.0), half lanes widen to f32, integer
-// lanes compare at their own width with their own signedness.
+// lanes compare at their own width with their own signedness, and bool lanes
+// compare as unsigned bytes (the direct emitter loads them zero-extended and
+// never treats them as signed).
 @(private)
 lower_simd_mem_mask_cmp :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: types.ID, x, y: Value_ID) -> Value_ID {
 	elem, lanes := simd_elem(l, operand_type)
@@ -8488,8 +8490,9 @@ lower_simd_mem_mask_cmp :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type
 	ek := types.kind_of(l.tt, resolve_distinct_type(l.tt, elem))
 	is_float := ek == .F32 || ek == .F64
 	is_half := ek == .F16
+	is_bool := ek == .Bool
 	signed := types.is_signed_integer(l.tt, elem)
-	if !is_float && !is_half && !types.is_integer(l.tt, elem) {
+	if !is_float && !is_half && !is_bool && !types.is_integer(l.tt, elem) {
 		lower_failf(l, "mask comparison of unsupported type %s", types.name_of(l.tt, operand_type))
 		return INVALID_VALUE
 	}
@@ -8510,6 +8513,12 @@ lower_simd_mem_mask_cmp :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type
 				yv = convert(&l.b, .FPExt, types.F32, yv)
 			}
 			cond = fcmp(&l.b, cmp_pred(op, true), xv, yv)
+		} else if is_bool {
+			// A bool lane is one byte with no integer kind: load the raw byte
+			// and compare unsigned, like the direct emitter's byte compare.
+			xv := load(&l.b, field_ptr(&l.b, x, off, ptr_bits), bits)
+			yv := load(&l.b, field_ptr(&l.b, y, off, ptr_bits), bits)
+			cond = icmp(&l.b, cmp_pred(op, false), types.BOOL, xv, yv)
 		} else {
 			xv := load(&l.b, field_ptr(&l.b, x, off, ptr_elem), elem)
 			yv := load(&l.b, field_ptr(&l.b, y, off, ptr_elem), elem)
