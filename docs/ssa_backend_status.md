@@ -881,6 +881,33 @@ where the reference rejects the missing type, and `switch` on a wide
 set still selects the default case under the direct emitter (the
 M8.125/M8.84 direct-emitter bug above; correct under SSA).
 
+### M8.130 evidence
+
+**Untyped bit-set literals without a determinable type are rejected (the
+second M8.128 divergence is closed).**
+
+`X :: {200}` (and `{}`, `{1} + {2}`, `x := {1, 2}`, `X := {200}`) was
+accepted and defaulted to a 64-bit set with elements at or beyond bit
+128 silently dropped; the reference rejects it with "Missing type in
+compound literal". Both the checker and the constant evaluator now emit
+that diagnostic when no bit_set type comes from a typed literal, an
+expected type, or a typed sibling operand (`{}` against an expected
+type and union expected types keep their existing zero-value/variant
+paths). Sibling inference was completed in both directions while there:
+`S{1} | {200}`, `{200} | S{1}` and subset comparisons against a wide
+typed operand now take the full wide bit_set type in constant
+evaluation and in the checker's binary handling, where the reverse
+forms previously dropped wide elements. Validation: `src/sema` 48/48
+(two new tests next to the M8.128 pair), `src/types` 21/21, `src/ir`
+42/42, `src/backend/x64` 100/100; e2e `bit_set_untyped_*_missing_type`
+(expect_reject) and `bit_set_sibling_inference_wide` (direct and SSA,
+exit 42). Remaining known divergences in this corner, all pre-existing:
+constant ternaries over bit_sets (the reference rejects them outright;
+odinc accepts when the taken branch is typed), `&{...}` on a typed
+pointer variable segfaults under the direct emitter, and map-literal
+values accept untyped set braces where the reference's dynamic-lite
+gate rejects the literal.
+
 ### M8.118 evidence
 
 **`#simple` structs: the attribute reaches the type table and the raw-byte
