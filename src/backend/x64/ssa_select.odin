@@ -1421,6 +1421,8 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		// x86-64: a plain load is an acquire and a plain store a release; a
 		// locked RMW is seq_cst. A standalone fence needs no instruction.
 
+	case .Mem_Cmp:
+		sel_mem_cmp(s, inst)
 	case .Call:
 		sel_call(s, inst)
 
@@ -1429,7 +1431,44 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 	}
 }
 
+// sel_mem_cmp selects a Mem_Cmp to one parallel move into the helper's
+// argument registers (RDI, RSI, RDX, RCX), a Helper_Call, and the result
+// move out of RAX — the shared-helper shape of M8.127.
 @(private)
+sel_mem_cmp :: proc(s: ^Sel, inst: ^ir.Inst) {
+	args := ir.inst_args(s.fn, inst)
+	if len(args) != 4 {
+		sel_fail(s, "mem_cmp without four operands")
+		return
+	}
+	mode := ir.Mem_Cmp_Mode(inst.op)
+	unit := int(inst.size)
+	if unit != 1 && unit != 2 && unit != 4 && unit != 8 {
+		sel_fail(s, "mem_cmp with an unsupported unit size")
+		return
+	}
+	if mode == .C_Str && unit != 1 {
+		sel_fail(s, "mem_cmp cstring helper covers one-byte units only")
+		return
+	}
+	if mode != .Lex && mode != .C_Str {
+		sel_fail(s, "mem_cmp with an unknown mode")
+		return
+	}
+	v := sel_vreg(s, inst.result)
+	s.mir.next_par += 1
+	par := s.mir.next_par
+	for i in 0 ..< 4 {
+		av := sel_vreg(s, args[i])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_gp(ARG_REGS[i]), a = m_vreg(av), par = par})
+	}
+	m_emit(s.mir, M_Instr{op = .Helper_Call, imm = i64(memcmp_key(unit, mode))})
+	m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(v), a = m_gp(.RAX)})
+}
+
 sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	args := ir.inst_args(s.fn, inst)
 	if len(args) < 1 {

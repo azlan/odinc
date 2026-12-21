@@ -29,7 +29,7 @@ import elf "../../object/elf"
 EMIT_CACHE_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'E', 'C', '0', '1'}
 
 @(private)
-EMIT_CACHE_VERSION :: u16(2)
+EMIT_CACHE_VERSION :: u16(3)
 
 @(private)
 EIO_Writer :: struct {
@@ -268,6 +268,7 @@ eio_range_write :: proc(w: ^EIO_Writer, rr: Proc_Emit_Range) {
 	eio_span_write(w, rr.proc_value_fixups)
 	eio_span_write(w, rr.helper_call_fixups)
 	eio_span_write(w, rr.hasher_value_fixups)
+	eio_span_write(w, rr.memcmp_fixups)
 	eio_span_write(w, rr.bounds_fixups)
 	eio_span_write(w, rr.relocations)
 	eio_span_write(w, rr.ti_fixups)
@@ -288,6 +289,7 @@ eio_range_read :: proc(r: ^EIO_Reader) -> Proc_Emit_Range {
 	rr.proc_value_fixups = eio_span_read(r)
 	rr.helper_call_fixups = eio_span_read(r)
 	rr.hasher_value_fixups = eio_span_read(r)
+	rr.memcmp_fixups = eio_span_read(r)
 	rr.bounds_fixups = eio_span_read(r)
 	rr.relocations = eio_span_read(r)
 	rr.ti_fixups = eio_span_read(r)
@@ -326,7 +328,7 @@ emit_cache_export :: proc(cache: ^Emit_Cache, hashes: []Proc_Hash, names: []stri
 	}
 	est += len(cache.proc_ranges) * 256 + len(cache.offsets) * 8
 	est += (len(cache.call_fixups) + len(cache.proc_value_fixups) + len(cache.helper_call_fixups)) * 16
-	est += (len(cache.hasher_value_fixups) + len(cache.ti_fixups) + len(cache.map_info_fixups) + len(cache.map_cell_fixups)) * 16
+	est += (len(cache.hasher_value_fixups) + len(cache.memcmp_fixups) + len(cache.ti_fixups) + len(cache.map_info_fixups) + len(cache.map_cell_fixups)) * 16
 	est += (len(cache.bounds_fixups) + len(cache.ti_table_relocs) + len(cache.global_offsets) + len(cache.tls_offsets)) * 8
 	est += (len(cache.hasher_entries) + len(cache.equal_entries) + len(cache.map_info_entries) + len(cache.map_cell_entries)) * 16
 	est += len(cache.reach) + len(cache.reach_globals) + len(cache.needed_ti_keys) * 8 + len(cache.ti_addends) * 8
@@ -385,6 +387,7 @@ emit_cache_export :: proc(cache: ^Emit_Cache, hashes: []Proc_Hash, names: []stri
 	eio_pod_write(&w, cache.proc_value_fixups)
 	eio_pod_write(&w, cache.helper_call_fixups)
 	eio_pod_write(&w, cache.hasher_value_fixups)
+	eio_pod_write(&w, cache.memcmp_fixups)
 	eio_pod_write(&w, cache.bounds_fixups)
 	eio_pod_write(&w, cache.ti_fixups)
 	eio_pod_write(&w, cache.ti_table_relocs)
@@ -510,6 +513,7 @@ emit_cache_import :: proc(data: []u8, cache: ^Emit_Cache, hashes: ^[]Proc_Hash, 
 	cache.proc_value_fixups = eio_pod_read(&r, Call_Fixup)
 	cache.helper_call_fixups = eio_pod_read(&r, Call_Fixup)
 	cache.hasher_value_fixups = eio_pod_read(&r, Hasher_Fixup)
+	cache.memcmp_fixups = eio_pod_read(&r, Memcmp_Fixup)
 	cache.bounds_fixups = eio_pod_read(&r, Bounds_Fixup)
 	cache.ti_fixups = eio_pod_read(&r, Ti_Fixup)
 	cache.ti_table_relocs = eio_pod_read(&r, int)

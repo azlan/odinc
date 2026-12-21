@@ -774,7 +774,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 	is_float := kind == .F32 || kind == .F64 || kind == .Complex64
 	is_vec := tt != nil && ir.value_class(tt, inst.type) == .Vec128
 	#partial switch inst.op {
-	case .Label, .Jmp, .Jcc, .Ret, .Ud2, .Call, .Call_Indirect, .Int3:
+	case .Label, .Jmp, .Jcc, .Ret, .Ud2, .Call, .Call_Indirect, .Helper_Call, .Int3:
 		// No scratch (call clobbers are handled as call-crossing values).
 	case .Stack_Addr:
 		// The address is computed in rax and then stored.
@@ -2013,6 +2013,12 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 
 	case .Call_Indirect:
 		call_r64(e, Reg(u8(inst.a.id)))
+
+	case .Helper_Call:
+		// Call to a shared memcmp helper emitted in finish_module (one per
+		// class key); the displacement is patched there like a hasher call.
+		off := call_rel32(e)
+		append(&s.m.memcmp_fixups, Memcmp_Fixup{disp_offset = off, key = int(inst.imm)})
 
 	case .Syscall:
 		syscall(e)

@@ -41,6 +41,7 @@ Proc_Emit_Range :: struct {
 	proc_value_fixups:   Span,
 	helper_call_fixups:  Span,
 	hasher_value_fixups: Span,
+	memcmp_fixups:       Span,
 	bounds_fixups:       Span,
 	relocations:         Span,
 	ti_fixups:           Span,
@@ -57,6 +58,7 @@ Emit_Lens :: struct {
 	proc_value_fixups:   int,
 	helper_call_fixups:  int,
 	hasher_value_fixups: int,
+	memcmp_fixups:       int,
 	bounds_fixups:       int,
 	relocations:         int,
 	ti_fixups:           int,
@@ -96,6 +98,7 @@ emit_lens :: proc(m: ^Module_Builder) -> Emit_Lens {
 		proc_value_fixups = len(m.proc_value_fixups),
 		helper_call_fixups = len(m.helper_call_fixups),
 		hasher_value_fixups = len(m.hasher_value_fixups),
+		memcmp_fixups = len(m.memcmp_fixups),
 		bounds_fixups = len(m.bounds_fixups),
 		relocations = len(m.relocations),
 		ti_fixups = len(m.ti_fixups),
@@ -117,6 +120,7 @@ emit_range :: proc(start, end: int, before, after: Emit_Lens) -> Proc_Emit_Range
 		proc_value_fixups = Span{lo = before.proc_value_fixups, hi = after.proc_value_fixups},
 		helper_call_fixups = Span{lo = before.helper_call_fixups, hi = after.helper_call_fixups},
 		hasher_value_fixups = Span{lo = before.hasher_value_fixups, hi = after.hasher_value_fixups},
+		memcmp_fixups = Span{lo = before.memcmp_fixups, hi = after.memcmp_fixups},
 		bounds_fixups = Span{lo = before.bounds_fixups, hi = after.bounds_fixups},
 		relocations = Span{lo = before.relocations, hi = after.relocations},
 		ti_fixups = Span{lo = before.ti_fixups, hi = after.ti_fixups},
@@ -189,6 +193,7 @@ Emit_Cache :: struct {
 	proc_value_fixups:   []Call_Fixup,
 	helper_call_fixups:  []Call_Fixup,
 	hasher_value_fixups: []Hasher_Fixup,
+	memcmp_fixups:       []Memcmp_Fixup,
 	bounds_fixups:       []Bounds_Fixup,
 	ti_fixups:           []Ti_Fixup,
 	ti_table_relocs:     []int,
@@ -307,6 +312,7 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 	append(&m.proc_value_fixups, ..cache.proc_value_fixups[cache.entry.proc_value_fixups.lo:cache.entry.proc_value_fixups.hi])
 	append(&m.helper_call_fixups, ..cache.helper_call_fixups[cache.entry.helper_call_fixups.lo:cache.entry.helper_call_fixups.hi])
 	append(&m.hasher_value_fixups, ..cache.hasher_value_fixups[cache.entry.hasher_value_fixups.lo:cache.entry.hasher_value_fixups.hi])
+	append(&m.memcmp_fixups, ..cache.memcmp_fixups[cache.entry.memcmp_fixups.lo:cache.entry.memcmp_fixups.hi])
 	append(&m.bounds_fixups, ..cache.bounds_fixups[cache.entry.bounds_fixups.lo:cache.entry.bounds_fixups.hi])
 	append(&m.relocations, ..cache.relocations[cache.entry.relocations.lo:cache.entry.relocations.hi])
 	for fix in cache.ti_fixups[cache.entry.ti_fixups.lo:cache.entry.ti_fixups.hi] {
@@ -386,6 +392,9 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 		}
 		for fix in cache.hasher_value_fixups[rr.hasher_value_fixups.lo:rr.hasher_value_fixups.hi] {
 			append(&m.hasher_value_fixups, Hasher_Fixup{disp_offset = fix.disp_offset + delta, tid = fix.tid})
+		}
+		for fix in cache.memcmp_fixups[rr.memcmp_fixups.lo:rr.memcmp_fixups.hi] {
+			append(&m.memcmp_fixups, Memcmp_Fixup{disp_offset = fix.disp_offset + delta, key = fix.key})
 		}
 		for fix in cache.bounds_fixups[rr.bounds_fixups.lo:rr.bounds_fixups.hi] {
 			append(&m.bounds_fixups, Bounds_Fixup{disp_offset = fix.disp_offset + delta})
@@ -642,6 +651,8 @@ store_cache :: proc(cache: ^Emit_Cache, m: ^Module_Builder, offsets: []int, capt
 	copy(cache.proc_value_fixups, m.proc_value_fixups[:])
 	cache.hasher_value_fixups = make([]Hasher_Fixup, len(m.hasher_value_fixups))
 	copy(cache.hasher_value_fixups, m.hasher_value_fixups[:])
+	cache.memcmp_fixups = make([]Memcmp_Fixup, len(m.memcmp_fixups))
+	copy(cache.memcmp_fixups, m.memcmp_fixups[:])
 	cache.bounds_fixups = make([]Bounds_Fixup, len(m.bounds_fixups))
 	copy(cache.bounds_fixups, m.bounds_fixups[:])
 	cache.ti_fixups = make([]Ti_Fixup, len(m.ti_fixups))

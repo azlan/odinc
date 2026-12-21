@@ -122,6 +122,10 @@ M_Op :: enum u8 {
 	// Calls and returns.
 	Call,    // imm = callee procedure index
 	Call_Indirect, // a = callee address register (moved there by a parallel group)
+	// Helper_Call: call to a shared backend helper (imm = memcmp_key). The
+	// arguments were moved into RDI/RSI/RDX/RCX by a parallel group and the
+	// result is in RAX; like Call it is a call-clobber point for allocation.
+	Helper_Call,
 	Syscall, // the args were moved into the ABI registers; the result is in rax
 	// Machine-state builtins (op2 = ir.Stack_Source for Stack_Addr).
 	Stack_Addr, // dst = rsp, or rbp walked `imm` frames up (op2 selects the source)
@@ -218,6 +222,12 @@ m_xmm :: proc(x: Xmm) -> M_Operand { return M_Operand{kind = .XMM, id = u32(x)} 
 m_frame :: proc(off: int) -> M_Operand { return M_Operand{kind = .Frame, disp = i32(off)} }
 m_stack :: proc(off: int) -> M_Operand { return M_Operand{kind = .Stack, disp = i32(off)} }
 m_imm :: proc(v: i64) -> M_Operand { return M_Operand{kind = .Imm, imm = v} }
+
+// memcmp_key packs a Mem_Cmp (unit, mode) pair into the Helper_Call class
+// key the encoder records in a Memcmp_Fixup: one shared helper per key.
+memcmp_key :: proc(unit: int, mode: ir.Mem_Cmp_Mode) -> int {
+	return unit + 256 * int(mode)
+}
 
 // --- MIR helpers ---
 
@@ -325,6 +335,7 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Rep_Copy: return "rep_copy"
 	case .Call: return "call"
 	case .Call_Indirect: return "call_indirect"
+	case .Helper_Call: return "helper_call"
 	case .Syscall: return "syscall"
 	case .Stack_Addr: return "stack_addr"
 	case .Rdtsc: return "rdtsc"

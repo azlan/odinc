@@ -1549,7 +1549,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 	call_positions := make([dynamic]int)
 	defer delete(call_positions)
 	for &inst, i in fn.insts {
-		if inst.op == .Call || inst.op == .Call_Indirect {
+		if inst.op == .Call || inst.op == .Call_Indirect || inst.op == .Helper_Call {
 			append(&call_positions, i)
 		}
 	}

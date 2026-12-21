@@ -65,7 +65,7 @@ Pkg_Key :: struct {
 PKG_EMIT_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'X', 'P', 'K', '1'}
 
 @(private)
-PKG_EMIT_VERSION :: u16(6)
+PKG_EMIT_VERSION :: u16(7)
 
 // magic(8) + version(2) + flags(2) + key(16) + tls_fp(8) + record count(4)
 @(private)
@@ -124,6 +124,13 @@ Pkg_Hasher :: struct {
 	key:         string,
 }
 
+// Pkg_Memcmp is a shared memcmp-helper call fixup: the text displacement
+// and the helper class key (a memcmp_key; no type key is involved).
+Pkg_Memcmp :: struct {
+	disp_offset: i64,
+	key:         i64,
+}
+
 // Pkg_Tls is one thread-local global the procedure addressed: its name and the
 // offset the baked displacement was computed from.
 Pkg_Tls :: struct {
@@ -154,6 +161,7 @@ Pkg_Proc_Record :: struct {
 	map_info: []Pkg_Helper,
 	map_cell: []Pkg_Helper,
 	hasher:   []Pkg_Hasher,
+	memcmp:   []Pkg_Memcmp,
 	// Thread-local globals addressed by the procedure and the template the
 	// displacements were computed against.
 	tls_globals:       []Pkg_Tls,
@@ -759,6 +767,7 @@ pkg_entry_destroy :: proc(e: ^Pkg_Emit_Entry) {
 		delete(rec.map_info)
 		delete(rec.map_cell)
 		delete(rec.hasher)
+		delete(rec.memcmp)
 		delete(rec.tls_globals)
 	}
 	delete(e.buffer)
@@ -889,6 +898,14 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 		rec.hasher = make([]Pkg_Hasher, n)
 		for j in 0 ..< n {
 			rec.hasher[j] = Pkg_Hasher{disp_offset = pk_i64(&r), key = pk_string(&r)}
+		}
+		n = int(pk_u32(&r))
+		if !r.ok || n < 0 || n > len(e.buffer) {
+			return false
+		}
+		rec.memcmp = make([]Pkg_Memcmp, n)
+		for j in 0 ..< n {
+			rec.memcmp[j] = Pkg_Memcmp{disp_offset = pk_i64(&r), key = pk_i64(&r)}
 		}
 		n = int(pk_u32(&r))
 		if !r.ok || n < 0 || n > len(e.buffer) {
@@ -1137,6 +1154,9 @@ pkg_proc_cacheable :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, i: int, rr: P
 	}
 	if rr.helper_call_fixups.hi > rr.helper_call_fixups.lo {
 		return pkg_reject(pd.name, "helper call fixups")
+	}
+	if rr.memcmp_fixups.hi > rr.memcmp_fixups.lo {
+		return pkg_reject(pd.name, "memcmp helper fixups")
 	}
 	// Shared helper code emitted *inside* this procedure's range is not a
 	// fixup: it is patched immediately and only recorded in the builder's
@@ -1678,6 +1698,12 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	}
 	live.hasher_value_fixups = Span{lo = lo, hi = len(m.hasher_value_fixups)}
 
+	lo = len(m.memcmp_fixups)
+	for fix in rec.memcmp {
+		append(&m.memcmp_fixups, Memcmp_Fixup{disp_offset = int(fix.disp_offset) + delta, key = int(fix.key)})
+	}
+	live.memcmp_fixups = Span{lo = lo, hi = len(m.memcmp_fixups)}
+
 	lo = len(m.rodata)
 	append(&m.rodata, ..rec.rodata)
 	live.rodata = Span{lo = lo, hi = len(m.rodata)}
@@ -1808,6 +1834,11 @@ pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder,
 		pw_i64(w, i64(fix.disp_offset))
 		pw_string(w, pkg_canon_name(c, key))
 		delete(key)
+	}
+	pw_u32(w, u32(rr.memcmp_fixups.hi - rr.memcmp_fixups.lo))
+	for fix in m.memcmp_fixups[rr.memcmp_fixups.lo:rr.memcmp_fixups.hi] {
+		pw_i64(w, i64(fix.disp_offset))
+		pw_i64(w, i64(fix.key))
 	}
 	tls_span := Span{}
 	if capture.proc_tls_globals != nil {

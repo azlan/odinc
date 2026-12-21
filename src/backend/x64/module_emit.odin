@@ -101,6 +101,14 @@ Hasher_Fixup :: struct {
 	tid: types.ID,
 }
 
+// A call to a shared memcmp helper (M8.127): the helper for `key` (a
+// memcmp_key) is emitted in finish_module and the displacement patched
+// there, like a hasher call.
+Memcmp_Fixup :: struct {
+	disp_offset: int,
+	key:         int,
+}
+
 @(private)
 Bounds_Fixup :: struct {
 	disp_offset: int,
@@ -173,6 +181,8 @@ Module_Builder :: struct {
 	proc_value_fixups: [dynamic]Call_Fixup,
 	helper_call_fixups: [dynamic]Call_Fixup,
 	hasher_value_fixups: [dynamic]Hasher_Fixup,
+	memcmp_fixups:      [dynamic]Memcmp_Fixup,
+	memcmp_offsets:     map[int]int,
 	bounds_fixups: [dynamic]Bounds_Fixup,
 	relocations: [dynamic]elf.Relocation,
 	ti_fixups: [dynamic]Ti_Fixup,
@@ -3508,6 +3518,118 @@ ensure_eq_cstr16_helper :: proc(m: ^Module_Builder) -> int {
 	bind_label(&pb, neq)
 	xor_r32_r32(e, .RAX, .RAX)
 	bind_label(&pb, done)
+	ret(e)
+	helper_patch_labels(m, &pb)
+	delete(pb.labels)
+	delete(pb.jump_fixups)
+	return off_start
+}
+
+// ensure_memcmp_helper emits (once per class key) the shared content-compare
+// helper the SSA backend's Mem_Cmp selects to (M8.127). Internal ABI:
+// RDI = a data, RSI = b data, RDX = a length, RCX = b length (units), and
+// RAX returns -1/0/1. Only caller-saved registers are touched. Lex compares
+// unsigned units (a shorter prefix sorts first); the one-byte form first
+// walks whole words so long strings stay fast. C_Str ignores the lengths:
+// nil sorts first, then bytes until NUL.
+@(private)
+ensure_memcmp_helper :: proc(m: ^Module_Builder, key: int) -> int {
+	if off, ok := m.memcmp_offsets[key]; ok {
+		return off
+	}
+	off_start := len(m.e.code)
+	m.memcmp_offsets[key] = off_start
+	e := &m.e
+	pb := Proc_Builder{m = m}
+	mode := ir.Mem_Cmp_Mode(key / 256)
+	unit := key % 256
+	less_l := new_label(&pb)
+	greater_l := new_label(&pb)
+	equal_l := new_label(&pb)
+	done_l := new_label(&pb)
+	if mode == .C_Str {
+		loop_l := new_label(&pb)
+		cmp_r64_r64(e, .RDI, .RSI)
+		emit_jcc(&pb, .E, equal_l)
+		test_r64_r64(e, .RDI, .RDI)
+		emit_jcc(&pb, .E, less_l)
+		test_r64_r64(e, .RSI, .RSI)
+		emit_jcc(&pb, .E, greater_l)
+		bind_label(&pb, loop_l)
+		movzx_r32_m8(e, .RAX, .RDI, 0)
+		movzx_r32_m8(e, .R9, .RSI, 0)
+		cmp_r64_r64(e, .RAX, .R9)
+		emit_jcc(&pb, .B, less_l)
+		emit_jcc(&pb, .A, greater_l)
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(&pb, .E, equal_l)
+		add_r64_imm32(e, .RDI, 1)
+		add_r64_imm32(e, .RSI, 1)
+		emit_jmp(&pb, loop_l)
+	} else {
+		header_l := new_label(&pb)
+		if unit == 1 {
+			// Whole-word fast path: while both sides hold a full word,
+			// compare eight bytes at once; on a differing word the byte
+			// loop resumes at the same pointers (earlier words matched).
+			word_l := new_label(&pb)
+			bind_label(&pb, word_l)
+			cmp_r64_imm32(e, .RDX, 8)
+			emit_jcc(&pb, .B, header_l)
+			cmp_r64_imm32(e, .RCX, 8)
+			emit_jcc(&pb, .B, header_l)
+			mov_r64_m64(e, .R8, .RDI, 0)
+			mov_r64_m64(e, .R9, .RSI, 0)
+			cmp_r64_r64(e, .R8, .R9)
+			emit_jcc(&pb, .NE, header_l)
+			add_r64_imm32(e, .RDI, 8)
+			add_r64_imm32(e, .RSI, 8)
+			sub_r64_imm32(e, .RDX, 8)
+			sub_r64_imm32(e, .RCX, 8)
+			emit_jmp(&pb, word_l)
+		}
+		left_done_l := new_label(&pb)
+		bind_label(&pb, header_l)
+		test_r64_r64(e, .RCX, .RCX)
+		emit_jcc(&pb, .E, left_done_l)
+		test_r64_r64(e, .RDX, .RDX)
+		emit_jcc(&pb, .E, greater_l)
+		switch unit {
+		case 1:
+			movzx_r32_m8(e, .RAX, .RDI, 0)
+			movzx_r32_m8(e, .R9, .RSI, 0)
+		case 2:
+			movzx_r64_m16(e, .RAX, .RDI, 0)
+			movzx_r64_m16(e, .R9, .RSI, 0)
+		case 4:
+			mov_r32_m32(e, .RAX, .RDI, 0)
+			mov_r32_m32(e, .R9, .RSI, 0)
+		case:
+			mov_r64_m64(e, .RAX, .RDI, 0)
+			mov_r64_m64(e, .R9, .RSI, 0)
+		}
+		cmp_r64_r64(e, .RAX, .R9)
+		emit_jcc(&pb, .B, less_l)
+		emit_jcc(&pb, .A, greater_l)
+		add_r64_imm32(e, .RDI, u32(unit))
+		add_r64_imm32(e, .RSI, u32(unit))
+		sub_r64_imm32(e, .RDX, 1)
+		sub_r64_imm32(e, .RCX, 1)
+		emit_jmp(&pb, header_l)
+		bind_label(&pb, left_done_l)
+		test_r64_r64(e, .RCX, .RCX)
+		emit_jcc(&pb, .NE, less_l)
+		emit_jmp(&pb, equal_l)
+	}
+	bind_label(&pb, less_l)
+	mov_r64_imm64(e, .RAX, 0xFFFF_FFFF_FFFF_FFFF)
+	emit_jmp(&pb, done_l)
+	bind_label(&pb, greater_l)
+	mov_r32_imm32(e, .RAX, 1)
+	emit_jmp(&pb, done_l)
+	bind_label(&pb, equal_l)
+	xor_r32_r32(e, .RAX, .RAX)
+	bind_label(&pb, done_l)
 	ret(e)
 	helper_patch_labels(m, &pb)
 	delete(pb.labels)
@@ -23379,6 +23501,7 @@ module_builder_init :: proc(m: ^Module_Builder) {
 	m.map_cell_offsets = make(map[types.ID]int)
 	m.hasher_offsets = make(map[types.ID]int)
 	m.equal_offsets = make(map[types.ID]int)
+	m.memcmp_offsets = make(map[int]int)
 	m.proc_by_base = make(map[string]int)
 	m.suffix_memo = make(map[string]types.ID)
 	m.hash_bytes_off = -1
@@ -23400,6 +23523,7 @@ module_builder_deinit :: proc(m: ^Module_Builder) {
 	delete(m.map_cell_offsets)
 	delete(m.hasher_offsets)
 	delete(m.equal_offsets)
+	delete(m.memcmp_offsets)
 	delete(m.proc_by_base)
 	delete(m.suffix_memo)
 	delete(m.reachable)
@@ -23408,6 +23532,7 @@ module_builder_deinit :: proc(m: ^Module_Builder) {
 	delete(m.proc_value_fixups)
 	delete(m.helper_call_fixups)
 	delete(m.hasher_value_fixups)
+	delete(m.memcmp_fixups)
 	delete(m.bounds_fixups)
 	delete(m.relocations)
 	delete(m.ti_fixups)
@@ -23923,6 +24048,13 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 	}
 	for fix in m.hasher_value_fixups {
 		hoff := ensure_type_hasher(m, fix.tid)
+		diff := hoff - (fix.disp_offset + 4)
+		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
+	}
+	// Shared memcmp helpers (M8.127): emitted after the procedures like the
+	// hashers above, one per class key actually called.
+	for fix in m.memcmp_fixups {
+		hoff := ensure_memcmp_helper(m, fix.key)
 		diff := hoff - (fix.disp_offset + 4)
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
 	}
