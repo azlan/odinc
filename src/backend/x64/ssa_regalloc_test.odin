@@ -420,45 +420,123 @@ test_loop_carried_const_never_splits_inside_loop :: proc(t: ^testing.T) {
 	testing.expect_value(t, count, 1)
 }
 
-// A 2-word loop-carried value never splits inside the loop either:
-// ra_loop_split_plan declines it (the restore would have to move both words
-// and reserve both registers; the whole-segment fallback stays correct).
+// The 2-word shape of test_loop_carried_value_splits_inside_loop (M8.137):
+// ra_loop_split_plan approves a Pair_Int victim too - the head keeps its
+// register pair up to the split point, the tail lives in its 16-byte slot
+// pair, both head registers are reserved against header-live-in values and
+// freed for body values, and the rewrite restores BOTH words from the slot
+// pair (word 1 from slot-8) immediately before the unconditional latch jump.
+// Both words are defined before the loop and used at the header and after
+// the pressure point, so the verifier (verify=true) checks the pair shape.
 @(test)
-test_loop_carried_pair_never_splits_inside_loop :: proc(t: ^testing.T) {
+test_loop_carried_pair_splits_inside_loop :: proc(t: ^testing.T) {
 	fn: M_Function
 	defer m_function_destroy(&fn)
 	seed := tv(&fn)
 	carried := tv(&fn, .Pair_Int)
 	out := tv(&fn)
 	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(seed), imm = 3})
-	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(carried), imm = 1})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg_word(carried, 0), a = m_vreg(seed), b = m_vreg(seed)})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg_word(carried, 1), a = m_vreg(seed), b = m_vreg(seed)})
 	m_emit(&fn, M_Instr{op = .Label, imm = 1})
-	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(carried), b = m_vreg(seed)})
+	// Header-region uses of both words (before any split point inside the loop).
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg_word(carried, 0), b = m_vreg(seed)})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg_word(carried, 1)})
 	vals: [20]VReg
 	for i in 0 ..< 20 {
 		vals[i] = tv(&fn)
 		m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[i]), a = m_vreg(seed), b = m_vreg(seed)})
 	}
-	for _ in 0 ..< 4 {
+	// Six rounds, each value used twice per round (a = b = v): the pressure
+	// values' weight density stays clearly above half the pair's, so the
+	// pair - used only at the header and the tail - is the eviction victim.
+	for _ in 0 ..< 6 {
 		for v in vals {
-			m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(v)})
+			m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(v), b = m_vreg(v)})
 		}
 	}
-	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(carried)})
+	// Tail uses of both words, after the pressure point, in the same block.
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg_word(carried, 0)})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg_word(carried, 1)})
 	m_emit(&fn, M_Instr{op = .Jmp, imm = 1})
 	m_emit(&fn, M_Instr{op = .Ret})
 
-	alloc := allocate_mir(&fn, 0, .Linear, false)
+	alloc := allocate_mir(&fn, 0, .Linear, true)
 	defer m_alloc_destroy(&alloc)
 
-	count := 0
-	s := alloc.seg_head[int(carried)]
-	for s >= 0 {
-		count += 1
-		testing.expectf(t, !alloc.segs[s].loop_split, "2-word segment %d is marked as a loop split", s)
-		s = alloc.segs[s].next
+	head := alloc.seg_head[int(carried)]
+	testing.expect(t, head >= 0, "carried pair has no segment")
+	if head < 0 {
+		return
 	}
-	testing.expect_value(t, count, 1)
+	testing.expect(t, alloc.segs[head].loop_split, "carried pair head is not marked as a loop split")
+	testing.expect_value(t, alloc.segs[head].state, Ra_Seg_State.Active)
+	testing.expect_value(t, alloc.segs[head].loc.kind, M_Loc_Kind.GP)
+	testing.expect(t, alloc.segs[head].loc.reg2 != 0 && alloc.segs[head].loc.reg2 != alloc.segs[head].loc.reg, "carried pair head does not hold a register pair")
+	tail := alloc.segs[head].next
+	testing.expect(t, tail >= 0, "carried pair was not split inside the loop")
+	if tail < 0 {
+		return
+	}
+	testing.expect_value(t, alloc.segs[tail].state, Ra_Seg_State.Spilled)
+	testing.expect_value(t, alloc.segs[tail].loc.kind, M_Loc_Kind.Slot)
+	testing.expect_value(t, alloc.segs[tail].next, -1)
+	testing.expect(t, alloc.splits >= 1, "no split was recorded")
+	head_reg := alloc.segs[head].loc.reg
+	head_reg2 := alloc.segs[head].loc.reg2
+	slot := alloc.segs[tail].loc.slot
+
+	// Both words of the tail live in the slot pair: rewritten operands read
+	// word 0 at the slot and word 1 at slot-8 somewhere in the function.
+	slot0_seen, slot1_seen := false, false
+	for inst in fn.insts {
+		for op in ([4]M_Operand{inst.dst, inst.a, inst.b, inst.c}) {
+			if op.kind == .Frame && op.disp == slot {
+				slot0_seen = true
+			}
+			if op.kind == .Frame && op.disp == slot - 8 {
+				slot1_seen = true
+			}
+		}
+	}
+	testing.expect(t, slot0_seen, "no rewritten operand uses the pair slot word 0")
+	testing.expect(t, slot1_seen, "no rewritten operand uses the pair slot word 1 (slot-8)")
+
+	// Both freed header registers are reused by body values.
+	reused0, reused1 := false, false
+	for v in vals {
+		s := alloc.seg_head[int(v)]
+		if s >= 0 && alloc.segs[s].state == .Active && alloc.segs[s].loc.kind == .GP {
+			if alloc.segs[s].loc.reg == head_reg || alloc.segs[s].loc.reg2 == head_reg {
+				reused0 = true
+			}
+			if alloc.segs[s].loc.reg == head_reg2 || alloc.segs[s].loc.reg2 == head_reg2 {
+				reused1 = true
+			}
+		}
+	}
+	testing.expectf(t, reused0, "no body value reused the freed header register %d (reg2 %d)", head_reg, head_reg2)
+	testing.expectf(t, reused1, "no body value reused the freed header register %d (reg %d)", head_reg2, head_reg)
+
+	// The restore moves sit immediately before the latch jump: the two
+	// instructions before it are slot->head_reg (word 0) and
+	// (slot-8)->head_reg2 (word 1), in either order.
+	restore0, restore1 := false, false
+	for inst, i in fn.insts {
+		if inst.op == .Jmp && inst.imm == 1 && i >= 2 {
+			for k in i - 2 ..< i {
+				prev := fn.insts[k]
+				if prev.op == .Mov && prev.a.kind == .Frame && prev.a.disp == slot && ra_operand_eq(prev.dst, m_gp(Reg(head_reg))) {
+					restore0 = true
+				}
+				if prev.op == .Mov && prev.a.kind == .Frame && prev.a.disp == slot - 8 && ra_operand_eq(prev.dst, m_gp(Reg(head_reg2))) {
+					restore1 = true
+				}
+			}
+		}
+	}
+	testing.expect(t, restore0, "no word-0 slot->register restore before the latch jump")
+	testing.expect(t, restore1, "no word-1 slot->register restore before the latch jump")
 }
 
 // A split must keep its spill store and first reload on one straight-line

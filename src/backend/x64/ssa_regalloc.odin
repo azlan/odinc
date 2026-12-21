@@ -1017,14 +1017,16 @@ ra_spill_seg :: proc(fn: ^M_Function, seg: ^Ra_Seg, slot_list: ^[dynamic]Ra_Slot
 	seg.slot_id = len(slot_list^) - 1
 }
 
-// Ra_Reservation is the header register of one loop-carried split
+// Ra_Reservation is one header register of a loop-carried split
 // (ra_loop_split_plan) held back from values that are live-in to a spanned
 // loop header: such a value reads its header location in the next iteration,
 // and the restore move at the latch writes the reserved register with the
-// split value, so no other live-in value may sit there. Values that are not
-// live-in to any spanned header (their segment starts inside the loop and
-// they are dead, or redefined, before any header-region read) may reuse the
-// register in the loop body - freeing it is the point of the split.
+// split value, so no other live-in value may sit there. A 2-word split value
+// has one reservation per word register (same blocked set, copied), because
+// the restore writes both. Values that are not live-in to any spanned header
+// (their segment starts inside the loop and they are dead, or redefined,
+// before any header-region read) may reuse the register in the loop body -
+// freeing it is the point of the split.
 @(private)
 Ra_Reservation :: struct {
 	reg:     u8,
@@ -1778,6 +1780,16 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 						}
 						blocked[vv] = true
 						append(&reservations, Ra_Reservation{reg = segs[victim].loc.reg, kind = segs[victim].loc.kind, until = until, vreg = vv, blocked = blocked})
+						if ra_vreg_words(fn, vv) == 2 {
+							// The second word's register gets the same
+							// reservation (its own copy of the blocked set):
+							// the latch restore writes it with the pair's
+							// word 1, so no header-live-in value may sit
+							// there either.
+							blocked2 := make([]bool, nv)
+							copy(blocked2, blocked)
+							append(&reservations, Ra_Reservation{reg = segs[victim].loc.reg2, kind = segs[victim].loc.kind, until = until, vreg = vv, blocked = blocked2})
+						}
 					}
 					ra_release(segs[victim].loc, &gp_used, &xmm_used)
 					ra_active_remove(&active, victim)
@@ -2000,8 +2012,14 @@ ra_label_blocks :: proc(fn: ^M_Function, lv: ^Ra_Liveness) -> map[u32]int {
 // segment, exactly as before this plan existed):
 //   - the victim is not the value's first segment;
 //   - the value is rematerializable (its split tail would not be a slot to
-//     restore from), is a 2-word value, or is a Vec128 (one register but a
-//     16-byte slot: the per-word boundary machinery does not cover it here);
+//     restore from), or is a Vec128 (one register but a 16-byte slot: the
+//     per-word boundary machinery does not cover it here). A 2-word value
+//     (Pair_Int/Pair_Float) is covered: the head keeps both registers, the
+//     tail is its 16-byte slot pair (ra_vreg_bytes), the restore boundary
+//     moves both words (ra_boundary_moves loops over the boundary's word
+//     count, word 1 coming from slot-8), and the allocator reserves both
+//     head registers against header-live-in values (one Ra_Reservation
+//     per word register, see the split site in ra_allocate_linear);
 //   - no tail segment would exist (no use at or after `p` and no definition
 //     at or after `p`): there is nothing to restore from at the latch;
 //   - the value is not live-in to every spanned loop's header (the header
@@ -2020,10 +2038,16 @@ ra_loop_split_plan :: proc(fn: ^M_Function, lv: ^Ra_Liveness, intervals: []Ra_In
 		return false
 	}
 	iv := &intervals[v]
-	if iv.remat != .None || ra_vreg_words(fn, v) != 1 || fn.vregs[v].class == .Vec128 {
+	if iv.remat != .None || fn.vregs[v].class == .Vec128 {
 		return false
 	}
 	if segs[vi].loc.kind != .GP && segs[vi].loc.kind != .XMM {
+		return false
+	}
+	// A 2-word head must really hold a register pair: without reg2 there is
+	// no second word to restore into (and reg2 == 0 is the allocator's
+	// no-partner sentinel, never a live pair assignment).
+	if ra_vreg_words(fn, v) == 2 && segs[vi].loc.reg2 == 0 {
 		return false
 	}
 	if ra_next_use(use_idx, v, p, segs[vi].end) >= segs[vi].end && last_def[v] < p {
@@ -3429,9 +3453,12 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 	// slot->register restore before every unconditional jump from the tail
 	// segment to a head-segment block (the latch), executed after the phi
 	// copies in that block. Conditional back edges are declined by the plan,
-	// so no restore is ever owed on a fallthrough path. Exits need no move:
-	// the at-def stores above keep the slot canonical at every definition, so
-	// a post-loop read of the slot sees the current value on every path.
+	// so no restore is ever owed on a fallthrough path. For a 2-word value
+	// the boundary carries words=2, so both head registers are restored from
+	// the tail's slot pair (word 1 from slot-8) in the same parallel batch.
+	// Exits need no move: the at-def stores above keep the slot canonical at
+	// every definition, so a post-loop read of the slot sees the current
+	// value on every path.
 	{
 		has_loop_split := false
 		for v in 0 ..< len(alloc.seg_head) {
