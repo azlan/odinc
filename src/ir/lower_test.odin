@@ -8882,6 +8882,80 @@ main :: proc() -> int {
 	return 42
 }`,
 	},
+	{
+		// Loop-carried split of a Vec128 value (M8.145): `acc` is a
+		// #simd[4]f32 (Vec128) phi live at the loop header, both lane
+		// extracts read it at the top of the body and the update rewrites
+		// it after the pressure of the 20 float body values (their sums
+		// are emitted twice so they stay expensive to spill). The linear
+		// allocator splits acc inside the loop - one XMM register at the
+		// header, its 16-byte slot in the body - and restores the whole
+		// vector with one 16-byte move at the latch. This is a PAIR case,
+		// not an INTERP case, following the two cases above. The
+		// constants are oracle-checked; a wrong restore changes the next
+		// iteration's header extracts and therefore every result. acc is
+		// deliberately not read after the loop (the M8.129 dominance
+		// decline, as in loop_carried_split_pair).
+		"loop_carried_split_vec128",
+		`package main
+
+import simd "core:simd"
+
+probe :: #force_no_inline proc(seed: int) -> int {
+	acc: #simd[4]f32 = {f32(seed + seed), f32(seed + seed), f32(seed + seed), f32(seed + seed)}
+	out := 0
+	n := 0
+	for n < 40 {
+		out += int(simd.extract(acc, 0)) + int(simd.extract(acc, 3))
+		a00 := f32(seed + 1)
+		a01 := f32(seed + 2)
+		a02 := f32(seed + 3)
+		a03 := f32(seed + 4)
+		a04 := f32(seed + 5)
+		a05 := f32(seed + 6)
+		a06 := f32(seed + 7)
+		a07 := f32(seed + 8)
+		a08 := f32(seed + 9)
+		a09 := f32(seed + 10)
+		a10 := f32(seed + 11)
+		a11 := f32(seed + 12)
+		a12 := f32(seed + 13)
+		a13 := f32(seed + 14)
+		a14 := f32(seed + 15)
+		a15 := f32(seed + 16)
+		a16 := f32(seed + 17)
+		a17 := f32(seed + 18)
+		a18 := f32(seed + 19)
+		a19 := f32(seed + 20)
+		out += int(a00 + a01 + a02 + a03 + a04 + a05 + a06 + a07 + a08 + a09)
+		out += int(a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19)
+		out += int(a03 + a04 + a05 + a06 + a07 + a08 + a09 + a10 + a11 + a12)
+		out += int(a13 + a14 + a15 + a16 + a17 + a18 + a19 + a00 + a01 + a02)
+		out += int(a06 + a07 + a08 + a09 + a10 + a11 + a12 + a13 + a14 + a15)
+		out += int(a16 + a17 + a18 + a19 + a00 + a01 + a02 + a03 + a04 + a05)
+		out += int(a09 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18)
+		out += int(a19 + a00 + a01 + a02 + a03 + a04 + a05 + a06 + a07 + a08)
+		out += int(a00 + a01 + a02 + a03 + a04 + a05 + a06 + a07 + a08 + a09)
+		out += int(a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19)
+		out += int(a03 + a04 + a05 + a06 + a07 + a08 + a09 + a10 + a11 + a12)
+		out += int(a13 + a14 + a15 + a16 + a17 + a18 + a19 + a00 + a01 + a02)
+		out += int(a06 + a07 + a08 + a09 + a10 + a11 + a12 + a13 + a14 + a15)
+		out += int(a16 + a17 + a18 + a19 + a00 + a01 + a02 + a03 + a04 + a05)
+		out += int(a09 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18)
+		out += int(a19 + a00 + a01 + a02 + a03 + a04 + a05 + a06 + a07 + a08)
+		inc := f32(out % 97 + seed)
+		acc += #simd[4]f32{inc, inc + 1, inc + 2, inc + 3}
+		n += 1
+	}
+	return out
+}
+main :: proc() -> int {
+	if probe(3) != 172166 { return 1 }
+	if probe(0) != 141520 { return 2 }
+	if probe(7) != 191364 { return 3 }
+	return 42
+}`,
+	},
 }
 
 @(test)
