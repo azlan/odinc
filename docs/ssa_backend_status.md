@@ -9736,3 +9736,76 @@ ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set):
 modelled only for complex32 matrices; scalar complex32 abs/min/max/
 literals/atomics and conversions FROM complex32 keep their M8.164
 precise declines.
+
+## M8.175 (tentative) scalar -> complex conversions, asserted-address lvalues and foreign data globals in SSA
+
+**Census rebuilt first** (M8.137/M8.154/M8.171 method, this worktree at `f567535`,
+`ODINC_NO_CACHE=1 ODINC_DEBUG_SSA=1`, each `ssa fallback: <proc> (plan)` line
+joined to the same procedure's `ssa lower failed` / `ssa select failed` reason):
+`tests/src/bst.odin` and one synthetic program importing
+fmt/strings/strconv/encoding-json/hash/math-big/math-rand/time/sync/reflect/
+math-linalg/sys-posix and exercising bit sets, unions, struct-valued maps,
+multi-returns, complex/quaternion, matrices, `#simd`, `#soa` arrays, generics,
+a scalar -> complex conversion, `&u.(T)` and `posix.environ`.
+
+| census | SSA-emitted / fallbacks before | after | non-procedure-kind reasons before |
+| --- | --- | --- | --- |
+| bst | 318 / 155 | 318 / 155 | none (all foreign/asm/stub leaves) |
+| synthetic | 906 / 179 | **910 / 175** | 1x `unsupported conversion (int -> complex128)`, 1x `unsupported float conversion`, 1x `unsupported global '__pkg17$environ'`, 1x `unsupported lvalue: Type_Assert` |
+
+After the fixes the synthetic census has no non-procedure-kind reason left; bst
+is byte-for-byte the same tally and its output is unchanged.
+
+**1. Scalar -> complex conversion.** Site: `lower_conversion`
+(`src/ir/lower.odin`). Complex -> complex was modelled (component-wise convert
+and repack) but a non-complex source had no case: an integer source fell to
+`unsupported conversion (int -> complex128)`, a float source to
+`unsupported float conversion`. Root cause: the direct emitter's
+numeric -> complex path (`module_emit.odin`, `types.is_complex(expr.type)`)
+converts the source into the component register and stores `+0` as the second
+component; the SSA lowering never built that shape. Fix: a `types.is_complex(dst)`
+case (complex32 is still declined by the gate above) that converts the source
+to the component type - `SIToFP`/`UIToFP` for integers (`UIToFP` on u64 goes
+through the selector's unsigned helper, the direct emitter's
+`emit_u64_to_float`), `convert_value` for f32/f64 (FPExt/FPTrunc) - and packs
+it with `+0` through `complex_pack`. f16 sources and 2-word integer sources
+(i128/u128) deliberately stay with the direct emitter: it feeds their raw low
+word to `cvtsi2sd` (f16 bits are not a number), which this IR cannot mirror.
+
+**2. `&u.(T)` lvalue.** Site: `lower_addr` has no `.Type_Assert` case, although
+the direct emitter's `.Address_Of` explicitly handles it (`emit_type_assert_addr`:
+tag check, abort on mismatch, then the payload address). Fix: check the tag with
+the existing `lower_type_assert`, trap on mismatch (the same
+`odinc: type assertion failed` abort as the value form), and return
+`payload_ptr(payload, T)` as the address.
+
+**3. Foreign data global.** Sites: `.Global` in `lower_expr` and `lower_addr`
+declined every `g.is_foreign` global (`unsupported global '__pkg17$environ'`),
+even though the direct emitter addresses one through its GOT slot. Fix: lower
+it as a plain `Global_Addr`; selection skips the emit-slot requirement for
+foreign globals; the encoder emits `mov reg, [rip+disp32]` with the same
+`GOTPCREL` relocation to the foreign symbol name the direct path uses
+(`mov_r64_rip_m64` + `foreign_symbol_name`). First hit in the wild:
+`posix.environ` (`[^]cstring`, libc data).
+
+**Bit-exactness** (direct vs SSA, same source, both binaries run and their full
+output diffed): complex128 from int (0, -1, min, max, 1<<53, (1<<53)+1,
+-((1<<53)+1), 12345), from u64 (0, 1, max, (1<<63)+3), from f64 (0, -0.0, 1.5,
+min, max, 1/3) and from f32 (1.5, -2.25, max, 0.1); complex64 from the same int
+and f32 values. Every `transmute(u128)`/`transmute(u64)` bit pattern is
+identical, including the sign of a `-0.0` real component and the `+0`
+imaginary component. The asserted-address probe mutates the payload through
+`&u.(int)` and reads it back, and a tag mismatch aborts with the identical
+message and exit status in both backends. `posix.environ[0]` prints the same
+string.
+
+**Regression coverage** (`src/ir/lower_test.odin`): INTERP case
+`complex_scalar_conversions` (int/u64/f32/f64 -> complex128, int -> complex64,
+`&u.(int)` and `&u.(f64)` payload mutation) and PAIR case
+`scalar_complex_and_foreign_global` (the edge-value bit patterns above asserted
+inside the program, plus a locally declared `foreign libc { environ: [^]cstring }`
+read at runtime).
+
+**Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
+`-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set): `odin test src/ir` 51/51 and
+`odin test src/backend/x64` 115/115.

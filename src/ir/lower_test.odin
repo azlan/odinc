@@ -4596,6 +4596,41 @@ main :: proc() -> int {
 }`,
 		42,
 	},
+	{
+		// Scalar -> complex conversions (M8.175): the real component is the
+		// converted source and the imaginary one +0. Every numeric source the
+		// IR models goes through: int, u64 (the unsigned conversion), f32 and
+		// f64, into complex128 and complex64. The address of a type assertion
+		// payload (&u.(T)) is an lvalue: the tag is checked and the payload
+		// address is the result.
+		"complex_scalar_conversions",
+		`package main
+
+U :: union { int, f64 }
+
+main :: proc() -> int {
+	i := -7
+	c := complex128(i)
+	if real(c) != -7.0 || transmute(u64)imag(c) != 0 { return 1 }
+	u := max(u64)
+	cu := complex128(u)
+	if real(cu) != 18446744073709551616.0 { return 2 }
+	f := f32(0.5)
+	cf := complex128(f)
+	if real(cf) != 0.5 { return 3 }
+	h := complex64(3)
+	if real(h) != 3.0 { return 4 }
+	uu: U = 41
+	p := &uu.(int)
+	p^ += 1
+	if p^ != 42 { return 5 }
+	v: U = 1.5
+	q := &v.(f64)
+	if q^ != 1.5 { return 6 }
+	return 42
+}`,
+		42,
+	},
 }
 
 @(test)
@@ -12100,6 +12135,55 @@ main :: proc() -> int {
 	if ti1 == nil || ti1.id != typeid_of(f16) || ti1.size != 2 || n1 != 2 { return 1 }
 	_, ti2, n2 := probe(true)
 	if ti2 == nil || ti2.id != typeid_of(f64) || ti2.size != 8 || n2 != 8 { return 2 }
+	return 42
+}`,
+	},
+	{
+		// Scalar -> complex bit patterns and a foreign data global (M8.175):
+		// every edge value crosses direct vs SSA - 0, -1, min/max, a value
+		// past the f32/f64 mantissa - and an asserted payload address of a
+		// union is used as an lvalue. `environ` is a foreign data symbol: its
+		// address is a GOT slot, not module storage.
+		"scalar_complex_and_foreign_global",
+		`package main
+
+foreign import libc "system:c"
+foreign libc {
+	environ: [^]cstring
+}
+
+U :: union { int, f64 }
+
+cplx_i :: #force_no_inline proc(v: int) -> u128 { return transmute(u128)complex128(v) }
+cplx_u :: #force_no_inline proc(v: u64) -> u128 { return transmute(u128)complex128(v) }
+cplx_f :: #force_no_inline proc(v: f64) -> u128 { return transmute(u128)complex128(v) }
+cplx_f32 :: #force_no_inline proc(v: f32) -> u128 { return transmute(u128)complex128(v) }
+cplx64_i :: #force_no_inline proc(v: int) -> u64 { return transmute(u64)complex64(v) }
+cplx64_f :: #force_no_inline proc(v: f32) -> u64 { return transmute(u64)complex64(v) }
+assert_addr :: #force_no_inline proc(u: ^U) -> int {
+	p := &u.(int)
+	p^ += 1
+	return p^
+}
+
+main :: proc() -> int {
+	if cplx_i(0) != 0 { return 1 }
+	if cplx_i(-1) != u128(0xBFF0000000000000) { return 2 }
+	if cplx_i(min(int)) != u128(0xC3E0000000000000) { return 3 }
+	if cplx_i(max(int)) != u128(0x43E0000000000000) { return 4 }
+	if cplx_i((1 << 53) + 1) != u128(0x4340000000000000) { return 5 }
+	if cplx_u(max(u64)) != u128(0x43F0000000000000) { return 6 }
+	if cplx_u((1 << 63) + 3) != u128(0x43E0000000000000) { return 7 }
+	if cplx_f(-0.0) != u128(0x8000000000000000) { return 8 }
+	if cplx_f32(0.1) != u128(0x3FB99999A0000000) { return 9 }
+	if cplx64_i(-1) != 0xBF800000 { return 10 }
+	if cplx64_f(0.1) != 0x3DCCCCCD { return 11 }
+	u: U = 41
+	if assert_addr(&u) != 42 { return 12 }
+	v: U = 2.5
+	if p := &v.(f64); p^ != 2.5 { return 13 }
+	e := environ
+	if uintptr(e) == 0 || e[0] == nil { return 14 }
 	return 42
 }`,
 	},
