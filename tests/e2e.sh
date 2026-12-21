@@ -22484,6 +22484,52 @@ main :: proc() {
 	if f(string, "a") != "a" { os.exit(1) }
 }'
 
+# A second written `$T` in the same procedure declaration redeclares the
+# polymorphic parameter (the reference rejects it); a bare reference `T` is
+# not a declaration and stays legal.
+expect_reject poly_param_redeclared "Redeclaration of 'T' in this scope" 'package main
+
+f :: proc(x: $T, y: $T) {}
+
+main :: proc() {}'
+
+expect_reject poly_param_redeclared_named "Redeclaration of 'T' in this scope" 'package main
+
+f :: proc($T: typeid, x: $T) {}
+
+main :: proc() {}'
+
+expect_reject poly_param_redeclared_array_len "Redeclaration of 'N' in this scope" 'package main
+
+f :: proc(x: [$N]int, y: [$N]int) {}
+
+main :: proc() {}'
+
+expect_reject poly_param_redeclared_struct "Redeclaration of 'T' in this scope" 'package main
+
+S :: struct($T: typeid, $T: typeid) { x: T }
+
+main :: proc() {}'
+
+expect_reject poly_param_redeclared_nested_instantiated "Redeclaration of 'U' in this scope" 'package main
+
+outer :: proc($T: typeid) {
+	f :: proc($U: typeid, $U: typeid) {}
+}
+
+main :: proc() { outer(int) }'
+
+build_and_run poly_param_bare_reference_valid 0 'package main
+
+import "core:os"
+
+f :: proc(x: $T, y: T) -> T { return y }
+
+main :: proc() {
+	if f(int(1), 7) != 7 { os.exit(1) }
+	if f(string("a"), "b") != "b" { os.exit(1) }
+}'
+
 # A global constant whose initializer is a failing generic instantiation must
 # report the instantiation error: alias candidates are resolved speculatively,
 # and the discarded diagnostics used to leave the constant silently dropped

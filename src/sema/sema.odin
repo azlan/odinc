@@ -14293,6 +14293,10 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	tmpl := &c.templates^[tidx]
 	decl := tmpl.decl
 	tt := &c.program.types
+	// The reference checks nested declarations inside a generic body when
+	// the enclosing template is instantiated (duplicate polymorphic
+	// parameters report there, not while the template is unspecialized).
+	check_nested_poly_redecls_for_decl(c, decl)
 	// Build mangled name: decl.name + "$" + serial
 	serial := len(c.instantiations^) if c.instantiations != nil else 0
 	name_buf := make([dynamic]u8, 0, len(decl.name) + 8)
@@ -20475,6 +20479,204 @@ type_expr_has_polymorphic :: proc(te: ^ast.Type_Expr) -> bool {
 		}
 	}
 	return false
+}
+
+// Polymorphic parameter redeclaration: every written `$Name` in a procedure
+// declaration's parameter types (including nested procedure types and array
+// lengths) declares that polymorphic parameter, and the reference rejects a
+// second written occurrence in the same declaration (`proc(x: $T, y: $T)`).
+// Bare references (`y: T`) are not declarations.
+@(private)
+poly_redecl_add :: proc(diags: ^diag.List, seen: ^map[string]bool, name: string, pos: int) -> bool {
+	if name == "" {
+		return false
+	}
+	if seen[name] {
+		diag.add(diags, pos, "Redeclaration of '%s' in this scope", name)
+		return true
+	}
+	seen[name] = true
+	return false
+}
+
+@(private)
+poly_redecl_walk_te :: proc(diags: ^diag.List, te: ^ast.Type_Expr, seen: ^map[string]bool) -> bool {
+	if te == nil {
+		return false
+	}
+	found := false
+	if te.kind == .Polymorphic && te.poly_ident_pos > 0 {
+		if poly_redecl_add(diags, seen, te.name, te.poly_ident_pos) {
+			found = true
+		}
+	}
+	if len(te.array_len_name) > 1 && te.array_len_name[0] == '$' {
+		pos_n := te.poly_ident_pos if te.poly_ident_pos > 0 else te.pos
+		if poly_redecl_add(diags, seen, te.array_len_name[1:], pos_n) {
+			found = true
+		}
+	}
+	if len(te.mat_cols_name) > 1 && te.mat_cols_name[0] == '$' {
+		pos_n := te.poly_ident_pos if te.poly_ident_pos > 0 else te.pos
+		if poly_redecl_add(diags, seen, te.mat_cols_name[1:], pos_n) {
+			found = true
+		}
+	}
+	if te.kind == .Bit_Set && len(te.bitset_underlying) > 1 && te.bitset_underlying[0] == '$' {
+		pos_n := te.poly_ident_pos if te.poly_ident_pos > 0 else te.pos
+		if poly_redecl_add(diags, seen, te.bitset_underlying[1:], pos_n) {
+			found = true
+		}
+	}
+	for &pr in te.proc_params {
+		if len(pr.name) > 1 && pr.name[0] == '$' {
+			if poly_redecl_add(diags, seen, pr.name[1:], pr.name_pos) {
+				found = true
+			}
+		}
+		if poly_redecl_walk_te(diags, pr.type_expr, seen) {
+			found = true
+		}
+	}
+	for &pr in te.proc_returns {
+		if poly_redecl_walk_te(diags, pr.type_expr, seen) {
+			found = true
+		}
+	}
+	if poly_redecl_walk_te(diags, te.elem, seen) {
+		found = true
+	}
+	if poly_redecl_walk_te(diags, te.key_elem, seen) {
+		found = true
+	}
+	if poly_redecl_walk_te(diags, te.anon_bit_backing, seen) {
+		found = true
+	}
+	if poly_redecl_walk_te(diags, te.array_index_type, seen) {
+		found = true
+	}
+	if poly_redecl_walk_te(diags, te.bitset_underlying_te, seen) {
+		found = true
+	}
+	for ta in te.type_args {
+		if poly_redecl_walk_te(diags, ta, seen) {
+			found = true
+		}
+	}
+	for &fld in te.anon_fields {
+		if poly_redecl_walk_te(diags, fld.type_expr, seen) {
+			found = true
+		}
+	}
+	for tv in te.anon_variants {
+		if poly_redecl_walk_te(diags, tv, seen) {
+			found = true
+		}
+	}
+	return found
+}
+
+// proc_check_poly_redecl diagnoses duplicate written polymorphic parameter
+// declarations in a procedure's parameter list (`proc(x: $T, y: $T)`,
+// `proc($T: typeid, x: $T)`, `proc(x: [$N]int, y: [$N]int)`). Return types
+// are not declarations: a written `$T` there is diagnosed separately.
+@(private)
+poly_names_first_duplicate :: proc(names: []string) -> string {
+	if len(names) < 2 {
+		return ""
+	}
+	for i in 0 ..< len(names) {
+		for j in 0 ..< i {
+			if names[j] == names[i] {
+				return names[i]
+			}
+		}
+	}
+	return ""
+}
+
+@(private)
+proc_check_poly_redecl :: proc(diags: ^diag.List, apd: ^ast.Proc) -> bool {
+	seen := make(map[string]bool, len(apd.poly_names) + 2)
+	defer delete(seen)
+	found := false
+	for &p in apd.params {
+		if len(p.name) > 1 && p.name[0] == '$' {
+			if poly_redecl_add(diags, &seen, p.name[1:], p.name_pos) {
+				found = true
+			}
+		}
+		if poly_redecl_walk_te(diags, p.type_expr, &seen) {
+			found = true
+		}
+	}
+	return found
+}
+
+// proc_inside_template_decl reports whether a nested procedure declaration is
+// lexically inside a procedure that is itself a generic template. The
+// reference defers checking such a nested declaration until the enclosing
+// template is instantiated.
+@(private)
+proc_inside_template_decl :: proc(file: ^ast.File, apd_index: int) -> bool {
+	if file == nil || apd_index < 0 || apd_index >= len(file.procs) {
+		return false
+	}
+	apd := &file.procs[apd_index]
+	if apd.parent_proc_name == "" {
+		return false
+	}
+	enc := enclosing_proc_index(file, apd.pos, pkg_number(apd.name), apd_index)
+	for depth in 0 ..< 32 {
+		if enc < 0 {
+			return false
+		}
+		e := &file.procs[enc]
+		if len(e.poly_names) > 0 || len(e.enclosing_poly_names) > 0 {
+			return true
+		}
+		if e.parent_proc_name == "" {
+			return false
+		}
+		enc = enclosing_proc_index(file, e.pos, pkg_number(e.name), enc)
+	}
+	return false
+}
+
+@(private)
+check_nested_poly_redecls_for_decl :: proc(c: ^Checker, decl: ^ast.Proc) {
+	file := c.ast_file
+	if file == nil || decl == nil {
+		return
+	}
+	decl_index := -1
+	for &p, i in file.procs {
+		if &p == decl {
+			decl_index = i
+			break
+		}
+	}
+	if decl_index < 0 {
+		return
+	}
+	for &apd, ai in file.procs {
+		if ai == decl_index || apd.parent_proc_name == "" {
+			continue
+		}
+		if apd.source_id != 0 && decl.source_id != 0 && apd.source_id != decl.source_id {
+			continue
+		}
+		if apd.pos < decl.pos || apd.pos >= decl.end_pos {
+			continue
+		}
+		enc := enclosing_proc_index(file, apd.pos, pkg_number(apd.name), ai)
+		if enc != decl_index {
+			continue
+		}
+		if proc_check_poly_redecl(c.diags, &apd) {
+			c.ok = false
+		}
+	}
 }
 
 @(private)
@@ -46468,6 +46670,10 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			}
 		}
 		if len(sd.poly_names) > 0 {
+			if dup_pn := poly_names_first_duplicate(sd.poly_names); dup_pn != "" {
+				diag.add(diags, sd.name_pos, "Redeclaration of '%s' in this scope", dup_pn)
+				valid = false
+			}
 			if !check_poly_type_param_defaults(diags, sd.poly_constraints, sd.poly_defaults) {
 				valid = false
 			}
@@ -46497,6 +46703,10 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			}
 		}
 		if len(ud.poly_names) > 0 {
+			if dup_pn := poly_names_first_duplicate(ud.poly_names); dup_pn != "" {
+				diag.add(diags, ud.name_pos, "Redeclaration of '%s' in this scope", dup_pn)
+				valid = false
+			}
 			// A #no_nil template is checked at declaration like the reference:
 			// its declared variants must number at least two (a polymorphic
 			// variant counts).
@@ -47705,6 +47915,14 @@ types.add_alias(&program.types, cd.name, tid)
 	for &apd, apd_index in file.procs {
 		if apd.name == "main" {
 			has_main = true
+		}
+		// Duplicate written `$T` declarations in a procedure signature are
+		// rejected at declaration time; nested declarations inside an
+		// uninstantiated generic procedure are checked when it instantiates.
+		if !proc_inside_template_decl(file, apd_index) {
+			if proc_check_poly_redecl(diags, &apd) {
+				valid = false
+			}
 		}
 		// A written `$Name` in a return type is rejected at declaration time
 		// by the reference checker (the return must use the bare parameter
