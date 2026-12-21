@@ -6888,7 +6888,7 @@ same program. The unit-test checker has no import loader, so `type_hasher_proc`
 differential is the corpus coverage. Validation: `src/ir` 38/38,
 `src/backend/x64` 89/89.
 
-## M8.138 fallback census and the scalar sqrt op
+## M8.137 fallback census and the scalar sqrt op
 
 **Census method.** The direct-built `bin/odinc` (rebuilt at `707b857` + this
 milestone's commits) compiled five programs with `-backend:ssa` and
@@ -7016,7 +7016,7 @@ with this milestone's LLVM diff stashed - and unrelated.
    is lowered too (M8.119), including the `type_info_base`/`type_info_core`/
    `typeid_base`/`typeid_core` helpers. Everything on the old list -
    or-else (all operand forms), runtime type info lookup, `append` growth
-   through the allocator, atomics, scalar sqrt (M8.138), `for` over
+   through the allocator, atomics, scalar sqrt (M8.137), `for` over
    strings, `component`, the C-varargs family and the machine-state
    builtins - is lowered and covered by SSA e2e cases.
 4. The SSA-built compiler needs about twice the default stack to compile
@@ -7036,7 +7036,7 @@ with this milestone's LLVM diff stashed - and unrelated.
    variants of realistic loops (core:slice sort, single-invariant-op and
    invariant-load loops) show 0-7% headroom and sort's hot loops contain
    no invariant arithmetic, so no LICM was added.
-7. Fallback census (M8.138): of 831 emitted fallbacks across five
+7. Fallback census (M8.137): of 831 emitted fallbacks across five
    programs, 775 are structural procedure-kind leaves (foreign/asm/stub/
    builtin-wrapper). The remaining tractable-shaped declines, in order:
    2-word float conversions (16 emitted; needs the direct emitter's exact
