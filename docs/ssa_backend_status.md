@@ -8608,3 +8608,77 @@ across oracle, direct and SSA in every repro):
   PAIR case `multi_return_type_info` (the rawptr -> ^Type_Info slot retype
   as a whole program).
 - Suites: `src/ir` 47/47 with `ODINC_BIN` set, `src/backend/x64` 114/114.
+
+## M8.158 Unaligned_Store lowers to Store/Blit (OLS census 7 -&gt; 0)
+
+**Outcome.** `intrinsics.unaligned_store` (and the `volatile_store` /
+`non_temporal_store` aliases sema folds into the same checked kind)
+now SSA-emits instead of declining with `unsupported expression:
+Unaligned_Store`. The OLS fallback census count for that reason goes
+7 -&gt; 0: the M8.154 build now SSA-emits `_encode_u16_exact`,
+`_encode_u32_exact` and `_encode_f16` (core:encoding/cbor via
+core:encoding/endian), the full OLS build still completes under
+`-backend:ssa`, and the binary prints `ols version dev`.
+
+**Root cause.** The checked `.Unaligned_Store` node had no case in
+`lower_expr` (and no IR op exists for it), so every procedure using
+the intrinsic declined at lowering, before selection ever saw it.
+
+**Fix** (`src/ir/lower.odin`, `lower_unaligned_store`). The direct
+emitter (`module_emit.odin` `.Unaligned_Store`) evaluates the
+destination, evaluates the value into a temp object (with the usual
+endian/float/bit-set stores), then copies `size_of(value)` bytes with
+`emit_copy_bytes`: 16-byte movups chunks, 8-byte plain word moves, a
+byte tail. An audit of the SSA encoder showed its Store/Blit forms
+are already exactly those moves and never assume alignment: Vec128
+stores are `movups_m128_xmm` (`ssa_encode.odin` .Store), scalars are
+plain `mov`/`movss`/`movsd`, pairs are two word stores via
+`sel_pair_store`, and `sel_blit` expands to movups chunks + word/byte
+tail (one `rep movsb` above 512 B), byte-identical in structure to
+`emit_copy_bytes`. So no new IR or MIR op is needed - a new op would
+only churn verify/simplify/mem2reg/interp/dump for no semantic gain.
+Lowering therefore maps to the existing forms, preserving the direct
+emitter's evaluation order (destination, then value):
+
+- non-memory values: a plain `store` at the value's type (endian
+  distinct types keep their byte swap in the encoder, exactly like a
+  plain assignment);
+- memory-class values: `alloca` temp + two blits, mirroring the
+  direct emitter's staging so a destination aliasing the source
+  object snapshots the value instead of smearing a forward copy;
+- the destination is bitcast to `^value_type` when needed (the
+  verifier requires pointee == stored type; the direct emitter
+  copies `size_of(value)` bytes regardless of the destination's
+  element type).
+
+Widths covered: 1/2/4/8-byte integers (including endian-distinct
+u16le/u32be), bool, f16/f32/f64, pointer/typeid words, complex64,
+Vec128 (movups at any offset), 2-word pairs (complex128, wide bit
+sets), and memory-class aggregates of any size including odd sizes
+([3]u8 byte tail, [2]u64, 32-byte wide SIMD). Declined precisely
+(falls back to direct): zero-size or Invalid-class value types.
+
+**Direct-emitter divergence found (not fixed here).** For u128/i128
+values the direct emitter's unaligned-store path drops the high
+word (high 8 bytes store as ~0); the oracle and the SSA pair store
+agree on the correct bytes. SSA keeps the (oracle-correct) pair
+handling; the direct bug is left for its owner. The PAIR case below
+uses complex128 (Pair_Float) to stay a true direct==SSA comparison.
+
+**Evidence.** Minimized repro (u32 at offset 1, #simd[16]u8 at
+offset 3, [3]u8 at offset 21): before, all three probes declined
+with `unsupported expression: Unaligned_Store`; after, all emit and
+direct/SSA/oracle outputs are identical. New PAIR case
+`unaligned_store_widths` in `src/ir/lower_test.odin`: a 16-byte
+vector store at every offset 1..15, scalar widths 1/2/4/8 at odd
+offsets, f32/f64 bit patterns, u32be/u16le through a mismatched
+pointer, complex128 + complex64 pairs, [3]u8 / [2]u64 / 32-byte SIMD
+aggregates, a one-word bit set, and an aliasing aggregate snapshot;
+all six probes verified SSA-emitted (non-vacuous) and exit 42 under
+direct, SSA linear/spill and passes on/off. OLS rebuild census:
+`Unaligned_Store` failures 7 -&gt; 0, named procs SSA-emitted.
+Suites under flock (`ODIN_ROOT=/home/yuzer/code/Odin
+ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`): `odin test src/ir`
+with `ODINC_BIN=$PWD/bin/odinc` 47/47; `odin test src/backend/x64`
+114/114. No selection/encoding change was needed (see audit above);
+the diff is the lowering case, the PAIR case and this entry.
