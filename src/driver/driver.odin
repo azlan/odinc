@@ -607,8 +607,14 @@ check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.Fil
 	if v, ok := os.lookup_env("ODINC_DEBUG_FULL_CHECK", context.allocator); ok && v != "" && v != "0" {
 		reachable_only = false
 	}
+	// The entry package is always checked whole (like the reference):
+	// imported packages stay reachable-only, but a dead procedure of the
+	// package being checked must not hide its diagnostics. With
+	// ODINC_DEBUG_FULL_CHECK the reachable_only=false path above already
+	// checks everything, entry included.
+	full_entry_package := true
 
-	program, checked_ok := sema.check(ast_file, diags, reachable_only, show_timings, skip_stdlib_bodies, validated_stdlib, &checked_stdlib, iface_ptr)
+	program, checked_ok := sema.check(ast_file, diags, reachable_only, show_timings, skip_stdlib_bodies, validated_stdlib, &checked_stdlib, iface_ptr, false, nil, full_entry_package)
 	if !checked_ok {
 		// A failure with interfaces in play may be missing interface data
 		// (abandoned import, uncovered declaration) or a conflict between
@@ -1388,10 +1394,15 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		}
 	}
 	if !session_warm {
+		// Builds check the entry package whole, exactly like `check` above:
+		// reachable-only pruning applies to imported packages only. (The
+		// build path has never honored ODINC_DEBUG_FULL_CHECK; that knob
+		// keeps its check-only meaning.)
+		full_entry_package := true
 		if cache_on && inc_state != nil {
-			program, checked_ok = sema.check_with_session(ast_file, &diags, true, show_timings, &inc_state.session, pkg_emit_on, iface_ptr, extra_reach)
+			program, checked_ok = sema.check_with_session(ast_file, &diags, true, show_timings, &inc_state.session, pkg_emit_on, iface_ptr, extra_reach, full_entry_package)
 		} else {
-			program, checked_ok = sema.check(ast_file, &diags, true, show_timings, false, nil, nil, iface_ptr, pkg_emit_on, extra_reach)
+			program, checked_ok = sema.check(ast_file, &diags, true, show_timings, false, nil, nil, iface_ptr, pkg_emit_on, extra_reach, full_entry_package)
 		}
 	}
 	if show_timings && !session_warm {

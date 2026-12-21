@@ -16509,6 +16509,17 @@ pkg_number :: proc(name: string) -> int #no_bounds_check {
 	return v
 }
 
+// is_entry_package_name reports whether a flattened declaration name belongs
+// to the entry package (package 0, the package being compiled). Its names
+// carry no "__pkgN$" prefix: public and package-private names are bare,
+// file-private ones carry "$fileN" and universe-shadowing ones "$main0", so
+// pkg_number is -1 (or 0 for the legacy "__pkg0$" spelling). Imported
+// packages are numbered >= 1.
+@(private)
+is_entry_package_name :: proc(name: string) -> bool #no_bounds_check {
+	return pkg_number(name) <= 0
+}
+
 // Nested declarations are package-private: a name from another package can
 // never be referenced from this procedure's body.
 @(private)
@@ -42662,7 +42673,7 @@ ast_reach_stmt :: proc(r: ^Ast_Reach, st: ^ast.Stmt) {
 }
 
 @(private)
-compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_validated: map[string]bool = nil, diags: ^diag.List = nil, extra_reach: []string = nil) -> []bool #no_bounds_check {
+compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_validated: map[string]bool = nil, diags: ^diag.List = nil, extra_reach: []string = nil, full_entry_package: bool = false) -> []bool #no_bounds_check {
 	n := len(file.procs)
 	r := Ast_Reach{
 		file = file,
@@ -42785,7 +42796,12 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 				seed_ctx = true
 			}
 		}
-		if !is_template[i] && (apd.name == "main" || apd.is_init || apd.is_fini || seed_ctx || (apd.is_export && apd.parent_proc_name == "")) {
+		// With full_entry_package the entry package is checked whole, like
+		// the reference: every top-level entry procedure is a root (its
+		// callees become reachable through the walk below). Nested
+		// procedures are reached through their enclosing procedure's body.
+		seed_entry := full_entry_package && apd.parent_proc_name == "" && is_entry_package_name(apd.name)
+		if !is_template[i] && (seed_entry || apd.name == "main" || apd.is_init || apd.is_fini || seed_ctx || (apd.is_export && apd.parent_proc_name == "")) {
 			if !r.needed[i] {
 				r.needed[i] = true
 				append_fast(&r.work, i)
@@ -43751,6 +43767,11 @@ Session :: struct {
 	proc_groups: [dynamic]Proc_Group_Info,
 	proc_index_of_apd: []int,
 	reachable_only: bool,
+	// Whether the producing check seeded every top-level entry-package
+	// procedure (full_entry_package). A session without it (and with
+	// reachable_only set) never checked dead entry procedures, so it must
+	// not be resumed as if it had.
+	full_entry_package: bool,
 }
 
 // Package_Interfaces holds prechecked package interfaces keyed by flattened
@@ -43869,12 +43890,17 @@ append_global_init_targets :: proc(program: ^checked.Program, pending: ^[dynamic
 	return ok
 }
 
-check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false, extra_reach: []string = nil) -> (program: checked.Program, ok: bool) {
-	return check_impl(file, diags, reachable_only, show_timings, nil, skip_imported_bodies, validated_stdlib, checked_stdlib_out, interfaces, capture_insts, extra_reach)
+// full_entry_package (default off so internal/tools callers keep the
+// demand-driven check) makes the entry package check whole: every top-level
+// procedure of the package being compiled is checked even when nothing
+// reaches it, matching the reference compiler. Imported packages stay
+// reachable-only. The driver passes it for every user build and check.
+check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false, extra_reach: []string = nil, full_entry_package: bool = false) -> (program: checked.Program, ok: bool) {
+	return check_impl(file, diags, reachable_only, show_timings, nil, skip_imported_bodies, validated_stdlib, checked_stdlib_out, interfaces, capture_insts, extra_reach, full_entry_package)
 }
 
-check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool, show_timings: bool, session: ^Session, capture_insts: bool = false, interfaces: ^Package_Interfaces = nil, extra_reach: []string = nil) -> (program: checked.Program, ok: bool) {
-	return check_impl(file, diags, reachable_only, show_timings, session, false, nil, nil, interfaces, capture_insts, extra_reach)
+check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool, show_timings: bool, session: ^Session, capture_insts: bool = false, interfaces: ^Package_Interfaces = nil, extra_reach: []string = nil, full_entry_package: bool = false) -> (program: checked.Program, ok: bool) {
+	return check_impl(file, diags, reachable_only, show_timings, session, false, nil, nil, interfaces, capture_insts, extra_reach, full_entry_package)
 }
 
 // enclosing_proc_index returns the innermost procedure of `file` whose source
@@ -44356,7 +44382,7 @@ resolve_asm_body_consts :: proc(c: ^Checker, proc_index: int, ast_index: int, bo
 }
 
 @(private)
-check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false, extra_reach: []string = nil) -> (program: checked.Program, ok: bool) #no_bounds_check {
+check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false, extra_reach: []string = nil, full_entry_package: bool = false) -> (program: checked.Program, ok: bool) #no_bounds_check {
 	saved_active_file := active_ast_file
 	active_ast_file = file
 	defer active_ast_file = saved_active_file
@@ -45989,7 +46015,7 @@ types.add_alias(&program.types, cd.name, tid)
 	}
 	ast_needed: []bool
 	if reachable_only {
-		ast_needed = compute_ast_reachable(file, is_template, validated_stdlib if skip_imported_bodies else nil, diags, extra_reach)
+		ast_needed = compute_ast_reachable(file, is_template, validated_stdlib if skip_imported_bodies else nil, diags, extra_reach, full_entry_package)
 		// A nil result signals a deferred procedure body that failed to parse
 		// or lower (its diagnostics are already in `diags`). An empty package
 		// has no procedures to reach and legitimately yields a nil slice.
@@ -47733,7 +47759,13 @@ types.add_alias(&program.types, cd.name, tid)
 		// compute_ast_reachable): their bodies must be checked and emitted
 		// even when no Odin code calls them.
 		seed_runtime_helper := proc_index_of_apd[i_root] >= 0 && runtime_linker_helper(apd_r, runtime_prefix_reach)
-		if !reachable_only || apd_r.name == "main" || apd_r.is_init || apd_r.is_fini || seed_ctx_root || seed_map_root || seed_runtime_helper || (apd_r.is_export && apd_r.parent_proc_name == "") {
+		// full_entry_package seeds the same entry roots compute_ast_reachable
+		// marked needed, so their bodies are checked even when no reachable
+		// procedure calls them. The backends still emit only procedures
+		// reachable from the real roots, so a checked-but-dead entry
+		// procedure contributes no code.
+		seed_entry_root := full_entry_package && apd_r.parent_proc_name == "" && is_entry_package_name(apd_r.name)
+		if !reachable_only || seed_entry_root || apd_r.name == "main" || apd_r.is_init || apd_r.is_fini || seed_ctx_root || seed_map_root || seed_runtime_helper || (apd_r.is_export && apd_r.parent_proc_name == "") {
 			if !reach.needed[i_root] {
 				reach.needed[i_root] = true
 				append_fast(&reach.queue, i_root)
@@ -48234,6 +48266,7 @@ types.add_alias(&program.types, cd.name, tid)
 		session_out.proc_groups = proc_groups
 		session_out.proc_index_of_apd = proc_index_of_apd
 		session_out.reachable_only = reachable_only
+		session_out.full_entry_package = full_entry_package
 		session_out.const_env.tt = &session_out.program.types
 		session_out.const_env.program = &session_out.program
 		session_out.const_env.enums = &session_out.enum_infos
@@ -48371,6 +48404,14 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 		}
 		pi := s.proc_index_of_apd[apd_index]
 		if pi < 0 || pi >= len(s.program.procs) {
+			// A full-entry session checked every top-level entry procedure,
+			// so a missing entry has no checked body to replay: editing it
+			// cannot be served from this session. Fall back to a full check
+			// instead of silently keeping the edit unchecked.
+			if s.full_entry_package && apd.parent_proc_name == "" && is_entry_package_name(apd.name) {
+		if session_io_debug { fmt.eprintfln("recheck fail point 2b") }
+				return false
+			}
 			// Unreachable in the baseline; if it becomes reachable the body
 			// checker will fail to resolve it and trigger a full rebuild.
 			continue

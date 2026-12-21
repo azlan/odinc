@@ -42,13 +42,18 @@ import x64 "../backend/x64"
 SESSION_PERSIST_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'S', 'E', 'S', '1'}
 
 @(private)
-SESSION_PERSIST_VERSION :: u16(2)
+SESSION_PERSIST_VERSION :: u16(3)
 
 // magic(8) + version(2) + flags(2) + slot(16) + payload length(8) +
 // imports(16) + skeleton(16) + type-table fingerprint(8) + main proc count(4)
 // + proc count(4) + global count(4) + type count(4) + raw type-table hash(8)
 // = 100. v2: procedure records in the payload are length-prefixed so a
 // later save can copy unchanged records byte-for-byte (dirty-only delta).
+// v3: the session payload gains the full_entry_package flag. The version
+// bump rejects every entry saved under the old reachable-only entry
+// semantics (dead entry procedures were never checked in them), so a
+// resumed build re-checks from source instead of trusting a stale
+// session that skipped those bodies.
 @(private)
 SESSION_PERSIST_HEADER :: 100
 
@@ -233,6 +238,15 @@ session_persist_import :: proc(e: ^Session_Persist, session: ^sema.Session, file
 	}
 	if !sema.session_import(session, &e.reader, sema.Session_Import_Env{file = file, diags = diags}) {
 		if e.debug { fmt.eprintln("session persist: session import failed") }
+		return false
+	}
+	// The producing check must have covered the whole entry package (the
+	// driver's builds always ask for that): a session that is neither a
+	// full check nor a full-entry check never checked dead entry
+	// procedures, and resuming it would silently keep their diagnostics
+	// hidden.
+	if session.reachable_only && !session.full_entry_package {
+		if e.debug { fmt.eprintln("session persist: session was not checked with the full entry package") }
 		return false
 	}
 	if len(session.program.procs) != e.proc_count || len(session.program.globals) != e.global_count || len(session.program.types.infos) != e.type_count {

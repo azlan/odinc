@@ -135,6 +135,7 @@ tt_data, tt_err := types.export_table(&s.program.types, true)
 		}
 	}
 	persist.put_bool(w, s.reachable_only)
+	persist.put_bool(w, s.full_entry_package)
 	return true
 }
 
@@ -284,6 +285,7 @@ session_import :: proc(s: ^Session, r: ^persist.Reader, env: Session_Import_Env)
 		}
 	}
 	s.reachable_only = persist.get_bool(r)
+	s.full_entry_package = persist.get_bool(r)
 	if !r.ok {
 		if session_io_debug { fmt.eprintln("session import: trailing data") }
 		return false
