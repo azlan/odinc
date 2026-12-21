@@ -5619,10 +5619,11 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		// (ternary), pops and or_* results are pure movement and lower
 		// unchanged. Construction and complex<->complex conversions keep
 		// their existing component-wise helpers (complex_pack /
-		// complex_component handle the f16 halves). Everything that needs
-		// the components themselves - arithmetic, unary ops, literals,
-		// min/max, atomics - declines here with a precise reason instead
-		// of falling through to a path that assumes f32/f64 components.
+		// complex_component handle the f16 halves). Arithmetic and
+		// negation (M8.164) now lower component-wise on the widened f32
+		// halves; literals, min/max, atomics and the remaining unary ops
+		// decline here with a precise reason instead of falling through
+		// to a path that assumes f32/f64 components.
 		#partial switch e.kind {
 		case .Local, .Global, .Deref, .Index, .Field, .Call, .Multi_Result,
 		     .Ternary, .Pop, .Or_Return, .Or_Break, .Or_Continue, .Or_Else,
@@ -5635,12 +5636,21 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				lower_failf(l, "conversion to complex32 from %s", e.left != nil ? types.name_of(l.tt, e.left.type) : "<none>")
 				return INVALID_VALUE
 			}
-		case .Binary, .Overflow_Op, .Fused_Mul_Add:
+		case .Binary:
+			// Arithmetic (M8.164) is modelled in lower_complex32_binary on
+			// the widened f32 components, mirroring the direct emitter's
+			// emit_complex_binary f16 path; comparisons keep their precise
+			// decline in lower_binary.
+		case .Overflow_Op, .Fused_Mul_Add:
 			lower_fail(l, "complex32 arithmetic")
 			return INVALID_VALUE
 		case .Unary:
-			lower_fail(l, "complex32 unary operation")
-			return INVALID_VALUE
+			// Negation (M8.164) flips both f16 sign bits in lower_unary;
+			// every other complex32 unary operation stays declined.
+			if e.unary_op != .Neg {
+				lower_fail(l, "complex32 unary operation")
+				return INVALID_VALUE
+			}
 		case .Int_Literal, .Float_Literal, .Imaginary_Literal:
 			lower_fail(l, "complex32 literal")
 			return INVALID_VALUE
@@ -6075,14 +6085,8 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return pair_hi(&l.b, e.type, x)
 		}
 		if ck == .Complex64 {
-			if types.size_of(l.tt, base) == 4 {
-				// Direct real()/imag() access on a complex32 declines
-				// (M8.140 gate): the f16 halves are only unpacked by the
-				// modelled complex<->complex conversion path.
-				lower_fail(l, "complex32 component access")
-				return INVALID_VALUE
-			}
-			// complex64 is two packed f32 halves.
+			// complex64 is two packed f32 halves; complex32 is two packed
+			// f16 halves (M8.164): the same unpack, at half width.
 			elem := types.elem_of(l.tt, base)
 			esize := types.size_of(l.tt, elem)
 			wty: types.ID = types.size_of(l.tt, base) == 4 ? types.U32 : types.U64
@@ -8825,6 +8829,18 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 	x := x_in
 	#partial switch e.unary_op {
 	case .Neg:
+		if is_complex32_type(l.tt, e.type) {
+			// Negating a complex32 flips both f16 sign bits (M8.164),
+			// exactly like the oracle and the scalar f16 negation above:
+			// NaN payloads and signed zeros ride along unchanged. (The
+			// direct emitter's complex negation path flips only the
+			// packed word's top bit for complex32 - see the M8.164 note
+			// in docs/ssa_backend_status.md.)
+			elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, e.type))
+			re := f16_flip_sign(l, elem, complex_component(l, x_in, e.type, 0))
+			im := f16_flip_sign(l, elem, complex_component(l, x_in, e.type, 1))
+			return complex_pack(l, e.type, re, im)
+		}
 		if types.kind_of(l.tt, resolve_distinct_type(l.tt, e.type)) == .Matrix {
 			return lower_matrix_neg(l, e.type, x_in)
 		}
@@ -8938,6 +8954,13 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 		}
 		return unary(&l.b, .Byte_Swap, e.type, x)
 	case .Abs:
+		if is_complex32_type(l.tt, e.left.type) {
+			// The complex magnitude is the direct emitter's scaled-hypot
+			// sequence (M8.164): not modelled yet, and declined precisely
+			// instead of falling into the scalar abs path.
+			lower_fail(l, "complex32 abs")
+			return INVALID_VALUE
+		}
 		x = coerce_operand(l, x, e.type)
 		if l.failed {
 			return INVALID_VALUE
@@ -9735,11 +9758,14 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		return lower_f16_binary(l, op, operand_type, type_id, x_in, y_in)
 	}
 	if is_complex32_type(l.tt, operand_type) {
-		// Arithmetic on complex32 declines here too: the .Binary entry gate
-		// cannot see compound assignments, which arrive through
-		// lower_compound. Comparisons fall through to the precise
-		// Complex64 comparison decline below.
+		// Complex32 arithmetic (M8.164) widens the f16 halves to f32 and
+		// runs the direct emitter's complex64 formulas there (compound
+		// assignments arrive here too, through lower_compound).
+		// Comparisons fall through to the precise Complex64 comparison
+		// decline below.
 		#partial switch op {
+		case .Add, .Sub, .Mul, .Quo:
+			return lower_complex32_binary(l, op, operand_type, type_id, x_in, y_in)
 		case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 		case:
 			lower_fail(l, "complex32 arithmetic")
@@ -9892,7 +9918,7 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 	if k == .Complex64 && (op == .Add || op == .Sub) {
 		// A complex64 is two packed f32 halves (real low): add them as
 		// floats, not as the integer word they are stored in. (complex32
-		// arithmetic declines at the top of this procedure.)
+		// arithmetic is handled at the top of this procedure.)
 		elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, operand_type))
 		word := op == .Add ? Inst_Kind.FAdd : Inst_Kind.FSub
 		re := complex_component_op(l, word, elem, complex_component(l, x, operand_type, 0), complex_component(l, y, operand_type, 0))
@@ -13593,6 +13619,86 @@ complex_component_op :: proc(l: ^Lowerer, word: Inst_Kind, elem: types.ID, a, b:
 		return convert(&l.b, .FPTrunc, elem, r)
 	}
 	return binary(&l.b, word, types.F32, a, b)
+}
+
+// f16_flip_sign flips one half's sign bit, keeping NaN payloads.
+@(private)
+f16_flip_sign :: proc(l: ^Lowerer, elem: types.ID, v: Value_ID) -> Value_ID {
+	bits := convert(&l.b, .Bitcast, types.U16, v)
+	flipped := binary(&l.b, .Xor, types.U16, bits, const_int(&l.b, types.U16, 0x8000))
+	return convert(&l.b, .Bitcast, elem, flipped)
+}
+
+// lower_complex32_binary computes a complex32 operation on the f16 halves
+// (M8.164), following the oracle's per-operation rounding - which the
+// direct emitter's emit_complex_binary f16 path matches for add/sub/div
+// but not for mul (see docs/ssa_backend_status.md):
+//   add/sub: widen to f32 (exact), one f32 op, narrow back - a single
+//     operation either way, identical in both compilers.
+//   mul:     (ar*br - ai*bi, ar*bi + ai*br) with every product, sum and
+//     difference narrowed to f16 (the oracle's scalar f16 ops). The
+//     direct emitter instead keeps the products at f32 precision, so
+//     mul results diverge from the oracle when an intermediate product
+//     overflows f16 or loses low bits that later cancel.
+//   div:     ((ar*br + ai*bi)/d, (ai*br - ar*bi)/d), d = br*br + bi*bi
+//     (the naive formula, not a scaled one), all at f32 precision with
+//     one final narrowing - identical in both compilers on every probed
+//     edge (overflowing/underflowing denominator included).
+// The widening/narrowing IR ops select to the direct emitter's own
+// f16<->f32 bit helpers, so NaN payloads, signed zeros, subnormals and
+// overflow-to-infinity match bit for bit.
+@(private)
+lower_complex32_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: types.ID, x_in, y_in: Value_ID) -> Value_ID {
+	x := coerce_operand(l, x_in, operand_type)
+	y := coerce_operand(l, y_in, operand_type)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, operand_type))
+	ar16 := complex_component(l, x, operand_type, 0)
+	ai16 := complex_component(l, x, operand_type, 1)
+	br16 := complex_component(l, y, operand_type, 0)
+	bi16 := complex_component(l, y, operand_type, 1)
+	if op == .Mul {
+		re_t := complex_component_op(l, .FMul, elem, ar16, br16)
+		im_t := complex_component_op(l, .FMul, elem, ai16, bi16)
+		re := complex_component_op(l, .FSub, elem, re_t, im_t)
+		re_t2 := complex_component_op(l, .FMul, elem, ar16, bi16)
+		im_t2 := complex_component_op(l, .FMul, elem, ai16, br16)
+		im := complex_component_op(l, .FAdd, elem, re_t2, im_t2)
+		return complex_pack(l, type_id, re, im)
+	}
+	ar := convert(&l.b, .FPExt, types.F32, ar16)
+	ai := convert(&l.b, .FPExt, types.F32, ai16)
+	br := convert(&l.b, .FPExt, types.F32, br16)
+	bi := convert(&l.b, .FPExt, types.F32, bi16)
+	re32, im32: Value_ID
+	#partial switch op {
+	case .Add:
+		re32 = binary(&l.b, .FAdd, types.F32, ar, br)
+		im32 = binary(&l.b, .FAdd, types.F32, ai, bi)
+	case .Sub:
+		re32 = binary(&l.b, .FSub, types.F32, ar, br)
+		im32 = binary(&l.b, .FSub, types.F32, ai, bi)
+	case .Quo:
+		den_re := binary(&l.b, .FMul, types.F32, br, br)
+		den_im := binary(&l.b, .FMul, types.F32, bi, bi)
+		den := binary(&l.b, .FAdd, types.F32, den_re, den_im)
+		num_re_t := binary(&l.b, .FMul, types.F32, ar, br)
+		num_re_t2 := binary(&l.b, .FMul, types.F32, ai, bi)
+		num_re := binary(&l.b, .FAdd, types.F32, num_re_t, num_re_t2)
+		num_im_t := binary(&l.b, .FMul, types.F32, ai, br)
+		num_im_t2 := binary(&l.b, .FMul, types.F32, ar, bi)
+		num_im := binary(&l.b, .FSub, types.F32, num_im_t, num_im_t2)
+		re32 = binary(&l.b, .FDiv, types.F32, num_re, den)
+		im32 = binary(&l.b, .FDiv, types.F32, num_im, den)
+	case:
+		lower_fail(l, "complex32 arithmetic")
+		return INVALID_VALUE
+	}
+	re := convert(&l.b, .FPTrunc, elem, re32)
+	im := convert(&l.b, .FPTrunc, elem, im32)
+	return complex_pack(l, type_id, re, im)
 }
 
 // lower_complex_construct builds `complex(re, im)` (and the component form of

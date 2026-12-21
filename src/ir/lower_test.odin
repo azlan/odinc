@@ -198,6 +198,48 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// Complex32 arithmetic (M8.164): add/sub/mul/div on the f16 halves
+		// and real()/imag() extraction, checked by bit pattern. Every
+		// value here agrees oracle == direct == SSA (negation and the
+		// mul cases where the direct emitter's f32 intermediates diverge
+		// from the oracle's per-step f16 narrowing live in
+		// test_interp_complex32_ops / the PAIR case). Bit patterns are
+		// (imag << 16) | real, built by transmute in main.
+		"complex32_arith",
+		`package main
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+main :: proc() -> int {
+	a := mk32(0x3c00, 0x4000) // (2, 1)
+	b := mk32(0xbc00, 0x4000) // (2, -1)
+	if bits32(a + b) != 0x00004400 { return 1 }
+	if bits32(a - b) != 0x40000000 { return 2 }
+	if bits32(a * b) != 0x00004500 { return 3 }
+	if bits32(a / b) != 0x3a6638cd { return 4 }
+	if transmute(u16)real(a) != 0x4000 { return 5 }
+	if transmute(u16)imag(a) != 0x3c00 { return 6 }
+	// NaN imag propagates through add; inf * finite overflows per component.
+	if bits32(mk32(0x7e00, 0x3c00) + mk32(0x3c00, 0x3c00)) != 0x7e004000 { return 7 }
+	if bits32(mk32(0x7c00, 0x0000) * mk32(0x4000, 0x4000)) != 0x7c00fc00 { return 8 }
+	// Subnormal halves: min subnormal doubled, min normal times 1.
+	if bits32(mk32(0x0001, 0x0001) + mk32(0x0001, 0x0001)) != 0x00020002 { return 9 }
+	if bits32(mk32(0x0000, 0x0001) * mk32(0x0000, 0x3c00)) != 0x00000001 { return 10 }
+	// Overflow to infinity in mul; quotient back into range in div.
+	if bits32(mk32(0x7bff, 0x7bff) / mk32(0x4000, 0x4000)) != 0x000077ff { return 11 }
+	if bits32(mk32(0x0001, 0x0001) / mk32(0x7bff, 0x7bff)) != 0x00000000 { return 12 }
+	// Signed zeros: (-0) + (+0) is +0, (-0) - (+0) is -0, 0/0 is NaN.
+	if bits32(mk32(0x8000, 0x8000) + mk32(0x0000, 0x0000)) != 0x00000000 { return 13 }
+	if bits32(mk32(0x8000, 0x8000) - mk32(0x0000, 0x0000)) != 0x80008000 { return 14 }
+	if bits32(mk32(0x0000, 0x0000) / mk32(0x0000, 0x0000)) != 0xfe00fe00 { return 15 }
+	// Tiny divisor: exact quotient at f32 precision, narrowed once.
+	if bits32(mk32(0x0000, 0x3c00) / mk32(0x0400, 0x0400)) != 0xf0007000 { return 16 }
+	// Signaling NaN input quiets through addss and narrows with payload.
+	if bits32(mk32(0x7d55, 0x7c01) + mk32(0x3c00, 0x3c00)) != 0x7f557e01 { return 17 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// Scalar sqrt: the builtin sqrt lowers to the Sqrt IR op (through a
 		// parameter, so constant folding cannot bypass it); an int operand
 		// converts to f64 first, and sqrt of a negative is NaN.
@@ -4670,6 +4712,64 @@ main :: proc() -> int {
 	}
 }
 
+// test_interp_complex32_ops covers the complex32 shapes whose oracle
+// values the direct emitter does not reproduce (M8.164), so they cannot
+// join INTERP_CASES (whose compiled-differential harness asserts
+// direct == interpreted == SSA): negation flips both f16 sign bits in
+// the oracle (the direct emitter flips only the packed word's top bit),
+// and mul narrows every intermediate product to f16 in the oracle (the
+// direct emitter keeps them at f32 precision). Expected bit patterns
+// are the oracle's, probed on the shaped values below. Division keeps
+// the shared naive formula (SSA == direct; the oracle's signed-zero
+// imag results diverge - see docs/ssa_backend_status.md).
+@(test)
+test_interp_complex32_ops :: proc(t: ^testing.T) {
+	cases := []struct {
+		name: string,
+		text: string,
+	}{
+		{
+			"complex32_neg_oracle",
+			`package main
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+main :: proc() -> int {
+	a := mk32(0x3c00, 0x4000) // (2, 1)
+	if bits32(-a) != 0xbc00c000 { return 1 }
+	if bits32(-mk32(0x8000, 0x8000)) != 0x00000000 { return 2 }
+	if bits32(-mk32(0xbc00, 0x8000)) != 0x3c000000 { return 3 }
+	if bits32(-mk32(0x7e00, 0x3c00)) != 0xfe00bc00 { return 4 }
+	if transmute(u16)real(-a) != 0xc000 { return 5 }
+	if transmute(u16)imag(-a) != 0xbc00 { return 6 }
+	return 42
+}`,
+		},
+		{
+			"complex32_mul_oracle",
+			`package main
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+main :: proc() -> int {
+	// Products overflow f16 (65504*2) and cancel: the oracle narrows
+	// each product first (inf - inf = NaN), the direct emitter keeps
+	// them at f32 (131008 - 131008 = 0).
+	if bits32(mk32(0x7bff, 0x7bff) * mk32(0x4000, 0x4000)) != 0x7c00fe00 { return 1 }
+	// (1+2^-10)^2 - (1+2^-9)*1: narrowed product rounds the 2^-20 term
+	// away (0), f32 intermediates keep it (min subnormal 0x0010).
+	if bits32(mk32(0x3c02, 0x3c01) * mk32(0x3c00, 0x3c01)) != 0x40020000 { return 2 }
+	return 42
+}`,
+		},
+	}
+	for c in cases {
+		got, ok := interp_source(t, c.name, c.text)
+		if !ok {
+			continue
+		}
+		testing.expectf(t, got & 0xff == 42, "%s: interpreted %d, want 42", c.name, got)
+	}
+}
+
 // #run is executed by the constant-expression interpreter during checking.
 // These programs compute `runtime_call - #run_call`, so the IR interpreter's
 // exit value is 0 only when the compile-time value equals the value the IR
@@ -4759,40 +4859,18 @@ main :: proc() -> int {
 			"f16",
 		},
 		{
-			// complex32 arithmetic declines at the M8.142 gate with its own
-			// reason, even though the f16 halves could be unpacked.
-			"complex32_add",
+			// Complex32 arithmetic, negation and component access lowered
+			// in M8.164; the magnitude (abs) stays declined with its own
+			// reason (the direct emitter's scaled-hypot sequence is not
+			// modelled).
+			"complex32_abs",
 			`package main
 main :: proc() -> int {
 	a: complex32
-	b := a + a
-	_ = b
-	return 0
+	b := abs(a)
+	return int(b)
 }`,
-			"complex32 arithmetic",
-		},
-		{
-			"complex32_neg",
-			`package main
-main :: proc() -> int {
-	a: complex32
-	b := -a
-	_ = b
-	return 0
-}`,
-			"complex32 unary operation",
-		},
-		{
-			// Direct component access on complex32 declines; only the
-			// modelled complex<->complex conversion unpacks the halves.
-			"complex32_component",
-			`package main
-main :: proc() -> int {
-	a: complex32
-	r := real(a)
-	return int(r)
-}`,
-			"complex32 component access",
+			"complex32 abs",
 		},
 		{
 			// Comparison needs the components: the Complex64 comparison
@@ -9657,6 +9735,46 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Complex32 arithmetic (M8.164): add/sub/mul/div, negation and
+		// real()/imag() on the f16 halves, verified by bit pattern
+		// inside one #force_no_inline probe (the compiled shapes the
+		// movement case above proves). SSA-only: the direct emitter
+		// diverges from the oracle on negation (flips only the imag
+		// sign bit) and on mul intermediates that overflow or round
+		// at f16 (kept at f32 there); listed in PAIR_SSA_ONLY.
+		"complex32_arith_pair",
+		`package main
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+
+probe :: #force_no_inline proc() -> int {
+	a := mk32(0x3c00, 0x4000) // (2, 1)
+	b := mk32(0xbc00, 0x4000) // (2, -1)
+	if bits32(a + b) != 0x00004400 { return 1 }
+	if bits32(a - b) != 0x40000000 { return 2 }
+	if bits32(a * b) != 0x00004500 { return 3 }
+	if bits32(a / b) != 0x3a6638cd { return 4 }
+	if bits32(-a) != 0xbc00c000 { return 5 }
+	if bits32(-mk32(0x8000, 0x8000)) != 0x00000000 { return 6 }
+	if bits32(mk32(0x7bff, 0x7bff) * mk32(0x4000, 0x4000)) != 0x7c00fe00 { return 7 }
+	if bits32(mk32(0x3c02, 0x3c01) * mk32(0x3c00, 0x3c01)) != 0x40020000 { return 8 }
+	if transmute(u16)real(a) != 0x4000 { return 9 }
+	if transmute(u16)imag(a) != 0x3c00 { return 10 }
+	if bits32(mk32(0x0000, 0x3c00) / mk32(0x0400, 0x0400)) != 0xf0007000 { return 11 }
+	if bits32(mk32(0x7e00, 0x3c00) + mk32(0x3c00, 0x3c00)) != 0x7e004000 { return 12 }
+	// Distinct-type arithmetic rides the same lowering.
+	C32 :: distinct complex32
+	d := C32(a)
+	if bits32(complex32(d + d)) != 0x40004400 { return 13 }
+	return 0
+}
+
+main :: proc() -> int {
+	if r := probe(); r != 0 { return r }
+	return 42
+}`,
+	},
+	{
 		// Loop-carried split of a 2-word value (M8.137): `acc` is a u128
 		// (Pair_Int) phi live at the loop header, both words are read at the
 		// top of the body and both are rewritten by the update after the
@@ -11015,7 +11133,7 @@ main :: proc() -> int {
 // direct emitter lowers the same link names, restoring the plain
 // direct-equality assertion for it.
 @(private)
-PAIR_SSA_ONLY := []string{"vaes256_intrinsics"}
+PAIR_SSA_ONLY := []string{"vaes256_intrinsics", "complex32_arith_pair"}
 
 @(test)
 test_pair_values_differential :: proc(t: ^testing.T) {
