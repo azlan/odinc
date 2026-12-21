@@ -21351,7 +21351,7 @@ main :: proc() {
 	d := slice.to_dynamic([]int{1, 2})
 	if len(d) != 2 || cap(d) != 2 { fmt.print("wrong-header"); return }
 	fmt.print("ok")
-}
+}'
 # A type argument must satisfy a group member's container constraint: a
 # [dynamic]T does not match `$T/[]$E`, so the [dynamic] member must win even
 # when it is declared later. The constraint used to be bound without being
