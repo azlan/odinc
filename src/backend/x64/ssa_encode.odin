@@ -952,7 +952,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 				}
 			}
 		}
-	case .FNeg:
+	case .FNeg, .Sqrt:
 		xmm = mxmm(.XMM0)
 		gp = mgp(.RAX, .RCX)
 	case .Ext, .Trunc, .Normalize:
@@ -1598,6 +1598,15 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			mov_r64_imm64(e, .RCX, 0x8000_0000_0000_0000)
 			xor_r64_r64(e, .RAX, .RCX)
 			movq_xmm_r64(e, .XMM0, .RAX)
+		}
+		enc_store_xmm(s, inst.dst, .XMM0, is_f32)
+
+	case .Sqrt:
+		enc_load_xmm(s, inst.a, .XMM0, is_f32)
+		if is_f32 {
+			sqrtss_xmm_xmm(e, .XMM0, .XMM0)
+		} else {
+			sqrtsd_xmm_xmm(e, .XMM0, .XMM0)
 		}
 		enc_store_xmm(s, inst.dst, .XMM0, is_f32)
 

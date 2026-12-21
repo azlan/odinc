@@ -841,6 +841,7 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 	case .FMul: sel_bin(s, inst, .FMul)
 	case .FDiv: sel_bin(s, inst, .FDiv)
 	case .FNeg: sel_un(s, inst, .FNeg)
+	case .Sqrt: sel_un(s, inst, .Sqrt)
 
 	case .ICmp:
 		if sel_is_vec(s, args[0]) || sel_is_vec(s, args[1]) {

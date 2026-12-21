@@ -631,6 +631,9 @@ emit_inst :: proc(e: ^Emitter, inst: ^ir.Inst) {
 		write_value(e, args[0])
 		newline(e)
 
+	case .Sqrt:
+		fail(e, "sqrt instructions are not supported yet")
+
 	case .ICmp:
 		write_result(e, inst)
 		fmt.sbprintf(&e.out, "icmp %s ", icmp_text(ir.Cmp_Pred(inst.op)))

@@ -73,7 +73,7 @@ M_Op :: enum u8 {
 	Elem_Ptr, // dst = a + b*size + align
 
 	// Float ALU.
-	FAdd, FSub, FMul, FDiv, FNeg,
+	FAdd, FSub, FMul, FDiv, FNeg, Sqrt,
 
 	// 16-byte SIMD ALU (Vec128 values: one XMM register each). The packed
 	// opcode is derived from `type` (the SIMD type) at encode time.
@@ -298,6 +298,7 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .FMul: return "fmul"
 	case .FDiv: return "fdiv"
 	case .FNeg: return "fneg"
+	case .Sqrt: return "sqrt"
 	case .Vec_Add: return "vec_add"
 	case .Vec_Sub: return "vec_sub"
 	case .Vec_Mul: return "vec_mul"
