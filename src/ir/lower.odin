@@ -169,6 +169,15 @@ Lowerer :: struct {
 	// Entry parameter carrying the incoming context pointer (^Context) when
 	// the procedure ABI passes one; INVALID otherwise.
 	ctx_param: Value_ID,
+	// Types (distinct-resolved) on the current inline deep-equality
+	// expansion path: lower_eq_addr_check pushes each type it expands and
+	// pops it on the way out. A repeat is a cyclic type graph (union ->
+	// struct -> []elem -> elem struct -> the same union) whose inline
+	// expansion has no compile-time base case, so it cuts over to the
+	// per-type equality helper instead of recursing forever. Exceeding
+	// the array depth cuts over the same way, which is always safe.
+	eq_stack: [64]types.ID,
+	eq_depth: int,
 }
 
 @(private)
@@ -9583,7 +9592,7 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 			}
 			lower_failf(l, "comparison of %s values", types.name_of(l.tt, operand_type))
 			return INVALID_VALUE
-		case .Struct, .Array, .Union, .Complex128, .Matrix, .Simd, .Quaternion64, .Quaternion128, .Quaternion256:
+		case .Struct, .Array, .Union, .Complex128, .Matrix, .Simd, .Quaternion64, .Quaternion128, .Quaternion256, .Dynamic:
 			if op == .Eq || op == .Ne {
 				eq := lower_deep_eq(l, operand_type, x, y)
 				return invert_bool_if(l, eq, op == .Ne)
@@ -10204,11 +10213,50 @@ lower_deep_eq :: proc(l: ^Lowerer, ty: types.ID, x, y: Value_ID) -> Value_ID {
 	return phi(&l.b, types.BOOL, []Value_ID{one_b, zero_b}, []Block_ID{success_end, fail_bb})
 }
 
+// lower_eq_helper_check compares two objects at addresses by one call to
+// the per-type equality helper (the Deep_Eq IR op, selected to the direct
+// emitter's ensure_type_equal helper) and branches to fail_bb on a zero
+// result. This is the cut-over for cyclic type graphs, where the inline
+// expansion below would recurse at compile time forever.
+@(private)
+lower_eq_helper_check :: proc(l: ^Lowerer, ty: types.ID, x_addr, y_addr: Value_ID, fail_bb: Block_ID) {
+	eq := deep_eq(&l.b, ty, x_addr, y_addr)
+	ne := icmp(&l.b, .Eq, types.BOOL, eq, const_int(&l.b, types.INT, 0))
+	eq_branch_if_mismatch(l, ne, fail_bb)
+}
+
 // lower_eq_addr_check compares two objects at addresses x_addr / y_addr of
 // type `ty`: aggregate kinds recurse at the addresses, value kinds load both
-// operands and compare the values.
+// operands and compare the values. The type is tracked on the expansion
+// path (eq_stack): a repeat (or the depth cap) cuts over to the per-type
+// equality helper instead of recursing forever on a cyclic type graph.
 @(private)
 lower_eq_addr_check :: proc(l: ^Lowerer, ty: types.ID, x_addr, y_addr: Value_ID, fail_bb: Block_ID) {
+	if l.failed {
+		return
+	}
+	base := resolve_distinct_type(l.tt, ty)
+	cycle := l.eq_depth >= len(l.eq_stack)
+	if !cycle {
+		for i in 0 ..< l.eq_depth {
+			if l.eq_stack[i] == base {
+				cycle = true
+				break
+			}
+		}
+	}
+	if cycle {
+		lower_eq_helper_check(l, base, x_addr, y_addr, fail_bb)
+		return
+	}
+	l.eq_stack[l.eq_depth] = base
+	l.eq_depth += 1
+	lower_eq_addr_check_inner(l, ty, x_addr, y_addr, fail_bb)
+	l.eq_depth -= 1
+}
+
+@(private)
+lower_eq_addr_check_inner :: proc(l: ^Lowerer, ty: types.ID, x_addr, y_addr: Value_ID, fail_bb: Block_ID) {
 	if l.failed {
 		return
 	}
@@ -10574,7 +10622,11 @@ lower_eq_mem_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Value
 	case .Union:
 		lower_eq_union_check(l, base_ty, x_addr, y_addr, fail_bb)
 	case .Dynamic:
-		lower_failf(l, "comparison of %s values", types.name_of(tt, base_ty))
+		// A dynamic array's header words (data pointer, capacity,
+		// allocator) are not its value: compare by contents through the
+		// per-type equality helper, which lengths-checks and walks the
+		// elements (the direct emitter's slice/dynamic helper case).
+		lower_eq_helper_check(l, base_ty, x_addr, y_addr, fail_bb)
 	case:
 		lower_failf(l, "comparison of %s values", types.name_of(tt, base_ty))
 	}

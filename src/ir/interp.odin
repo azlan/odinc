@@ -689,6 +689,12 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return Reg{class = .Int, i = res ? 1 : 0}, true
 	case .Mem_Cmp:
 		return interp_mem_cmp(it, fn, inst, arg(values, args, 0).i, arg(values, args, 1).i, arg(values, args, 2).i, arg(values, args, 3).i)
+	case .Deep_Eq:
+		eq, ok_eq := interp_deep_eq_at(it, types.ID(inst.int_value), arg(values, args, 0).i, arg(values, args, 1).i, 0)
+		if !ok_eq {
+			return {}, false
+		}
+		return Reg{class = .Int, i = eq ? 1 : 0}, true
 	case .Select:
 		cond := arg(values, args, 0)
 		if cond.i != 0 {
@@ -1392,6 +1398,156 @@ interp_mem_cmp :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, a_ptr, b_ptr, a_
 		}
 	}
 	return Reg{class = .Int, i = u64(i64(order))}, true
+}
+
+// interp_bytes_eq compares `size` raw bytes at two interpreter addresses.
+@(private)
+interp_bytes_eq :: proc(it: ^Interp, a, b: u64, size: int) -> (eq: bool, ok: bool) {
+	if size <= 0 {
+		return true, true
+	}
+	n := u64(size)
+	if a > u64(len(it.memory)) || n > u64(len(it.memory)) - a ||
+	   b > u64(len(it.memory)) || n > u64(len(it.memory)) - b {
+		interp_error(it, "invalid memory read in deep_eq (%d bytes)", size)
+		return false, false
+	}
+	ma := it.memory[int(a):int(a) + size]
+	mb := it.memory[int(b):int(b) + size]
+	for i in 0 ..< size {
+		if ma[i] != mb[i] {
+			return false, true
+		}
+	}
+	return true, true
+}
+
+// interp_deep_eq_at evaluates the per-type equality helper's semantics (the
+// backend's ensure_type_equal) on two objects in interpreter memory:
+// field-wise structs (raw bytes for `#simple`/bit-fields), tag plus active
+// variant for unions, length plus element-wise slices/dynamic arrays,
+// content for strings/cstrings, IEEE for f32/f64 lanes, and raw bytes for
+// every scalar kind (pointers compare by identity). Recursion follows the
+// value, so cyclic types terminate on the finite object graph; a depth
+// guard keeps a corrupt cyclic image from spinning.
+@(private)
+interp_deep_eq_at :: proc(it: ^Interp, ty: types.ID, a, b: u64, depth: int) -> (eq: bool, ok: bool) {
+	if depth > 4096 {
+		interp_error(it, "deep_eq recursion too deep")
+		return false, false
+	}
+	tt := it.m.tt
+	base := resolve_distinct_type(tt, ty)
+	kind := types.kind_of(tt, base)
+	size := types.size_of(tt, base)
+	if size <= 0 {
+		return true, true
+	}
+	#partial switch kind {
+	case .F32:
+		av, ok_a := mem_read_int(it, a, 4)
+		bv, ok_b := mem_read_int(it, b, 4)
+		if !ok_a || !ok_b { return false, false }
+		return transmute(f32)u32(av) == transmute(f32)u32(bv), true
+	case .F64:
+		av, ok_a := mem_read_int(it, a, 8)
+		bv, ok_b := mem_read_int(it, b, 8)
+		if !ok_a || !ok_b { return false, false }
+		return transmute(f64)av == transmute(f64)bv, true
+	case .String:
+		dpa, ok_a := mem_read_int(it, a, 8)
+		la, ok_la := mem_read_int(it, a + 8, 8)
+		dpb, ok_b := mem_read_int(it, b, 8)
+		lb, ok_lb := mem_read_int(it, b + 8, 8)
+		if !ok_a || !ok_la || !ok_b || !ok_lb { return false, false }
+		if la != lb { return false, true }
+		unit := 2 if types.info_of(tt, base).string_encoding == 1 else 1
+		return interp_bytes_eq(it, dpa, dpb, int(la) * unit)
+	case .CString:
+		pa, ok_a := mem_read_int(it, a, 8)
+		pb, ok_b := mem_read_int(it, b, 8)
+		if !ok_a || !ok_b { return false, false }
+		if pa == pb { return true, true }
+		if pa == 0 || pb == 0 { return false, true }
+		unit := 2 if types.info_of(tt, base).string_encoding == 1 else 1
+		off: u64
+		for {
+			av, oka := mem_read_int(it, pa + off, unit)
+			bv, okb := mem_read_int(it, pb + off, unit)
+			if !oka || !okb { return false, false }
+			if av != bv { return false, true }
+			if av == 0 { return true, true }
+			off += u64(unit)
+		}
+	case .Slice, .Dynamic:
+		dpa, ok_a := mem_read_int(it, a, 8)
+		la, ok_la := mem_read_int(it, a + 8, 8)
+		dpb, ok_b := mem_read_int(it, b, 8)
+		lb, ok_lb := mem_read_int(it, b + 8, 8)
+		if !ok_a || !ok_la || !ok_b || !ok_lb { return false, false }
+		if la != lb { return false, true }
+		elem := types.elem_of(tt, base)
+		esize := types.size_of(tt, elem)
+		if esize <= 0 { return true, true }
+		for i: u64 = 0; i < la; i += 1 {
+			e, o := interp_deep_eq_at(it, elem, dpa + i * u64(esize), dpb + i * u64(esize), depth + 1)
+			if !o || !e { return e, o }
+		}
+		return true, true
+	case .Array, .Matrix, .Simd:
+		info := types.info_of(tt, base)
+		esize := types.size_of(tt, info.elem)
+		if esize <= 0 { return true, true }
+		for i in 0 ..< info.array_len {
+			e, o := interp_deep_eq_at(it, info.elem, a + u64(i * esize), b + u64(i * esize), depth + 1)
+			if !o || !e { return e, o }
+		}
+		return true, true
+	case .Quaternion64, .Quaternion128, .Quaternion256:
+		elem := types.elem_of(tt, base)
+		esize := types.size_of(tt, elem)
+		if esize <= 0 { return true, true }
+		for i in 0 ..< 4 {
+			e, o := interp_deep_eq_at(it, elem, a + u64(i * esize), b + u64(i * esize), depth + 1)
+			if !o || !e { return e, o }
+		}
+		return true, true
+	case .Complex64, .Complex128:
+		elem := types.elem_of(tt, base)
+		esize := types.size_of(tt, elem)
+		if esize <= 0 { return true, true }
+		for i in 0 ..< 2 {
+			e, o := interp_deep_eq_at(it, elem, a + u64(i * esize), b + u64(i * esize), depth + 1)
+			if !o || !e { return e, o }
+		}
+		return true, true
+	case .Struct:
+		data := types.struct_data(tt, base)
+		if data.is_simple || data.is_bit_field {
+			return interp_bytes_eq(it, a, b, size)
+		}
+		for f in data.fields {
+			if types.size_of(tt, f.type) <= 0 { continue }
+			e, o := interp_deep_eq_at(it, f.type, a + u64(f.offset), b + u64(f.offset), depth + 1)
+			if !o || !e { return e, o }
+		}
+		return true, true
+	case .Union:
+		ud := types.union_data(tt, base)
+		if ud.tag_size == 0 {
+			if len(ud.variants) == 0 { return true, true }
+			return interp_deep_eq_at(it, ud.variants[0], a, b, depth + 1)
+		}
+		ta, ok_a := mem_read_int(it, a + u64(ud.tag_offset), ud.tag_size)
+		tb, ok_b := mem_read_int(it, b + u64(ud.tag_offset), ud.tag_size)
+		if !ok_a || !ok_b { return false, false }
+		if ta != tb { return false, true }
+		if !ud.no_nil && ta == 0 { return true, true }
+		idx := int(ta) if ud.no_nil else int(ta) - 1
+		if idx < 0 || idx >= len(ud.variants) { return false, true }
+		return interp_deep_eq_at(it, ud.variants[idx], a, b, depth + 1)
+	}
+	return interp_bytes_eq(it, a, b, size)
 }
 
 @(private)

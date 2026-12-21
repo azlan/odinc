@@ -3958,6 +3958,45 @@ main :: proc() -> int {
 }`,
 		42,
 	},
+	{
+		// Cyclic type graph (union -> struct -> []struct -> the same union):
+		// the inline deep-equality expansion has no compile-time base case,
+		// so lowering cuts over to the per-type equality helper (Deep_Eq)
+		// on the repeat instead of recursing forever (the SSA twin of the
+		// direct emitter's emit_deep_eq_depth fix). Values compare by
+		// content across different slice backing pointers, and nil unions
+		// and nil-vs-empty slices compare equal. The compiled harness
+		// asserts zero SSA fallbacks, so `probe` really emits natively.
+		"cyclic_union_deep_equal",
+		`package main
+Cyc :: union { int, Agg }
+Agg :: struct { name: string, items: []Cyc2 }
+Cyc2 :: struct { n: int, v: Cyc }
+probe :: #force_no_inline proc(a, b: Cyc) -> int {
+	if a != b { return 1 }
+	if a == Cyc(7) { return 2 }
+	return 42
+}
+main :: proc() -> int {
+	a := Cyc(Agg{name = "x", items = []Cyc2{{n = 1, v = Cyc(7)}, {n = 2, v = Cyc(Agg{name = "w"})}}})
+	b := Cyc(Agg{name = "x", items = []Cyc2{{n = 1, v = Cyc(7)}, {n = 2, v = Cyc(Agg{name = "w"})}}})
+	c := Cyc(Agg{name = "x", items = []Cyc2{{n = 1, v = Cyc(7)}, {n = 3, v = Cyc(Agg{name = "w"})}}})
+	if probe(a, b) != 42 { return 3 }
+	if probe(a, c) != 1 { return 4 }
+	e := Cyc(7)
+	if probe(e, a) != 1 { return 5 }
+	g: Cyc
+	h: Cyc
+	if probe(g, h) != 42 { return 6 }
+	na := Cyc(Agg{name = "e"})
+	nb := Cyc(Agg{name = "e", items = {}})
+	if probe(na, nb) != 42 { return 7 }
+	nc := Cyc(Agg{name = "e", items = {{n = 5, v = Cyc(0)}}})
+	if probe(na, nc) != 1 { return 8 }
+	return 42
+}`,
+		42,
+	},
 }
 
 @(test)
@@ -8987,6 +9026,39 @@ main :: proc() -> int {
 	if probe(3) != 87577 { return 1 }
 	if probe(0) != 68114 { return 2 }
 	if probe(7) != 113492 { return 3 }
+	return 42
+}`,
+	},
+	{
+		// The e2e cyclic_union_deep_equal shape in a #force_no_inline probe:
+		// union -> struct -> []struct/[dynamic] -> the same union. The
+		// slice cycle cuts over to the per-type equality helper, and the
+		// dynamic-array field compares element-wise through the same
+		// helper (its header words are not the value). `main`'s dynamic
+		// appends keep it on the direct emitter; the probe must SSA-emit.
+		"cyclic_union_deep_equal_dyn",
+		`package main
+Cyc :: union { int, Agg }
+Agg :: struct { name: string, items: []Cyc2, dyn: [dynamic]Cyc }
+Cyc2 :: struct { n: int, v: Cyc }
+probe :: #force_no_inline proc(a, b: Cyc) -> int {
+	if a != b { return 1 }
+	return 42
+}
+main :: proc() -> int {
+	d1: [dynamic]Cyc
+	append(&d1, Cyc(1), Cyc(Agg{name = "y"}))
+	d2: [dynamic]Cyc
+	append(&d2, Cyc(1), Cyc(Agg{name = "y"}))
+	d3: [dynamic]Cyc
+	append(&d3, Cyc(1), Cyc(Agg{name = "z"}))
+	a := Cyc(Agg{name = "x", items = []Cyc2{{n = 1, v = Cyc(7)}, {n = 2, v = Cyc(Agg{name = "w"})}}, dyn = d1})
+	b := Cyc(Agg{name = "x", items = []Cyc2{{n = 1, v = Cyc(7)}, {n = 2, v = Cyc(Agg{name = "w"})}}, dyn = d2})
+	c := Cyc(Agg{name = "x", items = []Cyc2{{n = 1, v = Cyc(7)}, {n = 3, v = Cyc(Agg{name = "w"})}}, dyn = d1})
+	d := Cyc(Agg{name = "x", items = []Cyc2{{n = 1, v = Cyc(7)}}, dyn = d3})
+	if probe(a, b) != 42 { return 1 }
+	if probe(a, c) != 1 { return 2 }
+	if probe(a, d) != 1 { return 3 }
 	return 42
 }`,
 	},

@@ -7980,3 +7980,58 @@ saturates NaN by sign like an overflow. The SSA expansion mirrors the
 direct emitter bit-for-bit here (backend policy: direct is the
 reference); matching the oracle instead would be a one-line saturation
 condition (`sat_c |= is_nan`) if the direct backend is ever fixed.
+## M8.148 cyclic deep equality: Deep_Eq helper cut-over
+
+**Cyclic type graphs no longer overflow the compiler stack in SSA lowering;
+they cut over to the per-type equality helper and SSA-emit natively.**
+
+Before, building a cyclic-type equality program with `-backend:ssa`
+segfaulted the compiler (exit 139) in `lower_deep_eq`'s recursion: struct
+fields, union variants and slice elements expand the comparison inline per
+type, and a graph like `Cyc -> Agg -> []Cyc2 -> Cyc2 -> Cyc` (the e2e
+`cyclic_union_deep_equal` case, and OLS's `SymbolValue` shape) has no
+compile-time base case. This is the SSA twin of the direct emitter's fix
+(3c97971, `emit_deep_eq_depth`).
+
+How it works now:
+
+- `lower_eq_addr_check` tracks the distinct-resolved types on its current
+  expansion path (`Lowerer.eq_stack[64]`/`eq_depth`, pushed/popped around
+  the inner expansion). A repeat — or the depth cap — emits one `Deep_Eq`
+  IR instruction instead of recursing. Sibling fields/variants/elements
+  pop back, so shared (non-cyclic) subtypes still expand inline.
+- `Deep_Eq` (new IR op, `int_value` = compared type, two address operands,
+  INT 1/0 result, Mem_Cmp-shaped) selects to a `Helper_Call` with a
+  negative `deep_eq_key(tid)` immediate: parallel moves into RDI/RSI, and
+  the encoder records a `Deep_Eq_Pending` fixup for `finish_module`, which
+  materializes the direct emitter's `ensure_type_equal` helper there —
+  the same conversion the direct cut-over uses, so the existing
+  cache guards (`helpers_empty_now`, pkg-emit rejection) cover SSA calls
+  too. Helper ABI is `(lhs_addr, rhs_addr) -> bool`.
+- Dynamic-array fields (`lower_eq_mem_check`'s `.Dynamic` case) take the
+  same cut-over instead of declining: the helper lengths-checks and walks
+  elements, so a `[dynamic]Cyc` field compares by contents, not header
+  words. (A top-level `[dynamic]T == [dynamic]T` stays a sema error, as
+  in the reference.)
+- The interpreter mirrors the helper (`interp_deep_eq_at`): field-wise
+  structs (raw bytes for `#simple`/bit-fields), tag + active variant for
+  unions, length + element-wise slices/dynamics, content strings/cstrings,
+  IEEE f32/f64, raw bytes for scalar kinds (pointers by identity).
+
+Evidence: the e2e `cyclic_union_deep_equal` program went from segfault
+(139, after sema) to building and exiting 42 under `-backend:ssa` in all
+three configurations (linear/passes, linear/no-passes, spill/passes);
+its `main` still falls back for an unrelated pre-existing reason
+("append without an available context allocator"), exactly as before.
+A `#force_no_inline` probe doing the same comparison SSA-emits with zero
+fallbacks (2 emitted / 0 fell back; the dynamic-field variant's probe
+emits too), in the interpreter and in compiled binaries alike. New
+coverage: INTERP case `cyclic_union_deep_equal` (zero-fallback compiled
+differential) and PAIR case `cyclic_union_deep_equal_dyn`.
+
+Suites under flock (`ODIN_ROOT=/home/yuzer/code/Odin ODINC_NO_CACHE=1`,
+`-define:ODIN_TEST_THREADS=2`): `odin test src/ir` interp-only 46/46;
+with `ODINC_BIN=$PWD/bin/odinc` 46/46 (15.9 s), including the new cases in
+all SSA configurations; `odin test src/backend/x64` 109/109. Cache-enabled
+repeat builds of the repro (SSA) also stay green (the pending cut-overs
+keep the emit-for-caching guards honest).
