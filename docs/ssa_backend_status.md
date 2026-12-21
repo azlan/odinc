@@ -10448,6 +10448,100 @@ also lowers in contextless procedures.
   `string_concat_allocator` - a concatenation of two parameters under a
   failing context allocator must yield `"hello world"` (the SSA backend
   returned the empty string before the fix).
+## M8.186 (tentative) forced-SSA e2e sweep round 5: twelve real failures fixed, two open
+
+**Sweep.** `ODIN_ROOT=<official checkout> ODINC_BACKEND=ssa ODINC_NO_CACHE=1
+./tests/e2e.sh` after `./build.sh`, same methodology as the M8.104 round-4
+sweep (`ODINC_BACKEND=ssa` makes SSA the default for every build without an
+explicit `-backend:` flag). Before this round: **1431 passed, 30 failed** of
+1461 cases. After: **1443 passed, 18 failed**. The 18 remaining are the 16
+direct-only incremental/interface/session cases and the 2 open test-mode
+hangs below; every backend-semantics failure from the sweep is fixed.
+
+**Triage (30 -> 18).** (a) direct-only by design, (b) load-flaky timing gate,
+(c) real SSA bug.
+
+| case | category | reason |
+| --- | --- | --- |
+| `abi_stack_layout` | (c) fixed | packed struct return is MEMORY: the SSA caller read a register result from a callee writing through the hidden pointer |
+| `packed_struct_abi` | (c) fixed | same |
+| `matrix_layout_conversion` | (c) fixed | `#row_major` <-> column-major conversion was a plain aggregate retag (transposed storage) |
+| `type_info_dynamic_out_of_range` | (c) fixed | dynamic `type_info_of` indexed the type table by the raw id without the `type_table[0]` range fallback (segfault) |
+| `type_table_zero_variant_nil` | (c) fixed | same |
+| `static_union_string_pointer` | (c) fixed | SSA rodata literals were not interned: one literal had two addresses, so a `@(static)` union and a local union differed byte-wise |
+| `simd_select_bool_mask` | (c) fixed | the packed select is a bitwise blend; a non-canonical mask lane (`b32` true = 1, `i32` 7) mixed both operands |
+| `multi_assign_any_target` | (c) fixed | an `any` target boxes the source's address in a parallel assignment; the direct emitter boxes a copy there |
+| `multi_assign_map_target` | (c) fixed | right-hand sides were snapshotted only after all were evaluated, so a later RHS mutating its source changed an earlier target |
+| `global_map_slice_value_lifetime` | (c) fixed | the global-init procedure was SSA-emitted; literal backing arrays that escape its frame must be static (declined now) |
+| `bounds_error_location_initialized` | (c) fixed | SSA traps used the crude shared helper instead of the runtime bounds error call, losing the location and range diagnostic |
+| `bounds_location_initialized` | (c) fixed | same |
+| `odinc_test_mode_expect_assert` | (c) OPEN | SSA-built test runner deadlocks in the stop-test-gate futex handoff (racy; direct finishes in 0.5 s) |
+| `odinc_test_mode_simultaneous_traps` | (c) OPEN | same |
+| `incremental_*` (3 cases) | (a) | interface pruning, package-emit cache and emission replay are gated on `backend == .Direct` (driver.odin) |
+| `emit_replay_*` (5 cases) | (a) | same |
+| `build_iface_*` (7 cases, 3 rounds + retry) | (a) | same |
+| `session_resume_after_daemon_restart` | (a) | same |
+
+No case was load-flaky in this round (`check_bst_under_150ms` passed).
+
+**Fixes.**
+
+1. *One SysV return classifier* (`src/types/abi.odin`; `module_emit.odin`
+   delegates; `lower.odin` `proc_type_uses_sret`). IR lowering decided the
+   hidden result pointer from `size > 16` alone, while the emitters use
+   `return_uses_memory` (also MEMORY for aggregates with unaligned fields,
+   and vectors up to 64 bytes stay in XMM registers). A 9-byte packed
+   `{u8, f64}` return got a register-return call from the SSA caller and an
+   sret callee. The predicate now lives once in `src/types` and all three
+   consumers call it. Wide (`> 16` byte) vectors deliberately keep the hidden
+   buffer in the IR: the SSA value model carries one 16-byte XMM word, so the
+   multi-XMM return is not representable (a mixed caller/callee convention
+   there remains a known limitation).
+2. *Dynamic type-info range clamp* (`ssa_select.odin`). `ti_table[id]` now
+   checks `id < len` and falls back to `type_table[0]` for an unknown id and
+   for a nil entry, exactly the direct emitter's sequence.
+3. *Interned rodata literals* (`ssa_encode.odin`). `Rodata_Addr` appended the
+   bytes directly; it now interns through the module's shared
+   `rodata_string` map like the direct emitter.
+4. *SIMD select mask canonicalization* (`lower.odin`). The packed path now
+   compares the mask against zero first (`lane != 0` -> all ones), so the
+   bitwise blend matches the direct emitter's whole-lane selection for any
+   mask value; half mask lanes stay on the lane loop (their compare is not a
+   packed integer compare).
+5. *Parallel-assignment snapshots* (`lower.odin`). Each right-hand side is
+   copied to a temporary as it is evaluated (the direct emitter's result
+   buffer), and an `any` target boxes a copy - a later RHS or store can no
+   longer change an earlier target's source.
+6. *Global initializer declined* (`lower.odin`). `__odinc_global_init` runs
+   once at startup; the direct emitter allocates static storage for its
+   aggregate literals (`is_global_init`), which the SSA frame cannot. It now
+   falls back with `global initializer (...)`.
+7. *Runtime bounds diagnostics* (`lower.odin` `bounds_fail`). A failed index
+   bounds check now calls `bounds_check_error_with_context` (or the
+   contextless variant, the with_context/contextless preference order of the
+   direct emitter) with a zero location and the checked index/count when the
+   procedure is part of the program, then terminates unreachable; without the
+   runtime procedure it keeps the plain trap. The implicit context is the
+   last call argument, like `lower_call`. Array, dynamic-array, 2-word and
+   #soa index checks use it; matrix and slice-range checks keep their traps
+   (different runtime entry points).
+8. *Matrix layout conversion* (`lower.odin` `lower_conversion`). A matrix ->
+   matrix conversion with the same element type and dimensions but a
+   different majorness moves every element to its logical position in the
+   destination layout instead of retagging the storage.
+
+**Open.** The two test-mode cases build a test binary whose runner deadlocks:
+three worker threads and the main thread sit in futex waits while the signal
+thread is parked in `pause()`. The pre-existing hang is racy (an earlier
+binary of the same test finished once), and the runner, its signal callbacks,
+`sync` mutexes and `_should_stop_test`'s `@(deferred_out)` unlock are all
+SSA-emitted, so the exact miscompiled procedure is not isolated. Both e2e
+cases report `build or first run timed out`.
+
+**Regression coverage** (`src/ir/lower_test.odin`, PAIR cases):
+`sret_unaligned_return`, `simd_select_mask`, `multi_assign_rhs_snapshot`,
+`type_info_dynamic_range`, `static_union_string_literal`,
+`global_map_slice_value` and `matrix_layout_conversion`.
 
 **Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
 `ODINC_BIN` set, `ODIN_TEST_THREADS=2`): `odin test src/ir` 54/54 and
