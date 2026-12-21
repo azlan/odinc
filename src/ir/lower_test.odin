@@ -957,6 +957,60 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// Every mask predicate for integer and float lanes at several
+		// widths, differentially: each mask lane must agree with the scalar
+		// comparison of the same lanes (IEEE for floats, so a NaN lane and
+		// -0.0 vs 0.0 pin the compare semantics).
+		"simd_mask_predicates",
+		`package main
+main :: proc() -> int {
+	a := #simd[8]i16{-5, 0, 3, 7, -1, 9, 0, 4}
+	b := #simd[8]i16{3, 0, -2, 7, -2, 8, 1, 4}
+	for i in 0 ..< 8 {
+		if (simd_lanes_eq(a, b)[i] != 0) != (a[i] == b[i]) { return 1 }
+		if (simd_lanes_ne(a, b)[i] != 0) != (a[i] != b[i]) { return 2 }
+		if (simd_lanes_lt(a, b)[i] != 0) != (a[i] < b[i]) { return 3 }
+		if (simd_lanes_le(a, b)[i] != 0) != (a[i] <= b[i]) { return 4 }
+		if (simd_lanes_gt(a, b)[i] != 0) != (a[i] > b[i]) { return 5 }
+		if (simd_lanes_ge(a, b)[i] != 0) != (a[i] >= b[i]) { return 6 }
+	}
+	x := #simd[4]u32{0, 1, 0xffff_ffff, 0x8000_0000}
+	y := #simd[4]u32{0, 2, 1, 0x8000_0001}
+	for i in 0 ..< 4 {
+		if (simd_lanes_lt(x, y)[i] != 0) != (x[i] < y[i]) { return 7 }
+		if (simd_lanes_ge(x, y)[i] != 0) != (x[i] >= y[i]) { return 8 }
+	}
+	nan := transmute(f32)u32(0x7fc0_0000)
+	f := #simd[4]f32{1, -0.0, 3, nan}
+	g := #simd[4]f32{2, 0.0, 3, 1}
+	for i in 0 ..< 4 {
+		if (simd_lanes_eq(f, g)[i] != 0) != (f[i] == g[i]) { return 9 }
+		if (simd_lanes_lt(f, g)[i] != 0) != (f[i] < g[i]) { return 10 }
+		if (simd_lanes_le(f, g)[i] != 0) != (f[i] <= g[i]) { return 11 }
+		if (simd_lanes_gt(f, g)[i] != 0) != (f[i] > g[i]) { return 12 }
+	}
+	d := #simd[2]f64{1.5, -0.0}
+	e := #simd[2]f64{2.5, 0.0}
+	for i in 0 ..< 2 {
+		if (simd_lanes_eq(d, e)[i] != 0) != (d[i] == e[i]) { return 13 }
+		if (simd_lanes_ge(d, e)[i] != 0) != (d[i] >= e[i]) { return 14 }
+	}
+	h := #simd[8]f16{1, 2, 3, 4, 5, 6, 7, 8}
+	k := #simd[8]f16{8, 7, 6, 5, 4, 3, 2, 1}
+	for i in 0 ..< 8 {
+		if (simd_lanes_lt(h, k)[i] != 0) != (h[i] < k[i]) { return 15 }
+	}
+	q := #simd[2]i64{-5, 9}
+	r := #simd[2]i64{3, 9}
+	for i in 0 ..< 2 {
+		if (simd_lanes_lt(q, r)[i] != 0) != (q[i] < r[i]) { return 16 }
+		if (simd_lanes_le(q, r)[i] != 0) != (q[i] <= r[i]) { return 17 }
+	}
+	return 42
+}`,
+		42,
+	},
+	{
 		// Nested in a struct: matrix, quaternion, 16-byte SIMD, a wider SIMD
 		// (a memory object) and an array of SIMD all through the aggregate
 		// recursion.
