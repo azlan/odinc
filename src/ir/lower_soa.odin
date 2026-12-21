@@ -626,9 +626,15 @@ lower_soa_swizzle_store :: proc(l: ^Lowerer, stmt: ^checked.Stmt) -> bool {
 	if e == nil || e.kind != .Swizzle || len(e.indices) < 2 || len(e.args) == 0 {
 		return false
 	}
-	// The lanes select leaves of the swizzle operand, so the path is the
-	// operand's.
-	root, total_off := soa_root_index(l, e.args[0])
+	// Compose chained swizzles down to the base storage and the selected base
+	// lanes (`s[i].zyx.xy` -> base s[i], lanes {2, 1}), like the direct
+	// emitter's swizzle_flatten.
+	lanes: [16]int
+	flat_base, count := swizzle_lanes(e, &lanes)
+	if flat_base == nil || count < 2 || count > 16 {
+		return false
+	}
+	root, total_off := soa_root_index(l, flat_base)
 	if root == nil {
 		return false
 	}
@@ -665,7 +671,8 @@ lower_soa_swizzle_store :: proc(l: ^Lowerer, stmt: ^checked.Stmt) -> bool {
 		}
 		nlanes += 1
 	}
-	for lane_i in e.indices {
+	for k in 0 ..< count {
+		lane_i := lanes[k]
 		if lane_i < 0 || lane_i >= nlanes {
 			return false
 		}
@@ -689,7 +696,8 @@ lower_soa_swizzle_store :: proc(l: ^Lowerer, stmt: ^checked.Stmt) -> bool {
 		src = tmp
 	}
 	lane_ty := types.add_pointer(l.tt, types.elem_of(l.tt, e.type))
-	for lane_i, k in e.indices {
+	for k in 0 ..< count {
+		lane_i := lanes[k]
 		dst := soa_col_elem_addr(l, base, first + lane_i, idx, leaves[first + lane_i].type)
 		sp := field_ptr(&l.b, src, k * lane_size, lane_ty)
 		blit(&l.b, dst, sp, i64(lane_size))
