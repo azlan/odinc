@@ -282,6 +282,12 @@ Loaded :: struct {
 	texts: [dynamic][]u8,
 	// Fingerprint of the imported file graph only (excluding seed/main text).
 	imports_fp: Fingerprint,
+	// Like imports_fp but over the graph's *layout* only: every imported file's
+	// path and included flag, never its contents. Editing a file keeps it;
+	// adding, removing or renaming one (or changing a build tag) changes it.
+	// Persistent caches that re-validate what they replay use it as a bucket
+	// key so a text edit does not lose the entry.
+	structure_fp: Fingerprint,
 	// Per-package identity for the package interface store: resolved path,
 	// content fingerprint and direct imports (indices into this list), in
 	// discovery order (index 0 is the main package).
@@ -518,6 +524,7 @@ Load_Context :: struct {
 	manifest: ^Manifest_Paths,
 	pruner:   Package_Pruner,
 	fingerprint: Fingerprint,
+	structure_fp: Fingerprint,
 	do_fingerprint: bool,
 	// sym_cache memoizes symbol_lookup during the rewrite walk: names repeat
 	// heavily per file and the map probe is far more expensive than a
@@ -572,6 +579,7 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 		manifest  = manifest_paths,
 		pruner    = pruner,
 		fingerprint = fingerprint_new(),
+		structure_fp = fingerprint_new(),
 		do_fingerprint = do_fp,
 		ok        = true,
 	}
@@ -718,6 +726,7 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	t_discover_end := time.tick_now()
 	if do_fp {
 		loaded.imports_fp = ctx.fingerprint
+		loaded.structure_fp = ctx.structure_fp
 		ctx.fingerprint = combine_fingerprints(seed_fp, ctx.fingerprint)
 	}
 	if ctx.ok && precheck.callback != nil {
@@ -2117,6 +2126,9 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 			fingerprint_add_bytes_both(&ctx.fingerprint, pkg_fp, transmute([]u8)loc.path)
 			fingerprint_add_bytes_both(&ctx.fingerprint, pkg_fp, flag[:])
 			fingerprint_add_bytes_both(&ctx.fingerprint, pkg_fp, data)
+			// Layout-only identity: same path and inclusion flag, no contents.
+			fingerprint_add_string(&ctx.structure_fp, loc.path)
+			fingerprint_add_bytes(&ctx.structure_fp, flag[:])
 		}
 		append_fast(&ctx.packages[idx].pending, pf)
 	}
