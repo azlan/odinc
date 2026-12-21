@@ -1791,3 +1791,45 @@ silently fallen back to the direct emitter). e2e: `soa_chained_swizzle_store`,
 `soa_chained_swizzle_store_ssa`. `test_issue_7889` and
 `test_issue_swizzle_multi_assign` are PASS again, so the classification is
 back to **167 PASS, 112 PASS (both reject), 1 ORACLE_FAIL, 4 SKIP, 0 DIFF**.
+
+### Round 59 (local struct literals in generic bodies; polymorphic scope order; #soa multi-assignment swizzles)
+
+Three accept/reject and miscompile residuals from earlier rounds were closed
+(3 commits, e2e `local_struct_literal_in_generic`,
+`local_struct_literal_in_generic_arity`, `poly_forward_ref_param`,
+`poly_forward_ref_array_len`, `poly_scope_order`, `soa_multi_assign_swizzle`,
+`soa_multi_assign_swizzle_ssa`):
+
+- A struct literal naming a **local struct type of an instantiated generic
+  body** (`S :: struct { ... }` then `s := S{}`) failed with `unknown struct
+  type 'S$nested1'`: the literal-name path resolved against the type table
+  only, where the nested template is not materialized yet. It now resolves
+  like a type position (the shared `instantiate_nested_generic_name`):
+  a bare nested generic template is instantiated with the in-scope
+  substitutions, and a local alias chain (`_G :: S`) resolves its target
+  through the same path (`const_decl_type_id`).
+- A bare polymorphic name used **before its `$T` declaration point** in the
+  same procedure signature (`f :: proc(x: Box(T), $T: typeid)`,
+  `f :: proc(x: [N]int, $N: int)`, a default value, a proc-typed parameter)
+  was accepted because the signature's substitutions are pushed for the whole
+  signature; the reference resolves names left to right and reports
+  `Undeclared name: T`. The signature is now walked in textual order
+  (parameters, defaults, returns, where clause) tracking declared polymorphic
+  names. A concrete same-named declaration in the surrounding scope still
+  wins (the reference resolves `T :: int` over a later `$T`), names declared
+  by an enclosing generic stay in scope, and nested procedures of a generic
+  are validated when the enclosing template instantiates (deferred while it
+  is unspecialized, like the reference).
+- A **multi-assignment into an #soa element swizzle**
+  (`s[1].xy, s[1].zx = s[1].zx, s[1].xy`) lost the store: the target's lvalue
+  was the element's gather temp and the lanes were written into it (the
+  multi-return path scattered the wrong byte range - a `zx` target even
+  segfaulted). Each lane is now written to its real leaf column in the direct
+  emitter: the element base and index are evaluated once in target order and
+  the result temp's lanes are scattered per lane (a scalar returned into a
+  multi-lane swizzle is replayed for every lane). The SSA backend still
+  falls back to the direct emitter for these procedures (`element store
+  through an #soa index`), so both build paths are covered through it.
+
+The sweep classification is unchanged: **167 PASS, 112 PASS (both reject),
+1 ORACLE_FAIL (`test_issue_7502_cycle`), 4 SKIP, 0 DIFF**.
