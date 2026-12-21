@@ -11013,6 +11013,91 @@ emit_complex32_product_narrowed :: proc(p: ^Proc_Builder, a_disp, b_disp, dst_di
 	emit_f32_to_f16_bits_rax(p)
 	mov_m16_r64(e, .RBP, dst_disp, .RAX)
 }
+// emit_complex32_div_scaled emits the oracle's complex32 division
+// (base:runtime quo_complex32, M8.167) on the widened f32 parts in the
+// ltmp/rtmp frame temps: (nr, ni) / (mr, mi) at f32 precision, the
+// result pair (un-narrowed) to res_tmp. The branch is the runtime
+// proc's abs(mr) >= abs(mi) (unordered falls to the second arm, which
+// ucomiss reports as below); each arm keeps the source expression's
+// left operand in the destination register, like the naive sequence
+// it replaces. scratch_tmp holds ratio at +0 and denom at +4.
+@(private)
+emit_complex32_div_scaled :: proc(p: ^Proc_Builder, ltmp, rtmp, scratch_tmp, res_tmp: int) {
+	e := &p.m.e
+	else_l := new_label(p)
+	done_l := new_label(p)
+	movss_xmm_m32(e, .XMM4, .RBP, -i32(rtmp))
+	movd_r32_xmm(e, .R8, .XMM4)
+	and_r64_imm32(e, .R8, 0x7fffffff)
+	movd_xmm_r32(e, .XMM4, .R8)
+	movss_xmm_m32(e, .XMM5, .RBP, -i32(rtmp) + 4)
+	movd_r32_xmm(e, .R8, .XMM5)
+	and_r64_imm32(e, .R8, 0x7fffffff)
+	movd_xmm_r32(e, .XMM5, .R8)
+	ucomiss_xmm_xmm(e, .XMM4, .XMM5)
+	emit_jcc(p, .B, else_l)
+	// ratio = mi/mr; denom = mr + ratio*mi
+	movss_xmm_m32(e, .XMM0, .RBP, -i32(rtmp) + 4)
+	movss_xmm_m32(e, .XMM1, .RBP, -i32(rtmp))
+	divss_xmm_xmm(e, .XMM0, .XMM1)
+	movss_m32_xmm(e, .RBP, -i32(scratch_tmp), .XMM0)
+	movss_xmm_m32(e, .XMM1, .RBP, -i32(scratch_tmp))
+	movss_xmm_m32(e, .XMM2, .RBP, -i32(rtmp) + 4)
+	mulss_xmm_xmm(e, .XMM1, .XMM2)
+	movss_xmm_m32(e, .XMM0, .RBP, -i32(rtmp))
+	addss_xmm_xmm(e, .XMM0, .XMM1)
+	movss_m32_xmm(e, .RBP, -i32(scratch_tmp) + 4, .XMM0)
+	// re = (nr + ni*ratio)/denom
+	movss_xmm_m32(e, .XMM1, .RBP, -i32(ltmp) + 4)
+	movss_xmm_m32(e, .XMM2, .RBP, -i32(scratch_tmp))
+	mulss_xmm_xmm(e, .XMM1, .XMM2)
+	movss_xmm_m32(e, .XMM0, .RBP, -i32(ltmp))
+	addss_xmm_xmm(e, .XMM0, .XMM1)
+	movss_xmm_m32(e, .XMM1, .RBP, -i32(scratch_tmp) + 4)
+	divss_xmm_xmm(e, .XMM0, .XMM1)
+	movss_m32_xmm(e, .RBP, -i32(res_tmp), .XMM0)
+	// im = (ni - nr*ratio)/denom
+	movss_xmm_m32(e, .XMM1, .RBP, -i32(ltmp))
+	movss_xmm_m32(e, .XMM2, .RBP, -i32(scratch_tmp))
+	mulss_xmm_xmm(e, .XMM1, .XMM2)
+	movss_xmm_m32(e, .XMM0, .RBP, -i32(ltmp) + 4)
+	subss_xmm_xmm(e, .XMM0, .XMM1)
+	movss_xmm_m32(e, .XMM1, .RBP, -i32(scratch_tmp) + 4)
+	divss_xmm_xmm(e, .XMM0, .XMM1)
+	movss_m32_xmm(e, .RBP, -i32(res_tmp) + 4, .XMM0)
+	emit_jmp(p, done_l)
+	bind_label(p, else_l)
+	// ratio = mr/mi; denom = mi + ratio*mr
+	movss_xmm_m32(e, .XMM0, .RBP, -i32(rtmp))
+	movss_xmm_m32(e, .XMM1, .RBP, -i32(rtmp) + 4)
+	divss_xmm_xmm(e, .XMM0, .XMM1)
+	movss_m32_xmm(e, .RBP, -i32(scratch_tmp), .XMM0)
+	movss_xmm_m32(e, .XMM1, .RBP, -i32(scratch_tmp))
+	movss_xmm_m32(e, .XMM2, .RBP, -i32(rtmp))
+	mulss_xmm_xmm(e, .XMM1, .XMM2)
+	movss_xmm_m32(e, .XMM0, .RBP, -i32(rtmp) + 4)
+	addss_xmm_xmm(e, .XMM0, .XMM1)
+	movss_m32_xmm(e, .RBP, -i32(scratch_tmp) + 4, .XMM0)
+	// re = (nr*ratio + ni)/denom
+	movss_xmm_m32(e, .XMM0, .RBP, -i32(ltmp))
+	movss_xmm_m32(e, .XMM1, .RBP, -i32(scratch_tmp))
+	mulss_xmm_xmm(e, .XMM0, .XMM1)
+	movss_xmm_m32(e, .XMM1, .RBP, -i32(ltmp) + 4)
+	addss_xmm_xmm(e, .XMM0, .XMM1)
+	movss_xmm_m32(e, .XMM1, .RBP, -i32(scratch_tmp) + 4)
+	divss_xmm_xmm(e, .XMM0, .XMM1)
+	movss_m32_xmm(e, .RBP, -i32(res_tmp), .XMM0)
+	// im = (ni*ratio - nr)/denom
+	movss_xmm_m32(e, .XMM0, .RBP, -i32(ltmp) + 4)
+	movss_xmm_m32(e, .XMM1, .RBP, -i32(scratch_tmp))
+	mulss_xmm_xmm(e, .XMM0, .XMM1)
+	movss_xmm_m32(e, .XMM1, .RBP, -i32(ltmp))
+	subss_xmm_xmm(e, .XMM0, .XMM1)
+	movss_xmm_m32(e, .XMM1, .RBP, -i32(scratch_tmp) + 4)
+	divss_xmm_xmm(e, .XMM0, .XMM1)
+	movss_m32_xmm(e, .RBP, -i32(res_tmp) + 4, .XMM0)
+	bind_label(p, done_l)
+}
 
 @(private)
 emit_complex_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
@@ -11084,15 +11169,25 @@ emit_complex_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			lea_r64_m64(e, .RAX, .RBP, -i32(res_tmp_m))
 			return
 		}
-		fake := new(checked.Expr)
-		fake.kind = .Binary
-		fake.binary_op = expr.binary_op
-		fake.type = types.COMPLEX64
-		fake.left = frame_temp_expr(types.COMPLEX64, ltmp)
-		fake.right = frame_temp_expr(types.COMPLEX64, rtmp)
-		emit_complex_binary(p, fake)
-		if expr.binary_op == .Eq || expr.binary_op == .Ne {
-			return
+		if expr.binary_op == .Quo {
+			// The oracle's scaled quo_complex32 arms on the widened f32
+			// parts (M8.167); the narrowing below consumes the f32 pair
+			// exactly like the fake complex64 result.
+			scratch_tmp := alloc_temp(p, 8)
+			res64_tmp := alloc_temp(p, 8)
+			emit_complex32_div_scaled(p, ltmp, rtmp, scratch_tmp, res64_tmp)
+			lea_r64_m64(e, .RAX, .RBP, -i32(res64_tmp))
+		} else {
+			fake := new(checked.Expr)
+			fake.kind = .Binary
+			fake.binary_op = expr.binary_op
+			fake.type = types.COMPLEX64
+			fake.left = frame_temp_expr(types.COMPLEX64, ltmp)
+			fake.right = frame_temp_expr(types.COMPLEX64, rtmp)
+			emit_complex_binary(p, fake)
+			if expr.binary_op == .Eq || expr.binary_op == .Ne {
+				return
+			}
 		}
 		res_tmp := alloc_temp(p, 4)
 		res_addr := alloc_temp(p, 8)

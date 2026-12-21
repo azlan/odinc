@@ -235,6 +235,23 @@ main :: proc() -> int {
 	if bits32(mk32(0x0000, 0x3c00) / mk32(0x0400, 0x0400)) != 0xf0007000 { return 16 }
 	// Signaling NaN input quiets through addss and narrows with payload.
 	if bits32(mk32(0x7d55, 0x7c01) + mk32(0x3c00, 0x3c00)) != 0x7f557e01 { return 17 }
+	// Division is the oracle's scaled quo_complex32 formula (M8.167),
+	// not the naive (ar*br+ai*bi, ai*br-ar*bi)/d: exact-zero components
+	// take the sign the scaled arms produce, in both arms. The naive
+	// formula returned +0 for every imag/real zero below except the
+	// two already-negative results.
+	// |br| >= |bi| arm, nonzero numerator: (0.5+0.5i)/(-0.5+0.5i) = -i-0.
+	if bits32(mk32(0x3800, 0x3800) / mk32(0x3800, 0xb800)) != 0xbc008000 { return 18 }
+	// |bi| > |br| arm, nonzero numerator: (0.5+i)/(-0.5-i) = -1-0.
+	if bits32(mk32(0x3c00, 0x3800) / mk32(0xbc00, 0xb800)) != 0x8000bc00 { return 19 }
+	// Zero numerator, second arm: 0/(-0.5i) = -0+0i.
+	if bits32(mk32(0x0000, 0x0000) / mk32(0xb800, 0x0000)) != 0x00008000 { return 20 }
+	// Zero numerator, first arm: 0/(-0.5-0i) = -0-0i.
+	if bits32(mk32(0x0000, 0x0000) / mk32(0x8000, 0xb800)) != 0x80008000 { return 21 }
+	// Infinite divisor: scaled denom is infinite, the quotient is a
+	// signed zero (the naive denominator overflowed to inf/inf = NaN).
+	if bits32(mk32(0x0000, 0x0000) / mk32(0x7c00, 0x0000)) != 0x00000000 { return 22 }
+	if bits32(mk32(0x0000, 0x0000) / mk32(0x7c00, 0x8000)) != 0x80000000 { return 23 }
 	return 42
 }`,
 		42,
@@ -4749,9 +4766,10 @@ main :: proc() -> int {
 // the oracle (the direct emitter flips only the packed word's top bit),
 // and mul narrows every intermediate product to f16 in the oracle (the
 // direct emitter keeps them at f32 precision). Expected bit patterns
-// are the oracle's, probed on the shaped values below. Division keeps
-// the shared naive formula (SSA == direct; the oracle's signed-zero
-// imag results diverge - see docs/ssa_backend_status.md).
+// are the oracle's, probed on the shaped values below. Division is
+// not covered here: since M8.167 all three run the oracle's scaled
+// quo_complex32 arms, signed-zero results included, so the div cases
+// live in the INTERP complex32_arith case.
 @(test)
 test_interp_complex32_ops :: proc(t: ^testing.T) {
 	cases := []struct {
@@ -9911,6 +9929,10 @@ probe :: #force_no_inline proc() -> int {
 	if transmute(u16)imag(a) != 0x3c00 { return 10 }
 	if bits32(mk32(0x0000, 0x3c00) / mk32(0x0400, 0x0400)) != 0xf0007000 { return 11 }
 	if bits32(mk32(0x7e00, 0x3c00) + mk32(0x3c00, 0x3c00)) != 0x7e004000 { return 12 }
+	// Scaled division signed zeros (M8.167), both arms (see the
+	// INTERP complex32_arith case for the full set).
+	if bits32(mk32(0x3800, 0x3800) / mk32(0x3800, 0xb800)) != 0xbc008000 { return 14 }
+	if bits32(mk32(0x3c00, 0x3800) / mk32(0xbc00, 0xb800)) != 0x8000bc00 { return 15 }
 	// Distinct-type arithmetic rides the same lowering.
 	C32 :: distinct complex32
 	d := C32(a)

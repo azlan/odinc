@@ -9759,8 +9759,9 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 	}
 	if is_complex32_type(l.tt, operand_type) {
 		// Complex32 arithmetic (M8.164) widens the f16 halves to f32 and
-		// runs the direct emitter's complex64 formulas there (compound
-		// assignments arrive here too, through lower_compound).
+		// runs the direct emitter's f32 formulas there (div uses the
+		// oracle's scaled arms, M8.167; compound assignments arrive
+		// here too, through lower_compound).
 		// Comparisons fall through to the precise Complex64 comparison
 		// decline below.
 		#partial switch op {
@@ -13629,10 +13630,55 @@ f16_flip_sign :: proc(l: ^Lowerer, elem: types.ID, v: Value_ID) -> Value_ID {
 	return convert(&l.b, .Bitcast, elem, flipped)
 }
 
+// lower_complex32_div_scaled is the oracle's complex32 division
+// (base:runtime quo_complex32, M8.167): the scaled formula at f32
+// precision with one final narrowing, not the naive
+// ((ar*br + ai*bi)/d, (ai*br - ar*bi)/d), d = br*br + bi*bi. Both arms
+// are evaluated and selected on abs(br) >= abs(bi) (an unordered
+// comparison selects the second arm, as the ordered >= in the runtime
+// proc does), which is bit-identical to branching: the discarded arm's
+// f32 results are pure values. The naive formula agreed after the f16
+// narrowing except where the arm structure decides a signed zero (or
+// an infinite denominator), which the scaled arms reproduce.
+@(private)
+lower_complex32_div_scaled :: proc(l: ^Lowerer, ar, ai, br, bi: Value_ID) -> (re, im: Value_ID) {
+	br_bits := convert(&l.b, .Bitcast, types.U32, br)
+	bi_bits := convert(&l.b, .Bitcast, types.U32, bi)
+	br_abs := convert(&l.b, .Bitcast, types.F32,
+		binary(&l.b, .And, types.U32, br_bits, const_int(&l.b, types.U32, 0x7fff_ffff)))
+	bi_abs := convert(&l.b, .Bitcast, types.F32,
+		binary(&l.b, .And, types.U32, bi_bits, const_int(&l.b, types.U32, 0x7fff_ffff)))
+	real_dominant := fcmp(&l.b, .Ge, br_abs, bi_abs)
+
+	ratio_a := binary(&l.b, .FDiv, types.F32, bi, br)
+	denom_a := binary(&l.b, .FAdd, types.F32, br,
+		binary(&l.b, .FMul, types.F32, ratio_a, bi))
+	re_a := binary(&l.b, .FDiv, types.F32,
+		binary(&l.b, .FAdd, types.F32, ar, binary(&l.b, .FMul, types.F32, ai, ratio_a)),
+		denom_a)
+	im_a := binary(&l.b, .FDiv, types.F32,
+		binary(&l.b, .FSub, types.F32, ai, binary(&l.b, .FMul, types.F32, ar, ratio_a)),
+		denom_a)
+
+	ratio_b := binary(&l.b, .FDiv, types.F32, br, bi)
+	denom_b := binary(&l.b, .FAdd, types.F32, bi,
+		binary(&l.b, .FMul, types.F32, ratio_b, br))
+	re_b := binary(&l.b, .FDiv, types.F32,
+		binary(&l.b, .FAdd, types.F32, binary(&l.b, .FMul, types.F32, ar, ratio_b), ai),
+		denom_b)
+	im_b := binary(&l.b, .FDiv, types.F32,
+		binary(&l.b, .FSub, types.F32, binary(&l.b, .FMul, types.F32, ai, ratio_b), ar),
+		denom_b)
+
+	re = select_value(&l.b, types.F32, real_dominant, re_a, re_b)
+	im = select_value(&l.b, types.F32, real_dominant, im_a, im_b)
+	return
+}
+
 // lower_complex32_binary computes a complex32 operation on the f16 halves
 // (M8.164), following the oracle's per-operation rounding - which the
-// direct emitter's emit_complex_binary f16 path matches for add/sub/div
-// but not for mul (see docs/ssa_backend_status.md):
+// direct emitter's emit_complex_binary f16 path matches for add/sub but
+// not for mul (see docs/ssa_backend_status.md):
 //   add/sub: widen to f32 (exact), one f32 op, narrow back - a single
 //     operation either way, identical in both compilers.
 //   mul:     (ar*br - ai*bi, ar*bi + ai*br) with every product, sum and
@@ -13640,13 +13686,15 @@ f16_flip_sign :: proc(l: ^Lowerer, elem: types.ID, v: Value_ID) -> Value_ID {
 //     direct emitter instead keeps the products at f32 precision, so
 //     mul results diverge from the oracle when an intermediate product
 //     overflows f16 or loses low bits that later cancel.
-//   div:     ((ar*br + ai*bi)/d, (ai*br - ar*bi)/d), d = br*br + bi*bi
-//     (the naive formula, not a scaled one), all at f32 precision with
-//     one final narrowing - identical in both compilers on every probed
-//     edge (overflowing/underflowing denominator included).
+//   div:     the scaled quo_complex32 formula (M8.167, see
+//     lower_complex32_div_scaled) at f32 precision with one final
+//     narrowing - the direct emitter's f16 division path runs the same
+//     scaled arms.
 // The widening/narrowing IR ops select to the direct emitter's own
-// f16<->f32 bit helpers, so NaN payloads, signed zeros, subnormals and
-// overflow-to-infinity match bit for bit.
+// f16<->f32 bit helpers, so signed zeros, subnormals and
+// overflow-to-infinity match bit for bit (NaN payloads through a
+// competing-NaN operation follow each backend's operand order, the
+// pre-existing M8.164 commutation class).
 @(private)
 lower_complex32_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: types.ID, x_in, y_in: Value_ID) -> Value_ID {
 	x := coerce_operand(l, x_in, operand_type)
@@ -13681,17 +13729,7 @@ lower_complex32_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type,
 		re32 = binary(&l.b, .FSub, types.F32, ar, br)
 		im32 = binary(&l.b, .FSub, types.F32, ai, bi)
 	case .Quo:
-		den_re := binary(&l.b, .FMul, types.F32, br, br)
-		den_im := binary(&l.b, .FMul, types.F32, bi, bi)
-		den := binary(&l.b, .FAdd, types.F32, den_re, den_im)
-		num_re_t := binary(&l.b, .FMul, types.F32, ar, br)
-		num_re_t2 := binary(&l.b, .FMul, types.F32, ai, bi)
-		num_re := binary(&l.b, .FAdd, types.F32, num_re_t, num_re_t2)
-		num_im_t := binary(&l.b, .FMul, types.F32, ai, br)
-		num_im_t2 := binary(&l.b, .FMul, types.F32, ar, bi)
-		num_im := binary(&l.b, .FSub, types.F32, num_im_t, num_im_t2)
-		re32 = binary(&l.b, .FDiv, types.F32, num_re, den)
-		im32 = binary(&l.b, .FDiv, types.F32, num_im, den)
+		re32, im32 = lower_complex32_div_scaled(l, ar, ai, br, bi)
 	case:
 		lower_fail(l, "complex32 arithmetic")
 		return INVALID_VALUE
