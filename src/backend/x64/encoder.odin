@@ -123,8 +123,21 @@ mov_r32_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	emit_u32(e, imm)
 }
 
-// mov r64, imm64 (movabs).
+// mov r64, imm: the shortest encoding that materializes `imm` exactly.
+// A value that fits u32 zero-extends through the 32-bit form (5-6 bytes), one
+// that fits i32 sign-extends through the 64-bit imm32 form (7 bytes), and
+// anything wider needs movabs (10 bytes).
 mov_r64_imm64 :: proc(e: ^Emitter, dst: Reg, imm: u64) {
+	if imm <= 0xFFFF_FFFF {
+		mov_r32_imm32(e, dst, u32(imm))
+		return
+	}
+	if i64(imm) >= -0x8000_0000 && i64(imm) <= 0x7FFF_FFFF {
+		emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
+		append(&e.code, 0xC7, 0xC0 | (u8(dst) & 0x07))
+		emit_u32(e, u32(imm))
+		return
+	}
 	rex := u8(0x48)
 	if (u8(dst) & 0x08) != 0 {
 		rex |= 0x01
