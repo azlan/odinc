@@ -33108,22 +33108,47 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			best_synth := 1 << 30
 			tied := false
 			if !skip_scoring {
-			for ci in 0 ..< len(c.program.procs) {
-				cand := &c.program.procs[ci]
-				if group_members != nil {
-					in_group := false
-					for mi in group_members {
-						if mi == ci {
-							in_group = true
-							break
-						}
+			// Snapshot the candidate set in the order the old whole-program
+			// scan visited it (ascending proc index, each index once):
+			// group members sorted+deduped (negative template encodings
+			// never matched a proc index), or every proc named exactly
+			// e.name. Procs appended by rechecks below were outside the
+			// old loop bound and stay unvisited.
+			score_cands: [dynamic]int
+			defer delete(score_cands)
+			if group_members != nil {
+				n_procs_sc := len(c.program.procs)
+				for gm_sc in group_members {
+					if gm_sc >= 0 && gm_sc < n_procs_sc {
+						append_fast(&score_cands, gm_sc)
 					}
-					if !in_group {
-						continue
-					}
-				} else if cand.name != e.name {
-					continue
 				}
+				for i1 in 1 ..< len(score_cands) {
+					v_sc := score_cands[i1]
+					j1 := i1 - 1
+					for j1 >= 0 && score_cands[j1] > v_sc {
+						score_cands[j1+1] = score_cands[j1]
+						j1 -= 1
+					}
+					score_cands[j1+1] = v_sc
+				}
+				w_sc := 0
+				for r_sc in 0 ..< len(score_cands) {
+					if w_sc == 0 || score_cands[r_sc] != score_cands[w_sc-1] {
+						score_cands[w_sc] = score_cands[r_sc]
+						w_sc += 1
+					}
+				}
+				resize(&score_cands, w_sc)
+			} else {
+				for ci_sc in 0 ..< len(c.program.procs) {
+					if c.program.procs[ci_sc].name == e.name {
+						append_fast(&score_cands, ci_sc)
+					}
+				}
+			}
+			for ci in score_cands {
+				cand := &c.program.procs[ci]
 				fixed_count := cand.param_count
 				if cand.is_variadic {
 					fixed_count = cand.variadic_index if cand.variadic_index >= 0 else cand.param_count - 1
