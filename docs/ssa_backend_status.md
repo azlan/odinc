@@ -7502,6 +7502,79 @@ were already emitted at every width above via `sel_mem_kind_ok`.
    branched algorithms mirrored at IR level), complex32 (9; narrowing the
    blanket guard needs a full value-path audit), intrinsics-wrapper calls
    (6 emitted), 128-bit shifts by 2-word counts (4), atomic RMW operand
-   type in core:thread (3), the alloca builtin (2). One bst verifier
-   failure remains open: `tracking_allocator_proc` phi operands carry
-   type 15 into type-17 phis in the lowered (pre-pass) IR.
+   type in core:thread (3), the alloca builtin (2). The one bst verifier
+   failure (`tracking_allocator_proc` phi operands carry type 15 into
+   type-17 phis) is closed by M8.143 below.
+
+## M8.143 tracking_allocator_proc phi types (15 vs 17) closed
+
+**Root cause.** Type 15 is `u64` and type 17 is `rawptr` (builtin ids).
+`core:mem`'s `tracking_allocator_proc` takes `&m[k]` on its allocation
+maps; `lower_map_lookup_run` computes the cell address purely as a `u64`
+word (`data + (hash & ~63) + (1 << (hash & 63)) + cell offsets`, all
+`Add`/`Mul`/`Shl` in `types.U64`), and `lower_map_index_addr` joined the
+found/missing arms with `phi(types.RAWPTR, [cell_word, const_int U64 0])`:
+both operands were `u64`, the phi was `rawptr`, and the strict verifier
+(`mem_type_match`: a non-`Mem` phi type must match exactly) rejected the
+pre-pass IR, so the procedure fell back via "IR passes produced invalid
+IR" (bst: 315 emitted with verify vs 316 without; failing phis at
+@b50/@b59/@b71/@b77, two incoming `u64` values each). The sibling
+insert-retry site (`lower_map_index_addr_insert`, the multi-assign
+`m[k1], m[k2] = ...` form) had the same latent shape through a `Select`:
+`select_value(RAWPTR, found, cell_word, const RAWPTR 0)` - "arms must
+match the result type" under verification (masked in the census because
+no verified corpus program emitted through it).
+
+**Why not the verifier, and why not `phi()` coercion.** The IR's other
+instructions already require exact operand/result type equality; `Copy`
+and `Bitcast` are the retagging ops, and the lowering's established idiom
+for "same word, different type id" is `coerce_operand` (same class and
+size -> `Bitcast`), which every other phi site already applies to its
+operands (the allocator-error phis, the #soa gather phi via `as_type`).
+Coercing inside the `phi()` builder is not sound: it runs in the join
+block, the incoming blocks are already terminated, and a bitcast emitted
+in the join does not dominate the incoming edge. The two `&m[k]` sites
+were simply the ones that skipped the idiom. The fix therefore keeps the
+verifier strict and retags at the source, in each incoming block.
+
+**Fix.** Both sites now join at the contextual address type
+`^elem` (`types.add_pointer(tt, e.type)` for the index expression)
+instead of `rawptr`, with the cell word retagged by `coerce_operand` in
+the hit/done block and the missing arm a `const_int` of `^elem`. `^elem`
+(not `rawptr`) is required by the typed consumers the census shape also
+exercised once the phi itself matched: a `^int` return
+(`Ret: returned value has type rawptr, expected ^int`) and the
+multi-assign stores through the address (`Store: operand is not a
+pointer`). A first iteration joining at `rawptr` fixed bst (whose
+consumer is a `rawptr` call argument, unchecked by the verifier) but
+left that minimized shape invalid; joining at `^elem` fixes both.
+Changes are confined to `lower_map_index_addr` and
+`lower_map_index_addr_insert` in `src/ir/lower.odin`; no verifier,
+regalloc or frame-layout code touched, and no procedure name is
+special-cased - the rule is the general one the sibling sites already
+follow.
+
+**Evidence** (flock-serialized, `ODINC_NO_CACHE=1`):
+
+- Minimized repro (pre-fix): `get_ptr` (`return &m[k]`) failed with two
+  `Phi: incoming value type 15 does not match phi type 17` errors and
+  `put_two` (`m[1], m[2] = a, b`) with two `Select: arms must match`
+  errors; post-fix both are SSA-emitted under
+  `ODINC_DEBUG_IR_VERIFY=1 ODINC_DEBUG_SSA_VERIFY=1` and the program
+  exits 42, matching its direct build.
+- bst (`-backend:ssa`, both verify knobs): 316 SSA-emitted procedures,
+  identical to the no-verify run (was 315 vs 316), zero verifier
+  failures, `__pkg16$tracking_allocator_proc` SSA-emitted (with a
+  `ssa verify:` line), and the verify/no-verify program outputs are
+  byte-identical.
+- Regression coverage in `src/ir/lower_test.odin`: new
+  `test_map_index_addr_ssa_verify` (the minimized program compiled with
+  the real compiler under both verifiers; asserts `get_ptr` and
+  `put_two` SSA-emit and the binary exits 42 - the in-memory
+  `lower_and_verify` harness cannot lower maps, lacking the core:mem
+  helpers, verified empirically: no procedure lowers there) and a
+  `map_index_addr` PAIR case (direct-vs-SSA differential under both
+  allocators and pass modes).
+- Suites: `src/ir` 44/44 (`ODINC_BIN` set, so the compiled
+  differentials run), `src/backend/x64` 103/103. No new verifier
+  failures anywhere in these runs.
