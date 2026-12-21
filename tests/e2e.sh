@@ -2676,6 +2676,53 @@ expect_reject unknown_const_ident "not a compile-time constant" 'package main
 Y :: missing + 1
 main :: proc() {}'
 
+# Unused local constants are still resolved in checked procedures (and
+# rejected when invalid), matching the oracle.
+expect_reject local_const_unused_undeclared "not a compile-time constant" 'package main
+f :: proc() -> int {
+	e4 :: undeclared_name_5
+	return 1
+}
+main :: proc() { _ = f() }'
+
+expect_reject local_const_unused_div_zero "Division by zero not allowed" 'package main
+main :: proc() {
+	c :: 1 / 0
+	_ = 1
+}'
+
+expect_reject local_const_self_cycle "not a compile-time constant" 'package main
+main :: proc() {
+	c :: c + 1
+	_ = 1
+}'
+
+expect_reject local_const_instantiated_generic "not a compile-time constant" 'package main
+gen :: proc(x: $T) -> int {
+	c :: undeclared_xyz
+	return 1
+}
+main :: proc() { _ = gen(1) }'
+
+# Valid unused local constants stay accepted: scalar values, a forward
+# reference to a later local constant, type and procedure aliases, and a
+# declaration in an inactive when branch.
+build_and_run local_const_unused_valid 10 'package main
+S :: struct { a: int }
+helper :: proc() -> int { return 5 }
+main :: proc() -> int {
+	a :: b + 1
+	b :: 2
+	c :: 42
+	A :: S
+	p :: helper
+	when false {
+		d :: undeclared_xyz
+	}
+	_ = A{}
+	return a + b + helper()
+}'
+
 expect_reject assign_global_type "cannot assign value of type bool to target of type int" 'package main
 g: int = 0
 main :: proc() {
