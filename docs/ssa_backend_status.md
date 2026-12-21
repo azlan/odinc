@@ -1001,6 +1001,87 @@ Evidence:
   `__pkg16$tracking_allocator_proc` on bst reproduces identically at
   dee33b5 - pre-existing, unrelated to this change.
 
+### M8.141 evidence
+
+**128-bit shifts by a 2-word count.**
+
+`lower_shift_pair` used to fail with "128-bit shift by a 2-word count" (4
+emitted instances in the M8.138 census: `internal_small_pow` and
+`_private_int_mul_comba` in core:math/big, declined there because correct
+lowering needs the >=128-count guard plus masked-count semantics at IR
+level). The count is now read as one unsigned 128-bit number, reusing the
+existing dynamic word composition.
+
+Reference semantics, probed empirically against the direct emitter and the
+official oracle (runtime counts through `#force_no_inline` procs; counts
+0, 63, 64, 127, 128, 200, 2^64, 2^64+5, 2^64+63, 2^64+128, and negative
+counts via transmute; binary and compound forms; u128 and i128):
+
+| count (as unsigned 128) | `<<` | `>>` on u128 | `>>` on i128 |
+| --- | --- | --- | --- |
+| 0 | identity | identity | identity |
+| 1..127 | normal | logical | arithmetic (sign-extending) |
+| >= 128 (high word nonzero, or low word >= 128) | 0 | 0 | sign fill (0 or -1) |
+
+No top-level masking to 6 bits: a count of 2^64+5 saturates, it does not
+shift by 5. Odin has no `>>>` token (both compilers reject it as a syntax
+error); the logical right shift is `>>` on an unsigned type. The oracle
+rejects signed count types outright ("Shift amount must be an unsigned
+integer"); odinc's sema currently accepts them - a pre-existing divergence
+outside this milestone - and both backends treat the count's bit pattern
+as unsigned, so a negative count saturates.
+
+- `lower_shift_pair` (`src/ir/lower.odin`): a Pair_Int count whose
+  distinct-resolved kind is I128/U128 contributes `pair_lo` as the dynamic
+  count word and `pair_hi` to the branch tests: the zero test requires both
+  words zero, the saturate test is `hi != 0 || lo >= 128`; below 128 the
+  existing composition (0 / >=64 / <64 branches joined by phis, and the
+  constant-count word sequence for one-word counts) is reused unchanged.
+  Non-integer 2-word counts keep a precise failure naming the type. The
+  math/big census instances now lower instead of falling back.
+- Direct-emitter consistency fix (`emit_int128_binary` in
+  `src/backend/x64/module_emit.odin`): the probe showed the dynamic
+  *binary* shift by a 2-word count used only the low word (2^64+5 shifted
+  by 5, 2^64 was the identity) - while the same emitter's
+  compound-assignment path (`emit_int128_compound_op`) and literal path
+  already saturated on a nonzero high word, matching the oracle. The
+  binary path now tests the count's high word and substitutes count 128,
+  exactly like the compound path. After the fix the direct probe output
+  is byte-identical to the oracle on every row.
+
+Declines / limitations:
+
+- Signed count *types* remain a sema divergence (oracle rejects, odinc
+  accepts); not touched here. The lowering treats every 2-word count as
+  unsigned, which matches the transmute-to-u128 reading on both backends.
+- The IR interpreter executes scalar binary ops on pair-typed values (the
+  `lower_binary` fallthrough for pair `|`/`+`/`-` and pair negation, which
+  lower to one scalar IR op on the pair) on the low word only, dropping
+  the high word. Pre-existing and unrelated to this change - compiled
+  direct/SSA output is correct - but it constrains INTERP-case
+  construction: `pair_shift_wide_count`'s INTERP form uses hex-literal
+  counts and typed-constant i128 operands (which materialize as word
+  pairs) and word-extraction pattern checks, while its PAIR form uses the
+  natural source forms (`(u128(1) << 64) | 5`, transmute bit patterns,
+  negative counts via transmute). Word-wise pair scalar ops in the
+  interpreter (or at lowering) are the proper follow-up.
+
+Evidence:
+
+- The three-way probe (one program, builds under the direct emitter, the
+  oracle, and `-backend:ssa`): outputs identical on every boundary count
+  and form; all eight shift procs (`shl_u`, `shr_u`, `shl_i`, `shr_i`,
+  `shl_us`, `shr_is`, `shla_u`, `shra_i`) report `ssa emit` under
+  `ODINC_DEBUG_SSA=1` with no "2-word count" fallback.
+- `src/ir` 43/43 with the new INTERP and PAIR `pair_shift_wide_count`
+  cases (counts 0, 63, 64, 127, 128, 200, 2^64, 2^64+5, 2^64+63,
+  2^64+128 for `<<`/`>>`/`<<=`/`>>=` on u128/i128; the INTERP form also
+  asserts zero SSA fallbacks through the interp-matches-direct harness),
+  `src/backend/x64` 102/102. Commands:
+  `ODIN=/home/yuzer/code/Odin/odin ./build.sh`, then
+  `ODIN_ROOT=/home/yuzer/code/Odin ODINC_NO_CACHE=1 ODINC_BIN=$PWD/bin/odinc odin test src/ir -define:ODIN_TEST_THREADS=2`
+  and the same for `src/backend/x64`.
+
 ### M8.136 evidence
 
 **cstring16 comparison in SSA lowering.**
