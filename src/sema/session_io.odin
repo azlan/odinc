@@ -672,7 +672,7 @@ session_prev_proc_ranges :: proc(payload: []u8) -> (ranges: [][2]int, ok: bool) 
 	}
 	for _ in 0 ..< n_gs {
 		skip_str(&r)
-		persist.skip(&r, 2 + 24)
+		persist.skip(&r, 3 + 24)
 		if !r.ok { return nil, false }
 	}
 	n_gu := int(persist.get_u32(&r))

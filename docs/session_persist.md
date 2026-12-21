@@ -153,7 +153,9 @@ This exposed three latent format bugs, fixed along the way:
 ## 6. Verification
 
 - Unit: `sema.test_session_roundtrip` (export -> import -> re-export is
-  byte-identical; recheck against the imported session works).
+  byte-identical; the delta save's hand-mirrored payload walk agrees with the
+  export it wrote, and a delta export that copies every record reproduces the
+  full export byte for byte; recheck against the imported session works).
 - E2E (`tests/e2e.sh`): `session_resume_after_daemon_restart` (kill daemon,
   edit, resume, binary identical to a fresh build),
   `session_corrupt_entry_recovers` (corrupted entry falls back to a full
@@ -161,7 +163,7 @@ This exposed three latent format bugs, fixed along the way:
 - Corpus differential (seed -> kill daemon -> comment edit -> resume vs
   fresh reference, two rounds, byte + behavior comparison): **total** -
   49 suites byte-identical with resume accepted on both rounds,
-  `nbio`/`net` byte-identical via the `#load` fallback (section 7), and
+  `nbio`/`net` byte-identical via the `#load` fallback (section 8), and
   `http/server`/`sys/posix` pass as fail-equal (every mode rejects the
   merged program).
 - Existing differentials still pass: `tools/incr_diff.py` (53/53) and
@@ -169,7 +171,53 @@ This exposed three latent format bugs, fixed along the way:
 - Full suite: `TMPDIR=/var/tmp ODIN_ROOT=/home/server/code/Odin
   ODINC_NO_CACHE=1 ./tests/run.sh`.
 
-## 7. Residual risks / next steps
+## 7. Save cost (dirty-only export engagement)
+
+The save runs after every daemon request and after every full build, so its
+cost is paid constantly: ~92 ms on `tests/src/bst.odin` against a ~286 ms
+resume build. Three independent causes were fixed; the on-disk format is
+unchanged (the delta produces exactly the bytes a full export would, which
+section 6's unit test asserts, so no version bump is needed).
+
+1. **The delta never engaged.** `session_prev_proc_ranges` mirrors the
+   payload layout by hand, and it skipped two booleans plus the three ints of
+   each generic struct template where the export writes three booleans plus
+   three ints. The walk desynchronized on the first generic struct and the
+   save silently fell back to a full export on every program with one (bst:
+   all 1873 procedure records re-serialized per save). Fixed, with the unit
+   test above guarding the mirror: a one-byte drift now fails a test instead
+   of only losing the optimization.
+2. **The normalized type-table fingerprint was computed even when reused.**
+   When the raw table bytes equal the previous entry's, the stored
+   fingerprint is reused - but the expensive normalization (identity import
+   into a scratch table + re-export, ~151 M instructions) ran before the
+   check and its result was discarded. Now it only runs when the raw bytes
+   changed.
+3. **Every procedure was hashed twice per request.** The emission entry's
+   save and the session identity block need the same per-procedure
+   checked-content hashes, but each save built its own memo. One memo now
+   serves both (the driver reuses the replay memo when it still covers the
+   program; the daemon shares one for the emission and session saves).
+
+Measured on this machine, `bst.odin`, 7 interleaved rounds, one body edit per
+round, fresh process (`ODINC_NO_INCREMENTAL=1`), warm cache:
+
+| metric | before | after |
+| --- | ---: | ---: |
+| session save ms | 91.8 | 34.2 |
+| resume build total ms | 285.8 | 227.4 |
+| daemon next-request wall ms (server 39.4 both) | 137.7 | 78.5 |
+| resume build instructions (callgrind) | 3.09 B | 2.32 B |
+| of which session save | 0.98 B | 0.20 B |
+
+The daemon wall time is the next request's latency: saves run after the
+reply, but the single-threaded daemon cannot serve the next request while it
+saves, so the save cost leaks into the following build. What remains in the
+save is dominated by the type-table export (~177 M), which the entry needs to
+write and fingerprint; a cheaper table identity would be its own format
+change.
+
+## 8. Residual risks / next steps
 
 - `#load` with truly dynamic path expressions (not statically resolvable
   to a literal/concatenation/const path) still falls back unconditionally.
@@ -183,5 +231,6 @@ This exposed three latent format bugs, fixed along the way:
 - Generic templates are re-created by name + evaluated layout; two
   same-named templates in different packages would need the AST identity to
   disambiguate (currently refused -> fallback, never a wrong restore).
-- Save cost (~35% of a cold build on bst) is paid on every daemon request;
-  incremental/dirty-only export is the obvious optimisation if it matters.
+- Save cost is now ~34 ms on bst (section 7), dominated by the type-table
+  export the entry has to write and fingerprint; a cheaper table identity
+  (or storing the table once and reusing it) would be the next step.

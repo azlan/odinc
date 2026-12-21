@@ -57,6 +57,11 @@ Node :: struct {
 	next:  ^Node,
 }
 
+Pair :: struct($T: typeid) {
+	a: T,
+	b: T,
+}
+
 Shape :: union { int, f32 }
 
 Color :: enum u8 { Red, Green = 3, Blue }
@@ -77,6 +82,8 @@ sum :: proc(xs: []int) -> int {
 
 main :: proc() -> int {
 	n := Node{value = LIMIT, next = nil}
+	p := Pair(int){a = 1, b = 2}
+	_ = p
 	xs := []int{1, 2, 3}
 	s: Shape = int(7)
 	_ = s
@@ -136,6 +143,45 @@ test_session_roundtrip :: proc(t: ^testing.T) {
 			}
 		}
 		testing.expect(t, eq, "re-exported session differs")
+	}
+
+	// The dirty-only delta save mirrors the payload layout by hand: its
+	// procedure ranges must cover the same records the full export wrote, and
+	// a delta export that copies every record must reproduce the full export
+	// byte for byte. A one-byte drift in the mirror silently loses the delta
+	// (or copies a wrong record), so both are asserted, not inferred.
+	if len(a) == len(b) {
+		ranges, ranges_ok := session_prev_proc_ranges(a)
+		defer delete(ranges)
+		testing.expect(t, ranges_ok, "session_prev_proc_ranges rejected an export it wrote")
+		testing.expect_value(t, len(ranges), len(s2.program.procs))
+		if ranges_ok && len(ranges) == len(s2.program.procs) {
+			bad := 0
+			for rg in ranges {
+				rr := persist.reader_make(a[rg[0]:rg[1]])
+				rl := int(persist.get_u32(&rr))
+				if rg[1] - rg[0] != rl + 4 {
+					bad += 1
+				}
+			}
+			testing.expect_value(t, bad, 0)
+			w3 := persist.writer_make()
+			defer persist.writer_destroy(&w3)
+			unchanged := make([]bool, len(s2.program.procs))
+			defer delete(unchanged)
+			testing.expect(t, session_export_delta(&s2, &w3, nil, a, ranges, unchanged), "delta export refused")
+			c := persist.writer_bytes(&w3)
+			same := len(c) == len(b)
+			if same {
+				for i in 0 ..< len(b) {
+					if c[i] != b[i] {
+						same = false
+						break
+					}
+				}
+			}
+			testing.expect(t, same, "delta export differs from the full export")
+		}
 	}
 
 	// The imported session is usable: re-checking a procedure against it must

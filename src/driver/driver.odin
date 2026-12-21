@@ -1813,11 +1813,21 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 	}
 	if cache_on && inc_state != nil && !has_skips && session_persist_enabled() && !load_gate_blocked(ast_file, main_counts_before) {
 		t_ss0 := time.tick_now()
-		memo_s := proc_hash_memo_init(&program)
+		// Reuse the memo the emission replay just filled when it still covers
+		// the program: hashing every procedure again for the session identity
+		// block is the save's largest pure overhead.
+		memo_s := memo
+		fresh_memo := false
+		if !memo_ready || len(memo.hashes) != len(inc_state.session.program.procs) {
+			memo_s = proc_hash_memo_init(&inc_state.session.program)
+			fresh_memo = true
+		}
 		if session_persist_save(&inc_state.session, ast_file, main_counts_before, inc_state.body_hashes, loaded.imports_fp, cc.compiler_fp, inc_state.skel_hash, test_mode, abs_src, &memo_s) {
 			session_persist_trim()
 		}
-		proc_hash_memo_destroy(&memo_s)
+		if fresh_memo {
+			proc_hash_memo_destroy(&memo_s)
+		}
 		if show_timings {
 			fmt.eprintfln("timings: session persist save %.1f ms", time.duration_milliseconds(time.tick_diff(t_ss0, time.tick_now())))
 		}

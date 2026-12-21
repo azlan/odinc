@@ -415,12 +415,17 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 	defer delete(changed)
 	use_delta := false
 	if have_prev {
-		ranges, ranges_ok := sema.session_prev_proc_ranges(prev_payload)
+		ranges: [][2]int
+		ranges_ok: bool
+		ranges, ranges_ok = sema.session_prev_proc_ranges(prev_payload)
 		if ranges_ok && len(ranges) == len(prev_hashes) {
 			use_delta = true
 			prev_ranges = ranges
 		} else {
 			delete(ranges)
+		}
+		if debug {
+			fmt.eprintfln("session persist save: prev proc hashes %d, ranges ok %v (%d), delta %v", len(prev_hashes), ranges_ok, len(prev_ranges), use_delta)
 		}
 	}
 	defer delete(prev_ranges)
@@ -448,9 +453,11 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 	for b in tt_data {
 		raw_tt_fp = (raw_tt_fp ~ u64(b)) * 0x100000001b3
 	}
-	table_fp := normalized_table_fp(tt_data)
+	table_fp: u64
 	if have_prev && raw_tt_fp == prev_raw_tt {
 		table_fp = prev_types_fp
+	} else {
+		table_fp = normalized_table_fp(tt_data)
 	}
 	ident := persist.writer_make()
 	defer persist.writer_destroy(&ident)

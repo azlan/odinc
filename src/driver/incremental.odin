@@ -2013,23 +2013,24 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	// stale one costs a replay, never correctness. Saving before the reply
 	// would put the export and the write of the whole module state (~10 ms on
 	// bst) on the client's critical path.
+	//
+	// One memo serves both saves: the emission entry and the session identity
+	// block need the same per-procedure checked-content hashes.
+	memo := proc_hash_memo_init(&state.session.program)
 	if emit_persist_enabled() {
 		pkey := emit_persist_key(state.compiler_fp, .Direct, .Linear, .Basic, state.test_mode, state.imports_fp, state.skel_hash)
-		memo := proc_hash_memo_init(&state.session.program)
 		emit_persist_save(pkey, &state.emit_cache, &state.session.program, &memo)
-		proc_hash_memo_destroy(&memo)
 	}
 	// Persist the checker session too, so a later process can resume the
 	// re-check state instead of re-checking the program: the next build after
 	// a daemon restart is then warm. Saved after the reply, like the emission
 	// entry; the entry is re-validated on load, so a stale one is only a miss.
 	if session_persist_enabled() {
-		memo_s := proc_hash_memo_init(&state.session.program)
-		if session_persist_save(&state.session, state.session.file, state.main_counts, state.body_hashes, state.imports_fp, state.compiler_fp, state.skel_hash, state.test_mode, state.main_abs, &memo_s) {
+		if session_persist_save(&state.session, state.session.file, state.main_counts, state.body_hashes, state.imports_fp, state.compiler_fp, state.skel_hash, state.test_mode, state.main_abs, &memo) {
 			session_persist_trim()
 		}
-		proc_hash_memo_destroy(&memo_s)
 	}
+	proc_hash_memo_destroy(&memo)
 	context.allocator = persistent_alloc
 	arena.destroy(&req_ar)
 	return ok
