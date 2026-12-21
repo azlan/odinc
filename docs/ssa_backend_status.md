@@ -7660,12 +7660,18 @@ tail->head edge whose trampoline cannot be placed safely, and tails
    the original target, so only the taken edge restores. Vec128 values
    split with the 1-word shape since M8.150: one XMM head register (one
    header reservation), a 16-byte slot tail, and a single 16-byte restore
-   move. Still declined,
+   move. Rematerializable heads split since M8.151: a `Const` head's tail
+   is the rematerialized segment (uses are immediates, no slot), an
+   `Addr` head's tail is its spill slot, and both restore by re-emitting
+   the operand-free defining instruction into the head register at the
+   latch or on the conditional-edge trampoline instead of loading the
+   slot. Still declined,
    with precise reasons in `ra_loop_split_plan`: conditional edges whose
    trampoline cannot be placed safely (the function's last instruction
    can fall through into the appended blocks, the Jcc is in a parallel
    group, or the target block opens with parallel phi copies),
-   rematerializable values, values not live-in to a spanned
+   rematerializable values that are not their interval's head segment,
+   values not live-in to a spanned
    header, and splits whose tail reads `ra_split_victim`'s dominance check
    rejects (for example a post-loop read reachable through the header
    exit).
@@ -8035,3 +8041,64 @@ with `ODINC_BIN=$PWD/bin/odinc` 46/46 (15.9 s), including the new cases in
 all SSA configurations; `odin test src/backend/x64` 109/109. Cache-enabled
 repeat builds of the repro (SSA) also stay green (the pending cut-overs
 keep the emit-for-caching guards honest).
+## M8.151 rematerializable loop-carried splits
+
+**Rematerializable values now split inside loops they are live-in to,
+with the latch restore re-emitting the definition instead of loading a
+slot.** `ra_loop_split_plan` previously declined every rematerializable
+victim (`iv.remat != .None`), so a loop-carried constant or address under
+pressure fell back to a whole-segment spill. The plan now approves a
+rematerializable victim exactly when it is the head of its interval
+(first segment, segment start == interval start, template present);
+`ra_split_victim` gains a `loop_remat` mode for that first split, and
+`ra_rewrite` carries `remat_inst` on the latch/trampoline restore
+boundary (unconditional edges through `ra_emit_boundaries`, conditional
+edges through the M8.144 trampoline emission, which now emits the
+templates after the parallel moves exactly like `ra_emit_boundaries`).
+The template destination follows the head location's bank (GP or XMM),
+and the per-batch remat list is unbounded (a latch may restore several
+rematerialized splits; the old fixed cap of four would have dropped the
+rest).
+
+Kinds (`ra_remat_kind` is the only classifier, and it guarantees exactly
+one definition and an operand-free template for both):
+
+| Kind | Template | Tail | Restore |
+|---|---|---|---|
+| `Const` (`Mov_Imm`, imm <= 0xffff_ffff) | `imm` only | the rematerialized segment (every tail use is the immediate; no slot written, no store-dominance check needed) | re-emit `Mov_Imm` into the head register |
+| `Addr` (`Alloca`/`Global_Addr`/`Proc_Addr`) | `imm` only (laid-out frame offset, global/procedure index) | plain spill slot (the at-def store feeds tail uses; a `.Remat` tail cannot serve Addr uses, which need a register, not an immediate) | re-emit the address definition into the head register, ignoring the slot |
+
+Both templates are operand-free, so re-emission at the latch/trampoline
+needs no operand to still hold its value there and no domination of the
+latch by the definition - the constraints a hypothetical `Mov reg,reg`
+copy kind would have faced. No such kind exists in `ra_remat_kind`, so
+there is nothing further to support. Declined precisely, on top of all
+the pre-existing plan declines (not live-in to a spanned header, no
+latch edge, unsafe trampoline placement, tail dominance for slot tails):
+a rematerializable value that is not its interval's head segment (a
+second-split `Const` tail is already rematerialized and has no head
+register to restore into), and one with no template instruction.
+2-word and Vec128 values are unchanged (`ra_remat_kind` returns `.None`
+for them; they split through the slot shapes of M8.137/M8.150).
+
+Evidence (flock-serialized, `ODINC_NO_CACHE=1`,
+`-define:ODIN_TEST_THREADS=2`):
+
+- `src/backend/x64` 114/114 (was 111/111): new
+  `test_loop_carried_const_splits_inside_loop` (head register + remat
+  tail, freed register reused, `Mov_Imm 9` restore immediately before
+  the latch jump), `test_loop_carried_const_splits_on_conditional_latch`
+  (restore only in the trampoline after the fallthrough `Ret`), and
+  `test_loop_carried_addr_splits_inside_loop` (slot tail, re-emitted
+  `Alloca` restore); all run the machine verifier (`verify=true`). The
+  old single-use decline test
+  (`test_loop_carried_const_never_splits_inside_loop`) now pins the
+  precise remaining behavior: a single-use const is rematerialized as a
+  whole (`state == Remat`, one segment, no split needed).
+- `src/ir` 46/46 with `ODINC_BIN` set, including the new PAIR case
+  `loop_carried_split_remat` (a `k := 9` constant proc on an
+  unconditional latch and a `p := &g_val` address proc on a conditional
+  `continue` latch, both under the 20-value pressure shape; direct,
+  linear/passes, linear/no-passes and spill exits agree, values
+  oracle-checked: const 44040/34320/57000, addr 43560/33600/56840 for
+  seeds 3/0/7).
