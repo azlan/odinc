@@ -7032,12 +7032,12 @@ phi as head `[42,173)` in GP 3/12 plus tail `[173,391)` spilled (slot 80).
 
 Evidence:
 
-- `src/backend/x64` 102/102: `test_loop_carried_pair_splits_inside_loop`
+- `src/backend/x64` 103/103: `test_loop_carried_pair_splits_inside_loop`
   (the flipped decline test: loop_split head register pair, spilled tail,
   both slot words in rewritten operands, both freed registers reused, both
-  restore moves immediately before the latch jump; verifier on), with the
-  conditional-latch, rematerializable-constant and store/reload dominance
-  declines unchanged.
+  restore moves immediately before the latch jump; verifier on) and its
+  Pair_Float twin in the XMM bank, with the conditional-latch,
+  rematerializable-constant and store/reload dominance declines unchanged.
 - `src/ir` 43/43 plain and 43/43 with `ODINC_BIN` set (the compiled
   differentials run), including the new PAIR case
   `loop_carried_split_pair` (the repro shape as a whole program, checked
