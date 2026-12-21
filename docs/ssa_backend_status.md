@@ -8966,3 +8966,103 @@ the new cases in all SSA configurations);
 `odin test src/backend/x64` 114/114. Remaining declines in this
 family: the sema-gated spreads/return forwarding above, and `or_*`
 forms (rejected by both checkers before lowering).
+## M8.160 the four verifier-invalid OLS procedures lower valid IR
+
+**Outcome.** The M8.154 quartet - `visit_function` (Load result
+type), `parse_file` (Phi incoming type), `float_of_size` (Ret
+`rawptr` vs `^Type_Info`), `internal_int_bitfield_extract` (Phi
+incoming type) - now lower verifier-valid IR. OLS under
+`ODINC_DEBUG_IR_VERIFY=1`: 3141 emitted / 374 fell back, identical
+to the no-verify run (was 3137 / 378), zero "verifier failed after
+the pass pipeline's input" lines, and all four procs SSA-emit. The
+verifier gained no relaxations and no proc name is special-cased;
+each fix retags at the lowering site that produced the ill-typed
+value (the M8.143 idiom). All changes are in `src/ir/lower.odin`.
+
+**Root causes and sites.**
+
+1. `float_of_size` (core:encoding/cbor): a static `type_info_of`
+   lowered to a `rawptr`-typed `Type_Info` inst, but the procedure
+   returns `^runtime.Type_Info` straight (`return type_info_of(f16)`),
+   so every Ret operand mismatched. Fix at construction: the static
+   producer now carries the expression's own type (`e.type`, like the
+   dynamic form already did; sema-retyped rawptr contexts keep
+   `rawptr`). Selection ignores the inst type and the named-result /
+   assignment paths already coerced, so nothing downstream changes.
+2. `internal_int_bitfield_extract` (core:math/big): `return 1 if
+   cond else 0, nil` with result `_WORD` (distinct u128). The ternary
+   arms are untyped int constants and `coerce_operand` silently
+   returned them unchanged for a `.Pair_Int` target (its bail-out
+   precedes the scalar conversion path), so int consts fed a
+   pair-typed phi. This also **miscompiled** without verification:
+   the pair phi's incoming scalar vregs left the high word garbage
+   (a minimized `extract_single(true) != 1` panics under plain
+   `-backend:ssa`, passes under direct and the oracle). Fix in
+   `coerce_operand`: `.Int` -> `.Pair_Int` extends the high word
+   exactly like the user cast in `lower_conversion` (`Make_Pair`
+   with a Sar sign fill / constant 0), and `.Pair_Int` -> `.Int`
+   takes the low word (`Pair_Lo`), mirroring the same table.
+3. `parse_file` (core:odin/parser): `maybe.? or_else p.curr_tok`.
+   The Type_Assert arm of `lower_or_else` returned the payload
+   address typed `^Maybe(Token)` into a `^Token` (memory-class) phi;
+   the map arm next to it already retyped via `payload_ptr`. Fix:
+   the memory-class hot arm is `payload_ptr(r.payload, value_type)`,
+   and the identical latent shape in `lower_type_assert_abort`
+   (single-value `v.(T)` with a memory-class `T`) gets the same
+   retype.
+4. `visit_function` (OLS): `for &arg in v.args` passing each `^Expr`
+   element where `^ast.Node` is expected. Sema's ref-local probe
+   builds a Deref typed at the element type, then the using-chain
+   coercion retypes that Deref in place to the wanted `^Node`
+   (offset 0), leaving a Deref whose operand points at `^Expr`.
+   Lowering loaded `^Node` through it. Fix in the `.Deref` case,
+   mirroring the existing `.Local` compensation: when the operand
+   is pointer-typed, its pointee differs from the result type, and
+   the sizes agree, load the operand's pointee and retag with
+   `coerce_operand` (a bitcast here). This also miscompiled under
+   plain `-backend:ssa` (it loaded the element's first word as the
+   argument); after the fix SSA matches direct on the repro.
+
+**Evidence** (flock-serialized, `ODINC_NO_CACHE=1`). Minimized
+single-file repros per shape, built `-backend:ssa` plain and with
+`ODINC_DEBUG_IR_VERIFY=1 ODINC_DEBUG_SSA_VERIFY=1`: before, each
+showed its verifier error (and shapes 2/4 also exited 1 at runtime
+under plain SSA); after, zero verifier failures, all procs
+SSA-emitted, exits match the direct builds (shape 4's repro
+expectations corrected against direct: SSA and direct outputs are
+identical). OLS full build (`-collection:src=.../ols/src
+-no-bounds-check -o:speed -define:VERSION=dev -backend:ssa
+-show-timings`): no-verify 3141/374 before and after;
+IR-verify 3137/378 before, 3141/374 after (bit-identical timings
+line), binary prints `ols version dev`. bst under both verifiers:
+317 emitted, binary byte-identical to the no-verify build.
+
+**Coverage.** `src/ir/lower_test.odin`: strict-verifier in-memory
+shapes `ternary_pair_arms` and `for_ref_using_convert` in
+`test_strict_verifier_shapes`, and
+`test_verifier_quartet_ssa_verify` (the M8.143 compiled-emission
+pattern: all four shapes in one program under both verifiers,
+asserting `float_of_size`/`extract_bits`/`pick_tok`/`loop_ref_sum`
+SSA-emit and exit 42; the signed-negative ternary arm's
+sign-extended high word is pinned there too). The in-memory harness
+cannot check the two `base:runtime` shapes (Type_Info return,
+`runtime.Maybe`), verified empirically, hence the compiled test.
+
+**Not closed here (pre-existing, outside src/ir).** (a) OLS with
+`ODINC_DEBUG_SSA_VERIFY=1` (machine verifier) still aborts on
+`add_return_hints` ("v8 use at 352 is not dominated by its last
+boundary at 299", `ssa_regalloc.odin:1179` panic): reproduced at
+the base commit 3d7ac47 with the machine verifier alone, before
+any of these changes, and unchanged after - a regalloc
+live-range/remat issue, not a lowering type error; the IR verifier
+failure count under both knobs is 0. (b) odinc's direct emitter
+mishandles the multi-return distinct-u128 ternary and its
+signed-negative i128 arm (returns wrong values where SSA and the
+oracle agree); left for the direct-emitter owner, which is why the
+ternary shape is pinned by the compiled SSA test instead of a
+direct-compared INTERP case.
+
+Suites under flock (`ODIN_ROOT=/home/$USER/code/Odin
+ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, binary rebuilt
+via `./build.sh`): `odin test src/ir` with `ODINC_BIN` 48/48,
+`odin test src/backend/x64` 114/114.
