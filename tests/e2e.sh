@@ -5822,6 +5822,34 @@ else
 	pass=$((pass + 1))
 fi
 
+# The entry package is checked whole, like the reference: an unreachable
+# procedure of the package being checked is rejected on both the check and
+# build paths (imported packages stay reachable-only), while a valid dead
+# procedure changes nothing.
+CHECK_DEAD_ENTRY="$TMP/check_dead_entry.odin"
+printf '%s\n' 'package main
+main :: proc() {}
+dead :: proc() -> int { return missing_dead_name }' > "$CHECK_DEAD_ENTRY"
+if odinc_bin check "$CHECK_DEAD_ENTRY" >"$TMP/check_dead_entry.out" 2>"$TMP/check_dead_entry.err"; then
+	echo "FAIL check_dead_entry_proc_rejects: expected failure" >&2
+	fail=$((fail + 1))
+elif ! grep -q "missing_dead_name" "$TMP/check_dead_entry.err"; then
+	echo "FAIL check_dead_entry_proc_rejects: missing diagnostic" >&2
+	cat "$TMP/check_dead_entry.err" >&2
+	fail=$((fail + 1))
+else
+	echo "ok   check_dead_entry_proc_rejects"
+	pass=$((pass + 1))
+fi
+
+expect_reject build_dead_entry_proc_rejected "missing_dead_name" 'package main
+main :: proc() {}
+dead :: proc() -> int { return missing_dead_name }'
+
+build_and_run dead_entry_proc_valid 42 'package main
+dead_unused :: proc() -> int { return 1 }
+main :: proc() -> int { return 42 }'
+
 # Local imported package bodies are checked (the check-mode stdlib body skip
 # must not hide user package errors), and the validation cache invalidates when
 # the imported package changes.
