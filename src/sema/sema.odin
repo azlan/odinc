@@ -1111,24 +1111,15 @@ find_const :: proc(env: ^Const_Env, name: string) -> int {
 // preceding declaration; fall back to the first entry.
 @(private)
 find_const_at :: proc(env: ^Const_Env, name: string, pos: int) -> int #no_bounds_check {
-	// Names without the parser's "$nested" disambiguation marker are
-	// unique in the env, so the index map hit is definitive.
-	if len(env.entry_indices_by_name.hashes) > 0 && !strings_contains(name, "$nested") {
-		if ent, ok := strtab.get(&env.entry_indices_by_name, name); ok {
-			idx := ent.first
-			if const_entry_active(env, idx) {
-				return idx
-			}
-			if act := find_const_active(env, name); act >= 0 {
-				return act
-			}
-			// Every entry of this name is inactive: undeclared.
+	// The "$nested" classification is only needed on an index hit (both
+	// branches miss identically), so probe the index first: most lookups
+	// miss and skip the marker scan entirely.
+	if len(env.entry_indices_by_name.hashes) > 0 {
+		ent, ok := strtab.get(&env.entry_indices_by_name, name)
+		if !ok {
 			return -1
 		}
-		return -1
-	}
-	if len(env.entry_indices_by_name.hashes) > 0 {
-		if ent, ok := strtab.get(&env.entry_indices_by_name, name); ok {
+		if has_dollar_nested(name) {
 			best := -1
 			best_pos := -1
 			for i in ent.list {
@@ -1151,6 +1142,16 @@ find_const_at :: proc(env: ^Const_Env, name: string, pos: int) -> int #no_bounds
 			}
 			return -1
 		}
+		// Names without the parser's "$nested" disambiguation marker are
+		// unique in the env, so the index map hit is definitive.
+		idx := ent.first
+		if const_entry_active(env, idx) {
+			return idx
+		}
+		if act := find_const_active(env, name); act >= 0 {
+			return act
+		}
+		// Every entry of this name is inactive: undeclared.
 		return -1
 	}
 	best := -1
@@ -4923,7 +4924,7 @@ intrinsic_alias_base :: proc(env: ^Const_Env, name: string, pos: int) -> string 
 	cur := name
 	cur_pos := pos
 	for _ in 0 ..< 16 {
-		if strings_contains(cur, "$nested") {
+		if has_dollar_nested(cur) {
 			cacheable = false
 		}
 		idx := find_const_at(env, cur, cur_pos)
@@ -16593,13 +16594,35 @@ proc_declares_poly_params :: proc(p: ^ast.Proc) -> bool {
 	return false
 }
 
-is_nested_decl_name :: proc(name: string) -> bool #no_bounds_check {
-	if strings_contains(name, "__odinc_nested_") {
-		return true
-	}
+// has_dollar_nested reports whether `name` carries the parser's "$nested"
+// disambiguation marker. One byte loop with immediate reject: most
+// candidates fail on the byte after '$'.
+has_dollar_nested :: proc(name: string) -> bool #no_bounds_check {
 	for ci := 0; ci + 7 <= len(name); ci += 1 {
 		if name[ci] == '$' && name[ci+1] == 'n' && name[ci+2] == 'e' && name[ci+3] == 's' && name[ci+4] == 't' && name[ci+5] == 'e' && name[ci+6] == 'd' {
 			return true
+		}
+	}
+	return false
+}
+
+is_nested_decl_name :: proc(name: string) -> bool #no_bounds_check {
+	// "__odinc_nested_" (15 bytes) or "$nested": single pass, rejecting
+	// each '_'/'$' candidate on its first mismatching byte instead of a
+	// substring search per candidate.
+	if len(name) < 7 {
+		return false
+	}
+	for ci := 0; ci < len(name); ci += 1 {
+		c := name[ci]
+		if c == '$' {
+			if ci + 7 <= len(name) && name[ci+1] == 'n' && name[ci+2] == 'e' && name[ci+3] == 's' && name[ci+4] == 't' && name[ci+5] == 'e' && name[ci+6] == 'd' {
+				return true
+			}
+		} else if c == '_' {
+			if ci + 15 <= len(name) && name[ci+1] == '_' && name[ci+2] == 'o' && name[ci+3] == 'd' && name[ci+4] == 'i' && name[ci+5] == 'n' && name[ci+6] == 'c' && name[ci+7] == '_' && name[ci+8] == 'n' && name[ci+9] == 'e' && name[ci+10] == 's' && name[ci+11] == 't' && name[ci+12] == 'e' && name[ci+13] == 'd' && name[ci+14] == '_' {
+				return true
+			}
 		}
 	}
 	return false
@@ -21178,7 +21201,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		// the type arguments from the substitutions in scope. Restricted to
 		// nested declarations to avoid speculative instantiation of unrelated
 		// generic types.
-		if strings_contains(te.name, "$nested") {
+		if has_dollar_nested(te.name) {
 			gi_gs := generic_struct_index_by_name(tt, te.name)
 			if gi_gs >= 0 {
 				g := &tt.generic_structs[gi_gs]
@@ -36457,7 +36480,7 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 			if !is_conversion {
 				target_type, is_conversion = conversion_target(conv_base)
 			}
-			if !is_conversion && strings_contains(e.name, "$nested") {
+			if !is_conversion && has_dollar_nested(e.name) {
 				// A nested type referenced by its mangled name: resolve it
 				// exactly (the conv_base fallbacks below would suffix-match
 				// an unrelated imported type of the same base name).
@@ -42349,23 +42372,16 @@ strings_contains :: proc(haystack, needle: string) -> bool #no_bounds_check {
 	if nlen > len(haystack) {
 		return false
 	}
+	// Haystacks here are short names: one direct loop avoids an
+	// index_byte call (and slice recreations) per candidate position.
 	first := needle[0]
-	// Jump between candidate first bytes with memchr (via index_byte) instead
-	// of testing every position: needles here are name fragments whose first
-	// byte is rare in the haystack.
-	rest := haystack
-	for {
-		i := strings.index_byte(rest, first)
-		if i < 0 {
-			return false
-		}
-		rest = rest[i:]
-		if len(rest) < nlen {
-			return false
+	for i := 0; i + nlen <= len(haystack); i += 1 {
+		if haystack[i] != first {
+			continue
 		}
 		ok := true
-		for j in 1 ..< nlen {
-			if rest[j] != needle[j] {
+		for j := 1; j < nlen; j += 1 {
+			if haystack[i+j] != needle[j] {
 				ok = false
 				break
 			}
@@ -42373,8 +42389,8 @@ strings_contains :: proc(haystack, needle: string) -> bool #no_bounds_check {
 		if ok {
 			return true
 		}
-		rest = rest[1:]
 	}
+	return false
 }
 
 @(private)
