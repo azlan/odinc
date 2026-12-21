@@ -7539,7 +7539,7 @@ Evidence:
   `loop_split` mark, whole-register or whole-slot placement); after, it
   splits with the restore on the taken edge only.
 
-## M8.145 Vec128 loop-carried splits
+## M8.150 Vec128 loop-carried splits
 
 **Vec128 values split inside loops, restoring the whole vector at the latch.**
 
@@ -7658,7 +7658,7 @@ tail->head edge whose trampoline cannot be placed safely, and tails
    rewrite redirects the Jcc to a trampoline appended at the end of the
    function that restores the head register(s) from the slot and jumps to
    the original target, so only the taken edge restores. Vec128 values
-   split with the 1-word shape since M8.145: one XMM head register (one
+   split with the 1-word shape since M8.150: one XMM head register (one
    header reservation), a 16-byte slot tail, and a single 16-byte restore
    move. Still declined,
    with precise reasons in `ra_loop_split_plan`: conditional edges whose
