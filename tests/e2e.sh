@@ -20911,6 +20911,37 @@ else
 	fail=$((fail + 1))
 fi
 
+# The incomplete test is per declaration, not per name: pruned_names is a
+# union over every skipped package, so a plain builtin call (make/len/delete/
+# ...) or a conversion into a pruned package's type must not mark the
+# interface incomplete - their lowerings never consult the pruned package's
+# AST. A pruned check of bst (which calls both through core:os and friends)
+# must complete without the retry and must still hit interfaces.
+IM_DIR="$TMP/im_names"
+IM_CACHE="$TMP/im_names_cache"
+mkdir -p "$IM_DIR"
+im_check() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$IM_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_DEBUG_SKIPPABLE=1 "$ODIN_BIN" "$@"
+}
+cp "$ROOT/tests/src/bst.odin" "$IM_DIR/bst.odin"
+im_ok=0
+if im_check check "$IM_DIR/bst.odin" >/dev/null 2>&1; then
+	sed -i 's/search :: proc(tree: BST, v: int) -> bool {/search :: proc(tree: ^BST, v: int) -> bool {/; s/search(tree, 3)/search(\&tree, 3)/; s/search(tree, 9)/search(\&tree, 9)/' "$IM_DIR/bst.odin"
+	if im_check check -show-timings "$IM_DIR/bst.odin" 2>"$TMP/im_names.err" &&
+	   grep -qE "interface load [0-9.]+ ms \([1-9][0-9]* hit\)" "$TMP/im_names.err" &&
+	   ! grep -q "iface retry" "$TMP/im_names.err"; then
+		im_ok=1
+	fi
+fi
+if (( im_ok == 1 )); then
+	echo "ok   iface_names_not_incomplete"
+	pass=$((pass + 1))
+else
+	echo "FAIL iface_names_not_incomplete: a builtin/conversion name must not retry" >&2
+	cat "$TMP/im_names.err" >&2
+	fail=$((fail + 1))
+fi
+
 # Persistent daemon session (ODINC_CACHE=all): the daemon's checker
 # session is written to disk, so the first build after a daemon restart resumes
 # it instead of re-checking the whole program. Every resumed build must match
