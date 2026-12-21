@@ -7903,3 +7903,80 @@ the 256/512-bit pclmulqdq forms and the 256-bit AVX2 intrinsics behind
 (precise decline, direct dispatch by fallback), and the scalar
 SSE4.2/AES/SHA intrinsics the direct emitter lowers at call sites
 (the same selector-intercept shape can take them one by one).
+
+## M8.147 128-bit int <-> float conversions lowered exactly in SSA
+
+**Problem.** `SIToFP`/`UIToFP`/`FPToSI`/`FPToUI` on a 128-bit integer
+were declined by selection ("unary op on a 2-word value": 16 census
+sites in `core:encoding/json` - `parse_float`, `unmarshal_scalar`,
+`assign_int`, `integer_fits`). The direct emitter's sequences are
+branched (`emit_i128_mag_to_f64`, `emit_f64x_to_i128`), so they could
+not be mirrored as single MIR ops; a branchless `hi*2^64 + lo`
+composition through f64 double-rounds. At IR level, though, the
+algorithms can be mirrored as branchless `Select` sequences over the
+two 64-bit words, needing no new IR or MIR ops.
+
+**Fix** (`src/ir/lower_i128conv.odin`, wired into `lower_conversion`,
+`convert_value` and `lower_f16_conversion` in `src/ir/lower.odin`):
+
+- i128/u128 -> f64: conditional two's-complement negate for signed
+  values, then the magnitude conversion of `emit_i128_mag_to_f64`:
+  `hb = 63 - clz(hi)`, `s = hb + 12`, mantissa `mag >> s` split across
+  the words at `s >= 64`, guard bit at position `s-1`, sticky = OR of
+  the discarded low bits, round ties to even, mantissa overflow to
+  2^53 renormalizes with exponent +1; `hi == 0` selects the plain
+  u64->f64 conversion. The guard/sticky split is at `s > 64` (at
+  `s == 64` the guard is lo's top bit). f32 truncates that f64, exactly
+  as the direct emitter's `cvtsd2ss`.
+- f32/f64 -> i128/u128: widen to f64, split the sign, saturate
+  (|f| >= 2^127 signed, sign or |f| >= 2^128 unsigned), reconstruct
+  the magnitude as `lo = trunc(rem)`, `hi = trunc(|f| * 2^-64)` with
+  `rem = |f| - f64(hi) * 2^64` (the split at 2^64 goes through an
+  exact subtract-2^63 u64 truncator mirroring `emit_f64x_to_u64`),
+  then conditionally negate. `hi` is exact because it derives from a
+  53-bit mantissa (`f64(hi)` never rounds) and the subtraction is
+  exact because both terms are multiples of 2^(E-52). Every selected
+  shift amount stays below 64, so selection's checked shifts and the
+  interpreter's masked shifts agree on every selected value.
+- f16 edges reuse the same sequences (i128 -> f64 -> f32 -> f16 bits;
+  f16 -> f32 -> f64 -> i128), matching the direct emitter.
+
+**Bit-exactness evidence** (flock-serialized builds, `ODINC_NO_CACHE=1`):
+
+- Python simulation of `emit_f64x_to_i128` against exact truncation:
+  0 mismatches over 600k random finite f64s. The i128->f32 via-f64
+  double-rounding candidate `2^100 + 2^77 + 2^76 - 1` (just below an
+  f32 tie that rounds up) rounds *up* through f64 and *down* in exact
+  single rounding; the oracle also rounds up, i.e. oracle == direct on
+  f32 as well (verified on the compiled binaries).
+- Three-way compiled differential (oracle / odinc-direct / odinc-SSA,
+  outputs as bit patterns): a curated corpus (42 u128 patterns incl.
+  2^127, 2^127-1, 2^64±1, -2^127, ties at the guard bit, mantissa
+  overflow `2^117-1`/`2^65-1`, and the f32 double-rounding candidates;
+  32 f64 + 13 f32 patterns incl. ±inf, NaN, saturation thresholds) and
+  a randomized corpus (2577 u128 + 70 negative + 2520 f64 + 505 f32 +
+  205 f16 patterns, 5877 lines): SSA output is byte-identical to
+  direct on all 6,452 lines (an `s == 64` guard-split bug found by the
+  randomized corpus was fixed and is covered by `2^117-1`).
+- A `core:encoding/json` + `core:strconv` probe (parse/format,
+  unmarshal into i128/u128/f64, the census procedures): oracle ==
+  direct == SSA byte-identical.
+- Regression coverage in `src/ir/lower_test.odin`: an INTERP case
+  (ties, overflow, saturation, truncation, infinities, f32 widening,
+  direct NaN semantics) and a PAIR case (same edges plus f16, under
+  both allocators and pass modes). Two localized interp fixes were
+  needed: the interpreter had no `.Clz` case (added, operand-width
+  masked like selection's), and its pair `Bitcast` dropped the high
+  word (both words now preserved/reinterpreted).
+- Suites: `src/ir` 45/45 (`ODINC_BIN` set), `src/backend/x64` 109/109.
+
+**Declined / divergences.** None of the four directions is declined:
+i128/u128 -> f32/f64 and f32/f64 -> i128/u128 (plus the f16 edges) all
+lower. One pre-existing direct-vs-oracle divergence is inherited
+deliberately: float -> i128/u128 of NaN leaks `cvttsd2si`'s indefinite
+value through the direct emitter's unordered-compare saturation path
+(+NaN -> 2^63 in magnitude, -NaN signed -> -(2^63)), while the oracle
+saturates NaN by sign like an overflow. The SSA expansion mirrors the
+direct emitter bit-for-bit here (backend policy: direct is the
+reference); matching the oracle instead would be a one-line saturation
+condition (`sat_c |= is_nan`) if the direct backend is ever fixed.
