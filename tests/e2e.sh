@@ -9504,6 +9504,110 @@ else
 	fail=$((fail + 1))
 fi
 
+# Directory entry: the loader accepts a package directory for check, build and
+# test, compiling every .odin file of it (including *_test.odin) as one package.
+DIR_MODE="$TMP/dir_mode"
+mkdir -p "$DIR_MODE/pkg"
+cat > "$DIR_MODE/pkg/common.odin" <<'EOF'
+package pkg
+
+counter := 0
+bump :: proc() { counter += 1 }
+EOF
+cat > "$DIR_MODE/pkg/tests_test.odin" <<'EOF'
+package pkg
+
+import "core:testing"
+
+@(test)
+test_bump :: proc(t: ^testing.T) {
+	bump()
+	testing.expect(t, counter == 1)
+	// Test mode defines ODIN_TEST for every file of the package.
+	when ODIN_TEST {
+	} else {
+		testing.expect(t, false)
+	}
+}
+EOF
+if odinc_bin test "$DIR_MODE/pkg" -o "$DIR_MODE/pkg_bin" >/dev/null 2>&1; then
+	echo "ok   odinc_test_directory"
+	pass=$((pass + 1))
+else
+	echo "FAIL odinc_test_directory: expected exit 0" >&2
+	fail=$((fail + 1))
+fi
+cat > "$DIR_MODE/pkg/failing_test.odin" <<'EOF'
+package pkg
+
+@(test)
+test_fail :: proc() { panic("boom") }
+EOF
+if odinc_bin test "$DIR_MODE/pkg" -o "$DIR_MODE/pkg_fail_bin" >/dev/null 2>&1; then
+	echo "FAIL odinc_test_directory_failures: expected nonzero exit" >&2
+	fail=$((fail + 1))
+else
+	echo "ok   odinc_test_directory_failures (nonzero exit)"
+	pass=$((pass + 1))
+fi
+rm -f "$DIR_MODE/pkg/failing_test.odin"
+# -build-mode:test builds (and keeps) the testing executable without running it.
+if odinc_bin build "$DIR_MODE/pkg" -build-mode:test -out:"$DIR_MODE/pkg_test_exe" >/dev/null 2>&1 \
+	&& [[ -x "$DIR_MODE/pkg_test_exe" ]] \
+	&& run_bin "$DIR_MODE/pkg_test_exe" >/dev/null 2>&1; then
+	echo "ok   odinc_build_mode_test"
+	pass=$((pass + 1))
+else
+	echo "FAIL odinc_build_mode_test: expected a kept executable that passes" >&2
+	fail=$((fail + 1))
+fi
+# A test package may declare its own main (the official driver keeps it as an
+# ordinary procedure; the testing runner is the entry point).
+mkdir -p "$DIR_MODE/main_pkg"
+cat > "$DIR_MODE/main_pkg/main.odin" <<'EOF'
+package main
+
+main :: proc() { }
+EOF
+cat > "$DIR_MODE/main_pkg/tests.odin" <<'EOF'
+package main
+
+import "core:testing"
+
+@(test)
+test_ok :: proc(t: ^testing.T) { testing.expect(t, true) }
+EOF
+if odinc_bin test "$DIR_MODE/main_pkg" -o "$DIR_MODE/main_pkg_bin" >/dev/null 2>&1; then
+	echo "ok   odinc_test_directory_user_main"
+	pass=$((pass + 1))
+else
+	echo "FAIL odinc_test_directory_user_main: expected exit 0" >&2
+	fail=$((fail + 1))
+fi
+# A plain executable package directory builds and runs too.
+mkdir -p "$DIR_MODE/app"
+cat > "$DIR_MODE/app/a.odin" <<'EOF'
+package app
+
+import "core:fmt"
+
+main :: proc() { fmt.println(greeting()) }
+EOF
+cat > "$DIR_MODE/app/b.odin" <<'EOF'
+package app
+
+greeting :: proc() -> string { return "hello from dir" }
+EOF
+if odinc_bin check "$DIR_MODE/app" >/dev/null 2>&1 \
+	&& odinc_bin build "$DIR_MODE/app" -out:"$DIR_MODE/app_bin" >/dev/null 2>&1 \
+	&& [[ "$(run_bin "$DIR_MODE/app_bin")" == "hello from dir" ]]; then
+	echo "ok   odinc_check_build_directory"
+	pass=$((pass + 1))
+else
+	echo "FAIL odinc_check_build_directory: directory entry did not build and run" >&2
+	fail=$((fail + 1))
+fi
+
 # -define:NAME=VALUE feeds #config: bool, integer and string values, in
 # constant position and in `when` conditions (file scope and procedure scope).
 # An undefined name keeps its default.
