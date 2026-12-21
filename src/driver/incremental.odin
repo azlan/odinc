@@ -69,6 +69,10 @@ Incremental_State :: struct {
 	skel_base_hash:  packages.Fingerprint,
 	body_hashes:     []packages.Fingerprint,
 	imports_fp:      packages.Fingerprint,
+	// Layout-only identity of the program's sources (emit_persist_identity):
+	// the bucket key of the persistent emission replay. Contents are never in
+	// it, so an edit keeps the daemon's saved entry reachable.
+	identity_fp:     packages.Fingerprint,
 	compiler_fp:     packages.Fingerprint,
 	manifest_paths:  packages.Manifest_Paths,
 	test_mode:       bool,
@@ -1495,7 +1499,7 @@ plan_const_edits :: proc(state: ^Incremental_State, new_ast: ^ast.File) -> (affe
 }
 
 // Prepares baseline hashes and metadata in state after a full build.
-incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File, counts: Main_Counts, imports_fp: packages.Fingerprint, compiler_fp: packages.Fingerprint, manifest_paths: packages.Manifest_Paths, test_mode: bool, cache_dir_path, abs_src: string) {
+incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File, counts: Main_Counts, imports_fp, identity_fp: packages.Fingerprint, compiler_fp: packages.Fingerprint, manifest_paths: packages.Manifest_Paths, test_mode: bool, cache_dir_path, abs_src: string) {
 	state.main_counts = counts
 	state.skel_hash = hash_file_skeleton(file, counts)
 	state.skel_base_hash = hash_file_skeleton_base(file, counts)
@@ -1504,6 +1508,7 @@ incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File
 		state.body_hashes[i] = hash_proc_body(file, i)
 	}
 	state.imports_fp = imports_fp
+	state.identity_fp = identity_fp
 	state.compiler_fp = compiler_fp
 	state.manifest_paths = manifest_paths
 	state.test_mode = test_mode
@@ -2018,7 +2023,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	// block need the same per-procedure checked-content hashes.
 	memo := proc_hash_memo_init(&state.session.program)
 	if emit_persist_enabled() {
-		pkey := emit_persist_key(state.compiler_fp, .Direct, .Linear, .Basic, state.test_mode, state.imports_fp, state.skel_hash)
+		pkey := emit_persist_key(state.compiler_fp, .Direct, .Linear, .Basic, state.test_mode, state.identity_fp)
 		emit_persist_save(pkey, &state.emit_cache, &state.session.program, &memo)
 	}
 	// Persist the checker session too, so a later process can resume the

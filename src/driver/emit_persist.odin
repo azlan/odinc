@@ -6,16 +6,19 @@
 // daemon running - can resume from it:
 //
 //     key   = H(compiler fingerprint, backend flags, test flag,
-//               imported package graph fingerprint, main skeleton hash)
+//               source layout identity: package/file paths, included flags,
+//               entry files - never file contents)
 //     blob  = globals fingerprint + x64.emit_cache_export (replay state,
 //               per-procedure checked-content hashes, procedure names)
 //
-// The key is the same dependency closure the whole-program cache uses: the
-// imported graph fingerprint covers every imported file's path, included flag
-// and contents, and the skeleton hash covers every declaration of the main
-// file except procedure bodies. A body edit therefore keeps the entry valid,
-// while a change to a declaration, a constant, a dependency, a backend flag or
-// the compiler invalidates it.
+// The key is a bucket, not the program identity. It deliberately excludes file
+// contents (and the main skeleton): any text edit - a comment, a body, a
+// declaration - must keep the entry reachable, and the entry is validated
+// field by field against the freshly checked program before a byte is
+// replayed: procedure names index by index, the globals fingerprint, the
+// program shape (counts, type table fingerprint, reach sets) and every
+// procedure's checked-content hash. An entry that does not match is a full
+// emission; the cache can only make a build faster.
 //
 // Replay is re-validated, never trusted:
 //   - the stored program shape must match (procedure/global/type counts, type
@@ -60,23 +63,44 @@ emit_persist_enabled :: proc() -> bool {
 	return cache_feature_enabled(.Emit_Replay)
 }
 
-// emit_persist_key derives the entry key. Every input is part of the identity
-// of the emitted module: flags that change code, the compiler itself, the full
-// imported dependency closure and the main file's skeleton.
-emit_persist_key :: proc(compiler_fp: packages.Fingerprint, backend: x64.Backend, regalloc: x64.Regalloc_Mode, passes: ir.Pass_Mode, test_mode: bool, imports_fp: packages.Fingerprint, skel_hash: packages.Fingerprint) -> packages.Fingerprint {
+// emit_persist_key derives the entry key. The key is a *bucket*, not the
+// program identity: it groups entries that could serve each other, and the
+// loaded entry is validated field by field against the freshly checked program
+// before any byte is replayed (see emit_persist_usable). Source contents are
+// deliberately not part of it - a comment or body edit must keep the entry
+// reachable - only the compiler, flags and the source layout (package and file
+// paths, build-tag inclusion, entry files) that makes two programs different
+// programs rather than two versions of one.
+emit_persist_key :: proc(compiler_fp: packages.Fingerprint, backend: x64.Backend, regalloc: x64.Regalloc_Mode, passes: ir.Pass_Mode, test_mode: bool, identity_fp: packages.Fingerprint) -> packages.Fingerprint {
 	key := compiler_fp
-	packages.fingerprint_add_string(&key, "odinc-emit-replay-v1")
+	packages.fingerprint_add_string(&key, "odinc-emit-replay-v2")
 	packages.fingerprint_add_u64(&key, u64(backend) + 1)
 	packages.fingerprint_add_u64(&key, u64(regalloc) + 1)
 	packages.fingerprint_add_u64(&key, u64(passes) + 1)
 	flag: [1]u8
 	flag[0] = 1 if test_mode else 0
 	packages.fingerprint_add_bytes(&key, flag[:])
-	packages.fingerprint_add_u64(&key, imports_fp.a)
-	packages.fingerprint_add_u64(&key, imports_fp.b)
-	packages.fingerprint_add_u64(&key, skel_hash.a)
-	packages.fingerprint_add_u64(&key, skel_hash.b)
+	packages.fingerprint_add_u64(&key, identity_fp.a)
+	packages.fingerprint_add_u64(&key, identity_fp.b)
 	return key
+}
+
+// emit_persist_identity folds the program's source-layout identity into the
+// entry key: the imported graph's structure fingerprint plus the entry
+// package's own file paths. File contents are never added, so editing any file
+// keeps the entry; adding, removing or renaming files or packages changes it.
+emit_persist_identity :: proc(loaded: ^packages.Loaded, main_abs: string, entry_paths: []string) -> packages.Fingerprint {
+	fp := packages.fingerprint_new()
+	if loaded != nil {
+		packages.fingerprint_add_u64(&fp, loaded.structure_fp.a)
+		packages.fingerprint_add_u64(&fp, loaded.structure_fp.b)
+	}
+	packages.fingerprint_add_string(&fp, main_abs)
+	packages.fingerprint_add_u64(&fp, u64(len(entry_paths)))
+	for p in entry_paths {
+		packages.fingerprint_add_string(&fp, p)
+	}
+	return fp
 }
 
 @(private)

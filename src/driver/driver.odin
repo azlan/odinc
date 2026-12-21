@@ -1432,6 +1432,20 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		return false
 	}
 
+	// Source-layout identity for the persistent emission replay: imported
+	// package/file paths and build-tag inclusion plus the entry files, never
+	// file contents (see emit_persist_identity). An edit of any file keeps the
+	// entry; adding, removing or renaming one changes it.
+	emit_identity_fp: packages.Fingerprint
+	if cache_on {
+		entry_paths := make([]string, len(entry.files))
+		for ef, i in entry.files {
+			entry_paths[i] = ef.path
+		}
+		emit_identity_fp = emit_persist_identity(&loaded, abs_src, entry_paths)
+		delete(entry_paths)
+	}
+
 	// Per-package emission cache. Keys are the index-free package identity
 	// (package_emit_keys) with the backend flags folded in; the backend adds a
 	// program-shape gate of its own before replaying anything. Its identity for
@@ -1623,7 +1637,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 				// Baselines come from the main-only parse above, exactly like
 				// a daemon request (the session's own AST is the flattened
 				// program, which package loading const-folded differently).
-				incremental_finalize_baseline(inc_state, new_ast, main_counts_before, loaded.imports_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
+				incremental_finalize_baseline(inc_state, new_ast, main_counts_before, loaded.imports_fp, emit_identity_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
 				inc_state.skel_hash = fp_with_flattened_loads(inc_state.skel_hash, ast_file)
 				inc_state.skel_base_hash = fp_with_flattened_loads(inc_state.skel_base_hash, ast_file)
 				copy(inc_state.body_hashes, session_entry.body_hashes)
@@ -1740,11 +1754,11 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		// the flattened AST would disagree with every later daemon/resume
 		// comparison. Fall back to the flattened file if that parse fails.
 		if bf := parse_main_baseline_file(inc_state, src_path, text, abs_src, &diags); bf != nil {
-			incremental_finalize_baseline(inc_state, bf, main_counts_before, loaded.imports_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
+			incremental_finalize_baseline(inc_state, bf, main_counts_before, loaded.imports_fp, emit_identity_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
 			inc_state.skel_hash = fp_with_flattened_loads(inc_state.skel_hash, ast_file)
 			inc_state.skel_base_hash = fp_with_flattened_loads(inc_state.skel_base_hash, ast_file)
 		} else {
-			incremental_finalize_baseline(inc_state, ast_file, main_counts_before, loaded.imports_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
+			incremental_finalize_baseline(inc_state, ast_file, main_counts_before, loaded.imports_fp, emit_identity_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
 		}
 	}
 
@@ -1773,12 +1787,8 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 	emit_stats: x64.Emit_Stats
 	defer emit_persist_destroy(&persist)
 	defer proc_hash_memo_destroy(&memo)
-	skel_hash: packages.Fingerprint
-	if cache_on {
-		skel_hash = hash_file_skeleton(ast_file, main_counts_before)
-	}
 	if persist_on {
-		persist_key = emit_persist_key(cc.compiler_fp, backend, regalloc, passes, test_mode, loaded.imports_fp, skel_hash)
+		persist_key = emit_persist_key(cc.compiler_fp, backend, regalloc, passes, test_mode, emit_identity_fp)
 		if memo_ready && len(memo.hashes) != len(program.procs) {
 			// Re-checks can append procedures: the restored memo no longer
 			// covers the program.
