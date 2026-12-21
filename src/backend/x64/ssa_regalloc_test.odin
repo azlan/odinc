@@ -1683,6 +1683,36 @@ test_alloca_objects_escape_and_derived_span :: proc(t: ^testing.T) {
 	testing.expect(t, fn.insts[0].imm != fn.insts[2].imm, "escaping object shared a slot")
 }
 
+// An Elem_Ptr-derived pointer stays inside its object: the object's span
+// covers the indexed accesses and the object remains confined.
+@(test)
+test_alloca_elem_ptr_stays_confined :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	a := tv(&fn)
+	b := tv(&fn)
+	idx := tv(&fn)
+	field := tv(&fn)
+	val := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(a), size = 32, align = 8}) // 0
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(idx), a = m_gp(.RSI)})           // 1
+	m_emit(&fn, M_Instr{op = .Elem_Ptr, type = types.RAWPTR, dst = m_vreg(field), a = m_vreg(a), b = m_vreg(idx), size = 4}) // 2
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(field), b = m_vreg(val)})        // 3
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(b), size = 16, align = 8}) // 4
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(b), b = m_vreg(val)})            // 5
+	m_emit(&fn, M_Instr{op = .Ret})                                                                // 6
+
+	alloc := M_Alloc{}
+	defer m_alloc_destroy(&alloc)
+	lv := ra_build_liveness(&fn)
+	defer ra_liveness_destroy(&lv)
+	used := ra_layout_allocas(&fn, &alloc, 0, &lv)
+	testing.expect_value(t, used, 32)
+	testing.expect(t, fn.insts[0].imm == fn.insts[4].imm, "Elem_Ptr-derived object did not share a slot")
+}
+
 // A shared slot's alignment and size are the maxima of its occupants.
 @(test)
 test_alloca_shared_slot_alignment :: proc(t: ^testing.T) {
@@ -1707,6 +1737,34 @@ test_alloca_shared_slot_alignment :: proc(t: ^testing.T) {
 	testing.expect_value(t, used, 64)
 	testing.expect(t, fn.insts[0].imm == fn.insts[2].imm, "disjoint objects did not share a slot")
 	testing.expect_value(t, fn.insts[0].imm % 64, i64(0))
+}
+
+// The layout places the strictest alignment first: an 8-byte object at
+// align 8 followed by a 16-byte object at align 16 wastes 8 bytes when laid
+// out in creation order (8 then 32), and none in alignment order (16 then 24).
+@(test)
+test_alloca_layout_places_stricter_alignment_first :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	holder := tv(&fn)
+	small := tv(&fn)
+	big := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(small), size = 8, align = 8})  // 0
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(holder), b = m_vreg(small)})         // 1 escapes
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(big), size = 16, align = 16})  // 2
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(holder), b = m_vreg(big)})           // 3 escapes
+	m_emit(&fn, M_Instr{op = .Ret})                                                                    // 4
+
+	alloc := M_Alloc{}
+	defer m_alloc_destroy(&alloc)
+	lv := ra_build_liveness(&fn)
+	defer ra_liveness_destroy(&lv)
+	used := ra_layout_allocas(&fn, &alloc, 0, &lv)
+	testing.expect_value(t, used, 24)
+	testing.expect_value(t, fn.insts[0].imm, i64(24))
+	testing.expect_value(t, fn.insts[2].imm, i64(16))
 }
 
 // A value live across a loop's back edge but used only after the loop has no
