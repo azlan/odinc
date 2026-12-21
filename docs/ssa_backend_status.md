@@ -7674,3 +7674,77 @@ follow.
 - Suites: `src/ir` 44/44 (`ODINC_BIN` set, so the compiled
   differentials run), `src/backend/x64` 103/103. No new verifier
   failures anywhere in these runs.
+## M8.145 interpreter word-wise pair scalar ops
+
+**Scalar IR ops on 2-word values execute both words in the IR interpreter.**
+
+This closes the interpreter limitation recorded in the M8.138 and M8.141
+sections above (append-only correction: their "the interpreter computes
+whole-pair u128 arithmetic on the low word only" notes no longer hold for
+the ops below; the M8.138 `loop_carried_split_pair` case stays a PAIR case
+because it pins compiled allocator split behavior, and `pair_i128_arith`
+stays PAIR as compiled coverage on top of the new INTERP case). Before,
+`interp_eval` ran every scalar binary/unary op through `reg_int` on the low
+word and zeroed the high word; `pair_scalar_ops` interpreted exit 1 (the
+first add check), `pair_andnot` and `pair_float_conv` likewise, and the
+count builtins failed with "unsupported instruction Clz" at every width.
+
+Survey (what lowering actually emits on pairs, and what selection does with
+it - the interpreter now mirrors the direct/oracle semantics in each row):
+
+| IR op on a pair operand | emitted by lowering? | selection | interpreter now |
+|---|---|---|---|
+| Add/Sub, Pair_Int (non-bit-set) | yes, `lower_binary` fallthrough (negation is Sub-from-zero, abs a scalar Neg) | `sel_pair_addsub` 128-bit | 128-bit add/sub |
+| Add/Sub, Bit_Set pair | no (word loops) | word-wise Or / AndNot | word-wise Or / AndNot |
+| Mul, Pair_Int | no (`lower_mul_pair`) | `sel_pair_mul` | low-128 product (defensive) |
+| Mul, Pair_Float (complex128 `*`) | yes, scalar Mul fallthrough | declines ("complex multiply") | declines precisely |
+| And/Or/Xor | yes, fallthrough | `sel_pair_bin` word-wise | word-wise (Pair_Float on bit patterns) |
+| AndNot (Not + And) | yes, fallthrough | declines the Not (`sel_un`) -> fallback | Not complements both words, so `&~` interprets |
+| Shl/Shr/Sar | no for i128/u128 (`lower_shift_pair`; scalar form defensive) | `sel_pair_shift`, 1-word count, >=128 saturates | mirrors `sel_pair_shift` (count = low word) |
+| SDiv/UDiv/SRem/URem | no (`lower_divmod_pair`) | declines (`sel_bin`) | declines precisely |
+| Neg, Pair_Int / Pair_Float | yes (abs path / `-complex128`) | `sel_pair_neg` (~x+1 / components) | 128-bit negate / component FNeg |
+| Not, Pair_Int | only via AndNot | declines | word-wise complement |
+| FAdd/FSub/FMul/FDiv, Sqrt, FCmp on a pair | no | declines | declines precisely |
+| FNeg, Pair_Float | no (Neg is emitted) | declines | component-wise (defensive) |
+| ICmp | yes | `sel_pair_icmp` | pre-existing pair compare; Pair_Float added as bit-pattern word compare |
+| Clz/Ctz/Popcount | scalar widths yes; u128 only via odinc-accepted builtins (the oracle rejects count builtins on u128) | declines pairs | implemented at every width (was unsupported for Clz/Ctz), 128-bit for pairs |
+| Byte_Swap, Pair_Int | yes (builtin on u128) | `sel_pair_byte_swap` expands | byte-reverse across both words |
+| Ext to Pair_Int / Trunc from Pair_Int | internal coercions only (user casts divert to Make_Pair/Pair_Lo) | declines both | Ext sign/zero-extends the high word; Trunc is the low word (unchanged); Pair_Float sources decline |
+| SIToFP/UIToFP from Pair_Int; FPToSI/FPToUI to Pair_Int | yes (user casts) | declines (`sel_un`) | host 128-bit casts at the destination/source precision; NaN float->pair declines (below) |
+| FPExt/FPTrunc on a pair | no | declines | declines precisely |
+| Atomic_RMW/CAS on a pair | no (lowering declines, M8.139) | declines | declines precisely (was low-word) |
+
+Float conversion evidence (three-way probes, direct vs oracle vs Python):
+int->f32/f64 on u128/i128 (including the 2^64 tie-to-even values and
+2^127/2^128 maxima) is correctly rounded and identical in both compilers;
+float->pair is identical including saturating overflow and infinities.
+NaN is the one divergence: the direct emitter keeps the cvttsd2si sentinel
+bits (positive NaN -> 2^63 with a zero high word, negative NaN -> 0 for
+unsigned / INT128_MIN for signed) while the oracle saturates, so the
+interpreter declines NaN->pair conversions precisely instead of picking a
+side. Count probes: odinc direct computes 128-bit
+clz/ctz/count_ones on u128 (0 -> 128, pattern popcount 64) and SSA falls
+back for those helpers ("ssa fallback: f (plan)"), as it does for u128 `&~`.
+
+New coverage: INTERP cases `pair_scalar_ops` (u128/i128 add/sub/or/and/xor
+with carry and borrow into the high word, negation incl. INT128_MIN, abs,
+signed/unsigned compares across both words, the M8.141 natural shape
+`(t << 64) | 5` as a runtime shift count incl. saturating counts via
+`0 - 1`, complex128 negation, u128 byte_swap; zero SSA fallbacks asserted
+by the compiled-differential harness) and `count_zeros_interp` (scalar
+clz/ctz/count_ones at u64/u32/u16/u8 widths); standalone interp-only
+`test_interp_pair_scalar_ops` for the shapes selection declines (`&~` on
+u128/i128, u128 count builtins, float<->pair conversions incl. the
+saturating and tie cases).
+
+Suites under flock (`ODIN_ROOT=/home/yuzer/code/Odin ODINC_NO_CACHE=1`,
+`-define:ODIN_TEST_THREADS=2`): interp-only `odin test src/ir` 44/44;
+after `ODIN=/home/yuzer/code/Odin/odin ./build.sh`, the same with
+`ODINC_BIN=$PWD/bin/odinc` 44/44 (15.3 s), including the
+direct-vs-interpreted and SSA (linear/passes, linear/no-passes, spill)
+exits matching on the new cases with zero fallbacks. `src/backend/x64`
+untouched. Still open, unchanged: pair->pair Bitcast word handling in the
+interpreter (concurrent work), Vec128 scalar arithmetic interpreting on
+the low word, and the selection declines above (compiled u128 `&~`, pair
+counts and float<->pair conversions still fall back to the direct emitter;
+the interpreter is now ahead of selection on those shapes).
