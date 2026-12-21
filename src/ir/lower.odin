@@ -702,6 +702,14 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 	if pd.is_foreign || pd.is_asm || pd.is_stub {
 		return false, fmt.aprintf("unsupported procedure kind (%s)", pd.name)
 	}
+	if pd.is_global_init {
+		// The global-init frame runs once at startup; aggregate literals in it
+		// whose address escapes (a map value's slice backing array) must live
+		// in static data, which the direct emitter allocates for this
+		// procedure (is_global_init in module_emit). Lowering would put them
+		// on the frame, so keep this one on the direct path.
+		return false, fmt.aprintf("global initializer (%s)", pd.name)
+	}
 	if pd.is_builtin_wrapper && !runtime_type_info_helper(pd.name) {
 		// Every base:runtime procedure carries the builtin-wrapper flag; the
 		// type reflection helpers have ordinary Odin bodies, the rest are
@@ -2182,26 +2190,32 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		vals := make([]Value_ID, len(stmt.exprs))
 		defer delete(vals)
 		for expr, i in stmt.exprs {
-			vals[i] = lower_expr(l, expr)
+			if expr.kind == .Conversion && expr.left != nil && expr.left.type != expr.type && types.kind_of(l.tt, expr.type) == .Any {
+				// An `any` target boxes a copy here: a later store may
+				// overwrite the source before this value is consumed.
+				vals[i] = lower_any_construct(l, expr, true)
+			} else {
+				vals[i] = lower_expr(l, expr)
+			}
 			if l.failed {
 				return
 			}
-		}
-		// A memory-object right-hand side is an address, not a copy. Storing
-		// the first target would then change what a later target's source
-		// reads (`a^, b^ = b^, a^` would end with both equal to b^), so every
-		// such value is copied to a temporary before the first store.
-		for v, i in vals {
-			if value_class(l.tt, stmt.lhs_list[i].type) != .Mem {
-				continue
+			// A memory-object right-hand side is an address, not a copy:
+			// snapshot it now, exactly like the direct emitter's result
+			// buffer. A later right-hand side may mutate the source
+			// (`m[0], _ = b, bump(&b)` must keep b's value from before the
+			// call), and a store to an earlier target must not change what a
+			// later target's source reads (`a^, b^ = b^, a^`).
+			// The value is an address (pointer-typed), so the aggregate
+			// nature comes from the target type.
+			if value_class(l.tt, stmt.lhs_list[i].type) == .Mem {
+				sz := types.size_of(l.tt, stmt.lhs_list[i].type)
+				if sz > 0 {
+					tmp := alloca_raw(&l.b, sz, max(types.align_of(l.tt, stmt.lhs_list[i].type), 8))
+					blit(&l.b, tmp, vals[i], i64(sz))
+					vals[i] = tmp
+				}
 			}
-			sz := types.size_of(l.tt, stmt.lhs_list[i].type)
-			if sz <= 0 {
-				continue
-			}
-			tmp := alloca_raw(&l.b, sz, max(types.align_of(l.tt, stmt.lhs_list[i].type), 8))
-			blit(&l.b, tmp, v, i64(sz))
-			vals[i] = tmp
 		}
 		for addr, i in addrs {
 			if bf_storage[i] != types.INVALID {
@@ -6153,6 +6167,14 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			mask_esize := mask_elem == types.INVALID ? 0 : types.size_of(l.tt, mask_elem)
 			data_esize := data_elem == types.INVALID ? 0 : types.size_of(l.tt, data_elem)
 			lane_select = mask_esize != data_esize
+			if !lane_select && mask_elem != types.INVALID {
+				// Half mask lanes compare as widened f32, which the packed
+				// integer compare below cannot express: keep them on the
+				// lane loop, which selects on a non-zero mask lane.
+				if types.kind_of(l.tt, resolve_distinct_type(l.tt, mask_elem)) == .F16 {
+					lane_select = true
+				}
+			}
 		}
 		if lane_select {
 			return lower_simd_mem_select(l, e)
@@ -6163,7 +6185,15 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if l.failed {
 			return INVALID_VALUE
 		}
-		return vec_select(&l.b, e.type, mask, x, y)
+		// The packed select is a bitwise blend, so every mask lane must be
+		// all ones or all zeros. A comparison produces exactly that, but a
+		// mask value is an ordinary boolean/integer vector: a b32 lane of
+		// `true` is 1, not 0xFFFF_FFFF, and an integer mask may be any
+		// non-zero value. The direct emitter selects a whole lane on any
+		// non-zero mask lane, so canonicalize first: lane != 0 -> all ones.
+		zero := const_int(&l.b, e.left.type, 0)
+		canon := vec_cmp(&l.b, e.left.type, .Ne, mask, zero)
+		return vec_select(&l.b, e.type, canon, x, y)
 
 	case .Simd_Reduce:
 		// Horizontal reduction to one lane. The op index matches the direct
@@ -13570,20 +13600,23 @@ zero_mem_value :: proc(l: ^Lowerer, ty: types.ID) -> Value_ID {
 // addressable source aliases its address, the direct emitter's rule (reflection
 // depends on it); anything else is parked in a temp.
 @(private)
-lower_any_construct :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+lower_any_construct :: proc(l: ^Lowerer, e: ^checked.Expr, force_copy := false) -> Value_ID {
 	src := e.left
 	src_ty := src.type
 	if types.kind_of(l.tt, src_ty) == .Any {
 		// Already an `any` (or a nil literal typed as one): nothing to box.
 		return lower_expr(l, src)
 	}
-	return lower_box_any(l, e.type, src)
+	return lower_box_any(l, e.type, src, force_copy)
 }
 
 // lower_box_any boxes the value of `src` into result type `any_ty`
-// ({data, type id}).
+// ({data, type id}). force_copy boxes a copy even of an addressable source:
+// multi-assignment evaluates every right-hand side before any store, and a
+// target may overwrite the boxed source, so the direct emitter disables its
+// lvalue aliasing there (in_multi_assign).
 @(private)
-lower_box_any :: proc(l: ^Lowerer, any_ty: types.ID, src: ^checked.Expr) -> Value_ID {
+lower_box_any :: proc(l: ^Lowerer, any_ty: types.ID, src: ^checked.Expr, force_copy := false) -> Value_ID {
 	src_ty := src.type
 	addr: Value_ID
 	is_lvalue := false
@@ -13600,6 +13633,14 @@ lower_box_any :: proc(l: ^Lowerer, any_ty: types.ID, src: ^checked.Expr) -> Valu
 		addr = lower_addr(l, src)
 		if l.failed {
 			return INVALID_VALUE
+		}
+		if force_copy {
+			sz := types.size_of(l.tt, src_ty)
+			if sz > 0 {
+				tmp := alloca(&l.b, src_ty)
+				blit(&l.b, tmp, addr, i64(sz))
+				addr = tmp
+			}
 		}
 	} else {
 		v := lower_expr(l, src)
