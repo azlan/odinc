@@ -609,6 +609,51 @@ as `folded reload(s)`.
 
 ## Evidence
 
+### M8.126 evidence
+
+**Map capacity, map assignment targets, and 2-word float copies.**
+
+The map surface was audited against the direct emitter
+(`src/backend/x64/module_emit.odin`): lookup (value, address and the
+`v, ok :=` pair), membership, insert, literal, delete, clear, iteration,
+`len`, the Map_Info reference and nil-header comparison were already lowered.
+Three holes remained, all closed here:
+
+- `cap(m)` fell back with "cap of unsupported type: Map". It now reads the
+  capacity out of the handle's data word exactly like the direct emitter: the
+  low six bits are log2(capacity), zero for a nil map, so the result is
+  `data == 0 ? 0 : 1 << (data & 63)`.
+- A map index in a multi-assignment target (`m[k], x = a, b`) had no key to
+  address: `lower_map_index_addr` yields the null address for a missing key
+  and the following store segfaulted, while the direct emitter inserts a zero
+  entry and retries (`emit_map_index_addr(insert_missing=true)`). The lookup
+  is split into `lower_map_lookup_prepare` (key and map expressions evaluated
+  once, matching the direct retry loop) and `lower_map_lookup_run` (helper
+  call plus packed-cell address, re-copying the header each run because an
+  insert can grow or rehash the map); `lower_map_index_addr_insert` inserts
+  through the set helper and retries once, bounded like the direct emitter.
+  (The official compiler rejects map values as multi-assignment targets;
+  odinc's direct backend implements the form, so the SSA backend must match
+  it rather than crash.)
+- Two-word *float* values (complex128) lost their second word on phi edges
+  and on `Copy`: `sel_phi_copies` and the `.Copy` case only special-cased
+  `Pair_Int`. Both now use the shared pair-class check and `sel_pair_mov`.
+  A `m[k]` read of a complex128 value joins the found and zero paths through
+  a phi, which is how the loss surfaced (`3+0i` instead of `3+4i`).
+
+Evidence:
+
+- `src/ir` 42/42 with the new PAIR cases `pair_float_map_phi` (complex128
+  map read, copy and phi), `map_cap` (empty and grown map, capacity a power
+  of two and stable) and `map_multi_assign_insert` (two-key stores, then a
+  swap through existing keys), each under linear scan with and without the
+  IR passes and the all-spilled reference.
+- `src/backend/x64` 97/97.
+- Oracle: `cap` agrees with the official compiler on nil and grown maps and
+  on distinct/pointer forms; the multi-assignment shape is rejected by the
+  official compiler, so its reference is odinc's direct emitter (same exit
+  status under direct and SSA).
+
 ### M8.118 evidence
 
 **`#simple` structs: the attribute reaches the type table and the raw-byte
@@ -6261,10 +6306,7 @@ differential is the corpus coverage. Validation: `src/ir` 38/38,
 
 ## Known gaps / next
 
-1. Aggregate coverage is partial: no map operations
-   beyond `len` (see the builtin-wrapper finding above), no map/dynamic
-   aggregate values beyond address passing,
-   and Blit/Mem_Zero
+1. Aggregate coverage is partial: Blit/Mem_Zero
    are word-unrolled only up to 256 bytes (larger copies use `rep
    movsb`/`rep stosb`). Bit sets of every width are covered: up to 16 bytes
    they are one/two integer words, wider ones are memory objects with
