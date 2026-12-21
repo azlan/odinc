@@ -17386,6 +17386,13 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					emit_copy_bytes(e, src_size)
 				} else if sk == .F32 || sk == .F64 {
 					emit_store_float_at_reg(e, sk, .RBP, -i32(src_off))
+				} else if sk == .I128 || sk == .U128 {
+					// Pair value: low word in RAX, high word in RDX (see
+					// emit_store_value_at_rbp). Staging only RAX here
+					// drops the high word before emit_copy_bytes.
+					emit_endian_mem_swap(p, expr.args[0].type)
+					mov_m64_r64(e, .RBP, -i32(src_off), .RAX)
+					mov_m64_r64(e, .RBP, -i32(src_off) + 8, .RDX)
 				} else if sk == .Bit_Set {
 					emit_endian_mem_swap(p, expr.args[0].type)
 					mov_m64_r64(e, .RBP, -i32(src_off), .RAX)
