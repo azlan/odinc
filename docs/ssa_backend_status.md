@@ -836,6 +836,61 @@ strings (accepted for the size win; the word path bounds the cost);
 `Mem_Cmp` is not GVN'd (it reads memory, like `Load`); cstring16 and
 non-raw slice/struct elements keep their previous shapes as above.
 
+### M8.135 evidence
+
+**Aggregate-argument staging cap removed (known gap 1 remainder).**
+
+Before: stack-passed `.Mem` arguments up to 256 bytes (`AGG_STAGE_MAX`)
+materialized one temp per eightbyte (a `Lea`+`Load` per word, then a
+`Store_Stack` per word - 3 MIR ops per word), larger ones took one
+`rep movsb` straight to the outgoing area, and a register-passed
+aggregate over the cap fell back with "aggregate argument too large"
+(unreachable through `classify_arguments`, which only register-passes
+aggregates of at most 16 bytes, but a hard fail all the same).
+
+After: stack-passed aggregates of **every** size stage through
+`sel_blit` - the selector materializes the outgoing slot address (a new
+`Lea` form off rsp, encoded `lea reg,[rsp+disp]`) and copies with the
+M8.134 measured shapes: 16-byte Vec128 load/store pairs up to
+`BLIT_MAX_UNROLL` (512), one `rep movsb` above it, GP-word and byte
+tails for partial eightbytes (exact-byte reads, no overread past the
+value - the old padded-temp staging for `size % 8 != 0` is gone on this
+path). Register-passed aggregates (<=16 bytes by the classifier) keep
+the per-word temps, including the padded staging copy for partial
+eightbytes; a register aggregate wider than 16 bytes now fails with the
+precise classifier-invariant reason instead of the size cap.
+`AGG_STAGE_MAX` is deleted. Native (direct `Call`), indirect
+(procedure-value) and foreign (C ABI) calls share this staging code;
+the foreign multi-result C staging image scatter was already per-result
+`Rep_Copy` with no cap and is unchanged. The callee side
+(`emit_aggregate_param`) has no cap either and still copies incoming
+stack words word by word - a `rep movsb` there would clobber
+rsi/rdi/rcx while later register parameters are still unread; left as
+is.
+
+Shapes verified before/after (all SSA-emit, never fallback, under
+`ODINC_DEBUG_SSA=1 ODINC_DEBUG_SSA_VERIFY=1`, outputs matching the
+direct backend): `[300]u8` and 512-byte struct arguments (already
+worked via the old rep path), `distinct` 512-byte struct / `[300]u8`,
+32-byte `#simd` value, 300-byte `[300]u8` and 513-byte struct arguments
+(odd sizes: Vec128 unroll + GP/byte tail, and rep + 1-byte tail),
+multiple large aggregates in one call interleaved with register
+arguments, an indirect call through a procedure value, and foreign C
+calls taking a 512-byte and a 300-byte struct by value (plus a 300-byte
+struct return).
+
+Evidence:
+
+- `src/ir` 43/43: PAIR `large_agg_call` extended with `B300`
+  ([300]u8, direct and indirect calls) and `S513` (513-byte struct)
+  checks against independently computed checksums, under direct,
+  linear-scan and all-spilled; INTERP `large_agg_call` gains the
+  [300]u8 shape.
+- `src/backend/x64` 102/102.
+- `foreign_aggregate_abi` e2e extended with `Odd300` (300-byte C
+  struct by value in both directions, return codes 31/32); both the
+  direct and SSA variants pass with `ssa emit: run_cases` asserted.
+
 ### M8.134 evidence
 
 **Blit/Mem_Zero thresholds (known gap 1) and a GVN/LICM measurement pass
@@ -6776,8 +6831,10 @@ differential is the corpus coverage. Validation: `src/ir` 38/38,
 1. Aggregate coverage is partial: Blit/Mem_Zero
    are 16-byte-unrolled up to 512/1024 bytes (larger copies use `rep
    movsb`/`rep stosb`, M8.134, with the measured thresholds), runtime-size
-   copies are dynamic rep ops, and the aggregate-argument staging cap is
-   still 256 bytes. Bit sets of every width are covered: up to 16 bytes
+   copies are dynamic rep ops, and stack-passed aggregate arguments stage
+   through the same `sel_blit` copy at every size (M8.135; the old
+   256-byte staging cap is gone). The callee-side incoming-stack copy
+   still word-loops (no cap). Bit sets of every width are covered: up to 16 bytes
    they are one/two integer words, wider ones are memory objects with
    word-loop operations (M8.84), and `or_*` results of any memory class,
    wide sets included, lower too (M8.125).
