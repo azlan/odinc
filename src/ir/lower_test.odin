@@ -257,6 +257,70 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// Scalar complex64/128 multiply and divide (M8.180) through the
+		// interpreter: the packed complex64 word and the complex128 pair
+		// decompose into f32/f64 components, the products/quotients run
+		// as scalar float IR ops and the scaled division selects between
+		// its two arms. Patterns are oracle-produced; the huge and
+		// subnormal divisions are where the naive formula NaN'd.
+		"complex64_128_arith",
+		`package main
+mk64 :: proc(r, i: u32) -> complex64 { return transmute(complex64)(u64(r) | (u64(i) << 32)) }
+mk128 :: proc(r, i: u64) -> complex128 { return transmute(complex128)[2]u64{r, i} }
+main :: proc() -> int {
+	a := mk64(0x3fc00000, 0x40200000)
+	b := mk64(0x3f000000, 0xbfc00000)
+	if transmute(u64)(a * b) != 0xbf80000040900000 { return 1 }
+	if transmute(u64)(a / b) != 0x3fb33334bf99999a { return 2 }
+	h := mk64(0x7f7fffff, 0x7f7fffff)
+	if transmute(u64)(h / h) != 0x00000000ffc00000 { return 3 }
+	t := mk64(0x00000001, 0x00000001)
+	if transmute(u64)(t / t) != 0x000000003f800000 { return 4 }
+	c := mk128(0x3ff8000000000000, 0x4004000000000000)
+	d := mk128(0x3fe0000000000000, 0xbff8000000000000)
+	m := transmute([2]u64)(c * d)
+	if m[0] != 0x4012000000000000 || m[1] != 0xbff0000000000000 { return 5 }
+	q := transmute([2]u64)(c / d)
+	if q[0] != 0xbff3333333333333 || q[1] != 0x3ff6666666666665 { return 6 }
+	hr := mk128(0x7fefffffffffffff, 0x7fefffffffffffff)
+	hq := transmute([2]u64)(hr / hr)
+	if hq[0] != 0xfff8000000000000 || hq[1] != 0x0000000000000000 { return 7 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Slicing a rawptr (M8.180): odinc's sema types
+		// intrinsics.alloca as rawptr (the oracle's is [^]u8), so
+		// core:io's _copy_buffer slices a rawptr base. The lowering
+		// treats it like the direct emitter: unknown length, stride
+		// from the result slice's element. This was `slice of
+		// unsupported type` in SSA.
+		"rawptr_slice",
+		`package main
+probe :: #force_no_inline proc(p: rawptr, n: int) -> []byte {
+	s: []byte = p[:n]
+	return s
+}
+main :: proc() -> int {
+	buf: [16]byte
+	s := probe(rawptr(&buf[0]), 16)
+	if len(s) != 16 { return 1 }
+	if cap(s) != 16 { return 2 }
+	s[0] = 7
+	s[15] = 9
+	if s[0] != 7 || s[15] != 9 { return 3 }
+	tail := s[15:]
+	if len(tail) != 1 || tail[0] != 9 { return 4 }
+	half := s[8:]
+	if len(half) != 8 { return 5 }
+	half[0] = 5
+	if s[8] != 5 { return 6 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// Constant complex32 arguments (M8.166): a folded 4-byte
 		// Float-class constant is stored widened to f64, and its
 		// materialization took the low half of the f64 bits (zero), so
@@ -10644,6 +10708,81 @@ matrix_complex_probe :: #force_no_inline proc() -> int {
 
 main :: proc() -> int {
 	if r := matrix_complex_probe(); r != 0 { return r }
+	return 42
+}`,
+	},
+	{
+		// Scalar complex64/128 multiply and divide (M8.180): the oracle's
+		// component formulas. Multiply mirrors lb_emit_arith's order -
+		// real = a*c - b*d, imag = b*c + a*d (the imaginary add's
+		// destination is b*c, which decides the NaN payload) - and
+		// divide is the runtime's scaled quo_complex64/quo_complex128
+		// arms, selected on abs(br) >= abs(bi). Expected patterns were
+		// produced by the oracle: zeros, signed zeros, infinities,
+		// distinct NaN payloads in every part, huge and subnormal
+		// magnitudes (where the old naive division overflowed to NaN),
+		// and a denominator with a zero component.
+		"complex64_128_arith_pair",
+		`package main
+
+mk64 :: proc(r, i: u32) -> complex64 { return transmute(complex64)(u64(r) | (u64(i) << 32)) }
+mk128 :: proc(r, i: u64) -> complex128 { return transmute(complex128)[2]u64{r, i} }
+bits64 :: proc(c: complex64) -> u64 { return transmute(u64)c }
+bits128 :: proc(c: complex128) -> [2]u64 { return transmute([2]u64)c }
+
+mul64 :: #force_no_inline proc(a, b: complex64) -> u64 { return bits64(a * b) }
+div64 :: #force_no_inline proc(a, b: complex64) -> u64 { return bits64(a / b) }
+mul128 :: #force_no_inline proc(a, b: complex128) -> [2]u64 { return bits128(a * b) }
+div128 :: #force_no_inline proc(a, b: complex128) -> [2]u64 { return bits128(a / b) }
+
+Case64 :: struct { ar, ai, br, bi: u32, mul, div: u64 }
+cases64 := []Case64{
+	{0x3fc00000, 0x40200000, 0x3f000000, 0xbfc00000, 0xbf80000040900000, 0x3fb33334bf99999a},
+	{0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0000000000000000, 0xffc00000ffc00000},
+	{0x80000000, 0x00000000, 0x00000000, 0x80000000, 0x0000000000000000, 0xffc00000ffc00000},
+	{0x7f800000, 0x00000000, 0x7f800000, 0x00000000, 0xffc000007f800000, 0xffc00000ffc00000},
+	{0x7fc00001, 0x7fc00002, 0x7fc00003, 0x7fc00004, 0x7fc000027fc00001, 0x7fc000027fc00001},
+	{0x7fc00001, 0x3f800000, 0x7fc00003, 0x40000000, 0x7fc000037fc00001, 0x7fc000037fc00001},
+	{0x3f800000, 0x7fc00002, 0x40000000, 0x7fc00004, 0x7fc000027fc00002, 0x7fc000027fc00004},
+	{0x7f7fffff, 0x7f7fffff, 0x7f7fffff, 0x7f7fffff, 0x7f800000ffc00000, 0x00000000ffc00000},
+	{0x00000001, 0x00000001, 0x00000001, 0x00000001, 0x0000000000000000, 0x000000003f800000},
+	{0x00800000, 0x00800000, 0x00800000, 0x80800000, 0x0000000000000000, 0x3f80000000000000},
+	{0x3f800000, 0xbf800000, 0x00000000, 0x3f800000, 0x3f8000003f800000, 0xbf800000bf800000},
+	{0x7f800000, 0x7f800000, 0x7f800000, 0xff800000, 0xffc000007f800000, 0xffc00000ffc00000},
+	{0xffc00005, 0xffc00006, 0x7fc00007, 0x7fc00008, 0xffc00006ffc00005, 0xffc00006ffc00005},
+}
+Case128 :: struct { ar, ai, br, bi, mul_r, mul_i, div_r, div_i: u64 }
+cases128 := []Case128{
+	{0x3ff8000000000000, 0x4004000000000000, 0x3fe0000000000000, 0xbff8000000000000, 0x4012000000000000, 0xbff0000000000000, 0xbff3333333333333, 0x3ff6666666666665},
+	{0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0xfff8000000000000, 0xfff8000000000000},
+	{0x8000000000000000, 0x0000000000000000, 0x0000000000000000, 0x8000000000000000, 0x0000000000000000, 0x0000000000000000, 0xfff8000000000000, 0xfff8000000000000},
+	{0x7ff0000000000000, 0x0000000000000000, 0x7ff0000000000000, 0x0000000000000000, 0x7ff0000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000},
+	{0x7ff8000000000001, 0x7ff8000000000002, 0x7ff8000000000003, 0x7ff8000000000004, 0x7ff8000000000001, 0x7ff8000000000002, 0x7ff8000000000001, 0x7ff8000000000002},
+	{0x7ff8000000000001, 0x3ff0000000000000, 0x7ff8000000000003, 0x4000000000000000, 0x7ff8000000000001, 0x7ff8000000000003, 0x7ff8000000000001, 0x7ff8000000000003},
+	{0x3ff0000000000000, 0x7ff8000000000002, 0x4000000000000000, 0x7ff8000000000004, 0x7ff8000000000002, 0x7ff8000000000002, 0x7ff8000000000004, 0x7ff8000000000002},
+	{0x7fefffffffffffff, 0x7fefffffffffffff, 0x7fefffffffffffff, 0x7fefffffffffffff, 0xfff8000000000000, 0x7ff0000000000000, 0xfff8000000000000, 0x0000000000000000},
+	{0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000000, 0x0000000000000000, 0x3ff0000000000000, 0x0000000000000000},
+	{0x0010000000000000, 0x0010000000000000, 0x0010000000000000, 0x8010000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3ff0000000000000},
+	{0x3ff0000000000000, 0xbff0000000000000, 0x0000000000000000, 0x3ff0000000000000, 0x3ff0000000000000, 0x3ff0000000000000, 0xbff0000000000000, 0xbff0000000000000},
+	{0x7ff0000000000000, 0x7ff0000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff0000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000},
+	{0xfff8000000000005, 0xfff8000000000006, 0x7ff8000000000007, 0x7ff8000000000008, 0xfff8000000000005, 0xfff8000000000006, 0xfff8000000000005, 0xfff8000000000006},
+}
+
+main :: proc() -> int {
+	for c, idx in cases64 {
+		a := mk64(c.ar, c.ai)
+		b := mk64(c.br, c.bi)
+		if mul64(a, b) != c.mul { return 1 + idx }
+		if div64(a, b) != c.div { return 30 + idx }
+	}
+	for c, idx in cases128 {
+		a := mk128(c.ar, c.ai)
+		b := mk128(c.br, c.bi)
+		m := mul128(a, b)
+		if m[0] != c.mul_r || m[1] != c.mul_i { return 60 + idx }
+		q := div128(a, b)
+		if q[0] != c.div_r || q[1] != c.div_i { return 90 + idx }
+	}
 	return 42
 }`,
 	},

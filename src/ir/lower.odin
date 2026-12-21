@@ -8074,7 +8074,12 @@ lower_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	base_kind := types.kind_of(l.tt, base_ty)
 	is_array := base_kind == .Array || (base_kind == .Pointer && types.kind_of(l.tt, types.elem_of(l.tt, base_ty)) == .Array)
 	is_mp := base_kind == .Multi_Pointer
-	if base_kind != .String && base_kind != .Slice && base_kind != .Dynamic && !is_array && !is_mp {
+	// A rawptr base is the shape odinc's sema produces for slicing an
+	// `intrinsics.alloca(...)` result (the intrinsic is typed rawptr): the
+	// direct emitter treats it as a pointer with an unknown length and takes
+	// the stride from the result slice's element type.
+	is_rawptr := base_kind == .Rawptr
+	if base_kind != .String && base_kind != .Slice && base_kind != .Dynamic && !is_array && !is_mp && !is_rawptr {
 		lower_failf(l, "slice of unsupported type")
 		return INVALID_VALUE
 	}
@@ -8133,6 +8138,14 @@ lower_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			len_ptr := field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT))
 			length = load(&l.b, len_ptr, types.INT)
 		}
+	} else if is_rawptr {
+		// No length is known: like the direct emitter's rawptr arm, the
+		// high-bound check uses the maximum representable length.
+		data = lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		length = const_int(&l.b, types.INT, 0x7fff_ffff_ffff_ffff)
 	} else if is_array {
 		array_ty := base_kind == .Array ? base_ty : types.elem_of(l.tt, base_ty)
 		base_addr := base_kind == .Array ? lower_addr(l, e.left) : lower_expr(l, e.left)
@@ -8185,6 +8198,15 @@ lower_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		l.terminated = false
 	}
 	elem := types.elem_of(l.tt, base_ty)
+	if is_rawptr {
+		// rawptr carries no element type: the stride comes from the result
+		// slice's element, like the direct emitter's rawptr arm.
+		elem = types.elem_of(l.tt, e.type)
+		if elem == types.INVALID {
+			lower_failf(l, "slice of rawptr without a slice result type")
+			return INVALID_VALUE
+		}
+	}
 	ptr_type := types.add_pointer(l.tt, elem)
 	stride := types.size_of(l.tt, elem)
 	new_data := elem_ptr(&l.b, data, low, stride, 0, ptr_type)
@@ -10470,6 +10492,11 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		re := complex_component_op(l, word, elem, complex_component(l, x, operand_type, 0), complex_component(l, y, operand_type, 0))
 		im := complex_component_op(l, word, elem, complex_component(l, x, operand_type, 1), complex_component(l, y, operand_type, 1))
 		return complex_pack(l, type_id, re, im)
+	}
+	if (k == .Complex64 || k == .Complex128) && (op == .Mul || op == .Quo) {
+		// Scalar complex multiply/divide (M8.180): component formulas, never
+		// the packed word's integer ops (which the selector cannot encode).
+		return lower_complex_binary(l, op, operand_type, type_id, x, y)
 	}
 	if k == .I128 || k == .U128 {
 		#partial switch op {
@@ -14214,49 +14241,82 @@ f16_flip_sign :: proc(l: ^Lowerer, elem: types.ID, v: Value_ID) -> Value_ID {
 	return convert(&l.b, .Bitcast, elem, flipped)
 }
 
-// lower_complex32_div_scaled is the oracle's complex32 division
-// (base:runtime quo_complex32, M8.167): the scaled formula at f32
-// precision with one final narrowing, not the naive
-// ((ar*br + ai*bi)/d, (ai*br - ar*bi)/d), d = br*br + bi*bi. Both arms
-// are evaluated and selected on abs(br) >= abs(bi) (an unordered
-// comparison selects the second arm, as the ordered >= in the runtime
-// proc does), which is bit-identical to branching: the discarded arm's
-// f32 results are pure values. The naive formula agreed after the f16
-// narrowing except where the arm structure decides a signed zero (or
-// an infinite denominator), which the scaled arms reproduce.
+// lower_complex_div_scaled is the oracle's complex division
+// (base:runtime quo_complex32/64/128, M8.167 for complex32, M8.180 for
+// complex64/128): Smith's scaled formula at the component type `elem`,
+// not the naive ((ar*br + ai*bi)/d, (ai*br - ar*bi)/d), d = br*br + bi*bi,
+// which overflows to a NaN for operands whose squares overflow and rounds
+// differently in the last place. Both arms are evaluated and selected on
+// abs(br) >= abs(bi) (an unordered comparison selects the second arm, as
+// the ordered >= in the runtime proc does), which is bit-identical to
+// branching: the discarded arm's results are pure values.
 @(private)
-lower_complex32_div_scaled :: proc(l: ^Lowerer, ar, ai, br, bi: Value_ID) -> (re, im: Value_ID) {
-	br_bits := convert(&l.b, .Bitcast, types.U32, br)
-	bi_bits := convert(&l.b, .Bitcast, types.U32, bi)
-	br_abs := convert(&l.b, .Bitcast, types.F32,
-		binary(&l.b, .And, types.U32, br_bits, const_int(&l.b, types.U32, 0x7fff_ffff)))
-	bi_abs := convert(&l.b, .Bitcast, types.F32,
-		binary(&l.b, .And, types.U32, bi_bits, const_int(&l.b, types.U32, 0x7fff_ffff)))
+lower_complex_div_scaled :: proc(l: ^Lowerer, elem: types.ID, ar, ai, br, bi: Value_ID) -> (re, im: Value_ID) {
+	bits_ty: types.ID = types.kind_of(l.tt, elem) == .F32 ? types.U32 : types.U64
+	sign_mask := const_int(&l.b, bits_ty, bits_ty == types.U32 ? 0x7fff_ffff : 0x7fff_ffff_ffff_ffff)
+	br_abs := convert(&l.b, .Bitcast, elem,
+		binary(&l.b, .And, bits_ty, convert(&l.b, .Bitcast, bits_ty, br), sign_mask))
+	bi_abs := convert(&l.b, .Bitcast, elem,
+		binary(&l.b, .And, bits_ty, convert(&l.b, .Bitcast, bits_ty, bi), sign_mask))
 	real_dominant := fcmp(&l.b, .Ge, br_abs, bi_abs)
 
-	ratio_a := binary(&l.b, .FDiv, types.F32, bi, br)
-	denom_a := binary(&l.b, .FAdd, types.F32, br,
-		binary(&l.b, .FMul, types.F32, ratio_a, bi))
-	re_a := binary(&l.b, .FDiv, types.F32,
-		binary(&l.b, .FAdd, types.F32, ar, binary(&l.b, .FMul, types.F32, ai, ratio_a)),
+	ratio_a := binary(&l.b, .FDiv, elem, bi, br)
+	denom_a := binary(&l.b, .FAdd, elem, br,
+		binary(&l.b, .FMul, elem, ratio_a, bi))
+	re_a := binary(&l.b, .FDiv, elem,
+		binary(&l.b, .FAdd, elem, ar, binary(&l.b, .FMul, elem, ai, ratio_a)),
 		denom_a)
-	im_a := binary(&l.b, .FDiv, types.F32,
-		binary(&l.b, .FSub, types.F32, ai, binary(&l.b, .FMul, types.F32, ar, ratio_a)),
+	im_a := binary(&l.b, .FDiv, elem,
+		binary(&l.b, .FSub, elem, ai, binary(&l.b, .FMul, elem, ar, ratio_a)),
 		denom_a)
 
-	ratio_b := binary(&l.b, .FDiv, types.F32, br, bi)
-	denom_b := binary(&l.b, .FAdd, types.F32, bi,
-		binary(&l.b, .FMul, types.F32, ratio_b, br))
-	re_b := binary(&l.b, .FDiv, types.F32,
-		binary(&l.b, .FAdd, types.F32, binary(&l.b, .FMul, types.F32, ar, ratio_b), ai),
+	ratio_b := binary(&l.b, .FDiv, elem, br, bi)
+	denom_b := binary(&l.b, .FAdd, elem, bi,
+		binary(&l.b, .FMul, elem, ratio_b, br))
+	re_b := binary(&l.b, .FDiv, elem,
+		binary(&l.b, .FAdd, elem, binary(&l.b, .FMul, elem, ar, ratio_b), ai),
 		denom_b)
-	im_b := binary(&l.b, .FDiv, types.F32,
-		binary(&l.b, .FSub, types.F32, binary(&l.b, .FMul, types.F32, ai, ratio_b), ar),
+	im_b := binary(&l.b, .FDiv, elem,
+		binary(&l.b, .FSub, elem, binary(&l.b, .FMul, elem, ai, ratio_b), ar),
 		denom_b)
 
-	re = select_value(&l.b, types.F32, real_dominant, re_a, re_b)
-	im = select_value(&l.b, types.F32, real_dominant, im_a, im_b)
+	re = select_value(&l.b, elem, real_dominant, re_a, re_b)
+	im = select_value(&l.b, elem, real_dominant, im_a, im_b)
 	return
+}
+
+// lower_complex_binary computes scalar complex64/128 multiply and divide on
+// the f32/f64 components (M8.180):
+//   mul: (ar*br - ai*bi, ai*br + ar*bi) - the oracle's lb_emit_arith product
+//     order, which is also the direct emitter's after the same fix.
+//   div: the oracle's scaled arms (lower_complex_div_scaled).
+// Components of a complex64 are packed f32 halves, of a complex128 pair
+// words; complex_pack restores the representation.
+@(private)
+lower_complex_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: types.ID, x, y: Value_ID) -> Value_ID {
+	elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, operand_type))
+	ar := complex_component(l, x, operand_type, 0)
+	ai := complex_component(l, x, operand_type, 1)
+	br := complex_component(l, y, operand_type, 0)
+	bi := complex_component(l, y, operand_type, 1)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	re, im: Value_ID
+	if op == .Mul {
+		re = binary(&l.b, .FSub, elem,
+			binary(&l.b, .FMul, elem, ar, br),
+			binary(&l.b, .FMul, elem, ai, bi))
+		im = binary(&l.b, .FAdd, elem,
+			binary(&l.b, .FMul, elem, ai, br),
+			binary(&l.b, .FMul, elem, ar, bi))
+	} else {
+		re, im = lower_complex_div_scaled(l, elem, ar, ai, br, bi)
+	}
+	if l.failed {
+		return INVALID_VALUE
+	}
+	return complex_pack(l, type_id, re, im)
 }
 
 // lower_complex32_binary computes a complex32 operation on the f16 halves
@@ -14268,7 +14328,7 @@ lower_complex32_div_scaled :: proc(l: ^Lowerer, ar, ai, br, bi: Value_ID) -> (re
 //     source order - the sum's first operand is ai*br, which decides the
 //     NaN payload when both products are NaN).
 //   div:     the scaled quo_complex32 formula (M8.167, see
-//     lower_complex32_div_scaled) at f32 precision with one final
+//     lower_complex_div_scaled) at f32 precision with one final
 //     narrowing - the direct emitter's f16 division path runs the same
 //     scaled arms.
 // The widening/narrowing IR ops select to the direct emitter's own
@@ -14310,7 +14370,7 @@ lower_complex32_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type,
 		re32 = binary(&l.b, .FSub, types.F32, ar, br)
 		im32 = binary(&l.b, .FSub, types.F32, ai, bi)
 	case .Quo:
-		re32, im32 = lower_complex32_div_scaled(l, ar, ai, br, bi)
+		re32, im32 = lower_complex_div_scaled(l, types.F32, ar, ai, br, bi)
 	case:
 		lower_fail(l, "complex32 arithmetic")
 		return INVALID_VALUE

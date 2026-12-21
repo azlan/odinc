@@ -11508,6 +11508,91 @@ emit_complex32_div_scaled :: proc(p: ^Proc_Builder, ltmp, rtmp, scratch_tmp, res
 	bind_label(p, done_l)
 }
 
+// emit_complex_div_scaled emits the oracle's complex64/128 division
+// (base:runtime quo_complex64/quo_complex128, M8.180) in the runtime's source
+// order: Smith's scaled formula, not the naive
+// ((ar*br + ai*bi)/d, (ai*br - ar*bi)/d), d = br*br + bi*bi, which overflows
+// to a NaN when the squares do and rounds differently in the last place.
+// R8/R9 hold the operand addresses and R10 the result address. The branch is
+// the runtime proc's abs(mr) >= abs(mi); ucomis reports an unordered compare
+// as below, so the second arm runs for NaNs, like the ordered `>=`.
+@(private)
+emit_complex_div_scaled :: proc(p: ^Proc_Builder, is128: bool) {
+	e := &p.m.e
+	comp_size := 8 if is128 else 4
+	else_l := new_label(p)
+	done_l := new_label(p)
+	// abs(mr) >= abs(mi)?
+	emit_load_complex_part(e, is128, .XMM0, .R9, 0)
+	emit_load_complex_part(e, is128, .XMM1, .R9, i32(comp_size))
+	if is128 {
+		mov_r64_imm64(e, .R11, 0x7fffffffffffffff)
+		movq_r64_xmm(e, .RAX, .XMM0)
+		and_r64_r64(e, .RAX, .R11)
+		movq_xmm_r64(e, .XMM0, .RAX)
+		movq_r64_xmm(e, .RAX, .XMM1)
+		and_r64_r64(e, .RAX, .R11)
+		movq_xmm_r64(e, .XMM1, .RAX)
+		ucomisd_xmm_xmm(e, .XMM0, .XMM1)
+	} else {
+		movd_r32_xmm(e, .RAX, .XMM0)
+		and_r64_imm32(e, .RAX, 0x7fffffff)
+		movd_xmm_r32(e, .XMM0, .RAX)
+		movd_r32_xmm(e, .RAX, .XMM1)
+		and_r64_imm32(e, .RAX, 0x7fffffff)
+		movd_xmm_r32(e, .XMM1, .RAX)
+		ucomiss_xmm_xmm(e, .XMM0, .XMM1)
+	}
+	emit_jcc(p, .B, else_l)
+	// Arm A (|mr| >= |mi|): ratio = mi/mr; denom = mr + ratio*mi
+	emit_load_complex_part(e, is128, .XMM0, .R9, i32(comp_size))
+	emit_load_complex_part(e, is128, .XMM1, .R9, 0)
+	emit_complex_arith(e, .Quo, is128, .XMM0, .XMM1)
+	emit_load_complex_part(e, is128, .XMM1, .R9, i32(comp_size))
+	emit_complex_arith(e, .Mul, is128, .XMM1, .XMM0)
+	emit_load_complex_part(e, is128, .XMM2, .R9, 0)
+	emit_complex_arith(e, .Add, is128, .XMM2, .XMM1)
+	// re = (nr + ni*ratio)/denom
+	emit_load_complex_part(e, is128, .XMM3, .R8, i32(comp_size))
+	emit_complex_arith(e, .Mul, is128, .XMM3, .XMM0)
+	emit_load_complex_part(e, is128, .XMM4, .R8, 0)
+	emit_complex_arith(e, .Add, is128, .XMM4, .XMM3)
+	emit_complex_arith(e, .Quo, is128, .XMM4, .XMM2)
+	emit_store_complex_part(e, is128, .R10, 0, .XMM4)
+	// im = (ni - nr*ratio)/denom
+	emit_load_complex_part(e, is128, .XMM5, .R8, 0)
+	emit_complex_arith(e, .Mul, is128, .XMM5, .XMM0)
+	emit_load_complex_part(e, is128, .XMM1, .R8, i32(comp_size))
+	emit_complex_arith(e, .Sub, is128, .XMM1, .XMM5)
+	emit_complex_arith(e, .Quo, is128, .XMM1, .XMM2)
+	emit_store_complex_part(e, is128, .R10, i32(comp_size), .XMM1)
+	emit_jmp(p, done_l)
+	bind_label(p, else_l)
+	// Arm B: ratio = mr/mi; denom = mi + ratio*mr
+	emit_load_complex_part(e, is128, .XMM0, .R9, 0)
+	emit_load_complex_part(e, is128, .XMM1, .R9, i32(comp_size))
+	emit_complex_arith(e, .Quo, is128, .XMM0, .XMM1)
+	emit_load_complex_part(e, is128, .XMM1, .R9, 0)
+	emit_complex_arith(e, .Mul, is128, .XMM1, .XMM0)
+	emit_load_complex_part(e, is128, .XMM2, .R9, i32(comp_size))
+	emit_complex_arith(e, .Add, is128, .XMM2, .XMM1)
+	// re = (nr*ratio + ni)/denom
+	emit_load_complex_part(e, is128, .XMM3, .R8, 0)
+	emit_complex_arith(e, .Mul, is128, .XMM3, .XMM0)
+	emit_load_complex_part(e, is128, .XMM4, .R8, i32(comp_size))
+	emit_complex_arith(e, .Add, is128, .XMM3, .XMM4)
+	emit_complex_arith(e, .Quo, is128, .XMM3, .XMM2)
+	emit_store_complex_part(e, is128, .R10, 0, .XMM3)
+	// im = (ni*ratio - nr)/denom
+	emit_load_complex_part(e, is128, .XMM5, .R8, i32(comp_size))
+	emit_complex_arith(e, .Mul, is128, .XMM5, .XMM0)
+	emit_load_complex_part(e, is128, .XMM1, .R8, 0)
+	emit_complex_arith(e, .Sub, is128, .XMM5, .XMM1)
+	emit_complex_arith(e, .Quo, is128, .XMM5, .XMM2)
+	emit_store_complex_part(e, is128, .R10, i32(comp_size), .XMM5)
+	bind_label(p, done_l)
+}
+
 @(private)
 emit_complex_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
@@ -11666,33 +11751,13 @@ emit_complex_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_load_complex_part(e, is128, .XMM2, .R8, i32(comp_size))
 		emit_load_complex_part(e, is128, .XMM4, .R9, 0)
 		emit_complex_arith(e, .Mul, is128, .XMM2, .XMM4)
-		emit_complex_arith(e, .Add, is128, .XMM1, .XMM2)
+		// The oracle's source order is z + w with z = ai*br first; the
+		// destination operand's NaN payload wins when both are NaN.
+		emit_complex_arith(e, .Add, is128, .XMM2, .XMM1)
 		emit_store_complex_part(e, is128, .R10, 0, .XMM0)
-		emit_store_complex_part(e, is128, .R10, i32(comp_size), .XMM1)
+		emit_store_complex_part(e, is128, .R10, i32(comp_size), .XMM2)
 	} else if expr.binary_op == .Quo {
-		emit_load_complex_part(e, is128, .XMM4, .R9, 0)
-		emit_complex_arith(e, .Mul, is128, .XMM4, .XMM4)
-		emit_load_complex_part(e, is128, .XMM5, .R9, i32(comp_size))
-		emit_complex_arith(e, .Mul, is128, .XMM5, .XMM5)
-		emit_complex_arith(e, .Add, is128, .XMM4, .XMM5)
-		emit_load_complex_part(e, is128, .XMM0, .R8, 0)
-		emit_load_complex_part(e, is128, .XMM1, .R9, 0)
-		emit_complex_arith(e, .Mul, is128, .XMM0, .XMM1)
-		emit_load_complex_part(e, is128, .XMM2, .R8, i32(comp_size))
-		emit_load_complex_part(e, is128, .XMM3, .R9, i32(comp_size))
-		emit_complex_arith(e, .Mul, is128, .XMM2, .XMM3)
-		emit_complex_arith(e, .Add, is128, .XMM0, .XMM2)
-		emit_load_complex_part(e, is128, .XMM1, .R8, i32(comp_size))
-		emit_load_complex_part(e, is128, .XMM2, .R9, 0)
-		emit_complex_arith(e, .Mul, is128, .XMM1, .XMM2)
-		emit_load_complex_part(e, is128, .XMM3, .R8, 0)
-		emit_load_complex_part(e, is128, .XMM5, .R9, i32(comp_size))
-		emit_complex_arith(e, .Mul, is128, .XMM3, .XMM5)
-		emit_complex_arith(e, .Sub, is128, .XMM1, .XMM3)
-		emit_complex_arith(e, .Quo, is128, .XMM0, .XMM4)
-		emit_complex_arith(e, .Quo, is128, .XMM1, .XMM4)
-		emit_store_complex_part(e, is128, .R10, 0, .XMM0)
-		emit_store_complex_part(e, is128, .R10, i32(comp_size), .XMM1)
+		emit_complex_div_scaled(p, is128)
 	}
 	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 }
