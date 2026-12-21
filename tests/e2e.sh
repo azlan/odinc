@@ -21351,6 +21351,21 @@ main :: proc() {
 	d := slice.to_dynamic([]int{1, 2})
 	if len(d) != 2 || cap(d) != 2 { fmt.print("wrong-header"); return }
 	fmt.print("ok")
+}
+# A type argument must satisfy a group member's container constraint: a
+# [dynamic]T does not match `$T/[]$E`, so the [dynamic] member must win even
+# when it is declared later. The constraint used to be bound without being
+# checked, selecting the slice member and returning a slice as a dynamic array.
+build_and_run proc_group_type_constraint_kind 0 'package main
+which_slice :: proc($T: typeid/[]$E) -> int { return 1 }
+which_dyn :: proc($T: typeid/[dynamic]$E) -> int { return 2 }
+which :: proc {which_slice, which_dyn}
+gen :: proc($E: typeid) -> int { return which([dynamic]E) }
+main :: proc() -> int {
+	if gen(int) != 2 { return 1 }
+	if which([]int) != 1 { return 2 }
+	if which([dynamic]int) != 2 { return 3 }
+	return 0
 }'
 
 # A `where` condition on a procedure-group member gates it (and its

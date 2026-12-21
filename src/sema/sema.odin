@@ -33940,16 +33940,18 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 										}
 									}
 									if bound_ok_t2 && param.type_expr != nil {
-										if !infer_poly_from_type(c, tmpl, param.type_expr, bound_tid2, bounds, &int_bounds, &string_bounds) {
-											// A `typeid/Constraint` parameter only accepts a
-											// type that matches the constraint (a
-											// [dynamic]E argument does not satisfy
-											// typeid/[]E). A bare `$T: typeid` is
-											// handled by its own branch below.
-											if !(param.type_expr.kind == .Named && param.type_expr.name == "typeid") {
-												bound_ok_t2 = false
-												constraint_mismatch = true
-											}
+										// A plain `$T: typeid` (or `type`) takes any
+										// type; a container constraint (`$T/[]$E`)
+										// must actually match the argument's shape,
+										// as the reference requires. A mismatch
+										// demotes the candidate instead of rejecting
+										// it: a [dynamic]E still converts to a slice,
+										// so the slice member stays viable but must
+										// not rank exact over the dynamic member.
+										is_plain_typeid := param.type_expr.kind == .Named && (param.type_expr.name == "typeid" || param.type_expr.name == "type")
+										if !is_plain_typeid && !infer_poly_from_type(c, tmpl, param.type_expr, bound_tid2, bounds, &int_bounds, &string_bounds) {
+											bound_ok_t2 = false
+											constraint_mismatch = true
 										}
 									}
 									if bound_ok_t2 {
