@@ -4899,9 +4899,11 @@ lower_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (val
 		body_end := l.b.current
 		br(&l.b, append_done_bb)
 		open_block(l, append_done_bb)
-		value = phi(&l.b, types.INT, []Value_ID{write_count, append_nil_zero}, []Block_ID{body_end, append_nil_end})
+		// Predecessors are in edge-emission order: the nil block branched to
+		// the join before the body was lowered.
+		value = phi(&l.b, types.INT, []Value_ID{append_nil_zero, write_count}, []Block_ID{append_nil_end, body_end})
 		if want_err {
-			err = phi(&l.b, err_t, []Value_ID{err, append_nil_err}, []Block_ID{body_end, append_nil_end})
+			err = phi(&l.b, err_t, []Value_ID{append_nil_err, err}, []Block_ID{append_nil_end, body_end})
 		}
 		return value, err
 	}

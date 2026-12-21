@@ -1712,9 +1712,11 @@ lower_soa_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool, res
 		body_end := l.b.current
 		br(&l.b, soa_done_bb)
 		open_block(l, soa_done_bb)
-		value = phi(&l.b, types.INT, []Value_ID{count, soa_nil_zero}, []Block_ID{body_end, soa_nil_end})
+		// Predecessors are in edge-emission order: the nil block branched to
+		// the join before the body was lowered.
+		value = phi(&l.b, types.INT, []Value_ID{soa_nil_zero, count}, []Block_ID{soa_nil_end, body_end})
 		if want_err {
-			err = phi(&l.b, allocator_error_type(l.tt), []Value_ID{err, soa_nil_err}, []Block_ID{body_end, soa_nil_end})
+			err = phi(&l.b, allocator_error_type(l.tt), []Value_ID{soa_nil_err, err}, []Block_ID{soa_nil_end, body_end})
 		}
 		return value, err
 	}
