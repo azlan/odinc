@@ -9506,6 +9506,141 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// The sad/madd intrinsics behind adler32_simd select in SSA
+		// (M8.149): the 128-bit SSE2/SSSE3 forms to one Vec_Psadbw /
+		// Vec_Pmaddwd / Vec_Pmaddubsw, the 256-bit AVX2 forms and
+		// vpclmulqdq as two lane-wise applications through the hidden
+		// result buffer. The direct emitter lowers the same link names
+		// (intrinsics.odin), so every result agrees with a scalar
+		// reference (including pmaddubsw saturation) under both
+		// backends, and hash.adler32 over long data matches a scalar
+		// Adler loop. PAIR only: the interpreter does not execute
+		// these instructions.
+		"adler256_intrinsics",
+		`package main
+import x86 "core:simd/x86"
+import "core:hash"
+
+@(enable_target_feature="avx2")
+sad256 :: #force_no_inline proc(a, b: x86.__m256i) -> x86.__m256i { return x86._mm256_sad_epu8(a, b) }
+@(enable_target_feature="avx2")
+maddubs256 :: #force_no_inline proc(a, b: x86.__m256i) -> x86.__m256i { return x86._mm256_maddubs_epi16(a, b) }
+@(enable_target_feature="avx2")
+madd256 :: #force_no_inline proc(a, b: x86.__m256i) -> x86.__m256i { return x86._mm256_madd_epi16(a, b) }
+@(enable_target_feature="vpclmulqdq,avx")
+cl256_11 :: #force_no_inline proc(a, b: x86.__m256i) -> x86.__m256i { return x86._mm256_clmulepi64_epi128(a, b, 0x11) }
+@(enable_target_feature="vpclmulqdq,avx")
+cl256_00 :: #force_no_inline proc(a, b: x86.__m256i) -> x86.__m256i { return x86._mm256_clmulepi64_epi128(a, b, 0x00) }
+@(enable_target_feature="sse2")
+sad128 :: #force_no_inline proc(a, b: x86.__m128i) -> x86.__m128i { return x86._mm_sad_epu8(a, b) }
+@(enable_target_feature="sse2")
+madd128 :: #force_no_inline proc(a, b: x86.__m128i) -> x86.__m128i { return x86._mm_madd_epi16(a, b) }
+@(enable_target_feature="ssse3")
+maddubs128 :: #force_no_inline proc(a, b: x86.__m128i) -> x86.__m128i { return x86._mm_maddubs_epi16(a, b) }
+
+clmul64 :: proc(a, b: u64) -> (lo, hi: u64) {
+	p: u128 = 0
+	aa: u128 = u128(a)
+	bb := b
+	for bb != 0 {
+		if bb & 1 != 0 { p ~= aa }
+		aa <<= 1
+		bb >>= 1
+	}
+	return u64(p), u64(p >> 64)
+}
+
+i16_pair_prod :: proc(x, y: [32]byte, i: int) -> i32 {
+	a := i32(i16(x[2*i]) | i16(x[2*i+1]) << 8)
+	b := i32(i16(y[2*i]) | i16(y[2*i+1]) << 8)
+	return a * b
+}
+
+probe :: #force_no_inline proc() -> int {
+	ab: [32]byte
+	bb: [32]byte
+	for j in 0 ..< 16 {
+		ab[2*j] = byte(j*37 + 11); ab[2*j+1] = byte(j*13 + 5)
+		bb[2*j] = byte(j*91 + 7); bb[2*j+1] = byte(j*29 + 3)
+	}
+	a256 := transmute(x86.__m256i)ab
+	b256 := transmute(x86.__m256i)bb
+	ab16: [16]byte
+	bb16: [16]byte
+	for i in 0 ..< 16 { ab16[i] = ab[i]; bb16[i] = bb[i] }
+	a128 := transmute(x86.__m128i)ab16
+	b128 := transmute(x86.__m128i)bb16
+	// psadbw reference: per 8-byte group, sum of absolute byte differences.
+	sad_exp: [4]u64
+	for g in 0 ..< 4 {
+		s: u64 = 0
+		for k in 0 ..< 8 {
+			d := i32(ab[g*8+k]) - i32(bb[g*8+k])
+			if d < 0 { d = -d }
+			s += u64(d)
+		}
+		sad_exp[g] = s
+	}
+	got_sad := transmute([4]u64)sad256(a256, b256)
+	for g in 0 ..< 4 { if got_sad[g] != sad_exp[g] { return 11 + g } }
+	got_sad128 := transmute([2]u64)sad128(a128, b128)
+	for g in 0 ..< 2 { if got_sad128[g] != sad_exp[g] { return 21 + g } }
+	// pmaddubsw reference: unsigned bytes x signed bytes, pair sums saturated to i16.
+	mub_exp: [16]i16
+	for j in 0 ..< 16 {
+		v := i32(ab[2*j]) * i32(i8(bb[2*j])) + i32(ab[2*j+1]) * i32(i8(bb[2*j+1]))
+		if v > 32767 { v = 32767 }
+		if v < -32768 { v = -32768 }
+		mub_exp[j] = i16(v)
+	}
+	got_mub := transmute([16]i16)maddubs256(a256, b256)
+	for j in 0 ..< 16 { if got_mub[j] != mub_exp[j] { return 31 + j } }
+	got_mub128 := transmute([8]i16)maddubs128(a128, b128)
+	for j in 0 ..< 8 { if got_mub128[j] != mub_exp[j] { return 51 + j } }
+	// pmaddwd reference: i16 pair products summed into i32 lanes.
+	mwd_exp: [8]i32
+	for j in 0 ..< 8 {
+		mwd_exp[j] = i16_pair_prod(ab, bb, 2*j) + i16_pair_prod(ab, bb, 2*j+1)
+	}
+	got_mwd := transmute([8]i32)madd256(a256, b256)
+	for j in 0 ..< 8 { if got_mwd[j] != mwd_exp[j] { return 71 + j } }
+	got_mwd128 := transmute([4]i32)madd128(a128, b128)
+	for j in 0 ..< 4 { if got_mwd128[j] != mwd_exp[j] { return 91 + j } }
+	// vpclmulqdq reference: per 128-bit lane, carry-less product of the
+	// imm8-selected 64-bit halves (all four words checked for 0x11 and 0x00).
+	aw := transmute([4]u64)a256
+	bw := transmute([4]u64)b256
+	{
+		elo, ehi := clmul64(aw[1], bw[1])
+		flo, fhi := clmul64(aw[3], bw[3])
+		got := transmute([4]u64)cl256_11(a256, b256)
+		if got[0] != elo || got[1] != ehi { return 101 }
+		if got[2] != flo || got[3] != fhi { return 102 }
+		elo, ehi = clmul64(aw[0], bw[0])
+		flo, fhi = clmul64(aw[2], bw[2])
+		got = transmute([4]u64)cl256_00(a256, b256)
+		if got[0] != elo || got[1] != ehi { return 103 }
+		if got[2] != flo || got[3] != fhi { return 104 }
+	}
+	return 42
+}
+
+main :: proc() -> int {
+	if r := probe(); r != 42 { return r }
+	data: [600]byte
+	for i in 0 ..< len(data) { data[i] = byte(i * 37 + 11) }
+	a: u32 = 1
+	b: u32 = 0
+	for c in data {
+		a = (a + u32(c)) % 65521
+		b = (b + a) % 65521
+	}
+	if hash.adler32(data[:]) != (b << 16 | a) { return 3 }
+	if r := probe(); r != 42 { return r }
+	return 42
+}`,
+	},
+	{
 		// Loop-carried split of a Vec128 value (M8.145): `acc` is a
 		// #simd[4]f32 (Vec128) phi live at the loop header, both lane
 		// extracts read it at the top of the body and the update rewrites
