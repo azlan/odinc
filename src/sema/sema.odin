@@ -32106,6 +32106,34 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						// placeholder instead of rejecting the candidate.
 						if a != nil && a.type_expr == nil {
 							#partial switch a.kind {
+							case .Address_Of:
+								// `&{...}`: the brace inside defers like a bare
+								// brace literal (see below); wrap a placeholder
+								// brace so inference can skip this argument.
+								inner_ok_ao := a.left != nil && a.left.type_expr == nil
+								inner_kind_ao := checked.Expr_Kind.Set_Literal
+								if inner_ok_ao {
+									#partial switch a.left.kind {
+									case .Set_Literal: inner_kind_ao = .Set_Literal
+									case .Struct_Literal: inner_kind_ao = .Struct_Literal
+									case .Array_Literal: inner_kind_ao = .Array_Literal
+									case: inner_ok_ao = false
+									}
+								}
+								if inner_ok_ao {
+									resize(&c.diags.items, saved_nd_argchk)
+									inner_ph_ao := new_expr(c)
+									inner_ph_ao.kind = inner_kind_ao
+									inner_ph_ao.pos = a.left.pos
+									inner_ph_ao.type = types.INVALID
+									ph_ao := new_expr(c)
+									ph_ao.kind = .Address_Of
+									ph_ao.pos = a.pos
+									ph_ao.type = types.INVALID
+									ph_ao.left = inner_ph_ao
+									checked_args[i] = ph_ao
+									continue
+								}
 							case .Set_Literal, .Array_Literal, .Struct_Literal:
 								// The failed check was speculative: the
 								// argument is checked again against the
