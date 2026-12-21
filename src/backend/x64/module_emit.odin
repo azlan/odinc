@@ -12726,6 +12726,17 @@ emit_soa_append :: proc(p: ^Proc_Builder, expr: ^checked.Expr, reserve_req_temp:
 	hdr_slot := alloc_temp(p, 8)
 	emit_lvalue_addr(p, expr.left)
 	mov_m64_r64(e, .RBP, -i32(hdr_slot), .RAX)
+	// A nil header (a missing map key's &m[k], or a nil ^#soa[dynamic]T)
+	// appends nothing: the runtime _append_soa_elem/_reserve_soa nil-checks
+	// its array pointer. Fixed-capacity SOA append has no such check, so it
+	// stays unguarded (soa_kind 4 below).
+	nil_hdr_s := new_label(p)
+	soa_end_l := new_label(p)
+	if soa_info.soa_kind != 4 {
+		mov_r64_m64(e, .RAX, .RBP, -i32(hdr_slot))
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, nil_hdr_s)
+	}
 	len_off := types.soa_len_offset(tt, soa_id)
 	cap_off := len_off + 8
 	old_len_temp := alloc_temp(p, 8)
@@ -13033,6 +13044,11 @@ emit_soa_append :: proc(p: ^Proc_Builder, expr: ^checked.Expr, reserve_req_temp:
 	sub_r64_r64(e, .RAX, .RCX)
 	bind_label(p, done_l)
 	mov_r64_m64(e, .R12, .RBP, -i32(r12_save))
+	emit_jmp(p, soa_end_l)
+	bind_label(p, nil_hdr_s)
+	xor_r32_r32(e, .RAX, .RAX)
+	mov_r64_m64(e, .R12, .RBP, -i32(r12_save))
+	bind_label(p, soa_end_l)
 	return err_temp
 }
 
@@ -13570,6 +13586,8 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	emit_zero_bytes_at_rbp(p, -i32(err_temp), 8)
 	append_error_label := new_label(p)
 	append_done_label := new_label(p)
+	nil_hdr_l := new_label(p)
+	append_end_l := new_label(p)
 	emit_lvalue_addr(p, expr.left)
 	mov_m64_r64(e, .RBP, -i32(header_temp), .RAX)
 	mov_r64_m64(e, .R9, .RBP, -i32(header_temp))
@@ -13653,6 +13671,14 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		bind_label(p, fixed_done)
 		return err_temp
 	}
+	// A nil header (a missing map key's &m[k], or a nil ^[dynamic]T) appends
+	// nothing: the runtime append_elem/_elems nil-checks its array pointer
+	// and reports (0, nil), and &m[k] for a missing key is nil without
+	// inserting. Fixed-capacity append has no such runtime check and
+	// dereferences the header, so it stays unguarded above.
+	mov_r64_m64(e, .RAX, .RBP, -i32(header_temp))
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .E, nil_hdr_l)
 	if is_spread {
 		// Stage the source bytes only if they alias the destination buffer:
 		// growth below may free that buffer (append(&d, ..d[:])).
@@ -14005,6 +14031,10 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		syscall(e)
 		bind_label(p, no_unmap)
 	}
+	emit_jmp(p, append_end_l)
+	bind_label(p, nil_hdr_l)
+	xor_r32_r32(e, .RAX, .RAX)
+	bind_label(p, append_end_l)
 	return err_temp
 }
 
@@ -16396,6 +16426,11 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 		emit_lvalue_addr(p, expr.left)
 		mov_r64_r64(e, .RCX, .RAX)
+		// The runtime clear_* procedures nil-check their array pointer
+		// (a missing map key's &m[k] is nil): clearing nil is a no-op.
+		clear_nil_l := new_label(p)
+		test_r64_r64(e, .RCX, .RCX)
+		emit_jcc(p, .E, clear_nil_l)
 		xor_r32_r32(e, .RAX, .RAX)
 		if types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.left.type)) == .Soa {
 			soa_id_cl := strip_distinct_mat(&p.m.program.types, expr.left.type)
@@ -16409,6 +16444,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		} else {
 			mov_m64_r64(e, .RCX, 8, .RAX)
 		}
+		bind_label(p, clear_nil_l)
 
 	case .Pop:
 		if types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.left.type)) == .Soa {
