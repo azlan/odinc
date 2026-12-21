@@ -9224,3 +9224,56 @@ Suites under flock (`ODIN_ROOT=/home/$USER/code/Odin
 ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set,
 binary rebuilt via `./build.sh`): `odin test src/backend/x64`
 115/115, `odin test src/ir` 49/49.
+## M8.166 constant complex32 arguments no longer arrive as zero
+
+**Outcome.** The "passing a complex32 argument from an SSA-emitted
+caller to an SSA-emitted callee can arrive as zero" base bug noted
+under M8.164 is fixed. It was not the argument staging or the
+callee's parameter moves (both were correct, M8.142): the argument
+value itself was materialized as zero in the caller, in both the
+linear and spill allocators, for register- and stack-passed forms
+alike.
+
+**Root cause.** The simplification pipeline's int->float Bitcast
+fold stores a 4-byte Float-class constant widened to f64
+(`to_const_float(f64(transmute(f32)u32(bits)))` in
+`src/ir/simplify.odin`), so a constant complex32 is a Const_Float
+whose float_value is the f64 widening of its packed f32 pattern.
+The selector's Const_Float materialization only special-cased the
+F32 kind and otherwise took the f64 bit pattern; the encoder's
+narrow (4-byte) Mov_Imm then kept the low 32 bits of the f64 bits,
+which are zero for a widened f32. The interpreter had the same
+home mismatch: its Const_Float result for a Complex64 type left
+the integer field (where packed complex words travel) at zero.
+Passes-off SSA builds were correct, which isolated the fold's
+encoding rather than the lowering. (The fold itself is unchanged
+and matches the verifier's Float-class = Const_Float invariant;
+its Float->Int recovery already reinterpreted through f32.)
+
+**Fix.** Materialize a Const_Float of Complex64 kind at 4 bytes by
+the f32 pattern of its stored value (`ssa_select.odin`), and seed
+the interpreter's integer field for Complex64 constants (f32
+pattern at 4 bytes, f64 bits at 8) in `interp.odin`. No staging,
+classification, or regalloc change was needed; f16 (integer-class
+Const_Int) and complex64 (8-byte) constant arguments were already
+correct controls.
+
+**Evidence** (flock-serialized, `ODINC_NO_CACHE=1`). Minimized
+repro (SSA-emitted caller proven by a negation result that only
+SSA computes oracle-correctly): before, `id32(a)` and the
+9-argument stack form with `a = (2, 1)` both returned bit pattern
+0x00000000 under `-backend:ssa` (linear and spill); after, both
+return 0x3c004000, matching direct and the oracle in all three
+configs, as do an arithmetic-result argument `id32(a + b)`, the
+`f16` control (0x3e00) and the `complex64` control
+(0x3f8000003f800000).
+
+**Tests:** INTERP case `complex32_const_arg` and PAIR case
+`complex32_const_arg_pair` in `src/ir/lower_test.odin` (register
+form, stack form, folded arithmetic result, f16/complex64
+controls, an inf-half pattern), each asserting exit 42 / probe 0
+in every SSA configuration.
+
+**Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin
+ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set):
+`odin test src/ir` 49/49 and `odin test src/backend/x64` 114/114.
