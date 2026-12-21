@@ -672,6 +672,8 @@ session_prev_proc_ranges :: proc(payload: []u8) -> (ranges: [][2]int, ok: bool) 
 	}
 	for _ in 0 ..< n_gs {
 		skip_str(&r)
+		// Three bools (1 byte each) plus three ints (8 bytes each), as
+		// session_export writes them.
 		persist.skip(&r, 3 + 24)
 		if !r.ok { return nil, false }
 	}

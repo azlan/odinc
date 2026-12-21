@@ -195,3 +195,75 @@ test_session_roundtrip :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(s2.program.procs[pi].stmts), before)
 	}
 }
+
+// The dirty-only delta save reuses unchanged procedure records from the
+// previous payload. session_prev_proc_ranges locates them by mirroring the
+// export layout exactly; a desynchronized walk would either refuse (safe) or
+// copy the wrong bytes. Copying every record with no changed flags must
+// reproduce the full export byte for byte.
+@(test)
+test_session_delta_export_matches_full :: proc(t: ^testing.T) {
+	diags: diag.List
+	defer diag.destroy(&diags)
+	file: source.File
+	defer source.file_destroy(&file)
+	s: Session
+	if !check_text_session(&file, SESSION_ROUNDTRIP_SRC, &diags, &s) {
+		testing.fail_now(t, "check failed")
+	}
+	w1 := persist.writer_make()
+	defer persist.writer_destroy(&w1)
+	testing.expect(t, session_export(&s, &w1), "session_export refused")
+	payload := persist.writer_bytes(&w1)
+
+	ranges, ranges_ok := session_prev_proc_ranges(payload)
+	defer delete(ranges)
+	testing.expect(t, ranges_ok, "session_prev_proc_ranges failed to walk a freshly exported payload")
+	testing.expect_value(t, len(ranges), len(s.program.procs))
+
+	// Every record unchanged: the delta export is the full export.
+	changed_all_false := make([]bool, len(s.program.procs))
+	defer delete(changed_all_false)
+	w2 := persist.writer_make()
+	defer persist.writer_destroy(&w2)
+	tt2: []u8
+	defer delete(tt2)
+	testing.expect(t, session_export_delta(&s, &w2, &tt2, payload, ranges, changed_all_false), "delta export refused")
+	delta := persist.writer_bytes(&w2)
+	testing.expect_value(t, len(delta), len(payload))
+	if len(delta) == len(payload) {
+		eq := true
+		for i in 0 ..< len(payload) {
+			if delta[i] != payload[i] {
+				eq = false
+				break
+			}
+		}
+		testing.expect(t, eq, "delta export with no changes differs from the full export")
+	}
+
+	// Marking one record changed re-serializes exactly that record: the
+	// located range is the record's own bytes, so the copy is exact.
+	changed_one := make([]bool, len(s.program.procs))
+	defer delete(changed_one)
+	changed_one[1] = true
+	w3 := persist.writer_make()
+	defer persist.writer_destroy(&w3)
+	tt3: []u8
+	defer delete(tt3)
+	testing.expect(t, session_export_delta(&s, &w3, &tt3, payload, ranges, changed_one), "delta export refused (one changed)")
+	delta_one := persist.writer_bytes(&w3)
+	testing.expect_value(t, len(delta_one), len(payload))
+	if len(delta_one) == len(payload) {
+		diff := 0
+		for i in 0 ..< len(payload) {
+			if delta_one[i] != payload[i] {
+				diff += 1
+			}
+		}
+		// Re-serializing record 1 writes the same bytes (same session state),
+		// so even that record is identical: the point is that the range
+		// boundary did not shift the rest of the payload.
+		testing.expect_value(t, diff, 0)
+	}
+}

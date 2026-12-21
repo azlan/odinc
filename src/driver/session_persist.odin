@@ -453,6 +453,9 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 	for b in tt_data {
 		raw_tt_fp = (raw_tt_fp ~ u64(b)) * 0x100000001b3
 	}
+	// The normalized fingerprint is a pure function of the raw table bytes:
+	// when they are unchanged from the previous entry, its stored value is
+	// reused and the (import + re-export) normalization is skipped.
 	table_fp: u64
 	if have_prev && raw_tt_fp == prev_raw_tt {
 		table_fp = prev_types_fp
