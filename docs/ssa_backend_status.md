@@ -6891,7 +6891,6 @@ same program. The unit-test checker has no import loader, so `type_hasher_proc`
 differential is the corpus coverage. Validation: `src/ir` 38/38,
 `src/backend/x64` 89/89.
 
-<<<<<<< HEAD
 ## M8.137 fallback census and the scalar sqrt op
 
 **Census method.** The direct-built `bin/odinc` (rebuilt at `707b857` + this
@@ -7048,8 +7047,6 @@ Evidence:
 - Oracle: `probe(3) = 87577`, `probe(0) = 68114`, `probe(7) = 113492` agree
   across the official compiler, odinc's direct emitter and both SSA
   allocators; `ODINC_DEBUG_SSA_VERIFY=1` passes on the program.
->>>>>>> ea9104f (docs: M8.137 two-word loop-carried splits evidence)
-
 ## Known gaps / next
 
 1. Aggregate coverage is partial: Blit/Mem_Zero
