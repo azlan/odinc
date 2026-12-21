@@ -14640,9 +14640,8 @@ inst_key_encode :: proc(c: ^Checker, tidx: int, bounds: []types.ID, int_bounds: 
 inst_key_u64 :: proc(c: ^Checker, v: u64) {
 	start := len(c.inst_key)
 	resize(&c.inst_key, start + 8)
-	for i in 0 ..< 8 {
-		c.inst_key[start + i] = u8(v >> uint(8 * i))
-	}
+	// One (unaligned, x86-safe) 8-byte store instead of eight byte stores.
+	(^u64)(rawptr(&c.inst_key[start]))^ = v
 }
 
 @(private)
