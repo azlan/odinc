@@ -4266,6 +4266,85 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// f16 -> complex/quaternion conversions (M8.181): an f16 is a raw
+		// 16-bit pattern in this IR, so the real component widens through
+		// f32 (FPExt) before it is packed with a +0 imaginary part (or
+		// stored last for a quaternion). The direct emitter used to hand
+		// the raw bits to cvtsi2ss/sd for complex64/128 (fixed to match);
+		// its quaternion path already converted halves properly.
+		"f16_complex_quaternion_conversions",
+		`package main
+main :: proc() -> int {
+	h01 := transmute(f16)u16(0x0001)
+	h3e := transmute(f16)u16(0x3E00)
+	hbc := transmute(f16)u16(0xBC00)
+	h7c := transmute(f16)u16(0x7C00)
+	hfc := transmute(f16)u16(0xFC00)
+	h7e := transmute(f16)u16(0x7E00)
+	h7e1 := transmute(f16)u16(0x7E01)
+	h80 := transmute(f16)u16(0x8000)
+	hff := transmute(f16)u16(0xFFFF)
+
+	if transmute(u32)complex32(h3e) != 0x00003E00 { return 1 }
+	if transmute(u32)complex32(hff) != 0x0000FFFF { return 2 }
+	if transmute(u64)complex64(h3e) != 0x3FC00000 { return 3 }
+	if transmute(u64)complex64(h01) != 0x33800000 { return 4 }
+	if transmute(u64)complex64(hbc) != 0xBF800000 { return 5 }
+	if transmute(u64)complex64(h7c) != 0x7F800000 { return 6 }
+	if transmute(u64)complex64(h7e) != 0x7FC00000 { return 7 }
+
+	c := complex128(h3e)
+	if transmute(u64)real(c) != 0x3FF8000000000000 { return 8 }
+	if transmute(u64)imag(c) != 0 { return 9 }
+	c = complex128(h01)
+	if transmute(u64)real(c) != 0x3E70000000000000 { return 10 }
+	c = complex128(hbc)
+	if transmute(u64)real(c) != 0xBFF0000000000000 { return 11 }
+	c = complex128(h7c)
+	if transmute(u64)real(c) != 0x7FF0000000000000 { return 12 }
+	c = complex128(hfc)
+	if transmute(u64)real(c) != 0xFFF0000000000000 { return 13 }
+	c = complex128(h7e)
+	if transmute(u64)real(c) != 0x7FF8000000000000 { return 14 }
+	c = complex128(h7e1)
+	if transmute(u64)real(c) != 0x7FF8040000000000 { return 15 }
+	c = complex128(h80)
+	if transmute(u64)real(c) != 0x8000000000000000 { return 16 }
+
+	q := quaternion64(h3e)
+	a := transmute([4]f16)q
+	if transmute(u16)a[3] != 0x3E00 || a[0] != 0 || a[1] != 0 || a[2] != 0 { return 17 }
+	q = quaternion64(h80)
+	a = transmute([4]f16)q
+	if transmute(u16)a[3] != 0x8000 { return 18 }
+	q128 := quaternion128(h3e)
+	b := transmute([4]f32)q128
+	if transmute(u32)b[3] != 0x3FC00000 || b[0] != 0 || b[1] != 0 || b[2] != 0 { return 19 }
+	q128 = quaternion128(f32(2.5))
+	b = transmute([4]f32)q128
+	if transmute(u32)b[3] != 0x40200000 { return 20 }
+	q256 := quaternion256(h3e)
+	d := transmute([4]f64)q256
+	if transmute(u64)d[3] != 0x3FF8000000000000 || d[0] != 0 || d[1] != 0 || d[2] != 0 { return 21 }
+	q256 = quaternion256(f64(3.5))
+	d = transmute([4]f64)q256
+	if transmute(u64)d[3] != 0x400C000000000000 { return 22 }
+	// complex -> quaternion: [imag, 0, 0, real]
+	cc := complex(1.5, -2.5)
+	qq := quaternion128(cc)
+	bb := transmute([4]f32)qq
+	if bb[0] != -2.5 || bb[1] != 0 || bb[2] != 0 || bb[3] != 1.5 { return 23 }
+	qq64 := quaternion64(complex64(cc))
+	aa := transmute([4]f16)qq64
+	if transmute(u16)aa[0] != 0xC100 || aa[1] != 0 || aa[2] != 0 || transmute(u16)aa[3] != 0x3E00 { return 24 }
+	qq256 := quaternion256(cc)
+	dd := transmute([4]f64)qq256
+	if dd[0] != -2.5 || dd[1] != 0 || dd[2] != 0 || dd[3] != 1.5 { return 25 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// Scalar IR ops on 2-word (Pair_Int) values: `lower_binary` emits one
 		// scalar Add/Sub/And/Or/Xor on the pair for u128/i128 (shifts, mul and
 		// div/rem are diverted to word sequences), negation of an i128 pair,
@@ -10986,6 +11065,66 @@ main :: proc() -> int {
 	if transmute(u128)to_i128(transmute(f64)0xfff8000000000000) != u128(0xffffffffffffffff_8000000000000000) { return 18 }
 	if transmute(u128)to_i128_32(transmute(f32)u32(0x71800000)) != u128(0x10_00000000_00000000_00000000) { return 19 }
 	if transmute(u128)to_i128_16(transmute(f16)u16(0x7bff)) != 65504 { return 20 }
+	return 42
+}`,
+	},
+	{
+		// f16 -> complex/quaternion conversions (M8.181): the SSA lowering
+		// widens the half through f32 and packs it as the real component
+		// (the direct emitter now does the same for complex64/128; its
+		// quaternion path always did). Every check compares bit patterns:
+		// the expected value comes from the scalar f16 -> f32/f64
+		// conversion, an independent path, and the low components must be
+		// zero. Signaling NaNs are left out of the quaternion checks:
+		// direct's quaternion path keeps the signaling bit while the
+		// oracle (and SSA) quiet it - a pre-existing direct quirk.
+		"f16_complex_quaternion_conversions",
+		`package main
+PATTERNS :: [?]u16{
+	0x0000, 0x8000, 0x0001, 0x03FF, 0x0400, 0x3555, 0x3C00, 0x3E00,
+	0xBC00, 0x7BFF, 0x7C00, 0xFC00, 0x7E00, 0x7E01, 0xFFFF,
+}
+main :: proc() -> int {
+	for p in PATTERNS {
+		h := transmute(f16)p
+		want32 := f32(h)
+		want64 := f64(h)
+		if transmute(u32)complex32(h) != u32(p) { return 1 }
+		if transmute(u64)complex64(h) != u64(transmute(u32)want32) { return 2 }
+		c := complex128(h)
+		if transmute(u64)real(c) != transmute(u64)want64 { return 3 }
+		if transmute(u64)imag(c) != 0 { return 4 }
+		q64 := quaternion64(h)
+		a64 := transmute([4]f16)q64
+		if transmute(u16)a64[3] != p || a64[0] != 0 || a64[1] != 0 || a64[2] != 0 { return 5 }
+		q128 := quaternion128(h)
+		a128 := transmute([4]f32)q128
+		if transmute(u32)a128[3] != transmute(u32)want32 || a128[0] != 0 || a128[1] != 0 || a128[2] != 0 { return 6 }
+		q256 := quaternion256(h)
+		a256 := transmute([4]f64)q256
+		if transmute(u64)a256[3] != transmute(u64)want64 || a256[0] != 0 || a256[1] != 0 || a256[2] != 0 { return 7 }
+	}
+	// f32/f64 -> quaternion (also newly lowered)
+	q := quaternion128(f32(2.5))
+	b := transmute([4]f32)q
+	if transmute(u32)b[3] != 0x40200000 || b[0] != 0 || b[1] != 0 || b[2] != 0 { return 8 }
+	q = quaternion128(f32(-0.0))
+	b = transmute([4]f32)q
+	if transmute(u32)b[3] != 0x80000000 { return 9 }
+	q256 := quaternion256(f64(1e300))
+	d := transmute([4]f64)q256
+	if transmute(u64)d[3] != 0x7e37e43c8800759c || d[0] != 0 || d[1] != 0 || d[2] != 0 { return 10 }
+	// complex -> quaternion: [imag, 0, 0, real]
+	c := complex(1.5, -2.5)
+	q = quaternion128(c)
+	b = transmute([4]f32)q
+	if transmute(u32)b[0] != 0xC0200000 || b[1] != 0 || b[2] != 0 || transmute(u32)b[3] != 0x3FC00000 { return 11 }
+	q64c := quaternion64(complex64(c))
+	a64c := transmute([4]f16)q64c
+	if transmute(u16)a64c[0] != 0xC100 || a64c[1] != 0 || a64c[2] != 0 || transmute(u16)a64c[3] != 0x3E00 { return 12 }
+	q256 = quaternion256(c)
+	d = transmute([4]f64)q256
+	if transmute(u64)d[0] != 0xC004000000000000 || d[1] != 0 || d[2] != 0 || transmute(u64)d[3] != 0x3FF8000000000000 { return 13 }
 	return 42
 }`,
 	},
