@@ -9161,3 +9161,66 @@ ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set):
 including the compiled differentials
 (`test_interp_matches_direct_emitter`,
 `test_pair_values_differential`) at full width.
+
+## M8.165 undominated rematerialized tails decline the split
+
+**Outcome.** The M8.160 leftover (a) is closed: OLS under
+`ODINC_DEBUG_SSA_VERIFY=1` (machine verifier) now builds to
+completion - 3165 procs verified, zero verifier errors, binary
+prints `ols version dev` (was: abort on `add_return_hints`, "v8 use
+at 352 is not dominated by its last boundary at 299",
+`ssa_regalloc.odin:1179` panic). No verifier relaxation and no proc
+name special-cased; the fix is in `ra_split_victim`
+(`src/backend/x64/ssa_regalloc.odin`).
+
+**Root cause.** `v8` in `add_return_hints` is the named bool result
+(`Mov_Imm 0` at entry, normalized at every naked return). Under
+register pressure inside the nested result-name loops it was
+evicted by the M8.151 loop-carried rematerialized split: head
+segment in a register, tail a `.Remat` segment starting at the split
+point. Four tail uses sit in naked-return blocks laid out after the
+loops but reached by branches from the switch at the top, so the
+split point's block does not dominate them - exactly the use the
+machine verifier's boundary-dominance check
+(`vr_check_boundary_dominance`, `ssa_verify.odin`) names: the tail
+start is the last location boundary before those uses.
+
+**Miscompile verdict for the minimized shape: no.** A `.Remat`
+tail reads no store and emits no boundary move (`ra_rewrite` skips
+boundaries into `.Remat`, and `ra_map_operand` folds every tail use
+to the immediate), and the head register is restored by re-emitting
+the operand-free `Mov_Imm` at the latch, so production output was
+correct - the pre-fix production OLS build (verifier off) links and
+prints `ols version dev`, and the minimized MIR shape rewrites the
+undominated exit use to the immediate. The abort was an
+allocator/verifier invariant mismatch, not an observed miscompile.
+Per correct-or-decline the allocator now declines instead of
+relying on that argument where it cannot prove it cheaply:
+`ra_split_victim` requires the tail-start block (`p` for a
+loop-carried split, the first tail use otherwise) to dominate every
+tail use of a rematerialized tail, via the existing
+`ra_tail_dominated`; on decline the caller spills the whole
+segment, whose at-def store dominates every read. Dominated
+rematerialized tails (the M8.151 shapes) are unchanged.
+
+**Evidence.** Minimized MIR repro
+(`test_loop_carried_const_undominated_tail_use_declines_remat_split`,
+`ssa_regalloc_test.odin`): a loop-carried constant with a use in an
+early-exit block laid out after the loop; pre-fix it panics under
+the verifier-on allocation ("v1 use at 109 is not dominated by its
+last boundary at 31"), post-fix it allocates verifier-clean with
+the value as one whole spilled segment (no `.Remat` tail, no
+loop-split marking), and the M8.151 dominated-split tests still
+pass. A program-level shape (named-result switch + unrolled
+pressure loop + sink calls) was attempted for a PAIR case but did
+not produce an undominated rematerialized tail (the result stayed
+whole/rematerialized), so no PAIR case is pinned; the MIR test is
+the pin. OLS SSA machine-verifier build: pre-fix aborts at
+`add_return_hints` (1064 insts, 526 vregs), post-fix completes
+(`-collection:src=.../ols/src -no-bounds-check -o:speed
+-define:VERSION=dev -backend:ssa`, exit 0, `ols version dev`).
+
+Suites under flock (`ODIN_ROOT=/home/$USER/code/Odin
+ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set,
+binary rebuilt via `./build.sh`): `odin test src/backend/x64`
+115/115, `odin test src/ir` 49/49.
