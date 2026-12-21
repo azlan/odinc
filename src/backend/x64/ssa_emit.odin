@@ -356,6 +356,11 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 		// alone does not say which function failed.
 		fmt.eprintfln("ssa verify: %s", pd.name)
 	}
+	if os.get_env("ODINC_DEBUG_FRAME", context.temp_allocator) != "" {
+		// Frame layout prints while allocate_mir runs; this header binds
+		// those lines to the procedure.
+		fmt.eprintfln("frame-begin: %s", pd.name)
+	}
 	alloc := allocate_mir(&mir, mir.outgoing, m.ssa_regalloc, m.ssa.verify_alloc, pd.name)
 	defer m_alloc_destroy(&alloc)
 	if env := os.get_env("ODINC_DEBUG_SSA_DUMP_ALLOC", context.temp_allocator); env != "" && ssa_dump_proc(pd.name) {
@@ -370,7 +375,7 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	m.ssa.pair_regs += alloc.pair_regs
 	m.ssa.peeps += alloc.peeps
 	if os.get_env("ODINC_DEBUG_FRAME", context.temp_allocator) != "" {
-		fmt.eprintfln("frame: %s total=%d vregs=%d spilled=%d slots=%d allocas=%d outgoing=%d", pd.name, alloc.frame_size, alloc.vregs, alloc.spilled, alloc.frame_slots, alloc.frame_allocas, mir.outgoing)
+		fmt.eprintfln("frame: %s total=%d vregs=%d spilled=%d slots=%d allocas=%d outgoing=%d%s pool=%d base=%d", pd.name, alloc.frame_size, alloc.vregs, alloc.spilled, alloc.frame_slots, alloc.frame_allocas, mir.outgoing, alloc.frame_unified ? " unified" : "", alloc.frame_pool, alloc.frame_base)
 	}
 
 	offsets[index] = len(m.e.code)

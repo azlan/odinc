@@ -2812,6 +2812,107 @@ test_alloca_span_includes_loop_carried_liveness :: proc(t: ^testing.T) {
 		"object live across a back edge shared a slot with one used in the loop")
 }
 
+// The unified pool packs a spill slot into a freed alloca region: disjoint
+// spans share bytes across the two kinds, where the separate layout placed
+// the pools one after the other.
+@(test)
+test_frame_pack_shares_across_kinds :: proc(t: ^testing.T) {
+	reqs := []Ra_Frame_Req{
+		{start = 0, end = 10, size = 64, align = 8, share = true, kind = .Alloca, index = 0},
+		{start = 10, end = 20, size = 8, align = 8, share = true, kind = .Slot, index = 0},
+	}
+	offs, area := ra_frame_pack(reqs, 0)
+	defer delete(offs)
+	testing.expect_value(t, area, 64)
+	testing.expect(t, offs[1] <= 64 && offs[1] >= 8, "spill slot did not take the freed alloca bytes")
+}
+
+// Overlapping spans never share.
+@(test)
+test_frame_pack_overlap_does_not_share :: proc(t: ^testing.T) {
+	reqs := []Ra_Frame_Req{
+		{start = 0, end = 20, size = 16, align = 8, share = true, kind = .Alloca, index = 0},
+		{start = 5, end = 10, size = 8, align = 8, share = true, kind = .Slot, index = 0},
+	}
+	offs, area := ra_frame_pack(reqs, 0)
+	defer delete(offs)
+	testing.expect_value(t, area, 24)
+}
+
+// An unshareable request keeps its bytes forever: a later request with a
+// disjoint span does not reuse them.
+@(test)
+test_frame_pack_unshareable_not_reused :: proc(t: ^testing.T) {
+	reqs := []Ra_Frame_Req{
+		{start = 0, end = 10, size = 32, align = 8, share = false, kind = .Alloca, index = 0},
+		{start = 10, end = 20, size = 32, align = 8, share = true, kind = .Alloca, index = 1},
+	}
+	offs, area := ra_frame_pack(reqs, 0)
+	defer delete(offs)
+	testing.expect_value(t, area, 64)
+	testing.expect(t, offs[0] != offs[1], "unshareable object's bytes were reused")
+}
+
+// Bases are aligned to the request's own alignment.
+@(test)
+test_frame_pack_alignment :: proc(t: ^testing.T) {
+	reqs := []Ra_Frame_Req{
+		{start = 0, end = 10, size = 8, align = 8, share = true, kind = .Slot, index = 0},
+		{start = 10, end = 20, size = 8, align = 32, share = true, kind = .Alloca, index = 1},
+	}
+	offs, area := ra_frame_pack(reqs, 0)
+	defer delete(offs)
+	testing.expect_value(t, offs[0], 8)
+	testing.expect_value(t, offs[1] % 32, 0)
+	testing.expect(t, area >= offs[1])
+}
+
+// Packing invariant on pseudo-random requests: every request's base is aligned
+// to its requirement, stays inside the packed area, and two requests whose
+// spans overlap never overlap in memory.
+@(test)
+test_frame_pack_random_spans_never_overlap :: proc(t: ^testing.T) {
+	reqs := make([dynamic]Ra_Frame_Req)
+	defer delete(reqs)
+	seed := u64(0x2545f4914f6cdd1d)
+	for i in 0 ..< 2000 {
+		seed = seed * 6364136223846793005 + 1442695040888963407
+		start := int(seed >> 33) % 1000
+		seed = seed * 6364136223846793005 + 1442695040888963407
+		length := int(seed >> 33) % 50 + 1
+		align := 8
+		if i % 7 == 0 {
+			align = 16
+		}
+		if i % 23 == 0 {
+			align = 32
+		}
+		size := (i % 5) * 8 + 8
+		append(&reqs, Ra_Frame_Req{
+			start = start, end = start + length, size = size, align = align,
+			share = i % 4 != 0, kind = i % 2 == 0 ? .Slot : .Alloca, index = i,
+		})
+	}
+	offs, area := ra_frame_pack(reqs[:], 0)
+	defer delete(offs)
+	for r, i in reqs {
+		testing.expectf(t, offs[i] % r.align == 0, "request %d base %d not aligned to %d", i, offs[i], r.align)
+		testing.expectf(t, offs[i] - r.size >= 0 && offs[i] <= area, "request %d [%d,%d) outside area %d", i, offs[i] - r.size, offs[i], area)
+	}
+	for a in 0 ..< len(reqs) {
+		for b in a + 1 ..< len(reqs) {
+			if reqs[a].start >= reqs[b].end || reqs[b].start >= reqs[a].end {
+				continue
+			}
+			lo_a, hi_a := offs[a] - reqs[a].size, offs[a]
+			lo_b, hi_b := offs[b] - reqs[b].size, offs[b]
+			testing.expectf(t, !(lo_a < hi_b && lo_b < hi_a),
+				"requests %d [%d,%d) and %d [%d,%d) overlap in time and memory",
+				a, reqs[a].start, reqs[a].end, b, reqs[b].start, reqs[b].end)
+		}
+	}
+}
+
 // Coloring invariant on pseudo-random requests: two requests sharing a color
 // never have overlapping spans (and never belong to the same value).
 @(test)

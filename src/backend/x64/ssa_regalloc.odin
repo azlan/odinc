@@ -166,9 +166,14 @@ M_Alloc :: struct {
 	scratch_off: i32,
 	// Debug only: frame composition in bytes, printed by ODINC_DEBUG_FRAME.
 	// frame_slots is the spill-slot area (including alignment padding),
-	// frame_allocas the alloca-object area.
+	// frame_allocas the alloca-object area; when frame_unified is set both
+	// kinds share one pool and frame_allocas is its whole area.
 	frame_slots:   int,
 	frame_allocas: int,
+	frame_unified: bool,
+	// Debug only: the unified pool's area and the separate layout's area.
+	frame_pool: int,
+	frame_base: int,
 	// Statistics: the differential tests use them as proof that real
 	// allocation happened.
 	vregs:         int,
@@ -1865,7 +1870,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 	}
 	slot_offs := make([]i32, len(colored_slots))
 	defer delete(slot_offs)
-	ra_layout_frame(fn, &alloc, colored_slots[:], slot_offs, outgoing, &lv)
+	ra_layout_frame(fn, &alloc, colored_slots[:], slot_offs, outgoing, &lv, verify)
 	for &s in segs {
 		if s.state == .Spilled {
 			s.loc = M_Loc{kind = .Slot, slot = slot_offs[s.slot_id]}
@@ -2551,24 +2556,36 @@ ra_alloca_union :: proc(parent: []int, a, b: int) {
 	}
 }
 
-// ra_layout_allocas assigns frame offsets to every Alloca object of `fn`,
-// starting at distance `used`, and returns the new used distance. Objects
-// share one slot when their address classes are confined and their spans are
-// disjoint; a shared slot's size and alignment are the maxima of its
-// occupants, and every occupant of a slot is addressed by the same offset.
+// Ra_Alloca_Plan is the address-class analysis of the Alloca objects of one
+// function: one item per static Alloca with its size, alignment, span and
+// confinement, plus the instruction -> item map.
 @(private)
-ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_Liveness) -> int {
-	used := start
+Ra_Alloca_Plan :: struct {
+	items:        [dynamic]Ra_Alloca_Item,
+	item_of_inst: []int,
+	any:          bool, // the function has at least one Alloca instruction
+}
+
+@(private)
+ra_alloca_plan_destroy :: proc(plan: ^Ra_Alloca_Plan) {
+	delete(plan.items)
+	delete(plan.item_of_inst)
+	plan^ = Ra_Alloca_Plan{}
+}
+
+// ra_alloca_plan builds the plan of `fn`.
+@(private)
+ra_alloca_plan :: proc(fn: ^M_Function, lv: ^Ra_Liveness) -> Ra_Alloca_Plan {
+	plan := Ra_Alloca_Plan{}
 	nv := len(fn.vregs)
-	has_alloca := false
 	for inst in fn.insts {
 		if inst.op == .Alloca {
-			has_alloca = true
+			plan.any = true
 			break
 		}
 	}
-	if !has_alloca {
-		return start
+	if !plan.any {
+		return plan
 	}
 	parent := make([]int, nv)
 	defer delete(parent)
@@ -2779,9 +2796,7 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 	}
 
 	items := make([dynamic]Ra_Alloca_Item)
-	defer delete(items)
 	item_of_inst := make([]int, len(fn.insts))
-	defer delete(item_of_inst)
 	for &it in item_of_inst {
 		it = -1
 	}
@@ -2809,7 +2824,39 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 		item_of_inst[i] = len(items)
 		append(&items, it)
 	}
+	return Ra_Alloca_Plan{items = items, item_of_inst = item_of_inst, any = true}
+}
 
+// Ra_Alloca_Placement is the colored placement of a plan's items: the colored
+// slot list (one entry per distinct storage block), the color of every item,
+// the frame offset of every item, and the area the placement occupies.
+@(private)
+Ra_Alloca_Placement :: struct {
+	colored: [dynamic]Ra_Alloca_Item,
+	color:   []int,
+	offs:    []i32,
+	area:    int,
+}
+
+@(private)
+ra_alloca_placement_destroy :: proc(pl: ^Ra_Alloca_Placement) {
+	delete(pl.colored)
+	delete(pl.color)
+	delete(pl.offs)
+	pl^ = Ra_Alloca_Placement{}
+}
+
+// ra_alloca_place colors the plan's items and places them starting at frame
+// distance `start`. Objects share one slot when their address classes are
+// confined and their spans are disjoint; a shared slot's size and alignment
+// are the maxima of its occupants, and every occupant of a slot is addressed
+// by the same offset.
+@(private)
+ra_alloca_place :: proc(fn: ^M_Function, plan: Ra_Alloca_Plan, start: int) -> Ra_Alloca_Placement {
+	res := Ra_Alloca_Placement{}
+	used := start
+	items := plan.items
+	item_of_inst := plan.item_of_inst
 	// Color: greedy by span start, earliest-ending free slot first. Slots of
 	// confined objects are offered for reuse; unconfined objects get their own.
 	keys := make([]Ra_Slot_Key, len(items))
@@ -2824,11 +2871,9 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 		return a.index < b.index
 	})
 	colored := make([dynamic]Ra_Alloca_Item)
-	defer delete(colored)
 	heap := Ra_Alloca_Heap{} // slot indices of `colored`, ordered by span end
 	defer delete(heap.items)
 	color := make([]int, len(items))
-	defer delete(color)
 	for k in keys {
 		it := items[k.index]
 		chosen := -1
@@ -2913,21 +2958,315 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 			}
 			fmt.eprintln()
 		}
+		// Large objects are what dominates a frame, and their type tells an
+		// aggregate temporary from a genuine local: print them with their
+		// type name.
+		{
+			saved := context.allocator
+			context.allocator = context.temp_allocator
+			defer context.allocator = saved
+			for it, i in items {
+				if it.size < 128 {
+					continue
+				}
+				v := int(fn.insts[it.inst].dst.id)
+				tname := "?"
+				if fn.tt != nil {
+					tname = types.display_type_name(fn.tt, fn.insts[it.inst].type)
+				}
+				fmt.eprintfln("alloca item %d: inst=%d v%d size=%d align=%d span=%d..%d share=%v color=%d type=%s", i, it.inst, v, it.size, it.align, it.start, it.end, it.share, color[i], tname)
+			}
+		}
+	}
+	res.colored = colored
+	res.color = color
+	res.offs = make([]i32, len(items))
+	for i in 0 ..< len(items) {
+		res.offs[i] = i32(colored[color[i]].start)
+	}
+	res.area = used - start
+	return res
+}
+
+// ra_alloca_commit writes a placement's offsets into the function's Alloca
+// instructions and the allocator's per-vreg alloca table.
+@(private)
+ra_alloca_commit :: proc(fn: ^M_Function, alloc: ^M_Alloc, plan: Ra_Alloca_Plan, offs: []i32) {
+	if !plan.any {
+		return
 	}
 	if alloc.alloca_off == nil {
-		alloc.alloca_off = make([]i32, nv)
+		alloc.alloca_off = make([]i32, len(fn.vregs))
 	}
 	for &inst, i in fn.insts {
 		if inst.op != .Alloca || inst.size < 0 {
 			continue
 		}
-		off := colored[color[item_of_inst[i]]].start
+		ii := plan.item_of_inst[i]
+		if ii < 0 {
+			continue
+		}
+		off := offs[ii]
 		inst.imm = i64(off)
 		if inst.dst.kind == .VReg && int(inst.dst.id) < len(alloc.alloca_off) {
 			alloc.alloca_off[int(inst.dst.id)] = i32(off)
 		}
 	}
-	return used
+}
+
+// ra_layout_allocas assigns frame offsets to every Alloca object of `fn`,
+// starting at distance `used`, and returns the new used distance.
+@(private)
+ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_Liveness) -> int {
+	plan := ra_alloca_plan(fn, lv)
+	defer ra_alloca_plan_destroy(&plan)
+	if !plan.any {
+		return start
+	}
+	place := ra_alloca_place(fn, plan, start)
+	defer ra_alloca_placement_destroy(&place)
+	ra_alloca_commit(fn, alloc, plan, place.offs)
+	return start + place.area
+}
+
+// --- Unified frame pool ---
+//
+// Spill slots and Alloca objects are both storage reserved over a span of MIR
+// positions: two requests with disjoint spans may share bytes. The separate
+// layouts color each pool alone and then place one pool after the other; a
+// single pool lets the smaller kind fill the other kind's gaps. Requests are
+// packed by span start with a free list: a finished region returns its bytes
+// and the next request takes the smallest free block that fits (splitting it),
+// so objects of different sizes and alignments coexist instead of being
+// rounded up to one shared maximum.
+
+@(private)
+Ra_Frame_Kind :: enum u8 {
+	Slot,   // a colored spill slot
+	Alloca, // an Alloca object item
+}
+
+@(private)
+Ra_Frame_Req :: struct {
+	start: int, // doubled MIR position range the storage stays reserved over
+	end:   int,
+	size:  int,
+	align: int,
+	share: bool, // the region may host another request after `end`
+	kind:  Ra_Frame_Kind,
+	index: int, // slot index or alloca item index
+}
+
+@(private)
+Ra_Frame_Key :: struct {
+	start: int,
+	size:  int,
+	index: int,
+}
+
+@(private)
+Ra_Free_Block :: struct {
+	lo, hi: int, // frame distances; the block is free over [lo, hi)
+}
+
+@(private)
+Ra_Region :: struct {
+	lo, hi: int,
+	end:   int, // the region is free again from this position
+	share: bool,
+}
+
+@(private)
+ra_region_heap_less :: proc(regs: []Ra_Region, a, b: int) -> bool {
+	if regs[a].end != regs[b].end {
+		return regs[a].end < regs[b].end
+	}
+	return a < b
+}
+
+@(private)
+ra_region_heap_push :: proc(h: ^[dynamic]int, regs: []Ra_Region, ri: int) {
+	append(h, ri)
+	i := len(h^) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !ra_region_heap_less(regs, h[i], h[parent]) {
+			break
+		}
+		h[i], h[parent] = h[parent], h[i]
+		i = parent
+	}
+}
+
+@(private)
+ra_region_heap_pop :: proc(h: ^[dynamic]int, regs: []Ra_Region) -> int {
+	top := h[0]
+	last := pop(h)
+	if len(h^) > 0 {
+		h[0] = last
+		i := 0
+		for {
+			l := 2 * i + 1
+			r := l + 1
+			small := i
+			if l < len(h^) && ra_region_heap_less(regs, h[l], h[small]) {
+				small = l
+			}
+			if r < len(h^) && ra_region_heap_less(regs, h[r], h[small]) {
+				small = r
+			}
+			if small == i {
+				break
+			}
+			h[i], h[small] = h[small], h[i]
+			i = small
+		}
+	}
+	return top
+}
+
+// ra_free_insert adds a free block to the sorted, coalesced free list.
+@(private)
+ra_free_insert :: proc(free: ^[dynamic]Ra_Free_Block, blk: Ra_Free_Block) {
+	if blk.hi <= blk.lo {
+		return
+	}
+	i := 0
+	for i < len(free) && free[i].lo < blk.lo {
+		i += 1
+	}
+	append(free, Ra_Free_Block{})
+	copy(free[i + 1:], free[i:])
+	free[i] = blk
+	if i + 1 < len(free) && free[i].hi == free[i + 1].lo {
+		free[i].hi = free[i + 1].hi
+		unordered_remove(free, i + 1)
+	}
+	if i > 0 && free[i - 1].hi == free[i].lo {
+		free[i - 1].hi = free[i].hi
+		unordered_remove(free, i)
+	}
+}
+
+@(private)
+ra_align_down_int :: proc(v, align: int) -> int {
+	if align <= 1 {
+		return v
+	}
+	return v - v % align
+}
+
+// ra_frame_pack packs `reqs` into distances [base, base + area). offs[i] is the
+// distance of request i's base address (the object occupies [off-size, off)).
+// A request whose span ends returns its bytes to the free list unless it was
+// unshareable (an escaped address may outlive every local use).
+@(private)
+ra_frame_pack :: proc(reqs: []Ra_Frame_Req, base: int) -> (offs: []int, area: int) {
+	offs = make([]int, len(reqs))
+	if len(reqs) == 0 {
+		return
+	}
+	keys := make([]Ra_Frame_Key, len(reqs))
+	defer delete(keys)
+	for r, i in reqs {
+		keys[i] = Ra_Frame_Key{start = r.start, size = r.size, index = i}
+	}
+	slice.sort_by(keys, proc(a, b: Ra_Frame_Key) -> bool {
+		if a.start != b.start {
+			return a.start < b.start
+		}
+		if a.size != b.size {
+			return a.size > b.size
+		}
+		return a.index < b.index
+	})
+	top := base
+	free := make([dynamic]Ra_Free_Block)
+	defer delete(free)
+	regions := make([dynamic]Ra_Region)
+	defer delete(regions)
+	heap := make([dynamic]int)
+	defer delete(heap)
+	for k in keys {
+		r := reqs[k.index]
+		// Expire every region that is dead before this request starts.
+		for len(heap) > 0 && regions[heap[0]].end <= r.start {
+			ri := ra_region_heap_pop(&heap, regions[:])
+			if regions[ri].share {
+				ra_free_insert(&free, Ra_Free_Block{lo = regions[ri].lo, hi = regions[ri].hi})
+			}
+		}
+		// Best fit: the smallest free block that can hold the request.
+		chosen := -1
+		best_waste := max(int)
+		for fb, bi in free {
+			hi := ra_align_down_int(fb.hi, r.align)
+			if hi-r.size < fb.lo {
+				continue
+			}
+			if waste := (fb.hi - fb.lo) - r.size; waste < best_waste {
+				best_waste = waste
+				chosen = bi
+			}
+		}
+		hi := 0
+		if chosen >= 0 {
+			fb := free[chosen]
+			hi = ra_align_down_int(fb.hi, r.align)
+			lo := hi - r.size
+			if lo == fb.lo {
+				if hi == fb.hi {
+					unordered_remove(&free, chosen)
+				} else {
+					free[chosen].lo = hi
+				}
+			} else if hi == fb.hi {
+				free[chosen].hi = lo
+			} else {
+				free[chosen].hi = lo
+				append(&free, Ra_Free_Block{})
+				copy(free[chosen + 2:], free[chosen + 1:])
+				free[chosen + 1] = Ra_Free_Block{lo = hi, hi = fb.hi}
+			}
+			append(&regions, Ra_Region{lo = lo, hi = hi, end = r.end, share = r.share})
+		} else {
+			hi = align_up_int(top+r.size, r.align)
+			lo := hi - r.size
+			if lo > top {
+				ra_free_insert(&free, Ra_Free_Block{lo = top, hi = lo})
+			}
+			top = hi
+			append(&regions, Ra_Region{lo = lo, hi = hi, end = r.end, share = r.share})
+		}
+		offs[k.index] = hi
+		ra_region_heap_push(&heap, regions[:], len(regions) - 1)
+	}
+	area = top - base
+	return
+}
+
+// ra_frame_pack_verify checks the packing invariant (debug only): bytes are
+// only handed to a later request when the earlier occupant was shareable and
+// its span had ended, so two requests with overlapping spans never overlap in
+// memory and an unshareable region is never reused.
+@(private)
+ra_frame_pack_verify :: proc(reqs: []Ra_Frame_Req, offs: []int) {
+	for a in 0 ..< len(reqs) {
+		for b in a + 1 ..< len(reqs) {
+			ea, eb := a, b
+			if reqs[eb].start < reqs[ea].start {
+				ea, eb = eb, ea
+			}
+			lo_a, hi_a := offs[ea] - reqs[ea].size, offs[ea]
+			lo_b, hi_b := offs[eb] - reqs[eb].size, offs[eb]
+			if !(lo_a < hi_b && lo_b < hi_a) {
+				continue
+			}
+			if !reqs[ea].share || reqs[eb].start < reqs[ea].end {
+				panic("ssa: frame regions overlap in time")
+			}
+		}
+	}
 }
 
 // ra_layout_frame assigns frame offsets: callee-saved save area, spill slots,
@@ -2936,7 +3275,7 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 // alignment) starts with the saved-rbp slot: the prologue rounds rbp down and
 // every slot below it is aligned to its own requirement.
 @(private)
-ra_layout_frame :: proc(fn: ^M_Function, alloc: ^M_Alloc, slot_list: []Ra_Slot, slot_offs: []i32, outgoing: int, lv: ^Ra_Liveness) {
+ra_layout_frame :: proc(fn: ^M_Function, alloc: ^M_Alloc, slot_list: []Ra_Slot, slot_offs: []i32, outgoing: int, lv: ^Ra_Liveness, verify := false) {
 	used := ra_layout_frame_align(fn, alloc)
 	for i in 0 ..< alloc.saved_count {
 		used = align_up_int(used + 8, 8)
@@ -2954,15 +3293,64 @@ ra_layout_frame :: proc(fn: ^M_Function, alloc: ^M_Alloc, slot_list: []Ra_Slot, 
 	}
 	used = align_up_int(used + scratch_size, 8)
 	alloc.scratch_off = i32(used)
-	slot_start := used
+	pool_start := used
+
+	// Baseline: the separate pools - spill slots first, then alloca objects.
+	base_slot_offs := make([]i32, len(slot_list))
+	defer delete(base_slot_offs)
 	for sl, si in slot_list {
 		used = align_up_int(used + sl.size, 8)
-		slot_offs[si] = i32(used)
+		base_slot_offs[si] = i32(used)
 	}
-	alloc.frame_slots = used - slot_start
-	alloca_start := used
-	used = ra_layout_allocas(fn, alloc, used, lv)
-	alloc.frame_allocas = used - alloca_start
+	slots_area := used - pool_start
+	plan := ra_alloca_plan(fn, lv)
+	defer ra_alloca_plan_destroy(&plan)
+	place := ra_alloca_place(fn, plan, used)
+	defer ra_alloca_placement_destroy(&place)
+	base_area := slots_area + place.area
+
+	// Alternative: one pool for both kinds, so the smaller kind fills the
+	// other's gaps. Keep whichever layout is smaller for this function.
+	reqs := make([dynamic]Ra_Frame_Req, 0, len(slot_list) + len(plan.items))
+	defer delete(reqs)
+	for sl, si in slot_list {
+		append(&reqs, Ra_Frame_Req{start = sl.start, end = sl.end, size = sl.size, align = 8, share = true, kind = .Slot, index = si})
+	}
+	for it, i in plan.items {
+		// Alloca spans are instruction indices; slot spans are doubled.
+		append(&reqs, Ra_Frame_Req{start = 2 * it.start, end = 2 * it.end, size = it.size, align = it.align, share = it.share, kind = .Alloca, index = i})
+	}
+	pool_offs, pool_area := ra_frame_pack(reqs[:], pool_start)
+	defer delete(pool_offs)
+	alloc.frame_pool = pool_area
+	alloc.frame_base = base_area
+	if verify {
+		ra_frame_pack_verify(reqs[:], pool_offs)
+	}
+	if pool_area < base_area {
+		alloc.frame_unified = true
+		alloc.frame_allocas = pool_area
+		for r, i in reqs {
+			if r.kind == .Slot {
+				slot_offs[r.index] = i32(pool_offs[i])
+			}
+		}
+		alloca_offs := make([]i32, len(plan.items))
+		defer delete(alloca_offs)
+		for r, i in reqs {
+			if r.kind == .Alloca {
+				alloca_offs[r.index] = i32(pool_offs[i])
+			}
+		}
+		ra_alloca_commit(fn, alloc, plan, alloca_offs)
+		used = pool_start + pool_area
+	} else {
+		copy(slot_offs, base_slot_offs)
+		ra_alloca_commit(fn, alloc, plan, place.offs)
+		alloc.frame_slots = slots_area
+		alloc.frame_allocas = place.area
+		used = pool_start + base_area
+	}
 	alloc.frame_size = align_up_int(used + outgoing, 16)
 }
 
