@@ -607,16 +607,26 @@ simd_lane_signed :: proc(tt: ^types.Table, id: types.ID) -> bool {
 }
 
 // proc_type_uses_sret reports whether a single-result procedure returns its
-// result through a hidden pointer, mirroring classify_arguments in the direct
-// emitter: an aggregate-kind result larger than 16 bytes.
+// result through a hidden pointer. It must be exactly the classifier the
+// emitter uses (classify_arguments -> types.return_uses_memory): a result that
+// is MEMORY by the SysV rules (larger than 16 bytes, or an aggregate with an
+// unaligned field) goes through the hidden pointer, while bare vectors up to
+// 64 bytes stay in XMM registers.
 @(private)
 proc_type_uses_sret :: proc(tt: ^types.Table, ret_type: types.ID) -> bool {
 	if ret_type == types.INVALID {
 		return false
 	}
-	#partial switch types.kind_of(tt, ret_type) {
-	case .Struct, .Array, .Union, .Complex64, .Complex128, .Simd, .Dynamic, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Soa, .Matrix, .Bit_Set:
-		return types.size_of(tt, ret_type) > 16
+	if types.return_uses_memory(tt, ret_type) {
+		return true
+	}
+	// The SSA value model carries at most one 16-byte XMM word for a vector
+	// value: a 32- or 64-byte vector returned in xmm0:xmm1 (or
+	// xmm0..xmm3) cannot be represented, so the IR keeps the hidden result
+	// buffer for it. The direct emitter uses the register return; a
+	// procedure mixing the two conventions must not be emitted natively.
+	if types.kind_of(tt, ret_type) == .Simd && types.size_of(tt, ret_type) > 16 {
+		return true
 	}
 	return false
 }

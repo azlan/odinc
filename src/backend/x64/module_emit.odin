@@ -1793,61 +1793,17 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 // MEMORY - passed on the stack and returned through a hidden pointer - and
 // LLVM's classifier implements exactly that rule, so a C compiler disagrees
 // with us otherwise (`struct #packed { a: i8, b: i32 }`).
+// aggregate_has_unaligned_field and return_uses_memory are the shared SysV
+// classification in src/types/abi.odin: the IR lowering must agree with this
+// backend about which results travel through a hidden pointer.
 @(private)
 aggregate_has_unaligned_field :: proc(tt: ^types.Table, id: types.ID, base: int = 0, depth: int = 0) -> bool {
-	if depth > 16 {
-		return false
-	}
-	a := types.align_of(tt, id)
-	if a > 0 && base % a != 0 {
-		return true
-	}
-	k := types.kind_of(tt, id)
-	#partial switch k {
-	case .Struct, .Soa:
-		for f in types.struct_data(tt, id).fields {
-			if aggregate_has_unaligned_field(tt, f.type, base + f.offset, depth + 1) {
-				return true
-			}
-		}
-	case .Array, .Matrix:
-		info := types.info_of(tt, id)
-		esz := types.size_of(tt, info.elem)
-		if esz == 0 {
-			return false
-		}
-		for i in 0 ..< info.array_len {
-			if aggregate_has_unaligned_field(tt, info.elem, base + i * esz, depth + 1) {
-				return true
-			}
-		}
-	case .Union:
-		for variant in types.union_data(tt, id).variants {
-			if aggregate_has_unaligned_field(tt, variant, base, depth + 1) {
-				return true
-			}
-		}
-	case:
-	}
-	return false
+	return types.aggregate_has_unaligned_field(tt, id, base, depth)
 }
 
-// return_uses_memory implements the SysV return classification: aggregates
-// larger than 16 bytes or with unaligned fields come back through a hidden
-// result pointer, except bare vectors, which are returned in XMM registers
-// (32 bytes in xmm0:xmm1, 64 in xmm0..xmm3).
 @(private)
 return_uses_memory :: proc(tt: ^types.Table, id: types.ID) -> bool {
-	k := types.kind_of(tt, id)
-	sz := types.size_of(tt, id)
-	if k == .Simd {
-		return sz > 64
-	}
-	#partial switch k {
-	case .Struct, .Array, .Union, .Complex64, .Complex128, .Dynamic, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Soa, .Matrix, .Bit_Set:
-		return sz > 16 || aggregate_has_unaligned_field(tt, id)
-	}
-	return false
+	return types.return_uses_memory(tt, id)
 }
 
 // Classify a <=16-byte aggregate into one or two eightbytes. A NO_CLASS
