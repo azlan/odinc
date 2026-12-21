@@ -414,7 +414,7 @@ inline_try_call :: proc(c: ^Checker, call: ^checked.Expr, caller: int, budget: ^
 	return inline_subst_expr(c, ret.expr, call.args[:callee.param_count], callee.param_count)
 }
 
-inline_walk_expr :: proc(c: ^Checker, e: ^checked.Expr, caller: int, budget: ^int) -> ^checked.Expr {
+inline_walk_expr :: proc(c: ^Checker, e: ^checked.Expr, caller: int, budget: ^int) -> ^checked.Expr #no_bounds_check {
 	if e == nil {
 		return nil
 	}
@@ -437,7 +437,7 @@ inline_walk_expr :: proc(c: ^Checker, e: ^checked.Expr, caller: int, budget: ^in
 	return e
 }
 
-inline_walk_stmt :: proc(c: ^Checker, s: ^checked.Stmt, caller: int, budget: ^int) {
+inline_walk_stmt :: proc(c: ^Checker, s: ^checked.Stmt, caller: int, budget: ^int) #no_bounds_check {
 	if s == nil {
 		return
 	}

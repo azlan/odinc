@@ -94,7 +94,7 @@ scopes_pop :: proc(s: ^Scopes) {
 }
 
 @(private)
-scopes_lookup :: proc(s: ^Scopes, name: string) -> int {
+scopes_lookup :: proc(s: ^Scopes, name: string) -> int #no_bounds_check {
 	for i := len(s.entries) - 1; i >= 0; i -= 1 {
 		if s.entries[i].name == name {
 			return s.entries[i].local
@@ -1186,7 +1186,7 @@ register_global_index :: proc(program: ^checked.Program, name: string, idx: int)
 	}
 }
 
-find_global :: proc(program: ^checked.Program, name: string) -> int {
+find_global :: proc(program: ^checked.Program, name: string) -> int #no_bounds_check {
 	if program.global_index != nil {
 		if idx, ok := program.global_index[name]; ok {
 			return idx
@@ -10001,7 +10001,7 @@ const_eval_bit_field_into :: proc(env: ^Const_Env, arg: ^ast.Expr, field: types.
 // `panic`) refers to the runtime's declaration, whose flattened name carries a
 // package prefix.
 @(private)
-find_proc_or_runtime :: proc(program: ^checked.Program, name: string, tt: ^types.Table = nil) -> int {
+find_proc_or_runtime :: proc(program: ^checked.Program, name: string, tt: ^types.Table = nil) -> int #no_bounds_check {
 	if program == nil || name == "" {
 		return -1
 	}
@@ -12168,7 +12168,7 @@ is_plain_core_intrinsic_name :: proc(name: string) -> bool {
 }
 
 @(private)
-find_proc_group_index :: proc(c: ^Checker, name: string, has_dollar: bool) -> int {
+find_proc_group_index :: proc(c: ^Checker, name: string, has_dollar: bool) -> int #no_bounds_check {
 	if c.proc_groups == nil {
 		return -1
 	}
