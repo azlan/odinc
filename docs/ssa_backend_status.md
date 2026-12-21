@@ -28,7 +28,11 @@ failures (see the M8.63 evidence). No verifier rule was weakened. M8.127
 nil-checks the dynamic header in both backends' append/clear lowering, so
 `append(&m[k], v)` / `clear(&m[k])` on a missing key (a nil address, no
 insert) and through a nil `^[dynamic]T` are no-ops like the runtime
-procedures, instead of segfaulting (see the M8.127 evidence).
+procedures, instead of segfaulting (see the M8.127 evidence). M8.134
+raises the fixed-size Blit/Mem_Zero unroll to measured 512/1024-byte
+16-byte-vector caps and lowers runtime-size copies to dynamic rep ops,
+replacing an IR byte loop that ran up to ~90x slower; its GVN/LICM
+measurements found no realistic win, so the pass list is unchanged.
 Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
@@ -140,8 +144,9 @@ Covered operations (one-word `Int` and `Float` value classes):
   compare-exchange when its trailing ok/error result says success, else the
   fallback);
 - aggregates as memory objects: padded alloca locals whose value is the
-  address, `Blit`/`Mem_Zero` copies (word-unrolled up to 256 bytes,
-  `rep movsb`/`rep stosb` above), array indexing and `a[:]` slicing with
+  address, `Blit`/`Mem_Zero` copies (16-byte unrolled up to 512/1024 bytes,
+  `rep movsb`/`rep stosb` above; runtime-size `mem_copy`/`mem_zero` are one
+  dynamic rep op - M8.134), array indexing and `a[:]` slicing with
   bounds traps, struct/array literals (zeroed alloca plus per-field
   stores/blits), by-value aggregate parameters (register words or stack
   words copied into the parameter alloca in the prologue), small aggregate
@@ -830,6 +835,112 @@ Limitations: a helper call replaces the inline loop even for very short
 strings (accepted for the size win; the word path bounds the cost);
 `Mem_Cmp` is not GVN'd (it reads memory, like `Load`); cstring16 and
 non-raw slice/struct elements keep their previous shapes as above.
+
+### M8.134 evidence
+
+**Blit/Mem_Zero thresholds (known gap 1) and a GVN/LICM measurement pass
+(known gap 6).**
+
+Fixed-size copies (`Blit`, aggregate assignment and zero-init `Mem_Zero`)
+were word-unrolled with a Lea per word up to 256 bytes, then `rep movsb`/
+`rep stosb`. On this machine (Ryzen 7 5700X, Zen 3, ERMS+FSRM, one pinned
+core, best of 5 runs, ~0.15-0.6 s per measurement) the SSA form lost to the
+direct emitter's 16-byte XMM unroll (`emit_copy_bytes`, no cap) at every
+size from 128 to 512 bytes - 2x at 256 - while `rep` above the cap already
+beat the direct unroll from ~1024 bytes up (16384 B copy: 122 ns SSA rep
+vs 221 ns direct). The selector now emits the direct emitter's shape:
+16-byte Vec128 load/store pairs with the offset as the MIR displacement
+(`Load`/`Store` imm, encoder-honoured), GP words then bytes for the tail,
+and a zero vector store for `Mem_Zero`. Two caps, measured separately:
+
+| size | copy direct | copy SSA before | copy SSA after | zero direct | zero SSA before | zero SSA after |
+|--- |--- |--- |--- |--- |--- |--- |
+| 64 | 4.5 | 4.7 | 2.8 | 6.0 | 3.6 | 2.6 |
+| 128 | 5.3 | 7.5 | 3.6 | 7.7 | 4.9 | 3.0 |
+| 256 | 6.5 | 13.2 | 5.3 | 11.0 | 7.7 | 3.9 |
+| 512 | 9.1 | 11.5 (rep) | 8.8 | 11.2 | 18.6 (rep) | 6.9 |
+| 1024 | 15.3 | 14.8 (rep) | 17.5 (rep) | 18.4 | 22.2 (rep) | 13.7 |
+| 4096 | 55.7 | 35.6 | 35.6 | 60.7 | 42.9 | 42.9 |
+| 16384 | 221 | 122 | 121 | 227 | 127 | 126 |
+
+(ns per operation, hot loop, in-cache. Threshold experiments: copy
+Vec128-unrolled measured 7.1 ns at 384 B and 8.8 ns at 512 B (clear wins
+over rep's 10.5/11.5), 12.2 vs rep 13.1 at 768 B (noise), 15.6 vs rep
+14.8 at 1024 B (rep ahead) - copy cap 512 (`BLIT_MAX_UNROLL`); zero
+Vec128-unrolled measured 6.9 ns at 512 B (rep 18.6) and 14.0 ns at
+1024 B (rep 22.1) - zero cap 1024 (`ZERO_MAX_UNROLL`). The aggregate-
+argument staging cap stays 256 (`AGG_STAGE_MAX`): it materializes one
+temp per word. Cold-data check (streaming through rotating 64 MiB
+buffers, ~256 MiB per buffer, best of 3): the same ordering - copy
+1024 B rep 683 ns beats the direct Vec128 unroll's 909 ns, zero 1024 B
+Vec128 605 ns beats direct's 875 ns; SSA-after beats direct 1.3-1.5x at
+every size 256..16384 in both regimes.)
+
+Runtime-size copies were the larger hole: the IR lowered `mem_copy`/
+`mem_zero` (and append growth, spread append, string concatenation) to a
+byte loop. Measured SSA before vs after (ns/op; direct for reference):
+
+| size | mem_copy SSA before | mem_copy SSA after | mem_copy direct | mem_zero SSA before | mem_zero SSA after | mem_zero direct (byte loop) |
+|--- |--- |--- |--- |--- |--- |--- |
+| 64 | 62 | 6.9 | 8.5 | 43 | 20.3 | 32.8 |
+| 256 | 224 | 13.0 | 14.9 | 170 | 26.7 | 117 |
+| 512 | 442 | 14.9 | 16.5 | 332 | 28.7 | 226 |
+| 1024 | 876 | 19.0 | 20.4 | 659 | 32.7 | 443 |
+| 4096 | 3497 | 43.0 | 43.9 | 2617 | 47.1 | 1751 |
+| 16384 | 13927 | 138 | 149 | 10448 | 142 | 7125 |
+
+`Mem_Copy_Dyn`/`Mem_Zero_Dyn` IR ops (runtime count operand) select to
+new `Rep_Copy_Dyn`/`Rep_Zero_Dyn` MIR ops - a third source operand (`c`,
+a use at the instruction position in liveness, the rewrite, the
+verifier's slot analyses and the alloca-escape scan) - and encode as one
+`rep movsb`/`rep stosb` at every size. The direct emitter word-loops
+variable copies below 128 bytes; the selector has no small-size word
+loop to branch to, and rep measured ahead of the SSA byte loop it
+replaces at every size (and ahead of or level with direct at >=64 B,
+short totals there carry ~5 ms process startup in both). A negative
+count faults through the unsigned rep count, like the direct emitter
+(the IR byte loop's signed `size > 0` guard is gone; backward
+`mem_move` keeps its byte loop, matching direct). IR passes treat the
+new ops as side-effect roots and store-forward invalidators; the
+interpreter mirrors the old byte-loop guard for non-positive counts.
+
+GVN/LICM (gap 6): measured, no pass added. Hand-hoisted source variants
+bound the headroom (SSA backend, best of 3-5, single core):
+
+| shape | as written | hand-hoisted | note |
+| --- | --- | --- | --- |
+| invariant arithmetic, 2 muls + add per element | 0.256 s | 0.171 s | synthetic worst case, -33% |
+| one invariant mul `data[i] * (a*b)` | 0.298 s | 0.298 s | 0% - OoO hides it |
+| invariant load `cfg.factor` per element | 0.256 s | 0.256 s | 0% - L1 hit |
+| redundant factor load, 2x per element | 0.319 s | 0.298 s | -7% synthetic upper bound |
+| `core:slice` sort, 20x300k ints | 0.266 s (passes on) | 0.394 s (passes off) | direct: 0.541 s |
+
+A static IR-dump census of the sort program (900 SSA procedures after
+the existing passes) found loop-invariant pure instructions dominated
+by free ops (`field_ptr` 4792 - selection is a Mov at offset 0 or a
+folded displacement; `pair_lo`/`pair_hi` 1318 - register renames),
+then loads (1032, measured worthless above) and only ~284 arithmetic
+ops (add/sub/mul/icmp/trunc/neg total) across all 900 procedures; in
+sort's own hot loops the invariant arithmetic count is zero. Existing
+GVN already CSEs pure ops in dominator scope and store forwarding
+covers store-to-load; the remaining LICM shapes measured 0-7% on
+synthetic loops and nothing on the realistic one, so the pass list is
+unchanged (a LICM would need preheader/phi surgery for a shape real
+loops here do not contain).
+
+Evidence:
+
+- `src/ir` 42/42 with the new INTERP case `dyn_mem_interp` (runtime
+  counts 0..4096) and PAIR cases `blit_size_caps` (fixed sizes 7..1032
+  at/above both caps, tails included, zero-init at 1024/1025) and
+  `dyn_mem_sizes` (counts 0..4097, sentinel preservation, backward
+  `mem_move`, string concatenation through the dynamic copy), each
+  under direct, linear scan and the all-spilled reference.
+- `src/backend/x64` 100/100.
+- `tests/src/bst.odin` output byte-identical under direct and SSA.
+- The `ODINC_DEBUG_IR_VERIFY=1` phi-type failure in
+  `__pkg16$tracking_allocator_proc` on bst reproduces identically at
+  dee33b5 - pre-existing, unrelated to this change.
 
 ### M8.126 evidence
 
@@ -6663,8 +6774,10 @@ differential is the corpus coverage. Validation: `src/ir` 38/38,
 ## Known gaps / next
 
 1. Aggregate coverage is partial: Blit/Mem_Zero
-   are word-unrolled only up to 256 bytes (larger copies use `rep
-   movsb`/`rep stosb`). Bit sets of every width are covered: up to 16 bytes
+   are 16-byte-unrolled up to 512/1024 bytes (larger copies use `rep
+   movsb`/`rep stosb`, M8.134, with the measured thresholds), runtime-size
+   copies are dynamic rep ops, and the aggregate-argument staging cap is
+   still 256 bytes. Bit sets of every width are covered: up to 16 bytes
    they are one/two integer words, wider ones are memory objects with
    word-loop operations (M8.84), and `or_*` results of any memory class,
    wide sets included, lower too (M8.125).
@@ -6692,4 +6805,7 @@ differential is the corpus coverage. Validation: `src/ir` 38/38,
    trampoline), rematerializable values, 2-word and Vec128 values, and
    values not live-in to a spanned header.
 6. GVN, LICM or other global passes only behind measurements; the current
-   list is deliberately minimal.
+   list is deliberately minimal. Measured in M8.134: hand-hoisted
+   variants of realistic loops (core:slice sort, single-invariant-op and
+   invariant-load loops) show 0-7% headroom and sort's hot loops contain
+   no invariant arithmetic, so no LICM was added.
