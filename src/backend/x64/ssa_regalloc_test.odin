@@ -539,6 +539,97 @@ test_loop_carried_pair_splits_inside_loop :: proc(t: ^testing.T) {
 	testing.expect(t, restore1, "no word-1 slot->register restore before the latch jump")
 }
 
+// The Pair_Float (complex128-class) shape of the test above: same split,
+// but the head register pair, the reservation and both latch restores are
+// in the XMM bank. The pressure values are floats so the XMM registers are
+// the contended resource.
+@(test)
+test_loop_carried_pair_float_splits_inside_loop :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	seed := tv(&fn, .Float)
+	carried := tv(&fn, .Pair_Float)
+	out := tv(&fn, .Float)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.F64, dst = m_vreg(seed), imm = 3})
+	m_emit(&fn, M_Instr{op = .Add, type = types.F64, dst = m_vreg_word(carried, 0), a = m_vreg(seed), b = m_vreg(seed)})
+	m_emit(&fn, M_Instr{op = .Add, type = types.F64, dst = m_vreg_word(carried, 1), a = m_vreg(seed), b = m_vreg(seed)})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	m_emit(&fn, M_Instr{op = .Add, type = types.F64, dst = m_vreg(out), a = m_vreg_word(carried, 0), b = m_vreg(seed)})
+	m_emit(&fn, M_Instr{op = .Add, type = types.F64, dst = m_vreg(out), a = m_vreg(out), b = m_vreg_word(carried, 1)})
+	vals: [20]VReg
+	for i in 0 ..< 20 {
+		vals[i] = tv(&fn, .Float)
+		m_emit(&fn, M_Instr{op = .Add, type = types.F64, dst = m_vreg(vals[i]), a = m_vreg(seed), b = m_vreg(seed)})
+	}
+	for _ in 0 ..< 6 {
+		for v in vals {
+			m_emit(&fn, M_Instr{op = .Add, type = types.F64, dst = m_vreg(out), a = m_vreg(v), b = m_vreg(v)})
+		}
+	}
+	m_emit(&fn, M_Instr{op = .Add, type = types.F64, dst = m_vreg(out), a = m_vreg(out), b = m_vreg_word(carried, 0)})
+	m_emit(&fn, M_Instr{op = .Add, type = types.F64, dst = m_vreg(out), a = m_vreg(out), b = m_vreg_word(carried, 1)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 1})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+
+	head := alloc.seg_head[int(carried)]
+	testing.expect(t, head >= 0, "carried float pair has no segment")
+	if head < 0 {
+		return
+	}
+	testing.expect(t, alloc.segs[head].loop_split, "carried float pair head is not marked as a loop split")
+	testing.expect_value(t, alloc.segs[head].state, Ra_Seg_State.Active)
+	testing.expect_value(t, alloc.segs[head].loc.kind, M_Loc_Kind.XMM)
+	testing.expect(t, alloc.segs[head].loc.reg2 != 0 && alloc.segs[head].loc.reg2 != alloc.segs[head].loc.reg, "carried float pair head does not hold a register pair")
+	tail := alloc.segs[head].next
+	testing.expect(t, tail >= 0, "carried float pair was not split inside the loop")
+	if tail < 0 {
+		return
+	}
+	testing.expect_value(t, alloc.segs[tail].state, Ra_Seg_State.Spilled)
+	testing.expect_value(t, alloc.segs[tail].loc.kind, M_Loc_Kind.Slot)
+	testing.expect_value(t, alloc.segs[tail].next, -1)
+	head_reg := alloc.segs[head].loc.reg
+	head_reg2 := alloc.segs[head].loc.reg2
+	slot := alloc.segs[tail].loc.slot
+
+	// Both freed header XMM registers are reused by body values.
+	reused0, reused1 := false, false
+	for v in vals {
+		s := alloc.seg_head[int(v)]
+		if s >= 0 && alloc.segs[s].state == .Active && alloc.segs[s].loc.kind == .XMM {
+			if alloc.segs[s].loc.reg == head_reg || alloc.segs[s].loc.reg2 == head_reg {
+				reused0 = true
+			}
+			if alloc.segs[s].loc.reg == head_reg2 || alloc.segs[s].loc.reg2 == head_reg2 {
+				reused1 = true
+			}
+		}
+	}
+	testing.expectf(t, reused0, "no body value reused the freed header XMM %d (reg2 %d)", head_reg, head_reg2)
+	testing.expectf(t, reused1, "no body value reused the freed header XMM %d (reg %d)", head_reg2, head_reg)
+
+	// Both restore moves sit immediately before the latch jump.
+	restore0, restore1 := false, false
+	for inst, i in fn.insts {
+		if inst.op == .Jmp && inst.imm == 1 && i >= 2 {
+			for k in i - 2 ..< i {
+				prev := fn.insts[k]
+				if prev.op == .Mov && prev.a.kind == .Frame && prev.a.disp == slot && ra_operand_eq(prev.dst, m_xmm(Xmm(head_reg))) {
+					restore0 = true
+				}
+				if prev.op == .Mov && prev.a.kind == .Frame && prev.a.disp == slot - 8 && ra_operand_eq(prev.dst, m_xmm(Xmm(head_reg2))) {
+					restore1 = true
+				}
+			}
+		}
+	}
+	testing.expect(t, restore0, "no word-0 slot->XMM restore before the latch jump")
+	testing.expect(t, restore1, "no word-1 slot->XMM restore before the latch jump")
+}
+
 // A split must keep its spill store and first reload on one straight-line
 // path. Here a long-lived value is evicted under pressure inside one branch
 // while its next use sits in the join block: another path reaches the join
