@@ -30411,10 +30411,10 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 			return nil
 		}
 		if _, ok := expand_value_exprs(c, operand, e.pos); !ok {
-			return operand
+			return nil
 		}
 		diag.add(c.diags, e.pos, "cannot use 'expand_values' expression as a single value")
-		return operand
+		return nil
 
 	case .Implicit_Selector:
 		matches := 0
