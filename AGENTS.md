@@ -36,7 +36,9 @@ allowed for profiling, benchmarks and production use of the compiler
 
 Perf targets (quiet machine, minimal binary): cold `hello` <100 ms, binary <500 KB,
 incremental `hello` edit <15 ms (met: ~15 ms server), `odinc check tests/src/bst.odin`
-under 150 ms gate (currently ~126-140 ms best; target <120).
+under 150 ms gate (now met: ~85 ms warm / ~160 ms cold minimal; the speed binary is
+~102 ms median wall at 401.5M instructions vs the oracle's 918.7M / ~102 ms - wall
+parity at 0.44x the instructions).
 
 Testing: `./tests/run.sh` = unit tests + e2e (~1060 cases) + native spike. Every child is time-bounded (E2E_CMD_TIMEOUT=300 s per compiler call, E2E_RUN_TIMEOUT=60 s per produced binary, UNIT_TIMEOUT=1800, E2E_TIMEOUT=3600, CPU_LIMIT=3600 CPU-seconds): a hang or spin fails the case instead of wedging the machine. Every bug gets a
 minimized test; known failures are quarantined by name, never silently skipped. Process hygiene: kill every binary or server you start (repro binaries, hung test binaries, gdb/strace sessions); never leave spinning or futex-blocked processes behind - `tests/run.sh` sweeps its own leftovers on exit. Never rebuild `bin/odinc` while a suite is running in the same checkout: concurrent exec of a rewritten binary fails spuriously (ETXTBSY/EACCES), which poisoned a run with 9 fake failures.

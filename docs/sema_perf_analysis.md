@@ -407,3 +407,12 @@ Remaining known gaps: cause #2 (parallel body checking - the oracle's
 threaded checker is worth ~3.79x wall on slice; odinc slice wall ~2.1s is
 now at parity with the oracle's single-threaded-checker control, 2025ms)
 and cause #5 (speculative re-checking in overload scoring, est. 2-5%).
+
+Round three (bst fixed costs) - `25a19678`, `8822a64e`: the const interpreter's
+per-file proc index was stored in `Const_Env`, which is copied per declaration,
+so its "build after 64 scans" heuristic never fired (517 lookups = 517 full
+linear scans of 4502 procedures): the index is now shared across env copies.
+The rewrite phase's global symbol mutex is sharded by package index. bst
+instructions 462.3M -> 401.5M, wall best 116.8 -> 102.1 ms (oracle 99.5 ms);
+decls phase 11.5 -> 2.3 ms, array_lengths 4.0 -> 2.3 ms, rewrite 5.8 -> 4.6 ms.
+Output binaries byte-identical.
