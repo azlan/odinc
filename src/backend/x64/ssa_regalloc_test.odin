@@ -340,12 +340,14 @@ test_loop_carried_value_splits_inside_loop :: proc(t: ^testing.T) {
 	testing.expect(t, restore_at >= 0, "no slot->register restore before the latch jump")
 }
 
-// The same shape with a conditional back edge (Jcc to the header) is declined
-// by ra_loop_split_plan: restoring the header register only on the taken edge
-// would need an edge trampoline the rewrite does not build, so the value
-// keeps one segment (kept in its register or spilled as a whole).
+// The same shape with a conditional back edge (Jcc to the header): the
+// restore runs only on the taken edge, on a trampoline block the rewrite
+// appends at the end of the function (M8.144). The Jcc is redirected to the
+// trampoline label; the trampoline holds the slot->register restore and a
+// jump back to the header, placed after the fallthrough Ret so the exit
+// path never enters it and nothing is restored before the Jcc itself.
 @(test)
-test_loop_carried_value_never_splits_on_conditional_latch :: proc(t: ^testing.T) {
+test_loop_carried_value_splits_on_conditional_latch :: proc(t: ^testing.T) {
 	fn: M_Function
 	defer m_function_destroy(&fn)
 	seed := tv(&fn)
@@ -373,11 +375,119 @@ test_loop_carried_value_never_splits_on_conditional_latch :: proc(t: ^testing.T)
 	alloc := allocate_mir(&fn, 0, .Linear, true)
 	defer m_alloc_destroy(&alloc)
 
+	head := alloc.seg_head[int(carried)]
+	testing.expect(t, head >= 0, "carried has no segment")
+	if head < 0 {
+		return
+	}
+	testing.expect(t, alloc.segs[head].loop_split, "carried head is not marked as a loop split")
+	testing.expect_value(t, alloc.segs[head].state, Ra_Seg_State.Active)
+	testing.expect_value(t, alloc.segs[head].loc.kind, M_Loc_Kind.GP)
+	tail := alloc.segs[head].next
+	testing.expect(t, tail >= 0, "carried was not split inside the loop")
+	if tail < 0 {
+		return
+	}
+	testing.expect_value(t, alloc.segs[tail].state, Ra_Seg_State.Spilled)
+	testing.expect_value(t, alloc.segs[tail].loc.kind, M_Loc_Kind.Slot)
+	testing.expect_value(t, alloc.segs[tail].next, -1)
+	testing.expect(t, alloc.splits >= 1, "no split was recorded")
+	head_reg := alloc.segs[head].loc.reg
+	slot := alloc.segs[tail].loc.slot
+
+	// The freed header register is reused by a body value.
+	reused := false
+	for v in vals {
+		s := alloc.seg_head[int(v)]
+		if s >= 0 && alloc.segs[s].state == .Active && alloc.segs[s].loc.kind == .GP && alloc.segs[s].loc.reg == head_reg {
+			reused = true
+		}
+	}
+	testing.expect(t, reused, "no body value reused the freed header register")
+
+	// The Jcc no longer targets the header directly: it targets the
+	// trampoline label, nothing was restored before it (the Test still
+	// feeds it), and the fallthrough instruction after it is unchanged.
+	jcc_at := -1
+	tramp_label: i64 = -1
+	ret_at := -1
+	for inst, i in fn.insts {
+		if inst.op == .Ret && ret_at < 0 {
+			ret_at = i
+		}
+		if inst.op == .Jcc && inst.imm != 1 && jcc_at < 0 {
+			jcc_at = i
+			tramp_label = inst.imm
+		}
+	}
+	testing.expect(t, jcc_at > 0, "no redirected conditional branch to a trampoline")
+	if jcc_at <= 0 {
+		return
+	}
+	testing.expect_value(t, fn.insts[jcc_at - 1].op, M_Op.Test)
+	testing.expect_value(t, fn.insts[jcc_at + 1].op, M_Op.Ret)
+
+	// The trampoline sits after the Ret (the exit path cannot fall into
+	// it): Label tramp, Mov slot->head register, Jmp back to the header.
+	tramp_at := -1
+	for inst, i in fn.insts {
+		if inst.op == .Label && inst.imm == tramp_label {
+			tramp_at = i
+		}
+	}
+	testing.expect(t, tramp_at > ret_at && ret_at >= 0, "trampoline is not after the fallthrough Ret")
+	if tramp_at < 0 || tramp_at + 2 >= len(fn.insts) {
+		testing.expect(t, false, "trampoline block is truncated")
+		return
+	}
+	restore := fn.insts[tramp_at + 1]
+	testing.expect_value(t, restore.op, M_Op.Mov)
+	testing.expect(t, ra_operand_eq(restore.dst, m_gp(Reg(head_reg))), "trampoline restore does not write the head register")
+	testing.expect(t, restore.a.kind == .Frame && restore.a.disp == slot, "trampoline restore does not read the tail slot")
+	testing.expect_value(t, fn.insts[tramp_at + 2].op, M_Op.Jmp)
+	testing.expect_value(t, fn.insts[tramp_at + 2].imm, i64(1))
+}
+
+// The conditional-latch shape whose trampoline cannot be placed: the
+// function's last instruction can fall through, so an appended trampoline
+// block would be entered on the exit path. ra_loop_split_plan declines
+// precisely that shape and the value keeps one segment.
+@(test)
+test_loop_carried_value_never_splits_on_fallthrough_conditional_latch :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	seed := tv(&fn)
+	carried := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(seed), imm = 3})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(carried), a = m_vreg(seed), b = m_vreg(seed)})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(carried), b = m_vreg(seed)})
+	vals: [20]VReg
+	for i in 0 ..< 20 {
+		vals[i] = tv(&fn)
+		m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[i]), a = m_vreg(seed), b = m_vreg(seed)})
+	}
+	for _ in 0 ..< 4 {
+		for v in vals {
+			m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(v)})
+		}
+	}
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(carried)})
+	m_emit(&fn, M_Instr{op = .Test, type = types.INT, a = m_vreg(out)})
+	m_emit(&fn, M_Instr{op = .Jcc, imm = 1, op2 = u8(ir.Cmp_Pred.Ne)})
+	// No Ret/Jmp after the conditional branch: execution can fall off the
+	// end, so appending trampoline blocks there would be unsound.
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(seed)})
+
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+
 	count := 0
 	s := alloc.seg_head[int(carried)]
 	for s >= 0 {
 		count += 1
-		testing.expectf(t, !alloc.segs[s].loop_split, "conditional latch segment %d is marked as a loop split", s)
+		testing.expectf(t, !alloc.segs[s].loop_split, "fallthrough conditional latch segment %d is marked as a loop split", s)
 		s = alloc.segs[s].next
 	}
 	testing.expect_value(t, count, 1)
@@ -537,6 +647,108 @@ test_loop_carried_pair_splits_inside_loop :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, restore0, "no word-0 slot->register restore before the latch jump")
 	testing.expect(t, restore1, "no word-1 slot->register restore before the latch jump")
+}
+
+// The conditional-latch shape of the 2-word test above (M8.144): the Jcc to
+// the header is redirected to a trampoline after the fallthrough Ret, and
+// the trampoline restores BOTH pair words (word 1 from slot-8) before
+// jumping back to the header.
+@(test)
+test_loop_carried_pair_splits_on_conditional_latch :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	seed := tv(&fn)
+	carried := tv(&fn, .Pair_Int)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(seed), imm = 3})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg_word(carried, 0), a = m_vreg(seed), b = m_vreg(seed)})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg_word(carried, 1), a = m_vreg(seed), b = m_vreg(seed)})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg_word(carried, 0), b = m_vreg(seed)})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg_word(carried, 1)})
+	vals: [20]VReg
+	for i in 0 ..< 20 {
+		vals[i] = tv(&fn)
+		m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[i]), a = m_vreg(seed), b = m_vreg(seed)})
+	}
+	for _ in 0 ..< 6 {
+		for v in vals {
+			m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(v), b = m_vreg(v)})
+		}
+	}
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg_word(carried, 0)})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg_word(carried, 1)})
+	m_emit(&fn, M_Instr{op = .Test, type = types.INT, a = m_vreg(out)})
+	m_emit(&fn, M_Instr{op = .Jcc, imm = 1, op2 = u8(ir.Cmp_Pred.Ne)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+
+	head := alloc.seg_head[int(carried)]
+	testing.expect(t, head >= 0, "carried pair has no segment")
+	if head < 0 {
+		return
+	}
+	testing.expect(t, alloc.segs[head].loop_split, "carried pair head is not marked as a loop split")
+	testing.expect_value(t, alloc.segs[head].state, Ra_Seg_State.Active)
+	testing.expect_value(t, alloc.segs[head].loc.kind, M_Loc_Kind.GP)
+	tail := alloc.segs[head].next
+	testing.expect(t, tail >= 0, "carried pair was not split inside the loop")
+	if tail < 0 {
+		return
+	}
+	testing.expect_value(t, alloc.segs[tail].state, Ra_Seg_State.Spilled)
+	testing.expect_value(t, alloc.segs[tail].loc.kind, M_Loc_Kind.Slot)
+	head_reg := alloc.segs[head].loc.reg
+	head_reg2 := alloc.segs[head].loc.reg2
+	slot := alloc.segs[tail].loc.slot
+
+	// The Jcc targets the trampoline; both restores sit in the trampoline
+	// block after the fallthrough Ret, followed by the jump to the header.
+	jcc_at := -1
+	tramp_label: i64 = -1
+	ret_at := -1
+	tramp_at := -1
+	for inst, i in fn.insts {
+		if inst.op == .Ret && ret_at < 0 {
+			ret_at = i
+		}
+		if inst.op == .Jcc && inst.imm != 1 && jcc_at < 0 {
+			jcc_at = i
+			tramp_label = inst.imm
+		}
+	}
+	testing.expect(t, jcc_at > 0, "no redirected conditional branch to a trampoline")
+	if jcc_at <= 0 {
+		return
+	}
+	testing.expect_value(t, fn.insts[jcc_at + 1].op, M_Op.Ret)
+	for inst, i in fn.insts {
+		if inst.op == .Label && inst.imm == tramp_label {
+			tramp_at = i
+		}
+	}
+	testing.expect(t, tramp_at > ret_at && ret_at >= 0, "trampoline is not after the fallthrough Ret")
+	if tramp_at < 0 {
+		return
+	}
+	restore0, restore1 := false, false
+	for k in tramp_at + 1 ..< len(fn.insts) {
+		inst := fn.insts[k]
+		if inst.op == .Jmp {
+			testing.expect_value(t, inst.imm, i64(1))
+			break
+		}
+		if inst.op == .Mov && inst.a.kind == .Frame && inst.a.disp == slot && ra_operand_eq(inst.dst, m_gp(Reg(head_reg))) {
+			restore0 = true
+		}
+		if inst.op == .Mov && inst.a.kind == .Frame && inst.a.disp == slot - 8 && ra_operand_eq(inst.dst, m_gp(Reg(head_reg2))) {
+			restore1 = true
+		}
+	}
+	testing.expect(t, restore0, "no word-0 slot->register restore in the trampoline")
+	testing.expect(t, restore1, "no word-1 slot->register restore in the trampoline")
 }
 
 // The Pair_Float (complex128-class) shape of the test above: same split,

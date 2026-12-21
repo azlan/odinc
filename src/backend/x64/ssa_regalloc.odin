@@ -746,7 +746,9 @@ Ra_Seg :: struct {
 	// split point, the next segment is the spill slot, and ra_rewrite emits a
 	// slot->register restore move before every unconditional jump from the
 	// tail segment back to a head-segment block (the latch), so the next
-	// iteration reads the header location again.
+	// iteration reads the header location again. Conditional tail->head
+	// edges restore on a trampoline block the rewrite appends at the end of
+	// the function, reached only by the taken branch.
 	loop_split:   bool,
 }
 
@@ -2003,7 +2005,13 @@ ra_label_blocks :: proc(fn: ^M_Function, lv: ^Ra_Liveness) -> map[u32]int {
 // keeps its register in [iv.start, p), the tail lives in its spill slot in
 // [p, end), and ra_rewrite emits a slot->register restore move before every
 // unconditional jump from the tail back to a head block, so the next
-// iteration reads the header location again. The slot is canonical between
+// iteration reads the header location again. A conditional tail->head edge
+// gets the same restore on an edge trampoline instead: ra_rewrite redirects
+// the Jcc to a fresh block appended at the end of the function - restore
+// moves, then a jump to the original target - so the restore runs only on
+// the taken edge and the fallthrough path keeps whatever the freed head
+// register holds for its own live-out values (a restore emitted before the
+// Jcc would clobber those). The slot is canonical between
 // definitions (ra_rewrite's at-def stores), so exits from the head region to
 // a post-loop read of the slot stay correct without an edge move; the
 // dominance checks in ra_split_victim still gate the tail reads.
@@ -2025,10 +2033,18 @@ ra_label_blocks :: proc(fn: ^M_Function, lv: ^Ra_Liveness) -> map[u32]int {
 //   - the value is not live-in to every spanned loop's header (the header
 //     reads are then redefined from definitions inside the loop and this
 //     plan's restore does not describe them);
-//   - a spanned loop's latch block has no unconditional jump to its header;
-//   - a conditional jump in the tail region targets a head-region block:
-//     restoring only on the taken edge needs an edge trampoline, which the
-//     rewrite does not build for these moves.
+//   - a spanned loop's latch block has no edge (jump or conditional jump)
+//     to its header;
+//   - a conditional jump in the tail region targets a head-region block but
+//     its taken-edge trampoline cannot be built safely: the function's last
+//     instruction can fall through (the trampoline blocks are appended after
+//     it, where fallthrough would enter them), the Jcc sits in a parallel
+//     group, or the target block opens with parallel phi copies the restore
+//     would have to precede (restoring first could clobber a copy source
+//     that lives in the head register; the selector's own phi trampolines
+//     target blocks after the split point and take the unconditional
+//     restore at their latch jump instead, so this shape only arises in
+//     hand-built MIR).
 //
 // On success `header_blocks` receives the header block of every spanned loop.
 @(private)
@@ -2082,8 +2098,28 @@ ra_loop_split_plan :: proc(fn: ^M_Function, lv: ^Ra_Liveness, intervals: []Ra_In
 			continue
 		}
 		tpos := 2 * lv.blocks[t].first
-		if inst.op == .Jcc && 2*i >= p && tpos >= iv.start && tpos < p {
-			return false
+		if inst.op == .Jcc && 2*i >= p && tpos < p {
+			// A taken-edge-only restore: ra_rewrite redirects this Jcc to
+			// a trampoline block at the end of the function. Decline when
+			// that block cannot be placed or reached safely (see the
+			// decline list above). A target before the interval start is
+			// included: execution reaching the header from there still
+			// reads the head segment.
+			if inst.par != 0 {
+				return false
+			}
+			if len(fn.insts) == 0 {
+				return false
+			}
+			last_op := fn.insts[len(fn.insts) - 1].op
+			if last_op != .Ret && last_op != .Ud2 && last_op != .Jmp {
+				return false
+			}
+			for k in lv.blocks[t].first ..= lv.blocks[t].last {
+				if fn.insts[k].par != 0 {
+					return false
+				}
+			}
 		}
 	}
 	for lp in lv.loops {
@@ -2100,18 +2136,18 @@ ra_loop_split_plan :: proc(fn: ^M_Function, lv: ^Ra_Liveness, intervals: []Ra_In
 		if lp.latch_block < 0 || lp.latch_block >= len(lv.blocks) {
 			return false
 		}
-		has_jmp := false
+		has_edge := false
 		for i in lv.blocks[lp.latch_block].first ..= lv.blocks[lp.latch_block].last {
 			inst := &fn.insts[i]
-			if inst.op != .Jmp {
+			if inst.op != .Jmp && inst.op != .Jcc {
 				continue
 			}
 			if t, found := label_block[u32(inst.imm)]; found && t == lp.header_block {
-				has_jmp = true
+				has_edge = true
 				break
 			}
 		}
-		if !has_jmp {
+		if !has_edge {
 			return false
 		}
 	}
@@ -3069,6 +3105,19 @@ Ra_Boundary :: struct {
 	block:      int,
 }
 
+// Ra_Jcc_Tramp is one taken-edge-only restore block for a conditional
+// tail->head edge of a loop-carried split: the Jcc at `jcc` is redirected to
+// `label`, a block ra_rewrite appends at the end of the function holding the
+// slot->register restores in `bounds` followed by a jump to `target` (the
+// Jcc's original label). The fallthrough edge never enters it.
+@(private)
+Ra_Jcc_Tramp :: struct {
+	jcc:    int,
+	label:  u32,
+	target: i64,
+	bounds: [dynamic]Ra_Boundary,
+}
+
 @(private)
 ra_boundary_cmp :: proc(a, b: Ra_Boundary) -> bool {
 	if a.inst != b.inst {
@@ -3464,13 +3513,27 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 	// iteration reads the head segment's register at the loop header. Emit a
 	// slot->register restore before every unconditional jump from the tail
 	// segment to a head-segment block (the latch), executed after the phi
-	// copies in that block. Conditional back edges are declined by the plan,
-	// so no restore is ever owed on a fallthrough path. For a 2-word value
-	// the boundary carries words=2, so both head registers are restored from
-	// the tail's slot pair (word 1 from slot-8) in the same parallel batch.
+	// copies in that block. A conditional jump from the tail to a
+	// head-region block (target before the split point) instead redirects
+	// to a trampoline appended at the end of the rewritten function: the
+	// restore runs there, only on the taken edge, and the fallthrough path
+	// is untouched - emitting it before the Jcc would clobber whatever
+	// live-out value the freed head register holds for the exit. The
+	// trampoline moves are emitted after the main rewrite loop below (the
+	// plan declines the split unless the original last instruction cannot
+	// fall through into them). For a 2-word value the boundary carries
+	// words=2, so both head registers are restored from the tail's slot
+	// pair (word 1 from slot-8) in the same parallel batch.
 	// Exits need no move: the at-def stores above keep the slot canonical at
 	// every definition, so a post-loop read of the slot sees the current
 	// value on every path.
+	tramps := make([dynamic]Ra_Jcc_Tramp)
+	defer {
+		for &tr in tramps {
+			delete(tr.bounds)
+		}
+		delete(tramps)
+	}
 	{
 		has_loop_split := false
 		for v in 0 ..< len(alloc.seg_head) {
@@ -3494,7 +3557,7 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 					continue
 				}
 				for &inst, i in fn.insts {
-					if inst.op != .Jmp {
+					if inst.op != .Jmp && inst.op != .Jcc {
 						continue
 					}
 					tb, found := label_block[u32(inst.imm)]
@@ -3502,9 +3565,6 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 						continue
 					}
 					if ra_seg_seek(alloc.segs, h, 2 * i) != t {
-						continue
-					}
-					if ra_seg_seek(alloc.segs, h, 2 * lv2.blocks[tb].first) != h {
 						continue
 					}
 					bd := Ra_Boundary{
@@ -3515,7 +3575,32 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 					if record_prov {
 						bd.block = ra_region_of(fn.insts[:], i)
 					}
-					append(&boundaries, bd)
+					if inst.op == .Jmp {
+						if ra_seg_seek(alloc.segs, h, 2 * lv2.blocks[tb].first) != h {
+							continue
+						}
+						append(&boundaries, bd)
+					} else {
+						// Conditional edge into the head region: restore on
+						// the taken edge only, via a trampoline (see above).
+						// One trampoline per Jcc collects every split value
+						// whose tail covers it.
+						if 2 * lv2.blocks[tb].first >= alloc.segs[h].end {
+							continue
+						}
+						ti := -1
+						for &tr, tri in tramps {
+							if tr.jcc == i {
+								ti = tri
+								break
+							}
+						}
+						if ti < 0 {
+							append(&tramps, Ra_Jcc_Tramp{jcc = i, label = m_new_label(fn), target = inst.imm})
+							ti = len(tramps) - 1
+						}
+						append(&tramps[ti].bounds, bd)
+					}
 				}
 			}
 		}
@@ -3646,6 +3731,18 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 			i += 1
 			continue
 		}
+		if inst.op == .Jcc {
+			// Taken-edge restore trampoline (see the loop_split section
+			// above): the branch now lands on the appended trampoline
+			// block, which restores and jumps to the original target.
+			// The fallthrough instruction after the Jcc is unchanged.
+			for &tr in tramps {
+				if tr.jcc == i {
+					inst.imm = i64(tr.label)
+					break
+				}
+			}
+		}
 		out_i := len(out)
 		append(&out, inst)
 		if record_prov {
@@ -3666,6 +3763,52 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 			}
 		}
 		i += 1
+	}
+	// Append the conditional-edge trampolines after every rewritten
+	// instruction. Placement at the end is safe because the plan only
+	// approved a trampoline when the original last instruction cannot fall
+	// through (Ret/Ud2/Jmp): the fallthrough path never reaches them, only
+	// the redirected Jcc does. Each block restores the split values whose
+	// tails cover its Jcc (one parallel batch, both words of a pair), then
+	// jumps to the Jcc's original target.
+	for &tr in tramps {
+		append(&out, M_Instr{op = .Label, imm = i64(tr.label)})
+		moves := make([dynamic]M_Move, 0, 4)
+		for &bd in tr.bounds {
+			ra_boundary_moves(fn, &moves, bd)
+		}
+		resolved := resolve_moves(moves[:], m_frame(int(alloc.scratch_off)))
+		batch_start := len(out)
+		out_idx := make([]int, len(resolved), context.temp_allocator)
+		k := 0
+		for mv, ri in resolved {
+			if mv.src.kind == .None {
+				out_idx[ri] = -1
+				continue
+			}
+			out_idx[ri] = batch_start + k
+			k += 1
+			append(&out, M_Instr{op = mv.op, type = mv.type_id, dst = mv.dst, a = mv.src})
+		}
+		if record_prov {
+			for &bd in tr.bounds {
+				for w in 0 ..< int(bd.words) {
+					fw, _ := ra_boundary_word(bd, w)
+					if fw.kind != .Slot {
+						continue
+					}
+					if ri := ra_find_move(resolved[:], loc_operand(fw), false); ri >= 0 && out_idx[ri] >= 0 {
+						append(&prov_reads, Ra_Read_Prov{
+							inst = out_idx[ri], vreg = bd.vreg, seg = ra_slot_owner_seg(alloc, bd.vreg, fw.slot + i32(8 * w)),
+							word = w, slot = fw.slot,
+						})
+					}
+				}
+			}
+		}
+		delete(resolved)
+		delete(moves)
+		append(&out, M_Instr{op = .Jmp, imm = tr.target})
 	}
 	if record_prov {
 		alloc.prov = Ra_Prov{
