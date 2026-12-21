@@ -8682,3 +8682,82 @@ ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`): `odin test src/ir`
 with `ODINC_BIN=$PWD/bin/odinc` 47/47; `odin test src/backend/x64`
 114/114. No selection/encoding change was needed (see audit above);
 the diff is the lowering case, the PAIR case and this entry.
+
+## M8.157 multi-result call spreads lower through a shared result buffer
+
+**Outcome.** The `unsupported multi-result expression` fallback (22
+emitted-joined in the M8.154 OLS census) is gone: a full OLS build under
+`-backend:ssa` now has zero raw plan failures with that reason, emitted
+fallbacks drop 388 -> 365 and SSA-emitted instances rise 3127 -> 3150 of
+3515 (89.0% -> 89.6%). `__pkg26$_reader_proc` (bytes) and
+`__pkg41$resolve_hover_information` SSA-emit now;
+`__pkg52$_marshal_into_encoder` declines later at its masked next reason
+(`complex32 component access`, still 1 fallback, another family).
+
+**Shape bisect.** Sema expands a multi-result call used as a subexpression
+into one `Multi_Result` extract per result, all sharing the call node:
+call-argument spread (`use2(pair())`), mixed arguments
+(`use3(1, pair())`), return forwarding through another call
+(`return conv(pair())`), struct/array literal fields, and variadic-pack
+entries. Minimized probes (global call counter proving exactly one call)
+before the fix, all with `unsupported multi-result expression`: direct
+spread, mixed-args spread, indirect (procedure-value) spread, and
+return-forwarding. Already working before: assignment
+(`a, b := pair()`), direct return forwarding (`return pair()`), `or_*`
+forms, overflow-intrinsic spread, and the comma-ok statement forms (map
+index, type assertion, atomic compare-exchange, address-of, alloc family,
+safe pop) through their dedicated single-expression pair branches.
+Not producible (sema rejects, matching the oracle): a multi-result call as
+a single-value operand (index/field/binary base, one-argument call), and
+spreads of the map/atomic/address-of/alloc forms into call arguments
+(arg-count errors). Those keep precise declines; the generic slot failure
+now names the left kind (`unsupported multi-result expression: %v`).
+
+**Fix** (`src/ir/lower.odin` only). `lower_multi_result_slot` gains a
+Call/Pop case (via `is_multi_call_expr`, covering direct, indirect,
+foreign-multi and safe-pop calls): the call is materialized once through
+`lower_multi_call` into its result buffer, cached in a new
+`Lowerer.multi_buffers` map keyed by the shared call node (the direct
+emitter's `get_multi_call_buffer` discipline), and each extract reads its
+slot with `slot_value`/`multi_return_slot_offset`, coercing or
+union-boxing when the extract type differs (the overflow case's pattern).
+The cache is cleared at every statement boundary: a spread's extracts all
+live in one statement tree, and clearing there keeps a replayed defer
+re-evaluating its call in its own block instead of reusing a buffer value
+defined on another path. No `ssa_select`/regalloc change.
+
+**OLS census (M8.154 method, identical flags).** Build of
+`/home/yuzer/code/ols/src/main.odin` (`-collection:src=...`,
+`-no-bounds-check -o:speed -define:VERSION=dev -backend:ssa`,
+`ODINC_NO_CACHE=1`, `ODINC_DEBUG_SSA=1`): exit 0 in 6.28 s wall, max RSS
+3,178,672 KB, binary 8,657,808 bytes; `version` prints `ols version dev`
+and the stdin banner matches the direct build. Plan attempts 5936,
+1768 raw lower failures + 1 select failure; emitted-joined fallbacks 365
+(345 call-graph/context demotions of gate procedures, 7
+`Unaligned_Store`, 3 `complex32 component access` including
+`_marshal_into_encoder`, 3 multi-return assignment type mismatch, 2 map
+comparison, singles as before) - the multi-result row is absent. Raw
+`ssa lower failed` lines containing `multi-result`: 0 (was the 22-count
+row's source).
+
+**Corpus.** INTERP `multi_result_spread_args` (direct/mixed/indirect
+spreads, return forwarding, call-once counters) and
+`multi_result_spread_literal` (struct/array literal fields, memory-class
+struct and slice results), PAIR `multi_result_spread_pair` (string/slice
+pair results and a variadic-pack spread; PAIR-only for the pack form,
+which the interpreter does not execute - verified natively). Mutation
+check: stash `src/ir/lower.odin`, rebuild, and the INTERP cases fail with
+`cannot lower probe: unsupported multi-result expression`; restored.
+Note: the first slice probes returned a slice literal, which the oracle
+rejects (`unsafe to return ... stack memory`); the corpus cases return a
+slice over a global backing array instead.
+
+Suites under flock (`ODIN_ROOT=/home/yuzer/code/Odin ODINC_NO_CACHE=1`,
+`-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set): after `./build.sh`
+(exit 0, binary renewed), `odin test src/ir` 47/47 (19.3 s, including
+the new INTERP/PAIR cases in all SSA configurations);
+`odin test src/backend/x64` 114/114. Remaining in this family:
+`simd_deinterleave` in statement position (separate
+`multi-value initialization` decline, untouched), and the masked
+`complex32 component access` decline now exposed in
+`_marshal_into_encoder`.
