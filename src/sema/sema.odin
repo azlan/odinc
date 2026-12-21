@@ -12368,8 +12368,16 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 					return 1
 				}
 			}
-			if types.kind_of(&c.program.types, we_ac) == .Struct && using_chain_to_struct(&c.program.types, ae_ac, we_ac) {
-				return 1
+			if types.kind_of(&c.program.types, we_ac) == .Struct {
+				// A closer using-derived conversion beats a farther one
+				// (^Ident -> ^Expr over ^Ident -> ^Node); identity is 0
+				// above, so score grows with the number of hops.
+				if d_ac := using_chain_depth(&c.program.types, ae_ac, we_ac); d_ac > 0 {
+					return d_ac
+				}
+				if using_chain_to_struct(&c.program.types, ae_ac, we_ac) {
+					return 1
+				}
 			}
 		}
 	}
@@ -26101,6 +26109,29 @@ using_pointer_upcast :: proc(c: ^Checker, src: ^checked.Expr, want: types.ID, de
 		}
 	}
 	return nil
+}
+
+// Number of using-field hops (at offset 0) from `from_id` to `to_id`, or
+// -1 when unreachable. 0 means the stripped types are already equal.
+using_chain_depth :: proc(tt: ^types.Table, from_id_in: types.ID, to_id: types.ID, depth: int = 0) -> int {
+	if depth > 32 {
+		return -1
+	}
+	cur := strip_distinct_id(tt, from_id_in)
+	if cur == to_id { return depth }
+	if types.kind_of(tt, cur) != .Struct { return -1 }
+	best_ucd := -1
+	for fld_ucd in types.struct_data(tt, cur).fields {
+		if fld_ucd.is_using && fld_ucd.offset == 0 {
+			ft_ucd := strip_distinct_id(tt, fld_ucd.type)
+			d_ucd := using_chain_depth(tt, ft_ucd, to_id, depth + 1)
+			if d_ucd >= 0 && (best_ucd < 0 || d_ucd < best_ucd) {
+				best_ucd = d_ucd
+				if best_ucd == depth + 1 { return best_ucd }
+			}
+		}
+	}
+	return best_ucd
 }
 
 // True when `from_id` reaches `to_id` through using-fields at offset 0
