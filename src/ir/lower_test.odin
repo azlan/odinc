@@ -1158,13 +1158,15 @@ main :: proc() -> int {
 		0,
 	},
 	{
-		// By-value aggregate arguments at and above the selector's unrolled
-		// cap (256 bytes): the outgoing copy is one rep movsb above it, and
-		// the callee's writes to its parameter must not reach the caller.
+		// By-value aggregate arguments across the selector's copy shapes
+		// (256 B at the old cap, 264 B above it, 300 B with a partial
+		// eightbyte tail): the callee's writes to its parameter must not
+		// reach the caller.
 		"large_agg_call",
 		`package main
 A32 :: struct { v: [32]int }
 A33 :: struct { v: [33]int }
+B300 :: [300]u8
 sum32 :: #force_no_inline proc(a: A32) -> int {
 	s := 0
 	for x in a.v { s += x }
@@ -1177,6 +1179,11 @@ sum33 :: #force_no_inline proc(a: A33, k: int) -> int {
 	a.v[0] = 1000
 	return s + k
 }
+sum300 :: #force_no_inline proc(a: B300) -> int {
+	s := 0
+	for x, i in a { s += int(x) * (i % 7 + 1) }
+	return s
+}
 main :: proc() -> int {
 	a: A32
 	for i in 0 ..< 32 { a.v[i] = i + 1 }
@@ -1186,6 +1193,12 @@ main :: proc() -> int {
 	for i in 0 ..< 33 { b.v[i] = i + 1 }
 	if sum33(b, 7) != 568 { return 3 }
 	if b.v[0] != 1 { return 4 }
+	d: B300
+	for i in 0 ..< 300 { d[i] = u8(i % 251) }
+	exp300 := 0
+	for i in 0 ..< 300 { exp300 += int(u8(i % 251)) * (i % 7 + 1) }
+	if sum300(d) != exp300 { return 5 }
+	if d[299] != u8(299 % 251) { return 6 }
 	return 0
 }`,
 		0,
@@ -6274,16 +6287,21 @@ main :: proc() -> int {
 }`,
 	},
 	{
-		// By-value aggregate arguments around the selector's 256-byte
-		// unrolled cap: A32 is exactly at it, A33 and A64 cross it (one
-		// rep movsb to the outgoing area). The callee mutates its copy, so
-		// the caller's checks prove pass-by-value; the register argument
-		// between the copies proves the staging survives the rep scratch.
+		// By-value aggregate arguments across the selector's copy shapes
+		// (no size cap since M8.135): A32 (256 B, word temps before),
+		// A33/A64 (rep movsb before), B300 (300 B: Vec128 unroll with a
+		// 12-byte tail) and S513 (513 B: rep movsb with a 1-byte tail).
+		// The callee mutates its copy, so the caller's checks prove
+		// pass-by-value; the register arguments between the copies prove
+		// the staging survives the copy scratch. B300 also goes through a
+		// procedure value (indirect call).
 		"large_agg_call",
 		`package main
 A32 :: struct { v: [32]int }
 A33 :: struct { v: [33]int }
 A64 :: struct { v: [64]int }
+B300 :: [300]u8
+S513 :: struct { v: [513]u8 }
 sum32 :: #force_no_inline proc(a: A32) -> int {
 	s := 0
 	for x in a.v { s += x }
@@ -6307,6 +6325,16 @@ mix :: #force_no_inline proc(x: int, a: A33, y: int) -> int {
 	for q in a.v { s += q }
 	return x * 1000 + s + y * 100000
 }
+sum300 :: #force_no_inline proc(a: B300) -> int {
+	s := 0
+	for x, i in a { s += int(x) * (i % 7 + 1) }
+	return s
+}
+sum513 :: #force_no_inline proc(a: S513, k: int) -> int {
+	s := 0
+	for x in a.v { s += int(x) }
+	return s + k
+}
 main :: proc() -> int {
 	a: A32
 	for i in 0 ..< 32 { a.v[i] = i + 1 }
@@ -6321,6 +6349,19 @@ main :: proc() -> int {
 	if sum64(c, 7) != 2087 { return 5 }
 	if c.v[1] != 2 { return 6 }
 	if mix(3, b, 5) != 503561 { return 7 }
+	d: B300
+	for i in 0 ..< 300 { d[i] = u8(i % 251) }
+	exp300 := 0
+	for i in 0 ..< 300 { exp300 += int(u8(i % 251)) * (i % 7 + 1) }
+	if sum300(d) != exp300 { return 8 }
+	pv := sum300
+	if pv(d) != exp300 { return 9 }
+	e: S513
+	for i in 0 ..< 513 { e.v[i] = u8(i % 241) }
+	exp513 := 0
+	for i in 0 ..< 513 { exp513 += int(u8(i % 241)) }
+	if sum513(e, 5) != exp513 + 5 { return 10 }
+	if d[299] != u8(299 % 251) || e.v[512] != u8(512 % 241) { return 11 }
 	return 42
 }`,
 	},

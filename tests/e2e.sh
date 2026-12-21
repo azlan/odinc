@@ -789,7 +789,8 @@ ODIN_EOF
 # arguments and results in integer and SSE registers, mixed classes, pure
 # padding eightbytes (NO_CLASS), stack-passed aggregates (register
 # exhaustion and >16 bytes), the hidden result pointer for large returns and
-# a 512-byte aggregate through the rep-movsb stack copy. Every check returns
+# a 512-byte aggregate and a 300-byte odd-size aggregate through the stack
+# copy (sel_blit Vec128 unroll / rep movsb, M8.135). Every check returns
 # a distinct nonzero code on mismatch; the SSA variant additionally asserts
 # that the procedure with the calls was really emitted by the SSA backend
 # instead of silently falling back.
@@ -827,6 +828,9 @@ U48 c_make_u48(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint6
 uint64_t c_sum_u48(U48 u) { return u.a+u.b+u.c+u.d+u.e+u.f; }
 Big c_make_big(uint64_t seed) { Big b; for (int i = 0; i < 64; i++) b.x[i] = seed + (uint64_t)i; return b; }
 uint64_t c_sum_big(Big b) { uint64_t s = 0; for (int i = 0; i < 64; i++) s += b.x[i]; return s; }
+typedef struct { uint8_t b[300]; } Odd300;
+Odd300 c_make_odd(uint8_t seed) { Odd300 o; for (int i = 0; i < 300; i++) o.b[i] = (uint8_t)(seed + i); return o; }
+uint64_t c_sum_odd(Odd300 o) { uint64_t s = 0; for (int i = 0; i < 300; i++) s += o.b[i] * (uint64_t)(i % 7 + 1); return s; }
 uint64_t c_many(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, P2 p, D2 q) {
 	return a+b+c+d+e+f + p.a + p.b + (uint64_t)(q.x + q.y);
 }
@@ -886,6 +890,7 @@ U24 :: struct { a, b, c: u64 }
 Pad :: struct { a: i8, b: i32 }
 U48 :: struct { a, b, c, d, e, f: u64 }
 Big :: struct { x: [64]u64 }
+Odd300 :: struct { b: [300]u8 }
 A16 :: struct #align(16) { a: i64 }
 V4F :: #simd[4]f32
 SV2D :: struct { v: #simd[2]f64 }
@@ -912,6 +917,8 @@ foreign cobj {
 	c_sum_u48  :: proc(u: U48) -> u64 ---
 	c_make_big :: proc(seed: u64) -> Big ---
 	c_sum_big  :: proc(b: Big) -> u64 ---
+	c_make_odd :: proc(seed: u8) -> Odd300 ---
+	c_sum_odd  :: proc(o: Odd300) -> u64 ---
 	c_many     :: proc(a, b, c, d, e, f: u64, p: P2, q: D2) -> u64 ---
 	c_exhaust_int :: proc(a, b, c, d, e, f: u64, p: P2) -> u64 ---
 	c_exhaust_sse :: proc(a, b, c, d, e, f, g, h: f64, q: D2) -> f64 ---
@@ -973,6 +980,11 @@ run_cases :: proc() -> int {
 	if c_sum_fv2d(FV2D{1.0, {2.0, 3.0}}) != 6.0 { return 28 }
 	if c_sum_v2df(V2DF{{1.0, 2.0}, 3.0}) != 6.0 { return 29 }
 	if c_sum_twov2d(TwoV2D{{1, 2}, {3, 4}}) != 10.0 { return 30 }
+	odd := c_make_odd(3)
+	exp_odd: u64
+	for i in 0 ..< 300 { exp_odd += u64(u8(3 + i)) * u64(i % 7 + 1) }
+	if c_sum_odd(odd) != exp_odd { return 31 }
+	if odd.b[0] != 3 || odd.b[299] != u8(3 + 299) { return 32 }
 	return 0
 }
 
