@@ -7113,7 +7113,9 @@ emit_swizzle_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	// Single-lane swizzles have scalar result type: load the lane directly.
 	if len(expr.indices) == 1 && !is_aggregate_type(p, expr.type) && len(expr.args) > 0 {
 		emit_expr(p, expr.args[0])
-		elem1_sz := types.size_of(tt, types.elem_of(tt, expr.args[0].type))
+		// The base may be a distinct array/simd (vendor:microui
+		// Vec2 :: distinct [2]i32): the lane stride is the underlying element's.
+		elem1_sz := types.size_of(tt, types.elem_of(tt, strip_distinct_mat(tt, expr.args[0].type)))
 		if expr.indices[0] != 0 && elem1_sz > 0 {
 			add_r64_imm32(e, .RAX, u32(expr.indices[0] * elem1_sz))
 		}
@@ -12304,6 +12306,33 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	emit_expr(p, expr.left)
 	if expr.type == expr.left.type {
 		return
+	}
+	if src == .Matrix && dst == .Matrix {
+		// Layout-changing matrix conversion (#row_major <-> column major) or
+		// a same-layout copy: move every element to its logical position in
+		// the destination layout.
+		sinfo_cv := types.info_of(tt, strip_distinct_mat(tt, expr.left.type))
+		dinfo_cv := types.info_of(tt, strip_distinct_mat(tt, expr.type))
+		if sinfo_cv.elem == dinfo_cv.elem && sinfo_cv.mat_rows == dinfo_cv.mat_rows && sinfo_cv.mat_cols == dinfo_cv.mat_cols {
+			if sinfo_cv.mat_row_major == dinfo_cv.mat_row_major {
+				return
+			}
+			esize_cv := types.size_of(tt, sinfo_cv.elem)
+			src_slot_cv := alloc_temp(p, 8)
+			mov_m64_r64(e, .RBP, -i32(src_slot_cv), .RAX)
+			dst_slot_cv := alloc_temp(p, types.size_of(tt, expr.type))
+			for i_cv in 0 ..< sinfo_cv.mat_rows {
+				for j_cv in 0 ..< sinfo_cv.mat_cols {
+					mov_r64_m64(e, .R9, .RBP, -i32(src_slot_cv))
+					lea_r64_m64(e, .R10, .RBP, -i32(dst_slot_cv))
+					soff_cv := mat_storage_off(sinfo_cv, esize_cv, i_cv, j_cv)
+					doff_cv := mat_storage_off(dinfo_cv, esize_cv, i_cv, j_cv)
+					emit_elem_move(e, .R9, soff_cv, .R10, doff_cv, esize_cv)
+				}
+			}
+			lea_r64_m64(e, .RAX, .RBP, -i32(dst_slot_cv))
+			return
+		}
 	}
 	// Procedure values (including distinct proc types) have the same
 	// representation; conversions between them are no-ops.

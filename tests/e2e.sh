@@ -24889,4 +24889,172 @@ else
 	fail=$((fail + 1))
 fi
 
+# --- Vendor re-audit round regressions -----------------------------------
+
+# A distinct type over a b8-family boolean (vendor:sdl2 declares
+# `bool :: distinct b32`) is boolean for '!', '&&' and untyped-bool
+# conversions; comparison results stay untyped booleans that adapt to it.
+build_and_run_output boolean_b8_family 0 "ok" 'package main
+import "core:fmt"
+Bool32 :: distinct b32
+neg :: proc(x: Bool32) -> Bool32 { return !x }
+is_one :: proc() -> Bool32 { return 1 == 1 }
+both :: proc(a, b: Bool32) -> Bool32 { return a == a && b == b }
+main :: proc() {
+	if neg(false) != true { fmt.print("neg"); return }
+	if is_one() != true { fmt.print("cmp"); return }
+	if both(true, true) != true { fmt.print("and"); return }
+	fmt.print("ok")
+}'
+
+# Swizzle fields on a distinct array resolve through the underlying array
+# (vendor:sdl3 FPoint :: distinct [2]f32, vendor:microui Vec2 :: distinct [2]i32).
+build_and_run_output swizzle_distinct_array 0 "ok" 'package main
+import "core:fmt"
+V3 :: distinct [3]f32
+sum :: proc(v: V3) -> f32 { return v.x + v.y + v.z }
+main :: proc() {
+	v := V3{1, 2, 3}
+	if sum(v) != 6 { fmt.print("sum"); return }
+	fmt.print("ok")
+}'
+
+# type_of() of a swizzle field on an array type (vendor:box3d
+# `T :: type_of(Pos{}.x)` with Pos an array).
+build_and_run_output type_of_array_swizzle 0 "ok" 'package main
+import "core:fmt"
+Pos :: [3]f32
+conv :: proc(v: f32) -> Pos {
+	T :: type_of(Pos{}.x)
+	return {T(v), 0, 0}
+}
+main :: proc() {
+	p := conv(2.5)
+	if p.x != 2.5 { fmt.print("bad"); return }
+	fmt.print("ok")
+}'
+
+# #row_major <-> column-major matrix conversions keep the logical elements
+# (vendor:raylib `Matrix :: #row_major matrix[4, 4]f32` cast to linalg.Matrix4f32).
+build_and_run_output matrix_layout_conversion 0 "ok" 'package main
+import "core:fmt"
+RM :: #row_major matrix[2,2]f32
+CM :: matrix[2,2]f32
+main :: proc() {
+	m := RM{1, 2, 3, 4} // logical [[1,2],[3,4]]
+	c := CM(m)
+	if c[0,1] != 2 || c[1,0] != 3 { fmt.print("conv"); return }
+	back := RM(c)
+	if back[0,1] != 2 || back[1,0] != 3 { fmt.print("back"); return }
+	fmt.print("ok")
+}'
+
+# Compound assignment with an untyped float constant expression adapts to
+# the left operand (vendor:raylib easings `t -= 1.5/2.75`).
+build_and_run_output compound_assign_untyped_float 0 "ok" 'package main
+import "core:fmt"
+f :: proc() -> f32 {
+	t: f32 = 10
+	t -= 1.5/0.75
+	return t
+}
+main :: proc() {
+	if f() != 8 { fmt.print("f"); return }
+	fmt.print("ok")
+}'
+
+# An integer constant converts to a pointer constant (vendor:directx
+# `D3DCOMPILE_STANDARD_FILE_INCLUDE :: (^ID3DInclude)(uintptr(1))`).
+build_and_run_output const_uintptr_to_pointer 0 "ok" 'package main
+import "core:fmt"
+S :: struct { v: int }
+X :: (^S)(uintptr(1))
+main :: proc() {
+	p := X
+	if p == nil { fmt.print("nil"); return }
+	fmt.print("ok")
+}'
+
+# A call through a using-promoted proc-typed field (vendor:fontstash
+# `EndState :: proc(using ctx: ^FontContext)` calling `callbackUpdate`).
+build_and_run_output using_promoted_proc_call 0 "ok" '#+feature using-stmt
+package main
+import "core:fmt"
+Ctx :: struct {
+	n:  int,
+	cb: proc(x: int),
+}
+run :: proc(using ctx: ^Ctx) {
+	if cb != nil {
+		cb(1)
+	}
+}
+bump :: proc(x: int) {}
+main :: proc() {
+	c: Ctx
+	c.cb = bump
+	run(&c)
+	fmt.print("ok")
+}'
+
+# File-scope #assert constants from different files of one package must not
+# collide: token positions restart in every file (vendor:OpenEXRCore has the
+# same assert at line 5 of two files).
+mkdir -p "$TMP/assert_files"
+cat > "$TMP/assert_files/a.odin" <<'ODIN'
+package assert_files
+#assert(size_of(int) == 8)
+ODIN
+cat > "$TMP/assert_files/b.odin" <<'ODIN'
+package assert_files
+#assert(size_of(int) == 8)
+ODIN
+if odinc_bin check -no-entry-point "$TMP/assert_files" 2>"$TMP/assert_files.err"; then
+	echo "ok   file_scope_assert_names_unique"
+	pass=$((pass + 1))
+else
+	echo "FAIL file_scope_assert_names_unique" >&2
+	cat "$TMP/assert_files.err" >&2 || true
+	fail=$((fail + 1))
+fi
+
+# Same-named foreign declarations in several procedure bodies (vendor:wasm/WebGL
+# declares _GetActiveAttrib in three procs): the brace-literal argument must be
+# retried against each candidate's parameter type.
+cat > "$TMP/nested_foreign.odin" <<'ODIN'
+package main
+
+foreign import lib "system:foo"
+
+Ctx :: struct { n: int }
+
+f1 :: proc(c: ^Ctx) {
+	foreign lib {
+		ff :: proc(a: []byte, n: ^int) ---
+	}
+	ff({}, &c.n)
+}
+
+f2 :: proc(c: ^Ctx) {
+	foreign lib {
+		ff :: proc(a: []byte, n: ^int) ---
+	}
+	ff({}, &c.n)
+}
+
+main :: proc() {
+	c: Ctx
+	f1(&c)
+	f2(&c)
+}
+ODIN
+if odinc_bin check "$TMP/nested_foreign.odin" 2>"$TMP/nested_foreign.err"; then
+	echo "ok   nested_foreign_shadowing"
+	pass=$((pass + 1))
+else
+	echo "FAIL nested_foreign_shadowing" >&2
+	cat "$TMP/nested_foreign.err" >&2 || true
+	fail=$((fail + 1))
+fi
+
 flush_e2e_jobs

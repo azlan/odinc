@@ -46,6 +46,11 @@ Expr :: struct {
 	float_bits: u64,
 	float_ndigits: u8,
 	bool_value: bool,
+	// A boolean-typed value that is still untyped in the reference sense: the
+	// result of a comparison, 'in' or unary '!'. It converts implicitly to any
+	// boolean type (bool, b8..b64 and distinct types over them); an explicit
+	// boolean type clears it, exactly like the reference's t_untyped_bool.
+	untyped_bool: bool,
 	string_bytes: []u8,
 	loc_proc: string,
 	label: string,

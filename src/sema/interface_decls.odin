@@ -1113,6 +1113,7 @@ synthesize_interface_ast :: proc(
 		have_const[name] = true
 	}
 	file.procs = new_procs[:]
+	ast_proc_index_invalidate(file)
 	file.globals = new_globals[:]
 	file.consts = new_consts[:]
 }

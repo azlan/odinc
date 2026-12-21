@@ -1079,6 +1079,7 @@ prune_inactive_when_decls :: proc(file: ^ast.File, tt: ^types.Table, enums: ^[dy
 	}
 
 	file.procs = compact(file.procs, &env, &memo, committed_whens)
+	ast_proc_index_invalidate(file)
 	file.globals = compact(file.globals, &env, &memo, committed_whens)
 	file.structs = compact(file.structs, &env, &memo, committed_whens)
 	file.enums = compact(file.enums, &env, &memo, committed_whens)
@@ -2716,13 +2717,47 @@ resolve_type_arg :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, intr
 			if rid_f_ok { base_id_f = rid_f }
 		}
 		if base_id_f != types.INVALID {
-			if types.is_distinct(tt, base_id_f) { base_id_f = types.elem_of(tt, base_id_f) }
+			for types.is_distinct(tt, base_id_f) { base_id_f = types.elem_of(tt, base_id_f) }
 			if types.kind_of(tt, base_id_f) == .Struct {
 				fdata_f := types.struct_data(tt, base_id_f)
 				for fld_f in fdata_f.fields {
 					if fld_f.name == e.name {
 						return fld_f.type, true
 					}
+				}
+			}
+			bk_f := types.kind_of(tt, base_id_f)
+			if bk_f == .Array || bk_f == .Simd {
+				// Swizzle fields (.x/.y/.z/.w, .r/.g/.b/.a) on an array or
+				// simd value resolve to the lane type(s).
+				lanes_f := types.info_of(tt, base_id_f).array_len
+				indices_f: [4]int
+				n_f := 0
+				ok_f := len(e.name) > 0
+				for ch in e.name {
+					sw_f := -1
+					switch ch {
+					case 'x', 'r': sw_f = 0
+					case 'y', 'g': sw_f = 1
+					case 'z', 'b': sw_f = 2
+					case 'w', 'a': sw_f = 3
+					}
+					if sw_f < 0 || sw_f >= lanes_f || n_f >= len(indices_f) {
+						ok_f = false
+						break
+					}
+					indices_f[n_f] = sw_f
+					n_f += 1
+				}
+				if ok_f {
+					elem_f := types.elem_of(tt, base_id_f)
+					if n_f == 1 {
+						return elem_f, true
+					}
+					if bk_f == .Simd {
+						return types.add_simd(tt, elem_f, n_f), true
+					}
+					return types.add_array(tt, elem_f, n_f), true
 				}
 			}
 		}
@@ -3956,6 +3991,14 @@ Ast_Proc_Index_Cache :: struct {
 ast_proc_index_find :: proc(file: ^ast.File, callee: string) -> int {
 	cache := ast_proc_index_cache
 	idx, exists := cache.files[file]
+	if exists && idx.indexed > len(file.procs) {
+		// file.procs was replaced by a shorter list since the index was
+		// built (a missed invalidation): entries past a removed procedure
+		// are stale, so start over instead of slicing out of range.
+		clear(&idx.by_name)
+		clear(&idx.by_base_nonpoly)
+		idx.indexed = 0
+	}
 	if !exists {
 		idx = Ast_Proc_Index{
 			by_name         = make(map[string]int, len(file.procs)),
@@ -3983,6 +4026,22 @@ ast_proc_index_find :: proc(file: ^ast.File, callee: string) -> int {
 		return pi
 	}
 	return -1
+}
+
+// ast_proc_index_invalidate drops the cached index for `file`. Callers that
+// rewrite file.procs (when-compaction, interface shell construction) must call
+// it: the index holds positions into the old procedure list.
+@(private)
+ast_proc_index_invalidate :: proc(file: ^ast.File) {
+	cache := ast_proc_index_cache
+	if cache == nil {
+		return
+	}
+	if idx, ok := cache.files[file]; ok {
+		delete(idx.by_name)
+		delete(idx.by_base_nonpoly)
+		delete_key(&cache.files, file)
+	}
 }
 
 // Find the AST procedure a direct callee name refers to, preferring an exact
@@ -6049,11 +6108,12 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			}
 			return Const_Value{type = left.type, int_value = wrap_int_value(env.tt, left.type, 0 - left.int_value)}, true
 		case .Not:
-			if left.type != types.BOOL {
+			if !is_boolean_type(env.tt, left.type) {
 				diag.add(env.diags, e.pos, "unary '!' requires a 'bool' operand, got %s", type_name(env.tt, left.type))
 				return {}, false
 			}
-			return Const_Value{type = types.BOOL, bool_value = !left.bool_value}, true
+			truthy := left.bool_value if left.type == types.BOOL else left.int_value != 0
+			return Const_Value{type = types.BOOL, bool_value = !truthy}, true
 		}
 
 	case .Ternary:
@@ -6061,7 +6121,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		if !cond_ok {
 			return {}, false
 		}
-		if cond.type != types.BOOL && !is_b8_type(env.tt, cond.type) {
+		if cond.type != types.BOOL && !is_boolean_type(env.tt, cond.type) {
 			diag.add(env.diags, e.pos, "ternary condition must be 'bool' in a constant expression")
 			return {}, false
 		}
@@ -8301,6 +8361,13 @@ diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
 				fv = f64(f32(fv))
 			}
 			return Const_Value{type = target, float_value = fv}, true
+		}
+		if tk == .Pointer || tk == .Multi_Pointer || tk == .Rawptr {
+			// uintptr -> pointer constant conversions (e.g. a sentinel
+			// handle like D3DCOMPILE_STANDARD_FILE_INCLUDE).
+			if types.is_integer_kind(ak) {
+				return Const_Value{type = target, int_value = operand.int_value}, true
+			}
 		}
 		if (tk == .Soa && ak == .Array) || (tk == .Array && ak == .Soa) {
 			soa_id := target if tk == .Soa else operand.type
@@ -25884,6 +25951,25 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.args = nil
 		return true
 	}
+	// An untyped boolean - a bool literal or the result of a comparison, 'in'
+	// or '!' - converts to any boolean type: bool, b8..b64 and distinct types
+	// over them, like the reference's t_untyped_bool.
+	if is_boolean_type(tt, want) && want != expr.type && (expr.kind == .Bool_Literal || expr.untyped_bool) {
+		if expr.kind == .Bool_Literal {
+			expr.type = want
+			return true
+		}
+		saved_ub := expr^
+		boxed_ub := new_expr(c)
+		boxed_ub^ = saved_ub
+		expr.kind = .Conversion
+		expr.type = want
+		expr.left = boxed_ub
+		expr.right = nil
+		expr.args = nil
+		expr.untyped_bool = false
+		return true
+	}
 	if want == types.BOOL && is_b8_type(tt, expr.type) && expr.type != want {
 		saved_b8b := expr^
 		boxed_b8b := new_expr(c)
@@ -27148,6 +27234,8 @@ ast_is_type_operand :: proc(e: ^ast.Expr) -> bool {
 	return false
 }
 
+// is_b8_type matches a distinct type named b8/b16/b32/b64 (the legacy
+// name-based probe; the b8-family types are registered as distinct types).
 @(private)
 is_b8_type :: proc(tt: ^types.Table, id: types.ID) -> bool {
 	if !types.is_distinct(tt, id) {
@@ -27161,6 +27249,34 @@ is_b8_type :: proc(tt: ^types.Table, id: types.ID) -> bool {
 		}
 	}
 	return name_b8 == "b8" || name_b8 == "b16" || name_b8 == "b32" || name_b8 == "b64"
+}
+
+// is_boolean_type reports whether a type is a boolean in the reference
+// compiler's sense: `bool`, one of the b8/b16/b32/b64 boolean-flagged
+// integers, or any distinct type over one of them (distincts are stripped
+// first, exactly like is_type_boolean).
+@(private)
+is_boolean_type :: proc(tt: ^types.Table, id: types.ID) -> bool {
+	// Walk the distinct chain: b8..b64 are themselves distinct types over
+	// u8..u64, so a full strip would lose their identity.
+	cur := id
+	for {
+		if cur == types.BOOL {
+			return true
+		}
+		name_bt := types.name_of(tt, cur)
+		if name_bt == "b8" || name_bt == "b16" || name_bt == "b32" || name_bt == "b64" {
+			return true
+		}
+		if !types.is_distinct(tt, cur) {
+			return false
+		}
+		nxt := types.elem_of(tt, cur)
+		if nxt == cur || nxt <= 0 {
+			return false
+		}
+		cur = nxt
+	}
 }
 
 // Untyped float constant expressions: float (or int) literals, references to
@@ -28827,11 +28943,13 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 			}
 			out.type = left.type
 		case .Not:
-			if left.type != types.BOOL && !is_b8_type(&c.program.types, left.type) {
+			if !is_boolean_type(&c.program.types, left.type) {
 				diag.add(c.diags, e.pos, "unary '!' requires a 'bool' operand, got %s", type_name(&c.program.types, left.type))
 				return nil
 			}
-			out.type = left.type
+			// '!' always yields an untyped boolean, like the reference.
+			out.type = types.BOOL
+			out.untyped_bool = true
 		}
 		return out
 
@@ -29321,7 +29439,7 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 		if cond == nil {
 			return nil
 		}
-		if cond.type != types.BOOL && !is_b8_type(&c.program.types, cond.type) {
+		if cond.type != types.BOOL && !is_boolean_type(&c.program.types, cond.type) {
 			diag.add(c.diags, e.pos, "ternary condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
 			return nil
 		}
@@ -30263,9 +30381,9 @@ diag.add(c.diags, e.pos, "operator requires 'int' operands, got %s and %s", type
 				diag.add(c.diags, right.pos, "Procedure calls that have an associated deferred procedure are not allowed within logical binary expressions")
 				return nil
 			}
-			if is_b8_type(&c.program.types, left.type) || is_b8_type(&c.program.types, right.type) {
-				if (left.type == types.BOOL || is_b8_type(&c.program.types, left.type)) && (right.type == types.BOOL || is_b8_type(&c.program.types, right.type)) {
-					out.type = left.type if is_b8_type(&c.program.types, left.type) else right.type
+			if is_boolean_type(&c.program.types, left.type) || is_boolean_type(&c.program.types, right.type) {
+				if (left.type == types.BOOL || is_boolean_type(&c.program.types, left.type)) && (right.type == types.BOOL || is_boolean_type(&c.program.types, right.type)) {
+					out.type = left.type if is_boolean_type(&c.program.types, left.type) else right.type
 				} else {
 					diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
@@ -30274,6 +30392,9 @@ diag.add(c.diags, e.pos, "operator requires 'int' operands, got %s and %s", type
 diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
+			// The reference keeps an untyped-bool operand untyped through
+			// '&&'/'||' (only a typed operand makes the result typed).
+			out.untyped_bool = left.untyped_bool && right.untyped_bool
 			out.type = types.BOOL
 		case .Eq, .Ne:
 			if left.kind == .Set_Literal && types.kind_of(&c.program.types, right.type) == .Bit_Set {
@@ -30321,6 +30442,7 @@ diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and 
 			}
 			if left.type == right.type && types.kind_of(&c.program.types, left.type) == .Struct && is_comparable_type(&c.program.types, left.type) {
 				out.type = types.BOOL
+				out.untyped_bool = true
 				return out
 			}
 			// `#soa[N]T` compares its elements: gather both sides into their
@@ -30339,6 +30461,7 @@ diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and 
 						out_sq.left = soa_to_aos_gather(c, left, arr_sq, e.pos)
 						out_sq.right = soa_to_aos_gather(c, right, arr_sq, e.pos)
 						out_sq.type = types.BOOL
+						out_sq.untyped_bool = true
 						return out_sq
 					}
 				}
@@ -30356,6 +30479,7 @@ diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and 
 				}
 				if arr_eq_ok {
 					out.type = types.BOOL
+					out.untyped_bool = true
 					return out
 				}
 			}
@@ -30386,9 +30510,9 @@ diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and 
 			}
 			// A b8-family value compares with bool as its truthiness.
 			if left.type != right.type {
-				if is_b8_type(&c.program.types, left.type) && right.type == types.BOOL {
+				if is_boolean_type(&c.program.types, left.type) && right.type == types.BOOL {
 					coerce_expr(c, right, left.type)
-				} else if is_b8_type(&c.program.types, right.type) && left.type == types.BOOL {
+				} else if is_boolean_type(&c.program.types, right.type) && left.type == types.BOOL {
 					coerce_expr(c, left, right.type)
 				}
 			}
@@ -30518,6 +30642,12 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 					}
 				}
 			}
+		}
+		#partial switch e.binary_op {
+		case .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .In, .Not_In:
+			// Comparison and membership results are untyped booleans in the
+			// reference: they convert to any boolean type.
+			out.untyped_bool = true
 		}
 		return out
 
@@ -31024,7 +31154,11 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 				}
 			}
 			if bk0 == .Array || bk0 == .Simd {
-				lanes_sw := types.info_of(&c.program.types, base.type).array_len
+				// A distinct array/simd keeps its underlying kind: swizzle the
+				// underlying type so lanes and element come from the array,
+				// not from the distinct wrapper.
+				arr_sw := strip_distinct_id(&c.program.types, base.type)
+				lanes_sw := types.info_of(&c.program.types, arr_sw).array_len
 				sw_ok := len(e.name) > 0
 				sw_indices: [dynamic]int = nil
 				if sw_ok {
@@ -31045,7 +31179,7 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 					}
 				}
 				if sw_ok {
-					sw_elem := types.elem_of(&c.program.types, base.type)
+					sw_elem := types.elem_of(&c.program.types, arr_sw)
 					if bk0 == .Simd && len(sw_indices) == 1 {
 						out := new_expr(c)
 						out.kind = .Field
@@ -32543,7 +32677,7 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 		if is_map_index_or || is_addr_ok_or {
 			// fall through to multi-return handling below
 		} else if left.kind != .Call && left.kind != .Make && left.kind != .New_Alloc && left.kind != .Overflow_Op && left.kind != .Type_Assert && left.kind != .Free && left.kind != .Append && !(left.kind == .Atomic && left.or_index == 6) {
-			if left.type == types.BOOL || is_b8_type(&c.program.types, left.type) {
+			if left.type == types.BOOL || is_boolean_type(&c.program.types, left.type) {
 				if e.kind == .Or_Break && c.break_depth == 0 {
 					diag.add(c.diags, e.pos, "'or_break' is only allowed inside a loop or switch")
 					return nil
@@ -32555,7 +32689,7 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 				err_index_b := -1
 				if e.kind == .Or_Return {
 					for ret_b, i_b in c.procedure.returns {
-						if ret_b.type == types.BOOL || is_b8_type(&c.program.types, ret_b.type) {
+						if ret_b.type == types.BOOL || is_boolean_type(&c.program.types, ret_b.type) {
 							err_index_b = i_b
 						}
 					}
@@ -34933,6 +35067,22 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			defer delete(checked_args)
 			saved_nd_score := len(c.diags.items)
 			args_ok := true
+			// Candidates for the brace-literal retry below: the group's members,
+			// or every procedure named exactly e.name when there is no group
+			// (same-named nested foreign declarations form no group).
+			retry_members: []int = group_members[:] if group_members != nil else nil
+			retry_exact: [dynamic]int = nil
+			defer delete(retry_exact)
+			if retry_members == nil {
+				for ci_rt in 0 ..< len(c.program.procs) {
+					if c.program.procs[ci_rt].name == e.name {
+						append_fast(&retry_exact, ci_rt)
+					}
+				}
+				if len(retry_exact) > 0 {
+					retry_members = retry_exact[:]
+				}
+			}
 			for a, i in e.args {
 				saved_nd_arg := len(c.diags.items)
 				if a.kind == .Spread {
@@ -34943,10 +35093,10 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					continue
 				}
 				ca := check_expr_impl(c, a, false, true)
-				if ca == nil && (a.kind == .Set_Literal || a.kind == .Struct_Literal || a.kind == .Array_Literal || a.kind == .Implicit_Selector || (a.kind == .Address_Of && a.left != nil && (a.left.kind == .Set_Literal || a.left.kind == .Struct_Literal || a.left.kind == .Array_Literal))) && group_members != nil {
+				if ca == nil && (a.kind == .Set_Literal || a.kind == .Struct_Literal || a.kind == .Array_Literal || a.kind == .Implicit_Selector || (a.kind == .Address_Of && a.left != nil && (a.left.kind == .Set_Literal || a.left.kind == .Struct_Literal || a.left.kind == .Array_Literal))) && retry_members != nil {
 					// Brace literals and implicit selectors need a
 					// candidate's parameter type as expected type; retry
-					// against each group member.
+					// against each candidate.
 					resize(&c.diags.items, saved_nd_arg)
 					saved_kind_arg := a.kind
 					inner_arg: ^ast.Expr = nil
@@ -34957,7 +35107,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						inner_kind_arg = inner_arg.kind
 						inner_name_arg = inner_arg.name
 					}
-					for mi_arg in group_members {
+					for mi_arg in retry_members {
 						if mi_arg < 0 { continue }
 						cand_arg := &c.program.procs[mi_arg]
 						if i >= cand_arg.param_count { continue }
@@ -35703,7 +35853,7 @@ diag.add(c.diags, e.pos, "'transmute' requires source and destination types of t
 			if cond == nil {
 				return nil
 			}
-			if cond.type != types.BOOL && !is_b8_type(&c.program.types, cond.type) {
+			if cond.type != types.BOOL && !is_boolean_type(&c.program.types, cond.type) {
 				diag.add(c.diags, e.args[0].pos, "assert condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
 				return nil
 			}
@@ -35824,7 +35974,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			if cond == nil {
 				return nil
 			}
-			if cond.type != types.BOOL && !is_b8_type(&c.program.types, cond.type) {
+			if cond.type != types.BOOL && !is_boolean_type(&c.program.types, cond.type) {
 				diag.add(c.diags, e.args[0].pos, "assert condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
 				return nil
 			}
@@ -38833,7 +38983,17 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 					}
 					return arg
 				}
-				if !types.is_integer_kind(arg_kind) && (arg_kind != .F16 && arg_kind != .F32 && arg_kind != .F64) && arg_kind != .Typeid && arg_kind != .Context && !types.is_enum(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, arg.type) && arg_kind != .Bit_Set && !(arg_kind == .Simd && types.kind_of(&c.program.types, target_type) == .Simd) && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(&c.program.types, target_type))) && !(types.is_integer_kind(types.kind_of(&c.program.types, target_type)) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString)) && !(types.is_complex(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type)) && !(types.is_quaternion(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) && !((types.is_complex(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) || (types.is_quaternion(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type))) && !(target_type == types.RAWPTR && arg_kind == .Procedure) && !(types.kind_of(&c.program.types, target_type) == .Bool && arg_kind == .Bool) && !(types.is_distinct(&c.program.types, target_type) && types.elem_of(&c.program.types, target_type) == arg.type) && !(arg_kind == .Array && target_kind_str == .Array) && arg.type != target_type {
+				// Matrix -> matrix conversions with the same element type and
+				// shape only change the row/column-major layout (or are a plain
+				// copy); the emitter reorders the storage. Element-changing
+				// matrix conversions are not supported yet.
+				matrix_conv_ok := false
+				if arg_kind == .Matrix && target_kind_str == .Matrix {
+					sinfo_mc := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, arg.type))
+					dinfo_mc := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, target_type))
+					matrix_conv_ok = sinfo_mc.elem == dinfo_mc.elem && sinfo_mc.mat_rows == dinfo_mc.mat_rows && sinfo_mc.mat_cols == dinfo_mc.mat_cols
+				}
+				if !types.is_integer_kind(arg_kind) && (arg_kind != .F16 && arg_kind != .F32 && arg_kind != .F64) && arg_kind != .Typeid && arg_kind != .Context && !types.is_enum(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, arg.type) && arg_kind != .Bit_Set && !(arg_kind == .Simd && types.kind_of(&c.program.types, target_type) == .Simd) && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(&c.program.types, target_type))) && !(types.is_integer_kind(types.kind_of(&c.program.types, target_type)) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString)) && !(types.is_complex(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type)) && !(types.is_quaternion(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) && !((types.is_complex(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) || (types.is_quaternion(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type))) && !(target_type == types.RAWPTR && arg_kind == .Procedure) && !(types.kind_of(&c.program.types, target_type) == .Bool && arg_kind == .Bool) && !(types.is_distinct(&c.program.types, target_type) && types.elem_of(&c.program.types, target_type) == arg.type) && !(arg_kind == .Array && target_kind_str == .Array) && !matrix_conv_ok && arg.type != target_type {
 diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(&c.program.types, arg.type))
 					return nil
 				}
@@ -38981,6 +39141,26 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 		}
 		if callee_index < 0 && (e.name == "__builtin$x86_cpuid" || e.name == "__builtin$x86_xgetbv" || e.name == "__builtin$read_cycle_counter" || e.name == "__builtin$valgrind_client_request" || e.name == "__builtin$debug_trap") {
 			callee_index = ensure_stub_proc(c, e.name)
+		}
+		if callee_index < 0 {
+			// A call through a `using`-promoted field (e.g. a callback stored
+			// in a `using ctx: ^Context` parameter): resolve the field like an
+			// identifier and call it indirectly.
+			for ui := len(c.scopes.usings) - 1; ui >= 0; ui -= 1 {
+				ubase := c.scopes.usings[ui]
+				ustruct := ubase.type
+				for types.kind_of(&c.program.types, ustruct) == .Pointer {
+					ustruct = types.elem_of(&c.program.types, ustruct)
+				}
+				if types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, ustruct)) != .Struct {
+					continue
+				}
+				ubf: Bit_Field_Info
+				upath: [64]types.ID
+				if uexpr := find_promoted_field_expr(c, ubase, ustruct, e.name, e.pos, 0, &ubf, upath[:]); uexpr != nil {
+					return check_indirect_call(c, e, uexpr, allow_multi)
+				}
+			}
 		}
 		if callee_index < 0 {
 			if scopes_lookup(&c.scopes, e.name) >= 0 {
@@ -42499,6 +42679,19 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 			if types.is_float(&c.program.types, lhs.type) && (rhs.kind == .Int_Literal || rhs.kind == .Float_Literal) {
 				coerce_expr(c, rhs, lhs.type)
 			}
+			// An untyped float constant expression (`t -= 1.5/2.75`) adapts to
+			// the left operand like a float literal: fold it and retag.
+			if types.is_float(&c.program.types, lhs.type) && rhs.type != lhs.type && c.const_env != nil && ast_is_untyped_float_const(c, stmt.expr) {
+				if cv_uf, cv_uf_ok := const_eval_expr(c.const_env, stmt.expr, false); cv_uf_ok && types.is_float(&c.program.types, cv_uf.type) {
+					rhs.kind = .Float_Literal
+					rhs.type = lhs.type
+					rhs.float_value = cv_uf.float_value
+					rhs.int_value = 0
+					rhs.left = nil
+					rhs.right = nil
+					rhs.args = nil
+				}
+			}
 			if types.kind_of(&c.program.types, lhs.type) == .Bit_Set {
 				coerce_expr(c, rhs, lhs.type)
 			}
@@ -43068,7 +43261,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		if cond == nil {
 			return nil, false
 		}
-		if cond.type != types.BOOL && !is_b8_type(&c.program.types, cond.type) {
+		if cond.type != types.BOOL && !is_boolean_type(&c.program.types, cond.type) {
 			diag.add(c.diags, stmt.cond.pos, "if condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
 			return nil, false
 		}
@@ -43583,7 +43776,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			// The final value is the loop's ok flag: any boolean type
 			// (bool or b8/b16/b32/b64) is accepted, like the official
 			// compiler (vendor:kb_text_shape's ShapeRun returns b32).
-			if last_type == types.BOOL || is_b8_type(&c.program.types, last_type) {
+			if last_type == types.BOOL || is_boolean_type(&c.program.types, last_type) {
 				if len(stmt.names) > nret - 1 {
 					diag.add(c.diags, stmt.pos, "iterator returning %d value(s) supports at most %d loop variable(s)", nret, nret - 1)
 					return nil, false
@@ -44297,7 +44490,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				scopes_pop(&c.scopes)
 				return nil, false
 			}
-			if cond.type != types.BOOL && !is_b8_type(&c.program.types, cond.type) {
+			if cond.type != types.BOOL && !is_boolean_type(&c.program.types, cond.type) {
 				diag.add(c.diags, stmt.cond.pos, "for condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
 				scopes_pop(&c.scopes)
 				return nil, false

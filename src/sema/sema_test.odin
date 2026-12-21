@@ -2871,3 +2871,43 @@ main :: proc() { m := make(map[string]complex64); b: f32; m["a"] += b; _ = m["a"
 		source.file_destroy(&f)
 	}
 }
+
+// A when-compaction rewrites file.procs in place (prune_inactive_when_decls),
+// which used to leave the per-file AST proc index covering the old, longer
+// list: the next constant lookup sliced file.procs out of range and the
+// compiler trapped (SIGILL on the bounds check).
+@(test)
+test_ast_proc_index_survives_proc_compaction :: proc(t: ^testing.T) {
+	old := ast_proc_index_cache
+	cache := Ast_Proc_Index_Cache{}
+	ast_proc_index_cache = &cache
+	defer {
+		for _, idx in cache.files {
+			delete(idx.by_name)
+			delete(idx.by_base_nonpoly)
+		}
+		delete(cache.files)
+		ast_proc_index_cache = old
+	}
+
+	file := ast.File{}
+	file.procs = make([]ast.Proc, 3)
+	defer delete(file.procs)
+	file.procs[0].name = "a"
+	file.procs[1].name = "b"
+	file.procs[2].name = "c"
+
+	testing.expect_value(t, ast_proc_index_find(&file, "b"), 1)
+
+	// Simulate the compaction dropping the last procedure: the cached index
+	// still covers the old length and must rebuild instead of slicing
+	// 3:2.
+	file.procs = file.procs[:2]
+	testing.expect_value(t, ast_proc_index_find(&file, "a"), 0)
+	testing.expect_value(t, ast_proc_index_find(&file, "c"), -1)
+
+	// Explicit invalidation drops the entry entirely.
+	ast_proc_index_invalidate(&file)
+	_, exists := cache.files[&file]
+	testing.expect(t, !exists)
+}
