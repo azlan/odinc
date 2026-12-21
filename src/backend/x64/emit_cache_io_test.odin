@@ -38,6 +38,7 @@ test_emit_cache_export_round_trip :: proc(t: ^testing.T) {
 	src.ti_table_relocs = []int{0}
 	src.map_info_fixups = []Data_Reloc_Fixup{{reloc_index = 0, tid = 5}}
 	src.map_cell_fixups = []Data_Reloc_Fixup{{reloc_index = 0, tid = 5}}
+	src.static_temp_fixups = []Static_Temp_Fixup{{reloc_index = 0, slot_off = 16}}
 	src.ti_data_start = 2
 	src.ti_addends = []i64{-4}
 	src.ti_table_addend = 8
@@ -91,6 +92,8 @@ test_emit_cache_export_round_trip :: proc(t: ^testing.T) {
 	testing.expect_value(t, dst.ti_fixups[0].tid, types.ID(5))
 	testing.expect_value(t, dst.hasher_entries[0].val, 100)
 	testing.expect_value(t, dst.map_cell_entries[0].val, 400)
+	testing.expect_value(t, len(dst.static_temp_fixups), 1)
+	testing.expect_value(t, dst.static_temp_fixups[0].slot_off, 16)
 	testing.expect_value(t, dst.ti_addends[0], i64(-4))
 	testing.expect_value(t, dst.eq_cstr_off, 6)
 	testing.expect_value(t, dst.tls_offsets[0], -1)

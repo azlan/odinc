@@ -12964,6 +12964,21 @@ main :: proc() -> int {
 	return gp[0]() + gp[1]() + 35
 }'
 
+# A slice literal nested in a runtime-initialized global (a map literal) must
+# keep its backing array: the global-init procedure runs once and returns, so
+# the array cannot live on its frame.
+build_and_run global_map_slice_value_lifetime 42 '#+feature dynamic-literals
+package main
+M: map[string][]string = {
+	"ff" = []string{"fmt"},
+}
+main :: proc() -> int {
+	v, ok := M["ff"]
+	if !ok || len(v) != 1 { return 1 }
+	if v[0] != "fmt" { return 2 }
+	return 42
+}'
+
 build_and_run for_iter_init 42 'package main
 main :: proc() -> int {
 	total := 0

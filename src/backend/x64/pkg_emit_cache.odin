@@ -1651,6 +1651,7 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	live.bounds_fixups = Span{lo = lo, hi = len(m.bounds_fixups)}
 
 	reloc_base := len(m.relocations)
+	st_lo := len(m.static_temp_fixups)
 	for pr, k in rec.relocations {
 		r2 := pr.rel
 		r2.symbol = rel_symbols[k]
@@ -1660,6 +1661,9 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 			r2.addend = pr.addend
 		case PKG_REL_OWN_DATA:
 			r2.addend = i64(data_base) + pr.off - 4
+			// The slot lives in this procedure's replayed data span, so a
+			// later emit replay must rebase the reference with the span.
+			append(&m.static_temp_fixups, Static_Temp_Fixup{reloc_index = reloc_base + k, slot_off = data_base + int(pr.off)})
 		case PKG_REL_GLOBAL:
 			gi, _ := pkg_resolve_global(c, m, pr.global)
 			r2.addend = i64(m.global_offsets[gi]) - 4
@@ -1669,6 +1673,7 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 		append(&m.relocations, r2)
 	}
 	live.relocations = Span{lo = reloc_base, hi = len(m.relocations)}
+	live.static_temp_fixups = Span{lo = st_lo, hi = len(m.static_temp_fixups)}
 
 	lo = len(m.ti_fixups)
 	for fix in rec.ti_fixups {

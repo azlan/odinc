@@ -48,6 +48,7 @@ Proc_Emit_Range :: struct {
 	ti_table_relocs:     Span,
 	map_info_fixups:     Span,
 	map_cell_fixups:     Span,
+	static_temp_fixups:  Span,
 	rodata:              Span,
 	data:                Span,
 }
@@ -65,6 +66,7 @@ Emit_Lens :: struct {
 	ti_table_relocs:     int,
 	map_info_fixups:     int,
 	map_cell_fixups:     int,
+	static_temp_fixups:  int,
 	rodata:              int,
 	data:                int,
 }
@@ -106,6 +108,7 @@ emit_lens :: proc(m: ^Module_Builder) -> Emit_Lens {
 		ti_table_relocs = len(m.ti_table_relocs),
 		map_info_fixups = len(m.map_info_fixups),
 		map_cell_fixups = len(m.map_cell_fixups),
+		static_temp_fixups = len(m.static_temp_fixups),
 		rodata = len(m.rodata),
 		data = len(m.data),
 	}
@@ -128,6 +131,7 @@ emit_range :: proc(start, end: int, before, after: Emit_Lens) -> Proc_Emit_Range
 		ti_table_relocs = Span{lo = before.ti_table_relocs, hi = after.ti_table_relocs},
 		map_info_fixups = Span{lo = before.map_info_fixups, hi = after.map_info_fixups},
 		map_cell_fixups = Span{lo = before.map_cell_fixups, hi = after.map_cell_fixups},
+		static_temp_fixups = Span{lo = before.static_temp_fixups, hi = after.static_temp_fixups},
 		rodata = Span{lo = before.rodata, hi = after.rodata},
 		data = Span{lo = before.data, hi = after.data},
 	}
@@ -200,6 +204,7 @@ Emit_Cache :: struct {
 	ti_table_relocs:     []int,
 	map_info_fixups:     []Data_Reloc_Fixup,
 	map_cell_fixups:     []Data_Reloc_Fixup,
+	static_temp_fixups:  []Static_Temp_Fixup,
 
 	ti_data_start:     int,
 	ti_addends:        []i64,
@@ -418,6 +423,20 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 		for fix in cache.map_cell_fixups[rr.map_cell_fixups.lo:rr.map_cell_fixups.hi] {
 			append(&m.map_cell_fixups, Data_Reloc_Fixup{reloc_index = reloc_new_base + (fix.reloc_index - rr.relocations.lo), tid = fix.tid})
 		}
+		st_new_lo := len(m.static_temp_fixups)
+		{
+			// Static literal slots moved with this procedure's data span:
+			// rebase every reference before the span is appended.
+			data_new_base := len(m.data)
+			for fix in cache.static_temp_fixups[rr.static_temp_fixups.lo:rr.static_temp_fixups.hi] {
+				new_reloc := reloc_new_base + (fix.reloc_index - rr.relocations.lo)
+				new_slot := data_new_base + (fix.slot_off - rr.data.lo)
+				if new_reloc >= 0 && new_reloc < len(m.relocations) {
+					m.relocations[new_reloc].addend = i64(new_slot) - 4
+				}
+				append(&m.static_temp_fixups, Static_Temp_Fixup{reloc_index = new_reloc, slot_off = new_slot})
+			}
+		}
 		append(&m.rodata, ..cache.rodata[rr.rodata.lo:rr.rodata.hi])
 		append(&m.data, ..cache.data[rr.data.lo:rr.data.hi])
 		if capture != nil {
@@ -426,6 +445,7 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 			live := rr
 			live.start = offsets[i]
 			live.end = offsets[i] + (rr.end - rr.start)
+			live.static_temp_fixups = Span{lo = st_new_lo, hi = len(m.static_temp_fixups)}
 			capture.proc_ranges[i] = live
 		}
 	}
@@ -664,6 +684,8 @@ store_cache :: proc(cache: ^Emit_Cache, m: ^Module_Builder, offsets: []int, capt
 	copy(cache.map_info_fixups, m.map_info_fixups[:])
 	cache.map_cell_fixups = make([]Data_Reloc_Fixup, len(m.map_cell_fixups))
 	copy(cache.map_cell_fixups, m.map_cell_fixups[:])
+	cache.static_temp_fixups = make([]Static_Temp_Fixup, len(m.static_temp_fixups))
+	copy(cache.static_temp_fixups, m.static_temp_fixups[:])
 
 	cache.ti_data_start = m.ti_data_start
 	cache.ti_region = m.ti_region

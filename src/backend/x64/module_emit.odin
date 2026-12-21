@@ -153,6 +153,16 @@ Data_Reloc_Fixup :: struct {
 	tid: types.ID,
 }
 
+// A RIP-relative reference to a static aggregate-literal slot in .data. The
+// relocation's addend is the slot offset inside the module's data image; the
+// emit cache stores these fixups so a replayed procedure can rebase them when
+// its data span moves.
+@(private)
+Static_Temp_Fixup :: struct {
+	reloc_index: int,
+	slot_off:    int,
+}
+
 // A procedure address stored in a @(rodata) global's static initializer. The
 // procedure's text offset is only known once every procedure is placed, so
 // the relocation's addend is patched in finish_module.
@@ -205,6 +215,10 @@ Module_Builder :: struct {
 	needed_ti_table: map[types.ID]bool,
 	map_info_fixups: [dynamic]Data_Reloc_Fixup,
 	map_cell_fixups: [dynamic]Data_Reloc_Fixup,
+	// RIP-relative references into static aggregate-literal slots (see
+	// emit_array_literal's global-init path): the relocation addend is the
+	// slot's .data offset, remapped on emit-cache replay.
+	static_temp_fixups: [dynamic]Static_Temp_Fixup,
 	map_info_offsets: map[types.ID]int,
 	map_cell_offsets: map[types.ID]int,
 	hasher_offsets: map[types.ID]int,
@@ -6189,15 +6203,27 @@ emit_array_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	elem_type := info.elem
 	elem_size := types.size_of(&p.m.program.types, elem_type)
 	lit_size := types.size_of(&p.m.program.types, expr.type)
-	temp_off := alloc_temp(p, lit_size)
-	emit_zero_bytes_at_rbp(p, -i32(temp_off), lit_size)
+	// The global-init procedure runs once at startup, and its frame is gone
+	// by the time anything it stored is used again (a map value's slice
+	// backing array, for instance). Aggregate literals in it therefore live
+	// in static data instead of its frame.
+	static_slot := -1
+	temp_off := 0
+	if p.procedure != nil && p.procedure.is_global_init {
+		static_slot = ti_alloc_data(p.m, lit_size, types.align_of(&p.m.program.types, expr.type))
+		emit_literal_base(p, .RCX, static_slot, 0)
+		emit_zero_bytes_at_base(p, .RCX, lit_size)
+	} else {
+		temp_off = alloc_temp(p, lit_size)
+		emit_zero_bytes_at_rbp(p, -i32(temp_off), lit_size)
+	}
 	written_count := 0
 	for arg, i in expr.args {
 		if arg == nil {
 			continue
 		}
 		emit_expr(p, arg)
-		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+		emit_literal_base(p, .RCX, static_slot, temp_off)
 		off := i * elem_size
 		elem_kind := types.kind_of(&p.m.program.types, elem_type)
 		if is_aggregate_type(p, elem_type) {
@@ -6219,11 +6245,52 @@ emit_array_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		written_count = i + 1
 	}
 	if types.kind_of(&p.m.program.types, lit_type) == .Dynamic && types.info_of(&p.m.program.types, lit_type).is_fixed_cap {
-		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+		emit_literal_base(p, .RCX, static_slot, temp_off)
 		mov_r64_imm64(e, .RDX, u64(written_count))
 		mov_m64_r64(e, .RCX, i32(types.fixed_cap_len_offset(&p.m.program.types, elem_type, types.info_of(&p.m.program.types, lit_type).array_len)), .RDX)
 	}
-	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+	emit_literal_base(p, .RAX, static_slot, temp_off)
+}
+
+// emit_literal_base loads the base of an aggregate literal into dst: a static
+// .data slot when the global-init procedure materialized one, else the frame
+// temporary at -temp_off(%rbp).
+@(private)
+emit_literal_base :: proc(p: ^Proc_Builder, dst: Reg, static_slot, temp_off: int) {
+	if static_slot >= 0 {
+		disp := lea_reg_rip(&p.m.e, dst)
+		append(&p.m.relocations, elf.Relocation{
+			offset = u64(disp),
+			kind = .PC32,
+			target = .Data,
+			addend = i64(static_slot) - 4,
+		})
+		append(&p.m.static_temp_fixups, Static_Temp_Fixup{
+			reloc_index = len(p.m.relocations) - 1,
+			slot_off = static_slot,
+		})
+	} else {
+		lea_r64_m64(&p.m.e, dst, .RBP, -i32(temp_off))
+	}
+}
+
+// emit_zero_bytes_at_base zeroes size bytes at [base], which must not be RAX.
+@(private)
+emit_zero_bytes_at_base :: proc(p: ^Proc_Builder, base: Reg, size: int) {
+	if size <= 0 {
+		return
+	}
+	e := &p.m.e
+	xor_r32_r32(e, .RAX, .RAX)
+	off := 0
+	for off + 8 <= size {
+		mov_m64_r64(e, base, i32(off), .RAX)
+		off += 8
+	}
+	for off < size {
+		mov_m8_r64(e, base, i32(off), .RAX)
+		off += 1
+	}
 }
 
 @(private)
@@ -24753,6 +24820,7 @@ module_builder_init :: proc(m: ^Module_Builder) {
 	m.needed_ti_table = make(map[types.ID]bool)
 	m.map_info_fixups = make([dynamic]Data_Reloc_Fixup)
 	m.map_cell_fixups = make([dynamic]Data_Reloc_Fixup)
+	m.static_temp_fixups = make([dynamic]Static_Temp_Fixup)
 	m.map_info_offsets = make(map[types.ID]int)
 	m.map_cell_offsets = make(map[types.ID]int)
 	m.hasher_offsets = make(map[types.ID]int)
@@ -24776,6 +24844,7 @@ module_builder_deinit :: proc(m: ^Module_Builder) {
 	delete(m.needed_ti_table)
 	delete(m.map_info_fixups)
 	delete(m.map_cell_fixups)
+	delete(m.static_temp_fixups)
 	delete(m.map_info_offsets)
 	delete(m.map_cell_offsets)
 	delete(m.hasher_offsets)

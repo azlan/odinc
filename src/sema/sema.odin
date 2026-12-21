@@ -51497,6 +51497,7 @@ types.add_alias(&program.types, cd.name, tid)
 	if len(dyn_global_indices) > 0 {
 		dyn_cp: checked.Procedure
 		dyn_cp.name = "__odinc_global_init"
+		dyn_cp.is_global_init = true
 		dyn_cp.return_type = types.VOID
 		dyn_cp.context_local = 0
 		dyn_cp.variadic_index = -1

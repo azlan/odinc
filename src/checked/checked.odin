@@ -237,6 +237,10 @@ Procedure :: struct {
 	is_builtin_wrapper: bool,
 	is_init: bool,
 	is_fini: bool,
+	// The synthetic `__odinc_global_init` procedure: its frame runs once at
+	// startup, so aggregate literals whose address escapes the expression
+	// must live in static data, not on this frame.
+	is_global_init: bool,
 	// `@(export)`: linker root, emitted with the external symbol export_name.
 	is_export: bool,
 	// External symbol of an exported procedure (or of a `@(link_name)` one).

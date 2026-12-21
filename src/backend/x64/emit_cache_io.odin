@@ -29,7 +29,7 @@ import elf "../../object/elf"
 EMIT_CACHE_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'E', 'C', '0', '1'}
 
 @(private)
-EMIT_CACHE_VERSION :: u16(3)
+EMIT_CACHE_VERSION :: u16(4)
 
 @(private)
 EIO_Writer :: struct {
@@ -275,6 +275,7 @@ eio_range_write :: proc(w: ^EIO_Writer, rr: Proc_Emit_Range) {
 	eio_span_write(w, rr.ti_table_relocs)
 	eio_span_write(w, rr.map_info_fixups)
 	eio_span_write(w, rr.map_cell_fixups)
+	eio_span_write(w, rr.static_temp_fixups)
 	eio_span_write(w, rr.rodata)
 	eio_span_write(w, rr.data)
 }
@@ -296,6 +297,7 @@ eio_range_read :: proc(r: ^EIO_Reader) -> Proc_Emit_Range {
 	rr.ti_table_relocs = eio_span_read(r)
 	rr.map_info_fixups = eio_span_read(r)
 	rr.map_cell_fixups = eio_span_read(r)
+	rr.static_temp_fixups = eio_span_read(r)
 	rr.rodata = eio_span_read(r)
 	rr.data = eio_span_read(r)
 	return rr
@@ -393,6 +395,7 @@ emit_cache_export :: proc(cache: ^Emit_Cache, hashes: []Proc_Hash, names: []stri
 	eio_pod_write(&w, cache.ti_table_relocs)
 	eio_pod_write(&w, cache.map_info_fixups)
 	eio_pod_write(&w, cache.map_cell_fixups)
+	eio_pod_write(&w, cache.static_temp_fixups)
 
 	eio_int(&w, cache.ti_data_start)
 	eio_pod_write(&w, cache.ti_addends)
@@ -519,6 +522,7 @@ emit_cache_import :: proc(data: []u8, cache: ^Emit_Cache, hashes: ^[]Proc_Hash, 
 	cache.ti_table_relocs = eio_pod_read(&r, int)
 	cache.map_info_fixups = eio_pod_read(&r, Data_Reloc_Fixup)
 	cache.map_cell_fixups = eio_pod_read(&r, Data_Reloc_Fixup)
+	cache.static_temp_fixups = eio_pod_read(&r, Static_Temp_Fixup)
 
 	cache.ti_data_start = eio_rint(&r)
 	cache.ti_addends = eio_pod_read(&r, i64)
