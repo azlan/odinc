@@ -7403,9 +7403,9 @@ main :: proc() -> int {
 }'
 
 build_and_run generic_procedures 42 'package main
-twice :: proc(x: $T) -> $T { return identity(x) }
-identity :: proc(x: $T) -> $T { return x }
-max :: proc(a: $T, b: $T) -> $T {
+twice :: proc(x: $T) -> T { return identity(x) }
+identity :: proc(x: $T) -> T { return x }
+max :: proc(a: $T, b: $T) -> T {
 	if a > b { return a }
 	return b
 }
@@ -7414,8 +7414,8 @@ sum_slice :: proc(s: []$T) -> int {
 	for v in s { n += int(v) }
 	return n
 }
-first :: proc(p: ^$T) -> $T { return p^ }
-count_down :: proc(n: int, x: $T) -> $T {
+first :: proc(p: ^$T) -> T { return p^ }
+count_down :: proc(n: int, x: $T) -> T {
 	if n <= 0 { return x }
 	return count_down(n - 1, x)
 }
@@ -12261,7 +12261,7 @@ main :: proc() -> int {
 }'
 
 build_and_run where_clause_type_operands 42 'package main
-ptr_id :: proc(p: ^$T) -> ^$T where T == ^u64 || T == []^u64 {
+ptr_id :: proc(p: ^$T) -> ^T where T == ^u64 || T == []^u64 {
 	return p
 }
 arr_id :: proc(a: $T) -> T where T == [4]u64 || T == #simd[4]f32 {
