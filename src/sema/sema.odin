@@ -12198,6 +12198,11 @@ Checker :: struct {
 	program: ^checked.Program,
 	procedure: ^checked.Procedure,
 	procedure_index: int,
+	// Prechecked package interfaces in play (nil when the normal pipeline
+	// runs): a call that does not resolve but is declared by a pruned package
+	// must mark the interface incomplete instead of silently lowering as a
+	// builtin (see check_expr's call path).
+	interfaces: ^Package_Interfaces,
 	iter_counter: int,
 	templates: ^[dynamic]Generic_Template,
 	proc_groups: ^[dynamic]Proc_Group_Info,
@@ -35752,6 +35757,14 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 			}
 		}
 		asm_check_call_site_features(c, callee_index, e.name, e.pos)
+		// A name a pruned package declares but its interface payload did not
+		// carry: the builtin lowerings below would silently change the
+		// program's meaning (e.g. type_info_base as the builtin instead of
+		// runtime's procedure). The interface is not provably complete, so
+		// mark it and let the driver retry from source - never a silent hit.
+		if callee_index < 0 && c.interfaces != nil && len(c.interfaces.skipped) > 0 && c.interfaces.pruned_names[call_cb] {
+			c.interfaces.incomplete = true
+		}
 		if callee_index < 0 && e.name == "typeid_of" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'typeid_of' expects exactly 1 argument, got %d", len(e.args))
@@ -47767,6 +47780,12 @@ Package_Interfaces :: struct {
 	// Packages whose AST was not parsed: their declarations must be
 	// synthesized from the interface payload.
 	skipped: map[int]bool,
+	// Unqualified top-level names declared by the skipped packages (from the
+	// interface manifests' symbol tables). A call to one of them that does
+	// not resolve is not a builtin use: the declaration payload did not carry
+	// it, so the interface is incomplete and the caller must retry with
+	// source. Owned by the driver that fills it.
+	pruned_names: map[string]bool,
 	// The all-or-nothing import was abandoned (one interface failed): any
 	// skipped package has no declarations at all and the caller must retry
 	// with its source.
@@ -51978,7 +51997,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 	}
-	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals, ast_file = file, reach = &reach, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets, deferred_nested_sigs = &deferred_nested_sigs}
+	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals, ast_file = file, reach = &reach, interfaces = interfaces, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets, deferred_nested_sigs = &deferred_nested_sigs}
 	saved_check_env := check_const_env
 	check_const_env = &const_env
 	defer check_const_env = saved_check_env

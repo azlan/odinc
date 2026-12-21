@@ -649,14 +649,11 @@ check_file :: proc(src_path: string, show_timings: bool = false) -> bool {
 		return false
 	}
 	sema.set_test_mode(false)
-	entry, entry_ok := entry_read(src_path)
-	if !entry_ok {
+	entry: Entry
+	if !entry_reload(src_path, &entry, context.allocator) {
 		return false
 	}
 	defer entry_destroy(&entry)
-	if !entry_parse(&entry) {
-		return false
-	}
 	t_all := time.tick_now()
 	defer if show_timings {
 		fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_all, time.tick_now())))
@@ -689,6 +686,15 @@ check_file :: proc(src_path: string, show_timings: bool = false) -> bool {
 		case .Retry:
 			diag.destroy(&diags)
 			force_full = true
+			// A check attempt mutates the flattened AST (interface shells are
+			// appended to it and imported packages are merged into it), so the
+			// retry must start from a fresh parse - the build path's recursive
+			// retry gets that for free. Reusing the mutated AST would duplicate
+			// every declaration the interface had synthesized.
+			if !entry_reload(src_path, &entry, old_alloc) {
+				return false
+			}
+			file = &entry.files[0].file
 		case .Failed:
 			report_diagnostics(file, &diags)
 			if len(diags.items) == 0 {
@@ -699,6 +705,24 @@ check_file :: proc(src_path: string, show_timings: bool = false) -> bool {
 		}
 	}
 	return false
+}
+
+// entry_reload replaces an entry with a fresh read and parse of the same path,
+// allocating from `alloc`. An interface-assisted attempt mutates the AST it was
+// given, so a retry cannot reuse it.
+@(private)
+entry_reload :: proc(src_path: string, entry: ^Entry, alloc: runtime.Allocator) -> bool {
+	old_alloc := context.allocator
+	context.allocator = alloc
+	defer context.allocator = old_alloc
+	entry_destroy(entry)
+	e, ok := entry_read(src_path)
+	if !ok {
+		entry^ = {}
+		return false
+	}
+	entry^ = e
+	return entry_parse(entry)
 }
 
 @(private)
@@ -746,6 +770,9 @@ check_file_attempt :: proc(src_path: string, entry: ^Entry, ast_file: ^ast.File,
 				iface_load.interfaces.skipped[i] = true
 				has_skips = true
 			}
+		}
+		if has_skips {
+			interface_collect_pruned_names(&iface_load.interfaces, &loaded)
 		}
 		if has_skips {
 			// Every pruned package must have its interface; a missing blob
@@ -1444,6 +1471,9 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 				iface_load.interfaces.skipped[i] = true
 				has_skips = true
 			}
+		}
+		if has_skips {
+			interface_collect_pruned_names(&iface_load.interfaces, &loaded)
 		}
 		if has_skips {
 			for i in 0 ..< len(iface_load.keys) {

@@ -127,8 +127,37 @@ interface_load_destroy :: proc(l: ^Interface_Load) {
 	delete(l.buffers)
 	delete(l.interfaces.by_package)
 	delete(l.interfaces.skipped)
+	delete(l.interfaces.pruned_names)
 	delete(l.keys)
 	l^ = {}
+}
+
+// interface_collect_pruned_names records every top-level name declared by a
+// skipped package, from its manifest symbol table. The checker uses it to
+// tell a real builtin use from a declaration the interface payload did not
+// carry: an unresolved call to one of these names must mark the interface
+// incomplete (retry from source), never be lowered as a builtin.
+interface_collect_pruned_names :: proc(ifaces: ^sema.Package_Interfaces, loaded: ^packages.Loaded) {
+	for p, i in loaded.packages {
+		if i == 0 || !p.skipped {
+			continue
+		}
+		if ifaces.pruned_names == nil {
+			ifaces.pruned_names = make(map[string]bool, 64)
+		}
+		for s in p.symbols {
+			// Scoped (file-private) symbols are keyed "name\x01file": the base
+			// name is what a call site can spell.
+			key := s.key
+			for j in 0 ..< len(key) {
+				if key[j] == 1 {
+					key = key[:j]
+					break
+				}
+			}
+			ifaces.pruned_names[key] = true
+		}
+	}
 }
 
 @(private)
