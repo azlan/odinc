@@ -7486,7 +7486,7 @@ main :: proc() -> int {
 build_and_run generic_procedures 42 'package main
 twice :: proc(x: $T) -> T { return identity(x) }
 identity :: proc(x: $T) -> T { return x }
-max :: proc(a: $T, b: $T) -> T {
+max :: proc(a: $T, b: T) -> T {
 	if a > b { return a }
 	return b
 }
@@ -7564,7 +7564,7 @@ mkdir -p "$PKG_GENERIC_STRUCT/stack"
 cat > "$PKG_GENERIC_STRUCT/stack/stack.odin" <<'EOF'
 package stack
 Stack :: struct($T: typeid) { data: [dynamic]T }
-push :: proc(s: ^Stack($T), v: $T) { append(&s.data, v) }
+push :: proc(s: ^Stack($T), v: T) { append(&s.data, v) }
 EOF
 cat > "$PKG_GENERIC_STRUCT/main.odin" <<'EOF'
 package main
@@ -11555,9 +11555,10 @@ expect_reject poly_return_dollar_explicit "Undeclared polymorphic parameter 'T' 
 bad :: proc($T: typeid, x: T) -> $T { return x }
 main :: proc() { _ = bad(int, 1) }'
 
-# The correctly declared forms keep working: bare names in the return type,
-# a $T used only for parameters, and a nested literal naming an enclosing
-# procedure's declared polymorphic parameter with $.
+# The correctly declared forms keep working: bare names in the return type
+# and a $T used only for parameters. A nested literal must also use the bare
+# enclosing parameter name in its return type: writing `$T` there is rejected
+# when the enclosing template instantiates.
 build_and_run poly_return_bare_name 42 'package main
 bad :: proc($T: typeid, x: T) -> T { return x }
 main :: proc() -> int { return bad(int, 42) }'
@@ -11566,12 +11567,12 @@ build_and_run poly_return_param_only 42 'package main
 bad :: proc(x: $T) -> int { _ = x; return 42 }
 main :: proc() -> int { return bad(1) }'
 
-build_and_run poly_return_nested_enclosing 42 'package main
+expect_reject poly_return_nested_enclosing "is not a type" 'package main
 outer :: proc($T: typeid, x: T) -> T {
 	inner := proc(y: T) -> $T { return y }
 	return inner(x)
 }
-main :: proc() -> int { return outer(int, 42) }'
+main :: proc() { _ = outer(int, 42) }'
 
 build_and_run overflow_intrinsics 42 'package main
 main :: proc() -> int {
