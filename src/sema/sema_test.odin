@@ -2692,3 +2692,63 @@ main :: proc() {}
 	testing.expect(t, !ok2)
 	testing.expect(t, len(diags2.items) > 0)
 }
+
+@(test)
+test_check_ref_and_forwarded_using_conversions :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	// A reference local auto-dereferences to its element value, which
+	// may convert further through a `using` chain (^Expr element where
+	// ^Node is expected), and a multi-value return forwarding one call
+	// may convert each forwarded result the same way.
+	program, ok := check_text(&file, `package main
+Node :: struct { x: int }
+Expr :: struct { using node_base: Node, y: int }
+Call_Expr :: struct { using expr_base: Expr, args: []^Expr }
+take_node :: proc(n: ^Node) -> bool { return n != nil }
+f :: proc(v: ^Call_Expr) -> bool {
+	for &arg in v.args {
+		if !take_node(arg) { return false }
+	}
+	return true
+}
+g :: proc(v: ^Call_Expr) -> ^Node {
+	for &arg in v.args { return arg }
+	return nil
+}
+get_call :: proc() -> (^Call_Expr, bool) { return nil, true }
+get_expr :: proc() -> (^Expr, bool) { return get_call() }
+get_node :: proc() -> (^Node, bool) { return get_call() }
+main :: proc() {}
+`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	testing.expect_value(t, len(diags.items), 0)
+
+	// A forwarded result with no implicit conversion (i32 -> i64) and a
+	// reference value used where a pointer to its element is expected
+	// are still rejected.
+	file2: source.File
+	defer source.file_destroy(&file2)
+	diags2: diag.List
+	defer diag.destroy(&diags2)
+
+	program2, ok2 := check_text(&file2, `package main
+get_i32 :: proc() -> (i32, bool) { return 1, true }
+fwd :: proc() -> (i64, bool) { return get_i32() }
+take_ptr :: proc(n: ^int) -> bool { return n != nil }
+h :: proc(s: []int) -> bool {
+	for &x in s { return take_ptr(x) }
+	return false
+}
+main :: proc() {}
+`, &diags2)
+	defer checked.destroy_program(&program2)
+
+	testing.expect(t, !ok2)
+	testing.expect(t, len(diags2.items) > 0)
+}
