@@ -881,7 +881,7 @@ where the reference rejects the missing type, and `switch` on a wide
 set still selects the default case under the direct emitter (the
 M8.125/M8.84 direct-emitter bug above; correct under SSA).
 
-### M8.130 evidence
+### M8.132 evidence
 
 **Untyped bit-set literals without a determinable type are rejected (the
 second M8.128 divergence is closed).**
