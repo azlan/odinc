@@ -12123,13 +12123,21 @@ lower_map_index_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if !ok {
 		return INVALID_VALUE
 	}
-	missing := const_int(&l.b, types.U64, 0)
+	// The cell address is computed as a u64 word (lower_map_lookup_run); the
+	// join carries the address type of the index expression, so the hit arm
+	// is retagged with a bitcast in its own block (a phi operand must match
+	// the phi type, and a bitcast in the join block would not dominate the
+	// incoming edge). Typed ^elem (not rawptr) so typed consumers - a ^elem
+	// return, a store through the address - verify as well as rawptr ones.
+	addr_ty := types.add_pointer(l.tt, e.type)
+	missing := const_int(&l.b, addr_ty, 0)
 	val_bb := create_block(&l.b)
 	miss_bb := create_block(&l.b)
 	join_bb := create_block(&l.b)
 	cond_br(&l.b, r.found, val_bb, miss_bb)
 	switch_block(&l.b, val_bb)
 	l.terminated = false
+	hit := coerce_operand(l, r.value, addr_ty)
 	br(&l.b, join_bb)
 	val_end := l.b.current
 	switch_block(&l.b, miss_bb)
@@ -12138,7 +12146,7 @@ lower_map_index_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	miss_end := l.b.current
 	switch_block(&l.b, join_bb)
 	l.terminated = false
-	return phi(&l.b, types.RAWPTR, []Value_ID{r.value, missing}, []Block_ID{val_end, miss_end})
+	return phi(&l.b, addr_ty, []Value_ID{hit, missing}, []Block_ID{val_end, miss_end})
 }
 
 // lower_map_set_core inserts one already-lowered key/value pair into the map
@@ -12208,7 +12216,10 @@ lower_map_index_addr_insert :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	br(&l.b, lookup_bb)
 	open_block(l, done_bb)
-	return select_value(&l.b, types.RAWPTR, r.found, r.value, const_int(&l.b, types.RAWPTR, 0))
+	// Same retag as lower_map_index_addr: the cell address word is u64, the
+	// result is ^elem (the multi-assign store through it needs a pointer).
+	addr_ty := types.add_pointer(tt, e.type)
+	return select_value(&l.b, addr_ty, r.found, coerce_operand(l, r.value, addr_ty), const_int(&l.b, addr_ty, 0))
 }
 
 // lower_map_insert lowers `m[k] = v` through the set helper.
