@@ -9917,6 +9917,56 @@ else
 	echo "FAIL odinc_test_mode_simultaneous_traps: build or first run timed out" >&2
 	fail=$((fail + 1))
 fi
+# An unexpected trap in one test among many through the multithreaded runner:
+# the trapped worker parks and is abandoned, the pool replaces it, and the run
+# must still summarize and exit 1 promptly. This is the shape the OLS suite
+# hits (one segfaulting test in 1113, with ODIN_TEST_FAIL_ON_BAD_MEMORY); a
+# post-summary hang in the runner's stop/cancel teardown is a documented
+# upstream race (docs/testing_runner_hangs.md), so bounded repeats turn a hang
+# into a timeout failure instead of wedging the suite.
+{
+	{
+		echo 'package main'
+		echo
+		echo 'import "core:testing"'
+		for tp_i in $(seq 0 15); do
+			echo "@(test)"
+			echo "ok_$tp_i :: proc(t: ^testing.T) { testing.expect(t, true) }"
+		done
+		cat <<'EOF'
+@(test)
+trap :: proc(t: ^testing.T) {
+	ptr: ^int
+	ptr^ = 1
+}
+EOF
+	} > "$TEST_MODE_DIR/trap_in_pool.odin"
+	tp_rc=0
+	timeout 60 "$ODIN_BIN" test "$TEST_MODE_DIR/trap_in_pool.odin" -o "$TEST_MODE_DIR/bin_trap_in_pool" -keep-executable \
+		-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=16 -define:ODIN_TEST_FANCY=false >/dev/null 2>&1 || tp_rc=$?
+	tp_ok=1
+	if [ "$tp_rc" -ne 1 ]; then
+		tp_ok=0
+	fi
+	if [ "$tp_ok" = 1 ]; then
+		for _ in 1 2 3 4 5 6 7 8 9 10; do
+			tp_run_rc=0
+			timeout 15 "$TEST_MODE_DIR/bin_trap_in_pool" >/dev/null 2>&1 || tp_run_rc=$?
+			if [ "$tp_run_rc" -ne 1 ]; then
+				tp_rc=$tp_run_rc
+				tp_ok=0
+				break
+			fi
+		done
+	fi
+	if [ "$tp_ok" = 1 ]; then
+		echo "ok   odinc_test_mode_trap_in_pool (10/10 runs exited 1)"
+		pass=$((pass + 1))
+	else
+		echo "FAIL odinc_test_mode_trap_in_pool: expected a prompt nonzero exit, got rc $tp_rc" >&2
+		fail=$((fail + 1))
+	fi
+}
 # A constant chain where every link references the previous one twice used to
 # be re-evaluated without memoization: 2^depth evaluations of the same
 # subtree. An unrelated generic instantiation resolving this file's nested

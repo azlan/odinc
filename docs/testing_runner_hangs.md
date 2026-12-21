@@ -73,6 +73,68 @@ Fixing these requires changes to the official stdlib, which odinc does not
 carry ("unmodified official runtime/core"), so they are documented here rather
 than patched.
 
+## OLS suite evidence (2026-12-21)
+
+The OLS language server's test suite (1113 tests, run as
+`odinc test tests -collection:src=src -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true`)
+was reported to run to its summary and then never exit (900 s timeout). Exactly
+one OLS test traps under odinc (`tests.completion_insert_replace_with_additional_edits`,
+a SEGV at address `0x5`; it passes under the reference compiler), so every run
+walks the runner's stop path: the worker parks in `pause()` while holding
+`stop_test_gate`, and the runner calls `thread.pool_stop_task` ->
+`thread.terminate` -> `pthread_cancel`, abandons the thread and starts a
+replacement.
+
+Two pieces of hard evidence from that path:
+
+- `strace` of the trap: immediately after the SIGSEGV the runner thread
+  dlopens `/lib64/libgcc_s.so.1` from inside `pthread_cancel` (glibc's lazy
+  unwinder link, `__libc_unwind_link_get`), even though the parked target has
+  cancellation disabled.
+- A SIGABRT core (`coredumpctl`, `/var/tmp/ols_rerun/tests.bin`): the stack is
+  `pthread_cancel -> __libc_fatal -> abort`, with two `pause()`-parked threads
+  and ~8.19 GB of mapped address space - the run was under
+  `ulimit -v 8000000`. `pthread_cancel` calls `__libc_unwind_link_get`
+  unconditionally; when the address-space limit makes that dlopen fail, glibc
+  prints `libgcc_s.so.1 must be installed for pthread_cancel to work` and
+  aborts.
+
+So the abort is an address-space-limit artifact of the official cancel path,
+and the residual hang belongs to the teardown races above. No hang reproduced
+in this checkout in 40 full OLS suite runs (16 threads, 8 GB limit), 3 runs on
+a pty, 20 `odinc test` wrapper runs, 8 runs at 6 GB, or 500 single-trap runs.
+
+## Deterministic exit-cleanup repro
+
+A parked thread keeps every lock the trapping test held. If one of them is a
+libc stdio lock, the process hangs in `exit` *after* the runner's summary:
+
+```odin
+package main
+
+import "core:c/libc"
+import "core:testing"
+
+foreign import libcx "system:c"
+foreign libcx { flockfile :: proc(stream: ^libc.FILE) --- }
+
+@(test)
+hold_stdout_and_trap :: proc(t: ^testing.T) {
+	flockfile(libc.stdout)
+	ptr: ^int
+	ptr^ = 1
+}
+```
+
+`gdb` on the hung process: the runner thread is in
+`_IO_flush_all -> __lll_lock_wait_private` under `exit -> __run_exit_handlers ->
+_IO_cleanup`, and the test thread is parked in `pause()` holding the stdout
+`FILE` lock. The reference compiler hangs identically on the same program
+(`odin test` times out after the summary), and its generated test entry also
+returns the runner's status from `main` so the CRT runs `exit`; odinc matches
+it. Not an odinc defect, and not fixable without changing `core:testing`'s
+park-forever design.
+
 ## Regressions
 
 `tests/e2e.sh` keeps bounded regressions so a hang fails by timeout instead of
@@ -85,3 +147,6 @@ wedging the suite:
 - `odinc_test_mode_simultaneous_traps` - four tests trap at one barrier
   instant so several signal handlers contend for the stop-test gate (the shape
   of the `@(deferred_out)` bug), 10 runs.
+- `odinc_test_mode_trap_in_pool` - an unexpected trap among 16 trivial tests
+  through a 16-thread pool with `ODIN_TEST_FAIL_ON_BAD_MEMORY` (the OLS
+  shape); every run must exit 1 promptly, 10 runs.
