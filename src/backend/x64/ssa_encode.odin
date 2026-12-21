@@ -30,6 +30,10 @@ M_Encoder :: struct {
 	tt:     ^types.Table,
 	tmp_pb: Proc_Builder, // for helper sequences that take a Proc_Builder
 	folds:  int,          // reloads folded into memory operands
+	// Displacement of the saved original rbp from the (rounded) frame pointer,
+	// or 0 when the frame is not over-aligned. Stack_Addr walks from the
+	// original rbp, like the direct emitter.
+	rbp_save_disp: i32,
 }
 
 // --- Labels ---
@@ -990,6 +994,9 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 encode_mir :: proc(m: ^Module_Builder, fn: ^M_Function, alloc: ^M_Alloc) {
 	s := M_Encoder{m = m, fn = fn, slots = alloc.slots, tt = &m.program.types}
 	s.tmp_pb = Proc_Builder{m = m}
+	if alloc.frame_align > 16 {
+		s.rbp_save_disp = -alloc.rbp_save_disp
+	}
 	defer delete(s.labels)
 	defer delete(s.fixups)
 	// Labels created during selection occupy 0..<fn.next_label; reserve them
@@ -2019,6 +2026,12 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			mov_r64_r64(e, .RAX, .RSP)
 		} else {
 			mov_r64_r64(e, .RAX, .RBP)
+			if s.rbp_save_disp != 0 {
+				// Over-aligned frame: rbp is rounded down and the original
+				// frame pointer lives in its save slot. Walk from that one so
+				// level 0 matches the direct emitter and the chain is real.
+				mov_r64_m64(e, .RAX, .RAX, s.rbp_save_disp)
+			}
 			for _ in 0 ..< int(inst.imm) {
 				mov_r64_m64(e, .RAX, .RAX, 0)
 			}
