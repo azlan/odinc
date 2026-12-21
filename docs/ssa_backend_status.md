@@ -7831,3 +7831,75 @@ interpreter (concurrent work), Vec128 scalar arithmetic interpreting on
 the low word, and the selection declines above (compiled u128 `&~`, pair
 counts and float<->pair conversions still fall back to the direct emitter;
 the interpreter is now ahead of selection on those shapes).
+
+## M8.148 pclmulqdq intrinsics wrappers select in SSA (crc32 fold path)
+
+The M8.137 census counted the intrinsics-wrapper family as emitted
+fallbacks (`select: call to unsupported procedure kind`) at
+`crc32_fold_128`, `_mm_clmulepi64_si128` and `adler32_simd`. Audit
+(repro program calling `_mm_clmulepi64_si128` directly, a local
+`crc32_fold_128` clone, and `hash.crc32`/`hash.adler32` over 520 bytes,
+built `-backend:ssa ODINC_DEBUG_SSA=1`): the rejection is
+`sel_call`'s stub-runtime-foreign gate. The wrappers are
+`#force_inline` procs over the foreign `llvm.x86.pclmulqdq` declaration
+(`llvm_pclmulqdq(a, b: __m128i, imm8: u8) -> __m128i`); the direct
+emitter lowers that intrinsic at the call site (`emit_pclmulqdq` in
+`intrinsics.odin`, constant or runtime-dispatched imm8) while the SSA
+selector rejected every call to it, so each wrapper proc and caller
+fell back whole.
+
+Fix (selection only, no IR/lowering/interpreter change):
+`sel_llvm_pclmulqdq` in `ssa_select.odin` intercepts a direct call to
+the stub-runtime foreign callee whose `foreign_link_name` is exactly
+`llvm.x86.pclmulqdq` before the generic rejection. It validates the
+shape (no hidden result buffer, no context argument, three arguments,
+all operands 128-bit Vec128 values) and resolves the imm8 as a
+compile-time byte through the Copy/Ext/Trunc chain around
+`cast(u8)IMM8` (`sel_const_u8`); anything else fails selection with a
+precise reason. The call selects to a new MIR op `Vec_Pclmulqdq`
+(appended at the end of `M_Op` in `ssa_mir.odin` so existing op values
+do not move), encoded through `enc_vec_alu` (second operand staged in
+the declared XMM1 scratch, first accumulated in the destination or
+XMM0) with the existing `pclmulqdq_xmm_xmm` encoder. The generic
+stub-foreign decline now names the LLVM intrinsic
+(`call to unsupported LLVM intrinsic (llvm.x86.pclmulqdq.256, ...)`
+instead of the bare procedure kind) for the wrappers that stay
+declined.
+
+Audit table (wrapper x before/after; select-failed lines in the repro
+program: 14 before, 7 after):
+
+| wrapper | before | after |
+|---|---|---|
+| `_mm_clmulepi64_si128` (128-bit) | select failed at `llvm_pclmulqdq` in the wrapper specializations and in direct callers (`fold`, `clmul00`) | SSA-emitted; imm8 `0x00/0x01/0x10/0x11` (and `0x22`, whose unused bits the instruction ignores) match a software carry-less multiply on zero, ones, mixed-sign and high-bit operands |
+| `crc32_fold_128` (core:hash) | select failed (`llvm_pclmulqdq`) | SSA-emitted |
+| `crc32_reduce_128` (direct `_mm_clmulepi64_si128` calls) | select failed | SSA-emitted |
+| `hash.crc32` / `crc32_copy` hardware path (`crc32_hw_128`) | fell back with the fold procs | SSA-emitted; known vector `crc32("123456789") = 0xCBF43926`, seeded-split consistency and copy form identical to direct |
+| `_mm256_clmulepi64_epi128` / `crc32_hw_256` fold | select failed (generic procedure-kind message) | still declined, precisely: `llvm.x86.pclmulqdq.256` (256-bit values are memory objects, not Vec128; the wide path stays direct) |
+| `adler32_simd` (`_mm256_sad_epu8`, `_mm256_maddubs_epi16`, `_mm256_madd_epi16`) | select failed (generic) | still declined, precisely: `llvm.x86.avx2.psad.bw` / `pmadd.ub.sw` / `pmadd.wd` (256-bit forms; unchanged fallback) |
+| runtime-imm8 `llvm.x86.pclmulqdq` foreign call | select failed (generic) | declined precisely (`pclmulqdq with a non-constant immediate`); the direct emitter's 4-way runtime dispatch still handles it via fallback |
+| other direct-lowered intrinsics (SSE4.2 crc32 scalar, AES-NI, SHA-NI, `pshufb`, `cvtsd2ss`) | select failed (generic procedure-kind message) | unchanged fallback, decline now names the intrinsic (e.g. `llvm.x86.sse42.crc32.32.16`) |
+
+Coverage: new PAIR case `pclmulqdq_crc32_fold` in
+`src/ir/lower_test.odin` (PAIR only - the interpreter does not execute
+the instruction): every imm8 half selection and the fold xor against a
+software reference inside a `#force_no_inline` probe, plus the
+`hash.crc32` known vector, seeded split and `crc32_copy` round-trip;
+direct and SSA exits agree under linear/basic, linear/off and
+spill/basic. The extracted existing e2e cases
+`crc32_hw_matches_bitwise`, `crc32c_instruction`,
+`pclmul_runtime_immediate`, `sse2_cvtsd2ss_intrinsic` and `vec128_ssa`
+all build and run identically (exit 0) under both backends, and the
+`vec128_ssa` emission pins still hold under `ODINC_DEBUG_SSA_VERIFY=1`
+and `ODINC_DEBUG_IR_VERIFY=1`.
+
+Suites under flock (`ODIN_ROOT=/home/yuzer/code/Odin ODINC_NO_CACHE=1`,
+`-define:ODIN_TEST_THREADS=2`): after
+`ODIN=/home/yuzer/code/Odin/odin ./build.sh` (exit 0, binary renewed),
+`odin test src/backend/x64` 109/109 and `odin test src/ir` 46/46
+(including the new PAIR case). Remaining in this family, unchanged:
+the 256/512-bit pclmulqdq forms and the 256-bit AVX2 intrinsics behind
+`adler32_simd` (precise declines above), a runtime imm8 operand
+(precise decline, direct dispatch by fallback), and the scalar
+SSE4.2/AES/SHA intrinsics the direct emitter lowers at call sites
+(the same selector-intercept shape can take them one by one).
