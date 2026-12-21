@@ -9641,18 +9641,26 @@ lower_mul_pair :: proc(l: ^Lowerer, x, y: Value_ID, type_id: types.ID) -> Value_
 // the direct emitter's emit_int128_binary: a constant count picks the same
 // word sequence at compile time, a dynamic count branches on the count (0,
 // >= 128, >= 64, else) and joins the two result words with phis. Counts at or
-// above 128 saturate (zero, or the sign fill for a signed right shift).
+// above 128 saturate (zero, or the sign fill for a signed right shift). A
+// 2-word count is read as one unsigned 128-bit number: a nonzero high word
+// saturates exactly like a low word >= 128 (the direct emitter's compound
+// and literal paths, and the oracle).
 @(private)
 lower_shift_pair :: proc(l: ^Lowerer, x, count: Value_ID, is_left, signed: bool, type_id: types.ID) -> Value_ID {
-	if value_class(l.tt, fn_operand_type(l, count)) == .Pair_Int {
-		lower_fail(l, "128-bit shift by a 2-word count")
-		return INVALID_VALUE
+	count_ty := fn_operand_type(l, count)
+	pair_count := value_class(l.tt, count_ty) == .Pair_Int
+	if pair_count {
+		ck := types.kind_of(l.tt, resolve_distinct_type(l.tt, count_ty))
+		if ck != .I128 && ck != .U128 {
+			lower_failf(l, "128-bit shift by a 2-word count of type %s", types.name_of(l.tt, count_ty))
+			return INVALID_VALUE
+		}
 	}
 	lo := pair_lo(&l.b, types.U64, x)
 	hi := pair_hi(&l.b, types.U64, x)
 	zero := const_int(&l.b, types.U64, 0)
 	cv := l.fn.values[int(count)]
-	is_const := cv.inst != max(u32) && l.fn.insts[int(cv.inst)].kind == .Const_Int
+	is_const := !pair_count && cv.inst != max(u32) && l.fn.insts[int(cv.inst)].kind == .Const_Int
 	if is_const {
 		cnt := l.fn.insts[int(cv.inst)].int_value
 		if cnt == 0 {
@@ -9693,9 +9701,19 @@ lower_shift_pair :: proc(l: ^Lowerer, x, count: Value_ID, is_left, signed: bool,
 	}
 
 	// Dynamic count: the direct emitter's branch sequence, joined by phis.
-	n := convert_value(l, count, fn_operand_type(l, count), types.U64)
-	if l.failed {
-		return INVALID_VALUE
+	// A 2-word count contributes its low word as `n` and its high word to the
+	// zero/saturate tests: the count is zero only when both words are, and a
+	// nonzero high word saturates even when the low word is small.
+	n: Value_ID
+	cnt_hi := INVALID_VALUE
+	if pair_count {
+		n = pair_lo(&l.b, types.U64, count)
+		cnt_hi = pair_hi(&l.b, types.U64, count)
+	} else {
+		n = convert_value(l, count, count_ty, types.U64)
+		if l.failed {
+			return INVALID_VALUE
+		}
 	}
 	head := l.b.current
 	done := create_block(&l.b)
@@ -9705,9 +9723,16 @@ lower_shift_pair :: proc(l: ^Lowerer, x, count: Value_ID, is_left, signed: bool,
 	ge64 := create_block(&l.b)
 	lt64 := create_block(&l.b)
 	is_zero := icmp(&l.b, .Eq, types.BOOL, n, zero)
+	if pair_count {
+		is_zero = binary(&l.b, .And, types.BOOL, is_zero, icmp(&l.b, .Eq, types.BOOL, cnt_hi, zero))
+	}
 	cond_br(&l.b, is_zero, done, nz)
 	open_block(l, nz)
-	cond_br(&l.b, icmp(&l.b, .Ge, types.BOOL, n, const_int(&l.b, types.U64, 128)), sat, lt128)
+	sat_cond := icmp(&l.b, .Ge, types.BOOL, n, const_int(&l.b, types.U64, 128))
+	if pair_count {
+		sat_cond = binary(&l.b, .Or, types.BOOL, icmp(&l.b, .Ne, types.BOOL, cnt_hi, zero), sat_cond)
+	}
+	cond_br(&l.b, sat_cond, sat, lt128)
 	open_block(l, sat)
 	sat_lo: Value_ID
 	sat_hi: Value_ID
