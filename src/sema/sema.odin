@@ -11584,6 +11584,15 @@ Checker :: struct {
 	// Exact (template, bounds, int/string bounds) -> instantiation index.
 	inst_index: map[string]int,
 	inst_key: [dynamic]u8,
+	// Local constant declaration markers (nested_kind 1) visited by the
+	// body currently being checked, in visit order. They are forced
+	// (resolved with real diagnostics) at the enclosing block/body end so
+	// an unused invalid local constant is rejected like the oracle; each
+	// forcing site saves and restores the length.
+	local_const_marks: [dynamic]^ast.Stmt,
+	// Nesting depth of instantiation bodies being checked: polymorphic
+	// nested constants only resolve under an instantiation's substitutions.
+	instantiation_depth: int,
 	// Nested type declarations of the main file, filtered once per check.
 	nested_simd_types: [dynamic]^ast.Simd_Decl,
 	nested_distincts:  [dynamic]^ast.Distinct_Decl,
@@ -14192,6 +14201,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	}
 	saved_in_defer_inst := c.in_defer
 	c.in_defer = 0
+	saved_lcm_inst := len(c.local_const_marks)
+	c.instantiation_depth += 1
 	for &ast_stmt in decl.body {
 		saved_exp_inst_stmt := c.expected_type
 		cs, cs_ok := check_stmt(c, ast_stmt)
@@ -14204,6 +14215,10 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		append_fast(&c.procedure.stmts, cs)
 	}
 	c.in_defer = saved_in_defer_inst
+	if !force_local_const_marks(c, saved_lcm_inst) {
+		c.ok = false
+	}
+	c.instantiation_depth -= 1
 	if c.ok && c.procedure.return_type != types.VOID && len(c.procedure.returns) <= 1 && !sequence_always_returns(c.procedure.stmts[:]) {
 		diag.add(c.diags, decl.end_pos, "missing return statement in procedure '%s'", decl.name)
 		c.ok = false
@@ -37378,6 +37393,303 @@ check_unused_single_decl :: proc(c: ^Checker, stmts: []^ast.Stmt) -> bool {
 	return ok
 }
 
+// nested_decl_orig_name recovers the source name of a hoisted nested
+// declaration (`__pkgN$__odinc_nested_K_name$fileM`, `name$nestedK`, ...).
+@(private)
+nested_decl_orig_name :: proc(name: string) -> string {
+	if base, ok := nested_base_name(name); ok {
+		return base
+	}
+	s := mangled_orig_name(name)
+	prefix := "__odinc_nested_"
+	if len(s) > len(prefix) && s[:len(prefix)] == prefix {
+		rest := s[len(prefix):]
+		i := 0
+		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+			i += 1
+		}
+		if i > 0 && i < len(rest) && rest[i] == '_' {
+			return rest[i+1:]
+		}
+	}
+	return s
+}
+
+// find_local_const_entry locates the const-env entry a nested-kind-1
+// marker declares, by declaration position within this const environment
+// (one source file's constants) plus the source name.
+@(private)
+find_local_const_entry :: proc(c: ^Checker, name: string, pos: int) -> int {
+	if c.const_env == nil {
+		return -1
+	}
+	for &entry, ei in c.const_env.entries {
+		if entry.decl == nil || entry.decl.pos != pos {
+			continue
+		}
+		if !is_nested_decl_name(entry.decl.name) {
+			continue
+		}
+		if nested_decl_orig_name(entry.decl.name) != name {
+			continue
+		}
+		return ei
+	}
+	return -1
+}
+
+// local_const_is_alias_chain reports whether an identifier constant is a
+// chain of aliases ending at a procedure, builtin, generic template or
+// procedure group (mirrors the validation loop's group-alias exemption):
+// such declarations have no value constant to resolve.
+@(private)
+local_const_is_alias_chain :: proc(c: ^Checker, e: ^ast.Expr) -> bool {
+	if e == nil || e.kind != .Ident {
+		return false
+	}
+	cur := e.name
+	for _ in 0 ..< 8 {
+		if is_builtin_name(cur) || find_proc(c.program, cur) >= 0 || find_generic_template(c, cur) >= 0 {
+			return true
+		}
+		if c.proc_groups != nil {
+			cur_base := base_name_after_last_dollar(cur)
+			for &grp_ac in c.proc_groups^ {
+				if base_name_after_last_dollar(grp_ac.name) == cur_base {
+					return true
+				}
+			}
+		}
+		ci := find_const(c.const_env, cur)
+		if ci < 0 {
+			break
+		}
+		d := c.const_env.entries[ci].decl
+		if d == nil || d.expr == nil || d.expr.kind != .Ident {
+			break
+		}
+		cur = d.expr.name
+	}
+	return false
+}
+
+// Override-based identifier evaluation re-evaluates the selected
+// declaration's expression directly, bypassing resolve_const's
+// Evaluating guard: a reference cycle among override-selected
+// declarations (when-group members, or polymorphic nested constants
+// during instantiation) would recurse until the stack blows. Detect
+// such a cycle up front so the caller can skip forcing instead.
+@(private)
+Local_Cycle_Check :: struct {
+	c:        ^Checker,
+	names:    map[string]bool,
+	one:      map[string]bool,
+	visiting: map[string]bool,
+	done:     map[string]bool,
+	cyclic:   bool,
+}
+
+@(private)
+local_cycle_refs :: proc(st: ^Local_Cycle_Check, e: ^ast.Expr, ref_name: string) -> bool {
+	st.one[ref_name] = true
+	referenced := expr_references_names(e, st.one)
+	delete_key(&st.one, ref_name)
+	return referenced
+}
+
+@(private)
+local_cycle_walk :: proc(st: ^Local_Cycle_Check, name: string) {
+	if st.cyclic || st.done[name] {
+		return
+	}
+	if st.visiting[name] {
+		st.cyclic = true
+		return
+	}
+	ov := find_nested_override(st.c.const_env, name)
+	if ov == nil || ov.expr == nil {
+		return
+	}
+	st.visiting[name] = true
+	for ref_name in st.names {
+		if ref_name == name {
+			continue
+		}
+		if local_cycle_refs(st, ov.expr, ref_name) {
+			local_cycle_walk(st, ref_name)
+			if st.cyclic {
+				break
+			}
+		}
+	}
+	st.visiting[name] = false
+	st.done[name] = true
+}
+
+@(private)
+local_const_cycles_via_overrides :: proc(c: ^Checker, decl: ^ast.Const_Decl) -> bool {
+	if find_nested_override(c.const_env, decl.name) == nil {
+		return false
+	}
+	st: Local_Cycle_Check
+	st.c = c
+	st.names = make(map[string]bool, len(c.const_env.nested_overrides))
+	st.one = make(map[string]bool, 1)
+	st.visiting = make(map[string]bool, len(c.const_env.nested_overrides))
+	st.done = make(map[string]bool, len(c.const_env.nested_overrides))
+	defer delete(st.names)
+	defer delete(st.one)
+	defer delete(st.visiting)
+	defer delete(st.done)
+	for &ov in c.const_env.nested_overrides {
+		st.names[ov.name] = true
+	}
+	st.visiting[decl.name] = true
+	decl_entry := find_nested_override(c.const_env, decl.name)
+	if decl_entry == nil || decl_entry.expr == nil {
+		return false
+	}
+	for ref_name in st.names {
+		if local_cycle_refs(&st, decl_entry.expr, ref_name) {
+			local_cycle_walk(&st, ref_name)
+			if st.cyclic {
+				return true
+			}
+		}
+	}
+	return st.cyclic
+}
+
+// force_local_const_entry resolves one visited local constant declaration
+// with real diagnostics, so an unused invalid declaration is rejected
+// like the oracle. Valid type/procedure aliases (which have no value
+// constant) are accepted through the same exemptions the unused-constant
+// validation loop applies to file-scope declarations.
+@(private)
+force_local_const_entry :: proc(c: ^Checker, name: string, pos: int) -> bool {
+	ei := find_local_const_entry(c, name, pos)
+	if ei < 0 {
+		return true
+	}
+	entry := &c.const_env.entries[ei]
+	decl := entry.decl
+	if decl == nil || decl.expr == nil {
+		return true
+	}
+	// Already resolved, or already failed with diagnostics reported.
+	if entry.state == .Resolved || entry.state == .Failed {
+		return true
+	}
+	if decl.is_poly_nested && c.instantiation_depth == 0 {
+		return true
+	}
+	if nested_decl_orig_name(decl.name) == "_" {
+		return true
+	}
+	if !const_entry_active(c.const_env, ei) {
+		return true
+	}
+	if local_const_cycles_via_overrides(c, decl) {
+		return true
+	}
+	expr := decl.expr
+	if expr.kind == .Address_Of {
+		return true
+	}
+	if expr.kind == .Ident && (is_builtin_name(expr.name) || find_proc(c.program, expr.name) >= 0 || find_generic_template(c, expr.name) >= 0) {
+		return true
+	}
+	if expr.kind == .Ident && c.ast_file != nil {
+		// A forward reference to a nested procedure declared later in the
+		// same body was not rewritten to its hoisted name.
+		for &p_np in c.ast_file.procs {
+			if is_nested_decl_name(p_np.name) && nested_decl_orig_name(p_np.name) == expr.name {
+				return true
+			}
+		}
+	}
+	if expr_mentions_proc(expr, c.program) && !expr_has_proc_call(expr, c.program) {
+		return true
+	}
+	// A generic type template named directly (`A :: My_Vector`) is a shim
+	// with no value constant.
+	if expr.kind == .Ident {
+		expr_base := base_name_after_last_dollar(expr.name)
+		for &gs_shim in c.program.types.generic_structs {
+			if base_name_after_last_dollar(gs_shim.name) == expr_base {
+				return true
+			}
+		}
+		for &gu_shim in c.program.types.generic_unions {
+			if base_name_after_last_dollar(gu_shim.name) == expr_base {
+				return true
+			}
+		}
+	}
+	// Type aliases resolve through the type table, not a value constant
+	// (scratch diagnostics, mirroring resolve_nested_consts_for_instantiation).
+	// The declaration itself is deliberately not pushed as an override:
+	// a self-reference would then bypass resolve_const's cycle guard.
+	{
+		scratch: diag.List
+		env_cp := c.const_env^
+		env_cp.diags = &scratch
+		tid, tid_ok := const_decl_type_id(&c.program.types, decl, &scratch, &env_cp)
+		diag.destroy(&scratch)
+		if tid_ok && tid != types.INVALID {
+			return true
+		}
+	}
+	if local_const_is_alias_chain(c, expr) {
+		return true
+	}
+	saved_nd := len(c.diags.items)
+	ok := resolve_const(c.const_env, ei)
+	if decl.is_poly_nested && ok && ei < len(c.const_env.entries) {
+		// The value is per-instantiation: do not cache it across
+		// instantiations with different substitutions.
+		c.const_env.entries[ei].state = .Unresolved
+		c.const_env.entries[ei].value = {}
+	}
+	if !ok {
+		if len(c.diags.items) == saved_nd {
+			diag.add(c.diags, decl.name_pos, "constant '%s' is not a compile-time constant", nested_decl_orig_name(decl.name))
+		}
+		c.ok = false
+		return false
+	}
+	return true
+}
+
+// force_local_const_marks forces every local constant marker recorded
+// since saved_len and truncates the record back to saved_len.
+@(private)
+force_local_const_marks :: proc(c: ^Checker, saved_len: int) -> bool {
+	ok := true
+	for mi in saved_len ..< len(c.local_const_marks) {
+		marker := c.local_const_marks[mi]
+		if marker == nil {
+			continue
+		}
+		if marker.names != nil {
+			for nm, ni in marker.names {
+				if nm == "_" || ni >= len(marker.name_positions) {
+					continue
+				}
+				if !force_local_const_entry(c, nm, marker.name_positions[ni]) {
+					ok = false
+				}
+			}
+		} else if marker.name != "" && marker.name != "_" {
+			if !force_local_const_entry(c, marker.name, marker.name_pos) {
+				ok = false
+			}
+		}
+	}
+	resize(&c.local_const_marks, saved_len)
+	return ok
+}
+
 // expr_diverges reports whether an expression never transfers control back:
 // a panic/unreachable (lowered to Panic) or a call to a `-> !` procedure.
 @(private)
@@ -37502,6 +37814,7 @@ check_unreachable_defers :: proc(c: ^Checker, stmts: []^checked.Stmt) -> bool {
 
 check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bool) {
 	scopes_push(&c.scopes)
+	saved_lcm_cb := len(c.local_const_marks)
 	// Odin scopes `context` assignments to their block: save the implicit
 	// context on entry and restore it on every exit path we handle here.
 	ctx_save_local := -1
@@ -37541,6 +37854,11 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 		}
 		scopes_pop(&c.scopes)
 		if !ok {
+			resize(&c.local_const_marks, saved_lcm_cb)
+			delete(out)
+			return nil, false
+		}
+		if !force_local_const_marks(c, saved_lcm_cb) {
 			delete(out)
 			return nil, false
 		}
@@ -37582,6 +37900,13 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 	if ctx_save_local >= 0 {
 		resize(&c.ctx_saves, len(c.ctx_saves) - 1)
 		resize(&c.ctx_save_owners, len(c.ctx_save_owners) - 1)
+	}
+	if ok {
+		if !force_local_const_marks(c, saved_lcm_cb) {
+			ok = false
+		}
+	} else {
+		resize(&c.local_const_marks, saved_lcm_cb)
 	}
 	scopes_pop(&c.scopes)
 	if !ok {
@@ -41621,6 +41946,11 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 		return s, true
 
 	case .Block:
+		if stmt.nested_kind == 1 {
+			// A local constant declaration marker: forcing is deferred to
+			// the enclosing block/body end (see force_local_const_marks).
+			append_fast(&c.local_const_marks, stmt)
+		}
 		s := new_stmt(c, .Block, stmt.pos)
 		s.label = stmt.label
 		push_switch_label(c, stmt.label)
@@ -48022,6 +48352,7 @@ types.add_alias(&program.types, cd.name, tid)
 			c.ok = false
 		}
 		c.expected_type = types.INVALID
+		saved_lcm_proc := len(c.local_const_marks)
 		for &ast_stmt in apd.body {
 			saved_exp_body := c.expected_type
 			cs, cs_ok := check_stmt(&c, ast_stmt)
@@ -48034,6 +48365,11 @@ types.add_alias(&program.types, cd.name, tid)
 			append_fast(&c.procedure.stmts, cs)
 		}
 		if !check_unreachable_defers(&c, c.procedure.stmts[:]) {
+			c.ok = false
+		}
+		// Unused local constants of this body are resolved now, while the
+		// body's nested overrides are still active.
+		if !force_local_const_marks(&c, saved_lcm_proc) {
 			c.ok = false
 		}
 
@@ -48094,6 +48430,7 @@ types.add_alias(&program.types, cd.name, tid)
 	delete(c.scopes.marks)
 	delete(c.scopes.usings)
 	delete(c.scopes.using_marks)
+	delete(c.local_const_marks)
 	delete(c.alias_templates)
 	delete(c.proc_aliases)
 
@@ -48517,6 +48854,7 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 		if !check_named_return_defaults(&c) {
 			c.ok = false
 		}
+		saved_lcm_sess := len(c.local_const_marks)
 		for &ast_stmt in apd.body {
 			cs, cs_ok := check_stmt(&c, ast_stmt)
 			c.procedure = &s.program.procs[pi]
@@ -48525,6 +48863,9 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 				continue
 			}
 			append_fast(&c.procedure.stmts, cs)
+		}
+		if !force_local_const_marks(&c, saved_lcm_sess) {
+			c.ok = false
 		}
 		if c.ok && len(c.procedure.returns) > 0 && !c.procedure.is_never && !sequence_always_returns(c.procedure.stmts[:]) {
 			diag.add(diags, apd.end_pos, "missing return statement in procedure '%s'", apd.name)
