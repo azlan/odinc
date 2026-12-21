@@ -9432,6 +9432,48 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// `m[k] or_continue` used for its value (M8.153): the found flag is
+		// the or-check and the entry is the value, for both a memory-class
+		// struct and a scalar. lower_or_expr had no map-Index case: it
+		// checked the value itself as an aggregate error and returned
+		// INVALID_VALUE, so the init blit/store consumed an out-of-range
+		// operand and the pass pipeline crashed in uf_find. The OLS
+		// collector shape (`sym := pkg.symbols[name] or_continue`, then a
+		// `#partial switch _ in sym.value` passing sym by value).
+		"map_index_or_continue_value",
+		`package main
+VProc :: struct { x: int }
+VGroup :: struct { y: int }
+Val :: union { VProc, VGroup, int }
+Sym :: struct { name: string, pad: [40]u64, value: Val, z: int }
+probe :: #force_no_inline proc(m: map[string]Sym, ints: map[string]int, names: []string) -> int {
+	total := 0
+	for name in names {
+		sym := m[name] or_continue
+		n := ints[name] or_continue
+		total += n + sym.z
+		#partial switch _ in sym.value {
+		case VProc:
+			total += 1
+		case VGroup:
+			total += 2
+		}
+	}
+	return total
+}
+main :: proc() -> int {
+	m := make(map[string]Sym)
+	ints := make(map[string]int)
+	m["a"] = Sym{name = "a", value = VProc{x = 3}, z = 10}
+	m["b"] = Sym{name = "b", value = VGroup{y = 4}, z = 20}
+	ints["a"] = 1
+	ints["b"] = 2
+	ints["c"] = 3
+	if probe(m, ints, {"a", "b", "c", "missing"}) != 36 { return 1 }
+	return 42
+}`,
+	},
+	{
 		// The pclmulqdq intrinsic wrapper (_mm_clmulepi64_si128, and the
 		// crc32 fold built on it) selects to Vec_Pclmulqdq in the SSA
 		// backend (M8.146): every imm8 half selection, the fold xor, and
