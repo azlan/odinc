@@ -383,8 +383,18 @@ Program :: struct {
 	proc_first_by_name: strtab.Str_Table(int),
 	proc_count_by_name: strtab.Str_Table(int),
 	proc_base_index: strtab.Str_Table(int),
+	// Declared base name (see sema.declared_base_name) -> unique proc index,
+	// or -1 when several procs share the base. Built lazily by sema with a
+	// watermark over procs (proc_declared_indexed entries reflected); not
+	// serialized — a restored program rebuilds it on first use.
+	proc_declared_index: strtab.Str_Table(int),
+	proc_declared_indexed: int,
 	globals: [dynamic]Global,
 	global_index: map[string]int,
+	// Same declared-base index over globals (unique index or -1 ambiguous),
+	// lazily built by sema with a watermark (globals_declared_indexed).
+	globals_declared_index: strtab.Str_Table(int),
+	globals_declared_indexed: int,
 	global_init_procs: [dynamic]int,
 	foreign_lib_specs: [dynamic]Foreign_Lib_Spec,
 	// Resolved constant values (and constant-evaluated globals) by declaration
@@ -507,7 +517,9 @@ destroy_program :: proc(program: ^Program) {
 	strtab.destroy(&program.proc_first_by_name)
 	strtab.destroy(&program.proc_count_by_name)
 	strtab.destroy(&program.proc_base_index)
+	strtab.destroy(&program.proc_declared_index)
 	if program.global_index != nil { delete(program.global_index) }
+	strtab.destroy(&program.globals_declared_index)
 	for &g in program.globals {
 		if g.string_bytes != nil {
 			delete(g.string_bytes)

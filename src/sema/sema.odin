@@ -1192,9 +1192,22 @@ find_global :: proc(program: ^checked.Program, name: string) -> int #no_bounds_c
 		if idx, ok := program.global_index[name]; ok {
 			return idx
 		}
-		if name != "" && strings.index_byte(name, '$') < 0 {
-			// A reference may use the declared base name of a package-mangled
-			// global: accept a unique match.
+	} else {
+		for i in 0 ..< len(program.globals) {
+			if program.globals[i].name == name {
+				return i
+			}
+		}
+	}
+	if name != "" && strings.index_byte(name, '$') < 0 {
+		// A reference may use the declared base name of a package-mangled
+		// global: accept a unique match.
+		ensure_globals_declared_index(program)
+		if idx, ok := strtab.get(&program.globals_declared_index, name); ok {
+			if idx < 0 || (idx < len(program.globals) && declared_base_name(program.globals[idx].name) == name) {
+				return idx
+			}
+			// Stale entry (a global renamed after indexing): rescan.
 			found := -1
 			count := 0
 			for gi in 0 ..< len(program.globals) {
@@ -1206,25 +1219,6 @@ find_global :: proc(program: ^checked.Program, name: string) -> int #no_bounds_c
 			if count == 1 {
 				return found
 			}
-		}
-		return -1
-	}
-	for i in 0 ..< len(program.globals) {
-		if program.globals[i].name == name {
-			return i
-		}
-	}
-	if name != "" && strings.index_byte(name, '$') < 0 {
-		found := -1
-		count := 0
-		for i in 0 ..< len(program.globals) {
-			if declared_base_name(program.globals[i].name) == name {
-				found = i
-				count += 1
-			}
-		}
-		if count == 1 {
-			return found
 		}
 	}
 	return -1
@@ -9851,15 +9845,8 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 			}
 			// The reference may use the declared base name of a package-mangled
 			// procedure ("next" -> "__pkgN$next").
-			base_pi := -1
-			base_count := 0
-			for pi2 in 0 ..< len(env.program.procs) {
-				if declared_base_name(env.program.procs[pi2].name) == e.name {
-					base_pi = pi2
-					base_count += 1
-				}
-			}
-			if base_count == 1 && len(env.program.procs[base_pi].returns) == 1 {
+			base_pi := find_proc_by_declared_base(env.program, e.name)
+			if base_pi >= 0 && len(env.program.procs[base_pi].returns) == 1 {
 				return env.program.procs[base_pi].returns[0].type, true
 			}
 		}
@@ -10010,6 +9997,37 @@ find_proc_or_runtime :: proc(program: ^checked.Program, name: string, tt: ^types
 		return pi
 	}
 	want := call_base_name(name)
+	ensure_proc_declared_index(program)
+	idx, idx_ok := strtab.get(&program.proc_declared_index, want)
+	if !idx_ok {
+		// No candidate carries this declared base name.
+		return -1
+	}
+	if idx >= 0 && idx < len(program.procs) && declared_base_name(program.procs[idx].name) == want {
+		return idx
+	}
+	if idx < 0 {
+		// Ambiguous base name: only the runtime-prefixed fallback
+		// below may still resolve, exactly as the scan did.
+		if tt == nil {
+			return -1
+		}
+		if ctx_t := types.find_runtime_context(tt); ctx_t != types.INVALID {
+			rp := types.name_of(tt, ctx_t)
+			if ci := strings.index_byte(rp, '$'); ci >= 0 {
+				prefix := rp[:ci+1]
+				for pi in 0 ..< len(program.procs) {
+					pn := program.procs[pi].name
+					if len(pn) > len(prefix) && pn[:len(prefix)] == prefix && declared_base_name(pn) == want {
+						return pi
+					}
+				}
+			}
+		}
+		return -1
+	}
+	// Stale entry (a proc renamed after indexing): fall through to the
+	// scan, which recomputes the answer from live names.
 	match := -1
 	for pi in 0 ..< len(program.procs) {
 		if declared_base_name(program.procs[pi].name) != want {
@@ -11784,6 +11802,50 @@ register_proc_index :: proc(program: ^checked.Program, name: string, idx: int) {
 	} else {
 		_, _ = strtab.set(&program.proc_base_index, base, idx)
 	}
+}
+
+// ensure_proc_declared_index backfills program.proc_declared_index (declared
+// base name -> unique proc index, -1 when ambiguous) up to the current proc
+// count. Procs are only appended during a check and names are not renamed
+// after registration (the same assumption proc_first_by_name makes), so the
+// watermark stays valid; a shrunken proc list rebuilds from scratch.
+ensure_proc_declared_index :: proc(program: ^checked.Program) #no_bounds_check {
+	if program.proc_declared_indexed > len(program.procs) {
+		strtab.destroy(&program.proc_declared_index)
+		program.proc_declared_indexed = 0
+	}
+	if len(program.proc_declared_index.hashes) == 0 {
+		strtab.init(&program.proc_declared_index, len(program.procs) + 16)
+	}
+	for pi in program.proc_declared_indexed ..< len(program.procs) {
+		base := declared_base_name(program.procs[pi].name)
+		if existing := strtab.get_ptr(&program.proc_declared_index, base); existing != nil {
+			existing^ = -1
+		} else {
+			_, _ = strtab.set(&program.proc_declared_index, base, pi)
+		}
+	}
+	program.proc_declared_indexed = len(program.procs)
+}
+
+// ensure_globals_declared_index is ensure_proc_declared_index over globals.
+ensure_globals_declared_index :: proc(program: ^checked.Program) #no_bounds_check {
+	if program.globals_declared_indexed > len(program.globals) {
+		strtab.destroy(&program.globals_declared_index)
+		program.globals_declared_indexed = 0
+	}
+	if len(program.globals_declared_index.hashes) == 0 {
+		strtab.init(&program.globals_declared_index, len(program.globals) + 16)
+	}
+	for gi in program.globals_declared_indexed ..< len(program.globals) {
+		base := declared_base_name(program.globals[gi].name)
+		if existing := strtab.get_ptr(&program.globals_declared_index, base); existing != nil {
+			existing^ = -1
+		} else {
+			_, _ = strtab.set(&program.globals_declared_index, base, gi)
+		}
+	}
+	program.globals_declared_indexed = len(program.globals)
 }
 
 find_proc :: proc(program: ^checked.Program, name: string) -> int {
@@ -44618,6 +44680,16 @@ asm_check_non_call_operands :: proc(c: ^Checker, text: string, pos: int) {
 // trailing "$file0" segment) can match by the name the asm text uses.
 @(private)
 find_proc_by_declared_base :: proc(program: ^checked.Program, base: string) -> int {
+	ensure_proc_declared_index(program)
+	if idx, ok := strtab.get(&program.proc_declared_index, base); ok {
+		if idx < 0 {
+			return -1
+		}
+		if idx < len(program.procs) && declared_base_name(program.procs[idx].name) == base {
+			return idx
+		}
+		// Stale entry (a proc renamed after indexing): rescan live names.
+	}
 	found := -1
 	for &pr, i in program.procs {
 		if declared_base_name(pr.name) == base {
