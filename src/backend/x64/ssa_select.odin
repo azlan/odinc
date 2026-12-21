@@ -1493,10 +1493,6 @@ sel_mem_cmp :: proc(s: ^Sel, inst: ^ir.Inst) {
 		sel_fail(s, "mem_cmp with an unsupported unit size")
 		return
 	}
-	if mode == .C_Str && unit != 1 {
-		sel_fail(s, "mem_cmp cstring helper covers one-byte units only")
-		return
-	}
 	if mode != .Lex && mode != .C_Str {
 		sel_fail(s, "mem_cmp with an unknown mode")
 		return

@@ -3021,7 +3021,7 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				is_cstring_tag := types.kind_of(l.tt, tag_type) == .CString
 				ge: Value_ID
 				if is_cstring_tag {
-					ge = lower_cstring_cmp(l, tag, lo, .Ge)
+					ge = lower_cstring_cmp(l, tag_type, tag, lo, .Ge)
 				} else {
 					ge = icmp(&l.b, signed_tag ? .Ge : .Uge, types.BOOL, tag, lo)
 				}
@@ -3042,7 +3042,7 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				hi_pred: Cmp_Pred = v.or_index == 1 ? (signed_tag ? .Le : .Ule) : (signed_tag ? .Lt : .Ult)
 				le: Value_ID
 				if is_cstring_tag {
-					le = lower_cstring_cmp(l, tag, hi, v.or_index == 1 ? .Le : .Lt)
+					le = lower_cstring_cmp(l, tag_type, tag, hi, v.or_index == 1 ? .Le : .Lt)
 				} else {
 					le = icmp(&l.b, hi_pred, types.BOOL, tag, hi)
 				}
@@ -9311,12 +9311,9 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 			lower_failf(l, "comparison of %s values", types.name_of(l.tt, operand_type))
 			return INVALID_VALUE
 		case .CString:
-			// A cstring compares by content (nil first, then bytes until NUL).
-			if types.info_of(l.tt, operand_type).string_encoding != 0 {
-				lower_fail(l, "cstring16 comparison")
-				return INVALID_VALUE
-			}
-			return lower_cstring_cmp(l, x, y, op)
+			// A cstring/cstring16 compares by content (nil first, then
+			// units until NUL: bytes, or 16-bit units for cstring16).
+			return lower_cstring_cmp(l, operand_type, x, y, op)
 		}
 		xa := coerce_operand(l, x, operand_type)
 		ya := coerce_operand(l, y, operand_type)
@@ -9967,11 +9964,7 @@ lower_eq_value_check :: proc(l: ^Lowerer, ty: types.ID, x, y: Value_ID, fail_bb:
 	if kind == .CString {
 		// C strings compare by content (nil only equals nil), matching the
 		// direct emitter's deep equality and the reference's `==`.
-		if types.info_of(l.tt, base).string_encoding != 0 {
-			lower_fail(l, "cstring16 comparison")
-			return
-		}
-		eq := lower_cstring_cmp(l, x, y, .Eq)
+		eq := lower_cstring_cmp(l, base, x, y, .Eq)
 		ne := icmp(&l.b, .Eq, types.BOOL, eq, const_int(&l.b, types.BOOL, 0))
 		eq_branch_if_mismatch(l, ne, fail_bb)
 		return
@@ -10340,14 +10333,18 @@ lower_eq_union_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Val
 	l.terminated = false
 }
 
-// lower_cstring_cmp compares two cstring values by content to one Mem_Cmp
-// helper call (M8.127), mirroring the direct emitter's
-// runtime.cstring_cmp semantics: equal pointers are equal, nil sorts first,
-// then bytes compare unsigned until NUL.
+// lower_cstring_cmp compares two cstring/cstring16 values by content to one
+// Mem_Cmp helper call (M8.127, extended to cstring16 in M8.136), mirroring
+// the direct emitter's runtime.cstring_cmp/cstring16_cmp semantics: equal
+// pointers are equal, nil sorts first, then units compare unsigned until a
+// zero unit (bytes for cstring, 16-bit units for cstring16).
 @(private)
-lower_cstring_cmp :: proc(l: ^Lowerer, x, y: Value_ID, op: checked.Binary_Op) -> Value_ID {
-	ptr_ty := types.add_pointer(l.tt, types.U8)
-	// Retype both operands to a plain byte pointer: a cstring-typed local may
+lower_cstring_cmp :: proc(l: ^Lowerer, type_id: types.ID, x, y: Value_ID, op: checked.Binary_Op) -> Value_ID {
+	base_ty := resolve_distinct_type(l.tt, type_id)
+	is_u16 := types.info_of(l.tt, base_ty).string_encoding == 1
+	unit := 2 if is_u16 else 1
+	ptr_ty := types.add_pointer(l.tt, is_u16 ? types.U16 : types.U8)
+	// Retype both operands to a plain unit pointer: a cstring-typed local may
 	// have been forwarded from a rawptr/slice-data conversion by mem2reg, so
 	// the IR value type is not a reliable pointer type. Same word either way.
 	coerce :: proc(l: ^Lowerer, v: Value_ID, ptr_ty: types.ID) -> Value_ID {
@@ -10372,7 +10369,7 @@ lower_cstring_cmp :: proc(l: ^Lowerer, x, y: Value_ID, op: checked.Binary_Op) ->
 	case: lower_failf(l, "comparison of cstring values"); return INVALID_VALUE
 	}
 	zero_len := const_int(&l.b, types.INT, 0)
-	order := mem_cmp(&l.b, .C_Str, 1, x2, y2, zero_len, zero_len)
+	order := mem_cmp(&l.b, .C_Str, unit, x2, y2, zero_len, zero_len)
 	return icmp(&l.b, pred, types.BOOL, order, const_int(&l.b, types.INT, 0))
 }
 

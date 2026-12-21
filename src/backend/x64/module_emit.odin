@@ -3553,7 +3553,8 @@ ensure_eq_cstr16_helper :: proc(m: ^Module_Builder) -> int {
 // RAX returns -1/0/1. Only caller-saved registers are touched. Lex compares
 // unsigned units (a shorter prefix sorts first); the one-byte form first
 // walks whole words so long strings stay fast. C_Str ignores the lengths:
-// nil sorts first, then bytes until NUL.
+// nil sorts first, then units (bytes, or 16-bit units for cstring16) until
+// a zero unit.
 @(private)
 ensure_memcmp_helper :: proc(m: ^Module_Builder, key: int) -> int {
 	if off, ok := m.memcmp_offsets[key]; ok {
@@ -3578,15 +3579,27 @@ ensure_memcmp_helper :: proc(m: ^Module_Builder, key: int) -> int {
 		test_r64_r64(e, .RSI, .RSI)
 		emit_jcc(&pb, .E, greater_l)
 		bind_label(&pb, loop_l)
-		movzx_r32_m8(e, .RAX, .RDI, 0)
-		movzx_r32_m8(e, .R9, .RSI, 0)
+		switch unit {
+		case 1:
+			movzx_r32_m8(e, .RAX, .RDI, 0)
+			movzx_r32_m8(e, .R9, .RSI, 0)
+		case 2:
+			movzx_r64_m16(e, .RAX, .RDI, 0)
+			movzx_r64_m16(e, .R9, .RSI, 0)
+		case 4:
+			mov_r32_m32(e, .RAX, .RDI, 0)
+			mov_r32_m32(e, .R9, .RSI, 0)
+		case:
+			mov_r64_m64(e, .RAX, .RDI, 0)
+			mov_r64_m64(e, .R9, .RSI, 0)
+		}
 		cmp_r64_r64(e, .RAX, .R9)
 		emit_jcc(&pb, .B, less_l)
 		emit_jcc(&pb, .A, greater_l)
 		test_r64_r64(e, .RAX, .RAX)
 		emit_jcc(&pb, .E, equal_l)
-		add_r64_imm32(e, .RDI, 1)
-		add_r64_imm32(e, .RSI, 1)
+		add_r64_imm32(e, .RDI, u32(unit))
+		add_r64_imm32(e, .RSI, u32(unit))
 		emit_jmp(&pb, loop_l)
 	} else {
 		header_l := new_label(&pb)

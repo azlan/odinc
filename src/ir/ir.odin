@@ -166,7 +166,7 @@ Inst_Kind :: enum u8 {
 // Mem_Cmp_Mode selects the sequence semantics of a Mem_Cmp result.
 Mem_Cmp_Mode :: enum u8 {
 	Lex,   // unsigned lexicographic over units; a shorter prefix sorts first
-	C_Str, // NUL-terminated units (cstring): lengths ignored, nil sorts first
+	C_Str, // NUL-terminated units (cstring/cstring16): lengths ignored, nil sorts first
 }
 
 // Vec_Reduce_Op selects the horizontal reduction of a vector to a lane. The
