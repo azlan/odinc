@@ -1654,6 +1654,86 @@ main :: proc() -> int {
 		0,
 	},
 	{
+		// simd_deinterleave in declaration and assignment statement
+		// position (M8.163): output g lane j is input lane g + j * n, the
+		// operand is evaluated once per statement (the call counter), and
+		// stride 1 / stride == lanes are the single-output and one-lane
+		// ends. Values match the direct emitter and the oracle.
+		"simd_deinterleave_stmt",
+		`package main
+calls: int
+make4 :: #force_no_inline proc() -> #simd[4]f32 { calls += 1; return {10, 20, 30, 40} }
+probe :: #force_no_inline proc() -> int {
+	v := #simd[4]f32{10, 20, 30, 40}
+	a, b := simd_deinterleave(v, 2)
+	if a != (#simd[2]f32{10, 30}) { return 1 }
+	if b != (#simd[2]f32{20, 40}) { return 2 }
+	c: #simd[2]f32
+	d: #simd[2]f32
+	c, d = simd_deinterleave(make4(), 2)
+	if calls != 1 { return 3 }
+	if c != (#simd[2]f32{10, 30}) { return 4 }
+	if d != (#simd[2]f32{20, 40}) { return 5 }
+	one := simd_deinterleave(v, 1)
+	if one != v { return 6 }
+	vi := #simd[4]i32{7, 8, 9, 10}
+	e0, e1, e2, e3 := simd_deinterleave(vi, 4)
+	if e0 != (#simd[1]i32{7}) { return 7 }
+	if e1 != (#simd[1]i32{8}) { return 8 }
+	if e2 != (#simd[1]i32{9}) { return 9 }
+	if e3 != (#simd[1]i32{10}) { return 10 }
+	return 42
+}
+main :: proc() -> int {
+	calls = 0
+	return probe()
+}`,
+		42,
+	},
+	{
+		// Wide and multi-way deinterleaves (M8.163): a 3-way split of a
+		// 6-lane vector (a lane count the oracle's power-of-two rule
+		// rejects, so this shape is odinc-checked only), a 4-way u8
+		// split, a 256-bit input splitting to Vec128 outputs (stride 2)
+		// and memory-class outputs (stride 4), and the core:image/jpeg
+		// shape: #simd[64]u8 split 4 ways with the last output discarded.
+		"simd_deinterleave_wide",
+		`package main
+probe :: #force_no_inline proc() -> int {
+	v6 := #simd[6]i32{0, 1, 2, 3, 4, 5}
+	x, y, z := simd_deinterleave(v6, 3)
+	if x != (#simd[2]i32{0, 3}) { return 1 }
+	if y != (#simd[2]i32{1, 4}) { return 2 }
+	if z != (#simd[2]i32{2, 5}) { return 3 }
+	v16 := #simd[16]u8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	p, q, r, s := simd_deinterleave(v16, 4)
+	if p != (#simd[4]u8{0, 4, 8, 12}) { return 4 }
+	if q != (#simd[4]u8{1, 5, 9, 13}) { return 5 }
+	if r != (#simd[4]u8{2, 6, 10, 14}) { return 6 }
+	if s != (#simd[4]u8{3, 7, 11, 15}) { return 7 }
+	v8 := #simd[8]f32{1, 2, 3, 4, 5, 6, 7, 8}
+	w1, w2 := simd_deinterleave(v8, 2)
+	if w1 != (#simd[4]f32{1, 3, 5, 7}) { return 8 }
+	if w2 != (#simd[4]f32{2, 4, 6, 8}) { return 9 }
+	n1, n2, n3, n4 := simd_deinterleave(v8, 4)
+	if n1 != (#simd[2]f32{1, 5}) { return 10 }
+	if n2 != (#simd[2]f32{2, 6}) { return 11 }
+	if n3 != (#simd[2]f32{3, 7}) { return 12 }
+	if n4 != (#simd[2]f32{4, 8}) { return 13 }
+	v64: #simd[64]u8
+	for i in 0 ..< 64 { v64 = simd_replace(v64, i, u8(i)) }
+	r8, g8, b8, _ := simd_deinterleave(v64, 4)
+	if r8 != (#simd[16]u8{0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60}) { return 14 }
+	if g8 != (#simd[16]u8{1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61}) { return 15 }
+	if b8 != (#simd[16]u8{2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62}) { return 16 }
+	return 42
+}
+main :: proc() -> int {
+	return probe()
+}`,
+		42,
+	},
+	{
 		"indirect_call",
 		`package main
 twice :: proc(x: int) -> int { return x * 2 }
@@ -7914,6 +7994,49 @@ probe :: #force_no_inline proc() -> int {
 }
 main :: proc() -> int {
 	calls = 0
+	return probe()
+}`,
+	},
+	{
+		// simd_deinterleave over the remaining lane kinds (M8.163): f16
+		// (memory-class outputs), u64 (Vec128 outputs), bool lanes, a
+		// distinct result type, and the single-target form odinc admits
+		// (the direct emitter reads slot 0; the oracle rejects it).
+		// PAIR only: compiled differential, direct emitter as reference.
+		"simd_deinterleave_pair",
+		`package main
+import "base:intrinsics"
+V2 :: distinct #simd[2]f32
+probe :: #force_no_inline proc() -> int {
+	vh := #simd[8]f16{0, 1, 2, 3, 4, 5, 6, 7}
+	ha, hb := intrinsics.simd_deinterleave(vh, 2)
+	if ha != (#simd[4]f16{0, 2, 4, 6}) { return 1 }
+	if hb != (#simd[4]f16{1, 3, 5, 7}) { return 2 }
+	vu := #simd[4]u64{100, 200, 300, 400}
+	ua, ub := intrinsics.simd_deinterleave(vu, 2)
+	if ua != (#simd[2]u64{100, 300}) { return 3 }
+	if ub != (#simd[2]u64{200, 400}) { return 4 }
+	vb := #simd[8]bool{true, false, true, false, true, false, true, false}
+	ba, bb := intrinsics.simd_deinterleave(vb, 2)
+	if ba != (#simd[4]bool{true, true, true, true}) { return 5 }
+	if bb != (#simd[4]bool{false, false, false, false}) { return 6 }
+	v4 := #simd[4]f32{10, 20, 30, 40}
+	da: V2
+	db: V2
+	da, db = intrinsics.simd_deinterleave(v4, 2)
+	if da != (V2{10, 30}) { return 7 }
+	if db != (V2{20, 40}) { return 8 }
+	single := intrinsics.simd_deinterleave(v4, 2)
+	if single != (#simd[2]f32{10, 30}) { return 9 }
+	v8 := #simd[8]f32{1, 2, 3, 4, 5, 6, 7, 8}
+	q := (^#simd[4]f32)(&v8)
+	r8: #simd[4]f32
+	q^, r8 = intrinsics.simd_deinterleave(v8, 2)
+	if r8 != (#simd[4]f32{2, 4, 6, 8}) { return 10 }
+	if v8 != (#simd[8]f32{1, 3, 5, 7, 5, 6, 7, 8}) { return 11 }
+	return 42
+}
+main :: proc() -> int {
 	return probe()
 }`,
 	},
