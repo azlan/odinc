@@ -8515,3 +8515,96 @@ unchanged: the 256/512-bit AES (VAES) and pclmulqdq forms (precise
 declines), and runtime imm8 operands for `aeskeygenassist` (declined;
 direct traps) and `sha1rnds4` (declined; direct runtime dispatch by
 fallback).
+
+## M8.156 census singles: SIMD lane casts, bit-set deep equality, multi-return retypes
+
+The M8.137 census (see the table there) left four single-occurrence emitted
+fallbacks. All four are closed here except where noted; each was reproduced
+with a bounded single-file program under `-backend:ssa ODINC_DEBUG_SSA=1`
+before the fix and emits under SSA after it.
+
+**1. `adler32` Bytes->Lanes conversion.** Site: `lower_conversion`
+(`src/ir/lower.odin`): `unsupported conversion (__pkg1$Bytes -> __pkg1$Lanes)`
+in core:hash `adler32`, `cast(Lanes)intrinsics.unaligned_load((^Bytes)(...))`.
+Root cause: the SIMD-to-SIMD lane-conversion path required both operands to
+be `.Mem` memory objects, but `Bytes` is `#simd[16]u8` (16 bytes, `.Vec128`)
+while `Lanes` is `#simd[16]u32` (64 bytes, `.Mem`), so the cast fell through
+to the generic unsupported-conversion decline. Fix: the lane loop now runs
+for any two SIMD types with equal lane counts regardless of value class - a
+Vec128 source is staged into a memory temp for the lane loads, a wider
+target stays a memory object, and a Vec128 target is reloaded from its temp;
+same-lane casts retype/stage without the loop. Lane-count-mismatched casts
+keep the precise "SIMD conversion of unsupported shapes" decline: the
+oracle rejects them outright (`Cannot cast ... from '#simd[4]u32'`), so
+there is no legal program to emit. (odinc's direct emitter accepts that
+shape with reinterpret-like results - a pre-existing sema/direct divergence
+outside this milestone.)
+
+**2. "comparison of unsupported type" (selection).** Site: `sel_arith_type_ok`
+in the selector's `.ICmp` case (`src/backend/x64/ssa_select.odin`), which
+declines every `.Bit_Set` (and `.F16`) operand. Minimized repros: a struct
+with a one-word `bit_set[..., u8]` field compared with `==`, and a
+`[3]bit_set` array compared with `==`, both failed selection with exactly
+that message. Root cause: deep equality (`lower_eq_value_check`'s `.Int`
+case) emitted a raw `ICmp` on the bit-set-typed loaded values. Fix at the
+lowering layer (the selector gate stays): one-word set fields compare
+through `bit_set_eq` (the masked storage word, exactly the scalar `==`
+semantics and the direct emitter's mask-on-load deep equality), in both
+`lower_eq_value_check` and `lower_eq_scalar_check`. The same site carried
+an adjacent lowering decline: f16 fields failed deep equality with
+"comparison of f16 values" even though the direct emitter widens halves to
+f32 and compares IEEE-style; the value check now does the same widening
+(+0 equals -0.0, NaN equals nothing), matching the existing lane check.
+2-word (pair) sets already compared through the pair path and are unchanged.
+
+**3. Multi-return type mismatches (json `decode`/`unmarshal_array_storage`/
+`enum_name_from_value_any`).** Three distinct sites, one per proc:
+`enum_name_from_value_any` (core:reflect, reached from json enum
+marshalling) already emits at the parent commit - it no longer reproduces
+and needed no change. The other two share one root cause pattern - a
+statically-approved assignment whose lowered value type differs from the
+slot type - at two sites:
+- `unmarshal_array_storage` (core:encoding/json): generic return path,
+  `multi-return value type mismatch (rawptr vs ^Type_Info, expr
+  Type_Info_Of)`. A static `type_info_of(f16)` lowers to a `rawptr`-typed
+  value, but the result slot is `^runtime.Type_Info`.
+- `decode` (core:encoding/base64): assignment path, `multi-return assignment
+  type mismatch`. `decoded, err = decode_impl(...)` assigns a `Decode_Error`
+  enum result into the `Error` union named result - a union boxing the
+  assignment path never performed (only `lower_store_multi_slot` boxed).
+Fix (`multi_slot_types_compatible` plus boxing at the three strict-equality
+sites - generic return, initialization, assignment - and in
+`lower_store_multi_slot`): when the types differ but the representation is
+the same (equal sizes and equal value classes, or memory objects compared
+by sized blit), the value is retyped by bitcast (`as_type`) before the
+store; a union target additionally boxes the variant via
+`lower_union_construct`, including memory-class variants. Anything else
+keeps the precise decline with the original message.
+
+Evidence (all under flock, `ODINC_NO_CACHE=1`; outputs byte-identical
+across oracle, direct and SSA in every repro):
+
+- `hash.adler32` over empty/short/65-byte inputs: `adler32` now SSA-emits
+  (was "unsupported conversion (Bytes -> Lanes)"); the AVX2 `adler32_simd`
+  helper still declines precisely on its `llvm.x86.avx2.*` intrinsics
+  (unchanged, owned by the intrinsics work).
+- Probe matrix (`#force_no_inline` helpers): all four SIMD cast directions
+  (Vec128<->Mem and Vec128<->Vec128, including u32 300 truncating to u8 44),
+  struct/array one-word bit-set equality and struct f16 equality (incl.
+  +0/-0 and NaN) now SSA-emit and match direct/oracle outputs exactly;
+  scalar f16/bit-set comparisons were already emitted. The pair-bit-set
+  struct case already emitted and is unchanged.
+- `core:encoding/json` unmarshal into array/slice/dynamic/enum targets and
+  enum marshalling: `unmarshal_array_storage` and
+  `enum_name_from_value_any` both SSA-emit; `_marshal_to_writer` still
+  declines on its pre-existing complex32 component access (unchanged).
+- `core:encoding/base64`/`hex` decode: `base64.decode` now SSA-emits
+  (was the assignment mismatch above); outputs identical.
+- Verifier pass: the probe, hash, decode and `tests/src/bst.odin` programs
+  build clean with `ODINC_DEBUG_SSA_VERIFY=1 ODINC_DEBUG_IR_VERIFY=1`.
+- Regression coverage in `src/ir/lower_test.odin`: INTERP cases
+  `simd_cast_lanes`, `deep_eq_bitset_f16` and `multi_return_union_assign`
+  (interpreted and compiled-differential with zero SSA fallbacks), and the
+  PAIR case `multi_return_type_info` (the rawptr -> ^Type_Info slot retype
+  as a whole program).
+- Suites: `src/ir` 47/47 with `ODINC_BIN` set, `src/backend/x64` 114/114.
