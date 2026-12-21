@@ -21042,6 +21042,80 @@ main :: proc() -> int {
 	return 0
 }'
 
+# Wide bit_set constants: a `::` constant, constant operators and a
+# file-scope global initializer may all name elements above bit 127 when
+# the backing type is wider than 128 bits (M8.127). Covers the 127/128
+# boundary, complement masking to the valid range (backing wider than the
+# element range), enum elements, and wide sets nested in constant
+# structs/arrays.
+build_and_run bit_set_wide_const 42 'package main
+S :: bit_set[0..<256; [4]u64]
+X :: S{127, 128, 200, 255}
+Y :: X | S{1}
+Z :: ~X
+A :: S{200, 1}
+B :: S{200}
+C1 :: B <= A
+C2 :: A == S{200, 1}
+C3 :: 200 in A
+g: S = X
+h: S : {200, 3}
+St :: struct { s: S }
+W :: St{S{200}}
+Arr :: [2]S{S{200}, S{3}}
+Small :: bit_set[0..<10; [4]u64]
+SX :: Small{9}
+SY :: ~SX
+E :: enum { EA = 0, EB = 127, EC = 128, ED = 200, EE = 255 }
+ES :: bit_set[E; [4]u64]
+EX :: ES{.EC, .ED}
+EY :: ~EX
+main :: proc() -> int {
+	if size_of(S) != 32 { return 1 }
+	if !(127 in X) || !(128 in X) || !(200 in X) || !(255 in X) { return 2 }
+	if 126 in X || 254 in X { return 3 }
+	if !(200 in g) || !(127 in g) { return 4 }
+	if !(200 in h) || !(3 in h) || (128 in h) { return 5 }
+	if !(1 in Y) || !(200 in Y) { return 6 }
+	if 200 in Z || 255 in Z || !(0 in Z) || !(254 in Z) { return 7 }
+	if !C1 || !C2 || !C3 { return 8 }
+	if !(200 in W.s) || (0 in W.s) { return 9 }
+	if !(200 in Arr[0]) || !(3 in Arr[1]) { return 10 }
+	if !(9 in SX) || (9 in SY) || !(0 in SY) || !(8 in SY) { return 11 }
+	if SY != (Small{0, 1, 2, 3, 4, 5, 6, 7, 8}) { return 12 }
+	if !(E.EC in EX) || !(E.ED in EX) || (E.EA in EX) { return 13 }
+	if EY != (ES{.EA, .EB, .EE}) { return 14 }
+	x := X
+	if !(200 in x) { return 15 }
+	return 42
+}'
+
+build_and_run_ssa bit_set_wide_const_ssa 42 'package main
+S :: bit_set[0..<256; [4]u64]
+X :: S{200, 127}
+g: S = X
+main :: proc() -> int {
+	if !(200 in g) || !(127 in g) { return 1 }
+	switch X {
+	case S{200, 127}:
+		return 42
+	case:
+		return 2
+	}
+}'
+
+expect_reject bit_set_wide_const_oob "bit_set element is out of range" 'package main
+S :: bit_set[0..<256; [4]u64]
+X :: S{256}
+main :: proc() {}
+'
+
+expect_reject bit_set_enum_wide_no_backing "more than 128 bits" 'package main
+E :: enum { A = 0, B = 200 }
+S :: bit_set[E]
+main :: proc() {}
+'
+
 # SSE template operands (bound float/#simd parameters and results marshal
 # through XMM/YMM registers): scalar typed-memory forms, packed movaps/addps,
 # pxor zeroing, pinsrb/pextrb, and a VEX vaddps on a 256-bit vector.

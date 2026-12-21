@@ -2532,3 +2532,61 @@ test_call_base_name_is :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// A bit_set constant with an explicit backing type wider than 128 bits
+// may name elements above bit 127 in every constant-required context: a
+// `::` constant, constant operators, and a file-scope global initializer
+// (M8.127). The official compiler accepts all of these.
+@(test)
+test_check_wide_bit_set_constants :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+S :: bit_set[0..<256; [4]u64]
+X :: S{127, 128, 200, 255}
+Y :: X | S{1}
+Z :: ~X
+C :: 200 in X && X == S{127, 128, 200, 255}
+g: S = X
+h: S : {200}
+main :: proc() -> int {
+	if !(200 in X) || !(200 in g) || !(200 in h) || !C { return 1 }
+	return 0
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	testing.expect_value(t, len(diags.items), 0)
+}
+
+// Elements at or beyond the valid range of a wide bit_set are rejected,
+// as is a backing type too small for the range and an enum range wider
+// than 128 bits without a backing type (the official compiler's rules).
+@(test)
+test_check_wide_bit_set_constants_rejected :: proc(t: ^testing.T) {
+	cases := []string{
+		`package main
+S :: bit_set[0..<256; [4]u64]
+X :: S{256}
+main :: proc() {}`, // element past the range
+		`package main
+S :: bit_set[0..<256; u64]
+main :: proc() {}`, // backing smaller than the range
+		`package main
+E :: enum { A = 0, B = 200 }
+S :: bit_set[E]
+main :: proc() {}`, // >128 bits without a backing type
+	}
+	for text in cases {
+		file: source.File
+		defer source.file_destroy(&file)
+		diags: diag.List
+		defer diag.destroy(&diags)
+		program, ok := check_text(&file, text, &diags)
+		defer checked.destroy_program(&program)
+		testing.expectf(t, !ok && len(diags.items) > 0, "wide bit_set case unexpectedly accepted:\n%s", text)
+	}
+}
