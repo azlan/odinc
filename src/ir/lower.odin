@@ -140,6 +140,10 @@ Lowerer :: struct {
 	loops:      [dynamic]Loop_Target,
 	// Active defer statements (compile-time stack, mirroring Proc_Builder's).
 	defers:     [dynamic]^checked.Stmt,
+	// defer_ctx[i] is the address of the context copy captured when
+	// defers[i] was registered (INVALID_VALUE = none): Odin defers run
+	// with the context as of the defer statement.
+	defer_ctx:  [dynamic]Value_ID,
 	// `#branch_location`: position of the branch statement whose defers are
 	// being lowered, read by the branch-location expression.
 	branch_pos:       int,
@@ -221,6 +225,34 @@ Deferred_Call :: struct {
 	args:   []Value_ID,
 }
 
+// capture_context copies the current context slot into a fresh alloca and
+// returns its address (INVALID_VALUE when the procedure has no context
+// local). Deferred statements capture the context at their defer
+// statement, mirroring the reference backend's context stack.
+@(private)
+capture_context :: proc(l: ^Lowerer) -> Value_ID {
+	ca := context_addr(l)
+	if ca == INVALID_VALUE || l.pd.context_local < 0 {
+		return INVALID_VALUE
+	}
+	ty := l.pd.locals[l.pd.context_local].type
+	size := types.size_of(l.tt, ty)
+	if size <= 0 {
+		return INVALID_VALUE
+	}
+	captured := alloca_object(l, ty)
+	blit(&l.b, captured, ca, i64(size))
+	return captured
+}
+
+// register_defer queues a deferred statement together with the context
+// captured at this point.
+@(private)
+register_defer :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
+	append(&l.defers, stmt)
+	append(&l.defer_ctx, capture_context(l))
+}
+
 // register_deferred_call queues a call to `target` with the given argument
 // values at the end of the current scope (an @(deferred_*) call's pairing).
 @(private)
@@ -233,7 +265,7 @@ register_deferred_call :: proc(l: ^Lowerer, target: int, args: []Value_ID) {
 	key := new(checked.Stmt)
 	key.kind = .Defer
 	l.deferred_calls[key] = Deferred_Call{callee = target, args = saved}
-	append(&l.defers, key)
+	register_defer(l, key)
 }
 
 // deferred_call_unsupported reports (and fails the procedure on) a deferred
@@ -468,24 +500,39 @@ lower_deferred_call :: proc(l: ^Lowerer, dc: Deferred_Call) {
 }
 
 @(private)
-lower_defer_stmt :: proc(l: ^Lowerer, d: ^checked.Stmt) {
+lower_defer_stmt :: proc(l: ^Lowerer, d: ^checked.Stmt, ctx: Value_ID = INVALID_VALUE) {
+	// Run the deferred statement with the context captured at its defer
+	// statement, then restore the context in effect at this exit point.
+	ca := context_addr(l)
+	saved: Value_ID = INVALID_VALUE
+	size: i64 = 0
+	if ctx != INVALID_VALUE && ca != INVALID_VALUE && !l.failed && !l.terminated {
+		ty := l.pd.locals[l.pd.context_local].type
+		size = i64(types.size_of(l.tt, ty))
+		if size > 0 {
+			saved = alloca_object(l, ty)
+			blit(&l.b, saved, ca, size)
+			blit(&l.b, ca, ctx, size)
+		}
+	}
 	if dc, is_deferred_call := l.deferred_calls[d]; is_deferred_call {
 		lower_deferred_call(l, dc)
-		return
-	}
-	if d.expr != nil {
+	} else if d.expr != nil {
 		_ = lower_expr(l, d.expr)
-		return
-	}
-	mark := len(l.defers)
-	for s in d.body {
-		if l.failed || l.terminated {
-			break
+	} else {
+		mark := len(l.defers)
+		for s in d.body {
+			if l.failed || l.terminated {
+				break
+			}
+			lower_stmt(l, s)
 		}
-		lower_stmt(l, s)
+		if !l.failed {
+			emit_and_pop_defers(l, mark)
+		}
 	}
-	if !l.failed {
-		emit_and_pop_defers(l, mark)
+	if saved != INVALID_VALUE && !l.failed && !l.terminated {
+		blit(&l.b, ca, saved, size)
 	}
 }
 
@@ -506,7 +553,7 @@ emit_defers_above :: proc(l: ^Lowerer, mark: int, branch_pos: int = -1) {
 		if l.failed {
 			return
 		}
-		lower_defer_stmt(l, l.defers[i])
+		lower_defer_stmt(l, l.defers[i], l.defer_ctx[i])
 	}
 }
 
@@ -518,8 +565,10 @@ emit_and_pop_defers :: proc(l: ^Lowerer, mark: int) {
 		}
 		idx := len(l.defers) - 1
 		d := l.defers[idx]
+		ctx := l.defer_ctx[idx]
 		resize(&l.defers, idx)
-		lower_defer_stmt(l, d)
+		resize(&l.defer_ctx, idx)
+		lower_defer_stmt(l, d, ctx)
 	}
 }
 
@@ -528,6 +577,7 @@ truncate_defers :: proc(l: ^Lowerer, mark: int) {
 	m := max(mark, 0)
 	if len(l.defers) > m {
 		resize(&l.defers, m)
+		resize(&l.defer_ctx, m)
 	}
 }
 
@@ -622,6 +672,7 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 	defer delete(l.local_addr)
 	defer delete(l.loops)
 	defer delete(l.defers)
+	defer delete(l.defer_ctx)
 	defer delete(l.unsupported_seen)
 	l.deferred_calls = make(map[^checked.Stmt]Deferred_Call)
 	defer {
@@ -2345,7 +2396,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		l.terminated = true
 
 	case .Defer:
-		append(&l.defers, stmt)
+		register_defer(l, stmt)
 
 	case .Break, .Continue:
 		if len(l.loops) == 0 {
