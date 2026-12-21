@@ -151,6 +151,8 @@ dump_inst :: proc(buf: ^strings.Builder, fn: ^Function, inst: ^Inst) {
 		fmt.sbprintf(buf, "%s %%%d, %%%d", kind_text(inst.kind), u32(args[0]), u32(args[1]))
 	case .FNeg:
 		fmt.sbprintf(buf, "fneg %%%d", u32(args[0]))
+	case .Sqrt:
+		fmt.sbprintf(buf, "sqrt %%%d", u32(args[0]))
 	case .ICmp:
 		fmt.sbprintf(buf, "icmp %s %%%d, %%%d", pred_text(Cmp_Pred(inst.op)), u32(args[0]), u32(args[1]))
 	case .FCmp:

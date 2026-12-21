@@ -1,6 +1,7 @@
 package ir
 
 import "../types"
+import "core:math"
 
 // Cheap simplification passes for the SSA IR, from docs/qbe_backend_design.md
 // section 5: constant folding and propagation, copy propagation, dead code
@@ -215,6 +216,13 @@ fold_inst :: proc(fn: ^Function, tt: ^types.Table, inst: ^Inst) -> bool {
 			return false
 		}
 		to_const_float(inst, -a)
+		return true
+	case .Sqrt:
+		a, aok := const_float_of(fn, args[0])
+		if !aok {
+			return false
+		}
+		to_const_float(inst, round_to_type(tt, inst.type, math.sqrt(a)))
 		return true
 	case .FCmp:
 		a, aok := const_float_of(fn, args[0])
@@ -478,7 +486,7 @@ Cse_Key :: struct {
 cse_key :: proc(fn: ^Function, inst: ^Inst) -> (Cse_Key, bool) {
 	#partial switch inst.kind {
 	case .Add, .Sub, .Mul, .SDiv, .UDiv, .SRem, .URem, .And, .Or, .Xor, .Shl, .Shr,
-	     .Sar, .Neg, .Not, .FAdd, .FSub, .FMul, .FDiv, .FNeg, .ICmp, .FCmp,
+	     .Sar, .Neg, .Not, .FAdd, .FSub, .FMul, .FDiv, .FNeg, .Sqrt, .ICmp, .FCmp,
 	     .Ext, .Trunc, .Bitcast, .SIToFP, .UIToFP, .FPToSI, .FPToUI, .FPExt, .FPTrunc,
 	     .Field_Ptr, .Elem_Ptr, .Pair_Lo, .Pair_Hi, .Make_Pair, .Select:
 	case:

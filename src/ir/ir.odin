@@ -82,6 +82,7 @@ Inst_Kind :: enum u8 {
 	FMul,
 	FDiv,
 	FNeg,
+	Sqrt, // IEEE square root of the first operand (scalar f32/f64 only)
 
 	// Comparisons.
 	ICmp,

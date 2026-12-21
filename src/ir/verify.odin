@@ -540,6 +540,15 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 		if need_args(errs, ctx, len(args), 1) && arg_type(fn, args[0]) != inst.type {
 			verr(errs, "%s: operand type %d does not match result type %d", ctx, arg_type(fn, args[0]), inst.type)
 		}
+	case .Sqrt:
+		if !need_args(errs, ctx, len(args), 1) { return }
+		k := types.kind_of(tt, inst.type)
+		if k != .F32 && k != .F64 {
+			verr(errs, "%s: result type %s is not f32/f64", ctx, types.name_of(tt, inst.type))
+		}
+		if arg_type(fn, args[0]) != inst.type {
+			verr(errs, "%s: operand type %d does not match result type %d", ctx, arg_type(fn, args[0]), inst.type)
+		}
 	case .ICmp:
 		if !need_args(errs, ctx, len(args), 2) { return }
 		if arg_type(fn, args[0]) != arg_type(fn, args[1]) {

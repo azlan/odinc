@@ -8308,6 +8308,19 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 		}
 		lower_failf(l, "unsupported abs of %s", types.name_of(l.tt, e.type))
 		return INVALID_VALUE
+	case .Sqrt:
+		k := types.kind_of(l.tt, e.type)
+		if k != .F32 && k != .F64 {
+			// Per-lane aggregate sqrt and the f16 conversion round trip stay
+			// with the direct emitter; scalar f32/f64 lowers to Sqrt.
+			lower_failf(l, "sqrt of unsupported type %s", types.name_of(l.tt, e.type))
+			return INVALID_VALUE
+		}
+		x = coerce_operand(l, x, e.type)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return unary(&l.b, .Sqrt, e.type, x)
 	case:
 		lower_failf(l, "unsupported unary operator: %s", e.unary_op)
 		return INVALID_VALUE

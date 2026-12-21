@@ -3,6 +3,7 @@ package ir
 import "../checked"
 import "../types"
 import "core:fmt"
+import "core:math"
 
 // A tiny IR interpreter for the M8.1 subset.
 //
@@ -474,6 +475,8 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return reg_float(it, inst.type, arg(values, args, 0).f / arg(values, args, 1).f), true
 	case .FNeg:
 		return reg_float(it, inst.type, -arg(values, args, 0).f), true
+	case .Sqrt:
+		return reg_float(it, inst.type, math.sqrt(arg(values, args, 0).f)), true
 	case .ICmp:
 		av := arg(values, args, 0)
 		bv := arg(values, args, 1)
