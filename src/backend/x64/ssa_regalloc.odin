@@ -737,14 +737,16 @@ Ra_Seg :: struct {
 	state:      Ra_Seg_State,
 	next:       int, // next segment of the same vreg in time order, -1 at the end
 	remat_imm:    i64, // Remat only: the constant to materialize
-	remat_inst:   int, // >= 0: MIR instruction to re-emit when this segment gets a register
+	remat_inst:   int, // >= 0: MIR instruction to re-emit when this segment gets a register (or, on a loop-split Addr tail, into the head register at the latch, M8.151)
 	crossed_calls: int, // call clobber points inside [start, end)
 	gp_mask:      u16, // registers clobbered by the encoding inside [start, end)
 	xmm_mask:     u16,
 	// loop_split marks the head segment of a split inside a loop the value is
 	// live-in to (ra_loop_split_plan): the head keeps its register up to the
-	// split point, the next segment is the spill slot, and ra_rewrite emits a
-	// slot->register restore move before every unconditional jump from the
+	// split point, the next segment is the spill slot (or, for a
+	// rematerializable Const, a rematerialized tail, M8.151), and ra_rewrite
+	// emits a slot->register restore move - or a re-emitted definition for a
+	// rematerializable value - before every unconditional jump from the
 	// tail segment back to a head-segment block (the latch), so the next
 	// iteration reads the header location again. Conditional tail->head
 	// edges restore on a trampoline block the rewrite appends at the end of
@@ -1762,9 +1764,15 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 				if unsafe_loop {
 					loop_plan = ra_loop_split_plan(fn, &lv, intervals[:], segs[:], seg_head, &use_idx, last_def, victim, segs[si].start, &loop_header_blocks)
 				}
+				// A rematerializable victim approved by the plan splits
+				// with a rematerialized restore at the latch (M8.151):
+				// a Const tail becomes immediates, an Addr tail keeps its
+				// slot but its segment records the defining instruction
+				// for the rewrite to re-emit.
+				loop_remat := loop_plan && intervals[vv].remat != .None
 				can_split := allow_split && (!unsafe_loop || loop_plan)
-				if can_split && ra_split_victim(fn, &segs, seg_last, &slot_list, &alloc, &use_idx, last_def, intervals[:], &lv, victim, segs[si].start) {
-					if loop_plan && seg_last[vv] >= 0 && segs[seg_last[vv]].state == .Spilled {
+				if can_split && ra_split_victim(fn, &segs, seg_last, &slot_list, &alloc, &use_idx, last_def, intervals[:], &lv, victim, segs[si].start, loop_remat) {
+					if loop_plan && seg_last[vv] >= 0 && (segs[seg_last[vv]].state == .Spilled || segs[seg_last[vv]].state == .Remat) {
 						segs[victim].loop_split = true
 						until := 0
 						blocked := make([]bool, nv)
@@ -2019,8 +2027,20 @@ ra_label_blocks :: proc(fn: ^M_Function, lv: ^Ra_Liveness) -> map[u32]int {
 // Declines (the caller then falls back to spilling or keeping the whole
 // segment, exactly as before this plan existed):
 //   - the victim is not the value's first segment;
-//   - the value is rematerializable (its split tail would not be a slot to
-//     restore from). A 2-word value (Pair_Int/Pair_Float) is covered: the
+//   - the value is rematerializable but not the head of its interval (see
+//     the guard below). A rematerializable head (M8.151) is covered: a
+//     Const's tail is the rematerialized segment ra_split_victim already
+//     builds for second splits (every tail use is an immediate), an Addr's
+//     tail is its plain spill slot (its re-emitted definition needs no
+//     per-use register, so no new tail state is required), and in both
+//     cases the latch/trampoline restore re-emits the defining instruction
+//     into the head register instead of loading the slot. Both templates
+//     are operand-free (Mov_Imm carries only `imm`; Alloca/Global_Addr/
+//     Proc_Addr carry only `imm` - a frame offset already laid out, or a
+//     global/procedure index), and ra_remat_kind guarantees exactly one
+//     definition, so re-emission needs no operand to still be live at the
+//     latch and no domination of the latch by the definition. A 2-word
+//     value (Pair_Int/Pair_Float) is covered: the
 //     head keeps both registers, the tail is its 16-byte slot pair
 //     (ra_vreg_bytes), the restore boundary
 //     moves both words (ra_boundary_moves loops over the boundary's word
@@ -2061,7 +2081,16 @@ ra_loop_split_plan :: proc(fn: ^M_Function, lv: ^Ra_Liveness, intervals: []Ra_In
 	}
 	iv := &intervals[v]
 	if iv.remat != .None {
-		return false
+		// Only the interval head may split rematerialized (M8.151): the
+		// head check above pins vi to the first segment, and this pins its
+		// start to the interval start, which is exactly the case where
+		// ra_split_victim's tail is a slot (Addr) or, with loop_remat, the
+		// rematerialized tail (Const) - never a bare rematerialized tail
+		// of an already-split Const, whose head register no longer exists
+		// to restore into.
+		if segs[vi].start != iv.start || iv.remat_inst < 0 {
+			return false
+		}
 	}
 	if segs[vi].loc.kind != .GP && segs[vi].loc.kind != .XMM {
 		return false
@@ -2179,7 +2208,12 @@ ra_tail_dominated :: proc(use_idx: ^Ra_Use_Index, v, lo, hi: int, lv: ^Ra_Livene
 // ra_split_victim cuts the active segment `vi` at position `p`: the head keeps
 // its register for the positions before `p` and the remainder of the range
 // lives in the segment's slot. Constants are rematerialized at every later use
-// instead of being stored.
+// instead of being stored. With `loop_remat` (a loop-carried split approved
+// by ra_loop_split_plan for a rematerializable head, M8.151) the first split
+// of a Const takes that same rematerialized tail - the latch restore
+// re-emits the Mov_Imm into the head register - while an Addr keeps its
+// slot tail and records the defining instruction on it for the same
+// re-emitted restore.
 //
 // The remainder is deliberately not re-queued for a second chance at a
 // register: the tail's short segments then need a restore move at the loop
@@ -2196,10 +2230,14 @@ ra_tail_dominated :: proc(use_idx: ^Ra_Use_Index, v, lo, hi: int, lv: ^Ra_Livene
 // the slot held before - a loop header reached without passing the store is
 // the usual case.
 @(private)
-ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int, slot_list: ^[dynamic]Ra_Slot, alloc: ^M_Alloc, use_idx: ^Ra_Use_Index, last_def: []int, intervals: []Ra_Interval, lv: ^Ra_Liveness, vi: int, p: int) -> bool {
+ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int, slot_list: ^[dynamic]Ra_Slot, alloc: ^M_Alloc, use_idx: ^Ra_Use_Index, last_def: []int, intervals: []Ra_Interval, lv: ^Ra_Liveness, vi: int, p: int, loop_remat := false) -> bool {
 	v := segs[vi].vreg
 	end := segs[vi].end
 	iv := &intervals[v]
+	// A rematerialized tail reads no store: its uses are immediates, so
+	// neither the same-block first-reload check nor the dominance check
+	// below applies to it (loop_remat is the M8.151 first-split case).
+	remat_tail := iv.remat == .Const && (loop_remat || segs[vi].start > iv.start)
 	u := ra_next_use(use_idx, v, p, end)
 	// The boundary store for this split is emitted before instruction p/2,
 	// or right after it when p/2 is a block label (so a jump to the label
@@ -2209,10 +2247,10 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 	// runs in (and wrongly declines the split when a loop header's label
 	// directly follows the latch, where the previous block is the latch).
 	store_block := lv.block_of[p / 2]
-	if u < end && store_block != lv.block_of[u / 2] {
+	if u < end && !remat_tail && store_block != lv.block_of[u / 2] {
 		return false
 	}
-	if u < end && !(iv.remat == .Const && segs[vi].start > iv.start) {
+	if u < end && !remat_tail {
 		ra_build_dominators(lv)
 		if !ra_tail_dominated(use_idx, v, u, end, lv, store_block) {
 			return false
@@ -2236,19 +2274,26 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 		}
 		return true
 	}
-	if iv.remat == .Const && segs[vi].start > iv.start {
+	if remat_tail {
+		// A loop-carried rematerialized tail starts at the split point,
+		// not at the next use: the latch restore is keyed on the tail
+		// covering the latch jump, which may sit before that use in
+		// layout order.
 		ti := len(segs)
 		append(segs, Ra_Seg{
-			vreg = v, start = u, end = end, slot_id = -1, next = -1,
+			vreg = v, start = loop_remat ? p : u, end = end, slot_id = -1, next = -1,
 			state = .Remat, remat_imm = iv.remat_imm, remat_inst = iv.remat_inst,
 		})
 		segs[seg_last[v]].next = ti
 		seg_last[v] = ti
 		return true
 	}
-	// The rest of the range simply lives in the slot.
+	// The rest of the range simply lives in the slot. An Addr tail of a
+	// loop-carried remat split records its defining instruction so the
+	// latch restore re-emits it instead of loading the slot (M8.151); the
+	// slot store at the definition still feeds the tail-region uses.
 	ti := len(segs)
-	append(segs, Ra_Seg{vreg = v, start = p, end = end, slot_id = -1, next = -1, state = .Spilled, remat_inst = -1})
+	append(segs, Ra_Seg{vreg = v, start = p, end = end, slot_id = -1, next = -1, state = .Spilled, remat_inst = loop_remat ? iv.remat_inst : -1})
 	segs[seg_last[v]].next = ti
 	seg_last[v] = ti
 	ra_spill_seg(fn, &segs[ti], slot_list, intervals, lv)
@@ -3237,9 +3282,13 @@ ra_emit_boundaries :: proc(fn: ^M_Function, alloc: ^M_Alloc, out: ^[dynamic]M_In
 	Remat :: struct {
 		inst: int,
 		reg:  u8,
+		kind: M_Loc_Kind,
 	}
-	remats: [4]Remat
-	nremat := 0
+	// Unbounded: a latch may restore several rematerialized loop splits at
+	// one jump (M8.151), and dropping one would leave a header register
+	// unrestored.
+	remats := make([dynamic]Remat, 0, 4)
+	defer delete(remats)
 	first_b := bi^
 	for bi^ < len(boundaries) {
 		b := boundaries[bi^]
@@ -3254,9 +3303,8 @@ ra_emit_boundaries :: proc(fn: ^M_Function, alloc: ^M_Alloc, out: ^[dynamic]M_In
 		}
 		before := len(moves)
 		ra_boundary_moves(fn, &moves, b)
-		if b.remat_inst >= 0 && len(moves) > before && nremat < len(remats) {
-			remats[nremat] = Remat{inst = b.remat_inst, reg = u8(b.to.reg)}
-			nremat += 1
+		if b.remat_inst >= 0 && len(moves) > before {
+			append(&remats, Remat{inst = b.remat_inst, reg = u8(b.to.reg), kind = b.to.kind})
 		}
 		bi^ += 1
 	}
@@ -3300,11 +3348,15 @@ ra_emit_boundaries :: proc(fn: ^M_Function, alloc: ^M_Alloc, out: ^[dynamic]M_In
 		}
 	}
 	delete(resolved)
-	for k in 0 ..< nremat {
-		tmpl := fn.insts[remats[k].inst]
-		tmpl.dst = m_gp(Reg(remats[k].reg))
+	for r in remats {
+		tmpl := fn.insts[r.inst]
+		// The template's bank follows the destination location: a Const
+		// head may be an XMM register (a float constant's Mov_Imm), an
+		// Addr head is always GP.
+		tmpl.dst = r.kind == .XMM ? m_xmm(Xmm(r.reg)) : m_gp(Reg(r.reg))
 		tmpl.a = M_Operand{}
 		tmpl.b = M_Operand{}
+		tmpl.c = M_Operand{}
 		tmpl.par = 0
 		append(out, tmpl)
 	}
@@ -3519,7 +3571,11 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 	// iteration reads the head segment's register at the loop header. Emit a
 	// slot->register restore before every unconditional jump from the tail
 	// segment to a head-segment block (the latch), executed after the phi
-	// copies in that block. A conditional jump from the tail to a
+	// copies in that block. A rematerializable split (M8.151) instead
+	// re-emits its defining instruction into the head register at the same
+	// points: the boundary carries remat_inst (a Const tail has no slot at
+	// all; an Addr tail's slot still feeds its body uses but the restore
+	// ignores it). A conditional jump from the tail to a
 	// head-region block (target before the split point) instead redirects
 	// to a trampoline appended at the end of the rewritten function: the
 	// restore runs there, only on the taken edge, and the fallthrough path
@@ -3559,7 +3615,14 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 					continue
 				}
 				t := alloc.segs[h].next
-				if t < 0 || alloc.segs[t].state != .Spilled || alloc.segs[t].loc.kind != .Slot {
+				// A rematerialized Const tail (M8.151) is a .Remat segment
+				// with no slot; every other loop-split tail is the slot
+				// segment. Its remat_inst (only an Addr loop tail sets it)
+				// selects the re-emitted restore below.
+				if t < 0 || (alloc.segs[t].state != .Spilled && alloc.segs[t].state != .Remat) {
+					continue
+				}
+				if alloc.segs[t].state == .Spilled && alloc.segs[t].loc.kind != .Slot {
 					continue
 				}
 				for &inst, i in fn.insts {
@@ -3575,7 +3638,7 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 					}
 					bd := Ra_Boundary{
 						inst = i, vreg = v, from = alloc.segs[t].loc, to = alloc.segs[h].loc,
-						words = ra_vreg_words(fn, v), type_id = fn.vregs[v].type, remat_inst = -1,
+						words = ra_vreg_words(fn, v), type_id = fn.vregs[v].type, remat_inst = alloc.segs[t].remat_inst,
 						seg = t,
 					}
 					if record_prov {
@@ -3814,6 +3877,21 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 		}
 		delete(resolved)
 		delete(moves)
+		// Rematerialized restores (M8.151) run after the parallel moves,
+		// exactly as in ra_emit_boundaries: the re-emitted definition
+		// writes the head register the moves may still read.
+		for &bd in tr.bounds {
+			if bd.remat_inst < 0 {
+				continue
+			}
+			tmpl := fn.insts[bd.remat_inst]
+			tmpl.dst = bd.to.kind == .XMM ? m_xmm(Xmm(bd.to.reg)) : m_gp(Reg(bd.to.reg))
+			tmpl.a = M_Operand{}
+			tmpl.b = M_Operand{}
+			tmpl.c = M_Operand{}
+			tmpl.par = 0
+			append(&out, tmpl)
+		}
 		append(&out, M_Instr{op = .Jmp, imm = tr.target})
 	}
 	if record_prov {
