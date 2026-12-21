@@ -11380,6 +11380,47 @@ expect_reject poly_type_param_default "A type parameter may not have a default v
 Pair :: struct($T: typeid = int) { a: T }
 main :: proc() {}'
 
+# A written $Name in a return type is rejected at declaration time, even for
+# an uninstantiated template or a name the parameter list declared: the
+# return must use the bare parameter name.
+expect_reject poly_return_dollar_unused "Undeclared polymorphic parameter 'T' in return type" 'package main
+bad :: proc(x: $T) -> $T { return x }
+main :: proc() {}'
+
+expect_reject poly_return_dollar_named "Undeclared polymorphic parameter 'T' in return type" 'package main
+bad :: proc(x: $T) -> (y: $T) { y = x }
+main :: proc() {}'
+
+expect_reject poly_return_dollar_other "Undeclared polymorphic parameter 'U' in return type" 'package main
+bad :: proc($T: typeid, x: T) -> $U { return x }
+main :: proc() {}'
+
+expect_reject poly_return_dollar_inst "Undeclared polymorphic parameter 'T' in return type" 'package main
+f :: proc(x: $T) -> $T { return x }
+main :: proc() { _ = f(1) }'
+
+expect_reject poly_return_dollar_explicit "Undeclared polymorphic parameter 'T' in return type" 'package main
+bad :: proc($T: typeid, x: T) -> $T { return x }
+main :: proc() { _ = bad(int, 1) }'
+
+# The correctly declared forms keep working: bare names in the return type,
+# a $T used only for parameters, and a nested literal naming an enclosing
+# procedure's declared polymorphic parameter with $.
+build_and_run poly_return_bare_name 42 'package main
+bad :: proc($T: typeid, x: T) -> T { return x }
+main :: proc() -> int { return bad(int, 42) }'
+
+build_and_run poly_return_param_only 42 'package main
+bad :: proc(x: $T) -> int { _ = x; return 42 }
+main :: proc() -> int { return bad(1) }'
+
+build_and_run poly_return_nested_enclosing 42 'package main
+outer :: proc($T: typeid, x: T) -> T {
+	inner := proc(y: T) -> $T { return y }
+	return inner(x)
+}
+main :: proc() -> int { return outer(int, 42) }'
+
 build_and_run overflow_intrinsics 42 'package main
 main :: proc() -> int {
     a: i32 = 2000000000
