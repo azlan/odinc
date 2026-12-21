@@ -12058,6 +12058,8 @@ emit_multi_or_return_check :: proc(p: ^Proc_Builder, call: ^checked.Expr, res_of
 		nret = 2
 	} else if call.kind == .Type_Assert {
 		nret = 2
+	} else if call.kind == .Address_Of && call.or_index == 1 {
+		nret = 2
 	} else if call.kind == .Atomic && call.or_index == 6 {
 		nret = 2
 	} else {
@@ -15970,7 +15972,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		{
 			tt := &p.m.program.types
 			left_call := expr.left
-			if left_call.kind != .Call && left_call.kind != .Make && left_call.kind != .New_Alloc && left_call.kind != .Overflow_Op && left_call.kind != .Type_Assert && left_call.kind != .Atomic && left_call.kind != .Append && !(left_call.kind == .Index && left_call.left != nil && types.kind_of(tt, left_call.left.type) == .Map) {
+			if left_call.kind != .Call && left_call.kind != .Make && left_call.kind != .New_Alloc && left_call.kind != .Overflow_Op && left_call.kind != .Type_Assert && left_call.kind != .Atomic && left_call.kind != .Append && !(left_call.kind == .Address_Of && left_call.or_index == 1) && !(left_call.kind == .Index && left_call.left != nil && types.kind_of(tt, left_call.left.type) == .Map) {
 				err_temp_off_b := alloc_temp(p, types.size_of(tt, left_call.type))
 				emit_expr(p, left_call)
 				emit_store_value_at_rbp(p, left_call.type, -i32(err_temp_off_b))
@@ -16043,6 +16045,8 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				nret = 2
 			} else if left_call.kind == .Type_Assert {
 				nret = 1 + left_call.or_index
+			} else if left_call.kind == .Address_Of && left_call.or_index == 1 {
+				nret = 2
 			} else if left_call.kind == .Atomic && left_call.or_index == 6 {
 				nret = 2
 			} else if left_call.kind == .Index && left_call.left != nil && types.kind_of(tt, left_call.left.type) == .Map {
@@ -16158,6 +16162,8 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				nret = 2
 			} else if left_call.kind == .Type_Assert {
 				nret = 1 + left_call.or_index
+			} else if left_call.kind == .Address_Of && left_call.or_index == 1 {
+				nret = 2
 			} else if left_call.kind == .Atomic && left_call.or_index == 6 {
 				nret = 2
 			} else if left_call.kind == .Index && left_call.left != nil && types.kind_of(tt, left_call.left.type) == .Map {

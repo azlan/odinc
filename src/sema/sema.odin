@@ -30137,6 +30137,18 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 		out.pos = e.pos
 		out.left = operand
 		out.type = types.add_pointer(&c.program.types, operand.type)
+		if allow_multi && operand.kind == .Type_Assert {
+			// `&v.(T)` provides (pointer, ok) like `&m[k]` below.
+			out.or_index = 1
+		} else if allow_multi && operand.kind == .Index && operand.left != nil {
+			addr_map_t := operand.left.type
+			if types.kind_of(&c.program.types, addr_map_t) == .Pointer {
+				addr_map_t = types.elem_of(&c.program.types, addr_map_t)
+			}
+			if types.kind_of(&c.program.types, addr_map_t) == .Map {
+				out.or_index = 1
+			}
+		}
 		return out
 
 	case .Deref:
@@ -31996,7 +32008,8 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 			return nil
 		}
 		is_map_index_or := left.kind == .Index && left.left != nil && types.kind_of(&c.program.types, left.left.type) == .Map
-		if is_map_index_or {
+		is_addr_ok_or := left.kind == .Address_Of && left.or_index == 1
+		if is_map_index_or || is_addr_ok_or {
 			// fall through to multi-return handling below
 		} else if left.kind != .Call && left.kind != .Make && left.kind != .New_Alloc && left.kind != .Overflow_Op && left.kind != .Type_Assert && left.kind != .Free && left.kind != .Append && !(left.kind == .Atomic && left.or_index == 6) {
 			if left.type == types.BOOL || is_b8_type(&c.program.types, left.type) {
@@ -32109,7 +32122,8 @@ diag.add(c.diags, e.pos, "'or_return' error type %s is not returned by the enclo
 			return nil
 		}
 		is_map_index_oe := left.kind == .Index && left.left != nil && types.kind_of(&c.program.types, left.left.type) == .Map
-		if !is_map_index_oe && left.kind != .Call && left.kind != .Make && left.kind != .New_Alloc && left.kind != .Overflow_Op && left.kind != .Type_Assert && left.kind != .Append && !(left.kind == .Atomic && left.or_index == 6) {
+		is_addr_ok_oe := left.kind == .Address_Of && left.or_index == 1
+		if !is_map_index_oe && !is_addr_ok_oe && left.kind != .Call && left.kind != .Make && left.kind != .New_Alloc && left.kind != .Overflow_Op && left.kind != .Type_Assert && left.kind != .Append && !(left.kind == .Atomic && left.or_index == 6) {
 			diag.add(c.diags, e.pos, "'or_else' requires a procedure call")
 			return nil
 		}
@@ -39955,6 +39969,11 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 		} else if call_expr_mo.kind == .Type_Assert {
 			callee_field_mo = -2
 			assert_target_mo = call_expr_mo.type
+		} else if call_expr_mo.kind == .Address_Of && call_expr_mo.or_index == 1 {
+			callee_field_mo = -8
+			rt_types_mo = make([]types.ID, 2)
+			rt_types_mo[0] = call_expr_mo.type
+			rt_types_mo[1] = types.BOOL
 		} else if call_expr_mo.kind == .Simd_Deinterleave {
 			callee_field_mo = -10
 		} else if call_expr_mo.kind == .Soa_Unzip {
