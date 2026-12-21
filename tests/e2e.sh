@@ -2773,6 +2773,27 @@ main :: proc() {
 	_ = N
 }'
 
+build_and_run local_const_forward_nested_proc 0 'package main
+
+import "core:os"
+
+main :: proc() {
+	c :: f
+	if c() != 7 { os.exit(1) }
+	f :: proc() -> int { return 7 }
+}'
+
+build_and_run local_const_forward_nested_proc_chain 0 'package main
+
+import "core:os"
+
+main :: proc() {
+	c :: f
+	d :: c
+	if d() != 3 { os.exit(1) }
+	f :: proc() -> int { return 3 }
+}'
+
 expect_reject offset_of_value_const "unknown type 'v' in offset_of" 'package main
 
 S :: struct { a: u8, b: int }

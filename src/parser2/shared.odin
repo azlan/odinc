@@ -1324,6 +1324,26 @@ mangle_nested_decls :: proc(p: ^Helper, body: []^ast.Stmt, snap_consts, snap_str
 		} else {
 			set_decl_name(p, mk.kind, mk.idx, mangled)
 		}
+		// A local constant hoisted to file scope may alias (or otherwise
+		// mention) a procedure declared later in the same body: the alias is
+		// only known after the body is lowered, so rewrite those references
+		// to the hoisted procedure name now.
+		if mk.kind == 1 {
+			cd_pn := &p.nested_consts[mk.idx]
+			if cd_pn.expr != nil {
+				for pse_n in proc_scopes {
+					vis_n := pse_n.scope_key == 0 || pse_n.scope_key == mk.scope_key
+					if !vis_n {
+						for ai_n in mk.anc_off ..< mk.anc_off + mk.anc_len {
+							if anc_pool[ai_n] == pse_n.scope_key { vis_n = true; break }
+						}
+					}
+					if vis_n {
+						rewrite_expr_ref_name(cd_pn.expr, pse_n.orig, pse_n.mangled)
+					}
+				}
+			}
+		}
 	}
 	// A group declared before its member procedures in the same body: at
 	// lowering time the members were not yet in nested_proc_names, so their
