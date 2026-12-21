@@ -17385,7 +17385,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					lea_r64_m64(e, .RCX, .RBP, -i32(src_off))
 					emit_copy_bytes(e, src_size)
 				} else if sk == .F32 || sk == .F64 {
-					emit_store_float_at_reg(e, sk, .RBP, -i32(src_off))
+					// Typed float store: byte-swaps f32be/f64be values
+					// to memory order (the plain float store did not).
+					emit_store_typed_float(p, expr.args[0].type, .RBP, -i32(src_off))
 				} else if sk == .I128 || sk == .U128 {
 					// Pair value: low word in RAX, high word in RDX (see
 					// emit_store_value_at_rbp). Staging only RAX here
