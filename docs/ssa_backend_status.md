@@ -899,7 +899,7 @@ Evidence:
   incremental/cache tests that are direct-only by design plus pre-existing
   SSA miscompiles - and the load-flaky bst timing gate); no new failure.
 
-### M8.113 evidence
+### M8.123 evidence
 
 **Union equality: tag plus the active variant's own deep equality, in both
 backends and in the shared map `key_equal` helper.**
@@ -6187,14 +6187,12 @@ differential is the corpus coverage. Validation: `src/ir` 38/38,
    emitted helper (like the direct emitter's ensure_type_equal helpers) would
    reduce IR size on large programs.
 3. The dynamic type info base unwrap (`type_info_base` of a runtime typeid)
-   is not lowered, but it is unreachable from valid Odin:
-   `runtime.type_info_base` is an ordinary
-   procedure over a `^Type_Info` (the bare builtin name odinc still accepts
-   in user code is an odinc extension the oracle rejects). Everything else
-   on the old list - or-else (all operand forms), runtime type info
-   lookup, `append` growth through the allocator, atomics, `for` over
-   strings, `component`, the C-varargs family and the machine-state
-   builtins - is lowered and covered by SSA e2e cases.
+   is lowered too (M8.119), including the `type_info_base`/`type_info_core`/
+   `typeid_base`/`typeid_core` helpers. Everything on the old list -
+   or-else (all operand forms), runtime type info lookup, `append` growth
+   through the allocator, atomics, `for` over strings, `component`, the
+   C-varargs family and the machine-state builtins - is lowered and covered
+   by SSA e2e cases.
 4. The SSA-built compiler needs about twice the default stack to compile
    itself (segfaults at 8 MB, passes at 16 MB): SSA frames are larger and the
    compiler recurses deeply.
