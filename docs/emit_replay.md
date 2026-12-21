@@ -499,3 +499,60 @@ path that can reach tens of milliseconds for OLS: check is 14 ms there),
 session resume being cheaper than the full check it replaces (534 vs 445 ms
 on OLS today), and the dynamic link (138 ms) which no replay can remove.
 
+## M8.188 (tentative) - comment-insensitive whole-program image cache
+
+Everything above still runs the front end before a replay can be decided: the
+emit entry is validated against the *checked* program, so a comment edit paid
+the check (sema 436 ms on OLS) even though the emitted module - and the linked
+image - were unchanged. The whole-program image cache in `src/driver/cache.odin`
+was keyed by exact source content (main text hash + every imported file's stat),
+so it missed on any edit too.
+
+The manifest now stores, next to each exact value, the *code identity* of the
+main text and of every imported source file (`src/driver/code_identity.odin`):
+the hash of the token stream with comments dropped and whitespace absent. The
+official tokenizer represents significant line breaks as semicolon tokens, so
+equal code identity means the same token sequence and therefore the same AST -
+the edit was comments or whitespace, and the cached image is the image the
+current source would build. Validation tries the exact value first (a stat match
+needs no read) and falls back to the identity:
+
+| input | exact match | identity fallback |
+| --- | --- | --- |
+| main text | content hash | code identity |
+| imported source file | stat | code identity (that file is re-tokenized) |
+| package directory | stat | entry-name listing (an editor's rename-save touches the mtime, not the listing) |
+| `#load` target | stat | none: its bytes are embedded verbatim |
+
+`#load` targets moved from the manifest's source-file list into
+`Manifest_Paths.strict`: no identity path may ever accept a changed data file.
+(They were stat-checked through the same list before; the daemon's dependency
+check stats them from the strict list now.)
+
+An identity hit returns the previously linked image: nothing is checked,
+emitted or linked. `-show-timings` reports it as `cache hit (code identity)`.
+Measured on OLS with two compiler binaries (this tree and its parent ceb8c6e),
+5 interleaved rounds, medians of the `-show-timings` total (directory entry,
+private caches, warm interface cache):
+
+| build | before ms | after ms |
+| --- | ---: | ---: |
+| cold (image entry removed) | 1053.6 | 1066.3 |
+| warm no-op (exact manifest hit) | 9.5 | 9.9 |
+| comment edit in a dependency | 759.8 | **9.4** |
+| one-proc code edit in a dependency | 1076.9 | 1078.1 |
+
+File entry (same setup, 7 interleaved rounds): warm no-op 8.8 -> 8.1,
+comment edit in a dependency 1028.4 -> **8.4**, code edit 1329.7 -> 1378.2,
+cold 1657.3 -> 1752.4.
+
+The code edit is a real edit: its identity differs, so the build does the
+normal work (emit replay and session layers apply, unchanged). Cold builds pay
+two one-time costs that the later builds reuse: the per-file code identities
+written into the manifest (reused for files whose stat is unchanged) and, for
+file entries, the session save's per-package identities (~100 ms on OLS, 57
+packages). Both are flat on every build after that.
+
+Format: manifest v3 (`ODINCM03`); old manifests are ignored, not trusted.
+
+

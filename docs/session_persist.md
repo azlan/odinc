@@ -270,3 +270,63 @@ change.
   spawned from a resumed session emits a binary that differs from a fresh
   build's by a few 16-byte globals (same behavior; pre-existing, reported
   by `tools/incr_stream.py` as a size difference).
+
+## M8.188 (tentative) - comment-insensitive entry identity and unchanged-entry save skip
+
+Two costs remained on a real program (OLS, 5931 procedures) after the
+emission replay work:
+
+1. **Any edit rejected the entry.** The header stored the imported graph's
+   content fingerprint, so a comment edit in a dependency made the session
+   unreachable and the whole program was re-checked. Entry format v4 ends the
+   identity section with one record per loaded package: resolved path, content
+   fingerprint, and the package's *code identity* (token stream of its files,
+   comments dropped and whitespace absent; `src/driver/code_identity.odin`).
+   A record whose content changed is accepted when its code identity still
+   matches; the header's content fingerprint stays as a fast path and may go
+   stale after such a resume (records decide validity, never the header). The
+   entry's own procedure hashes, type-table fingerprint and skeleton hash are
+   still validated exactly as before, and the main file's procedures are still
+   compared body by body, so only a comments/whitespace edit of a dependency
+   can ride the new path.
+
+2. **Every build rewrote the 58 MB entry.** The save now returns early when
+   the previous entry already stores the current identity: every procedure's
+   checked-content hash, the main body hashes, the program counts and the
+   skeleton hash. The payload export (the dominant cost) and the write are
+   skipped; the previous entry read remains. A daemon save has no package
+   graph at hand and keeps the previous package records when the imported
+   graph is unchanged.
+
+Measured on OLS with two compiler binaries (this tree and its parent ceb8c6e),
+file entry, 7 interleaved rounds, private caches, medians of the
+`-show-timings` total:
+
+| build | before ms | after ms |
+| --- | ---: | ---: |
+| cold | 1657.3 | 1752.4 |
+| warm no-op | 8.8 | 8.1 |
+| comment edit in a dependency | 1028.4 | **8.4** |
+| one-proc code edit in a dependency | 1329.7 | 1378.2 |
+
+The comment edit is now answered by the whole-program image cache before the
+session is even consulted (docs/emit_replay.md, M8.188 section): its 1028 ms
+included a full check (sema 443) and a 212 ms session save. Where the image
+cache cannot answer, a comment edit resumes instead: the same edit with the
+image entries removed measured 918 ms (before: ~1050) - the resume's 547 ms
+replaces the 443 ms check, but the 212 ms save is skipped and the emission
+replay reuses the resume's procedure hashes (68 -> 17 ms). The code edit is
+parity within noise: it is rejected by the package identity (one package
+re-tokenized, ~15 ms of entry load) and then does the full work; the save is
+~209 ms on both sides.
+
+The remaining resume cost, measured on the comment edit before the image
+cache answered it: session entry load 26, **session import 449** (the 58 MB
+payload deserialized into checked trees), type table validation 12, procedure
+hashing 48 (shared with the emission replay memo), emit replay load 17. The
+resume is only worth it once `sema.session_import` is cheaper than the check
+it replaces (sema is ~440 ms on OLS): it is the next step, not a solved one.
+What is solved: the save skip (an unchanged entry is not rewritten) and the
+identity records (the foundation for re-checking edited imported procedures
+instead of rejecting them).
+
