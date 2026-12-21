@@ -2452,7 +2452,9 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 		delete(next)
 	}
 	for inst in fn.insts {
-		if inst.op != .Mov && inst.op != .Lea {
+		// Mov/Lea copy an address, Elem_Ptr adds an index to it: the result
+		// still points inside (or one past) the same object.
+		if inst.op != .Mov && inst.op != .Lea && inst.op != .Elem_Ptr {
 			continue
 		}
 		if inst.dst.kind != .VReg || inst.a.kind != .VReg || inst.dst.word != 0 || inst.a.word != 0 {
@@ -2534,27 +2536,32 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 			if !in_class(parent, marked, v) {
 				continue
 			}
+			// A class member as the destination is a definition, not a leak:
+			// whatever the instruction computes is written into a vreg whose
+			// uses are all checked below. (An address moved into a physical
+			// register or a frame slot is the source operand of that move,
+			// and is caught by the Mov rule.)
+			if oi == 0 {
+				continue
+			}
 			safe := false
 			#partial switch inst.op {
-			case .Alloca:
-				safe = oi == 0
 			case .Mov:
 				safe = op.word == 0 &&
 					inst.dst.kind == .VReg && inst.a.kind == .VReg &&
 					inst.dst.word == 0 && inst.a.word == 0 &&
 					ra_alloca_find(parent, int(inst.dst.id)) == ra_alloca_find(parent, int(inst.a.id))
-			case .Lea:
-				if oi == 1 {
-					safe = true
-				} else if oi == 0 && op.word == 0 && inst.a.kind == .VReg {
-					safe = ra_alloca_find(parent, int(inst.dst.id)) == ra_alloca_find(parent, int(inst.a.id))
-				}
-			case .Load:
+			case .Lea, .Elem_Ptr:
+				// The base is read; the result (if any) is in the class.
 				safe = oi == 1
-			case .Store:
+			case .Load, .Store, .Rep_Zero:
 				safe = oi == 1
 			case .Rep_Copy:
 				safe = oi == 1 || oi == 2
+			case .Cmp, .Test:
+				// Reading an address to compare it against another value
+				// (nil checks) does not leak it.
+				safe = true
 			}
 			if !safe {
 				escaped[ra_alloca_find(parent, v)] = true
@@ -2689,7 +2696,30 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 			}
 		}
 	}
-	for c in 0 ..< len(colored) {
+	// Place the most-aligned objects first: each base offset is aligned to the
+	// object's own requirement, so satisfying the strictest requirements while
+	// `used` is still small wastes less padding on the milder ones.
+	order := make([dynamic]int, 0, len(colored))
+	defer delete(order)
+	{
+		placed := make([]bool, len(colored))
+		defer delete(placed)
+		for len(order) < len(colored) {
+			best := 0
+			for it, c in colored {
+				if !placed[c] && it.align > best {
+					best = it.align
+				}
+			}
+			for it, c in colored {
+				if !placed[c] && it.align == best {
+					placed[c] = true
+					append(&order, c)
+				}
+			}
+		}
+	}
+	for c in order {
 		used = align_up_int(used + colored[c].size, colored[c].align)
 		colored[c].start = used // reuse the field as the assigned offset
 	}
