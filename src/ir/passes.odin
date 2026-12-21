@@ -90,6 +90,24 @@ verify_ok :: proc(fn: ^Function, tt: ^types.Table, tag: string) -> bool {
 	return ok
 }
 
+// operands_in_range reports whether every value operand of every instruction
+// names a real value slot. Block targets (stored as Value_IDs) are skipped
+// via is_block_operand, the same predicate the rewriting passes use.
+@(private)
+operands_in_range :: proc(fn: ^Function) -> bool {
+	for &inst in fn.insts {
+		for a, ai in inst_args(fn, &inst) {
+			if is_block_operand(&inst, ai) {
+				continue
+			}
+			if int(a) >= len(fn.values) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // run_passes applies the fixed pipeline to one function. With verify_each the
 // verifier runs before and after every pass (tests and debug runs); production
 // runs it only through ODINC_DEBUG_IR_VERIFY in the driver. ok is false when a pass
@@ -98,7 +116,17 @@ run_passes :: proc(fn: ^Function, tt: ^types.Table, mode: Pass_Mode = .Basic, ve
 	if mode == .Off {
 		return stats, true
 	}
-	if verify_each && !verify_ok(fn, tt, "the pass pipeline's input") {
+	if verify_each {
+		if !verify_ok(fn, tt, "the pass pipeline's input") {
+			return stats, false
+		}
+	} else if !operands_in_range(fn) {
+		// The passes index the value table by operand (uf_find and friends)
+		// and assume operands name real values. A lowering bug that emits
+		// an out-of-range operand (INVALID_VALUE from a failed sub-lowering
+		// that no caller checked) must decline the procedure to the direct
+		// emitter here, never crash the compiler. The full verifier stays
+		// a debug/test aid; this scan is the cheap production subset.
 		return stats, false
 	}
 	promoted, _ := mem2reg(fn, tt)
