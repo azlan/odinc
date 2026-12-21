@@ -14550,6 +14550,12 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		return as_type(l, buf, types.add_pointer(l.tt, dst))
 	}
+	if types.is_quaternion(l.tt, dst) && !types.is_quaternion(l.tt, src) && !types.is_complex(l.tt, src) {
+		// Scalar -> quaternion (M8.181): the converted source is the real
+		// component (stored last), the other three slots zero, as in the
+		// direct emitter (lower_2wordconv.odin).
+		return conv2w_scalar_to_quaternion(l, x, src, dst)
+	}
 	if is_complex32_type(l.tt, dst) && !types.is_complex(l.tt, src) {
 		// Scalar to complex32 (M8.173): the real part is the ordinary half
 		// conversion and the imaginary part is +0. The checker converts
@@ -14572,6 +14578,12 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_failf(l, "conversion involving complex32 (%s -> %s)", types.name_of(l.tt, src), types.name_of(l.tt, dst))
 		return INVALID_VALUE
 	}
+	if types.is_quaternion(l.tt, dst) && types.is_complex(l.tt, src) {
+		// complex64/128 -> quaternion (complex32 was declined above):
+		// [imag, 0, 0, real], the direct emitter's layout
+		// (lower_2wordconv.odin).
+		return conv2w_complex_to_quaternion(l, x, src, dst)
+	}
 	if types.is_complex(l.tt, src) && types.is_complex(l.tt, dst) {
 		// complex32/64/128 differ only in their component types (f16, f32, f64)
 		// and packing: convert component-wise and repack.
@@ -14583,13 +14595,15 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	if types.is_complex(l.tt, dst) {
 		// Numeric -> complex (complex32 is declined by the gate above): the
-		// real component is the converted source and the imaginary one +0,
-		// as the direct emitter stores them. f16 (an integer-class bit
-		// pattern here) and 2-word integer sources are not modelled: the
-		// direct emitter feeds their raw low word to cvtsi2sd, which this
-		// IR cannot mirror, so they keep falling back to it.
+		// real component is the converted source and the imaginary one +0.
+		// An f16 source widens through f32 first (lower_2wordconv.odin).
+		// 2-word integer sources are unreachable (the checker rejects
+		// i128/u128 -> complex in every form), so they keep their guard.
 		sk_c := types.kind_of(l.tt, src)
-		if sk_c != .F16 && !conv128_is_i128(l, src) {
+		if sk_c == .F16 {
+			return conv2w_f16_to_complex(l, x, dst)
+		}
+		if !conv128_is_i128(l, src) {
 			delem := types.elem_of(l.tt, resolve_distinct_type(l.tt, dst))
 			re: Value_ID = INVALID_VALUE
 			if is_float_scalar(sk_c) {
