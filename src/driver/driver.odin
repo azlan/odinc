@@ -1856,6 +1856,15 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 			cache_write_manifest(&cc, manifest_ptr)
 		}
 		if inc_state != nil && !has_skips {
+			// Hand the just-built emission to the daemon: the fork inherits
+			// this module's replay state, so its first request replays the
+			// unchanged procedures instead of emitting all of them again.
+			// The daemon re-validates any cache against the program before
+			// using it (the same validation a persisted entry goes through),
+			// so a stale handoff can only cost a full emission, never bytes.
+			if emit_cache_ptr != nil {
+				inc_state.emit_cache = replay_cache
+			}
 			incremental_spawn_server(inc_state)
 		}
 	}
