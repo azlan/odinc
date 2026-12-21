@@ -7687,9 +7687,9 @@ tail->head edge whose trampoline cannot be placed safely, and tails
    branched algorithms mirrored at IR level), complex32 (9; narrowing the
    blanket guard needs a full value-path audit), intrinsics-wrapper calls
    (6 emitted), 128-bit shifts by 2-word counts (4), atomic RMW operand
-   type in core:thread (3), the alloca builtin (2). The one bst verifier
-   failure (`tracking_allocator_proc` phi operands carry type 15 into
-   type-17 phis) is closed by M8.143 below.
+   type in core:thread (3), the alloca builtin (2; closed by M8.146 below).
+   The one bst verifier failure (`tracking_allocator_proc` phi operands
+   carry type 15 into type-17 phis) is closed by M8.143 below.
 
 ## M8.143 tracking_allocator_proc phi types (15 vs 17) closed
 
@@ -8102,3 +8102,69 @@ Evidence (flock-serialized, `ODINC_NO_CACHE=1`,
   linear/passes, linear/no-passes and spill exits agree, values
   oracle-checked: const 44040/34320/57000, addr 43560/33600/56840 for
   seeds 3/0/7).
+
+## M8.149 the user's intrinsics.alloca lowered (dynamic stack blocks)
+
+**Shape found.** The M8.137 census sites (`scan_duplicate_keys`,
+`unmarshal_struct` in core:encoding/json) are not constant-size: sizes are
+`len(fields)*size_of(string)+1`, `(len(fields)+7)/8+1`, `(using_count+7)/8+1`
+at alignments 8/1. Sema produced a checked `.Alloca` with only `args[0]`
+(the size) - the alignment operand was checked and discarded - and the
+direct emitter rounds the size to 16, subtracts from rsp, and ignores the
+requested alignment entirely.
+
+**Design.** A runtime size becomes the dynamic IR form (`size == -1` with
+the byte count as the single operand; verifier, dump and interpreter
+handle it, mem2reg/GVN/DCE already exclude or handle it safely). A
+constant size up to 1 MiB becomes a static frame slot; larger constants
+take the dynamic form with a constant operand. Sema now keeps the
+alignment expression as `args[1]` (the direct emitter ignores it; checked
+content hashing and inline substitution walk `args` generically). The
+lowering honors a constant power-of-two alignment (minimum 16, matching
+the direct emitter's guarantee) and declines a non-constant or
+non-power-of-two alignment precisely. The encoder lowers rsp by the
+aligned size plus a reserve of the procedure's outgoing-stack area, aligns
+rsp itself, and returns `rsp + reserve` as the block: with rsp lowered,
+the next call stages stack arguments at `[rsp+off]` and the callee reads
+them there, so the reserve keeps that staging (and the callee frame below
+rsp) out of every live block; older blocks' reserves are dead gaps. The
+shared epilogue (`mov rsp, rbp`, or the over-aligned save slot) reclaims
+all blocks at once, exactly like the direct emitter. No stack probing -
+the direct emitter probes nothing either, so a huge sparse alloca faults
+the same way in both backends. Static allocas, the frame layout and
+alloca sharing are untouched for the dynamic form (regalloc skips
+`size < 0` in layout, max-alignment and rematerialization; the machine
+verifier's frame checks skip it too).
+
+Two wrong turns were measured and discarded on the json repro: restoring
+rsp to the frame bottom around stack-argument calls (the callee frame
+then overwrites the dynamic blocks below it) and rbp-relative outgoing
+addressing (the callee still reads stack arguments relative to the
+actual rsp at the call). The reserve formulation is the one that keeps
+both the staging and the callee frame out of the blocks.
+
+**Evidence** (flock-serialized, `ODINC_NO_CACHE=1`):
+
+- Before: a program using const + dynamic + align-32 allocas fell back
+  (`ssa fallback: main (plan)`, `unsupported expression: Alloca`) and the
+  align-32 result was address-dependent (`aligned false` on one run).
+  After: `main` is SSA-emitted under both allocators
+  (`const 1720 dyn 820 aligned true vals 7 8`, matching direct except the
+  alignment, which the direct emitter does not guarantee).
+- A loop-carried dynamic alloca followed by a 10-argument call (stack
+  staging plus a 32-byte by-value aggregate) with the block re-read after
+  every call: exit 42 under both allocators, matching direct; developed
+  against an argument-echo variant that exposed both discarded designs.
+- core:encoding/json unmarshal of a struct: `scan_duplicate_keys` and
+  `unmarshal_struct` are SSA-emitted (no fallback lines under
+  `ODINC_DEBUG_SSA=1`), output identical to direct under both allocators,
+  clean under `ODINC_DEBUG_SSA_VERIFY=1`.
+- Regression coverage in `src/ir/lower_test.odin`: `alloca_scratch`
+  INTERP case (const + two dynamic blocks, one filled through a
+  `#force_no_inline` callee and re-read after a second allocation; the
+  harness pins zero fallbacks), `alloca_dynamic_stack_args_pair` PAIR
+  case (loop dynamic alloca + stack-argument call + Wide aggregate,
+  block re-verified after the call), and `alloca_over_aligned` ALIGN case
+  (32-byte constant and 64-byte dynamic alignment, SSA-only since the
+  direct emitter guarantees only 16).
+- Suites: `src/ir` 45/45, `src/backend/x64` 109/109 (`ODINC_BIN` set).

@@ -3796,6 +3796,49 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// The user's intrinsics.alloca (M8.146): a constant-size scratch
+		// buffer and two runtime-sized ones, one filled through a
+		// #force_no_inline callee and read back after a second allocation
+		// (every block lives to procedure exit). The interp-match harness
+		// also pins zero SSA fallbacks for the whole program. The bare
+		// name is used because the single-file harness check resolves no
+		// imports.
+		"alloca_scratch",
+		`package main
+
+fill :: #force_no_inline proc(p: [^]u8, n: int) {
+	for i in 0 ..< n {
+		p[i] = u8(i + 3)
+	}
+}
+
+main :: proc() -> int {
+	cbuf := ([^]u8)(alloca(24, 16))
+	for i in 0 ..< 24 {
+		cbuf[i] = u8(i)
+	}
+	if cbuf[0] != 0 || cbuf[23] != 23 { return 1 }
+	if uintptr(rawptr(cbuf)) % 16 != 0 { return 5 }
+
+	n := 31
+	dbuf := ([^]u8)(alloca(n))
+	fill(dbuf, n)
+	s := 0
+	for i in 0 ..< n {
+		s += int(dbuf[i])
+	}
+	if s != 558 { return 2 }
+	if uintptr(rawptr(dbuf)) % 16 != 0 { return 6 }
+
+	ebuf := ([^]u8)(alloca(8))
+	fill(ebuf, 8)
+	if dbuf[5] != 8 { return 3 }
+	if ebuf[7] != 10 { return 4 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// 128-bit int <-> float conversions (M8.147): the lowering expands
 		// them to the direct emitter's exact word sequences (guard/sticky
 		// ties-to-even for int -> float, hi/lo reconstruction with
@@ -8919,6 +8962,48 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Dynamic alloca in a loop followed by a call whose arguments do
+		// not all fit in registers (M8.146): the lowered rsp must not
+		// corrupt the outgoing staging or the live alloca block, and each
+		// iteration's block stays readable after the call.
+		"alloca_dynamic_stack_args_pair",
+		`package main
+
+import "base:intrinsics"
+
+Wide :: struct #align(8) { a, b, c, d: u64 }
+
+sum_many :: #force_no_inline proc(a, b, c, d, e, f, g, h: u64, p: Wide, q: u64) -> u64 {
+	return a + b + c + d + e + f + g + h + p.a + p.b + p.c + p.d + q
+}
+
+probe :: #force_no_inline proc(n: int) -> int {
+	total: u64
+	for iter in 0 ..< 3 {
+		buf := ([^]u8)(intrinsics.alloca(n + iter))
+		for i in 0 ..< n + iter {
+			buf[i] = u8(i + iter)
+		}
+		s: u64
+		for i in 0 ..< n + iter {
+			s += u64(buf[i])
+		}
+		total += sum_many(1, 2, 3, 4, 5, 6, 7, 8, Wide{10, 20, 30, 40}, 100)
+		// The block must survive the call byte for byte.
+		for i in 0 ..< n + iter {
+			if buf[i] != u8(i + iter) { return 1 }
+		}
+		total += s
+	}
+	if total != 909 { return 2 }
+	return 42
+}
+
+main :: proc() -> int {
+	return probe(10)
+}`,
+	},
+	{
 		// 128-bit int <-> float conversions (M8.147): the SSA lowering
 		// expands them to the direct emitter's exact sequences, so this
 		// checks exit-code equivalence of the two compiled backends over
@@ -9490,6 +9575,33 @@ many :: #force_no_inline proc(a, b, c, d, e, f, g, h: u64, p: Wide) -> int {
 
 main :: proc() -> int {
 	return many(1, 2, 3, 4, 5, 6, 7, 8, Wide{100, 200, 300, 400})
+}`,
+		false,
+	},
+	{
+		// The user's intrinsics.alloca with alignments beyond 16 (M8.146):
+		// a constant-size block at 32 and a runtime-sized block at 64. The
+		// direct emitter only guarantees 16-byte alignment for alloca, so
+		// this case is SSA-only.
+		"alloca_over_aligned",
+		`package main
+
+import "base:intrinsics"
+
+probe :: #force_no_inline proc(n: u64) -> int {
+	abuf := ([^]u64)(intrinsics.alloca(64, 32))
+	if uintptr(rawptr(abuf)) % 32 != 0 { return 1 }
+	dbuf := ([^]u64)(intrinsics.alloca(int(n) * 8, 64))
+	if uintptr(rawptr(dbuf)) % 64 != 0 { return 2 }
+	abuf[0] = 5
+	dbuf[0] = 6
+	dbuf[3] = 7
+	if abuf[0] != 5 || dbuf[0] != 6 || dbuf[3] != 7 { return 3 }
+	return 42
+}
+
+main :: proc() -> int {
+	return probe(4)
 }`,
 		false,
 	},
