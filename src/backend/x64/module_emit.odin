@@ -270,6 +270,30 @@ Module_Builder :: struct {
 	shared: bool,
 	ti_data_start: int,
 	ti_region: Proc_Emit_Range,
+	// ODINC_DEBUG_EMIT_SIZES bookkeeping: when the variable is set, emission
+	// records where the output bytes go and finish_module prints the
+	// attribution (text by procedure and category, rodata/data by category).
+	dbg_sizes:         bool,
+	dbg_proc_sizes:    [dynamic]Dbg_Proc_Size,
+	dbg_entry_bytes:   int,
+	dbg_bounds_code:   int,
+	dbg_ti_code:       int,
+	dbg_rodata_strs:   int,
+	dbg_globals_data:  int,
+	dbg_globals_rodat: int,
+	dbg_tls_data:      int,
+	dbg_type_count:    int,
+	dbg_needed_count:  int,
+	dbg_ti_table:      int,
+	dbg_ti_fixups:     int,
+}
+
+// One procedure's emitted text size, for ODINC_DEBUG_EMIT_SIZES.
+@(private)
+Dbg_Proc_Size :: struct {
+	name:  string,
+	bytes: int,
+	start: int,
 }
 
 @(private)
@@ -3038,6 +3062,9 @@ rodata_string :: proc(m: ^Module_Builder, bytes: []u8) -> int {
 	}
 	append(&m.rodata, 0)
 	append(&m.rodata, 0)
+	if m.dbg_sizes {
+		m.dbg_rodata_strs += len(bytes) + 2
+	}
 	if m.rodata_strings == nil {
 		m.rodata_strings = make(map[string]int)
 	}
@@ -24265,7 +24292,12 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 		}
 	}
 	ti_struct := ti_suffix(m, "$Type_Info")
+	if m.dbg_sizes {
+		m.dbg_type_count = len(tt.infos)
+		m.dbg_needed_count = len(m.needed_ti_table)
+	}
 	if len(m.ti_table_relocs) > 0 {
+		table_start := len(m.data)
 		table_off := ti_alloc_data(m, len(tt.infos) * 8, 8)
 		for tid_i in 0 ..< len(tt.infos) {
 			off_ti := ti_alloc(m, types.ID(tid_i), ti_struct)
@@ -24278,6 +24310,9 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 			if off_ti >= 0 {
 				ti_put_ptr(m, table_off + tid_i * 8, off_ti)
 			}
+		}
+		if m.dbg_sizes {
+			m.dbg_ti_table = len(m.data) - table_start
 		}
 		for rel_idx in m.ti_table_relocs {
 			m.relocations[rel_idx].addend = i64(table_off) - 4
@@ -24302,11 +24337,15 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 			}
 		}
 	}
+	fix_start := len(m.data)
 	for fix in m.ti_fixups {
 		off := ti_alloc(m, fix.tid, ti_struct)
 		if off >= 0 {
 			m.relocations[fix.reloc_index].addend = i64(off) - 4
 		}
+	}
+	if m.dbg_sizes {
+		m.dbg_ti_fixups = len(m.data) - fix_start
 	}
 }
 
@@ -25006,7 +25045,14 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 }
 
 @(private)
+debug_emit_sizes :: proc() -> bool {
+	v, ok := os.lookup_env("ODINC_DEBUG_EMIT_SIZES", context.temp_allocator)
+	return ok && v != "" && v != "0"
+}
+
+@(private)
 module_builder_init :: proc(m: ^Module_Builder) {
+	m.dbg_sizes = debug_emit_sizes()
 	m.needed_ti_table = make(map[types.ID]bool)
 	m.map_info_fixups = make([dynamic]Data_Reloc_Fixup)
 	m.map_cell_fixups = make([dynamic]Data_Reloc_Fixup)
@@ -25060,6 +25106,7 @@ module_builder_deinit :: proc(m: ^Module_Builder) {
 	delete(m.tls_offsets)
 	delete(m.tls_used)
 	delete(m.relative_calls)
+	delete(m.dbg_proc_sizes)
 }
 
 // emit_module_full emits the module from scratch: entry stub, every reachable
@@ -25167,6 +25214,10 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			shift_amt := u32(bi) if !is_be_global else u32(size - 1 - bi)
 			append(img, u8(bits >> (8 * shift_amt)))
 		}
+	}
+	if m.dbg_sizes {
+		m.dbg_globals_data = len(m.data)
+		m.dbg_globals_rodat = len(m.rodata)
 	}
 
 	// Thread-local globals are not used from .data: each thread gets a block
@@ -25308,6 +25359,9 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 	}
 
 	main_index := -1
+	if m.dbg_sizes {
+		m.dbg_tls_data = len(m.data) - m.dbg_globals_data
+	}
 	for i in 0 ..< proc_count {
 		if program.procs[i].name == "main" {
 			main_index = i
@@ -25436,6 +25490,9 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 	if capture != nil {
 		capture.entry = emit_range(entry_start, len(m.e.code), entry_lens, emit_lens(m))
 	}
+	if m.dbg_sizes {
+		m.dbg_entry_bytes = len(m.e.code) - entry_start
+	}
 
 	for i in 0 ..< proc_count {
 		if !m.reachable[i] {
@@ -25460,6 +25517,7 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			pkg_cache.abort_name = pd_ab.name
 			return
 		}
+		dbg_start := len(m.e.code)
 		if capture != nil {
 			plens := emit_lens(m)
 			tls_before := m.tls_refs
@@ -25472,6 +25530,9 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			}
 		} else {
 			emit_one_proc(m, offsets, i)
+		}
+		if m.dbg_sizes {
+			append(&m.dbg_proc_sizes, Dbg_Proc_Size{name = program.procs[i].name, bytes = len(m.e.code) - dbg_start, start = dbg_start})
 		}
 		if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
 			// Every emitted procedure, direct ones included. Offsets are
@@ -25523,6 +25584,161 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			delete(spans)
 		}
 		capture.helpers_empty = helpers_empty_now(m)
+	}
+}
+
+// debug_report_sizes prints the ODINC_DEBUG_EMIT_SIZES attribution for the
+// module just finished: section totals, text by category, the largest
+// procedures and the per-package text aggregate, rodata and data by category.
+@(private)
+debug_report_sizes :: proc(m: ^Module_Builder) {
+	text := len(m.e.code)
+	rodata := len(m.rodata)
+	data := len(m.data)
+	n := len(m.dbg_proc_sizes)
+	proc_total := 0
+	for s in m.dbg_proc_sizes {
+		proc_total += s.bytes
+	}
+	helpers := text - m.dbg_entry_bytes - m.dbg_bounds_code - m.dbg_ti_code - proc_total
+	fmt.eprintfln("emit sizes: text=%d rodata=%d data=%d", text, rodata, data)
+	fmt.eprintfln("emit sizes: text: entry=%d procs=%d (%d proc(s)) helpers=%d bounds-helper=%d type-info=%d",
+		m.dbg_entry_bytes, proc_total, len(m.dbg_proc_sizes), helpers, m.dbg_bounds_code, m.dbg_ti_code)
+	lazy_data := len(m.data) - m.ti_data_start
+	zero_data := 0
+	for b in m.data {
+		if b == 0 {
+			zero_data += 1
+		}
+	}
+	fmt.eprintfln("emit sizes: data: globals=%d tls=%d lazy(type/map info, static temps)=%d zero-bytes=%d",
+		m.dbg_globals_data, m.dbg_tls_data, lazy_data, zero_data)
+	fmt.eprintfln("emit sizes: rodata: strings=%d globals=%d other=%d",
+		m.dbg_rodata_strs, m.dbg_globals_rodat, rodata - m.dbg_rodata_strs - m.dbg_globals_rodat)
+	// Exact duplicate bodies: identical byte ranges would be mergeable at
+	// link time (identical code folding) if a caller only needs one copy.
+	dup_bytes := 0
+	dup_procs := 0
+	for a in 0 ..< n {
+		sa := m.dbg_proc_sizes[a]
+		if sa.bytes == 0 {
+			continue
+		}
+		for b in a + 1 ..< n {
+			sb := m.dbg_proc_sizes[b]
+			if sb.bytes != sa.bytes {
+				continue
+			}
+			same := true
+			for k in 0 ..< sa.bytes {
+				if m.e.code[sa.start + k] != m.e.code[sb.start + k] {
+					same = false
+					break
+				}
+			}
+			if same {
+				dup_bytes += sa.bytes
+				dup_procs += 1
+				break
+			}
+		}
+	}
+	fmt.eprintfln("emit sizes: duplicate bodies: %d proc(s), %d bytes", dup_procs, dup_bytes)
+	fmt.eprintfln("emit sizes: types: table-count=%d needed=%d type-info-table-data=%d type-info-fixup-data=%d",
+		m.dbg_type_count, m.dbg_needed_count, m.dbg_ti_table, m.dbg_ti_fixups)
+
+	// Largest procedures first.
+	order := make([]int, n, context.temp_allocator)
+	for i in 0 ..< n {
+		order[i] = i
+	}
+	for a in 1 ..< n {
+		v := order[a]
+		b := a
+		for b > 0 && m.dbg_proc_sizes[order[b - 1]].bytes < m.dbg_proc_sizes[v].bytes {
+			order[b] = order[b - 1]
+			b -= 1
+		}
+		order[b] = v
+	}
+	shown := 40
+	if n < shown {
+		shown = n
+	}
+	for k in 0 ..< shown {
+		s := m.dbg_proc_sizes[order[k]]
+		fmt.eprintfln("emit sizes: proc %-8d @%-8d %s", s.bytes, s.start, s.name)
+	}
+	if n > shown {
+		rest := 0
+		for k in shown ..< n {
+			rest += m.dbg_proc_sizes[order[k]].bytes
+		}
+		fmt.eprintfln("emit sizes: proc %-8d (%d smaller proc(s))", rest, n - shown)
+	}
+
+	// Per-package aggregate: the name up to its last dot.
+	agg_keys := make([dynamic]string, 0, 64, context.temp_allocator)
+	agg_bytes := make([dynamic]int, 0, 64, context.temp_allocator)
+	for s in m.dbg_proc_sizes {
+		key := s.name
+		if len(key) > 5 && key[:5] == "__pkg" {
+			// Mangled package-local name: group by the package prefix.
+			for ci in 5 ..< len(key) {
+				if key[ci] == '$' {
+					key = key[:ci]
+					break
+				}
+			}
+		} else {
+			for ci := len(key) - 1; ci >= 0; ci -= 1 {
+				if key[ci] == '.' {
+					key = key[:ci]
+					break
+				}
+			}
+		}
+		found := false
+		for k, ki in agg_keys {
+			if k == key {
+				agg_bytes[ki] += s.bytes
+				found = true
+				break
+			}
+		}
+		if !found {
+			append(&agg_keys, key)
+			append(&agg_bytes, s.bytes)
+		}
+	}
+	an := len(agg_keys)
+	aorder := make([]int, an, context.temp_allocator)
+	for i in 0 ..< an {
+		aorder[i] = i
+	}
+	for a in 1 ..< an {
+		v := aorder[a]
+		b := a
+		for b > 0 && agg_bytes[aorder[b - 1]] < agg_bytes[v] {
+			aorder[b] = aorder[b - 1]
+			b -= 1
+		}
+		aorder[b] = v
+	}
+	ashown := 25
+	if an < ashown {
+		ashown = an
+	}
+	for k in 0 ..< ashown {
+		i := aorder[k]
+		fmt.eprintfln("emit sizes: pkg  %-8d %s", agg_bytes[i], agg_keys[i])
+	}
+	if an > ashown {
+		rest := 0
+		for k in ashown ..< an {
+			rest += agg_bytes[aorder[k]]
+		}
+		fmt.eprintfln("emit sizes: pkg  %-8d (%d smaller package(s))", rest, an - ashown)
 	}
 }
 
@@ -25636,6 +25852,9 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 			patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
 		}
 	}
+	if m.dbg_sizes {
+		m.dbg_bounds_code = len(m.e.code) - helper_offset
+	}
 
 	m.ti_data_start = len(m.data)
 	ti_start := len(m.e.code)
@@ -25643,6 +25862,9 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 	if !replay_type_info(m, cache, ti_start) {
 		emit_type_info_blobs(m)
 		m.ti_region = emit_range(ti_start, len(m.e.code), ti_lens, emit_lens(m))
+	}
+	if m.dbg_sizes {
+		m.dbg_ti_code = len(m.e.code) - ti_start
 	}
 	m.ti_region.data = Span{lo = m.ti_data_start, hi = len(m.data)}
 	emit_finalize_map_fixups(m)
@@ -25714,6 +25936,10 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 		})
 	}
 	symbols = symbols_buf[:]
+
+	if m.dbg_sizes {
+		debug_report_sizes(m)
+	}
 
 	return Emitted_Module{
 		text = text,
