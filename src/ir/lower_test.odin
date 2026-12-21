@@ -4557,6 +4557,82 @@ main :: proc() -> int {
 }`)
 }
 
+// test_map_index_addr_ssa_verify pins the &m[k] address join: the map cell
+// address is computed as a u64 word, so the plain address-of phi and the
+// multi-assign insert-retry select must retag it to ^elem in the incoming
+// block (the core:mem tracking_allocator_proc shape: `Phi: incoming value
+// type 15 does not match phi type 17`, plus the typed-consumer mismatches
+// a rawptr join would leave at the ^int return and the stores). The
+// in-memory harness cannot lower maps (no core:mem helpers), so this builds
+// with the real compiler under both verifiers and requires SSA emission.
+@(test)
+test_map_index_addr_ssa_verify :: proc(t: ^testing.T) {
+	odinc := os.get_env("ODINC_BIN", context.allocator)
+	if odinc == "" {
+		return
+	}
+	defer delete(odinc)
+	if !os.exists(odinc) {
+		return
+	}
+	text := `package main
+get_ptr :: #force_no_inline proc(m: map[int]int, k: int) -> ^int {
+	return &m[k]
+}
+put_two :: #force_no_inline proc(m: map[int]int) -> int {
+	a, b := 10, 20
+	m[1], m[2] = a, b
+	return m[1] + m[2]
+}
+main :: proc() -> int {
+	m: map[int]int
+	m[3] = 30
+	p := get_ptr(m, 3)
+	if p == nil || p^ != 30 { return 1 }
+	if get_ptr(m, 5) != nil { return 2 }
+	if put_two(m) != 30 { return 3 }
+	return 42
+}`
+	base_root, tmp_err := os.temp_directory(context.allocator)
+	if tmp_err != nil {
+		testing.expect(t, false, "no temp directory")
+		return
+	}
+	defer delete(base_root)
+	dir := fmt.aprintf("%s/odinc_mia_%d", base_root, os.get_pid())
+	defer delete(dir)
+	defer os.remove_all(dir)
+	if dir_err := os.make_directory_all(dir); dir_err != nil {
+		testing.expect(t, false, "cannot create temp dir")
+		return
+	}
+	src_path := fmt.aprintf("%s/main.odin", dir)
+	bin_path := fmt.aprintf("%s/main", dir)
+	defer delete(src_path)
+	defer delete(bin_path)
+	if write_err := os.write_entire_file(src_path, transmute([]u8)text); write_err != nil {
+		testing.expect(t, false, "cannot write source")
+		return
+	}
+	args := []string{odinc, "build", src_path, "-o", bin_path, "-backend:ssa", "-no-cache", "-show-timings"}
+	debug_env := []string{"ODINC_DEBUG_SSA=1", "ODINC_DEBUG_SSA_VERIFY=1", "ODINC_DEBUG_IR_VERIFY=1"}
+	exit, out, err_out, ok := run_command_env(args, debug_env)
+	defer delete(out)
+	defer delete(err_out)
+	if !ok || exit != 0 {
+		testing.expectf(t, false, "odinc build -backend:ssa failed (%d): %s", exit, err_out)
+		return
+	}
+	log := string(err_out)
+	for want in ([2]string{"get_ptr", "put_two"}) {
+		testing.expectf(t, ssa_emitted(log, want), "%s was not SSA-emitted", want)
+	}
+	run_exit, run_out, run_err, run_ok := run_command([]string{bin_path})
+	defer delete(run_out)
+	defer delete(run_err)
+	testing.expectf(t, run_ok && run_exit == 42, "program exit %d, want 42", run_exit)
+}
+
 
 // PAIR_CASES are whole programs whose SSA procedures exchange 2-word values
 // (string/slice/any). `main` itself usually falls back to the direct emitter
@@ -6460,6 +6536,27 @@ main :: proc() -> int {
 	m[1] = 3
 	m[2] = 4
 	if swap_two(m) != 403 { return 2 }
+	return 42
+}`,
+	},
+	{
+		// &m[k] as a plain value: the cell address word joins a ^elem phi
+		// (found -> address, missing -> nil). The verifier-emission twin is
+		// test_map_index_addr_ssa_verify.
+		"map_index_addr",
+		`package main
+get_ptr :: #force_no_inline proc(m: map[int]int, k: int) -> ^int {
+	return &m[k]
+}
+main :: proc() -> int {
+	m: map[int]int
+	m[3] = 30
+	p := get_ptr(m, 3)
+	if p == nil || p^ != 30 { return 1 }
+	p^ = 31
+	if m[3] != 31 { return 2 }
+	if get_ptr(m, 5) != nil { return 3 }
+	if 4 not_in m { return 4 }
 	return 42
 }`,
 	},
