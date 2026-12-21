@@ -4634,8 +4634,19 @@ lower_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value
 		return lower_soa_make_impl(l, e, want_err)
 	}
 	if k == .Map {
-		value = lower_make_map(l, len(e.args) > 0 ? e.args[0] : nil, info)
-		return value, want_err ? zero_value(l, err_t) : INVALID_VALUE
+		cap_expr := e.left
+		if cap_expr == nil {
+			cap_expr = e.right
+		}
+		merr: Value_ID
+		value, merr = lower_make_map(l, cap_expr, len(e.args) > 0 ? e.args[0] : nil, info, make_base)
+		if want_err {
+			if merr != INVALID_VALUE {
+				return value, merr
+			}
+			return value, zero_value(l, err_t)
+		}
+		return value, INVALID_VALUE
 	}
 	if !info.available {
 		lower_fail(l, "make without an available context allocator")
@@ -4775,40 +4786,96 @@ lower_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value
 // ({data, len, allocator}) whose allocator fields come from the explicit
 // allocator argument or the context allocator, returned by address. Without
 // an available allocator the header stays zeroed (the direct emitter's
-// behavior too).
+// behavior too). A capacity argument reserves the bucket block through
+// map_reserve_dynamic, mirroring the reference make_map_cap: the map is
+// then non-nil, which nil checks after the make observe. The second
+// result is the reserve error (INVALID_VALUE when there is none).
 @(private)
-lower_make_map :: proc(l: ^Lowerer, alloc_expr: ^checked.Expr, info: Allocator_Info) -> Value_ID {
+lower_make_map :: proc(l: ^Lowerer, cap_expr, alloc_expr: ^checked.Expr, info: Allocator_Info, base_map: types.ID) -> (Value_ID, Value_ID) {
 	tt := l.tt
+	err_v := INVALID_VALUE
 	hdr := alloca_raw(&l.b, 32, 8)
 	mem_zero(&l.b, hdr, 32)
+	cap_v: Value_ID = INVALID_VALUE
+	if cap_expr != nil {
+		cap_v = lower_expr(l, cap_expr)
+		if l.failed {
+			return INVALID_VALUE, INVALID_VALUE
+		}
+		cap_v = convert_value(l, cap_v, cap_expr.type, types.INT)
+	}
 	if !info.available {
-		return hdr
+		return hdr, err_v
 	}
 	proc_v: Value_ID
 	data_v: Value_ID
+	have_ctx := alloc_expr != nil
 	if alloc_expr != nil {
 		av := lower_expr(l, alloc_expr)
 		if l.failed {
-			return INVALID_VALUE
+			return INVALID_VALUE, INVALID_VALUE
 		}
 		if value_class(tt, alloc_expr.type) != .Mem {
 			lower_fail(l, "make of a map with a non-address allocator")
-			return INVALID_VALUE
+			return INVALID_VALUE, INVALID_VALUE
 		}
 		proc_v = load(&l.b, field_ptr(&l.b, av, info.proc_off, types.add_pointer(tt, info.proc_type)), info.proc_type)
 		data_v = load(&l.b, field_ptr(&l.b, av, info.data_off, types.add_pointer(tt, types.RAWPTR)), types.RAWPTR)
 	} else {
 		ctx := context_value(l)
 		if ctx == INVALID_VALUE {
-			return hdr
+			return hdr, err_v
 		}
+		have_ctx = true
 		alloc := field_ptr(&l.b, ctx, info.alloc_field_off, types.add_pointer(tt, info.alloc_type))
 		proc_v = load(&l.b, field_ptr(&l.b, alloc, info.proc_off, types.add_pointer(tt, info.proc_type)), info.proc_type)
 		data_v = load(&l.b, field_ptr(&l.b, alloc, info.data_off, types.add_pointer(tt, types.RAWPTR)), types.RAWPTR)
 	}
 	store(&l.b, field_ptr(&l.b, hdr, 16 + info.proc_off, types.add_pointer(tt, info.proc_type)), proc_v)
 	store(&l.b, field_ptr(&l.b, hdr, 16 + info.data_off, types.add_pointer(tt, types.RAWPTR)), data_v)
-	return hdr
+	if cap_v != INVALID_VALUE && have_ctx {
+		if !l.no_bounds_check {
+			// A negative capacity traps like the reference
+			// make_map_expr_error_loc.
+			zero := const_int(&l.b, types.INT, 0)
+			neg := icmp(&l.b, .Lt, types.BOOL, cap_v, zero)
+			ok_bb := create_block(&l.b)
+			trap_bb := create_block(&l.b)
+			cond_br(&l.b, neg, trap_bb, ok_bb)
+			switch_block(&l.b, trap_bb)
+			trap(&l.b, .Bounds)
+			switch_block(&l.b, ok_bb)
+			l.terminated = false
+		}
+		if reserve_idx := find_proc_by_base(l, "map_reserve_dynamic"); reserve_idx >= 0 {
+			zero := const_int(&l.b, types.INT, 0)
+			nonneg := icmp(&l.b, .Ge, types.BOOL, cap_v, zero)
+			entry_bb := l.b.current
+			call_bb := create_block(&l.b)
+			done_bb := create_block(&l.b)
+			cond_br(&l.b, nonneg, call_bb, done_bb)
+			switch_block(&l.b, call_bb)
+			l.terminated = false
+			loc := typed_temp(l, types.CALLER_LOCATION)
+			mem_zero(&l.b, loc, i64((types.size_of(tt, types.CALLER_LOCATION) + 7) &~ 7))
+			cap_u := convert_value(l, cap_v, types.INT, types.UINT)
+			info_v := map_info(&l.b, types.RAWPTR, base_map)
+			_, ret := call_helper(l, reserve_idx, []Value_ID{hdr, info_v, cap_u, loc})
+			br(&l.b, done_bb)
+			switch_block(&l.b, done_bb)
+			l.terminated = false
+			// Invalid_Argument (3) on the negative path (only
+			// reachable with bounds checks off); the reserve
+			// result on the call path.
+			neg_err := const_int(&l.b, allocator_error_type(tt), 3)
+			if ret != INVALID_VALUE {
+				err_v = phi(&l.b, allocator_error_type(tt), []Value_ID{ret, neg_err}, []Block_ID{call_bb, entry_bb})
+			} else {
+				err_v = neg_err
+			}
+		}
+	}
+	return hdr, err_v
 }
 
 // lower_copy_bytes copies `size` bytes from `src` to `dst` (both rawptr):
@@ -12919,7 +12986,7 @@ lower_map_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_fail(l, "map literal of a non-map type")
 		return INVALID_VALUE
 	}
-	hdr := lower_make_map(l, nil, allocator_info(l))
+	hdr, _ := lower_make_map(l, nil, nil, allocator_info(l), base_map)
 	if l.failed {
 		return INVALID_VALUE
 	}
