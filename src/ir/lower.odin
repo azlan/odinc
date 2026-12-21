@@ -1488,6 +1488,30 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 			}
+		} else if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Simd_Deinterleave {
+			// a, b := simd_deinterleave(x, n): the operand is evaluated once
+			// and every local takes its result slot (fewer locals than
+			// results reads the leading slots, like the direct emitter).
+			deint := stmt.exprs[0]
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				lower_fail(l, "simd_deinterleave or_* initialization")
+				return
+			}
+			if len(stmt.locals) > deint.or_index {
+				lower_failf(l, "simd_deinterleave initialization count mismatch (%d local(s), %d result(s))", len(stmt.locals), deint.or_index)
+				return
+			}
+			for index, i in stmt.locals {
+				local_type := l.pd.locals[index].type
+				v := lower_deinterleave_slot(l, deint, i, local_type)
+				if l.failed {
+					return
+				}
+				store_local_value(l, index, v, local_type)
+				if l.failed {
+					return
+				}
+			}
 		} else if len(stmt.exprs) == len(stmt.locals) {
 			for index, i in stmt.locals {
 				local_type := l.pd.locals[index].type
@@ -2041,6 +2065,40 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 				v := soa_unzip_slot_from(l, base, i, target_type)
+				if l.failed {
+					return
+				}
+				if value_class(l.tt, target_type) == .Mem {
+					blit(&l.b, addr, v, i64(types.size_of(l.tt, target_type)))
+				} else {
+					store(&l.b, addr, v)
+				}
+			}
+			return
+		}
+		if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Simd_Deinterleave {
+			// a, b = simd_deinterleave(x, n): the operand is evaluated once
+			// and every target takes its result slot.
+			deint := stmt.exprs[0]
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				lower_fail(l, "simd_deinterleave or_* assignment")
+				return
+			}
+			if len(addrs) > deint.or_index {
+				lower_failf(l, "simd_deinterleave assignment count mismatch (%d target(s), %d result(s))", len(addrs), deint.or_index)
+				return
+			}
+			for addr, i in addrs {
+				target_type := stmt.lhs_list[i].type
+				if bf_storage[i] != types.INVALID {
+					lower_fail(l, "simd_deinterleave assignment to a bit field")
+					return
+				}
+				if sw_counts[i] > 0 {
+					lower_fail(l, "simd_deinterleave assignment to a multi-lane swizzle")
+					return
+				}
+				v := lower_deinterleave_slot(l, deint, i, target_type)
 				if l.failed {
 					return
 				}
@@ -6081,6 +6139,12 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		// (the direct emitter reads slot 0 of its result buffer).
 		return lower_soa_unzip_slot(l, e, 0, e.type)
 
+	case .Simd_Deinterleave:
+		// A single-value use of a deinterleave (stride 1, or the leading
+		// slot the direct emitter reads from its result buffer) takes
+		// slot 0.
+		return lower_deinterleave_slot(l, e, 0, e.type)
+
 	case .Index:
 		if is_soa_index_expr(l, e) {
 			return lower_soa_index_value(l, e)
@@ -6831,6 +6895,76 @@ simd_value_addr :: proc(l: ^Lowerer, v: Value_ID, type_id: types.ID) -> Value_ID
 	tmp := alloca(&l.b, type_id)
 	store(&l.b, tmp, v)
 	return tmp
+}
+
+// lower_deinterleave_slot lowers result `slot` of `simd_deinterleave(x, n)`
+// (e.or_index == n): output `slot` lane `j` is input lane `slot + j * n`, the
+// direct emitter's emit_deinterleave_multi lane assignment. The operand is
+// evaluated once per statement, snapshotted when it is a memory object, and
+// its address cached (the multi_buffers discipline for spread calls), so a
+// call operand runs exactly once however many slots the statement binds and
+// no slot's store can clobber a later slot's source. Results are built lane
+// by lane in a fresh
+// object, like lower_lane_shuffle: a memory-class result returns the object
+// address, a Vec128 result is loaded back.
+@(private)
+lower_deinterleave_slot :: proc(l: ^Lowerer, e: ^checked.Expr, slot: int, slot_type: types.ID) -> Value_ID {
+	n := e.or_index
+	elem, lanes := simd_elem(l, e.left.type)
+	out_elem, out_lanes := simd_elem(l, slot_type)
+	if elem == types.INVALID || out_elem == types.INVALID {
+		lower_fail(l, "simd_deinterleave of unsupported type")
+		return INVALID_VALUE
+	}
+	if n < 1 || lanes % n != 0 || out_lanes != lanes / n {
+		lower_failf(l, "simd_deinterleave stride %d does not divide %d lanes", n, lanes)
+		return INVALID_VALUE
+	}
+	if slot < 0 || slot >= n {
+		lower_failf(l, "unsupported simd_deinterleave slot %d", slot)
+		return INVALID_VALUE
+	}
+	esz_in := types.size_of(l.tt, elem)
+	esz_out := types.size_of(l.tt, out_elem)
+	if esz_in <= 0 || esz_out <= 0 {
+		lower_fail(l, "simd_deinterleave of unsupported type")
+		return INVALID_VALUE
+	}
+	src, cached := l.multi_buffers[e]
+	if !cached {
+		v := lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		src = simd_value_addr(l, v, e.left.type)
+		if value_class(l.tt, e.left.type) == .Mem {
+			// Snapshot a wide operand: a later slot's store may overwrite
+			// the operand's own storage through an alias, and the direct
+			// emitter's result buffer holds every output before any
+			// store lands.
+			cpy := alloca(&l.b, e.left.type)
+			blit(&l.b, cpy, src, i64(types.size_of(l.tt, e.left.type)))
+			src = cpy
+		}
+		l.multi_buffers[e] = src
+	}
+	buf := alloca(&l.b, slot_type)
+	in_ptr := types.add_pointer(l.tt, elem)
+	out_ptr := types.add_pointer(l.tt, out_elem)
+	for j in 0 ..< out_lanes {
+		lv := load(&l.b, field_ptr(&l.b, src, (slot + j * n) * esz_in, in_ptr), elem)
+		if elem != out_elem {
+			lv = coerce_value_type(l, lv, out_elem)
+			if l.failed {
+				return INVALID_VALUE
+			}
+		}
+		store(&l.b, field_ptr(&l.b, buf, j * esz_out, out_ptr), lv)
+	}
+	if value_class(l.tt, slot_type) == .Mem {
+		return buf
+	}
+	return load(&l.b, buf, slot_type)
 }
 
 // lower_shuffle lowers a whole-vector shuffle (Swizzle or 2-source Shuffle).
@@ -13069,6 +13203,9 @@ lower_multi_result_slot :: proc(l: ^Lowerer, left: ^checked.Expr, or_index: int,
 	}
 	if left.kind == .Soa_Unzip {
 		return lower_soa_unzip_slot(l, left, or_index, slot_type)
+	}
+	if left.kind == .Simd_Deinterleave {
+		return lower_deinterleave_slot(l, left, or_index, slot_type)
 	}
 	if is_multi_call_expr(l, left) {
 		// A spread multi-return call used as a subexpression (call arguments,
