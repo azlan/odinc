@@ -10033,3 +10033,98 @@ bisected this way and now passes its test under SSA-only. `-ssa-passes:off`
 and `-ssa-regalloc:spill` do not change the remaining failure, so it is in
 lowering/selection/encoding, not in the pass pipeline or the linear-scan
 allocator.
+## M8.180 (tentative) Scalar complex64/128 mul/div and rawptr slicing lower natively in SSA
+
+**Outcome.** The two remaining declines from M8.177/M8.178 are closed: scalar
+complex64/128 multiply and divide, and the `slice of unsupported type` in
+`_copy_buffer` (in the current Odin tree it lives in `core:io`; the M8.178
+census saw it under `core:bytes`). The full SSA OLS server build now reports
+zero non-structural declines (below).
+
+### (a) rawptr slicing (`_copy_buffer`)
+
+**Root cause.** `_copy_buffer` builds its staging buffer with
+`buf = intrinsics.alloca(size, 2*align_of(rawptr))[:size]`. odinc's sema types
+`intrinsics.alloca` as `rawptr` (the oracle's is `[^]u8`), so the checked slice
+expression's base is a rawptr. `lower_slice_expr` accepted string, slice,
+dynamic array, array, pointer-to-array and multi-pointer bases only, so the
+whole procedure fell back with `slice of unsupported type`. The direct emitter
+already has a Rawptr arm: an unknown length (the high-bound check uses the
+maximum int) and a stride from the result slice's element type.
+
+**Fix** (`src/ir/lower.odin`, `lower_slice_expr`): a Rawptr base is accepted and
+lowered exactly like the direct emitter's arm (data = the pointer value,
+length = `0x7fff...`, element = `elem_of(result type)`). Regression:
+INTERP case `rawptr_slice` (`probe(p: rawptr, n) -> []byte { s: []byte = p[:n] }`,
+bounds, element access and slicing the result).
+
+**Evidence.** An `io.copy` repro (bytes reader into a bytes buffer): before
+`ssa lower failed: __pkg1$_copy_buffer (slice of unsupported type)`, after
+`ssa emit: __pkg1$_copy_buffer @1814` and the program still exits 5
+(5 bytes copied, no error) under both backends. The full OLS server build
+(`/home/yuzer/code/ols`, `-no-bounds-check -o:speed -backend:ssa`, flocked)
+exits 0 and now reports 3176 SSA-emitted procedures with 339 fallbacks, every
+one of them a structural `unsupported procedure kind` runtime leaf
+(`default_context`, `map_lookup_dynamic`, `new_aligned$N`, foreign/asm
+wrappers); the M8.178 census still listed one `slice of unsupported type` for
+`_copy_buffer`. The binary prints `ols version dev`.
+
+### (b) Scalar complex64/128 multiply and divide
+
+**Root cause.** `lower_binary` handled only Add/Sub for complex64/128. A
+complex128 multiply fell into `sel_pair_mul`, which declines
+`complex multiply`; a complex128 divide fell into the integer pair division
+(`arithmetic on a 2-word value (UDiv: complex128, complex128)`); a complex64
+multiply/divide reached the generic integer ops on the packed word and
+panicked the encoder (`ssa_encode.odin: ssa: invalid GP operand`) instead of
+declining. The direct emitter computed both naively, which diverges from the
+oracle: its division `((ar*br + ai*bi)/d, (ai*br - ar*bi)/d)` overflows to NaN
+whenever the component squares overflow (e.g. `(1e308+1e308i)/(1e308-1e308i)`
+was `NaN+NaNi` vs the oracle's `0+NaNi`) and rounds differently in the last
+place even for ordinary values, and its imaginary product added the two
+products in the opposite order (`(ar*bi) + (ai*br)` vs `(ai*br) + (ar*bi)`),
+which decides the NaN payload when both are NaN.
+
+**Fix** (`src/ir/lower.odin`, `src/backend/x64/module_emit.odin`):
+
+- `lower_complex_binary` decomposes the packed complex64 word / complex128 pair
+  into f32/f64 components (`complex_component`), computes and repacks
+  (`complex_pack`). Multiply is the oracle's `lb_emit_arith` order -
+  `real = a*c - b*d`, `imag = b*c + a*d` - and divide is
+  `lower_complex_div_scaled`, the runtime's Smith formula
+  (`quo_complex64`/`quo_complex128`) with both arms evaluated and selected on
+  `abs(br) >= abs(bi)` (unordered selects the second arm, like the ordered
+  `>=`). `lower_complex32_div_scaled` is generalized to an element type
+  (`lower_complex_div_scaled`, complex32 passes f32) instead of being
+  duplicated.
+- The direct emitter's complex multiply now adds `z + w` with `z = ai*br` as
+  the destination (same payload selection), and its naive division is replaced
+  by `emit_complex_div_scaled`, the same scaled arms in the runtime's source
+  order (branching there; both arms are pure values in SSA).
+
+**Exactness.** A corpus program takes raw bit patterns through
+`#force_no_inline` probes and prints the raw result bits: 13 curated operand
+pairs per size (zeros, signed zeros, infinities, distinct NaN payloads in every
+part, huge and subnormal magnitudes, a zero-component denominator) plus 300
+LCG-random pairs each - 1252 result lines. All three compilers (oracle,
+direct, SSA) print byte-identical output; before the direct-emitter fix 18 of
+the 52 curated lines differed from the oracle. The SSA build of the corpus has
+zero fallbacks for the four probes (`mul64`, `div64`, `mul128`, `div128` all
+`ssa emit`).
+
+**Regression coverage** (`src/ir/lower_test.odin`): PAIR case
+`complex64_128_arith_pair` (26 operand pairs - the curated corpus - asserting
+the oracle's exact bit patterns for the product and the quotient, so a wrong
+formula, operand order or arm shows up as a distinct exit code) and INTERP
+case `complex64_128_arith` (the same formulas through the interpreter,
+including the huge and subnormal divisions the naive formula NaN'd).
+
+**Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
+`-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set): `odin test src/ir` 53/53 and
+`odin test src/backend/x64` 115/115.
+
+**Remaining declines.** Scalar complex64 negation still panics the encoder
+(`-z` on a packed complex64 word reaches the integer Neg path; the direct
+emitter and the oracle negate both components), and complex64 `==`/`!=` still
+declines `comparison of complex64 values` while the direct emitter compares
+components. Both are outside the mul/div shapes of this milestone.
