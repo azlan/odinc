@@ -372,3 +372,38 @@ needing threads, and comfortably inside the 150 ms gate on a loaded box.
 Note on priorities: AGENTS.md records a user decision (2026-12-18) to stop
 perf work on lexer/parser/sema after in-flight rounds. This analysis supplies
 the evidence; acting on it is the user's call.
+
+
+## Outcomes (landed)
+
+Three of the ranked causes were implemented and merged (each with
+byte-identical output binaries and a green suite):
+
+- **Cause #4 (bounds checks)** - `f214db2`, `e8533bc`: `#no_bounds_check` on
+  `check_expr_impl` and six hot leaf helpers. Slice instructions -0.44%
+  (the removed checks were mostly cold branches; smaller than estimated).
+- **Cause #3 (fixed pre-passes)** - `3462f49`, `a7877f8`: package file
+  read+scan parallelized over the existing parse pool, dual fingerprint in
+  one pass, memoized abs-path resolution, `ast_reach` index/seed passes
+  fused, single-probe name registration. Discover wall -25-30% on bst;
+  instructions neutral.
+- **Cause #1 (name-scan fallbacks)** - `bf4c57d`..`061bd29`: declared-base
+  proc/global indexes behind `find_global`/`find_proc_or_runtime`, template
+  scan indexes (nested/candidate/suffix/runtime), sorted group-member
+  snapshot in overload scoring, per-file nested-proc index, shared-state
+  index holders across `Checker` copies. Slice check instructions
+  20.77B -> 7.01B (-66%); bst -4%.
+
+Final merged-tree measurement (`-o:speed` odinc, oracle binary,
+instructions:u via perf stat, `ODINC_NO_CACHE=1`):
+
+| workload | odinc | oracle | ratio |
+| --- | --- | --- | --- |
+| bst check instructions | 454M | 918M | **0.49x** |
+| bst check wall (best of 5) | 116 ms | 103 ms | 1.13x |
+| core:slice check instructions | 6.94B | 5.91B | 1.17x (was 3.28x) |
+
+Remaining known gaps: cause #2 (parallel body checking - the oracle's
+threaded checker is worth ~3.79x wall on slice; odinc slice wall ~2.1s is
+now at parity with the oracle's single-threaded-checker control, 2025ms)
+and cause #5 (speculative re-checking in overload scoring, est. 2-5%).
