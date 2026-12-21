@@ -9550,7 +9550,7 @@ main :: proc() -> int {
 	{
 		// The scalar SSE4.2 crc32 widths, SSSE3 pshufb with a runtime
 		// index vector, and SSE2 cvtsd2ss intrinsics select in SSA
-		// (M8.154): crc32 checks against a bitwise CRC32C reference at
+		// (M8.155): crc32 checks against a bitwise CRC32C reference at
 		// every width and the known "123456789" vector, pshufb against a
 		// byte-wise software shuffle (including 0x80 zeroing), cvtsd2ss
 		// lane-preservation and the low-lane conversion against Odin's
@@ -9668,7 +9668,7 @@ main :: proc() -> int {
 }`,
 	},
 	{
-		// The AES-NI and SHA-NI intrinsics select in SSA (M8.154): each
+		// The AES-NI and SHA-NI intrinsics select in SSA (M8.155): each
 		// instruction against vectors generated from the direct emitter
 		// on fixed operands (both operand orders for sha256rnds2, every
 		// sha1rnds4 func, several aeskeygenassist immediates), plus the

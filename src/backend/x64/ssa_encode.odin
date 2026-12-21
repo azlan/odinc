@@ -949,8 +949,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		} else {
 			xmm = mxmm(.XMM0, .XMM1)
 		}
-	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Pclmulqdq, .Vec_Psadbw, .Vec_Pmaddwd, .Vec_Pmaddubsw:
-	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Pclmulqdq,
+	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Pclmulqdq, .Vec_Psadbw, .Vec_Pmaddwd, .Vec_Pmaddubsw,
 	     .Vec_Aesenc, .Vec_Aesenclast, .Vec_Aesdec, .Vec_Aesdeclast, .Vec_Pshufb,
 	     .Vec_Sha1nexte, .Vec_Sha1msg1, .Vec_Sha1msg2, .Vec_Sha256msg1, .Vec_Sha256msg2,
 	     .Vec_Sha1rnds4, .Vec_Cvtsd2ss:
@@ -1721,8 +1720,7 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		}
 		enc_store_xmm(s, inst.dst, .XMM0, is_f32)
 
-	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Shl, .Vec_Shr, .Vec_Shr_A, .Vec_Pclmulqdq, .Vec_Psadbw, .Vec_Pmaddwd, .Vec_Pmaddubsw:
-	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Shl, .Vec_Shr, .Vec_Shr_A, .Vec_Pclmulqdq,
+	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Shl, .Vec_Shr, .Vec_Shr_A, .Vec_Pclmulqdq, .Vec_Psadbw, .Vec_Pmaddwd, .Vec_Pmaddubsw,
 	     .Vec_Aesenc, .Vec_Aesenclast, .Vec_Aesdec, .Vec_Aesdeclast, .Vec_Pshufb,
 	     .Vec_Sha1nexte, .Vec_Sha1msg1, .Vec_Sha1msg2, .Vec_Sha256msg1, .Vec_Sha256msg2,
 	     .Vec_Sha1rnds4, .Vec_Cvtsd2ss:
