@@ -9433,3 +9433,78 @@ oracle, direct and SSA (all exit 42-equivalent).
 ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set to
 the rebuilt binary): `odin test src/ir` 49/49 and
 `odin test src/backend/x64` 115/115.
+## M8.169 SSA BE bit-set images: array-backed loads/stores, wide sets, stack params
+
+Follow-up to M8.162 (SSA endian stores) and the direct BE bit-set
+load fix (303d0f4). Root cause: global/TLS images were already
+correct in SSA builds - both backends share `emit_module_full`'s
+permute - but SSA typed loads/stores keyed the byte swap off
+`effective_endian`, which is zero for array-backed BE bit sets (the
+BE flag lives on the array element type, not the array):
+
+- word sets (ssa_encode): the swap was a no-op, so stores wrote
+  host-order bytes and loads read the BE image little-endianly.
+- pair sets (ssa_select): 9..15-byte sets never swapped; 16-byte
+  sets swapped only for scalar backings.
+- wide memory sets (lower): literals were built at LE byte offsets
+  and membership read byte `idx/8`, so SSA-stored objects were
+  host-order (self-consistent) while membership on BE-image
+  globals (struct/array fields, hand-built buffers) was all-false
+  - coincidentally the oracle's own array-backed membership quirk.
+- stack parameters: a scalar BE word argument was swapped by the
+  caller's Store_Stack but loaded raw by both callee prologues;
+  pair stack words travelled host-order on both sides (consistent
+  SSA-to-SSA, wrong against a direct-emitted counterpart).
+
+Fix: a layout-aware per-element chunk swap (`bitset_be_elem_size`:
+scalar backing swaps the whole value, array backing swaps each
+element) at every typed boundary - encode word load/store/stack
+store (`enc_bitset_word_swap`; the address is reloaded after the
+swap because it clobbers R10/R11, and BE bit-set loads/stores now
+take MASK_ALL scratch), select pair load/store and stack-arg
+staging (MIR Bswap for 8-byte elements, shift/and/or for 2/4-byte;
+the load range mask now runs after the swap), both prologues'
+stack-parameter loads (linear and spill; register parameters
+arrive host-order and are unchanged), and the lowering's wide-set
+literal/membership byte offsets (mirrored within the element) +
+permuted complement named mask. Word-wise wide binary/eq/subset
+ops are permutation-invariant and unchanged. The interpreter
+chunk-swaps typed loads/stores and permutes global aggregate
+images to the BE layout at init (it previously copied sema's LE
+logical image).
+
+One deliberate divergence from the direct emitter's helper: the
+SSA chunk swap clears each chunk before OR-ing the swapped bytes
+back, including a full-width chunk, where
+`emit_bitset_swap_chunks` ORs the swap into the unmodified
+register. The direct emitter therefore corrupts 8-byte scalar-BE
+words and [2]u64be pair words with host|BE duplicates on
+store/load round trips (its BS8BE equality answers false; oracle
+and SSA answer true, with clean BE raw bytes matching the
+oracle). That direct bug is untouched here (out of scope); the
+PAIR case excludes the affected equality/raw-local assertions.
+
+Evidence (minimized repros, direct vs SSA byte dumps via
+transmute): before, array-backed globals had correct raw images
+but all-false membership, and SSA stores to locals/globals wrote
+host-order bytes (e.g. wide local `01 02 00 ...` vs direct
+`00 00 ... 02 01`); after, direct and SSA outputs are identical
+except the direct full-width-chunk shapes above, where SSA
+matches the oracle. Scalar BE globals, struct/array/union fields,
+distinct sets, TLS assignments, wide complements and stack-passed
+parameters (word/pair/wide) all agree.
+
+Residuals (pre-existing, untouched): atomic RMW/CAS on BE bit
+sets still operate on the raw memory image with host operands in
+both backends (the oracle rejects BE atomic RMW outright; odinc's
+sema rejects only the array-backed forms), and wide memory-class
+`unaligned_store` staging is unreliable in the direct emitter
+(also for LE sets).
+
+Tests: PAIR case `be_bitset_globals` and interp-only
+`test_interp_be_bitset_globals` in src/ir/lower_test.odin.
+Suites under flock (`ODIN_ROOT=/home/$USER/code/Odin
+ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN`
+set): `odin test src/ir` 50/50 and `odin test src/backend/x64`
+114/114, PAIR differential at full width (linear/spill x
+passes/off).
