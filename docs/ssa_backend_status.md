@@ -8347,3 +8347,91 @@ family: runtime-imm8 pclmulqdq (128 and 256 forms, precise declines,
 direct 128-bit dispatch by fallback), `pclmulqdq.512`, the `mpsadbw`
 forms, and lifting the CPUID AVX2 mask only when the rest of the AVX2
 intrinsic surface is lowered.
+
+## M8.154 full OLS build under -backend:ssa: crash fixed, build completes
+
+**Outcome.** A full build of OLS (`/home/yuzer/code/ols/src/main.odin`,
+`-collection:src=/home/yuzer/code/ols/src -no-bounds-check -o:speed
+-define:VERSION=dev -backend:ssa`, `ODINC_NO_CACHE=1`, `ODINC_DEBUG_SSA=1`)
+now completes: exit 0 in 6.1 s wall, max RSS 3,085,344 KB (~3.1 GB, well
+under the 8 GB stop line), binary 8,764,240 bytes. It prints
+`ols version dev` for `version` and emits the `Starting Odin Language
+Server dev` logMessage on stdin, like the direct build. Before the fix
+the same build died after ~3.4 s with exit 132 (bounds trap):
+`src/ir/simplify.odin(375:13) Bounds check failed: 4294967295 is out of
+range 0..<148` — `uf_find` in copy propagation, indexing the union-find
+parent by `INVALID_VALUE`. The failing procedure was
+`__pkg41$collect_fake_methods$file11` (OLS `server/collector.odin`).
+
+**Root cause.** `lower_or_expr` had no map-Index case. For
+`sym := pkg.symbols[name] or_continue` (a memory-class map value used for
+its value) the generic tail evaluated the guarded-load phi, checked *the
+value itself* as an aggregate error (proceed iff its first two words are
+zero — the wrong condition, inverted for found entries and taken for
+missing keys), and returned `INVALID_VALUE`. The Init_Locals generic path
+then blitted the local from that invalid operand
+(`blit %10, %4294967295, 520` in the verifier dump). The same
+return-INVALID pattern sat in the single-result-call and generic tails
+for any or_* used for its value.
+
+**Fix** (`src/ir/lower.odin`, `lower_or_expr`): a map-Index case mirroring
+`lower_or_else` (one lookup, `lower_or_check` on the found flag, payload
+address for memory-class values / a load otherwise), and the
+single-result-call and generic tails now return the evaluated value when
+the or_* expression has a value type. No direct-emitter or
+`module_emit.odin` change; OLS sources untouched (read-only input).
+
+**Safety net** (`src/ir/passes.odin`): `run_passes` now scans operand
+ranges (`operands_in_range`) before mem2reg when `verify_each` is off and
+declines the procedure (`IR passes produced invalid IR` -> direct
+fallback) if any non-block operand is out of range. The passes index the
+value table by operand throughout; an unchecked sub-lowering failure must
+fall back, never crash the compiler. OLS counts are identical with the
+guard (3127 emitted / 388 fallback both runs), so it has no false
+positives on this program; the full verifier stays a debug/test aid.
+
+**Minimized repro evidence.** A small program with the OLS shape
+(`sym := pkg.symbols[name] or_continue` into a 360-byte struct local,
+then `#partial switch _ in sym.value` passing `sym` by value): before,
+`-backend:ssa` exits 132 at `simplify.odin(375)` (`0..<103`) and, under
+`ODINC_DEBUG_IR_VERIFY=1`, reports `blit %7, %4294967295, 360` at the
+pipeline input; after, it builds and SSA-emits `collect` in both modes
+and prints 198, identical to the direct emitter and the oracle. New
+corpus coverage: PAIR case `map_index_or_continue_value` (memory-class
+and scalar `m[k] or_continue` values, missing keys skipped).
+
+**OLS fallback census (M8.137 method).** Plan attempts 5931 procedures;
+1828 failed lowering, 1 failed selection. Emitted instances: 3515, of
+which 3127 SSA-emitted (89.0%) and 388 direct fallbacks, joined to their
+own plan-failure reason:
+
+| fallback reason (emitted-joined) | count | example procs |
+| --- | --- | --- |
+| `unsupported procedure kind` (lower gate: foreign/asm/stub/builtin-wrapper runtime leaves) | 339 | `default_context`, `map_lookup_dynamic`, `new_aligned$N` specializations |
+| `unsupported multi-result expression` | 22 | `_reader_proc`, `resolve_hover_information`, `_marshal_into_encoder` |
+| `unsupported expression: Unaligned_Store` | 7 | `_encode_u16_exact`, `_encode_u32_exact`, `_encode_f16` |
+| no own failure (call-graph/context demotion) | 5 | `get_args$file21`, `tag_register_type` |
+| `multi-return assignment type mismatch` | 3 | `_encode_bytes`, `decode` |
+| `comparison of map[..].. values` | 3 | `get_full_symbol_from_selector`, `unmarshal` |
+| `complex32 component access` | 2 | `marshal_to_writer` |
+| `unsupported expression: Alloca` | 2 | `scan_duplicate_keys`, `unmarshal_struct` |
+| singles: `slice of unsupported type`, `unsupported global '__pkg17$environ'`, selection `comparison of unsupported type`, `unsupported lvalue: Type_Assert`, `multi-return value type mismatch (Type_Info_Of)` | 1 each | `_copy_buffer`, `export_cstring_environment`, `_maybe_destroy_default_temp_allocator`, `resolve_poly_union`, `unmarshal_array_storage` |
+
+**Remaining verifier-invalid inputs (not crashes).** With
+`ODINC_DEBUG_IR_VERIFY=1` the OLS build still completes (3123 emitted);
+4 procedures are verifier-invalid at pipeline input, all type-only
+mismatches that emit fine in production (pointer-width compatible) and
+decline precisely under verify: `visit_function` (Load result type),
+`parse_file` (Phi incoming type), `float_of_size` (Ret `rawptr` vs
+`^Type_Info`), `internal_int_bitfield_extract` (Phi incoming type).
+Pre-fix there were 7 — the three `INVALID_VALUE` blit procedures
+(`collect_fake_methods`, `add_variable_type_hints`, `get_local`) are
+fixed by the or_* change. The type-only four are left as-is: no crash,
+correct emission, and declining them in production would need the full
+verifier on the hot path.
+
+Suites under flock (`ODIN_ROOT=/home/yuzer/code/Odin ODINC_NO_CACHE=1`,
+`-define:ODIN_TEST_THREADS=2`): after `./build.sh` (exit 0, binary
+renewed), `odin test src/ir` with `ODINC_BIN=$PWD/bin/odinc` 46/46
+(16.6 s, including the new PAIR case in all SSA configurations);
+`odin test src/backend/x64` 111/111.
