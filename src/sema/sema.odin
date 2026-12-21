@@ -13048,6 +13048,72 @@ infer_poly_from_untyped_literal :: proc(c: ^Checker, tmpl: ^Generic_Template, te
 	return true, true
 }
 
+// Speculative argument re-check memo for one call resolution.
+//
+// Call resolution checks the same argument expression repeatedly: once per
+// template candidate in the polymorphic-trial loop (with that candidate's
+// resolved parameter type, or INVALID for a polymorphic parameter, as the
+// expected type), again for brace-literal and generic-procedure arguments
+// during overload scoring, and again across the probe/trial/scoring phases
+// of the same call. Within one check_expr_impl frame for a call node the
+// inputs that determine an argument check are exactly the ones in the key:
+// the argument AST node, the expected type installed before the check, and
+// the allow_multi flag. The frame's scopes and procedure locals and the
+// substitution stacks are unchanged while a call is resolved (every push is
+// balanced by a resize at the sites below), type and procedure tables only
+// grow by appends (specializations) during resolution, and a result that
+// checked successfully once therefore checks to the same tree again - the
+// same monotonicity the initial argument check already relies on when its
+// result is reused for every overload candidate.
+//
+// Only successful checks are memoized: a failed check is always re-run, so
+// its diagnostics (and any state it registers on the way to failing) are
+// reproduced exactly. On a hit no diagnostics are produced, which matches
+// the miss path at every wired site: each site discards the speculative
+// diagnostics of its check (resizes to a saved length), except a successful
+// template trial, whose checks emit none.
+//
+// Hits hand out the one stored node itself, so every consumer at the wired
+// sites must treat it as read-only - and they do: trial inference and
+// overload scoring only read argument nodes (types, kinds, literal values,
+// callee/local indices), arg_compat_score's single in-place tweak (the
+// element type of a #ref local) is restored before it returns, and the one
+// coercion of a trial argument (the literal-to-bound probe in template
+// inference) coerces a clone instead. Nodes handed out here are never
+// retained into the output: after resolution the winning call's arguments
+// are re-checked from the AST against the chosen callee, and discarded
+// speculative nodes die with the frame. That is also why sharing is safe
+// across the probe/trial/scoring phases of this one call.
+//
+// The memo is a plain stack-local list in the call frame, never shared
+// across Checker copies or nested call frames, and is discarded when the
+// call node finishes resolving, so results are never reused across
+// procedure instantiations whose locals may have different types.
+@(private)
+Score_Memo_Entry :: struct {
+	arg:      ^ast.Expr,
+	expected: types.ID,
+	multi:    bool,
+	node:     ^checked.Expr,
+}
+
+@(private)
+score_memo_check :: proc(c: ^Checker, memo: ^[dynamic]Score_Memo_Entry, arg: ^ast.Expr, expected: types.ID, multi: bool) -> ^checked.Expr {
+	for ent in memo^ {
+		if ent.arg == arg && ent.expected == expected && ent.multi == multi {
+			return ent.node
+		}
+	}
+	saved_exp := c.expected_type
+	c.expected_type = expected
+	out := check_expr_impl(c, arg, false, multi)
+	c.expected_type = saved_exp
+	if out != nil {
+		append_fast(memo, Score_Memo_Entry{arg = arg, expected = expected, multi = multi, node = out})
+	}
+	return out
+}
+
 // adapt_generic_proc_arg re-checks a generic procedure argument against an
 // expected procedure type, returning the specialized expression (or nil when
 // the argument is not a generic procedure name or the check fails). A
@@ -13055,7 +13121,7 @@ infer_poly_from_untyped_literal :: proc(c: ^Checker, tmpl: ^Generic_Template, te
 // materialized with its default bounds; overload scoring and generic-call
 // inference need it adapted to the candidate's parameter type instead.
 @(private)
-adapt_generic_proc_arg :: proc(c: ^Checker, arg: ^ast.Expr, want: types.ID) -> ^checked.Expr {
+adapt_generic_proc_arg :: proc(c: ^Checker, memo: ^[dynamic]Score_Memo_Entry, arg: ^ast.Expr, want: types.ID) -> ^checked.Expr {
 	if arg == nil || arg.kind != .Ident {
 		return nil
 	}
@@ -13075,10 +13141,7 @@ adapt_generic_proc_arg :: proc(c: ^Checker, arg: ^ast.Expr, want: types.ID) -> ^
 		return nil
 	}
 	saved_nd := len(c.diags.items)
-	saved_exp := c.expected_type
-	c.expected_type = want
-	out := check_expr(c, arg, false)
-	c.expected_type = saved_exp
+	out := score_memo_check(c, memo, arg, want, false)
 	resize(&c.diags.items, saved_nd)
 	return out
 }
@@ -31550,6 +31613,11 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 		}
 		callee_index := -1
 		generic_resolved := false
+		// Memoized speculative argument checks for resolving this call
+		// (see score_memo_check). Frame-local: nested calls in arguments
+		// get their own memo in their own frame.
+		score_memo: [dynamic]Score_Memo_Entry
+		defer delete(score_memo)
 		spread_member_fixed := false
 		// A spread call to a proc group selects the unique variadic member
 		// (with no fixed parameters) whose element type matches the spread.
@@ -31721,7 +31789,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						defer delete(probe_orig_ex)
 						probe_ok_ex := true
 						for pa_ex, pai_ex in e.args {
-							ca_ex := check_expr_impl(c, pa_ex, false, true)
+							ca_ex := score_memo_check(c, &score_memo, pa_ex, c.expected_type, true)
 							if ca_ex == nil { probe_ok_ex = false; break }
 							named_pa := pai_ex < len(e.arg_names) && e.arg_names[pai_ex] != ""
 							if ca_ex.kind == .Call && call_return_count(c, ca_ex) > 1 && !named_pa {
@@ -31789,7 +31857,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 											// bounds without an expected type;
 											// adapt it to this member like the
 											// overload scoring does.
-											adapted_ex := adapt_generic_proc_arg(c, e.args[probe_orig_ex[ai_ex]], want_ex)
+											adapted_ex := adapt_generic_proc_arg(c, &score_memo, e.args[probe_orig_ex[ai_ex]], want_ex)
 											if adapted_ex != nil {
 												sc_ex = arg_compat_score(c, adapted_ex, want_ex)
 												// The re-check may have instantiated a
@@ -32065,7 +32133,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							if j < len(arg_expected_gt) {
 								c.expected_type = arg_expected_gt[j]
 							}
-							hint_e := check_expr(c, e.args[j], false)
+							hint_e := score_memo_check(c, &score_memo, e.args[j], c.expected_type, false)
 							c.expected_type = saved_exp_h
 							resize(&c.diags.items, saved_nd_h)
 							if hint_e != nil && types.is_enum(&c.program.types, hint_e.type) {
@@ -32077,7 +32145,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						}
 					}
 					if a.kind == .Spread {
-						inner_spread := check_expr(c, a.left, false)
+						inner_spread := score_memo_check(c, &score_memo, a.left, c.expected_type, false)
 						if inner_spread != nil {
 							sp_node := new_expr(c)
 							sp_node.kind = .Spread
@@ -32092,9 +32160,9 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						saved_exp_gt := c.expected_type
 						if i < len(arg_expected_gt) { c.expected_type = arg_expected_gt[i] }
 						if eff_args_gs > len(e.args) {
-							ca = check_expr_impl(c, a, false, true)
+							ca = score_memo_check(c, &score_memo, a, c.expected_type, true)
 						} else {
-							ca = check_expr(c, a, false)
+							ca = score_memo_check(c, &score_memo, a, c.expected_type, false)
 						}
 						c.expected_type = saved_exp_gt
 					}
@@ -32554,7 +32622,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								resize(&c.program.types.subst_names, saved_sn_pc)
 								resize(&c.program.types.subst_ids, saved_si_pc)
 								if want_pc_ok {
-									if adapted_pc := adapt_generic_proc_arg(c, sorted_raw_args[arg_cursor], want_pc); adapted_pc != nil {
+									if adapted_pc := adapt_generic_proc_arg(c, &score_memo, sorted_raw_args[arg_cursor], want_pc); adapted_pc != nil {
 										if infer_poly_from_type(c, tmpl, param.type_expr, adapted_pc.type, bounds, &int_bounds, &string_bounds) {
 											aval_pc = adapted_pc
 											infer_pc_ok = true
@@ -32987,7 +33055,14 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 									saved_nd_lit := len(c.diags.items)
 									for pn_lit2, pi_lit2 in tmpl.poly_names {
 										if bounds[pi_lit2] != types.INVALID && type_expr_uses_poly(param.type_expr, []string{pn_lit2}) {
-											if coerce_expr(c, checked_args[arg_cursor], bounds[pi_lit2]) {
+											// Coerce a clone: the trial argument may be
+											// the shared memo node (score_memo_check),
+											// and coercion retags in place. The original
+											// node's retag was never read again in this
+											// trial (arg_cursor advances past it), so
+											// probing a clone is unobservable here.
+											probe_lit := clone_expr(c, checked_args[arg_cursor])
+											if coerce_expr(c, probe_lit, bounds[pi_lit2]) {
 												lit_kind_ok = true
 												break
 											}
@@ -33150,7 +33225,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							sc_ex = 0
 						}
 						if sc_ex != 0 {
-							if adapted_ex := adapt_generic_proc_arg(c, sorted_raw_args[slot_ex], resolved_ex); adapted_ex != nil {
+							if adapted_ex := adapt_generic_proc_arg(c, &score_memo, sorted_raw_args[slot_ex], resolved_ex); adapted_ex != nil {
 								sc_ex = arg_compat_score(c, adapted_ex, resolved_ex)
 							}
 						}
@@ -33405,7 +33480,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						saved_exp_try := c.expected_type
 						convert_brace_literal(c, a, want_arg)
 						c.expected_type = want_arg
-						ca_try := check_expr(c, a, false)
+						ca_try := score_memo_check(c, &score_memo, a, c.expected_type, false)
 						c.expected_type = saved_exp_try
 						a.kind = saved_kind_arg
 						if inner_arg != nil {
@@ -33672,7 +33747,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							saved_nd_pp := len(c.diags.items)
 							saved_exp_pp := c.expected_type
 							c.expected_type = want_arg
-							rechecked_pp := check_expr(c, e.args[i], false)
+							rechecked_pp := score_memo_check(c, &score_memo, e.args[i], c.expected_type, false)
 							c.expected_type = saved_exp_pp
 							if rechecked_pp != nil {
 								sc_pp := arg_compat_score(c, rechecked_pp, want_arg)
@@ -33710,7 +33785,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						}
 						convert_brace_literal(c, e.args[i], want_arg)
 						c.expected_type = want_arg
-						rechecked_rc := check_expr(c, e.args[i], false)
+						rechecked_rc := score_memo_check(c, &score_memo, e.args[i], c.expected_type, false)
 						c.expected_type = saved_exp_rc
 						e.args[i].kind = saved_kind_rc
 						if inner_rc != nil {
