@@ -11322,6 +11322,18 @@ lower_eq_mem_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Value
 		// per-type equality helper, which lengths-checks and walks the
 		// elements (the direct emitter's slice/dynamic helper case).
 		lower_eq_helper_check(l, base_ty, x_addr, y_addr, fail_bb)
+	case .Map:
+		// A map compares by identity of its data pointer, the first header
+		// word: the direct emitter's deep equality loads that word from each
+		// operand and compares it. (The reference rejects comparing two maps
+		// directly; this shape is reached through union/aggregate equality.)
+		data_ptr_ty := types.add_pointer(tt, types.U64)
+		xp := field_ptr(&l.b, x_addr, 0, data_ptr_ty)
+		yp := field_ptr(&l.b, y_addr, 0, data_ptr_ty)
+		xv := load(&l.b, xp, types.U64)
+		yv := load(&l.b, yp, types.U64)
+		ne := icmp(&l.b, .Ne, types.BOOL, xv, yv)
+		eq_branch_if_mismatch(l, ne, fail_bb)
 	case:
 		lower_failf(l, "comparison of %s values", types.name_of(tt, base_ty))
 	}
