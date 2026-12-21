@@ -992,7 +992,7 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 // Rewrites a statement list, splicing inlined callee bodies where possible.
 // The returned slice may be the input slice, or a newly allocated one (the
 // caller owns and frees the old one in that case).
-inline_stmt_list :: proc(st: ^Inline_State, stmts: []^checked.Stmt) -> []^checked.Stmt {
+inline_stmt_list :: proc(st: ^Inline_State, stmts: []^checked.Stmt) -> []^checked.Stmt #no_bounds_check {
 	if stmts == nil {
 		return nil
 	}
