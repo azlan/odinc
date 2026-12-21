@@ -10996,6 +10996,62 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// make(map[K]V, cap) reports the reserve error. The error phi's
+		// incoming order must match the target block's predecessor order
+		// (entry first, then the reserve call edge): with it reversed,
+		// simplify_terminators dropped the reserve result instead of the
+		// dead negative-path constant, so every capped make reported
+		// Invalid_Argument and the map was never reserved.
+		"map_make_with_capacity",
+		`package main
+import "core:mem"
+probe :: #force_no_inline proc(cap: int) -> int {
+	m: map[int]string = ---
+	err: mem.Allocator_Error
+	m, err = make(map[int]string, cap)
+	if err != nil { return 1 + int(err) }
+	m[7] = "x"
+	s := m[7]
+	if len(m) != 1 { return 20 }
+	if s != "x" { return 21 }
+	delete(m)
+	return 42
+}
+main :: proc() -> int {
+	for c in ([]int{0, 1, 64, 1000}) {
+		if probe(c) != 42 { return 1 }
+	}
+	return 42
+}`,
+	},
+	{
+		// free/delete of a map index value: the address of a missing key is
+		// null, and the direct emitter loads a zeroed header there (so the
+		// payload is nothing to free). Loading the header through the null
+		// address crashed the SSA build for every delete(m[missing]).
+		"map_free_missing_key",
+		`package main
+probe :: #force_no_inline proc(n: int) -> int {
+	m: map[string]string
+	key := "missing"
+	for i in 0 ..< n {
+		delete(m[key])
+	}
+	if len(m) != 0 { return 1 }
+	ms: map[string][]int
+	delete(ms[key])
+	if len(ms) != 0 { return 2 }
+	md: map[string][dynamic]int
+	delete(md[key])
+	if len(md) != 0 { return 3 }
+	return 42
+}
+main :: proc() -> int {
+	if probe(3) != 42 { return 1 }
+	return 42
+}`,
+	},
+	{
 		// Map identity equality (M8.171): a union holding a map compared
 		// with nil / another union reaches the map's deep equality, which
 		// the direct emitter implements as the map data pointer (word 0 of

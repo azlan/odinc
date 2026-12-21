@@ -4507,6 +4507,12 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if l.failed {
 			return INVALID_VALUE
 		}
+		// A map index address is null when the key is missing; the direct
+		// emitter loads a zeroed header there (emit_map_index_value), so the
+		// payload is nothing to free. Never load through the null address.
+		if e.left.kind == .Index && e.left.left != nil && is_map_type(l, e.left.left.type) {
+			hdr = lower_nonnull_addr(l, hdr, e.left.type)
+		}
 		data := load(&l.b, field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
 		ptr_raw = data
 		elem_size := types.size_of(l.tt, types.elem_of(l.tt, e.left.type))
@@ -4850,6 +4856,10 @@ lower_make_map :: proc(l: ^Lowerer, cap_expr, alloc_expr: ^checked.Expr, info: A
 		if reserve_idx := find_proc_by_base(l, "map_reserve_dynamic"); reserve_idx >= 0 {
 			zero := const_int(&l.b, types.INT, 0)
 			nonneg := icmp(&l.b, .Ge, types.BOOL, cap_v, zero)
+			// Invalid_Argument (3) on the negative path (only reachable
+			// with bounds checks off); materialized in the entry block so
+			// it dominates its phi edge, like the reserve result.
+			neg_err := const_int(&l.b, allocator_error_type(tt), 3)
 			entry_bb := l.b.current
 			call_bb := create_block(&l.b)
 			done_bb := create_block(&l.b)
@@ -4864,12 +4874,11 @@ lower_make_map :: proc(l: ^Lowerer, cap_expr, alloc_expr: ^checked.Expr, info: A
 			br(&l.b, done_bb)
 			switch_block(&l.b, done_bb)
 			l.terminated = false
-			// Invalid_Argument (3) on the negative path (only
-			// reachable with bounds checks off); the reserve
-			// result on the call path.
-			neg_err := const_int(&l.b, allocator_error_type(tt), 3)
+			// Incoming order follows done_bb's predecessor order
+			// (entry_bb's cond_br predates the call edge), as the
+			// verifier requires.
 			if ret != INVALID_VALUE {
-				err_v = phi(&l.b, allocator_error_type(tt), []Value_ID{ret, neg_err}, []Block_ID{call_bb, entry_bb})
+				err_v = phi(&l.b, allocator_error_type(tt), []Value_ID{neg_err, ret}, []Block_ID{entry_bb, call_bb})
 			} else {
 				err_v = neg_err
 			}
@@ -13148,6 +13157,33 @@ lower_guarded_load :: proc(l: ^Lowerer, cond: Value_ID, addr: Value_ID, ty: type
 	switch_block(&l.b, join_bb)
 	l.terminated = false
 	return phi(&l.b, ty, []Value_ID{hot, cold}, []Block_ID{hot_end, cold_end})
+}
+
+// lower_nonnull_addr returns `addr` when it is non-null and the address of a
+// zeroed temp of `ty` otherwise: the direct emitter's rule for a header load
+// through a map index address (a missing key yields a null address, and the
+// header it would read is all zero). The phi incoming order follows the join
+// block's predecessor order, as the verifier requires.
+@(private)
+lower_nonnull_addr :: proc(l: ^Lowerer, addr: Value_ID, ty: types.ID) -> Value_ID {
+	addr_ty := fn_operand_type(l, addr)
+	cond := icmp(&l.b, .Ne, types.BOOL, addr, const_int(&l.b, addr_ty, 0))
+	val_bb := create_block(&l.b)
+	miss_bb := create_block(&l.b)
+	join_bb := create_block(&l.b)
+	cond_br(&l.b, cond, val_bb, miss_bb)
+	switch_block(&l.b, val_bb)
+	l.terminated = false
+	br(&l.b, join_bb)
+	val_end := l.b.current
+	switch_block(&l.b, miss_bb)
+	l.terminated = false
+	missing := zero_mem_value(l, ty)
+	br(&l.b, join_bb)
+	miss_end := l.b.current
+	switch_block(&l.b, join_bb)
+	l.terminated = false
+	return phi(&l.b, addr_ty, []Value_ID{addr, missing}, []Block_ID{val_end, miss_end})
 }
 
 // lower_map_index_value lowers the value form `m[k]`: the value when the key is

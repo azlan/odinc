@@ -674,8 +674,11 @@ remove_terminator_edge :: proc(fn: ^Function, from, to: Block_ID, which: int) ->
 	}
 	ordered_remove(&fn.blocks[int(to)].preds, pi)
 	ordered_remove(&fn.blocks[int(from)].succs, si)
-	// Rebuild every phi of the target without incoming `pi`. Operands are
-	// re-appended rather than spliced: ranges are always contiguous.
+	// Rebuild every phi of the target without the `which`-th incoming from
+	// `from`. The incoming entry is located by predecessor identity, not by
+	// `pi`: a phi's incoming order is supposed to mirror the preds list, but
+	// matching by identity keeps a malformed order from silently dropping the
+	// wrong value (the verifier rejects such phis, production does not).
 	for idx in fn.blocks[int(to)].insts {
 		inst := &fn.insts[int(idx)]
 		if inst.kind != .Phi {
@@ -683,10 +686,14 @@ remove_terminator_edge :: proc(fn: ^Function, from, to: Block_ID, which: int) ->
 		}
 		args := inst_args(fn, inst)
 		preds := inst_phi_preds(fn, inst)
+		drop := edge_occurrence(preds, from, which)
+		if drop < 0 {
+			continue
+		}
 		start := u32(len(fn.operands))
 		pred_start := u32(len(fn.phi_preds))
 		for a, i in args {
-			if i == pi {
+			if i == drop {
 				continue
 			}
 			append(&fn.operands, a)

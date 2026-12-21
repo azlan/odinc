@@ -9949,3 +9949,87 @@ path (they are f16-typed, so the complex32 entry gate does not apply).
 **Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin
 ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set):
 `odin test src/ir` 53/53 and `odin test src/backend/x64` 115/115.
+## M8.178 (tentative) OLS at SSA scale: capped map make and map-index free fixed
+
+**Outcome.** Validating the backend on OLS (`/home/yuzer/code/ols`, Odin
+`2666f9c85`) by building its full test binary under `-backend:ssa` and running
+OLS's own 1113 tests surfaced two miscompiles, both now fixed. The direct
+baseline of the same tree is 1113 tests with the 2 known hover failures; the
+full SSA suite no longer crashes at startup but still hangs on a further bug
+(below).
+
+**OLS build census and footprint.** OLS server (`src/`, `-no-bounds-check
+-o:speed -define:VERSION=dev -backend:ssa`, `ODINC_NO_CACHE=1`,
+`ODINC_DEBUG_SSA=1`): exit 0 in 6.9 s wall, max RSS 3,352,616 KB (~3.35 GB),
+binary prints `ols version dev`. 5931 plan attempts, 3175 emitted instances:
+2835 SSA-emitted (89.3%) and 340 direct fallbacks (339 runtime leaves such as
+foreign/asm/builtin wrappers - `default_context`, `map_lookup_dynamic`,
+`new_aligned$N` - and 1 `slice of unsupported type` for `core:bytes`
+`_copy_buffer`). The tests binary (`tests/`, `-build-mode:test` with
+`ODIN_TEST_FAIL_ON_BAD_MEMORY` and 2 threads): exit 0 in 8.3 s, max RSS
+4,079,904 KB (~4.08 GB), 4484 emitted / 358 fallbacks (92.0% SSA).
+
+**Bug 1 - `make(map[K]V, cap)` always reported `Invalid_Argument`.** Minimal
+repro: `m, err = make(map[int]string, 64)` under SSA returns
+`.Invalid_Argument` and the map is never reserved (direct returns nil).
+`lower_make_map` builds the reserve error as a phi of the reserve result and
+the negative-capacity constant, but passed the incoming values in the order
+`[ret, neg_err]` with preds `[call_bb, entry_bb]` while the target block's
+predecessor list is `[entry_bb, call_bb]` (the cond_br edge is created before
+the call edge). It also materialized `neg_err` in the join block, where it
+does not dominate the entry edge. `simplify_terminators` then dropped the
+dead edge's phi incoming *by preds index*, which removed the reserve result
+instead of the constant, so every capped make stored `3`. Fix
+(`src/ir/lower.odin`): materialize `neg_err` in the entry block and pass
+`[neg_err, ret]` with `[entry_bb, call_bb]`.
+
+**Hardening (`src/ir/simplify.odin`).** `remove_terminator_edge` now locates
+the phi incoming to drop by predecessor identity
+(`edge_occurrence(phi_preds, from, which)`) instead of reusing the preds
+index. A phi whose incoming order does not mirror the preds list is rejected
+by the verifier but not by production, and silently dropping the wrong value
+is a miscompile. Verified with the OLS test binary: the verifier
+(`ODINC_DEBUG_IR_VERIFY=1`, all procs) reports no IR errors.
+
+**Bug 2 - `free`/`delete` of a map index value read through a null address.**
+Minimal repro:
+```odin
+main :: proc() {
+	m: map[string]string
+	key := "k"
+	delete(m[key])
+}
+```
+`delete(m[k])` resolves to `delete_string` on the map value. The map index
+address is null when the key is missing (`lower_map_index_addr`), and
+`lower_free`'s string/slice/dynamic branch loaded the header through it: the
+direct emitter loads a zeroed header instead (`emit_map_index_value` picks a
+zero temp when the entry pointer is null), so the payload is nothing to free.
+The SSA build segfaulted; this was also the first crash of the OLS test
+binary (collecting its `builtin.odin`: `delete(file_pkg.doc[uri_key],
+collection.allocator)` on a missing key). Fix (`src/ir/lower.odin`): new
+`lower_nonnull_addr` helper (addr if non-null, else the address of a zeroed
+temp of the header type, phi incoming ordered by predecessor order) used when
+the freed operand is a map index.
+
+**Regression coverage** (`src/ir/lower_test.odin`): PAIR cases
+`map_make_with_capacity` (capped make of 0/1/64/1000 must return no error and
+be usable) and `map_free_missing_key` (`delete` of a missing string, slice and
+dynamic map value is a no-op, no crash).
+
+**Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
+`-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set): `odin test src/ir` 52/52 and
+`odin test src/backend/x64` 115/115.
+
+**Remaining declines.** The full SSA OLS test binary still hangs after
+startup: two worker threads hit a bounds failure and exit only their own
+thread (`odinc: index out of bounds`), leaving the runner waiting (10 min
+timeout, 0 tests finished). Bisecting with `ODINC_DEBUG_SSA_ONLY` over the OLS
+server package (`__pkg48`) converges on `get_completion_list`: with only that
+proc SSA, `completion_insert_replace_edit` completes with the correct
+completion but fails the leak check (25 bytes leaked; valgrind sees the block
+as still reachable, no stack). `collect_symbols` was the first OLS proc
+bisected this way and now passes its test under SSA-only. `-ssa-passes:off`
+and `-ssa-regalloc:spill` do not change the remaining failure, so it is in
+lowering/selection/encoding, not in the pass pipeline or the linear-scan
+allocator.
