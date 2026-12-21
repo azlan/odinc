@@ -7231,6 +7231,57 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A type switch over a pointer to a union (or `any`) dereferences it once,
+# by value (`switch v in p`) and by reference (`switch &v in p`) alike.
+build_and_run ptr_union_type_switch 42 'package main
+U :: union { A, B }
+DU :: distinct U
+A :: struct { x: int }
+B :: struct { y: string }
+Holder :: struct { doc: ^U }
+main :: proc() -> int {
+	u: ^U = new(U)
+	u^ = A{x = 40}
+	h := Holder{doc = u}
+	switch v in h.doc {
+	case A:
+		if v.x != 40 { return 1 }
+	case B:
+		return 2
+	case:
+		return 3
+	}
+	switch &v in h.doc {
+	case A: v.x = 42
+	case B: return 4
+	case: return 5
+	}
+	if u.(A).x != 42 { return 6 }
+	du: ^DU = new(DU)
+	du^ = B{y = "x"}
+	switch v in du {
+	case A: return 7
+	case B:
+		if v.y != "x" { return 8 }
+	}
+	a: any = 41
+	switch &v in &a {
+	case int: v = 42
+	case: return 9
+	}
+	if a.(int) != 42 { return 10 }
+	return 42
+}'
+
+expect_reject ptr_struct_type_switch "type switch requires an 'any' or union value" 'package main
+S :: struct { x: int }
+main :: proc() {
+	s: ^S = new(S)
+	switch v in s {
+	case S: _ = v.x
+	}
+}'
+
 build_and_run procedure_overloads 42 'package main
 f :: proc(x: int) -> int { return x + 1 }
 f :: proc(x: string) -> int { return len(x) }
