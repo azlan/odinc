@@ -23,6 +23,11 @@ Int_Div_Zero_Mode :: enum u8 { Trap, Zero, Self, AllBits }
 // odinc merges a package's files and keeps no file identity on expressions.
 int_div_zero_mode: Int_Div_Zero_Mode
 
+// no_bounds_check_all is process-wide build configuration set from
+// -no-bounds-check: every procedure is checked as if it carried
+// #no_bounds_check. Part of the compiler fingerprint (see driver/cache).
+no_bounds_check_all: bool
+
 Unary_Op :: enum { Neg, Not, Complement, Abs, Sqrt, Count_Leading_Zeros, Count_Trailing_Zeros, Byte_Swap, Count_Ones, Count_Zeros, Conj }
 Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr, In, AndNot, Shl, Shr, Not_In, Mod, Min, Max }
 Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor, AndNot, Shl, Shr, LAnd, LOr, Mod }

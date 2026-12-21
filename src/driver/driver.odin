@@ -89,6 +89,13 @@ set_int_div_zero_mode :: proc(name: string) -> bool {
 	return true
 }
 
+// set_no_bounds_check applies -no-bounds-check: the checker marks every
+// procedure #no_bounds_check. Process-wide like int_div_zero_mode and part
+// of the compiler fingerprint.
+set_no_bounds_check :: proc(active: bool) {
+	checked.no_bounds_check_all = active
+}
+
 @(private)
 parse_main_file :: proc(file: ^src.File, diags: ^diag.List) -> (^ast.File, bool) {
 	// parser2 consumes the official-shaped lexer2 stream directly (comments

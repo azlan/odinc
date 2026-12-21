@@ -88,16 +88,21 @@ apply_int_div_zero_arg :: proc(arg: string) -> bool {
 // warning (odinc never warns about them), microarchitecture selection (odinc
 // targets the host x86-64 baseline), and -use-separate-modules (odinc always
 // compiles one program whose non-exported symbols stay private to each module;
-// see docs/shared_library_output.md).
+// see docs/shared_library_output.md). -no-bounds-check is functional (every
+// procedure is marked #no_bounds_check); -debug and -o:<level> are accepted
+// and ignored (odinc emits no debug info and has no optimization levels).
 apply_noop_arg :: proc(arg: string) -> bool {
 	switch arg {
-	case "-vet", "-strict-style", "-ignore-unused-defineables", "-use-separate-modules":
+	case "-vet", "-strict-style", "-ignore-unused-defineables", "-use-separate-modules", "-debug":
 		return true
 	case "-no-rpath":
 		driver.set_no_rpath(true)
 		return true
+	case "-no-bounds-check":
+		driver.set_no_bounds_check(true)
+		return true
 	}
-	if strings.has_prefix(arg, "-microarch:") {
+	if strings.has_prefix(arg, "-microarch:") || strings.has_prefix(arg, "-o:") {
 		return true
 	}
 	return false

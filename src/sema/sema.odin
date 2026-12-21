@@ -14504,7 +14504,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	cp: checked.Procedure
 	cp.name = mangled_name
 	cp.is_builtin_wrapper = decl.is_builtin_wrapper
-	cp.no_bounds_check = decl.no_bounds_check
+	cp.no_bounds_check = decl.no_bounds_check || checked.no_bounds_check_all
 	cp.force_inline = decl.force_inline
 	cp.force_no_inline = decl.force_no_inline
 	cp.is_variadic = decl.variadic
@@ -48967,7 +48967,7 @@ types.add_alias(&program.types, cd.name, tid)
 		cp.is_asm = apd.is_asm
 		cp.is_naked = apd.naked
 		cp.is_disabled = apd.is_disabled
-		cp.no_bounds_check = apd.no_bounds_check
+		cp.no_bounds_check = apd.no_bounds_check || checked.no_bounds_check_all
 		cp.force_inline = apd.force_inline
 		cp.force_no_inline = apd.force_no_inline
 		cp.asm_body = apd.asm_body

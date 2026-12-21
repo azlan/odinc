@@ -264,6 +264,10 @@ compiler_fingerprint :: proc() -> packages.Fingerprint {
 		packages.fingerprint_add_string(&fp, "integer-division-by-zero")
 		packages.fingerprint_add_u64(&fp, u64(checked.int_div_zero_mode))
 	}
+	if checked.no_bounds_check_all {
+		packages.fingerprint_add_string(&fp, "no-bounds-check")
+		packages.fingerprint_add_u64(&fp, 1)
+	}
 	return fp
 }
 
