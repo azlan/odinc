@@ -113,11 +113,13 @@ M_Op :: enum u8 {
 	Type_Info_Table_Addr, // dst = address of the runtime type-info table (patched)
 	Proc_Addr,   // dst = address of procedure `imm` (proc_value fixup)
 	Hasher_Addr, // dst = address of generated type hasher `imm` (a types.ID, patched fixup)
-	Load,        // dst = *[a]; type = loaded type
-	Store,       // *[a] = b; type = stored type
+	Load,        // dst = *[a + imm]; type = loaded type; imm is a byte displacement (0 = plain)
+	Store,       // *[a + imm] = b; type = stored type; imm is a byte displacement (0 = plain)
 	Store_Stack, // [rsp + a.disp] = b; type = stored type (outgoing call args)
 	Rep_Zero,    // zero `imm` bytes at address a (rep stosb)
 	Rep_Copy,    // copy `imm` bytes from address b to address a (rep movsb)
+	Rep_Zero_Dyn, // zero the bytes counted by c at address a (rep stosb)
+	Rep_Copy_Dyn, // copy the bytes counted by c from address b to address a (rep movsb)
 
 	// Calls and returns.
 	Call,    // imm = callee procedure index
@@ -165,6 +167,10 @@ M_Instr :: struct {
 	dst:   M_Operand,
 	a:     M_Operand,
 	b:     M_Operand,
+	// Third source operand, used only by Rep_Copy_Dyn/Rep_Zero_Dyn as the
+	// runtime byte count. Every other instruction leaves it None, and the
+	// allocator/verifier treat it as a use at the instruction's position.
+	c:     M_Operand,
 	imm:   i64,
 	size:  i64,
 	align: i64,
@@ -333,6 +339,8 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Store_Stack: return "store_stack"
 	case .Rep_Zero: return "rep_zero"
 	case .Rep_Copy: return "rep_copy"
+	case .Rep_Zero_Dyn: return "rep_zero_dyn"
+	case .Rep_Copy_Dyn: return "rep_copy_dyn"
 	case .Call: return "call"
 	case .Call_Indirect: return "call_indirect"
 	case .Helper_Call: return "helper_call"
@@ -385,6 +393,10 @@ m_function_dump :: proc(f: ^M_Function, tag: string) {
 		m_operand_dump(inst.a)
 		fmt.eprint(", ")
 		m_operand_dump(inst.b)
+		if inst.c.kind != .None {
+			fmt.eprint(", ")
+			m_operand_dump(inst.c)
+		}
 		if inst.imm != 0 {
 			fmt.eprintf("  imm=%d", inst.imm)
 		}

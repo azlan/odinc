@@ -564,7 +564,7 @@ store_load_forward :: proc(fn: ^Function, tt: ^types.Table) -> int {
 				}
 				parent[int(inst.result)] = val
 				forwarded += 1
-			case .Blit, .Mem_Zero, .Call, .Syscall, .Atomic_Load, .Atomic_Store, .Atomic_RMW, .Atomic_CAS, .Atomic_Fence, .Cpuid, .Xgetbv, .Debug_Trap:
+			case .Blit, .Mem_Zero, .Mem_Copy_Dyn, .Mem_Zero_Dyn, .Call, .Syscall, .Atomic_Load, .Atomic_Store, .Atomic_RMW, .Atomic_CAS, .Atomic_Fence, .Cpuid, .Xgetbv, .Debug_Trap:
 				valid = false
 			}
 		}
@@ -584,7 +584,7 @@ is_dce_root :: proc(kind: Inst_Kind) -> bool {
 		return true
 	}
 	#partial switch kind {
-	case .Store, .Blit, .Mem_Zero, .Call, .Syscall, .Atomic_Store, .Atomic_RMW, .Atomic_CAS, .Atomic_Fence, .Cpuid, .Xgetbv, .Debug_Trap:
+	case .Store, .Blit, .Mem_Zero, .Mem_Copy_Dyn, .Mem_Zero_Dyn, .Call, .Syscall, .Atomic_Store, .Atomic_RMW, .Atomic_CAS, .Atomic_Fence, .Cpuid, .Xgetbv, .Debug_Trap:
 		return true
 	}
 	return false

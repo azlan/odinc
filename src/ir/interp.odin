@@ -715,6 +715,30 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 			it.memory[int(addr) + k] = 0
 		}
 		return {}, true
+	case .Mem_Copy_Dyn:
+		// The size is a signed int value; a non-positive count copies nothing
+		// (the old IR byte loop's guard). Compiled code faults on a negative
+		// count through the unsigned rep count, like the direct emitter.
+		dst := arg(values, args, 0).i
+		src := arg(values, args, 1).i
+		n := int(i64(arg(values, args, 2).i))
+		if !interp_copy_bytes(it, dst, src, n) {
+			return {}, false
+		}
+		return {}, true
+	case .Mem_Zero_Dyn:
+		addr := arg(values, args, 0).i
+		n := int(i64(arg(values, args, 1).i))
+		if n > 0 {
+			if addr > u64(len(it.memory)) || u64(n) > u64(len(it.memory)) - addr {
+				interp_error(it, "invalid memory zero at %#x (%d bytes)", addr, n)
+				return {}, false
+			}
+			for k in 0 ..< n {
+				it.memory[int(addr) + k] = 0
+			}
+		}
+		return {}, true
 	case .Field_Ptr:
 		return Reg{class = .Int, i = arg(values, args, 0).i + u64(inst.size)}, true
 	case .Elem_Ptr:

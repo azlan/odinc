@@ -4440,36 +4440,15 @@ lower_make_map :: proc(l: ^Lowerer, alloc_expr: ^checked.Expr, info: Allocator_I
 	return hdr
 }
 
-// lower_copy_bytes copies `size` bytes from `src` to `dst` (both rawptr) with a
-// byte loop: the size is only known at run time.
+// lower_copy_bytes copies `size` bytes from `src` to `dst` (both rawptr):
+// one dynamic copy instruction, which the selector emits as a single
+// `rep movsb` (the direct emitter's runtime copy uses rep movsb at 128
+// bytes and up; the IR byte loop this replaced ran 7-90x slower in the SSA
+// backend, and the selector has no word loop to branch to). Forward copy
+// semantics, so overlapping regions behave like the byte loop.
 @(private)
 lower_copy_bytes :: proc(l: ^Lowerer, dst, src, size: Value_ID) {
-	zero := const_int(&l.b, types.INT, 0)
-	one := const_int(&l.b, types.INT, 1)
-	head := l.b.current
-	loop_bb := create_block(&l.b)
-	done_bb := create_block(&l.b)
-	cond := icmp(&l.b, .Gt, types.BOOL, size, zero)
-	cond_br(&l.b, cond, loop_bb, done_bb)
-	switch_block(&l.b, loop_bb)
-	l.terminated = false
-	i := phi(&l.b, types.INT, []Value_ID{zero, zero}, []Block_ID{head, loop_bb})
-	next_v := add(&l.b, types.INT, i, one)
-	// Typed pointer math, not rawptr + int: the verifier requires both
-	// operands of an Add to be the result type (like the string loops).
-	byte_ty := types.add_pointer(l.tt, types.U8)
-	src_p := elem_ptr(&l.b, src, i, 1, 0, byte_ty)
-	dst_p := elem_ptr(&l.b, dst, i, 1, 0, byte_ty)
-	byte := load(&l.b, src_p, types.U8)
-	store(&l.b, dst_p, byte)
-	still := icmp(&l.b, .Lt, types.BOOL, next_v, size)
-	cond_br(&l.b, still, loop_bb, done_bb)
-	// The phi's back-edge incoming is only known after the body: patch it.
-	i_inst := &l.fn.insts[int(l.fn.values[int(i)].inst)]
-	l.fn.operands[int(i_inst.args_start) + 1] = next_v
-	l.fn.phi_preds[int(i_inst.preds_start) + 1] = loop_bb
-	switch_block(&l.b, done_bb)
-	l.terminated = false
+	mem_copy_dyn(&l.b, dst, src, size)
 }
 
 // lower_copy_bytes_backward copies `size` bytes from `src` to `dst` (both
@@ -4503,30 +4482,13 @@ lower_copy_bytes_backward :: proc(l: ^Lowerer, dst, src, size: Value_ID) {
 	l.terminated = false
 }
 
-// lower_zero_bytes writes `size` zero bytes at `dst` with a byte loop.
+// lower_zero_bytes writes `size` zero bytes at `dst`: one dynamic zero
+// instruction (`rep stosb` in the selector). The direct emitter's variable
+// mem_zero is a byte loop; rep stosb measured far ahead of both at every
+// size from 64 bytes up (M8.130 evidence).
 @(private)
 lower_zero_bytes :: proc(l: ^Lowerer, dst, size: Value_ID) {
-	zero := const_int(&l.b, types.INT, 0)
-	one := const_int(&l.b, types.INT, 1)
-	head := l.b.current
-	loop_bb := create_block(&l.b)
-	done_bb := create_block(&l.b)
-	cond := icmp(&l.b, .Gt, types.BOOL, size, zero)
-	cond_br(&l.b, cond, loop_bb, done_bb)
-	switch_block(&l.b, loop_bb)
-	l.terminated = false
-	i := phi(&l.b, types.INT, []Value_ID{zero, zero}, []Block_ID{head, loop_bb})
-	next_v := add(&l.b, types.INT, i, one)
-	byte_ty := types.add_pointer(l.tt, types.U8)
-	dst_p := elem_ptr(&l.b, dst, i, 1, 0, byte_ty)
-	store(&l.b, dst_p, const_int(&l.b, types.U8, 0))
-	still := icmp(&l.b, .Lt, types.BOOL, next_v, size)
-	cond_br(&l.b, still, loop_bb, done_bb)
-	i_inst := &l.fn.insts[int(l.fn.values[int(i)].inst)]
-	l.fn.operands[int(i_inst.args_start) + 1] = next_v
-	l.fn.phi_preds[int(i_inst.preds_start) + 1] = loop_bb
-	switch_block(&l.b, done_bb)
-	l.terminated = false
+	mem_zero_dyn(&l.b, dst, size)
 }
 
 // lower_mem_op lowers the mem_copy/mem_move/mem_zero builtins: a forward byte

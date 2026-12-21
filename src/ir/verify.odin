@@ -650,6 +650,22 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 		}
 	case .Atomic_Fence:
 		if !need_args(errs, ctx, len(args), 0) { return }
+	case .Mem_Copy_Dyn:
+		if !need_args(errs, ctx, len(args), 3) { return }
+		for a in args {
+			if value_class(tt, arg_type(fn, a)) != .Int {
+				verr(errs, "%s: operands must be one-word integer values", ctx)
+				break
+			}
+		}
+	case .Mem_Zero_Dyn:
+		if !need_args(errs, ctx, len(args), 2) { return }
+		for a in args {
+			if value_class(tt, arg_type(fn, a)) != .Int {
+				verr(errs, "%s: operands must be one-word integer values", ctx)
+				break
+			}
+		}
 	case .Field_Ptr:
 		if !need_args(errs, ctx, len(args), 1) { return }
 		if types.kind_of(tt, inst.type) != .Pointer {

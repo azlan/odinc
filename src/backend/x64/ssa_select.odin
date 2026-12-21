@@ -302,15 +302,26 @@ sel_arith_type_ok :: proc(s: ^Sel, type_id: types.ID) -> bool {
 	return true
 }
 
-// BLIT_MAX_UNROLL bounds the word-wise expansion of Blit/Mem_Zero into MIR:
-// larger copies use the compact `rep movsb`/`rep stosb` MIR ops instead of
-// bloating the code with unrolled loads/stores.
-@(private)
-BLIT_MAX_UNROLL :: i64(256)
+// BLIT_MAX_UNROLL / ZERO_MAX_UNROLL bound the unrolled expansion of
+// Blit/Mem_Zero into MIR: larger copies use the compact `rep movsb`/
+// `rep stosb` MIR ops instead of bloating the code with unrolled
+// loads/stores. Measured on a Ryzen 7 5700X (Zen 3, ERMS+FSRM), hot loop,
+// SSA backend (docs/ssa_backend_status.md M8.130): the 16-byte unroll wins
+// for copies up to 512 bytes (768 B is within noise, 1024 B rep movsb is
+// ahead) and for zero fills up to 1024 bytes (rep stosb startup dominates
+// well past 512 B there). The aggregate-argument staging below keeps its
+// own smaller cap (AGG_STAGE_MAX): it materializes one temp per word, so
+// its cost model differs from a plain copy.
+BLIT_MAX_UNROLL :: i64(512)
+ZERO_MAX_UNROLL :: i64(1024)
+AGG_STAGE_MAX :: i64(256)
 
-// sel_blit copies `size` bytes from the address `src` to the address `dst` as
-// unrolled word loads/stores (byte-wise for the tail) up to the cap, and as one
-// `rep movsb` above it.
+// sel_blit copies `size` bytes from the address `src` to the address `dst`:
+// 16-byte Vec128 load/store pairs (one movups each way, like the direct
+// emitter's emit_copy_bytes) with the offset as the MIR displacement, then
+// GP words and bytes for the tail - up to the cap, and as one `rep movsb`
+// above it. Forward semantics: overlapping copies behave exactly like the
+// old word-at-a-time expansion.
 @(private)
 sel_blit :: proc(s: ^Sel, dst, src: VReg, size: i64) -> bool {
 	if size < 0 {
@@ -320,55 +331,70 @@ sel_blit :: proc(s: ^Sel, dst, src: VReg, size: i64) -> bool {
 		m_emit(s.mir, M_Instr{op = .Rep_Copy, a = m_vreg(dst), b = m_vreg(src), imm = size})
 		return true
 	}
-	addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
-	val := m_new_vreg(s.mir, .Int, types.INT)
 	off := i64(0)
-	for off + 8 <= size {
-		m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(src), imm = off})
-		m_emit(s.mir, M_Instr{op = .Load, type = types.INT, dst = m_vreg(val), a = m_vreg(addr)})
-		m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(dst), imm = off})
-		m_emit(s.mir, M_Instr{op = .Store, type = types.INT, a = m_vreg(addr), b = m_vreg(val)})
-		off += 8
+	if size >= 16 {
+		vec_t := types.add_simd(s.tt, types.U8, 16)
+		val := m_new_vreg(s.mir, .Vec128, vec_t)
+		for off + 16 <= size {
+			m_emit(s.mir, M_Instr{op = .Load, type = vec_t, dst = m_vreg(val), a = m_vreg(src), imm = off})
+			m_emit(s.mir, M_Instr{op = .Store, type = vec_t, a = m_vreg(dst), b = m_vreg(val), imm = off})
+			off += 16
+		}
+	}
+	if off + 8 <= size {
+		val := m_new_vreg(s.mir, .Int, types.INT)
+		for off + 8 <= size {
+			m_emit(s.mir, M_Instr{op = .Load, type = types.INT, dst = m_vreg(val), a = m_vreg(src), imm = off})
+			m_emit(s.mir, M_Instr{op = .Store, type = types.INT, a = m_vreg(dst), b = m_vreg(val), imm = off})
+			off += 8
+		}
 	}
 	if off < size {
 		byte := m_new_vreg(s.mir, .Int, types.U8)
 		for off < size {
-			m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(src), imm = off})
-			m_emit(s.mir, M_Instr{op = .Load, type = types.U8, dst = m_vreg(byte), a = m_vreg(addr)})
-			m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(dst), imm = off})
-			m_emit(s.mir, M_Instr{op = .Store, type = types.U8, a = m_vreg(addr), b = m_vreg(byte)})
+			m_emit(s.mir, M_Instr{op = .Load, type = types.U8, dst = m_vreg(byte), a = m_vreg(src), imm = off})
+			m_emit(s.mir, M_Instr{op = .Store, type = types.U8, a = m_vreg(dst), b = m_vreg(byte), imm = off})
 			off += 1
 		}
 	}
 	return true
 }
 
-// sel_mem_zero writes `size` zero bytes at the address `ptr`: unrolled stores
-// up to the cap, one `rep stosb` above it.
+// sel_mem_zero writes `size` zero bytes at the address `ptr`: unrolled
+// 16-byte vector stores (plus GP words and bytes for the tail) up to the
+// cap, one `rep stosb` above it.
 @(private)
 sel_mem_zero :: proc(s: ^Sel, ptr: VReg, size: i64) -> bool {
 	if size < 0 {
 		return false
 	}
-	if size > BLIT_MAX_UNROLL {
+	if size > ZERO_MAX_UNROLL {
 		m_emit(s.mir, M_Instr{op = .Rep_Zero, a = m_vreg(ptr), imm = size})
 		return true
 	}
-	addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
-	zero := m_new_vreg(s.mir, .Int, types.INT)
-	m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(zero), imm = 0})
 	off := i64(0)
-	for off + 8 <= size {
-		m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(ptr), imm = off})
-		m_emit(s.mir, M_Instr{op = .Store, type = types.INT, a = m_vreg(addr), b = m_vreg(zero)})
-		off += 8
+	if size >= 16 {
+		vec_t := types.add_simd(s.tt, types.U8, 16)
+		zero := m_new_vreg(s.mir, .Vec128, vec_t)
+		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = vec_t, dst = m_vreg(zero), imm = 0})
+		for off + 16 <= size {
+			m_emit(s.mir, M_Instr{op = .Store, type = vec_t, a = m_vreg(ptr), b = m_vreg(zero), imm = off})
+			off += 16
+		}
+	}
+	if off + 8 <= size {
+		zero := m_new_vreg(s.mir, .Int, types.INT)
+		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(zero), imm = 0})
+		for off + 8 <= size {
+			m_emit(s.mir, M_Instr{op = .Store, type = types.INT, a = m_vreg(ptr), b = m_vreg(zero), imm = off})
+			off += 8
+		}
 	}
 	if off < size {
 		byte := m_new_vreg(s.mir, .Int, types.U8)
 		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.U8, dst = m_vreg(byte), imm = 0})
 		for off < size {
-			m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(ptr), imm = off})
-			m_emit(s.mir, M_Instr{op = .Store, type = types.U8, a = m_vreg(addr), b = m_vreg(byte)})
+			m_emit(s.mir, M_Instr{op = .Store, type = types.U8, a = m_vreg(ptr), b = m_vreg(byte), imm = off})
 			off += 1
 		}
 	}
@@ -1181,6 +1207,28 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			sel_fail(s, "memory zero of unsupported size")
 		}
 
+	case .Mem_Copy_Dyn:
+		// Runtime byte count: one rep movsb at every size. The direct
+		// emitter word-loops below 128 bytes, but the SSA alternative it
+		// replaces here is an IR byte loop, which loses to rep movsb at
+		// every size measured (M8.130); a selector-side small-size word
+		// loop would need its own CFG.
+		dst := sel_vreg(s, args[0])
+		src := sel_vreg(s, args[1])
+		count := sel_vreg(s, args[2])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Rep_Copy_Dyn, a = m_vreg(dst), b = m_vreg(src), c = m_vreg(count)})
+
+	case .Mem_Zero_Dyn:
+		ptr := sel_vreg(s, args[0])
+		count := sel_vreg(s, args[1])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Rep_Zero_Dyn, a = m_vreg(ptr), c = m_vreg(count)})
+
 	case .Field_Ptr:
 		if sel_pair_operand(s, args[0]) {
 			sel_fail(s, "field pointer on a 2-word value")
@@ -1694,11 +1742,11 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	for loc, i in layout.locations {
 		agg_off[i] = -1
 		if ir.value_class(s.tt, arg_types[i]) == .Mem {
-			if loc.size > int(BLIT_MAX_UNROLL) && loc.kind != .Stack {
+			if loc.size > int(AGG_STAGE_MAX) && loc.kind != .Stack {
 				sel_fail(s, "aggregate argument too large")
 				return
 			}
-			if loc.size > int(BLIT_MAX_UNROLL) {
+			if loc.size > int(AGG_STAGE_MAX) {
 				continue
 			}
 			agg_off[i] = agg_total
@@ -1747,7 +1795,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		if loc.kind != .Stack {
 			continue
 		}
-		if ir.value_class(s.tt, arg_types[i]) == .Mem && loc.size > int(BLIT_MAX_UNROLL) {
+		if ir.value_class(s.tt, arg_types[i]) == .Mem && loc.size > int(AGG_STAGE_MAX) {
 			// Large by-value aggregate: one rep movsb into the outgoing area
 			// (the same compact form sel_blit uses for big local copies). The
 			// source address is a live vreg at this instruction, so the

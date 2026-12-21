@@ -302,6 +302,7 @@ ra_unit_next :: proc(it: ^Ra_Unit_Iter, uses, defs: ^[dynamic]int) -> (pos: int,
 	if inst.par == 0 {
 		if inst.a.kind == .VReg { append(uses, int(inst.a.id)) }
 		if inst.b.kind == .VReg { append(uses, int(inst.b.id)) }
+		if inst.c.kind == .VReg { append(uses, int(inst.c.id)) }
 		if inst.dst.kind == .VReg { append(defs, int(inst.dst.id)) }
 		it.i += 1
 		return pos, false, true
@@ -1882,7 +1883,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 			// Per MIR position: the covering segment of every vreg operand
 			// (state and location), the join point with the all-spilled dump.
 			for &inst, i in fn.insts {
-				ops := [3]M_Operand{inst.dst, inst.a, inst.b}
+				ops := [4]M_Operand{inst.dst, inst.a, inst.b, inst.c}
 				for op, oi in ops {
 					if op.kind != .VReg {
 						continue
@@ -2527,7 +2528,7 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 	escaped := make([]bool, nv)
 	defer delete(escaped)
 	for inst in fn.insts {
-		ops := [3]M_Operand{inst.dst, inst.a, inst.b}
+		ops := [4]M_Operand{inst.dst, inst.a, inst.b, inst.c}
 		for op, oi in ops {
 			if op.kind != .VReg || int(op.id) >= nv {
 				continue
@@ -2562,6 +2563,10 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 				// Reading an address to compare it against another value
 				// (nil checks) does not leak it.
 				safe = true
+			case .Rep_Copy_Dyn:
+				safe = oi == 1 || oi == 2
+			case .Rep_Zero_Dyn:
+				safe = oi == 1
 			}
 			if !safe {
 				escaped[ra_alloca_find(parent, v)] = true
@@ -2578,7 +2583,7 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 		s = max(int)
 	}
 	for inst, i in fn.insts {
-		for op in ([3]M_Operand{inst.dst, inst.a, inst.b}) {
+		for op in ([4]M_Operand{inst.dst, inst.a, inst.b, inst.c}) {
 			if op.kind != .VReg || int(op.id) >= nv {
 				continue
 			}
@@ -3576,6 +3581,7 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 		dst_v := inst.dst.kind == .VReg ? int(inst.dst.id) : -1
 		src_a_v := inst.a.kind == .VReg ? int(inst.a.id) : -1
 		src_b_v := inst.b.kind == .VReg ? int(inst.b.id) : -1
+		src_c_v := inst.c.kind == .VReg ? int(inst.c.id) : -1
 		ds := -1
 		if dst_v >= 0 {
 			ds = ra_seg_seek(alloc.segs, alloc.seg_head[dst_v], 2 * i + 1, true)
@@ -3589,9 +3595,13 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 		dst_word := inst.dst.word
 		a_word := inst.a.word
 		b_word := inst.b.word
+		c_word := inst.c.word
 		inst.dst = ra_map_operand(alloc, inst.dst, 2 * i + 1, true)
 		inst.a = ra_map_operand(alloc, inst.a, 2 * i)
 		inst.b = ra_map_operand(alloc, inst.b, 2 * i)
+		if inst.c.kind != .None {
+			inst.c = ra_map_operand(alloc, inst.c, 2 * i)
+		}
 		if inst.op == .Mov && ra_operand_eq(inst.dst, inst.a) {
 			alloc.coalesced += 1
 			i += 1
@@ -3600,12 +3610,13 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 		out_i := len(out)
 		append(&out, inst)
 		if record_prov {
-			for op, oi in ([2]M_Operand{inst.a, inst.b}) {
-				sv := oi == 0 ? src_a_v : src_b_v
+			for op, oi in ([3]M_Operand{inst.a, inst.b, inst.c}) {
+				sv := oi == 0 ? src_a_v : (oi == 1 ? src_b_v : src_c_v)
 				if sv < 0 || op.kind != .Frame {
 					continue
 				}
-				append(&prov_reads, Ra_Read_Prov{inst = out_i, vreg = sv, seg = ra_seg_seek(alloc.segs, alloc.seg_head[sv], 2 * i), word = int(oi == 0 ? a_word : b_word), slot = op.disp})
+				ow := oi == 0 ? a_word : (oi == 1 ? b_word : c_word)
+				append(&prov_reads, Ra_Read_Prov{inst = out_i, vreg = sv, seg = ra_seg_seek(alloc.segs, alloc.seg_head[sv], 2 * i), word = int(ow), slot = op.disp})
 			}
 			if dst_v >= 0 && inst.dst.kind == .Frame && ds >= 0 {
 				append(&prov_stores, Ra_Store_Prov{

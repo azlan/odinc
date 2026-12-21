@@ -789,7 +789,7 @@ vr_slot_transfer :: proc(fn: ^M_Function, lv: ^Ra_Liveness, b: int, acc: []u64, 
 			}
 		}
 		for k in i ..< j {
-			for op in ([2]M_Operand{insts[k].a, insts[k].b}) {
+			for op in ([3]M_Operand{insts[k].a, insts[k].b, insts[k].c}) {
 				if op.kind != .Frame {
 					continue
 				}
@@ -829,7 +829,7 @@ vr_slot_transfer :: proc(fn: ^M_Function, lv: ^Ra_Liveness, b: int, acc: []u64, 
 vr_check_slot_defs :: proc(fn: ^M_Function, lv: ^Ra_Liveness, seeded: []int, errs: ^[dynamic]string) {
 	max_word := -1
 	for &inst in fn.insts {
-		for op in ([3]M_Operand{inst.dst, inst.a, inst.b}) {
+		for op in ([4]M_Operand{inst.dst, inst.a, inst.b, inst.c}) {
 			if op.kind != .Frame {
 				continue
 			}
@@ -1206,7 +1206,7 @@ verify_rewritten :: proc(fn: ^M_Function, alloc: ^M_Alloc) -> [dynamic]string {
 		if inst.par != 0 {
 			vr_push(&errs, "parallel-move group left after rewrite at %d", i)
 		}
-		for op in ([3]M_Operand{inst.dst, inst.a, inst.b}) {
+		for op in ([4]M_Operand{inst.dst, inst.a, inst.b, inst.c}) {
 			if op.kind == .VReg {
 				vr_push(&errs, "virtual register operand left after rewrite at %d", i)
 			}

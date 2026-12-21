@@ -806,6 +806,12 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 	case .Rep_Copy:
 		// rdi = destination, rsi = source, rcx = count (rep movsb).
 		gp = mgp(.RCX, .RSI, .RDI)
+	case .Rep_Zero_Dyn:
+		// rdi = address, rcx = count operand, rax = the stored byte.
+		gp = mgp(.RAX, .RCX, .RDI)
+	case .Rep_Copy_Dyn:
+		// rdi = destination, rsi = source, rcx = count operand (rep movsb).
+		gp = mgp(.RCX, .RSI, .RDI)
 	case .Clz, .Ctz:
 		gp = mgp(.RAX, .RCX)
 	case .Popcnt:
@@ -1879,9 +1885,12 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_store_gp(s, inst.dst, reg)
 
 	case .Load:
+		// imm is a byte displacement from the address operand (the selector's
+		// unrolled blits use it instead of a Lea per word); 0 for plain loads.
+		disp := i32(inst.imm)
 		enc_load_gp(s, inst.a, .RAX)
 		if ir.value_class(s.tt, inst.type) == .Vec128 {
-			movups_xmm_m128(e, .XMM0, .RAX, 0)
+			movups_xmm_m128(e, .XMM0, .RAX, disp)
 			enc_store_vec(s, inst.dst, .XMM0)
 			return
 		}
@@ -1889,23 +1898,23 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			// Packed components in one XMM word: complex64 is 8 bytes,
 			// complex32 only 4 (never read past its own object).
 			if types.size_of(s.tt, inst.type) <= 4 {
-				movss_xmm_m32(e, .XMM0, .RAX, 0)
+				movss_xmm_m32(e, .XMM0, .RAX, disp)
 				enc_store_xmm(s, inst.dst, .XMM0, true)
 			} else {
-				movsd_xmm_m64(e, .XMM0, .RAX, 0)
+				movsd_xmm_m64(e, .XMM0, .RAX, disp)
 				enc_store_xmm(s, inst.dst, .XMM0, false)
 			}
 		} else if kind == .F32 || kind == .F64 {
-			emit_load_float_at_reg(e, kind, .RAX, 0)
+			emit_load_float_at_reg(e, kind, .RAX, disp)
 			enc_store_xmm(s, inst.dst, .XMM0, is_f32)
 		} else {
 			#partial switch kind {
 			case .Pointer, .Multi_Pointer, .Rawptr, .Procedure, .CString, .Typeid, .Context:
-				mov_r64_m64(e, .RAX, .RAX, 0)
+				mov_r64_m64(e, .RAX, .RAX, disp)
 			case .Bit_Set:
-				enc_load_bitset_raw(s, inst.type, .RAX, 0)
+				enc_load_bitset_raw(s, inst.type, .RAX, disp)
 			case:
-				emit_load_int_from_mem(e, kind, .RAX, 0)
+				emit_load_int_from_mem(e, kind, .RAX, disp)
 			}
 			emit_endian_mem_swap(&s.tmp_pb, inst.type)
 			if kind == .Bit_Set {
@@ -1917,30 +1926,32 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		}
 
 	case .Store:
+		// imm is a byte displacement from the address operand (see .Load).
+		disp := i32(inst.imm)
 		enc_load_gp(s, inst.a, .R10)
 		if ir.value_class(s.tt, inst.type) == .Vec128 {
 			enc_load_vec(s, inst.b, .XMM0)
-			movups_m128_xmm(e, .R10, 0, .XMM0)
+			movups_m128_xmm(e, .R10, disp, .XMM0)
 			return
 		}
 		if kind == .Complex64 {
 			narrow := types.size_of(s.tt, inst.type) <= 4
 			enc_load_xmm(s, inst.b, .XMM0, narrow)
 			if narrow {
-				movss_m32_xmm(e, .R10, 0, .XMM0)
+				movss_m32_xmm(e, .R10, disp, .XMM0)
 			} else {
-				movsd_m64_xmm(e, .R10, 0, .XMM0)
+				movsd_m64_xmm(e, .R10, disp, .XMM0)
 			}
 		} else if kind == .F32 || kind == .F64 {
 			enc_load_xmm(s, inst.b, .XMM0, is_f32)
-			emit_store_float_at_reg(e, kind, .R10, 0)
+			emit_store_float_at_reg(e, kind, .R10, disp)
 		} else {
 			enc_load_gp(s, inst.b, .RAX)
 			emit_endian_mem_swap(&s.tmp_pb, inst.type)
 			if kind == .Bit_Set {
-				enc_store_bitset(s, inst.type, .R10, 0)
+				enc_store_bitset(s, inst.type, .R10, disp)
 			} else {
-				emit_store_int_reg_to_mem(e, kind, .R10, 0, .RAX)
+				emit_store_int_reg_to_mem(e, kind, .R10, disp, .RAX)
 			}
 		}
 
@@ -1972,6 +1983,27 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		xor_r32_r32(e, .RAX, .RAX)
 		append(&e.code, 0xFC)       // cld
 		append(&e.code, 0xF3, 0xAA) // rep stosb
+
+	case .Rep_Zero_Dyn:
+		// The count is a live operand: the scratch mask keeps it out of
+		// rdi/rcx/rax, so loading the address first cannot clobber it.
+		enc_load_gp(s, inst.a, .RDI)
+		enc_load_gp(s, inst.c, .RCX)
+		xor_r32_r32(e, .RAX, .RAX)
+		append(&e.code, 0xFC)       // cld
+		append(&e.code, 0xF3, 0xAA) // rep stosb
+
+	case .Rep_Copy_Dyn:
+		if inst.a.kind == .Stack {
+			// Destination is the outgoing call area (see .Rep_Copy).
+			lea_r64_m64(e, .RDI, .RSP, inst.a.disp)
+		} else {
+			enc_load_gp(s, inst.a, .RDI)
+		}
+		enc_load_gp(s, inst.b, .RSI)
+		enc_load_gp(s, inst.c, .RCX)
+		append(&e.code, 0xFC)       // cld
+		append(&e.code, 0xF3, 0xA4) // rep movsb
 
 	case .Rep_Copy:
 		if inst.a.kind == .Stack {

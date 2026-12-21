@@ -167,6 +167,10 @@ dump_inst :: proc(buf: ^strings.Builder, fn: ^Function, inst: ^Inst) {
 		fmt.sbprintf(buf, "blit %%%d, %%%d, %d", u32(args[0]), u32(args[1]), inst.size)
 	case .Mem_Zero:
 		fmt.sbprintf(buf, "mem_zero %%%d, %d", u32(args[0]), inst.size)
+	case .Mem_Copy_Dyn:
+		fmt.sbprintf(buf, "mem_copy_dyn %%%d, %%%d, %%%d", u32(args[0]), u32(args[1]), u32(args[2]))
+	case .Mem_Zero_Dyn:
+		fmt.sbprintf(buf, "mem_zero_dyn %%%d, %%%d", u32(args[0]), u32(args[1]))
 	case .Elem_Ptr:
 		fmt.sbprintf(buf, "elem_ptr %%%d, %%%d, stride %d, offset %d", u32(args[0]), u32(args[1]), inst.size, inst.align)
 	case .Field_Ptr:

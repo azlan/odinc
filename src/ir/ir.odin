@@ -104,6 +104,8 @@ Inst_Kind :: enum u8 {
 	Store,
 	Blit,
 	Mem_Zero,
+	Mem_Copy_Dyn, // args = dst, src, byte count value (runtime size)
+	Mem_Zero_Dyn, // args = ptr, byte count value (runtime size)
 	Elem_Ptr,
 	Field_Ptr,
 
@@ -574,6 +576,19 @@ blit :: proc(b: ^Builder, dst, src: Value_ID, size: i64) {
 mem_zero :: proc(b: ^Builder, ptr: Value_ID, size: i64) {
 	start, n := push_operands(b, []Value_ID{ptr})
 	_ = append_inst(b, Inst{kind = .Mem_Zero, size = size, args_start = start, args_len = n})
+}
+
+// mem_copy_dyn copies a runtime number of bytes from `src` to `dst`;
+// `size` is an int-class value (the byte count), unlike Blit's constant.
+mem_copy_dyn :: proc(b: ^Builder, dst, src, size: Value_ID) {
+	start, n := push_operands(b, []Value_ID{dst, src, size})
+	_ = append_inst(b, Inst{kind = .Mem_Copy_Dyn, args_start = start, args_len = n})
+}
+
+// mem_zero_dyn writes a runtime number of zero bytes at `ptr`.
+mem_zero_dyn :: proc(b: ^Builder, ptr, size: Value_ID) {
+	start, n := push_operands(b, []Value_ID{ptr, size})
+	_ = append_inst(b, Inst{kind = .Mem_Zero_Dyn, args_start = start, args_len = n})
 }
 
 unary :: proc(b: ^Builder, kind: Inst_Kind, type: types.ID, x: Value_ID) -> Value_ID {
