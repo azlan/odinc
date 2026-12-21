@@ -1308,7 +1308,11 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 			return true
 		}
 		if backend == .Direct && !entry.is_dir {
+			t_ic0 := time.tick_now()
 			inc_res, inc_msg := incremental_try_client(out_path, src_path, abs_src, test_mode, show_timings, cc.compiler_fp)
+			if show_timings {
+				fmt.eprintfln("timings: incremental client %.1f ms (%v)", time.duration_milliseconds(time.tick_diff(t_ic0, time.tick_now())), inc_res)
+			}
 			if inc_res == .Ok {
 				if len(inc_msg) > 0 {
 					fmt.eprint(inc_msg)
@@ -1625,7 +1629,11 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		new_ast := parse_main_baseline_file(inc_state, src_path, text, abs_src, &diags)
 		if new_ast != nil {
 			skel_now := fp_with_flattened_loads(hash_file_skeleton(new_ast, main_counts_before), ast_file)
+			t_sl0 := time.tick_now()
 			session_entry = session_persist_load(abs_src, cc.compiler_fp, test_mode, loaded.imports_fp, skel_now, main_counts_before.procs)
+			if show_timings {
+				fmt.eprintfln("timings: session entry load %.1f ms", time.duration_milliseconds(time.tick_diff(t_sl0, time.tick_now())))
+			}
 		}
 		if session_entry.valid {
 			t_sw0 := time.tick_now()
@@ -1896,8 +1904,12 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 			marker := [1]u8{7}
 			packages.fingerprint_add_bytes(&cc.key, marker[:])
 		}
+		t_cs0 := time.tick_now()
 		if cache_store(cc.key, image) {
 			cache_write_manifest(&cc, manifest_ptr)
+		}
+		if show_timings {
+			fmt.eprintfln("timings: image store %.1f ms", time.duration_milliseconds(time.tick_diff(t_cs0, time.tick_now())))
 		}
 		if inc_state != nil && !has_skips {
 			// Hand the just-built emission to the daemon: the fork inherits
@@ -1909,7 +1921,11 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 			if emit_cache_ptr != nil {
 				inc_state.emit_cache = replay_cache
 			}
+			t_sp0 := time.tick_now()
 			incremental_spawn_server(inc_state)
+			if show_timings {
+				fmt.eprintfln("timings: daemon spawn %.1f ms", time.duration_milliseconds(time.tick_diff(t_sp0, time.tick_now())))
+			}
 		}
 	}
 	if show_timings {

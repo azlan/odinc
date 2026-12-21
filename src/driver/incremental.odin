@@ -1539,12 +1539,14 @@ incremental_deps_unchanged :: proc(state: ^Incremental_State) -> bool {
 	for path, i in state.manifest_paths.files {
 		meta, ok := fast_stat(path)
 		if !ok || !meta_matches_file(meta, state.file_metas[i]) {
+			inc_debug_log("dependency changed: %s", path)
 			return false
 		}
 	}
 	for path, i in state.manifest_paths.dirs {
 		meta, ok := fast_stat(path)
 		if !ok || !meta_matches_dir(meta, state.dir_metas[i]) {
+			inc_debug_log("dependency dir changed: %s", path)
 			return false
 		}
 	}
@@ -1663,6 +1665,7 @@ incremental_try_client :: proc(out_path, src_path, abs_src: string, test_mode, s
 	}
 	cache_dir_path := cache_dir()
 	sock_path := incremental_socket_path(cache_dir_path, abs_src, test_mode, compiler_fp)
+	inc_debug_log("client %s (pid %d)", sock_path, os.get_pid())
 	addr: Sockaddr_Un
 	addr_len := fill_sockaddr(&addr, sock_path)
 	fd := c_socket(1, 1, 0)
@@ -1671,6 +1674,7 @@ incremental_try_client :: proc(out_path, src_path, abs_src: string, test_mode, s
 	}
 	if c_connect(fd, rawptr(&addr), addr_len) != 0 {
 		c_close(fd)
+		inc_debug_log("client connect failed")
 		return .Not_Available, ""
 	}
 	abs_out, out_err := os.get_absolute_path(out_path, context.allocator)
@@ -1787,13 +1791,33 @@ incremental_spawn_server :: proc(state: ^Incremental_State) {
 }
 
 @(private)
-incremental_fallback_reply :: proc(fd: i32, state: ^Incremental_State) -> bool {
+incremental_fallback_reply :: proc(fd: i32, state: ^Incremental_State, reason: string = "") -> bool {
+	if reason != "" {
+		inc_debug_log("fallback: %s", reason)
+	}
 	// Unlink before replying so a subsequent full build that respawns a daemon
 	// cannot have its freshly-bound socket removed by this exiting process.
 	unlink_socket_path(state.sock_path)
 	send_incremental_reply(fd, 1, "")
 	c_close(fd)
 	return false
+}
+
+// inc_debug_log appends a diagnostic line to ODINC_DEBUG_INC_LOG when set. The
+// daemon closes its stdio at spawn, so a file is the only way to see inside it.
+@(private)
+inc_debug_log :: proc(format: string, args: ..any) {
+	path, ok := os.lookup_env("ODINC_DEBUG_INC_LOG", context.allocator)
+	if !ok || path == "" {
+		return
+	}
+	f, err := os.open(path, os.O_APPEND | os.O_CREATE | os.O_WRONLY, os.Permissions_Read_All + {.Write_User})
+	if err != nil {
+		return
+	}
+	defer os.close(f)
+	fmt.fprintf(f, format, ..args)
+	fmt.fprintln(f)
 }
 
 
@@ -1899,6 +1923,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	flags, f_ok := get_u32(pre[:], &p)
 	slen, sl_ok := get_u32(pre[:], &p)
 	if !m_ok || !v_ok || !f_ok || !sl_ok || magic != 0x4f44494e || ver != 1 || slen > 1024 * 1024 {
+		inc_debug_log("bad request prefix: magic %x ver %x flags %x slen %x", magic, ver, flags, slen)
 		send_incremental_reply(fd, 1, "")
 		return false
 	}
@@ -1923,13 +1948,14 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	src_req := string(src_buf)
 	out_path := string(out_buf)
 	show_timings := (flags & 2) != 0
+	inc_debug_log("request %s", src_req)
 
 	if !incremental_deps_unchanged(state) {
-		return incremental_fallback_reply(fd, state)
+		return incremental_fallback_reply(fd, state, "dependencies changed")
 	}
 	data, read_err := os.read_entire_file(state.main_abs, context.allocator)
 	if read_err != nil {
-		return incremental_fallback_reply(fd, state)
+		return incremental_fallback_reply(fd, state, "main file unreadable")
 	}
 	text := string(data)
 	// #load content is invisible to the body/skeleton hashes that gate
@@ -1937,24 +1963,24 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	// stale constants. Fall back to a full build (which also respawns a
 	// daemon with fresh state), exactly like the persistent-session gate.
 	if load_gate_blocked(state.session.file, state.main_counts) {
-		return incremental_fallback_reply(fd, state)
+		return incremental_fallback_reply(fd, state, "load gate")
 	}
 	file_src: src.File
 	src.file_init(&file_src, state.main_abs, text)
 	diags: diag.List
 	new_ast, parsed := parse_main_file(&file_src, &diags)
 	if !parsed || len(diags.items) > 0 || new_ast == nil {
-		return incremental_fallback_reply(fd, state)
+		return incremental_fallback_reply(fd, state, "main parse failed")
 	}
 	if !packages.rewrite_incremental_file(&state.rewriting, new_ast, state.main_abs, text, &diags) {
-		return incremental_fallback_reply(fd, state)
+		return incremental_fallback_reply(fd, state, "rewrite failed")
 	}
 	t_parse := time.tick_now()
 	// Since the new AST and its source text live in the persistent arena, they
 	// remain valid for future incremental requests.
 	changed, edit_ok := incremental_apply_body_edits(state, new_ast, &diags)
 	if !edit_ok {
-		return incremental_fallback_reply(fd, state)
+		return incremental_fallback_reply(fd, state, "edit replay failed")
 	}
 	t_sema := time.tick_now()
 
@@ -1979,7 +2005,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		arena.destroy(&new_cache_ar)
 		context.allocator = persistent_alloc
 		arena.destroy(&req_ar)
-		return incremental_fallback_reply(fd, state)
+		return incremental_fallback_reply(fd, state, "emit failed")
 	}
 	arena.destroy(&state.cache_arena)
 	state.cache_arena = new_cache_ar
@@ -1988,7 +2014,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	if write_err := os.write_entire_file(out_path, image, perms); write_err != nil {
 		context.allocator = persistent_alloc
 		arena.destroy(&req_ar)
-		return incremental_fallback_reply(fd, state)
+		return incremental_fallback_reply(fd, state, "output write failed")
 	}
 	t_write := time.tick_now()
 	cc2: Cache_Context
@@ -2012,6 +2038,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 			time.duration_milliseconds(time.tick_diff(t_start, t_end)))
 	}
 	ok := send_incremental_reply(fd, 0, msg)
+	inc_debug_log("served %s in %.1f ms", src_req, time.duration_milliseconds(time.tick_diff(t_start, time.tick_now())))
 	// Keep the persisted emission entry current *after* the reply: a daemon
 	// restart then resumes from the last served request instead of the last
 	// full build, and the entry is re-validated on load like any other, so a
@@ -2057,6 +2084,7 @@ incremental_server_loop :: proc(listener: i32, state: ^Incremental_State) {
 		if conn < 0 {
 			continue
 		}
+		inc_debug_log("accept fd %d", conn)
 		keep := incremental_handle_request(conn, state)
 		c_close(conn)
 		state.build_count += 1
