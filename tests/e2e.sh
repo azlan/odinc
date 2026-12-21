@@ -22611,6 +22611,183 @@ main :: proc() {
 	if f(string("a"), "b") != "b" { os.exit(1) }
 }'
 
+# A procedure *type* cannot declare polymorphic parameters with `$T` (only a
+# named procedure declaration or a generic type parameter list can).
+expect_reject proc_type_alias_dollar_param "is not a type" 'package main
+
+F :: proc(x: $T) -> $T
+
+main :: proc() {}'
+
+expect_reject proc_type_distinct_dollar_param "is not a type" 'package main
+
+D :: distinct proc(x: $T) -> $T
+
+main :: proc() {}'
+
+expect_reject proc_type_alias_nested_dollar_param "is not a type" 'package main
+
+F :: proc(cb: proc(x: $T) -> T)
+
+main :: proc() {}'
+
+expect_reject proc_type_alias_unknown_type "NoSuchType" 'package main
+
+F :: proc(x: NoSuchType) -> NoSuchType
+
+main :: proc() {}'
+
+build_and_run proc_type_alias_declared_poly_valid 0 'package main
+
+F :: proc($T: typeid, x: T) -> T
+
+main :: proc() {}'
+
+# A procedure literal cannot declare its own polymorphic parameters; a written
+# `$T` in its signature is not a type. A literal merely using an enclosing
+# procedure's bare `T` stays valid (poly_proc_literal_enclosing_param above).
+expect_reject proc_literal_dollar_param_type "is not a type" 'package main
+
+main :: proc() {
+	f := proc(x: $T) -> T { return x }
+	_ = f
+}'
+
+# Inside an uninstantiated generic procedure the nested literal is not checked
+# yet; instantiating the enclosing procedure reports the error.
+build_and_run proc_literal_in_generic_uninstantiated 0 'package main
+
+outer :: proc($T: typeid, x: T) {
+	f := proc(y: T) -> $T { return y }
+	_ = f
+}
+
+main :: proc() {}'
+
+expect_reject proc_literal_in_generic_dollar_return "is not a type" 'package main
+
+outer :: proc($T: typeid, x: T) {
+	f := proc(y: T) -> $T { return y }
+	_ = f
+}
+
+main :: proc() { outer(int, 1) }'
+
+expect_reject proc_literal_in_generic_dollar_param "is not a type" 'package main
+
+outer :: proc($T: typeid, x: T) {
+	f := proc(y: $T) -> T { return y }
+	_ = f
+}
+
+main :: proc() { outer(int, 1) }'
+
+build_and_run proc_literal_in_generic_bare_types 0 'package main
+
+import "core:os"
+
+outer :: proc($T: typeid, x: T) {
+	f := proc(y: T) -> T { return y }
+	if f(x) != x { os.exit(1) }
+}
+
+main :: proc() { outer(int, 5) }'
+
+expect_reject nested_named_proc_dollar_return "Undeclared polymorphic parameter" 'package main
+
+main :: proc() {
+	inner :: proc(y: int) -> $T { return y }
+	_ = inner
+}'
+
+# A generic struct instantiation rejects a written `$T` in its fields or
+# `where` clause, and a false `where` clause using size_of is evaluated.
+expect_reject generic_struct_where_dollar "is not a type" 'package main
+
+S :: struct($T: typeid) where size_of($T) > 0 { x: T }
+
+main :: proc() { _ = S(int){1} }'
+
+expect_reject generic_struct_where_false_sizeof "'where' clause evaluated to false" 'package main
+
+S :: struct($T: typeid) where size_of(T) > 100 { x: T }
+
+main :: proc() { _ = S(int){1} }'
+
+expect_reject generic_struct_field_dollar "is not a type" 'package main
+
+S :: struct($T: typeid) { x: $T }
+
+main :: proc() { _ = S(int){1} }'
+
+expect_reject generic_union_where_dollar "is not a type" 'package main
+
+U :: union($T: typeid) where size_of($T) > 0 { T }
+
+main :: proc() { _ = U(int)(1) }'
+
+build_and_run generic_struct_where_sizeof_valid 0 'package main
+
+import "core:os"
+
+S :: struct($T: typeid) where size_of(T) > 0 { x: T }
+
+main :: proc() {
+	s := S(int){42}
+	if s.x != 42 { os.exit(1) }
+}'
+
+build_and_run generic_struct_where_dollar_uninstantiated 0 'package main
+
+S :: struct($T: typeid) where size_of($T) > 0 { x: T }
+
+main :: proc() {}'
+
+# A default argument expression cannot use `$T` and cannot reference another
+# parameter; generic-typed defaults using bare T stay valid.
+expect_reject default_arg_dollar_type "is not a type" 'package main
+
+f :: proc($T: typeid, x: T = $T) {}
+
+main :: proc() {}'
+
+expect_reject default_arg_dollar_proc_type "is not a type" 'package main
+
+f :: proc($T: typeid, p: proc() -> T = $T) {}
+
+main :: proc() {}'
+
+expect_reject default_arg_sizeof_dollar "is not a type" 'package main
+
+f :: proc($T: typeid, x: int = size_of($T)) {}
+
+main :: proc() {}'
+
+expect_reject default_arg_param_reference "Default parameter cannot be another parameter" 'package main
+
+f :: proc($T: typeid, y: T, x: T = y) {}
+
+main :: proc() {}'
+
+expect_reject default_arg_param_reference_plain "Default parameter cannot be another parameter" 'package main
+
+f :: proc(a: int, b: int = a) {}
+
+main :: proc() {}'
+
+build_and_run default_arg_generic_typed_valid 0 'package main
+
+import "core:os"
+
+f :: proc($T: typeid, x: T = T(3), n: int = size_of(T)) -> T {
+	if n != 8 { os.exit(2) }
+	return x
+}
+
+main :: proc() {
+	if f(int) != 3 { os.exit(1) }
+}'
+
 # A global constant whose initializer is a failing generic instantiation must
 # report the instantiation error: alias candidates are resolved speculatively,
 # and the discarded diagnostics used to leave the constant silently dropped
