@@ -11219,6 +11219,55 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A multi-assignment into #soa element swizzles has no single lvalue address:
+# every lane is written into its real column (chained lanes, several targets on
+# one element, split fields, a '#soa^' pointer, and a scalar broadcast from a
+# multi-return call).
+_SOA_MULTI_ASSIGN_SWIZZLE='package main
+SP :: struct { #soa_split pos: [3]int, id: int }
+f :: proc() -> ([2]int, int) { return {7, 8}, 9 }
+main :: proc() -> int {
+	s := #soa[2][3]int{}
+	s[1] = {0, 1, 2}
+	s[1].xy, s[1].zx = s[1].zx, s[1].xy
+	w1 := [3]int{1, 0, 0}
+	if s[1] != w1 { return 1 }
+	s2 := #soa[2][3]int{}
+	s2[1] = {0, 1, 2}
+	s2[1].zyx.xy, s2[1].zyx.zx = s2[1].zyx.zx, s2[1].zyx.xy
+	w2 := [3]int{2, 2, 1}
+	if s2[1] != w2 { return 2 }
+	s3 := #soa[2][3]int{}
+	s3[1] = {0, 1, 2}
+	i := 1
+	s3[i].x, s3[i].y = 5, 6
+	w3 := [3]int{5, 6, 2}
+	if s3[1] != w3 { return 3 }
+	sp := #soa[2]SP{}
+	sp[1] = {{0, 1, 2}, 5}
+	sp[1].pos.xy, sp[1].pos.zx = sp[1].pos.zx, sp[1].pos.xy
+	w4 := SP{{1, 0, 0}, 5}
+	if sp[1] != w4 { return 4 }
+	p := &sp[1]
+	p.pos.yx, p.pos.zx = p.pos.zx, p.pos.yx
+	w5 := SP{{1, 0, 0}, 5}
+	if sp[1] != w5 { return 5 }
+	s4 := #soa[2][3]int{}
+	s4[1] = {0, 1, 2}
+	x: int
+	s4[1].zx, x = f()
+	w6 := [3]int{8, 1, 7}
+	if s4[1] != w6 || x != 9 { return 6 }
+	s5 := #soa[2][3]int{}
+	s5[1] = {0, 1, 2}
+	s5[1].yx, s5[1].zx = f()
+	w7 := [3]int{9, 7, 9}
+	if s5[1] != w7 { return 7 }
+	return 42
+}'
+build_and_run soa_multi_assign_swizzle 42 "$_SOA_MULTI_ASSIGN_SWIZZLE"
+build_and_run_ssa soa_multi_assign_swizzle_ssa 42 "$_SOA_MULTI_ASSIGN_SWIZZLE"
+
 build_and_run cstring_range_switch 42 'package main
 classify :: proc(text: cstring) -> int {
 	switch text {

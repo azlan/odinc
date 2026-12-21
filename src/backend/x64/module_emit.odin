@@ -5721,6 +5721,18 @@ Soa_Loc :: struct {
 	dyn_stride: int,
 }
 
+// A multi-assignment target that is a multi-lane swizzle of an #soa element:
+// the element base and index are evaluated once, in target order, and every
+// lane is written into its real column from the assignment's result temp.
+@(private)
+Soa_Sw_Target :: struct {
+	base_slot: int,
+	idx_slot:  int,
+	soa_id:    types.ID,
+	first:     int,
+	ok:        bool,
+}
+
 @(private)
 soa_loc_id :: proc(tt: ^types.Table, loc: Soa_Loc) -> types.ID {
 	t := loc.ptr.type if loc.ptr != nil else loc.index.left.type
@@ -5941,6 +5953,50 @@ soa_multileaf_target :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (loc: Soa
 	return {}, false
 }
 
+// soa_swizzle_target_check reports whether a multi-lane swizzle target selects
+// uniform leaves of one #soa element, without evaluating anything: the
+// element location, its type and the first selected column.
+@(private)
+soa_swizzle_target_check :: proc(p: ^Proc_Builder, lhs: ^checked.Expr) -> (loc: Soa_Loc, soa_id: types.ID, first: int, ok: bool) {
+	tt := &p.m.program.types
+	lanes: [16]int
+	base, count := swizzle_flatten(lhs, &lanes)
+	if base == nil || count < 2 || count > 16 {
+		return {}, types.INVALID, -1, false
+	}
+	loc_v, loc_ok := soa_target(p, base)
+	if !loc_ok || loc_v.dyn != nil {
+		return {}, types.INVALID, -1, false
+	}
+	soa_id = soa_loc_id(tt, loc_v)
+	lane_sz := types.size_of(tt, types.elem_of(tt, strip_distinct_mat(tt, lhs.type)))
+	first_v, _, plan_ok := soa_swizzle_plan(tt, loc_v, soa_id, count, lanes, lane_sz)
+	if !plan_ok {
+		return {}, types.INVALID, -1, false
+	}
+	return loc_v, soa_id, first_v, true
+}
+
+// emit_soa_swizzle_from_temp writes the lanes of a multi-lane swizzle target
+// staged in the result temp at src_off into their real #soa columns. The
+// source lane order is the swizzle's written order; `broadcast` replays the
+// single source lane for every target lane (a scalar assigned to a swizzle).
+@(private)
+emit_soa_swizzle_from_temp :: proc(p: ^Proc_Builder, t: Soa_Sw_Target, lhs: ^checked.Expr, src_off: int, broadcast: bool) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	lanes: [16]int
+	_, count := swizzle_flatten(lhs, &lanes)
+	lane_sz := types.size_of(tt, types.elem_of(tt, strip_distinct_mat(tt, lhs.type)))
+	for k in 0 ..< count {
+		emit_soa_col_addr(p, t.base_slot, t.idx_slot, t.soa_id, t.first + lanes[k])
+		mov_r64_r64(e, .RCX, .RAX)
+		src_k := 0 if broadcast else k
+		lea_r64_m64(e, .RAX, .RBP, -i32(src_off) + i32(src_k * lane_sz))
+		emit_copy_bytes(e, lane_sz)
+	}
+}
+
 // emit_soa_field_scatter writes the bytes of a field staged at src_slot (a
 // pointer to field_size bytes) into the SOA leaf columns they came from.
 @(private)
@@ -5969,6 +6025,40 @@ emit_soa_field_scatter :: proc(p: ^Proc_Builder, loc: Soa_Loc, src_slot: int) {
 	}
 }
 
+// soa_swizzle_plan checks that every lane of a swizzle selects a uniform leaf
+// of the #soa element field at loc: it returns the first selected leaf index
+// and the number of consecutive leaves starting there.
+@(private)
+soa_swizzle_plan :: proc(tt: ^types.Table, loc: Soa_Loc, soa_id: types.ID, count: int, lanes: [16]int, lane_sz: int) -> (first: int, nlanes: int, ok: bool) {
+	info := types.info_of(tt, soa_id)
+	leaves := types.soa_flatten_fields(tt, strip_distinct_mat(tt, info.elem))
+	defer delete(leaves)
+	first = -1
+	for leaf, li in leaves {
+		if leaf.elem_offset == loc.elem_off {
+			first = li
+			break
+		}
+	}
+	if first < 0 {
+		return -1, 0, false
+	}
+	for k := 0; first + k < len(leaves); k += 1 {
+		leaf := leaves[first + k]
+		if lane_sz == 0 || leaf.elem_offset != loc.elem_off + k * lane_sz || types.size_of(tt, leaf.type) != lane_sz {
+			break
+		}
+		nlanes += 1
+	}
+	for k in 0 ..< count {
+		lane_i := lanes[k]
+		if lane_i < 0 || lane_i >= nlanes {
+			return first, nlanes, false
+		}
+	}
+	return first, nlanes, true
+}
+
 // emit_soa_swizzle_store writes a multi-lane swizzle assigned to an #soa
 // element field (`s[i].col.yx = v`, `p.pos.yx = v`): each lane goes to its own
 // leaf column. Reports whether it handled the target (the lanes must be
@@ -5990,33 +6080,10 @@ emit_soa_swizzle_store :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) -> bool {
 		return false
 	}
 	soa_id := soa_loc_id(tt, loc)
-	info := types.info_of(tt, soa_id)
-	leaves := types.soa_flatten_fields(tt, strip_distinct_mat(tt, info.elem))
-	defer delete(leaves)
-	first := -1
-	for leaf, li in leaves {
-		if leaf.elem_offset == loc.elem_off {
-			first = li
-			break
-		}
-	}
-	if first < 0 {
-		return false
-	}
 	lane_sz := types.size_of(tt, types.elem_of(tt, strip_distinct_mat(tt, sw.type)))
-	nlanes := 0
-	for k := 0; first + k < len(leaves); k += 1 {
-		leaf := leaves[first + k]
-		if lane_sz == 0 || leaf.elem_offset != loc.elem_off + k * lane_sz || types.size_of(tt, leaf.type) != lane_sz {
-			break
-		}
-		nlanes += 1
-	}
-	for k in 0 ..< sw_count {
-		lane_i := sw_lanes[k]
-		if lane_i < 0 || lane_i >= nlanes {
-			return false
-		}
+	first, _, plan_ok := soa_swizzle_plan(tt, loc, soa_id, sw_count, sw_lanes, lane_sz)
+	if !plan_ok {
+		return false
 	}
 	rhs_sz := types.size_of(tt, sw.type)
 	rhs_off := alloc_temp(p, rhs_sz)
@@ -21052,13 +21119,16 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		// gather temp, so the columns are written back after the store.
 		lhs_soa_locs: []Soa_Loc = nil
 		lhs_soa_ok: []bool = nil
+		lhs_sw: []Soa_Sw_Target = nil
 		if !direct {
 			lhs_slots_off = alloc_temp(p, n * 8)
 			lhs_soa_locs = make([]Soa_Loc, n)
 			lhs_soa_ok = make([]bool, n)
+			lhs_sw = make([]Soa_Sw_Target, n)
 			defer {
 				delete(lhs_soa_locs)
 				delete(lhs_soa_ok)
+				delete(lhs_sw)
 			}
 			for lhs, i in stmt.lhs_list {
 				if loc_ms, ok_ms := soa_multileaf_target(p, lhs); ok_ms {
@@ -21070,7 +21140,22 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				// A multi-lane swizzle has no single address: keep the base
 				// address and scatter the lanes from the result temp below.
 				if lhs.kind == .Swizzle && len(lhs.indices) > 1 && len(lhs.args) > 0 {
-					emit_lvalue_addr(p, lhs.args[0])
+					loc_sw, id_sw, first_sw, ok_sw := soa_swizzle_target_check(p, lhs)
+					// A multi-call target can only take the per-lane path when
+					// the returned value has the swizzle's type, or is a scalar
+					// replayed for every lane.
+					usable_sw := ok_sw
+					if usable_sw && is_multi {
+						ret_sw := call_return_type_at(p, stmt.exprs[0], i)
+						lane_sz_sw := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, lhs.type)))
+						usable_sw = ret_sw == lhs.type || types.size_of(&p.m.program.types, ret_sw) == lane_sz_sw
+					}
+					if usable_sw {
+						base_slot_sw, idx_slot_sw, _ := soa_loc_prepare(p, loc_sw)
+						lhs_sw[i] = Soa_Sw_Target{base_slot = base_slot_sw, idx_slot = idx_slot_sw, soa_id = id_sw, first = first_sw, ok = true}
+					} else {
+						emit_lvalue_addr(p, lhs.args[0])
+					}
 				} else if lhs.kind == .Index && lhs.left != nil && is_map_expr_type(&p.m.program.types, lhs.left.type) {
 
 					// A map target has no address until its key exists:
@@ -21078,6 +21163,9 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					emit_map_index_addr(p, lhs, true)
 				} else {
 					emit_lvalue_addr(p, lhs)
+				}
+				if lhs_sw != nil && lhs_sw[i].ok {
+					continue
 				}
 				mov_m64_r64(e, .RBP, -i32(lhs_slots_off) + i32(i * 8), .RAX)
 			}
@@ -21114,6 +21202,9 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 						mov_r64_m64(e, .RCX, .RBP, -i32(lhs_slots_off) + i32(i * 8))
 						mov_m64_r64(e, .RBP, -i32(slot_tmp), .RCX)
 						emit_bit_field_store(p, stmt.lhs_list[i], slot_tmp)
+					} else if lhs_sw != nil && lhs_sw[i].ok {
+						// Each lane goes to its real #soa column.
+						emit_soa_swizzle_from_temp(p, lhs_sw[i], stmt.lhs_list[i], res_off - src_off, ret_type != target_type)
 					} else {
 						emit_store_value_via_ptr_slot(p, target_type, -i32(lhs_slots_off) + i32(i * 8), 0)
 						if lhs_soa_ok != nil && lhs_soa_ok[i] {
@@ -21142,10 +21233,15 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				lhs := stmt.lhs_list[i]
 				off := return_slot_offset(tt, lhs.type, &cursor)
 				if lhs.kind == .Swizzle && len(lhs.indices) > 1 && len(lhs.args) > 0 {
-					elem_sz := types.size_of(tt, types.elem_of(tt, strip_distinct_mat(tt, lhs.type)))
-					for sw_idx, sw_lane in lhs.indices {
-						emit_load_value_from_rbp(p, types.elem_of(tt, strip_distinct_mat(tt, lhs.type)), -i32(result_off) + i32(off) + i32(sw_lane * elem_sz))
-						emit_store_value_via_ptr_slot(p, types.elem_of(tt, strip_distinct_mat(tt, lhs.type)), -i32(lhs_slots_off) + i32(i * 8), i32(sw_idx * elem_sz))
+					if lhs_sw != nil && lhs_sw[i].ok {
+						// Each lane goes to its real #soa column.
+						emit_soa_swizzle_from_temp(p, lhs_sw[i], lhs, result_off - off, false)
+					} else {
+						elem_sz := types.size_of(tt, types.elem_of(tt, strip_distinct_mat(tt, lhs.type)))
+						for sw_idx, sw_lane in lhs.indices {
+							emit_load_value_from_rbp(p, types.elem_of(tt, strip_distinct_mat(tt, lhs.type)), -i32(result_off) + i32(off) + i32(sw_lane * elem_sz))
+							emit_store_value_via_ptr_slot(p, types.elem_of(tt, strip_distinct_mat(tt, lhs.type)), -i32(lhs_slots_off) + i32(i * 8), i32(sw_idx * elem_sz))
+						}
 					}
 				} else {
 					emit_load_value_from_rbp(p, lhs.type, -i32(result_off) + i32(off))
