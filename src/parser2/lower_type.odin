@@ -38,6 +38,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 		te.kind = .Polymorphic
 		if n.a != nil {
 			te.name = n.a.text
+			te.poly_ident_pos = int(n.a.begin)
 		}
 		if n.b != nil {
 			te.elem = lower_type(l, n.b)
@@ -243,6 +244,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 			case .Poly_Type:
 				if n.b.a != nil {
 					te.bitset_underlying = arena_str2(l, "$", n.b.a.text)
+					te.poly_ident_pos = int(n.b.a.begin)
 				}
 			case .Basic_Lit:
 				if tok, ok := literal_token(l, int(n.b.begin)); ok {
@@ -447,6 +449,9 @@ lower_array_count :: proc(l: ^Lower, n: ^Node, te: ^ast.Type_Expr, is_cols: bool
 		name := "$"
 		if x.a != nil {
 			name = arena_str2(l, "$", x.a.text)
+			if te.poly_ident_pos == 0 {
+				te.poly_ident_pos = int(x.a.begin)
+			}
 		}
 		if is_cols {
 			te.mat_cols_name = name

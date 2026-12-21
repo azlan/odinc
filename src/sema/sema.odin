@@ -19718,6 +19718,142 @@ type_expr_has_unresolved_named :: proc(tt: ^types.Table, te: ^ast.Type_Expr) -> 
 	}
 	return false
 }
+// return_type_poly_walk diagnoses written `$Name` polymorphic references in
+// a return type expression. The reference checker rejects them in the
+// procedure that establishes the polymorphic parameter scope
+// (`proc(x: $T) -> $T`, also `-> [2]$T`, `-> [$N]int`, `-> bit_set[$E]`,
+// `-> [size_of($T)]u8`): the return must name the parameter without `$`.
+// Bare poly names are fine. Nested procedure types are their own scope and
+// are not descended into. Returns true when any diagnostic was emitted.
+@(private)
+return_type_poly_walk :: proc(diags: ^diag.List, te: ^ast.Type_Expr) -> bool {
+	if te == nil {
+		return false
+	}
+	found := false
+	if te.kind == .Polymorphic && te.poly_ident_pos > 0 {
+		diag.add(diags, te.poly_ident_pos, "Undeclared polymorphic parameter '%s' in return type", te.name)
+		found = true
+	}
+	if len(te.array_len_name) > 1 && te.array_len_name[0] == '$' {
+		p_rpw := te.poly_ident_pos
+		if p_rpw == 0 {
+			p_rpw = te.pos
+		}
+		diag.add(diags, p_rpw, "Undeclared polymorphic parameter '%s' in return type", te.array_len_name[1:])
+		found = true
+	}
+	if len(te.mat_cols_name) > 1 && te.mat_cols_name[0] == '$' {
+		p_rpw := te.poly_ident_pos
+		if p_rpw == 0 {
+			p_rpw = te.pos
+		}
+		diag.add(diags, p_rpw, "Undeclared polymorphic parameter '%s' in return type", te.mat_cols_name[1:])
+		found = true
+	}
+	if te.kind == .Bit_Set && len(te.bitset_underlying) > 1 && te.bitset_underlying[0] == '$' {
+		p_rpw := te.poly_ident_pos
+		if p_rpw == 0 {
+			p_rpw = te.pos
+		}
+		diag.add(diags, p_rpw, "Undeclared polymorphic parameter '%s' in return type", te.bitset_underlying[1:])
+		found = true
+	}
+	if te.kind == .Procedure {
+		return found
+	}
+	if return_type_poly_walk(diags, te.elem) {
+		found = true
+	}
+	if return_type_poly_walk(diags, te.key_elem) {
+		found = true
+	}
+	if return_type_poly_walk(diags, te.bitset_underlying_te) {
+		found = true
+	}
+	if return_type_poly_walk(diags, te.anon_bit_backing) {
+		found = true
+	}
+	if return_type_poly_walk(diags, te.when_else) {
+		found = true
+	}
+	if return_type_poly_walk(diags, te.array_index_type) {
+		found = true
+	}
+	for ta in te.type_args {
+		if return_type_poly_walk(diags, ta) {
+			found = true
+		}
+	}
+	for &fld in te.anon_fields {
+		if return_type_poly_walk(diags, fld.type_expr) {
+			found = true
+		}
+	}
+	for tv in te.anon_variants {
+		if return_type_poly_walk(diags, tv) {
+			found = true
+		}
+	}
+	if return_type_expr_poly_walk(diags, te.array_len_expr) {
+		found = true
+	}
+	if return_type_expr_poly_walk(diags, te.const_expr) {
+		found = true
+	}
+	if return_type_expr_poly_walk(diags, te.mat_cols_expr) {
+		found = true
+	}
+	if return_type_expr_poly_walk(diags, te.bitset_lower_expr) {
+		found = true
+	}
+	if return_type_expr_poly_walk(diags, te.bitset_upper_expr) {
+		found = true
+	}
+	if return_type_expr_poly_walk(diags, te.when_cond) {
+		found = true
+	}
+	return found
+}
+
+// return_type_expr_poly_walk is the expression half of
+// return_type_poly_walk: a written `$Name` reaching a type position inside
+// an array-length or similar expression (`[size_of($T)]u8`) appears as a
+// type expression attached to the operand.
+@(private)
+return_type_expr_poly_walk :: proc(diags: ^diag.List, e: ^ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	found := false
+	if e.type_expr != nil && return_type_poly_walk(diags, e.type_expr) {
+		found = true
+	}
+	if return_type_expr_poly_walk(diags, e.left) {
+		found = true
+	}
+	if return_type_expr_poly_walk(diags, e.right) {
+		found = true
+	}
+	if return_type_expr_poly_walk(diags, e.low) {
+		found = true
+	}
+	if return_type_expr_poly_walk(diags, e.high) {
+		found = true
+	}
+	for a_rpw in e.args {
+		if return_type_expr_poly_walk(diags, a_rpw) {
+			found = true
+		}
+	}
+	for k_rpw in e.key_exprs {
+		if return_type_expr_poly_walk(diags, k_rpw) {
+			found = true
+		}
+	}
+	return found
+}
+
 @(private)
 type_expr_has_polymorphic :: proc(te: ^ast.Type_Expr) -> bool {
 	if te == nil {
@@ -46273,6 +46409,22 @@ types.add_alias(&program.types, cd.name, tid)
 	for &apd, apd_index in file.procs {
 		if apd.name == "main" {
 			has_main = true
+		}
+		// A written `$Name` in a return type is rejected at declaration time
+		// by the reference checker (the return must use the bare parameter
+		// name). Templates are never signature-resolved unless instantiated,
+		// so diagnose here, exactly once, for every top-level declaration.
+		// Nested procedure literals are checked in the enclosing scope,
+		// where an enclosing polymorphic parameter may be named with `$`.
+		if apd.parent_proc_name == "" && !is_anon_literal_name(apd.name) {
+			for &rp_rp in apd.returns {
+				if return_type_poly_walk(diags, rp_rp.type_expr) {
+					valid = false
+				}
+			}
+			if return_type_poly_walk(diags, apd.return_type) {
+				valid = false
+			}
 		}
 		if len(apd.poly_names) == 0 && len(apd.enclosing_poly_names) == 0 {
 			continue

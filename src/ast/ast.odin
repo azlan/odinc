@@ -18,6 +18,12 @@ Type_Expr :: struct {
 	struct_packed: bool,
 	struct_simple: bool,
 	pos: int,
+	// For a written `$Name` polymorphic reference (a Polymorphic node, or an
+	// array/matrix length name or bit_set underlying name written with `$`):
+	// the position of the name after the `$`; 0 otherwise. Sema uses it to
+	// tell a written `$T` apart from a bare poly name `T`, which lower to the
+	// same node kind / name shape.
+	poly_ident_pos: int,
 	elem: ^Type_Expr,
 	key_elem: ^Type_Expr,
 	array_len: int,
