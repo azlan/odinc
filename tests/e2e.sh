@@ -19,8 +19,10 @@ export ODINC_NO_CACHE="${ODINC_NO_CACHE:-1}"
 pass=0
 fail=0
 
-# Run independent inline e2e cases concurrently. Each helper writes to its own
-# $TMP/$name paths; ordered results are printed and counted by flush_e2e_jobs.
+# Run independent inline e2e cases concurrently. Each case runs in its own
+# $TMP/case-NNNNN subtree (helpers write $TMP/$name paths inside it), so no two
+# concurrent cases can share a source, binary or error path; ordered results are
+# printed and counted by flush_e2e_jobs.
 DEFAULT_JOBS="$(nproc 2>/dev/null || echo 4)"
 if (( DEFAULT_JOBS > 8 )); then DEFAULT_JOBS=8; fi
 E2E_JOBS="${E2E_JOBS:-$DEFAULT_JOBS}"
@@ -31,11 +33,16 @@ E2E_LOG_FILES=()
 mkdir -p "$TMP/.e2e_logs"
 
 e2e_run_async() {
-	local log
-	log="$TMP/.e2e_logs/$(printf '%05d' "$E2E_SEQ").log"
+	local id log
+	id="$(printf '%05d' "$E2E_SEQ")"
 	E2E_SEQ=$((E2E_SEQ + 1))
+	log="$TMP/.e2e_logs/$id.log"
 	E2E_LOG_FILES+=("$log")
-	( "$@" ) >"$log" 2>&1 &
+	# Cases run concurrently and a name is not guaranteed to be unique (a
+	# direct case and its SSA twin, or two cases reusing a name), so each case
+	# gets its own $TMP subtree: writing a binary while another case executes
+	# the same path fails with ETXTBSY.
+	( TMP="$TMP/case-$id"; mkdir -p "$TMP"; "$@" ) >"$log" 2>&1 &
 	E2E_PENDING=$((E2E_PENDING + 1))
 	if (( E2E_PENDING >= E2E_JOBS )); then
 		wait -n || true
