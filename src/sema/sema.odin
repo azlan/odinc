@@ -5248,7 +5248,7 @@ const_eval_procedure_of :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, 
 	return Const_Value{type = pt}, true
 }
 
-const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
+const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) #no_bounds_check {
 	const_eval_depth += 1
 	defer {
 		const_eval_depth -= 1
