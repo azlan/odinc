@@ -7919,6 +7919,22 @@ lower_matrix_conj :: proc(l: ^Lowerer, ty: types.ID, x: Value_ID) -> Value_ID {
 	return INVALID_VALUE
 }
 
+// lower_complex_neg negates a complex64/128 value as 0 - a per component: the
+// reference's aggregate (matrix lane) negation. Unlike a sign flip this turns
+// -0 into +0 and quiets signaling NaNs, exactly like the two SSE subtractions
+// the reference emits.
+@(private)
+lower_complex_neg :: proc(l: ^Lowerer, ty: types.ID, v: Value_ID) -> Value_ID {
+	elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, ty))
+	zero := const_float(&l.b, elem, 0)
+	re := complex_component_op(l, .FSub, elem, zero, complex_component(l, v, ty, 0))
+	im := complex_component_op(l, .FSub, elem, zero, complex_component(l, v, ty, 1))
+	if l.failed {
+		return INVALID_VALUE
+	}
+	return complex_pack(l, ty, re, im)
+}
+
 // lower_matrix_neg negates every element of a matrix.
 @(private)
 lower_matrix_neg :: proc(l: ^Lowerer, ty: types.ID, x: Value_ID) -> Value_ID {
@@ -7937,6 +7953,21 @@ lower_matrix_neg :: proc(l: ^Lowerer, ty: types.ID, x: Value_ID) -> Value_ID {
 		for off := 0; off < osize; off += esize {
 			v := matrix_load(l, x, off, elem)
 			nv := lower_complex32_binary(l, .Sub, elem, elem, zero, v)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			matrix_store(l, buf, off, elem, nv)
+		}
+		return buf
+	}
+	if ek == .Complex64 || ek == .Complex128 {
+		// 8-byte complex lanes (M8.184): the reference negates matrix lanes as
+		// 0 - a per component (signed zeros become +0, signaling NaNs quiet),
+		// not by sign flips like a scalar or an array element; the direct
+		// emitter was fixed to the same sequence.
+		for off := 0; off < osize; off += esize {
+			v := matrix_load(l, x, off, elem)
+			nv := lower_complex_neg(l, elem, v)
 			if l.failed {
 				return INVALID_VALUE
 			}
@@ -9434,6 +9465,17 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 			flipped := binary(&l.b, .Xor, types.U16, bits, const_int(&l.b, types.U16, 0x8000))
 			return convert(&l.b, .Bitcast, e.type, flipped)
 		}
+		if types.kind_of(l.tt, resolve_distinct_type(l.tt, e.type)) == .Complex64 {
+			// A scalar complex64 (not complex32, handled above) negates by
+			// flipping both packed f32 sign bits - the oracle and the direct
+			// emitter agree, and a flip keeps signed zeros and NaN payloads.
+			// The integer Neg below would be selected on an XMM operand and
+			// panic the encoder (M8.184); a matrix lane instead negates as
+			// 0 - a per component (lower_matrix_neg).
+			bits := convert(&l.b, .Bitcast, types.U64, x)
+			flipped := binary(&l.b, .Xor, types.U64, bits, const_int(&l.b, types.U64, 0x8000_0000_8000_0000))
+			return convert(&l.b, .Bitcast, e.type, flipped)
+		}
 		if is_float_scalar(types.kind_of(l.tt, e.type)) {
 			return unary(&l.b, .FNeg, e.type, x)
 		}
@@ -10586,6 +10628,13 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 			lower_failf(l, "comparison of %s values", types.name_of(l.tt, operand_type))
 			return INVALID_VALUE
 		case .Complex64:
+			if op == .Eq || op == .Ne {
+				eq := lower_complex_eq_value(l, operand_type, x, y)
+				if l.failed {
+					return INVALID_VALUE
+				}
+				return invert_bool_if(l, eq, op == .Ne)
+			}
 			lower_failf(l, "comparison of %s values", types.name_of(l.tt, operand_type))
 			return INVALID_VALUE
 		case .CString:
@@ -11175,6 +11224,28 @@ eq_branch_if_mismatch :: proc(l: ^Lowerer, mismatch: Value_ID, fail_bb: Block_ID
 	l.terminated = false
 }
 
+// lower_complex_eq_value compares two complex values by numeric value: each
+// component with IEEE float equality (NaN never equal, +0 equals -0), matching
+// the reference's `==` and the direct emitter. complex64 halves are packed f32
+// components, complex128 is a pair of f64 words.
+@(private)
+lower_complex_eq_value :: proc(l: ^Lowerer, ty: types.ID, x, y: Value_ID) -> Value_ID {
+	elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, ty))
+	if types.kind_of(l.tt, elem) == .F16 {
+		// complex32 equality keeps its precise decline (M8.164): its
+		// comparisons are not part of the 8-byte complex work here.
+		lower_failf(l, "comparison of %s values", types.name_of(l.tt, ty))
+		return INVALID_VALUE
+	}
+	xr := complex_component(l, x, ty, 0)
+	yr := complex_component(l, y, ty, 0)
+	xi := complex_component(l, x, ty, 1)
+	yi := complex_component(l, y, ty, 1)
+	re_eq := fcmp(&l.b, .Eq, xr, yr)
+	im_eq := fcmp(&l.b, .Eq, xi, yi)
+	return binary(&l.b, .And, types.BOOL, re_eq, im_eq)
+}
+
 // lower_deep_eq emits a content comparison of two values of any aggregate /
 // content-compared type and returns a bool. On mismatch the emitted code
 // branches to a shared fail block, mirroring the direct emitter's
@@ -11253,10 +11324,6 @@ lower_eq_addr_check_inner :: proc(l: ^Lowerer, ty: types.ID, x_addr, y_addr: Val
 		lower_eq_mem_check(l, base, x_addr, y_addr, fail_bb)
 		return
 	}
-	if kind == .Complex64 {
-		lower_failf(l, "comparison of %s values", types.name_of(l.tt, ty))
-		return
-	}
 	if kind == .Simd {
 		// 16-byte SIMD at an address: compare the lanes in place.
 		lower_eq_simd_check(l, base, x_addr, y_addr, fail_bb)
@@ -11300,7 +11367,12 @@ lower_eq_value_check :: proc(l: ^Lowerer, ty: types.ID, x, y: Value_ID, fail_bb:
 		return
 	}
 	if kind == .Complex64 {
-		lower_failf(l, "comparison of %s values", types.name_of(l.tt, ty))
+		eq := lower_complex_eq_value(l, ty, x, y)
+		if l.failed {
+			return
+		}
+		ne := icmp(&l.b, .Eq, types.BOOL, eq, const_int(&l.b, types.BOOL, 0))
+		eq_branch_if_mismatch(l, ne, fail_bb)
 		return
 	}
 	if kind == .F16 {
@@ -11420,12 +11492,17 @@ lower_eq_quaternion_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr
 @(private)
 lower_eq_scalar_check :: proc(l: ^Lowerer, elem: types.ID, x_ptr, y_ptr: Value_ID, fail_bb: Block_ID) {
 	kind := types.kind_of(l.tt, resolve_distinct_type(l.tt, elem))
-	if kind == .Complex64 || kind == .Complex128 {
-		lower_failf(l, "comparison of %s values", types.name_of(l.tt, elem))
-		return
-	}
 	xv := load(&l.b, x_ptr, elem)
 	yv := load(&l.b, y_ptr, elem)
+	if kind == .Complex64 || kind == .Complex128 {
+		eq := lower_complex_eq_value(l, elem, xv, yv)
+		if l.failed {
+			return
+		}
+		ne := icmp(&l.b, .Eq, types.BOOL, eq, const_int(&l.b, types.BOOL, 0))
+		eq_branch_if_mismatch(l, ne, fail_bb)
+		return
+	}
 	if kind == .F16 {
 		// A half is an integer-class bit pattern here: widen both lanes to
 		// f32 (the selector turns the pair into the direct emitter's own
