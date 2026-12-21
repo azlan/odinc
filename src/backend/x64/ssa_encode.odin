@@ -404,12 +404,57 @@ enc_vec_alu :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	case .Vec_Psadbw: psadbw_xmm_xmm(e, acc, .XMM1)
 	case .Vec_Pmaddwd: pmaddwd_xmm_xmm(e, acc, .XMM1)
 	case .Vec_Pmaddubsw: pmaddubsw_xmm_xmm(e, acc, .XMM1)
+	case .Vec_Aesenc:      aesenc_xmm_xmm(e, acc, .XMM1)
+	case .Vec_Aesenclast:  aesenclast_xmm_xmm(e, acc, .XMM1)
+	case .Vec_Aesdec:      aesdec_xmm_xmm(e, acc, .XMM1)
+	case .Vec_Aesdeclast:  aesdeclast_xmm_xmm(e, acc, .XMM1)
+	case .Vec_Pshufb:      pshufb_xmm_xmm(e, acc, .XMM1)
+	case .Vec_Sha1nexte:   sha1nexte_xmm_xmm(e, acc, .XMM1)
+	case .Vec_Sha1msg1:    sha1msg1_xmm_xmm(e, acc, .XMM1)
+	case .Vec_Sha1msg2:    sha1msg2_xmm_xmm(e, acc, .XMM1)
+	case .Vec_Sha256msg1:  sha256msg1_xmm_xmm(e, acc, .XMM1)
+	case .Vec_Sha256msg2:  sha256msg2_xmm_xmm(e, acc, .XMM1)
+	case .Vec_Sha1rnds4:   sha1rnds4_xmm_xmm(e, acc, .XMM1, u8(inst.imm) & 0x3)
+	case .Vec_Cvtsd2ss:    cvtsd2ss_xmm_xmm(e, acc, .XMM1)
 	case .Vec_Shl, .Vec_Shr, .Vec_Shr_A:
 		enc_vec_shift(s, inst, acc, esize)
 		enc_store_vec(s, inst.dst, acc)
 		return
 	}
 	enc_store_vec(s, inst.dst, acc)
+}
+
+// enc_vec_intr_unary encodes the unary 128-bit intrinsics (aesimc,
+// aeskeygenassist): the operand accumulates in the destination register
+// (or XMM0) and the instruction rewrites it in place, like the direct
+// emitter's emit_aesimc/emit_aeskeygenassist.
+@(private)
+enc_vec_intr_unary :: proc(s: ^M_Encoder, inst: ^M_Instr) {
+	e := &s.m.e
+	acc := Xmm.XMM0
+	if inst.dst.kind == .XMM {
+		acc = Xmm(u8(inst.dst.id))
+	}
+	enc_load_vec(s, inst.a, acc)
+	#partial switch inst.op {
+	case .Vec_Aesimc:          aesimc_xmm_xmm(e, acc, acc)
+	case .Vec_Aeskeygenassist: aeskeygenassist_xmm_xmm(e, acc, acc, u8(inst.imm))
+	}
+	enc_store_vec(s, inst.dst, acc)
+}
+
+// enc_sha256rnds2 encodes SHA256RNDS2: the instruction reads its message
+// operand implicitly from XMM0 (k, in `c`), takes a from XMM1 and b from
+// XMM2, and leaves the result in XMM1 (the direct emitter's
+// emit_sha256rnds2 shape).
+@(private)
+enc_sha256rnds2 :: proc(s: ^M_Encoder, inst: ^M_Instr) {
+	e := &s.m.e
+	enc_load_vec(s, inst.c, .XMM0)
+	enc_load_vec(s, inst.a, .XMM1)
+	enc_load_vec(s, inst.b, .XMM2)
+	sha256rnds2_xmm_xmm(e, .XMM1, .XMM2)
+	enc_store_vec(s, inst.dst, .XMM1)
 }
 
 // enc_vec_shift encodes a lane shift of `acc` by the vector count in XMM1.
@@ -905,6 +950,10 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 			xmm = mxmm(.XMM0, .XMM1)
 		}
 	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Pclmulqdq, .Vec_Psadbw, .Vec_Pmaddwd, .Vec_Pmaddubsw:
+	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Pclmulqdq,
+	     .Vec_Aesenc, .Vec_Aesenclast, .Vec_Aesdec, .Vec_Aesdeclast, .Vec_Pshufb,
+	     .Vec_Sha1nexte, .Vec_Sha1msg1, .Vec_Sha1msg2, .Vec_Sha256msg1, .Vec_Sha256msg2,
+	     .Vec_Sha1rnds4, .Vec_Cvtsd2ss:
 		// Accumulates in the destination when it is an XMM register, else in
 		// XMM0; the second source is read into XMM1.
 		if inst.dst.kind == .XMM {
@@ -925,6 +974,22 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		if inst.dst.kind != .XMM {
 			xmm = mxmm(.XMM0)
 		}
+	case .Vec_Aesimc, .Vec_Aeskeygenassist:
+		// Unary intrinsics accumulate in the destination (or XMM0).
+		if inst.dst.kind != .XMM {
+			xmm = mxmm(.XMM0)
+		}
+	case .Vec_Sha256rnds2:
+		// Reads k from XMM0 (implicit), a from XMM1, b from XMM2; the
+		// result lands in XMM1. The destination register itself is an
+		// explicit operand, not scratch.
+		xmm = mxmm(.XMM0, .XMM1, .XMM2)
+		if inst.dst.kind == .XMM {
+			xmm = mxmm(.XMM0, .XMM1, .XMM2) &~ mxmm(Xmm(u8(inst.dst.id)))
+		}
+	case .Crc32:
+		// The accumulator is staged in RAX, the source in RCX.
+		gp = mgp(.RAX, .RCX)
 	case .Vec_Reduce:
 		// Horizontal reduction: scalar walk (rax, rcx) over the vector in
 		// xmm0/xmm1.
@@ -1657,7 +1722,23 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_store_xmm(s, inst.dst, .XMM0, is_f32)
 
 	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Shl, .Vec_Shr, .Vec_Shr_A, .Vec_Pclmulqdq, .Vec_Psadbw, .Vec_Pmaddwd, .Vec_Pmaddubsw:
+	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Shl, .Vec_Shr, .Vec_Shr_A, .Vec_Pclmulqdq,
+	     .Vec_Aesenc, .Vec_Aesenclast, .Vec_Aesdec, .Vec_Aesdeclast, .Vec_Pshufb,
+	     .Vec_Sha1nexte, .Vec_Sha1msg1, .Vec_Sha1msg2, .Vec_Sha256msg1, .Vec_Sha256msg2,
+	     .Vec_Sha1rnds4, .Vec_Cvtsd2ss:
 		enc_vec_alu(s, inst)
+
+	case .Vec_Aesimc, .Vec_Aeskeygenassist:
+		enc_vec_intr_unary(s, inst)
+
+	case .Vec_Sha256rnds2:
+		enc_sha256rnds2(s, inst)
+
+	case .Crc32:
+		enc_load_gp(s, inst.a, .RAX)
+		enc_load_gp(s, inst.b, .RCX)
+		crc32_reg_reg(e, .RAX, .RCX, int(inst.imm))
+		enc_store_gp(s, inst.dst, .RAX)
 
 	case .Vec_Shuffle:
 		acc := Xmm.XMM0
@@ -1945,10 +2026,15 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		}
 		off := lea_reg_rip(e, reg)
 		callee := int(inst.imm)
-		if callee >= 0 && callee < len(s.m.program.procs) && s.m.program.procs[callee].is_foreign {
+		if callee >= 0 && callee < len(s.m.program.procs) && s.m.program.procs[callee].is_foreign &&
+		   !is_stub_runtime_foreign(&s.m.program.procs[callee]) {
 			// A C callee has no code in this module: the address is an
 			// external symbol reference, like the direct emitter's
-			// Proc_Value path.
+			// Proc_Value path. A stub-runtime foreign callee (an
+			// llvm.x86.* intrinsic the selector intercepts inline) is
+			// emitted as an internal stub proc instead: an inlined
+			// wrapper leaves a dead Proc_Addr for it behind, and an
+			// external reference would never resolve.
 			cp := &s.m.program.procs[callee]
 			symbol := cp.foreign_link_name
 			if symbol == "" {

@@ -1633,6 +1633,130 @@ sel_llvm_pclmulqdq :: proc(s: ^Sel, inst: ^ir.Inst, args: []ir.Value_ID, callee_
 	m_emit(s.mir, M_Instr{op = .Vec_Pclmulqdq, type = inst.type, dst = m_vreg(v), a = m_vreg(a), b = m_vreg(b), imm = i64(imm)})
 	return true
 }
+
+// sel_llvm_scalar_intrinsics selects calls to the remaining stub-runtime
+// foreign intrinsics the direct emitter lowers at call sites
+// (intrinsics.odin): SSE4.2 scalar crc32, AES-NI, SSSE3 pshufb, SHA-NI, and
+// the SSE2 cvtsd2ss scalar conversion. Like sel_llvm_pclmulqdq it returns
+// false without failing when the callee is not one of them; a shaped call
+// that cannot be encoded fails selection with a precise reason. The
+// .256/.512 forms stay unsupported (wider vectors are memory objects).
+@(private)
+sel_llvm_scalar_intrinsics :: proc(s: ^Sel, inst: ^ir.Inst, args: []ir.Value_ID, callee_idx: int) -> bool {
+	callee := &s.m.program.procs[callee_idx]
+	link := callee.foreign_link_name
+	op: M_Op
+	crc_size: i64
+	is_crc := false
+	switch link {
+	case "llvm.x86.aesni.aesenc":          op = .Vec_Aesenc
+	case "llvm.x86.aesni.aesenclast":      op = .Vec_Aesenclast
+	case "llvm.x86.aesni.aesdec":          op = .Vec_Aesdec
+	case "llvm.x86.aesni.aesdeclast":      op = .Vec_Aesdeclast
+	case "llvm.x86.aesni.aesimc":          op = .Vec_Aesimc
+	case "llvm.x86.aesni.aeskeygenassist": op = .Vec_Aeskeygenassist
+	case "llvm.x86.ssse3.pshuf.b.128":     op = .Vec_Pshufb
+	case "llvm.x86.sha1nexte":             op = .Vec_Sha1nexte
+	case "llvm.x86.sha1msg1":              op = .Vec_Sha1msg1
+	case "llvm.x86.sha1msg2":              op = .Vec_Sha1msg2
+	case "llvm.x86.sha256msg1":            op = .Vec_Sha256msg1
+	case "llvm.x86.sha256msg2":            op = .Vec_Sha256msg2
+	case "llvm.x86.sha1rnds4":             op = .Vec_Sha1rnds4
+	case "llvm.x86.sha256rnds2":           op = .Vec_Sha256rnds2
+	case "llvm.x86.sse2.cvtsd2ss":         op = .Vec_Cvtsd2ss
+	case "llvm.x86.sse42.crc32.32.8":      is_crc, crc_size = true, 1
+	case "llvm.x86.sse42.crc32.32.16":     is_crc, crc_size = true, 2
+	case "llvm.x86.sse42.crc32.32.32":     is_crc, crc_size = true, 4
+	case "llvm.x86.sse42.crc32.64.64":     is_crc, crc_size = true, 8
+	case: return false
+	}
+	if inst.op == 1 || inst.op == 2 || inst.result == ir.INVALID_VALUE {
+		sel_fail(s, fmt.aprintf("intrinsic call with a hidden result buffer (%s)", link))
+		return true
+	}
+	if callee.has_context {
+		sel_fail(s, fmt.aprintf("intrinsic call with a context argument (%s)", link))
+		return true
+	}
+	// Expected user arguments (args[0] is the callee).
+	want_args := 3
+	if op == .Vec_Aesimc {
+		want_args = 2
+	} else if op == .Vec_Aeskeygenassist {
+		want_args = 3
+	} else if op == .Vec_Sha256rnds2 || op == .Vec_Sha1rnds4 {
+		want_args = 4
+	}
+	if len(args) != want_args {
+		sel_fail(s, fmt.aprintf("intrinsic call with %d arguments (%s)", len(args) - 1, link))
+		return true
+	}
+	if is_crc {
+		acc_v, src_v := args[1], args[2]
+		if sel_is_vec(s, acc_v) || sel_is_vec(s, src_v) || sel_is_vec(s, inst.result) ||
+		   sel_pair_operand(s, acc_v) || sel_pair_operand(s, src_v) || sel_pair_operand(s, inst.result) {
+			sel_fail(s, fmt.aprintf("crc32 on a non-scalar operand (%s)", link))
+			return true
+		}
+		rk := sel_kind(s, s.fn.values[int(inst.result)].type)
+		ak := sel_kind(s, s.fn.values[int(acc_v)].type)
+		if (rk != .U32 && rk != .U64) || ak != rk || i64(types.size_of(s.tt, s.fn.values[int(src_v)].type)) != crc_size {
+			sel_fail(s, fmt.aprintf("crc32 with mismatched operand shapes (%s)", link))
+			return true
+		}
+		v := sel_vreg(s, inst.result)
+		a := sel_vreg(s, acc_v)
+		b := sel_vreg(s, src_v)
+		if s.failed {
+			return true
+		}
+		m_emit(s.mir, M_Instr{op = .Crc32, type = inst.type, dst = m_vreg(v), a = m_vreg(a), b = m_vreg(b), imm = crc_size})
+		return true
+	}
+	// Vector forms: every operand and the result are 128-bit Vec128 values.
+	all_vec := sel_is_vec(s, inst.result)
+	for i in 1 ..< len(args) {
+		if op == .Vec_Aeskeygenassist && i == 2 { continue }
+		if op == .Vec_Sha1rnds4 && i == 3 { continue }
+		all_vec = all_vec && sel_is_vec(s, args[i])
+	}
+	if !all_vec {
+		sel_fail(s, fmt.aprintf("intrinsic on a non-128-bit operand (%s)", link))
+		return true
+	}
+	imm: i64
+	if op == .Vec_Aeskeygenassist || op == .Vec_Sha1rnds4 {
+		im_v := args[len(args) - 1]
+		iv, ok := sel_const_u8(s, im_v)
+		if !ok {
+			sel_fail(s, fmt.aprintf("intrinsic with a non-constant immediate (%s)", link))
+			return true
+		}
+		imm = i64(iv)
+	}
+	v := sel_vreg(s, inst.result)
+	a := sel_vreg(s, args[1])
+	b: VReg
+	c: VReg
+	if len(args) >= 3 && op != .Vec_Aeskeygenassist {
+		b = sel_vreg(s, args[2])
+	}
+	if op == .Vec_Sha256rnds2 {
+		c = sel_vreg(s, args[3])
+	}
+	if s.failed {
+		return true
+	}
+	mi := M_Instr{op = op, type = inst.type, dst = m_vreg(v), a = m_vreg(a), imm = imm}
+	if op != .Vec_Aesimc && op != .Vec_Aeskeygenassist {
+		mi.b = m_vreg(b)
+	}
+	if op == .Vec_Sha256rnds2 {
+		mi.c = m_vreg(c)
+	}
+	m_emit(s.mir, mi)
+	return true
+}
 // sel_deep_eq selects a Deep_Eq to one parallel move of the two object
 // addresses into the per-type equality helper's argument registers (RDI,
 // RSI), a Helper_Call keyed by the compared type id, and the 1/0 result
@@ -1865,6 +1989,9 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		// keeps the precise decline below, naming its LLVM intrinsic
 		// when it has one.
 		if callee.is_foreign && is_stub_runtime_foreign(callee) && (sel_llvm_pclmulqdq(s, inst, args, callee_idx) || sel_llvm_adler_intrinsic(s, inst, args, callee_idx)) {
+			return
+		}
+		if callee.is_foreign && is_stub_runtime_foreign(callee) && sel_llvm_scalar_intrinsics(s, inst, args, callee_idx) {
 			return
 		}
 		if callee.is_asm || callee.is_stub || (callee.is_foreign && is_stub_runtime_foreign(callee)) {

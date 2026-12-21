@@ -162,6 +162,30 @@ M_Op :: enum u8 {
 	Vec_Psadbw,
 	Vec_Pmaddwd,
 	Vec_Pmaddubsw,
+	// Scalar SSE4.2/AES/SHA/SSSE3 intrinsics selected by the selector for
+	// calls to the stub-runtime foreign llvm.x86.* declarations the direct
+	// emitter lowers at call sites (intrinsics.odin), mirroring its shapes:
+	// binary Vec_* ops are dst = op(a, b) over 128-bit vectors with imm8
+	// where the instruction takes one (Vec_Sha1rnds4, Vec_Aeskeygenassist
+	// is unary); Vec_Sha256rnds2 is ternary (dst = sha256rnds2(a, b, k),
+	// k in `c`, read implicitly from xmm0 by the instruction). Appended at
+	// the end so existing op values do not move.
+	Vec_Aesenc,
+	Vec_Aesenclast,
+	Vec_Aesdec,
+	Vec_Aesdeclast,
+	Vec_Aesimc,          // dst = aesimc(a)
+	Vec_Aeskeygenassist, // dst = aeskeygenassist(a, imm8)
+	Vec_Pshufb,
+	Vec_Sha1nexte,
+	Vec_Sha1msg1,
+	Vec_Sha1msg2,
+	Vec_Sha256msg1,
+	Vec_Sha256msg2,
+	Vec_Sha1rnds4,       // dst = sha1rnds4(a, b, imm8 & 3)
+	Vec_Sha256rnds2,     // dst = sha256rnds2(a, b, c)
+	Vec_Cvtsd2ss,        // dst = cvtsd2ss(a, b): low lane of a from low f64 of b
+	Crc32,               // dst = crc32(a, b); imm = source byte size (1/2/4/8)
 }
 
 M_Operand_Kind :: enum u8 { None, VReg, GP, XMM, Frame, Stack, Imm }
@@ -396,6 +420,22 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Vec_Psadbw: return "vec_psadbw"
 	case .Vec_Pmaddwd: return "vec_pmaddwd"
 	case .Vec_Pmaddubsw: return "vec_pmaddubsw"
+	case .Vec_Aesenc: return "vec_aesenc"
+	case .Vec_Aesenclast: return "vec_aesenclast"
+	case .Vec_Aesdec: return "vec_aesdec"
+	case .Vec_Aesdeclast: return "vec_aesdeclast"
+	case .Vec_Aesimc: return "vec_aesimc"
+	case .Vec_Aeskeygenassist: return "vec_aeskeygenassist"
+	case .Vec_Pshufb: return "vec_pshufb"
+	case .Vec_Sha1nexte: return "vec_sha1nexte"
+	case .Vec_Sha1msg1: return "vec_sha1msg1"
+	case .Vec_Sha1msg2: return "vec_sha1msg2"
+	case .Vec_Sha256msg1: return "vec_sha256msg1"
+	case .Vec_Sha256msg2: return "vec_sha256msg2"
+	case .Vec_Sha1rnds4: return "vec_sha1rnds4"
+	case .Vec_Sha256rnds2: return "vec_sha256rnds2"
+	case .Vec_Cvtsd2ss: return "vec_cvtsd2ss"
+	case .Crc32: return "crc32"
 	}
 	return "?"
 }
