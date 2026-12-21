@@ -943,8 +943,25 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			sel_fail(s, "truncate of a vector value")
 			return
 		}
-		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) {
+		if sel_pair_operand(s, inst.result) {
 			sel_fail(s, "truncate of a 2-word value")
+			return
+		}
+		if sel_pair_operand(s, args[0]) {
+			// 128 -> at most 64 bits: truncation keeps the low word for both
+			// signednesses (two's complement), which is the pair's word 0.
+			// A float pair (complex128) is not an integer and has no such
+			// meaning; the interpreter rejects it too.
+			if ir.value_class(s.tt, s.fn.values[int(args[0])].type) != .Pair_Int {
+				sel_fail(s, "truncate of a 2-word value")
+				return
+			}
+			v := sel_vreg(s, inst.result)
+			x := sel_vreg(s, args[0])
+			if s.failed {
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(v), a = m_vreg_word(x, 0)})
 			return
 		}
 		if !sel_arith_type_ok(s, inst.type) || !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) {
