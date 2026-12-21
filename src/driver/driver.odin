@@ -145,6 +145,31 @@ parse_main_baseline_file :: proc(state: ^Incremental_State, src_path, text, abs_
 	return f
 }
 
+// preload_skeleton_fp parses the main file alone (bodies materialized, no
+// package rewriting: the rewriting context only exists after load_program)
+// and hashes its declaration skeleton. This is the pre-load gate
+// fingerprint stored in the session header at save time and recomputed at
+// candidate-check time; both sides parse the same text the same way (the
+// absolute source path, so #file/#directory lowers agree), so equality is
+// exact for an unchanged skeleton and body-only edits keep it. Any parse
+// failure or diagnostic makes it unavailable, and callers fall back to
+// treating a stored entry as a candidate.
+@(private)
+preload_skeleton_fp :: proc(text, abs_src: string) -> (fp: packages.Fingerprint, ok: bool) {
+	saved_lazy := lazy_bodies
+	lazy_bodies = false
+	defer lazy_bodies = saved_lazy
+	file_src: src.File
+	src.file_init(&file_src, abs_src, text)
+	p_diags: diag.List
+	defer diag.destroy(&p_diags)
+	f, parsed := parse_main_file(&file_src, &p_diags)
+	if !parsed || f == nil || len(p_diags.items) != 0 {
+		return {}, false
+	}
+	return preload_skeleton_fp_of(f), true
+}
+
 
 @(private)
 lower_main_file :: proc(file: ^src.File, diags: ^diag.List, p2file: ^parser2.File, lazy: ^parser2.Lazy_File = nil) -> (^ast.File, bool) {
@@ -1263,10 +1288,29 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 	}
 	// A session resume needs every package's AST and materialized bodies, so
 	// the candidate check comes before the entry is parsed (the lazy setting
-	// applies while parsing). Directory entries never resume.
+	// applies while parsing). Directory entries never resume. The check is
+	// a gate only: it probes the stored header first (no parse), and only a
+	// current-version header spends a main-only parse on the pre-load
+	// fingerprint comparison. A mismatch retires the candidate before the
+	// load, so a stale entry no longer disables interface pruning for the
+	// whole build; every doubt keeps the old candidate behaviour. #load
+	// programs stay excluded from candidacy exactly as before (their entry
+	// is still saved, with a fingerprint, by the guarded save below).
 	session_candidate := false
-	if cache_on && !entry.is_dir && backend == .Direct && session_persist_enabled() && !strings.contains(text, "#load") {
-		session_candidate = session_persist_available(abs_src, compiler_fingerprint(), test_mode)
+	preload_fp: packages.Fingerprint
+	preload_ok := false
+	preload_computed := false
+	session_gate := cache_on && !entry.is_dir && backend == .Direct && session_persist_enabled()
+	if session_gate && !strings.contains(text, "#load") {
+		slot := session_slot_key(compiler_fingerprint(), abs_src, test_mode)
+		probe_path := session_persist_path(slot)
+		probe_kind, stored_preload := session_persist_probe(probe_path, slot)
+		delete(probe_path)
+		if probe_kind == .Valid {
+			preload_fp, preload_ok = preload_skeleton_fp(text, abs_src)
+			preload_computed = true
+		}
+		session_candidate = session_persist_candidate(probe_kind, stored_preload, preload_fp, preload_ok)
 		if session_candidate {
 			lazy_bodies = false
 			packages.lazy_bodies_enabled = false
@@ -1324,6 +1368,15 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 			}
 		}
 	}
+	// A build with no (usable) candidate still needs the fingerprint so the
+	// session it saves can be gated by the next process. Computed here, after
+	// the cache/daemon fast paths above have had their chance to return, and
+	// before the entry parse (whose lazy setting the candidate may have
+	// forced); the helper restores that setting itself.
+	if session_gate && !preload_computed {
+		preload_fp, preload_ok = preload_skeleton_fp(text, abs_src)
+		preload_computed = true
+	}
 	if !entry_parse(&entry) {
 		return false
 	}
@@ -1345,6 +1398,11 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 	inc_state: ^Incremental_State = nil
 	if cache_on && backend == .Direct && can_incremental {
 		inc_state = new(Incremental_State)
+		// The daemon forked from this state saves sessions itself; it needs
+		// the fingerprint of the text this build started from (its own
+		// requests refresh it for const edits).
+		inc_state.preload_fp = preload_fp
+		inc_state.preload_ok = preload_ok
 	}
 	file := &entry.files[0].file
 
@@ -1874,7 +1932,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 			memo_s = proc_hash_memo_init(&inc_state.session.program)
 			fresh_memo = true
 		}
-		if session_persist_save(&inc_state.session, ast_file, main_counts_before, inc_state.body_hashes, loaded.imports_fp, cc.compiler_fp, inc_state.skel_hash, test_mode, abs_src, &memo_s) {
+		if session_persist_save(&inc_state.session, ast_file, main_counts_before, inc_state.body_hashes, loaded.imports_fp, cc.compiler_fp, inc_state.skel_hash, test_mode, abs_src, &memo_s, preload_fp, preload_ok) {
 			session_persist_trim()
 		}
 		if fresh_memo {

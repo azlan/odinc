@@ -67,6 +67,12 @@ Incremental_State :: struct {
 	main_counts:     Main_Counts,
 	skel_hash:       packages.Fingerprint,
 	skel_base_hash:  packages.Fingerprint,
+	// Pre-load (unrewritten) skeleton fingerprint of the current main text,
+	// stored in the session header so a later process can gate candidacy
+	// before loading. Body edits leave it unchanged; const edits served by
+	// this daemon recompute it from the request's parse before rewriting.
+	preload_fp:      packages.Fingerprint,
+	preload_ok:      bool,
 	body_hashes:     []packages.Fingerprint,
 	imports_fp:      packages.Fingerprint,
 	// Layout-only identity of the program's sources (emit_persist_identity):
@@ -354,6 +360,23 @@ hash_proc_skeleton :: proc(fp: ^packages.Fingerprint, p: ast.Proc) {
 
 hash_file_skeleton :: proc(f: ^ast.File, counts: Main_Counts) -> packages.Fingerprint {
 	return hash_file_skeleton_impl(f, counts, true)
+}
+
+// preload_skeleton_fp_of hashes the declaration skeleton of an
+// unrewritten main-file parse (the parse entry_parse/load would start
+// from, before any package rewriting or mangling). It is the gate
+// fingerprint stored in the session header: computable before
+// packages.load_program, so a stale entry is recognised before the load
+// instead of after it. Hashing bodies is deliberately excluded (via
+// hash_file_skeleton), so body-only edits keep the fingerprint and still
+// resume; every declaration-level field the post-load skeleton hashes is
+// hashed here too, in the same order, so a mismatch here means the
+// post-load skeleton (the same hash over the rewritten parse, plus the
+// flattened #load fingerprint) cannot match either. The fingerprint never
+// enables a resume by itself: it can only retire a candidate, and the
+// post-load validation still decides.
+preload_skeleton_fp_of :: proc(f: ^ast.File) -> packages.Fingerprint {
+	return hash_file_skeleton(f, capture_main_counts(f))
 }
 
 // Skeleton hash with constant values (expressions and declared types) left
@@ -1972,6 +1995,10 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	if !parsed || len(diags.items) > 0 || new_ast == nil {
 		return incremental_fallback_reply(fd, state, "main parse failed")
 	}
+	// The gate fingerprint must come from the parse before rewriting mangles
+	// it. A served const edit changes the skeleton (hence this value), so it
+	// is refreshed from every served request below, not just body edits.
+	req_preload_fp := preload_skeleton_fp_of(new_ast)
 	if !packages.rewrite_incremental_file(&state.rewriting, new_ast, state.main_abs, text, &diags) {
 		return incremental_fallback_reply(fd, state, "rewrite failed")
 	}
@@ -1982,6 +2009,8 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	if !edit_ok {
 		return incremental_fallback_reply(fd, state, "edit replay failed")
 	}
+	state.preload_fp = req_preload_fp
+	state.preload_ok = true
 	t_sema := time.tick_now()
 
 	persistent_alloc := context.allocator
@@ -2058,7 +2087,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	// a daemon restart is then warm. Saved after the reply, like the emission
 	// entry; the entry is re-validated on load, so a stale one is only a miss.
 	if session_persist_enabled() {
-		if session_persist_save(&state.session, state.session.file, state.main_counts, state.body_hashes, state.imports_fp, state.compiler_fp, state.skel_hash, state.test_mode, state.main_abs, &memo) {
+		if session_persist_save(&state.session, state.session.file, state.main_counts, state.body_hashes, state.imports_fp, state.compiler_fp, state.skel_hash, state.test_mode, state.main_abs, &memo, state.preload_fp, state.preload_ok) {
 			session_persist_trim()
 		}
 	}

@@ -42,20 +42,25 @@ import x64 "../backend/x64"
 SESSION_PERSIST_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'S', 'E', 'S', '1'}
 
 @(private)
-SESSION_PERSIST_VERSION :: u16(3)
+SESSION_PERSIST_VERSION :: u16(4)
 
 // magic(8) + version(2) + flags(2) + slot(16) + payload length(8) +
 // imports(16) + skeleton(16) + type-table fingerprint(8) + main proc count(4)
 // + proc count(4) + global count(4) + type count(4) + raw type-table hash(8)
-// = 100. v2: procedure records in the payload are length-prefixed so a
-// later save can copy unchanged records byte-for-byte (dirty-only delta).
-// v3: the session payload gains the full_entry_package flag. The version
-// bump rejects every entry saved under the old reachable-only entry
-// semantics (dead entry procedures were never checked in them), so a
-// resumed build re-checks from source instead of trusting a stale
-// session that skipped those bodies.
+// + preload skeleton(16) = 116. v2: procedure records in the payload are
+// length-prefixed so a later save can copy unchanged records byte-for-byte
+// (dirty-only delta). v3: the session payload gains the full_entry_package
+// flag. The version bump rejects every entry saved under the old
+// reachable-only entry semantics (dead entry procedures were never checked
+// in them), so a resumed build re-checks from source instead of trusting a
+// stale session that skipped those bodies. v4: the header gains the
+// pre-load skeleton fingerprint (see preload_skeleton_fp): appended at the
+// end so every earlier field keeps its offset and the payload (identity
+// block + session export) is byte-identical to v3. The version bump also
+// makes the candidate check reject v3 headers by itself: a v3 entry can
+// never be resumed by this compiler, so it must not disable pruning.
 @(private)
-SESSION_PERSIST_HEADER :: 100
+SESSION_PERSIST_HEADER :: 116
 
 // session_persist_enabled is on by default when the disk cache is enabled;
 // ODINC_CACHE without "session_persist" opts out.
@@ -93,18 +98,105 @@ session_persist_path :: proc(slot: packages.Fingerprint) -> string {
 	return keyed_path(dir, slot, ".bin")
 }
 
-// session_persist_available reports whether a candidate entry exists for this
-// main file. A build that may resume must load every package (the session
-// names declarations of pruned packages), so the caller disables interface
-// pruning when this is true.
-session_persist_available :: proc(abs_src: string, compiler_fp: packages.Fingerprint, test_mode: bool) -> bool {
-	if !session_persist_enabled() {
+// Session_Probe_Kind classifies the entry header a candidate check finds,
+// before any package is loaded.
+Session_Probe_Kind :: enum {
+	// No entry file for this slot: nothing can resume.
+	None,
+	// An entry file exists but this compiler would certainly reject it at
+	// load (truncated header, bad magic, version or slot mismatch), so it
+	// can never resume and must not disable pruning either.
+	Stale_Header,
+	// The header could not be read: doubt, treated as a candidate exactly
+	// like the old exists-implies-candidate check.
+	Unreadable,
+	// A current-version header whose slot matches: the stored pre-load
+	// fingerprint decides (see session_persist_candidate).
+	Valid,
+}
+
+// session_persist_probe reads only the entry header (the first
+// SESSION_PERSIST_HEADER bytes; the payload is never touched here). It
+// mirrors the checks session_persist_load performs before the payload, so
+// Stale_Header means the post-load validation is guaranteed to reject the
+// entry too.
+@(private)
+session_persist_probe :: proc(path: string, slot: packages.Fingerprint) -> (kind: Session_Probe_Kind, preload_fp: packages.Fingerprint) {
+	f, err := os.open(path)
+	if err != nil {
+		if !os.exists(path) {
+			return .None, {}
+		}
+		return .Unreadable, {}
+	}
+	defer os.close(f)
+	buf: [SESSION_PERSIST_HEADER]u8
+	n := 0
+	for n < len(buf) {
+		rn, rerr := os.read(f, buf[n:])
+		n += rn
+		if rerr == .EOF {
+			break
+		}
+		if rerr != nil {
+			return .Unreadable, {}
+		}
+		if rn == 0 {
+			break
+		}
+	}
+	if n < SESSION_PERSIST_HEADER {
+		return .Stale_Header, {}
+	}
+	magic := SESSION_PERSIST_MAGIC
+	for i in 0 ..< 8 {
+		if buf[i] != magic[i] {
+			return .Stale_Header, {}
+		}
+	}
+	if u16(buf[8]) | u16(buf[9]) << 8 != SESSION_PERSIST_VERSION {
+		return .Stale_Header, {}
+	}
+	if read_u64_le(buf[:], 12) != slot.a || read_u64_le(buf[:], 20) != slot.b {
+		return .Stale_Header, {}
+	}
+	preload_fp = {read_u64_le(buf[:], 100), read_u64_le(buf[:], 108)}
+	return .Valid, preload_fp
+}
+
+// session_persist_candidate decides whether an existing entry may still
+// resume from its header probe and the pre-load fingerprint computed for
+// the current main text. It is a gate only: returning false merely allows
+// interface pruning (and skips the forced materialized-bodies parse); the
+// post-load validation in session_persist_load/session_persist_import is
+// unchanged and remains the only path that can approve a resume. Every
+// doubt (unreadable header, unavailable fingerprint) returns true, the
+// pre-gate exists-implies-candidate behaviour.
+@(private)
+session_persist_candidate :: proc(kind: Session_Probe_Kind, stored_preload, preload_fp: packages.Fingerprint, preload_ok: bool) -> bool {
+	debug := session_persist_debug()
+	switch kind {
+	case .None:
+		return false
+	case .Stale_Header:
+		if debug { fmt.eprintln("session persist: entry header is stale or corrupt, not a resume candidate") }
+		return false
+	case .Unreadable:
+		if debug { fmt.eprintln("session persist: entry header unreadable, treating entry as a resume candidate") }
+		return true
+	case .Valid:
+		if !preload_ok {
+			if debug { fmt.eprintln("session persist: preload fingerprint unavailable, treating entry as a resume candidate") }
+			return true
+		}
+		if fingerprints_equal(preload_fp, stored_preload) {
+			if debug { fmt.eprintln("session persist: preload fingerprint matches stored entry") }
+			return true
+		}
+		if debug { fmt.eprintln("session persist: preload fingerprint mismatch, entry is stale (not a resume candidate)") }
 		return false
 	}
-	slot := session_slot_key(compiler_fp, abs_src, test_mode)
-	path := session_persist_path(slot)
-	defer delete(path)
-	return os.exists(path)
+	return true
 }
 
 // Session_Persist owns one loaded entry.
@@ -378,11 +470,19 @@ session_persist_read_prev :: proc(slot: packages.Fingerprint) -> (buf: []u8, pay
 // session_persist_save stores the current session for this program identity.
 // The write is atomic (temp file + rename); a failure leaves the previous
 // entry untouched.
-session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Main_Counts, body_hashes: []packages.Fingerprint, imports_fp: packages.Fingerprint, compiler_fp: packages.Fingerprint, skel_hash: packages.Fingerprint, test_mode: bool, abs_src: string, memo: ^Proc_Hash_Memo) -> bool {
+session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Main_Counts, body_hashes: []packages.Fingerprint, imports_fp: packages.Fingerprint, compiler_fp: packages.Fingerprint, skel_hash: packages.Fingerprint, test_mode: bool, abs_src: string, memo: ^Proc_Hash_Memo, preload_fp: packages.Fingerprint, preload_ok: bool) -> bool {
 	if !session_persist_enabled() || session == nil || file == nil {
 		return false
 	}
 	debug := session_persist_debug()
+	// Without the pre-load fingerprint the entry could not be gated before
+	// loading; refusing the save keeps the exists-implies-candidate
+	// fallback for the next build from ever trusting a fingerprint-less
+	// header (and never writes a v4 header with a zero preload field).
+	if !preload_ok {
+		if debug { fmt.eprintln("session persist: no preload fingerprint, not saving") }
+		return false
+	}
 	sema.session_io_debug = debug
 	checked.serialize_debug = debug
 	defer {
@@ -500,6 +600,8 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 	write_u32_le(full, 84, u32(len(session.program.globals)))
 	write_u32_le(full, 88, u32(len(session.program.types.infos)))
 	write_u64_le(full, 92, raw_tt_fp)
+	write_u64_le(full, 100, preload_fp.a)
+	write_u64_le(full, 108, preload_fp.b)
 	copy(full[SESSION_PERSIST_HEADER:], id_bytes)
 	copy(full[SESSION_PERSIST_HEADER + len(id_bytes):], ses_bytes)
 	dir := session_persist_dir()
