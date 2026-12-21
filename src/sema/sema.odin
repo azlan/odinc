@@ -39461,7 +39461,7 @@ switch_case_value_text :: proc(tt: ^types.Table, cv: Const_Value) -> string {
 	return fmt.tprintf("%d", i64(cv.int_value))
 }
 
-check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
+check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) #no_bounds_check {
 	// Internal markers from the range desugar (ranges are desugared before
 	// sema), resolved here because only the checker knows the runtime's name
 	// and can evaluate constants.
