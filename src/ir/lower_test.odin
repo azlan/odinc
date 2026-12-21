@@ -5417,6 +5417,47 @@ main :: proc() -> int {
 	t := f(true, T{5, 6, 7, 8})
 	return t.a
 }`)
+	// A ternary joining untyped constants into a distinct-u128 result: the
+	// int arms extend to pairs in their own blocks (M8.160).
+	lower_and_verify(t, "ternary_pair_arms", `package main
+WORD :: distinct u128
+extract :: #force_no_inline proc(bit: bool) -> (res: WORD, err: int) {
+	return 1 if bit else 0, 0
+}
+main :: proc() -> int {
+	a, ea := extract(true)
+	if a != 1 || ea != 0 { return 1 }
+	return 0
+}`)
+	// The static type_info_of return and the Maybe `or_else` memory
+	// payload shapes need base:runtime, which this in-memory harness
+	// cannot check; test_verifier_quartet_ssa_verify pins them compiled.
+	// A for-& element converting through a `using` chain to a base
+	// pointer parameter: sema retypes the Deref to the wanted type, so
+	// lowering loads the original pointee and retags (M8.160).
+	lower_and_verify(t, "for_ref_using_convert", `package main
+Node :: struct { pos: int, derived: Any_Node }
+Any_Node :: union { ^Expr, ^Stmt }
+Expr :: struct { using node: Node, elem: ^Expr, list: [dynamic]^Expr }
+Stmt :: struct { using node: Node }
+take_node :: #force_no_inline proc(n: ^Node) -> int {
+	if n == nil { return -1 }
+	return n.pos
+}
+loop_ref_sum :: #force_no_inline proc(d: ^Expr) -> int {
+	s := 0
+	for &e in d.list {
+		s += take_node(e)
+	}
+	return s
+}
+main :: proc() -> int {
+	ex := new(Expr)
+	ex.pos = 5
+	append(&ex.list, ex)
+	if loop_ref_sum(ex) != 5 { return 1 }
+	return 0
+}`)
 }
 
 // test_map_index_addr_ssa_verify pins the &m[k] address join: the map cell
@@ -5487,6 +5528,137 @@ main :: proc() -> int {
 	}
 	log := string(err_out)
 	for want in ([2]string{"get_ptr", "put_two"}) {
+		testing.expectf(t, ssa_emitted(log, want), "%s was not SSA-emitted", want)
+	}
+	run_exit, run_out, run_err, run_ok := run_command([]string{bin_path})
+	defer delete(run_out)
+	defer delete(run_err)
+	testing.expectf(t, run_ok && run_exit == 42, "program exit %d, want 42", run_exit)
+}
+
+
+// test_verifier_quartet_ssa_verify pins the four OLS procedures that used
+// to lower to verifier-invalid IR (M8.160): a static type_info_of returned
+// as ^Type_Info (rawptr producer), int ternary arms into a distinct-u128
+// phi, a Maybe `or_else` memory payload joined at ^union, and a for-&
+// element converting through a `using` chain (a Deref sema retyped to the
+// wanted pointer type). Each must SSA-emit under both verifiers; the
+// ternary shape also miscompiled without verification (garbage high word).
+@(test)
+test_verifier_quartet_ssa_verify :: proc(t: ^testing.T) {
+	odinc := os.get_env("ODINC_BIN", context.allocator)
+	if odinc == "" {
+		return
+	}
+	defer delete(odinc)
+	if !os.exists(odinc) {
+		return
+	}
+	text := `package main
+import "base:runtime"
+
+float_of_size :: #force_no_inline proc(size: int) -> ^runtime.Type_Info {
+	switch size {
+	case 2:
+		return type_info_of(f16)
+	case 4:
+		return type_info_of(f32)
+	case:
+		return type_info_of(f64)
+	}
+}
+
+WORD :: distinct u128
+
+extract_bits :: #force_no_inline proc(bit: bool) -> (res: WORD, err: int) {
+	return 1 if bit else 0, 0
+}
+
+IWORD :: distinct i128
+
+extract_neg :: #force_no_inline proc(bit: bool) -> IWORD {
+	return 1 if bit else -1
+}
+
+Tok :: struct { kind: int, a, b, c, d, e, f, g: u64 }
+P :: struct { curr: Tok }
+
+pick_tok :: #force_no_inline proc(p: ^P, m: runtime.Maybe(Tok)) -> u64 {
+	t := m.? or_else p.curr
+	return t.a
+}
+
+Node :: struct { pos: int, derived: Any_Node }
+Any_Node :: union { ^Expr, ^Stmt }
+Expr :: struct { using node: Node, elem: ^Expr, list: [dynamic]^Expr }
+Stmt :: struct { using node: Node }
+
+take_node :: #force_no_inline proc(n: ^Node) -> int {
+	if n == nil { return -1 }
+	return n.pos
+}
+
+loop_ref_sum :: #force_no_inline proc(d: ^Expr) -> int {
+	s := 0
+	for &e in d.list {
+		s += take_node(e)
+	}
+	return s
+}
+
+main :: proc() -> int {
+	f2 := float_of_size(2)
+	f4 := float_of_size(4)
+	f9 := float_of_size(9)
+	if f2 == nil || f4 == nil || f9 == nil || f2 == f4 || f2 == f9 { return 1 }
+	a, ea := extract_bits(true)
+	if a != 1 || ea != 0 { return 2 }
+	b, _ := extract_bits(false)
+	if b != 0 { return 3 }
+	if extract_neg(true) != 1 || extract_neg(false) != -1 { return 7 }
+	p := P{curr = Tok{kind = 7, a = 42}}
+	m: runtime.Maybe(Tok)
+	if pick_tok(&p, m) != 42 { return 4 }
+	m2 := Tok{kind = 1, a = 9}
+	if pick_tok(&p, m2) != 9 { return 5 }
+	ex := new(Expr)
+	ex.pos = 5
+	append(&ex.list, ex)
+	if loop_ref_sum(ex) != 5 { return 6 }
+	return 42
+}`
+	base_root, tmp_err := os.temp_directory(context.allocator)
+	if tmp_err != nil {
+		testing.expect(t, false, "no temp directory")
+		return
+	}
+	defer delete(base_root)
+	dir := fmt.aprintf("%s/odinc_vq_%d", base_root, os.get_pid())
+	defer delete(dir)
+	defer os.remove_all(dir)
+	if dir_err := os.make_directory_all(dir); dir_err != nil {
+		testing.expect(t, false, "cannot create temp dir")
+		return
+	}
+	src_path := fmt.aprintf("%s/main.odin", dir)
+	bin_path := fmt.aprintf("%s/main", dir)
+	defer delete(src_path)
+	defer delete(bin_path)
+	if write_err := os.write_entire_file(src_path, transmute([]u8)text); write_err != nil {
+		testing.expect(t, false, "cannot write source")
+		return
+	}
+	args := []string{odinc, "build", src_path, "-o", bin_path, "-backend:ssa", "-no-cache", "-show-timings"}
+	debug_env := []string{"ODINC_DEBUG_SSA=1", "ODINC_DEBUG_SSA_VERIFY=1", "ODINC_DEBUG_IR_VERIFY=1"}
+	exit, out, err_out, ok := run_command_env(args, debug_env)
+	defer delete(out)
+	defer delete(err_out)
+	if !ok || exit != 0 {
+		testing.expectf(t, false, "odinc build -backend:ssa failed (%d): %s", exit, err_out)
+		return
+	}
+	log := string(err_out)
+	for want in ([4]string{"float_of_size", "extract_bits", "pick_tok", "loop_ref_sum"}) {
 		testing.expectf(t, ssa_emitted(log, want), "%s was not SSA-emitted", want)
 	}
 	run_exit, run_out, run_err, run_ok := run_command([]string{bin_path})
