@@ -4780,6 +4780,55 @@ lower_mem_op :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return dst
 }
 
+// lower_unaligned_store lowers intrinsics.unaligned_store (and the
+// volatile/non_temporal aliases sema folds into the same checked kind):
+// a copy of the source value's bytes to the destination pointer, which
+// may be arbitrarily misaligned. The direct emitter stages the value in
+// a temp object and copies it with unaligned-tolerant moves (movups
+// 16-byte chunks, plain word moves, a byte tail). The SSA encoder's
+// Store/Blit forms are exactly those moves (movups for Vec128, plain
+// mov/movss/movsd for scalars - no aligned form is ever emitted to
+// memory), so a plain store/blit carries the semantics and no alignment
+// is assumed. Memory-class values stage through a temp object first,
+// mirroring the direct emitter, so a destination aliasing the source
+// object still snapshots the value (M8.158).
+@(private)
+lower_unaligned_store :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	if e.left == nil || len(e.args) < 1 || e.args[0] == nil {
+		lower_fail(l, "unaligned store without operands")
+		return INVALID_VALUE
+	}
+	src_ty := e.args[0].type
+	src_size := types.size_of(l.tt, src_ty)
+	if src_size <= 0 || value_class(l.tt, src_ty) == .Invalid {
+		lower_failf(l, "unaligned store of unsupported type (%s)", types.name_of(l.tt, src_ty))
+		return INVALID_VALUE
+	}
+	// Evaluation order matches the direct emitter (and sema): the
+	// destination pointer first, then the stored value.
+	dst := lower_expr(l, e.left)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	src := lower_expr(l, e.args[0])
+	if l.failed {
+		return INVALID_VALUE
+	}
+	// The verifier requires the stored type to be the pointee; the
+	// intrinsic accepts any pointer-ish destination whose element type
+	// may differ from the value's (the direct emitter copies
+	// size_of(value) bytes regardless).
+	dst = as_type(l, dst, types.add_pointer(l.tt, src_ty))
+	if value_class(l.tt, src_ty) == .Mem {
+		tmp := alloca_object(l, src_ty)
+		blit(&l.b, tmp, src, i64(src_size))
+		blit(&l.b, dst, tmp, i64(src_size))
+	} else {
+		store(&l.b, dst, coerce_value_type(l, src, src_ty))
+	}
+	return INVALID_VALUE
+}
+
 // lower_append_fixed appends to an inline fixed-capacity dynamic array. The
 // elements start at offset zero and the length follows them at len_off. Only
 // the available elements are written; the result is that number, not the new
@@ -6255,6 +6304,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Mem_Copy, .Mem_Move, .Mem_Zero:
 		return lower_mem_op(l, e)
+
+	case .Unaligned_Store:
+		return lower_unaligned_store(l, e)
 
 	case .Struct_Literal, .Array_Literal:
 		return lower_literal(l, e)

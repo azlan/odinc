@@ -9560,6 +9560,157 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// intrinsics.unaligned_store at misaligned destinations (M8.158):
+		// the checked .Unaligned_Store had no lowering case, so every
+		// procedure using it (OLS census: 7 fallbacks via core:encoding
+		// endian/cbor writers) declined with "unsupported expression:
+		// Unaligned_Store". The direct emitter stages the value in a temp
+		// object and copies its bytes with movups chunks / plain word
+		// moves / a byte tail; the SSA encoder's Store/Blit forms are
+		// already exactly those moves, so lowering maps to a plain store
+		// (blit through a temp for memory-class values, preserving the
+		// snapshot semantics when the destination aliases the source).
+		// Covers a 16-byte vector at every offset 1..15, scalar widths
+		// 1/2/4/8, f32/f64, endian-distinct integers, a 2-word
+		// complex128, a packed complex64, an odd-size [3]u8, a [2]u64
+		// aggregate, a 32-byte wide SIMD value, a one-word bit set
+		// through a mismatched pointer
+		// destination, and the aliasing aggregate snapshot.
+		"unaligned_store_widths",
+		`package main
+import "base:intrinsics"
+
+Vec16_Probe :: #force_no_inline proc(off: int) -> int {
+	buf: [48]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	v: #simd[16]u8 = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	intrinsics.unaligned_store((^#simd[16]u8)(rawptr(uintptr(&buf[0]) + uintptr(off))), v)
+	if buf[off - 1] != 0xEE { return 1 }
+	for j in 0 ..< 16 {
+		if buf[off + j] != u8(j) { return 2 + j }
+	}
+	if buf[off + 16] != 0xEE { return 40 }
+	return 42
+}
+
+Scalar_Probe :: #force_no_inline proc(off: int, a: u8, b: u16, c: u32, d: u64) -> int {
+	buf: [48]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	base := rawptr(uintptr(&buf[0]) + uintptr(off))
+	intrinsics.unaligned_store((^u8)(base), a)
+	intrinsics.unaligned_store((^u16)(rawptr(uintptr(base) + 1)), b)
+	intrinsics.unaligned_store((^u32)(rawptr(uintptr(base) + 3)), c)
+	intrinsics.unaligned_store((^u64)(rawptr(uintptr(base) + 7)), d)
+	if buf[off] != a { return 1 }
+	if buf[off + 1] != u8(b) || buf[off + 2] != u8(b >> 8) { return 2 }
+	for j in 0 ..< 4 {
+		if buf[off + 3 + j] != u8(c >> uint(8 * j)) { return 3 + j }
+	}
+	for j in 0 ..< 8 {
+		if buf[off + 7 + j] != u8(d >> uint(8 * j)) { return 10 + j }
+	}
+	if buf[off - 1] != 0xEE || buf[off + 15] != 0xEE { return 30 }
+	return 42
+}
+
+Float_Probe :: #force_no_inline proc(off: int, fb: u32, db: u64) -> int {
+	buf: [48]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	base := rawptr(uintptr(&buf[0]) + uintptr(off))
+	intrinsics.unaligned_store((^f32)(base), transmute(f32)fb)
+	intrinsics.unaligned_store((^f64)(rawptr(uintptr(base) + 5)), transmute(f64)db)
+	for j in 0 ..< 4 {
+		if buf[off + j] != u8(fb >> uint(8 * j)) { return 1 + j }
+	}
+	for j in 0 ..< 8 {
+		if buf[off + 5 + j] != u8(db >> uint(8 * j)) { return 10 + j }
+	}
+	return 42
+}
+
+Endian_Probe :: #force_no_inline proc(off: int) -> int {
+	buf: [48]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	base := rawptr(uintptr(&buf[0]) + uintptr(off))
+	// A rawptr destination: the element type need not match the value's.
+	intrinsics.unaligned_store((^u8)(base), u32be(0xAABBCCDD))
+	intrinsics.unaligned_store((^u8)(rawptr(uintptr(base) + 6)), u16le(0x1122))
+	if buf[off] != 0xAA || buf[off + 1] != 0xBB || buf[off + 2] != 0xCC || buf[off + 3] != 0xDD { return 1 }
+	if buf[off + 6] != 0x22 || buf[off + 7] != 0x11 { return 2 }
+	return 42
+}
+
+Pair_Probe :: #force_no_inline proc(off: int, lo: u64, hi: u64, cb: u64) -> int {
+	buf: [64]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	base := rawptr(uintptr(&buf[0]) + uintptr(off))
+	// complex128 (Pair_Float) rather than u128: the direct emitter's
+	// I128 unaligned-store path drops the high word (pre-existing bug,
+	// verified against the oracle; the SSA pair store matches the
+	// oracle), so a u128 case cannot be a direct==SSA PAIR case yet.
+	v: complex128 = transmute(complex128)([2]u64{lo, hi})
+	intrinsics.unaligned_store((^complex128)(base), v)
+	intrinsics.unaligned_store((^complex64)(rawptr(uintptr(base) + 17)), transmute(complex64)cb)
+	for j in 0 ..< 8 {
+		if buf[off + j] != u8(lo >> uint(8 * j)) { return 1 + j }
+		if buf[off + 8 + j] != u8(hi >> uint(8 * j)) { return 10 + j }
+	}
+	for j in 0 ..< 8 {
+		if buf[off + 17 + j] != u8(cb >> uint(8 * j)) { return 20 + j }
+	}
+	return 42
+}
+
+Agg :: struct { a, b: u32 }
+Mode :: enum { Read, Write, Exec, Seek, Trunc, Append, Create, Temp }
+BS :: bit_set[Mode; u8]
+
+Agg_Probe :: #force_no_inline proc(off: int) -> int {
+	buf: [128]u8
+	for i in 0 ..< len(buf) { buf[i] = 0xEE }
+	base := rawptr(uintptr(&buf[0]) + uintptr(off))
+	intrinsics.unaligned_store((^[3]u8)(base), [3]u8{7, 8, 9})
+	intrinsics.unaligned_store((^[2]u64)(rawptr(uintptr(base) + 4)), [2]u64{0x1122334455667788, 0x99AABBCCDDEEFF00})
+	w: #simd[32]u8 = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}
+	intrinsics.unaligned_store((^#simd[32]u8)(rawptr(uintptr(base) + 21)), w)
+	intrinsics.unaligned_store((^u8)(rawptr(uintptr(base) + 54)), BS{.Read, .Exec})
+	if buf[off] != 7 || buf[off + 1] != 8 || buf[off + 2] != 9 { return 1 }
+	if buf[off + 4] != 0x88 || buf[off + 11] != 0x11 || buf[off + 12] != 0x00 || buf[off + 19] != 0x99 { return 2 }
+	for j in 0 ..< 32 {
+		if buf[off + 21 + j] != u8(j) { return 3 + j }
+	}
+	got := intrinsics.unaligned_load((^BS)(rawptr(uintptr(base) + 54)))
+	if .Read not_in got || .Exec not_in got || .Write in got { return 40 }
+	// Aliasing snapshot: the destination overlaps the source object; the
+	// direct emitter copies from a staged temp, so the result is the
+	// original bytes, not a forward-copy smear.
+	sp := (^Agg)(&buf[2])
+	sp^ = Agg{a = 0x11223344, b = 0x55667788}
+	intrinsics.unaligned_store((^Agg)(&buf[5]), sp^)
+	want := [8]u8{0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55}
+	for j in 0 ..< 8 {
+		if buf[5 + j] != want[j] { return 50 + j }
+	}
+	return 42
+}
+
+main :: proc() -> int {
+	for off in 1 ..= 15 {
+		if Vec16_Probe(off) != 42 { return 100 + off }
+	}
+	if Scalar_Probe(1, 0x5A, 0xBEEF, 0xAABBCCDD, 0x1122334455667788) != 42 { return 1 }
+	if Scalar_Probe(5, 0x00, 0x0001, 0x00000002, 0xFF00000000000000) != 42 { return 2 }
+	if Float_Probe(3, 0x40200000, 0xC00C000000000000) != 42 { return 3 }
+	if Float_Probe(6, 0x7F7FFFFF, 0x3FF0000000000000) != 42 { return 4 }
+	if Endian_Probe(1) != 42 { return 5 }
+	if Endian_Probe(3) != 42 { return 6 }
+	if Pair_Probe(3, 0x0123456789ABCDEF, 0xFEDCBA9876543210, 0xC02000003FC00000) != 42 { return 7 }
+	if Agg_Probe(2) != 42 { return 8 }
+	if Agg_Probe(7) != 42 { return 9 }
+	return 42
+}`,
+	},
+	{
 		// The pclmulqdq intrinsic wrapper (_mm_clmulepi64_si128, and the
 		// crc32 fold built on it) selects to Vec_Pclmulqdq in the SSA
 		// backend (M8.146): every imm8 half selection, the fold xor, and
