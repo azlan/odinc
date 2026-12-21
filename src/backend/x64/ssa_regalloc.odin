@@ -2020,14 +2020,20 @@ ra_label_blocks :: proc(fn: ^M_Function, lv: ^Ra_Liveness) -> map[u32]int {
 // segment, exactly as before this plan existed):
 //   - the victim is not the value's first segment;
 //   - the value is rematerializable (its split tail would not be a slot to
-//     restore from), or is a Vec128 (one register but a 16-byte slot: the
-//     per-word boundary machinery does not cover it here). A 2-word value
-//     (Pair_Int/Pair_Float) is covered: the head keeps both registers, the
-//     tail is its 16-byte slot pair (ra_vreg_bytes), the restore boundary
+//     restore from). A 2-word value (Pair_Int/Pair_Float) is covered: the
+//     head keeps both registers, the tail is its 16-byte slot pair
+//     (ra_vreg_bytes), the restore boundary
 //     moves both words (ra_boundary_moves loops over the boundary's word
 //     count, word 1 coming from slot-8), and the allocator reserves both
 //     head registers against header-live-in values (one Ra_Reservation
-//     per word register, see the split site in ra_allocate_linear);
+//     per word register, see the split site in ra_allocate_linear).
+//     A Vec128 value is covered with the 1-word shape: the head keeps its
+//     one XMM register (ra_vreg_words is 1 and reg2 stays the no-partner
+//     sentinel, so the split site reserves just that one register), the
+//     tail is its 16-byte slot (ra_vreg_bytes, colored in the 16-byte
+//     class), and the restore boundary is a single move carrying the
+//     value's SIMD type, which the encoder emits as one 16-byte movups
+//     (Frame -> XMM restore, XMM -> Frame at-def store alike);
 //   - no tail segment would exist (no use at or after `p` and no definition
 //     at or after `p`): there is nothing to restore from at the latch;
 //   - the value is not live-in to every spanned loop's header (the header
@@ -2054,7 +2060,7 @@ ra_loop_split_plan :: proc(fn: ^M_Function, lv: ^Ra_Liveness, intervals: []Ra_In
 		return false
 	}
 	iv := &intervals[v]
-	if iv.remat != .None || fn.vregs[v].class == .Vec128 {
+	if iv.remat != .None {
 		return false
 	}
 	if segs[vi].loc.kind != .GP && segs[vi].loc.kind != .XMM {

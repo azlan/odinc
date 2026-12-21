@@ -842,6 +842,209 @@ test_loop_carried_pair_float_splits_inside_loop :: proc(t: ^testing.T) {
 	testing.expect(t, restore1, "no word-1 slot->XMM restore before the latch jump")
 }
 
+// The Vec128 shape of the test above (M8.145): a 16-byte SIMD value is one
+// whole XMM register but a 16-byte slot. The head keeps its one XMM register
+// (reg2 stays the no-partner sentinel, no second reservation), the tail
+// lives in its 16-byte slot, one reservation covers the head register
+// against header-live-in values, and the restore is a single 16-byte move
+// (typed Vec128, Frame -> XMM) immediately before the latch jump.
+@(test)
+test_loop_carried_vec128_splits_inside_loop :: proc(t: ^testing.T) {
+	tt: types.Table
+	types.table_init(&tt)
+	defer types.table_destroy(&tt)
+
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.tt = &tt
+	vec_t := types.add_simd(&tt, types.F32, 4)
+	seed := tv(&fn, .Float)
+	carried := m_new_vreg(&fn, .Vec128, vec_t)
+	outv := m_new_vreg(&fn, .Vec128, vec_t)
+	out := tv(&fn, .Float)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.F64, dst = m_vreg(seed), imm = 3})
+	m_emit(&fn, M_Instr{op = .Mov, type = vec_t, dst = m_vreg(carried), a = m_xmm(.XMM0)})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	// Header-region uses of carried (before any split point inside the loop).
+	m_emit(&fn, M_Instr{op = .Add, type = vec_t, dst = m_vreg(outv), a = m_vreg(carried), b = m_vreg(carried)})
+	m_emit(&fn, M_Instr{op = .Add, type = vec_t, dst = m_vreg(outv), a = m_vreg(outv), b = m_vreg(carried)})
+	vals: [20]VReg
+	for i in 0 ..< 20 {
+		vals[i] = tv(&fn, .Float)
+		m_emit(&fn, M_Instr{op = .Add, type = types.F64, dst = m_vreg(vals[i]), a = m_vreg(seed), b = m_vreg(seed)})
+	}
+	// Six rounds, each value used twice per round (a = b = v): the pressure
+	// values' weight density stays clearly above the carried value's, so the
+	// Vec128 - used only at the header and the tail - is the eviction victim.
+	for _ in 0 ..< 6 {
+		for v in vals {
+			m_emit(&fn, M_Instr{op = .Add, type = types.F64, dst = m_vreg(out), a = m_vreg(v), b = m_vreg(v)})
+		}
+	}
+	// Tail use of carried, after the pressure point, in the same block.
+	m_emit(&fn, M_Instr{op = .Add, type = vec_t, dst = m_vreg(outv), a = m_vreg(outv), b = m_vreg(carried)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 1})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+
+	head := alloc.seg_head[int(carried)]
+	testing.expect(t, head >= 0, "carried Vec128 has no segment")
+	if head < 0 {
+		return
+	}
+	testing.expect(t, alloc.segs[head].loop_split, "carried Vec128 head is not marked as a loop split")
+	testing.expect_value(t, alloc.segs[head].state, Ra_Seg_State.Active)
+	testing.expect_value(t, alloc.segs[head].loc.kind, M_Loc_Kind.XMM)
+	testing.expect_value(t, alloc.segs[head].loc.reg2, u8(0))
+	tail := alloc.segs[head].next
+	testing.expect(t, tail >= 0, "carried Vec128 was not split inside the loop")
+	if tail < 0 {
+		return
+	}
+	testing.expect_value(t, alloc.segs[tail].state, Ra_Seg_State.Spilled)
+	testing.expect_value(t, alloc.segs[tail].loc.kind, M_Loc_Kind.Slot)
+	testing.expect_value(t, alloc.segs[tail].next, -1)
+	testing.expect(t, alloc.splits >= 1, "no split was recorded")
+	head_reg := alloc.segs[head].loc.reg
+	slot := alloc.segs[tail].loc.slot
+
+	// The tail lives in its 16-byte slot: rewritten operands read the whole
+	// slot (one Frame operand at the slot distance, never slot-8).
+	slot_seen := false
+	for inst in fn.insts {
+		for op in ([4]M_Operand{inst.dst, inst.a, inst.b, inst.c}) {
+			if op.kind == .Frame && op.disp == slot {
+				slot_seen = true
+			}
+		}
+	}
+	testing.expect(t, slot_seen, "no rewritten operand uses the Vec128 tail slot")
+
+	// The freed header XMM register is reused by a body value.
+	reused := false
+	for v in vals {
+		s := alloc.seg_head[int(v)]
+		if s >= 0 && alloc.segs[s].state == .Active && alloc.segs[s].loc.kind == .XMM && alloc.segs[s].loc.reg == head_reg {
+			reused = true
+		}
+	}
+	testing.expect(t, reused, "no body value reused the freed header XMM register")
+
+	// The restore move sits immediately before the latch jump: one 16-byte
+	// Vec128-typed slot -> head XMM move.
+	restore_at := -1
+	for inst, i in fn.insts {
+		if inst.op == .Jmp && inst.imm == 1 && i > 0 {
+			prev := fn.insts[i - 1]
+			if prev.op == .Mov && prev.type == vec_t && ra_operand_eq(prev.dst, m_xmm(Xmm(head_reg))) && prev.a.kind == .Frame && prev.a.disp == slot {
+				restore_at = i
+			}
+		}
+	}
+	testing.expect(t, restore_at >= 0, "no 16-byte slot->XMM restore before the latch jump")
+}
+
+// The conditional-latch shape of the Vec128 test above (M8.145): the Jcc to
+// the header is redirected to a trampoline after the fallthrough Ret, and
+// the trampoline restores the whole Vec128 with one 16-byte move before
+// jumping back to the header.
+@(test)
+test_loop_carried_vec128_splits_on_conditional_latch :: proc(t: ^testing.T) {
+	tt: types.Table
+	types.table_init(&tt)
+	defer types.table_destroy(&tt)
+
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.tt = &tt
+	vec_t := types.add_simd(&tt, types.F32, 4)
+	seed := tv(&fn, .Float)
+	carried := m_new_vreg(&fn, .Vec128, vec_t)
+	outv := m_new_vreg(&fn, .Vec128, vec_t)
+	out := tv(&fn, .Float)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.F64, dst = m_vreg(seed), imm = 3})
+	m_emit(&fn, M_Instr{op = .Mov, type = vec_t, dst = m_vreg(carried), a = m_xmm(.XMM0)})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	m_emit(&fn, M_Instr{op = .Add, type = vec_t, dst = m_vreg(outv), a = m_vreg(carried), b = m_vreg(carried)})
+	m_emit(&fn, M_Instr{op = .Add, type = vec_t, dst = m_vreg(outv), a = m_vreg(outv), b = m_vreg(carried)})
+	vals: [20]VReg
+	for i in 0 ..< 20 {
+		vals[i] = tv(&fn, .Float)
+		m_emit(&fn, M_Instr{op = .Add, type = types.F64, dst = m_vreg(vals[i]), a = m_vreg(seed), b = m_vreg(seed)})
+	}
+	for _ in 0 ..< 6 {
+		for v in vals {
+			m_emit(&fn, M_Instr{op = .Add, type = types.F64, dst = m_vreg(out), a = m_vreg(v), b = m_vreg(v)})
+		}
+	}
+	m_emit(&fn, M_Instr{op = .Add, type = vec_t, dst = m_vreg(outv), a = m_vreg(outv), b = m_vreg(carried)})
+	m_emit(&fn, M_Instr{op = .Test, type = types.F64, a = m_vreg(out)})
+	m_emit(&fn, M_Instr{op = .Jcc, imm = 1, op2 = u8(ir.Cmp_Pred.Ne)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+
+	head := alloc.seg_head[int(carried)]
+	testing.expect(t, head >= 0, "carried Vec128 has no segment")
+	if head < 0 {
+		return
+	}
+	testing.expect(t, alloc.segs[head].loop_split, "carried Vec128 head is not marked as a loop split")
+	testing.expect_value(t, alloc.segs[head].state, Ra_Seg_State.Active)
+	testing.expect_value(t, alloc.segs[head].loc.kind, M_Loc_Kind.XMM)
+	tail := alloc.segs[head].next
+	testing.expect(t, tail >= 0, "carried Vec128 was not split inside the loop")
+	if tail < 0 {
+		return
+	}
+	testing.expect_value(t, alloc.segs[tail].state, Ra_Seg_State.Spilled)
+	testing.expect_value(t, alloc.segs[tail].loc.kind, M_Loc_Kind.Slot)
+	head_reg := alloc.segs[head].loc.reg
+	slot := alloc.segs[tail].loc.slot
+
+	// The Jcc targets the trampoline; one 16-byte restore sits in the
+	// trampoline block after the fallthrough Ret, followed by the jump to
+	// the header.
+	jcc_at := -1
+	tramp_label: i64 = -1
+	ret_at := -1
+	tramp_at := -1
+	for inst, i in fn.insts {
+		if inst.op == .Ret && ret_at < 0 {
+			ret_at = i
+		}
+		if inst.op == .Jcc && inst.imm != 1 && jcc_at < 0 {
+			jcc_at = i
+			tramp_label = inst.imm
+		}
+	}
+	testing.expect(t, jcc_at > 0, "no redirected conditional branch to a trampoline")
+	if jcc_at <= 0 {
+		return
+	}
+	testing.expect_value(t, fn.insts[jcc_at + 1].op, M_Op.Ret)
+	for inst, i in fn.insts {
+		if inst.op == .Label && inst.imm == tramp_label {
+			tramp_at = i
+		}
+	}
+	testing.expect(t, tramp_at > ret_at && ret_at >= 0, "trampoline is not after the fallthrough Ret")
+	if tramp_at < 0 || tramp_at + 2 >= len(fn.insts) {
+		testing.expect(t, false, "trampoline block is truncated")
+		return
+	}
+	restore := fn.insts[tramp_at + 1]
+	testing.expect_value(t, restore.op, M_Op.Mov)
+	testing.expect_value(t, restore.type, vec_t)
+	testing.expect(t, ra_operand_eq(restore.dst, m_xmm(Xmm(head_reg))), "trampoline restore does not write the head XMM register")
+	testing.expect(t, restore.a.kind == .Frame && restore.a.disp == slot, "trampoline restore does not read the tail slot as one 16-byte operand")
+	testing.expect_value(t, fn.insts[tramp_at + 2].op, M_Op.Jmp)
+	testing.expect_value(t, fn.insts[tramp_at + 2].imm, i64(1))
+}
+
 // A split must keep its spill store and first reload on one straight-line
 // path. Here a long-lived value is evicted under pressure inside one branch
 // while its next use sits in the join block: another path reaches the join
