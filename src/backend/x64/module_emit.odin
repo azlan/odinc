@@ -676,6 +676,160 @@ emit_endian_mem_swap :: proc(p: ^Proc_Builder, type_id: types.ID) {
 	pop_r64(e, .RCX)
 }
 
+// Big-endian element size of a bit set's backing layout, in bytes: the
+// size of a scalar BE backing type (u16be/u32be/u64be/u128be), or of the
+// element type of a BE array backing ([4]u64be). Zero for little-endian
+// sets. Distinct bit sets carry the backing in key_elem like the plain
+// type (add_distinct copies it), so this covers them as well.
+@(private)
+bitset_be_elem_size :: proc(tt: ^types.Table, type_id: types.ID) -> int {
+	info := types.info_of(tt, type_id)
+	if info.kind != .Bit_Set {
+		sid := strip_distinct_mat(tt, type_id)
+		if sid == type_id {
+			return 0
+		}
+		info = types.info_of(tt, sid)
+		if info.kind != .Bit_Set {
+			return 0
+		}
+	}
+	if info.key_elem == types.INVALID {
+		return 0
+	}
+	kid := strip_distinct_mat(tt, info.key_elem)
+	kinfo := types.info_of(tt, kid)
+	if kinfo.endian == 2 {
+		return types.size_of(tt, kid)
+	}
+	if kinfo.kind == .Array {
+		eid := strip_distinct_mat(tt, kinfo.elem)
+		if types.info_of(tt, eid).endian == 2 {
+			return types.size_of(tt, eid)
+		}
+	}
+	return 0
+}
+
+// Byte position of logical backing byte `byte_idx` in the memory image of
+// a BE bit set (host-side computation).
+@(private)
+bitset_be_byte_pos :: proc(byte_idx, elem_size, total: int) -> int {
+	if elem_size <= 1 {
+		return byte_idx
+	}
+	if elem_size >= total {
+		return total - 1 - byte_idx
+	}
+	within := byte_idx % elem_size
+	return byte_idx - within + (elem_size - 1 - within)
+}
+
+// Swap the bytes within each elem_size-byte chunk of `reg` (which holds
+// byte_width bytes, at most 8), using R10/R11 as scratch.
+@(private)
+emit_bitset_swap_chunks :: proc(e: ^Emitter, reg: Reg, byte_width, elem_size: int) {
+	if elem_size <= 1 {
+		return
+	}
+	for off := 0; off < byte_width; off += elem_size {
+		chunk := elem_size
+		if off + chunk > byte_width {
+			chunk = byte_width - off
+		}
+		mov_r64_r64(e, .R10, reg)
+		if off > 0 {
+			shr_r64_imm8(e, .R10, u8(8 * off))
+		}
+		if chunk < 8 {
+			chunk_mask := (u64(1) << uint(8 * chunk)) - 1
+			if chunk_mask <= 0xFFFF_FFFF {
+				and_r64_imm32(e, .R10, u32(chunk_mask))
+			} else {
+				mov_r64_imm64(e, .R11, chunk_mask)
+				and_r64_r64(e, .R10, .R11)
+			}
+		}
+		bswap_r64(e, .R10)
+		if chunk < 8 {
+			shr_r64_imm8(e, .R10, u8(64 - 8 * chunk))
+		}
+		if off > 0 {
+			shl_r64_imm8(e, .R10, u8(8 * off))
+		}
+		if !(chunk == 8 && off == 0) {
+			clear_mask := ~(((u64(1) << uint(8 * chunk)) - 1) << uint(8 * off))
+			mov_r64_imm64(e, .R11, clear_mask)
+			and_r64_r64(e, reg, .R11)
+		}
+		or_r64_r64(e, reg, .R10)
+	}
+}
+
+// Swap a bit set's host register value (RAX, plus RDX for sets wider than
+// one word) to or from its big-endian memory representation. Scalar BE
+// backings byte-swap the whole value (with the word exchange for 16-byte
+// pairs); array BE backings byte-swap each element in place. No-op for
+// little-endian sets and for wide sets (whose memory image is the object
+// itself, copied as bytes).
+@(private)
+emit_bitset_endian_swap :: proc(p: ^Proc_Builder, type_id: types.ID) {
+	tt := &p.m.program.types
+	es := bitset_be_elem_size(tt, type_id)
+	if es <= 1 {
+		return
+	}
+	size := types.size_of(tt, type_id)
+	if size > 16 {
+		return
+	}
+	e := &p.m.e
+	if es >= size {
+		if size == 16 {
+			// Whole-value byte swap with word exchange (the scalar BE
+			// pair form; also covers a one-element BE array backing,
+			// whose effective_endian is the array's zero flag).
+			bswap_r64(e, .RAX)
+			bswap_r64(e, .RDX)
+			mov_r64_r64(e, .R10, .RAX)
+			mov_r64_r64(e, .RAX, .RDX)
+			mov_r64_r64(e, .RDX, .R10)
+			return
+		}
+		emit_bitset_swap_chunks(e, .RAX, size, es)
+		return
+	}
+	emit_bitset_swap_chunks(e, .RAX, 8, es)
+	if size > 8 {
+		emit_bitset_swap_chunks(e, .RDX, size - 8, es)
+	}
+}
+
+// Transform a logical backing byte index held in `reg` to its byte
+// position in the BE memory image. Clobbers R8 and R9.
+@(private)
+emit_bitset_be_byte_index :: proc(p: ^Proc_Builder, type_id: types.ID, reg: Reg) {
+	tt := &p.m.program.types
+	es := bitset_be_elem_size(tt, type_id)
+	if es <= 1 {
+		return
+	}
+	size := types.size_of(tt, type_id)
+	e := &p.m.e
+	if es >= size {
+		mov_r32_imm32(e, .R8, u32(size - 1))
+		sub_r64_r64(e, .R8, reg)
+		mov_r64_r64(e, reg, .R8)
+		return
+	}
+	mov_r64_r64(e, .R8, reg)
+	and_r64_imm32(e, .R8, u32(es - 1))
+	and_r64_imm32(e, reg, u32(-es))
+	mov_r32_imm32(e, .R9, u32(es - 1))
+	sub_r64_r64(e, .R9, .R8)
+	or_r64_r64(e, reg, .R9)
+}
+
 @(private)
 emit_load_typed_float :: proc(p: ^Proc_Builder, type_id: types.ID, base: Reg, disp: i32) {
 	e := &p.m.e
@@ -780,6 +934,126 @@ emit_mask_bits :: proc(p: ^Proc_Builder, type_id: types.ID) {
 		mov_r64_imm64(&p.m.e, .RCX, mask)
 		and_r64_r64(&p.m.e, .RAX, .RCX)
 		pop_reg(p, .RCX)
+	}
+}
+
+// Mask of the named bits in the 8-byte backing chunk at byte offset
+// `chunk_off` of a BE bit set's memory image, as loaded into a register
+// (a little-endian read of the chunk bytes): the logical lane masks
+// permuted by the BE byte layout.
+@(private)
+bitset_be_chunk_mask :: proc(p: ^Proc_Builder, type_id: types.ID, chunk_off: int) -> u64 {
+	tt := &p.m.program.types
+	es := bitset_be_elem_size(tt, type_id)
+	size := types.size_of(tt, type_id)
+	mask: u64 = 0
+	lanes := (size + 7) / 8
+	for lane in 0 ..< lanes {
+		lm := bitset_named_mask_lane(p, type_id, lane)
+		for b in 0 ..< 64 {
+			if lm & (u64(1) << uint(b)) != 0 {
+				lbit := lane * 64 + b
+				bp := bitset_be_byte_pos(lbit / 8, es, size)
+				if bp >= chunk_off && bp < chunk_off + 8 {
+					mask |= u64(1) << uint((bp - chunk_off) * 8 + (lbit % 8))
+				}
+			}
+		}
+	}
+	return mask
+}
+
+// Whether any segment of `type_id` is a BE bit set (the gate for the
+// image permute below; keeps the walk off plain aggregate globals).
+@(private)
+bitset_type_has_be :: proc(tt: ^types.Table, type_id: types.ID, depth: int = 0) -> bool {
+	if depth > 32 {
+		return false
+	}
+	sid := strip_distinct_mat(tt, type_id)
+	#partial switch types.kind_of(tt, sid) {
+	case .Bit_Set:
+		return bitset_be_elem_size(tt, type_id) > 1
+	case .Struct:
+		for f in types.struct_data(tt, sid).fields {
+			if bitset_type_has_be(tt, f.type, depth + 1) {
+				return true
+			}
+		}
+	case .Array:
+		return bitset_type_has_be(tt, types.info_of(tt, sid).elem, depth + 1)
+	case .Union:
+		for v in types.union_data(tt, sid).variants {
+			if bitset_type_has_be(tt, v, depth + 1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Permute the BE bit-set segments of a little-endian logical byte image
+// (the form sema builds for aggregate global initializers) into their
+// big-endian memory representation, in place. Walks struct fields and
+// array elements; other segments are untouched.
+@(private)
+bitset_image_permute_be :: proc(tt: ^types.Table, type_id: types.ID, buf: []u8, base: int, depth: int = 0) {
+	if depth > 32 {
+		return
+	}
+	sid := strip_distinct_mat(tt, type_id)
+	k := types.kind_of(tt, sid)
+	#partial switch k {
+	case .Bit_Set:
+		es := bitset_be_elem_size(tt, type_id)
+		if es <= 1 {
+			return
+		}
+		sz := types.size_of(tt, sid)
+		if base < 0 || base + sz > len(buf) {
+			return
+		}
+		tmp := make([]u8, sz)
+		defer delete(tmp)
+		copy(tmp, buf[base:base + sz])
+		for i in 0 ..< sz {
+			buf[base + bitset_be_byte_pos(i, es, sz)] = tmp[i]
+		}
+	case .Struct:
+		for f in types.struct_data(tt, sid).fields {
+			bitset_image_permute_be(tt, f.type, buf, base + f.offset, depth + 1)
+		}
+	case .Array:
+		info := types.info_of(tt, sid)
+		ek := types.kind_of(tt, strip_distinct_mat(tt, info.elem))
+		if ek != .Bit_Set && ek != .Struct && ek != .Array && ek != .Union {
+			return
+		}
+		esz := types.size_of(tt, info.elem)
+		if esz <= 0 {
+			return
+		}
+		for i in 0 ..< info.array_len {
+			bitset_image_permute_be(tt, info.elem, buf, base + i * esz, depth + 1)
+		}
+	case .Union:
+		udata := types.union_data(tt, sid)
+		if udata.tag_size == 0 || udata.tag_size > 8 {
+			return
+		}
+		tag_off := base + udata.tag_offset
+		if tag_off < 0 || tag_off + udata.tag_size > len(buf) {
+			return
+		}
+		tag: u64 = 0
+		for i in 0 ..< udata.tag_size {
+			tag |= u64(buf[tag_off + i]) << (8 * uint(i))
+		}
+		idx := i64(tag) if udata.no_nil else i64(tag) - 1
+		if idx < 0 || idx >= i64(len(udata.variants)) {
+			return
+		}
+		bitset_image_permute_be(tt, udata.variants[idx], buf, base, depth + 1)
 	}
 }
 
@@ -899,14 +1173,14 @@ emit_load_bitset_from_mem :: proc(p: ^Proc_Builder, type_id: types.ID, base: Reg
 	} else {
 		mov_r64_m64(e, .RAX, base, disp)
 	}
-	emit_endian_mem_swap(p, type_id)
+	emit_bitset_endian_swap(p, type_id)
 	emit_mask_bits(p, type_id)
 }
 
 @(private)
 emit_store_bitset_to_mem :: proc(p: ^Proc_Builder, type_id: types.ID, base: Reg, disp: i32) {
 	e := &p.m.e
-	emit_endian_mem_swap(p, type_id)
+	emit_bitset_endian_swap(p, type_id)
 	size := types.size_of(&p.m.program.types, type_id)
 	if size > 16 {
 		// Wide sets are aggregates: RAX addresses the value to copy.
@@ -2165,15 +2439,28 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		arg_kind := types.kind_of(tt, args[i].type)
 		src_disp := -i32(stage_offsets[i])
 		if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .Soa_Pointer || arg_kind == .I128 || arg_kind == .U128 || (arg_kind == .Bit_Set && types.size_of(tt, args[i].type) == 16) {
-			if types.info_of(tt, args[i].type).endian == 2 {
+			if effective_endian(tt, args[i].type) == 2 || bitset_be_elem_size(tt, args[i].type) != 0 {
 				mov_r64_m64(e, .RAX, .RBP, src_disp)
 				mov_r64_m64(e, .RDX, .RBP, src_disp + 8)
-				emit_endian_mem_swap(p, args[i].type)
+				if arg_kind == .Bit_Set {
+					emit_bitset_endian_swap(p, args[i].type)
+				} else {
+					emit_endian_mem_swap(p, args[i].type)
+				}
 				mov_m64_r64(e, .RSP, i32(loc.stack_offset), .RAX)
 				mov_m64_r64(e, .RSP, i32(loc.stack_offset) + 8, .RDX)
 			} else {
 				emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), 16)
 			}
+		} else if arg_kind == .Bit_Set && types.size_of(tt, args[i].type) <= 16 && bitset_be_elem_size(tt, args[i].type) != 0 {
+			// One-word BE set: the stack slot holds the memory image, like
+			// the generic scalar path below (the raw copy in the aggregate
+			// branch would leave host-order bytes there).
+			mov_r64_m64(e, .RAX, .RBP, src_disp)
+			if types.size_of(tt, args[i].type) > 8 {
+				mov_r64_m64(e, .RDX, .RBP, src_disp + 8)
+			}
+			emit_store_bitset_to_mem(p, args[i].type, .RSP, i32(loc.stack_offset))
 		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Map || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 || arg_kind == .Soa || arg_kind == .Matrix || arg_kind == .Bit_Set {
 			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), loc.size)
 		} else {
@@ -2882,10 +3169,14 @@ emit_direct_call :: proc(p: ^Proc_Builder, callee_idx: int, arg_offs: []int) -> 
 		src_disp := -i32(arg_offs[i])
 		arg_kind := types.kind_of(tt, arg_types[i])
 		if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .Soa_Pointer || arg_kind == .I128 || arg_kind == .U128 || (arg_kind == .Bit_Set && types.size_of(tt, arg_types[i]) == 16) {
-			if types.info_of(tt, arg_types[i]).endian == 2 {
+			if effective_endian(tt, arg_types[i]) == 2 || bitset_be_elem_size(tt, arg_types[i]) != 0 {
 				mov_r64_m64(e, .RAX, .RBP, src_disp)
 				mov_r64_m64(e, .RDX, .RBP, src_disp + 8)
-				emit_endian_mem_swap(p, arg_types[i])
+				if arg_kind == .Bit_Set {
+					emit_bitset_endian_swap(p, arg_types[i])
+				} else {
+					emit_endian_mem_swap(p, arg_types[i])
+				}
 				mov_m64_r64(e, .RSP, i32(loc.stack_offset), .RAX)
 				mov_m64_r64(e, .RSP, i32(loc.stack_offset) + 8, .RDX)
 			} else {
@@ -14927,6 +15218,9 @@ emit_bitset128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_r64_r64(e, .RAX, .R8)
 		}
 	}
+	// The limbs above were computed on the memory-image words staged in
+	// the temps; swap the result pair back to host order for BE sets.
+	emit_bitset_endian_swap(p, expr.type)
 	emit_mask_bits(p, expr.type)
 }
 
@@ -16599,6 +16893,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					lea_r64_m64(e, .RDX, .RBP, -i32(temp_off_w))
 					mov_r64_r64(e, .RCX, .RAX)
 					shr_r64_imm8(e, .RCX, 3)
+					emit_bitset_be_byte_index(p, expr.type, .RCX)
 					add_r64_r64(e, .RDX, .RCX)
 					movzx_r64_m8(e, .R8, .RDX, 0)
 					mov_r64_r64(e, .RCX, .RAX)
@@ -17396,7 +17691,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					mov_m64_r64(e, .RBP, -i32(src_off), .RAX)
 					mov_m64_r64(e, .RBP, -i32(src_off) + 8, .RDX)
 				} else if sk == .Bit_Set {
-					emit_endian_mem_swap(p, expr.args[0].type)
+					emit_bitset_endian_swap(p, expr.args[0].type)
 					mov_m64_r64(e, .RBP, -i32(src_off), .RAX)
 					if src_size > 8 {
 						mov_m64_r64(e, .RBP, -i32(src_off) + 8, .RDX)
@@ -17580,6 +17875,9 @@ case .Complex_Construct:
 					emit_load_mem_chunk(e, .RCX, .RBP, -i32(temp_cb) + i32(off_cb), chunk_cb)
 					not_r64(e, .RCX)
 					mask_cb := bitset_named_mask_lane(p, expr.type, off_cb / 8)
+					if bitset_be_elem_size(tt_cb, expr.type) != 0 {
+						mask_cb = bitset_be_chunk_mask(p, expr.type, off_cb)
+					}
 					_ = nbits_cb
 					if mask_cb != ~u64(0) {
 						mov_r64_imm64(e, .RAX, mask_cb)
@@ -18245,6 +18543,10 @@ case .Complex_Construct:
 				lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 				mov_r64_r64(e, .RDX, .RCX)
 				shr_r64_imm8(e, .RDX, 3)
+				// The temp holds the memory image: for BE backings the
+				// byte index mirrors (whole value for scalar backings,
+				// within each element for array backings).
+				emit_bitset_be_byte_index(p, expr.right.type, .RDX)
 				add_r64_r64(e, .RAX, .RDX)
 				movzx_r64_m8(e, .RAX, .RAX, 0)
 				and_r64_imm32(e, .RCX, 7)
@@ -21902,10 +22204,14 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 			}
 		} else if pkind == .String || pkind == .Slice || pkind == .Any || pkind == .Soa_Pointer || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 || pkind == .I128 || pkind == .U128 || bitset_is_pair(&m.program.types, ptype) {
 			is_wide_int := pkind == .I128 || pkind == .U128 || bitset_is_pair(&m.program.types, ptype)
-			if is_wide_int && loc.words == 2 && effective_endian(&m.program.types, ptype) == 2 {
+			if is_wide_int && loc.words == 2 && (effective_endian(&m.program.types, ptype) == 2 || bitset_be_elem_size(&m.program.types, ptype) != 0) {
 				mov_r64_r64(&m.e, .RAX, ARG_REGS[loc.word_reg[0]])
 				mov_r64_r64(&m.e, .RDX, ARG_REGS[loc.word_reg[1]])
-				emit_endian_mem_swap(&tmp_pb, ptype)
+				if pkind == .Bit_Set {
+					emit_bitset_endian_swap(&tmp_pb, ptype)
+				} else {
+					emit_endian_mem_swap(&tmp_pb, ptype)
+				}
 				mov_m64_r64(&m.e, .RBP, disp, .RAX)
 				mov_m64_r64(&m.e, .RBP, disp + 8, .RDX)
 			} else {
@@ -21921,6 +22227,9 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 			} else {
 				emit_store_int_reg_to_mem(&m.e, pkind, .RBP, disp, ARG_REGS[loc.word_reg[0]])
 			}
+		} else if pkind == .Bit_Set {
+			mov_r64_r64(&m.e, .RAX, ARG_REGS[loc.word_reg[0]])
+			emit_store_bitset_to_mem(&tmp_pb, ptype, .RBP, disp)
 		} else {
 			mov_m64_r64(&m.e, .RBP, disp, ARG_REGS[loc.word_reg[0]])
 		}
@@ -23839,12 +24148,26 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		global_offsets[i] = len(img^)
 		kind := types.kind_of(&program.types, g.type)
 		if kind == .Struct || kind == .Array || kind == .Union || kind == .Bit_Set || kind == .Simd || kind == .Map || kind == .Matrix || kind == .Quaternion64 || kind == .Quaternion128 || kind == .Quaternion256 || kind == .Soa || kind == .Any || ((kind == .Pointer || kind == .Multi_Pointer || kind == .Rawptr) && g.aggregate_bytes != nil) {
-			for bi in 0 ..< size {
-				b := u8(0)
-				if bi < len(g.aggregate_bytes) {
-					b = g.aggregate_bytes[bi]
+			if (kind == .Struct || kind == .Array || kind == .Bit_Set || kind == .Union) && bitset_type_has_be(&program.types, g.type) {
+				// Sema's aggregate image holds BE bit sets in little-endian
+				// logical byte order; the memory image must be BE.
+				seg := make([]u8, size)
+				defer delete(seg)
+				if g.aggregate_bytes != nil {
+					copy(seg, g.aggregate_bytes)
 				}
-				append(img, b)
+				bitset_image_permute_be(&program.types, g.type, seg, 0)
+				for bi in 0 ..< size {
+					append(img, seg[bi])
+				}
+			} else {
+				for bi in 0 ..< size {
+					b := u8(0)
+					if bi < len(g.aggregate_bytes) {
+						b = g.aggregate_bytes[bi]
+					}
+					append(img, b)
+				}
 			}
 			continue
 		}
@@ -23944,12 +24267,24 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			m.tls_offsets[i_tls] = off_tls
 			kind_tls := types.kind_of(&program.types, g_tls.type)
 			if kind_tls == .Struct || kind_tls == .Array || kind_tls == .Union || kind_tls == .Bit_Set || kind_tls == .Simd || kind_tls == .Map || kind_tls == .Matrix || kind_tls == .Quaternion64 || kind_tls == .Quaternion128 || kind_tls == .Quaternion256 || kind_tls == .Soa || ((kind_tls == .Pointer || kind_tls == .Multi_Pointer || kind_tls == .Rawptr) && g_tls.aggregate_bytes != nil) {
-				for bi_tls in 0 ..< sz_tls {
-					b_tls: u8 = 0
-					if bi_tls < len(g_tls.aggregate_bytes) {
-						b_tls = g_tls.aggregate_bytes[bi_tls]
+				if (kind_tls == .Struct || kind_tls == .Array || kind_tls == .Bit_Set || kind_tls == .Union) && bitset_type_has_be(&program.types, g_tls.type) {
+					seg_tls := make([]u8, sz_tls)
+					defer delete(seg_tls)
+					if g_tls.aggregate_bytes != nil {
+						copy(seg_tls, g_tls.aggregate_bytes)
 					}
-					append(&tls_template, b_tls)
+					bitset_image_permute_be(&program.types, g_tls.type, seg_tls, 0)
+					for bi_tls in 0 ..< sz_tls {
+						append(&tls_template, seg_tls[bi_tls])
+					}
+				} else {
+					for bi_tls in 0 ..< sz_tls {
+						b_tls: u8 = 0
+						if bi_tls < len(g_tls.aggregate_bytes) {
+							b_tls = g_tls.aggregate_bytes[bi_tls]
+						}
+						append(&tls_template, b_tls)
+					}
 				}
 			} else if kind_tls == .Complex64 || kind_tls == .Complex128 {
 				esz_tls := types.size_of(&program.types, types.elem_of(&program.types, g_tls.type))
