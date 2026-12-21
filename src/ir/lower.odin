@@ -3850,7 +3850,11 @@ lower_or_else :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		cond_br(&l.b, r.ok, val_bb, else_bb)
 		open_block(l, val_bb)
 		if value_class(l.tt, value_type) == .Mem {
-			hot = r.payload
+			// The payload address is ^union (its pointee is the union, not
+			// the value type): retype it to ^value like the map arm below,
+			// so the join phi's arms agree (M8.160, the `Maybe.? or_else`
+			// shape in core:odin/parser parse_file).
+			hot = payload_ptr(l, r.payload, value_type)
 		} else {
 			hot = load(&l.b, payload_ptr(l, r.payload, value_type), value_type)
 		}
@@ -6123,6 +6127,20 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if value_class(l.tt, e.type) == .Mem {
 			return p
 		}
+		if int(p) < len(l.fn.values) {
+			// Sema may retype a Deref in place (a for-& reference local's
+			// element converting through a `using` chain to the wanted
+			// pointer type): the operand still points at the original
+			// pointee, so load that and retag, mirroring the .Local case
+			// (M8.160, OLS visit_function's `for &arg in v.args`).
+			p_ty := l.fn.values[int(p)].type
+			pk := types.kind_of(l.tt, p_ty)
+			if (pk == .Pointer || pk == .Multi_Pointer) && types.elem_of(l.tt, p_ty) != e.type &&
+			   types.size_of(l.tt, p_ty) == types.size_of(l.tt, e.type) {
+				v := load(&l.b, p, types.elem_of(l.tt, p_ty))
+				return coerce_operand(l, v, e.type)
+			}
+		}
 		return load(&l.b, p, e.type)
 
 	case .Soa_Pointer_Make:
@@ -6471,7 +6489,15 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			}
 			return ti
 		}
-		return type_info(&l.b, types.RAWPTR, types.ID(e.int_value))
+		// The value carries the expression's own type (^Type_Info, or a
+		// sema-retyped rawptr), like the dynamic form above: a rawptr here
+		// made every typed consumer (a ^Type_Info return, phi or store)
+		// verifier-invalid (M8.160, core:encoding/cbor float_of_size).
+		ti_type := e.type
+		if ti_type == types.INVALID {
+			ti_type = types.RAWPTR
+		}
+		return type_info(&l.b, ti_type, types.ID(e.int_value))
 
 	case .Raw_Data:
 		// raw_data(x): the data word of a slice/string/dynamic array, or the
@@ -8713,6 +8739,23 @@ coerce_operand :: proc(l: ^Lowerer, v: Value_ID, to: types.ID) -> Value_ID {
 	}
 	if to_cls == from_cls && types.size_of(l.tt, from) == types.size_of(l.tt, to) {
 		return convert(&l.b, .Bitcast, to, v)
+	}
+	if to_cls == .Pair_Int && from_cls == .Int {
+		// Scalar -> pair (an untyped constant arm of a distinct-u128
+		// ternary): extend the high word exactly like the user cast in
+		// lower_conversion (M8.160, core:math/big bitfield extract).
+		hi: Value_ID
+		if types.is_signed_integer(l.tt, from) {
+			shift := const_int(&l.b, from, 63)
+			hi = binary(&l.b, .Sar, from, v, shift)
+		} else {
+			hi = const_int(&l.b, from, 0)
+		}
+		return make_pair(&l.b, to, v, hi)
+	}
+	if to_cls == .Int && from_cls == .Pair_Int {
+		// Pair -> scalar: the low word, mirroring lower_conversion.
+		return pair_lo(&l.b, to, v)
 	}
 	if (to_cls != .Int && to_cls != .Float) || (from_cls != .Int && from_cls != .Float) {
 		return v
@@ -13161,7 +13204,9 @@ lower_type_assert_abort :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	switch_block(&l.b, ok_bb)
 	l.terminated = false
 	if value_class(l.tt, e.type) == .Mem {
-		return r.payload
+		// Same retype as the or_else arm: the payload address is ^union,
+		// the result is ^e.type (M8.160).
+		return payload_ptr(l, r.payload, e.type)
 	}
 	return load(&l.b, payload_ptr(l, r.payload, e.type), e.type)
 }
