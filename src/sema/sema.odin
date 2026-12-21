@@ -30400,6 +30400,22 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 		out.type = types.elem_of(&c.program.types, operand.type)
 		return out
 
+	case .Expand:
+		// `**x` (expand_values) is only meaningful where several values
+		// are consumed (multi-assignment, call arguments, returns);
+		// those sites desugar it before generic checking (see
+		// expand_value_exprs). Everywhere else the reference compiler
+		// rejects the tuple in a single-value context.
+		operand := check_expr(c, e.left, false)
+		if operand == nil {
+			return nil
+		}
+		if _, ok := expand_value_exprs(c, operand, e.pos); !ok {
+			return operand
+		}
+		diag.add(c.diags, e.pos, "cannot use 'expand_values' expression as a single value")
+		return operand
+
 	case .Implicit_Selector:
 		matches := 0
 		match_type := types.INVALID
@@ -38652,6 +38668,10 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 		spread_counts := make([]int, len(e.args))
 		defer delete(spread_counts)
 		defer delete(targets)
+		// Checked field selectors for `**operand` arguments, built during
+		// the target scan below (nil for ordinary arguments).
+		expand_sels := make([][]^checked.Expr, len(e.args))
+		defer delete(expand_sels)
 		filled := make([]bool, param_count)
 		defer delete(filled)
 		next_pos := 0
@@ -38713,6 +38733,22 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 					next_pos += 1
 				}
 				spread_cnt := ast_multi_call_count(c, e.args[ai])
+				if e.args[ai].kind == .Expand {
+					operand_ex := check_expr(c, e.args[ai].left, false)
+					if operand_ex == nil {
+						return nil
+					}
+					sels_ex, sels_ok := expand_value_exprs(c, operand_ex, e.args[ai].pos)
+					if !sels_ok {
+						return nil
+					}
+					expand_sels[ai] = sels_ex
+					spread_cnt = len(sels_ex)
+					if spread_cnt == 0 {
+						targets[ai] = next_pos
+						continue
+					}
+				}
 				if spread_cnt > 1 && !internal_variadic && next_pos + spread_cnt <= param_count {
 					targets[ai] = next_pos
 					spread_counts[ai] = spread_cnt
@@ -38795,6 +38831,46 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 			ti := targets[ai]
 			if arg_order_dc != nil {
 				arg_order_dc[ai] = ti
+			}
+			if expand_sels[ai] != nil {
+				// `**operand` argument: the selectors were built during
+				// the target scan; fill fixed slots like a multi-value
+				// call spread, spilling into the variadic pack.
+				sels := expand_sels[ai]
+				if ti >= 0 && ti < param_count && !(internal_variadic && ti == callee.variadic_index) {
+					for sel, sj in sels {
+						if ti + sj < param_count && !(internal_variadic && ti + sj == callee.variadic_index) {
+							pt_sp := callee.locals[ti + sj].type
+							if !coerce_expr(c, sel, pt_sp) {
+								diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 1 + sj, e.name, type_name(&c.program.types, sel.type), type_name(&c.program.types, pt_sp))
+								return nil
+							}
+							sel.type = pt_sp
+							out.args[ti + sj] = sel
+						} else if internal_variadic {
+							if !coerce_expr(c, sel, callee.variadic_elem) {
+								diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has type %s, expected %s", ai + 1 + sj, e.name, type_name(&c.program.types, sel.type), type_name(&c.program.types, callee.variadic_elem))
+								return nil
+							}
+							append_fast(&pack_extras, sel)
+						} else {
+							diag.add(c.diags, arg.pos, "procedure '%s' expects %d argument(s), got %d", e.name, param_count, len(e.args))
+							return nil
+						}
+					}
+				} else if internal_variadic {
+					for sel, sj in sels {
+						if !coerce_expr(c, sel, callee.variadic_elem) {
+							diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has type %s, expected %s", ai + 1 + sj, e.name, type_name(&c.program.types, sel.type), type_name(&c.program.types, callee.variadic_elem))
+							return nil
+						}
+						append_fast(&pack_extras, sel)
+					}
+				} else {
+					diag.add(c.diags, arg.pos, "procedure '%s' expects %d argument(s), got %d", e.name, param_count, len(e.args))
+					return nil
+				}
+				continue
 			}
 			if internal_variadic && ti == -1 && ai != spread_ai {
 				saved_exp_arg := c.expected_type
@@ -40074,6 +40150,56 @@ multi_rhs_value_type :: proc(c: ^Checker, rhs: Multi_RHS, index: int) -> types.I
 	return types.INVALID
 }
 
+// expand_value_exprs desugars a `**operand` expand_values expression into
+// one checked selector per struct field (or array element). The operand
+// checked expression is shared by every selector, so a pure operand (the
+// usual local/field expression) is only re-addressed per field; an impure
+// operand (a call) would be re-evaluated per field, matching how a
+// hand-written `x.f0, x.f1` list behaves.
+@(private)
+expand_value_exprs :: proc(c: ^Checker, operand: ^checked.Expr, pos: int) -> (exprs: []^checked.Expr, ok: bool) {
+	tt := &c.program.types
+	base := strip_distinct_id(tt, operand.type)
+	kind := types.kind_of(tt, base)
+	if kind == .Struct {
+		data := types.struct_data(tt, base)
+		exprs = make([]^checked.Expr, len(data.fields))
+		for f, i in data.fields {
+			fe := new_expr(c)
+			fe.kind = .Field
+			fe.pos = pos
+			fe.left = operand
+			fe.field_offset = f.offset
+			fe.bit_offset = f.bit_offset
+			fe.bit_width = f.bit_width
+			fe.type = f.type
+			exprs[i] = fe
+		}
+		return exprs, true
+	}
+	if kind == .Array {
+		info := types.info_of(tt, base)
+		exprs = make([]^checked.Expr, info.array_len)
+		for i in 0 ..< info.array_len {
+			idx := new_expr(c)
+			idx.kind = .Int_Literal
+			idx.pos = pos
+			idx.int_value = u64(i)
+			idx.type = types.INT
+			fe := new_expr(c)
+			fe.kind = .Index
+			fe.pos = pos
+			fe.left = operand
+			fe.right = idx
+			fe.type = types.elem_of(tt, base)
+			exprs[i] = fe
+		}
+		return exprs, true
+	}
+	diag.add(c.diags, pos, "Expected a struct or array type to 'expand_values', got '%s'", type_name(tt, operand.type))
+	return nil, false
+}
+
 // Check the right-hand side of a multi-value declaration/assignment. A single
 // call returning multiple values may supply all values; otherwise the
 // comma-separated expression list must have exactly `count` single values.
@@ -40105,6 +40231,49 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 			return {}, false
 		}
 		return Multi_RHS{exprs = exprs_mr}, true
+	}
+	// `**operand` expand_values splices the operand's fields into the
+	// value list wherever it appears.
+	{
+		has_expand := false
+		for ax in ast_list {
+			if ax.kind == .Expand {
+				has_expand = true
+				break
+			}
+		}
+		if has_expand {
+			exprs := make([dynamic]^checked.Expr, 0, count)
+			defer delete(exprs)
+			for ax in ast_list {
+				if ax.kind == .Expand {
+					operand := check_expr(c, ax.left, false)
+					if operand == nil {
+						return {}, false
+					}
+					fields, fields_ok := expand_value_exprs(c, operand, ax.pos)
+					if !fields_ok {
+						return {}, false
+					}
+					for fe in fields {
+						append_fast(&exprs, fe)
+					}
+				} else {
+					ce := check_expr(c, ax, false)
+					if ce == nil {
+						return {}, false
+					}
+					append_fast(&exprs, ce)
+				}
+			}
+			if len(exprs) != count {
+				diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got %d", label, count, len(exprs))
+				return {}, false
+			}
+			out_exprs := make([]^checked.Expr, len(exprs))
+			copy(out_exprs, exprs[:])
+			return Multi_RHS{exprs = out_exprs}, true
+		}
 	}
 	if len(ast_list) == 1 && ast_list[0].kind == .Address_Of && ast_list[0].left != nil {
 		addr_ast := ast_list[0]
@@ -42385,7 +42554,7 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 			// A single map index (or the address of one) in a multi-value
 			// return supplies the value and the found flag, exactly like a
 			// multi-assignment (`x, ok := m[k]`, `p, ok := &m[k]`).
-			if single_ast.kind == .Index || single_ast.kind == .Address_Of {
+			if single_ast.kind == .Index || single_ast.kind == .Address_Of || single_ast.kind == .Expand {
 				expected_ret := make([]types.ID, nret)
 				defer delete(expected_ret)
 				for ret, i in returns {
@@ -42447,6 +42616,40 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 			}
 			diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns %d value(s), got 1", nret)
 			return nil, false
+		}
+		{
+			// A mixed return list containing `**operand` splices its
+			// fields in like a multi-assignment.
+			has_expand_ret := false
+			for a in stmt.exprs {
+				if a.kind == .Expand {
+					has_expand_ret = true
+					break
+				}
+			}
+			if has_expand_ret {
+				expected_rx := make([]types.ID, nret)
+				defer delete(expected_rx)
+				for ret, i in returns {
+					expected_rx[i] = ret.type
+				}
+				rhs_rx, rx_ok := check_multi_rhs(c, stmt.exprs, nil, nret, "return", stmt.pos, expected_rx)
+				if !rx_ok {
+					return nil, false
+				}
+				exprs_rx := make([]^checked.Expr, nret)
+				for i in 0 ..< nret {
+					e_rx := rhs_rx.exprs[i]
+					if !coerce_expr(c, e_rx, returns[i].type) {
+						diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, e_rx.type), type_name(&c.program.types, returns[i].type))
+						return nil, false
+					}
+					exprs_rx[i] = e_rx
+				}
+				s_rx := new_stmt(c, .Return, stmt.pos)
+				s_rx.exprs = exprs_rx
+				return s_rx, true
+			}
 		}
 		if expr_count != nret {
 			diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns %d value(s), got %d", nret, expr_count)

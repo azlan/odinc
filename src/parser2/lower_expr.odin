@@ -442,16 +442,13 @@ lower_unary :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		e.left = operand
 		return e
 	case .Token_MulMul:
-		// lexer2 emits `**` as one token; the production lexer splits it,
-		// so `**q` is two prefix dereferences there.
-		inner := new_expr_node(l)
-		inner.pos = int(n.begin)
-		inner.kind = .Deref
-		inner.left = operand
+		// `**` is the expand_values operator: the operand (a struct or
+		// array value) expands to its fields/elements in multi-value
+		// contexts. Sema desugars it at those sites.
 		e := new_expr_node(l)
 		e.pos = int(n.begin)
-		e.kind = .Deref
-		e.left = inner
+		e.kind = .Expand
+		e.left = operand
 		return e
 	}
 	return operand
