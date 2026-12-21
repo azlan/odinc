@@ -4816,6 +4816,179 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Matrix negation of float lanes is element-wise 0 - a (the reference lowers
+# it to array subtraction from zero), not a sign flip like a scalar, array or
+# #simd value: +0 stays +0 and a signaling NaN quiets keeping its sign. The
+# values below distinguish the two on every lane type (M8.184 follow-up).
+build_and_run f32_matrix_neg 42 'package main
+b32 :: proc(f: f32) -> u32 { return transmute(u32)f }
+main :: proc() -> int {
+	m: matrix[2, 2]f32
+	m[0, 0] = transmute(f32)u32(0x00000000) // +0.0
+	m[0, 1] = transmute(f32)u32(0x80000000) // -0.0
+	m[1, 0] = transmute(f32)u32(0x7f800001) // signaling NaN
+	m[1, 1] = transmute(f32)u32(0xff800001) // negative signaling NaN
+	n := -m
+	if b32(n[0, 0]) != 0x00000000 { return 1 } // 0 - +0 is +0; a sign flip gives -0
+	if b32(n[0, 1]) != 0x00000000 { return 2 }
+	if b32(n[1, 0]) != 0x7fc00001 { return 3 } // 0 - sNaN quiets, keeping its sign
+	if b32(n[1, 1]) != 0xffc00001 { return 4 }
+	q: matrix[2, 2]f32
+	q[0, 0] = transmute(f32)u32(0x7fc00001) // quiet NaN
+	q[0, 1] = transmute(f32)u32(0x7f800000) // +inf
+	q[1, 0] = transmute(f32)u32(0x00000001) // subnormal
+	q[1, 1] = transmute(f32)u32(0x3f800000) // 1.0
+	nq := -q
+	if b32(nq[0, 0]) != 0x7fc00001 { return 5 }
+	if b32(nq[0, 1]) != 0xff800000 { return 6 }
+	if b32(nq[1, 0]) != 0x80000001 { return 7 }
+	if b32(nq[1, 1]) != 0xbf800000 { return 8 }
+	return 42
+}'
+
+build_and_run_ssa f32_matrix_neg 42 'package main
+b32 :: proc(f: f32) -> u32 { return transmute(u32)f }
+main :: proc() -> int {
+	m: matrix[2, 2]f32
+	m[0, 0] = transmute(f32)u32(0x00000000) // +0.0
+	m[0, 1] = transmute(f32)u32(0x80000000) // -0.0
+	m[1, 0] = transmute(f32)u32(0x7f800001) // signaling NaN
+	m[1, 1] = transmute(f32)u32(0xff800001) // negative signaling NaN
+	n := -m
+	if b32(n[0, 0]) != 0x00000000 { return 1 } // 0 - +0 is +0; a sign flip gives -0
+	if b32(n[0, 1]) != 0x00000000 { return 2 }
+	if b32(n[1, 0]) != 0x7fc00001 { return 3 } // 0 - sNaN quiets, keeping its sign
+	if b32(n[1, 1]) != 0xffc00001 { return 4 }
+	q: matrix[2, 2]f32
+	q[0, 0] = transmute(f32)u32(0x7fc00001) // quiet NaN
+	q[0, 1] = transmute(f32)u32(0x7f800000) // +inf
+	q[1, 0] = transmute(f32)u32(0x00000001) // subnormal
+	q[1, 1] = transmute(f32)u32(0x3f800000) // 1.0
+	nq := -q
+	if b32(nq[0, 0]) != 0x7fc00001 { return 5 }
+	if b32(nq[0, 1]) != 0xff800000 { return 6 }
+	if b32(nq[1, 0]) != 0x80000001 { return 7 }
+	if b32(nq[1, 1]) != 0xbf800000 { return 8 }
+	return 42
+}'
+
+build_and_run f16_matrix_neg 42 'package main
+b16 :: proc(f: f16) -> u16 { return transmute(u16)f }
+main :: proc() -> int {
+	m: matrix[2, 2]f16
+	m[0, 0] = transmute(f16)u16(0x0000) // +0
+	m[0, 1] = transmute(f16)u16(0x8000) // -0
+	m[1, 0] = transmute(f16)u16(0x7c01) // signaling NaN
+	m[1, 1] = transmute(f16)u16(0xfc01) // negative signaling NaN
+	n := -m
+	if b16(n[0, 0]) != 0x0000 { return 1 } // 0 - +0 is +0; a sign flip gives -0
+	if b16(n[0, 1]) != 0x0000 { return 2 }
+	if b16(n[1, 0]) != 0x7e01 { return 3 } // 0 - sNaN quiets, keeping its sign
+	if b16(n[1, 1]) != 0xfe01 { return 4 }
+	q: matrix[2, 2]f16
+	q[0, 0] = transmute(f16)u16(0x7e00) // quiet NaN
+	q[0, 1] = transmute(f16)u16(0x7c00) // +inf
+	q[1, 0] = transmute(f16)u16(0x0001) // subnormal
+	q[1, 1] = transmute(f16)u16(0x3c00) // 1.0
+	nq := -q
+	if b16(nq[0, 0]) != 0x7e00 { return 5 }
+	if b16(nq[0, 1]) != 0xfc00 { return 6 }
+	if b16(nq[1, 0]) != 0x8001 { return 7 }
+	if b16(nq[1, 1]) != 0xbc00 { return 8 }
+	return 42
+}'
+
+build_and_run_ssa f16_matrix_neg 42 'package main
+b16 :: proc(f: f16) -> u16 { return transmute(u16)f }
+main :: proc() -> int {
+	m: matrix[2, 2]f16
+	m[0, 0] = transmute(f16)u16(0x0000) // +0
+	m[0, 1] = transmute(f16)u16(0x8000) // -0
+	m[1, 0] = transmute(f16)u16(0x7c01) // signaling NaN
+	m[1, 1] = transmute(f16)u16(0xfc01) // negative signaling NaN
+	n := -m
+	if b16(n[0, 0]) != 0x0000 { return 1 } // 0 - +0 is +0; a sign flip gives -0
+	if b16(n[0, 1]) != 0x0000 { return 2 }
+	if b16(n[1, 0]) != 0x7e01 { return 3 } // 0 - sNaN quiets, keeping its sign
+	if b16(n[1, 1]) != 0xfe01 { return 4 }
+	q: matrix[2, 2]f16
+	q[0, 0] = transmute(f16)u16(0x7e00) // quiet NaN
+	q[0, 1] = transmute(f16)u16(0x7c00) // +inf
+	q[1, 0] = transmute(f16)u16(0x0001) // subnormal
+	q[1, 1] = transmute(f16)u16(0x3c00) // 1.0
+	nq := -q
+	if b16(nq[0, 0]) != 0x7e00 { return 5 }
+	if b16(nq[0, 1]) != 0xfc00 { return 6 }
+	if b16(nq[1, 0]) != 0x8001 { return 7 }
+	if b16(nq[1, 1]) != 0xbc00 { return 8 }
+	return 42
+}'
+
+build_and_run f64_matrix_neg 42 'package main
+b64 :: proc(f: f64) -> u64 { return transmute(u64)f }
+main :: proc() -> int {
+	m: matrix[2, 2]f64
+	m[0, 0] = transmute(f64)u64(0x0000000000000000) // +0.0
+	m[0, 1] = transmute(f64)u64(0x8000000000000000) // -0.0
+	m[1, 0] = transmute(f64)u64(0x7ff0000000000001) // signaling NaN
+	m[1, 1] = transmute(f64)u64(0xfff0000000000001) // negative signaling NaN
+	n := -m
+	if b64(n[0, 0]) != 0x0000000000000000 { return 1 } // 0 - +0 is +0; a sign flip gives -0
+	if b64(n[0, 1]) != 0x0000000000000000 { return 2 }
+	if b64(n[1, 0]) != 0x7ff8000000000001 { return 3 } // 0 - sNaN quiets, keeping its sign
+	if b64(n[1, 1]) != 0xfff8000000000001 { return 4 }
+	q: matrix[2, 2]f64
+	q[0, 0] = transmute(f64)u64(0x7ff8000000000001) // quiet NaN
+	q[0, 1] = transmute(f64)u64(0x7ff0000000000000) // +inf
+	q[1, 0] = transmute(f64)u64(0x0000000000000001) // subnormal
+	q[1, 1] = transmute(f64)u64(0x3ff0000000000000) // 1.0
+	nq := -q
+	if b64(nq[0, 0]) != 0x7ff8000000000001 { return 5 }
+	if b64(nq[0, 1]) != 0xfff0000000000000 { return 6 }
+	if b64(nq[1, 0]) != 0x8000000000000001 { return 7 }
+	if b64(nq[1, 1]) != 0xbff0000000000000 { return 8 }
+	// A distinct matrix still negates lane-wise at the real element width.
+	D :: distinct matrix[2, 2]f64
+	d: D
+	d[0, 0] = transmute(f64)u64(0x0000000000000000)
+	d[0, 1] = transmute(f64)u64(0x7ff0000000000001)
+	d[1, 0] = transmute(f64)u64(0xfff0000000000001)
+	d[1, 1] = transmute(f64)u64(0x8000000000000000)
+	nd := -d
+	if b64(nd[0, 0]) != 0x0000000000000000 { return 9 }
+	if b64(nd[0, 1]) != 0x7ff8000000000001 { return 10 }
+	if b64(nd[1, 0]) != 0xfff8000000000001 { return 11 }
+	if b64(nd[1, 1]) != 0x0000000000000000 { return 12 }
+	return 42
+}'
+
+# Integer matrix negation stays two's complement (wrapping) per lane, signed
+# and unsigned, matching the reference's element-wise 0 - a.
+build_and_run int_matrix_neg 42 'package main
+main :: proc() -> int {
+	mi: matrix[2, 2]i32
+	mi[0, 0] = -7
+	mi[0, 1] = min(i32)
+	mi[1, 0] = 0
+	mi[1, 1] = 5
+	ni := -mi
+	if ni[0, 0] != 7 { return 1 }
+	if ni[0, 1] != min(i32) { return 2 }
+	if ni[1, 0] != 0 { return 3 }
+	if ni[1, 1] != -5 { return 4 }
+	mu: matrix[2, 2]u8
+	mu[0, 0] = 1
+	mu[0, 1] = 0x80
+	mu[1, 0] = 0xff
+	mu[1, 1] = 0
+	nu := -mu
+	if nu[0, 0] != 0xff { return 5 }
+	if nu[0, 1] != 0x80 { return 6 }
+	if nu[1, 0] != 0x01 { return 7 }
+	if nu[1, 1] != 0x00 { return 8 }
+	return 42
+}'
+
 # Complex compound assignment and element-wise array arithmetic (sema used
 # to reject all of these; the checked tree now desugars scalar complex
 # `op=` to a binary assignment and array ops per element, matching the
