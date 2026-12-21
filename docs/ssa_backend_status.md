@@ -9508,3 +9508,80 @@ ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN`
 set): `odin test src/ir` 50/50 and `odin test src/backend/x64`
 114/114, PAIR differential at full width (linear/spill x
 passes/off).
+
+## M8.170 (tentative) the remaining intrinsics.alloca alignment shapes
+
+**Census correction.** The M8.154 OLS table lists
+`unsupported expression: Alloca` x2 (`scan_duplicate_keys`,
+`unmarshal_struct`), but that census predates M8.149 reaching the
+measured tree: a fresh OLS build at the pre-change HEAD
+(`ODINC_DEBUG_SSA=1`, M8.154 flags) already SSA-emits both
+procedures and shows zero Alloca-reason declines (3170 emitted /
+345 fallbacks). A 21-shape probe program (`#force_no_inline`
+wrapper per shape, `-backend:ssa ODINC_DEBUG_SSA=1`) found the
+shapes M8.149 still declined: a runtime alignment operand, a
+non-power-of-two constant alignment (24), a constant 0 alignment,
+and a negative constant alignment (-32, a unary expression rather
+than an `Int_Literal`). Every other constant form (named/local
+constants, `1 << 5`, `align_of(...)`, `size_of(...)`, casts,
+`8 + 8`, a polymorphic `$A`) folds to `Int_Literal` in sema and
+already emitted; constant sizes above 1 MiB take the dynamic form.
+
+**Oracle semantics** (probed): the alignment "must be constant",
+"must be a power of 2 or 0", "must not exceed 1<<29", and "must be
+non-negative"; the size must be non-negative. Align 0 passes sema
+but crashes the oracle's own codegen (LLVM align 2^63). odinc's
+sema accepts these shapes and the direct emitter ignores the
+alignment operand, so each is a legal odinc program that SSA
+declined to the direct fallback.
+
+**Fix** (`lower_alloca` + selection/encode/interp, M8.149
+invariants preserved): a constant 0 alignment takes the default
+16 immediate form (previously declined: `a <= 0`); a constant
+power-of-two alignment within the oracle's 1<<29 cap takes the
+immediate form as before, and above the cap declines precisely
+(`alloca alignment exceeds 1<<29` - the imm32 masks also break
+there); everything else odinc's sema accepts takes a new dynamic
+IR form (`size == -1`, operands {size, align}, immediate align
+field 0) whose encoder clamps the runtime alignment to at least
+16 (signed), rounds it up to a power of two by bit smear, and
+runs the M8.149 arithmetic in registers (rax/rcx/rdx/r10 declared
+as scratch for the instruction): `rsp -= align_up(size) +
+align_up(outgoing)`, `rsp &= -align`, block = `rsp + reserve`.
+Rounding up is a stronger alignment than requested - sound - and
+the reserve stays a multiple of the effective alignment, so
+stack-argument staging and older blocks stay out of the callee
+frame exactly as in M8.149. The verifier accepts the second
+operand (integer-typed, immediate field 0), the dump prints it,
+and the interpreter applies the same clamp/ceil.
+
+**Evidence** (flock-serialized, `ODINC_NO_CACHE=1`): the probe
+program's four declined wrappers (`ssa lower failed: w3/w8/w9/w10`)
+all SSA-emit after the fix with the alignment results expected
+(runtime-32 aligned, 24/0/-32 checksum-correct); direct and SSA
+exits agree on every entry (the const-size wrappers read
+uninitialized bytes, so their sums are noise in both). OLS
+re-tally after the fix is identical to before: exit 0, 3170
+SSA-emitted / 345 fallbacks, zero Alloca-reason declines,
+`scan_duplicate_keys`/`unmarshal_struct` emitted at the same
+offsets, `ols version dev` runs.
+
+**Regression coverage** (`src/ir/lower_test.odin`):
+`alloca_align_forms` INTERP case (align 0 const + dynamic,
+runtime alignments 32/0/-8/24, constant 24; checksums plus
+16-byte alignment only, since the direct emitter ignores the
+operand; zero fallbacks pinned), `alloca_runtime_align_pair`
+PAIR case (loop dynamic alloca at runtime alignments 32/64/96
+followed by a 10-argument call plus a Wide aggregate, block
+re-verified after the call - the M8.149 corruption pattern), and
+`alloca_runtime_align_aligned` SSA-only ALIGN case (runtime 64,
+runtime 24 and constant 24 rounded to 32, 0 taking the default
+16).
+
+**Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin
+ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set):
+`odin test src/ir` 50/50 and `odin test src/backend/x64` 115/115.
+Remaining alloca divergences are sema-level, not SSA: odinc
+accepts the one-argument form and types the result `rawptr`
+where the oracle requires both operands and returns `[^]u8`;
+the direct emitter still ignores the alignment operand (16 only).
