@@ -6,13 +6,23 @@ import big "core:math/big"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 import "core:time"
+import arena "../arena"
 import "../ast"
 import "../checked"
 import "../diag"
+import "../parser2"
 import "../sandbox"
 import "../strtab"
 import "../types"
+
+foreign import lazy_prefetch_libc "system:c"
+
+foreign lazy_prefetch_libc {
+	pthread_create :: proc(thread: ^u64, attr: rawptr, start_routine: proc "c" (rawptr) -> rawptr, arg: rawptr) -> i32 ---
+	pthread_join   :: proc(thread: u64, retval: rawptr) -> i32 ---
+}
 
 @(private)
 test_mode_active: bool
@@ -43428,6 +43438,14 @@ Ast_Reach :: struct {
 	prefix_names:  map[string]string,
 	runtime_prefix: string,
 	work:          [dynamic]int,
+	// Lazy-body prefetching (see Lazy_Prefetch_Result below): results of
+	// bodies materialized ahead of their worklist turn, plus the worker
+	// pool that materialized them. Allocated on first use.
+	prefetch:      []Lazy_Prefetch_Result,
+	prefetch_lfs:  []rawptr, // per-proc Lazy_File key (rawptr), nil when not prefetchable
+	prefetch_pool: ^Lazy_Prefetch_Pool,
+	prefetch_off:  bool,
+	prefetch_pops: int, // uncached lazy pops since the last batch attempt
 }
 
 @(private)
@@ -43845,6 +43863,432 @@ ast_reach_stmt :: proc(r: ^Ast_Reach, st: ^ast.Stmt) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Parallel lazy-body prefetching for the reachability drain.
+//
+// A deferred body (parser2 lazy frontend) is materialized by its fetch hook
+// in three steps: parse the token span, lower it, then replay the package
+// flattening rewrite. The worklist drain in compute_ast_reachable used to
+// run all three serially, one procedure at a time, as the stack popped it
+// (measured ~11.7 ms of a ~20 ms cold ast_reach on bst).
+//
+// The fetch hook cannot simply be called concurrently, because its state is
+// shared in ways the hook does not separate:
+//
+//   - per source file: the Lazy_File chunk/arena carving state, the parser2
+//     File node chunks and list arena, the line index, and the lowering
+//     environments (const_ints and the name maps are read-only during body
+//     lowering, but the chunk state is bump allocation over shared cursors);
+//   - per flattened file: the rewrite appends missing-member positions to
+//     ast.File.missing_member_nodes, and the rewrite state (types_seen,
+//     the symbol memo cache) persists across a file's bodies;
+//   - the ambient allocator: the check runs under a driver arena whose bump
+//     pointer is not thread-safe. Workers therefore allocate from private
+//     arenas (the parse-pool pattern): odinc's arena free is a no-op and
+//     resize copies into a fresh allocation, so growing a chunk list that
+//     another arena allocated abandons the old buffer instead of freeing
+//     it through the wrong allocator. (A single mutex-wrapped arena was
+//     measured slower: arena block allocation under the lock piles the
+//     lanes up in the futex.)
+//
+// What is provably separable is parse+lower across *different* Lazy_Files:
+// distinct token spans, chunk lists, parser2 files and lowering snapshots,
+// writing only to their own proc slot (file.procs[i].body/lazy) and to
+// node chunks nobody else touches. So the drain prefetches a batch of
+// already-marked worklist procedures in parallel - lanes of up to four
+// procedures per Lazy_File, fetched serially within a lane - with the
+// rewrite callback temporarily cleared, per-fetch
+// scratch diagnostics, and a private arena per lane. Adoption is
+// strictly serial and in the exact order the serial drain would pop the
+// stack: scratch diagnostics are merged, the rewrite is replayed on the
+// lowering thread (restoring its missing-member appends, types_seen and
+// symbol-cache behavior verbatim), and only then is the body walked.
+// Prefetching never widens the fetched set: candidates are already on the
+// worklist, hence already marked needed, and the serial drain fetches
+// every needed non-foreign procedure before walking it. The only extra
+// work is speculative fetches past a failing body in the same batch;
+// their scratch diagnostics are discarded and the check aborts exactly as
+// the serial drain would, mid-batch, at the failing procedure.
+//
+// What stays serial, and why: the rewrite replay (shared per-file state
+// listed above; ~15% of fetch time), all adoption/walking/marking, all
+// other fetch call sites (const-eval probes and the body-check drain ask
+// for a single body whose result is needed immediately, and the
+// materialize-all path is not the reachability hot path), and concurrent
+// fetches of one Lazy_File (its chunk cursors never have two lanes).
+// ODINC_NO_LAZY_PREFETCH=1 disables the pool (debugging/a-b).
+
+@(private)
+Lazy_Prefetch_Result :: struct {
+	valid:       bool, // prefetched, not yet adopted
+	ok:          bool, // parse+lower fetch result (rewrite replayed at adoption)
+	diags:       diag.List, // scratch diagnostics, merged at adoption
+	lf:          ^parser2.Lazy_File,
+	rewrite:     proc(ctx: rawptr, file: ^ast.File, proc_index: int, stmts: []^ast.Stmt, diags: ^diag.List) -> bool,
+	rewrite_ctx: rawptr,
+	hook:        ast.Lazy_Body_Hook, // saved before the fetch, for failure restore
+}
+
+@(private)
+// One job is one serial lane: up to four procedures of the same
+// Lazy_File, fetched in order by a single worker (the file's chunk state
+// is serial, but is private to the lane for the batch's duration).
+Lazy_Prefetch_Job :: struct {
+	lane:     [4]int,
+	entries:  [4]^Lazy_Prefetch_Result,
+	hooks:    [4]ast.Lazy_Body_Hook,
+	lane_len: int,
+}
+
+@(private)
+Lazy_Prefetch_Pool :: struct {
+	file:        ^ast.File,
+	mutex:       sync.Mutex,
+	cond:        sync.Cond,
+	jobs:        []Lazy_Prefetch_Job,
+	next:        int,
+	done:        int,
+	generation:  int,
+	shutdown:    bool,
+	threads:     [dynamic]u64,
+}
+
+@(private)
+lazy_prefetch_grab :: proc(pool: ^Lazy_Prefetch_Pool) -> (job: Lazy_Prefetch_Job, has: bool) {
+	sync.lock(&pool.mutex)
+	defer sync.unlock(&pool.mutex)
+	if pool.next >= len(pool.jobs) {
+		return {}, false
+	}
+	job = pool.jobs[pool.next]
+	pool.next += 1
+	return job, true
+}
+
+@(private)
+lazy_prefetch_finished_one :: proc(pool: ^Lazy_Prefetch_Pool) {
+	sync.lock(&pool.mutex)
+	pool.done += 1
+	if pool.done >= len(pool.jobs) {
+		sync.cond_broadcast(&pool.cond)
+	}
+	sync.unlock(&pool.mutex)
+}
+
+@(private)
+lazy_prefetch_run_job :: proc(pool: ^Lazy_Prefetch_Pool, job: Lazy_Prefetch_Job) {
+	for k in 0 ..< job.lane_len {
+		hook := job.hooks[k]
+		job.entries[k].ok = hook.fetch(hook.ctx, pool.file, job.lane[k], hook.id, &job.entries[k].diags)
+	}
+}
+
+@(private)
+lazy_prefetch_participate :: proc(pool: ^Lazy_Prefetch_Pool) {
+	for {
+		job, has := lazy_prefetch_grab(pool)
+		if !has {
+			break
+		}
+		lazy_prefetch_run_job(pool, job)
+		lazy_prefetch_finished_one(pool)
+	}
+}
+
+@(private)
+lazy_prefetch_worker_entry :: proc "c" (arg: rawptr) -> rawptr {
+	context = runtime.default_context()
+	pool := cast(^Lazy_Prefetch_Pool)arg
+	// Worker-local arena, mirroring the package parse workers: odinc's
+	// arena free is a no-op and resize copies into a fresh allocation, so
+	// growing a chunk list that another arena allocated is safe (the old
+	// buffer is simply abandoned in its arena). The arena is deliberately
+	// never destroyed: allocations made here escape into the checked
+	// program's AST chunk lists and diagnostics, whose lifetime is the
+	// whole check, exactly like the parse workers' arenas.
+	ar := new(arena.Arena)
+	context.allocator = arena.allocator(ar)
+	seen_generation := 0
+	for {
+		sync.lock(&pool.mutex)
+		for !pool.shutdown && pool.generation == seen_generation {
+			sync.cond_wait(&pool.cond, &pool.mutex)
+		}
+		if pool.shutdown {
+			sync.unlock(&pool.mutex)
+			break
+		}
+		seen_generation = pool.generation
+		sync.unlock(&pool.mutex)
+		lazy_prefetch_participate(pool)
+	}
+	return nil
+}
+
+@(private)
+lazy_prefetch_pool_create :: proc(r: ^Ast_Reach) -> ^Lazy_Prefetch_Pool {
+	pool := new(Lazy_Prefetch_Pool)
+	pool.file = r.file
+	// Seven helpers plus the draining thread make eight fetch lanes;
+	// thread creation failure only loses parallelism, never correctness
+	// (the draining thread participates in every batch regardless).
+	for _ in 0 ..< 7 {
+		tid: u64
+		if rc := pthread_create(&tid, nil, lazy_prefetch_worker_entry, pool); rc == 0 {
+			append_fast(&pool.threads, tid)
+		}
+	}
+	return pool
+}
+
+@(private)
+lazy_prefetch_run_batch :: proc(pool: ^Lazy_Prefetch_Pool, jobs: []Lazy_Prefetch_Job) {
+	sync.lock(&pool.mutex)
+	pool.jobs = jobs
+	pool.next = 0
+	pool.done = 0
+	pool.generation += 1
+	sync.cond_broadcast(&pool.cond)
+	sync.unlock(&pool.mutex)
+	// The draining thread participates on the ambient (driver arena)
+	// allocator; helpers use their own arenas. No allocator state is
+	// shared between lanes.
+	lazy_prefetch_participate(pool)
+	sync.lock(&pool.mutex)
+	for pool.done < len(pool.jobs) {
+		sync.cond_wait(&pool.cond, &pool.mutex)
+	}
+	sync.unlock(&pool.mutex)
+}
+
+// lazy_prefetch_cleanup shuts the pool down and drops every unadopted
+// prefetch result. It also restores any rewrite callback cleared for a
+// batch (restoring the saved value again is a no-op for adopted and for
+// already-restored entries). Called before every return from
+// compute_ast_reachable once prefetching may have started.
+@(private)
+lazy_prefetch_cleanup :: proc(r: ^Ast_Reach) {
+	if r.prefetch != nil {
+		for i in 0 ..< len(r.prefetch) {
+			e := &r.prefetch[i]
+			if e.lf != nil && e.rewrite != nil {
+				e.lf.rewrite = e.rewrite
+			}
+			if e.valid {
+				diag.destroy(&e.diags)
+				e.valid = false
+			}
+		}
+		delete(r.prefetch)
+		r.prefetch = nil
+	}
+	if r.prefetch_lfs != nil {
+		delete(r.prefetch_lfs)
+		r.prefetch_lfs = nil
+	}
+	pool := r.prefetch_pool
+	if pool != nil {
+		r.prefetch_pool = nil
+		sync.lock(&pool.mutex)
+		pool.shutdown = true
+		sync.cond_broadcast(&pool.cond)
+		sync.unlock(&pool.mutex)
+		for tid in pool.threads {
+			pthread_join(tid, nil)
+		}
+		delete(pool.threads)
+		free(pool)
+	}
+}
+
+// lazy_prefetch_eligible reports whether procedure `idx` may join a
+// parallel batch, reading only the compact per-proc Lazy_File key table
+// (built once per compute_ast_reachable; see lazy_prefetch_maybe): nil
+// keys are foreign procedures, procedures without a deferred body, and
+// - when ODINC_DEBUG_LAZY tracing is on, which disables prefetching
+// wholesale at compute start - every procedure. Already-prefetched
+// procedures have their key cleared when claimed.
+@(private)
+lazy_prefetch_eligible :: proc(r: ^Ast_Reach, idx: int) -> (lf: rawptr, ok: bool) {
+	// A nil key means foreign, no deferred body, or already prefetched
+	// (the key is cleared when a batch claims the procedure).
+	lf = r.prefetch_lfs[idx]
+	if lf == nil {
+		return nil, false
+	}
+	return lf, true
+}
+
+// lazy_prefetch_prepare_keys builds the per-proc Lazy_File key table in
+// one sequential pass: the drain's candidate scan reads it hundreds of
+// thousands of times, and dereferencing each procedure's hook (and the
+// Lazy_File behind it) per scanned stack entry cost more in cache misses
+// than the batches saved. A nil key means "never prefetch this proc".
+@(private)
+lazy_prefetch_prepare_keys :: proc(r: ^Ast_Reach) {
+	r.prefetch_lfs = make([]rawptr, len(r.file.procs))
+	for i in 0 ..< len(r.file.procs) {
+		apd := &r.file.procs[i]
+		if apd.is_foreign || apd.lazy.fetch == nil || apd.lazy.ctx == nil {
+			continue
+		}
+		r.prefetch_lfs[i] = apd.lazy.ctx
+	}
+}
+
+// lazy_prefetch_maybe prefetches `first` together with more already-marked
+// procedures on the worklist stack - up to four per Lazy_File, in lanes -
+// in parallel, when at least eight distinct files are represented. The
+// rewrite
+// callback of each candidate's file is cleared for the
+// duration of the batch and restored before returning; results land in
+// r.prefetch for lazy_prefetch_adopt.
+@(private)
+lazy_prefetch_maybe :: proc(r: ^Ast_Reach, first: int) {
+	if r.prefetch_off {
+		return
+	}
+	if r.prefetch_lfs == nil {
+		lazy_prefetch_prepare_keys(r)
+	}
+	lf_first, ok_first := lazy_prefetch_eligible(r, first)
+	if !ok_first {
+		return
+	}
+	cand := make([dynamic]int, 0, 64)
+	defer delete(cand)
+	cand_lane := make([dynamic]int, 0, 64)
+	defer delete(cand_lane)
+	ctxs := make([dynamic]rawptr, 0, 32)
+	defer delete(ctxs)
+	ctx_counts := make([dynamic]int, 0, 32)
+	defer delete(ctx_counts)
+	append_fast(&cand, first)
+	append_fast(&cand_lane, 0)
+	append_fast(&ctxs, lf_first)
+	append_fast(&ctx_counts, 1)
+	// Scan the stack from the bottom: the top region is usually one
+	// file's callees (DFS locality), while the bottom holds the initial
+	// roots from many files. Adoption stays in serial stack order
+	// regardless of where a prefetch reaches. Up to four procedures per
+	// Lazy_File join the batch; they form one serial lane (below).
+	scanned := 0
+	for si := 0; si < len(r.work) && len(cand) < 64 && scanned < 8192; si += 1 {
+		scanned += 1
+		j := r.work[si]
+		if j == first {
+			continue
+		}
+		lf_j := r.prefetch_lfs[j]
+		if lf_j == nil {
+			continue
+		}
+		lane := -1
+		for c, ci in ctxs {
+			if c == lf_j {
+				lane = ci
+				break
+			}
+		}
+		if lane >= 0 {
+			if ctx_counts[lane] >= 4 {
+				continue
+			}
+			ctx_counts[lane] += 1
+		} else {
+			if len(ctxs) >= 32 {
+				continue
+			}
+			lane = len(ctxs)
+			append_fast(&ctxs, lf_j)
+			append_fast(&ctx_counts, 1)
+		}
+		append_fast(&cand, j)
+		append_fast(&cand_lane, lane)
+	}
+	// A parallel batch only pays its wake-up costs when it carries enough
+	// distinct lanes to amortize them (a single fetch is tens of
+	// microseconds); below that the serial path is faster.
+	if len(ctxs) < 8 {
+		return
+	}
+	if r.prefetch == nil {
+		r.prefetch = make([]Lazy_Prefetch_Result, len(r.file.procs))
+	}
+	if r.prefetch_pool == nil {
+		r.prefetch_pool = lazy_prefetch_pool_create(r)
+	}
+	// Entries first (reading each file's rewrite callback before any are
+	// cleared), then one job per lane, then clear the callbacks.
+	for idx in cand {
+		apd := &r.file.procs[idx]
+		lf := cast(^parser2.Lazy_File)apd.lazy.ctx
+		e := &r.prefetch[idx]
+		e^ = Lazy_Prefetch_Result{valid = true, lf = lf, rewrite = lf.rewrite, rewrite_ctx = lf.rewrite_ctx, hook = apd.lazy}
+		r.prefetch_lfs[idx] = nil // claimed: later scans skip it via the key alone
+	}
+	jobs := make([]Lazy_Prefetch_Job, len(ctxs))
+	defer delete(jobs)
+	for idx, ci in cand {
+		apd := &r.file.procs[idx]
+		lane := cand_lane[ci]
+		job := &jobs[lane]
+		k := job.lane_len
+		job.lane[k] = idx
+		job.entries[k] = &r.prefetch[idx]
+		job.hooks[k] = apd.lazy
+		job.lane_len += 1
+	}
+	for c in ctxs {
+		lf := cast(^parser2.Lazy_File)c
+		if lf.rewrite != nil {
+			lf.rewrite = nil
+		}
+	}
+	lazy_prefetch_run_batch(r.prefetch_pool, jobs)
+	for idx in cand {
+		e := &r.prefetch[idx]
+		if e.lf != nil && e.rewrite != nil {
+			e.lf.rewrite = e.rewrite
+		}
+	}
+}
+
+// lazy_prefetch_adopt consumes a prefetched result for `ai` in serial
+// drain order: scratch diagnostics merge into the real list, then the
+// flattening rewrite replays on this thread, exactly as the serial fetch
+// would have run it (including its missing-member appends). handled is
+// false when `ai` was not prefetched. ok is false on a fetch or rewrite
+// failure, where the caller must abort the drain like the serial path.
+@(private)
+lazy_prefetch_adopt :: proc(r: ^Ast_Reach, ai: int, diags: ^diag.List) -> (handled: bool, ok: bool) {
+	if r.prefetch == nil || !r.prefetch[ai].valid {
+		return false, true
+	}
+	e := &r.prefetch[ai]
+	e.valid = false
+	if diags != nil {
+		for item in e.diags.items {
+			append_fast(&diags.items, item)
+		}
+	}
+	e.diags = {}
+	if !e.ok {
+		return true, false
+	}
+	if e.rewrite != nil {
+		if !e.rewrite(e.rewrite_ctx, r.file, ai, r.file.procs[ai].body, diags) {
+			// The serial fetch assigns the body and clears the lazy hook
+			// only when the rewrite also succeeds; undo the prefetch's
+			// assignment to match (the check aborts either way).
+			r.file.procs[ai].body = nil
+			r.file.procs[ai].lazy = e.hook
+			return true, false
+		}
+	}
+	return true, true
+}
+
 @(private)
 compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_validated: map[string]bool = nil, diags: ^diag.List = nil, extra_reach: []string = nil, full_entry_package: bool = false) -> []bool #no_bounds_check {
 	n := len(file.procs)
@@ -43857,6 +44301,22 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		template_next = make([]int, n),
 		group_next = make([]int, len(file.proc_groups)),
 		group_base_next = make([]int, len(file.proc_groups)),
+	}
+	if diags != nil {
+		if v_off, ok_off := os.lookup_env("ODINC_NO_LAZY_PREFETCH", context.allocator); ok_off && v_off != "" {
+			r.prefetch_off = true
+			delete(v_off)
+		}
+		// Per-body fetch tracing (ODINC_DEBUG_LAZY, which sets Lazy_File.debug
+		// in parser2) prints in fetch order; keep those runs serial.
+		if v_dbg, ok_dbg := os.lookup_env("ODINC_DEBUG_LAZY", context.allocator); ok_dbg && v_dbg != "" {
+			r.prefetch_off = true
+			delete(v_dbg)
+		}
+	} else {
+		// Prefetching merges scratch diagnostics into the caller's list;
+		// without one there is nothing to merge into, so stay serial.
+		r.prefetch_off = true
 	}
 	strtab.init(&r.heads, n + len(file.proc_groups))
 	defer strtab.destroy(&r.heads)
@@ -44064,9 +44524,32 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 			continue
 		}
 		// Deferred body (experimental parser2 frontend): parse and lower it
-		// now that the checker has reached this procedure.
-		if apd.lazy.fetch != nil {
-			if !apd.lazy.fetch(apd.lazy.ctx, file, ai, apd.lazy.id, diags) {
+		// now that the checker has reached this procedure. A prefetched
+		// result (parallel parse+lower, see lazy_prefetch_maybe) is adopted
+		// here in serial stack order, with the rewrite replayed on this
+		// thread; otherwise the body is fetched serially exactly as before.
+		{
+			// Adoption must be checked before the lazy hook: a prefetched
+			// body has already had its hook cleared by the fetch.
+			handled_pf, ok_pf := lazy_prefetch_adopt(&r, ai, diags)
+			if !handled_pf && apd.lazy.fetch != nil && len(r.work) >= 7 {
+				// Attempting a batch costs a stack scan; candidates persist
+				// in the stack, so attempting every sixteenth pop loses
+				// little width and cuts scan overhead proportionally.
+				r.prefetch_pops += 1
+				if r.prefetch_pops >= 16 {
+					r.prefetch_pops = 0
+					lazy_prefetch_maybe(&r, ai)
+					handled_pf, ok_pf = lazy_prefetch_adopt(&r, ai, diags)
+				}
+			}
+			if !handled_pf && apd.lazy.fetch != nil {
+				if !apd.lazy.fetch(apd.lazy.ctx, file, ai, apd.lazy.id, diags) {
+					lazy_prefetch_cleanup(&r)
+					return nil
+				}
+			} else if handled_pf && !ok_pf {
+				lazy_prefetch_cleanup(&r)
 				return nil
 			}
 		}
@@ -44086,6 +44569,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 			ast_reach_stmt(&r, st)
 		}
 	}
+	lazy_prefetch_cleanup(&r)
 	return r.needed
 }
 
