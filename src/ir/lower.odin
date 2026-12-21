@@ -7978,8 +7978,16 @@ lower_matrix_neg :: proc(l: ^Lowerer, ty: types.ID, x: Value_ID) -> Value_ID {
 	for off := 0; off < osize; off += esize {
 		v := matrix_load(l, x, off, elem)
 		nv: Value_ID
-		if is_float_scalar(ek) {
-			nv = unary(&l.b, .FNeg, elem, v)
+		if ek == .F16 {
+			// Halves negate as 0 - a like the other float lanes: the
+			// reference turns matrix negation into element-wise subtraction
+			// from zero, so +0 stays +0 and a signaling NaN quiets (M8.184
+			// follow-up). An array or #simd half instead flips its sign bit.
+			nv = lower_f16_binary(l, .Sub, elem, elem, zero_value(l, elem), v)
+		} else if is_float_scalar(ek) {
+			// f32/f64 matrix lanes are also 0 - a, not FNeg: FNeg would keep
+			// +0 as -0 and leave a signaling NaN signaling.
+			nv = binary(&l.b, .FSub, elem, zero_value(l, elem), v)
 		} else if is_int_rep(l.tt, elem) && esize <= 8 && ek != .F16 {
 			nv = binary(&l.b, .Sub, elem, zero_value(l, elem), v)
 		} else {
