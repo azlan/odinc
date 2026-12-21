@@ -101,6 +101,15 @@ Hasher_Fixup :: struct {
 	tid: types.ID,
 }
 
+// A call site where inline deep equality recursed into a type already on
+// its expansion stack (a cyclic type graph): the displacement is recorded
+// by type and converted in finish_module into a helper_call_fixup once the
+// per-type equality helper is materialized there.
+Deep_Eq_Pending :: struct {
+	disp_offset: int,
+	tid: types.ID,
+}
+
 // A call to a shared memcmp helper (M8.127): the helper for `key` (a
 // memcmp_key) is emitted in finish_module and the displacement patched
 // there, like a hasher call.
@@ -181,6 +190,7 @@ Module_Builder :: struct {
 	proc_value_fixups: [dynamic]Call_Fixup,
 	helper_call_fixups: [dynamic]Call_Fixup,
 	hasher_value_fixups: [dynamic]Hasher_Fixup,
+	deep_eq_pending: [dynamic]Deep_Eq_Pending,
 	memcmp_fixups:      [dynamic]Memcmp_Fixup,
 	memcmp_offsets:     map[int]int,
 	bounds_fixups: [dynamic]Bounds_Fixup,
@@ -295,6 +305,12 @@ Proc_Builder :: struct {
 	// Reused argument slots for runtime bounds-error calls (see
 	// ensure_bounds_temps). Zero means not allocated yet.
 	bounds_temps: [6]int,
+	// Types on the current inline deep-equality expansion path (see
+	// emit_deep_eq_depth): a repeat is a cyclic type graph and cuts over
+	// to the per-type equality helper. Bounded: exceeding the array also
+	// cuts over, which is always semantics-preserving.
+	eq_stack: [64]types.ID,
+	eq_depth: int,
 }
 
 @(private)
@@ -4007,6 +4023,15 @@ ensure_type_equal :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 	if off, ok := m.equal_offsets[tid]; ok {
 		return off
 	}
+	// Register a jmp stub before recursing into the field/variant/element
+	// helpers and patch it to the body once emitted (after the
+	// sub-helpers): a cyclic type graph (union -> struct -> []elem ->
+	// elem struct -> the same union) re-enters this proc for `tid` while
+	// the body is still being computed, and must find the stub instead of
+	// recursing forever.
+	stub_off := len(m.e.code)
+	m.equal_offsets[tid] = stub_off
+	stub_disp := jmp_rel32(&m.e)
 	tt := &m.program.types
 	base_tid_e := tid
 	for types.is_distinct(tt, base_tid_e) {
@@ -4016,6 +4041,7 @@ ensure_type_equal :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 	size := types.size_of(tt, tid)
 	if size < 0 { size = 0 }
 	elem_equal_off := -1
+	slice_elem: types.ID
 	field_equals := make([dynamic]int, 0, 4)
 	defer delete(field_equals)
 	variant_equals := make([dynamic]int, 0, 4)
@@ -4072,11 +4098,17 @@ ensure_type_equal :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 			append(&variant_tags, tag)
 			append(&variant_tag_ok, tag_ok)
 		}
+	} else if k == .Slice || k == .Dynamic {
+		// Element-wise deep equality, mirroring the inline expansion: the
+		// slice header words (data pointer, len, cap) are not the value.
+		slice_elem = types.elem_of(tt, base_tid_e)
+		elem_equal_off = ensure_type_equal(m, slice_elem)
 	} else {
 		eqb_off = ensure_eq_bytes_helper(m)
 	}
-	off_start := len(m.e.code)
-	m.equal_offsets[tid] = off_start
+	body_off := len(m.e.code)
+	patch_u32(&m.e, stub_disp, u32(i32(body_off - (stub_disp + 4))))
+	off_start := stub_off
 	e := &m.e
 	pb := helper_begin(m)
 	lhs_slot := alloc_temp(&pb, 8)
@@ -4215,6 +4247,58 @@ ensure_type_equal :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 		mov_r32_imm32(e, .RAX, 1)
 		emit_jmp(&pb, done_l)
 		bind_label(&pb, neq_l)
+		xor_r32_r32(e, .RAX, .RAX)
+		bind_label(&pb, done_l)
+	} else if k == .Slice || k == .Dynamic {
+		idx_slot := alloc_temp(&pb, 8)
+		xor_r32_r32(e, .RAX, .RAX)
+		mov_m64_r64(e, .RBP, -i32(idx_slot), .RAX)
+		loop_l := new_label(&pb)
+		false_l := new_label(&pb)
+		true_l := new_label(&pb)
+		done_l := new_label(&pb)
+		elem_size := types.size_of(tt, slice_elem)
+		if elem_size < 1 { elem_size = 1 }
+		// Lengths must match (headers are {data, len, cap, ...}).
+		mov_r64_m64(e, .RAX, .RBP, -i32(lhs_slot))
+		mov_r64_m64(e, .RAX, .RAX, 8)
+		mov_r64_m64(e, .RCX, .RBP, -i32(rhs_slot))
+		mov_r64_m64(e, .RCX, .RCX, 8)
+		cmp_r64_r64(e, .RAX, .RCX)
+		emit_jcc(&pb, .NE, false_l)
+		bind_label(&pb, loop_l)
+		mov_r64_m64(e, .RAX, .RBP, -i32(idx_slot))
+		mov_r64_m64(e, .RCX, .RBP, -i32(lhs_slot))
+		mov_r64_m64(e, .RCX, .RCX, 8)
+		cmp_r64_r64(e, .RAX, .RCX)
+		emit_jcc(&pb, .AE, true_l)
+		mov_r64_m64(e, .RDI, .RBP, -i32(lhs_slot))
+		mov_r64_m64(e, .RDI, .RDI, 0)
+		mov_r64_m64(e, .RDX, .RBP, -i32(idx_slot))
+		if elem_size != 1 {
+			mov_r64_imm64(e, .R8, u64(elem_size))
+			imul_r64_r64(e, .RDX, .R8)
+		}
+		add_r64_r64(e, .RDI, .RDX)
+		mov_r64_m64(e, .RSI, .RBP, -i32(rhs_slot))
+		mov_r64_m64(e, .RSI, .RSI, 0)
+		mov_r64_m64(e, .RDX, .RBP, -i32(idx_slot))
+		if elem_size != 1 {
+			mov_r64_imm64(e, .R8, u64(elem_size))
+			imul_r64_r64(e, .RDX, .R8)
+		}
+		add_r64_r64(e, .RSI, .RDX)
+		helper_call(m, elem_equal_off)
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(&pb, .E, false_l)
+		mov_r64_m64(e, .RAX, .RBP, -i32(idx_slot))
+		add_r64_imm32(e, .RAX, 1)
+		mov_m64_r64(e, .RBP, -i32(idx_slot), .RAX)
+		emit_jmp(&pb, loop_l)
+		bind_label(&pb, true_l)
+		mov_r32_imm32(e, .RAX, 1)
+		emit_jmp(&pb, done_l)
+		bind_label(&pb, false_l)
 		xor_r32_r32(e, .RAX, .RAX)
 		bind_label(&pb, done_l)
 	} else if (k == .Array || k == .Simd) && !raw_safe {
@@ -19387,6 +19471,47 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 	for types.is_distinct(tt, base_tid) {
 		base_tid = types.elem_of(tt, base_tid)
 	}
+	// A cyclic type graph (union -> struct -> []elem -> elem struct ->
+	// the same union) has no runtime base case for the inline expansion,
+	// so it would recurse forever at compile time. A type already on the
+	// expansion path cuts over to the per-type equality helper: load the
+	// operand addresses for its RDI/RSI ABI, call, and jump to ne_label
+	// on a zero result. The helper cannot be appended mid-body (helpers
+	// are materialized after the bodies), so the call displacement is
+	// recorded by type and converted to a helper_call fixup in
+	// finish_module.
+	cycle := p.eq_depth >= len(p.eq_stack)
+	if !cycle {
+		for i in 0 ..< p.eq_depth {
+			if p.eq_stack[i] == base_tid {
+				cycle = true
+				break
+			}
+		}
+	}
+	if cycle {
+		mov_r64_m64(e, .RDI, .RBP, -i32(ltemp))
+		mov_r64_m64(e, .RSI, .RBP, -i32(rtemp))
+		off_cyc := call_rel32(e)
+		append(&p.m.deep_eq_pending, Deep_Eq_Pending{disp_offset = off_cyc, tid = base_tid})
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, ne_label)
+		return
+	}
+	p.eq_stack[p.eq_depth] = base_tid
+	p.eq_depth += 1
+	emit_deep_eq_depth_inner(p, type_id, ltemp, rtemp, ne_label)
+	p.eq_depth -= 1
+}
+
+@(private)
+emit_deep_eq_depth_inner :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne_label: int) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	base_tid := type_id
+	for types.is_distinct(tt, base_tid) {
+		base_tid = types.elem_of(tt, base_tid)
+	}
 	kind := types.kind_of(tt, base_tid)
 	off_amt :: proc(e2: ^Emitter, reg: Reg, amt: i32) {
 		if amt == 0 { return }
@@ -23617,6 +23742,7 @@ module_builder_init :: proc(m: ^Module_Builder) {
 	m.map_cell_offsets = make(map[types.ID]int)
 	m.hasher_offsets = make(map[types.ID]int)
 	m.equal_offsets = make(map[types.ID]int)
+	m.deep_eq_pending = make([dynamic]Deep_Eq_Pending)
 	m.memcmp_offsets = make(map[int]int)
 	m.proc_by_base = make(map[string]int)
 	m.suffix_memo = make(map[string]types.ID)
@@ -23639,6 +23765,7 @@ module_builder_deinit :: proc(m: ^Module_Builder) {
 	delete(m.map_cell_offsets)
 	delete(m.hasher_offsets)
 	delete(m.equal_offsets)
+	delete(m.deep_eq_pending)
 	delete(m.memcmp_offsets)
 	delete(m.proc_by_base)
 	delete(m.suffix_memo)
@@ -24173,6 +24300,13 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 		hoff := ensure_memcmp_helper(m, fix.key)
 		diff := hoff - (fix.disp_offset + 4)
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
+	}
+	// Deep-equality cycle cut-overs: materialize the per-type equality
+	// helpers now (after every body) and rebase the recorded call sites
+	// as helper calls, patched with the other helper fixups below.
+	for fix in m.deep_eq_pending {
+		eoff := ensure_type_equal(m, fix.tid)
+		append(&m.helper_call_fixups, Call_Fixup{disp_offset = fix.disp_offset, callee = eoff})
 	}
 
 	// Shared bounds-check failure helper: write a diagnostic to stderr and exit(1).

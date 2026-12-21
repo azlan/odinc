@@ -88,6 +88,7 @@ Emit_Capture :: struct {
 @(private)
 helpers_empty_now :: proc(m: ^Module_Builder) -> bool {
 	return len(m.hasher_offsets) == 0 && len(m.equal_offsets) == 0 && len(m.map_info_offsets) == 0 && len(m.map_cell_offsets) == 0 &&
+		len(m.deep_eq_pending) == 0 &&
 		m.hash_bytes_off < 0 && m.eq_bytes_off < 0 && m.hash_cstr_off < 0 && m.eq_cstr_off < 0
 }
 

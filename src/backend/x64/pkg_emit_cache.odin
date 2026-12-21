@@ -1155,6 +1155,12 @@ pkg_proc_cacheable :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, i: int, rr: P
 	if rr.helper_call_fixups.hi > rr.helper_call_fixups.lo {
 		return pkg_reject(pd.name, "helper call fixups")
 	}
+	if len(m.deep_eq_pending) > 0 {
+		// A deep-equality cycle cut-over call in some body of this module is
+		// converted to a helper_call fixup in finish_module, outside every
+		// captured per-procedure span, so no record can describe it.
+		return pkg_reject(pd.name, "deep-equality helper fixups")
+	}
 	if rr.memcmp_fixups.hi > rr.memcmp_fixups.lo {
 		return pkg_reject(pd.name, "memcmp helper fixups")
 	}
