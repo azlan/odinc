@@ -2735,6 +2735,37 @@ main :: proc() -> int {
 	return a + b + helper()
 }'
 
+# A local struct type of an instantiated generic body: a struct literal names
+# it like a type position does (the nested generic template is instantiated
+# with the in-scope substitutions), including forward references and alias
+# chains through other local types.
+build_and_run local_struct_literal_in_generic 42 'package main
+outer :: proc($T: typeid, x: T) -> int {
+	S :: struct { f: proc(v: T) -> T, v: T }
+	s := S{v = x}
+	s.f = proc(v: T) -> T { return v }
+	if s.f(s.v) != x { return 1 }
+	A :: S
+	a: A
+	a.f = s.f
+	a.v = s.f(x)
+	if a.v != x { return 2 }
+	b := B{f = s.f, v = x}
+	B :: struct { f: proc(v: T) -> T, v: T }
+	if b.f(b.v) != x { return 3 }
+	return 42
+}
+main :: proc() -> int { return outer(int, 7) }'
+
+expect_reject local_struct_literal_in_generic_arity "expects 1 field" 'package main
+outer :: proc($T: typeid, x: T) {
+	S :: struct { v: T }
+	s := S{x, x}
+	_ = s
+}
+main :: proc() { outer(int, 1) }'
+
+
 # size_of/align_of accept a value expression and use its type: in a local
 # constant declaration the reference resolves parameters and package globals
 # (local variables stay out of scope for constants).

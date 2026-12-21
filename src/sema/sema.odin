@@ -1911,7 +1911,18 @@ const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.L
 		return resolve_type_expr(tt, e.type_expr, diags, "type alias")
 	}
 	if e.kind == .Ident {
-		return type_id_from_name(tt, e.name)
+		if id_id, ok_id := type_id_from_name(tt, e.name); ok_id {
+			return id_id, true
+		}
+		if has_dollar_nested(e.name) {
+			// A local type alias chain (`_G :: S` with S a local struct of an
+			// instantiated generic body): resolve the target like a type
+			// position does, instantiating nested generic templates with the
+			// in-scope substitutions.
+			te_ct := ast.Type_Expr{kind = .Named, pos = e.pos, name = e.name}
+			return resolve_type_expr(tt, &te_ct, diags, "type alias")
+		}
+		return types.INVALID, false
 	}
 	if e.kind == .Call && (e.name == "type_of" || e.name == "__builtin$type_of") && len(e.args) == 1 && e.args[0].kind == .Ident {
 		enum_name: string
@@ -22565,25 +22576,11 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		return types.add_dynamic(tt, elem), true
 	}
 	if te.kind == .Named && len(te.type_args) == 0 {
-		// A bare nested generic type name inside an active instantiation: infer
-		// the type arguments from the substitutions in scope. Restricted to
-		// nested declarations to avoid speculative instantiation of unrelated
-		// generic types.
-		if has_dollar_nested(te.name) {
-			gi_gs := generic_struct_index_by_name(tt, te.name)
-			if gi_gs >= 0 {
-				g := &tt.generic_structs[gi_gs]
-				any_bound := false
-				for pn in g.poly_names {
-					if _, ok := types.lookup_subst(tt, pn); ok { any_bound = true; break }
-					if _, ok := types.lookup_int_subst(tt, pn); ok { any_bound = true; break }
-				}
-				if any_bound {
-					te2 := te^
-					te2.type_args = nil
-					return instantiate_generic_struct(tt, &te2, diags, true)
-				}
+		if id_ng, ok_ng, attempted_ng := instantiate_nested_generic_name(tt, te, diags); attempted_ng {
+			if ok_ng {
+				return id_ng, true
 			}
+			return types.INVALID, false
 		}
 	}
 	{
@@ -22790,6 +22787,35 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 	}
 	diag.add(diags, te.pos, "unsupported %s '%s'", label, te.name)
 	return types.INVALID, false
+}
+
+// instantiate_nested_generic_name resolves a bare nested generic type name
+// inside an active instantiation by inferring its type arguments from the
+// substitutions in scope. Restricted to nested declarations to avoid
+// speculative instantiation of unrelated generic types. `attempted` reports
+// that the name named such a template (so a failure is final for the caller).
+@(private)
+instantiate_nested_generic_name :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (id: types.ID, ok: bool, attempted: bool) {
+	if !has_dollar_nested(te.name) {
+		return types.INVALID, false, false
+	}
+	gi_gs := generic_struct_index_by_name(tt, te.name)
+	if gi_gs < 0 {
+		return types.INVALID, false, false
+	}
+	g := &tt.generic_structs[gi_gs]
+	any_bound := false
+	for pn in g.poly_names {
+		if _, ok_pn := types.lookup_subst(tt, pn); ok_pn { any_bound = true; break }
+		if _, ok_pn := types.lookup_int_subst(tt, pn); ok_pn { any_bound = true; break }
+	}
+	if !any_bound {
+		return types.INVALID, false, false
+	}
+	te2 := te^
+	te2.type_args = nil
+	id_ig, ok_ig := instantiate_generic_struct(tt, &te2, diags, true)
+	return id_ig, ok_ig, true
 }
 
 @(private)
@@ -31473,6 +31499,15 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			}
 			if struct_id == types.INVALID {
 				struct_id = types.find_named(&c.program.types, e.name)
+			}
+			if struct_id == types.INVALID && is_nested_decl_name(e.name) {
+				// A local struct type of this body used as a literal name: a
+				// nested generic template is instantiated with the in-scope
+				// substitutions, like a type position would do.
+				te_na := ast.Type_Expr{kind = .Named, name = e.name, pos = e.pos}
+				if id_ng, ok_ng, _ := instantiate_nested_generic_name(&c.program.types, &te_na, c.diags); ok_ng {
+					struct_id = id_ng
+				}
 			}
 		}
 		if strings_contains(e.name, "m256") {
