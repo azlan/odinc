@@ -406,7 +406,7 @@ sandbox_main_allowed :: proc(src_path: string) -> bool {
 	if !sandbox.active {
 		return true
 	}
-	dir := os.dir(src_path)
+	dir := src_path if os.is_directory(src_path) else os.dir(src_path)
 	if dir == "" {
 		dir = "."
 	}
@@ -426,14 +426,237 @@ sandbox_main_allowed :: proc(src_path: string) -> bool {
 	return false
 }
 
+// Entry_File is one source file of the entry package.
+@(private)
+Entry_File :: struct {
+	// File path: owned for a directory entry, the command-line path otherwise.
+	path: string,
+	// Source text: a slice into Entry.texts.
+	text: string,
+	// Source for diagnostics (path/text borrowed from the fields above).
+	file: src.File,
+	ast:  ^ast.File,
+}
+
+// Entry is the entry package named on the command line: a single .odin file,
+// or every .odin file of a package directory (the official driver treats the
+// two the same way, minus the `-file` requirement odinc does not impose).
+@(private)
+Entry :: struct {
+	// Spelled command-line path (borrowed from the caller).
+	path:   string,
+	is_dir: bool,
+	files:  [dynamic]Entry_File,
+	// files[i].ast in file order; [1:] are the extra main package files.
+	asts: []^ast.File,
+	// Combined text of every file, each preceded by its name. Used only for
+	// cache identity and the runtime-need scan: parsing always reads the
+	// per-file slices, so positions stay file-relative.
+	text: string,
+	// Backing store of the per-file texts and of text (owned).
+	texts: []u8,
+}
+
+@(private)
+entry_destroy :: proc(entry: ^Entry) {
+	for &ef in entry.files {
+		src.file_destroy(&ef.file)
+		if entry.is_dir {
+			delete(ef.path)
+		}
+	}
+	delete(entry.files)
+	delete(entry.asts)
+	delete(entry.texts)
+	entry^ = {}
+}
+
+// entry_read reads the entry package's source files (entry_parse parses
+// them). A directory is a package of all its .odin files (official filename
+// filters; *_test.odin stays: the entry package is compiled for tests too).
+@(private)
+entry_read :: proc(path: string) -> (entry: Entry, ok: bool) {
+	entry.path = path
+	entry.is_dir = os.is_directory(path)
+	if entry.is_dir {
+		names, scanned := packages.collect_entry_files(path)
+		if !scanned {
+			fmt.eprintfln("odinc: could not read directory '%s'", path)
+			return entry, false
+		}
+		if len(names) == 0 {
+			packages.free_entry_files(names)
+			fmt.eprintfln("odinc: directory '%s' contains no .odin files", path)
+			return entry, false
+		}
+		defer packages.free_entry_files(names)
+		contents := make([][]u8, len(names))
+		total := 0
+		for name, i in names {
+			data, read_err := os.read_entire_file(name, context.allocator)
+			if read_err != nil {
+				fmt.eprintfln("odinc: could not read '%s': %v", name, read_err)
+				for c in contents[:i] {
+					delete(c)
+				}
+				delete(contents)
+				return entry, false
+			}
+			contents[i] = data
+			total += len(name) + 1 + len(data) + 1
+		}
+		buf := make([]u8, total)
+		off := 0
+		for name, i in names {
+			data := contents[i]
+			copy(buf[off:], name)
+			off += len(name)
+			buf[off] = '\n'
+			off += 1
+			copy(buf[off:], data)
+			file_text := string(buf[off:off + len(data)])
+			off += len(data)
+			buf[off] = '\n'
+			off += 1
+			append(&entry.files, Entry_File{path = strings.clone(name, context.allocator), text = file_text})
+			delete(data)
+		}
+		delete(contents)
+		entry.texts = buf
+		entry.text = string(buf)
+	} else {
+		data, read_err := os.read_entire_file(path, context.allocator)
+		if read_err != nil {
+			fmt.eprintfln("odinc: could not read '%s': %v", path, read_err)
+			return entry, false
+		}
+		entry.texts = data
+		entry.text = string(data)
+		append(&entry.files, Entry_File{path = path, text = entry.text})
+	}
+	return entry, true
+}
+
+// entry_parse parses every entry file (after entry_read). Directory entries
+// parse eagerly: every file would otherwise carry its own deferred-body state,
+// and the files are merged into one AST anyway.
+@(private)
+entry_parse :: proc(entry: ^Entry) -> bool {
+	saved_lazy := lazy_bodies
+	if entry.is_dir {
+		lazy_bodies = false
+	}
+	defer lazy_bodies = saved_lazy
+	entry.asts = make([]^ast.File, len(entry.files))
+	for &ef, i in entry.files {
+		src.file_init(&ef.file, ef.path, ef.text)
+		file_diags: diag.List
+		ast_file, parsed := parse_main_file(&ef.file, &file_diags)
+		if !parsed {
+			report_diagnostics(&ef.file, &file_diags)
+			diag.destroy(&file_diags)
+			return false
+		}
+		diag.destroy(&file_diags)
+		ef.ast = ast_file
+		entry.asts[i] = ast_file
+	}
+	// One package: every file must declare the same package name (the
+	// official driver reports the same mismatch).
+	for &ef in entry.files[1:] {
+		if ef.ast.package_name != entry.files[0].ast.package_name {
+			fmt.eprintfln("odinc: different package name in '%s': expected '%s', got '%s'", ef.path, entry.files[0].ast.package_name, ef.ast.package_name)
+			return false
+		}
+	}
+	return true
+}
+
+// entry_has_main reports whether the entry package itself declares a top-level
+// "main" procedure (imported packages do not count).
+@(private)
+entry_has_main :: proc(entry: ^Entry) -> bool {
+	for file in entry.asts {
+		if file == nil {
+			continue
+		}
+		for &p in file.procs {
+			if p.name == "main" && !p.is_foreign {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// rename_entry_main moves the entry package's "main" procedure out of the way
+// in test mode. The official driver keeps it as an ordinary procedure while the
+// testing runner provides the entry point, but the checker's context setup is
+// keyed on the name "main" (a main starts its own context, every other
+// procedure receives one), so the runner must carry the name while checking.
+// The returned alias keeps references to the old name resolving to the renamed
+// procedure through the package rewriter.
+@(private)
+rename_entry_main :: proc(entry: ^Entry) -> (renamed: string) {
+	taken := make(map[string]bool)
+	defer delete(taken)
+	for file in entry.asts {
+		if file == nil {
+			continue
+		}
+		for &p in file.procs { taken[p.name] = true }
+		for &d in file.consts { taken[d.name] = true }
+		for &d in file.globals { taken[d.name] = true }
+		for &d in file.structs { taken[d.name] = true }
+		for &d in file.enums { taken[d.name] = true }
+		for &d in file.distincts { taken[d.name] = true }
+		for &d in file.proc_types { taken[d.name] = true }
+		for &d in file.unions { taken[d.name] = true }
+		for &d in file.bit_sets { taken[d.name] = true }
+		for &d in file.simd_types { taken[d.name] = true }
+		for &d in file.proc_groups { taken[d.name] = true }
+	}
+	next := 0
+	for file in entry.asts {
+		if file == nil {
+			continue
+		}
+		for &p in file.procs {
+			if p.name != "main" || p.is_foreign {
+				continue
+			}
+			name := "__odinc_user_main"
+			for taken[name] {
+				next += 1
+				name = fmt.aprintf("__odinc_user_main$%d", next)
+			}
+			taken[name] = true
+			p.name = name
+			if renamed == "" {
+				renamed = name
+			}
+		}
+	}
+	return renamed
+}
+
 // check_file runs lexing, parsing, package loading, and semantic checking
 // without generating code or linking. When the interface cache prunes package
 // sources, a failed or incomplete interface falls back to one full re-check.
-check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
+// The entry may be a .odin file or a package directory.
+check_file :: proc(src_path: string, show_timings: bool = false) -> bool {
 	if !sandbox_main_allowed(src_path) {
 		return false
 	}
 	sema.set_test_mode(false)
+	entry, entry_ok := entry_read(src_path)
+	if !entry_ok {
+		return false
+	}
+	defer entry_destroy(&entry)
+	if !entry_parse(&entry) {
+		return false
+	}
 	t_all := time.tick_now()
 	defer if show_timings {
 		fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_all, time.tick_now())))
@@ -444,35 +667,21 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 	defer {
 		context.allocator = old_alloc
 	}
-	file: src.File
-	src.file_init(&file, src_path, text)
-	defer src.file_destroy(&file)
+	file := &entry.files[0].file
 
 	force_full := false
 	for _ in 0 ..< 2 {
 		diags: diag.List
-		t_parse0 := time.tick_now()
-		ast_file, parsed := parse_main_file(&file, &diags)
-		if show_timings {
-			fmt.eprintfln("timings: parse %.1f ms", time.duration_milliseconds(time.tick_diff(t_parse0, time.tick_now())))
-		}
-		if !parsed {
-			report_diagnostics(&file, &diags)
-			if len(diags.items) == 0 {
-				fmt.eprintln("odinc: parse failed without a diagnostic")
-			}
-			diag.destroy(&diags)
-			return false
-		}
+		ast_file := entry.files[0].ast
 		if ast_file != nil && ast_file.lazy_state != nil {
 			// Deferred bodies parse from this file's text and token stream;
 			// both outlive sema (the tokens are freed when this attempt ends).
 			lf := cast(^parser2.Lazy_File)ast_file.lazy_state
-			lf.src = file
+			lf.src = file^
 			lf.src.line_starts = nil
 			lf.src.file_tags = nil
 		}
-		res := check_file_attempt(src_path, ast_file, &file, &diags, show_timings, force_full)
+		res := check_file_attempt(src_path, &entry, ast_file, file, &diags, show_timings, force_full)
 		switch res {
 		case .Ok:
 			diag.destroy(&diags)
@@ -481,7 +690,7 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 			diag.destroy(&diags)
 			force_full = true
 		case .Failed:
-			report_diagnostics(&file, &diags)
+			report_diagnostics(file, &diags)
 			if len(diags.items) == 0 {
 				fmt.eprintln("odinc: semantic check failed without a diagnostic")
 			}
@@ -493,7 +702,7 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 }
 
 @(private)
-check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.File, diags: ^diag.List, show_timings: bool, force_full: bool) -> Check_Attempt {
+check_file_attempt :: proc(src_path: string, entry: ^Entry, ast_file: ^ast.File, file: ^src.File, diags: ^diag.List, show_timings: bool, force_full: bool) -> Check_Attempt {
 	cache_on := !cache_disabled()
 	// force_full is the retry after a failed interface-assisted check: it must
 	// be a plain source check, so interfaces are not imported then either.
@@ -516,7 +725,7 @@ check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.Fil
 	if cache_on {
 		fp_ptr = &imports_fp
 	}
-	loaded, loaded_ok := packages.load_program(src_path, ast_file, diags, show_timings, packages.Fingerprint_Precheck{}, packages.Fingerprint{}, fp_ptr, nil, nil, pruner, file.text)
+	loaded, loaded_ok := packages.load_program(src_path, ast_file, diags, show_timings, packages.Fingerprint_Precheck{}, packages.Fingerprint{}, fp_ptr, nil, nil, pruner, file.text, entry.asts[1:])
 	if !loaded_ok {
 		return .Failed
 	}
@@ -971,7 +1180,11 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 //   - self-contained programs: freestanding entry + built-in static linker;
 //   - programs declaring foreign procedures: C-ABI main + built-in dynamic linker
 //     using the system ELF interpreter and libc (no system ld subprocess).
-compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, llvm_mode: Llvm_Mode = .Off, prune: bool = true, use_pkg_cache: bool = true) -> bool {
+//
+// src_path is a .odin file or a package directory; a directory's files form
+// one package (see Entry). test_mode compiles the package with ODIN_TEST and
+// the testing runner as entry (`odin test`, `-build-mode:test`).
+compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, llvm_mode: Llvm_Mode = .Off, prune: bool = true, use_pkg_cache: bool = true) -> bool {
 	if !sandbox_main_allowed(src_path) {
 		return false
 	}
@@ -984,6 +1197,12 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	defer {
 		context.allocator = old_alloc
 	}
+	entry, entry_ok := entry_read(src_path)
+	if !entry_ok {
+		return false
+	}
+	defer entry_destroy(&entry)
+	text := entry.text
 	cc: Cache_Context
 	cc.out_path = out_path
 	cc.show_timings = show_timings
@@ -1015,19 +1234,24 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	if a, a_err := os.get_absolute_path(src_path, context.allocator); a_err == nil && len(a) > 0 {
 		abs_src = a
 	}
-	if cache_on {
-		cache_prepare_context(&cc, src_path, text, test_mode)
-		// A session resume needs every package's AST: the stored session names
-		// declarations of imported packages. When a candidate entry exists,
-		// interface pruning is off for this build (a stale entry then only
-		// costs the unpruned load, never correctness).
-		if backend == .Direct && session_persist_enabled() && !strings.contains(text, "#load") && session_persist_available(abs_src, cc.compiler_fp, test_mode) {
-			prune_on = false
-			// Resuming hashes main-file bodies and may re-check edited ones, so
-			// every body must be materialized - the same requirement the
-			// incremental daemon has.
+	// A session resume needs every package's AST and materialized bodies, so
+	// the candidate check comes before the entry is parsed (the lazy setting
+	// applies while parsing). Directory entries never resume.
+	session_candidate := false
+	if cache_on && !entry.is_dir && backend == .Direct && session_persist_enabled() && !strings.contains(text, "#load") {
+		session_candidate = session_persist_available(abs_src, compiler_fingerprint(), test_mode)
+		if session_candidate {
 			lazy_bodies = false
 			packages.lazy_bodies_enabled = false
+		}
+	}
+	if cache_on {
+		cache_prepare_context(&cc, src_path, text, test_mode)
+		// When a session candidate exists, interface pruning is off for this
+		// build (a stale entry then only costs the unpruned load, never
+		// correctness).
+		if session_candidate {
+			prune_on = false
 		}
 		if prune_on {
 			marker := [1]u8{7}
@@ -1056,7 +1280,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 			}
 			return true
 		}
-		if backend == .Direct {
+		if backend == .Direct && !entry.is_dir {
 			inc_res, inc_msg := incremental_try_client(out_path, src_path, abs_src, test_mode, show_timings, cc.compiler_fp)
 			if inc_res == .Ok {
 				if len(inc_msg) > 0 {
@@ -1069,34 +1293,39 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 			}
 		}
 	}
+	if !entry_parse(&entry) {
+		return false
+	}
+	// A test package may keep its own main procedure: the official driver
+	// leaves it an ordinary procedure. The checker's context setup is keyed on
+	// the name "main", so the entry one is renamed and the testing runner
+	// carries the name; the alias keeps references resolving.
+	main_alias: packages.Main_Alias
+	user_main_in_test := false
+	if test_mode {
+		user_main_in_test = entry_has_main(&entry)
+		if user_main_in_test {
+			main_alias = packages.Main_Alias{from = "main", to = rename_entry_main(&entry)}
+		}
+	}
+	// A test package with its own main is served by neither the incremental
+	// daemon nor the persistent session.
+	can_incremental := !entry.is_dir && !user_main_in_test
 	inc_state: ^Incremental_State = nil
-	if cache_on && backend == .Direct {
+	if cache_on && backend == .Direct && can_incremental {
 		inc_state = new(Incremental_State)
 	}
-	file: src.File
-	src.file_init(&file, src_path, text)
-	defer src.file_destroy(&file)
+	file := &entry.files[0].file
 
 	diags: diag.List
 	defer diag.destroy(&diags)
 
-	t_parse0 := time.tick_now()
-	ast_file, parsed := parse_main_file(&file, &diags)
-	if show_timings {
-		fmt.eprintfln("timings: parse %.1f ms", time.duration_milliseconds(time.tick_diff(t_parse0, time.tick_now())))
-	}
-	if !parsed {
-		report_diagnostics(&file, &diags)
-		if len(diags.items) == 0 {
-			fmt.eprintln("odinc: parse failed without a diagnostic")
-		}
-		return false
-	}
+	ast_file := entry.files[0].ast
 	if ast_file != nil && ast_file.lazy_state != nil {
 		// Deferred bodies parse from this file's text and token stream;
 		// both outlive sema (the tokens are freed when this attempt ends).
 		lf := cast(^parser2.Lazy_File)ast_file.lazy_state
-		lf.src = file
+		lf.src = file^
 		lf.src.line_starts = nil
 		lf.src.file_tags = nil
 	}
@@ -1135,7 +1364,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	}
 	defer interface_pruner_destroy(&pruner_state)
 	t_load0 := time.tick_now()
-	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, precheck, cc.seed_fp, fp_ptr, manifest_ptr, rewrite_out, pruner, text)
+	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, precheck, cc.seed_fp, fp_ptr, manifest_ptr, rewrite_out, pruner, text, entry.asts[1:], main_alias)
 	if manifest_ptr != nil && loaded_ok {
 		// #load targets are baked into the image but are not source files:
 		// register them in the manifest so cache validation and the daemon
@@ -1169,7 +1398,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		fmt.eprintfln("timings: load packages %.1f ms", time.duration_milliseconds(time.tick_diff(t_load0, time.tick_now())))
 	}
 	if !loaded_ok {
-		report_diagnostics(&file, &diags)
+		report_diagnostics(file, &diags)
 		if len(diags.items) == 0 {
 			fmt.eprintln("odinc: package loading failed without a diagnostic")
 		}
@@ -1222,7 +1451,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 					continue
 				}
 				if _, hit := iface_load.interfaces.by_package[i]; !hit {
-					return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
+					return compile_and_link(src_path, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
 				}
 			}
 		}
@@ -1257,10 +1486,14 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		defer delete(zero_tests)
 		runner_tests := make([dynamic]string)
 		defer delete(runner_tests)
-		has_main := false
+		// Only the entry package's procedures run as tests (the official
+		// default; -test-all-packages is not supported). After flattening,
+		// imported declarations are merged in too, and they keep their own
+		// source ids: entry files are 1..len(entry.files).
+		entry_file_count := u32(len(entry.files))
 		for &tp in ast_file.procs {
-			if tp.name == "main" && !tp.is_foreign {
-				has_main = true
+			if tp.source_id != 0 && tp.source_id > entry_file_count {
+				continue
 			}
 			if !tp.is_test || tp.is_foreign {
 				continue
@@ -1274,15 +1507,14 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 				return false
 			}
 		}
-		if has_main {
-			fmt.eprintln("odinc: test mode requires no 'main' procedure")
-			return false
-		}
 		if len(zero_tests) + len(runner_tests) == 0 {
 			fmt.eprintln("odinc: no @(test) procedures found")
 			return false
 		}
 		synth_main: ast.Proc
+		// The backend takes the procedure named "main" as the entry point. A
+		// test package's own main was renamed before checking (see
+		// rename_entry_main), so the runner always carries the name.
 		synth_main.name = "main"
 		body := make([dynamic]^ast.Stmt, 0, len(zero_tests) + 2)
 		defer delete(body)
@@ -1435,9 +1667,9 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 					fmt.eprintfln("  attempt diag: %s (pos %d file %q)", di.message, di.pos, di.file)
 				}
 			}
-			return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
+			return compile_and_link(src_path, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
 		}
-		report_diagnostics(&file, &diags)
+		report_diagnostics(file, &diags)
 		if len(diags.items) == 0 {
 			fmt.eprintln("odinc: semantic check failed without a diagnostic")
 		}
@@ -1447,7 +1679,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		if v, dbg := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator); dbg && v != "" && v != "0" {
 			fmt.eprintfln("build interface: abandoned=%v incomplete=%v, retrying", iface_load.interfaces.abandoned, iface_load.interfaces.incomplete)
 		}
-		return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
+		return compile_and_link(src_path, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
 	}
 	if prune_on {
 		// Populate the store from builds too, exactly like `check` does.
@@ -1568,7 +1800,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 			if v, dbg := os.lookup_env("ODINC_DEBUG_PKG_EMIT", context.allocator); dbg && v != "" && v != "0" {
 				fmt.eprintfln("build interface: emission replay miss at %q, retrying from source", pkg_cache.abort_name)
 			}
-			return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
+			return compile_and_link(src_path, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
 		}
 		return false
 	}

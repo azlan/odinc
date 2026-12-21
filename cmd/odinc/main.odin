@@ -19,10 +19,21 @@ foreign libc {
 }
 
 // default_out_name mirrors Odin's default output naming: a single-file build is
-// named after the file stem (hello.odin -> hello) in the current directory, and
-// ".bin" is appended when that name is already a directory.
+// named after the file stem (hello.odin -> hello) in the current directory, a
+// directory entry after the package directory (the official build_project_name),
+// and ".bin" is appended when that name is already a directory.
 default_out_name :: proc(src_path: string) -> string {
 	name := filepath.base(src_path)
+	if os.is_directory(src_path) {
+		// ".", ".." and trailing separators: base of the resolved directory.
+		if abs, abs_err := os.get_absolute_path(src_path, context.allocator); abs_err == nil && abs != "" {
+			name = filepath.base(abs)
+		}
+		if os.is_directory(name) {
+			return strings.concatenate({name, ".bin"}, context.allocator)
+		}
+		return strings.clone(name, context.allocator)
+	}
 	if strings.has_suffix(name, ".odin") {
 		name = name[:len(name)-5]
 	}
@@ -109,8 +120,11 @@ apply_noop_arg :: proc(arg: string) -> bool {
 }
 
 // apply_build_mode_arg consumes "-build-mode:<mode>": the official "dll",
-// "shared" and "dynamic" spellings all select shared-library output.
-apply_build_mode_arg :: proc(arg: string) -> bool {
+// "shared" and "dynamic" spellings all select shared-library output, and
+// "test" selects test-mode compilation (ODIN_TEST plus the testing runner as
+// entry point; `odin test` additionally runs the result). test_mode is sticky:
+// the `test` command is already in test mode and stays there.
+apply_build_mode_arg :: proc(arg: string, test_mode: ^bool) -> bool {
 	prefix :: "-build-mode:"
 	if !strings.has_prefix(arg, prefix) {
 		return false
@@ -120,8 +134,11 @@ apply_build_mode_arg :: proc(arg: string) -> bool {
 		driver.set_build_mode(.Executable)
 	case "dll", "shared", "dynamic":
 		driver.set_build_mode(.Dynamic_Library)
+	case "test":
+		driver.set_build_mode(.Executable)
+		test_mode^ = true
 	case:
-		fmt.eprintfln("odinc: unsupported build mode %q (supported: exe, dll)", arg[len(prefix):])
+		fmt.eprintfln("odinc: unsupported build mode %q (supported: exe, dll, test)", arg[len(prefix):])
 		os.exit(2)
 	}
 	return true
@@ -182,9 +199,9 @@ print_usage :: proc() {
 	fmt.println("usage:")
 	fmt.println("  odinc version")
 	fmt.println("  odinc help")
-	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct|llvm] [-emit-llvm] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off] [-lazy-bodies:on|off]")
-	fmt.println("  odinc check <file.odin> [-show-timings]")
-	fmt.println("  odinc test <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct|llvm] [-emit-llvm] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off]")
+	fmt.println("  odinc build <file.odin|package-dir> [-o <path>] [-build-mode:exe|dll|test] [-show-timings] [-no-cache] [-backend:ssa|direct|llvm] [-emit-llvm] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off] [-lazy-bodies:on|off]")
+	fmt.println("  odinc check <file.odin|package-dir> [-show-timings]")
+	fmt.println("  odinc test <file.odin|package-dir> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct|llvm] [-emit-llvm] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off]")
 	fmt.println("  odinc _spike -o <path>    build the temporary raw-syscall backend spike")
 }
 
@@ -291,6 +308,7 @@ main :: proc() {
 		out_path := ""
 		show_timings := false
 		no_cache := false
+		test_mode := false
 		backend := default_backend()
 		regalloc := default_regalloc()
 		passes := default_passes()
@@ -335,7 +353,7 @@ main :: proc() {
 				i += 1
 			} else if apply_noop_arg(arg) {
 				i += 1
-			} else if apply_build_mode_arg(arg) {
+			} else if apply_build_mode_arg(arg, &test_mode) {
 				i += 1
 			} else if apply_sandbox_arg(arg) {
 				i += 1
@@ -364,14 +382,7 @@ main :: proc() {
 			out_path = default_out_name(src_path)
 		}
 
-		data, read_err := os.read_entire_file(src_path, context.allocator)
-		if read_err != nil {
-			fmt.eprintfln("odinc: could not read '%s': %v", src_path, read_err)
-			os.exit(1)
-		}
-		defer delete(data)
-
-		if !driver.compile_and_link(src_path, string(data), out_path, false, show_timings, !no_cache, backend, regalloc, passes, llvm_mode) {
+		if !driver.compile_and_link(src_path, out_path, test_mode, show_timings, !no_cache, backend, regalloc, passes, llvm_mode) {
 			os.exit(1)
 		}
 
@@ -381,6 +392,7 @@ main :: proc() {
 		keep_exec := false
 		show_timings := false
 		no_cache := false
+		test_mode := true
 		backend := default_backend()
 		regalloc := default_regalloc()
 		passes := default_passes()
@@ -427,7 +439,7 @@ main :: proc() {
 				i += 1
 			} else if apply_sandbox_arg(arg) {
 				i += 1
-			} else if apply_build_mode_arg(arg) {
+			} else if apply_build_mode_arg(arg, &test_mode) {
 				i += 1
 			} else if arg == "-keep-executable" {
 				keep_exec = true
@@ -456,13 +468,7 @@ main :: proc() {
 		if out_path == "" {
 			out_path = default_out_name(src_path)
 		}
-		data, read_err := os.read_entire_file(src_path, context.allocator)
-		if read_err != nil {
-			fmt.eprintfln("odinc: could not read '%s': %v", src_path, read_err)
-			os.exit(1)
-		}
-		defer delete(data)
-		if !driver.compile_and_link(src_path, string(data), out_path, true, show_timings, !no_cache, backend, regalloc, passes, llvm_mode) {
+		if !driver.compile_and_link(src_path, out_path, test_mode, show_timings, !no_cache, backend, regalloc, passes, llvm_mode) {
 			os.exit(1)
 		}
 		{
@@ -503,6 +509,7 @@ main :: proc() {
 	case "check":
 		src_path := ""
 		show_timings := false
+		test_mode := false
 		i := 2
 		for i < len(args) {
 			arg := args[i]
@@ -519,7 +526,7 @@ main :: proc() {
 				i += 1
 			} else if apply_sandbox_arg(arg) {
 				i += 1
-			} else if apply_build_mode_arg(arg) {
+			} else if apply_build_mode_arg(arg, &test_mode) {
 				i += 1
 			} else if arg == "-file" {
 				// A file argument is always a self-contained package in odinc,
@@ -541,13 +548,7 @@ main :: proc() {
 			fmt.eprintln("odinc: usage: odinc check <file.odin>")
 			os.exit(2)
 		}
-		data, read_err := os.read_entire_file(src_path, context.allocator)
-		if read_err != nil {
-			fmt.eprintfln("odinc: could not read '%s': %v", src_path, read_err)
-			os.exit(1)
-		}
-		defer delete(data)
-		if !driver.check_file(src_path, string(data), show_timings) {
+		if !driver.check_file(src_path, show_timings) {
 			os.exit(1)
 		}
 
