@@ -3924,6 +3924,67 @@ const_exec_stmts :: proc(env: ^Const_Env, stmts: []^ast.Stmt) -> (ret_val: Const
 // scan is O(procs) cheap comparisons, the index is O(procs) map inserts.
 AST_PROC_SCAN_LIMIT :: 64
 
+// Ast_Proc_Index is the per-file name -> procedure index the constant
+// interpreter resolves callee names with. `indexed` is the number of
+// file.procs entries it covers: lazy body materialization appends procedures,
+// so a lookup first extends the index over the new tail (first match wins,
+// exactly like the linear scan it replaces).
+@(private)
+Ast_Proc_Index :: struct {
+	by_name:         map[string]int,
+	by_base_nonpoly: map[string]int,
+	indexed:         int,
+}
+
+// ast_proc_index_cache memoizes Ast_Proc_Index per file for the duration of
+// one check (installed by check_impl). Each map is O(procs) to build and the
+// interpreter resolves many callee names from the same files; the cache used
+// to live in the Const_Env, and since an environment is copied (and its scan
+// budget restarted) per declaration, every lookup rescanned the whole file.
+@(private)
+Ast_Proc_Index_Cache :: struct {
+	files: map[^ast.File]Ast_Proc_Index,
+}
+
+@(private)
+@thread_local ast_proc_index_cache: ^Ast_Proc_Index_Cache
+
+// ast_proc_index_find resolves `callee` through the shared per-file index,
+// extending it over procedures appended since the last call, and returns -1
+// when the file has no such procedure.
+@(private)
+ast_proc_index_find :: proc(file: ^ast.File, callee: string) -> int {
+	cache := ast_proc_index_cache
+	idx, exists := cache.files[file]
+	if !exists {
+		idx = Ast_Proc_Index{
+			by_name         = make(map[string]int, len(file.procs)),
+			by_base_nonpoly = make(map[string]int, len(file.procs)),
+		}
+	}
+	for &cand, cand_i in file.procs[idx.indexed:] {
+		if _, dup := idx.by_name[cand.name]; !dup {
+			idx.by_name[cand.name] = idx.indexed + cand_i
+		}
+		if len(cand.poly_names) > 0 {
+			continue
+		}
+		base := call_base_name(cand.name)
+		if _, dup_base := idx.by_base_nonpoly[base]; !dup_base {
+			idx.by_base_nonpoly[base] = idx.indexed + cand_i
+		}
+	}
+	idx.indexed = len(file.procs)
+	cache.files[file] = idx
+	if pi, ok := idx.by_name[callee]; ok {
+		return pi
+	}
+	if pi, ok := idx.by_base_nonpoly[call_base_name(callee)]; ok {
+		return pi
+	}
+	return -1
+}
+
 // Find the AST procedure a direct callee name refers to, preferring an exact
 // match over a base-name (non-polymorphic) match. Returns nil when the file has
 // no such procedure.
@@ -3932,7 +3993,9 @@ const_env_find_ast_proc :: proc(env: ^Const_Env, callee: string) -> ^ast.Proc {
 		return nil
 	}
 	pi := -1
-	if env.ast_proc_index_file == env.ast_file {
+	if ast_proc_index_cache != nil {
+		pi = ast_proc_index_find(env.ast_file, callee)
+	} else if env.ast_proc_index_file == env.ast_file {
 		if idx, ok := env.ast_proc_by_name[callee]; ok {
 			pi = idx
 		} else if idx2, ok2 := env.ast_proc_by_base_nonpoly[call_base_name(callee)]; ok2 {
@@ -47882,6 +47945,19 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	saved_active_file := active_ast_file
 	active_ast_file = file
 	defer active_ast_file = saved_active_file
+	// Per-file procedure indexes for the constant interpreter, shared by
+	// every Const_Env copy this check makes; see ast_proc_index_cache.
+	proc_index_cache: Ast_Proc_Index_Cache
+	saved_proc_index_cache := ast_proc_index_cache
+	ast_proc_index_cache = &proc_index_cache
+	defer {
+		for _, e in proc_index_cache.files {
+			delete(e.by_name)
+			delete(e.by_base_nonpoly)
+		}
+		delete(proc_index_cache.files)
+		ast_proc_index_cache = saved_proc_index_cache
+	}
 	// Any package name is accepted: the entry file given on the command line
 	// is a self-contained package, and the official driver builds any package
 	// name as an executable (the entry point is the "main" procedure, not the
