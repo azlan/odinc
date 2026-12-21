@@ -578,17 +578,25 @@ loop temporaries take the last GP register instead of every long-lived value
 holding one; with R11 reclaimed the micro is 310M -> 244M retired
 instructions (29 spilled segments, 114 in registers).
 
-### Loop-carried splitting: why the conservative rule stays
+### Loop-carried splitting: the restore plan (M8.127)
 
-A value live at a loop header flows around the back edge. Splitting it at a
-position `p` inside the loop keeps the head `[start, p)` in its register for
-the *next* iteration's reads before `p`, so the register must stay reserved
-from the latch to `p` - i.e. across the whole loop - and a restore move has to
-run at the latch. The head never frees its register, and the tail needs a
-second location on top; with this backend's folded reloads (a spilled use is
-often free) that is a net loss. Splits at/before the header or after the latch
-are allowed and cover the useful cases; inside-loop splits stay rejected
-(`ra_split_unsafe`, unit-tested).
+A value live at a loop header flows around the back edge, so a split at a
+position `p` inside the loop (`ra_split_unsafe`) is only sound with per-range
+locations: the head `[start, p)` keeps its register for the next iteration's
+header reads, the tail `[p, end)` lives in its spill slot, a
+slot->register restore move runs before every unconditional latch jump back
+to a head block, and the header register stays reserved against values
+live-in to a spanned header (their next-iteration reads come from that
+register), while body-local values may reuse it. `ra_loop_split_plan` proves
+the shape or declines with a precise reason (rematerializable or 2-word or
+Vec128 values, a value not live-in to every spanned header, a latch without
+an unconditional jump to its header, or a conditional tail->head edge, which
+would need an edge trampoline); declines keep the whole-segment spill
+fallback. The earlier reasoning here - that the head register could never be
+freed - no longer holds: it is freed for the body on every iteration and
+restored at the latch, which is what `test_loop_carried_value_splits_inside_loop`
+asserts. Splits at/before the header or after the latch remain the plain
+segment-boundary case.
 
 ### Spill-cost tuning (M8.8)
 
@@ -654,6 +662,58 @@ Evidence:
 - `src/ir` 42/42 with the new corpus case `map_append_missing`
   (missing-key append/clear, present-key append, nil-pointer forwarder);
   `src/backend/x64` 97/97; `src/sema` 44/44.
+
+### M8.129 evidence
+
+**Loop-carried values split inside loops, with a restore move at the latch.**
+
+Known gap 5 closed for the unconditional-latch shapes. `ra_split_unsafe`
+still declines a split inside a spanned loop by itself; the allocator now
+consults `ra_loop_split_plan`, which approves the split only when the
+per-range locations are provably sound: the victim is the value's first
+segment, the value is live-in to every spanned header, the tail segment
+exists as a plain spill slot (a use or definition at/after the split point),
+every spanned latch jumps to its header unconditionally, and no conditional
+jump in the tail targets a head-region block. The head segment is marked
+`loop_split`; `ra_rewrite` emits a slot->register restore before every
+unconditional jump from the tail segment to a head-segment block (after the
+latch block's phi copies). Exits need no edge move: the rewrite's at-def
+stores keep the slot canonical at every definition, so a post-loop slot read
+is current on every path - the existing dominance checks in
+`ra_split_victim` still gate the tail reads, and a split they decline (for
+example a post-loop read only reachable through a header exit the split
+store does not dominate) keeps the whole-segment fallback. A header-register
+reservation (`Ra_Reservation`) blocks reuse of the head register by values
+live-in to a spanned header until the outermost spanned latch_end; body-local
+values - the point of freeing the register - may reuse it. Declined, with the
+reasons in `ra_loop_split_plan`'s comment: rematerializable values, 2-word
+values, Vec128 values, values not live-in to a spanned header, latches
+without an unconditional jump to the header, and conditional tail->head
+edges (a taken-edge-only restore would need an edge trampoline).
+
+Repro (before/after on the same program: a `#force_no_inline` accumulator
+loop-carried through a header compare, under the pressure of 20 body values
+used four times each): before, the accumulator phi was one whole-spilled
+segment `[12,287)`; after, it is a head segment `[12,77)` in a register plus a
+spilled tail `[77,287)`, the post-alloc MIR shows the body reusing the freed
+register and `mov gp8, [rbp-64]` restoring it immediately before the latch
+jump, and the output is unchanged (923371 for seed 3). The SSA verifier
+(`ODINC_DEBUG_SSA_VERIFY=1`) passes on the program.
+
+Evidence:
+
+- `src/backend/x64` 100/100: `test_loop_carried_value_splits_inside_loop`
+  (two-segment split, freed-register reuse, restore before the latch jump),
+  `test_loop_carried_value_never_splits_on_conditional_latch`,
+  `test_loop_carried_const_never_splits_inside_loop` and
+  `test_loop_carried_pair_never_splits_inside_loop` (the precise declines;
+  single segment, no `loop_split` mark).
+- `src/ir` 42/42 with the new `loop_carried_split` INTERP case (the repro
+  shape as a whole program, checked under the direct emitter, linear scan
+  and the all-spilled reference).
+- Oracle: `probe(3) = 923371`, `probe(0) = 833357`, `probe(7) = 796982` agree
+  across the official compiler, odinc's direct emitter and both SSA
+  allocators.
 
 ### M8.126 evidence
 
@@ -6415,8 +6475,12 @@ differential is the corpus coverage. Validation: `src/ir` 38/38,
 4. The SSA-built compiler needs about twice the default stack to compile
    itself (segfaults at 8 MB, passes at 16 MB): SSA frames are larger and the
    compiler recurses deeply.
-5. Splitting inside loops for values that are loop-carried needs per-range
-   locations that keep the header location alive across the back edge (a
-   restore move at the latch); today such splits are rejected.
+5. Splitting inside loops for loop-carried values is supported for the
+   unconditional-latch shapes (M8.127: per-range locations - register at the
+   header, spill slot in the body - with a restore move at the latch). Still
+   declined, with precise reasons in `ra_loop_split_plan`: conditional
+   tail->head edges (a taken-edge-only restore would need an edge
+   trampoline), rematerializable values, 2-word and Vec128 values, and
+   values not live-in to a spanned header.
 6. GVN, LICM or other global passes only behind measurements; the current
    list is deliberately minimal.
