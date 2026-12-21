@@ -28,6 +28,7 @@ lower_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	if n.label != nil && n.label.kind == .Label_Decl && n.label.a != nil {
 		if !(n.kind == .Range_Stmt && s.kind == .Block) {
 			s.label = n.label.a.text
+			s.label_pos = int(n.label.a.begin)
 		}
 	}
 	return s
@@ -489,7 +490,10 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 					first = first.a
 				}
 			}
-			if first.kind == .Ident {
+			// `.Implicit` is the `context` keyword: keep its name so sema can
+			// reject it as a declaration (an inactive `when` branch is pruned
+			// before that check, like the reference).
+			if first.kind == .Ident || first.kind == .Implicit {
 				var_name = first.text
 			}
 		}
@@ -511,7 +515,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 					second = second.a
 				}
 			}
-			if second.kind == .Ident {
+			if second.kind == .Ident || second.kind == .Implicit {
 				idx_pos = int(second.begin)
 				if second.text != "_" && second.text != var_name {
 					idx_name = second.text
@@ -530,7 +534,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 					third = third.a
 				}
 			}
-			if third.kind == .Ident {
+			if third.kind == .Ident || third.kind == .Implicit {
 				lane_name = third.text
 				lane_pos = int(third.begin)
 			}
@@ -923,6 +927,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		// to the wrapper block.
 		if n.label != nil && n.label.kind == .Label_Decl && n.label.a != nil {
 			loop.label = n.label.a.text
+			loop.label_pos = int(n.label.a.begin)
 		}
 		return block
 	}
@@ -958,7 +963,9 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 					node = node.a
 				}
 			}
-			if node.kind == .Ident {
+			// `.Implicit` is the `context` keyword; keep its name so sema can
+			// reject it as a declaration.
+			if node.kind == .Ident || node.kind == .Implicit {
 				names[i] = node.text
 				positions[i] = int(node.begin)
 			}

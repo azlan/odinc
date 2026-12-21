@@ -523,6 +523,9 @@ ast_basic_lit :: proc(p: ^Parser, token: ^Token) -> ^Node {
 
 ast_implicit :: proc(p: ^Parser, token: Token) -> ^Node {
 	n := new_node(p.out, .Implicit, token.pos)
+	// Keep the keyword text: the checker reports it by name ("... got
+	// 'context'") and named-argument/field-key lowering reads `.text`.
+	n.text = token.text
 	n.end = token.end
 	return n
 }

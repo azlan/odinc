@@ -1307,7 +1307,10 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 		return types.QUAT128, true
 	case "quaternion256":
 		return types.QUAT256, true
-	case "context", "Context":
+	case "Context":
+		// `context` (lowercase) is the implicit context value, never a type
+		// name: the reference rejects `x: context` with "'context' is not a
+		// type".
 		return types.CONTEXT, true
 	case "rawptr":
 		return types.RAWPTR, true
@@ -1414,7 +1417,7 @@ builtin_type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, 
 		switch name {
 		case "cstring":
 			return types.CSTRING, true
-		case "context", "Context":
+		case "Context":
 			return types.CONTEXT, true
 		case "uintptr":
 			return types.U64, true
@@ -28403,7 +28406,16 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				resolve_deferred_nested_sigs(c, pi_dd)
 			}
 		}
-		if e.name == "_" || (len(e.name) >= 2 && e.name[len(e.name)-2:] == "$_") {
+		if e.name == "_" {
+			// The blank identifier discards; it is never a value. Legal
+			// discarding positions (assignment targets, declarations, imports,
+			// parameters, fields) are handled before an expression is checked.
+			diag.add(c.diags, e.pos, "'_' cannot be used as a value")
+			return nil
+		}
+		if len(e.name) >= 2 && e.name[len(e.name)-2:] == "$_" {
+			// Compiler-generated blank (a discarded nested declaration): the
+			// zero value keeps error recovery quiet.
 			out := new_expr(c)
 			out.kind = .Int_Literal
 			out.type = types.INT
@@ -41983,6 +41995,18 @@ switch_case_value_text :: proc(tt: ^types.Table, cv: Const_Value) -> string {
 }
 
 check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) #no_bounds_check {
+	// The reference reserves labels named `context` (a keyword) and the blank
+	// identifier.
+	if stmt.label != "" {
+		if stmt.label == "context" {
+			diag.add(c.diags, stmt.label_pos, "A label's name must be an identifier")
+			return nil, false
+		}
+		if stmt.label == "_" {
+			diag.add(c.diags, stmt.label_pos, "A label's name cannot be a blank identifier")
+			return nil, false
+		}
+	}
 	// Internal markers from the range desugar (ranges are desugared before
 	// sema), resolved here because only the checker knows the runtime's name
 	// and can evaluate constants.
@@ -42063,6 +42087,37 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) #no_bo
 	defer if nbc_added { c.no_bounds_depth -= 1 }
 	#partial switch stmt.kind {
 	case .Var_Decl:
+		// `context` is a keyword in the reference tokenizer, so it can never
+		// name a variable even though it is also the implicit context
+		// parameter. A declaration whose names are all blank declares
+		// nothing and is rejected as well.
+		if stmt.names != nil {
+			all_blank := true
+			for nm, i in stmt.names {
+				if nm == "context" {
+					diag.add(c.diags, stmt.name_positions[i], "A variable declaration must be an identifier, got 'context'")
+					return nil, false
+				}
+				if nm != "_" {
+					all_blank = false
+				}
+			}
+			// Loop bindings are not declarations: `for _ in x` discards
+			// legally, and range/iterator desugars synthesize blank locals.
+			if all_blank && !stmt.loop_var {
+				diag.add(c.diags, stmt.pos, "No new declarations on the left hand side")
+				return nil, false
+			}
+		} else {
+			if stmt.name == "context" {
+				diag.add(c.diags, stmt.name_pos, "A variable declaration must be an identifier, got 'context'")
+				return nil, false
+			}
+			if stmt.name == "_" && !stmt.loop_var {
+				diag.add(c.diags, stmt.pos, "No new declarations on the left hand side")
+				return nil, false
+			}
+		}
 		align_v := eval_local_align(c, stmt.align_expr)
 		if stmt.is_rodata && !stmt.is_static {
 			// `@(rodata)` applies to globals and @(static) locals only.
@@ -43499,6 +43554,14 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		return s, true
 
 	case .For_Iter:
+		// `context` is a keyword in the reference tokenizer: it can never
+		// name a loop variable (see the Var_Decl case).
+		for nm, i in stmt.names {
+			if nm == "context" {
+				diag.add(c.diags, stmt.name_positions[i], "A variable declaration must be an identifier, got 'context'")
+				return nil, false
+			}
+		}
 		unroll := Unroll_Info{count = -1}
 		if stmt.unroll {
 			unroll = resolve_unroll_args(c, stmt)
@@ -45322,6 +45385,45 @@ strings_contains :: proc(haystack, needle: string) -> bool #no_bounds_check {
 		}
 	}
 	return false
+}
+
+// reserved_decl_name reports whether `name` is a keyword the reference
+// tokenizer reserves in declaration-name position even though it also reads as
+// an ordinary builtin identifier. `context` is the only such name: it is a
+// keyword token (never a declaration name) yet also the implicit context
+// parameter, so the checker's scope machinery handles it like a local.
+@(private)
+reserved_decl_name :: #force_inline proc(name: string) -> bool {
+	return declared_base_name(name) == "context" || nested_decl_orig_name(name) == "context"
+}
+
+// validate_reserved_decl_names rejects top-level (and hoisted nested)
+// declarations named `context`, which the reference parses as the keyword and
+// therefore can never declare. It runs after when-pruning, so declarations in
+// inactive branches are not diagnosed (the reference does not check them
+// either).
+@(private)
+validate_reserved_decl_names :: proc(file: ^ast.File, diags: ^diag.List) -> bool {
+	ok := true
+	check :: proc(diags: ^diag.List, ok: ^bool, name: string, pos: int) {
+		if !reserved_decl_name(name) {
+			return
+		}
+		diag.add(diags, pos, "A declaration's name must be an identifier, got implicit")
+		ok^ = false
+	}
+	for &cd in file.consts { check(diags, &ok, cd.name, cd.name_pos) }
+	for &gd in file.globals { check(diags, &ok, gd.name, gd.name_pos) }
+	for &pd in file.procs { check(diags, &ok, pd.name, pd.name_pos) }
+	for &sd in file.structs { check(diags, &ok, sd.name, sd.name_pos) }
+	for &ed in file.enums { check(diags, &ok, ed.name, ed.name_pos) }
+	for &ud in file.unions { check(diags, &ok, ud.name, ud.name_pos) }
+	for &dd in file.distincts { check(diags, &ok, dd.name, dd.name_pos) }
+	for &bd in file.bit_sets { check(diags, &ok, bd.name, bd.name_pos) }
+	for &md in file.simd_types { check(diags, &ok, md.name, md.name_pos) }
+	for &ptd in file.proc_types { check(diags, &ok, ptd.name, ptd.name_pos) }
+	for &pgd in file.proc_groups { check(diags, &ok, pgd.name, pgd.name_pos) }
+	return ok
 }
 
 @(private)
@@ -48605,6 +48707,9 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	// Deferred file-scope `when` branches: keep only the declarations of the
 	// active branch before anything below registers or indexes them.
 	valid := prune_inactive_when_decls(file, &program.types, &enum_infos, diags, iface_consts)
+	if !validate_reserved_decl_names(file, diags) {
+		valid = false
+	}
 	if !foreign_libs_ok {
 		valid = false
 	}

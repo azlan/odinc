@@ -3006,3 +3006,181 @@ test_main_package_names_scoped_to_main :: proc(t: ^testing.T) {
 	testing.expect_value(t, find_generic_template_in_scope(&c, "wrap"), -1)
 	testing.expect_value(t, find_generic_template_in_scope(&c, "__pkg1$wrap"), 1)
 }
+
+@(test)
+test_keyword_and_blank_identifier_declaration_names :: proc(t: ^testing.T) {
+	// `context` is a keyword in the reference tokenizer: it can never name a
+	// declaration, a loop variable or a label, in any scope. It stays usable
+	// as the implicit context value, and an inactive `when` branch is not
+	// checked (the reference accepts the same programs).
+	reject := []struct {
+		text:   string,
+		needle: string,
+	}{
+		{`package main
+main :: proc() {
+	context := 3
+	_ = context
+}`, "A variable declaration must be an identifier, got 'context'"},
+		{`package main
+main :: proc() {
+	context: int
+	_ = context
+}`, "A variable declaration must be an identifier, got 'context'"},
+		{`package main
+main :: proc() {
+	context: int = 3
+	_ = context
+}`, "A variable declaration must be an identifier, got 'context'"},
+		{`package main
+main :: proc() {
+	context, x := 1, 2
+	_, _ = context, x
+}`, "A variable declaration must be an identifier, got 'context'"},
+		{`package main
+context: int
+main :: proc() { _ = context }`, "A declaration's name must be an identifier, got implicit"},
+		{`package main
+context :: 3
+main :: proc() { _ = context }`, "A declaration's name must be an identifier, got implicit"},
+		{`package main
+main :: proc() {
+	context :: 3
+	_ = context
+}`, "A declaration's name must be an identifier, got implicit"},
+		{`package main
+context :: proc() {}
+main :: proc() { context() }`, "A declaration's name must be an identifier, got implicit"},
+		{`package main
+context :: struct { x: int }
+main :: proc() {}`, "A declaration's name must be an identifier, got implicit"},
+		{`package main
+main :: proc() {
+	for context in 0..<3 {
+		_ = context
+	}
+}`, "A variable declaration must be an identifier, got 'context'"},
+		{`package main
+main :: proc() {
+	for context, i in 0..<3 {
+		_, _ = context, i
+	}
+}`, "A variable declaration must be an identifier, got 'context'"},
+		{`package main
+main :: proc() {
+	context: for i in 0..<3 {
+		_ = i
+	}
+}`, "A label's name must be an identifier"},
+		{`package main
+main :: proc() {
+	x: context
+	_ = x
+}`, "unsupported local type"},
+		{`package main
+S :: struct { ctx: int }
+main :: proc() {
+	_ = S{context = 3}
+}`, "has no field 'context'"},
+		{`package main
+f :: proc(ctx: int) {}
+main :: proc() { f(context = 3) }`, "unknown named argument 'context'"},
+		// The blank identifier rules next to it.
+		{`package main
+main :: proc() {
+	_ := 3
+}`, "No new declarations on the left hand side"},
+		{`package main
+main :: proc() {
+	_: int
+}`, "No new declarations on the left hand side"},
+		{`package main
+main :: proc() {
+	_, _ := 1, 2
+}`, "No new declarations on the left hand side"},
+		{`package main
+main :: proc() {
+	_: for i in 0..<3 {
+		_ = i
+	}
+}`, "A label's name cannot be a blank identifier"},
+	}
+	for tc in reject {
+		file: source.File
+		diags: diag.List
+		program, ok := check_text(&file, tc.text, &diags)
+		testing.expect(t, !ok, tc.needle)
+		checked.destroy_program(&program)
+
+		found := false
+		for item in diags.items {
+			if len(item.message) >= len(tc.needle) {
+				for i in 0 ..< len(item.message) - len(tc.needle) + 1 {
+					if item.message[i:i + len(tc.needle)] == tc.needle {
+						found = true
+						break
+					}
+				}
+			}
+		}
+		if !found {
+			testing.expectf(t, false, "missing diagnostic containing %q", tc.needle)
+		}
+		diag.destroy(&diags)
+		source.file_destroy(&file)
+	}
+
+	accept := []string{
+		// The implicit context value stays usable.
+		`package main
+main :: proc() {
+	c := context
+	_ = c
+}`,
+		// An inactive `when` branch is not checked.
+		`package main
+main :: proc() {
+	when false {
+		context := 3
+		_ = context
+		_ := 3
+	}
+}`,
+		`package main
+when false {
+	context :: 3
+}
+main :: proc() {}`,
+		// Blank identifiers that discard are fine.
+		`package main
+main :: proc() {
+	_ = 3
+	x, _ := 1, 2
+	_ = x
+	for _ in 0..<1 {}
+}`,
+		`package main
+main :: proc() {
+	_ :: 3
+}`,
+		`package main
+_ :: 3
+f :: proc(_: int) {}
+main :: proc() { f(3) }`,
+	}
+	for text in accept {
+		file: source.File
+		diags: diag.List
+		program, ok := check_text(&file, text, &diags)
+		if !ok {
+			for item in diags.items {
+				testing.expectf(t, false, "unexpected diagnostic: %s", item.message)
+			}
+		}
+		testing.expect(t, ok)
+		testing.expect_value(t, len(diags.items), 0)
+		checked.destroy_program(&program)
+		diag.destroy(&diags)
+		source.file_destroy(&file)
+	}
+}

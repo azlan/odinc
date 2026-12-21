@@ -1207,7 +1207,7 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 			if elem == nil || elem.kind != .Field_Value {
 				continue
 			}
-			if elem.a != nil && elem.a.kind == .Ident {
+			if elem.a != nil && (elem.a.kind == .Ident || elem.a.kind == .Implicit) {
 				has_name = true
 			} else {
 				has_key = true
@@ -1228,7 +1228,7 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 				continue
 			}
 			if elem.kind == .Field_Value {
-				if elem.a != nil && elem.a.kind == .Ident {
+				if elem.a != nil && (elem.a.kind == .Ident || elem.a.kind == .Implicit) {
 					args[argc] = lower_expr(l, elem.b)
 					if has_name { names[argc] = elem.a.text }
 					if has_key { keys[argc] = nil }
@@ -1333,7 +1333,7 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		if elem == nil || elem.kind != .Field_Value {
 			continue
 		}
-		if elem.a != nil && elem.a.kind == .Ident {
+		if elem.a != nil && (elem.a.kind == .Ident || elem.a.kind == .Implicit) {
 			has_name = true
 		} else {
 			has_key = true
@@ -1354,7 +1354,7 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 			continue
 		}
 		if elem.kind == .Field_Value {
-			if elem.a != nil && elem.a.kind == .Ident {
+			if elem.a != nil && (elem.a.kind == .Ident || elem.a.kind == .Implicit) {
 				args[argc] = lower_expr(l, elem.b)
 				if has_name { names[argc] = elem.a.text }
 				if has_key { keys[argc] = nil }
@@ -1392,7 +1392,7 @@ struct_literal_mix_error :: proc(elems: []^Node) -> ^Node {
 			continue
 		}
 		if elem.kind == .Field_Value {
-			if elem.a != nil && elem.a.kind == .Ident {
+			if elem.a != nil && (elem.a.kind == .Ident || elem.a.kind == .Implicit) {
 				seen_keyed = true
 			} else {
 				if seen_positional {

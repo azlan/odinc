@@ -204,6 +204,10 @@ Stmt :: struct {
 	name: string,
 	name_pos: int,
 	label: string,
+	// Position of the label token (0 when the statement is unlabeled). The
+	// statement's own position is the first token of the labeled construct,
+	// which is not necessarily the label.
+	label_pos: int,
 	type_expr: ^Type_Expr,
 	// `@(align=N)` on a variable declaration, evaluated by the checker.
 	align_expr: ^Expr,
