@@ -42382,14 +42382,17 @@ register_top_name :: proc(names: ^strtab.Str_Table(bool), name: string, pos: int
 	if name == "_" || (len(name) >= 2 && name[len(name) - 2] == '$' && name[len(name) - 1] == '_') {
 		return true
 	}
-	if _, exists := strtab.get(names, name); exists {
+	// One probe instead of get+set: set reports whether the name was
+	// already present, and rewriting `true` over `true` is a no-op, so
+	// the table ends up identical to the get-then-set sequence.
+	_, existed := strtab.set(names, name, true)
+	if existed {
 		if is_nested_decl_name(name) {
 			return true
 		}
 		diag.add(diags, pos, "duplicate top-level name '%s'", name)
 		return false
 	}
-	_, _ = strtab.set(names, name, true)
 	return true
 }
 
@@ -42691,6 +42694,11 @@ ast_reach_cache_index :: #force_inline proc(name: string) -> int #no_bounds_chec
 	h := u32(n) * 2654435761
 	h ~= u32(name[0]) * 2246822519
 	h ~= u32(name[n - 1]) * 3266489917
+	// Mangled names share length and ends but differ in the middle
+	// ("__pkg1$foo$file0" vs "__pkg2$bar$file0"); folding in a middle byte
+	// keeps them from evicting each other in the 512-entry cache. The
+	// stored key is still compared in full, so this only affects hits.
+	h ~= u32(name[n / 2]) * 3266489917
 	h = h ~ (h >> 15)
 	return int(h & 511)
 }
@@ -43180,7 +43188,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		}
 		_, _ = strtab.set(&r.heads, apd.name, e)
 		ast_reach_add_plain_bloom(&r, apd.name)
-		if has_dollar_name(apd.name) {
+		if e.has_dollar {
 			ast_reach_add_plain_bloom(&r, call_base_name(apd.name))
 		}
 		base_r := declared_base_name(apd.name)
@@ -43190,18 +43198,12 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		}
 		_, _ = strtab.set(&r.base_heads, base_r, i)
 		ast_reach_add_plain_bloom(&r, base_r)
-	}
-	for &p_rp in file.procs {
-		if call_base_name(p_rp.name) == "mem_free_all" {
-			for ci_rp := len(p_rp.name) - 1; ci_rp >= 0; ci_rp -= 1 {
-				if p_rp.name[ci_rp] == '$' {
-					r.runtime_prefix = p_rp.name[:ci_rp + 1]
-					break
-				}
-			}
-			if r.runtime_prefix != "" {
-				break
-			}
+		// The runtime prefix comes from the first `mem_free_all`
+		// procedure (its flattened name is "<prefix>mem_free_all" with
+		// the prefix ending at the last '$'): detect it here, while the
+		// name is at hand, instead of a second pass over all procedures.
+		if r.runtime_prefix == "" && e.has_dollar && len(apd.name) > 12 && apd.name[len(apd.name) - 12:] == "mem_free_all" && apd.name[len(apd.name) - 13] == '$' {
+			r.runtime_prefix = apd.name[:len(apd.name) - 12]
 		}
 	}
 	for i in 0 ..< len(file.proc_groups) {
@@ -43226,65 +43228,15 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		eb.group_base_head = i
 		_, _ = strtab.set(&r.heads, base_g, eb)
 	}
-	if r.runtime_prefix != "" {
-		// The prefix retry only succeeds for suffix names that actually exist
-		// under runtime_prefix; bloom those so misses cost one cheap hash.
-		rp := r.runtime_prefix
-		for &p_pb in file.procs {
-			if len(p_pb.name) > len(rp) && p_pb.name[:len(rp)] == rp {
-				ast_reach_add_prefix_name(&r, p_pb.name)
-			}
-		}
-		for &g_pb in file.proc_groups {
-			if len(g_pb.name) > len(rp) && g_pb.name[:len(rp)] == rp {
-				ast_reach_add_prefix_name(&r, g_pb.name)
-			}
-		}
-		map_roots := [?]string{
-			"__dynamic_map_get",
-			"__dynamic_map_set_without_hash",
-			"map_lookup_dynamic",
-			"map_erase_dynamic",
-			"map_clear_dynamic",
-			"map_reserve_dynamic",
-		}
-		for mr in map_roots {
-			ast_reach_mark_prefixed(&r, mr)
-		}
-	}
-	for i in 0 ..< n {
-		apd := &file.procs[i]
-		seed_ctx := false
-		if !is_template[i] {
-			if len(apd.name) >= 16 && apd.name[len(apd.name) - 16:] == "$default_context" {
-				seed_ctx = true
-			} else if apd.name == "default_context" {
-				seed_ctx = true
-			}
-		}
-		// With full_entry_package the entry package is checked whole, like
-		// the reference: every top-level entry procedure is a root (its
-		// callees become reachable through the walk below). Nested
-		// procedures are reached through their enclosing procedure's body.
-		seed_entry := full_entry_package && apd.parent_proc_name == "" && is_entry_package_name(apd.name)
-		if !is_template[i] && (seed_entry || apd.name == "main" || apd.is_init || apd.is_fini || seed_ctx || (apd.is_export && apd.parent_proc_name == "")) {
-			if !r.needed[i] {
-				r.needed[i] = true
-				append_fast(&r.work, i)
-			}
-		}
-	}
-	// Extra reachability seeds from outside the AST: the driver passes the
-	// callees of replayed procedures, because a pruned body graph cannot be
-	// walked but its stored records name what it reaches.
-	for n in extra_reach {
-		ast_reach_mark_name(&r, n)
-	}
-	// A failed bounds check calls the runtime's error procedure, which formats
-	// the index and invokes context.assertion_failure_proc; the backend emits
-	// that call directly, so the procedures must be part of the program even
-	// when no user code names them.
 	{
+		// One pass over the procedures collects everything the separate
+		// prefix-name, seed, bounds-root and linker-root passes used to:
+		// the runtime suffix table, entry/export/init roots, the backend's
+		// bounds-error roots and the exported runtime helpers. Marking is
+		// monotone (every pass only adds to needed/work), so collecting
+		// all roots in one pass yields the same closure as the previous
+		// sequential passes; the map-root and extra-reach marks below run
+		// after this pass, as the worklist drain computes the fixpoint.
 		bounds_roots := [?]string{
 			"bounds_check_error_with_context",
 			"bounds_check_error_contextless",
@@ -43299,44 +43251,87 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 			"panic",
 			"panic_contextless",
 		}
-		for &apd_br, i_br in file.procs {
-			if is_template[i_br] || r.needed[i_br] {
-				continue
+		rp := r.runtime_prefix
+		for i in 0 ..< n {
+			apd := &file.procs[i]
+			if rp != "" && len(apd.name) > len(rp) && apd.name[:len(rp)] == rp {
+				// The prefix retry only succeeds for suffix names that
+				// actually exist under runtime_prefix; bloom those so
+				// misses cost one cheap hash.
+				ast_reach_add_prefix_name(&r, apd.name)
 			}
-			// The backend emits calls to the runtime's error procedures: only
-			// those are roots. A same-named procedure in another package
-			// (vendor:sdl3 also declares `assert`) is ordinary reachable code
-			// and must not be pulled in by the name alone.
-			if !name_has_prefix(apd_br.name, r.runtime_prefix) {
-				continue
-			}
-			bn_br := call_base_name(apd_br.name)
-			for br in bounds_roots {
-				if bn_br == br {
-					r.needed[i_br] = true
-					append_fast(&r.work, i_br)
-					break
+			seed_ctx := false
+			if !is_template[i] {
+				if len(apd.name) >= 16 && apd.name[len(apd.name) - 16:] == "$default_context" {
+					seed_ctx = true
+				} else if apd.name == "default_context" {
+					seed_ctx = true
 				}
+			}
+			// With full_entry_package the entry package is checked whole, like
+			// the reference: every top-level entry procedure is a root (its
+			// callees become reachable through the walk below). Nested
+			// procedures are reached through their enclosing procedure's body.
+			seed_entry := full_entry_package && apd.parent_proc_name == "" && is_entry_package_name(apd.name)
+			if !is_template[i] && (seed_entry || apd.name == "main" || apd.is_init || apd.is_fini || seed_ctx || (apd.is_export && apd.parent_proc_name == "")) {
+				if !r.needed[i] {
+					r.needed[i] = true
+					append_fast(&r.work, i)
+				}
+			}
+			if is_template[i] || r.needed[i] {
+				continue
+			}
+			// A failed bounds check calls the runtime's error procedure, which
+			// formats the index and invokes context.assertion_failure_proc; the
+			// backend emits that call directly, so the procedures (runtime
+			// prefix only: a same-named procedure in another package is
+			// ordinary reachable code) must be part of the program.
+			if rp != "" && name_has_prefix(apd.name, rp) {
+				bn_br := call_base_name(apd.name)
+				for br in bounds_roots {
+					if bn_br == br {
+						r.needed[i] = true
+						append_fast(&r.work, i)
+						break
+					}
+				}
+				if r.needed[i] {
+					continue
+				}
+			}
+			// Runtime helpers with exported "__" link names are linker
+			// roots in the official compiler (external linkage), so seed
+			// them like exported procedures.
+			if rp != "" && runtime_linker_helper(apd, rp) {
+				r.needed[i] = true
+				append_fast(&r.work, i)
+			}
+		}
+		if rp != "" {
+			for &g_pb in file.proc_groups {
+				if len(g_pb.name) > len(rp) && g_pb.name[:len(rp)] == rp {
+					ast_reach_add_prefix_name(&r, g_pb.name)
+				}
+			}
+			map_roots := [?]string{
+				"__dynamic_map_get",
+				"__dynamic_map_set_without_hash",
+				"map_lookup_dynamic",
+				"map_erase_dynamic",
+				"map_clear_dynamic",
+				"map_reserve_dynamic",
+			}
+			for mr in map_roots {
+				ast_reach_mark_prefixed(&r, mr)
 			}
 		}
 	}
-	// Runtime helpers with exported "__" link names (compiler-rt/libgcc
-	// symbols such as __extendhfsf2 or __divti3) are linker roots in the
-	// official compiler: it gives them external linkage, so they survive dead
-	// code elimination even when nothing in the Odin program names them. That
-	// is what lets C objects linked into the program resolve those symbols, so
-	// seed them like exported procedures.
-	if r.runtime_prefix != "" {
-		for &apd_rt, i_rt in file.procs {
-			if is_template[i_rt] || r.needed[i_rt] {
-				continue
-			}
-			if !runtime_linker_helper(&apd_rt, r.runtime_prefix) {
-				continue
-			}
-			r.needed[i_rt] = true
-			append_fast(&r.work, i_rt)
-		}
+	// Extra reachability seeds from outside the AST: the driver passes the
+	// callees of replayed procedures, because a pruned body graph cannot be
+	// walked but its stored records name what it reaches.
+	for n in extra_reach {
+		ast_reach_mark_name(&r, n)
 	}
 	for &cd in file.consts {
 		ast_reach_expr(&r, cd.expr)
@@ -45079,9 +45074,10 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 				valid = false
 			}
 		}
-		if _, seen_proc_name := strtab.get(&names, apd.name); !seen_proc_name {
-			_, _ = strtab.set(&names, apd.name, true)
-		}
+		// Duplicate proc names are not diagnosed here (only duplicate
+		// `main` above is); set-overwrite with the same value makes the
+		// get-then-set probe unnecessary.
+		_, _ = strtab.set(&names, apd.name, true)
 	}
 	for &cd in file.consts {
 		if cd.when_cond != nil {
