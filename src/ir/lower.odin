@@ -9315,9 +9315,9 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 	case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 		// Strings and slices compare by contents (and complex values by
 		// numeric value), which a 2-word ICmp cannot express: it compares the
-		// data pointer and length. String equality is lowered to a byte loop;
-		// the other content comparisons fall back to the direct emitter until
-		// a helper is lowered.
+		// data pointer and length. String and cstring compares lower to one
+		// Mem_Cmp helper call (M8.127); slice equality goes through the deep
+		// equality below, whose raw-element path uses the same helper.
 		#partial switch k {
 		case .String:
 			if op == .Eq || op == .Ne {
@@ -10129,6 +10129,29 @@ lower_eq_scalar_check :: proc(l: ^Lowerer, elem: types.ID, x_ptr, y_ptr: Value_I
 	eq_branch_if_mismatch(l, ne, fail_bb)
 }
 
+// lower_raw_compare_safe reports whether an element's bytes are its identity
+// for equality (the direct emitter's type_raw_key_safe rule): plain integer,
+// pointer and bit-set words, arrays/SIMD of raw elements, and `#simple`
+// structs. Floats and complex values (+0/-0, NaN), strings and slices
+// (nested headers), unions and non-simple structs (padding, field-wise
+// semantics) are excluded and keep the deep element loop.
+@(private)
+lower_raw_compare_safe :: proc(tt: ^types.Table, tid: types.ID, depth: int = 0) -> bool {
+	if depth > 16 {
+		return false
+	}
+	base := resolve_distinct_type(tt, tid)
+	#partial switch types.kind_of(tt, base) {
+	case .Bool, .U8, .I8, .U16, .I16, .U32, .I32, .U64, .I64, .Int, .I128, .U128, .Typeid, .Pointer, .Multi_Pointer, .Rawptr, .Bit_Set:
+		return true
+	case .Array, .Simd:
+		return lower_raw_compare_safe(tt, types.elem_of(tt, base), depth + 1)
+	case .Struct:
+		return types.struct_data(tt, base).is_simple
+	}
+	return false
+}
+
 @(private)
 lower_eq_slice_check :: proc(l: ^Lowerer, base_ty: types.ID, x, y: Value_ID, fail_bb: Block_ID) {
 	tt := l.tt
@@ -10148,6 +10171,25 @@ lower_eq_slice_check :: proc(l: ^Lowerer, base_ty: types.ID, x, y: Value_ID, fai
 	eq_branch_if_mismatch(l, len_ne, fail_bb)
 	data_x := pair_lo(&l.b, ptr_ty, x)
 	data_y := pair_lo(&l.b, ptr_ty, y)
+	if lower_raw_compare_safe(tt, elem) {
+		// Raw elements compare by their bytes: one Mem_Cmp helper call over
+		// the byte ranges (M8.127) instead of the per-element loop below.
+		// The lengths are already known equal (the mismatch branch above).
+		byte_len_x := len_x
+		byte_len_y := len_y
+		if esize != 1 {
+			esize_v := const_int(&l.b, types.INT, u64(esize))
+			byte_len_x = binary(&l.b, .Mul, types.INT, len_x, esize_v)
+			byte_len_y = binary(&l.b, .Mul, types.INT, len_y, esize_v)
+		}
+		u8_ptr := types.add_pointer(tt, types.U8)
+		dx := convert(&l.b, .Bitcast, u8_ptr, data_x)
+		dy := convert(&l.b, .Bitcast, u8_ptr, data_y)
+		order := mem_cmp(&l.b, .Lex, 1, dx, dy, byte_len_x, byte_len_y)
+		ne := icmp(&l.b, .Ne, types.BOOL, order, const_int(&l.b, types.INT, 0))
+		eq_branch_if_mismatch(l, ne, fail_bb)
+		return
+	}
 	lower_eq_loop_check(l, elem, esize, data_x, data_y, len_x, fail_bb)
 }
 
@@ -10334,14 +10376,13 @@ lower_eq_union_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Val
 	l.terminated = false
 }
 
-// lower_cstring_cmp compares two cstring values by content, mirroring the
-// direct emitter's runtime.cstring_cmp semantics: equal pointers are equal,
-// nil sorts first, then bytes compare unsigned until NUL. Leaves the
-// predicate's boolean result in a join block.
+// lower_cstring_cmp compares two cstring values by content to one Mem_Cmp
+// helper call (M8.127), mirroring the direct emitter's
+// runtime.cstring_cmp semantics: equal pointers are equal, nil sorts first,
+// then bytes compare unsigned until NUL.
 @(private)
 lower_cstring_cmp :: proc(l: ^Lowerer, x, y: Value_ID, op: checked.Binary_Op) -> Value_ID {
 	ptr_ty := types.add_pointer(l.tt, types.U8)
-	one := const_int(&l.b, types.INT, 1)
 	// Retype both operands to a plain byte pointer: a cstring-typed local may
 	// have been forwarded from a rawptr/slice-data conversion by mem2reg, so
 	// the IR value type is not a reliable pointer type. Same word either way.
@@ -10356,281 +10397,69 @@ lower_cstring_cmp :: proc(l: ^Lowerer, x, y: Value_ID, op: checked.Binary_Op) ->
 	if l.failed {
 		return INVALID_VALUE
 	}
-	bool_of :: proc(op: checked.Binary_Op, order: int) -> u64 {
-		holds: bool
-		#partial switch op {
-		case .Eq: holds = order == 0
-		case .Ne: holds = order != 0
-		case .Lt: holds = order < 0
-		case .Le: holds = order <= 0
-		case .Gt: holds = order > 0
-		case .Ge: holds = order >= 0
-		}
-		return holds ? 1 : 0
+	pred: Cmp_Pred
+	#partial switch op {
+	case .Eq: pred = .Eq
+	case .Ne: pred = .Ne
+	case .Lt: pred = .Lt
+	case .Le: pred = .Le
+	case .Gt: pred = .Gt
+	case .Ge: pred = .Ge
+	case: lower_failf(l, "comparison of cstring values"); return INVALID_VALUE
 	}
-	// The three possible results, materialized where the operands are still in
-	// scope (a phi's incoming values are ordinary values).
-	r_less := const_int(&l.b, types.BOOL, bool_of(op, -1))
-	r_eq := const_int(&l.b, types.BOOL, bool_of(op, 0))
-	r_gt := const_int(&l.b, types.BOOL, bool_of(op, 1))
-	check := create_block(&l.b)
-	loop := create_block(&l.b)
-	check_b := create_block(&l.b)
-	body := create_block(&l.b)
-	not_less := create_block(&l.b)
-	not_greater := create_block(&l.b)
-	advance := create_block(&l.b)
-	less := create_block(&l.b)
-	equal := create_block(&l.b)
-	greater := create_block(&l.b)
-	join := create_block(&l.b)
-	br(&l.b, check)
-	switch_block(&l.b, check)
-	l.terminated = false
-	same := icmp(&l.b, .Eq, types.BOOL, x2, y2)
-	cond_br(&l.b, same, equal, loop)
-	switch_block(&l.b, loop)
-	l.terminated = false
-	// Loop-carried pointers; the back-edge value is patched in below.
-	px := phi(&l.b, ptr_ty, []Value_ID{x2, x2}, []Block_ID{check, advance})
-	py := phi(&l.b, ptr_ty, []Value_ID{y2, y2}, []Block_ID{check, advance})
-	a_nil := icmp(&l.b, .Eq, types.BOOL, px, const_int(&l.b, ptr_ty, 0))
-	cond_br(&l.b, a_nil, less, check_b)
-	switch_block(&l.b, check_b)
-	l.terminated = false
-	b_nil := icmp(&l.b, .Eq, types.BOOL, py, const_int(&l.b, ptr_ty, 0))
-	cond_br(&l.b, b_nil, greater, body)
-	switch_block(&l.b, body)
-	l.terminated = false
-	ca := load(&l.b, px, types.U8)
-	cb := load(&l.b, py, types.U8)
-	lt := icmp(&l.b, .Ult, types.BOOL, ca, cb)
-	cond_br(&l.b, lt, less, not_less)
-	switch_block(&l.b, not_less)
-	l.terminated = false
-	gt := icmp(&l.b, .Ugt, types.BOOL, ca, cb)
-	cond_br(&l.b, gt, greater, not_greater)
-	switch_block(&l.b, not_greater)
-	l.terminated = false
-	z := icmp(&l.b, .Eq, types.BOOL, ca, const_int(&l.b, types.U8, 0))
-	cond_br(&l.b, z, equal, advance)
-	switch_block(&l.b, advance)
-	l.terminated = false
-	px_next := elem_ptr(&l.b, px, one, 1, 0, ptr_ty)
-	py_next := elem_ptr(&l.b, py, one, 1, 0, ptr_ty)
-	br(&l.b, loop)
-	for v, idx in ([2]Value_ID{px, py}) {
-		inst := &l.fn.insts[int(l.fn.values[int(v)].inst)]
-		l.fn.operands[int(inst.args_start) + 1] = ([2]Value_ID{px_next, py_next})[idx]
-	}
-	for target in ([3]Block_ID{less, equal, greater}) {
-		switch_block(&l.b, target)
-		l.terminated = false
-		br(&l.b, join)
-	}
-	switch_block(&l.b, join)
-	l.terminated = false
-	return phi(&l.b, types.BOOL, []Value_ID{r_less, r_eq, r_gt}, []Block_ID{less, equal, greater})
+	zero_len := const_int(&l.b, types.INT, 0)
+	order := mem_cmp(&l.b, .C_Str, 1, x2, y2, zero_len, zero_len)
+	return icmp(&l.b, pred, types.BOOL, order, const_int(&l.b, types.INT, 0))
 }
 
-// lower_string_cmp lowers string ordering (< <= > >=) to a lexicographic
-// element loop (unsigned element values, shorter prefix sorts first),
-// mirroring the direct emitter's emit_string_comparison. The result is the
-// requested boolean.
+// lower_string_cmp lowers string ordering (< <= > >=) to one Mem_Cmp
+// helper call (M8.127), mirroring the direct emitter's
+// emit_string_comparison: unsigned elements, shorter prefix first, the
+// -1/0/1 order tested with the requested predicate.
 @(private)
 lower_string_cmp :: proc(l: ^Lowerer, type_id: types.ID, x, y: Value_ID, op: checked.Binary_Op) -> Value_ID {
 	str_ty := resolve_distinct_type(l.tt, type_id)
 	elem := types.elem_of(l.tt, str_ty)
 	stride := types.size_of(l.tt, elem)
-	if stride <= 0 {
+	if stride != 1 && stride != 2 {
+		lower_failf(l, "comparison of %s values", types.name_of(l.tt, type_id))
+		return INVALID_VALUE
+	}
+	pred: Cmp_Pred
+	#partial switch op {
+	case .Lt: pred = .Lt
+	case .Le: pred = .Le
+	case .Gt: pred = .Gt
+	case .Ge: pred = .Ge
+	case: lower_failf(l, "comparison of %s values", types.name_of(l.tt, type_id)); return INVALID_VALUE
+	}
+	ptr_ty := types.add_pointer(l.tt, elem)
+	order := mem_cmp(&l.b, .Lex, stride,
+		pair_lo(&l.b, ptr_ty, x), pair_lo(&l.b, ptr_ty, y),
+		pair_hi(&l.b, types.INT, x), pair_hi(&l.b, types.INT, y))
+	return icmp(&l.b, pred, types.BOOL, order, const_int(&l.b, types.INT, 0))
+}
+
+// lower_string_eq lowers `a == b` / `a != b` on string values (2-word
+// {data, len}) to one Mem_Cmp helper call (M8.127): the unit is the element
+// size (1 for string, 2 for string16), lengths count elements, and the
+// -1/0/1 order is tested against zero. Equal empty strings need no
+// dereference, and the helper yields 0 without touching either pointer.
+@(private)
+lower_string_eq :: proc(l: ^Lowerer, type_id: types.ID, x, y: Value_ID, want_eq: bool) -> Value_ID {
+	str_ty := resolve_distinct_type(l.tt, type_id)
+	elem := types.elem_of(l.tt, str_ty)
+	stride := types.size_of(l.tt, elem)
+	if stride != 1 && stride != 2 {
 		lower_failf(l, "comparison of %s values", types.name_of(l.tt, type_id))
 		return INVALID_VALUE
 	}
 	ptr_ty := types.add_pointer(l.tt, elem)
-	len_x := pair_hi(&l.b, types.INT, x)
-	len_y := pair_hi(&l.b, types.INT, y)
-	dx := pair_lo(&l.b, ptr_ty, x)
-	dy := pair_lo(&l.b, ptr_ty, y)
-	zero := const_int(&l.b, types.INT, 0)
-	one := const_int(&l.b, types.INT, 1)
-	less_v := const_int(&l.b, types.BOOL, 1 if (op == .Lt || op == .Le) else 0)
-	eq_v := const_int(&l.b, types.BOOL, 1 if (op == .Le || op == .Ge) else 0)
-	greater_v := const_int(&l.b, types.BOOL, 1 if (op == .Gt || op == .Ge) else 0)
-
-	less_bb := create_block(&l.b)
-	equal_bb := create_block(&l.b)
-	greater_bb := create_block(&l.b)
-	join_bb := create_block(&l.b)
-	header := create_block(&l.b)
-	left_exhausted := create_block(&l.b)
-	check_right_len := create_block(&l.b)
-	body_bb := create_block(&l.b)
-	advance_bb := create_block(&l.b)
-	pre := l.b.current
-	br(&l.b, header)
-
-	switch_block(&l.b, header)
-	l.terminated = false
-	// Loop state: data pointers and remaining element counts.
-	px := phi(&l.b, ptr_ty, []Value_ID{dx, dx}, []Block_ID{pre, advance_bb})
-	py := phi(&l.b, ptr_ty, []Value_ID{dy, dy}, []Block_ID{pre, advance_bb})
-	cx := phi(&l.b, types.INT, []Value_ID{len_x, len_x}, []Block_ID{pre, advance_bb})
-	cy := phi(&l.b, types.INT, []Value_ID{len_y, len_y}, []Block_ID{pre, advance_bb})
-	x_done := icmp(&l.b, .Eq, types.BOOL, cx, zero)
-	cond_br(&l.b, x_done, left_exhausted, body_bb)
-
-	switch_block(&l.b, left_exhausted)
-	l.terminated = false
-	y_done := icmp(&l.b, .Eq, types.BOOL, cy, zero)
-	cond_br(&l.b, y_done, equal_bb, less_bb)
-
-	switch_block(&l.b, body_bb)
-	l.terminated = false
-	y_empty := icmp(&l.b, .Eq, types.BOOL, cy, zero)
-	cond_br(&l.b, y_empty, greater_bb, check_right_len)
-
-	switch_block(&l.b, check_right_len)
-	l.terminated = false
-	// Both remaining counts are nonzero: compare one element.
-	ex := load(&l.b, px, elem)
-	ey := load(&l.b, py, elem)
-	is_less := icmp(&l.b, .Ult, types.BOOL, ex, ey)
-	is_greater := icmp(&l.b, .Ugt, types.BOOL, ex, ey)
-	not_less := create_block(&l.b)
-	cond_br(&l.b, is_less, less_bb, not_less)
-	switch_block(&l.b, not_less)
-	l.terminated = false
-	cond_br(&l.b, is_greater, greater_bb, advance_bb)
-
-	switch_block(&l.b, advance_bb)
-	l.terminated = false
-	px_next := elem_ptr(&l.b, px, one, stride, 0, ptr_ty)
-	py_next := elem_ptr(&l.b, py, one, stride, 0, ptr_ty)
-	cx_next := binary(&l.b, .Sub, types.INT, cx, one)
-	cy_next := binary(&l.b, .Sub, types.INT, cy, one)
-	br(&l.b, header)
-	for v, idx in ([4]Value_ID{px, py, cx, cy}) {
-		inst := &l.fn.insts[int(l.fn.values[int(v)].inst)]
-		l.fn.operands[int(inst.args_start) + 1] = ([4]Value_ID{px_next, py_next, cx_next, cy_next})[idx]
-	}
-
-	switch_block(&l.b, less_bb)
-	l.terminated = false
-	br(&l.b, join_bb)
-	switch_block(&l.b, equal_bb)
-	l.terminated = false
-	br(&l.b, join_bb)
-	switch_block(&l.b, greater_bb)
-	l.terminated = false
-	br(&l.b, join_bb)
-	switch_block(&l.b, join_bb)
-	l.terminated = false
-	return phi(&l.b, types.BOOL, []Value_ID{less_v, eq_v, greater_v}, []Block_ID{less_bb, equal_bb, greater_bb})
-}
-
-// lower_string_eq lowers `a == b` / `a != b` on string values (2-word
-// {data, len}) to a byte-wise comparison loop: equal lengths, then every
-// element equal. Selected ops only (Elem_Ptr + Load of the element type).
-@(private)
-lower_string_eq :: proc(l: ^Lowerer, type_id: types.ID, x, y: Value_ID, want_eq: bool) -> Value_ID {
-	// A distinct string's elem_of is its 16-byte underlying type: resolve the
-	// distinct first so the stride is the character size.
-	str_ty := type_id
-	for types.is_distinct(l.tt, str_ty) {
-		str_ty = types.elem_of(l.tt, str_ty)
-	}
-	elem := types.elem_of(l.tt, str_ty)
-	stride := types.size_of(l.tt, elem)
-	ptr_ty := types.add_pointer(l.tt, elem)
-	len_x := pair_hi(&l.b, types.INT, x)
-	len_y := pair_hi(&l.b, types.INT, y)
-	data_x := pair_lo(&l.b, ptr_ty, x)
-	data_y := pair_lo(&l.b, ptr_ty, y)
-	len_eq := icmp(&l.b, .Eq, types.BOOL, len_x, len_y)
-
-	byte_pre_bb := create_block(&l.b)
-	body_bb := create_block(&l.b)
-	true_bb := create_block(&l.b)
-	false_bb := create_block(&l.b)
-	join_bb := create_block(&l.b)
-	pre_bb := l.b.current
-	// The loop constants live in the preheader: the phi must be the first
-	// instruction of the loop header block.
-	zero := const_int(&l.b, types.INT, 0)
-	one := const_int(&l.b, types.INT, 1)
-	one_b := const_int(&l.b, types.BOOL, 1)
-	zero_b := const_int(&l.b, types.BOOL, 0)
-	// Byte strings first compare 8 bytes at a time: a bitcast of the byte
-	// address to ^u64 is a plain (unaligned-safe on x86) word load, and the
-	// verifier only requires the pointee to match the result type. The byte
-	// loop below finishes the tail.
-	word := stride == 1
-	check_w_bb := byte_pre_bb
-	body_w_bb := Block_ID(0)
-	if word {
-		check_w_bb = create_block(&l.b)
-		body_w_bb = create_block(&l.b)
-	}
-	eight := const_int(&l.b, types.INT, 8)
-	u64_ptr := types.add_pointer(l.tt, types.U64)
-	cond_br(&l.b, len_eq, check_w_bb, false_bb)
-
-	init_val := zero
-	init_bb := pre_bb
-	if word {
-		switch_block(&l.b, check_w_bb)
-		l.terminated = false
-		iw := phi(&l.b, types.INT, []Value_ID{zero, zero}, []Block_ID{pre_bb, body_w_bb})
-		rem := binary(&l.b, .Sub, types.INT, len_x, iw)
-		can_word := icmp(&l.b, .Uge, types.BOOL, rem, eight)
-		cond_br(&l.b, can_word, body_w_bb, byte_pre_bb)
-
-		switch_block(&l.b, body_w_bb)
-		l.terminated = false
-		ax8 := elem_ptr(&l.b, data_x, iw, 1, 0, ptr_ty)
-		ay8 := elem_ptr(&l.b, data_y, iw, 1, 0, ptr_ty)
-		vx := load(&l.b, convert(&l.b, .Bitcast, u64_ptr, ax8), types.U64)
-		vy := load(&l.b, convert(&l.b, .Bitcast, u64_ptr, ay8), types.U64)
-		eq_w := icmp(&l.b, .Eq, types.BOOL, vx, vy)
-		iw_next := binary(&l.b, .Add, types.INT, iw, eight)
-		cond_br(&l.b, eq_w, check_w_bb, false_bb)
-		// The word phi's back-edge incoming is only known after the body.
-		iw_inst := &l.fn.insts[int(l.fn.values[int(iw)].inst)]
-		l.fn.operands[int(iw_inst.args_start) + 1] = iw_next
-		init_val = iw
-		init_bb = check_w_bb
-	}
-
-	switch_block(&l.b, byte_pre_bb)
-	l.terminated = false
-	i := phi(&l.b, types.INT, []Value_ID{init_val, zero}, []Block_ID{init_bb, body_bb})
-	done := icmp(&l.b, .Uge, types.BOOL, i, len_x)
-	cond_br(&l.b, done, true_bb, body_bb)
-
-	switch_block(&l.b, body_bb)
-	l.terminated = false
-	addr_x := elem_ptr(&l.b, data_x, i, stride, 0, ptr_ty)
-	addr_y := elem_ptr(&l.b, data_y, i, stride, 0, ptr_ty)
-	ex := load(&l.b, addr_x, elem)
-	ey := load(&l.b, addr_y, elem)
-	same := icmp(&l.b, .Eq, types.BOOL, ex, ey)
-	i_next := binary(&l.b, .Add, types.INT, i, one)
-	cond_br(&l.b, same, byte_pre_bb, false_bb)
-	// The loop phi's back-edge incoming is only known after the body: patch it.
-	i_inst := &l.fn.insts[int(l.fn.values[int(i)].inst)]
-	l.fn.operands[int(i_inst.args_start) + 1] = i_next
-
-	switch_block(&l.b, true_bb)
-	l.terminated = false
-	br(&l.b, join_bb)
-	switch_block(&l.b, false_bb)
-	l.terminated = false
-	br(&l.b, join_bb)
-	switch_block(&l.b, join_bb)
-	l.terminated = false
-	t_val := want_eq ? one_b : zero_b
-	f_val := want_eq ? zero_b : one_b
-	return phi(&l.b, types.BOOL, []Value_ID{t_val, f_val}, []Block_ID{true_bb, false_bb})
+	order := mem_cmp(&l.b, .Lex, stride,
+		pair_lo(&l.b, ptr_ty, x), pair_lo(&l.b, ptr_ty, y),
+		pair_hi(&l.b, types.INT, x), pair_hi(&l.b, types.INT, y))
+	eq := icmp(&l.b, .Eq, types.BOOL, order, const_int(&l.b, types.INT, 0))
+	return invert_bool_if(l, eq, !want_eq)
 }
 
 // lower_ternary lowers `cond ? a : b` into two blocks joined by a phi, so only
