@@ -9764,8 +9764,10 @@ emit_c32_mul_widened :: proc(p: ^Proc_Builder, ar, ai, br, bi, dst_disp: i32) {
 	emit_c32_widen_half_xmm(p, .RBP, -i32(prod_im1), .XMM1)
 	emit_complex_arith(e, .Sub, false, .XMM0, .XMM1)
 	emit_c32_narrow_xmm_to_rbp(p, .XMM0, dst_disp)
-	emit_c32_widen_half_xmm(p, .RBP, -i32(prod_re2), .XMM0)
-	emit_c32_widen_half_xmm(p, .RBP, -i32(prod_im2), .XMM1)
+	// im = z + w with z = ai*br first, matching the oracle's source
+	// order (the destination operand's NaN payload wins).
+	emit_c32_widen_half_xmm(p, .RBP, -i32(prod_im2), .XMM0)
+	emit_c32_widen_half_xmm(p, .RBP, -i32(prod_re2), .XMM1)
 	emit_complex_arith(e, .Add, false, .XMM0, .XMM1)
 	emit_c32_narrow_xmm_to_rbp(p, .XMM0, dst_disp + 2)
 }
@@ -11562,11 +11564,14 @@ emit_complex_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			movd_r32_xmm(e, .RAX, .XMM0)
 			emit_f32_to_f16_bits_rax(p)
 			mov_m16_r64(e, .RBP, -i32(res_tmp_m), .RAX)
-			// im = prod_re2 + prod_im2, narrowed to f16.
-			movzx_r64_m16(e, .RAX, .RBP, -i32(prod_re2))
+			// im = prod_im2 + prod_re2, narrowed to f16. The oracle's
+			// source order is `z + w` with z = ai*br first; with two NaN
+			// products the SSE add keeps the destination (z) payload, so
+			// the operand order is observable.
+			movzx_r64_m16(e, .RAX, .RBP, -i32(prod_im2))
 			emit_f16_to_f32_bits_rax(p)
 			movd_xmm_r32(e, .XMM0, .RAX)
-			movzx_r64_m16(e, .RAX, .RBP, -i32(prod_im2))
+			movzx_r64_m16(e, .RAX, .RBP, -i32(prod_re2))
 			emit_f16_to_f32_bits_rax(p)
 			movd_xmm_r32(e, .XMM1, .RAX)
 			emit_complex_arith(e, .Add, false, .XMM0, .XMM1)

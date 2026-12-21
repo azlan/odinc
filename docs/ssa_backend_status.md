@@ -9809,3 +9809,44 @@ read at runtime).
 **Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
 `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set): `odin test src/ir` 51/51 and
 `odin test src/backend/x64` 115/115.
+
+## M8.176 complex32 multiply NaN payload order; constant-scalar matrix quirk
+
+**Multiply NaN payloads.** The oracle's `lb_emit_arith` complex multiply
+(`src/llvm_backend_expr.cpp`, `is_type_complex`) is a fixed sequence of
+scalar f16 ops in source order: `x = ar*br`, `y = ai*bi`, `re = x - y`,
+`z = ai*br`, `w = ar*bi`, `im = z + w`. Each f16 op lowers to
+`__extendhfsf2` / `mulss|addss|subss` / `__truncsfhf2`, and SSE keeps the
+*destination* operand's payload when both operands are NaN. The direct
+emitter's complex32 mul computed the imaginary sum as `w + z`, so a pair
+whose two products are both NaN selected the wrong payload (real part and
+all four products were already ordered correctly). Fix: the imag sum uses
+`z` first in `emit_complex_binary` and `emit_c32_mul_widened`
+(`src/backend/x64/module_emit.odin`), and `lower_complex32_binary`
+computes `im_t2 + re_t2` (`src/ir/lower.odin`). Example: `(7e01,7e02) *
+(7e03,7e04)` is `0x7e027e01` in the oracle; it was `0x7e017e01`.
+
+Fuzz before/after (deterministic xorshift, NaN-heavy halves; direct vs
+oracle): scalar complex mul 6/1500 diverging before, 0/1500 after, and
+0/20000 on the extended run; 2x2 matrix set (matmul, hadamard, outer, +, -,
+neg) 0/400 and 0/3000 after (the earlier matrix fuzz had 47/576 before the
+narrowing fix and inherited the imag order). SSA matches the same oracle
+outputs on both corpora.
+
+**Constant-scalar x matrix.** With `K :: complex32(2); K*A` the oracle
+returns `diag(K)` and ignores `A` completely (also for `complex32(2)*A`,
+`K*B` with NaN entries, and `K*Z` for a zero matrix). The mechanism is
+`lb_const_value`'s scalar-to-matrix materialization
+(`llvm_backend_const.cpp`: the scalar goes on the diagonal and it
+`GB_ASSERT(row == column)`s), so a non-square matrix aborts the compiler.
+The same diag result appears for f16 and complex64 matrices; for f32 the
+oracle instead computes the diagonal-matrix product (a NaN off-diagonal
+contaminates the result: `2*[1,NaN;1,4]` is `[2,NaN;2,NaN]`, not the
+elementwise `[2,NaN;2,8]`), and a runtime scalar x matrix is elementwise in
+every type. odinc gives the elementwise product for a typed scalar and the
+diagonal-matrix product for a literal scalar, for all element types.
+
+Decision: NOT matched. It is a proven oracle bug (A ignored, non-square
+asserts, inconsistent with the oracle's own runtime-scalar and f32
+behaviour), and matching it would deliberately break a currently sane
+operation. The existing literal-scalar diagonal-product emulation is kept.

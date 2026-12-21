@@ -14112,25 +14112,20 @@ lower_complex32_div_scaled :: proc(l: ^Lowerer, ar, ai, br, bi: Value_ID) -> (re
 }
 
 // lower_complex32_binary computes a complex32 operation on the f16 halves
-// (M8.164), following the oracle's per-operation rounding - which the
-// direct emitter's emit_complex_binary f16 path matches for add/sub but
-// not for mul (see docs/ssa_backend_status.md):
+// (M8.164), following the oracle's per-operation rounding:
 //   add/sub: widen to f32 (exact), one f32 op, narrow back - a single
 //     operation either way, identical in both compilers.
-//   mul:     (ar*br - ai*bi, ar*bi + ai*br) with every product, sum and
-//     difference narrowed to f16 (the oracle's scalar f16 ops). The
-//     direct emitter instead keeps the products at f32 precision, so
-//     mul results diverge from the oracle when an intermediate product
-//     overflows f16 or loses low bits that later cancel.
+//   mul:     (ar*br - ai*bi, ai*br + ar*bi) with every product, sum and
+//     difference narrowed to f16 (the oracle's scalar f16 ops, in its
+//     source order - the sum's first operand is ai*br, which decides the
+//     NaN payload when both products are NaN).
 //   div:     the scaled quo_complex32 formula (M8.167, see
 //     lower_complex32_div_scaled) at f32 precision with one final
 //     narrowing - the direct emitter's f16 division path runs the same
 //     scaled arms.
 // The widening/narrowing IR ops select to the direct emitter's own
-// f16<->f32 bit helpers, so signed zeros, subnormals and
-// overflow-to-infinity match bit for bit (NaN payloads through a
-// competing-NaN operation follow each backend's operand order, the
-// pre-existing M8.164 commutation class).
+// f16<->f32 bit helpers, so signed zeros, subnormals, overflow-to-infinity
+// and competing-NaN payloads match bit for bit in both backends.
 @(private)
 lower_complex32_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: types.ID, x_in, y_in: Value_ID) -> Value_ID {
 	x := coerce_operand(l, x_in, operand_type)
@@ -14147,9 +14142,11 @@ lower_complex32_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type,
 		re_t := complex_component_op(l, .FMul, elem, ar16, br16)
 		im_t := complex_component_op(l, .FMul, elem, ai16, bi16)
 		re := complex_component_op(l, .FSub, elem, re_t, im_t)
-		re_t2 := complex_component_op(l, .FMul, elem, ar16, bi16)
 		im_t2 := complex_component_op(l, .FMul, elem, ai16, br16)
-		im := complex_component_op(l, .FAdd, elem, re_t2, im_t2)
+		re_t2 := complex_component_op(l, .FMul, elem, ar16, bi16)
+		// The oracle's source order is z + w with z = ai*br first; the
+		// destination operand's NaN payload wins when both are NaN.
+		im := complex_component_op(l, .FAdd, elem, im_t2, re_t2)
 		return complex_pack(l, type_id, re, im)
 	}
 	ar := convert(&l.b, .FPExt, types.F32, ar16)

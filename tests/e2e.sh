@@ -4694,6 +4694,98 @@ main :: proc() -> int {
 	return 42
 }'
 
+# complex32 multiply NaN payloads: the oracle lowers the operation to scalar
+# f16 ops in its source order (x=ar*br, y=ai*bi, re=x-y, z=ai*br, w=ar*bi,
+# im=z+w), and SSE keeps the destination operand's payload when both
+# operands are NaN. The imag sum used to be emitted as w+z, selecting the
+# wrong payload when both products are NaN; hadamard/matmul/outer inherit it.
+# Every pair below diverged before the operand order was mirrored.
+build_and_run complex32_nan_payload 42 'package main
+import "base:intrinsics"
+mkc :: proc(re, im: u16) -> complex32 { return transmute(complex32)(u32(re) | (u32(im) << 16)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+main :: proc() -> int {
+	pairs := [][3]u32{
+		{0x7e027e01, 0x7e047e03, 0x7e027e01},
+		{0xfde6849a, 0x7f092f13, 0xffe6ffe6},
+		{0x0245b395, 0x7c3b7db2, 0x7fb27fb2},
+		{0x17fa7eda, 0xfbdf7ca7, 0x7ea77eda},
+		{0x7c0b595f, 0xfd54f82d, 0x7e0b7e0b},
+		{0xff63fcd0, 0xf7aa0f29, 0xff63fed0},
+		{0x70c6ffbf, 0x136f7d80, 0x7f80ffbf},
+	}
+	for v, i in pairs {
+		if bits32(transmute(complex32)v[0] * transmute(complex32)v[1]) != v[2] {
+			return 1 + i
+		}
+	}
+	M1 : matrix[2,2]complex32
+	M1[0,0]=mkc(0x7e01,0x7e02); M1[0,1]=mkc(0x7d01,0x7d02); M1[1,0]=mkc(0x7c01,0x7c02); M1[1,1]=mkc(0x7b01,0x7b02)
+	M2 : matrix[2,2]complex32
+	M2[0,0]=mkc(0x7e03,0x7e04); M2[0,1]=mkc(0x7d03,0x7d04); M2[1,0]=mkc(0x7c03,0x7c04); M2[1,1]=mkc(0x7b03,0x7b04)
+	H := intrinsics.hadamard_product(M1, M2)
+	h_want := [4]u32{0x7e027e01, 0x7f027f01, 0x7e027e01, 0x7c00fe00}
+	for i in 0..<4 {
+		if bits32(H[i/2, i%2]) != h_want[i] { return 11 + i }
+	}
+	P := M1 * M2
+	p_want := [4]u32{0x7f027f01, 0x7f027f01, 0x7e037e03, 0x7e02fe00}
+	for i in 0..<4 {
+		if bits32(P[i/2, i%2]) != p_want[i] { return 21 + i }
+	}
+	v1 := [2]complex32{mkc(0x7e01,0x7e02), mkc(0x7d01,0x7d02)}
+	v2 := [2]complex32{mkc(0x7e03,0x7e04), mkc(0x7d03,0x7d04)}
+	O := intrinsics.outer_product(v1, v2)
+	o_want := [4]u32{0x7e027e01, 0x7e027e01, 0x7f027f01, 0x7f027f01}
+	for i in 0..<4 {
+		if bits32(O[i/2, i%2]) != o_want[i] { return 31 + i }
+	}
+	return 42
+}'
+
+build_and_run_ssa complex32_nan_payload_ssa 42 'package main
+import "base:intrinsics"
+mkc :: proc(re, im: u16) -> complex32 { return transmute(complex32)(u32(re) | (u32(im) << 16)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+main :: proc() -> int {
+	pairs := [][3]u32{
+		{0x7e027e01, 0x7e047e03, 0x7e027e01},
+		{0xfde6849a, 0x7f092f13, 0xffe6ffe6},
+		{0x0245b395, 0x7c3b7db2, 0x7fb27fb2},
+		{0x17fa7eda, 0xfbdf7ca7, 0x7ea77eda},
+		{0x7c0b595f, 0xfd54f82d, 0x7e0b7e0b},
+		{0xff63fcd0, 0xf7aa0f29, 0xff63fed0},
+		{0x70c6ffbf, 0x136f7d80, 0x7f80ffbf},
+	}
+	for v, i in pairs {
+		if bits32(transmute(complex32)v[0] * transmute(complex32)v[1]) != v[2] {
+			return 1 + i
+		}
+	}
+	M1 : matrix[2,2]complex32
+	M1[0,0]=mkc(0x7e01,0x7e02); M1[0,1]=mkc(0x7d01,0x7d02); M1[1,0]=mkc(0x7c01,0x7c02); M1[1,1]=mkc(0x7b01,0x7b02)
+	M2 : matrix[2,2]complex32
+	M2[0,0]=mkc(0x7e03,0x7e04); M2[0,1]=mkc(0x7d03,0x7d04); M2[1,0]=mkc(0x7c03,0x7c04); M2[1,1]=mkc(0x7b03,0x7b04)
+	H := intrinsics.hadamard_product(M1, M2)
+	h_want := [4]u32{0x7e027e01, 0x7f027f01, 0x7e027e01, 0x7c00fe00}
+	for i in 0..<4 {
+		if bits32(H[i/2, i%2]) != h_want[i] { return 11 + i }
+	}
+	P := M1 * M2
+	p_want := [4]u32{0x7f027f01, 0x7f027f01, 0x7e037e03, 0x7e02fe00}
+	for i in 0..<4 {
+		if bits32(P[i/2, i%2]) != p_want[i] { return 21 + i }
+	}
+	v1 := [2]complex32{mkc(0x7e01,0x7e02), mkc(0x7d01,0x7d02)}
+	v2 := [2]complex32{mkc(0x7e03,0x7e04), mkc(0x7d03,0x7d04)}
+	O := intrinsics.outer_product(v1, v2)
+	o_want := [4]u32{0x7e027e01, 0x7e027e01, 0x7f027f01, 0x7f027f01}
+	for i in 0..<4 {
+		if bits32(O[i/2, i%2]) != o_want[i] { return 31 + i }
+	}
+	return 42
+}'
+
 # Matrix-of-complex32 negation flips both f16 sign bits per element (direct
 # emitter; the SSA config falls back to it for this shape).
 build_and_run complex32_matrix_neg 42 'package main
