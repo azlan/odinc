@@ -10388,3 +10388,67 @@ cases `f32_matrix_neg`, `f16_matrix_neg`, `f64_matrix_neg`,
 **Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
 `ODINC_BIN` set, `ODIN_TEST_THREADS=2`): `odin test src/ir` 54/54 and
 `odin test src/backend/x64` 115/115.
+
+## M8.185 (tentative) OLS 25-byte leak: SSA string concat used the context allocator
+
+**Symptom.** The OLS test binary under `-backend:ssa` with
+`ODIN_TEST_FAIL_ON_BAD_MEMORY` reported `1 leak and 0 bad frees` for
+essentially every test. A single-test build
+(`ODIN_TEST_NAMES=tests.ast_assign_to_global_function`) reproduced it: SSA
+`< 25B/ 42.12MiB> (12139/12140)`, direct `(11161/11161)` clean. M8.178/179
+`ODINC_DEBUG_SSA_SKIP` bisection had converged on
+`__pkg48$get_completion_list`.
+
+**Locating the unpaired allocation.** Built the single-test binary with
+`ODINC_DEBUG_SYM_MAP`, then under gdb (ASLR off, so the leaked address is
+stable) watched the address the harness printed as leaked
+(`0x7FFFF6E33367`). Its first access came from
+`tracking_allocator_proc <- rollback_stack_allocator_proc <- rb_alloc_bytes`
+with the return chain through `__pkg48$get_completion_list +0xe20`.
+Correlating that code offset with `ODINC_DEBUG_SSA_DUMP_OFFSETS` put it on
+the indirect allocator call of `lower_string_concat`; the MIR size operand
+is `len(a)+len(b)+1` for the two `const_str`s `"get_completion_list"` and
+`" self"`, i.e. the OLS line `spall.trace(#procedure + " self", ...)`. The
+allocation is 25 bytes, unaligned, and never freed - OLS passes the
+temporary straight to `spall.trace`, which does not take ownership.
+
+**Root cause.** The backends disagreed on where concatenation buffers come
+from. The direct emitter (`emit_string_concat`) allocates them with
+`SYS_mmap` (anonymous, never unmapped; the OS reclaims them at exit), so the
+tracking allocator never sees them. `lower_string_concat` in the SSA
+lowering instead called the *context* allocator and returned the empty
+string on failure. In a test harness whose context allocator is a tracking
+allocator, every un-freed concatenation temporary is reported as a leak.
+The reference compiler does not have the problem either: it only permits
+concatenation of constant strings (it folds them at compile time), so the
+OLS expression is a static string there.
+
+**Fix** (`src/ir/lower.odin`, `lower_string_concat`): allocate with the same
+anonymous `mmap` the direct emitter uses, through the existing `Syscall` IR
+op (`mmap(NULL, len(a)+len(b)+1, PROT_READ|PROT_WRITE,
+MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)`), copy both operands, NUL-terminate and
+yield the `{data, len}` pair. No context is needed any more, so concatenation
+also lowers in contextless procedures.
+
+**Evidence** (flock-serialized, `ODINC_NO_CACHE=1`):
+
+- Single-test OLS repro, SSA after the fix:
+  `<        0B/  42.12MiB> <  41.85MiB> (12139/12139) :: tests.ast_assign_to_global_function`,
+  "The test was successful." Direct stays
+  `(11161/11161)` clean.
+- Full OLS SSA suite: 1113 tests in 13.8 s, 3 failed - the 2 known hover
+  failures plus `completion_insert_replace_with_additional_edits`
+  ("expected ok to be true"), which also fails with this fix reverted (a
+  pre-existing SSA completion divergence, not an allocator issue; direct
+  fails only the 2 hover tests). No memory failures remain.
+- A failing context allocator no longer empties `s + t`: a probe with a
+  `fail_alloc` context allocator still returns the full concatenation under
+  SSA (it returned `""` before), matching direct.
+- Regression in `src/ir/lower_test.odin`: PAIR case
+  `string_concat_allocator` - a concatenation of two parameters under a
+  failing context allocator must yield `"hello world"` (the SSA backend
+  returned the empty string before the fix).
+
+**Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
+`ODINC_BIN` set, `ODIN_TEST_THREADS=2`): `odin test src/ir` 54/54 and
+`odin test src/backend/x64` 115/115.
