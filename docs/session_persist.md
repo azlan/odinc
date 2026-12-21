@@ -49,8 +49,11 @@ One file per program identity under `<cache>/session/`:
   session written by different code.
 - **entry**: header (magic, version, slot key, import-graph fingerprint,
   main skeleton hash, type-table fingerprint, main proc count, program
-  shape counts) + identity block (per-main-proc body hashes, per-proc
-  checked-content hashes) + payload (the session export below).
+  shape counts, pre-load skeleton fingerprint) + identity block
+  (per-main-proc body hashes, per-proc checked-content hashes) + payload
+  (the session export below). Format v4 appends the pre-load fingerprint
+  at header offset 100; every earlier field keeps its offset and the
+  payload is unchanged from v3.
 
 The payload (`sema.session_export`) is, in order: the AST-proc mapping
 (`proc_index_of_apd`), the type table (`types.export_table` with generic
@@ -71,6 +74,22 @@ the pools get their reachable closure appended to the pools on export
 (pooled indices unchanged), so nothing is silently dropped.
 
 ## 3. Validation (why a stale binary is impossible)
+
+Before loading, the driver probes only the entry header and compares its
+pre-load fingerprint with one computed from a main-only, unrewritten parse
+of the current text (`preload_skeleton_fp`): the declaration skeleton
+(`hash_file_skeleton` over the parse's own counts), with procedure bodies
+excluded exactly as in the post-load skeleton. This gate can only retire
+a candidate - its mismatch means the post-load skeleton (the same hash
+over the rewritten parse) cannot match either, so interface pruning stays
+enabled for that build instead of being disabled by a merely existing
+entry file. It never enables a resume: every doubt (unreadable header,
+unparseable main, `#load` programs, directory entries) keeps the entry a
+candidate, and a header this compiler would certainly reject at load
+(old version, bad magic, wrong slot, truncated) is not a candidate at
+all. Body-only edits keep the fingerprint and still resume. The daemon
+refreshes the fingerprint from each served request's pre-rewrite parse,
+so const edits it serves are reflected in what it saves.
 
 Restore is all-or-nothing. `session_persist_import` checks, in order:
 
@@ -156,10 +175,18 @@ This exposed three latent format bugs, fixed along the way:
   byte-identical; the delta save's hand-mirrored payload walk agrees with the
   export it wrote, and a delta export that copies every record reproduces the
   full export byte for byte; recheck against the imported session works).
+  `driver.test_session_persist_probe` / `driver.test_preload_skeleton_fp`
+  pin the header classification (valid v4 vs certainly-rejected) and the
+  gate fingerprint's edit semantics (body edits keep it; signature, const
+  and import edits change it; unparseable mains yield none).
 - E2E (`tests/e2e.sh`): `session_resume_after_daemon_restart` (kill daemon,
-  edit, resume, binary identical to a fresh build),
+  edit, resume, binary identical to a fresh build; also asserts the
+  pre-load fingerprint matched),
   `session_corrupt_entry_recovers` (corrupted entry falls back to a full
-  check and still produces the right program).
+  check and still produces the right program),
+  `session_structural_edit_prunes` (a signature edit after a session save
+  is gated before loading: preload mismatch in the debug output, pruning
+  attempted, output identical to a clean build).
 - Corpus differential (seed -> kill daemon -> comment edit -> resume vs
   fresh reference, two rounds, byte + behavior comparison): **total** -
   49 suites byte-identical with resume accepted on both rounds,
@@ -168,6 +195,11 @@ This exposed three latent format bugs, fixed along the way:
   merged program).
 - Existing differentials still pass: `tools/incr_diff.py` (53/53) and
   `tools/emit_replay_diff.py` (subset).
+- `tools/incr_stream.py` (hello/bst): the `revert` step, which restores the
+  seed source after structural edits, went from a ~430-450 ms unpruned full
+  check to a ~5-11 ms image-cache hit, and the structural steps' binaries
+  now match clean builds byte for byte (previously layout-only
+  differences); `body_edit_resume` still resumes through the session.
 - Full suite: `TMPDIR=/var/tmp ODIN_ROOT=/home/server/code/Odin
   ODINC_NO_CACHE=1 ./tests/run.sh`.
 
