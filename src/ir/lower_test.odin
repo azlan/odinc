@@ -13135,6 +13135,138 @@ main :: proc() -> int {
 	return probe("hello", " world")
 }`,
 	},
+	{
+		// A result that is an aggregate with unaligned fields is MEMORY by
+		// the SysV rules even when it is 16 bytes or less: the caller must
+		// pass the hidden result pointer, exactly like the callee expects.
+		// IR lowering used to decide sret by size alone, so the SSA caller
+		// read a register result from a callee that wrote through the
+		// pointer (packed `{u8, f64}` is 9 bytes).
+		"sret_unaligned_return",
+		`package main
+Packed :: struct #packed { a: u8, b: f64 }
+mk_p :: #force_no_inline proc(x: u8) -> Packed { return Packed{a = x, b = 2.5} }
+take_p :: #force_no_inline proc(p: Packed) -> f64 { return p.b + f64(p.a) }
+main :: proc() -> int {
+	p := mk_p(7)
+	if p.a != 7 || p.b != 2.5 { return 1 }
+	if take_p(p) != 9.5 { return 2 }
+	return 42
+}`,
+	},
+	{
+		// A matrix conversion between layouts must move every element to its
+		// logical position: the storage order changes while the size stays
+		// the same, so a plain aggregate retag would transpose the result.
+		"matrix_layout_conversion",
+		`package main
+RM :: #row_major matrix[2,2]f32
+CM :: matrix[2,2]f32
+main :: proc() -> int {
+	m := RM{1, 2, 3, 4} // logical [[1,2],[3,4]]
+	c := CM(m)
+	if c[0,1] != 2 || c[1,0] != 3 { return 1 }
+	back := RM(c)
+	if back[0,1] != 2 || back[1,0] != 3 { return 2 }
+	return 42
+}`,
+	},
+	{
+		// simd_select selects a whole lane on any non-zero mask lane, but the
+		// packed SSA select is a bitwise blend: a mask lane that is not all
+		// ones (a b32 `true` is 1, an integer mask may be 7) must be
+		// canonicalized first or bits of both operands are mixed.
+		"simd_select_mask",
+		`package main
+import "base:intrinsics"
+main :: proc() -> int {
+	im: #simd[4]i32 = {7, 0, -1, 0}
+	fx: #simd[4]f32 = {1.5, 2.5, 3.5, 4.5}
+	fy: #simd[4]f32 = {-1, -2, -3, -4}
+	if transmute([4]f32)intrinsics.simd_select(im, fx, fy) != ([4]f32{1.5, -2, 3.5, -4}) { return 1 }
+	bm: #simd[4]b32 = {false, true, true, false}
+	xi: #simd[4]i32 = {10, 20, 30, 40}
+	yi: #simd[4]i32 = {1, 2, 3, 4}
+	if transmute([4]i32)intrinsics.simd_select(bm, xi, yi) != ([4]i32{1, 20, 30, 4}) { return 2 }
+	return 42
+}`,
+	},
+	{
+		// Parallel assignment snapshots every right-hand side before any
+		// store: an `any` target boxes a copy (not the source's address) and
+		// a map value keeps the value from before a later right-hand side
+		// mutates its source.
+		"multi_assign_rhs_snapshot",
+		`package main
+S :: struct { tag: int }
+bump :: #force_no_inline proc(s: ^S) -> S { s.tag += 100; return s^ }
+main :: proc() -> int {
+	a := S{tag = 1}
+	b := S{tag = 2}
+	v: any
+	v, a = a, b
+	if (^S)(v.data).tag != 1 { return 1 }
+	if a.tag != 2 { return 2 }
+	c := S{tag = 5}
+	m := make(map[int]S)
+	defer delete(m)
+	m[0], _ = c, bump(&c)
+	if m[0].tag != 5 { return 3 }
+	if c.tag != 105 { return 4 }
+	return 42
+}`,
+	},
+	{
+		// A runtime type id indexes the dense type table; an unknown id (or
+		// one past the table) must fall back to type_table[0], not read out
+		// of bounds. type_info_of(int) makes the table non-empty.
+		"type_info_dynamic_range",
+		`package main
+import "base:runtime"
+main :: proc() -> int {
+	if type_info_of(int) == nil { return 1 }
+	if len(runtime.type_table) == 0 { return 2 }
+	unknown := runtime.__type_info_of(transmute(typeid)u64(0x0123_4567_89ab_cdef))
+	if unknown != runtime.type_table[0] { return 3 }
+	if unknown.variant != nil { return 4 }
+	return 42
+}`,
+	},
+	{
+		// Identical string literals are merged: the byte representation of a
+		// @(static) union and of a local one must match (the SSA rodata path
+		// used to emit a second copy of the literal).
+		"static_union_string_literal",
+		`package main
+VSS :: union { string, int }
+main :: proc() -> int {
+	@(static) s_str: VSS = "xy"
+	s: VSS = "xy"
+	a, a_ok := s_str.(string)
+	b, b_ok := s.(string)
+	if !a_ok || !b_ok || a != b { return 1 }
+	if transmute([size_of(VSS)]u8)s_str != transmute([size_of(VSS)]u8)s { return 2 }
+	return 42
+}`,
+	},
+	{
+		// The global-init frame runs once at startup, so a literal backing
+		// array stored into a global map must not live on that frame: the
+		// SSA backend declines this procedure and the direct emitter's
+		// static allocation keeps the slice alive.
+		"global_map_slice_value",
+		`#+feature dynamic-literals
+package main
+M: map[string][]string = {
+	"ff" = []string{"fmt"},
+}
+main :: proc() -> int {
+	v, ok := M["ff"]
+	if !ok || len(v) != 1 { return 1 }
+	if v[0] != "fmt" { return 2 }
+	return 42
+}`,
+	},
 }
 
 // PAIR_SSA_ONLY lists PAIR cases whose direct-emitter reference is
