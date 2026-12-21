@@ -12187,6 +12187,11 @@ Checker :: struct {
 	template_scan: ^Template_Scan_State,
 	group_by_name: map[string]int,
 	group_by_base: map[string]int,
+	// Last '$' segment of every runtime builtin wrapper group name -> first
+	// group with it (see builtin_group_for_name), and how many groups it
+	// covers so later appends stay indexed.
+	builtin_group_last:       map[string]int,
+	builtin_group_last_count: int,
 	program: ^checked.Program,
 	procedure: ^checked.Procedure,
 	procedure_index: int,
@@ -12241,6 +12246,13 @@ Checker :: struct {
 	// Exact (template, bounds, int/string bounds) -> instantiation index.
 	inst_index: map[string]int,
 	inst_key: [dynamic]u8,
+	// Per-(template decl, caller file) candidate lists for
+	// check_nested_poly_redecls_for_decl. Shared by Checker copies.
+	poly_redecl_cache: map[Poly_Redecl_Key][]int,
+	// Per-template ownership and when-group dependency closures for
+	// resolve_nested_consts_for_instantiation, which runs twice per
+	// instantiation with the same decl. Shared by Checker copies.
+	nested_dep_cache: map[^ast.Proc]Nested_Dep_Info,
 	// Local constant declaration markers (nested_kind 1) visited by the
 	// body currently being checked, in visit order. They are forced
 	// (resolved with real diagnostics) at the enclosing block/body end so
@@ -12966,26 +12978,60 @@ is_plain_core_intrinsic_name :: proc(name: string) -> bool {
 	return name == "append" || name == "pop" || name == "clear" || name == "len" || name == "cap" || name == "make" || name == "make_slice" || name == "new" || name == "delete" || name == "free"
 }
 
+// proc_group_user_direct reports whether `name` directly names a non-wrapper
+// procedure or template: a builtin wrapper group must then not capture it.
+// Only needed when a builtin wrapper group is actually in play, so callers
+// keep it behind that check instead of paying two name lookups per call.
+@(private)
+proc_group_user_direct :: proc(c: ^Checker, name: string) -> bool {
+	caller_imported_plain := c.procedure != nil && proc_name_is_imported(c.procedure.name) && is_plain_core_intrinsic_name(name)
+	if caller_imported_plain {
+		return false
+	}
+	if pi_ud := find_proc(c.program, name); pi_ud >= 0 && !c.program.procs[pi_ud].is_builtin_wrapper {
+		return true
+	}
+	if c.templates != nil {
+		if ti_ud := find_generic_template(c, name); ti_ud >= 0 && !c.templates^[ti_ud].decl.is_builtin_wrapper {
+			return true
+		}
+	}
+	return false
+}
+
+// builtin_group_for_name returns the first runtime builtin wrapper group whose
+// name matches the unqualified `name` (its last '$' segment, i.e. the
+// same_base_name predicate), via the maintained index instead of a scan over
+// every group. Groups appended after the index was built are indexed on
+// demand.
+@(private)
+builtin_group_for_name :: proc(c: ^Checker, name: string) -> int {
+	if c.builtin_group_last == nil {
+		return -1
+	}
+	for c.builtin_group_last_count < len(c.proc_groups^) {
+		g := &c.proc_groups^[c.builtin_group_last_count]
+		if g.is_builtin_wrapper {
+			if _, exists := c.builtin_group_last[call_base_name(g.name)]; !exists {
+				c.builtin_group_last[call_base_name(g.name)] = c.builtin_group_last_count
+			}
+		}
+		c.builtin_group_last_count += 1
+	}
+	if gi, ok := c.builtin_group_last[name]; ok {
+		return gi
+	}
+	return -1
+}
+
 @(private)
 find_proc_group_index :: proc(c: ^Checker, name: string, has_dollar: bool) -> int #no_bounds_check {
 	if c.proc_groups == nil {
 		return -1
 	}
-	caller_imported_plain := c.procedure != nil && proc_name_is_imported(c.procedure.name) && is_plain_core_intrinsic_name(name)
-	user_direct := false
-	if !caller_imported_plain {
-		if pi_ud := find_proc(c.program, name); pi_ud >= 0 && !c.program.procs[pi_ud].is_builtin_wrapper {
-			user_direct = true
-		}
-		if !user_direct {
-			if ti_ud := find_generic_template(c, name); ti_ud >= 0 && !c.templates^[ti_ud].decl.is_builtin_wrapper {
-				user_direct = true
-			}
-		}
-	}
 	if c.group_by_name != nil {
 		if idx, ok := c.group_by_name[name]; ok {
-			if c.proc_groups^[idx].is_builtin_wrapper && user_direct {
+			if c.proc_groups^[idx].is_builtin_wrapper && proc_group_user_direct(c, name) {
 				return -1
 			}
 			return idx
@@ -12996,9 +13042,18 @@ find_proc_group_index :: proc(c: ^Checker, name: string, has_dollar: bool) -> in
 		// Unqualified names may refer to a runtime builtin wrapper proc group
 		// (e.g. append/delete). Do not match unrelated user package groups that
 		// happen to share a base name.
+		if !has_dollar_name(name) {
+			if gi := builtin_group_for_name(c, name); gi >= 0 {
+				if proc_group_user_direct(c, name) { return -1 }
+				return gi
+			}
+			return -1
+		}
+		// A '$'-bearing name with has_dollar false (a caller that knows the
+		// name is plain): keep the exact segment scan.
 		for &g, gi in c.proc_groups^ {
 			if g.is_builtin_wrapper && same_base_name(g.name, name) {
-				if user_direct { return -1 }
+				if proc_group_user_direct(c, name) { return -1 }
 				return gi
 			}
 		}
@@ -13006,7 +13061,7 @@ find_proc_group_index :: proc(c: ^Checker, name: string, has_dollar: bool) -> in
 	}
 	for &g, gi in c.proc_groups^ {
 		if g.name == name || (!has_dollar && g.is_builtin_wrapper && same_base_name(g.name, name)) {
-			if g.is_builtin_wrapper && user_direct { return -1 }
+			if g.is_builtin_wrapper && proc_group_user_direct(c, name) { return -1 }
 			return gi
 		}
 	}
@@ -14389,6 +14444,19 @@ resolve_when_nested_value :: proc(c: ^Checker, gname: string, decl: ^ast.Const_D
 @(private)
 Nested_Resolve_Mode :: enum u8 { All, Without_Group_Deps, Only_Group_Deps }
 
+// Cached per-template inputs of resolve_nested_consts_for_instantiation: the
+// nested const entries this template owns and the transitive set of names that
+// cannot resolve before when-group activation. Both depend only on the decl,
+// the const entry list and the registered group names - never on the
+// substitutions - so every instantiation of a template reuses them.
+@(private)
+Nested_Dep_Info :: struct {
+	group_count: int,
+	entries_len: int,
+	owned:       []int,
+	group_dep:   map[string]bool,
+}
+
 // expr_references_names reports whether any identifier in `e` is a key of
 // `names`.
 @(private)
@@ -14433,46 +14501,61 @@ resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc, mo
 	// (a core:strconv instantiation used to own this file's local constants
 	// whenever their offsets happened to fall in its range, re-evaluating
 	// whole constant chains exponentially).
-	owned := make([dynamic]int, 0, 16)
-	defer delete(owned)
-	for ei_own in c.nested_plain_entries {
-		if ei_own < len(entry_pkgs) && !pkg_visible(decl_pkg, entry_pkgs[ei_own]) {
-			continue
+	groups := c.const_env.when_nested_groups
+	info: Nested_Dep_Info
+	have_info := false
+	if c.nested_dep_cache != nil {
+		if v, ok := c.nested_dep_cache[decl]; ok && v.group_count == len(groups) && v.entries_len == len(c.nested_plain_entries) {
+			info = v
+			have_info = true
 		}
-		cd_own := c.const_env.entries[ei_own].decl
-		if cd_own.source_id != 0 && decl.source_id != 0 && cd_own.source_id != decl.source_id {
-			continue
-		}
-		if decl.end_pos > decl.pos && (cd_own.pos < decl.pos || cd_own.pos >= decl.end_pos) {
-			continue
-		}
-		append_fast(&owned, ei_own)
 	}
+	if !have_info {
+		owned_b := make([dynamic]int, 0, 16)
+		for ei_own in c.nested_plain_entries {
+			if ei_own < len(entry_pkgs) && !pkg_visible(decl_pkg, entry_pkgs[ei_own]) {
+				continue
+			}
+			cd_own := c.const_env.entries[ei_own].decl
+			if cd_own.source_id != 0 && decl.source_id != 0 && cd_own.source_id != decl.source_id {
+				continue
+			}
+			if decl.end_pos > decl.pos && (cd_own.pos < decl.pos || cd_own.pos >= decl.end_pos) {
+				continue
+			}
+			append_fast(&owned_b, ei_own)
+		}
 
-	// Names that cannot be resolved before the when groups are activated: a
-	// group member itself, or anything transitively derived from one
-	// (`MSIZE1 :: MSIZE+1`, `ESIZE :: FSIZE-MSIZE1`). The first resolve pass
-	// only handles the rest, the second runs after activation.
-	group_dep := make(map[string]bool, len(c.const_env.when_nested_groups))
-	defer delete(group_dep)
-	for &grp_gn in c.const_env.when_nested_groups {
-		group_dep[grp_gn.gname] = true
-	}
-	if mode != .All {
+		// Names that cannot be resolved before the when groups are activated: a
+		// group member itself, or anything transitively derived from one
+		// (`MSIZE1 :: MSIZE+1`, `ESIZE :: FSIZE-MSIZE1`). The first resolve pass
+		// only handles the rest, the second runs after activation.
+		// Seeded with every group name: ask for headroom so the seeding
+		// does not trip a growth rehash of the whole map.
+		group_dep_b := make(map[string]bool, len(groups) + len(groups)/2 + 8)
+		for &grp_gn in groups {
+			group_dep_b[grp_gn.gname] = true
+		}
 		for changed := true; changed; {
 			changed = false
-			for ei_dep in owned {
+			for ei_dep in owned_b {
 				cd_dep := c.const_env.entries[ei_dep].decl
-				if group_dep[cd_dep.name] || cd_dep.expr == nil {
+				if group_dep_b[cd_dep.name] || cd_dep.expr == nil {
 					continue
 				}
-				if expr_references_names(cd_dep.expr, group_dep) {
-					group_dep[cd_dep.name] = true
+				if expr_references_names(cd_dep.expr, group_dep_b) {
+					group_dep_b[cd_dep.name] = true
 					changed = true
 				}
 			}
 		}
+		info = Nested_Dep_Info{group_count = len(groups), entries_len = len(c.nested_plain_entries), owned = owned_b[:], group_dep = group_dep_b}
+		if c.nested_dep_cache != nil {
+			c.nested_dep_cache[decl] = info
+		}
 	}
+	owned := info.owned
+	group_dep := info.group_dep
 	for ei_nc in owned {
 		entry_nc := &c.const_env.entries[ei_nc]
 		if entry_nc.decl.expr != nil && entry_nc.decl.expr.kind == .Int_Literal && entry_nc.decl.expr.type_expr != nil {
@@ -21553,37 +21636,68 @@ proc_default_param_refs_validate :: proc(diags: ^diag.List, apd: ^ast.Proc) -> b
 	return found
 }
 
+// Key of the per-(template decl, caller file, file proc count) nested-proc
+// candidate cache: check_nested_poly_redecls_for_decl scans the whole file
+// proc list on every instantiation, although the candidates only depend on
+// these. The proc count is part of the key because lazy body parsing appends
+// hoisted nested procedures to the file list while bodies are checked.
+@(private)
+Poly_Redecl_Key :: struct {
+	decl:      ^ast.Proc,
+	file:      ^ast.File,
+	procs_len: int,
+}
+
 @(private)
 check_nested_poly_redecls_for_decl :: proc(c: ^Checker, decl: ^ast.Proc) {
 	file := c.ast_file
 	if file == nil || decl == nil {
 		return
 	}
-	decl_index := -1
-	for &p, i in file.procs {
-		if &p == decl {
-			decl_index = i
-			break
+	key := Poly_Redecl_Key{decl = decl, file = file, procs_len = len(file.procs)}
+	cands: []int
+	have_cands := false
+	if c.poly_redecl_cache != nil {
+		if v, ok := c.poly_redecl_cache[key]; ok {
+			cands = v
+			have_cands = true
 		}
 	}
-	if decl_index < 0 {
-		return
+	if !have_cands {
+		list := make([dynamic]int, 0, 4)
+		decl_index := -1
+		for &p, i in file.procs {
+			if &p == decl {
+				decl_index = i
+				break
+			}
+		}
+		if decl_index >= 0 {
+			for &apd, ai in file.procs {
+				if ai == decl_index || apd.parent_proc_name == "" {
+					continue
+				}
+				if apd.source_id != 0 && decl.source_id != 0 && apd.source_id != decl.source_id {
+					continue
+				}
+				if apd.pos < decl.pos || apd.pos >= decl.end_pos {
+					continue
+				}
+				append_fast(&list, ai)
+			}
+		}
+		cands = list[:]
+		if c.poly_redecl_cache != nil {
+			c.poly_redecl_cache[key] = cands
+		}
 	}
-	for &apd, ai in file.procs {
-		if ai == decl_index || apd.parent_proc_name == "" {
-			continue
-		}
-		if apd.source_id != 0 && decl.source_id != 0 && apd.source_id != decl.source_id {
-			continue
-		}
-		if apd.pos < decl.pos || apd.pos >= decl.end_pos {
-			continue
-		}
+	for ai in cands {
+		apd := &file.procs[ai]
 		apd_has_poly := len(apd.poly_names) > 0 || len(apd.enclosing_poly_names) > 0
-		if len(apd.poly_names) > 0 && proc_check_poly_redecl(c.diags, &apd) {
+		if len(apd.poly_names) > 0 && proc_check_poly_redecl(c.diags, apd) {
 			c.ok = false
 		}
-		if len(apd.poly_names) > 0 && proc_poly_order_validate(c.diags, &apd, &c.program.types, c.const_env, file) {
+		if len(apd.poly_names) > 0 && proc_poly_order_validate(c.diags, apd, &c.program.types, c.const_env, file) {
 			c.ok = false
 		}
 		if apd_has_poly {
@@ -21591,10 +21705,10 @@ check_nested_poly_redecls_for_decl :: proc(c: ^Checker, decl: ^ast.Proc) {
 				// Anonymous procedure literals can never declare polymorphic
 				// parameters: a named `$T: typeid` parameter is unspecialized,
 				// and a written `$T` in the signature is not a type.
-				if proc_declares_poly_params(&apd) {
+				if proc_declares_poly_params(apd) {
 					diag.add(c.diags, apd.pos, "Unspecialized polymorphic procedure literal")
 					c.ok = false
-				} else if proc_literal_written_poly_validate(c.diags, &apd) {
+				} else if proc_literal_written_poly_validate(c.diags, apd) {
 					c.ok = false
 				}
 			} else if len(apd.poly_names) > 0 {
@@ -21608,11 +21722,11 @@ check_nested_poly_redecls_for_decl :: proc(c: ^Checker, decl: ^ast.Proc) {
 				}
 			}
 		}
-		if proc_has_default_expr(&apd) {
-			if proc_defaults_written_poly_validate(c.diags, &apd) {
+		if proc_has_default_expr(apd) {
+			if proc_defaults_written_poly_validate(c.diags, apd) {
 				c.ok = false
 			}
-			if proc_default_param_refs_validate(c.diags, &apd) {
+			if proc_default_param_refs_validate(c.diags, apd) {
 				c.ok = false
 			}
 		}
@@ -51701,6 +51815,9 @@ types.add_alias(&program.types, cd.name, tid)
 	defer check_const_env = saved_check_env
 	c.group_by_name = make(map[string]int, len(proc_groups))
 	c.group_by_base = make(map[string]int, len(proc_groups))
+	c.builtin_group_last = make(map[string]int, 16)
+	c.poly_redecl_cache = make(map[Poly_Redecl_Key][]int, 64)
+	c.nested_dep_cache = make(map[^ast.Proc]Nested_Dep_Info, 128)
 	for &g_ix, gi_ix in proc_groups {
 		c.group_by_name[g_ix.name] = gi_ix
 		base_g_ix := call_base_name(g_ix.name)
@@ -52140,6 +52257,13 @@ types.add_alias(&program.types, cd.name, tid)
 	if c.group_by_base != nil { delete(c.group_by_base) }
 	if c.inst_index != nil { delete(c.inst_index) }
 	delete(c.inst_key)
+	if c.poly_redecl_cache != nil { delete(c.poly_redecl_cache) }
+	if c.nested_dep_cache != nil {
+		for _, v in c.nested_dep_cache {
+			delete(v.group_dep)
+		}
+		delete(c.nested_dep_cache)
+	}
 	if tmp_c.template_index != nil { delete(tmp_c.template_index) }
 	if tmp_c.template_by_base != nil { delete(tmp_c.template_by_base) }
 	destroy_template_scan_indexes(&tmp_c)
@@ -52272,9 +52396,20 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 		if c.inst_index != nil { delete(c.inst_index) }
 		delete(c.inst_key)
 		delete(c.alias_templates)
-	}
+		if c.poly_redecl_cache != nil { delete(c.poly_redecl_cache) }
+		if c.builtin_group_last != nil { delete(c.builtin_group_last) }
+		if c.nested_dep_cache != nil {
+			for _, v in c.nested_dep_cache {
+				delete(v.group_dep)
+			}
+			delete(c.nested_dep_cache)
+		}
+		}
+	c.poly_redecl_cache = make(map[Poly_Redecl_Key][]int, 64)
 	c.group_by_name = make(map[string]int, len(s.proc_groups))
 	c.group_by_base = make(map[string]int, len(s.proc_groups))
+	c.builtin_group_last = make(map[string]int, 16)
+	c.nested_dep_cache = make(map[^ast.Proc]Nested_Dep_Info, 128)
 	for &g_ix, gi_ix in s.proc_groups {
 		c.group_by_name[g_ix.name] = gi_ix
 		base_g_ix := call_base_name(g_ix.name)
