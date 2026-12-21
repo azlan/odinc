@@ -830,9 +830,15 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 				if loc.word_reg[w] < 0 {
 					continue
 				}
-				src := m_gp(ARG_REGS[loc.word_reg[w]])
+				// The GP index is only evaluated for integer words: a float
+				// word's register number is an XMM index, which runs past
+				// the end of ARG_REGS (any complex/float aggregate in the
+				// 7th or 8th XMM slot crashed here).
+				src: M_Operand
 				if loc.word_is_float[w] {
 					src = m_xmm(Xmm(u8(loc.word_reg[w])))
+				} else {
+					src = m_gp(ARG_REGS[loc.word_reg[w]])
 				}
 				append(&moves, M_Move{dst = loc_operand(vl, w), src = src, type_id = type_id})
 			}
@@ -868,7 +874,28 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 			}
 			continue
 		}
-		if sp.kind == .F32 {
+		if sp.kind == .Complex64 {
+			// A stack-passed packed complex word rides an XMM register
+			// like a float (complex32 at 4 bytes, complex64 at 8): load
+			// it through XMM0 at its own width instead of the generic
+			// GP path, which stored through a bogus displacement for
+			// XMM destinations.
+			if sp.loc.size <= 4 {
+				movss_xmm_m32(e, .XMM0, base, disp)
+				if sp.dst.kind == .XMM {
+					movss_xmm_xmm(e, Xmm(u8(sp.dst.id)), .XMM0)
+				} else {
+					movss_m32_xmm(e, .RBP, -sp.dst.disp, .XMM0)
+				}
+			} else {
+				movsd_xmm_m64(e, .XMM0, base, disp)
+				if sp.dst.kind == .XMM {
+					movsd_xmm_xmm(e, Xmm(u8(sp.dst.id)), .XMM0)
+				} else {
+					movsd_m64_xmm(e, .RBP, -sp.dst.disp, .XMM0)
+				}
+			}
+		} else if sp.kind == .F32 {
 			movss_xmm_m32(e, .XMM0, base, disp)
 			if sp.dst.kind == .XMM {
 				movss_xmm_xmm(e, Xmm(u8(sp.dst.id)), .XMM0)
