@@ -677,7 +677,12 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		bits: u64
-		if sel_kind(s, inst.type) == .F32 {
+		if sel_kind(s, inst.type) == .F32 || (sel_kind(s, inst.type) == .Complex64 && types.size_of(s.tt, inst.type) <= 4) {
+			// A 4-byte float-class constant (f32, or complex32) is stored
+			// widened to f64: the packed word is the f32 bit pattern, not
+			// the low half of the f64 bits (which is zero for a widened
+			// f32). Materializing the f64 bits made every constant
+			// complex32 argument arrive as zero (M8.166).
 			bits = u64(transmute(u32)f32(inst.float_value))
 		} else {
 			bits = transmute(u64)inst.float_value

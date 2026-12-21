@@ -394,7 +394,14 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		}
 		return Reg{class = cls, i = inst.int_value}, true
 	case .Const_Float:
-		return Reg{class = .Float, f = inst.float_value}, true
+		r := Reg{class = .Float, f = inst.float_value}
+		if kind == .Complex64 {
+			// A packed complex word travels in the integer field (see
+			// .Bitcast below): recover it from the stored float - the
+			// f32 pattern at 4 bytes (complex32), the f64 bits at 8.
+			r.i = types.size_of(tt, inst.type) <= 4 ? u64(transmute(u32)f32(inst.float_value)) : transmute(u64)inst.float_value
+		}
+		return r, true
 	case .Const_Str:
 		return interp_const_str(it, inst), true
 	case .Undef:

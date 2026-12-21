@@ -240,6 +240,36 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// Constant complex32 arguments (M8.166): a folded 4-byte
+		// Float-class constant is stored widened to f64, and its
+		// materialization took the low half of the f64 bits (zero), so
+		// register- and stack-passed constant complex32 arguments
+		// arrived as zero in the callee. f16/complex64 controls ride
+		// the integer/8-byte constant paths and were already correct.
+		"complex32_const_arg",
+		`package main
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+id32 :: #force_no_inline proc(c: complex32) -> complex32 { return c }
+many32 :: #force_no_inline proc(a0, a1, a2, a3, a4, a5, a6, a7, a8: complex32) -> complex32 { return a8 }
+id16 :: #force_no_inline proc(h: f16) -> f16 { return h }
+id64 :: #force_no_inline proc(c: complex64) -> complex64 { return c }
+main :: proc() -> int {
+	a := mk32(0x3c00, 0x4000) // (2, 1)
+	b := mk32(0xbc00, 0x4000) // (2, -1)
+	z: complex32 = transmute(complex32)u32(0)
+	if bits32(id32(a)) != 0x3c004000 { return 1 }
+	if bits32(id32(a + b)) != 0x00004400 { return 2 }
+	if bits32(many32(z, z, z, z, z, z, z, z, a)) != 0x3c004000 { return 3 }
+	if transmute(u16)id16(f16(1.5)) != 0x3e00 { return 4 }
+	c64: complex64 = transmute(complex64)u64(0x3f8000003f800000)
+	if transmute(u64)id64(c64) != 0x3f8000003f800000 { return 5 }
+	if bits32(id32(mk32(0x7c01, 0x0001))) != 0x7c010001 { return 6 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// Scalar sqrt: the builtin sqrt lowers to the Sqrt IR op (through a
 		// parameter, so constant folding cannot bypass it); an int operand
 		// converts to f64 first, and sqrt of a negative is NaN.
@@ -9766,6 +9796,40 @@ probe :: #force_no_inline proc() -> int {
 	C32 :: distinct complex32
 	d := C32(a)
 	if bits32(complex32(d + d)) != 0x40004400 { return 13 }
+	return 0
+}
+
+main :: proc() -> int {
+	if r := probe(); r != 0 { return r }
+	return 42
+}`,
+	},
+	{
+		// Constant complex32 arguments (M8.166): the compiled
+		// counterpart of the INTERP complex32_const_arg case. The
+		// probe is #force_no_inline so the caller itself is
+		// SSA-emitted in the SSA configurations; direct agrees on
+		// every shape here (no negation, no mul narrowing).
+		"complex32_const_arg_pair",
+		`package main
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+id32 :: #force_no_inline proc(c: complex32) -> complex32 { return c }
+many32 :: #force_no_inline proc(a0, a1, a2, a3, a4, a5, a6, a7, a8: complex32) -> complex32 { return a8 }
+id16 :: #force_no_inline proc(h: f16) -> f16 { return h }
+id64 :: #force_no_inline proc(c: complex64) -> complex64 { return c }
+
+probe :: #force_no_inline proc() -> int {
+	a := mk32(0x3c00, 0x4000) // (2, 1)
+	b := mk32(0xbc00, 0x4000) // (2, -1)
+	z: complex32 = transmute(complex32)u32(0)
+	if bits32(id32(a)) != 0x3c004000 { return 1 }
+	if bits32(id32(a + b)) != 0x00004400 { return 2 }
+	if bits32(many32(z, z, z, z, z, z, z, z, a)) != 0x3c004000 { return 3 }
+	if transmute(u16)id16(f16(1.5)) != 0x3e00 { return 4 }
+	c64: complex64 = transmute(complex64)u64(0x3f8000003f800000)
+	if transmute(u64)id64(c64) != 0x3f8000003f800000 { return 5 }
+	if bits32(id32(mk32(0x7c01, 0x0001))) != 0x7c010001 { return 6 }
 	return 0
 }
 
