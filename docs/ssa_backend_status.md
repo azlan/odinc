@@ -24,7 +24,11 @@ chain's fixed point confirms the sort-network miscompile is gone), fixed the
 appended) and stopped SSA `free` from clearing the caller's header.
 Afterwards the rest of the lowering was swept against the strict IR verifier:
 the e2e suite, bst and the whole SSA self-host build now report zero verifier
-failures (see the M8.63 evidence). No verifier rule was weakened.
+failures (see the M8.63 evidence). No verifier rule was weakened. M8.127
+nil-checks the dynamic header in both backends' append/clear lowering, so
+`append(&m[k], v)` / `clear(&m[k])` on a missing key (a nil address, no
+insert) and through a nil `^[dynamic]T` are no-ops like the runtime
+procedures, instead of segfaulting (see the M8.127 evidence).
 Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
@@ -608,6 +612,48 @@ first) operand into the instruction's memory form; the fold count is reported
 as `folded reload(s)`.
 
 ## Evidence
+
+### M8.127 evidence
+
+**Nil dynamic headers in append/clear (the `&m[k]` missing-key crash).**
+
+`&m[k]` for a missing key is nil and does not insert (the reference's
+map-address get-ptr; the inserting forms are the assignment stores
+`m[k] = v` / `m[k] += v`, which already worked). The runtime
+`append_elem`/`_append_elems`, `_append_soa_elems` and `clear_*`
+procedures all nil-check their array pointer, so `append(&m[k], v)` and
+`clear(&m[k])` with k absent - and the same forms through a nil
+`^[dynamic]T` - are no-ops reporting 0 appended. odinc's inline
+append/clear lowering in both backends dereferenced the header address
+unconditionally and segfaulted on exactly those forms (reserve, resize
+and shrink already worked: they reach the nil-checking runtime
+procedures as ordinary calls).
+
+Both backends now nil-check: the direct emitter in `emit_append_expr` /
+`emit_soa_append` / `.Clear`, and the SSA lowering in
+`lower_append_impl` / `lower_soa_append_impl` / `.Clear`, branching to
+(0, nil) after the element arguments are evaluated. Fixed-capacity
+append (dynamic and #soa) has no runtime nil check and still
+dereferences, like the reference - as do `pop`/`pop_safe` and a user
+write through `&m[k]` (`(&m[k])^ = v`): those segfault identically
+under the reference and odinc. The plain address-of form is unchanged
+(nil, no insert) in both backends.
+
+Evidence:
+
+- Repro matrix identical across oracle, direct and SSA (values and exit
+  codes): append in single, multi-return and spread form through a
+  missing key (0 appended, `len(m)` stays 0), append/clear through a
+  nil `^[dynamic]T` and through a `#force_no_inline` forwarder, clear
+  through a missing key, the present-key forms, and `#soa[dynamic]`
+  map values in both missing and present forms. Before the fix every
+  missing-key/nil append and clear segfaulted in both odinc backends,
+  while the oracle no-ops.
+- `tests/e2e.sh` cases `map_index_addr_append_nil` and its SSA variant:
+  exit 42 on both backends.
+- `src/ir` 42/42 with the new corpus case `map_append_missing`
+  (missing-key append/clear, present-key append, nil-pointer forwarder);
+  `src/backend/x64` 97/97; `src/sema` 44/44.
 
 ### M8.126 evidence
 
