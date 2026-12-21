@@ -550,6 +550,26 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return reg_float(it, inst.type, src.f), true
 	case .Bitcast:
 		src := arg(values, args, 0)
+		if types.kind_of(tt, fn.values[int(args[0])].type) == .Complex64 || kind == .Complex64 {
+			// A packed complex word (complex32's 4 bytes, complex64's 8)
+			// travels in the integer field, matching its load/store
+			// paths; a plain float on the other side still converts
+			// through its f field.
+			bits := src.i
+			src_kind := types.kind_of(tt, fn.values[int(args[0])].type)
+			if src_kind == .F32 {
+				bits = u64(transmute(u32)f32(src.f))
+			} else if src_kind == .F64 {
+				bits = transmute(u64)src.f
+			}
+			r := Reg{class = value_class(tt, inst.type), i = bits}
+			if kind == .F32 {
+				r.f = f64(transmute(f32)u32(bits))
+			} else if kind == .F64 {
+				r.f = transmute(f64)bits
+			}
+			return r, true
+		}
 		if src.class == .Float {
 			if types.size_of(tt, inst.type) == 4 {
 				return Reg{class = value_class(tt, inst.type), i = u64(transmute(u32)f32(src.f))}, true
