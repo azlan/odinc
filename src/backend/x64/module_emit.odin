@@ -5586,7 +5586,14 @@ emit_soa_swizzle_store :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) -> bool {
 	e := &p.m.e
 	tt := &p.m.program.types
 	sw := stmt.lhs
-	loc, ok := soa_target(p, sw.args[0])
+	// Compose chained swizzles down to their base storage and the selected
+	// base lanes (`s[i].zyx.xy` -> base s[i], lanes {2, 1}).
+	sw_lanes: [16]int
+	sw_base, sw_count := swizzle_flatten(sw, &sw_lanes)
+	if sw_base == nil || sw_count < 2 || sw_count > 16 {
+		return false
+	}
+	loc, ok := soa_target(p, sw_base)
 	if !ok || loc.dyn != nil {
 		return false
 	}
@@ -5613,7 +5620,8 @@ emit_soa_swizzle_store :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) -> bool {
 		}
 		nlanes += 1
 	}
-	for lane_i in sw.indices {
+	for k in 0 ..< sw_count {
+		lane_i := sw_lanes[k]
 		if lane_i < 0 || lane_i >= nlanes {
 			return false
 		}
@@ -5624,7 +5632,8 @@ emit_soa_swizzle_store :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) -> bool {
 	lea_r64_m64(e, .RCX, .RBP, -i32(rhs_off))
 	emit_copy_bytes(e, rhs_sz)
 	base_slot, idx_slot, _ := soa_loc_prepare(p, loc)
-	for lane_i, k in sw.indices {
+	for k in 0 ..< sw_count {
+		lane_i := sw_lanes[k]
 		emit_soa_col_addr(p, base_slot, idx_slot, soa_id, first + lane_i)
 		mov_r64_r64(e, .RCX, .RAX)
 		lea_r64_m64(e, .RAX, .RBP, -i32(rhs_off) + i32(k * lane_sz))
