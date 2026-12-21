@@ -20988,6 +20988,196 @@ poly_names_first_duplicate :: proc(names: []string) -> string {
 	return ""
 }
 
+// Poly_Order_State walks one procedure signature left to right, tracking which
+// polymorphic parameters are in scope at each point. A procedure signature's
+// `$T` declarations enter scope where they are written: a bare `T` before that
+// point does not name the polymorphic parameter (the reference resolves it in
+// the surrounding scope only and reports `Undeclared name: T` otherwise).
+@(private)
+Poly_Order_State :: struct {
+	diags: ^diag.List,
+	tt: ^types.Table,
+	env: ^Const_Env,
+	file: ^ast.File,
+	own: map[string]bool,
+	declared: map[string]bool,
+	found: bool,
+}
+
+@(private)
+poly_order_declare :: proc(st: ^Poly_Order_State, name: string) {
+	if name != "" {
+		st.declared[name] = true
+	}
+}
+
+@(private)
+poly_order_ref :: proc(st: ^Poly_Order_State, name: string, pos: int) {
+	if name == "" || st.declared[name] || !st.own[name] {
+		return
+	}
+	// A concrete declaration of the same name in the surrounding scope wins
+	// over the (not yet in scope) polymorphic parameter, like the reference.
+	if st.tt != nil {
+		if _, ok_t := type_id_from_name(st.tt, name); ok_t {
+			return
+		}
+	}
+	if st.env != nil && find_const(st.env, name) >= 0 {
+		return
+	}
+	if poly_order_file_declared(st.file, name) {
+		return
+	}
+	diag.add(st.diags, pos, "Undeclared name: %s", name)
+	st.found = true
+}
+
+// poly_order_file_declared reports a same-named declaration in the file being
+// checked: Odin resolves package-scope names independently of declaration
+// order, while the type table at this point has only the declarations seen so far.
+@(private)
+poly_order_file_declared :: proc(file: ^ast.File, name: string) -> bool {
+	if file == nil {
+		return false
+	}
+	for &cd in file.consts { if cd.name == name { return true } }
+	for &sd in file.structs { if sd.name == name { return true } }
+	for &ed in file.enums { if ed.name == name { return true } }
+	for &ud in file.unions { if ud.name == name { return true } }
+	for &dd in file.distincts { if dd.name == name { return true } }
+	for &bd in file.bit_sets { if bd.name == name { return true } }
+	for &md in file.simd_types { if md.name == name { return true } }
+	for &gd in file.globals { if gd.name == name { return true } }
+	for &pd in file.procs { if pd.name == name { return true } }
+	return false
+}
+
+@(private)
+poly_order_walk_te :: proc(st: ^Poly_Order_State, te: ^ast.Type_Expr) {
+	if te == nil || te.when_cond != nil {
+		// A deferred `when` branch is not checked here: whether either branch
+		// is checked depends on the condition.
+		return
+	}
+	if te.kind == .Polymorphic && te.poly_ident_pos > 0 {
+		poly_order_declare(st, te.name)
+	} else if te.kind == .Polymorphic || te.kind == .Named {
+		poly_order_ref(st, te.name, te.pos)
+	}
+	if te.array_len_name != "" {
+		if te.array_len_name[0] == '$' {
+			poly_order_declare(st, te.array_len_name[1:])
+		} else {
+			poly_order_ref(st, te.array_len_name, te.pos)
+		}
+	}
+	if te.mat_cols_name != "" {
+		if te.mat_cols_name[0] == '$' {
+			poly_order_declare(st, te.mat_cols_name[1:])
+		} else {
+			poly_order_ref(st, te.mat_cols_name, te.pos)
+		}
+	}
+	if te.bitset_underlying != "" {
+		if te.bitset_underlying[0] == '$' {
+			poly_order_declare(st, te.bitset_underlying[1:])
+		} else {
+			poly_order_ref(st, te.bitset_underlying, te.pos)
+		}
+	}
+	for ta in te.type_args {
+		poly_order_walk_te(st, ta)
+	}
+	poly_order_walk_te(st, te.elem)
+	poly_order_walk_te(st, te.key_elem)
+	poly_order_walk_te(st, te.array_index_type)
+	poly_order_walk_te(st, te.bitset_underlying_te)
+	poly_order_walk_te(st, te.anon_bit_backing)
+	poly_order_walk_te(st, te.when_else)
+	for &pr in te.proc_params {
+		if len(pr.name) > 1 && pr.name[0] == '$' {
+			poly_order_declare(st, pr.name[1:])
+		}
+		poly_order_walk_te(st, pr.type_expr)
+		poly_order_walk_expr(st, pr.default_expr)
+	}
+	for &pr in te.proc_returns {
+		poly_order_walk_te(st, pr.type_expr)
+		poly_order_walk_expr(st, pr.default_expr)
+	}
+	for &fld in te.anon_fields {
+		poly_order_walk_te(st, fld.type_expr)
+		poly_order_walk_expr(st, fld.default_expr)
+	}
+	for tv in te.anon_variants {
+		poly_order_walk_te(st, tv)
+	}
+	poly_order_walk_expr(st, te.const_expr)
+	poly_order_walk_expr(st, te.array_len_expr)
+	poly_order_walk_expr(st, te.bitset_lower_expr)
+	poly_order_walk_expr(st, te.bitset_upper_expr)
+	poly_order_walk_expr(st, te.mat_cols_expr)
+}
+
+@(private)
+poly_order_walk_expr :: proc(st: ^Poly_Order_State, e: ^ast.Expr) {
+	if e == nil {
+		return
+	}
+	if e.kind == .Ident {
+		poly_order_ref(st, e.name, e.pos)
+	}
+	poly_order_walk_te(st, e.type_expr)
+	poly_order_walk_expr(st, e.left)
+	poly_order_walk_expr(st, e.right)
+	poly_order_walk_expr(st, e.low)
+	poly_order_walk_expr(st, e.high)
+	for a in e.args {
+		poly_order_walk_expr(st, a)
+	}
+	for k in e.key_exprs {
+		poly_order_walk_expr(st, k)
+	}
+}
+
+// proc_poly_order_validate reports bare references to polymorphic parameters
+// declared later in the same signature. The caller decides whether the
+// declaration is checked now (non-generic enclosing scope) or deferred.
+@(private)
+proc_poly_order_validate :: proc(diags: ^diag.List, apd: ^ast.Proc, tt: ^types.Table, env: ^Const_Env, file: ^ast.File) -> bool {
+	st := Poly_Order_State{
+		diags = diags,
+		tt = tt,
+		env = env,
+		file = file,
+		own = make(map[string]bool, len(apd.poly_names) + 2),
+		declared = make(map[string]bool, len(apd.poly_names) + 4),
+	}
+	defer delete(st.own)
+	defer delete(st.declared)
+	for n in apd.enclosing_poly_names {
+		st.declared[n] = true
+	}
+	for n in apd.poly_names {
+		st.own[n] = true
+	}
+	for &p in apd.params {
+		if len(p.name) > 1 && p.name[0] == '$' {
+			poly_order_declare(&st, p.name[1:])
+		}
+		poly_order_walk_te(&st, p.type_expr)
+		poly_order_walk_expr(&st, p.default_expr)
+	}
+	for &rp in apd.returns {
+		poly_order_walk_te(&st, rp.type_expr)
+		poly_order_walk_expr(&st, rp.default_expr)
+	}
+	poly_order_walk_te(&st, apd.return_type)
+	poly_order_walk_expr(&st, apd.where_expr)
+	return st.found
+}
+
 @(private)
 proc_check_poly_redecl :: proc(diags: ^diag.List, apd: ^ast.Proc) -> bool {
 	seen := make(map[string]bool, len(apd.poly_names) + 2)
@@ -21245,6 +21435,9 @@ check_nested_poly_redecls_for_decl :: proc(c: ^Checker, decl: ^ast.Proc) {
 		}
 		apd_has_poly := len(apd.poly_names) > 0 || len(apd.enclosing_poly_names) > 0
 		if len(apd.poly_names) > 0 && proc_check_poly_redecl(c.diags, &apd) {
+			c.ok = false
+		}
+		if len(apd.poly_names) > 0 && proc_poly_order_validate(c.diags, &apd, &c.program.types, c.const_env, file) {
 			c.ok = false
 		}
 		if apd_has_poly {
@@ -49292,6 +49485,11 @@ types.add_alias(&program.types, cd.name, tid)
 			// uninstantiated generic procedure are checked when it instantiates.
 			if !inside_tpl && len(apd.poly_names) > 0 {
 				if proc_check_poly_redecl(diags, &apd) {
+					valid = false
+				}
+				// A bare polymorphic name is only in scope after its `$T`
+				// declaration point in the same signature.
+				if proc_poly_order_validate(diags, &apd, &program.types, &const_env, file) {
 					valid = false
 				}
 			}

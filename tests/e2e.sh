@@ -2765,6 +2765,29 @@ outer :: proc($T: typeid, x: T) {
 }
 main :: proc() { outer(int, 1) }'
 
+# A bare polymorphic name is only in scope after its `$T` declaration point in
+# the same signature; the reference reports the earlier use as undeclared.
+expect_reject poly_forward_ref_param "Undeclared name: T" 'package main
+Box :: struct($T: typeid) { x: T }
+f :: proc(x: Box(T), $T: typeid) -> T { return x.x }
+main :: proc() { _ = f(Box(int){1}, int) }'
+
+expect_reject poly_forward_ref_array_len "Undeclared name: N" 'package main
+f :: proc(x: [N]int, $N: int) -> int { return len(x) }
+main :: proc() { _ = f([2]int{1, 2}, 2) }'
+
+# A polymorphic name declared by an enclosing generic stays in scope, and a
+# concrete package-scope type of the same name wins over a later `$T`.
+build_and_run poly_scope_order 42 'package main
+T :: int
+outer :: proc($E: typeid) -> int {
+	g :: proc(x: E) -> E { return x }
+	if g(int(1)) != 1 { return 1 }
+	h :: proc(x: T, $T: typeid) -> int { return 1 }
+	if h(T(2), int) != 1 { return 2 }
+	return 42
+}
+main :: proc() -> int { return outer(int) }'
 
 # size_of/align_of accept a value expression and use its type: in a local
 # constant declaration the reference resolves parameters and package globals
