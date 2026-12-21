@@ -510,6 +510,8 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		case .Ge: res = a >= b
 		}
 		return Reg{class = .Int, i = res ? 1 : 0}, true
+	case .Mem_Cmp:
+		return interp_mem_cmp(it, fn, inst, arg(values, args, 0).i, arg(values, args, 1).i, arg(values, args, 2).i, arg(values, args, 3).i)
 	case .Select:
 		cond := arg(values, args, 0)
 		if cond.i != 0 {
@@ -920,6 +922,63 @@ interp_pair_icmp :: proc(pred: Cmp_Pred, a, b: Reg, is_bitset: bool) -> bool {
 	case .Ge, .Uge: return order >= 0
 	}
 	return false
+}
+
+// interp_mem_cmp evaluates a Mem_Cmp on the interpreter's byte memory,
+// mirroring the backend helpers' contracts: Lex compares unsigned units and
+// a shorter prefix sorts first; C_Str walks to the NUL unit with nil first.
+@(private)
+interp_mem_cmp :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, a_ptr, b_ptr, a_len, b_len: u64) -> (r: Reg, ok: bool) {
+	unit := u64(inst.size)
+	if unit == 0 {
+		interp_error(it, "%s: mem_cmp with a zero unit", fn.name)
+		return {}, false
+	}
+	order := 0
+	if Mem_Cmp_Mode(inst.op) == .C_Str {
+		switch {
+		case a_ptr == 0 && b_ptr == 0:
+			order = 0
+		case a_ptr == 0:
+			order = -1
+		case b_ptr == 0:
+			order = 1
+		case:
+			off: u64
+			for {
+				av, ok_a := mem_read_int(it, a_ptr + off, int(unit))
+				bv, ok_b := mem_read_int(it, b_ptr + off, int(unit))
+				if !ok_a || !ok_b {
+					return {}, false
+				}
+				if av != bv {
+					order = av < bv ? -1 : 1
+					break
+				}
+				if av == 0 {
+					break
+				}
+				off += unit
+			}
+		}
+	} else {
+		n := min(a_len, b_len)
+		for i: u64 = 0; i < n; i += 1 {
+			av, ok_a := mem_read_int(it, a_ptr + i * unit, int(unit))
+			bv, ok_b := mem_read_int(it, b_ptr + i * unit, int(unit))
+			if !ok_a || !ok_b {
+				return {}, false
+			}
+			if av != bv {
+				order = av < bv ? -1 : 1
+				break
+			}
+		}
+		if order == 0 {
+			order = a_len < b_len ? -1 : (a_len > b_len ? 1 : 0)
+		}
+	}
+	return Reg{class = .Int, i = u64(i64(order))}, true
 }
 
 @(private)

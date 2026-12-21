@@ -191,6 +191,8 @@ dump_inst :: proc(buf: ^strings.Builder, fn: ^Function, inst: ^Inst) {
 		fmt.sbprintf(buf, "xgetbv %%%d -> %%%d", u32(args[0]), u32(args[1]))
 	case .Debug_Trap:
 		fmt.sbprintf(buf, "debug_trap")
+	case .Mem_Cmp:
+		fmt.sbprintf(buf, "mem_cmp %v unit %d %%%d, %%%d, %%%d, %%%d", Mem_Cmp_Mode(inst.op), inst.size, u32(args[0]), u32(args[1]), u32(args[2]), u32(args[3]))
 	case .Make_Pair:
 		fmt.sbprintf(buf, "make_pair %%%d, %%%d", u32(args[0]), u32(args[1]))
 	case .Pair_Lo:

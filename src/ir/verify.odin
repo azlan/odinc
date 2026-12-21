@@ -701,6 +701,23 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 		} else if len(args) == 1 && value_class(tt, arg_type(fn, args[0])) != .Int {
 			verr(errs, "%s: message operand must be a pointer word", ctx)
 		}
+	case .Mem_Cmp:
+		if !need_args(errs, ctx, len(args), 4) { return }
+		if value_class(tt, inst.type) != .Int {
+			verr(errs, "%s: result must be a one-word integer", ctx)
+		}
+		if inst.size != 1 && inst.size != 2 && inst.size != 4 && inst.size != 8 {
+			verr(errs, "%s: unit size %d is not 1, 2, 4 or 8", ctx, inst.size)
+		}
+		if Mem_Cmp_Mode(inst.op) != .Lex && Mem_Cmp_Mode(inst.op) != .C_Str {
+			verr(errs, "%s: unknown Mem_Cmp mode %d", ctx, inst.op)
+		}
+		for a in args {
+			if value_class(tt, arg_type(fn, a)) != .Int {
+				verr(errs, "%s: operands must be one-word integers", ctx)
+				break
+			}
+		}
 	case .Call:
 		if len(args) < 1 {
 			verr(errs, "%s: missing callee operand", ctx)

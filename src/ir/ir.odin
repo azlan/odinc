@@ -153,6 +153,18 @@ Inst_Kind :: enum u8 {
 	Ret,
 	Unreachable,
 	Trap, // op = Trap_Reason: runtime check failed
+
+	// Content comparison of two memory sequences, lowered to one call to a
+	// shared backend helper instead of an inline loop per site (M8.127).
+	// args = a_ptr, b_ptr, a_len, b_len (lengths in units); size = unit size
+	// in bytes (1, 2, 4 or 8); op = Mem_Cmp_Mode. Result (INT) is -1, 0 or 1.
+	Mem_Cmp,
+}
+
+// Mem_Cmp_Mode selects the sequence semantics of a Mem_Cmp result.
+Mem_Cmp_Mode :: enum u8 {
+	Lex,   // unsigned lexicographic over units; a shorter prefix sorts first
+	C_Str, // NUL-terminated units (cstring): lengths ignored, nil sorts first
 }
 
 // Vec_Reduce_Op selects the horizontal reduction of a vector to a lane. The
@@ -613,6 +625,13 @@ vec_cmp :: proc(b: ^Builder, type: types.ID, pred: Cmp_Pred, x, y: Value_ID) -> 
 vec_select :: proc(b: ^Builder, type: types.ID, mask, x, y: Value_ID) -> Value_ID {
 	start, n := push_operands(b, []Value_ID{mask, x, y})
 	return append_inst(b, Inst{kind = .Vec_Select, type = type, args_start = start, args_len = n})
+}
+
+// mem_cmp compares two unit sequences by content and yields -1/0/1 (INT).
+// `unit` is the unit size in bytes; lengths count units (ignored for C_Str).
+mem_cmp :: proc(b: ^Builder, mode: Mem_Cmp_Mode, unit: int, a_ptr, b_ptr, a_len, b_len: Value_ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{a_ptr, b_ptr, a_len, b_len})
+	return append_inst(b, Inst{kind = .Mem_Cmp, type = types.INT, op = u8(mode), size = i64(unit), args_start = start, args_len = n})
 }
 
 // vec_reduce reduces a vector to one lane (the result type is the lane type).
