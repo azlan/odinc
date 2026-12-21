@@ -26109,7 +26109,7 @@ check_expr_sel_hint :: proc(c: ^Checker, args: []^ast.Expr, i: int) -> ^checked.
 	return res
 }
 
-check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool, allow_multi: bool) -> ^checked.Expr {
+check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool, allow_multi: bool) -> ^checked.Expr #no_bounds_check {
 	if e.is_run {
 		return check_run_directive(c, e)
 	}
