@@ -7539,6 +7539,86 @@ Evidence:
   `loop_split` mark, whole-register or whole-slot placement); after, it
   splits with the restore on the taken edge only.
 
+## M8.145 Vec128 loop-carried splits
+
+**Vec128 values split inside loops, restoring the whole vector at the latch.**
+
+Known gap 5's Vec128 decline is closed. The decline in `ra_loop_split_plan`
+(`fn.vregs[v].class == .Vec128`, justified by "the per-word boundary
+machinery does not cover it") turned out to be the only Vec128-specific
+assumption in the split path; every piece the plan relies on already treats
+a Vec128 as the 1-word shape it is:
+
+- Words/head register: `ra_vreg_words` returns 2 only for
+  Pair_Int/Pair_Float, so a Vec128 head is one XMM register from
+  `ra_pick_regs` (no partner search) and `loc.reg2` stays the 0
+  no-partner sentinel the verifier requires of 1-word Active segments.
+- Tail slot: `ra_vreg_bytes` is 16 for Vec128, so `ra_spill_seg` requests a
+  16-byte slot and `ra_color_slots` colors it in the 16-byte class - the
+  same heap the pair tails use. The layout is the one whole-value Vec128
+  spills already use (one unaligned 16-byte movups at the slot distance).
+- Header reservation: the split site appends a second `Ra_Reservation`
+  only when `ra_vreg_words == 2`, so a Vec128 gets exactly one reservation
+  - its head XMM register - which is also the only register the restore
+  writes. No second-word reservation is needed because there is no second
+  word register.
+- Boundaries: at-def stores, segment-change moves and both latch restores
+  carry `words = ra_vreg_words = 1` and the value's SIMD `type_id`;
+  `ra_boundary_moves` emits one move and `ra_boundary_word`'s
+  `words <= 1` path returns the whole locations (no slot-8 word). The
+  encoder's `enc_vec_mov` emits that move as one 16-byte movups
+  (Frame -> XMM restore and XMM -> Frame at-def store alike).
+- Rewrite/trampolines: Vec128 operands are word 0, so `ra_map_operand`
+  yields the XMM register or the Frame slot distance directly. The
+  conditional-latch trampoline (M8.144) needs no Vec128 case: it collects
+  the same boundaries per Jcc. Parallel batches go through
+  `resolve_moves`, whose frame scratch temp is already sized 16 bytes in
+  any function with a Vec128 vreg (`ra_layout_frame`).
+- Verifier: already Vec128-aware from the whole-spill path
+  (`vr_slot_words`/`vr_prov_words` count the 16-byte slot as two words;
+  the Active bank check requires XMM with `reg2 == 0`).
+- Rematerialization: `ra_remat_kind` never classifies a Vec128 (no
+  materializable immediate form), so the plan's rematerializable decline
+  is unaffected.
+
+The change is the removal of the Vec128 clause from `ra_loop_split_plan`'s
+decline (with the comment updated); conditional latches fall out of the
+M8.144 trampoline design unchanged.
+
+Repro (before/after on the same program: a `#force_no_inline` `#simd[4]f32`
+accumulator phi, both lane extracts read at the body top and the vector
+rewritten after the pressure of 20 float body values, not read after the
+loop): before, the acc phi (v21 in the dump) was one whole-spilled segment
+`[48,473)` at slot 88; after, it is a head segment `[48,179)` in XMM3 plus
+a spilled tail `[179,473)` at slot 88, and the post-alloc latch block reads
+`vec_add xmm2, [rbp-88], xmm2`, stores the updated vector back to
+`[rbp-88]`, restores `mov xmm3, [rbp-88]` and only then jumps to the
+header.
+
+Evidence:
+
+- `src/backend/x64` 111/111: new
+  `test_loop_carried_vec128_splits_inside_loop` (loop_split head in one
+  XMM with reg2 == 0, spilled 16-byte tail, freed XMM reused by a body
+  value, one Vec128-typed slot->XMM restore immediately before the latch
+  jump) and `test_loop_carried_vec128_splits_on_conditional_latch` (the
+  same single 16-byte restore in the appended trampoline after the
+  fallthrough Ret), both with the machine verifier on. Before the change
+  both failed at the `loop_split` mark (109 pass / 2 fail) - the decline
+  kept one whole segment.
+- `src/ir` 45/45 with `ODINC_BIN` set, including the new PAIR case
+  `loop_carried_split_vec128` (the repro shape as a whole program:
+  direct, linear with passes on/off, and the all-spilled reference agree
+  on exit 42). Constants probe(3)=172166, probe(0)=141520,
+  probe(7)=191364 oracle-checked.
+- `ODINC_DEBUG_SSA_VERIFY=1` passes on the probe program.
+
+Remaining precise declines in `ra_loop_split_plan` (unchanged):
+rematerializable values, a value not live-in to every spanned header, no
+tail segment, a latch block with no edge to its header, a conditional
+tail->head edge whose trampoline cannot be placed safely, and tails
+`ra_split_victim`'s dominance check rejects.
+
 ## Known gaps / next
 
 1. Aggregate coverage is partial: Blit/Mem_Zero
@@ -7577,12 +7657,15 @@ Evidence:
    are restored), and for conditional tail->head edges since M8.144: the
    rewrite redirects the Jcc to a trampoline appended at the end of the
    function that restores the head register(s) from the slot and jumps to
-   the original target, so only the taken edge restores. Still declined,
+   the original target, so only the taken edge restores. Vec128 values
+   split with the 1-word shape since M8.145: one XMM head register (one
+   header reservation), a 16-byte slot tail, and a single 16-byte restore
+   move. Still declined,
    with precise reasons in `ra_loop_split_plan`: conditional edges whose
    trampoline cannot be placed safely (the function's last instruction
    can fall through into the appended blocks, the Jcc is in a parallel
    group, or the target block opens with parallel phi copies),
-   rematerializable values, Vec128 values, values not live-in to a spanned
+   rematerializable values, values not live-in to a spanned
    header, and splits whose tail reads `ra_split_victim`'s dominance check
    rejects (for example a post-loop read reachable through the header
    exit).
