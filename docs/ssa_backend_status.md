@@ -10375,9 +10375,15 @@ with `ODINC_DEBUG_SSA=1` and asserts `neg64_probe`, `eq64_probe`,
 SSA-emitted under both allocators, exit 42.
 
 **Remaining declines.** complex32 equality keeps its precise decline
-(unchanged). Pre-existing, observed while probing and left alone: matrix
-negation of *f16/f32/f64* lanes also sign-flips in direct and SSA where the
-reference does `0 - a` (not a complex shape).
+(unchanged). Follow-up (merged after this section): matrix negation of
+*f16/f32/f64* lanes now also uses `0 - a` in both backends - the direct
+emitter widen/subtracts/narrows for f16 and uses `subss`/`subsd` from zero
+for f32/f64 (distinct matrices resolve their wrapped element type first),
+and SSA lowers `FSub(0, v)` (f16 via the f16 binary path, previously a
+fallback). Probe output is byte-identical to the oracle for
++0/-0/sNaN/qNaN/inf/subnormal lanes in direct and SSA; e2e bit-pattern
+cases `f32_matrix_neg`, `f16_matrix_neg`, `f64_matrix_neg`,
+`int_matrix_neg` (+ SSA twins) pin it.
 
 **Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
 `ODINC_BIN` set, `ODIN_TEST_THREADS=2`): `odin test src/ir` 54/54 and
