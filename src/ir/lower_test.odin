@@ -3499,6 +3499,64 @@ main :: proc() -> int {
 }`,
 		223,
 	},
+	{
+		// cstring16 comparison through the two-byte-unit C_Str helper
+		// (M8.136): every operator, a differing later unit, equal distinct
+		// buffers, one-is-a-prefix, empty, nil (sorts first, equals only
+		// nil), whole-unit vs byte ordering (0x0100 > 0x00FF), and deep
+		// equality of a struct holding a cstring16. Exit 42 = all pass.
+		"cstring16_cmp_ops",
+		`package main
+eq16 :: #force_no_inline proc(a, b: cstring16) -> bool { return a == b }
+ne16 :: #force_no_inline proc(a, b: cstring16) -> bool { return a != b }
+lt16 :: #force_no_inline proc(a, b: cstring16) -> bool { return a < b }
+le16 :: #force_no_inline proc(a, b: cstring16) -> bool { return a <= b }
+gt16 :: #force_no_inline proc(a, b: cstring16) -> bool { return a > b }
+ge16 :: #force_no_inline proc(a, b: cstring16) -> bool { return a >= b }
+S :: struct { s: cstring16 }
+seq :: #force_no_inline proc(a, b: S) -> bool { return a == b }
+main :: proc() -> int {
+	a: cstring16 = "alpha-alpha"
+	b: cstring16 = "alpha-alphb"
+	if !lt16(a, b) { return 1 }
+	if !le16(a, b) { return 2 }
+	if !gt16(b, a) { return 3 }
+	if !ge16(b, a) { return 4 }
+	if eq16(a, b) { return 5 }
+	if !ne16(a, b) { return 6 }
+	if !le16(a, a) { return 7 }
+	if !ge16(a, a) { return 8 }
+	g1: cstring16 = "gamma"
+	g2: cstring16 = "gamma"
+	if !eq16(g1, g2) { return 9 }
+	p1: cstring16 = "ab"
+	p2: cstring16 = "abc"
+	if !lt16(p1, p2) { return 10 }
+	if !gt16(p2, p1) { return 11 }
+	e1: cstring16 = ""
+	e2: cstring16 = ""
+	if !eq16(e1, e2) { return 12 }
+	one: cstring16 = "a"
+	if !lt16(e1, one) { return 13 }
+	n1: cstring16 = nil
+	if !lt16(n1, e1) { return 14 }
+	if eq16(n1, e1) { return 15 }
+	if !eq16(n1, n1) { return 16 }
+	if !ne16(n1, e1) { return 17 }
+	if !gt16(one, n1) { return 18 }
+	u_hi: cstring16 = "Ā"
+	u_lo: cstring16 = "ÿ"
+	if !gt16(u_hi, u_lo) { return 19 }
+	if lt16(u_hi, u_lo) { return 20 }
+	sa := S{"same"}
+	sb := S{"same"}
+	sc := S{"diff"}
+	if !seq(sa, sb) { return 21 }
+	if seq(sa, sc) { return 22 }
+	return 42
+}`,
+		42,
+	},
 }
 
 @(test)
@@ -4199,6 +4257,48 @@ main :: proc() -> int {
 	if len_c16(cstring16(st)) != 5 { return 3 }
 	x := cstring16(string16("hello"))
 	if len_c16(x) != 5 { return 4 }
+	return 42
+}`,
+	},
+	{
+		// cstring16 comparison beyond the plain binary ops (M8.136): deep
+		// equality of an array of cstring16, ordering/equality through a
+		// distinct cstring16 type, and a cstring16 switch with range and
+		// equality cases (the range arms compare by content in two-byte
+		// units). `main`'s encoding conversions keep it on the direct
+		// emitter; the #force_no_inline helpers must SSA-emit.
+		"cstring16_cmp_array_distinct_switch",
+		`package main
+aeq :: #force_no_inline proc(a, b: [2]cstring16) -> bool { return a == b }
+My16 :: distinct cstring16
+deq :: #force_no_inline proc(a, b: My16) -> bool { return a == b }
+dlt :: #force_no_inline proc(a, b: My16) -> bool { return a < b }
+classify :: #force_no_inline proc(s: cstring16) -> int {
+	switch s {
+	case "a" ..< "m":
+		return 1
+	case "m" ..< "z":
+		return 2
+	case "z":
+		return 3
+	case:
+		return 4
+	}
+}
+main :: proc() -> int {
+	x := [2]cstring16{"one", "two"}
+	y := [2]cstring16{"one", "two"}
+	z := [2]cstring16{"one", "twp"}
+	if !aeq(x, y) { return 1 }
+	if aeq(x, z) { return 2 }
+	d1: My16 = My16(cstring16(string16("abc")))
+	d2: My16 = My16(cstring16(string16("abd")))
+	if !dlt(d1, d2) { return 3 }
+	if deq(d1, d2) { return 4 }
+	if classify(cstring16(string16("hello"))) != 1 { return 5 }
+	if classify(cstring16(string16("world"))) != 2 { return 6 }
+	if classify(cstring16(string16("z"))) != 3 { return 7 }
+	if classify(cstring16(string16("0"))) != 4 { return 8 }
 	return 42
 }`,
 	},

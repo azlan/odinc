@@ -143,7 +143,8 @@ test_mem_cmp_insts :: proc(t: ^testing.T) {
 	three := const_int(&b, types.INT, 3)
 	lex := mem_cmp(&b, .Lex, 1, a_ptr, b_ptr, three, three)
 	cs := mem_cmp(&b, .C_Str, 1, a_ptr, b_ptr, zero, zero)
-	sum := binary(&b, .Add, types.INT, lex, cs)
+	cs16 := mem_cmp(&b, .C_Str, 2, a_ptr, b_ptr, zero, zero)
+	sum := binary(&b, .Add, types.INT, binary(&b, .Add, types.INT, lex, cs), cs16)
 	ret(&b, sum)
 
 	errs := verify(&fn, &tt)
@@ -167,6 +168,7 @@ test_mem_cmp_insts :: proc(t: ^testing.T) {
 	lex_inst := Inst{kind = .Mem_Cmp, type = types.INT, op = u8(Mem_Cmp_Mode.Lex), size = 1}
 	cs_inst := Inst{kind = .Mem_Cmp, type = types.INT, op = u8(Mem_Cmp_Mode.C_Str), size = 1}
 	u16_inst := Inst{kind = .Mem_Cmp, type = types.INT, op = u8(Mem_Cmp_Mode.Lex), size = 2}
+	cs16_inst := Inst{kind = .Mem_Cmp, type = types.INT, op = u8(Mem_Cmp_Mode.C_Str), size = 2}
 	cases := []struct {
 		inst:           ^Inst,
 		a, b, la, lb:   u64,
@@ -198,4 +200,44 @@ test_mem_cmp_insts :: proc(t: ^testing.T) {
 	got, ok := interp_mem_cmp(&it, &fn, &u16_inst, a_addr, b_addr, 1, 1)
 	testing.expect(t, ok)
 	testing.expect_value(t, got.i, u64(1))
+	// C_Str with two-byte units (cstring16, M8.136): whole-unit compare
+	// until a zero unit, nil first, lengths ignored.
+	set_u16 := proc(mem: []u8, addr: u64, idx: int, v: u16) {
+		mem[int(addr) + 2 * idx] = u8(v)
+		mem[int(addr) + 2 * idx + 1] = u8(v >> 8)
+	}
+	cs16_cases := []struct {
+		a_units, b_units: []u16,
+		a_addr, b_addr:   u64,
+		want:             u64,
+	}{
+		// 0x0100 > 0x00FF as units, even though the first byte (LE) is smaller.
+		{[]u16{0x0100, 'x', 0}, []u16{0x00FF, 'y', 0}, a_addr, b_addr, 1},
+		{[]u16{0x00FF, 'y', 0}, []u16{0x0100, 'x', 0}, a_addr, b_addr, ~u64(0)},
+		// Differing later unit.
+		{[]u16{'a', 'b', 0}, []u16{'a', 'c', 0}, a_addr, b_addr, ~u64(0)},
+		{[]u16{'a', 'c', 0}, []u16{'a', 'b', 0}, a_addr, b_addr, 1},
+		// One is a prefix: the NUL unit sorts before 'c'.
+		{[]u16{'a', 'b', 0}, []u16{'a', 'b', 'c', 0}, a_addr, b_addr, ~u64(0)},
+		{[]u16{'a', 'b', 'c', 0}, []u16{'a', 'b', 0}, a_addr, b_addr, 1},
+		// Equal contents, empty contents.
+		{[]u16{'s', 'a', 'm', 'e', 0}, []u16{'s', 'a', 'm', 'e', 0}, a_addr, b_addr, 0},
+		{[]u16{0}, []u16{0}, a_addr, b_addr, 0},
+		{[]u16{0}, []u16{'a', 0}, a_addr, b_addr, ~u64(0)},
+		// Nil sorts first (lengths are ignored in C_Str mode).
+		{nil, []u16{'a', 0}, 0, b_addr, ~u64(0)},
+		{[]u16{'a', 0}, nil, a_addr, 0, 1},
+		{nil, nil, 0, 0, 0},
+	}
+	for c, i in cs16_cases {
+		for v, j in c.a_units {
+			set_u16(it.memory, c.a_addr, j, v)
+		}
+		for v, j in c.b_units {
+			set_u16(it.memory, c.b_addr, j, v)
+		}
+		got16, ok16 := interp_mem_cmp(&it, &fn, &cs16_inst, c.a_addr, c.b_addr, 0, 0)
+		testing.expectf(t, ok16, "cs16 case %d: interpreter failed", i)
+		testing.expectf(t, got16.i == c.want, "cs16 case %d: order %d, want %d", i, i64(got16.i), i64(c.want))
+	}
 }
