@@ -493,10 +493,10 @@ test_loop_carried_value_never_splits_on_fallthrough_conditional_latch :: proc(t:
 	testing.expect_value(t, count, 1)
 }
 
-// A rematerializable loop-carried constant never splits inside the loop: its
-// split tail would not be a spill slot to restore from (ra_loop_split_plan
-// declines rematerializable values). This is the original shape: one use of
-// the constant, inside the loop body.
+// A single-use loop-carried constant never needs a split: it is
+// rematerialized as a whole (state Remat, no register, no segment chain),
+// so the loop shape is irrelevant to it. The multi-use const shape that
+// does take a register splits inside the loop since M8.151 (next tests).
 @(test)
 test_loop_carried_const_never_splits_inside_loop :: proc(t: ^testing.T) {
 	fn: M_Function
@@ -525,9 +525,251 @@ test_loop_carried_const_never_splits_inside_loop :: proc(t: ^testing.T) {
 	s := alloc.seg_head[int(carried)]
 	for s >= 0 {
 		count += 1
+		testing.expectf(t, !alloc.segs[s].loop_split, "single-use const segment %d is marked as a loop split", s)
 		s = alloc.segs[s].next
 	}
 	testing.expect_value(t, count, 1)
+	testing.expect_value(t, alloc.segs[alloc.seg_head[int(carried)]].state, Ra_Seg_State.Remat)
+}
+
+// A multi-use rematerializable constant splits inside the loop (M8.151):
+// the head keeps its register up to the split point (header-region uses
+// read it), the tail is the rematerialized segment (every tail use is the
+// immediate - no slot is ever written), the freed register is reused by a
+// body value, and the rewrite re-emits the Mov_Imm into the head register
+// immediately before the unconditional latch jump. `carried` has two
+// uses (one at the header, one after the pressure point) so it is not
+// rematerialized as a whole, and at two loop-depth uses over the whole
+// loop span it is the cheapest eviction victim against the 20 body values
+// used four times each (the same weight balance as
+// test_loop_carried_value_splits_inside_loop). `seed` comes from a
+// register move, not a constant, so it cannot compete as a second
+// rematerializable victim.
+@(test)
+test_loop_carried_const_splits_inside_loop :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	seed := tv(&fn)
+	carried := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(seed), a = m_gp(.RSI)})
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(carried), imm = 9})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(carried), b = m_vreg(seed)})
+	vals: [20]VReg
+	for i in 0 ..< 20 {
+		vals[i] = tv(&fn)
+		m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[i]), a = m_vreg(seed), b = m_vreg(seed)})
+	}
+	for _ in 0 ..< 4 {
+		for v in vals {
+			m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(v)})
+		}
+	}
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(carried)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 1})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+
+	head := alloc.seg_head[int(carried)]
+	testing.expect(t, head >= 0, "carried has no segment")
+	if head < 0 {
+		return
+	}
+	testing.expect(t, alloc.segs[head].loop_split, "carried head is not marked as a loop split")
+	testing.expect_value(t, alloc.segs[head].state, Ra_Seg_State.Active)
+	testing.expect_value(t, alloc.segs[head].loc.kind, M_Loc_Kind.GP)
+	tail := alloc.segs[head].next
+	testing.expect(t, tail >= 0, "carried was not split inside the loop")
+	if tail < 0 {
+		return
+	}
+	// The rematerialized tail: no slot store, every tail use an immediate.
+	testing.expect_value(t, alloc.segs[tail].state, Ra_Seg_State.Remat)
+	testing.expect_value(t, alloc.segs[tail].next, -1)
+	testing.expect(t, alloc.splits >= 1, "no split was recorded")
+	head_reg := alloc.segs[head].loc.reg
+
+	// The freed header register is reused by a body value.
+	reused := false
+	for v in vals {
+		s := alloc.seg_head[int(v)]
+		if s >= 0 && alloc.segs[s].state == .Active && alloc.segs[s].loc.kind == .GP && alloc.segs[s].loc.reg == head_reg {
+			reused = true
+		}
+	}
+	testing.expect(t, reused, "no body value reused the freed header register")
+
+	// The restore is the re-emitted definition (Mov_Imm 9) into the head
+	// register, immediately before the latch jump - not a slot load.
+	restore_at := -1
+	for inst, i in fn.insts {
+		if inst.op == .Jmp && inst.imm == 1 && i > 0 {
+			prev := fn.insts[i - 1]
+			if prev.op == .Mov_Imm && prev.imm == 9 && ra_operand_eq(prev.dst, m_gp(Reg(head_reg))) {
+				restore_at = i
+			}
+		}
+	}
+	testing.expect(t, restore_at >= 0, "no Mov_Imm restore before the latch jump")
+}
+
+// The conditional-latch shape of the rematerialized const split: the
+// Mov_Imm restore runs only on the taken edge, on the trampoline block
+// appended after the fallthrough Ret (M8.144 machinery, M8.151 restore).
+@(test)
+test_loop_carried_const_splits_on_conditional_latch :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	seed := tv(&fn)
+	carried := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(seed), a = m_gp(.RSI)})
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(carried), imm = 9})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(carried), b = m_vreg(seed)})
+	vals: [20]VReg
+	for i in 0 ..< 20 {
+		vals[i] = tv(&fn)
+		m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[i]), a = m_vreg(seed), b = m_vreg(seed)})
+	}
+	for _ in 0 ..< 4 {
+		for v in vals {
+			m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(v)})
+		}
+	}
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(carried)})
+	m_emit(&fn, M_Instr{op = .Test, type = types.INT, a = m_vreg(out)})
+	m_emit(&fn, M_Instr{op = .Jcc, imm = 1, op2 = u8(ir.Cmp_Pred.Ne)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+
+	head := alloc.seg_head[int(carried)]
+	testing.expect(t, head >= 0, "carried has no segment")
+	if head < 0 {
+		return
+	}
+	testing.expect(t, alloc.segs[head].loop_split, "carried head is not marked as a loop split")
+	testing.expect_value(t, alloc.segs[head].state, Ra_Seg_State.Active)
+	tail := alloc.segs[head].next
+	testing.expect(t, tail >= 0, "carried was not split inside the loop")
+	if tail < 0 {
+		return
+	}
+	testing.expect_value(t, alloc.segs[tail].state, Ra_Seg_State.Remat)
+	testing.expect_value(t, alloc.segs[tail].next, -1)
+	head_reg := alloc.segs[head].loc.reg
+
+	// The Jcc is redirected to the trampoline; nothing is restored before
+	// it and the fallthrough Ret is unchanged.
+	jcc_at := -1
+	tramp_label: i64 = -1
+	ret_at := -1
+	for inst, i in fn.insts {
+		if inst.op == .Ret && ret_at < 0 {
+			ret_at = i
+		}
+		if inst.op == .Jcc && inst.imm != 1 && jcc_at < 0 {
+			jcc_at = i
+			tramp_label = inst.imm
+		}
+	}
+	testing.expect(t, jcc_at > 0, "no redirected conditional branch to a trampoline")
+	if jcc_at <= 0 {
+		return
+	}
+	testing.expect_value(t, fn.insts[jcc_at - 1].op, M_Op.Test)
+	testing.expect_value(t, fn.insts[jcc_at + 1].op, M_Op.Ret)
+
+	// The trampoline (after the Ret) holds the re-emitted Mov_Imm restore
+	// into the head register and a jump back to the header.
+	tramp_at := -1
+	for inst, i in fn.insts {
+		if inst.op == .Label && inst.imm == tramp_label {
+			tramp_at = i
+		}
+	}
+	testing.expect(t, tramp_at > ret_at && ret_at >= 0, "trampoline is not after the fallthrough Ret")
+	if tramp_at < 0 || tramp_at + 2 >= len(fn.insts) {
+		testing.expect(t, false, "trampoline block is truncated")
+		return
+	}
+	restore := fn.insts[tramp_at + 1]
+	testing.expect_value(t, restore.op, M_Op.Mov_Imm)
+	testing.expect_value(t, restore.imm, i64(9))
+	testing.expect(t, ra_operand_eq(restore.dst, m_gp(Reg(head_reg))), "trampoline restore does not write the head register")
+	testing.expect_value(t, fn.insts[tramp_at + 2].op, M_Op.Jmp)
+	testing.expect_value(t, fn.insts[tramp_at + 2].imm, i64(1))
+}
+
+// The Addr shape of the rematerialized split (M8.151): an Alloca-defined
+// loop-carried value. Its tail keeps the plain spill slot (the at-def
+// store feeds the tail-region uses, and a .Remat tail cannot serve Addr
+// uses, which need a register, not an immediate), but the latch restore
+// re-emits the Alloca definition into the head register instead of
+// loading the slot.
+@(test)
+test_loop_carried_addr_splits_inside_loop :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	seed := tv(&fn)
+	carried := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(seed), a = m_gp(.RSI)})
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(carried), size = 32, align = 8})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(carried), b = m_vreg(seed)})
+	vals: [20]VReg
+	for i in 0 ..< 20 {
+		vals[i] = tv(&fn)
+		m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[i]), a = m_vreg(seed), b = m_vreg(seed)})
+	}
+	for _ in 0 ..< 4 {
+		for v in vals {
+			m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(v)})
+		}
+	}
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(carried)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 1})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+
+	head := alloc.seg_head[int(carried)]
+	testing.expect(t, head >= 0, "carried has no segment")
+	if head < 0 {
+		return
+	}
+	testing.expect(t, alloc.segs[head].loop_split, "carried head is not marked as a loop split")
+	testing.expect_value(t, alloc.segs[head].state, Ra_Seg_State.Active)
+	testing.expect_value(t, alloc.segs[head].loc.kind, M_Loc_Kind.GP)
+	tail := alloc.segs[head].next
+	testing.expect(t, tail >= 0, "carried was not split inside the loop")
+	if tail < 0 {
+		return
+	}
+	testing.expect_value(t, alloc.segs[tail].state, Ra_Seg_State.Spilled)
+	testing.expect_value(t, alloc.segs[tail].loc.kind, M_Loc_Kind.Slot)
+	testing.expect_value(t, alloc.segs[tail].next, -1)
+	head_reg := alloc.segs[head].loc.reg
+
+	// The restore re-emits the Alloca definition into the head register
+	// immediately before the latch jump.
+	restore_at := -1
+	for inst, i in fn.insts {
+		if inst.op == .Jmp && inst.imm == 1 && i > 0 {
+			prev := fn.insts[i - 1]
+			if prev.op == .Alloca && ra_operand_eq(prev.dst, m_gp(Reg(head_reg))) {
+				restore_at = i
+			}
+		}
+	}
+	testing.expect(t, restore_at >= 0, "no re-emitted Alloca restore before the latch jump")
 }
 
 // The 2-word shape of test_loop_carried_value_splits_inside_loop (M8.137):
