@@ -1221,12 +1221,13 @@ ra_expand_groups :: proc(fn: ^M_Function) {
 
 // ra_max_alloca_align returns the largest alignment any Alloca in `fn`
 // requires, rounded up to a power of two (the prologue realigns rbp with a
-// mask). 1 when there is no alloca.
+// mask). 1 when there is no alloca. Dynamic allocas are excluded: their
+// alignment is applied to rsp at run time, not by the frame layout.
 @(private)
 ra_max_alloca_align :: proc(fn: ^M_Function) -> int {
 	align := 1
 	for inst in fn.insts {
-		if inst.op != .Alloca {
+		if inst.op != .Alloca || inst.size < 0 {
 			continue
 		}
 		if a := int(inst.align); a > align {
@@ -1274,7 +1275,9 @@ ra_allocate_spill :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 	alloc.spilled = len(fn.vregs)
 	alloca_start := used
 	for &inst in fn.insts {
-		if inst.op != .Alloca {
+		// Dynamic allocas live below the frame (rsp-lowered at run time):
+		// no static slot, and alloca_off stays 0 for their results.
+		if inst.op != .Alloca || inst.size < 0 {
 			continue
 		}
 		size := int(inst.size)
@@ -1316,7 +1319,13 @@ ra_remat_kind :: proc(fn: ^M_Function, v: int, def_inst: int) -> (Remat_Kind, i6
 		if u64(inst.imm) <= 0xffff_ffff {
 			return .Const, inst.imm
 		}
-	case .Alloca, .Global_Addr, .Proc_Addr:
+	case .Alloca:
+		// A dynamic alloca's address is a run-time rsp value, not a frame
+		// offset: never rematerialize it.
+		if inst.size >= 0 {
+			return .Addr, 0
+		}
+	case .Global_Addr, .Proc_Addr:
 		return .Addr, 0
 	}
 	return .None, 0
@@ -2587,7 +2596,7 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 	queue := make([dynamic]int)
 	defer delete(queue)
 	for inst in fn.insts {
-		if inst.op != .Alloca || inst.dst.kind != .VReg {
+		if inst.op != .Alloca || inst.size < 0 || inst.dst.kind != .VReg {
 			continue
 		}
 		if int(inst.dst.id) < nv {
@@ -2608,7 +2617,7 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 	marked := make([]bool, nv)
 	defer delete(marked)
 	for inst in fn.insts {
-		if inst.op == .Alloca && inst.dst.kind == .VReg && int(inst.dst.id) < nv {
+		if inst.op == .Alloca && inst.size >= 0 && inst.dst.kind == .VReg && int(inst.dst.id) < nv {
 			marked[ra_alloca_find(parent, int(inst.dst.id))] = true
 		}
 	}
@@ -2759,7 +2768,9 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 		it = -1
 	}
 	for inst, i in fn.insts {
-		if inst.op != .Alloca {
+		// Dynamic allocas (size < 0) get no frame slot: they live in the
+		// rsp-lowered region below the frame.
+		if inst.op != .Alloca || inst.size < 0 {
 			continue
 		}
 		size := int(inst.size)
@@ -2889,7 +2900,7 @@ ra_layout_allocas :: proc(fn: ^M_Function, alloc: ^M_Alloc, start: int, lv: ^Ra_
 		alloc.alloca_off = make([]i32, nv)
 	}
 	for &inst, i in fn.insts {
-		if inst.op != .Alloca {
+		if inst.op != .Alloca || inst.size < 0 {
 			continue
 		}
 		off := colored[color[item_of_inst[i]]].start

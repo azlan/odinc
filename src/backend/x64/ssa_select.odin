@@ -1158,6 +1158,23 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		if s.failed {
 			return
 		}
+		if inst.size < 0 {
+			// Dynamic alloca: the size operand rides in `a`; the encoder
+			// lowers rsp by the rounded count (the epilogue's rsp restore
+			// reclaims it). size < 0 keeps it out of the static frame
+			// layout in the allocator.
+			args := ir.inst_args(s.fn, inst)
+			if len(args) != 1 {
+				sel_fail(s, "dynamic alloca without a size operand")
+				return
+			}
+			sz := sel_vreg(s, args[0])
+			if s.failed {
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .Alloca, type = inst.type, dst = m_vreg(v), a = m_vreg(sz), size = -1, align = inst.align})
+			return
+		}
 		// Any alignment is accepted: an alloca aligned beyond 16 makes the
 		// frame over-aligned (ra_layout_frame realigns rbp in the prologue).
 		m_emit(s.mir, M_Instr{op = .Alloca, type = inst.type, dst = m_vreg(v), size = inst.size, align = inst.align})
@@ -1858,6 +1875,10 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	if stack_total > s.mir.outgoing {
 		s.mir.outgoing = stack_total
 	}
+	// Note: with a dynamic alloca live, rsp is lowered and the outgoing
+	// area at [rsp+off] would land inside the dynamic block. The encoder
+	// reserves `outgoing` bytes below every dynamic block for exactly
+	// this (see the .Alloca encode), so rsp-relative staging stays sound.
 
 	// External multi-result calls: args[1] is the internal buffer the results
 	// are scattered into, and the C tuple needs its own staging image (the

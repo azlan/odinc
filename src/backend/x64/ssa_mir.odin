@@ -62,7 +62,10 @@ M_Op :: enum u8 {
 	// its low half (the inverse of Mov_High, used to capture call results).
 	High_Out,
 	Lea,     // dst = a + imm
-	Alloca,  // dst = frame address of the object; size/align; imm set by regalloc
+	Alloca,  // dst = frame address of the object; size/align; imm set by regalloc.
+	         // size < 0: dynamic alloca (the user's intrinsics.alloca): a =
+	         // runtime byte count; the encoder lowers rsp by the rounded
+	         // count (the epilogue's rsp restore reclaims every block)
 
 	// Integer ALU. Adc/Sbb consume the carry/borrow of the preceding Add/Sub
 	// (nothing between them may write flags): the high word of a 2-word add.

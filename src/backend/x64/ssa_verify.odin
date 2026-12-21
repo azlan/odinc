@@ -1153,9 +1153,10 @@ vr_check_linear :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dynamic]string
 			vr_push(errs, "v%d slot %d outside the frame (%d)", seg.vreg, seg.loc.slot, alloc.frame_size)
 		}
 	}
-	// Alloca objects are laid out by the same frame pass.
+	// Alloca objects are laid out by the same frame pass. Dynamic allocas
+	// (size < 0) live in the rsp-lowered region and have no frame offset.
 	for &inst in fn.insts {
-		if inst.op != .Alloca {
+		if inst.op != .Alloca || inst.size < 0 {
 			continue
 		}
 		if inst.imm <= 0 || int(inst.imm) > alloc.frame_size {
@@ -1185,7 +1186,7 @@ vr_check_spill :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dynamic]string)
 		}
 	}
 	for &inst in fn.insts {
-		if inst.op != .Alloca {
+		if inst.op != .Alloca || inst.size < 0 {
 			continue
 		}
 		if inst.imm <= 0 || int(inst.imm) > alloc.frame_size {

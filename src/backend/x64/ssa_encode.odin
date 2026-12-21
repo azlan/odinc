@@ -1363,6 +1363,44 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_store_gp(s, inst.dst, acc)
 
 	case .Alloca:
+		if inst.size < 0 {
+			// Dynamic alloca: lower rsp by the byte count rounded up to
+			// the alignment (and to 16, keeping the call-site rsp
+			// alignment), align rsp itself, and record the bump point.
+			// The shared epilogue restores rsp from rbp, reclaiming every
+			// dynamic block at once. No stack probing, like the direct
+			// emitter's alloca.
+			align := inst.align
+			if align < 16 {
+				align = 16
+			}
+			// Reserve the procedure's outgoing-stack area below the
+			// block: with rsp lowered past the frame, the next call
+			// stages its stack arguments at [rsp+off] and the callee
+			// reads them there, so the block must sit above a gap of
+			// `outgoing` bytes (a multiple of the alignment, keeping
+			// the block aligned). Older blocks' gaps are dead space.
+			reserve := i64(0)
+			if s.fn.outgoing > 0 {
+				reserve = i64(align_up_int(s.fn.outgoing, int(align)))
+			}
+			enc_load_gp(s, inst.a, .RAX)
+			add_r64_imm32(e, .RAX, u32(align - 1))
+			and_r64_imm32(e, .RAX, u32(-align))
+			if reserve != 0 {
+				add_r64_imm32(e, .RAX, u32(reserve))
+			}
+			sub_rsp_rax(e)
+			if inst.align > 1 {
+				and_r64_imm32(e, .RSP, u32(-inst.align))
+			}
+			mov_r64_rsp(e, .RAX)
+			if reserve != 0 {
+				add_r64_imm32(e, .RAX, u32(reserve))
+			}
+			enc_store_gp(s, inst.dst, .RAX)
+			break
+		}
 		if inst.dst.kind == .GP {
 			lea_r64_m64(e, Reg(u8(inst.dst.id)), .RBP, -i32(inst.imm))
 		} else {
