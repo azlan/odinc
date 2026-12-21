@@ -10095,8 +10095,9 @@ main :: proc() -> int {
 		// runtime-value endian forms: BE/LE scalars, u128be/i128be pairs
 		// (byte-swapped high word first; regular store and load readback
 		// included), f32be/f64be (and LE) floats, endian-field aggregates
-		// and arrays, and BE bit sets (stored raw bytes only - the direct
-		// emitter's typed BE bit-set load diverges pre-existing).
+		// and arrays, and BE bit sets (stored raw bytes and typed load
+		// readback - the direct emitter's BE bit-set load was fixed with
+		// a dedicated PAIR case, be_bitset_load).
 		"unaligned_store_widths",
 		`package main
 import "base:intrinsics"
@@ -10268,9 +10269,9 @@ EndianFloat_Probe :: #force_no_inline proc(off: int, fb: u32, db: u64) -> int {
 
 // Endian fields inside memory-class aggregates (M8.162): the aggregate's
 // memory bytes are the fields' endian encodings (the u128be field goes
-// through the pair store). Also BE bit sets: only the stored raw bytes
-// are asserted - the direct emitter's typed BE bit-set load is a
-// pre-existing divergence outside this case.
+// through the pair store). Also BE bit sets: stored raw bytes and typed
+// load readback (the direct emitter's BE bit-set load used to index the
+// BE memory image little-endianly; see be_bitset_load).
 EndianAgg_Probe :: #force_no_inline proc(off: int, lo, hi: u64, x: u32) -> int {
 	buf: [128]u8
 	for i in 0 ..< len(buf) { buf[i] = 0xEE }
@@ -10294,13 +10295,18 @@ EndianAgg_Probe :: #force_no_inline proc(off: int, lo, hi: u64, x: u32) -> int {
 			if buf[off + 24 + e * 16 + 8 + j] != u8(lo >> uint(56 - 8 * j)) { return 50 + e * 8 + j }
 		}
 	}
-	// BE bit sets: raw stored bytes only (see the comment above).
+	// BE bit sets: raw stored bytes and typed load readback.
 	bs16: BS16BE = {.A, .Z}
 	intrinsics.unaligned_store((^BS16BE)(rawptr(uintptr(base) + 60)), bs16)
 	if buf[off + 60] != 0 || buf[off + 71] != 0 || buf[off + 72] != 2 || buf[off + 75] != 1 { return 70 }
 	bs4: BS4BE = {.A, .Z}
 	intrinsics.unaligned_store((^BS4BE)(rawptr(uintptr(base) + 80)), bs4)
 	if buf[off + 80] != 2 || buf[off + 81] != 0 || buf[off + 82] != 0 || buf[off + 83] != 1 { return 71 }
+	got16 := intrinsics.unaligned_load((^BS16BE)(rawptr(uintptr(base) + 60)))
+	if .A not_in got16 || .Z not_in got16 || .B in got16 { return 72 }
+	got4 := intrinsics.unaligned_load((^BS4BE)(rawptr(uintptr(base) + 80)))
+	if .A not_in got4 || .Z not_in got4 || .B in got4 { return 73 }
+	if .A not_in bs16 || .Z not_in bs16 || .A not_in bs4 || .Z not_in bs4 { return 74 }
 	return 42
 }
 
@@ -10381,6 +10387,155 @@ main :: proc() -> int {
 	if Pair_Probe(3, 0x0123456789ABCDEF, 0xFEDCBA9876543210, 0xC02000003FC00000) != 42 { return 7 }
 	if Agg_Probe(2) != 42 { return 8 }
 	if Agg_Probe(7) != 42 { return 9 }
+	return 42
+}`,
+	},
+	{
+		// Typed BE bit-set loads in the direct emitter (found by the
+		// M8.162 probes, which asserted stored bytes only): membership
+		// indexed the BE memory image little-endianly, one-word register
+		// parameters were spilled host-order into BE slots, pair stack
+		// arguments keyed the swap off the bit set's own (zero) endian
+		// flag, and 16-byte binary-op results came back byte-swapped.
+		// Stored bytes were already correct everywhere. Covers every
+		// scalar BE backing width (2/4/8/16 bytes; 1-byte backings have
+		// no BE form and serve as the LE control), distinct sets over
+		// them, pointer loads of hand-built BE bytes, parameter and
+		// return boundaries, binary-op results stored to variables, a
+		// memory-class wide set over [4]u64be (membership only: the
+		// reference itself indexes array-backed BE images LE-ly for
+		// `in`, and the SSA raw image for array backings is host order,
+		// so raw bytes cannot be a direct==SSA assertion), and LE
+		// controls. Oracle-verified for the scalar forms.
+		"be_bitset_load",
+		`package main
+
+Letters :: enum {A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z}
+Small :: enum {A,B,C,D,E,F,G,H}
+BS1 :: bit_set[Small; u8]
+BS2BE :: bit_set[Small; u16be]
+BS4BE :: bit_set[Letters; u32be]
+BS8BE :: bit_set[Letters; u64be]
+BS16BE :: bit_set[Letters; u128be]
+BS4LE :: bit_set[Letters; u32le]
+BS16LE :: bit_set[Letters; u128le]
+DBS4 :: distinct bit_set[Letters; u32be]
+DBS16 :: distinct bit_set[Letters; u128be]
+WideBE :: bit_set[0..<200; [4]u64be]
+
+scan4 :: #force_no_inline proc(bs: BS4BE) -> int {
+	if .A not_in bs || .Z not_in bs || .B in bs { return 1 }
+	if bs != (BS4BE{.A, .Z}) { return 2 }
+	return 42
+}
+scanD4 :: #force_no_inline proc(bs: DBS4) -> int {
+	if .A not_in bs || .Z not_in bs || .B in bs { return 3 }
+	return 42
+}
+scan16 :: #force_no_inline proc(bs: BS16BE) -> int {
+	if .A not_in bs || .Z not_in bs || .B in bs { return 4 }
+	if bs != (BS16BE{.A, .Z}) { return 5 }
+	return 42
+}
+scanD16 :: #force_no_inline proc(bs: DBS16) -> int {
+	if .A not_in bs || .Z not_in bs { return 6 }
+	return 42
+}
+scanW :: #force_no_inline proc(bs: WideBE) -> int {
+	if 0 not_in bs || 9 not_in bs || 64 not_in bs || 199 not_in bs || 1 in bs { return 7 }
+	return 42
+}
+get4 :: #force_no_inline proc() -> BS4BE { return {.A, .Z} }
+get16 :: #force_no_inline proc() -> BS16BE { return {.A, .Z} }
+getD4 :: #force_no_inline proc() -> DBS4 { return {.A, .Z} }
+
+Local_Probe :: #force_no_inline proc() -> int {
+	a1: BS1 = {.A, .F}
+	if .A not_in a1 || .F not_in a1 || .B in a1 { return 11 }
+	a2: BS2BE = {.A, .F}
+	if .A not_in a2 || .F not_in a2 || .B in a2 { return 12 }
+	a4: BS4BE = {.A, .Z}
+	if .A not_in a4 || .Z not_in a4 || .B in a4 { return 13 }
+	a8: BS8BE = {.A, .Z}
+	if .A not_in a8 || .Z not_in a8 { return 14 }
+	a16: BS16BE = {.A, .Z}
+	if .A not_in a16 || .Z not_in a16 { return 15 }
+	d4: DBS4 = {.A, .Z}
+	if .A not_in d4 || .Z not_in d4 { return 16 }
+	d16: DBS16 = {.A, .Z}
+	if .A not_in d16 || .Z not_in d16 { return 17 }
+	// Binary-op results stored to variables (pair path included).
+	u16: BS16BE = {.A} | {.Z}
+	if .A not_in u16 || .Z not_in u16 || .B in u16 { return 18 }
+	raw16 := transmute(^[16]u8)(&u16)
+	if raw16[12] != 2 || raw16[15] != 1 || raw16[0] != 0 { return 19 }
+	i16: BS16BE = {.A, .Z} & {.Z}
+	if .A in i16 || .Z not_in i16 { return 20 }
+	u4: BS4BE = {.A} | {.Z}
+	if .A not_in u4 || .Z not_in u4 { return 21 }
+	raw4 := transmute(^[4]u8)(&u4)
+	if raw4[0] != 2 || raw4[3] != 1 { return 22 }
+	// Transmute from a runtime BE int value.
+	v: u32 = 0x02000001
+	t4 := transmute(BS4BE)(u32be(v))
+	if .A not_in t4 || .Z not_in t4 { return 23 }
+	// LE controls.
+	l4: BS4LE = {.A, .Z}
+	if .A not_in l4 || .Z not_in l4 { return 24 }
+	l16: BS16LE = {.A, .Z}
+	if .A not_in l16 || .Z not_in l16 { return 25 }
+	// Wide memory-class set over [4]u64be.
+	w: WideBE = {0, 9, 64, 199}
+	if 0 not_in w || 9 not_in w || 64 not_in w || 199 not_in w || 1 in w { return 26 }
+	wu := w | WideBE{1}
+	if 1 not_in wu || 9 not_in wu { return 27 }
+	if scanW(w) != 42 { return 28 }
+	return 42
+}
+
+Ptr_Probe :: #force_no_inline proc(v: u32) -> int {
+	// Hand-built BE bytes for bits {A=0, Z=25}: 02 00 00 01.
+	buf4: [4]u8 = {u8(v >> 24), u8(v >> 16), u8(v >> 8), u8(v)}
+	bs4 := (^BS4BE)(&buf4[0])^
+	if .A not_in bs4 || .Z not_in bs4 || .B in bs4 { return 31 }
+	buf16: [16]u8
+	for i in 0 ..< 16 { buf16[i] = 0 }
+	buf16[12] = u8(v >> 24)
+	buf16[13] = u8(v >> 16)
+	buf16[14] = u8(v >> 8)
+	buf16[15] = u8(v)
+	bs16 := (^BS16BE)(&buf16[0])^
+	if .A not_in bs16 || .Z not_in bs16 { return 32 }
+	d16 := (^DBS16)(&buf16[0])^
+	if .A not_in d16 || .Z not_in d16 { return 33 }
+	// LE control: hand-built LE bytes 01 00 00 02.
+	bufle: [4]u8 = {1, 0, 0, 2}
+	bsle := (^BS4LE)(&bufle[0])^
+	if .A not_in bsle || .Z not_in bsle { return 34 }
+	buf2: [2]u8 = {0x00, 0x21}
+	bs2 := (^BS2BE)(&buf2[0])^
+	if .A not_in bs2 || .F not_in bs2 { return 35 }
+	return 42
+}
+
+main :: proc() -> int {
+	if Local_Probe() != 42 { return 1 }
+	if Ptr_Probe(0x02000001) != 42 { return 2 }
+	bs4: BS4BE = {.A, .Z}
+	if scan4(bs4) != 42 { return 3 }
+	d4: DBS4 = {.A, .Z}
+	if scanD4(d4) != 42 { return 4 }
+	bs16: BS16BE = {.A, .Z}
+	if scan16(bs16) != 42 { return 5 }
+	d16: DBS16 = {.A, .Z}
+	if scanD16(d16) != 42 { return 6 }
+	if scan4(get4()) != 42 { return 7 }
+	if scan16(get16()) != 42 { return 8 }
+	if scanD4(getD4()) != 42 { return 9 }
+	r4 := get4()
+	if .A not_in r4 || .Z not_in r4 { return 10 }
+	r16 := get16()
+	if .A not_in r16 || .Z not_in r16 { return 11 }
 	return 42
 }`,
 	},

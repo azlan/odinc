@@ -22849,6 +22849,127 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Direct emitter: typed loads of BE bit sets returned byte-swapped bits
+# (found by the M8.162 SSA endian probes, which asserted stored bytes only:
+# membership indexed the BE memory image little-endianly, 1-word register
+# parameters landed host-order in BE slots, 16-byte stack arguments keyed
+# the swap off the bit set's own zero endian flag, and pair binary-op
+# results came back swapped). Stored bytes were already correct.
+# Covers 1/2/4/8/16-byte backings (1-byte has no BE form), distinct sets,
+# locals/globals/struct fields, hand-built BE bytes via pointer load,
+# register and stack parameter passage, returns, binary ops stored to
+# variables, and LE controls. Expected results verified against the
+# reference compiler.
+build_and_run be_bitset_load 42 'package main
+
+Letters :: enum {A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z}
+Small :: enum {A,B,C,D,E,F,G,H}
+
+BS1 :: bit_set[Small; u8]
+BS2BE :: bit_set[Small; u16be]
+BS4BE :: bit_set[Letters; u32be]
+BS8BE :: bit_set[Letters; u64be]
+BS16BE :: bit_set[Letters; u128be]
+BS4LE :: bit_set[Letters; u32le]
+BS16LE :: bit_set[Letters; u128le]
+DBS4 :: distinct bit_set[Letters; u32be]
+DBS16 :: distinct bit_set[Letters; u128be]
+
+Holder :: struct { bs: BS4BE, n: u32 }
+g4: BS4BE = {.A, .Z}
+g16: BS16BE = {.A, .Z}
+g_holder: Holder = {bs = {.A, .Z}, n = 7}
+
+scan4 :: proc(bs: BS4BE) -> bool { return .A in bs && .Z in bs && .B not_in bs && bs == BS4BE{.A, .Z} }
+scan16 :: proc(bs: BS16BE) -> bool { return .A in bs && .Z in bs && bs == BS16BE{.A, .Z} }
+scanD4 :: proc(bs: DBS4) -> bool { return .A in bs && .Z in bs }
+scanD16 :: proc(bs: DBS16) -> bool { return .A in bs && .Z in bs }
+get4 :: proc() -> BS4BE { return {.A, .Z} }
+get16 :: proc() -> BS16BE { return {.A, .Z} }
+
+// Nine integer params first so the bit-set parameter passes on the stack.
+stacky4 :: proc(a,b,c,d,e,f,g,h,i: u64, bs: BS4BE) -> bool {
+	return a+b+c+d+e+f+g+h+i == 45 && scan4(bs)
+}
+stacky16 :: proc(a,b,c,d,e,f,g,h,i: u64, bs: BS16BE) -> bool {
+	return a+b+c+d+e+f+g+h+i == 45 && scan16(bs)
+}
+
+main :: proc() -> int {
+	a1: BS1 = {.A, .F}
+	if .A not_in a1 || .F not_in a1 || .B in a1 { return 1 }
+	a2: BS2BE = {.A, .F}
+	if .A not_in a2 || .F not_in a2 || .B in a2 { return 2 }
+	raw2 := transmute(^[2]u8)(&a2)
+	if raw2[0] != 0 || raw2[1] != 0x21 { return 3 }
+	a4: BS4BE = {.A, .Z}
+	if .A not_in a4 || .Z not_in a4 || .B in a4 { return 4 }
+	a8: BS8BE = {.A, .Z}
+	if .A not_in a8 || .Z not_in a8 { return 5 }
+	a16: BS16BE = {.A, .Z}
+	if .A not_in a16 || .Z not_in a16 { return 6 }
+	d4: DBS4 = {.A, .Z}
+	if .A not_in d4 || .Z not_in d4 { return 7 }
+	d16: DBS16 = {.A, .Z}
+	if .A not_in d16 || .Z not_in d16 { return 8 }
+	// Hand-built BE bytes: bits {A=0, Z=25} as u32be 02 00 00 01.
+	buf4: [4]u8 = {0x02, 0x00, 0x00, 0x01}
+	p4 := (^BS4BE)(&buf4[0])^
+	if .A not_in p4 || .Z not_in p4 || .B in p4 { return 9 }
+	buf8: [8]u8 = {0,0,0,0,2,0,0,1}
+	p8 := (^BS8BE)(&buf8[0])^
+	if .A not_in p8 || .Z not_in p8 { return 10 }
+	buf16: [16]u8
+	buf16[12] = 2
+	buf16[15] = 1
+	p16 := (^BS16BE)(&buf16[0])^
+	if .A not_in p16 || .Z not_in p16 { return 11 }
+	pd4 := (^DBS4)(&buf4[0])^
+	if .A not_in pd4 || .Z not_in pd4 { return 12 }
+	pd16 := (^DBS16)(&buf16[0])^
+	if .A not_in pd16 || .Z not_in pd16 { return 13 }
+	// Globals and a struct-field global.
+	if .A not_in g4 || .Z not_in g4 { return 14 }
+	if .A not_in g16 || .Z not_in g16 { return 15 }
+	if .A not_in g_holder.bs || .Z not_in g_holder.bs || g_holder.n != 7 { return 16 }
+	h: Holder = {bs = {.A, .Z}, n = 7}
+	if .A not_in h.bs || .Z not_in h.bs { return 17 }
+	// Binary-op results stored to variables, with raw BE bytes.
+	u16: BS16BE = {.A} | {.Z}
+	if .A not_in u16 || .Z not_in u16 || .B in u16 { return 18 }
+	raw16 := transmute(^[16]u8)(&u16)
+	if raw16[0] != 0 || raw16[12] != 2 || raw16[15] != 1 { return 19 }
+	i16: BS16BE = {.A, .Z} & {.Z}
+	if .A in i16 || .Z not_in i16 { return 20 }
+	u4: BS4BE = {.A} | {.Z}
+	raw4 := transmute(^[4]u8)(&u4)
+	if raw4[0] != 2 || raw4[1] != 0 || raw4[2] != 0 || raw4[3] != 1 { return 21 }
+	c4 := ~u4
+	if .A in c4 || .B not_in c4 { return 22 }
+	// Parameter and return boundaries (register and stack).
+	if !scan4(a4) || !scanD4(d4) || !scan16(a16) || !scanD16(d16) { return 23 }
+	if !scan4(get4()) || !scan16(get16()) { return 24 }
+	if !stacky4(1,2,3,4,5,6,7,8,9, {.A, .Z}) { return 25 }
+	if !stacky16(1,2,3,4,5,6,7,8,9, {.A, .Z}) { return 26 }
+	r4 := get4()
+	if .A not_in r4 || .Z not_in r4 { return 27 }
+	r16 := get16()
+	if .A not_in r16 || .Z not_in r16 { return 28 }
+	// LE controls.
+	l4: BS4LE = {.A, .Z}
+	if .A not_in l4 || .Z not_in l4 { return 29 }
+	l16: BS16LE = {.A, .Z}
+	if .A not_in l16 || .Z not_in l16 { return 30 }
+	bufle: [4]u8 = {1, 0, 0, 2}
+	ple := (^BS4LE)(&bufle[0])^
+	if .A not_in ple || .Z not_in ple { return 31 }
+	// Transmute from a runtime BE int value.
+	v: u32 = 0x02000001
+	t4 := transmute(BS4BE)(u32be(v))
+	if .A not_in t4 || .Z not_in t4 { return 32 }
+	return 42
+}'
+
 # type_table[0] is the invalid type: a zeroed Type_Info with no variant, which
 # __type_info_of returns for unknown ids.
 build_and_run type_table_zero_variant_nil 0 'package main
