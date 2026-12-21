@@ -11188,7 +11188,7 @@ main :: proc() -> int {
 	r := Range{{1, 2}, {3, 4}}
 	if sum2(**r) != 10 { return 1 }
 	a, b := **r
-	if a != Position{1, 2} || b != Position{3, 4} { return 2 }
+	if a.line != 1 || a.character != 2 || b.line != 3 || b.character != 4 { return 2 }
 	arr := [2]Position{{5, 6}, {7, 8}}
 	c, d := **arr
 	if c.line != 5 || d.character != 8 { return 3 }
@@ -11207,7 +11207,7 @@ main :: proc() -> int {
 	r := Range{{1, 2}, {3, 4}}
 	if sum2(**r) != 10 { return 1 }
 	a, b := **r
-	if a != Position{1, 2} || b != Position{3, 4} { return 2 }
+	if a.line != 1 || a.character != 2 || b.line != 3 || b.character != 4 { return 2 }
 	arr := [2]Position{{5, 6}, {7, 8}}
 	c, d := **arr
 	if c.line != 5 || d.character != 8 { return 3 }
@@ -19540,7 +19540,10 @@ main :: proc() -> int {
 	return w.value
 }'
 
-build_and_run prefix_star_deref 5 'package main
+# `**` is expand_values, not a double dereference: the reference compiler
+# rejects it on a pointer operand ("Expected a struct or array type to
+# 'expand_values'").
+expect_reject prefix_star_deref "expand_values" 'package main
 main :: proc() -> int {
 	inner := 5
 	p := &inner
