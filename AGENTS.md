@@ -12,7 +12,7 @@ Long-term codegen end goal: own QBE-class backend (`docs/qbe_backend_design.md`)
 compilation.
 
 Reference compiler for language semantics: official Odin (source/tests at
-`/home/server/code/Odin`, which moved to `210bf08f5` on 2026-12-18 - earlier
+`/home/$USER/code/Odin`, which moved to `210bf08f5` on 2026-12-18 - earlier
 work was against `dev-2026-12:2666f9c85`). Oracle for behavior, not a code model.
 
 ## Quick commands
@@ -20,9 +20,9 @@ work was against `dev-2026-12:2666f9c85`). Oracle for behavior, not a code model
 ```sh
 ./build.sh                                    # official odin build cmd/odinc -o:minimal -> bin/odinc
 ./bin/odinc version
-ODIN_ROOT=/home/server/code/Odin ODINC_NO_CACHE=1 ./tests/run.sh   # full suite; must stay green
+ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1 ./tests/run.sh   # full suite; must stay green
 ./bin/odinc check <file.odin> [-show-timings]
-ODIN_ROOT=/home/server/code/Odin /home/server/code/Odin/odin build <file> -file -out:<bin>  # oracle
+ODIN_ROOT=/home/$USER/code/Odin /home/$USER/code/Odin/odin build <file> -file -out:<bin>  # oracle
 GIT_SSH_COMMAND="ssh -i ~/.ssh/id_ecdsa_384 -o IdentitiesOnly=yes" git push origin main  # push (no ssh-agent here)
 perf record -g -F 999 ./bin/odinc check <file.odin>   # profiling allowed (perf_event_paranoid=1)
 ```
