@@ -140,6 +140,12 @@ M_Op :: enum u8 {
 	// Write the message at [a] (imm bytes) to stderr, exit(1), ud2.
 	Abort,
 	Ud2,
+	// Vec_Pclmulqdq: dst = pclmulqdq(a, b, imm8), the 128-bit carry-less
+	// multiply selected by the selector for calls to the stub-runtime
+	// foreign intrinsic llvm.x86.pclmulqdq (the _mm_clmulepi64_si128
+	// wrapper shape). Appended at the end so existing op values do not
+	// move.
+	Vec_Pclmulqdq,
 }
 
 M_Operand_Kind :: enum u8 { None, VReg, GP, XMM, Frame, Stack, Imm }
@@ -361,6 +367,7 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Trap: return "trap"
 	case .Abort: return "abort"
 	case .Ud2: return "ud2"
+	case .Vec_Pclmulqdq: return "vec_pclmulqdq"
 	}
 	return "?"
 }

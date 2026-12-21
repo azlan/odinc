@@ -1536,6 +1536,85 @@ sel_mem_cmp :: proc(s: ^Sel, inst: ^ir.Inst) {
 	m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(v), a = m_gp(.RAX)})
 }
 
+// sel_const_u8 resolves a value that must be a compile-time byte (the
+// imm8 of a pclmulqdq intrinsic call) through the Copy/Ext/Trunc chain
+// the lowering puts around the cast(u8)IMM8 argument. Anything else
+// (a phi, a parameter, arithmetic) is a runtime immediate.
+@(private)
+sel_const_u8 :: proc(s: ^Sel, v: ir.Value_ID) -> (u8, bool) {
+	cur := v
+	for _ in 0 ..< 8 {
+		if int(cur) < 0 || int(cur) >= len(s.fn.values) {
+			return 0, false
+		}
+		def := s.fn.values[int(cur)].inst
+		if def == max(u32) || int(def) >= len(s.fn.insts) {
+			return 0, false
+		}
+		di := &s.fn.insts[int(def)]
+		#partial switch di.kind {
+		case .Const_Int:
+			return u8(di.int_value), true
+		case .Copy, .Trunc, .Ext:
+			a := ir.inst_args(s.fn, di)
+			if len(a) != 1 {
+				return 0, false
+			}
+			cur = a[0]
+		case:
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+// sel_llvm_pclmulqdq selects a call to the stub-runtime foreign
+// intrinsic llvm.x86.pclmulqdq (the _mm_clmulepi64_si128 wrapper body:
+// proc(a, b: __m128i, imm8: u8) -> __m128i, and with it the crc32 fold
+// wrappers built on it) to one Vec_Pclmulqdq MIR instruction, mirroring
+// the direct emitter's emit_pclmulqdq. Returns false without failing
+// when the callee is not that intrinsic; a pclmulqdq-shaped call that
+// cannot be encoded fails selection with a precise reason so the
+// procedure falls back whole. The .256/.512 forms stay unsupported:
+// wider vectors are memory objects, not Vec128 values.
+@(private)
+sel_llvm_pclmulqdq :: proc(s: ^Sel, inst: ^ir.Inst, args: []ir.Value_ID, callee_idx: int) -> bool {
+	callee := &s.m.program.procs[callee_idx]
+	if callee.foreign_link_name != "llvm.x86.pclmulqdq" {
+		return false
+	}
+	if inst.op == 1 || inst.op == 2 || inst.result == ir.INVALID_VALUE {
+		sel_fail(s, "pclmulqdq call with a hidden result buffer (llvm.x86.pclmulqdq)")
+		return true
+	}
+	if callee.has_context {
+		sel_fail(s, "pclmulqdq call with a context argument (llvm.x86.pclmulqdq)")
+		return true
+	}
+	if len(args) != 4 {
+		sel_fail(s, fmt.aprintf("pclmulqdq call with %d arguments (llvm.x86.pclmulqdq)", len(args) - 1))
+		return true
+	}
+	a_v, b_v, imm_v := args[1], args[2], args[3]
+	if !sel_is_vec(s, a_v) || !sel_is_vec(s, b_v) || !sel_is_vec(s, inst.result) {
+		sel_fail(s, "pclmulqdq on a non-128-bit operand (llvm.x86.pclmulqdq)")
+		return true
+	}
+	imm, ok := sel_const_u8(s, imm_v)
+	if !ok {
+		sel_fail(s, "pclmulqdq with a non-constant immediate (llvm.x86.pclmulqdq)")
+		return true
+	}
+	v := sel_vreg(s, inst.result)
+	a := sel_vreg(s, a_v)
+	b := sel_vreg(s, b_v)
+	if s.failed {
+		return true
+	}
+	m_emit(s.mir, M_Instr{op = .Vec_Pclmulqdq, type = inst.type, dst = m_vreg(v), a = m_vreg(a), b = m_vreg(b), imm = i64(imm)})
+	return true
+}
+
 sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	args := ir.inst_args(s.fn, inst)
 	if len(args) < 1 {
@@ -1599,8 +1678,18 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		callee := &s.m.program.procs[callee_idx]
+		// The 128-bit pclmulqdq intrinsic lowers inline (M8.148); every
+		// other stub-runtime foreign callee keeps the precise decline
+		// below, naming its LLVM intrinsic when it has one.
+		if callee.is_foreign && is_stub_runtime_foreign(callee) && sel_llvm_pclmulqdq(s, inst, args, callee_idx) {
+			return
+		}
 		if callee.is_asm || callee.is_stub || (callee.is_foreign && is_stub_runtime_foreign(callee)) {
-			sel_fail(s, fmt.aprintf("call to unsupported procedure kind (%s)", callee.name))
+			if callee.is_foreign && len(callee.foreign_link_name) > 5 && callee.foreign_link_name[:5] == "llvm." {
+				sel_fail(s, fmt.aprintf("call to unsupported LLVM intrinsic (%s, %s)", callee.foreign_link_name, callee.name))
+			} else {
+				sel_fail(s, fmt.aprintf("call to unsupported procedure kind (%s)", callee.name))
+			}
 			return
 		}
 		is_foreign = callee.is_foreign

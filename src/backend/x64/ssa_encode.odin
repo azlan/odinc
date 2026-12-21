@@ -400,6 +400,7 @@ enc_vec_alu :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	case .Vec_And: pand_xmm_xmm(e, acc, .XMM1)
 	case .Vec_Or:  por_xmm_xmm(e, acc, .XMM1)
 	case .Vec_Xor: pxor_xmm_xmm(e, acc, .XMM1)
+	case .Vec_Pclmulqdq: pclmulqdq_xmm_xmm(e, acc, .XMM1, u8(inst.imm))
 	case .Vec_Shl, .Vec_Shr, .Vec_Shr_A:
 		enc_vec_shift(s, inst, acc, esize)
 		enc_store_vec(s, inst.dst, acc)
@@ -900,7 +901,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		} else {
 			xmm = mxmm(.XMM0, .XMM1)
 		}
-	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor:
+	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Pclmulqdq:
 		// Accumulates in the destination when it is an XMM register, else in
 		// XMM0; the second source is read into XMM1.
 		if inst.dst.kind == .XMM {
@@ -1614,7 +1615,7 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		}
 		enc_store_xmm(s, inst.dst, .XMM0, is_f32)
 
-	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Shl, .Vec_Shr, .Vec_Shr_A:
+	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Shl, .Vec_Shr, .Vec_Shr_A, .Vec_Pclmulqdq:
 		enc_vec_alu(s, inst)
 
 	case .Vec_Shuffle:
