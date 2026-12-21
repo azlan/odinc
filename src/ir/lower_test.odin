@@ -198,6 +198,27 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// Scalar sqrt: the builtin sqrt lowers to the Sqrt IR op (through a
+		// parameter, so constant folding cannot bypass it); an int operand
+		// converts to f64 first, and sqrt of a negative is NaN.
+		"sqrt_scalar",
+		`package main
+root64 :: proc(x: f64) -> f64 { return sqrt(x) }
+root32 :: proc(x: f32) -> f32 { return sqrt(x) }
+main :: proc() -> int {
+	if root64(2.0) != 1.4142135623730951 { return 1 }
+	if root64(0.25) != 0.5 { return 2 }
+	if root64(1e300) != 1e150 { return 3 }
+	if root32(2.0) != f32(1.4142135623730951) { return 4 }
+	if sqrt(16) != 4.0 { return 5 }
+	x := 9.0
+	if root64(x * x) != 9.0 { return 6 }
+	if !(root64(-1.0) != root64(-1.0)) { return 7 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// Atomic intrinsics: xadd for add/sub, xchg, the CAS loop for
 		// and/or/xor, word load/store, the compare-exchange pair and a fence.
 		"atomic_ops",
@@ -4191,6 +4212,50 @@ PAIR_CASES := []struct {
 	name: string,
 	text: string,
 }{
+	{
+		// Scalar sqrt selects to sqrtss/sqrtsd and matches the direct
+		// emitter bit-exactly, including the edge values (+0, -0, +inf,
+		// subnormal, NaN from a negative input) and the int-to-f64 operand
+		// conversion. Bit patterns arrive as parameters so the square
+		// roots stay runtime operations in the probe bodies.
+		"sqrt_scalar_pair",
+		`package main
+sqrt_probe :: #force_no_inline proc(bits: u64, xi: i32) -> int {
+	x := transmute(f64)bits
+	r := sqrt(x)
+	if bits == 0x3FF0_0000_0000_0000 && transmute(u64)r != 0x3FF6_A09E_667F_3BCD { return 1 }
+	if bits == 0x0000_0000_0000_0000 && transmute(u64)r != 0 { return 2 }
+	if bits == 0x8000_0000_0000_0000 && transmute(u64)r != 0x8000_0000_0000_0000 { return 3 }
+	if bits == 0x7FF0_0000_0000_0000 && transmute(u64)r != 0x7FF0_0000_0000_0000 { return 4 }
+	if bits == 0xBFF0_0000_0000_0000 && r == r { return 5 }
+	if bits == 0x0000_0000_0000_0001 && transmute(u64)r != 0x1E60_0000_0000_0000 { return 6 }
+	if xi == 2 && transmute(u64)sqrt(f64(xi)) != 0x3FF6_A09E_667F_3BCD { return 7 }
+	if xi == 16 && sqrt(xi) != 4.0 { return 8 }
+	return 42
+}
+
+sqrt32_probe :: #force_no_inline proc(bits: u32) -> int {
+	x := transmute(f32)bits
+	r := sqrt(x)
+	if bits == 0x3F80_0000 && transmute(u32)r != 0x3F80_0000 { return 11 }
+	if bits == 0x4000_0000 && transmute(u32)r != 0x3FB5_04F3 { return 12 }
+	if bits == 0xBF80_0000 && r == r { return 13 }
+	return 42
+}
+
+main :: proc() -> int {
+	if sqrt_probe(0x3FF0_0000_0000_0000, 2) != 42 { return 1 }
+	if sqrt_probe(0x0000_0000_0000_0000, 16) != 42 { return 2 }
+	if sqrt_probe(0x8000_0000_0000_0000, 2) != 42 { return 3 }
+	if sqrt_probe(0x7FF0_0000_0000_0000, 2) != 42 { return 4 }
+	if sqrt_probe(0xBFF0_0000_0000_0000, 2) != 42 { return 5 }
+	if sqrt_probe(0x0000_0000_0000_0001, 2) != 42 { return 6 }
+	if sqrt32_probe(0x3F80_0000) != 42 { return 7 }
+	if sqrt32_probe(0x4000_0000) != 42 { return 8 }
+	if sqrt32_probe(0xBF80_0000) != 42 { return 9 }
+	return 42
+}`,
+	},
 	{
 		// Compound assignment on 128-bit values goes through the same pair
 		// lowering as the binary form (it used to emit a raw UDiv on a pair,
