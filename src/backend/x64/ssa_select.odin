@@ -1594,8 +1594,9 @@ sel_const_u8 :: proc(s: ^Sel, v: ir.Value_ID) -> (u8, bool) {
 // the direct emitter's emit_pclmulqdq. Returns false without failing
 // when the callee is not that intrinsic; a pclmulqdq-shaped call that
 // cannot be encoded fails selection with a precise reason so the
-// procedure falls back whole. The .256/.512 forms stay unsupported:
-// wider vectors are memory objects, not Vec128 values.
+// procedure falls back whole. The .256 form is taken by the wide
+// intercept below (lane-wise); the .512 form stays unsupported: wider
+// vectors are memory objects, not Vec128 values.
 @(private)
 sel_llvm_pclmulqdq :: proc(s: ^Sel, inst: ^ir.Inst, args: []ir.Value_ID, callee_idx: int) -> bool {
 	callee := &s.m.program.procs[callee_idx]
@@ -1640,7 +1641,9 @@ sel_llvm_pclmulqdq :: proc(s: ^Sel, inst: ^ir.Inst, args: []ir.Value_ID, callee_
 // the SSE2 cvtsd2ss scalar conversion. Like sel_llvm_pclmulqdq it returns
 // false without failing when the callee is not one of them; a shaped call
 // that cannot be encoded fails selection with a precise reason. The
-// .256/.512 forms stay unsupported (wider vectors are memory objects).
+// .256 forms of the AES-NI binary intrinsics are taken by the wide
+// intercept below (lane-wise); the .512 forms stay unsupported (wider
+// vectors are memory objects).
 @(private)
 sel_llvm_scalar_intrinsics :: proc(s: ^Sel, inst: ^ir.Inst, args: []ir.Value_ID, callee_idx: int) -> bool {
 	callee := &s.m.program.procs[callee_idx]
@@ -1797,23 +1800,28 @@ sel_is_wide256_addr :: proc(s: ^Sel, v: ir.Value_ID) -> bool {
 	return ok && cls == .Int
 }
 
-// sel_llvm_adler_intrinsic selects the packed multiply-add / absolute-sum
-// intrinsics behind adler32_simd (M8.149), following the pclmulqdq
-// intercept above: the 128-bit SSE2/SSSE3 forms (_mm_sad_epu8,
-// _mm_madd_epi16, _mm_maddubs_epi16) select to one Vec_Psadbw /
-// Vec_Pmaddwd / Vec_Pmaddubsw MIR instruction over Vec128 values, and
-// the 256-bit AVX2 forms (_mm256_sad_epu8, _mm256_madd_epi16,
-// _mm256_maddubs_epi16, _mm256_clmulepi64_epi128) select as two
+// sel_llvm_wide_intrinsic selects the packed multiply-add / absolute-sum
+// intrinsics behind adler32_simd (M8.149) and the VAES 256-bit AES-NI
+// forms (M8.161), following the pclmulqdq intercept above: the 128-bit
+// SSE2/SSSE3 forms (_mm_sad_epu8, _mm_madd_epi16, _mm_maddubs_epi16)
+// select to one Vec_Psadbw / Vec_Pmaddwd / Vec_Pmaddubsw MIR instruction
+// over Vec128 values, and the 256-bit AVX2/VAES forms (_mm256_sad_epu8,
+// _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_clmulepi64_epi128,
+// _mm256_aesenc/aesenclast/aesdec/aesdeclast_epi128) select as two
 // lane-wise applications of the same 128-bit ops: a 256-bit value is a
-// memory object in the IR and the AVX2 instructions are lane-local, so
-// each 16-byte lane is loaded from the operand address, operated on,
+// memory object in the IR and the AVX2/VAES instructions are lane-local,
+// so each 16-byte lane is loaded from the operand address, operated on,
 // and stored to the hidden result buffer lane (read-before-write per
 // lane, so an output buffer aliasing an input still behaves). Returns
 // false without failing when the callee is not one of these intrinsics;
 // a recognized intrinsic whose call shape cannot be encoded fails
 // selection with a precise reason so the procedure falls back whole.
+// core:simd/x86 declares no aesimc.256/aeskeygenassist.256 forms
+// (those instructions exist only at 128 bits), so the four binary
+// VAES ops are the whole .256 AES surface; the .512 forms stay
+// declined by the generic stub-runtime gate below.
 @(private)
-sel_llvm_adler_intrinsic :: proc(s: ^Sel, inst: ^ir.Inst, args: []ir.Value_ID, callee_idx: int) -> bool {
+sel_llvm_wide_intrinsic :: proc(s: ^Sel, inst: ^ir.Inst, args: []ir.Value_ID, callee_idx: int) -> bool {
 	callee := &s.m.program.procs[callee_idx]
 	link := callee.foreign_link_name
 	op: M_Op
@@ -1827,6 +1835,10 @@ sel_llvm_adler_intrinsic :: proc(s: ^Sel, inst: ^ir.Inst, args: []ir.Value_ID, c
 	case "llvm.x86.avx2.pmadd.wd":        op = .Vec_Pmaddwd; wide = true
 	case "llvm.x86.avx2.pmadd.ub.sw":     op = .Vec_Pmaddubsw; wide = true
 	case "llvm.x86.pclmulqdq.256":        op = .Vec_Pclmulqdq; wide = true; has_imm = true
+	case "llvm.x86.aesni.aesenc.256":     op = .Vec_Aesenc; wide = true
+	case "llvm.x86.aesni.aesenclast.256": op = .Vec_Aesenclast; wide = true
+	case "llvm.x86.aesni.aesdec.256":     op = .Vec_Aesdec; wide = true
+	case "llvm.x86.aesni.aesdeclast.256": op = .Vec_Aesdeclast; wide = true
 	case: return false
 	}
 	if callee.has_context {
@@ -1984,11 +1996,11 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		callee := &s.m.program.procs[callee_idx]
 		// The 128-bit pclmulqdq intrinsic lowers inline (M8.148) and the
-		// packed sad/madd intrinsics behind adler32_simd lower inline in
-		// both widths (M8.149); every other stub-runtime foreign callee
-		// keeps the precise decline below, naming its LLVM intrinsic
-		// when it has one.
-		if callee.is_foreign && is_stub_runtime_foreign(callee) && (sel_llvm_pclmulqdq(s, inst, args, callee_idx) || sel_llvm_adler_intrinsic(s, inst, args, callee_idx)) {
+		// packed sad/madd intrinsics behind adler32_simd and the VAES
+		// 256-bit AES intrinsics lower inline in both widths (M8.149,
+		// M8.161); every other stub-runtime foreign callee keeps the
+		// precise decline below, naming its LLVM intrinsic when it has one.
+		if callee.is_foreign && is_stub_runtime_foreign(callee) && (sel_llvm_pclmulqdq(s, inst, args, callee_idx) || sel_llvm_wide_intrinsic(s, inst, args, callee_idx)) {
 			return
 		}
 		if callee.is_foreign && is_stub_runtime_foreign(callee) && sel_llvm_scalar_intrinsics(s, inst, args, callee_idx) {

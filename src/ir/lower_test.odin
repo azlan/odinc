@@ -10229,6 +10229,130 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// The VAES 256-bit AES-NI intrinsics select in SSA (M8.161) as
+		// two lane-wise applications of the 128-bit Vec_Aes* ops through
+		// the hidden result buffer: every _mm256_aes* wrapper is checked
+		// against the per-lane 128-bit reference (distinct data per
+		// lane, plus a lane-swap case), and a full AES round-trip with
+		// arbitrary round keys (xor K0, enc K1..K9, enclast K10, xor
+		// K10, dec imc(K9)..imc(K1), declast K0 - the sequence of
+		// core:crypto/aes decrypt_block_hw) recovers the plaintext and
+		// matches the 128-bit lane ciphertext. PAIR only: the
+		// interpreter does not execute these instructions. The direct
+		// emitter stubs the .256 link names to zero (intrinsics.odin has
+		// no .256 AES case; the VAES CPUID bit stays masked), so this
+		// case is listed in PAIR_SSA_ONLY below until direct lowers
+		// them: SSA must exit 42, direct currently exits 11.
+		"vaes256_intrinsics",
+		`package main
+
+import x86 "core:simd/x86"
+
+b16 :: proc(v: x86.__m128i) -> [16]byte { return transmute([16]byte)(transmute(#simd[2]u64)v) }
+b32 :: proc(v: x86.__m256i) -> [32]byte { return transmute([32]byte)v }
+
+chk32 :: proc(got: x86.__m256i, lo, hi: x86.__m128i, code: int) -> int {
+	g := b32(got)
+	l := b16(lo)
+	h := b16(hi)
+	for i in 0 ..< 16 { if g[i] != l[i] { return code } }
+	for i in 0 ..< 16 { if g[16+i] != h[i] { return code + 1 } }
+	return 42
+}
+
+split :: proc(v: [32]byte, lane: int) -> x86.__m128i {
+	o: [16]byte
+	for i in 0 ..< 16 { o[i] = v[lane*16+i] }
+	return transmute(x86.__m128i)o
+}
+
+cat :: proc(lo, hi: x86.__m128i) -> x86.__m256i {
+	o: [32]byte
+	l := b16(lo)
+	h := b16(hi)
+	for i in 0 ..< 16 { o[i] = l[i]; o[16+i] = h[i] }
+	return transmute(x86.__m256i)o
+}
+
+@(enable_target_feature="vaes")
+enc256 :: #force_no_inline proc(a, b: x86.__m256i) -> x86.__m256i { return x86._mm256_aesenc_epi128(a, b) }
+@(enable_target_feature="vaes")
+enclast256 :: #force_no_inline proc(a, b: x86.__m256i) -> x86.__m256i { return x86._mm256_aesenclast_epi128(a, b) }
+@(enable_target_feature="vaes")
+dec256 :: #force_no_inline proc(a, b: x86.__m256i) -> x86.__m256i { return x86._mm256_aesdec_epi128(a, b) }
+@(enable_target_feature="vaes")
+declast256 :: #force_no_inline proc(a, b: x86.__m256i) -> x86.__m256i { return x86._mm256_aesdeclast_epi128(a, b) }
+
+@(enable_target_feature="aes")
+rk128 :: proc(b: [16]byte) -> x86.__m128i { return transmute(x86.__m128i)b }
+
+@(enable_target_feature="aes")
+bcast_imc :: proc(b: [16]byte) -> x86.__m256i {
+	k := x86._mm_aesimc_si128(rk128(b))
+	return cat(k, k)
+}
+
+bcast :: proc(b: [16]byte) -> x86.__m256i {
+	k := rk128(b)
+	return cat(k, k)
+}
+
+xor_rk :: proc(s: x86.__m256i, rk: [16]byte) -> x86.__m256i {
+	o := b32(s)
+	for i in 0 ..< 32 { o[i] ~= rk[i % 16] }
+	return transmute(x86.__m256i)o
+}
+
+@(enable_target_feature="aes,sse2")
+probe :: #force_no_inline proc() -> int {
+	ab: [32]byte
+	bb: [32]byte
+	for i in 0 ..< 32 { ab[i] = byte(i*7+3); bb[i] = byte(i*13+0x40) }
+	a256 := transmute(x86.__m256i)ab
+	b256 := transmute(x86.__m256i)bb
+	a0 := split(ab, 0); a1 := split(ab, 1)
+	b0 := split(bb, 0); b1 := split(bb, 1)
+	if r := chk32(enc256(a256, b256), x86._mm_aesenc_si128(a0,b0), x86._mm_aesenc_si128(a1,b1), 11); r != 42 { return r }
+	if r := chk32(enclast256(a256, b256), x86._mm_aesenclast_si128(a0,b0), x86._mm_aesenclast_si128(a1,b1), 13); r != 42 { return r }
+	if r := chk32(dec256(a256, b256), x86._mm_aesdec_si128(a0,b0), x86._mm_aesdec_si128(a1,b1), 15); r != 42 { return r }
+	if r := chk32(declast256(a256, b256), x86._mm_aesdeclast_si128(a0,b0), x86._mm_aesdeclast_si128(a1,b1), 17); r != 42 { return r }
+	// Round-trip with arbitrary round keys (the AESNI sequence from
+	// core:crypto/aes decrypt_block_hw): xor K0, enc K1..K9, enclast K10,
+	// xor K10, dec imc(K9)..imc(K1), declast K0 - here xor is byte-wise
+	// over the broadcast key. The same schedule drives both lanes.
+	rk_b: [11][16]byte
+	for r in 0 ..< 11 {
+		for i in 0 ..< 16 { rk_b[r][i] = byte(r*41 + i*7 + 5) }
+	}
+	plain := a256
+	s := xor_rk(plain, rk_b[0])
+	for r in 1 ..< 10 { s = enc256(s, bcast(rk_b[r])) }
+	s = enclast256(s, bcast(rk_b[10]))
+	// Ciphertext must also match the 128-bit lane encryption.
+	c0 := x86._mm_xor_si128(a0, rk128(rk_b[0]))
+	c1 := x86._mm_xor_si128(a1, rk128(rk_b[0]))
+	for r in 1 ..< 10 {
+		c0 = x86._mm_aesenc_si128(c0, rk128(rk_b[r]))
+		c1 = x86._mm_aesenc_si128(c1, rk128(rk_b[r]))
+	}
+	c0 = x86._mm_aesenclast_si128(c0, rk128(rk_b[10]))
+	c1 = x86._mm_aesenclast_si128(c1, rk128(rk_b[10]))
+	if r := chk32(s, c0, c1, 21); r != 42 { return r }
+	s = xor_rk(s, rk_b[10])
+	for r := 9; r >= 1; r -= 1 { s = dec256(s, bcast_imc(rk_b[r])) }
+	s = declast256(s, bcast(rk_b[0]))
+	if b32(s) != ab { return 31 }
+	// Lane independence: swapped lanes encrypt to the swapped results.
+	swapped := cat(a1, a0)
+	if r := chk32(enc256(swapped, b256), x86._mm_aesenc_si128(a1,b0), x86._mm_aesenc_si128(a0,b1), 41); r != 42 { return r }
+	return 42
+}
+
+main :: proc() -> int {
+	return probe()
+}`,
+	},
+	{
 		// Loop-carried split of a Vec128 value (M8.145): `acc` is a
 		// #simd[4]f32 (Vec128) phi live at the loop header, both lane
 		// extracts read it at the top of the body and the update rewrites
@@ -10432,6 +10556,14 @@ main :: proc() -> int {
 	},
 }
 
+// PAIR_SSA_ONLY lists PAIR cases whose direct-emitter reference is
+// known-wrong today: the SSA exit must be 42 (the case's own
+// known-answer checks), not the direct exit. Remove a name once the
+// direct emitter lowers the same link names, restoring the plain
+// direct-equality assertion for it.
+@(private)
+PAIR_SSA_ONLY := []string{"vaes256_intrinsics"}
+
 @(test)
 test_pair_values_differential :: proc(t: ^testing.T) {
 	odinc := os.get_env("ODINC_BIN", context.allocator)
@@ -10496,6 +10628,13 @@ test_pair_values_differential :: proc(t: ^testing.T) {
 		}
 		delete(run_out)
 		delete(run_err)
+		// SSA-only cases (PAIR_SSA_ONLY): the direct reference is
+		// known-wrong, so the case's own known answer (42) is the
+		// expectation instead of the direct exit.
+		want_exit := run_exit
+		for only in PAIR_SSA_ONLY {
+			if c.name == only { want_exit = 42 }
+		}
 
 		for cfg in configs {
 			ssa_bin := fmt.aprintf("%s/main_ssa_%s", dir, cfg.name)
@@ -10521,7 +10660,7 @@ test_pair_values_differential :: proc(t: ^testing.T) {
 				testing.expectf(t, false, "%s (%s): cannot run SSA-compiled binary", c.name, cfg.name)
 				continue
 			}
-			testing.expectf(t, ssa_run_exit == run_exit, "%s (%s): ssa backend exit %d != direct emitter exit %d", c.name, cfg.name, ssa_run_exit, run_exit)
+			testing.expectf(t, ssa_run_exit == want_exit, "%s (%s): ssa backend exit %d != expected exit %d (direct %d)", c.name, cfg.name, ssa_run_exit, want_exit, run_exit)
 			delete(ssa_run_out)
 			delete(ssa_run_err)
 		}
