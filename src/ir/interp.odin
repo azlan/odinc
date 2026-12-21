@@ -118,7 +118,15 @@ interp_init_global :: proc(it: ^Interp, g: ^checked.Global, addr: u64) {
 	k := types.kind_of(tt, g.type)
 	size := types.size_of(tt, g.type)
 	if g.aggregate_bytes != nil {
-		copy(it.memory[int(addr):int(addr) + len(g.aggregate_bytes)], g.aggregate_bytes)
+		// Sema's aggregate image holds BE bit sets in little-endian logical
+		// byte order; the interpreter memory holds the BE memory image the
+		// native backends build (module_emit's permute), so typed loads,
+		// mirrored wide-set accesses and raw byte reads all agree.
+		img := make([]u8, len(g.aggregate_bytes))
+		defer delete(img)
+		copy(img, g.aggregate_bytes)
+		interp_bitset_image_permute_be(tt, g.type, img, 0)
+		copy(it.memory[int(addr):int(addr) + len(img)], img)
 		return
 	}
 	if len(g.inits) > 0 {
@@ -151,7 +159,9 @@ interp_init_global :: proc(it: ^Interp, g: ^checked.Global, addr: u64) {
 	}
 	if size <= 8 {
 		v := g.int_value
-		if interp_endian_be(tt, g.type) {
+		if es := bitset_be_elem_size(tt, g.type); es > 1 {
+			v = interp_bitset_chunk_swap(v, size, es)
+		} else if interp_endian_be(tt, g.type) {
 			v = byte_swap(v, size)
 		}
 		_ = mem_write_int(it, addr, size, v)
@@ -1676,6 +1686,97 @@ interp_endian_be :: proc(tt: ^types.Table, type_id: types.ID) -> bool {
 	return info.endian == 2
 }
 
+// interp_bitset_chunk_swap permutes `size` bytes held little-endianly in v
+// by the BE bit-set byte layout (whole-value reversal for scalar backings,
+// per-element reversal for array backings). An involution: the same
+// conversion serves loads and stores.
+@(private)
+interp_bitset_chunk_swap :: proc(v: u64, size: int, es: int) -> u64 {
+	res: u64 = 0
+	for i in 0 ..< size {
+		b := (v >> uint(8 * i)) & 0xff
+		res |= b << uint(8 * bitset_be_byte_pos(i, es, size))
+	}
+	return res
+}
+
+// interp_bitset_chunk_swap_word swaps the bytes within each es-byte chunk
+// of one full machine word (es 2, 4 or 8).
+@(private)
+interp_bitset_chunk_swap_word :: proc(v: u64, es: int) -> u64 {
+	res: u64 = 0
+	for off := 0; off < 8; off += es {
+		mask: u64 = ~u64(0) if es >= 8 else (u64(1) << uint(8 * es)) - 1
+		chunk := (v >> uint(8 * off)) & mask
+		res |= byte_swap(chunk, es) << uint(8 * off)
+	}
+	return res
+}
+
+// interp_bitset_image_permute_be permutes the BE bit-set segments of a
+// little-endian logical byte image into their BE memory representation, in
+// place (mirrors the direct emitter's bitset_image_permute_be).
+@(private)
+interp_bitset_image_permute_be :: proc(tt: ^types.Table, type_id: types.ID, buf: []u8, base: int, depth: int = 0) {
+	if depth > 32 {
+		return
+	}
+	sid := resolve_distinct_type(tt, type_id)
+	k := types.kind_of(tt, sid)
+	#partial switch k {
+	case .Bit_Set:
+		es := bitset_be_elem_size(tt, type_id)
+		if es <= 1 {
+			return
+		}
+		sz := types.size_of(tt, sid)
+		if base < 0 || base + sz > len(buf) {
+			return
+		}
+		tmp := make([]u8, sz)
+		defer delete(tmp)
+		copy(tmp, buf[base:base + sz])
+		for i in 0 ..< sz {
+			buf[base + bitset_be_byte_pos(i, es, sz)] = tmp[i]
+		}
+	case .Struct:
+		for f in types.struct_data(tt, sid).fields {
+			interp_bitset_image_permute_be(tt, f.type, buf, base + f.offset, depth + 1)
+		}
+	case .Array:
+		info := types.info_of(tt, sid)
+		ek := types.kind_of(tt, resolve_distinct_type(tt, info.elem))
+		if ek != .Bit_Set && ek != .Struct && ek != .Array && ek != .Union {
+			return
+		}
+		esz := types.size_of(tt, info.elem)
+		if esz <= 0 {
+			return
+		}
+		for i in 0 ..< info.array_len {
+			interp_bitset_image_permute_be(tt, info.elem, buf, base + i * esz, depth + 1)
+		}
+	case .Union:
+		udata := types.union_data(tt, sid)
+		if udata.tag_size == 0 || udata.tag_size > 8 {
+			return
+		}
+		tag_off := base + udata.tag_offset
+		if tag_off < 0 || tag_off + udata.tag_size > len(buf) {
+			return
+		}
+		tag: u64 = 0
+		for i in 0 ..< udata.tag_size {
+			tag |= u64(buf[tag_off + i]) << (8 * uint(i))
+		}
+		idx := i64(tag) if udata.no_nil else i64(tag) - 1
+		if idx < 0 || idx >= i64(len(udata.variants)) {
+			return
+		}
+		interp_bitset_image_permute_be(tt, udata.variants[idx], buf, base, depth + 1)
+	}
+}
+
 @(private)
 interp_load :: proc(it: ^Interp, addr: u64, type_id: types.ID) -> (r: Reg, ok: bool) {
 	tt := it.m.tt
@@ -1716,7 +1817,16 @@ interp_load :: proc(it: ^Interp, addr: u64, type_id: types.ID) -> (r: Reg, ok: b
 			}
 			hi = h
 		}
-		if interp_endian_be(tt, type_id) {
+		if es := bitset_be_elem_size(tt, type_id); es > 1 {
+			// BE bit set: whole-value exchange for a scalar backing
+			// spanning the pair, per-element chunk swaps otherwise.
+			if es >= 16 {
+				lo, hi = byte_swap(hi, 8), byte_swap(lo, 8)
+			} else {
+				lo = interp_bitset_chunk_swap_word(lo, es)
+				hi = interp_bitset_chunk_swap_word(hi, es)
+			}
+		} else if interp_endian_be(tt, type_id) {
 			if size == 16 {
 				// Big-endian pair: the high word's bytes come first.
 				lo, hi = byte_swap(hi, 8), byte_swap(lo, 8)
@@ -1755,7 +1865,9 @@ interp_load :: proc(it: ^Interp, addr: u64, type_id: types.ID) -> (r: Reg, ok: b
 	if !read_ok {
 		return {}, false
 	}
-	if interp_endian_be(tt, type_id) {
+	if es := bitset_be_elem_size(tt, type_id); es > 1 {
+		v = interp_bitset_chunk_swap(v, size, es)
+	} else if interp_endian_be(tt, type_id) {
 		v = byte_swap(v, size)
 	}
 	return Reg{class = cls, i = normalize_int_bits(k, v)}, true
@@ -1785,7 +1897,15 @@ interp_store :: proc(it: ^Interp, addr: u64, type_id: types.ID, r: Reg) -> bool 
 		}
 		size := types.size_of(tt, type_id)
 		w_lo, w_hi := lo, hi
-		if interp_endian_be(tt, type_id) {
+		if es := bitset_be_elem_size(tt, type_id); es > 1 {
+			if es >= 16 {
+				w_lo = byte_swap(hi, 8)
+				w_hi = byte_swap(lo, 8)
+			} else {
+				w_lo = interp_bitset_chunk_swap_word(lo, es)
+				w_hi = interp_bitset_chunk_swap_word(hi, es)
+			}
+		} else if interp_endian_be(tt, type_id) {
 			if size == 16 {
 				// Big-endian pair: the swapped high word goes first.
 				w_lo = byte_swap(hi, 8)
@@ -1822,7 +1942,9 @@ interp_store :: proc(it: ^Interp, addr: u64, type_id: types.ID, r: Reg) -> bool 
 		return mem_write_int(it, addr, 8, bits)
 	}
 	v := r.i
-	if interp_endian_be(tt, type_id) {
+	if es := bitset_be_elem_size(tt, type_id); es > 1 {
+		v = interp_bitset_chunk_swap(v, size, es)
+	} else if interp_endian_be(tt, type_id) {
 		v = byte_swap(v, size)
 	}
 	return mem_write_int(it, addr, size, v)

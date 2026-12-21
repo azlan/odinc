@@ -457,6 +457,28 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 					} else if is_int_scalar_kind(kind) {
 						emit_load_int_from_mem(e, kind, base, disp)
 						mov_m64_r64(e, .RBP, -word_slot, .RAX)
+					} else if kind == .Bit_Set {
+						// Stack slots hold the BE memory image: swap back to
+						// host order (as in emit_param_moves_linear).
+						es := bitset_be_elem_size(tt, type_id)
+						load_disp := disp
+						if es >= 16 && words == 2 {
+							load_disp = disp + i32(8 * (1 - 2 * w))
+						}
+						mov_r64_m64(e, .RAX, base, load_disp)
+						if es > 1 && words == 2 && es >= 16 {
+							bswap_r64(e, .RAX)
+						} else if es > 1 && words == 2 {
+							enc_swap_chunks(e, .RAX, 8, es)
+						} else if es > 1 {
+							sz := types.size_of(tt, type_id)
+							if sz < 8 {
+								mov_r64_imm64(e, .RCX, (u64(1) << uint(8 * sz)) - 1)
+								and_r64_r64(e, .RAX, .RCX)
+							}
+							enc_bitset_word_swap(e, tt, type_id)
+						}
+						mov_m64_r64(e, .RBP, -word_slot, .RAX)
 					} else {
 						mov_r64_m64(e, .RAX, base, disp)
 						mov_m64_r64(e, .RBP, -word_slot, .RAX)
@@ -791,11 +813,13 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 	moves := make([dynamic]M_Move)
 	defer delete(moves)
 	Stack_Param :: struct {
-		loc:  Arg_Location,
-		dst:  M_Operand,
-		kind: types.Kind,
-		word: int,
-		vec:  bool,
+		loc:     Arg_Location,
+		dst:     M_Operand,
+		kind:    types.Kind,
+		type_id: types.ID,
+		words:   int,
+		word:    int,
+		vec:     bool,
 	}
 	stack_params := make([dynamic]Stack_Param)
 	defer delete(stack_params)
@@ -829,7 +853,7 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 		}
 		if loc.kind == .Stack {
 			for w in 0 ..< words {
-				append(&stack_params, Stack_Param{loc = loc, dst = loc_operand(vl, w), kind = kind, word = w})
+				append(&stack_params, Stack_Param{loc = loc, dst = loc_operand(vl, w), kind = kind, type_id = type_id, words = words, word = w})
 			}
 		} else if loc.float_reg {
 			append(&moves, M_Move{dst = loc_operand(vl), src = m_xmm(Xmm(u8(loc.reg_start))), type_id = type_id})
@@ -919,6 +943,35 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 			}
 		} else if is_int_scalar_kind(sp.kind) {
 			emit_load_int_from_mem(e, sp.kind, base, disp)
+			if sp.dst.kind == .GP {
+				mov_r64_r64(e, Reg(u8(sp.dst.id)), .RAX)
+			} else {
+				mov_m64_r64(e, .RBP, -sp.dst.disp, .RAX)
+			}
+		} else if sp.kind == .Bit_Set {
+			// Stack slots hold the memory image: swap BE sets back to the
+			// host logical value (the caller's typed store swapped to BE;
+			// register parameters arrive host-order and skip this).
+			es := bitset_be_elem_size(tt, sp.type_id)
+			load_disp := disp
+			if es >= 16 && sp.words == 2 {
+				// Whole-value BE pair: this word holds the other word's
+				// bytes, byte-swapped.
+				load_disp = disp + i32(8 * (1 - 2 * sp.word))
+			}
+			mov_r64_m64(e, .RAX, base, load_disp)
+			if es > 1 && sp.words == 2 && es >= 16 {
+				bswap_r64(e, .RAX)
+			} else if es > 1 && sp.words == 2 {
+				enc_swap_chunks(e, .RAX, 8, es)
+			} else if es > 1 {
+				sz := types.size_of(tt, sp.type_id)
+				if sz < 8 {
+					mov_r64_imm64(e, .RCX, (u64(1) << uint(8 * sz)) - 1)
+					and_r64_r64(e, .RAX, .RCX)
+				}
+				enc_bitset_word_swap(e, tt, sp.type_id)
+			}
 			if sp.dst.kind == .GP {
 				mov_r64_r64(e, Reg(u8(sp.dst.id)), .RAX)
 			} else {

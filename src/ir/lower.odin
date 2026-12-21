@@ -7895,6 +7895,48 @@ bitset_mem_size :: proc(l: ^Lowerer, ty: types.ID) -> int {
 	return types.size_of(l.tt, resolve_distinct_type(l.tt, ty))
 }
 
+// bitset_be_elem_size is the big-endian element size of a bit set's backing
+// layout in bytes (mirrors the direct emitter's bitset_be_elem_size in
+// module_emit.odin): the size of a scalar BE backing (u16be..u128be), or of
+// the element type of a BE array backing ([4]u64be). Zero for little-endian
+// sets and non-bit-sets.
+@(private)
+bitset_be_elem_size :: proc(tt: ^types.Table, ty: types.ID) -> int {
+	base := resolve_distinct_type(tt, ty)
+	info := types.info_of(tt, base)
+	if info.kind != .Bit_Set || info.key_elem == types.INVALID {
+		return 0
+	}
+	kid := resolve_distinct_type(tt, info.key_elem)
+	kinfo := types.info_of(tt, kid)
+	if kinfo.endian == 2 {
+		return types.size_of(tt, kid)
+	}
+	if kinfo.kind == .Array {
+		eid := resolve_distinct_type(tt, kinfo.elem)
+		if types.info_of(tt, eid).endian == 2 {
+			return types.size_of(tt, eid)
+		}
+	}
+	return 0
+}
+
+// bitset_be_byte_pos is the memory-image byte position of logical backing
+// byte `byte_idx` in a BE bit set of `total` bytes with element size `es`
+// (host-side computation; an involution). Scalar BE backings reverse the
+// whole value; array BE backings reverse within each element.
+@(private)
+bitset_be_byte_pos :: proc(byte_idx, es, total: int) -> int {
+	if es <= 1 {
+		return byte_idx
+	}
+	if es >= total {
+		return total - 1 - byte_idx
+	}
+	within := byte_idx % es
+	return byte_idx - within + (es - 1 - within)
+}
+
 // bitset_alloca reserves an object of a wide bit set type.
 @(private)
 bitset_alloca :: proc(l: ^Lowerer, ty: types.ID) -> Value_ID {
@@ -7919,6 +7961,26 @@ bitset_byte :: proc(l: ^Lowerer, base: Value_ID, bi: int) -> Value_ID {
 @(private)
 bitset_byte_store :: proc(l: ^Lowerer, base: Value_ID, bi: int, v: Value_ID) {
 	store(&l.b, field_ptr(&l.b, base, bi, types.add_pointer(l.tt, types.U8)), v)
+}
+
+// bitset_be_mirror_offset maps a logical backing byte offset (a U64 value)
+// to its position in the BE memory image of a wide bit set. Identity for
+// little-endian sets. Element sizes are powers of two, so the within-element
+// mirror is a masked complement; a scalar BE backing spanning the whole
+// object mirrors against the total size.
+@(private)
+bitset_be_mirror_offset :: proc(l: ^Lowerer, ty: types.ID, off: Value_ID) -> Value_ID {
+	es := bitset_be_elem_size(l.tt, ty)
+	if es <= 1 {
+		return off
+	}
+	size := bitset_mem_size(l, ty)
+	if es >= size {
+		return binary(&l.b, .Sub, types.U64, const_int(&l.b, types.U64, u64(size - 1)), off)
+	}
+	within := binary(&l.b, .And, types.U64, off, const_int(&l.b, types.U64, u64(es - 1)))
+	mirrored := binary(&l.b, .Sub, types.U64, const_int(&l.b, types.U64, u64(es - 1)), within)
+	return binary(&l.b, .Or, types.U64, binary(&l.b, .And, types.U64, off, const_int(&l.b, types.U64, u64(-es))), mirrored)
 }
 
 // Bitset_Op is the bitwise operation of a wide set binary expression, named
@@ -7999,16 +8061,47 @@ bitset_named_mask_lane :: proc(l: ^Lowerer, ty: types.ID, lane: int) -> u64 {
 	return mask
 }
 
+// bitset_be_named_mask_lane is the named-bits mask of the 8-byte chunk at
+// byte offset `chunk_off` of a wide BE bit set's memory image, as loaded
+// into a register: the logical lane masks permuted by the BE byte layout
+// (mirrors the direct emitter's bitset_be_chunk_mask).
+@(private)
+bitset_be_named_mask_lane :: proc(l: ^Lowerer, ty: types.ID, chunk_off: int) -> u64 {
+	es := bitset_be_elem_size(l.tt, ty)
+	size := bitset_mem_size(l, ty)
+	mask: u64 = 0
+	lanes := (size + 7) / 8
+	for lane in 0 ..< lanes {
+		lm := bitset_named_mask_lane(l, ty, lane)
+		for b in 0 ..< 64 {
+			if lm & (u64(1) << uint(b)) != 0 {
+				lbit := lane * 64 + b
+				bp := bitset_be_byte_pos(lbit / 8, es, size)
+				if bp >= chunk_off && bp < chunk_off + 8 {
+					mask |= u64(1) << uint((bp - chunk_off) * 8 + (lbit % 8))
+				}
+			}
+		}
+	}
+	return mask
+}
+
 // lower_bitset_mem_not complements a wide bit set, keeping only the bits that
-// name an element (like the direct emitter's wide complement).
+// name an element (like the direct emitter's wide complement). The object
+// holds the BE memory image for BE backings, so the named mask is permuted
+// to match (the bitwise complement itself is position-invariant).
 @(private)
 lower_bitset_mem_not :: proc(l: ^Lowerer, ty: types.ID, x: Value_ID) -> Value_ID {
 	size := bitset_mem_size(l, ty)
 	res := bitset_alloca(l, ty)
 	words := size / 8
+	es := bitset_be_elem_size(l.tt, ty)
 	for wi in 0 ..< words {
 		w := unary(&l.b, .Not, types.U64, bitset_word(l, x, wi))
 		mask := bitset_named_mask_lane(l, ty, wi)
+		if es > 1 {
+			mask = bitset_be_named_mask_lane(l, ty, wi * 8)
+		}
 		if mask != ~u64(0) {
 			w = binary(&l.b, .And, types.U64, w, const_int(&l.b, types.U64, mask))
 		}
@@ -8018,6 +8111,10 @@ lower_bitset_mem_not :: proc(l: ^Lowerer, ty: types.ID, x: Value_ID) -> Value_ID
 		off := words * 8 + bi
 		b := unary(&l.b, .Not, types.U8, bitset_byte(l, x, off))
 		mask := u8(bitset_named_mask_lane(l, ty, words) >> uint(bi * 8))
+		if es > 1 {
+			logical := bitset_be_byte_pos(off, es, size)
+			mask = u8(bitset_named_mask_lane(l, ty, logical / 8) >> uint((logical % 8) * 8))
+		}
 		if mask != 0xff {
 			b = binary(&l.b, .And, types.U8, b, const_int(&l.b, types.U8, u64(mask)))
 		}
@@ -8171,6 +8268,10 @@ lower_bitset_mem_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		in_range := icmp(&l.b, .Ult, types.BOOL, idx, const_int(&l.b, types.U64, u64(size * 8)))
 		off := binary(&l.b, .Shr, types.U64, idx, const_int(&l.b, types.U64, 3))
 		safe_off := select_value(&l.b, types.U64, in_range, off, const_int(&l.b, types.U64, 0))
+		// The object holds the memory image: for BE backings the bit's byte
+		// mirrors within its backing element (the direct emitter's wide
+		// set literals).
+		safe_off = bitset_be_mirror_offset(l, e.type, safe_off)
 		addr := elem_ptr(&l.b, obj, safe_off, 1, 0, types.add_pointer(l.tt, types.U8))
 		bit := binary(&l.b, .And, types.U64, idx, const_int(&l.b, types.U64, 7))
 		mask64 := binary(&l.b, .Shl, types.U64, const_int(&l.b, types.U64, 1), bit)
@@ -8205,6 +8306,10 @@ lower_bit_set_in :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		// Clamp the address so the load is always in bounds; the range flag
 		// gates the result instead.
 		safe_off := select_value(&l.b, types.U64, in_range, off, const_int(&l.b, types.U64, 0))
+		// The object holds the memory image: mirror the byte index within
+		// its backing element for BE backings (the direct emitter's wide
+		// membership; LE sets are unaffected).
+		safe_off = bitset_be_mirror_offset(l, e.right.type, safe_off)
 		addr := elem_ptr(&l.b, set, safe_off, 1, 0, types.add_pointer(l.tt, types.U8))
 		byte := convert(&l.b, .Ext, types.U64, load(&l.b, addr, types.U8))
 		shift := binary(&l.b, .And, types.U64, idx, const_int(&l.b, types.U64, 7))

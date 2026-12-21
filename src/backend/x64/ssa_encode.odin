@@ -1041,7 +1041,9 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		if is_float || is_vec {
 			xmm = mxmm(.XMM0)
 		}
-		if tt != nil && types.info_of(tt, inst.type).endian != 0 {
+		if tt != nil && (types.info_of(tt, inst.type).endian != 0 || (kind == .Bit_Set && bitset_be_elem_size(tt, inst.type) > 1)) {
+			// The endian swap (whole-value or per-element chunks) clobbers
+			// R10/R11 as scratch.
 			gp = MASK_ALL_GP
 		}
 	case .Store:
@@ -1049,7 +1051,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		if is_float || is_vec {
 			xmm = mxmm(.XMM0)
 		}
-		if tt != nil && types.info_of(tt, inst.type).endian != 0 {
+		if tt != nil && (types.info_of(tt, inst.type).endian != 0 || (kind == .Bit_Set && bitset_be_elem_size(tt, inst.type) > 1)) {
 			gp = MASK_ALL_GP
 		}
 	case .Store_Stack:
@@ -1057,6 +1059,9 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 			xmm = mxmm(.XMM0)
 		} else {
 			gp = mgp(.RAX)
+		}
+		if tt != nil && kind == .Bit_Set && bitset_be_elem_size(tt, inst.type) > 1 {
+			gp = MASK_ALL_GP
 		}
 	}
 	return
@@ -2098,7 +2103,14 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			case:
 				emit_load_int_from_mem(e, kind, .RAX, disp)
 			}
-			emit_endian_mem_swap(&s.tmp_pb, inst.type)
+			if kind == .Bit_Set {
+				// Layout-aware BE swap: whole value for scalar backings,
+				// per-element chunks for array backings (the direct
+				// emitter's emit_bitset_endian_swap).
+				enc_bitset_word_swap(e, s.tt, inst.type)
+			} else {
+				emit_endian_mem_swap(&s.tmp_pb, inst.type)
+			}
 			if kind == .Bit_Set {
 				// Out-of-range bits are not part of the value (the direct
 				// emitter masks them on every load).
@@ -2144,10 +2156,15 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			}
 		} else {
 			enc_load_gp(s, inst.b, .RAX)
-			emit_endian_mem_swap(&s.tmp_pb, inst.type)
 			if kind == .Bit_Set {
+				// Per-element chunk swap for array-backed BE sets (the
+				// whole-value swap for scalar backings). The chunk swap
+				// clobbers R10/R11, so reload the address afterwards.
+				enc_bitset_word_swap(e, s.tt, inst.type)
+				enc_load_gp(s, inst.a, .R10)
 				enc_store_bitset(s, inst.type, .R10, disp)
 			} else {
+				emit_endian_mem_swap(&s.tmp_pb, inst.type)
 				emit_store_int_reg_to_mem(e, kind, .R10, disp, .RAX)
 			}
 		}
@@ -2173,10 +2190,11 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			}
 		} else {
 			enc_load_gp(s, inst.b, .RAX)
-			emit_endian_mem_swap(&s.tmp_pb, inst.type)
 			if kind == .Bit_Set {
+				enc_bitset_word_swap(e, s.tt, inst.type)
 				enc_store_bitset(s, inst.type, .RSP, disp)
 			} else {
+				emit_endian_mem_swap(&s.tmp_pb, inst.type)
 				emit_store_int_reg_to_mem(e, kind, .RSP, disp, .RAX)
 			}
 		}
@@ -2439,6 +2457,67 @@ enc_count_zeros :: proc(s: ^M_Encoder, inst: ^M_Instr, leading: bool) {
 	if kind := types.kind_of(&s.m.program.types, inst.type); is_int_scalar_kind(kind) {
 		emit_normalize_rax(e, kind)
 	}
+}
+
+// enc_swap_chunks swaps the bytes within each elem_size-byte chunk of reg
+// (byte_width <= 8) in place, using R10/R11 as scratch. Unlike the direct
+// emitter's emit_bitset_swap_chunks it clears each chunk before OR-ing the
+// swapped value back - including a full-width chunk, where the direct
+// helper ORs the swap into the unmodified register (corrupting 8-byte
+// scalar-BE words and [2]u64be pair words with host|BE duplicates, e.g.
+// the direct emitter's BS8BE equality answers).
+@(private)
+enc_swap_chunks :: proc(e: ^Emitter, reg: Reg, byte_width, elem_size: int) {
+	if elem_size <= 1 {
+		return
+	}
+	for off := 0; off < byte_width; off += elem_size {
+		chunk := elem_size
+		if off + chunk > byte_width {
+			chunk = byte_width - off
+		}
+		mov_r64_r64(e, .R10, reg)
+		if off > 0 {
+			shr_r64_imm8(e, .R10, u8(8 * off))
+		}
+		if chunk < 8 {
+			chunk_mask := (u64(1) << uint(8 * chunk)) - 1
+			if chunk_mask <= 0xFFFF_FFFF {
+				and_r64_imm32(e, .R10, u32(chunk_mask))
+			} else {
+				mov_r64_imm64(e, .R11, chunk_mask)
+				and_r64_r64(e, .R10, .R11)
+			}
+		}
+		bswap_r64(e, .R10)
+		if chunk < 8 {
+			shr_r64_imm8(e, .R10, u8(64 - 8 * chunk))
+		}
+		if off > 0 {
+			shl_r64_imm8(e, .R10, u8(8 * off))
+		}
+		if chunk == 8 && off == 0 {
+			mov_r64_r64(e, reg, .R10)
+		} else {
+			clear_mask := ~(((u64(1) << uint(8 * chunk)) - 1) << uint(8 * off))
+			mov_r64_imm64(e, .R11, clear_mask)
+			and_r64_r64(e, reg, .R11)
+			or_r64_r64(e, reg, .R10)
+		}
+	}
+}
+
+// enc_bitset_word_swap swaps RAX between host order and the BE memory image
+// of a one-word bit set (whole value for scalar backings, per-element
+// chunks for array backings). Self-inverse.
+@(private)
+enc_bitset_word_swap :: proc(e: ^Emitter, tt: ^types.Table, type_id: types.ID) {
+	es := bitset_be_elem_size(tt, type_id)
+	if es <= 1 {
+		return
+	}
+	size := types.size_of(tt, type_id)
+	enc_swap_chunks(e, .RAX, size, es)
 }
 
 // enc_load_bitset_raw loads a one-word bit set from [base + disp] into RAX by

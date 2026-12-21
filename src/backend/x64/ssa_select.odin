@@ -2280,6 +2280,25 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			sel_fail(s, "stack argument word count mismatch")
 			return
 		}
+		// A BE bit-set pair passes its memory image on the stack: swap the
+		// words to BE order in temps (whole-value exchange for a scalar
+		// backing, per-element chunks for an array backing), matching the
+		// typed store the direct emitter uses for stack arguments. The
+		// callee's stack-parameter load swaps back.
+		stack_words := [2]VReg{INVALID_VREG, INVALID_VREG}
+		if words > 1 {
+			if es := bitset_be_elem_size(s.tt, arg_types[i]); es >= 16 {
+				stack_words[0] = m_new_vreg(s.mir, .Int, types.U64)
+				stack_words[1] = m_new_vreg(s.mir, .Int, types.U64)
+				m_emit(s.mir, M_Instr{op = .Bswap, type = types.U64, dst = m_vreg(stack_words[0]), a = m_vreg_word(av, 1)})
+				m_emit(s.mir, M_Instr{op = .Bswap, type = types.U64, dst = m_vreg(stack_words[1]), a = m_vreg_word(av, 0)})
+			} else if es > 1 {
+				for w in 0 ..< 2 {
+					stack_words[w] = m_new_vreg(s.mir, .Int, types.U64)
+					sel_bitset_word_chunk_swap(s, m_vreg(stack_words[w]), m_vreg_word(av, w), es)
+				}
+			}
+		}
 		for w in 0 ..< words {
 			// Each word of a 2-word stack argument is a plain machine word:
 			// the pair type itself is not a memory-encodable kind.
@@ -2288,7 +2307,11 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 				sel_fail(s, "stack argument of unsupported type")
 				return
 			}
-			m_emit(s.mir, M_Instr{op = .Store_Stack, type = wt, a = m_stack(loc.stack_offset + 8 * w), b = m_vreg_word(av, w)})
+			b_op := m_vreg_word(av, w)
+			if stack_words[w] != INVALID_VREG {
+				b_op = m_vreg(stack_words[w])
+			}
+			m_emit(s.mir, M_Instr{op = .Store_Stack, type = wt, a = m_stack(loc.stack_offset + 8 * w), b = b_op})
 		}
 	}
 	// Register arguments (and the context slot) are one parallel move: a
@@ -3306,6 +3329,39 @@ sel_bitset_range_mask :: proc(s: ^Sel, v: VReg, ty: types.ID) {
 	}
 }
 
+// sel_bitset_word_chunk_swap writes dst = src with the bytes swapped within
+// each es-byte chunk of the word (es 2, 4 or 8): the per-element BE swap of
+// one word of a bit set's memory image to or from host order. The swap is an
+// involution, so loads and stores share it.
+@(private)
+sel_bitset_word_chunk_swap :: proc(s: ^Sel, dst: M_Operand, src: M_Operand, es: int) {
+	if es == 8 {
+		m_emit(s.mir, M_Instr{op = .Bswap, type = types.U64, dst = dst, a = src})
+		return
+	}
+	// Swap adjacent bytes within each 16-bit lane.
+	a := m_new_vreg(s.mir, .Int, types.U64)
+	b := m_new_vreg(s.mir, .Int, types.U64)
+	x := m_new_vreg(s.mir, .Int, types.U64)
+	m_emit(s.mir, M_Instr{op = .Shr, type = types.U64, dst = m_vreg(a), a = src, b = m_imm(8)})
+	m_emit(s.mir, M_Instr{op = .And, type = types.U64, dst = m_vreg(a), a = m_vreg(a), b = m_imm(i64(0x00FF_00FF_00FF_00FF))})
+	m_emit(s.mir, M_Instr{op = .Shl, type = types.U64, dst = m_vreg(b), a = src, b = m_imm(8)})
+	m_emit(s.mir, M_Instr{op = .And, type = types.U64, dst = m_vreg(b), a = m_vreg(b), b = m_imm(transmute(i64)u64(0xFF00_FF00_FF00_FF00))})
+	m_emit(s.mir, M_Instr{op = .Or, type = types.U64, dst = m_vreg(x), a = m_vreg(a), b = m_vreg(b)})
+	if es == 2 {
+		m_emit(s.mir, M_Instr{op = .Mov, type = types.U64, dst = dst, a = m_vreg(x)})
+		return
+	}
+	// Swap the 16-bit halves within each 32-bit lane (es == 4).
+	c := m_new_vreg(s.mir, .Int, types.U64)
+	d := m_new_vreg(s.mir, .Int, types.U64)
+	m_emit(s.mir, M_Instr{op = .Shr, type = types.U64, dst = m_vreg(c), a = m_vreg(x), b = m_imm(16)})
+	m_emit(s.mir, M_Instr{op = .And, type = types.U64, dst = m_vreg(c), a = m_vreg(c), b = m_imm(i64(0x0000_FFFF_0000_FFFF))})
+	m_emit(s.mir, M_Instr{op = .Shl, type = types.U64, dst = m_vreg(d), a = m_vreg(x), b = m_imm(16)})
+	m_emit(s.mir, M_Instr{op = .And, type = types.U64, dst = m_vreg(d), a = m_vreg(d), b = m_imm(transmute(i64)u64(0xFFFF_0000_FFFF_0000))})
+	m_emit(s.mir, M_Instr{op = .Or, type = types.U64, dst = dst, a = m_vreg(c), b = m_vreg(d)})
+}
+
 // sel_pair_load_bitset loads a 9..15-byte bit set: the low word, then the
 // exact tail bytes zero-extended into the high word (the direct emitter's
 // emit_load_bitset_tail). Loading a whole second word would read past the
@@ -3364,7 +3420,8 @@ sel_pair_load_bitset :: proc(s: ^Sel, dst: VReg, addr: VReg, addr_type: types.ID
 		}
 		m_emit(s.mir, M_Instr{op = .Or, type = types.INT, dst = hi, a = hi, b = m_vreg(t)})
 	}
-	sel_bitset_range_mask(s, dst, ty)
+	// No range mask here: sel_pair_load applies it after any BE chunk swap,
+	// since the mask is in logical bit positions.
 }
 
 // sel_pair_store_bitset stores a 9..15-byte bit set: the low word, then only
@@ -3405,6 +3462,14 @@ sel_pair_store_bitset :: proc(s: ^Sel, addr: VReg, val: VReg, addr_type: types.I
 sel_pair_load :: proc(s: ^Sel, dst: VReg, addr: VReg, addr_type: types.ID, val_type: types.ID) {
 	if bitset_is_pair(s.tt, val_type) && types.size_of(s.tt, val_type) < 16 {
 		sel_pair_load_bitset(s, dst, addr, addr_type, val_type)
+		if es := bitset_be_elem_size(s.tt, val_type); es > 1 {
+			// Array-backed BE set: swap each word's bytes within its
+			// backing elements (8 is a multiple of every es < 16 here,
+			// and the zero-extended tail chunks stay aligned).
+			sel_bitset_word_chunk_swap(s, m_vreg_word(dst, 0), m_vreg_word(dst, 0), es)
+			sel_bitset_word_chunk_swap(s, m_vreg_word(dst, 1), m_vreg_word(dst, 1), es)
+		}
+		sel_bitset_range_mask(s, dst, val_type)
 		return
 	}
 	// Two address temporaries: the first word's destination may reuse the
@@ -3418,7 +3483,7 @@ sel_pair_load :: proc(s: ^Sel, dst: VReg, addr: VReg, addr_type: types.ID, val_t
 	}
 	m_emit(s.mir, M_Instr{op = .Mov, type = addr_type, dst = m_vreg(lo), a = m_vreg(addr)})
 	m_emit(s.mir, M_Instr{op = .Lea, type = addr_type, dst = m_vreg(hi), a = m_vreg(lo), imm = 8})
-	if wt == types.INT && effective_endian(s.tt, val_type) == 2 {
+	if wt == types.INT && (effective_endian(s.tt, val_type) == 2 || bitset_be_elem_size(s.tt, val_type) >= 16) {
 		// Big-endian pair (u128be/i128be, 16-byte BE bit set): the high
 		// word's bytes come first, each word byte-swapped - the direct
 		// emitter's 16-byte endian swap. The word stores below are plain
@@ -3433,11 +3498,26 @@ sel_pair_load :: proc(s: ^Sel, dst: VReg, addr: VReg, addr_type: types.ID, val_t
 	}
 	m_emit(s.mir, M_Instr{op = .Load, type = wt, dst = m_vreg_word(dst, 0), a = m_vreg(lo)})
 	m_emit(s.mir, M_Instr{op = .Load, type = wt, dst = m_vreg_word(dst, 1), a = m_vreg(hi)})
+	if es := bitset_be_elem_size(s.tt, val_type); es > 1 && wt == types.INT {
+		// Array-backed BE pair ([2]u64be, [4]u32be, ...): swap within
+		// each backing element, words stay in place.
+		sel_bitset_word_chunk_swap(s, m_vreg_word(dst, 0), m_vreg_word(dst, 0), es)
+		sel_bitset_word_chunk_swap(s, m_vreg_word(dst, 1), m_vreg_word(dst, 1), es)
+	}
 }
 
 @(private)
 sel_pair_store :: proc(s: ^Sel, addr: VReg, val: VReg, addr_type: types.ID, val_type: types.ID) {
 	if bitset_is_pair(s.tt, val_type) && types.size_of(s.tt, val_type) < 16 {
+		if es := bitset_be_elem_size(s.tt, val_type); es > 1 {
+			// Swap to the memory image in a temp pair first; the tail
+			// store then writes the exact BE tail bytes.
+			tmp := m_new_vreg(s.mir, .Pair_Int, types.INT)
+			sel_bitset_word_chunk_swap(s, m_vreg_word(tmp, 0), m_vreg_word(val, 0), es)
+			sel_bitset_word_chunk_swap(s, m_vreg_word(tmp, 1), m_vreg_word(val, 1), es)
+			sel_pair_store_bitset(s, addr, tmp, addr_type, val_type)
+			return
+		}
 		sel_pair_store_bitset(s, addr, val, addr_type, val_type)
 		return
 	}
@@ -3449,7 +3529,7 @@ sel_pair_store :: proc(s: ^Sel, addr: VReg, val: VReg, addr_type: types.ID, val_
 	}
 	m_emit(s.mir, M_Instr{op = .Mov, type = addr_type, dst = m_vreg(lo), a = m_vreg(addr)})
 	m_emit(s.mir, M_Instr{op = .Lea, type = addr_type, dst = m_vreg(hi), a = m_vreg(lo), imm = 8})
-	if wt == types.INT && effective_endian(s.tt, val_type) == 2 {
+	if wt == types.INT && (effective_endian(s.tt, val_type) == 2 || bitset_be_elem_size(s.tt, val_type) >= 16) {
 		// Big-endian pair (u128be/i128be, 16-byte BE bit set): store the
 		// byte-swapped high word first, then the byte-swapped low word
 		// (the direct emitter's 16-byte endian swap). The word stores
@@ -3458,6 +3538,16 @@ sel_pair_store :: proc(s: ^Sel, addr: VReg, val: VReg, addr_type: types.ID, val_
 		w1 := m_new_vreg(s.mir, .Int, types.U64)
 		m_emit(s.mir, M_Instr{op = .Bswap, type = types.U64, dst = m_vreg(w0), a = m_vreg_word(val, 1)})
 		m_emit(s.mir, M_Instr{op = .Bswap, type = types.U64, dst = m_vreg(w1), a = m_vreg_word(val, 0)})
+		m_emit(s.mir, M_Instr{op = .Store, type = wt, a = m_vreg(lo), b = m_vreg(w0)})
+		m_emit(s.mir, M_Instr{op = .Store, type = wt, a = m_vreg(hi), b = m_vreg(w1)})
+		return
+	}
+	if es := bitset_be_elem_size(s.tt, val_type); es > 1 && wt == types.INT {
+		// Array-backed BE pair: swap within each backing element.
+		w0 := m_new_vreg(s.mir, .Int, types.U64)
+		w1 := m_new_vreg(s.mir, .Int, types.U64)
+		sel_bitset_word_chunk_swap(s, m_vreg(w0), m_vreg_word(val, 0), es)
+		sel_bitset_word_chunk_swap(s, m_vreg(w1), m_vreg_word(val, 1), es)
 		m_emit(s.mir, M_Instr{op = .Store, type = wt, a = m_vreg(lo), b = m_vreg(w0)})
 		m_emit(s.mir, M_Instr{op = .Store, type = wt, a = m_vreg(hi), b = m_vreg(w1)})
 		return
