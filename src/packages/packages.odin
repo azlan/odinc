@@ -541,10 +541,24 @@ destroy_loaded :: proc(l: ^Loaded) {
 	destroy_loaded_packages(l)
 }
 
+// Main_Alias keeps references to a renamed entry-package declaration
+// resolving: the driver renames a test package's `main` procedure before
+// checking (the testing runner then provides the entry point) and the rewriter
+// maps the old name to the new one. Both strings are borrowed.
+Main_Alias :: struct {
+	from, to: string,
+}
+
 // Mutates main_file in place: recursively loads imports, flattens all imported
 // declarations into main_file with mangled top-level names, rewrites qualified
 // and unqualified references, and moves ownership lists into main_file.
-load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List, show_timings: bool = false, precheck := Fingerprint_Precheck{}, seed_fp := Fingerprint{}, fingerprint_out: ^Fingerprint = nil, manifest_paths: ^Manifest_Paths = nil, rewrite_out: ^Rewriting_Context = nil, pruner := Package_Pruner{}, main_text: string = "") -> (loaded: Loaded, ok: bool) {
+//
+// main_path is the entry given on the command line: a .odin file, or a package
+// directory. extra_main_files are the entry package's remaining files (a
+// directory entry): they join package 0 and are merged into main_file exactly
+// like imported files, each keeping its own file index for import aliases and
+// file-private names.
+load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List, show_timings: bool = false, precheck := Fingerprint_Precheck{}, seed_fp := Fingerprint{}, fingerprint_out: ^Fingerprint = nil, manifest_paths: ^Manifest_Paths = nil, rewrite_out: ^Rewriting_Context = nil, pruner := Package_Pruner{}, main_text: string = "", extra_main_files: []^ast.File = nil, main_alias := Main_Alias{}) -> (loaded: Loaded, ok: bool) {
 	if main_file == nil {
 		diag.add(diags, 0, "cannot load packages for a missing main file")
 		return loaded, false
@@ -564,12 +578,14 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	// A deferred body keeps the package tables alive for its late rewrite.
 	defer if !ctx.lazy_retained { destroy_context(&ctx) }
 
-	// The main package directory is the spelled directory of the entry file,
-	// canonicalized through symlinks of the DIRECTORY only. A file reached
-	// through a symlink keeps its spelled name: its imports resolve relative
-	// to the directory it was named from (the official driver builds the
-	// package directory, not the file's real location).
-	main_dir_path := os.dir(main_path)
+	// The main package path is the entry itself when it is a directory, and
+	// the spelled directory of the entry file otherwise, canonicalized through
+	// symlinks of the DIRECTORY only. A file reached through a symlink keeps
+	// its spelled name: its imports resolve relative to the directory it was
+	// named from (the official driver builds the package directory, not the
+	// file's real location).
+	main_is_dir := os.is_directory(main_path)
+	main_dir_path := main_path if main_is_dir else os.dir(main_path)
 	if main_dir_path == "" {
 		main_dir_path = "."
 	}
@@ -577,9 +593,17 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	if !dir_ok {
 		main_dir_abs = strings.clone(main_dir_path, context.allocator)
 	}
-	main_abs, join_err := os.join_path({main_dir_abs, os.base(main_path)}, context.allocator)
-	if join_err != nil {
-		main_abs = strings.clone(main_path, context.allocator)
+	main_abs: string
+	if main_is_dir {
+		// The package identity of a directory entry is the directory itself,
+		// exactly like an imported package.
+		main_abs = strings.clone(main_dir_abs, context.allocator)
+	} else {
+		join_err: os.Error
+		main_abs, join_err = os.join_path({main_dir_abs, os.base(main_path)}, context.allocator)
+		if join_err != nil {
+			main_abs = strings.clone(main_path, context.allocator)
+		}
 	}
 	main_dir := main_dir_abs
 	main_uses_map := false
@@ -628,6 +652,9 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	reserve(&ctx.packages, 512)
 	main_files: [dynamic]^ast.File
 	append_fast(&main_files, main_file)
+	for f in extra_main_files {
+		append_fast(&main_files, f)
+	}
 	append_fast(&ctx.packages, Package{
 		path  = main_abs,
 		dir   = main_dir,
@@ -772,6 +799,11 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	t_sym_start := time.tick_now()
 	build_symbols(&ctx)
 	flush_mangle_bytes(&ctx)
+	// A renamed entry declaration stays resolvable under its old name (see
+	// Main_Alias): references are rewritten through the symbol table below.
+	if main_alias.from != "" && main_alias.to != "" && len(ctx.packages) > 0 {
+		ctx.packages[0].symbols[main_alias.from] = main_alias.to
+	}
 	if show_timings {
 		fmt.eprintfln("timings:   packages symbols %.1f ms", time.duration_milliseconds(time.tick_diff(t_sym_start, time.tick_now())))
 	}
@@ -1236,47 +1268,8 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 
 	{
 		// Fast directory scan via libc readdir: avoids stat/readlink per entry.
-		cpath := make([]u8, len(resolved) + 1)
-		copy(cpath, resolved)
-		dir := opendir(cstring(raw_data(cpath)))
-		if dir != nil {
-			odin_files := make([dynamic]string)
-			for {
-				raw_ent := readdir(dir)
-				if raw_ent == nil {
-					break
-				}
-				ent := cast(^Dirent)raw_ent
-				name_len := 0
-				for name_len < 256 && ent.d_name[name_len] != 0 {
-					name_len += 1
-				}
-				name := string(ent.d_name[:name_len])
-				if name == "." || name == ".." {
-					continue
-				}
-				// DT_REG=8; DT_UNKNOWN=0 falls back to attempting the open.
-				if ent.d_type != 8 && ent.d_type != 0 {
-					continue
-				}
-				// Test-only files belong to `odin test`, not to normal imports of a package.
-				if len(name) >= 5 && name[len(name) - 5] == '.' && name[len(name) - 4] == 'o' && name[len(name) - 3] == 'd' && name[len(name) - 2] == 'i' && name[len(name) - 1] == 'n' {
-					if len(name) >= 10 && name[len(name) - 10] == '_' && name[len(name) - 9] == 't' && name[len(name) - 8] == 'e' && name[len(name) - 7] == 's' && name[len(name) - 6] == 't' {
-						continue
-					}
-					if filename_excludes(name) {
-						continue
-					}
-					full := make([]u8, len(resolved) + 1 + len(name))
-					copy(full[:len(resolved)], resolved)
-					full[len(resolved)] = '/'
-					copy(full[len(resolved) + 1:], ent.d_name[:name_len])
-					append_fast(&odin_files, string(full))
-				}
-			}
-			closedir(dir)
-			slice.sort(odin_files[:])
-
+		odin_files, scanned := scan_odin_files(resolved, true)
+		if scanned {
 			if len(odin_files) == 0 {
 				for p in odin_files {
 					delete(p)
@@ -1356,6 +1349,91 @@ filename_excludes :: proc(name: string) -> bool {
 		}
 	}
 	return false
+}
+
+// scan_odin_files lists the .odin files of dir_path as sorted full paths,
+// using the official filename filters: hidden files and files tagged for
+// another target are skipped. Imports also skip *_test.odin (test-only files
+// belong to `odin test`); the entry package keeps them.
+@(private)
+scan_odin_files :: proc(dir_path: string, skip_test_files: bool) -> (odin_files: [dynamic]string, scanned: bool) {
+	cpath := make([]u8, len(dir_path) + 1)
+	copy(cpath, dir_path)
+	d := opendir(cstring(raw_data(cpath)))
+	if d == nil {
+		return nil, false
+	}
+	for {
+		raw_ent := readdir(d)
+		if raw_ent == nil {
+			break
+		}
+		ent := cast(^Dirent)raw_ent
+		name_len := 0
+		for name_len < 256 && ent.d_name[name_len] != 0 {
+			name_len += 1
+		}
+		name := string(ent.d_name[:name_len])
+		if name == "." || name == ".." {
+			continue
+		}
+		// DT_REG=8; DT_UNKNOWN=0 falls back to attempting the open.
+		if ent.d_type != 8 && ent.d_type != 0 {
+			continue
+		}
+		if !strings.has_suffix(name, ".odin") {
+			continue
+		}
+		// Hidden files are ignored (the official is_excluded_target_filename).
+		if name[0] == '.' {
+			continue
+		}
+		if skip_test_files && strings.has_suffix(name[:len(name) - 5], "_test") {
+			continue
+		}
+		if filename_excludes(name) {
+			continue
+		}
+		sep := 1
+		if len(dir_path) > 0 && dir_path[len(dir_path) - 1] == '/' {
+			sep = 0
+		}
+		full := make([]u8, len(dir_path) + sep + len(name))
+		copy(full[:len(dir_path)], dir_path)
+		if sep == 1 {
+			full[len(dir_path)] = '/'
+		}
+		copy(full[len(dir_path) + sep:], ent.d_name[:name_len])
+		append_fast(&odin_files, string(full))
+	}
+	closedir(d)
+	slice.sort(odin_files[:])
+	return odin_files, true
+}
+
+// collect_entry_files lists the .odin files of an entry package directory.
+// Unlike an import, the entry package is compiled for both plain builds and
+// tests here, so *_test.odin files are kept (the official driver keeps them
+// too) and the caller decides what the package means. The returned strings are
+// owned by the caller.
+collect_entry_files :: proc(dir_path: string) -> (files: []string, ok: bool) {
+	odin_files, scanned := scan_odin_files(dir_path, false)
+	if !scanned {
+		return nil, false
+	}
+	if len(odin_files) == 0 {
+		delete(odin_files)
+		return nil, true
+	}
+	return odin_files[:], true
+}
+
+// free_entry_files releases a collect_entry_files result.
+free_entry_files :: proc(files: []string) {
+	for f in files {
+		delete(f)
+	}
+	delete(files)
 }
 
 // Odin excludes package files by filename suffix (the segment after the
@@ -2071,50 +2149,62 @@ discover_package :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 	ctx.packages[pkg_index].state = .InProgress
 	ok := true
 	if pkg_index == 0 {
-		file_count := len(ctx.main_file.imports)
-		for ii in 0 ..< file_count {
-			imp := ctx.main_file.imports[ii]
-			target_idx, imp_ok := discover_import(ctx, 0, imp.path, imp.pos, nil)
-			if !imp_ok {
-				ok = false
+		// The entry package may have several files (a directory entry): each
+		// keeps its own import alias table, like the official driver, so the
+		// same alias may name different packages in different files.
+		files := ctx.packages[pkg_index].files
+		if len(ctx.packages[pkg_index].file_aliases) < len(files) {
+			grown := make([]map[string]int, len(files))
+			copy(grown, ctx.packages[pkg_index].file_aliases)
+			ctx.packages[pkg_index].file_aliases = grown
+		}
+		for fi in 0 ..< len(files) {
+			f := files[fi]
+			if f == nil {
 				continue
 			}
-			alias := imp.alias
-			if alias == "" {
-				base_start := len(imp.path)
-				for base_start > 0 && imp.path[base_start - 1] != '/' && imp.path[base_start - 1] != ':' {
-					base_start -= 1
-				}
-				alias = strings.clone(imp.path[base_start:], context.allocator)
-			}
-			if alias == "" {
-				add_at_loc(ctx, nil, imp.pos, "imported package '%s' has no package name", imp.path)
-				ok = false
-				continue
-			}
-			pkg_d := &ctx.packages[pkg_index]
-			if pkg_d.aliases == nil {
-				pkg_d.aliases = make(map[string]int)
-			}
-			if len(pkg_d.file_aliases) == 0 {
-				pkg_d.file_aliases = make([]map[string]int, 1)
-			}
-			if pkg_d.file_aliases[0] == nil {
-				pkg_d.file_aliases[0] = make(map[string]int)
-			}
-			fam := pkg_d.file_aliases[0]
-			if existing, exists := fam[alias]; exists {
-				if existing == target_idx {
+			file_count := len(f.imports)
+			for ii in 0 ..< file_count {
+				imp := f.imports[ii]
+				target_idx, imp_ok := discover_import(ctx, 0, imp.path, imp.pos, nil)
+				if !imp_ok {
+					ok = false
 					continue
 				}
-				add_at_loc(ctx, nil, imp.pos, "duplicate import alias '%s'", alias)
-				ok = false
-				continue
-			}
-			fam[alias] = target_idx
-			pkg_d.file_aliases[0] = fam
-			if _, exists := pkg_d.aliases[alias]; !exists {
-				pkg_d.aliases[alias] = target_idx
+				alias := imp.alias
+				if alias == "" {
+					base_start := len(imp.path)
+					for base_start > 0 && imp.path[base_start - 1] != '/' && imp.path[base_start - 1] != ':' {
+						base_start -= 1
+					}
+					alias = strings.clone(imp.path[base_start:], context.allocator)
+				}
+				if alias == "" {
+					add_at_loc(ctx, nil, imp.pos, "imported package '%s' has no package name", imp.path)
+					ok = false
+					continue
+				}
+				pkg_d := &ctx.packages[pkg_index]
+				if pkg_d.aliases == nil {
+					pkg_d.aliases = make(map[string]int)
+				}
+				if pkg_d.file_aliases[fi] == nil {
+					pkg_d.file_aliases[fi] = make(map[string]int)
+				}
+				fam := pkg_d.file_aliases[fi]
+				if existing, exists := fam[alias]; exists {
+					if existing == target_idx {
+						continue
+					}
+					add_at_loc(ctx, nil, imp.pos, "duplicate import alias '%s'", alias)
+					ok = false
+					continue
+				}
+				fam[alias] = target_idx
+				pkg_d.file_aliases[fi] = fam
+				if _, exists := pkg_d.aliases[alias]; !exists {
+					pkg_d.aliases[alias] = target_idx
+				}
 			}
 		}
 	} else {
@@ -4103,8 +4193,11 @@ merge_into_main :: proc(ctx: ^Load_Context) #no_bounds_check {
 	total_types := len(main.types_owned)
 	total_bytes := len(main.owned_bytes)
 
-	for i in 1 ..< n {
-		for f in ctx.packages[i].files {
+	for i in 0 ..< n {
+		files_i := ctx.packages[i].files
+		start := 1 if i == 0 else 0
+		for fi in start ..< len(files_i) {
+			f := files_i[fi]
 			if f == nil {
 				continue
 			}
@@ -4233,9 +4326,14 @@ merge_into_main :: proc(ctx: ^Load_Context) #no_bounds_check {
 	// One source id per parsed File: positions are file-relative, and the
 	// checker compares declaration ranges (nested-declaration ownership)
 	// only within the same source file. Merged declarations keep theirs.
+	// Package 0's files beyond the main file (a directory entry) are merged
+	// like imported files; the main file keeps source id 1.
 	next_src_id: u32 = 2
-	for i := 1; i < n; i += 1 {
-		for f in ctx.packages[i].files {
+	for i in 0 ..< n {
+		files_i := ctx.packages[i].files
+		start := 1 if i == 0 else 0
+		for fi_m in start ..< len(files_i) {
+			f := files_i[fi_m]
 			if f == nil {
 				continue
 			}
@@ -4378,9 +4476,10 @@ merge_into_main :: proc(ctx: ^Load_Context) #no_bounds_check {
 	main.types_owned = new_types
 	main.owned_bytes = new_bytes
 
-	for i := 1; i < n; i += 1 {
+	for i := 0; i < n; i += 1 {
 		files_i := ctx.packages[i].files
-		for fi_m := 0; fi_m < len(files_i); fi_m += 1 {
+		start := 1 if i == 0 else 0
+		for fi_m := start; fi_m < len(files_i); fi_m += 1 {
 			f := files_i[fi_m]
 			if f == nil {
 				continue
