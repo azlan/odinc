@@ -30145,8 +30145,10 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 		match_type := types.INVALID
 		match_value: u64 = 0
 		if c.expected_type != types.INVALID && types.kind_of(&c.program.types, c.expected_type) == .Union {
+			searched_enum_variant := false
 			for variant_us in types.union_data(&c.program.types, c.expected_type).variants {
 				if types.is_enum(&c.program.types, variant_us) && c.enums != nil {
+					searched_enum_variant = true
 					if v_us, ok_us := find_enum_member(&c.program.types, c.enums, variant_us, e.name); ok_us {
 						out := new_expr(c)
 						out.kind = .Int_Literal
@@ -30158,6 +30160,7 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 				} else if types.kind_of(&c.program.types, variant_us) == .Union {
 					for variant_us2 in types.union_data(&c.program.types, variant_us).variants {
 						if types.is_enum(&c.program.types, variant_us2) && c.enums != nil {
+							searched_enum_variant = true
 							if v_us2, ok_us2 := find_enum_member(&c.program.types, c.enums, variant_us2, e.name); ok_us2 {
 								out := new_expr(c)
 								out.kind = .Int_Literal
@@ -30169,6 +30172,10 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 						}
 					}
 				}
+			}
+			if searched_enum_variant {
+				diag.add(c.diags, e.pos, "Invalid type '%s' for implicit selector expression '.%s'", type_name(&c.program.types, c.expected_type), e.name)
+				return nil
 			}
 		}
 		if c.expected_type != types.INVALID && c.enums != nil {
@@ -30202,6 +30209,17 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 					out.int_value = v
 					return out
 				}
+				// The expected type is a definite enum (or bit_set of one):
+				// a member it does not have is undeclared for that type, not
+				// a value of some other enum that happens to share the name
+				// (the reference rejects e.g. `case .Type_Assert` in a switch
+				// over Proc_Tag even though Node_State_Flag has that member).
+				disp := exp_enum
+				if types.is_enum(&c.program.types, sel_exp) || (types.is_distinct(&c.program.types, sel_exp) && types.is_enum(&c.program.types, types.elem_of(&c.program.types, sel_exp))) {
+					disp = sel_exp
+				}
+				diag.add(c.diags, e.pos, "Undeclared name '%s' for type '%s'", e.name, type_name(&c.program.types, disp))
+				return nil
 			}
 		}
 		if c.enums != nil {
