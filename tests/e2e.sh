@@ -8198,6 +8198,79 @@ main :: proc() -> int {
 	return 42
 }'
 
+# &m[k] for a missing key is nil (address-of does not insert), and the
+# runtime append/clear procedures nil-check their dynamic-array pointer:
+# append through a missing key (or a nil ^[dynamic]T) appends nothing and
+# reports 0, instead of storing through the nil address. Once the key
+# exists, append/clear through & work normally. #soa values behave the same.
+build_and_run map_index_addr_append_nil 42 'package main
+V :: struct { x: int }
+main :: proc() -> int {
+	m := make(map[int][dynamic]int)
+	if &m[42] != nil { return 1 }
+	if len(m) != 0 { return 2 }
+	n, err := append(&m[42], 1)
+	if n != 0 || err != nil { return 3 }
+	if len(m) != 0 || 42 in m { return 4 }
+	if append(&m[42], 1, 2) != 0 { return 5 }
+	if append(&m[42], ..[]int{3}) != 0 { return 6 }
+	if len(m) != 0 { return 7 }
+	p: ^[dynamic]int
+	if append(p, 1) != 0 { return 8 }
+	clear(p)
+	m[42] = {}
+	if append(&m[42], 7) != 1 { return 9 }
+	append(&m[42], 8, 9)
+	if len(m[42]) != 3 || m[42][0] != 7 || m[42][2] != 9 { return 10 }
+	clear(&m[41])
+	if len(m) != 1 { return 11 }
+	clear(&m[42])
+	if len(m[42]) != 0 || len(m) != 1 { return 12 }
+	sm := make(map[int]#soa[dynamic]V)
+	if append(&sm[1], V{10}) != 0 { return 13 }
+	if len(sm) != 0 { return 14 }
+	clear(&sm[1])
+	if len(sm) != 0 { return 15 }
+	sm[1] = {}
+	append(&sm[1], V{11})
+	if len(sm[1]) != 1 || sm[1][0].x != 11 { return 16 }
+	return 42
+}'
+
+build_and_run_ssa map_index_addr_append_nil_ssa 42 'package main
+V :: struct { x: int }
+main :: proc() -> int {
+	m := make(map[int][dynamic]int)
+	if &m[42] != nil { return 1 }
+	if len(m) != 0 { return 2 }
+	n, err := append(&m[42], 1)
+	if n != 0 || err != nil { return 3 }
+	if len(m) != 0 || 42 in m { return 4 }
+	if append(&m[42], 1, 2) != 0 { return 5 }
+	if append(&m[42], ..[]int{3}) != 0 { return 6 }
+	if len(m) != 0 { return 7 }
+	p: ^[dynamic]int
+	if append(p, 1) != 0 { return 8 }
+	clear(p)
+	m[42] = {}
+	if append(&m[42], 7) != 1 { return 9 }
+	append(&m[42], 8, 9)
+	if len(m[42]) != 3 || m[42][0] != 7 || m[42][2] != 9 { return 10 }
+	clear(&m[41])
+	if len(m) != 1 { return 11 }
+	clear(&m[42])
+	if len(m[42]) != 0 || len(m) != 1 { return 12 }
+	sm := make(map[int]#soa[dynamic]V)
+	if append(&sm[1], V{10}) != 0 { return 13 }
+	if len(sm) != 0 { return 14 }
+	clear(&sm[1])
+	if len(sm) != 0 { return 15 }
+	sm[1] = {}
+	append(&sm[1], V{11})
+	if len(sm[1]) != 1 || sm[1][0].x != 11 { return 16 }
+	return 42
+}'
+
 build_and_run map_iteration 42 'package main
 main :: proc() -> int {
 	m := make(map[string]int)

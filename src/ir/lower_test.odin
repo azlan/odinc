@@ -5669,6 +5669,40 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// &m[k] for a missing key is nil (address-of does not insert);
+		// append and clear through it, or through a nil ^[dynamic]T, are
+		// no-ops reporting 0 appended, matching the runtime procedures'
+		// nil checks. Once the key exists the same forms work normally.
+		"map_append_missing",
+		`package main
+append_missing :: #force_no_inline proc(m: map[int][dynamic]int) -> int {
+	n, err := append(&m[42], 1)
+	if n != 0 || err != nil { return 1 }
+	if append(&m[42], 1, 2) != 0 { return 2 }
+	if append(&m[42], ..[]int{3}) != 0 { return 3 }
+	if len(m) != 0 { return 4 }
+	clear(&m[42])
+	if len(m) != 0 { return 5 }
+	m[42] = {}
+	append(&m[42], 7)
+	if len(m[42]) != 1 || m[42][0] != 7 { return 6 }
+	clear(&m[42])
+	if len(m[42]) != 0 { return 7 }
+	return 0
+}
+append_nil :: #force_no_inline proc(p: ^[dynamic]int) -> int {
+	if append(p, 1) != 0 { return 1 }
+	clear(p)
+	return 0
+}
+main :: proc() -> int {
+	m: map[int][dynamic]int
+	if append_missing(m) != 0 { return 1 }
+	if append_nil(nil) != 0 { return 2 }
+	return 42
+}`,
+	},
+	{
 		// Static type_info_of: a MIR fixup patched like a procedure address.
 		"type_info_of",
 		`package main
