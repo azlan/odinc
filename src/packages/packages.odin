@@ -2583,27 +2583,42 @@ scoped_symbol_key :: proc(name: string, file_idx: int) -> string {
 	return string(buf)
 }
 
-// rewrite_sym_mu serializes symbol-table registration/lookup during the
+// The symbol lock serializes table registration/lookup during the
 // parallel rewrite pass: workers rewrite different files concurrently, and
 // lazy registration (register_symbol & friends) plus lookups for other
 // packages' symbols would otherwise race on the shared per-package maps
 // (torn buckets, lost/duplicated entries). The remaining rewrite-shared
 // state (mangle chunks, types_seen, spec_cache) is privatized per worker
 // in rewrite_worker_run instead.
+//
+// The lock is sharded by package index: a symbol operation only ever touches
+// one package's maps, so two workers busy with different packages must not
+// serialize on each other (on bst the single mutex was the compiler's second
+// hottest symbol after the lexer, nearly all of it contention spin).
 @(private)
-rewrite_sym_mu: sync.Mutex
+SYM_MU_SHARDS :: 16
 
 @(private)
-pkg_symbol_read :: proc(pkg: ^Package, key: string) -> (string, bool) {
-	sync.lock(&rewrite_sym_mu)
-	defer sync.unlock(&rewrite_sym_mu)
-	return pkg.symbols[key]
+sym_mu_shards: [SYM_MU_SHARDS]sync.Mutex
+
+@(private)
+sym_mu :: #force_inline proc(pkg_index: int) -> ^sync.Mutex {
+	return &sym_mu_shards[pkg_index & (SYM_MU_SHARDS - 1)]
+}
+
+@(private)
+pkg_symbol_read :: proc(ctx: ^Load_Context, pkg_index: int, key: string) -> (string, bool) {
+	mu := sym_mu(pkg_index)
+	sync.lock(mu)
+	defer sync.unlock(mu)
+	return ctx.packages[pkg_index].symbols[key]
 }
 
 @(private)
 register_symbol_scoped :: proc(ctx: ^Load_Context, pkg_index: int, orig: string, file_idx: int) {
-	sync.lock(&rewrite_sym_mu)
-	defer sync.unlock(&rewrite_sym_mu)
+	mu := sym_mu(pkg_index)
+	sync.lock(mu)
+	defer sync.unlock(mu)
 	if orig == "" {
 		return
 	}
@@ -2624,8 +2639,9 @@ symbol_lookup :: #force_inline proc(ctx: ^Load_Context, pkg_index: int, name: st
 	if name == "_" {
 		return "", false
 	}
-	sync.lock(&rewrite_sym_mu)
-	defer sync.unlock(&rewrite_sym_mu)
+	mu := sym_mu(pkg_index)
+	sync.lock(mu)
+	defer sync.unlock(mu)
 	pkg := &ctx.packages[pkg_index]
 	if ctx.rewrite_file_idx >= 0 && pkg.scoped_names != nil && pkg.scoped_names[name] {
 		if mangled, ok := pkg.symbols[scoped_symbol_key(name, ctx.rewrite_file_idx)]; ok {
@@ -2645,9 +2661,11 @@ symbol_lookup :: #force_inline proc(ctx: ^Load_Context, pkg_index: int, name: st
 // itself: public first, then package-private. File-private names never reach
 // here without going through symbol_lookup's per-file key first.
 @(private)
-package_symbol_lookup :: #force_inline proc(pkg: ^Package, name: string) -> (string, bool) {
-	sync.lock(&rewrite_sym_mu)
-	defer sync.unlock(&rewrite_sym_mu)
+package_symbol_lookup :: #force_inline proc(ctx: ^Load_Context, pkg_index: int, name: string) -> (string, bool) {
+	mu := sym_mu(pkg_index)
+	sync.lock(mu)
+	defer sync.unlock(mu)
+	pkg := &ctx.packages[pkg_index]
 	if v, ok := pkg.symbols[name]; ok {
 		return v, ok
 	}
@@ -2730,8 +2748,9 @@ register_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) #no_bo
 	if orig == "" {
 		return
 	}
-	sync.lock(&rewrite_sym_mu)
-	defer sync.unlock(&rewrite_sym_mu)
+	mu := sym_mu(pkg_index)
+	sync.lock(mu)
+	defer sync.unlock(mu)
 	pkg := &ctx.packages[pkg_index]
 	if _, exists := pkg.symbols[orig]; exists {
 		return
@@ -2782,8 +2801,9 @@ register_private_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string
 	if orig == "" || orig == "_" {
 		return
 	}
-	sync.lock(&rewrite_sym_mu)
-	defer sync.unlock(&rewrite_sym_mu)
+	mu := sym_mu(pkg_index)
+	sync.lock(mu)
+	defer sync.unlock(mu)
 	pkg := &ctx.packages[pkg_index]
 	if pkg.private_symbols == nil {
 		pkg.private_symbols = make(map[string]string)
@@ -2948,10 +2968,10 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 						if pkg.scoped_names != nil && pkg.scoped_names[dn] {
 							if mag_dn, ok_dn := pkg.symbols[scoped_symbol_key(dn, fi)]; ok_dn {
 								pd.deferred_name = mag_dn
-							} else if mag_dn2, ok_dn2 := package_symbol_lookup(pkg, dn); ok_dn2 {
+							} else if mag_dn2, ok_dn2 := package_symbol_lookup(ctx, i, dn); ok_dn2 {
 								pd.deferred_name = mag_dn2
 							}
-						} else if mag_dn, ok_dn := package_symbol_lookup(pkg, dn); ok_dn {
+						} else if mag_dn, ok_dn := package_symbol_lookup(ctx, i, dn); ok_dn {
 							pd.deferred_name = mag_dn
 						}
 					}
@@ -2979,7 +2999,7 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 							}
 						}
 						if !found_member {
-							if mangled, ok := package_symbol_lookup(pkg, member); ok {
+							if mangled, ok := package_symbol_lookup(ctx, i, member); ok {
 								member = mangled
 							}
 						}
@@ -3146,7 +3166,7 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 	for &pd in f.procs {
 		for &param in pd.params {
 			if param.name != "" && param.name != "_" {
-				if mangled, ok := package_symbol_lookup(&ctx.packages[pkg_index], param.name); ok {
+				if mangled, ok := package_symbol_lookup(ctx, pkg_index, param.name); ok {
 					param.name = mangled
 				}
 			}
@@ -3159,7 +3179,7 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 			// so their uses (rewritten by rewrite_expr) stay consistent
 			// when the name collides with a package-level symbol.
 			if ret.name != "" && ret.name != "_" {
-				if mangled, ok := package_symbol_lookup(&ctx.packages[pkg_index], ret.name); ok {
+				if mangled, ok := package_symbol_lookup(ctx, pkg_index, ret.name); ok {
 					ret.name = mangled
 				}
 			}
@@ -3300,7 +3320,7 @@ rewrite_stmt :: proc(ctx: ^Load_Context, pkg_index: int, s: ^ast.Stmt, loc: ^Fil
 	}
 
 	if s.kind == .Var_Decl && s.name != "" {
-		if mangled, ok := package_symbol_lookup(&ctx.packages[pkg_index], s.name); ok {
+		if mangled, ok := package_symbol_lookup(ctx, pkg_index, s.name); ok {
 			s.name = mangled
 		}
 	}
@@ -3311,13 +3331,13 @@ rewrite_stmt :: proc(ctx: ^Load_Context, pkg_index: int, s: ^ast.Stmt, loc: ^Fil
 	// (parameter) binding instead.
 	for &nm in s.names {
 		if nm != "" && nm != "_" {
-			if mangled, ok := package_symbol_lookup(&ctx.packages[pkg_index], nm); ok {
+			if mangled, ok := package_symbol_lookup(ctx, pkg_index, nm); ok {
 				nm = mangled
 			}
 		}
 	}
 	if s.switch_var != "" {
-		if mangled, ok := package_symbol_lookup(&ctx.packages[pkg_index], s.switch_var); ok {
+		if mangled, ok := package_symbol_lookup(ctx, pkg_index, s.switch_var); ok {
 			s.switch_var = mangled
 		}
 	}
@@ -3435,7 +3455,7 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 					ast.destroy_expr(old_left)
 					return
 				}
-				if mangled, member_ok := pkg_symbol_read(target, e.name); member_ok {
+				if mangled, member_ok := pkg_symbol_read(ctx, target_idx, e.name); member_ok {
 					old_left := e.left
 					e.kind = .Ident
 					e.name = mangled
@@ -3467,7 +3487,7 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 				if target_is_empty(target) {
 					e.name = builtin_member_name(e.name)
 					e.pkg = ""
-				} else if mangled, member_ok := pkg_symbol_read(target, e.name); member_ok {
+				} else if mangled, member_ok := pkg_symbol_read(ctx, target_idx, e.name); member_ok {
 					e.name = mangled
 					e.pkg = ""
 				} else if target_is_empty(target) {
@@ -3519,7 +3539,7 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 	if te.pkg != "" && te.array_len_name != "" {
 		if target_idx, alias_ok := aliases_for_file(ctx, pkg_index)[te.pkg]; alias_ok {
 			target := &ctx.packages[target_idx]
-			if mangled, member_ok := pkg_symbol_read(target, te.array_len_name); member_ok {
+			if mangled, member_ok := pkg_symbol_read(ctx, target_idx, te.array_len_name); member_ok {
 				te.array_len_name = mangled
 			}
 		}
@@ -3551,7 +3571,7 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 				if target_is_empty(target) {
 					te.name = builtin_member_name(te.name)
 					te.pkg = ""
-				} else if mangled, member_ok := pkg_symbol_read(target, te.name); member_ok {
+				} else if mangled, member_ok := pkg_symbol_read(ctx, target_idx, te.name); member_ok {
 					te.name = mangled
 					te.pkg = ""
 				} else if target_is_empty(target) {
@@ -3595,7 +3615,7 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 			}
 			if key_te_rw.kind == .Named && key_te_rw.pkg != "" {
 				if tidx_rw, alias_ok_rw := aliases_for_file(ctx, pkg_index)[key_te_rw.pkg]; alias_ok_rw {
-					if mangled_rw2, ok_rw2 := pkg_symbol_read(&ctx.packages[tidx_rw], key_te_rw.name); ok_rw2 {
+					if mangled_rw2, ok_rw2 := pkg_symbol_read(ctx, tidx_rw, key_te_rw.name); ok_rw2 {
 						key_te_rw.name = mangled_rw2
 						key_te_rw.pkg = ""
 					}
@@ -3638,8 +3658,9 @@ incremental_symbol_lookup :: proc(rc: ^Rewriting_Context, name: string) -> (stri
 	if name == "_" {
 		return "", false
 	}
-	sync.lock(&rewrite_sym_mu)
-	defer sync.unlock(&rewrite_sym_mu)
+	mu := sym_mu(0)
+	sync.lock(mu)
+	defer sync.unlock(mu)
 	p0 := &rc.packages[0]
 	if p0.scoped_names != nil && p0.scoped_names[name] {
 		key := fmt.aprintf("%s\x01%d", name, 0)
@@ -3680,7 +3701,7 @@ incremental_rewrite_expr :: proc(ctx: ^Load_Context, e: ^ast.Expr, loc: ^File_Lo
 					ast.destroy_expr(old_left)
 					return
 				}
-				if mangled, member_ok := pkg_symbol_read(target, e.name); member_ok {
+				if mangled, member_ok := pkg_symbol_read(ctx, target_idx, e.name); member_ok {
 					old_left := e.left
 					e.kind = .Ident
 					e.name = mangled
@@ -3699,7 +3720,7 @@ incremental_rewrite_expr :: proc(ctx: ^Load_Context, e: ^ast.Expr, loc: ^File_Lo
 				if target_is_empty(target) {
 					e.name = builtin_member_name(e.name)
 					e.pkg = ""
-				} else if mangled, member_ok := pkg_symbol_read(target, e.name); member_ok {
+				} else if mangled, member_ok := pkg_symbol_read(ctx, target_idx, e.name); member_ok {
 					e.name = mangled
 					e.pkg = ""
 				} else {
@@ -3748,7 +3769,7 @@ incremental_mangle_file :: proc(ctx: ^Load_Context, f: ^ast.File) {
 	for &pgd in f.proc_groups {
 		if mangled, ok := lookup_decl(pkg, pgd.name, pgd.privacy, 0); ok { pgd.name = mangled }
 		for &member in pgd.members {
-			if mangled, ok := package_symbol_lookup(pkg, member); ok { member = mangled }
+			if mangled, ok := package_symbol_lookup(ctx, 0, member); ok { member = mangled }
 		}
 	}
 	for &cd in f.consts {
