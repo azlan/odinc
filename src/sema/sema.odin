@@ -25013,16 +25013,40 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		return true
 	}
 	// Reference variables (for &x in ...) auto-dereference to the element type.
-	if expr.kind == .Local && c.procedure != nil && expr.local >= 0 && expr.local < len(c.procedure.locals) && c.procedure.locals[expr.local].is_ref && types.kind_of(&c.program.types, expr.type) == .Pointer && types.elem_of(&c.program.types, expr.type) == want {
-		saved_ref := expr^
-		deref_node := new_expr(c)
-		deref_node^ = saved_ref
-		expr.kind = .Deref
-		expr.type = want
-		expr.left = deref_node
-		expr.right = nil
-		expr.args = nil
-		return true
+	if expr.kind == .Local && c.procedure != nil && expr.local >= 0 && expr.local < len(c.procedure.locals) && c.procedure.locals[expr.local].is_ref && types.kind_of(&c.program.types, expr.type) == .Pointer {
+		elem_ref := types.elem_of(&c.program.types, expr.type)
+		if elem_ref == want {
+			saved_ref := expr^
+			deref_node := new_expr(c)
+			deref_node^ = saved_ref
+			expr.kind = .Deref
+			expr.type = want
+			expr.left = deref_node
+			expr.right = nil
+			expr.args = nil
+			return true
+		}
+		// The element value may itself convert implicitly (e.g. a
+		// `for &arg in` ^Expr element passed where ^Node is expected
+		// converts through the `using` chain): probe on a clone so a
+		// failed conversion leaves the original untouched for the
+		// remaining coercions below.
+		probe_ref := clone_expr(c, expr)
+		saved_probe_ref := probe_ref^
+		deref_probe := new_expr(c)
+		deref_probe^ = saved_probe_ref
+		probe_ref.kind = .Deref
+		probe_ref.type = elem_ref
+		probe_ref.left = deref_probe
+		probe_ref.right = nil
+		probe_ref.args = nil
+		saved_diags_ref := len(c.diags.items)
+		probe_ok_ref := coerce_expr(c, probe_ref, want)
+		resize(&c.diags.items, saved_diags_ref)
+		if probe_ok_ref {
+			expr^ = probe_ref^
+			return true
+		}
 	}
 	// #subtype coercion: a struct with a single #subtype field coerces
 	// to the field's type by extracting that field.
@@ -41915,8 +41939,30 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 								}
 							}
 							if rt != ret.type {
-								diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, rt), type_name(&c.program.types, ret.type))
-								return nil, false
+								// A forwarded call result may convert implicitly
+								// to the declared return type (e.g. ^Call_Expr ->
+								// ^Expr through the `using` chain): probe with a
+								// Multi_Result node, like spread arguments do.
+								// Accept only a probe that needs no wrapper node
+								// (no pointer adjustment or boxing), since the
+								// single-call return below copies result slots
+								// verbatim, and only between equal-sized types.
+								probe_ok_mr := false
+								if rt != types.INVALID && types.size_of(&c.program.types, rt) == types.size_of(&c.program.types, ret.type) {
+									probe_mr := new_expr(c)
+									probe_mr.kind = .Multi_Result
+									probe_mr.pos = stmt.pos
+									probe_mr.left = ce
+									probe_mr.or_index = i
+									probe_mr.type = rt
+									saved_diags_mr := len(c.diags.items)
+									probe_ok_mr = coerce_expr(c, probe_mr, ret.type) && probe_mr.kind == .Multi_Result
+									resize(&c.diags.items, saved_diags_mr)
+								}
+								if !probe_ok_mr {
+									diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, rt), type_name(&c.program.types, ret.type))
+									return nil, false
+								}
 							}
 						}
 						exprs := make([]^checked.Expr, 1)
