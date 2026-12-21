@@ -632,6 +632,16 @@ sel_un :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 		sel_fail(s, "unsupported unary type")
 		return
 	}
+	#partial switch op {
+	case .Neg, .Not, .Clz, .Ctz, .Popcnt, .Bswap:
+		if ir.value_class(s.tt, inst.type) == .Float || ir.value_class(s.tt, s.fn.values[int(args[0])].type) == .Float {
+			// These GP unary ops load GP operands; a float-class value
+			// (complex64 is one packed XMM word) has no GP encoding, so
+			// decline instead of letting the encoder panic (M8.184).
+			sel_fail(s, fmt.aprintf("integer unary operation on a float value (%v)", inst.kind))
+			return
+		}
+	}
 	v := sel_vreg(s, inst.result)
 	a := sel_vreg(s, args[0])
 	if s.failed {
