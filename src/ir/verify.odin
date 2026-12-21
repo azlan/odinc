@@ -604,13 +604,21 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 		}
 	case .Alloca:
 		// size == -1 with one operand is the runtime-sized form (the user's
-		// intrinsics.alloca, whose result is a rawptr); any other negative
-		// size is malformed.
+		// intrinsics.alloca, whose result is a rawptr); a second operand is
+		// a runtime alignment (align field 0); any other negative size is
+		// malformed.
 		if inst.size < 0 {
-			if inst.size != -1 || len(args) != 1 {
+			if inst.size != -1 || (len(args) != 1 && len(args) != 2) {
 				verr(errs, "%s: negative size", ctx)
 			} else if !types.is_integer(tt, arg_type(fn, args[0])) {
 				verr(errs, "%s: dynamic size operand must be an integer", ctx)
+			} else if len(args) == 2 {
+				if inst.align != 0 {
+					verr(errs, "%s: runtime-alignment alloca carries an immediate alignment", ctx)
+				}
+				if !types.is_integer(tt, arg_type(fn, args[1])) {
+					verr(errs, "%s: dynamic alignment operand must be an integer", ctx)
+				}
 			}
 		} else if len(args) != 0 {
 			verr(errs, "%s: static alloca takes no operands", ctx)

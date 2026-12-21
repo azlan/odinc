@@ -906,7 +906,14 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
-	case .Alloca, .Global_Addr, .Proc_Addr, .Hasher_Addr, .Rodata_Addr, .Map_Info_Addr, .Type_Info_Addr, .Type_Info_Table_Addr:
+	case .Alloca:
+		if inst.size < 0 && inst.b.kind != .None {
+			// The runtime-alignment sequence works in rax/rcx/rdx/r10.
+			gp = mgp(.RAX, .RCX, .RDX, .R10)
+		} else if inst.dst.kind != .GP {
+			gp = mgp(.RAX)
+		}
+	case .Global_Addr, .Proc_Addr, .Hasher_Addr, .Rodata_Addr, .Map_Info_Addr, .Type_Info_Addr, .Type_Info_Table_Addr:
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
@@ -1435,6 +1442,55 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_store_gp(s, inst.dst, acc)
 
 	case .Alloca:
+		if inst.size < 0 && inst.b.kind != .None {
+			// Dynamic alloca with a runtime alignment operand (M8.169):
+			// clamp the alignment to at least 16 (signed) and round it up
+			// to a power of two in rcx, then run the immediate form's
+			// arithmetic in registers: rax = align_up(size, rcx) plus the
+			// outgoing-area reserve aligned up to rcx, rsp -= rax,
+			// rsp &= -rcx, block = rsp + reserve. The reserve is a
+			// multiple of the runtime alignment, so the block keeps the
+			// alignment rsp was rounded to, and the epilogue's rsp
+			// restore reclaims every block at once (M8.149 invariants).
+			enc_load_gp(s, inst.a, .RAX)
+			enc_load_gp(s, inst.b, .RCX)
+			cmp_r64_imm32(e, .RCX, 16)
+			clamp_off := jcc_rel32(e, .GE)
+			mov_r64_imm64(e, .RCX, 16)
+			patch_u32(e, clamp_off, u32(i32(len(e.code) - (clamp_off + 4))))
+			add_r64_imm32(e, .RCX, 0xFFFF_FFFF) // rcx -= 1, for the bit smear
+			smear_shifts := [5]u8{1, 2, 4, 8, 16}
+			for shift in smear_shifts {
+				mov_r64_r64(e, .RDX, .RCX)
+				shr_r64_imm8(e, .RDX, shift)
+				or_r64_r64(e, .RCX, .RDX)
+			}
+			add_r64_imm32(e, .RCX, 1) // rcx = effective alignment (pow2, >= 16)
+			mov_r64_r64(e, .R10, .RCX)
+			add_r64_imm32(e, .R10, 0xFFFF_FFFF) // r10 = rcx - 1
+			mov_r64_r64(e, .RDX, .RCX)
+			neg_r64(e, .RDX) // rdx = -rcx
+			add_r64_r64(e, .RAX, .R10)
+			and_r64_r64(e, .RAX, .RDX) // rax = align_up(size, rcx)
+			reserve_rt := s.fn.outgoing > 0
+			if reserve_rt {
+				mov_r64_imm64(e, .RDX, u64(s.fn.outgoing))
+				add_r64_r64(e, .RDX, .R10)
+				mov_r64_r64(e, .R10, .RCX)
+				neg_r64(e, .R10) // r10 = -rcx
+				and_r64_r64(e, .RDX, .R10) // rdx = align_up(outgoing, rcx)
+				add_r64_r64(e, .RAX, .RDX)
+			}
+			sub_rsp_rax(e)
+			neg_r64(e, .RCX)
+			and_r64_r64(e, .RSP, .RCX)
+			mov_r64_rsp(e, .RAX)
+			if reserve_rt {
+				add_r64_r64(e, .RAX, .RDX)
+			}
+			enc_store_gp(s, inst.dst, .RAX)
+			break
+		}
 		if inst.size < 0 {
 			// Dynamic alloca: lower rsp by the byte count rounded up to
 			// the alignment (and to 16, keeping the call-site rsp

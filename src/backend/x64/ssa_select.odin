@@ -1167,9 +1167,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			// Dynamic alloca: the size operand rides in `a`; the encoder
 			// lowers rsp by the rounded count (the epilogue's rsp restore
 			// reclaims it). size < 0 keeps it out of the static frame
-			// layout in the allocator.
+			// layout in the allocator. A second operand is a runtime
+			// alignment in `b` (the IR align field is 0 then).
 			args := ir.inst_args(s.fn, inst)
-			if len(args) != 1 {
+			if len(args) != 1 && len(args) != 2 {
 				sel_fail(s, "dynamic alloca without a size operand")
 				return
 			}
@@ -1177,7 +1178,15 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			if s.failed {
 				return
 			}
-			m_emit(s.mir, M_Instr{op = .Alloca, type = inst.type, dst = m_vreg(v), a = m_vreg(sz), size = -1, align = inst.align})
+			mi := M_Instr{op = .Alloca, type = inst.type, dst = m_vreg(v), a = m_vreg(sz), size = -1, align = inst.align}
+			if len(args) == 2 {
+				al := sel_vreg(s, args[1])
+				if s.failed {
+					return
+				}
+				mi.b = m_vreg(al)
+			}
+			m_emit(s.mir, mi)
 			return
 		}
 		// Any alignment is accepted: an alloca aligned beyond 16 makes the

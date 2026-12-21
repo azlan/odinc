@@ -6779,6 +6779,20 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 // alloca form, which lowers rsp at the allocation point. The checked node
 // carries the size in args[0] and, when written, the alignment expression
 // in args[1] (sema keeps it; the direct emitter ignores it).
+//
+// Alignment shapes (M8.169): the oracle requires a constant power-of-two
+// alignment of at most 1<<29 (0 is allowed and means the default), and this
+// sema folds every constant form (named constants, 1<<5, align_of(...),
+// casts of literals) to an Int_Literal. A constant 0 takes the default 16
+// (the direct emitter ignores the operand entirely); a constant power of
+// two within the oracle's cap takes the immediate form. Everything else
+// odinc's sema accepts - a runtime alignment value, a non-power-of-two
+// constant, a negative constant - takes the dynamic form with a runtime
+// alignment operand, which the encoder clamps to at least 16 and rounds up
+// to a power of two: a stronger alignment than requested is sound, and the
+// direct emitter's ignore-the-operand behavior stays a legal refinement.
+// A constant power-of-two alignment above the oracle's 1<<29 cap declines
+// precisely (the immediate masks are imm32; the static frame would too).
 @(private)
 lower_alloca :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if len(e.args) < 1 || e.args[0] == nil {
@@ -6786,23 +6800,30 @@ lower_alloca :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return INVALID_VALUE
 	}
 	align: i64 = 16
+	align_rt := false
 	if len(e.args) > 1 && e.args[1] != nil {
 		ae := e.args[1]
-		if ae.kind != .Int_Literal {
-			lower_fail(l, "alloca with a non-constant alignment")
-			return INVALID_VALUE
-		}
-		a := i64(ae.int_value)
-		if a <= 0 || (a & (a - 1)) != 0 {
-			lower_fail(l, "alloca alignment must be a power of two")
-			return INVALID_VALUE
-		}
-		if a > align {
-			align = a
+		if ae.kind == .Int_Literal {
+			av := ae.int_value
+			if av == 0 {
+				// Default alignment.
+			} else if av & (av - 1) == 0 {
+				if av > (1 << 29) {
+					lower_fail(l, "alloca alignment exceeds 1<<29")
+					return INVALID_VALUE
+				}
+				if i64(av) > align {
+					align = i64(av)
+				}
+			} else {
+				align_rt = true
+			}
+		} else {
+			align_rt = true
 		}
 	}
 	size_expr := e.args[0]
-	if size_expr.kind == .Int_Literal && size_expr.int_value <= (1 << 20) {
+	if !align_rt && size_expr.kind == .Int_Literal && size_expr.int_value <= (1 << 20) {
 		sz := i64(size_expr.int_value)
 		if sz < 1 {
 			sz = 1
@@ -6821,6 +6842,18 @@ lower_alloca :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if !types.is_integer(l.tt, size_expr.type) {
 		lower_fail(l, "alloca size is not an integer")
 		return INVALID_VALUE
+	}
+	if align_rt {
+		ae := e.args[1]
+		if !types.is_integer(l.tt, ae.type) {
+			lower_fail(l, "alloca alignment is not an integer")
+			return INVALID_VALUE
+		}
+		al_val := lower_expr(l, ae)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return alloca_dyn_rt_align(&l.b, e.type, sz_val, al_val)
 	}
 	return alloca_dyn(&l.b, e.type, sz_val, align)
 }

@@ -4081,6 +4081,60 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// The remaining intrinsics.alloca alignment shapes (M8.169): a
+		// constant 0 alignment (the oracle's default; takes the 16-byte
+		// immediate form), a runtime alignment operand (32, and the clamp
+		// cases 0/-8/24), and a non-power-of-two constant alignment (24),
+		// which take the dynamic form with a runtime alignment operand.
+		// Only 16-byte alignment is asserted: the direct emitter ignores
+		// the operand, so stronger alignment is SSA-only (the ALIGN case).
+		// The interp-match harness pins zero SSA fallbacks.
+		"alloca_align_forms",
+		`package main
+
+fill :: #force_no_inline proc(p: [^]u8, n: int) {
+	for i in 0 ..< n {
+		p[i] = u8(i + 3)
+	}
+}
+
+chk :: #force_no_inline proc(p: [^]u8, n: int) -> int {
+	s := 0
+	for i in 0 ..< n {
+		s += int(p[i])
+	}
+	return s
+}
+
+main :: proc() -> int {
+	a := ([^]u8)(alloca(24, 0))
+	fill(a, 24)
+	if chk(a, 24) != 348 { return 1 }
+	if uintptr(rawptr(a)) % 16 != 0 { return 5 }
+
+	n := 31
+	b := ([^]u8)(alloca(n, 0))
+	fill(b, n)
+	if chk(b, n) != 558 { return 2 }
+
+	als := [4]int{32, 0, -8, 24}
+	for al in als {
+		c := ([^]u8)(alloca(n, al))
+		fill(c, n)
+		if chk(c, n) != 558 { return 3 }
+		if uintptr(rawptr(c)) % 16 != 0 { return 6 }
+		if b[5] != 8 { return 4 }
+	}
+
+	d := ([^]u8)(alloca(16, 24))
+	fill(d, 16)
+	if chk(d, 16) != 168 { return 7 }
+	if uintptr(rawptr(d)) % 16 != 0 { return 8 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// 128-bit int <-> float conversions (M8.147): the lowering expands
 		// them to the direct emitter's exact word sequences (guard/sticky
 		// ties-to-even for int -> float, hi/lo reconstruction with
@@ -10151,6 +10205,53 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Dynamic alloca with a runtime alignment operand in a loop
+		// followed by a call whose arguments do not all fit in registers
+		// (M8.169; the M8.149 corruption pattern): the runtime-aligned rsp
+		// lowering plus its outgoing-area reserve must keep both the
+		// stack-argument staging and the live block intact across the
+		// call. Alignment values 32, 64, 96 exercise the power-of-two and
+		// ceil-to-power-of-two runtime paths; checksums only, since the
+		// direct emitter ignores the alignment operand.
+		"alloca_runtime_align_pair",
+		`package main
+
+import "base:intrinsics"
+
+Wide :: struct #align(8) { a, b, c, d: u64 }
+
+sum_many :: #force_no_inline proc(a, b, c, d, e, f, g, h: u64, p: Wide, q: u64) -> u64 {
+	return a + b + c + d + e + f + g + h + p.a + p.b + p.c + p.d + q
+}
+
+probe :: #force_no_inline proc(n: int) -> int {
+	total: u64
+	for iter in 0 ..< 3 {
+		al := 32 + iter * 32
+		buf := ([^]u8)(intrinsics.alloca(n + iter, al))
+		for i in 0 ..< n + iter {
+			buf[i] = u8(i + iter)
+		}
+		s: u64
+		for i in 0 ..< n + iter {
+			s += u64(buf[i])
+		}
+		total += sum_many(1, 2, 3, 4, 5, 6, 7, 8, Wide{10, 20, 30, 40}, 100)
+		// The block must survive the call byte for byte.
+		for i in 0 ..< n + iter {
+			if buf[i] != u8(i + iter) { return 1 }
+		}
+		total += s
+	}
+	if total != 909 { return 2 }
+	return 42
+}
+
+main :: proc() -> int {
+	return probe(10)
+}`,
+	},
+	{
 		// 128-bit int <-> float conversions (M8.147): the SSA lowering
 		// expands them to the direct emitter's exact sequences, so this
 		// checks exit-code equivalence of the two compiled backends over
@@ -11955,6 +12056,38 @@ probe :: #force_no_inline proc(n: u64) -> int {
 
 main :: proc() -> int {
 	return probe(4)
+}`,
+		false,
+	},
+	{
+		// The M8.169 alignment shapes under SSA: a runtime alignment of
+		// 64, a runtime 24 rounded up to 32, a constant 24 (also the
+		// runtime-operand form), and 0 alignments taking the default 16.
+		// The direct emitter guarantees only 16, so this case is SSA-only.
+		"alloca_runtime_align_aligned",
+		`package main
+
+import "base:intrinsics"
+
+probe :: #force_no_inline proc(n: int, al_rt: int) -> int {
+	abuf := ([^]u64)(intrinsics.alloca(64, 0))
+	if uintptr(rawptr(abuf)) % 16 != 0 { return 1 }
+	rbuf := ([^]u64)(intrinsics.alloca(n * 8, al_rt))
+	if uintptr(rawptr(rbuf)) % 64 != 0 { return 2 }
+	cbuf := ([^]u64)(intrinsics.alloca(n * 8, 24))
+	if uintptr(rawptr(cbuf)) % 32 != 0 { return 3 }
+	zbuf := ([^]u64)(intrinsics.alloca(n * 8, 0))
+	if uintptr(rawptr(zbuf)) % 16 != 0 { return 4 }
+	abuf[0] = 5
+	rbuf[0] = 6
+	cbuf[0] = 7
+	zbuf[0] = 8
+	if abuf[0] != 5 || rbuf[0] != 6 || cbuf[0] != 7 || zbuf[0] != 8 { return 5 }
+	return 42
+}
+
+main :: proc() -> int {
+	return probe(4, 64)
 }`,
 		false,
 	},

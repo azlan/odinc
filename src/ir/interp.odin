@@ -1009,13 +1009,30 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		if align == 0 {
 			align = 8
 		}
-		addr := align_up_u64(it.stack_top, align)
 		// size == -1: the runtime-sized form takes its byte count from the
-		// single operand.
+		// first operand; a second operand is a runtime alignment, clamped
+		// to at least 16 and rounded up to a power of two (the encoder's
+		// contract for the same IR shape, M8.169).
 		size := u64(inst.size)
 		if inst.size < 0 {
 			size = arg(values, args, 0).i
+			if len(args) == 2 {
+				raw := i64(arg(values, args, 1).i)
+				if raw < 16 {
+					align = 16
+				} else {
+					a := u64(raw) - 1
+					a |= a >> 1
+					a |= a >> 2
+					a |= a >> 4
+					a |= a >> 8
+					a |= a >> 16
+					a |= a >> 32
+					align = a + 1
+				}
+			}
 		}
+		addr := align_up_u64(it.stack_top, align)
 		if size == 0 {
 			size = 1
 		}

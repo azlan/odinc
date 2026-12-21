@@ -101,7 +101,8 @@ Inst_Kind :: enum u8 {
 
 	// Memory. Alloca reserves a stack object of `size` bytes (immediate) at
 	// `align` alignment; a runtime size is `size == -1` with the byte count
-	// as the single operand (the user's intrinsics.alloca).
+	// as the single operand (the user's intrinsics.alloca). A runtime
+	// alignment rides as the second operand (size == -1, align == 0).
 	Alloca,
 	Load,
 	Store,
@@ -558,6 +559,24 @@ alloca_dyn :: proc(b: ^Builder, type: types.ID, size_value: Value_ID, align: i64
 		args_len = n,
 		size = -1,
 		align = align,
+	})
+}
+
+// alloca_dyn_rt_align is the dynamic form with a runtime alignment
+// operand: operands are {size, align}, `align` (the immediate field) is 0
+// and the encoder clamps the runtime value to at least 16 and rounds it up
+// to a power of two (M8.169). The oracle only accepts constant power-of-two
+// alignments; this form covers the shapes odinc's sema accepts beyond that
+// (a runtime alignment value, a non-power-of-two constant).
+alloca_dyn_rt_align :: proc(b: ^Builder, type: types.ID, size_value, align_value: Value_ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{size_value, align_value})
+	return append_inst(b, Inst{
+		kind = .Alloca,
+		type = type,
+		args_start = start,
+		args_len = n,
+		size = -1,
+		align = 0,
 	})
 }
 

@@ -160,7 +160,9 @@ dump_inst :: proc(buf: ^strings.Builder, fn: ^Function, inst: ^Inst) {
 	case .Ext, .Trunc, .Bitcast, .SIToFP, .UIToFP, .FPToSI, .FPToUI, .FPExt, .FPTrunc:
 		fmt.sbprintf(buf, "%s %%%d", convert_text(inst.kind, inst.op), u32(args[0]))
 	case .Alloca:
-		if inst.size < 0 && len(args) == 1 {
+		if inst.size < 0 && len(args) == 2 {
+			fmt.sbprintf(buf, "alloca dyn %%%d, align %%%d", u32(args[0]), u32(args[1]))
+		} else if inst.size < 0 && len(args) == 1 {
 			fmt.sbprintf(buf, "alloca dyn %%%d, align %d", u32(args[0]), inst.align)
 		} else {
 			fmt.sbprintf(buf, "alloca %d, align %d", inst.size, inst.align)
