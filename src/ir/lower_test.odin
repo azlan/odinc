@@ -4556,7 +4556,7 @@ test_interp_scalar_cases :: proc(t: ^testing.T) {
 }
 
 // test_interp_be_bitset_globals covers the interpreter's BE bit-set memory
-// image (M8.166): global aggregate images are permuted to the BE memory
+// image (M8.169): global aggregate images are permuted to the BE memory
 // layout at init, typed word/pair loads and stores chunk-swap per backing
 // element, and wide sets are built/read at mirrored byte offsets - the same
 // bytes the native backends produce (see the be_bitset_globals PAIR case).
@@ -10802,7 +10802,7 @@ main :: proc() -> int {
 	},
 	{
 		// BE bit-set globals and array-backed shapes in the SSA backend
-		// (M8.166): the shared module builder already permutes global/TLS
+		// (M8.169): the shared module builder already permutes global/TLS
 		// images, but SSA loads of array-backed sets read the BE image
 		// little-endianly (membership always false) and SSA stores wrote
 		// host-order bytes to locals/globals/struct fields, so raw bytes
