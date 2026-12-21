@@ -5225,8 +5225,10 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		if !fast_index {
 			emit_expr(p, expr.right) // rax = index
 		}
+		enum_min_idx: i64 = 0
 		if arr_info.key_elem != types.INVALID && types.is_enum(&p.m.program.types, arr_info.key_elem) {
 			min_idx := types.info_of(&p.m.program.types, arr_info.key_elem).enum_min_value
+			enum_min_idx = min_idx
 			if min_idx > 0 {
 				sub_r64_imm32(e, idx_reg, u32(min_idx))
 			} else if min_idx < 0 {
@@ -5252,19 +5254,34 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			} else if !slice_like {
 				mov_r32_imm32(e, .RCX, u32(arr_info.array_len))
 			}
-			ok_low := new_label(p)
-			test_r64_r64(e, idx_reg, idx_reg)
-			emit_jcc(p, .GE, ok_low)
-			if idx_reg != .RAX && !p.no_bounds_check {
-				// The failure report reads index/count from RAX/RCX; the
-				// base pointer in RAX is dead once it never returns.
-				mov_r64_r64(e, .RAX, idx_reg)
+			// The low check is provably true for an unsigned index (always
+			// zero-extended) and for a non-negative literal (after the enum
+			// minimum adjustment).
+			idx_kind := types.kind_of(&p.m.program.types, expr.right.type)
+			skip_low := idx_kind == .U8 || idx_kind == .U16 || idx_kind == .U32 || idx_kind == .U64
+			if expr.right.kind == .Int_Literal && expr.right.int_hi == 0 {
+				if i64(expr.right.int_value) - enum_min_idx >= 0 {
+					skip_low = true
+				}
 			}
-			emit_bounds_fail_index(p)
-			bind_label(p, ok_low)
+			if !skip_low {
+				ok_low := new_label(p)
+				test_r64_r64(e, idx_reg, idx_reg)
+				emit_jcc(p, .GE, ok_low)
+				if idx_reg != .RAX && !p.no_bounds_check {
+					// The failure report reads index/count from RAX/RCX; the
+					// base pointer in RAX is dead once it never returns.
+					mov_r64_r64(e, .RAX, idx_reg)
+				}
+				emit_bounds_fail_index(p)
+				bind_label(p, ok_low)
+			}
 			ok_high := new_label(p)
 			cmp_r64_r64(e, idx_reg, .RCX)
-			emit_jcc(p, .L, ok_high)
+			// With the low check skipped the index is known non-negative,
+			// so the high check is unsigned (a signed compare would pass a
+			// huge unsigned index as if it were negative).
+			emit_jcc(p, .B if skip_low else .L, ok_high)
 			if idx_reg != .RAX && !p.no_bounds_check {
 				mov_r64_r64(e, .RAX, idx_reg)
 			}
@@ -18063,9 +18080,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 		else_label := new_label(p)
 		end_label := new_label(p)
+		p.want_branch_flags = true
 		emit_expr(p, expr.left)
-		test_r64_r64(e, .RAX, .RAX)
-		emit_jcc(p, .E, else_label)
+		emit_cond_jump(p, else_label, false)
 		emit_expr(p, expr.right)
 		if is_agg {
 			lea_r64_m64(e, .RCX, .RBP, -i32(result_off))
@@ -19915,9 +19932,9 @@ case .Complex_Construct:
 
 	case .Assert:
 		ok_label := new_label(p)
+		p.want_branch_flags = true
 		emit_expr(p, expr.left)
-		test_r64_r64(e, .RAX, .RAX)
-		emit_jcc(p, .NE, ok_label)
+		emit_cond_jump(p, ok_label, true)
 		loc_expr: ^checked.Expr = expr.args[0] if len(expr.args) > 0 else nil
 		if !emit_assert_fail(p, expr.right, loc_expr) {
 			if expr.right != nil && expr.right.kind == .String_Literal {

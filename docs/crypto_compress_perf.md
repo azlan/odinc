@@ -934,3 +934,111 @@ low-risk, and help every program.
 - No changes to core:crypto or core:compress sources.
 - No architecture-specific tricks that only help these two suites.
 - No default flip of `-backend:ssa` until its differential evidence is total.
+## M8.187 (tentative) direct-emitter peepholes: -23% instructions on the compress suite
+
+The default (direct) backend is a stack machine: every intermediate goes
+through RAX and the machine stack, and locals live in frame slots. This round
+removed five recurring sources of pure overhead in that scheme. No language,
+stdlib or ABI change; the fixes are in `src/backend/x64/module_emit.odin` plus
+one new encoder helper in `src/backend/x64/encoder.odin`.
+
+### What changed
+
+1. **Leaf right operand in binary ops** (`emit_simple_operand_to_reg`). The
+   generic binary path did `emit left; push; emit right; mov rcx, rax; pop`.
+   When the right operand is a leaf - an int/bool literal or a scalar local -
+   it is now evaluated straight into RCX (`mov rcx, [rbp-i]`), dropping the
+   push, the move and the pop. `a + b` is 3 instructions instead of 6.
+2. **Branch on a comparison** (`want_branch_flags` / `pending_cc`). An `if`,
+   `for`, ternary or `assert` condition that lowered to a plain scalar
+   comparison emitted `cmp; setcc; movzx; test; jcc`. The flags are now left
+   live and the consumer emits `cmp; jcc` directly. The branch context is
+   consumed by the first `emit_expr` entered, so it can never leak into a
+   nested expression (a nested comparison always materializes its value).
+3. **Leaf index fast path in indexing** (`emit_lvalue_addr`). A leaf index is
+   evaluated into RDX, so the data pointer and length stay in RAX/RCX instead
+   of round-tripping through the machine stack, and the element-stride
+   multiply folds into one `lea` (SIB form, new `lea_r64_m64_indexed`).
+   `a[i]` loses two pushes, two pops, a `movabs` and an `imul`.
+4. **Strength-reduced strides** (`emit_scale_reg`). Every `movabs rcx, n;
+   imul` stride computation became a shift for powers of two (or nothing for
+   stride 1) and `imul r, r, imm` otherwise - across indexing, slicing,
+   append growth and simd extracts.
+5. **Compound assignment to a simple local**. `x += e` took the address of
+   `x` through a frame temp first; it now reads the old value from the slot
+   and stores the result back to it directly (the old value is still read
+   before the RHS runs, which may alias the slot through a pointer).
+
+### Evidence: instructions per compress chunk
+
+`perf stat -e instructions:u`, one run per binary, G instructions (the
+deterministic arbiter; the suite draws random inputs, so single runs carry a
+few percent of noise). The `oracle` and `before` columns are the same cached
+chunk binaries from `tools/official_chunks.sh --chunks 16 --jobs 2`
+(workdir `/var/tmp/wt10_compress`); `after` is the same chunk source rebuilt
+with the final compiler (all 16 outputs byte-identical to the oracle's).
+
+| chunk | oracle | before | after | after vs before | after / oracle |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1/16 | 139.0 | 253.8 | 207.2 | -18.4% | 1.49x |
+| 2/16 | 25.0 | 55.8 | 44.2 | -20.6% | 1.77x |
+| 3/16 | 152.8 | 392.3 | 230.2 | -41.3% | 1.51x |
+| 4/16 | 384.7 | 970.6 | 748.0 | -22.9% | 1.94x |
+| 5/16 | 260.0 | 527.0 | 425.5 | -19.3% | 1.64x |
+| 6/16 | 157.6 | 299.4 | 236.3 | -21.1% | 1.50x |
+| 7/16 | 127.7 | 406.1 | 255.8 | -37.0% | 2.00x |
+| 8/16 | 432.5 | 685.7 | 529.2 | -22.8% | 1.22x |
+| 9/16 | 185.1 | 356.7 | 286.8 | -19.6% | 1.55x |
+| 10/16 | 67.1 | 111.6 | 86.1 | -22.9% | 1.28x |
+| 11/16 | 125.4 | 328.1 | 252.8 | -23.0% | 2.02x |
+| 12/16 | 67.9 | 115.4 | 100.1 | -13.3% | 1.47x |
+| 13/16 | 56.6 | 127.7 | 106.0 | -17.0% | 1.87x |
+| 14/16 | 375.6 | 652.8 | 528.5 | -19.0% | 1.41x |
+| 15/16 | 201.4 | 420.6 | 324.5 | -22.9% | 1.61x |
+| 16/16 | 214.9 | 431.1 | 344.0 | -20.2% | 1.60x |
+| total | 2973.5 | 6134.7 | 4704.9 | -23.3% | 1.58x |
+
+The baseline harness wall times were oracle 213 s / odinc 473 s (2.22x) for
+the full 16-chunk set; wall tracks instructions at roughly the same ratio.
+
+A deterministic mixed benchmark (indexed slice loops, byte scans, histogram,
+copy loops and eight bzip2 round trips of a 64 KiB LCG-filled buffer)
+measures 15.754 G -> 12.278 G instructions (-22.1%), repeatable to the
+instruction.
+
+Per-proc profiles of chunks 4 and 8 keep the same shape before and after
+(`bzip2_decode_block` 53.8% of chunk 4, the bzip2 sort/MTF procedures for
+chunk 8), so the gain is spread over all hot procedures rather than one.
+
+### Attribution: what the remaining gap is
+
+- The oracle at `-o:minimal` is not an unoptimized build: LLVM still runs
+  mem2reg, SROA, always-inline and simplifycfg. Its chunk-4 profile is
+  `bzip2_decode_block` 55.4% of 384.7 G where ours is 53.8% of 755.6 G (1.9x
+  within the top procedure itself) - there is no single algorithm to fix.
+- What remains is what a stack machine costs: spill traffic around every
+  operation, no CSE of slice-header loads, and call overhead for helpers the
+  oracle inlines. `next_symbol` in bzip2 is a local proc literal called
+  through `or_return`, which the checked-tree inliner does not handle, so it
+  stays a real call (5.9% of chunk 4 on its own).
+- Bounds checks are a smaller share than they look: each check is
+  `test/jge/cmp/jl` plus an out-of-line failure block. The low check is now
+  elided for unsigned indexes and non-negative literals (with an unsigned
+  high compare there). Range-based elimination (`for i in 0..<len(a)`) is the
+  next real step and needs a signed-range analysis the emitter does not have.
+- SSA already strength-reduces strides (`shl $2` on the index multiply), so
+  items 3/4 do not apply there; the `-backend:ssa` gap on this suite is a
+  separate, documented follow-up (SSA is ~1.8x the oracle here).
+
+### Correctness
+
+- All 16 compress chunks produce byte-identical output to the oracle's
+  (compared against the saved oracle outputs built from the same chunk
+  sources by `tools/official_chunks.sh`).
+- `tests/e2e.sh` full run, plus the `src/backend/x64` (115 tests) and
+  `src/ir` (54 tests) unit suites.
+- An early version of the index fast path clobbered the base pointer in the
+  empty failure block of `#no_bounds_check` regions; the e2e cases
+  `no_bounds_check_value_decl` and `range_header_alias_write` caught it, and
+  the move is now guarded by `!p.no_bounds_check` (and the high compare is
+  unsigned exactly when the low check is skipped).
