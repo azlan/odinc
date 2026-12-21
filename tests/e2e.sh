@@ -4431,6 +4431,154 @@ main :: proc() -> int {
 	return 42
 }'
 
+# complex32 negation flips both f16 sign bits and multiplication narrows
+# every product/sum step to f16 (M8.164 follow-up; oracle-checked bit
+# patterns incl. signed zeros, subnormals, infinities and NaN payloads).
+# The direct emitter previously flipped only the imag sign (reading 4 bytes
+# past the packed word) and kept mul intermediates at f32.
+build_and_run complex32_neg_mul 42 'package main
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+main :: proc() -> int {
+	negs := [][2]u16{{0x4000, 0x3c00}, {0x0000, 0x8000}, {0x8000, 0x0000}, {0x0001, 0x8001}, {0x7c00, 0xfc00}, {0x7e01, 0x7d55}, {0x0000, 0x0000}, {0x03ff, 0x7bff}}
+	neg_want := []u32{0xc000bc00, 0x80000000, 0x00008000, 0x80010001, 0xfc007c00, 0xfe01fd55, 0x80008000, 0x83fffbff}
+	for v, i in negs {
+		if bits32(-mk32(v[0], v[1])) != neg_want[i] {
+			return 1 + i
+		}
+	}
+	muls := [][4]u16{
+		{0x7bff, 0x7bff, 0x4000, 0x4000},
+		{0x3c02, 0x3c01, 0x3c00, 0x3c01},
+		{0x0001, 0x0001, 0x3c00, 0x3800},
+		{0x4000, 0x3c00, 0x4000, 0x4000},
+		{0x7bff, 0x0001, 0x7bff, 0x0001},
+		{0x3555, 0x2aaa, 0x1234, 0x5678},
+		{0x0000, 0x8000, 0x0000, 0x0000},
+		{0x3c00, 0x4000, 0xbc00, 0x4000},
+	}
+	mul_want := []u32{0x7c00fe00, 0x40020000, 0x00018001, 0x4600c000, 0x1ffffc00, 0x50504563, 0x00008000, 0x00004500}
+	for v, i in muls {
+		if bits32(mk32(v[0], v[1]) * mk32(v[2], v[3])) != mul_want[i] {
+			return 21 + i
+		}
+	}
+	pairs := [][4]u16{{0x3c00, 0x4000, 0xbc00, 0x4000}}
+	add_want := []u32{0x00004400}
+	sub_want := []u32{0x40000000}
+	div_want := []u32{0x3a6638cd}
+	for v, i in pairs {
+		a := mk32(v[0], v[1])
+		b := mk32(v[2], v[3])
+		if bits32(a + b) != add_want[i] {
+			return 31 + i
+		}
+		if bits32(a - b) != sub_want[i] {
+			return 33 + i
+		}
+		if bits32(a / b) != div_want[i] {
+			return 35 + i
+		}
+	}
+	if bits32(mk32(0x0000, 0x3c00) / mk32(0x0400, 0x0400)) != 0xf0007000 {
+		return 37
+	}
+	if bits32(mk32(0x7e00, 0x3c00) + mk32(0x3c00, 0x3c00)) != 0x7e004000 {
+		return 38
+	}
+	C32 :: distinct complex32
+	d := C32(mk32(0x7bff, 0x7bff))
+	e := C32(mk32(0x4000, 0x4000))
+	if transmute(u32)-d != 0xfbfffbff {
+		return 39
+	}
+	if transmute(u32)(d * e) != 0x7c00fe00 {
+		return 40
+	}
+	return 42
+}'
+
+build_and_run_ssa complex32_neg_mul_ssa 42 'package main
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+main :: proc() -> int {
+	negs := [][2]u16{{0x4000, 0x3c00}, {0x0000, 0x8000}, {0x8000, 0x0000}, {0x0001, 0x8001}, {0x7c00, 0xfc00}, {0x7e01, 0x7d55}, {0x0000, 0x0000}, {0x03ff, 0x7bff}}
+	neg_want := []u32{0xc000bc00, 0x80000000, 0x00008000, 0x80010001, 0xfc007c00, 0xfe01fd55, 0x80008000, 0x83fffbff}
+	for v, i in negs {
+		if bits32(-mk32(v[0], v[1])) != neg_want[i] {
+			return 1 + i
+		}
+	}
+	muls := [][4]u16{
+		{0x7bff, 0x7bff, 0x4000, 0x4000},
+		{0x3c02, 0x3c01, 0x3c00, 0x3c01},
+		{0x0001, 0x0001, 0x3c00, 0x3800},
+		{0x4000, 0x3c00, 0x4000, 0x4000},
+		{0x7bff, 0x0001, 0x7bff, 0x0001},
+		{0x3555, 0x2aaa, 0x1234, 0x5678},
+		{0x0000, 0x8000, 0x0000, 0x0000},
+		{0x3c00, 0x4000, 0xbc00, 0x4000},
+	}
+	mul_want := []u32{0x7c00fe00, 0x40020000, 0x00018001, 0x4600c000, 0x1ffffc00, 0x50504563, 0x00008000, 0x00004500}
+	for v, i in muls {
+		if bits32(mk32(v[0], v[1]) * mk32(v[2], v[3])) != mul_want[i] {
+			return 21 + i
+		}
+	}
+	pairs := [][4]u16{{0x3c00, 0x4000, 0xbc00, 0x4000}}
+	add_want := []u32{0x00004400}
+	sub_want := []u32{0x40000000}
+	div_want := []u32{0x3a6638cd}
+	for v, i in pairs {
+		a := mk32(v[0], v[1])
+		b := mk32(v[2], v[3])
+		if bits32(a + b) != add_want[i] {
+			return 31 + i
+		}
+		if bits32(a - b) != sub_want[i] {
+			return 33 + i
+		}
+		if bits32(a / b) != div_want[i] {
+			return 35 + i
+		}
+	}
+	if bits32(mk32(0x0000, 0x3c00) / mk32(0x0400, 0x0400)) != 0xf0007000 {
+		return 37
+	}
+	if bits32(mk32(0x7e00, 0x3c00) + mk32(0x3c00, 0x3c00)) != 0x7e004000 {
+		return 38
+	}
+	C32 :: distinct complex32
+	d := C32(mk32(0x7bff, 0x7bff))
+	e := C32(mk32(0x4000, 0x4000))
+	if transmute(u32)-d != 0xfbfffbff {
+		return 39
+	}
+	if transmute(u32)(d * e) != 0x7c00fe00 {
+		return 40
+	}
+	return 42
+}'
+
+# Matrix-of-complex32 negation flips both f16 sign bits per element (direct
+# emitter; the SSA config falls back to it for this shape).
+build_and_run complex32_matrix_neg 42 'package main
+mk32 :: proc(hi, lo: u16) -> complex32 { return transmute(complex32)((u32(hi) << 16) | u32(lo)) }
+bits32 :: proc(c: complex32) -> u32 { return transmute(u32)c }
+main :: proc() -> int {
+	m : matrix[2, 2]complex32
+	m[0, 0] = mk32(0x4000, 0x3c00)
+	m[0, 1] = mk32(0xbc00, 0x4000)
+	m[1, 0] = mk32(0x0000, 0x8000)
+	m[1, 1] = mk32(0x3c00, 0x3c00)
+	nm := -m
+	if bits32(nm[0, 0]) != 0xc000bc00 { return 1 }
+	if bits32(nm[0, 1]) != 0x3c00c000 { return 2 }
+	if bits32(nm[1, 0]) != 0x00000000 { return 3 }
+	if bits32(nm[1, 1]) != 0xbc00bc00 { return 4 }
+	return 42
+}'
+
 # Atomics under the SSA backend, executed concurrently: xadd and the CAS-loop
 # forms must be correct under contention.
 build_and_run_ssa atomic_threads_ssa 42 'package main
