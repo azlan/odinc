@@ -9066,3 +9066,98 @@ Suites under flock (`ODIN_ROOT=/home/$USER/code/Odin
 ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, binary rebuilt
 via `./build.sh`): `odin test src/ir` with `ODINC_BIN` 48/48,
 `odin test src/backend/x64` 114/114.
+
+## M8.164 complex32 arithmetic, negation and component access in SSA
+
+`lower_complex32_binary` (new, beside `complex_component_op`) widens
+both f16 halves of both operands to f32 - the widening/narrowing IR
+ops select to the direct emitter's own f16<->f32 bit helpers
+(`F16_To_F32_Bits` / `F32_To_F16_Bits`), so subnormals, signed zeros,
+NaN payloads and overflow-to-infinity ride the same conversions -
+and runs `emit_complex_binary`'s complex64 formulas:
+
+- add/sub: component-wise f32 op, one final narrowing (identical in
+  the oracle and the direct emitter).
+- div: the naive formula `((ar*br + ai*bi)/d, (ai*br - ar*bi)/d)`,
+  `d = br*br + bi*bi`, all f32 with one final narrowing (not a scaled
+  algorithm). SSA == direct on the whole fuzz corpus below; the
+  oracle diverges on 53 signed-zero imag results (exact-zero
+  numerator over a negative... over its denominator sign), documented
+  divergence, SSA keeps the direct formula.
+- mul: `(ar*br - ai*bi, ar*bi + ai*br)` with every product, sum and
+  difference narrowed to f16 (`complex_component_op` per step) - the
+  oracle's scalar-f16-op semantics. The direct emitter instead keeps
+  the products at f32 precision (`emit_complex_binary`'s f16 path
+  widens once, computes as complex64, narrows once), so mul diverges
+  from the oracle whenever an intermediate product overflows f16 or
+  loses low bits that later cancel: `(65504,65504)*(2,2)` is
+  `(NaN, inf)` in the oracle (`inf - inf`) and `(0, inf)` in direct;
+  `(1+2^-10, 1+2^-9)*(1+2^-10, 1)` has real `0` in the oracle and
+  `2^-20` (min subnormal 0x0010) in direct. SSA matches the oracle
+  (VAES precedent: direct divergence documented, not mirrored).
+  Fuzz: oracle-vs-direct mul differs on 1880/13924 pair/op lines;
+  oracle-vs-SSA on 20 (below).
+
+Negation flips both f16 sign bits (`f16_flip_sign` per component,
+NaN payloads preserved) - the oracle's behaviour. The direct
+emitter's complex negation path loads the packed word as two f32
+parts and flips only bit 31, i.e. only the imag sign (and reads 4
+bytes past the 4-byte value): `-a` keeps the real sign there. SSA
+matches the oracle on all 13924 fuzz negations; direct differs on
+all of them. `real()`/`imag()` drop the M8.140 decline and reuse
+the packed-half unpack the complex64 case already had (half width).
+
+Still declined precisely: `abs(complex32)` ("complex32 abs" - the
+direct emitter's scaled-hypot branch sequence), comparisons
+("comparison of complex32 values", as for complex64), literals,
+min/max, atomics, overflow/fused ops, and scalar<->complex32
+conversions (the M8.140 gate's existing reasons). Compound assigns
+(`c += b`) never reach lowering: odinc's shared sema rejects them
+for every complex type ("compound assignment requires 'int'
+operands") where the oracle accepts - a pre-existing sema
+divergence, both backends; `lower_binary` handles the shape if
+sema ever admits it.
+
+Exactness evidence: a generated bit-pattern program (118 half
+patterns: f16 min/max/subnormals, signed zeros, infinities, quiet
+and signaling NaNs with payloads, plus a seeded random tail; all
+118x118 operand pairs x add/sub/mul/div/neg/real/imag = 83,544
+lines, checked by transmute in main) run under oracle, direct and
+SSA. Oracle vs SSA: 93 differing lines - 53 div signed-zero imag
+(above; SSA == direct there) and 40 add/mul lines where both
+operands are NaN: the SSA encoder commutes FAdd/FMul when the
+result register is allocated to the second operand, flipping which
+NaN payload `addss`/`mulss` propagates. That commutation is
+pre-existing for scalar float adds under register pressure
+(reproduced with plain f32/f16 adds at base 66634d2) and is not
+introduced here; the IR operand order matches the direct emitter.
+Two further pre-existing base bugs bound the compiled shapes and
+are untouched: passing a complex32 argument from an SSA-emitted
+caller to an SSA-emitted callee can arrive as zero in the callee
+(reproduced at base with no arithmetic involved), and the same
+class of result-register home mismatch for complex64 conversion
+results. The tests below stay inside shapes proven at base
+(in-main transmutes; the movement case's construct/convert style).
+
+Tests: INTERP case `complex32_arith` (add/sub/mul/div/real/imag
+edge values incl. subnormal doubling, overflow-to-inf, 0/0,
+signed-zero add/sub, sNaN quieting - all values where oracle ==
+direct == SSA, zero SSA fallbacks asserted by the harness);
+interp-only `test_interp_complex32_ops` (oracle negation and
+oracle mul narrowing, which direct gets wrong);
+PAIR case `complex32_arith_pair` in `PAIR_SSA_ONLY` (direct
+known-wrong on neg/mul: SSA exit 42 asserted in all three configs);
+decline cases updated (`complex32_abs` added; add/neg/component
+cases removed). No interp.odin change was needed: the lowered
+shapes (bitcast/shift/trunc extract, FPExt, f32 FAdd/FSub/FMul/FDiv,
+FPTrunc to f16, U16 xor for negation) already execute there, with
+f32 results rounded through f64 exactly (53 >= 2*24+2 keeps the
+double rounding innocuous) and f16 narrowing via the same
+`f32_bits_to_f16_bits` algorithm as the direct helper.
+
+Suites under flock (`ODIN_ROOT=/home/$USER/code/Odin
+ODINC_NO_CACHE=1`, `-define:ODIN_TEST_THREADS=2`, `ODINC_BIN` set):
+`odin test src/ir` 48/48 and `odin test src/backend/x64` 114/114,
+including the compiled differentials
+(`test_interp_matches_direct_emitter`,
+`test_pair_values_differential`) at full width.
