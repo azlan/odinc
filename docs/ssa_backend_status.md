@@ -623,7 +623,7 @@ as `folded reload(s)`.
 
 ## Evidence
 
-### M8.130 evidence
+### M8.133 evidence
 
 **Direct-emitter wide bit sets: byte tails, switch, nested equality**
 (the three M8.125 findings outside SSA, now closed in the direct emitter;
@@ -1314,7 +1314,7 @@ Findings left outside SSA (documented, not regressions):
   multiple of 8: its comparison and algebra loops stepped whole u64 words and
   read/write past the object (a 17-byte `s <= t` can see stack garbage), and
   the M8.84-noted `switch`-on-a-wide-set and nested-aggregate equality bugs
-  applied. All three are closed by M8.130 below (the e2e `bit_set_wide_ssa`
+  applied. All three are closed by M8.133 below (the e2e `bit_set_wide_ssa`
   pins the SSA side; `bit_set_wide_tail` pins the direct side).
 - The frontend's bit-set constant was 128 bits wide: a literal with an element
   above bit 127 was rejected ("bit_set element is out of range") in a
