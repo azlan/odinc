@@ -4002,6 +4002,180 @@ main :: proc() -> int {
 		42,
 	},
 	{
+		// Vec128 (16-byte #simd) integer arithmetic through the interpreter
+		// (M8.152): one scalar IR op on the Vec128 class executes lane by
+		// lane, wrapping at the lane width with no carry between lanes.
+		// Shifts widen the lane to 64 bits, mask the count to 6 bits and
+		// truncate back - the packed encoder's fallback semantics, shared
+		// with the direct emitter - for both scalar and vector counts.
+		"vec128_int_arith",
+		`package main
+V4 :: #simd[4]i32
+add_i32 :: #force_no_inline proc(a, b: V4) -> V4 { return a + b }
+sub_u8 :: #force_no_inline proc(a, b: #simd[16]u8) -> #simd[16]u8 { return a - b }
+add_u64 :: #force_no_inline proc(a, b: #simd[2]u64) -> #simd[2]u64 { return a + b }
+and_i32 :: #force_no_inline proc(a, b: #simd[4]i32) -> #simd[4]i32 { return a & b }
+or_i32 :: #force_no_inline proc(a, b: #simd[4]i32) -> #simd[4]i32 { return a | b }
+xor_i32 :: #force_no_inline proc(a, b: #simd[4]i32) -> #simd[4]i32 { return a ~ b }
+shl_scalar :: #force_no_inline proc(a: #simd[4]i32) -> #simd[4]i32 { return simd_shl(a, i32(2)) }
+shr_scalar :: #force_no_inline proc(a: #simd[4]i32) -> #simd[4]i32 { return simd_shr(a, i32(1)) }
+shl_vec_u16 :: #force_no_inline proc(a, n: #simd[8]u16) -> #simd[8]u16 { return simd_shl(a, n) }
+shr_vec_u16 :: #force_no_inline proc(a, n: #simd[8]u16) -> #simd[8]u16 { return simd_shr(a, n) }
+shr_vec_i8 :: #force_no_inline proc(a: #simd[16]i8, n: #simd[16]u8) -> #simd[16]i8 { return simd_shr(a, n) }
+shl_vec_u64 :: #force_no_inline proc(a, n: #simd[2]u64) -> #simd[2]u64 { return simd_shl(a, n) }
+shr_vec_i64 :: #force_no_inline proc(a: #simd[2]i64, n: #simd[2]u64) -> #simd[2]i64 { return simd_shr(a, n) }
+main :: proc() -> int {
+	a := #simd[4]i32{1, -2, 100, 0x7fffffff}
+	b := #simd[4]i32{10, 20, -3, 1}
+	s := add_i32(a, b)
+	if s[0] != 11 || s[1] != 18 || s[2] != 97 || s[3] != -2147483648 { return 1 }
+	d := a - b
+	if d[0] != -9 || d[1] != -22 || d[2] != 103 || d[3] != 2147483646 { return 2 }
+	ba := #simd[16]u8{200, 1, 255, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7}
+	bb := #simd[16]u8{100, 255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	bs := ba + bb
+	if bs[0] != 44 || bs[1] != 0 || bs[2] != 0 || bs[15] != 8 { return 3 }
+	bd := sub_u8(bb, ba)
+	if bd[0] != 156 || bd[2] != 2 || bd[15] != 250 { return 4 }
+	u16s := #simd[8]u16{1, 65535, 3, 4, 5, 6, 7, 8} + #simd[8]u16{1, 1, 0, 0, 0, 0, 0, 0}
+	if u16s[0] != 2 || u16s[1] != 0 || u16s[7] != 8 { return 5 }
+	i16d := #simd[8]i16{1, -2, 3, -4, 5, -6, 7, -8} - #simd[8]i16{1, 1, 1, 1, 1, 1, 1, 1}
+	if i16d[0] != 0 || i16d[1] != -3 || i16d[7] != -9 { return 6 }
+	u64s := add_u64(#simd[2]u64{0xffffffffffffffff, 5}, #simd[2]u64{1, 7})
+	if u64s[0] != 0 || u64s[1] != 12 { return 7 }
+	an := and_i32(a, b)
+	if an[0] != 0 || an[1] != 20 || an[2] != 100 || an[3] != 1 { return 8 }
+	orv := or_i32(a, b)
+	if orv[0] != 11 || orv[1] != -2 || orv[2] != -3 || orv[3] != 2147483647 { return 9 }
+	xv := xor_i32(a, b)
+	if xv[0] != 11 || xv[1] != -22 || xv[2] != -103 || xv[3] != 2147483646 { return 10 }
+	// Masks over arithmetic results still compare lane-wise.
+	lt := simd_lanes_lt(s, b)
+	if lt[0] != 0 || lt[1] == 0 || lt[2] != 0 || lt[3] == 0 { return 11 }
+	if !(s == add_i32(a, b)) || s == a { return 12 }
+	// Scalar shift counts.
+	sl := shl_scalar(a)
+	if sl[0] != 4 || sl[1] != -8 || sl[2] != 400 || sl[3] != -4 { return 13 }
+	sr := shr_scalar(a)
+	if sr[0] != 0 || sr[1] != -1 || sr[2] != 50 || sr[3] != 1073741823 { return 14 }
+	sc64 := simd_shl(#simd[4]i32{1, 1, 1, 1}, i32(64))
+	if sc64[0] != 1 || sc64[3] != 1 { return 15 }
+	sc33 := simd_shl(#simd[4]i32{1, 1, 1, 1}, i32(33))
+	if sc33[0] != 0 || sc33[3] != 0 { return 16 }
+	sc65 := simd_shr(#simd[4]i32{-8, -8, -8, -8}, i32(65))
+	if sc65[0] != -4 || sc65[3] != -4 { return 17 }
+	// Vector shift counts, including counts past the lane width.
+	ones16 := #simd[8]u16{1, 1, 1, 1, 1, 1, 1, 1}
+	vl := shl_vec_u16(ones16, #simd[8]u16{0, 8, 16, 7, 32, 33, 63, 64})
+	if vl[0] != 1 || vl[1] != 256 || vl[2] != 0 || vl[3] != 128 || vl[4] != 0 || vl[5] != 0 || vl[6] != 0 || vl[7] != 1 { return 18 }
+	vr := shr_vec_u16(#simd[8]u16{0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff}, #simd[8]u16{8, 15, 16, 63, 64, 65, 100, 255})
+	if vr[0] != 255 || vr[1] != 1 || vr[2] != 0 || vr[3] != 0 || vr[4] != 0xffff || vr[5] != 32767 || vr[6] != 0 || vr[7] != 0 { return 19 }
+	negs := #simd[16]i8{-16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16}
+	vs := shr_vec_i8(negs, #simd[16]u8{1, 2, 3, 4, 5, 6, 7, 8, 64, 65, 100, 127, 0, 63, 0, 63})
+	if vs[0] != -8 || vs[3] != -1 || vs[8] != -16 || vs[9] != -8 || vs[10] != -1 || vs[12] != -16 || vs[15] != -1 { return 20 }
+	ul := shl_vec_u64(#simd[2]u64{1, 1}, #simd[2]u64{63, 64})
+	if ul[0] != 0x8000000000000000 || ul[1] != 1 { return 21 }
+	il := shr_vec_i64(#simd[2]i64{-8, 8}, #simd[2]u64{1, 65})
+	if il[0] != -4 || il[1] != 4 { return 22 }
+	// Compound assignments share the binary lowering.
+	c := a
+	c += b
+	c = simd_shl(c, i32(1))
+	if c[0] != 22 || c[1] != 36 || c[2] != 194 || c[3] != 0 { return 23 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Vec128 float arithmetic (M8.152): f32 lanes round per lane, f64
+		// lanes divide exactly like the packed forms, and infinities/NaN
+		// lanes follow IEEE through the scalar host operations.
+		"vec128_float_arith",
+		`package main
+fadd :: #force_no_inline proc(a, b: #simd[4]f32) -> #simd[4]f32 { return a + b }
+fdiv :: #force_no_inline proc(a, b: #simd[4]f32) -> #simd[4]f32 { return a / b }
+main :: proc() -> int {
+	a := #simd[4]f32{1.5, -2, 3, 0.5}
+	b := #simd[4]f32{0.5, 4, -1, 2}
+	s := fadd(a, b)
+	if s[0] != 2 || s[1] != 2 || s[2] != 2 || s[3] != 2.5 { return 1 }
+	d := a - b
+	if d[0] != 1 || d[1] != -6 || d[2] != 4 || d[3] != -1.5 { return 2 }
+	p := a * b
+	if p[0] != 0.75 || p[1] != -8 || p[2] != -3 || p[3] != 1 { return 3 }
+	q := fdiv(a, b)
+	if q[0] != 3 || q[1] != -0.5 || q[2] != -3 || q[3] != 0.25 { return 4 }
+	// f32 rounding per lane: the +1 is lost at this magnitude.
+	big := #simd[4]f32{1e10, 1, 1, 1} + #simd[4]f32{1, 1e10, 0, 0}
+	if big[0] != f32(1e10) || big[1] != f32(1e10) || big[2] != 1 || big[3] != 1 { return 5 }
+	da := #simd[2]f64{1.5, -2}
+	db := #simd[2]f64{0.5, 4}
+	ds := da + db
+	if ds[0] != 2 || ds[1] != 2 { return 6 }
+	dm := da * db
+	if dm[0] != 0.75 || dm[1] != -8 { return 7 }
+	dd := da / db
+	if dd[0] != 3 || dd[1] != -0.5 { return 8 }
+	// IEEE specials per lane.
+	inf := fdiv(#simd[4]f32{1, -1, 0, 5}, #simd[4]f32{0, 0, 0, 2})
+	if transmute(u32)inf[0] != 0x7f800000 { return 9 }
+	if transmute(u32)inf[1] != 0xff800000 { return 10 }
+	if inf[2] == inf[2] { return 11 }
+	if inf[3] != 2.5 { return 12 }
+	// NaN lanes never compare equal, through the mask compares too.
+	nan := transmute(f32)u32(0x7fc00000)
+	nv := #simd[4]f32{nan, 1, 2, 3}
+	if simd_lanes_eq(nv, nv)[0] != 0 { return 13 }
+	if simd_lanes_ne(nv, nv)[0] == 0 { return 14 }
+	if simd_lanes_lt(nv, nv)[0] != 0 { return 15 }
+	if nv == nv { return 16 }
+	ep := #simd[4]f32{nan, 1, 2, 3} * #simd[4]f32{1, 1, 1, 1}
+	if ep[0] == ep[0] { return 17 }
+	if ep[1] != 1 || ep[3] != 3 { return 18 }
+	// Compound assignments.
+	c := a
+	c += b
+	c *= b
+	if c[0] != 1 || c[1] != 8 || c[2] != -2 || c[3] != 5 { return 19 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Vec128 shuffles (M8.152): the pshufd form for one-source dword
+		// swizzles and the general lane form for mixed-source and
+		// narrow-lane shuffles, plus lane extract/replace over Vec128.
+		"vec128_shuffle",
+		`package main
+main :: proc() -> int {
+	fa := #simd[4]f32{1.5, -2, 3, 0.5}
+	fb := #simd[4]f32{0.5, 4, -1, 2}
+	q := fa.zyxw
+	if q[0] != 3 || q[1] != -2 || q[2] != 1.5 || q[3] != 0.5 { return 1 }
+	sh := simd_shuffle(fa, fb, 0, 5, 2, 7)
+	if sh[0] != 1.5 || sh[1] != 4 || sh[2] != 3 || sh[3] != 2 { return 2 }
+	one := simd_swizzle(fa, 3, 3, 0, 1)
+	if one[0] != 0.5 || one[1] != 0.5 || one[2] != 1.5 || one[3] != -2 { return 3 }
+	ba := #simd[16]u8{200, 1, 255, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7}
+	bb := #simd[16]u8{100, 255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	ru8 := simd_shuffle(ba, bb, 15, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	if ru8[0] != 7 || ru8[1] != 0 || ru8[2] != 200 || ru8[3] != 1 || ru8[15] != 0 { return 4 }
+	ru16 := simd_shuffle(#simd[8]u16{1, 2, 3, 4, 5, 6, 7, 8}, #simd[8]u16{101, 102, 103, 104, 105, 106, 107, 108}, 8, 9, 2, 3, 12, 5, 6, 15)
+	if ru16[0] != 101 || ru16[1] != 102 || ru16[2] != 3 || ru16[3] != 4 || ru16[4] != 105 || ru16[5] != 6 || ru16[6] != 7 || ru16[7] != 108 { return 5 }
+	// Lane extract/replace over a Vec128 value.
+	if simd_extract(fa, 2) != 3 { return 6 }
+	idx := 1
+	if simd_extract(fa, idx) != -2 { return 7 }
+	r := simd_replace(fa, 1, f32(42))
+	if r[0] != 1.5 || r[1] != 42 || r[3] != 0.5 { return 8 }
+	if fa[1] != -2 { return 9 }
+	rd := simd_replace(fa, idx, f32(9))
+	if rd[1] != 9 || rd[0] != 1.5 { return 10 }
+	return 42
+}`,
+		42,
+	},
+	{
 		// Cyclic type graph (union -> struct -> []struct -> the same union):
 		// the inline deep-equality expansion has no compile-time base case,
 		// so lowering cuts over to the per-type equality helper (Deep_Eq)
@@ -4134,6 +4308,116 @@ main :: proc() -> int {
 	v32: f32 = 1e30
 	if u64(f2u32(v32)) != 0 || u64(f2u32(v32) >> 64) != 0x0000000c9f2ca000 { return 13 }
 	if u64(f2i32(-v32)) != 0 || u64(f2i32(-v32) >> 64) != 0xfffffff360d36000 { return 14 }
+	return 42
+}`,
+		},
+	}
+	for c in cases {
+		got, ok := interp_source(t, c.name, c.text)
+		if !ok {
+			continue
+		}
+		testing.expectf(t, got & 0xff == 42, "%s: interpreted %d, want 42", c.name, got)
+	}
+}
+
+// test_interp_vec128_scalar_ops covers Vec128 scalar-op shapes the
+// interpreter executes lane-wise (M8.152) but selection declines, so they
+// cannot join INTERP_CASES (whose compiled-differential harness asserts
+// zero SSA fallbacks): integer-lane multiply, vector negation and
+// complement, `&~`, and bit-pattern shifts of float and f16 lanes.
+// Expected lanes are the direct emitter's (probed
+// identical to the oracle where the checker admits the form).
+@(test)
+test_interp_vec128_scalar_ops :: proc(t: ^testing.T) {
+	cases := []struct {
+		name: string,
+		text: string,
+	}{
+		{
+			"vec128_mul",
+			`package main
+mul_i32 :: #force_no_inline proc(a, b: #simd[4]i32) -> #simd[4]i32 { return a * b }
+mul_u8 :: #force_no_inline proc(a, b: #simd[16]u8) -> #simd[16]u8 { return a * b }
+mul_u64 :: #force_no_inline proc(a, b: #simd[2]u64) -> #simd[2]u64 { return a * b }
+main :: proc() -> int {
+	a := #simd[4]i32{1, -2, 100, 0x7fffffff}
+	b := #simd[4]i32{10, 20, -3, 1}
+	p := mul_i32(a, b)
+	if p[0] != 10 || p[1] != -40 || p[2] != -300 || p[3] != 2147483647 { return 1 }
+	pu := mul_u8(#simd[16]u8{16, 3, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, #simd[16]u8{16, 7, 5, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	if pu[0] != 0 || pu[1] != 21 || pu[2] != 0 || pu[3] != 254 { return 2 }
+	pg := mul_u64(#simd[2]u64{0xffffffffffffffff, 3}, #simd[2]u64{2, 7})
+	if pg[0] != 0xfffffffffffffffe || pg[1] != 21 { return 3 }
+	// Compound multiply shares the lowering.
+	c := a
+	c *= b
+	if c[2] != -300 || c[3] != 2147483647 { return 4 }
+	return 42
+}`,
+		},
+		{
+			"vec128_neg_not",
+			`package main
+main :: proc() -> int {
+	a := #simd[4]i32{1, -2, 100, 0x7fffffff}
+	n := -a
+	if n[0] != -1 || n[1] != 2 || n[2] != -100 || n[3] != -2147483647 { return 1 }
+	if -n != a { return 2 }
+	ba := #simd[16]u8{200, 1, 255, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7}
+	nb := -ba
+	if nb[0] != 56 || nb[1] != 255 || nb[2] != 1 || nb[3] != 0 || nb[15] != 249 { return 3 }
+	fa := #simd[4]f32{1.5, -2, 3, 0.5}
+	nf := -fa
+	if nf[0] != -1.5 || nf[1] != 2 || nf[2] != -3 || nf[3] != -0.5 { return 4 }
+	if transmute(u32)nf[1] != 0x40000000 { return 5 }
+	da := #simd[2]f64{1.5, -2}
+	nd := -da
+	if nd[0] != -1.5 || nd[1] != 2 { return 6 }
+	// Complement and and-not: whole-word bit patterns, lane by lane.
+	ca := ~a
+	if ca[0] != -2 || ca[1] != 1 || ca[2] != -101 || ca[3] != -2147483648 { return 7 }
+	b := #simd[4]i32{10, 20, -3, 1}
+	an := a &~ b
+	if an[0] != 1 || an[1] != -22 || an[2] != 0 || an[3] != 2147483646 { return 8 }
+	return 42
+}`,
+		},
+		{
+			"vec128_bitpattern_shifts",
+			`package main
+main :: proc() -> int {
+	// Float-lane shifts move the lane bit patterns (the counts are the
+	// count lanes' bit patterns, masked to 6 bits).
+	v := #simd[4]f32{1, 1, 1, 1}
+	n := transmute(#simd[4]f32)#simd[4]u32{1, 2, 3, 32}
+	r := simd_shl(v, n)
+	if transmute(u32)r[0] != 0x7f000000 { return 1 }
+	if transmute(u32)r[1] != 0xfe000000 { return 2 }
+	if transmute(u32)r[2] != 0xfc000000 { return 3 }
+	if r[3] != 0 { return 4 }
+	// Half lanes shift as 16-bit patterns.
+	h := #simd[8]f16{1.5, 2.0, -3.0, 0.5, 10.0, 0.125, -1.0, 8.0}
+	hs := simd_shl(h, #simd[8]u16{1, 2, 3, 4, 0, 1, 2, 3})
+	if transmute(u16)hs[4] != transmute(u16)h[4] { return 5 }
+	if transmute(u16)hs[0] != u16(transmute(u16)h[0] << 1) { return 6 }
+	if transmute(u16)hs[1] != u16(transmute(u16)h[1] << 2) { return 7 }
+	if transmute(u16)hs[3] != u16(transmute(u16)h[3] << 4) { return 8 }
+	return 42
+}`,
+		},
+		{
+			"vec128_f16_bitwise",
+			`package main
+main :: proc() -> int {
+	a := #simd[8]f16{1.5, 2, -3, 0.5, 10, 0.125, -1, 8}
+	b := #simd[8]f16{0.25, 4, 2, -2, 0.5, 8, 3, -0.5}
+	an := transmute(#simd[8]u16)a & transmute(#simd[8]u16)b
+	if an[0] != 13312 || an[1] != 16384 || an[4] != 2048 || an[7] != 2048 { return 1 }
+	ao := transmute(#simd[8]u16)a | transmute(#simd[8]u16)b
+	if ao[0] != u16(transmute(u16)a[0] | transmute(u16)b[0]) { return 2 }
+	ax := transmute(#simd[8]u16)a ~ transmute(#simd[8]u16)b
+	if ax[0] != u16(transmute(u16)a[0] ~ transmute(u16)b[0]) { return 3 }
 	return 42
 }`,
 		},
