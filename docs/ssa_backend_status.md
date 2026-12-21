@@ -933,6 +933,58 @@ zero-extended byte compare - and store the all-ones/zero byte mask. The
   under the official compiler.
 - `src/ir` 42/42, `src/backend/x64` 97/97.
 
+### M8.125 evidence
+
+**Wide bit sets: re-audit of the memory-object lowering; `or_*` over
+memory-class results.**
+
+The >16-byte bit-set lowering landed earlier in this effort (M8.84: the value
+is the address of its backing storage, with word loops plus byte tails for
+literals, `in`, equality, orderings, algebra, complement, compound assignment,
+nested equality, conversions, and sret/by-value calls through the aggregate
+ABI). This round re-audited it on the current tree, found one shape that still
+fell back and closed it:
+
+- `or_*` on a multi-return call whose first result is a memory object (a wide
+  bit set, struct, array, ...) fell back with "or_* on an unsupported
+  multi-return call": `allows_or_multi_return` only accepted the scalar and
+  pair classes. It now accepts `.Mem` too. The value is the address of the
+  hidden result buffer's slot (`slot_value`), copied by the ok path before the
+  buffer is reused, and the error edge already blitted memory-class values into
+  the buffer slots and named result locals. Repro: `s := f() or_return` with
+  `f :: proc() -> (Set, bool)`.
+
+Validation:
+
+- New INTERP case `wide_bit_set_memory`: load/store as a value copy through
+  globals, a struct field at a non-zero offset, an array element, a slice and a
+  pointer; by-value and `#by_ptr` parameters; sret returns, multi-returns and
+  `or_return` of a set; union boxing with a payload copy; `transmute` to the
+  backing array and back; and the whole-word plus tail-byte loops on 17- and
+  20-byte storage. It is interpreted, built with the direct emitter, and built
+  with `-backend:ssa` under linear scan with and without the IR passes and the
+  all-spilled reference, with zero SSA fallbacks.
+- New PAIR case `wide_bit_set_containers`: wide sets as map values, union
+  variants and `any` payloads, compared with the direct emitter under both
+  allocators.
+- `src/ir` 42/42, `src/backend/x64` 97/97. Both new programs also build with
+  `ODINC_DEBUG_IR_VERIFY=1 ODINC_DEBUG_SSA_VERIFY=1` (verifier-clean IR and
+  allocation) and exit 42.
+
+Findings left outside SSA (documented, not regressions):
+
+- The direct emitter still diverges on wide sets whose storage size is not a
+  multiple of 8: its comparison and algebra loops step whole u64 words and
+  read/write past the object (a 17-byte `s <= t` can see stack garbage), and
+  the M8.84-noted `switch`-on-a-wide-set and nested-aggregate equality bugs
+  remain. The SSA lowering is correct in all three (the e2e `bit_set_wide_ssa`
+  pins it).
+- The frontend's bit-set constant is 128 bits wide: a literal with an element
+  above bit 127 is rejected ("bit_set element is out of range") in a
+  constant-required context (a `::` constant or a file-scope global
+  initializer) although the official compiler accepts it. Runtime literals of
+  any width work. This is a frontend representation limit, not an SSA one.
+
 ### M8.123 evidence
 
 **Union equality: tag plus the active variant's own deep equality, in both
@@ -6214,9 +6266,10 @@ differential is the corpus coverage. Validation: `src/ir` 38/38,
    aggregate values beyond address passing,
    and Blit/Mem_Zero
    are word-unrolled only up to 256 bytes (larger copies use `rep
-   movsb`/`rep stosb`). Bit-set values are only lowered up to 16 bytes; a
-   one-word set can flow through `in` and literals but its own load/store is
-   outside the SSA subset.
+   movsb`/`rep stosb`). Bit sets of every width are covered: up to 16 bytes
+   they are one/two integer words, wider ones are memory objects with
+   word-loop operations (M8.84), and `or_*` results of any memory class,
+   wide sets included, lower too (M8.125).
 2. String/slice ordering/content compare is an IR loop per site; a shared
    emitted helper (like the direct emitter's ensure_type_equal helpers) would
    reduce IR size on large programs.
