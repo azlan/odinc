@@ -110,7 +110,7 @@ When_Trial_State :: struct {
 }
 
 @(private)
-when_trial_state: ^When_Trial_State
+@thread_local when_trial_state: ^When_Trial_State
 
 // Marks the cycle branches a constant lookup resolved: the branch's decision
 // and every enclosing decision of the cycle, as the official checker does

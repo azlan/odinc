@@ -420,12 +420,15 @@ Enum_Info :: struct {
 	members: [dynamic]Enum_Member_Info,
 }
 
+// The enum-info caches below are per-thread: body checking runs on a
+// worker pool (see parallel.odin), and each worker needs its own cache
+// over the (shared, read-only) enum list.
 @(private)
-last_enum_info_list: ^[dynamic]Enum_Info
+@thread_local last_enum_info_list: ^[dynamic]Enum_Info
 @(private)
-last_enum_info_id: types.ID
+@thread_local last_enum_info_id: types.ID
 @(private)
-last_enum_info_idx: int
+@thread_local last_enum_info_idx: int
 
 // Incremental ID -> position index over the enum list currently being
 // checked. Positions below `indexed` are reflected in `by_id` (first
@@ -439,7 +442,7 @@ Enum_Info_Index :: struct {
 }
 
 @(private)
-enum_info_index: Enum_Info_Index
+@thread_local enum_info_index: Enum_Info_Index
 
 @(private)
 ENUM_INFO_SCAN :: 8
@@ -632,8 +635,10 @@ Nested_Override :: struct {
 // resolved. Type resolution has no Const_Env parameter, but nested constants
 // inside generic procedures still need one: helpers that build a throwaway
 // environment seed it from here (see seed_const_env).
+// Per-thread like the enum caches: parallel body-check workers each run
+// constant evaluations against their own cloned environment.
 @(private)
-active_const_env: ^Const_Env
+@thread_local active_const_env: ^Const_Env
 
 // Memo of nested-override evaluations for one top-level constant evaluation
 // (see const_eval_expr). A constant referenced twice in one expression would
@@ -656,24 +661,24 @@ Const_Memo_Entry :: struct {
 }
 
 @(private)
-const_eval_depth: int
+@thread_local const_eval_depth: int
 
 @(private)
-const_memo: map[Const_Memo_Key]Const_Memo_Entry
+@thread_local const_memo: map[Const_Memo_Key]Const_Memo_Entry
 
 // AST file of the check currently running (or of the incremental session).
 // Type resolution can ask for a constant environment without being inside a
 // constant declaration; attaching the file lets #run in those positions find
 // the procedure it must execute.
 @(private)
-active_ast_file: ^ast.File
+@thread_local active_ast_file: ^ast.File
 
 // check_const_env is the constant environment of the check currently running.
 // Unlike active_const_env, which is only set while one constant declaration is
 // resolved, it stays set for the whole check, so type resolution inside
 // procedure bodies can fold constant type arguments (`T(K)` with `K :: ...`).
 @(private)
-check_const_env: ^Const_Env
+@thread_local check_const_env: ^Const_Env
 
 @(private)
 seed_const_env :: proc(tt: ^types.Table, diags: ^diag.List) -> Const_Env {
