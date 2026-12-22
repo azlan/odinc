@@ -135,6 +135,23 @@ Incremental_State :: struct {
 	// parse failed): the daemon must never serve it, since an entry file
 	// outside the baseline would go unnoticed.
 	serve_disabled:  bool,
+	// Cached load_gate_blocked verdict for the session's flattened AST. The
+	// walk covers the whole program (~15 ms on OLS) and the verdict only
+	// changes when sources change: dependency edits can only remove loads
+	// (any #load in an edited file rejects the edit), so they keep it; a
+	// served main-file edit clears it.
+	load_gate_known:   bool,
+	load_gate_verdict: bool,
+	// The same cache for the flattened AST's whole-file load fingerprint,
+	// which fp_with_flattened_loads mixes into every main-edit skeleton hash
+	// (another whole-program walk). Same validity rules as the gate.
+	flattened_load_fp:    packages.Fingerprint,
+	flattened_load_has:   bool,
+	flattened_load_known: bool,
+	// The daemon's listening socket, set by incremental_server_loop. Used to
+	// tell whether the next request is already waiting before doing
+	// post-reply cache saves.
+	listener: i32,
 }
 
 // Dir_Dep is one dependency directory (a package directory or a
@@ -1100,6 +1117,43 @@ load_gate_blocked :: proc(f: ^ast.File, counts: Main_Counts) -> bool {
 	defer delete(imp_sink.dirs)
 	collect_file_loads(f, counts, &main_sink, &imp_sink)
 	return main_sink.unres || imp_sink.unres
+}
+
+// incremental_load_gate caches load_gate_blocked for the daemon's session:
+// the walk covers the whole flattened program (~15 ms on OLS) and a daemon
+// serves many requests against the same sources. The verdict only changes
+// when the load structure of the sources changes: a dependency edit is
+// rejected whenever its file has any #load (resolvable or not), so it can
+// only remove loads and the cached verdict stays valid; a served main-file
+// edit clears the cache (its bodies may add or remove loads).
+@(private)
+incremental_load_gate :: proc(state: ^Incremental_State) -> bool {
+	if !state.load_gate_known {
+		state.load_gate_verdict = load_gate_blocked(state.session.file, state.main_counts)
+		state.load_gate_known = true
+	}
+	return state.load_gate_verdict
+}
+
+// incremental_fp_with_flattened_loads is fp_with_flattened_loads for the
+// daemon's session, with the flattened file's load fingerprint cached: the
+// computation walks the whole program and every main-edit request compares
+// it against the baseline. Same validity rules as incremental_load_gate.
+@(private)
+incremental_fp_with_flattened_loads :: proc(base: packages.Fingerprint, state: ^Incremental_State) -> packages.Fingerprint {
+	if !state.flattened_load_known {
+		state.flattened_load_fp, state.flattened_load_has = file_load_fp(state.session.file)
+		state.flattened_load_known = true
+	}
+	if !state.flattened_load_has {
+		return base
+	}
+	out := packages.fingerprint_new()
+	vals := [4]u64{base.a, base.b, state.flattened_load_fp.a, state.flattened_load_fp.b}
+	for v in vals {
+		packages.fingerprint_add_u64(&out, v)
+	}
+	return out
 }
 
 // fp_with_flattened_loads mixes f's whole-file load fingerprint into a
@@ -2191,6 +2245,21 @@ Poll_Fd :: struct {
 	revents: i16,
 }
 
+// daemon_request_pending reports whether a client is already waiting on the
+// daemon's listening socket (waiting up to wait_ms for one to arrive).
+// Post-reply cache saves are pure optimizations for later invocations: when
+// the next request is queued, serving it first is strictly better than
+// finishing a save (the client would block for its whole duration), and every
+// entry is re-validated on load, so skipping is safe.
+@(private)
+daemon_request_pending :: proc(state: ^Incremental_State, wait_ms: i32) -> bool {
+	if state == nil || state.listener <= 0 {
+		return false
+	}
+	pfd := Poll_Fd{fd = state.listener, events = 1, revents = 0}
+	return c_poll(rawptr(&pfd), 1, wait_ms) > 0
+}
+
 @(private)
 incremental_spawn_server :: proc(state: ^Incremental_State) {
 	if state == nil || state.sock_path == "" || incremental_disabled() {
@@ -2276,7 +2345,7 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 		}
 		return nil, false
 	}
-	new_skel := fp_with_flattened_loads(hash_file_skeleton(new_ast, state.main_counts), state.session.file)
+	new_skel := incremental_fp_with_flattened_loads(hash_file_skeleton(new_ast, state.main_counts), state)
 	new_hashes := make([]packages.Fingerprint, state.main_counts.procs)
 	changed_dyn := make([dynamic]int, 0, 4)
 	for i in 0 ..< state.main_counts.procs {
@@ -2298,7 +2367,7 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 		// Not a plain body edit. If the skeleton except constant values is
 		// unchanged, the edit only touched constant declarations; replaying it
 		// requires rebuilding every cached value derived from them.
-		new_base := fp_with_flattened_loads(hash_file_skeleton_base(new_ast, state.main_counts), state.session.file)
+		new_base := incremental_fp_with_flattened_loads(hash_file_skeleton_base(new_ast, state.main_counts), state)
 		if !fingerprints_equal(new_base, state.skel_base_hash) {
 			if session_persist_debug() { fmt.eprintln("incremental edit: skeleton base differs") }
 			return nil, false
@@ -2689,7 +2758,7 @@ incremental_resume_dep_edits :: proc(state: ^Incremental_State, dirty: []Session
 	if state.test_mode {
 		return nil, false
 	}
-	if load_gate_blocked(state.session.file, state.main_counts) {
+	if incremental_load_gate(state) {
 		return nil, false
 	}
 	indexes := make([dynamic]int, 0, len(dirty))
@@ -2805,7 +2874,7 @@ incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed
 	if len(state.rewriting.packages) == 0 || state.session.file == nil {
 		return incremental_fallback_reply(fd, state, "no dependency baseline")
 	}
-	if load_gate_blocked(state.session.file, state.main_counts) {
+	if incremental_load_gate(state) {
 		return incremental_fallback_reply(fd, state, "load gate")
 	}
 	changed_apd := make([dynamic]int, 0, 8)
@@ -2837,8 +2906,30 @@ incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed
 		}
 	}
 	new_cache_ar := arena.make()
+	// Link cache storage exactly like the main-edit path: only a full link
+	// stores anything, and the arena is kept exactly then (a hit allocates
+	// nothing). Without it a dependency edit rebuilt the whole dynamic link
+	// (~11 ms on OLS) after the ~25 ms replay.
+	link_ar := arena.make()
+	link_kept := false
+	defer if !link_kept {
+		arena.destroy(&link_ar)
+	}
+	link_enabled := cache_feature_enabled(.Link_Cache)
+	link_cache_ptr: ^linker.Link_Cache = nil
+	if link_enabled {
+		link_cache_ptr = &state.link_cache
+	}
+	link_generation := state.link_cache.generation
+	link_patches := state.link_cache.patches
+	link_mismatches := state.link_cache.verify_mismatches
 	emit_stats: x64.Emit_Stats
-	image, emit_ok := emit_and_link_cached(&state.session.program, &state.emit_cache, changed_procs[:], arena.allocator(&new_cache_ar), &emit_stats)
+	image, emit_ok := emit_and_link_cached(&state.session.program, &state.emit_cache, changed_procs[:], arena.allocator(&new_cache_ar), &emit_stats, link_cache_ptr, arena.allocator(&link_ar))
+	if state.link_cache.generation != link_generation {
+		arena.destroy(&state.link_cache_arena)
+		state.link_cache_arena = link_ar
+		link_kept = true
+	}
 	if !emit_ok {
 		state.emit_cache = {}
 		arena.destroy(&new_cache_ar)
@@ -2856,8 +2947,7 @@ incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed
 		arena.destroy(&new_cache_ar)
 	}
 	t_emit := time.tick_now()
-	perms := os.Permissions_Read_All + os.Permissions_Write_All + os.Permissions_Execute_All
-	if write_err := os.write_entire_file(out_path, image, perms); write_err != nil {
+	if !write_image_file(out_path, image) {
 		context.allocator = persistent_alloc
 		arena.destroy(&req_ar)
 		return incremental_fallback_reply(fd, state, "output write failed")
@@ -2869,6 +2959,15 @@ incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed
 		emit_note := ""
 		if emit_stats.replayed {
 			emit_note = fmt.aprintf(" (%d replayed, %d emitted)", emit_stats.procs_replayed, emit_stats.procs_emitted)
+		}
+		if state.link_cache.patches != link_patches {
+			emit_note = fmt.aprintf("%s (link patched)", emit_note)
+		}
+		if link_enabled {
+			emit_note = fmt.aprintf("%s (link %.1f ms)", emit_note, state.link_cache.last_ms)
+		}
+		if state.link_cache.verify_mismatches != link_mismatches {
+			emit_note = fmt.aprintf("%s (LINK VERIFY MISMATCH)", emit_note)
 		}
 		msg = fmt.aprintf("timings:   incremental parse %.1f ms (dependency)\ntimings:   incremental sema %.1f ms\ntimings:   incremental emit+link %.1f ms%s\ntimings:   incremental write %.1f ms\ntimings: incremental server %.1f ms\n",
 			time.duration_milliseconds(time.tick_diff(t_start, t_parse)),
@@ -2888,6 +2987,16 @@ incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed
 	if state.imports_fp_mirrorable {
 		state.imports_fp = incremental_recompute_imports_fp(state)
 	}
+	// Everything below only warms caches for later invocations. A client
+	// already waiting on the socket is a better use of the daemon than
+	// finishing them (it would sit blocked for the whole save), and every
+	// entry involved is re-validated on load, so skipping is always safe: the
+	// next request's own save, or the last one of a burst, refreshes them.
+	//
+	// The image store above is NOT skippable: it is what makes the next
+	// invocation's no-op a whole-program cache hit (the e2e
+	// incremental_dep_edit_rebuilds asserts it), while the emission entry is
+	// only consulted after a daemon restart.
 	cc2: Cache_Context
 	cache_text := state.main_text
 	cache_text_owned := false
@@ -2908,6 +3017,12 @@ incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed
 	// written entry would either never be accepted or, with reused package
 	// records, could be accepted for reverted sources holding edited content.
 	state.session_save_disabled = true
+	if daemon_request_pending(state, 25) {
+		inc_debug_log("post emit save skipped: next request pending")
+		context.allocator = persistent_alloc
+		arena.destroy(&req_ar)
+		return ok
+	}
 	memo := proc_hash_memo_init(&state.session.program)
 	if emit_persist_enabled() {
 		pkey := emit_persist_key(state.compiler_fp, .Direct, .Linear, .Basic, state.test_mode, state.identity_fp)
@@ -2989,7 +3104,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	// replay below, so an edit touching only a loaded file would keep
 	// stale constants. Fall back to a full build (which also respawns a
 	// daemon with fresh state), exactly like the persistent-session gate.
-	if load_gate_blocked(state.session.file, state.main_counts) {
+	if incremental_load_gate(state) {
 		return incremental_fallback_reply(fd, state, "load gate")
 	}
 	file_src: src.File
@@ -3070,8 +3185,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		arena.destroy(&new_cache_ar)
 	}
 	t_emit := time.tick_now()
-	perms := os.Permissions_Read_All + os.Permissions_Write_All + os.Permissions_Execute_All
-	if write_err := os.write_entire_file(out_path, image, perms); write_err != nil {
+	if !write_image_file(out_path, image) {
 		context.allocator = persistent_alloc
 		arena.destroy(&req_ar)
 		return incremental_fallback_reply(fd, state, "output write failed")
@@ -3126,27 +3240,45 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	//
 	// One memo serves both saves: the emission entry and the session identity
 	// block need the same per-procedure checked-content hashes.
-	memo := proc_hash_memo_init(&state.session.program)
-	if emit_persist_enabled() {
-		pkey := emit_persist_key(state.compiler_fp, .Direct, .Linear, .Basic, state.test_mode, state.identity_fp)
-		emit_persist_save(pkey, &state.emit_cache, &state.session.program, &memo)
-	}
-	// Persist the checker session too, so a later process can resume the
-	// re-check state instead of re-checking the program: the next build after
-	// a daemon restart is then warm. Saved after the reply, like the emission
-	// entry; the entry is re-validated on load, so a stale one is only a miss.
-	if session_persist_enabled() && !state.session_save_disabled && !state.entry_is_dir {
-		if session_persist_save(&state.session, state.session.file, state.main_counts, state.body_hashes, state.imports_fp, state.compiler_fp, state.skel_hash, state.test_mode, state.main_abs, &memo, state.preload_fp, state.preload_ok) {
-			session_persist_trim()
+	//
+	// A client already waiting on the socket takes priority over both saves
+	// (see the dependency handler): they only warm caches for later
+	// invocations and are re-validated on load, so the next request's save,
+	// or the last one of a burst, is enough.
+	if daemon_request_pending(state, 25) {
+		inc_debug_log("post saves skipped: next request pending")
+	} else {
+		memo := proc_hash_memo_init(&state.session.program)
+		if emit_persist_enabled() {
+			pkey := emit_persist_key(state.compiler_fp, .Direct, .Linear, .Basic, state.test_mode, state.identity_fp)
+			emit_persist_save(pkey, &state.emit_cache, &state.session.program, &memo)
 		}
+		// Persist the checker session too, so a later process can resume the
+		// re-check state instead of re-checking the program: the next build after
+		// a daemon restart is then warm. Saved after the reply, like the emission
+		// entry; the entry is re-validated on load, so a stale one is only a miss.
+		if session_persist_enabled() && !state.session_save_disabled && !state.entry_is_dir {
+			if session_persist_save(&state.session, state.session.file, state.main_counts, state.body_hashes, state.imports_fp, state.compiler_fp, state.skel_hash, state.test_mode, state.main_abs, &memo, state.preload_fp, state.preload_ok) {
+				session_persist_trim()
+			}
+		}
+		proc_hash_memo_destroy(&memo)
 	}
-	proc_hash_memo_destroy(&memo)
 	// The served main-file edit is the new baseline for both later main edits
 	// and dependency edits (which refuse to combine with a main change).
 	if m, m_ok := fast_stat(state.main_abs); m_ok {
 		state.main_meta = m
 	}
 	state.main_text = text
+	if len(changed) > 0 {
+		// The edited bodies may have added or removed #load expressions: the
+		// cached load-gate verdict and flattened load fingerprint no longer
+		// describe the program. A no-op request (nothing re-checked) leaves
+		// them valid, and it is the request that would otherwise pay for
+		// recomputing them.
+		state.load_gate_known = false
+		state.flattened_load_known = false
+	}
 	context.allocator = persistent_alloc
 	arena.destroy(&req_ar)
 	return ok
@@ -3165,6 +3297,7 @@ incremental_server_loop :: proc(listener: i32, state: ^Incremental_State) {
 	// needs every procedure body materialized: no deferred bodies here.
 	lazy_bodies = false
 	packages.lazy_bodies_enabled = false
+	state.listener = listener
 	// Guards are taken when serving starts (a resumed session may have applied
 	// edits after the baseline was finalized).
 	state.guard_proc_count = len(state.session.program.procs)
