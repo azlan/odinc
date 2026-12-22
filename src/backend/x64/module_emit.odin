@@ -23423,6 +23423,10 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			tag_bs_size := types.size_of(&p.m.program.types, tag.type) if tag_kind == .Bit_Set else 0
 			tag_size := 16 if tag_kind == .String else (types.size_of(&p.m.program.types, tag.type) if tag_kind == .Union else 8)
 			if tag_bs_size > tag_size { tag_size = tag_bs_size }
+			// A 16-byte scalar tag (u128/i128) is stored whole below: the slot
+			// must hold it (an 8-byte slot only survived while the arena
+			// reserved 16 bytes per allocation).
+			if tag_sz_real := types.size_of(&p.m.program.types, tag.type); tag_sz_real > tag_size { tag_size = tag_sz_real }
 			tag_off = alloc_temp(p, tag_size)
 			tag_disp = -i32(tag_off)
 			if has_base_temp {
