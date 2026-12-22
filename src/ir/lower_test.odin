@@ -2243,6 +2243,26 @@ main :: proc() -> int {
 		0,
 	},
 	{
+		// A scalar narrower than 64 bits converted to i128/u128 extends
+		// through 64 bits: the low word must be the widened value, never the
+		// narrow register with stale bits above its width.
+		"narrow_to_128_extension",
+		`package main
+main :: proc() -> int {
+	x: u16be = 0xe6cd
+	u := u128(x)
+	if u64(u) != 0xe6cd || u64(u >> 64) != 0 { return 1 }
+	y: i8 = -3
+	s := i128(y)
+	if u64(s) != 0xfffffffffffffffd || u64(u128(s) >> 64) != 0xffffffffffffffff { return 2 }
+	z: u32le = 0x80000000
+	u2 := u128(z)
+	if u64(u2) != 0x80000000 || u64(u2 >> 64) != 0 { return 3 }
+	return 0
+}`,
+		0,
+	},
+	{
 		// A 9-byte bit set is a two-word pair whose high word is exactly the
 		// single tail byte: membership, literals, equality, orderings, set
 		// algebra, complement (named mask), compound assignment, iteration

@@ -9515,6 +9515,27 @@ is_address_value :: proc(l: ^Lowerer, v: Value_ID) -> bool {
 	return k == .Pointer || k == .Multi_Pointer || k == .Rawptr
 }
 
+// extend_scalar_to_pair widens a one-word scalar to the 128-bit pair
+// representation: the low word is the value extended to 64 bits, the high word
+// its sign fill (or zero). The source may be narrower than 64 bits (an i128
+// conversion of a u16, say), so both words are derived from the extended
+// 64-bit value - using the narrow value as the low word directly leaves stale
+// bits above its width in the register.
+@(private)
+extend_scalar_to_pair :: proc(l: ^Lowerer, v: Value_ID, from, to: types.ID) -> Value_ID {
+	w := convert_value(l, v, from, types.U64)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	hi: Value_ID
+	if types.is_signed_integer(l.tt, from) {
+		hi = binary(&l.b, .Sar, types.U64, w, const_int(&l.b, types.U64, 63))
+	} else {
+		hi = const_int(&l.b, types.U64, 0)
+	}
+	return make_pair(&l.b, to, w, hi)
+}
+
 // coerce_operand retypes `v` to `to` for an instruction whose operand slots
 // require one representation: a bitcast when the size and value class already
 // agree (pointer <-> rawptr, int <-> uint of the same width, i128 <-> u128),
@@ -9544,14 +9565,7 @@ coerce_operand :: proc(l: ^Lowerer, v: Value_ID, to: types.ID) -> Value_ID {
 		// Scalar -> pair (an untyped constant arm of a distinct-u128
 		// ternary): extend the high word exactly like the user cast in
 		// lower_conversion (M8.160, core:math/big bitfield extract).
-		hi: Value_ID
-		if types.is_signed_integer(l.tt, from) {
-			shift := const_int(&l.b, from, 63)
-			hi = binary(&l.b, .Sar, from, v, shift)
-		} else {
-			hi = const_int(&l.b, from, 0)
-		}
-		return make_pair(&l.b, to, v, hi)
+		return extend_scalar_to_pair(l, v, from, to)
 	}
 	if to_cls == .Int && from_cls == .Pair_Int {
 		// Pair -> scalar: the low word, mirroring lower_conversion.
@@ -15175,15 +15189,9 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return pair_lo(&l.b, dst, x)
 	}
 	if sc == .Int && dc == .Pair_Int {
-		// 64 -> 128 bits: sign- or zero-extend the high word.
-		hi: Value_ID
-		if types.is_signed_integer(l.tt, src) {
-			shift := const_int(&l.b, src, 63)
-			hi = binary(&l.b, .Sar, src, x, shift)
-		} else {
-			hi = const_int(&l.b, src, 0)
-		}
-		return make_pair(&l.b, dst, x, hi)
+		// 64 -> 128 bits: sign- or zero-extend the high word (the low word is
+		// the value itself widened to 64 bits first).
+		return extend_scalar_to_pair(l, x, src, dst)
 	}
 	if sc == .Pair_Int && dc == .Pair_Int {
 		// Same machine representation ({data, len}): retype the words so the

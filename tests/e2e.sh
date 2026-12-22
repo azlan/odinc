@@ -9117,6 +9117,24 @@ main :: proc() -> int {
 build_and_run bit_set_one_word_algebra 42 "$BIT_SET_ALGEBRA"
 build_and_run_ssa bit_set_one_word_algebra 42 "$BIT_SET_ALGEBRA"
 
+# A scalar narrower than 64 bits converted to i128/u128 extends through 64
+# bits; the SSA backend used the narrow register as the low word and shifted
+# the high fill by 63 in the narrow type.
+PAIR_EXT_NARROW :: 'package main
+main :: proc() -> int {
+	x: u16be = 0xe6cd
+	u := u128(x)
+	if u64(u) != 0xe6cd { return 1 }
+	if u64(u >> 64) != 0 { return 2 }
+	y: i8 = -3
+	s := i128(y)
+	if u64(s) != 0xfffffffffffffffd { return 3 }
+	if u64(u128(s) >> 64) != 0xffffffffffffffff { return 4 }
+	return 42
+}'
+build_and_run pair_extension_narrow 42 "$PAIR_EXT_NARROW"
+build_and_run_ssa pair_extension_narrow 42 "$PAIR_EXT_NARROW"
+
 build_and_run bit_set_named_alias_compare 42 'package main
 Wide :: bit_set[0..<128]
 S :: struct { set: Wide }
