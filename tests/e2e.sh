@@ -11849,6 +11849,29 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Subtype records carry their own data: the package of a named type, the
+# parameter names of a procedure type, and the Soa_Pointer variant of a
+# #soa pointer (with its elem filled in).
+build_and_run type_info_subtype_records 42 'package main
+import "base:runtime"
+S :: struct { a: int, b: f32 }
+main :: proc() -> int {
+	n := type_info_of(S).variant.(^runtime.Type_Info_Named)
+	if n.pkg != "main" { return 1 }
+	if n.name != "S" { return 2 }
+	p := type_info_of(proc(a: int, b: string) -> f32).variant.(^runtime.Type_Info_Procedure)
+	params := p.params.variant.(^runtime.Type_Info_Parameters)
+	if len(params.names) != 2 || params.names[0] != "a" || params.names[1] != "b" { return 3 }
+	results := p.results.variant.(^runtime.Type_Info_Parameters)
+	if len(results.names) != 1 || results.names[0] != "" { return 4 }
+	soa := type_info_of(#soa^#soa[]S).variant.(^runtime.Type_Info_Soa_Pointer)
+	if soa.elem == nil { return 5 }
+	sl := soa.elem.variant.(^runtime.Type_Info_Struct)
+	if sl.soa_kind != .Slice { return 6 }
+	if sl.soa_base_type != type_info_of(S) { return 7 }
+	return 42
+}'
+
 build_and_run swizzle_multi_assign_swap 42 'package main
 main :: proc() -> int {
 	v := [4]f32{1, 2, 3, 4}

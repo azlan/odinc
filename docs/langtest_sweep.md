@@ -1853,3 +1853,41 @@ the official directory passes again (e2e `swizzle_range_iter`,
 The per-directory table is `docs/sweep_round62.tsv`: **170 PASS, 112 PASS
 (both reject), 1 ORACLE_FAIL (`test_issue_7502_cycle`, declaration-order
 dependent in the oracle), 4 SKIP (Windows-only), 0 DIFF**.
+### Round 60 (M8.219: tests/internal subtype records)
+
+`test_type_info_subtype_records` was the one merged-`tests/internal` group both
+odinc and the reference failed, which read as "the test is wrong or both
+compilers share a bug". It is neither. The official package passes the test
+under the reference (`odin test tests/internal`: 390 tests, all successful),
+and odinc now passes it too. In the merged harness the group's failure is one
+merge artifact plus (for odinc) three real gaps:
+
+- The harness merges the directory into `package main`, but the test asserts
+  `named.pkg == "test_internal"` (`test_type_info_subtypes.odin:49`). The
+  reference reports `"main"` there, so that assertion fails for every compiler
+  in the merged program - it is not an oracle bug and not a test bug.
+- odinc also left `Type_Info_Named.pkg` empty for every named type (line 49),
+  the `Type_Info_Parameters.names` array all-empty for procedure types
+  (line 98, `params.names[1] == "b"`), and gave a `#soa^#soa[]T` pointer the
+  `Type_Info_Integer` variant instead of `Type_Info_Soa_Pointer` (line 134; the
+  id printed as `u128` because a 16-byte integer variant was chosen).
+
+Fixed in `src/backend/x64/module_emit.odin`: the Soa_Pointer kind maps to
+`$Type_Info_Soa_Pointer` (and fills its `elem`), the parameter-name slice is
+filled from `Proc_Data.param_names` (results keep empty names), and a named
+type's `pkg` is the entry package's name (`types.Table.package_name`). Types
+from imported packages keep a mangled `__pkgN$` name; the type table does not
+know their package names yet, so they still report an empty `pkg`. e2e:
+`type_info_subtype_records`.
+
+With the fix, the subtype file merged alone reports exactly the reference's
+single `pkg` failure. The whole merged program no longer checks clean under
+odinc on the moved checkout (`fbea30ba6`) because of unrelated, pre-existing
+failures: the swizzle-address error in `test_unroll.odin` (`xyzw.zyx` range), a
+`#soa_split` field address in `test_soa_split.odin`, and a `len` on a bit-set
+range in `test_bit_set_iteration.odin`. The `test_abs.odin` endian-float
+"constant '' has no value" errors are a cascade from the first error, not a
+separate failure (with `test_unroll.odin` excluded, `test_abs.odin` checks
+clean). The official directory run under odinc also hits broader multi-file
+package errors (e.g. `E$nested1` member lookups in `test_128.odin`) that the
+merged single-file program does not.

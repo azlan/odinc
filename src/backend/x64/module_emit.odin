@@ -25274,6 +25274,7 @@ ti_variant_struct :: proc(m: ^Module_Builder, tid: types.ID) -> types.ID {
 			suffix = "$Type_Info_Dynamic_Array"
 		}
 	case .Soa: suffix = "$Type_Info_Struct"
+	case .Soa_Pointer: suffix = "$Type_Info_Soa_Pointer"
 	case .Struct:
 		if types.struct_data(tt, tid).is_bit_field {
 			suffix = "$Type_Info_Bit_Field"
@@ -25570,6 +25571,21 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 			}
 			ti_put_slice(m, off + foff, str_off, len(short_name))
 		}
+		if foff := ti_field_off(tt, variant_id, "pkg"); foff >= 0 {
+			// Only the entry package's name is known to the type table;
+			// types from imported packages keep a mangled `__pkgN$` name
+			// and report an empty package rather than a wrong one.
+			pkg_name := ""
+			full_name := types.name_of(tt, tid)
+			if !(len(full_name) >= 5 && full_name[:5] == "__pkg") {
+				pkg_name = tt.package_name
+			}
+			str_off := len(m.data)
+			for i_pn in 0 ..< len(pkg_name) {
+				append(&m.data, pkg_name[i_pn])
+			}
+			ti_put_slice(m, off + foff, str_off, len(pkg_name))
+		}
 		return off
 	}
 	if types.is_enum(tt, tid) {
@@ -25621,7 +25637,7 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 	case .String, .CString:
 		put_field_u8(m, off, variant_id, "is_cstring", 1 if kk == .CString else 0)
 		put_field_u8(m, off, variant_id, "encoding", types.info_of(tt, eff_tid).string_encoding)
-	case .Pointer, .Multi_Pointer:
+	case .Pointer, .Multi_Pointer, .Soa_Pointer:
 		elem_tid := types.elem_of(tt, tid)
 		put_field_ptr(m, off, variant_id, "elem", ti_off_of(m, elem_tid, ti_struct))
 	case .Rawptr:
@@ -25830,8 +25846,8 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 		}
 	case .Procedure:
 		pd := types.proc_data(tt, tid)
-		params_off := ti_make_params_blob(m, ti_struct, pd.params[:])
-		results_off := ti_make_params_blob(m, ti_struct, pd.returns[:])
+		params_off := ti_make_params_blob(m, ti_struct, pd.params[:], pd.param_names)
+		results_off := ti_make_params_blob(m, ti_struct, pd.returns[:], nil)
 		put_field_ptr(m, off, variant_id, "params", params_off)
 		put_field_ptr(m, off, variant_id, "results", results_off)
 		put_field_u8(m, off, variant_id, "variadic", 1 if pd.is_variadic else 0)
@@ -25840,7 +25856,7 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 }
 
 @(private)
-ti_make_params_blob :: proc(m: ^Module_Builder, ti_struct: types.ID, params: []types.ID) -> int {
+ti_make_params_blob :: proc(m: ^Module_Builder, ti_struct: types.ID, params: []types.ID, names: []string) -> int {
 	tt := &m.program.types
 	params_struct := ti_suffix(m, "$Type_Info_Parameters")
 	if params_struct == types.INVALID {
@@ -25866,6 +25882,17 @@ ti_make_params_blob :: proc(m: ^Module_Builder, ti_struct: types.ID, params: []t
 	}
 	if foff := ti_field_off(tt, params_struct, "names"); foff >= 0 {
 		arr_off := ti_alloc_data(m, len(params) * 16, 8)
+		for ni in 0 ..< len(params) {
+			nm := ""
+			if names != nil && ni < len(names) {
+				nm = names[ni]
+			}
+			str_off := len(m.data)
+			for i_nm in 0 ..< len(nm) {
+				append(&m.data, nm[i_nm])
+			}
+			ti_put_slice(m, arr_off + ni * 16, str_off, len(nm))
+		}
 		ti_put_slice(m, off + foff, arr_off, len(params))
 	}
 	variant_off := ti_field_off(tt, ti_struct, "variant")
