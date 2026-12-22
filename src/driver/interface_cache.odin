@@ -26,6 +26,7 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "../packages"
+import "../parallel"
 import "../types"
 import "../sema"
 import "../checked"
@@ -238,7 +239,7 @@ interface_save :: proc(keys: []packages.Fingerprint, program: ^checked.Program) 
 	if total <= 1 {
 		return 0
 	}
-	workers := parallel_worker_count()
+	workers := parallel.worker_count()
 	if workers > total - 1 {
 		workers = total - 1
 	}
@@ -253,39 +254,18 @@ interface_save :: proc(keys: []packages.Fingerprint, program: ^checked.Program) 
 
 	jobs := make([]Iface_Save_Job, workers)
 	defer delete(jobs)
-	threads := make([]u64, workers)
-	defer delete(threads)
-	created := make([]bool, workers)
-	defer delete(created)
 	for w in 0 ..< workers {
 		jobs[w] = Iface_Save_Job{
-			dir      = dir,
-			program  = program,
-			keys     = keys,
-			origins  = origins,
-			enums    = enums,
-			start    = 1 + (total - 1) * w / workers,
-			end      = 1 + (total - 1) * (w + 1) / workers,
+			dir     = dir,
+			program = program,
+			keys    = keys,
+			origins = origins,
+			enums   = enums,
 		}
 	}
-	for w in 1 ..< workers {
-		if pthread_create(&threads[w], nil, _iface_save_worker_entry, &jobs[w]) == 0 {
-			created[w] = true
-		}
-	}
-	// The main thread takes the first range; a range whose thread could not
-	// be created runs here too (the store must cover every package).
-	_iface_save_run(&jobs[0])
-	for w in 1 ..< workers {
-		if !created[w] {
-			_iface_save_run(&jobs[w])
-		}
-	}
-	for w in 1 ..< workers {
-		if created[w] {
-			pthread_join(threads[w], nil)
-		}
-	}
+	// The ranges are the same contiguous split the serial loop would walk;
+	// each worker runs one job and counts into its own slot.
+	parallel.for_range(total - 1, workers, _iface_save_range, &jobs)
 	saved := 0
 	for w in 0 ..< workers {
 		saved += jobs[w].saved

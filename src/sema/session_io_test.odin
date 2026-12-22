@@ -1,5 +1,6 @@
 package sema
 
+import "core:os"
 import "core:testing"
 import "../ast"
 import "../diag"
@@ -130,6 +131,39 @@ test_session_roundtrip :: proc(t: ^testing.T) {
 	w1 := persist.writer_make()
 	defer persist.writer_destroy(&w1)
 	testing.expect(t, session_export(&s1, &w1), "session_export refused the baseline")
+
+	// The procedure records are exported on parallel workers when the machine
+	// allows it. The payload must not depend on the worker count: the same
+	// export with one worker and with the maximum must be byte-identical.
+	{
+		prev, had_prev := os.lookup_env("ODINC_PARALLEL_WORKERS", context.temp_allocator)
+		defer if had_prev {
+			os.set_env("ODINC_PARALLEL_WORKERS", prev)
+		} else {
+			os.unset_env("ODINC_PARALLEL_WORKERS")
+		}
+		w_serial := persist.writer_make()
+		defer persist.writer_destroy(&w_serial)
+		os.set_env("ODINC_PARALLEL_WORKERS", "1")
+		testing.expect(t, session_export(&s1, &w_serial), "serial session_export refused")
+		w_parallel := persist.writer_make()
+		defer persist.writer_destroy(&w_parallel)
+		os.set_env("ODINC_PARALLEL_WORKERS", "7")
+		testing.expect(t, session_export(&s1, &w_parallel), "parallel session_export refused")
+		serial := persist.writer_bytes(&w_serial)
+		par := persist.writer_bytes(&w_parallel)
+		testing.expect_value(t, len(par), len(serial))
+		if len(serial) == len(par) {
+			same := true
+			for i in 0 ..< len(serial) {
+				if serial[i] != par[i] {
+					same = false
+					break
+				}
+			}
+			testing.expect(t, same, "parallel session export differs from the serial one")
+		}
+	}
 
 	// A fresh parse of the same text, with different AST pointers.
 	diags2: diag.List

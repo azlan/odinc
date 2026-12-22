@@ -38,6 +38,7 @@ import "core:time"
 import "core:os"
 import "core:slice"
 import "../packages"
+import "../parallel"
 import "../checked"
 import ir "../ir"
 import x64 "../backend/x64"
@@ -288,7 +289,7 @@ Emit_Hash_Job :: struct {
 }
 
 @(private)
-emit_hash_range :: proc(user: rawptr, lo: int, hi: int) {
+emit_hash_range :: proc(user: rawptr, worker: int, lo: int, hi: int) {
 	job := cast(^Emit_Hash_Job)user
 	for i in lo ..< hi {
 		if job.reach != nil && i < len(job.reach) && !job.reach[i] {
@@ -323,7 +324,7 @@ emit_persist_save :: proc(key: packages.Fingerprint, cache: ^x64.Emit_Cache, pro
 	// workers. Procedures that are not reachable are never replayed, so their
 	// hash is never compared: skip hashing them.
 	hash_job := Emit_Hash_Job{memo = memo, program = program, hashes = hashes, reach = cache.reach}
-	parallel_for(len(program.procs), parallel_worker_count(), emit_hash_range, &hash_job)
+	parallel.for_range(len(program.procs), parallel.worker_count(), emit_hash_range, &hash_job)
 
 	gfp := global_state_fp(program)
 	t_exp0 := time.tick_now()

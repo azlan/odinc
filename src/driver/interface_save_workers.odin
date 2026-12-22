@@ -9,8 +9,6 @@ package driver
 
 import "core:os"
 import "core:fmt"
-import "core:runtime"
-import "../arena"
 import "../checked"
 import "../packages"
 import "../sema"
@@ -107,13 +105,12 @@ _iface_save_run :: proc(job: ^Iface_Save_Job) {
 	}
 }
 
+// _iface_save_range is the parallel split's callback: range w of the split
+// is exactly the [start, end) the serial walk would give that worker.
 @(private)
-_iface_save_worker_entry :: proc "c" (arg: rawptr) -> rawptr {
-	context = runtime.default_context()
-	ar := arena.make()
-	context.allocator = arena.allocator(&ar)
-	defer arena.destroy(&ar)
-	job := cast(^Iface_Save_Job)arg
-	_iface_save_run(job)
-	return nil
+_iface_save_range :: proc(user: rawptr, worker: int, lo: int, hi: int) {
+	jobs := cast(^[]Iface_Save_Job)user
+	jobs[worker].start = 1 + lo
+	jobs[worker].end = 1 + hi
+	_iface_save_run(&jobs[worker])
 }

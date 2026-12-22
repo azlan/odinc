@@ -1,13 +1,13 @@
-// Small fork-free parallel range helper for the driver's post-check phases
-// (the interface store, the emission-replay content hashes). Workers are
-// plain pthreads with their own context and arena; the main thread runs the
-// first range, so `workers - 1` threads are created.
+// Small fork-free parallel range helper for the compiler's post-check phases
+// (the interface store, the emission-replay content hashes, the session
+// export). Workers are plain pthreads with their own context and arena; the
+// main thread runs the first range, so `workers - 1` threads are created.
 //
 // The caller's callback must be safe to run concurrently: read shared state
 // only, and write disjoint per-index results. Ranges are contiguous and
 // assigned in a fixed order, so the result never depends on scheduling.
 
-package driver
+package parallel
 
 import "core:os"
 import "core:runtime"
@@ -25,7 +25,7 @@ PARALLEL_MAX_WORKERS :: 7
 // parallel_worker_count resolves the worker bound: PARALLEL_MAX_WORKERS by
 // default, narrowed by ODINC_PARALLEL_WORKERS (0 runs every parallel phase
 // inline, which the store and replay differentials use to compare paths).
-parallel_worker_count :: proc() -> int {
+worker_count :: proc() -> int {
 	n := PARALLEL_MAX_WORKERS
 	if v := os.get_env("ODINC_PARALLEL_WORKERS", context.temp_allocator); v != "" {
 		parsed := 0
@@ -46,10 +46,11 @@ parallel_worker_count :: proc() -> int {
 
 @(private)
 Parallel_Range :: struct {
-	fn:   proc(user: rawptr, lo: int, hi: int),
-	user: rawptr,
-	lo:   int,
-	hi:   int,
+	fn:     proc(user: rawptr, worker: int, lo: int, hi: int),
+	user:   rawptr,
+	worker: int,
+	lo:     int,
+	hi:     int,
 }
 
 @(private)
@@ -59,14 +60,16 @@ parallel_range_worker :: proc "c" (arg: rawptr) -> rawptr {
 	context.allocator = arena.allocator(&ar)
 	defer arena.destroy(&ar)
 	job := cast(^Parallel_Range)arg
-	job.fn(job.user, job.lo, job.hi)
+	job.fn(job.user, job.worker, job.lo, job.hi)
 	return nil
 }
 
-// parallel_for runs fn over [0, n) split into at most `workers` contiguous
-// ranges (workers <= 1 or n <= 1 runs inline on the calling thread). A range
-// whose thread cannot be created runs on the calling thread after its own.
-parallel_for :: proc(n: int, workers: int, fn: proc(user: rawptr, lo: int, hi: int), user: rawptr) {
+// for_range runs fn over [0, n) split into at most `workers` contiguous
+// ranges (workers <= 1 or n <= 1 runs inline on the calling thread). fn gets
+// its worker index (0..<ranges) plus the range, so per-worker state can be
+// indexed by it. A range whose thread cannot be created runs on the calling
+// thread after its own.
+for_range :: proc(n: int, workers: int, fn: proc(user: rawptr, worker: int, lo: int, hi: int), user: rawptr) {
 	if n <= 0 {
 		return
 	}
@@ -78,7 +81,7 @@ parallel_for :: proc(n: int, workers: int, fn: proc(user: rawptr, lo: int, hi: i
 		wc = n
 	}
 	if wc <= 1 {
-		fn(user, 0, n)
+		fn(user, 0, 0, n)
 		return
 	}
 	jobs := make([]Parallel_Range, wc)
@@ -89,10 +92,11 @@ parallel_for :: proc(n: int, workers: int, fn: proc(user: rawptr, lo: int, hi: i
 	defer delete(created)
 	for w in 0 ..< wc {
 		jobs[w] = Parallel_Range{
-			fn   = fn,
-			user = user,
-			lo   = n * w / wc,
-			hi   = n * (w + 1) / wc,
+			fn     = fn,
+			user   = user,
+			worker = w,
+			lo     = n * w / wc,
+			hi     = n * (w + 1) / wc,
 		}
 	}
 	for w in 1 ..< wc {
@@ -100,10 +104,10 @@ parallel_for :: proc(n: int, workers: int, fn: proc(user: rawptr, lo: int, hi: i
 			created[w] = true
 		}
 	}
-	jobs[0].fn(jobs[0].user, jobs[0].lo, jobs[0].hi)
+	jobs[0].fn(jobs[0].user, jobs[0].worker, jobs[0].lo, jobs[0].hi)
 	for w in 1 ..< wc {
 		if !created[w] {
-			jobs[w].fn(jobs[w].user, jobs[w].lo, jobs[w].hi)
+			jobs[w].fn(jobs[w].user, jobs[w].worker, jobs[w].lo, jobs[w].hi)
 		}
 	}
 	for w in 1 ..< wc {

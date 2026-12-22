@@ -31,10 +31,12 @@ import "core:os"
 import "core:slice"
 import "core:time"
 import "base:intrinsics"
+import "base:runtime"
 import "../ast"
 import "../checked"
 import "../diag"
 import "../packages"
+import "../parallel"
 import "../persist"
 import "../sema"
 import x64 "../backend/x64"
@@ -779,6 +781,36 @@ session_persist_read_prev :: proc(slot: packages.Fingerprint) -> (prev: Session_
 	return
 }
 
+// Pkg_Identity_Job is the shared state of the parallel package-identity
+// pass: each worker computes records[lo..<hi] for the packages its range
+// covers (skipping the ones a previous entry already describes) and writes
+// nothing another worker reads.
+@(private)
+Pkg_Identity_Job :: struct {
+	packages: []packages.Loaded_Package,
+	exclude:  string,
+	ranges:   ^Session_Body_Ranges,
+	skip:     []bool,
+	recs:     []Session_Pkg_Record,
+	oks:      []bool,
+}
+
+@(private)
+pkg_identity_range :: proc(user: rawptr, worker: int, lo: int, hi: int) {
+	job := cast(^Pkg_Identity_Job)user
+	// Records outlive the workers, so their storage comes from the
+	// thread-safe heap, not the worker arena.
+	context.allocator = runtime.heap_allocator()
+	for i in lo ..< hi {
+		if job.skip[i] {
+			continue
+		}
+		rec, ok := session_pkg_identity(&job.packages[i], job.exclude, job.ranges)
+		job.recs[i] = rec
+		job.oks[i] = ok
+	}
+}
+
 // session_persist_save stores the current session for this program identity.
 // The write is atomic (temp file + rename); a failure leaves the previous
 // entry untouched. When the previous entry already stores exactly what this
@@ -957,18 +989,49 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 			ranges_ready = true
 		}
 		defer if ranges_ready { session_body_ranges_destroy(&ranges) }
+		// The identity of one package is independent of every other one
+		// (each reads its own files and hashes them), so the packages that
+		// need a fresh record are computed on parallel workers and written
+		// in package order afterwards: the record bytes do not depend on
+		// the worker count.
+		n_pkg_loaded := len(loaded.packages)
+		recs := make([]Session_Pkg_Record, n_pkg_loaded, runtime.heap_allocator())
+		oks := make([]bool, n_pkg_loaded, runtime.heap_allocator())
+		skip := make([]bool, n_pkg_loaded, runtime.heap_allocator())
+		defer {
+			for &rec in recs {
+				delete(rec.files, runtime.heap_allocator())
+			}
+			delete(recs, runtime.heap_allocator())
+			delete(oks, runtime.heap_allocator())
+			delete(skip, runtime.heap_allocator())
+		}
 		code_checked := 0
-		for i in 0 ..< len(loaded.packages) {
+		for i in 0 ..< n_pkg_loaded {
 			lp := &loaded.packages[i]
 			if have_prev && i < len(prev.pkg_records) && prev.pkg_records[i].path == lp.path && prev.pkg_records[i].content == lp.fp {
+				skip[i] = true
+			} else {
+				code_checked += 1
+			}
+		}
+		pkg_job := Pkg_Identity_Job{
+			packages = loaded.packages[:],
+			exclude  = abs_src,
+			ranges   = ranges_ready ? &ranges : nil,
+			skip     = skip,
+			recs     = recs,
+			oks      = oks,
+		}
+		parallel.for_range(n_pkg_loaded, parallel.worker_count(), pkg_identity_range, &pkg_job)
+		for i in 0 ..< n_pkg_loaded {
+			lp := &loaded.packages[i]
+			if skip[i] {
 				session_pkg_record_write(&ident, &prev.pkg_records[i])
 				continue
 			}
-			cur, cur_ok := session_pkg_identity(lp, abs_src, ranges_ready ? &ranges : nil)
-			code_checked += 1
-			if cur_ok {
-				session_pkg_record_write(&ident, &cur)
-				delete(cur.files)
+			if oks[i] {
+				session_pkg_record_write(&ident, &recs[i])
 			} else {
 				// An unreadable package stores a record that can never
 				// match: the next load rejects and re-checks from source.

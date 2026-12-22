@@ -11,7 +11,9 @@ import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "core:time"
+import "base:runtime"
 import "../ast"
+import "../parallel"
 import "../persist"
 import "../strtab"
 import "../types"
@@ -1252,12 +1254,72 @@ find_template_ast_proc :: proc(file: ^ast.File, ix: ^Ast_Proc_Index, name: strin
 // (types.export_table owns that one). ast_procs resolves procedures by checked
 // index for the borrowed default expressions; it returns nil for foreign
 // procedures without an AST declaration.
+// Proc_Export_Job is the shared state of the parallel procedure-record
+// export: every worker reads the program, the AST and the proc index, and
+// writes only records[lo..<hi] of its own contiguous range.
+@(private)
+Proc_Export_Job :: struct {
+	p:           ^Program,
+	file:        ^ast.File,
+	ix:          ^Ast_Proc_Index,
+	ast_procs:   []^ast.Proc,
+	prev_procs:  []u8,
+	prev_ranges: [][2]int,
+	changed:     []bool,
+	records:     [][]u8,
+	// Records must outlive the workers, so they are allocated from the
+	// thread-safe heap instead of the worker arena.
+	alloc:       runtime.Allocator,
+}
+
+@(private)
+proc_export_range :: proc(user: rawptr, worker: int, lo: int, hi: int) {
+	job := cast(^Proc_Export_Job)user
+	context.allocator = job.alloc
+	scratch := persist.writer_make()
+	defer persist.writer_destroy(&scratch)
+	for i in lo ..< hi {
+		if job.prev_ranges != nil && i < len(job.prev_ranges) && i < len(job.changed) && !job.changed[i] {
+			r0, r1 := job.prev_ranges[i][0], job.prev_ranges[i][1]
+			if r0 >= 0 && r1 >= r0 && r1 <= len(job.prev_procs) {
+				rec := make([]u8, r1 - r0)
+				copy(rec, job.prev_procs[r0:r1])
+				job.records[i] = rec
+				continue
+			}
+		}
+		apd: ^ast.Proc
+		if i < len(job.ast_procs) {
+			apd = job.ast_procs[i]
+		}
+		resize(&scratch.buf, 0)
+		if !proc_export(&scratch, &job.p.procs[i], apd, job.file, job.ix) {
+			// records[i] stays nil: the caller refuses the export.
+			return
+		}
+		rec := make([]u8, 4 + len(scratch.buf))
+		n := u32(len(scratch.buf))
+		rec[0] = u8(n)
+		rec[1] = u8(n >> 8)
+		rec[2] = u8(n >> 16)
+		rec[3] = u8(n >> 24)
+		copy(rec[4:], scratch.buf[:])
+		job.records[i] = rec
+	}
+}
+
 // program_export writes the whole checked program. Procedure records are
 // length-prefixed (u32 byte length + record). When prev_procs/prev_ranges/
 // changed_procs are supplied (dirty-only delta save), records for procs
 // whose changed flag is false are copied byte-for-byte from the previous
 // payload at prev_ranges[i] instead of being re-serialized; the caller
 // guarantees those hashes match the previous entry exactly.
+//
+// The procedure records are independent of each other (a record reads only
+// the checked procedure, its AST declaration and shared read-only tables), so
+// they are exported on parallel workers into per-procedure buffers and then
+// appended in procedure order: the payload is byte-identical to the serial
+// one whatever the worker count.
 program_export :: proc(w: ^persist.Writer, p: ^Program, file: ^ast.File, proc_index_of_apd: []int, prev_procs: []u8 = nil, prev_ranges: [][2]int = nil, changed_procs: []bool = nil) -> bool {
 	ix := ast_proc_index_make(file)
 	defer ast_proc_index_destroy(&ix)
@@ -1267,27 +1329,57 @@ program_export :: proc(w: ^persist.Writer, p: ^Program, file: ^ast.File, proc_in
 	put_int_string_lists(w, p.enum_names)
 	put_int_u64_lists(w, p.enum_values)
 	persist.put_u32(w, u32(len(p.procs)))
-	scratch := persist.writer_make()
-	defer persist.writer_destroy(&scratch)
-	for &pr, i in p.procs {
-		if prev_ranges != nil && i < len(prev_ranges) && i < len(changed_procs) && !changed_procs[i] {
-			r0, r1 := prev_ranges[i][0], prev_ranges[i][1]
-			if r0 >= 0 && r1 >= r0 && r1 <= len(prev_procs) {
-				persist.put_raw(w, prev_procs[r0:r1])
-				continue
+	workers := parallel.worker_count()
+	if workers > 1 && len(p.procs) > 1 {
+		records := make([][]u8, len(p.procs), runtime.heap_allocator())
+		defer {
+			for rec in records {
+				delete(rec, runtime.heap_allocator())
 			}
+			delete(records, runtime.heap_allocator())
 		}
-		apd: ^ast.Proc
-		if i < len(ast_procs) {
-			apd = ast_procs[i]
+		job := Proc_Export_Job{
+			p           = p,
+			file        = file,
+			ix          = &ix,
+			ast_procs   = ast_procs,
+			prev_procs  = prev_procs,
+			prev_ranges = prev_ranges,
+			changed     = changed_procs,
+			records     = records,
+			alloc       = runtime.heap_allocator(),
 		}
-		resize(&scratch.buf, 0)
-		if !proc_export(&scratch, &pr, apd, file, &ix) {
-			if serialize_debug { fmt.eprintfln("checked export: proc %d (%q) refused (ast %v, defaults %d)", i, pr.name, apd != nil, len(pr.defaults)) }
-			return false
+		parallel.for_range(len(p.procs), workers, proc_export_range, &job)
+		for rec, i in records {
+			if rec == nil {
+				if serialize_debug { fmt.eprintfln("checked export: proc %d refused", i) }
+				return false
+			}
+			persist.put_raw(w, rec)
 		}
-		persist.put_u32(w, u32(len(scratch.buf)))
-		persist.put_raw(w, scratch.buf[:])
+	} else {
+		scratch := persist.writer_make()
+		defer persist.writer_destroy(&scratch)
+		for &pr, i in p.procs {
+			if prev_ranges != nil && i < len(prev_ranges) && i < len(changed_procs) && !changed_procs[i] {
+				r0, r1 := prev_ranges[i][0], prev_ranges[i][1]
+				if r0 >= 0 && r1 >= r0 && r1 <= len(prev_procs) {
+					persist.put_raw(w, prev_procs[r0:r1])
+					continue
+				}
+			}
+			apd: ^ast.Proc
+			if i < len(ast_procs) {
+				apd = ast_procs[i]
+			}
+			resize(&scratch.buf, 0)
+			if !proc_export(&scratch, &pr, apd, file, &ix) {
+				if serialize_debug { fmt.eprintfln("checked export: proc %d (%q) refused (ast %v, defaults %d)", i, pr.name, apd != nil, len(pr.defaults)) }
+				return false
+			}
+			persist.put_u32(w, u32(len(scratch.buf)))
+			persist.put_raw(w, scratch.buf[:])
+		}
 	}
 	put_str_int_table(w, &p.proc_first_by_name)
 	put_str_int_table(w, &p.proc_count_by_name)
