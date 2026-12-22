@@ -3154,6 +3154,13 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 
 @(private)
 incremental_server_loop :: proc(listener: i32, state: ^Incremental_State) {
+	// A live daemon keeps cache entries in use: hold the shared side of the
+	// cache's daemon lock so a concurrent collector skips its sweep (best
+	// effort - a collector already running must not stall the spawn).
+	daemon_lock := cache_daemon_lock_shared()
+	defer if daemon_lock != nil {
+		os.close(daemon_lock)
+	}
 	// The incremental path hashes and re-checks the parsed AST directly, so it
 	// needs every procedure body materialized: no deferred bodies here.
 	lazy_bodies = false

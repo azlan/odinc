@@ -118,6 +118,7 @@ Cache_Feature :: enum {
 	Pkg_Emit,        // package emission store
 	Session_Persist, // persistent checker session
 	Link_Cache,      // in-memory reuse of the previous dynamic link (daemon)
+	Gc,              // eviction of dead-compiler and over-budget entries
 }
 
 @(private)
@@ -129,6 +130,7 @@ cache_feature_name :: proc(f: Cache_Feature) -> string {
 	case .Pkg_Emit:        return "pkg_emit"
 	case .Session_Persist: return "session_persist"
 	case .Link_Cache:      return "link_cache"
+	case .Gc:              return "gc"
 	}
 	return ""
 }
@@ -303,6 +305,10 @@ compiler_fingerprint :: proc() -> packages.Fingerprint {
 
 @(private)
 cache_prepare_context_known :: proc(cc: ^Cache_Context, src_path, text: string, test_mode: bool, compiler_fp: packages.Fingerprint) {
+	// Opening the cache is the one place every cache-using process passes
+	// through: run the (cheap, gated) collector here. It never touches this
+	// process's in-flight entries, which do not exist yet.
+	cache_gc_maybe(compiler_fp)
 	cc.compiler_fp = compiler_fp
 	cc.main_text = text
 	cc.context_key = compiler_fp

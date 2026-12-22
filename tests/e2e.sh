@@ -21102,6 +21102,126 @@ else
 	fail=$((fail + 1))
 fi
 
+# 12. Cache eviction (gc): entries of a compiler fingerprint that fell out of
+# the recent set are swept once they leave the grace window, while entries
+# within it survive; the compiler afterwards still gets warm hits. Opting out
+# (-gc) never sweeps.
+GC_DIR="$TMP/gc_proj"
+GC_CACHE="$TMP/gc_cache"
+mkdir -p "$GC_DIR"
+cat > "$GC_DIR/main.odin" <<'EOF'
+package main
+main :: proc() -> int { return 3 }
+EOF
+gc_build() {
+	local bin="$1"; shift
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$GC_CACHE" ODINC_CACHE=all,-build_iface ODINC_NO_INCREMENTAL=1 "$bin" "$@"
+}
+gc_old_files() {
+	find "$GC_CACHE" -type f -mmin +30 ! -name '*.lock' ! -name 'gc.state' 2>/dev/null | wc -l
+}
+if gc_build "$ODIN_BIN" build "$GC_DIR/main.odin" -o "$GC_DIR/prog" >"$TMP/gc0.out" 2>"$TMP/gc0.err" &&
+   inc_run_exit "$GC_DIR/prog" 3 && [[ -e "$GC_CACHE/gc.state" ]] &&
+   [[ $(find "$GC_CACHE" -type f | wc -l) -gt 3 ]]; then
+	find "$GC_CACHE" -type f ! -name 'gc.state' ! -name '*.lock' -exec touch -d '2 hours ago' {} +
+	swept=false
+	# Five distinct compiler fingerprints overflow the remembered set (4).
+	for i in 1 2 3 4 5; do
+		cp "$ODIN_BIN" "$TMP/odinc_gc_$i"
+		if ! gc_build "$TMP/odinc_gc_$i" build "$GC_DIR/main.odin" -o "$GC_DIR/prog_$i" >"$TMP/gc$i.out" 2>"$TMP/gc$i.err"; then
+			break
+		fi
+		if [[ $i -eq 5 ]]; then swept=true; fi
+	done
+	if $swept && [[ $(gc_old_files) -eq 0 ]]; then
+		echo "ok   incremental_cache_gc_fingerprint"
+		pass=$((pass + 1))
+	else
+		echo "FAIL incremental_cache_gc_fingerprint: $(gc_old_files) old file(s) left" >&2
+		fail=$((fail + 1))
+	fi
+	# The entries were dead for this compiler, which repopulates them: the
+	# next run is a warm hit again.
+	if gc_build "$ODIN_BIN" build "$GC_DIR/main.odin" -o "$GC_DIR/prog" >"$TMP/gc6.out" 2>"$TMP/gc6.err" &&
+	   gc_build "$ODIN_BIN" build -show-timings "$GC_DIR/main.odin" -o "$GC_DIR/prog" >"$TMP/gc7.out" 2>"$TMP/gc7.err" &&
+	   grep -q "timings: cache hit" "$TMP/gc7.err" && inc_run_exit "$GC_DIR/prog" 3; then
+		echo "ok   incremental_cache_gc_keeps_warm_hits"
+		pass=$((pass + 1))
+	else
+		echo "FAIL incremental_cache_gc_keeps_warm_hits" >&2
+		cat "$TMP/gc7.err" >&2
+		fail=$((fail + 1))
+	fi
+	# Opt-out: the same aged entry survives a build with -gc.
+	marker="$GC_CACHE/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bin"
+	printf 'x' > "$marker"
+	touch -d '2 hours ago' "$marker"
+	cp "$ODIN_BIN" "$TMP/odinc_gc_nogc"
+	if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$GC_CACHE" ODINC_CACHE=all,-build_iface,-gc ODINC_NO_INCREMENTAL=1 "$TMP/odinc_gc_nogc" build "$GC_DIR/main.odin" -o "$GC_DIR/prog_nogc" >"$TMP/gc8.out" 2>"$TMP/gc8.err" &&
+	   [[ -e "$marker" ]]; then
+		echo "ok   incremental_cache_gc_opt_out"
+		pass=$((pass + 1))
+	else
+		echo "FAIL incremental_cache_gc_opt_out" >&2
+		cat "$TMP/gc8.err" >&2
+		fail=$((fail + 1))
+	fi
+	# A live daemon keeps entries in use: the sweep is skipped while one holds
+	# its shared lock, and runs once it is gone.
+	GD_CACHE="$TMP/gc_daemon_cache"
+	GD_PROJ="$TMP/gc_daemon_proj"
+	mkdir -p "$GD_PROJ"
+	cp "$GC_DIR/main.odin" "$GD_PROJ/main.odin"
+	gd_build() {
+		local bin="$1"; shift
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$GD_CACHE" ODINC_CACHE=all,-build_iface ODINC_NO_INCREMENTAL=1 "$bin" "$@"
+	}
+	gd_ok=true
+	# Fill the remembered set (4 fingerprints) so the next new one evicts.
+	for i in 1 2 3; do
+		cp "$ODIN_BIN" "$TMP/odinc_gd_$i"
+		if ! gd_build "$TMP/odinc_gd_$i" build "$GD_PROJ/main.odin" -o "$GD_PROJ/prog_$i" >"$TMP/gd$i.out" 2>"$TMP/gd$i.err"; then
+			gd_ok=false
+		fi
+	done
+	if $gd_ok && timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$GD_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" build "$GD_PROJ/main.odin" -o "$GD_PROJ/prog" >"$TMP/gd0.out" 2>"$TMP/gd0.err"; then
+		# The daemon (if the build spawned one) holds the lock now.
+		sleep 0.3
+		marker2="$GD_CACHE/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.bin"
+		printf 'x' > "$marker2"
+		find "$GD_CACHE" -type f ! -name 'gc.state' ! -name '*.lock' -exec touch -d '2 hours ago' {} +
+		cp "$ODIN_BIN" "$TMP/odinc_gd_4"
+		gd_build "$TMP/odinc_gd_4" build "$GD_PROJ/main.odin" -o "$GD_PROJ/prog_4" >"$TMP/gd4.out" 2>"$TMP/gd4.err" || true
+		if [[ -e "$marker2" ]]; then
+			echo "ok   incremental_cache_gc_spares_daemon"
+			pass=$((pass + 1))
+		else
+			echo "FAIL incremental_cache_gc_spares_daemon: aged entry swept while a daemon runs" >&2
+			fail=$((fail + 1))
+		fi
+		# Stop this checkout's idle daemons; the next new fingerprint sweeps.
+		pkill -TERM -f "^$ODIN_BIN" 2>/dev/null || true
+		sleep 0.3
+		cp "$ODIN_BIN" "$TMP/odinc_gd_5"
+		gd_build "$TMP/odinc_gd_5" build "$GD_PROJ/main.odin" -o "$GD_PROJ/prog_5" >"$TMP/gd5.out" 2>"$TMP/gd5.err" || true
+		if [[ ! -e "$marker2" ]]; then
+			echo "ok   incremental_cache_gc_after_daemon_exit"
+			pass=$((pass + 1))
+		else
+			echo "FAIL incremental_cache_gc_after_daemon_exit: no sweep after the daemon exited" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL incremental_cache_gc_spares_daemon: setup build failed" >&2
+		cat "$TMP/gd0.err" 2>/dev/null >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_cache_gc_fingerprint: initial build/run failed" >&2
+	cat "$TMP/gc0.err" >&2
+	fail=$((fail + 1))
+fi
+
 # Persistent emission replay (ODINC_CACHE=all): a fresh process with no
 # daemon replays unchanged procedures from the previous build's emission state.
 echo "== persistent emission replay =="

@@ -94,13 +94,15 @@ A body edit can therefore reuse the entry, while a declaration, import, dependen
 
 ## 4. Environment knobs
 
-- `ODINC_NO_CACHE=1`: disables disk caches and the current daemon gating; effectively the clean full pipeline.
+- `ODINC_NO_CACHE=1`: disables every disk cache feature and the daemon gating; effectively the clean full pipeline.
 - `ODINC_NO_INCREMENTAL=1`: disables daemon connect/spawn only; image, interface, package, and emission disk caches remain enabled.
 - `ODINC_CACHE_DIR`: cache location.
-- `ODINC_INTERFACE_CACHE=0`: disables interface pruning.
-- `ODINC_BUILD_IFACE=0`: disables pruned package builds.
-- `ODINC_PKG_EMIT_CACHE=0`: disables package emission records.
-- `ODINC_EMIT_REPLAY=0`: disables persistent emission replay.
+- `ODINC_CACHE`: comma-separated cache features (`iface`, `build_iface`, `emit_replay`, `pkg_emit`, `session_persist`, `link_cache`, `gc`); default all, `none` disables all, `all,-feature` disables one.
+- `ODINC_CACHE_MAX_MB`: disk cache size budget in MB (default 2048, `0` = no budget).
+
+## Cache collection
+
+The disk cache is collected on cache open (once per process, `src/driver/cache_gc.odin`). Every entry embeds the compiler fingerprint in its key, so entries of a compiler that fell out of a short recent set (`<cache>/gc.state`, 4 fingerprints) are swept once they are older than the grace window (10 minutes, protecting concurrent in-flight writes). `ODINC_CACHE_MAX_MB` bounds the total: at most once an hour the least-recently-modified entries are evicted. A collector holds `<cache>/.gc.lock`; live daemons hold `<cache>/.daemon.lock` shared, so a sweep is skipped while one runs. `ODINC_CACHE=...,-gc` opts out.
 
 ## Bottom line
 

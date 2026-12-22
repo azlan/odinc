@@ -54,7 +54,8 @@ code. `test` builds and runs a test file.
 | `ODIN_ROOT` | Odin installation root (standard library, runtime) |
 | `ODINC_CACHE_DIR` | Cache directory (default `$XDG_CACHE_HOME/odinc`) |
 | `ODINC_NO_CACHE` | `1` disables all caching |
-| `ODINC_CACHE` | Cache features, comma-separated; default all: `iface`, `build_iface`, `emit_replay`, `pkg_emit`, `session_persist`, `link_cache`. `none` disables all; `all,-feature` disables one |
+| `ODINC_CACHE` | Cache features, comma-separated; default all: `iface`, `build_iface`, `emit_replay`, `pkg_emit`, `session_persist`, `link_cache`, `gc`. `none` disables all; `all,-feature` disables one |
+| `ODINC_CACHE_MAX_MB` | Disk cache size budget in MB (default 2048, `0` = no budget) |
 | `ODINC_BACKEND` | `direct`, `ssa` or `llvm` |
 | `ODINC_SSA_REGALLOC` | `linear` or `spill` |
 | `ODINC_SSA_PASSES` | `basic` or `off` |

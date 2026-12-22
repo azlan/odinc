@@ -753,6 +753,13 @@ entry_reload :: proc(src_path: string, entry: ^Entry, alloc: runtime.Allocator) 
 @(private)
 check_file_attempt :: proc(src_path: string, entry: ^Entry, ast_file: ^ast.File, file: ^src.File, diags: ^diag.List, show_timings: bool, force_full: bool) -> Check_Attempt {
 	cache_on := !cache_disabled()
+	// The check path never builds a Cache_Context, so it hooks the collector
+	// (once per process) here; the build path does it in
+	// cache_prepare_context. A check writes interface and validation entries
+	// just like a build.
+	if cache_on {
+		cache_gc_maybe(compiler_fingerprint())
+	}
 	// force_full is the retry after a failed interface-assisted check: it must
 	// be a plain source check, so interfaces are not imported then either.
 	interfaces_on := cache_on && interface_cache_enabled() && !force_full
