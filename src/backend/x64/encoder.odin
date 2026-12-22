@@ -102,6 +102,17 @@ Peep_State :: struct {
 	dbg_cache_hits: int,
 	dbg_cache_restores: int,
 	dbg_store_redundant: int,
+	// Idempotent canonicalization chain: the last canonicalizing write to
+	// `norm_reg` was `norm_class` of `norm_src` (a sign/zero extension or a
+	// 32-bit move). Repeating it with neither register rewritten in between is
+	// a no-op - the instruction reproduces its own output - so it is dropped.
+	// peep_kill drops the record when either register is written, and calls,
+	// jumps and label binds drop it whole. Only flag-neutral instructions are
+	// tracked, so skipping never changes the flags a consumer sees.
+	norm_valid: bool,
+	norm_class: Norm_Class,
+	norm_reg:   Reg,
+	norm_src:   Reg,
 }
 
 // One cached frame slot. `slot` is the rbp-relative displacement the access
@@ -113,6 +124,18 @@ Peep_Entry :: struct {
 	slot: i32,
 	reg:  Reg,
 	bits: u8,
+}
+
+// Norm_Class identifies one idempotent register canonicalization (see
+// Peep_State.norm_*): applying it twice to the same registers without an
+// intervening write yields the same register value as applying it once.
+Norm_Class :: enum u8 {
+	Zx8,   // movzx r64, r8
+	Sx8,   // movsx r64, r8
+	Zx16,  // movzx r64, r16
+	Sx16,  // movsx r64, r16
+	Sxd32, // movsxd r64, r32
+	Mov32, // mov r32, r32 (zero-extends)
 }
 
 PEEP_CACHE_N :: 8
@@ -177,6 +200,22 @@ peep_invalidate :: proc(e: ^Emitter) {
 	e.peep.addr_valid = false
 	e.peep.bool_valid = false
 	peep_cache_clear(e)
+}
+
+// peep_norm_skip reports whether the canonicalizing write `class` of `src`
+// into `dst` is already the register's state, so emitting it again would be a
+// no-op.
+@(private)
+peep_norm_skip :: proc(e: ^Emitter, class: Norm_Class, dst, src: Reg) -> bool {
+	return e.peep.norm_valid && e.peep.norm_class == class && e.peep.norm_reg == dst && e.peep.norm_src == src
+}
+
+@(private)
+peep_norm_record :: proc(e: ^Emitter, class: Norm_Class, dst, src: Reg) {
+	e.peep.norm_valid = true
+	e.peep.norm_class = class
+	e.peep.norm_reg = dst
+	e.peep.norm_src = src
 }
 
 @(private)
@@ -314,6 +353,7 @@ peep_after_reg_write :: proc(e: ^Emitter, dst: Reg, start: int) {
 peep_cache_clear :: proc(e: ^Emitter) {
 	e.peep.cache_used = 0
 	e.peep.cache_next = 0
+	e.peep.norm_valid = false
 }
 
 // peep_find returns the index of `slot`'s entry, or -1.
@@ -329,6 +369,9 @@ peep_find :: proc(e: ^Emitter, slot: i32) -> int {
 
 // peep_kill drops every entry held by `reg`: it is about to be overwritten.
 peep_kill :: proc(e: ^Emitter, reg: Reg) {
+	if e.peep.norm_valid && (e.peep.norm_reg == reg || e.peep.norm_src == reg) {
+		e.peep.norm_valid = false
+	}
 	if e.peep.cache_used == 0 {
 		return
 	}
@@ -590,10 +633,14 @@ xchg_r64_r64 :: proc(e: ^Emitter, a, b: Reg) {
 mov_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) {
 	// A 32-bit self-mov is not a no-op: it zero-extends. Only the 64-bit form
 	// is dropped.
+	if peep_norm_skip(e, .Mov32, dst, src) {
+		return
+	}
 	if e.peep.enabled {
 		start := len(e.code)
 		emit_alu_rr(e, 0x89, dst, src, false)
 		peep_after_reg_write(e, dst, start)
+		peep_norm_record(e, .Mov32, dst, src)
 		return
 	}
 	emit_alu_rr(e, 0x89, dst, src, false)
@@ -748,27 +795,42 @@ sar_r64_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
 
 // movsxd r64, r/m32 (register direct).
 movsxd_r64_r32 :: proc(e: ^Emitter, dst, src: Reg) {
+	if peep_norm_skip(e, .Sxd32, dst, src) {
+		return
+	}
 	peep_kill(e, dst)
 	emit_rex(e, true, dst, src)
 	append(&e.code, 0x63, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	peep_norm_record(e, .Sxd32, dst, src)
 }
 
 // movsx r64, r/m8 (register direct).
 movsx_r64_r8 :: proc(e: ^Emitter, dst, src: Reg) {
+	if peep_norm_skip(e, .Sx8, dst, src) {
+		return
+	}
 	peep_kill(e, dst)
 	emit_rex_bits(e, true, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
 	append(&e.code, 0x0F, 0xBE, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	peep_norm_record(e, .Sx8, dst, src)
 }
 
 // movsx r64, r/m16 (register direct).
 movsx_r64_r16 :: proc(e: ^Emitter, dst, src: Reg) {
+	if peep_norm_skip(e, .Sx16, dst, src) {
+		return
+	}
 	peep_kill(e, dst)
 	emit_rex_bits(e, true, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
 	append(&e.code, 0x0F, 0xBF, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	peep_norm_record(e, .Sx16, dst, src)
 }
 
 // movzx r64, r/m8 (register direct).
 movzx_r64_r8 :: proc(e: ^Emitter, dst, src: Reg) {
+	if peep_norm_skip(e, .Zx8, dst, src) {
+		return
+	}
 	peep_kill(e, dst)
 	// The 32-bit destination form already zero-extends into the full register.
 	// A REX prefix is only needed for an extended register, or to select
@@ -784,14 +846,19 @@ movzx_r64_r8 :: proc(e: ^Emitter, dst, src: Reg) {
 		append(&e.code, rex)
 	}
 	append(&e.code, 0x0F, 0xB6, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	peep_norm_record(e, .Zx8, dst, src)
 }
 
 // movzx r64, r/m16 (register direct).
 movzx_r64_r16 :: proc(e: ^Emitter, dst, src: Reg) {
+	if peep_norm_skip(e, .Zx16, dst, src) {
+		return
+	}
 	peep_kill(e, dst)
 	// The 32-bit destination form already zero-extends into the full register.
 	emit_rex_bits(e, false, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
 	append(&e.code, 0x0F, 0xB7, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	peep_norm_record(e, .Zx16, dst, src)
 }
 
 // cqo: sign-extend rax into rdx:rax for 64-bit idiv.
