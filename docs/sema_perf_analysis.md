@@ -585,3 +585,85 @@ What is left is the same wall as round four: the remaining sema cost is
 diffuse (no owned symbol above 0.5% after the map family), and the next
 multi-percent step needs identifier interning (hash once per name) or
 parallel body checking, both large and risky.
+
+## Round six: strtab-owned indexes (interning the probe chains)
+
+Date: 2026-12-23. Tree: `perf/sema2` from `a6fa3ec0`. Numbers: `-o:speed`
+compiler, `ODINC_NO_CACHE=1`, `ODIN_ROOT=$HOME/code/Odin`, 16-core box.
+Baseline on the pinned base commit (`a6fa3ec0`, the commit this branch was
+rebased onto): **bst 409.25M / OLS 1236.4M instructions**
+(`perf stat -e instructions:u`; runs within 0.02%).
+
+Methodology note: compare against a **pinned** baseline commit, not against
+whatever `main` is at measurement time. During this round a first comparison
+against a compiler built from a later `main` showed a differing OLS output;
+bisecting showed the difference came from a string-concat folding change
+merged into main meanwhile, not from this branch. Rebuilt from `a6fa3ec0`
+explicitly, the branch's output is byte-identical (below). Compiler build
+directories also change the compiler binary (absolute source paths embedded)
+but not its output, so directory differences alone are harmless.
+
+### Baseline profile (callgrind self time, top symbols)
+
+Callgrind totals match perf: bst 419.0M, OLS 1255.8M.
+
+| bst % | OLS % | symbol |
+|---:|---:|---|
+| 11.20 | 7.87 | `lexer2::lex_tokens` |
+| 4.14 | 3.87 | `sema::check_impl` |
+| 3.13 | 2.59 | `__$hasher$$string` |
+| 3.03 | 2.17 | `packages::scan_source_meta_impl` |
+| 2.84 | 2.26 | `__memcpy_avx_unaligned_erms` |
+| 2.18 | 1.90 | `__$map_get$$map[string]int` |
+| 1.98 | 1.59 | `parser2::parse_ident` |
+| 1.91 | 4.03 | `arena::arena_proc` |
+| | 3.58 | `sema::check_expr_impl'2` |
+| | 1.45 | `runtime::mem_alloc_bytes` |
+
+The round-five `Name_Index` already collapsed the `find_named_exact` ->
+`find_named` chain to one probe, but its strtab storage was still taken from
+the ambient context allocator, and the substitution-stack indexes were still
+runtime maps.
+
+### Fixes
+
+**`dbc56a40` strtab: own the table's allocator; strtab-backed substitution
+indexes.** `Str_Table` now records the allocator its arrays came from (and
+returns them there on destroy). The `Name_Index` lives as long as the type
+table, but its storage used to come from whatever allocator was active at the
+first lookup - in the daemon path a per-request arena. Pinning
+`runtime.default_allocator()` for it fixes that lifetime, and removes the
+arena's alloc-and-copy growth from the index: bst 409.25M -> 406.97M
+(-0.56%), OLS 1236.4M -> 1221.5M (-1.20%).
+Same commit: `int_subst_index`/`subst_index` (the substitution stacks'
+name -> position hints) move from runtime maps to strtab tables behind a
+shared pointer, preserving the map-header sharing the old fields had: one
+hash per probe with the cheaper `str_hash`, and push is one `set` instead of
+get+set. bst 406.97M -> 406.5M (-0.11%), OLS 1221.5M -> 1220.4M (-0.09%).
+
+### Final
+
+| workload | baseline | final | delta |
+|---|---:|---:|---:|
+| bst check instructions (perf) | 409.25M | 406.5M | **-0.67%** |
+| OLS check instructions (perf) | 1236.4M | 1220.4M | **-1.30%** |
+| bst check wall, minimal binary, cold | - | 0.11-0.13 s (best) | gate 150 ms |
+
+Wall numbers were measured with load average 12-19 on 16 cores (other agents
+building), so they are noisy (bst speed binary best-of-5: 0.14 s base vs
+0.13 s final; OLS: 0.49 s vs 0.52 s best, within noise). Instruction counts
+are the primary metric for this reason.
+
+Output binaries byte-identical to the pinned baseline compiler (`a6fa3ec0`):
+bst `ccbdb3bedf24...`, OLS `84c895d196ed...` (sha256). `odin test src/sema`
+59/59, `src/types` 22/22, `src/strtab` 2/2; `tests/run.sh`: e2e green, native
+spike ok (the only failing unit test is the LLVM scalar corpus shift failure
+already recorded at main).
+
+Where this leaves interning: the remaining `map[string]` probes live in
+structures that are copied by value during a check (`Checker` is copied by
+`scoped_expr_run`, `Table` by the driver), where a strtab's value-typed count
+would desync from shared map headers - each would need the pointer-sharing
+pattern used here, and the measured candidates are each worth <=0.15%. The
+next multi-percent step is parallel body checking (explicitly out of scope
+this round: determinism risk) rather than more interning.
