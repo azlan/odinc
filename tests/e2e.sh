@@ -19427,6 +19427,27 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A bit set field narrower than a register must not be loaded as a full
+# 8-byte word by the leaf operand path: the load swallowed the neighbouring
+# struct byte, so `local == s.f` compared false while `s.f == local`, which
+# takes the full path, compared true (archive/zip test_write_options).
+build_and_run bitset_field_leaf_operand 42 'package main
+Flag :: enum u16 { A = 0, B = 3, C = 11 }
+Flags :: bit_set[Flag; u16le]
+S :: struct { f: Flags, x: u8 }
+main :: proc() -> int {
+	s := S{f = {}, x = 1}
+	g: Flags = {}
+	if !(s.f == g) { return 1 }
+	if !(g == s.f) { return 2 }
+	if s.f != g { return 3 }
+	if g != s.f { return 4 }
+	h := S{f = {.B}, x = 1}
+	if h.f == g { return 5 }
+	if g == h.f { return 6 }
+	return 42
+}'
+
 build_and_run cbor_generic_bitset_underlying 3 'package main
 check :: proc($Backing: typeid) -> int {
 	Flag :: enum { First = 0, Second = 9, Last = 12 }

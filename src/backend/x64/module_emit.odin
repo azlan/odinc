@@ -18761,9 +18761,14 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 		return true
 	case .Field:
 		kind := types.kind_of(tt, expr.type)
-		// Big-endian fields live in memory byte-swapped: the leaf load below
-		// reads the raw image, so leave them to the full path's swap (same
-		// rule as .Local and simple_operand_supported).
+		// Aggregate, bit set and 128-bit fields need the full path's own
+		// load (a bit set is narrower than the 8-byte register load below,
+		// which would swallow the neighbouring bytes), and a big-endian
+		// field lives in memory byte-swapped: the leaf load reads the raw
+		// image. Same rule as .Local and simple_operand_supported.
+		if is_aggregate_type(p, expr.type) || kind == .Bit_Set || kind == .I128 || kind == .U128 || is_float_kind(kind) {
+			return false
+		}
 		if effective_endian(tt, expr.type) == 2 {
 			return false
 		}
