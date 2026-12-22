@@ -64,6 +64,12 @@ ODINC_DIVERGE, remaining (documented, not fixed):
   element lanes 0..n instead of the swizzled ones). Constant indices and
   swizzle values are correct; both backends agree, so the checked tree is
   wrong.
+  FIXED (2026-12-22, `fix/soa-swizzle-index`): the indexed swizzle is now a
+  value, not a place - runtime indices are lowered through a same-type
+  conversion so both backends materialize the swizzled lanes, and
+  assignment/address-of/slicing are rejected like the reference. See
+  `docs/soa_swizzle_index.md`; the runtime suite now matches the oracle
+  chunk for chunk.
 - math/fixed - the BE comparison inside a generic instantiation
   (`x.i == c.raw`, both i32be, identical raw words) still compares false
   while copies of the same values compare equal.
