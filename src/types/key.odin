@@ -137,6 +137,17 @@ key_memo_init :: proc(t: ^Table) -> Key_Memo {
 	return memo
 }
 
+// prepare_interface_export materializes the table's one-time export state: the
+// builtin prefix counts and the nominal-name cache. interface_export fills
+// both lazily on first use, which is a write; a caller that exports several
+// packages concurrently must call this once first so workers only read the
+// table.
+prepare_interface_export :: proc(t: ^Table) {
+	_ = builtin_prefix()
+	memo := Key_Memo{}
+	_ = memo_nominal(t, &memo)
+}
+
 key_memo_destroy :: proc(memo: ^Key_Memo) {
 	for _, k in memo.keys {
 		delete(k)

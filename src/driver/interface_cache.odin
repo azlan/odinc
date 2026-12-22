@@ -211,84 +211,84 @@ interface_load :: proc(keys: []packages.Fingerprint) -> Interface_Load {
 
 // interface_save stores the interface of every imported package that is not
 // already present. Returns the number of newly stored interfaces.
+// interface_save stores one interface blob per package that does not have one
+// already. Returns the number of newly stored interfaces.
+//
+// The packages are independent (own key, own file, read-only program), so the
+// store runs on parallel workers. The table's one-time export state is
+// materialized first: interface_export fills it lazily, and a lazy write from
+// two workers at once would be a data race.
 interface_save :: proc(keys: []packages.Fingerprint, program: ^checked.Program) -> int {
 	dir := cache_dir()
-	saved := 0
 	origins := types.origin_map(&program.types)
 	defer delete(origins)
-	for key, i in keys {
-		if i == 0 || i >= len(origins) {
-			continue
-		}
-		// Any node of this package means it has a type interface to store.
-		has_types := false
-		for o in origins {
-			if o == i {
-				has_types = true
-				break
-			}
-		}
-		if !has_types {
-			continue
-		}
-		path := iface_path(dir, key)
-		defer delete(path)
-		if os.exists(path) {
-			continue
-		}
-		keep := types.package_interface_nodes(&program.types, i, true)
-		decls := sema.interface_decls_capture(program, i, keep)
-		roots := sema.interface_decls_type_roots(&decls)
-		// A package's aliases may name types declared elsewhere
-		// (`mem.Raw_Map :: runtime.Raw_Map`). The name map only writes an
-		// alias entry whose target is in the selection, so the targets of the
-		// package's own aliases are roots too; otherwise the alias is dropped
-		// and a pruned importer cannot resolve the name.
-		for alias_name, alias_target in program.types.aliases {
-			if ap := types.package_index_of_name(alias_name); ap < 0 || ap == i {
-				append(&roots, alias_target)
-			}
-		}
-		types.package_interface_close_over(&program.types, keep, roots[:])
-		delete(roots)
-		enums := interface_enums(program)
-		data, err := types.interface_export(&program.types, keep, enums, &decls, i)
-		types.interface_decls_destroy(&decls)
-		delete(keep)
+	// The enum payload is the same for every package (interface_export only
+	// writes the entries its selection keeps): extract it once, not per
+	// package. Member names are borrowed from the checked program.
+	enums := interface_enums(program)
+	defer {
 		for &e in enums {
-			// Enum member names are borrowed from the checked program.
 			delete(e.members)
 		}
 		delete(enums)
-		if err != types.Export_Error.None {
-			continue
+	}
+	types.prepare_interface_export(&program.types)
+
+	total := len(keys)
+	if total <= 1 {
+		return 0
+	}
+	workers := iface_save_workers()
+	if workers > total - 1 {
+		workers = total - 1
+	}
+	if workers <= 1 {
+		job := Iface_Save_Job{
+			dir = dir, program = program, keys = keys, origins = origins,
+			enums = enums, start = 1, end = total,
 		}
-		defer delete(data)
-		sub := fmt.aprintf("%s/iface", dir)
-		defer delete(sub)
-		os.make_directory_all(sub)
-		buf := make([]u8, IFACE_HEADER_SIZE + len(data))
-		magic := IFACE_MAGIC
-		for j in 0 ..< 8 {
-			buf[j] = magic[j]
+		_iface_save_run(&job)
+		return job.saved
+	}
+
+	jobs := make([]Iface_Save_Job, workers)
+	defer delete(jobs)
+	threads := make([]u64, workers)
+	defer delete(threads)
+	created := make([]bool, workers)
+	defer delete(created)
+	for w in 0 ..< workers {
+		jobs[w] = Iface_Save_Job{
+			dir      = dir,
+			program  = program,
+			keys     = keys,
+			origins  = origins,
+			enums    = enums,
+			start    = 1 + (total - 1) * w / workers,
+			end      = 1 + (total - 1) * (w + 1) / workers,
 		}
-		write_u64_le(buf, 8, key.a)
-		write_u64_le(buf, 16, key.b)
-		write_u64_le(buf, 24, u64(len(data)))
-		copy(buf[IFACE_HEADER_SIZE:], data)
-		tmp := fmt.aprintf("%s.tmp.%d", path, os.get_pid())
-		defer delete(tmp)
-		werr := os.write_entire_file(tmp, buf, os.Permissions_Read_All + {.Write_User})
-		if werr == nil {
-			werr = os.rename(tmp, path)
+	}
+	for w in 1 ..< workers {
+		if pthread_create(&threads[w], nil, _iface_save_worker_entry, &jobs[w]) == 0 {
+			created[w] = true
 		}
-		if werr != nil {
-			os.remove(tmp)
-			delete(buf)
-			continue
+	}
+	// The main thread takes the first range; a range whose thread could not
+	// be created runs here too (the store must cover every package).
+	_iface_save_run(&jobs[0])
+	for w in 1 ..< workers {
+		if !created[w] {
+			_iface_save_run(&jobs[w])
 		}
-		delete(buf)
-		saved += 1
+	}
+	for w in 1 ..< workers {
+		if created[w] {
+			pthread_join(threads[w], nil)
+		}
+	}
+	saved := 0
+	for w in 0 ..< workers {
+		saved += jobs[w].saved
 	}
 	return saved
 }

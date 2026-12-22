@@ -1150,11 +1150,18 @@ interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_E
 // references (so the interface is importable into a table that has only the
 // builtin prefix); otherwise out-of-delta references become keys.
 package_interface_nodes :: proc(t: ^Table, pkg: int, include_dependencies: bool) -> []bool {
-	keep := make([]bool, len(t.infos))
 	origins := origin_map(t)
 	defer delete(origins)
+	return package_interface_nodes_with_origins(t, pkg, include_dependencies, origins)
+}
+
+// package_interface_nodes_with_origins is package_interface_nodes for a
+// caller that already has the table's origin map (origin_map is O(types) and
+// a store pass over every package would otherwise rebuild it per package).
+package_interface_nodes_with_origins :: proc(t: ^Table, pkg: int, include_dependencies: bool, origins: []int) -> []bool {
+	keep := make([]bool, len(t.infos))
 	for i in 0 ..< len(t.infos) {
-		if origins[i] == pkg {
+		if i < len(origins) && origins[i] == pkg {
 			keep[i] = true
 		}
 	}
