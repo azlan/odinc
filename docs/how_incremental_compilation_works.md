@@ -41,6 +41,8 @@ The parent process forks a child daemon holding an `Incremental_State`:
 
 There is no file watcher. The next `odinc build` connects to a Unix socket keyed by absolute source path, cache directory, compiler fingerprint, `ODIN_ROOT`, and test mode. The server polls for requests and exits after an idle timeout or fallback.
 
+In a cache-on e2e run the harness reaps daemons from completed cases while the suite runs: `tests/e2e.sh` keeps the live set within a count and RSS budget by terminating the oldest idle ones, so a full run stays at a few GB instead of accumulating hundreds of daemons. The synchronous sections that assert daemon behavior run no concurrent cases, so no daemon is reaped while a case depends on it.
+
 For a request, `incremental_handle_request`:
 
 1. Stats imported dependencies. If an imported file or directory changed, it tells the client to fall back and exits. The editable root file is expected to change and is re-read from disk.

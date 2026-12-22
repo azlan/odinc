@@ -35,6 +35,81 @@ E2E_SEQ=0
 E2E_LOG_FILES=()
 mkdir -p "$TMP/.e2e_logs"
 
+# --- cache-on daemon reaping -------------------------------------------------
+# A cache-on run leaves one incremental daemon behind for every successful
+# build; each holds a full checker session (tens of MB, hundreds for stdlib
+# programs) and idles for five minutes. A full run accumulates hundreds of
+# them, and the memory pressure OOM-kills compiles or fails timing cases.
+# Keep the live set within a count and RSS budget by terminating the oldest
+# idle daemons. A daemon serves one main path, so one killed between two
+# builds of the same case only costs that build a fallback to the full path,
+# never correctness: the concurrent cases assert outputs (the daemon-aware
+# ones tolerate a fallback), and the synchronous sections that assert the
+# daemon path (incremental cache, session persistence) run no concurrent
+# cases, so no reaping happens while they depend on their daemons.
+E2E_DAEMON_CAP="${E2E_DAEMON_CAP:-16}"
+E2E_DAEMON_RSS_KB="${E2E_DAEMON_RSS_KB:-1048576}" # 1 GiB
+E2E_DAEMON_MIN_AGE="${E2E_DAEMON_MIN_AGE:-2}"
+E2E_DAEMON_REAP_MAX="${E2E_DAEMON_REAP_MAX:-32}"
+
+# reap_daemons: terminate idle daemons of this checkout while over the count
+# or RSS budget, oldest first. A daemon is idle when it is reparented to init,
+# sleeping, and holds only its listening socket - a serving one also holds the
+# accepted connection.
+reap_daemons() {
+	# A regular (cache-off) run spawns no daemons in the concurrent phase;
+	# keep it free of the /proc scan.
+	if [[ "$ODINC_NO_CACHE" == "1" ]]; then return 0; fi
+	local up hz d argv0 ppid st rss stat rest start age total count
+	local line pid killed socks
+	local -a f cand
+	read -r up _ < /proc/uptime; up="${up%.*}"
+	hz="$(getconf CLK_TCK 2>/dev/null || echo 100)"
+	total=0; count=0; cand=()
+	for d in /proc/[0-9]*; do
+		[[ -r "$d/cmdline" ]] || continue
+		IFS= read -r -d '' argv0 < "$d/cmdline" 2>/dev/null || continue
+		[[ "$argv0" == "$ODIN_BIN" ]] || continue
+		ppid=0; st=""; rss=0
+		while read -r k v _; do
+			case "$k" in
+				PPid:) ppid="$v" ;;
+				State:) st="$v" ;;
+				VmRSS:) rss="$v" ;;
+			esac
+		done < "$d/status"
+		[[ "$st" == "S" ]] || continue
+		total=$((total + rss)); count=$((count + 1))
+		[[ "$ppid" == "1" ]] || continue
+		stat="$(< "$d/stat")"
+		rest="${stat##*) }"
+		f=($rest)
+		start="${f[19]}"
+		age=$((up - start / hz))
+		(( age >= E2E_DAEMON_MIN_AGE )) || continue
+		cand+=("$start $rss ${d#/proc/}")
+	done
+	(( ${#cand[@]} > 0 )) || return 0
+	(( count > E2E_DAEMON_CAP || total > E2E_DAEMON_RSS_KB )) || return 0
+	killed=0
+	while read -r _ rss pid; do
+		[[ -n "$pid" ]] || continue
+		(( count > E2E_DAEMON_CAP || total > E2E_DAEMON_RSS_KB )) || break
+		(( killed < E2E_DAEMON_REAP_MAX )) || break
+		socks=0
+		while IFS= read -r line; do
+			[[ "$line" == *socket:* ]] && socks=$((socks + 1))
+		done < <(ls -l "/proc/$pid/fd" 2>/dev/null)
+		(( socks == 1 )) || continue
+		if kill -TERM "$pid" 2>/dev/null; then
+			killed=$((killed + 1))
+			count=$((count - 1))
+			total=$((total - rss))
+		fi
+	done < <(printf '%s\n' "${cand[@]}" | sort -n)
+	return 0
+}
+
 e2e_run_async() {
 	local id log
 	id="$(printf '%05d' "$E2E_SEQ")"
@@ -50,6 +125,7 @@ e2e_run_async() {
 	if (( E2E_PENDING >= E2E_JOBS )); then
 		wait -n || true
 		E2E_PENDING=$((E2E_PENDING - 1))
+		reap_daemons
 	fi
 }
 
@@ -58,6 +134,7 @@ flush_e2e_jobs() {
 		wait -n || true
 		E2E_PENDING=$((E2E_PENDING - 1))
 	done
+	reap_daemons
 	local log line saw_result
 	for log in "${E2E_LOG_FILES[@]}"; do
 		saw_result=0
