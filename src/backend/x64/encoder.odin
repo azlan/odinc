@@ -75,6 +75,14 @@ Peep_State :: struct {
 	addr_reg:   Reg,
 	addr_base:  Reg,
 	addr_disp:  i32,
+	// Bool chain: the last emitted instructions were `setcc al` + `movzx eax,
+	// al` for `bool_cond` (ending at bool_end). A following `test rax, rax`
+	// + jcc can branch on the original flags instead, dropping the
+	// materialization (neither setcc nor movzx changes flags).
+	bool_valid: bool,
+	bool_cond:  Condition,
+	bool_start: int,
+	bool_end:   int,
 }
 
 // Emitter appends x86-64 machine code to a contiguous byte buffer.
@@ -118,6 +126,7 @@ arena_pin_level :: proc(e: ^Emitter, level: i32) {
 peep_invalidate :: proc(e: ^Emitter) {
 	e.peep.valid = false
 	e.peep.addr_valid = false
+	e.peep.bool_valid = false
 }
 
 @(private)
@@ -574,8 +583,12 @@ movzx_r32_r8 :: proc(e: ^Emitter, dst, src: Reg) {
 }
 
 emit_bool_from_flags :: proc(e: ^Emitter, cond: Condition) {
+	e.peep.bool_valid = true
+	e.peep.bool_cond = cond
+	e.peep.bool_start = len(e.code)
 	append(&e.code, 0x0F, 0x90 + u8(cond), 0xC0) // setcc al
 	append(&e.code, 0x0F, 0xB6, 0xC0)            // movzx eax, al
+	e.peep.bool_end = len(e.code)
 }
 
 // Materialize the condition flags into r11, zero-extended to 64 bits. Used

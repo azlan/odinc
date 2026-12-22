@@ -343,6 +343,14 @@ Dbg_Proc_Size :: struct {
 	index: int,
 }
 
+// One call argument deferred to its argument register: a simple leaf whose
+// load can be emitted directly after the staged arguments are popped.
+@(private)
+Simple_Arg :: struct {
+	expr: ^checked.Expr,
+	reg:  Reg,
+}
+
 @(private)
 Proc_Builder :: struct {
 	m: ^Module_Builder,
@@ -525,6 +533,25 @@ arena_release_stmt :: proc(p: ^Proc_Builder, alloc_mark: int) {
 	p.arena_nallocs = alloc_mark
 }
 
+// arena_scope_mark returns a release mark for a nested region of a statement
+// whose temps die at its end (one switch case-value comparison), or -1 when
+// the arena is inactive. Without it, per-case temps accumulate in the window
+// for the whole switch and every case-body temp spills permanently.
+@(private)
+arena_scope_mark :: proc(p: ^Proc_Builder) -> int {
+	if p.arena_enabled && p.arena_depth > 0 {
+		return p.arena_nallocs
+	}
+	return -1
+}
+
+@(private)
+arena_scope_release :: proc(p: ^Proc_Builder, mark: int) {
+	if mark >= 0 {
+		arena_release_stmt(p, mark)
+	}
+}
+
 // Allocate an aggregate temporary in the frame. The frame size is patched into
 // the prologue after the procedure body has been emitted.
 @(private)
@@ -542,6 +569,9 @@ alloc_temp :: proc(p: ^Proc_Builder, size: int) -> int {
 		}
 		if off, ok := arena_alloc(p, size, al); ok {
 			return off
+		}
+		if os.get_env("ODINC_DEBUG_FRAME", context.temp_allocator) != "" {
+			fmt.eprintfln("arena-overflow: %s size=%d top=%d frame=%d code=%d depth=%d nallocs=%d granules=%x", p.procedure.name, size, p.arena_top, p.frame_used, len(p.m.e.code), p.arena_depth, p.arena_nallocs, p.arena_granules)
 		}
 		p.arena_perm_bytes += align8(size)
 	}
@@ -1534,9 +1564,45 @@ ensure_aggregate_loadable :: proc(p: ^Proc_Builder, size: int) {
 	}
 	e := &p.m.e
 	temp_off := alloc_temp(p, size)
-	lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
-	emit_copy_bytes(e, size)
+	emit_copy_bytes_to(e, size, .RBP, -i32(temp_off))
 	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+}
+
+// Copy `size` bytes from [RAX] to [base + disp]. Same as
+// emit_copy_bytes with the destination address given directly: callers that
+// would otherwise `lea` the slot into a register avoid both the lea and the
+// arena pin it causes (the slot's address never escapes).
+@(private)
+emit_copy_bytes_to :: proc(e: ^Emitter, size: int, base: Reg, disp: i32) {
+	if size >= 48 {
+		push_r64(e, .RSI)
+		push_r64(e, .RDI)
+		push_r64(e, .RCX)
+		mov_r64_r64(e, .RSI, .RAX)
+		lea_r64_m64(e, .RDI, base, disp)
+		mov_r32_imm32(e, .RCX, u32(size))
+		append(&e.code, 0xF3, 0xA4) // rep movsb
+		pop_r64(e, .RCX)
+		pop_r64(e, .RDI)
+		pop_r64(e, .RSI)
+		return
+	}
+	off := 0
+	for off + 16 <= size {
+		movups_xmm_m128(e, .XMM15, .RAX, i32(off))
+		movups_m128_xmm(e, base, disp + i32(off), .XMM15)
+		off += 16
+	}
+	for off + 8 <= size {
+		mov_r64_m64(e, .R8, .RAX, i32(off))
+		mov_m64_r64(e, base, disp + i32(off), .R8)
+		off += 8
+	}
+	for off < size {
+		movzx_r32_m8(e, .R8, .RAX, i32(off))
+		mov_m8_r64(e, base, disp + i32(off), .R8)
+		off += 1
+	}
 }
 
 // Copy `size` bytes from [RAX] to [RCX]. Small copies are unrolled; a large
@@ -1639,6 +1705,25 @@ emit_zero_bytes_at_rbp :: proc(p: ^Proc_Builder, disp: i32, size: int) {
 		return
 	}
 	e := &p.m.e
+	// Long zero fills (large zero-initialized locals) as a string store: the
+	// per-word stores cost 4-7 bytes each, the rep sequence ~20 for any size.
+	// RDI/RCX are borrowed and restored; RAX is the caller-visible scratch.
+	if size >= 32 {
+		push_r64(e, .RDI)
+		push_r64(e, .RCX)
+		lea_r64_m64(e, .RDI, .RBP, disp)
+		xor_r32_r32(e, .RAX, .RAX)
+		mov_r32_imm32(e, .RCX, u32(size / 8))
+		append(&e.code, 0xFC)         // cld
+		append(&e.code, 0xF3, 0x48, 0xAB) // rep stosq
+		if size % 8 != 0 {
+			mov_r32_imm32(e, .RCX, u32(size % 8))
+			append(&e.code, 0xF3, 0xAA) // rep stosb
+		}
+		pop_r64(e, .RCX)
+		pop_r64(e, .RDI)
+		return
+	}
 	xor_r32_r32(e, .RAX, .RAX)
 	off := 0
 	for off + 8 <= size {
@@ -1679,8 +1764,7 @@ emit_store_value_at_rbp :: proc(p: ^Proc_Builder, type_id: types.ID, disp: i32) 
 		return
 	}
 	if is_aggregate_type(p, type_id) {
-		lea_r64_m64(e, .RCX, .RBP, disp)
-		emit_copy_bytes(e, types.size_of(&p.m.program.types, type_id))
+		emit_copy_bytes_to(e, types.size_of(&p.m.program.types, type_id), .RBP, disp)
 		return
 	}
 	kind := types.kind_of(&p.m.program.types, type_id)
@@ -2904,6 +2988,10 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	defer delete(pushed_arg)
 	pushed_regs := make([dynamic]Reg, 0, len(args))
 	defer delete(pushed_regs)
+	// One-word GP arguments that are simple leaves: loaded straight into their
+	// argument register after the staging pops instead of mov+push+pop.
+	simple_args := make([dynamic]Simple_Arg, 0, len(args))
+	defer delete(simple_args)
 	eval_slots := make([dynamic]int, 0, len(args))
 	defer delete(eval_slots)
 	if call_expr.arg_order != nil {
@@ -2925,6 +3013,49 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			append(&eval_slots, i_es)
 		}
 	}
+	// A one-word GP argument that is a simple leaf can be loaded straight into
+	// its argument register after the staged pops: no mov+push+pop. That is
+	// only sound when no later-evaluated argument can have a side effect
+	// (a call could change the leaf's storage before the deferred load).
+	simple_slot := make([]bool, len(args))
+	defer delete(simple_slot)
+	if push_stage {
+		for si in 0 ..< len(args) {
+			arg_s := args[si]
+			if promoted_f32[si] || arg_s.kind == .Multi_Result {
+				continue
+			}
+			spread_here := false
+			for later_sp in args[si+1:] {
+				if later_sp.kind == .Multi_Result && later_sp.left == arg_s {
+					spread_here = true
+					break
+				}
+			}
+			if spread_here {
+				continue
+			}
+			loc_s := layout.locations[si]
+			if !(loc_s.kind == .Register && !loc_s.float_reg && loc_s.words == 1 && !loc_s.word_is_float[0] && loc_s.word_reg[0] >= 0) {
+				continue
+			}
+			if simple_operand_supported(p, arg_s) {
+				simple_slot[si] = true
+			}
+		}
+	}
+	tail_simple := make([]bool, len(eval_slots))
+	defer delete(tail_simple)
+	{
+		all_simple := true
+		for k := len(eval_slots) - 1; k >= 0; k -= 1 {
+			if !simple_slot[eval_slots[k]] {
+				all_simple = false
+			}
+			tail_simple[k] = all_simple
+		}
+	}
+	slot_ordinal := 0
 	for i in eval_slots {
 		arg := args[i]
 		arg_kind := types.kind_of(tt, arg.type)
@@ -2941,6 +3072,20 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 					break
 				}
 			}
+		}
+		// A one-word GP argument that is a simple leaf is loaded straight into
+		// its argument register after the staged pops: no mov+push+pop.
+		simple_reg := Reg(0)
+		defer_simple := false
+		if simple_slot[i] && tail_simple[slot_ordinal] {
+			defer_simple = true
+			simple_reg = ARG_REGS[layout.locations[i].word_reg[0]]
+		}
+		slot_ordinal += 1
+		if defer_simple {
+			pushed_arg[i] = true
+			append(&simple_args, Simple_Arg{expr = arg, reg = simple_reg})
+			continue
 		}
 		if spread_call_sp != nil {
 			emit_multi_result_slot(p, spread_call_sp, spread_idx_sp)
@@ -3001,8 +3146,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Map || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 || arg_kind == .Soa || arg_kind == .Matrix || (arg_kind == .Bit_Set && size > 16) {
 			temp := alloc_temp_aligned(p, size, types.align_of(tt, arg.type))
 			stage_offsets[i] = temp
-			lea_r64_m64(e, .RCX, .RBP, -i32(temp))
-			emit_copy_bytes(e, size)
+			emit_copy_bytes_to(e, size, .RBP, -i32(temp))
 		} else if push_stage && layout.locations[i].kind == .Register && !layout.locations[i].float_reg && layout.locations[i].words == 1 && !layout.locations[i].word_is_float[0] && layout.locations[i].word_reg[0] >= 0 {
 			// One-word GP argument: straight to the machine stack, popped
 			// into its register below.
@@ -3019,6 +3163,11 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	// registers (restores RSP before any outgoing-area arithmetic).
 	for k := len(pushed_regs) - 1; k >= 0; k -= 1 {
 		pop_reg(p, pushed_regs[k])
+	}
+	for s in simple_args {
+		if !emit_simple_operand_to_reg(p, s.expr, s.reg) {
+			assert(false, "simple operand became unsupported")
+		}
 	}
 
 	// Compiler builtins with a stub proc: lower to the real instruction here,
@@ -3347,8 +3496,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 				sz_dp := types.size_of(tt, ret_type)
 				if sz_dp < 1 { sz_dp = 1 }
 				stage_dp := alloc_temp(p, sz_dp)
-				lea_r64_m64(e, .RCX, .RBP, -i32(stage_dp))
-				emit_copy_bytes(e, sz_dp)
+				emit_copy_bytes_to(e, sz_dp, .RBP, -i32(stage_dp))
 				append_deferred_output_call(p, callee_proc, stage_dp, stage_offsets[:], false)
 			}
 		}
@@ -3612,27 +3760,23 @@ zero_bounds_location :: proc(p: ^Proc_Builder) {
 // through the runtime, as the reference compiler does.
 @(private)
 emit_bounds_fail_index :: proc(p: ^Proc_Builder) {
-	if p.no_bounds_check {
-		return
-	}
-	e := &p.m.e
-	_, _, _, v0, v1, _ := ensure_bounds_temps(p)
-	mov_m64_r64(e, .RBP, -i32(v0), .RAX)
-	mov_m64_r64(e, .RBP, -i32(v1), .RCX)
-	emit_bounds_fail_index_temps(p, v0, v1)
+	emit_bounds_fail_index_reg(p, .RAX)
 }
 
+// emit_bounds_fail_index_reg is emit_bounds_fail_index with the index in
+// `idx_reg` (count stays in RCX), so a check that already holds the index in a
+// register stores it straight into the shared slots.
 @(private)
-emit_bounds_fail_index_temps :: proc(p: ^Proc_Builder, idx_temp, cnt_temp: int) {
+emit_bounds_fail_index_reg :: proc(p: ^Proc_Builder, idx_reg: Reg) {
 	if p.no_bounds_check {
 		return
 	}
 	e := &p.m.e
 	_, _, _, v0, v1, _ := ensure_bounds_temps(p)
-	mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
-	mov_m64_r64(e, .RBP, -i32(v0), .RAX)
-	mov_r64_m64(e, .RAX, .RBP, -i32(cnt_temp))
-	mov_m64_r64(e, .RBP, -i32(v1), .RAX)
+	mov_m64_r64(e, .RBP, -i32(v0), idx_reg)
+	mov_m64_r64(e, .RBP, -i32(v1), .RCX)
+	// The stub reads index/count back from the slots: no need to round-trip
+	// them through RAX/RCX here (the old load-back pair was dead).
 	if p.bounds_stubs[0] < 0 {
 		p.bounds_stubs[0] = new_label(p)
 	}
@@ -3795,6 +3939,17 @@ emit_bounds_fail_slice :: proc(p: ^Proc_Builder, lo_temp, hi_temp, len_temp: int
 	mov_m64_r64(e, .RBP, -i32(v1), .RAX)
 	mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
 	mov_m64_r64(e, .RBP, -i32(v2), .RAX)
+	emit_bounds_fail_slice_direct(p)
+}
+
+// emit_bounds_fail_slice_direct jumps to the slice failure stub when the
+// lo/hi/len slots were just stored: the stub reads them back itself, so the
+// load/store round trip above would be dead.
+@(private)
+emit_bounds_fail_slice_direct :: proc(p: ^Proc_Builder) {
+	if p.no_bounds_check {
+		return
+	}
 	if p.bounds_stubs[1] < 0 {
 		p.bounds_stubs[1] = new_label(p)
 	}
@@ -5502,8 +5657,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 						if lo_g3 - leaf_g3.elem_offset != 0 {
 							add_r64_imm32(e, .RAX, u32(lo_g3 - leaf_g3.elem_offset))
 						}
-						lea_r64_m64(e, .RCX, .RBP, -i32(temp_sp) + i32(lo_g3 - total_off_f))
-						emit_copy_bytes(e, hi_g3 - lo_g3)
+						emit_copy_bytes_to(e, hi_g3 - lo_g3, .RBP, -i32(temp_sp) + i32(lo_g3 - total_off_f))
 					}
 					lea_r64_m64(e, .RAX, .RBP, -i32(temp_sp))
 					delete(leaves_sp)
@@ -5571,8 +5725,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 							}
 							fsz_g2 := types.size_of(&p.m.program.types, leaf_g2.type)
 							emit_soa_col_addr(p, base_slot_f, idx_slot_f, soa_id_f, li_g2)
-							lea_r64_m64(e, .RCX, .RBP, -i32(temp_f) + i32(leaf_g2.elem_offset - total_off_f))
-							emit_copy_bytes(e, fsz_g2)
+							emit_copy_bytes_to(e, fsz_g2, .RBP, -i32(temp_f) + i32(leaf_g2.elem_offset - total_off_f))
 						}
 						lea_r64_m64(e, .RAX, .RBP, -i32(temp_f))
 						delete(leaves_f)
@@ -5920,28 +6073,29 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					skip_low = true
 				}
 			}
+			// Both range checks fail through one staging block: it stores
+			// index/count into the shared bounds slots and jumps to the
+			// procedure's failure stub, so the low check just jumps to it.
+			stage := new_label(p)
+			ok_high := new_label(p)
 			if !skip_low {
 				ok_low := new_label(p)
 				test_r64_r64(e, idx_reg, idx_reg)
 				emit_jcc(p, .GE, ok_low)
-				if idx_reg != .RAX && !p.no_bounds_check {
-					// The failure report reads index/count from RAX/RCX; the
-					// base pointer in RAX is dead once it never returns.
-					mov_r64_r64(e, .RAX, idx_reg)
+				if !p.no_bounds_check {
+					emit_jmp(p, stage)
 				}
-				emit_bounds_fail_index(p)
 				bind_label(p, ok_low)
 			}
-			ok_high := new_label(p)
 			cmp_r64_r64(e, idx_reg, .RCX)
 			// With the low check skipped the index is known non-negative,
 			// so the high check is unsigned (a signed compare would pass a
 			// huge unsigned index as if it were negative).
 			emit_jcc(p, .B if skip_low else .L, ok_high)
-			if idx_reg != .RAX && !p.no_bounds_check {
-				mov_r64_r64(e, .RAX, idx_reg)
+			if !p.no_bounds_check {
+				bind_label(p, stage)
+				emit_bounds_fail_index_reg(p, idx_reg)
 			}
-			emit_bounds_fail_index(p)
 			bind_label(p, ok_high)
 		}
 
@@ -6439,8 +6593,7 @@ emit_soa_gather_slots :: proc(p: ^Proc_Builder, base_slot: int, idx_slot: int, s
 	for leaf_g, li_g in leaves_g {
 		fsz := types.size_of(tt, leaf_g.type)
 		emit_soa_col_addr(p, base_slot, idx_slot, soa_id, li_g)
-		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off) + i32(leaf_g.elem_offset))
-		emit_copy_bytes(e, fsz)
+		emit_copy_bytes_to(e, fsz, .RBP, -i32(temp_off) + i32(leaf_g.elem_offset))
 	}
 	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 }
@@ -7280,7 +7433,7 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_m64_r64(e, .RBP, -i32(v0), .RCX)
 			mov_m64_r64(e, .RBP, -i32(v1), .RAX)
 			mov_m64_r64(e, .RBP, -i32(v2), .R10)
-			emit_bounds_fail_slice(p, v0, v1, v2)
+			emit_bounds_fail_slice_direct(p)
 		}
 		bind_label(p, ok_high)
 
@@ -7293,7 +7446,7 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_m64_r64(e, .RBP, -i32(v0), .RCX)
 			mov_m64_r64(e, .RBP, -i32(v1), .RAX)
 			mov_m64_r64(e, .RBP, -i32(v2), .R10)
-			emit_bounds_fail_slice(p, v0, v1, v2)
+			emit_bounds_fail_slice_direct(p)
 		}
 		bind_label(p, ok_low)
 		ok_order := new_label(p)
@@ -7304,7 +7457,7 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_m64_r64(e, .RBP, -i32(v0), .RCX)
 			mov_m64_r64(e, .RBP, -i32(v1), .RAX)
 			mov_m64_r64(e, .RBP, -i32(v2), .R10)
-			emit_bounds_fail_slice(p, v0, v1, v2)
+			emit_bounds_fail_slice_direct(p)
 		}
 		bind_label(p, ok_order)
 	}
@@ -17768,6 +17921,26 @@ emit_scale_reg :: proc(p: ^Proc_Builder, reg: Reg, scale: int) {
 	}
 }
 
+// simple_operand_supported reports whether emit_simple_operand_to_reg can
+// lower `expr` (a leaf literal or a scalar local) into an arbitrary register.
+@(private)
+simple_operand_supported :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> bool {
+	tt := &p.m.program.types
+	#partial switch expr.kind {
+	case .Int_Literal:
+		return expr.int_hi == 0
+	case .Bool_Literal:
+		return true
+	case .Local:
+		kind := types.kind_of(tt, expr.type)
+		if is_aggregate_type(p, expr.type) || kind == .Bit_Set || kind == .I128 || kind == .U128 || is_float_kind(kind) {
+			return false
+		}
+		return effective_endian(tt, expr.type) != 2
+	}
+	return false
+}
+
 // emit_simple_operand_to_reg evaluates a leaf operand (a literal or a scalar
 // local) directly into `dst`, without touching RAX or the machine stack, so a
 // binary operation can read its right operand without push/evaluate/pop.
@@ -17830,6 +18003,21 @@ emit_cond_jump :: proc(p: ^Proc_Builder, target: int, jump_if_true: bool) {
 		return
 	}
 	e := &p.m.e
+	// A bool just materialized from flags (`setcc al; movzx eax, al`) and now
+	// tested is branchable on the original flags: neither instruction changes
+	// them, so drop both plus the test and branch on the condition directly.
+	if e.peep.enabled && e.peep.bool_valid && e.peep.bool_end == len(e.code) {
+		cc := e.peep.bool_cond
+		if !jump_if_true {
+			cc = invert_condition(cc)
+		}
+		resize(&e.code, e.peep.bool_start)
+		e.peep.bool_valid = false
+		e.peep.valid = false
+		e.peep.addr_valid = false
+		emit_jcc(p, cc, target)
+		return
+	}
 	test_r64_r64(e, .RAX, .RAX)
 	emit_jcc(p, .NE if jump_if_true else .E, target)
 }
@@ -20340,6 +20528,27 @@ case .Complex_Construct:
 		}
 		if expr.right.kind == .Int_Literal && emit_binary_const_right(p, expr, left_kind, want_flags) {
 			break
+		}
+		// `x == nil` / `x != nil` on a single-word pointer-like value: test it
+		// directly instead of staging a zero through the operand machinery.
+		if (expr.binary_op == .Eq || expr.binary_op == .Ne) && (expr.left.kind == .Nil_Literal || expr.right.kind == .Nil_Literal) {
+			non_nil := expr.left
+			if expr.left.kind == .Nil_Literal && expr.right.kind != .Nil_Literal {
+				non_nil = expr.right
+			}
+			nk := types.kind_of(&p.m.program.types, non_nil.type)
+			if nk == .Pointer || nk == .Multi_Pointer || nk == .Procedure || nk == .Rawptr || nk == .CString {
+				emit_expr(p, non_nil)
+				test_r64_r64(e, .RAX, .RAX)
+				cond := Condition.E if expr.binary_op == .Eq else Condition.NE
+				if want_flags {
+					p.pending_cc = cond
+					p.pending_cc_valid = true
+				} else {
+					emit_bool_from_flags(e, cond)
+				}
+				break
+			}
 		}
 		switch expr.binary_op {
 		case .Min, .Max:
@@ -23145,6 +23354,8 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					continue
 				}
 				for value in c.values {
+					vmark := arena_scope_mark(p)
+					defer arena_scope_release(p, vmark)
 					if tag_kind == .Union {
 						emit_union_case_compare(p, tag_disp, tag.type, value, body_labels[i])
 						continue
@@ -23286,6 +23497,8 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					continue
 				}
 				for value in c.values {
+					vmark := arena_scope_mark(p)
+					defer arena_scope_release(p, vmark)
 					emit_expr(p, value)
 					test_r64_r64(e, .RAX, .RAX)
 					emit_jcc(p, .NE, body_labels[i])
@@ -24262,7 +24475,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		for w in pb.m.e.arena_pins {
 			pinned += int(bits.count_ones(w))
 		}
-		fmt.eprintfln("frame: %s locals=%d total=%d arena_peak=%d pins=%d perm=%d", pd.name, frame_used, pb.frame_used, pb.arena_peak, pinned, pb.arena_perm_bytes)
+		fmt.eprintfln("frame: %s locals=%d total=%d arena_peak=%d pins=%d perm=%d granules=%d", pd.name, frame_used, pb.frame_used, pb.arena_peak, pinned, pb.arena_perm_bytes, bits.count_ones(pb.arena_granules))
 	}
 	// Patch the prologue frame reservation now that aggregate temps are known.
 	// A realigned frame pointer sits below the original one, so the reservation
