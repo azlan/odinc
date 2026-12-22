@@ -1371,7 +1371,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 	preload_computed := false
 	session_gate := cache_on && !entry.is_dir && backend == .Direct && session_persist_enabled()
 	if session_gate && !strings.contains(text, "#load") {
-		slot := session_slot_key(compiler_fingerprint(), abs_src, test_mode)
+		slot := session_slot_key(compiler_fingerprint(), abs_src, test_mode, src_path)
 		probe_path := session_persist_path(slot)
 		probe_kind, stored_preload := session_persist_probe(probe_path, slot)
 		delete(probe_path)
@@ -1768,7 +1768,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		if new_ast != nil {
 			skel_now := fp_with_flattened_loads(hash_file_skeleton(new_ast, main_counts_before), ast_file)
 			t_sl0 := time.tick_now()
-			session_entry = session_persist_load(abs_src, cc.compiler_fp, test_mode, loaded.imports_fp, skel_now, main_counts_before.procs, &loaded, ast_file)
+			session_entry = session_persist_load(abs_src, cc.compiler_fp, test_mode, loaded.imports_fp, skel_now, main_counts_before.procs, &loaded, ast_file, src_path)
 			if show_timings {
 				fmt.eprintfln("timings: session entry load %.1f ms", time.duration_milliseconds(time.tick_diff(t_sl0, time.tick_now())))
 			}
@@ -1783,7 +1783,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 				// Baselines come from the main-only parse above, exactly like
 				// a daemon request (the session's own AST is the flattened
 				// program, which package loading const-folded differently).
-				incremental_finalize_baseline(inc_state, new_ast, main_counts_before, loaded.imports_fp, emit_identity_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src, &loaded, text)
+				incremental_finalize_baseline(inc_state, new_ast, main_counts_before, loaded.imports_fp, emit_identity_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src, &loaded, text, nil, src_path)
 				inc_state.skel_hash = fp_with_flattened_loads(inc_state.skel_hash, ast_file)
 				inc_state.skel_base_hash = fp_with_flattened_loads(inc_state.skel_base_hash, ast_file)
 				copy(inc_state.body_hashes, session_entry.body_hashes)
@@ -1955,11 +1955,11 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 			main_file_text = entry.files[0].text
 		}
 		if bf := parse_main_baseline_file(inc_state, main_path, main_file_text, main_path, &diags); bf != nil {
-			incremental_finalize_baseline(inc_state, bf, main_counts_before, loaded.imports_fp, emit_identity_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src, &loaded, main_file_text, &entry)
+			incremental_finalize_baseline(inc_state, bf, main_counts_before, loaded.imports_fp, emit_identity_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src, &loaded, main_file_text, &entry, src_path)
 			inc_state.skel_hash = fp_with_flattened_loads(inc_state.skel_hash, ast_file)
 			inc_state.skel_base_hash = fp_with_flattened_loads(inc_state.skel_base_hash, ast_file)
 		} else {
-			incremental_finalize_baseline(inc_state, ast_file, main_counts_before, loaded.imports_fp, emit_identity_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src, &loaded, main_file_text, &entry)
+			incremental_finalize_baseline(inc_state, ast_file, main_counts_before, loaded.imports_fp, emit_identity_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src, &loaded, main_file_text, &entry, src_path)
 			if entry.is_dir {
 				// The main-edit baseline could not be built from entry file 0
 				// alone; the daemon must not serve this program.
@@ -2102,7 +2102,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 			memo_s = proc_hash_memo_init(&inc_state.session.program)
 			fresh_memo = true
 		}
-		if session_persist_save(&inc_state.session, ast_file, main_counts_before, inc_state.body_hashes, loaded.imports_fp, cc.compiler_fp, inc_state.skel_hash, test_mode, abs_src, &memo_s, preload_fp, preload_ok, &loaded) {
+		if session_persist_save(&inc_state.session, ast_file, main_counts_before, inc_state.body_hashes, loaded.imports_fp, cc.compiler_fp, inc_state.skel_hash, test_mode, abs_src, &memo_s, preload_fp, preload_ok, &loaded, src_path) {
 			session_persist_trim()
 		}
 		if fresh_memo {

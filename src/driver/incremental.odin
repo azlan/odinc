@@ -132,6 +132,11 @@ Incremental_State :: struct {
 	entry_dep_count: int,
 	entry_dir:       string,
 	entry_file_names: []string,
+	// The entry spelling the baseline client used (src_path as given). A
+	// request may only be served when it spells the entry the same way: the
+	// retained procedures embed the spelling in their locations, so a
+	// different spelling needs a fresh full build.
+	entry_display:   string,
 	// A directory entry's baseline could not be captured (or its main-file
 	// parse failed): the daemon must never serve it, since an entry file
 	// outside the baseline would go unnoticed.
@@ -1707,7 +1712,7 @@ plan_const_edits :: proc(state: ^Incremental_State, new_ast: ^ast.File) -> (affe
 }
 
 // Prepares baseline hashes and metadata in state after a full build.
-incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File, counts: Main_Counts, imports_fp, identity_fp: packages.Fingerprint, compiler_fp: packages.Fingerprint, manifest_paths: packages.Manifest_Paths, test_mode: bool, cache_dir_path, abs_src: string, loaded: ^packages.Loaded = nil, main_text: string = "", entry: ^Entry = nil) {
+incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File, counts: Main_Counts, imports_fp, identity_fp: packages.Fingerprint, compiler_fp: packages.Fingerprint, manifest_paths: packages.Manifest_Paths, test_mode: bool, cache_dir_path, abs_src: string, loaded: ^packages.Loaded = nil, main_text: string = "", entry: ^Entry = nil, display_src: string = "") {
 	state.main_counts = counts
 	state.skel_hash = hash_file_skeleton(file, counts)
 	state.skel_base_hash = hash_file_skeleton_base(file, counts)
@@ -1721,6 +1726,7 @@ incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File
 	state.manifest_paths = manifest_paths
 	state.test_mode = test_mode
 	state.main_abs = abs_src
+	state.entry_display = display_src
 	// A directory entry's main-edit path handles entry file 0 only (the rest
 	// are dep_files records); the socket stays keyed by the directory.
 	if entry != nil && entry.is_dir && len(entry.files) > 0 {
@@ -4618,6 +4624,13 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	out_path := string(out_buf)
 	show_timings := (flags & 2) != 0
 	inc_debug_log("request %s", src_req)
+	// The session embeds the entry spelling in every retained location, so a
+	// client spelling the same entry differently cannot be served from it: a
+	// full build (which respawns the daemon under the new spelling) is the
+	// only way to keep the emitted Source_Code_Location data consistent.
+	if !state.entry_is_dir && state.entry_display != "" && src_req != state.entry_display {
+		return incremental_fallback_reply(fd, state, "entry spelling changed")
+	}
 	inc_mem_log("req-start", state)
 	t_split0 := time.tick_now()
 
@@ -4834,7 +4847,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		// a daemon restart is then warm. Saved after the reply, like the emission
 		// entry; the entry is re-validated on load, so a stale one is only a miss.
 		if session_persist_enabled() && !state.session_save_disabled && !state.entry_is_dir {
-			if session_persist_save(&state.session, state.session.file, state.main_counts, state.body_hashes, state.imports_fp, state.compiler_fp, state.skel_hash, state.test_mode, state.main_abs, &memo, state.preload_fp, state.preload_ok) {
+			if session_persist_save(&state.session, state.session.file, state.main_counts, state.body_hashes, state.imports_fp, state.compiler_fp, state.skel_hash, state.test_mode, state.main_abs, &memo, state.preload_fp, state.preload_ok, nil, state.entry_display) {
 				session_persist_trim()
 			}
 		}

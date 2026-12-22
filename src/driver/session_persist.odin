@@ -146,15 +146,20 @@ session_persist_debug :: proc() -> bool {
 	return ok && v != "" && v != "0"
 }
 
-// session_slot_key identifies the (compiler, main file, test mode) entry a
-// build may resume from.
-session_slot_key :: proc(compiler_fp: packages.Fingerprint, abs_src: string, test_mode: bool) -> packages.Fingerprint {
+// session_slot_key identifies the (compiler, main file, test mode, entry
+// spelling) entry a build may resume from. The spelling is part of the
+// identity: the entry path as given ends up in diagnostics and in emitted
+// Source_Code_Location data, so a session saved under one spelling must not
+// be resumed by a build spelling the same file differently (its retained
+// procedures would keep the old spelling).
+session_slot_key :: proc(compiler_fp: packages.Fingerprint, abs_src: string, test_mode: bool, display: string = "") -> packages.Fingerprint {
 	fp := compiler_fp
-	packages.fingerprint_add_string(&fp, "odinc-session-slot-v1")
+	packages.fingerprint_add_string(&fp, "odinc-session-slot-v2")
 	packages.fingerprint_add_string(&fp, abs_src)
 	flag: [1]u8
 	flag[0] = 1 if test_mode else 0
 	packages.fingerprint_add_bytes(&fp, flag[:])
+	packages.fingerprint_add_string(&fp, display)
 	return fp
 }
 
@@ -399,10 +404,10 @@ session_persist_destroy :: proc(s: ^Session_Persist) {
 // only (accepted, with the edited files recorded in dirty_files). `exclude` is
 // the entry file path (covered by the skeleton hash, not by the package
 // records) and `file` the flattened AST the source-id body ranges come from.
-session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint, test_mode: bool, imports_fp: packages.Fingerprint, skel_hash: packages.Fingerprint, main_proc_count: int, loaded: ^packages.Loaded = nil, file: ^ast.File = nil) -> Session_Persist {
+session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint, test_mode: bool, imports_fp: packages.Fingerprint, skel_hash: packages.Fingerprint, main_proc_count: int, loaded: ^packages.Loaded = nil, file: ^ast.File = nil, display: string = "") -> Session_Persist {
 	e: Session_Persist
 	e.debug = session_persist_debug()
-	slot := session_slot_key(compiler_fp, abs_src, test_mode)
+	slot := session_slot_key(compiler_fp, abs_src, test_mode, display)
 	path := session_persist_path(slot)
 	defer delete(path)
 	// The entry is only ever read: map it and let the payload reader point
@@ -829,7 +834,7 @@ pkg_identity_range :: proc(user: rawptr, worker: int, lo: int, hi: int) {
 // `loaded` is the package graph of a driver build: it supplies the per-package
 // identity records. The daemon passes nil and keeps the previous records when
 // they describe the same imported graph.
-session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Main_Counts, body_hashes: []packages.Fingerprint, imports_fp: packages.Fingerprint, compiler_fp: packages.Fingerprint, skel_hash: packages.Fingerprint, test_mode: bool, abs_src: string, memo: ^Proc_Hash_Memo, preload_fp: packages.Fingerprint, preload_ok: bool, loaded: ^packages.Loaded = nil) -> bool {
+session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Main_Counts, body_hashes: []packages.Fingerprint, imports_fp: packages.Fingerprint, compiler_fp: packages.Fingerprint, skel_hash: packages.Fingerprint, test_mode: bool, abs_src: string, memo: ^Proc_Hash_Memo, preload_fp: packages.Fingerprint, preload_ok: bool, loaded: ^packages.Loaded = nil, display: string = "") -> bool {
 	if !session_persist_enabled() || session == nil || file == nil {
 		return false
 	}
@@ -849,7 +854,7 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 		checked.serialize_debug = false
 	}
 	t0 := time.tick_now()
-	slot := session_slot_key(compiler_fp, abs_src, test_mode)
+	slot := session_slot_key(compiler_fp, abs_src, test_mode, display)
 	// Dirty-only delta: when a previous entry exists for this slot, copy
 	// unchanged procedure records byte-for-byte from its payload. Change
 	// detection is the same per-procedure content hash the entry itself is
