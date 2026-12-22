@@ -121,6 +121,18 @@ corrupt or truncated entry fails a bounds-checked read and falls back to a
 full check. Atomic save (temp file + rename) means a kill mid-save can only
 lose the new entry, never corrupt the old one.
 
+A main-file edit that adds one plain top-level procedure is applied the same
+way (docs/incremental_plan.md M8.231): the procedure is spliced into the
+restored AST, checked on its own (`sema.session_add_proc`), and its checked
+record is rolled back - `proc_index_of_apd` stores `-1` for it - so the
+restored program is the entry's own. The entry round-trips this state: its
+header's main procedure count is the current file's, its identity block has
+one body hash per main procedure, and its program shape counts describe the
+checked program (one fewer than the main procedure count is legal, exactly
+like a pruned session's unmapped procedures). A later edit of the added
+procedure re-checks it afresh; if it becomes reachable, the recheck cannot
+resolve it and the build falls back.
+
 ## 4. Type-table identity import
 
 Checked trees store type IDs from the table they were checked against, so

@@ -13,6 +13,7 @@ medians, private caches, `-show-timings`).
 | one-proc code edit, fresh process | ~422 ms (was 496) |
 | one-proc code edit, daemon | 38-46 ms (file/dir entries) |
 | one-proc code edit, fresh process | 496 ms |
+| add/remove a plain proc, daemon | ~100 ms OLS (was a full rebuild, M8.231) |
 | cold build | ~1.1 s (was ~1.4-1.9) |
 | session import | 236 ms (was 595) |
 | link | 16 ms fresh / 2 ms daemon-patched |
@@ -164,6 +165,141 @@ wipe, grace window, budget order, lock handling); e2e
 `incremental_cache_gc_opt_out`; the full e2e suite stays green (1497 cases),
 as do the driver unit tests, `tools/incr_diff.py` stdlib suites (byte-exact)
 and an OLS build+run.
+
+## M8.231 (tentative) - structural edits: a procedure addition or removal resumes
+
+Status: implemented for plain top-level procedure additions and for removals
+of procedures the session never checked. Signature changes, imports and
+globals still fall back (below).
+
+### The fallback reasons, per action
+
+`incremental_apply_body_edits` (the shared main-edit path of the daemon and of
+the on-disk session resume) requires identical declaration counts and an
+identical skeleton except constant values. A structural edit breaks one of
+them, so it fell back to a full check:
+
+| action | where it was rejected |
+| --- | --- |
+| add/remove a procedure | `counts_equal` (proc count) |
+| add a global | `counts_equal` (global count) |
+| add an import | `counts_equal` (import count); the rewrite also needs the package loaded |
+| change a signature | skeleton base hash (`hash_file_skeleton_base`) |
+| change a constant | resumes (const plan), bst's falls back when the const is generic-reachable |
+
+The on-disk session entry is also gated before loading for structural edits:
+`preload_skeleton_fp_of` (main-only parse) hashes the declarations, so the
+entry is not even a candidate (`session_structural_edit_prunes`).
+
+### Design
+
+- **Alignment** (`incremental_try_added_proc` /
+  `incremental_try_removed_proc`): old and new main-file procedures are
+  matched by declaration skeleton (`hash_proc_skeleton`: name and signature,
+  no positions, no body). Exactly one procedure may be unmatched and every
+  other one must match exactly once; all remaining bodies must be unchanged
+  (a simultaneous body edit could make the added procedure reachable, and a
+  reachable one would be emitted into the previous layout instead of a full
+  build's).
+- **Skeleton identity**: with the added/removed procedure put back, the file
+  skeleton must equal the session's (`hash_file_skeleton` over a temporary
+  file), so every other declaration and constant value is unchanged. The
+  added or removed procedure must not carry `#load` (the flattened load
+  fingerprint is cached).
+- **Plain procedures only** (`incremental_plain_proc_guard`): top-level,
+  non-generic, with no attribute whose registration lives in the full
+  pipeline (`@(test)`, `@(init)`, `@(export)`, foreign, `when`, `@(disabled)`,
+  `@(link_name)`, asm, deferred procs, atomic attributes).
+- **The splice**: the procedure is inserted/removed in the flattened AST
+  (the main file's procedures are its prefix), and the parallel tables shift
+  with it: `proc_index_of_apd` (`-1` for a never-checked procedure), the
+  per-procedure body hashes, and every dependency file's procedure range
+  (`incremental_reindex_dep_ranges`, the same source-id grouping
+  `incremental_capture_dep_files` builds). The skeleton hashes are recomputed
+  and the cached load-gate verdicts invalidated.
+- **The check** (`sema.session_add_proc`): the new procedure's signature is
+  resolved against the session's type tables (the declaration pass of a
+  top-level procedure without nested scope), a checked record is appended,
+  and `recheck_session_procs` checks its body. Afterwards the record is
+  destroyed and the program's name indexes are rebuilt, so `program` (and the
+  emission cache captured from it) is exactly the previous one: the request
+  is a pure emission replay. The procedure stays in the AST as a checked-clean
+  but un-charted entry; a later body edit of it is checked afresh the same
+  way, and if something makes it reachable (a caller edit) the recheck cannot
+  resolve it and the request falls back.
+- **Removal**: only a procedure with no checked record can be dropped (one
+  added this way, or pruned by the session's load), and its name must not
+  belong to another checked procedure or group. Nothing is checked - the
+  program is untouched.
+- **Any doubt falls back**: an attribute, a generic, a new type in the
+  signature or body (the type table must not grow: its fingerprint is part of
+  the emission cache identity), a new global/template/instantiation/group, a
+  `#load`, an error in the new procedure (the full check reports the
+  diagnostics), or a simultaneous body edit.
+
+### Measurements
+
+`tools/incr_stream.py`, 5 interleaved rounds, medians, default cache; hello
+and bst:
+
+| step | hello before | hello after | bst before | bst after |
+| --- | ---: | ---: | ---: | ---: |
+| add dead proc | 355.8 | **42.3** | 361.8 | **43.6** |
+| edit it | 44.4 | **23.4** | 42.4 | **23.7** |
+| edit it again | 24.1 | **11.2** | 24.2 | **11.9** |
+| remove it | 356.7 | **11.3** | 382.1 | **11.8** |
+| signature edit | 309.0 | 310.7 | 322.1 | 306.8 |
+| add proc + call it | 365.9 | 366.8 | 367.5 | 359.9 |
+| remove called proc | 347.9 | 355.5 | 367.8 | 381.6 |
+| add import | 346.9 | 337.6 | 353.7 | 347.3 |
+
+OLS (`src/main.odin -file`, a private cache, a daemon seeded per round, the
+same stream: add a dead helper, edit it, add an import, change its signature,
+add a global, remove it), 5 rounds, medians; the full-check rows are noisy
+because the machine is shared:
+
+| step | before ms | after ms |
+| --- | ---: | ---: |
+| seed (cold build) | 1743.3 | 1766.7 |
+| add proc | 1907.2 | **100.2** (daemon) |
+| edit it | 108.8 | **59.1** (daemon) |
+| add import | 1971.8 | 1866.3 (fallback) |
+| signature edit | 2213.8 | 1719.5 (fallback) |
+| add global | 1827.9 | 1716.5 (fallback) |
+| remove proc | 1807.9 | 1897.7 (fallback: a daemon respawned by an earlier fallback had checked it) |
+
+The added-procedure request on OLS is 99 ms: 22 ms re-parse+rewrite of the
+main file, the rest the session's per-request indexes, the body check and the
+emission replay.
+
+### Why the rest still falls back
+
+- **Signature change**: the checked record's locals/returns are baked into
+  every caller's checked tree, so the procedure and every caller would have
+  to be re-checked, and re-emitting them into the previous layout is not
+  byte-identical to a full build.
+- **Import addition**: the new package must be loaded, flattened and
+  rewritten into the session's package tables; the daemon has no loader.
+- **Global addition**: globals are emitted unconditionally, so the data
+  layout (and the emission cache identity) change; a resumed global would
+  have to be placed exactly where a full build places it.
+- **Removing a checked procedure**: the checked program would have to be
+  renumbered.
+- **Adding a procedure and calling it in the same edit**: the caller's body
+  changes, which the alignment refuses (see above); a later call edit also
+  falls back because the added procedure has no checked record to resolve
+  against.
+
+### Verification
+
+- E2E (`tests/e2e.sh`): `incremental_add_proc_resumes` - a dead helper added
+  to the main file is served by the daemon (no `sema` line), the binary is
+  byte-identical to an `ODINC_NO_CACHE=1` build; a body edit of it resumes
+  too; a semantic error in it still fails the build with the checker's
+  diagnostic; removing it again produces the right program.
+- Unit: `src/sema` and `src/driver` suites.
+- `tools/incr_stream.py` (hello, bst, the table above) and the OLS stream.
+- Full e2e suite.
 
 ## Guards for every step
 
