@@ -21247,6 +21247,9 @@ EOF
 	fi
 else
 	echo "FAIL build_iface_folded_alias_refuses_address_taken: initial build failed" >&2
+	fail=$((fail + 1))
+fi
+
 # A refused package-emission replay inside a pruned package must abort the
 # attempt, never emit a stub. base:runtime's procedures are all marked
 # `is_builtin_wrapper` by the package loader, and many of them have real
