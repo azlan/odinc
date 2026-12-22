@@ -3,8 +3,8 @@
 //
 // Declarations found inside procedure bodies are hoisted to file scope while
 // mangling their names, then references are rewritten. parser2 keeps them as
-// ordinary statements; this file reproduces the hoisting with the shared
-// mangling pass (mangle_nested_decls, see shared.odin).
+// ordinary statements; this file reproduces the hoisting with the
+// nested-declaration mangling pass (mangle_nested_decls, see mangle.odin).
 package parser2
 
 import "../ast"
