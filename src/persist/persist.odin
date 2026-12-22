@@ -7,6 +7,7 @@
 package persist
 
 import "core:mem"
+import "base:intrinsics"
 
 Writer :: struct {
 	buf: [dynamic]u8,
@@ -26,7 +27,7 @@ writer_bytes :: proc(w: ^Writer) -> []u8 {
 }
 
 @(private)
-w_raw :: proc(w: ^Writer, n: int) -> []u8 {
+w_raw :: #force_inline proc(w: ^Writer, n: int) -> []u8 {
 	start := len(w.buf)
 	need := start + n
 	if need > cap(w.buf) {
@@ -43,44 +44,61 @@ w_raw :: proc(w: ^Writer, n: int) -> []u8 {
 	return w.buf[start:]
 }
 
-put_u8 :: proc(w: ^Writer, v: u8) {
+// The scalar writers/readers store the wire format's little-endian values with
+// one unaligned machine access instead of a per-byte shift loop: the loops are
+// not unrolled or hoisted by the direct backend, and serialization is hot
+// enough (session save/restore) that the difference dominates the profile.
+// The byte-wise path is kept for big-endian targets.
+put_u8 :: #force_inline proc(w: ^Writer, v: u8) {
 	b := w_raw(w, 1)
 	b[0] = v
 }
 
-put_bool :: proc(w: ^Writer, v: bool) {
+put_bool :: #force_inline proc(w: ^Writer, v: bool) {
 	put_u8(w, 1 if v else 0)
 }
 
-put_u16 :: proc(w: ^Writer, v: u16) {
+put_u16 :: #force_inline proc(w: ^Writer, v: u16) {
 	b := w_raw(w, 2)
-	b[0] = u8(v)
-	b[1] = u8(v >> 8)
+	when ODIN_ENDIAN == .Little {
+		intrinsics.unaligned_store((^u16)(&b[0]), v)
+	} else {
+		b[0] = u8(v)
+		b[1] = u8(v >> 8)
+	}
 }
 
-put_u32 :: proc(w: ^Writer, v: u32) {
+put_u32 :: #force_inline proc(w: ^Writer, v: u32) {
 	b := w_raw(w, 4)
-	for i in 0 ..< 4 {
-		b[i] = u8(v >> uint(8 * i))
+	when ODIN_ENDIAN == .Little {
+		intrinsics.unaligned_store((^u32)(&b[0]), v)
+	} else {
+		for i in 0 ..< 4 {
+			b[i] = u8(v >> uint(8 * i))
+		}
 	}
 }
 
-put_u64 :: proc(w: ^Writer, v: u64) {
+put_u64 :: #force_inline proc(w: ^Writer, v: u64) {
 	b := w_raw(w, 8)
-	for i in 0 ..< 8 {
-		b[i] = u8(v >> uint(8 * i))
+	when ODIN_ENDIAN == .Little {
+		intrinsics.unaligned_store((^u64)(&b[0]), v)
+	} else {
+		for i in 0 ..< 8 {
+			b[i] = u8(v >> uint(8 * i))
+		}
 	}
 }
 
-put_i64 :: proc(w: ^Writer, v: i64) {
+put_i64 :: #force_inline proc(w: ^Writer, v: i64) {
 	put_u64(w, u64(v))
 }
 
-put_int :: proc(w: ^Writer, v: int) {
+put_int :: #force_inline proc(w: ^Writer, v: int) {
 	put_i64(w, i64(v))
 }
 
-put_f64 :: proc(w: ^Writer, v: f64) {
+put_f64 :: #force_inline proc(w: ^Writer, v: f64) {
 	put_u64(w, transmute(u64)v)
 }
 
@@ -130,7 +148,7 @@ reader_make :: proc(data: []u8) -> Reader {
 }
 
 @(private)
-r_raw :: proc(r: ^Reader, n: int) -> []u8 {
+r_raw :: #force_inline proc(r: ^Reader, n: int) -> []u8 {
 	if !r.ok || n < 0 || r.off + n > len(r.data) {
 		r.ok = false
 		return nil
@@ -140,59 +158,68 @@ r_raw :: proc(r: ^Reader, n: int) -> []u8 {
 	return s
 }
 
-get_u8 :: proc(r: ^Reader) -> u8 {
-	b := r_raw(r, 1)
-	if b == nil {
+get_u8 :: #force_inline proc(r: ^Reader) -> u8 {
+	if !r.ok || r.off >= len(r.data) {
+		r.ok = false
 		return 0
 	}
-	return b[0]
+	v := r.data[r.off]
+	r.off += 1
+	return v
 }
 
-get_bool :: proc(r: ^Reader) -> bool {
+get_bool :: #force_inline proc(r: ^Reader) -> bool {
 	return get_u8(r) != 0
 }
 
-get_u16 :: proc(r: ^Reader) -> u16 {
-	b := r_raw(r, 2)
-	if b == nil {
+get_u16 :: #force_inline proc(r: ^Reader) -> u16 {
+	if !r.ok || r.off + 2 > len(r.data) {
+		r.ok = false
 		return 0
 	}
-	return u16(b[0]) | u16(b[1]) << 8
-}
-
-get_u32 :: proc(r: ^Reader) -> u32 {
-	b := r_raw(r, 4)
-	if b == nil {
-		return 0
-	}
-	v: u32
-	for i in 0 ..< 4 {
-		v |= u32(b[i]) << uint(8 * i)
+	v := intrinsics.unaligned_load((^u16)(&r.data[r.off]))
+	r.off += 2
+	when ODIN_ENDIAN == .Big {
+		v = intrinsics.byte_swap(v)
 	}
 	return v
 }
 
-get_u64 :: proc(r: ^Reader) -> u64 {
-	b := r_raw(r, 8)
-	if b == nil {
+get_u32 :: #force_inline proc(r: ^Reader) -> u32 {
+	if !r.ok || r.off + 4 > len(r.data) {
+		r.ok = false
 		return 0
 	}
-	v: u64
-	for i in 0 ..< 8 {
-		v |= u64(b[i]) << uint(8 * i)
+	v := intrinsics.unaligned_load((^u32)(&r.data[r.off]))
+	r.off += 4
+	when ODIN_ENDIAN == .Big {
+		v = intrinsics.byte_swap(v)
 	}
 	return v
 }
 
-get_i64 :: proc(r: ^Reader) -> i64 {
+get_u64 :: #force_inline proc(r: ^Reader) -> u64 {
+	if !r.ok || r.off + 8 > len(r.data) {
+		r.ok = false
+		return 0
+	}
+	v := intrinsics.unaligned_load((^u64)(&r.data[r.off]))
+	r.off += 8
+	when ODIN_ENDIAN == .Big {
+		v = intrinsics.byte_swap(v)
+	}
+	return v
+}
+
+get_i64 :: #force_inline proc(r: ^Reader) -> i64 {
 	return i64(get_u64(r))
 }
 
-get_int :: proc(r: ^Reader) -> int {
-	return int(get_i64(r))
+get_int :: #force_inline proc(r: ^Reader) -> int {
+	return int(i64(get_u64(r)))
 }
 
-get_f64 :: proc(r: ^Reader) -> f64 {
+get_f64 :: #force_inline proc(r: ^Reader) -> f64 {
 	return transmute(f64)get_u64(r)
 }
 
@@ -210,6 +237,13 @@ get_str :: proc(r: ^Reader, allocator := context.allocator) -> string {
 	out := make([]u8, n, allocator)
 	copy(out, b)
 	return string(out)
+}
+
+// get_block returns the next n bytes as a view into the reader's buffer
+// (no copy), for callers that decode a fixed-layout block themselves. The
+// view is only valid while the buffer lives, like get_str_view.
+get_block :: #force_inline proc(r: ^Reader, n: int) -> []u8 {
+	return r_raw(r, n)
 }
 
 // get_str_view does not copy: the returned string aliases the input buffer and
