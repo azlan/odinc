@@ -1,3 +1,117 @@
+## M8.217 (tentative) - direct backend: typeid switch compares and shorter encodings
+
+The data side is small now (OLS: 244 KB of data and 102 KB of rodata against
+5.73 MB of text), so this round works the instruction stream itself: a census of
+where the text goes, then general encoding and selection rules for the repeat
+patterns it ranks highest.
+
+Baseline in this worktree at main cacf4dc5 (+ cd8d123c), `ODINC_NO_CACHE=1`:
+hello (`fmt.println("hi")`) 469,600 direct / 459,552 SSA; OLS
+(`/var/tmp/ols_incr`, `build src -collection:src=src -no-bounds-check`) **exe
+6,087,008**, text 5,734,048 / rodata 101,598 / data 243,984 - 5,647,968 text
+bytes in 3,599 procedures, plus 9,088 helper bytes, 67,104 type-info bytes and a
+9,888-byte entry stub. Identical bodies: 142 procedures (38,140 bytes) left
+after folding 515 (243,611 bytes). Value-cache hits 17,341, address folds
+5,978. The SSA backend on the same tree is *larger* (text 5,998,872 / exe
+6,364,096), so the direct emitter is the smaller of the two and both are far
+from the reference compiler's 4,104,071-byte build.
+
+### Attribution
+
+The text image is 1.39 M instructions; by category (bytes, instructions):
+
+| category | bytes | insns |
+|---|---|---|
+| rbp-relative memory | 2,421,354 | 398,859 |
+| - mov | 1,619,688 | 275,846 |
+| - lea | 507,236 | 77,936 |
+| - movups | 191,644 | 28,724 |
+| - movzbl | 78,187 | 12,275 |
+| arena (r15) memory | 618,074 | 151,017 |
+| plain mov (reg/indirect) | 600,945 | 175,846 |
+| mov reg, imm | 345,604 | 67,859 |
+| branches (jcc/jmp) | 283,047 | 86,090 |
+| movups (non-frame) | 267,422 | 58,740 |
+| push/pop | 125,081 | 121,753 |
+| calls | 98,984 | 20,708 |
+
+The stack-machine value traffic is the story: 275,846 frame `mov`s and 77,936
+frame `lea`s, with the value cache already serving every reload it can see
+(17,341 hits) and the rest separated by calls or labels.
+
+Two structural ideas were measured and rejected:
+
+- **Frame layout reordering.** 277,709 of the 398,859 rbp operands (70%) are
+  disp32, worth 3 bytes each. But disp8 only reaches 16 eight-byte slots, and
+  the current declaration order already puts the hottest slots nearest rbp: the
+  top 16 slots take 29.7% of all frame accesses, the top 256 take 60%, of 8,557
+  distinct slots. There is nothing to gain by moving slots around.
+- **A second arena window.** `ODINC_DEBUG_FRAME` over OLS: 5,010,472 bytes of
+  frame in 3,572 procedures, 2,452,812 of it permanent temp spills (51,966
+  overflow events, 45,953 of them <= 16 bytes), with the 256-byte arena
+  peaking at 117 bytes on average. The spills are caused by long-lived pins,
+  not by the window being full at the peak; doubling the window is the
+  documented next step, not a one-line change.
+
+The remaining big repeat is structural: a `#type switch` case compared the
+type id with five instructions, reloading the tag for every case.
+
+### Changes
+
+1. **Typeid switch compares.** The M8.209 tag hoist required
+   `is_int_scalar_kind(tag_kind)` (which excludes `.Typeid`) and
+   `!has_base_temp`, but the heaviest user of the five-instruction chain
+   (`mov $id,%eax; mov %rax,%rcx; mov tag,%rax; cmp %rcx,%rax; je`, 2,509 in
+   OLS) is exactly a type switch: tag kind `.Typeid`, a base temp, and case
+   values that are the type ids as integer literals. The hoist now accepts
+   `.Typeid` and no longer requires the absence of a base temp (the tag temp is
+   what is compared). With the tag in RCX each case compares against an
+   immediate - `cmp $imm,%rcx` with the encoder picking the imm8 form - instead
+   of materializing the constant in RAX. One tag load per switch, one compare
+   per case.
+2. **Negative imm32 takes the imm8 form.** `0x83` sign-extends its immediate,
+   but the encoder only chose it for `imm <= 127` as u32, so a negative
+   displacement took the 4-byte imm32 form. 633 sites in OLS.
+3. **`cmp reg, 0` is `test reg, reg`.** One byte shorter, and every flag a
+   consumer can read is identical (ZF/SF/PF from the result, CF=OF=0; only AF
+   differs, and nothing outside BCD adjusts reads AF). 1,397 sites.
+4. **Accumulator short form for ALU immediates.** `add rax, imm32` and friends
+   have a one-byte-shorter encoding (`05/0D/.../3D`) than `81 /x`; used for
+   RAX whenever the imm8 form does not apply. 8,727 sites.
+5. **No `cld` before the emitted `rep` sequences.** DF is clear per the ABI on
+   entry and return, and nothing in odinc sets it (the asm templates do not
+   even expose `std`). 7,617 bytes in OLS.
+6. **A plain `defer` statement's context capture stops saving scratch.** At a
+   statement boundary rax/rcx/r8/xmm15 hold nothing live, so the copy that
+   captures the context can use them; the `@(deferred_*)` registration site is
+   mid-expression and keeps the save.
+
+### Results
+
+| step | OLS text | OLS exe |
+|---|---|---|
+| baseline | 5,734,048 | 6,087,008 |
+| 1. typeid switch compares | 5,706,574 | 6,058,336 |
+| 2-6 together | 5,689,076 | 6,041,952 |
+| 4 (accumulator form, last) | **5,680,670** | **6,033,760** |
+
+Final: OLS 6,087,008 -> **6,033,760** (-53,248, -0.87%), text -53,378. hello:
+469,600 -> **465,504** direct (SSA unchanged at 459,552), both well under
+500 KB. Compile time is unchanged within noise.
+
+### Coverage
+
+- The differential IR suite caught the first version of change 3: the modrm
+  reg field was not REX-extended, so `test %r10, %r10` encoded as
+  `test %rdx, %r10` and the `soa_fixed_cap` case returned 2 instead of 42. The
+  test now goes through `test_r64_r64`, and the new encoder unit test
+  `test_alu_imm_short_forms` covers the imm8 sign form, the accumulator form
+  and the r8-r15 test encoding.
+- `odin test src/backend/x64`: 137 pass; `src/ir`: 54 pass (with `ODINC_BIN`);
+  `src/sema`: 57 pass.
+- `tests/e2e.sh` (full, `E2E_JOBS=4`): 1,477 cases pass, 0 fail.
+- hello prints `hi` on both backends; OLS builds and runs (`ols version dev`).
+
 ## M8.213 (tentative) - direct backend: procedure-scoped value cache with conservative merge
 
 The M8.210 value cache is block-scoped: a label bind, a jump or a call drops it.
