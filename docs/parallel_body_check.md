@@ -410,3 +410,173 @@ the slice binary, so it is not kept.
 - Type interning maps: `src/types/types.odin:214-297` (`Table`),
   `add_pointer` `:1061`, `add_array` `:1075`, `add_proc_type` `:1225`,
   `add_struct_placeholder` `:1173`.
+
+## Fourth pass: journal/replay merge, stage 1 (deterministic merge attempt)
+
+Date: 2026-12-22. Branch `perf/threaded-checker-journal`. Implementation:
+`src/sema/journal.odin` + hooks in `src/sema/parallel.odin` and the body loop
+(`src/sema/sema.odin:52554`), plus a read-journal hook in `src/types`.
+
+Gate: `ODINC_PAR_MERGE=1` enables the merge path (default **off** - the
+shipped path is unchanged). `ODINC_DEBUG_PAR_CHECK=1` prints the summary,
+`ODINC_DEBUG_PAR_MIN_JOBS=N` forces pool engagement, `ODINC_PAR_CHECK_WORKERS`
+sets the worker count, `ODINC_DEBUG_PAR_NO_JOURNAL_MERGE=1` keeps the pool's
+journal capture but rejects every journaled merge (for isolation runs).
+
+### What is implemented
+
+The speculative unit stays a queue body checked against the frozen pre-phase
+snapshot clone. What is new is what happens to a body that *grows shared
+state* (the old path discarded it):
+
+- **Write journal by diffing the clone against the snapshot.** At task end
+  every supported table is compared with the frozen global state (which does
+  not move while the pool runs): appended infos, proc-type payloads, proc
+  infos, procedures, instantiations, and every changed entry of the 23
+  type-table maps a body can write (the remaining 9 table maps are covered
+  by the merge-time census). No mutation site can forget to record itself,
+  and a changed map entry that is not in the supported set rejects the body.
+- **Replay through the real interning functions.** The merge walks the
+  body's new infos in creation order, reconstructs the interning call from
+  the clone's `Info`/`Proc_Data` record (`add_pointer`, `add_array`,
+  `add_enumerated_array`, `add_slice`, `add_dynamic`, `add_map`, `add_simd`,
+  `add_matrix`, `add_multi_pointer`, `add_proc_type`) and calls the real
+  `types.add_*` on the serial table. The call both validates the probe (a hit
+  is a read the clone missed) and applies the write (`proc_types`, `infos`,
+  `proc_infos`, and the interning map are updated exactly as in a serial
+  check).
+- **Remap by replay-order assignment.** Each local type ID of the body maps
+  to the ID the real interning call returns: the next free slot for a fresh
+  type, or the *existing* ID when the merged table already holds an equal
+  type - which is precisely what the serial call at this position returns.
+  The map is built entry by entry (`infos_map`), so a duplicate in the middle
+  of a body does not break the mapping of the types after it (a single
+  constant shift would). Procedure and instantiation indices use the
+  constant shift, since the merge rejects duplicate procedures (see below).
+- **Procedures and instantiations.** New procedures are appended at their
+  serial positions with every type ID remapped, their `$serial` name suffix
+  rewritten from the merged instantiation index, and the proc indexes
+  registered; new instantiations are appended with remapped bounds and
+  procedure index, and the checker's `inst_index` is kept in sync. A body
+  that would create an *already existing* procedure name or instantiation
+  key is rejected (the owner-pruned duplicate remap is not implemented).
+- **Extensions of pre-existing procedures.** The checker also materializes
+  named-result defaults and hoisted nested bodies into the enclosing
+  procedure's tree; the clone diff records those suffixes and the merge
+  appends them at validated base lengths (two merged bodies can never both
+  extend one tree). This is currently disabled (`PAR_ALLOW_EXTS`) pending a
+  determinism measurement.
+- **Read journal.** Shared-table lookups record `(op, key, observed result)`
+  while a worker runs. `src/types` reports `find_named`/`find_named_exact`/
+  `lookup_alias`/`find_by_suffix`/`find_runtime_context` through a hook
+  (`read_journal_hook`, nil outside speculative checks); sema reports
+  `find_proc`, `find_proc_or_runtime`, `find_global`, `find_proc_group_index`,
+  `find_generic_template` and every `resolve_const` entry-state read. At merge
+  each read is re-run against the real state and must return the same answer
+  (IDs mapped through the same remap). A mismatch rejects the body.
+- **Census stability.** Any table outside the replayed surface (aliases,
+  named IDs, constants, globals, templates, groups, statics, deferred
+  signatures, enums, substitution stacks, scoped expression values) must
+  still match the snapshot census at the merge position, so every read of
+  those tables is provably fresh. For the replayed surface the argument is
+  append-only: a stale snapshot read can only turn a hit into a miss, and a
+  miss either creates a duplicate (rejected by the merge) or is journaled.
+
+### Validation
+
+Byte identity against the serial baseline (`ODINC_NO_PARALLEL_CHECK=1`) of
+the built binaries, gate forced with `ODINC_DEBUG_PAR_MIN_JOBS=1`, sha256
+compared:
+
+| workload | workers | runs | identical | notes |
+|---|---:|---:|---:|---|
+| hello | 1 | 10 | 10 | |
+| hello | 7 | 40 | 38 of 39 built | before the clone fix: 1 divergent binary |
+| hello | 7 | 60 | 60 | after the clone fix |
+| bst | 1 | 10 | 10 | |
+| bst | 7 | 59 | 56 | before the clone fix: 3 divergent |
+| bst | 7 | 180 | 180 | after the clone fix (two builds of the fix) |
+| bst, journal merges disabled | 7 | 60 | 60 | pool still journals |
+| bst, no merges (`ODINC_DEBUG_PAR_MAX_APD=0`) | 7 | 60 | 60 | |
+| two-generic program | 1 | 10 | 10 | 2 journaled bodies merged |
+| core:slice merged | 1 | 10 | 10 | |
+| core:slice merged | 7 | 10 | 10 | |
+| OLS | 1 | 3 | 3 | |
+| OLS | 7 | 3 | 3 | |
+
+The one non-identity found was traced to the worker clone: `checked.Program`
+was cloned shallowly, so a procedure's `stmts`/`exprs`/... kept the global
+backing array, and a worker append with spare capacity wrote into memory the
+serial checker still owned (two workers can append to one procedure, e.g. a
+named-result default materialized while checking different callers). The
+wrong binary was always the same one, appeared only with several workers,
+and disappeared when journal merges were disabled. `par_clone_program` now
+gives every array with spare capacity an exact-size copy, so an append
+reallocates in the worker arena; after that all repeated runs above are
+byte-identical. This is a correctness fix for the existing gated pool as
+well, independent of the merge.
+
+### Why the merge is still not enabled
+
+1. **Read-journal completeness.** The journal covers the entry points listed
+   above, but reads that go through other paths (direct map indexing in
+   sema, loops over maps, derived caches such as the nominal-name cache) are
+   not journaled; the census covers tables it checks, but not all of them
+   (e.g. `proc_groups` is length-checked only, and the nominal-name cache is
+   not journaled). The repeats above are evidence, not a proof of
+   completeness - the soundness argument for stage 1 rests on the census
+   stability plus the append-only duplicate detection.
+2. **Duplicate procedures/instantiations.** Bodies that re-create an
+   instantiation an earlier body created are rejected; replaying them as
+   hits with an owner-pruned remap is the documented next step.
+3. **Unsupported surface.** Struct/union/named-type creation, generic
+   instantiations, constant resolution, aliases and array-length constants
+   still reject the body, which is why most bodies on real programs fall
+   back (core:slice has 7 pool candidates in the first place, because its
+   heavy test bodies contain nested declarations that the candidate scan
+   rejects).
+4. **Makespan.** Unchanged from the third pass: the largest body dominates,
+   so whole-body parallelism alone cannot go far below ~1.3 s on the slice
+   suite even when every body merges.
+
+### Measurements
+
+`-o:speed` build, `ODINC_NO_CACHE=1`, forced engagement
+(`ODINC_DEBUG_PAR_MIN_JOBS=1`), best-of-N check wall on an idle machine;
+1 worker unless noted. The journaled merge is not on any shipped path, so
+these numbers only show the cost of speculation on the gated path:
+
+| workload | serial | forced pool | pool + journal merge | merge, 7 workers |
+|---|---:|---:|---:|---:|
+| bst check | 134 ms | 143 ms | 145 ms | 131 ms |
+| core:slice check | 1758 ms | 1638 ms | 1675 ms | 1645 ms |
+| OLS check | 372 ms | 462 ms | 997 ms | 641 ms |
+
+Slice check instructions (`perf stat -e instructions:u`): serial 5.091 B,
+forced pool 5.144 B (+1.0%), pool + merge 5.161 B (+1.4%). Slice wall
+numbers are within run-to-run noise (the serial figure moved 1615-1758 ms
+between batches); bst and OLS are not.
+
+No speedup: bst and slice have almost no queue-body work to move (bst
+bodies are 0.5 ms; slice queues 7 candidates because its heavy test bodies
+contain nested declarations the candidate scan rejects), so the pool is pure
+overhead there, and OLS shows the merge path is currently a net loss - the
+per-attempt scratch type-table clone and the merge-time census dominate when
+many journaled bodies are considered but rejected. The makespan floor from
+the third pass still applies on top: even with every body merged, the
+largest slice body (~978 ms) bounds the wall at ~1.3 s.
+
+### Suite
+
+`ODIN_ROOT=/home/server/code/Odin ODINC_NO_CACHE=1 ./tests/run.sh` on this
+branch (twice, before and after the clone fix): green except the two known
+cases - `llvm.test_emit_llvm_scalar_corpus` (pre-existing LLVM backend
+failure) and `check_bst_under_150ms`, which is load-flaky: the suite ran
+under other load (245 ms and 259 ms) while a standalone bst check is
+86-94 ms warm; the gate runs with `ODINC_NO_CACHE=1`, where a standalone bst
+check is ~149 ms - borderline by itself, so any load pushes it over.
+
+The 53-suite cache differential (`tools/incr_diff.py`, default mode) ran on
+a 10-suite subset - strings, fmt, mem, math, slice, strconv, sort, bytes,
+encoding/json, os - with 10/10 suites agreeing and 0 diverging, so the
+default path's replay and interface-cache behavior is unchanged.
