@@ -273,6 +273,25 @@ proc_hash_memo_destroy :: proc(m: ^Proc_Hash_Memo) {
 }
 
 @(private)
+Emit_Hash_Job :: struct {
+	memo:    ^Proc_Hash_Memo,
+	program: ^checked.Program,
+	hashes:  []x64.Proc_Hash,
+	reach:   []bool,
+}
+
+@(private)
+emit_hash_range :: proc(user: rawptr, lo: int, hi: int) {
+	job := cast(^Emit_Hash_Job)user
+	for i in lo ..< hi {
+		if job.reach != nil && i < len(job.reach) && !job.reach[i] {
+			continue
+		}
+		job.hashes[i] = proc_hash_memo_get(job.memo, job.program, i)
+	}
+}
+
+@(private)
 proc_hash_memo_get :: proc(m: ^Proc_Hash_Memo, program: ^checked.Program, i: int) -> x64.Proc_Hash {
 	if !m.done[i] {
 		m.hashes[i] = x64.proc_content_hash(&program.procs[i])
@@ -291,13 +310,14 @@ emit_persist_save :: proc(key: packages.Fingerprint, cache: ^x64.Emit_Cache, pro
 	defer delete(names)
 	for &p, i in program.procs {
 		names[i] = p.name
-		// Procedures that are not reachable are never replayed, so their hash
-		// is never compared: skip hashing them.
-		if cache.reach != nil && i < len(cache.reach) && !cache.reach[i] {
-			continue
-		}
-		hashes[i] = proc_hash_memo_get(memo, program, i)
 	}
+	// Hashing is pure per procedure (a walk of its checked tree into a local
+	// hasher) and writes only its own hash slot, so the reachable ones run on
+	// workers. Procedures that are not reachable are never replayed, so their
+	// hash is never compared: skip hashing them.
+	hash_job := Emit_Hash_Job{memo = memo, program = program, hashes = hashes, reach = cache.reach}
+	parallel_for(len(program.procs), parallel_worker_count(), emit_hash_range, &hash_job)
+
 	gfp := global_state_fp(program)
 	t_exp0 := time.tick_now()
 	payload := x64.emit_cache_export(cache, hashes, names)

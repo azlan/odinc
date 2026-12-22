@@ -238,7 +238,7 @@ interface_save :: proc(keys: []packages.Fingerprint, program: ^checked.Program) 
 	if total <= 1 {
 		return 0
 	}
-	workers := iface_save_workers()
+	workers := parallel_worker_count()
 	if workers > total - 1 {
 		workers = total - 1
 	}

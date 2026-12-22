@@ -16,18 +16,6 @@ import "../packages"
 import "../sema"
 import "../types"
 
-foreign import iface_libc "system:c"
-foreign iface_libc {
-	pthread_create :: proc(thread: ^u64, attr: rawptr, start_routine: proc "c" (rawptr) -> rawptr, arg: rawptr) -> i32 ---
-	pthread_join :: proc(thread: u64, retval: rawptr) -> i32 ---
-}
-
-// IFACE_SAVE_WORKERS is the worker bound of the interface store, matching the
-// parse pool's default. ODINC_IFACE_WORKERS narrows it (0 stores serially),
-// which the store's own differential test uses to compare both paths.
-@(private)
-IFACE_SAVE_WORKERS :: 7
-
 @(private)
 Iface_Save_Job :: struct {
 	dir:     string,
@@ -128,26 +116,4 @@ _iface_save_worker_entry :: proc "c" (arg: rawptr) -> rawptr {
 	job := cast(^Iface_Save_Job)arg
 	_iface_save_run(job)
 	return nil
-}
-
-// iface_save_workers resolves the worker count: the default, narrowed by
-// ODINC_IFACE_WORKERS to [0, IFACE_SAVE_WORKERS].
-@(private)
-iface_save_workers :: proc() -> int {
-	n := IFACE_SAVE_WORKERS
-	if v := os.get_env("ODINC_IFACE_WORKERS", context.temp_allocator); v != "" {
-		parsed := 0
-		valid := true
-		for ch in v {
-			if ch < '0' || ch > '9' {
-				valid = false
-				break
-			}
-			parsed = parsed * 10 + int(ch - '0')
-		}
-		if valid && parsed <= IFACE_SAVE_WORKERS {
-			n = parsed
-		}
-	}
-	return n
 }
