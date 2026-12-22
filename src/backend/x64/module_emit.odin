@@ -26131,6 +26131,13 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		mov_r64_r64(&m.e, .RAX, .RBP)
 		and_r64_imm32(&m.e, .RBP, u32(~u64(max_local_align - 1)))
 	}
+	if arena_enabled {
+		// push is 2 bytes where the store to the reserved slot is 4, and it
+		// fills that [rbp-8] slot (the epilogue still reloads it from there).
+		// It must come before the frame reservation so RSP is still RBP: the
+		// pushed word lands at [rbp-8].
+		push_r64(&m.e, .R15)
+	}
 	frame_imm_offset := sub_rsp_imm32_fixed(&m.e)
 	if rbx_save_offset > 0 {
 		mov_m64_r64(&m.e, .RBP, -i32(rbx_save_offset), .RBX)
@@ -26140,7 +26147,6 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	// k in the window). R15 is callee-saved, so callers (Odin and foreign)
 	// preserve it, and the caller's R15 is saved in [rbp-8].
 	if arena_enabled {
-		mov_m64_r64(&m.e, .RBP, -8, .R15)
 		lea_r64_m64(&m.e, .R15, .RBP, -i32(frame_used + ARENA_BIAS))
 	}
 	if aligned_frame {
@@ -26395,6 +26401,11 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	// The outgoing area is reserved below the frame, one shared area for
 	// every call, sized by the largest call in the body.
 	frame_alloc += align_frame(pb.out_max)
+	// The prologue's r15 push sits above the frame but moved RSP down by 8:
+	// pad the reservation so calls still see a 16-byte aligned RSP.
+	if pb.arena_enabled {
+		frame_alloc += 8
+	}
 	patch_u32(&m.e, frame_imm_offset, u32(frame_alloc))
 	// The peephole never spans procedures.
 	pb.m.e.peep.enabled = false
