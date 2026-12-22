@@ -10866,3 +10866,123 @@ shape to pin).
 **Suites under flock** (`ODIN_ROOT=$HOME/code/Odin ODINC_NO_CACHE=1`,
 `ODINC_BIN` set, `ODIN_TEST_THREADS=2`): `odin test src/ir` 54/54 (1 m 30 s) and
 `odin test src/backend/x64` 133/133.
+
+## M8.214 (tentative) Range loops iterate fixed arrays in place; aggregate literals initialize in place
+
+**Summary.** Two fixes, one in sema and one in SSA lowering, both aimed at the
+large long-lived frame objects M8.190 left open:
+
+1. A range loop over a fixed array bound the whole array to a local
+   (`__iter_ := collection`) even when the collection was a place: a loop
+   over a large array paid a full array copy on the stack (a `[1241]string`
+   global cost 19.8 KB per loop), and body writes to the array were invisible
+   to later iterations. The reference iterates an addressable array in place.
+2. An aggregate literal used to initialize a local was always materialized in
+   a temporary object and then blitted into the local, so a procedure with
+   `r := Big_Struct{...}` held two copies of the struct on the stack. The
+   literal now initializes the destination in place (recursively for nested
+   aggregate literals).
+
+**Oracle check for the range fix** (official odin, dev-2026-12:fbea30ba6),
+observed through a mutation in the loop body: a local array, a global, a
+struct field through a pointer, a deref and a parameter are iterated in place
+(a write in iteration 0 is visible in iteration 1); a call result, a constant
+array and a field of a call result are copied. odinc now matches all of these
+exactly (same stdout). Two pre-existing differences were found and left
+alone: odinc keeps a plain slice's 16-byte header copy where the oracle
+re-reads the header (visible only when the body reassigns the slice
+variable), and `for &v in arr` binds `v` as `^T` in odinc where the oracle's
+`type_of(v)` is `T` (both write through; no frame impact).
+
+**Change 1** (`04eff112`, `src/sema/sema.odin`, general range desugar): after
+the existing "dynamic arrays are always read by address" rule, a fixed array
+(`.Array`, which includes enumerated arrays) whose checked expression is a
+place (`is_place`) is also read by address; value expressions still bind to a
+temporary first. This is a frontend fix, shared by both backends.
+
+**Change 2** (`1fda98bb`, `src/ir/lower.odin`): `lower_literal` is split into
+buffer creation and a new `lower_literal_into(l, e, dst)` that fills an
+existing object (zero, then field/element stores, recursing into nested
+aggregate literals). `lower_stmt`'s `.Init_Local` for a memory-class local
+calls it directly when the initializer is a struct/array literal of exactly
+the local's type: a fresh local is not in scope in its own initializer, so
+nothing the literal evaluates can alias it. Other shapes (assignment to an
+existing variable, conversions, `any`/`#soa` literals, call results) keep the
+temporary path.
+
+**SSA-side check.** `.Len` of a fixed array is a constant, and `.Index`,
+`.Field`, `.Slice_Expr` and aggregate `.Local`/`.Global` all lower through
+`lower_addr` (an address), never a materialized copy: a large local with many
+uses gets exactly one Alloca item (the 32 KB bit set in
+`asm_check_outputs_assigned` is one `[4096]u64` item with span 0..2793). The
+Alloca pool already reuses storage between disjoint lifetimes
+(`const_eval_expr`: 135,672 B of items placed in 19,544 B; `check_text`:
+13,024 B in 9,096 B), and spans are first/last-use extended by block liveness
+so a value live across a back edge never shares.
+
+**Measurement.** `ODINC_DEBUG_FRAME=1`, SSA builds (`-backend:ssa`),
+`ODINC_NO_CACHE=1`, `ODINC_SSA_MEM_BUDGET_MB=6000` (the default budget is half
+of `ulimit -v`, and the frontend's live arenas exceed that for this corpus)
+and `ODINC_DEBUG_SSA_SKIP=check_expr_impl`. That procedure cannot be
+allocated under the 8 GB address-space cap: it has 216,278 MIR instructions,
+106,015 vregs and 19,247 blocks, so its four liveness bitsets alone are
+19,247 x 1,657 x 8 B = 255 MB each (~1 GB). The arena allocation fails and
+Odin's `make` returns an empty slice on allocator failure (verified with a
+standalone program under `ulimit -v`), after which the bounds check traps:
+the pre-existing `ra_build_liveness` crash of M8.190/M8.202 is an
+address-space OOM, not a liveness logic bug. Excluding it removes that
+procedure and any caller the plan cannot hand it a context from; the run then
+completes and its test binary passes (exit 0), with 3,288 SSA procedures in
+the census.
+
+**Evidence** (frame bytes per corpus, SSA builds, base commit `4791c3b2`;
+"wins/ties/losses" compares each procedure with the same procedure at the
+base):
+
+| corpus | procs | before | after | delta | wins/ties/losses | >= 4 KB | >= 8 KB | >= 16 KB | >= 32 KB | >= 64 KB | max |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `tests/src/bst.odin` | 326 | 55,104 B | 55,104 B | 0 | 0/326/0 | 0 -> 0 | 0 -> 0 | 0 -> 0 | 0 -> 0 | 0 -> 0 | 1,888 B |
+| `src/ir` tests | 3,288 | 1,524,624 B | 1,429,264 B | -95,360 (-6.25%) | 80/3,171/37 | 46 -> 43 | 15 -> 12 | 10 -> 8 | 3 -> 3 | 1 -> 0 | 85,056 -> 43,008 B |
+
+Per fix, on the same corpus:
+
+| fix | corpus | procs | before | after | delta | wins/ties/losses |
+| --- | --- | --- | --- | --- | --- | --- |
+| range (1) | `src/ir` prefix before `check_expr_impl` | 2,686 | 1,122,336 B | 1,081,280 B | -41,056 (-3.66%) | 7/2,679/0 |
+| literal (2) | `src/ir` | 3,287 | 1,478,496 B | 1,428,848 B | -49,648 (-3.36%) | 74/3,176/37 |
+
+Largest single wins over both fixes: `compute_ast_reachable` 85,056 ->
+43,008, `asm_report_unknown_mnemonic` 21,200 -> 1,440, `asm_is_known_mnemonic`
+19,936 -> 80, `hodgepodge_radix_sort$224` 8,416 -> 4,256, `const_eval_expr`
+19,856 -> 18,752, `seed_const_env` 1,568 -> 816. The 37 losses are packing
+reshuffles after removing items: 16-80 B each, 816 B in total.
+
+**Suites** (`ODIN_ROOT=$HOME/code/Odin ODINC_NO_CACHE=1`, `ODINC_BIN` set,
+`ODIN_TEST_THREADS=2`): `odin test src/ir` 54/54 (1 m 30 s), `odin test
+src/backend/x64` 135/135, `odin test src/sema` 57/57, and the full
+`tests/e2e.sh`: 1,477 cases passed, 0 failed (exit 0). The `src/ir` test
+binary built with `-backend:ssa` (the census build above) also passes its
+whole suite.
+
+**Remaining big frames** (after both fixes, `src/ir` SSA):
+
+| frame | largest item | what it is |
+| --- | --- | --- |
+| `compute_ast_reachable` 43,008 B | `^Ast_Reach` 41,848 B | the reachability state itself (bloom filters, 512-entry head cache) |
+| `check_impl` 35,872 B | many small items | 2,992 B `Program` return temps (5-instruction spans, packed), two whole-proc `Checker` values (1,360 B each), the result `Program` |
+| `asm_check_outputs_assigned` 33,904 B | `^[4096]u64` 32,768 B | a genuine 32 KB local bit set, live for the whole procedure |
+| `const_eval_expr` 18,752 B | `^[24]Builtin_Const_Def` 960 B | 2,927 items packed from 135,672 B of unshared objects |
+| `hodgepodge_*_sort` 16.5 KB | - | genuine 16 KB test locals |
+
+The 32 KB bit set is the one large object inherent to its source
+(`instr_defs: [4096]u64` in `asm_check_outputs_assigned`); making it a heap
+slice in the checker would take it off the stack if that ever matters.
+
+**Stack.** bst builds with both backends under a 1.5 MB stack (1 MB fails),
+so small programs do not separate the backends. The 256 MB self-build figure
+is attributed to `check_expr_impl`'s recursion (310,224 B per level under the
+direct emitter); that procedure is exactly the one unmeasurable case under
+SSA here, so no exact SSA figure exists for it, while every other procedure
+in the compiler-sized `src/ir` corpus now maxes at 43,008 B with a 176 B
+median. An exact self-build requirement needs a self-host build, which this
+work does not run.
