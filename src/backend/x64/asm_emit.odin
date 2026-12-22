@@ -2356,6 +2356,12 @@ asm_resolve_fixups :: proc(s: ^Asm_State) {
 		if target < 0 {
 			continue // undefined label: leave the zero displacement
 		}
+		if s.p != nil {
+			// Inside a procedure the bytes around the reference may still move
+			// (jump relaxation): record the resolved target and patch later.
+			append(&s.p.asm_fixups, Asm_Resolved_Fixup{disp_offset = f.offset, target = target, addend = f.addend})
+			continue
+		}
 		diff := i32(target + int(f.addend) - (f.offset + 4))
 		patch_u32(s.e, f.offset, u32(diff))
 	}

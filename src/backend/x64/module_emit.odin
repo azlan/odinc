@@ -129,10 +129,31 @@ Label :: struct {
 	offset: int,
 }
 
+// Jump_Kind is the branch encoding a jump fixup was emitted with. Both are
+// emitted in their rel32 form and may be relaxed to rel8 once the procedure
+// body is complete (see relax_and_patch_jumps).
+@(private)
+Jump_Kind :: enum u8 {
+	Jmp,
+	Jcc,
+}
+
 @(private)
 Jump_Fixup :: struct {
 	disp_offset: int,
-	label: int,
+	label:       int,
+	kind:        Jump_Kind,
+	cond:        Condition,
+}
+
+// An asm template branch or RIP-relative reference, deferred until the
+// procedure's jump relaxation is final: the template resolves its own labels
+// to offsets, but the bytes between may still move.
+@(private)
+Asm_Resolved_Fixup :: struct {
+	disp_offset: int,
+	target:      int,
+	addend:      i32,
 }
 
 @(private)
@@ -286,6 +307,13 @@ Module_Builder :: struct {
 	dbg_needed_count:  int,
 	dbg_ti_table:      int,
 	dbg_ti_fixups:     int,
+	// ODINC_DEBUG_JUMP: branch relaxation totals.
+	dbg_jumps:      bool,
+	dbg_jmp_count:  int,
+	dbg_jmp_short:  int,
+	dbg_jcc_count:  int,
+	dbg_jcc_short:  int,
+	dbg_jump_saved: int,
 }
 
 // One procedure's emitted text size, for ODINC_DEBUG_EMIT_SIZES.
@@ -302,6 +330,9 @@ Proc_Builder :: struct {
 	procedure: ^checked.Procedure,
 	labels: [dynamic]Label,
 	jump_fixups: [dynamic]Jump_Fixup,
+	// asm template fixups resolved to offsets but not yet patched: relaxation
+	// may still move the bytes around them (see Asm_Resolved_Fixup).
+	asm_fixups: [dynamic]Asm_Resolved_Fixup,
 	loops: [dynamic]Loop_Target,
 	defers: [dynamic]^checked.Stmt,
 	// defer_ctx_offs[i] is the frame temp holding the context captured when
@@ -1567,13 +1598,266 @@ bind_label :: proc(p: ^Proc_Builder, label: int) {
 @(private)
 emit_jmp :: proc(p: ^Proc_Builder, label: int) {
 	off := jmp_rel32(&p.m.e)
-	append(&p.jump_fixups, Jump_Fixup{disp_offset = off, label = label})
+	append(&p.jump_fixups, Jump_Fixup{disp_offset = off, label = label, kind = .Jmp})
 }
 
 @(private)
 emit_jcc :: proc(p: ^Proc_Builder, cond: Condition, label: int) {
 	off := jcc_rel32(&p.m.e, cond)
-	append(&p.jump_fixups, Jump_Fixup{disp_offset = off, label = label})
+	append(&p.jump_fixups, Jump_Fixup{disp_offset = off, label = label, kind = .Jcc, cond = cond})
+}
+
+// --- Jump relaxation --------------------------------------------------------
+//
+// Branches are emitted in their rel32 form because the target offset is not
+// known while emitting. Once a procedure body is complete every label is
+// bound, so a branch whose displacement fits in 8 bits can be re-encoded in
+// its rel8 form (jmp: E9 rel32 -> EB rel8, 3 bytes shorter; jcc: 0F 8x rel32
+// -> 7x rel8, 4 bytes shorter). Shortening a branch moves every later byte of
+// the procedure, so every position recorded while emitting it (other
+// branches, calls, relocations, helper offsets, deferred asm references) is
+// re-based through one mapping.
+//
+// The decision is a fixpoint, and it is monotone: shortening a branch never
+// increases the distance between another branch and its target (a branch
+// between them sees its target come closer, one outside sees both ends move
+// together), so a branch that fits once stays fitting. A branch is judged
+// with its own short instruction length already in place, so its own
+// shortening can only be enabled, never undone.
+
+@(private)
+Jump_Relax :: struct {
+	start:   int, // first byte of the instruction in the original layout
+	old_len: int, // 5 for jmp rel32, 6 for jcc rel32
+	target:  int, // label offset in the original layout
+	kind:    Jump_Kind,
+	cond:    Condition,
+	short:   bool,
+}
+
+// Pos_Map translates an offset in a procedure's pre-relaxation layout to the
+// final one: the bytes of a shortened branch past its opcode are removed.
+@(private)
+Pos_Map :: struct {
+	cuts:    []int, // sorted starts of the shortened branches
+	removed: []int, // removed[i] is the total removed by cuts[0..i]
+}
+
+@(private)
+pos_map_pos :: proc(pm: Pos_Map, pos: int) -> int {
+	lo, hi := 0, len(pm.cuts)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if pm.cuts[mid] < pos {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return pos
+	}
+	return pos - pm.removed[lo - 1]
+}
+
+@(private)
+pos_map_build :: proc(shapes: []Jump_Relax, cuts: ^[dynamic]int, removed: ^[dynamic]int) -> Pos_Map {
+	resize(cuts, 0)
+	resize(removed, 0)
+	total := 0
+	for s in shapes {
+		if !s.short {
+			continue
+		}
+		total += s.old_len - 2
+		append(cuts, s.start)
+		append(removed, total)
+	}
+	return Pos_Map{cuts = cuts[:], removed = removed[:]}
+}
+
+// relax_and_patch_jumps shortens every rel32 branch of the procedure just
+// emitted into rel8 where the displacement fits, compacts the procedure text,
+// re-bases the offsets recorded while emitting it and patches every branch and
+// deferred asm reference to its final displacement.
+@(private)
+relax_and_patch_jumps :: proc(m: ^Module_Builder, pb: ^Proc_Builder, proc_start: int, lens_before: Emit_Lens, deep_eq_lo: int) {
+	proc_end := len(m.e.code)
+	pm: Pos_Map
+	if len(pb.jump_fixups) > 0 {
+		shapes := make([]Jump_Relax, len(pb.jump_fixups), context.temp_allocator)
+		for fix, i in pb.jump_fixups {
+			label := pb.labels[fix.label]
+			assert(label.bound, "relax: unbound label")
+			is_jmp := fix.kind == .Jmp
+			shapes[i] = Jump_Relax{
+				start = fix.disp_offset - (1 if is_jmp else 2),
+				old_len = 5 if is_jmp else 6,
+				target = label.offset,
+				kind = fix.kind,
+				cond = fix.cond,
+			}
+		}
+
+		// Fixpoint over the short/long decision.
+		cuts := make([dynamic]int, context.temp_allocator)
+		removed := make([dynamic]int, context.temp_allocator)
+		changed := true
+		for changed {
+			changed = false
+			probe := pos_map_build(shapes, &cuts, &removed)
+			for &s in shapes {
+				if s.short {
+					continue
+				}
+				// Displacement if this branch took its rel8 form. The probe
+				// map does not contain it, so a forward target is still at
+				// its pre-shortening offset: shortening the branch removes
+				// old_len - 2 bytes before that target.
+				disp := pos_map_pos(probe, s.target) - (pos_map_pos(probe, s.start) + 2)
+				if s.target > s.start {
+					disp -= s.old_len - 2
+				}
+				if disp >= -128 && disp <= 127 {
+					s.short = true
+					changed = true
+				}
+			}
+		}
+		pm = pos_map_build(shapes, &cuts, &removed)
+
+		// Compact the procedure text: copy the unchanged stretches and write
+		// each shortened branch in its rel8 form.
+		span := proc_end - proc_start
+		new_span := span - (pm.removed[len(pm.removed) - 1] if len(pm.removed) > 0 else 0)
+		if len(pm.cuts) > 0 {
+			src := m.e.code[proc_start:proc_end]
+			buf := make([]u8, new_span, context.temp_allocator)
+			si, di := 0, 0
+			for s in shapes {
+				if !s.short {
+					continue
+				}
+				n := s.start - proc_start - si
+				copy(buf[di:di + n], src[si:si + n])
+				si += n
+				di += n
+				buf[di] = 0xEB if s.kind == .Jmp else 0x70 + u8(s.cond)
+				disp := pos_map_pos(pm, s.target) - (pos_map_pos(pm, s.start) + 2)
+				buf[di + 1] = u8(disp & 0xFF)
+				di += 2
+				si += s.old_len
+			}
+			copy(buf[di:], src[si:])
+			resize(&m.e.code, proc_start)
+			append(&m.e.code, ..buf)
+		}
+
+		// Patch every branch. The decision is final: assert the fixpoint.
+		for s in shapes {
+			ns := pos_map_pos(pm, s.start)
+			nt := pos_map_pos(pm, s.target)
+			// Displacement the rel8 form would have in the final layout.
+			disp := nt - (ns + 2)
+			if !s.short && s.target > s.start {
+				disp -= s.old_len - 2
+			}
+			if (disp >= -128 && disp <= 127) != s.short {
+				panic(fmt.aprintf("relax: not a fixpoint: start %d target %d old_len %d short %v disp %d ns %d nt %d", s.start, s.target, s.old_len, s.short, disp, ns, nt))
+			}
+			disp = nt - (ns + (2 if s.short else s.old_len))
+			if s.short {
+				m.e.code[ns + 1] = u8(disp & 0xFF)
+			} else {
+				patch_u32(&m.e, ns + (1 if s.kind == .Jmp else 2), u32(i32(disp)))
+			}
+		}
+
+		if m.dbg_jumps {
+			for s in shapes {
+				if s.kind == .Jmp {
+					m.dbg_jmp_count += 1
+					if s.short {
+						m.dbg_jmp_short += 1
+					}
+				} else {
+					m.dbg_jcc_count += 1
+					if s.short {
+						m.dbg_jcc_short += 1
+					}
+				}
+			}
+			m.dbg_jump_saved += span - new_span
+		}
+	}
+
+	// Deferred asm references: template-internal targets shift with their
+	// source, external ones (RIP-relative label references) do not.
+	for f in pb.asm_fixups {
+		sd := pos_map_pos(pm, f.disp_offset)
+		st := pos_map_pos(pm, f.target)
+		diff := st + int(f.addend) - (sd + 4)
+		patch_u32(&m.e, sd, u32(i32(diff)))
+	}
+
+	// Re-base every position recorded while this procedure was emitted. With
+	// no shortened branch the mapping is the identity, so nothing to do.
+	if len(pm.cuts) > 0 {
+		for &fix in m.call_fixups[lens_before.call_fixups:] {
+			fix.disp_offset = pos_map_pos(pm, fix.disp_offset)
+		}
+		for &fix in m.proc_value_fixups[lens_before.proc_value_fixups:] {
+			fix.disp_offset = pos_map_pos(pm, fix.disp_offset)
+		}
+		for &fix in m.helper_call_fixups[lens_before.helper_call_fixups:] {
+			fix.disp_offset = pos_map_pos(pm, fix.disp_offset)
+		}
+		for &fix in m.hasher_value_fixups[lens_before.hasher_value_fixups:] {
+			fix.disp_offset = pos_map_pos(pm, fix.disp_offset)
+		}
+		for &fix in m.memcmp_fixups[lens_before.memcmp_fixups:] {
+			fix.disp_offset = pos_map_pos(pm, fix.disp_offset)
+		}
+		for &fix in m.bounds_fixups[lens_before.bounds_fixups:] {
+			fix.disp_offset = pos_map_pos(pm, fix.disp_offset)
+		}
+		for &fix in m.deep_eq_pending[deep_eq_lo:] {
+			fix.disp_offset = pos_map_pos(pm, fix.disp_offset)
+		}
+		for &rel in m.relocations[lens_before.relocations:] {
+			rel.offset = u64(pos_map_pos(pm, int(rel.offset)))
+		}
+		rebase_text_map(&m.hasher_offsets, pm)
+		rebase_text_map(&m.equal_offsets, pm)
+		rebase_text_map(&m.map_info_offsets, pm)
+		rebase_text_map(&m.map_cell_offsets, pm)
+		rebase_text_map(&m.memcmp_offsets, pm)
+		rebase_text_scalar(&m.hash_bytes_off, pm)
+		rebase_text_scalar(&m.eq_bytes_off, pm)
+		rebase_text_scalar(&m.hash_cstr_off, pm)
+		rebase_text_scalar(&m.eq_cstr_off, pm)
+		rebase_text_scalar(&m.hash_cstr16_off, pm)
+		rebase_text_scalar(&m.eq_cstr16_off, pm)
+		rebase_text_scalar(&m.tls_addr_off, pm)
+	}
+}
+
+@(private)
+rebase_text_map :: proc(offs: ^map[types.ID]int, pm: Pos_Map) {
+	for _, &v in offs {
+		if v < 0 {
+			continue
+		}
+		v = pos_map_pos(pm, v)
+	}
+}
+
+@(private)
+rebase_text_scalar :: proc(off: ^int, pm: Pos_Map) {
+	if off^ < 0 {
+		return
+	}
+	off^ = pos_map_pos(pm, off^)
 }
 
 @(private)
@@ -23163,6 +23447,10 @@ local_align_of :: proc(tt: ^types.Table, local: checked.Local) -> int {
 @(private)
 emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^checked.Procedure) {
 	offsets[index] = len(m.e.code)
+	// Positions recorded from here on belong to this procedure: jump
+	// relaxation at the end re-bases them (see relax_and_patch_jumps).
+	proc_lens_before := emit_lens(m)
+	deep_eq_lo := len(m.deep_eq_pending)
 	multi_return := len(pd.returns) > 1
 
 	// Lay out locals using type sizes/alignment, rounding each slot up to an
@@ -23269,11 +23557,11 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		for fix in pb.jump_fixups {
 			label := pb.labels[fix.label]
 			assert(label.bound)
-			diff := label.offset - (fix.disp_offset + 4)
-			patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
 		}
+		relax_and_patch_jumps(m, &pb, offsets[index], proc_lens_before, deep_eq_lo)
 		delete(pb.labels)
 		delete(pb.jump_fixups)
+		delete(pb.asm_fixups)
 		delete(pb.loops)
 		delete(pb.defers)
 		delete(pb.defer_ctx_offs)
@@ -23495,9 +23783,8 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 			panic_msg := fmt.aprintf("unbound label %d in proc %s", fix.label, pd.name)
 			assert(label.bound, panic_msg)
 		}
-		diff := label.offset - (fix.disp_offset + 4)
-		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
 	}
+	relax_and_patch_jumps(m, &pb, offsets[index], proc_lens_before, deep_eq_lo)
 
 	if os.get_env("ODINC_DEBUG_FRAME", context.temp_allocator) != "" {
 		fmt.eprintfln("frame: %s total=%d", pd.name, pb.frame_used)
@@ -23515,6 +23802,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 
 	delete(pb.labels)
 	delete(pb.jump_fixups)
+	delete(pb.asm_fixups)
 	delete(pb.loops)
 	delete(pb.defers)
 	delete(pb.defer_ctx_offs)
@@ -25252,6 +25540,9 @@ debug_emit_sizes :: proc() -> bool {
 @(private)
 module_builder_init :: proc(m: ^Module_Builder) {
 	m.dbg_sizes = debug_emit_sizes()
+	if v, ok := os.lookup_env("ODINC_DEBUG_JUMP", context.temp_allocator); ok && v != "" && v != "0" {
+		m.dbg_jumps = true
+	}
 	m.needed_ti_table = make(map[types.ID]bool)
 	m.map_info_fixups = make([dynamic]Data_Reloc_Fixup)
 	m.map_cell_fixups = make([dynamic]Data_Reloc_Fixup)
@@ -26138,6 +26429,10 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 
 	if m.dbg_sizes {
 		debug_report_sizes(m)
+	}
+	if m.dbg_jumps {
+		fmt.eprintfln("jump relax: jmp %d/%d short, jcc %d/%d short, %d bytes saved",
+			m.dbg_jmp_short, m.dbg_jmp_count, m.dbg_jcc_short, m.dbg_jcc_count, m.dbg_jump_saved)
 	}
 
 	return Emitted_Module{
