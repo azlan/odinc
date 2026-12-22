@@ -717,6 +717,22 @@ test_value_cache_overlapping_store :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_value_cache_r15_store :: proc(t: ^testing.T) {
+	e: Emitter
+	emitter_init(&e, 64)
+	defer emitter_destroy(&e)
+	e.peep.enabled = true
+
+	// A store through R15 addresses the temp arena - the same memory as the
+	// rbp-relative accesses of arena slots - so it must drop their entries,
+	// not be exempted like rsp (whose writes go below the whole frame).
+	mov_m64_r64(&e, .RBP, -512, .RAX)
+	testing.expect_value(t, e.peep.cache_used, 1)
+	mov_m64_r64(&e, .R15, 8, .RCX)
+	testing.expect_value(t, e.peep.cache_used, 0)
+}
+
+@(test)
 test_value_cache_atomic_ops :: proc(t: ^testing.T) {
 	e: Emitter
 	emitter_init(&e, 64)
