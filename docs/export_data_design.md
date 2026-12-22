@@ -1806,3 +1806,29 @@ State: 2 attempt diagnostics (`non_zero_append_elems`, the `Clear` mismatch),
 retry count 1. The pruned+retry OLS binary is byte-identical to the
 cache-enabled unpruned reference (`sha256 cd33204d...`) and runs. `sema`
 57/57, `types` 22/22, `x64` 141/141, `export_diff` OK.
+
+### Variadic trailing parameters, delete_key, and the incomplete marker (fourteenth round)
+
+- `non_zero_append_elems`: the argument-to-parameter mapping assumed that
+  everything after a variadic parameter belongs to it, but Odin allows fixed
+  parameters after it (`args: ..E, loc := #caller_location`).
+  `pat_param_for_arg` maps the trailing arguments to their own parameters, so
+  the pattern completes (`T = [dynamic]u8`, `E = u8`) and the call resolves.
+- `Clear`: the two-target declaration is
+  `old_key, old_value := delete_key(&semantics_store.unparsed, key)` in OLS's
+  `load_semantics`. `delete_key` is a `@(builtin)` generic returning `(K, V)`:
+  a full run resolves an instantiation of it, while a pruned run fell into the
+  checker's `Clear` lowering (one void value). The call now tries the
+  signature-template hook before that lowering, and the diagnostic is gone.
+- The pruned attempt now checks clean (`ok=true`, no diagnostics), but the
+  driver still retries because `interfaces.incomplete` is set. Instrumented
+  causes: unresolved pruned names (`__pkg20$atomic_*` - atomics of a pruned
+  package that the producing run never materialized - and `raw_data`) and one
+  global-init target. The marker's exemptions were extended (conversions to
+  any known type, core intrinsic names, declared builtin wrappers); the
+  atomics are deliberately NOT exempted, because the base-name fallback could
+  otherwise silently pick a different package's procedure.
+
+State: the attempt is clean, retry count 1 (incomplete marker). OLS output is
+byte-identical to the all,-iface reference (`sha256 cd33204d...`) and runs.
+`sema` 58/58, `types` 22/22, `x64` 141/141, `export_diff` OK.

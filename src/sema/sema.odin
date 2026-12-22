@@ -18755,6 +18755,26 @@ try_pattern_call :: proc(c: ^Checker, e: ^ast.Expr) -> (int, bool) {
 	return -1, false
 }
 
+// pat_param_for_arg maps argument `ai` of an `n_args` call onto its declared
+// parameter: a variadic parameter takes the middle arguments, while fixed
+// parameters after it (allowed with defaults, `args: ..E, loc := ...`) take
+// the trailing ones.
+@(private)
+pat_param_for_arg :: proc(pat: ^types.Interface_Proc_Template, n_args, ai: int) -> int {
+	if !pat.is_variadic || int(pat.variadic_index) < 0 {
+		return ai
+	}
+	vi := int(pat.variadic_index)
+	n_after := len(pat.params) - vi - 1
+	if n_after > 0 && ai >= n_args - n_after {
+		return len(pat.params) - (n_args - ai)
+	}
+	if ai >= vi {
+		return vi
+	}
+	return ai
+}
+
 // resolve_stored_template_call selects a stored specialization of a generic
 // procedure template from a pruned package by inferring the call's poly bounds
 // from the template's parameter pattern and rebuilding its canonical
@@ -18864,11 +18884,8 @@ resolve_stored_template_call_one :: proc(c: ^Checker, e: ^ast.Expr, args: []^che
 	// parameter takes all the trailing ones) and match its type against the
 	// parameter's pattern, binding poly bounds.
 	for a, ai in e.args {
-		pai := ai
-		if pat.is_variadic && int(pat.variadic_index) >= 0 && ai >= int(pat.variadic_index) {
-			pai = int(pat.variadic_index)
-		}
-		if pai >= len(pat.params) {
+		pai := pat_param_for_arg(&pat, len(e.args), ai)
+		if pai < 0 || pai >= len(pat.params) {
 			return -1, false
 		}
 		pp := pat.params[pai]
@@ -36813,6 +36830,32 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 				exempt = find_enum_by_name(&c.program.types, c.enums, e.name) != types.INVALID
 			}
 			if !exempt {
+				// A conversion to any type the tables know (int(x), bool(x),
+				// ...), not only a named one.
+				if _, ok_t := type_id_from_name(&c.program.types, e.name); ok_t {
+					exempt = true
+				}
+			}
+			if !exempt {
+				// A core intrinsic lowered by name (max, min, abs, clamp, ...).
+				exempt = is_intrinsic_base_name(call_cb)
+			}
+			if !exempt {
+				// A procedure this program already declares under the same
+				// base name: the call resolves to it below. Builtin wrappers
+				// are lowered from name and signature by design.
+				base_n := call_base_name(e.name)
+				for &pd_ex in c.program.procs {
+					if declared_base_name(pd_ex.name) != base_n {
+						continue
+					}
+					if pd_ex.is_builtin_wrapper || pd_ex.name == e.name {
+						exempt = true
+						break
+					}
+				}
+			}
+			if !exempt {
 				c.interfaces.incomplete = true
 			}
 		}
@@ -37799,6 +37842,16 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				out.args[0] = alloc_checked_fr
 			}
 			return out
+		}
+		if callee_index < 0 && call_cb == "delete_key" && len(e.args) == 2 {
+			// The runtime declares delete_key as a @(builtin) generic: a full
+			// run resolves an instantiation of it instead of using the Clear
+			// lowering below (which yields one void value and cannot feed a
+			// two-target declaration). Try the same resolution from the
+			// stored signature template first.
+			if pi_dk, ok_dk := try_pattern_call(c, e); ok_dk {
+				callee_index = pi_dk
+			}
 		}
 		if callee_index < 0 && call_cb == "delete_key" {
 			if len(e.args) != 2 {
