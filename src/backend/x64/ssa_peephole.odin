@@ -215,6 +215,73 @@ ra_peephole_cmp_jcc :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 	fn.insts = out
 }
 
+// invert_pred returns the flag condition that is true exactly when `p` is not.
+@(private)
+invert_pred :: proc(p: ir.Cmp_Pred) -> ir.Cmp_Pred {
+	switch p {
+	case .Eq:  return .Ne
+	case .Ne:  return .Eq
+	case .Lt:  return .Ge
+	case .Le:  return .Gt
+	case .Gt:  return .Le
+	case .Ge:  return .Lt
+	case .Ult: return .Uge
+	case .Ule: return .Ugt
+	case .Ugt: return .Ule
+	case .Uge: return .Ult
+	}
+	return .Ne
+}
+
+// ra_peephole_jmp_next removes control-flow instructions that carry no
+// information:
+//
+//   - `Jmp L` immediately followed by `Label L` (fallthrough): the jump is
+//     dropped;
+//   - `Jcc L1; Jmp L2; Label L1`: the conditional is inverted to `Jcc !p L2`
+//     and the unconditional jump is dropped (the fallthrough is L1 either
+//     way).
+//
+// Both only look at adjacent instructions, so no other instruction can
+// observe the removed branch.
+@(private)
+ra_peephole_jmp_next :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
+	remove := make([]bool, len(fn.insts))
+	defer delete(remove)
+	insts := fn.insts
+	changed := false
+	for i in 0 ..< len(insts) {
+		if insts[i].op == .Jmp && i + 1 < len(insts) && insts[i + 1].op == .Label && insts[i].imm == i64(insts[i + 1].imm) {
+			remove[i] = true
+			alloc.peeps += 1
+			changed = true
+			continue
+		}
+		if insts[i].op == .Jcc && i + 2 < len(insts) && insts[i + 2].op == .Label && insts[i + 2].imm == insts[i].imm {
+			if insts[i + 1].op == .Jmp {
+				insts[i].op2 = u8(invert_pred(ir.Cmp_Pred(insts[i].op2)))
+				insts[i].imm = insts[i + 1].imm
+				remove[i + 1] = true
+				alloc.peeps += 1
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return
+	}
+	old := fn.insts
+	out := make([dynamic]M_Instr, 0, len(old))
+	defer delete(old)
+	for &inst, k in old {
+		if remove[k] {
+			continue
+		}
+		append(&out, inst)
+	}
+	fn.insts = out
+}
+
 // ra_peepholes runs the post-allocation cleanups on the rewritten MIR.
 @(private)
 ra_peepholes :: proc(fn: ^M_Function, alloc: ^M_Alloc, tt: ^types.Table) {
@@ -222,4 +289,5 @@ ra_peepholes :: proc(fn: ^M_Function, alloc: ^M_Alloc, tt: ^types.Table) {
 		ra_peephole_normalize(fn, alloc, tt)
 	}
 	ra_peephole_cmp_jcc(fn, alloc)
+	ra_peephole_jmp_next(fn, alloc)
 }

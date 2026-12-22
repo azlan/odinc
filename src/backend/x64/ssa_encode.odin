@@ -56,24 +56,195 @@ enc_bind :: proc(s: ^M_Encoder, id: u32) {
 @(private)
 enc_jmp :: proc(s: ^M_Encoder, id: u32) {
 	off := jmp_rel32(&s.m.e)
-	append(&s.fixups, Jump_Fixup{disp_offset = off, label = int(id)})
+	append(&s.fixups, Jump_Fixup{disp_offset = off, label = int(id), kind = .Jmp})
 }
 
 @(private)
 enc_jcc :: proc(s: ^M_Encoder, cond: Condition, id: u32) {
 	off := jcc_rel32(&s.m.e, cond)
-	append(&s.fixups, Jump_Fixup{disp_offset = off, label = int(id)})
+	append(&s.fixups, Jump_Fixup{disp_offset = off, label = int(id), kind = .Jcc, cond = cond})
+}
+
+// SSA_Emit_Lens snapshots the position-bearing lists at the start of a
+// procedure's encoding, so relaxation can re-base exactly the entries it
+// recorded (entries of earlier procedures are untouched).
+@(private)
+SSA_Emit_Lens :: struct {
+	relocations:         int,
+	hasher_value_fixups: int,
+	proc_value_fixups:   int,
+	call_fixups:         int,
+	helper_call_fixups:  int,
+	deep_eq_pending:     int,
+	memcmp_fixups:       int,
+	bounds_fixups:       int,
 }
 
 @(private)
-enc_patch :: proc(s: ^M_Encoder) {
-	for fix in s.fixups {
+enc_capture_lens :: proc(m: ^Module_Builder) -> SSA_Emit_Lens {
+	return SSA_Emit_Lens{
+		relocations = len(m.relocations),
+		hasher_value_fixups = len(m.hasher_value_fixups),
+		proc_value_fixups = len(m.proc_value_fixups),
+		call_fixups = len(m.call_fixups),
+		helper_call_fixups = len(m.helper_call_fixups),
+		deep_eq_pending = len(m.deep_eq_pending),
+		memcmp_fixups = len(m.memcmp_fixups),
+		bounds_fixups = len(m.bounds_fixups),
+	}
+}
+
+// enc_relax_and_patch is the SSA encoder's counterpart of the direct
+// emitter's relax_and_patch_jumps (M8.193): once the procedure body is
+// complete every MIR label is bound, so a branch whose displacement fits in 8
+// bits is re-encoded in its rel8 form, the procedure text is compacted, and
+// every position recorded while encoding it is re-based.
+@(private)
+enc_relax_and_patch :: proc(s: ^M_Encoder, proc_start: int, lens: SSA_Emit_Lens) {
+	m := s.m
+	proc_end := len(m.e.code)
+	if len(s.fixups) == 0 {
+		return
+	}
+	shapes := make([]Jump_Relax, len(s.fixups), context.temp_allocator)
+	for fix, i in s.fixups {
 		assert(fix.label >= 0 && fix.label < len(s.labels), "MIR jump to unknown label")
 		label := s.labels[fix.label]
 		assert(label >= 0, "unbound MIR label")
-		diff := label - (fix.disp_offset + 4)
-		patch_u32(&s.m.e, fix.disp_offset, u32(i32(diff)))
+		is_jmp := fix.kind == .Jmp
+		shapes[i] = Jump_Relax{
+			start = fix.disp_offset - (1 if is_jmp else 2),
+			old_len = 5 if is_jmp else 6,
+			target = label,
+			kind = fix.kind,
+			cond = fix.cond,
+		}
 	}
+
+	// Fixpoint over the short/long decision (monotone: shortening a branch
+	// never increases another branch's distance to its target).
+	cuts := make([dynamic]int, context.temp_allocator)
+	removed := make([dynamic]int, context.temp_allocator)
+	changed := true
+	for changed {
+		changed = false
+		probe := pos_map_build(shapes, &cuts, &removed)
+		for &sh in shapes {
+			if sh.short {
+				continue
+			}
+			disp := pos_map_pos(probe, sh.target) - (pos_map_pos(probe, sh.start) + 2)
+			if sh.target > sh.start {
+				disp -= sh.old_len - 2
+			}
+			if disp >= -128 && disp <= 127 {
+				sh.short = true
+				changed = true
+			}
+		}
+	}
+	pm := pos_map_build(shapes, &cuts, &removed)
+
+	if len(pm.cuts) > 0 {
+		// Compact: copy unchanged stretches, write shortened branches.
+		span := proc_end - proc_start
+		new_span := span - pm.removed[len(pm.removed) - 1]
+		src := m.e.code[proc_start:proc_end]
+		buf := make([]u8, new_span, context.temp_allocator)
+		si, di := 0, 0
+		for sh in shapes {
+			if !sh.short {
+				continue
+			}
+			n := sh.start - proc_start - si
+			copy(buf[di:di + n], src[si:si + n])
+			si += n
+			di += n
+			buf[di] = 0xEB if sh.kind == .Jmp else 0x70 + u8(sh.cond)
+			disp := pos_map_pos(pm, sh.target) - (pos_map_pos(pm, sh.start) + 2)
+			buf[di + 1] = u8(disp & 0xFF)
+			di += 2
+			si += sh.old_len
+		}
+		copy(buf[di:], src[si:])
+		resize(&m.e.code, proc_start)
+		append(&m.e.code, ..buf)
+	}
+
+	// Patch every branch; the decision is final, so assert the fixpoint.
+	for sh in shapes {
+		ns := pos_map_pos(pm, sh.start)
+		nt := pos_map_pos(pm, sh.target)
+		disp := nt - (ns + 2)
+		if !sh.short && sh.target > sh.start {
+			disp -= sh.old_len - 2
+		}
+		if (disp >= -128 && disp <= 127) != sh.short {
+			panic("ssa relax: not a fixpoint")
+		}
+		disp = nt - (ns + (2 if sh.short else sh.old_len))
+		if sh.short {
+			m.e.code[ns + 1] = u8(disp & 0xFF)
+		} else {
+			patch_u32(&m.e, ns + (1 if sh.kind == .Jmp else 2), u32(i32(disp)))
+		}
+	}
+
+	if m.dbg_jumps {
+		for sh in shapes {
+			if sh.kind == .Jmp {
+				m.dbg_jmp_count += 1
+				if sh.short { m.dbg_jmp_short += 1 }
+			} else {
+				m.dbg_jcc_count += 1
+				if sh.short { m.dbg_jcc_short += 1 }
+			}
+		}
+		if len(pm.removed) > 0 {
+			m.dbg_jump_saved += pm.removed[len(pm.removed) - 1]
+		}
+	}
+
+	if len(pm.cuts) == 0 {
+		return
+	}
+	// Re-base every position recorded while this procedure was encoded.
+	for &rel in m.relocations[lens.relocations:] {
+		rel.offset = u64(pos_map_pos(pm, int(rel.offset)))
+	}
+	for &fix in m.hasher_value_fixups[lens.hasher_value_fixups:] {
+		fix.disp_offset = pos_map_pos(pm, fix.disp_offset)
+	}
+	for &fix in m.proc_value_fixups[lens.proc_value_fixups:] {
+		fix.disp_offset = pos_map_pos(pm, fix.disp_offset)
+	}
+	for &fix in m.call_fixups[lens.call_fixups:] {
+		fix.disp_offset = pos_map_pos(pm, fix.disp_offset)
+	}
+	for &fix in m.helper_call_fixups[lens.helper_call_fixups:] {
+		fix.disp_offset = pos_map_pos(pm, fix.disp_offset)
+	}
+	for &fix in m.deep_eq_pending[lens.deep_eq_pending:] {
+		fix.disp_offset = pos_map_pos(pm, fix.disp_offset)
+	}
+	for &fix in m.memcmp_fixups[lens.memcmp_fixups:] {
+		fix.disp_offset = pos_map_pos(pm, fix.disp_offset)
+	}
+	for &fix in m.bounds_fixups[lens.bounds_fixups:] {
+		fix.disp_offset = pos_map_pos(pm, fix.disp_offset)
+	}
+	rebase_text_map(&m.hasher_offsets, pm)
+	rebase_text_map(&m.equal_offsets, pm)
+	rebase_text_map(&m.map_info_offsets, pm)
+	rebase_text_map(&m.map_cell_offsets, pm)
+	rebase_text_map(&m.memcmp_offsets, pm)
+	rebase_text_scalar(&m.hash_bytes_off, pm)
+	rebase_text_scalar(&m.eq_bytes_off, pm)
+	rebase_text_scalar(&m.hash_cstr_off, pm)
+	rebase_text_scalar(&m.eq_cstr_off, pm)
+	rebase_text_scalar(&m.hash_cstr16_off, pm)
+	rebase_text_scalar(&m.eq_cstr16_off, pm)
+	rebase_text_scalar(&m.tls_addr_off, pm)
 }
 
 // enc_cpuid_feature_filter clears the feature bits CPU_FEATURE_CLEARS lists
@@ -191,6 +362,25 @@ enc_store_gp :: proc(s: ^M_Encoder, op: M_Operand, reg: Reg) {
 	case .Imm, .XMM, .None:
 		panic("ssa: invalid GP destination")
 	}
+}
+
+// enc_plain_int_mem reports whether a load/store of `t` is a plain integer or
+// pointer word whose base and destination registers are free: not a vector,
+// packed complex, float, bit_set or big-endian value (those keep the fixed
+// RAX/XMM0 staging because their swap and mask helpers are register-fixed).
+@(private)
+enc_plain_int_mem :: proc(s: ^M_Encoder, t: types.ID) -> bool {
+	if ir.value_class(s.tt, t) == .Vec128 {
+		return false
+	}
+	if effective_endian(s.tt, t) == 2 {
+		return false
+	}
+	#partial switch types.kind_of(s.tt, t) {
+	case .Bit_Set, .Complex64, .F32, .F64:
+		return false
+	}
+	return true
 }
 
 @(private)
@@ -1094,6 +1284,8 @@ encode_mir :: proc(m: ^Module_Builder, fn: ^M_Function, alloc: ^M_Alloc) {
 	// (relative to the module's code start): needed to map a crash or trap
 	// address back to the instruction that produced it.
 	dump_offsets := os.get_env("ODINC_DEBUG_SSA_DUMP_OFFSETS", context.temp_allocator) != ""
+	proc_start := len(m.e.code)
+	lens := enc_capture_lens(m)
 	for &inst, i in fn.insts {
 		if dump_offsets {
 			fmt.eprintfln("off %d @%d %v", i, len(m.e.code), inst.op)
@@ -1115,7 +1307,7 @@ encode_mir :: proc(m: ^Module_Builder, fn: ^M_Function, alloc: ^M_Alloc) {
 	}
 	pop_r64(&m.e, .RBP)
 	ret(&m.e)
-	enc_patch(&s)
+	enc_relax_and_patch(&s, proc_start, lens)
 	alloc.folds += s.folds
 }
 
@@ -1288,14 +1480,24 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_jcc(s, cond_of_pred(ir.Cmp_Pred(inst.op2)), u32(inst.imm))
 
 	case .Cmp:
-		enc_load_gp(s, inst.a, .RAX)
+		// Compare the operands' own registers when they are GPs: the staged
+		// form moved both into RAX/RCX first. The operand order (a - b) is
+		// preserved, so the flags and every predicate on them are unchanged.
+		a := Reg.RAX
+		if inst.a.kind == .GP {
+			a = Reg(u8(inst.a.id))
+		} else {
+			enc_load_gp(s, inst.a, .RAX)
+		}
 		if inst.b.kind == .Frame {
 			// Fold the reload of the second operand into the compare.
-			cmp_reg_r64_m64(e, .RAX, .RBP, -inst.b.disp)
+			cmp_reg_r64_m64(e, a, .RBP, -inst.b.disp)
 			s.folds += 1
+		} else if inst.b.kind == .GP {
+			cmp_r64_r64(e, a, Reg(u8(inst.b.id)))
 		} else {
 			enc_load_gp(s, inst.b, .RCX)
-			cmp_r64_r64(e, .RAX, .RCX)
+			cmp_r64_r64(e, a, .RCX)
 		}
 
 	case .UCmp:
@@ -1308,8 +1510,13 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		}
 
 	case .Test:
-		enc_load_gp(s, inst.a, .RAX)
-		test_r64_r64(e, .RAX, .RAX)
+		if inst.a.kind == .GP {
+			r := Reg(u8(inst.a.id))
+			test_r64_r64(e, r, r)
+		} else {
+			enc_load_gp(s, inst.a, .RAX)
+			test_r64_r64(e, .RAX, .RAX)
+		}
 
 	case .Setcc:
 		emit_bool_from_flags(e, cond_of_pred(ir.Cmp_Pred(inst.op2)))
@@ -1546,15 +1753,27 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			acc = Reg(u8(inst.dst.id))
 		}
 		fold, swapped := alu_fold_plan(inst.op, inst.a.kind, inst.b.kind)
+		// The second source can be used where it already is when it is a GP
+		// register other than the accumulator (loading `a` into the
+		// accumulator would clobber it otherwise); the staged RCX copy is
+		// then one move shorter.
+		b_reg := Reg.RCX
+		if !fold && inst.b.kind == .GP && Reg(u8(inst.b.id)) != acc {
+			b_reg = Reg(u8(inst.b.id))
+		}
 		if fold {
 			enc_load_gp(s, swapped ? inst.b : inst.a, acc)
 		} else if have_acc {
 			// Load b first: it may live in the accumulator's register.
-			enc_load_gp(s, inst.b, .RCX)
+			if b_reg == .RCX {
+				enc_load_gp(s, inst.b, .RCX)
+			}
 			enc_load_gp(s, inst.a, acc)
 		} else {
 			enc_load_gp(s, inst.a, acc)
-			enc_load_gp(s, inst.b, .RCX)
+			if b_reg == .RCX {
+				enc_load_gp(s, inst.b, .RCX)
+			}
 		}
 		if fold {
 			mem := inst.b
@@ -1572,14 +1791,14 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			s.folds += 1
 		} else {
 			#partial switch inst.op {
-			case .Add:  add_r64_r64(e, acc, .RCX)
-			case .Sub:  sub_r64_r64(e, acc, .RCX)
-			case .Adc:  adc_r64_r64(e, acc, .RCX)
-			case .Sbb:  sbb_r64_r64(e, acc, .RCX)
-			case .And:  and_r64_r64(e, acc, .RCX)
-			case .Or:   or_r64_r64(e, acc, .RCX)
-			case .Xor:  xor_r64_r64(e, acc, .RCX)
-			case .IMul: imul_r64_r64(e, acc, .RCX)
+			case .Add:  add_r64_r64(e, acc, b_reg)
+			case .Sub:  sub_r64_r64(e, acc, b_reg)
+			case .Adc:  adc_r64_r64(e, acc, b_reg)
+			case .Sbb:  sbb_r64_r64(e, acc, b_reg)
+			case .And:  and_r64_r64(e, acc, b_reg)
+			case .Or:   or_r64_r64(e, acc, b_reg)
+			case .Xor:  xor_r64_r64(e, acc, b_reg)
+			case .IMul: imul_r64_r64(e, acc, b_reg)
 			}
 		}
 		emit_normalize_reg(e, kind, acc)
@@ -2127,6 +2346,25 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		// imm is a byte displacement from the address operand (the selector's
 		// unrolled blits use it instead of a Lea per word); 0 for plain loads.
 		disp := i32(inst.imm)
+		// Plain integer/pointer loads do not need the fixed RAX staging: the
+		// address operand can be the ModRM base itself and the destination the
+		// loaded register. The staged form cost a copy into RAX before and a
+		// copy out of RAX after every load.
+		if enc_plain_int_mem(s, inst.type) {
+			base := Reg.RAX
+			if inst.a.kind == .GP {
+				base = Reg(u8(inst.a.id))
+			} else {
+				enc_load_gp(s, inst.a, .RAX)
+			}
+			dst := Reg.RAX
+			if inst.dst.kind == .GP {
+				dst = Reg(u8(inst.dst.id))
+			}
+			emit_load_int_from_mem_to_reg(e, kind, dst, base, disp)
+			enc_store_gp(s, inst.dst, dst)
+			return
+		}
 		enc_load_gp(s, inst.a, .RAX)
 		if ir.value_class(s.tt, inst.type) == .Vec128 {
 			movups_xmm_m128(e, .XMM0, .RAX, disp)
@@ -2189,6 +2427,31 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	case .Store:
 		// imm is a byte displacement from the address operand (see .Load).
 		disp := i32(inst.imm)
+		// Plain integer/pointer stores likewise skip the fixed R10/RAX
+		// staging when both operands are already in registers.
+		if enc_plain_int_mem(s, inst.type) {
+			addr := Reg.R10
+			val := Reg.RAX
+			if inst.a.kind == .GP {
+				addr = Reg(u8(inst.a.id))
+			} else {
+				enc_load_gp(s, inst.a, .R10)
+			}
+			if inst.b.kind == .GP {
+				val = Reg(u8(inst.b.id))
+			} else {
+				// The value goes through a scratch register: never clobber a
+				// register that already holds the address.
+				scratch := Reg.RAX
+				if addr == .RAX {
+					scratch = .RCX
+				}
+				enc_load_gp(s, inst.b, scratch)
+				val = scratch
+			}
+			emit_store_int_reg_to_mem(e, kind, addr, disp, val)
+			return
+		}
 		enc_load_gp(s, inst.a, .R10)
 		if ir.value_class(s.tt, inst.type) == .Vec128 {
 			enc_load_vec(s, inst.b, .XMM0)
