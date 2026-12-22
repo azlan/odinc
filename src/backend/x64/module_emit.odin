@@ -17786,6 +17786,29 @@ emit_bitset_compare :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	bind_label(p, done_l)
 }
 
+// emit_pair_operand evaluates `expr` as a 128-bit operand and stores it in the
+// 16-byte slot at -slot(%rbp): a pair-class value is stored as is, a one-word
+// integer is widened to 64 bits (sign or zero) and its high word filled. The
+// frontend can leave a one-word operand in a 128-bit binary (e.g. a map
+// compound assignment whose hand-built binary was not fully coerced), and the
+// literal/load then only defines RAX - the high word must not be the stale RDX.
+@(private)
+emit_pair_operand :: proc(p: ^Proc_Builder, expr: ^checked.Expr, slot: int) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	emit_expr(p, expr)
+	mov_m64_r64(e, .RBP, -i32(slot), .RAX)
+	if types.is_integer(tt, expr.type) && types.size_of(tt, expr.type) <= 8 {
+		if types.is_signed_integer(tt, expr.type) {
+			mov_r64_r64(e, .RDX, .RAX)
+			sar_r64_imm8(e, .RDX, 63)
+		} else {
+			xor_r32_r32(e, .RDX, .RDX)
+		}
+	}
+	mov_m64_r64(e, .RBP, -i32(slot) + 8, .RDX)
+}
+
 @(private)
 emit_int128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
@@ -17796,9 +17819,7 @@ emit_int128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	}
 	t1 := alloc_temp(p, 16)
 	t2 := alloc_temp(p, 16)
-	emit_expr(p, expr.left)
-	mov_m64_r64(e, .RBP, -i32(t1), .RAX)
-	mov_m64_r64(e, .RBP, -i32(t1) + 8, .RDX)
+	emit_pair_operand(p, expr.left, t1)
 	if (expr.binary_op == .Shr || expr.binary_op == .Shl) && expr.right.kind == .Int_Literal {
 		cnt := int(expr.right.int_value)
 		if expr.right.int_hi != 0 {
@@ -17887,9 +17908,7 @@ emit_int128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_int128_dynamic_shift_slots(p, expr.binary_op == .Shl, signed_right, t1)
 		return
 	}
-	emit_expr(p, expr.right)
-	mov_m64_r64(e, .RBP, -i32(t2), .RAX)
-	mov_m64_r64(e, .RBP, -i32(t2) + 8, .RDX)
+	emit_pair_operand(p, expr.right, t2)
 	#partial switch expr.binary_op {
 	case .Eq, .Ne:
 		mov_r64_m64(e, .RAX, .RBP, -i32(t1))

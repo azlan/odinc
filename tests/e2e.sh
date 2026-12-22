@@ -9161,6 +9161,26 @@ main :: proc() -> int {
 build_and_run map_128_compound 42 "$MAP128_COMPOUND"
 build_and_run_ssa map_128_compound 42 "$MAP128_COMPOUND"
 
+# A one-word operand in a 128-bit binary is widened to the pair (the frontend
+# can leave one unconverted): the high word is the sign/zero fill, never the
+# stale RDX of the previous evaluation.
+PAIR_NARROW_OPERAND :: 'package main
+main :: proc() -> int {
+	m := map[int]u128{1 = 0x10000000000000000}
+	y: u64 = 3
+	m[1] += y
+	if u64(m[1] >> 64) != 1 { return 1 }
+	if u64(m[1]) != 3 { return 2 }
+	n := map[int]i128{1 = 0}
+	z: i8 = -1
+	n[1] += z
+	if u64(n[1] >> 64) != 0xffffffffffffffff { return 3 }
+	if u64(n[1]) != 0xffffffffffffffff { return 4 }
+	return 42
+}'
+build_and_run pair_narrow_operand 42 "$PAIR_NARROW_OPERAND"
+build_and_run_ssa pair_narrow_operand 42 "$PAIR_NARROW_OPERAND"
+
 build_and_run bit_set_named_alias_compare 42 'package main
 Wide :: bit_set[0..<128]
 S :: struct { set: Wide }
