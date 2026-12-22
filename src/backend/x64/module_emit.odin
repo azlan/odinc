@@ -1030,7 +1030,15 @@ emit_shift_checked :: proc(p: ^Proc_Builder, kind: types.Kind, is_left: bool) {
 	}
 	emit_jmp(p, done_l)
 	bind_label(p, ok_l)
-	if is_left {
+	if kind == .U32 {
+		// The 32-bit shift truncates to 32 bits and zero-extends, exactly the
+		// canonical u32 form (the guard above keeps the count below 32).
+		if is_left {
+			shl_r32_cl(e, .RAX)
+		} else {
+			shr_r32_cl(e, .RAX)
+		}
+	} else if is_left {
 		shl_r64_cl(e, .RAX)
 	} else if signed {
 		sar_r64_cl(e, .RAX)
@@ -6847,10 +6855,10 @@ emit_compound_op :: proc(p: ^Proc_Builder, op: checked.Assign_Op, kind: types.Ki
 		emit_normalize_rax(e, kind)
 	case .Shl:
 		emit_shift_checked(p, kind, true)
-		emit_normalize_rax(e, kind)
+		if kind != .U32 { emit_normalize_rax(e, kind) }
 	case .Shr:
 		emit_shift_checked(p, kind, false)
-		emit_normalize_rax(e, kind)
+		if kind != .U32 { emit_normalize_rax(e, kind) }
 	case .LAnd:
 		and_r64_r64(e, .RAX, .RCX)
 		emit_normalize_rax(e, kind)
@@ -10959,7 +10967,7 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 		case .Xor: xor_r64_r64(e, .RAX, .RCX)
 		case .Shl:
 			emit_shift_checked(p, elem_kind, true)
-			if is_int_scalar_kind(elem_kind) { emit_normalize_rax(e, elem_kind) }
+			if is_int_scalar_kind(elem_kind) && elem_kind != .U32 { emit_normalize_rax(e, elem_kind) }
 		case .Shr:
 			// A lane load may be zero extended: sign extend a signed
 			// narrow element first so the shift (and its sign fill) sees
@@ -10975,7 +10983,7 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 				}
 			}
 			emit_shift_checked(p, elem_kind, false)
-			if is_int_scalar_kind(elem_kind) { emit_normalize_rax(e, elem_kind) }
+			if is_int_scalar_kind(elem_kind) && elem_kind != .U32 { emit_normalize_rax(e, elem_kind) }
 		case .Min, .Max:
 			{
 				if is_signed_int_kind(elem_kind) {
@@ -17605,8 +17613,19 @@ emit_binary_const_right :: proc(p: ^Proc_Builder, expr: ^checked.Expr, left_kind
 		}
 		emit_expr(p, expr.left)
 		if op == .Shl {
-			shl_r64_imm8(e, .RAX, u8(v))
-			emit_normalize_rax(e, left_kind)
+			if left_kind == .U32 {
+				if v >= 32 {
+					// Every bit is shifted out of a 32-bit value.
+					xor_r32_r32(e, .RAX, .RAX)
+				} else {
+					// The 32-bit shift truncates and zero-extends: the
+					// canonical u32 form, no mov eax,eax needed.
+					shl_r32_imm8(e, .RAX, u8(v))
+				}
+			} else {
+				shl_r64_imm8(e, .RAX, u8(v))
+				emit_normalize_rax(e, left_kind)
+			}
 		} else if signed {
 			// Arithmetic and logical right shifts preserve the canonical
 			// representation (sign bits stay sign bits, zeros stay zeros).
@@ -18698,23 +18717,42 @@ simple_operand_supported :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> bool 
 		dst_k := types.kind_of(tt, expr.type)
 		return is_int_scalar_kind(dst_k) && !conversion_needs_normalize(src_k, dst_k) && simple_operand_supported(p, expr.left)
 	case .Binary:
-		// `leaf ± literal`: the common index shape `i - 1`. Pointer
+		// `leaf op literal`: the common index/shift/mask shapes. Pointer
 		// arithmetic scales by the element size, so only integers qualify.
-		if expr.binary_op != .Add && expr.binary_op != .Sub {
+		kind_b := types.kind_of(tt, expr.type)
+		if !is_int_scalar_kind(kind_b) {
 			return false
 		}
-		if !is_int_scalar_kind(types.kind_of(tt, expr.type)) {
+		op_b := expr.binary_op
+		#partial switch op_b {
+		case .Add, .Sub, .And, .Or, .Xor, .Mul, .Shl, .Shr:
+		case:
 			return false
 		}
-		if expr.left != nil && expr.left.kind == .Int_Literal && expr.left.int_hi == 0 && expr.binary_op == .Add {
-			_, fits := imm32_exact(expr.left.int_value)
-			return fits && simple_operand_supported(p, expr.right)
+		leaf_e := expr.left
+		lit_e := expr.right
+		#partial switch op_b {
+		case .Add, .And, .Or, .Xor, .Mul:
+			if expr.left != nil && expr.left.kind == .Int_Literal {
+				leaf_e = expr.right
+				lit_e = expr.left
+			}
 		}
-		if expr.right == nil || expr.right.kind != .Int_Literal || expr.right.int_hi != 0 {
+		if leaf_e == nil || lit_e == nil || lit_e.kind != .Int_Literal || lit_e.int_hi != 0 {
 			return false
 		}
-		_, fits := imm32_exact(expr.right.int_value)
-		return fits && simple_operand_supported(p, expr.left)
+		v := lit_e.int_value
+		if op_b == .Shl || op_b == .Shr {
+			if kind_b != .U32 && v >= 64 {
+				return false
+			}
+		} else {
+			_, fits := imm32_exact(v)
+			if !fits && !(kind_b == .U32 && v <= 0xffffffff) {
+				return false
+			}
+		}
+		return simple_operand_supported(p, leaf_e)
 	}
 	return false
 }
@@ -18913,52 +18951,124 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 		emit_load_int_from_mem_indexed(e, types.kind_of(tt, expr.type), dst, dst, .R11, scale)
 		return true
 	case .Binary:
-		// `leaf ± literal` (see simple_operand_supported): validate fully
-		// before emitting anything, since callers fall back to the generic
-		// path when this returns false. `literal + leaf` is the same by
-		// commutativity of addition.
-		if expr.binary_op != .Add && expr.binary_op != .Sub {
-			return false
-		}
+		// `leaf op literal` - the common `i - 1`, `x << 8`, `x & mask` shapes.
+		// Validate fully before emitting anything, since callers fall back to
+		// the generic path when this returns false.
 		kind_b := types.kind_of(tt, expr.type)
 		if !is_int_scalar_kind(kind_b) {
 			return false
 		}
+		op_b := expr.binary_op
+		#partial switch op_b {
+		case .Add, .Sub, .And, .Or, .Xor, .Mul, .Shl, .Shr:
+		case:
+			return false
+		}
+		// A commutative op can take its literal on either side.
+		leaf_e := expr.left
+		lit_e := expr.right
+		#partial switch op_b {
+		case .Add, .And, .Or, .Xor, .Mul:
+			if expr.left != nil && expr.left.kind == .Int_Literal {
+				leaf_e = expr.right
+				lit_e = expr.left
+			}
+		}
+		if leaf_e == nil || lit_e == nil || lit_e.kind != .Int_Literal || lit_e.int_hi != 0 {
+			return false
+		}
+		v := lit_e.int_value
 		imm: u32
 		fits := false
-		if expr.left != nil && expr.left.kind == .Int_Literal && expr.left.int_hi == 0 && expr.binary_op == .Add {
-			if !simple_operand_supported(p, expr.right) {
-				return false
-			}
-			imm, fits = imm32_exact(expr.left.int_value)
-			if !fits {
-				return false
-			}
-			if !emit_simple_operand_to_reg(p, expr.right, dst) {
+		if op_b == .Shl || op_b == .Shr {
+			// Counts past the operand width are encoded as a zero result
+			// (or the sign fill); the 64-bit forms only cover v < 64.
+			if kind_b != .U32 && v >= 64 {
 				return false
 			}
 		} else {
-			if expr.right == nil || expr.right.kind != .Int_Literal || expr.right.int_hi != 0 {
-				return false
+			imm, fits = imm32_exact(v)
+			if kind_b == .U32 && v <= 0xffffffff {
+				// The 32-bit immediate form is exact for every u32.
+				imm = u32(v)
+				fits = true
 			}
-			imm, fits = imm32_exact(expr.right.int_value)
 			if !fits {
-				return false
-			}
-			if !emit_simple_operand_to_reg(p, expr.left, dst) {
 				return false
 			}
 		}
-		if kind_b == .U32 {
-			// The 32-bit form zero-extends: canonical u32 without a fixup.
-			emit_alu_r32_imm32(e, 0 if expr.binary_op == .Add else 5, dst, imm)
-		} else {
-			if expr.binary_op == .Add {
+		if !simple_operand_supported(p, leaf_e) {
+			return false
+		}
+		if !emit_simple_operand_to_reg(p, leaf_e, dst) {
+			return false
+		}
+		#partial switch op_b {
+		case .Add:
+			if kind_b == .U32 {
+				emit_alu_r32_imm32(e, 0, dst, imm)
+			} else {
 				add_r64_imm32(e, dst, imm)
+				emit_normalize_reg(e, kind_b, dst)
+			}
+		case .Sub:
+			if kind_b == .U32 {
+				emit_alu_r32_imm32(e, 5, dst, imm)
 			} else {
 				sub_r64_imm32(e, dst, imm)
+				emit_normalize_reg(e, kind_b, dst)
 			}
-			emit_normalize_reg(e, kind_b, dst)
+		case .And:
+			if kind_b == .U32 {
+				emit_alu_r32_imm32(e, 4, dst, imm)
+			} else {
+				and_r64_imm32(e, dst, imm)
+				if !mask_keeps_canonical(kind_b, u64(imm)) {
+					emit_normalize_reg(e, kind_b, dst)
+				}
+			}
+		case .Or:
+			if kind_b == .U32 {
+				emit_alu_r32_imm32(e, 1, dst, imm)
+			} else {
+				or_r64_imm32(e, dst, imm)
+				emit_normalize_reg(e, kind_b, dst)
+			}
+		case .Xor:
+			if kind_b == .U32 {
+				emit_alu_r32_imm32(e, 6, dst, imm)
+			} else {
+				xor_r64_imm32(e, dst, imm)
+				emit_normalize_reg(e, kind_b, dst)
+			}
+		case .Mul:
+			if kind_b == .U32 {
+				imul_r32_r32_imm32(e, dst, dst, u32(v))
+			} else {
+				imul_r64_r64_imm32(e, dst, dst, imm)
+				emit_normalize_reg(e, kind_b, dst)
+			}
+		case .Shl:
+			if v >= u64(kind_bit_width(kind_b)) {
+				xor_r32_r32(e, dst, dst)
+			} else if kind_b == .U32 {
+				shl_r32_imm8(e, dst, u8(v))
+			} else {
+				shl_r64_imm8(e, dst, u8(v))
+				emit_normalize_reg(e, kind_b, dst)
+			}
+		case .Shr:
+			if is_signed_int_kind(kind_b) {
+				sar_r64_imm8(e, dst, u8(v))
+			} else if v >= u64(kind_bit_width(kind_b)) {
+				xor_r32_r32(e, dst, dst)
+			} else if kind_b == .U32 {
+				shr_r32_imm8(e, dst, u8(v))
+			} else {
+				shr_r64_imm8(e, dst, u8(v))
+			}
+		case:
+			unreachable()
 		}
 		return true
 	}
@@ -21723,7 +21833,7 @@ case .Complex_Construct:
 				emit_int_alu_norm(p, 6, left_kind)
 			case .Shl:
 				emit_shift_checked(p, left_kind, true)
-				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
+				if is_int_scalar_kind(left_kind) && left_kind != .U32 { emit_normalize_rax(e, left_kind) }
 			case .Shr:
 				emit_shift_checked(p, left_kind, false)
 			case .Not_In:

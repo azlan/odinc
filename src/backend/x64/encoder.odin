@@ -667,6 +667,14 @@ imul_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) {
 	append(&e.code, 0x0F, 0xAF, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 }
 
+// imul r32, r32, imm32 (69 /r id)
+imul_r32_r32_imm32 :: proc(e: ^Emitter, dst, src: Reg, imm: u32) {
+	peep_kill(e, dst)
+	emit_rex(e, false, dst, src)
+	append(&e.code, 0x69, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	emit_u32(e, imm)
+}
+
 // mov r32, imm32: zero-extends the immediate into the 64-bit register.
 // Safe for addresses only when the address is below 4 GiB.
 mov_r32_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
@@ -790,6 +798,28 @@ shr_r64_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
 sar_r64_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
 	peep_kill(e, reg)
 	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
+	append(&e.code, 0xC1, 0xC0 | (7 << 3) | (u8(reg) & 0x07), count)
+}
+
+// shl r32, imm8: the 32-bit result zero-extends into the full register, which
+// is the canonical u32 form.
+shl_r32_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
+	peep_kill(e, reg)
+	emit_rex_bits(e, false, false, false, (u8(reg) & 0x08) != 0)
+	append(&e.code, 0xC1, 0xC0 | (4 << 3) | (u8(reg) & 0x07), count)
+}
+
+// shr r32, imm8
+shr_r32_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
+	peep_kill(e, reg)
+	emit_rex_bits(e, false, false, false, (u8(reg) & 0x08) != 0)
+	append(&e.code, 0xC1, 0xC0 | (5 << 3) | (u8(reg) & 0x07), count)
+}
+
+// sar r32, imm8
+sar_r32_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
+	peep_kill(e, reg)
+	emit_rex_bits(e, false, false, false, (u8(reg) & 0x08) != 0)
 	append(&e.code, 0xC1, 0xC0 | (7 << 3) | (u8(reg) & 0x07), count)
 }
 
@@ -1841,6 +1871,20 @@ sar_r64_cl :: proc(e: ^Emitter, dst: Reg) {
 shr_r64_cl :: proc(e: ^Emitter, dst: Reg) {
 	peep_kill(e, dst)
 	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
+	append(&e.code, 0xD3, 0xE8 | (u8(dst) & 0x07))
+}
+
+// shl r32, cl
+shl_r32_cl :: proc(e: ^Emitter, dst: Reg) {
+	peep_kill(e, dst)
+	emit_rex_bits(e, false, false, false, (u8(dst) & 0x08) != 0)
+	append(&e.code, 0xD3, 0xE0 | (u8(dst) & 0x07))
+}
+
+// shr r32, cl (logical)
+shr_r32_cl :: proc(e: ^Emitter, dst: Reg) {
+	peep_kill(e, dst)
+	emit_rex_bits(e, false, false, false, (u8(dst) & 0x08) != 0)
 	append(&e.code, 0xD3, 0xE8 | (u8(dst) & 0x07))
 }
 
