@@ -48,6 +48,14 @@ test_interface_delta_shared_identity :: proc(t: ^testing.T) {
 		testing.expect_value(t, pd.params[0], foo)
 		testing.expect_value(t, pd.returns[0], add_pointer(&merged, foo))
 	}
+	ncb := find_named_exact(&merged, "Never_Cb")
+	testing.expect(t, ncb != INVALID)
+	if ncb != INVALID {
+		// The diverging marker survived the delta interface, and the plain
+		// `proc()` did not absorb the entry.
+		testing.expect_value(t, proc_data(&merged, ncb).is_never, true)
+		testing.expect_value(t, len(proc_data(&merged, ncb).returns), 0)
+	}
 
 	// Idempotent.
 	infos_before := len(merged.infos)

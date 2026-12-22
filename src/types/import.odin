@@ -213,6 +213,7 @@ er_proc_data :: proc(r: ^Export_Reader) -> Proc_Data {
 	pd.is_contextless = er_bool(r)
 	pd.variadic_elem = er_id(r)
 	pd.variadic_index = er_int(r)
+	pd.is_never = er_bool(r)
 	return pd
 }
 
@@ -474,7 +475,7 @@ import_union_side :: proc(st: ^Import_State, src_index: int) -> int {
 
 @(private)
 proc_signature_equal :: proc(epd: ^Proc_Data, params, returns: []ID, src: Proc_Data, variadic_elem: ID) -> bool {
-	if epd.is_variadic != src.is_variadic || epd.is_contextless != src.is_contextless ||
+	if epd.is_never != src.is_never || epd.is_variadic != src.is_variadic || epd.is_contextless != src.is_contextless ||
 	   epd.variadic_elem != variadic_elem || epd.variadic_index != src.variadic_index ||
 	   len(epd.params) != len(params) || len(epd.returns) != len(returns) {
 		return false
@@ -546,6 +547,7 @@ import_materialize_proc :: proc(st: ^Import_State, i: int) -> ID {
 			npd: Proc_Data
 			npd.params = params
 			npd.returns = returns
+			npd.is_never = pd.is_never
 			npd.is_variadic = pd.is_variadic
 			npd.is_contextless = pd.is_contextless
 			npd.variadic_elem = variadic_elem

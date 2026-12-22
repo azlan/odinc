@@ -23,7 +23,7 @@ import "core:fmt"
 import "core:slice"
 import "core:strings"
 
-INTERFACE_FORMAT_VERSION :: u16(9)
+INTERFACE_FORMAT_VERSION :: u16(10)
 INTERFACE_FLAG_DELTA :: u16(1)
 
 @(private)
@@ -75,6 +75,7 @@ Payload :: struct {
 	// procedure properties
 	is_variadic:    bool,
 	is_contextless: bool,
+	is_never:       bool,
 	variadic_elem:  Ref,
 	variadic_index: int,
 }
@@ -276,6 +277,7 @@ ew_record :: proc(w: ^[dynamic]u8, t: ^Table, id: ID, memo: ^Key_Memo) {
 		}
 		ew_bool(w, pd.is_variadic)
 		ew_bool(w, pd.is_contextless)
+		ew_bool(w, pd.is_never)
 		ew_ref(w, t, pd.variadic_elem, memo)
 		ew_int(w, pd.variadic_index)
 	}
@@ -576,6 +578,7 @@ er_record_payload :: proc(r: ^Export_Reader, key: string) -> Record {
 		rec.payload.param_names = names
 		rec.payload.is_variadic = er_bool(r)
 		rec.payload.is_contextless = er_bool(r)
+		rec.payload.is_never = er_bool(r)
 		rec.payload.variadic_elem = er_ref(r)
 		rec.payload.variadic_index = er_int(r)
 	case:
@@ -749,7 +752,7 @@ materialize_record :: proc(ii: ^Interface_Import, rec: ^Record) -> ID {
 					names[i] = strings.clone(s)
 				}
 			}
-			proc_id := add_proc_type(t, params[:], returns[:], rec.payload.is_variadic, rec.payload.is_contextless, va, rec.payload.variadic_index, names)
+			proc_id := add_proc_type(t, params[:], returns[:], rec.payload.is_variadic, rec.payload.is_contextless, va, rec.payload.variadic_index, names, nil, rec.payload.is_never)
 			id = add_named_proc_type(t, name, proc_id) if named else proc_id
 		case .Struct:
 			placeholder := name

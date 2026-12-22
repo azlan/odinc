@@ -10,7 +10,7 @@
 //   p:<k>  mp:<k>  sl:<k>  dy:<k>  dyf:<cap>:<k>
 //   ar:<len>:<k>  ae:<idx>:<k>:<sparse>  m:<key-k>:<value-k>
 //   bs:<elem-k>:<lo>:<hi>:<under-k>:<len>  si:<lanes>:<k>  mx:<r>x<c>:<major>:<k>
-//   pr:<p0,p1,...>-><r0,...>:<variadic>:<contextless>:<va-elem-k>:<va-index>
+//   pr:<p0,p1,...>-><r0,...>:<variadic>:<contextless>:<va-elem-k>:<va-index>:<never>
 //   st:<name>:<k>@<off>:<using>:<subtype>;<tag>;...;<size>/<align>/<flags>
 //   un:<k0,k1,...>:<no-nil>:<shared-nil>  di:<k>  soa:<kind>:<n>:<k>  sp:<k>
 //   en:<under-k>:<len>:<min>:<max>
@@ -314,6 +314,8 @@ write_key :: proc(b: ^strings.Builder, t: ^Table, id: ID, info: Info, memo: ^Key
 		strings.write_string(b, va)
 		strings.write_byte(b, ':')
 		key_write_int(b, i64(pd.variadic_index))
+		strings.write_byte(b, ':')
+		key_write_bool(b, pd.is_never)
 	case .Struct:
 		sd := &t.structs[info.struct_index]
 		strings.write_string(b, "st:")
@@ -634,7 +636,7 @@ type_equal_memo :: proc(ta: ^Table, a_id: ID, tb: ^Table, b_id: ID, memo: ^map[T
 			if ok {
 				ap := ta.proc_types[ai.proc_index]
 				bp := tb.proc_types[bi.proc_index]
-				ok = ap.is_variadic == bp.is_variadic && ap.is_contextless == bp.is_contextless &&
+				ok = ap.is_never == bp.is_never && ap.is_variadic == bp.is_variadic && ap.is_contextless == bp.is_contextless &&
 				     ap.variadic_index == bp.variadic_index && len(ap.params) == len(bp.params) &&
 				     len(ap.returns) == len(bp.returns) && len(ap.param_names) == len(bp.param_names)
 				if ok {

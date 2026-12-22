@@ -32,6 +32,9 @@ build_corpus :: proc(t: ^Table) {
 
 	proc_ty := add_proc_type(t, []ID{INT, STRING}, []ID{BOOL}, false, false, INVALID, -1, []string{"a", "b"})
 	_ = add_named_proc_type(t, "Callback", proc_ty)
+	// Diverging procedure type: same shape as `proc()` but with the never
+	// marker, which must survive the roundtrip as a distinct type.
+	_ = add_proc_type(t, nil, nil, false, false, INVALID, -1, nil, nil, true)
 
 	point := add_struct_placeholder(t, "Point")
 	pdata := struct_data(t, point)
@@ -103,6 +106,13 @@ test_export_roundtrip_corpus :: proc(t: ^testing.T) {
 	testing.expect_value(t, find_named_exact(&dst, "Point"), find_named_exact(&src, "Point"))
 	testing.expect_value(t, find_named_exact(&dst, "MyInt"), find_named_exact(&src, "MyInt"))
 	testing.expect_value(t, len(struct_data(&dst, find_named_exact(&dst, "Point")).fields), 2)
+
+	// A diverging proc type stays distinct from `proc()` after the roundtrip.
+	plain := add_proc_type(&dst, nil, nil, false)
+	never := add_proc_type(&dst, nil, nil, false, false, INVALID, -1, nil, nil, true)
+	testing.expect(t, never != plain)
+	testing.expect_value(t, proc_data(&dst, never).is_never, true)
+	testing.expect_value(t, proc_data(&dst, plain).is_never, false)
 }
 
 @(test)
@@ -325,6 +335,9 @@ build_pkg_b :: proc(t: ^Table) {
 	info_of(t, bar).align = 8
 	pt := add_proc_type(t, []ID{foo}, []ID{add_pointer(t, foo)}, false)
 	_ = add_named_proc_type(t, "Foo_Cb", pt)
+	// A diverging procedure type: the interface payload must carry the never
+	// marker or the imported `proc() -> !` collapses into `proc()`.
+	_ = add_named_proc_type(t, "Never_Cb", add_proc_type(t, nil, nil, false, false, INVALID, -1, nil, nil, true))
 }
 
 @(test)

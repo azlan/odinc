@@ -113,6 +113,11 @@ Field :: struct {
 Proc_Data :: struct {
 	params: [dynamic]ID,
 	returns: [dynamic]ID,
+	// is_never marks a diverging procedure type (`proc() -> !`): a call does
+	// not transfer control back. The reference keeps this as Proc.diverging
+	// with no results, so `-> !` contributes no entry to returns; the flag is
+	// what distinguishes it from `proc()`.
+	is_never: bool,
 	param_names: []string,
 	// AST default-argument expressions, parallel to params (nil entry = no
 	// default). Source-level only: defaults are not part of type identity
@@ -1283,10 +1288,10 @@ is_proc_type :: proc(t: ^Table, id: ID) -> bool #no_bounds_check {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].kind == .Procedure
 }
 
-add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool, is_contextless: bool = false, variadic_elem: ID = INVALID, variadic_index: int = -1, param_names: []string = nil, defaults: []^ast.Expr = nil) -> ID {
+add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool, is_contextless: bool = false, variadic_elem: ID = INVALID, variadic_index: int = -1, param_names: []string = nil, defaults: []^ast.Expr = nil, is_never: bool = false) -> ID {
 	for i in t.proc_infos {
 		pd := &t.proc_types[t.infos[i].proc_index]
-		if pd.is_variadic != is_variadic || pd.is_contextless != is_contextless || pd.variadic_elem != variadic_elem || pd.variadic_index != variadic_index || len(pd.params) != len(params) || len(pd.returns) != len(returns) {
+		if pd.is_never != is_never || pd.is_variadic != is_variadic || pd.is_contextless != is_contextless || pd.variadic_elem != variadic_elem || pd.variadic_index != variadic_index || len(pd.params) != len(params) || len(pd.returns) != len(returns) {
 			continue
 		}
 		same := true
@@ -1312,6 +1317,7 @@ add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool,
 		}
 	}
 	pd_copy: Proc_Data
+	pd_copy.is_never = is_never
 	pd_copy.is_variadic = is_variadic
 	pd_copy.variadic_elem = variadic_elem
 	pd_copy.variadic_index = variadic_index

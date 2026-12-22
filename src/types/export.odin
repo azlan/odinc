@@ -60,7 +60,8 @@ Export_Error :: enum {
 }
 
 EXPORT_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'X', 'D', '0', '1'}
-EXPORT_FORMAT_VERSION :: u16(2)
+// v3: Proc_Data.is_never (diverging procedure types).
+EXPORT_FORMAT_VERSION :: u16(3)
 EXPORT_HEADER_SIZE :: 12
 EXPORT_SECTION_HEADER_SIZE :: 6
 EXPORT_FLAGS_SUPPORTED :: u16(0)
@@ -336,6 +337,7 @@ ew_proc_data :: proc(w: ^[dynamic]u8, pd: Proc_Data) {
 	ew_bool(w, pd.is_contextless)
 	ew_id(w, pd.variadic_elem)
 	ew_int(w, pd.variadic_index)
+	ew_bool(w, pd.is_never)
 }
 
 @(private)
@@ -574,7 +576,7 @@ proc_data_equal :: proc(a, b: Proc_Data) -> bool {
 	if len(a.params) != len(b.params) || len(a.returns) != len(b.returns) ||
 	   len(a.param_names) != len(b.param_names) || a.is_variadic != b.is_variadic ||
 	   a.is_contextless != b.is_contextless || a.variadic_elem != b.variadic_elem ||
-	   a.variadic_index != b.variadic_index {
+	   a.variadic_index != b.variadic_index || a.is_never != b.is_never {
 		return false
 	}
 	for i in 0 ..< len(a.params) {

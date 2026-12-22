@@ -153,6 +153,30 @@ test_type_key_cycle_terminates :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_type_key_proc_never :: proc(t: ^testing.T) {
+	tt: Table
+	table_init(&tt)
+	defer table_destroy(&tt)
+	plain := add_proc_type(&tt, []ID{INT}, nil, false)
+	never := add_proc_type(&tt, []ID{INT}, nil, false, false, INVALID, -1, nil, nil, true)
+	// The diverging marker is part of the type identity.
+	testing.expect(t, plain != never)
+	kp := type_key(&tt, plain)
+	defer delete(kp)
+	kn := type_key(&tt, never)
+	defer delete(kn)
+	testing.expectf(t, kp != kn, "%q == %q", kp, kn)
+
+	// The canonical name carries the reference's trailing '!'.
+	cp := canonical_type_name(&tt, plain)
+	defer delete(cp)
+	cn := canonical_type_name(&tt, never)
+	defer delete(cn)
+	testing.expect_value(t, cp, "proc(_:int)")
+	testing.expect_value(t, cn, "proc(_:int)!")
+}
+
+@(test)
 test_origin_of :: proc(t: ^testing.T) {
 	tt: Table
 	table_init(&tt)

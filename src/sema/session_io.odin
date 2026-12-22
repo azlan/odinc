@@ -766,7 +766,7 @@ restore_generic_templates :: proc(s: ^Session, r: ^persist.Reader, file: ^ast.Fi
 // was written against. types.EXPORT_FORMAT_VERSION is checked against it, so
 // a format bump disables the reuse until this verifier is updated.
 @(private)
-SESSION_TABLE_EXPORT_VERSION :: u16(2)
+SESSION_TABLE_EXPORT_VERSION :: u16(3)
 
 @(private)
 tr_id :: proc(r: ^persist.Reader) -> types.ID {
@@ -1084,6 +1084,7 @@ tr_proc_data :: proc(r: ^persist.Reader, pd: types.Proc_Data) -> bool {
 	if persist.get_bool(r) != pd.is_contextless { return false }
 	if tr_id(r) != pd.variadic_elem { return false }
 	if persist.get_int(r) != pd.variadic_index { return false }
+	if persist.get_bool(r) != pd.is_never { return false }
 	return r.ok
 }
 

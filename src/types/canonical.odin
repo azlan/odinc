@@ -221,6 +221,10 @@ write_type_name :: proc(t: ^Table, b: ^strings.Builder, id_in: ID, sep: string, 
 			strings.write_string(b, "->")
 			write_param_list(t, b, pd.returns[:], pd, sep, depth, display, false)
 		}
+		if pd.is_never {
+			// The reference's canonical writer appends '!' after the results.
+			strings.write_byte(b, '!')
+		}
 	case .Union:
 		if info.name != "" && !type_name_is_anon(info.name) {
 			write_named(t, b, id, info, sep, depth, display)

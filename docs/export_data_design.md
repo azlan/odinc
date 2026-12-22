@@ -123,7 +123,7 @@ map        mp2:<k(key)>:<k(value)>
 bit-set    bs:<k(elem)>:<lo>:<hi>:<k(underlying)>
 simd       si:<lanes>:<k(elem)>
 matrix     mx:<rows>:<cols>:<row-major>:<k(elem)>
-proc       pr:<k(p0),...>-><k(r0),...>:<variadic>:<contextless>
+proc       pr:<k(p0),...>-><k(r0),...>:<variadic>:<contextless>:<va-elem>:<va-index>:<never>
 struct     st:<field name>:<k(type)>@<offset>,... ;<size>/<align>
 union      un:<k(v0),...>:<no-nil>:<shared-nil>
 distinct   di:<k(base)>   (named distincts use their named key)
