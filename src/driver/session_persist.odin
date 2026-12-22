@@ -618,6 +618,9 @@ Session_Prev :: struct {
 	checksum_ok:     bool,
 	hashes:          []x64.Proc_Hash,
 	body_hashes:     []packages.Fingerprint,
+	// The type-table bytes the payload stores (a view into buf), for the
+	// save-side reuse of an unchanged table.
+	table:           []u8,
 	pkg_records:     []Session_Pkg_Record,
 	imports_fp:      packages.Fingerprint,
 	types_fp:        u64,
@@ -776,6 +779,19 @@ session_persist_read_prev :: proc(slot: packages.Fingerprint) -> (prev: Session_
 		return
 	}
 	prev.payload = data[SESSION_PERSIST_HEADER + r.off:]
+	// Locate the type-table bytes (the second payload field: the apd list,
+	// then the length-prefixed table). A corrupt length refuses the reuse,
+	// never the entry: the caller only reads `table` for the reuse decision.
+	pr := persist.reader_make(prev.payload)
+	n_apd := int(persist.get_u32(&pr))
+	tt_len := -1
+	if pr.ok && n_apd >= 0 && n_apd <= 1 << 24 {
+		persist.skip(&pr, n_apd * 8)
+		tt_len = int(persist.get_u32(&pr))
+	}
+	if pr.ok && tt_len > 0 && tt_len <= len(prev.payload) - pr.off {
+		prev.table = prev.payload[pr.off:pr.off + tt_len]
+	}
 	prev.ok = true
 	return
 }
@@ -874,36 +890,63 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 	defer delete(prev_ranges)
 	payload := persist.writer_make()
 	defer persist.writer_destroy(&payload)
+	// The type-table export is the largest fixed cost of a save, and the
+	// table rarely changes. When the previous entry's table bytes are
+	// verified to reconstruct this table on import
+	// (sema.session_table_export_matches replays the export format against
+	// the table and applies the importer's map normalization), the delta
+	// writes those bytes verbatim and the export is skipped: the entry
+	// restores exactly what the current session holds, so every load-side
+	// validation is unchanged.
 	tt_data: []u8
+	tt_reused := false
+	if use_delta && len(prev.table) > 0 && sema.session_table_export_matches(&session.program.types, prev.table) {
+		tt_reused = true
+		if debug { fmt.eprintfln("session persist save: type table reused (%d bytes)", len(prev.table)) }
+	}
 	export_ok := false
 	if use_delta {
-		export_ok = sema.session_export_delta(session, &payload, &tt_data, prev.payload, prev_ranges, changed)
+		export_ok = sema.session_export_delta(session, &payload, &tt_data, prev.payload, prev_ranges, changed, tt_reused ? prev.table : nil)
 	}
 	if !export_ok {
+		// A refused delta may already have written part of the payload:
+		// start the full export from empty instead of appending to it, and
+		// drop any table bytes the partial export produced.
+		resize(&payload.buf, 0)
+		if tt_data != nil {
+			delete(tt_data)
+			tt_data = nil
+		}
+		tt_reused = false
 		export_ok = sema.session_export(session, &payload, &tt_data)
 	}
 	if !export_ok {
 		if debug { fmt.eprintln("session persist: export refused") }
 		return false
 	}
-	defer delete(tt_data)
+	defer if !tt_reused { delete(tt_data) }
 	// The table is validated through a normalized fingerprint: importing the
 	// export identity-style into a fresh table is the same operation the
 	// resume performs, so both sides see identical bytes. When the raw
 	// table bytes are unchanged from the previous entry, its normalized
 	// fingerprint is reused as-is.
-	raw_tt_fp: u64 = 0xcbf29ce484222325
-	for b in tt_data {
-		raw_tt_fp = (raw_tt_fp ~ u64(b)) * 0x100000001b3
-	}
-	// The normalized fingerprint is a pure function of the raw table bytes:
-	// when they are unchanged from the previous entry, its stored value is
-	// reused and the (import + re-export) normalization is skipped.
+	raw_tt_fp: u64
 	table_fp: u64
-	if have_prev && raw_tt_fp == prev.raw_tt_fp {
+	if tt_reused {
+		// The bytes are the previous entry's: its header already stores the
+		// fingerprints they were written with.
+		raw_tt_fp = prev.raw_tt_fp
 		table_fp = prev.types_fp
 	} else {
-		table_fp = normalized_table_fp(tt_data)
+		raw_tt_fp = 0xcbf29ce484222325
+		for b in tt_data {
+			raw_tt_fp = (raw_tt_fp ~ u64(b)) * 0x100000001b3
+		}
+		if have_prev && raw_tt_fp == prev.raw_tt_fp {
+			table_fp = prev.types_fp
+		} else {
+			table_fp = normalized_table_fp(tt_data)
+		}
 	}
 	ident := persist.writer_make()
 	defer persist.writer_destroy(&ident)

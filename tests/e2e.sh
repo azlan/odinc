@@ -22672,6 +22672,78 @@ else
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
 
+# An unchanged type table is not re-exported on save: the previous entry's
+# table bytes are verified to reconstruct the current table and written
+# verbatim. The entry saved that way must still resume, and every resumed
+# binary must match a clean build byte for byte.
+TR_DIR="$TMP/sess_table_proj"
+TR_CACHE="$TMP/sess_table_cache"
+TR_REF="$TMP/sess_table_ref"
+mkdir -p "$TR_DIR"
+cat > "$TR_DIR/main.odin" <<'ODINEOF'
+package main
+
+import "core:fmt"
+
+Node :: struct {
+	value: int,
+	next:  ^Node,
+}
+
+sum :: proc(n: ^Node) -> int {
+	if n == nil {
+		return 0
+	}
+	return n.value + sum(n.next)
+}
+
+main :: proc() {
+	b := Node{value = 3}
+	a := Node{value = 2, next = &b}
+	fmt.println(sum(&a))
+}
+ODINEOF
+tr_build() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$TR_CACHE" ODINC_CACHE=all,-build_iface ODINC_NO_INCREMENTAL=1 ODINC_DEBUG_SESSION=1 "$ODIN_BIN" "$@"
+}
+tr_ok=0
+if tr_build build "$TR_DIR/main.odin" -o "$TR_DIR/prog" >/dev/null 2>"$TMP/tr1.err" &&
+   find "$TR_CACHE/session" -name '*.bin' 2>/dev/null | grep -q .; then
+	tr_ok=1
+	# Two rounds: the first saves with the reused table, the second resumes
+	# from that entry.
+	for round in 1 2; do
+		sed -i "s/a := Node{value = [0-9]*, next = \&b}/a := Node{value = $((round + 4)), next = \&b}/" "$TR_DIR/main.odin"
+		if ! tr_build build -show-timings "$TR_DIR/main.odin" -o "$TR_DIR/prog" >"$TMP/tr$round.out" 2>"$TMP/tr$round.err" ||
+		   ! grep -q "timings: session resume" "$TMP/tr$round.err" ||
+		   grep -q "session resume.*(rejected)" "$TMP/tr$round.err"; then
+			tr_ok=0
+			break
+		fi
+		if [[ "$round" == 1 ]] && ! grep -q "session persist save: type table reused" "$TMP/tr1.err"; then
+			tr_ok=0
+			break
+		fi
+		# A fresh reference cache per round: a reference build must never
+		# resume from the previous round's reference session.
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$TR_REF$round" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$TR_DIR/main.odin" -o "$TR_DIR/prog_ref" >/dev/null 2>&1
+		if ! cmp -s "$TR_DIR/prog" "$TR_DIR/prog_ref"; then
+			tr_ok=0
+			break
+		fi
+	done
+fi
+if (( tr_ok == 1 )); then
+	echo "ok   session_table_reuse_resumes"
+	pass=$((pass + 1))
+else
+	echo "FAIL session_table_reuse_resumes" >&2
+	if [[ -f "$TMP/tr1.err" ]]; then cat "$TMP/tr1.err" >&2; fi
+	if [[ -f "$TMP/tr2.err" ]]; then cat "$TMP/tr2.err" >&2; fi
+	fail=$((fail + 1))
+fi
+pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+
 # A procedure added through the daemon stays un-charted in the session (its
 # body is checked, then rolled back so emission stays a pure replay). After the
 # daemon dies, editing its body in a fresh process restores the session from

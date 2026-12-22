@@ -34,12 +34,16 @@ session_export :: proc(s: ^Session, w: ^persist.Writer, table_data_out: ^[]u8 = 
 // session_export_delta is session_export with dirty-only procedure records:
 // procs whose changed flag is false are copied byte-for-byte from the
 // previous payload at prev_ranges[i] (see checked.program_export).
-session_export_delta :: proc(s: ^Session, w: ^persist.Writer, table_data_out: ^[]u8, prev_payload: []u8, prev_ranges: [][2]int, changed: []bool) -> bool {
-	return session_export_impl(s, w, table_data_out, prev_payload, prev_ranges, changed)
+// `table_override`, when non-empty, must be the previous entry's type-table
+// bytes verified to reconstruct this table on import
+// (session_table_export_matches): they are written verbatim instead of
+// re-exporting, and table_data_out is left nil (the bytes are borrowed).
+session_export_delta :: proc(s: ^Session, w: ^persist.Writer, table_data_out: ^[]u8, prev_payload: []u8, prev_ranges: [][2]int, changed: []bool, table_override: []u8 = nil) -> bool {
+	return session_export_impl(s, w, table_data_out, prev_payload, prev_ranges, changed, table_override)
 }
 
 @(private)
-session_export_impl :: proc(s: ^Session, w: ^persist.Writer, table_data_out: ^[]u8, prev_payload: []u8, prev_ranges: [][2]int, changed: []bool) -> bool {
+session_export_impl :: proc(s: ^Session, w: ^persist.Writer, table_data_out: ^[]u8, prev_payload: []u8, prev_ranges: [][2]int, changed: []bool, table_override: []u8 = nil) -> bool {
 	if s == nil || s.file == nil {
 		return false
 	}
@@ -52,17 +56,23 @@ session_export_impl :: proc(s: ^Session, w: ^persist.Writer, table_data_out: ^[]
 	}
 
 	// Type table (canonical export data).
-tt_data, tt_err := types.export_table(&s.program.types, true)
-	if tt_err != .None {
-		if session_io_debug { fmt.eprintfln("session export: type table %v", tt_err) }
-		return false
+	if len(table_override) > 0 {
+		// Verified to reconstruct this table by the caller: write the
+		// previous entry's bytes (borrowed - table_data_out stays nil).
+		persist.put_bytes(w, table_override)
+	} else {
+		tt_data, tt_err := types.export_table(&s.program.types, true)
+		if tt_err != .None {
+			if session_io_debug { fmt.eprintfln("session export: type table %v", tt_err) }
+			return false
+		}
+		if table_data_out != nil {
+			table_data_out^ = tt_data
+		}
+		// Proc-scope defer (an else-block defer would fire before the copy below).
+		defer if table_data_out == nil { delete(tt_data) }
+		persist.put_bytes(w, tt_data)
 	}
-	if table_data_out != nil {
-		table_data_out^ = tt_data
-	}
-	// Proc-scope defer (an else-block defer would fire before the copy below).
-	defer if table_data_out == nil { delete(tt_data) }
-	persist.put_bytes(w, tt_data)
 	// Generic struct/union templates are AST-backed: the type table export
 	// omits them and their evaluated data is stored here, next to the identity
 	// of the declaration the importer re-attaches them to.
@@ -719,6 +729,482 @@ restore_generic_templates :: proc(s: ^Session, r: ^persist.Reader, file: ^ast.Fi
 		append_fast(&tt.generic_unions, types.Generic_Union_Info{name = name, poly_names = ud.poly_names, no_nil = ud.no_nil, shared_nil = ud.shared_nil, variants = ud.variants})
 	}
 	return true
+}
+
+// ---------------------------------------------------------------------------
+// Type-table export verification (save-side reuse)
+// ---------------------------------------------------------------------------
+//
+// The type table is the single largest fixed cost of a save (its export is a
+// long walk over every info, struct, proc type, union and intern map), yet it
+// changes rarely: a body edit that adds no new type must still write the
+// table into the entry. A save can write the previous entry's table bytes
+// verbatim - and skip the export - exactly when a resume from those bytes
+// would reconstruct the table the session holds now: the entry is then what
+// the resume would have accepted anyway, so every load-side validation
+// (payload checksum, raw table fingerprint, identity import) is unchanged.
+//
+// session_table_export_matches decides that. It replays the export format
+// (types/export.odin) against the table, compares every exported field, and
+// mirrors the importer's normalization for the maps (see the map readers):
+//
+//   - the stored format version must be the one this mirror was written
+//     against (a future export format change is refused until the mirror is
+//     updated, never silently accepted);
+//   - every array section count must equal the table's own length;
+//   - every map is parsed like the importer parses it (duplicates collapse),
+//     normalized by the importer's rule for that map, and must then equal
+//     the table's map;
+//   - the walk must consume the stored bytes exactly (an added trailing
+//     section desynchronizes it).
+//
+// A wrong "true" would let a resumed session restore a table the checked
+// trees were not checked against, so the mirror is deliberately strict: any
+// doubt is a "false" and the caller pays the real export.
+
+// SESSION_TABLE_EXPORT_VERSION is the export format version the mirror below
+// was written against. types.EXPORT_FORMAT_VERSION is checked against it, so
+// a format bump disables the reuse until this verifier is updated.
+@(private)
+SESSION_TABLE_EXPORT_VERSION :: u16(2)
+
+@(private)
+tr_id :: proc(r: ^persist.Reader) -> types.ID {
+	return types.ID(i32(persist.get_u32(r)))
+}
+
+// Map readers mirror the importer's map restore exactly, because the reuse
+// decision is "would importing the stored bytes leave this table?". The
+// stored entries are parsed into a scratch map first (the importer parses
+// them into its own map, so a duplicated key collapses the same way), then
+// the importer's rule for that map is applied:
+//   - intern maps (restore_map_id_id / restore_map_int_id) drop values
+//     outside [0, n_infos);
+//   - string -> ID maps (restore_map_string_id) remap values through the
+//     identity remap, which turns anything past the stored infos into
+//     types.INVALID;
+//   - the remaining maps are merged as-is into the pristine table.
+// The result must equal the table's map: same count and every entry.
+@(private)
+tr_map_string_id :: proc(r: ^persist.Reader, m: map[string]types.ID, n_infos: int) -> bool {
+	n := int(persist.get_u32(r))
+	// Every map entry is at least 8 bytes: bound the count by the remaining
+	// input before allocating a scratch map from it.
+	if !r.ok || n < 0 || n > (len(r.data) - r.off) / 8 {
+		return false
+	}
+	tmp := make(map[string]types.ID, n)
+	defer delete(tmp)
+	for _ in 0 ..< n {
+		k := persist.get_str_view(r)
+		v := tr_id(r)
+		if !r.ok { return false }
+		tmp[k] = v
+	}
+	if len(tmp) != len(m) {
+		return false
+	}
+	for k, v in tmp {
+		mapped := v
+		if mapped >= 0 && int(mapped) >= n_infos {
+			mapped = types.INVALID
+		}
+		if mv, ok := m[k]; !ok || mv != mapped { return false }
+	}
+	return true
+}
+
+@(private)
+tr_map_id_id :: proc(r: ^persist.Reader, m: map[types.ID]types.ID, n_infos: int) -> bool {
+	n := int(persist.get_u32(r))
+	// Every map entry is at least 8 bytes: bound the count by the remaining
+	// input before allocating a scratch map from it.
+	if !r.ok || n < 0 || n > (len(r.data) - r.off) / 8 {
+		return false
+	}
+	tmp := make(map[types.ID]types.ID, n)
+	defer delete(tmp)
+	for _ in 0 ..< n {
+		k := tr_id(r)
+		v := tr_id(r)
+		if !r.ok { return false }
+		tmp[k] = v
+	}
+	kept := 0
+	for k, v in tmp {
+		if v >= 0 && int(v) < n_infos {
+			kept += 1
+			if mv, ok := m[k]; !ok || mv != v { return false }
+		}
+	}
+	return kept == len(m)
+}
+
+@(private)
+tr_map_int_id :: proc(r: ^persist.Reader, m: map[int]types.ID, n_infos: int) -> bool {
+	n := int(persist.get_u32(r))
+	// Every map entry is at least 8 bytes: bound the count by the remaining
+	// input before allocating a scratch map from it.
+	if !r.ok || n < 0 || n > (len(r.data) - r.off) / 8 {
+		return false
+	}
+	tmp := make(map[int]types.ID, n)
+	defer delete(tmp)
+	for _ in 0 ..< n {
+		k := persist.get_int(r)
+		v := tr_id(r)
+		if !r.ok { return false }
+		tmp[k] = v
+	}
+	kept := 0
+	for k, v in tmp {
+		if v >= 0 && int(v) < n_infos {
+			kept += 1
+			if mv, ok := m[k]; !ok || mv != v { return false }
+		}
+	}
+	return kept == len(m)
+}
+
+@(private)
+tr_map_string_int :: proc(r: ^persist.Reader, m: map[string]int) -> bool {
+	n := int(persist.get_u32(r))
+	// Every map entry is at least 8 bytes: bound the count by the remaining
+	// input before allocating a scratch map from it.
+	if !r.ok || n < 0 || n > (len(r.data) - r.off) / 8 {
+		return false
+	}
+	tmp := make(map[string]int, n)
+	defer delete(tmp)
+	for _ in 0 ..< n {
+		k := persist.get_str_view(r)
+		v := persist.get_int(r)
+		if !r.ok { return false }
+		tmp[k] = v
+	}
+	if len(tmp) != len(m) {
+		return false
+	}
+	for k, v in tmp {
+		if mv, ok := m[k]; !ok || mv != v { return false }
+	}
+	return true
+}
+
+@(private)
+tr_map_string_string :: proc(r: ^persist.Reader, m: map[string]string) -> bool {
+	n := int(persist.get_u32(r))
+	// Every map entry is at least 8 bytes: bound the count by the remaining
+	// input before allocating a scratch map from it.
+	if !r.ok || n < 0 || n > (len(r.data) - r.off) / 8 {
+		return false
+	}
+	tmp := make(map[string]string, n)
+	defer delete(tmp)
+	for _ in 0 ..< n {
+		k := persist.get_str_view(r)
+		v := persist.get_str_view(r)
+		if !r.ok { return false }
+		tmp[k] = v
+	}
+	if len(tmp) != len(m) {
+		return false
+	}
+	for k, v in tmp {
+		if mv, ok := m[k]; !ok || mv != v { return false }
+	}
+	return true
+}
+
+@(private)
+tr_map_string_u64 :: proc(r: ^persist.Reader, m: map[string]u64) -> bool {
+	n := int(persist.get_u32(r))
+	// Every map entry is at least 8 bytes: bound the count by the remaining
+	// input before allocating a scratch map from it.
+	if !r.ok || n < 0 || n > (len(r.data) - r.off) / 8 {
+		return false
+	}
+	tmp := make(map[string]u64, n)
+	defer delete(tmp)
+	for _ in 0 ..< n {
+		k := persist.get_str_view(r)
+		v := persist.get_u64(r)
+		if !r.ok { return false }
+		tmp[k] = v
+	}
+	if len(tmp) != len(m) {
+		return false
+	}
+	for k, v in tmp {
+		if mv, ok := m[k]; !ok || mv != v { return false }
+	}
+	return true
+}
+
+@(private)
+tr_map_id_members :: proc(r: ^persist.Reader, m: map[types.ID][]types.Anon_Enum_Member, n_infos: int) -> bool {
+	n := int(persist.get_u32(r))
+	// Every map entry is at least 8 bytes: bound the count by the remaining
+	// input before allocating a scratch map from it.
+	if !r.ok || n < 0 || n > (len(r.data) - r.off) / 8 {
+		return false
+	}
+	tmp := make(map[types.ID][]types.Anon_Enum_Member, n)
+	defer {
+		for _, members in tmp {
+			delete(members)
+		}
+		delete(tmp)
+	}
+	for _ in 0 ..< n {
+		k := tr_id(r)
+		cnt := int(persist.get_u32(r))
+		if !r.ok || cnt < 0 { return false }
+		members := make([]types.Anon_Enum_Member, cnt)
+		for j in 0 ..< cnt {
+			members[j].name = persist.get_str_view(r)
+			members[j].value = persist.get_u64(r)
+			if !r.ok {
+				delete(members)
+				return false
+			}
+		}
+		if old, ok := tmp[k]; ok {
+			delete(old)
+		}
+		tmp[k] = members
+	}
+	if len(tmp) != len(m) {
+		return false
+	}
+	for k, members in tmp {
+		mapped := k
+		if mapped >= 0 && int(mapped) >= n_infos {
+			mapped = types.INVALID
+		}
+		// The importer refuses a key that remaps to INVALID.
+		if mapped == types.INVALID {
+			return false
+		}
+		existing, ok := m[mapped]
+		if !ok || len(existing) != len(members) { return false }
+		for i in 0 ..< len(members) {
+			if existing[i].name != members[i].name || existing[i].value != members[i].value {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+@(private)
+tr_info :: proc(r: ^persist.Reader, info: types.Info) -> bool {
+	if persist.get_u8(r) != u8(info.kind) { return false }
+	if persist.get_int(r) != info.size { return false }
+	if persist.get_int(r) != info.align { return false }
+	if tr_id(r) != info.elem { return false }
+	if tr_id(r) != info.key_elem { return false }
+	if tr_id(r) != info.map_entry { return false }
+	if persist.get_int(r) != info.array_len { return false }
+	if persist.get_bool(r) != info.is_sparse { return false }
+	if persist.get_i64(r) != info.enum_min_value { return false }
+	if persist.get_i64(r) != info.enum_max_value { return false }
+	if persist.get_i64(r) != info.bitset_lower { return false }
+	if persist.get_i64(r) != info.bitset_upper { return false }
+	if persist.get_u8(r) != info.string_encoding { return false }
+	if persist.get_int(r) != info.mat_rows { return false }
+	if persist.get_int(r) != info.mat_cols { return false }
+	if persist.get_bool(r) != info.mat_row_major { return false }
+	if persist.get_bool(r) != info.is_fixed_cap { return false }
+	if persist.get_u8(r) != info.soa_kind { return false }
+	if persist.get_int(r) != info.struct_index { return false }
+	if persist.get_int(r) != info.proc_index { return false }
+	if persist.get_int(r) != info.union_index { return false }
+	if persist.get_str_view(r) != info.name { return false }
+	if persist.get_bool(r) != info.is_enum { return false }
+	if persist.get_bool(r) != info.is_distinct { return false }
+	if persist.get_bool(r) != info.is_rune { return false }
+	if persist.get_u8(r) != info.endian { return false }
+	return r.ok
+}
+
+@(private)
+tr_struct_data :: proc(r: ^persist.Reader, sd: types.Struct_Data) -> bool {
+	n := int(persist.get_u32(r))
+	if !r.ok || n != len(sd.fields) {
+		return false
+	}
+	for i in 0 ..< n {
+		f := sd.fields[i]
+		if persist.get_str_view(r) != f.name { return false }
+		if tr_id(r) != f.type { return false }
+		if persist.get_int(r) != f.offset { return false }
+		if persist.get_bool(r) != f.is_using { return false }
+		if persist.get_bool(r) != f.is_subtype { return false }
+		if persist.get_str_view(r) != f.tag { return false }
+		if persist.get_u16(r) != f.bit_offset { return false }
+		if persist.get_u16(r) != f.bit_width { return false }
+	}
+	if persist.get_int(r) != sd.size { return false }
+	if persist.get_int(r) != sd.align { return false }
+	if persist.get_bool(r) != sd.complete { return false }
+	if persist.get_bool(r) != sd.is_raw_union { return false }
+	if persist.get_bool(r) != sd.is_packed { return false }
+	if persist.get_bool(r) != sd.is_simple { return false }
+	if persist.get_int(r) != sd.align_override { return false }
+	if persist.get_bool(r) != sd.is_bit_field { return false }
+	if tr_id(r) != sd.bit_backing { return false }
+	return r.ok
+}
+
+@(private)
+tr_proc_data :: proc(r: ^persist.Reader, pd: types.Proc_Data) -> bool {
+	n := int(persist.get_u32(r))
+	if !r.ok || n != len(pd.params) {
+		return false
+	}
+	for i in 0 ..< n {
+		if tr_id(r) != pd.params[i] { return false }
+	}
+	n = int(persist.get_u32(r))
+	if !r.ok || n != len(pd.returns) {
+		return false
+	}
+	for i in 0 ..< n {
+		if tr_id(r) != pd.returns[i] { return false }
+	}
+	n = int(persist.get_u32(r))
+	if !r.ok || n != len(pd.param_names) {
+		return false
+	}
+	for i in 0 ..< n {
+		if persist.get_str_view(r) != pd.param_names[i] { return false }
+	}
+	if persist.get_bool(r) != pd.is_variadic { return false }
+	if persist.get_bool(r) != pd.is_contextless { return false }
+	if tr_id(r) != pd.variadic_elem { return false }
+	if persist.get_int(r) != pd.variadic_index { return false }
+	return r.ok
+}
+
+@(private)
+tr_union_data :: proc(r: ^persist.Reader, ud: types.Union_Data) -> bool {
+	n := int(persist.get_u32(r))
+	if !r.ok || n != len(ud.variants) {
+		return false
+	}
+	for i in 0 ..< n {
+		if tr_id(r) != ud.variants[i] { return false }
+	}
+	if persist.get_int(r) != ud.size { return false }
+	if persist.get_int(r) != ud.align { return false }
+	if persist.get_int(r) != ud.data_size { return false }
+	if persist.get_int(r) != ud.tag_offset { return false }
+	if persist.get_int(r) != ud.tag_size { return false }
+	if persist.get_bool(r) != ud.no_nil { return false }
+	if persist.get_bool(r) != ud.shared_nil { return false }
+	if persist.get_bool(r) != ud.complete { return false }
+	return r.ok
+}
+
+// session_table_export_matches reports whether importing `data` would
+// reconstruct this table (see the block comment above). It never mutates the
+// table; it allocates only scratch maps for the map sections.
+session_table_export_matches :: proc(t: ^types.Table, data: []u8) -> bool {
+	if t == nil || len(data) == 0 {
+		return false
+	}
+	// The mirror below describes one format version: after a bump it must be
+	// updated, and until then every reuse is refused.
+	if types.EXPORT_FORMAT_VERSION != SESSION_TABLE_EXPORT_VERSION {
+		return false
+	}
+	r := persist.reader_make(data)
+	for b in types.EXPORT_MAGIC {
+		if persist.get_u8(&r) != b {
+			return false
+		}
+	}
+	if persist.get_u16(&r) != SESSION_TABLE_EXPORT_VERSION {
+		return false
+	}
+	if persist.get_u16(&r) != 0 { // flags
+		return false
+	}
+	n_infos := int(persist.get_u32(&r))
+	if !r.ok || n_infos != len(t.infos) {
+		return false
+	}
+	for i in 0 ..< n_infos {
+		if !tr_info(&r, t.infos[i]) {
+			return false
+		}
+	}
+	n_structs := int(persist.get_u32(&r))
+	if !r.ok || n_structs != len(t.structs) {
+		return false
+	}
+	for i in 0 ..< n_structs {
+		if !tr_struct_data(&r, t.structs[i]) {
+			return false
+		}
+	}
+	n_proc_types := int(persist.get_u32(&r))
+	if !r.ok || n_proc_types != len(t.proc_types) {
+		return false
+	}
+	for i in 0 ..< n_proc_types {
+		if !tr_proc_data(&r, t.proc_types[i]) {
+			return false
+		}
+	}
+	n_unions := int(persist.get_u32(&r))
+	if !r.ok || n_unions != len(t.unions) {
+		return false
+	}
+	for i in 0 ..< n_unions {
+		if !tr_union_data(&r, t.unions[i]) {
+			return false
+		}
+	}
+	n_proc_infos := int(persist.get_u32(&r))
+	if !r.ok || n_proc_infos != len(t.proc_infos) {
+		return false
+	}
+	for i in 0 ..< n_proc_infos {
+		if tr_id(&r) != t.proc_infos[i] {
+			return false
+		}
+	}
+	if !tr_map_string_id(&r, t.aliases, n_infos) { return false }
+	if !tr_map_string_id(&r, t.named_ids, n_infos) { return false }
+	if !tr_map_string_id(&r, t.suffix_ids, n_infos) { return false }
+	if !tr_map_id_id(&r, t.pointer_ids, n_infos) { return false }
+	if !tr_map_id_id(&r, t.multi_pointer_ids, n_infos) { return false }
+	if !tr_map_id_id(&r, t.slice_ids, n_infos) { return false }
+	if !tr_map_id_id(&r, t.dynamic_ids, n_infos) { return false }
+	if !tr_map_int_id(&r, t.array_ids, n_infos) { return false }
+	if !tr_map_int_id(&r, t.enum_array_ids, n_infos) { return false }
+	if !tr_map_string_id(&r, t.bit_set_ids, n_infos) { return false }
+	if !tr_map_int_id(&r, t.simd_ids, n_infos) { return false }
+	if !tr_map_string_id(&r, t.matrix_ids, n_infos) { return false }
+	if !tr_map_int_id(&r, t.map_ids, n_infos) { return false }
+	if !tr_map_string_id(&r, t.anon_struct_shapes, n_infos) { return false }
+	if !tr_map_string_int(&r, t.array_len_consts) { return false }
+	if !tr_map_string_int(&r, t.const_array_lens) { return false }
+	if !tr_map_string_string(&r, t.string_consts) { return false }
+	if !tr_map_string_u64(&r, t.enum_member_values) { return false }
+	if !tr_map_id_members(&r, t.anon_enum_members, n_infos) { return false }
+	n_missing := int(persist.get_u32(&r))
+	if !r.ok || n_missing != len(t.missing_member_positions) {
+		return false
+	}
+	for i in 0 ..< n_missing {
+		if persist.get_int(&r) != t.missing_member_positions[i] {
+			return false
+		}
+	}
+	return r.ok && r.off == len(data)
 }
 
 // session_prev_proc_ranges walks a previous session payload (as written by

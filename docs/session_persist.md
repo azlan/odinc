@@ -274,10 +274,10 @@ round, fresh process (`ODINC_NO_INCREMENTAL=1`), warm cache:
 
 The daemon wall time is the next request's latency: saves run after the
 reply, but the single-threaded daemon cannot serve the next request while it
-saves, so the save cost leaks into the following build. What remains in the
-save is dominated by the type-table export (~177 M), which the entry needs to
-write and fingerprint; a cheaper table identity would be its own format
-change.
+saves, so the save cost leaks into the following build. What remained in the
+save was dominated by the type-table export (~177 M), which the entry needed
+to write and fingerprint; M8.229 (below) removes that export when the table is
+unchanged.
 
 ## 8. Residual risks / next steps
 
@@ -293,9 +293,10 @@ change.
 - Generic templates are re-created by name + evaluated layout; two
   same-named templates in different packages would need the AST identity to
   disambiguate (currently refused -> fallback, never a wrong restore).
-- Save cost is now ~34 ms on bst (section 7), dominated by the type-table
-  export the entry has to write and fingerprint; a cheaper table identity
-  (or storing the table once and reusing it) would be the next step.
+- Save cost is now ~30 ms on bst (section 7 plus the table reuse below),
+  dominated by the checked-program export and the identity block; the
+  type-table export is skipped whenever the previous entry's table is
+  verified to reconstruct the current one (M8.229).
 - A restored session is not perfectly identical to a fresh one: a daemon
   spawned from a resumed session emits a binary that differs from a fresh
   build's by a few 16-byte globals (same behavior; pre-existing, reported
@@ -1080,3 +1081,102 @@ yield to the queued request and run when the burst goes quiet.
   0 diverge (byte-exact).
 - The OLS binary built through the daemon runs (`ols version`) and answers an
   LSP `initialize` byte-identically to a full build.
+
+## M8.229 (tentative) - save-side type-table reuse
+
+Status: implemented. An unchanged type table is no longer re-exported on save:
+the previous entry's table bytes are verified to reconstruct the current table
+and written verbatim. The save drops by ~10 ms on bst and ~8.5 ms on the merged
+official fmt suite; load-side validation is unchanged.
+
+### The gap
+
+After the M8.188/M8.227 work the save was still dominated by the type-table
+export: the delta copies unchanged procedure records, but the table is a
+different payload field and was re-exported (and hashed, and normalized) on
+every save whose entry identity changed at all - a body edit, a new local
+variable, anything. On bst one body edit measured, with temporary stage timers:
+save 42 ms = table export 11 + checked program 12 + const env 4 + raw table
+hash 2 + identity 2 + concat 3 + checksum 1.5 + write 3 (+2.5 misc). The merged
+fmt suite: save 46 ms with table export 11.5 and a 21 ms normalized-fingerprint
+pass on top (the raw bytes changed relative to the previous entry only because
+the entry was written by a pre-import-normalized table - see below).
+
+### Design
+
+`session_table_export_matches(t, data)` (src/sema/session_io.odin) answers:
+*would importing `data` reconstruct this table?* It replays the export format
+(types/export.odin) against the table and compares every stored value:
+
+- Every array section (infos, structs, proc types, unions, proc infos,
+  missing-member positions) is walked in order with its count pinned to the
+  table's own length.
+- Every map section is parsed the way the importer parses it (into a scratch
+  map, so a duplicated key collapses exactly as it does there) and then
+  normalized by the importer's own rule for that map: the intern maps drop
+  values outside `[0, n_infos)` (`restore_map_id_id`/`restore_map_int_id`),
+  string->ID maps apply the identity remap (`restore_map_string_id`: values past
+  the stored infos become `INVALID`), and the rest are merged as-is. The
+  normalized entries must equal the table's map: same count, same values.
+  This mirroring matters in practice: a checked table can carry stale or
+  dangling intern entries that the identity import normalizes away, so a
+  byte-strict comparison would refuse the reuse after every resume.
+- The walk must consume the stored bytes exactly, and the stored format
+  version must be the one the mirror was written for
+  (`SESSION_TABLE_EXPORT_VERSION`; `types.EXPORT_FORMAT_VERSION` is checked
+  against it, so a future format bump disables the reuse until the mirror is
+  updated instead of silently accepting a different format).
+
+The driver passes the previous table bytes as an override to the delta export
+only after the previous payload's checksum validated (`session_prev_payload_valid`,
+the same gate the procedure-record copy uses). `session_export_impl` then
+writes the borrowed bytes and leaves `table_data_out` nil (the caller must not
+free them); the header's raw and normalized table fingerprints are taken from
+the previous entry, which already stores them for exactly these bytes. When the
+delta refuses, the driver resets the payload writer before the full export (a
+partial delta used to be appended to) and drops any table bytes it produced.
+
+### Why it is sound
+
+The entry written by a reuse is not required to be a full export's bytes; it is
+required to *restore what the session holds*. The verifier establishes exactly
+that for every exported field, applying the same normalization the importer
+applies, and everything else in the entry (checked program records, procedure
+hashes, package records) is produced by the existing delta/main paths against
+the same table. A resume from the entry runs the same validation as before -
+payload checksum, raw table fingerprint against the stored bytes, identity
+import, program shape - and then reconstructs the current table. A wrong
+"true" would be the only way to break this, so the mirror fails closed on any
+doubt: a version mismatch, a count mismatch, an unknown map entry, a
+desynchronized walk or trailing bytes all mean "no reuse" and the real export
+runs.
+
+### Measurements
+
+5 rounds, one body edit per round, fresh process (`ODINC_NO_INCREMENTAL=1`),
+private caches per side, medians of the `session persist save` timing; before
+is the base compiler, after this tree:
+
+| program | before ms | after ms |
+| --- | ---: | ---: |
+| bst.odin | 38.9 | **28.6** |
+| merged official fmt suite | 46.3 | **37.8** |
+
+The verification itself costs ~3.5 ms on bst (648 KB table) against the ~11 ms
+export it replaces; on a changed table it stops early or after the same walk
+and the export runs as before.
+
+### Verification
+
+- Unit: `sema.test_session_table_export_matches` accepts a fresh export and a
+  table restored from it, and rejects truncated, extended and version-mismatched
+  data plus every export-visible field mutated one at a time on the restored
+  table (info fields, field bit width, struct bit-field data, union tag size,
+  proc type flags, proc infos, a map value, an added map entry, missing member
+  positions).
+- Unit: `sema.test_session_delta_export_matches_full` also asserts that a delta
+  with the table override still writes the full export byte for byte and leaves
+  the caller's table slice nil.
+- E2E: `session_table_reuse_resumes` - a seeded session, then two body-edit
+  rounds: the first save reports the reuse, both rounds resume (no rejection),
+  and both binaries are byte-identical to clean builds.

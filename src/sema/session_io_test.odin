@@ -7,6 +7,7 @@ import "../lexer2"
 import "../parser2"
 import "../persist"
 import "../source"
+import "../types"
 
 // parse_text_ast parses and lowers `text` into a flattened ast.File. The
 // caller owns the file and the source it was parsed from.
@@ -206,6 +207,114 @@ test_session_roundtrip :: proc(t: ^testing.T) {
 	}
 }
 
+// The save-side table reuse writes the previous entry's table bytes instead
+// of re-exporting. It may only do that when they are exactly what the current
+// table would export: the verifier accepts a real export and rejects every
+// export-visible difference. Mutations are applied one at a time to a scratch
+// table restored from the export and reverted; the stored bytes stay fixed.
+@(test)
+test_session_table_export_matches :: proc(t: ^testing.T) {
+	diags: diag.List
+	defer diag.destroy(&diags)
+	file: source.File
+	defer source.file_destroy(&file)
+	s: Session
+	if !check_text_session(&file, SESSION_ROUNDTRIP_SRC, &diags, &s) {
+		testing.fail_now(t, "check failed")
+	}
+	tt, err := types.export_table(&s.program.types, true)
+	defer delete(tt)
+	testing.expect_value(t, err, types.Export_Error.None)
+	testing.expect(t, session_table_export_matches(&s.program.types, tt), "the verifier rejected a fresh export")
+
+	// Truncated, extended and version-mismatched data are refused.
+	testing.expect(t, !session_table_export_matches(&s.program.types, tt[:len(tt) - 1]), "accepted a truncated export")
+	ext := make([]u8, len(tt) + 1)
+	defer delete(ext)
+	copy(ext, tt)
+	testing.expect(t, !session_table_export_matches(&s.program.types, ext), "accepted an extended export")
+	bad := make([]u8, len(tt))
+	defer delete(bad)
+	copy(bad, tt)
+	bad[9] = 3 // format version
+	testing.expect(t, !session_table_export_matches(&s.program.types, bad), "accepted a different format version")
+
+	// A scratch table restored from the export matches it (the maps' stale
+	// entries, if any, must not fool the count/lookup walk)...
+	scratch: types.Table
+	types.table_init(&scratch)
+	defer types.table_destroy(&scratch)
+	testing.expect_value(t, types.import_table(&scratch, tt, true, true), types.Export_Error.None)
+	testing.expect(t, session_table_export_matches(&scratch, tt), "a restored table did not match its own export")
+
+	// ...and every export-visible field changed on it must stop matching.
+	// Each mutation is reverted; a miss here means the verifier ignores a
+	// field the export writes.
+	check_mutation :: proc(t: ^testing.T, scratch: ^types.Table, tt: []u8, what: string) {
+		testing.expectf(t, !session_table_export_matches(scratch, tt), "verifier accepted a table with a changed %s", what)
+	}
+	// An info field (instead of the whole info array, one field at a time).
+	old_size := scratch.infos[3].size
+	scratch.infos[3].size += 1
+	check_mutation(t, &scratch, tt, "info size")
+	scratch.infos[3].size = old_size
+	old_name := scratch.infos[4].name
+	scratch.infos[4].name = "renamed"
+	check_mutation(t, &scratch, tt, "info name")
+	scratch.infos[4].name = old_name
+	// Struct data: the bit-field fields are the ones a struct-struct compare
+	// misses, so they are checked explicitly.
+	if len(scratch.structs) > 0 && len(scratch.structs[0].fields) > 0 {
+		old_bw := scratch.structs[0].fields[0].bit_width
+		scratch.structs[0].fields[0].bit_width += 1
+		check_mutation(t, &scratch, tt, "field bit width")
+		scratch.structs[0].fields[0].bit_width = old_bw
+	}
+	if len(scratch.structs) > 0 {
+		old_bf := scratch.structs[0].is_bit_field
+		scratch.structs[0].is_bit_field = !old_bf
+		check_mutation(t, &scratch, tt, "struct is_bit_field")
+		scratch.structs[0].is_bit_field = old_bf
+	}
+	if len(scratch.unions) > 0 {
+		old_ts := scratch.unions[0].tag_size
+		scratch.unions[0].tag_size += 1
+		check_mutation(t, &scratch, tt, "union tag size")
+		scratch.unions[0].tag_size = old_ts
+	}
+	if len(scratch.proc_types) > 0 {
+		old_v := scratch.proc_types[0].is_variadic
+		scratch.proc_types[0].is_variadic = !old_v
+		check_mutation(t, &scratch, tt, "proc type is_variadic")
+		scratch.proc_types[0].is_variadic = old_v
+	}
+	if len(scratch.proc_infos) > 0 {
+		old_pi := scratch.proc_infos[0]
+		scratch.proc_infos[0] = scratch.proc_infos[len(scratch.proc_infos) - 1]
+		check_mutation(t, &scratch, tt, "proc info")
+		scratch.proc_infos[0] = old_pi
+	}
+	// A map value and a map entry (the count check).
+	mutated_map := false
+	for k, v in scratch.aliases {
+		old_v := v
+		scratch.aliases[k] = v ~ 1
+		check_mutation(t, &scratch, tt, "alias value")
+		scratch.aliases[k] = old_v
+		mutated_map = true
+		break
+	}
+	testing.expect(t, mutated_map, "the roundtrip table has no alias entry to mutate")
+	scratch.aliases["__verifier_test_entry"] = 1
+	check_mutation(t, &scratch, tt, "added alias entry")
+	delete_key(&scratch.aliases, "__verifier_test_entry")
+	if len(scratch.missing_member_positions) > 0 {
+		scratch.missing_member_positions[0] += 1
+		check_mutation(t, &scratch, tt, "missing member position")
+		scratch.missing_member_positions[0] -= 1
+	}
+}
+
 // The dirty-only delta save reuses unchanged procedure records from the
 // previous payload. session_prev_proc_ranges locates them by mirroring the
 // export layout exactly; a desynchronized walk would either refuse (safe) or
@@ -250,6 +359,32 @@ test_session_delta_export_matches_full :: proc(t: ^testing.T) {
 			}
 		}
 		testing.expect(t, eq, "delta export with no changes differs from the full export")
+	}
+
+	// The save-side table reuse passes the verified previous table bytes as an
+	// override: the delta must still write the full export byte for byte (the
+	// reuse only skips recomputing bytes that are known equal), and the
+	// caller's table slice stays nil (the bytes are borrowed, not owned).
+	tt, tt_err := types.export_table(&s.program.types, true)
+	defer delete(tt)
+	testing.expect_value(t, tt_err, types.Export_Error.None)
+	w4 := persist.writer_make()
+	defer persist.writer_destroy(&w4)
+	tt4: []u8
+	defer delete(tt4)
+	testing.expect(t, session_export_delta(&s, &w4, &tt4, payload, ranges, changed_all_false, tt), "delta export with a table override refused")
+	testing.expect_value(t, len(tt4), 0)
+	delta4 := persist.writer_bytes(&w4)
+	testing.expect_value(t, len(delta4), len(payload))
+	if len(delta4) == len(payload) {
+		eq := true
+		for i in 0 ..< len(payload) {
+			if delta4[i] != payload[i] {
+				eq = false
+				break
+			}
+		}
+		testing.expect(t, eq, "delta export with a table override differs from the full export")
 	}
 
 	// Marking one record changed re-serializes exactly that record: the
