@@ -23456,6 +23456,55 @@ else
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
 
+# @(disabled=true) drops a procedure's calls; the flag is checker state the
+# session payload must carry across a resume, or a restored build calls what a
+# full check drops.
+SP8_DIR="$TMP/sess_disabled_proj"
+SP8_CACHE="$TMP/sess_disabled_cache"
+mkdir -p "$SP8_DIR"
+cat > "$SP8_DIR/main.odin" <<'ODINEOF'
+package main
+
+import "core:fmt"
+
+@(disabled=true)
+dead_call :: proc() {
+	fmt.println("never")
+}
+
+main :: proc() {
+	dead_call()
+	fmt.println("hi", 1)
+}
+ODINEOF
+if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP8_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" build "$SP8_DIR/main.odin" -o "$SP8_DIR/prog" >/dev/null 2>&1; then
+	sleep 0.5
+	pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+	sed -i 's/fmt.println("hi", 1)/fmt.println("hi", 2)/' "$SP8_DIR/main.odin"
+	if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP8_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" build -show-timings "$SP8_DIR/main.odin" -o "$SP8_DIR/prog" >"$TMP/sp8.out" 2>"$TMP/sp8.err" &&
+	   grep -q "timings: session resume" "$TMP/sp8.err" &&
+	   ! grep -q "session resume .*(rejected)" "$TMP/sp8.err"; then
+		got_out="$("$SP8_DIR/prog")"
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP8_CACHE.ref" ODINC_CACHE=all,-build_iface ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$SP8_DIR/main.odin" -o "$SP8_DIR/prog_ref" >/dev/null 2>&1
+		ref_out="$("$SP8_DIR/prog_ref")"
+		if [[ "$got_out" == "hi 2" && "$got_out" == "$ref_out" ]] && cmp -s "$SP8_DIR/prog" "$SP8_DIR/prog_ref"; then
+			echo "ok   session_resume_keeps_disabled"
+			pass=$((pass + 1))
+		else
+			echo "FAIL session_resume_keeps_disabled: output '$got_out' != clean '$ref_out' or binary differs" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL session_resume_keeps_disabled: edit did not resume" >&2
+		cat "$TMP/sp8.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL session_resume_keeps_disabled: seed build failed" >&2
+	fail=$((fail + 1))
+fi
+pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+
 # A structural edit after a session save cannot resume: the entry's
 # declaration skeleton no longer matches. The pre-load gate must retire the
 # candidate before loading (so the build prunes instead of paying an

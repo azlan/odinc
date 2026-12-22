@@ -75,6 +75,14 @@ Maybe :: union($T: typeid) { T, int }
 
 KEYS: [LIMIT]string
 
+// A map global is built at runtime by the synthesized __odinc_global_init,
+// whose aggregate literals the emitter materializes as static .data.
+GLOBAL_MAP := map[string]int{"a" = 1}
+
+@(disabled=true)
+disabled_helper :: proc() {
+}
+
 double :: proc(x: int) -> int {
 	return x * 2
 }
@@ -136,6 +144,25 @@ test_session_roundtrip :: proc(t: ^testing.T) {
 	s2: Session
 	r := persist.reader_make(persist.writer_bytes(&w1))
 	testing.expect(t, session_import(&s2, &r, Session_Import_Env{file = f2, diags = &diags2}), "session_import failed")
+
+	// The synthesized global-init procedure keeps its flag through the
+	// import: the emitter materializes its aggregate literals as static .data
+	// instead of stack temps, so a restored session without it emits a
+	// different binary than a fresh check.
+	global_init_found := false
+	for &p2 in s2.program.procs {
+		if p2.name == "__odinc_global_init" {
+			global_init_found = p2.is_global_init
+		}
+	}
+	testing.expect(t, global_init_found, "the imported session lost is_global_init")
+	disabled_found := false
+	for &p2 in s2.program.procs {
+		if p2.name == "disabled_helper" {
+			disabled_found = p2.is_disabled
+		}
+	}
+	testing.expect(t, disabled_found, "the imported session lost is_disabled")
 
 	// Re-exporting the imported session must reproduce the same bytes: every
 	// serialized field, every map entry and every AST identity round trips.

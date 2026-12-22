@@ -43,7 +43,7 @@ import x64 "../backend/x64"
 SESSION_PERSIST_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'S', 'E', 'S', '1'}
 
 @(private)
-SESSION_PERSIST_VERSION :: u16(7)
+SESSION_PERSIST_VERSION :: u16(8)
 
 // magic(8) + version(2) + flags(2) + slot(16) + payload length(8) +
 // imports(16) + skeleton(16) + type-table identity(8, the raw table hash) + main proc count(4)
@@ -80,6 +80,11 @@ SESSION_PERSIST_VERSION :: u16(7)
 // deterministic, so a payload whose bytes match what a save wrote can only
 // produce the trees the save hashed. Any checksum mismatch falls back to a full
 // check exactly like a failed per-procedure comparison did.
+// v8: procedure records carry is_global_init and is_disabled. The former is
+// set only when the checker synthesizes __odinc_global_init, and the emitter
+// materializes aggregate literals of that procedure as static .data instead
+// of stack temps; the latter drops the calls of an @(disabled=true)
+// procedure. A restored session without them emitted different code.
 @(private)
 SESSION_PERSIST_HEADER :: 124
 
