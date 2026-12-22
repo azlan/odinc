@@ -44334,6 +44334,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		// Bit-set iteration desugar: for idx in 0..<nbits { if elem(idx) not_in set { continue } ... }
 		{
 			bs_type_1: types.ID = types.INVALID
+			bs_iter_is_ptr := false
 			if stmt.expr.kind == .Call {
 				if nret == 1 && call_checked != nil {
 					crt_1 := call_return_type_at(c, call_checked, 0)
@@ -44347,11 +44348,19 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				}
 			} else {
 				bt_2 := probe_ty_outer
+				// A pointer to a bit_set iterates the set it points at, like
+				// the reference (which iterates `type_deref` of the operand).
+				bs_ptr := false
+				if types.kind_of(&c.program.types, bt_2) == .Pointer {
+					bt_2 = types.elem_of(&c.program.types, bt_2)
+					bs_ptr = true
+				}
 				for types.is_distinct(&c.program.types, bt_2) {
 					bt_2 = types.elem_of(&c.program.types, bt_2)
 				}
 				if types.kind_of(&c.program.types, bt_2) == .Bit_Set {
 					bs_type_1 = bt_2
+					bs_iter_is_ptr = bs_ptr
 				}
 			}
 			if bs_type_1 != types.INVALID {
@@ -44372,6 +44381,15 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				iter_decl_bs.name = iter_name_bs
 				iter_decl_bs.name_pos = pos
 				iter_decl_bs.expr = stmt.expr
+				if bs_iter_is_ptr {
+					// The set is read through the pointer: `elem in p` tests
+					// `p^`, and the pointer itself has no length.
+					deref_bs := new(ast.Expr)
+					deref_bs.kind = .Deref
+					deref_bs.pos = pos
+					deref_bs.left = stmt.expr
+					iter_decl_bs.expr = deref_bs
+				}
 				idx_init_bs := synth_stmt(.Var_Decl, pos)
 				idx_init_bs.name = idx_name_bs
 				idx_init_bs.name_pos = pos
@@ -44734,8 +44752,12 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 			// A '&' loop over a multi-leaf #soa field has no address to take:
 			// keep the collection as a value for its length and address each
-			// lane through the element expression instead.
-			reindex_ml := stmt.iter_ref && !iter_is_soa && probe_checked != nil && soa_multileaf_expr(c, probe_checked)
+			// lane through the element expression instead. A by-value loop
+			// reads the same live expression: the reference never copies an
+			// #soa array element that is addressable through its columns.
+			// An element reached through '#soa^' indexing ('ep' path) already
+			// captures its address once and is left alone.
+			reindex_ml := !iter_is_soa && probe_checked != nil && soa_multileaf_expr(c, probe_checked) && (stmt.iter_ref || (!iter_soa_ep && (stmt.expr.kind == .Field || stmt.expr.kind == .Index || stmt.expr.kind == .Ident || stmt.expr.kind == .Deref)))
 			if reindex_ml && iter_soa_ptr && !iter_soa_ptr_direct {
 				// 'ep^' is a gathered element, not a place: re-indexing it
 				// would address a copy. Iterate through the pointer instead.
@@ -44772,12 +44794,19 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				_, imm_ip := immutable_root(c, probe_checked)
 				iter_immutable = imm_ip
 			}
+			// A multi-lane swizzle has no single address of its own even though
+			// is_place accepts it: bind it to a temporary first and iterate the
+			// temporary (the reference iterates a copy of the swizzled lanes).
+			iter_needs_temp := false
+			if probe_checked != nil && probe_checked.kind == .Swizzle && len(probe_checked.indices) > 1 {
+				iter_needs_temp = true
+			}
 			if iter_by_addr {
 				addr_decl := new(ast.Expr)
 				addr_decl.kind = .Address_Of
 				addr_decl.pos = pos
 				addr_decl.left = stmt.expr
-				if stmt.expr.kind != .Ident && stmt.expr.kind != .Field && stmt.expr.kind != .Index && stmt.expr.kind != .Deref || coll_is_map_index || iter_immutable {
+				if stmt.expr.kind != .Ident && stmt.expr.kind != .Field && stmt.expr.kind != .Index && stmt.expr.kind != .Deref || coll_is_map_index || iter_immutable || iter_needs_temp {
 					coll_temp_name = synth_name("__coll_", counter)
 					hidden_ident := new(ast.Expr)
 					hidden_ident.kind = .Ident
@@ -44982,8 +45011,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 			if reindex_ml {
 				// A multi-leaf #soa field has no single address to iterate:
-				// take each lane's address in its real column by indexing the
-				// element expression again.
+				// index the element expression again, taking each lane's
+				// address in its real column for a '&' loop and reading it
+				// live for a by-value one.
 				re_idx := new(ast.Expr)
 				re_idx.kind = .Index
 				re_idx.pos = pos
@@ -44993,11 +45023,15 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				} else {
 					re_idx.right = synth_ident(idx_name, pos)
 				}
-				addr_expr := new(ast.Expr)
-				addr_expr.kind = .Address_Of
-				addr_expr.pos = pos
-				addr_expr.left = re_idx
-				value_decl.expr = addr_expr
+				if stmt.iter_ref {
+					addr_expr := new(ast.Expr)
+					addr_expr.kind = .Address_Of
+					addr_expr.pos = pos
+					addr_expr.left = re_idx
+					value_decl.expr = addr_expr
+				} else {
+					value_decl.expr = re_idx
+				}
 			} else if stmt.iter_ref && !soa_ref_iter {
 				addr_expr := new(ast.Expr)
 				addr_expr.kind = .Address_Of

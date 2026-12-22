@@ -11306,6 +11306,42 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A pointer to a bit_set iterates the set it points at (the reference iterates
+# `type_deref` of the operand), forward and #reverse, for integer and array
+# backings and for enum elements.
+build_and_run range_bit_set_pointer 42 'package main
+
+E :: enum u8 {A = 1, B = 9, C = 19}
+
+collect :: proc(p: ^$S/bit_set[$E; $U], fwd: []E, rev: []E) -> int {
+	n := 0
+	for e in p {
+		fwd[n] = e
+		n += 1
+	}
+	m := 0
+	#reverse for e in p {
+		rev[m] = e
+		m += 1
+	}
+	return n
+}
+
+main :: proc() -> int {
+	b := bit_set[0..<8; [1]u8]{0, 3, 7}
+	f: [8]int
+	r: [8]int
+	n := collect(&b, f[:], r[:])
+	if n != 3 || f[0] != 0 || f[1] != 3 || f[2] != 7 { return 1 }
+	if r[0] != 7 || r[1] != 3 || r[2] != 0 { return 2 }
+	e := bit_set[E; u32]{.A, .C}
+	fe: [8]E
+	re: [8]E
+	n2 := collect(&e, fe[:], re[:])
+	if n2 != 2 || fe[0] != .A || fe[1] != .C || re[0] != .C || re[1] != .A { return 3 }
+	return 42
+}'
+
 build_and_run labeled_loops 42 'package main
 main :: proc() -> int {
 	total := 0
@@ -11936,6 +11972,32 @@ main :: proc() -> int {
 	swizzle(d, 5, 0, 5) *= {2, 3, 4}
 	wd := [6]i32{3, 2, 3, 4, 5, 24}
 	if d != wd { return 4 }
+	return 42
+}'
+
+# A multi-lane swizzle is an intermediate array value, not a place: a value
+# loop over it iterates a copy (writes to the base in the body are not seen).
+build_and_run range_swizzle_iteration 42 'package main
+main :: proc() -> int {
+	a := [4]int{1, 2, 3, 4}
+	sum := 0
+	for x, i in a.zyx {
+		sum += x*10 + i
+		a[0] = 99
+		a[3] = 77
+	}
+	if sum != 63 { return 1 }
+	if a[0] != 99 || a[3] != 77 { return 2 }
+	b := [3]u8{5, 6, 7}
+	k := 0
+	for x, i in b.xxy {
+		if int(x) != ([]int{5, 5, 6})[i] { return 3 }
+		k += 1
+	}
+	if k != 3 { return 4 }
+	t := 0
+	for x in a.wzyx { t += x }
+	if t != 77 + 3 + 2 + 99 { return 5 }
 	return 42
 }'
 
@@ -16177,6 +16239,51 @@ main :: proc() -> int {
 		}
 	}
 	if sum != 0 + 1 + 20 + 30 + 40 { return 1 }
+	return 42
+}'
+
+# A value loop over a '#soa_split' field of an #soa element reads the lanes live
+# (the reference indexes the columns, it does not copy the array); a `&` loop
+# takes each lane's address in its real column.
+build_and_run soa_split_field_range 42 'package main
+
+Split_Vec :: struct {
+	x, y, z: f32,
+}
+
+Split_Particle :: struct {
+	#soa_split pos: Split_Vec,
+	vel:            Split_Vec,
+	#soa_split col: [4]u8,
+	id:             i64,
+}
+
+main :: proc() -> int {
+	s: #soa[4]Split_Particle
+	for i in 0 ..< 4 {
+		s[i] = {
+			pos = {f32(i), f32(i + 1), f32(i + 2)},
+			vel = {-f32(i), 1, 2},
+			col = {u8(i), u8(i + 10), u8(i + 20), u8(i + 30)},
+			id  = i64(i),
+		}
+	}
+	sum := 0
+	for x, k in s[1].col {
+		sum += int(x)*10 + k
+		s[1].col = {9, 9, 9, 9}
+	}
+	if sum != 10 + 91 + 92 + 93 { return 1 }
+	for &x in s[3].col {
+		x = 5
+	}
+	if s[3].col != ([4]u8{5, 5, 5, 5}) { return 2 }
+	if s[2].pos != (Split_Vec{2, 3, 4}) { return 3 }
+	total := 0
+	for p, i in s {
+		total += int(p.col[0]) + i
+	}
+	if total != 0 + 10 + 4 + 8 { return 4 }
 	return 42
 }'
 
