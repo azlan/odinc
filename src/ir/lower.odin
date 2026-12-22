@@ -292,13 +292,15 @@ deferred_call_unsupported :: proc(l: ^Lowerer, callee: ^checked.Procedure) -> bo
 // replay by a deferred call. Memory-class arguments are copied: the deferred
 // call runs at scope exit, after the source object may have changed (the
 // direct emitter stages copies for the same reason). Value-class arguments are
-// SSA values and immutable, so they are captured as they are.
+// SSA values and immutable, so they are captured as they are. The checked
+// argument type, not the IR value type, decides the copy: an aggregate value
+// is represented by a ^T-typed address, but its logical type is T.
 @(private)
-capture_deferred_args :: proc(l: ^Lowerer, args: []Value_ID, n: int) -> []Value_ID {
+capture_deferred_args :: proc(l: ^Lowerer, args: []Value_ID, exprs: []^checked.Expr, n: int) -> []Value_ID {
 	saved := make([]Value_ID, n)
 	for i in 0 ..< n {
 		v := args[i]
-		ty := l.fn.values[int(v)].type
+		ty := exprs[i].type
 		if value_class(l.tt, ty) == .Mem {
 			tmp := alloca_object(l, ty)
 			blit(&l.b, tmp, v, i64(types.size_of(l.tt, ty)))
@@ -1214,9 +1216,11 @@ swizzle_base_addr :: proc(l: ^Lowerer, operand: ^checked.Expr) -> Value_ID {
 }
 
 // lower_swizzle_store scatters `v` into a multi-lane swizzle target: `base` is
-// the storage address and `lanes` the selected slot of each source lane. A
-// non-memory value is first written to a temporary of `target_type` so every
-// lane is a plain byte copy (the direct emitter's Assign scatter path).
+// the storage address and `lanes` the selected slot of each source lane. The
+// value is first staged in a temporary of `target_type` so every lane is a
+// plain byte copy from an unaliased snapshot: scattering straight out of the
+// source would let an overlapping target (`swizzle(a, ...) = a`) read lanes it
+// already overwrote (the direct emitter stages the same temporary).
 @(private)
 lower_swizzle_store :: proc(l: ^Lowerer, base: Value_ID, lanes: []int, v: Value_ID, target_type: types.ID) {
 	if l.failed {
@@ -1227,9 +1231,10 @@ lower_swizzle_store :: proc(l: ^Lowerer, base: Value_ID, lanes: []int, v: Value_
 	if esize <= 0 {
 		return
 	}
-	src := v
-	if value_class(l.tt, target_type) != .Mem {
-		src = alloca_object(l, target_type)
+	src := alloca_object(l, target_type)
+	if value_class(l.tt, target_type) == .Mem {
+		blit(&l.b, src, v, i64(types.size_of(l.tt, target_type)))
+	} else {
 		store(&l.b, src, v)
 	}
 	for lane, i in lanes {
@@ -10769,7 +10774,22 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 	case .Sub: return binary(&l.b, .Sub, type_id, x, y)
 	case .Mul: return binary(&l.b, .Mul, type_id, x, y)
 	case .Quo: return binary(&l.b, signed ? .SDiv : .UDiv, type_id, x, y)
-	case .Rem, .Mod: return binary(&l.b, signed ? .SRem : .URem, type_id, x, y)
+	case .Rem: return binary(&l.b, signed ? .SRem : .URem, type_id, x, y)
+	case .Mod:
+		// `%%` is the floor modulo: the truncated remainder adjusted to the
+		// divisor's sign, exactly like the direct emitter's post-idiv fixup
+		// (unsigned operands need no adjustment).
+		r := binary(&l.b, signed ? .SRem : .URem, type_id, x, y)
+		if !signed {
+			return r
+		}
+		zero := const_int(&l.b, type_id, 0)
+		r_neg := icmp(&l.b, .Lt, types.BOOL, r, zero)
+		y_neg := icmp(&l.b, .Lt, types.BOOL, y, zero)
+		r_zero := icmp(&l.b, .Eq, types.BOOL, r, zero)
+		sign_diff := binary(&l.b, .Xor, types.BOOL, r_neg, y_neg)
+		adjust := binary(&l.b, .And, types.BOOL, sign_diff, invert_bool_if(l, r_zero, true))
+		return select_value(&l.b, type_id, adjust, binary(&l.b, .Add, type_id, r, y), r)
 	case .And: return binary(&l.b, .And, type_id, x, y)
 	case .Or: return binary(&l.b, .Or, type_id, x, y)
 	case .Xor: return binary(&l.b, .Xor, type_id, x, y)
@@ -12354,7 +12374,10 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	args := make([]Value_ID, n_args)
 	defer delete(args)
-	for a, i in e.args {
+	eval_slots := arg_eval_order(e)
+	defer delete(eval_slots)
+	for i in eval_slots {
+		a := e.args[i]
 		v := lower_arg(l, a)
 		if l.failed {
 			return INVALID_VALUE
@@ -12401,7 +12424,7 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				if by_ptr {
 					saved = capture_deferred_ptr_args(l, args[:len(e.args)], e.args, n)
 				} else {
-					saved = capture_deferred_args(l, args[:len(e.args)], n)
+					saved = capture_deferred_args(l, args[:len(e.args)], e.args, n)
 				}
 				register_deferred_call(l, callee.deferred_proc, saved)
 				delete(saved)
@@ -12414,7 +12437,7 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 					if by_ptr {
 						deferred_in_args = capture_deferred_ptr_args(l, args[:len(e.args)], e.args, n)
 					} else {
-						deferred_in_args = capture_deferred_args(l, args[:len(e.args)], n)
+						deferred_in_args = capture_deferred_args(l, args[:len(e.args)], e.args, n)
 					}
 				}
 			}
@@ -12556,6 +12579,40 @@ lower_arg :: proc(l: ^Lowerer, a: ^checked.Expr) -> Value_ID {
 		return lower_expr(l, a.left)
 	}
 	return lower_expr(l, a)
+}
+
+// arg_eval_order returns the call's argument slots in source evaluation order:
+// named arguments reorder the slots (arg_order[source] is the slot the
+// argument filled) and defaulted slots follow last, exactly like the direct
+// emitter. The caller owns the returned slice.
+@(private)
+arg_eval_order :: proc(e: ^checked.Expr) -> []int {
+	n := len(e.args)
+	order := make([]int, n)
+	oi := 0
+	if e.arg_order == nil {
+		for i in 0 ..< n {
+			order[oi] = i
+			oi += 1
+		}
+		return order
+	}
+	covered := make([]bool, n)
+	defer delete(covered)
+	for slot in e.arg_order {
+		if slot >= 0 && slot < n && !covered[slot] {
+			order[oi] = slot
+			oi += 1
+			covered[slot] = true
+		}
+	}
+	for i in 0 ..< n {
+		if !covered[i] {
+			order[oi] = i
+			oi += 1
+		}
+	}
+	return order
 }
 
 // lower_variadic_pack builds the slice for `f(a, b, c)` on a variadic
@@ -12772,8 +12829,10 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	args := make([]Value_ID, n_args)
 	defer delete(args)
-	for a, i in e.args {
-		args[i] = lower_arg(l, a)
+	eval_slots := arg_eval_order(e)
+	defer delete(eval_slots)
+	for i in eval_slots {
+		args[i] = lower_arg(l, e.args[i])
 		if l.failed {
 			return INVALID_VALUE
 		}
@@ -12809,7 +12868,7 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				if by_ptr {
 					saved = capture_deferred_ptr_args(l, args[:len(e.args)], e.args, n)
 				} else {
-					saved = capture_deferred_args(l, args[:len(e.args)], n)
+					saved = capture_deferred_args(l, args[:len(e.args)], e.args, n)
 				}
 				register_deferred_call(l, callee.deferred_proc, saved)
 				delete(saved)
@@ -12825,7 +12884,7 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 					if by_ptr {
 						deferred_in_args = capture_deferred_ptr_args(l, args[:len(e.args)], e.args, n)
 					} else {
-						deferred_in_args = capture_deferred_args(l, args[:len(e.args)], n)
+						deferred_in_args = capture_deferred_args(l, args[:len(e.args)], e.args, n)
 					}
 				}
 			}
@@ -13061,28 +13120,42 @@ lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	}
 	vals := make([]Value_ID, len(returns))
 	defer delete(vals)
+	// Slot offsets depend only on the return types: resolve them before
+	// evaluating, so a memory-class result can be copied into its slot at the
+	// moment it is evaluated - a later operand may mutate the source object
+	// (`return g_big, mutate()`), and the value must be read where evaluated.
+	offs := make([]int, len(returns))
+	defer delete(offs)
+	{
+		cursor := 0
+		for r, i in returns {
+			offs[i] = multi_return_slot_offset(l.tt, r.type, &cursor)
+		}
+	}
 	for e, i in stmt.exprs {
 		vals[i] = lower_expr(l, e)
 		if l.failed {
 			return
 		}
-	}
-	cursor := 0
-	for r, i in returns {
-		off := multi_return_slot_offset(l.tt, r.type, &cursor)
-		if value_class(l.tt, r.type) == .Mem {
+		if value_class(l.tt, returns[i].type) == .Mem {
 			// The value is the address of the object (its IR type may be a
 			// raw pointer for literals): the checked expression's size is the
 			// guarantee that it is the right object.
-			if types.size_of(l.tt, stmt.exprs[i].type) != types.size_of(l.tt, r.type) {
+			if types.size_of(l.tt, e.type) != types.size_of(l.tt, returns[i].type) {
 				lower_fail(l, "multi-return value size mismatch")
 				return
 			}
-			dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
-			sz := types.size_of(l.tt, r.type)
+			dst := field_ptr(&l.b, l.multi_out, offs[i], types.add_pointer(l.tt, returns[i].type))
+			sz := types.size_of(l.tt, returns[i].type)
 			if sz > 0 {
 				blit(&l.b, dst, vals[i], i64(sz))
 			}
+			vals[i] = INVALID_VALUE
+		}
+	}
+	for r, i in returns {
+		off := offs[i]
+		if value_class(l.tt, r.type) == .Mem {
 			continue
 		}
 		v := vals[i]

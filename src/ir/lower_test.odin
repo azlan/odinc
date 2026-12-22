@@ -4802,6 +4802,160 @@ main :: proc() -> int {
 }`,
 		42,
 	},
+	{
+		// `%%` is the floor modulo: the truncated remainder adjusted to the
+		// divisor's sign. The IR used to carry the plain SRem for it, so
+		// every mixed-sign operands pair was off by the divisor (i8 exhaustive,
+		// i16/i32/i64 boundaries, constant divisors).
+		"mod_floor_signs",
+		`package main
+floor_ref :: proc(x, y: $T) -> T {
+	q := x / y
+	if x % y != 0 && ((x < 0) != (y < 0)) {
+		q -= 1
+	}
+	return x - y * q
+}
+main :: proc() -> int {
+	for i in -128..=127 {
+		for j in -128..=127 {
+			if j == 0 { continue }
+			if i == -128 && j == -1 { continue }
+			x, y := i8(i), i8(j)
+			if x %% y != floor_ref(x, y) { return 1 }
+		}
+	}
+	vals := [9]i64{-3000, -1000, -7, -1, 0, 1, 7, 1000, 3000}
+	divs := [6]i64{7, 1000, -42, -1, max(i64), min(i64)}
+	for x in vals {
+		for y in divs {
+			if x == min(i64) && y == -1 { continue }
+			if x %% y != floor_ref(x, y) { return 2 }
+		}
+	}
+	a: i16 = -32768
+	b: i16 = 3
+	if a %% b != floor_ref(a, b) { return 3 }
+	c: i32 = -7
+	d: i32 = -3
+	if c %% d != floor_ref(c, d) { return 4 }
+	e: i32 = 7
+	f: i32 = -3
+	if e %% f != floor_ref(e, f) { return 5 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// A deferred procedure gets its arguments as they were at the call,
+		// whatever the argument's size: the memory-class aggregate used to be
+		// replayed from the source object (read at scope exit) instead of a
+		// call-site copy.
+		"deferred_arg_snapshot",
+		`package main
+Big :: struct {
+	a, b, c, d: int,
+	tag:        u8,
+}
+Seen :: struct {
+	big:   int,
+	str:   string,
+	small: int,
+}
+@(deferred_in=end_scope)
+begin_scope :: proc(seen: ^Seen, big: Big, str: string, small: int) {}
+end_scope :: proc(seen: ^Seen, big: Big, str: string, small: int) {
+	seen.big   = big.a
+	seen.str   = str
+	seen.small = small
+}
+main :: proc() -> int {
+	seen: Seen
+	big := Big{a = 1}
+	str := "before"
+	small := 1
+	{
+		begin_scope(&seen, big, str, small)
+		big.a = 2
+		str = "after"
+		small = 2
+	}
+	if seen.big != 1 { return 1 }
+	if seen.str != "before" { return 2 }
+	if seen.small != 1 { return 3 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// A multi-valued return reads each operand where it is evaluated: the
+		// memory-class result must be snapshotted before a later operand runs
+		// (it used to be copied into the result buffer after all operands).
+		"return_tuple_eval_order",
+		`package main
+Big :: struct {
+	v:   int,
+	pad: [8]int,
+}
+g: Big
+mutate :: proc() -> int {
+	g.v = 99
+	return 0
+}
+big_then_mutate :: #force_no_inline proc() -> (Big, int) {
+	return g, mutate()
+}
+main :: proc() -> int {
+	g.v = 1
+	r, _ := big_then_mutate()
+	if r.v != 1 { return 1 }
+	g.v = 1
+	a, _ := g, mutate()
+	if a.v != 1 { return 2 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// Named arguments are evaluated in source order, not parameter order.
+		"named_arg_eval_order",
+		`package main
+order: [4]int
+n: int
+note :: proc(i: int) -> int {
+	order[n] = i
+	n += 1
+	return i
+}
+named :: #force_no_inline proc(a, b: int) -> int {
+	return a*10 + b
+}
+main :: proc() -> int {
+	_ = named(b = note(1), a = note(2))
+	if n != 2 { return 1 }
+	if order[0] != 1 || order[1] != 2 { return 2 }
+	return 42
+}`,
+		42,
+	},
+	{
+		// A multi-lane swizzle assignment scatters from a snapshot: the
+		// source used to be read lane by lane while the target was written,
+		// so an overlapping self assignment (`swizzle(a, ...) = a`) observed
+		// its own writes.
+		"swizzle_assign_self",
+		`package main
+main :: proc() -> int {
+	a := [8]f32{1, 2, 3, 4, 5, 6, 7, 8}
+	swizzle(a, 7, 6, 5, 4, 3, 2, 1, 0) = a
+	if a != ([8]f32{8, 7, 6, 5, 4, 3, 2, 1}) { return 1 }
+	b := [6]i32{1, 2, 3, 4, 5, 6}
+	swizzle(b, 1, 2, 3, 4, 5, 0) = b
+	if b != ([6]i32{6, 1, 2, 3, 4, 5}) { return 2 }
+	return 42
+}`,
+		42,
+	},
 }
 
 @(test)
