@@ -1180,3 +1180,24 @@ and the export runs as before.
 - E2E: `session_table_reuse_resumes` - a seeded session, then two body-edit
   rounds: the first save reports the reuse, both rounds resume (no rejection),
   and both binaries are byte-identical to clean builds.
+
+## M8.230 (tentative) - drop the unused normalized table fingerprint
+
+Status: implemented. A save whose type table changed is ~23 ms cheaper on bst.
+
+The entry header stores a second table identity at offset 68: a hash of the
+table's export after one identity import and re-export ("normalized"). It was
+written so a resume could re-export the restored table and compare - but that
+re-export was removed in M8.227 (the raw hash of the stored bytes proves the
+same thing for the bytes the import consumes), and nothing has compared the
+stored value since. It stayed in the save path as a pure cost: on every save
+whose raw table bytes changed, an identity import plus a full re-export of the
+table (~20-37 ms on bst and the fmt suite) ran to fill a field no reader
+consults.
+
+The save now stores the raw table hash at offset 68 (the identity the resume
+actually re-checks, also stored at offset 92) and the normalization is gone.
+The entry format is unchanged; a resume validates exactly what it did before.
+
+bst, one type-adding body edit per round, 5 rounds x 3 runs, medians of the
+`session persist save` timing: 59.7 ms before, 36.7 ms after.

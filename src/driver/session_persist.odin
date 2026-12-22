@@ -37,7 +37,6 @@ import "../diag"
 import "../packages"
 import "../persist"
 import "../sema"
-import "../types"
 import x64 "../backend/x64"
 
 @(private)
@@ -47,7 +46,7 @@ SESSION_PERSIST_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'S', 'E', 'S', '1'}
 SESSION_PERSIST_VERSION :: u16(7)
 
 // magic(8) + version(2) + flags(2) + slot(16) + payload length(8) +
-// imports(16) + skeleton(16) + type-table fingerprint(8) + main proc count(4)
+// imports(16) + skeleton(16) + type-table identity(8, the raw table hash) + main proc count(4)
 // + proc count(4) + global count(4) + type count(4) + raw type-table hash(8)
 // + preload skeleton(16) + payload checksum(8) = 124. v2: procedure records in the payload are
 // length-prefixed so a later save can copy unchanged records byte-for-byte
@@ -340,7 +339,6 @@ Session_Persist :: struct {
 	reader:          persist.Reader,
 	body_hashes:     []packages.Fingerprint,
 	proc_hashes:     []x64.Proc_Hash,
-	types_fp:        u64,
 	raw_tt_fp:       u64,
 	main_proc_count: int,
 	proc_count:      int,
@@ -440,7 +438,6 @@ session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint,
 		session_persist_destroy(&e)
 		return e
 	}
-	e.types_fp = read_u64_le(buf, 68)
 	e.main_proc_count = int(read_u32_le(buf, 76))
 	e.proc_count = int(read_u32_le(buf, 80))
 	e.global_count = int(read_u32_le(buf, 84))
@@ -583,30 +580,6 @@ session_persist_import :: proc(e: ^Session_Persist, session: ^sema.Session, file
 	return true
 }
 
-// normalized_table_fp fingerprints a table export through one fresh
-// identity import into a scratch table: identity restore must reproduce the
-// exported bytes exactly, which is what the resume-side re-export is
-// compared against.
-@(private)
-normalized_table_fp :: proc(data: []u8) -> u64 {
-	scratch: types.Table
-	types.table_init(&scratch)
-	defer types.table_destroy(&scratch)
-	if err := types.import_table(&scratch, data, true, true); err != .None {
-		return 0
-	}
-	norm, nerr := types.export_table(&scratch, true)
-	if nerr != .None {
-		return 0
-	}
-	defer delete(norm)
-	fp: u64 = 0xcbf29ce484222325
-	for b in norm {
-		fp = (fp ~ u64(b)) * 0x100000001b3
-	}
-	return fp
-}
-
 // Session_Prev is the previous entry for a slot, read for dirty-only delta
 // saves and for the unchanged-entry save skip.
 Session_Prev :: struct {
@@ -623,7 +596,6 @@ Session_Prev :: struct {
 	table:           []u8,
 	pkg_records:     []Session_Pkg_Record,
 	imports_fp:      packages.Fingerprint,
-	types_fp:        u64,
 	raw_tt_fp:       u64,
 	skel_hash:       packages.Fingerprint,
 	main_proc_count: int,
@@ -731,7 +703,6 @@ session_persist_read_prev :: proc(slot: packages.Fingerprint) -> (prev: Session_
 	prev.imports_fp.b = read_u64_le(data, 44)
 	prev.skel_hash.a = read_u64_le(data, 52)
 	prev.skel_hash.b = read_u64_le(data, 60)
-	prev.types_fp = read_u64_le(data, 68)
 	prev.main_proc_count = int(read_u32_le(data, 76))
 	prev.proc_count = int(read_u32_le(data, 80))
 	prev.global_count = int(read_u32_le(data, 84))
@@ -925,29 +896,20 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 		return false
 	}
 	defer if !tt_reused { delete(tt_data) }
-	// The table is validated through a normalized fingerprint: importing the
-	// export identity-style into a fresh table is the same operation the
-	// resume performs, so both sides see identical bytes. When the raw
-	// table bytes are unchanged from the previous entry, its normalized
-	// fingerprint is reused as-is.
+	// The table identity stored in the header is the raw hash of the table
+	// bytes the payload carries - the one the resume re-computes and checks
+	// (session_import, check_type_table_raw). A reused table's bytes are the
+	// previous entry's, so its stored hash is reused with them.
 	raw_tt_fp: u64
-	table_fp: u64
 	if tt_reused {
-		// The bytes are the previous entry's: its header already stores the
-		// fingerprints they were written with.
 		raw_tt_fp = prev.raw_tt_fp
-		table_fp = prev.types_fp
 	} else {
 		raw_tt_fp = 0xcbf29ce484222325
 		for b in tt_data {
 			raw_tt_fp = (raw_tt_fp ~ u64(b)) * 0x100000001b3
 		}
-		if have_prev && raw_tt_fp == prev.raw_tt_fp {
-			table_fp = prev.types_fp
-		} else {
-			table_fp = normalized_table_fp(tt_data)
-		}
 	}
+	table_fp := raw_tt_fp
 	ident := persist.writer_make()
 	defer persist.writer_destroy(&ident)
 	persist.put_u32(&ident, u32(counts.procs))
