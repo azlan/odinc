@@ -45,7 +45,7 @@ import x64 "../backend/x64"
 SESSION_PERSIST_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'S', 'E', 'S', '1'}
 
 @(private)
-SESSION_PERSIST_VERSION :: u16(8)
+SESSION_PERSIST_VERSION :: u16(9)
 
 // magic(8) + version(2) + flags(2) + slot(16) + payload length(8) +
 // imports(16) + skeleton(16) + type-table identity(8, the raw table hash) + main proc count(4)
@@ -87,6 +87,14 @@ SESSION_PERSIST_VERSION :: u16(8)
 // materializes aggregate literals of that procedure as static .data instead
 // of stack temps; the latter drops the calls of an @(disabled=true)
 // procedure. A restored session without them emitted different code.
+// v9: procedure records also carry the instantiation substitutions
+// (poly_names/poly_bounds, int_poly_names/int_poly_values - a default
+// argument expression is checked with them pushed) and #branch_location's
+// file line table (branch_file/branch_line_starts - the emitter resolves the
+// branch statement's line/column against it). A restored session without
+// them rejected or mis-emitted the next edit: a call with a poly-typed
+// default argument failed to re-check, and branch locations pointed at stale
+// lines.
 @(private)
 SESSION_PERSIST_HEADER :: 124
 

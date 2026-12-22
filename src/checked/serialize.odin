@@ -225,6 +225,30 @@ proc_export :: proc(w: ^persist.Writer, p: ^Procedure, ast_proc: ^ast.Proc, file
 	for s in extra_stmts {
 		put_stmt(w, s, expr_index, stmt_index)
 	}
+	// Checker data the emitter and later call-site checks read back:
+	// instantiation substitutions (a default argument expression is checked
+	// with them pushed) and #branch_location's file line table.
+	persist.put_u32(w, u32(len(p.poly_names)))
+	for s in p.poly_names {
+		persist.put_str(w, s)
+	}
+	persist.put_u32(w, u32(len(p.poly_bounds)))
+	for t in p.poly_bounds {
+		persist.put_int(w, t)
+	}
+	persist.put_u32(w, u32(len(p.int_poly_names)))
+	for s in p.int_poly_names {
+		persist.put_str(w, s)
+	}
+	persist.put_u32(w, u32(len(p.int_poly_values)))
+	for v in p.int_poly_values {
+		persist.put_int(w, v)
+	}
+	persist.put_bytes(w, p.branch_file)
+	persist.put_u32(w, u32(len(p.branch_line_starts)))
+	for s in p.branch_line_starts {
+		persist.put_int(w, s)
+	}
 	return true
 }
 
@@ -576,6 +600,53 @@ proc_import :: proc(r: ^persist.Reader, p: ^Procedure, ast_proc: ^ast.Proc, file
 			return pfail(stage)
 		}
 		p.stmts[i] = p.stmt_nodes[idx]
+	}
+	n_pn := int(persist.get_u32(r))
+	if !r.ok || n_pn < 0 || n_pn > 1 << 24 {
+		return pfail(stage)
+	}
+	stage = "poly_names"
+	p.poly_names = make([]string, n_pn)
+	for i in 0 ..< n_pn {
+		p.poly_names[i] = persist.get_str(r)
+	}
+	n_pb := int(persist.get_u32(r))
+	if !r.ok || n_pb < 0 || n_pb > 1 << 24 {
+		return pfail(stage)
+	}
+	stage = "poly_bounds"
+	p.poly_bounds = make([]types.ID, n_pb)
+	for i in 0 ..< n_pb {
+		p.poly_bounds[i] = types.ID(persist.get_int(r))
+	}
+	n_ipn := int(persist.get_u32(r))
+	if !r.ok || n_ipn < 0 || n_ipn > 1 << 24 {
+		return pfail(stage)
+	}
+	stage = "int_poly_names"
+	p.int_poly_names = make([]string, n_ipn)
+	for i in 0 ..< n_ipn {
+		p.int_poly_names[i] = persist.get_str(r)
+	}
+	n_ipv := int(persist.get_u32(r))
+	if !r.ok || n_ipv < 0 || n_ipv > 1 << 24 {
+		return pfail(stage)
+	}
+	stage = "int_poly_values"
+	p.int_poly_values = make([]int, n_ipv)
+	for i in 0 ..< n_ipv {
+		p.int_poly_values[i] = persist.get_int(r)
+	}
+	stage = "branch_file"
+	p.branch_file = persist.get_bytes(r)
+	n_bls := int(persist.get_u32(r))
+	if !r.ok || n_bls < 0 || n_bls > 1 << 24 {
+		return pfail(stage)
+	}
+	stage = "branch_line_starts"
+	p.branch_line_starts = make([]int, n_bls)
+	for i in 0 ..< n_bls {
+		p.branch_line_starts[i] = persist.get_int(r)
 	}
 	if !r.ok {
 		if serialize_debug {
