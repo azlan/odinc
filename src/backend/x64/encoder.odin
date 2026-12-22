@@ -406,8 +406,9 @@ peep_store :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg, bits: u8) {
 		return
 	}
 	// A store through another base may alias any frame slot. (rsp-based
-	// writes address the outgoing argument area below the frame.)
-	if base != .RSP {
+	// writes address the outgoing argument area below the frame, and
+	// r15-based ones the temp arena below the named slots.)
+	if base != .RSP && base != .R15 {
 		peep_cache_clear(e)
 	}
 }
@@ -427,9 +428,10 @@ peep_mem_clobber :: proc(e: ^Emitter, base: Reg, disp: i32, width: int) {
 				i += 1
 			}
 		}
-	} else if base != .RSP {
+	} else if base != .RSP && base != .R15 {
 		// Through an unknown pointer: it may alias any slot. (rsp-based
-		// writes address the outgoing area, never the frame.)
+		// writes address the outgoing area, r15-based ones the temp arena,
+		// never the named slots.)
 		peep_cache_clear(e)
 	}
 }

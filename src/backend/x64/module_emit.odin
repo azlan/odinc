@@ -8750,43 +8750,28 @@ emit_mem_op_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		mov_r64_r64(e, .RDX, .R10)
 		if expr.kind == .Mem_Zero {
 			xor_r32_r32(e, .RAX, .RAX)
-			loop_label := new_label(p)
+			word_label := new_label(p)
+			tail_label := new_label(p)
 			done_label := new_label(p)
-			bind_label(p, loop_label)
+			bind_label(p, word_label)
+			cmp_r64_imm32(e, .RDX, 8)
+			emit_jcc(p, .B, tail_label)
+			mov_m64_r64(e, .RCX, 0, .RAX)
+			add_r64_imm32(e, .RCX, 8)
+			sub_r64_imm32(e, .RDX, 8)
+			emit_jmp(p, word_label)
+			bind_label(p, tail_label)
 			test_r64_r64(e, .RDX, .RDX)
 			emit_jcc(p, .E, done_label)
 			mov_m8_r64(e, .RCX, 0, .RAX)
 			add_r64_imm32(e, .RCX, 1)
 			sub_r64_imm32(e, .RDX, 1)
-			emit_jmp(p, loop_label)
+			emit_jmp(p, tail_label)
 			bind_label(p, done_label)
 		} else if expr.kind == .Mem_Move {
-			// Copy forward unless dst > src, in which case copy backward.
+			// The byte-copy primitive is overlap-safe in both directions.
 			mov_r64_m64(e, .RAX, .RBP, -i32(src_temp))
-			cmp_r64_r64(e, .RCX, .RAX)
-			backward_label := new_label(p)
-			forward_label := new_label(p)
-			emit_jcc(p, .A, backward_label)
-			mov_r64_r64(e, .RAX, .RAX)
 			emit_runtime_byte_copy(p)
-			emit_jmp(p, forward_label)
-			bind_label(p, backward_label)
-			add_r64_r64(e, .RCX, .RDX)
-			mov_r64_m64(e, .RAX, .RBP, -i32(src_temp))
-			add_r64_r64(e, .RAX, .RDX)
-			loop_label := new_label(p)
-			done_label := new_label(p)
-			bind_label(p, loop_label)
-			test_r64_r64(e, .RDX, .RDX)
-			emit_jcc(p, .E, done_label)
-			sub_r64_imm32(e, .RAX, 1)
-			sub_r64_imm32(e, .RCX, 1)
-			sub_r64_imm32(e, .RDX, 1)
-			movzx_r32_m8(e, .R8, .RAX, 0)
-			mov_m8_r64(e, .RCX, 0, .R8)
-			emit_jmp(p, loop_label)
-			bind_label(p, done_label)
-			bind_label(p, forward_label)
 		} else {
 			mov_r64_m64(e, .RAX, .RBP, -i32(src_temp))
 			emit_runtime_byte_copy(p)
@@ -14899,20 +14884,35 @@ emit_trap_with_message :: proc(p: ^Proc_Builder, bytes: []u8) {
 	ud2(e)
 }
 
-// Copy RDX bytes from [RAX] to [RCX], forwards. Large copies use `rep movsb`
-// (ERMS/FSRM turn it into wide block moves in hardware); medium ones copy
-// eight bytes per iteration; the tail is byte-wise. This is the variable-size
-// memory primitive behind copy/mem_copy/mem_move, append growth and aggregate
-// assignment, so it must not degrade to one byte per iteration. Post-state
-// matches the old byte loop: RAX/RCX advanced by the size, RDX zero, R8 used
+// Copy RDX bytes from [RAX] to [RCX]. When the destination is above the
+// source the copy runs backwards, so an overlapping range (an LZ match whose
+// distance is below its length) reads every source byte before it is
+// overwritten; otherwise it runs forwards. Large forward copies use
+// `rep movsb` (ERMS/FSRM turn it into wide block moves in hardware); medium
+// ones copy eight bytes per iteration and finish the tail with one
+// overlapping word move; the tail of a small copy is 4/2/1. The backwards
+// path is eight bytes per iteration with a byte-wise remainder. This is the
+// variable-size memory primitive behind copy/mem_copy/mem_move, append
+// growth and aggregate assignment, so it must not degrade to one byte per
+// iteration. Post-state matches the old byte loop: RAX/RCX advanced by the
+// size (walked back to the start on the backwards path), RDX zero, R8 used
 // (plus RSI/RDI/RCX on the `rep movsb` path).
 @(private)
 emit_runtime_byte_copy :: proc(p: ^Proc_Builder) {
 	e := &p.m.e
 	word_loop := new_label(p)
-	tail_label := new_label(p)
+	tail4 := new_label(p)
+	tail2 := new_label(p)
+	fwd_tail := new_label(p)
 	done_label := new_label(p)
 	small_label := new_label(p)
+	back_start := new_label(p)
+	back_loop := new_label(p)
+	back_tail := new_label(p)
+	// dst > src: backwards (the only case where a forward copy can clobber
+	// source bytes it has not read yet).
+	cmp_r64_r64(e, .RCX, .RAX)
+	emit_jcc(p, .A, back_start)
 	cmp_r64_imm32(e, .RDX, 128)
 	emit_jcc(p, .B, small_label)
 	// rep movsb: RSI/RDI are caller-saved scratch in emitted code, but save
@@ -14932,7 +14932,7 @@ emit_runtime_byte_copy :: proc(p: ^Proc_Builder) {
 	emit_jmp(p, done_label)
 	bind_label(p, small_label)
 	cmp_r64_imm32(e, .RDX, 8)
-	emit_jcc(p, .B, tail_label)
+	emit_jcc(p, .B, tail4)
 	bind_label(p, word_loop)
 	mov_r64_m64(e, .R8, .RAX, 0)
 	mov_m64_r64(e, .RCX, 0, .R8)
@@ -14941,7 +14941,26 @@ emit_runtime_byte_copy :: proc(p: ^Proc_Builder) {
 	sub_r64_imm32(e, .RDX, 8)
 	cmp_r64_imm32(e, .RDX, 8)
 	emit_jcc(p, .AE, word_loop)
-	bind_label(p, tail_label)
+	// 0 <= RDX < 8: exact-width 4/2/1 moves (an overlapping load/store pair of
+	// the same width copies correctly; the tail cannot read ahead of what the
+	// word loop already wrote).
+	bind_label(p, tail4)
+	cmp_r64_imm32(e, .RDX, 4)
+	emit_jcc(p, .B, tail2)
+	mov_r32_m32(e, .R8, .RAX, 0)
+	mov_m32_r64(e, .RCX, 0, .R8)
+	add_r64_imm32(e, .RAX, 4)
+	add_r64_imm32(e, .RCX, 4)
+	sub_r64_imm32(e, .RDX, 4)
+	bind_label(p, tail2)
+	cmp_r64_imm32(e, .RDX, 2)
+	emit_jcc(p, .B, fwd_tail)
+	movzx_r64_m16(e, .R8, .RAX, 0)
+	mov_m16_r64(e, .RCX, 0, .R8)
+	add_r64_imm32(e, .RAX, 2)
+	add_r64_imm32(e, .RCX, 2)
+	sub_r64_imm32(e, .RDX, 2)
+	bind_label(p, fwd_tail)
 	test_r64_r64(e, .RDX, .RDX)
 	emit_jcc(p, .E, done_label)
 	movzx_r32_m8(e, .R8, .RAX, 0)
@@ -14949,7 +14968,29 @@ emit_runtime_byte_copy :: proc(p: ^Proc_Builder) {
 	add_r64_imm32(e, .RAX, 1)
 	add_r64_imm32(e, .RCX, 1)
 	sub_r64_imm32(e, .RDX, 1)
-	emit_jmp(p, tail_label)
+	emit_jmp(p, done_label)
+	// Backwards: from the end down to the start.
+	bind_label(p, back_start)
+	add_r64_r64(e, .RAX, .RDX)
+	add_r64_r64(e, .RCX, .RDX)
+	bind_label(p, back_loop)
+	cmp_r64_imm32(e, .RDX, 8)
+	emit_jcc(p, .B, back_tail)
+	mov_r64_m64(e, .R8, .RAX, -8)
+	mov_m64_r64(e, .RCX, -8, .R8)
+	sub_r64_imm32(e, .RAX, 8)
+	sub_r64_imm32(e, .RCX, 8)
+	sub_r64_imm32(e, .RDX, 8)
+	emit_jmp(p, back_loop)
+	bind_label(p, back_tail)
+	test_r64_r64(e, .RDX, .RDX)
+	emit_jcc(p, .E, done_label)
+	sub_r64_imm32(e, .RAX, 1)
+	sub_r64_imm32(e, .RCX, 1)
+	sub_r64_imm32(e, .RDX, 1)
+	movzx_r32_m8(e, .R8, .RAX, 0)
+	mov_m8_r64(e, .RCX, 0, .R8)
+	emit_jmp(p, back_tail)
 	bind_label(p, done_label)
 }
 
