@@ -112,9 +112,11 @@ output binaries byte-identical before and after.
   parser already recorded the convention enum on the proc-type node.
 - **Whitespace loop.** A SWAR space/tab run was tried and measured slower:
   most runs are one or two bytes, so the mask cost dominates.
-- **The mangle/rewrite passes** re-walk a body once per renamed nested
-  declaration (potentially quadratic). Restructuring them into one fused
-  rename pass would need to reproduce their shadowing order exactly.
+- **The mangle/rewrite passes** re-walked a body once per renamed nested
+  declaration (quadratic in nesting depth). They are now one fused rename
+  walk that reproduces the old shadowing order exactly - see
+  `docs/parser2_mangle_semantics.md` for the semantics and the numbers
+  (`src/parser2/mangle.odin`).
 - **Two-phase frontend.** parse-to-Node-tree then lower-to-ast is inherently
   about twice the oracle's one-pass parser; the "47% cheaper" figure in
   AGENTS.md is about the retired production parser, not this port.
