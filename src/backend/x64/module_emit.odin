@@ -6568,12 +6568,19 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			push_rax(p)
 			push_reg(p, .RCX)
 		} else if slice_like {
+			// The length is only needed by the bounds check and the failure
+			// message: unchecked code skips both.
+			if !p.no_bounds_check {
+				if hdr_direct {
+					// {ptr, len} of a local slice header: two direct frame loads.
+					mov_r64_m64(e, .RCX, .RBP, hdr_disp + 8) // length
+				} else {
+					mov_r64_m64(e, .RCX, .RAX, 8) // length
+				}
+			}
 			if hdr_direct {
-				// {ptr, len} of a local slice header: two direct frame loads.
-				mov_r64_m64(e, .RCX, .RBP, hdr_disp + 8) // length
-				mov_r64_m64(e, .RAX, .RBP, hdr_disp)     // data pointer
+				mov_r64_m64(e, .RAX, .RBP, hdr_disp) // data pointer
 			} else {
-				mov_r64_m64(e, .RCX, .RAX, 8) // length
 				mov_r64_m64(e, .RAX, .RAX, 0) // data pointer
 			}
 			if zero_idx || emit_simple_operand_to_reg(p, expr.right, .RDX) {
@@ -18593,6 +18600,10 @@ simple_operand_supported :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> bool 
 	case .Index:
 		_, ok := index_operand_ok(p, expr)
 		return ok
+	case .Conversion:
+		src_k := types.kind_of(tt, expr.left.type)
+		dst_k := types.kind_of(tt, expr.type)
+		return is_int_scalar_kind(dst_k) && !conversion_needs_normalize(src_k, dst_k) && simple_operand_supported(p, expr.left)
 	case .Binary:
 		// `leaf ± literal`: the common index shape `i - 1`. Pointer
 		// arithmetic scales by the element size, so only integers qualify.
@@ -18758,6 +18769,15 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 		}
 		lea_r64_m64(e, dst, .RBP, disp)
 		return true
+	case .Conversion:
+		// A conversion whose target form is already implied by the source's
+		// canonical representation emits nothing in emit_conversion.
+		src_k := types.kind_of(tt, expr.left.type)
+		dst_k := types.kind_of(tt, expr.type)
+		if is_int_scalar_kind(dst_k) && !conversion_needs_normalize(src_k, dst_k) {
+			return emit_simple_operand_to_reg(p, expr.left, dst)
+		}
+		return false
 	case .Index:
 		esize, ok := index_operand_ok(p, expr)
 		if !ok || dst == .R11 {
