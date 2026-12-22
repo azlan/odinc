@@ -1,3 +1,97 @@
+## M8.213 (tentative) - direct backend: procedure-scoped value cache with conservative merge
+
+The M8.210 value cache is block-scoped: a label bind, a jump or a call drops it.
+Most frame-slot reloads are not adjacent to their store, so this round extends
+the cache across branches with a phi-free conservative merge - a label's state
+is the intersection of every path that reaches it - and measures the result
+against the loop problem that makes the naive extension unsound.
+
+Baseline in this worktree at main 4791c3b2, `ODINC_NO_CACHE=1`: hello
+(`fmt.println("hi")`) text 399,147 / exe 477,792 (cache hits 1,225); bst text
+448,866 / exe 527,200 (1,321); OLS (`/var/tmp/ols_incr`, `build src
+-collection:src=src -no-bounds-check`) text 5,796,287 / exe 6,148,416 (14,120),
+1,390,487 instructions.
+
+### Design
+
+Every `Label` now records the merge of the cache states of the forward jumps
+that reached it before it was bound (`record_label_cache`: entry-by-entry
+intersection, exact agreement on slot, register and width required). A
+`bind_label` installs the intersection of the fall-through state with that
+merge - or the merge alone when the fall-through is unreachable, tracked by
+`Proc_Builder.flow_unreachable` (set after `emit_jmp`/`emit_epilogue`, cleared
+at binds; its zero value means reachable, so helper builders that do not track
+flow merge conservatively). Any disagreement drops the entry and the code falls
+back to the frame slot.
+
+### The loop problem
+
+A backward jump arrives at an already-bound label with the cache cleared by the
+`jmp`, while the code after the label was emitted assuming the installed state.
+Merging at such a label is unsound: the first full-merge build passed hello,
+bst and OLS but miscompiled `pointer_in_loop` (`x := 0; p := &x; for p^ < 10`):
+the entry for `p` from before the loop survived into the header, the reload of
+`p` at the top of the loop was dropped, and the second iteration dereferenced a
+clobbered register. The e2e suite caught it (65 cases failed).
+
+Three sound rules were measured:
+
+| rule | OLS cache hits | OLS text |
+|---|---|---|
+| baseline (M8.210) | 14,120 | 5,796,287 |
+| full merge + repair at back edges | 19,355 | 5,799,488 |
+| **clear at labels with no incoming jump, merge otherwise (+ repair)** | **16,728** | **5,785,635** |
+
+The repair restores the installed state at a backward jump by reloading missing
+entries from their frame slots (memory is authoritative for a live entry; a
+conditional back edge gets a trampoline so the fall-through keeps its
+registers). It makes the merge sound, but the repaired entries are killed again
+immediately - the reloads cost more than they save (4,440 repairs on OLS).
+
+The shipped rule merges only at labels that actually received a jump: a label
+with no incoming jump clears exactly like the block cache did, which is what
+fixes the loop case (the `pointer_in_loop` header had no incoming jump, so its
+pre-loop state no longer leaks into the loop). Labels with incoming jumps
+intersect with the fall-through, or install the incoming state after an
+unconditional transfer, and the repair stays as a safety net for backward
+jumps (0 repairs are needed on hello, bst and OLS; the path is covered by unit
+tests).
+
+### Results
+
+| program | text before | text after | exe before | exe after | hits before | hits after |
+|---|---|---|---|---|---|---|
+| hello | 399,147 | **398,598** | 477,792 | 477,792 | 1,225 | **1,461** |
+| bst | 448,866 | **448,253** | 527,200 | 527,200 | 1,321 | **1,576** |
+| OLS | 5,796,287 | **5,785,635** | 6,148,416 | **6,140,224** | 14,120 | **16,728** |
+
+OLS instructions 1,390,487 -> 1,388,617 (mov 611,116 -> 609,249). Compile time
+is unchanged within noise (bst build best-of-5 interleaved under the timing
+lock: 184 ms before, 186 ms after).
+
+### Remaining gap
+
+The merge now serves ~19% more reloads, but the ceiling is structural: of the
+212 K frame-slot loads in OLS, 144 K are separated from their store by three or
+more calls, and a call drops every entry because the registers holding them are
+caller-saved. Crossing calls needs values in callee-saved registers for long
+lifetimes - i.e. a real register allocator for the stack-machine stream, which
+is the documented next level. It is not a small win: the SSA backend, whose
+linear-scan allocator does assign registers, emits 1,462,398 instructions on
+OLS - more than the direct emitter's 1,388,617 - so the remaining 2.6x gap to
+the reference (535,643) is LLVM-class optimization (inlining, GVN, better
+selection), not register allocation alone.
+
+### Coverage
+
+- hello prints `hi`; OLS builds and runs (`ols version dev`); an out-of-range
+  index still reports `odinc: index out of bounds` (exit 1).
+- `odin test src/backend/x64`: 136 pass (new `test_value_cache_branch_merge`:
+  diamond merge, unreachable fall-through install, register disagreement,
+  backward-jump repair and the conditional-back-edge trampoline);
+  `src/ir`: 54 pass (with `ODINC_BIN`); `src/sema`: 57 pass.
+- `tests/e2e.sh` (full, `E2E_JOBS=4`): 1,477 cases pass, 0 fail.
+
 ## M8.210 (tentative) - direct backend: block-scoped value cache
 
 The stack-machine value model is the dominant remaining cost (M8.209: OLS at
