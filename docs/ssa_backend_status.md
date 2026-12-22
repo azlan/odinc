@@ -11229,3 +11229,50 @@ a different OLS revision.
 
 **Commits.** `9482f214` layout, `9548cc8d` predecessor-count tie-break,
 `79da6e67` ABI hints.
+## M8.224 (tentative) The merged internal suite under SSA: the mod, deferred, tuple and named-argument groups
+
+**Outcome.** With the merged official `tests/internal` program (112 files,
+385 tests) built under `-backend:ssa`, 12 of the remaining failing groups now
+pass. The only group left is `test_type_info_subtype_records`, the
+package-name merge artifact the direct backend fails too (and the reference in
+the merged harness). Before this round the SSA run failed 14 groups, with
+`modmod_i8_exhaustive` at 31231 mismatches, `modmod_i32` at 28860,
+`modmod_const_divisors` at 14894, `pow_test` at 2025, `modmod_i16_boundaries`
+69, `modmod_const_fold` 4, the swizzle self assignment 2 and the deferred/
+evaluation-order groups 1 each. Every group also reproduced standalone (the
+minimized programs below) and was compared against the direct backend there.
+
+| group | root cause | fix |
+| --- | --- | --- |
+| `modmod_i8_exhaustive`, `modmod_i32`, `modmod_const_divisors`, `modmod_const_fold`, `modmod_i16_boundaries` | `%%` (`.Mod`) on signed integers lowered to a plain `SRem`, i.e. the truncated remainder; the direct emitter adjusts it to the floor modulo (add the divisor when the remainder is nonzero and its sign differs from the divisor's) |
+| `test_deferred_in_args`, `test_deferred_in_args_written_by_call`, `test_deferred_in_out_args`, `test_volatile_load_deferred_in` | `capture_deferred_args` decided its call-site copy from the *IR value* type; an aggregate is represented by a `^T` address whose class is `Int`, so no copy was staged and the deferred call replayed the source object at scope exit | decide from the checked argument type (`capture_deferred_args` now takes `exprs` like the by-pointer capture) |
+| `test_evaluation_order_values_read_where_evaluated` | a multi-valued return lowered every operand first and copied memory-class results into the result buffer afterwards, so `return g_big, mutate()` returned the mutated object | resolve the slot offsets first, then store each memory-class result at the moment it is evaluated |
+| `test_evaluation_order_left_to_right` | named arguments were evaluated in parameter (slot) order; `e.arg_order` (source order per slot) was ignored | `arg_eval_order` mirrors the direct emitter's evaluation order in both call lowering sites (named first in source order, defaulted slots last) |
+| `test_swizzle_assign_large_self` | a multi-lane swizzle assignment scattered lane by lane straight out of the source, so `swizzle(a, ...) = a` read lanes the scatter had already overwritten | always stage the source in a temporary of the target type, like the direct emitter |
+| `pow_test` | `llvm.*.f16` intrinsics link to the f32 libm function (`llvm.pow.f16` -> `powf`); the direct emitter widens f16 arguments to f32 and narrows the result, while the selector classified and captured the call f16-shaped, so powf read raw f16 bit patterns (every in-range power came back 0) | decline `llvm.*.f16` intrinsic calls to the direct emitter (`ssa_select.odin`); the lowering itself is correct |
+
+**Regression cases.** INTERP (`lower_test.odin`): `mod_floor_signs` (exhaustive
+i8, i16/i32/i64 boundaries and constant divisors against the trunc-division
+floor reference), `deferred_arg_snapshot`, `return_tuple_eval_order`,
+`named_arg_eval_order`, `swizzle_assign_self`. PAIR: `pow_f16_libm` (the
+declined intrinsic still produces correct results under SSA).
+
+**Also observed: nondeterministic compiler output.** Identical builds of the
+same source with the same compiler produce different binaries (6 distinct
+hashes in 6 runs at main `94196dc8`; 4 distinct in 6 runs here). The SSA plan
+(which procedures are SSA-emitted) is identical across runs, so the variation
+is downstream - procedure order or code layout from the parallel frontend
+phases. One consequence is an intermittent `test_wide_simd_target_features`
+failure in the merged internal program under SSA: it fails in some builds and
+passes in others, both with this branch's compiler (3 of 11 builds) and with
+the base compiler at `64d4e6a1` (1 of 6 builds), so it is a pre-existing
+layout-sensitive latent bug, not a regression of this round; it is not
+addressed here. The direct backend never failed it in any build checked.
+
+**Suites.** `odin test src/ir`: 54 tests, 1 pre-existing failure
+(`test_pair_values_differential`, `union_map_key_deep_equal`: direct 2 vs SSA
+42, unchanged from the base commit). `odin test src/backend/x64`: 137/137. OLS
+under `-backend:ssa` (the M8.212 command on a fresh copy of the checkout):
+1115/1115. Merged `tests/internal` under SSA: only the merge artifact (plus the
+intermittent wide-SIMD group above); under the direct backend: only the merge
+artifact.

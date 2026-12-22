@@ -1936,3 +1936,26 @@ generated with the oracle and linked against the clang-built C side) runs
 (`test_pair_values_differential`, `union_map_key_deep_equal`: the direct
 backend returns 2, SSA 42 - unchanged from the base commit); the full e2e
 suite is green.
+
+### Round 62 (M8.224: the merged internal suite under SSA)
+
+The merged `tests/internal` program (112 files, 385 tests) built with
+`-backend:ssa` used to fail 14 groups; 12 of them now pass and only
+`test_type_info_subtype_records` remains - the same package-name merge
+artifact the direct backend fails. The groups and their root causes:
+
+| group | root cause |
+| --- | --- |
+| `modmod_*` (5 groups) | `%%` lowered to a plain truncated remainder for signed integers (no floor adjustment) |
+| `test_deferred_in_*`, `test_volatile_load_deferred_in` | deferred-argument capture copied only IR value-class arguments; an aggregate's `^T` address classed as `Int`, so the deferred call read the source object at scope exit |
+| `test_evaluation_order_values_read_where_evaluated` | multi-valued return copied memory-class results after all operands were evaluated |
+| `test_evaluation_order_left_to_right` | named arguments evaluated in parameter order instead of source order |
+| `test_swizzle_assign_large_self` | swizzle scatter read the live source, so a self assignment saw its own writes |
+| `pow_test` | `llvm.*.f16` intrinsics call the f32 libm function but were passed raw f16 bit patterns (now declined to the direct emitter) |
+
+One caveat: the compiler's output is nondeterministic (identical builds give
+different binaries; pre-existing, the SSA plan is stable but procedure order
+or layout varies), and the merged SSA run intermittently fails
+`test_wide_simd_target_features` in some of those layouts - at the base commit
+`64d4e6a1` as well as on this branch, so it is a pre-existing latent bug, not
+a regression of this round. All other groups pass in every build checked.
