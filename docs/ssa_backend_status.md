@@ -11362,3 +11362,92 @@ nonzero only because of an LLVM backend corpus test failure that does not
 reproduce standalone (38 reruns passed) - it is the paused LLVM backend's own
 test, and under concurrency it collides on fixed `/tmp` file names with other
 instances, untouched by this round.
+
+## M8.231 (tentative) Where-clause polymorphic names and nested-generic shadowing
+
+**Outcome.** Two polymorphic-inference fixes that close the merged official
+`io` test suite build and a nested generic procedure call:
+
+1. A where clause's `size_of(T)`/`type_is_integer(T)` now resolve `T` to the
+   declaration's own polymorphic parameter instead of a same-named type in the
+   calling package.
+2. A nested generic procedure's own `$T` no longer inherits an enclosing
+   procedure's `T` binding.
+
+**Repro 1 (where clauses).**
+
+```odin
+package main
+import "core:fmt"
+T :: ^int
+main :: proc() {
+	a := [3]u16{65, 66, 67}
+	fmt.printf("%s\n", a)
+}
+```
+
+Oracle: `ABC`. Before the fix: `error: cannot infer polymorphic type
+arguments for '__odinc_nested_..._print_utf16'` (the merged official `io`
+suite failed to build the same way). The struct form diverges too:
+`S :: struct($T: typeid) where size_of(T) == 2 { x: T }` rejects `S(u16)`
+with `'where' clause evaluated to false` when the calling package declares
+`T :: ^int`.
+
+**Root cause 1.** The parser turns `size_of(T)` into a call whose argument is
+an `Int_Literal` carrying the type expression. Constant evaluation resolves
+it through `resolve_type_expr`, which for a `Named` node prefers a concrete
+named type (`find_named_exact`) over an active polymorphic substitution. The
+type table is program-wide, so a `T` declared in the main package captured
+`fmt`'s where-clause `T`. Where clauses were lowered without the polymorphic
+fixup that parameter and return types get, so the name stayed `Named` instead
+of becoming `Polymorphic`.
+
+**Fix 1.** `parser2.fixup_bare_poly_where` runs `fixup_bare_poly_expr` over
+the where clauses of procedures, structs and unions with the enclosing and
+the declaration's own polymorphic names in scope, so a bare `T` in a where
+clause is a `Polymorphic` node like everywhere else in a signature. The
+official `io` suite then builds and runs with output identical to the
+oracle (`tools/official_chunks.sh`, 1/1 chunks match).
+
+**Repro 2 (own vs enclosing).**
+
+```odin
+package main
+import "core:fmt"
+outer :: proc(x: $T) -> int {
+	inner :: proc(s: []$T) -> int { return size_of(T) }
+	return inner([]u16{1, 2})
+}
+main :: proc() { fmt.println(outer(u64(5))) }
+```
+
+Oracle: `2`. Before the fix: `argument 1 to '__odinc_nested_1_inner$17' has
+type []u16, expected []u64`.
+
+**Root cause 2.** Two inference sites seeded an unbound template parameter
+from the active substitution table by name, ignoring shadowing: the
+generic-procedure-as-value path in `check_expr_impl` and the candidate
+loop's post-inference fill. The nested procedure's own `$T` inherited the
+enclosing instantiation's `T = u64`.
+
+**Fix 2.** `poly_name_is_own`/`type_expr_declares_poly` recognize a written
+`$T` (`poly_ident_pos` is set; the parser leaves it 0 for the bare references
+it rewrites). An own name is never resolved from an enclosing substitution:
+it stays partial and is inferred from the call site. The value path keeps
+the enclosing fallback only when adapting to an expected procedure type,
+whose adaptation is incomplete for variadic poly parameters (the ABI
+conformance procedure values rely on it).
+
+**Regressions.** e2e `nested_generic_poly_shadowing` and
+`where_sizeof_poly_shadowed_by_package_type`.
+
+**Also verified, not changed: `union_map_key_deep_equal`.** The PAIR case no
+longer diverges at this base: direct 42, SSA 42 (all three allocator/pass
+configurations), oracle 42, 15 identical rebuilds; `odin test src/ir` passes
+54/54. The documented `direct 2 vs SSA 42` failure is stale.
+
+**Suites.** `src/parser2` 25/25, `src/sema` 57/57, `src/backend/x64` 140/140,
+`src/ir` 54/54, full `tests/e2e.sh` 1503 cases exit 0, official `io` chunked
+pass, official `fmt` suite pass, merged `tests/internal` builds.
+
+**Commits.** `9578a328` parser2 where clauses, `11d411dc` sema nested-own shadowing.
