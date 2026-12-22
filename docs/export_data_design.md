@@ -1726,3 +1726,29 @@ conclusion is unchanged: no win until the attempt succeeds.
 Correctness: `sema` 57/57, `types` 22/22, `x64` 140/140, `export_diff` OK,
 full `tests/e2e.sh` 1504 ok with only the documented load-flaky
 `check_bst_under_150ms` gate failing (150 ms under parallel load).
+
+### Literal adaptation in bound inference (eleventh round)
+
+`match_pattern` now receives the checked argument expression for the
+top-level node. When a poly parameter is already bound (from a container
+argument) and the argument is an untyped literal, `arg_compat_score` decides
+whether the literal adapts to the bound type instead of requiring equality;
+the call check re-verifies the literal against the final parameter type.
+No diagnostic count change on the OLS probe (4), because the two remaining
+template calls are blocked elsewhere:
+
+- `map_entry` x2: the call never reaches the pattern hook. The fallback that
+  treats an unresolved name as a type conversion finds the generated
+  `map_entry` struct and reports "conversion expects exactly 1 argument"
+  first. Moving the hook before that fallback regressed the probe badly
+  (4 -> 63: it pre-empted builtin lowerings such as `new` with defaulted
+  arguments), so the targeted placement - just before the conversion's
+  argument-count check - is the next step.
+- `non_zero_append_elems`: the speculative check of its arguments yields no
+  usable type for the array argument in the pruned run, so the matcher never
+  sees a type to bind from.
+- `Clear`: still not root-caused.
+
+`match_pattern` also treats `Ref` nodes as shape-only (no constraint): the
+call check validates the argument against the selected specialization, which
+is what made `^Expr -> ^Node` conversions match again.

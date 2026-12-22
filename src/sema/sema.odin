@@ -18759,7 +18759,7 @@ resolve_stored_template_call_one :: proc(c: ^Checker, e: ^ast.Expr, args: []^che
 		if ca == nil || ca.type == types.INVALID {
 			return -1, false
 		}
-		if pp.root != 0 && !match_pattern(tt, pat.nodes[:], pp.root, ca.type, bounds) {
+		if pp.root != 0 && !match_pattern(c, pat.nodes[:], pp.root, ca.type, bounds, ca) {
 			return -1, false
 		}
 	}
@@ -18822,7 +18822,8 @@ resolve_stored_template_call_one :: proc(c: ^Checker, e: ^ast.Expr, args: []^che
 // match_pattern matches an argument type against a pattern node, binding poly
 // parameters into bounds. A bound already set must agree exactly.
 @(private)
-match_pattern :: proc(tt: ^types.Table, nodes: []types.Pat_Node, ni_enc: u32, arg: types.ID, bounds: []types.ID) -> bool {
+match_pattern :: proc(c: ^Checker, nodes: []types.Pat_Node, ni_enc: u32, arg: types.ID, bounds: []types.ID, arg_expr: ^checked.Expr = nil) -> bool {
+	tt := &c.program.types
 	if ni_enc == 0 {
 		return true
 	}
@@ -18838,9 +18839,22 @@ match_pattern :: proc(tt: ^types.Table, nodes: []types.Pat_Node, ni_enc: u32, ar
 		if bounds[n.poly] == types.INVALID {
 			bounds[n.poly] = arg
 		} else if bounds[n.poly] != arg {
-			return false
+			// An untyped literal adopts a type already bound from another
+			// argument (`non_zero_append_elems(a, 1)`): the container fixed
+			// the element type and the literal converts to it. The call check
+			// re-checks the literal against the final parameter type.
+			adapts := false
+			if arg_expr != nil {
+				#partial switch arg_expr.kind {
+				case .Int_Literal, .Float_Literal, .Bool_Literal, .String_Literal, .Nil_Literal:
+					adapts = arg_compat_score(c, arg_expr, bounds[n.poly]) >= 0
+				}
+			}
+			if !adapts {
+				return false
+			}
 		}
-		return n.child == 0 || match_pattern(tt, nodes, n.child, arg, bounds)
+		return n.child == 0 || match_pattern(c, nodes, n.child, arg, bounds)
 	case .Ref:
 		// A concrete parameter type does not bind anything, and the call check
 		// after selection validates the argument against the chosen
@@ -18861,20 +18875,20 @@ match_pattern :: proc(tt: ^types.Table, nodes: []types.Pat_Node, ni_enc: u32, ar
 		if types.kind_of(tt, arg) != want {
 			return false
 		}
-		return match_pattern(tt, nodes, n.child, types.elem_of(tt, arg), bounds)
+		return match_pattern(c, nodes, n.child, types.elem_of(tt, arg), bounds)
 	case .Map:
 		if types.kind_of(tt, arg) != .Map {
 			return false
 		}
-		if !match_pattern(tt, nodes, n.child, types.info_of(tt, arg).key_elem, bounds) {
+		if !match_pattern(c, nodes, n.child, types.info_of(tt, arg).key_elem, bounds) {
 			return false
 		}
-		return match_pattern(tt, nodes, n.child2, types.elem_of(tt, arg), bounds)
+		return match_pattern(c, nodes, n.child2, types.elem_of(tt, arg), bounds)
 	case .Bit_Set:
 		if types.kind_of(tt, arg) != .Bit_Set {
 			return false
 		}
-		return match_pattern(tt, nodes, n.child, types.bitset_elem(tt, arg), bounds)
+		return match_pattern(c, nodes, n.child, types.bitset_elem(tt, arg), bounds)
 	}
 	return false
 }
