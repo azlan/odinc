@@ -104,7 +104,10 @@ memo_nominal :: #force_inline proc(t: ^Table, memo: ^Key_Memo) -> []string {
 				if id < 0 || int(id) >= len(names) || is_generated_type_name(name) || is_alias_name(t, id, name) {
 					continue
 				}
-				if names[id] == "" {
+				// Smallest name wins, like the declared names above: a
+				// first-wins rule would depend on the map's iteration order
+				// (and therefore on the process's address layout).
+				if names[id] == "" || name < names[id] {
 					names[id] = name
 				}
 			}
