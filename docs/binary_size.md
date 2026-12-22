@@ -58,7 +58,7 @@ Three systematic wastes were measured in the whole SSA text:
 
 ### Fixes
 
-All four are general (every SSA procedure benefits; the direct emitter is
+All are general (every SSA procedure benefits; the direct emitter is
 untouched):
 
 1. **Direct-operand encoding** (`ssa_encode.odin`). Load/Store use the
@@ -80,6 +80,13 @@ untouched):
    `lea R, S + k; load R, R`) is rewritten to load from S (at S + k): the load
    overwrites R, so every register ends up holding exactly what it held
    before the fold.
+5. **Constant shift counts** (`ssa_encode.odin`): when the count register was
+   just loaded with a constant, the shift encodes as the immediate form. The
+   width clamp (`cmp; jcc; xor/jmp` around the shift) only guards a runtime
+   count; the defined result for a count at or past the width is emitted
+   directly (zero, or the sign fill for arithmetic right shift).
+6. **Setcc into the destination** (`ssa_encode.odin`): `setcc dst; movzx
+   dst32, dst8` instead of always staging through AL/EAX.
 
 Executable and text after each step:
 
@@ -90,15 +97,16 @@ Executable and text after each step:
 | Cmp/Test/ALU direct operands | 524,832 | 443,054 |
 | branch relaxation | 500,256 | 419,112 |
 | redundant branch removal | 496,160 | 415,119 |
-| address folding (and self-moves) | **487,968** | **408,073** |
+| address folding (and self-moves) | 487,968 | 408,073 |
+| constant shifts, destination setcc, label-skipping branch removal | **483,872** | **403,485** |
 
-Total: SSA executable 578,080 -> **487,968** (-90,112, -15.6%); text
-498,302 -> 408,073. That is **24,032 bytes under** the 500 KiB target and
-12,032 under 500,000 bytes. The reference is 443,608, so 1.10x remains.
+Total: SSA executable 578,080 -> **483,872** (-94,208, -16.3%); text
+498,302 -> 403,485. That is **28,128 bytes under** the 500 KiB target and
+16,128 under 500,000 bytes. The reference is 443,608, so 1.09x remains.
 
-The largest procedure `write_type_writer` went 58,655 -> 40,907 (oracle
-27,325). Per-package after the fixes: fmt 133,281 -> 104,647, strconv 90,710
--> 73,400, reflect 79,953 -> 56,793.
+The largest procedure `write_type_writer` went 58,655 -> 40,773 (oracle
+27,325). Per-package after the fixes: fmt 133,281 -> 104,073, strconv 90,710
+-> 70,657, reflect 79,953 -> 56,381.
 
 ### Direct backend
 
@@ -117,7 +125,13 @@ neither of which is a local change.
 
 - `odin test src/backend/x64`: 129 tests, pass; `src/ir`: 54, pass;
   `src/sema`: 57, pass.
-- `tests/run.sh`: see the round report (full e2e included).
+- `tests/run.sh` (full): all unit packages except the pre-existing LLVM
+  backend test (`unsigned_shift`, fails identically at main), the native spike
+  and the full e2e pass (1,466 cases, 0 failures), as do the cache/replay/
+  daemon/export-diff sections.
+- Forced-SSA e2e (`ODINC_BACKEND=ssa tests/e2e.sh`): 1,448 cases pass; the 17
+  failures are exactly the incremental/replay/session/interface-pruning cases
+  that exercise the direct emitter's emission replay, not code generation.
 - A thread-local-globals regression found during the `src/ir` differential
   (SSA built binary trapped) was fixed before landing: the shared TLS helper's
   call fixup (`helper_call_fixups`) was not re-based by the relaxation, and
