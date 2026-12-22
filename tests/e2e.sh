@@ -19342,6 +19342,21 @@ main :: proc() -> int {
 	if (^u16)(&w)^ != 0x0112 { return 3 }
 	return 42
 }'
+# A named enum shorthand argument of a proc group is re-checked against each
+# candidate's parameter type: checked once with no expected type it could
+# resolve to a same-named member of a different enum (.Default is both a
+# Deflate_Level and a Strategy) and every overload was then rejected.
+build_and_run compress_raw_group_named_enum 42 'package main
+import "core:compress/deflate"
+main :: proc() -> int {
+	out: [dynamic]u8
+	defer delete(out)
+	if deflate.compress_raw(&out, []u8{1, 2, 3}, .Level_6, strategy = .Default) != nil { return 1 }
+	out2: [dynamic]u8
+	defer delete(out2)
+	if deflate.compress_raw(&out2, []u8{1, 2, 3}, .Level_6, strategy = .Huffman_Only) != nil { return 2 }
+	return 42
+}'
 build_and_run cbor_generic_bitset_underlying 3 'package main
 check :: proc($Backing: typeid) -> int {
 	Flag :: enum { First = 0, Second = 9, Last = 12 }

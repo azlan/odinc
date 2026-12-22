@@ -36000,6 +36000,31 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							sc = -1
 						}
 					}
+					if sc < 0 && i < len(e.args) && e.args[i] != nil && e.args[i].kind == .Implicit_Selector {
+						// An enum shorthand argument was checked once with no
+						// expected type, so it may have resolved to a member of
+						// a different enum that shares the name. Re-check it
+						// against this candidate's parameter type, like the
+						// brace literals above (compress_raw(&out, data,
+						// .Level_6, strategy = .Default) picked the wrong
+						// Strategy otherwise).
+						saved_nd_is := len(c.diags.items)
+						saved_exp_is := c.expected_type
+						c.expected_type = want_arg
+						rechecked_is := score_memo_check(c, &score_memo, e.args[i], c.expected_type, false)
+						c.expected_type = saved_exp_is
+						if rechecked_is != nil {
+							sc_is := arg_compat_score(c, rechecked_is, want_arg)
+							resize(&c.diags.items, saved_nd_is)
+							if sc_is >= 0 {
+								sc = sc_is
+								score_args[si_s] = rechecked_is
+								checked_args[i] = rechecked_is
+							}
+						} else {
+							resize(&c.diags.items, saved_nd_is)
+						}
+					}
 					if sc < 0 {
 						ok_cand = false
 						break
