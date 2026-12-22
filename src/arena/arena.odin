@@ -4,10 +4,13 @@ import "base:runtime"
 
 foreign import libc "system:c"
 foreign libc {
-	mmap   :: proc(addr: rawptr, length: int, prot: i32, flags: i32, fd: i32, offset: i64) -> rawptr ---
-	munmap :: proc(addr: rawptr, length: int) -> i32 ---
-	memcpy :: proc(dst: rawptr, src: rawptr, size: int) -> rawptr ---
+	mmap    :: proc(addr: rawptr, length: int, prot: i32, flags: i32, fd: i32, offset: i64) -> rawptr ---
+	munmap  :: proc(addr: rawptr, length: int) -> i32 ---
+	madvise :: proc(addr: rawptr, length: int, advice: i32) -> i32 ---
+	memcpy  :: proc(dst: rawptr, src: rawptr, size: int) -> rawptr ---
 }
+
+MADV_HUGEPAGE :: 14
 
 Block :: struct {
 	next: ^Block,
@@ -76,13 +79,33 @@ arena_alloc :: #force_inline proc(a: ^Arena, size, alignment: int, zero: bool) -
 			return rawptr(aligned)
 		}
 	}
+	// Grow later blocks (1, 2, 4, then 4 MiB): a long-lived arena spans
+	// hundreds of 1 MiB blocks otherwise, and a block under 2 MiB can never
+	// be backed by a huge page. The cap keeps the tail of a half-used last
+	// block small - a huge page is faulted whole, used or not.
+	n_blocks := 0
+	for b0 := a.head; b0 != nil; b0 = b0.next {
+		n_blocks += 1
+	}
 	cap := BLOCK_MIN_CAP
+	if n_blocks > 0 {
+		shift := n_blocks + 1 if n_blocks < 3 else 3
+		cap = BLOCK_MIN_CAP << uint(shift - 1)
+	}
 	if size + al > cap {
 		cap = size + al
 	}
 	nb := cast(^Block)mmap(nil, BLOCK_DATA_OFFSET + cap, 3, 0x22, -1, 0)
 	if nb == nil || uintptr(nb) > ~uintptr(4095) {
 		return nil
+	}
+	// One compiler run touches hundreds of MB of fresh arena memory; backing
+	// it with huge pages (where the system allows it) removes most of the
+	// per-4K page faults and the TLB pressure that come with it. The kernel
+	// only uses huge pages on mappings that cover them, hence the growth
+	// above; on a 1 MiB block this call is a no-op that still costs a syscall.
+	if cap >= 2 * 1024 * 1024 {
+		madvise(rawptr(nb), BLOCK_DATA_OFFSET + cap, MADV_HUGEPAGE)
 	}
 	nb.next = a.head
 	nb.used = 0

@@ -868,7 +868,9 @@ f16_bits_to_f64 :: proc(h: u16) -> f64 {
 
 find_runtime_context :: proc(t: ^Table) -> ID {
 	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		info := t.infos[i]
+		// By reference: Type_Info is large and copying it per entry showed
+		// up as memcpy time on OLS-sized programs.
+		info := &t.infos[i]
 		if info.kind != .Struct || len(info.name) < 8 || info.name[len(info.name)-8:] != "$Context" {
 			continue
 		}

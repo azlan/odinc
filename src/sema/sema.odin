@@ -12261,6 +12261,11 @@ Checker :: struct {
 	// nothing yet). Read-only, shared by worker Checker copies.
 	iface_globals: map[string]types.Interface_Global,
 	iter_counter: int,
+	// Memo for the per-argument default fill's $Source_Code_Location probe:
+	// the scan is O(types) and the answer only changes when the table grows
+	// (ids are append-only, so a hit stays the first match).
+	cl_id_fill:     types.ID,
+	cl_id_fill_len: int,
 	templates: ^[dynamic]Generic_Template,
 	proc_groups: ^[dynamic]Proc_Group_Info,
 	instantiations: ^[dynamic]Instantiation,
@@ -16315,12 +16320,14 @@ ast_multi_call_count :: proc(c: ^Checker, e: ^ast.Expr) -> int {
 		return 1
 	}
 	// Nested procedure values (locals) shadow package-level names.
-	if c != nil && c.procedure != nil && scopes_lookup(&c.scopes, name) >= 0 {
+	if c != nil && c.procedure != nil {
 		li_mc := scopes_lookup(&c.scopes, name)
-		if li_mc >= 0 && li_mc < len(c.procedure.locals) && types.kind_of(&c.program.types, c.procedure.locals[li_mc].type) == .Procedure {
-			return len(types.proc_data(&c.program.types, c.procedure.locals[li_mc].type).returns)
+		if li_mc >= 0 {
+			if li_mc < len(c.procedure.locals) && types.kind_of(&c.program.types, c.procedure.locals[li_mc].type) == .Procedure {
+				return len(types.proc_data(&c.program.types, c.procedure.locals[li_mc].type).returns)
+			}
+			return 1
 		}
-		return 1
 	}
 	bn := call_base_name(name)
 	if bn == "overflow_add" || bn == "overflow_sub" || bn == "overflow_mul" {
@@ -16783,7 +16790,11 @@ diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_n
 		fill_expr := new_expr(c)
 		fill_expr.pos = e.pos
 		fill_expr.type = fill_t
-		cl_id_fill := types.find_by_suffix(&c.program.types, "$Source_Code_Location")
+		if c.cl_id_fill_len != len(c.program.types.infos) {
+			c.cl_id_fill = types.find_by_suffix(&c.program.types, "$Source_Code_Location")
+			c.cl_id_fill_len = len(c.program.types.infos)
+		}
+		cl_id_fill := c.cl_id_fill
 		if fill_t == types.CALLER_LOCATION || (cl_id_fill != types.INVALID && fill_t == cl_id_fill) {
 			fill_expr.kind = .Caller_Location
 			if e.call_loc != nil {
