@@ -55,8 +55,9 @@ One file per program identity under `<cache>/session/`:
   at header offset 100; every earlier field keeps its offset. Format v5
   ended the identity block with per-package identity records (below); v6
   stores per-source-file records inside them (content, code, declaration and
-  per-procedure body identities, M8.223). The pre-load field keeps its v4
-  offset.
+  per-procedure body identities, M8.223); v7 appends a payload checksum after
+  the pre-load fingerprint (header 124 bytes, M8.227). The pre-load field keeps
+  its v4 offset.
 
 The payload (`sema.session_export`) is, in order: the AST-proc mapping
 (`proc_index_of_apd`), the type table (`types.export_table` with generic
@@ -99,11 +100,17 @@ Restore is all-or-nothing. `session_persist_import` checks, in order:
 1. entry magic/version, slot key, import-graph fingerprint and main
    skeleton hash (all in the header, compared before any payload is read
    as a program);
-2. type-table fingerprint: the restored table is re-exported and hashed;
-   the stored fingerprint was computed the same way through an identity
-   import, so equality means byte-identical table state;
-3. program shape (proc/global/type counts);
-4. **every** procedure's checked-content hash against the stored hashes.
+2. payload checksum: one stored 64-bit hash covers every payload byte
+   (identity block + session export), so corruption anywhere is caught in
+   bulk. The stored per-procedure content hashes were computed from the
+   trees the save serialized, and the import is deterministic, so matching
+   bytes imply the restored trees match those hashes (they seed the
+   emission-replay memo instead of being recomputed);
+3. type-table raw fingerprint: the stored table bytes are hashed and
+   compared with the header's raw type-table hash before the identity
+   import; the stored normalized fingerprint was computed from those same
+   bytes at save, so equality means byte-identical table state;
+4. program shape (proc/global/type counts).
 
 Only then does the driver apply the current edit (`incremental_apply_body_edits`,
 the same code path the daemon uses): procedures whose body hash changed are
@@ -799,3 +806,118 @@ section 8 (a resumed build re-emits into the previous layout).
 - `tools/incr_diff.py` on strings, fmt, slice and encoding/json: 4/4 agree,
   0 diverge (byte-exact; the json test binary exits with SIGSEGV on both
   sides, as before).
+
+## M8.227 (tentative) - a cheaper fresh-process resume
+
+Status: implemented for the entry load, the validation and the manifest reuse;
+the lazy procedure-record import is analyzed below but not implemented.
+
+### The gap
+
+After M8.223 a fresh-process one-proc code edit in an OLS dependency resumes,
+but the resume itself still cost ~230 ms of a ~500-570 ms build (the numbers
+in this section are medians of 5 interleaved rounds under a lock on a loaded
+shared machine, so they sit above the M8.223 table's). Stage timings
+(`ODINC_DEBUG_SESSION=1`, `-show-timings`):
+
+| stage | before ms |
+| --- | ---: |
+| session entry load (58 MB read + identity records) | ~45 |
+| session import payload (5977 procedure records) | ~112 |
+| of which checked procedure records | ~89 |
+| type table identity import | ~12 |
+| per-procedure content hashes | ~47 |
+| type-table fingerprint (re-export + hash) | ~12 |
+| emit replay load | ~18 |
+| emit replay save | ~14 |
+| image store (manifest rewrite) | ~93 |
+
+### Design
+
+1. **Mapped entry** (`src/driver/mapped_file.odin`): the entry - and the
+   previous entry a save reads - is mapped read-only instead of being read into
+   the heap. The persistence reader already works on a byte slice, so the
+   import parses straight out of the page cache. The mapping keeps the inode
+   alive, and entries are only ever replaced by an atomic rename (never
+   truncated in place), so the mapped bytes stay stable under a concurrent
+   save. Entries that cannot be mapped fall back to the old read.
+2. **Payload checksum instead of per-procedure re-hashing** (format v7, header
+   124 bytes): the header now stores one 64-bit checksum of the payload
+   (identity block + session export), computed at save. At load the payload is
+   hashed once (four independent multiply-xor chains over 32-byte blocks) and a
+   mismatch rejects the entry like any other failed check. The import is
+   deterministic and the stored procedure hashes were computed from the trees
+   the save serialized, so matching bytes imply the stored hashes match the
+   restored trees: the 5977-procedure re-hash loop is gone and the stored
+   hashes seed the emission-replay memo directly (the edit path clears the
+   flags of re-checked procedures exactly as before). The delta save validates
+   the previous entry's checksum before copying any record out of it - a
+   record copied from a corrupt payload would otherwise be re-blessed by the
+   new entry's own checksum.
+3. **Type-table validation without a re-export**: the entry already stores the
+   raw type-table hash. The import compares it against the stored bytes (the
+   same bytes the identity import is about to consume) and then imports them
+   as before; the re-export of the restored table that only existed to be
+   hashed is skipped. A matching raw hash implies the stored normalized
+   fingerprint, which was computed from those bytes at save.
+4. **Manifest reuse across pruning variants** (`src/driver/cache.odin`): the
+   whole-program manifest is keyed by the context key, and the driver appends
+   a pruning marker to that key. A resumed build runs unpruned (a session
+   candidate disables pruning), so it never found the manifest its own cold
+   build wrote (pruned) and re-tokenized all 449 source files at image-store
+   time (~90 ms). The manifest write now falls back to the sibling context key
+   when its own manifest is missing: the per-file code identities do not depend
+   on pruning (only the image/content keys do, and those are validated
+   separately).
+
+### Measurements
+
+OLS, file entry, 5 interleaved rounds, private caches, medians of the
+`-show-timings` total, two binaries interleaved per round (this tree and its
+parent 9cb4b6c8); the no-op and comment-edit rounds remove the image entry so
+the session decides:
+
+| build | before ms | after ms |
+| --- | ---: | ---: |
+| one-proc code edit in a dependency (fresh process) | 567.9 | **422.5** |
+| warm no-op (session decides) | 594.3 | **428.9** |
+| comment edit in a dependency | 574.0 | **394.2** |
+
+bst (`tests/src/bst.odin`, one body edit):
+
+| build | before ms | after ms |
+| --- | ---: | ---: |
+| one-proc code edit | 222.2 | **166.7** |
+| warm no-op | 202.4 | **151.5** |
+| comment edit | 221.8 | **161.7** |
+
+The session resume itself went from 230.6 to 170.7 ms (code edit), 216.2 to
+161.7 (no-op) and 215.0 to 158.6 (comment edit); the image store from ~93 to
+~12 ms.
+
+### What remains
+
+The 58 MB payload import (~113 ms, ~89 of it procedure records) is now the
+largest resume term. Importing only the records the edit needs would have to
+defer the checked trees of replayed procedures, and every consumer of a
+procedure body (the checker during a re-check, the emitter, the save) reads
+the struct fields directly - there is no accessor at which a deferred record
+could be materialized, so a partial import could silently see an empty body.
+Doing it safely needs an explicit materialization boundary around each
+consumer first; it is left for a later slice.
+
+### Verification
+
+- Unit: `src/sema`, `src/driver`, `src/backend/x64` and `src/ir` test suites
+  pass (including `sema.test_session_roundtrip` and the driver's session
+  header/identity tests).
+- E2E: the full suite passes (1491 cases, the whole incremental and session
+  section included: resume after daemon restart, corrupt-entry recovery,
+  structural-edit pruning, dependency body edits and their declaration-edit
+  fallback).
+- `tools/incr_diff.py` on strings, fmt, slice and encoding/json: 4/4 agree,
+  0 diverge (byte-exact; the first run of slice/json was killed by the OOM
+  killer while the e2e suite ran concurrently - re-run alone they agree).
+- OLS built through a resume and through a full build of the same source:
+  `ols version` output and exit code identical, and the LSP `initialize`
+  reply byte-identical (1857 bytes of framed messages).

@@ -13,9 +13,10 @@
 // The slot is what lets a build find a candidate entry before it has loaded
 // the packages (and before it knows the import graph). The entry itself is
 // re-validated against the freshly loaded program before anything is used:
-// the import graph fingerprint and the skeleton hash must match, the type
-// table is compared through a fingerprint, and every procedure's checked
-// content hash is compared with the stored one. Procedure bodies that changed
+// the import graph fingerprint and the skeleton hash must match, the payload
+// checksum covers every stored byte (the checked trees and the per-procedure
+// content hashes are validated in bulk through it), and the type table is
+// checked against its stored raw fingerprint. Procedure bodies that changed
 // are re-checked exactly like a daemon request would; any other mismatch
 // discards the entry and runs a full check.
 //
@@ -29,6 +30,7 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:time"
+import "base:intrinsics"
 import "../ast"
 import "../checked"
 import "../diag"
@@ -42,12 +44,12 @@ import x64 "../backend/x64"
 SESSION_PERSIST_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'S', 'E', 'S', '1'}
 
 @(private)
-SESSION_PERSIST_VERSION :: u16(6)
+SESSION_PERSIST_VERSION :: u16(7)
 
 // magic(8) + version(2) + flags(2) + slot(16) + payload length(8) +
 // imports(16) + skeleton(16) + type-table fingerprint(8) + main proc count(4)
 // + proc count(4) + global count(4) + type count(4) + raw type-table hash(8)
-// + preload skeleton(16) = 116. v2: procedure records in the payload are
+// + preload skeleton(16) + payload checksum(8) = 124. v2: procedure records in the payload are
 // length-prefixed so a later save can copy unchanged records byte-for-byte
 // (dirty-only delta). v3: the session payload gains the full_entry_package
 // flag. The version bump rejects every entry saved under the old
@@ -73,8 +75,50 @@ SESSION_PERSIST_VERSION :: u16(6)
 // file edited only inside procedure bodies keeps its declaration identity, so
 // the entry is accepted and its edited procedures are re-checked from the new
 // text through the session's edit path (docs/session_persist.md, M8.223).
+// v7: the entry ends its header with a checksum of the payload (identity block
+// + session export). The per-procedure content hashes are validated in bulk by
+// that checksum instead of re-hashing every restored procedure: the import is
+// deterministic, so a payload whose bytes match what a save wrote can only
+// produce the trees the save hashed. Any checksum mismatch falls back to a full
+// check exactly like a failed per-procedure comparison did.
 @(private)
-SESSION_PERSIST_HEADER :: 116
+SESSION_PERSIST_HEADER :: 124
+
+// session_payload_checksum fingerprints an entry payload (everything after the
+// header). Four independent multiply-xor chains over 32-byte blocks keep it
+// memory-bound: the direct backend does not unroll, so the block loop is
+// written out explicitly, and the whole 58 MB OLS payload costs a few ms.
+@(private)
+session_payload_checksum :: proc(data: []u8) -> u64 {
+	h0: u64 = 0x243f6a8885a308d3
+	h1: u64 = 0x13198a2e03707344
+	h2: u64 = 0xa4093822299f31d0
+	h3: u64 = 0x082efa98ec4e6c89
+	n := len(data)
+	p := raw_data(data)
+	i := 0
+	for ; i + 32 <= n; i += 32 {
+		h0 = (h0 ~ intrinsics.unaligned_load((^u64)(uintptr(p) + uintptr(i)))) * 0x9E3779B185EBCA87
+		h1 = (h1 ~ intrinsics.unaligned_load((^u64)(uintptr(p) + uintptr(i) + 8))) * 0xC2B2AE3D27D4EB4F
+		h2 = (h2 ~ intrinsics.unaligned_load((^u64)(uintptr(p) + uintptr(i) + 16))) * 0x165667B19E3779F9
+		h3 = (h3 ~ intrinsics.unaligned_load((^u64)(uintptr(p) + uintptr(i) + 24))) * 0x85EBCA77C2B2AE63
+	}
+	h := h0 ~ h1 ~ h2 ~ h3
+	for ; i + 8 <= n; i += 8 {
+		h = (h ~ intrinsics.unaligned_load((^u64)(uintptr(p) + uintptr(i)))) * 0x9E3779B185EBCA87
+	}
+	tail: u64
+	shift: uint
+	for ; i < n; i += 1 {
+		tail |= u64(data[i]) << shift
+		shift += 8
+	}
+	h = (h ~ tail) * 0x9E3779B185EBCA87
+	h ~= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ~= h >> 33
+	return h
+}
 
 // session_persist_enabled is on by default when the disk cache is enabled;
 // ODINC_CACHE without "session_persist" opts out.
@@ -292,6 +336,7 @@ session_pkg_record_write :: proc(w: ^persist.Writer, rec: ^Session_Pkg_Record) {
 // Session_Persist owns one loaded entry.
 Session_Persist :: struct {
 	buffer:          []u8,
+	buffer_mapped:   bool,
 	reader:          persist.Reader,
 	body_hashes:     []packages.Fingerprint,
 	proc_hashes:     []x64.Proc_Hash,
@@ -324,7 +369,12 @@ session_persist_destroy :: proc(s: ^Session_Persist) {
 		delete(df.changed)
 	}
 	delete(s.dirty_files)
-	delete(s.buffer)
+	if s.buffer_mapped {
+		m := Mapped_File{data = s.buffer}
+		mapped_file_close(&m)
+	} else {
+		delete(s.buffer)
+	}
 	s^ = {}
 }
 
@@ -342,44 +392,52 @@ session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint,
 	slot := session_slot_key(compiler_fp, abs_src, test_mode)
 	path := session_persist_path(slot)
 	defer delete(path)
-	buf, err := os.read_entire_file(path, context.allocator)
-	if err != nil {
+	// The entry is only ever read: map it and let the payload reader point
+	// into the mapping instead of copying 58 MB into the heap first.
+	buf: []u8
+	if mf, mapped := mapped_file_open(path); mapped {
+		buf = mf.data
+		e.buffer_mapped = true
+	} else if data, err := os.read_entire_file(path, context.allocator); err == nil {
+		buf = data
+	} else {
 		if e.debug { fmt.eprintfln("session persist: no entry at %s", path) }
 		return e
 	}
+	e.buffer = buf
 	if len(buf) < SESSION_PERSIST_HEADER {
 		if e.debug { fmt.eprintln("session persist: header truncated") }
-		delete(buf)
+		session_persist_destroy(&e)
 		return e
 	}
 	magic := SESSION_PERSIST_MAGIC
 	for i in 0 ..< 8 {
 		if buf[i] != magic[i] {
 			if e.debug { fmt.eprintln("session persist: bad magic") }
-			delete(buf)
+			session_persist_destroy(&e)
 			return e
 		}
 	}
 	if u16(buf[8]) | u16(buf[9]) << 8 != SESSION_PERSIST_VERSION {
 		if e.debug { fmt.eprintln("session persist: bad version") }
-		delete(buf)
+		session_persist_destroy(&e)
 		return e
 	}
 	if read_u64_le(buf, 12) != slot.a || read_u64_le(buf, 20) != slot.b {
 		if e.debug { fmt.eprintln("session persist: slot mismatch") }
-		delete(buf)
+		session_persist_destroy(&e)
 		return e
 	}
 	payload_len := read_u64_le(buf, 28)
 	if payload_len != u64(len(buf) - SESSION_PERSIST_HEADER) {
 		if e.debug { fmt.eprintfln("session persist: payload length %d != %d", payload_len, len(buf) - SESSION_PERSIST_HEADER) }
-		delete(buf)
+		session_persist_destroy(&e)
 		return e
 	}
 	imports_match := read_u64_le(buf, 36) == imports_fp.a && read_u64_le(buf, 44) == imports_fp.b
 	if read_u64_le(buf, 52) != skel_hash.a || read_u64_le(buf, 60) != skel_hash.b {
 		if e.debug { fmt.eprintln("session persist: skeleton hash mismatch") }
-		delete(buf)
+		session_persist_destroy(&e)
 		return e
 	}
 	e.types_fp = read_u64_le(buf, 68)
@@ -390,7 +448,16 @@ session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint,
 	e.raw_tt_fp = read_u64_le(buf, 92)
 	if e.main_proc_count != main_proc_count {
 		if e.debug { fmt.eprintfln("session persist: main proc count %d != %d", e.main_proc_count, main_proc_count) }
-		delete(buf)
+		session_persist_destroy(&e)
+		return e
+	}
+	// Bulk integrity: the payload checksum stands in for re-hashing every
+	// restored procedure (the import is deterministic, so matching bytes can
+	// only yield the trees the save hashed). A mismatch is corruption and
+	// falls back to a full check.
+	if session_payload_checksum(buf[SESSION_PERSIST_HEADER:]) != read_u64_le(buf, 116) {
+		if e.debug { fmt.eprintln("session persist: payload checksum mismatch") }
+		session_persist_destroy(&e)
 		return e
 	}
 	// Identity section: body hashes (parallel to the main procedures), one
@@ -400,7 +467,7 @@ session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint,
 	n_body := int(persist.get_u32(&r))
 	n_procs := int(persist.get_u32(&r))
 	if !r.ok || n_body != e.main_proc_count || n_procs != e.proc_count {
-		delete(buf)
+		session_persist_destroy(&e)
 		return e
 	}
 	e.body_hashes = make([]packages.Fingerprint, n_body)
@@ -415,7 +482,7 @@ session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint,
 	}
 	n_pkg := int(persist.get_u32(&r))
 	if !r.ok || n_pkg < 0 || n_pkg > len(buf) / SESSION_PKG_RECORD_MIN {
-		delete(buf)
+		session_persist_destroy(&e)
 		return e
 	}
 	e.pkg_records = make([]Session_Pkg_Record, n_pkg)
@@ -423,13 +490,13 @@ session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint,
 		rec, rec_ok := session_pkg_record_read(&r)
 		if !rec_ok {
 			delete(rec.files)
-			delete(buf)
+			session_persist_destroy(&e)
 			return e
 		}
 		e.pkg_records[i] = rec
 	}
 	if !r.ok {
-		delete(buf)
+		session_persist_destroy(&e)
 		return e
 	}
 	if !imports_match {
@@ -446,21 +513,21 @@ session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint,
 		}
 		if !matched {
 			delete(dirty)
-			delete(buf)
+			session_persist_destroy(&e)
 			return e
 		}
 		e.dirty_files = dirty
 	}
 	e.reader = r
-	e.buffer = buf
 	e.valid = true
 	return e
 }
 
 // session_persist_import restores the session from a loaded entry and validates
-// it against the freshly loaded program: table fingerprint, table sizes and
-// every procedure's checked-content hash. `memo` caches the hashes for the
-// emission replay that follows.
+// it against the freshly loaded program: program shape, type-table raw
+// fingerprint (checked inside the import), and the payload checksum validated
+// at load. `memo` is seeded with the stored procedure hashes for the emission
+// replay that follows.
 session_persist_import :: proc(e: ^Session_Persist, session: ^sema.Session, file: ^ast.File, diags: ^diag.List, memo: ^Proc_Hash_Memo) -> bool {
 	if !e.valid {
 		return false
@@ -472,7 +539,7 @@ session_persist_import :: proc(e: ^Session_Persist, session: ^sema.Session, file
 		checked.serialize_debug = false
 	}
 	t_imp := time.tick_now()
-	if !sema.session_import(session, &e.reader, sema.Session_Import_Env{file = file, diags = diags}) {
+	if !sema.session_import(session, &e.reader, sema.Session_Import_Env{file = file, diags = diags, check_type_table_raw = true, type_table_raw_fp = e.raw_tt_fp}) {
 		if e.debug { fmt.eprintln("session persist: session import failed") }
 		return false
 	}
@@ -490,38 +557,24 @@ session_persist_import :: proc(e: ^Session_Persist, session: ^sema.Session, file
 		if e.debug { fmt.eprintln("session persist: restored program shape differs") }
 		return false
 	}
-	// The type table must be exactly the stored one. Its export is
-	// deterministic, so its fingerprint identifies it.
-	tt_data, tt_err := types.export_table(&session.program.types, true)
-	if tt_err != .None {
-		if e.debug { fmt.eprintln("session persist: restored type table cannot be exported") }
-		return false
-	}
-	tt_fp: u64 = 0xcbf29ce484222325
-	for b in tt_data {
-		tt_fp = (tt_fp ~ u64(b)) * 0x100000001b3
-	}
-	delete(tt_data)
-	if tt_fp != e.types_fp {
-		if e.debug { fmt.eprintln("session persist: type table fingerprint mismatch") }
-		return false
-	}
 	t_tt := time.tick_now()
-	// Every procedure's checked content must be exactly the stored one. The
-	// memo keeps the hashes for the emission replay that follows (the stored
-	// hashes are reused there, so nothing is hashed twice).
+	// Every procedure's checked content was validated in bulk by the entry's
+	// payload checksum (session_persist_load): the import is deterministic, so
+	// a payload whose bytes match a save can only yield the trees that save
+	// hashed. The stored hashes are seeded into the memo the emission replay
+	// reuses; a procedure is re-hashed only when the edit path re-checks it
+	// (the driver clears its done flag).
 	memo^ = proc_hash_memo_init(&session.program)
-	for &p, i in session.program.procs {
-		h := proc_hash_memo_get(memo, &session.program, i)
-		if h != e.proc_hashes[i] {
-			if e.debug { fmt.eprintfln("session persist: procedure %d (%q) content hash mismatch", i, p.name) }
-			proc_hash_memo_destroy(memo)
-			return false
+	for h, i in e.proc_hashes {
+		if i >= len(memo.hashes) {
+			break
 		}
+		memo.hashes[i] = h
+		memo.done[i] = true
 	}
 	if e.debug {
 		t_end := time.tick_now()
-		fmt.eprintfln("session persist import: payload %.1f ms, type table %.1f ms, %d proc hash(es) %.1f ms",
+		fmt.eprintfln("session persist import: payload %.1f ms, type table %.1f ms, %d proc hash(es) seeded %.1f ms",
 			time.duration_milliseconds(time.tick_diff(t_imp, t_imp_end)),
 			time.duration_milliseconds(time.tick_diff(t_imp_end, t_tt)),
 			len(session.program.procs),
@@ -558,7 +611,11 @@ normalized_table_fp :: proc(data: []u8) -> u64 {
 // saves and for the unchanged-entry save skip.
 Session_Prev :: struct {
 	buf:             []u8,
+	buf_mapped:      bool,
 	payload:         []u8,
+	checksum:        u64,
+	checksum_checked: bool,
+	checksum_ok:     bool,
 	hashes:          []x64.Proc_Hash,
 	body_hashes:     []packages.Fingerprint,
 	pkg_records:     []Session_Pkg_Record,
@@ -584,8 +641,25 @@ session_prev_destroy :: proc(p: ^Session_Prev) {
 		delete(rec.files)
 	}
 	delete(p.pkg_records)
-	delete(p.buf)
+	if p.buf_mapped {
+		m := Mapped_File{data = p.buf}
+		mapped_file_close(&m)
+	} else {
+		delete(p.buf)
+	}
 	p^ = {}
+}
+
+// session_prev_payload_valid validates the previous entry's payload checksum,
+// once, before any of its bytes are reused: a record copied out of a corrupt
+// payload would otherwise be re-blessed by the new entry's own checksum.
+@(private)
+session_prev_payload_valid :: proc(p: ^Session_Prev) -> bool {
+	if !p.checksum_checked {
+		p.checksum_ok = session_payload_checksum(p.buf[SESSION_PERSIST_HEADER:]) == p.checksum
+		p.checksum_checked = true
+	}
+	return p.checksum_ok
 }
 
 // session_persist_read_prev reads the previous entry for a slot for
@@ -596,8 +670,18 @@ session_prev_destroy :: proc(p: ^Session_Prev) {
 session_persist_read_prev :: proc(slot: packages.Fingerprint) -> (prev: Session_Prev) {
 	path := session_persist_path(slot)
 	defer delete(path)
-	data, err := os.read_entire_file(path, context.allocator)
-	if err != nil || len(data) < SESSION_PERSIST_HEADER {
+	data: []u8
+	if mf, mapped := mapped_file_open(path); mapped {
+		data = mf.data
+		prev.buf_mapped = true
+	} else if d, err := os.read_entire_file(path, context.allocator); err == nil {
+		data = d
+	}
+	if data == nil {
+		return
+	}
+	if len(data) < SESSION_PERSIST_HEADER {
+		if prev.buf_mapped { m := Mapped_File{data = data}; mapped_file_close(&m) } else { delete(data) }
 		return
 	}
 	fail :: proc(prev: ^Session_Prev) {
@@ -610,30 +694,36 @@ session_persist_read_prev :: proc(slot: packages.Fingerprint) -> (prev: Session_
 			delete(rec.files)
 		}
 		delete(prev.pkg_records)
-		delete(prev.buf)
+		if prev.buf_mapped {
+			m := Mapped_File{data = prev.buf}
+			mapped_file_close(&m)
+		} else {
+			delete(prev.buf)
+		}
 		prev^ = {}
 	}
 	magic := SESSION_PERSIST_MAGIC
 	for i in 0 ..< 8 {
 		if data[i] != magic[i] {
-			delete(data)
+			if prev.buf_mapped { m := Mapped_File{data = data}; mapped_file_close(&m) } else { delete(data) }
 			return
 		}
 	}
 	if u16(data[8]) | u16(data[9]) << 8 != SESSION_PERSIST_VERSION {
-		delete(data)
+		if prev.buf_mapped { m := Mapped_File{data = data}; mapped_file_close(&m) } else { delete(data) }
 		return
 	}
 	if read_u64_le(data, 12) != slot.a || read_u64_le(data, 20) != slot.b {
-		delete(data)
+		if prev.buf_mapped { m := Mapped_File{data = data}; mapped_file_close(&m) } else { delete(data) }
 		return
 	}
 	payload_len := int(read_u64_le(data, 28))
 	if payload_len < 0 || SESSION_PERSIST_HEADER + payload_len != len(data) {
-		delete(data)
+		if prev.buf_mapped { m := Mapped_File{data = data}; mapped_file_close(&m) } else { delete(data) }
 		return
 	}
 	prev.buf = data
+	prev.checksum = read_u64_le(data, 116)
 	prev.imports_fp.a = read_u64_le(data, 36)
 	prev.imports_fp.b = read_u64_le(data, 44)
 	prev.skel_hash.a = read_u64_le(data, 52)
@@ -765,7 +855,7 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 	}
 	defer delete(changed)
 	use_delta := false
-	if have_prev {
+	if have_prev && session_prev_payload_valid(&prev) {
 		ranges: [][2]int
 		ranges_ok: bool
 		ranges, ranges_ok = sema.session_prev_proc_ranges(prev.payload)
@@ -778,6 +868,8 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 		if debug {
 			fmt.eprintfln("session persist save: prev proc hashes %d, ranges ok %v (%d), delta %v", len(prev.hashes), ranges_ok, len(prev_ranges), use_delta)
 		}
+	} else if have_prev && debug {
+		fmt.eprintln("session persist save: previous entry payload checksum mismatch, full export")
 	}
 	defer delete(prev_ranges)
 	payload := persist.writer_make()
@@ -905,6 +997,7 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 	write_u64_le(full, 108, preload_fp.b)
 	copy(full[SESSION_PERSIST_HEADER:], id_bytes)
 	copy(full[SESSION_PERSIST_HEADER + len(id_bytes):], ses_bytes)
+	write_u64_le(full, 116, session_payload_checksum(full[SESSION_PERSIST_HEADER:]))
 	dir := session_persist_dir()
 	defer delete(dir)
 	os.make_directory_all(dir)

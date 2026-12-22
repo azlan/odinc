@@ -10,7 +10,7 @@ medians, private caches, `-show-timings`).
 | warm no-op | ~8-15 ms |
 | comment edit (image cache) | ~8 ms |
 | one-proc code edit, daemon | 71-73 ms (dir and file entries) |
-| one-proc code edit, fresh process | 496 ms |
+| one-proc code edit, fresh process | ~422 ms (was 496) |
 | cold build | ~1.4-1.9 s |
 | session import | 236 ms (was 595) |
 | link | 16 ms fresh / 2 ms daemon-patched |
@@ -23,11 +23,15 @@ link cache.
 
 ## 1. Fresh-process code edits: 496 ms -> ~250 ms
 
-- Read the 58 MB session entry with `mmap` and deserialize lazily: only the
-  procedure records the edit needs to validate/re-check (payload read is
-  124 ms, type table 14 ms).
-- Reuse stored per-proc content hashes instead of rehashing (52 ms): hash only
-  procedures whose bytes were actually re-read.
+Done (M8.227, docs/session_persist.md): the entry is mmapped, the payload is
+validated by one stored checksum instead of re-hashing every procedure, the
+type table is validated by its raw hash instead of a re-export, and a resumed
+build reuses the pruned variant's manifest. 496 -> ~422 ms on the plan's
+machine (567.9 -> 422.5 interleaved on a loaded one).
+
+- Remaining: deserialize lazily - only the procedure records the edit needs to
+  validate/re-check (payload import is still ~113 ms; needs a materialization
+  boundary for every consumer of a procedure body).
 - Warm the emit-replay load (19 ms) from the same entry.
 - Guards: every resumed byte still re-validated; any doubt falls back.
 

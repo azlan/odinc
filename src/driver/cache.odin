@@ -29,6 +29,13 @@ Cache_Context :: struct {
 	show_timings: bool,
 	compiler_fp:  packages.Fingerprint,
 	context_key:  packages.Fingerprint,
+	// The context key before the driver appends its pruning marker (and any
+	// backend flags). The marker distinguishes the pruned and unpruned cache
+	// identities of the same program, but the manifest's per-file code
+	// identities do not depend on it: a build whose own manifest is missing
+	// can reuse the sibling variant's records instead of re-tokenizing every
+	// source file (~90 ms on OLS).
+	context_key_base: packages.Fingerprint,
 	main_hash:    packages.Fingerprint,
 	// Comment-insensitive identity of the main text, computed on demand
 	// (only when the stored content hash differs).
@@ -316,6 +323,7 @@ cache_prepare_context_known :: proc(cc: ^Cache_Context, src_path, text: string, 
 	packages.fingerprint_add_bytes(&cc.seed_fp, flag[:])
 	packages.fingerprint_add_string(&cc.seed_fp, src_path)
 	packages.fingerprint_add_string(&cc.seed_fp, text)
+	cc.context_key_base = cc.context_key
 }
 
 @(private)
@@ -695,6 +703,24 @@ manifest_write :: proc(context_key: packages.Fingerprint, content_key: packages.
 		return
 	}
 	prev_buf, prev_records := manifest_prev_code_records(context_key)
+	if len(prev_records) == 0 && cc != nil {
+		// The manifest is keyed by the full context key, which the driver
+		// extends with a pruning marker (and backend flags): the pruned and
+		// unpruned variants of the same program keep separate manifests even
+		// though their per-file code identities are identical. Reuse the
+		// sibling's records when our own are missing: without this every
+		// resumed build re-tokenizes every source file (~90 ms on OLS).
+		alt := cc.context_key_base
+		if alt == context_key {
+			marker := [1]u8{7}
+			packages.fingerprint_add_bytes(&alt, marker[:])
+		}
+		if alt != context_key {
+			delete(prev_records)
+			delete(prev_buf)
+			prev_buf, prev_records = manifest_prev_code_records(alt)
+		}
+	}
 	defer {
 		delete(prev_records)
 		delete(prev_buf)

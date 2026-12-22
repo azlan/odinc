@@ -142,8 +142,14 @@ tt_data, tt_err := types.export_table(&s.program.types, true)
 
 // Session_Import_Env is the freshly parsed context a session is restored into.
 Session_Import_Env :: struct {
-	file:   ^ast.File,
-	diags:  ^diag.List,
+	file:  ^ast.File,
+	diags: ^diag.List,
+	// When set, the type table's stored bytes are checked against a
+	// fingerprint the caller already validated (the entry's raw type-table
+	// hash): the identity import then reproduces a table whose normalized
+	// fingerprint is known to match the entry's, without re-exporting it.
+	check_type_table_raw: bool,
+	type_table_raw_fp:    u64,
 }
 
 // session_import restores a session written by session_export. On failure the
@@ -193,6 +199,16 @@ session_import :: proc(s: ^Session, r: ^persist.Reader, env: Session_Import_Env)
 		return false
 	}
 	defer delete(tt_data)
+	if env.check_type_table_raw {
+		raw: u64 = 0xcbf29ce484222325
+		for b in tt_data {
+			raw = (raw ~ u64(b)) * 0x100000001b3
+		}
+		if raw != env.type_table_raw_fp {
+			if session_io_debug { fmt.eprintln("session import: type table raw fingerprint mismatch") }
+			return false
+		}
+	}
 	types.table_init(&s.program.types)
 	if err := types.import_table(&s.program.types, tt_data, true, true); err != .None {
 		if session_io_debug { fmt.eprintfln("session import: type table %v", err) }
