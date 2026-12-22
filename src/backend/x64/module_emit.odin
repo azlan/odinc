@@ -25465,6 +25465,13 @@ pkg_identity_lookup :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, fix: 
 // one. Returns true when anything was newly marked.
 @(private)
 expand_pruned_reach :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache, reach: []bool, expanded: []bool, work: ^[dynamic]int, reach_g: []bool, work_g: ^[dynamic]int, needed_ti: ^map[types.ID]bool) -> bool {
+	if c.pruned == nil {
+		// Nothing was served from an interface: every body is in the AST, so
+		// the normal reach walk is complete. A stored record must not add
+		// reachability here - it would lay out globals and specializations a
+		// normal build does not, changing the emitted module.
+		return false
+	}
 	progress := false
 	for i in 0 ..< len(program.procs) {
 		if !reach[i] || expanded[i] {
