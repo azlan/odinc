@@ -1042,3 +1042,125 @@ chunk 8), so the gain is spread over all hot procedures rather than one.
   `no_bounds_check_value_decl` and `range_header_alias_write` caught it, and
   the move is now guarded by `!p.no_bounds_check` (and the high compare is
   unsigned exactly when the low check is skipped).
+
+## M8.208 (tentative) stack-machine peepholes round 2: single-compare bounds checks, direct header loads
+
+Baseline first, on the current tree: the 16 chunk binaries of the compress
+suite measure **oracle 2968.9 G vs odinc 4539.9 G = 1.53x** (the M8.187 round
+ended at 4704.9 G / 1.58x; later direct-backend work had already moved it to
+4539.9 G). Two correctness bugs were found before any perf work: chunks 7 and
+8 came out DIFF (`bzip2_format_errors`) with the 8-byte arena packing. Both are
+fixed (see below), and every number here is with the fixes in.
+
+### What changed
+
+All in the direct emitter (`src/backend/x64/module_emit.odin` plus two encoder
+helpers):
+
+1. **One unsigned compare per bounds check.** A negative index is a huge
+   unsigned value, so `cmp idx, len; jb ok` replaces the old sign check plus
+   the high compare. The shared failure stub stages the same index/count at
+   the check site either way, so the error message is unchanged. Fixed-size
+   arrays compare against the length immediate instead of materializing it in
+   RCX first.
+2. **Slice/string headers load straight from the frame slot.** For a local
+   base, `lea rax,[rbp-d]; mov rcx,[rax+8]; mov rax,[rax]` became
+   `mov rcx,[rbp-d+8]; mov rax,[rbp-d]` (also for `len`).
+3. **Leaf operands** (`emit_simple_operand_to_reg`) now also cover
+   `local ± literal` (the `i - 1` index shape; the binary form fully validates
+   before emitting anything), `&local`, and scalar struct fields of a local.
+4. **Compound assignment targets.** `x op= leaf` no longer stages the old
+   value through a temp (a leaf cannot write the slot), and `a[i] op= leaf`
+   keeps the target address in R8 instead of an address temp plus an
+   old-value temp.
+5. **Big-endian sub-word swaps** use immediate shifts instead of CL (the RCX
+   push/pop is gone) and `xchg` for the 16-byte case.
+6. **Redundant canonicalization dropped** after right shifts (arithmetic and
+   logical shifts preserve the canonical sign/zero extension) and after masks
+   that cannot reach the kind's sign bit.
+
+### Correctness fixes found validating the baseline
+
+- `arena_release_stmt` scanned pin levels `a.start ..= a.end`, but `a.start`
+  is the *neighbouring* slot's address level (a pin belongs to the slot whose
+  end is at that level). A nested release could consume a still-live
+  neighbour's pin and recycle its slot. Scan `(start, end]`.
+- Addresses materialized as `lea` through the R15 arena base were never
+  pinned (only RBP-based ones were), so a kept pointer into the arena could
+  be recycled.
+- A `switch` on a u128/i128 tag staged it in an 8-byte temp with a 16-byte
+  store; the slot now holds the whole tag.
+
+### Evidence: instructions per compress chunk
+
+`perf stat -e instructions:u`, one run per binary, G instructions. The suite
+draws random inputs, so single runs carry a few percent of noise; the
+deterministic benchmarks below are exact. `before` is the same 16 chunk
+binaries built with the baseline compiler, `after` with the final one - all 16
+outputs byte-identical to the oracle's.
+
+| chunk | oracle | before | after | after vs before | after / oracle |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1/16 | 139.3 | 197.8 | 179.9 | -9.1% | 1.29x |
+| 2/16 | 25.0 | 42.7 | 39.1 | -8.5% | 1.56x |
+| 3/16 | 147.4 | 217.7 | 180.9 | -16.9% | 1.23x |
+| 4/16 | 384.7 | 736.2 | 576.6 | -21.7% | 1.50x |
+| 5/16 | 259.2 | 420.9 | 386.9 | -8.1% | 1.49x |
+| 6/16 | 157.3 | 231.8 | 214.3 | -7.5% | 1.36x |
+| 7/16 | 146.2 | 213.1 | 167.5 | -21.4% | 1.15x |
+| 8/16 | 433.8 | 507.3 | 448.1 | -11.7% | 1.03x |
+| 9/16 | 185.3 | 286.4 | 265.4 | -7.3% | 1.43x |
+| 10/16 | 67.1 | 84.3 | 76.7 | -9.0% | 1.14x |
+| 11/16 | 125.3 | 246.4 | 228.8 | -7.1% | 1.83x |
+| 12/16 | 65.8 | 92.5 | 87.3 | -5.6% | 1.33x |
+| 13/16 | 56.7 | 100.9 | 94.2 | -6.6% | 1.66x |
+| 14/16 | 372.4 | 514.5 | 485.7 | -5.6% | 1.30x |
+| 15/16 | 187.0 | 311.8 | 287.1 | -7.9% | 1.53x |
+| 16/16 | 216.4 | 335.3 | 299.1 | -10.8% | 1.38x |
+| total | 2968.9 | 4539.9 | 4017.7 | -11.5% | 1.35x |
+
+A deterministic mixed benchmark (indexed slice loops, byte scans, a
+histogram, copy loops, the bzip2 MTF shift loop, and eight bzip2 round trips
+of a fixed LCG-filled 64 KiB buffer) measures **6.384 G -> 4.756 G
+(-25.5%)**, repeatable to the instruction. The bzip2 MTF shift loop alone
+(`for k := n; k > 0; k -= 1 { table[k] = table[k-1] }` over a fixed array
+reached through a pointer) measures **0.887 G -> 0.579 G (-34.7%)**.
+Cumulative bench steps: header loads -0.4%, single-compare bounds checks
+-9.6%, immediate array length -8.0%, compound-local leaf -8.1%, indexed
+compound leaf -0.6%, in-place compare -1.5%. The endian-swap and
+canonicalization changes are below bench resolution (they are general
+instruction-count wins, not compress wins).
+
+### Profile: where the remaining gap is
+
+`perf record -e instructions:u` on chunk 4 (the largest absolute gap), with
+module offsets resolved through `ODINC_DEBUG_SYM_MAP`: `bzip2_decode_block`
+is 52% of the chunk, and most of that is the MTF shift loop above - ~25
+instructions per byte moved after this round (the oracle's LLVM build does
+the same loop in ~6, keeping the table base and the index in registers).
+There is no algorithmic difference to fix: it is the cost of a stack machine
+without register allocation. The next-largest entries are the nested
+`next_symbol` call (6.0%; it is `#force_inline` but called through
+`or_return`, which the checked-tree inliner does not handle) and
+`bzip2_decode_symbol` (3.9%).
+
+### SSA comparison
+
+With the SSA backend on the same chunk sources: chunk 4 is **713.1 G with
+SSA vs 576.6 G direct** after this round, and chunk 2 is 38.2 G SSA vs
+39.1 G direct. SSA is still slightly ahead on some chunks, but it loses
+badly where the new direct peepholes bite (it does not share them), so
+flipping the default is not justified by this suite.
+
+### Correctness
+
+- All 16 compress chunks produce byte-identical output to the oracle's
+  (`tools/official_chunks.sh --chunks 16 --jobs 2`).
+- `tests/run.sh`: unit packages, native spike, e2e and the incremental/
+  session/export sections all pass (`src/backend/llvm`'s LLVM-IR corpus test
+  failed once from a shared `/tmp` collision with a concurrent run and
+  passes standalone).
+- `src/backend/x64` (133 tests) and `src/ir` (54 tests) under ODINC_BIN.
+- The arena fixes were found by a temporary emission-time invariant check
+  (a wide access must fit in one live arena slot) plus bisecting the
+  official compress chunks; both are covered by the compress suite now.
