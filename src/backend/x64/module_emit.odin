@@ -390,6 +390,11 @@ Proc_Builder :: struct {
 	// boxes the copy instead of aliasing the source lvalue.
 	in_multi_assign: bool,
 	stack_depth: int,
+	// Nesting depth of binary operands staged in RBX (see emit_binary): the
+	// register is callee-saved and unused by the expression path, so a staged
+	// left operand survives the right operand's evaluation - including calls -
+	// without push/pop. Nested stages fall back to the machine stack.
+	stage_depth: int,
 	// Set after an unconditional control transfer (jmp, ret) until the next
 	// label bind: the bytes in between are unreachable, so their cache state
 	// must not be merged into the label as if it were a real predecessor. The
@@ -6747,13 +6752,18 @@ alu_ext_for_assign :: proc(op: checked.Assign_Op) -> (ext: u8, ok: bool) {
 // the 64-bit op plus the mov eax,eax normalization.
 @(private)
 emit_int_alu_norm :: proc(p: ^Proc_Builder, extension: u8, kind: types.Kind) {
+	emit_int_alu_norm_src(p, extension, kind, .RCX)
+}
+
+@(private)
+emit_int_alu_norm_src :: proc(p: ^Proc_Builder, extension: u8, kind: types.Kind, src: Reg) {
 	e := &p.m.e
 	opcode := u8(0x01) | (extension << 3)
 	if kind == .U32 {
-		emit_alu_rr(e, opcode, .RAX, .RCX, false)
+		emit_alu_rr(e, opcode, .RAX, src, false)
 		return
 	}
-	emit_alu_rr(e, opcode, .RAX, .RCX, true)
+	emit_alu_rr(e, opcode, .RAX, src, true)
 	if is_int_scalar_kind(kind) {
 		emit_normalize_rax(e, kind)
 	}
@@ -18406,10 +18416,13 @@ emit_fixed_point :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	bind_label(p, div_ok_l)
 
 	// Restoring division, one bit at a time: N (4 limbs) in RBX,R13,R14,R15,
-	// remainder R (129 bits) in R8,R9,R10, quotient Q in memory. R15 is the
-	// temp-arena base in this procedure (M8.201), so it is saved, the arena
-	// re-encoding is suspended while the limb lives in it, and it is restored
-	// after the loop lands.
+	// remainder R (129 bits) in R8,R9,R10, quotient Q in memory. All four are
+	// callee-saved, so they are saved here (R15 is also the temp-arena base in
+	// this procedure, so the arena re-encoding is suspended while the limb
+	// lives in it, and restored after the loop lands).
+	push_r64(e, .RBX)
+	push_r64(e, .R13)
+	push_r64(e, .R14)
 	push_r64(e, .R15)
 	prev_arena_top_div := e.arena_top
 	e.arena_top = 0
@@ -18469,6 +18482,9 @@ emit_fixed_point :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	mov_m64_r64(e, .RBP, -i32(r_slot) + 8, .R9)
 	e.arena_top = prev_arena_top_div
 	pop_r64(e, .R15)
+	pop_r64(e, .R14)
+	pop_r64(e, .R13)
+	pop_r64(e, .RBX)
 
 	// Floored quotient: truncation rounds up, one less when inexact and the
 	// signs differ.
@@ -19147,6 +19163,66 @@ emit_cond_branch :: proc(p: ^Proc_Builder, cond: ^checked.Expr, target: int, jum
 	p.want_branch_flags = true
 	emit_expr(p, cond)
 	emit_cond_jump(p, target, jump_if_true)
+}
+
+// expr_can_clobber_stage reports whether lowering `expr` can enter another
+// Odin procedure - a real call, or a helper emitted for a runtime operation.
+// A value staged in RBX survives ordinary evaluation, but a callee that stages
+// its own binary operands in the same register would overwrite it (no emitted
+// procedure preserves RBX today), so staging falls back to the machine stack
+// when this returns true. Anything not known safe is reported as true.
+@(private)
+expr_can_clobber_stage :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> bool {
+	tt := &p.m.program.types
+	if expr == nil {
+		return false
+	}
+	#partial switch expr.kind {
+	case .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal,
+	     .Local, .Global, .Proc_Value, .Type_Of, .Type_Info_Of:
+		return false
+	case .Field, .Deref, .Address_Of, .Unary, .Conversion, .Component, .Len, .Cap, .Raw_Data:
+		return expr_can_clobber_stage(p, expr.left)
+	case .Index:
+		if expr.left == nil {
+			return true
+		}
+		if is_map_expr_type(tt, expr.left.type) || is_soa_index_base(tt, expr) {
+			return true
+		}
+		return expr_can_clobber_stage(p, expr.left) || expr_can_clobber_stage(p, expr.right)
+	case .Slice_Expr:
+		if expr_can_clobber_stage(p, expr.left) || expr_can_clobber_stage(p, expr.right) {
+			return true
+		}
+		for a in expr.args {
+			if expr_can_clobber_stage(p, a) {
+				return true
+			}
+		}
+		return false
+	case .Simd_Extract, .Simd_Replace, .Simd_Select, .Ternary:
+		for a in expr.args {
+			if expr_can_clobber_stage(p, a) {
+				return true
+			}
+		}
+		return expr_can_clobber_stage(p, expr.left) || expr_can_clobber_stage(p, expr.right)
+	case .Binary:
+		// A map/aggregate operation or a membership test lowers to helper code.
+		#partial switch expr.binary_op {
+		case .In, .Not_In, .Min, .Max:
+			return true
+		}
+		if expr.left != nil && (is_aggregate_type(p, expr.left.type) || types.kind_of(tt, expr.left.type) == .Map) {
+			return true
+		}
+		if expr.right != nil && (is_aggregate_type(p, expr.right.type) || types.kind_of(tt, expr.right.type) == .Map) {
+			return true
+		}
+		return expr_can_clobber_stage(p, expr.left) || expr_can_clobber_stage(p, expr.right)
+	}
+	return true
 }
 
 @(private)
@@ -21702,36 +21778,66 @@ case .Complex_Construct:
 		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor, .AndNot, .Shl, .Shr, .Mod,
 		     .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 			emit_expr(p, expr.left)
+			// The right operand ends up in `rhs` (RCX by default).
+			rhs := Reg.RCX
 			if !emit_simple_operand_to_reg(p, expr.right, .RCX) {
-				push_rax(p)
-				emit_expr(p, expr.right)
-				#partial switch expr.binary_op {
-				case .Add, .Mul, .And, .Or, .Xor, .Eq, .Ne:
-					// Commutative: the left value can come back in RCX
-					// instead of moving the right one there.
-					pop_reg(p, .RCX)
-				case:
-					mov_r64_r64(e, .RCX, .RAX)
-					pop_reg(p, .RAX)
+				if p.stage_depth == 0 && !expr_can_clobber_stage(p, expr.right) {
+					// Stage the left value in RBX: it survives the right
+					// operand's evaluation (callee-saved, pushes/pops itself
+					// around its few internal uses) without stack traffic.
+					p.stage_depth += 1
+					mov_r64_r64(e, .RBX, .RAX)
+					emit_expr(p, expr.right)
+					p.stage_depth -= 1
+					#partial switch expr.binary_op {
+					case .Add, .Mul, .And, .Or, .Xor, .Eq, .Ne:
+						// Commutative: the left value stays in RBX and is
+						// read as the second operand directly.
+						rhs = .RBX
+					case:
+						// Order matters: bring the right value to RCX and
+						// the left back to RAX, exactly like the pop path.
+						mov_r64_r64(e, .RCX, .RAX)
+						mov_r64_r64(e, .RAX, .RBX)
+					}
+				} else {
+					push_rax(p)
+					emit_expr(p, expr.right)
+					#partial switch expr.binary_op {
+					case .Add, .Mul, .And, .Or, .Xor, .Eq, .Ne:
+						// Commutative: the left value can come back in RCX
+						// instead of moving the right one there.
+						pop_reg(p, .RCX)
+					case:
+						mov_r64_r64(e, .RCX, .RAX)
+						pop_reg(p, .RAX)
+					}
 				}
 			}
 
 			int_signed := is_signed_int_kind(left_kind)
+			// Shifts and division read their operand from RCX specifically.
+			#partial switch expr.binary_op {
+			case .Shl, .Shr, .Quo, .Rem, .Mod:
+				if rhs != .RCX {
+					mov_r64_r64(e, .RCX, rhs)
+				}
+			}
 			switch expr.binary_op {
 			case .Add:
 				if left_kind == .Bit_Set {
-					or_r64_r64(e, .RAX, .RCX)
+					or_r64_r64(e, .RAX, rhs)
 				} else {
-					emit_int_alu_norm(p, 0, left_kind)
+					emit_int_alu_norm_src(p, 0, left_kind, rhs)
 				}
 			case .Sub:
 				if left_kind == .Bit_Set {
-					not_r64(e, .RCX)
-					and_r64_r64(e, .RAX, .RCX)
+					not_r64(e, rhs)
+					and_r64_r64(e, .RAX, rhs)
 					break
 				}
 				if (left_kind == .Pointer || left_kind == .Multi_Pointer) && expr.left.type == expr.right.type {
-					sub_r64_r64(e, .RAX, .RCX)
+					sub_r64_r64(e, .RAX, rhs)
 					stride_pd := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, expr.left.type))
 					if stride_pd > 1 {
 						mov_r64_imm64(e, .R8, u64(stride_pd))
@@ -21743,9 +21849,9 @@ case .Complex_Construct:
 				}
 			case .Mul:
 				if left_kind == .U32 {
-					imul_r32_r32(e, .RAX, .RCX)
+					imul_r32_r32(e, .RAX, rhs)
 				} else {
-					imul_r64_r64(e, .RAX, .RCX)
+					imul_r64_r64(e, .RAX, rhs)
 					if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 				}
 			case .Quo:
@@ -21822,15 +21928,15 @@ case .Complex_Construct:
 				}
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .And:
-				emit_int_alu_norm(p, 4, left_kind)
+				emit_int_alu_norm_src(p, 4, left_kind, rhs)
 			case .AndNot:
-				not_r64(e, .RCX)
-				and_r64_r64(e, .RAX, .RCX)
+				not_r64(e, rhs)
+				and_r64_r64(e, .RAX, rhs)
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Or:
-				emit_int_alu_norm(p, 1, left_kind)
+				emit_int_alu_norm_src(p, 1, left_kind, rhs)
 			case .Xor:
-				emit_int_alu_norm(p, 6, left_kind)
+				emit_int_alu_norm_src(p, 6, left_kind, rhs)
 			case .Shl:
 				emit_shift_checked(p, left_kind, true)
 				if is_int_scalar_kind(left_kind) && left_kind != .U32 { emit_normalize_rax(e, left_kind) }
@@ -21839,6 +21945,9 @@ case .Complex_Construct:
 			case .Not_In:
 				unreachable()
 			case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+				if rhs != .RCX {
+					mov_r64_r64(e, .RCX, rhs)
+				}
 				if left_kind == .Bit_Set && expr.binary_op != .Eq && expr.binary_op != .Ne {
 					emit_bitset_compare(p, expr)
 					break
@@ -24123,6 +24232,38 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			// slot through a pointer.
 			lhs_kind_c := types.kind_of(&p.m.program.types, stmt.lhs.type)
 			dst_c := local_disp_of(p, stmt.lhs.local)
+			if stmt.assign_op == .Shl || stmt.assign_op == .Shr {
+				// A shift by a literal needs no count register and no
+				// width guard (the count is known at emit time): load, one
+				// immediate shift, store - never the staging temp.
+				if stmt.expr.kind == .Int_Literal && stmt.expr.int_hi == 0 && effective_endian(&p.m.program.types, stmt.lhs.type) != 2 {
+					v_c := stmt.expr.int_value
+					if v_c == 0 {
+						break
+					}
+					emit_load_value_from_rbp(p, stmt.lhs.type, dst_c)
+					if stmt.assign_op == .Shl {
+						if v_c >= u64(kind_bit_width(lhs_kind_c)) {
+							xor_r32_r32(e, .RAX, .RAX)
+						} else if lhs_kind_c == .U32 {
+							shl_r32_imm8(e, .RAX, u8(v_c))
+						} else {
+							shl_r64_imm8(e, .RAX, u8(v_c))
+							emit_normalize_rax(e, lhs_kind_c)
+						}
+					} else if is_signed_int_kind(lhs_kind_c) {
+						sar_r64_imm8(e, .RAX, u8(min(v_c, 63)))
+					} else if v_c >= u64(kind_bit_width(lhs_kind_c)) {
+						xor_r32_r32(e, .RAX, .RAX)
+					} else if lhs_kind_c == .U32 {
+						shr_r32_imm8(e, .RAX, u8(v_c))
+					} else {
+						shr_r64_imm8(e, .RAX, u8(v_c))
+					}
+					emit_store_int_result_to_mem(p, stmt.lhs.type, .RBP, dst_c)
+					break
+				}
+			}
 			if effective_endian(&p.m.program.types, stmt.lhs.type) != 2 && stmt.expr.kind == .Int_Literal && stmt.expr.int_hi == 0 {
 				// `x op= literal` is one read-modify-write ALU instruction on
 				// the slot: no load, no register op, no store. The op is done
