@@ -416,3 +416,87 @@ The rewrite phase's global symbol mutex is sharded by package index. bst
 instructions 462.3M -> 401.5M, wall best 116.8 -> 102.1 ms (oracle 99.5 ms);
 decls phase 11.5 -> 2.3 ms, array_lengths 4.0 -> 2.3 ms, rewrite 5.8 -> 4.6 ms.
 Output binaries byte-identical.
+
+## Round four: huge pages, dead token hashing, and a suffix memo
+
+Date: 2026-12-22/23. Tree: `perf/sema` from `a5307f6f` plus `7d146018`,
+`a090a0cb`, `77a2358f`. Numbers: `-o:speed` compiler unless stated,
+`ODINC_NO_CACHE=1`, `ODIN_ROOT=$HOME/code/Odin`, 16-core box.
+
+Environment note: perf call graphs are blocked on this box now
+(`perf_event_paranoid=2`, no CAP_PERFMON), so the profiles are flat self time
+from `perf record -e cycles:u` plus full callgrind runs
+(`valgrind --tool=callgrind`). Callgrind could not name most functions of the
+PIE itself; the recorded addresses were mapped back through `nm` and the load
+bias, which is exact (totals agree with perf within 2%: bst 544.7M vs 534.4M
+instructions at baseline).
+
+### Baseline profile (callgrind self time, top symbols)
+
+| bst % | OLS % | symbol |
+|---:|---:|---|
+| 19.81 | 14.78 | `packages::fingerprint_add_bytes` |
+| 8.61 | 6.43 | `lexer2::lex_tokens` |
+| 3.18 | 3.16 | `sema::check_impl` |
+| 2.78 | 2.44 | `__$hasher$$string` |
+| 2.33 | 1.78 | `packages::scan_source_meta_impl` |
+| 2.23 | 2.22 | `__memcpy_avx_unaligned_erms` |
+| 2.04 | 1.91 | `__$map_get$$map[string]int` |
+| 1.90 | 1.42 | `packages::parse_pending_file` |
+| 1.52 | 1.30 | `parser2::parse_ident` |
+| 1.48 | 3.19 | `arena::arena_proc` |
+| 1.15 | 0.84 | `__memchr_avx2` |
+| 1.08 | 0.97 | `packages::rewrite_expr` |
+| 1.27 | | `types::find_by_suffix` (OLS only) |
+| (544.7M) | (1536.7M) | total instructions |
+
+bst phases at baseline: discover 21.0 ms, parse 19.6, rewrite 5.0, `ast_reach`
+18.1, signatures 6.8, names 5.0, all others < 4 (total 102.9 ms).
+
+### Fixes
+
+**`7d146018` packages: skip token code identity when no manifest consumes
+it.** The parse workers hashed every file's full token stream (kind byte +
+text per token; 20% of the bst check) unconditionally, but `pf.code_id` is
+only read to fill `Manifest_Paths.code_ids`, which exists only when the
+driver requests a manifest (build caching). Gated on that.
+bst 534.4M -> 416.3M instructions (-22.1%), OLS 1516.5M -> 1267.4M (-16.4%).
+
+**`a090a0cb` arena: huge-page backing with geometric block growth.** A
+compiler run touches hundreds of MB of fresh arena memory and a 1 MiB block
+can never be backed by a huge page, so blocks grow 1, 2, 4, 4 MiB (capped - a
+huge page is faulted whole) and 2 MiB+ blocks ask for `MADV_HUGEPAGE` (a
+no-op where THP is unavailable). bst check minor faults 45.8k -> 24.0k,
+system time 0.11 s -> 0.06 s, RSS 187 -> 218 MB, bst task-clock 236 -> 168 ms.
+Same commit: `Type_Info` by reference in `find_runtime_context`, one scope
+lookup instead of two in `ast_multi_call_count`, and the per-argument default
+fill's `$Source_Code_Location` probe memoized on the type-table length (it
+was an O(types) scan per defaulted argument).
+OLS 1265.9M -> 1257.9M instructions.
+
+**`77a2358f` types: memoize find_by_suffix on the type-table length.** The
+linear name-tail scan is O(types) per query and most queries miss entirely
+(`"$Allocator"` when the allocator is an unnamed proc type), so thousands of
+cheap memcmps repeated per expression. Hits and misses are both memoized;
+ids are append-only, so any added type clears the memo.
+OLS 1257.9M -> 1244.8M instructions (-1.0%).
+
+Rejected by measurement (reverted, not in the tree): a cached hash per
+`Scope_Entry` (hashing up front costs more than the short scan it filters:
+`sema::scopes_lookup` 9.1M -> 14.0M instructions on OLS) and a `suffix_ids`
+probe in `find_by_suffix` (that index is "unique or ambiguous" and never hit
+on either workload).
+
+### Final
+
+| workload | baseline | final | delta |
+|---|---:|---:|---:|
+| bst check instructions (perf) | 534.4M | 415.6M | **-22.2%** |
+| bst check wall, cold, median of 5 interleaved (speed) | 87 ms | 67 ms | **-23%** |
+| bst check wall, minimal binary | - | 97 ms cold / 61 ms warm | gate 150 ms |
+| OLS check instructions (perf) | 1516.5M | 1244.8M | **-17.9%** |
+| OLS check wall, median of 3 interleaved (speed) | 308 ms | 241 ms | **-22%** |
+
+Output binaries byte-identical to the pre-change compiler: bst
+`bbb22109...`, OLS `4945e6ce...` (sha256). `odin test src/sema` 57/57,
+`odin test src/types` 22/22, `tests/e2e.sh` green.
