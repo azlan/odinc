@@ -135,6 +135,80 @@ main :: proc() -> int {
 	testing.expect(t, named_i >= 0 && stmts_have_call(main_p.stmts[:], named_i), "named-result call was inlined")
 }
 
+// An if-return chain (the accessor shape) folds into one ternary expression:
+// `if C { return A }; return B` becomes `C ? A : B`, so the call disappears.
+@(test)
+test_inline_if_return_chain :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+accessor :: proc(pos, end: int, src: string) -> string {
+	if pos == end {
+		return "\n"
+	}
+	return src[pos:end]
+}
+pick :: proc(x: int) -> int {
+	if x < 0 {
+		return -1
+	} else {
+		return 1
+	}
+}
+two_if :: proc(x: int) -> int {
+	if x < 0 {
+		return -1
+	}
+	if x == 0 {
+		return 0
+	}
+	return 5
+}
+multi_stmt :: proc(x: int) -> int {
+	y := x + 1
+	return y
+}
+main :: proc() {
+	s := accessor(0, 0, "x")
+	a := pick(-1)
+	b := two_if(0)
+	c := multi_stmt(2)
+	_ = s
+	_ = a
+	_ = b
+	_ = c
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	mi := proc_index(&program, "main")
+	testing.expect(t, mi >= 0)
+	main_p := &program.procs[mi]
+	acc_i := proc_index(&program, "accessor")
+	testing.expect(t, acc_i >= 0 && !stmts_have_call(main_p.stmts[:], acc_i), "chain accessor call was not folded")
+	pick_i := proc_index(&program, "pick")
+	testing.expect(t, pick_i >= 0 && !stmts_have_call(main_p.stmts[:], pick_i), "terminal if/else call was not folded")
+	two_i := proc_index(&program, "two_if")
+	testing.expect(t, two_i >= 0 && !stmts_have_call(main_p.stmts[:], two_i), "two-if chain call was not folded")
+	// A body with a local before the return is not an expression chain.
+	ms_i := proc_index(&program, "multi_stmt")
+	testing.expect(t, ms_i >= 0 && stmts_have_call(main_p.stmts[:], ms_i), "multi-statement call was folded")
+	// The folded call site is a ternary, not a call.
+	saw_ternary := false
+	for s in main_p.stmts {
+		if e := s.expr; e != nil && e.kind == checked.Expr_Kind.Ternary {
+			saw_ternary = true
+		}
+	}
+	testing.expect(t, saw_ternary, "expected a folded ternary")
+}
+
 @(private)
 stmts_have_call :: proc(stmts: []^checked.Stmt, callee: int) -> bool {
 	for s in stmts {
@@ -201,7 +275,8 @@ inc :: #force_inline proc(p: ^int) {
 }
 clamp :: #force_inline proc(p: ^int, hi: int) -> int {
 	if p^ < hi {
-		return p^ + 1
+		p^ += 1
+		return p^
 	}
 	return hi
 }

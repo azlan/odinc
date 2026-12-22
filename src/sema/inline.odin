@@ -11,10 +11,12 @@ import "../types"
 // have been checked:
 //
 //  1. Expression inlining: a call is replaced by the callee's return
-//     expression when the callee's whole body is a single `return expr` and
-//     every argument is a side-effect-free value expression. Substituting pure
-//     arguments is observationally identical to evaluating them once at the
-//     call (a pure expression can be duplicated or dropped).
+//     expression when the callee's whole body is a single `return expr` - or a
+//     straight-line chain of `if cond { return a }` statements ending in a
+//     return, which folds into one ternary - and every argument is a
+//     side-effect-free value expression. Substituting pure arguments is
+//     observationally identical to evaluating them once at the call (a pure
+//     expression can be duplicated or dropped).
 //  2. Statement splicing (only for explicit #force_inline): when the call is
 //     the whole RHS of an expression/assignment statement, the callee body is
 //     copied into the caller with renumbered locals, parameters initialized
@@ -23,11 +25,17 @@ import "../types"
 //
 // #force_inline procedures are always considered; other procedures are only
 // inlined for shape 1 and only when the return expression is tiny
-// (INLINE_AUTO_MAX_NODES). #force_no_inline always wins. Anything outside
-// these shapes is left as a real call.
+// (INLINE_AUTO_MAX_NODES, INLINE_AUTO_CHAIN_MAX_NODES). #force_no_inline always
+// wins. Anything outside these shapes is left as a real call.
 
 INLINE_AUTO_MAX_NODES :: 12
 INLINE_FORCE_MAX_NODES :: 200
+// A folded if-return chain is allowed to be slightly larger than a plain
+// return expression: it replaces a call with a branch, and the call it
+// replaces (argument shuffle, frame, result copy) is itself worth several
+// nodes of work.
+INLINE_AUTO_CHAIN_MAX_NODES :: 24
+
 // Hard cap on inlined calls per procedure, so a pathological nesting cannot
 // expand a body without bound.
 INLINE_MAX_PER_PROC :: 512
@@ -347,6 +355,136 @@ inline_subst_expr :: proc(c: ^Checker, e: ^checked.Expr, params: []^checked.Expr
 	return out
 }
 
+// --- If-return chains -------------------------------------------------------
+//
+// A callee whose body is a straight-line chain
+//
+//     if cond1 { return a1 }
+//     if cond2 { return a2 }
+//     ...
+//     return b            (or a final if/else where both arms return)
+//
+// always returns one of the listed expressions, so the whole body is
+// equivalent to the ternary `cond1 ? a1 : (cond2 ? a2 : b)`. Folding it into an
+// expression lets the accessor shape (`if tok.pos == tok.end { return "\n" };
+// return src[tok.pos:tok.end]`) inline at every expression position instead of
+// paying a call. Conditions are evaluated exactly once each, in the same order
+// as the original ifs, and only the selected arm is evaluated - the same
+// short-circuit behavior as the statements.
+
+// Node count of one return statement's expression when it is a leaf the chain
+// can fold: a plain return of an expression that is self-contained in the
+// callee's parameters and valid to move into a caller. -1 when it is not.
+inline_chain_leaf_nodes :: proc(c: ^Checker, callee: ^checked.Procedure, s: ^checked.Stmt) -> int {
+	if s == nil || s.kind != .Return || s.expr == nil || s.exprs != nil || s.or_action != 0 || s.label != "" {
+		return -1
+	}
+	if s.expr.type != callee.returns[0].type {
+		return -1
+	}
+	if !inline_expr_self_contained(s.expr, callee.param_count) {
+		return -1
+	}
+	if !inline_expr_valid(c.program, callee, s.expr) {
+		return -1
+	}
+	return inline_expr_nodes(s.expr)
+}
+
+// Node count of the ternary the chain folds into, or -1 when the body is not
+// a foldable chain. Does not allocate: the caller builds the expression only
+// after the budget checks pass.
+inline_chain_nodes :: proc(c: ^Checker, callee: ^checked.Procedure) -> int {
+	stmts := callee.stmts[:]
+	if len(stmts) == 0 {
+		return -1
+	}
+	total := 0
+	for s, i in stmts {
+		is_last := i == len(stmts) - 1
+		// The last statement may be a plain return: the default arm of the chain.
+		if is_last && s != nil && s.kind == .Return {
+			n := inline_chain_leaf_nodes(c, callee, s)
+			if n < 0 {
+				return -1
+			}
+			total += n
+			continue
+		}
+		if s == nil || s.kind != .If || s.cond == nil || s.init != nil || s.post != nil || s.label != "" || s.or_action != 0 {
+			return -1
+		}
+		if !inline_expr_self_contained(s.cond, callee.param_count) {
+			return -1
+		}
+		if !inline_expr_valid(c.program, callee, s.cond) {
+			return -1
+		}
+		total += inline_expr_nodes(s.cond) + 1 // the ternary node
+		if !is_last {
+			// Every if but the last must return on its own, or the rest of
+			// the chain is unreachable and the fold would be wrong.
+			if len(s.body) != 1 || len(s.else_body) != 0 {
+				return -1
+			}
+			n := inline_chain_leaf_nodes(c, callee, s.body[0])
+			if n < 0 {
+				return -1
+			}
+			total += n
+		} else {
+			// The last statement must always return: either a plain return
+			// or an if/else with a return in both arms.
+			if len(s.body) != 1 || len(s.else_body) != 1 {
+				return -1
+			}
+			n1 := inline_chain_leaf_nodes(c, callee, s.body[0])
+			n2 := inline_chain_leaf_nodes(c, callee, s.else_body[0])
+			if n1 < 0 || n2 < 0 {
+				return -1
+			}
+			total += n1 + n2
+		}
+	}
+	return total
+}
+
+inline_chain_ternary :: proc(c: ^Checker, cond, a, b: ^checked.Expr, ret_type: types.ID, pos: int) -> ^checked.Expr {
+	t := new_expr(c)
+	t.kind = .Ternary
+	t.type = ret_type
+	t.pos = pos
+	t.left = cond
+	t.right = a
+	t.low = b
+	return t
+}
+
+// Builds the folded ternary for a chain accepted by inline_chain_nodes,
+// substituting parameters with the call arguments exactly like the
+// single-return shape.
+inline_chain_build :: proc(c: ^Checker, callee: ^checked.Procedure, params: []^checked.Expr) -> ^checked.Expr {
+	stmts := callee.stmts[:]
+	ret_type := callee.returns[0].type
+	last := stmts[len(stmts) - 1]
+	expr: ^checked.Expr
+	if last.kind == .Return {
+		expr = inline_subst_expr(c, last.expr, params, callee.param_count)
+	} else {
+		cond := inline_subst_expr(c, last.cond, params, callee.param_count)
+		a := inline_subst_expr(c, last.body[0].expr, params, callee.param_count)
+		b := inline_subst_expr(c, last.else_body[0].expr, params, callee.param_count)
+		expr = inline_chain_ternary(c, cond, a, b, ret_type, last.pos)
+	}
+	for i := len(stmts) - 2; i >= 0; i -= 1 {
+		s := stmts[i]
+		cond := inline_subst_expr(c, s.cond, params, callee.param_count)
+		a := inline_subst_expr(c, s.body[0].expr, params, callee.param_count)
+		expr = inline_chain_ternary(c, cond, a, expr, ret_type, s.pos)
+	}
+	return expr
+}
+
 // Attempts to replace `call` with the body of its callee. Returns the
 // replacement expression, or nil when the call must stay.
 inline_try_call :: proc(c: ^Checker, call: ^checked.Expr, caller: int, budget: ^int) -> ^checked.Expr {
@@ -369,18 +507,40 @@ inline_try_call :: proc(c: ^Checker, call: ^checked.Expr, caller: int, budget: ^
 	if callee.is_init || callee.is_fini || callee.deferred_kind != .None || len(callee.returns) != 1 {
 		return nil
 	}
-	if len(callee.stmts) != 1 {
-		return nil
+	// Shape 1a: a single `return expr`; shape 1b: an if-return chain (which
+	// includes a body that is just one if/else with a return in both arms).
+	ret: ^checked.Stmt
+	if len(callee.stmts) == 1 {
+		s := callee.stmts[0]
+		if s != nil && s.kind == .Return && s.expr != nil && s.exprs == nil {
+			ret = s
+		}
 	}
-	ret := callee.stmts[0]
-	if ret == nil || ret.kind != .Return || ret.expr == nil || ret.exprs != nil {
-		return nil
-	}
-	if !inline_expr_self_contained(ret.expr, callee.param_count) {
-		return nil
-	}
-	if !inline_expr_valid(c.program, callee, ret.expr) {
-		return nil
+	is_chain := ret == nil
+	if is_chain {
+		// The folded ternary takes the callee's return type; require the call
+		// itself to have exactly that type so nothing downstream (which saw
+		// the call's type) changes.
+		if call.type != callee.returns[0].type {
+			return nil
+		}
+		chain_nodes := inline_chain_nodes(c, callee)
+		if chain_nodes < 0 {
+			return nil
+		}
+		if chain_nodes > INLINE_FORCE_MAX_NODES {
+			return nil
+		}
+		if !callee.force_inline && chain_nodes > INLINE_AUTO_CHAIN_MAX_NODES {
+			return nil
+		}
+	} else {
+		if !inline_expr_self_contained(ret.expr, callee.param_count) {
+			return nil
+		}
+		if !inline_expr_valid(c.program, callee, ret.expr) {
+			return nil
+		}
 	}
 	if call.args == nil || len(call.args) < callee.param_count {
 		return nil
@@ -403,7 +563,11 @@ inline_try_call :: proc(c: ^Checker, call: ^checked.Expr, caller: int, budget: ^
 			return nil
 		}
 	}
-	nodes := inline_expr_nodes(ret.expr)
+	if is_chain {
+		budget^ -= 1
+		return inline_chain_build(c, callee, call.args[:callee.param_count])
+	}
+	nodes := inline_expr_nodes(callee.stmts[0].expr)
 	if nodes > INLINE_FORCE_MAX_NODES {
 		return nil
 	}
@@ -411,7 +575,7 @@ inline_try_call :: proc(c: ^Checker, call: ^checked.Expr, caller: int, budget: ^
 		return nil
 	}
 	budget^ -= 1
-	return inline_subst_expr(c, ret.expr, call.args[:callee.param_count], callee.param_count)
+	return inline_subst_expr(c, callee.stmts[0].expr, call.args[:callee.param_count], callee.param_count)
 }
 
 inline_walk_expr :: proc(c: ^Checker, e: ^checked.Expr, caller: int, budget: ^int) -> ^checked.Expr #no_bounds_check {
