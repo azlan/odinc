@@ -18694,6 +18694,24 @@ try_pattern_call :: proc(c: ^Checker, e: ^ast.Expr) -> (int, bool) {
 		ok_lr := true
 		for a, ai in e.args {
 			ce := check_expr(c, a, false)
+			if ce == nil && a.kind == .Spread && a.left != nil {
+				// A spread argument (`..args`) expands into the variadic
+				// parameter: the matcher only needs its element type, so the
+				// operand is checked speculatively.
+				saved_sp := len(c.diags.items)
+				inner := check_expr(c, a.left, false)
+				resize(&c.diags.items, saved_sp)
+				if inner != nil && inner.type != types.INVALID {
+					ik := types.kind_of(&c.program.types, inner.type)
+					if ik == .Slice || ik == .Dynamic || ik == .Array {
+						ce = new_expr(c)
+						ce.kind = .Local
+						ce.local = -1
+						ce.type = types.elem_of(&c.program.types, inner.type)
+						ce.pos = a.pos
+					}
+				}
+			}
 			if ce == nil {
 				ok_lr = false
 				break
@@ -18760,7 +18778,7 @@ resolve_stored_template_call :: proc(c: ^Checker, e: ^ast.Expr, args: []^checked
 		}
 	}
 	for a in e.args {
-		if a == nil || a.kind == .Spread {
+		if a == nil {
 			return -1, false
 		}
 	}
@@ -18987,18 +19005,23 @@ match_pattern :: proc(c: ^Checker, nodes: []types.Pat_Node, ni_enc: u32, arg: ty
 		}
 		return match_pattern(c, nodes, n.child, types.elem_of(tt, arg), bounds)
 	case .Map:
-		if types.kind_of(tt, arg) != .Map {
+		// A distinct map (`Object :: distinct map[string]Value`): element
+		// accessors of the distinct itself return its base, so strip first.
+		arg_m := strip_distinct_id(tt, arg)
+		if types.kind_of(tt, arg_m) != .Map {
 			return false
 		}
-		if !match_pattern(c, nodes, n.child, types.info_of(tt, arg).key_elem, bounds) {
+		mi := types.info_of(tt, arg_m)
+		if !match_pattern(c, nodes, n.child, mi.key_elem, bounds) {
 			return false
 		}
-		return match_pattern(c, nodes, n.child2, types.elem_of(tt, arg), bounds)
+		return match_pattern(c, nodes, n.child2, mi.elem, bounds)
 	case .Bit_Set:
-		if types.kind_of(tt, arg) != .Bit_Set {
+		arg_b := strip_distinct_id(tt, arg)
+		if types.kind_of(tt, arg_b) != .Bit_Set {
 			return false
 		}
-		return match_pattern(c, nodes, n.child, types.bitset_elem(tt, arg), bounds)
+		return match_pattern(c, nodes, n.child, types.bitset_elem(tt, arg_b), bounds)
 	}
 	return false
 }
@@ -40071,7 +40094,17 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 					is_conversion = true
 				}
 			}
-			if is_conversion {
+			if is_conversion && len(e.args) != 1 && callee_index < 0 {
+				// The conversion cannot be valid (it takes exactly one
+				// argument): the call may instead be a generic procedure of a
+				// pruned package registered under the same base name. Only
+				// this failing shape is retried, so a valid conversion is
+				// never pre-empted.
+				if pi_pc, ok_pc := try_pattern_call(c, e); ok_pc {
+					callee_index = pi_pc
+				}
+			}
+			if is_conversion && callee_index < 0 {
 				if len(e.args) != 1 {
 					diag.add(c.diags, e.pos, "'%s' conversion expects exactly 1 argument, got %d", e.name, len(e.args))
 					return nil

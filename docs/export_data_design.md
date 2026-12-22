@@ -1783,3 +1783,26 @@ What remains to reach zero retry:
 
 State: retry count 1, 4 attempt diagnostics. Suites: sema 57/57, types 22/22,
 x64 141/141, export_diff OK.
+
+### Distinct map constraints and spread arguments (thirteenth round)
+
+- `map_entry` x2: the synthesis bug was in the pattern matcher, not the poly
+  order. For a distinct map type (`Object :: distinct map[string]Value`) the
+  table's element accessors on the distinct itself return its base, so the map
+  pattern's value poly (`$V`) was bound to the whole map type and the
+  synthesized returns came out as `^map[string]Value` instead of `^Value`. The
+  Map (and Bit_Set) pattern nodes now strip the distinct before reading
+  `key_elem`/`elem`/`bitset_elem`. With that, the guarded conversion-site hook
+  (only when the resolved conversion fails on argument count) resolves both
+  calls: 4 -> 2 attempt diagnostics.
+- `non_zero_append_elems`: the blocker was a spread argument (`..args`), which
+  the resolver rejected outright. The speculative check now checks the spread
+  operand and hands its element type to the matcher. The call still fails, but
+  only later: the pattern is reached (the template is in the map) and the match
+  does not complete its bounds; further instrumentation is needed to say which
+  node fails.
+
+State: 2 attempt diagnostics (`non_zero_append_elems`, the `Clear` mismatch),
+retry count 1. The pruned+retry OLS binary is byte-identical to the
+cache-enabled unpruned reference (`sha256 cd33204d...`) and runs. `sema`
+57/57, `types` 22/22, `x64` 141/141, `export_diff` OK.
