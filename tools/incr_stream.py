@@ -148,6 +148,11 @@ WORKLOADS = {
             {"name": "import_alias_use", "kind": "import",
              "ops": [("hello.odin", 'import "core:fmt"', 'import "core:fmt"\nimport s "core:fmt"'),
                      ("hello.odin", 'fmt.println(strings.to_upper("hello!"), total)', 's.println(strings.to_upper("hello!"), total)')]},
+            # A constant added and used: the declaration is spliced into the
+            # session and the body using it is re-checked in one request.
+            {"name": "const_add", "kind": "const",
+             "ops": [("hello.odin", "LIMIT :: 14", "LIMIT :: 14\nTAG :: \" tag\""),
+                     ("hello.odin", 's.println(strings.to_upper("hello!"), total)', 's.println(strings.to_upper("hello!"), total, TAG)')]},
             {"name": "revert", "kind": "revert", "ops": []},
         ],
     },

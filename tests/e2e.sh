@@ -21796,6 +21796,91 @@ else
 	fail=$((fail + 1))
 fi
 
+# 10d2b. Adding a constant to the main file is served from the live session:
+# the declaration is spliced into the session's AST and constant environment,
+# a body using it in the same request is re-checked against it, and the binary
+# matches a full build byte for byte. An unused addition is a pure emission
+# replay; an erroneous one still fails the build with the checker's
+# diagnostic; one used as a type is not resolvable from the session and falls
+# back to a full check that builds the right program.
+cat > "$INC_DIR/add_const.odin" <<'EOF'
+package main
+
+LIMIT :: 3
+
+main :: proc() -> int {
+	total := 0
+	for i in 0 ..< LIMIT {
+		total += i
+	}
+	return total
+}
+EOF
+addconst_full_matches() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/add_const.odin" -o "$INC_DIR/add_const_full" >/dev/null 2>&1 &&
+	cmp -s "$INC_DIR/add_const_prog" "$INC_DIR/add_const_full"
+}
+if inc_build build "$INC_DIR/add_const.odin" -o "$INC_DIR/add_const_prog" >"$TMP/inc10d2b2.out" 2>"$TMP/inc10d2b2.err" &&
+   inc_run_exit "$INC_DIR/add_const_prog" 3; then
+	addconst_ok=1
+	# A new constant used by a re-checked body.
+	sed -i 's/^LIMIT :: 3/LIMIT :: 3\nSTEP :: 2/' "$INC_DIR/add_const.odin"
+	sed -i 's/total += i$/total += i * STEP/' "$INC_DIR/add_const.odin"
+	if ! { inc_build build -show-timings "$INC_DIR/add_const.odin" -o "$INC_DIR/add_const_prog" >"$TMP/inc10d2b2b.out" 2>"$TMP/inc10d2b2b.err" &&
+	       inc_run_exit "$INC_DIR/add_const_prog" 6 &&
+	       grep -q "timings:   incremental" "$TMP/inc10d2b2b.err" &&
+	       ! grep -q "timings: sema" "$TMP/inc10d2b2b.err" &&
+	       addconst_full_matches; }; then
+		addconst_ok=0
+		cat "$TMP/inc10d2b2b.err" >&2
+	fi
+	# An unused addition replays every procedure.
+	sed -i 's/^STEP :: 2/STEP :: 2\nUNUSED :: 7/' "$INC_DIR/add_const.odin"
+	if [[ $addconst_ok == 1 ]] && ! { inc_build build -show-timings "$INC_DIR/add_const.odin" -o "$INC_DIR/add_const_prog" >"$TMP/inc10d2b2c.out" 2>"$TMP/inc10d2b2c.err" &&
+	       inc_run_exit "$INC_DIR/add_const_prog" 6 &&
+	       grep -q "incremental emit+link.*replayed, 0 emitted" "$TMP/inc10d2b2c.err" &&
+	       addconst_full_matches; }; then
+		addconst_ok=0
+		cat "$TMP/inc10d2b2c.err" >&2
+	fi
+	# A semantic error in the added constant still fails the build.
+	sed -i 's/^UNUSED :: 7/UNUSED :: 7\nBAD :: missing_name/' "$INC_DIR/add_const.odin"
+	if [[ $addconst_ok == 1 ]]; then
+		if inc_build build "$INC_DIR/add_const.odin" -o "$INC_DIR/add_const_prog" >"$TMP/inc10d2b2d.out" 2>"$TMP/inc10d2b2d.err"; then
+			echo "FAIL incremental_add_const_resumes: erroneous added constant was accepted" >&2
+			addconst_ok=0
+		elif ! grep -q "missing_name' is not a compile-time constant" "$TMP/inc10d2b2d.err"; then
+			addconst_ok=0
+			cat "$TMP/inc10d2b2d.err" >&2
+		fi
+	fi
+	sed -i '/^BAD :: missing_name$/d' "$INC_DIR/add_const.odin"
+	# A constant used as a type cannot be resolved from the session (the type
+	# alias is registered by the full declaration pass): the request falls
+	# back to a full check, which must build the right program.
+	sed -i 's/^UNUSED :: 7/UNUSED :: 7\nMyInt :: int/' "$INC_DIR/add_const.odin"
+	sed -i 's/total := 0/total := 0\n\tx: MyInt = 1/' "$INC_DIR/add_const.odin"
+	sed -i 's/return total/return total + int(x)/' "$INC_DIR/add_const.odin"
+	if ! { inc_build build -show-timings "$INC_DIR/add_const.odin" -o "$INC_DIR/add_const_prog" >"$TMP/inc10d2b2e.out" 2>"$TMP/inc10d2b2e.err" &&
+	       inc_run_exit "$INC_DIR/add_const_prog" 7 &&
+	       grep -q "timings: sema" "$TMP/inc10d2b2e.err" &&
+	       addconst_full_matches; }; then
+		addconst_ok=0
+		cat "$TMP/inc10d2b2e.err" >&2
+	fi
+	if [[ $addconst_ok == 1 ]]; then
+		echo "ok   incremental_add_const_resumes"
+		pass=$((pass + 1))
+	else
+		echo "FAIL incremental_add_const_resumes" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_add_const_resumes: initial build failed" >&2
+	cat "$TMP/inc10d2b2.err" >&2
+	fail=$((fail + 1))
+fi
+
 # 10d3. Adding an import to the main file is served from the live session when
 # the imported package is already part of the session's load: the flattened
 # AST gains no declarations, so the checked program is unchanged and emission

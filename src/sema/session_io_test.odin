@@ -439,3 +439,121 @@ test_session_delta_export_matches_full :: proc(t: ^testing.T) {
 		testing.expect_value(t, diff, 0)
 	}
 }
+
+// session_add_const splices one declaration into the session's AST and
+// constant environment: entries stay one per declaration in order, the name
+// index keeps tracking them across the insertion, and the new name resolves.
+// A constant that does not check or redeclares a name is refused.
+@(test)
+test_session_add_const :: proc(t: ^testing.T) {
+	BASE :: `package main
+
+LIMIT :: 4
+
+main :: proc() -> int {
+	return LIMIT
+}
+`
+	diags: diag.List
+	defer diag.destroy(&diags)
+	file: source.File
+	defer source.file_destroy(&file)
+	s: Session
+	if !check_text_session(&file, BASE, &diags, &s) {
+		testing.fail_now(t, "baseline check failed")
+	}
+	// Two additions, the second before every existing declaration: the entry
+	// indices and the name index must shift with each splice.
+	file2: source.File
+	defer source.file_destroy(&file2)
+	diags2: diag.List
+	defer diag.destroy(&diags2)
+	f2 := parse_text_ast(&file2, `package main
+
+LIMIT :: 4
+ADDED :: LIMIT + 1
+
+main :: proc() -> int {
+	return LIMIT
+}
+`, &diags2)
+	if f2 == nil {
+		testing.fail_now(t, "edit parse failed")
+	}
+	testing.expect(t, session_add_const(&s, 1, f2.consts[1]), "adding a constant at the end refused")
+	testing.expect_value(t, len(s.file.consts), 2)
+	testing.expect_value(t, s.const_env.entries[0].decl.name, "LIMIT")
+	testing.expect_value(t, s.const_env.entries[1].decl.name, "ADDED")
+	ai := find_const(&s.const_env, "ADDED")
+	testing.expect_value(t, ai, 1)
+	if ai >= 0 {
+		testing.expect_value(t, s.const_env.entries[ai].state, Const_State.Resolved)
+		testing.expect_value(t, s.const_env.entries[ai].value.int_value, 5)
+	}
+	testing.expect_value(t, find_const(&s.const_env, "LIMIT"), 0)
+
+	file3: source.File
+	defer source.file_destroy(&file3)
+	diags3: diag.List
+	defer diag.destroy(&diags3)
+	f3 := parse_text_ast(&file3, `package main
+
+ZERO :: 1
+LIMIT :: 4
+ADDED :: LIMIT + 1
+
+main :: proc() -> int {
+	return LIMIT
+}
+`, &diags3)
+	if f3 == nil {
+		testing.fail_now(t, "front edit parse failed")
+	}
+	testing.expect(t, session_add_const(&s, 0, f3.consts[0]), "adding a constant at the front refused")
+	testing.expect_value(t, len(s.file.consts), 3)
+	for &e, i in s.const_env.entries {
+		testing.expect_value(t, e.decl.name, s.file.consts[i].name)
+	}
+	testing.expect_value(t, find_const(&s.const_env, "ZERO"), 0)
+	testing.expect_value(t, find_const(&s.const_env, "LIMIT"), 1)
+	testing.expect_value(t, find_const(&s.const_env, "ADDED"), 2)
+
+	refuse :: proc(t: ^testing.T, base: string, edit: string, index: int, what: string) {
+		d: diag.List
+		defer diag.destroy(&d)
+		f: source.File
+		defer source.file_destroy(&f)
+		ss: Session
+		if !check_text_session(&f, base, &d, &ss) {
+			testing.fail_now(t, "refusal baseline check failed")
+		}
+		d2: diag.List
+		defer diag.destroy(&d2)
+		f2: source.File
+		defer source.file_destroy(&f2)
+		fa := parse_text_ast(&f2, edit, &d2)
+		if fa == nil {
+			testing.fail_now(t, "refusal edit parse failed")
+		}
+		testing.expect(t, !session_add_const(&ss, index, fa.consts[index]), what)
+	}
+	// An error in the declaration is refused (the full check reports it)...
+	refuse(t, BASE, `package main
+
+LIMIT :: 4
+BAD :: missing_name
+
+main :: proc() -> int {
+	return LIMIT
+}
+`, 1, "an erroneous constant was accepted")
+	// ... and so is a redeclaration.
+	refuse(t, BASE, `package main
+
+LIMIT :: 9
+
+main :: proc() -> int {
+	return LIMIT
+}
+`, 0, "a duplicate constant name was accepted")
+}

@@ -16,6 +16,7 @@ medians, private caches, `-show-timings`).
 | add/remove a plain proc, daemon | ~100 ms OLS (was a full rebuild, M8.231) |
 | add an import alias for a loaded package, daemon | ~39 ms bst, 89 ms OLS (was a full rebuild, M8.234) |
 | change a signature (small caller closure), daemon | ~27 ms hello, ~58 ms bst, ~413 ms OLS (was a full rebuild, M8.235) |
+| add a constant and use it, daemon | ~47 ms hello, ~60 ms bst, ~408 ms OLS (was a full rebuild, M8.236) |
 | cold build | ~1.1 s (was ~1.4-1.9) |
 | session import | 236 ms (was 595) |
 | link | 16 ms fresh / 2 ms daemon-patched |
@@ -637,6 +638,121 @@ the instantiation substitutions (`poly_names`, `poly_bounds`, ...); and the
 path-spelling fix keeps the request's spelling per request, so two clients
 spelling the same absolute entry differently can still disagree with the
 session's stored spelling.
+
+## M8.236 (tentative) - constant additions: a new top-level constant resumes
+
+Status: implemented for one added top-level constant whose name is new to the
+program and whose value the session can resolve. It is served by the live
+daemon; a fresh process retires the stored session entry at the pre-load gate
+exactly like a signature edit.
+
+### The gap
+
+A constant addition changes the declaration counts, so
+`incremental_apply_body_edits` rejected it (`counts_equal`, M8.231's table) and
+the build fell back to a full check. But a constant is not a program entry: its
+value is inlined where it is used and no checked procedure or global stores its
+index. The checked program is unchanged by the addition itself - only the
+constant environment has to learn the new name - and a body edited in the same
+request can then be re-checked against it.
+
+### Design
+
+- **Alignment** (`incremental_try_added_const`, the added-procedure shape over
+  `hash_const_decl` fingerprints): exactly one new declaration may be
+  unmatched, every old one must match exactly once (so a simultaneous
+  constant value edit is not this path), and the file skeleton with the added
+  declaration put back must equal the session's - every other declaration and
+  constant value is unchanged.
+- **Guards**: no `when` condition (it selects declarations at load time), not
+  poly nested (generic body), and no `#load` in the expression or type (the
+  flattened load fingerprint is cached).
+- **The splice** (`sema.session_add_const`): the declaration is inserted into
+  the flattened AST at its source position (the main file's constants are the
+  prefix). The constant environment's entries stay one per declaration in
+  declaration order: the new entry is inserted and every entry is re-pointed at
+  its declaration's new slot; the name index's stored entry indices shift and
+  the new name is registered in its sorted position (an imported package may
+  declare the same name); the pointers nested `when` groups and overrides keep
+  into the declaration array are re-mapped; and the array-length pre-pass runs
+  so the name also works in type positions (`[N]int`).
+- **The name must be free** (`session_const_name_free`): no procedure,
+  constant, global, type, import alias (explicit or derived from the path), or
+  overload group may share it. A redeclaration is an error in a full build,
+  and a shadow would change how existing names resolve.
+- **Eager resolution**: the new declaration is resolved immediately, like a
+  full check's constant validation. A lazy entry would let an erroneous
+  constant be accepted when nothing references it; a failed evaluation falls
+  back so the full check reports the diagnostics.
+- **The body-edit path continues**: a body edited in the same request is
+  re-checked against the new constant. A post-re-check guard refuses if the
+  check appended a procedure, type, global, template, instantiation or group -
+  a fresh check would not have the extra entries.
+
+### What resumes and what still falls back
+
+| action | result |
+| --- | --- |
+| add a constant, unused | resumes (pure emission replay) |
+| add a constant and use it in an edited body | resumes |
+| add a constant and use it in a type position | resumes |
+| constant that does not check | falls back (the full check reports it) |
+| constant used as a type alias | falls back (the alias is registered by the full declaration pass) |
+| `when`-guarded or poly-nested constant | falls back |
+| `#load` in the constant | falls back |
+| simultaneous other edit (second constant, proc, global, import, type) | falls back |
+| name colliding with another declaration | falls back |
+| test mode | resumes (verified by a manual `odinc test` stream) |
+| fresh process (on-disk session resume) | falls back (the pre-load gate hashes declaration counts and values, so the entry is retired before it is loaded - same as a signature edit) |
+
+### Measurements
+
+`tools/incr_stream.py` (a new `const_add` step for hello: add `TAG :: " tag"`
+and use it in a re-checked body; bst's existing `const_edit` already adds
+`INORDER_SEP` and uses it), 5 interleaved rounds, medians, the two binaries are
+this tree and the same tree at its base commit:
+
+| step | hello before | hello after | bst before | bst after |
+| --- | ---: | ---: | ---: | ---: |
+| const addition | 276.7 | **46.6** | 295.9 | **60.0** |
+| body edit (reference) | 37.1 | 37.5 | 67.1 | 65.9 |
+
+The addition is served with a full emission (the re-checked body's string data
+changes rodata, which the partial replay refuses), so the served cost is the
+re-check plus the full emit; an unused addition replays every procedure.
+
+OLS (`src/main.odin -file`, a private cache, a daemon seeded per round; add
+`STREAM_TAG :: " tag"` and use it in the `log.error` of `run`; 5 interleaved
+rounds, medians of `-show-timings` total):
+
+| step | before ms | after ms |
+| --- | ---: | ---: |
+| seed (cold build) | 1439.2 | 1466.1 |
+| body edit (reference) | 417.0 | 418.2 |
+| constant addition | 1041.2 (full check) | **407.7** (daemon) |
+| constant value edit | 417.9 | 399.3 |
+| global addition (still a fallback) | 1035.5 | 1044.0 |
+
+The served OLS request is ~408 ms, essentially the emission floor of any
+served OLS request (~377 ms emit+link in a manual run): the added constant
+drops the emission cache identity, so the request re-lays the module out and
+its binary is byte-identical to a daemon-off reference build.
+
+### Verification
+
+- E2E (`tests/e2e.sh`): `incremental_add_const_resumes` - a constant added and
+  used by a re-checked body is served by the daemon (no `sema` line) and the
+  binary matches a `ODINC_NO_CACHE=1` build byte for byte; an unused addition
+  replays every procedure; an erroneous constant still fails the build with
+  the checker's diagnostic; a constant used as a type falls back to the full
+  check and still builds the right program.
+- Unit (`src/sema`): `test_session_add_const` - additions at the end and at
+  the front keep entries and the name index aligned, resolve the new name and
+  leave existing lookups correct; an erroneous constant and a redeclaration are
+  refused.
+- `tools/incr_stream.py` (hello, bst) and the OLS stream, 5 interleaved
+  rounds, medians.
+- Full e2e suite.
 
 ## Guards for every step
 
