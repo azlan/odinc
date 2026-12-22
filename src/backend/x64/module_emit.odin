@@ -6918,6 +6918,23 @@ emit_int_alu_norm_src :: proc(p: ^Proc_Builder, extension: u8, kind: types.Kind,
 	}
 }
 
+// emit_int_alu_mem is emit_int_alu_norm_src with the source read straight from
+// a frame slot: the ALU's r, r/m form combines RAX with [base + disp], so no
+// register is loaded (and none needs to be proven dead).
+@(private)
+emit_int_alu_mem :: proc(p: ^Proc_Builder, extension: u8, kind: types.Kind, base: Reg, disp: i32) {
+	e := &p.m.e
+	opcode := u8(0x03) | (extension << 3)
+	if kind == .U32 {
+		emit_mem_op(e, opcode, .RAX, base, disp, false)
+		return
+	}
+	emit_mem_op(e, opcode, .RAX, base, disp, true)
+	if is_int_scalar_kind(kind) {
+		emit_normalize_rax(e, kind)
+	}
+}
+
 @(private)
 emit_compound_op :: proc(p: ^Proc_Builder, op: checked.Assign_Op, kind: types.Kind) {
 	e := &p.m.e
@@ -19025,6 +19042,45 @@ index_operand_ok :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (elem_size: i
 	return types.size_of(tt, info.elem), true
 }
 
+// simple_slot_operand resolves a simple leaf whose value sits in a plain frame
+// slot and whose load is a plain 32/64-bit move (no movzx/movsx/normalize), so
+// an ALU or compare can read it as a memory operand instead of loading it into
+// a register first. `wide` is the width of that load (64-bit unless the value
+// is a u32).
+@(private)
+simple_slot_operand :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (disp: i32, wide: bool, ok: bool) {
+	if expr == nil {
+		return 0, false, false
+	}
+	tt := &p.m.program.types
+	kind := types.kind_of(tt, expr.type)
+	if is_aggregate_type(p, expr.type) || kind == .Bit_Set || kind == .I128 || kind == .U128 || is_float_kind(kind) {
+		return 0, false, false
+	}
+	if effective_endian(tt, expr.type) == 2 {
+		return 0, false, false
+	}
+	#partial switch kind {
+	case .Bool, .U8, .I8, .U16, .I16, .I32, .F16:
+		// The leaf path loads these with an extension or normalization that a
+		// plain memory operand would not reproduce.
+		return 0, false, false
+	case .U32:
+		wide = false
+	case:
+		wide = true
+	}
+	#partial switch expr.kind {
+	case .Local:
+		return local_disp_of(p, expr.local), wide, true
+	case .Field:
+		if d, fok := local_field_disp(p, expr); fok {
+			return d, wide, true
+		}
+	}
+	return 0, false, false
+}
+
 // emit_simple_operand_to_reg evaluates a leaf operand (a literal or a scalar
 // local) directly into `dst`, without touching RAX or the machine stack, so a
 // binary operation can read its right operand without push/evaluate/pop.
@@ -21967,7 +22023,48 @@ case .Complex_Construct:
 			emit_expr(p, expr.left)
 			// The right operand ends up in `rhs` (RCX by default).
 			rhs := Reg.RCX
-			if !emit_simple_operand_to_reg(p, expr.right, .RCX) {
+			// A plain slot operand for the ALU/compare is read as a memory
+			// operand instead: no register load at all. Excluded where the
+			// value is needed in RCX itself (shifts, division) or where the
+			// comparison path transforms the operands (bit sets, booleans).
+			rhs_mem: i32 = 0
+			rhs_is_mem := false
+			{
+				mem_op := false
+				#partial switch expr.binary_op {
+				case .Add, .Sub, .And, .Or, .Xor, .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+					mem_op = true
+				}
+				if left_kind == .Bit_Set {
+					mem_op = false
+				}
+				if mem_op && (expr.binary_op == .Eq || expr.binary_op == .Ne) && bool_like_type(&p.m.program.types, expr.left.type) {
+					mem_op = false
+				}
+				if mem_op && expr.binary_op == .Sub && (left_kind == .Pointer || left_kind == .Multi_Pointer) && expr.left.type == expr.right.type {
+					// Element distance: the pointer difference divides by
+					// the element size, which needs the value in a register.
+					mem_op = false
+				}
+				if mem_op {
+					if d, w, ok := simple_slot_operand(p, expr.right); ok {
+						is_cmp := false
+						#partial switch expr.binary_op {
+						case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+							is_cmp = true
+						}
+						// A 64-bit compare reads the whole slot; a 32-bit
+						// leaf load would have zero-extended first.
+						if !is_cmp || w {
+							rhs_mem = d
+							rhs_is_mem = true
+						}
+					}
+				}
+			}
+			if rhs_is_mem {
+				// nothing to load
+			} else if !emit_simple_operand_to_reg(p, expr.right, .RCX) {
 				if p.m.backend == .Direct && p.stage_depth == 0 && p.rbx_save_offset > 0 && !expr_can_clobber_stage(p, expr.right) {
 					// Stage the left value in RBX: it survives the right
 					// operand's evaluation (callee-saved, pushes/pops itself
@@ -22014,6 +22111,8 @@ case .Complex_Construct:
 			case .Add:
 				if left_kind == .Bit_Set {
 					or_r64_r64(e, .RAX, rhs)
+				} else if rhs_is_mem {
+					emit_int_alu_mem(p, 0, left_kind, .RBP, rhs_mem)
 				} else {
 					emit_int_alu_norm_src(p, 0, left_kind, rhs)
 				}
@@ -22031,6 +22130,8 @@ case .Complex_Construct:
 						cqo(e)
 						idiv_r64(e, .R8)
 					}
+				} else if rhs_is_mem {
+					emit_int_alu_mem(p, 5, left_kind, .RBP, rhs_mem)
 				} else {
 					emit_int_alu_norm(p, 5, left_kind)
 				}
@@ -22115,15 +22216,27 @@ case .Complex_Construct:
 				}
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .And:
-				emit_int_alu_norm_src(p, 4, left_kind, rhs)
+				if rhs_is_mem {
+					emit_int_alu_mem(p, 4, left_kind, .RBP, rhs_mem)
+				} else {
+					emit_int_alu_norm_src(p, 4, left_kind, rhs)
+				}
 			case .AndNot:
 				not_r64(e, rhs)
 				and_r64_r64(e, .RAX, rhs)
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Or:
-				emit_int_alu_norm_src(p, 1, left_kind, rhs)
+				if rhs_is_mem {
+					emit_int_alu_mem(p, 1, left_kind, .RBP, rhs_mem)
+				} else {
+					emit_int_alu_norm_src(p, 1, left_kind, rhs)
+				}
 			case .Xor:
-				emit_int_alu_norm_src(p, 6, left_kind, rhs)
+				if rhs_is_mem {
+					emit_int_alu_mem(p, 6, left_kind, .RBP, rhs_mem)
+				} else {
+					emit_int_alu_norm_src(p, 6, left_kind, rhs)
+				}
 			case .Shl:
 				emit_shift_checked(p, left_kind, true)
 				if is_int_scalar_kind(left_kind) && left_kind != .U32 { emit_normalize_rax(e, left_kind) }
@@ -22150,7 +22263,11 @@ case .Complex_Construct:
 						mov_r64_r64(e, .RCX, .R11)
 					}
 				}
-				cmp_r64_r64(e, .RAX, .RCX)
+				if rhs_is_mem {
+					emit_mem_op(e, 0x3B, .RAX, .RBP, rhs_mem, true)
+				} else {
+					cmp_r64_r64(e, .RAX, .RCX)
+				}
 				cond: Condition
 				#partial switch expr.binary_op {
 				case .Eq: cond = .E
