@@ -3580,12 +3580,12 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	layout := classify_arguments(tt, ret_type, callee_multi && !foreign_multi, arg_types, callee_has_context, callee_is_foreign, foreign_multi && foreign_layout.uses_memory)
 	defer delete(layout.locations)
 	// Scalar GP arguments are staged with push/pop instead of frame temps:
-	// `push rax` is one byte where a temp costs a store plus a reload, and the
-	// pops restore RSP before the call. Unavailable when the callee also gets
-	// stack-passed arguments (the pops and the outgoing area would collide),
-	// when the callee's staged inputs are kept for a deferred call, and when
-	// an argument can move RSP (#alloca).
-	push_stage := layout.stack_bytes == 0
+	// `push rax` is one byte where a temp costs a store plus a reload. When
+	// the callee also gets stack-passed arguments, the area is placed before
+	// the pops (see below), since the placement's scratch registers overlap
+	// the argument registers. Unavailable when the callee's staged inputs are
+	// kept for a deferred call, and when an argument can move RSP (#alloca).
+	push_stage := true
 	if push_stage && callee_proc != nil {
 		if callee_proc.deferred_kind != .None || callee_proc.is_asm {
 			push_stage = false
@@ -3824,13 +3824,16 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		}
 	}
 	// Pop the register arguments staged above, in reverse, into their
-	// registers (restores RSP before any outgoing-area arithmetic).
-	for k := len(pushed_regs) - 1; k >= 0; k -= 1 {
-		pop_reg(p, pushed_regs[k])
-	}
-	for s in simple_args {
-		if !emit_simple_operand_to_reg(p, s.expr, s.reg) {
-			assert(false, "simple operand became unsupported")
+	// registers (restores RSP before any outgoing-area arithmetic). With a
+	// late pop they are popped after the stack area is placed (see below).
+	if layout.stack_bytes == 0 {
+		for k := len(pushed_regs) - 1; k >= 0; k -= 1 {
+			pop_reg(p, pushed_regs[k])
+		}
+		for s in simple_args {
+			if !emit_simple_operand_to_reg(p, s.expr, s.reg) {
+				assert(false, "simple operand became unsupported")
+			}
 		}
 	}
 
@@ -3852,9 +3855,26 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	if !is_indirect && callee_proc != nil && (callee_proc.deferred_kind == .In || callee_proc.deferred_kind == .In_By_Ptr) {
 		append_deferred_input_call(p, callee_proc, stage_offsets[:])
 	}
-	pre_area, total_stack := outgoing_pre_reserved(p, layout.stack_bytes)
+	// A call whose register arguments are staged on the machine stack places
+	// its stack area before the pops: the placement's scratch registers
+	// (RSI/RDI/RCX for rep copies, R8/RAX otherwise) overlap the argument
+	// registers, and the staged words are safe in memory until popped. The
+	// area sits one reservation below the staged words and the call's single
+	// add reclaims both.
+	pushed_bytes := 8 * len(pushed_regs)
+	late_pop := pushed_bytes > 0 && layout.stack_bytes > 0
+	pre_area := false
+	total_stack := layout.stack_bytes
+	if late_pop {
+		if (p.stack_depth + total_stack) % 16 != 0 {
+			total_stack += 8
+		}
+	} else {
+		pre_area, total_stack = outgoing_pre_reserved(p, layout.stack_bytes)
+	}
 	prev_filling := p.out_filling
 	p.out_filling = pre_area
+	area_off: i32 = -i32(total_stack) if late_pop else 0
 
 	// Place stack-passed arguments starting at [rsp].
 	for loc, i in layout.locations {
@@ -3872,10 +3892,10 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 				} else {
 					emit_endian_mem_swap(p, args[i].type)
 				}
-				mov_m64_r64(e, .RSP, i32(loc.stack_offset), .RAX)
-				mov_m64_r64(e, .RSP, i32(loc.stack_offset) + 8, .RDX)
+				mov_m64_r64(e, .RSP, i32(loc.stack_offset) + area_off, .RAX)
+				mov_m64_r64(e, .RSP, i32(loc.stack_offset) + area_off + 8, .RDX)
 			} else {
-				emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), 16)
+				emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset) + area_off, 16)
 			}
 		} else if arg_kind == .Bit_Set && types.size_of(tt, args[i].type) <= 16 && bitset_be_elem_size(tt, args[i].type) != 0 {
 			// One-word BE set: the stack slot holds the memory image, like
@@ -3885,13 +3905,26 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			if types.size_of(tt, args[i].type) > 8 {
 				mov_r64_m64(e, .RDX, .RBP, src_disp + 8)
 			}
-			emit_store_bitset_to_mem(p, args[i].type, .RSP, i32(loc.stack_offset))
+			emit_store_bitset_to_mem(p, args[i].type, .RSP, i32(loc.stack_offset) + area_off)
 		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Map || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 || arg_kind == .Soa || arg_kind == .Matrix || arg_kind == .Bit_Set {
-			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), loc.size)
+			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset) + area_off, loc.size)
 		} else {
 			mov_r64_m64(e, .RAX, .RBP, src_disp)
 			emit_endian_mem_swap(p, args[i].type)
-			mov_m64_r64(e, .RSP, i32(loc.stack_offset), .RAX)
+			mov_m64_r64(e, .RSP, i32(loc.stack_offset) + area_off, .RAX)
+		}
+	}
+	if layout.stack_bytes > 0 {
+		for k := len(pushed_regs) - 1; k >= 0; k -= 1 {
+			pop_reg(p, pushed_regs[k])
+		}
+	}
+	if late_pop {
+		sub_r64_imm32(e, .RSP, u32(total_stack + pushed_bytes))
+	}
+	for s in simple_args {
+		if !emit_simple_operand_to_reg(p, s.expr, s.reg) {
+			assert(false, "simple operand became unsupported")
 		}
 	}
 
@@ -4012,7 +4045,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		}
 	}
 	if total_stack > 0 && !pre_area {
-		add_r64_imm32(e, .RSP, u32(total_stack))
+		add_r64_imm32(e, .RSP, u32(total_stack + (pushed_bytes if late_pop else 0)))
 	}
 	p.out_filling = prev_filling
 
