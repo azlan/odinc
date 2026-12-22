@@ -1164,3 +1164,139 @@ flipping the default is not justified by this suite.
 - The arena fixes were found by a temporary emission-time invariant check
   (a wide access must fit in one live arena slot) plus bisecting the
   official compress chunks; both are covered by the compress suite now.
+
+## M8.216 (tentative) direct-emitter round 3: branch-shaped conditions, store paths, SIB leaves
+
+Baseline on the current tree reproduces the M8.208 snapshot: the 16 chunk
+binaries measure **oracle 2952.9 G vs odinc 4007.6 G = 1.36x** instructions:u.
+Chunk 11 (the LZMA match finder) is still the worst single chunk at 226.5 G vs
+125.4 G = 1.81x, and its profile is `mf_skip` 21%, `mf_get_matches` 17%,
+`lit_encode` 15%, `rc_literal` 6.4%, `re_bit_local` 5.4%. At the end of the
+round the suite is **oracle 3010.1 G vs odinc 3513.6 G = 1.17x** (median of
+three runs). All fixes below are in the direct emitter
+(`src/backend/x64/module_emit.odin` + `encoder.odin`); no language or stdlib
+change.
+
+### What changed
+
+1. **`&&` / `||` conditions lower as short-circuit branches.** `if`, `for`,
+   `assert` and ternary conditions went through `emit_expr`, which
+   materialized every operand of a compound condition as a 0/1 bool
+   (`setcc` + `movzx`) and tested it again - for the operand tests *and* the
+   merged value. `emit_cond_branch` recurses over `LAnd`/`LOr` and branches
+   each leaf comparison on its flags, so a compound condition costs one
+   compare and one `jcc` per operand and materializes nothing.
+2. **Dead bounds compares.** In a `#no_bounds_check` procedure the bounds
+   check has no failure path, so jump relaxation already dropped its `jcc`
+   but the `cmp` stayed: one dead compare before every indexed access in
+   unchecked code (LZMA's whole hot path). The check is now not emitted at
+   all, and a slice index in unchecked code no longer loads the length.
+3. **32-bit ALU forms for u32.** `add/sub/and/or/xor/mul` on u32 use the
+   32-bit form: it zero-extends into the full register, which *is* the
+   canonical u32 form, so the trailing `mov eax, eax` disappears (binary ops
+   and compound assignments, via `emit_int_alu_norm`).
+4. **Store paths.** A leaf RHS store (`lvalue = leaf`) keeps the address in
+   R8 (`mov [r8], rcx`) instead of staging it through an arena temp; for a
+   direct field chain the accumulated offset becomes the store
+   displacement (`mov [rax+off], rcx`). A compound field assign
+   (`p.f op= x`) addresses the field the same way, and a literal RHS is one
+   memory-immediate ALU op (`add dword [rax+off], imm`). A compound local
+   with a literal RHS is one `op dword [rbp-d], imm`.
+5. **Leaf operands** (the right side of a binary op, evaluated without RAX
+   or the machine stack) now also cover `p.field` through a scalar pointer
+   local, `literal + leaf`, indexed loads `p[i]` (base in the destination,
+   index in R11, one SIB load - `emit_load_sib` in the encoder), and
+   int-to-int conversions whose target form is already implied.
+6. **Field addressing folds.** Field offsets are materialized with `lea`
+   instead of `add`, so the existing address peephole folds them into the
+   following load's displacement (`mov r32, [rax+off]`), and `a[0]` in
+   unchecked code skips the index materialization and the scaled add.
+7. **Smaller wins:** unsigned literal loads skip their (no-op)
+   normalization; conversion fixups are range-aware
+   (`conversion_needs_normalize`); zero fills of small temps use dword/word
+   stores instead of one byte store per leftover byte; a commutative binary
+   op pops its left operand straight into RCX instead of moving the right
+   one there.
+
+### Evidence: chunk 11 through the round
+
+Cumulative checkpoints, `perf stat -e instructions:u`, same chunk source,
+output byte-identical to the oracle at every step:
+
+| step | G | vs previous |
+| --- | ---: | ---: |
+| baseline (main cacf4dc5) | 226.5 | - |
+| dead bounds compare, field lea fold, literal ext, ptr.field leaf | 216.8 | -4.3% |
+| u32 ALU forms, memory-immediate compound | 203.7 | -6.0% |
+| `&&`/`||` branch lowering | 193.0 | -5.3% |
+| conversion fixups, literal+leaf, a[0] | 187.3 | -3.0% |
+| leaf RHS stores | 185.5 | -1.0% |
+| indexed loads as leaves | 179.1 | -3.5% |
+| word-wide zero fills, commutative staging | 172.0 | -3.9% |
+| compound field assigns | 170.7 | -0.8% |
+| slice length skip, conversion leaf | 167.7 | -1.8% |
+
+### Evidence: instructions per compress chunk
+
+`perf stat -e instructions:u`, median of three runs per binary (the suite
+draws random inputs, so single runs carry up to tens of percent of noise on
+the small chunks; the median is the stable arbiter). All 16 outputs are
+byte-identical to the oracle's.
+
+| chunk | oracle | odinc | odinc / oracle |
+| --- | ---: | ---: | ---: |
+| 1/16 | 139.0 | 151.1 | 1.09x |
+| 2/16 | 24.9 | 33.5 | 1.34x |
+| 3/16 | 149.8 | 160.8 | 1.07x |
+| 4/16 | 384.3 | 489.0 | 1.27x |
+| 5/16 | 257.6 | 336.7 | 1.31x |
+| 6/16 | 157.0 | 178.6 | 1.14x |
+| 7/16 | 173.2 | 236.9 | 1.37x |
+| 8/16 | 434.0 | 391.6 | 0.90x |
+| 9/16 | 185.2 | 222.8 | 1.20x |
+| 10/16 | 67.1 | 62.2 | 0.93x |
+| 11/16 | 125.4 | 167.7 | 1.34x |
+| 12/16 | 66.7 | 73.2 | 1.10x |
+| 13/16 | 56.6 | 79.7 | 1.41x |
+| 14/16 | 383.1 | 435.4 | 1.14x |
+| 15/16 | 190.0 | 234.7 | 1.24x |
+| 16/16 | 216.2 | 259.7 | 1.20x |
+| total | 3010.1 | 3513.6 | 1.17x |
+
+The worst chunk is now 13 at 1.41x (bzip2/inflate/IO mix) instead of chunk 11
+at 1.81x; chunk 11 itself is 1.34x. Chunks 8 and 10 are already faster than
+the oracle.
+
+### Deterministic benchmarks
+
+The round-2 mixed benchmark (indexed slice loops, byte scans, a histogram,
+copy loops, the bzip2 MTF shift loop and eight bzip2 round trips of a fixed
+LCG-filled 64 KiB buffer) measures **4,637,142,038 -> 4,008,927,610
+instructions (-13.5%)**, repeatable to the instruction; the MTF loop alone
+goes **553,719,119 -> 477,222,263 (-13.8%)**.
+
+### Correctness
+
+- All 16 compress chunks produce byte-identical output to the oracle's
+  (`tools/official_chunks.sh --chunks 16 --jobs 2`, run at the end of the
+  round and at intermediate commits; chunk 11's output was also compared
+  after every individual step).
+- `tests/e2e.sh` passes in full at the end of the round (all e2e cases plus
+  the incremental, emission-replay, build-interface and daemon-session
+  sections).
+- `src/backend/x64` (136 tests) and `src/ir` (54 tests) pass under
+  ODINC_BIN after every commit.
+- Focused differential programs (narrow-width compound assignment on every
+  integer width, stores through pointer fields / nested fields / slice,
+  array, dynamic and pointer indexes) exit identically to the oracle's
+  build.
+- The field-offset shortcut for `p.a.b` is only valid while every chain
+  segment nests in struct values; a pointer field's value is the pointee
+  address, not an offset from the parent. The first version missed that and
+  chunk 11 looped on a corrupted pointer field - both the store path and
+  the `p.field` leaf now check it.
+- Note for future suite runs: a cached build can differ from a no-cache
+  build (pre-existing), and a stale entry in the shared default cache made
+  an SSA differential test fail once and produced one bad cached binary;
+  both disappear with `ODINC_NO_CACHE=1` or a fresh cache dir, so run the
+  suites the way `tests/run.sh` does (it exports `ODINC_NO_CACHE=1`).
