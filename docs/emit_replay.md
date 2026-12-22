@@ -36,8 +36,9 @@ the prerequisite for persisting the check half (section 8).
 The daemon's in-memory replay state is `x64.Emit_Cache`: the previous module's
 text/rodata/data, per-procedure ranges (text span, fixup spans, data
 contributions), every fixup list (calls, proc values, bounds, type info, map
-info/cells), relocations, memoized helper offsets, the type-info region, global
-and TLS layout. `emit_cache_export`/`emit_cache_import`
+info/cells, deferred deep-equality cut-overs), relocations, memoized helper
+offsets, the type-info region, global and TLS layout.
+`emit_cache_export`/`emit_cache_import`
 (`src/backend/x64/emit_cache_io.odin`) serialize exactly that state, plus:
 
 - the procedure name list (index-aligned with the program),
@@ -102,11 +103,13 @@ byte is replayed:
    whose current content hash differs from the stored one. Everything else is
    replayed; the changed ones are re-emitted, and the replay itself refuses
    (falling back to a full emission) if a changed procedure moves `.data` or
-   `.rodata`, if reachability changed, or if a helper target cannot be remapped.
+   `.rodata`, if reachability changed, or if a cached helper target cannot be
+   remapped to a replayed procedure.
 6. **Pure replay (no changed procedure)**: every reachable procedure must have
    a valid cached range, and the cached module is returned verbatim - shared
-   helper code included (section 5.1). A non-empty changed list still requires
-   a helper-free previous emission.
+   helper code included (section 5.1). A non-empty changed list replays the
+   unchanged procedures too, reusing cached helper state only where the text
+   it points into is replayed byte for byte (section 5.2).
 
 Even when all checks pass, the replay only produces the same bytes the emitter
 would: the e2e test compares the replayed binary with a full build byte for
@@ -137,16 +140,44 @@ This used to be refused outright (`helpers_empty`), which made replay
 impossible for any real program that uses maps - OLS never replayed a byte,
 even for a build with no source change at all.
 
-A *partial* replay (some procedures changed) still requires a helper-free
-previous emission: a changed procedure could need a helper whose code or data
-would be duplicated or shifted, and the replay cannot reproduce that layout.
-
 A pure replay also skips the entry save: the on-disk entry already holds this
 module, so the export and write would be wasted (~25-80 ms).
 
+### 5.2 Partial replay over shared helper code
+
+A partial replay (some procedures changed) re-emits the changed procedures and
+replays the rest. Shared helper state (hasher/equality offsets, map info and
+cell offsets, the hash-bytes/cstring bases) is reused only where the text it
+points into is replayed byte for byte at a known new position:
+
+- helper offsets inside the entry stub stay (it is replayed at offset 0);
+- helper offsets inside a replayed procedure are rebased by that procedure's
+  placement delta;
+- helper offsets inside a re-emitted procedure are dropped (its new bytes
+  decide the layout), and a helper call target recorded by a replayed
+  procedure is refused if it lands in a re-emitted one;
+- helper offsets in the regenerated helper tail or in the replayed type-info
+  region are dropped: `finish_module` re-materializes the former from the
+  recorded fixups and `replay_type_info` re-seeds the latter with its own
+  delta.
+
+Map info/cell offsets are `.data` offsets: a partial replay refuses any
+changed procedure whose `.data` span differs from the cached one, so the data
+layout is preserved and every data helper before the type-info tail keeps its
+offset. Deferred deep-equality cut-over call sites are stored per procedure
+(the `deep_eq_fixups` span and array) and restored with the same rebasing;
+without them a replayed equality cycle call kept a displacement into the old
+helper location (a crash on OLS). A changed procedure that needs a helper the
+entry does not have simply materializes it; every fixup is resolved by type or
+span at the end, so this can only change the layout, never the behavior.
+
+The replay still refuses (full emission) when a changed procedure moves
+`.data`/`.rodata`, when reachability changed, or when a helper target cannot be
+remapped.
+
 ## 6. Format
 
-`src/backend/x64/emit_cache_io.odin`, version 2:
+`src/backend/x64/emit_cache_io.odin`, version 5:
 
 ```
 magic[8] "ODINEC01"
@@ -161,6 +192,7 @@ pod[] offsets, Proc_Emit_Range entry, pod[] proc_ranges,
 pod[] call_fixups, pod[] proc_value_fixups, pod[] helper_call_fixups,
 pod[] hasher_value_fixups, pod[] bounds_fixups, pod[] ti_fixups,
 pod[] ti_table_relocs, pod[] map_info_fixups, pod[] map_cell_fixups,
+pod[] static_temp_fixups, pod[] deep_eq_fixups,
 int ti_data_start, pod[] ti_addends, i64 ti_table_addend, Proc_Emit_Range ti_region,
 pod[] hasher_entries, pod[] equal_entries, pod[] map_info_entries, pod[] map_cell_entries,
 int hash_bytes_off, int eq_bytes_off, int hash_cstr_off, int eq_cstr_off,
@@ -207,9 +239,8 @@ share of the total is small because the check still dominates (~165 ms of a
 bst check, 25/30 packages). Builds do the same, on by default via the
 `build_iface` feature of `ODINC_CACHE` (requires the package emission store,
 also on by default; `ODINC_CACHE=all,-build_iface` or `ODINC_NO_CACHE`
-disables it). A pruned build only
-wins when *every* reachable procedure of a pruned package can be replayed;
-otherwise one full build follows (section 8.3).
+disables it). A pruned build only wins when *every* reachable procedure of a
+pruned package can be replayed; otherwise one full build follows (section 8.3).
 
 ### 8.1 The four blockers, implemented
 
@@ -357,13 +388,13 @@ behavior. Result: **53/53 suites agree, 0 divergences** (49 with replay, 1815
 pruned package-builds, 4 merged programs fail-equal). The path is correct; it
 is not yet profitable everywhere.
 
-`build_iface` is now on by default: the differential is total and the
-pruned attempt wins on bst and hello (interleaved medians: bst 142.7 vs
-408.6 ms plain, hello 126.3 vs 252.1 ms, first-attempt sema ~45 vs ~110-178 ms,
-interface import ~18-19 ms, 0 retries). The residual risk is the strict
-invariant's data closure (a replayed procedure depending on state no record
-names); the differential's procedure check compares only live procedures, so a
-dead placement difference does not hide a live one.
+`build_iface` is now on by default: the differential is total and the pruned
+attempt wins on bst and hello (interleaved medians: bst 142.7 vs 408.6 ms plain,
+hello 126.3 vs 252.1 ms, first-attempt sema ~45 vs ~110-178 ms, interface
+import ~18-19 ms, 0 retries). The residual risk is the strict invariant's data
+closure (a replayed procedure depending on state no record names); the
+differential's procedure check compares only live procedures, so a dead
+placement difference does not hide a live one.
 
 ## 9. Tests
 
@@ -373,6 +404,9 @@ dead placement difference does not hide a live one.
   - a dependency edit keeps the entry reachable, replays the unchanged
     procedures, re-emits the changed ones, and the binary is byte-identical to
     a full build of the same source;
+  - a program whose emission contains shared helper code (a map) replays
+    partially after a body edit: the replayed binary is byte-identical to a
+    full build (`emit_replay_partial_with_helpers`);
   - a comment-only edit reports `(N replayed, 0 emitted)` and is byte-identical
     to a full build;
   - a corrupted entry is rejected and the build still succeeds;
@@ -387,11 +421,11 @@ dead placement difference does not hide a live one.
 
 ## 10. Limits
 
-- A *partial* replay (some procedures changed) is skipped when the previous
-  emission used shared helper code (`helpers_empty`), and the daemon's replay
-  compatibility rules apply (same shape, type table and reach sets). A changed
-  procedure that moves `.data`/`.rodata` also forces a full emission. A pure
-  replay (nothing changed) reuses the module whole, helpers included.
+- A partial replay reuses shared helper state only where the replayed text is
+  byte-identical at a known position: a changed procedure that moves
+  `.data`/`.rodata`, changes reachability, or introduces a helper call into
+  another changed procedure falls back to a full emission. A pure replay
+  (nothing changed) reuses the module whole, helpers included.
 - Store maintenance: entries older than 14 days are removed and at most 16 are
   kept (oldest first), trimmed after each save. The entry is refreshed by full
   builds and by daemon-served rebuilds, so a restarted daemon resumes from the
@@ -555,4 +589,51 @@ packages). Both are flat on every build after that.
 
 Format: manifest v3 (`ODINCM03`); old manifests are ignored, not trusted.
 
+## M8.197 (tentative) - partial emission replay over shared helper code
 
+Status: implemented for the emission layer (this section); the check half is
+described at the end.
+
+A one-proc code edit in OLS still re-emitted the whole module (section 12:
+"a partial replay with helper code is refused"): the emit entry was loaded and
+validated (per-procedure hashes said exactly 8 of 5931 procedures changed) but
+the replay gave up because OLS's emission contains shared helper code (type
+hashers/equality, map info/cells, type info).
+
+The helper state is now reusable per span (section 5.2): cached helper offsets
+are rebased where their text is replayed byte for byte, dropped where the
+procedure is re-emitted, and the deferred deep-equality cut-over call sites
+became part of the persisted per-procedure state (`deep_eq_fixups`, format v5).
+A map-using program added to the e2e suite pins the partial replay, and OLS's
+one-proc edit now replays: `emit replay (3540 replayed, 1 emitted)`, emission
+261 -> 36 ms (median of 5 interleaved rounds on a loaded machine, directory
+entry; the replayed OLS binary is byte-identical to an independent full build).
+
+Measured on OLS with two compiler binaries (this tree and its parent 1138479),
+5 interleaved rounds, medians of the `-show-timings` total (load average ~10,
+so the absolute values run high):
+
+| build | before ms | after ms |
+| --- | ---: | ---: |
+| cold | 1350.3 | 1338.0 |
+| warm no-op | 15.3 | 8.9 |
+| comment edit in a dependency | 9.9 | 8.8 |
+| one-proc code edit in a dependency (dir entry) | 1113.7 | **873.3** |
+| one-proc code edit in a dependency (file entry) | 1433.1 | **1156.1** |
+
+File-entry code edit, phases of the after build: incremental client 92
+(fallback), load packages 98, session entry load 28 (entry rejected by the
+package records: a code edit changes the package's code identity), check 460,
+emit replay load 66, emission 38 (3786 replayed, 1 emitted), link 98, emit save
+19, session save 211, image store 14, daemon spawn 30. Directory entry: a
+pruned attempt that checks in 35 ms but is retried (`unknown generic type
+'Maybe'`: base:runtime's generic templates are not in its interface payload),
+then the full load and check, emission 36, link 105, image store 93.
+
+The remaining code-edit time is dominated by the check (~490 ms) and the
+layers around it: the dynamic link (~100 ms), the session save (~210 ms, file
+entry only), the whole-program image store (~93 ms) and the emit entry load
+(~65 ms). The check half (accepting a session entry for a dependency body edit
+and re-checking only the edited procedures) is the next step; on OLS the
+session import itself (~450 ms) currently costs as much as the check it
+replaces.

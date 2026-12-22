@@ -29,7 +29,7 @@ test_emit_cache_export_round_trip :: proc(t: ^testing.T) {
 	src.relocations = []elf.Relocation{{offset = 4, kind = .PC32, target = .Text, reloc_section = .Text, addend = -8, symbol = "puts"}}
 	src.offsets = []int{0, 12}
 	src.entry = Proc_Emit_Range{valid = true, start = 0, end = 6, call_fixups = Span{0, 1}, rodata = Span{0, 1}}
-	src.proc_ranges = []Proc_Emit_Range{{valid = true, start = 6, end = 12, data = Span{0, 2}}, {}}
+	src.proc_ranges = []Proc_Emit_Range{{valid = true, start = 6, end = 12, data = Span{0, 2}, deep_eq_fixups = Span{0, 1}, rodata_proc_fixups = Span{0, 1}}, {}}
 	src.call_fixups = []Call_Fixup{{disp_offset = 2, callee = 1}}
 	src.proc_value_fixups = []Call_Fixup{{disp_offset = 3, callee = 0}}
 	src.hasher_value_fixups = []Hasher_Fixup{{disp_offset = 5, tid = 3}}
@@ -39,6 +39,8 @@ test_emit_cache_export_round_trip :: proc(t: ^testing.T) {
 	src.map_info_fixups = []Data_Reloc_Fixup{{reloc_index = 0, tid = 5}}
 	src.map_cell_fixups = []Data_Reloc_Fixup{{reloc_index = 0, tid = 5}}
 	src.static_temp_fixups = []Static_Temp_Fixup{{reloc_index = 0, slot_off = 16}}
+	src.deep_eq_fixups = []Deep_Eq_Pending{{disp_offset = 9, tid = 3}}
+	src.rodata_proc_fixups = []Rodata_Proc_Fixup{{reloc_index = 0, callee = 2}}
 	src.ti_data_start = 2
 	src.ti_addends = []i64{-4}
 	src.ti_table_addend = 8
@@ -94,6 +96,11 @@ test_emit_cache_export_round_trip :: proc(t: ^testing.T) {
 	testing.expect_value(t, dst.map_cell_entries[0].val, 400)
 	testing.expect_value(t, len(dst.static_temp_fixups), 1)
 	testing.expect_value(t, dst.static_temp_fixups[0].slot_off, 16)
+	testing.expect_value(t, dst.proc_ranges[0].deep_eq_fixups.hi, 1)
+	testing.expect_value(t, dst.deep_eq_fixups[0].disp_offset, 9)
+	testing.expect_value(t, dst.deep_eq_fixups[0].tid, types.ID(3))
+	testing.expect_value(t, dst.proc_ranges[0].rodata_proc_fixups.hi, 1)
+	testing.expect_value(t, dst.rodata_proc_fixups[0].callee, 2)
 	testing.expect_value(t, dst.ti_addends[0], i64(-4))
 	testing.expect_value(t, dst.eq_cstr_off, 6)
 	testing.expect_value(t, dst.tls_offsets[0], -1)

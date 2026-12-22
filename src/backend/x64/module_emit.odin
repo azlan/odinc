@@ -26332,11 +26332,13 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 	if m.unplaced_ref || m.asm_error {
 		return Emitted_Module{failed = true}
 	}
+	t_dbg0 := len(m.e.code)
 	for fix in m.hasher_value_fixups {
 		hoff := ensure_type_hasher(m, fix.tid)
 		diff := hoff - (fix.disp_offset + 4)
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
 	}
+	t_dbg1 := len(m.e.code)
 	// Shared memcmp helpers (M8.127): emitted after the procedures like the
 	// hashers above, one per class key actually called.
 	for fix in m.memcmp_fixups {
@@ -26344,6 +26346,7 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 		diff := hoff - (fix.disp_offset + 4)
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
 	}
+	t_dbg2 := len(m.e.code)
 	// Deep-equality cycle cut-overs: materialize the per-type equality
 	// helpers now (after every body) and rebase the recorded call sites
 	// as helper calls, patched with the other helper fixups below.
@@ -26351,6 +26354,7 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 		eoff := ensure_type_equal(m, fix.tid)
 		append(&m.helper_call_fixups, Call_Fixup{disp_offset = fix.disp_offset, callee = eoff})
 	}
+	t_dbg3 := len(m.e.code)
 
 	// Shared bounds-check failure helper: write a diagnostic to stderr and exit(1).
 	helper_offset := len(m.e.code)
@@ -26398,6 +26402,11 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 	for fix in m.helper_call_fixups {
 		diff := fix.callee - (fix.disp_offset + 4)
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
+	}
+	if v, dbg := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator); dbg && v != "" && v != "0" {
+		fmt.eprintfln("emit finalize: text %d (procs %d, hashers +%d, memcmp +%d, deep eq +%d), ti [%d,%d) (%d), data %d, hashers %d, equals %d, map info %d, map cells %d, helper calls %d",
+			len(m.e.code), t_dbg0, t_dbg1 - t_dbg0, t_dbg2 - t_dbg1, t_dbg3 - t_dbg2, m.ti_region.start, m.ti_region.end, m.ti_region.end - m.ti_region.start, len(m.data),
+			len(m.hasher_offsets), len(m.equal_offsets), len(m.map_info_offsets), len(m.map_cell_offsets), len(m.helper_call_fixups))
 	}
 
 	text := make([]u8, len(m.e.code))

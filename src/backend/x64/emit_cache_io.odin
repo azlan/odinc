@@ -277,6 +277,8 @@ eio_range_write :: proc(w: ^EIO_Writer, rr: Proc_Emit_Range) {
 	eio_span_write(w, rr.map_info_fixups)
 	eio_span_write(w, rr.map_cell_fixups)
 	eio_span_write(w, rr.static_temp_fixups)
+	eio_span_write(w, rr.deep_eq_fixups)
+	eio_span_write(w, rr.rodata_proc_fixups)
 	eio_span_write(w, rr.rodata)
 	eio_span_write(w, rr.data)
 }
@@ -300,6 +302,8 @@ eio_range_read :: proc(r: ^EIO_Reader) -> Proc_Emit_Range {
 	rr.map_info_fixups = eio_span_read(r)
 	rr.map_cell_fixups = eio_span_read(r)
 	rr.static_temp_fixups = eio_span_read(r)
+	rr.deep_eq_fixups = eio_span_read(r)
+	rr.rodata_proc_fixups = eio_span_read(r)
 	rr.rodata = eio_span_read(r)
 	rr.data = eio_span_read(r)
 	return rr
@@ -330,7 +334,9 @@ emit_cache_export :: proc(cache: ^Emit_Cache, hashes: []Proc_Hash, names: []stri
 	for rel in cache.relocations {
 		est += len(rel.symbol)
 	}
-	est += len(cache.proc_ranges) * 256 + len(cache.offsets) * 8
+	// Proc_Emit_Range is 19 spans plus a bool and two ints (~296 bytes): the
+	// bound must stay above it, or the export buffer regrows once over 13 MB.
+	est += len(cache.proc_ranges) * 320 + len(cache.offsets) * 8
 	est += (len(cache.call_fixups) + len(cache.proc_value_fixups) + len(cache.helper_call_fixups)) * 16
 	est += (len(cache.hasher_value_fixups) + len(cache.memcmp_fixups) + len(cache.ti_fixups) + len(cache.map_info_fixups) + len(cache.map_cell_fixups)) * 16
 	est += (len(cache.bounds_fixups) + len(cache.ti_table_relocs) + len(cache.global_offsets) + len(cache.tls_offsets)) * 8
@@ -398,6 +404,8 @@ emit_cache_export :: proc(cache: ^Emit_Cache, hashes: []Proc_Hash, names: []stri
 	eio_pod_write(&w, cache.map_info_fixups)
 	eio_pod_write(&w, cache.map_cell_fixups)
 	eio_pod_write(&w, cache.static_temp_fixups)
+	eio_pod_write(&w, cache.deep_eq_fixups)
+	eio_pod_write(&w, cache.rodata_proc_fixups)
 
 	eio_int(&w, cache.ti_data_start)
 	eio_pod_write(&w, cache.ti_addends)
@@ -525,6 +533,8 @@ emit_cache_import :: proc(data: []u8, cache: ^Emit_Cache, hashes: ^[]Proc_Hash, 
 	cache.map_info_fixups = eio_pod_read(&r, Data_Reloc_Fixup)
 	cache.map_cell_fixups = eio_pod_read(&r, Data_Reloc_Fixup)
 	cache.static_temp_fixups = eio_pod_read(&r, Static_Temp_Fixup)
+	cache.deep_eq_fixups = eio_pod_read(&r, Deep_Eq_Pending)
+	cache.rodata_proc_fixups = eio_pod_read(&r, Rodata_Proc_Fixup)
 
 	cache.ti_data_start = eio_rint(&r)
 	cache.ti_addends = eio_pod_read(&r, i64)

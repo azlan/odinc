@@ -1865,6 +1865,10 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 	defer proc_hash_memo_destroy(&memo)
 	if persist_on {
 		persist_key = emit_persist_key(cc.compiler_fp, backend, regalloc, passes, test_mode, emit_identity_fp)
+		if v, dbg := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator); dbg && v != "" && v != "0" {
+			fmt.eprintfln("emit replay key: %016x %016x (compiler %016x %016x identity %016x %016x)",
+				persist_key.a, persist_key.b, cc.compiler_fp.a, cc.compiler_fp.b, emit_identity_fp.a, emit_identity_fp.b)
+		}
 		if memo_ready && len(memo.hashes) != len(program.procs) {
 			// Re-checks can append procedures: the restored memo no longer
 			// covers the program.

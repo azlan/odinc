@@ -20644,6 +20644,60 @@ else
 fi
 sed -i 's/return 40/return 10/' "$EP_DIR/dep/dep.odin"
 
+# 2b. A partial replay over a module with shared helper code (maps, hashers,
+# deep equality): the cached helper state is reused where the replayed text is
+# byte for byte identical, so an edit still replays instead of re-emitting
+# everything. The replayed binary must match an independent full build.
+EH_DIR="$TMP/emit_helpers"
+EH_CACHE="$TMP/emit_helpers_cache"
+mkdir -p "$EH_DIR"
+eh_build() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EH_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" "$@"
+}
+cat > "$EH_DIR/main.odin" <<'EOF'
+package main
+
+import "core:fmt"
+
+table: map[string]int
+
+helper :: proc(x: int) -> int {
+	table["b"] = x
+	return x + 2
+}
+
+main :: proc() {
+	table["a"] = 1
+	fmt.println("a:", table["a"], "helper:", helper(1))
+}
+EOF
+if eh_build build "$EH_DIR/main.odin" -o "$EH_DIR/prog" >"$TMP/eh1.out" 2>"$TMP/eh1.err" &&
+   [[ "$("$EH_DIR/prog")" == "a: 1 helper: 3" ]]; then
+	sed -i 's/return x + 2/return x + 5/' "$EH_DIR/main.odin"
+	if eh_build build -show-timings "$EH_DIR/main.odin" -o "$EH_DIR/prog" >"$TMP/eh2.out" 2>"$TMP/eh2.err" &&
+	   [[ "$("$EH_DIR/prog")" == "a: 1 helper: 6" ]] &&
+	   grep -q "timings: emit replay (" "$TMP/eh2.err"; then
+		mkdir -p "$EH_DIR/alt"
+		cp "$EH_DIR/main.odin" "$EH_DIR/alt/main.odin"
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EH_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$EH_DIR/alt/main.odin" -o "$EH_DIR/prog_full" >/dev/null 2>&1
+		if cmp -s "$EH_DIR/prog" "$EH_DIR/prog_full"; then
+			echo "ok   emit_replay_partial_with_helpers"
+			pass=$((pass + 1))
+		else
+			echo "FAIL emit_replay_partial_with_helpers: binary differs from full build" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL emit_replay_partial_with_helpers: no replay or wrong result" >&2
+		cat "$TMP/eh2.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL emit_replay_partial_with_helpers: initial build failed" >&2
+	cat "$TMP/eh1.err" >&2
+	fail=$((fail + 1))
+fi
+
 # 3. A corrupt entry is rejected and the build still succeeds. The comment
 # forces a whole-program cache miss so the emission store is consulted.
 printf '\n// corrupt-entry round\n' >> "$EP_DIR/main.odin"
