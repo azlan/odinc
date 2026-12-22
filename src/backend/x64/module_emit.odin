@@ -638,6 +638,33 @@ store_lvalue_direct :: proc(p: ^Proc_Builder, lhs: ^checked.Expr) -> bool {
 	return false
 }
 
+// field_compound_direct reports whether `p.f op= rhs` can address the field as
+// [base + offset] with the base kept in RAX: a direct field chain of a scalar
+// integer, and an RHS that is either a literal with a single ALU form or a
+// leaf operand.
+@(private)
+field_compound_direct :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) -> bool {
+	tt := &p.m.program.types
+	kind := types.kind_of(tt, stmt.lhs.type)
+	if !is_int_scalar_kind(kind) || kind == .F16 {
+		return false
+	}
+	if !field_store_direct(p, stmt.lhs) || !scalar_store_ok(p, stmt.lhs.type) {
+		return false
+	}
+	if stmt.expr.kind == .Int_Literal && stmt.expr.int_hi == 0 {
+		if _, aok := alu_ext_for_assign(stmt.assign_op); aok {
+			if int_scalar_size(kind) != 8 {
+				return true
+			}
+			if _, fits := imm32_exact(stmt.expr.int_value); fits {
+				return true
+			}
+		}
+	}
+	return simple_operand_supported(p, stmt.expr)
+}
+
 @(private)
 align8 :: proc(n: int) -> int {
 	return ((n + 7) / 8) * 8
@@ -23911,6 +23938,40 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				} else {
 					mov_m64_r64(e, .R8, 0, .RCX)
 				}
+			}
+		} else if stmt.assign_op != .Set && stmt.lhs.kind == .Field && field_compound_direct(p, stmt) {
+			// `p.f op= ...`: the field is [base + total], so the load and the
+			// store carry the offset and the base stays in RAX. A literal RHS
+			// is one memory-immediate ALU op.
+			total_t: i32
+			cur_t := stmt.lhs
+			for cur_t.kind == .Field {
+				total_t += i32(cur_t.field_offset)
+				cur_t = cur_t.left
+			}
+			lhs_kind_t := types.kind_of(&p.m.program.types, stmt.lhs.type)
+			handled_t := false
+			if stmt.expr.kind == .Int_Literal && stmt.expr.int_hi == 0 {
+				if ext, aok := alu_ext_for_assign(stmt.assign_op); aok {
+					szc := int_scalar_size(lhs_kind_t)
+					fits := true
+					if szc == 8 {
+						_, fits = imm32_exact(stmt.expr.int_value)
+					}
+					if fits {
+						emit_expr(p, cur_t)
+						emit_alu_mem_imm(e, ext, .RAX, total_t, u32(stmt.expr.int_value), szc)
+						handled_t = true
+					}
+				}
+			}
+			if !handled_t {
+				_ = emit_simple_operand_to_reg(p, stmt.expr, .RCX)
+				emit_expr(p, cur_t)
+				mov_r64_r64(e, .R8, .RAX)
+				emit_load_int_from_mem_to_reg(e, lhs_kind_t, .RAX, .RAX, total_t)
+				emit_compound_op(p, stmt.assign_op, lhs_kind_t)
+				emit_store_int_result_to_mem(p, stmt.lhs.type, .R8, total_t)
 			}
 		} else if stmt.assign_op != .Set && is_int_scalar_kind(types.kind_of(&p.m.program.types, stmt.lhs.type)) && types.kind_of(&p.m.program.types, stmt.lhs.type) != .F16 && simple_operand_supported(p, stmt.expr) {
 			// `a[i] op= leaf`: the leaf cannot write the target, so the
