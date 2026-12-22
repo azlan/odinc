@@ -1033,6 +1033,7 @@ main :: proc() -> int {
 	a := "hi"
 	b := " there"
 	c := a + b
+	d := "x" + "y"
 	return 0
 }`, &diags)
 	defer checked.destroy_program(&program)
@@ -1062,6 +1063,14 @@ main :: proc() -> int {
 	testing.expect_value(t, c.type, types.STRING)
 	testing.expect_value(t, c.left.type, types.STRING)
 	testing.expect_value(t, c.right.type, types.STRING)
+
+	// A constant concatenation in a body folds to a literal: nothing is
+	// allocated at run time (the x64 emitter's runtime concat mmaps a page
+	// per call, which must not happen for constant strings).
+	d := main_p.stmts[3].expr
+	testing.expect_value(t, d.kind, checked.Expr_Kind.String_Literal)
+	testing.expect_value(t, d.type, types.STRING)
+	testing.expect_value(t, string(d.string_bytes), "xy")
 
 	// Mixing string with a non-string is still rejected.
 	bad_cases := [2]string{

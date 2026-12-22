@@ -31320,6 +31320,25 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 				left.args = nil
 			}
 		}
+		// Fold constant string concatenation: the reference accepts `+` on
+		// strings only when both sides are constant, so a folded literal is
+		// the whole feature. Left unfolded, every concat becomes a runtime
+		// allocation (a leaked page in the x64 emitter), which accumulates
+		// across a long run.
+		if c.const_env != nil && e.binary_op == .Add && left.type == right.type && types.kind_of(&c.program.types, left.type) == .String {
+			saved_nd_sc := len(c.diags.items)
+			if cv_sc, cv_sc_ok := const_eval_expr(c.const_env, e, false); cv_sc_ok {
+				resize(&c.diags.items, saved_nd_sc)
+				// const-eval yields the builtin string type; a distinct
+				// operand type must survive like the unfolded path's would.
+				cv_sc.type = left.type
+				if folded_sc := checked_expr_from_const_value(c, e.pos, "", cv_sc); folded_sc != nil {
+					return folded_sc
+				}
+			} else {
+				resize(&c.diags.items, saved_nd_sc)
+			}
+		}
 		// Fold constant integer arithmetic/comparisons through const-eval
 		// so wide untyped values (e.g. 1 << 64) keep precise semantics
 		// instead of wrapping at the backend's 64-bit emission.
