@@ -1299,12 +1299,18 @@ emit_bitset_swap_chunks :: proc(e: ^Emitter, reg: Reg, byte_width, elem_size: in
 		if off > 0 {
 			shl_r64_imm8(e, .R10, u8(8 * off))
 		}
-		if !(chunk == 8 && off == 0) {
+		if chunk == 8 && off == 0 {
+			// The chunk is the whole register: the swapped value replaces
+			// it. OR-ing would keep the unswapped bits as well, so a u64be
+			// bit set ended up holding both the native and the big-endian
+			// pattern (0x1201 became 0x0112_0000_0000_1201).
+			mov_r64_r64(e, reg, .R10)
+		} else {
 			clear_mask := ~(((u64(1) << uint(8 * chunk)) - 1) << uint(8 * off))
 			mov_r64_imm64(e, .R11, clear_mask)
 			and_r64_r64(e, reg, .R11)
+			or_r64_r64(e, reg, .R10)
 		}
-		or_r64_r64(e, reg, .R10)
 	}
 }
 

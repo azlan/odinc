@@ -19296,6 +19296,24 @@ main :: proc() {
 
 # Regressions: nested declarations and generic inference gaps found while
 # building the official stdlib test suites (encoding/cbor, container).
+# Regressions: nested declarations and generic inference gaps found while
+# building the official stdlib test suites (encoding/cbor, container).
+# A bit_set with a big-endian backing stores only the byte-swapped image:
+# the whole-register swap chunk used to OR the swapped value over the
+# original, so a u64be set held both the native and the big-endian pattern.
+build_and_run bitset_be_backing_storage 42 'package main
+Flag :: enum { First = 0, Second = 9, Last = 12 }
+main :: proc() -> int {
+	B :: bit_set[Flag; u64be]
+	v := B{.First, .Second, .Last}
+	if (^u64)(&v)^ != 0x0112000000000000 { return 1 }
+	v2 := B{.First}
+	if (^u64)(&v2)^ != 0x0100000000000000 { return 2 }
+	C :: bit_set[Flag; u16be]
+	w := C{.First, .Second, .Last}
+	if (^u16)(&w)^ != 0x0112 { return 3 }
+	return 42
+}'
 build_and_run cbor_generic_bitset_underlying 3 'package main
 check :: proc($Backing: typeid) -> int {
 	Flag :: enum { First = 0, Second = 9, Last = 12 }
