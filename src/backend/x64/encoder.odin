@@ -57,11 +57,12 @@ Xmm :: enum u8 {
 // The peephole is enabled only for the direct backend (SSA emission binds its
 // own labels and does not maintain the record).
 //
-// The single-entry chain is extended by `cache`, a block-scoped value cache:
-// each entry records that a frame slot's value also lives in a register, and
-// the entry survives until the register is written, the slot is (re)stored,
-// a store through an unknown base may alias it, or control flow reaches a
-// label/call/jump (peep_invalidate). Every helper that writes a
+// The single-entry chain is extended by `cache`, a value cache: each entry
+// records that a frame slot's value also lives in a register, and the entry
+// survives until the register is written, the slot is (re)stored, a store
+// through an unknown base may alias it, or a call/jump drops it. Label binds
+// merge the cache with the states of the incoming paths (the procedure-scoped
+// merge of docs/binary_size.md M8.213). Every helper that writes a
 // general-purpose register calls peep_kill, so an untracked write can never
 // leave a stale entry behind.
 Peep_State :: struct {
@@ -91,13 +92,15 @@ Peep_State :: struct {
 	bool_cond:  Condition,
 	bool_start: int,
 	bool_end:   int,
-	// Block-scoped value cache (see above): slot -> register holding the
-	// slot's low `bits` bits. Entries never cross a label bind, a call or a
-	// jump; a jcc keeps them (the fall-through path sees the same registers).
+	// Value cache (see above): slot -> register holding the slot's low `bits`
+	// bits. A call or a jump drops it, and a label bind merges it with the
+	// states of the incoming paths (docs/binary_size.md M8.213); a jcc keeps
+	// it (the fall-through path sees the same registers).
 	cache:     [PEEP_CACHE_N]Peep_Entry,
 	cache_used: int,
 	cache_next: int,
 	dbg_cache_hits: int,
+	dbg_cache_restores: int,
 }
 
 // One cached frame slot. `slot` is the rbp-relative displacement the access

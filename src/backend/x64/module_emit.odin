@@ -138,8 +138,21 @@ Bounds_Fixup :: struct {
 
 @(private)
 Label :: struct {
-	bound: bool,
+	bound:  bool,
 	offset: int,
+	// Procedure-scoped value cache across branches (M8.213): the merge of the
+	// block-scoped cache over every jump that reached this label before it was
+	// bound. An entry survives only when every incoming path agrees on it
+	// (slot, register and width), the phi-free conservative merge: any doubt
+	// drops the entry and the code falls back to the frame slot.
+	cache:      [PEEP_CACHE_N]Peep_Entry,
+	cache_used: int,
+	cache_seen: bool,
+	// The state installed at the bind: a later backward jump must arrive with
+	// the same state, or the code after the label (emitted for this state) is
+	// invalid on the loop path.
+	installed:      [PEEP_CACHE_N]Peep_Entry,
+	installed_used: int,
 }
 
 // Jump_Kind is the branch encoding a jump fixup was emitted with. Both are
@@ -377,6 +390,12 @@ Proc_Builder :: struct {
 	// boxes the copy instead of aliasing the source lvalue.
 	in_multi_assign: bool,
 	stack_depth: int,
+	// Set after an unconditional control transfer (jmp, ret) until the next
+	// label bind: the bytes in between are unreachable, so their cache state
+	// must not be merged into the label as if it were a real predecessor. The
+	// zero value means reachable, so builders that do not track flow (helpers)
+	// merge conservatively by default.
+	flow_unreachable: bool,
 	return_type: types.ID,
 	// Positive byte offsets below rbp for locals and lazily allocated aggregate temps.
 	local_offsets: []int,
@@ -1904,25 +1923,202 @@ new_label :: proc(p: ^Proc_Builder) -> int {
 	return len(p.labels) - 1
 }
 
+// record_label_cache merges the current value cache into `label`'s incoming
+// state: a label's state is the intersection over every path that reaches it,
+// so an entry is kept only while all paths agree on it.
+@(private)
+record_label_cache :: proc(p: ^Proc_Builder, label: int) {
+	e := &p.m.e
+	if !e.peep.enabled {
+		return
+	}
+	l := &p.labels[label]
+	if l.bound {
+		return
+	}
+	if !l.cache_seen {
+		l.cache_seen = true
+		l.cache_used = e.peep.cache_used
+		for i in 0 ..< l.cache_used {
+			l.cache[i] = e.peep.cache[i]
+		}
+		return
+	}
+	j := 0
+	for i in 0 ..< l.cache_used {
+		ent := l.cache[i]
+		for k in 0 ..< e.peep.cache_used {
+			if e.peep.cache[k] == ent {
+				l.cache[j] = ent
+				j += 1
+				break
+			}
+		}
+	}
+	l.cache_used = j
+}
+
+// label_cache_missing reports whether the current state lacks an entry the
+// label's code was emitted for.
+@(private)
+label_cache_missing :: proc(p: ^Proc_Builder, label: int) -> bool {
+	e := &p.m.e
+	l := &p.labels[label]
+	for i in 0 ..< l.installed_used {
+		ent := l.installed[i]
+		found := false
+		for k in 0 ..< e.peep.cache_used {
+			if e.peep.cache[k] == ent {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return true
+		}
+	}
+	return false
+}
+
+// restore_label_cache re-establishes a label's installed state at a backward
+// jump, so the code after the label holds on the loop path too. Entries still
+// live are kept; missing ones are reloaded from their frame slot - memory is
+// authoritative for a slot while the entry is live, and a load is exactly what
+// the target code would have done at its next use.
+@(private)
+restore_label_cache :: proc(p: ^Proc_Builder, label: int) {
+	e := &p.m.e
+	l := &p.labels[label]
+	for i in 0 ..< l.installed_used {
+		ent := l.installed[i]
+		found := false
+		for k in 0 ..< e.peep.cache_used {
+			if e.peep.cache[k] == ent {
+				found = true
+				break
+			}
+		}
+		if found {
+			continue
+		}
+		if ent.bits >= 64 {
+			mov_r64_m64(e, ent.reg, .RBP, ent.slot)
+		} else {
+			mov_r32_m32(e, ent.reg, .RBP, ent.slot)
+		}
+		e.peep.dbg_cache_restores += 1
+	}
+}
+
 @(private)
 bind_label :: proc(p: ^Proc_Builder, label: int) {
+	e := &p.m.e
 	p.labels[label].bound = true
-	p.labels[label].offset = len(p.m.e.code)
-	// Control can enter here from a jump, so the mov peephole's chain (which
-	// assumes straight-line fall-through) must not extend across the label.
-	peep_invalidate(&p.m.e)
+	p.labels[label].offset = len(e.code)
+	// Control can enter here from a jump, so the mov peephole's single-entry
+	// chains (which assume straight-line fall-through) must not extend across
+	// the label. The value cache instead merges the states of every incoming
+	// path: an entry survives only when all of them agree on it.
+	e.peep.valid = false
+	e.peep.addr_valid = false
+	e.peep.bool_valid = false
+	if !e.peep.enabled {
+		peep_cache_clear(e)
+		return
+	}
+	l := &p.labels[label]
+	if !l.cache_seen {
+		// Only the fall-through reaches here. A later backward jump would
+		// arrive with a cleared cache, so nothing may be assumed: drop it,
+		// like the block-scoped cache did.
+		peep_cache_clear(e)
+		p.flow_unreachable = false
+		return
+	}
+	if !p.flow_unreachable {
+		j := 0
+		for i in 0 ..< e.peep.cache_used {
+			ent := e.peep.cache[i]
+			for k in 0 ..< l.cache_used {
+				if l.cache[k] == ent {
+					e.peep.cache[j] = ent
+					j += 1
+					break
+				}
+			}
+		}
+		e.peep.cache_used = j
+		e.peep.cache_next = 0
+	} else {
+		// The bytes before the label are unreachable (a jmp/ret precedes):
+		// the incoming jumps are the only predecessors.
+		for i in 0 ..< l.cache_used {
+			e.peep.cache[i] = l.cache[i]
+		}
+		e.peep.cache_used = l.cache_used
+		e.peep.cache_next = 0
+	}
+	// A later backward jump must arrive with this state: the code after the
+	// label was emitted for it. restore_label_cache repairs the loop path.
+	l.installed_used = 0
+	for i in 0 ..< e.peep.cache_used {
+		reg := e.peep.cache[i].reg
+		if reg == .RSP || reg == .RBP {
+			continue // never reload into the stack or frame pointer
+		}
+		l.installed[l.installed_used] = e.peep.cache[i]
+		l.installed_used += 1
+	}
+	p.flow_unreachable = false
 }
 
 @(private)
 emit_jmp :: proc(p: ^Proc_Builder, label: int) {
+	if p.m.e.peep.enabled && p.labels[label].bound {
+		restore_label_cache(p, label)
+	}
+	record_label_cache(p, label)
 	off := jmp_rel32(&p.m.e)
 	append(&p.jump_fixups, Jump_Fixup{disp_offset = off, label = label, kind = .Jmp})
+	p.flow_unreachable = true
 }
 
 @(private)
 emit_jcc :: proc(p: ^Proc_Builder, cond: Condition, label: int) {
-	off := jcc_rel32(&p.m.e, cond)
+	e := &p.m.e
+	if e.peep.enabled && p.labels[label].bound && label_cache_missing(p, label) {
+		// A backward branch whose target state is not reproduced: keep the
+		// fall-through path untouched by branching over a repair block.
+		saved: [PEEP_CACHE_N]Peep_Entry
+		saved_used := e.peep.cache_used
+		for i in 0 ..< saved_used {
+			saved[i] = e.peep.cache[i]
+		}
+		over := new_label(p)
+		inv := invert_condition(cond)
+		off := jcc_rel32(e, inv)
+		append(&p.jump_fixups, Jump_Fixup{disp_offset = off, label = over, kind = .Jcc, cond = inv})
+		restore_label_cache(p, label)
+		off2 := jmp_rel32(e)
+		append(&p.jump_fixups, Jump_Fixup{disp_offset = off2, label = label, kind = .Jmp})
+		// Bind `over` without the merge: the fall-through resumes with the
+		// state saved before the branch.
+		p.labels[over].bound = true
+		p.labels[over].offset = len(e.code)
+		e.peep.valid = false
+		e.peep.addr_valid = false
+		e.peep.bool_valid = false
+		e.peep.cache_used = saved_used
+		for i in 0 ..< saved_used {
+			e.peep.cache[i] = saved[i]
+		}
+		return
+	}
+	off := jcc_rel32(e, cond)
 	append(&p.jump_fixups, Jump_Fixup{disp_offset = off, label = label, kind = .Jcc, cond = cond})
+	// The fall-through continues with the current state; the branch target
+	// merges this state with its other predecessors when it is bound.
+	record_label_cache(p, label)
 }
 
 // --- Jump relaxation --------------------------------------------------------
@@ -2233,10 +2429,12 @@ emit_epilogue :: proc(p: ^Proc_Builder) {
 		}
 		leave(&p.m.e)
 		ret(&p.m.e)
+		p.flow_unreachable = true
 		return
 	}
 	pop_r64(&p.m.e, .RBP)
 	ret(&p.m.e)
+	p.flow_unreachable = true
 }
 
 @(private)
@@ -18060,33 +18258,11 @@ emit_bit_field_assign :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	emit_bit_field_store(p, lhs, addr_off)
 }
 
-// invert_condition flips a condition code to its logical negation.
+// invert_condition flips a condition code to its logical negation: the x86
+// condition encodings pair each condition with its complement at the low bit.
 @(private)
 invert_condition :: proc(cc: Condition) -> Condition {
-	inverted := cc
-	#partial switch cc {
-	case .E:
-		inverted = .NE
-	case .NE:
-		inverted = .E
-	case .L:
-		inverted = .GE
-	case .GE:
-		inverted = .L
-	case .LE:
-		inverted = .G
-	case .G:
-		inverted = .LE
-	case .B:
-		inverted = .AE
-	case .AE:
-		inverted = .B
-	case .BE:
-		inverted = .A
-	case .A:
-		inverted = .BE
-	}
-	return inverted
+	return Condition(u8(cc) ~ 1)
 }
 
 // emit_scale_reg multiplies `reg` by a constant stride: a shift for powers of
@@ -27271,7 +27447,7 @@ debug_report_sizes :: proc(m: ^Module_Builder) {
 		proc_total += s.bytes
 	}
 	helpers := text - m.dbg_entry_bytes - m.dbg_bounds_code - m.dbg_ti_code - proc_total
-	fmt.eprintfln("emit sizes: text=%d rodata=%d data=%d addr_folds=%d cache_hits=%d", text, rodata, data, m.e.peep.dbg_folds, m.e.peep.dbg_cache_hits)
+	fmt.eprintfln("emit sizes: text=%d rodata=%d data=%d addr_folds=%d cache_hits=%d cache_restores=%d", text, rodata, data, m.e.peep.dbg_folds, m.e.peep.dbg_cache_hits, m.e.peep.dbg_cache_restores)
 	fmt.eprintfln("emit sizes: text: entry=%d procs=%d (%d proc(s)) helpers=%d bounds-helper=%d type-info=%d",
 		m.dbg_entry_bytes, proc_total, len(m.dbg_proc_sizes), helpers, m.dbg_bounds_code, m.dbg_ti_code)
 	lazy_data := len(m.data) - m.ti_data_start

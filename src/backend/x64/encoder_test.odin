@@ -647,6 +647,95 @@ test_mov_peephole_widths_and_aliasing :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_value_cache_branch_merge :: proc(t: ^testing.T) {
+	m: Module_Builder
+	emitter_init(&m.e, 128)
+	defer emitter_destroy(&m.e)
+	m.e.peep.enabled = true
+	pb := Proc_Builder{m = &m}
+	defer delete(pb.labels)
+	defer delete(pb.jump_fixups)
+
+	// Diamond: both arms end with the same slot in the same register, so the
+	// join keeps the entry and the reload after it is dropped.
+	l_else := new_label(&pb)
+	l_join := new_label(&pb)
+	mov_m64_r64(&m.e, .RBP, -8, .RAX)
+	emit_jcc(&pb, .E, l_else)
+	mov_m64_r64(&m.e, .RBP, -8, .RAX)
+	emit_jmp(&pb, l_join)
+	bind_label(&pb, l_else)
+	mov_m64_r64(&m.e, .RBP, -8, .RAX)
+	bind_label(&pb, l_join)
+	hits := m.e.peep.dbg_cache_hits
+	mov_r64_m64(&m.e, .RAX, .RBP, -8)
+	testing.expect_value(t, m.e.peep.dbg_cache_hits, hits + 1)
+
+	// After an unconditional jump the bytes up to the label are unreachable:
+	// the label takes the incoming jump's state, not an intersection with the
+	// cleared fall-through.
+	l_else2 := new_label(&pb)
+	l_join2 := new_label(&pb)
+	mov_m64_r64(&m.e, .RBP, -16, .RAX)
+	emit_jcc(&pb, .E, l_else2)
+	xor_r32_r32(&m.e, .RAX, .RAX)
+	emit_jmp(&pb, l_join2)
+	bind_label(&pb, l_else2)
+	hits2 := m.e.peep.dbg_cache_hits
+	mov_r64_m64(&m.e, .RCX, .RBP, -16)
+	testing.expect_value(t, m.e.peep.dbg_cache_hits, hits2 + 1)
+	bind_label(&pb, l_join2)
+
+	// The arms disagree on the register holding the slot: the merge drops the
+	// entry and the reload is emitted.
+	l_else3 := new_label(&pb)
+	l_join3 := new_label(&pb)
+	mov_m64_r64(&m.e, .RBP, -24, .RAX)
+	emit_jcc(&pb, .E, l_else3)
+	mov_m64_r64(&m.e, .RBP, -24, .RAX)
+	emit_jmp(&pb, l_join3)
+	bind_label(&pb, l_else3)
+	mov_r64_r64(&m.e, .RCX, .RAX)
+	mov_m64_r64(&m.e, .RBP, -24, .RCX)
+	bind_label(&pb, l_join3)
+	hits3 := m.e.peep.dbg_cache_hits
+	mov_r64_m64(&m.e, .RAX, .RBP, -24)
+	testing.expect_value(t, m.e.peep.dbg_cache_hits, hits3)
+
+	// A backward jump to a label whose state is no longer live repairs it:
+	// the missing entry is reloaded from its slot before the jump.
+	peep_cache_clear(&m.e)
+	l_loop := new_label(&pb)
+	mov_m64_r64(&m.e, .RBP, -32, .RAX)
+	emit_jcc(&pb, .E, l_loop)
+	add_r64_imm32(&m.e, .RDX, 1)
+	bind_label(&pb, l_loop)
+	xor_r32_r32(&m.e, .RAX, .RAX)
+	restores := m.e.peep.dbg_cache_restores
+	emit_jmp(&pb, l_loop)
+	testing.expect_value(t, m.e.peep.dbg_cache_restores, restores + 1)
+
+	// The same for a conditional back edge: a trampoline branches over the
+	// repair so the fall-through path keeps its registers.
+	peep_cache_clear(&m.e)
+	l_loop2 := new_label(&pb)
+	mov_m64_r64(&m.e, .RBP, -40, .RAX)
+	emit_jcc(&pb, .E, l_loop2)
+	add_r64_imm32(&m.e, .RDX, 1)
+	bind_label(&pb, l_loop2)
+	xor_r32_r32(&m.e, .RAX, .RAX)
+	mov_m64_r64(&m.e, .RBP, -48, .RCX)
+	restores2 := m.e.peep.dbg_cache_restores
+	emit_jcc(&pb, .NE, l_loop2)
+	testing.expect_value(t, m.e.peep.dbg_cache_restores, restores2 + 1)
+	// Fall-through after the trampoline: the state before the branch is
+	// still live (the repair ran only on the taken path).
+	hits4 := m.e.peep.dbg_cache_hits
+	mov_r64_m64(&m.e, .RDX, .RBP, -48)
+	testing.expect_value(t, m.e.peep.dbg_cache_hits, hits4 + 1)
+}
+
+@(test)
 test_value_cache_block_scope :: proc(t: ^testing.T) {
 	e: Emitter
 	emitter_init(&e, 128)
