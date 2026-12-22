@@ -2669,6 +2669,120 @@ incremental_try_removed_proc :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 	return true
 }
 
+// incremental_try_added_const serves a main-file edit that adds exactly one
+// top-level constant and changes nothing else: the existing constants keep
+// their declarations, the new one is spliced into the session's flattened AST
+// and constant environment at its source position, and the ordinary body-edit
+// path continues - a body edited in the same request may use it. No checked
+// program entry is created by the splice itself, so an unused added constant
+// is a pure emission replay. Anything else returns false and the caller falls
+// back to a full check.
+@(private)
+incremental_try_added_const :: proc(state: ^Incremental_State, new_ast: ^ast.File) -> bool {
+	if state.session.file == nil {
+		return false
+	}
+	old_n := state.main_counts.consts
+	new_n := len(new_ast.consts)
+	if old_n < 0 || new_n != old_n + 1 {
+		return false
+	}
+	counts := state.main_counts
+	counts.consts = new_n
+	if !counts_equal(new_ast, counts) {
+		return false
+	}
+	// Align old and new constants by declaration fingerprint: exactly one new
+	// declaration may be unmatched and every old one must match exactly once.
+	old_sk := make([]packages.Fingerprint, old_n)
+	defer delete(old_sk)
+	new_sk := make([]packages.Fingerprint, new_n)
+	defer delete(new_sk)
+	for i in 0 ..< old_n {
+		old_sk[i] = hash_const_decl(state.session.file.consts[i])
+	}
+	for i in 0 ..< new_n {
+		new_sk[i] = hash_const_decl(new_ast.consts[i])
+	}
+	k := -1
+	for i in 0 ..< new_n {
+		matches := 0
+		for j in 0 ..< old_n {
+			if fingerprints_equal(new_sk[i], old_sk[j]) {
+				matches += 1
+			}
+		}
+		if matches == 0 {
+			if k >= 0 {
+				return false
+			}
+			k = i
+		} else if matches > 1 {
+			return false
+		}
+	}
+	if k < 0 {
+		return false
+	}
+	for j in 0 ..< old_n {
+		matches := 0
+		for i in 0 ..< new_n {
+			if fingerprints_equal(new_sk[i], old_sk[j]) {
+				matches += 1
+			}
+		}
+		if matches != 1 {
+			return false
+		}
+	}
+	added := &new_ast.consts[k]
+	// A `when`-guarded constant selects declarations at load time, a poly
+	// nested one belongs to a generic body, and a #load in its expression
+	// changes the flattened load fingerprint the caches are keyed by.
+	if added.when_cond != nil || added.is_poly_nested {
+		return false
+	}
+	if const_decl_has_load(state.session.file, added^) {
+		return false
+	}
+	// The file skeleton without the added constant must be the session's:
+	// every other declaration (and constant value) is unchanged.
+	tmp_consts := make([]ast.Const_Decl, old_n)
+	defer delete(tmp_consts)
+	copy(tmp_consts[:k], new_ast.consts[:k])
+	copy(tmp_consts[k:], new_ast.consts[k + 1:])
+	tmp_file := new_ast^
+	tmp_file.consts = tmp_consts
+	if !fingerprints_equal(incremental_fp_with_flattened_loads(hash_file_skeleton(&tmp_file, state.main_counts), state), state.skel_hash) {
+		return false
+	}
+	if !sema.session_add_const(&state.session, k, added^) {
+		inc_debug_log("added const: %s does not check in the session", added.name)
+		return false
+	}
+	state.main_counts.consts = new_n
+	state.skel_hash = incremental_fp_with_flattened_loads(hash_file_skeleton(new_ast, state.main_counts), state)
+	state.skel_base_hash = incremental_fp_with_flattened_loads(hash_file_skeleton_base(new_ast, state.main_counts), state)
+	state.load_gate_known = false
+	state.flattened_load_known = false
+	inc_debug_log("served added constant %s at %d", added.name, k)
+	return true
+}
+
+// const_decl_has_load reports whether a constant declaration carries a #load
+// (directly or through a constant its path names): its target's content is
+// invisible to the skeleton hashes, and the flattened load fingerprint cached
+// by the session would go stale.
+@(private)
+const_decl_has_load :: proc(f: ^ast.File, c: ast.Const_Decl) -> bool {
+	sink: load_sink
+	defer delete(sink.paths)
+	defer delete(sink.dirs)
+	collect_load_expr(c.expr, f, &sink)
+	collect_load_texpr(c.type_expr, f, &sink)
+	return len(sink.paths) > 0 || len(sink.dirs) > 0 || sink.unres
+}
+
 // ---- signature changes ----
 //
 // A signature edit keeps every declaration count and changes exactly one
@@ -3472,6 +3586,7 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 		if session_persist_debug() { fmt.eprintfln("incremental edit: missing state (state %v, ast %v, file %v)", state != nil, new_ast != nil, state != nil && state.session.file != nil) }
 		return nil, false
 	}
+	const_added := false
 	if !counts_equal(new_ast, state.main_counts) {
 		if incremental_try_added_proc(state, new_ast, diags) {
 			return []int{}, true
@@ -3479,13 +3594,18 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 		if incremental_try_removed_proc(state, new_ast) {
 			return []int{}, true
 		}
-		// An import addition is spliced after the body hashes below: the
-		// alias may only be mentioned in bodies that get re-checked.
-		if !state.added_import_planned {
-			if session_persist_debug() {
-				fmt.eprintfln("incremental edit: counts differ procs %d/%d groups %d/%d consts %d/%d globals %d/%d structs %d/%d enums %d/%d imports %d/%d", len(new_ast.procs), state.main_counts.procs, len(new_ast.proc_groups), state.main_counts.groups, len(new_ast.consts), state.main_counts.consts, len(new_ast.globals), state.main_counts.globals, len(new_ast.structs), state.main_counts.structs, len(new_ast.enums), state.main_counts.enums, len(new_ast.imports), state.main_counts.imports)
+		// A constant addition is spliced before the body loop below: a body
+		// edit of the same request may use the new constant.
+		const_added = incremental_try_added_const(state, new_ast)
+		if !const_added {
+			// An import addition is spliced after the body hashes below: the
+			// alias may only be mentioned in bodies that get re-checked.
+			if !state.added_import_planned {
+				if session_persist_debug() {
+					fmt.eprintfln("incremental edit: counts differ procs %d/%d groups %d/%d consts %d/%d globals %d/%d structs %d/%d enums %d/%d imports %d/%d", len(new_ast.procs), state.main_counts.procs, len(new_ast.proc_groups), state.main_counts.groups, len(new_ast.consts), state.main_counts.consts, len(new_ast.globals), state.main_counts.globals, len(new_ast.structs), state.main_counts.structs, len(new_ast.enums), state.main_counts.enums, len(new_ast.imports), state.main_counts.imports)
+				}
+				return nil, false
 			}
-			return nil, false
 		}
 	}
 	new_hashes := make([]packages.Fingerprint, state.main_counts.procs)
@@ -3584,6 +3704,21 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 		   len(state.session.program.types.infos) != state.guard_type_count ||
 		   len(state.session.program.globals) != state.guard_global_count {
 			if session_persist_debug() { fmt.eprintfln("incremental edit: const guard (procs %d/%d types %d/%d globals %d/%d)", len(state.session.program.procs), state.guard_proc_count, len(state.session.program.types.infos), state.guard_type_count, len(state.session.program.globals), state.guard_global_count) }
+			return nil, false
+		}
+	}
+	if const_added {
+		// The re-check of bodies that use the added constant may have
+		// appended entries a fresh check would not have created (a new type,
+		// specialization, global or group). Replaying then could not
+		// reproduce a full build byte for byte, so rebuild instead.
+		if len(state.session.program.procs) != state.guard_proc_count ||
+		   len(state.session.program.types.infos) != state.guard_type_count ||
+		   len(state.session.program.globals) != state.guard_global_count ||
+		   len(state.session.templates) != state.guard_template_count ||
+		   len(state.session.instantiations) != state.guard_inst_count ||
+		   len(state.session.proc_groups) != state.guard_group_count {
+			if session_persist_debug() { fmt.eprintfln("incremental edit: added-const guard (procs %d/%d types %d/%d globals %d/%d templates %d/%d insts %d/%d groups %d/%d)", len(state.session.program.procs), state.guard_proc_count, len(state.session.program.types.infos), state.guard_type_count, len(state.session.program.globals), state.guard_global_count, len(state.session.templates), state.guard_template_count, len(state.session.instantiations), state.guard_inst_count, len(state.session.proc_groups), state.guard_group_count) }
 			return nil, false
 		}
 	}

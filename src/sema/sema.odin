@@ -54505,3 +54505,219 @@ apply_session_const_edits :: proc(s: ^Session, new_consts: []ast.Const_Decl, aff
 	eval_array_len_consts(s.file, &s.program.types)
 	return true
 }
+
+// session_const_name_free reports whether `name` would be the only declaration
+// of its name in the session: no procedure, other constant, global, type,
+// import alias or overload group may share it (a full check would reject a
+// redeclaration, and a shadow would change how existing names resolve).
+@(private)
+session_const_name_free :: proc(s: ^Session, name: string) -> bool {
+	for &p in s.file.procs {
+		if p.name == name {
+			return false
+		}
+	}
+	for &cd in s.file.consts {
+		if cd.name == name {
+			return false
+		}
+	}
+	for &gd in s.file.globals {
+		if gd.name == name {
+			return false
+		}
+	}
+	for &sd in s.file.structs {
+		if sd.name == name {
+			return false
+		}
+	}
+	for &ed in s.file.enums {
+		if ed.name == name {
+			return false
+		}
+	}
+	for &dd in s.file.distincts {
+		if dd.name == name {
+			return false
+		}
+	}
+	for &ud in s.file.unions {
+		if ud.name == name {
+			return false
+		}
+	}
+	for &bd in s.file.bit_sets {
+		if bd.name == name {
+			return false
+		}
+	}
+	for &pt in s.file.proc_types {
+		if pt.name == name {
+			return false
+		}
+	}
+	for &sd in s.file.simd_types {
+		if sd.name == name {
+			return false
+		}
+	}
+	for &im in s.file.imports {
+		if im.alias == name {
+			return false
+		}
+		if im.alias == "" && len(im.path) > 0 {
+			// The loader derives the implicit alias from the path's last
+			// segment; it is not stored in the AST.
+			last := im.path
+			for i := len(last) - 1; i >= 0; i -= 1 {
+				if last[i] == '/' {
+					last = last[i + 1:]
+					break
+				}
+			}
+			if last == name {
+				return false
+			}
+		}
+	}
+	if name == "main" || name == "context" || name == "_" {
+		return false
+	}
+	for &g in s.proc_groups {
+		if g.name == name || call_base_name(g.name) == call_base_name(name) {
+			return false
+		}
+	}
+	if _, is_alias := types.lookup_alias(&s.program.types, name); is_alias {
+		return false
+	}
+	if types.find_named_exact(&s.program.types, name) != types.INVALID {
+		return false
+	}
+	return true
+}
+
+// session_add_const splices one top-level constant declaration into a live
+// session: the AST declaration list, the constant environment's
+// per-declaration entries (one per declaration, in declaration order), its
+// name index, and every pointer the environment keeps into the declaration
+// array (nested `when` groups and overrides). The declaration did not exist
+// when the session was checked, so no already-checked code can depend on its
+// name: every cached value stays valid and the new entry starts unresolved,
+// like any other (array-length registration runs so type positions can use
+// it). Returns false when the environment is not in the assumed shape or the
+// declaration does not check; the caller then falls back to a full check.
+session_add_const :: proc(s: ^Session, ast_index: int, decl: ast.Const_Decl) -> bool {
+	if s == nil || s.file == nil {
+		return false
+	}
+	old := s.file.consts
+	if ast_index < 0 || ast_index > len(old) {
+		return false
+	}
+	// Entries are one per declaration, in declaration order: the full check
+	// builds them that way and the session payload keeps the order.
+	if len(s.const_env.entries) != len(old) {
+		return false
+	}
+	if !session_const_name_free(s, decl.name) {
+		return false
+	}
+	old_base := uintptr(0)
+	if len(old) > 0 {
+		old_base = uintptr(rawptr(&old[0]))
+	}
+	stride := uintptr(size_of(ast.Const_Decl))
+	// decl_repoint maps a pointer into the old declaration array to the same
+	// declaration in the spliced one (nil and out-of-array pointers pass).
+	decl_repoint :: proc(p: ^ast.Const_Decl, base: uintptr, stride: uintptr, old_n, at: int, nc: []ast.Const_Decl) -> ^ast.Const_Decl {
+		if p == nil || old_n == 0 {
+			return p
+		}
+		if uintptr(rawptr(p)) < base {
+			return p
+		}
+		off := uintptr(rawptr(p)) - base
+		if off % stride != 0 {
+			return p
+		}
+		idx := int(off / stride)
+		if idx >= old_n {
+			return p
+		}
+		return &nc[idx if idx < at else idx + 1]
+	}
+	// Splice the declaration; the old array stays alive (its memory is owned
+	// by the session arena) but nothing may point into it afterwards.
+	nc := make([]ast.Const_Decl, len(old) + 1)
+	copy(nc[:ast_index], old[:ast_index])
+	nc[ast_index] = decl
+	nc[ast_index].source_id = 1
+	copy(nc[ast_index + 1:], old[ast_index:])
+	s.file.consts = nc
+
+	// Entries stay one per declaration and in order: insert the new one and
+	// re-point every entry at its declaration's new slot.
+	inject_at(&s.const_env.entries, ast_index, Const_Entry{state = .Unresolved})
+	for &e, i in s.const_env.entries {
+		e.decl = &nc[i]
+	}
+	// Nested when groups and overrides hold their own declaration pointers.
+	for &grp in s.const_env.when_nested_groups {
+		for &cd in grp.candidates {
+			cd = decl_repoint(cd, old_base, stride, len(old), ast_index, nc)
+		}
+	}
+	for &o in s.const_env.nested_overrides {
+		o.decl = decl_repoint(o.decl, old_base, stride, len(old), ast_index, nc)
+	}
+
+	// The name index stores entry indices (ascending per name): shift them
+	// past the insertion and register the new name in its sorted position.
+	tbl := &s.const_env.entry_indices_by_name
+	for i in 0 ..< len(tbl.hashes) {
+		if tbl.hashes[i] == strtab.EMPTY {
+			continue
+		}
+		ent := &tbl.vals[i]
+		if ent.first >= ast_index {
+			ent.first += 1
+		}
+		for j in 0 ..< len(ent.list) {
+			if ent.list[j] >= ast_index {
+				ent.list[j] += 1
+			}
+		}
+	}
+	name := nc[ast_index].name
+	if p := strtab.get_ptr(tbl, name); p != nil {
+		at := len(p.list)
+		for v, j in p.list {
+			if v > ast_index {
+				at = j
+				break
+			}
+		}
+		inject_at(&p.list, at, ast_index)
+		if at == 0 {
+			p.first = ast_index
+		}
+	} else {
+		ne := Const_Name_Entry{first = ast_index}
+		append_fast(&ne.list, ast_index)
+		_, _ = strtab.set(tbl, name, ne)
+	}
+	eval_array_len_consts(s.file, &s.program.types)
+	// Validate the new declaration eagerly, like a full check's constant
+	// validation: an error in it must fail the build even when nothing
+	// references it. A failed evaluation returns false so the caller falls
+	// back and the full check reports the diagnostics.
+	scratch: diag.List
+	defer diag.destroy(&scratch)
+	saved_diags := s.const_env.diags
+	s.const_env.diags = &scratch
+	ok := resolve_const(&s.const_env, ast_index)
+	s.const_env.diags = saved_diags
+	return ok
+}
