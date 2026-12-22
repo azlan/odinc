@@ -47844,16 +47844,18 @@ lazy_prefetch_adopt :: proc(r: ^Ast_Reach, ai: int, diags: ^diag.List) -> (handl
 @(private)
 compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_validated: map[string]bool = nil, diags: ^diag.List = nil, extra_reach: []string = nil, full_entry_package: bool = false) -> []bool #no_bounds_check {
 	n := len(file.procs)
-	r := Ast_Reach{
-		file = file,
-		is_template = is_template,
-		needed = make([]bool, n),
-		base_next = make([]int, n),
-		proc_next = make([]int, n),
-		template_next = make([]int, n),
-		group_next = make([]int, len(file.proc_groups)),
-		group_base_next = make([]int, len(file.proc_groups)),
-	}
+	// Heap-allocated: Ast_Reach is ~42 KB (bloom filters and the 512-entry
+	// head cache) and was the largest SSA frame in the compiler's own build.
+	r := new(Ast_Reach)
+	defer free(r)
+	r.file = file
+	r.is_template = is_template
+	r.needed = make([]bool, n)
+	r.base_next = make([]int, n)
+	r.proc_next = make([]int, n)
+	r.template_next = make([]int, n)
+	r.group_next = make([]int, len(file.proc_groups))
+	r.group_base_next = make([]int, len(file.proc_groups))
 	if diags != nil {
 		if v_off, ok_off := os.lookup_env("ODINC_NO_LAZY_PREFETCH", context.allocator); ok_off && v_off != "" {
 			r.prefetch_off = true
@@ -47898,9 +47900,9 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 			e.proc_head = i
 		}
 		_, _ = strtab.set(&r.heads, apd.name, e)
-		ast_reach_add_plain_bloom(&r, apd.name)
+		ast_reach_add_plain_bloom(r, apd.name)
 		if e.has_dollar {
-			ast_reach_add_plain_bloom(&r, call_base_name(apd.name))
+			ast_reach_add_plain_bloom(r, call_base_name(apd.name))
 		}
 		base_r := declared_base_name(apd.name)
 		r.base_next[i] = -1
@@ -47908,7 +47910,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 			r.base_next[i] = bh_r
 		}
 		_, _ = strtab.set(&r.base_heads, base_r, i)
-		ast_reach_add_plain_bloom(&r, base_r)
+		ast_reach_add_plain_bloom(r, base_r)
 		// The runtime prefix comes from the first `mem_free_all`
 		// procedure (its flattened name is "<prefix>mem_free_all" with
 		// the prefix ending at the last '$'): detect it here, while the
@@ -47928,9 +47930,9 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		r.group_next[i] = e.group_head
 		e.group_head = i
 		_, _ = strtab.set(&r.heads, name, e)
-		ast_reach_add_plain_bloom(&r, name)
+		ast_reach_add_plain_bloom(r, name)
 		base_g := call_base_name(name)
-		ast_reach_add_plain_bloom(&r, base_g)
+		ast_reach_add_plain_bloom(r, base_g)
 		eb, exists_b := strtab.get(&r.heads, base_g)
 		if !exists_b {
 			eb = Ast_Reach_Entry{proc_head = -1, template_head = -1, group_head = -1, group_base_head = -1}
@@ -47969,7 +47971,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 				// The prefix retry only succeeds for suffix names that
 				// actually exist under runtime_prefix; bloom those so
 				// misses cost one cheap hash.
-				ast_reach_add_prefix_name(&r, apd.name)
+				ast_reach_add_prefix_name(r, apd.name)
 			}
 			seed_ctx := false
 			if !is_template[i] {
@@ -48022,7 +48024,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		if rp != "" {
 			for &g_pb in file.proc_groups {
 				if len(g_pb.name) > len(rp) && g_pb.name[:len(rp)] == rp {
-					ast_reach_add_prefix_name(&r, g_pb.name)
+					ast_reach_add_prefix_name(r, g_pb.name)
 				}
 			}
 			map_roots := [?]string{
@@ -48034,7 +48036,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 				"map_reserve_dynamic",
 			}
 			for mr in map_roots {
-				ast_reach_mark_prefixed(&r, mr)
+				ast_reach_mark_prefixed(r, mr)
 			}
 		}
 	}
@@ -48042,23 +48044,23 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 	// callees of replayed procedures, because a pruned body graph cannot be
 	// walked but its stored records name what it reaches.
 	for n in extra_reach {
-		ast_reach_mark_name(&r, n)
+		ast_reach_mark_name(r, n)
 	}
 	for &cd in file.consts {
-		ast_reach_expr(&r, cd.expr)
-		ast_reach_expr(&r, cd.when_cond)
+		ast_reach_expr(r, cd.expr)
+		ast_reach_expr(r, cd.when_cond)
 	}
 	for &gd in file.globals {
-		ast_reach_expr(&r, gd.expr)
+		ast_reach_expr(r, gd.expr)
 	}
 	for &ed in file.enums {
 		for &ef in ed.fields {
-			ast_reach_expr(&r, ef.value)
+			ast_reach_expr(r, ef.value)
 		}
 	}
 	for &sd in file.structs {
 		for pd in sd.poly_defaults {
-			ast_reach_expr(&r, pd)
+			ast_reach_expr(r, pd)
 		}
 	}
 	for len(r.work) > 0 {
@@ -48071,7 +48073,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 			// what they reference must stay reachable (e.g. scandir's
 			// `compar: ... = alphasort`).
 			for &param in apd.params {
-				ast_reach_expr(&r, param.default_expr)
+				ast_reach_expr(r, param.default_expr)
 			}
 			continue
 		}
@@ -48083,7 +48085,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		{
 			// Adoption must be checked before the lazy hook: a prefetched
 			// body has already had its hook cleared by the fetch.
-			handled_pf, ok_pf := lazy_prefetch_adopt(&r, ai, diags)
+			handled_pf, ok_pf := lazy_prefetch_adopt(r, ai, diags)
 			if !handled_pf && apd.lazy.fetch != nil && len(r.work) >= 7 {
 				// Attempting a batch costs a stack scan; candidates persist
 				// in the stack, so attempting every sixteenth pop loses
@@ -48091,37 +48093,37 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 				r.prefetch_pops += 1
 				if r.prefetch_pops >= 16 {
 					r.prefetch_pops = 0
-					lazy_prefetch_maybe(&r, ai)
-					handled_pf, ok_pf = lazy_prefetch_adopt(&r, ai, diags)
+					lazy_prefetch_maybe(r, ai)
+					handled_pf, ok_pf = lazy_prefetch_adopt(r, ai, diags)
 				}
 			}
 			if !handled_pf && apd.lazy.fetch != nil {
 				if !apd.lazy.fetch(apd.lazy.ctx, file, ai, apd.lazy.id, diags) {
-					lazy_prefetch_cleanup(&r)
+					lazy_prefetch_cleanup(r)
 					return nil
 				}
 			} else if handled_pf && !ok_pf {
-				lazy_prefetch_cleanup(&r)
+				lazy_prefetch_cleanup(r)
 				return nil
 			}
 		}
 		if apd.deferred_kind != .None && apd.deferred_name != "" {
-			ast_reach_mark_name(&r, apd.deferred_name)
+			ast_reach_mark_name(r, apd.deferred_name)
 		}
 		for &param in apd.params {
-			ast_reach_expr(&r, param.default_expr)
+			ast_reach_expr(r, param.default_expr)
 		}
 		if apd.is_asm {
-			ast_reach_asm_body(&r, apd.asm_body)
+			ast_reach_asm_body(r, apd.asm_body)
 		}
 		if prune_validated != nil && apd.is_stdlib && apd.deferred_kind == .None && prune_validated[apd.name] {
 			continue
 		}
 		for st in apd.body {
-			ast_reach_stmt(&r, st)
+			ast_reach_stmt(r, st)
 		}
 	}
-	lazy_prefetch_cleanup(&r)
+	lazy_prefetch_cleanup(r)
 	return r.needed
 }
 

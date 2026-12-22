@@ -1887,11 +1887,12 @@ asm_check_outputs_assigned :: proc(c: ^Checker, apd: ^ast.Proc, cp: ^checked.Pro
 	}
 	all_mask := (u64(1) << uint(len(out_idx))) - 1
 
-	// Def mask of one instruction.
-	instr_defs: [4096]u64
-	if len(insts) > len(instr_defs) {
-		return
-	}
+	// Def mask of one instruction. Heap-allocated: a 4096-entry stack array
+	// put 32 KB in this procedure's frame (the largest SSA frame in the
+	// compiler's own build), while an asm template normally has only a
+	// handful of instructions.
+	instr_defs := make([]u64, len(insts))
+	defer delete(instr_defs)
 	for ii in 0 ..< len(insts) {
 		ins := &instrs[insts[ii]]
 		mask: u64 = 0
