@@ -244,35 +244,70 @@ Interface_Generic_Inst :: struct {
 // Interface_Pat_Kind is what one declared parameter of a generic procedure
 // template binds when a call is matched against its stored specializations.
 Interface_Pat_Kind :: enum u8 {
-	// An ordinary parameter: the argument is matched against the
-	// specialization's parameter type.
+	// An ordinary parameter: the argument type is matched against the
+	// parameter's type pattern.
 	Runtime,
 	// `$T: typeid`: the argument is a type, bound to the poly parameter and
 	// consumed at the call site.
 	Type,
-	// `x: $T`: the poly parameter is bound to the argument's type.
-	Poly_Type,
+}
+
+// Pat_Kind is one node of a parameter/return type pattern.
+Pat_Kind :: enum u8 {
+	Poly,         // a poly parameter; `child` is its constraint pattern
+	Ref,          // a concrete type (`ref`)
+	Pointer,
+	Multi_Pointer,
+	Slice,
+	Dynamic,
+	Array,        // fixed length `len`
+	Map,
+	Bit_Set,
+	Simd,         // `len` lanes
+}
+
+// Pat_Node is one node of a type pattern. Children are encoded as an index
+// into the owning node list plus one (0 = none).
+Pat_Node :: struct {
+	kind:   Pat_Kind,
+	poly:   u16,
+	child:  u32,
+	child2: u32,
+	len:    i32,
+	// Ref: the concrete type, resolved to a local ID on import.
+	ref:    ID,
 }
 
 // Interface_Pat_Param is one parameter of a generic procedure template.
 Interface_Pat_Param :: struct {
-	kind:        Interface_Pat_Kind,
-	// Index into the template's poly_names for Type and Poly_Type.
-	poly:        u16,
+	kind: Interface_Pat_Kind,
+	// Type: index into the template's poly_names of the bound parameter.
+	poly: u16,
+	name: string,
+	// Runtime: root of the parameter's type pattern (0 = no pattern).
+	root:        u32,
 	has_default: bool,
 }
 
-// Interface_Proc_Template is a generic procedure template's parameter
-// pattern: enough to infer the poly bounds of a call and select one of the
-// stored specializations by its canonical key. Only templates whose every
-// parameter is Runtime, Type or Poly_Type are recorded; anything else keeps
-// the exact-signature matching of the specialization records.
+// Interface_Proc_Template is a generic procedure template's signature
+// template: poly names, one type pattern per parameter and return, and the
+// replayed default of every parameter. A pruned importer matches a call's
+// argument types against it to infer the poly bounds, and for a builtin
+// wrapper it can synthesize the missing specialization from it (the backend
+// lowers those from name and signature, never from a body).
 Interface_Proc_Template :: struct {
-	name:        string,
-	ordinal:     u32,
-	poly_names:  []string,
-	params:      []Interface_Pat_Param,
-	is_variadic: bool,
+	name:               string,
+	ordinal:            u32,
+	poly_names:         []string,
+	params:             []Interface_Pat_Param,
+	returns:            []u32,
+	defaults:           []Interface_Default,
+	nodes:              []Pat_Node,
+	is_variadic:        bool,
+	variadic_index:     i32,
+	is_builtin_wrapper: bool,
+	contextless:        bool,
+	optional_ok:        bool,
 }
 
 // Interface_Decls is the declaration section of one package interface.
@@ -335,7 +370,13 @@ interface_decls_destroy :: proc(d: ^Interface_Decls) {
 	delete(d.generic_insts)
 	for &pt in d.proc_templates {
 		delete(pt.poly_names)
+		for &pp in pt.params {
+			delete(pp.name)
+		}
 		delete(pt.params)
+		delete(pt.returns)
+		delete(pt.defaults)
+		delete(pt.nodes)
 	}
 	delete(d.proc_templates)
 	d^ = {}
@@ -530,17 +571,40 @@ iw_proc :: proc(w: ^[dynamic]u8, t: ^Table, p: ^Interface_Proc, memo: ^Key_Memo)
 	}
 	ew_u32(w, u32(len(p.defaults)))
 	for d in p.defaults {
-		ew_bool(w, d.has)
-		ew_bool(w, d.is_nil)
-		ew_bool(w, d.is_caller_loc)
-		ew_bool(w, d.is_context)
-		if d.is_context {
-			ew_string(w, d.context_path)
-		}
-		ew_bool(w, d.is_zero)
-		if d.has && !d.is_nil && !d.is_caller_loc && !d.is_context && !d.is_zero {
-			iw_const_value(w, t, d.value, memo)
-		}
+		iw_default(w, t, d, memo)
+	}
+}
+
+// iw_default writes one replayed default argument; ir_default reads it.
+@(private)
+ir_default :: proc(ii: ^Interface_Import, r: ^Export_Reader) -> Interface_Default {
+	d: Interface_Default
+	d.has = er_bool(r)
+	d.is_nil = er_bool(r)
+	d.is_caller_loc = er_bool(r)
+	d.is_context = er_bool(r)
+	if d.is_context {
+		d.context_path = er_string(r)
+	}
+	d.is_zero = er_bool(r)
+	if d.has && !d.is_nil && !d.is_caller_loc && !d.is_context && !d.is_zero {
+		d.value = ir_const_value(ii, r)
+	}
+	return d
+}
+
+@(private)
+iw_default :: proc(w: ^[dynamic]u8, t: ^Table, d: Interface_Default, memo: ^Key_Memo) {
+	ew_bool(w, d.has)
+	ew_bool(w, d.is_nil)
+	ew_bool(w, d.is_caller_loc)
+	ew_bool(w, d.is_context)
+	if d.is_context {
+		ew_string(w, d.context_path)
+	}
+	ew_bool(w, d.is_zero)
+	if d.has && !d.is_nil && !d.is_caller_loc && !d.is_context && !d.is_zero {
+		iw_const_value(w, t, d.value, memo)
 	}
 }
 
@@ -620,17 +684,7 @@ ir_proc :: proc(ii: ^Interface_Import, r: ^Export_Reader) -> (p: Interface_Proc,
 	defaults := make([]Interface_Default, n_defaults) if !fail(ii, r) else nil
 	for _, i in defaults {
 		if fail(ii, r) { break }
-		defaults[i].has = er_bool(r)
-		defaults[i].is_nil = er_bool(r)
-		defaults[i].is_caller_loc = er_bool(r)
-		defaults[i].is_context = er_bool(r)
-		if defaults[i].is_context {
-			defaults[i].context_path = er_string(r)
-		}
-		defaults[i].is_zero = er_bool(r)
-		if defaults[i].has && !defaults[i].is_nil && !defaults[i].is_caller_loc && !defaults[i].is_context && !defaults[i].is_zero {
-			defaults[i].value = ir_const_value(ii, r)
-		}
+		defaults[i] = ir_default(ii, r)
 	}
 	if fail(ii, r) {
 		delete(locals)
@@ -761,6 +815,10 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls, m
 		ew_string(&section, pt.name)
 		ew_u32(&section, pt.ordinal)
 		ew_bool(&section, pt.is_variadic)
+		ew_int(&section, int(pt.variadic_index))
+		ew_bool(&section, pt.is_builtin_wrapper)
+		ew_bool(&section, pt.contextless)
+		ew_bool(&section, pt.optional_ok)
 		ew_u32(&section, u32(len(pt.poly_names)))
 		for pn in pt.poly_names {
 			ew_string(&section, pn)
@@ -769,7 +827,26 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls, m
 		for pp in pt.params {
 			ew_u8(&section, u8(pp.kind))
 			ew_u16(&section, pp.poly)
+			ew_string(&section, pp.name)
+			ew_u32(&section, pp.root)
 			ew_bool(&section, pp.has_default)
+		}
+		ew_u32(&section, u32(len(pt.returns)))
+		for r in pt.returns {
+			ew_u32(&section, r)
+		}
+		ew_u32(&section, u32(len(pt.defaults)))
+		for df in pt.defaults {
+			iw_default(&section, t, df, memo)
+		}
+		ew_u32(&section, u32(len(pt.nodes)))
+		for nd in pt.nodes {
+			ew_u8(&section, u8(nd.kind))
+			ew_u16(&section, nd.poly)
+			ew_u32(&section, nd.child)
+			ew_u32(&section, nd.child2)
+			ew_int(&section, int(nd.len))
+			ew_ref(&section, t, nd.ref, memo)
 		}
 	}
 
@@ -1008,6 +1085,10 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		pt.name = er_string(sr)
 		pt.ordinal = er_u32(sr)
 		pt.is_variadic = er_bool(sr)
+		pt.variadic_index = i32(er_int(sr))
+		pt.is_builtin_wrapper = er_bool(sr)
+		pt.contextless = er_bool(sr)
+		pt.optional_ok = er_bool(sr)
 		n_poly := er_count(sr)
 		poly := make([]string, n_poly) if !fail(ii, sr) else nil
 		for _, i in poly {
@@ -1025,6 +1106,8 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 			if fail(ii, sr) { break }
 			params[i].kind = Interface_Pat_Kind(er_u8(sr))
 			params[i].poly = er_u16(sr)
+			params[i].name = er_string(sr)
+			params[i].root = er_u32(sr)
 			params[i].has_default = er_bool(sr)
 		}
 		if fail(ii, sr) {
@@ -1033,6 +1116,54 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 			break
 		}
 		pt.params = params
+		n_returns := er_count(sr)
+		rets := make([]u32, n_returns) if !fail(ii, sr) else nil
+		for _, i in rets {
+			if fail(ii, sr) { break }
+			rets[i] = er_u32(sr)
+		}
+		if fail(ii, sr) {
+			delete(poly)
+			delete(params)
+			delete(rets)
+			break
+		}
+		pt.returns = rets
+		n_defs := er_count(sr)
+		defs := make([]Interface_Default, n_defs) if !fail(ii, sr) else nil
+		for _, i in defs {
+			if fail(ii, sr) { break }
+			defs[i] = ir_default(ii, sr)
+		}
+		if fail(ii, sr) {
+			delete(poly)
+			delete(params)
+			delete(rets)
+			delete(defs)
+			break
+		}
+		pt.defaults = defs
+		n_nodes := er_count(sr)
+		nodes := make([]Pat_Node, n_nodes) if !fail(ii, sr) else nil
+		for _, i in nodes {
+			if fail(ii, sr) { break }
+			nodes[i].kind = Pat_Kind(er_u8(sr))
+			nodes[i].poly = er_u16(sr)
+			nodes[i].child = er_u32(sr)
+			nodes[i].child2 = er_u32(sr)
+			nodes[i].len = i32(er_int(sr))
+			nref := er_ref(sr)
+			nodes[i].ref = resolve_ref(ii, nref)
+		}
+		if fail(ii, sr) {
+			delete(poly)
+			delete(params)
+			delete(rets)
+			delete(defs)
+			delete(nodes)
+			break
+		}
+		pt.nodes = nodes
 		append_fast(&d.proc_templates, pt)
 	}
 	if fail(ii, sr) {
@@ -1096,31 +1227,54 @@ interface_apply_proc_templates :: proc(t: ^Table, d: ^Interface_Decls) {
 	if t.iface_proc_templates == nil {
 		t.iface_proc_templates = make(map[string]Interface_Proc_Template, len(d.proc_templates))
 	}
+	clone_template :: proc(pt: Interface_Proc_Template) -> Interface_Proc_Template {
+		out := pt
+		out.name = strings.clone(pt.name)
+		out.poly_names = make([]string, len(pt.poly_names))
+		for pn, i in pt.poly_names {
+			out.poly_names[i] = strings.clone(pn)
+		}
+		out.params = make([]Interface_Pat_Param, len(pt.params))
+		copy(out.params, pt.params)
+		for &pp in out.params {
+			pp.name = strings.clone(pp.name)
+		}
+		out.returns = make([]u32, len(pt.returns))
+		copy(out.returns, pt.returns)
+		out.defaults = make([]Interface_Default, len(pt.defaults))
+		copy(out.defaults, pt.defaults)
+		out.nodes = make([]Pat_Node, len(pt.nodes))
+		copy(out.nodes, pt.nodes)
+		return out
+	}
+	destroy_template :: proc(pt: ^Interface_Proc_Template) {
+		delete(pt.name)
+		for pn in pt.poly_names {
+			delete(pn)
+		}
+		delete(pt.poly_names)
+		for &pp in pt.params {
+			delete(pp.name)
+		}
+		delete(pt.params)
+		delete(pt.returns)
+		delete(pt.defaults)
+		delete(pt.nodes)
+		pt^ = {}
+	}
 	for &pt in d.proc_templates {
 		if existing, exists := t.iface_proc_templates[pt.name]; exists {
 			if existing.params == nil || existing.ordinal != pt.ordinal || len(existing.params) != len(pt.params) {
-				if existing.params != nil {
-					delete(existing.params)
-					delete(existing.poly_names)
+				if existing.params != nil || existing.nodes != nil {
+					destroy_template(&existing)
+					existing = Interface_Proc_Template{name = strings.clone(pt.name)}
 				}
 				existing.params = nil
-				existing.poly_names = nil
+				existing.nodes = nil
 				t.iface_proc_templates[pt.name] = existing
 			}
 			continue
 		}
-		poly := make([]string, len(pt.poly_names))
-		for pn, i in pt.poly_names {
-			poly[i] = strings.clone(pn)
-		}
-		params := make([]Interface_Pat_Param, len(pt.params))
-		copy(params, pt.params)
-		t.iface_proc_templates[strings.clone(pt.name)] = Interface_Proc_Template{
-			name = strings.clone(pt.name),
-			ordinal = pt.ordinal,
-			poly_names = poly,
-			params = params,
-			is_variadic = pt.is_variadic,
-		}
+		t.iface_proc_templates[strings.clone(pt.name)] = clone_template(pt)
 	}
 }

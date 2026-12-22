@@ -1685,3 +1685,44 @@ constraint and variadic patterns covers only `new_clone`, while it adds a new
 payload record, a matcher and a synthesis path to the most correctness-
 sensitive part of the cache. The remaining classes are documented here so the
 next round can start from the design.
+
+### Signature templates: inference and synthesis (tenth round)
+
+The design above is now implemented for the shapes the remaining calls need.
+
+Payload: `Interface_Proc_Template` carries, besides the poly names and the
+per-parameter descriptor (`Runtime` or `Type`, name, default flag), a list of
+type-pattern nodes, one root per parameter and per return, one default
+descriptor per parameter, and the template flags (variadic index, builtin
+wrapper, contextless, optional ok). A pattern node is a poly parameter
+(optionally with its constraint pattern, which `lower_type` keeps in
+`te.elem` of a polymorphic type expression - no parser change was needed), a
+concrete type reference, or a constructor (pointer, multi-pointer, slice,
+dynamic, array, map, bit set, SIMD).
+
+Inference matches each argument's checked type against its parameter's
+pattern, binding poly parameters (a bound already set must agree). Concrete
+`Ref` nodes do not constrain the match: the call check afterwards validates
+the argument against the selected specialization (implicit conversions such
+as `^Expr -> ^Node` are the checker's business, not the matcher's).
+
+If no stored specialization carries the inferred key, a builtin wrapper's
+specialization is synthesized: parameter and return types are the patterns
+with the bounds substituted, defaults are the replayable ones, and the
+procedure is registered like `instantiate_generic` does (proc table, name
+index, attached to the group). Non-wrappers keep the retry. The final
+unresolved-call fallback tries every template whose base name matches the
+call, runtime package first.
+
+Result on the OLS probe: 5 -> 4 attempt diagnostics (`new_clone` resolves).
+Remaining: two `map_entry` calls and one `non_zero_append_elems` call -
+their variadic arguments need literal adaptation during bound inference
+(an untyped literal must adopt the element type already bound from the
+container), which the matcher does not do - and the `Clear` mismatch. bst
+check 58.8 ms vs 89.7 ms median. OLS build timing in a heavily loaded window:
+1140.6 ms with interfaces vs 1033.8 ms off, retry still 1 per round, so the
+conclusion is unchanged: no win until the attempt succeeds.
+
+Correctness: `sema` 57/57, `types` 22/22, `x64` 140/140, `export_diff` OK,
+full `tests/e2e.sh` 1504 ok with only the documented load-flaky
+`check_bst_under_150ms` gate failing (150 ms under parallel load).

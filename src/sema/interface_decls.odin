@@ -316,7 +316,26 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 		copy(poly, pt.poly_names)
 		params := make([]types.Interface_Pat_Param, len(pt.params))
 		copy(params, pt.params)
-		append(&d.proc_templates, types.Interface_Proc_Template{name = pt.name, ordinal = pt.ordinal, poly_names = poly, params = params, is_variadic = pt.is_variadic})
+		rets := make([]u32, len(pt.returns))
+		copy(rets, pt.returns)
+		defs := make([]types.Interface_Default, len(pt.defaults))
+		copy(defs, pt.defaults)
+		nodes := make([]types.Pat_Node, len(pt.nodes))
+		copy(nodes, pt.nodes)
+		append(&d.proc_templates, types.Interface_Proc_Template{
+			name = pt.name,
+			ordinal = pt.ordinal,
+			poly_names = poly,
+			params = params,
+			returns = rets,
+			defaults = defs,
+			nodes = nodes,
+			is_variadic = pt.is_variadic,
+			variadic_index = pt.variadic_index,
+			is_builtin_wrapper = pt.is_builtin_wrapper,
+			contextless = pt.contextless,
+			optional_ok = pt.optional_ok,
+		})
 	}
 
 	for name, v in program.types.const_array_lens {
@@ -1062,13 +1081,177 @@ interface_capture_generic_types :: proc(program: ^checked.Program) {
 	}
 }
 
-// interface_capture_proc_templates records the parameter pattern of every
-// generic procedure template that a pruned importer can match a call against:
-// enough to infer the poly bounds and rebuild the canonical instantiation key
-// of a stored specialization. Templates with any other parameter shape (int or
-// string bounds, poly names nested in composite types, ...) are simply not
-// recorded; matching then falls back to the exact-signature rule and a call
-// that does not match retries from source.
+// Pattern_Builder accumulates the type-pattern nodes of one signature
+// template. Children are appended after their parent; their indices are
+// written into the parent once they are known.
+@(private)
+Pattern_Builder :: struct {
+	tt:         ^types.Table,
+	poly_names: []string,
+	nodes:      [dynamic]types.Pat_Node,
+	ok:         bool,
+}
+
+@(private)
+pattern_push :: proc(b: ^Pattern_Builder, node: types.Pat_Node) -> u32 {
+	append(&b.nodes, node)
+	return u32(len(b.nodes))
+}
+
+// pattern_build lowers one type expression to a pattern node, returning its
+// index plus one. Anything not modelled (array lengths that are not fixed,
+// explicit bit-set backing types, procedure types, ...) clears ok.
+@(private)
+pattern_build :: proc(b: ^Pattern_Builder, te: ^ast.Type_Expr) -> u32 {
+	if te == nil || !b.ok {
+		b.ok = false
+		return 0
+	}
+	#partial switch te.kind {
+	case .Polymorphic:
+		idx := -1
+		for pn, i in b.poly_names {
+			if poly_name_eq(pn, te.name) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			b.ok = false
+			return 0
+		}
+		ni := pattern_push(b, types.Pat_Node{kind = .Poly, poly = u16(idx)})
+		if te.elem != nil {
+			ch := pattern_build(b, te.elem)
+			if !b.ok {
+				return 0
+			}
+			b.nodes[ni - 1].child = ch
+		}
+		return ni
+	case .Pointer, .Multi_Pointer, .Slice, .Dynamic:
+		kind := types.Pat_Kind.Pointer
+		#partial switch te.kind {
+		case .Multi_Pointer: kind = .Multi_Pointer
+		case .Slice:         kind = .Slice
+		case .Dynamic:       kind = .Dynamic
+		case:                kind = .Pointer
+		}
+		ni := pattern_push(b, types.Pat_Node{kind = kind})
+		ch := pattern_build(b, te.elem)
+		if !b.ok {
+			return 0
+		}
+		b.nodes[ni - 1].child = ch
+		return ni
+	case .Array:
+		if te.array_len_expr != nil || te.array_len_name != "" || te.array_len < 0 || te.is_sparse || te.array_index_type != nil {
+			b.ok = false
+			return 0
+		}
+		ni := pattern_push(b, types.Pat_Node{kind = .Array, len = i32(te.array_len)})
+		ch := pattern_build(b, te.elem)
+		if !b.ok {
+			return 0
+		}
+		b.nodes[ni - 1].child = ch
+		return ni
+	case .Map:
+		ni := pattern_push(b, types.Pat_Node{kind = .Map})
+		kc := pattern_build(b, te.key_elem)
+		vc := pattern_build(b, te.elem)
+		if !b.ok {
+			return 0
+		}
+		b.nodes[ni - 1].child = kc
+		b.nodes[ni - 1].child2 = vc
+		return ni
+	case .Bit_Set:
+		if te.bitset_underlying_te != nil || te.bitset_underlying != "" || te.bitset_lower_expr != nil || te.bitset_upper_expr != nil || te.is_sparse {
+			b.ok = false
+			return 0
+		}
+		ni := pattern_push(b, types.Pat_Node{kind = .Bit_Set})
+		ch := pattern_build(b, te.elem)
+		if !b.ok {
+			return 0
+		}
+		b.nodes[ni - 1].child = ch
+		return ni
+	case .Simd:
+		if te.array_len_expr != nil || te.array_len_name != "" {
+			b.ok = false
+			return 0
+		}
+		ni := pattern_push(b, types.Pat_Node{kind = .Simd, len = i32(te.array_len)})
+		ch := pattern_build(b, te.elem)
+		if !b.ok {
+			return 0
+		}
+		b.nodes[ni - 1].child = ch
+		return ni
+	case .Named:
+		// A poly name the parser did not fold into a Polymorphic node.
+		for pn, i in b.poly_names {
+			if poly_name_eq(pn, te.name) {
+				return pattern_push(b, types.Pat_Node{kind = .Poly, poly = u16(i)})
+			}
+		}
+		scratch: diag.List
+		id, ok := resolve_type_expr(b.tt, te, &scratch, "pattern type")
+		diag.destroy(&scratch)
+		if !ok || id == types.INVALID || id == types.VOID {
+			b.ok = false
+			return 0
+		}
+		return pattern_push(b, types.Pat_Node{kind = .Ref, ref = id})
+	case:
+		b.ok = false
+		return 0
+	}
+}
+
+// ast_context_field_path classifies a default `context.a.b` expression and
+// returns its field path, like context_field_path does for checked exprs.
+@(private)
+ast_context_field_path :: proc(e: ^ast.Expr) -> (path: string, ok: bool) {
+	if e == nil || e.kind != .Field {
+		return "", false
+	}
+	root := e
+	depth := 0
+	for root != nil && root.kind == .Field {
+		root = root.left
+		depth += 1
+	}
+	if root == nil || root.kind != .Ident || root.name != "context" || depth == 0 {
+		return "", false
+	}
+	names := make([dynamic]string, 0, depth)
+	defer delete(names)
+	cur := e
+	for cur != nil && cur.kind == .Field {
+		append(&names, cur.name)
+		cur = cur.left
+	}
+	buf := make([dynamic]u8, 0, depth * 8)
+	for i := len(names) - 1; i >= 0; i -= 1 {
+		if i != len(names) - 1 {
+			append(&buf, '.')
+		}
+		for j in 0 ..< len(names[i]) {
+			append(&buf, names[i][j])
+		}
+	}
+	return string(buf[:]), true
+}
+
+// interface_capture_proc_templates records the signature template of every
+// generic procedure: poly names, a type pattern per parameter and return, and
+// the replayable default of every parameter. A pruned importer matches call
+// arguments against it to infer the poly bounds, and for a builtin wrapper it
+// can synthesize the missing specialization from it (the backend lowers those
+// from name and signature, never from a body).
 interface_capture_proc_templates :: proc(program: ^checked.Program, templates: []Generic_Template) {
 	for &tmpl, ti in templates {
 		decl := tmpl.decl
@@ -1078,16 +1261,21 @@ interface_capture_proc_templates :: proc(program: ^checked.Program, templates: [
 		if types.package_index_of_name(decl.name) < 0 {
 			continue
 		}
+		b := Pattern_Builder{tt = &program.types, poly_names = tmpl.poly_names[:], ok = true}
+		// Every container below is handed to program.iface_proc_templates on
+		// success, so none of them is deferred-freed: a bailed-out template
+		// frees them explicitly.
 		params := make([dynamic]types.Interface_Pat_Param, 0, len(decl.params))
-		ok := true
-		for &param in decl.params {
+		variadic_index := i32(-1)
+		for &param, pi in decl.params {
 			pp: types.Interface_Pat_Param
+			pp.name = param.name
 			pp.has_default = param.default_expr != nil
 			if len(param.name) > 1 && param.name[0] == '$' {
 				// `$T: typeid` binds a type from a type argument.
 				te := param.type_expr
-				if te == nil || te.kind != .Named || te.name != "typeid" || type_expr_uses_poly(te, tmpl.poly_names[:]) {
-					ok = false
+				if te == nil || te.kind != .Named || te.name != "typeid" || te.elem != nil {
+					b.ok = false
 					break
 				}
 				idx := -1
@@ -1098,36 +1286,119 @@ interface_capture_proc_templates :: proc(program: ^checked.Program, templates: [
 					}
 				}
 				if idx < 0 {
-					ok = false
+					b.ok = false
 					break
 				}
 				pp.kind = .Type
 				pp.poly = u16(idx)
-			} else if param.type_expr != nil && param.type_expr.kind == .Polymorphic {
-				// `x: $T` binds the poly parameter to the argument's type.
-				idx := -1
-				for pn, i in tmpl.poly_names {
-					if poly_name_eq(pn, param.type_expr.name) {
-						idx = i
-						break
-					}
-				}
-				if idx < 0 {
-					ok = false
+			} else {
+				pp.kind = .Runtime
+				if param.by_ptr {
+					b.ok = false
 					break
 				}
-				pp.kind = .Poly_Type
-				pp.poly = u16(idx)
-			} else if param.type_expr == nil || !type_expr_uses_poly(param.type_expr, tmpl.poly_names[:]) {
-				pp.kind = .Runtime
-			} else {
-				ok = false
-				break
+				if param.type_expr != nil {
+					pp.root = pattern_build(&b, param.type_expr)
+				} else if param.default_expr != nil {
+					// Untyped default (`loc := #caller_location`,
+					// `allocator := context.allocator`): the parameter's type
+					// is the default's.
+					de := param.default_expr
+					#partial switch de.kind {
+					case .Caller_Location:
+						pp.root = pattern_push(&b, types.Pat_Node{kind = .Ref, ref = types.CALLER_LOCATION})
+					case .Field:
+						if path, ok_p := ast_context_field_path(de); ok_p && !strings.contains(path, ".") {
+							if ct, ct_ok := context_field_type(&program.types, path); ct_ok {
+								pp.root = pattern_push(&b, types.Pat_Node{kind = .Ref, ref = ct})
+							} else {
+								b.ok = false
+							}
+						} else {
+							b.ok = false
+						}
+					case:
+						b.ok = false
+					}
+				} else {
+					b.ok = false
+				}
+				if !b.ok {
+					break
+				}
+				if param.variadic {
+					variadic_index = i32(pi)
+				}
 			}
 			append(&params, pp)
+			if !b.ok {
+				break
+			}
 		}
-		if !ok {
+		if !b.ok {
 			delete(params)
+			delete(b.nodes)
+			continue
+		}
+		returns := make([dynamic]u32, 0, len(decl.returns) + 1)
+		if decl.return_type != nil {
+			// A single unnamed `-> T` is stored on the declaration itself.
+			r := pattern_build(&b, decl.return_type)
+			if b.ok {
+				append(&returns, r)
+			}
+		}
+		for &ret in decl.returns {
+			r := pattern_build(&b, ret.type_expr)
+			if !b.ok {
+				break
+			}
+			append(&returns, r)
+		}
+		if !b.ok {
+			delete(params)
+			delete(returns)
+			delete(b.nodes)
+			continue
+		}
+		defaults := make([dynamic]types.Interface_Default, 0, len(decl.params))
+		for &param in decl.params {
+			df: types.Interface_Default
+			if param.default_expr != nil {
+				de := param.default_expr
+				df.has = true
+				#partial switch de.kind {
+				case .Nil_Literal:
+					df.is_nil = true
+				case .Caller_Location:
+					df.is_caller_loc = true
+				case .Set_Literal:
+					if len(de.args) != 0 {
+						b.ok = false
+					} else {
+						df.is_zero = true
+					}
+				case .Field:
+					if path, ok := ast_context_field_path(de); ok {
+						df.is_context = true
+						df.context_path = path
+					} else {
+						b.ok = false
+					}
+				case:
+					b.ok = false
+				}
+			}
+			append(&defaults, df)
+			if !b.ok {
+				break
+			}
+		}
+		if !b.ok {
+			delete(params)
+			delete(returns)
+			delete(defaults)
+			delete(b.nodes)
 			continue
 		}
 		// Same declaration identity as the specialization records: the
@@ -1148,7 +1419,14 @@ interface_capture_proc_templates :: proc(program: ^checked.Program, templates: [
 			ordinal = ordinal,
 			poly_names = poly,
 			params = params[:],
+			returns = returns[:],
+			defaults = defaults[:],
+			nodes = b.nodes[:],
 			is_variadic = decl.variadic,
+			variadic_index = variadic_index,
+			is_builtin_wrapper = decl.is_builtin_wrapper,
+			contextless = decl.contextless,
+			optional_ok = decl.optional_ok,
 		})
 	}
 }

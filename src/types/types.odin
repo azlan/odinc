@@ -582,8 +582,17 @@ table_destroy :: proc(t: ^Table) {
 		for name, pt in t.iface_proc_templates {
 			delete(name)
 			delete(pt.name)
+			for pn in pt.poly_names {
+				delete(pn)
+			}
 			delete(pt.poly_names)
+			for &pp in pt.params {
+				delete(pp.name)
+			}
 			delete(pt.params)
+			delete(pt.returns)
+			delete(pt.defaults)
+			delete(pt.nodes)
 		}
 		delete(t.iface_proc_templates)
 	}
