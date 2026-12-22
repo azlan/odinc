@@ -62,9 +62,10 @@ gap is per-procedure code quality, not structure - after the round OLS is
 1,400,486 instructions (mov 620,733, lea 120,442, movups 97,782) against the
 reference's 535,643, i.e. the stack-machine value model (every intermediate in
 a frame slot) is the dominant cost now. The SSA backend, which does allocate
-registers, produces a comparable 6,042,199 bytes of text on OLS, so closing
-the rest needs optimization-level work (mem2reg-style promotion, local value
-caching), not another copy helper.
+registers, produces 6,035,431 bytes of text (6,400,928-byte executable) on
+OLS - comparable, and the direct backend is now the smaller of the two - so
+closing the rest needs optimization-level work (mem2reg-style promotion,
+local value caching), not another copy helper.
 
 ### Coverage
 
