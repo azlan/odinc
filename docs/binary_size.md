@@ -1,3 +1,96 @@
+## M8.210 (tentative) - direct backend: block-scoped value cache
+
+The stack-machine value model is the dominant remaining cost (M8.209: OLS at
+1,400,104 instructions against the reference's 535,643), so this round extends
+the frame-slot move peephole from an adjacent-instruction fusion into a
+block-scoped value cache: a frame slot's value is remembered in a register
+until the register is overwritten, the slot is re-stored, or control flow
+reaches a boundary.
+
+Baseline in this worktree at main 0f4401fa, `ODINC_NO_CACHE=1`: hello
+(`fmt.println("hi")`) text 403,977 / exe 481,888; bst text 454,025 / exe
+535,392; OLS (`/var/tmp/ols_incr`, `build src -collection:src=src
+-no-bounds-check`) text 5,860,303 / exe 6,213,952.
+
+### Design
+
+`Peep_State` gains `cache`, eight `Peep_Entry{slot, reg, bits}` records: the
+low `bits` bits of frame slot `[rbp + disp]` equal the low bits of `reg`
+(`bits` is 64 after a 64-bit store/load, 32 after a 32-bit one). A load of the
+slot consults it: an exact hit drops the load, a hit of another register
+becomes `mov dst, reg` (or the 32-bit form, which keeps the zero-extension),
+and a `movsxd` reload takes the sign-extension of the cached low word. A load
+also records its result, so `mov rax, [s] ... mov rcx, [s]` skips the second
+load. The key is the rbp-relative displacement the access was expressed with
+(the arena rebase to R15 happens later, in the memory-operand encoder, so a
+slot always has one key).
+
+The soundness rules, each enforced at one place:
+
+- A cached register is only trusted until it is written: every helper in
+  `encoder.odin` that writes a general-purpose register calls `peep_kill`
+  (the r/m and reg destinations are classified centrally in `emit_alu_rr` and
+  `emit_mem_op`; the remaining direct-append helpers were audited one by one).
+- A frame store of known width updates its slot's entry, a partial store
+  (byte/word/SSE) or a pop to memory invalidates it.
+- A store through any other base register drops the whole cache: a pointer to
+  a frame slot can live anywhere. (rsp-based stores are exempt - they address
+  the outgoing argument area below the frame.) Calls drop it too (they clobber
+  registers and may write escaped slots), as do label binds, jumps and
+  returns. A jcc keeps it: the fall-through path sees the same registers, and
+  its target starts with a label bind, which drops it.
+- Raw emissions that bypass the helpers (rep string ops, inline asm bytes,
+  atomics, syscalls, the TLS sequences) clear it explicitly.
+
+### The audit is the feature
+
+An incomplete register-write audit is a silent miscompile, not a missed
+optimization. The first build of the cache passed hello, bst and OLS, but the
+e2e case `const_operands`
+(`if (x ~ 128) != (x ~ c128)`) failed: `xor rax, imm32` did not kill the
+entry for rax, so the reload of `x` for the right-hand side was dropped and
+both sides compared the same register. Putting the kill in
+`emit_alu_r64_imm32` (for every extension except cmp) fixed it; the same
+audit pass also found the memory-form `movzx`/`movsx` and
+`lea [base + index*scale + disp]` helpers. No test failed after that.
+
+### Results
+
+| program | text before | text after | exe before | exe after | cache hits |
+|---|---|---|---|---|---|
+| hello | 403,977 | **399,147** | 481,888 | **477,792** | 1,225 |
+| bst | 454,025 | **448,866** | 535,392 | **527,200** | 1,321 |
+| OLS | 5,860,303 | **5,796,287** | 6,213,952 | **6,148,416** | 14,120 |
+
+OLS instructions: 1,400,104 -> 1,390,487. Compile time is unchanged within
+noise (bst `check` 133 ms median before, 129 ms after; hello build 191 ms both,
+interleaved best-of-six under the timing lock; OLS build 1,002 ms before,
+997 ms after).
+
+### What the cache does not fix
+
+The cache serves ~14 K loads on OLS. Offline simulation of the same linear
+stream says the ceiling is not much higher: ~16 K if a store through an
+unknown pointer only killed entries whose slot address actually escaped, and
+~25 K if such stores never aliased the frame at all (and the frame-slot
+aliasing rule already exempts rsp, which addresses only the outgoing area -
+that exemption alone was worth 2,878 hits). Even a perfect aliasing analysis
+would therefore roughly double a small number. The 2.6x instruction gap is
+the absence of a register allocator for expression values - every
+intermediate still round-trips RAX and a frame slot - not the adjacency of
+store and reload, which is what a block cache can see.
+
+### Coverage
+
+- hello prints `hi`; OLS builds and runs (`ols version dev`); an out-of-range
+  index still reports `odinc: index out of bounds` (exit 1).
+- `odin test src/backend/x64`: 134 pass (the peephole tests now expect the
+  cache's longer reach, plus a new `test_value_cache_block_scope` covering
+  survival across unrelated instructions and death on a register write, an
+  aliasing store and a call); `src/ir`: 54 pass (with `ODINC_BIN`);
+  `src/sema`: 57 pass.
+- `tests/e2e.sh` (full, `E2E_JOBS=4`): 1,472 cases pass, 0 fail.
+
 ## M8.209 (tentative) - OLS: bulk stack-argument copies and zero fills, leaf compound assignment, movzx REX, switch chains
 
 The hello-specific structural wins are exhausted (M8.204/M8.205), so this round
