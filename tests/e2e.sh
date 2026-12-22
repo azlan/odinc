@@ -12494,6 +12494,20 @@ main :: proc() {
 	_ = &s[1].wz[j]
 }'
 
+# Slicing a multi-lane swizzle is rejected like the reference: the swizzle is
+# an intermediate array value, not a place. A direct swizzle store is still a
+# valid assignment target (see the swizzle store cases above).
+expect_reject swizzle_slice_not_addressable "Cannot slice array 'a.xy\[0:1\]', value is not addressable" 'package main
+main :: proc() {
+	a := [4]int{1, 2, 3, 4}
+	_ = a.xy[0:1]
+}'
+expect_reject soa_swizzle_slice_not_addressable "Cannot slice array 's\[1\].wz\[0:1\]', value is not addressable" 'package main
+main :: proc() {
+	s: #soa[2][4]int
+	_ = s[1].wz[0:1]
+}'
+
 # Iterating a multi-lane swizzle iterates the intermediate array value: the
 # lanes are materialized once (a body write to the base is not observed), and
 # the loop variable is a value, so no address of the swizzle is taken.

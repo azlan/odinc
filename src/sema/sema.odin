@@ -24550,13 +24550,56 @@ is_place :: proc(tt: ^types.Table, e: ^checked.Expr) -> bool {
 			return false
 		}
 		// A multi-lane #simd swizzle is a computed vector value, not a place:
-		// write it with simd.replace (an array swizzle stays assignable).
+		// write it with simd.replace.
 		if simd_selection_base(tt, e.args[0].type) {
 			return false
 		}
-		return is_place(tt, e.args[0])
+		// A multi-lane array swizzle is an intermediate array value, not a
+		// place: it cannot be sliced, indexed or addressed (the reference
+		// materializes the swizzled lanes). A direct store into it is still
+		// allowed - see is_swizzle_store_target.
+		if len(e.indices) > 1 {
+			return false
+		}
+		// A single lane selects one element: it is a place when the swizzle
+		// chain underneath is rooted at one (`c.zyx.x` selects through the
+		// intermediate swizzle but stores into c itself).
+		return swizzle_root_is_place(tt, e.args[0])
 	}
 	return false
+}
+
+// swizzle_root_is_place follows a chain of swizzles to the expression they
+// select from and reports whether that is a place.
+@(private)
+swizzle_root_is_place :: proc(tt: ^types.Table, e: ^checked.Expr) -> bool {
+	x := e
+	for x != nil && x.kind == .Swizzle && len(x.args) == 1 {
+		x = x.args[0]
+	}
+	return is_place(tt, x)
+}
+
+// is_swizzle_store_target reports whether e is a multi-lane swizzle written
+// directly (`a.xy = v`, `a.xy += v`). The reference allows that store - it
+// assigns the selected lanes in place - even though the swizzle is an
+// intermediate array value everywhere else (not a place for indexing, slicing
+// or address-of). A #simd swizzle is not a store target: write it with
+// simd.replace.
+@(private)
+is_swizzle_store_target :: proc(tt: ^types.Table, e: ^checked.Expr) -> bool {
+	if e == nil || e.kind != .Swizzle || len(e.args) != 1 || len(e.indices) < 2 {
+		return false
+	}
+	if simd_selection_base(tt, e.args[0].type) {
+		return false
+	}
+	// Chained swizzles store through every layer: `a.xy.yx = v` writes the
+	// lanes `a[1]` and `a[0]` in that order.
+	if is_place(tt, e.args[0]) {
+		return true
+	}
+	return is_swizzle_store_target(tt, e.args[0])
 }
 
 @(private)
@@ -24570,7 +24613,11 @@ is_lvalue :: proc(tt: ^types.Table, e: ^checked.Expr) -> bool {
 	if e.kind == .Index && index_base_is_map(tt, e) {
 		return true
 	}
-	return is_place(tt, e)
+	if is_place(tt, e) {
+		return true
+	}
+	// A direct swizzle store is an assignment target without being a place.
+	return is_swizzle_store_target(tt, e)
 }
 
 // soa_column_base_is_addressable reports whether an #soa value's storage can be
@@ -32719,7 +32766,9 @@ diag.add(c.diags, e.pos, "slicing requires an array, string, or slice, got %s", 
 			result_type = types.add_soa(&c.program.types, types.info_of(&c.program.types, soa_base_ty).elem, 2, 0)
 		case .Array:
 			if !is_place(&c.program.types, base) {
-				diag.add(c.diags, e.pos, "Cannot slice array '%s', value is not addressable", expr_text(e))
+				// The reference anchors the error at the start of the sliced
+				// expression (`a.xy[0:1]` at `a`), not at the bracket.
+				diag.add(c.diags, value_pos(e), "Cannot slice array '%s', value is not addressable", expr_text(e))
 				return nil
 			}
 			fallthrough
