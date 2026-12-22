@@ -138,6 +138,19 @@ m_layout_blocks :: proc(fn: ^M_Function) -> m_layout_result {
 		}
 	}
 
+	// Predecessor counts: among two unplaced successors, chaining into the
+	// one with fewer predecessors wastes fewer edges (a block can be the
+	// fallthrough of only one predecessor).
+	preds := make([]int, nb, context.temp_allocator)
+	for b in 0 ..< nb {
+		for k in 0 ..< succ_n[b] {
+			t := succs[b][k]
+			if t >= 0 && t != b {
+				preds[t] += 1
+			}
+		}
+	}
+
 	// Greedy trace: follow one preferred successor per block.
 	order := make([dynamic]int, 0, nb, context.temp_allocator)
 	placed := make([]bool, nb, context.temp_allocator)
@@ -153,9 +166,17 @@ m_layout_blocks :: proc(fn: ^M_Function) -> m_layout_result {
 		pick := -1
 		if succ_n[b] == 2 {
 			// succs[0] is the branch target, succs[1] the original
-			// fallthrough (or the partner of a Jcc/Jmp pair): follow the
-			// fallthrough first.
-			pick = placed[succs[b][1]] ? succs[b][0] : succs[b][1]
+			// fallthrough (or the partner of a Jcc/Jmp pair).
+			t, o := succs[b][0], succs[b][1]
+			if placed[o] {
+				pick = t
+			} else if placed[t] {
+				pick = o
+			} else if preds[t] != preds[o] {
+				pick = preds[t] < preds[o] ? t : o
+			} else {
+				pick = o
+			}
 		} else if succ_n[b] == 1 {
 			pick = succs[b][0]
 		}
