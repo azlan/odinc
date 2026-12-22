@@ -14293,6 +14293,19 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A wide negative literal is only range-checked against a numeric expected
+# type: a bool expectation (the condition of `&&`, an argument to a bool
+# parameter) leaves it untyped and the check happens at its conversion.
+build_and_run wide_neg_bool_context 42 'package main
+f :: proc(ok: bool) -> bool { return ok }
+main :: proc() -> int {
+	v: i128 = 5
+	x: bool
+	x = -(1 << 100) <= v && v < 1 << 90
+	if !x { return 1 }
+	if !f(-(1 << 100) <= v) { return 2 }
+	return 42
+}'
 build_and_run generic_local_array_len 42 'package main
 
 len_of :: proc($T: typeid) -> int {

@@ -29430,17 +29430,25 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				return nil
 			}
 			if left.kind == .Int_Literal && left.type == types.INT {
-				allow_wide_neg := c.expected_type != types.INVALID && ((types.is_integer(&c.program.types, c.expected_type) && types.integer_size(&c.program.types, c.expected_type) >= 16) || types.is_float(&c.program.types, c.expected_type))
+				// The range check only makes sense when the untyped value will
+				// be converted to the expected numeric type. A non-numeric
+				// expectation (e.g. bool, from a comparison used as a
+				// condition or argument) leaves the constant untyped, and the
+				// range is checked at its eventual conversion like the
+				// reference does.
+				exp_numeric := c.expected_type != types.INVALID && (types.is_integer(&c.program.types, c.expected_type) || types.is_float(&c.program.types, c.expected_type))
+				allow_wide_neg := exp_numeric && ((types.is_integer(&c.program.types, c.expected_type) && types.integer_size(&c.program.types, c.expected_type) >= 16) || types.is_float(&c.program.types, c.expected_type))
 				// -(1 << 127) is the i128 minimum and is representable even
 				// though the positive magnitude is not.
 				if left.int_value == 0 && left.int_hi == (u64(1) << 63) {
 					allow_wide_neg = true
 				}
-				// With no expected type the untyped constant remains untyped and
-				// the range check happens at the conversion to a concrete type
-				// (e.g. `foo(i128, -(1 << 100))` is valid, `x := -(1 << 100)` is
-				// not). Allow it when the negated value fits in 128 bits.
-				if c.expected_type == types.INVALID && left.int_hi < (u64(1) << 63) {
+				// With no numeric expected type the untyped constant remains
+				// untyped and the range check happens at the conversion to a
+				// concrete type (e.g. `foo(i128, -(1 << 100))` is valid,
+				// `x := -(1 << 100)` is not). Allow it when the negated value
+				// fits in 128 bits.
+				if !exp_numeric && left.int_hi < (u64(1) << 63) {
 					allow_wide_neg = true
 				}
 				if !allow_wide_neg && (left.int_hi != 0 || left.int_value > (u64(1) << 63)) {
