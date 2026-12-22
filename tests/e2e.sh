@@ -23864,6 +23864,56 @@ else
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
 
+# A procedure that becomes unreachable must not stay in the image: the
+# emission replay starts from its stored reach set, so a re-check that loses
+# the last reference has to invalidate the entry (otherwise the dead
+# procedure's code is retained with its old offsets).
+SP12_DIR="$TMP/sess_shrink_proj"
+SP12_CACHE="$TMP/sess_shrink_cache"
+mkdir -p "$SP12_DIR"
+cat > "$SP12_DIR/main.odin" <<'ODINEOF'
+package main
+
+import "core:fmt"
+
+side :: proc(x: int) -> int {
+	return x * 3 + 1
+}
+
+add :: proc(a, b: int) -> int {
+	return a + b + side(1)
+}
+
+main :: proc() {
+	fmt.println(add(1, 2))
+}
+ODINEOF
+sp12_build() {
+	( cd "$SP12_DIR" && timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP12_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" "$@" )
+}
+if sp12_build build main.odin -o prog >/dev/null 2>&1; then
+	sed -i 's/return a + b + side(1)/return a + b/' "$SP12_DIR/main.odin"
+	if sp12_build build main.odin -o prog >"$TMP/sp12.out" 2>"$TMP/sp12.err"; then
+		( cd "$SP12_DIR" && timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP12_CACHE.ref" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build main.odin -o prog_ref >/dev/null 2>&1 )
+		if cmp -s "$SP12_DIR/prog" "$SP12_DIR/prog_ref" &&
+		   [[ "$("$SP12_DIR/prog")" == "$("$SP12_DIR/prog_ref")" ]]; then
+			echo "ok   incremental_uncalled_proc_not_retained"
+			pass=$((pass + 1))
+		else
+			echo "FAIL incremental_uncalled_proc_not_retained: dead procedure retained in the image" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL incremental_uncalled_proc_not_retained: rebuild failed" >&2
+		cat "$TMP/sp12.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_uncalled_proc_not_retained: seed build failed" >&2
+	fail=$((fail + 1))
+fi
+pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+
 # A rejected resume must not leak its diagnostics into the fallback check:
 # after a daemon restart, a semantic error is reported exactly once (the full
 # build's diagnostic), and fixing it builds again.

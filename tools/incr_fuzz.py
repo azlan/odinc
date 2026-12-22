@@ -30,6 +30,7 @@ formed.
 Usage:
   ODIN_ROOT=/home/yuzer/code/Odin tools/incr_fuzz.py --compiler bin/odinc
   tools/incr_fuzz.py --workload hello,bst --seed 0,1,2 --steps 100
+  tools/incr_fuzz.py --workload testing --seed 0 --steps 100   # -build-mode:test
   tools/incr_fuzz.py --workload ols --ols-root /home/yuzer/code/ols --steps 30
   tools/incr_fuzz.py --ref-mode same          # skip the no-cache reference
   tools/incr_fuzz.py --strict                 # layout-only diffs fail too
