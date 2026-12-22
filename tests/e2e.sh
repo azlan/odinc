@@ -2426,6 +2426,78 @@ g :: proc() -> int {
 }
 main :: proc() { _ = g() }'
 
+# A trailing call to a `-> !` (never-returning) procedure terminates the
+# procedure: no return is required after it. fmt.panicf is declared `-> !`,
+# and the call may be spelled through a procedure value.
+build_and_run trailing_panicf 42 'package main
+import "core:fmt"
+f :: proc(x: int) -> int {
+	switch x {
+	case 1:
+		return 10
+	}
+	fmt.panicf("bad %d", x)
+}
+main :: proc() -> int {
+	if f(1) != 10 { return 1 }
+	return 42
+}'
+
+build_and_run trailing_never_proc 42 'package main
+die :: proc() -> ! { panic("boom") }
+f :: proc(x: int) -> int {
+	switch x {
+	case 1:
+		return 10
+	}
+	die()
+}
+main :: proc() -> int {
+	if f(1) != 10 { return 1 }
+	return 42
+}'
+
+build_and_run trailing_never_proc_value 42 'package main
+die :: proc() -> ! { panic("boom") }
+f :: proc(x: int) -> int {
+	switch x {
+	case 1:
+		return 10
+	}
+	p := die
+	p()
+}
+main :: proc() -> int {
+	if f(1) != 10 { return 1 }
+	return 42
+}'
+
+build_and_run_ssa trailing_never_proc_ssa 42 'package main
+die :: proc() -> ! { panic("boom") }
+f :: proc(x: int) -> int {
+	switch x {
+	case 1:
+		return 10
+	}
+	die()
+}
+main :: proc() -> int {
+	if f(1) != 10 { return 1 }
+	return 42
+}'
+
+# ... but an ordinary call at the end does not terminate the procedure.
+expect_reject missing_return_after_normal_call "missing return" 'package main
+import "core:fmt"
+f :: proc(x: int) -> int {
+	switch x {
+	case 1:
+		return 10
+	}
+	fmt.printfln("not diverging %d", x)
+}
+main :: proc() {}'
+
 build_and_run stack_arguments_eight_ints 36 'package main
 sum8 :: proc(a, b, c, d, e, f, g, h: int) -> int { return a + b + c + d + e + f + g + h }
 main :: proc() -> int { return sum8(1, 2, 3, 4, 5, 6, 7, 8) }'

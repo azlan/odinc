@@ -15347,11 +15347,11 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		c.ok = false
 	}
 	c.instantiation_depth -= 1
-	if c.ok && c.procedure.return_type != types.VOID && len(c.procedure.returns) <= 1 && !sequence_always_returns(c.procedure.stmts[:]) {
+	if c.ok && c.procedure.return_type != types.VOID && len(c.procedure.returns) <= 1 && !sequence_always_returns(c, c.procedure.stmts[:]) {
 		diag.add(c.diags, decl.end_pos, "missing return statement in procedure '%s'", decl.name)
 		c.ok = false
 	}
-	if c.ok && len(c.procedure.returns) > 1 && !sequence_always_returns(c.procedure.stmts[:]) {
+	if c.ok && len(c.procedure.returns) > 1 && !sequence_always_returns(c, c.procedure.stmts[:]) {
 		diag.add(c.diags, decl.end_pos, "missing return statement in procedure '%s'", decl.name)
 		c.ok = false
 	}
@@ -46482,12 +46482,12 @@ stmt_contains_own_break :: proc(stmts: []^checked.Stmt, label: string) -> bool {
 }
 
 @(private)
-sequence_always_returns :: proc(stmts: []^checked.Stmt) -> bool {
+sequence_always_returns :: proc(c: ^Checker, stmts: []^checked.Stmt) -> bool {
 	for s in stmts {
 		if s == nil {
 			continue
 		}
-		if stmt_always_returns(s) {
+		if stmt_always_returns(c, s) {
 			return true
 		}
 	}
@@ -46495,18 +46495,20 @@ sequence_always_returns :: proc(stmts: []^checked.Stmt) -> bool {
 }
 
 @(private)
-stmt_always_returns :: proc(s: ^checked.Stmt) -> bool {
+stmt_always_returns :: proc(c: ^Checker, s: ^checked.Stmt) -> bool {
 	#partial switch s.kind {
 	case .Return:
 		return true
 	case .Expr:
-		return s.expr != nil && s.expr.kind == .Panic
+		// A trailing expression that never transfers control back terminates
+		// the procedure: panic/unreachable or a call to a `-> !` procedure.
+		return expr_diverges(c, s.expr)
 	case .For:
 		return s.cond == nil && !stmt_contains_own_break(s.body, s.label)
 	case .Block:
-		return sequence_always_returns(s.body)
+		return sequence_always_returns(c, s.body)
 	case .If:
-		return len(s.else_body) > 0 && sequence_always_returns(s.body) && sequence_always_returns(s.else_body)
+		return len(s.else_body) > 0 && sequence_always_returns(c, s.body) && sequence_always_returns(c, s.else_body)
 	case .Switch:
 		has_default := false
 		if len(s.cases) == 0 {
@@ -46514,11 +46516,11 @@ stmt_always_returns :: proc(s: ^checked.Stmt) -> bool {
 		}
 		next_returns := false
 		for ci := len(s.cases) - 1; ci >= 0; ci -= 1 {
-			c := s.cases[ci]
-			if c.is_default {
+			sc := s.cases[ci]
+			if sc.is_default {
 				has_default = true
 			}
-			case_returns := sequence_always_returns(c.body) || (c.has_fallthrough && next_returns)
+			case_returns := sequence_always_returns(c, sc.body) || (sc.has_fallthrough && next_returns)
 			if !case_returns {
 				return false
 			}
@@ -53450,7 +53452,7 @@ types.add_alias(&program.types, cd.name, tid)
 				append_fast(&c.procedure.stmts, rs)
 			}
 		}
-		if c.ok && len(c.procedure.returns) > 0 && !c.procedure.is_never && !sequence_always_returns(c.procedure.stmts[:]) {
+		if c.ok && len(c.procedure.returns) > 0 && !c.procedure.is_never && !sequence_always_returns(&c, c.procedure.stmts[:]) {
 			diag.add(diags, apd.end_pos, "missing return statement in procedure '%s'", apd.name)
 			c.ok = false
 		}
@@ -53943,7 +53945,7 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 		if !force_local_const_marks(&c, saved_lcm_sess) {
 			c.ok = false
 		}
-		if c.ok && len(c.procedure.returns) > 0 && !c.procedure.is_never && !sequence_always_returns(c.procedure.stmts[:]) {
+		if c.ok && len(c.procedure.returns) > 0 && !c.procedure.is_never && !sequence_always_returns(&c, c.procedure.stmts[:]) {
 			diag.add(diags, apd.end_pos, "missing return statement in procedure '%s'", apd.name)
 			c.ok = false
 		}
