@@ -387,6 +387,19 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 
 	placed := make([]bool, proc_count)
 	defer delete(placed)
+	// The replay appends the cached module piece by piece; reserving the
+	// cached totals up front keeps the dynamic arrays from regrowing (and
+	// recopying) the whole module during the loop.
+	reserve(&m.e.code, len(cache.text))
+	reserve(&m.relocations, len(cache.relocations))
+	reserve(&m.call_fixups, len(cache.call_fixups))
+	reserve(&m.proc_value_fixups, len(cache.proc_value_fixups))
+	reserve(&m.helper_call_fixups, len(cache.helper_call_fixups))
+	reserve(&m.hasher_value_fixups, len(cache.hasher_value_fixups))
+	reserve(&m.memcmp_fixups, len(cache.memcmp_fixups))
+	reserve(&m.bounds_fixups, len(cache.bounds_fixups))
+	reserve(&m.rodata_proc_fixups, len(cache.rodata_proc_fixups))
+	reserve(&m.deep_eq_pending, len(cache.deep_eq_fixups))
 	for i in 0 ..< proc_count {
 		if !m.reachable[i] {
 			continue
