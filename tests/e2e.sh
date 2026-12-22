@@ -27985,6 +27985,54 @@ else
 	fail=$((fail + 1))
 fi
 
+# A shared library's initializer stages binary operands in RBX, which is
+# callee-saved: the loader keeps its link_map there across the DT_INIT call,
+# so a clobbered RBX crashed every odinc-built .so inside call_init before
+# any user code ran.
+mkdir -p "$TMP/shlib_rbx"
+cat > "$TMP/shlib_rbx/mylib.odin" <<'EOF'
+package mylib
+
+staged_result: i32
+
+@(init)
+init :: proc() {
+	a := i32(7)
+	b := i32(3)
+	c := i32(2)
+	// The right operand is not a simple leaf: the left value is staged in RBX.
+	staged_result = a + b * c
+}
+
+@(export)
+lib_value :: proc "c" () -> i32 {
+	return staged_result
+}
+EOF
+cat > "$TMP/shlib_rbx/app.odin" <<'EOF'
+package app
+
+foreign import mylib "libmylib.so"
+
+foreign mylib {
+	lib_value :: proc "c" () -> i32 ---
+}
+
+main :: proc() {
+	assert(lib_value() == 13)
+}
+EOF
+if odinc_bin build "$TMP/shlib_rbx/mylib.odin" -build-mode:dll -out:"$TMP/shlib_rbx/libmylib.so" 2>"$TMP/shlib_rbx/lib.err" &&
+   odinc_bin build "$TMP/shlib_rbx/app.odin" -out:"$TMP/shlib_rbx/app" 2>"$TMP/shlib_rbx/app.err" &&
+   run_bin "$TMP/shlib_rbx/app"; then
+	echo "ok   shared_library_init_preserves_rbx"
+	pass=$((pass + 1))
+else
+	echo "FAIL shared_library_init_preserves_rbx" >&2
+	cat "$TMP/shlib_rbx/lib.err" "$TMP/shlib_rbx/app.err" 2>/dev/null >&2 || true
+	fail=$((fail + 1))
+fi
+
 # --- Vendor re-audit round regressions -----------------------------------
 
 # A distinct type over a b8-family boolean (vendor:sdl2 declares
