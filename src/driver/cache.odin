@@ -756,6 +756,15 @@ manifest_write :: proc(context_key: packages.Fingerprint, content_key: packages.
 			}
 		}
 		if !code_ok {
+			// The loader already mixed this file's token stream while
+			// lexing it for parsing; only files it never lexed (the entry
+			// package, excluded files) are tokenized here.
+			if id, cached := paths.code_ids[path]; cached {
+				code = id
+				code_ok = true
+			}
+		}
+		if !code_ok {
 			code, code_ok = code_identity_file(path)
 			if !code_ok {
 				return

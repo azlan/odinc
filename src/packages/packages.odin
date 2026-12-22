@@ -86,6 +86,14 @@ Pending_File :: struct {
 	lex_ok:     bool,
 	parse_ok:   bool,
 	diags:      diag.List,
+	// code_id is the comment-insensitive identity of this file's token
+	// stream, mixed while the file is lexed for parsing (the persistent
+	// caches' manifest needs exactly this hash; re-lexing every file to
+	// produce it was a full second pass over the program). code_id_ok is
+	// false when the file was never lexed (excluded by a build tag, or a
+	// lexer error), and the manifest falls back to tokenizing it itself.
+	code_id:    Fingerprint,
+	code_id_ok: bool,
 }
 
 Pending_Task :: struct {
@@ -171,6 +179,23 @@ fingerprint_add_string :: proc(fp: ^Fingerprint, s: string) {
 	fingerprint_add_bytes(fp, transmute([]u8)s)
 }
 
+// code_identity_tokens mixes a token stream into fp: kind and text of every
+// token except comments and the EOF marker. It is the comment-insensitive
+// source identity the persistent caches key on (two texts with the same
+// identity parse to the same AST), computed here while a file is lexed
+// anyway instead of in a second tokenization pass.
+code_identity_tokens :: proc(fp: ^Fingerprint, tokens: []lexer2.Token) {
+	for t in tokens {
+		if t.kind == .Token_Comment || t.kind == .Token_EOF {
+			continue
+		}
+		kind: [1]u8
+		kind[0] = u8(t.kind)
+		fingerprint_add_bytes(fp, kind[:])
+		fingerprint_add_string(fp, t.text)
+	}
+}
+
 // fingerprint_add_bytes_both updates two fingerprints with the same byte
 // sequence in a single pass over the data. The result is identical to
 // calling fingerprint_add_bytes on each in turn (same per-call mix points);
@@ -241,6 +266,11 @@ Manifest_Paths :: struct {
 	// Paths whose bytes are baked into the image but are not source (#load
 	// targets): the image cache validates them by stat only.
 	strict: [dynamic]string,
+	// Comment-insensitive code identity per source file, filled by the
+	// loader from the token streams it already produced. A file missing here
+	// (the entry package's files, or one the loader never lexed) is tokenized
+	// by the manifest writer itself.
+	code_ids: map[string]Fingerprint,
 }
 
 // Prune_Dep is one direct import of a pruned package: the alias as written in
@@ -811,6 +841,19 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	delete(pool.jobs)
 	delete(pool.prep_jobs)
 	ctx.parse_pool = nil
+	if ctx.manifest != nil {
+		// The parse workers computed each file's code identity while lexing;
+		// hand it to the manifest so writing it does not re-tokenize the
+		// whole program. Excluded files were never lexed and stay absent
+		// (the manifest writer tokenizes those itself).
+		for &pkg in ctx.packages {
+			for &pf in pkg.pending {
+				if pf.loc != nil && pf.code_id_ok {
+					ctx.manifest.code_ids[pf.loc.path] = pf.code_id
+				}
+			}
+		}
+	}
 	if ctx.ok && !merge_pending_packages(&ctx) {
 		ctx.ok = false
 	}
@@ -2548,6 +2591,10 @@ parse_pending_file :: proc(pkg: ^Package, fi: int) {
 	l2tokens := lexer2.lex_all(&src, &pf.diags)
 	pf.lex_ok = len(pf.diags.items) == 0
 	if pf.lex_ok {
+		code_fp := fingerprint_new()
+		code_identity_tokens(&code_fp, l2tokens)
+		pf.code_id = code_fp
+		pf.code_id_ok = true
 		p2file^, p2ok = parser2.parse_official(&src, l2tokens, &pf.diags, lazy_bodies_enabled)
 	}
 	if p2ok && lazy_bodies_enabled && len(p2file.lazy_bodies) > 0 {

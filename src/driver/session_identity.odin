@@ -220,7 +220,7 @@ session_file_identity :: proc(path, text: string, fr: Session_File_Ranges) -> (r
 		return rec, false
 	}
 	codep := packages.fingerprint_new()
-	code_identity_tokens(&codep, tokens)
+	packages.code_identity_tokens(&codep, tokens)
 	rec.code = codep
 	// Declaration identity (the tokens outside every body) and per-procedure
 	// body identity in one pass: the body ranges are disjoint and in source

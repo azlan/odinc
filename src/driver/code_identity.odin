@@ -17,20 +17,6 @@ import "../lexer2"
 import "../packages"
 import src "../source"
 
-// code_identity_tokens mixes a token stream into fp: kind and text of every
-// token except comments and the EOF marker.
-code_identity_tokens :: proc(fp: ^packages.Fingerprint, tokens: []lexer2.Token) {
-	for t in tokens {
-		if t.kind == .Token_Comment || t.kind == .Token_EOF {
-			continue
-		}
-		kind: [1]u8
-		kind[0] = u8(t.kind)
-		packages.fingerprint_add_bytes(fp, kind[:])
-		packages.fingerprint_add_string(fp, t.text)
-	}
-}
-
 // code_identity_text tokenizes one source text. ok=false on a lexer error
 // (the caller must then treat the identity as unknown, never as a match).
 code_identity_text :: proc(text: string) -> (fp: packages.Fingerprint, ok: bool) {
@@ -45,7 +31,7 @@ code_identity_text :: proc(text: string) -> (fp: packages.Fingerprint, ok: bool)
 		return {}, false
 	}
 	fp = packages.fingerprint_new()
-	code_identity_tokens(&fp, tokens)
+	packages.code_identity_tokens(&fp, tokens)
 	return fp, true
 }
 
