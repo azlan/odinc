@@ -1609,3 +1609,26 @@ identical bit sets, 493 anonymous and 2624 named, that interning should have
 merged), two `map_entry` conversions with more than one argument, two
 undeclared runtime builtin-wrapper members (`new_clone`,
 `non_zero_append_elems`), and one `Clear` declaration mismatch.
+
+### Named bit sets intern like anonymous ones (ninth round)
+
+`SymbolStructTags :: bit_set[SymbolStructTag]` and an inline
+`bit_set[SymbolStructTag]` field were two types (an anonymous interned one and
+a named one). `add_named_bit_set` appended a fresh `Bit_Set` record without
+consulting `bit_set_ids` and without recording itself there, while
+`add_bit_set` interns by (element, bits, range, backing type) - so a named bit
+set was an alias that did not alias. The key builder is now shared
+(`bit_set_key`), a named bit set reuses an interned type when one exists
+(registering its name on it), and records itself when it creates one.
+
+OLS probe: 7 -> 5 attempt diagnostics. Timings (5 rounds, fresh processes):
+OLS 637.4 ms vs 653.8 ms medians (retry still 1 per round), bst 61.9 ms vs
+100.2 ms. The pruned+retry OLS binary is byte-identical to the cache-enabled
+unpruned reference (`sha256 c5417e83...`) and runs. `sema` 57/57, `types`
+22/22, `x64` 140/140, `export_diff` OK, full `tests/e2e.sh` 1505 ok / 0 FAIL.
+
+Remaining 5: two `map_entry` intrinsic calls and two unqualified runtime
+wrapper calls (`new_clone`, `non_zero_append_elems`) that need the first
+specialization of a generic builtin wrapper (no stored specialization when
+the call is the first in the program - template AST retention), and one
+`Clear` declaration mismatch in OLS's `load_semantics`.

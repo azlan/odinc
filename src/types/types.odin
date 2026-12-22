@@ -1543,17 +1543,7 @@ add_bit_set :: proc(t: ^Table, elem: ID, nbits: int, lower: i64 = 0, upper_in: i
 	}
 	upper := upper_in if has_upper else lower + i64(nbits) - 1
 	kbuf: [128]u8
-	koff := 0
-	koff = key_write_i64(kbuf[:], koff, i64(elem))
-	kbuf[koff] = '/'; koff += 1
-	koff = key_write_i64(kbuf[:], koff, i64(nbits))
-	kbuf[koff] = '/'; koff += 1
-	koff = key_write_i64(kbuf[:], koff, lower)
-	kbuf[koff] = '/'; koff += 1
-	koff = key_write_i64(kbuf[:], koff, upper)
-	kbuf[koff] = '/'; koff += 1
-	koff = key_write_i64(kbuf[:], koff, i64(underlying))
-	bkey := string(kbuf[:koff])
+	bkey := bit_set_key(kbuf[:], elem, nbits, lower, upper, underlying)
 	if id, ok := t.bit_set_ids[bkey]; ok {
 		return id
 	}
@@ -1598,10 +1588,42 @@ add_bit_set :: proc(t: ^Table, elem: ID, nbits: int, lower: i64 = 0, upper_in: i
 	return id
 }
 
+// bit_set_key is the structural identity of a bit set (element type, bit
+// count, member range and optional backing type); shared by the anonymous and
+// the named constructors so both intern to the same type.
+@(private)
+bit_set_key :: proc(kbuf: []u8, elem: ID, nbits: int, lower: i64, upper: i64, underlying: ID) -> string {
+	koff := 0
+	koff = key_write_i64(kbuf, koff, i64(elem))
+	kbuf[koff] = '/'; koff += 1
+	koff = key_write_i64(kbuf, koff, i64(nbits))
+	kbuf[koff] = '/'; koff += 1
+	koff = key_write_i64(kbuf, koff, lower)
+	kbuf[koff] = '/'; koff += 1
+	koff = key_write_i64(kbuf, koff, upper)
+	kbuf[koff] = '/'; koff += 1
+	koff = key_write_i64(kbuf, koff, i64(underlying))
+	return string(kbuf[:koff])
+}
+
 add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int, lower: i64 = 0, upper_in: i64 = 0, has_upper := false, underlying: ID = INVALID) -> ID {
 	name_copy := make([]u8, len(name))
 	copy(name_copy, name)
 	owned_name := string(name_copy)
+	upper := upper_in if has_upper else lower + i64(nbits) - 1
+	// A named bit set is an alias of its structural type, exactly like the
+	// anonymous form: reuse an interned one instead of creating a second type
+	// for the same declaration (`X :: bit_set[E]` and a field `bit_set[E]`
+	// must share one ID).
+	if t.bit_set_ids == nil {
+		t.bit_set_ids = make(map[string]ID)
+	}
+	kbuf_nb: [128]u8
+	bkey_nb := bit_set_key(kbuf_nb[:], elem, nbits, lower, upper, underlying)
+	if id_nb, ok_nb := t.bit_set_ids[bkey_nb]; ok_nb {
+		register_named_type(t, owned_name, id_nb)
+		return id_nb
+	}
 	size := (nbits + 7) / 8
 	if size < 1 {
 		size = info_of(t, elem).size
@@ -1623,7 +1645,6 @@ add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int, lower: 
 	} else {
 		size = 16
 	}
-	upper := upper_in if has_upper else lower + i64(nbits) - 1
 	append_fast(&t.infos, Info{
 		kind = .Bit_Set,
 		size = size,
@@ -1638,6 +1659,9 @@ add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int, lower: 
 	})
 	_id := ID(len(t.infos) - 1)
 	register_named_type(t, owned_name, _id)
+	kclone_nb := make([]u8, len(bkey_nb))
+	copy(kclone_nb, bkey_nb)
+	t.bit_set_ids[string(kclone_nb)] = _id
 	return _id
 }
 
