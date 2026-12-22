@@ -282,6 +282,78 @@ ra_peephole_jmp_next :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 	fn.insts = out
 }
 
+// ra_peephole_fold_addr folds an address materialization into the load that
+// consumes it. After allocation the common shape is
+//
+//	mov R, S        (or lea R, S + k)
+//	load R, R
+//
+// where the load overwrites the address register: reading S (at S + k) instead
+// leaves every register holding exactly what it held before, so the first
+// instruction is pure waste. Only adjacent instructions are considered, and
+// only when the load's destination is the address register itself.
+@(private)
+ra_peephole_fold_addr :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
+	remove := make([]bool, len(fn.insts))
+	defer delete(remove)
+	changed := false
+	for i in 0 ..< len(fn.insts) {
+		self := &fn.insts[i]
+		if self.par == 0 && self.op == .Mov && (self.dst.kind == .GP || self.dst.kind == .XMM) && self.dst.kind == self.a.kind && self.dst.id == self.a.id && self.dst.word == self.a.word {
+			// A move of a register onto itself.
+			remove[i] = true
+			alloc.peeps += 1
+			changed = true
+			continue
+		}
+		if i == 0 {
+			continue
+		}
+		cur := &fn.insts[i]
+		if cur.op != .Load || cur.a.kind != .GP || cur.dst.kind != .GP || cur.a.id != cur.dst.id {
+			continue
+		}
+		if cur.a.word != 0 || cur.dst.word != 0 {
+			continue
+		}
+		prev := &fn.insts[i - 1]
+		if prev.par != 0 || prev.dst.kind != .GP || prev.dst.id != cur.a.id {
+			continue
+		}
+		#partial switch prev.op {
+		case .Mov:
+			if prev.a.kind == .GP && prev.a.id == prev.dst.id {
+				continue
+			}
+			cur.a = prev.a
+		case .Lea:
+			if prev.a.kind == .GP && prev.a.id == prev.dst.id && prev.imm == 0 {
+				continue
+			}
+			cur.a = prev.a
+			cur.imm += prev.imm
+		case:
+			continue
+		}
+		remove[i - 1] = true
+		alloc.peeps += 1
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	old := fn.insts
+	out := make([dynamic]M_Instr, 0, len(old))
+	defer delete(old)
+	for &inst, k in old {
+		if remove[k] {
+			continue
+		}
+		append(&out, inst)
+	}
+	fn.insts = out
+}
+
 // ra_peepholes runs the post-allocation cleanups on the rewritten MIR.
 @(private)
 ra_peepholes :: proc(fn: ^M_Function, alloc: ^M_Alloc, tt: ^types.Table) {
@@ -290,4 +362,5 @@ ra_peepholes :: proc(fn: ^M_Function, alloc: ^M_Alloc, tt: ^types.Table) {
 	}
 	ra_peephole_cmp_jcc(fn, alloc)
 	ra_peephole_jmp_next(fn, alloc)
+	ra_peephole_fold_addr(fn, alloc)
 }

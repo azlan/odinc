@@ -34,6 +34,31 @@ M_Encoder :: struct {
 	// or 0 when the frame is not over-aligned. Stack_Addr walks from the
 	// original rbp, like the direct emitter.
 	rbp_save_disp: i32,
+	// Byte ranges emitted by shared helper sequences that patch their own
+	// internal branches immediately (helper_patch_labels): a branch inside
+	// one is never re-encoded, so its self-patched displacements stay valid
+	// when the code around the range is compacted.
+	opaque: [dynamic]Code_Range,
+}
+
+@(private)
+Code_Range :: struct {
+	lo, hi: int,
+}
+
+@(private)
+enc_mark_opaque :: proc(s: ^M_Encoder, lo: int) {
+	append(&s.opaque, Code_Range{lo = lo, hi = len(s.m.e.code)})
+}
+
+@(private)
+enc_in_opaque :: proc(s: ^M_Encoder, pos: int) -> bool {
+	for r in s.opaque {
+		if pos >= r.lo && pos < r.hi {
+			return true
+		}
+	}
+	return false
 }
 
 // --- Labels ---
@@ -130,7 +155,7 @@ enc_relax_and_patch :: proc(s: ^M_Encoder, proc_start: int, lens: SSA_Emit_Lens)
 		changed = false
 		probe := pos_map_build(shapes, &cuts, &removed)
 		for &sh in shapes {
-			if sh.short {
+			if sh.short || enc_in_opaque(s, sh.start) {
 				continue
 			}
 			disp := pos_map_pos(probe, sh.target) - (pos_map_pos(probe, sh.start) + 2)
@@ -1275,6 +1300,7 @@ encode_mir :: proc(m: ^Module_Builder, fn: ^M_Function, alloc: ^M_Alloc) {
 	}
 	defer delete(s.labels)
 	defer delete(s.fixups)
+	defer delete(s.opaque)
 	// Labels created during selection occupy 0..<fn.next_label; reserve them
 	// so labels created while encoding (helper sequences) get fresh ids.
 	for _ in 0 ..< fn.next_label {
@@ -1370,7 +1396,11 @@ enc_helper_labels :: proc(s: ^M_Encoder, helper: proc(p: ^Proc_Builder)) {
 	pb := &s.tmp_pb
 	labels_lo := len(pb.labels)
 	fix_lo := len(pb.jump_fixups)
+	opaque_lo := len(s.m.e.code)
 	helper(pb)
+	// The helper's internal branches are patched to rel32 right here; keep
+	// relaxation out of its bytes so those displacements stay exact.
+	enc_mark_opaque(s, opaque_lo)
 	helper_patch_labels(s.m, pb)
 	resize(&pb.labels, labels_lo)
 	resize(&pb.jump_fixups, fix_lo)
@@ -2174,7 +2204,11 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		if gi < 0 || gi >= len(s.m.tls_offsets) || s.m.tls_offsets[gi] < 0 {
 			panic("ssa: thread-local global without a TLS offset")
 		}
+		opaque_lo := len(s.m.e.code)
 		emit_tls_addr(&s.tmp_pb, gi)
+		// The freestanding/shared TLS path emits the registry helper inline,
+		// with its internal branches already patched: keep relaxation out.
+		enc_mark_opaque(s, opaque_lo)
 		enc_store_gp(s, inst.dst, .RAX)
 
 	case .Atomic_RMW:
