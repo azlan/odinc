@@ -22,7 +22,7 @@ foreign parallel_libc {
 @(private)
 PARALLEL_MAX_WORKERS :: 7
 
-// parallel_worker_count resolves the worker bound: PARALLEL_MAX_WORKERS by
+// worker_count resolves the worker bound: PARALLEL_MAX_WORKERS by
 // default, narrowed by ODINC_PARALLEL_WORKERS (0 runs every parallel phase
 // inline, which the store and replay differentials use to compare paths).
 worker_count :: proc() -> int {
