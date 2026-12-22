@@ -2539,6 +2539,40 @@ check :: proc(x: int, p: proc()) -> int {
 }
 main :: proc() {}'
 
+# The reference's procedure-group overload comparison ignores the diverging
+# marker: `proc()` and `proc() -> !` are distinct types, yet a call can never
+# tell the two members apart, so the group is rejected as a duplicate.
+expect_reject proc_group_never_duplicate "has the same type as another procedure" 'package main
+a :: proc() {}
+b :: proc() -> ! { panic("x") }
+group :: proc{a, b}
+main :: proc() { group() }'
+
+# A diverging member against one with results clashes on the results instead.
+expect_reject proc_group_never_results "has the same parameters but different results" 'package main
+a :: proc() -> int { return 1 }
+b :: proc() -> ! { panic("x") }
+group :: proc{a, b}
+main :: proc() { group() }'
+
+# Same parameters, different result types: also a results clash.
+expect_reject proc_group_result_types "has the same parameters but different results" 'package main
+a :: proc() -> int { return 1 }
+b :: proc() -> bool { return true }
+group :: proc{a, b}
+main :: proc() { group() }'
+
+# Members a call can tell apart by their parameters stay a valid group.
+build_and_run proc_group_distinct_params 42 'package main
+a :: proc(x: int) -> int { return x }
+b :: proc(x: string) -> int { return len(x) }
+group :: proc{a, b}
+main :: proc() -> int {
+	if group(1) != 1 { return 1 }
+	if group("ab") != 2 { return 2 }
+	return 42
+}'
+
 # ... but an ordinary call at the end does not terminate the procedure.
 expect_reject missing_return_after_normal_call "missing return" 'package main
 import "core:fmt"

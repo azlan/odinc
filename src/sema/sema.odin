@@ -48859,12 +48859,52 @@ type_exprs_identical :: proc(a, b: ^ast.Type_Expr, m: ^Poly_Map) -> bool {
 	return false
 }
 
-// proc_decls_identical_type reports whether two procedure declarations denote
-// the same procedure type.
+// type_expr_is_never reports whether a type expression is the `never` marker
+// the parser lowers `!` to. A diverging procedure has no results in the
+// reference's procedure type (Proc.diverging sits beside an empty result
+// tuple), so `-> !` compares as an empty result list.
 @(private)
-proc_decls_identical_type :: proc(a, b: ^ast.Proc) -> bool {
-	if a.contextless != b.contextless || a.variadic != b.variadic || len(a.params) != len(b.params) || len(a.returns) != len(b.returns) {
-		return false
+type_expr_is_never :: proc(te: ^ast.Type_Expr) -> bool {
+	return te != nil && te.kind == .Named && te.pkg == "" && te.name == "never" && len(te.type_args) == 0
+}
+
+@(private)
+proc_decl_result_count :: proc(p: ^ast.Proc) -> int {
+	if p.returns != nil {
+		return len(p.returns)
+	}
+	if p.return_type != nil && !type_expr_is_never(p.return_type) {
+		return 1
+	}
+	return 0
+}
+
+@(private)
+proc_decl_result_type :: proc(p: ^ast.Proc, i: int) -> ^ast.Type_Expr {
+	if p.returns != nil {
+		return p.returns[i].type_expr
+	}
+	return p.return_type
+}
+
+// Proc_Decl_Match is how two members of a procedure group compare: no clash,
+// the same type, or the same parameters with different results.
+@(private)
+Proc_Decl_Match :: enum {
+	Different,
+	Same,
+	Result_Differs,
+}
+
+// proc_decls_compare mirrors the reference's are_proc_types_overload_safe:
+// two members with the same parameters cannot be told apart by a call,
+// whatever their results. The reference's comparison ignores the diverging
+// marker, so `proc()` and `proc() -> !` collide, while a member with results
+// against a diverging one clashes on the results instead.
+@(private)
+proc_decls_compare :: proc(a, b: ^ast.Proc) -> Proc_Decl_Match {
+	if a.contextless != b.contextless || a.variadic != b.variadic || len(a.params) != len(b.params) {
+		return .Different
 	}
 	m: Poly_Map
 	defer {
@@ -48874,21 +48914,25 @@ proc_decls_identical_type :: proc(a, b: ^ast.Proc) -> bool {
 	for &pa, i in a.params {
 		pb := &b.params[i]
 		if (len(pa.name) > 0 && pa.name[0] == '$') != (len(pb.name) > 0 && pb.name[0] == '$') {
-			return false
+			return .Different
 		}
 		if pa.variadic != pb.variadic || pa.by_ptr != pb.by_ptr || pa.any_int != pb.any_int {
-			return false
+			return .Different
 		}
 		if !type_exprs_identical(pa.type_expr, pb.type_expr, &m) {
-			return false
+			return .Different
 		}
 	}
-	for &ra, i in a.returns {
-		if !type_exprs_identical(ra.type_expr, b.returns[i].type_expr, &m) {
-			return false
+	a_results := proc_decl_result_count(a)
+	if a_results != proc_decl_result_count(b) {
+		return .Result_Differs
+	}
+	for i in 0 ..< a_results {
+		if !type_exprs_identical(proc_decl_result_type(a, i), proc_decl_result_type(b, i), &m) {
+			return .Result_Differs
 		}
 	}
-	return type_exprs_identical(a.return_type, b.return_type, &m)
+	return .Same
 }
 
 @(private)
@@ -48943,10 +48987,14 @@ check_proc_group_member_types :: proc(file: ^ast.File, member_index: map[string]
 			if a.where_expr != nil && b.where_expr != nil && (len(a.poly_names) > 0 || len(b.poly_names) > 0) {
 				continue
 			}
-			if !proc_decls_identical_type(a, b) {
+			#partial switch proc_decls_compare(a, b) {
+			case .Different:
 				continue
+			case .Same:
+				diag.add_note(diags, a.name_pos, b.name_pos, "Overloaded procedure '%s' has the same type as another procedure in the procedure group '%s'", gd.members[i], gd.name)
+			case .Result_Differs:
+				diag.add_note(diags, a.name_pos, b.name_pos, "Overloaded procedure '%s' has the same parameters but different results in the procedure group '%s'", gd.members[i], gd.name)
 			}
-			diag.add_note(diags, a.name_pos, b.name_pos, "Overloaded procedure '%s' has the same type as another procedure in the procedure group '%s'", gd.members[i], gd.name)
 			ok = false
 		}
 	}
