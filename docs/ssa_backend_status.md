@@ -635,6 +635,64 @@ one (2-address form) and fold a spilled second (or, for commutative ops,
 first) operand into the instruction's memory form; the fold count is reported
 as `folded reload(s)`.
 
+## Randomized codegen differential (tools/codegen_fuzz.py)
+
+`tools/codegen_fuzz.py` generates seeded, small, well-typed Odin programs and
+executes them differentially: every program is compiled three ways - odinc
+direct, odinc `-backend:ssa`, and the official oracle - and the three
+binaries' stdout and exit codes are compared. It complements the hand-written
+INTERP/PAIR corpus in `src/ir/lower_test.odin` with randomized coverage.
+
+**Coverage.** A program is a handful of independent blocks, each rendered as
+its own procedure (so block deletion is always a valid shrink). Block kinds:
+integers of every width (i8..i128, u8..u128) with `+ - * / % & | ~ &~`,
+comparisons, min/max/abs, boundary values and wrapping, compound assignments,
+constant and variable shifts at 0, width-1, width and past width; f16/f32/f64
+arithmetic, comparisons and conversions; bools; runes; enums (u8- and
+i16-backed) with bit_sets (incl/excl, `in`, `card`, transmute); arrays
+(indexing, value copies, iteration), slices (sub-slices aliasing the backing
+array), dynamic arrays (append/resize/pop), maps (int and string keys,
+lookups, `in`, `delete_key`, iteration folded order-independently); structs
+(field mutation, copies, pointers to fields), unions (type switch and
+two-value assertions); pointers (to locals, elements and fields, through
+procs); multi-return and named-return procedures, `defer` (reverse order, in
+loops, on named results); switch/if/for (continue/break/while/range); 128-bit
+arithmetic, division and shifts; conversions between every representation;
+and package-level constant folding (`when` included). Every computed value is
+printed, so stdout is a complete trace of the program's results.
+
+**Determinism.** No time, randomness, pointer value or map iteration order is
+printed - the reference's own map iteration order varies run to run, so map
+iteration is folded into order-independent sums instead. Each compile/run is
+capped (`ulimit -v 8G` plus timeouts) and runs in its own /var/tmp scratch
+directory.
+
+**Triage.** A mismatch is classified as a miscompile (odinc vs oracle) or a
+backend divergence (direct vs SSA only), saved with all three outputs, and
+minimized by greedily deleting blocks and then individual lines while the
+same mismatch signature persists; every candidate is recompiled, so invalid
+programs are rejected.
+
+**Results.** 9 seeds x 200 programs = 1800 programs: 0 mismatches, 0 invalid
+(600 programs on seeds 1-3 and 1200 on seeds 4-9, ~3 programs/s with 8
+workers). The minimizer was validated separately (a 4-block/116-line program
+shrinks to the single offending line in 11 compile attempts).
+
+**Finding (fixed): float conversion of a typed signed `Int_Literal`.** The
+first 30-program campaign found `f64(i32(-7))` evaluating to `1.8446744e19`
+(the f64 of the sign-extended two's complement image read as unsigned;
+`f32` and `f16` gave the same wrong magnitude and `+Inf`) in both backends,
+so the checked constant itself was wrong. A typed signed `Int_Literal`
+stores its value sign-extended, but `checked_const_int_value128` read every
+literal as a non-negative magnitude; the checker's float coercions
+(`coerce_expr` and the conversion-call fold) trusted that. It now reads a
+typed signed literal as signed (narrow values through their sign-extended
+low word, 128-bit values through `int_hi`), and the two float-coercion sites
+go through it. `u32(4294967289)` and positive values were already correct;
+i8/i16/i64 happened to be right because their folds fell back to the exact
+constant evaluator, while i32/rune fit the wrong fold. Regression:
+`const_float_conversion_signed_literals` in `tests/e2e.sh`.
+
 ## Evidence
 
 ## M8.234 (tentative) Stack and frame size: the SSA self-build census, near-optimal layout, two stack fixes
