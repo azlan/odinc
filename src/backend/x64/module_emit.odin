@@ -23359,16 +23359,21 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			if is_aggregate_type(p, local_type) {
 				sz_il := types.size_of(&p.m.program.types, local_type)
 				p.simd_dst_used = false
-				if stmt.expr != nil && inline_hint_rhs(stmt.expr) {
-					p.simd_dst_hint = -int(local_disp_of(p, stmt.local))
-					p.simd_dst_size = sz_il
-				}
-				emit_expr(p, stmt.expr) // address of source aggregate
-				used_il := p.simd_dst_used
-				p.simd_dst_hint = 0
-				p.simd_dst_used = false
-				if !used_il {
-					emit_copy_bytes_to(e, sz_il, .RBP, local_disp_of(p, stmt.local))
+				if stmt.expr != nil && stmt.expr.kind == .Local {
+					// A local source is a static frame slot: copy slot to slot.
+					emit_copy_rbp_to_rbp(e, local_disp_of(p, stmt.expr.local), local_disp_of(p, stmt.local), sz_il)
+				} else {
+					if stmt.expr != nil && inline_hint_rhs(stmt.expr) {
+						p.simd_dst_hint = -int(local_disp_of(p, stmt.local))
+						p.simd_dst_size = sz_il
+					}
+					emit_expr(p, stmt.expr) // address of source aggregate
+					used_il := p.simd_dst_used
+					p.simd_dst_hint = 0
+					p.simd_dst_used = false
+					if !used_il {
+						emit_copy_bytes_to(e, sz_il, .RBP, local_disp_of(p, stmt.local))
+					}
 				}
 			} else if is_float_kind(local_kind) {
 				emit_expr(p, stmt.expr)
@@ -23409,6 +23414,16 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			for i in 0 ..< len(stmt.locals) {
 				local_index := stmt.locals[i]
 				local_type := p.procedure.locals[local_index].type
+				src := stmt.exprs[i]
+				// A local source is a static frame slot: copy slot to slot
+				// instead of materializing both addresses in registers.
+				if src != nil && src.kind == .Local && is_aggregate_type(p, local_type) {
+					sz := types.size_of(&p.m.program.types, local_type)
+					if sz > 0 {
+						emit_copy_rbp_to_rbp(e, local_disp_of(p, src.local), local_disp_of(p, local_index), sz)
+						continue
+					}
+				}
 				emit_expr(p, stmt.exprs[i])
 				emit_store_value_at_rbp(p, local_type, local_disp_of(p, local_index))
 			}
@@ -23801,21 +23816,26 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			// op could write the destination while an enclosing expression
 			// still reads it.
 			p.simd_dst_used = false
-			if direct_a && stmt.expr != nil && inline_hint_rhs(stmt.expr) {
-				p.simd_dst_hint = -int(local_disp_of(p, stmt.lhs.local))
-				p.simd_dst_size = sz_a
-			}
-			emit_expr(p, stmt.expr) // source address
-			used_a := p.simd_dst_used
-			p.simd_dst_hint = 0
-			p.simd_dst_used = false
-			if !used_a {
-				if direct_a {
-					lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.lhs.local))
-				} else {
-					mov_r64_m64(e, .RCX, .RBP, -i32(assign_a_off)) // destination address
+			if direct_a && stmt.expr != nil && stmt.expr.kind == .Local {
+				// Both ends are static frame slots: copy slot to slot.
+				emit_copy_rbp_to_rbp(e, local_disp_of(p, stmt.expr.local), local_disp_of(p, stmt.lhs.local), sz_a)
+			} else {
+				if direct_a && stmt.expr != nil && inline_hint_rhs(stmt.expr) {
+					p.simd_dst_hint = -int(local_disp_of(p, stmt.lhs.local))
+					p.simd_dst_size = sz_a
 				}
-				emit_copy_bytes(e, sz_a)
+				emit_expr(p, stmt.expr) // source address
+				used_a := p.simd_dst_used
+				p.simd_dst_hint = 0
+				p.simd_dst_used = false
+				if !used_a {
+					if direct_a {
+						emit_copy_bytes_to(e, sz_a, .RBP, local_disp_of(p, stmt.lhs.local))
+					} else {
+						mov_r64_m64(e, .RCX, .RBP, -i32(assign_a_off)) // destination address
+						emit_copy_bytes(e, sz_a)
+					}
+				}
 			}
 			if wb_ok && !direct_a {
 				emit_soa_field_scatter(p, wb_soa, assign_a_off)

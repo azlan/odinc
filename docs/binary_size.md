@@ -81,6 +81,13 @@ Local accesses by 128-byte bucket: `[101601, 23039, 9249, 5565, 6987, 3534,
    `[rbp + disp]` instead, dropping the lea at every execution (and, for
    copies of 48 bytes and up, the `mov rdi, rcx`). Sites whose RCX value is
    still read after the copy keep the old form.
+4. **The copy scratch XMM is XMM6, not XMM15.** XMM8-15 need a REX prefix on
+   every instruction; XMM6 needs none. The aggregate copy helpers are the
+   only user of the scratch XMM, so every 16-byte block move loses a byte
+   (`44 0f 10 38` -> `0f 10 30`): 97,340 `movups` in OLS.
+5. **No REX.W on a memory push/pop.** Long mode's push/pop operand size is 64
+   by default, so the prefix was ignored: `48 ff 30` -> `ff 30`, worth 10,943
+   bytes in OLS.
 
 ### Results
 
@@ -89,11 +96,13 @@ Local accesses by 128-byte bucket: `[101601, 23039, 9249, 5565, 6987, 3534,
 | baseline | 5,542,410 | 5,894,656 | 453,232 | 498,544 |
 | 1. switch values | 5,533,468 | 5,886,464 | - | - |
 | 2. use-ordered locals | 5,507,253 | 5,861,888 | 449,136 | 494,448 |
-| 3. direct copy destinations | **5,487,028** | **5,841,408** | **449,136** | **494,448** |
+| 3. direct copy destinations | 5,487,028 | 5,841,408 | 449,136 | 494,448 |
+| 4. XMM6 copy scratch | 5,401,512 | 5,755,392 | - | - |
+| 5. memory push/pop REX | **5,390,569** | **5,743,104** | **445,040** | **490,352** |
 
-Final: OLS 5,894,656 -> **5,841,408** (-53,248, -0.90%), text 5,542,410 ->
-**5,487,028** (-55,382, -1.0%). hello 453,232 -> **449,136** (SSA unchanged
-at 439,104), bst 498,544 -> **494,448**. Frame operands with a disp32:
+Final: OLS 5,894,656 -> **5,743,104** (-151,552, -2.57%), text 5,542,410 ->
+**5,390,569** (-151,841, -2.74%). hello 453,232 -> **445,040** direct /
+**435,008** SSA, bst 498,544 -> **490,352**. Frame operands with a disp32:
 277,976 -> **258,335**. The local reorder alone moved 9,541 more frame
 accesses into the disp8 reach (local bucket 0: 101,601 -> 111,142).
 Compile time is unchanged within noise (bst check 110-130 ms, the gate is
