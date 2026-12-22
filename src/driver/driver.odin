@@ -1851,6 +1851,13 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 						fmt.eprintfln("  diag: %s", d.message)
 					}
 				}
+				if !edit_ok && inc_state.session.reach_shrank {
+					// The persisted emission entry starts replays from its
+					// stored reach set, which now over-approximates the
+					// program: drop it so this build emits fully and stores a
+					// consistent entry.
+					emit_persist_remove(emit_persist_key(cc.compiler_fp, backend, regalloc, passes, test_mode, emit_identity_fp))
+				}
 			}
 			if show_timings {
 				fmt.eprintfln("timings: session resume %.1f ms%s", time.duration_milliseconds(time.tick_diff(t_sw0, time.tick_now())), "" if session_warm else " (rejected)")

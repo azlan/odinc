@@ -49165,6 +49165,11 @@ Session :: struct {
 	// reachable_only set) never checked dead entry procedures, so it must
 	// not be resumed as if it had.
 	full_entry_package: bool,
+	// A re-check lost a procedure/global reference, so the emitter's cached
+	// reachability set may now over-approximate the program. The emission
+	// replay cannot represent that (it starts from the cached set), so the
+	// caller must discard the persisted emission entry instead of replaying it.
+	reach_shrank: bool,
 }
 
 // Package_Interfaces holds prechecked package interfaces keyed by flattened
@@ -53912,6 +53917,109 @@ reset_checked_procedure_body :: proc(p: ^checked.Procedure) {
 	}
 }
 
+// Proc_Ref_Set is the set of checked procedures and globals one procedure
+// references: the edges the emitter's reachability walk follows.
+Proc_Ref_Set :: struct {
+	procs:   map[int]bool,
+	globals: map[int]bool,
+}
+
+@(private)
+proc_refs_expr :: proc(e: ^checked.Expr, refs: ^Proc_Ref_Set) {
+	if e == nil {
+		return
+	}
+	if e.kind == .Call || e.kind == .Proc_Value {
+		if e.callee >= 0 { refs.procs[e.callee] = true }
+	}
+	if e.kind == .Global {
+		if e.global >= 0 { refs.globals[e.global] = true }
+	}
+	proc_refs_expr(e.left, refs)
+	proc_refs_expr(e.right, refs)
+	proc_refs_expr(e.low, refs)
+	proc_refs_expr(e.high, refs)
+	for a in e.args {
+		proc_refs_expr(a, refs)
+	}
+}
+
+@(private)
+proc_refs_stmt :: proc(st: ^checked.Stmt, refs: ^Proc_Ref_Set) {
+	if st == nil {
+		return
+	}
+	proc_refs_expr(st.lhs, refs)
+	for le in st.lhs_list {
+		proc_refs_expr(le, refs)
+	}
+	proc_refs_expr(st.expr, refs)
+	for ee in st.exprs {
+		proc_refs_expr(ee, refs)
+	}
+	proc_refs_expr(st.cond, refs)
+	proc_refs_expr(st.switch_base, refs)
+	proc_refs_stmt(st.init, refs)
+	proc_refs_stmt(st.post, refs)
+	for ch in st.body {
+		proc_refs_stmt(ch, refs)
+	}
+	for ch in st.else_body {
+		proc_refs_stmt(ch, refs)
+	}
+	for &c in st.cases {
+		for v in c.values {
+			proc_refs_expr(v, refs)
+		}
+		for ch in c.body {
+			proc_refs_stmt(ch, refs)
+		}
+	}
+}
+
+@(private)
+proc_refs_collect :: proc(p: ^checked.Procedure) -> Proc_Ref_Set {
+	refs: Proc_Ref_Set
+	if p == nil {
+		return refs
+	}
+	if p.deferred_kind != .None && p.deferred_proc >= 0 {
+		refs.procs[p.deferred_proc] = true
+	}
+	for st in p.stmts {
+		proc_refs_stmt(st, &refs)
+	}
+	return refs
+}
+
+@(private)
+proc_refs_destroy :: proc(refs: ^Proc_Ref_Set) {
+	delete(refs.procs)
+	delete(refs.globals)
+	refs^ = {}
+}
+
+// proc_refs_lost reports whether `new` references some procedure or global
+// `old` referenced. A lost reference can make entries unreachable, and the
+// emission replay starts from the cached reach set (it only proves that
+// nothing *new* is reached): keeping it would retain dead code with stale
+// offsets. The check is conservative - a lost reference that is still
+// reachable elsewhere also rebuilds.
+@(private)
+proc_refs_lost :: proc(old, new: Proc_Ref_Set) -> bool {
+	for k in old.procs {
+		if !new.procs[k] {
+			return true
+		}
+	}
+	for k in old.globals {
+		if !new.globals[k] {
+			return true
+		}
+	}
+	return false
+}
+
 // Re-checks the bodies of the listed main-file procedures against an existing
 // session. The AST proc nodes must already have their replacement bodies.
 // Returns false if the change needs a full semantic pass (caller falls back).
@@ -54060,6 +54168,11 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 				}
 			}
 		}
+		// The emission replay reuses the cached reach set, so a re-check that
+		// loses a reference (the last call to a procedure, the last use of a
+		// global) would leave them marked reachable forever. Detect it here,
+		// where the old tree still exists, and let the caller rebuild.
+		old_refs := proc_refs_collect(&s.program.procs[pi])
 		reset_checked_procedure_body(&s.program.procs[pi])
 		c.procedure = &s.program.procs[pi]
 		c.procedure_index = pi
@@ -54137,6 +54250,17 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 				continue
 			}
 			append_fast(&c.procedure.stmts, cs)
+		}
+		{
+			new_refs := proc_refs_collect(&s.program.procs[pi])
+			lost := proc_refs_lost(old_refs, new_refs)
+			proc_refs_destroy(&new_refs)
+			proc_refs_destroy(&old_refs)
+			if lost {
+				if session_io_debug { fmt.eprintfln("recheck fail point 7: reachability may have shrunk") }
+				s.reach_shrank = true
+				return false
+			}
 		}
 		if !force_local_const_marks(&c, saved_lcm_sess) {
 			c.ok = false

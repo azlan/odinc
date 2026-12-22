@@ -4435,6 +4435,9 @@ incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed
 		diags: diag.List
 		defer diag.destroy(&diags)
 		if !incremental_recheck_dep_procs(state, changed_apd[:], &diags) {
+			if state.session.reach_shrank {
+				emit_persist_remove(emit_persist_key(state.compiler_fp, .Direct, .Linear, .Basic, state.test_mode, state.identity_fp))
+			}
 			return incremental_fallback_reply(fd, state, "dependency recheck failed")
 		}
 	}
@@ -4712,6 +4715,11 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	// remain valid for future incremental requests.
 	changed, edit_ok := incremental_apply_body_edits(state, new_ast, &diags, text)
 	if !edit_ok {
+		if state.session.reach_shrank {
+			// The persisted emission entry's reach set now over-approximates
+			// the program; the fallback build must not replay it.
+			emit_persist_remove(emit_persist_key(state.compiler_fp, .Direct, .Linear, .Basic, state.test_mode, state.identity_fp))
+		}
 		return incremental_fallback_reply(fd, state, "edit replay failed")
 	}
 	state.preload_fp = req_preload_fp

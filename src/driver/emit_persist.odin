@@ -111,6 +111,18 @@ emit_persist_path :: proc(dir: string, key: packages.Fingerprint) -> string {
 	return keyed_path(sub, key, ".bin")
 }
 
+// emit_persist_remove discards the entry for `key`. The replay format stores
+// the emitter's reachability set and starts every replay from it, so it cannot
+// represent a program whose reachability shrank (a procedure or global no
+// longer referenced): the stale set would retain dead code with stale offsets.
+// Dropping the entry makes the next build emit fully and store a consistent
+// one.
+emit_persist_remove :: proc(key: packages.Fingerprint) {
+	path := emit_persist_path(cache_dir(), key)
+	defer delete(path)
+	os.remove(path)
+}
+
 // Emit_Persist owns one loaded entry: the replay state and the identity data it
 // was produced with. `buffer` backs the procedure name strings.
 Emit_Persist :: struct {
