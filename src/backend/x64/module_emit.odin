@@ -317,6 +317,10 @@ Module_Builder :: struct {
 	shared: bool,
 	ti_data_start: int,
 	ti_region: Proc_Emit_Range,
+	// Interned type-info name blobs (field, package, enum member and parameter
+	// names) by their offset in the data image: the same name repeats across
+	// hundreds of types, and a name is just a {ptr, len} header pointing here.
+	ti_names: map[string]int,
 	// ODINC_DEBUG_EMIT_SIZES bookkeeping: when the variable is set, emission
 	// records where the output bytes go and finish_module prints the
 	// attribution (text by procedure and category, rodata/data by category).
@@ -26455,6 +26459,22 @@ ti_put_slice :: proc(m: ^Module_Builder, slot_off: int, target_off: int, length:
 	ti_put_u64(m.data[:], slot_off + 8, u64(length))
 }
 
+// ti_name interns a type-info name blob in the data image and returns its
+// offset: identical names share one copy (the headers are {ptr, len}, so two
+// fields named "data" pointing at the same bytes is exactly equivalent).
+@(private)
+ti_name :: proc(m: ^Module_Builder, s: string) -> int {
+	if off, ok := m.ti_names[s]; ok {
+		return off
+	}
+	off := len(m.data)
+	for i in 0 ..< len(s) {
+		append(&m.data, s[i])
+	}
+	m.ti_names[s] = off
+	return off
+}
+
 @(private)
 ti_field_off :: proc(tt: ^types.Table, struct_id: types.ID, name: string) -> int {
 	data := types.struct_data(tt, struct_id)
@@ -26952,10 +26972,7 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 		put_field_ptr(m, off, variant_id, "base", base_off)
 		if foff := ti_field_off(tt, variant_id, "name"); foff >= 0 {
 			short_name := types.short_display_type_name(tt, tid)
-			str_off := len(m.data)
-			for i_sn in 0 ..< len(short_name) {
-				append(&m.data, short_name[i_sn])
-			}
+			str_off := ti_name(m, short_name)
 			ti_put_slice(m, off + foff, str_off, len(short_name))
 		}
 		if foff := ti_field_off(tt, variant_id, "pkg"); foff >= 0 {
@@ -26967,10 +26984,7 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 			if !(len(full_name) >= 5 && full_name[:5] == "__pkg") {
 				pkg_name = tt.package_name
 			}
-			str_off := len(m.data)
-			for i_pn in 0 ..< len(pkg_name) {
-				append(&m.data, pkg_name[i_pn])
-			}
+			str_off := ti_name(m, pkg_name)
 			ti_put_slice(m, off + foff, str_off, len(pkg_name))
 		}
 		return off
@@ -26983,10 +26997,7 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 		if names != nil {
 			arr_off := ti_alloc_data(m, len(names) * 16, 8)
 			for nm, ni in names {
-				str_off := len(m.data)
-				for i_nm in 0 ..< len(nm) {
-					append(&m.data, nm[i_nm])
-				}
+				str_off := ti_name(m, nm)
 				ti_put_slice(m, arr_off + ni * 16, str_off, len(nm))
 			}
 			put_field_slice(m, off, variant_id, "names", arr_off, len(names))
@@ -26999,10 +27010,7 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 			if ams, ok := tt.anon_enum_members[tid]; ok && len(ams) > 0 {
 				arr_off := ti_alloc_data(m, len(ams) * 16, 8)
 				for am, ni in ams {
-					str_off := len(m.data)
-					for i_am in 0 ..< len(am.name) {
-						append(&m.data, am.name[i_am])
-					}
+					str_off := ti_name(m, am.name)
 					ti_put_slice(m, arr_off + ni * 16, str_off, len(am.name))
 				}
 				put_field_slice(m, off, variant_id, "names", arr_off, len(ams))
@@ -27123,18 +27131,12 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 			bf_tags_off := ti_alloc_data(m, bf_count * 16, 8)
 			for f, fi in data.fields {
 				ti_put_ptr(m, bf_types_off + fi * 8, ti_off_of(m, f.type, ti_struct))
-				str_off := len(m.data)
-				for i_fn in 0 ..< len(f.name) {
-					append(&m.data, f.name[i_fn])
-				}
+				str_off := ti_name(m, f.name)
 				ti_put_slice(m, bf_names_off + fi * 16, str_off, len(f.name))
 				ti_put_u64(m.data[:], bf_sizes_off + fi * 8, u64(f.bit_width))
 				ti_put_u64(m.data[:], bf_offsets_off + fi * 8, u64(f.bit_offset))
 				if len(f.tag) > 0 {
-					tag_off := len(m.data)
-					for i_ft in 0 ..< len(f.tag) {
-						append(&m.data, f.tag[i_ft])
-					}
+					tag_off := ti_name(m, f.tag)
 					ti_put_slice(m, bf_tags_off + fi * 16, tag_off, len(f.tag))
 				}
 			}
@@ -27154,17 +27156,11 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 		tags_off := ti_alloc_data(m, count * 16, 8)
 		for f, fi in data.fields {
 			ti_put_ptr(m, types_off + fi * 8, ti_off_of(m, f.type, ti_struct))
-			str_off := len(m.data)
-			for i_fn in 0 ..< len(f.name) {
-				append(&m.data, f.name[i_fn])
-			}
+			str_off := ti_name(m, f.name)
 			ti_put_slice(m, names_off + fi * 16, str_off, len(f.name))
 			ti_put_u64(m.data[:], offsets_off + fi * 8, u64(f.offset))
 			if len(f.tag) > 0 {
-				tag_off := len(m.data)
-				for i_ft in 0 ..< len(f.tag) {
-					append(&m.data, f.tag[i_ft])
-				}
+				tag_off := ti_name(m, f.tag)
 				ti_put_slice(m, tags_off + fi * 16, tag_off, len(f.tag))
 			}
 			if f.is_using {
@@ -27274,10 +27270,7 @@ ti_make_params_blob :: proc(m: ^Module_Builder, ti_struct: types.ID, params: []t
 			if names != nil && ni < len(names) {
 				nm = names[ni]
 			}
-			str_off := len(m.data)
-			for i_nm in 0 ..< len(nm) {
-				append(&m.data, nm[i_nm])
-			}
+			str_off := ti_name(m, nm)
 			ti_put_slice(m, arr_off + ni * 16, str_off, len(nm))
 		}
 		ti_put_slice(m, off + foff, arr_off, len(params))
@@ -28318,6 +28311,7 @@ module_builder_init :: proc(m: ^Module_Builder) {
 	m.equal_offsets = make(map[types.ID]int)
 	m.deep_eq_pending = make([dynamic]Deep_Eq_Pending)
 	m.memcmp_offsets = make(map[int]int)
+	m.ti_names = make(map[string]int)
 	m.proc_by_base = make(map[string]int)
 	m.suffix_memo = make(map[string]types.ID)
 	m.hash_bytes_off = -1
@@ -28342,6 +28336,7 @@ module_builder_deinit :: proc(m: ^Module_Builder) {
 	delete(m.equal_offsets)
 	delete(m.deep_eq_pending)
 	delete(m.memcmp_offsets)
+	delete(m.ti_names)
 	delete(m.proc_by_base)
 	delete(m.suffix_memo)
 	delete(m.reachable)
