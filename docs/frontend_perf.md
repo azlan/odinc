@@ -100,11 +100,14 @@ output binaries byte-identical before and after.
 - **ast.Expr is 280 bytes, Stmt/Type_Expr 352.** Field reordering (Odin does
   not reorder) would cut the zeroing of each chunk and improve density; the
   structs are consumed by the whole compiler, so this needs its own round.
-- **`source.ensure_line_starts`** builds the line table with one memchr per
-  line (~1.5% of bst), and a file's table is built twice when a `Lazy_File`
-  holds its own `source.File` copy.
 - **`packages::scan_source_meta`** is another full text scan per file
-  (2.6%, plus memchr) - separate from the lexer, in `src/packages`.
+  (2.6%, plus memchr) - separate from the lexer, in `src/packages`. Its line
+  walk now also produces the file's line table (see below), but the scan
+  itself remains: a word-at-a-time newline scan was measured *slower* than
+  the AVX2 memchr it already uses (0.93 ms vs 0.62 ms per pass over
+  `src/sema/sema.odin`), and the per-line logic is flat (no hotspot). Removing
+  it for good means deriving the names/imports from the lexer's token stream,
+  which is a lexer2-side change.
 - **`proc_convention_text`** re-reads the source per procedure although the
   parser already recorded the convention enum on the proc-type node.
 - **Whitespace loop.** A SWAR space/tab run was tried and measured slower:
@@ -118,3 +121,21 @@ output binaries byte-identical before and after.
 - The bst timing gate in `tests/e2e.sh` stays load-flaky: it measures
   `odinc check` wall clock while the suite's own unit tests run, and reads
   340-460 ms under that load while the same binary does 80-90 ms alone.
+
+## Line table built once (2026-12-22)
+
+`source.ensure_line_starts` built a file's line table with one memchr per
+line, and a file's table was built twice when a `Lazy_File` held its own
+`source.File` copy (~1.5% of bst plus memchr). Fixed in `src/packages`, not
+by changing the scan: `scan_source_meta_impl` already walks every line of
+every included file in the prep phase, so it now also collects the
+line-start table (identical semantics: 0 for non-empty text, then every
+newline offset + 1) with one capacity reserve. `parse_pending_file` moves
+the table into its `source.File`, so lowering and `line_index_make` reuse
+it, the `Lazy_File`'s source copy gets an owned copy instead of a rebuild,
+and `File_Loc` keeps ownership as before.
+
+`odinc check tests/src/bst.odin` (cold, minimal build, instructions:u,
+interleaved 5x): **1.030 B -> 1.0225 B (-0.72%)**. The alternative - a
+word-at-a-time newline scan in `ensure_line_starts` - was measured slower
+than the memchr loop it would replace (see above) and was not kept.
