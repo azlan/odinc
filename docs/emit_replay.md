@@ -381,6 +381,35 @@ global refuses it too. None of them is a stub risk - the strict invariant
 aborts and the build retries from source - but each keeps the attempt from
 winning.
 
+A real closure hole of the strict invariant was reproduced and fixed: a
+replayed procedure can need a type-info blob that no emitted fixup names. An
+interface conversion bakes the dynamic type id into the text and a `typeid`
+literal is an immediate; a full build learns those needs from the AST reach
+walk (`collect_reach_expr_backend`), which a pruned body does not have, so the
+dense type table pruned the blob and a runtime `__type_info_of` lookup
+returned the invalid entry - the attempt completed and the binary behaved
+differently (a `^runtime.Type_Info_Struct` assertion trapped, a size check
+failed). The package emission record now stores the procedure's type-info
+needs as canonical type keys (format v9, `ti_needs`); `expand_pruned_reach`
+marks them needed before layout and aborts the attempt when a key cannot be
+resolved in the current program. Minimized repro: a `dep` procedure returning
+`any` of a local struct, with the main package looking the dynamic type up
+(`type_info_of(a.id)`) and asserting `^runtime.Type_Info_Struct`: before the
+fix the fully replayed pruned build returned a wrong value (exit 1, assertion
+trap without the guard); after it the value equals a full build's. Unit
+regressions: `test_pkg_record_ti_needs_round_trip` and
+`test_pruned_reach_type_info_needs`.
+
+Remaining coverage gap: a folded procedure (identical-code folding) has no
+record of its own - its bytes belong to the representative - so a pruned
+attempt that reaches one aborts and retries. On this machine the bst/hello
+attempts stop there (and at specializations the store never captured:
+`print_utf32` with a bound the full build does not instantiate,
+`errno_unwrap2`, `copy_slice` folded onto `copy_from_string`), so a fully
+replayed bst/hello binary could not be produced here; the retried builds are
+byte-identical to plain builds. The warm shared store needed for a completed
+bst attempt comes from a larger corpus (the compiler's own build).
+
 Corpus differential: the 53 official suites, merged and mirrored like S11,
 built with pruning after a comment-only edit, compared with an independent
 plain build of the same source by procedure set (`ODINC_DEBUG_SYM_MAP`) and run
