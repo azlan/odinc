@@ -13301,6 +13301,40 @@ main :: proc() -> int {
 	return 42
 }`,
 	},
+	{
+		// An array literal initialized in place zeroes each element before
+		// filling it. Zeroing a 20-byte element must write exactly 20 bytes:
+		// an 8-byte-rounded zero of the last element runs past the array and
+		// clobbers the neighbouring live local (the OLS semantic-token crash,
+		// M8.222). `sink(&guard)` keeps guard in memory so the check cannot
+		// constant-fold.
+		"literal_in_place_element_zero",
+		`package main
+Tok :: struct {
+	line, char, len, kind, mods: u32,
+}
+sink :: #force_no_inline proc(p: ^u64) {
+	p^ += 0
+}
+probe :: #force_no_inline proc() -> int {
+	guard: u64 = 0x1122334455667788
+	tokens := [6]Tok{
+		{1, 0, 9, 1, 0},
+		{0, 18, 1, 2, 0},
+		{0, 3, 6, 3, 0},
+		{0, 11, 3, 4, 0},
+		{1, 0, 11, 5, 0},
+		{0, 5, 1, 6, 0},
+	}
+	sink(&guard)
+	if guard != 0x1122334455667788 { return 1 }
+	if tokens[5].len != 1 { return 2 }
+	return 42
+}
+main :: proc() -> int {
+	return probe()
+}`,
+	},
 }
 
 // PAIR_SSA_ONLY lists PAIR cases whose direct-emitter reference is

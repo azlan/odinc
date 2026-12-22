@@ -7503,7 +7503,10 @@ lower_literal_into :: proc(l: ^Lowerer, e: ^checked.Expr, dst: Value_ID) -> bool
 		return false
 	}
 	size := types.size_of(l.tt, lit_ty)
-	mem_zero(&l.b, dst, i64((size + 7) &~ 7))
+	// Zero exactly the object: `dst` may be an element or field of a larger
+	// aggregate (an in-place nested literal), so a padded size would write
+	// past this object into its neighbour.
+	mem_zero(&l.b, dst, i64(size))
 	if kind == .Struct {
 		data := types.struct_data(l.tt, lit_ty)
 		for arg, i in e.args {

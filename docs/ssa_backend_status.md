@@ -11078,3 +11078,61 @@ zero stores the direct emitter compresses into `rep movs`/`rep stos`, plus
 - the allocator does not hint values toward fixed call registers), `jmp`
 +25,287 (block layout: 19.5K conditional-diamond jumps and 19.5K loop-latch
 back edges), `pxor` +12,571 and `shl` +5,994.
+
+## M8.222 (tentative) In-place aggregate literals zero exactly their object (OLS semantic-token SSA crash)
+
+**Outcome.** The OLS test suite is green under `-backend:ssa` again:
+all 25 `semantic_tokens*` tests pass and the full suite is
+**1115/1115** (7.6 s run, exit 0). Before the fix six of the family
+abort the runner with a SIGSEGV, the failure M8.215 reported as
+pre-existing. The bug is odinc's, not OLS's, and it is not specific to
+semantic tokens: any in-place aggregate literal whose element/field size
+is not a multiple of 8 can write past its object.
+
+**Crash site.** `core:odin/tokenizer.read_rune`, at `movzbl (%r8)` with
+`r8 = t.src.ptr + (t.read_offset + byte_offset)` and `t.src.ptr == 0`
+while `t.src.len == 67` - a string with a nil data pointer and a nonzero
+length, so the bounds check passes and the byte load faults at address 0.
+The call chain (recovered from return addresses on the stack, since the
+emitted binary carries no unwind info): `read_rune <- advance_rune <-
+tokenizer.init <- parser.parse_file <- OLS server parse_file <-
+parse_document <- testing setup <- expect_semantic_tokens <- the test`.
+`tokenizer.init` received the corrupted string as its `src` argument
+(`file.src`), so the corruption happened before the tokenizer touched it.
+
+**Root cause.** `lower_literal_into` (src/ir/lower.odin) zeroes the
+object it is about to fill with `mem_zero(dst, (size + 7) &~ 7)`. That
+rounding is right only for the standalone temporary alloca (which is
+itself allocated rounded); when the function fills a *sub-object* in
+place - an array element, a struct field, or an `Init_Local` local - the
+rounded zero runs past the object into its neighbour. In the OLS test the
+expected-token array is `[6]SemanticToken` with 20-byte elements: the
+last element zeroed 24 bytes (16-byte vector store + an 8-byte GP store)
+and the extra 4 bytes landed on the adjacent `test.Source` local,
+zeroing the low half of its `main` string data pointer while the length
+(67) survived.
+
+**Diagnosis trail.** `ODINC_DEBUG_EMIT_DUMP` + `ODINC_DEBUG_SYM_MAP`
+symbolize the stripped output (the crash VA matched a 64-byte window in
+the text image exactly); a gdb hardware watchpoint on the `Source`
+alloca caught the clobbering write at the `mov %rax,0x10(%rbx)` of the
+last element's zero store; OLS-side debug prints then showed `src.main`
+already arrived in `setup` as `(nil, 67)`, and the MIR pre/post-alloc
+dumps showed the 24-byte zero for the 20-byte element.
+
+**Fix** (src/ir/lower.odin, `lower_literal_into`): zero exactly
+`types.size_of` bytes. `mem_zero` already lowers any size exactly
+(16-byte chunks, then 8-byte words, then bytes), so the padded alloca
+path is unchanged and the sub-object path can no longer overflow.
+
+**Regression.** New PAIR case `literal_in_place_element_zero`
+(src/ir/lower_test.odin): a `[6]Tok` array literal (20-byte elements)
+followed by a `guard: u64` kept in memory through `sink(&guard)`. Under
+`-ssa-regalloc:spill` the frame places `guard` exactly at the array's
+end, so the pre-fix 8-byte tail store zeroed it: the case exits 1 before
+the fix and 42 after (checked by reverting the fix locally and
+rebuilding).
+
+**Suites.** `odin test src/ir` 54/54 (`ODINC_BIN` set, all PAIR/INTERP
+differentials), `odin test src/backend/x64` 137/137, OLS under SSA
+1115/1115, `tests/e2e.sh` 1486 cases, exit 0.
