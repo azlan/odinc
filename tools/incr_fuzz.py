@@ -17,9 +17,15 @@ independent builds of the same source:
 Edit classes (only ones the compiler supports): comment and whitespace
 edits, live-proc body edits, top-level const add/edit/remove, import alias
 add/use/remove, dead-proc add/edit/rename-local/remove, global add/edit/
-remove, a semantic error followed by its fix, and daemon restarts (the next
-build resumes from the on-disk session). Every edit is snapshotted, so a
-step can undo the previous one and the walk stays well formed.
+remove, a semantic error followed by its fix, #branch_location-bearing code,
+generic instantiation edits (a new type argument, a changed default), a
+reachable proc added and called in one edit, a still-referenced proc removed
+(an error, then the fix) or uncalled/recalled, entry-spelling switches
+(relative, ./relative, absolute, package directory), test-mode (-build-mode:
+test) builds, daemon restarts (the next build resumes from the on-disk
+session) and a kill -9 of the daemon while a request is in flight. Every edit
+is snapshotted, so a step can undo the previous one and the walk stays well
+formed.
 
 Usage:
   ODIN_ROOT=/home/yuzer/code/Odin tools/incr_fuzz.py --compiler bin/odinc
@@ -113,6 +119,7 @@ def hello_workload():
             "use_new": 's.println("hello", total)',
         },
         "renames": [[("word", "total", "acc")]],
+        "entry_variants": ["hello.odin", "./hello.odin", "{root}/hello.odin", "."],
     }
 
 
@@ -138,7 +145,69 @@ def bst_workload():
             "use_new": "m.tracking_allocator_init(&track, context.allocator)",
         },
         "renames": [[("word", "track", "talloc")]],
+        "entry_variants": ["bst.odin", "./bst.odin", "{root}/bst.odin", "."],
     }
+
+
+def testing_workload():
+    """A test-mode package (-build-mode:test): @(test) procedures and no main,
+    so the testing runner is the entry and the daemon/session still apply."""
+    return {
+        "name": "testing",
+        "files": {"lib.odin": TEST_LIB},
+        "entry": "lib.odin",
+        "edit_file": "lib.odin",
+        "extra_args": ["-build-mode:test"],
+        "runnable": True,
+        # The runner's output carries a timestamp, a random seed and timings.
+        "normalize": [
+            (r"\[INFO \] --- \[[^\]]*\]", "[INFO] --- <stamp>"),
+            (r"random seed sent to every test is: \d+", "random seed sent to every test is: <seed>"),
+            (r"Finished (\d+) tests in [^\n]*", r"Finished \1 tests"),
+            (r"with \d+ threads", "with <n> threads"),
+        ],
+        "proc_anchor": "add :: proc(a, b: int) -> int {",
+        "body": [
+            ("return a + b", "return a + b + 0"),
+            ("testing.expect(t, add(1, 2) == 3)", "testing.expect(t, add(1, 3) == 4)"),
+        ],
+        "error": [("return a + b", 'return a + "x"')],
+        "alias": {
+            "import_old": 'import "core:testing"',
+            "import_new": 'import "core:testing"\nimport tt "core:testing"',
+            "alias": "tt",
+            "use_old": "testing.expect(t, add(1, 2) == 3)",
+            "use_new": "tt.expect(t, add(1, 2) == 3)",
+        },
+        "renames": [[("word", "add", "sum")]],
+        "entry_variants": ["lib.odin", "./lib.odin", "{root}/lib.odin", "."],
+    }
+
+
+TEST_LIB = """package main
+
+import "core:fmt"
+import "core:testing"
+
+add :: proc(a, b: int) -> int {
+	return a + b
+}
+
+describe :: proc(v: int) -> string {
+	return fmt.tprintf("%d", v)
+}
+
+@(test)
+test_add :: proc(t: ^testing.T) {
+	testing.expect(t, add(1, 2) == 3)
+}
+
+@(test)
+test_add_zero :: proc(t: ^testing.T) {
+	testing.expect_value(t, add(0, 0), 0)
+	testing.expect_value(t, describe(0), "0")
+}
+"""
 
 
 def ols_workload(ols_root):
@@ -171,6 +240,7 @@ def ols_workload(ols_root):
              "input := server.make_reader(os_read, cast(rawptr)os.stdin)"),
             ("exact", "run(&reader, &writer)", "run(&input, &writer)"),
         ]],
+        "entry_variants": ["src/main.odin", "./src/main.odin", "{root}/src/main.odin", "src"],
     }
 
 
@@ -229,6 +299,41 @@ def sha256(path):
     return h.hexdigest()
 
 
+def run_kill_mid(cmd, env, cwd, timeout, cache, rng):
+    """Run a build and SIGKILL its daemon while the request is in flight: the
+    client must fall back to a full build and still produce the right output.
+    With no daemon running yet there is nothing to interrupt, so the build
+    just runs normally."""
+    if not daemon_pids(cache):
+        return run(cmd, env, cwd, timeout)
+    t0 = time.monotonic()
+    p = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, preexec_fn=_limits)
+    killed = False
+    deadline = time.monotonic() + min(30.0, timeout)
+    while time.monotonic() < deadline and p.poll() is None:
+        pids = daemon_pids(cache)
+        if pids:
+            time.sleep(rng.uniform(0.001, 0.03))
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    killed = True
+                except OSError:
+                    pass
+            break
+        time.sleep(0.002)
+    try:
+        out, err = p.communicate(timeout=timeout)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, err = p.communicate()
+        rc = -9
+    return {"rc": rc, "stdout": out or "", "stderr": err or "",
+            "wall_ms": (time.monotonic() - t0) * 1000.0, "killed": killed}
+
+
 def daemon_pids(cache_dir):
     """Daemons of this run: the compiler executable with our cache dir in env."""
     target = os.path.realpath(COMPILER[0]) if COMPILER else None
@@ -267,7 +372,8 @@ def kill_daemons(cache_dir):
 # State, edits and undo
 # ---------------------------------------------------------------------------
 
-SNAP_FIELDS = ("dead", "glob", "konst", "alias", "counter")
+SNAP_FIELDS = ("dead", "glob", "konst", "alias", "counter",
+               "branch", "generic", "live", "spelling")
 
 
 def snapshot(st):
@@ -490,13 +596,229 @@ def gen_error(st, w, rng):
             "pending": ["error_fix"]}
 
 
+def gen_dead_remove(st, w, rng):
+    """Remove a checked-but-unreferenced procedure declaration directly (the
+    add class already covers the inverse; this exercises removal of a checked
+    record from the session program)."""
+    d = st["dead"]
+    if not d:
+        return None
+    block = "fuzz_dead_%d :: proc(%s: int) -> int {\n\treturn %s + %d\n}\n\n" % (
+        d["n"], d["param"], d["param"], d["k"])
+    if not anchor_ok(st, w, block):
+        return None
+    return {"name": "dead_remove", "kind": "remove_proc",
+            "ops": [(w["edit_file"], block, "")], "update": {"dead": None}}
+
+
+# --- #branch_location ------------------------------------------------------
+
+def gen_branch_add(st, w, rng):
+    if st["branch"] is not None:
+        return None
+    anchor = w["proc_anchor"]
+    if not anchor_ok(st, w, anchor):
+        return None
+    st["counter"] += 1
+    n = st["counter"]
+    cur = ('\n\tdefer {\n\t\tloc := #branch_location\n'
+           '\t\tfmt.println("branch%d", loc.file_path, loc.line, loc.column)\n\t}' % n)
+    return {"name": "branch_add%d" % n, "kind": "branch_add",
+            "ops": [(w["edit_file"], anchor, anchor + cur)],
+            "update": {"branch": {"n": n, "cur": cur, "extra": False}}}
+
+
+def gen_branch_edit(st, w, rng):
+    b = st["branch"]
+    if not b or not anchor_ok(st, w, b["cur"]):
+        return None
+    if b["extra"]:
+        new = b["cur"].replace('column, "e")', "column)")
+    else:
+        new = b["cur"].replace("column)", 'column, "e")')
+    return {"name": "branch_edit", "kind": "body", "ops": [(w["edit_file"], b["cur"], new)],
+            "update": {"branch": {"n": b["n"], "cur": new, "extra": not b["extra"]}}}
+
+
+def gen_branch_remove(st, w, rng):
+    b = st["branch"]
+    if not b or not anchor_ok(st, w, b["cur"]):
+        return None
+    return {"name": "branch_remove", "kind": "remove_branch",
+            "ops": [(w["edit_file"], b["cur"], "")], "update": {"branch": None}}
+
+
+# --- generic instantiations ------------------------------------------------
+
+GENERIC_ARGS = ["1", "1.5", '"s"']
+
+
+def gen_generic_add(st, w, rng):
+    """Add a generic procedure and a call to it in one edit."""
+    if st["generic"] is not None:
+        return None
+    anchor = w["proc_anchor"]
+    if not anchor_ok(st, w, anchor):
+        return None
+    st["counter"] += 1
+    n = st["counter"]
+    k = rng.randint(2, 9)
+    decl = "fuzz_gen_%d :: proc(x: $T, y: T = T(%d)) -> T {\n\treturn x + y\n}\n\n" % (n, k)
+    call = "\n\tfmt.println(fuzz_gen_%d(1))" % n
+    return {"name": "generic_add%d" % n, "kind": "add_generic",
+            "ops": [(w["edit_file"], anchor, decl + anchor),
+                    (w["edit_file"], anchor, anchor + call)],
+            "update": {"generic": {"n": n, "arg": "1", "k": k}}}
+
+
+def gen_generic_arg(st, w, rng):
+    """Call the generic with a new type argument: a new instantiation."""
+    g = st["generic"]
+    if not g:
+        return None
+    old = "fuzz_gen_%d(%s)" % (g["n"], g["arg"])
+    if not anchor_ok(st, w, old):
+        return None
+    new_arg = pick(rng, [a for a in GENERIC_ARGS if a != g["arg"]])
+    return {"name": "generic_arg", "kind": "body",
+            "ops": [(w["edit_file"], old, "fuzz_gen_%d(%s)" % (g["n"], new_arg))],
+            "update": {"generic": {"n": g["n"], "arg": new_arg, "k": g["k"]}}}
+
+
+def gen_generic_default(st, w, rng):
+    g = st["generic"]
+    if not g:
+        return None
+    old = "T = T(%d)" % g["k"]
+    if not anchor_ok(st, w, old):
+        return None
+    k2 = g["k"] + rng.randint(1, 9)
+    return {"name": "generic_default", "kind": "body",
+            "ops": [(w["edit_file"], old, "T = T(%d)" % k2)],
+            "update": {"generic": {"n": g["n"], "arg": g["arg"], "k": k2}}}
+
+
+def gen_generic_remove(st, w, rng):
+    g = st["generic"]
+    if not g:
+        return None
+    decl = "fuzz_gen_%d :: proc(x: $T, y: T = T(%d)) -> T {\n\treturn x + y\n}\n\n" % (g["n"], g["k"])
+    call = "\n\tfmt.println(fuzz_gen_%d(%s))" % (g["n"], g["arg"])
+    if not anchor_ok(st, w, decl) or not anchor_ok(st, w, call):
+        return None
+    return {"name": "generic_remove", "kind": "remove_generic",
+            "ops": [(w["edit_file"], decl, ""), (w["edit_file"], call, "")],
+            "update": {"generic": None}}
+
+
+# --- live procedure add/call/remove ----------------------------------------
+
+def gen_live_add(st, w, rng):
+    """Add a procedure and a call to it in one edit."""
+    if st["live"] is not None:
+        return None
+    anchor = w["proc_anchor"]
+    if not anchor_ok(st, w, anchor):
+        return None
+    st["counter"] += 1
+    n = st["counter"]
+    k = rng.randint(2, 9)
+    decl = "fuzz_live_%d :: proc(x: int) -> int {\n\treturn x * %d\n}\n\n" % (n, k)
+    call = "\n\t_ = fuzz_live_%d(1)" % n
+    return {"name": "live_add%d" % n, "kind": "add_proc",
+            "ops": [(w["edit_file"], anchor, decl + anchor),
+                    (w["edit_file"], anchor, anchor + call)],
+            "update": {"live": {"n": n, "k": k, "called": True}}}
+
+
+def gen_live_edit(st, w, rng):
+    l = st["live"]
+    if not l:
+        return None
+    old = "return x * %d" % l["k"]
+    if not anchor_ok(st, w, old):
+        return None
+    k2 = l["k"] + rng.randint(1, 9)
+    return {"name": "live_edit", "kind": "body", "ops": [(w["edit_file"], old, "return x * %d" % k2)],
+            "update": {"live": {"n": l["n"], "k": k2, "called": l["called"]}}}
+
+
+def gen_live_uncall(st, w, rng):
+    l = st["live"]
+    if not l or not l["called"]:
+        return None
+    call = "\n\t_ = fuzz_live_%d(1)" % l["n"]
+    if not anchor_ok(st, w, call):
+        return None
+    return {"name": "live_uncall", "kind": "unreachable",
+            "ops": [(w["edit_file"], call, "")],
+            "update": {"live": {"n": l["n"], "k": l["k"], "called": False}}}
+
+
+def gen_live_recall(st, w, rng):
+    l = st["live"]
+    if not l or l["called"]:
+        return None
+    anchor = w["proc_anchor"]
+    if not anchor_ok(st, w, anchor):
+        return None
+    return {"name": "live_recall", "kind": "reachable",
+            "ops": [(w["edit_file"], anchor, anchor + "\n\t_ = fuzz_live_%d(1)" % l["n"])],
+            "update": {"live": {"n": l["n"], "k": l["k"], "called": True}}}
+
+
+def gen_live_remove_proc(st, w, rng):
+    """Remove a still-called procedure: a semantic error, then the fix."""
+    l = st["live"]
+    if not l or not l["called"]:
+        return None
+    decl = "fuzz_live_%d :: proc(x: int) -> int {\n\treturn x * %d\n}\n\n" % (l["n"], l["k"])
+    if not anchor_ok(st, w, decl):
+        return None
+    return {"name": "live_remove_proc", "kind": "remove_referenced",
+            "ops": [(w["edit_file"], decl, "")], "pending": ["error_fix"]}
+
+
+def gen_live_remove(st, w, rng):
+    l = st["live"]
+    if not l:
+        return None
+    decl = "fuzz_live_%d :: proc(x: int) -> int {\n\treturn x * %d\n}\n\n" % (l["n"], l["k"])
+    call = "\n\t_ = fuzz_live_%d(1)" % l["n"]
+    if not anchor_ok(st, w, decl):
+        return None
+    ops = [(w["edit_file"], decl, "")]
+    if l["called"]:
+        if not anchor_ok(st, w, call):
+            return None
+        ops.append((w["edit_file"], call, ""))
+    return {"name": "live_remove", "kind": "remove_proc", "ops": ops,
+            "update": {"live": None}}
+
+
+# --- entry spelling -------------------------------------------------------
+
+def gen_entry_spelling(st, w, rng):
+    """Spell the same entry differently for the next build (a new client):
+    relative, ./relative, absolute or package-directory form."""
+    variants = w.get("entry_variants") or []
+    if len(variants) < 2:
+        return None
+    options = [i for i in range(len(variants)) if i != st["spelling"]]
+    return {"name": "entry_spelling", "kind": "entry", "ops": [],
+            "update": {"spelling": pick(rng, options)}}
+
+
 # ---------------------------------------------------------------------------
 # The random walk
 # ---------------------------------------------------------------------------
 
 def next_action(st, w, rng):
     """Pick a weighted action name from what is possible right now."""
-    cand = [("comment", 3), ("whitespace", 2), ("body", 5), ("restart", 2)]
+    cand = [("comment", 3), ("whitespace", 2), ("body", 5),
+            ("restart", 2), ("kill_mid", 2)]
+    if w.get("entry_variants"):
+        cand.append(("entry_spelling", 2))
     if st["konst"] is None:
         cand.append(("const_add", 2))
     else:
@@ -504,7 +826,7 @@ def next_action(st, w, rng):
     if st["dead"] is None:
         cand.append(("dead_add", 3))
     else:
-        cand += [("dead_edit", 3), ("dead_rename", 2), ("undo", 2)]
+        cand += [("dead_edit", 3), ("dead_rename", 2), ("dead_remove", 1), ("undo", 2)]
     if st["glob"] is None:
         cand.append(("global_add", 2))
     else:
@@ -515,6 +837,21 @@ def next_action(st, w, rng):
         cand.append(("alias_use", 4))
     else:
         cand += [("undo", 1)]
+    if st["branch"] is None:
+        cand.append(("branch_add", 2))
+    else:
+        cand += [("branch_edit", 2), ("branch_remove", 1), ("undo", 1)]
+    if st["generic"] is None:
+        cand.append(("generic_add", 2))
+    else:
+        cand += [("generic_arg", 3), ("generic_default", 1), ("generic_remove", 1), ("undo", 1)]
+    if st["live"] is None:
+        cand.append(("live_add", 3))
+    elif st["live"]["called"]:
+        cand += [("live_edit", 3), ("live_uncall", 2), ("live_remove_proc", 1),
+                 ("live_remove", 1), ("undo", 1)]
+    else:
+        cand += [("live_edit", 2), ("live_recall", 3), ("live_remove", 1), ("undo", 1)]
     cand += [("rename", 3), ("error", 2), ("revert", 1)]
     if not st["stack"]:
         cand = [c for c in cand if c[0] != "undo"]
@@ -524,31 +861,42 @@ def next_action(st, w, rng):
 
 
 def do_action(name, st, w, rng):
-    """Return (edit or None, restart bool)."""
+    """Return (edit or None, restart mode or None)."""
     if name == "undo":
-        return undo(st), False
+        return undo(st), None
     if name == "revert":
         st["files"] = dict(st["baseline"])
         st["stack"].clear()
         st["pending"].clear()
         st["konst"] = st["dead"] = st["glob"] = st["alias"] = None
-        return {"name": "revert", "kind": "revert", "ops": []}, False
-    if name == "restart":
-        return None, True
+        st["branch"] = st["generic"] = st["live"] = None
+        st["spelling"] = None
+        return {"name": "revert", "kind": "revert", "ops": []}, None
+    if name in ("restart", "kill_mid"):
+        return None, name
     gen = {
         "comment": gen_comment, "whitespace": gen_whitespace, "body": gen_body,
         "const_add": gen_const_add, "const_edit": gen_const_edit,
         "dead_add": gen_dead_add, "dead_edit": gen_dead_edit, "dead_rename": gen_dead_rename,
+        "dead_remove": gen_dead_remove,
         "global_add": gen_global_add, "global_edit": gen_global_edit,
         "alias_add": gen_alias_add, "alias_use": gen_alias_use,
         "rename": gen_rename, "error": gen_error,
+        "branch_add": gen_branch_add, "branch_edit": gen_branch_edit,
+        "branch_remove": gen_branch_remove,
+        "generic_add": gen_generic_add, "generic_arg": gen_generic_arg,
+        "generic_default": gen_generic_default, "generic_remove": gen_generic_remove,
+        "live_add": gen_live_add, "live_edit": gen_live_edit,
+        "live_uncall": gen_live_uncall, "live_recall": gen_live_recall,
+        "live_remove_proc": gen_live_remove_proc, "live_remove": gen_live_remove,
+        "entry_spelling": gen_entry_spelling,
     }[name]
     edit = gen(st, w, rng)
-    if edit is not None and edit["ops"]:
+    if edit is not None:
         apply_edit(st, edit)
         for p in edit.get("pending", []):
             st["pending"].append(p)
-    return edit, False
+    return edit, None
 
 
 # ---------------------------------------------------------------------------
@@ -603,6 +951,15 @@ def run_program(path, timeout):
         return {"rc": -1, "out": "", "err": str(e)}
 
 
+def normalize_program_output(w, b):
+    """Strip run-varying noise (a test runner's timestamp, seed and timings)
+    so program behavior comparison stays exact where it can be."""
+    for pat, repl in w.get("normalize", []):
+        b["out"] = re.sub(pat, repl, b["out"])
+        b["err"] = re.sub(pat, repl, b["err"])
+    return b
+
+
 def behavior_equal(a, b):
     """Exact, or equal as line multisets (map iteration order in leak reports)."""
     if a["rc"] != b["rc"]:
@@ -652,14 +1009,23 @@ def run_workload(args, w, seed):
 
     st = {"files": dict(files), "baseline": dict(files), "stack": [],
           "dead": None, "glob": None, "konst": None, "alias": None,
+          "branch": None, "generic": None, "live": None, "spelling": None,
           "counter": 0, "pending": []}
     written = {}
     write_files(root, st["files"], written)
-    # The entry is passed relative to the scratch root (the builds run with
-    # cwd=root): that is the spelling a user gives, and it is the one whose
-    # file names end up in diagnostics and Source_Code_Location data. The
-    # daemon's own path handling is exercised by the differential this way.
-    entry = w["entry"]
+
+    # The entry is spelled relative to the scratch root by default (the
+    # builds run with cwd=root): that is the spelling a user gives, and it is
+    # the one whose file names end up in diagnostics and Source_Code_Location
+    # data. entry_variants lets the walk switch the spelling (including the
+    # absolute and the package-directory form) so the daemon's and session's
+    # path handling is exercised by the differential.
+    def current_entry():
+        variants = w.get("entry_variants")
+        if not variants or st["spelling"] is None:
+            return w["entry"]
+        return variants[st["spelling"]].replace("{root}", root)
+
     out = os.path.join(root, "out.bin")
     ref = os.path.join(root, "ref", "ref.bin")
     nc = os.path.join(root, "nc.bin")
@@ -676,7 +1042,7 @@ def run_workload(args, w, seed):
         for step in range(args.steps + 1):
             # ---- pick and apply the edit for this step -------------------
             edit = None
-            restart = False
+            restart = None
             if step > 0:
                 # A pending follow-up (an error fix) runs first.
                 while st["pending"] and edit is None:
@@ -698,20 +1064,31 @@ def run_workload(args, w, seed):
             else:
                 edit = {"name": "seed", "kind": "seed", "ops": []}
 
-            if restart:
-                # Kill the daemon: the next build has to resume from disk.
+            if restart == "restart":
+                # Clean restart: kill the daemon between requests; the next
+                # build has to resume from disk.
                 time.sleep(0.3)
                 kill_daemons(cache)
                 action = "restart"
                 # A restart is a step of its own: build right after it.
                 edit = {"name": "restart", "kind": "restart", "ops": []}
+            elif restart == "kill_mid":
+                # Second restart pattern: kill -9 while the request is being
+                # served (the kill happens inside run_kill_mid below).
+                action = "kill_mid"
+                edit = {"name": "kill_mid", "kind": "kill_mid", "ops": []}
             else:
                 action = edit["name"] if edit else "none"
 
             write_files(root, st["files"], written)
+            entry = current_entry()
 
             # ---- daemon build -------------------------------------------
-            d = run(build_cmd(args.compiler, entry, extra_args, out), env, root, args.timeout)
+            if action == "kill_mid":
+                d = run_kill_mid(build_cmd(args.compiler, entry, extra_args, out),
+                                 env, root, args.timeout, cache, rng)
+            else:
+                d = run(build_cmd(args.compiler, entry, extra_args, out), env, root, args.timeout)
             served, session = classify(d["stderr"])
             d_sha = sha256(out) if d["rc"] == 0 else None
             d_size = os.path.getsize(out) if d["rc"] == 0 else None
@@ -771,14 +1148,14 @@ def run_workload(args, w, seed):
             # binaries still exist.
             run_detail = None
             if w["runnable"] and d["rc"] == 0:
-                b1 = run_program(out, args.run_timeout)
+                b1 = normalize_program_output(w, run_program(out, args.run_timeout))
                 if b1["rc"] not in (0, 1):
                     problems.append(("high", "produced program exited %d: %r" % (b1["rc"], b1)))
                 for label, other in (("ref", ref if r["rc"] == 0 else None),
                                      ("no-cache", nc if n is not None and n["rc"] == 0 else None)):
                     if other is None:
                         continue
-                    b2 = run_program(other, args.run_timeout)
+                    b2 = normalize_program_output(w, run_program(other, args.run_timeout))
                     how, ok = behavior_equal(b1, b2)
                     if run_detail is None:
                         run_detail = how
@@ -790,7 +1167,8 @@ def run_workload(args, w, seed):
                 "step": step, "action": action, "kind": edit["kind"] if edit else "?",
                 "ops": edit["ops"] if edit else [],
                 "daemon": {"rc": d["rc"], "wall_ms": round(d["wall_ms"], 1), "sha": d_sha,
-                           "size": d_size, "served": served, "session": session},
+                           "size": d_size, "served": served, "session": session,
+                           "killed": bool(d.get("killed"))},
                 "ref": {"rc": r["rc"], "sha": r_sha, "size": r_size},
                 "nocache": None if n is None else {"rc": n["rc"], "sha": n["sha"], "size": n["size"]},
                 "run": run_detail,
@@ -867,7 +1245,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--compiler", default=os.path.join(REPO, "bin", "odinc"))
     ap.add_argument("--workload", default="hello,bst",
-                    help="comma-separated: hello,bst,ols")
+                    help="comma-separated: hello,bst,testing,ols")
     ap.add_argument("--seed", default="0", help="comma-separated seeds")
     ap.add_argument("--steps", type=int, default=100, help="steps per seed")
     ap.add_argument("--ref-mode", choices=("same", "both"), default=None,
@@ -910,6 +1288,8 @@ def main():
             workloads.append(hello_workload())
         elif name == "bst":
             workloads.append(bst_workload())
+        elif name == "testing":
+            workloads.append(testing_workload())
         elif name == "ols":
             w = ols_workload(args.ols_root)
             if w is None:
