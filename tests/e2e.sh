@@ -21878,6 +21878,8 @@ if inc_build build "$INC_DIR/add_const.odin" -o "$INC_DIR/add_const_prog" >"$TMP
 else
 	echo "FAIL incremental_add_const_resumes: initial build failed" >&2
 	cat "$TMP/inc10d2b2.err" >&2
+fi
+
 # 10d2c. The daemon retires itself once its resident set grew past the serving
 # budget: its arena can never give memory back, so a long request stream would
 # grow it without bound. The request that crosses the budget is served; the
