@@ -19,16 +19,16 @@ build_ok_and_exit :: proc() -> (file: []u8, err: elf.Error) {
 
 	x64.mov_r32_imm32(&e, .RAX, 1) // SYS_write
 	x64.mov_r32_imm32(&e, .RDI, 1) // stdout
-	x64.mov_r32_imm32(&e, .RSI, 0) // message pointer, patched below
-	address_imm_off := len(e.code) - 4
+	// The message lives at the start of the data segment, whose address is
+	// fixed (non-PIE image). Emitted directly: no patching of an immediate
+	// that a shorter encoding may have moved.
+	x64.mov_r32_imm32(&e, .RSI, u32(SPIKE_DATA_VADDR))
 	x64.mov_r32_imm32(&e, .RDX, u32(len(msg)))
 	x64.syscall(&e)
 
 	x64.mov_r32_imm32(&e, .RAX, 60) // SYS_exit
 	x64.mov_r32_imm32(&e, .RDI, 0)
 	x64.syscall(&e)
-
-	x64.patch_u32(&e, address_imm_off, u32(SPIKE_DATA_VADDR))
 
 	msg_bytes := transmute([]u8)msg
 	segments := []elf.Executable_Segment{
