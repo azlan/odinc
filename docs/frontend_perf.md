@@ -128,8 +128,9 @@ output binaries byte-identical before and after.
   `src/sema/sema.odin`), and the per-line logic is flat (no hotspot). Removing
   it for good means deriving the names/imports from the lexer's token stream,
   which is a lexer2-side change.
-- **`proc_convention_text`** re-reads the source per procedure although the
-  parser already recorded the convention enum on the proc-type node.
+- **`proc_convention_text`** re-read source per procedure although the
+  parser already recorded the convention enum on the proc-type node. LANDED
+  2026-12-23, see the last section.
 - **Whitespace loop.** A SWAR space/tab run was tried and measured slower:
   most runs are one or two bytes, so the mask cost dominates.
 - **The mangle/rewrite passes** re-walked a body once per renamed nested
@@ -249,3 +250,45 @@ output binaries are sha256-identical. The full suite is green except the two
 known acceptable failures: `llvm.test_emit_llvm_scalar_corpus` (pre-existing)
 and the load-flaky `check_bst_under_150ms` gate, which reads 140 ms
 standalone against its 150 ms limit (unchanged from the baseline binary).
+
+## Leftover round: convention enum + lazy array-literal keys (2026-12-23)
+
+Re-profiled the lowering walk after the two-phase assessment. It is still
+flat: under callgrind on `odinc check tests/src/bst.odin` (`-o:speed` build,
+413.3 M Ir) no lowering function exceeds ~1.1% self, the largest are
+`lower_expr` ~1.1%, `lower_basic_lit` ~1.0%, `lower_proc_lit` 0.57%,
+`lower_field_params` 0.48%, `mangle_nested_decls` 2.5% inclusive. Two
+measured wins were kept:
+
+- **Procedure convention from the recorded enum.** `proc_convention_text`
+  scanned the source text after every `proc` (once per procedure and once
+  per proc type) although `parse_proc_type` already records the
+  `Proc_Calling_Convention` on the node. The production AST flags
+  (`contextless`, `c_conv`, `naked`) are now derived from `Node.cc`
+  (`proc_convention_flags`): only an explicit convention is represented, so
+  `"odin"`, the foreign-block default and the asm signature leave every flag
+  unset; `"c"`/`"cdecl"`/`"system"` map to CDecl and `"com"` to COM.
+  `odinc check tests/src/bst.odin` (cold, minimal build, instructions:u,
+  interleaved 5x): **1 027.9 M -> 1 025.1 M (-0.28%)**.
+- **Array-literal keys allocated only when needed.** `lower_array_literal_elems`
+  allocated the index-aligned `keys` array for every array literal and
+  discarded it again unless a keyed element made it symbolic. It is now
+  allocated on the first keyed element (backfilling nils for the elements
+  already lowered), so an ordinary unkeyed literal pays no allocation:
+  **1 025.2 M -> 1 023.3 M (-0.19%, min -0.20%)**.
+
+Correctness: the lowered `ast.File` dump is identical old vs new over 2606
+files (official tests+core, odinc src, tests/src); the bst output binary is
+sha256-identical. The hello binary differs in three embedded type-id/size
+immediates: registration order of lazily created types is sensitive to the
+heap layout of the compiler process (a semantically null `+1` capacity change
+reproduces the same class of program-dump difference), the produced program
+behaves identically.
+
+Deliberately not changed: `lower_call` fills a `Call_Loc` (chunk node +
+line/column from the line index) for **every** call expression, ~0.5% of bst
+(measured by removing it). It cannot be gated exactly: apart from the
+assert/panic/ensure builtins, sema also fills `#caller_location` parameter
+defaults of arbitrary callees (sema.odin `is_caller_loc`), which lowering
+cannot know. Making it lazy means moving location resolution into sema with
+source access, a cross-package change.
