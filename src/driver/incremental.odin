@@ -10,6 +10,7 @@ import "../arena"
 import "../ast"
 import "../diag"
 import "../lexer2"
+import "../linker"
 import "../packages"
 import "../sandbox"
 import "../sema"
@@ -89,6 +90,10 @@ Incremental_State :: struct {
 	build_count:     int,
 	emit_cache:      x64.Emit_Cache,
 	cache_arena:     arena.Arena,
+	// Reusable dynamic-link state across requests (docs/incremental_link.md):
+	// the cache and the arena holding its retained image and tables.
+	link_cache:       linker.Link_Cache,
+	link_cache_arena: arena.Arena,
 	// Program table sizes when the daemon started. Replaying a constant edit
 	// is only byte-faithful when re-checking adds no entries to these tables
 	// (a fresh check would not have the stale ones).
@@ -2645,8 +2650,28 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		}
 	}
 	new_cache_ar := arena.make()
+	// Link cache storage: only a full link stores anything, and the arena is
+	// kept exactly then (a hit allocates nothing).
+	link_ar := arena.make()
+	link_kept := false
+	defer if !link_kept {
+		arena.destroy(&link_ar)
+	}
+	link_enabled := cache_feature_enabled(.Link_Cache)
+	link_cache_ptr: ^linker.Link_Cache = nil
+	if link_enabled {
+		link_cache_ptr = &state.link_cache
+	}
+	link_generation := state.link_cache.generation
+	link_patches := state.link_cache.patches
+	link_mismatches := state.link_cache.verify_mismatches
 	emit_stats: x64.Emit_Stats
-	image, emit_ok := emit_and_link_cached(&state.session.program, &state.emit_cache, changed_procs[:], arena.allocator(&new_cache_ar), &emit_stats)
+	image, emit_ok := emit_and_link_cached(&state.session.program, &state.emit_cache, changed_procs[:], arena.allocator(&new_cache_ar), &emit_stats, link_cache_ptr, arena.allocator(&link_ar))
+	if state.link_cache.generation != link_generation {
+		arena.destroy(&state.link_cache_arena)
+		state.link_cache_arena = link_ar
+		link_kept = true
+	}
 	if !emit_ok {
 		state.emit_cache = {}
 		arena.destroy(&new_cache_ar)
@@ -2676,6 +2701,15 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		emit_note := ""
 		if emit_stats.replayed {
 			emit_note = fmt.aprintf(" (%d replayed, %d emitted)", emit_stats.procs_replayed, emit_stats.procs_emitted)
+		}
+		if state.link_cache.patches != link_patches {
+			emit_note = fmt.aprintf("%s (link patched)", emit_note)
+		}
+		if link_enabled {
+			emit_note = fmt.aprintf("%s (link %.1f ms)", emit_note, state.link_cache.last_ms)
+		}
+		if state.link_cache.verify_mismatches != link_mismatches {
+			emit_note = fmt.aprintf("%s (LINK VERIFY MISMATCH)", emit_note)
 		}
 		msg = fmt.aprintf("timings:   incremental parse %.1f ms\ntimings:   incremental sema %.1f ms\ntimings:   incremental emit+link %.1f ms%s\ntimings:   incremental write %.1f ms\ntimings: incremental server %.1f ms\n",
 			time.duration_milliseconds(time.tick_diff(t_start, t_parse)),

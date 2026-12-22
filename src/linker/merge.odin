@@ -1,6 +1,9 @@
 package linker
 
 import "../object/elf"
+import "core:fmt"
+import "core:os"
+import "core:time"
 
 // Archive resolution and section merging for the built-in dynamic linker.
 //
@@ -407,20 +410,22 @@ archive_member_defines :: proc(a: ^Archive, mi: int, name: string) -> bool {
 // members pulled to satisfy undefined references.
 merge_archives :: proc(input: Merge_Input) -> (result: Merged, err: Merge_Error) {
 	s: Merge_State
+	t_phase := time.tick_now()
+	timings := os.get_env("ODINC_DEBUG_LINK_TIMINGS", context.temp_allocator) != ""
 	s.m.symbols = make(map[string]Sym_Def)
 	s.pulled = make(map[u64]bool)
 	s.undef_seen = make(map[string]bool)
 	s.undef_strong = make(map[string]bool)
 
-	for b in input.text {
-		append(&s.m.text, b)
-	}
-	for b in input.rodata {
-		append(&s.m.rodata, b)
-	}
-	for b in input.data {
-		append(&s.m.data, b)
-	}
+	// Reserve the program object's exact size first: the append then copies
+	// once instead of growing through reallocations (text is megabytes).
+	reserve(&s.m.text, len(input.text))
+	reserve(&s.m.rodata, len(input.rodata))
+	reserve(&s.m.data, len(input.data))
+	append(&s.m.text, ..input.text)
+	append(&s.m.rodata, ..input.rodata)
+	append(&s.m.data, ..input.data)
+	link_phase("  copy sections", &t_phase, timings)
 
 	// Symbols defined by the program object.
 	for sym in input.symbols {
@@ -447,6 +452,8 @@ merge_archives :: proc(input: Merge_Input) -> (result: Merged, err: Merge_Error)
 	}
 
 	// Program-object relocations.
+	link_phase("  symbol table", &t_phase, timings)
+	reserve(&s.m.relocs, len(input.relocations))
 	for rel in input.relocations {
 		target := elf.Obj_Section_Kind.Text
 		if rel.kind == .Abs64 {
@@ -481,6 +488,9 @@ merge_archives :: proc(input: Merge_Input) -> (result: Merged, err: Merge_Error)
 	}
 
 	// Plain object files are always included.
+	link_phase("  program relocs copy", &t_phase, timings)
+	if timings { fmt.eprintfln("link timings:   program: %d symbols, %d relocs", len(input.symbols), len(input.relocations)) }
+	if timings { fmt.eprintfln("link timings:   merged: %d relocs, text %d rodata %d data %d", len(s.m.relocs), len(s.m.text), len(s.m.rodata), len(s.m.data)) }
 	for obj in input.objects {
 		if !pull_object(&s, obj.data) {
 			if len(s.m.duplicates) > 0 {
@@ -501,7 +511,11 @@ merge_archives :: proc(input: Merge_Input) -> (result: Merged, err: Merge_Error)
 			break
 		}
 		s.archives[ai] = a
+		if timings {
+			fmt.eprintfln("link timings:   archive %s (%d bytes, %d members)", input.archives[ai].path, len(input.archives[ai].data), len(a.members))
+		}
 	}
+	link_phase("  parse archives", &t_phase, timings)
 
 	if err == .None {
 		// Pull in command-line order; each archive is rescanned until it stops
@@ -553,6 +567,7 @@ merge_archives :: proc(input: Merge_Input) -> (result: Merged, err: Merge_Error)
 	}
 
 	// Remaining undefined references after archive resolution.
+	link_phase("  pull members", &t_phase, timings)
 	for name in s.undef_names {
 		if _, defined := s.m.symbols[name]; defined {
 			continue

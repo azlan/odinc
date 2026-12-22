@@ -110,6 +110,7 @@ Cache_Feature :: enum {
 	Emit_Replay,     // persistent emission replay
 	Pkg_Emit,        // package emission store
 	Session_Persist, // persistent checker session
+	Link_Cache,      // in-memory reuse of the previous dynamic link (daemon)
 }
 
 @(private)
@@ -120,6 +121,7 @@ cache_feature_name :: proc(f: Cache_Feature) -> string {
 	case .Emit_Replay:     return "emit_replay"
 	case .Pkg_Emit:        return "pkg_emit"
 	case .Session_Persist: return "session_persist"
+	case .Link_Cache:      return "link_cache"
 	}
 	return ""
 }

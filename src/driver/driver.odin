@@ -997,13 +997,15 @@ emit_and_link :: proc(program: ^checked.Program, show_timings: bool, backend: x6
 
 // emit_and_link_cached is the daemon variant: it may replay cached procedure
 // bytes for everything except `changed` (checked procedure indices) and
-// refreshes `cache` using `cache_alloc` for its storage.
-emit_and_link_cached :: proc(program: ^checked.Program, cache: ^x64.Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^x64.Emit_Stats) -> (image: []u8, ok: bool) {
-	return emit_and_link_impl(program, false, cache, changed, cache_alloc, stats, .Direct, .Linear, .Basic)
+// refreshes `cache` using `cache_alloc` for its storage. `link_cache` (with
+// `link_alloc` for its retained data) reuses the previous dynamic link across
+// requests; the returned image may alias it.
+emit_and_link_cached :: proc(program: ^checked.Program, cache: ^x64.Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^x64.Emit_Stats, link_cache: ^linker.Link_Cache = nil, link_alloc: runtime.Allocator = context.allocator) -> (image: []u8, ok: bool) {
+	return emit_and_link_impl(program, false, cache, changed, cache_alloc, stats, .Direct, .Linear, .Basic, nil, link_cache, link_alloc)
 }
 
 @(private)
-emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache: ^x64.Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^x64.Emit_Stats, backend: x64.Backend, regalloc: x64.Regalloc_Mode, passes: ir.Pass_Mode, pkg_cache: ^x64.Pkg_Emit_Cache = nil) -> (image: []u8, ok: bool) {
+emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache: ^x64.Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^x64.Emit_Stats, backend: x64.Backend, regalloc: x64.Regalloc_Mode, passes: ir.Pass_Mode, pkg_cache: ^x64.Pkg_Emit_Cache = nil, link_cache: ^linker.Link_Cache = nil, link_alloc: runtime.Allocator = context.allocator) -> (image: []u8, ok: bool) {
 	has_foreign := false
 	for &pd in program.procs {
 		if pd.is_foreign {
@@ -1188,7 +1190,7 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 		if module.tls_align > data_align {
 			data_align = module.tls_align
 		}
-		dynamic_image, link_diags, dynamic_err := linker.link_dynamic(linker.Dynamic_Image{
+		dynamic_image, link_diags, dynamic_err := linker.link_dynamic_cached(linker.Dynamic_Image{
 			text = module.text,
 			rodata = module.rodata,
 			data = module.data,
@@ -1207,7 +1209,7 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 			shared = shared,
 			init_offset = module.entry_offset,
 			rpath = "" if no_rpath else "$ORIGIN",
-		})
+		}, link_cache, link_alloc)
 		if dynamic_err != .None {
 			for msg in link_diags {
 				fmt.eprintfln("odinc: link error: %s", msg)

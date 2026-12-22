@@ -2,6 +2,7 @@ package linker
 
 import "core:os"
 import "core:strings"
+import "core:time"
 
 // Reader for `ar` archives (GNU and BSD variants, including thin archives).
 //
@@ -209,6 +210,9 @@ Raw_Member :: struct {
 // thin-archive members and for diagnostics; `data` must stay alive while the
 // Archive is used.
 archive_parse :: proc(path: string, data: []u8) -> (a: Archive, err: Archive_Error) {
+	t_phase := time.tick_now()
+	timings := os.get_env("ODINC_DEBUG_LINK_TIMINGS", context.temp_allocator) != ""
+	link_phase("    ar: begin", &t_phase, timings)
 	a.path = path
 	a.data = data
 	if len(data) < 8 {
@@ -284,6 +288,7 @@ archive_parse :: proc(path: string, data: []u8) -> (a: Archive, err: Archive_Err
 		}
 	}
 
+	link_phase("    ar: header loop", &t_phase, timings)
 	members := make([dynamic]Archive_Member, 0, len(raw))
 	owned := make([dynamic][]u8)
 	for r in raw {
@@ -342,6 +347,7 @@ archive_parse :: proc(path: string, data: []u8) -> (a: Archive, err: Archive_Err
 		append(&members, Archive_Member{name = name, data = payload, offset = r.offset, size = len(payload)})
 	}
 
+	link_phase("    ar: member loop", &t_phase, timings)
 	a.members = members[:]
 	a.owned = owned[:]
 
@@ -353,6 +359,7 @@ archive_parse :: proc(path: string, data: []u8) -> (a: Archive, err: Archive_Err
 		}
 		a.symbols = syms[:]
 	}
+	link_phase("    ar: symbol index", &t_phase, timings)
 	return a, .None
 }
 

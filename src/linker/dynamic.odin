@@ -3,6 +3,8 @@ package linker
 import "../object/elf"
 import "core:fmt"
 import "core:os"
+import "base:runtime"
+import "core:time"
 
 // Built-in dynamic ELF linker for Linux x86-64 using the system dynamic loader
 // and libc. Produces an ET_EXEC image with PT_INTERP, PT_DYNAMIC, a SysV hash
@@ -96,6 +98,18 @@ d_put_u64 :: proc(buf: []u8, off: int, v: u64) {
 @(private)
 d_align :: proc(n: int, alignment: int) -> int {
 	return ((n + alignment - 1) / alignment) * alignment
+}
+
+// link_phase prints the time spent since the previous phase when
+// ODINC_DEBUG_LINK_TIMINGS is set, and re-arms the timer.
+@(private)
+link_phase :: proc(label: string, t: ^time.Tick, enabled: bool) {
+	if !enabled {
+		return
+	}
+	now := time.tick_now()
+	fmt.eprintfln("link timings: %-24s %7.2f ms", label, time.duration_milliseconds(time.tick_diff(t^, now)))
+	t^ = now
 }
 
 // d_align_congruent rounds n up so that `base + n` is a multiple of alignment.
@@ -321,6 +335,32 @@ patch_u64 :: proc(buf: []u8, off: int, v: u64) {
 }
 
 link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string, err: Dynamic_Error) {
+	return link_dynamic_cached(image, nil, context.allocator)
+}
+
+// link_inputs_cacheable rejects inputs whose contribution cannot be
+// fingerprinted from the image alone: a thin archive's members are read from
+// disk by the merge, so their content is not in `archive.data`.
+@(private)
+link_inputs_cacheable :: proc(image: Dynamic_Image) -> bool {
+	for a in image.archives {
+		if len(a.data) >= 8 && string(a.data[:8]) == AR_THIN_MAGIC {
+			return false
+		}
+	}
+	return true
+}
+
+// link_dynamic_cached is link_dynamic with an optional in-memory link cache
+// (docs/incremental_link.md): when the cached image's skeleton still matches
+// the inputs, the previous output is patched instead of rebuilt. `alloc` owns
+// the cache's retained data. A returned image may alias the cache and is valid
+// until the next cached link.
+link_dynamic_cached :: proc(image: Dynamic_Image, cache: ^Link_Cache, alloc: runtime.Allocator) -> (file: []u8, diagnostics: []string, err: Dynamic_Error) {
+	t_start := time.tick_now()
+	defer if cache != nil {
+		cache.last_ms = time.duration_milliseconds(time.tick_diff(t_start, time.tick_now()))
+	}
 	if len(image.text) == 0 {
 		return nil, nil, .Empty_Text
 	}
@@ -329,7 +369,32 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 		return nil, nil, .Missing_Interpreter
 	}
 
+	// Reuse the previous link when every layout-affecting input is unchanged.
+	// `resolved_libs` carries the library identities the skeleton used: on a
+	// miss they are adopted by the refreshed cache entry.
+	skeleton := u64(0)
+	patchable := false
+	verify := false
+	cacheable := false
+	resolved_libs: [dynamic]Lib_Identity
+	defer delete(resolved_libs)
+	if cache != nil {
+		cacheable = !shared && link_inputs_cacheable(image)
+		skeleton = link_skeleton(image, cache.libs, &resolved_libs)
+		patchable = cacheable && cache.valid && cache.skeleton == skeleton
+		verify = os.get_env("ODINC_DEBUG_LINK_CACHE", context.temp_allocator) == "verify"
+		if patchable && !verify {
+			if out, hit := link_cache_patch(image, cache); hit {
+				return out, nil, .None
+			}
+		}
+	}
+
 	diags: [dynamic]string
+
+	t_phase := time.tick_now()
+	timings := os.get_env("ODINC_DEBUG_LINK_TIMINGS", context.temp_allocator) != ""
+	link_phase("begin", &t_phase, timings)
 
 	// ---- Merge the program object with archives/objects ----
 	merged, merge_err := merge_archives(Merge_Input{
@@ -341,6 +406,7 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 		archives = image.archives,
 		objects = image.objects,
 	})
+	link_phase("merge archives", &t_phase, timings)
 	defer merge_destroy(&merged)
 	switch merge_err {
 	case .None:
@@ -480,6 +546,7 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 
 	// ---- Shared-library symbol availability ----
 	// Symbol names point into the library files' bytes, kept alive below.
+	link_phase("tls block", &t_phase, timings)
 	lib_data: [dynamic][]u8
 	defer {
 		for bytes in lib_data {
@@ -525,6 +592,7 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	// crtbegin normally defines __dso_handle, which the libc_nonshared archive
 	// members (atexit, at_quick_exit) reference; the built-in linker has no CRT
 	// startup objects, so give it a data slot of its own.
+	link_phase("shared lib scan", &t_phase, timings)
 	if _, has_dso := merged.symbols["__dso_handle"]; !has_dso {
 		needs_dso := false
 		for rel_dso in merged.relocs {
@@ -612,6 +680,7 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	if have_undefined {
 		return nil, diags[:], .Undefined_Symbol
 	}
+	link_phase("classify refs", &t_phase, timings)
 
 	text := merged.text[:]
 	rodata := merged.rodata[:]
@@ -831,6 +900,7 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 		file_total = shstr_off + len(shstr)
 	}
 	buf := make([]u8, file_total)
+	link_phase("buffer alloc", &t_phase, timings)
 
 	// ---- ELF header ----
 	buf[0] = 0x7F
@@ -1075,6 +1145,7 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	copy(buf[text_off:text_off + text_len], text)
 	copy(buf[rodata_off:rodata_off + rodata_len], rodata)
 	copy(buf[data_off:data_off + data_len], data)
+	link_phase("write headers+tables", &t_phase, timings)
 
 	env := Link_Env{
 		merged = &merged,
@@ -1116,7 +1187,18 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	}
 
 	// Resolve module and archive-member relocations.
-	for rel in merged.relocs {
+	// With a link cache, record what each field got so a later patch can
+	// re-derive it: the addend-free value and the field's location/width.
+	record_fields: []Field_Record
+	program_reloc_count := 0
+	if cacheable {
+		record_fields = make([]Field_Record, len(merged.relocs))
+		program_reloc_count = len(image.relocations)
+	}
+	defer if record_fields != nil {
+		delete(record_fields)
+	}
+	for rel, rel_i in merged.relocs {
 		if is_tls_reloc(rel.rtype) {
 			if shared {
 				delete(buf)
@@ -1193,6 +1275,16 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 					return nil, diags[:], .Unsupported_Relocation
 				}
 				patch_u32(buf, field_off_tls, u32(i32(i64(dyn_vaddr(data_off + slot)) + rel.addend - i64(p_tls))))
+			}
+			if record_fields != nil {
+				width := 0
+				switch rel.rtype {
+				case 18, 17, 16: // TPOFF64, DTPOFF64, DTPMOD64
+					width = 8
+				case 23, 21, 22, 19, 20: // TPOFF32, DTPOFF32, GOTTPOFF, TLSGD, TLSLD
+					width = 4
+				}
+				link_record_field(buf, field_off_tls, width, rel.addend, rel.rtype != 16, &record_fields[rel_i])
 			}
 			continue
 		}
@@ -1272,7 +1364,12 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 			append(&diags, fmt.aprintf("unsupported relocation type %d", rel.rtype))
 			return nil, diags[:], .Unsupported_Relocation
 		}
+		if record_fields != nil {
+			link_record_field(buf, field_off, width, rel.addend, true, &record_fields[rel_i])
+		}
 	}
+
+	link_phase("resolve relocations", &t_phase, timings)
 
 	if shared {
 		// 0: null. 1-3: the loaded sections, referenced by exported symbols'
@@ -1289,6 +1386,23 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 		write_shdr(buf, shoff + 9 * 64, shname[9], 3, 0, 0, u64(shstr_off), u64(len(shstr)), 0, 0, 1, 0)
 		for b, i in shstr {
 			buf[shstr_off + i] = b
+		}
+	}
+
+	if cache != nil {
+		if verify && patchable {
+			// ODINC_DEBUG_LINK_CACHE=verify: the patch must reproduce the full
+			// link exactly. The cache's previous entry is still intact here.
+			patched, hit := link_cache_patch(image, cache)
+			if hit && link_bytes_equal(patched, buf) {
+				fmt.eprintln("odinc: link cache verify: patched image matches the full link")
+			} else {
+				cache.verify_mismatches += 1
+				fmt.eprintln("odinc: link cache verify: MISMATCH between patched and full link")
+			}
+		}
+		if cacheable {
+			link_cache_store(cache, skeleton, buf, record_fields, program_reloc_count, text_off, rodata_off, data_off, resolved_libs[:], alloc)
 		}
 	}
 

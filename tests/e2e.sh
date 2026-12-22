@@ -20564,6 +20564,43 @@ else
 	fail=$((fail + 1))
 fi
 
+# 11. Link cache: the daemon reuses its previous dynamic link when a same-size
+# edit leaves the layout unchanged - it patches the old output instead of
+# re-linking - and the patched binary still runs.
+LINK_DIR="$TMP/link_proj"
+LINK_CACHE="$TMP/link_cache"
+mkdir -p "$LINK_DIR"
+cat > "$LINK_DIR/main.odin" <<'EOF'
+package main
+
+import "core:fmt"
+
+value :: proc() -> int { return 7 }
+
+main :: proc() {
+	fmt.println(value())
+}
+EOF
+link_build() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$LINK_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" "$@"
+}
+if link_build build "$LINK_DIR/main.odin" -o "$LINK_DIR/prog" >"$TMP/link11.out" 2>"$TMP/link11.err" &&
+   [[ "$("$LINK_DIR/prog")" == "7" ]] &&
+   sed -i 's/return 7/return 8/' "$LINK_DIR/main.odin" &&
+   link_build build "$LINK_DIR/main.odin" -o "$LINK_DIR/prog" >"$TMP/link11b.out" 2>"$TMP/link11b.err" &&
+   [[ "$("$LINK_DIR/prog")" == "8" ]] &&
+   sed -i 's/return 8/return 9/' "$LINK_DIR/main.odin" &&
+   link_build build -show-timings "$LINK_DIR/main.odin" -o "$LINK_DIR/prog" >"$TMP/link11c.out" 2>"$TMP/link11c.err" &&
+   grep -q "(link patched)" "$TMP/link11c.err" &&
+   [[ "$("$LINK_DIR/prog")" == "9" ]]; then
+	echo "ok   incremental_link_cache_patches"
+	pass=$((pass + 1))
+else
+	echo "FAIL incremental_link_cache_patches" >&2
+	cat "$TMP/link11c.err" 2>/dev/null >&2
+	fail=$((fail + 1))
+fi
+
 # Persistent emission replay (ODINC_CACHE=all): a fresh process with no
 # daemon replays unchanged procedures from the previous build's emission state.
 echo "== persistent emission replay =="
