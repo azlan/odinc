@@ -18,6 +18,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | `tests/issues` | **mixed** | 284 directories (round 49 re-run): 159 PASS, 96 PASS (both reject), 17 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 OUR_BUILD_FAIL, 8 SKIP, 2 DIFF (one non-defect, one real). The full table at the end is the round-49 snapshot. |
 | `tests/issues` | **mixed** | 284 directories (round 52 re-run, `docs/sweep_round52.tsv`): 162 PASS, 103 PASS (both reject), 10 ORACLE_FAIL, 8 SKIP, 1 DIFF (round 49 was 159/96/17/8/2 plus 2 OUR_BUILD_FAIL). The round-49 table further down is the previous snapshot; the Round 52 section at the end classifies every remaining non-PASS entry. |
 | `tests/issues` | **mixed** | Round 55 re-ran all 284 directories (`docs/sweep_round55.tsv`): **167 PASS, 104 PASS (both reject), 9 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF**. The ordinary directories are unchanged from round 54; the difference is the 4 multi-package recipe directories: `test_paths_identity` and `test_paths_sandbox` now **PASS** their official run.sh recipes, while `test_paths_needed` and `test_issue_4273` are **BLOCKED** on shared-library output (`-build-mode:dll`, documented in the Round 55 section). The 4 remaining SKIPs are Windows-only directories. A later round (57) closed 8 of the 9 ORACLE_FAILs: **167 PASS, 112 PASS (both reject), 1 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF**. |
+| `tests/issues` | **mixed** | Round 63 re-ran all 287 directories (`docs/sweep_round63.tsv`): **170 PASS, 112 PASS (both reject), 1 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF** - the same classification, mode and detail for every directory as round 62 (zero delta), after the 64 commits merged since. See the Round 63 section. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
 | `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
@@ -1959,3 +1960,37 @@ or layout varies), and the merged SSA run intermittently fails
 `test_wide_simd_target_features` in some of those layouts - at the base commit
 `64d4e6a1` as well as on this branch, so it is a pre-existing latent bug, not
 a regression of this round. All other groups pass in every build checked.
+
+### Round 63 (re-run after the post-round-62 merges)
+
+A full re-run of the 287 official `tests/issues` directories against oracle
+`fbea30ba6` (same checkout), odinc at `8b82f41a`, with the committed runner
+`tools/sweep_issues.py` (12 chunks, 6 at a time, `ODINC_NO_CACHE=1`). This is
+the first sweep after the 64 commits merged since round 62 (types interning,
+daemon request floor, deterministic output, cold-build and incremental work,
+bit-set interning, ...).
+
+| classification | round 62 | round 63 | delta |
+| --- | --- | --- | --- |
+| PASS | 170 | 170 | 0 |
+| PASS (both reject) | 112 | 112 | 0 |
+| ORACLE_FAIL | 1 | 1 | 0 |
+| SKIP | 4 | 4 | 0 |
+| BLOCKED | 0 | 0 | 0 |
+| DIFF | 0 | 0 | 0 |
+| OUR_BUILD_FAIL / FAIL | 0 | 0 | 0 |
+| total directories | 287 | 287 | |
+
+The per-directory table is `docs/sweep_round63.tsv`; it is identical to
+`docs/sweep_round62.tsv` in every column except the scratch path inside the
+ORACLE_FAIL detail string. The only non-PASS entries are the same as round 62:
+`test_issue_7502_cycle` ORACLE_FAIL (`where` clause, declaration-order
+dependent in the oracle) and the 4 Windows-only SKIPs (`test_issue_7442`,
+`test_issue_7547`, `test_issue_7562`, `test_issue_cstring_hasher_no_crt`, all
+filtered for linux/amd64).
+
+The 4 multi-package recipe directories (`test_issue_4273`,
+`test_paths_identity`, `test_paths_needed`, `test_paths_sandbox`) also pass
+when the same recipe is run against the oracle itself (`--oracle` self-check),
+so the harness is not the difference. There was no DIFF or BLOCKED entry to
+investigate and no fix was needed in this round.
