@@ -1532,3 +1532,31 @@ Remaining 29: 9 `constant '' has no value` cascades, 6 `argument has type
 proc, expected Fd/Errno` (a local in an os body gets a procedure type), 5
 ambiguous selectors, 4 template aliases (`stable_sort_by`, `to_dynamic` -
 targets are templates, not procedures), and 5 single shape records.
+
+### Template aliases and the Fd/Errno class (sixth round)
+
+- **Template aliases**: a constant alias to a generic template of a pruned
+  package (`stable_sort_by :: sort_by`) has no procedure to re-link, but its
+  specializations are stored under the template's own name. When the target
+  has a procedure group in the current program and no local template AST, the
+  call is matched under the target name (the AST node is already a per-call
+  copy). `stable_sort_by` and `to_dynamic` now resolve; 29 -> 28 attempt
+  diagnostics.
+- **`proc` vs `Fd/Errno`** (documented, not a payload gap): the failing
+  arguments are in `core:os` bodies that only become reachable in a pruned run
+  (`_stat_at`, `_stat`, `_remove_all_open`,
+  `_read_entire_pseudo_file_cstring`). There,
+  `fd, errno := linux.openat(...)` is rewritten with the *declared local name*
+  `fd` already mangled to the package-level procedure `__pkg27$fd`, so no local
+  is declared and `linux.close(fd)` passes the procedure. That is the
+  rewriter/scope handling of a name that collides with a package symbol, not a
+  missing interface record; it is independent of pruning except that the
+  bodies only get checked in a pruned run. The following `errno` uses and the
+  `constant '' has no value` cascades come from the same declarations.
+
+Timings (5 rounds, fresh processes): OLS 738.8 ms vs 671.8 ms medians (noisy
+window; retry still 1 per round), bst 65.9 ms vs 103.1 ms. The pruned+retry OLS
+binary is byte-identical to the cache-enabled unpruned reference
+(`sha256 4800b5d7...`) and runs. `sema` 57/57, `types` 21/21, `x64` 137/137,
+`export_diff` OK, full `tests/e2e.sh` 1487 ok with only the documented
+load-flaky `check_bst_under_150ms` gate failing (155 ms under 8 parallel jobs).

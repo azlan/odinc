@@ -35530,6 +35530,21 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			}
 		}
 		group_members: [dynamic]int = nil
+		// A constant alias to a generic template of a pruned package
+		// (`stable_sort_by :: sort_by`): the stored specializations are
+		// registered under the template's own name, so match the call as if
+		// it named the template. Only when the target has a group here and no
+		// local template AST (which would resolve it normally).
+		if callee_index < 0 && c.const_env != nil && c.program.types.iface_const_aliases != nil {
+			if ci_ra := find_const(c.const_env, e.name); ci_ra >= 0 {
+				if target_ra, is_ra := const_alias_target(&c.program.types, c.const_env.entries[ci_ra].decl.name); is_ra && target_ra != e.name {
+					if find_proc_group_index(c, target_ra, true) >= 0 && find_generic_template_in_scope(c, target_ra) < 0 {
+						e.name = target_ra
+						call_cb = call_base_name(e.name)
+					}
+				}
+			}
+		}
 		if !handled_intrinsic {
 			if gidx_gm := find_proc_group_index(c, e.name, call_has_dollar); gidx_gm >= 0 {
 				group_members = c.proc_groups^[gidx_gm].members
