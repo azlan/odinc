@@ -1282,17 +1282,28 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		if value_class(l.tt, local_type) == .Mem {
 			if stmt.expr == nil {
 				mem_zero(&l.b, addr, i64(types.size_of(l.tt, local_type)))
-			} else {
-				v := lower_expr(l, stmt.expr)
+				return
+			}
+			if (stmt.expr.kind == .Struct_Literal || stmt.expr.kind == .Array_Literal) && stmt.expr.type == local_type {
+				// A fresh local is not in scope in its own initializer, so
+				// nothing the literal evaluates can alias it: build it in place
+				// instead of in a temporary that is then blitted over.
+				if lower_literal_into(l, stmt.expr, addr) {
+					return
+				}
 				if l.failed {
 					return
 				}
-				if value_class(l.tt, stmt.expr.type) != .Mem {
-					lower_fail(l, "aggregate initialization from a non-address value")
-					return
-				}
-				blit(&l.b, addr, v, i64(types.size_of(l.tt, local_type)))
 			}
+			v := lower_expr(l, stmt.expr)
+			if l.failed {
+				return
+			}
+			if value_class(l.tt, stmt.expr.type) != .Mem {
+				lower_fail(l, "aggregate initialization from a non-address value")
+				return
+			}
+			blit(&l.b, addr, v, i64(types.size_of(l.tt, local_type)))
 			return
 		}
 		if stmt.expr == nil {
@@ -7455,7 +7466,44 @@ lower_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		size = i64((size + 7) &~ 7),
 		align = max(i64(align), 8),
 	})
-	mem_zero(&l.b, buf, i64((size + 7) &~ 7))
+	if !lower_literal_into(l, e, buf) {
+		mem_zero(&l.b, buf, i64((size + 7) &~ 7))
+	}
+	if l.failed {
+		return INVALID_VALUE
+	}
+	if is_vec {
+		// The lanes were stored into the object; the vector value is the
+		// whole 16-byte load of it.
+		return load(&l.b, buf, e.type)
+	}
+	return buf
+}
+
+// lower_literal_into fills the object `dst` - storage of the literal's own
+// type - with the literal's fields or elements, zeroing it first. It handles
+// plain struct/array/matrix/SIMD literals and recurses into nested aggregate
+// literals so they initialize their field or element in place. `any` and #soa
+// literals have their own value shapes: they return false untouched and the
+// caller keeps the temporary path.
+@(private)
+lower_literal_into :: proc(l: ^Lowerer, e: ^checked.Expr, dst: Value_ID) -> bool {
+	if l.failed {
+		return false
+	}
+	lit_ty := e.type
+	if types.kind_of(l.tt, lit_ty) == .Pointer {
+		lit_ty = types.elem_of(l.tt, lit_ty)
+	}
+	for types.is_distinct(l.tt, lit_ty) {
+		lit_ty = types.elem_of(l.tt, lit_ty)
+	}
+	kind := types.kind_of(l.tt, lit_ty)
+	if kind != .Struct && kind != .Array && kind != .Matrix && kind != .Simd {
+		return false
+	}
+	size := types.size_of(l.tt, lit_ty)
+	mem_zero(&l.b, dst, i64((size + 7) &~ 7))
 	if kind == .Struct {
 		data := types.struct_data(l.tt, lit_ty)
 		for arg, i in e.args {
@@ -7464,33 +7512,49 @@ lower_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			}
 			if i >= len(data.fields) {
 				lower_fail(l, "struct literal field out of range")
-				return INVALID_VALUE
+				return true
 			}
 			field := &data.fields[i]
-			v := lower_expr(l, arg)
-			if l.failed {
-				return INVALID_VALUE
-			}
 			if field.bit_width > 0 {
 				// A bit field member: merge into the backing storage instead of
 				// overwriting the neighbouring fields. The storage width is the
 				// bit_field container's, not the member's declared type.
+				v := lower_expr(l, arg)
+				if l.failed {
+					return true
+				}
 				storage := bit_field_storage_type(l, lit_ty)
-				bf_addr := field_ptr(&l.b, buf, field.offset, types.add_pointer(l.tt, storage))
+				bf_addr := field_ptr(&l.b, dst, field.offset, types.add_pointer(l.tt, storage))
 				bit_field_insert(l, bf_addr, storage, int(field.bit_offset), int(field.bit_width), v)
 				continue
 			}
-			dst := field_ptr(&l.b, buf, field.offset, types.add_pointer(l.tt, field.type))
+			field_dst := field_ptr(&l.b, dst, field.offset, types.add_pointer(l.tt, field.type))
 			if value_class(l.tt, field.type) == .Mem {
+				if (arg.kind == .Struct_Literal || arg.kind == .Array_Literal) && arg.type == field.type {
+					if lower_literal_into(l, arg, field_dst) {
+						continue
+					}
+					if l.failed {
+						return true
+					}
+				}
+				v := lower_expr(l, arg)
+				if l.failed {
+					return true
+				}
 				if value_class(l.tt, arg.type) != .Mem {
 					lower_fail(l, "aggregate field from a non-address value")
-					return INVALID_VALUE
+					return true
 				}
-				blit(&l.b, dst, v, i64(types.size_of(l.tt, field.type)))
+				blit(&l.b, field_dst, v, i64(types.size_of(l.tt, field.type)))
 			} else {
-				store(&l.b, dst, coerce_operand(l, v, field.type))
+				v := lower_expr(l, arg)
 				if l.failed {
-					return INVALID_VALUE
+					return true
+				}
+				store(&l.b, field_dst, coerce_operand(l, v, field.type))
+				if l.failed {
+					return true
 				}
 			}
 		}
@@ -7501,32 +7565,39 @@ lower_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			if arg == nil {
 				continue
 			}
-			v := lower_expr(l, arg)
-			if l.failed {
-				return INVALID_VALUE
-			}
 			idx := const_int(&l.b, types.INT, u64(i))
-			dst := elem_ptr(&l.b, buf, idx, esize, 0, types.add_pointer(l.tt, elem))
+			elem_dst := elem_ptr(&l.b, dst, idx, esize, 0, types.add_pointer(l.tt, elem))
 			if value_class(l.tt, elem) == .Mem {
+				if (arg.kind == .Struct_Literal || arg.kind == .Array_Literal) && arg.type == elem {
+					if lower_literal_into(l, arg, elem_dst) {
+						continue
+					}
+					if l.failed {
+						return true
+					}
+				}
+				v := lower_expr(l, arg)
+				if l.failed {
+					return true
+				}
 				if value_class(l.tt, arg.type) != .Mem {
 					lower_fail(l, "aggregate element from a non-address value")
-					return INVALID_VALUE
+					return true
 				}
-				blit(&l.b, dst, v, i64(esize))
+				blit(&l.b, elem_dst, v, i64(esize))
 			} else {
-				store(&l.b, dst, coerce_operand(l, v, elem))
+				v := lower_expr(l, arg)
 				if l.failed {
-					return INVALID_VALUE
+					return true
+				}
+				store(&l.b, elem_dst, coerce_operand(l, v, elem))
+				if l.failed {
+					return true
 				}
 			}
 		}
 	}
-	if is_vec {
-		// The lanes were stored into the object; the vector value is the
-		// whole 16-byte load of it.
-		return load(&l.b, buf, e.type)
-	}
-	return buf
+	return true
 }
 
 // --- Matrices -------------------------------------------------------------
