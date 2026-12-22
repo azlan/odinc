@@ -500,6 +500,57 @@ main :: proc() {}`, &diags)
 	testing.expect_value(t, len(diags.items), 0)
 }
 
+// A call through a value whose declared type is diverging terminates the
+// procedure too: the marker lives on the procedure TYPE, not on the callee.
+@(test)
+test_never_call_through_value_terminates_procedure :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+S :: struct { die: proc() -> ! }
+g: proc() -> !
+
+by_param :: proc(p: proc() -> !) -> int {
+	p()
+}
+by_field :: proc(s: S) -> int {
+	s.die()
+}
+by_global :: proc() -> int {
+	g()
+}
+by_local :: proc(p: proc() -> !) -> int {
+	q := p
+	q()
+}
+main :: proc() {}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok, "a trailing call through a proc() -> ! value must satisfy the missing-return check")
+	testing.expect_value(t, len(diags.items), 0)
+}
+
+// The same call through a non-diverging procedure value is still an error.
+@(test)
+test_plain_call_through_value_needs_return :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+by_param :: proc(p: proc()) -> int {
+	p()
+}
+main :: proc() {}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, !ok, "a trailing call through a proc() value must not satisfy the missing-return check")
+}
+
 @(test)
 test_struct_using_cycle_is_allowed :: proc(t: ^testing.T) {
 	file: source.File

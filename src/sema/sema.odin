@@ -15414,7 +15414,7 @@ proc_type_id_for_checked_proc :: proc(tt: ^types.Table, cp: ^checked.Procedure) 
 			pdefaults[i] = cp.defaults[i]
 		}
 	}
-	return types.add_proc_type(tt, params[:], returns[:], cp.is_variadic, !cp.has_context, cp.variadic_elem, cp.variadic_index, pnames, pdefaults)
+	return types.add_proc_type(tt, params[:], returns[:], cp.is_variadic, !cp.has_context, cp.variadic_elem, cp.variadic_index, pnames, pdefaults, cp.is_never)
 }
 
 @(private)
@@ -23974,14 +23974,22 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		}
 		return_ids := make([dynamic]types.ID, 0, len(te.proc_returns))
 		defer delete(return_ids)
+		is_never := false
 		for &ret in te.proc_returns {
 			rt, rt_ok := resolve_type_expr(tt, ret.type_expr, diags, label)
 			if !rt_ok || rt == types.INVALID {
 				return types.INVALID, false
 			}
-			if rt != types.VOID {
-				append_fast(&return_ids, rt)
+			if rt == types.VOID {
+				// `-> !` lowers to a single named `never` return, which
+				// resolves to VOID: it is the diverging marker, not a
+				// dropped result (the reference's Proc.diverging).
+				if len(te.proc_returns) == 1 && ret.type_expr != nil && ret.type_expr.kind == .Named && ret.type_expr.name == "never" {
+					is_never = true
+				}
+				continue
 			}
+			append_fast(&return_ids, rt)
 		}
 		param_names := make([]string, len(te.proc_params))
 		for pp, ppi in te.proc_params {
@@ -23992,7 +24000,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		for pp, ppi in te.proc_params {
 			param_defaults[ppi] = pp.default_expr
 		}
-		return types.add_proc_type(tt, param_ids[:], return_ids[:], te.proc_variadic, te.proc_contextless, variadic_elem, variadic_index, param_names, param_defaults), true
+		return types.add_proc_type(tt, param_ids[:], return_ids[:], te.proc_variadic, te.proc_contextless, variadic_elem, variadic_index, param_names, param_defaults, is_never), true
 	}
 	if te.kind == .Pointer {
 		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
@@ -24725,7 +24733,7 @@ same_proc_signature :: proc(tt: ^types.Table, a, b: types.ID) -> bool {
 	if len(ra) == 1 && ra[0] == types.VOID { ra = ra[:0] }
 	rb := pb.returns[:]
 	if len(rb) == 1 && rb[0] == types.VOID { rb = rb[:0] }
-	if pa.is_variadic != pb.is_variadic || len(pa.params) != len(pb.params) || len(ra) != len(rb) {
+	if pa.is_never != pb.is_never || pa.is_variadic != pb.is_variadic || len(pa.params) != len(pb.params) || len(ra) != len(rb) {
 		return false
 	}
 	pa_returns := ra
@@ -24763,7 +24771,7 @@ proc_assignable :: proc(tt: ^types.Table, src, dst: types.ID) -> bool {
 	if len(rs) == 1 && rs[0] == types.VOID { rs = rs[:0] }
 	rd := pd.returns[:]
 	if len(rd) == 1 && rd[0] == types.VOID { rd = rd[:0] }
-	if ps.is_variadic != pd.is_variadic || len(ps.params) != len(pd.params) || len(rs) != len(rd) {
+	if ps.is_never != pd.is_never || ps.is_variadic != pd.is_variadic || len(ps.params) != len(pd.params) || len(rs) != len(rd) {
 		return false
 	}
 	for v, i in rs {
@@ -41636,6 +41644,14 @@ expr_diverges :: proc(c: ^Checker, e: ^checked.Expr) -> bool {
 	case .Call:
 		if e.callee >= 0 && e.callee < len(c.program.procs) {
 			return c.program.procs[e.callee].is_never
+		}
+		// A call through a value (parameter, field, global, local variable):
+		// the declared procedure type decides whether it diverges.
+		if e.left != nil {
+			bt := strip_distinct_id(&c.program.types, e.left.type)
+			if types.kind_of(&c.program.types, bt) == .Procedure {
+				return types.proc_data(&c.program.types, bt).is_never
+			}
 		}
 	}
 	return false
