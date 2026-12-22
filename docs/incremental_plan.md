@@ -719,17 +719,23 @@ stresses the incremental layers by history rather than by a hand-written
 script: each step's result depends on everything the daemon and the on-disk
 session saw before it.
 
-Workloads: `hello` (inline single file), `bst` (`tests/src/bst.odin`), `ols`
-(the OLS source tree copied to scratch, entry `src/main.odin` with
-`-collection:src=<scratch>/src`; `--ols-root` selects the checkout). Edit classes:
-comment and whitespace appends, live body edits, top-level const
-add/edit/remove, import-alias add/use/remove, dead-procedure add/edit/
-local-rename/remove, global add/edit/remove, local renames, a semantic error
-followed by its fix, daemon restarts (the next build resumes the on-disk
-session) and a revert to the baseline. Every edit snapshots the source
-before it, so the walk only ever undoes the last edit and later anchors stay
-valid; all randomness is seeded, so a run is reproducible from
-`--workload/--seed/--steps`.
+Workloads: `hello` (inline single file), `bst` (`tests/src/bst.odin`),
+`testing` (a test-mode package: `@(test)` procedures, no `main`, built with
+`-build-mode:test`) and `ols` (the OLS source tree copied to scratch, entry
+`src/main.odin` with `-collection:src=<scratch>/src`; `--ols-root` selects the
+checkout). Edit classes: comment and whitespace appends, live body edits,
+top-level const add/edit/remove, import-alias add/use/remove, dead-procedure
+add/edit/local-rename/remove, global add/edit/remove, local renames, a
+semantic error followed by its fix, `#branch_location`-bearing code, generic
+instantiation edits (a call with a new type argument, a changed poly-typed
+default), a reachable procedure added and called in one edit, a
+still-referenced procedure removed (an error, then the fix) or uncalled and
+recalled, entry-spelling switches (relative, `./relative`, absolute, package
+directory), daemon restarts (the next build resumes the on-disk session), a
+`kill -9` of the daemon while a request is in flight, and a revert to the
+baseline. Every edit snapshots the source before it, so the walk only ever
+undoes the last edit and later anchors stay valid; all randomness is seeded,
+so a run is reproducible from `--workload/--seed/--steps`.
 
 Per step the harness compares:
 
@@ -789,12 +795,39 @@ Earlier runs found four divergences, all fixed:
   resumed OLS build emitted 32 bytes less data, and a restored
   `@(disabled=true)` procedure was actually called.
 
-Residual risks of the same class, not observed by the runs: the procedure
-record also omits `branch_file` / `branch_line_starts` (#branch_location) and
-the instantiation substitutions (`poly_names`, `poly_bounds`, ...); and the
-path-spelling fix keeps the request's spelling per request, so two clients
-spelling the same absolute entry differently can still disagree with the
-session's stored spelling.
+The documented residual risks were then constructed explicitly and fixed
+(2026-12-23):
+
+- procedure records omitted `branch_file` / `branch_line_starts`
+  (#branch_location) and the instantiation substitutions (`poly_names`,
+  `poly_bounds`, `int_poly_names`, `int_poly_values`). A resumed build
+  printed wrong branch locations, and a call with a poly-typed default
+  argument could not be re-checked (the resume was rejected). Entry format
+  v9 stores them (e2e `session_resume_branch_location`,
+  `session_resume_poly_default`).
+- the path-spelling fix kept the request's spelling per request, so two
+  clients spelling the same absolute entry differently disagreed with the
+  session's stored spelling. The daemon now refuses a request whose spelling
+  differs from its baseline's (the client rebuilds and respawns), and the
+  session slot includes the spelling (e2e
+  `incremental_entry_spelling_consistency`).
+
+The extended walk also found two more divergences, both fixed:
+
+- a served edit that moved lines left every retained procedure embedding
+  source positions (assert/panic messages, `#caller_location`, default
+  arguments, `#branch_location`) with line data resolved against the old
+  layout. Position-bearing procedures are now re-checked when the line
+  layout changes (or the request is refused), and a restored session
+  re-checks every position-bearing main-file procedure (e2e
+  `incremental_line_shift_keeps_locations`).
+- a partial emission replay captured the replayed procedures' fixup spans by
+  copying them from the loaded cache. A re-emitted procedure before them can
+  change the array lengths, so the saved cache held spans indexing another
+  procedure's fixups - or past the end (a crash on the next replay), and an
+  in-range wrong span silently replayed wrong call targets. Replayed
+  procedures are now captured with `emit_range` over live lengths
+  (docs/emit_replay.md).
 
 ## M8.236 (tentative) - constant additions: a new top-level constant resumes
 

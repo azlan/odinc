@@ -44,9 +44,12 @@ build even including its own re-save.
 
 One file per program identity under `<cache>/session/`:
 
-- **slot** (filename): `H(compiler fingerprint, main source path, test mode)`.
-  A compiler rebuild therefore starts a fresh slot instead of trusting a
-  session written by different code.
+- **slot** (filename): `H(compiler fingerprint, main source path, test mode,
+  entry spelling)`. A compiler rebuild therefore starts a fresh slot instead
+  of trusting a session written by different code, and a session saved under
+  one spelling of the entry (`main.odin`, `./main.odin`, an absolute path) is
+  never resumed by a build spelling it differently: retained procedures embed
+  the spelling in their Source_Code_Location data.
 - **entry**: header (magic, version, slot key, import-graph fingerprint,
   main skeleton hash, type-table fingerprint, main proc count, program
   shape counts, pre-load skeleton fingerprint) + identity block
@@ -56,8 +59,9 @@ One file per program identity under `<cache>/session/`:
   ended the identity block with per-package identity records (below); v6
   stores per-source-file records inside them (content, code, declaration and
   per-procedure body identities, M8.223); v7 appends a payload checksum after
-  the pre-load fingerprint (header 124 bytes, M8.227). The pre-load field keeps
-  its v4 offset.
+  the pre-load fingerprint (header 124 bytes, M8.227); v9 procedure records
+  also carry the instantiation substitutions and #branch_location's line
+  table. The pre-load field keeps its v4 offset.
 
 The payload (`sema.session_export`) is, in order: the AST-proc mapping
 (`proc_index_of_apd`), the type table (`types.export_table` with generic

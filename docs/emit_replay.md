@@ -844,3 +844,15 @@ The load-gate handoff also removes the walk from requests that replay
 everything (5 interleaved rounds, medians, same loaded machine): no-op
 114.9 -> 20.6 ms, an unused constant addition 133.2 -> 59.3 ms (the rest of
 the constant request is constant resolution in sema).
+A second span bug, found by `tools/incr_fuzz.py` (2026-12-23): a partial
+replay captured the replayed procedures' spans by copying them from the
+loaded cache. Those indices are only valid while every earlier procedure
+contributes the same counts as before, but the point of a partial replay is
+that some procedures were re-emitted and can contribute different numbers of
+fixups. The saved cache then held spans indexing another procedure's fixups -
+or past the end of the array, which crashes the next replay with an invalid
+slice (testing workload: `call_fixups 2737:2741` out of `0..<2740`) - and an
+in-range wrong span would silently replay the wrong call targets. Replayed
+procedures are now captured with `emit_range` over the live array lengths,
+exactly like fully emitted ones. Reproduced on `testing` seed 21 (crash at
+step 66 before, 100 clean steps after).
