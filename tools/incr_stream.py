@@ -143,6 +143,11 @@ WORKLOADS = {
             {"name": "import_add", "kind": "import",
              "ops": [("hello.odin", 'import "core:fmt"', 'import "core:fmt"\nimport "core:strings"'),
                      ("hello.odin", 'fmt.println("hello!", total)', 'fmt.println(strings.to_upper("hello!"), total)')]},
+            # A new alias for an already-loaded package, used by a re-checked
+            # body through a symbol the program already contains.
+            {"name": "import_alias_use", "kind": "import",
+             "ops": [("hello.odin", 'import "core:fmt"', 'import "core:fmt"\nimport s "core:fmt"'),
+                     ("hello.odin", 'fmt.println(strings.to_upper("hello!"), total)', 's.println(strings.to_upper("hello!"), total)')]},
             {"name": "revert", "kind": "revert", "ops": []},
         ],
     },
@@ -192,6 +197,11 @@ WORKLOADS = {
              "ops": [("bst.odin", 'import "core:mem"', 'import "core:mem"\nimport "core:strings"'),
                      ("bst.odin", 'fmt.println("Search 3:", search(&tree, 3))',
                       'fmt.println(strings.to_upper("Search 3:"), search(&tree, 3))')]},
+            # A new alias for an already-loaded package, used by a re-checked
+            # body through a symbol the program already contains.
+            {"name": "import_alias_use", "kind": "import",
+             "ops": [("bst.odin", 'import "core:mem"', 'import "core:mem"\nimport m "core:mem"'),
+                     ("bst.odin", 'mem.tracking_allocator_init(&track, context.allocator)', 'm.tracking_allocator_init(&track, context.allocator)')]},
             {"name": "revert", "kind": "revert", "ops": []},
         ],
     },

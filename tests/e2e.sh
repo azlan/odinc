@@ -21311,6 +21311,98 @@ else
 	fail=$((fail + 1))
 fi
 
+# 10d3. Adding an import to the main file is served from the live session when
+# the imported package is already part of the session's load: the flattened
+# AST gains no declarations, so the checked program is unchanged and emission
+# replays everything. The binary matches a full build byte for byte. A new
+# alias may also be used by the same edit in a body that is re-checked, while
+# an import of a package the load does not contain falls back to the full
+# build, and an erroneous edit still reports the checker's diagnostic.
+cat > "$INC_DIR/import_prog.odin" <<'EOF'
+package main
+
+import "core:fmt"
+
+main :: proc() -> int {
+	fmt.println("import")
+	return 0
+}
+EOF
+# The reference uses the same cache feature set with the daemon disabled: an
+# ODINC_NO_CACHE build of a program with imports differs from a cached one by
+# layout alone (pre-existing), so it is not a byte-for-byte oracle here.
+imp_ref_cache="$TMP/inc_import_ref_cache"
+imp_full_matches() {
+	rm -rf "$imp_ref_cache"
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$imp_ref_cache" ODINC_CACHE=all,-build_iface ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$INC_DIR/import_prog.odin" -o "$INC_DIR/import_prog_full" >/dev/null 2>&1 &&
+	cmp -s "$INC_DIR/import_prog" "$INC_DIR/import_prog_full"
+}
+if inc_build build "$INC_DIR/import_prog.odin" -o "$INC_DIR/import_prog" >"$TMP/inc10d3.out" 2>"$TMP/inc10d3.err" &&
+   inc_run_exit "$INC_DIR/import_prog" 0; then
+	imp_ok=1
+	# (a) A second, unused import of the already-loaded fmt package.
+	sed -i 's|^import "core:fmt"$|import "core:fmt"\nimport "core:strings"|' "$INC_DIR/import_prog.odin"
+	if ! { inc_build build -show-timings "$INC_DIR/import_prog.odin" -o "$INC_DIR/import_prog" >"$TMP/inc10d3a.out" 2>"$TMP/inc10d3a.err" &&
+	       inc_run_exit "$INC_DIR/import_prog" 0 &&
+	       grep -q "timings:   incremental" "$TMP/inc10d3a.err" &&
+	       ! grep -q "timings: sema" "$TMP/inc10d3a.err" &&
+	       imp_full_matches; }; then
+		imp_ok=0
+		cat "$TMP/inc10d3a.err" >&2
+	fi
+	# (b) A new alias used by a body edit of the same request.
+	sed -i 's|^import "core:strings"$|import "core:strings"\nimport f "core:fmt"|' "$INC_DIR/import_prog.odin"
+	sed -i 's|fmt.println("import")|f.println("import")|' "$INC_DIR/import_prog.odin"
+	if [[ $imp_ok == 1 ]] && ! { inc_build build -show-timings "$INC_DIR/import_prog.odin" -o "$INC_DIR/import_prog" >"$TMP/inc10d3b.out" 2>"$TMP/inc10d3b.err" &&
+	       inc_run_exit "$INC_DIR/import_prog" 0 &&
+	       grep -q "timings:   incremental" "$TMP/inc10d3b.err" &&
+	       ! grep -q "timings: sema" "$TMP/inc10d3b.err" &&
+	       imp_full_matches; }; then
+		imp_ok=0
+		cat "$TMP/inc10d3b.err" >&2
+	fi
+	# (c) An import of a package outside the session's load falls back and
+	# still builds the right program. No byte comparison: a fallback build
+	# runs in the warm cache, whose cached emission entries can shift the
+	# layout of an otherwise identical program (pre-existing).
+	sed -i 's|^import f "core:fmt"$|import f "core:fmt"\nimport "core:image/png"|' "$INC_DIR/import_prog.odin"
+	if [[ $imp_ok == 1 ]] && ! { inc_build build -show-timings "$INC_DIR/import_prog.odin" -o "$INC_DIR/import_prog" >"$TMP/inc10d3c.out" 2>"$TMP/inc10d3c.err" &&
+	       inc_run_exit "$INC_DIR/import_prog" 0 &&
+	       grep -q "timings: sema" "$TMP/inc10d3c.err"; }; then
+		imp_ok=0
+		cat "$TMP/inc10d3c.err" >&2
+	fi
+	# (d) A semantic error in the same edit still fails with the diagnostic.
+	sed -i 's|^import "core:image/png"$||' "$INC_DIR/import_prog.odin"
+	sed -i 's|return 0|return missing_name|' "$INC_DIR/import_prog.odin"
+	if [[ $imp_ok == 1 ]]; then
+		if inc_build build "$INC_DIR/import_prog.odin" -o "$INC_DIR/import_prog" >"$TMP/inc10d3d.out" 2>"$TMP/inc10d3d.err"; then
+			echo "FAIL incremental_added_import_resumes: erroneous edit was accepted" >&2
+			imp_ok=0
+		elif ! grep -q "undeclared identifier 'missing_name'" "$TMP/inc10d3d.err"; then
+			imp_ok=0
+			cat "$TMP/inc10d3d.err" >&2
+		fi
+	fi
+	sed -i 's|return missing_name|return 0|' "$INC_DIR/import_prog.odin"
+	if [[ $imp_ok == 1 ]] && ! { inc_build build "$INC_DIR/import_prog.odin" -o "$INC_DIR/import_prog" >"$TMP/inc10d3e.out" 2>"$TMP/inc10d3e.err" &&
+	       inc_run_exit "$INC_DIR/import_prog" 0; }; then
+		imp_ok=0
+		cat "$TMP/inc10d3e.err" >&2
+	fi
+	if [[ $imp_ok == 1 ]]; then
+		echo "ok   incremental_added_import_resumes"
+		pass=$((pass + 1))
+	else
+		echo "FAIL incremental_added_import_resumes" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_added_import_resumes: initial build failed" >&2
+	cat "$TMP/inc10d3.err" >&2
+	fail=$((fail + 1))
+fi
+
 # 10e. A constant used in a when condition falls back to a full rebuild (the
 # session keeps instantiations from the previously checked branch) and still
 # matches a full build byte for byte.
