@@ -390,10 +390,13 @@ Proc_Builder :: struct {
 	// boxes the copy instead of aliasing the source lvalue.
 	in_multi_assign: bool,
 	stack_depth: int,
-	// Nesting depth of binary operands staged in RBX (see emit_binary): the
-	// register is callee-saved and unused by the expression path, so a staged
-	// left operand survives the right operand's evaluation - including calls -
-	// without push/pop. Nested stages fall back to the machine stack.
+	// Nesting depth of binary operands staged in RBX (see the generic binary
+	// path of emit_expr). RBX is callee-saved and unused by ordinary emission,
+	// so a staged left operand survives the right operand's evaluation without
+	// push/pop - as long as nothing entered during it stages in RBX itself,
+	// which expr_can_clobber_stage conservatively rules out, and only in a
+	// direct-backend module (SSA code keeps its own values there). Nested
+	// stages fall back to the machine stack.
 	stage_depth: int,
 	// Set after an unconditional control transfer (jmp, ret) until the next
 	// label bind: the bytes in between are unreachable, so their cache state

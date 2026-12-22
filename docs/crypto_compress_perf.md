@@ -1417,3 +1417,136 @@ plumbing, not in bzip2's own loops.
   differential programs against the oracle's build (overlap x size grid;
   656 string comparisons over lengths 0..20 including first-difference
   positions and ordering operators).
+
+## M8.234 (tentative) direct-emitter round 5: shift forms, leaf immediates, RBX staging
+
+Baseline on the current tree: the 16 chunk binaries of the compress suite
+measure **oracle 3018.1 G vs odinc 3264.2 G = 1.08x** instructions:u (mean of
+two runs per chunk; the M8.232 snapshot was 2980.1 vs 3260.6 = 1.09x). The
+worst chunks are 11 (1.31x), 2 (1.29x), 13 (1.26x), 4 (1.24x) and 5 (1.22x);
+chunks 8 (0.84x) and 10 (0.89x) still beat the oracle.
+
+### Profile: chunk 11 (the worst)
+
+Top self cost: `mf_skip` 20.5%, `mf_get_matches` 16.5%, `lit_encode` 15.0%,
+`code_one_block` 6.7%, `rc_literal` 5.9%, `get_optimum_fast` 4.2%,
+`get_optimum` 4.1%. The oracle binary keeps its symbols, so the same chunk
+profiles like-for-like: `mf_skip` 25.2%, `mf_get_matches` 20.4%,
+`decode_real` 12.8%, `lit_encode` 6.4%, `code_one_block` 3.7%. In absolute
+terms the LZMA match finder is at parity (mf_skip 32.4 G vs 31.6 G,
+mf_get_matches 26.0 G vs 25.6 G) - the remaining gap is concentrated in the
+range coder: `lit_encode` 23.7 G vs 8.0 G (3.0x) and `code_one_block` 10.6 G
+vs 4.6 G (2.3x).
+
+Dynamic mnemonic mix of the chunk at the baseline: `mov` 53.1% (frame
+stores 23.9, frame loads 17.2, reg-reg 5.6, memory 4.5), `cmp` 8.3, `add`
+6.9, `movzbl` 3.7, `push` 3.5, `sub` 2.8, `xor` 2.5, `test` 2.3, `pop` 2.3,
+`lea` 1.8, `movups` 1.2. Frame traffic is ~42% of the run: the stack machine
+itself is the remaining cost, and the range coder is where it bites hardest
+- a `re_bit_local` iteration spills every intermediate (ttt, bound, mask, r,
+prob) to a frame slot and reloads it, while the oracle keeps them in
+registers. After this round `push`+`pop` are down to 2.7% (from 5.8%).
+
+### What changed
+
+All in the direct emitter (`src/backend/x64/module_emit.odin`, new helpers in
+`encoder.odin`); no language or stdlib change.
+
+1. **u32 shift forms.** A u32 shift now uses the 32-bit instruction: it
+   truncates to 32 bits and zero-extends in one go, which *is* the canonical
+   u32 form, so the trailing `mov eax,eax` normalization disappears (checked
+   shifts, immediate shifts, compound shifts, simd lanes). A left shift by a
+   count >= the width emits `xor eax,eax` instead of shift-plus-truncate.
+2. **Leaf immediates.** The leaf-operand grammar (`emit_simple_operand_to_reg`)
+   used to cover only `leaf +/- literal`. It now covers every integer ALU op
+   by an immediate - `and/or/xor/mul/shl/shr`, with the literal on either side
+   for the commutative ones - so shapes like `u32(cur[1]) << 8` or `x & mask`
+   as the right operand of a binary op no longer stage through push/pop. u32
+   accepts any 32-bit immediate in its 32-bit form.
+3. **Compound shifts by a literal.** `x <<= 1` was a full staging temp plus a
+   count-register guard; it is now load, one immediate shift, store.
+4. **RBX staging.** The generic binary path saved the left operand with
+   push/pop while the right operand evaluated. RBX is callee-saved and unused
+   by ordinary emission, so the outer staging level keeps it there:
+   commutative ops read it as the second operand directly (one instruction
+   less), the others swap it back into RAX/RCX exactly like the pop path (same
+   count, no memory traffic). It is gated on `expr_can_clobber_stage` - a
+   conservative whitelist of call-free shapes - because a callee staging in
+   the same register would overwrite it; and it is only enabled for the
+   direct backend, since in an SSA module the SSA-emitted procedures keep
+   their own values in RBX across calls to direct-emitted helpers (the first
+   version clobbered them and broke four SSA unit tests). The wide
+   fixed-point division, which used RBX/R13/R14 as scratch, now saves them
+   like R15.
+5. **Canonical call returns.** A call to a known Odin procedure returns its
+   value already canonical (the return path normalizes it), so the
+   `mov eax,eax` / `movsxd` after the call is only emitted for a foreign
+   callee or an indirect call whose target is unknown.
+6. **Store through the lvalue address.** A leaf RHS store kept the target
+   address in R8 before evaluating the operand; the leaf path never touches
+   RAX, so the address stays there and the copy disappears.
+
+### Evidence: chunk 11 checkpoints
+
+`perf stat -e instructions:u`, mean of two runs of the same chunk source
+(chunk sources draw random inputs, so single-chunk deltas carry a few percent
+of noise; the full-suite table below is the stable arbiter).
+
+| step | G | vs previous |
+| --- | ---: | ---: |
+| baseline | 164.24 | - |
+| 32-bit u32 shift forms + leaf immediates | 161.08 | -1.9% |
+| RBX staging | 160.08 | -0.6% |
+| compound shifts by a literal | 158.42 | -1.0% |
+| canonical call returns | 158.28 | -0.1% |
+| store through the lvalue address | 156.96 | -0.8% |
+
+Chunk 13 (the other worst chunk): 71.47 -> 70.63 after the first step (-1.2%)
+and 70.40 after RBX staging (-0.3%).
+
+### Evidence: instructions per chunk
+
+`perf stat -e instructions:u`, mean of two runs per binary, G
+instructions. The suite draws random inputs, so the per-chunk oracle
+varies by a few percent between runs (the totals are the stable
+arbiter). All 16 outputs are byte-identical to the oracle's.
+
+| chunk | oracle | odinc | odinc / oracle |
+| --- | ---: | ---: | ---: |
+| 1/16 | 139.3 | 137.5 | 0.99x |
+| 2/16 | 25.1 | 31.2 | 1.24x |
+| 3/16 | 147.0 | 142.9 | 0.97x |
+| 4/16 | 384.2 | 468.6 | 1.22x |
+| 5/16 | 258.1 | 307.7 | 1.19x |
+| 6/16 | 156.8 | 162.7 | 1.04x |
+| 7/16 | 152.8 | 181.8 | 1.19x |
+| 8/16 | 434.0 | 350.4 | 0.81x |
+| 9/16 | 184.6 | 201.4 | 1.09x |
+| 10/16 | 67.1 | 57.3 | 0.85x |
+| 11/16 | 125.4 | 157.0 | 1.25x |
+| 12/16 | 67.8 | 68.1 | 1.00x |
+| 13/16 | 56.6 | 69.7 | 1.23x |
+| 14/16 | 375.5 | 380.3 | 1.01x |
+| 15/16 | 189.9 | 213.4 | 1.12x |
+| 16/16 | 216.1 | 224.7 | 1.04x |
+| total | 2980.3 | 3154.7 | 1.06x |
+
+The total moves from **1.08x to 1.06x** (odinc 3264.2 G -> 3154.7 G,
+-3.4%). The worst chunk is still 11 at 1.25x (was 1.31x); chunks 1, 3,
+8 and 10 are now faster than the oracle and chunk 12 is at parity.
+
+### Correctness
+
+- All 16 compress chunks produce byte-identical output to the oracle's
+  (`tools/official_chunks.sh --chunks 16 --jobs 2`, "CHUNKED PASS (16/16
+  chunks)", 0 failing tests, 0 diff lines) with the final compiler.
+- `src/backend/x64` (141 tests) passes under ODINC_BIN; `src/ir` (54 tests)
+  passes (two SSA tests failed once while the chunk suite was running and
+  pass standalone - they are memory-hungry, not affected by the direct
+  emitter).
+- The full e2e suite passes.
+- A differential program over every integer width and every immediate op
+  (`x << k`, `x >> k`, `x & k`, `x | k`, `x ~ k`, `x * k` as the right
+  operand of an outer op, indexed loads and conversions as leaves, shift
+  counts at and past the width, compound shifts) produces identical output
+  under both compilers.
