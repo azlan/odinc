@@ -53,8 +53,10 @@ One file per program identity under `<cache>/session/`:
   (per-main-proc body hashes, per-proc checked-content hashes) + payload
   (the session export below). Format v4 appended the pre-load fingerprint
   at header offset 100; every earlier field keeps its offset. Format v5
-  ends the identity block with per-package identity records (below); the
-  pre-load field keeps its v4 offset.
+  ended the identity block with per-package identity records (below); v6
+  stores per-source-file records inside them (content, code, declaration and
+  per-procedure body identities, M8.223). The pre-load field keeps its v4
+  offset.
 
 The payload (`sema.session_export`) is, in order: the AST-proc mapping
 (`proc_index_of_apd`), the type table (`types.export_table` with generic
@@ -673,3 +675,101 @@ slightly, within noise here).
 - The OLS binary built through a resume runs (`ols version`) and answers an
   LSP `initialize` byte-identically to a full build (the binaries differ, as
   documented above: a resumed build re-emits into the previous layout).
+
+## M8.223 (tentative) - resuming dependency body edits
+
+Status: implemented for body-only edits of imported source files; every other
+dependency edit still rejects the entry and runs the full check exactly as
+before.
+
+### The gap
+
+After M8.218 the session import (236 ms on OLS) is cheaper than the check it
+replaces (~520 ms), but an entry was still rejected for any edit of a
+dependency: the per-package identity compared *code* identities (full token
+streams), and a body edit changes them. A fresh-process one-proc edit in an
+OLS dependency therefore paid the full pipeline (~1.0 s): entry load 26,
+sema 477, emit replay load 65, session save 227.
+
+### Root cause, and a latent record bug
+
+Two independent problems:
+
+1. The record only stored the full code identity, so a body edit and a
+   declaration edit were indistinguishable - both had to be rejected.
+2. `loaded.packages[i].path` was always `""` on an eager load (session
+   candidate or daemon): `capture_rewriting_context` moves the paths into the
+   rewriting context and clears the load context's fields, and
+   `capture_loaded_packages` ran *after* it. Entries saved by a lazy build
+   (the default) stored real paths while every resume runs eager, so the path
+   comparison failed before any identity was consulted (the v5 code-identity
+   path only matched when the entry itself came from an eager save). The two
+   captures are now ordered the other way around.
+
+### Design
+
+The entry (format v6) stores one record per package and one record per source
+file: the content hash (file bytes), the code identity (token stream), the
+declaration identity (token stream outside the procedure bodies) and one body
+identity per procedure (the token stream inside each body, in flattened-AST
+order).
+
+- The declaration identity masks exactly the bodies the flattened AST reports
+  (source-id grouped per file, as `incremental_capture_dep_files` does), so a
+  body edit - nested declarations inside a body included - leaves it
+  unchanged, while a signature, constant, import, attribute or file-set change
+  moves it. Positions are not hashed: a length-changing edit still matches.
+- On load, a changed package is re-tokenized once per file. Content-equal files
+  are unchanged, code-equal files were edited in comments/whitespace only
+  (accepted as before), declaration-equal files were edited in bodies only:
+  the entry is accepted and the file's per-procedure body identities name the
+  edited procedures.
+- After the import (which still validates every stored procedure hash, the
+  type table and the program shape), the edited files go through the same
+  per-file path a daemon request uses - re-parse, re-rewrite with the retained
+  package tables, procedure count/name/declaration-fingerprint guards - and
+  the edited procedures are re-checked with `recheck_session_procs`. The
+  recheck must not grow the program's tables, and the session is not saved
+  afterwards (its package records would describe the pre-edit sources).
+- The entry's apd -> checked-proc mapping was recorded against the AST of its
+  own build, which can have a different procedure layout (a pruned load
+  synthesizes fewer declarations; OLS was off by 15). Before the re-check the
+  edited file's procedures are re-mapped by their unique program name, so an
+  edit can never be spliced into the wrong checked procedure.
+- Any doubt falls back to the full check: a changed declaration identity, a
+  procedure list that does not align, a generic or uncharted procedure, an
+  ambiguous name, or a recheck failure.
+
+### Measurements
+
+OLS, file entry, 5 interleaved rounds, private cache directories, medians of the
+`-show-timings` total, two binaries interleaved per round (this tree and its
+parent fbf10d5b); one-proc code edit in `src/common/fuzzy.odin`:
+
+| build | before ms | after ms |
+| --- | ---: | ---: |
+| cold | 1878.5 | 1898.1 |
+| warm no-op | 556.8 | 564.4 |
+| comment edit in a dependency | 7.4 | 8.2 |
+| one-proc code edit in a dependency (fresh process) | 1266.9 | **496.2** |
+| one-proc code edit in a dependency (daemon) | 71.9 | 71.3 |
+
+The code edit is the row this round targets: before, the entry was rejected by
+the package records and the build ran the full pipeline; after, it resumes and
+re-checks one procedure. One instrumented run of the edit, before: session entry
+load 25.5, sema 476.8, emit replay load 65.4, session save 226.7, total 998.3.
+After: entry load 29.3, session import ~190 (payload 124.3, type table 13.6,
+5978 procedure hashes 52.4), the dependency re-parse/guards/re-check inside the
+236 ms `session resume`, emit replay load 18.8 (1 changed), emit save 15.7,
+total 487.6. What remains is the 58 MB payload import (M8.218) and the
+per-procedure content hashing.
+
+Cold builds pay for the richer entry: per-file records with body identities add
+~1.9 MB to the OLS entry and ~40 ms to the save (431 -> 475 ms, ~2% of the
+build). Warm no-ops, comment edits and daemon-served edits are unchanged within
+noise - the daemon path never consults the entry.
+
+The resumed binary was checked against a full build of the same source: `ols
+version` output and exit code identical, and the LSP `initialize` reply
+byte-identical (1260 bytes); the binary itself differs, as documented in
+section 8 (a resumed build re-emits into the previous layout).

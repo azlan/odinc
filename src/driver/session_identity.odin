@@ -196,35 +196,19 @@ session_file_identity :: proc(path, text: string, fr: Session_File_Ranges) -> (r
 	codep := packages.fingerprint_new()
 	code_identity_tokens(&codep, tokens)
 	rec.code = codep
-	// Declaration identity: the tokens outside the procedure bodies.
-	mask := make([dynamic][2]int, 0, len(fr.procs))
-	defer delete(mask)
+	// Declaration identity (the tokens outside every body) and per-procedure
+	// body identity in one pass: the body ranges are disjoint and in source
+	// order, so a token belongs to at most one of them.
 	for rg in fr.procs {
 		if rg[1] > len(text) || rg[0] < 0 || rg[0] > rg[1] {
 			return rec, false
 		}
-		if rg[0] != rg[1] {
-			append(&mask, rg)
-		}
 	}
-	walk := Dep_Range_Walk{ranges = mask[:]}
-	declp := packages.fingerprint_new()
-	for t in tokens {
-		if dep_range_walk_masked(&walk, int(t.pos), int(t.end)) {
-			continue
-		}
-		if t.kind == .Token_EOF {
-			continue
-		}
-		decl_fold(&declp, t)
-	}
-	rec.decl = declp
-	// Body identity: per procedure, the tokens inside its range. Ranges are
-	// disjoint and in source order, so one pass over the tokens serves all.
 	rec.body = make([]packages.Fingerprint, len(fr.procs))
 	for i in 0 ..< len(fr.procs) {
 		rec.body[i] = packages.fingerprint_new()
 	}
+	declp := packages.fingerprint_new()
 	cur := 0
 	for t in tokens {
 		for cur < len(fr.procs) {
@@ -235,13 +219,13 @@ session_file_identity :: proc(path, text: string, fr: Session_File_Ranges) -> (r
 			}
 			break
 		}
-		if cur >= len(fr.procs) {
-			break
-		}
-		if int(t.pos) < fr.procs[cur][1] && int(t.end) > fr.procs[cur][0] {
+		if cur < len(fr.procs) && int(t.pos) < fr.procs[cur][1] && int(t.end) > fr.procs[cur][0] {
 			decl_fold(&rec.body[cur], t)
+		} else {
+			decl_fold(&declp, t)
 		}
 	}
+	rec.decl = declp
 	return rec, true
 }
 

@@ -2750,8 +2750,8 @@ incremental_resume_dep_edits :: proc(state: ^Incremental_State, dirty: []Session
 				delete(changed)
 				return nil, false
 			}
-			pi := pi_by_name[state.session.file.procs[ai].name]
-			if pi >= 0 && ai < len(state.session.proc_index_of_apd) {
+			pi, found := pi_by_name[state.session.file.procs[ai].name]
+			if found && pi >= 0 && ai < len(state.session.proc_index_of_apd) {
 				state.session.proc_index_of_apd[ai] = pi
 			}
 		}
