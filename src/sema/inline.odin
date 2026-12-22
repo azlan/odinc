@@ -484,6 +484,11 @@ inline_walk_stmt :: proc(c: ^Checker, s: ^checked.Stmt, caller: int, budget: ^in
 INLINE_WRAPPER_LABEL :: "__odinc_inline$"
 
 INLINE_MAX_NODES :: 20000
+// How many times a freshly spliced body is re-walked for further splicing
+// (a #force_inline callee commonly calls other #force_inline helpers, and the
+// outer walk never revisits a replacement). The per-proc call budget bounds
+// the total expansion; this bounds the nesting depth.
+INLINE_SPLICE_MAX_DEPTH :: 4
 
 Inline_State :: struct {
 	c:          ^Checker,
@@ -496,6 +501,9 @@ Inline_State :: struct {
 	// are still spliced at the real (non-force_inline) call sites that the
 	// template expands into.
 	no_stmt_splice: bool,
+	// Nesting depth of the re-walk of spliced bodies (see
+	// INLINE_SPLICE_MAX_DEPTH).
+	splice_depth: int,
 }
 
 // Validates that a callee body can be copied into another procedure. The copy
@@ -994,6 +1002,19 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 			}
 			fs.no_bounds_check = s.no_bounds_check
 			append(&out, fs)
+		}
+	}
+	// The spliced body may call further #force_inline helpers (re_bit calls
+	// re_bit_local): the outer walk never revisits a replacement, so re-walk
+	// it here. The call budget bounds the total expansion and splice_depth
+	// the nesting.
+	if st.splice_depth < INLINE_SPLICE_MAX_DEPTH {
+		st.splice_depth += 1
+		rw := inline_stmt_list(st, out[:])
+		st.splice_depth -= 1
+		if raw_data(rw) != raw_data(out[:]) {
+			delete(out)
+			return rw, true
 		}
 	}
 	return out[:], true
