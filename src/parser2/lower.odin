@@ -1412,8 +1412,9 @@ lower_foreign_value :: proc(l: ^Lower, n: ^Node, procs: ^[dynamic]ast.Proc, glob
 			pd.is_init = false
 			pd.is_fini = false
 			// A foreign procedure defaults to the "c" calling convention (no
-			// hidden context parameter); an explicit "odin" keeps it.
-			if v.a == nil || proc_convention_text(l, int(v.a.begin)) != "odin" {
+			// hidden context parameter); an explicit "odin" keeps it. The
+			// parser recorded the convention enum on the proc-type node.
+			if v.a == nil || v.a.cc != .Odin {
 				pd.contextless = true
 			}
 			append(procs, pd)

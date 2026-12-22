@@ -129,19 +129,10 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		// Only the explicit "contextless"/"c" convention strings are
 		// represented in the production AST; other conventions (system,
 		// stdcall, ...) leave both fields unset there.
-		conv := proc_convention_text(l, int(type_node.begin))
-		if conv != "" && conv != "odin" {
-			// Every explicit convention but "odin" is C-like: no implicit
-			// context parameter ("com" on Linux is the Itanium C++ method
-			// ABI, "system" is the platform C convention).
-			pd.contextless = true
-		}
-		if conv == "c" || conv == "com" || conv == "system" {
-			pd.c_conv = true
-		}
-		if conv == "naked" {
-			pd.naked = true
-		}
+		contextless, c_conv, naked := proc_convention_flags(type_node.cc)
+		pd.contextless = contextless
+		pd.c_conv = c_conv
+		pd.naked = naked
 		if type_node.tags & (PROC_TAG_OPTIONAL_OK | PROC_TAG_OPTIONAL_ALLOCATOR_ERROR) != 0 {
 			pd.optional_ok = true
 		}
@@ -295,23 +286,17 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 	return pd
 }
 
-// proc_convention_text reads the calling-convention string after `proc`.
-proc_convention_text :: proc(l: ^Lower, proc_pos: int) -> string {
-	i := proc_pos + len("proc")
-	for i < len(l.src.text) && (l.src.text[i] == ' ' || l.src.text[i] == '\t' || l.src.text[i] == '\n' || l.src.text[i] == '\r') {
-		i += 1
+// proc_convention_flags derives the production AST's convention flags from
+// the enum parse_proc_type recorded on the proc-type node: only an explicit
+// convention is represented there, so "odin", the foreign-block default and
+// the asm signature leave every flag unset. Every explicit convention but
+// "odin" is C-like - no implicit context parameter ("com" on Linux is the
+// Itanium C++ method ABI, "system" is the platform C convention).
+proc_convention_flags :: #force_inline proc(cc: Proc_Calling_Convention) -> (contextless, c_conv, naked: bool) {
+	if cc == .Odin || cc == .Foreign_Block_Default || cc == .Invalid || cc == .InlineAsm {
+		return
 	}
-	if i >= len(l.src.text) || l.src.text[i] != '"' {
-		return ""
-	}
-	j := i + 1
-	for j < len(l.src.text) && l.src.text[j] != '"' {
-		if l.src.text[j] == '\\' {
-			j += 1
-		}
-		j += 1
-	}
-	return l.src.text[i + 1:j]
+	return true, cc == .CDecl || cc == .COM, cc == .Naked
 }
 
 // results_parenthesized recovers whether a result list came from `-> ( ... )`.
