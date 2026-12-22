@@ -407,8 +407,10 @@ attempts stop there (and at specializations the store never captured:
 `print_utf32` with a bound the full build does not instantiate,
 `errno_unwrap2`, `copy_slice` folded onto `copy_from_string`), so a fully
 replayed bst/hello binary could not be produced here; the retried builds are
-byte-identical to plain builds. The warm shared store needed for a completed
-bst attempt comes from a larger corpus (the compiler's own build).
+byte-identical to plain builds. A warm shared store (seeded by the compiler's
+own build) let the minimized case complete, but bst/hello still stop at
+specializations no full build of the program stores (they exist only in pruned
+runs), so they remain coverage gaps of the store rather than of the warm-up.
 
 Corpus differential: the 53 official suites, merged and mirrored like S11,
 built with pruning after a comment-only edit, compared with an independent
