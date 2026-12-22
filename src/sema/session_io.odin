@@ -12,6 +12,7 @@ package sema
 import "core:fmt"
 import big "core:math/big"
 import "core:slice"
+import "core:time"
 import "../ast"
 import "../diag"
 import "../checked"
@@ -153,6 +154,29 @@ session_import :: proc(s: ^Session, r: ^persist.Reader, env: Session_Import_Env)
 		return false
 	}
 	file := env.file
+	ix := ast_decl_index_make(file)
+	defer ast_decl_index_destroy(&ix)
+	t_prev := time.tick_now()
+	Stage_Times :: struct {
+		apd:     f64,
+		types:   f64,
+		program: f64,
+		consts:  f64,
+		tables:  f64,
+	}
+	st: Stage_Times
+	lap :: proc(t_prev: ^time.Tick) -> f64 {
+		now := time.tick_now()
+		ms := time.duration_milliseconds(time.tick_diff(t_prev^, now))
+		t_prev^ = now
+		return ms
+	}
+	defer {
+		if session_io_debug {
+			fmt.eprintfln("session import stages: apd %.1f ms, type table %.1f ms, program %.1f ms, consts %.1f ms, session tables %.1f ms",
+				st.apd, st.types, st.program, st.consts, st.tables)
+		}
+	}
 	n_apd := int(persist.get_u32(r))
 	if !r.ok || n_apd < 0 || n_apd > 1 << 24 {
 		return false
@@ -162,6 +186,7 @@ session_import :: proc(s: ^Session, r: ^persist.Reader, env: Session_Import_Env)
 		s.proc_index_of_apd[i] = persist.get_int(r)
 	}
 	s.file = file
+	st.apd = lap(&t_prev)
 
 	tt_data := persist.get_bytes(r)
 	if !r.ok || tt_data == nil {
@@ -177,15 +202,18 @@ session_import :: proc(s: ^Session, r: ^persist.Reader, env: Session_Import_Env)
 		if session_io_debug { fmt.eprintln("session import: generic templates") }
 		return false
 	}
+	st.types = lap(&t_prev)
 
 	if !checked.program_import(r, &s.program, file, s.proc_index_of_apd) {
 		if session_io_debug { fmt.eprintln("session import: checked program") }
 		return false
 	}
-	if !const_env_import(r, &s.const_env, file, env.diags) {
+	st.program = lap(&t_prev)
+	if !const_env_import(r, &s.const_env, file, &ix, env.diags) {
 		if session_io_debug { fmt.eprintln("session import: const env") }
 		return false
 	}
+	st.consts = lap(&t_prev)
 	n_enums := int(persist.get_u32(r))
 	if !r.ok || n_enums < 0 || n_enums > 1 << 24 {
 		return false
@@ -214,7 +242,7 @@ session_import :: proc(s: ^Session, r: ^persist.Reader, env: Session_Import_Env)
 		if !r.ok || n < 0 || n > 1 << 24 {
 			return false
 		}
-		s.templates[i].decl = find_ast_proc(file, name)
+		s.templates[i].decl = find_ast_proc(file, &ix, name)
 		if s.templates[i].decl == nil && name != "" {
 			return false
 		}
@@ -286,6 +314,7 @@ session_import :: proc(s: ^Session, r: ^persist.Reader, env: Session_Import_Env)
 	}
 	s.reachable_only = persist.get_bool(r)
 	s.full_entry_package = persist.get_bool(r)
+	st.tables = lap(&t_prev)
 	if !r.ok {
 		if session_io_debug { fmt.eprintln("session import: trailing data") }
 		return false
@@ -295,17 +324,16 @@ session_import :: proc(s: ^Session, r: ^persist.Reader, env: Session_Import_Env)
 	return true
 }
 
+// Ast_Decl_Index answers the by-identity AST lookups the session import
+// performs per stored entry. A linear scan per lookup is quadratic in the
+// declaration count (OLS: thousands of consts and templates); the index is
+// built once per import.
 @(private)
-find_ast_proc :: proc(file: ^ast.File, name: string) -> ^ast.Proc {
-	if file == nil || name == "" {
-		return nil
-	}
-	for &p in file.procs {
-		if p.name == name {
-			return &p
-		}
-	}
-	return nil
+Ast_Decl_Index :: struct {
+	// First declaration with a name (the scan returns the first match).
+	procs:  map[string]int,
+	// Declarations by (name, position): the first one wins, like the scan.
+	consts: map[Const_Decl_Id]int,
 }
 
 // Const_Decl_Id names one declaration of the flattened file by name and
@@ -316,14 +344,52 @@ Const_Decl_Id :: struct {
 }
 
 @(private)
-find_ast_const :: proc(file: ^ast.File, id: Const_Decl_Id) -> ^ast.Const_Decl {
+ast_decl_index_make :: proc(file: ^ast.File) -> Ast_Decl_Index {
+	ix: Ast_Decl_Index
+	if file == nil {
+		return ix
+	}
+	ix.procs = make(map[string]int, len(file.procs))
+	for &p, i in file.procs {
+		if _, ok := ix.procs[p.name]; !ok {
+			ix.procs[p.name] = i
+		}
+	}
+	ix.consts = make(map[Const_Decl_Id]int, len(file.consts))
+	for &cd, i in file.consts {
+		id := Const_Decl_Id{name = cd.name, pos = cd.pos}
+		if _, ok := ix.consts[id]; !ok {
+			ix.consts[id] = i
+		}
+	}
+	return ix
+}
+
+@(private)
+ast_decl_index_destroy :: proc(ix: ^Ast_Decl_Index) {
+	delete(ix.procs)
+	delete(ix.consts)
+	ix^ = {}
+}
+
+@(private)
+find_ast_proc :: proc(file: ^ast.File, ix: ^Ast_Decl_Index, name: string) -> ^ast.Proc {
+	if file == nil || name == "" {
+		return nil
+	}
+	if i, ok := ix.procs[name]; ok && i < len(file.procs) {
+		return &file.procs[i]
+	}
+	return nil
+}
+
+@(private)
+find_ast_const :: proc(file: ^ast.File, ix: ^Ast_Decl_Index, id: Const_Decl_Id) -> ^ast.Const_Decl {
 	if file == nil {
 		return nil
 	}
-	for &cd in file.consts {
-		if cd.pos == id.pos && cd.name == id.name {
-			return &cd
-		}
+	if i, ok := ix.consts[id]; ok && i < len(file.consts) {
+		return &file.consts[i]
 	}
 	return nil
 }
@@ -475,7 +541,7 @@ const_env_export :: proc(w: ^persist.Writer, env: ^Const_Env, file: ^ast.File) -
 }
 
 @(private)
-const_env_import :: proc(r: ^persist.Reader, env: ^Const_Env, file: ^ast.File, diags: ^diag.List) -> bool {
+const_env_import :: proc(r: ^persist.Reader, env: ^Const_Env, file: ^ast.File, ix: ^Ast_Decl_Index, diags: ^diag.List) -> bool {
 	env^ = {}
 	env.ast_file = file
 	env.diags = diags
@@ -488,7 +554,7 @@ const_env_import :: proc(r: ^persist.Reader, env: ^Const_Env, file: ^ast.File, d
 		e := &env.entries[i]
 		name := persist.get_str(r)
 		pos := persist.get_int(r)
-		e.decl = find_ast_const(file, Const_Decl_Id{name = name, pos = pos})
+		e.decl = find_ast_const(file, ix, Const_Decl_Id{name = name, pos = pos})
 		if e.decl == nil {
 			return false
 		}
@@ -526,7 +592,7 @@ const_env_import :: proc(r: ^persist.Reader, env: ^Const_Env, file: ^ast.File, d
 			for _ in 0 ..< n_cand {
 				name := persist.get_str(r)
 				pos := persist.get_int(r)
-				cd := find_ast_const(file, Const_Decl_Id{name = name, pos = pos})
+				cd := find_ast_const(file, ix, Const_Decl_Id{name = name, pos = pos})
 				if cd == nil {
 					return false
 				}
@@ -549,7 +615,7 @@ const_env_import :: proc(r: ^persist.Reader, env: ^Const_Env, file: ^ast.File, d
 			o := Nested_Override{name = persist.get_str(r)}
 			name := persist.get_str(r)
 			pos := persist.get_int(r)
-			o.decl = find_ast_const(file, Const_Decl_Id{name = name, pos = pos})
+			o.decl = find_ast_const(file, ix, Const_Decl_Id{name = name, pos = pos})
 			if o.decl == nil {
 				return false
 			}

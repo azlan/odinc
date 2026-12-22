@@ -10,6 +10,7 @@ package checked
 import "core:fmt"
 import "core:slice"
 import "core:strings"
+import "core:time"
 import "../ast"
 import "../persist"
 import "../strtab"
@@ -19,7 +20,7 @@ import "../types"
 // default-argument expressions a checked tree borrows; it must be the
 // declaration the procedure was checked from. Returns false when the
 // procedure cannot be represented faithfully (the caller then falls back).
-proc_export :: proc(w: ^persist.Writer, p: ^Procedure, ast_proc: ^ast.Proc, file: ^ast.File = nil) -> bool {
+proc_export :: proc(w: ^persist.Writer, p: ^Procedure, ast_proc: ^ast.Proc, file: ^ast.File = nil, ix: ^Ast_Proc_Index = nil) -> bool {
 	persist.put_str(w, p.name)
 	persist.put_bool(w, p.from_interface)
 	persist.put_u8(w, u8(p.deferred_kind))
@@ -40,7 +41,7 @@ proc_export :: proc(w: ^persist.Writer, p: ^Procedure, ast_proc: ^ast.Proc, file
 		if r.default_expr != nil {
 			pos := r.default_expr.pos
 			ok := false
-			cands := [3]^ast.Proc{ast_proc, find_ast_proc_by_name(file, p.name), find_template_ast_proc(file, p.name)}
+			cands := [3]^ast.Proc{ast_proc, find_ast_proc_by_name(file, ix, p.name), find_template_ast_proc(file, ix, p.name)}
 			for apd in cands {
 				if apd == nil {
 					continue
@@ -82,7 +83,7 @@ proc_export :: proc(w: ^persist.Writer, p: ^Procedure, ast_proc: ^ast.Proc, file
 			persist.put_bool(w, false)
 			continue
 		}
-		_, ai := resolve_default_ast(ast_proc, file, p.name, p.locals[i].name, p.defaults[i])
+		_, ai := resolve_default_ast(ast_proc, file, ix, p.name, p.locals[i].name, p.defaults[i])
 		if ai < 0 {
 			return false
 		}
@@ -290,7 +291,7 @@ pool_close_stmt :: proc(s: ^Stmt, expr_index: ^map[^Expr]int, n_pooled_exprs: in
 
 // proc_import restores one procedure written by proc_export. ast_proc must be
 // the same declaration; borrowed AST pointers are re-attached from it.
-proc_import :: proc(r: ^persist.Reader, p: ^Procedure, ast_proc: ^ast.Proc, file: ^ast.File = nil) -> bool {
+proc_import :: proc(r: ^persist.Reader, p: ^Procedure, ast_proc: ^ast.Proc, file: ^ast.File = nil, ix: ^Ast_Proc_Index = nil) -> bool {
 	stage := ""
 	stage = "name"
 	p.name = persist.get_str(r)
@@ -321,7 +322,7 @@ proc_import :: proc(r: ^persist.Reader, p: ^Procedure, ast_proc: ^ast.Proc, file
 			// exact procedure name, generic template, with the name and the
 			// expression position both required to agree.
 			resolved: ^ast.Expr
-			cands := [3]^ast.Proc{ast_proc, find_ast_proc_by_name(file, p.name), find_template_ast_proc(file, p.name)}
+			cands := [3]^ast.Proc{ast_proc, find_ast_proc_by_name(file, ix, p.name), find_template_ast_proc(file, ix, p.name)}
 			for apd in cands {
 				if apd == nil {
 					continue
@@ -383,7 +384,7 @@ proc_import :: proc(r: ^persist.Reader, p: ^Procedure, ast_proc: ^ast.Proc, file
 		// and expression position must both agree, so a same-named parameter of
 		// the wrong declaration cannot be attached.
 		resolved: ^ast.Expr
-		cands := [3]^ast.Proc{ast_proc, find_ast_proc_by_name(file, p.name), find_template_ast_proc(file, p.name)}
+		cands := [3]^ast.Proc{ast_proc, find_ast_proc_by_name(file, ix, p.name), find_template_ast_proc(file, ix, p.name)}
 		for apd in cands {
 			if apd == nil {
 				continue
@@ -605,8 +606,8 @@ pfail :: proc(stage: string) -> bool {
 // generic template. The mapping can point at a compiler-generated nested
 // declaration, so the name-based candidates are not optional.
 @(private)
-resolve_default_ast :: proc(ast_proc: ^ast.Proc, file: ^ast.File, proc_name: string, local_name: string, expr: ^ast.Expr) -> (apd: ^ast.Proc, ai: int) {
-	cands := [3]^ast.Proc{ast_proc, find_ast_proc_by_name(file, proc_name), find_template_ast_proc(file, proc_name)}
+resolve_default_ast :: proc(ast_proc: ^ast.Proc, file: ^ast.File, ix: ^Ast_Proc_Index, proc_name: string, local_name: string, expr: ^ast.Expr) -> (apd: ^ast.Proc, ai: int) {
+	cands := [3]^ast.Proc{ast_proc, find_ast_proc_by_name(file, ix, proc_name), find_template_ast_proc(file, ix, proc_name)}
 	for a in cands {
 		if a == nil {
 			continue
@@ -674,20 +675,42 @@ put_local :: proc(w: ^persist.Writer, l: Local) {
 	persist.put_int(w, l.pos)
 }
 
+// Fixed-width prefix of a Local record (see get_expr for the block trick).
 @(private)
+Local_Head :: struct #packed {
+	is_ref:          bool,
+	immutable:       bool,
+	by_ptr:          bool,
+	is_static:       bool,
+	is_soa_for_ref:  bool,
+	soa_for_base:    i64,
+	soa_for_idx:     i64,
+	soa_for_type:    i64,
+	any_int:         bool,
+	has_const_int:   bool,
+	const_int_value: i64,
+}
+
+#assert(size_of(Local_Head) == 1 + 1 + 1 + 1 + 1 + 8 + 8 + 8 + 1 + 1 + 8)
+
 get_local :: proc(r: ^persist.Reader) -> Local {
 	l: Local
-	l.is_ref = persist.get_bool(r)
-	l.immutable = persist.get_bool(r)
-	l.by_ptr = persist.get_bool(r)
-	l.is_static = persist.get_bool(r)
-	l.is_soa_for_ref = persist.get_bool(r)
-	l.soa_for_base = persist.get_int(r)
-	l.soa_for_idx = persist.get_int(r)
-	l.soa_for_type = types.ID(persist.get_int(r))
-	l.any_int = persist.get_bool(r)
-	l.has_const_int = persist.get_bool(r)
-	l.const_int_value = persist.get_i64(r)
+	head_bytes := persist.get_block(r, size_of(Local_Head))
+	if head_bytes == nil {
+		return l
+	}
+	head := (^Local_Head)(raw_data(head_bytes))
+	l.is_ref = head.is_ref
+	l.immutable = head.immutable
+	l.by_ptr = head.by_ptr
+	l.is_static = head.is_static
+	l.is_soa_for_ref = head.is_soa_for_ref
+	l.soa_for_base = int(head.soa_for_base)
+	l.soa_for_idx = int(head.soa_for_idx)
+	l.soa_for_type = types.ID(head.soa_for_type)
+	l.any_int = head.any_int
+	l.has_const_int = head.has_const_int
+	l.const_int_value = head.const_int_value
 	l.name = persist.get_str(r)
 	l.type = types.ID(persist.get_int(r))
 	l.pos = persist.get_int(r)
@@ -822,34 +845,84 @@ put_expr :: proc(w: ^persist.Writer, e: ^Expr, expr_index: map[^Expr]int, stmt_i
 	persist.put_pod_slice(w, e.indices)
 }
 
+// The fixed-width scalar runs of an Expr record are read as one block and
+// decoded through a #packed mirror of the wire layout: the direct backend does
+// not inline the persist getters, so a field-by-field read costs a call per
+// field and dominates a session import. The mirror must match put_expr's field
+// order and widths exactly (asserted at compile time); put_expr is unchanged,
+// so the format is identical.
+@(private)
+Expr_Head :: struct #packed {
+	kind:          u32,
+	type:          i64,
+	pos:           i64,
+	callee:        i64,
+	int_value:     u64,
+	int_hi:        u64,
+	int_wide:      bool,
+	float_value:   f64,
+	float_bits:    u64,
+	float_ndigits: u8,
+	bool_value:    bool,
+}
+
+@(private)
+Expr_Tail :: struct #packed {
+	local:           i64,
+	global:          i64,
+	field_offset:    i64,
+	bit_offset:      u16,
+	bit_width:       u16,
+	or_index:        i64,
+	is_soa_column:   bool,
+	single_optional: bool,
+	is_load_result:  bool,
+	dyn_ti:          bool,
+	unary_op:        u32,
+	binary_op:       u32,
+}
+
+#assert(size_of(Expr_Head) == 4 + 8 + 8 + 8 + 8 + 8 + 1 + 8 + 8 + 1 + 1)
+#assert(size_of(Expr_Tail) == 8 + 8 + 8 + 2 + 2 + 8 + 1 + 1 + 1 + 1 + 4 + 4)
+
 @(private)
 get_expr :: proc(r: ^persist.Reader, e: ^Expr, expr_pool: []^Expr) {
-	e.kind = Expr_Kind(persist.get_u32(r))
-	e.type = types.ID(persist.get_int(r))
-	e.pos = persist.get_int(r)
-	e.callee = persist.get_int(r)
-	e.int_value = persist.get_u64(r)
-	e.int_hi = persist.get_u64(r)
-	e.int_wide = persist.get_bool(r)
-	e.float_value = persist.get_f64(r)
-	e.float_bits = persist.get_u64(r)
-	e.float_ndigits = persist.get_u8(r)
-	e.bool_value = persist.get_bool(r)
+	head_bytes := persist.get_block(r, size_of(Expr_Head))
+	if head_bytes == nil {
+		return
+	}
+	head := (^Expr_Head)(raw_data(head_bytes))
+	e.kind = Expr_Kind(head.kind)
+	e.type = types.ID(head.type)
+	e.pos = int(head.pos)
+	e.callee = int(head.callee)
+	e.int_value = head.int_value
+	e.int_hi = head.int_hi
+	e.int_wide = head.int_wide
+	e.float_value = head.float_value
+	e.float_bits = head.float_bits
+	e.float_ndigits = head.float_ndigits
+	e.bool_value = head.bool_value
 	e.string_bytes = persist.get_bytes(r)
 	e.loc_proc = persist.get_str(r)
 	e.label = persist.get_str(r)
-	e.local = persist.get_int(r)
-	e.global = persist.get_int(r)
-	e.field_offset = persist.get_int(r)
-	e.bit_offset = persist.get_u16(r)
-	e.bit_width = persist.get_u16(r)
-	e.or_index = persist.get_int(r)
-	e.is_soa_column = persist.get_bool(r)
-	e.single_optional = persist.get_bool(r)
-	e.is_load_result = persist.get_bool(r)
-	e.dyn_ti = persist.get_bool(r)
-	e.unary_op = Unary_Op(persist.get_u32(r))
-	e.binary_op = Binary_Op(persist.get_u32(r))
+	tail_bytes := persist.get_block(r, size_of(Expr_Tail))
+	if tail_bytes == nil {
+		return
+	}
+	tail := (^Expr_Tail)(raw_data(tail_bytes))
+	e.local = int(tail.local)
+	e.global = int(tail.global)
+	e.field_offset = int(tail.field_offset)
+	e.bit_offset = tail.bit_offset
+	e.bit_width = tail.bit_width
+	e.or_index = int(tail.or_index)
+	e.is_soa_column = tail.is_soa_column
+	e.single_optional = tail.single_optional
+	e.is_load_result = tail.is_load_result
+	e.dyn_ti = tail.dyn_ti
+	e.unary_op = Unary_Op(tail.unary_op)
+	e.binary_op = Binary_Op(tail.binary_op)
 	e.left = get_expr_ref(r, expr_pool)
 	e.right = get_expr_ref(r, expr_pool)
 	e.low = get_expr_ref(r, expr_pool)
@@ -913,13 +986,43 @@ put_stmt :: proc(w: ^persist.Writer, s: ^Stmt, expr_index: map[^Expr]int, stmt_i
 	}
 }
 
+// The fixed-width scalar runs of a Stmt record, read as one block (see
+// Expr_Head: the mirror must match put_stmt's order and widths exactly).
+@(private)
+Stmt_Head :: struct #packed {
+	kind:            u32,
+	pos:             i64,
+	no_bounds_check: bool,
+	no_defer_scope:  bool,
+	local:           i64,
+}
+
+@(private)
+Stmt_Tail :: struct #packed {
+	iter_ref:       bool,
+	key_ref:        bool,
+	key_local:      i64,
+	value_local:    i64,
+	is_type_switch: bool,
+	or_err_index:   i64,
+	or_action:      u8,
+}
+
+#assert(size_of(Stmt_Head) == 4 + 8 + 1 + 1 + 8)
+#assert(size_of(Stmt_Tail) == 1 + 1 + 8 + 8 + 1 + 8 + 1)
+
 @(private)
 get_stmt :: proc(r: ^persist.Reader, s: ^Stmt, expr_pool: []^Expr, stmt_pool: []^Stmt) {
-	s.kind = Stmt_Kind(persist.get_u32(r))
-	s.pos = persist.get_int(r)
-	s.no_bounds_check = persist.get_bool(r)
-	s.no_defer_scope = persist.get_bool(r)
-	s.local = persist.get_int(r)
+	head_bytes := persist.get_block(r, size_of(Stmt_Head))
+	if head_bytes == nil {
+		return
+	}
+	head := (^Stmt_Head)(raw_data(head_bytes))
+	s.kind = Stmt_Kind(head.kind)
+	s.pos = int(head.pos)
+	s.no_bounds_check = head.no_bounds_check
+	s.no_defer_scope = head.no_defer_scope
+	s.local = int(head.local)
 	s.locals = persist.get_pod_slice(r, int)
 	s.lhs = get_expr_ref(r, expr_pool)
 	n_lhs := int(persist.get_u32(r))
@@ -953,13 +1056,18 @@ get_stmt :: proc(r: ^persist.Reader, s: ^Stmt, expr_pool: []^Expr, stmt_pool: []
 	s.post = get_stmt_ref(r, stmt_pool)
 	s.switch_base = get_expr_ref(r, expr_pool)
 	s.label = persist.get_str(r)
-	s.iter_ref = persist.get_bool(r)
-	s.key_ref = persist.get_bool(r)
-	s.key_local = persist.get_int(r)
-	s.value_local = persist.get_int(r)
-	s.is_type_switch = persist.get_bool(r)
-	s.or_err_index = persist.get_int(r)
-	s.or_action = persist.get_u8(r)
+	tail_bytes := persist.get_block(r, size_of(Stmt_Tail))
+	if tail_bytes == nil {
+		return
+	}
+	tail := (^Stmt_Tail)(raw_data(tail_bytes))
+	s.iter_ref = tail.iter_ref
+	s.key_ref = tail.key_ref
+	s.key_local = int(tail.key_local)
+	s.value_local = int(tail.value_local)
+	s.is_type_switch = tail.is_type_switch
+	s.or_err_index = int(tail.or_err_index)
+	s.or_action = tail.or_action
 	s.or_label = persist.get_str(r)
 	n_cases := int(persist.get_u32(r))
 	if !r.ok || n_cases < 0 || n_cases > 1 << 24 {
@@ -1015,12 +1123,12 @@ get_stmt_slice :: proc(r: ^persist.Reader, pool: []^Stmt) -> []^Stmt {
 // borrowed default-expression pointer can only be re-attached when this
 // mapping exists, and proc_export refuses otherwise.
 @(private)
-resolve_ast_procs :: proc(p: ^Program, file: ^ast.File, proc_index_of_apd: []int) -> []^ast.Proc {
-	return resolve_ast_procs_count(p, len(p.procs), file, proc_index_of_apd)
+resolve_ast_procs :: proc(p: ^Program, file: ^ast.File, proc_index_of_apd: []int, ix: ^Ast_Proc_Index = nil) -> []^ast.Proc {
+	return resolve_ast_procs_count(p, len(p.procs), file, proc_index_of_apd, ix)
 }
 
 @(private)
-resolve_ast_procs_count :: proc(p: ^Program, n_procs: int, file: ^ast.File, proc_index_of_apd: []int) -> []^ast.Proc {
+resolve_ast_procs_count :: proc(p: ^Program, n_procs: int, file: ^ast.File, proc_index_of_apd: []int, ix: ^Ast_Proc_Index = nil) -> []^ast.Proc {
 	ast_procs := make([]^ast.Proc, n_procs)
 	if file != nil {
 		for pi, apd_idx in proc_index_of_apd {
@@ -1034,14 +1142,59 @@ resolve_ast_procs_count :: proc(p: ^Program, n_procs: int, file: ^ast.File, proc
 			continue
 		}
 		name := p.procs[i].name if i < len(p.procs) else ""
-		ast_procs[i] = find_template_ast_proc(file, name)
+		ast_procs[i] = find_template_ast_proc(file, ix, name)
 	}
 	return ast_procs
 }
 
+// Ast_Proc_Index answers the by-name AST declaration lookups procedure records
+// perform. A linear scan per procedure makes a whole-program import quadratic
+// in the declaration count (OLS: 5977 procedures against ~2000 declarations);
+// the index is built once per program import/export instead.
 @(private)
-find_ast_proc_by_name :: proc(file: ^ast.File, name: string) -> ^ast.Proc {
+Ast_Proc_Index :: struct {
+	// First declaration with a name (the scan returns the first match).
+	first: map[string]int,
+	// The only declaration with a name when exactly one exists: the
+	// template lookup rejects a name with no or several declarations.
+	sole: map[string]int,
+}
+
+@(private)
+ast_proc_index_make :: proc(file: ^ast.File) -> Ast_Proc_Index {
+	ix: Ast_Proc_Index
+	if file == nil {
+		return ix
+	}
+	ix.first = make(map[string]int, len(file.procs))
+	ix.sole = make(map[string]int, len(file.procs))
+	for &p, i in file.procs {
+		if _, ok := ix.first[p.name]; ok {
+			ix.sole[p.name] = -1
+		} else {
+			ix.first[p.name] = i
+			ix.sole[p.name] = i
+		}
+	}
+	return ix
+}
+
+@(private)
+ast_proc_index_destroy :: proc(ix: ^Ast_Proc_Index) {
+	delete(ix.first)
+	delete(ix.sole)
+	ix^ = {}
+}
+
+@(private)
+find_ast_proc_by_name :: proc(file: ^ast.File, ix: ^Ast_Proc_Index, name: string) -> ^ast.Proc {
 	if file == nil || name == "" {
+		return nil
+	}
+	if ix != nil {
+		if i, ok := ix.first[name]; ok && i < len(file.procs) {
+			return &file.procs[i]
+		}
 		return nil
 	}
 	for &p in file.procs {
@@ -1056,7 +1209,7 @@ find_ast_proc_by_name :: proc(file: ^ast.File, name: string) -> ^ast.Proc {
 // named "<template>$<serial>". Only a generic declaration is accepted as the
 // template, so a file-scoped "$fileN" procedure is never mistaken for one.
 @(private)
-find_template_ast_proc :: proc(file: ^ast.File, name: string) -> ^ast.Proc {
+find_template_ast_proc :: proc(file: ^ast.File, ix: ^Ast_Proc_Index, name: string) -> ^ast.Proc {
 	if file == nil || name == "" {
 		return nil
 	}
@@ -1068,17 +1221,27 @@ find_template_ast_proc :: proc(file: ^ast.File, name: string) -> ^ast.Proc {
 		return nil
 	}
 	base := name[:len(name) - digits - 1]
-	found: ^ast.Proc
-	for &pr in file.procs {
-		if pr.name != base {
-			continue
+	if ix == nil {
+		found: ^ast.Proc
+		for &pr in file.procs {
+			if pr.name != base {
+				continue
+			}
+			if len(pr.poly_names) == 0 || found != nil {
+				return nil
+			}
+			found = &pr
 		}
-		if len(pr.poly_names) == 0 || found != nil {
-			return nil
-		}
-		found = &pr
+		return found
 	}
-	return found
+	i, ok := ix.sole[base]
+	if !ok || i < 0 || i >= len(file.procs) {
+		return nil
+	}
+	if len(file.procs[i].poly_names) == 0 {
+		return nil
+	}
+	return &file.procs[i]
 }
 
 // program_export writes every checked.Program table except the type table
@@ -1092,7 +1255,9 @@ find_template_ast_proc :: proc(file: ^ast.File, name: string) -> ^ast.Proc {
 // payload at prev_ranges[i] instead of being re-serialized; the caller
 // guarantees those hashes match the previous entry exactly.
 program_export :: proc(w: ^persist.Writer, p: ^Program, file: ^ast.File, proc_index_of_apd: []int, prev_procs: []u8 = nil, prev_ranges: [][2]int = nil, changed_procs: []bool = nil) -> bool {
-	ast_procs := resolve_ast_procs(p, file, proc_index_of_apd)
+	ix := ast_proc_index_make(file)
+	defer ast_proc_index_destroy(&ix)
+	ast_procs := resolve_ast_procs(p, file, proc_index_of_apd, &ix)
 	defer delete(ast_procs)
 	// enum name/value tables.
 	put_int_string_lists(w, p.enum_names)
@@ -1113,7 +1278,7 @@ program_export :: proc(w: ^persist.Writer, p: ^Program, file: ^ast.File, proc_in
 			apd = ast_procs[i]
 		}
 		resize(&scratch.buf, 0)
-		if !proc_export(&scratch, &pr, apd, file) {
+		if !proc_export(&scratch, &pr, apd, file, &ix) {
 			if serialize_debug { fmt.eprintfln("checked export: proc %d (%q) refused (ast %v, defaults %d)", i, pr.name, apd != nil, len(pr.defaults)) }
 			return false
 		}
@@ -1214,6 +1379,10 @@ program_import :: proc(r: ^persist.Reader, p: ^Program, file: ^ast.File, proc_in
 		}
 	}
 	stage = "procs"
+	t_procs := time.tick_now()
+	proc_bytes := 0
+	ix := ast_proc_index_make(file)
+	defer ast_proc_index_destroy(&ix)
 	p.procs = make([dynamic]Procedure, n_procs)
 	for i in 0 ..< n_procs {
 		apd: ^ast.Proc
@@ -1229,12 +1398,14 @@ program_import :: proc(r: ^persist.Reader, p: ^Program, file: ^ast.File, proc_in
 			return false
 		}
 		sub := persist.reader_make(r.data[r.off:r.off + rec_len])
-		if !proc_import(&sub, &p.procs[i], apd, file) || !sub.ok || sub.off != rec_len {
+		if !proc_import(&sub, &p.procs[i], apd, file, &ix) || !sub.ok || sub.off != rec_len {
 			if serialize_debug { fmt.eprintfln("checked import: proc %d (%q) failed", i, p.procs[i].name) }
 			return false
 		}
 		persist.skip(r, rec_len)
+		proc_bytes += rec_len
 	}
+	t_procs_end := time.tick_now()
 	get_str_int_table(r, &p.proc_first_by_name)
 	if !pcheck(r, "proc_first_by_name") { return false }
 	get_str_int_table(r, &p.proc_count_by_name)
@@ -1358,6 +1529,14 @@ program_import :: proc(r: ^persist.Reader, p: ^Program, file: ^ast.File, proc_in
 	if !r.ok {
 		if serialize_debug { fmt.eprintfln("checked import: program reader failed (off %d len %d)", r.off, len(r.data)) }
 		return false
+	}
+	if serialize_debug {
+		now := time.tick_now()
+		fmt.eprintfln("checked import: %d procs %.1f ms (%d bytes), tables %.1f ms",
+			n_procs,
+			time.duration_milliseconds(time.tick_diff(t_procs, t_procs_end)),
+			proc_bytes,
+			time.duration_milliseconds(time.tick_diff(t_procs_end, now)))
 	}
 	return true
 }
