@@ -1464,6 +1464,42 @@ Timings, 5 interleaved rounds, medians: OLS build 679.7 ms with interfaces
 (pruned attempt + retry) vs 689.7 ms with `ODINC_CACHE=all,-iface` - still no
 win while the retry happens. bst check 61.6 ms vs 95.9 ms (~36% faster).
 
+### Inline anonymous enum members (fourth round)
+
+The `Row_Major` class: an enum declared inline in a struct field
+(`layout: enum u8 { Column_Major, Row_Major }` in runtime's
+`Type_Info_Matrix`) or as a bit-set element has no entry in
+`program.enum_names` - only in the table's `anon_enum_members` - and the package
+interface carried only `enum_names`. A pruned importer materialized the enum
+type (it is a field type of a kept record) without any members, so
+`.Row_Major` was undeclared.
+
+`interface_enums` now folds `anon_enum_members` entries that `enum_names` does
+not already cover into the enum payload; the per-package type selection still
+decides which interfaces carry them, and the importer applies them like every
+other enum record. OLS probe: 37 -> 35 attempt diagnostics.
+
+Also this round: the procedure-group first-member seeding no longer fires when
+a constant alias names the call (`compare :: runtime.string_cmp`), so an
+explicit alias is never pre-empted by a same-named group member.
+
+Byte-identity note for future measurements: `ODINC_NO_CACHE=1` leaves
+`skip_stdlib_bodies` true, so it checks a *different* program slice (stdlib
+bodies skipped) and its binary legitimately differs from a cached build's. The
+reference for a pruned build is a cache-enabled unpruned build
+(`ODINC_CACHE=all,-iface`): against it the pruned+retry OLS build is
+byte-identical (`sha256 293f0536...`) and runs.
+
+Updated timings (5 rounds, fresh processes): OLS 661.0 ms vs 674.2 ms
+medians; bst check 60.9 ms vs 96.7 ms.
+
+Correctness of the round: `odin test` for `src/sema` (57), `src/types` (21) and
+`src/backend/x64` (135) pass; `src/ir` runs 53/54 with
+`ir.test_pair_values_differential` (`union_map_key_deep_equal`: SSA backend
+exit 42 vs direct 2) failing identically on main - a pre-existing SSA backend
+bug, unrelated to the interface work. `tools/export_diff` OK (hex 545 types,
+fmt 1801 types, 6 specializations); full `tests/e2e.sh` 1480 ok / 0 FAIL.
+
 Correctness: `odin test` for `src/sema` (57), `src/types` (21),
 `src/backend/x64` (133) and `src/ir` (54) pass; `tools/export_diff` OK
 (`core:encoding/hex` 545 types, `core:fmt` 1801 types, 6 specializations); the

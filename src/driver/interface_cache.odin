@@ -297,7 +297,7 @@ interface_save :: proc(keys: []packages.Fingerprint, program: ^checked.Program) 
 // (borrowing the names from the checked program).
 @(private)
 interface_enums :: proc(program: ^checked.Program) -> []types.Interface_Enum {
-	out := make([dynamic]types.Interface_Enum, 0, len(program.enum_names))
+	out := make([dynamic]types.Interface_Enum, 0, len(program.enum_names) + len(program.types.anon_enum_members))
 	for enum_id, names in program.enum_names {
 		values := program.enum_values[enum_id]
 		members := make([]types.Anon_Enum_Member, len(names))
@@ -305,6 +305,18 @@ interface_enums :: proc(program: ^checked.Program) -> []types.Interface_Enum {
 			members[i] = types.Anon_Enum_Member{name = n, value = values[i]}
 		}
 		append(&out, types.Interface_Enum{id = types.ID(enum_id), members = members})
+	}
+	// Inline anonymous enums (a struct field `layout: enum u8 { ... }`, a
+	// bit_set's element enum) have no entry in enum_names: their members live
+	// in the table's anon_enum_members only. They are part of the enum payload
+	// too, or a pruned importer materializes the type without its members.
+	for enum_id, amembers in program.types.anon_enum_members {
+		if _, exists := program.enum_names[int(enum_id)]; exists {
+			continue
+		}
+		members := make([]types.Anon_Enum_Member, len(amembers))
+		copy(members, amembers)
+		append(&out, types.Interface_Enum{id = enum_id, members = members})
 	}
 	return out[:]
 }
