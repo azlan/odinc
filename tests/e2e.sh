@@ -12001,6 +12001,19 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run_ssa range_swizzle_iteration_ssa 42 'package main
+main :: proc() -> int {
+	a := [4]int{1, 2, 3, 4}
+	sum := 0
+	for x, i in a.zyx {
+		sum += x*10 + i
+		a[0] = 99
+	}
+	if sum != 63 { return 1 }
+	if a[0] != 99 { return 2 }
+	return 42
+}'
+
 # A swizzle operand of an array binary must not consume the destination hint
 # of the enclosing assignment: the binary's result is what lands there.
 build_and_run array_binary_swizzle_operand_hint 42 'package main
@@ -16284,6 +16297,30 @@ main :: proc() -> int {
 		total += int(p.col[0]) + i
 	}
 	if total != 0 + 10 + 4 + 8 { return 4 }
+	return 42
+}'
+
+build_and_run_ssa soa_split_field_range_ssa 42 'package main
+
+P :: struct {
+	#soa_split v: [3]i32,
+	id:           i32,
+}
+
+main :: proc() -> int {
+	s: #soa[2]P
+	s[0] = {v = {1, 2, 3}, id = 10}
+	s[1] = {v = {4, 5, 6}, id = 20}
+	sum := 0
+	for x, k in s[1].v {
+		sum += int(x)*10 + k
+		s[1].v = {9, 9, 9}
+	}
+	if sum != 40 + 91 + 92 { return 1 }
+	for &x in s[0].v {
+		x = 7
+	}
+	if s[0].v != ([3]i32{7, 7, 7}) { return 2 }
 	return 42
 }'
 
