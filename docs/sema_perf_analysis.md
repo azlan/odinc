@@ -500,3 +500,88 @@ on either workload).
 Output binaries byte-identical to the pre-change compiler: bst
 `bbb22109...`, OLS `4945e6ce...` (sha256). `odin test src/sema` 57/57,
 `odin test src/types` 22/22, `tests/e2e.sh` green.
+
+## Round five: probe halving, allocator churn, and name-scan micro-work
+
+Date: 2026-12-23. Tree: `perf/sema2` from `0631de02` (main). Numbers:
+`-o:speed` compiler, `ODINC_NO_CACHE=1`, `ODIN_ROOT=$HOME/code/Odin`, 16-core
+box. Baseline at `0631de02`: **bst 418.7M / OLS 1261.4M instructions**
+(`perf stat -e instructions:u`; runs are within 0.02%).
+
+### Baseline profile (callgrind self time, top symbols)
+
+Callgrind totals match perf exactly (`cg_agg` over
+`valgrind --tool=callgrind`): bst 428.9M, OLS 1281.5M.
+
+| bst % | OLS % | symbol |
+|---:|---:|---|
+| 10.94 | 7.71 | `lexer2::lex_tokens` |
+| 4.05 | 3.78 | `sema::check_impl` |
+| 3.64 | 3.01 | `__$hasher$$string` |
+| 2.96 | 2.13 | `packages::scan_source_meta_impl` |
+| 2.80 | 2.24 | `__memcpy_avx_unaligned_erms` |
+| 2.66 | 2.32 | `__$map_get$$map[string]int` |
+| 1.93 | 1.56 | `parser2::parse_ident` |
+| 1.80 | 3.80 | `arena::arena_proc` |
+| 1.46 | 1.00 | `__memchr_avx2` |
+| 1.37 | 1.17 | `packages::rewrite_expr'2` |
+| | 3.51 | `sema::check_expr_impl'2` |
+| | 1.42 | `runtime::mem_alloc_bytes` |
+
+Ranked sema-owned findings by callgrind inclusive cost on OLS: the
+string-keyed map family (`hasher` + `map_get`/`map_set`/`strtab` probes) is
+~8.5%, led by `types.find_named`/`find_named_exact` (~2.1%, up to 5 hashes of
+the same name per type name resolved), `int_subst_pos` (0.5%) and
+`eval_array_len_consts` (0.4%); `arena_proc` is 3.8% with 965k calls
+(615k allocs, 71k resizes, 277k no-op frees); the `ast_reach` walk is ~4.4%;
+the checked-tree inliner ~2.4%; `check_impl`/`check_expr_impl` self 9%.
+
+### Fixes (one measurement per batch)
+
+**`270d8095` arena: extend the most recent allocation in place on resize.**
+A growing resize whose old block ends exactly at the bump pointer is
+extended instead of allocating and copying the old buffer. Batch 1 (with the
+two sema fixes below): OLS 1261.4M -> 1251.3M (-0.8%), bst unchanged.
+
+**`a8d17955` sema, types, strtab: checker micro-optimizations.**
+- `strtab.set_if_absent`: one probe for the get-then-set insert pattern
+  (previously two hashes of the key). The per-file AST proc index, the
+  when-cycle name index and the ast_reach prefix-name map moved from
+  runtime maps to `strtab`, and the proc-index inserts use one probe.
+  bst 416.0M -> 409.7M (-1.5%), OLS 1248.5M -> 1237.3M (-0.9%) - the largest
+  single batch.
+- `inst_key` appends instead of resizing to the exact length per field:
+  every field went through the allocator and copied the key built so far.
+- `scopes_lookup` compares lengths inline before `string_eq` (the call, not
+  the compare, was the cost); `callee_name_is_substed` returns early when no
+  substitution is on the stack; `same_pkg_base_name` is one pass per name;
+  `reserved_decl_name` rejects names without "context" in one pass;
+  `is_plain_core_intrinsic_name` switches on length first. bst 418.7M ->
+  416.0M (-0.6%), OLS 1251.3M -> 1248.5M (-0.3%).
+- `types`: `find_runtime_context` memoizes a found Context;
+  `find_by_suffix` keeps hits forever (ids are append-only and the scan
+  returns the first match, so only a miss needs the count check; the old
+  memo was cleared on every added type, which is most calls during body
+  checking). OLS -0.03%; kept for the worst case, not the average.
+
+### Final
+
+| workload | baseline | final | delta |
+|---|---:|---:|---:|
+| bst check instructions (perf) | 418.7M | 409.25M | **-2.3%** |
+| OLS check instructions (perf) | 1261.4M | 1236.1M | **-2.0%** |
+| bst check wall, minimal binary, cold, 5 runs | - | 0.10 s | gate 150 ms |
+
+Output binaries byte-identical to the pre-change compiler: bst
+`146ca58bd8f3...`, OLS `74a77a20ca2b...` (sha256). `odin test src/sema`
+58/58, `src/types` 22/22, `src/strtab` 2/2; `tests/run.sh`: e2e green and the
+native spike ok (the only failing unit test is the LLVM scalar corpus shift
+failure already recorded at main, `0631de02`).
+
+Rejected by measurement (not in the tree): nothing this round - every batch
+above was kept because it measured neutral or positive.
+
+What is left is the same wall as round four: the remaining sema cost is
+diffuse (no owned symbol above 0.5% after the map family), and the next
+multi-percent step needs identifier interning (hash once per name) or
+parallel body checking, both large and risky.
