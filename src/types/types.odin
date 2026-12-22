@@ -216,6 +216,17 @@ Generic_Instantiation :: struct {
 	in_progress: bool,
 }
 
+// Suffix_Memo caches find_by_suffix results for one type table. It is stored
+// behind a pointer because a Table is copied by value together with the
+// checked program that owns it (the driver and the checker each keep a copy):
+// every copy must share one map header, or a grow through one copy leaves the
+// others pointing at freed buckets.
+Suffix_Memo :: struct {
+	ids: map[string]ID,
+	// The map is valid while the table has this many infos.
+	count: int,
+}
+
 Table :: struct {
 	generic_structs: [dynamic]Generic_Struct_Info,
 	generic_struct_lookup: map[string]int,
@@ -268,11 +279,11 @@ Table :: struct {
 	generic_template_aliases: map[string]string,
 	named_ids: map[string]ID,
 	suffix_ids: map[string]ID,
-	// find_by_suffix memo: suffix -> first matching id (INVALID for a miss).
-	// Valid while the table has suffix_memo_len infos; any added type clears
-	// it, since ids are append-only and only additions can change a result.
-	suffix_memo:     map[string]ID,
-	suffix_memo_len: int,
+	// find_by_suffix memo (see Suffix_Memo): suffix -> first matching id
+	// (INVALID for a miss), valid while the table has memo.count infos; any
+	// added type clears it, since ids are append-only and only additions can
+	// change a result.
+	suffix_memo:     ^Suffix_Memo,
 	// Cached nominal-name-per-ID snapshot shared by Key_Memo instances;
 	// invalidated whenever aliases or named_ids are modified.
 	nominal_cache: []string,
@@ -545,7 +556,11 @@ table_destroy :: proc(t: ^Table) {
 	invalidate_nominal_names(t)
 	if t.named_ids != nil { delete(t.named_ids) }
 	if t.suffix_ids != nil { delete(t.suffix_ids) }
-	if t.suffix_memo != nil { delete(t.suffix_memo) }
+	if t.suffix_memo != nil {
+		if t.suffix_memo.ids != nil { delete(t.suffix_memo.ids) }
+		free(t.suffix_memo, runtime.default_allocator())
+		t.suffix_memo = nil
+	}
 	if t.pointer_ids != nil { delete(t.pointer_ids) }
 	if t.multi_pointer_ids != nil { delete(t.multi_pointer_ids) }
 	if t.slice_ids != nil { delete(t.slice_ids) }
@@ -903,9 +918,13 @@ find_by_suffix :: proc(t: ^Table, suffix: string) -> ID #no_bounds_check {
 	// The scan is O(types) and most queries miss entirely (the caller is
 	// probing for a type that may not exist, e.g. "$Allocator" when the
 	// allocator type is an unnamed proc type), so memoize both hits and
-	// misses. Ids are append-only: any added type clears the memo.
-	if t.suffix_memo != nil && t.suffix_memo_len == len(t.infos) {
-		if id, ok := t.suffix_memo[suffix]; ok {
+	// misses. Ids are append-only: any added type clears the memo. The memo
+	// is allocated from the heap and reached through a pointer: the table
+	// outlives the request arenas a caller may be running under, and every
+	// by-value copy of the table must share the same map header.
+	memo := t.suffix_memo
+	if memo != nil && memo.count == len(t.infos) {
+		if id, ok := memo.ids[suffix]; ok {
 			return id
 		}
 	}
@@ -917,15 +936,19 @@ find_by_suffix :: proc(t: ^Table, suffix: string) -> ID #no_bounds_check {
 			break
 		}
 	}
-	if t.suffix_memo_len != len(t.infos) {
-		if t.suffix_memo == nil {
-			t.suffix_memo = make(map[string]ID)
-		} else {
-			clear(&t.suffix_memo)
-		}
-		t.suffix_memo_len = len(t.infos)
+	if memo == nil {
+		memo = new(Suffix_Memo, runtime.default_allocator())
+		t.suffix_memo = memo
 	}
-	t.suffix_memo[suffix] = result
+	if memo.count != len(t.infos) {
+		if memo.ids == nil {
+			memo.ids = make(map[string]ID, runtime.default_allocator())
+		} else {
+			clear(&memo.ids)
+		}
+		memo.count = len(t.infos)
+	}
+	memo.ids[suffix] = result
 	return result
 }
 
