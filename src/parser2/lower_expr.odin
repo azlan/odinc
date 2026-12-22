@@ -1498,7 +1498,11 @@ parser2_keep_keys :: proc(n: ^Node) -> bool {
 // parse_array_literal_args.
 lower_array_literal_elems :: proc(l: ^Lower, elems: []^Node, keep_keys := true) -> ([]^ast.Expr, []^ast.Expr, bool) {
 	args := make([dynamic]^ast.Expr, 0, len(elems))
-	keys := make([dynamic]^ast.Expr, 0, len(elems))
+	// keys is index-aligned with args and only survives when a keyed element
+	// needs it (has_symbolic); allocate it on the first keyed element so an
+	// ordinary unkeyed literal pays nothing for it.
+	keys: [dynamic]^ast.Expr
+	keys_active := false
 	has_symbolic := false
 	has_keys := false
 	for elem in elems {
@@ -1507,8 +1511,14 @@ lower_array_literal_elems :: proc(l: ^Lower, elems: []^Node, keep_keys := true) 
 		}
 		if elem.kind != .Field_Value {
 			append(&args, lower_expr(l, elem))
-			append(&keys, nil)
+			if keys_active {
+				append(&keys, nil)
+			}
 			continue
+		}
+		if !keys_active {
+			keys_active = true
+			resize(&keys, len(args))
 		}
 		has_keys = true
 		key_node := elem.a
