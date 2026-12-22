@@ -31,9 +31,13 @@ Llvm_Mode :: enum u8 {
 	Compile,
 }
 
-// set_no_entry_point forwards -no-entry-point: the checker does not require a
-// "main" procedure (checking a library package).
+// no_entry_point is -no-entry-point: the checker does not require a "main"
+// procedure (checking a library package). Kept here too because it is part of
+// the build identity (compiler_fingerprint).
+no_entry_point: bool
+
 set_no_entry_point :: proc(active: bool) {
+	no_entry_point = active
 	sema.set_no_entry_point(active)
 }
 
@@ -63,8 +67,16 @@ set_build_mode :: proc(mode: Build_Mode) {
 // (see src/parser2/lazy.odin).
 lazy_bodies: bool
 
+// lazy_bodies_requested is the -lazy-bodies setting the client asked for,
+// kept apart from lazy_bodies because internal paths (a session resume, the
+// incremental daemon) force eager parsing without changing the request. It is
+// part of the build identity: the same source can check with or without the
+// parse errors of bodies the checker never reaches.
+lazy_bodies_requested: bool
+
 set_lazy_bodies :: proc(enabled: bool) {
 	lazy_bodies = enabled
+	lazy_bodies_requested = enabled
 	packages.lazy_bodies_enabled = enabled
 }
 

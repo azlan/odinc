@@ -9,6 +9,7 @@ import "core:sys/linux"
 import "../checked"
 import "../packages"
 import "../parser2"
+import "../sandbox"
 
 @(private)
 CACHE_FORMAT_VERSION :: "odinc-cache-v3"
@@ -299,6 +300,62 @@ compiler_fingerprint :: proc() -> packages.Fingerprint {
 	if no_rpath {
 		packages.fingerprint_add_string(&fp, "no-rpath")
 		packages.fingerprint_add_u64(&fp, 1)
+	}
+	// -vet turns the deprecated core: import warning into an error: a vet
+	// build must never be served by a cache entry or daemon checked without
+	// it, or the error is silently skipped (and the reverse would report an
+	// error a plain build does not).
+	if packages.vet_deprecated_active() {
+		packages.fingerprint_add_string(&fp, "vet")
+		packages.fingerprint_add_u64(&fp, 1)
+	}
+	// -no-entry-point drops the checker's main-procedure requirement.
+	if no_entry_point {
+		packages.fingerprint_add_string(&fp, "no-entry-point")
+		packages.fingerprint_add_u64(&fp, 1)
+	}
+	// -lazy-bodies defers bodies the checker never reaches, so parse errors
+	// inside them appear or not depending on the setting (verified: an
+	// unreachable imported proc with a broken body checks clean lazily and
+	// fails eagerly). lazy_bodies_requested, not lazy_bodies: internal paths
+	// force eager parsing without changing what the client asked for. The
+	// default (lazy) adds nothing, the eager request partitions.
+	if !lazy_bodies_requested {
+		packages.fingerprint_add_string(&fp, "eager-bodies")
+		packages.fingerprint_add_u64(&fp, 1)
+	}
+	// -collection:name=dir changes which package an import resolves to, so it
+	// changes the program and its diagnostics. Sorted: map order is not
+	// stable.
+	if len(sandbox.collections) > 0 {
+		names := make([dynamic]string, 0, len(sandbox.collections))
+		defer delete(names)
+		for name in sandbox.collections {
+			append(&names, name)
+		}
+		slice.sort(names[:])
+		for name in names {
+			packages.fingerprint_add_string(&fp, "collection")
+			packages.fingerprint_add_string(&fp, name)
+			packages.fingerprint_add_string(&fp, sandbox.collections[name])
+		}
+	}
+	// -sandbox-root: confines what a load may read: a daemon warmed under a
+	// wider sandbox must not serve a client with a narrower one (the
+	// confinement errors would be skipped). Sorted for stability.
+	if sandbox.active {
+		roots := make([dynamic]string, 0, len(sandbox.roots))
+		defer delete(roots)
+		for r in sandbox.roots {
+			if r.sandbox {
+				append(&roots, r.spelled)
+			}
+		}
+		slice.sort(roots[:])
+		packages.fingerprint_add_string(&fp, "sandbox")
+		for r in roots {
+			packages.fingerprint_add_string(&fp, r)
+		}
 	}
 	return fp
 }

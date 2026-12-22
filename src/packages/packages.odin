@@ -1313,6 +1313,13 @@ set_vet_deprecated :: proc(active: bool) {
 	vet_deprecated = active
 }
 
+// vet_deprecated_active reports the -vet loader state: the driver folds it
+// into the build identity so a vet build is never served by a cache entry or
+// daemon checked without it (the deprecation error would be skipped).
+vet_deprecated_active :: proc() -> bool {
+	return vet_deprecated
+}
+
 @(private)
 add_warning_at_loc :: proc(ctx: ^Load_Context, loc: ^File_Loc, pos: int, format: string, args: ..any) {
 	if loc == nil {

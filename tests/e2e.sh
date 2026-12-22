@@ -21449,6 +21449,65 @@ else
 	fail=$((fail + 1))
 fi
 
+# 10d4. The daemon and image cache identity carries the checker-affecting
+# client options. -vet turns the deprecated core: import warning into an
+# error: a plain daemon (warmed here) must never serve a -vet build, or the
+# error is silently skipped. The reverse direction matters too: a vet daemon
+# absorbs body edits, but refuses a main edit that adds a deprecated import
+# (the splice path never runs the loader, so it would skip the diagnostic).
+VET_DIR="$TMP/inc_vet"
+VET_CACHE="$TMP/inc_vet_cache"
+mkdir -p "$VET_DIR/root/base/runtime" "$VET_DIR/root/core"
+cat > "$VET_DIR/root/base/runtime/runtime.odin" <<'EOF'
+package runtime
+answer :: proc() -> int { return 42 }
+EOF
+cat > "$VET_DIR/main.odin" <<'EOF'
+package main
+
+import "core:runtime"
+
+main :: proc() -> int {
+	if runtime.answer() != 42 { return 1 }
+	return 42
+}
+EOF
+vet_build() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$VET_CACHE" ODIN_ROOT="$VET_DIR/root" "$ODIN_BIN" "$@"
+}
+vet_ok=1
+if vet_build build "$VET_DIR/main.odin" -o "$VET_DIR/prog" >"$TMP/inc10d4.out" 2>"$TMP/inc10d4.err" &&
+   inc_run_exit "$VET_DIR/prog" 42; then
+	# A body edit is served by the warm daemon...
+	sed -i 's/return 42/return 40 + 2/' "$VET_DIR/main.odin"
+	if ! { vet_build build -show-timings "$VET_DIR/main.odin" -o "$VET_DIR/prog" >"$TMP/inc10d4a.out" 2>"$TMP/inc10d4a.err" &&
+	       inc_run_exit "$VET_DIR/prog" 42 &&
+	       grep -q "incremental client .* (Ok)" "$TMP/inc10d4a.err"; }; then
+		vet_ok=0
+		cat "$TMP/inc10d4a.err" >&2
+	fi
+	# ...but the same program under -vet must not be.
+	if [[ $vet_ok == 1 ]]; then
+		if vet_build build "$VET_DIR/main.odin" -vet -o "$VET_DIR/prog_vet" >"$TMP/inc10d4b.out" 2>"$TMP/inc10d4b.err"; then
+			echo "FAIL incremental_option_identity: -vet build served by the plain daemon" >&2
+			vet_ok=0
+		elif ! grep -q 'error: import "core:runtime" has been deprecated' "$TMP/inc10d4b.err"; then
+			vet_ok=0
+			cat "$TMP/inc10d4b.err" >&2
+		fi
+	fi
+else
+	echo "FAIL incremental_option_identity: initial build failed" >&2
+	cat "$TMP/inc10d4.err" >&2
+	vet_ok=0
+fi
+if [[ $vet_ok == 1 ]]; then
+	echo "ok   incremental_option_identity"
+	pass=$((pass + 1))
+else
+	echo "FAIL incremental_option_identity" >&2
+	fail=$((fail + 1))
+fi
 # 10e. A constant used in a when condition falls back to a full rebuild (the
 # session keeps instantiations from the previously checked branch) and still
 # matches a full build byte for byte.
