@@ -2524,61 +2524,62 @@ incremental_reparse_file :: proc(state: ^Incremental_State, d: ^Dep_File, text: 
 	return packages.reparse_incremental_file(d.path, text, defined_names, type_names, value_names, 0, diags)
 }
 
-// incremental_handle_dep_edits serves a request whose only changes are imported
-// source files. The session, type table and emission cache are updated in
-// place; a false return (after a fallback reply) ends the daemon.
+// incremental_dep_edit_procs applies changed dependency files to the live
+// session: re-parse each one, re-rewrite it with the retained package tables,
+// guard its declarations and splice its edited bodies into the session AST.
+// The flattened-AST indices of procedures whose bodies changed are appended to
+// changed_apd. false means the edit cannot be replayed and the caller must
+// fall back; the session may then be inconsistent (the caller discards it or
+// ends the daemon).
 @(private)
-incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed: []int, src_req, out_path: string, t_start: time.Tick, show_timings: bool) -> bool {
-	if state.test_mode {
-		return incremental_fallback_reply(fd, state, "test-mode dependency edit")
-	}
-	if len(state.rewriting.packages) == 0 || state.session.file == nil {
-		return incremental_fallback_reply(fd, state, "no dependency baseline")
-	}
-	if load_gate_blocked(state.session.file, state.main_counts) {
-		return incremental_fallback_reply(fd, state, "load gate")
-	}
-	changed_apd := make([dynamic]int, 0, 8)
-	defer delete(changed_apd)
+incremental_dep_edit_procs :: proc(state: ^Incremental_State, changed: []int, changed_apd: ^[dynamic]int) -> bool {
 	for di in changed {
 		d := &state.dep_files[di]
 		if !d.included {
 			// An excluded file may become included by its own edit.
-			return incremental_fallback_reply(fd, state, "excluded dependency changed")
+			inc_debug_log("dep %s: excluded file changed", d.path)
+			return false
 		}
 		if d.pkg_index < 0 || d.pkg_index >= len(state.rewriting.packages) {
-			return incremental_fallback_reply(fd, state, "dependency package unknown")
+			inc_debug_log("dep %s: unknown package %d", d.path, d.pkg_index)
+			return false
 		}
 		data, read_err := os.read_entire_file(d.path, context.allocator)
 		if read_err != nil {
-			return incremental_fallback_reply(fd, state, "dependency unreadable")
+			inc_debug_log("dep %s: unreadable", d.path)
+			return false
 		}
 		new_text := string(data)
 		meta, stat_ok := fast_stat(d.path)
 		if !stat_ok {
-			return incremental_fallback_reply(fd, state, "dependency unstat-able")
+			inc_debug_log("dep %s: unstat-able", d.path)
+			return false
 		}
 		parse_diags: diag.List
 		nf, parsed := incremental_reparse_file(state, d, new_text, &parse_diags)
 		parse_clean := len(parse_diags.items) == 0
 		diag.destroy(&parse_diags)
 		if !parsed || !parse_clean {
-			return incremental_fallback_reply(fd, state, "dependency parse failed")
+			inc_debug_log("dep %s: parse failed", d.path)
+			return false
 		}
 		rewrite_diags: diag.List
 		rw_ok := packages.rewrite_incremental_dep_file(&state.rewriting, nf, d.pkg_index, d.file_index, d.path, new_text, &rewrite_diags)
 		rewrite_clean := len(rewrite_diags.items) == 0
 		diag.destroy(&rewrite_diags)
 		if !rw_ok || !rewrite_clean {
-			return incremental_fallback_reply(fd, state, "dependency rewrite failed")
+			inc_debug_log("dep %s: rewrite failed", d.path)
+			return false
 		}
 		// #load targets of the edited file would need manifest tracking from
 		// here on; the flattened program's manifest still names the old ones.
 		if _, has_load := file_load_fp(nf); has_load {
-			return incremental_fallback_reply(fd, state, "dependency #load")
+			inc_debug_log("dep %s: #load", d.path)
+			return false
 		}
 		if !incremental_materialize_file_bodies(state, d) {
-			return incremental_fallback_reply(fd, state, "dependency body materialization failed")
+			inc_debug_log("dep %s: body materialization failed", d.path)
+			return false
 		}
 		old_procs := state.session.file.procs[0:0]
 		if d.proc_count > 0 {
@@ -2586,34 +2587,38 @@ incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed
 		}
 		if len(nf.procs) != d.proc_count {
 			inc_debug_log("dep %s: proc count %d != %d", d.path, len(nf.procs), d.proc_count)
-			return incremental_fallback_reply(fd, state, "dependency declarations changed")
+			return false
 		}
 		if !incremental_decl_text_equal(d.text, old_procs, new_text, nf.procs) {
 			inc_debug_log("dep %s: declaration text differs", d.path)
-			return incremental_fallback_reply(fd, state, "dependency declarations changed")
+			return false
 		}
 		for i in 0 ..< len(nf.procs) {
 			ai := d.proc_start + i
 			base := &state.session.file.procs[ai]
 			np := &nf.procs[i]
 			if base.name != np.name {
-				return incremental_fallback_reply(fd, state, "dependency procedure identity changed")
+				inc_debug_log("dep %s: procedure identity changed", d.path)
+				return false
 			}
 			// The declaration must be unchanged (the text guard already covers
 			// everything outside procedure bodies; this also covers nested
 			// procedures, whose declarations live inside an enclosing body).
 			if !fingerprints_equal(dep_proc_decl_fp(base), dep_proc_decl_fp(np)) {
-				return incremental_fallback_reply(fd, state, "dependency procedure declaration changed")
+				inc_debug_log("dep %s: procedure declaration changed", d.path)
+				return false
 			}
 			same := fingerprints_equal(hash_proc_body(state.session.file, ai), hash_proc_body(nf, i))
 			if !same {
 				if len(np.poly_names) > 0 || len(np.enclosing_poly_names) > 0 {
-					return incremental_fallback_reply(fd, state, "generic dependency procedure")
+					inc_debug_log("dep %s: generic procedure", d.path)
+					return false
 				}
 				if ai >= len(state.session.proc_index_of_apd) || state.session.proc_index_of_apd[ai] < 0 {
-					return incremental_fallback_reply(fd, state, "uncharted dependency procedure")
+					inc_debug_log("dep %s: uncharted procedure", d.path)
+					return false
 				}
-				append(&changed_apd, ai)
+				append(changed_apd, ai)
 			}
 			// Take the new body and positions for every procedure (even an
 			// equal body may have moved), so the retained text and the AST
@@ -2630,22 +2635,190 @@ incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed
 		d.meta = meta
 		inc_debug_log("dep served %s: %d proc(s), %d changed", d.path, d.proc_count, len(changed_apd))
 	}
+	return true
+}
+
+// incremental_recheck_dep_procs re-checks the spliced dependency bodies. A
+// recheck that appends program entries could not be replayed byte-faithfully
+// (a fresh check would not have the stale ones), so the table sizes are
+// guarded against their values before the recheck.
+@(private)
+incremental_recheck_dep_procs :: proc(state: ^Incremental_State, changed_apd: []int, diags: ^diag.List) -> bool {
+	if len(changed_apd) == 0 {
+		return true
+	}
+	guard_proc_count := len(state.session.program.procs)
+	guard_type_count := len(state.session.program.types.infos)
+	guard_global_count := len(state.session.program.globals)
+	guard_template_count := len(state.session.templates)
+	guard_inst_count := len(state.session.instantiations)
+	guard_group_count := len(state.session.proc_groups)
+	if !sema.recheck_session_procs(&state.session, changed_apd, diags) {
+		return false
+	}
+	if len(state.session.program.procs) != guard_proc_count ||
+	   len(state.session.program.types.infos) != guard_type_count ||
+	   len(state.session.program.globals) != guard_global_count ||
+	   len(state.session.templates) != guard_template_count ||
+	   len(state.session.instantiations) != guard_inst_count ||
+	   len(state.session.proc_groups) != guard_group_count {
+		inc_debug_log("dep recheck grew the program (procs %d/%d types %d/%d globals %d/%d templates %d/%d insts %d/%d groups %d/%d)",
+			len(state.session.program.procs), guard_proc_count,
+			len(state.session.program.types.infos), guard_type_count,
+			len(state.session.program.globals), guard_global_count,
+			len(state.session.templates), guard_template_count,
+			len(state.session.instantiations), guard_inst_count,
+			len(state.session.proc_groups), guard_group_count)
+		return false
+	}
+	return true
+}
+
+// incremental_resume_dep_edits applies dependency body edits to a session
+// restored from disk: the entry recorded the edited files whose declaration
+// identity was unchanged (with per-procedure changed flags), and the restored
+// session is the state they were saved against. The restored AST carries the
+// current text's bodies, so the stored flags decide exactly which checked
+// procedures are re-checked. Returns the flattened-AST indices re-checked;
+// false means the restored session must be discarded (the caller falls back to
+// a full check).
+incremental_resume_dep_edits :: proc(state: ^Incremental_State, dirty: []Session_Dirty_File, diags: ^diag.List) -> (changed_apd: []int, ok: bool) {
+	if state == nil || state.dep_files == nil || state.session.file == nil {
+		return nil, false
+	}
+	if state.test_mode {
+		return nil, false
+	}
+	if load_gate_blocked(state.session.file, state.main_counts) {
+		return nil, false
+	}
+	indexes := make([dynamic]int, 0, len(dirty))
+	defer delete(indexes)
+	changed := make([dynamic]int, 0, 8)
+	for df in dirty {
+		found := -1
+		for &d, i in state.dep_files {
+			if d.path == df.path {
+				found = i
+				break
+			}
+		}
+		if found < 0 {
+			if session_persist_debug() {
+				fmt.eprintfln("session persist: edited file %q is not in the dependency baseline", df.path)
+			}
+			delete(changed)
+			return nil, false
+		}
+		d := &state.dep_files[found]
+		if d.proc_count != len(df.changed) {
+			if session_persist_debug() {
+				fmt.eprintfln("session persist: %q has %d procedures, the entry recorded %d", df.path, d.proc_count, len(df.changed))
+			}
+			delete(changed)
+			return nil, false
+		}
+		append(&indexes, found)
+	}
+	// The shared file guards (procedure count, names, declaration
+	// fingerprints) run exactly as for a daemon request; the changed set comes
+	// from the entry's body identities instead of the text comparison, because
+	// the restored AST already carries the new text's bodies.
+	if !incremental_dep_edit_procs(state, indexes[:], &changed) {
+		delete(changed)
+		return nil, false
+	}
+	// The entry's apd->proc mapping was recorded against the AST of its own
+	// build, which can have a different procedure layout (a pruned load
+	// synthesizes fewer declarations). The dirty file's procedures are
+	// re-mapped by their (unique) program name before the re-check, so the
+	// mapping cannot splice an edit into the wrong checked procedure.
+	pi_by_name := make(map[string]int, len(state.session.program.procs))
+	defer delete(pi_by_name)
+	for &pp, pi in state.session.program.procs {
+		if _, exists := pi_by_name[pp.name]; exists {
+			pi_by_name[pp.name] = -1
+		} else {
+			pi_by_name[pp.name] = pi
+		}
+	}
+	for di in indexes {
+		d := &state.dep_files[di]
+		for i in 0 ..< d.proc_count {
+			ai := d.proc_start + i
+			if ai < 0 || ai >= len(state.session.file.procs) {
+				delete(changed)
+				return nil, false
+			}
+			pi := pi_by_name[state.session.file.procs[ai].name]
+			if pi >= 0 && ai < len(state.session.proc_index_of_apd) {
+				state.session.proc_index_of_apd[ai] = pi
+			}
+		}
+	}
+	for df in dirty {
+		for flag, k in df.changed {
+			if !flag {
+				continue
+			}
+			ai := -1
+			for &d, i in state.dep_files {
+				if d.path == df.path {
+					ai = d.proc_start + k
+					break
+				}
+			}
+			if ai < 0 || ai >= len(state.session.proc_index_of_apd) || state.session.proc_index_of_apd[ai] < 0 {
+				if session_persist_debug() {
+					fmt.eprintfln("session persist: changed procedure %d of %q cannot be re-checked", k, df.path)
+				}
+				delete(changed)
+				return nil, false
+			}
+			already := false
+			for c in changed {
+				if c == ai {
+					already = true
+					break
+				}
+			}
+			if !already {
+				append(&changed, ai)
+			}
+		}
+	}
+	if !incremental_recheck_dep_procs(state, changed[:], diags) {
+		delete(changed)
+		return nil, false
+	}
+	return changed[:], true
+}
+
+// incremental_handle_dep_edits serves a request whose only changes are imported
+// source files. The session, type table and emission cache are updated in
+// place; a false return (after a fallback reply) ends the daemon.
+@(private)
+incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed: []int, src_req, out_path: string, t_start: time.Tick, show_timings: bool) -> bool {
+	if state.test_mode {
+		return incremental_fallback_reply(fd, state, "test-mode dependency edit")
+	}
+	if len(state.rewriting.packages) == 0 || state.session.file == nil {
+		return incremental_fallback_reply(fd, state, "no dependency baseline")
+	}
+	if load_gate_blocked(state.session.file, state.main_counts) {
+		return incremental_fallback_reply(fd, state, "load gate")
+	}
+	changed_apd := make([dynamic]int, 0, 8)
+	defer delete(changed_apd)
+	if !incremental_dep_edit_procs(state, changed, &changed_apd) {
+		return incremental_fallback_reply(fd, state, "dependency edit rejected")
+	}
 	t_parse := time.tick_now()
-	if len(changed_apd) > 0 {
+	{
 		diags: diag.List
 		defer diag.destroy(&diags)
-		if !sema.recheck_session_procs(&state.session, changed_apd[:], &diags) {
+		if !incremental_recheck_dep_procs(state, changed_apd[:], &diags) {
 			return incremental_fallback_reply(fd, state, "dependency recheck failed")
-		}
-		// A recheck that appended program entries could not be replayed
-		// byte-faithfully (a fresh check would not have the stale ones).
-		if len(state.session.program.procs) != state.guard_proc_count ||
-		   len(state.session.program.types.infos) != state.guard_type_count ||
-		   len(state.session.program.globals) != state.guard_global_count ||
-		   len(state.session.templates) != state.guard_template_count ||
-		   len(state.session.instantiations) != state.guard_inst_count ||
-		   len(state.session.proc_groups) != state.guard_group_count {
-			return incremental_fallback_reply(fd, state, "dependency recheck grew the program")
 		}
 	}
 	t_sema := time.tick_now()

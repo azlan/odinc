@@ -84,6 +84,100 @@ test_session_persist_probe :: proc(t: ^testing.T) {
 	testing.expect_value(t, kind, Session_Probe_Kind.Stale_Header)
 }
 
+// The identity split: a body edit keeps the declaration identity while the
+// body identity changes; a signature or constant edit changes the declaration
+// identity; a nested declaration added inside a body is masked from the
+// declaration identity (the procedure guards of the re-check catch it) but
+// changes the body identity.
+@(test)
+test_session_file_identity :: proc(t: ^testing.T) {
+	base := "package main\n\nLIMIT :: 4\n\nadd :: proc(a, b: int) -> int {\n\treturn a + b + LIMIT\n}\n\nsub :: proc(a, b: int) -> int {\n\treturn a - b\n}\n"
+	identity :: proc(t: ^testing.T, text: string) -> Session_File_Record {
+		f := dep_guard_parse(text)
+		testing.expect(t, f != nil, "test source did not parse")
+		ranges := make([][2]int, len(f.procs), context.temp_allocator)
+		for p, i in f.procs {
+			if len(p.body) > 0 {
+				ranges[i] = [2]int{p.body[0].pos, p.end_pos}
+			} else {
+				ranges[i] = [2]int{p.end_pos, p.end_pos}
+			}
+		}
+		rec, ok := session_file_identity("identity.odin", text, Session_File_Ranges{procs = ranges})
+		testing.expect(t, ok, "identity computation failed")
+		return rec
+	}
+	base_rec := identity(t, base)
+	testing.expect_value(t, len(base_rec.body), 2)
+	body_edit := "package main\n\nLIMIT :: 4\n\nadd :: proc(a, b: int) -> int {\n\treturn a + b + LIMIT\n}\n\nsub :: proc(a, b: int) -> int {\n\treturn a + b\n}\n"
+	body_rec := identity(t, body_edit)
+	testing.expect(t, body_rec.code != base_rec.code, "body edit kept the code identity")
+	testing.expect(t, body_rec.decl == base_rec.decl, "body edit changed the declaration identity")
+	testing.expect(t, body_rec.body[0] == base_rec.body[0], "unrelated procedure body changed")
+	testing.expect(t, body_rec.body[1] != base_rec.body[1], "edited procedure body did not change")
+	// A length-changing edit shifts every following declaration's position:
+	// declaration identity is position-free, so it still matches.
+	body_long := "package main\n\nLIMIT :: 4\n\nadd :: proc(a, b: int) -> int {\n\treturn a + b + LIMIT\n}\n\nsub :: proc(a, b: int) -> int {\n\tx := a - b\n\treturn x\n}\n"
+	long_rec := identity(t, body_long)
+	testing.expect(t, long_rec.decl == base_rec.decl, "length-changing body edit changed the declaration identity")
+	sig_edit := "package main\n\nLIMIT :: 4\n\nadd :: proc(a, b: int) -> int {\n\treturn a + b + LIMIT\n}\n\nsub :: proc(a, b, c: int) -> int {\n\treturn a - b\n}\n"
+	sig_rec := identity(t, sig_edit)
+	testing.expect(t, sig_rec.decl != base_rec.decl, "signature edit kept the declaration identity")
+	const_edit := "package main\n\nLIMIT :: 5\n\nadd :: proc(a, b: int) -> int {\n\treturn a + b + LIMIT\n}\n\nsub :: proc(a, b: int) -> int {\n\treturn a - b\n}\n"
+	const_rec := identity(t, const_edit)
+	testing.expect(t, const_rec.decl != base_rec.decl, "constant edit kept the declaration identity")
+	nested_edit := "package main\n\nLIMIT :: 4\n\nadd :: proc(a, b: int) -> int {\n\treturn a + b + LIMIT\n}\n\nsub :: proc(a, b: int) -> int {\n\tnested :: proc(x: int) -> int {\n\t\treturn x\n\t}\n\treturn nested(a - b)\n}\n"
+	nested_rec := identity(t, nested_edit)
+	testing.expect(t, nested_rec.decl == base_rec.decl, "nested declaration changed the declaration identity")
+	testing.expect(t, nested_rec.body[1] != base_rec.body[1], "nested declaration did not change the body identity")
+}
+
+// The package record verdict: content-equal and code-equal are Match, a
+// declaration-equal file with a changed body is Dirty with exactly the edited
+// procedures flagged, anything else Rejects.
+@(test)
+test_session_pkg_record_match :: proc(t: ^testing.T) {
+	fp :: proc(a: u64) -> packages.Fingerprint { return packages.Fingerprint{a = a, b = a ~ 0x9e37} }
+	mk :: proc(content, code, decl: u64, body: []u64) -> Session_Pkg_Record {
+		files := make([]Session_File_Record, 1)
+		files[0] = Session_File_Record{path = "f.odin", content = fp(content), code = fp(code), decl = fp(decl)}
+		files[0].body = make([]packages.Fingerprint, len(body))
+		for b, i in body {
+			files[0].body[i] = fp(b)
+		}
+		return Session_Pkg_Record{path = "pkg", content = fp(content), files = files}
+	}
+	stored := mk(1, 2, 3, []u64{10, 11})
+	dirty: [dynamic]Session_Dirty_File
+	// Content equal: Match.
+	cur := mk(1, 99, 99, []u64{99})
+	defer delete(cur.files)
+	testing.expect_value(t, session_pkg_record_match(&stored, &cur, &dirty), Pkg_Match_Status.Match)
+	// Code equal (comment edit): Match.
+	cur = mk(5, 2, 99, []u64{99})
+	testing.expect_value(t, session_pkg_record_match(&stored, &cur, &dirty), Pkg_Match_Status.Match)
+	delete(cur.files)
+	// Declaration equal, second body changed: Dirty with [false, true].
+	cur = mk(5, 6, 3, []u64{10, 12})
+	testing.expect_value(t, session_pkg_record_match(&stored, &cur, &dirty), Pkg_Match_Status.Dirty)
+	testing.expect_value(t, len(dirty), 1)
+	if len(dirty) == 1 {
+		testing.expect_value(t, len(dirty[0].changed), 2)
+		testing.expect(t, !dirty[0].changed[0] && dirty[0].changed[1], "wrong procedures flagged")
+		delete(dirty[0].changed)
+	}
+	delete(dirty)
+	delete(cur.files)
+	// Declaration differs: Reject.
+	cur = mk(5, 6, 4, []u64{10, 11})
+	testing.expect_value(t, session_pkg_record_match(&stored, &cur, &dirty), Pkg_Match_Status.Reject)
+	delete(cur.files)
+	// Procedure list changed: Reject.
+	cur = mk(5, 6, 3, []u64{10})
+	testing.expect_value(t, session_pkg_record_match(&stored, &cur, &dirty), Pkg_Match_Status.Reject)
+	delete(cur.files)
+}
+
 // The gate fingerprint is the declaration skeleton of the unrewritten main
 // parse: body-only edits must keep it (they resume), while signature,
 // constant-value and import edits must change it (the stored session's

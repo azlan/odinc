@@ -21985,6 +21985,78 @@ else
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
 
+# A body edit in an imported dependency resumes the saved session: the entry's
+# per-file declaration identity is unchanged, only the edited procedure is
+# re-checked from the new text, and the build matches a full one byte for byte.
+# A declaration edit of the same file must reject the entry instead.
+SP3_DIR="$TMP/sess_dep_proj"
+SP3_CACHE="$TMP/sess_dep_cache"
+mkdir -p "$SP3_DIR/dep"
+cat > "$SP3_DIR/dep/dep.odin" <<'ODINEOF'
+package dep
+
+value :: proc() -> int {
+	return 7
+}
+ODINEOF
+cat > "$SP3_DIR/main.odin" <<'ODINEOF'
+package main
+
+import "dep"
+
+main :: proc() -> int {
+	return dep.value() + 1
+}
+ODINEOF
+sp3_build() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP3_CACHE" ODINC_CACHE=all,-build_iface ODINC_NO_INCREMENTAL=1 ODINC_DEBUG_SESSION=1 "$ODIN_BIN" "$@"
+}
+if sp3_build build "$SP3_DIR/main.odin" -o "$SP3_DIR/prog" >"$TMP/sp3a.out" 2>"$TMP/sp3a.err" &&
+   sp_run_exit "$SP3_DIR/prog" 8 &&
+   find "$SP3_CACHE/session" -name '*.bin' 2>/dev/null | grep -q .; then
+	sed -i 's/return 7/return 8/' "$SP3_DIR/dep/dep.odin"
+	if sp3_build build -show-timings "$SP3_DIR/main.odin" -o "$SP3_DIR/prog" >"$TMP/sp3b.out" 2>"$TMP/sp3b.err" &&
+	   sp_run_exit "$SP3_DIR/prog" 9 &&
+	   grep -q "records match true" "$TMP/sp3b.err" &&
+	   grep -q "body-edited file" "$TMP/sp3b.err" &&
+	   grep -q "timings: session resume" "$TMP/sp3b.err" &&
+	   ! grep -q "session resume.*(rejected)" "$TMP/sp3b.err" &&
+	   ! grep -q "timings: sema" "$TMP/sp3b.err"; then
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 "$ODIN_BIN" build "$SP3_DIR/main.odin" -o "$SP3_DIR/prog_ref" >/dev/null 2>&1
+		if cmp -s "$SP3_DIR/prog" "$SP3_DIR/prog_ref"; then
+			echo "ok   session_dependency_body_edit_resumes"
+			pass=$((pass + 1))
+		else
+			echo "FAIL session_dependency_body_edit_resumes: binary differs from full build" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL session_dependency_body_edit_resumes: dependency body edit did not resume" >&2
+		cat "$TMP/sp3b.err" >&2
+		fail=$((fail + 1))
+	fi
+	# Re-seed (the body-edit resume did not save an entry), then change a
+	# declaration: the entry must be rejected and the build must still
+	# produce the right program.
+	sp3_build build "$SP3_DIR/main.odin" -o "$SP3_DIR/prog" >/dev/null 2>&1
+	sed -i 's/value :: proc() -> int {/value :: proc(x: int) -> int {/; s/return 8/return x/' "$SP3_DIR/dep/dep.odin"
+	sed -i 's/dep.value()/dep.value(9)/' "$SP3_DIR/main.odin"
+	if sp3_build build -show-timings "$SP3_DIR/main.odin" -o "$SP3_DIR/prog" >"$TMP/sp3c.out" 2>"$TMP/sp3c.err" &&
+	   sp_run_exit "$SP3_DIR/prog" 10 &&
+	   grep -q "timings: sema" "$TMP/sp3c.err"; then
+		echo "ok   session_dependency_declaration_edit_falls_back"
+		pass=$((pass + 1))
+	else
+		echo "FAIL session_dependency_declaration_edit_falls_back" >&2
+		cat "$TMP/sp3c.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL session_dependency_body_edit_resumes: seed build failed" >&2
+	cat "$TMP/sp3a.err" >&2
+	fail=$((fail + 1))
+fi
+
 # Parser robustness: constructs an older frontend used to reject or crash
 # on (see docs/parser_corpus_robustness.md). Each case must compile and run.
 build_and_run range_two_vars 93 'package main

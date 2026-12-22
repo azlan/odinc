@@ -42,7 +42,7 @@ import x64 "../backend/x64"
 SESSION_PERSIST_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'S', 'E', 'S', '1'}
 
 @(private)
-SESSION_PERSIST_VERSION :: u16(5)
+SESSION_PERSIST_VERSION :: u16(6)
 
 // magic(8) + version(2) + flags(2) + slot(16) + payload length(8) +
 // imports(16) + skeleton(16) + type-table fingerprint(8) + main proc count(4)
@@ -68,6 +68,11 @@ SESSION_PERSIST_VERSION :: u16(5)
 // be stale after such a resume (records decide validity, never the header).
 // v5 exists because v4 was claimed by two different layouts (preload-only and
 // package-records-only); the preload field keeps its v4 offset.
+// v6: each package record carries one record per source file (path, content,
+// code and declaration identity) instead of a single package code identity. A
+// file edited only inside procedure bodies keeps its declaration identity, so
+// the entry is accepted and its edited procedures are re-checked from the new
+// text through the session's edit path (docs/session_persist.md, M8.223).
 @(private)
 SESSION_PERSIST_HEADER :: 116
 
@@ -208,6 +213,82 @@ session_persist_candidate :: proc(kind: Session_Probe_Kind, stored_preload, prel
 	return true
 }
 
+// Minimum on-disk sizes of the v6 identity records: a package record is a
+// path length prefix, its two fingerprint words and a file count; a file
+// record adds its path length prefix and six fingerprint words. Used to bound
+// a corrupt count before allocating.
+@(private)
+SESSION_PKG_RECORD_MIN :: 4 + 2 * 8 + 4
+
+@(private)
+SESSION_FILE_RECORD_MIN :: 4 + 6 * 8 + 4
+
+// session_pkg_record_read decodes one package identity record. The file count
+// is bounded by the remaining entry bytes, so a corrupt count can never make
+// the caller allocate more than the entry could hold.
+@(private)
+session_pkg_record_read :: proc(r: ^persist.Reader) -> (rec: Session_Pkg_Record, ok: bool) {
+	rec.path = persist.get_str_view(r)
+	rec.content.a = persist.get_u64(r)
+	rec.content.b = persist.get_u64(r)
+	nf := persist.get_u32(r)
+	// The writer stores the sentinel for an identity that could not be
+	// computed: the record must never match.
+	if !r.ok || nf == 0xFFFF_FFFF {
+		return rec, false
+	}
+	if int(nf) > (len(r.data) - r.off) / SESSION_FILE_RECORD_MIN {
+		return rec, false
+	}
+	if nf > 0 {
+		rec.files = make([]Session_File_Record, int(nf))
+	}
+	for i in 0 ..< int(nf) {
+		f := &rec.files[i]
+		f.path = persist.get_str_view(r)
+		f.content.a = persist.get_u64(r)
+		f.content.b = persist.get_u64(r)
+		f.code.a = persist.get_u64(r)
+		f.code.b = persist.get_u64(r)
+		f.decl.a = persist.get_u64(r)
+		f.decl.b = persist.get_u64(r)
+		nb := persist.get_u32(r)
+		if !r.ok || int(nb) > (len(r.data) - r.off) / 16 {
+			return rec, false
+		}
+		if nb > 0 {
+			f.body = make([]packages.Fingerprint, int(nb))
+		}
+		for k in 0 ..< int(nb) {
+			f.body[k].a = persist.get_u64(r)
+			f.body[k].b = persist.get_u64(r)
+		}
+	}
+	return rec, r.ok
+}
+
+@(private)
+session_pkg_record_write :: proc(w: ^persist.Writer, rec: ^Session_Pkg_Record) {
+	persist.put_str(w, rec.path)
+	persist.put_u64(w, rec.content.a)
+	persist.put_u64(w, rec.content.b)
+	persist.put_u32(w, u32(len(rec.files)))
+	for &f in rec.files {
+		persist.put_str(w, f.path)
+		persist.put_u64(w, f.content.a)
+		persist.put_u64(w, f.content.b)
+		persist.put_u64(w, f.code.a)
+		persist.put_u64(w, f.code.b)
+		persist.put_u64(w, f.decl.a)
+		persist.put_u64(w, f.decl.b)
+		persist.put_u32(w, u32(len(f.body)))
+		for h in f.body {
+			persist.put_u64(w, h.a)
+			persist.put_u64(w, h.b)
+		}
+	}
+}
+
 // Session_Persist owns one loaded entry.
 Session_Persist :: struct {
 	buffer:          []u8,
@@ -221,6 +302,10 @@ Session_Persist :: struct {
 	global_count:    int,
 	type_count:      int,
 	pkg_records:     []Session_Pkg_Record,
+	// Files whose edit was body-only (declaration identity unchanged): the
+	// entry is resumable if the changed procedures are re-checked from their
+	// new text.
+	dirty_files:     []Session_Dirty_File,
 	valid:           bool,
 	debug:           bool,
 }
@@ -228,7 +313,17 @@ Session_Persist :: struct {
 session_persist_destroy :: proc(s: ^Session_Persist) {
 	delete(s.body_hashes)
 	delete(s.proc_hashes)
+	for &rec in s.pkg_records {
+		for &f in rec.files {
+			delete(f.body)
+		}
+		delete(rec.files)
+	}
 	delete(s.pkg_records)
+	for &df in s.dirty_files {
+		delete(df.changed)
+	}
+	delete(s.dirty_files)
 	delete(s.buffer)
 	s^ = {}
 }
@@ -236,10 +331,12 @@ session_persist_destroy :: proc(s: ^Session_Persist) {
 // session_persist_load reads and header-validates the entry for this program
 // identity. The session payload itself is only read by session_persist_import.
 // `loaded` is the freshly loaded package graph: when the header's content
-// fingerprint changed, the per-package code identity decides whether the edit
-// was comments/whitespace only. `exclude` is the entry file path (covered by
-// the skeleton hash, not by the package records).
-session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint, test_mode: bool, imports_fp: packages.Fingerprint, skel_hash: packages.Fingerprint, main_proc_count: int, loaded: ^packages.Loaded = nil) -> Session_Persist {
+// fingerprint changed, the per-file identities decide whether the edit was
+// comments/whitespace only (accepted as before) or inside procedure bodies
+// only (accepted, with the edited files recorded in dirty_files). `exclude` is
+// the entry file path (covered by the skeleton hash, not by the package
+// records) and `file` the flattened AST the source-id body ranges come from.
+session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint, test_mode: bool, imports_fp: packages.Fingerprint, skel_hash: packages.Fingerprint, main_proc_count: int, loaded: ^packages.Loaded = nil, file: ^ast.File = nil) -> Session_Persist {
 	e: Session_Persist
 	e.debug = session_persist_debug()
 	slot := session_slot_key(compiler_fp, abs_src, test_mode)
@@ -296,9 +393,9 @@ session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint,
 		delete(buf)
 		return e
 	}
-	// Identity section: body hashes (parallel to the main procedures) then
-	// one checked-content hash per program procedure, then one record per
-	// loaded package (v5).
+	// Identity section: body hashes (parallel to the main procedures), one
+	// checked-content hash per program procedure, then one record per loaded
+	// package (v6).
 	r := persist.reader_make(buf[SESSION_PERSIST_HEADER:])
 	n_body := int(persist.get_u32(&r))
 	n_procs := int(persist.get_u32(&r))
@@ -317,17 +414,19 @@ session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint,
 		e.proc_hashes[i].b = persist.get_u64(&r)
 	}
 	n_pkg := int(persist.get_u32(&r))
-	if !r.ok || n_pkg < 0 || n_pkg > len(buf) {
+	if !r.ok || n_pkg < 0 || n_pkg > len(buf) / SESSION_PKG_RECORD_MIN {
 		delete(buf)
 		return e
 	}
 	e.pkg_records = make([]Session_Pkg_Record, n_pkg)
 	for i in 0 ..< n_pkg {
-		e.pkg_records[i].path = persist.get_str_view(&r)
-		e.pkg_records[i].content.a = persist.get_u64(&r)
-		e.pkg_records[i].content.b = persist.get_u64(&r)
-		e.pkg_records[i].code.a = persist.get_u64(&r)
-		e.pkg_records[i].code.b = persist.get_u64(&r)
+		rec, rec_ok := session_pkg_record_read(&r)
+		if !rec_ok {
+			delete(rec.files)
+			delete(buf)
+			return e
+		}
+		e.pkg_records[i] = rec
 	}
 	if !r.ok {
 		delete(buf)
@@ -336,16 +435,21 @@ session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint,
 	if !imports_match {
 		// The imported graph's content fingerprint changed. The entry is
 		// still valid when every package's code identity (token stream,
-		// comments and whitespace ignored) is unchanged: a comment-only
-		// edit re-checks nothing.
-		matched, checked := session_graph_records_match(e.pkg_records, loaded, abs_src)
+		// comments and whitespace ignored) is unchanged - a comment-only
+		// edit re-checks nothing - or, per file, when the declaration
+		// identity is unchanged too: the edit only touched procedure bodies,
+		// and the edited files are re-checked from their new text after the
+		// import.
+		matched, checked, dirty := session_graph_records_match(e.pkg_records, loaded, abs_src, file)
 		if e.debug {
-			fmt.eprintfln("session persist: import graph fingerprint mismatch (code identity %v, %d package(s) re-tokenized)", matched, checked)
+			fmt.eprintfln("session persist: import graph fingerprint mismatch (records match %v, %d package(s) re-tokenized, %d body-edited file(s))", matched, checked, len(dirty))
 		}
 		if !matched {
+			delete(dirty)
 			delete(buf)
 			return e
 		}
+		e.dirty_files = dirty
 	}
 	e.reader = r
 	e.buffer = buf
@@ -473,6 +577,12 @@ Session_Prev :: struct {
 session_prev_destroy :: proc(p: ^Session_Prev) {
 	delete(p.hashes)
 	delete(p.body_hashes)
+	for &rec in p.pkg_records {
+		for &f in rec.files {
+			delete(f.body)
+		}
+		delete(rec.files)
+	}
 	delete(p.pkg_records)
 	delete(p.buf)
 	p^ = {}
@@ -493,6 +603,12 @@ session_persist_read_prev :: proc(slot: packages.Fingerprint) -> (prev: Session_
 	fail :: proc(prev: ^Session_Prev) {
 		delete(prev.hashes)
 		delete(prev.body_hashes)
+		for &rec in prev.pkg_records {
+			for &f in rec.files {
+				delete(f.body)
+			}
+			delete(rec.files)
+		}
 		delete(prev.pkg_records)
 		delete(prev.buf)
 		prev^ = {}
@@ -551,17 +667,19 @@ session_persist_read_prev :: proc(slot: packages.Fingerprint) -> (prev: Session_
 		prev.hashes[i].b = persist.get_u64(&r)
 	}
 	n_pkg := int(persist.get_u32(&r))
-	if !r.ok || n_pkg < 0 || n_pkg > len(data) {
+	if !r.ok || n_pkg < 0 || n_pkg > len(data) / SESSION_PKG_RECORD_MIN {
 		fail(&prev)
 		return
 	}
 	prev.pkg_records = make([]Session_Pkg_Record, n_pkg)
 	for i in 0 ..< n_pkg {
-		prev.pkg_records[i].path = persist.get_str_view(&r)
-		prev.pkg_records[i].content.a = persist.get_u64(&r)
-		prev.pkg_records[i].content.b = persist.get_u64(&r)
-		prev.pkg_records[i].code.a = persist.get_u64(&r)
-		prev.pkg_records[i].code.b = persist.get_u64(&r)
+		rec, rec_ok := session_pkg_record_read(&r)
+		if !rec_ok {
+			delete(rec.files)
+			fail(&prev)
+			return
+		}
+		prev.pkg_records[i] = rec
 	}
 	if !r.ok {
 		fail(&prev)
@@ -709,8 +827,8 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 		persist.put_u64(&ident, h.a)
 		persist.put_u64(&ident, h.b)
 	}
-	// Per-package identity records (v5). Reuse a previous record when the
-	// package content is unchanged: its code identity cannot have moved then.
+	// Per-package identity records (v6). Reuse a previous record when the
+	// package content is unchanged: its file identities cannot have moved.
 	n_pkg := 0
 	keep_prev_records := false
 	if loaded != nil {
@@ -723,36 +841,40 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 	}
 	persist.put_u32(&ident, u32(n_pkg))
 	if loaded != nil {
+		ranges: Session_Body_Ranges
+		ranges_ready := false
+		if r, ranges_ok := session_body_ranges(file, loaded); ranges_ok {
+			ranges = r
+			ranges_ready = true
+		}
+		defer if ranges_ready { session_body_ranges_destroy(&ranges) }
 		code_checked := 0
-		for lp, i in loaded.packages {
-			persist.put_str(&ident, lp.path)
-			persist.put_u64(&ident, lp.fp.a)
-			persist.put_u64(&ident, lp.fp.b)
-			code: packages.Fingerprint
+		for i in 0 ..< len(loaded.packages) {
+			lp := &loaded.packages[i]
 			if have_prev && i < len(prev.pkg_records) && prev.pkg_records[i].path == lp.path && prev.pkg_records[i].content == lp.fp {
-				code = prev.pkg_records[i].code
-			} else {
-				c, code_ok := session_pkg_code_fp(lp.path, abs_src)
-				// An unreadable package stores a value that can never match:
-				// the next load rejects and re-checks from source.
-				if code_ok {
-					code = c
-				}
-				code_checked += 1
+				session_pkg_record_write(&ident, &prev.pkg_records[i])
+				continue
 			}
-			persist.put_u64(&ident, code.a)
-			persist.put_u64(&ident, code.b)
+			cur, cur_ok := session_pkg_identity(lp, abs_src, ranges_ready ? &ranges : nil)
+			code_checked += 1
+			if cur_ok {
+				session_pkg_record_write(&ident, &cur)
+				delete(cur.files)
+			} else {
+				// An unreadable package stores a record that can never
+				// match: the next load rejects and re-checks from source.
+				persist.put_str(&ident, lp.path)
+				persist.put_u64(&ident, lp.fp.a)
+				persist.put_u64(&ident, lp.fp.b)
+				persist.put_u32(&ident, 0xFFFF_FFFF)
+			}
 		}
 		if debug {
-			fmt.eprintfln("session persist save: %d package record(s), %d code identity(ies) computed", n_pkg, code_checked)
+			fmt.eprintfln("session persist save: %d package record(s), %d re-tokenized", n_pkg, code_checked)
 		}
 	} else if keep_prev_records {
-		for rec in prev.pkg_records {
-			persist.put_str(&ident, rec.path)
-			persist.put_u64(&ident, rec.content.a)
-			persist.put_u64(&ident, rec.content.b)
-			persist.put_u64(&ident, rec.code.a)
-			persist.put_u64(&ident, rec.code.b)
+		for &rec in prev.pkg_records {
+			session_pkg_record_write(&ident, &rec)
 		}
 	}
 	id_bytes := persist.writer_bytes(&ident)

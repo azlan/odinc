@@ -857,10 +857,16 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	if show_timings {
 		fmt.eprintfln("timings:   packages merge %.1f ms", time.duration_milliseconds(time.tick_diff(t_mg_start, time.tick_now())))
 	}
+	// Loaded packages are captured before the rewriting context takes the
+	// path/tables over: capture_rewriting_context moves them out of the load
+	// context (and clears its fields), while the loaded record keeps its own
+	// clones. The session's package identity records name packages by path,
+	// so they must not read the emptied load context (an eager load - session
+	// candidate or daemon - previously captured "" for every package).
+	capture_loaded_packages(&ctx)
 	if rewrite_out != nil {
 		capture_rewriting_context(&ctx, rewrite_out)
 	}
-	capture_loaded_packages(&ctx)
 	return loaded, true
 }
 

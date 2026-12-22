@@ -1700,7 +1700,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		if new_ast != nil {
 			skel_now := fp_with_flattened_loads(hash_file_skeleton(new_ast, main_counts_before), ast_file)
 			t_sl0 := time.tick_now()
-			session_entry = session_persist_load(abs_src, cc.compiler_fp, test_mode, loaded.imports_fp, skel_now, main_counts_before.procs, &loaded)
+			session_entry = session_persist_load(abs_src, cc.compiler_fp, test_mode, loaded.imports_fp, skel_now, main_counts_before.procs, &loaded, ast_file)
 			if show_timings {
 				fmt.eprintfln("timings: session entry load %.1f ms", time.duration_milliseconds(time.tick_diff(t_sl0, time.tick_now())))
 			}
@@ -1720,11 +1720,43 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 				inc_state.skel_base_hash = fp_with_flattened_loads(inc_state.skel_base_hash, ast_file)
 				copy(inc_state.body_hashes, session_entry.body_hashes)
 				changed_warm, edit_ok := incremental_apply_body_edits(inc_state, new_ast, &diags)
+				rechecked_apd: [dynamic]int
+				defer delete(rechecked_apd)
+				if edit_ok {
+					for ai in changed_warm {
+						append(&rechecked_apd, ai)
+					}
+					if len(session_entry.dirty_files) > 0 {
+						// The entry's package records differ only inside procedure
+						// bodies: re-check the edited imported procedures from
+						// their new text through the same edit path a daemon
+						// request uses. Any doubt discards the restored session.
+						dep_apd, dep_ok := incremental_resume_dep_edits(inc_state, session_entry.dirty_files, &diags)
+						if dep_ok {
+							for ai in dep_apd {
+								append(&rechecked_apd, ai)
+							}
+							delete(dep_apd)
+							// The entry no longer describes this session's package
+							// identities: no session save from here on (the
+							// daemon spawned below inherits the flag).
+							inc_state.session_save_disabled = true
+						} else {
+							if session_persist_debug() {
+								fmt.eprintfln("session persist: dependency body edits failed (%d diagnostics)", len(diags.items))
+								for d in diags.items {
+									fmt.eprintfln("  diag: %s", d.message)
+								}
+							}
+							edit_ok = false
+						}
+					}
+				}
 				if edit_ok {
 					// The memo was seeded with the stored hashes: the procedures
 					// just re-checked no longer match it.
 					if memo_ready {
-						for ai in changed_warm {
+						for ai in rechecked_apd {
 							if ai < 0 || ai >= len(inc_state.session.proc_index_of_apd) {
 								continue
 							}
@@ -1956,7 +1988,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 			}
 		}
 	}
-	if cache_on && inc_state != nil && !has_skips && !entry.is_dir && session_persist_enabled() && !load_gate_blocked(ast_file, main_counts_before) {
+	if cache_on && inc_state != nil && !has_skips && !entry.is_dir && session_persist_enabled() && !inc_state.session_save_disabled && !load_gate_blocked(ast_file, main_counts_before) {
 		t_ss0 := time.tick_now()
 		// Reuse the memo the emission replay just filled when it still covers
 		// the program: hashing every procedure again for the session identity

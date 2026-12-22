@@ -1,32 +1,62 @@
 // Comment-insensitive identity of the imported package graph for the
 // persistent checker session.
 //
-// The session entry used to be keyed by the imported graph's *content*
+// A session entry used to be keyed by the imported graph's *content*
 // fingerprint, so any text edit - a comment included - made a candidate entry
 // unreachable and forced a full re-check. The code identity here is the token
 // stream of every imported file (code_identity.odin): two texts with the same
 // identity differ at most in comments and whitespace, which never change the
-// parsed AST, so a session saved for one is valid for the other. Any real edit
-// changes it and the entry is rejected (conservatively: the session machinery
-// does not re-check edited imported procedures).
+// parsed AST, so a session saved for one is valid for the other.
 //
-// One record per loaded package, in load order. A record is matched by exact
-// content first (no file is read); only a package whose content changed has
-// its files read and tokenized again.
+// A body edit is the next step: the declaration identity is the token stream
+// outside procedure bodies, and the body identity is the token stream inside
+// each body, one hash per procedure. A file whose code identity changed but
+// whose declaration identity did not was edited only inside procedure bodies
+// (nested declarations included: they live inside the enclosing body, and the
+// procedure-level guards of the re-check catch them). Its entry is accepted,
+// the procedures whose body identity changed are re-checked from the new text
+// through the session's own edit path (recheck_session_procs). Any other
+// change - a declaration, a constant, an import, a signature, an added or
+// removed file - changes the declaration identity and still rejects the entry.
+//
+// One record per loaded package, one file record per source file, in load
+// order. A package is matched by exact content first (no file is read); only a
+// package whose content changed has its files read and tokenized again.
 
 package driver
 
+import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "../ast"
+import "../diag"
+import "../lexer2"
 import "../packages"
+import src "../source"
 
-// Session_Pkg_Record is one package's stored identity. path aliases the
-// session entry buffer (Session_Persist) and only lives as long as it does.
-Session_Pkg_Record :: struct {
+// Session_File_Record is one source file's stored identity:
+//   content - hash of the file bytes (any edit changes it),
+//   code    - its token stream with comments and whitespace dropped,
+//   decl    - its token stream outside the procedure bodies,
+//   body    - the token stream inside each procedure body, one entry per
+//             procedure of the file in flattened-AST order.
+// path aliases the session entry buffer (Session_Persist) and only lives as
+// long as it does.
+Session_File_Record :: struct {
 	path:    string,
 	content: packages.Fingerprint,
 	code:    packages.Fingerprint,
+	decl:    packages.Fingerprint,
+	body:    []packages.Fingerprint,
+}
+
+// Session_Pkg_Record is one package's stored identity. path and the file
+// records' paths alias the session entry buffer.
+Session_Pkg_Record :: struct {
+	path:    string,
+	content: packages.Fingerprint,
+	files:   []Session_File_Record,
 }
 
 // session_pkg_files lists a package's .odin files as sorted full paths.
@@ -54,14 +84,190 @@ session_pkg_files :: proc(pkg_path: string) -> (files: [dynamic]string, ok: bool
 	return files, true
 }
 
-// session_pkg_code_fp is the code identity of one package: every .odin file,
-// sorted, path included. `exclude` is a full path skipped from the package
-// (the entry file, whose content is covered by the skeleton hash).
-// ok=false on an unreadable file or a lexer error: the caller stores a
-// never-matching value rather than trusting a partial hash.
+// Session_File_Ranges is one source file's procedure body ranges in the
+// flattened AST.
+Session_File_Ranges :: struct {
+	// One range per procedure of the file, in flattened-AST order; an empty
+	// range for a procedure without a body keeps the list aligned with the
+	// file's procedure group.
+	procs: [][2]int,
+}
+
+// Session_Body_Ranges maps a source file path to its procedure body ranges.
+// Owned by the caller (session_body_ranges_destroy).
+Session_Body_Ranges :: struct {
+	by_path: map[string]Session_File_Ranges,
+}
+
+session_body_ranges_destroy :: proc(r: ^Session_Body_Ranges) {
+	for _, v in r.by_path {
+		delete(v.procs)
+	}
+	delete(r.by_path)
+	r^ = {}
+}
+
+// session_body_ranges collects, for every imported source file, the byte
+// ranges of its procedure bodies in the flattened AST `file`. Flattened
+// procedures are grouped by source id (main file 1, imported files 2.. in
+// merge order), exactly like incremental_capture_dep_files assumes. false
+// means the AST cannot be attributed to files; the caller must then treat the
+// identities as unknown (a masked identity degenerates to the code identity,
+// which can only reject, never wrongly accept).
+session_body_ranges :: proc(file: ^ast.File, loaded: ^packages.Loaded) -> (r: Session_Body_Ranges, ok: bool) {
+	if file == nil || loaded == nil {
+		return r, false
+	}
+	included := make([dynamic]string, 0, 64)
+	defer delete(included)
+	for i in 0 ..< len(loaded.packages) {
+		lp := &loaded.packages[i]
+		for j in 0 ..< len(lp.files) {
+			if j >= len(lp.file_included) {
+				return r, false
+			}
+			if lp.file_included[j] {
+				append(&included, lp.files[j])
+			}
+		}
+	}
+	counts := make([]int, len(included))
+	defer delete(counts)
+	prev_sid := u32(0)
+	for &p in file.procs {
+		sid := p.source_id
+		if sid == 0 {
+			// Synthetic or unknown: not part of a file.
+			continue
+		}
+		if sid < prev_sid || (sid > 1 && int(sid) - 2 >= len(included)) {
+			return r, false
+		}
+		prev_sid = sid
+		if sid == 1 {
+			continue
+		}
+		counts[int(sid) - 2] += 1
+	}
+	r.by_path = make(map[string]Session_File_Ranges, len(included))
+	next := make([]int, len(included))
+	defer delete(next)
+	for k in 0 ..< len(included) {
+		if counts[k] > 0 {
+			r.by_path[included[k]] = Session_File_Ranges{procs = make([][2]int, counts[k])}
+		}
+	}
+	for &p in file.procs {
+		sid := p.source_id
+		if sid == 0 || sid == 1 {
+			continue
+		}
+		k := int(sid) - 2
+		if len(p.body) > 0 {
+			bpos := p.body[0].pos
+			if bpos <= p.pos || bpos >= p.end_pos {
+				return r, false
+			}
+			r.by_path[included[k]].procs[next[k]] = [2]int{bpos, p.end_pos}
+		}
+		next[k] += 1
+	}
+	return r, true
+}
+
+// session_file_identity reads one source text and computes its content, code,
+// declaration and per-procedure body identity in one tokenization.
 @(private)
-session_pkg_code_fp :: proc(pkg_path, exclude: string) -> (fp: packages.Fingerprint, ok: bool) {
-	files, listed := session_pkg_files(pkg_path)
+session_file_identity :: proc(path, text: string, fr: Session_File_Ranges) -> (rec: Session_File_Record, ok: bool) {
+	rec.path = path
+	cfp := packages.fingerprint_new()
+	packages.fingerprint_add_bytes(&cfp, transmute([]u8)text)
+	rec.content = cfp
+	file_src: src.File
+	src.file_init(&file_src, path, text)
+	defer src.file_destroy(&file_src)
+	diags: diag.List
+	defer diag.destroy(&diags)
+	tokens := lexer2.lex_all(&file_src, &diags)
+	defer delete(tokens)
+	if len(diags.items) != 0 {
+		return rec, false
+	}
+	codep := packages.fingerprint_new()
+	code_identity_tokens(&codep, tokens)
+	rec.code = codep
+	// Declaration identity: the tokens outside the procedure bodies.
+	mask := make([dynamic][2]int, 0, len(fr.procs))
+	defer delete(mask)
+	for rg in fr.procs {
+		if rg[1] > len(text) || rg[0] < 0 || rg[0] > rg[1] {
+			return rec, false
+		}
+		if rg[0] != rg[1] {
+			append(&mask, rg)
+		}
+	}
+	walk := Dep_Range_Walk{ranges = mask[:]}
+	declp := packages.fingerprint_new()
+	for t in tokens {
+		if dep_range_walk_masked(&walk, int(t.pos), int(t.end)) {
+			continue
+		}
+		if t.kind == .Token_EOF {
+			continue
+		}
+		decl_fold(&declp, t)
+	}
+	rec.decl = declp
+	// Body identity: per procedure, the tokens inside its range. Ranges are
+	// disjoint and in source order, so one pass over the tokens serves all.
+	rec.body = make([]packages.Fingerprint, len(fr.procs))
+	for i in 0 ..< len(fr.procs) {
+		rec.body[i] = packages.fingerprint_new()
+	}
+	cur := 0
+	for t in tokens {
+		for cur < len(fr.procs) {
+			r := fr.procs[cur]
+			if r[0] == r[1] || r[1] <= int(t.pos) {
+				cur += 1
+				continue
+			}
+			break
+		}
+		if cur >= len(fr.procs) {
+			break
+		}
+		if int(t.pos) < fr.procs[cur][1] && int(t.end) > fr.procs[cur][0] {
+			decl_fold(&rec.body[cur], t)
+		}
+	}
+	return rec, true
+}
+
+// decl_fold mixes one token into fp: kind and text, comments and the EOF
+// marker dropped (a comment can never change the parsed AST).
+@(private)
+decl_fold :: proc(fp: ^packages.Fingerprint, t: lexer2.Token) {
+	if t.kind == .Token_Comment || t.kind == .Token_EOF {
+		return
+	}
+	kind: [1]u8
+	kind[0] = u8(t.kind)
+	packages.fingerprint_add_bytes(fp, kind[:])
+	packages.fingerprint_add_string(fp, t.text)
+}
+
+// session_pkg_identity builds one package's current identity record: the
+// loader's content fingerprint plus one file record per .odin file (sorted,
+// `exclude` skipped). ok=false on an unreadable file, a lexer error or an AST
+// mismatch; the caller stores a never-matching record instead of trusting a
+// partial identity.
+@(private)
+session_pkg_identity :: proc(lp: ^packages.Loaded_Package, exclude: string, ranges: ^Session_Body_Ranges) -> (rec: Session_Pkg_Record, ok: bool) {
+	rec.path = lp.path
+	rec.content = lp.fp
+	files, listed := session_pkg_files(lp.path)
 	defer {
 		for f in files {
 			delete(f)
@@ -69,47 +275,153 @@ session_pkg_code_fp :: proc(pkg_path, exclude: string) -> (fp: packages.Fingerpr
 		delete(files)
 	}
 	if !listed {
-		return {}, false
+		return rec, false
 	}
-	fp = packages.fingerprint_new()
+	dyn := make([dynamic]Session_File_Record, 0, len(files))
 	for f in files {
 		if exclude != "" && f == exclude {
 			continue
 		}
-		file_fp, file_ok := code_identity_file(f)
-		if !file_ok {
-			return {}, false
+		data, err := os.read_entire_file(f, context.allocator)
+		if err != nil {
+			delete(dyn)
+			return rec, false
 		}
-		packages.fingerprint_add_string(&fp, f)
-		packages.fingerprint_add_u64(&fp, file_fp.a)
-		packages.fingerprint_add_u64(&fp, file_fp.b)
+		fr: Session_File_Ranges
+		if ranges != nil {
+			fr = ranges.by_path[f]
+		}
+		file_rec, file_ok := session_file_identity(f, string(data), fr)
+		delete(data)
+		if !file_ok {
+			delete(dyn)
+			return rec, false
+		}
+		append(&dyn, file_rec)
 	}
-	return fp, true
+	rec.files = dyn[:]
+	return rec, true
+}
+
+// Pkg_Match_Status classifies one stored package record against the current
+// graph.
+Pkg_Match_Status :: enum {
+	// Nothing changed (content equal) or only comments/whitespace (code
+	// equal): the stored session is valid as-is.
+	Match,
+	// Some file changed only inside procedure bodies: the entry may be
+	// resumed if those procedures are re-checked from the new text. The
+	// edited files' records are appended to the dirty list in pairs of
+	// (path, per-procedure changed flags).
+	Dirty,
+	// A declaration or the file set changed: the entry is discarded.
+	Reject,
+}
+
+// session_file_changed_procs compares one file's stored per-procedure body
+// hashes with the current ones. false means the procedure lists do not align
+// (a procedure was added or removed inside a body) and the entry must be
+// rejected rather than trusted.
+@(private)
+session_file_changed_procs :: proc(stored, current: []packages.Fingerprint) -> (changed: []bool, ok: bool) {
+	if len(stored) != len(current) {
+		return nil, false
+	}
+	changed = make([]bool, len(current))
+	for cur, i in current {
+		if cur != stored[i] {
+			changed[i] = true
+		}
+	}
+	return changed, true
+}
+
+// Session_Dirty_File is one file accepted for a body-only edit: the file path
+// and, per procedure of its group, whether the procedure's body changed.
+Session_Dirty_File :: struct {
+	path:    string,
+	changed: []bool,
+}
+
+@(private)
+session_pkg_record_match :: proc(rec: ^Session_Pkg_Record, cur: ^Session_Pkg_Record, dirty: ^[dynamic]Session_Dirty_File) -> Pkg_Match_Status {
+	if len(cur.files) != len(rec.files) {
+		return .Reject
+	}
+	status := Pkg_Match_Status.Match
+	for cf, k in cur.files {
+		sf := rec.files[k]
+		if cf.path != sf.path {
+			return .Reject
+		}
+		if cf.content == sf.content {
+			continue
+		}
+		if cf.code == sf.code {
+			// Comment/whitespace edit: the parsed AST cannot differ.
+			continue
+		}
+		if cf.decl != sf.decl {
+			// A declaration, a signature, a constant, an import or the
+			// file set changed.
+			return .Reject
+		}
+		changed, align_ok := session_file_changed_procs(sf.body, cf.body)
+		if !align_ok {
+			if session_persist_debug() {
+				fmt.eprintfln("session persist: %q procedure list changed (%d stored, %d current)", cf.path, len(sf.body), len(cf.body))
+			}
+			return .Reject
+		}
+		append(dirty, Session_Dirty_File{path = strings.clone(cf.path, context.allocator), changed = changed})
+		status = .Dirty
+	}
+	return status
 }
 
 // session_graph_records_match reports whether every stored package record
 // still describes the loaded graph: same packages in the same order, and for
-// each either identical content or identical code identity.
+// each either identical content, identical code identity (comment edit) or
+// identical declaration identity of every changed file (body edit), whose
+// per-procedure changed flags are appended to the returned dirty list
+// (allocated with context.allocator, owned by the caller).
 @(private)
-session_graph_records_match :: proc(records: []Session_Pkg_Record, loaded: ^packages.Loaded, exclude: string) -> (matched: bool, checked: int) {
+session_graph_records_match :: proc(records: []Session_Pkg_Record, loaded: ^packages.Loaded, exclude: string, file: ^ast.File) -> (matched: bool, checked: int, dirty: []Session_Dirty_File) {
 	if loaded == nil || len(records) != len(loaded.packages) {
-		return false, checked
+		if session_persist_debug() {
+			fmt.eprintfln("session persist: %d package record(s) for %d loaded package(s)", len(records), loaded == nil ? -1 : len(loaded.packages))
+		}
+		return false, checked, nil
 	}
-	for rec, i in records {
+	ranges: Session_Body_Ranges
+	ranges_ready := false
+	defer if ranges_ready { session_body_ranges_destroy(&ranges) }
+	dirty_dyn: [dynamic]Session_Dirty_File
+	for &rec, i in records {
 		lp := &loaded.packages[i]
 		if lp.path != rec.path {
-			return false, checked
+			if session_persist_debug() {
+				fmt.eprintfln("session persist: package %d is %q, recorded %q", i, lp.path, rec.path)
+			}
+			return false, checked, nil
 		}
 		if lp.fp == rec.content {
 			continue
 		}
-		// Content changed: it may still be comment/whitespace only. This is
-		// the only case that reads and tokenizes files.
-		code, ok := session_pkg_code_fp(lp.path, exclude)
+		if !ranges_ready {
+			ranges, _ = session_body_ranges(file, loaded)
+			ranges_ready = true
+		}
+		cur, cur_ok := session_pkg_identity(lp, exclude, &ranges)
 		checked += 1
-		if !ok || code != rec.code {
-			return false, checked
+		if !cur_ok {
+			return false, checked, nil
+		}
+		status := session_pkg_record_match(&rec, &cur, &dirty_dyn)
+		delete(cur.files)
+		if status == .Reject {
+			return false, checked, nil
 		}
 	}
-	return true, checked
+	return true, checked, dirty_dyn[:]
 }
