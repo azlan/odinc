@@ -457,6 +457,10 @@ Program :: struct {
 	// Generic procedure template parameter patterns for the package
 	// interface, so a pruned importer can infer a call's bounds.
 	iface_proc_templates: [dynamic]Program_Proc_Template,
+	// Constants that name a procedure/template (no value of their own):
+	// constant name -> target flattened name, carried by the interface so a
+	// pruned importer can re-link the alias without the AST.
+	const_aliases: map[string]string,
 }
 
 // line_col_from_starts resolves a byte offset to 1-based line/column against a
@@ -624,6 +628,13 @@ destroy_program :: proc(program: ^Program) {
 		delete(pt.params)
 	}
 	delete(program.iface_proc_templates)
+	if program.const_aliases != nil {
+		for name, target in program.const_aliases {
+			delete(name)
+			delete(target)
+		}
+		delete(program.const_aliases)
+	}
 	if program.generic_types_covered != nil {
 		delete(program.generic_types_covered)
 	}

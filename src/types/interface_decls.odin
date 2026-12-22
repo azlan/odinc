@@ -119,6 +119,15 @@ Interface_Const :: struct {
 	value: Interface_Const_Value,
 }
 
+// Interface_Const_Alias is a top-level constant that names a procedure (or
+// template) and therefore has no value of its own: the AST path re-checks its
+// expression, which an importer without the AST cannot do. The target is the
+// flattened name the declaration's expression names.
+Interface_Const_Alias :: struct {
+	name:   string,
+	target: string,
+}
+
 // Interface_Global_Init mirrors checked.Global_Init with portable targets:
 // globals and procedures are named, never indexed. A slice whose target is a
 // compiler-created backing array carries that array inline (its data and
@@ -268,6 +277,7 @@ Interface_Decls :: struct {
 	procs:             [dynamic]Interface_Proc,
 	globals:           [dynamic]Interface_Global,
 	consts:            [dynamic]Interface_Const,
+	const_aliases:     [dynamic]Interface_Const_Alias,
 	shapes:            [dynamic]Interface_Shape,
 	const_array_lens:  [dynamic]Interface_Int_Entry,
 	global_array_lens: [dynamic]Interface_Int_Entry,
@@ -298,6 +308,7 @@ interface_decls_destroy :: proc(d: ^Interface_Decls) {
 	}
 	delete(d.globals)
 	delete(d.consts)
+	delete(d.const_aliases)
 	delete(d.shapes)
 	delete(d.const_array_lens)
 	delete(d.global_array_lens)
@@ -684,6 +695,11 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls, m
 		ew_string(&section, cd.name)
 		iw_const_value(&section, t, cd.value, memo)
 	}
+	ew_u32(&section, u32(len(d.const_aliases)))
+	for &ca in d.const_aliases {
+		ew_string(&section, ca.name)
+		ew_string(&section, ca.target)
+	}
 	ew_u32(&section, u32(len(d.shapes)))
 	for s in d.shapes {
 		ew_string(&section, s.key)
@@ -842,6 +858,19 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		cd.value = ir_const_value(ii, sr)
 		if fail(ii, sr) { break }
 		append_fast(&d.consts, cd)
+	}
+	if fail(ii, sr) {
+		return d, false
+	}
+	n_aliases := er_count(sr)
+	reserve(&d.const_aliases, n_aliases)
+	for _ in 0 ..< n_aliases {
+		if fail(ii, sr) { break }
+		ca: Interface_Const_Alias
+		ca.name = er_string(sr)
+		ca.target = er_string(sr)
+		if fail(ii, sr) { break }
+		append_fast(&d.const_aliases, ca)
 	}
 	if fail(ii, sr) {
 		return d, false

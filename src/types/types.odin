@@ -227,6 +227,10 @@ Table :: struct {
 	// by template name. A name with a nil `params` list was recorded by two
 	// different overloads: matching bails out for it.
 	iface_proc_templates:    map[string]Interface_Proc_Template,
+	// Constants that name a procedure/template, by constant name -> target
+	// flattened name, from imported package interfaces. resolve_const follows
+	// the chain when it has no AST to evaluate.
+	iface_const_aliases:     map[string]string,
 	subst_names: [dynamic]string,
 	subst_ids: [dynamic]ID,
 	int_subst_names: [dynamic]string,
@@ -582,6 +586,13 @@ table_destroy :: proc(t: ^Table) {
 			delete(pt.params)
 		}
 		delete(t.iface_proc_templates)
+	}
+	if t.iface_const_aliases != nil {
+		for name, target in t.iface_const_aliases {
+			delete(name)
+			delete(target)
+		}
+		delete(t.iface_const_aliases)
 	}
 	delete(t.int_subst_names)
 	delete(t.int_subst_types)

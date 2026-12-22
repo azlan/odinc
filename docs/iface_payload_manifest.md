@@ -79,6 +79,14 @@ rebuilt one; the consumed type arguments are dropped from the call. Templates
 with any other parameter shape keep the exact-signature rule (a miss is a
 retry).
 
+A constant that names a procedure or template has no value: it is carried as
+an alias (`Interface_Const_Alias`, name -> target flattened name). The importer
+re-links the target through `find_proc_or_runtime` (following alias chains,
+never guessing) and the targets seed reachability, because the skipped body
+graph was the only edge into them (`ext :: os.ext` left `os.ext` unreachable in
+a pruned program). A target that cannot be resolved keeps the constant
+unresolved, and a use fails into the retry.
+
 ### Phase 2: file-scoped and generated procedures
 
 - `$fileN` suffixes are file-private names, not generic specializations. The

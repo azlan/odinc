@@ -260,6 +260,17 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 	for name in const_names {
 		append(&d.consts, types.Interface_Const{name = name, value = program.const_values[name]})
 	}
+	alias_names := make([dynamic]string, 0, len(program.const_aliases))
+	defer delete(alias_names)
+	for name in program.const_aliases {
+		if decl_name_in_pkg(name, pkg) {
+			append(&alias_names, name)
+		}
+	}
+	slice.sort(alias_names[:])
+	for name in alias_names {
+		append(&d.const_aliases, types.Interface_Const_Alias{name = name, target = program.const_aliases[name]})
+	}
 
 	shape_keys := make([dynamic]string, 0, len(program.types.anon_struct_shapes))
 	defer delete(shape_keys)
@@ -535,6 +546,16 @@ apply_interface_decls :: proc(
 	for cd in d.consts {
 		consts^[cd.name] = cd.value
 	}
+	if len(d.const_aliases) > 0 {
+		if t.iface_const_aliases == nil {
+			t.iface_const_aliases = make(map[string]string, len(d.const_aliases))
+		}
+		for ca in d.const_aliases {
+			if _, exists := t.iface_const_aliases[ca.name]; !exists {
+				t.iface_const_aliases[strings.clone(ca.name)] = strings.clone(ca.target)
+			}
+		}
+	}
 	return true
 }
 
@@ -569,6 +590,24 @@ own_const_value :: proc(program: ^checked.Program, v: Const_Value) -> types.Inte
 interface_capture_const_values :: proc(program: ^checked.Program, env: ^Const_Env) {
 	program.const_values = make(map[string]types.Interface_Const_Value)
 	for &e, ei in env.entries {
+		if e.decl != nil {
+			is_proc_value := e.state == .Resolved && types.kind_of(&program.types, e.value.type) == .Procedure
+			if (e.state != .Resolved || is_proc_value) && e.decl.expr != nil && e.decl.expr.kind == .Ident && types.package_index_of_name(e.decl.name) >= 0 {
+				// A constant that names a procedure/template has no value of
+				// its own: the AST path re-checks its expression. Record the
+				// target so a pruned importer can re-link the alias.
+				if program.const_aliases == nil {
+					program.const_aliases = make(map[string]string)
+				}
+				if _, exists := program.const_aliases[e.decl.name]; !exists {
+					program.const_aliases[e.decl.name] = strings.clone(e.decl.expr.name)
+				}
+			}
+			if is_proc_value {
+				// The stored int_value would be a program-local proc index.
+				continue
+			}
+		}
 		if e.state != .Resolved || e.decl == nil || e.decl.is_poly_nested {
 			continue
 		}
@@ -1213,6 +1252,19 @@ synthesize_interface_ast :: proc(
 		append(&new_consts, ast.Const_Decl{name = name})
 		have_const[name] = true
 	}
+	// Constants that name a procedure/template have no value in the payload;
+	// their shell lets resolve_const re-link the alias from the target name.
+	for name in t.iface_const_aliases {
+		pkg := types.package_index_of_name(name)
+		if pkg < 0 || !skipped[pkg] || have_const[name] {
+			continue
+		}
+		if have_global[name] || have_proc[name] {
+			continue
+		}
+		append(&new_consts, ast.Const_Decl{name = name})
+		have_const[name] = true
+	}
 	file.procs = new_procs[:]
 	ast_proc_index_invalidate(file)
 	file.globals = new_globals[:]
@@ -1333,6 +1385,11 @@ interface_skippable_packages :: proc(
 		if _, ok := program.const_values[cd.name]; ok {
 			continue
 		}
+		if program.const_aliases != nil {
+			if _, ok_al := program.const_aliases[cd.name]; ok_al {
+				continue
+			}
+		}
 		if _, alias := types.lookup_alias(&program.types, cd.name); alias {
 			continue
 		}
@@ -1427,6 +1484,9 @@ interface_skippable_packages :: proc(
 				}
 				if _, ok := consts[cd.name]; ok { continue }
 				if _, ok := program.const_values[cd.name]; ok { continue }
+				if program.const_aliases != nil {
+					if _, ok_al := program.const_aliases[cd.name]; ok_al { continue }
+				}
 				if _, alias := types.lookup_alias(&program.types, cd.name); alias { continue }
 				if cd.is_poly_nested { continue }
 				if const_unresolved[cd.name] { continue }

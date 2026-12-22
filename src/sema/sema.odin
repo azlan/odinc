@@ -10043,6 +10043,30 @@ const_value_with_declared_type :: proc(env: ^Const_Env, decl_expr: ^ast.Expr, de
 	return val
 }
 
+// const_alias_target follows a chain of interface constant aliases
+// (`ext -> os.ext`, `is_printable -> is_print`) to its final target. ok is
+// false when the name is not an alias at all.
+@(private)
+const_alias_target :: proc(tt: ^types.Table, name: string) -> (string, bool) {
+	if tt.iface_const_aliases == nil {
+		return "", false
+	}
+	cur := name
+	is_alias := false
+	for _ in 0 ..< 32 {
+		next, has := tt.iface_const_aliases[cur]
+		if !has {
+			break
+		}
+		is_alias = true
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur, is_alias
+}
+
 resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 	entry := &env.entries[index]
 	saved_nd_retry := len(env.diags.items)
@@ -10065,6 +10089,25 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 	}
 	entry.state = .Evaluating
 	const_state_epoch += 1
+	// A constant that names a procedure/template has no value of its own; the
+	// AST path re-checks its expression. A package served from its interface
+	// has no AST, so the interface carries the target name and the alias is
+	// re-linked here once the target exists in the program.
+	if env.tt != nil && env.tt.iface_const_aliases != nil {
+		if target, ok := const_alias_target(env.tt, entry.decl.name); ok {
+			if pi := find_proc_or_runtime(env.program, target, env.tt); pi >= 0 {
+				entry.value = Const_Value{type = proc_type_id_for_checked_proc(env.tt, &env.program.procs[pi]), int_value = u64(pi)}
+				entry.state = .Resolved
+				const_state_epoch += 1
+				return true
+			}
+			// The target is not in this program (yet): stay unresolved so a
+			// later attempt can resolve it, and never guess another procedure.
+			entry.state = .Unresolved
+			const_state_epoch += 1
+			return false
+		}
+	}
 	if entry.decl.expr != nil && entry.decl.expr.kind == .Address_Of && entry.decl.expr.left != nil && entry.decl.expr.left.kind == .Ident && env.program != nil {
 		if gi := find_global(env.program, entry.decl.expr.left.name); gi >= 0 {
 			entry.value = Const_Value{type = types.add_pointer(env.tt, env.program.globals[gi].type), int_value = u64(gi)}
@@ -50576,7 +50619,23 @@ types.add_alias(&program.types, cd.name, tid)
 	}
 	ast_needed: []bool
 	if reachable_only {
-		ast_needed = compute_ast_reachable(file, is_template, validated_stdlib if skip_imported_bodies else nil, diags, extra_reach, full_entry_package)
+		reach_extra := extra_reach
+		alias_reach: [dynamic]string
+		if len(program.types.iface_const_aliases) > 0 {
+			// A pruned package's body graph is not walked, so a procedure it
+			// only names through a constant alias (`ext :: os.ext`) would never
+			// be reached. The alias targets are the missing edges.
+			alias_reach = make([dynamic]string, 0, len(extra_reach) + len(program.types.iface_const_aliases))
+			append(&alias_reach, ..extra_reach)
+			for name in program.types.iface_const_aliases {
+				if target, ok := const_alias_target(&program.types, name); ok {
+					append(&alias_reach, target)
+				}
+			}
+			reach_extra = alias_reach[:]
+		}
+		ast_needed = compute_ast_reachable(file, is_template, validated_stdlib if skip_imported_bodies else nil, diags, reach_extra, full_entry_package)
+		delete(alias_reach)
 		// A nil result signals a deferred procedure body that failed to parse
 		// or lower (its diagnostics are already in `diags`). An empty package
 		// has no procedures to reach and legitimately yields a nil slice.

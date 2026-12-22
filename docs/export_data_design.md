@@ -1414,6 +1414,61 @@ constants (`strings.compare :: runtime.string_cmp`,
 `filepath.ext :: os.ext`), anonymous enum members, and a few
 signature/shape records.
 
+### Constant aliases to procedures (third round)
+
+A top-level constant that names a procedure or template (`ext :: os.ext`,
+`compare :: runtime.string_cmp`) has no value of its own: the checker re-checks
+its expression on use. The declaration payload carried nothing for it, so a
+pruned importer had no AST to re-check and the call failed. The alias target is
+also the only edge into the target procedure: with the aliasing package
+pruned, its body graph is never walked, so the target can be unreachable even
+when its AST exists (`os.ext` was missing from the pruned program entirely).
+
+Payload (trailing part of `IFACE_SECTION_DECLS`, `INTERFACE_FORMAT_VERSION` 8):
+`Interface_Const_Alias {name, target}` for every constant whose expression is a
+plain name and that has no value (or whose value is a procedure). Captured from
+the const environment, filtered per package, merged into
+`Table.iface_const_aliases`, and consumed in two places:
+
+- `resolve_const` follows the alias chain (bounded) and re-links the target
+  through `find_proc_or_runtime`; a target that is not in the program leaves
+  the entry unresolved (never a guessed procedure);
+- the alias targets seed reachability before `compute_ast_reachable`, the same
+  way stored emission records do, so a target that only the skipped body graph
+  named is checked (and becomes resolvable).
+
+Resolved constants whose value is a procedure are no longer stored at all:
+their `int_value` was a program-local procedure index, meaningless in another
+process (a latent wrong-procedure hazard).
+
+Evidence, OLS probe in the current checkout (Odin master fbea30ba6), one-token
+edit, private cache: pruned-attempt diagnostics 51 -> 37 (the alias records,
+the reach seeding, and the earlier pattern work together). `is_printable`,
+`dir`, `base` re-link; a remaining class still resolves `strings.compare`
+through the group seeding to `bytes.compare` before the constant hook runs
+(the string -> []u8 conversion then fails only because the interface-backed
+callee's argument check differs). Retry count is still 1.
+
+The remaining attempt diagnostics, by class (probe log, 37 lines):
+9 `constant '' has no value` (cascades: the value has an invalid type, so
+they disappear with their producer), 6 `strings.compare` argument-type lines
+above, 5 `argument 1 has type proc, expected Fd/Errno` (a procedure-valued
+argument where an os file descriptor is expected - the argument's own type
+came out wrong), 5 `ambiguous implicit selector` and 2 `Undeclared name
+'Row_Major'` (anonymous enum members not carried), 4 `undeclared procedure`
+(`stable_sort_by`/`to_dynamic`: aliases to templates, which have no concrete
+procedure to re-link), and 5 single shape records (`map_entry` conversions,
+a bit_set field, a declaration mismatch, an assignment to `errno`).
+
+Timings, 5 interleaved rounds, medians: OLS build 679.7 ms with interfaces
+(pruned attempt + retry) vs 689.7 ms with `ODINC_CACHE=all,-iface` - still no
+win while the retry happens. bst check 61.6 ms vs 95.9 ms (~36% faster).
+
+Correctness: `odin test` for `src/sema` (57), `src/types` (21),
+`src/backend/x64` (133) and `src/ir` (54) pass; `tools/export_diff` OK
+(`core:encoding/hex` 545 types, `core:fmt` 1801 types, 6 specializations); the
+OLS binary is byte-identical to an unpruned build and runs.
+
 
 
 

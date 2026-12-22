@@ -125,7 +125,7 @@ Par_Snap :: struct {
 	anon_struct_shapes, anon_union_shapes, anon_struct_ids, anon_union_ids,
 	anon_enum_ids, array_len_consts, const_array_lens, global_array_lens,
 	generic_struct_lookup, generic_template_aliases, iface_generic_insts,
-	iface_generic_templates, iface_proc_templates, scoped_expr_values: int,
+	iface_generic_templates, iface_proc_templates, iface_const_aliases, scoped_expr_values: int,
 	procs, globals, insts, templates_len,
 	const_entries, nested_overrides, pending_reads, parent_statics,
 	deferred_sigs, enum_infos: int,
@@ -160,6 +160,7 @@ par_snap_take :: proc(prog: ^checked.Program, env: ^Const_Env, tmpls: ^[dynamic]
 	s.iface_generic_insts = len(tt.iface_generic_insts)
 	s.iface_generic_templates = len(tt.iface_generic_templates)
 	s.iface_proc_templates = len(tt.iface_proc_templates)
+	s.iface_const_aliases = len(tt.iface_const_aliases)
 	s.scoped_expr_values = len(tt.scoped_expr_values)
 	s.procs = len(prog.procs); s.globals = len(prog.globals)
 	s.insts = len(insts^); s.templates_len = len(tmpls^)
@@ -203,6 +204,7 @@ par_snap_impure :: proc(a, b: Par_Snap) -> bool {
 		a.iface_generic_insts != b.iface_generic_insts ||
 		a.iface_generic_templates != b.iface_generic_templates ||
 		a.iface_proc_templates != b.iface_proc_templates ||
+		a.iface_const_aliases != b.iface_const_aliases ||
 		a.scoped_expr_values != b.scoped_expr_values ||
 		a.procs != b.procs || a.globals != b.globals ||
 		a.insts != b.insts || a.templates_len != b.templates_len ||
@@ -266,6 +268,7 @@ par_clone_types :: proc(src: ^types.Table) -> types.Table {
 	t.iface_generic_templates = par_clone_map(src.iface_generic_templates)
 	t.iface_generic_insts = par_clone_map(src.iface_generic_insts)
 	t.iface_proc_templates = par_clone_map(src.iface_proc_templates)
+	t.iface_const_aliases = par_clone_map(src.iface_const_aliases)
 	t.subst_names = par_clone_dyn(src.subst_names[:])
 	t.subst_ids = par_clone_dyn(src.subst_ids[:])
 	t.int_subst_names = par_clone_dyn(src.int_subst_names[:])
