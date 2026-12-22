@@ -77,6 +77,10 @@ Pending_File :: struct {
 	scan_names:       [dynamic]string,
 	scan_type_names:  [dynamic]string,
 	scan_value_names: [dynamic]string,
+	// line_starts is the table the prep-phase scan collected from the text;
+	// parse_pending_file moves it into its source.File so lowering does not
+	// rebuild it.
+	line_starts:      [dynamic]int,
 	task_index: int,
 	parsed:     ^ast.File,
 	lex_ok:     bool,
@@ -1605,7 +1609,26 @@ skip_import_space :: proc(text: string, p_in: int) -> int #no_bounds_check {
 
 // Scans top-level package import declarations without a full parse.
 scan_source_meta :: proc(text: string, names: ^[dynamic]string, type_names: ^[dynamic]string, value_names: ^[dynamic]string, imports: ^[dynamic]Scanned_Import) #no_bounds_check {
+	scan_source_meta_impl(text, names, type_names, value_names, imports, nil)
+}
+
+// scan_source_meta_impl is scan_source_meta plus, when line_starts is non-nil,
+// the file's line-start table (exactly what source.ensure_line_starts builds:
+// 0 for non-empty text, then every newline offset + 1). The scan already walks
+// the text line by line, so collecting the table here removes the second full
+// pass lowering would otherwise run over the same bytes.
+scan_source_meta_impl :: proc(text: string, names: ^[dynamic]string, type_names: ^[dynamic]string, value_names: ^[dynamic]string, imports: ^[dynamic]Scanned_Import, line_starts: ^[dynamic]int) #no_bounds_check {
 	n := len(text)
+	if line_starts != nil {
+		// Source lines average ~25-40 bytes; one reserve keeps the append
+		// fast path valid for the whole file instead of regrowing.
+		if cap(line_starts^) < n / 24 + 8 {
+			reserve(line_starts, n / 24 + 8)
+		}
+		if n > 0 {
+			append_fast(line_starts, 0)
+		}
+	}
 	base := uintptr(raw_data(text))
 	pos := 0
 	in_block := 0
@@ -1623,6 +1646,10 @@ scan_source_meta :: proc(text: string, names: ^[dynamic]string, type_names: ^[dy
 		line_end := n
 		if nl != nil {
 			line_end = int(uintptr(nl) - base)
+		}
+		// The final line without a trailing newline has no start after it.
+		if line_starts != nil && nl != nil {
+			append_fast(line_starts, line_end + 1)
 		}
 		pos = line_end
 		if pos < n {
@@ -2018,6 +2045,7 @@ Prep_Result :: struct {
 	scan_type_names: [dynamic]string,
 	scan_value_names: [dynamic]string,
 	imports:        [dynamic]Scanned_Import,
+	line_starts:    [dynamic]int,
 }
 
 @(private)
@@ -2031,7 +2059,7 @@ prep_one_file :: proc(file_path: string, res: ^Prep_Result) {
 	text := string(data)
 	if !build_directive_excludes(text) && !filename_suffix_excludes(file_path) {
 		res.included = true
-		scan_source_meta(text, &res.scan_names, &res.scan_type_names, &res.scan_value_names, &res.imports)
+		scan_source_meta_impl(text, &res.scan_names, &res.scan_type_names, &res.scan_value_names, &res.imports, &res.line_starts)
 	}
 }
 
@@ -2123,10 +2151,12 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 		pf.scan_type_names = res.scan_type_names
 		pf.scan_value_names = res.scan_value_names
 		pf.imports = res.imports
+		pf.line_starts = res.line_starts
 		res.scan_names = nil
 		res.scan_type_names = nil
 		res.scan_value_names = nil
 		res.imports = nil
+		res.line_starts = nil
 		if ctx.do_fingerprint {
 			flag: [1]u8
 			flag[0] = 1 if pf.included else 0
@@ -2501,6 +2531,11 @@ parse_pending_file :: proc(pkg: ^Package, fi: int) {
 	loc := pf.loc
 	src: source.File
 	source.file_init(&src, loc.path, loc.text)
+	// The prep-phase scan already built the line table while walking the
+	// text; hand it to src so location()/line_index_make reuse it. It is
+	// moved back to loc at the end of this proc (loc owns it).
+	src.line_starts = pf.line_starts
+	pf.line_starts = nil
 	p2file := new(parser2.File)
 	p2ok: bool
 	lf: ^parser2.Lazy_File
@@ -2513,6 +2548,13 @@ parse_pending_file :: proc(pkg: ^Package, fi: int) {
 		// The retained token stream now belongs to the lazy state:
 		// deferred bodies are parsed from it after the pool is done.
 		lf = parser2.lazy_file_init(p2file, l2tokens, src)
+		// The Lazy_File holds its own source.File copy and its line table is
+		// never freed separately, so give it an owned copy of the table the
+		// scan already built instead of re-scanning the text on first use.
+		if len(src.line_starts) > 0 {
+			lf.src.line_starts = make([dynamic]int, len(src.line_starts), len(src.line_starts))
+			copy(lf.src.line_starts[:], src.line_starts[:])
+		}
 	} else {
 		delete(l2tokens)
 	}
@@ -2583,6 +2625,7 @@ cleanup_pending_after :: proc(ctx: ^Load_Context, start_pi: int, start_fi: int) 
 			delete(pf.scan_names)
 			delete(pf.scan_type_names)
 			delete(pf.scan_value_names)
+			delete(pf.line_starts)
 			if pf.parsed != nil {
 				ast.destroy_file(pf.parsed)
 				pf.parsed = nil
