@@ -1,3 +1,142 @@
+## M8.235 (tentative) - direct backend: stack-staged constants, one outgoing area, push staging beside stack arguments
+
+This round re-measures OLS (`/var/tmp/ols_size5`, the same tree as
+`/var/tmp/ols_incr`) after the M8.233/M8.234 rounds and ranks what is left by
+disassembling the dumped text image (`ODINC_DEBUG_EMIT_DUMP` + `objdump -D -b
+binary -m i386:x86-64`): per-mnemonic and per-shape byte histograms, disp8 vs
+disp32 by base register, and consecutive-pair totals. Five rules survived
+measurement.
+
+Baseline in this worktree at main e3e0ea83, `ODINC_NO_CACHE=1`: hello
+(`fmt.println("hi")`) 440,112 direct / 434,160 SSA; OLS **exe 5,815,920**,
+text 5,464,808 / rodata 101,648 / data 243,232 - 1,312,730 instructions,
+3,559 procedures. Identical bodies: 141 procedures (35,571 bytes) left after
+folding 506 (213,016 bytes). Value-cache hits 17,411, address folds 11,502.
+
+### Attribution
+
+Per mnemonic (bytes, instructions): `mov` 2,762,214 / 570,339, `lea` 679,441 /
+118,204, `movups` 469,778 / 98,878, `add` 203,113 / 51,573, `movzx` 160,993 /
+33,060, `sub` 148,953 / 34,512, `cmp` 122,239 / 31,220, `je` 104,446 /
+27,705, `call` 98,102 / 20,570, `jmp` 93,254 / 27,685, `push` 79,808 /
+64,183, `xor` 68,995 / 33,448, `pop` 63,861 / 61,157.
+
+Frame memory operands by base and displacement: rbp disp32 268,268, rbp
+disp8 122,537, r15 disp8 123,394 (r15 disp32 4,668) - 259,830 disp32 operands
+are worth ~780 KB of pure displacement against the disp8 form. A second arena
+window was already measured and rejected in M8.233; the buckets were
+re-checked (perm accesses by 256-byte distance above the window: 15,833 in the
+first, then 12,530, 10,929, ... 113,624 past 2 KB) and confirm that one extra
+window covers too little of a long tail to pay for its register.
+
+Jumps are already relaxed: 55,396 short branches against 33,658 near ones,
+and only 2,243 of the near ones (6.7 KB) would fit a short form at their
+current distances - block layout, not encoding, is what keeps them near.
+
+The instruction stream is dominated by the stack machine's frame traffic, and
+what remains addressable by a *local* rule is the repeated setup around it:
+constant materialization into registers, the per-call stack area, and the
+register-argument staging.
+
+### Changes
+
+1. **Small non-negative constants stage through the stack.**
+   `mov r32, imm32` is 5-6 bytes for any value; for 0..127 the pair
+   `push imm8` (2) + `pop reg` (1-2) materializes the same 64-bit value two
+   bytes shorter (push imm8 sign-extends, which equals the 32-bit form's zero
+   extension exactly in that range). The pair is adjacent and balanced: no
+   flags, and the transient write below RSP is the ABI red zone. This trades
+   one uop for two on ~50 K sites - the instruction count rises while the
+   bytes fall - and OLS startup time is unchanged (100 runs of `ols version`:
+   0.13 s both before and after). RSP is excluded as a destination: the pop
+   would overwrite its own push.
+2. **The outgoing-argument area is reserved once per frame.** Every call with
+   stack-passed arguments emitted `sub rsp, N` before placing them and
+   `add rsp, N` after (8-14 bytes per such call). The area is only live from
+   the placement to the call instruction (arguments are evaluated into temps
+   first), so one shared area sized by the largest call is reserved in the
+   frame instead; the prologue reservation is patched after the body and now
+   includes it. A call nested inside another call's fill span keeps its own
+   area below the reserved one, and a procedure whose body may execute an
+   inline `#alloca` keeps the per-call area entirely (RSP is no longer the
+   reservation base; the scan covers every checked Stmt/Expr child so a loop
+   cannot re-run a call after RSP moved).
+3. **Indirect calls read their target from its slot.** An indirect call
+   loaded its target into R11 and called R11: `call qword [slot]` is 4 bytes
+   shorter, and R11 needs no preservation (caller-saved: the callee may clobber
+   it, so the loaded value cannot be live past the call). 2,309 sites.
+4. **Materialized frame addresses are reused.** A `lea` of `[rbp + disp]`
+   whose address already lives in a register is redundant: when it targets the
+   same register the lea is dropped, when another register holds it the lea
+   becomes a register move (3 bytes against 4-7). The address cache dies with
+   writes to the register (`peep_kill`) and at the same control-flow
+   boundaries as the value cache; a skipped lea needs no new pin because a
+   register holding an arena slot's address means an earlier lea already
+   leaked that slot.
+
+5. **Calls with stack arguments also push-stage their register arguments.**
+   Staging was limited to calls with no stack-passed arguments because the
+   area was placed after the pops, and the placement's scratch registers
+   (RSI/RDI/RCX for `rep` copies, R8/RAX otherwise) overlap the argument
+   registers. Placing the area first - one reservation below the staged words
+   - lets the pops deliver the arguments afterwards: the area base is
+   `rsp - total_stack` while the staged words sit above it, and the call's
+   single `add` reclaims both. The padding counts the staged bytes so the call
+   still sees a 16-byte aligned RSP. A register argument of such a call went
+   store-to-temp + load-from-temp (14 bytes each) and is now push + pop (2).
+   The naive version (popping first, as before) built OLS but corrupted its
+   heap: the stack-argument placement overwrote already-popped registers.
+### Measured and rejected
+
+- **8-byte copy blocks as push/pop**: `push [src]; pop [dst]` is two bytes
+  shorter than the R8 round trip, but the copy helpers only run their 8-byte
+  loop on sizes with an 8-byte remainder: OLS text moved by 1,347 bytes while
+  every block doubles its memory ops. Reverted.
+- **The `mov A,B; mov B,A` no-op pair**: the surviving instances are
+  store/reload loop headers (2,011 of 2,036), not register swaps - the value
+  cache already merges what it can, and a loop-carried value needs a phi.
+- **Re-pinning the arena base lazily**: only 508 of 3,533 procedures never
+  touch the arena, and they are tiny (136 bytes together), so a lazy `lea r15`
+  is worth 3.5 KB.
+
+### Results
+
+| step | OLS text | OLS exe | hello direct | hello SSA |
+|---|---|---|---|---|
+| baseline | 5,464,808 | 5,815,920 | 440,112 | 434,160 |
+| 1. stack-staged constants | - | 5,717,616 | 431,920 | 421,872 |
+| 2. one outgoing area | - | 5,652,080 | 427,824 | 421,872 |
+| 3. indirect call through the slot | - | 5,643,888 | 427,824 | 421,872 |
+| 4. frame-address reuse | 5,284,485 | 5,635,696 | 427,824 | 421,872 |
+| 5. push staging beside stack args | **5,190,748** | **5,545,584** | **427,824** | **421,872** |
+
+Each row is that step's own binary; the executable is page-granular, so the
+text column (where measured) is the fine-grained metric.
+
+Final: OLS 5,815,920 -> **5,545,584** (-270,336, -4.65%), text 5,464,808 ->
+**5,190,748** (-274,060, -5.01%). hello 440,112 -> **427,824** direct /
+434,160 -> **421,872** SSA, both well under 500 KB. Frame operands with a
+disp32: 259,830 -> **235,531**, and the memory-operand bytes 1,801,835 ->
+**1,656,271**: the direct-emitter changes recycle more temps (permanent-temp
+accesses 188,907 -> 164,466), and the addressing structure, not the encoding,
+still sets the disp32 number. Compile time is unchanged within noise (bst
+check under the 150 ms gate; OLS builds in the usual time).
+
+### Coverage
+
+- hello prints `hi` on both backends; OLS builds and runs (`ols version
+  dev`), and `ols version` startup timing is unchanged.
+- `odin test src/backend/x64`: 142 pass; `src/ir`: 54 pass (with
+  `ODINC_BIN`); `src/sema`: 58 pass.
+- `tests/e2e.sh` (full): 1,528 cases pass, 0 fail - run after every change.
+- `tests/run.sh` (full): the e2e, incremental, replay, interface-pruning and
+  session sections all pass. The three unit failures it shows are known or
+  fixed since: the paused LLVM backend's scalar corpus shift failure
+  (pre-existing at main), `ir.test_pair_values_differential` flaked under the
+  suite's load and passes standalone, and the native spike - which the constant
+  change broke by patching a mov immediate by offset - is fixed in the last
+  commit (it prints `ok` again).
+
 ## M8.233 (tentative) - direct backend: switch values, use-ordered locals, shorter copies
 
 This round starts from the frame-operand census the previous rounds left open:
