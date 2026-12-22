@@ -1860,6 +1860,11 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		}
 	}
 	if !session_warm {
+		// The resume attempt's diagnostics are discarded: a rejected session
+		// (or a failed baseline parse) leaves its errors in this list, and the
+		// full check below re-reports what is actually wrong - keeping them
+		// printed every error twice.
+		diag.destroy(&diags)
 		// Builds check the entry package whole, exactly like `check` above:
 		// reachable-only pruning applies to imported packages only. (The
 		// build path has never honored ODINC_DEBUG_FULL_CHECK; that knob

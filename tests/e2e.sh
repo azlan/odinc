@@ -23324,6 +23324,138 @@ else
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
 
+# A resumed session's type table must carry the entry package's name: the
+# canonical type name is written into the emitted type info (and is what
+# runtime type_info_of reports), and the session payload does not store it.
+# bst's fmt reflection makes type info of package-qualified runtime types
+# needed, so a body edit after a daemon restart must match a clean build byte
+# for byte whether the edit is served by the daemon or by the resumed process.
+SP5_DIR="$TMP/sess_ti_proj"
+SP5_CACHE="$TMP/sess_ti_cache"
+mkdir -p "$SP5_DIR"
+cp "$ROOT/tests/src/bst.odin" "$SP5_DIR/main.odin"
+sp5_build() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP5_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" "$@"
+}
+if sp5_build build "$SP5_DIR/main.odin" -o "$SP5_DIR/prog" >/dev/null 2>&1; then
+	# Let the post-reply session save finish, then kill the daemon so the next
+	# build has to resume the session from disk.
+	sleep 0.5
+	pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+	sed -i 's/insert(&tree, 5)/insert(\&tree, 6)/' "$SP5_DIR/main.odin"
+	if sp5_build build -show-timings "$SP5_DIR/main.odin" -o "$SP5_DIR/prog" >"$TMP/sp5.out" 2>"$TMP/sp5.err" &&
+	   grep -q "timings: session resume" "$TMP/sp5.err" &&
+	   ! grep -q "session resume .*(rejected)" "$TMP/sp5.err"; then
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP5_CACHE.ref" ODINC_CACHE=all,-build_iface ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$SP5_DIR/main.odin" -o "$SP5_DIR/prog_ref" >/dev/null 2>&1
+		if cmp -s "$SP5_DIR/prog" "$SP5_DIR/prog_ref" && [[ "$("$SP5_DIR/prog")" == "$("$SP5_DIR/prog_ref")" ]]; then
+			echo "ok   session_resume_type_info_identity"
+			pass=$((pass + 1))
+		else
+			echo "FAIL session_resume_type_info_identity: binary or output differs from a clean build" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL session_resume_type_info_identity: edit did not resume" >&2
+		cat "$TMP/sp5.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL session_resume_type_info_identity: seed build failed" >&2
+	fail=$((fail + 1))
+fi
+pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+
+# The entry's spelling reaches the produced binary through
+# Source_Code_Location (assertion messages): a daemon-served edit must keep the
+# client's relative path, exactly like a full build. The daemon's own I/O uses
+# the absolute path, and it used to parse under it.
+SP7_DIR="$TMP/sess_path_proj"
+SP7_CACHE="$TMP/sess_path_cache"
+mkdir -p "$SP7_DIR"
+cat > "$SP7_DIR/main.odin" <<'ODINEOF'
+package main
+
+main :: proc() {
+	x := 1
+	assert(x == 1)
+}
+ODINEOF
+sp7_build() {
+	( cd "$SP7_DIR" && timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP7_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" "$@" )
+}
+if sp7_build build main.odin -o prog >/dev/null 2>&1; then
+	sed -i 's/assert(x == 1)/assert(x < 2)/' "$SP7_DIR/main.odin"
+	if sp7_build build -show-timings main.odin -o prog >"$TMP/sp7.out" 2>"$TMP/sp7.err" &&
+	   grep -q "timings:   incremental" "$TMP/sp7.err"; then
+		( cd "$SP7_DIR" && timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP7_CACHE.ref" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build main.odin -o prog_ref >/dev/null 2>&1 )
+		if cmp -s "$SP7_DIR/prog" "$SP7_DIR/prog_ref"; then
+			echo "ok   incremental_keeps_entry_path_spelling"
+			pass=$((pass + 1))
+		else
+			echo "FAIL incremental_keeps_entry_path_spelling: binary differs from a full build of the same spelling" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL incremental_keeps_entry_path_spelling: edit was not served" >&2
+		cat "$TMP/sp7.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_keeps_entry_path_spelling: seed build failed" >&2
+	fail=$((fail + 1))
+fi
+pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+
+# A rejected resume must not leak its diagnostics into the fallback check:
+# after a daemon restart, a semantic error is reported exactly once (the full
+# build's diagnostic), and fixing it builds again.
+SP6_DIR="$TMP/sess_diag_proj"
+SP6_CACHE="$TMP/sess_diag_cache"
+mkdir -p "$SP6_DIR"
+cat > "$SP6_DIR/main.odin" <<'ODINEOF'
+package main
+
+import "core:fmt"
+
+add :: proc(a, b: int) -> int {
+	return a + b
+}
+
+main :: proc() {
+	fmt.println(add(1, 2))
+}
+ODINEOF
+if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP6_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" build "$SP6_DIR/main.odin" -o "$SP6_DIR/prog" >/dev/null 2>&1; then
+	sleep 0.5
+	pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+	sed -i 's/add(1, 2)/add(1, "x")/' "$SP6_DIR/main.odin"
+	sp6_rc=0
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP6_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" build "$SP6_DIR/main.odin" -o "$SP6_DIR/prog" >"$TMP/sp6.out" 2>"$TMP/sp6.err" || sp6_rc=$?
+	sp6_count=$(grep -c "argument 2 to 'add' has type string, expected int" "$TMP/sp6.err")
+	if [[ $sp6_rc -ne 0 && $sp6_count -eq 1 ]]; then
+		sed -i 's/add(1, "x")/add(1, 3)/' "$SP6_DIR/main.odin"
+		if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP6_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" build "$SP6_DIR/main.odin" -o "$SP6_DIR/prog" >/dev/null 2>&1 &&
+		   [[ "$("$SP6_DIR/prog")" == "4" ]]; then
+			echo "ok   session_rejected_resume_single_diagnostic"
+			pass=$((pass + 1))
+		else
+			echo "FAIL session_rejected_resume_single_diagnostic: fixed build failed" >&2
+			fail=$((fail + 1))
+		fi
+	elif [[ $sp6_count -ne 1 ]]; then
+		echo "FAIL session_rejected_resume_single_diagnostic: error reported $sp6_count times" >&2
+		cat "$TMP/sp6.err" >&2
+		fail=$((fail + 1))
+	else
+		echo "FAIL session_rejected_resume_single_diagnostic: erroneous build succeeded" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL session_rejected_resume_single_diagnostic: seed build failed" >&2
+	fail=$((fail + 1))
+fi
+pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+
 # A structural edit after a session save cannot resume: the entry's
 # declaration skeleton no longer matches. The pre-load gate must retire the
 # candidate before loading (so the build prunes instead of paying an

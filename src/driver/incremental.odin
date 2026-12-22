@@ -4280,8 +4280,18 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	if incremental_load_gate(state) {
 		return incremental_fallback_reply(fd, state, "load gate")
 	}
+	// Parse the main file under the client's spelling of the entry, not the
+	// daemon's absolute path: positions carry the file name into diagnostics
+	// and into emitted Source_Code_Location data, and a full build (which
+	// seeds the session's baseline) uses the argument as given. A directory
+	// entry keeps the absolute main-file path: it is one file of several that
+	// the loader discovered.
+	display_path := state.main_abs
+	if !state.entry_is_dir {
+		display_path = src_req
+	}
 	file_src: src.File
-	src.file_init(&file_src, state.main_abs, text)
+	src.file_init(&file_src, display_path, text)
 	diags: diag.List
 	new_ast, parsed := parse_main_file(&file_src, &diags)
 	if !parsed || len(diags.items) > 0 || new_ast == nil {

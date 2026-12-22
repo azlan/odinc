@@ -540,6 +540,13 @@ session_persist_import :: proc(e: ^Session_Persist, session: ^sema.Session, file
 		if e.debug { fmt.eprintln("session persist: session import failed") }
 		return false
 	}
+	// The type table's main-package name is set by a full check from the
+	// entry file (sema.check); it is not part of the session payload, so an
+	// imported table would render its own types unqualified. The canonical
+	// name is not merely cosmetic: it is written into the emitted type info
+	// (and is what runtime type_info_of reports), so without this a resumed
+	// build's binary differs from a fresh one.
+	session.program.types.package_name = file.package_name
 	t_imp_end := time.tick_now()
 	// The producing check must have covered the whole entry package (the
 	// driver's builds always ask for that): a session that is neither a
