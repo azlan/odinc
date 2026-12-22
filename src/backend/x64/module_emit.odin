@@ -1593,6 +1593,9 @@ new_label :: proc(p: ^Proc_Builder) -> int {
 bind_label :: proc(p: ^Proc_Builder, label: int) {
 	p.labels[label].bound = true
 	p.labels[label].offset = len(p.m.e.code)
+	// Control can enter here from a jump, so the mov peephole's chain (which
+	// assumes straight-line fall-through) must not extend across the label.
+	peep_invalidate(&p.m.e)
 }
 
 @(private)
@@ -2324,7 +2327,25 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 
 @(private)
 emit_copy_rbp_to_rbp :: proc(e: ^Emitter, src_disp, dst_disp: i32, size: int) {
+	if size >= 48 {
+		push_r64(e, .RSI)
+		push_r64(e, .RDI)
+		push_r64(e, .RCX)
+		lea_r64_m64(e, .RSI, .RBP, src_disp)
+		lea_r64_m64(e, .RDI, .RBP, dst_disp)
+		mov_r32_imm32(e, .RCX, u32(size))
+		append(&e.code, 0xF3, 0xA4) // rep movsb
+		pop_r64(e, .RCX)
+		pop_r64(e, .RDI)
+		pop_r64(e, .RSI)
+		return
+	}
 	off := 0
+	for off + 16 <= size {
+		movups_xmm_m128(e, .XMM15, .RBP, src_disp + i32(off))
+		movups_m128_xmm(e, .RBP, dst_disp + i32(off), .XMM15)
+		off += 16
+	}
 	for off + 8 <= size {
 		mov_r64_m64(e, .R8, .RBP, src_disp + i32(off))
 		mov_m64_r64(e, .RBP, dst_disp + i32(off), .R8)
@@ -2676,11 +2697,10 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		} else if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .Soa_Pointer {
 			temp := alloc_temp(p, 16)
 			stage_offsets[i] = temp
-			mov_r64_m64(e, .RCX, .RAX, 0)
-			mov_r64_m64(e, .RDX, .RAX, 8)
-			lea_r64_m64(e, .R8, .RBP, -i32(temp))
-			mov_m64_r64(e, .R8, 0, .RCX)
-			mov_m64_r64(e, .R8, 8, .RDX)
+			// RAX addresses the 16-byte header: copy it with one XMM pair
+			// instead of two GPR load/store pairs through an address temp.
+			movups_xmm_m128(e, .XMM15, .RAX, 0)
+			movups_m128_xmm(e, .RBP, -i32(temp), .XMM15)
 		} else if arg_kind == .I128 || arg_kind == .U128 || bitset_is_pair(tt, arg.type) {
 			temp := alloc_temp(p, 16)
 			stage_offsets[i] = temp
@@ -11250,9 +11270,7 @@ emit_simd_permute :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		if idx_p < 0 { continue }
 		slot_p := idx_p / src_lanes
 		inner_p := idx_p % src_lanes
-		lea_r64_m64(e, .RAX, .RBP, -i32(src_temps[slot_p]) + i32(inner_p * elem_size_p))
-		lea_r64_m64(e, .RCX, .RBP, -i32(out_off) + i32(lane_p * elem_size_p))
-		emit_copy_bytes(e, elem_size_p)
+		emit_copy_rbp_to_rbp(e, -i32(src_temps[slot_p]) + i32(inner_p * elem_size_p), -i32(out_off) + i32(lane_p * elem_size_p), elem_size_p)
 	}
 	lea_r64_m64(e, .RAX, .RBP, -i32(out_off))
 }
@@ -13419,9 +13437,7 @@ emit_box_union_value :: proc(p: ^Proc_Builder, err_type: types.ID, union_type: t
 			done_label = -1
 		}
 	}
-	lea_r64_m64(e, .RAX, .RBP, -i32(err_temp_off))
-	lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
-	emit_copy_bytes(e, types.size_of(tt, err_type))
+	emit_copy_rbp_to_rbp(e, -i32(err_temp_off), -i32(temp_off), types.size_of(tt, err_type))
 	tag_b := union_variant_tag(tt, union_type, err_type)
 	mov_r64_imm64(e, .RAX, tag_b)
 	emit_store_union_tag(e, tt, union_type, .RBP, -i32(temp_off), .RAX)
@@ -20216,14 +20232,12 @@ defer_context_info :: proc(p: ^Proc_Builder) -> (disp: i32, size: int, ok: bool)
 	return local_disp_of(p, p.procedure.context_local), size, true
 }
 
-// emit_copy_rbp_slots copies size bytes between two rbp-relative slots
-// (src in rax, dst in rcx, per emit_copy_bytes).
+// emit_copy_rbp_slots copies size bytes between two rbp-relative slots.
+// (The copy clobbers rax/rcx/r8/xmm15 in its rep movsb and XMM forms; the
+// callers below treat those registers as dead or preserve them.)
 @(private)
 emit_copy_rbp_slots :: proc(p: ^Proc_Builder, dst, src: i32, size: int) {
-	e := &p.m.e
-	lea_r64_m64(e, .RAX, .RBP, src)
-	lea_r64_m64(e, .RCX, .RBP, dst)
-	emit_copy_bytes(e, size)
+	emit_copy_rbp_to_rbp(&p.m.e, src, dst, size)
 }
 
 // register_defer queues a deferred statement, capturing the current
@@ -23766,6 +23780,12 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	if pd.is_asm {
 		asm_emit_procedure(&pb, pd, local_offsets)
 	}
+	// The mov peephole is only maintained by the direct statement emitter:
+	// asm templates own their instruction stream (and their labels).
+	if !pd.is_asm && !pd.is_naked {
+		pb.m.e.peep.enabled = true
+		peep_invalidate(&pb.m.e)
+	}
 	for stmt in pd.stmts {
 		emit_stmt(&pb, stmt)
 	}
@@ -23799,6 +23819,9 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		frame_alloc = align_frame(pb.frame_used + max_local_align)
 	}
 	patch_u32(&m.e, frame_imm_offset, u32(frame_alloc))
+	// The peephole never spans procedures.
+	pb.m.e.peep.enabled = false
+	pb.m.e.peep.valid = false
 
 	delete(pb.labels)
 	delete(pb.jump_fixups)

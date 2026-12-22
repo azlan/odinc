@@ -395,3 +395,108 @@ procedure; the SSA backend keeps its own rel32 encoder.
 - `odin test src/ir` (with `ODINC_BIN`): pass.
 - `tests/e2e.sh` (full): 1,469 cases, 0 failures.
 - hello prints `hi`; OLS built with the changed compiler runs.
+## M8.192 (tentative) - frame-slot move peephole and encoder byte wins
+
+Text bytes are from `ODINC_DEBUG_EMIT_SIZES=1`, baseline from this worktree at
+main before any change. OLS is `build src -collection:src=src -no-bounds-check`
+in `/var/tmp/ols_incr`.
+
+| program | before | after | delta |
+|---|---|---|---|
+| hello (`fmt.println("hi")`) | 698,655 | 662,805 | -5.13% |
+| bst.odin | 771,126 | 732,654 | -4.99% |
+| OLS | 9,975,589 | 9,628,049 | -3.48% |
+
+OLS executable: 10,960,688 -> 10,612,528 (-3.17%). All three binaries run and
+produce their expected output (`hi`, bst's tree output with exit 0, `ols
+version dev`).
+
+Per change (text bytes, same three programs):
+
+| change | hello | bst | OLS |
+|---|---|---|---|
+| 16-byte staging, XMM/rep copy helper, byte-store REX | -13,720 | -15,002 | -291,618 |
+| mov peephole | -22,130 | -23,470 | -55,922 |
+
+### Where the OLS text goes (attribution done first)
+
+Instruction census of the OLS text segment (objdump over the raw image):
+
+- 1.93 M instructions; `mov` is 66.2% of the bytes, `lea` 9.8%, `movups`
+  2.8%, `add` 2.8%, branches ~7%.
+- 46% of the whole text is `mov` with an `[rbp +/- disp]` operand (4.54 MB of
+  9.88 MB).
+
+A per-procedure layout dump (`ODINC_DEBUG_FRAME` extended with the locals high
+water mark, cross-referenced with the procedure ranges) splits the rbp traffic:
+
+| rbp mov traffic (OLS) | accesses | bytes |
+|---|---|---|
+| locals, disp8 | 97,857 | 393,654 |
+| locals, disp32 | 147,249 | 1,024,711 |
+| temps, disp8 | 16,824 | 68,140 |
+| temps, disp32 | 436,607 | 3,049,917 |
+
+Two thirds of the rbp bytes are frame temporaries, and 98% of those are beyond
+the disp8 range. That is the shape of the remaining problem: each intermediate
+value gets its own 16-byte-aligned slot, slots are never reused, and every slot
+lives above the locals, so its displacement is disp32.
+
+Why a peephole cannot recover most of it: a slot-value cache over the stream
+(store-to-load forwarding, invalidation on calls/branches/unknown stores)
+recovers only ~152 KB of the 3 MB in a sound model; the values are not
+redundant, they are single-use spills around calls and branches. The same
+conclusion from the per-proc text totals: `get_selector_completion` is 108,699
+bytes against the oracle's 16,284, `resolve_hover_information` 102,236 against
+23,369 - and the first one has an 87,936-byte frame. The SSA backend, which
+does have a register allocator, produces 7,730,414 bytes of text for OLS
+(-22.5%) from the same frontend; the oracle produces 3,446,933.
+
+### Changes
+
+1. **Frame-slot mov peephole** (`src/backend/x64/encoder.odin`,
+   `Peep_State`). The direct emitter records which register holds a frame
+   slot's current value, so `mov [s], rax; mov rax, [s]` drops the load,
+   `mov [s], rax; mov rcx, [s]` becomes `mov [s], rax; mov rcx, rax`, and
+   `mov rax, [s]; mov [s], rax` drops the store. A 32-bit reload of a 64-bit
+   slot becomes `mov r32, r32` (the zero-extension is preserved), and a 64-bit
+   reload of a 32-bit slot is not fused (the upper half is unknown).
+   Safety: the chain is anchored on the byte length, so any instruction the
+   record does not see (calls, branches, SSE moves, all non-mov emission)
+   breaks it; `bind_label` calls `peep_invalidate` because a jump target emits
+   no bytes; a store through a non-rbp base ends the chain (a frame pointer can
+   be in that register); the peephole is enabled only for the direct backend
+   and never spans procedures. Two bugs were caught by `odin test src/ir`
+   while developing it: a dropped 32-bit self-mov (which zero-extends) and
+   keeping the record across a store through a pointer that could alias the
+   slot.
+2. **16-byte call argument staging** (`emit_call`). A string/slice/any/soa
+   argument was copied with two GPR load/store pairs through an address temp
+   (6 instructions); it is now one `movups` load + one `movups` store.
+3. **`emit_copy_rbp_to_rbp`** now uses 16-byte XMM15 blocks and `rep movsb`
+   from 48 bytes, like `emit_copy_bytes`, and `emit_copy_rbp_slots` (defer
+   context save/restore) uses it instead of materializing both addresses.
+4. **`mov_m8_r64`** no longer emits a bare REX prefix when the byte register
+   is al/cl/dl/bl and the base is a low register (18,724 such prefixes in OLS).
+
+### Remaining leads
+
+- Frame-slot reuse: with temps at offsets below 128, essentially all of the
+  3.05 MB of temp disp32 traffic would become disp8. A statement-scoped arena
+  is the obvious scheme, but it is only sound if no temp outlives its
+  statement; the known carriers are `bounds_temps`, `defer_ctx_offs`,
+  `multi_results`, the deferred-call argument temps, and escaping addresses
+  (`&T{...}`, pointers passed to calls). That audit (561 `alloc_temp` sites)
+  is the work item.
+- Register allocation is the structural answer; the SSA backend already gets
+  22.5% on OLS and is the place to push (frame shrinking, more procedures).
+- Jump shortening (every branch is rel32) and identical code folding need a
+  text compaction pass with fixup rebasing.
+
+### Suites
+
+- `odin test src/backend/x64` (with `ODINC_BIN`): 123 tests, all pass (two new
+  peephole tests).
+- `odin test src/ir`: 54 tests, all pass.
+- `tests/e2e.sh` (full): pass (1466 cases, exit 0).
+- hello, bst and OLS binaries run; `ols version` prints `ols version dev`.

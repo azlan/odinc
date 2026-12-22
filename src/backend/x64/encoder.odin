@@ -40,11 +40,134 @@ Xmm :: enum u8 {
 	XMM15 = 15,
 }
 
+// Peep_State is the direct emitter's frame-slot move peephole: it remembers
+// which register holds the current value of a frame slot ([rbp + disp]) so the
+// next access to that slot can be fused with it:
+//
+//   mov [s], rax ; mov rax, [s]   ->  mov [s], rax          (the load is a no-op)
+//   mov [s], rax ; mov rcx, [s]   ->  mov [s], rax ; mov rcx, rax
+//   mov rax, [s] ; mov [s], rax   ->  mov rax, [s]          (the store is a no-op)
+//
+// The chain is anchored on the byte length: `end` is the code length just past
+// the recorded instruction, and the record is only trusted when the current
+// length still equals it - any instruction emitted through a path that does
+// not update the record breaks the chain, which makes the fusion provably
+// local (no call, jump or other instruction can sit between the two movs).
+// Label binds call peep_invalidate explicitly, since they emit no bytes.
+// The peephole is enabled only for the direct backend (SSA emission binds its
+// own labels and does not maintain the record).
+Peep_State :: struct {
+	enabled: bool,
+	valid:   bool,
+	end:     int,
+	slot:    i32,
+	reg:     Reg,
+	// Width of the tracked value: the low `bits` bits of the slot equal the
+	// low bits of `reg` (32 after a 32-bit load/store, 64 after a 64-bit one).
+	bits:    u8,
+}
+
 // Emitter appends x86-64 machine code to a contiguous byte buffer.
 // Label and relocation fixups will live alongside this in the procedure emitter.
 Emitter :: struct {
 	code: [dynamic]u8,
+	peep: Peep_State,
 }
+
+// peep_invalidate ends the fusion chain (a label was bound here, so the code
+// that follows can be entered from elsewhere).
+peep_invalidate :: proc(e: ^Emitter) {
+	e.peep.valid = false
+}
+
+@(private)
+peep_chain_ok :: proc(e: ^Emitter, start: int) -> bool {
+	return e.peep.enabled && e.peep.valid && e.peep.end == start
+}
+
+// peep_load_fuse fuses a load of a frame slot into `dst` with the access to the
+// same slot that immediately precedes it. Returns true when it handled the
+// load. `start` is the code length before the load.
+@(private)
+peep_load_fuse :: proc(e: ^Emitter, dst, base: Reg, disp: i32, wide: bool, start: int) -> bool {
+	bits := u8(32) if !wide else u8(64)
+	if !peep_chain_ok(e, start) || base != .RBP || e.peep.slot != disp || e.peep.bits < bits {
+		return false
+	}
+	if dst == e.peep.reg {
+		if e.peep.bits == bits {
+			// The register already holds the slot's value: the load is a no-op.
+			return true
+		}
+		// A 32-bit load zero-extends; a self-mov does the same (and the
+		// record is dropped: the register no longer holds the full value).
+		mov_r32_r32(e, dst, dst)
+		return true
+	}
+	if e.peep.bits == bits {
+		mov_r64_r64(e, dst, e.peep.reg)
+	} else {
+		mov_r32_r32(e, dst, e.peep.reg)
+	}
+	return true
+}
+
+// peep_after_load records a load that was emitted normally.
+@(private)
+peep_after_load :: proc(e: ^Emitter, dst, base: Reg, disp: i32, wide: bool, start: int) {
+	if base == .RBP {
+		e.peep.valid = true
+		e.peep.slot = disp
+		e.peep.reg = dst
+		e.peep.bits = u8(32) if !wide else u8(64)
+		e.peep.end = len(e.code)
+		return
+	}
+	// A load through another base cannot change a frame slot, but it does
+	// not extend the chain either.
+	if !peep_chain_ok(e, start) || dst == e.peep.reg {
+		e.peep.valid = false
+	} else {
+		e.peep.end = len(e.code)
+	}
+}
+
+// peep_store_fuse reports whether a store of `src` into a frame slot writes
+// back the value the slot already holds (in which case it can be dropped).
+@(private)
+peep_store_fuse :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg, wide: bool, start: int) -> bool {
+	bits := u8(32) if !wide else u8(64)
+	return peep_chain_ok(e, start) && base == .RBP && e.peep.slot == disp &&
+		e.peep.reg == src && e.peep.bits == bits
+}
+
+// peep_after_store records a store that was emitted.
+@(private)
+peep_after_store :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg, wide: bool, start: int) {
+	if base == .RBP {
+		e.peep.valid = true
+		e.peep.slot = disp
+		e.peep.reg = src
+		e.peep.bits = u8(32) if !wide else u8(64)
+		e.peep.end = len(e.code)
+		return
+	}
+	// A store through another base may alias any frame slot (a pointer to
+	// one can be in the base register): end the chain.
+	e.peep.valid = false
+}
+
+// peep_after_reg_write updates the record after a mov between registers.
+@(private)
+peep_after_reg_write :: proc(e: ^Emitter, dst: Reg, start: int) {
+	if !peep_chain_ok(e, start) || dst == e.peep.reg {
+		e.peep.valid = false
+	} else {
+		e.peep.end = len(e.code)
+	}
+}
+
+
 
 emitter_init :: proc(e: ^Emitter, capacity := 256) {
 	e.code = make([dynamic]u8, 0, capacity)
@@ -94,10 +217,27 @@ emit_alu_rr :: proc(e: ^Emitter, opcode: u8, dst, src: Reg, wide: bool) {
 }
 
 mov_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
+	if e.peep.enabled {
+		start := len(e.code)
+		if dst == src {
+			return
+		}
+		emit_alu_rr(e, 0x89, dst, src, true)
+		peep_after_reg_write(e, dst, start)
+		return
+	}
 	emit_alu_rr(e, 0x89, dst, src, true)
 }
 
 mov_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) {
+	// A 32-bit self-mov is not a no-op: it zero-extends. Only the 64-bit form
+	// is dropped.
+	if e.peep.enabled {
+		start := len(e.code)
+		emit_alu_rr(e, 0x89, dst, src, false)
+		peep_after_reg_write(e, dst, start)
+		return
+	}
 	emit_alu_rr(e, 0x89, dst, src, false)
 }
 
@@ -473,11 +613,29 @@ lea_r64_m64_indexed :: proc(e: ^Emitter, dst, base, index: Reg, scale: u8, disp:
 
 // mov r64, [base + disp]
 mov_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	if e.peep.enabled {
+		start := len(e.code)
+		if peep_load_fuse(e, dst, base, disp, true, start) {
+			return
+		}
+		emit_mem_op(e, 0x8B, dst, base, disp, true)
+		peep_after_load(e, dst, base, disp, true, start)
+		return
+	}
 	emit_mem_op(e, 0x8B, dst, base, disp, true)
 }
 
 // mov [base + disp], r64
 mov_m64_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
+	if e.peep.enabled {
+		start := len(e.code)
+		if peep_store_fuse(e, base, disp, src, true, start) {
+			return
+		}
+		emit_mem_op(e, 0x89, src, base, disp, true)
+		peep_after_store(e, base, disp, src, true, start)
+		return
+	}
 	emit_mem_op(e, 0x89, src, base, disp, true)
 }
 
@@ -542,6 +700,15 @@ movsx_r64_m16 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 
 // mov r32, dword [base + disp] (zero-extends into r64)
 mov_r32_m32 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	if e.peep.enabled {
+		start := len(e.code)
+		if peep_load_fuse(e, dst, base, disp, false, start) {
+			return
+		}
+		emit_mem_op(e, 0x8B, dst, base, disp, false)
+		peep_after_load(e, dst, base, disp, false, start)
+		return
+	}
 	emit_mem_op(e, 0x8B, dst, base, disp, false)
 }
 
@@ -565,20 +732,35 @@ mov_m16_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
 
 // mov dword [base + disp], src32
 mov_m32_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
+	if e.peep.enabled {
+		start := len(e.code)
+		if peep_store_fuse(e, base, disp, src, false, start) {
+			return
+		}
+		emit_mem_op(e, 0x89, src, base, disp, false)
+		peep_after_store(e, base, disp, src, false, start)
+		return
+	}
 	emit_mem_op(e, 0x89, src, base, disp, false)
 }
 
-// mov byte [base + disp], src8. REX is always emitted so rsp/rbp/rsi/rdi
-// select their low byte registers instead of ah/ch/dh/bh.
+// mov byte [base + disp], src8. REX is emitted only when it changes the
+// encoding: it is required for rsp/rbp/rsi/rdi (so they select their low byte
+// registers instead of ah/ch/dh/bh) and for the extended registers, but a
+// plain al/cl/dl/bl store needs none.
 mov_m8_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
-	rex := u8(0x40)
-	if (u8(src) & 0x08) != 0 {
-		rex |= 0x04
+	need_rex := (u8(src) & 0x08) != 0 || (u8(base) & 0x08) != 0 || (u8(src) & 0x07) >= 4
+	if need_rex {
+		rex := u8(0x40)
+		if (u8(src) & 0x08) != 0 {
+			rex |= 0x04
+		}
+		if (u8(base) & 0x08) != 0 {
+			rex |= 0x01
+		}
+		append(&e.code, rex)
 	}
-	if (u8(base) & 0x08) != 0 {
-		rex |= 0x01
-	}
-	append(&e.code, rex, 0x88)
+	append(&e.code, 0x88)
 	emit_mem_modrm(e, src, base, disp)
 }
 

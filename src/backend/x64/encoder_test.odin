@@ -293,7 +293,7 @@ test_byte_load_and_store :: proc(t: ^testing.T) {
 	expect_code(t, e.code[:], []u8{
 		0x0F, 0xB6, 0x45, 0xF8,
 		0x41, 0x0F, 0xB6, 0x11,
-		0x40, 0x88, 0x01,
+		0x88, 0x01,
 		0x40, 0x88, 0x7D, 0xF8,
 		0x45, 0x88, 0x08,
 	})
@@ -542,5 +542,74 @@ test_sse_variadic_float_conversions :: proc(t: ^testing.T) {
 		0xF3, 0x45, 0x0F, 0x5A, 0xC1,
 		0xF2, 0x0F, 0x5A, 0xC1,
 		0xF2, 0x45, 0x0F, 0x5A, 0xF9,
+	})
+}
+
+@(test)
+test_mov_peephole_store_load :: proc(t: ^testing.T) {
+	e: Emitter
+	emitter_init(&e, 64)
+	defer emitter_destroy(&e)
+	e.peep.enabled = true
+
+	// Store then reload into the same register: the load is dropped.
+	mov_m64_r64(&e, .RBP, -16, .RAX)
+	mov_r64_m64(&e, .RAX, .RBP, -16)
+	// Store then reload into another register: the load becomes a reg move.
+	mov_m64_r64(&e, .RBP, -24, .RCX)
+	mov_r64_m64(&e, .RDX, .RBP, -24)
+	// Load then store of the same register: the store is dropped.
+	mov_r64_m64(&e, .R9, .RBP, -32)
+	mov_m64_r64(&e, .RBP, -32, .R9)
+	// A self-mov is dropped.
+	mov_r64_r64(&e, .R8, .R8)
+	// A non-mov breaks the chain (emit_rr updates it, but the slot differs):
+	// this load of -24 is not fused.
+	mov_r64_r64(&e, .R10, .R11)
+	mov_r64_m64(&e, .RCX, .RBP, -24)
+	// peep_invalidate (what a label bind does) also ends the chain: the
+	// store starts a new one, but the load right after the label is not
+	// fused with it.
+	mov_m64_r64(&e, .RBP, -40, .RAX)
+	peep_invalidate(&e)
+	mov_r64_m64(&e, .RAX, .RBP, -40)
+	expect_code(t, e.code[:], []u8{
+		0x48, 0x89, 0x45, 0xF0,
+		0x48, 0x89, 0x4D, 0xE8,
+		0x48, 0x89, 0xCA,
+		0x4C, 0x8B, 0x4D, 0xE0,
+		0x4D, 0x89, 0xDA,
+		0x48, 0x8B, 0x4D, 0xE8,
+		0x48, 0x89, 0x45, 0xD8,
+		0x48, 0x8B, 0x45, 0xD8,
+	})
+}
+
+@(test)
+test_mov_peephole_widths_and_aliasing :: proc(t: ^testing.T) {
+	e: Emitter
+	emitter_init(&e, 64)
+	defer emitter_destroy(&e)
+	e.peep.enabled = true
+
+	// A 32-bit reload after a 64-bit store must keep the zero-extension:
+	// it becomes `mov eax, eax`, not nothing.
+	mov_m64_r64(&e, .RBP, -8, .RAX)
+	mov_r32_m32(&e, .RAX, .RBP, -8)
+	// A 64-bit reload after a 32-bit store is not fused (upper half unknown).
+	mov_m32_r64(&e, .RBP, -16, .RCX)
+	mov_r64_m64(&e, .RDX, .RBP, -16)
+	// A store through another base may alias the slot: the chain ends.
+	mov_m64_r64(&e, .RBP, -24, .RSI)
+	mov_m64_r64(&e, .RDI, 0, .R8)
+	mov_r64_m64(&e, .R9, .RBP, -24)
+	expect_code(t, e.code[:], []u8{
+		0x48, 0x89, 0x45, 0xF8,
+		0x89, 0xC0,
+		0x89, 0x4D, 0xF0,
+		0x48, 0x8B, 0x55, 0xF0,
+		0x48, 0x89, 0x75, 0xE8,
+		0x4C, 0x89, 0x07,
+		0x4C, 0x8B, 0x4D, 0xE8,
 	})
 }
