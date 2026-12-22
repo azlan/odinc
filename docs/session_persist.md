@@ -108,8 +108,9 @@ Restore is all-or-nothing. `session_persist_import` checks, in order:
    emission-replay memo instead of being recomputed);
 3. type-table raw fingerprint: the stored table bytes are hashed and
    compared with the header's raw type-table hash before the identity
-   import; the stored normalized fingerprint was computed from those same
-   bytes at save, so equality means byte-identical table state;
+   import, so only the exact bytes the save wrote are imported (the second
+   header identity at offset 68 used to hold a normalized re-export hash
+   that nothing compared; it now duplicates the raw hash - M8.230);
 4. program shape (proc/global/type counts).
 
 Only then does the driver apply the current edit (`incremental_apply_body_edits`,
@@ -254,7 +255,9 @@ section 6's unit test asserts, so no version bump is needed).
    fingerprint is reused - but the expensive normalization (identity import
    into a scratch table + re-export, ~151 M instructions) ran before the
    check and its result was discarded. Now it only runs when the raw bytes
-   changed.
+   changed. (The normalization was later dropped entirely as unused - M8.230 -
+   and the table export itself is skipped when the table is unchanged -
+   M8.229.)
 3. **Every procedure was hashed twice per request.** The emission entry's
    save and the session identity block need the same per-procedure
    checked-content hashes, but each save built its own memo. One memo now
