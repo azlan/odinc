@@ -133,6 +133,14 @@ like a pruned session's unmapped procedures). A later edit of the added
 procedure re-checks it afresh; if it becomes reachable, the recheck cannot
 resolve it and the build falls back.
 
+An added import of an already-loaded package (M8.234) needs no format change
+either: the flattened AST gains no declarations, so the payload and the
+program shape are the entry's own; only the main skeleton hash moves, and a
+daemon that serves the edit saves the entry with the new skeleton, so the next
+process resumes from it. The daemon-side alias registration lives in the
+rewriting context, which is not persisted: a fresh process rebuilds it from
+the source's import list during the load.
+
 ## 4. Type-table identity import
 
 Checked trees store type IDs from the table they were checked against, so

@@ -14,6 +14,7 @@ medians, private caches, `-show-timings`).
 | one-proc code edit, daemon | 38-46 ms (file/dir entries) |
 | one-proc code edit, fresh process | 496 ms |
 | add/remove a plain proc, daemon | ~100 ms OLS (was a full rebuild, M8.231) |
+| add an import alias for a loaded package, daemon | ~39 ms bst, 89 ms OLS (was a full rebuild, M8.234) |
 | cold build | ~1.1 s (was ~1.4-1.9) |
 | session import | 236 ms (was 595) |
 | link | 16 ms fresh / 2 ms daemon-patched |
@@ -280,6 +281,8 @@ emission replay.
   byte-identical to a full build.
 - **Import addition**: the new package must be loaded, flattened and
   rewritten into the session's package tables; the daemon has no loader.
+  An import whose package is *already* loaded is served since M8.234
+  (below); a genuinely new package still falls back.
 - **Global addition**: globals are emitted unconditionally, so the data
   layout (and the emission cache identity) change; a resumed global would
   have to be placed exactly where a full build places it.
@@ -303,6 +306,111 @@ emission replay.
 - Unit: `src/sema` and `src/driver` suites.
 - `tools/incr_stream.py` (hello, bst, the table above) and the OLS stream.
 - Full e2e suite.
+
+## M8.234 (tentative) - import additions: a new alias for an already-loaded package resumes
+
+Status: implemented for main-file import additions whose package is already
+part of the session's load. An import of a package the program has not loaded
+still falls back: the daemon has no loader.
+
+### The gap
+
+A main-file import addition changes the import count, so `counts_equal` in
+`incremental_apply_body_edits` rejected it (M8.231's table). But when the
+package is already loaded, the flattened AST does not change at all: the
+loader merges a package's files exactly once and a second import only adds an
+alias. The checked program is then unchanged, and the request could be a pure
+emission replay. Two things blocked it: the main file's rewrite happens before
+the edit is applied and resolves `alias.name` selectors through the retained
+alias tables (the new alias is not there yet), and the edit path had no way to
+accept an import count change.
+
+### Design
+
+- **Plan before the rewrite** (`incremental_plan_added_import`): exactly one
+  import added, every other import identical and in order, the effective alias
+  (explicit, or the path's last segment, exactly as the loader derives it) new
+  to the file, and the imported package matched among the loaded packages. The
+  daemon cannot resolve collections, so the package is identified by the
+  import path's relative part (after the collection prefix) being a whole
+  suffix of the resolved package path - unique, or no plan. The alias tables
+  must not already map the alias to a different package.
+- **Register the alias** (`incremental_register_import_alias`): the alias is
+  written into the rewriting context the rewrite reads (the main package's
+  alias map, the main file's per-file alias table, the context's own map). The
+  daemon exits on any later rejection of the request, so a registration can
+  never leak into another request's rewrite.
+- **Splice after the body hashes** (`incremental_try_added_import`): the import
+  is inserted into the session's flattened import list at its position (the
+  main file's imports are its prefix), the main-file counts and both skeleton
+  hashes are recomputed, and the ordinary body-edit path continues - so a body
+  edit of the same request that uses the alias goes through the normal
+  re-check.
+- **Alias confinement** (`incremental_import_alias_confined`): the alias may
+  appear as an identifier only in the import itself and inside top-level
+  procedure bodies. Adding an import changes how every `alias.x` selector in
+  the file resolves; an unchanged body rewrites to the same AST it was checked
+  from (its checked tree stays valid), and a changed body is re-checked - but a
+  mention in a constant, global, type, signature or default would keep its old
+  checked tree while a fresh build resolved it against the new alias. Files
+  with nested procedures are refused (their bodies overlap the enclosing
+  one's without being re-checked with it).
+- **Anything else falls back**: a package outside the load, `_`/`.` imports,
+  an alias already used by the file, removals, reorderings, several added
+  imports, a simultaneous edit of other declarations, unparseable text, or a
+  failed re-check.
+
+### Measurements
+
+`tools/incr_stream.py` (a new `import_alias_use` step: add `import s
+"core:fmt"` and use `s.println` in a body), 5 repeats, medians, two binaries
+(this tree and the main checkout at its base commit):
+
+| step | hello before | hello after | bst before | bst after |
+| --- | ---: | ---: | ---: | ---: |
+| import_alias_use | 302.0 | **38.8** | 299.7 | **39.4** |
+| import_add (new symbol used) | 339.0 | 342.0 | 338.2 | 337.7 |
+| add_dead_proc | 41.9 | 41.3 | 42.5 | 41.6 |
+
+`import_add` is unchanged: it also *uses* a symbol the program does not
+contain (`strings.to_upper`), so the re-check cannot resolve it and the build
+falls back - the import half alone is no longer the blocker there.
+
+OLS (`src/main.odin` edits, private cache per round, 5 rounds, medians of the
+`-show-timings` total; seed, add an import alias, body edit, signature edit,
+global addition):
+
+| step | before ms | after ms |
+| --- | ---: | ---: |
+| seed (cold build) | 1048.8 | 1047.5 |
+| add import alias | 1096.2 | **89.4** |
+| body edit | 106.8 | 74.9 |
+| signature edit | 1111.3 | 1107.0 |
+| add global | 1081.9 | 1080.6 |
+
+The served OLS import request is ~89 ms: the main-file parse and rewrite, the
+alias scan, the import splice and the emission identity replay.
+
+### Verification
+
+- Unit (`src/driver`): `test_added_import_plan` (one added import for a loaded
+  package accepts; unloaded package, duplicate alias, two additions and a
+  removal refuse; the registration writes all three tables),
+  `test_import_alias_confined` (a body mention passes; a global, a signature
+  and a nested procedure refuse), `test_import_path_matches_package` (whole
+  suffix segments only, relative imports not modelled).
+- E2E: `incremental_added_import_resumes` - an added unused import is served
+  by the daemon (no `sema` line) and the binary matches a same-cache
+  reference byte for byte; a new alias used by a re-checked body is served and
+  matches; an import of a package outside the load falls back and builds the
+  right program; an erroneous edit still fails with the checker's diagnostic.
+  The reference uses the cache feature set with the daemon off instead of
+  `ODINC_NO_CACHE=1` because a no-cache build of a program with imports
+  differs by layout alone (pre-existing).
+- A served import keeps the session entry usable: a following edit after the
+  daemon is gone resumes from disk (`session resume`, no `sema`).
+- Full e2e suite (1509 cases, including the whole incremental section) and the
+  `src/driver` / `src/sema` unit suites pass.
 
 ## Guards for every step
 
