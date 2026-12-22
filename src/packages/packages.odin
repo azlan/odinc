@@ -115,6 +115,11 @@ Parse_Pool :: struct {
 	prep_jobs:     [dynamic]Prep_Task,
 	prep_next:     int,
 	prep_done:     int,
+	// want_code_id asks the parse workers to compute each file's
+	// comment-insensitive token identity. Only the persistent caches consume
+	// it (through Manifest_Paths), so it stays off when no manifest is
+	// requested - the hashing is per-token work over the whole program.
+	want_code_id:  bool,
 }
 
 @(private)
@@ -724,6 +729,7 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	ctx.by_path[main_abs] = 0
 
 	pool: Parse_Pool
+	pool.want_code_id = ctx.manifest != nil
 	pthread_mutex_init(rawptr(&pool.mutex_storage), nil)
 	pthread_cond_init(rawptr(&pool.cond_storage), nil)
 	ctx.parse_pool = &pool
@@ -822,8 +828,9 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 			task := pool.jobs[pool.next_job]
 			pool.next_job += 1
 			pkgs := pool.packages
+			want_code_id := pool.want_code_id
 			pthread_mutex_unlock(rawptr(&pool.mutex_storage))
-			parse_pending_file(&pkgs[task.pkg_index], task.file_index)
+			parse_pending_file(&pkgs[task.pkg_index], task.file_index, want_code_id)
 			continue
 		}
 		pool.done = true
@@ -2575,7 +2582,7 @@ nested_seed_for_path :: proc(path: string, file_index: int) -> int {
 // on-demand parsing (see src/parser2/lazy.odin).
 lazy_bodies_enabled: bool
 
-parse_pending_file :: proc(pkg: ^Package, fi: int) {
+parse_pending_file :: proc(pkg: ^Package, fi: int, want_code_id: bool = true) {
 	pf := &pkg.pending[fi]
 	loc := pf.loc
 	src: source.File
@@ -2591,10 +2598,12 @@ parse_pending_file :: proc(pkg: ^Package, fi: int) {
 	l2tokens := lexer2.lex_all(&src, &pf.diags)
 	pf.lex_ok = len(pf.diags.items) == 0
 	if pf.lex_ok {
-		code_fp := fingerprint_new()
-		code_identity_tokens(&code_fp, l2tokens)
-		pf.code_id = code_fp
-		pf.code_id_ok = true
+		if want_code_id {
+			code_fp := fingerprint_new()
+			code_identity_tokens(&code_fp, l2tokens)
+			pf.code_id = code_fp
+			pf.code_id_ok = true
+		}
 		p2file^, p2ok = parser2.parse_official(&src, l2tokens, &pf.diags, lazy_bodies_enabled)
 	}
 	if p2ok && lazy_bodies_enabled && len(p2file.lazy_bodies) > 0 {
@@ -2662,8 +2671,9 @@ parse_pool_worker_entry :: proc "c" (arg: rawptr) -> rawptr {
 		task := pool.jobs[pool.next_job]
 		pool.next_job += 1
 		pkgs := pool.packages
+		want_code_id := pool.want_code_id
 		pthread_mutex_unlock(rawptr(&pool.mutex_storage))
-		parse_pending_file(&pkgs[task.pkg_index], task.file_index)
+		parse_pending_file(&pkgs[task.pkg_index], task.file_index, want_code_id)
 	}
 	return nil
 }
