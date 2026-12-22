@@ -19549,6 +19549,22 @@ main :: proc() -> int {
 	return 42
 }'
 
+# The same in-place shortcut also served the ordering comparisons; a signed
+# big-endian local read as its byte-swapped image compared positive, so
+# `i64be(-2^63+1) < 0` was false (core:math/big's integer set never terminated).
+build_and_run endian_local_compare_ordering 42 'package main
+main :: proc() -> int {
+	a := i64be(-9223372036854775807)
+	if !(a < 0) { return 1 }
+	if a > 0 { return 2 }
+	if !(a <= 0) { return 3 }
+	c := i64be(-2)
+	if !(c < 0) { return 5 }
+	b := u64be(1)
+	if !(b < 0x100) { return 4 }
+	return 42
+}'
+
 build_and_run cbor_generic_bitset_underlying 3 'package main
 check :: proc($Backing: typeid) -> int {
 	Flag :: enum { First = 0, Second = 9, Last = 12 }
