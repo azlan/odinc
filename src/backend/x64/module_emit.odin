@@ -1783,6 +1783,9 @@ Jump_Relax :: struct {
 	kind:    Jump_Kind,
 	cond:    Condition,
 	short:   bool,
+	// The branch targets the instruction right after it: it is removed
+	// entirely (the fall-through goes there anyway).
+	removed: bool,
 }
 
 // Pos_Map translates an offset in a procedure's pre-relaxation layout to the
@@ -1816,6 +1819,12 @@ pos_map_build :: proc(shapes: []Jump_Relax, cuts: ^[dynamic]int, removed: ^[dyna
 	resize(removed, 0)
 	total := 0
 	for s in shapes {
+		if s.removed {
+			total += s.old_len
+			append(cuts, s.start)
+			append(removed, total)
+			continue
+		}
 		if !s.short {
 			continue
 		}
@@ -1846,6 +1855,10 @@ relax_and_patch_jumps :: proc(m: ^Module_Builder, pb: ^Proc_Builder, proc_start:
 				target = label.offset,
 				kind = fix.kind,
 				cond = fix.cond,
+				// A branch to the very next instruction: nothing between the
+				// branch and its target can move, so this stays true through
+				// every other shortening.
+				removed = label.offset == fix.disp_offset + 4,
 			}
 		}
 
@@ -1857,7 +1870,7 @@ relax_and_patch_jumps :: proc(m: ^Module_Builder, pb: ^Proc_Builder, proc_start:
 			changed = false
 			probe := pos_map_build(shapes, &cuts, &removed)
 			for &s in shapes {
-				if s.short {
+				if s.short || s.removed {
 					continue
 				}
 				// Displacement if this branch took its rel8 form. The probe
@@ -1885,6 +1898,14 @@ relax_and_patch_jumps :: proc(m: ^Module_Builder, pb: ^Proc_Builder, proc_start:
 			buf := make([]u8, new_span, context.temp_allocator)
 			si, di := 0, 0
 			for s in shapes {
+				if s.removed {
+					n := s.start - proc_start - si
+					copy(buf[di:di + n], src[si:si + n])
+					si += n
+					di += n
+					si += s.old_len
+					continue
+				}
 				if !s.short {
 					continue
 				}
@@ -1905,6 +1926,9 @@ relax_and_patch_jumps :: proc(m: ^Module_Builder, pb: ^Proc_Builder, proc_start:
 
 		// Patch every branch. The decision is final: assert the fixpoint.
 		for s in shapes {
+			if s.removed {
+				continue
+			}
 			ns := pos_map_pos(pm, s.start)
 			nt := pos_map_pos(pm, s.target)
 			// Displacement the rel8 form would have in the final layout.
@@ -2038,7 +2062,9 @@ emit_epilogue :: proc(p: ^Proc_Builder) {
 		if p.arena_enabled {
 			mov_r64_m64(&p.m.e, .R15, .RBP, -8)
 		}
-		mov_r64_r64(&p.m.e, .RSP, .RBP)
+		leave(&p.m.e)
+		ret(&p.m.e)
+		return
 	}
 	pop_r64(&p.m.e, .RBP)
 	ret(&p.m.e)
@@ -2649,6 +2675,15 @@ emit_xgetbv_call :: proc(p: ^Proc_Builder, stage_offsets: []int, ret_off: int) -
 	return ret_off
 }
 
+// push_pair_ok reports whether a 2-word argument can be staged with two
+// pushes: both words in general-purpose registers and no floating word.
+@(private)
+push_pair_ok :: proc(loc: Arg_Location) -> bool {
+	return loc.kind == .Register && !loc.float_reg && loc.words == 2 &&
+		!loc.word_is_float[0] && !loc.word_is_float[1] &&
+		loc.word_reg[0] >= 0 && loc.word_reg[1] >= 0
+}
+
 // expr_contains_alloca reports whether evaluating `e` can move RSP without
 // restoring it (an inline #alloca): such a call must not stage arguments on
 // the machine stack (the pops would read below the alloca'd block).
@@ -2918,6 +2953,18 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			cvtss2sd_xmm_xmm(e, .XMM0, .XMM0)
 			movsd_m64_xmm(e, .RBP, -i32(temp), .XMM0)
 		} else if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .Soa_Pointer {
+			if push_stage && push_pair_ok(layout.locations[i]) {
+				// RAX addresses the 16-byte header {ptr, len}: push it
+				// straight from memory (len first, so the pops deliver ptr
+				// then len to their registers).
+				push_m64(e, .RAX, 8)
+				push_m64(e, .RAX, 0)
+				p.stack_depth += 16
+				pushed_arg[i] = true
+				append(&pushed_regs, ARG_REGS[layout.locations[i].word_reg[1]])
+				append(&pushed_regs, ARG_REGS[layout.locations[i].word_reg[0]])
+				continue
+			}
 			temp := alloc_temp(p, 16)
 			stage_offsets[i] = temp
 			// RAX addresses the 16-byte header: copy it with one XMM pair
@@ -2925,6 +2972,14 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			movups_xmm_m128(e, .XMM15, .RAX, 0)
 			movups_m128_xmm(e, .RBP, -i32(temp), .XMM15)
 		} else if arg_kind == .I128 || arg_kind == .U128 || bitset_is_pair(tt, arg.type) {
+			if push_stage && push_pair_ok(layout.locations[i]) {
+				push_reg(p, .RDX)
+				push_reg(p, .RAX)
+				pushed_arg[i] = true
+				append(&pushed_regs, ARG_REGS[layout.locations[i].word_reg[1]])
+				append(&pushed_regs, ARG_REGS[layout.locations[i].word_reg[0]])
+				continue
+			}
 			temp := alloc_temp(p, 16)
 			stage_offsets[i] = temp
 			mov_m64_r64(e, .RBP, -i32(temp), .RAX)
@@ -3593,8 +3648,9 @@ emit_bounds_fail_index_stub :: proc(p: ^Proc_Builder) {
 	e := &p.m.e
 	file, line, col, v0, v1, _ := ensure_bounds_temps(p)
 	// The check site may have pushed scratch values: the failure path never
-	// returns, so the stack can simply be re-aligned before the call.
-	and_rsp_imm32(e, 0xFFFF_FFF0)
+	// returns, so RSP can simply be reset to the (16-byte aligned) frame
+	// pointer before the call.
+	mov_r64_r64(e, .RSP, .RBP)
 	zero_bounds_location(p)
 	arg_types := [5]types.ID{types.STRING, types.I32, types.I32, types.INT, types.INT}
 	arg_temps := [5]int{file, line, col, v0, v1}
@@ -3750,7 +3806,7 @@ emit_bounds_fail_slice :: proc(p: ^Proc_Builder, lo_temp, hi_temp, len_temp: int
 emit_bounds_fail_slice_stub :: proc(p: ^Proc_Builder) {
 	e := &p.m.e
 	file, line, col, v0, v1, v2 := ensure_bounds_temps(p)
-	and_rsp_imm32(e, 0xFFFF_FFF0)
+	mov_r64_r64(e, .RSP, .RBP)
 	zero_bounds_location(p)
 	arg_types := [6]types.ID{types.STRING, types.I32, types.I32, types.INT, types.INT, types.INT}
 	arg_temps := [6]int{file, line, col, v0, v1, v2}
