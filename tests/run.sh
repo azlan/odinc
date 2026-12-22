@@ -35,7 +35,7 @@ mkdir -p "$TMP/logs"
 # Unit packages, the native spike, and e2e all only read the built compiler and
 # their own temporary directories, so run them concurrently.
 echo "== unit tests =="
-packages=(src/backend/x64 src/backend/llvm src/object/elf src/linker src/lexer2 src/parser2 src/sema src/ir src/types src/driver)
+packages=(src/backend/x64 src/backend/llvm src/object/elf src/linker src/lexer2 src/parser2 src/packages src/sema src/ir src/types src/driver)
 unit_pids=()
 unit_logs=()
 for pkg in "${packages[@]}"; do

@@ -1288,6 +1288,41 @@ collection_root :: proc(ctx: ^Load_Context) -> (string, bool) {
 	return "", false
 }
 
+// The runtime, intrinsics and builtin packages moved from the 'core' to the
+// 'base' collection. The official compiler keeps accepting the old 'core:'
+// spelling and warns; its match is a prefix match on the path after the
+// collection, so 'core:runtime/foo' is rewritten too.
+@(private)
+deprecated_core_collection_alias :: proc(collection_name, file_str: string) -> (alias: string, deprecated: bool) {
+	if collection_name != "core" {
+		return "", false
+	}
+	if strings.has_prefix(file_str, "runtime") || strings.has_prefix(file_str, "intrinsics") || strings.has_prefix(file_str, "builtin") {
+		return "base", true
+	}
+	return "", false
+}
+
+// vet_deprecated mirrors the official `-vet` flag for the one vet check the
+// package loader owns: the deprecated core: spelling becomes an error instead
+// of a warning. odinc does not model the other vet diagnostics.
+@(private)
+vet_deprecated := false
+
+set_vet_deprecated :: proc(active: bool) {
+	vet_deprecated = active
+}
+
+@(private)
+add_warning_at_loc :: proc(ctx: ^Load_Context, loc: ^File_Loc, pos: int, format: string, args: ..any) {
+	if loc == nil {
+		diag.add_warning(ctx.diags, pos, format, ..args)
+		return
+	}
+	line, col := loc_position(loc, pos)
+	diag.add_warning_at(ctx.diags, loc.path, line, col, format, ..args)
+}
+
 @(private)
 resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_dir, import_path: string, pos: int) -> (Resolved_Target, bool) {
 	if import_path == "" {
@@ -1299,6 +1334,17 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 	if i := strings.index_byte(import_path, ':'); i > 0 {
 		name := import_path[:i]
 		rest := import_path[i + 1:]
+		if alias, deprecated := deprecated_core_collection_alias(name, rest); deprecated {
+			if vet_deprecated {
+				add_at_loc(ctx, parent_loc, pos, "import \"core:%s\" has been deprecated in favour of \"base:%s\"", rest, rest)
+				// Keep resolving (the package is loaded under its new name),
+				// but the program fails like the official compiler does.
+				ctx.ok = false
+			} else {
+				add_warning_at_loc(ctx, parent_loc, pos, "import \"core:%s\" has been deprecated in favour of \"base:%s\"", rest, rest)
+			}
+			name = alias
+		}
 		if dir, ok := sandbox.collection_path(name); ok {
 			joined, jerr := os.join_path({dir, rest}, context.allocator)
 			if jerr != nil {

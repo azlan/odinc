@@ -18,6 +18,11 @@ append_fast :: #force_inline proc(arr: ^[dynamic]$T, v: T) #no_bounds_check {
 	}
 }
 
+Severity :: enum {
+	Error,
+	Warning,
+}
+
 Item :: struct {
 	pos: int,
 	// Optional second source position, rendered by the driver as a follow-up
@@ -29,6 +34,8 @@ Item :: struct {
 	line: int,
 	col: int,
 	message: string,
+	// Zero value is Error: existing diagnostics are errors unless marked.
+	severity: Severity,
 }
 
 List :: struct {
@@ -86,6 +93,22 @@ add_at :: proc(list: ^List, file: string, line, col: int, format: string, args: 
 		col = col,
 		message = fmt.aprintf(format, ..args),
 	})
+}
+
+// add_warning marks its diagnostic as a warning: the driver prints it but it
+// does not fail the compilation.
+add_warning :: proc(list: ^List, pos: int, format: string, args: ..any) {
+	add(list, pos, format, ..args)
+	if len(list.items) > 0 {
+		list.items[len(list.items) - 1].severity = .Warning
+	}
+}
+
+add_warning_at :: proc(list: ^List, file: string, line, col: int, format: string, args: ..any) {
+	add_at(list, file, line, col, format, ..args)
+	if len(list.items) > 0 {
+		list.items[len(list.items) - 1].severity = .Warning
+	}
 }
 
 destroy :: proc(list: ^List) {

@@ -301,18 +301,43 @@ synth_testing_runner_call :: proc(file: ^ast.File, pkg_name: string, tests: []st
 }
 
 @(private)
+report_diagnostic :: proc(file: ^src.File, item: diag.Item) {
+	label := "error"
+	if item.severity == .Warning {
+		label = "warning"
+	}
+	if item.file != "" {
+		fmt.eprintfln("%s:%d:%d: %s: %s", item.file, item.line, item.col, label, item.message)
+	} else {
+		line, col := src.location(file, item.pos)
+		if item.note_pos > 0 {
+			nline, ncol := src.location(file, item.note_pos)
+			fmt.eprintfln("%s:%d:%d: %s: %s\n\tat %s(%d:%d)", file.path, line, col, label, item.message, file.path, nline, ncol)
+		} else {
+			fmt.eprintfln("%s:%d:%d: %s: %s", file.path, line, col, label, item.message)
+		}
+	}
+}
+
+@(private)
 report_diagnostics :: proc(file: ^src.File, diags: ^diag.List) {
 	for item in diags.items {
-		if item.file != "" {
-			fmt.eprintfln("%s:%d:%d: error: %s", item.file, item.line, item.col, item.message)
-		} else {
-			line, col := src.location(file, item.pos)
-			if item.note_pos > 0 {
-				nline, ncol := src.location(file, item.note_pos)
-				fmt.eprintfln("%s:%d:%d: error: %s\n\tat %s(%d:%d)", file.path, line, col, item.message, file.path, nline, ncol)
-			} else {
-				fmt.eprintfln("%s:%d:%d: error: %s", file.path, line, col, item.message)
-			}
+		// Warnings are reported once, right after package loading (see
+		// report_warnings); a later failure must not print them again.
+		if item.severity == .Warning {
+			continue
+		}
+		report_diagnostic(file, item)
+	}
+}
+
+// report_warnings prints the warning diagnostics of a load and leaves the
+// errors in place for the normal failure reporting.
+@(private)
+report_warnings :: proc(file: ^src.File, diags: ^diag.List) {
+	for item in diags.items {
+		if item.severity == .Warning {
+			report_diagnostic(file, item)
 		}
 	}
 }
@@ -782,6 +807,7 @@ check_file_attempt :: proc(src_path: string, entry: ^Entry, ast_file: ^ast.File,
 		fp_ptr = &imports_fp
 	}
 	loaded, loaded_ok := packages.load_program(src_path, ast_file, diags, show_timings, packages.Fingerprint_Precheck{}, packages.Fingerprint{}, fp_ptr, nil, nil, pruner, file.text, entry.asts[1:])
+	report_warnings(file, diags)
 	if !loaded_ok {
 		return .Failed
 	}
@@ -1489,6 +1515,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 	defer interface_pruner_destroy(&pruner_state)
 	t_load0 := time.tick_now()
 	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, precheck, cc.seed_fp, fp_ptr, manifest_ptr, rewrite_out, pruner, text, entry.asts[1:], main_alias)
+	report_warnings(file, &diags)
 	if manifest_ptr != nil && loaded_ok {
 		// #load targets are baked into the image but are not source files:
 		// register them in the manifest so cache validation and the daemon

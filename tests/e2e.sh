@@ -11061,6 +11061,52 @@ else
 	fail=$((fail + 1))
 fi
 
+# runtime/intrinsics/builtin moved from 'core' to 'base': the old spelling is
+# still accepted with the official deprecation warning (an error under -vet).
+ROOT_TEST_DIR="$TMP/collection_alias_root"
+mkdir -p "$ROOT_TEST_DIR/root/base/runtime" "$ROOT_TEST_DIR/root/core"
+cat > "$ROOT_TEST_DIR/root/base/runtime/runtime.odin" <<'EOF'
+package runtime
+answer :: proc() -> int { return 42 }
+EOF
+cat > "$ROOT_TEST_DIR/main.odin" <<'EOF'
+package main
+import "core:runtime"
+main :: proc() -> int {
+	if runtime.answer() != 42 { return 1 }
+	return 42
+}
+EOF
+if ODIN_ROOT="$ROOT_TEST_DIR/root" odinc_bin build "$ROOT_TEST_DIR/main.odin" -o "$ROOT_TEST_DIR/prog" 2>"$ROOT_TEST_DIR/build.err"; then
+	if "$ROOT_TEST_DIR/prog"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 42 ]]; then
+		echo "FAIL collection_alias_import: expected exit 42, got $got" >&2
+		fail=$((fail + 1))
+	elif ! grep -q 'import "core:runtime" has been deprecated in favour of "base:runtime"' "$ROOT_TEST_DIR/build.err"; then
+		echo "FAIL collection_alias_import: missing deprecation warning" >&2
+		cat "$ROOT_TEST_DIR/build.err" >&2
+		fail=$((fail + 1))
+	else
+		echo "ok   collection_alias_import (exit 42, warned)"
+		pass=$((pass + 1))
+	fi
+else
+	echo "FAIL collection_alias_import: compile failed" >&2
+	cat "$ROOT_TEST_DIR/build.err" >&2
+	fail=$((fail + 1))
+fi
+if ODIN_ROOT="$ROOT_TEST_DIR/root" odinc_bin build "$ROOT_TEST_DIR/main.odin" -vet -o "$ROOT_TEST_DIR/prog_vet" 2>"$ROOT_TEST_DIR/vet.err"; then
+	echo "FAIL collection_alias_import_vet: expected compile failure" >&2
+	fail=$((fail + 1))
+elif grep -q 'error: import "core:runtime" has been deprecated' "$ROOT_TEST_DIR/vet.err"; then
+	echo "ok   collection_alias_import_vet (rejected)"
+	pass=$((pass + 1))
+else
+	echo "FAIL collection_alias_import_vet: missing deprecation error" >&2
+	cat "$ROOT_TEST_DIR/vet.err" >&2
+	fail=$((fail + 1))
+fi
+
 build_and_run default_parameters 42 'package main
 greet :: proc(sep := " ", n: int = 40) -> int {
 	if sep != " " { return 100 }

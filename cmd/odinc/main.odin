@@ -7,6 +7,7 @@ import "core:sys/linux"
 import "../../src/driver"
 import ir "../../src/ir"
 import "core:strings"
+import "../../src/packages"
 import "../../src/sandbox"
 import "../../src/spike"
 import x64 "../../src/backend/x64"
@@ -95,16 +96,21 @@ apply_int_div_zero_arg :: proc(arg: string) -> bool {
 }
 
 // apply_noop_arg accepts official CLI flags that do not change what odinc
-// produces: vet/style diagnostics it does not model, the unused-defineables
+// produces: style diagnostics it does not model, the unused-defineables
 // warning (odinc never warns about them), microarchitecture selection (odinc
 // targets the host x86-64 baseline), and -use-separate-modules (odinc always
 // compiles one program whose non-exported symbols stay private to each module;
 // see docs/shared_library_output.md). -no-bounds-check is functional (every
 // procedure is marked #no_bounds_check); -debug and -o:<level> are accepted
 // and ignored (odinc emits no debug info and has no optimization levels).
+// -vet is no-op except for the deprecated core: import spelling, the one vet
+// check the package loader models (it becomes an error like the official).
 apply_noop_arg :: proc(arg: string) -> bool {
 	switch arg {
-	case "-vet", "-strict-style", "-ignore-unused-defineables", "-use-separate-modules", "-debug":
+	case "-vet":
+		packages.set_vet_deprecated(true)
+		return true
+	case "-strict-style", "-ignore-unused-defineables", "-use-separate-modules", "-debug":
 		return true
 	case "-no-rpath":
 		driver.set_no_rpath(true)
