@@ -43985,6 +43985,16 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 				bin.left = lhs
 				bin.right = rhs
 				bin.type = value_type
+				// The binary checker converts the right operand to the
+				// left's type; this hand-built binary must do the same. An
+				// untyped integer literal keeps its default one-word type
+				// otherwise, and the backends' 128-bit pair forms then read
+				// only its low word (or a stale high register).
+				if types.is_integer(&c.program.types, value_type) && bin.right.type == types.INT {
+					if !coerce_expr(c, bin.right, value_type) {
+						return nil, false
+					}
+				}
 				final_rhs = bin
 				}
 			}

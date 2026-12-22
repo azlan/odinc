@@ -9135,6 +9135,32 @@ main :: proc() -> int {
 build_and_run pair_extension_narrow 42 "$PAIR_EXT_NARROW"
 build_and_run_ssa pair_extension_narrow 42 "$PAIR_EXT_NARROW"
 
+# A compound assignment to a 128-bit map element keeps the constant's high
+# word: the hand-built binary in sema left an untyped literal at its default
+# one-word type, so both backends lost the high half.
+MAP128_COMPOUND :: 'package main
+main :: proc() -> int {
+	m := map[int]u128{1 = 0x80000000000000000000000000000000}
+	m[1] -= 5
+	if u64(m[1] >> 64) != 0x7fffffffffffffff { return 1 }
+	if u64(m[1]) != 0xfffffffffffffffb { return 2 }
+	m[1] = 0x80000000000000000000000000000000
+	m[1] -= 0xe020009b8af41acd7f14859686bf6031
+	if u64(m[1] >> 64) != 0x9fdfff64750be532 { return 3 }
+	if u64(m[1]) != 0x80eb7a6979409fcf { return 4 }
+	n := map[int]u128{2 = 0x10000000000000000}
+	n[2] += 0x20000000000000003
+	if u64(n[2] >> 64) != 3 { return 5 }
+	if u64(n[2]) != 3 { return 6 }
+	s := map[int]i128{0 = -1}
+	s[0] -= 2
+	if u64(s[0]) != 0xfffffffffffffffd { return 7 }
+	if u64(s[0] >> 64) != 0xffffffffffffffff { return 8 }
+	return 42
+}'
+build_and_run map_128_compound 42 "$MAP128_COMPOUND"
+build_and_run_ssa map_128_compound 42 "$MAP128_COMPOUND"
+
 build_and_run bit_set_named_alias_compare 42 'package main
 Wide :: bit_set[0..<128]
 S :: struct { set: Wide }
