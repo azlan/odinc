@@ -1,5 +1,127 @@
 # Binary size
 
+## M8.201 (tentative) - direct backend: recyclable disp8 temp arena, shared failure stubs
+
+Round 3 of the hello-world size work (`fmt.println("hi")`), now on the DEFAULT
+(direct) backend: direct x86-64 emitter `src/backend/x64/module_emit.odin` plus
+`encoder.odin`. Baseline in this worktree at main a01b888a, `ODINC_NO_CACHE=1`:
+executable **670,080** bytes (text 591,736 / rodata 27,473 / data 45,856); the
+reference compiler builds the same program at 443,608 and the SSA backend at
+483,872 (M8.198).
+
+### Attribution
+
+The direct text census (objdump over the image) put `mov` at 63.5% of the text
+(372,456 bytes of 586,879); of that, `[rbp +/- disp]` traffic was ~370 KB, and
+two thirds of the rbp moves were frame temporaries, 98% of them disp32. Every
+expression temporary got its own slot from a bump allocator
+(`alloc_temp`/`frame_used`), slots were never reused, and the frame size is
+only patched into the prologue after the body is emitted - so temps always sat
+above the locals and their displacements were almost always disp32.
+
+The same census showed 1,306 out-of-line failure tails (each `ud2`-terminated:
+bounds checks, panics), each repeating its own argument setup: 186 KB of
+error-path text in total. And every bounds-check argument or one-word call
+argument was staged through a frame slot (`mov [temp], rax` ... `mov rdi,
+[temp]`).
+
+### Changes
+
+All are direct-backend only; the SSA backend is untouched (it shares the
+encoder, so its tests run too).
+
+1. **Recyclable temp arena** (`alloc_temp`, `emit_stmt`). Temps allocated while
+   a statement is being emitted come from a 256-byte window right above the
+   pre-body frame, addressed through R15: `R15 = rbp - arena_top - 128`, so a
+   slot at level k (`rbp - arena_top - k`) encodes `disp = 128 - k`, a disp8
+   for the whole window. R15 is callee-saved; the caller's value is kept in a
+   reserved frame slot at `[rbp-8]` (a slot, not a push, so a dynamic `#alloca`
+   stack cannot disturb it) and restored by the epilogue. The window is
+   released at the end of each statement.
+   - Allocation is first fit over a 32-granule bitmap (8-byte granules), with
+     the slot end aligned exactly like the permanent allocators (16-byte slots
+     only when the size can hold a 16-byte value).
+   - A `lea` of a slot's address pins that allocation: a pointer to it may
+     outlive the statement, so the slot is kept for the rest of the procedure
+     (matched per allocation, so the rest of the window keeps being reused).
+     Defer-captured contexts and arguments, cached multi-return buffers and
+     bounds-check slots are pinned explicitly.
+   - Temps allocated while lowering a call are released when it returns,
+     except when the call's aggregate result stays in the frame for the
+     caller.
+   - The translation lives in the encoder's single memory-operand path
+     (`arena_rebase`) and is purely an encoding choice - an untranslated
+     access is still correct - so shared helper sequences and asm ranges keep
+     plain rbp addressing. The wide-division sequence preserves R15 and calls
+     to asm templates re-establish it.
+2. **Shared bounds-failure stubs.** Each check now stages index/count into the
+   shared bounds slots and jumps to one out-of-line stub per procedure and
+   error shape (index, slice), emitted after the epilogue. The stub resets RSP
+   to the frame pointer (the path never returns), clears the location once per
+   procedure instead of once per check, and calls the runtime.
+3. **Push-staged call arguments.** One-word GP arguments are pushed as they are
+   evaluated and popped into their argument registers before the call;
+   16-byte header arguments (string/slice/any/soa pointer) push their two words
+   straight from memory, and 128-bit values push their pair. This needs no
+   stack-passed arguments (the pops and the outgoing area would collide), no
+   deferred-call capture of the staged inputs, no asm template or stub-runtime
+   builtin (lowered from the staged offsets), and no inline `#alloca` in an
+   argument (it moves RSP without restoring it).
+4. **Encoder wins**: `leave` for the epilogue, the REX.W-free zero-extending
+   byte/word loads (`movzbl`/`movzwl` already zero the upper bits; a REX prefix
+   is still required for the spl/bpl/sil/dil byte sources), fall-through jumps
+   removed by the relaxation pass, and the address self-fold
+   (`lea R, [x]; mov R, [R]` -> `mov R, [x]`, truncating the lea - it is
+   provably the last instruction).
+
+Text and executable after each step:
+
+| step | text | executable |
+|---|---|---|
+| baseline | 591,736 | 670,080 |
+| arena, first version (128-byte window, prefix pin) | - | 645,504 |
+| arena, granule free list with per-allocation pin retention (256-byte window) | - | 596,352 |
+| R15 saved in a frame slot instead of push/pop (alloca-safe) | - | 600,448 |
+| 8-byte slot packing | 512,046 | - |
+| shared bounds-failure stubs | 466,309 | 547,200 |
+| push-staged one-word GP args | 455,207 | 534,912 |
+| push-staged 16-byte header args | 450,997 | 530,816 |
+| `leave` epilogue | 446,956 | 526,720 |
+| fall-through jump removal | 446,190 | 526,720 |
+| failure-stub RSP reset | **445,566** | **526,720** |
+
+The executable sizes are page-granular in the LOAD segments (a few KB of text
+change may not move the file size); text is the fine-grained metric. Final:
+executable 670,080 -> **526,720** (-143,360, -21.4%), text 591,736 -> 445,566
+(-146,170, -24.7%). That is 14,720 bytes over the 512,000 (500 KiB) target and
+26,720 over 500,000 - the remaining deficit is reported, not closed.
+
+### Remaining deficit
+
+After the arena most of the leftover rbp disp32 traffic is permanent temps that
+spill out of the 256-byte window (a proc's statement peak exceeds it: 42 of 409
+procedures saturate) or locals past disp8. The measured levers left:
+
+- A second arena window (R14) would double the recyclable space; the per-proc
+  setup (save/lea/restore) costs ~14 bytes and the recovered traffic is the
+  spilled-slot accesses - a modest net win, not implemented.
+- The `mov` census is still 2x the reference's instruction count: the stack
+  machine's per-node spilling is the structural gap, and a register allocator
+  (the SSA backend's answer) is out of scope for the direct path.
+- Outgoing-stack-argument calls cannot push-stage (the pops and the outgoing
+  area collide below RSP).
+
+### Suites
+
+- `odin test src/backend/x64`: 129 tests, pass; `src/ir`: 54, pass;
+  `src/sema`: 57, pass (the shared encoder is exercised by all three).
+- `tests/e2e.sh` (full): 1,466 cases, exit 0.
+- hello prints `hi`; a bounds violation reports "(0) Bounds check failed: 5 is
+  out of range 0..<3" and traps.
+- OLS (`/var/tmp/ols_incr`, `build src -collection:src=src -no-bounds-check`,
+  same tree and flags for both compilers): 8,880,112 -> 8,196,080 bytes
+  (-7.7%), and the binary runs (`ols version dev`).
+
 ## M8.198 (tentative) - SSA encoding: direct operands, branch relaxation, address folding
 
 Round 2 of the hello-world size work (`fmt.println("hi")`). Baseline in this
