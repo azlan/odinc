@@ -695,6 +695,15 @@ helper (stderr text + exit 1). The test skips when `ODINC_BIN` or clang is
 missing, so LLVM is never a test dependency. `tests/e2e.sh` has one
 `-backend:llvm` build-and-run case, likewise skipped without clang.
 
+Known failing test (2026-12-22, main 5db9638e): `llvm.test_emit_llvm_scalar_corpus`
+fails deterministically (3/3 with a private TMPDIR, so not the fixed-tmp-name
+collision flake) on the shift cases (`unsigned_shift`, `signed_shift`,
+`u8_shift`): the shift-count mask emits `and` with the result type while the
+count operand is the widened `i64` constant, e.g. `%v7 = zext i32 4 to i64` then
+`%t0 = and i32 %v7, 31`, which `opt -passes=verify` rejects (LLVM 23.1.8).
+The rest of the gate is green. Repro: the `unsigned_shift` snippet of
+`emit_test.odin`, built with `odinc build main.odin -backend:llvm -emit-llvm -o main.ll`.
+
 Known L0 gaps, in the order L1 should take them: pair values
 (`string`/`slice`/`any`/`i128`/`complex128`) and the `Make_Pair`/`Pair_Lo`/
 `Pair_Hi` mapping; division/`min/-1` guards (LLVM UB vs the direct emitter's
