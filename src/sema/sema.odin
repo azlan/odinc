@@ -24154,6 +24154,13 @@ is_place :: proc(tt: ^types.Table, e: ^checked.Expr) -> bool {
 		if index_base_is_map(tt, e) {
 			return false
 		}
+		// A multi-lane swizzle is an intermediate array value: indexing it
+		// yields a value, not a place (the reference rejects assignment,
+		// address-of and slicing of `a.xy[i]`). Runtime indices are lowered
+		// to a conversion of the swizzle, which is not a place either.
+		if e.left.kind == .Swizzle && len(e.left.indices) > 1 {
+			return false
+		}
 		// A #simd lane is not addressable storage, including through a
 		// pointer to a vector (which the index check wraps in a conversion
 		// to a multi-pointer).
@@ -32212,6 +32219,20 @@ diag.add(c.diags, e.pos, "indexing requires an array, slice, string, or multi-po
 				diag.add(c.diags, e.right.pos, "array index must be 'int', got %s", type_name(&c.program.types, index.type))
 				return nil
 			}
+		}
+		if base.kind == .Swizzle && len(base.indices) > 1 && len(base.args) == 1 && index.kind != .Int_Literal && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, base.type)) == .Array {
+			// A multi-lane swizzle is an intermediate array value, not a place:
+			// indexing it indexes the swizzled lanes, not the base storage.
+			// The (same-type, hence no-op) conversion marks the value so the
+			// address paths cannot look through the swizzle into the element's
+			// columns: reads materialize the swizzle into a temporary and index
+			// that, exactly like the reference compiler.
+			conv_sw := new_expr(c)
+			conv_sw.kind = .Conversion
+			conv_sw.pos = base.pos
+			conv_sw.left = base
+			conv_sw.type = base.type
+			base = conv_sw
 		}
 		out := new_expr(c)
 		out.kind = .Index
