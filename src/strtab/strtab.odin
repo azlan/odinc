@@ -8,6 +8,8 @@
 // compare, and inserts write the three fields directly.
 package strtab
 
+import "base:runtime"
+
 // Hash of a string, tuned for short keys: 8-byte folds with a final mix so
 // the low bits (used for slot selection) are well distributed.
 str_hash :: #force_inline proc(s: string) -> u64 #no_bounds_check {
@@ -40,10 +42,18 @@ Str_Table :: struct($V: typeid) {
 	keys:   []string,
 	vals:   []V,
 	count:  int,
+	// Allocator of hashes/keys/vals (and the one destroy returns them to).
+	// A table that outlives the context it was created in (the checker's
+	// tables live under per-request arenas in the daemon) must pin its own.
+	allocator: runtime.Allocator,
 }
 
 @(private)
 grow :: proc(t: ^Str_Table($V), min_cap: int) {
+	if t.allocator.procedure == nil {
+		t.allocator = context.allocator
+	}
+	al := t.allocator
 	old_h := t.hashes
 	old_k := t.keys
 	old_v := t.vals
@@ -51,9 +61,9 @@ grow :: proc(t: ^Str_Table($V), min_cap: int) {
 	for cap < min_cap * 2 {
 		cap <<= 1
 	}
-	t.hashes = make([]u64, cap)
-	t.keys = make([]string, cap)
-	t.vals = make([]V, cap)
+	t.hashes = make([]u64, cap, al)
+	t.keys = make([]string, cap, al)
+	t.vals = make([]V, cap, al)
 	mask := cap - 1
 	for i in 0 ..< len(old_h) {
 		h := old_h[i]
@@ -69,14 +79,15 @@ grow :: proc(t: ^Str_Table($V), min_cap: int) {
 		t.vals[slot] = old_v[i]
 	}
 	if old_h != nil {
-		delete(old_h)
-		delete(old_k)
-		delete(old_v)
+		delete(old_h, al)
+		delete(old_k, al)
+		delete(old_v, al)
 	}
 }
 
-init :: proc(t: ^Str_Table($V), hint: int = 16) {
+init :: proc(t: ^Str_Table($V), hint: int = 16, allocator := context.allocator) {
 	t^ = {}
+	t.allocator = allocator
 	grow(t, hint if hint > 0 else 16)
 }
 
@@ -84,9 +95,13 @@ destroy :: proc(t: ^Str_Table($V)) {
 	if t == nil {
 		return
 	}
-	delete(t.hashes)
-	delete(t.keys)
-	delete(t.vals)
+	al := t.allocator
+	if al.procedure == nil {
+		al = context.allocator
+	}
+	delete(t.hashes, al)
+	delete(t.keys, al)
+	delete(t.vals, al)
 	t^ = {}
 }
 

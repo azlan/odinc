@@ -343,8 +343,11 @@ Table :: struct {
 	anon_enum_ids: map[uintptr]ID,
 	// name -> last appended position; validated on read, so stale entries
 	// after a resize are harmless.
-	int_subst_index: map[string]int,
-	subst_index:     map[string]int,
+	// Substitution name -> last stack position. Behind a pointer to a
+	// strtab: a Table copy shares the header (like a map header), and the
+	// strtab hashes the key once with a cheaper hash than the runtime map.
+	int_subst_index: ^strtab.Str_Table(int),
+	subst_index:     ^strtab.Str_Table(int),
 	// Longest key ever pushed into the substitution stacks (conservative:
 	// never shrinks). Names longer than this cannot be in the stack, so the
 	// map probe - and hashing the whole name - is skipped.
@@ -669,6 +672,14 @@ table_destroy :: proc(t: ^Table) {
 			delete(target)
 		}
 		delete(t.iface_const_aliases)
+	}
+	if t.int_subst_index != nil {
+		strtab.destroy(t.int_subst_index)
+		free(t.int_subst_index, runtime.default_allocator())
+	}
+	if t.subst_index != nil {
+		strtab.destroy(t.subst_index)
+		free(t.subst_index, runtime.default_allocator())
 	}
 	delete(t.int_subst_names)
 	delete(t.int_subst_types)
@@ -1031,8 +1042,10 @@ name_index_add_suffix_in :: proc(ix: ^Name_Index, suffix: string, id: ID) {
 
 @(private)
 name_index_rebuild :: proc(t: ^Table, ix: ^Name_Index) {
+	// The index outlives the request arenas a check may run under (it lives
+	// as long as the type table), so its storage is not context-allocated.
 	strtab.destroy(&ix.tab)
-	strtab.init(&ix.tab, len(t.aliases) + len(t.named_ids) + len(t.suffix_ids) + 16)
+	strtab.init(&ix.tab, len(t.aliases) + len(t.named_ids) + len(t.suffix_ids) + 16, runtime.default_allocator())
 	for name, id in t.aliases {
 		name_index_set_alias_in(ix, name, id)
 	}
@@ -2416,12 +2429,13 @@ subst_pos :: proc(t: ^Table, name: string) -> int {
 		if len(t.subst_names) == 0 {
 			return -1
 		}
-		t.subst_index = make(map[string]int, len(t.subst_names))
+		t.subst_index = new(strtab.Str_Table(int), runtime.default_allocator())
+		strtab.init(t.subst_index, len(t.subst_names), runtime.default_allocator())
 		for n, i in t.subst_names {
-			t.subst_index[n] = i
+			_, _ = strtab.set(t.subst_index, n, i)
 		}
 	}
-	if p, ok := t.subst_index[name]; ok {
+	if p, ok := strtab.get(t.subst_index, name); ok {
 		if p >= 0 && p < len(t.subst_names) && t.subst_names[p] == name {
 			return p
 		}
@@ -2430,7 +2444,7 @@ subst_pos :: proc(t: ^Table, name: string) -> int {
 	}
 	for i := len(t.subst_names) - 1; i >= 0; i -= 1 {
 		if t.subst_names[i] == name {
-			t.subst_index[name] = i
+			_, _ = strtab.set(t.subst_index, name, i)
 			return i
 		}
 	}
@@ -2444,9 +2458,10 @@ push_subst :: proc(t: ^Table, name: string, id: ID) {
 		t.subst_max_len = len(name)
 	}
 	if t.subst_index == nil {
-		t.subst_index = make(map[string]int)
+		t.subst_index = new(strtab.Str_Table(int), runtime.default_allocator())
+		strtab.init(t.subst_index, 16, runtime.default_allocator())
 	}
-	t.subst_index[name] = len(t.subst_names) - 1
+	_, _ = strtab.set(t.subst_index, name, len(t.subst_names) - 1)
 }
 
 lookup_int_subst :: #force_inline proc(t: ^Table, name: string) -> (int, bool) #no_bounds_check {
@@ -2530,12 +2545,13 @@ int_subst_pos :: proc(t: ^Table, name: string) -> int #no_bounds_check {
 		}
 		// Build the full index once: every later append updates it, and
 		// truncating resizes only leave stale (validated-away) entries.
-		t.int_subst_index = make(map[string]int, len(t.int_subst_names))
+		t.int_subst_index = new(strtab.Str_Table(int), runtime.default_allocator())
+		strtab.init(t.int_subst_index, len(t.int_subst_names), runtime.default_allocator())
 		for n, i in t.int_subst_names {
-			t.int_subst_index[n] = i
+			_, _ = strtab.set(t.int_subst_index, n, i)
 		}
 	}
-	if p, ok := t.int_subst_index[name]; ok {
+	if p, ok := strtab.get(t.int_subst_index, name); ok {
 		if p >= 0 && p < len(t.int_subst_names) && t.int_subst_names[p] == name {
 			return p
 		}
@@ -2546,7 +2562,7 @@ int_subst_pos :: proc(t: ^Table, name: string) -> int #no_bounds_check {
 	}
 	for i := len(t.int_subst_names) - 1; i >= 0; i -= 1 {
 		if t.int_subst_names[i] == name {
-			t.int_subst_index[name] = i
+			_, _ = strtab.set(t.int_subst_index, name, i)
 			return i
 		}
 	}
@@ -2584,9 +2600,10 @@ push_int_subst :: proc(t: ^Table, name: string, type_id: ID, value: int) {
 		t.int_subst_max_len = len(name)
 	}
 	if t.int_subst_index == nil {
-		t.int_subst_index = make(map[string]int)
+		t.int_subst_index = new(strtab.Str_Table(int), runtime.default_allocator())
+		strtab.init(t.int_subst_index, 16, runtime.default_allocator())
 	}
-	t.int_subst_index[name] = len(t.int_subst_names) - 1
+	_, _ = strtab.set(t.int_subst_index, name, len(t.int_subst_names) - 1)
 }
 
 lookup_int_subst_type :: proc(t: ^Table, name: string) -> (ID, bool) {
