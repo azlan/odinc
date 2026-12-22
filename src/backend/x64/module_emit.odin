@@ -1,6 +1,7 @@
 package x64
 
 import "core:fmt"
+import "core:math/bits"
 import checked "../../checked"
 import types "../../types"
 import elf "../../object/elf"
@@ -33,6 +34,9 @@ BOUNDS_ERROR_ROOT_NAMES := [12]string{
 }
 FRAME_SLOT_SIZE :: 8
 FRAME_ALIGNMENT :: 16
+// Temp arena (M8.201): slots live in the ARENA_BYTES window right above the
+// pre-body frame and are addressed through R15 (see encoder.odin ARENA_BIAS),
+// so their displacements are disp8. The window is released per statement.
 
 // Relative_Call is one call whose target is an offset inside another
 // procedure (a nested body or a local entry point).
@@ -40,6 +44,14 @@ Relative_Call :: struct {
 	disp_offset: int,
 	owner:       int,
 	intra:       int,
+}
+
+// Arena_Alloc is one temp-arena slot: its granule range as absolute frame
+// offsets (start, end].
+ARENA_MAX_ALLOCS :: 64
+Arena_Alloc :: struct {
+	start: int,
+	end:   int,
 }
 
 @(private)
@@ -360,6 +372,28 @@ Proc_Builder :: struct {
 	// Positive byte offsets below rbp for locals and lazily allocated aggregate temps.
 	local_offsets: []int,
 	frame_used: int,
+	// Recyclable temp arena (M8.201): temps allocated while a statement is
+	// being emitted come from a small window right above the pre-body frame,
+	// addressed through R15 so their displacements stay disp8; the window is
+	// released at the end of each statement. `arena_top` is the pre-body
+	// frame size (arena base), `arena_granules` the slots in use, `arena_depth`
+	// counts active emit_stmt scopes (0 = allocations are permanent), and
+	// `arena_enabled` gates the scheme (off for asm/naked procedures and
+	// realigned frames).
+	arena_top: int,
+	arena_depth: int,
+	arena_enabled: bool,
+	// One bit per 8-byte granule of the arena window: a granule is set while an
+	// allocation of the current statement uses it, or forever once an
+	// allocation's address escaped (pinned).
+	arena_granules: u32,
+	// Allocations of the current statement, freed at its end unless pinned.
+	arena_allocs: [ARENA_MAX_ALLOCS]Arena_Alloc,
+	arena_nallocs: int,
+	// ODINC_DEBUG_FRAME statistics: arena high-water mark and temp bytes that
+	// spilled to the permanent region while a statement was active.
+	arena_peak: int,
+	arena_perm_bytes: int,
 	frame_imm_offset: int,
 	aligned_frame: bool,
 	sret_offset: int,
@@ -422,10 +456,84 @@ align8 :: proc(n: int) -> int {
 	return ((n + 7) / 8) * 8
 }
 
+// arena_alloc tries to place a temp of `size` bytes, aligned for `alignment`,
+// in the recyclable arena: first fit over the granule bitmap, with the slot's
+// end aligned exactly like the permanent allocators. Returns false when no run
+// fits (the caller then allocates the temp permanently).
+@(private)
+arena_alloc :: proc(p: ^Proc_Builder, size, alignment: int) -> (int, bool) {
+	al := alignment
+	if al < 8 {
+		al = 8
+	}
+	n := align_up_int(align_up_int(size, al), 8) / 8
+	if n <= 0 || n > ARENA_BYTES / 8 || p.arena_nallocs >= ARENA_MAX_ALLOCS {
+		return 0, false
+	}
+	for g in 0 ..= ARENA_BYTES / 8 - n {
+		run := u32((u64(1) << uint(n)) - 1) << uint(g)
+		if p.arena_granules & run != 0 {
+			continue
+		}
+		end := p.arena_top + 8 * (g + n)
+		if end % al != 0 {
+			continue
+		}
+		p.arena_granules |= run
+		p.arena_allocs[p.arena_nallocs] = Arena_Alloc{start = p.arena_top + 8 * g, end = end}
+		p.arena_nallocs += 1
+		if end - p.arena_top > p.arena_peak {
+			p.arena_peak = end - p.arena_top
+		}
+		return end, true
+	}
+	return 0, false
+}
+
+// arena_release_stmt frees the allocations made since `alloc_mark`, except the
+// ones whose address escaped: a pinned level inside a slot keeps that slot
+// allocated for the rest of the procedure (a pointer to it may still be used).
+@(private)
+arena_release_stmt :: proc(p: ^Proc_Builder, alloc_mark: int) {
+	for k in alloc_mark ..< p.arena_nallocs {
+		a := p.arena_allocs[k]
+		g0 := (a.start - p.arena_top) / 8
+		g1 := (a.end - p.arena_top) / 8
+		pinned := false
+		for lvl in a.start ..= a.end {
+			l := lvl - p.arena_top
+			if l < 0 || l > ARENA_BYTES {
+				continue
+			}
+			idx := l / 64
+			bit := u64(1) << uint(l % 64)
+			if p.m.e.arena_pins[idx] & bit != 0 {
+				p.m.e.arena_pins[idx] &~= bit
+				pinned = true
+			}
+		}
+		if !pinned {
+			for g in g0 ..< g1 {
+				p.arena_granules &~= u32(1) << uint(g)
+			}
+		}
+	}
+	p.arena_nallocs = alloc_mark
+}
+
 // Allocate an aggregate temporary in the frame. The frame size is patched into
 // the prologue after the procedure body has been emitted.
 @(private)
 alloc_temp :: proc(p: ^Proc_Builder, size: int) -> int {
+	// Inside a statement, temps come from the recyclable arena (disp8
+	// addressing through R15); when it is full they spill to the permanent
+	// region above it.
+	if p.arena_enabled && p.arena_depth > 0 {
+		if off, ok := arena_alloc(p, size, 16); ok {
+			return off
+		}
+		p.arena_perm_bytes += align8(size)
+	}
 	// 16-byte slots by default: XMM-width values (vectors, aggregates holding
 	// them) are the widest thing a temp holds without an explicit alignment,
 	// and aligned SSE moves on a misaligned address fault.
@@ -439,6 +547,12 @@ alloc_temp :: proc(p: ^Proc_Builder, size: int) -> int {
 // is the slot's end; the slot starts at a multiple of `alignment`.
 @(private)
 alloc_temp_aligned :: proc(p: ^Proc_Builder, size, alignment: int) -> int {
+	if p.arena_enabled && p.arena_depth > 0 {
+		if off, ok := arena_alloc(p, size, alignment); ok {
+			return off
+		}
+		p.arena_perm_bytes += size
+	}
 	al := alignment
 	if al < 8 {
 		al = 8
@@ -446,6 +560,21 @@ alloc_temp_aligned :: proc(p: ^Proc_Builder, size, alignment: int) -> int {
 	p.frame_used = align_up_int(p.frame_used, al)
 	p.frame_used = p.frame_used + align_up_int(size, al)
 	return p.frame_used
+}
+
+// pin_temp keeps an arena slot from being recycled: the value is still
+// reachable after its statement (a defer's captured context or arguments, a
+// cached multi-return buffer, a bounds-check temp).
+@(private)
+pin_temp :: proc(p: ^Proc_Builder, off: int) {
+	if !p.arena_enabled || off <= p.arena_top {
+		return
+	}
+	lvl := i32(off - p.arena_top)
+	if lvl > ARENA_BYTES {
+		return // permanent slot: never recycled anyway
+	}
+	p.m.e.arena_pins[int(lvl) / 64] |= u64(1) << uint(int(lvl) % 64)
 }
 
 // alloc_temp_type allocates a temp holding a value of type `id`, aligned for
@@ -1893,6 +2022,11 @@ emit_epilogue :: proc(p: ^Proc_Builder) {
 	if p.aligned_frame {
 		mov_r64_m64(&p.m.e, .RSP, .RBP, -8)
 	} else {
+		// Restore the caller's R15 from its frame slot before dropping the
+		// frame (robust against a dynamic #alloca stack).
+		if p.arena_enabled {
+			mov_r64_m64(&p.m.e, .R15, .RBP, -8)
+		}
 		mov_r64_r64(&p.m.e, .RSP, .RBP)
 	}
 	pop_r64(&p.m.e, .RBP)
@@ -2507,6 +2641,20 @@ emit_xgetbv_call :: proc(p: ^Proc_Builder, stage_offsets: []int, ret_off: int) -
 emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	e := &p.m.e
 	tt := &p.m.program.types
+	// Temps allocated while lowering a call are dead once it returns - except
+	// when the call's result is an aggregate staged in a frame buffer that the
+	// caller goes on reading (aggregate/sret/multi-out returns), which is
+	// excluded below. Buffers cached for later (multi_results) and deferred
+	// call arguments are pinned at their allocation sites.
+	arena_release := false
+	arena_mark := 0
+	if p.arena_enabled && p.arena_depth > 0 {
+		arena_mark = p.arena_nallocs
+		arena_release = true
+		defer if arena_release {
+			arena_release_stmt(p, arena_mark)
+		}
+	}
 	callee := call_expr.callee
 	args := call_expr.args
 	is_indirect := callee < 0
@@ -2620,6 +2768,13 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	}
 	layout := classify_arguments(tt, ret_type, callee_multi && !foreign_multi, arg_types, callee_has_context, callee_is_foreign, foreign_multi && foreign_layout.uses_memory)
 	defer delete(layout.locations)
+	if arena_release {
+		// The caller reads an aggregate result out of the frame after the
+		// call returns: keep everything in that case.
+		if layout.uses_multi_out || layout.uses_sret || foreign_multi || is_aggregate_type(p, ret_type) {
+			arena_release = false
+		}
+	}
 
 	ret_temp_off := 0
 	c_ret_off := 0
@@ -2912,6 +3067,12 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		} else if !is_indirect {
 			append(&p.m.call_fixups, Call_Fixup{disp_offset = off, callee = callee})
 		}
+		if p.arena_enabled && (is_indirect || (callee_proc != nil && callee_proc.is_asm)) {
+			// An asm template (or a call through a pointer, which may target
+			// one) can clobber any register, including R15 - the temp-arena
+			// base. Re-establish it; the address is unchanged.
+			lea_r64_m64(e, .R15, .RBP, -i32(p.arena_top + ARENA_BIAS))
+		}
 	}
 	if total_stack > 0 {
 		add_r64_imm32(e, .RSP, u32(total_stack))
@@ -3096,6 +3257,9 @@ stage_temp_addr :: proc(p: ^Proc_Builder, off: int) -> int {
 	addr := alloc_temp(p, 8)
 	lea_r64_m64(&p.m.e, .RAX, .RBP, -i32(off))
 	mov_m64_r64(&p.m.e, .RBP, -i32(addr), .RAX)
+	// Both are read when the deferred call runs at scope exit.
+	pin_temp(p, off)
+	pin_temp(p, addr)
 	return addr
 }
 
@@ -3118,6 +3282,10 @@ append_deferred_input_call :: proc(p: ^Proc_Builder, callee: ^checked.Procedure,
 		}
 		append_deferred_call(p, callee.deferred_proc, by_ptr)
 		return
+	}
+	// The staged inputs are read when the deferred call runs at scope exit.
+	for off in in_args[:argc] {
+		pin_temp(p, off)
 	}
 	append_deferred_call(p, callee.deferred_proc, in_args[:argc])
 }
@@ -3179,6 +3347,11 @@ append_deferred_output_call :: proc(p: ^Proc_Builder, callee: ^checked.Procedure
 			}
 		}
 	}
+	// Read when the deferred call runs at scope exit.
+	for off in arg_temps {
+		pin_temp(p, off)
+	}
+	pin_temp(p, ret_temp)
 	append_deferred_call(p, callee.deferred_proc, arg_temps[:])
 }
 
@@ -3285,6 +3458,10 @@ ensure_bounds_temps :: proc(p: ^Proc_Builder) -> (file, line, col, v0, v1, v2: i
 		p.bounds_temps[0] = alloc_temp(p, 16)
 		for i in 1 ..< 6 {
 			p.bounds_temps[i] = alloc_temp(p, 8)
+		}
+		// Shared by every later check, not just this statement.
+		for i in 0 ..< 6 {
+			pin_temp(p, p.bounds_temps[i])
 		}
 	}
 	return p.bounds_temps[0], p.bounds_temps[1], p.bounds_temps[2], p.bounds_temps[3], p.bounds_temps[4], p.bounds_temps[5]
@@ -3685,6 +3862,11 @@ ensure_hash_bytes_helper :: proc(m: ^Module_Builder) -> int {
 	off_start := len(m.e.code)
 	m.hash_bytes_off = off_start
 	e := &m.e
+	// The helper is emitted once but runs in every caller's frame: never
+	// re-encode its frame accesses through the emitting procedure's arena.
+	prev_arena_top := e.arena_top
+	e.arena_top = 0
+	defer e.arena_top = prev_arena_top
 	pb := Proc_Builder{m = m}
 	// The reference's default_hasher_fixed: mix 8-byte words with a 128-bit
 	// multiply fold, then the seed, then clear the top bit and avoid 0.
@@ -3789,6 +3971,11 @@ ensure_eq_bytes_helper :: proc(m: ^Module_Builder) -> int {
 	off_start := len(m.e.code)
 	m.eq_bytes_off = off_start
 	e := &m.e
+	// The helper is emitted once but runs in every caller's frame: never
+	// re-encode its frame accesses through the emitting procedure's arena.
+	prev_arena_top := e.arena_top
+	e.arena_top = 0
+	defer e.arena_top = prev_arena_top
 	pb := Proc_Builder{m = m}
 	loop := new_label(&pb)
 	done := new_label(&pb)
@@ -3832,6 +4019,11 @@ ensure_tls_addr_helper :: proc(m: ^Module_Builder) -> int {
 	off_start := len(m.e.code)
 	m.tls_addr_off = off_start
 	e := &m.e
+	// The helper is emitted once but runs in every caller's frame: never
+	// re-encode its frame accesses through the emitting procedure's arena.
+	prev_arena_top := e.arena_top
+	e.arena_top = 0
+	defer e.arena_top = prev_arena_top
 	pb := Proc_Builder{m = m}
 	lab_lock := new_label(&pb)
 	lab_scan := new_label(&pb)
@@ -4054,6 +4246,11 @@ ensure_hash_cstr_helper :: proc(m: ^Module_Builder) -> int {
 	off_start := len(m.e.code)
 	m.hash_cstr_off = off_start
 	e := &m.e
+	// The helper is emitted once but runs in every caller's frame: never
+	// re-encode its frame accesses through the emitting procedure's arena.
+	prev_arena_top := e.arena_top
+	e.arena_top = 0
+	defer e.arena_top = prev_arena_top
 	pb := Proc_Builder{m = m}
 	loop := new_label(&pb)
 	done := new_label(&pb)
@@ -4089,6 +4286,11 @@ ensure_hash_cstr16_helper :: proc(m: ^Module_Builder) -> int {
 	off_start := len(m.e.code)
 	m.hash_cstr16_off = off_start
 	e := &m.e
+	// The helper is emitted once but runs in every caller's frame: never
+	// re-encode its frame accesses through the emitting procedure's arena.
+	prev_arena_top := e.arena_top
+	e.arena_top = 0
+	defer e.arena_top = prev_arena_top
 	pb := Proc_Builder{m = m}
 	loop := new_label(&pb)
 	done := new_label(&pb)
@@ -4123,6 +4325,11 @@ ensure_eq_cstr_helper :: proc(m: ^Module_Builder) -> int {
 	off_start := len(m.e.code)
 	m.eq_cstr_off = off_start
 	e := &m.e
+	// The helper is emitted once but runs in every caller's frame: never
+	// re-encode its frame accesses through the emitting procedure's arena.
+	prev_arena_top := e.arena_top
+	e.arena_top = 0
+	defer e.arena_top = prev_arena_top
 	pb := Proc_Builder{m = m}
 	loop := new_label(&pb)
 	done := new_label(&pb)
@@ -4168,6 +4375,11 @@ ensure_eq_cstr16_helper :: proc(m: ^Module_Builder) -> int {
 	off_start := len(m.e.code)
 	m.eq_cstr16_off = off_start
 	e := &m.e
+	// The helper is emitted once but runs in every caller's frame: never
+	// re-encode its frame accesses through the emitting procedure's arena.
+	prev_arena_top := e.arena_top
+	e.arena_top = 0
+	defer e.arena_top = prev_arena_top
 	pb := Proc_Builder{m = m}
 	loop := new_label(&pb)
 	done := new_label(&pb)
@@ -4219,6 +4431,11 @@ ensure_memcmp_helper :: proc(m: ^Module_Builder, key: int) -> int {
 	off_start := len(m.e.code)
 	m.memcmp_offsets[key] = off_start
 	e := &m.e
+	// The helper is emitted once but runs in every caller's frame: never
+	// re-encode its frame accesses through the emitting procedure's arena.
+	prev_arena_top := e.arena_top
+	e.arena_top = 0
+	defer e.arena_top = prev_arena_top
 	pb := Proc_Builder{m = m}
 	mode := ir.Mem_Cmp_Mode(key / 256)
 	unit := key % 256
@@ -17098,7 +17315,13 @@ emit_fixed_point :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	bind_label(p, div_ok_l)
 
 	// Restoring division, one bit at a time: N (4 limbs) in RBX,R13,R14,R15,
-	// remainder R (129 bits) in R8,R9,R10, quotient Q in memory.
+	// remainder R (129 bits) in R8,R9,R10, quotient Q in memory. R15 is the
+	// temp-arena base in this procedure (M8.201), so it is saved, the arena
+	// re-encoding is suspended while the limb lives in it, and it is restored
+	// after the loop lands.
+	push_r64(e, .R15)
+	prev_arena_top_div := e.arena_top
+	e.arena_top = 0
 	mov_r64_m64(e, .RBX, .RBP, -i32(w_slot))
 	mov_r64_m64(e, .R13, .RBP, -i32(w_slot) + 8)
 	mov_r64_m64(e, .R14, .RBP, -i32(w_slot) + 16)
@@ -17153,6 +17376,8 @@ emit_fixed_point :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	emit_jcc(p, .NE, loop_l)
 	mov_m64_r64(e, .RBP, -i32(r_slot), .R8)
 	mov_m64_r64(e, .RBP, -i32(r_slot) + 8, .R9)
+	e.arena_top = prev_arena_top_div
+	pop_r64(e, .R15)
 
 	// Floored quotient: truncation rounds up, one less when inexact and the
 	// signs differ.
@@ -20259,6 +20484,8 @@ register_defer :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	ctx_off := 0
 	if disp, size, ok := defer_context_info(p); ok {
 		ctx_off = alloc_temp(p, size)
+		// Executed when the defer runs at scope exit, not in this statement.
+		pin_temp(p, ctx_off)
 		// The copy clobbers rax/rcx/r8/xmm15 (emit_copy_bytes scratch). At
 		// a defer statement those registers are dead, but the
 		// @(deferred_*) registration site is mid-expression (rax can
@@ -20769,6 +20996,9 @@ get_multi_call_buffer :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int {
 		return buf_off
 	}
 	buf_off := emit_multi_call_or_assert(p, call)
+	// The buffer is cached for later extracts, which may be in another
+	// statement (or a re-emitted deferred call): never recycle it.
+	pin_temp(p, buf_off)
 	p.multi_results[call] = buf_off
 	return buf_off
 }
@@ -21772,7 +22002,18 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	if stmt.no_bounds_check {
 		p.no_bounds_check = true
 	}
-	emit_stmt_inner(p, stmt)
+	if p.arena_enabled {
+		// Temps allocated while this statement is emitted come from the arena
+		// and are released at its end, unless an address was taken from one
+		// (see emit_mem_op's lea hook): that slot may still be reachable.
+		mark := p.arena_nallocs
+		p.arena_depth += 1
+		emit_stmt_inner(p, stmt)
+		p.arena_depth -= 1
+		arena_release_stmt(p, mark)
+	} else {
+		emit_stmt_inner(p, stmt)
+	}
 	p.no_bounds_check = prev_nbc
 }
 
@@ -23495,11 +23736,18 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	// With no stack-passed arguments, rbp can be realigned for over-aligned
 	// locals; the original frame pointer is kept in a reserved slot.
 	aligned_frame := max_local_align > 16 && layout.stack_bytes == 0
+	// The temp arena keeps its base register (R15) in the frame slot at [rbp-8]
+	// (restored by the epilogue; not a push, so a dynamic #alloca stack does
+	// not disturb it). Realigned frames own [rbp-8] for the original RBP and
+	// do not use the arena.
+	arena_enabled := !aligned_frame && !pd.is_asm && !pd.is_naked
 	local_offsets := make([]int, len(pd.locals))
 	defer delete(local_offsets)
 	frame_used := 0
 	if aligned_frame {
 		frame_used = 16
+	} else if arena_enabled {
+		frame_used = 8
 	}
 	for &local, i in pd.locals {
 		alignment := local_align_of(&m.program.types, local)
@@ -23598,6 +23846,14 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		and_r64_imm32(&m.e, .RBP, u32(~u64(max_local_align - 1)))
 	}
 	frame_imm_offset := sub_rsp_imm32_fixed(&m.e)
+	// Temp-arena base (M8.201): R15 = rbp - arena_top - ARENA_BIAS, so an
+	// arena slot at level k encodes disp = ARENA_BIAS - k (a disp8 for every
+	// k in the window). R15 is callee-saved, so callers (Odin and foreign)
+	// preserve it, and the caller's R15 is saved in [rbp-8].
+	if arena_enabled {
+		mov_m64_r64(&m.e, .RBP, -8, .R15)
+		lea_r64_m64(&m.e, .R15, .RBP, -i32(frame_used + ARENA_BIAS))
+	}
 	if aligned_frame {
 		mov_m64_r64(&m.e, .RBP, -8, .RAX)
 	}
@@ -23775,6 +24031,8 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		return_type = pd.return_type,
 		local_offsets = local_offsets,
 		frame_used = frame_used,
+		arena_top = frame_used,
+		arena_enabled = arena_enabled,
 		frame_imm_offset = frame_imm_offset,
 		aligned_frame = aligned_frame,
 		sret_offset = sret_offset,
@@ -23784,6 +24042,11 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		out_ptr_offset = out_ptr_offset,
 		return_offsets = return_offsets,
 	}
+	if pb.arena_enabled {
+		// Permanent temps (and anything allocated outside a statement) live
+		// above the arena window.
+		pb.frame_used = frame_used + ARENA_BYTES
+	}
 	if pd.is_asm {
 		asm_emit_procedure(&pb, pd, local_offsets)
 	}
@@ -23792,6 +24055,10 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	if !pd.is_asm && !pd.is_naked {
 		pb.m.e.peep.enabled = true
 		peep_invalidate(&pb.m.e)
+	}
+	if pb.arena_enabled {
+		pb.m.e.arena_top = i32(pb.arena_top)
+		pb.m.e.arena_pins = {}
 	}
 	for stmt in pd.stmts {
 		emit_stmt(&pb, stmt)
@@ -23803,6 +24070,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	} else {
 		ud2(&m.e)
 	}
+	pb.m.e.arena_top = 0
 
 	for fix in pb.jump_fixups {
 		label := pb.labels[fix.label]
@@ -23814,7 +24082,11 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	relax_and_patch_jumps(m, &pb, offsets[index], proc_lens_before, deep_eq_lo)
 
 	if os.get_env("ODINC_DEBUG_FRAME", context.temp_allocator) != "" {
-		fmt.eprintfln("frame: %s total=%d", pd.name, pb.frame_used)
+		pinned := 0
+		for w in pb.m.e.arena_pins {
+			pinned += int(bits.count_ones(w))
+		}
+		fmt.eprintfln("frame: %s locals=%d total=%d arena_peak=%d pins=%d perm=%d", pd.name, frame_used, pb.frame_used, pb.arena_peak, pinned, pb.arena_perm_bytes)
 	}
 	// Patch the prologue frame reservation now that aggregate temps are known.
 	// A realigned frame pointer sits below the original one, so the reservation
@@ -26208,7 +26480,7 @@ debug_report_sizes :: proc(m: ^Module_Builder) {
 		proc_total += s.bytes
 	}
 	helpers := text - m.dbg_entry_bytes - m.dbg_bounds_code - m.dbg_ti_code - proc_total
-	fmt.eprintfln("emit sizes: text=%d rodata=%d data=%d", text, rodata, data)
+	fmt.eprintfln("emit sizes: text=%d rodata=%d data=%d addr_folds=%d", text, rodata, data, m.e.peep.dbg_folds)
 	fmt.eprintfln("emit sizes: text: entry=%d procs=%d (%d proc(s)) helpers=%d bounds-helper=%d type-info=%d",
 		m.dbg_entry_bytes, proc_total, len(m.dbg_proc_sizes), helpers, m.dbg_bounds_code, m.dbg_ti_code)
 	lazy_data := len(m.data) - m.ti_data_start
@@ -26271,6 +26543,9 @@ debug_report_sizes :: proc(m: ^Module_Builder) {
 		order[b] = v
 	}
 	shown := 40
+	if v, ok := os.lookup_env("ODINC_DEBUG_EMIT_SIZES", context.temp_allocator); ok && v == "all" {
+		shown = n
+	}
 	if n < shown {
 		shown = n
 	}

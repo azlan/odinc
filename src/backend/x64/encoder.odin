@@ -65,6 +65,16 @@ Peep_State :: struct {
 	// Width of the tracked value: the low `bits` bits of the slot equal the
 	// low bits of `reg` (32 after a 32-bit load/store, 64 after a 64-bit one).
 	bits:    u8,
+	// Address fold: the preceding instruction was `lea addr_reg,
+	// [addr_base + addr_disp]` (a separate chain anchored on addr_end), so a
+	// memory operand [addr_reg] can use the original base and displacement.
+	addr_valid: bool,
+	addr_end:   int,
+	addr_start: int,
+	dbg_folds:  int,
+	addr_reg:   Reg,
+	addr_base:  Reg,
+	addr_disp:  i32,
 }
 
 // Emitter appends x86-64 machine code to a contiguous byte buffer.
@@ -72,17 +82,75 @@ Peep_State :: struct {
 Emitter :: struct {
 	code: [dynamic]u8,
 	peep: Peep_State,
+	// Temp-arena addressing (direct backend, see docs/binary_size.md M8.201).
+	// When arena_top is positive, R15 holds rbp - (arena_top + ARENA_BIAS) and
+	// a frame access [rbp - off] with arena_top < off <= arena_top + ARENA_BYTES
+	// is encoded as [r15 - (off - arena_top - ARENA_BIAS)]: the same address,
+	// but a disp8 because the arena window spans the whole signed byte range.
+	// This is purely an encoding choice - an untranslated access is still
+	// correct - so arena_top is only set while a direct procedure body is
+	// being emitted.
+	arena_top: i32,
+	// Bitmap (one bit per byte of the arena window) of levels whose address
+	// was materialized (lea). The arena never recycles a slot containing one
+	// (a pointer to it may outlive the statement).
+	arena_pins: [5]u64,
+}
+
+// ARENA_BIAS is how far the arena base register sits above the arena's first
+// slot: with R15 = rbp - arena_top - ARENA_BIAS, a slot at level k (offset
+// arena_top + k) encodes disp = ARENA_BIAS - k, a disp8 for every k in
+// (0, ARENA_BYTES].
+ARENA_BIAS :: 128
+ARENA_BYTES :: 256
+
+@(private)
+arena_pin_level :: proc(e: ^Emitter, level: i32) {
+	if level <= 0 || level > ARENA_BYTES {
+		return
+	}
+	idx := int(level) / 64
+	e.arena_pins[idx] |= u64(1) << uint(int(level) % 64)
 }
 
 // peep_invalidate ends the fusion chain (a label was bound here, so the code
 // that follows can be entered from elsewhere).
 peep_invalidate :: proc(e: ^Emitter) {
 	e.peep.valid = false
+	e.peep.addr_valid = false
 }
 
 @(private)
 peep_chain_ok :: proc(e: ^Emitter, start: int) -> bool {
 	return e.peep.enabled && e.peep.valid && e.peep.end == start
+}
+
+// peep_addr_record notes `lea reg, [base + disp]` as the last instruction, so
+// the next memory access through `reg` can address [base + disp] directly.
+@(private)
+peep_addr_record :: proc(e: ^Emitter, reg, base: Reg, disp: i32, start: int) {
+	e.peep.addr_valid = true
+	e.peep.addr_reg = reg
+	e.peep.addr_base = base
+	e.peep.addr_disp = disp
+	e.peep.addr_start = start
+	e.peep.addr_end = len(e.code)
+}
+
+// peep_addr_fold rewrites a load operand [reg] into [base + disp] when the
+// immediately preceding instruction was a lea of `reg` from it and the load
+// overwrites `reg` itself (so dropping the lea cannot lose the address for a
+// later use). The lea is the last instruction emitted, so its bytes are
+// removed and the load is re-emitted directly against the original base.
+@(private)
+peep_addr_fold :: proc(e: ^Emitter, base: Reg, disp: i32, dst: Reg) -> (Reg, i32) {
+	if e.peep.enabled && e.peep.addr_valid && e.peep.addr_end == len(e.code) && disp == 0 && base == e.peep.addr_reg && dst == e.peep.addr_reg {
+		resize(&e.code, e.peep.addr_start)
+		e.peep.dbg_folds += 1
+		e.peep.addr_valid = false
+		return e.peep.addr_base, e.peep.addr_disp
+	}
+	return base, disp
 }
 
 // peep_load_fuse fuses a load of a frame slot into `dst` with the access to the
@@ -383,13 +451,23 @@ movsx_r64_r16 :: proc(e: ^Emitter, dst, src: Reg) {
 
 // movzx r64, r/m8 (register direct).
 movzx_r64_r8 :: proc(e: ^Emitter, dst, src: Reg) {
-	emit_rex_bits(e, true, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
-	append(&e.code, 0x0F, 0xB6, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	// The 32-bit destination form already zero-extends into the full register.
+	// REX is still emitted unconditionally: it selects spl/bpl/sil/dil over
+	// ah/ch/dh/bh for the byte source.
+	rex := u8(0x40)
+	if (u8(dst) & 0x08) != 0 {
+		rex |= 0x04
+	}
+	if (u8(src) & 0x08) != 0 {
+		rex |= 0x01
+	}
+	append(&e.code, rex, 0x0F, 0xB6, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 }
 
 // movzx r64, r/m16 (register direct).
 movzx_r64_r16 :: proc(e: ^Emitter, dst, src: Reg) {
-	emit_rex_bits(e, true, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
+	// The 32-bit destination form already zero-extends into the full register.
+	emit_rex_bits(e, false, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
 	append(&e.code, 0x0F, 0xB7, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 }
 
@@ -532,15 +610,30 @@ jcc_rel32 :: proc(e: ^Emitter, cond: Condition) -> int {
 	return off
 }
 
+// arena_rebase maps a frame operand [base + disp] onto the temp arena's base
+// register when it addresses a slot above the pre-body frame. The effective
+// address is unchanged; only the encoding (and therefore its length) differs.
+@(private)
+arena_rebase :: proc(e: ^Emitter, base: Reg, disp: i32) -> (Reg, i32) {
+	// Temp-arena addressing: [rbp - off] with off past the pre-body frame is
+	// re-based onto R15 (rbp - arena_top), which turns disp32 into disp8 for
+	// the recyclable arena slots.
+	if e.arena_top > 0 && base == .RBP && disp < -e.arena_top && disp >= -e.arena_top - ARENA_BYTES {
+		return .R15, disp + e.arena_top + ARENA_BIAS
+	}
+	return base, disp
+}
+
 // Memory operands use [base + disp], with no index register. The SIB byte is
 // emitted when the base is rsp/r12 (low bits == 4).
 @(private)
 emit_mem_modrm :: proc(e: ^Emitter, reg: Reg, base: Reg, disp: i32) {
-	base_low := u8(base) & 0x07
+	b, d := arena_rebase(e, base, disp)
+	base_low := u8(b) & 0x07
 	mod := u8(0x00)
-	if disp == 0 && base_low != 5 {
+	if d == 0 && base_low != 5 {
 		mod = 0x00
-	} else if disp >= -128 && disp <= 127 {
+	} else if d >= -128 && d <= 127 {
 		mod = 0x40
 	} else {
 		mod = 0x80
@@ -550,15 +643,22 @@ emit_mem_modrm :: proc(e: ^Emitter, reg: Reg, base: Reg, disp: i32) {
 		append(&e.code, 0x24) // scale=0, index=none (4), base=rsp/r12 (4)
 	}
 	if mod == 0x40 {
-		append(&e.code, u8(i8(disp)))
+		append(&e.code, u8(i8(d)))
 	} else if mod == 0x80 {
-		emit_u32(e, u32(disp))
+		emit_u32(e, u32(d))
 	}
 }
 
 @(private)
 emit_mem_op :: proc(e: ^Emitter, opcode: u8, reg: Reg, base: Reg, disp: i32, wide: bool) {
-	emit_rex(e, wide, reg, base)
+	// lea of an arena slot: its address is now in a register and may outlive
+	// the statement, so the slot must not be recycled. Only arena-range
+	// levels matter; permanent slots are never recycled.
+	if opcode == 0x8D && e.arena_top > 0 && base == .RBP && disp < -e.arena_top {
+		arena_pin_level(e, -disp - e.arena_top)
+	}
+	b, _ := arena_rebase(e, base, disp)
+	emit_rex(e, wide, reg, b)
 	append(&e.code, opcode)
 	emit_mem_modrm(e, reg, base, disp)
 }
@@ -597,7 +697,11 @@ mov_rip_m64_r64 :: proc(e: ^Emitter, src: Reg) -> int {
 
 // lea r64, [base + disp]
 lea_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	start := len(e.code)
 	emit_mem_op(e, 0x8D, dst, base, disp, true)
+	if e.peep.enabled {
+		peep_addr_record(e, dst, base, disp, start)
+	}
 }
 
 // lea r64, [base + index*scale + disp] (SIB form). `index` must not be RSP.
@@ -636,12 +740,13 @@ lea_r64_m64_indexed :: proc(e: ^Emitter, dst, base, index: Reg, scale: u8, disp:
 // mov r64, [base + disp]
 mov_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	if e.peep.enabled {
+		b, d := peep_addr_fold(e, base, disp, dst)
 		start := len(e.code)
-		if peep_load_fuse(e, dst, base, disp, true, start) {
+		if peep_load_fuse(e, dst, b, d, true, start) {
 			return
 		}
-		emit_mem_op(e, 0x8B, dst, base, disp, true)
-		peep_after_load(e, dst, base, disp, true, start)
+		emit_mem_op(e, 0x8B, dst, b, d, true)
+		peep_after_load(e, dst, b, d, true, start)
 		return
 	}
 	emit_mem_op(e, 0x8B, dst, base, disp, true)
@@ -680,42 +785,50 @@ xor_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) { emit_mem_op(e, 0x3
 
 // imul r64, [base + disp] (0F AF /r).
 imul_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
-	emit_rex(e, true, dst, base)
+	b, _ := arena_rebase(e, base, disp)
+	emit_rex(e, true, dst, b)
 	append(&e.code, 0x0F, 0xAF)
 	emit_mem_modrm(e, dst, base, disp)
 }
 
 // movzx r32, byte [base + disp]
 movzx_r32_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
-	emit_rex(e, false, dst, base)
+	b, _ := arena_rebase(e, base, disp)
+	emit_rex(e, false, dst, b)
 	append(&e.code, 0x0F, 0xB6)
 	emit_mem_modrm(e, dst, base, disp)
 }
 
-// movzx r64, byte [base + disp]
+// movzx r64, byte [base + disp]. The 32-bit destination form already
+// zero-extends into the full 64-bit register, so it needs no REX.W.
 movzx_r64_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
-	emit_rex(e, true, dst, base)
+	b, _ := arena_rebase(e, base, disp)
+	emit_rex(e, false, dst, b)
 	append(&e.code, 0x0F, 0xB6)
 	emit_mem_modrm(e, dst, base, disp)
 }
 
 // movsx r64, byte [base + disp]
 movsx_r64_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
-	emit_rex(e, true, dst, base)
+	b, _ := arena_rebase(e, base, disp)
+	emit_rex(e, true, dst, b)
 	append(&e.code, 0x0F, 0xBE)
 	emit_mem_modrm(e, dst, base, disp)
 }
 
-// movzx r64, word [base + disp]
+// movzx r64, word [base + disp]. As above: the 32-bit destination form
+// zero-extends, no REX.W needed.
 movzx_r64_m16 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
-	emit_rex(e, true, dst, base)
+	b, _ := arena_rebase(e, base, disp)
+	emit_rex(e, false, dst, b)
 	append(&e.code, 0x0F, 0xB7)
 	emit_mem_modrm(e, dst, base, disp)
 }
 
 // movsx r64, word [base + disp]
 movsx_r64_m16 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
-	emit_rex(e, true, dst, base)
+	b, _ := arena_rebase(e, base, disp)
+	emit_rex(e, true, dst, b)
 	append(&e.code, 0x0F, 0xBF)
 	emit_mem_modrm(e, dst, base, disp)
 }
@@ -723,12 +836,13 @@ movsx_r64_m16 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 // mov r32, dword [base + disp] (zero-extends into r64)
 mov_r32_m32 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	if e.peep.enabled {
+		b, d := peep_addr_fold(e, base, disp, dst)
 		start := len(e.code)
-		if peep_load_fuse(e, dst, base, disp, false, start) {
+		if peep_load_fuse(e, dst, b, d, false, start) {
 			return
 		}
-		emit_mem_op(e, 0x8B, dst, base, disp, false)
-		peep_after_load(e, dst, base, disp, false, start)
+		emit_mem_op(e, 0x8B, dst, b, d, false)
+		peep_after_load(e, dst, b, d, false, start)
 		return
 	}
 	emit_mem_op(e, 0x8B, dst, base, disp, false)
@@ -747,7 +861,8 @@ movsxd_r64_m32 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 // mov word [base + disp], src16
 mov_m16_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
 	append(&e.code, 0x66)
-	emit_rex(e, false, src, base)
+	b, _ := arena_rebase(e, base, disp)
+	emit_rex(e, false, src, b)
 	append(&e.code, 0x89)
 	emit_mem_modrm(e, src, base, disp)
 }
@@ -771,13 +886,14 @@ mov_m32_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
 // registers instead of ah/ch/dh/bh) and for the extended registers, but a
 // plain al/cl/dl/bl store needs none.
 mov_m8_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
-	need_rex := (u8(src) & 0x08) != 0 || (u8(base) & 0x08) != 0 || (u8(src) & 0x07) >= 4
+	b, _ := arena_rebase(e, base, disp)
+	need_rex := (u8(src) & 0x08) != 0 || (u8(b) & 0x08) != 0 || (u8(src) & 0x07) >= 4
 	if need_rex {
 		rex := u8(0x40)
 		if (u8(src) & 0x08) != 0 {
 			rex |= 0x04
 		}
-		if (u8(base) & 0x08) != 0 {
+		if (u8(b) & 0x08) != 0 {
 			rex |= 0x01
 		}
 		append(&e.code, rex)
@@ -805,7 +921,8 @@ emit_sse_mem :: proc(e: ^Emitter, prefix: u8, opcode: u8, reg: u8, base: Reg, di
 	if prefix != 0 {
 		append(&e.code, prefix)
 	}
-	emit_rex_bits(e, wide, (reg & 0x08) != 0, false, (u8(base) & 0x08) != 0)
+	b, _ := arena_rebase(e, base, disp)
+	emit_rex_bits(e, wide, (reg & 0x08) != 0, false, (u8(b) & 0x08) != 0)
 	append(&e.code, 0x0F, opcode)
 	emit_mem_modrm(e, Reg(reg), base, disp)
 }
