@@ -2669,6 +2669,459 @@ incremental_try_removed_proc :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 	return true
 }
 
+// ---- signature changes ----
+//
+// A signature edit keeps every declaration count and changes exactly one
+// procedure's declaration skeleton. Resuming it requires the changed
+// procedure's checked record to be rebuilt exactly like a declaration pass and
+// every procedure whose checked tree can depend on it to be re-checked:
+// callers bake the callee's parameter and return types into their trees. The
+// set is the transitive mention closure over the entry package's source files
+// (a mention of a procedure's name pulls the mentioning procedure in, and
+// through it its own name again), which over-approximates the callers instead
+// of trying to prove exactly which references are calls. Everything else - a
+// mention outside a procedure body, a generic procedure in the closure, an
+// unchecked one - falls back to the full check.
+
+// SIGNATURE_CLOSURE_CAP bounds the transitive caller closure a signature
+// resume may re-check: beyond it a full check is the better deal.
+SIGNATURE_CLOSURE_CAP :: 64
+
+// Sig_Mention_File is one entry-package source file the caller scan reads: its
+// current text, its procedures in flattened order and the flattened index of
+// the first one.
+@(private)
+Sig_Mention_File :: struct {
+	text:  string,
+	procs: []ast.Proc,
+	base:  int,
+}
+
+// sig_proc_body_start is the first position of a procedure's body (its
+// signature ends there). A procedure without a body has no body span.
+@(private)
+sig_proc_body_start :: proc(p: ^ast.Proc) -> int {
+	if len(p.body) > 0 {
+		return p.body[0].pos
+	}
+	return p.end_pos
+}
+
+@(private)
+sig_expr_fp :: proc(e: ^ast.Expr) -> packages.Fingerprint {
+	fp := packages.fingerprint_new()
+	hash_expr_opt(&fp, e)
+	return fp
+}
+
+// sig_defaults_changed reports whether a parameter or return default argument
+// was added, removed or edited. A default expression is checked in the
+// callee's context and its calls are part of the program's reachability, so a
+// changed one is not a pure signature edit.
+@(private)
+sig_defaults_changed :: proc(old: ^ast.Proc, new: ^ast.Proc) -> bool {
+	for prm in new.params {
+		if prm.default_expr == nil {
+			continue
+		}
+		found := false
+		for oprm in old.params {
+			if oprm.name != prm.name {
+				continue
+			}
+			if oprm.default_expr == nil || !fingerprints_equal(sig_expr_fp(oprm.default_expr), sig_expr_fp(prm.default_expr)) {
+				return true
+			}
+			found = true
+			break
+		}
+		if !found {
+			return true
+		}
+	}
+	for oprm in old.params {
+		if oprm.default_expr == nil {
+			continue
+		}
+		found := false
+		for prm in new.params {
+			if prm.name == oprm.name {
+				if prm.default_expr == nil {
+					return true
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			return true
+		}
+	}
+	for prm in new.returns {
+		if prm.default_expr == nil {
+			continue
+		}
+		found := false
+		for oprm in old.returns {
+			if oprm.name != prm.name {
+				continue
+			}
+			if oprm.default_expr == nil || !fingerprints_equal(sig_expr_fp(oprm.default_expr), sig_expr_fp(prm.default_expr)) {
+				return true
+			}
+			found = true
+			break
+		}
+		if !found {
+			return true
+		}
+	}
+	for oprm in old.returns {
+		if oprm.default_expr == nil {
+			continue
+		}
+		found := false
+		for prm in new.returns {
+			if prm.name == oprm.name {
+				if prm.default_expr == nil {
+					return true
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			return true
+		}
+	}
+	return false
+}
+
+// incremental_signature_name_unique reports whether `name` names exactly one
+// checked procedure (`pi`) and that procedure belongs to no procedure group.
+// A grouped procedure's calls resolve through group tables a single-record
+// rebuild does not update.
+@(private)
+incremental_signature_name_unique :: proc(state: ^Incremental_State, pi: int, name: string) -> bool {
+	for &g in state.session.proc_groups {
+		if g.name == name {
+			return false
+		}
+		for m in g.members {
+			if m == pi {
+				return false
+			}
+			if m >= 0 && m < len(state.session.program.procs) && state.session.program.procs[m].name == name {
+				return false
+			}
+		}
+	}
+	for &g in state.session.file.proc_groups {
+		if g.name == name {
+			return false
+		}
+		for m in g.members {
+			if m == name {
+				return false
+			}
+		}
+	}
+	count := 0
+	for &p in state.session.program.procs {
+		if p.name == name {
+			count += 1
+		}
+	}
+	return count == 1
+}
+
+// incremental_signature_closure returns the flattened-AST indices whose
+// checked trees may depend on procedure `k`: `k` itself and, transitively,
+// every entry-package procedure whose body mentions the name of a procedure
+// already in the set. It refuses when a mention is outside a procedure body
+// (a constant, global, type, import or signature reference would keep its old
+// checked state), when the file cannot be lexed, or when the closure grows
+// past SIGNATURE_CLOSURE_CAP.
+@(private)
+incremental_signature_closure :: proc(state: ^Incremental_State, new_ast: ^ast.File, k: int, text: string, edited: []int) -> (closure: []int, ok: bool) {
+	files: [dynamic]Sig_Mention_File
+	defer delete(files)
+	append(&files, Sig_Mention_File{text = text, procs = new_ast.procs, base = 0})
+	for j in 0 ..< state.entry_dep_count {
+		if j >= len(state.dep_files) {
+			return nil, false
+		}
+		d := &state.dep_files[j]
+		if d.proc_count == 0 {
+			continue
+		}
+		if d.text == "" || d.proc_start < 0 || d.proc_start + d.proc_count > len(state.session.file.procs) {
+			return nil, false
+		}
+		append(&files, Sig_Mention_File{text = d.text, procs = state.session.file.procs[d.proc_start:d.proc_start + d.proc_count], base = d.proc_start})
+	}
+	tokens: [dynamic][]lexer2.Token
+	defer {
+		for ts in tokens {
+			delete(ts)
+		}
+		delete(tokens)
+	}
+	name_positions: [dynamic][]int
+	defer {
+		for ns in name_positions {
+			delete(ns)
+		}
+		delete(name_positions)
+	}
+	for &f in files {
+		if f.text == "" {
+			return nil, false
+		}
+		file_src: src.File
+		src.file_init(&file_src, "", f.text)
+		dl: diag.List
+		ts := lexer2.lex_all(&file_src, &dl)
+		bad := len(dl.items) > 0
+		diag.destroy(&dl)
+		if bad {
+			delete(ts)
+			return nil, false
+		}
+		append(&tokens, ts)
+		// A declaration's own name token is not a mention; neither is the
+		// package clause's name (a procedure named like its package).
+		ns := make([dynamic]int, 0, len(f.procs) + 1)
+		for &p in f.procs {
+			append(&ns, p.name_pos)
+		}
+		for t, ti in ts {
+			if t.kind == .Token_package {
+				if ti + 1 < len(ts) && ts[ti + 1].kind == .Token_Ident {
+					append(&ns, int(ts[ti + 1].pos))
+				}
+				break
+			}
+		}
+		slice.sort(ns[:])
+		append(&name_positions, ns[:])
+	}
+	seen := make(map[int]bool)
+	defer delete(seen)
+	seen_name := make(map[string]bool)
+	defer delete(seen_name)
+	queue: [dynamic]string
+	defer delete(queue)
+	stack: [dynamic]int
+	defer delete(stack)
+	closure_dyn: [dynamic]int
+	append(&closure_dyn, k)
+	seen[k] = true
+	append(&queue, state.session.file.procs[k].name)
+	seen_name[state.session.file.procs[k].name] = true
+	for qi := 0; qi < len(queue); qi += 1 {
+		name := queue[qi]
+		for &f, fi in files {
+			resize(&stack, 0)
+			next_proc := 0
+			for t in tokens[fi] {
+				if t.kind != .Token_Ident || t.text != name {
+					continue
+				}
+				pos := int(t.pos)
+				lo, hi := 0, len(name_positions[fi])
+				is_decl_name := false
+				for lo < hi {
+					mid := (lo + hi) / 2
+					if name_positions[fi][mid] == pos {
+						is_decl_name = true
+						break
+					} else if name_positions[fi][mid] < pos {
+						lo = mid + 1
+					} else {
+						hi = mid
+					}
+				}
+				if is_decl_name {
+					continue
+				}
+				for len(stack) > 0 && f.procs[stack[len(stack) - 1]].end_pos <= pos {
+					resize(&stack, len(stack) - 1)
+				}
+				for next_proc < len(f.procs) && f.procs[next_proc].pos <= pos {
+					if f.procs[next_proc].end_pos > pos {
+						append(&stack, next_proc)
+					}
+					next_proc += 1
+				}
+				if len(stack) == 0 {
+					// Outside every procedure: a declaration-level reference.
+					return nil, false
+				}
+				for si in stack {
+					p := &f.procs[si]
+					if pos < sig_proc_body_start(p) {
+						// A signature reference keeps its checked state.
+						return nil, false
+					}
+					ai := f.base + si
+					if seen[ai] {
+						continue
+					}
+					seen[ai] = true
+					append(&closure_dyn, ai)
+					if len(closure_dyn) > SIGNATURE_CLOSURE_CAP {
+						return nil, false
+					}
+					if !seen_name[p.name] {
+						seen_name[p.name] = true
+						append(&queue, p.name)
+					}
+				}
+			}
+		}
+	}
+	// A body edited by the same request must be inside the re-check set: its
+	// checked tree is being replaced, and only a re-checked procedure may be
+	// re-emitted.
+	for ai in edited {
+		if !seen[ai] {
+			return nil, false
+		}
+	}
+	return closure_dyn[:], true
+}
+
+
+// incremental_try_signature_change serves a main-file edit that changes
+// exactly one procedure's signature and no other declaration (constant values
+// included); bodies may change only for procedures inside the re-check set.
+// The changed procedure's checked record is rebuilt in place from its new
+// declaration, then it and its transitive mention closure are re-checked. The
+// request falls back whenever the program shape would change (new types,
+// templates, instantiations, globals or groups), the closure is too large, or
+// a member cannot be re-checked in place.
+@(private)
+incremental_try_signature_change :: proc(state: ^Incremental_State, new_ast: ^ast.File, diags: ^diag.List, text: string, new_skel: packages.Fingerprint, edited: []int) -> (changed: []int, ok: bool) {
+	if state == nil || state.session.file == nil || new_ast == nil || text == "" {
+		return nil, false
+	}
+	if state.test_mode {
+		return nil, false
+	}
+	old_n := state.main_counts.procs
+	if old_n < 1 || len(new_ast.procs) != old_n {
+		return nil, false
+	}
+	k := -1
+	for i in 0 ..< old_n {
+		op := &state.session.file.procs[i]
+		np := &new_ast.procs[i]
+		if op.name != np.name {
+			return nil, false
+		}
+		if !fingerprints_equal(proc_skel_fp(op^), proc_skel_fp(np^)) {
+			if k >= 0 {
+				return nil, false
+			}
+			k = i
+		}
+	}
+	if k < 0 {
+		return nil, false
+	}
+	// Everything but the changed declaration must be the session's: put the
+	// session's procedure back and compare the whole skeleton.
+	tmp_procs := make([]ast.Proc, old_n)
+	defer delete(tmp_procs)
+	copy(tmp_procs, new_ast.procs)
+	tmp_procs[k] = state.session.file.procs[k]
+	tmp_file := new_ast^
+	tmp_file.procs = tmp_procs
+	tmp_matches := fingerprints_equal(incremental_fp_with_flattened_loads(hash_file_skeleton(&tmp_file, state.main_counts), state), state.skel_hash)
+	// The view is a stack copy: drop the per-file #load cache keyed by it.
+	free_loads_cache()
+	if !tmp_matches {
+		return nil, false
+	}
+	old_p := &state.session.file.procs[k]
+	new_p := &new_ast.procs[k]
+	if !incremental_plain_proc_guard(old_p) || !incremental_plain_proc_guard(new_p) {
+		return nil, false
+	}
+	if old_p.name == "main" || old_p.name == "context" || old_p.name == "_" {
+		return nil, false
+	}
+	if _, has := proc_load_fp(new_ast, k); has {
+		return nil, false
+	}
+	if _, has := proc_load_fp(state.session.file, k); has {
+		return nil, false
+	}
+	if sig_defaults_changed(old_p, new_p) {
+		return nil, false
+	}
+	if !incremental_signature_name_unique(state, state.session.proc_index_of_apd[k], old_p.name) {
+		return nil, false
+	}
+	closure, closure_ok := incremental_signature_closure(state, new_ast, k, text, edited)
+	if !closure_ok {
+		return nil, false
+	}
+	if state.session.proc_index_of_apd[k] < 0 {
+		// An uncharted procedure (added earlier and kept unchecked) has no
+		// checked record to rebuild in place; a later body edit checks it
+		// afresh, a signature edit falls back.
+		return nil, false
+	}
+	for ai in closure {
+		if ai != k && !incremental_plain_proc_guard(&state.session.file.procs[ai]) {
+			return nil, false
+		}
+		if ai >= len(state.session.proc_index_of_apd) || state.session.proc_index_of_apd[ai] < 0 {
+			return nil, false
+		}
+	}
+	// Guards: a re-check that appends entries could not be replayed
+	// byte-faithfully (a fresh check would not have the stale ones).
+	guard_proc_count := len(state.session.program.procs)
+	guard_type_count := len(state.session.program.types.infos)
+	guard_global_count := len(state.session.program.globals)
+	guard_template_count := len(state.session.templates)
+	guard_inst_count := len(state.session.instantiations)
+	guard_group_count := len(state.session.proc_groups)
+	// The session AST entry is the declaration the record is rebuilt from (and
+	// the body the re-check reads); the request AST lives in the daemon's
+	// persistent arena.
+	state.session.file.procs[k] = new_ast.procs[k]
+	state.session.file.procs[k].source_id = 1
+	if !sema.session_change_proc_signature(&state.session, k, diags) {
+		return nil, false
+	}
+	if !sema.recheck_session_procs(&state.session, closure, diags) {
+		return nil, false
+	}
+	if len(state.session.program.procs) != guard_proc_count ||
+	   len(state.session.program.types.infos) != guard_type_count ||
+	   len(state.session.program.globals) != guard_global_count ||
+	   len(state.session.templates) != guard_template_count ||
+	   len(state.session.instantiations) != guard_inst_count ||
+	   len(state.session.proc_groups) != guard_group_count {
+		inc_debug_log("signature recheck grew the program (procs %d/%d types %d/%d globals %d/%d templates %d/%d insts %d/%d groups %d/%d)",
+			len(state.session.program.procs), guard_proc_count,
+			len(state.session.program.types.infos), guard_type_count,
+			len(state.session.program.globals), guard_global_count,
+			len(state.session.templates), guard_template_count,
+			len(state.session.instantiations), guard_inst_count,
+			len(state.session.proc_groups), guard_group_count)
+		return nil, false
+	}
+	state.skel_hash = new_skel
+	state.skel_base_hash = incremental_fp_with_flattened_loads(hash_file_skeleton_base(new_ast, state.main_counts), state)
+	inc_debug_log("served signature change of %s: %d procedure(s) re-checked", old_p.name, len(closure))
+	return closure, true
+}
+
 // effective_import_alias is the name an import introduces, exactly as the
 // loader derives it: the explicit alias, or the last path segment.
 @(private)
@@ -2936,6 +3389,32 @@ incremental_try_added_import :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 	copy(spliced[:plan.index], old_im[:plan.index])
 	spliced[plan.index] = new_ast.imports[plan.index]
 	copy(spliced[plan.index + 1:], old_im[plan.index:])
+	// The import must be the only change: a file view of the session's
+	// declarations with the import spliced in must hash exactly like the new
+	// parse. Refreshing the skeleton hashes from the new file below would
+	// otherwise swallow a simultaneous signature, constant, global or type
+	// edit and serve a pure replay of the old program. (The view is a stack
+	// copy, so the per-file #load cache is dropped afterwards.)
+	view := new_ast^
+	view.procs = state.session.file.procs[:counts.procs]
+	view.proc_groups = state.session.file.proc_groups[:counts.groups]
+	view.consts = state.session.file.consts[:counts.consts]
+	view.globals = state.session.file.globals[:counts.globals]
+	view.structs = state.session.file.structs[:counts.structs]
+	view.enums = state.session.file.enums[:counts.enums]
+	view.distincts = state.session.file.distincts[:counts.distincts]
+	view.proc_types = state.session.file.proc_types[:counts.proc_types]
+	view.unions = state.session.file.unions[:counts.unions]
+	view.bit_sets = state.session.file.bit_sets[:counts.bit_sets]
+	view.simd_types = state.session.file.simd_types[:counts.simd_types]
+	view.foreign_libs = state.session.file.foreign_libs[:counts.foreigns]
+	view.imports = spliced
+	view_matches := fingerprints_equal(hash_file_skeleton(&view, counts), hash_file_skeleton(new_ast, counts))
+	free_loads_cache()
+	if !view_matches {
+		inc_debug_log("added import: other declarations changed")
+		return false
+	}
 	state.session.file.imports = spliced
 	state.main_counts.imports = counts.imports
 	state.skel_hash = incremental_fp_with_flattened_loads(hash_file_skeleton(new_ast, state.main_counts), state)
@@ -3038,6 +3517,12 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 		// requires rebuilding every cached value derived from them.
 		new_base := incremental_fp_with_flattened_loads(hash_file_skeleton_base(new_ast, state.main_counts), state)
 		if !fingerprints_equal(new_base, state.skel_base_hash) {
+			// A signature edit changes exactly one procedure declaration:
+			// rebuild its checked record and re-check it with its transitive
+			// callers when the closure is small and every doubt resolves.
+			if sig_changed, sig_ok := incremental_try_signature_change(state, new_ast, diags, text, new_skel, changed_dyn[:]); sig_ok {
+				return sig_changed, true
+			}
 			if session_persist_debug() { fmt.eprintln("incremental edit: skeleton base differs") }
 			return nil, false
 		}

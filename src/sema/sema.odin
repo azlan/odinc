@@ -54151,6 +54151,147 @@ name_declared_by_file :: proc(f: ^ast.File, name: string, self: ^ast.Proc) -> bo
 	return false
 }
 
+// session_proc_decl_from_ast resolves the declaration of one plain top-level
+// procedure against the session's type tables exactly like the declaration
+// pass: parameters, returns and the context local. It registers nothing in the
+// program; the types a signature needs are added to the shared type table,
+// which callers guard (a growing table cannot be replayed byte-faithfully).
+@(private)
+session_proc_decl_from_ast :: proc(s: ^Session, apd: ^ast.Proc, diags: ^diag.List, allow_defaults: bool = false) -> (cp: checked.Procedure, ok: bool) {
+	s.const_env.diags = diags
+	s.const_env.tt = &s.program.types
+	s.const_env.program = &s.program
+	s.const_env.enums = &s.enum_infos
+	c: Checker
+	c.program = &s.program
+	c.const_env = &s.const_env
+	c.enums = &s.enum_infos
+	c.ast_file = s.file
+	c.file_globals = s.file.globals
+	c.diags = diags
+
+	cp.name = apd.name
+	cp.context_local = -1
+	cp.variadic_index = -1
+	cp.variadic_elem = types.INVALID
+	cp.is_variadic = apd.variadic
+	cp.has_context = !apd.contextless
+	cp.foreign_link_name = apd.foreign_link_name
+	cp.optional_ok = apd.optional_ok
+	cp.no_bounds_check = apd.no_bounds_check || checked.no_bounds_check_all
+	cp.force_inline = apd.force_inline
+	cp.force_no_inline = apd.force_no_inline
+	for &param in apd.params {
+		if param.name != "" && param.name[0] == '$' { return cp, false }
+		if param.type_expr == nil || (param.default_expr != nil && !allow_defaults) { return cp, false }
+		for i in 0 ..< len(cp.locals) {
+			if cp.locals[i].name == param.name && param.name != "" && param.name != "_" { return cp, false }
+		}
+		// Parallel to the parameter locals, like the declaration pass: call
+		// sites (a recursive call included) index it by parameter.
+		append_fast(&cp.defaults, param.default_expr)
+		ste := scoped_type_expr_begin(&c, param.type_expr)
+		pt, pt_ok := resolve_type_expr(&s.program.types, param.type_expr, diags, "parameter type")
+		scoped_type_expr_end(&c, &ste)
+		if !pt_ok || pt == types.INVALID || pt == types.VOID { return cp, false }
+		if param.variadic {
+			cp.variadic_elem = pt
+			cp.variadic_index = len(cp.locals)
+			pt = types.add_slice(&s.program.types, pt)
+		}
+		by_ptr := param.by_ptr && !param.variadic
+		if by_ptr {
+			pt = types.add_pointer(&s.program.types, pt)
+		}
+		append_fast(&cp.locals, checked.Local{name = param.name, type = pt, pos = param.name_pos, any_int = param.any_int, by_ptr = by_ptr})
+	}
+	cp.param_count = len(cp.locals)
+	if len(apd.returns) > 0 {
+		for &rp in apd.returns {
+			if rp.type_expr == nil || rp.default_expr != nil { return cp, false }
+			ste := scoped_type_expr_begin(&c, rp.type_expr)
+			rt, rt_ok := resolve_type_expr(&s.program.types, rp.type_expr, diags, "return type")
+			scoped_type_expr_end(&c, &ste)
+			if !rt_ok || rt == types.INVALID || rt == types.VOID { return cp, false }
+			li := -1
+			if rp.name != "" {
+				for loc in cp.locals {
+					if loc.name == rp.name { return cp, false }
+				}
+				li = len(cp.locals)
+				append_fast(&cp.locals, checked.Local{name = rp.name, type = rt, pos = rp.name_pos})
+			}
+			append_fast(&cp.returns, checked.Return_Info{type = rt, name = rp.name, local = li})
+		}
+	} else if apd.return_type != nil {
+		if apd.return_type.name == "never" {
+			cp.is_never = true
+		}
+		ste := scoped_type_expr_begin(&c, apd.return_type)
+		rt, rt_ok := resolve_type_expr(&s.program.types, apd.return_type, diags, "return type")
+		scoped_type_expr_end(&c, &ste)
+		if !rt_ok || rt == types.INVALID || (rt == types.VOID && apd.return_type.name != "never") { return cp, false }
+		if !cp.is_never {
+			append_fast(&cp.returns, checked.Return_Info{type = rt, local = -1})
+		}
+	}
+	if len(cp.returns) == 0 {
+		cp.return_type = types.VOID
+	} else if len(cp.returns) == 1 {
+		cp.return_type = cp.returns[0].type
+	} else {
+		cp.return_type = types.VOID
+	}
+	if cp.has_context {
+		has_user_context := false
+		for loc in cp.locals {
+			if loc.name == "context" {
+				has_user_context = true
+				break
+			}
+		}
+		if has_user_context {
+			cp.has_context = false
+		} else {
+			cp.context_local = len(cp.locals)
+			append_fast(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&s.program.types, apd.name, true, apd.body), pos = apd.name_pos})
+		}
+	} else if apd.contextless && ast_body_uses_context(apd.body) {
+		cp.context_local = len(cp.locals)
+		append_fast(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&s.program.types, apd.name, false, apd.body), pos = apd.name_pos})
+	}
+	cp.body_local_base = len(cp.locals)
+	return cp, true
+}
+
+// session_change_proc_signature replaces the checked record of an existing
+// session procedure with one resolved from its edited AST declaration. The
+// procedure keeps its program index, so procedure order, name indexes and
+// every index-based reference stay valid; only the declaration-derived state
+// is rebuilt. The caller re-checks the body and every caller afterwards
+// through recheck_session_procs. Returns false when the declaration cannot be
+// resolved; the caller then falls back to a full check.
+session_change_proc_signature :: proc(s: ^Session, apd_index: int, diags: ^diag.List) -> bool {
+	if s == nil || s.file == nil || apd_index < 0 || apd_index >= len(s.file.procs) || apd_index >= len(s.proc_index_of_apd) {
+		return false
+	}
+	pi := s.proc_index_of_apd[apd_index]
+	if pi < 0 || pi >= len(s.program.procs) {
+		return false
+	}
+	apd := &s.file.procs[apd_index]
+	if s.program.procs[pi].name != apd.name {
+		return false
+	}
+	cp, decl_ok := session_proc_decl_from_ast(s, apd, diags, true)
+	if !decl_ok {
+		return false
+	}
+	checked.destroy_procedure(&s.program.procs[pi])
+	s.program.procs[pi] = cp
+	return true
+}
+
 // session_add_proc checks one procedure that is new to the session's AST (its
 // declaration did not exist when the session was checked): the signature is
 // resolved, a checked record is appended to the program and the body is
@@ -54204,110 +54345,10 @@ session_add_proc :: proc(s: ^Session, apd_index: int, diags: ^diag.List) -> bool
 	saved_insts := len(s.instantiations)
 	saved_groups := len(s.proc_groups)
 
-	s.const_env.diags = diags
-	s.const_env.tt = &s.program.types
-	s.const_env.program = &s.program
-	s.const_env.enums = &s.enum_infos
-	c: Checker
-	c.program = &s.program
-	c.const_env = &s.const_env
-	c.enums = &s.enum_infos
-	c.ast_file = s.file
-	c.file_globals = s.file.globals
-	c.diags = diags
-
-	cp: checked.Procedure
-	cp.name = apd.name
-	cp.context_local = -1
-	cp.variadic_index = -1
-	cp.variadic_elem = types.INVALID
-	cp.is_variadic = apd.variadic
-	cp.has_context = !apd.contextless
-	cp.foreign_link_name = apd.foreign_link_name
-	cp.optional_ok = apd.optional_ok
-	cp.no_bounds_check = apd.no_bounds_check || checked.no_bounds_check_all
-	cp.force_inline = apd.force_inline
-	cp.force_no_inline = apd.force_no_inline
-	for &param in apd.params {
-		if param.name != "" && param.name[0] == '$' { return false }
-		if param.type_expr == nil || param.default_expr != nil { return false }
-		for i in 0 ..< len(cp.locals) {
-			if cp.locals[i].name == param.name && param.name != "" && param.name != "_" { return false }
-		}
-		// Parallel to the parameter locals, like the declaration pass: call
-		// sites (a recursive call included) index it by parameter.
-		append_fast(&cp.defaults, param.default_expr)
-		ste := scoped_type_expr_begin(&c, param.type_expr)
-		pt, pt_ok := resolve_type_expr(&s.program.types, param.type_expr, diags, "parameter type")
-		scoped_type_expr_end(&c, &ste)
-		if !pt_ok || pt == types.INVALID || pt == types.VOID { return false }
-		if param.variadic {
-			cp.variadic_elem = pt
-			cp.variadic_index = len(cp.locals)
-			pt = types.add_slice(&s.program.types, pt)
-		}
-		by_ptr := param.by_ptr && !param.variadic
-		if by_ptr {
-			pt = types.add_pointer(&s.program.types, pt)
-		}
-		append_fast(&cp.locals, checked.Local{name = param.name, type = pt, pos = param.name_pos, any_int = param.any_int, by_ptr = by_ptr})
+	cp, decl_ok := session_proc_decl_from_ast(s, apd, diags)
+	if !decl_ok {
+		return false
 	}
-	cp.param_count = len(cp.locals)
-	if len(apd.returns) > 0 {
-		for &rp in apd.returns {
-			if rp.type_expr == nil || rp.default_expr != nil { return false }
-			ste := scoped_type_expr_begin(&c, rp.type_expr)
-			rt, rt_ok := resolve_type_expr(&s.program.types, rp.type_expr, diags, "return type")
-			scoped_type_expr_end(&c, &ste)
-			if !rt_ok || rt == types.INVALID || rt == types.VOID { return false }
-			li := -1
-			if rp.name != "" {
-				for loc in cp.locals {
-					if loc.name == rp.name { return false }
-				}
-				li = len(cp.locals)
-				append_fast(&cp.locals, checked.Local{name = rp.name, type = rt, pos = rp.name_pos})
-			}
-			append_fast(&cp.returns, checked.Return_Info{type = rt, name = rp.name, local = li})
-		}
-	} else if apd.return_type != nil {
-		if apd.return_type.name == "never" {
-			cp.is_never = true
-		}
-		ste := scoped_type_expr_begin(&c, apd.return_type)
-		rt, rt_ok := resolve_type_expr(&s.program.types, apd.return_type, diags, "return type")
-		scoped_type_expr_end(&c, &ste)
-		if !rt_ok || rt == types.INVALID || (rt == types.VOID && apd.return_type.name != "never") { return false }
-		if !cp.is_never {
-			append_fast(&cp.returns, checked.Return_Info{type = rt, local = -1})
-		}
-	}
-	if len(cp.returns) == 0 {
-		cp.return_type = types.VOID
-	} else if len(cp.returns) == 1 {
-		cp.return_type = cp.returns[0].type
-	} else {
-		cp.return_type = types.VOID
-	}
-	if cp.has_context {
-		has_user_context := false
-		for loc in cp.locals {
-			if loc.name == "context" {
-				has_user_context = true
-				break
-			}
-		}
-		if has_user_context {
-			cp.has_context = false
-		} else {
-			cp.context_local = len(cp.locals)
-			append_fast(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&s.program.types, apd.name, true, apd.body), pos = apd.name_pos})
-		}
-	} else if apd.contextless && ast_body_uses_context(apd.body) {
-		cp.context_local = len(cp.locals)
-		append_fast(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&s.program.types, apd.name, false, apd.body), pos = apd.name_pos})
-	}
-	cp.body_local_base = len(cp.locals)
 
 	// The body check below takes a pointer into program.procs: never let an
 	// append during it move the backing array.

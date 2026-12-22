@@ -386,3 +386,61 @@ test_import_path_matches_package :: proc(t: ^testing.T) {
 	testing.expect_value(t, effective_import_alias(ast.Import_Decl{alias = "s", path = "core:strings"}), "s")
 	testing.expect_value(t, effective_import_alias(ast.Import_Decl{path = "core:mem/virtual"}), "virtual")
 }
+
+// A signature change resumes only when the default arguments are unchanged:
+// a default expression's calls are part of the program's reachability, and the
+// checked record rebuild takes the defaults from the declaration.
+@(test)
+test_sig_defaults_changed :: proc(t: ^testing.T) {
+	parse := proc(text: string) -> ^ast.File { return dep_guard_parse(text) }
+	if parse == nil { testing.fail(t); return }
+	base := parse(`package main
+
+f :: proc(a: int, b: int = 2) -> int {
+	return a + b
+}
+`)
+	if base == nil || len(base.procs) != 1 {
+		testing.fail(t)
+		return
+	}
+	unchanged := parse(`package main
+
+f :: proc(a: int, b: int = 2) -> int {
+	return a + b
+}
+`)
+	renamed := parse(`package main
+
+f :: proc(x: int, b: int = 2) -> int {
+	return x + b
+}
+`)
+	changed_value := parse(`package main
+
+f :: proc(a: int, b: int = 3) -> int {
+	return a + b
+}
+`)
+	added := parse(`package main
+
+f :: proc(a: int, b: int = 2, c: int = 4) -> int {
+	return a + b + c
+}
+`)
+	removed := parse(`package main
+
+f :: proc(a: int, b: int) -> int {
+	return a + b
+}
+`)
+	if unchanged == nil || renamed == nil || changed_value == nil || added == nil || removed == nil {
+		testing.fail(t)
+		return
+	}
+	testing.expect(t, !sig_defaults_changed(&base.procs[0], &unchanged.procs[0]), "identical declaration")
+	testing.expect(t, !sig_defaults_changed(&base.procs[0], &renamed.procs[0]), "renamed default-less parameter")
+	testing.expect(t, sig_defaults_changed(&base.procs[0], &changed_value.procs[0]), "changed default value")
+	testing.expect(t, sig_defaults_changed(&base.procs[0], &added.procs[0]), "added default")
+	testing.expect(t, sig_defaults_changed(&base.procs[0], &removed.procs[0]), "removed default")
+}
