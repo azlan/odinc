@@ -861,6 +861,30 @@ lit_needs_normalize :: proc(kind: types.Kind, value: u64) -> bool {
 	return true
 }
 
+// conversion_needs_normalize reports whether converting a canonical value of
+// kind `src` to `dst` still needs the dst normalization. The canonical form of
+// an unsigned kind is a subset of the wider unsigned range and of the positive
+// signed range, and a signed value sign-extends into wider signed kinds - in
+// those cases the register already holds the canonical dst value.
+@(private)
+conversion_needs_normalize :: proc(src, dst: types.Kind) -> bool {
+	if !is_int_scalar_kind(dst) || src == dst {
+		return false
+	}
+	sb := int_scalar_size(src)
+	db := int_scalar_size(dst)
+	s_signed := is_signed_int_kind(src)
+	d_signed := is_signed_int_kind(dst)
+	if !d_signed {
+		// Canonical dst is zero-extended: an unsigned source no wider than
+		// dst is already there.
+		return !(!s_signed && sb <= db)
+	}
+	// Canonical dst is sign-extended: a signed source no wider than dst, or
+	// an unsigned one strictly narrower (its top bit is clear).
+	return !((s_signed && sb <= db) || (!s_signed && sb < db))
+}
+
 // mask_keeps_canonical reports whether `x & mask` (mask is the unsigned
 // 64-bit mask) is already in the canonical register form of `kind`: the
 // result is at most mask, so it is canonical when mask fits in the kind's
@@ -6386,6 +6410,11 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		// M8.187: a leaf index (literal or scalar local) is evaluated straight
 		// into RDX, so the base pointer and length stay in RAX/RCX instead of
 		// round-tripping through the machine stack.
+		// `a[0]` in unchecked code: neither the bounds check nor the scaled add
+		// needs the index, so the whole index tail disappears.
+		zero_idx := p.no_bounds_check && expr.right != nil && expr.right.kind == .Int_Literal &&
+			expr.right.int_value == 0 && expr.right.int_hi == 0 &&
+			(arr_info.key_elem == types.INVALID || types.info_of(&p.m.program.types, arr_info.key_elem).enum_min_value == 0)
 		fast_index := false
 		if fixed_cap {
 			mov_r64_m64(e, .RCX, .RAX, i32(types.fixed_cap_len_offset(&p.m.program.types, types.elem_of(&p.m.program.types, arr_type), types.info_of(&p.m.program.types, arr_type).array_len)))
@@ -6400,14 +6429,14 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				mov_r64_m64(e, .RCX, .RAX, 8) // length
 				mov_r64_m64(e, .RAX, .RAX, 0) // data pointer
 			}
-			if emit_simple_operand_to_reg(p, expr.right, .RDX) {
+			if zero_idx || emit_simple_operand_to_reg(p, expr.right, .RDX) {
 				fast_index = true
 			} else {
 				push_rax(p)
 				push_reg(p, .RCX)
 			}
 		} else if base_kind == .Array || base_kind == .Pointer || base_kind == .Multi_Pointer {
-			if emit_simple_operand_to_reg(p, expr.right, .RDX) {
+			if zero_idx || emit_simple_operand_to_reg(p, expr.right, .RDX) {
 				fast_index = true
 			} else {
 				push_rax(p)
@@ -6470,14 +6499,18 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 
 		if fast_index {
-			switch elem_size {
-			case 1:
-				add_r64_r64(e, .RAX, .RDX)
-			case 2, 4, 8:
-				lea_r64_m64_indexed(e, .RAX, .RAX, .RDX, u8(elem_size), 0)
-			case:
-				emit_scale_reg(p, .RDX, elem_size)
-				add_r64_r64(e, .RAX, .RDX)
+			if zero_idx {
+				// The element address is the base itself.
+			} else {
+				switch elem_size {
+				case 1:
+					add_r64_r64(e, .RAX, .RDX)
+				case 2, 4, 8:
+					lea_r64_m64_indexed(e, .RAX, .RAX, .RDX, u8(elem_size), 0)
+				case:
+					emit_scale_reg(p, .RDX, elem_size)
+					add_r64_r64(e, .RAX, .RDX)
+				}
 			}
 		} else {
 			emit_scale_reg(p, .RAX, elem_size)
@@ -14262,6 +14295,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			}
 			emit_f64x_to_i128(p, dst == .I128)
 		} else {
+			is_float_src := src == .F32 || src == .F64 || src == .F16
 			if src == .F32 {
 				cvttss2si_r64_xmm(e, .RAX, .XMM0)
 			} else if src == .F64 {
@@ -14272,8 +14306,12 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				cvttss2si_r64_xmm(e, .RAX, .XMM0)
 			}
 			// Integer-to-integer conversions wrap/truncate to the target width and
-			// re-establish the canonical sign/zero extension.
-			emit_normalize_rax(e, dst)
+			// re-establish the canonical sign/zero extension. A float source's
+			// 64-bit result always needs that; a canonical integer source already
+			// in the target's range needs nothing (see conversion_needs_normalize).
+			if is_float_src || conversion_needs_normalize(src, dst) {
+				emit_normalize_rax(e, dst)
+			}
 			if dst == .U128 || dst == .I128 {
 				if src == .I128 || src == .U128 {
 					// high word already in RDX from the source expression
@@ -18414,6 +18452,10 @@ simple_operand_supported :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> bool 
 		if !is_int_scalar_kind(types.kind_of(tt, expr.type)) {
 			return false
 		}
+		if expr.left != nil && expr.left.kind == .Int_Literal && expr.left.int_hi == 0 && expr.binary_op == .Add {
+			_, fits := imm32_exact(expr.left.int_value)
+			return fits && simple_operand_supported(p, expr.right)
+		}
 		if expr.right == nil || expr.right.kind != .Int_Literal || expr.right.int_hi != 0 {
 			return false
 		}
@@ -18497,29 +18539,51 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 	case .Binary:
 		// `leaf ± literal` (see simple_operand_supported): validate fully
 		// before emitting anything, since callers fall back to the generic
-		// path when this returns false.
+		// path when this returns false. `literal + leaf` is the same by
+		// commutativity of addition.
 		if expr.binary_op != .Add && expr.binary_op != .Sub {
 			return false
 		}
-		if !is_int_scalar_kind(types.kind_of(tt, expr.type)) {
+		kind_b := types.kind_of(tt, expr.type)
+		if !is_int_scalar_kind(kind_b) {
 			return false
 		}
-		if expr.right == nil || expr.right.kind != .Int_Literal || expr.right.int_hi != 0 {
-			return false
-		}
-		imm, fits := imm32_exact(expr.right.int_value)
-		if !fits {
-			return false
-		}
-		if !emit_simple_operand_to_reg(p, expr.left, dst) {
-			return false
-		}
-		if expr.binary_op == .Add {
-			add_r64_imm32(e, dst, imm)
+		imm: u32
+		fits := false
+		if expr.left != nil && expr.left.kind == .Int_Literal && expr.left.int_hi == 0 && expr.binary_op == .Add {
+			if !simple_operand_supported(p, expr.right) {
+				return false
+			}
+			imm, fits = imm32_exact(expr.left.int_value)
+			if !fits {
+				return false
+			}
+			if !emit_simple_operand_to_reg(p, expr.right, dst) {
+				return false
+			}
 		} else {
-			sub_r64_imm32(e, dst, imm)
+			if expr.right == nil || expr.right.kind != .Int_Literal || expr.right.int_hi != 0 {
+				return false
+			}
+			imm, fits = imm32_exact(expr.right.int_value)
+			if !fits {
+				return false
+			}
+			if !emit_simple_operand_to_reg(p, expr.left, dst) {
+				return false
+			}
 		}
-		emit_normalize_reg(e, types.kind_of(tt, expr.type), dst)
+		if kind_b == .U32 {
+			// The 32-bit form zero-extends: canonical u32 without a fixup.
+			emit_alu_r32_imm32(e, 0 if expr.binary_op == .Add else 5, dst, imm)
+		} else {
+			if expr.binary_op == .Add {
+				add_r64_imm32(e, dst, imm)
+			} else {
+				sub_r64_imm32(e, dst, imm)
+			}
+			emit_normalize_reg(e, kind_b, dst)
+		}
 		return true
 	}
 	return false

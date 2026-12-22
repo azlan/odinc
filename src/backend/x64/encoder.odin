@@ -775,6 +775,21 @@ add_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	emit_alu_r64_imm32(e, 0, dst, imm)
 }
 
+// ALU r32, imm32 (no REX.W: the result is zero-extended into the register).
+emit_alu_r32_imm32 :: proc(e: ^Emitter, extension: u8, dst: Reg, imm: u32) {
+	if extension != 7 { // cmp only writes flags
+		peep_kill(e, dst)
+	}
+	emit_rex_bits(e, false, false, false, (u8(dst) & 0x08) != 0)
+	rm := u8(dst) & 0x07
+	if imm <= 127 {
+		append(&e.code, 0x83, 0xC0 | ((extension & 0x07) << 3) | rm, u8(imm))
+	} else {
+		append(&e.code, 0x81, 0xC0 | ((extension & 0x07) << 3) | rm)
+		emit_u32(e, imm)
+	}
+}
+
 // and r32, imm32 (no REX.W: the upper 32 bits are zeroed).
 and_r32_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	peep_kill(e, dst)
