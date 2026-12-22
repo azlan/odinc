@@ -325,6 +325,9 @@ Module_Builder :: struct {
 	shared: bool,
 	ti_data_start: int,
 	ti_region: Proc_Emit_Range,
+	// Offset of the shared all-zero region (see ti_zero_region), 0 until
+	// the first request.
+	ti_zero_off: int,
 	// Interned type-info name blobs (field, package, enum member and parameter
 	// names) by their offset in the data image: the same name repeats across
 	// hundreds of types, and a name is just a {ptr, len} header pointing here.
@@ -26704,6 +26707,30 @@ ti_put_slice :: proc(m: ^Module_Builder, slot_off: int, target_off: int, length:
 	ti_put_u64(m.data[:], slot_off + 8, u64(length))
 }
 
+// ti_zero_region returns an offset of `need` zero bytes, shared by every
+// type-info array that is entirely zero (field tags and flags are, for almost
+// every struct). The region is reserved once, wide enough for the widest
+// struct in the table, and the runtime only ever reads these arrays.
+@(private)
+ti_zero_region :: proc(m: ^Module_Builder, need: int) -> int {
+	if m.ti_zero_off == 0 {
+		max_fields := 1
+		tt := &m.program.types
+		for _, tid in tt.infos {
+			id := types.ID(tid)
+			if types.kind_of(tt, id) != .Struct {
+				continue
+			}
+			n := len(types.struct_data(tt, id).fields)
+			if n > max_fields {
+				max_fields = n
+			}
+		}
+		m.ti_zero_off = ti_alloc_data(m, max_fields * 16, 8)
+	}
+	return m.ti_zero_off
+}
+
 // ti_name interns a type-info name blob in the data image and returns its
 // offset: identical names share one copy (the headers are {ptr, len}, so two
 // fields named "data" pointing at the same bytes is exactly equivalent).
@@ -27373,7 +27400,14 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 			bf_names_off := ti_alloc_data(m, bf_count * 16, 8)
 			bf_sizes_off := ti_alloc_data(m, bf_count * 8, 8)
 			bf_offsets_off := ti_alloc_data(m, bf_count * 8, 8)
-			bf_tags_off := ti_alloc_data(m, bf_count * 16, 8)
+			bf_has_tags := false
+			for f in data.fields {
+				if len(f.tag) > 0 {
+					bf_has_tags = true
+					break
+				}
+			}
+			bf_tags_off := bf_has_tags ? ti_alloc_data(m, bf_count * 16, 8) : ti_zero_region(m, bf_count * 16)
 			for f, fi in data.fields {
 				ti_put_ptr(m, bf_types_off + fi * 8, ti_off_of(m, f.type, ti_struct))
 				str_off := ti_name(m, f.name)
@@ -27394,11 +27428,27 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 			return off
 		}
 		count := len(data.fields)
+		has_tags := false
+		has_flags := false
+		for f in data.fields {
+			if len(f.tag) > 0 {
+				has_tags = true
+			}
+			if f.is_using || f.is_subtype {
+				has_flags = true
+			}
+			for ti_ in 0 ..< len(f.tag) - 8 {
+				if f.tag[ti_:ti_+9] == "soa_split" {
+					has_flags = true
+					break
+				}
+			}
+		}
 		types_off := ti_alloc_data(m, count * 8, 8)
 		names_off := ti_alloc_data(m, count * 16, 8)
 		offsets_off := ti_alloc_data(m, count * 8, 8)
-		flags_off := ti_alloc_data(m, count, 1)
-		tags_off := ti_alloc_data(m, count * 16, 8)
+		flags_off := has_flags ? ti_alloc_data(m, count, 1) : ti_zero_region(m, count)
+		tags_off := has_tags ? ti_alloc_data(m, count * 16, 8) : ti_zero_region(m, count * 16)
 		for f, fi in data.fields {
 			ti_put_ptr(m, types_off + fi * 8, ti_off_of(m, f.type, ti_struct))
 			str_off := ti_name(m, f.name)
