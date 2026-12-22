@@ -214,6 +214,7 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 		gi.zero_initialized = g.zero_initialized
 		gi.is_const = g.is_const
 		gi.is_thread_local = g.is_thread_local
+		gi.is_rodata = g.is_rodata
 		gi.is_foreign = g.is_foreign
 		gi.foreign_link_name = g.foreign_link_name
 		gi.is_export = g.is_export

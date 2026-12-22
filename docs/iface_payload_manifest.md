@@ -46,6 +46,14 @@ measured miss classes (bst, `docs/emit_replay.md` S8.3) are:
   current program (procedure by name/instantiation key, global by name, type by
   canonical key, TLS layout when used). Any failure is a miss.
 
+- **Attributes of a global travel with its record.** A skipped package's
+  synthesized AST shells have no attributes, so any `@(...)` that changes a
+  global's storage or initialization must be part of the payload. `@(rodata)`
+  is carried (`Interface_Global.is_rodata`): without it a rodata global was
+  materialized as an ordinary `.data` global - a different section, runtime
+  initialization instead of a static image, and a different index in every run
+  (`docs/emit_replay.md` S8.3).
+
 ## 3. Phased design
 
 ### Phase 1 (landed): re-link specialization records into groups

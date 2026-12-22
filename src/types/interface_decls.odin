@@ -158,6 +158,12 @@ Interface_Global :: struct {
 	zero_initialized:  bool,
 	is_const:          bool,
 	is_thread_local:   bool,
+	// @(rodata): the global's storage is in the read-only image and its
+	// initialization is emitted statically (docs/emit_replay.md). The AST
+	// shell of a skipped package carries no attributes, so this must travel
+	// with the payload or the pruned program places the global in .data and
+	// initializes it at runtime instead.
+	is_rodata:         bool,
 	is_foreign:        bool,
 	foreign_link_name: string,
 	is_export:         bool,
@@ -676,6 +682,7 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls, m
 		ew_bool(&section, g.zero_initialized)
 		ew_bool(&section, g.is_const)
 		ew_bool(&section, g.is_thread_local)
+		ew_bool(&section, g.is_rodata)
 		ew_bool(&section, g.is_foreign)
 		ew_string(&section, g.foreign_link_name)
 		ew_bool(&section, g.is_export)
@@ -820,6 +827,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		g.zero_initialized = er_bool(sr)
 		g.is_const = er_bool(sr)
 		g.is_thread_local = er_bool(sr)
+		g.is_rodata = er_bool(sr)
 		g.is_foreign = er_bool(sr)
 		g.foreign_link_name = er_string(sr)
 		g.is_export = er_bool(sr)

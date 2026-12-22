@@ -179,6 +179,10 @@ test_interface_decl_payload :: proc(t: ^testing.T) {
 		type = foo_ptr,
 		int_value = 7,
 		zero_initialized = true,
+		// @(rodata) decides the global's section and whether its init is
+		// static or runs at startup: it must survive the round trip
+		// (docs/emit_replay.md S8.3).
+		is_rodata = true,
 		has_const_value = true,
 		const_value = Interface_Const_Value{type = foo, int_value = 9},
 		inits = []Interface_Global_Init{
@@ -263,6 +267,7 @@ test_interface_decl_payload :: proc(t: ^testing.T) {
 		testing.expect_value(t, g.type, add_pointer(&dst, foo2))
 		testing.expect_value(t, g.int_value, u64(7))
 		testing.expect(t, g.zero_initialized)
+		testing.expect(t, g.is_rodata)
 		testing.expect(t, g.has_const_value)
 		testing.expect_value(t, g.const_value.type, foo2)
 		testing.expect_value(t, g.const_value.int_value, u64(9))

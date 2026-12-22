@@ -51139,7 +51139,9 @@ types.add_alias(&program.types, cd.name, tid)
 				zero_initialized = rec_g.zero_initialized,
 				is_const = rec_g.is_const,
 				is_thread_local = rec_g.is_thread_local,
-				is_rodata = gd.is_rodata,
+				// The AST shell of a skipped package has no attributes; the
+				// payload is the only source of @(rodata) there.
+				is_rodata = gd.is_rodata || rec_g.is_rodata,
 				is_foreign = rec_g.is_foreign,
 				align = rec_g.align,
 				foreign_link_name = strings.clone(rec_g.foreign_link_name),

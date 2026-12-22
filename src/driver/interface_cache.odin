@@ -31,10 +31,10 @@ import "../sema"
 import "../checked"
 
 @(private)
-INTERFACE_CACHE_FORMAT :: "odinc-iface-v2"
+INTERFACE_CACHE_FORMAT :: "odinc-iface-v3"
 
 @(private)
-IFACE_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'I', 'F', '0', '2'}
+IFACE_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'I', 'F', '0', '3'}
 
 @(private)
 IFACE_HEADER_SIZE :: 32
