@@ -772,14 +772,14 @@ started (matched by `/proc/<pid>/exe` plus the private cache dir in their
 environment). Each compiler invocation is capped by a timeout and an 8 GB
 address-space limit.
 
-Results (2026-12-23, this worktree, final compiler): `hello` and `bst`
-three seeds x 100 steps each with both references, `ols` three seeds x 100
-steps with `--ref-mode same` - 0 findings. One layout-only difference in
-`bst` (100 steps x 3 seeds) and 17/24/16 per OLS seed remain: daemon-replayed
-emissions of the same size, non-canonical by design (above). The daemon
-served 16-32 of every 100 steps, and after a restart the on-disk session
-served the next build (session resumed in 1-5 steps per run; 2-3 rejected,
-which is the documented fallback).
+Results (2026-12-23, this worktree, final compiler): five seeds x 150
+steps for each of `hello`, `bst`, `testing` (both references) and `ols`
+(`--ref-mode same`) - 20 runs, 3000 steps, 0 findings. 161 steps were
+layout-only differences (hello 67, bst 9, testing 65, ols 20 of 750 each):
+daemon-replayed emissions of the same size, non-canonical by design
+(above). The daemon served 159-255 of every 750 steps per workload, and
+after a restart the on-disk session served the next build (1-9 resumes per
+run; 5-16 rejected, which is the documented fallback).
 
 Earlier runs found four divergences, all fixed:
 
