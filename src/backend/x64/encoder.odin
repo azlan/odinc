@@ -1,5 +1,8 @@
 package x64
 
+import "base:intrinsics"
+import "base:runtime"
+
 // Reg values are the hardware register numbers used in ModRM/REX/opcode fields.
 Reg :: enum u8 {
 	RAX = 0,
@@ -158,6 +161,23 @@ PEEP_CACHE_N :: 8
 
 // Emitter appends x86-64 machine code to a contiguous byte buffer.
 // Label and relocation fixups will live alongside this in the procedure emitter.
+// code_u8 appends one byte to a code buffer. append(&[dynamic]u8, b) lowers
+// to a chain of generic runtime calls (append_elem -> __dynamic_array_append ->
+// mem_copy) that costs ~100 instructions per byte; the emitter appends
+// millions of bytes, so the no-growth path - the overwhelmingly common one -
+// is written out directly. The length is bumped through the runtime's own
+// Raw_Dynamic_Array view of the array (the same cast core:runtime uses in its
+// dynamic-array builtins), never by more than the checked capacity.
+code_u8 :: #force_inline proc(code: ^[dynamic]u8, b: u8) {
+	raw := (^runtime.Raw_Dynamic_Array)(code)
+	if raw.len < raw.cap {
+		([^]u8)(raw.data)[raw.len] = b
+		raw.len += 1
+	} else {
+		append(code, b)
+	}
+}
+
 Emitter :: struct {
 	code: [dynamic]u8,
 	peep: Peep_State,
@@ -574,15 +594,12 @@ emitter_destroy :: proc(e: ^Emitter) {
 
 @(private)
 emit_u32 :: proc(e: ^Emitter, v: u32) {
-	append(&e.code, u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24))
+	code_u8(&e.code, u8(v)); code_u8(&e.code, u8(v >> 8)); code_u8(&e.code, u8(v >> 16)); code_u8(&e.code, u8(v >> 24))
 }
 
 @(private)
 emit_u64 :: proc(e: ^Emitter, v: u64) {
-	append(&e.code,
-		u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24),
-		u8(v >> 32), u8(v >> 40), u8(v >> 48), u8(v >> 56),
-	)
+	code_u8(&e.code, u8(v)); code_u8(&e.code, u8(v >> 8)); code_u8(&e.code, u8(v >> 16)); code_u8(&e.code, u8(v >> 24)); code_u8(&e.code, u8(v >> 32)); code_u8(&e.code, u8(v >> 40)); code_u8(&e.code, u8(v >> 48)); code_u8(&e.code, u8(v >> 56))
 }
 
 @(private)
@@ -593,7 +610,7 @@ emit_rex_bits :: proc(e: ^Emitter, w, r, x, b: bool) {
 	if x { rex |= 0x02 }
 	if b { rex |= 0x01 }
 	if rex != 0x40 {
-		append(&e.code, rex)
+		code_u8(&e.code, rex)
 	}
 }
 
@@ -617,7 +634,7 @@ emit_alu_rr :: proc(e: ^Emitter, opcode: u8, dst, src: Reg, wide: bool) {
 	}
 	emit_rex(e, wide, src, dst)
 	modrm := u8(0xC0) | ((u8(src) & 0x07) << 3) | (u8(dst) & 0x07)
-	append(&e.code, opcode, modrm)
+	code_u8(&e.code, opcode); code_u8(&e.code, modrm)
 }
 
 mov_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
@@ -643,11 +660,11 @@ xchg_r64_r64 :: proc(e: ^Emitter, a, b: Reg) {
 	if a == .RAX || b == .RAX {
 		other := b if a == .RAX else a
 		emit_rex_bits(e, true, false, false, (u8(other) & 0x08) != 0)
-		append(&e.code, 0x90 | (u8(other) & 0x07))
+		code_u8(&e.code, 0x90 | (u8(other) & 0x07))
 		return
 	}
 	emit_rex(e, true, b, a)
-	append(&e.code, 0x87, 0xC0 | ((u8(b) & 0x07) << 3) | (u8(a) & 0x07))
+	code_u8(&e.code, 0x87); code_u8(&e.code, 0xC0 | ((u8(b) & 0x07) << 3) | (u8(a) & 0x07))
 }
 
 mov_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) {
@@ -684,14 +701,14 @@ or_r32_r32  :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x09, dst, src,
 imul_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) {
 	peep_kill(e, dst)
 	emit_rex(e, false, dst, src)
-	append(&e.code, 0x0F, 0xAF, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xAF); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 }
 
 // imul r32, r32, imm32 (69 /r id)
 imul_r32_r32_imm32 :: proc(e: ^Emitter, dst, src: Reg, imm: u32) {
 	peep_kill(e, dst)
 	emit_rex(e, false, dst, src)
-	append(&e.code, 0x69, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	code_u8(&e.code, 0x69); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 	emit_u32(e, imm)
 }
 
@@ -705,17 +722,17 @@ mov_r32_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	// which matches the zero-extending mov exactly for 0..127. RSP itself is
 	// never a destination: the pair would pop over its own write.
 	if imm <= 0x7F && dst != .RSP {
-		append(&e.code, 0x6A, u8(imm))
+		code_u8(&e.code, 0x6A); code_u8(&e.code, u8(imm))
 		if (u8(dst) & 0x08) != 0 {
-			append(&e.code, 0x41) // REX.B
+			code_u8(&e.code, 0x41) // REX.B
 		}
-		append(&e.code, 0x58 + (u8(dst) & 0x07))
+		code_u8(&e.code, 0x58 + (u8(dst) & 0x07))
 		return
 	}
 	if (u8(dst) & 0x08) != 0 {
-		append(&e.code, 0x41) // REX.B
+		code_u8(&e.code, 0x41) // REX.B
 	}
-	append(&e.code, 0xB8 + (u8(dst) & 0x07))
+	code_u8(&e.code, 0xB8 + (u8(dst) & 0x07))
 	emit_u32(e, imm)
 }
 
@@ -731,7 +748,7 @@ mov_r64_imm64 :: proc(e: ^Emitter, dst: Reg, imm: u64) {
 	}
 	if i64(imm) >= -0x8000_0000 && i64(imm) <= 0x7FFF_FFFF {
 		emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
-		append(&e.code, 0xC7, 0xC0 | (u8(dst) & 0x07))
+		code_u8(&e.code, 0xC7); code_u8(&e.code, 0xC0 | (u8(dst) & 0x07))
 		emit_u32(e, u32(imm))
 		return
 	}
@@ -739,23 +756,23 @@ mov_r64_imm64 :: proc(e: ^Emitter, dst: Reg, imm: u64) {
 	if (u8(dst) & 0x08) != 0 {
 		rex |= 0x01
 	}
-	append(&e.code, rex, 0xB8 + (u8(dst) & 0x07))
+	code_u8(&e.code, rex); code_u8(&e.code, 0xB8 + (u8(dst) & 0x07))
 	emit_u64(e, imm)
 }
 
 push_r64 :: proc(e: ^Emitter, reg: Reg) {
 	if (u8(reg) & 0x08) != 0 {
-		append(&e.code, 0x41)
+		code_u8(&e.code, 0x41)
 	}
-	append(&e.code, 0x50 + (u8(reg) & 0x07))
+	code_u8(&e.code, 0x50 + (u8(reg) & 0x07))
 }
 
 pop_r64 :: proc(e: ^Emitter, reg: Reg) {
 	peep_kill(e, reg)
 	if (u8(reg) & 0x08) != 0 {
-		append(&e.code, 0x41)
+		code_u8(&e.code, 0x41)
 	}
-	append(&e.code, 0x58 + (u8(reg) & 0x07))
+	code_u8(&e.code, 0x58 + (u8(reg) & 0x07))
 }
 
 // push qword [base + disp] (FF /6): a memory-to-memory scratch with no register
@@ -773,7 +790,7 @@ pop_m64 :: proc(e: ^Emitter, base: Reg, disp: i32) {
 imul_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
 	peep_kill(e, dst)
 	emit_rex(e, true, dst, src)
-	append(&e.code, 0x0F, 0xAF, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xAF); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 }
 
 @(private)
@@ -786,7 +803,7 @@ emit_group3_b64 :: proc(e: ^Emitter, extension: u8, reg: Reg) {
 		peep_kill(e, reg)
 	}
 	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
-	append(&e.code, 0xF7, 0xC0 | ((extension & 0x07) << 3) | (u8(reg) & 0x07))
+	code_u8(&e.code, 0xF7); code_u8(&e.code, 0xC0 | ((extension & 0x07) << 3) | (u8(reg) & 0x07))
 }
 
 // mul r64: RDX:RAX = RAX * reg (unsigned)
@@ -810,28 +827,28 @@ sbb_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 rcl_r64_1 :: proc(e: ^Emitter, reg: Reg) {
 	peep_kill(e, reg)
 	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
-	append(&e.code, 0xD1, 0xC0 | (2 << 3) | (u8(reg) & 0x07))
+	code_u8(&e.code, 0xD1); code_u8(&e.code, 0xC0 | (2 << 3) | (u8(reg) & 0x07))
 }
 
 // shl r64, imm8
 shl_r64_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
 	peep_kill(e, reg)
 	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
-	append(&e.code, 0xC1, 0xC0 | (4 << 3) | (u8(reg) & 0x07), count)
+	code_u8(&e.code, 0xC1); code_u8(&e.code, 0xC0 | (4 << 3) | (u8(reg) & 0x07)); code_u8(&e.code, count)
 }
 
 // shr r64, imm8
 shr_r64_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
 	peep_kill(e, reg)
 	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
-	append(&e.code, 0xC1, 0xC0 | (5 << 3) | (u8(reg) & 0x07), count)
+	code_u8(&e.code, 0xC1); code_u8(&e.code, 0xC0 | (5 << 3) | (u8(reg) & 0x07)); code_u8(&e.code, count)
 }
 
 // sar r64, imm8
 sar_r64_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
 	peep_kill(e, reg)
 	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
-	append(&e.code, 0xC1, 0xC0 | (7 << 3) | (u8(reg) & 0x07), count)
+	code_u8(&e.code, 0xC1); code_u8(&e.code, 0xC0 | (7 << 3) | (u8(reg) & 0x07)); code_u8(&e.code, count)
 }
 
 // shl r32, imm8: the 32-bit result zero-extends into the full register, which
@@ -839,21 +856,21 @@ sar_r64_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
 shl_r32_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
 	peep_kill(e, reg)
 	emit_rex_bits(e, false, false, false, (u8(reg) & 0x08) != 0)
-	append(&e.code, 0xC1, 0xC0 | (4 << 3) | (u8(reg) & 0x07), count)
+	code_u8(&e.code, 0xC1); code_u8(&e.code, 0xC0 | (4 << 3) | (u8(reg) & 0x07)); code_u8(&e.code, count)
 }
 
 // shr r32, imm8
 shr_r32_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
 	peep_kill(e, reg)
 	emit_rex_bits(e, false, false, false, (u8(reg) & 0x08) != 0)
-	append(&e.code, 0xC1, 0xC0 | (5 << 3) | (u8(reg) & 0x07), count)
+	code_u8(&e.code, 0xC1); code_u8(&e.code, 0xC0 | (5 << 3) | (u8(reg) & 0x07)); code_u8(&e.code, count)
 }
 
 // sar r32, imm8
 sar_r32_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
 	peep_kill(e, reg)
 	emit_rex_bits(e, false, false, false, (u8(reg) & 0x08) != 0)
-	append(&e.code, 0xC1, 0xC0 | (7 << 3) | (u8(reg) & 0x07), count)
+	code_u8(&e.code, 0xC1); code_u8(&e.code, 0xC0 | (7 << 3) | (u8(reg) & 0x07)); code_u8(&e.code, count)
 }
 
 // movsxd r64, r/m32 (register direct).
@@ -863,7 +880,7 @@ movsxd_r64_r32 :: proc(e: ^Emitter, dst, src: Reg) {
 	}
 	peep_kill(e, dst)
 	emit_rex(e, true, dst, src)
-	append(&e.code, 0x63, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	code_u8(&e.code, 0x63); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 	peep_norm_record(e, .Sxd32, dst, src)
 }
 
@@ -874,7 +891,7 @@ movsx_r64_r8 :: proc(e: ^Emitter, dst, src: Reg) {
 	}
 	peep_kill(e, dst)
 	emit_rex_bits(e, true, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
-	append(&e.code, 0x0F, 0xBE, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xBE); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 	peep_norm_record(e, .Sx8, dst, src)
 }
 
@@ -885,7 +902,7 @@ movsx_r64_r16 :: proc(e: ^Emitter, dst, src: Reg) {
 	}
 	peep_kill(e, dst)
 	emit_rex_bits(e, true, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
-	append(&e.code, 0x0F, 0xBF, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xBF); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 	peep_norm_record(e, .Sx16, dst, src)
 }
 
@@ -906,9 +923,9 @@ movzx_r64_r8 :: proc(e: ^Emitter, dst, src: Reg) {
 		if (u8(src) & 0x08) != 0 {
 			rex |= 0x01
 		}
-		append(&e.code, rex)
+		code_u8(&e.code, rex)
 	}
-	append(&e.code, 0x0F, 0xB6, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xB6); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 	peep_norm_record(e, .Zx8, dst, src)
 }
 
@@ -920,14 +937,14 @@ movzx_r64_r16 :: proc(e: ^Emitter, dst, src: Reg) {
 	peep_kill(e, dst)
 	// The 32-bit destination form already zero-extends into the full register.
 	emit_rex_bits(e, false, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
-	append(&e.code, 0x0F, 0xB7, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xB7); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 	peep_norm_record(e, .Zx16, dst, src)
 }
 
 // cqo: sign-extend rax into rdx:rax for 64-bit idiv.
 cqo :: proc(e: ^Emitter) {
 	peep_kill(e, .RDX)
-	append(&e.code, 0x48, 0x99)
+	code_u8(&e.code, 0x48); code_u8(&e.code, 0x99)
 }
 
 // ALU r64, imm32 with the group /extension opcode (0x83 imm8 when it fits).
@@ -942,17 +959,17 @@ emit_alu_r64_imm32 :: proc(e: ^Emitter, extension: u8, dst: Reg, imm: u32) {
 	}
 	if i32(imm) >= -128 && i32(imm) <= 127 {
 		emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
-		append(&e.code, 0x83, 0xC0 | ((extension & 0x07) << 3) | (u8(dst) & 0x07), u8(imm))
+		code_u8(&e.code, 0x83); code_u8(&e.code, 0xC0 | ((extension & 0x07) << 3) | (u8(dst) & 0x07)); code_u8(&e.code, u8(imm))
 		return
 	}
 	if dst == .RAX {
 		// Accumulator short form (05/0D/.../3D): one byte shorter than 81 /x.
-		append(&e.code, 0x48, 0x05 + ((extension & 0x07) << 3))
+		code_u8(&e.code, 0x48); code_u8(&e.code, 0x05 + ((extension & 0x07) << 3))
 		emit_u32(e, imm)
 		return
 	}
 	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
-	append(&e.code, 0x81, 0xC0 | ((extension & 0x07) << 3) | (u8(dst) & 0x07))
+	code_u8(&e.code, 0x81); code_u8(&e.code, 0xC0 | ((extension & 0x07) << 3) | (u8(dst) & 0x07))
 	emit_u32(e, imm)
 }
 
@@ -969,9 +986,9 @@ emit_alu_r32_imm32 :: proc(e: ^Emitter, extension: u8, dst: Reg, imm: u32) {
 	emit_rex_bits(e, false, false, false, (u8(dst) & 0x08) != 0)
 	rm := u8(dst) & 0x07
 	if imm <= 127 {
-		append(&e.code, 0x83, 0xC0 | ((extension & 0x07) << 3) | rm, u8(imm))
+		code_u8(&e.code, 0x83); code_u8(&e.code, 0xC0 | ((extension & 0x07) << 3) | rm); code_u8(&e.code, u8(imm))
 	} else {
-		append(&e.code, 0x81, 0xC0 | ((extension & 0x07) << 3) | rm)
+		code_u8(&e.code, 0x81); code_u8(&e.code, 0xC0 | ((extension & 0x07) << 3) | rm)
 		emit_u32(e, imm)
 	}
 }
@@ -980,14 +997,14 @@ emit_alu_r32_imm32 :: proc(e: ^Emitter, extension: u8, dst: Reg, imm: u32) {
 and_r32_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	peep_kill(e, dst)
 	emit_rex_bits(e, false, false, false, (u8(dst) & 0x08) != 0)
-	append(&e.code, 0x81, 0xE0 | (u8(dst) & 0x07))
+	code_u8(&e.code, 0x81); code_u8(&e.code, 0xE0 | (u8(dst) & 0x07))
 	emit_u32(e, imm)
 }
 
 // cmp r32, imm32 (no REX.W).
 cmp_r32_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	emit_rex_bits(e, false, false, false, (u8(dst) & 0x08) != 0)
-	append(&e.code, 0x81, 0xF8 | (u8(dst) & 0x07))
+	code_u8(&e.code, 0x81); code_u8(&e.code, 0xF8 | (u8(dst) & 0x07))
 	emit_u32(e, imm)
 }
 
@@ -999,13 +1016,13 @@ sub_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 // leave: rsp = rbp; pop rbp (the 1-byte form of the epilogue).
 leave :: proc(e: ^Emitter) {
 	peep_kill_pair(e, .RSP, .RBP)
-	append(&e.code, 0xC9)
+	code_u8(&e.code, 0xC9)
 }
 
 // sub rsp, imm32 using a fixed 7-byte encoding; returns the imm32 offset for patching.
 sub_rsp_imm32_fixed :: proc(e: ^Emitter) -> int {
 	peep_kill(e, .RSP)
-	append(&e.code, 0x48, 0x81, 0xEC)
+	code_u8(&e.code, 0x48); code_u8(&e.code, 0x81); code_u8(&e.code, 0xEC)
 	off := len(e.code)
 	emit_u32(e, 0)
 	return off
@@ -1034,7 +1051,7 @@ Condition :: enum u8 {
 // test r64, r64
 test_r64_r64 :: proc(e: ^Emitter, a, b: Reg) {
 	emit_rex(e, true, a, b)
-	append(&e.code, 0x85, 0xC0 | ((u8(a) & 0x07) << 3) | (u8(b) & 0x07))
+	code_u8(&e.code, 0x85); code_u8(&e.code, 0xC0 | ((u8(a) & 0x07) << 3) | (u8(b) & 0x07))
 }
 
 // Materialize al = condition flags, then zero-extend al into rax.
@@ -1044,9 +1061,9 @@ test_r64_r64 :: proc(e: ^Emitter, a, b: Reg) {
 setcc_reg :: proc(e: ^Emitter, cond: Condition, reg: Reg) {
 	peep_kill(e, reg) // partial write: the whole entry goes
 	if (u8(reg) & 0x08) != 0 || (u8(reg) & 0x07) >= 4 {
-		append(&e.code, 0x40 | ((u8(reg) & 0x08) >> 3))
+		code_u8(&e.code, 0x40 | ((u8(reg) & 0x08) >> 3))
 	}
-	append(&e.code, 0x0F, 0x90 + u8(cond), 0xC0 | (u8(reg) & 0x07))
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0x90 + u8(cond)); code_u8(&e.code, 0xC0 | (u8(reg) & 0x07))
 }
 
 // movzx_r32_r8 zero-extends the low byte of `src` into the 32-bit `dst`.
@@ -1059,7 +1076,7 @@ movzx_r32_r8 :: proc(e: ^Emitter, dst, src: Reg) {
 	if (u8(src) & 0x08) != 0 {
 		rex |= 0x01
 	}
-	append(&e.code, rex, 0x0F, 0xB6, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	code_u8(&e.code, rex); code_u8(&e.code, 0x0F); code_u8(&e.code, 0xB6); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 }
 
 emit_bool_from_flags :: proc(e: ^Emitter, cond: Condition) {
@@ -1067,8 +1084,8 @@ emit_bool_from_flags :: proc(e: ^Emitter, cond: Condition) {
 	e.peep.bool_valid = true
 	e.peep.bool_cond = cond
 	e.peep.bool_start = len(e.code)
-	append(&e.code, 0x0F, 0x90 + u8(cond), 0xC0) // setcc al
-	append(&e.code, 0x0F, 0xB6, 0xC0)            // movzx eax, al
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0x90 + u8(cond)); code_u8(&e.code, 0xC0) // setcc al
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xB6); code_u8(&e.code, 0xC0)            // movzx eax, al
 	e.peep.bool_end = len(e.code)
 }
 
@@ -1076,14 +1093,14 @@ emit_bool_from_flags :: proc(e: ^Emitter, cond: Condition) {
 // where rax already holds a result that must survive.
 emit_bool_from_flags_r11 :: proc(e: ^Emitter, cond: Condition) {
 	peep_kill(e, .R11)
-	append(&e.code, 0x41, 0x0F, 0x90 + u8(cond), 0xC3) // setcc r11b
-	append(&e.code, 0x4D, 0x0F, 0xB6, 0xDB)            // movzx r11, r11b
+	code_u8(&e.code, 0x41); code_u8(&e.code, 0x0F); code_u8(&e.code, 0x90 + u8(cond)); code_u8(&e.code, 0xC3) // setcc r11b
+	code_u8(&e.code, 0x4D); code_u8(&e.code, 0x0F); code_u8(&e.code, 0xB6); code_u8(&e.code, 0xDB)            // movzx r11, r11b
 }
 
 // call rel32; returns the offset of the 32-bit displacement for patching.
 call_rel32 :: proc(e: ^Emitter) -> int {
 	peep_cache_clear(e) // the callee clobbers registers and may write escaped slots
-	append(&e.code, 0xE8)
+	code_u8(&e.code, 0xE8)
 	off := len(e.code)
 	emit_u32(e, 0)
 	return off
@@ -1093,7 +1110,7 @@ call_rel32 :: proc(e: ^Emitter) -> int {
 call_r64 :: proc(e: ^Emitter, reg: Reg) {
 	peep_cache_clear(e)
 	emit_rex_bits(e, false, false, false, (u8(reg) & 0x08) != 0)
-	append(&e.code, 0xFF, 0xD0 | (u8(reg) & 0x07))
+	code_u8(&e.code, 0xFF); code_u8(&e.code, 0xD0 | (u8(reg) & 0x07))
 }
 
 // call qword [base + disp] (FF /2): the call target is read straight from
@@ -1106,7 +1123,7 @@ call_m64 :: proc(e: ^Emitter, base: Reg, disp: i32) {
 // jmp rel32; returns the offset of the 32-bit displacement for patching.
 jmp_rel32 :: proc(e: ^Emitter) -> int {
 	peep_cache_clear(e) // control leaves this block for good
-	append(&e.code, 0xE9)
+	code_u8(&e.code, 0xE9)
 	off := len(e.code)
 	emit_u32(e, 0)
 	return off
@@ -1114,7 +1131,7 @@ jmp_rel32 :: proc(e: ^Emitter) -> int {
 
 // jcc rel32; returns the offset of the 32-bit displacement for patching.
 jcc_rel32 :: proc(e: ^Emitter, cond: Condition) -> int {
-	append(&e.code, 0x0F, 0x80 + u8(cond))
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0x80 + u8(cond))
 	off := len(e.code)
 	emit_u32(e, 0)
 	return off
@@ -1182,12 +1199,12 @@ emit_mem_modrm :: proc(e: ^Emitter, reg: Reg, base: Reg, disp: i32) {
 		}
 		e.dbg_mem_bytes += 1 + (base_low == 4 ? 1 : 0) + (mod == 0x40 ? 1 : mod == 0x80 ? 4 : 0)
 	}
-	append(&e.code, mod | ((u8(reg) & 0x07) << 3) | base_low)
+	code_u8(&e.code, mod | ((u8(reg) & 0x07) << 3) | base_low)
 	if base_low == 4 {
-		append(&e.code, 0x24) // scale=0, index=none (4), base=rsp/r12 (4)
+		code_u8(&e.code, 0x24) // scale=0, index=none (4), base=rsp/r12 (4)
 	}
 	if mod == 0x40 {
-		append(&e.code, u8(i8(d)))
+		code_u8(&e.code, u8(i8(d)))
 	} else if mod == 0x80 {
 		emit_u32(e, u32(d))
 	}
@@ -1226,7 +1243,7 @@ emit_mem_op :: proc(e: ^Emitter, opcode: u8, reg: Reg, base: Reg, disp: i32, wid
 	}
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, wide, reg, b)
-	append(&e.code, opcode)
+	code_u8(&e.code, opcode)
 	emit_mem_modrm(e, reg, base, disp)
 }
 
@@ -1234,7 +1251,7 @@ emit_mem_op :: proc(e: ^Emitter, opcode: u8, reg: Reg, base: Reg, disp: i32, wid
 lea_reg_rip :: proc(e: ^Emitter, dst: Reg) -> int {
 	peep_kill(e, dst)
 	emit_rex(e, true, dst, .RAX)
-	append(&e.code, 0x8D, ((u8(dst) & 0x07) << 3) | 0x05)
+	code_u8(&e.code, 0x8D); code_u8(&e.code, ((u8(dst) & 0x07) << 3) | 0x05)
 	off := len(e.code)
 	emit_u32(e, 0)
 	return off
@@ -1249,7 +1266,7 @@ lea_rax_rip :: proc(e: ^Emitter) -> int {
 mov_r64_rip_m64 :: proc(e: ^Emitter, dst: Reg) -> int {
 	peep_kill(e, dst)
 	emit_rex_bits(e, true, (u8(dst) & 0x08) != 0, false, false)
-	append(&e.code, 0x8B, 0x05 | ((u8(dst) & 0x07) << 3))
+	code_u8(&e.code, 0x8B); code_u8(&e.code, 0x05 | ((u8(dst) & 0x07) << 3))
 	off := len(e.code)
 	emit_u32(e, 0)
 	return off
@@ -1258,7 +1275,7 @@ mov_r64_rip_m64 :: proc(e: ^Emitter, dst: Reg) -> int {
 // mov [rip + disp32], src; returns the offset of the 32-bit displacement.
 mov_rip_m64_r64 :: proc(e: ^Emitter, src: Reg) -> int {
 	emit_rex_bits(e, true, (u8(src) & 0x08) != 0, false, false)
-	append(&e.code, 0x89, 0x05 | ((u8(src) & 0x07) << 3))
+	code_u8(&e.code, 0x89); code_u8(&e.code, 0x05 | ((u8(src) & 0x07) << 3))
 	off := len(e.code)
 	emit_u32(e, 0)
 	return off
@@ -1311,7 +1328,7 @@ reload_arena_base :: proc(e: ^Emitter) {
 	}
 	peep_kill(e, .R15)
 	emit_rex_bits(e, true, true, false, false) // REX.W R=1 (dst r15)
-	append(&e.code, 0x8D, 0xBD)               // lea r15, [rbp + disp32]
+	code_u8(&e.code, 0x8D); code_u8(&e.code, 0xBD)               // lea r15, [rbp + disp32]
 	emit_u32(e, u32(-e.arena_top - i32(ARENA_BIAS)))
 }
 
@@ -1319,7 +1336,7 @@ reload_arena_base :: proc(e: ^Emitter) {
 lea_r64_m64_indexed :: proc(e: ^Emitter, dst, base, index: Reg, scale: u8, disp: i32) {
 	peep_kill(e, dst)
 	emit_rex_bits(e, true, (u8(dst) & 0x08) != 0, (u8(index) & 0x08) != 0, (u8(base) & 0x08) != 0)
-	append(&e.code, 0x8D)
+	code_u8(&e.code, 0x8D)
 	base_low := u8(base) & 0x07
 	mod := u8(0x00)
 	if disp == 0 && base_low != 5 {
@@ -1329,7 +1346,7 @@ lea_r64_m64_indexed :: proc(e: ^Emitter, dst, base, index: Reg, scale: u8, disp:
 	} else {
 		mod = 0x80
 	}
-	append(&e.code, mod | ((u8(dst) & 0x07) << 3) | 0x04) // rm = 100: SIB follows
+	code_u8(&e.code, mod | ((u8(dst) & 0x07) << 3) | 0x04) // rm = 100: SIB follows
 	sc: u8
 	switch scale {
 	case 1:
@@ -1341,9 +1358,9 @@ lea_r64_m64_indexed :: proc(e: ^Emitter, dst, base, index: Reg, scale: u8, disp:
 	case 8:
 		sc = 3
 	}
-	append(&e.code, (sc << 6) | ((u8(index) & 0x07) << 3) | base_low)
+	code_u8(&e.code, (sc << 6) | ((u8(index) & 0x07) << 3) | base_low)
 	if mod == 0x40 {
-		append(&e.code, u8(i8(disp)))
+		code_u8(&e.code, u8(i8(disp)))
 	} else if mod == 0x80 {
 		emit_u32(e, u32(disp))
 	}
@@ -1404,7 +1421,7 @@ imul_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, true, dst, b)
-	append(&e.code, 0x0F, 0xAF)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xAF)
 	emit_mem_modrm(e, dst, base, disp)
 }
 
@@ -1413,7 +1430,7 @@ movzx_r32_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, false, dst, b)
-	append(&e.code, 0x0F, 0xB6)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xB6)
 	emit_mem_modrm(e, dst, base, disp)
 }
 
@@ -1423,7 +1440,7 @@ movzx_r64_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, false, dst, b)
-	append(&e.code, 0x0F, 0xB6)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xB6)
 	emit_mem_modrm(e, dst, base, disp)
 }
 
@@ -1432,7 +1449,7 @@ movsx_r64_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, true, dst, b)
-	append(&e.code, 0x0F, 0xBE)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xBE)
 	emit_mem_modrm(e, dst, base, disp)
 }
 
@@ -1442,7 +1459,7 @@ movzx_r64_m16 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, false, dst, b)
-	append(&e.code, 0x0F, 0xB7)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xB7)
 	emit_mem_modrm(e, dst, base, disp)
 }
 
@@ -1451,7 +1468,7 @@ movsx_r64_m16 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, true, dst, b)
-	append(&e.code, 0x0F, 0xBF)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xBF)
 	emit_mem_modrm(e, dst, base, disp)
 }
 
@@ -1508,18 +1525,18 @@ emit_load_sib :: proc(e: ^Emitter, dst, base, index: Reg, scale: u8, opcode: u8,
 		rex |= 0x01
 	}
 	if rex != 0x40 {
-		append(&e.code, rex)
+		code_u8(&e.code, rex)
 	}
-	append(&e.code, opcode)
+	code_u8(&e.code, opcode)
 	if opcode2 != 0 {
-		append(&e.code, opcode2)
+		code_u8(&e.code, opcode2)
 	}
 	base_low := u8(base) & 0x07
 	mod := u8(0x00)
 	if base_low == 5 {
 		mod = 0x40 // rbp/r13 as a base need a displacement
 	}
-	append(&e.code, mod | ((u8(dst) & 0x07) << 3) | 0x04) // rm = 100: SIB follows
+	code_u8(&e.code, mod | ((u8(dst) & 0x07) << 3) | 0x04) // rm = 100: SIB follows
 	sc: u8
 	switch scale {
 	case 2:
@@ -1529,19 +1546,19 @@ emit_load_sib :: proc(e: ^Emitter, dst, base, index: Reg, scale: u8, opcode: u8,
 	case 8:
 		sc = 3
 	}
-	append(&e.code, (sc << 6) | ((u8(index) & 0x07) << 3) | base_low)
+	code_u8(&e.code, (sc << 6) | ((u8(index) & 0x07) << 3) | base_low)
 	if mod == 0x40 {
-		append(&e.code, 0)
+		code_u8(&e.code, 0)
 	}
 }
 
 // mov word [base + disp], src16
 mov_m16_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
 	peep_mem_clobber(e, base, disp, 2)
-	append(&e.code, 0x66)
+	code_u8(&e.code, 0x66)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, false, src, b)
-	append(&e.code, 0x89)
+	code_u8(&e.code, 0x89)
 	emit_mem_modrm(e, src, base, disp)
 }
 
@@ -1575,9 +1592,9 @@ mov_m8_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
 		if (u8(b) & 0x08) != 0 {
 			rex |= 0x01
 		}
-		append(&e.code, rex)
+		code_u8(&e.code, rex)
 	}
-	append(&e.code, 0x88)
+	code_u8(&e.code, 0x88)
 	emit_mem_modrm(e, src, base, disp)
 }
 
@@ -1587,10 +1604,10 @@ mov_m8_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
 @(private)
 emit_sse_rr :: proc(e: ^Emitter, prefix: u8, opcode: u8, reg, rm: u8, wide: bool) {
 	if prefix != 0 {
-		append(&e.code, prefix)
+		code_u8(&e.code, prefix)
 	}
 	emit_rex_bits(e, wide, (reg & 0x08) != 0, false, (rm & 0x08) != 0)
-	append(&e.code, 0x0F, opcode, 0xC0 | ((reg & 0x07) << 3) | (rm & 0x07))
+	code_u8(&e.code, 0x0F); code_u8(&e.code, opcode); code_u8(&e.code, 0xC0 | ((reg & 0x07) << 3) | (rm & 0x07))
 }
 
 // SSE load/store with a memory operand [base + disp]. `reg` is the XMM operand
@@ -1598,11 +1615,11 @@ emit_sse_rr :: proc(e: ^Emitter, prefix: u8, opcode: u8, reg, rm: u8, wide: bool
 @(private)
 emit_sse_mem :: proc(e: ^Emitter, prefix: u8, opcode: u8, reg: u8, base: Reg, disp: i32, wide: bool) {
 	if prefix != 0 {
-		append(&e.code, prefix)
+		code_u8(&e.code, prefix)
 	}
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex_bits(e, wide, (reg & 0x08) != 0, false, (u8(b) & 0x08) != 0)
-	append(&e.code, 0x0F, opcode)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, opcode)
 	emit_mem_modrm(e, Reg(reg), base, disp)
 }
 
@@ -1692,26 +1709,26 @@ sqrtss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x51, 
 // live value there must save it themselves.
 cpuid :: proc(e: ^Emitter) {
 	peep_kill(e, .RAX); peep_kill(e, .RBX); peep_kill(e, .RCX); peep_kill(e, .RDX)
-	append(&e.code, 0x0F, 0xA2)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xA2)
 }
 
 // xgetbv: state component selector in ecx; results in eax and edx.
 xgetbv :: proc(e: ^Emitter) {
 	peep_kill_pair(e, .RAX, .RDX)
-	append(&e.code, 0x0F, 0x01, 0xD0)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0x01); code_u8(&e.code, 0xD0)
 }
 
 // rdtsc: the time-stamp counter in edx:eax.
 rdtsc :: proc(e: ^Emitter) {
 	peep_kill_pair(e, .RAX, .RDX)
-	append(&e.code, 0x0F, 0x31)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0x31)
 }
 
 // pclmulqdq xmm, xmm, imm8: carry-less product of selected 64-bit halves.
 pclmulqdq_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm, imm: u8) {
-	append(&e.code, 0x66)
+	code_u8(&e.code, 0x66)
 	emit_rex_bits(e, false, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
-	append(&e.code, 0x0F, 0x3A, 0x44, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07), imm)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0x3A); code_u8(&e.code, 0x44); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07)); code_u8(&e.code, imm)
 }
 
 // movhlps xmm1, xmm2: xmm1[63:0] = xmm2[127:64].
@@ -1734,20 +1751,20 @@ movdqa_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) {
 @(private)
 emit_sse_map_rr :: proc(e: ^Emitter, prefix: u8, op_map: u8, opcode: u8, reg, rm: u8) {
 	if prefix != 0 {
-		append(&e.code, prefix)
+		code_u8(&e.code, prefix)
 	}
 	emit_rex_bits(e, false, (reg & 0x08) != 0, false, (rm & 0x08) != 0)
-	append(&e.code, 0x0F, op_map, opcode, 0xC0 | ((reg & 0x07) << 3) | (rm & 0x07))
+	code_u8(&e.code, 0x0F); code_u8(&e.code, op_map); code_u8(&e.code, opcode); code_u8(&e.code, 0xC0 | ((reg & 0x07) << 3) | (rm & 0x07))
 }
 
 // SSE instruction with an explicit opcode map and an imm8 operand.
 @(private)
 emit_sse_map_rr_imm :: proc(e: ^Emitter, prefix: u8, op_map: u8, opcode: u8, reg, rm: u8, imm: u8) {
 	if prefix != 0 {
-		append(&e.code, prefix)
+		code_u8(&e.code, prefix)
 	}
 	emit_rex_bits(e, false, (reg & 0x08) != 0, false, (rm & 0x08) != 0)
-	append(&e.code, 0x0F, op_map, opcode, 0xC0 | ((reg & 0x07) << 3) | (rm & 0x07), imm)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, op_map); code_u8(&e.code, opcode); code_u8(&e.code, 0xC0 | ((reg & 0x07) << 3) | (rm & 0x07)); code_u8(&e.code, imm)
 }
 
 // AES-NI: the round transform and its last-round variant, inverse forms, and
@@ -1790,14 +1807,14 @@ crc32_reg_reg :: proc(e: ^Emitter, dst, src: Reg, src_size: int) {
 	peep_kill(e, dst)
 	wide := src_size == 8
 	if src_size == 2 {
-		append(&e.code, 0x66)
+		code_u8(&e.code, 0x66)
 	}
-	append(&e.code, 0xF2)
+	code_u8(&e.code, 0xF2)
 	emit_rex_bits(e, wide, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
 	if src_size == 1 {
-		append(&e.code, 0x0F, 0x38, 0xF0, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+		code_u8(&e.code, 0x0F); code_u8(&e.code, 0x38); code_u8(&e.code, 0xF0); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 	} else {
-		append(&e.code, 0x0F, 0x38, 0xF1, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+		code_u8(&e.code, 0x0F); code_u8(&e.code, 0x38); code_u8(&e.code, 0xF1); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 	}
 }
 
@@ -1805,7 +1822,7 @@ crc32_reg_reg :: proc(e: ^Emitter, dst, src: Reg, src_size: int) {
 bswap_r64 :: proc(e: ^Emitter, reg: Reg) {
 	peep_kill(e, reg)
 	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
-	append(&e.code, 0x0F, 0xC8 | (u8(reg) & 0x07))
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xC8 | (u8(reg) & 0x07))
 }
 
 // popcnt r64, r/m64
@@ -1813,37 +1830,37 @@ popcnt_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
 	peep_kill(e, dst)
 	// Legacy F3 prefix must precede REX, otherwise REX.W is ignored
 	// and POPCNT operates on a 32-bit operand.
-	append(&e.code, 0xF3)
+	code_u8(&e.code, 0xF3)
 	emit_rex(e, true, dst, src)
-	append(&e.code, 0x0F, 0xB8, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xB8); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 }
 
 // sub rsp, rax
 sub_rsp_rax :: proc(e: ^Emitter) {
 	peep_kill(e, .RSP)
 	// sub rsp, rax (REX.W 29 /r: r/m64=rsp, r64=rax)
-	append(&e.code, 0x48, 0x29, 0xC4)
+	code_u8(&e.code, 0x48); code_u8(&e.code, 0x29); code_u8(&e.code, 0xC4)
 }
 
 // mov r64, rsp (register direct via 89 /r with rsp as source)
 mov_r64_rsp :: proc(e: ^Emitter, dst: Reg) {
 	peep_kill(e, dst)
 	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
-	append(&e.code, 0x89, 0xC0 | ((u8(Reg.RSP) & 0x07) << 3) | (u8(dst) & 0x07))
+	code_u8(&e.code, 0x89); code_u8(&e.code, 0xC0 | ((u8(Reg.RSP) & 0x07) << 3) | (u8(dst) & 0x07))
 }
 
 // bsr r64, r/m64 (bit scan reverse)
 bsr_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
 	peep_kill(e, dst)
 	emit_rex(e, true, dst, src)
-	append(&e.code, 0x0F, 0xBD, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xBD); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 }
 
 // bsf r64, r/m64 (bit scan forward)
 bsf_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
 	peep_kill(e, dst)
 	emit_rex(e, true, dst, src)
-	append(&e.code, 0x0F, 0xBC, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xBC); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 }
 minsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x5D, u8(dst), u8(src), false) }
 maxsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x5F, u8(dst), u8(src), false) }
@@ -1907,7 +1924,7 @@ emit_vex_fma213 :: proc(e: ^Emitter, dst, src1, src2: Xmm, opcode: u8, w1: bool)
 	b_inv: u8 = 0x20 if u8(src2) < 8 else 0
 	byte2 := r_inv | 0x40 | b_inv | 0x02
 	byte3 := (u8(0x80) if w1 else u8(0)) | (((~(u8(src1) & 0x0F)) & 0x0F) << 3) | 0x01
-	append(&e.code, 0xC4, byte2, byte3, opcode, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src2) & 0x07))
+	code_u8(&e.code, 0xC4); code_u8(&e.code, byte2); code_u8(&e.code, byte3); code_u8(&e.code, opcode); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src2) & 0x07))
 }
 
 vfmadd213sd_xmm :: proc(e: ^Emitter, dst, src1, src2: Xmm) {
@@ -1925,35 +1942,35 @@ xorps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x00, 0x57, u
 shl_r64_cl :: proc(e: ^Emitter, dst: Reg) {
 	peep_kill(e, dst)
 	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
-	append(&e.code, 0xD3, 0xE0 | (u8(dst) & 0x07))
+	code_u8(&e.code, 0xD3); code_u8(&e.code, 0xE0 | (u8(dst) & 0x07))
 }
 
 // sar r64, cl (arithmetic)
 sar_r64_cl :: proc(e: ^Emitter, dst: Reg) {
 	peep_kill(e, dst)
 	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
-	append(&e.code, 0xD3, 0xF8 | (u8(dst) & 0x07))
+	code_u8(&e.code, 0xD3); code_u8(&e.code, 0xF8 | (u8(dst) & 0x07))
 }
 
 // shr r64, cl (logical)
 shr_r64_cl :: proc(e: ^Emitter, dst: Reg) {
 	peep_kill(e, dst)
 	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
-	append(&e.code, 0xD3, 0xE8 | (u8(dst) & 0x07))
+	code_u8(&e.code, 0xD3); code_u8(&e.code, 0xE8 | (u8(dst) & 0x07))
 }
 
 // shl r32, cl
 shl_r32_cl :: proc(e: ^Emitter, dst: Reg) {
 	peep_kill(e, dst)
 	emit_rex_bits(e, false, false, false, (u8(dst) & 0x08) != 0)
-	append(&e.code, 0xD3, 0xE0 | (u8(dst) & 0x07))
+	code_u8(&e.code, 0xD3); code_u8(&e.code, 0xE0 | (u8(dst) & 0x07))
 }
 
 // shr r32, cl (logical)
 shr_r32_cl :: proc(e: ^Emitter, dst: Reg) {
 	peep_kill(e, dst)
 	emit_rex_bits(e, false, false, false, (u8(dst) & 0x08) != 0)
-	append(&e.code, 0xD3, 0xE8 | (u8(dst) & 0x07))
+	code_u8(&e.code, 0xD3); code_u8(&e.code, 0xE8 | (u8(dst) & 0x07))
 }
 
 not_r64 :: proc(e: ^Emitter, reg: Reg) { emit_group3_b64(e, 2, reg) }
@@ -1977,7 +1994,7 @@ xor_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 imul_r64_r64_imm32 :: proc(e: ^Emitter, dst, src: Reg, imm: u32) {
 	peep_kill(e, dst)
 	emit_rex(e, true, dst, src)
-	append(&e.code, 0x69, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	code_u8(&e.code, 0x69); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 	emit_u32(e, imm)
 }
 
@@ -1989,7 +2006,7 @@ cmp_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 // cmp qword [base + disp], imm32 (opcode 81 /7).
 cmp_m64_imm32 :: proc(e: ^Emitter, base: Reg, disp: i32, imm: u32) {
 	emit_rex(e, true, .RDI, base) // reg field 7 (cmp)
-	append(&e.code, 0x81)
+	code_u8(&e.code, 0x81)
 	emit_mem_modrm(e, .RDI, base, disp)
 	emit_u32(e, imm)
 }
@@ -2006,24 +2023,24 @@ emit_alu_mem_imm :: proc(e: ^Emitter, extension: u8, base: Reg, disp: i32, imm: 
 	switch size {
 	case 1:
 		if (u8(b) & 0x08) != 0 {
-			append(&e.code, 0x41)
+			code_u8(&e.code, 0x41)
 		}
-		append(&e.code, 0x80)
+		code_u8(&e.code, 0x80)
 		emit_mem_modrm(e, ext, base, disp)
-		append(&e.code, u8(imm))
+		code_u8(&e.code, u8(imm))
 	case 2:
-		append(&e.code, 0x66)
+		code_u8(&e.code, 0x66)
 		if (u8(b) & 0x08) != 0 {
-			append(&e.code, 0x41)
+			code_u8(&e.code, 0x41)
 		}
-		append(&e.code, 0x81)
+		code_u8(&e.code, 0x81)
 		emit_mem_modrm(e, ext, base, disp)
-		append(&e.code, u8(imm), u8(imm >> 8))
+		code_u8(&e.code, u8(imm)); code_u8(&e.code, u8(imm >> 8))
 	case 4:
 		if (u8(b) & 0x08) != 0 {
-			append(&e.code, 0x41)
+			code_u8(&e.code, 0x41)
 		}
-		append(&e.code, 0x81)
+		code_u8(&e.code, 0x81)
 		emit_mem_modrm(e, ext, base, disp)
 		emit_u32(e, imm)
 	case 8:
@@ -2031,8 +2048,8 @@ emit_alu_mem_imm :: proc(e: ^Emitter, extension: u8, base: Reg, disp: i32, imm: 
 		if (u8(b) & 0x08) != 0 {
 			rex |= 0x01
 		}
-		append(&e.code, rex)
-		append(&e.code, 0x81)
+		code_u8(&e.code, rex)
+		code_u8(&e.code, 0x81)
 		emit_mem_modrm(e, ext, base, disp)
 		emit_u32(e, imm)
 	}
@@ -2103,16 +2120,16 @@ movaps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x28, u8(
 
 // psrldq xmm, imm8: shift the whole register right by imm bytes, in place.
 psrldq_xmm_imm :: proc(e: ^Emitter, dst: Xmm, imm: u8) {
-	append(&e.code, 0x66)
+	code_u8(&e.code, 0x66)
 	emit_rex_bits(e, false, false, false, (u8(dst) & 0x08) != 0)
-	append(&e.code, 0x0F, 0x73, 0xC0 | (3 << 3) | (u8(dst) & 0x07), imm)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0x73); code_u8(&e.code, 0xC0 | (3 << 3) | (u8(dst) & 0x07)); code_u8(&e.code, imm)
 }
 
 // pslldq xmm, imm8: shift the whole register left by imm bytes, in place.
 pslldq_xmm_imm :: proc(e: ^Emitter, dst: Xmm, imm: u8) {
-	append(&e.code, 0x66)
+	code_u8(&e.code, 0x66)
 	emit_rex_bits(e, false, false, false, (u8(dst) & 0x08) != 0)
-	append(&e.code, 0x0F, 0x73, 0xC0 | (7 << 3) | (u8(dst) & 0x07), imm)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0x73); code_u8(&e.code, 0xC0 | (7 << 3) | (u8(dst) & 0x07)); code_u8(&e.code, imm)
 }
 
 addps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x58, u8(dst), u8(src), false) }
@@ -2137,11 +2154,11 @@ pcmpgtd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x66,
 pandn_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xDF, u8(dst), u8(src), false) }
 cmpps_xmm_xmm_imm :: proc(e: ^Emitter, dst, src: Xmm, imm: u8) {
 	emit_sse_rr(e, 0, 0xC2, u8(dst), u8(src), false)
-	append(&e.code, imm)
+	code_u8(&e.code, imm)
 }
 cmppd_xmm_xmm_imm :: proc(e: ^Emitter, dst, src: Xmm, imm: u8) {
 	emit_sse_rr(e, 0x66, 0xC2, u8(dst), u8(src), false)
-	append(&e.code, imm)
+	code_u8(&e.code, imm)
 }
 psllw_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xF1, u8(dst), u8(src), false) }
 pslld_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xF2, u8(dst), u8(src), false) }
@@ -2155,16 +2172,16 @@ psrad_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xE2, u
 // pmovmskb r32, xmm (SSE2): one bit per byte of the source's sign bits.
 pmovmskb_r32_xmm :: proc(e: ^Emitter, dst: Reg, src: Xmm) {
 	peep_kill(e, dst)
-	append(&e.code, 0x66)
+	code_u8(&e.code, 0x66)
 	emit_rex_bits(e, false, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
-	append(&e.code, 0x0F, 0xD7, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xD7); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 }
 
 // pshufd xmm, xmm/m128, imm8 (SSE2): dst[i] = src[(imm >> 2*i) & 3].
 pshufd_xmm_xmm_imm :: proc(e: ^Emitter, dst, src: Xmm, imm: u8) {
-	append(&e.code, 0x66)
+	code_u8(&e.code, 0x66)
 	emit_rex_bits(e, false, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
-	append(&e.code, 0x0F, 0x70, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07), imm)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0x70); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07)); code_u8(&e.code, imm)
 }
 por_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xEB, u8(dst), u8(src), false) }
 pxor_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xEF, u8(dst), u8(src), false) }
@@ -2184,14 +2201,14 @@ syscall :: proc(e: ^Emitter) {
 	// The kernel returns in rax and may write any escaped memory (a read
 	// into a buffer), so nothing may be assumed afterwards.
 	peep_cache_clear(e)
-	append(&e.code, 0x0F, 0x05)
+	code_u8(&e.code, 0x0F); code_u8(&e.code, 0x05)
 }
 ret     :: proc(e: ^Emitter) {
 	peep_cache_clear(e)
-	append(&e.code, 0xC3)
+	code_u8(&e.code, 0xC3)
 }
-nop     :: proc(e: ^Emitter) { append(&e.code, 0x90) }
-ud2     :: proc(e: ^Emitter) { append(&e.code, 0x0F, 0x0B) }
+nop     :: proc(e: ^Emitter) { code_u8(&e.code, 0x90) }
+ud2     :: proc(e: ^Emitter) { code_u8(&e.code, 0x0F); code_u8(&e.code, 0x0B) }
 
 patch_u32 :: proc(e: ^Emitter, offset: int, value: u32) {
 	assert(offset >= 0 && offset + 4 <= len(e.code))

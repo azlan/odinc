@@ -326,7 +326,7 @@ asm_put :: proc(e: ^Emitter, bytes: ..u8) {
 	// can write any register or frame slot).
 	peep_cache_clear(e)
 	for b in bytes {
-		append(&e.code, b)
+		code_u8(&e.code, b)
 	}
 }
 
@@ -340,7 +340,7 @@ asm_rex :: proc(s: ^Asm_State, w: bool, r: bool, x: bool, b: bool, force: bool) 
 	if r { rex |= 0x04 }
 	if x { rex |= 0x02 }
 	if b { rex |= 0x01 }
-	append(&s.e.code, rex)
+	code_u8(&s.e.code, rex)
 }
 
 // asm_emit_rm emits `opcode` followed by a ModRM operand for `rm` (register or
@@ -350,7 +350,7 @@ asm_rex :: proc(s: ^Asm_State, w: bool, r: bool, x: bool, b: bool, force: bool) 
 asm_emit_rm :: proc(s: ^Asm_State, width: u8, reg_field: u8, rm: Asm_Operand, opcode: ..u8) {
 	e := s.e
 	if width == 2 {
-		append(&e.code, 0x66)
+		code_u8(&e.code, 0x66)
 	}
 	rex_r := (reg_field & 0x08) != 0
 	rex_x := false
@@ -364,10 +364,10 @@ asm_emit_rm :: proc(s: ^Asm_State, width: u8, reg_field: u8, rm: Asm_Operand, op
 	force := width == 1 // 8-bit operands always get REX for spl/bpl/sil/dil
 	asm_rex(s, width == 8, rex_r, rex_x, rex_b, force)
 	for b in opcode {
-		append(&e.code, b)
+		code_u8(&e.code, b)
 	}
 	if rm.kind == .Reg {
-		append(&e.code, 0xC0 | ((reg_field & 0x07) << 3) | (u8(rm.reg) & 0x07))
+		code_u8(&e.code, 0xC0 | ((reg_field & 0x07) << 3) | (u8(rm.reg) & 0x07))
 	} else {
 		asm_emit_mem(s, reg_field, rm)
 	}
@@ -377,7 +377,7 @@ asm_emit_rm :: proc(s: ^Asm_State, width: u8, reg_field: u8, rm: Asm_Operand, op
 asm_emit_mem :: proc(s: ^Asm_State, reg_field: u8, mem: Asm_Operand) {
 	e := s.e
 	if mem.rip_label != "" {
-		append(&e.code, ((reg_field & 0x07) << 3) | 0x05) // mod=00 rm=101
+		code_u8(&e.code, ((reg_field & 0x07) << 3) | 0x05) // mod=00 rm=101
 		off := len(e.code)
 		emit_u32(e, u32(i32(mem.disp)))
 		append(&s.fixups, Asm_Fixup{offset = off, label = mem.rip_label, addend = i32(mem.disp)})
@@ -388,8 +388,8 @@ asm_emit_mem :: proc(s: ^Asm_State, reg_field: u8, mem: Asm_Operand) {
 	has_index := mem.has_index
 	if !has_base && !has_index {
 		// Absolute [disp32] through a SIB (mod=00 rm=101 is RIP-relative).
-		append(&e.code, ((reg_field & 0x07) << 3) | 0x04)
-		append(&e.code, 0x25) // no index, no base
+		code_u8(&e.code, ((reg_field & 0x07) << 3) | 0x04)
+		code_u8(&e.code, 0x25) // no index, no base
 		emit_u32(e, u32(i32(disp)))
 		return
 	}
@@ -409,7 +409,7 @@ asm_emit_mem :: proc(s: ^Asm_State, reg_field: u8, mem: Asm_Operand) {
 		need_sib = true
 	}
 	rm: u8 = 4 if need_sib else (u8(mem.base) & 0x07)
-	append(&e.code, (mod << 6) | ((reg_field & 0x07) << 3) | rm)
+	code_u8(&e.code, (mod << 6) | ((reg_field & 0x07) << 3) | rm)
 	if need_sib {
 		scale_bits := u8(0)
 		switch mem.scale {
@@ -420,10 +420,10 @@ asm_emit_mem :: proc(s: ^Asm_State, reg_field: u8, mem: Asm_Operand) {
 		}
 		index: u8 = has_index ? (u8(mem.index) & 0x07) : 4
 		base_field: u8 = has_base ? (u8(mem.base) & 0x07) : 5
-		append(&e.code, (scale_bits << 6) | (index << 3) | base_field)
+		code_u8(&e.code, (scale_bits << 6) | (index << 3) | base_field)
 	}
 	if mod == 1 {
-		append(&e.code, u8(i8(disp)))
+		code_u8(&e.code, u8(i8(disp)))
 	} else if mod == 2 || (mod == 0 && (!has_base || (u8(mem.base) & 0x07) == 5)) {
 		emit_u32(e, u32(i32(disp)))
 	}
@@ -447,7 +447,7 @@ asm_rm_reg_num :: proc(op: Asm_Operand) -> u8 {
 asm_emit_sse_rm :: proc(s: ^Asm_State, prefix: u8, reg_field: u8, rm: Asm_Operand, wide: bool, opcode: ..u8) {
 	e := s.e
 	if prefix != 0 {
-		append(&e.code, prefix)
+		code_u8(&e.code, prefix)
 	}
 	rex_r := (reg_field & 0x08) != 0
 	rex_x := false
@@ -460,10 +460,10 @@ asm_emit_sse_rm :: proc(s: ^Asm_State, prefix: u8, reg_field: u8, rm: Asm_Operan
 	}
 	asm_rex(s, wide, rex_r, rex_x, rex_b, false)
 	for b in opcode {
-		append(&e.code, b)
+		code_u8(&e.code, b)
 	}
 	if rm.kind == .Reg {
-		append(&e.code, 0xC0 | ((reg_field & 0x07) << 3) | (asm_rm_reg_num(rm) & 0x07))
+		code_u8(&e.code, 0xC0 | ((reg_field & 0x07) << 3) | (asm_rm_reg_num(rm) & 0x07))
 	} else {
 		asm_emit_mem(s, reg_field, rm)
 	}
@@ -472,7 +472,7 @@ asm_emit_sse_rm :: proc(s: ^Asm_State, prefix: u8, reg_field: u8, rm: Asm_Operan
 @(private)
 asm_emit_sse_rm_imm :: proc(s: ^Asm_State, prefix: u8, reg_field: u8, rm: Asm_Operand, wide: bool, imm: u8, opcode: ..u8) {
 	asm_emit_sse_rm(s, prefix, reg_field, rm, wide, ..opcode)
-	append(&s.e.code, imm)
+	code_u8(&s.e.code, imm)
 }
 
 // asm_emit_vex_rm emits a 3-byte-VEX instruction. `vex_map` is the opcode-map
@@ -499,10 +499,10 @@ asm_emit_vex_rm :: proc(s: ^Asm_State, vex_map: u8, w: bool, l: bool, pp: u8, ds
 	byte3 := (u8(1 if w else 0) << 7) | (vvvv << 3) | (u8(1 if l else 0) << 2) | (pp & 3)
 	asm_put(e, 0xC4, byte2, byte3)
 	for b in opcode {
-		append(&e.code, b)
+		code_u8(&e.code, b)
 	}
 	if rm.kind == .Reg {
-		append(&e.code, 0xC0 | ((u8(dst) & 7) << 3) | (asm_rm_reg_num(rm) & 0x07))
+		code_u8(&e.code, 0xC0 | ((u8(dst) & 7) << 3) | (asm_rm_reg_num(rm) & 0x07))
 	} else {
 		asm_emit_mem(s, u8(dst), rm)
 	}
@@ -511,15 +511,15 @@ asm_emit_vex_rm :: proc(s: ^Asm_State, vex_map: u8, w: bool, l: bool, pp: u8, ds
 @(private)
 asm_emit_vex_rm_imm :: proc(s: ^Asm_State, vex_map: u8, w: bool, l: bool, pp: u8, dst: Xmm, src1: Xmm, has_src1: bool, rm: Asm_Operand, imm: u8, opcode: ..u8) {
 	asm_emit_vex_rm(s, vex_map, w, l, pp, dst, src1, has_src1, rm, ..opcode)
-	append(&s.e.code, imm)
+	code_u8(&s.e.code, imm)
 }
 
 @(private)
 asm_emit_imm :: proc(e: ^Emitter, width: u8, imm: i64) {
 	if width == 1 {
-		append(&e.code, u8(imm))
+		code_u8(&e.code, u8(imm))
 	} else if width == 2 {
-		append(&e.code, u8(imm), u8(u16(imm) >> 8))
+		code_u8(&e.code, u8(imm)); code_u8(&e.code, u8(u16(imm) >> 8))
 	} else {
 		emit_u32(e, u32(imm))
 	}
@@ -671,7 +671,7 @@ asm_emit_shift :: proc(s: ^Asm_State, mnemonic: string, ext: u8, op: Asm_Operand
 			asm_emit_rm(s, width, ext, op, rex_op)
 		} else {
 			asm_emit_rm(s, width, ext, op, rex_op_imm)
-			append(&s.e.code, u8(count.imm))
+			code_u8(&s.e.code, u8(count.imm))
 		}
 	} else if count.kind == .Reg && count.reg == .RCX {
 		asm_emit_rm(s, width, ext, op, rex_op_cl)
@@ -1612,7 +1612,7 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 		     "lodsb", "lodsw", "lodsd", "lodsq", "lods", "scasb", "scasw", "scasd", "scasq", "scas",
 		     "cmpsb", "cmpsw", "cmpsd", "cmpsq", "cmps":
 			if prefix != 0 {
-				append(&e.code, prefix)
+				code_u8(&e.code, prefix)
 			}
 			asm_string_op(s, mnemonic)
 			return
@@ -1620,7 +1620,7 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 	}
 	// String instructions and anywhere a prefix applies first.
 	if prefix != 0 {
-		append(&e.code, prefix)
+		code_u8(&e.code, prefix)
 	}
 
 	if info, ok := asm_alu_info(mnemonic); ok {
@@ -1784,7 +1784,7 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 				width := ops[0].width if ops[0].width != 0 else u8(8)
 				if ops[2].imm >= -128 && ops[2].imm <= 127 {
 					asm_emit_rm(s, width, u8(ops[0].reg), ops[1], 0x6B)
-					append(&e.code, u8(ops[2].imm))
+					code_u8(&e.code, u8(ops[2].imm))
 				} else {
 					asm_emit_rm(s, width, u8(ops[0].reg), ops[1], 0x69)
 					asm_emit_imm(e, 4, ops[2].imm)
@@ -1817,7 +1817,7 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 		if ops[0].kind == .Reg {
 			push_r64(e, ops[0].reg)
 		} else if ops[0].kind == .Imm {
-			append(&e.code, 0x68)
+			code_u8(&e.code, 0x68)
 			asm_emit_imm(e, 4, ops[0].imm)
 		} else if ops[0].kind == .Mem {
 			asm_emit_rm(s, 8, 6, ops[0], 0xFF)
@@ -1884,7 +1884,7 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 		case "tzcnt": opcode = 0xBC; mandatory = 0xF3
 		}
 		if mandatory != 0 {
-			append(&e.code, mandatory)
+			code_u8(&e.code, mandatory)
 		}
 		asm_emit_rm(s, width, u8(ops[0].reg), ops[1], 0x0F, opcode)
 	case "setcc", "sete", "setne", "setz", "setnz", "setl", "setle", "setg", "setge", "setb", "setae", "setbe", "seta", "sets", "setns", "seto", "setno", "setp", "setnp":
@@ -1939,22 +1939,22 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 		if len(ops) == 0 {
 			ret(e)
 		} else if len(ops) == 1 && ops[0].kind == .Imm {
-			append(&e.code, 0xC2)
-			append(&e.code, u8(ops[0].imm), u8(u16(ops[0].imm) >> 8))
+			code_u8(&e.code, 0xC2)
+			code_u8(&e.code, u8(ops[0].imm)); code_u8(&e.code, u8(u16(ops[0].imm) >> 8))
 		} else {
 			asm_fail(s)
 		}
 	case "leave":
-		append(&e.code, 0xC9)
+		code_u8(&e.code, 0xC9)
 	case "nop":
 		nop(e)
 	case "hlt":
-		append(&e.code, 0xF4)
+		code_u8(&e.code, 0xF4)
 	case "int3":
-		append(&e.code, 0xCC)
+		code_u8(&e.code, 0xCC)
 	case "int":
 		if len(ops) == 1 && ops[0].kind == .Imm {
-			append(&e.code, 0xCD, u8(ops[0].imm))
+			code_u8(&e.code, 0xCD); code_u8(&e.code, u8(ops[0].imm))
 		} else {
 			asm_fail(s)
 		}
@@ -2072,7 +2072,7 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 			case "btc": ext = 7
 			}
 			asm_emit_rm(s, 8, ext, ops[0], 0x0F, 0xBA)
-			append(&e.code, u8(ops[1].imm))
+			code_u8(&e.code, u8(ops[1].imm))
 		} else if ops[1].kind == .Reg {
 			opcode := u8(0xA3)
 			switch mnemonic {
@@ -2091,7 +2091,7 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 		opcode := u8(0xA4) if mnemonic == "shld" else u8(0xAC)
 		if ops[2].kind == .Imm {
 			asm_emit_rm(s, width, u8(ops[1].reg), ops[0], 0x0F, opcode)
-			append(&e.code, u8(ops[2].imm))
+			code_u8(&e.code, u8(ops[2].imm))
 		} else if ops[2].kind == .Reg && ops[2].reg == .RCX {
 			asm_emit_rm(s, width, u8(ops[1].reg), ops[0], 0x0F, opcode + 1)
 		} else {
@@ -2099,7 +2099,7 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 		}
 	case "enter":
 		if len(ops) == 2 && ops[0].kind == .Imm && ops[1].kind == .Imm {
-			append(&e.code, 0xC8, u8(ops[0].imm), u8(u16(ops[0].imm) >> 8), u8(ops[1].imm))
+			code_u8(&e.code, 0xC8); code_u8(&e.code, u8(ops[0].imm)); code_u8(&e.code, u8(u16(ops[0].imm) >> 8)); code_u8(&e.code, u8(ops[1].imm))
 		} else {
 			asm_fail(s)
 		}
@@ -2176,11 +2176,11 @@ asm_string_op :: proc(s: ^Asm_State, mnemonic: string) {
 	case: asm_fail(s); return
 	}
 	if w == 2 {
-		append(&e.code, 0x66)
+		code_u8(&e.code, 0x66)
 	} else if w == 8 {
-		append(&e.code, 0x48)
+		code_u8(&e.code, 0x48)
 	}
-	append(&e.code, op)
+	code_u8(&e.code, op)
 }
 
 // asm_emit_mov covers register, memory and immediate moves.
@@ -2198,10 +2198,10 @@ asm_emit_mov :: proc(s: ^Asm_State, ops: []Asm_Operand) {
 		asm_rex(s, false, false, false, (u8(gpr) & 8) != 0, false)
 		if src.is_cr {
 			asm_put(e, 0x0F, 0x20)
-			append(&e.code, 0xC0 | ((u8(cr) & 7) << 3) | (u8(gpr) & 7))
+			code_u8(&e.code, 0xC0 | ((u8(cr) & 7) << 3) | (u8(gpr) & 7))
 		} else {
 			asm_put(e, 0x0F, 0x22)
-			append(&e.code, 0xC0 | ((u8(cr) & 7) << 3) | (u8(gpr) & 7))
+			code_u8(&e.code, 0xC0 | ((u8(cr) & 7) << 3) | (u8(gpr) & 7))
 		}
 		return
 	}
@@ -2222,16 +2222,16 @@ asm_emit_mov :: proc(s: ^Asm_State, ops: []Asm_Operand) {
 	} else if dst.kind == .Reg && src.kind == .Imm {
 		if width == 1 {
 			asm_rex(s, false, false, false, (u8(dst.reg) & 8) != 0, true)
-			append(&e.code, 0xB0 + (u8(dst.reg) & 7))
-			append(&e.code, u8(src.imm))
+			code_u8(&e.code, 0xB0 + (u8(dst.reg) & 7))
+			code_u8(&e.code, u8(src.imm))
 		} else if width == 2 {
-			append(&e.code, 0x66)
+			code_u8(&e.code, 0x66)
 			asm_rex(s, false, false, false, (u8(dst.reg) & 8) != 0, false)
-			append(&e.code, 0xB8 + (u8(dst.reg) & 7))
-			append(&e.code, u8(src.imm), u8(u16(src.imm) >> 8))
+			code_u8(&e.code, 0xB8 + (u8(dst.reg) & 7))
+			code_u8(&e.code, u8(src.imm)); code_u8(&e.code, u8(u16(src.imm) >> 8))
 		} else if width == 4 {
 			asm_rex(s, false, false, false, (u8(dst.reg) & 8) != 0, false)
-			append(&e.code, 0xB8 + (u8(dst.reg) & 7))
+			code_u8(&e.code, 0xB8 + (u8(dst.reg) & 7))
 			emit_u32(e, u32(src.imm))
 		} else {
 			mov_r64_imm64(e, dst.reg, u64(src.imm))
@@ -2507,9 +2507,9 @@ asm_emit_directive :: proc(s: ^Asm_State, line: string) {
 	defer delete(vals)
 	for v in vals {
 		if n, ok := asm_parse_number(v); ok {
-			append(&s.e.code, u8(n))
+			code_u8(&s.e.code, u8(n))
 		} else if n, ok := asm_parse_char(v); ok {
-			append(&s.e.code, u8(n))
+			code_u8(&s.e.code, u8(n))
 		}
 	}
 }

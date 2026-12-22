@@ -1915,7 +1915,7 @@ emit_copy_bytes_to :: proc(e: ^Emitter, size: int, base: Reg, disp: i32) {
 		lea_r64_m64(e, .RDI, base, disp)
 		mov_r32_imm32(e, .RCX, u32(size))
 		peep_cache_clear(e)
-		append(&e.code, 0xF3, 0xA4) // rep movsb
+		code_u8(&e.code, 0xF3); code_u8(&e.code, 0xA4) // rep movsb
 		pop_r64(e, .RCX)
 		pop_r64(e, .RDI)
 		pop_r64(e, .RSI)
@@ -1953,7 +1953,7 @@ emit_copy_bytes :: proc(e: ^Emitter, size: int) {
 		mov_r64_r64(e, .RDI, .RCX)
 		mov_r32_imm32(e, .RCX, u32(size))
 		peep_cache_clear(e)
-		append(&e.code, 0xF3, 0xA4) // rep movsb
+		code_u8(&e.code, 0xF3); code_u8(&e.code, 0xA4) // rep movsb
 		pop_r64(e, .RCX)
 		pop_r64(e, .RDI)
 		pop_r64(e, .RSI)
@@ -2054,10 +2054,10 @@ emit_zero_fill_at :: proc(p: ^Proc_Builder, base: Reg, disp: i32, size: int) {
 	xor_r32_r32(e, .RAX, .RAX)
 	mov_r32_imm32(e, .RCX, u32(size / 8))
 	peep_cache_clear(e)
-	append(&e.code, 0xF3, 0x48, 0xAB) // rep stosq
+	code_u8(&e.code, 0xF3); code_u8(&e.code, 0x48); code_u8(&e.code, 0xAB) // rep stosq
 	if size % 8 != 0 {
 		mov_r32_imm32(e, .RCX, u32(size % 8))
-		append(&e.code, 0xF3, 0xAA) // rep stosb
+		code_u8(&e.code, 0xF3); code_u8(&e.code, 0xAA) // rep stosb
 	}
 	pop_r64(e, .RCX)
 	pop_r64(e, .RDI)
@@ -3186,7 +3186,7 @@ emit_copy_rbp_to_rbp :: proc(e: ^Emitter, src_disp, dst_disp: i32, size: int) {
 		lea_r64_m64(e, .RDI, .RBP, dst_disp)
 		mov_r32_imm32(e, .RCX, u32(size))
 		peep_cache_clear(e)
-		append(&e.code, 0xF3, 0xA4) // rep movsb
+		code_u8(&e.code, 0xF3); code_u8(&e.code, 0xA4) // rep movsb
 		pop_r64(e, .RCX)
 		pop_r64(e, .RDI)
 		pop_r64(e, .RSI)
@@ -3220,7 +3220,7 @@ emit_copy_rbp_to_rsp :: proc(e: ^Emitter, src_disp, rsp_disp: i32, size: int) {
 		lea_r64_m64(e, .RDI, .RSP, rsp_disp)
 		mov_r32_imm32(e, .RCX, u32(size))
 		peep_cache_clear(e)
-		append(&e.code, 0xF3, 0xA4) // rep movsb
+		code_u8(&e.code, 0xF3); code_u8(&e.code, 0xA4) // rep movsb
 		return
 	}
 	off := 0
@@ -3530,7 +3530,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 
 	if callee_proc != nil && callee_proc.name == "__builtin$read_cycle_counter" {
 		peep_kill_pair(e, .RAX, .RDX)
-		append(&e.code, 0x0F, 0x31) // rdtsc -> edx:eax
+		code_u8(&e.code, 0x0F); code_u8(&e.code, 0x31) // rdtsc -> edx:eax
 		mov_r64_r64(e, .RCX, .RDX)
 		shl_r64_imm8(e, .RCX, 32)
 		or_r64_r64(e, .RAX, .RCX)
@@ -3538,7 +3538,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	}
 	if callee_proc != nil && callee_proc.name == "__builtin$debug_trap" {
 		peep_cache_clear(e)
-		append(&e.code, 0xCC) // int3: the reference's debug trap
+		code_u8(&e.code, 0xCC) // int3: the reference's debug trap
 		return 0
 	}
 	if callee_proc != nil && (callee_proc.name == "__builtin$stack_pointer" || callee_proc.name == "__builtin$frame_address" || callee_proc.name == "__builtin$return_address" || callee_proc.name == "__builtin$address_of_return_address") {
@@ -5090,7 +5090,7 @@ ensure_tls_addr_helper :: proc(m: ^Module_Builder) -> int {
 	bind_label(&pb, lab_lock)
 	mov_r32_imm32(e, .RAX, 1)
 	peep_kill(e, .RAX)
-	append(&e.code, 0xF0, 0x48, 0x87, 0x05) // lock xchg [rip+disp32], rax
+	code_u8(&e.code, 0xF0); code_u8(&e.code, 0x48); code_u8(&e.code, 0x87); code_u8(&e.code, 0x05) // lock xchg [rip+disp32], rax
 	lock_disp := len(e.code)
 	emit_u32(e, 0)
 	append(&m.relocations, elf.Relocation{offset = u64(lock_disp), kind = .PC32, target = .Data, addend = i64(m.tls_lock_off) - 4})
@@ -5138,7 +5138,7 @@ ensure_tls_addr_helper :: proc(m: ^Module_Builder) -> int {
 	mov_r64_r64(e, .RSI, .RAX)
 	mov_r64_r64(e, .RDI, .R15)
 	mov_r64_imm64(e, .RCX, u64(m.tls_template_size))
-	append(&e.code, 0xF3, 0xA4) // rep movsb
+	code_u8(&e.code, 0xF3); code_u8(&e.code, 0xA4) // rep movsb
 	emit_jmp(&pb, lab_unlock)
 	bind_label(&pb, lab_fallback)
 	// Registry full: allocate a private (unregistered) block rather than
@@ -5159,7 +5159,7 @@ ensure_tls_addr_helper :: proc(m: ^Module_Builder) -> int {
 	mov_r64_r64(e, .RSI, .RAX)
 	mov_r64_r64(e, .RDI, .R15)
 	mov_r64_imm64(e, .RCX, u64(m.tls_template_size))
-	append(&e.code, 0xF3, 0xA4) // rep movsb
+	code_u8(&e.code, 0xF3); code_u8(&e.code, 0xA4) // rep movsb
 	emit_jmp(&pb, lab_unlock)
 	bind_label(&pb, lab_fb_template)
 	fb_tpl_off := lea_rax_rip(e)
@@ -5204,11 +5204,11 @@ emit_tls_addr :: proc(p: ^Proc_Builder, global_index: int) {
 		// own TLS to the block, which moves the base the offset is relative
 		// to. The addend carries this variable's offset in the template.
 		peep_kill(e, .RAX)
-		append(&e.code, 0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0) // mov rax, fs:[0]
+		code_u8(&e.code, 0x64); code_u8(&e.code, 0x48); code_u8(&e.code, 0x8B); code_u8(&e.code, 0x04); code_u8(&e.code, 0x25); code_u8(&e.code, 0); code_u8(&e.code, 0); code_u8(&e.code, 0); code_u8(&e.code, 0) // mov rax, fs:[0]
 		// lea rax, [rax+disp32] with an explicit 32-bit displacement: the
 		// encoder would shrink a zero displacement, and the linker patches it.
 		peep_kill(e, .RAX)
-		append(&e.code, 0x48, 0x8D, 0x80, 0, 0, 0, 0)
+		code_u8(&e.code, 0x48); code_u8(&e.code, 0x8D); code_u8(&e.code, 0x80); code_u8(&e.code, 0); code_u8(&e.code, 0); code_u8(&e.code, 0); code_u8(&e.code, 0)
 		lea_off := len(e.code) - 4
 		append(&p.m.relocations, elf.Relocation{
 			offset = u64(lea_off),
@@ -5258,7 +5258,7 @@ emit_global_addr_to_rax :: proc(p: ^Proc_Builder, global_index: int) {
 		}
 		sym_fg = foreign_symbol_name(sym_fg)
 		peep_kill(&p.m.e, .RAX)
-		append(&p.m.e.code, 0x48, 0x8B, 0x05) // mov rax, [rip+disp32]
+		code_u8(&p.m.e.code, 0x48); code_u8(&p.m.e.code, 0x8B); code_u8(&p.m.e.code, 0x05) // mov rax, [rip+disp32]
 		off_fg := len(p.m.e.code)
 		emit_u32(&p.m.e, 0)
 		append(&p.m.relocations, elf.Relocation{
@@ -15122,7 +15122,7 @@ emit_runtime_byte_copy :: proc(p: ^Proc_Builder) {
 	mov_r64_r64(e, .RDI, .RCX)
 	mov_r64_r64(e, .RCX, .RDX)
 	peep_cache_clear(e)
-	append(&e.code, 0xF3, 0xA4) // rep movsb
+	code_u8(&e.code, 0xF3); code_u8(&e.code, 0xA4) // rep movsb
 	mov_r64_r64(e, .RAX, .RSI)
 	mov_r64_r64(e, .RCX, .RDI)
 	xor_r32_r32(e, .RDX, .RDX)
@@ -16361,7 +16361,7 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	mov_r64_m64(e, .RCX, .RBP, -i32(size_temp))
 	xor_r32_r32(e, .RAX, .RAX)
 	peep_cache_clear(e)
-	append(&e.code, 0xF3, 0xAA) // rep stosb
+	code_u8(&e.code, 0xF3); code_u8(&e.code, 0xAA) // rep stosb
 	if !is_multi_ptr {
 		mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
 		mov_m64_r64(e, .RBP, base + 8, .RAX)
@@ -16437,7 +16437,7 @@ emit_new_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 				mov_r64_imm64(e, .RCX, u64(size))
 				xor_r32_r32(e, .RAX, .RAX)
 				peep_cache_clear(e)
-				append(&e.code, 0xF3, 0xAA) // rep stosb
+				code_u8(&e.code, 0xF3); code_u8(&e.code, 0xAA) // rep stosb
 				pop_r64(e, .RAX)
 				emit_jmp(p, done_l)
 				bind_label(p, fail_l)
@@ -17125,9 +17125,9 @@ emit_lock_xadd_mem_rcx :: proc(e: ^Emitter, src: Reg, opcode: u8) {
 	// lock <op> [rcx], src  (opcode: 0x01 add, 0x29 sub, 0x21 and, 0x09 or, 0x31 xor, 0x87 xchg, 0xC1 xadd handled separately)
 	// LOCK prefix must precede REX, otherwise both are ignored.
 	peep_cache_clear(e)
-	append(&e.code, 0xF0)
+	code_u8(&e.code, 0xF0)
 	emit_rex_bits(e, true, false, false, (u8(src) & 0x08) != 0)
-	append(&e.code, opcode, 0x01 | ((u8(src) & 0x07) << 3))
+	code_u8(&e.code, opcode); code_u8(&e.code, 0x01 | ((u8(src) & 0x07) << 3))
 }
 
 @(private)
@@ -17138,13 +17138,13 @@ emit_lock_xadd_rcx :: proc(e: ^Emitter, src: Reg, asz: int = 8) {
 	peep_cache_clear(e)
 	append(&e.code, 0xF0)
 	if asz == 2 {
-		append(&e.code, 0x66)
+		code_u8(&e.code, 0x66)
 	}
 	emit_rex_bits(e, asz >= 8, false, false, (u8(src) & 0x08) != 0)
 	if asz == 1 {
-		append(&e.code, 0x0F, 0xC0, 0x01 | ((u8(src) & 0x07) << 3))
+		code_u8(&e.code, 0x0F); code_u8(&e.code, 0xC0); code_u8(&e.code, 0x01 | ((u8(src) & 0x07) << 3))
 	} else {
-		append(&e.code, 0x0F, 0xC1, 0x01 | ((u8(src) & 0x07) << 3))
+		code_u8(&e.code, 0x0F); code_u8(&e.code, 0xC1); code_u8(&e.code, 0x01 | ((u8(src) & 0x07) << 3))
 	}
 }
 
@@ -17155,13 +17155,13 @@ emit_lock_xchg_mem_rcx :: proc(e: ^Emitter, src: Reg, asz: int = 8) {
 	peep_cache_clear(e)
 	append(&e.code, 0xF0)
 	if asz == 2 {
-		append(&e.code, 0x66)
+		code_u8(&e.code, 0x66)
 	}
 	emit_rex_bits(e, asz >= 8, false, false, (u8(src) & 0x08) != 0)
 	if asz == 1 {
-		append(&e.code, 0x86, 0x01 | ((u8(src) & 0x07) << 3))
+		code_u8(&e.code, 0x86); code_u8(&e.code, 0x01 | ((u8(src) & 0x07) << 3))
 	} else {
-		append(&e.code, 0x87, 0x01 | ((u8(src) & 0x07) << 3))
+		code_u8(&e.code, 0x87); code_u8(&e.code, 0x01 | ((u8(src) & 0x07) << 3))
 	}
 }
 
@@ -17172,13 +17172,13 @@ emit_lock_cmpxchg_mem_rcx :: proc(e: ^Emitter, src: Reg, asz: int = 8) {
 	peep_cache_clear(e)
 	append(&e.code, 0xF0)
 	if asz == 2 {
-		append(&e.code, 0x66)
+		code_u8(&e.code, 0x66)
 	}
 	emit_rex_bits(e, asz >= 8, false, false, (u8(src) & 0x08) != 0)
 	if asz == 1 {
-		append(&e.code, 0x0F, 0xB0, 0x01 | ((u8(src) & 0x07) << 3))
+		code_u8(&e.code, 0x0F); code_u8(&e.code, 0xB0); code_u8(&e.code, 0x01 | ((u8(src) & 0x07) << 3))
 	} else {
-		append(&e.code, 0x0F, 0xB1, 0x01 | ((u8(src) & 0x07) << 3))
+		code_u8(&e.code, 0x0F); code_u8(&e.code, 0xB1); code_u8(&e.code, 0x01 | ((u8(src) & 0x07) << 3))
 	}
 }
 
@@ -20597,7 +20597,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				xor_r32_r32(e, arg_regs[ri], arg_regs[ri])
 			}
 			peep_kill_pair(e, .RCX, .R11)
-			append(&e.code, 0x0F, 0x05)
+			code_u8(&e.code, 0x0F); code_u8(&e.code, 0x05)
 		}
 
 	case .Type_Info_Of:

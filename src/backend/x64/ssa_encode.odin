@@ -2635,8 +2635,8 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_load_gp(s, inst.a, .RDI)
 		mov_imm_gp(e, .RCX, u64(inst.imm))
 		xor_r32_r32(e, .RAX, .RAX)
-		append(&e.code, 0xFC)       // cld
-		append(&e.code, 0xF3, 0xAA) // rep stosb
+		code_u8(&e.code, 0xFC)       // cld
+		code_u8(&e.code, 0xF3); code_u8(&e.code, 0xAA) // rep stosb
 
 	case .Rep_Zero_Dyn:
 		// The count is a live operand: the scratch mask keeps it out of
@@ -2644,8 +2644,8 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_load_gp(s, inst.a, .RDI)
 		enc_load_gp(s, inst.c, .RCX)
 		xor_r32_r32(e, .RAX, .RAX)
-		append(&e.code, 0xFC)       // cld
-		append(&e.code, 0xF3, 0xAA) // rep stosb
+		code_u8(&e.code, 0xFC)       // cld
+		code_u8(&e.code, 0xF3); code_u8(&e.code, 0xAA) // rep stosb
 
 	case .Rep_Copy_Dyn:
 		if inst.a.kind == .Stack {
@@ -2656,8 +2656,8 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		}
 		enc_load_gp(s, inst.b, .RSI)
 		enc_load_gp(s, inst.c, .RCX)
-		append(&e.code, 0xFC)       // cld
-		append(&e.code, 0xF3, 0xA4) // rep movsb
+		code_u8(&e.code, 0xFC)       // cld
+		code_u8(&e.code, 0xF3); code_u8(&e.code, 0xA4) // rep movsb
 
 	case .Rep_Copy:
 		if inst.a.kind == .Stack {
@@ -2671,8 +2671,8 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		}
 		enc_load_gp(s, inst.b, .RSI)
 		mov_imm_gp(e, .RCX, u64(inst.imm))
-		append(&e.code, 0xFC)       // cld
-		append(&e.code, 0xF3, 0xA4) // rep movsb
+		code_u8(&e.code, 0xFC)       // cld
+		code_u8(&e.code, 0xF3); code_u8(&e.code, 0xA4) // rep movsb
 
 	case .Call:
 		off := call_rel32(e)
@@ -2751,7 +2751,7 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_store_gp(s, inst.dst, .RAX)
 
 	case .Int3:
-		append(&e.code, 0xCC)
+		code_u8(&e.code, 0xCC)
 
 	case .Cpuid:
 		// The direct emitter's emit_cpuid_call: leaf/subleaf are already in

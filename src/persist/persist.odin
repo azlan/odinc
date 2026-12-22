@@ -8,6 +8,7 @@ package persist
 
 import "core:mem"
 import "base:intrinsics"
+import "base:runtime"
 
 Writer :: struct {
 	buf: [dynamic]u8,
@@ -26,22 +27,29 @@ writer_bytes :: proc(w: ^Writer) -> []u8 {
 	return w.buf[:]
 }
 
+// w_raw reserves n bytes at the end of the buffer and returns them. The
+// length is bumped through the runtime's Raw_Dynamic_Array view (the cast
+// core:runtime itself uses in its dynamic-array builtins) instead of
+// resize(&buf, need): the generic resize wrapper costs ~80 instructions on
+// every put even when the capacity suffices, and serializing the checker
+// session writes tens of millions of small values through here.
 @(private)
 w_raw :: #force_inline proc(w: ^Writer, n: int) -> []u8 {
-	start := len(w.buf)
+	raw := (^runtime.Raw_Dynamic_Array)(&w.buf)
+	start := raw.len
 	need := start + n
-	if need > cap(w.buf) {
-		new_cap := 256
-		if cap(w.buf) > 0 {
-			new_cap = cap(w.buf) * 2
+	if need > raw.cap {
+		new_cap := raw.cap * 2
+		if new_cap < 256 {
+			new_cap = 256
 		}
 		for new_cap < need {
 			new_cap *= 2
 		}
 		reserve(&w.buf, new_cap)
 	}
-	resize(&w.buf, need)
-	return w.buf[start:]
+	raw.len = need
+	return ([^]u8)(raw.data)[start:need]
 }
 
 // The scalar writers/readers store the wire format's little-endian values with
