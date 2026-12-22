@@ -1300,3 +1300,120 @@ goes **553,719,119 -> 477,222,263 (-13.8%)**.
   an SSA differential test fail once and produced one bad cached binary;
   both disappear with `ODINC_NO_CACHE=1` or a fresh cache dir, so run the
   suites the way `tests/run.sh` does (it exports `ODINC_NO_CACHE=1`).
+
+## M8.232 (tentative) direct-emitter round 4: unchecked slices, word-wise memory, inliner re-walk
+
+Baseline on the current tree: the 16 chunk binaries of the compress suite
+measure **oracle 2955.1 G vs odinc 3462.9 G = 1.17x** instructions:u (one run
+per chunk; the M8.216 snapshot was 3010.1 vs 3513.6 = 1.17x, so the baseline
+reproduces). Chunk 13 is the worst at 1.41x; chunks 8 and 10 are already
+faster than the oracle.
+
+At the end of the round the suite is **oracle 2980.1 G vs odinc 3260.6 G =
+1.09x** (mean of two runs per chunk of the same 16 chunk sources), a 5.8%
+drop in odinc instructions.
+
+### Profile first: chunk 13 (the worst, 79.5 G)
+
+Top self cost: `refill_window` 6.7 G, `mf_get_matches` 6.7, `re_bit_local`
+4.9, `mf_skip` 4.6, `copy_slice_raw` 4.6, `equal` (bytes.equal's string
+compare) 3.9. Mnemonic mix over the whole chunk: `mov` 40.6% (frame loads
+13.6 + frame stores 12.3), `movups` 12.7, `alu` 13.8, `cmp/test` 8.7,
+`push/pop` 7.5, `movzx` 4.1, `movsxd` 2.1.
+
+The oracle binary keeps its symbols, so the same chunk profiles
+like-for-like: the gap was concentrated in generic plumbing, not in the
+compress algorithms. `refill_window` is 8.5% of our run vs 4.3% of the
+oracle's, `copy_slice_raw` 5.8% vs 1.7% (the oracle's copies run in libc
+memmove, another 3.7%), and `bytes.equal`'s byte-wise string compare does not
+exist there (LLVM turns it into a word compare). The LZMA match finder is
+actually ahead: `mf_get_matches` 8.4% vs 11.0%, `mf_skip` 5.8% vs 7.6%.
+
+### What changed
+
+1. **No slice bounds checks in `#no_bounds_check` code** (`emit_slice_expr`).
+   The three checks (high <= len, low >= 0, low <= high) and the length load
+   were emitted even in unchecked procedures, where the failure path only
+   staged dead index values. Chunk 13: **79.48 -> 78.06 G (-1.8%)**.
+2. **Word-wise string equality** (`emit_string_comparison`). `==`/`!=` on
+   strings ran the full lexicographic byte loop. Equality now compares the
+   lengths once and then the bytes eight at a time (4/2/1 tail); the ordering
+   operators keep the byte loop. Chunk 13: **78.06 -> 74.36 G (-4.7%)**.
+3. **Overlap-safe word-wise copy primitive** (`emit_runtime_byte_copy`) and
+   the memory ops on it. The overlapping direction (dst > src, an LZ match
+   shorter than its distance) was a byte loop; it now copies eight bytes per
+   iteration. `intrinsics.mem_move`'s separate backward byte loop is deleted
+   (the primitive is overlap-safe in both directions) and `mem_zero` fills
+   words instead of bytes. Chunk 13: **74.36 -> 72.42 G (-2.6%)**. A
+   differential program (sizes 0..300 x distances 0..40, both directions,
+   checked against a reference byte loop) exits identically to the oracle's
+   build.
+4. **Idempotent canonicalization collapse** (`encoder.odin`). A sign/zero
+   extension or 32-bit move repeated on the same registers with no
+   intervening write reproduces its own output, so the repeat is dropped.
+   The record is invalidated by any write to either register, by calls and
+   by label binds; only flag-neutral instructions are tracked. Chunk 13:
+   **72.42 -> 72.30 G (-0.2%)**.
+5. **The inliner re-walks spliced bodies** (`sema/inline.odin`, up to four
+   levels). A `#force_inline` helper called from a body that was itself just
+   spliced was never revisited, so `re_bit -> re_bit_local` stayed a real
+   call (29 call sites in chunk 13's binary). The per-proc call budget bounds
+   the total expansion. Chunk 13: **72.30 -> 71.71 G (-0.8%)**; chunk 11:
+   **167.45 -> 164.37 G (-1.8%)**.
+
+Also in the encoder's value cache: a store through the temp-arena base
+register (R15) no longer drops the cached frame-slot values - the arena sits
+below the named slots, so it cannot alias them.
+
+### Evidence: instructions per compress chunk
+
+`perf stat -e instructions:u`, mean of two runs per binary, G instructions.
+The suite draws random inputs, so the per-chunk oracle varies by a few
+percent between runs (the totals are the stable arbiter). All 16 outputs are
+byte-identical to the oracle's.
+
+| chunk | oracle | odinc | odinc / oracle |
+| --- | ---: | ---: | ---: |
+| 1/16 | 139.1 | 142.9 | 1.03x |
+| 2/16 | 25.0 | 32.1 | 1.28x |
+| 3/16 | 169.4 | 171.9 | 1.01x |
+| 4/16 | 384.7 | 477.2 | 1.24x |
+| 5/16 | 258.5 | 317.6 | 1.23x |
+| 6/16 | 156.9 | 168.2 | 1.07x |
+| 7/16 | 145.9 | 150.2 | 1.03x |
+| 8/16 | 434.0 | 365.5 | 0.84x |
+| 9/16 | 184.9 | 208.7 | 1.13x |
+| 10/16 | 67.1 | 59.6 | 0.89x |
+| 11/16 | 125.4 | 164.4 | 1.31x |
+| 12/16 | 67.5 | 69.3 | 1.03x |
+| 13/16 | 56.6 | 71.7 | 1.27x |
+| 14/16 | 360.0 | 409.4 | 1.14x |
+| 15/16 | 188.8 | 219.9 | 1.16x |
+| 16/16 | 216.1 | 231.9 | 1.07x |
+| total | 2980.1 | 3260.6 | 1.09x |
+
+The worst chunk is now 11 at 1.31x (it was 13 at 1.41x; the per-chunk ratios
+move with the random inputs, the total does not).
+
+### Deterministic component benchmark
+
+Six components measured separately with `perf stat -e instructions:u`
+(repeatable to the instruction), base 960ae3f4 -> this round: indexed slice
+loops -0.31%, string compare -3.31%, byte scan -0.10%, histogram -0.11%,
+copy loops (overlapping and not, sizes 1..256) **-36.14%**, match-length loop
+-3.35%, MTF shift loop -2.30%. A mixed benchmark that includes eight bzip2
+round trips moves -0.04%: the round's wins are in generic memory/header
+plumbing, not in bzip2's own loops.
+
+### Correctness
+
+- All 16 compress chunks produce byte-identical output to the oracle's at
+  the final commit (`tools/official_chunks.sh --chunks 16 --jobs 2`,
+  "CHUNKED PASS (16/16 chunks)", 0 failing tests, 0 diff lines), and at every
+  intermediate measured commit for chunks 11 and 13.
+- `tests/e2e.sh` full run passes (exit 0) with the final compiler.
+- `src/backend/x64` (140 tests) and `src/ir` (54 tests) pass under ODINC_BIN.
+- The copy primitive and the string equality were additionally validated by
+  differential programs against the oracle's build (overlap x size grid;
+  656 string comparisons over lengths 0..20 including first-difference
+  positions and ordering operators).
