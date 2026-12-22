@@ -24398,22 +24398,19 @@ mark_ti_closure :: proc(tt: ^types.Table, tid: types.ID, needed: ^map[types.ID]b
 		return
 	}
 	visited^[tid] = true
-	if types.kind_of(tt, tid) == .Context {
-		return
-	}
 	needed^[tid] = true
 	if types.is_distinct(tt, tid) || types.is_enum(tt, tid) {
 		mark_ti_closure(tt, types.elem_of(tt, tid), needed, visited)
 	}
 	kind := types.kind_of(tt, tid)
 	#partial switch kind {
-	case .Array:
+	case .Array, .Matrix:
 		mark_ti_closure(tt, types.elem_of(tt, tid), needed, visited)
 		ainfo_mt := types.info_of(tt, tid)
 		if ainfo_mt.key_elem != types.INVALID {
 			mark_ti_closure(tt, ainfo_mt.key_elem, needed, visited)
 		}
-	case .Pointer, .Slice, .Dynamic, .Multi_Pointer, .Simd, .Bit_Set:
+	case .Pointer, .Slice, .Dynamic, .Multi_Pointer, .Simd, .Bit_Set, .Soa_Pointer:
 		mark_ti_closure(tt, types.elem_of(tt, tid), needed, visited)
 	case .Map:
 		inf := types.info_of(tt, map_base_type_id(tt, tid))
@@ -24423,7 +24420,7 @@ mark_ti_closure :: proc(tt: ^types.Table, tid: types.ID, needed: ^map[types.ID]b
 		for v in types.union_data(tt, tid).variants {
 			mark_ti_closure(tt, v, needed, visited)
 		}
-	case .Struct:
+	case .Struct, .Soa:
 		sdata_mt := types.struct_data(tt, tid)
 		if sdata_mt.is_bit_field && sdata_mt.bit_backing != types.INVALID {
 			mark_ti_closure(tt, sdata_mt.bit_backing, needed, visited)
@@ -24478,16 +24475,39 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 	if len(m.ti_table_relocs) > 0 {
 		table_start := len(m.data)
 		table_off := ti_alloc_data(m, len(tt.infos) * 8, 8)
-		for tid_i in 0 ..< len(tt.infos) {
-			off_ti := ti_alloc(m, types.ID(tid_i), ti_struct)
-			if off_ti < 0 && tid_i == 0 && ti_struct != types.INVALID {
-				// type_table[0] is the invalid type: __type_info_of returns it
-				// for unknown ids and callers inspect its variant, so it must be
-				// a valid zeroed Type_Info, never nil.
-				off_ti = ti_alloc_data(m, types.size_of(tt, ti_struct), types.align_of(tt, ti_struct))
+		// Only the needed closure gets a real blob. Every other slot points at
+		// the invalid Type_Info instead of staying nil: the runtime
+		// __type_info_of probes this table as an open-addressing hash table and
+		// stops at the first nil slot (base/runtime/core.odin), so a hole
+		// breaks the probe chain of every type placed after it - even types
+		// whose blobs exist. The invalid entry (id 0, no variant) is exactly
+		// what __type_info_of returns for an unknown id, so a pruned type
+		// degrades to the reference's unknown-id behaviour and no lookup of a
+		// kept type can be lost to a hole.
+		//
+		// type_table[0] is the invalid type: callers inspect its variant, so
+		// it must be a valid zeroed Type_Info, never nil.
+		invalid_off := ti_alloc(m, 0, ti_struct)
+		if invalid_off < 0 && ti_struct != types.INVALID {
+			invalid_off = ti_alloc_data(m, types.size_of(tt, ti_struct), types.align_of(tt, ti_struct))
+		}
+		prune := invalid_off >= 0
+		if prune {
+			ti_put_ptr(m, table_off, invalid_off)
+		}
+		for tid_i in 1 ..< len(tt.infos) {
+			if prune && !m.needed_ti_table[types.ID(tid_i)] {
+				ti_put_ptr(m, table_off + tid_i * 8, invalid_off)
+				continue
 			}
+			off_ti := ti_alloc(m, types.ID(tid_i), ti_struct)
 			if off_ti >= 0 {
 				ti_put_ptr(m, table_off + tid_i * 8, off_ti)
+			} else if prune {
+				// A needed type without an allocatable blob: keep the chain
+				// intact rather than leaving a hole. Lookups of it return the
+				// invalid entry either way.
+				ti_put_ptr(m, table_off + tid_i * 8, invalid_off)
 			}
 		}
 		if m.dbg_sizes {
