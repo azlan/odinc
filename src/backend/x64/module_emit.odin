@@ -26237,6 +26237,30 @@ expand_pruned_reach :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache, reach
 			}
 			continue
 		}
+		if rec.alias_of != "" {
+			// A folded procedure reaches exactly what its representative
+			// reaches (its bytes are the representative's): the target must be
+			// in the reach closure for the alias to have a placement at all.
+			target: int
+			ok: bool
+			if rec.alias_inst {
+				target, ok = pkg_lookup_inst(c, program, rec.alias_of)
+			} else {
+				target, ok = pkg_lookup_proc(c, program, rec.alias_of)
+			}
+			if !ok {
+				if strict {
+					c.aborted = true
+					c.abort_name = rec.alias_of
+				}
+				continue
+			}
+			if !reach[target] {
+				reach[target] = true
+				append(work, target)
+			}
+			continue
+		}
 		for fix in rec.call_fixups {
 			idx, ok := pkg_identity_lookup(c, program, fix)
 			if !ok {
@@ -26827,6 +26851,13 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		}
 	}
 	m.proc_text_end = len(m.e.code)
+	// Folded procedures replayed as aliases of a representative now get its
+	// placement, or the attempt aborts (never a procedure without text).
+	if pkg_cache != nil && len(pkg_cache.pending_aliases) > 0 {
+		if !pkg_resolve_pending_aliases(pkg_cache, m, offsets, capture) {
+			return
+		}
+	}
 	if capture != nil {
 		// Every byte of the text emitted so far must belong to the entry stub
 		// or to one captured procedure: emission outside a procedure would be

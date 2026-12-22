@@ -216,6 +216,8 @@ test_pkg_record_ti_needs_round_trip :: proc(t: ^testing.T) {
 	pw_u32(&w, 1) // one record
 	pw_string(&w, "f")
 	pw_string(&w, "") // inst key
+	pw_string(&w, "") // alias_of
+	pw_u8(&w, 0)      // alias_inst
 	pw_i64(&w, 0)     // text_start
 	pw_u8(&w, 0)      // uses_tls
 	pw_bytes(&w, []u8{0x90})
@@ -326,4 +328,98 @@ test_pruned_reach_type_info_needs :: proc(t: ^testing.T) {
 	needed2, aborted2 := run(&program, &c)
 	defer delete(needed2)
 	testing.expect(t, aborted2)
+}
+
+// A folded procedure has no text of its own: its record is an alias naming the
+// representative. Replaying it must append nothing and point the procedure at
+// the representative's placement - byte for byte what the fold would produce -
+// and the placement is only accepted once every procedure is emitted.
+// Invariant: a cache hit never changes output, so an alias that cannot be
+// proven (representative unplaced, address observable) aborts the attempt.
+@(test)
+test_pkg_folded_alias_replays_via_representative :: proc(t: ^testing.T) {
+	program := checked.Program{}
+	append(&program.procs, checked.Procedure{name = "__pkg1$rep"})
+	append(&program.procs, checked.Procedure{name = "__pkg1$folded"})
+	defer delete(program.procs)
+
+	entry := new(Pkg_Emit_Entry)
+	entry.key = Pkg_Key{a = 1, b = 2}
+	entry.records = make([]Pkg_Proc_Record, 2)
+	entry.by_name = make(map[string]int)
+	rep_name := "\x01/somewhere/p\x02rep"
+	fold_name := "\x01/somewhere/p\x02folded"
+	entry.by_name[rep_name] = 0
+	entry.by_name[fold_name] = 1
+	entry.records[0].name = rep_name
+	entry.records[0].text = []u8{0x90, 0x90}
+	entry.records[1].name = fold_name
+	entry.records[1].alias_of = rep_name
+	defer {
+		delete(entry.records)
+		delete(entry.by_name)
+		free(entry)
+	}
+
+	keys := [2]Pkg_Key{{}, {1, 2}}
+	paths := [2]string{"/main", "/somewhere/p"}
+	c := Pkg_Emit_Cache{}
+	c.keys = keys[:]
+	c.package_paths = paths[:]
+	c.entries = make([]^Pkg_Emit_Entry, 2)
+	defer delete(c.entries)
+	c.loaded = make([]bool, 2)
+	defer delete(c.loaded)
+	c.loaded[1] = true
+	c.entries[1] = entry
+	c.replayed = make([]bool, 2)
+	defer delete(c.replayed)
+	c.pkg_replayed = make([]bool, 2)
+	defer delete(c.pkg_replayed)
+	c.pruned = make([]bool, 2)
+	defer delete(c.pruned)
+	c.pruned[1] = true
+	c.ready = true
+
+	m := Module_Builder{program = &program, backend = .Direct}
+	m.reachable = make([]bool, 2)
+	defer delete(m.reachable)
+	m.reachable[0] = true
+	m.reachable[1] = true
+	offsets := make([]int, 2)
+	defer delete(offsets)
+	capture := Emit_Capture{}
+	capture.proc_ranges = make([]Proc_Emit_Range, 2)
+	defer delete(capture.proc_ranges)
+	offsets[0] = 10 // the representative was emitted
+
+	ok := pkg_emit_try_replay(&m, offsets, 1, &capture, &c)
+	testing.expect(t, ok)
+	// Nothing is appended: the alias has no text of its own.
+	testing.expect_value(t, len(m.e.code), 0)
+	testing.expect_value(t, capture.proc_ranges[1].alias, 1)
+	testing.expect_value(t, offsets[1], 0) // resolved after emission
+
+	resolved := pkg_resolve_pending_aliases(&c, &m, offsets, &capture)
+	testing.expect(t, resolved)
+	testing.expect_value(t, offsets[1], offsets[0])
+
+	// An address-observable folded procedure is never merged by the fold, so
+	// the alias would change its address: refused.
+	append(&m.proc_value_fixups, Call_Fixup{disp_offset = 0, callee = 1})
+	defer delete(m.proc_value_fixups)
+	append(&c.pending_aliases, Pkg_Alias_Pending{proc_index = 1, target = 0})
+	offsets[1] = 0
+	c.aborted = false
+	testing.expect(t, !pkg_resolve_pending_aliases(&c, &m, offsets, &capture))
+	testing.expect(t, c.aborted)
+
+	// An unplaced representative gives no text: refused too.
+	resize(&m.proc_value_fixups, 0)
+	append(&c.pending_aliases, Pkg_Alias_Pending{proc_index = 1, target = 0})
+	offsets[0] = 0
+	offsets[1] = 0
+	c.aborted = false
+	testing.expect(t, !pkg_resolve_pending_aliases(&c, &m, offsets, &capture))
+	testing.expect(t, c.aborted)
 }

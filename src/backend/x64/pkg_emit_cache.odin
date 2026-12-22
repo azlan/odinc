@@ -68,7 +68,7 @@ Pkg_Key :: struct {
 PKG_EMIT_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'X', 'P', 'K', '1'}
 
 @(private)
-PKG_EMIT_VERSION :: u16(9)
+PKG_EMIT_VERSION :: u16(10)
 
 // magic(8) + version(2) + flags(2) + key(16) + tls_fp(8) + record count(4)
 @(private)
@@ -158,13 +158,32 @@ Pkg_Tls :: struct {
 	offset: i64,
 }
 
+// Pkg_Alias_Pending is one folded procedure replayed as an alias of `target`
+// (a program procedure index) whose placement is validated after emission.
+Pkg_Alias_Pending :: struct {
+	proc_index: int,
+	target:     int,
+}
+
 // Pkg_Proc_Record is one procedure's whole contribution to the module.
 // inst_key is the portable instantiation key for a generic specialization
 // ("" for a plain procedure); it is the record's identity, the name is not
 // portable for specializations.
+//
+// A folded procedure (identical-code folding gave its bytes to a
+// representative) has no text of its own: its record is an *alias* whose
+// alias_of names the representative (alias_inst selects whether that identity
+// is the representative's instantiation key or its plain name) and whose
+// content sections are empty. It is only honored by a pruned attempt, which
+// maps the folded procedure onto the representative's placement - exactly the
+// outcome a full build's fold produces - after validating that the
+// representative is reachable and placed and that the folded procedure's
+// address is not observable (see pkg_resolve_pending_aliases).
 Pkg_Proc_Record :: struct {
 	name:              string,
 	inst_key:          string,
+	alias_of:          string,
+	alias_inst:        bool,
 	text_start:        int,
 	uses_tls:          bool,
 	text:              []u8,
@@ -253,6 +272,11 @@ Pkg_Emit_Cache :: struct {
 	aborted: bool,
 	// Procedure that aborted emission (diagnostics only).
 	abort_name: string,
+	// Folded-procedure aliases replayed this run whose target placement is
+	// resolved after every procedure has been emitted (the representative may
+	// come later in program order, and address-observability is only known
+	// then). See pkg_resolve_pending_aliases.
+	pending_aliases: [dynamic]Pkg_Alias_Pending,
 	// Lazily built relocation indexes for the program being emitted.
 	proc_names:       map[string]int,
 	proc_names_ready: bool,
@@ -287,6 +311,7 @@ pkg_emit_cache_destroy :: proc(c: ^Pkg_Emit_Cache) {
 	delete(c.pkg_replayed)
 	delete(c.pruned)
 	delete(c.require_replay)
+	delete(c.pending_aliases)
 	delete(c.proc_names)
 	delete(c.inst_procs)
 	delete(c.globals_by_name)
@@ -841,6 +866,8 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 		rec := &e.records[k]
 		rec.name = pk_string(&r)
 		rec.inst_key = pk_string(&r)
+		rec.alias_of = pk_string(&r)
+		rec.alias_inst = pk_u8(&r) != 0
 		if !r.ok || rec.name == "" {
 			return false
 		}
@@ -1369,6 +1396,25 @@ pkg_emit_collect_reach :: proc(c: ^Pkg_Emit_Cache) -> []string {
 			continue
 		}
 		for &rec in e.records {
+			if rec.alias_of != "" {
+				// A folded procedure's body is the representative's: seed the
+				// target too, so its body is materialized when it belongs to a
+				// parsed package.
+				identity := rec.alias_of
+				if rec.alias_inst {
+					tmpl, is_tmpl := pkg_inst_template(identity)
+					if !is_tmpl {
+						continue
+					}
+					identity = tmpl
+				}
+				name, ok := pkg_materialize_name(c, identity)
+				if ok && name != "" && !seen[name] {
+					seen[name] = true
+					append(&out, name)
+				}
+				continue
+			}
 			fix_lists := [2][]Pkg_Call{rec.call_fixups, rec.proc_value_fixups}
 			for fixes in fix_lists {
 				for fix in fixes {
@@ -1559,10 +1605,50 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 		ri, found = e.by_name[pkg_canon_name(c, pd.name)]
 	}
 	if !found {
-		if c.debug { fmt.eprintfln("pkg emit: no record for %q (entry %v, by_name %d, by_inst %d)", pd.name, e != nil, len(e.by_name), len(e.by_inst)) }
+		if c.debug {
+			ik := ""
+			if key, is_inst := m.program.inst_keys[i]; is_inst {
+				ik = pkg_canon_inst_key(c, key)
+			}
+			fmt.eprintfln("pkg emit: no record for %q (entry %v, by_name %d, by_inst %d, inst key %q)", pd.name, e != nil, len(e.by_name), len(e.by_inst), ik)
+		}
 		return false
 	}
 	rec := &e.records[ri]
+
+	// A folded procedure's bytes belong to its representative: the record is
+	// an alias, not content. Only a pruned attempt takes this road - it maps
+	// the procedure onto the representative's placement, which is exactly what
+	// a full build's fold produces, and it is allowed to abort and retry if
+	// the mapping cannot be proven. A build that promises byte identity emits
+	// the procedure normally instead (its own fold decides).
+	if rec.alias_of != "" {
+		if c.pruned == nil || capture == nil {
+			if c.debug { fmt.eprintfln("pkg emit: folded alias %q ignored outside a pruned attempt", pd.name) }
+			return false
+		}
+		target: int
+		ok: bool
+		if rec.alias_inst {
+			target, ok = pkg_lookup_inst(c, m.program, rec.alias_of)
+		} else {
+			target, ok = pkg_lookup_proc(c, m.program, rec.alias_of)
+		}
+		if !ok || target == i || target < 0 || target >= len(m.reachable) || !m.reachable[target] {
+			if c.debug {
+				fmt.eprintfln("pkg emit: folded alias %q target %q resolves=%v", pd.name, rec.alias_of, ok)
+			}
+			return false
+		}
+		append(&c.pending_aliases, Pkg_Alias_Pending{proc_index = i, target = target})
+		capture.proc_ranges[i] = Proc_Emit_Range{valid = true, alias = target + 1}
+		c.replayed[i] = true
+		c.pkg_replayed[p] = true
+		if c.debug {
+			fmt.eprintfln("pkg emit: replayed %q as an alias of %q", pd.name, m.program.procs[target].name)
+		}
+		return true
+	}
 
 	// A procedure that computed thread-local addresses embeds the TLS layout
 	// in its instructions without a relocation: every addressed global must
@@ -1923,6 +2009,76 @@ replayed_valid :: proc(c: ^Pkg_Emit_Cache) -> bool {
 	return c.replayed != nil && c.pkg_replayed != nil
 }
 
+// pkg_resolve_pending_aliases applies the folded-procedure aliases replayed by
+// pkg_emit_try_replay, after every procedure has been emitted (all fixup lists
+// are final and every offset is assigned):
+//
+//   - the folded procedure must not be address-observable in this program
+//     (exported, a procedure value, a @(rodata) procedure address, or the
+//     owner of a relative call). The fold never merges such a procedure, and
+//     an alias would give it the representative's address - a program that
+//     compares addresses could then observe a difference from a full build.
+//     This is the fold-decision check that can be made without the bodies;
+//     anything else is a miss and the attempt retries from source.
+//   - the representative (following alias chains) must have been placed
+//     (offsets > 0): it was emitted, or replayed from its own record. An
+//     unplaced representative cannot give the folded procedure any text.
+//
+// On success offsets[i] is the representative's placement and the capture
+// range is an alias of it, exactly like a fold result, so the fold keeps the
+// two consistent (and re-resolves the chain if the representative is folded
+// again). Every failure aborts the attempt: the strict replay invariant must
+// never accept a procedure no record placed.
+@(private)
+pkg_resolve_pending_aliases :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, offsets: []int, capture: ^Emit_Capture) -> bool {
+	for pa in c.pending_aliases {
+		i := pa.proc_index
+		if i < 0 || i >= len(offsets) || capture == nil || i >= len(capture.proc_ranges) {
+			c.aborted = true
+			c.abort_name = "folded alias out of range"
+			return false
+		}
+		observable := m.program.procs[i].is_export
+		if !observable {
+			for fix in m.proc_value_fixups {
+				if fix.callee == i { observable = true; break }
+			}
+		}
+		if !observable {
+			for fix in m.rodata_proc_fixups {
+				if fix.callee == i { observable = true; break }
+			}
+		}
+		if !observable {
+			for rc in m.relative_calls {
+				if rc.owner == i { observable = true; break }
+			}
+		}
+		if observable {
+			c.aborted = true
+			c.abort_name = m.program.procs[i].name
+			if c.debug { fmt.eprintfln("pkg emit: folded alias %q is address-observable", m.program.procs[i].name) }
+			return false
+		}
+		t := pa.target
+		guard := 0
+		for t >= 0 && t < len(capture.proc_ranges) && capture.proc_ranges[t].alias != 0 && guard < len(capture.proc_ranges) {
+			t = capture.proc_ranges[t].alias - 1
+			guard += 1
+		}
+		if t < 0 || t >= len(offsets) || offsets[t] <= 0 {
+			c.aborted = true
+			c.abort_name = m.program.procs[i].name
+			if c.debug { fmt.eprintfln("pkg emit: folded alias %q has no placed representative", m.program.procs[i].name) }
+			return false
+		}
+		offsets[i] = offsets[t]
+		capture.proc_ranges[i].alias = t + 1
+	}
+	resize(&c.pending_aliases, 0)
+	return true
+}
+
 // ---------------------------------------------------------------------------
 // Saving
 // ---------------------------------------------------------------------------
@@ -1967,12 +2123,27 @@ pkg_ti_need_keys :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, i: int) -> (key
 	return out[:], true
 }
 
+// pkg_portable_identity returns the canonical record identity of procedure i:
+// its instantiation key for a generic specialization (ok is false when it has
+// none - the serial suffix in the name is not portable), its plain name
+// otherwise.
+@(private)
+pkg_portable_identity :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, i: int) -> (identity: string, is_inst: bool, ok: bool) {
+	pd := &program.procs[i]
+	if pkg_proc_is_specialization(pd.name) {
+		key, has := program.inst_keys[i]
+		if !has || key == "" {
+			return "", false, false
+		}
+		return pkg_canon_inst_key(c, key), true, true
+	}
+	return pkg_canon_name(c, pd.name), false, true
+}
+
 @(private)
 pkg_record_identity :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, i: int) -> (identity: string, is_inst: bool) {
-	if pkg_proc_is_specialization(m.program.procs[i].name) {
-		return pkg_canon_inst_key(c, m.program.inst_keys[i]), true
-	}
-	return pkg_canon_name(c, m.program.procs[i].name), false
+	identity, is_inst, _ = pkg_portable_identity(c, m.program, i)
+	return
 }
 
 // pkg_write_record serializes one procedure's contribution.
@@ -1984,6 +2155,8 @@ pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder,
 		inst = pkg_canon_inst_key(c, m.program.inst_keys[i])
 	}
 	pw_string(w, inst)
+	pw_string(w, "") // alias_of: a content record is not a folded-procedure alias
+	pw_u8(w, 0) // alias_inst
 	if c.debug {
 		fmt.eprintfln("pkg emit: storing %q (%d bytes, inst %v)", m.program.procs[i].name, rr.end - rr.start, inst != "")
 	}
@@ -2119,6 +2292,43 @@ pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder,
 	pw_bytes(w, m.data[rr.data.lo:rr.data.hi])
 }
 
+// pkg_write_alias_record serializes an alias record: procedure i's identity
+// plus the portable identity of the representative that owns its bytes. All
+// content sections are empty (the representative's record carries them).
+@(private)
+pkg_write_alias_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder, i: int, target: string, target_inst: bool) {
+	pw_string(w, pkg_canon_name(c, m.program.procs[i].name))
+	inst := ""
+	if pkg_proc_is_specialization(m.program.procs[i].name) {
+		inst = pkg_canon_inst_key(c, m.program.inst_keys[i])
+	}
+	pw_string(w, inst)
+	pw_string(w, target)
+	pw_u8(w, 1 if target_inst else 0)
+	// Empty content, exactly like a record of a procedure that emitted
+	// nothing: no text, data or rodata, no fixups, no TLS.
+	pw_i64(w, 0) // text_start
+	pw_u8(w, 0) // uses_tls
+	pw_bytes(w, nil) // text
+	pw_u32(w, 0) // call fixups
+	pw_u32(w, 0) // proc value fixups
+	pw_u32(w, 0) // bounds fixups
+	pw_u32(w, 0) // relocations
+	pw_u32(w, 0) // ti fixups
+	pw_u32(w, 0) // ti table relocs
+	pw_u32(w, 0) // ti needs
+	pw_u32(w, 0) // map info
+	pw_u32(w, 0) // map cell
+	pw_u32(w, 0) // hasher
+	pw_u32(w, 0) // memcmp
+	pw_u32(w, 0) // strings
+	pw_u32(w, 0) // tls globals
+	pw_i64(w, 0) // tls template size
+	pw_i64(w, 0) // tls align
+	pw_bytes(w, nil) // rodata
+	pw_bytes(w, nil) // data
+}
+
 // pkg_write_entry stores the procedures of one package that this run can
 // describe. Entries are shared by every program that imports the package at
 // this key and are append-only in effect: a later build merges its new records
@@ -2170,7 +2380,34 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 		rr := capture.proc_ranges[i]
 		if rr.alias != 0 {
 			// Folded procedure: its bytes belong to the representative, whose
-			// own record already carries them.
+			// own record already carries them. Store an alias so a later
+			// pruned attempt can map this procedure onto the representative's
+			// placement instead of aborting on a missing record. A chain
+			// (a representative that was itself replayed as an alias) is
+			// resolved to the final representative: the alias must name a
+			// procedure with its own text.
+			rep := rr.alias - 1
+			guard := 0
+			for rep >= 0 && rep < len(capture.proc_ranges) && capture.proc_ranges[rep].alias != 0 && guard < len(capture.proc_ranges) {
+				rep = capture.proc_ranges[rep].alias - 1
+				guard += 1
+			}
+			if rep < 0 || rep >= len(capture.proc_ranges) || capture.proc_ranges[rep].alias != 0 || rep == i {
+				continue
+			}
+			_, _, identity_ok := pkg_portable_identity(c, m.program, i)
+			target, target_inst, target_ok := pkg_portable_identity(c, m.program, rep)
+			if !identity_ok || !target_ok {
+				if c.debug {
+					fmt.eprintfln("pkg emit: folded %q onto %q has no portable identity", m.program.procs[i].name, m.program.procs[rep].name)
+				}
+				continue
+			}
+			if c.debug {
+				fmt.eprintfln("pkg emit: folded %q onto %q (alias stored)", m.program.procs[i].name, m.program.procs[rep].name)
+			}
+			pkg_write_alias_record(&body, c, m, i, target, target_inst)
+			added += 1
 			continue
 		}
 		if !pkg_proc_cacheable(c, m, i, rr) {
