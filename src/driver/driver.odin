@@ -1002,6 +1002,27 @@ emit_and_link :: proc(program: ^checked.Program, show_timings: bool, backend: x6
 	return emit_and_link_impl(program, show_timings, emit_cache, changed, context.allocator, stats, backend, regalloc, passes, pkg_cache)
 }
 
+// write_image_file writes a linked image to out_path, overwriting an existing
+// file in place. O_TRUNC makes the filesystem drop and reallocate every block
+// of the multi-MB image on each build (measured ~8 ms vs <1 ms for the same
+// 6 MB image), and a build rewrites the same output over and over. A write
+// past the old end extends the file, so no size check is needed; the tail is
+// truncated away when the image shrank, making the final file byte-identical
+// to os.write_entire_file's.
+@(private)
+write_image_file :: proc(path: string, image: []u8) -> bool {
+	perms := os.Permissions_Read_All + os.Permissions_Write_All + os.Permissions_Execute_All
+	if f, open_err := os.open(path, os.O_WRONLY); open_err == nil {
+		n, write_err := os.write(f, image)
+		trunc_err := os.truncate(f, i64(len(image)))
+		os.close(f)
+		if write_err == nil && n == len(image) && trunc_err == nil {
+			return true
+		}
+	}
+	return os.write_entire_file(path, image, perms) == nil
+}
+
 // emit_and_link_cached is the daemon variant: it may replay cached procedure
 // bytes for everything except `changed` (checked procedure indices) and
 // refreshes `cache` using `cache_alloc` for its storage. `link_cache` (with
@@ -2020,10 +2041,9 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		fmt.eprintfln("timings: emit replay (%d replayed, %d emitted)", emit_stats.procs_replayed, emit_stats.procs_emitted)
 	}
 	defer delete(image)
-	perms := os.Permissions_Read_All + os.Permissions_Write_All + os.Permissions_Execute_All
 	t_wr0 := time.tick_now()
-	if write_err := os.write_entire_file(out_path, image, perms); write_err != nil {
-		fmt.eprintfln("odinc: could not write '%s': %v", out_path, write_err)
+	if !write_image_file(out_path, image) {
+		fmt.eprintfln("odinc: could not write '%s'", out_path)
 		return false
 	}
 	if show_timings {

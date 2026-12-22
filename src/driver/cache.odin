@@ -390,8 +390,10 @@ cache_try_load :: proc(cc: ^Cache_Context, key: packages.Fingerprint) -> ([]u8, 
 
 @(private)
 write_image_output :: proc(cc: ^Cache_Context, data: []u8) -> bool {
-	perms := os.Permissions_Read_All + os.Permissions_Write_All + os.Permissions_Execute_All
-	if err := os.write_entire_file(cc.out_path, data, perms); err != nil {
+	// In-place overwrite when possible (see write_image_file): the no-op build
+	// this serves rewrites an unchanged multi-MB output, where O_TRUNC costs
+	// several ms of block reallocation.
+	if !write_image_file(cc.out_path, data) {
 		return false
 	}
 	cc.hit = true
