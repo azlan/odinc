@@ -10636,3 +10636,74 @@ iteration copies (a sema fix, see above), and 16 KB test locals. The same
 `src/ir` test build has a pre-existing SSA compile crash at the end
 (`ra_build_liveness`, invalid slice indices) that predates and is unrelated to
 this layout work.
+## M8.191 (tentative) Assertion failures report through context.assertion_failure_proc
+
+**Summary.** The SSA lowering of a failed `assert` always terminated the block
+with its own diagnostic write and `exit(1)` (the `.Trap` op). The direct
+emitter instead calls the runtime's `assert` procedure, which reports through
+`context.assertion_failure_proc`. A program that installs its own failure
+procedure never saw the call under the SSA backend - and the test runner does
+install one (`test_assertion_failure_proc`, which records the assertion and
+calls `runtime.trap()` so the worker's signal handler can hand the failure to
+the runner). With the worker thread exiting instead of trapping, the runner
+kept waiting for its task forever: this was the deadlock behind the two open
+test-mode e2e cases `odinc_test_mode_expect_assert` and
+`odinc_test_mode_simultaneous_traps` from M8.186.
+
+**Wait graph** (the `expect_assert` test binary, 16-thread default runner,
+hung 5/5 runs before the fix; `simultaneous_traps` also 5/5):
+
+- three pool workers had left the process through the raw per-thread `exit`
+  syscall (status 1) right after writing their assertion diagnostics
+  (`odinc: assertion failed`, the user message, and the rollback-stack
+  allocator's "Size must be positive or zero."); their pool slots still
+  carried tasks 0, 1 and 2 (`num_in_processing=3`, `num_outstanding=3`,
+  `num_done=0`), so the runner's `for !pool_is_empty(&pool)` main loop spun
+  forever on its 1 us sleep;
+- two pool threads (replacements) idled in `sema_wait` on the pool's
+  `sem_available` futex;
+- one abandoned thread was parked in `pause()`, but its stop *had* been
+  consumed and `stop_test_gate` was unlocked (`index=3`, `signal=SIGILL`,
+  `passed=1`, `alert=0`, gate state 0) - the stop-test-gate handoff was not
+  the failure, although it looked like it from the outside.
+
+**Root cause.** `lower_expr`'s `.Assert` case lowered to `lower_abort`
+unconditionally. The direct emitter's `emit_assert_fail` stages a false
+condition, the message and the caller location and calls the runtime proc
+`assert` (or `assert_contextless`), whose body dispatches to
+`context.assertion_failure_proc` and falls back to
+`default_assertion_failure_proc`. The SSA backend cannot emit the runtime proc
+itself (it is a builtin, direct-emitted), but it can call it like any other
+procedure - the same pattern `bounds_fail` already uses for
+`bounds_check_error_with_context`.
+
+**Fix** (`src/ir/lower.odin`, new `lower_assert_fail`). It mirrors the direct
+emitter: look up `assert` when the procedure has a context local, else
+`assert_contextless`; push a false condition, the message (the literal bytes,
+the generic "assertion failed" for no message, or the lowered expression) and
+the location (`lower_caller_location`, or a zeroed temp of the parameter type
+when the checked expression has none); append the implicit context last when
+the callee takes one; call and mark the block unreachable. Every failure mode
+(runtime proc missing, context unavailable, inner lowering failure) falls back
+to the previous abort trap, so no program loses the old behavior. The checked
+shapes were also verified by hand against the direct emitter, all identical
+(output and exit code): `assert(false)`, a literal message, a runtime string
+message, and an assert inside a `contextless` procedure.
+
+**Regression coverage.** New PAIR case `assert_failure_proc` in
+`src/ir/lower_test.odin`: a `#force_no_inline` procedure asserts false with a
+message while `context.assertion_failure_proc` is a custom procedure that exits
+with code 7. The direct reference exits 7; before the fix the SSA build exited
+1 from its abort path, so the pair mismatch is the regression signal. The two
+test-mode e2e cases stay the end-to-end check.
+
+**Suites under flock** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`,
+`ODINC_BIN` set, `ODIN_TEST_THREADS=2`): `odin test src/ir` 54/54 and
+`odin test src/backend/x64` 121/121. Full forced-SSA e2e sweep
+(`ODINC_BACKEND=ssa`, `E2E_JOBS=3`): 1,447 ok, both test-mode cases pass
+(`odinc_test_mode_expect_assert` 5/5 and `odinc_test_mode_simultaneous_traps`
+10/10 clean runs); the remaining failures are the known direct-only
+incremental/interface/session cases (backend-gated in the driver) and the
+load-flaky `check_bst_under_150ms` timing gate (162 ms under the sweep's load).
+The two target binaries were also re-run by hand: 5/5 and 10/10 clean after the
+fix against 5/5 hangs each before.

@@ -6796,7 +6796,8 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		cond_br(&l.b, cond, ok_bb, fail_bb)
 		switch_block(&l.b, fail_bb)
 		l.terminated = false
-		lower_abort(l, e.right, .Assertion)
+		loc: ^checked.Expr = e.args[0] if len(e.args) > 0 else nil
+		lower_assert_fail(l, e.right, loc)
 		switch_block(&l.b, ok_bb)
 		l.terminated = false
 		return INVALID_VALUE
@@ -6951,6 +6952,81 @@ lower_abort :: proc(l: ^Lowerer, msg: ^checked.Expr, reason: Trap_Reason) {
 		args_len = 1,
 		size = i64(len(bytes)),
 	})
+}
+
+// lower_assert_fail lowers a failed assertion like the direct emitter: a call
+// to the runtime's `assert` (or the contextless variant) with a false
+// condition, the message and the source location, so that
+// context.assertion_failure_proc reports it - the test runner installs its own
+// failure proc there, and a plain abort would exit the worker thread instead
+// of handing the failure to the runner. Falls back to the abort trap when the
+// runtime procedure is not part of the program.
+@(private)
+lower_assert_fail :: proc(l: ^Lowerer, msg, loc: ^checked.Expr) {
+	pi := -1
+	has_ctx_local := context_addr(l) != INVALID_VALUE
+	if has_ctx_local {
+		pi = find_proc_by_base(l, "assert")
+	}
+	if pi < 0 {
+		pi = find_proc_by_base(l, "assert_contextless")
+	}
+	if pi < 0 {
+		lower_abort(l, msg, .Assertion)
+		return
+	}
+	callee := &l.program.procs[pi]
+	args := make([dynamic]Value_ID, 0, 4)
+	defer delete(args)
+	cond_ty := types.BOOL
+	msg_ty := types.STRING
+	loc_ty := types.ID(types.INVALID)
+	if callee.param_count > 0 { cond_ty = callee.locals[0].type }
+	if callee.param_count > 1 { msg_ty = callee.locals[1].type }
+	if callee.param_count > 2 { loc_ty = callee.locals[2].type }
+	append(&args, const_int(&l.b, cond_ty, 0))
+	if msg == nil {
+		append(&args, const_str(&l.b, msg_ty, transmute([]u8)string("assertion failed")))
+	} else if msg.kind == .String_Literal {
+		append(&args, const_str(&l.b, msg_ty, msg.string_bytes))
+	} else {
+		m := lower_expr(l, msg)
+		if l.failed {
+			return
+		}
+		append(&args, m)
+	}
+	if loc != nil {
+		loc_v := lower_caller_location(l, loc)
+		if l.failed {
+			return
+		}
+		append(&args, loc_v)
+	} else if loc_ty != types.INVALID {
+		size := i64(max(types.size_of(l.tt, loc_ty), 1))
+		buf := append_inst(&l.b, Inst{
+			kind = .Alloca,
+			type = types.add_pointer(l.tt, loc_ty),
+			size = (size + 7) &~ 7,
+			align = i64(max(types.align_of(l.tt, loc_ty), 8)),
+		})
+		mem_zero(&l.b, buf, size)
+		append(&args, buf)
+	} else {
+		lower_abort(l, nil, .Assertion)
+		return
+	}
+	if has_ctx_local && callee.has_context {
+		ctx := context_value(l)
+		if ctx == INVALID_VALUE {
+			lower_abort(l, nil, .Assertion)
+			return
+		}
+		append(&args, ctx)
+	}
+	callee_v := proc_addr(&l.b, types.RAWPTR, pi)
+	_ = call(&l.b, callee_v, args[:], types.INVALID)
+	unreachable(&l.b)
 }
 
 // lower_caller_location builds the #caller_location value: a zeroed struct

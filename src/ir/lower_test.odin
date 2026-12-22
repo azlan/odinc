@@ -13250,6 +13250,40 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// A failed assertion reports through context.assertion_failure_proc,
+		// exactly like the reference runtime's `assert` procedure: a custom
+		// failure proc (as the test runner installs) must observe the call.
+		// The SSA lowering used to abort with its own message and exit(1)
+		// instead, which made a trapping worker thread vanish under the test
+		// runner and deadlocked the run.
+		"assert_failure_proc",
+		`package main
+
+import "base:runtime"
+
+failure_calls: int
+failure_message: string
+
+custom_failure :: proc(prefix, message: string, loc: runtime.Source_Code_Location) -> ! {
+	failure_calls += 1
+	failure_message = message
+	runtime.exit(7)
+}
+
+assert_probe :: #force_no_inline proc(x: int) -> int {
+	if x > 0 {
+		assert(false, "custom message")
+	}
+	return x
+}
+
+main :: proc() -> int {
+	context.assertion_failure_proc = custom_failure
+	assert_probe(5)
+	return 42
+}`,
+	},
+	{
 		// The global-init frame runs once at startup, so a literal backing
 		// array stored into a global map must not live on that frame: the
 		// SSA backend declines this procedure and the direct emitter's
