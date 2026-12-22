@@ -25170,6 +25170,78 @@ mark_reachable_global :: proc(program: ^checked.Program, reach_g: []bool, work_g
 	}
 }
 
+// collect_ti_need_expr records the type-info needs of one expression: types a
+// runtime __type_info_of lookup can ask for without any emitted relocation
+// naming them (an interface conversion bakes the dynamic type id, a typeid
+// literal is an immediate). The reach walk and the package emission records
+// share these rules: a pruned body is not in the AST, so its stored record is
+// the only source of its needs.
+@(private)
+collect_ti_need_expr :: proc(e: ^checked.Expr, n_types: int, needed_ti: ^map[types.ID]bool) {
+	if e == nil {
+		return
+	}
+	if e.kind == .Conversion && e.type == types.ANY && e.left != nil {
+		if e.left.type != types.ANY && e.left.type != types.INVALID && e.left.type != types.VOID {
+			needed_ti^[e.left.type] = true
+		}
+	}
+	if e.kind == .Int_Literal && e.type == types.TYPEID {
+		tid := types.ID(e.int_value)
+		if tid > 1 && int(tid) < n_types {
+			needed_ti^[tid] = true
+		}
+	}
+	if e.kind == .Type_Info_Of && !e.dyn_ti {
+		tid := types.ID(e.int_value)
+		if tid > 1 && int(tid) < n_types {
+			needed_ti^[tid] = true
+		}
+	}
+	collect_ti_need_expr(e.left, n_types, needed_ti)
+	collect_ti_need_expr(e.right, n_types, needed_ti)
+	collect_ti_need_expr(e.low, n_types, needed_ti)
+	collect_ti_need_expr(e.high, n_types, needed_ti)
+	for a in e.args {
+		collect_ti_need_expr(a, n_types, needed_ti)
+	}
+}
+
+// collect_ti_need_stmt is collect_ti_need_expr over a whole statement tree,
+// mirroring the shape walk of collect_reach_stmt_backend.
+@(private)
+collect_ti_need_stmt :: proc(st: ^checked.Stmt, n_types: int, needed_ti: ^map[types.ID]bool) {
+	if st == nil {
+		return
+	}
+	collect_ti_need_expr(st.lhs, n_types, needed_ti)
+	for le in st.lhs_list {
+		collect_ti_need_expr(le, n_types, needed_ti)
+	}
+	collect_ti_need_expr(st.expr, n_types, needed_ti)
+	for ee in st.exprs {
+		collect_ti_need_expr(ee, n_types, needed_ti)
+	}
+	collect_ti_need_expr(st.cond, n_types, needed_ti)
+	collect_ti_need_expr(st.switch_base, n_types, needed_ti)
+	collect_ti_need_stmt(st.init, n_types, needed_ti)
+	collect_ti_need_stmt(st.post, n_types, needed_ti)
+	for ch in st.body {
+		collect_ti_need_stmt(ch, n_types, needed_ti)
+	}
+	for ch in st.else_body {
+		collect_ti_need_stmt(ch, n_types, needed_ti)
+	}
+	for &c in st.cases {
+		for v in c.values {
+			collect_ti_need_expr(v, n_types, needed_ti)
+		}
+		for ch in c.body {
+			collect_ti_need_stmt(ch, n_types, needed_ti)
+		}
+	}
+}
+
 @(private)
 collect_reach_expr_backend :: proc(e: ^checked.Expr, program: ^checked.Program, reach: []bool, work: ^[dynamic]int, reach_g: []bool, work_g: ^[dynamic]int, needed_ti: ^map[types.ID]bool) {
 	if e == nil {
@@ -25181,23 +25253,7 @@ collect_reach_expr_backend :: proc(e: ^checked.Expr, program: ^checked.Program, 
 	if e.kind == .Global {
 		mark_reachable_global(program, reach_g, work_g, e.global)
 	}
-	if e.kind == .Conversion && e.type == types.ANY && e.left != nil {
-		if e.left.type != types.ANY && e.left.type != types.INVALID && e.left.type != types.VOID {
-			needed_ti^[e.left.type] = true
-		}
-	}
-	if e.kind == .Int_Literal && e.type == types.TYPEID {
-		tid := types.ID(e.int_value)
-		if tid > 1 && int(tid) < len(program.types.infos) {
-			needed_ti^[tid] = true
-		}
-	}
-	if e.kind == .Type_Info_Of && !e.dyn_ti {
-		tid := types.ID(e.int_value)
-		if tid > 1 && int(tid) < len(program.types.infos) {
-			needed_ti^[tid] = true
-		}
-	}
+	collect_ti_need_expr(e, len(program.types.infos), needed_ti)
 	collect_reach_expr_backend(e.left, program, reach, work, reach_g, work_g, needed_ti)
 	collect_reach_expr_backend(e.right, program, reach, work, reach_g, work_g, needed_ti)
 	collect_reach_expr_backend(e.low, program, reach, work, reach_g, work_g, needed_ti)
@@ -25555,6 +25611,24 @@ expand_pruned_reach :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache, reach
 		for fix in rec.ti_fixups {
 			if tid, ok := pkg_lookup_type(c, program, fix.key); ok {
 				needed_ti^[tid] = true
+			} else if strict {
+				// The record references a type this program cannot resolve:
+				// its type-info blob would be dropped from a replayed body.
+				c.aborted = true
+				c.abort_name = fix.key
+			}
+		}
+		// Type-info needs with no emitted fixup (an interface conversion
+		// bakes the dynamic type id; a typeid literal is an immediate): a
+		// full build learns them from the AST reach walk, which a pruned body
+		// does not have. The record carries them, or the replayed body would
+		// look up a pruned dense-table slot.
+		for key in rec.ti_needs {
+			if tid, ok := pkg_lookup_type(c, program, key); ok {
+				needed_ti^[tid] = true
+			} else if strict {
+				c.aborted = true
+				c.abort_name = key
 			}
 		}
 	}

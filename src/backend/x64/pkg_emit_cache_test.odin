@@ -2,6 +2,7 @@ package x64
 
 import "core:testing"
 import checked "../../checked"
+import types "../../types"
 import elf "../../object/elf"
 
 // Identities stored in the package emission cache name packages by resolved
@@ -195,4 +196,134 @@ test_pkg_replay_atomic_on_unreplayed_relative_owner :: proc(t: ^testing.T) {
 	testing.expect(t, !ok)
 	testing.expect_value(t, len(m.e.code), 0)
 	testing.expect_value(t, len(m.relative_calls), 0)
+}
+
+// A record's type-info needs are part of the stored format: an interface
+// conversion bakes a dynamic type id into the text with no fixup, so the
+// record is the only way a later pruned run can know the blob is needed.
+@(test)
+test_pkg_record_ti_needs_round_trip :: proc(t: ^testing.T) {
+	w := Pkg_Writer{}
+	defer {
+		if w.buf != nil { delete(w.buf) }
+	}
+	for b in PKG_EMIT_MAGIC { pw_u8(&w, b) }
+	pw_u16(&w, PKG_EMIT_VERSION)
+	pw_u16(&w, 0)
+	pw_u64(&w, 1) // key.a
+	pw_u64(&w, 2) // key.b
+	pw_u64(&w, 0) // tls_fp
+	pw_u32(&w, 1) // one record
+	pw_string(&w, "f")
+	pw_string(&w, "") // inst key
+	pw_i64(&w, 0)     // text_start
+	pw_u8(&w, 0)      // uses_tls
+	pw_bytes(&w, []u8{0x90})
+	pw_u32(&w, 0) // call fixups
+	pw_u32(&w, 0) // proc value fixups
+	pw_u32(&w, 0) // bounds fixups
+	pw_u32(&w, 0) // relocations
+	pw_u32(&w, 0) // ti fixups
+	pw_u32(&w, 0) // dense type table relocs
+	pw_u32(&w, 1) // type-info needs
+	pw_string(&w, "n:T")
+	pw_u32(&w, 0) // map info
+	pw_u32(&w, 0) // map cell
+	pw_u32(&w, 0) // hasher
+	pw_u32(&w, 0) // memcmp
+	pw_u32(&w, 0) // interned strings
+	pw_u32(&w, 0) // tls globals
+	pw_i64(&w, 0) // tls template size
+	pw_i64(&w, 0) // tls align
+	pw_bytes(&w, nil) // rodata
+	pw_bytes(&w, nil) // data
+
+	e := new(Pkg_Emit_Entry)
+	e.key = Pkg_Key{a = 1, b = 2}
+	e.buffer = w.buf[:]
+	w.buf = nil // the entry owns the buffer now
+	ok := pkg_entry_parse(e)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(e.records), 1)
+	testing.expect_value(t, len(e.records[0].ti_needs), 1)
+	testing.expect_value(t, e.records[0].ti_needs[0], "n:T")
+	pkg_entry_destroy(e)
+}
+
+// The replay closure must include a record's type-info needs (no fixup names
+// them), and a need that cannot be resolved in this program must abort a
+// strict (pruned-package) replay instead of silently pruning the blob.
+@(test)
+test_pruned_reach_type_info_needs :: proc(t: ^testing.T) {
+	program := checked.Program{}
+	defer delete(program.procs)
+	append(&program.procs, checked.Procedure{name = "__pkg1$f"})
+	types.table_init(&program.types)
+	defer types.table_destroy(&program.types)
+	tid := types.add_struct_placeholder(&program.types, "T")
+
+	c := Pkg_Emit_Cache{}
+	c.package_paths = []string{"/main", "/somewhere/p"}
+	c.keys = make([]Pkg_Key, 2)
+	defer delete(c.keys)
+	c.keys[1] = Pkg_Key{a = 1, b = 2}
+	c.entries = make([]^Pkg_Emit_Entry, 2)
+	defer delete(c.entries)
+	c.loaded = make([]bool, 2)
+	defer delete(c.loaded)
+	c.pruned = make([]bool, 2)
+	defer delete(c.pruned)
+	c.pruned[1] = true
+
+	entry := new(Pkg_Emit_Entry)
+	c.entries[1] = entry
+	c.loaded[1] = true
+	entry.records = make([]Pkg_Proc_Record, 1)
+	defer {
+		delete(entry.records[0].ti_needs)
+		delete(entry.records)
+		free(entry)
+	}
+	entry.records[0].name = "f"
+	entry.by_name = make(map[string]int)
+	defer delete(entry.by_name)
+	fname := pkg_canon_name(&c, "__pkg1$f")
+	entry.by_name[fname] = 0
+	defer delete(fname)
+
+	key, key_ok := types.type_key_ok(&program.types, tid)
+	defer delete(key)
+	testing.expect(t, key_ok)
+	entry.records[0].ti_needs = make([]string, 1)
+	entry.records[0].ti_needs[0] = pkg_canon_name(&c, key)
+
+	run :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache) -> (needed: map[types.ID]bool, aborted: bool) {
+		reach := make([]bool, 1)
+		reach[0] = true
+		defer delete(reach)
+		expanded := make([]bool, 1)
+		defer delete(expanded)
+		work := make([dynamic]int, 0, 4)
+		defer delete(work)
+		reach_g := []bool{}
+		work_g := make([dynamic]int, 0, 4)
+		defer delete(work_g)
+		needed = make(map[types.ID]bool)
+		_ = expand_pruned_reach(program, c, reach, expanded, &work, reach_g, &work_g, &needed)
+		return needed, c.aborted
+	}
+
+	needed, aborted := run(&program, &c)
+	defer delete(needed)
+	defer delete(c.type_keys) // lazily built by pkg_lookup_type
+	testing.expect(t, !aborted)
+	testing.expect(t, needed[tid])
+
+	// An unresolvable need is refused, never dropped.
+	delete(entry.records[0].ti_needs[0])
+	entry.records[0].ti_needs[0] = "n:Not_This_Program"
+	c.aborted = false
+	needed2, aborted2 := run(&program, &c)
+	defer delete(needed2)
+	testing.expect(t, aborted2)
 }

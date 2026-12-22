@@ -1,6 +1,6 @@
 # Package-level emission cache
 
-Status: **format v8 (cross-shape reuse) implemented, on by default**
+Status: **format v9 (type-info need closure) implemented, on by default**
 (the `pkg_emit` feature of `ODINC_CACHE`; `ODINC_CACHE=all,-pkg_emit` opts out). Direct backend, dynamic (non-freestanding) output
 only. Any miss falls back to the normal emitter; correctness never depends on
 the cache.
@@ -25,7 +25,7 @@ One blob per package, holding one self-contained record per emitted procedure:
 
 ```
 header   magic[8] "ODINXPK1"
-         u16 version = 8
+         u16 version = 9
          u16 flags
          u64 key.a, u64 key.b            // per-package content key
          u64 tls_fp                     // thread-local layout fingerprint
@@ -45,6 +45,7 @@ record   string name                    // canonical identity (see S3)
                              string string_content)*
          u32 n_ti;          (i64 reloc_index_rel, string type_key)*
          u32 n_ti_table;    (i64 reloc_index_rel)*
+         u32 n_ti_need;     (string type_key)*
          u32 n_map_info;    (i64 reloc_index_rel, string type_key)*
          u32 n_map_cell;    (i64 reloc_index_rel, string type_key)*
          u32 n_hasher;      (i64 disp_offset, string type_key)*
@@ -127,6 +128,8 @@ different program can reuse entries.
 | call / proc-value fixup | callee procedure name, or portable instantiation key for a generic specialization | name/key -> procedure index (must be reachable) |
 | call into the middle of a procedure (nested body, local entry) | owner identity + offset inside the owner's text | owner must have been replayed unchanged; patched as owner start + offset |
 | type-info fixup | canonical type key (`types.type_key`) | key index of the emitting table |
+| type-info need with no fixup (interface conversion, typeid literal) | canonical type key (`types.type_key`) | key index of the emitting table, marked needed before type-info layout |
+| type-info need with no fixup | canonical type key (`types.type_key`) | key index of the emitting table, marked needed before type-info layout |
 | map info / map cell data fixup | canonical type key | key validated at replay; helper materialized by the finalize passes |
 | hasher dispatch fixup | canonical type key | key validated at replay; hasher materialized by the finalize passes |
 | `.data` relocation | class `OWN_DATA` + offset in the procedure's contribution, or class `GLOBAL` + global name, or class `RAW` | section base + offset, or `global_offsets[idx]` |
@@ -193,6 +196,15 @@ module exactly as it was. A half-applied record would leave text no captured
 procedure owns (invisible to the replay cache and to the strict replay
 invariant) and shift every later procedure, breaking byte identity with a
 normal build.
+
+A procedure's type-info needs that no emitted fixup names are part of the
+record too (format v9, `ti_needs`): an interface conversion bakes the dynamic
+type id into the text and a `typeid` literal is an immediate, so a full build
+learns the need from the AST reach walk - which a pruned body does not have.
+The record stores them as canonical type keys; replay marks each needed before
+the dense type table is laid out, and a key that does not resolve in the
+current program aborts a strict (pruned-package) attempt instead of dropping
+the blob. A needed type without a portable key refuses the record at capture.
 
 Helper references are only *validated* at replay, never materialized there:
 a normal build creates the shared hashers, map info and map cells in

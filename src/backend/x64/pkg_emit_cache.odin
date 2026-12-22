@@ -68,7 +68,7 @@ Pkg_Key :: struct {
 PKG_EMIT_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'X', 'P', 'K', '1'}
 
 @(private)
-PKG_EMIT_VERSION :: u16(8)
+PKG_EMIT_VERSION :: u16(9)
 
 // magic(8) + version(2) + flags(2) + key(16) + tls_fp(8) + record count(4)
 @(private)
@@ -176,6 +176,11 @@ Pkg_Proc_Record :: struct {
 	// Relocation indices of the dense type table, relative to the record's
 	// first relocation.
 	ti_table_relocs: []int,
+	// Type-info needs of the procedure that no emitted fixup names (interface
+	// conversions, typeid literals), as canonical type keys. A full build
+	// learns them from the AST reach walk; a pruned body has no AST, so the
+	// record is the only source.
+	ti_needs: []string,
 	// Shared helper references, keyed by canonical type key: map info and map
 	// cell data fixups, hasher dispatch fixups. Re-ensured at replay.
 	map_info: []Pkg_Helper,
@@ -793,6 +798,7 @@ pkg_entry_destroy :: proc(e: ^Pkg_Emit_Entry) {
 		delete(rec.relocations)
 		delete(rec.ti_fixups)
 		delete(rec.ti_table_relocs)
+		delete(rec.ti_needs)
 		delete(rec.map_info)
 		delete(rec.map_cell)
 		delete(rec.hasher)
@@ -905,6 +911,14 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 		rec.ti_table_relocs = make([]int, n)
 		for j in 0 ..< n {
 			rec.ti_table_relocs[j] = int(pk_i64(&r))
+		}
+		n = int(pk_u32(&r))
+		if !r.ok || n < 0 || n > len(e.buffer) {
+			return false
+		}
+		rec.ti_needs = make([]string, n)
+		for j in 0 ..< n {
+			rec.ti_needs[j] = pk_string(&r)
 		}
 		n = int(pk_u32(&r))
 		if !r.ok || n < 0 || n > len(e.buffer) {
@@ -1275,6 +1289,14 @@ pkg_proc_cacheable :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, i: int, rr: P
 		if !key_ok {
 			return pkg_reject(pd.name, "hasher type without a portable key")
 		}
+	}
+	// Type-info needs with no fixup must be storable by canonical key too:
+	// a record that cannot name one is a miss at replay, never a silent drop.
+	ti_keys, ti_ok := pkg_ti_need_keys(c, m, i)
+	for s in ti_keys { delete(s) }
+	delete(ti_keys)
+	if !ti_ok {
+		return pkg_reject(pd.name, "type-info need without a portable key")
 	}
 	for fix in m.map_info_fixups[rr.map_info_fixups.lo:rr.map_info_fixups.hi] {
 		key, key_ok := types.type_key_ok(&m.program.types, fix.tid)
@@ -1905,6 +1927,46 @@ replayed_valid :: proc(c: ^Pkg_Emit_Cache) -> bool {
 // Saving
 // ---------------------------------------------------------------------------
 
+// pkg_ti_need_keys returns the procedure's type-info needs that no emitted
+// fixup names (interface conversions, typeid literals), as canonical type keys
+// sorted for deterministic record bytes. ok is false when a needed type has no
+// portable key: the record could not describe the need, so it must not be
+// stored (a later replay would silently drop the type-info blob).
+@(private)
+pkg_ti_need_keys :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, i: int) -> (keys: []string, ok: bool) {
+	needed := make(map[types.ID]bool, 8)
+	defer delete(needed)
+	for st in m.program.procs[i].stmts {
+		collect_ti_need_stmt(st, len(m.program.types.infos), &needed)
+	}
+	if len(needed) == 0 {
+		return nil, true
+	}
+	out := make([dynamic]string, 0, len(needed))
+	for tid in needed {
+		key, key_ok := types.type_key_ok(&m.program.types, tid)
+		if !key_ok {
+			for s in out { delete(s) }
+			delete(out)
+			return nil, false
+		}
+		append(&out, pkg_canon_name(c, key))
+		delete(key)
+	}
+	// Insertion sort: map iteration order is not deterministic and records are
+	// content addressed, so the stored bytes should be.
+	for a in 1 ..< len(out) {
+		v := out[a]
+		b := a
+		for b > 0 && out[b - 1] > v {
+			out[b] = out[b - 1]
+			b -= 1
+		}
+		out[b] = v
+	}
+	return out[:], true
+}
+
 @(private)
 pkg_record_identity :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, i: int) -> (identity: string, is_inst: bool) {
 	if pkg_proc_is_specialization(m.program.procs[i].name) {
@@ -1981,6 +2043,15 @@ pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder,
 	pw_u32(w, u32(rr.ti_table_relocs.hi - rr.ti_table_relocs.lo))
 	for idx in m.ti_table_relocs[rr.ti_table_relocs.lo:rr.ti_table_relocs.hi] {
 		pw_i64(w, i64(idx - rr.relocations.lo))
+	}
+	ti_keys, _ := pkg_ti_need_keys(c, m, i)
+	defer {
+		for s in ti_keys { delete(s) }
+		delete(ti_keys)
+	}
+	pw_u32(w, u32(len(ti_keys)))
+	for k in ti_keys {
+		pw_string(w, k)
 	}
 	pw_u32(w, u32(rr.map_info_fixups.hi - rr.map_info_fixups.lo))
 	for fix in m.map_info_fixups[rr.map_info_fixups.lo:rr.map_info_fixups.hi] {
