@@ -48,11 +48,11 @@ ODINC_DIVERGE, fixed in this round (now matching):
   against a non-numeric (bool) expected type
 - math/fixed - an `i32be` conversion as a leaf operand skipped the
   memory-boundary byte swap
+- text/regex - 31/36 tests: empty match everywhere. Value-cache aliasing bug
+  (overlapping frame slots), first bad commit `e657e909`; fixed on
+  `fix/value-cache-merge`, see `docs/value_cache_merge_soundness.md`.
 
 ODINC_DIVERGE, remaining (documented, not fixed):
-- text/regex - 31/36 tests: empty match everywhere. Value-cache merge
-  soundness bug, first bad commit `e657e909`; see
-  `docs/value_cache_merge_soundness.md`.
 - runtime - `test_soa_array_elem_swizzle`: indexing a #soa element swizzle
   with a runtime index drops the swizzle map (`fixed[1].wz[i]` returns
   element lanes 0..n instead of the swizzled ones). Constant indices and

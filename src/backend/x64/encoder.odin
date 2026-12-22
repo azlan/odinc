@@ -331,25 +331,46 @@ peep_kill_pair :: proc(e: ^Emitter, a, b: Reg) {
 	peep_kill(e, b)
 }
 
-// peep_slot_invalidate drops the entry of one slot (its memory changed in a
-// way the cache cannot express).
+// peep_ranges_overlap reports whether a cached value of `bits` bits at `slot`
+// shares a byte with the `width`-byte write at `disp`. Frame slots are not
+// disjoint: a 16-byte aggregate copy at one offset can overwrite an 8-byte
+// field entry at another, so invalidation must be by byte range, not by exact
+// displacement.
 @(private)
-peep_slot_invalidate :: proc(e: ^Emitter, slot: i32) {
-	i := peep_find(e, slot)
-	if i >= 0 {
-		e.peep.cache_used -= 1
-		e.peep.cache[i] = e.peep.cache[e.peep.cache_used]
-	}
+peep_ranges_overlap :: proc(slot: i32, bits: u8, disp: i32, width: int) -> bool {
+	ent_lo := i64(slot)
+	ent_hi := ent_lo + i64((int(bits) + 7) / 8)
+	op_lo := i64(disp)
+	op_hi := op_lo + i64(width)
+	return ent_lo < op_hi && op_lo < ent_hi
 }
 
 // peep_store records a store to memory at [base + disp] of `bits` known bits
 // from `src`, or drops what it may invalidate.
 peep_store :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg, bits: u8) {
 	if base == .RBP {
-		i := peep_find(e, disp)
-		if i >= 0 {
-			e.peep.cache[i].reg = src
-			e.peep.cache[i].bits = bits
+		width := (int(bits) + 7) / 8
+		i := 0
+		for i < e.peep.cache_used {
+			ent := e.peep.cache[i]
+			if ent.slot == disp {
+				// The stored range starts at the entry's own slot: the entry
+				// now equals the stored value, at the store's width.
+				e.peep.cache[i].reg = src
+				e.peep.cache[i].bits = bits
+				i += 1
+				continue
+			}
+			if peep_ranges_overlap(ent.slot, ent.bits, disp, width) {
+				// A partial overwrite of a different slot: the entry no
+				// longer describes memory.
+				e.peep.cache_used -= 1
+				e.peep.cache[i] = e.peep.cache[e.peep.cache_used]
+				continue
+			}
+			i += 1
+		}
+		if peep_find(e, disp) >= 0 {
 			return
 		}
 		idx: int
@@ -370,11 +391,21 @@ peep_store :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg, bits: u8) {
 	}
 }
 
-// peep_mem_clobber handles a memory write the cache cannot describe (a
-// partial store, an XMM store, a pop to memory): the slot's value is unknown.
-peep_mem_clobber :: proc(e: ^Emitter, base: Reg, disp: i32) {
+// peep_mem_clobber handles a `width`-byte memory write the cache cannot
+// describe (a partial store, an XMM store, a pop to memory): every entry the
+// write overlaps has an unknown value.
+peep_mem_clobber :: proc(e: ^Emitter, base: Reg, disp: i32, width: int) {
 	if base == .RBP {
-		peep_slot_invalidate(e, disp)
+		i := 0
+		for i < e.peep.cache_used {
+			ent := e.peep.cache[i]
+			if peep_ranges_overlap(ent.slot, ent.bits, disp, width) {
+				e.peep.cache_used -= 1
+				e.peep.cache[i] = e.peep.cache[e.peep.cache_used]
+			} else {
+				i += 1
+			}
+		}
 	} else if base != .RSP {
 		// Through an unknown pointer: it may alias any slot. (rsp-based
 		// writes address the outgoing area, never the frame.)
@@ -976,7 +1007,7 @@ emit_mem_op :: proc(e: ^Emitter, opcode: u8, reg: Reg, base: Reg, disp: i32, wid
 	case 0x89:
 		peep_store(e, base, disp, reg, 64 if wide else 32)
 	case 0x8F:
-		peep_mem_clobber(e, base, disp)
+		peep_mem_clobber(e, base, disp, 8)
 	case 0xFF:
 		if reg == Reg(2) {
 			peep_cache_clear(e) // indirect call
@@ -1282,7 +1313,7 @@ emit_load_sib :: proc(e: ^Emitter, dst, base, index: Reg, scale: u8, opcode: u8,
 
 // mov word [base + disp], src16
 mov_m16_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
-	peep_mem_clobber(e, base, disp)
+	peep_mem_clobber(e, base, disp, 2)
 	append(&e.code, 0x66)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, false, src, b)
@@ -1309,7 +1340,7 @@ mov_m32_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
 // registers instead of ah/ch/dh/bh) and for the extended registers, but a
 // plain al/cl/dl/bl store needs none.
 mov_m8_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
-	peep_mem_clobber(e, base, disp)
+	peep_mem_clobber(e, base, disp, 1)
 	b, _ := arena_rebase(e, base, disp)
 	need_rex := (u8(src) & 0x08) != 0 || (u8(b) & 0x08) != 0 || (u8(src) & 0x07) >= 4
 	if need_rex {
@@ -1358,7 +1389,7 @@ movsd_xmm_m64 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) {
 
 // movsd m64, xmm
 movsd_m64_xmm :: proc(e: ^Emitter, base: Reg, disp: i32, src: Xmm) {
-	peep_mem_clobber(e, base, disp)
+	peep_mem_clobber(e, base, disp, 8)
 	emit_sse_mem(e, 0xF2, 0x11, u8(src), base, disp, false)
 }
 
@@ -1369,7 +1400,7 @@ movss_xmm_m32 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) {
 
 // movss m32, xmm
 movss_m32_xmm :: proc(e: ^Emitter, base: Reg, disp: i32, src: Xmm) {
-	peep_mem_clobber(e, base, disp)
+	peep_mem_clobber(e, base, disp, 4)
 	emit_sse_mem(e, 0xF3, 0x11, u8(src), base, disp, false)
 }
 
@@ -1416,7 +1447,7 @@ movhps_xmm_m64 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) {
 
 // movhps m64, xmm: store the upper half of the XMM register.
 movhps_m64_xmm :: proc(e: ^Emitter, base: Reg, disp: i32, src: Xmm) {
-	peep_mem_clobber(e, base, disp)
+	peep_mem_clobber(e, base, disp, 8)
 	emit_sse_mem(e, 0, 0x17, u8(src), base, disp, false)
 }
 
@@ -1731,7 +1762,7 @@ cmp_m64_imm32 :: proc(e: ^Emitter, base: Reg, disp: i32, imm: u32) {
 // 6 xor. The read-modify-write changes the addressed slot, so the value cache
 // entry for it is invalidated.
 emit_alu_mem_imm :: proc(e: ^Emitter, extension: u8, base: Reg, disp: i32, imm: u32, size: int) {
-	peep_mem_clobber(e, base, disp)
+	peep_mem_clobber(e, base, disp, size)
 	b, _ := arena_rebase(e, base, disp)
 	ext := Reg(extension)
 	switch size {
@@ -1774,7 +1805,7 @@ movups_xmm_m128 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) {
 }
 
 movups_m128_xmm :: proc(e: ^Emitter, base: Reg, disp: i32, src: Xmm) {
-	peep_mem_clobber(e, base, disp)
+	peep_mem_clobber(e, base, disp, 16)
 	emit_sse_mem(e, 0, 0x11, u8(src), base, disp, false)
 }
 

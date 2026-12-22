@@ -676,6 +676,47 @@ test_mov_peephole_widths_and_aliasing :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_value_cache_overlapping_store :: proc(t: ^testing.T) {
+	e: Emitter
+	emitter_init(&e, 128)
+	defer emitter_destroy(&e)
+	e.peep.enabled = true
+
+	// Invariant: an entry (slot, reg, bits) is valid only while no write has
+	// touched any byte of [slot, slot + bits/8). A wider store at an
+	// overlapping offset invalidates it, not only a store to the exact slot:
+	// frame slots are not disjoint, an aggregate copy spans several of them.
+	mov_r64_m64(&e, .RAX, .RBP, -8)
+	movups_m128_xmm(&e, .RBP, -16, .XMM0) // 16 bytes at -16..-1 cover -8
+	hits := e.peep.dbg_cache_hits
+	mov_r64_m64(&e, .RCX, .RBP, -8)
+	testing.expect_value(t, e.peep.dbg_cache_hits, hits)
+	expect_code(t, e.code[len(e.code) - 4:], []u8{0x48, 0x8B, 0x4D, 0xF8})
+
+	// A partial store that overlaps only the high byte of an entry drops it.
+	mov_r64_m64(&e, .RAX, .RBP, -24)
+	mov_m16_r64(&e, .RBP, -25, .RDX) // 2 bytes at -25..-24
+	hits2 := e.peep.dbg_cache_hits
+	mov_r64_m64(&e, .RCX, .RBP, -24)
+	testing.expect_value(t, e.peep.dbg_cache_hits, hits2)
+
+	// A store that does not overlap keeps the entry alive.
+	mov_m64_r64(&e, .RBP, -32, .RDX)
+	mov_m64_r64(&e, .RBP, -48, .RDX)
+	hits3 := e.peep.dbg_cache_hits
+	mov_r64_m64(&e, .RCX, .RBP, -32)
+	testing.expect_value(t, e.peep.dbg_cache_hits, hits3 + 1)
+
+	// An exact-slot store still updates the entry (at the store's width) and
+	// the 32-bit value is served (after a non-mov ends the fusion chain).
+	mov_m32_r64(&e, .RBP, -40, .RSI)
+	add_r64_imm32(&e, .R10, 1)
+	hits4 := e.peep.dbg_cache_hits
+	mov_r32_m32(&e, .RDI, .RBP, -40)
+	testing.expect_value(t, e.peep.dbg_cache_hits, hits4 + 1)
+}
+
+@(test)
 test_value_cache_branch_merge :: proc(t: ^testing.T) {
 	m: Module_Builder
 	emitter_init(&m.e, 128)

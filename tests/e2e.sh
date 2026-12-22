@@ -27178,4 +27178,25 @@ else
 	fail=$((fail + 1))
 fi
 
+# Value cache: an entry (slot, reg, bits) is valid only while no write touched
+# any of its bytes. A 16-byte aggregate copy overlapping an 8-byte cached field
+# must invalidate the entry; before the range-aware invalidation the merged
+# cache kept it across branches and regex.match returned an empty match.
+build_and_run value_cache_overlapping_aggregate_store 0 '
+package main
+
+import "core:fmt"
+import "core:text/regex"
+
+main :: proc() {
+	re, err := regex.create("a")
+	assert(err == nil)
+	m, ok := regex.match(re, "a")
+	assert(ok)
+	fmt.println(m.groups, m.pos)
+	assert(len(m.groups) == 1 && m.groups[0] == "a")
+	assert(m.pos[0] == [2]int{0, 1})
+}
+'
+
 flush_e2e_jobs
