@@ -125,6 +125,7 @@ are marked today). This remains the largest single data-size lead.
   (the SSA backend's job) or a real peephole pass over instruction boundaries.
 - Jump shortening: every branch is rel32; 2.5% of OLS text would shrink with
   rel8 forms, but that needs a compaction pass that re-bases fixups.
+  (Done in M8.193.)
 - Identical code folding: 356 KB of duplicate bodies in OLS, again needing a
   text compaction pass.
 - bss: ~85% of the data image is zero bytes including initialized type info, so
@@ -245,3 +246,87 @@ Evidence:
 - `odin test src/backend/x64` (with `ODINC_BIN`): 121 tests, pass.
 - `odin test src/ir` (with `ODINC_BIN`): 54 tests, pass.
 - `tests/e2e.sh` (full): pass.
+## M8.193 (tentative) - jump relaxation in the direct emitter
+
+Every branch the direct emitter produced was its rel32 form: `jmp` was always
+`E9 rel32` (5 bytes) and `jcc` always `0F 8x rel32` (6 bytes), because the target
+offset is not known while the body is emitted. Once a procedure is complete all
+of its labels are bound, so a branch whose displacement fits in 8 bits can be
+re-encoded as `EB rel8` / `7x rel8` (2 bytes). M8.189 estimated ~285 KB
+recoverable on OLS from this; the measured text saving is 275,429 bytes.
+
+### Design
+
+A branch is still emitted long (`emit_jmp` / `emit_jcc` record a `Jump_Fixup`
+with its kind and condition), so no emission decision changes. At the end of
+`emit_procedure` (both the normal and the naked path), `relax_and_patch_jumps`
+runs over the procedure's text span:
+
+1. **Fixpoint.** Each branch is a `Jump_Relax{start, old_len, target, short}`.
+   A branch is shortened when its displacement, *computed with its own short
+   length already in place*, fits i8. The decision is monotone: shortening a
+   branch never increases the distance between another branch and its target
+   (a branch between them sees its target come closer; one outside sees both
+   ends move together), so a branch that fits once stays fitting and the loop
+   terminates with the maximal set. A forward branch's own shortening removes
+   bytes before its target, which is why the decision uses the short length
+   for the branch itself.
+2. **Compaction.** The procedure text is rebuilt once: unchanged stretches are
+   copied, each shortened branch writes its 2-byte form. The buffer is a
+   suffix of `m.e.code`, so the rebuild is `resize` + one append.
+3. **Re-basing.** A single monotone position map (sorted shortened-branch
+   starts + prefix sums of removed bytes) translates every position recorded
+   while the procedure was emitted: the remaining long branches, call/proc
+   value/helper/hasher/memcmp/bounds fixups, deferred deep-equality call
+   sites, ELF relocation offsets, the helper text offset maps
+   (hasher/equal/map info/map cell/memcmp) and scalars
+   (hash/eq bytes/cstring/utf16, TLS address helper). Positions outside the
+   shortened prefix are unchanged, so entries from earlier procedures are
+   untouched by construction.
+4. **asm templates.** A template resolves its own labels, but its bytes can
+   move afterwards, so `asm_resolve_fixups` now records (displacement, target,
+   addend) in the procedure and the patch happens after relaxation. Template
+   internal targets shift with their source; RIP-relative references to
+   external labels do not.
+
+The decision is asserted to be a fixpoint after compaction (the rel8 form fits
+exactly for the branches marked short and the would-be rel8 form does not fit
+for the rest), and `ODINC_DEBUG_JUMP=1` reports the per-module census:
+
+| program | jmp short/total | jcc short/total | text saved |
+|---|---|---|---|
+| hello | 1,192 / 2,033 | 2,949 / 5,074 | 15,372 |
+| bst | 1,327 / 2,237 | 3,304 / 5,567 | 17,197 |
+| OLS | 15,975 / 26,985 | 56,876 / 76,100 | 275,429 |
+
+(OLS text was 10,165,697 bytes at M8.189; the saving is 2.6% of it.)
+
+### Results
+
+| program | before | after | delta |
+|---|---|---|---|
+| hello | 1,188,192 | 1,175,904 | -12,288 (-1.0%) |
+| bst | 1,265,824 | 1,249,440 | -16,384 (-1.3%) |
+| OLS, -no-bounds-check | 10,960,688 | 10,682,160 | -278,528 (-2.5%) |
+
+The executable delta differs from the text saving because segments are page
+aligned. hello/bst/OLS binaries run and print their expected output (`hi`,
+`Inorder: ...`, `ols version dev`).
+
+Nothing else changes: the emit cache stores the final (relaxed) bytes and
+final offsets per procedure, so replay re-bases them like any other cached
+procedure; the SSA backend keeps its own rel32 encoder.
+
+### Suites
+
+- `odin test src/backend/x64`: 127 tests (6 new relaxation tests in
+  `jump_relax_test.odin`), all pass.
+- `odin test src/ir`: pass.
+- `tests/run.sh`: native spike, full e2e, export differential and the
+  cache/interface/package-emission/session sections all pass. The only
+  failure is the paused-LLVM backend unit test (`src/backend/llvm`), which
+  fails identically with the unmodified compiler (clang/opt reject its IR
+  types). The bst 150 ms timing gate is load-flaky: 161 ms under the
+  concurrent suite, 124 ms on the final run, 103-120 ms idle.
+- The OLS binary is byte-identical between a cached and an uncached build
+  (10,682,160 B).
