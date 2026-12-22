@@ -19448,6 +19448,20 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A big-endian local compared with a literal must be loaded (and byte
+# swapped), not compared in place: the in-place shortcut read the swapped
+# memory image, so `x: u64be = 1; x == 1` was false (image qoi trailer).
+build_and_run endian_local_compare 42 'package main
+main :: proc() -> int {
+	x: u64be = 1
+	if !(x == 1) { return 1 }
+	if x != 0x1 { return 2 }
+	if !(u32be(0x0102) == 0x0102) { return 3 }
+	y: i64be = -2
+	if !(y == -2) { return 4 }
+	return 42
+}'
+
 build_and_run cbor_generic_bitset_underlying 3 'package main
 check :: proc($Backing: typeid) -> int {
 	Flag :: enum { First = 0, Second = 9, Last = 12 }

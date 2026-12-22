@@ -17562,9 +17562,10 @@ emit_binary_const_right :: proc(p: ^Proc_Builder, expr: ^checked.Expr, left_kind
 	// signed kind's canonical value; for unsigned kinds it only matches a
 	// non-negative immediate. Narrower kinds keep a partial slot (only a
 	// byte/half/word is stored), so a qword compare would see stale upper
-	// bytes.
+	// bytes. A big-endian local keeps the byte-swapped image in memory, so
+	// it must be loaded (and swapped) instead.
 	if op == .Eq || op == .Ne || op == .Lt || op == .Le || op == .Gt || op == .Ge {
-		if int_scalar_size(left_kind) == 8 && (signed || (i64(v) >= 0 && v <= 0x7fff_ffff)) {
+		if int_scalar_size(left_kind) == 8 && (signed || (i64(v) >= 0 && v <= 0x7fff_ffff)) && effective_endian(&p.m.program.types, expr.left.type) != 2 {
 			if disp, ok := simple_frame_local(p, expr.left); ok {
 				cmp_m64_imm32(e, .RBP, disp, imm)
 				cond_m: Condition
