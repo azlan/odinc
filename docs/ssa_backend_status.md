@@ -10986,3 +10986,95 @@ SSA here, so no exact SSA figure exists for it, while every other procedure
 in the compiler-sized `src/ir` corpus now maxes at 43,008 B with a 176 B
 median. An exact self-build requirement needs a self-host build, which this
 work does not run.
+
+## M8.215 (tentative) Generated-code quality: vector moves in chosen registers, alloca address folding, epilogue trim
+
+**Outcome.** The SSA backend now emits fewer instructions than the direct
+emitter on the OLS test binary (1,542,327 vs 1,774,836, -13.1%) and 10.0%
+less text (6,553,600 vs 7,282,688 bytes), where before this round it emitted
+11.7% more instructions and 9.0% more text. Three fixes, all in the SSA
+encoder/allocator:
+
+1. **Vec128 moves use the registers the allocator chose** (`ssa_encode.odin`).
+   The 16-byte load/store paths staged the address through RAX/R10 and the
+   value through XMM0 regardless of the assigned registers, so one aggregate
+   move could cost three instructions (`mov r9, r10; movups xmm2, xmm0;
+   movups xmm0, (r10)`) where one suffices. They now encode the address and
+   value operands directly, and a Vec128 zero constant is `pxor d, d` in the
+   destination register instead of `pxor xmm0, xmm0` + a move.
+2. **A spilled static alloca address folds into the memory operand**
+   (`ssa_mir.odin`, `ssa_encode.odin`, `ssa_regalloc.odin`). An alloca address
+   that the allocator spills provably still holds that constant address (the
+   slot is written only by that value's spill code), so a Load/Store through
+   it needs no reload: the new `M_Operand_Kind.Frame_Addr` turns
+   `mov -0x138(%rbp), %r10; movups %xmm2, (%r10)` into
+   `movups %xmm2, -0x130(%rbp)`. `enc_addr` resolves an address operand to
+   base + displacement in one place, and the fold happens in `ra_rewrite`
+   (`alloc.alloca_off` is the alloca's final frame distance).
+3. **Epilogue trim** (`ssa_encode.odin`): `leave` replaces `mov rsp, rbp;
+   pop rbp`, and a trailing `Ret` no longer emits its jump to the epilogue
+   that is bound right after it.
+
+**Census method.** OLS test package built with `-build-mode:test` (private
+cache, `ODINC_NO_CACHE=1`, `ulimit -v 8000000`), direct vs SSA. The produced
+ELF has no section headers, so the executable PT_LOAD segment is extracted and
+disassembled (`objdump -D -b binary -m i386:x86-64`); instructions are counted
+per procedure from the `ODINC_DEBUG_EMIT_DUMP` text + symbol table, which also
+gives the per-procedure text totals (`ODINC_DEBUG_EMIT_SIZES=all`).
+
+**OLS test binary** (4,943 procedures):
+
+| build | text bytes | instructions | vs direct |
+| --- | --- | --- | --- |
+| direct | 7,282,688 | 1,774,836 | - |
+| SSA baseline | 7,938,048 | 1,983,360 | +9.0% text, +11.7% insns |
+| + fix 1 | 6,848,512 | 1,618,287 | -6.0%, -8.8% |
+| + fix 2 | 6,565,888 | 1,549,368 | -9.8%, -12.7% |
+| + fix 3 | 6,553,600 | 1,542,327 | -10.0%, -13.1% |
+
+Per-procedure text total: direct 7,188,764 B, SSA baseline 7,842,806 B
+(+9.10%), final 6,450,278 B (-10.27%). Per-fix instruction/byte deltas
+(cumulative): fix 1 -365,073 insns / -1,089,536 B, fix 2 -68,919 / -282,624,
+fix 3 -7,041 / -12,288.
+
+**Small programs** (same method; SSA already won there before this round):
+
+| program | direct text/insns | SSA baseline | SSA final |
+| --- | --- | --- | --- |
+| `hello` (fmt, loop) | 393,216 / 101,910 | 380,928 / 97,742 | 364,544 / 92,242 |
+| `tests/src/bst.odin` | 442,368 / 114,496 | 425,984 / 110,131 | 405,504 / 103,431 |
+
+Both programs print identical output under both backends.
+
+**Mnemonic census** (per procedure, SSA minus direct, OLS): the baseline's
+top excesses were `movups` +278,273, `mov` +259,778, `jmp` +28,066, `pxor`
++12,571, `shl` +5,994; after fix 1 `movups` +69,502 and `mov` +110,958; after
+fix 2 `mov` +58,636; final `movups` +69,502, `mov` +54,364, `jmp` +25,287,
+`pxor` +12,571, `shl` +5,994. The SSA backend is now below the direct emitter
+by 246,965 instructions in total, mostly in `pop` (-76,806), `push`
+(-63,384), `lea` (-55,298), `add` (-43,945), `xor` (-42,055) and `test`
+(-26,557).
+
+**Negative result: the blit unroll threshold stays at 512.** Lowering
+`BLIT_MAX_UNROLL` from 512 to the direct emitter's 48 shrinks OLS text by
+another 270,336 B (-4.1%) and 46,061 instructions, but on a blit
+micro-benchmark (20M iterations of 512/128/64-byte struct copies and a 256-byte
+zero fill) the 48-byte threshold costs ~25% more cycles (3.42B vs 2.73B,
+`perf stat cycles:u` under `flock`, my machine is shared). The M8.130
+measurement stands: rep movsb wins on size, the unroll wins on time.
+
+**Correctness.** `odin test src/backend/x64` 136/136 and `odin test src/ir`
+54/54 with `ODINC_BIN` set to this build. The OLS suite is **not green under
+SSA at this base commit in this environment**: `tests.semantic_token*s`
+segfault under the SSA backend with the unmodified compiler at the branch
+base (`cacf4dc5`) as well - 6 tests of the family abort the runner - while the
+direct backend passes the same test. This round neither introduces nor fixes
+that pre-existing miscompile: the failure set is the same with and without the
+changes. The full `tests/e2e.sh` passes (1,480 cases, 0 failures, exit 0).
+
+**Remaining categories** (final census): `movups` +69,502 (aggregate copy and
+zero stores the direct emitter compresses into `rep movs`/`rep stos`, plus
+2-word spill traffic), `mov` +54,364 (ABI argument/result shuffles around calls
+- the allocator does not hint values toward fixed call registers), `jmp`
++25,287 (block layout: 19.5K conditional-diamond jumps and 19.5K loop-latch
+back edges), `pxor` +12,571 and `shl` +5,994.
