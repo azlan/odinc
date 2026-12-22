@@ -17141,6 +17141,16 @@ expr_text :: proc(e: ^ast.Expr) -> string {
 		return fmt.tprintf("%s^", expr_text(e.left))
 	case .Address_Of:
 		return fmt.tprintf("&%s", expr_text(e.left))
+	case .Unary:
+		if e.left != nil {
+			op := ""
+			switch e.unary_op {
+			case .Neg: op = "-"
+			case .Not: op = "!"
+			case .Complement: op = "~"
+			}
+			return fmt.tprintf("%s%s", op, expr_text(e.left))
+		}
 	case .Slice_Expr:
 		lo := ""
 		if e.low != nil {
@@ -32691,6 +32701,32 @@ diag.add(c.diags, e.pos, "indexing requires an array, slice, string, or multi-po
 			} else {
 				diag.add(c.diags, e.right.pos, "array index must be 'int', got %s", type_name(&c.program.types, index.type))
 				return nil
+			}
+		}
+		// A multi-lane swizzle index is bounds-checked against the swizzled lane
+		// count, like the reference: a constant out-of-range index is a compile
+		// error rather than a runtime trap. Enum-keyed arrays are left to the
+		// enum range handling, and #no_bounds_check suppresses the check like it
+		// does in the reference.
+		if base.kind == .Swizzle && len(base.indices) > 1 && len(base.args) == 1 && (c.procedure == nil || !c.procedure.no_bounds_check) && c.no_bounds_depth == 0 {
+			sw_arr := strip_distinct_id(&c.program.types, base.type)
+			if types.kind_of(&c.program.types, sw_arr) == .Array {
+				sw_info := types.info_of(&c.program.types, sw_arr)
+				if !types.is_enum(&c.program.types, sw_info.key_elem) {
+					if lo, hi, neg, ok := checked_const_int_value128(index); ok {
+						mag := (u128(hi) << 64) | u128(lo)
+						buf: [40]u8
+						digits := u128_to_decimal(buf[:], mag)
+						if neg && mag != 0 {
+							diag.add(c.diags, e.right.pos, "Index '%s' cannot be a negative value, got -%s", expr_text(e.right), digits)
+							return nil
+						}
+						if mag >= u128(sw_info.array_len) {
+							diag.add(c.diags, e.right.pos, "Index '%s' is out of bounds range 0..<%d, got %s", expr_text(e.right), sw_info.array_len, digits)
+							return nil
+						}
+					}
+				}
 			}
 		}
 		if base.kind == .Swizzle && len(base.indices) > 1 && len(base.args) == 1 && index.kind != .Int_Literal && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, base.type)) == .Array {

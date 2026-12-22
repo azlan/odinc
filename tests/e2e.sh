@@ -12508,6 +12508,28 @@ main :: proc() {
 	_ = s[1].wz[0:1]
 }'
 
+# A constant out-of-range swizzle index is a compile error, not a runtime trap:
+# the range is the swizzled lane count (2), not the base array length.
+expect_reject swizzle_index_oob_const "Index '2' is out of bounds range 0..<2, got 2" 'package main
+main :: proc() {
+	a := [4]int{1, 2, 3, 4}
+	_ = a.xy[2]
+}'
+expect_reject swizzle_index_negative "Index '-1' cannot be a negative value, got -1" 'package main
+main :: proc() {
+	a := [4]int{1, 2, 3, 4}
+	_ = a.xy[-1]
+}'
+
+# A runtime out-of-range swizzle index stays a runtime failure (the oracle
+# traps too): only constant indices become compile errors.
+expect_runtime_failure swizzle_index_runtime_oob "index out of bounds" 'package main
+main :: proc() -> int {
+	a := [4]int{1, 2, 3, 4}
+	j := 2
+	return a.xy[j]
+}'
+
 # Iterating a multi-lane swizzle iterates the intermediate array value: the
 # lanes are materialized once (a body write to the base is not observed), and
 # the loop variable is a value, so no address of the swizzle is taken.
