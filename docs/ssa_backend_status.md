@@ -11486,7 +11486,11 @@ order, so the relocation table bytes are stable.
   differs (`c8df26ea...` vs `1eccf74d...`) while the printed SSA plan is
   identical for a given configuration. The budget is a deliberate safety valve
   under an address-space limit; making the plan content-deterministic would
-  mean budgeting from IR size rather than measured memory.
+  mean budgeting from IR size rather than measured memory. **Fixed in
+  M8.235**: the budget now charges only SSA-attributable arena bytes,
+  accumulated per procedure, so the split is a deterministic function of the
+  program (the measured delta is itself content-determined - no IR size model
+  was needed).
 - With the disk cache enabled the checked-tree inliner is skipped (session
   checks, see `docs/inliner.md`), so a cache-on build and an
   `ODINC_NO_CACHE=1` build of the same source differ (`hello`: `472619ba...`
@@ -11595,3 +11599,84 @@ configurations), oracle 42, 15 identical rebuilds; `odin test src/ir` passes
 pass, official `fmt` suite pass, merged `tests/internal` builds.
 
 **Commits.** `9578a328` parser2 where clauses, `11d411dc` sema nested-own shadowing.
+
+## M8.235 (tentative) The SSA memory budget is a deterministic function of the program
+
+**Summary.** The SSA memory budget (M8.202) stopped planning past a
+process-wide live-arena threshold, so the SSA/direct split followed the
+process's heap layout, not the program: the frontend's footprint was charged
+against a budget meant for codegen. The budget now charges only memory the SSA
+backend itself requests, accumulated per procedure, so the same program always
+gets the same split and the same output bytes.
+
+**Repro (before).** Build the `src/ir` test binary under an 8 GB address-space
+limit with a budget that still leaves room for SSA emission:
+
+```sh
+ulimit -v 8000000
+ODIN_ROOT=$HOME/code/Odin ODINC_NO_CACHE=1 ODINC_SSA_MEM_BUDGET_MB=5000 \
+  ./bin/odinc build src/ir -build-mode:test -backend:ssa
+```
+
+- `ODINC_PARSE_WORKERS=7`: 229 procedures SSA-emitted, sha256 `5d2221cf...`;
+- `ODINC_PARSE_WORKERS=0`: 225 procedures, sha256 `306c9ea1...`.
+
+The SSA plan is identical in both - the difference is the emission-time budget
+check, which sees a frontend footprint 1,528,353 bytes larger with the parse
+pool disabled (measured at plan start on the compiler self build: 1,365,952,085
+vs 1,367,480,438 live arena bytes). On the compiler self build at
+`ODINC_SSA_MEM_BUDGET_MB=3593` the plan itself stopped at different procedures
+(`__pkg46$cq_scalar_prepare` vs `__pkg46$select_parent_statics`).
+
+**Root cause.** `ssa_mem_used` returned
+`arena.total_allocated - arena.total_reclaimed`, the live footprint of *every*
+arena in the process: the frontend's AST and checked tree, the packages, and
+the SSA backend's own IR/MIR. The budget is half of RLIMIT_AS, so the check
+effectively decided how much SSA work fits *after* the frontend - a quantity
+that depends on allocator state (block rounding, capacity growth, parse worker
+interleaving), not on the program. Configurations that differ only in frontend
+allocation crossed the threshold at different procedures.
+
+**Fix** (`src/backend/x64/ssa_emit.odin`). `SSA_State` gains `owned`, a running
+total of bytes the SSA backend has requested. `ssa_mem_mark` records the two
+arena counters and `ssa_mem_account` adds the delta (allocated minus reclaimed)
+after each bracketed SSA unit of work: every procedure in the plan loop
+(lowering, passes, selection, MIR) and every procedure emission (including the
+scoped register allocator, whose reclaimed blocks subtract out). Both budget
+checks compare `owned` to `mem_budget`; no decision reads the process-wide
+footprint any more. The budget itself is unchanged (`ODINC_SSA_MEM_BUDGET_MB`,
+default half of RLIMIT_AS): it is still the same safety valve - SSA work is
+bounded to half the address space and the other half stays reserved for the
+frontend, the temp arena and the runtime - but the bound is enforced on
+SSA-attributable bytes. The arena counters are sums of requested sizes (no
+addresses), so `owned` is content-determined.
+
+**Evidence (after).**
+
+- `src/ir` test binary at `ODINC_SSA_MEM_BUDGET_MB=5000` under
+  `ulimit -v 8000000`: `ODINC_PARSE_WORKERS=7` and `=0` both SSA-emit 2,573
+  procedures and produce sha256 `65b481c5...`; two more runs of each are
+  identical. The mixed test binary passes 54/54.
+- Compiler self build under `ulimit -v 8000000` at the default budget: both
+  worker counts produce `4d99a125...` at a 5.7 GB peak RSS (before:
+  `137cfd25...` with every procedure direct). The mixed compiler builds and
+  runs `hello`.
+- Compiler self build at `ODINC_SSA_MEM_BUDGET_MB=3593`: both configurations
+  stop at `__pkg46$reset_checked_procedure_body` and produce `19d99a8d...`.
+
+**Regression.** `src/backend/x64/ssa_budget_test.odin`
+(`test_ssa_plan_is_independent_of_heap_layout`): the real frontend checks a
+small program, the plan runs once under a tight budget, unrelated arena bytes
+are then allocated (a different heap layout), and a second plan must make
+identical decisions. It fails on the old code (the second plan breaks
+immediately) and passes now.
+
+**Suites** (`ODIN_ROOT=$HOME/code/Odin ODINC_NO_CACHE=1`, `ODIN_TEST_THREADS=2`,
+`ODINC_BIN` set). `odin test src/backend/x64` 143/143 (the 142 plus the new
+budget test), `odin test src/ir` 54/54. Full direct e2e: 1,528 cases, 0
+failures. Forced-SSA sweep (`ODINC_BACKEND=ssa E2E_JOBS=4`): 1,495 ok, 31
+failed - all of them the known direct-only incremental/emit-replay/session/
+build_iface cases the driver gates on the direct backend, no semantic
+failures. `tests/src/bst.odin` under SSA at budgets 4/8/16/32/64/128/256 MB:
+`ODINC_PARSE_WORKERS=7` and `=0` byte-identical at every budget (and three
+identical repeats at 64 MB).

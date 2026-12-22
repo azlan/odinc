@@ -42,10 +42,12 @@ SSA_State :: struct {
 	pass_failed: []bool, // the pipeline produced invalid IR (debug verification only)
 	verify_ir:   bool,
 	verify_alloc: bool,
-	// Byte budget for the SSA backend's live arena footprint (0 = no limit):
-	// past it every remaining procedure is emitted by the direct emitter
+	// Byte budget for the memory the SSA backend itself has requested (0 = no
+	// limit), and the deterministic running total charged against it: past
+	// the budget every remaining procedure is emitted by the direct emitter
 	// instead of running the compiler out of memory.
 	mem_budget:  int,
+	owned:       int,
 	emitted:     int,
 	fell_back:   int,
 	vregs:       int,
@@ -128,10 +130,30 @@ ssa_mem_budget :: proc() -> int {
 	return 0
 }
 
-// ssa_mem_used is the live footprint of every arena allocator in the process.
+// SSA memory accounting. The budget decision must be a function of the
+// program, not of the process's heap layout: the frontend's own arena
+// footprint (which the parse worker count changes) has nothing to do with how
+// much memory codegen will need, so the SSA backend charges only the memory
+// its own work requests. ssa_mem_mark records the arena byte counters and
+// ssa_mem_account adds what the bracketed SSA work allocated, minus what it
+// returned (a scoped allocator's blocks, a released function arena). The
+// counters are sums of requested sizes - no addresses - and the SSA code path
+// is deterministic for a given checked program, so the accumulated total is
+// too.
 @(private)
-ssa_mem_used :: proc() -> int {
-	return arena.total_allocated - arena.total_reclaimed
+Ssa_Mem_Mark :: struct {
+	allocated: int,
+	reclaimed: int,
+}
+
+@(private)
+ssa_mem_mark :: proc() -> Ssa_Mem_Mark {
+	return {allocated = arena.total_allocated, reclaimed = arena.total_reclaimed}
+}
+
+@(private)
+ssa_mem_account :: proc(m: ^Module_Builder, mark: Ssa_Mem_Mark) {
+	m.ssa.owned += (arena.total_allocated - mark.allocated) - (arena.total_reclaimed - mark.reclaimed)
 }
 
 // ssa_function lowers procedure `index` and applies the fixed IR pass pipeline
@@ -198,7 +220,7 @@ ssa_plan :: proc(m: ^Module_Builder) {
 		delete(calls)
 	}
 	for i in 0 ..< n {
-		if m.ssa.mem_budget > 0 && ssa_mem_used() > m.ssa.mem_budget {
+		if m.ssa.mem_budget > 0 && m.ssa.owned > m.ssa.mem_budget {
 			// Out of the SSA memory budget: the remaining procedures are
 			// emitted by the direct emitter (never planned as SSA).
 			if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
@@ -209,8 +231,10 @@ ssa_plan :: proc(m: ^Module_Builder) {
 		if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
 			fmt.eprintfln("ssa plan: %s", m.program.procs[i].name)
 		}
+		mark := ssa_mem_mark()
 		fn, lowered, lower_reason := ssa_function(m, i)
 		if !lowered {
+			ssa_mem_account(m, mark)
 			if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
 				fmt.eprintfln("ssa lower failed: %s (%s)", m.program.procs[i].name, lower_reason)
 			}
@@ -227,6 +251,7 @@ ssa_plan :: proc(m: ^Module_Builder) {
 			copy(calls[i], mir.calls[:])
 		}
 		m_function_destroy(&mir)
+		ssa_mem_account(m, mark)
 	}
 	if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
 		// Call graph dump (names only), for building call-closed ONLY sets.
@@ -364,13 +389,15 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 		}
 		return false
 	}
-	if m.ssa.mem_budget > 0 && ssa_mem_used() > m.ssa.mem_budget {
+	if m.ssa.mem_budget > 0 && m.ssa.owned > m.ssa.mem_budget {
 		m.ssa.fell_back += 1
 		if debug {
 			fmt.eprintfln("ssa fallback: %s (memory budget)", m.program.procs[index].name)
 		}
 		return false
 	}
+	mark := ssa_mem_mark()
+	defer ssa_mem_account(m, mark)
 	fn, lowered, reason := ssa_function(m, index)
 	if !lowered {
 		m.ssa.fell_back += 1
