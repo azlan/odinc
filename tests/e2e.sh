@@ -2572,6 +2572,15 @@ main :: proc() -> int {
 	if group("ab") != 2 { return 2 }
 	return 42
 }'
+build_and_run_ssa proc_group_distinct_params 42 'package main
+a :: proc(x: int) -> int { return x }
+b :: proc(x: string) -> int { return len(x) }
+group :: proc{a, b}
+main :: proc() -> int {
+	if group(1) != 1 { return 1 }
+	if group("ab") != 2 { return 2 }
+	return 42
+}'
 
 # ... but an ordinary call at the end does not terminate the procedure.
 expect_reject missing_return_after_normal_call "missing return" 'package main
@@ -18791,9 +18800,27 @@ f :: proc() {
 main :: proc() -> int {
 	return 42
 }'
+build_and_run_ssa diverging_stmt_then_consts 42 'package main
+die :: proc() -> ! { panic("boom") }
+f :: proc() {
+	die()
+	X :: 1
+	Y :: 2
+}
+main :: proc() -> int {
+	return 42
+}'
 
 # ... and a diverging call that ends its branch is fine.
 build_and_run diverging_stmt_ends_branch 42 'package main
+die :: proc() -> ! { panic("boom") }
+main :: proc() -> int {
+	if false {
+		die()
+	}
+	return 42
+}'
+build_and_run_ssa diverging_stmt_ends_branch 42 'package main
 die :: proc() -> ! { panic("boom") }
 main :: proc() -> int {
 	if false {
