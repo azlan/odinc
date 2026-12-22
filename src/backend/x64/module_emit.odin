@@ -2006,7 +2006,15 @@ emit_zero_bytes_at_rbp :: proc(p: ^Proc_Builder, disp: i32, size: int) {
 		mov_m64_r64(e, .RBP, disp + i32(off), .RAX)
 		off += 8
 	}
-	for off < size {
+	if off + 4 <= size {
+		mov_m32_r64(e, .RBP, disp + i32(off), .RAX)
+		off += 4
+	}
+	if off + 2 <= size {
+		mov_m16_r64(e, .RBP, disp + i32(off), .RAX)
+		off += 2
+	}
+	if off < size {
 		mov_m8_r64(e, .RBP, disp + i32(off), .RAX)
 		off += 1
 	}
@@ -2024,7 +2032,15 @@ emit_zero_bytes_at_rbp_with_reg :: proc(p: ^Proc_Builder, disp: i32, size: int, 
 		mov_m64_r64(e, .RBP, disp + i32(off), zreg)
 		off += 8
 	}
-	for off < size {
+	if off + 4 <= size {
+		mov_m32_r64(e, .RBP, disp + i32(off), zreg)
+		off += 4
+	}
+	if off + 2 <= size {
+		mov_m16_r64(e, .RBP, disp + i32(off), zreg)
+		off += 2
+	}
+	if off < size {
 		mov_m8_r64(e, .RBP, disp + i32(off), zreg)
 		off += 1
 	}
@@ -21428,8 +21444,15 @@ case .Complex_Construct:
 			if !emit_simple_operand_to_reg(p, expr.right, .RCX) {
 				push_rax(p)
 				emit_expr(p, expr.right)
-				mov_r64_r64(e, .RCX, .RAX)
-				pop_reg(p, .RAX)
+				#partial switch expr.binary_op {
+				case .Add, .Mul, .And, .Or, .Xor, .Eq, .Ne:
+					// Commutative: the left value can come back in RCX
+					// instead of moving the right one there.
+					pop_reg(p, .RCX)
+				case:
+					mov_r64_r64(e, .RCX, .RAX)
+					pop_reg(p, .RAX)
+				}
 			}
 
 			int_signed := is_signed_int_kind(left_kind)
