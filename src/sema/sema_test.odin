@@ -472,6 +472,34 @@ main :: proc() -> int {
 	testing.expect_value(t, len(diags.items), 0)
 }
 
+// A trailing call to a `-> !` procedure terminates the procedure: the
+// missing-return check must not reject it (the ABI corpus generator ends
+// procedures with fmt.panicf).
+@(test)
+test_never_call_terminates_procedure :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+die :: proc() -> ! {
+	panic("boom")
+}
+f :: proc(x: int) -> int {
+	switch x {
+	case 1:
+		return 10
+	}
+	die()
+}
+main :: proc() {}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok, "a trailing never-returning call must satisfy the missing-return check")
+	testing.expect_value(t, len(diags.items), 0)
+}
+
 @(test)
 test_struct_using_cycle_is_allowed :: proc(t: ^testing.T) {
 	file: source.File
