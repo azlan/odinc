@@ -680,11 +680,15 @@ lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_name
 
 	// Names that `when` branches may declare anywhere in the file: conditions
 	// mentioning them are left to sema, which detects cycles between branches.
-	l.when_declared_names = make(map[string]bool)
-	defer delete(l.when_declared_names)
-	for decl in p2.decls {
-		when_collect_guarded_names(decl, false, &l.when_declared_names)
+	// Without any `when` statement the set is provably empty, so the full
+	// declaration walk is skipped (guarded-name checks all test len() == 0).
+	if p2.has_when_stmt {
+		l.when_declared_names = make(map[string]bool)
+		for decl in p2.decls {
+			when_collect_guarded_names(decl, false, &l.when_declared_names)
+		}
 	}
+	defer delete(l.when_declared_names)
 
 	ctx := File_When{included = true, consts_included = true}
 	walk_file_decls(&l, p2.decls, ctx)

@@ -1002,6 +1002,7 @@ ast_if_stmt :: proc(p: ^Parser, token: ^Token, init: ^Node, cond: ^Node, body: ^
 
 ast_when_stmt :: proc(p: ^Parser, token: Token, cond: ^Node, body: ^Node, else_stmt: ^Node) -> ^Node {
 	n := new_node(p.out, .When_Stmt, token.pos)
+	p.out.has_when_stmt = true
 	n.a = cond
 	n.b = body
 	n.c = else_stmt

@@ -287,6 +287,10 @@ File :: struct {
 	analysis_flags: Analysis_Flags,
 	feature_flags:  Feature_Flags,
 	is_ignored:     bool,
+	// A `when` statement was parsed anywhere in the file. Lowering only has to
+	// collect guarded names (one full walk over the declarations) when one can
+	// exist; most files have none.
+	has_when_stmt:  bool,
 	node_chunks:  [dynamic][]Node,
 	node_cur:     []Node,
 	node_idx:     int,
