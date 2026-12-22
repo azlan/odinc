@@ -8037,7 +8037,9 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			flex_zero_arr = true
 		}
 	}
-	if flex_zero_arr {
+	if flex_zero_arr || p.no_bounds_check {
+		// No failure path: #no_bounds_check code (and flexible-array members)
+		// goes straight to the scaled start pointer below.
 		pop_reg(p, .RCX) // low bound; rax = high bound
 	} else {
 		lea_r64_m64(e, .R10, .RBP, -i32(temp_off))
