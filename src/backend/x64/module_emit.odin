@@ -18761,6 +18761,12 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 		return true
 	case .Field:
 		kind := types.kind_of(tt, expr.type)
+		// Big-endian fields live in memory byte-swapped: the leaf load below
+		// reads the raw image, so leave them to the full path's swap (same
+		// rule as .Local and simple_operand_supported).
+		if effective_endian(tt, expr.type) == 2 {
+			return false
+		}
 		if disp, ok := local_field_disp(p, expr); ok {
 			if is_int_scalar_kind(kind) {
 				emit_load_int_from_mem_to_reg(e, kind, dst, .RBP, disp)

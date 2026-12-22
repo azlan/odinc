@@ -19405,6 +19405,28 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A big-endian field read as a leaf comparison operand must go through the
+# byte swap too: inside a generic instantiation the right operand c.raw was
+# loaded straight from memory unswapped, so two equal i32be values compared
+# unequal (while copies of them, assigned to locals first, compared equal).
+build_and_run endian_field_leaf_operand 42 'package main
+F :: struct($B: typeid, $W: uint) { i: B }
+C :: struct($B: typeid) { raw: B }
+cmp_generic :: proc($B: typeid, $W: uint, x: F(B, W), c: C(B)) -> bool {
+	return x.i == c.raw
+}
+main :: proc() -> int {
+	x: F(i32be, 16)
+	x.i = 98304
+	c := C(i32be){raw = 98304}
+	if !cmp_generic(i32be, 16, x, c) { return 1 }
+	if cmp_generic(i32be, 16, x, c) == false { return 2 }
+	y := x.i
+	if y != c.raw { return 3 }
+	if c.raw != y { return 4 }
+	return 42
+}'
+
 build_and_run cbor_generic_bitset_underlying 3 'package main
 check :: proc($Backing: typeid) -> int {
 	Flag :: enum { First = 0, Second = 9, Last = 12 }
