@@ -61,8 +61,10 @@ So ~4 arithmetic instructions against ~23 moves. The copies are 16-byte
 ## Prototypes taken
 
 1. **XMM copies.** `emit_copy_bytes` moves 16-byte blocks with one
-   `movups` load/store through XMM15 (the only XMM the direct emitter never
-   allocates). Deterministic bench: 12,807.9 -> 12,662.1 M (-1.14%).
+   `movups` load/store through XMM6 (the only XMM the direct emitter never
+   allocates; XMM6 rather than XMM15 because XMM8-15 need a REX prefix on
+   every instruction - see docs/binary_size.md M8.233). Deterministic bench:
+   12,807.9 -> 12,662.1 M (-1.14%).
 2. **Destination forwarding.** When a vector binary is the whole RHS of an
    assignment to a local, the helper writes its result straight to the
    destination slot instead of a temporary that is copied afterwards. The

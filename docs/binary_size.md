@@ -1,3 +1,117 @@
+## M8.233 (tentative) - direct backend: switch tag hoist over case values, use-ordered frame locals, direct copy destinations
+
+This round starts from the frame-operand census the previous rounds left open:
+with the stack-machine value model still the dominant cost, the question is
+which of the remaining disp32 accesses and repeated dispatch sequences a
+*general* rule can remove. Three rules survived measurement; four structural
+ideas did not, and their numbers are recorded here so a later round does not
+re-measure them.
+
+Baseline in this worktree at main 960ae3f4, `ODINC_NO_CACHE=1`: hello
+(`fmt.println("hi")`) 453,232 direct / 439,104 SSA; bst 498,544; OLS
+(`/var/tmp/ols_incr`, `build src -collection:src=src -no-bounds-check`) **exe
+5,894,656**, text 5,542,410 / rodata 101,598 / data 244,152 - 1,301,185
+instructions in 3,573 dumped procedures. Identical bodies: 141 procedures
+(37,481 bytes) left after folding 514 (231,960 bytes). Value-cache hits 16,986,
+address folds 11,493.
+
+### Attribution
+
+`ODINC_DEBUG_EMIT_SIZES` now also classifies every frame memory operand by
+region and displacement width. OLS has 569,730 frame operands: 175,034 to
+locals below the arena, 191,541 to recyclable arena slots, 203,155 to
+permanent temps above it; 277,976 of all of them are disp32, and the memory
+operands alone spend 1,969,319 bytes (modrm + sib + displacement). Permanent
+temps are bucketed by distance above the arena window (256-byte buckets):
+`[20348, 14522, 11750, 9277, 8523, 7463, 6729, 6424, 118119]` - 58% of them
+are more than 2 KB out, so the region is a long tail, not a saturated window.
+Local accesses by 128-byte bucket: `[101601, 23039, 9249, 5565, 6987, 3534,
+2055, 23004]`.
+
+### Measured and rejected
+
+- **A second arena window.** Only 20,348 of 203,155 permanent-temp accesses
+  (10%) land in the next 256 bytes above the window, so a second 256-byte
+  window addressed through a second base register caps out at 61 KB - less
+  than the cost of saving, restoring and reloading that register (8 bytes per
+  procedure entry plus 4 per return is ~75 KB for OLS's 3,599 procedures and
+  11,212 returns, and every asm/indirect call must re-establish it too).
+- **Escape-aware pinning.** At all 51,738 arena-overflow events the pin bitmap
+  averages 3.6 pinned bytes (51,141 events have none at all): the window is
+  filled by live statement temps, not by addresses that escaped, so unpinning
+  earlier gains nothing.
+- **Value-cache capacity.** Raising `PEEP_CACHE_N` from 8 to 24 changed OLS
+  hits from 16,986 to 17,017 and text by -750 bytes: the cache is limited by
+  the clears at calls and labels, not by its size.
+- **Redundant stores.** A store of the value a slot already holds (tracked by
+  the cache) occurs 32 times in OLS: dead-store elimination has nothing to
+  eat on the straight-line stream.
+- **Dead jumps after an unconditional transfer.** 2,033 jumps (16 KB) are
+  emitted while the flow is already unreachable, but dropping them broke OLS:
+  a skipped jump changes the cache state a later label merges (the procedure
+  still built and only crashed at runtime), so the skip is not cache-neutral
+  and was not landed.
+
+### Changes
+
+1. **The switch tag hoist counts values, not cases, and keeps the tag in
+   RAX.** The M8.217 hoist required at least three *cases* and parked the tag
+   in RCX. A case that lists several values (`case 't', 'v', 'w':`) is one
+   case, so a three-value switch never hoisted and every value cost
+   `mov $imm,%eax; movslq %eax,%rax; mov %rax,%rcx; movslq tag,%rax;
+   cmp %rcx,%rax; je` - 21 bytes, for a switch whose tag is a single frame
+   load. The hoist now triggers on the number of case *values*, and while
+   every value fits the sign-extended imm32 form the tag stays in RAX so the
+   compares use the accumulator encodings (`cmp $imm8,%rax` is 4 bytes); only
+   a wider value parks it in RCX first.
+2. **Frame locals are laid out by use count, hottest nearest rbp.** Only the
+   first 128 bytes of the frame are reachable with a disp8, and the layout
+   was declaration order, so a local declared late paid a disp32 on every
+   access however hot it was. `local_layout_order` counts each local's static
+   `.Local` occurrences in the checked body and sorts descending (stable), and
+   the layout places them in two passes: first the hottest slots that fit
+   entirely inside the disp8 window, then everything else. The two-pass split
+   matters - a hot 16 KB buffer would otherwise take the near slots while
+   every one of its accesses stays disp32 (a naive frequency sort measured
+   *worse*: text 5,544,192). Static count, not loop-weighted frequency, is the
+   right weight: each static occurrence costs the same displacement bytes.
+3. **Aggregate copies address their frame destination directly.** 35 sites
+   materialized the destination slot with `lea rcx, [rbp + disp]` before a
+   copy whose source is already in RAX; `emit_copy_bytes_to` takes the slot as
+   `[rbp + disp]` instead, dropping the lea at every execution (and, for
+   copies of 48 bytes and up, the `mov rdi, rcx`). Sites whose RCX value is
+   still read after the copy keep the old form.
+
+### Results
+
+| step | OLS text | OLS exe | hello | bst |
+|---|---|---|---|---|
+| baseline | 5,542,410 | 5,894,656 | 453,232 | 498,544 |
+| 1. switch values | 5,533,468 | 5,886,464 | - | - |
+| 2. use-ordered locals | 5,507,253 | 5,861,888 | 449,136 | 494,448 |
+| 3. direct copy destinations | **5,487,028** | **5,841,408** | **449,136** | **494,448** |
+
+Final: OLS 5,894,656 -> **5,841,408** (-53,248, -0.90%), text 5,542,410 ->
+**5,487,028** (-55,382, -1.0%). hello 453,232 -> **449,136** (SSA unchanged
+at 439,104), bst 498,544 -> **494,448**. Frame operands with a disp32:
+277,976 -> **258,335**. The local reorder alone moved 9,541 more frame
+accesses into the disp8 reach (local bucket 0: 101,601 -> 111,142).
+Compile time is unchanged within noise (bst check 110-130 ms, the gate is
+150 ms).
+
+### Coverage
+
+- hello prints `hi` on both backends (449,136 direct / 439,104 SSA, both
+  under 500 KB); OLS builds and runs (`ols version dev`, 5,841,408).
+- `odin test src/backend/x64`: 140 pass; `src/ir`: 54 pass (with
+  `ODINC_BIN`); `src/sema`: 57 pass.
+- `tests/run.sh` (full): 1,501 e2e cases pass; the only failure is the
+  load-flaky `check_bst_under_150ms` gate at 156 ms under concurrent
+  load (110-130 ms best-of-5 standalone), and the paused LLVM backend's
+  `test_emit_llvm_scalar_corpus` failed once under the parallel unit run
+  (`opt verify` on `unsigned_shift`) while passing standalone - neither
+  touches this round's code. The export-data differential is OK.
+
 ## M8.217 (tentative) - direct backend: typeid switch compares and shorter encodings
 
 The data side is small now (OLS: 244 KB of data and 102 KB of rodata against

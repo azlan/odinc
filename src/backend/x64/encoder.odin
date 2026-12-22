@@ -212,23 +212,6 @@ peep_addr_fold :: proc(e: ^Emitter, base: Reg, disp: i32, dst: Reg) -> (Reg, i32
 	return base, disp
 }
 
-// peep_addr_take consumes the address record when the immediately preceding
-// instruction was `lea reg, [base + disp]`: the lea's bytes are removed and its
-// address returned. Unlike peep_addr_fold the caller decides to use the
-// address for something other than a load into `reg` (a bulk copy's source or
-// destination), so it must itself guarantee `reg` is not read afterwards -
-// which holds inside an emitter helper that owns the scratch register.
-@(private)
-peep_addr_take :: proc(e: ^Emitter, reg: Reg) -> (base: Reg, disp: i32, ok: bool) {
-	if e.peep.enabled && e.peep.addr_valid && e.peep.addr_end == len(e.code) && e.peep.addr_reg == reg {
-		resize(&e.code, e.peep.addr_start)
-		e.peep.dbg_folds += 1
-		e.peep.addr_valid = false
-		return e.peep.addr_base, e.peep.addr_disp, true
-	}
-	return reg, 0, false
-}
-
 // peep_load_fuse fuses a load of a frame slot into `dst` with the access to the
 // same slot that immediately precedes it. Returns true when it handled the
 // load. `start` is the code length before the load.
@@ -686,14 +669,15 @@ pop_r64 :: proc(e: ^Emitter, reg: Reg) {
 }
 
 // push qword [base + disp] (FF /6): a memory-to-memory scratch with no register
-// clobber (the stack itself is the temporary).
+// clobber (the stack itself is the temporary). In long mode the operand size of
+// push/pop is 64 by default, so no REX.W is emitted (it would be ignored).
 push_m64 :: proc(e: ^Emitter, base: Reg, disp: i32) {
-	emit_mem_op(e, 0xFF, Reg(6), base, disp, true)
+	emit_mem_op(e, 0xFF, Reg(6), base, disp, false)
 }
 
 // pop qword [base + disp] (8F /0).
 pop_m64 :: proc(e: ^Emitter, base: Reg, disp: i32) {
-	emit_mem_op(e, 0x8F, Reg(0), base, disp, true)
+	emit_mem_op(e, 0x8F, Reg(0), base, disp, false)
 }
 
 imul_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {

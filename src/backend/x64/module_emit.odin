@@ -1879,8 +1879,8 @@ emit_copy_bytes_to :: proc(e: ^Emitter, size: int, base: Reg, disp: i32) {
 	}
 	off := 0
 	for off + 16 <= size {
-		movups_xmm_m128(e, .XMM15, .RAX, i32(off))
-		movups_m128_xmm(e, base, disp + i32(off), .XMM15)
+		movups_xmm_m128(e, .XMM6, .RAX, i32(off))
+		movups_m128_xmm(e, base, disp + i32(off), .XMM6)
 		off += 16
 	}
 	for off + 8 <= size {
@@ -1898,7 +1898,7 @@ emit_copy_bytes_to :: proc(e: ^Emitter, size: int, base: Reg, disp: i32) {
 // Copy `size` bytes from [RAX] to [RCX]. Small copies are unrolled; a large
 // one becomes `rep movsb`, whose fixed setup is a few bytes where the unrolled
 // form would be one load/store pair per 8-16 bytes. RSI/RDI/RCX are saved so
-// callers see the same clobber set as the unrolled form (R8/R9/XMM15 aside).
+// callers see the same clobber set as the unrolled form (R8/R9/XMM6 aside).
 @(private)
 emit_copy_bytes :: proc(e: ^Emitter, size: int) {
 	if size >= 48 {
@@ -1917,11 +1917,12 @@ emit_copy_bytes :: proc(e: ^Emitter, size: int) {
 	}
 	off := 0
 	// 16-byte blocks go through an XMM scratch register: one load/store pair
-	// instead of two GPR pairs. XMM15 is not used anywhere else in the direct
-	// emitter (XMM0-5 are the helpers' scratch, see docs/xmm_registers.md).
+	// instead of two GPR pairs. XMM6 is not used anywhere else in the direct
+	// emitter (XMM0-5 are the helpers' scratch, see docs/xmm_registers.md), and
+	// unlike XMM8-15 it needs no REX prefix: one byte less on every move.
 	for off + 16 <= size {
-		movups_xmm_m128(e, .XMM15, .RAX, i32(off))
-		movups_m128_xmm(e, .RCX, i32(off), .XMM15)
+		movups_xmm_m128(e, .XMM6, .RAX, i32(off))
+		movups_m128_xmm(e, .RCX, i32(off), .XMM6)
 		off += 16
 	}
 	for off + 8 <= size {
@@ -3110,8 +3111,8 @@ emit_copy_rbp_to_rbp :: proc(e: ^Emitter, src_disp, dst_disp: i32, size: int) {
 	}
 	off := 0
 	for off + 16 <= size {
-		movups_xmm_m128(e, .XMM15, .RBP, src_disp + i32(off))
-		movups_m128_xmm(e, .RBP, dst_disp + i32(off), .XMM15)
+		movups_xmm_m128(e, .XMM6, .RBP, src_disp + i32(off))
+		movups_m128_xmm(e, .RBP, dst_disp + i32(off), .XMM6)
 		off += 16
 	}
 	for off + 8 <= size {
@@ -3141,8 +3142,8 @@ emit_copy_rbp_to_rsp :: proc(e: ^Emitter, src_disp, rsp_disp: i32, size: int) {
 	}
 	off := 0
 	for off + 16 <= size {
-		movups_xmm_m128(e, .XMM15, .RBP, src_disp + i32(off))
-		movups_m128_xmm(e, .RSP, rsp_disp + i32(off), .XMM15)
+		movups_xmm_m128(e, .XMM6, .RBP, src_disp + i32(off))
+		movups_m128_xmm(e, .RSP, rsp_disp + i32(off), .XMM6)
 		off += 16
 	}
 	for off + 8 <= size {
@@ -3656,8 +3657,8 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			stage_offsets[i] = temp
 			// RAX addresses the 16-byte header: copy it with one XMM pair
 			// instead of two GPR load/store pairs through an address temp.
-			movups_xmm_m128(e, .XMM15, .RAX, 0)
-			movups_m128_xmm(e, .RBP, -i32(temp), .XMM15)
+			movups_xmm_m128(e, .XMM6, .RAX, 0)
+			movups_m128_xmm(e, .RBP, -i32(temp), .XMM6)
 		} else if arg_kind == .I128 || arg_kind == .U128 || bitset_is_pair(tt, arg.type) {
 			if push_stage && push_pair_ok(layout.locations[i]) {
 				push_reg(p, .RDX)
@@ -21811,9 +21812,9 @@ register_defer :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt, mid_expression := 
 			push_r64(e, .RCX)
 			push_r64(e, .R8)
 			sub_r64_imm32(e, .RSP, 16)
-			movups_m128_xmm(e, .RSP, 0, .XMM15)
+			movups_m128_xmm(e, .RSP, 0, .XMM6)
 			emit_copy_rbp_slots(p, -i32(ctx_off), disp, size)
-			movups_xmm_m128(e, .XMM15, .RSP, 0)
+			movups_xmm_m128(e, .XMM6, .RSP, 0)
 			add_r64_imm32(e, .RSP, 16)
 			pop_r64(e, .R8)
 			pop_r64(e, .RCX)
