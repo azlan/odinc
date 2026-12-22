@@ -1955,9 +1955,16 @@ incremental_try_client :: proc(out_path, src_path, abs_src: string, test_mode, s
 		inc_debug_log("client connect failed")
 		return .Not_Available, ""
 	}
-	abs_out, out_err := os.get_absolute_path(out_path, context.allocator)
-	if out_err != nil {
-		abs_out = out_path
+	// The daemon writes the output itself, so it must receive a path that does
+	// not depend on the daemon's working directory: a daemon is spawned by
+	// whichever client started it, not necessarily this one. Resolving a
+	// relative path through realpath fails for an output that does not exist
+	// yet (the common case), so anchor it to this client's cwd directly.
+	abs_out := out_path
+	if !os.is_absolute_path(out_path) {
+		if cwd, cwd_err := os.get_working_directory(context.allocator); cwd_err == nil && cwd != "" {
+			abs_out = fmt.aprintf("%s/%s", cwd, out_path)
+		}
 	}
 	req_len := 12 + 4 + len(src_path) + 4 + len(abs_out)
 	req := make([]u8, req_len)
