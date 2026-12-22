@@ -3415,6 +3415,8 @@ ra_operand_eq :: proc(a, b: M_Operand) -> bool {
 		return a.imm == b.imm
 	case .Frame, .Stack:
 		return a.disp == b.disp
+	case .Frame_Addr:
+		return a.disp == b.disp
 	case .VReg, .GP, .XMM:
 		return a.id == b.id && a.word == b.word
 	}
@@ -4242,6 +4244,21 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc, record_prov := false) {
 		a_word := inst.a.word
 		b_word := inst.b.word
 		c_word := inst.c.word
+		// A memory address that is just a spilled static alloca needs no
+		// reload: the spill slot provably holds the alloca's constant
+		// address (it is only ever written by that value's spill code), so
+		// the operand folds into an rbp-relative address. This is the
+		// address half of the "direct header load" the direct emitter gets
+		// for free from its tree.
+		if (inst.op == .Load || inst.op == .Store) && inst.a.kind == .VReg && inst.a.word == 0 {
+			av := int(inst.a.id)
+			if av < len(alloc.alloca_off) && alloc.alloca_off[av] != 0 {
+				as := ra_seg_seek(alloc.segs, alloc.seg_head[av], 2 * i)
+				if as >= 0 && (alloc.segs[as].state == .Spilled || alloc.segs[as].state == .Remat) {
+					inst.a = m_frame_addr(int(alloc.alloca_off[av]))
+				}
+			}
+		}
 		inst.dst = ra_map_operand(alloc, inst.dst, 2 * i + 1, true)
 		inst.a = ra_map_operand(alloc, inst.a, 2 * i)
 		inst.b = ra_map_operand(alloc, inst.b, 2 * i)

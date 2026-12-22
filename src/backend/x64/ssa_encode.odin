@@ -365,7 +365,7 @@ enc_load_gp :: proc(s: ^M_Encoder, op: M_Operand, reg: Reg) {
 		mov_r64_m64(e, reg, .RSP, op.disp)
 	case .Imm:
 		mov_imm_gp(e, reg, u64(op.imm))
-	case .XMM, .None:
+	case .XMM, .Frame_Addr, .None:
 		panic("ssa: invalid GP operand")
 	}
 }
@@ -384,9 +384,26 @@ enc_store_gp :: proc(s: ^M_Encoder, op: M_Operand, reg: Reg) {
 		mov_m64_r64(e, .RBP, -op.disp, reg)
 	case .Stack:
 		mov_m64_r64(e, .RSP, op.disp, reg)
-	case .Imm, .XMM, .None:
+	case .Imm, .XMM, .Frame_Addr, .None:
 		panic("ssa: invalid GP destination")
 	}
+}
+
+// enc_addr resolves a memory-address operand to a base register and the
+// total displacement: a folded frame address needs no register at all, an
+// allocated register is used as is, and anything else is loaded into
+// `scratch`. `disp` is the instruction's own displacement, added to the
+// folded address when there is one.
+@(private)
+enc_addr :: proc(s: ^M_Encoder, op: M_Operand, scratch: Reg, disp: i32) -> (base: Reg, off: i32) {
+	if op.kind == .Frame_Addr {
+		return .RBP, -op.disp + disp
+	}
+	if op.kind == .GP {
+		return Reg(u8(op.id)), disp
+	}
+	enc_load_gp(s, op, scratch)
+	return scratch, disp
 }
 
 // enc_plain_int_mem reports whether a load/store of `t` is a plain integer or
@@ -443,7 +460,7 @@ enc_load_xmm :: proc(s: ^M_Encoder, op: M_Operand, xmm: Xmm, is_f32: bool) {
 	case .Imm:
 		mov_imm_gp(e, .RAX, u64(op.imm))
 		movq_xmm_r64(e, xmm, .RAX)
-	case .GP, .None:
+	case .GP, .Frame_Addr, .None:
 		panic("ssa: invalid XMM operand")
 	}
 }
@@ -478,7 +495,7 @@ enc_store_xmm :: proc(s: ^M_Encoder, op: M_Operand, xmm: Xmm, is_f32: bool) {
 		} else {
 			movsd_m64_xmm(e, .RSP, op.disp, xmm)
 		}
-	case .GP, .Imm, .None:
+	case .GP, .Imm, .Frame_Addr, .None:
 		panic("ssa: invalid XMM destination")
 	}
 }
@@ -504,7 +521,7 @@ enc_load_vec :: proc(s: ^M_Encoder, op: M_Operand, xmm: Xmm) {
 		movups_xmm_m128(e, xmm, .RBP, -op.disp)
 	case .Stack:
 		movups_xmm_m128(e, xmm, .RSP, op.disp)
-	case .Imm, .GP, .None:
+	case .Imm, .GP, .Frame_Addr, .None:
 		panic("ssa: invalid Vec128 source")
 	}
 }
@@ -523,7 +540,7 @@ enc_store_vec :: proc(s: ^M_Encoder, op: M_Operand, xmm: Xmm) {
 		movups_m128_xmm(e, .RBP, -op.disp, xmm)
 	case .Stack:
 		movups_m128_xmm(e, .RSP, op.disp, xmm)
-	case .Imm, .GP, .None:
+	case .Imm, .GP, .Frame_Addr, .None:
 		panic("ssa: invalid Vec128 destination")
 	}
 }
@@ -1316,6 +1333,11 @@ encode_mir :: proc(m: ^Module_Builder, fn: ^M_Function, alloc: ^M_Alloc) {
 		if dump_offsets {
 			fmt.eprintfln("off %d @%d %v", i, len(m.e.code), inst.op)
 		}
+		if inst.op == .Ret && i == len(fn.insts) - 1 {
+			// The epilogue is emitted right after the instruction list: a
+			// trailing Ret's jump to it is a fallthrough.
+			continue
+		}
 		enc_inst(&s, &inst)
 	}
 	enc_bind(&s, fn.epilogue)
@@ -1328,10 +1350,10 @@ encode_mir :: proc(m: ^Module_Builder, fn: ^M_Function, alloc: ^M_Alloc) {
 		// Over-aligned frame: rbp was rounded down, so the original stack
 		// pointer comes from its save slot.
 		mov_r64_m64(&m.e, .RSP, .RBP, -alloc.rbp_save_disp)
+		pop_r64(&m.e, .RBP)
 	} else {
-		mov_r64_r64(&m.e, .RSP, .RBP)
+		leave(&m.e)
 	}
-	pop_r64(&m.e, .RBP)
 	ret(&m.e)
 	enc_relax_and_patch(&s, proc_start, lens)
 	alloc.folds += s.folds
@@ -1459,7 +1481,7 @@ enc_mov_high :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		mov_m64_r64(e, .RSP, -8, .RAX)
 		movhps_xmm_m64(e, dst, .RSP, -8)
 		pop_r64(e, .RAX)
-	case .None:
+	case .Frame_Addr, .None:
 		panic("ssa: invalid mov_high source")
 	}
 }
@@ -1489,7 +1511,7 @@ enc_high_out :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	case .GP:
 		movhps_m64_xmm(e, .RSP, -8, src)
 		mov_r64_m64(e, Reg(u8(inst.dst.id)), .RSP, -8)
-	case .Imm, .None:
+	case .Imm, .Frame_Addr, .None:
 		panic("ssa: invalid high_out destination")
 	}
 }
@@ -1632,12 +1654,18 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	case .Mov_Imm:
 		if ir.value_class(s.tt, inst.type) == .Vec128 {
 			// Only the all-zero vector has an immediate form (selected that
-			// way): pxor.
+			// way): pxor. Zero the destination register directly when it is
+			// one; only a memory destination needs the XMM0 staging.
 			if inst.imm != 0 {
 				panic("ssa: non-zero vector immediate")
 			}
-			pxor_xmm_xmm(e, .XMM0, .XMM0)
-			enc_store_vec(s, inst.dst, .XMM0)
+			if inst.dst.kind == .XMM {
+				x := Xmm(u8(inst.dst.id))
+				pxor_xmm_xmm(e, x, x)
+			} else {
+				pxor_xmm_xmm(e, .XMM0, .XMM0)
+				enc_store_vec(s, inst.dst, .XMM0)
+			}
 			return
 		}
 		if kind == .F32 || kind == .F64 || kind == .Complex64 {
@@ -2415,34 +2443,36 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		// loaded register. The staged form cost a copy into RAX before and a
 		// copy out of RAX after every load.
 		if enc_plain_int_mem(s, inst.type) {
-			base := Reg.RAX
-			if inst.a.kind == .GP {
-				base = Reg(u8(inst.a.id))
-			} else {
-				enc_load_gp(s, inst.a, .RAX)
-			}
+			base, off := enc_addr(s, inst.a, .RAX, disp)
 			dst := Reg.RAX
 			if inst.dst.kind == .GP {
 				dst = Reg(u8(inst.dst.id))
 			}
-			emit_load_int_from_mem_to_reg(e, kind, dst, base, disp)
+			emit_load_int_from_mem_to_reg(e, kind, dst, base, off)
 			enc_store_gp(s, inst.dst, dst)
 			return
 		}
-		enc_load_gp(s, inst.a, .RAX)
 		if ir.value_class(s.tt, inst.type) == .Vec128 {
-			movups_xmm_m128(e, .XMM0, .RAX, disp)
-			enc_store_vec(s, inst.dst, .XMM0)
+			// Use the address and destination registers the allocator chose:
+			// the fixed RAX/XMM0 staging cost a copy in and a copy out.
+			base, off := enc_addr(s, inst.a, .RAX, disp)
+			if inst.dst.kind == .XMM {
+				movups_xmm_m128(e, Xmm(u8(inst.dst.id)), base, off)
+			} else {
+				movups_xmm_m128(e, .XMM0, base, off)
+				enc_store_vec(s, inst.dst, .XMM0)
+			}
 			return
 		}
+		base, off := enc_addr(s, inst.a, .RAX, disp)
 		if kind == .Complex64 {
 			// Packed components in one XMM word: complex64 is 8 bytes,
 			// complex32 only 4 (never read past its own object).
 			if types.size_of(s.tt, inst.type) <= 4 {
-				movss_xmm_m32(e, .XMM0, .RAX, disp)
+				movss_xmm_m32(e, .XMM0, base, off)
 				enc_store_xmm(s, inst.dst, .XMM0, true)
 			} else {
-				movsd_xmm_m64(e, .XMM0, .RAX, disp)
+				movsd_xmm_m64(e, .XMM0, base, off)
 				enc_store_xmm(s, inst.dst, .XMM0, false)
 			}
 		} else if kind == .F32 || kind == .F64 {
@@ -2451,26 +2481,26 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 				// integer, byte-swap to host order, then move to XMM
 				// (the direct emitter's emit_load_typed_float).
 				if kind == .F32 {
-					mov_r32_m32(e, .RAX, .RAX, disp)
+					mov_r32_m32(e, .RAX, base, off)
 					emit_endian_mem_swap(&s.tmp_pb, inst.type)
 					movd_xmm_r32(e, .XMM0, .RAX)
 				} else {
-					mov_r64_m64(e, .RAX, .RAX, disp)
+					mov_r64_m64(e, .RAX, base, off)
 					emit_endian_mem_swap(&s.tmp_pb, inst.type)
 					movq_xmm_r64(e, .XMM0, .RAX)
 				}
 			} else {
-				emit_load_float_at_reg(e, kind, .RAX, disp)
+				emit_load_float_at_reg(e, kind, base, off)
 			}
 			enc_store_xmm(s, inst.dst, .XMM0, is_f32)
 		} else {
 			#partial switch kind {
 			case .Pointer, .Multi_Pointer, .Rawptr, .Procedure, .CString, .Typeid, .Context:
-				mov_r64_m64(e, .RAX, .RAX, disp)
+				mov_r64_m64(e, .RAX, base, off)
 			case .Bit_Set:
-				enc_load_bitset_raw(s, inst.type, .RAX, disp)
+				enc_load_bitset_raw(s, inst.type, base, off)
 			case:
-				emit_load_int_from_mem(e, kind, .RAX, disp)
+				emit_load_int_from_mem(e, kind, base, off)
 			}
 			if kind == .Bit_Set {
 				// Layout-aware BE swap: whole value for scalar backings,
@@ -2494,13 +2524,8 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		// Plain integer/pointer stores likewise skip the fixed R10/RAX
 		// staging when both operands are already in registers.
 		if enc_plain_int_mem(s, inst.type) {
-			addr := Reg.R10
+			addr, off := enc_addr(s, inst.a, .R10, disp)
 			val := Reg.RAX
-			if inst.a.kind == .GP {
-				addr = Reg(u8(inst.a.id))
-			} else {
-				enc_load_gp(s, inst.a, .R10)
-			}
 			if inst.b.kind == .GP {
 				val = Reg(u8(inst.b.id))
 			} else {
@@ -2513,53 +2538,63 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 				enc_load_gp(s, inst.b, scratch)
 				val = scratch
 			}
-			emit_store_int_reg_to_mem(e, kind, addr, disp, val)
+			emit_store_int_reg_to_mem(e, kind, addr, off, val)
 			return
 		}
-		enc_load_gp(s, inst.a, .R10)
 		if ir.value_class(s.tt, inst.type) == .Vec128 {
-			enc_load_vec(s, inst.b, .XMM0)
-			movups_m128_xmm(e, .R10, disp, .XMM0)
+			// Same as the load: no fixed R10/XMM0 staging when the operands
+			// already are registers.
+			addr, off := enc_addr(s, inst.a, .R10, disp)
+			if inst.b.kind == .XMM {
+				movups_m128_xmm(e, addr, off, Xmm(u8(inst.b.id)))
+			} else {
+				enc_load_vec(s, inst.b, .XMM0)
+				movups_m128_xmm(e, addr, off, .XMM0)
+			}
 			return
 		}
+		addr, off := enc_addr(s, inst.a, .R10, disp)
 		if kind == .Complex64 {
 			narrow := types.size_of(s.tt, inst.type) <= 4
 			enc_load_xmm(s, inst.b, .XMM0, narrow)
 			if narrow {
-				movss_m32_xmm(e, .R10, disp, .XMM0)
+				movss_m32_xmm(e, addr, off, .XMM0)
 			} else {
-				movsd_m64_xmm(e, .R10, disp, .XMM0)
+				movsd_m64_xmm(e, addr, off, .XMM0)
 			}
 		} else if kind == .F32 || kind == .F64 {
 			enc_load_xmm(s, inst.b, .XMM0, is_f32)
 			if types.info_of(s.tt, inst.type).endian == 2 {
 				// Big-endian float (f32be/f64be): move the bits to an
 				// integer register, byte-swap to memory order, store
-				// (the direct emitter's emit_store_typed_float).
+				// (the direct emitter's emit_store_typed_float). The swap
+				// works in RAX, so the address is resolved afterwards.
 				if kind == .F32 {
 					movd_r32_xmm(e, .RAX, .XMM0)
 					emit_endian_mem_swap(&s.tmp_pb, inst.type)
-					mov_m32_r64(e, .R10, disp, .RAX)
+					addr2, off2 := enc_addr(s, inst.a, .R10, disp)
+					mov_m32_r64(e, addr2, off2, .RAX)
 				} else {
 					movq_r64_xmm(e, .RAX, .XMM0)
 					emit_endian_mem_swap(&s.tmp_pb, inst.type)
-					mov_m64_r64(e, .R10, disp, .RAX)
+					addr2, off2 := enc_addr(s, inst.a, .R10, disp)
+					mov_m64_r64(e, addr2, off2, .RAX)
 				}
 			} else {
-				emit_store_float_at_reg(e, kind, .R10, disp)
+				emit_store_float_at_reg(e, kind, addr, off)
 			}
 		} else {
 			enc_load_gp(s, inst.b, .RAX)
 			if kind == .Bit_Set {
 				// Per-element chunk swap for array-backed BE sets (the
 				// whole-value swap for scalar backings). The chunk swap
-				// clobbers R10/R11, so reload the address afterwards.
+				// clobbers R10/R11, so resolve the address afterwards.
 				enc_bitset_word_swap(e, s.tt, inst.type)
-				enc_load_gp(s, inst.a, .R10)
-				enc_store_bitset(s, inst.type, .R10, disp)
+				addr2, off2 := enc_addr(s, inst.a, .R10, disp)
+				enc_store_bitset(s, inst.type, addr2, off2)
 			} else {
 				emit_endian_mem_swap(&s.tmp_pb, inst.type)
-				emit_store_int_reg_to_mem(e, kind, .R10, disp, .RAX)
+				emit_store_int_reg_to_mem(e, kind, addr, off, .RAX)
 			}
 		}
 

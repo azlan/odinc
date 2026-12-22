@@ -188,7 +188,7 @@ M_Op :: enum u8 {
 	Crc32,               // dst = crc32(a, b); imm = source byte size (1/2/4/8)
 }
 
-M_Operand_Kind :: enum u8 { None, VReg, GP, XMM, Frame, Stack, Imm }
+M_Operand_Kind :: enum u8 { None, VReg, GP, XMM, Frame, Stack, Imm, Frame_Addr }
 
 // M_Operand is a small tagged operand. Frame addresses are [rbp - disp] with
 // disp stored as a positive distance below rbp; Stack addresses are
@@ -278,6 +278,10 @@ m_vreg_word :: proc(v: VReg, word: int) -> M_Operand {
 m_gp :: proc(r: Reg) -> M_Operand { return M_Operand{kind = .GP, id = u32(r)} }
 m_xmm :: proc(x: Xmm) -> M_Operand { return M_Operand{kind = .XMM, id = u32(x)} }
 m_frame :: proc(off: int) -> M_Operand { return M_Operand{kind = .Frame, disp = i32(off)} }
+// m_frame_addr is the *address* [rbp - off] of a frame object, as opposed to
+// m_frame's value stored at that address. Only memory-address operands
+// (Load/Store) accept it.
+m_frame_addr :: proc(off: int) -> M_Operand { return M_Operand{kind = .Frame_Addr, disp = i32(off)} }
 m_stack :: proc(off: int) -> M_Operand { return M_Operand{kind = .Stack, disp = i32(off)} }
 m_imm :: proc(v: i64) -> M_Operand { return M_Operand{kind = .Imm, imm = v} }
 
@@ -457,6 +461,8 @@ m_operand_dump :: proc(op: M_Operand) {
 		fmt.eprintf("xmm%d", op.id)
 	case .Frame:
 		fmt.eprintf("[rbp-%d]", op.disp)
+	case .Frame_Addr:
+		fmt.eprintf("&[rbp-%d]", op.disp)
 	case .Stack:
 		fmt.eprintf("[rsp+%d]", op.disp)
 	case .Imm:
