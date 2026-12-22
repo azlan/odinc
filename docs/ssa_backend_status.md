@@ -10822,3 +10822,47 @@ case was needed in this round.
 **Suites under flock** (`ODIN_ROOT=$HOME/code/Odin ODINC_NO_CACHE=1`,
 `ODINC_BIN` set, `ODIN_TEST_THREADS=2`): `odin test src/ir` 54/54 (1 m 35 s) and
 `odin test src/backend/x64` 133/133.
+
+## M8.212 (tentative) The full OLS test suite is green under SSA: 1115/1115
+
+**Outcome.** The whole OLS test suite passes under `-backend:ssa`: **1115/1115,
+8 consecutive runs** (the runner picks a new random seed each run; the fixed
+seeds were 73263664631828, 73419386639018, 73473302076050, ...), and a
+direct-backend run of the same tree is also 1115/1115, so SSA matches direct
+test-for-test. The suite binary is genuinely SSA-lowered, not silently sent to
+the direct emitter: the `-show-timings` census of the test build is **4551
+proc(s) emitted, 357 fell back to direct** (587522 vregs, 31360 spilled, 452969
+in registers, 30675 2-word values).
+
+**Command** (run on an exact copy of the read-only checkout,
+`/var/tmp/ols_ssa`, with a private cache; OLS itself was not touched):
+
+```
+cd /var/tmp/ols_ssa/tests
+ODIN_ROOT=/home/yuzer/code/Odin OLS_BUILTIN_FOLDER=/var/tmp/ols_ssa/builtin \
+ODINC_CACHE_DIR=/var/tmp/ols_ssa_cache ODINC_NO_CACHE=1 \
+odinc test ../tests -collection:src=../src \
+  -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -backend:ssa
+```
+
+under `ulimit -v 8000000` and a 30 min timeout (the run needs ~10 s to build and
+~7 s to execute once the compiler is built).
+
+**Triage: no failures.** The three failures known from earlier rounds are all
+gone at this commit:
+- `ast_hover_proc_type_assert_directive` and
+  `ast_hover_proc_no_type_assert_directive`: fixed upstream - the Odin checkout
+  (dev-2026-12:fbea30ba6) has the parser fix and OLS is updated;
+- `completion_insert_replace_with_additional_edits` ("expected ok to be true"),
+  the one pre-existing SSA completion divergence: no longer reproduces, likely
+  closed by the recent SSA fixes (multi-return slots, assertion failure proc,
+  memory scoping, encoding).
+
+All three were also re-run alone with `-define:ODIN_TEST_NAMES=...` under SSA:
+3/3 pass. There is no real miscompile, crash or memory failure to minimize, so
+no INTERP/PAIR regression case was added in this round (there is no failing
+shape to pin).
+
+**Suites under flock** (`ODIN_ROOT=$HOME/code/Odin ODINC_NO_CACHE=1`,
+`ODINC_BIN` set, `ODIN_TEST_THREADS=2`): `odin test src/ir` 54/54 (1 m 30 s) and
+`odin test src/backend/x64` 133/133.
