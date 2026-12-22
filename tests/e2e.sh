@@ -8408,6 +8408,45 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Identical-code folding must not merge specializations that differ only in a
+# type-info reference. abi_fill($T)-style bodies are byte-identical apart from
+# the type info they address, and their relocations are still placeholders at
+# fold time; merging them made every instance use the first T's type
+# information (the ABI conformance groups of the official tests/internal
+# suite caught it).
+build_and_run fold_keeps_type_info_specializations 42 'package main
+import "core:fmt"
+fill :: #force_no_inline proc(p: ^$T) -> int {
+	return type_info_of(T).size
+}
+main :: proc() -> int {
+	a: i16
+	b: u8
+	c: [2]int
+	if fill(&a) != 2 { return 1 }
+	if fill(&b) != 1 { return 2 }
+	if fill(&c) != 16 { return 3 }
+	if fill(&a) != 2 { return 4 }
+	_ = fmt.println
+	return 42
+}'
+build_and_run_ssa fold_keeps_type_info_specializations 42 'package main
+import "core:fmt"
+fill :: #force_no_inline proc(p: ^$T) -> int {
+	return type_info_of(T).size
+}
+main :: proc() -> int {
+	a: i16
+	b: u8
+	c: [2]int
+	if fill(&a) != 2 { return 1 }
+	if fill(&b) != 1 { return 2 }
+	if fill(&c) != 16 { return 3 }
+	if fill(&a) != 2 { return 4 }
+	_ = fmt.println
+	return 42
+}'
+
 # Cyclic type graphs: the union variant struct holds a slice (and a dynamic
 # array) of a struct that holds the union again, so the inline deep-equality
 # expansion has no compile-time base case and must cut over to the per-type

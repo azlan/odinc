@@ -69,6 +69,29 @@ Fold_Reloc :: struct {
 	target: elf.Reloc_Target,
 	addend: i64,
 	symbol: string,
+	// Identity of a reference whose addend is only resolved after the fold
+	// (type info, type table, map info): bodies equal in bytes but different
+	// here point at different data once patched and must not be merged.
+	tag_kind: Fold_Tag_Kind,
+	tag_id:   u64,
+}
+
+// A relocation patched by a fixup list after the fold. At fold time every one
+// of these fields still holds a placeholder, so the tag is what distinguishes
+// them.
+@(private)
+Fold_Tag_Kind :: enum u8 {
+	None,
+	Type_Info,
+	Type_Table,
+	Map_Info,
+	Map_Cell,
+}
+
+@(private)
+Fold_Tag :: struct {
+	kind: Fold_Tag_Kind,
+	id:   u64,
 }
 
 @(private)
@@ -152,6 +175,41 @@ fold_lists_sorted :: proc(m: ^Module_Builder) -> bool {
 	return true
 }
 
+// fold_reloc_tags names every relocation whose field is patched by a fixup
+// list after the fold. Two bodies that differ only in such a reference have
+// byte-identical masked text and identical placeholder relocations, so without
+// the tag they would be merged and the folded body would silently use the
+// representative's type info (M8.221: abi_fill($T) specializations sharing the
+// first T's type information).
+@(private)
+fold_reloc_tags :: proc(m: ^Module_Builder) -> []Fold_Tag {
+	if len(m.relocations) == 0 {
+		return nil
+	}
+	tags := make([]Fold_Tag, len(m.relocations), context.temp_allocator)
+	for fix in m.ti_fixups {
+		if fix.reloc_index >= 0 && fix.reloc_index < len(tags) {
+			tags[fix.reloc_index] = Fold_Tag{kind = .Type_Info, id = u64(fix.tid)}
+		}
+	}
+	for idx in m.ti_table_relocs {
+		if idx >= 0 && idx < len(tags) {
+			tags[idx] = Fold_Tag{kind = .Type_Table}
+		}
+	}
+	for fix in m.map_info_fixups {
+		if fix.reloc_index >= 0 && fix.reloc_index < len(tags) {
+			tags[fix.reloc_index] = Fold_Tag{kind = .Map_Info, id = u64(fix.tid)}
+		}
+	}
+	for fix in m.map_cell_fixups {
+		if fix.reloc_index >= 0 && fix.reloc_index < len(tags) {
+			tags[fix.reloc_index] = Fold_Tag{kind = .Map_Cell, id = u64(fix.tid)}
+		}
+	}
+	return tags
+}
+
 // fold_collect assigns every patched field and text relocation to the
 // procedure body that contains it.
 @(private)
@@ -162,6 +220,7 @@ fold_collect :: proc(f: ^Fold, m: ^Module_Builder) -> bool {
 	if !fold_lists_sorted(m) {
 		return false
 	}
+	tags := fold_reloc_tags(m)
 	cur_call, cur_pval, cur_hash, cur_mem, cur_bnd, cur_deq, cur_help := 0, 0, 0, 0, 0, 0, 0
 	cur_rel := 0
 	for i in f.emitted {
@@ -221,9 +280,14 @@ fold_collect :: proc(f: ^Fold, m: ^Module_Builder) -> bool {
 			pos := int(rel.offset)
 			if pos >= e { break }
 			if pos >= s {
+				tag := Fold_Tag{}
+				if cur_rel < len(tags) {
+					tag = tags[cur_rel]
+				}
 				append(&f.relocs, Fold_Reloc{
 					pos = pos, kind = rel.kind, target = rel.target,
 					addend = rel.addend, symbol = rel.symbol,
+					tag_kind = tag.kind, tag_id = tag.id,
 				})
 			}
 			cur_rel += 1
@@ -339,6 +403,8 @@ fold_hash :: proc(f: ^Fold, scratch: []u8, i: int, use_classes: bool) -> [2]u64 
 		hs_u64(&h, u64(r.target))
 		hs_u64(&h, transmute(u64)r.addend)
 		hs_str(&h, r.symbol)
+		hs_u64(&h, u64(r.tag_kind))
+		hs_u64(&h, r.tag_id)
 	}
 	return [2]u64{h.a, h.b}
 }
@@ -396,6 +462,7 @@ fold_equal :: proc(f: ^Fold, buf_a, buf_b: []u8, a, b: int, use_classes: bool) -
 		q := lb[k]
 		if r.pos - f.start[a] != q.pos - f.start[b] { return false }
 		if r.kind != q.kind || r.target != q.target || r.addend != q.addend || r.symbol != q.symbol { return false }
+		if r.tag_kind != q.tag_kind || r.tag_id != q.tag_id { return false }
 	}
 	ba := fold_fill_masked(f, buf_a, a)
 	bb := fold_fill_masked(f, buf_b, b)
