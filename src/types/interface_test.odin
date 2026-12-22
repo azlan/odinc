@@ -334,3 +334,63 @@ test_interface_decl_payload :: proc(t: ^testing.T) {
 		table_destroy(&bad_dst)
 	}
 }
+
+// Interface import materializes types in payload order, never in map iteration
+// order. The staged record map is seeded from its allocation address, so map
+// order changes from process to process (ASLR): the type IDs a pruned build
+// assigns would then differ run to run - and from the producing program's,
+// whose baked type ids replayed code carries as immediates. Two imports of the
+// same payload must assign the same sequence.
+@(test)
+test_interface_import_order_is_payload_order :: proc(t: ^testing.T) {
+	names := [16]string{
+		"K0", "K1", "K2", "K3", "K4", "K5", "K6", "K7",
+		"K8", "K9", "K10", "K11", "K12", "K13", "K14", "K15",
+	}
+	tt: Table
+	table_init(&tt)
+	defer table_destroy(&tt)
+	for name in names {
+		id := add_struct_placeholder(&tt, name)
+		sd := struct_data(&tt, id)
+		sd.size = 8
+		sd.align = 8
+		sd.complete = true
+		info_of(&tt, id).size = 8
+		info_of(&tt, id).align = 8
+	}
+	keep := make([]bool, len(tt.infos))
+	defer delete(keep)
+	for i in 0 ..< len(keep) {
+		keep[i] = true
+	}
+	data, err := interface_export(&tt, keep)
+	defer delete(data)
+	testing.expect_value(t, err, Export_Error.None)
+
+	d1: Table
+	table_init(&d1)
+	defer table_destroy(&d1)
+	d2: Table
+	table_init(&d2)
+	defer table_destroy(&d2)
+	testing.expect_value(t, interface_import(&d1, data), Export_Error.None)
+	testing.expect_value(t, interface_import(&d2, data), Export_Error.None)
+
+	prev1 := ID(INVALID)
+	prev2 := ID(INVALID)
+	for name, k in names {
+		a := find_named_exact(&d1, name)
+		b := find_named_exact(&d2, name)
+		testing.expectf(t, a != INVALID && b != INVALID, "%s missing after import", name)
+		if a == INVALID || b == INVALID {
+			return
+		}
+		testing.expect_value(t, a, b)
+		if k > 0 {
+			testing.expectf(t, a > prev1, "%s out of payload order (%d after %d)", name, a, prev1)
+			testing.expectf(t, b > prev2, "%s out of payload order (%d after %d)", name, b, prev2)
+		}
+		prev1, prev2 = a, b
+	}
+}

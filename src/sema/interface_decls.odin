@@ -1152,6 +1152,20 @@ interface_capture_proc_templates :: proc(program: ^checked.Program, templates: [
 	}
 }
 
+// sorted_map_names returns a map's string keys in sorted order. Map iteration
+// order is seeded from the map's allocation address (ASLR), so any order that
+// reaches the output must be canonical.
+sorted_map_names :: proc(m: map[string]$V) -> []string {
+	names := make([]string, len(m))
+	i := 0
+	for k, _ in m {
+		names[i] = k
+		i += 1
+	}
+	slice.sort(names)
+	return names
+}
+
 // synthesize_interface_ast appends declaration shells for packages whose AST
 // was not parsed. The shells carry only what the checker's interface skip
 // paths consume (names, parameter counts, flags); their types, signatures and
@@ -1197,7 +1211,15 @@ synthesize_interface_ast :: proc(
 
 	// Declarations are walked once and filtered by package, not per package:
 	// the payload holds thousands of names and the skipped set is large.
-	for name, rec in procs {
+	// Every map is iterated in sorted name order: Odin's maps hash with a seed
+	// derived from their allocation address, so raw iteration order changes
+	// with the process layout - and the shell order becomes the program's
+	// declaration order, i.e. the emitted module's layout. A pruned build
+	// must be a pure function of its inputs.
+	proc_names := sorted_map_names(procs)
+	defer delete(proc_names)
+	for name in proc_names {
+		rec := procs[name]
 		pkg := types.package_index_of_name(name)
 		if pkg < 0 || !skipped[pkg] || have_proc[name] {
 			continue
@@ -1219,7 +1241,9 @@ synthesize_interface_ast :: proc(
 		append(&new_procs, apd)
 		have_proc[name] = true
 	}
-	for name in globals {
+	global_names := sorted_map_names(globals)
+	defer delete(global_names)
+	for name in global_names {
 		pkg := types.package_index_of_name(name)
 		if pkg < 0 || !skipped[pkg] || have_global[name] {
 			continue
@@ -1227,7 +1251,9 @@ synthesize_interface_ast :: proc(
 		append(&new_globals, ast.Global_Decl{name = name})
 		have_global[name] = true
 	}
-	for name in consts {
+	const_names := sorted_map_names(consts)
+	defer delete(const_names)
+	for name in const_names {
 		pkg := types.package_index_of_name(name)
 		if pkg < 0 || !skipped[pkg] || have_const[name] {
 			continue
@@ -1242,7 +1268,9 @@ synthesize_interface_ast :: proc(
 	}
 	// Type aliases travel in the alias map, not the constant payload: a
 	// shell with the alias name lets the const pass resolve it from there.
-	for name in t.aliases {
+	alias_names := sorted_map_names(t.aliases)
+	defer delete(alias_names)
+	for name in alias_names {
 		pkg := types.package_index_of_name(name)
 		if pkg < 0 || !skipped[pkg] || have_const[name] {
 			continue
@@ -1255,7 +1283,9 @@ synthesize_interface_ast :: proc(
 	}
 	// Constants that name a procedure/template have no value in the payload;
 	// their shell lets resolve_const re-link the alias from the target name.
-	for name in t.iface_const_aliases {
+	iface_alias_names := sorted_map_names(t.iface_const_aliases)
+	defer delete(iface_alias_names)
+	for name in iface_alias_names {
 		pkg := types.package_index_of_name(name)
 		if pkg < 0 || !skipped[pkg] || have_const[name] {
 			continue

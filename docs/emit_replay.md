@@ -415,6 +415,23 @@ to be folded specializations of a stored representative); a genuine
 pruned-only instantiation would need the store to accept records from a pruned
 run or the interface payload to pre-seed them.
 
+The pruned program is deterministic: two map iterations leaked into
+its layout. Interface import staged type records in a map and then resolved
+them by iterating that map (`types.interface_import`), and the AST shells were
+synthesized by iterating name maps (`synthesize_interface_ast`). Odin seeds map
+hashing with the map's allocation address, so the order changed per process:
+six identical pruned builds of bst produced six different binaries (all ran
+correctly) and type IDs differed run to run. Records are now resolved in
+payload order - the producing program's order - and shells are synthesized in
+sorted name order; six identical builds are byte-identical.
+
+A related payload gap: `@(rodata)` was not part of the stored global record, so
+in a pruned run `__DIGITS_LOWER`-style rodata globals were materialized in
+`.data`, initialized at runtime instead of in the read-only image, at a
+map-order-dependent index. `Interface_Global.is_rodata` now carries it
+(`is_rodata = gd.is_rodata || rec_g.is_rodata` at materialization; unit test
+`test_interface_decl_payload`).
+
 Corpus differential: the 53 official suites, merged and mirrored like S11,
 built with pruning after a comment-only edit, compared with an independent
 plain build of the same source by procedure set (`ODINC_DEBUG_SYM_MAP`) and run

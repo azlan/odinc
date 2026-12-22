@@ -454,6 +454,13 @@ interface_export :: proc(t: ^Table, keep: []bool, enums: []Interface_Enum = nil,
 Interface_Import :: struct {
 	t:               ^Table,
 	staged:          map[string]Record,
+	// The staged keys in payload order. Resolution materializes types (which
+	// assigns their IDs), so it must not follow map iteration order: Odin's
+	// maps hash with a seed derived from their allocation address, and the
+	// type IDs would then change from run to run - and differ from the
+	// producing program's, whose baked type ids replayed code carries as
+	// immediates. Payload order is the producer's order.
+	staged_order:    [dynamic]string,
 	materialized:    map[string]ID,
 	visiting:        map[string]bool,
 	index:           map[string]ID,
@@ -964,6 +971,7 @@ interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_E
 			record_destroy(&rec)
 		}
 		delete(ii.staged)
+		delete(ii.staged_order)
 		delete(ii.materialized)
 		delete(ii.visiting)
 		delete(ii.pending_structs)
@@ -1002,8 +1010,9 @@ interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_E
 			return .Corrupt
 		}
 		ii.staged[rec.key] = rec
+		append_fast(&ii.staged_order, rec.key)
 	}
-	for key in ii.staged {
+	for key in ii.staged_order {
 		_ = resolve_key(&ii, key)
 		if ii.err != .None {
 			return ii.err
