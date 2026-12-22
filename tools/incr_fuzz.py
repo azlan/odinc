@@ -312,7 +312,9 @@ def run_kill_mid(cmd, env, cwd, timeout, cache, rng):
     killed = False
     deadline = time.monotonic() + min(30.0, timeout)
     while time.monotonic() < deadline and p.poll() is None:
-        pids = daemon_pids(cache)
+        # The client itself runs the compiler executable with the same cache
+        # dir in its environment: it is not a daemon, never kill it.
+        pids = daemon_pids(cache) - {p.pid}
         if pids:
             time.sleep(rng.uniform(0.001, 0.03))
             for pid in pids:
@@ -650,7 +652,8 @@ def gen_branch_remove(st, w, rng):
 
 # --- generic instantiations ------------------------------------------------
 
-GENERIC_ARGS = ["1", "1.5", '"s"']
+# Type arguments the generic's `T(7)` default can be evaluated for.
+GENERIC_ARGS = ["1", "1.5", "u8(3)"]
 
 
 def gen_generic_add(st, w, rng):
@@ -912,10 +915,15 @@ def base_env(args, cache):
     # caller's shell would add lines to stderr that the differential reads as
     # diagnostics, or change the cache feature set under the run.
     env = {k: v for k, v in os.environ.items() if not k.startswith("ODINC_")}
-    if "ODINC_DEBUG_TI_DUMP" in os.environ or "ODINC_DEBUG_GLOBAL_DUMP" in os.environ:
-        for _k in ("ODINC_DEBUG_TI_DUMP", "ODINC_DEBUG_GLOBAL_DUMP"):
-            if _k in os.environ:
-                env[_k] = os.environ[_k]
+    # Knobs that only write side files are harmless and always passed; knobs
+    # that print to stderr are opt-in (--debug-env), because their output would
+    # otherwise be read as diagnostics by the differential.
+    for _k in ("ODINC_DEBUG_TI_DUMP", "ODINC_DEBUG_GLOBAL_DUMP"):
+        if _k in os.environ:
+            env[_k] = os.environ[_k]
+    for _k in (args.debug_env or "").split(","):
+        if _k and _k in os.environ:
+            env[_k] = os.environ[_k]
     env["ODIN_ROOT"] = args.odin_root
     env["ODINC_CACHE_DIR"] = cache
     if args.cache:
@@ -1269,6 +1277,9 @@ def main():
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--json", default=None)
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--debug-env", default="",
+                    help="comma-separated ODINC_DEBUG_* names to pass through (debugging only: "
+                         "their stderr output becomes part of the differential)")
     args = ap.parse_args()
 
     args.compiler = os.path.abspath(args.compiler)
