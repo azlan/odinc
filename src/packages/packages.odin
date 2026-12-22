@@ -373,7 +373,6 @@ destroy_loaded_packages :: proc(l: ^Loaded) {
 	l.packages = nil
 }
 
-@(private)
 Rewrite_Package :: struct {
 	symbols:         map[string]string,
 	// Package-private declarations: visible inside the package, never

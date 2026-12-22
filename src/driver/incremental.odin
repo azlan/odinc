@@ -135,6 +135,12 @@ Incremental_State :: struct {
 	// parse failed): the daemon must never serve it, since an entry file
 	// outside the baseline would go unnoticed.
 	serve_disabled:  bool,
+	// A main-file import addition this request can splice into the live
+	// session (see Added_Import): planned in the request handler, before the
+	// main file is rewritten, because the new alias must already resolve
+	// there; consumed by incremental_apply_body_edits.
+	added_import:         Added_Import,
+	added_import_planned: bool,
 	// Cached load_gate_blocked verdict for the session's flattened AST. The
 	// walk covers the whole program (~15 ms on OLS) and the verdict only
 	// changes when sources change: dependency edits can only remove loads
@@ -183,6 +189,20 @@ Dep_File :: struct {
 	// grouped by source id in merge order, so they are contiguous.
 	proc_start: int,
 	proc_count: int,
+}
+
+// Added_Import is one main-file import addition the live session can absorb:
+// the imported package is already part of the session's load (the same package
+// the source names, under an alias no existing code in the file mentions), so
+// the flattened AST gains no declarations and the checked program is unchanged
+// - the request is a pure emission replay.
+Added_Import :: struct {
+	// Position of the new import in the main file's import list.
+	index: int,
+	// Its package in the rewriting context's package order.
+	pkg:   int,
+	// Effective alias (the explicit one, or the path's last segment).
+	alias: string,
 }
 
 capture_main_counts :: proc(f: ^ast.File) -> Main_Counts {
@@ -2649,6 +2669,276 @@ incremental_try_removed_proc :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 	return true
 }
 
+// effective_import_alias is the name an import introduces, exactly as the
+// loader derives it: the explicit alias, or the last path segment.
+@(private)
+effective_import_alias :: proc(imp: ast.Import_Decl) -> string {
+	if imp.alias != "" {
+		return imp.alias
+	}
+	path := imp.path
+	base_start := len(path)
+	for base_start > 0 && path[base_start - 1] != '/' && path[base_start - 1] != ':' {
+		base_start -= 1
+	}
+	return path[base_start:]
+}
+
+// import_path_matches_package reports whether the import path `imp_path`
+// names the loaded package at `pkg_path`. Collections are not resolvable in
+// the daemon, so the collection prefix is dropped and the remaining relative
+// path must be a whole suffix of the resolved path; callers require a unique
+// match. Relative imports are not modelled (the importing file's directory is
+// known, but the loader's normalization is not worth duplicating).
+@(private)
+import_path_matches_package :: proc(imp_path, pkg_path: string) -> bool {
+	if imp_path == "" || pkg_path == "" || imp_path[0] == '.' {
+		return false
+	}
+	rel := imp_path
+	for i in 0 ..< len(imp_path) {
+		if imp_path[i] == ':' {
+			rel = imp_path[i + 1:]
+			break
+		}
+	}
+	if rel == "" || pkg_path[len(pkg_path) - 1] == '/' {
+		return false
+	}
+	if len(rel) >= len(pkg_path) {
+		return false
+	}
+	return strings.has_suffix(pkg_path, rel) && pkg_path[len(pkg_path) - len(rel) - 1] == '/'
+}
+
+// import_target_package resolves an import path to its package index in the
+// rewriting context, requiring the match to be unique.
+@(private)
+import_target_package :: proc(state: ^Incremental_State, path: string) -> (pkg: int, ok: bool) {
+	if state == nil || len(state.rewriting.packages) == 0 {
+		return -1, false
+	}
+	found := -1
+	for rp, i in state.rewriting.packages {
+		if !import_path_matches_package(path, rp.path) {
+			continue
+		}
+		if found >= 0 {
+			return -1, false
+		}
+		found = i
+	}
+	return found, found >= 0
+}
+
+// incremental_plan_added_import decides whether a main-file edit that adds
+// exactly one import is absorbable by the live session: every other
+// declaration count is unchanged, the existing import list is the new one
+// with one entry removed, the imported package is already loaded (matched
+// uniquely by its resolved path), and the alias is new to the file. The
+// flattened AST is unchanged by such an edit (the package was merged once),
+// so the checked program is unchanged; whether the alias is safe to introduce
+// is decided after the rewrite (incremental_import_alias_confined).
+@(private)
+incremental_plan_added_import :: proc(state: ^Incremental_State, new_ast: ^ast.File) -> (plan: Added_Import, ok: bool) {
+	if state == nil || state.session.file == nil || new_ast == nil {
+		return {}, false
+	}
+	old_n := state.main_counts.imports
+	new_n := len(new_ast.imports)
+	if old_n < 0 || new_n != old_n + 1 {
+		return {}, false
+	}
+	old_im := state.session.file.imports
+	if len(old_im) < old_n {
+		return {}, false
+	}
+	// The old list must be the new one with exactly one entry removed, in
+	// order: an import edit that also reorders or changes others is refused.
+	k := -1
+	i := 0
+	for j in 0 ..< new_n {
+		if i < old_n && new_ast.imports[j].alias == old_im[i].alias && new_ast.imports[j].path == old_im[i].path {
+			i += 1
+			continue
+		}
+		if k >= 0 {
+			return {}, false
+		}
+		k = j
+	}
+	if k < 0 || i != old_n {
+		return {}, false
+	}
+	imp := new_ast.imports[k]
+	alias := effective_import_alias(imp)
+	if alias == "" || alias == "_" || alias == "." {
+		return {}, false
+	}
+	for j in 0 ..< new_n {
+		if j != k && effective_import_alias(new_ast.imports[j]) == alias {
+			return {}, false
+		}
+	}
+	pkg, found := import_target_package(state, imp.path)
+	if !found {
+		return {}, false
+	}
+	// The alias table is the exact one the rewrite resolves selectors with:
+	// it may already hold this alias only if it is this same package.
+	if len(state.rewriting.packages) == 0 {
+		return {}, false
+	}
+	if existing, exists := state.rewriting.packages[0].aliases[alias]; exists && existing != pkg {
+		return {}, false
+	}
+	return Added_Import{index = k, pkg = pkg, alias = alias}, true
+}
+
+// incremental_register_import_alias makes the planned import's alias resolve
+// for the main file's rewrite. The daemon exits on any later rejection of the
+// request, so a registration that is not followed by a served edit cannot leak
+// into another request's rewrite.
+@(private)
+incremental_register_import_alias :: proc(state: ^Incremental_State, plan: Added_Import) {
+	if state == nil || len(state.rewriting.packages) == 0 || plan.pkg < 0 || plan.pkg >= len(state.rewriting.packages) {
+		return
+	}
+	rp := &state.rewriting.packages[0]
+	if rp.aliases == nil {
+		rp.aliases = make(map[string]int)
+	}
+	rp.aliases[plan.alias] = plan.pkg
+	if len(rp.file_aliases) > 0 {
+		if rp.file_aliases[0] == nil {
+			rp.file_aliases[0] = make(map[string]int)
+		}
+		rp.file_aliases[0][plan.alias] = plan.pkg
+	}
+	if state.rewriting.aliases == nil {
+		state.rewriting.aliases = make(map[string]int)
+	}
+	state.rewriting.aliases[plan.alias] = plan.pkg
+}
+
+// incremental_import_alias_confined reports whether `alias` appears as an
+// identifier token in `text` only inside the one import declaration that
+// starts at `import_pos` (its explicit alias ident; an implicit alias only
+// occurs inside the path string) and inside top-level procedure bodies.
+// Adding an import changes how every `alias.x` selector in the file resolves.
+// A body is re-checked when its rewritten text changed, and an unchanged body
+// rewrites to the same AST it was checked from, so its checked tree stays
+// valid either way. A mention anywhere else - a constant, a global, a type, a
+// signature, a default - would keep its old checked tree while a fresh build
+// would resolve it against the new alias.
+@(private)
+incremental_import_alias_confined :: proc(text: string, procs: []ast.Proc, alias: string, import_pos: int) -> bool {
+	if alias == "" || text == "" {
+		return false
+	}
+	for &p in procs {
+		// A nested procedure's body overlaps its enclosing one and is not
+		// re-checked with it: refuse files that have any.
+		if p.parent_proc_name != "" {
+			return false
+		}
+	}
+	file_src: src.File
+	src.file_init(&file_src, "", text)
+	diags: diag.List
+	defer diag.destroy(&diags)
+	tokens := lexer2.lex_all(&file_src, &diags)
+	defer delete(tokens)
+	if len(diags.items) > 0 {
+		return false
+	}
+	// Body spans: from the body's opening brace (the last `{` before the first
+	// statement; a signature never has one after it) to the procedure's end.
+	braces: [dynamic]int
+	defer delete(braces)
+	for t in tokens {
+		if t.kind == .Token_OpenBrace {
+			append(&braces, int(t.pos))
+		}
+	}
+	ranges: [dynamic][2]int
+	defer delete(ranges)
+	for &p in procs {
+		if len(p.body) == 0 {
+			continue
+		}
+		bpos := p.body[0].pos
+		if bpos <= p.pos || p.end_pos <= bpos || p.end_pos > len(text) {
+			return false
+		}
+		lo, hi := 0, len(braces)
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if braces[mid] < bpos {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo == 0 || braces[lo - 1] < p.pos {
+			return false
+		}
+		append(&ranges, [2]int{braces[lo - 1], p.end_pos})
+	}
+	slice.sort_by(ranges[:], proc(a, b: [2]int) -> bool { return a[0] < b[0] })
+	walk := Dep_Range_Walk{ranges = ranges[:]}
+	for t in tokens {
+		if t.kind != .Token_Ident || t.text != alias {
+			continue
+		}
+		if int(t.pos) == import_pos {
+			continue
+		}
+		if dep_range_walk_masked(&walk, int(t.pos), int(t.end)) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// incremental_try_added_import splices the planned import into the session's
+// flattened AST and updates the main-file counts and skeleton hashes, so the
+// caller's body-edit path continues as for an ordinary edit. The checked
+// program is untouched.
+@(private)
+incremental_try_added_import :: proc(state: ^Incremental_State, new_ast: ^ast.File, text: string) -> bool {
+	if state == nil || state.session.file == nil || !state.added_import_planned {
+		return false
+	}
+	plan := state.added_import
+	if plan.index < 0 || plan.index >= len(new_ast.imports) {
+		return false
+	}
+	counts := state.main_counts
+	counts.imports += 1
+	if !counts_equal(new_ast, counts) {
+		inc_debug_log("added import: counts differ")
+		return false
+	}
+	if !incremental_import_alias_confined(text, new_ast.procs, plan.alias, new_ast.imports[plan.index].pos) {
+		inc_debug_log("added import: alias %s not confined", plan.alias)
+		return false
+	}
+	old_im := state.session.file.imports
+	spliced := make([]ast.Import_Decl, len(old_im) + 1)
+	copy(spliced[:plan.index], old_im[:plan.index])
+	spliced[plan.index] = new_ast.imports[plan.index]
+	copy(spliced[plan.index + 1:], old_im[plan.index:])
+	state.session.file.imports = spliced
+	state.main_counts.imports = counts.imports
+	state.skel_hash = incremental_fp_with_flattened_loads(hash_file_skeleton(new_ast, state.main_counts), state)
+	state.skel_base_hash = incremental_fp_with_flattened_loads(hash_file_skeleton_base(new_ast, state.main_counts), state)
+	state.added_import_planned = false
+	inc_debug_log("served added import %s at %d (package %d)", plan.alias, plan.index, plan.pkg)
+	return true
+}
+
 // incremental_reindex_dep_ranges recomputes each dependency file's procedure
 // range in the flattened AST (source ids group procedures in merge order, the
 // main file is id 1) after a main-file procedure was inserted.
@@ -2692,7 +2982,7 @@ incremental_reindex_dep_ranges :: proc(state: ^Incremental_State) {
 // skeleton except constant values changed, constant edits. The session's AST
 // bodies are updated in place. Returns false when the edit cannot be replayed
 // and the caller must rebuild.
-incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.File, diags: ^diag.List) -> (changed: []int, ok: bool) {
+incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.File, diags: ^diag.List, text: string = "") -> (changed: []int, ok: bool) {
 	if state == nil || new_ast == nil || state.session.file == nil {
 		if session_persist_debug() { fmt.eprintfln("incremental edit: missing state (state %v, ast %v, file %v)", state != nil, new_ast != nil, state != nil && state.session.file != nil) }
 		return nil, false
@@ -2704,12 +2994,15 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 		if incremental_try_removed_proc(state, new_ast) {
 			return []int{}, true
 		}
-		if session_persist_debug() {
-			fmt.eprintfln("incremental edit: counts differ procs %d/%d groups %d/%d consts %d/%d globals %d/%d structs %d/%d enums %d/%d imports %d/%d", len(new_ast.procs), state.main_counts.procs, len(new_ast.proc_groups), state.main_counts.groups, len(new_ast.consts), state.main_counts.consts, len(new_ast.globals), state.main_counts.globals, len(new_ast.structs), state.main_counts.structs, len(new_ast.enums), state.main_counts.enums, len(new_ast.imports), state.main_counts.imports)
+		// An import addition is spliced after the body hashes below: the
+		// alias may only be mentioned in bodies that get re-checked.
+		if !state.added_import_planned {
+			if session_persist_debug() {
+				fmt.eprintfln("incremental edit: counts differ procs %d/%d groups %d/%d consts %d/%d globals %d/%d structs %d/%d enums %d/%d imports %d/%d", len(new_ast.procs), state.main_counts.procs, len(new_ast.proc_groups), state.main_counts.groups, len(new_ast.consts), state.main_counts.consts, len(new_ast.globals), state.main_counts.globals, len(new_ast.structs), state.main_counts.structs, len(new_ast.enums), state.main_counts.enums, len(new_ast.imports), state.main_counts.imports)
+			}
+			return nil, false
 		}
-		return nil, false
 	}
-	new_skel := incremental_fp_with_flattened_loads(hash_file_skeleton(new_ast, state.main_counts), state)
 	new_hashes := make([]packages.Fingerprint, state.main_counts.procs)
 	changed_dyn := make([dynamic]int, 0, 4)
 	for i in 0 ..< state.main_counts.procs {
@@ -2726,6 +3019,12 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 		}
 	}
 	state.body_hashes = new_hashes
+	if state.added_import_planned {
+		if !incremental_try_added_import(state, new_ast, text) {
+			return nil, false
+		}
+	}
+	new_skel := incremental_fp_with_flattened_loads(hash_file_skeleton(new_ast, state.main_counts), state)
 	const_path := false
 	if !fingerprints_equal(new_skel, state.skel_hash) {
 		// Not a plain body edit. If the skeleton except constant values is
@@ -3497,6 +3796,17 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	if !parsed || len(diags.items) > 0 || new_ast == nil {
 		return incremental_fallback_reply(fd, state, "main parse failed")
 	}
+	// An added import of an already-loaded package must resolve before the
+	// rewrite below (the rewrite is what mangles `alias.name` selectors). The
+	// plan is only a registration here; the edit itself is applied by
+	// incremental_apply_body_edits, and any later rejection of this request
+	// exits the daemon, so the registration cannot leak into another one.
+	state.added_import_planned = false
+	if plan, planned := incremental_plan_added_import(state, new_ast); planned {
+		incremental_register_import_alias(state, plan)
+		state.added_import = plan
+		state.added_import_planned = true
+	}
 	// The gate fingerprint must come from the parse before rewriting mangles
 	// it. A served const edit changes the skeleton (hence this value), so it
 	// is refreshed from every served request below, not just body edits.
@@ -3507,7 +3817,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	t_parse := time.tick_now()
 	// Since the new AST and its source text live in the persistent arena, they
 	// remain valid for future incremental requests.
-	changed, edit_ok := incremental_apply_body_edits(state, new_ast, &diags)
+	changed, edit_ok := incremental_apply_body_edits(state, new_ast, &diags, text)
 	if !edit_ok {
 		return incremental_fallback_reply(fd, state, "edit replay failed")
 	}

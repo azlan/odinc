@@ -3,6 +3,7 @@ package driver
 import "core:testing"
 import "../ast"
 import "../diag"
+import "../packages"
 import src "../source"
 
 // The dependency-edit guard accepts a file only when its token stream is
@@ -175,4 +176,213 @@ test_entry_combined_text :: proc(t: ^testing.T) {
 	// nothing is allocated.
 	fe := Incremental_State{}
 	testing.expect_value(t, incremental_entry_text(&fe, "package main"), "package main")
+}
+
+// The import-addition plan accepts exactly one added import whose package is
+// already part of the session's load under a fresh alias; anything else (a
+// duplicate alias, an unloaded package, several added imports) is refused.
+@(test)
+test_added_import_plan :: proc(t: ^testing.T) {
+	base := `package main
+
+import "core:fmt"
+
+main :: proc() {
+	fmt.println("hi")
+}
+`
+	old_file := dep_guard_parse(base)
+	testing.expect(t, old_file != nil, "base parse")
+	if old_file == nil {
+		return
+	}
+	defer ast.destroy_file(old_file)
+	state := Incremental_State{}
+	state.session.file = old_file
+	state.main_counts = capture_main_counts(old_file)
+	state.rewriting.packages = make([]packages.Rewrite_Package, 2)
+	defer delete(state.rewriting.packages)
+	state.rewriting.packages[0].path = "/odin/core/runtime"
+	state.rewriting.packages[0].file_aliases = make([]map[string]int, 1)
+	state.rewriting.packages[1].path = "/odin/core/fmt"
+	defer {
+		delete(state.rewriting.packages[0].file_aliases)
+		delete(state.rewriting.packages[0].aliases)
+		delete(state.rewriting.aliases)
+	}
+
+	plan_check :: proc(t: ^testing.T, state: ^Incremental_State, name, text: string, want: bool, want_alias: string = "") {
+		f := dep_guard_parse(text)
+		testing.expectf(t, f != nil, "%s: parse", name)
+		if f == nil {
+			return
+		}
+		defer ast.destroy_file(f)
+		plan, ok := incremental_plan_added_import(state, f)
+		testing.expectf(t, ok == want, "%s: got %v want %v", name, ok, want)
+		if ok && want_alias != "" {
+			testing.expectf(t, plan.alias == want_alias, "%s: alias %q want %q", name, plan.alias, want_alias)
+		}
+	}
+	// A second alias for the already-loaded fmt package.
+	plan_check(t, &state, "new alias, loaded package", `package main
+
+import "core:fmt"
+import f "core:fmt"
+
+main :: proc() {
+	fmt.println("hi")
+}
+`, true, "f")
+	// The package is not part of the session's load.
+	plan_check(t, &state, "unloaded package", `package main
+
+import "core:fmt"
+import "core:strings"
+
+main :: proc() {
+	fmt.println("hi")
+}
+`, false)
+	// Duplicate alias for the same package.
+	plan_check(t, &state, "duplicate alias", `package main
+
+import "core:fmt"
+import "core:fmt"
+
+main :: proc() {
+	fmt.println("hi")
+}
+`, false)
+	// Two added imports.
+	plan_check(t, &state, "two added imports", `package main
+
+import "core:fmt"
+import f "core:fmt"
+import r "core:runtime"
+
+main :: proc() {
+	fmt.println("hi")
+}
+`, false)
+	// A removed import is not an addition (the reverse direction is not
+	// served: code may still reference the removed alias).
+	plan_check(t, &state, "removed import", `package main
+
+main :: proc() {
+	fmt.println("hi")
+}
+`, false)
+	// The alias is registered into the rewriting tables the rewrite reads.
+	plan, ok := Added_Import{}, false
+	{
+		f := dep_guard_parse(`package main
+
+import "core:fmt"
+import f "core:fmt"
+
+main :: proc() {
+	fmt.println("hi")
+}
+`)
+		if f != nil {
+			plan, ok = incremental_plan_added_import(&state, f)
+			ast.destroy_file(f)
+		}
+	}
+	if testing.expect(t, ok, "plan for registration") {
+		incremental_register_import_alias(&state, plan)
+		testing.expect_value(t, state.rewriting.packages[0].aliases["f"], 1)
+		testing.expect_value(t, state.rewriting.packages[0].file_aliases[0]["f"], 1)
+		testing.expect_value(t, state.rewriting.aliases["f"], 1)
+	}
+}
+
+// The alias an added import introduces may only be mentioned inside the
+// import itself and inside top-level procedure bodies: a mention in a
+// declaration, a signature or a nested procedure would keep a checked tree
+// that a fresh build would resolve differently.
+@(test)
+test_import_alias_confined :: proc(t: ^testing.T) {
+	check :: proc(t: ^testing.T, name, text: string, alias: string, import_pos: int, want: bool) {
+		f := dep_guard_parse(text)
+		testing.expectf(t, f != nil, "%s: parse", name)
+		if f == nil {
+			return
+		}
+		defer ast.destroy_file(f)
+		got := incremental_import_alias_confined(text, f.procs, alias, import_pos)
+		testing.expectf(t, got == want, "%s: got %v want %v", name, got, want)
+	}
+	// Position of the alias ident in `import f "core:fmt"`.
+	pos_of :: proc(text: string) -> int {
+		idx := 0
+		for i in 0 ..< len(text) {
+			if i + 7 <= len(text) && text[i:i + 7] == "import " && i + 9 <= len(text) && text[i + 7] == 'f' && text[i + 8] == ' ' {
+				idx = i + 7
+				break
+			}
+		}
+		return idx
+	}
+	body_use := `package main
+
+import "core:fmt"
+import f "core:fmt"
+
+main :: proc() {
+	f.println("hi")
+}
+`
+	check(t, "body use", body_use, "f", pos_of(body_use), true)
+	global_use := `package main
+
+import "core:fmt"
+import f "core:fmt"
+
+X := f.PI
+
+main :: proc() {
+	fmt.println("hi")
+}
+`
+	check(t, "global decl use", global_use, "f", pos_of(global_use), false)
+	sig_use := `package main
+
+import "core:fmt"
+import f "core:fmt"
+
+main :: proc(x: f.Some_Type) {
+	fmt.println("hi")
+}
+`
+	check(t, "signature use", sig_use, "f", pos_of(sig_use), false)
+	nested_use := `package main
+
+import "core:fmt"
+import f "core:fmt"
+
+main :: proc() {
+	inner :: proc() {
+		f.println("inner")
+	}
+	inner()
+}
+`
+	check(t, "nested proc use", nested_use, "f", pos_of(nested_use), false)
+}
+
+// An import path resolves to a loaded package only by a whole-path suffix
+// match: a collection prefix is not resolvable in the daemon.
+@(test)
+test_import_path_matches_package :: proc(t: ^testing.T) {
+	testing.expect(t, import_path_matches_package("core:fmt", "/odin/core/fmt"), "plain")
+	testing.expect(t, import_path_matches_package("core:mem/virtual", "/odin/core/mem/virtual"), "nested")
+	testing.expect(t, !import_path_matches_package("core:fmt", "/odin/core/fmtx"), "no partial segment")
+	testing.expect(t, !import_path_matches_package("core:fmt", "/odin/core/fmtx"), "suffix must be whole")
+	testing.expect(t, !import_path_matches_package("./fmt", "/odin/core/fmt"), "relative not modelled")
+	testing.expect(t, !import_path_matches_package("core:fmt", ""), "empty path")
+	testing.expect_value(t, effective_import_alias(ast.Import_Decl{path = "core:strings"}), "strings")
+	testing.expect_value(t, effective_import_alias(ast.Import_Decl{alias = "s", path = "core:strings"}), "s")
+	testing.expect_value(t, effective_import_alias(ast.Import_Decl{path = "core:mem/virtual"}), "virtual")
 }
