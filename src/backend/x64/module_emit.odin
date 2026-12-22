@@ -25170,17 +25170,14 @@ mark_reachable_global :: proc(program: ^checked.Program, reach_g: []bool, work_g
 	}
 }
 
-// collect_ti_need_expr records the type-info needs of one expression: types a
-// runtime __type_info_of lookup can ask for without any emitted relocation
-// naming them (an interface conversion bakes the dynamic type id, a typeid
-// literal is an immediate). The reach walk and the package emission records
-// share these rules: a pruned body is not in the AST, so its stored record is
-// the only source of its needs.
+// collect_ti_need_here applies the type-info need rules of one expression
+// node: types a runtime __type_info_of lookup can ask for without any emitted
+// relocation naming them (an interface conversion bakes the dynamic type id, a
+// typeid literal is an immediate). The reach walk and the package emission
+// records share these rules: a pruned body is not in the AST, so its stored
+// record is the only source of its needs.
 @(private)
-collect_ti_need_expr :: proc(e: ^checked.Expr, n_types: int, needed_ti: ^map[types.ID]bool) {
-	if e == nil {
-		return
-	}
+collect_ti_need_here :: proc(e: ^checked.Expr, n_types: int, needed_ti: ^map[types.ID]bool) {
 	if e.kind == .Conversion && e.type == types.ANY && e.left != nil {
 		if e.left.type != types.ANY && e.left.type != types.INVALID && e.left.type != types.VOID {
 			needed_ti^[e.left.type] = true
@@ -25198,6 +25195,14 @@ collect_ti_need_expr :: proc(e: ^checked.Expr, n_types: int, needed_ti: ^map[typ
 			needed_ti^[tid] = true
 		}
 	}
+}
+
+@(private)
+collect_ti_need_expr :: proc(e: ^checked.Expr, n_types: int, needed_ti: ^map[types.ID]bool) {
+	if e == nil {
+		return
+	}
+	collect_ti_need_here(e, n_types, needed_ti)
 	collect_ti_need_expr(e.left, n_types, needed_ti)
 	collect_ti_need_expr(e.right, n_types, needed_ti)
 	collect_ti_need_expr(e.low, n_types, needed_ti)
@@ -25253,7 +25258,7 @@ collect_reach_expr_backend :: proc(e: ^checked.Expr, program: ^checked.Program, 
 	if e.kind == .Global {
 		mark_reachable_global(program, reach_g, work_g, e.global)
 	}
-	collect_ti_need_expr(e, len(program.types.infos), needed_ti)
+	collect_ti_need_here(e, len(program.types.infos), needed_ti)
 	collect_reach_expr_backend(e.left, program, reach, work, reach_g, work_g, needed_ti)
 	collect_reach_expr_backend(e.right, program, reach, work, reach_g, work_g, needed_ti)
 	collect_reach_expr_backend(e.low, program, reach, work, reach_g, work_g, needed_ti)
