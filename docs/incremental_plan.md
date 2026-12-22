@@ -554,6 +554,91 @@ after it saves a session with the new skeleton.
 - `tools/incr_stream.py` (hello, bst) and the OLS stream, 5 interleaved
   rounds, medians.
 - Full e2e suite.
+
+## M8.236 (tentative) - bounded daemon memory
+
+Status: implemented. The per-request RSS growth is 15x smaller on OLS and 2.3x
+on bst, and what remains is bounded by a retirement budget.
+
+### The gap
+
+The incremental daemon is a long-lived process (five-minute idle timeout). It is
+forked from a client build and inherits that build's arena, and an arena never
+gives memory back: `delete`/`free` are no-ops on it. Every served request
+therefore adds memory permanently - its main-file text and parse, the rewrite of
+it, the re-checked procedures (the old checked trees are "freed" into the arena)
+and the check's per-request indexes. Nothing reset any of it, so RSS grew
+linearly with the request stream.
+
+Measured with `tools/daemon_rss.py` (one alternating body edit per request,
+private cache, RSS from `/proc/<pid>/status` and `smaps_rollup`, sampled after
+the daemon's post-reply saves), 120 requests, base-commit binary:
+
+| workload | RSS at 1 | RSS at 120 | growth |
+| --- | ---: | ---: | ---: |
+| hello | 349.4 MB | 398.9 MB | 48.3 MB |
+| bst | 371.3 MB | 570.8 MB | 194.8 MB |
+| OLS (30 requests, file entry) | 1320.7 MB | 1705.4 MB | 384.7 MB (12.8 MB/request) |
+
+Two structures were growing:
+
+1. **The temp allocator was never reset.** The emission path allocates its fold
+   and jump-relax workspaces from `context.temp_allocator` (`src/backend/x64`
+   `fold.odin`, `module_emit.odin`), and nothing in the process ever called
+   `free_all` on it. In a daemon that is permanent growth per request; on OLS it
+   was ~12 MB per request - most of the RSS growth - while the arena accounting
+   (which does not see it) only moved ~2 MB.
+2. **The persistent arena** accumulates the per-request parse/rewrite/re-check
+   allocations above. Measured per request on hello: text 14 KB, rewrite 76 KB,
+   re-check 292 KB (of which ~180 KB the check's own temporary indexes, ~115 KB
+   the re-checked procedure's checked tree). On OLS a re-check is ~2 MB, mostly
+   the checked tree of the edited procedure.
+
+### Fixes
+
+- `incremental_server_loop` calls `free_all(context.temp_allocator)` after every
+  request: temp allocations are request-scoped by definition, and the request
+  that made them has been fully served (reply and post-reply saves done).
+- The daemon retires itself when its resident set grew past
+  `DAEMON_MEM_GROWTH_LIMIT` (128 MB) since serving started:
+  `incremental_daemon_over_budget` reads `/proc/self/status` VmRSS at the
+  request boundary, and the loop unlinks the socket and exits. The request that
+  crossed the budget is already served; the next build is an ordinary build
+  that resumes the saved session when valid and spawns a fresh daemon, so the
+  fallback is always correct. RSS, not the arena accounting, is the budget's
+  figure: arena blocks are backed by huge pages, so committed RSS can exceed
+  the bytes handed out.
+  `ODINC_DEBUG_DAEMON_MEM_MB` overrides the budget (`0` retires after any
+  served request; the e2e uses it).
+
+### Measurements (after, same streams)
+
+| workload | growth before | growth after | per request after |
+| --- | ---: | ---: | ---: |
+| hello (120) | 48.3 MB | 43.2 MB | 0.36 MB |
+| bst (120) | 194.8 MB | 84.1 MB | 0.70 MB |
+| OLS (40) | ~12.8 MB/request | 32.9 MB | 0.82 MB |
+
+The remaining growth is the persistent arena's checked-tree and parse
+allocations, which an arena cannot reclaim; the budget bounds it. With a 16 MB
+budget over the same 120 hello requests the daemon's RSS stays in a sawtooth
+under 352.8 MB (first generation 346.9 -> 352.8 MB, later daemons start lower
+after their resume build: 277.8 -> 298.1, 277.7 -> 297.1 MB) instead of the
+unbounded climb.
+
+### Verification
+
+- Unit: `driver.test_daemon_mem_budget` (the RSS read, budget comparisons, the
+  negative-limit and unreadable-baseline cases).
+- E2E: `incremental_daemon_memory_budget_retires` - with a zero budget the
+  first edit is daemon-served and the daemon retires; the next edit is not
+  served by it and its binary still matches a full build byte for byte.
+- `tools/incr_stream.py` (hello, bst): every daemon-served step's binary
+  matches the base commit's run step for step (the same layers, the same
+  documented layout-only differences).
+- `tools/incr_fuzz.py --workload hello,bst --seed 0,1 --steps 100`: 0 findings.
+- Full e2e suite, and the incremental section with the cache forced on.
+
 ## Randomized incremental differential (`tools/incr_fuzz.py`)
 
 A seeded random walk of supported edits over real programs, rebuilt after
