@@ -11136,3 +11136,96 @@ rebuilding).
 **Suites.** `odin test src/ir` 54/54 (`ODINC_BIN` set, all PAIR/INTERP
 differentials), `odin test src/backend/x64` 137/137, OLS under SSA
 1115/1115, `tests/e2e.sh` 1486 cases, exit 0.
+
+## M8.225 (tentative) Generated-code quality 2: block layout and ABI move hints
+
+**Outcome.** The OLS test binary loses another **13,927 instructions
+(-0.93%)** and **19,977 text bytes (-0.31%)** against the M8.215 final
+baseline: `jmp` -10,155, `mov` -4,650, `lea` +878 (the rest are branch
+polarity swaps from inverted conditions, same counts). Two changes, both in
+the SSA backend after allocation:
+
+1. **Block layout** (`ssa_layout.odin`, `m_layout_blocks`). The selector
+   emits blocks in IR order, so join blocks that sit early are entered by
+   backward jumps from every arm - in `clone_node`, five join labels take
+   90, 90, 89, 89 and 64 backward branches. The pass reorders whole blocks
+   with a greedy trace from the entry, following the successor that makes
+   the trailing branch redundant (the original fallthrough first, or, when
+   both are unplaced, the successor with fewer predecessors: a block can
+   only be the fallthrough of one predecessor, so chaining into a rare
+   target wastes fewer edges). Each block's tail is then restated: a `Jmp`
+   to the next block is dropped, a `Jcc` whose taken target is next is
+   inverted, a bare `Jcc` keeps its fallthrough. Everything else in a block
+   stays verbatim and in order, so phi copies and parallel groups are
+   untouched. The post-allocation peepholes run afterwards and clean up the
+   newly adjacent branches.
+   - The `cmp_jcc` peephole now also matches an inverted `Jcc Eq` branch
+     (layout inverts conditions), not just `Jcc Ne`; without it 963
+     `Test`s survived.
+   - Placement matters: layout runs *after* allocation. Before allocation
+     it removed the same jumps but changed allocation decisions for the
+     worse (mov +6,902, text +47,779).
+   - Following the taken target instead of the fallthrough loses:
+     -4,305 instructions but +4,008 text bytes (rejected).
+
+2. **ABI move hints** (`ssa_regalloc.odin`). A `Mov` between a vreg and a
+   fixed ABI register - call argument or result, hidden result buffer,
+   context pointer - makes that register a preferred location for the vreg
+   (tried before the vreg-to-vreg coalescing hint, when the segment covers
+   the move's position). The move becomes a self-move and the parallel-copy
+   resolution drops it. 2-word values hint the partner register of the
+   second word as well (`ra_find_partner`'s `prefer`). Against the layout
+   tree: `mov` -4,650, `lea` +878, net -3,651 instructions, -14,914 bytes.
+
+**Census.** Same method as M8.215 (`ODINC_DEBUG_EMIT_DUMP` text image +
+symbol table, `objdump -D -b binary -m i386:x86-64`, per-procedure
+attribution). The OLS working copy in this environment is not the one
+M8.215 used - 4,907 procedures and 7,217,641 direct text bytes here vs
+4,943 / 7,282,688 there - so absolute counts differ slightly while the
+ratios match (baseline excesses here: `movups` +70,069, `mov` +62,305,
+`jmp` +25,305, `pxor` +12,571, `shl` +5,994; M8.215 recorded
++69,502/+54,364/+25,287/+12,571/+5,994).
+
+| build | text bytes | instructions | vs direct |
+| --- | --- | --- | --- |
+| direct | 7,217,641 | 1,718,412 | - |
+| SSA baseline (64d4e6a1) | 6,541,176 | 1,494,811 | -9.4% text, -13.0% insns |
+| + layout | 6,535,692 | 1,485,562 | -9.4%, -13.5% |
+| + ABI hints | 6,520,778 | 1,481,911 | -9.7%, -13.8% |
+| + predecessor-count tie-break | 6,521,199 | 1,480,884 | -9.7%, -13.8% |
+
+Per-procedure text total: direct 7,128,301 B, baseline 6,451,175 B,
+final 6,431,198 B. The direct binary is byte-identical before and after
+the round (the direct emitter is not on these paths).
+
+**Where the mov excess is not.** Classifying the disassembly's `mov`
+operands: against direct, SSA has far *less* memory traffic
+(`mem->reg` -55,226, `reg->mem` -125,140) and more register traffic
+(`reg->reg` +203,564, `imm->reg` +35,386). Moves that touch an ABI register
+are only +9,477 of it, so the ABI hint addresses a small slice: the bulk is
+the one-value-per-vreg MIR style (every intermediate gets its own vreg and
+copies chain them), which needs destructive-operand or two-address work in
+the selector, not allocator hints.
+
+**Remaining categories** (final census, SSA minus direct): `movups`
++70,069 (aggregate copy and zero stores the direct emitter compresses into
+`rep movs`/`rep stos`, plus 2-word spill traffic; the unroll threshold
+trade-off from M8.215 is unchanged - 48 bytes saves 46,061 instructions but
+costs ~25% blit cycles), `mov` +57,655 (mostly non-ABI reg-reg copies),
+`jmp` +15,150 (loop latches and join blocks with many predecessors - the
+layout matching is at its structural ceiling, one fallthrough per block),
+`pxor` +12,571 and `shl` +5,994.
+
+**Correctness.** `odin test src/backend/x64` 140/140 (137 existing + 3 new
+layout tests: diamond chaining, inversion with CFG preservation, loop and
+dead block), `odin test src/ir` 54 tests with the single pre-existing
+`union_map_key_deep_equal` PAIR failure (identical with a compiler built
+from the branch base), `tools/ssa_fuzz.py --count 300` 0 failures (direct vs
+SSA, both allocators, `ODINC_DEBUG_SSA_VERIFY=1`), `tests/e2e.sh` 1,485
+cases, exit 0. OLS under SSA: this copy runs 1,113 tests with 2 failures
+(`ast_hover_proc_no_type_assert_directive`, `ast_hover_proc_type_assert_directive`)
+that fail identically with the baseline binary - the 1,115/1,115 record was
+a different OLS revision.
+
+**Commits.** `9482f214` layout, `9548cc8d` predecessor-count tie-break,
+`79da6e67` ABI hints.
