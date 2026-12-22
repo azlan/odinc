@@ -1,3 +1,56 @@
+## M8.205 (tentative) - direct backend: arena base after asm, cpuid staging
+
+Two regressions from the M8.201/M8.204 direct-backend rounds, found by the e2e
+cases `asm_named_register_clobbers`, `cpuid_xgetbv` and `ssa_machine_builtins`
+after the merge batch.
+
+### R15 (temp-arena base) clobbered by asm
+
+The temp arena addresses its slots through R15 = rbp - arena_top -
+ARENA_BIAS. A call to an asm template (or an indirect call, which may target
+one) can clobber any register including R15, so the call path already
+re-established it with `lea r15, [rbp - (arena_top + ARENA_BIAS)]` - but that
+lea went through the encoder's arena rebase, which rewrites exactly that
+access onto `[r15 + 0]`: the reload was a self-move, a no-op. With
+`trash :: asm() [#volatile] { mov %r15, 0 }` called mid-procedure, the next
+arena access faulted (r15 = 0, `mov %rax,0x78(%r15)`).
+
+Fix: `reload_arena_base` (encoder.odin) emits the lea raw ([rbp + disp32]),
+never rebased, and is called after asm/indirect calls in the direct emitter.
+The arena stays enabled: the base is re-established immediately after the
+call returns (the epilogue also restores the caller's R15 from [rbp-8]).
+
+### cpuid/xgetbv arguments staged on the stack
+
+Push staging stages one-word GP arguments on the machine stack and pops them
+into their argument registers, leaving `stage_offsets` unset. cpuid/xgetbv
+are lowered after staging and read their arguments back from the staged frame
+slots, so they read `[rbp]` (the saved frame pointer) as leaf/subleaf: cpuid 0
+reported a bogus max leaf, and xgetbv with a garbage ECX #GP-faulted (the
+direct twin of `ssa_machine_builtins` segfaulted).
+
+Fix: `inline_lowered_stub` disables push/simple staging for cpuid/xgetbv, so
+their arguments stay in frame temps.
+
+### Coverage
+
+- encoder unit test `test_reload_arena_base`: the reload encodes raw
+  RBP-relative (`4C 8D BD <disp32>`) while a normal arena access still
+  rebases onto R15.
+- e2e `asm_indirect_call_clobbers_arena`: the same R15 clobber reached
+  through a procedure value (the indirect-call branch of the reload), next to
+  the existing direct-call case.
+
+### Results
+
+- The three cases: before segfault (asm), `cpuid leaf 0 max < 1` exit 1,
+  and direct exit 139 / ssa 42; after all pass (42 / `cpuid_ok` /
+  ssa output identical to direct, exit 42).
+- `tests/e2e.sh` (full): 1,472 cases pass, 0 fail.
+- `odin test src/backend/x64`: 133 pass; `src/ir`: 54 pass; `src/sema`: 57.
+- hello (`fmt.println("hi")`, direct): prints `hi`, 498,032 bytes (unchanged).
+- OLS builds and runs (`ols version dev`, 7,679,968 bytes).
+
 ## M8.204 (tentative) - direct backend: zero fills, failure staging and leaf arguments
 
 Round 4 of the hello-world size work (`fmt.println("hi")`, DEFAULT/direct

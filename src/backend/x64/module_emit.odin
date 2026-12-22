@@ -2676,6 +2676,19 @@ is_stub_runtime_foreign :: proc(pr: ^checked.Procedure) -> bool {
 	return false
 }
 
+// inline_lowered_stub reports whether the call emitter lowers this stub
+// builtin inline after argument staging (see emit_cpuid_call and
+// emit_xgetbv_call). The lowering reads its arguments back from the staged
+// frame slots, so their staging must never use the machine stack or defer
+// the loads into argument registers.
+@(private)
+inline_lowered_stub :: proc(pr: ^checked.Procedure) -> bool {
+	if pr == nil {
+		return false
+	}
+	return pr.name == "__builtin$x86_cpuid" || pr.name == "__builtin$x86_xgetbv"
+}
+
 @(private)
 foreign_symbol_name :: proc(name: string) -> string {
 	if len(name) > 5 && name[:5] == "llvm." {
@@ -2933,6 +2946,11 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		}
 		// Stub-runtime builtins are lowered inline from the staged offsets.
 		if callee_proc.is_foreign && is_stub_runtime_foreign(callee_proc) {
+			push_stage = false
+		}
+		// cpuid/xgetbv are lowered after staging and read their arguments
+		// back from the staged frame slots: they must be staged there.
+		if inline_lowered_stub(callee_proc) {
 			push_stage = false
 		}
 	}
