@@ -3982,8 +3982,9 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	}
 	if !inline_lowered {
 		if is_indirect {
-			mov_r64_m64(e, .R11, .RBP, -i32(target_temp_off))
-			call_r64(e, .R11)
+			// The target register (R11) would only be loaded for this call and
+			// is caller-saved anyway: call through the temp slot directly.
+			call_m64(e, .RBP, -i32(target_temp_off))
 		} else {
 			off = call_rel32(e)
 		}

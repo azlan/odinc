@@ -1078,6 +1078,13 @@ call_r64 :: proc(e: ^Emitter, reg: Reg) {
 	append(&e.code, 0xFF, 0xD0 | (u8(reg) & 0x07))
 }
 
+// call qword [base + disp] (FF /2): the call target is read straight from
+// memory, for a target register that would only be loaded for this call.
+call_m64 :: proc(e: ^Emitter, base: Reg, disp: i32) {
+	peep_cache_clear(e)
+	emit_mem_op(e, 0xFF, Reg(2), base, disp, false)
+}
+
 // jmp rel32; returns the offset of the 32-bit displacement for patching.
 jmp_rel32 :: proc(e: ^Emitter) -> int {
 	peep_cache_clear(e) // control leaves this block for good
