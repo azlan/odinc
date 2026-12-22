@@ -65,9 +65,10 @@ lower_module_destroy :: proc(m: ^Lower_Module) {
 }
 
 // lower_module_proc_release frees procedure `index`'s IR after it has been
-// emitted: a compiler-sized program keeps thousands of lowered functions
-// alive otherwise and the whole-module SSA build runs out of memory. The
-// procedure is never emitted twice, so nothing re-reads it.
+// emitted or when the SSA planner decides it never will be: a compiler-sized
+// program keeps thousands of lowered functions alive otherwise and the
+// whole-module SSA build runs out of memory. The procedure is never emitted
+// twice, so nothing re-reads it.
 lower_module_proc_release :: proc(m: ^Lower_Module, index: int) {
 	if index < 0 || index >= len(m.functions) {
 		return
@@ -91,8 +92,8 @@ lower_module_proc :: proc(m: ^Lower_Module, index: int) -> (fn: ^Function, ok: b
 	case .Failed:
 		return nil, false, m.reasons[index]
 	case .Released:
-		// The IR was freed after the procedure was emitted (it is never
-		// emitted twice).
+		// The IR was freed after the procedure was emitted or declined (it
+		// is never emitted twice).
 		return nil, false, "IR already released"
 	case .Not_Lowered:
 	}

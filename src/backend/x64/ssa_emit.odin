@@ -1,10 +1,12 @@
 package x64
 
 import ir "../../ir"
+import arena "../../arena"
 import types "../../types"
 import checked "../../checked"
 import "core:fmt"
 import "core:os"
+import "core:sys/linux"
 
 // M8.2: per-procedure SSA backend driver.
 //
@@ -40,6 +42,10 @@ SSA_State :: struct {
 	pass_failed: []bool, // the pipeline produced invalid IR (debug verification only)
 	verify_ir:   bool,
 	verify_alloc: bool,
+	// Byte budget for the SSA backend's live arena footprint (0 = no limit):
+	// past it every remaining procedure is emitted by the direct emitter
+	// instead of running the compiler out of memory.
+	mem_budget:  int,
 	emitted:     int,
 	fell_back:   int,
 	vregs:       int,
@@ -69,6 +75,7 @@ ssa_state_init :: proc(m: ^Module_Builder) {
 	m.ssa.proc_state = make([]SSA_Proc_State, len(m.program.procs))
 	m.ssa.optimized = make([]bool, len(m.program.procs))
 	m.ssa.pass_failed = make([]bool, len(m.program.procs))
+	m.ssa.mem_budget = ssa_mem_budget()
 	m.ssa.verify_ir = os.get_env("ODINC_DEBUG_IR_VERIFY", context.temp_allocator) != ""
 	m.ssa.verify_alloc = os.get_env("ODINC_DEBUG_SSA_VERIFY", context.temp_allocator) != ""
 	m.ssa.ready = true
@@ -93,6 +100,38 @@ ssa_state_destroy :: proc(m: ^Module_Builder) {
 ssa_dump_proc :: proc(name: string) -> bool {
 	filter := os.get_env("ODINC_DEBUG_SSA_DUMP_PROC", context.temp_allocator)
 	return filter == "" || contains_substring(name, filter)
+}
+
+// ssa_mem_budget returns the byte budget for the SSA backend's live arena
+// footprint. ODINC_SSA_MEM_BUDGET_MB overrides it; by default, when the process
+// runs under an address-space limit (ulimit -v, a container limit), half of
+// that limit is the budget: the rest of the address space holds the frontend's
+// own data, the temp arena and the runtime. Without a limit there is none.
+@(private)
+ssa_mem_budget :: proc() -> int {
+	if v := os.get_env("ODINC_SSA_MEM_BUDGET_MB", context.temp_allocator); v != "" {
+		mb := 0
+		for c in v {
+			if c < '0' || c > '9' {
+				return 0
+			}
+			mb = mb * 10 + int(c - '0')
+		}
+		return mb * 1024 * 1024
+	}
+	when ODIN_OS == .Linux {
+		lim: linux.RLimit
+		if linux.getrlimit(.AS, &lim) == .NONE && lim.cur > 0 && lim.cur != ~uint(0) {
+			return int(lim.cur / 2)
+		}
+	}
+	return 0
+}
+
+// ssa_mem_used is the live footprint of every arena allocator in the process.
+@(private)
+ssa_mem_used :: proc() -> int {
+	return arena.total_allocated - arena.total_reclaimed
 }
 
 // ssa_function lowers procedure `index` and applies the fixed IR pass pipeline
@@ -159,6 +198,14 @@ ssa_plan :: proc(m: ^Module_Builder) {
 		delete(calls)
 	}
 	for i in 0 ..< n {
+		if m.ssa.mem_budget > 0 && ssa_mem_used() > m.ssa.mem_budget {
+			// Out of the SSA memory budget: the remaining procedures are
+			// emitted by the direct emitter (never planned as SSA).
+			if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
+				fmt.eprintfln("ssa plan: budget exhausted at %s", m.program.procs[i].name)
+			}
+			break
+		}
 		if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
 			fmt.eprintfln("ssa plan: %s", m.program.procs[i].name)
 		}
@@ -247,6 +294,19 @@ ssa_plan :: proc(m: ^Module_Builder) {
 			}
 		}
 	}
+	// The plan keeps only the decision and the call list for procedures the
+	// SSA backend will not emit: they are handled by the direct emitter,
+	// which never reads the IR, and unreachable procedures are not emitted
+	// at all. Release their IR now instead of holding every lowered function
+	// until the build exits, which is what exhausts memory on a
+	// compiler-sized program. Procedures that will be emitted keep theirs
+	// (the emitter releases each after emitting it).
+	for i in 0 ..< n {
+		will_emit := states[i] == .Ok && (i >= len(m.reachable) || m.reachable[i])
+		if !will_emit {
+			ir.lower_module_proc_release(&m.ssa.lower, i)
+		}
+	}
 	m.ssa.proc_state = states
 }
 
@@ -301,6 +361,13 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 		m.ssa.fell_back += 1
 		if debug {
 			fmt.eprintfln("ssa fallback: %s (plan)", m.program.procs[index].name)
+		}
+		return false
+	}
+	if m.ssa.mem_budget > 0 && ssa_mem_used() > m.ssa.mem_budget {
+		m.ssa.fell_back += 1
+		if debug {
+			fmt.eprintfln("ssa fallback: %s (memory budget)", m.program.procs[index].name)
 		}
 		return false
 	}
@@ -361,7 +428,17 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 		// those lines to the procedure.
 		fmt.eprintfln("frame-begin: %s", pd.name)
 	}
+	// The allocator's working set (liveness bitsets, intervals, segments, the
+	// rewritten instruction list) is the SSA backend's largest allocation
+	// pool, and the build arena never reuses memory. Run it under a scoped
+	// child arena and copy its result out: the scope's blocks are returned at
+	// once instead of living until the build exits.
+	sa := arena.scoped_make(context.allocator)
+	context.allocator = arena.scoped_allocator(&sa)
 	alloc := allocate_mir(&mir, mir.outgoing, m.ssa_regalloc, m.ssa.verify_alloc, pd.name)
+	ra_scope_promote(&sa, &mir, &alloc)
+	context.allocator = sa.parent
+	arena.scoped_destroy(&sa)
 	defer m_alloc_destroy(&alloc)
 	if env := os.get_env("ODINC_DEBUG_SSA_DUMP_ALLOC", context.temp_allocator); env != "" && ssa_dump_proc(pd.name) {
 		m_function_dump(&mir, fmt.aprintf("post-alloc %s", pd.name, allocator = context.temp_allocator))

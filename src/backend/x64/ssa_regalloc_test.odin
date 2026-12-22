@@ -2,6 +2,7 @@ package x64
 
 import ir "../../ir"
 import types "../../types"
+import arena "../../arena"
 import "core:testing"
 
 // Allocation is the part of the SSA backend that can be tested without a
@@ -2945,4 +2946,53 @@ test_color_slots_random_spans_never_overlap :: proc(t: ^testing.T) {
 				a, reqs[a].start, reqs[a].end, b, reqs[b].start, reqs[b].end, color[a])
 		}
 	}
+}
+
+// The linear allocator's working set (liveness bitsets, intervals, segments,
+// the rewritten instruction list) is the SSA backend's largest allocation
+// pool, and the build arena never reuses memory. It runs under a scoped child
+// arena whose result is copied out before the scope is destroyed; without
+// that, the whole-module SSA build of a compiler-sized program exhausts
+// memory and the first failed allocation surfaces as a bogus bounds check in
+// ra_build_liveness (M8.202). This pins both halves of the contract: the
+// allocator's output is promoted into the parent, and the scope's memory is
+// accounted as reclaimed when it ends.
+@(test)
+test_linear_alloc_scope_promotes_and_reclaims :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	v := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(v), imm = 5})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(v), b = m_vreg(v)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	parent := arena.make()
+	defer arena.destroy(&parent)
+	old_alloc := context.allocator
+	context.allocator = arena.allocator(&parent)
+	defer context.allocator = old_alloc
+
+	sa := arena.scoped_make(context.allocator)
+	context.allocator = arena.scoped_allocator(&sa)
+	alloc := ra_allocate_linear(&fn, 0)
+	// The allocator's rewritten MIR is the input to encoding, and the
+	// allocation itself is read there too: both must leave the scope.
+	testing.expect(t, arena.scoped_owns(&sa, raw_data(fn.insts)), "the rewrite allocated inside the scope")
+	inst_count, loc_count := len(fn.insts), len(alloc.locs)
+	first_op := fn.insts[0].op
+	ra_scope_promote(&sa, &fn, &alloc)
+	testing.expect(t, !arena.scoped_owns(&sa, raw_data(fn.insts)), "the rewrite was promoted to the parent")
+	testing.expect(t, !arena.scoped_owns(&sa, raw_data(alloc.locs)), "the allocation was promoted to the parent")
+
+	reclaimed := arena.total_reclaimed
+	context.allocator = sa.parent
+	arena.scoped_destroy(&sa)
+	testing.expect(t, arena.total_reclaimed > reclaimed, "the scope's memory was reclaimed")
+
+	// The promoted data is intact after the scope is gone.
+	testing.expect_value(t, len(fn.insts), inst_count)
+	testing.expect_value(t, fn.insts[0].op, first_op)
+	testing.expect_value(t, len(alloc.locs), loc_count)
+	m_alloc_destroy(&alloc)
 }

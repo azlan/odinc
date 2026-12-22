@@ -10707,3 +10707,75 @@ incremental/interface/session cases (backend-gated in the driver) and the
 load-flaky `check_bst_under_150ms` timing gate (162 ms under the sweep's load).
 The two target binaries were also re-run by hand: 5/5 and 10/10 clean after the
 fix against 5/5 hangs each before.
+
+## M8.202 (tentative) The whole-module SSA build no longer runs out of memory
+
+**Summary.** Building the `src/ir` test binary with `-backend:ssa` crashed with
+`Invalid slice indices: 0:815 is out of range 0..<0` in `ra_build_liveness`
+(or a bounds check at a different site, such as `ssa_select` or
+`ra_allocate_linear`, depending on where the allocation failed). It is not a
+liveness shape bug: it is memory exhaustion. `compile_and_link` swaps
+`context.allocator` for a `src/arena` Arena for the whole build, and that arena
+is a one-shot bump allocator whose `Free` is a no-op - every byte the build ever
+requests stays resident until exit. For this program the SSA path requests more
+than 8 GB. When a block `mmap` fails, `make` returns an empty slice (the
+allocator error of `#optional_allocator_error` is not checked) and the first
+index or slice on it traps at an arbitrary later site; `ra_build_liveness`'s
+`use_sets[b*lv.words:][:lv.words]` is just the first place the documented run
+hit it.
+
+**Repro.** `ODIN_ROOT=$HOME/code/Odin ODINC_NO_CACHE=1 ./bin/odinc build src/ir
+-build-mode:test -backend:ssa` under `ulimit -v 8000000` crashes within a
+minute; under `ulimit -v 12582912` it still crashes (8.9 GB RSS), so no small
+tweak to the cap can hide it. The direct backend builds the same program in
+2 s at a 1.06 GB peak.
+
+**Profile.** With the arena's allocation counter instrumented per phase, after
+the frontend (0.9 GB) the planning pass alone allocated 1.9 GB for the 5,453
+procedures of the module (it lowers every procedure to IR and selects each to
+MIR to build the call graph), and emission then added ~1.6 MB per procedure on
+average - dominated by the linear allocator's working set (liveness bit sets,
+intervals, segment chains and the rewritten instruction list), by the IR kept
+alive for procedures that are never emitted, and by the biggest procedures
+(`const_eval_expr` alone lowers to 0.8 GB of IR).
+
+**Fix** (SSA path only; the direct backend is unchanged):
+- `src/arena/arena.odin`: a `Scoped` child arena over a parent allocator.
+  Allocations come from its own mmap blocks and `scoped_destroy` returns them
+  all at once; frees and resizes of memory it does not own are forwarded to the
+  parent unchanged, so pre-existing parent allocations keep their lifetime.
+  The arena also keeps a byte counter (`total_allocated` / `total_reclaimed`).
+- `ra_allocate_linear` runs under a scope (`emit_procedure_ssa`): the allocator's
+  whole working set is reclaimed per procedure instead of living until exit.
+  Its escaping result - the rewritten `M_Function.insts` and every `M_Alloc`
+  slice - is copied into the parent first (`ra_scope_promote`); all of it is
+  plain data, so the copy is sound.
+- `ssa_plan` releases the IR of procedures the SSA backend will never emit
+  (declined, or unreachable): the direct emitter never reads IR, and nothing
+  reads a released procedure again (`lower_module_proc_release`).
+- A memory budget bounds what is left: `ODINC_SSA_MEM_BUDGET_MB` overrides it,
+  and by default, when the process runs under an address-space limit
+  (`ulimit -v`, a container limit), half of that limit is the budget. Past it
+  the planner stops planning and every remaining procedure is emitted by the
+  direct emitter - a mixed module is supported by design - so the compiler
+  degrades in code quality instead of dying. Without a limit there is no
+  budget.
+
+**Evidence.** The repro command now completes under `ulimit -v 8000000` in
+23 s at a 4.0 GB peak RSS. It is codegen-neutral below the budget: the SSA test
+binaries of `src/parser2`, `src/lexer2`, `src/object/elf` and `src/linker` are
+byte-identical to the base compiler's.
+
+**Suites under flock** (`ODIN_ROOT=$HOME/code/Odin ODINC_NO_CACHE=1`,
+`ODINC_BIN` set, `ODIN_TEST_THREADS=2`): `odin test src/backend/x64` 130/130
+(including the new `test_linear_alloc_scope_promotes_and_reclaims`, which pins
+that the allocator's result is promoted out of the scope and that the scope's
+memory is accounted as reclaimed) and `odin test src/ir` 54/54.
+
+**Known remaining.** The SSA-built `src/ir` test binary has a pre-existing
+runtime segfault (in a test that drives `__pkg52$const_eval_expr`) that is a
+separate SSA codegen bug, not this memory crash: it reproduces with the new
+memory changes disabled, and test binaries of `src/ir` built with
+`-backend:ssa` are flaky even when the budget sends everything to the direct
+emitter (the base compiler shows the same 3-of-5 failures). The direct test
+binary passes 54/54 deterministically; fixing SSA codegen is out of scope here.

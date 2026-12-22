@@ -16,8 +16,16 @@ Block :: struct {
 }
 
 Arena :: struct {
-	head: ^Block,
+	head:  ^Block,
+	// Bytes handed out by this arena (accounting only, see total_allocated).
+	total: int,
 }
+
+// Accounting shared by every arena allocator: bytes handed out and bytes
+// returned by destroys. A build arena never reuses memory, so their difference
+// is the footprint live arenas hold, which is what a memory budget must watch.
+total_allocated: int
+total_reclaimed: int
 
 BLOCK_DATA_OFFSET :: ((size_of(Block) + 15) / 16) * 16
 BLOCK_MIN_CAP :: 1 * 1024 * 1024
@@ -30,6 +38,7 @@ destroy :: proc(a: ^Arena) {
 	if a == nil {
 		return
 	}
+	total_reclaimed += a.total
 	b := a.head
 	for b != nil {
 		next := b.next
@@ -37,6 +46,7 @@ destroy :: proc(a: ^Arena) {
 		b = next
 	}
 	a.head = nil
+	a.total = 0
 }
 
 allocator :: proc(a: ^Arena) -> runtime.Allocator {
@@ -48,6 +58,8 @@ arena_alloc :: #force_inline proc(a: ^Arena, size, alignment: int, zero: bool) -
 	if size <= 0 {
 		return nil
 	}
+	a.total += size
+	total_allocated += size
 	_ = zero
 	al := alignment
 	if al < 16 {
@@ -123,6 +135,96 @@ arena_proc :: proc(allocator_data: rawptr, mode: runtime.Allocator_Mode,
 
 		}
 		return ([^]u8)(np)[:size], nil
+	case .Query_Features:
+		set := (^runtime.Allocator_Mode_Set)(old_memory)
+		if set != nil {
+			set^ = {.Alloc, .Alloc_Non_Zeroed, .Free, .Resize, .Resize_Non_Zeroed, .Query_Features}
+		}
+		return nil, nil
+	case .Query_Info:
+		return nil, .Mode_Not_Implemented
+	}
+	return nil, nil
+}
+
+// --- Scoped child arena ---
+//
+// Scoped is a child arena over a parent allocator: allocations come from its
+// own blocks, and scoped_destroy returns every one of them at once. Frees and
+// resizes of memory it does not own are forwarded to the parent unchanged, so
+// memory the parent handed out earlier keeps its own lifetime. It is meant for
+// one bounded phase of work (one procedure's register allocation) whose
+// escaping results are copied out into the parent before the scope ends -
+// anything allocated here and kept past scoped_destroy would dangle.
+Scoped :: struct {
+	own:    Arena,
+	parent: runtime.Allocator,
+}
+
+scoped_make :: proc(parent: runtime.Allocator) -> Scoped {
+	return Scoped{parent = parent}
+}
+
+// scoped_destroy returns all of the child's blocks. Memory allocated through
+// the scope that was already forwarded to the parent is unaffected.
+scoped_destroy :: proc(s: ^Scoped) {
+	destroy(&s.own)
+	s^ = Scoped{}
+}
+
+scoped_allocator :: proc(s: ^Scoped) -> runtime.Allocator {
+	return runtime.Allocator{procedure = scoped_proc, data = rawptr(s)}
+}
+
+// scoped_owns reports whether p was handed out by this scope's own arena. The
+// block list is short (blocks are at least BLOCK_MIN_CAP bytes), so the linear
+// scan is cheap.
+scoped_owns :: proc(s: ^Scoped, p: rawptr) -> bool {
+	if p == nil {
+		return false
+	}
+	addr := uintptr(p)
+	b := s.own.head
+	for b != nil {
+		base := uintptr(b)
+		if addr >= base && addr < base + uintptr(BLOCK_DATA_OFFSET) + uintptr(b.cap) {
+			return true
+		}
+		b = b.next
+	}
+	return false
+}
+
+@(private)
+scoped_proc :: proc(allocator_data: rawptr, mode: runtime.Allocator_Mode,
+                    size, alignment: int,
+                    old_memory: rawptr, old_size: int,
+                    location: runtime.Source_Code_Location = #caller_location) -> ([]byte, runtime.Allocator_Error) #no_bounds_check {
+	s := cast(^Scoped)allocator_data
+	own := runtime.Allocator{procedure = arena_proc, data = rawptr(&s.own)}
+	switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		return own.procedure(own.data, mode, size, alignment, nil, 0, location)
+	case .Free:
+		if scoped_owns(s, old_memory) {
+			return nil, nil
+		}
+		return s.parent.procedure(s.parent.data, mode, size, alignment, old_memory, old_size, location)
+	case .Resize, .Resize_Non_Zeroed:
+		// Growing an array that already lives in the scope stays in the
+		// scope (its final contents are copied out before destroy); growing
+		// one the parent owns must stay in the parent, where its lifetime
+		// rules hold. Resizing from nil starts in the scope: a caller that
+		// needs the result past the scope copies it out.
+		if old_memory == nil || scoped_owns(s, old_memory) {
+			return own.procedure(own.data, mode, size, alignment, old_memory, old_size, location)
+		}
+		return s.parent.procedure(s.parent.data, mode, size, alignment, old_memory, old_size, location)
+	case .Free_All:
+		// Free only the scope's own memory: the parent's allocations were
+		// not made through this scope and must keep their lifetime.
+		destroy(&s.own)
+		return nil, nil
 	case .Query_Features:
 		set := (^runtime.Allocator_Mode_Set)(old_memory)
 		if set != nil {

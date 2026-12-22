@@ -2,6 +2,7 @@ package x64
 
 import ir "../../ir"
 import types "../../types"
+import arena "../../arena"
 import "core:fmt"
 import "core:os"
 import "core:slice"
@@ -198,6 +199,41 @@ m_alloc_destroy :: proc(alloc: ^M_Alloc) {
 	delete(alloc.prov.stores)
 	delete(alloc.prov.reads)
 	alloc^ = M_Alloc{}
+}
+
+// ra_scope_promote_slice copies a slice out of a scoped arena into the
+// arena's parent allocator when the slice lives in the scope; a parent-owned
+// slice is returned unchanged.
+@(private)
+ra_scope_promote_slice :: proc(s: ^arena.Scoped, data: []$T) -> []T {
+	if len(data) == 0 || !arena.scoped_owns(s, raw_data(data)) {
+		return data
+	}
+	out := make([]T, len(data), s.parent)
+	copy(out, data)
+	return out
+}
+
+// ra_scope_promote copies everything allocate_mir returns out of its scoped
+// arena into the parent (the build arena), so the scope can be destroyed while
+// the encoder still reads the allocation. The rewritten instruction list and
+// every M_Alloc slice are plain data, with no pointers back into the scope.
+@(private)
+ra_scope_promote :: proc(s: ^arena.Scoped, fn: ^M_Function, alloc: ^M_Alloc) {
+	if arena.scoped_owns(s, raw_data(fn.insts)) {
+		n := len(fn.insts)
+		p := make([dynamic]M_Instr, n, n, s.parent)
+		copy(p[:], fn.insts[:])
+		fn.insts = p
+	}
+	alloc.slots = ra_scope_promote_slice(s, alloc.slots)
+	alloc.locs = ra_scope_promote_slice(s, alloc.locs)
+	alloc.segs = ra_scope_promote_slice(s, alloc.segs)
+	alloc.seg_head = ra_scope_promote_slice(s, alloc.seg_head)
+	alloc.alloca_off = ra_scope_promote_slice(s, alloc.alloca_off)
+	alloc.prov.defs = ra_scope_promote_slice(s, alloc.prov.defs)
+	alloc.prov.stores = ra_scope_promote_slice(s, alloc.prov.stores)
+	alloc.prov.reads = ra_scope_promote_slice(s, alloc.prov.reads)
 }
 
 // --- Bitsets (block liveness) ---
