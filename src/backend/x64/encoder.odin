@@ -553,6 +553,7 @@ xchg_r64_r64 :: proc(e: ^Emitter, a, b: Reg) {
 	if a == b {
 		return
 	}
+	peep_kill_pair(e, a, b)
 	if a == .RAX || b == .RAX {
 		other := b if a == .RAX else a
 		emit_rex_bits(e, true, false, false, (u8(other) & 0x08) != 0)
@@ -1895,7 +1896,9 @@ mulpd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x59, u
 divpd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x5E, u8(dst), u8(src), false) }
 
 syscall :: proc(e: ^Emitter) {
-	peep_kill_pair(e, .RCX, .R11)
+	// The kernel returns in rax and may write any escaped memory (a read
+	// into a buffer), so nothing may be assumed afterwards.
+	peep_cache_clear(e)
 	append(&e.code, 0x0F, 0x05)
 }
 ret     :: proc(e: ^Emitter) {
