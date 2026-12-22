@@ -103,6 +103,13 @@ output binaries byte-identical before and after.
   instructions under callgrind vs ~7M saved by the smaller copies): bst
   check +5.6% on the minimal gate build, -0.53% at `-o:speed`. Worth
   retrying only if the checker inliner learns to splice the accessor.
+  FOLLOW-UP 2026-12-23: the checker inliner now folds a straight-line
+  if-return chain into one ternary (`if pos == end { return "\n" };
+  return src[pos:end]` -> `pos == end ? "\n" : src[pos:end]`, commit
+  `8f8d8ac`, `src/sema/inline.odin`), so the accessor shape inlines: a
+  20M-call micro-loop builds to 1.587B instructions instead of 2.180B
+  (-27.2%), within 0.4% of the already-inlined single-return control
+  (1.580B). The Token shrink can be retried on top of that.
 - **ast.Expr is 280 bytes, Stmt/Type_Expr 352.** Field reordering (Odin does
   not reorder) would cut the zeroing of each chunk and improve density; the
   structs are consumed by the whole compiler, so this needs its own round.
