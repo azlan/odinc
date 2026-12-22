@@ -109,7 +109,14 @@ output binaries byte-identical before and after.
   `8f8d8ac`, `src/sema/inline.odin`), so the accessor shape inlines: a
   20M-call micro-loop builds to 1.587B instructions instead of 2.180B
   (-27.2%), within 0.4% of the already-inlined single-return control
-  (1.580B). The Token shrink can be retried on top of that.
+  (1.580B). The Token shrink was retried on top of that and REVERTED AGAIN
+  (2026-12-23): the measured `bin/odinc` is built by the ORACLE compiler,
+  whose minimal inliner cannot see odinc's own inliner extension, so the
+  gate build still pays for the derived-text accessor - bst minimal +4.0%,
+  `-o:speed` -0.8% (correctness gates all green: 16.8M token lines
+  byte-identical, hello/bst sha256 identical, lexer2/parser2 unit tests).
+  The inliner extension itself is still a win for code compiled BY odinc
+  (accessor-heavy programs), just not for odinc's own oracle-built binary.
 - **ast.Expr is 280 bytes, Stmt/Type_Expr 352.** Field reordering (Odin does
   not reorder) would cut the zeroing of each chunk and improve density; the
   structs are consumed by the whole compiler, so this needs its own round.
