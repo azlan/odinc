@@ -28423,4 +28423,236 @@ main :: proc() {
 }
 '
 
+# Aggregate copies of every store width over cached 8-byte scalar slots (the
+# invariant of docs/value_cache_merge_soundness.md across 1/2/4/8/16-byte
+# copies).
+build_and_run value_cache_aggregate_sizes 0 '
+package main
+
+Pair :: struct { a: i64, b: i64 }
+S1 :: struct { x: u64, t: [1]u8 }
+S2 :: struct { x: u64, t: [2]u8 }
+S4 :: struct { x: u64, t: [4]u8 }
+S8 :: struct { x: u64, t: [8]u8 }
+S16 :: struct { x: u64, t: [16]u8 }
+
+main :: proc() {
+	p := Pair{1, 2}
+	a := p.a
+	b := p.b
+	p = Pair{3, 4}
+	assert(a == 1 && b == 2 && p.a == 3 && p.b == 4)
+
+	s1 := S1{0x1111, {1}}
+	x1 := s1.x
+	s1 = S1{0x2222, {2}}
+	assert(x1 == 0x1111 && s1.x == 0x2222)
+
+	s2 := S2{0x1111, {1, 2}}
+	x2 := s2.x
+	s2 = S2{0x2222, {3, 4}}
+	assert(x2 == 0x1111 && s2.x == 0x2222)
+
+	s4 := S4{0x1111, {1, 2, 3, 4}}
+	x4 := s4.x
+	s4 = S4{0x2222, {5, 6, 7, 8}}
+	assert(x4 == 0x1111 && s4.x == 0x2222)
+
+	s8 := S8{0x1111, {1, 2, 3, 4, 5, 6, 7, 8}}
+	x8 := s8.x
+	s8 = S8{0x2222, {9, 10, 11, 12, 13, 14, 15, 16}}
+	assert(x8 == 0x1111 && s8.x == 0x2222)
+
+	s16 := S16{0x1111, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}}
+	x16 := s16.x
+	s16 = S16{0x2222, {17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}}
+	assert(x16 == 0x1111 && s16.x == 0x2222)
+}
+'
+build_and_run_ssa value_cache_aggregate_sizes 0 '
+package main
+
+Pair :: struct { a: i64, b: i64 }
+S1 :: struct { x: u64, t: [1]u8 }
+S2 :: struct { x: u64, t: [2]u8 }
+S4 :: struct { x: u64, t: [4]u8 }
+S8 :: struct { x: u64, t: [8]u8 }
+S16 :: struct { x: u64, t: [16]u8 }
+
+main :: proc() {
+	p := Pair{1, 2}
+	a := p.a
+	b := p.b
+	p = Pair{3, 4}
+	assert(a == 1 && b == 2 && p.a == 3 && p.b == 4)
+
+	s1 := S1{0x1111, {1}}
+	x1 := s1.x
+	s1 = S1{0x2222, {2}}
+	assert(x1 == 0x1111 && s1.x == 0x2222)
+
+	s2 := S2{0x1111, {1, 2}}
+	x2 := s2.x
+	s2 = S2{0x2222, {3, 4}}
+	assert(x2 == 0x1111 && s2.x == 0x2222)
+
+	s4 := S4{0x1111, {1, 2, 3, 4}}
+	x4 := s4.x
+	s4 = S4{0x2222, {5, 6, 7, 8}}
+	assert(x4 == 0x1111 && s4.x == 0x2222)
+
+	s8 := S8{0x1111, {1, 2, 3, 4, 5, 6, 7, 8}}
+	x8 := s8.x
+	s8 = S8{0x2222, {9, 10, 11, 12, 13, 14, 15, 16}}
+	assert(x8 == 0x1111 && s8.x == 0x2222)
+
+	s16 := S16{0x1111, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}}
+	x16 := s16.x
+	s16 = S16{0x2222, {17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}}
+	assert(x16 == 0x1111 && s16.x == 0x2222)
+}
+'
+
+# Overlapping views of the same storage: union members of 8/4/1 bytes over a
+# cached 8-byte view, a bit-field read-modify-write, constant byte writes inside
+# a cached word, a replaced slice header, map mutation and #soa columns.
+build_and_run overlapping_view_writes 0 '
+package main
+
+Flags :: bit_field u32 {
+	a: u8 | 4,
+	b: u8 | 4,
+}
+
+U :: union {
+	u64,
+	u32,
+	u8,
+}
+
+V :: struct {
+	id:   i64,
+	flag: u8,
+}
+
+main :: proc() {
+	u := U(u64(5))
+	x := u.(u64)
+	assert(x == 5)
+	u = U(u32(3))
+	assert(u.(u32) == 3)
+	u = U(u8(9))
+	assert(u.(u8) == 9)
+
+	f := Flags{a = 1, b = 2}
+	v := transmute(u32)f
+	f.a = 7
+	assert(transmute(u32)f == (v & ~u32(0xF)) | 7)
+
+	arr: [16]u8
+	arr[0] = 1
+	arr[1] = 2
+	arr[2] = 3
+	arr[3] = 4
+	w := (^u64)(&arr[0])^
+	arr[3] = 9
+	assert(w == 0x04030201)
+	assert((^u64)(&arr[0])^ == 0x09030201)
+
+	a := []int{1, 2, 3}
+	b := []int{4, 5}
+	l := len(a)
+	a = b
+	assert(l == 3 && len(a) == 2)
+
+	m := make(map[int]int)
+	defer delete(m)
+	m[1] = 10
+	m[2] = 20
+	v1 := m[1]
+	m[1] = 11
+	m[3] = 30
+	assert(v1 == 10 && m[1] == 11 && m[2] == 20 && m[3] == 30)
+
+	soa := make(#soa[]V, 2)
+	defer delete(soa)
+	soa[0] = V{id = 100, flag = 1}
+	i0 := soa[0].id
+	f0 := soa[0].flag
+	e0 := soa[0]
+	soa[0] = V{id = 200, flag = 2}
+	assert(i0 == 100 && f0 == 1 && e0.id == 100 && e0.flag == 1)
+	assert(soa[0].id == 200 && soa[0].flag == 2)
+}
+'
+build_and_run_ssa overlapping_view_writes 0 '
+package main
+
+Flags :: bit_field u32 {
+	a: u8 | 4,
+	b: u8 | 4,
+}
+
+U :: union {
+	u64,
+	u32,
+	u8,
+}
+
+V :: struct {
+	id:   i64,
+	flag: u8,
+}
+
+main :: proc() {
+	u := U(u64(5))
+	x := u.(u64)
+	assert(x == 5)
+	u = U(u32(3))
+	assert(u.(u32) == 3)
+	u = U(u8(9))
+	assert(u.(u8) == 9)
+
+	f := Flags{a = 1, b = 2}
+	v := transmute(u32)f
+	f.a = 7
+	assert(transmute(u32)f == (v & ~u32(0xF)) | 7)
+
+	arr: [16]u8
+	arr[0] = 1
+	arr[1] = 2
+	arr[2] = 3
+	arr[3] = 4
+	w := (^u64)(&arr[0])^
+	arr[3] = 9
+	assert(w == 0x04030201)
+	assert((^u64)(&arr[0])^ == 0x09030201)
+
+	a := []int{1, 2, 3}
+	b := []int{4, 5}
+	l := len(a)
+	a = b
+	assert(l == 3 && len(a) == 2)
+
+	m := make(map[int]int)
+	defer delete(m)
+	m[1] = 10
+	m[2] = 20
+	v1 := m[1]
+	m[1] = 11
+	m[3] = 30
+	assert(v1 == 10 && m[1] == 11 && m[2] == 20 && m[3] == 30)
+
+	soa := make(#soa[]V, 2)
+	defer delete(soa)
+	soa[0] = V{id = 100, flag = 1}
+	i0 := soa[0].id
+	f0 := soa[0].flag
+	e0 := soa[0]
+	soa[0] = V{id = 200, flag = 2}
+	assert(i0 == 100 && f0 == 1 && e0.id == 100 && e0.flag == 1)
+	assert(soa[0].id == 200 && soa[0].flag == 2)
+}
+'
+
 flush_e2e_jobs
