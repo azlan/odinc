@@ -545,6 +545,7 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 
 		// Replay the cached bytes and re-base every recorded offset.
 		if stats != nil { stats.procs_replayed += 1 }
+		lens := emit_lens(m)
 		offsets[i] = len(m.e.code)
 		delta := offsets[i] - rr.start
 		if !cache.helpers_empty {
@@ -599,7 +600,6 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 		for fix in cache.rodata_proc_fixups[rr.rodata_proc_fixups.lo:rr.rodata_proc_fixups.hi] {
 			append(&m.rodata_proc_fixups, Rodata_Proc_Fixup{reloc_index = reloc_new_base + (fix.reloc_index - rr.relocations.lo), callee = fix.callee})
 		}
-		st_new_lo := len(m.static_temp_fixups)
 		{
 			// Static literal slots moved with this procedure's data span:
 			// rebase every reference before the span is appended.
@@ -616,13 +616,13 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 		append(&m.rodata, ..cache.rodata[rr.rodata.lo:rr.rodata.hi])
 		append(&m.data, ..cache.data[rr.data.lo:rr.data.hi])
 		if capture != nil {
-			// Store the live range: the next replay uses start to re-base this
-			// procedure's fixups against its new position.
-			live := rr
-			live.start = offsets[i]
-			live.end = offsets[i] + (rr.end - rr.start)
-			live.static_temp_fixups = Span{lo = st_new_lo, hi = len(m.static_temp_fixups)}
-			capture.proc_ranges[i] = live
+			// Store the live range: every span is rebuilt from the array
+			// lengths around this procedure's appends. Copying the cached
+			// spans is only valid while every earlier procedure contributed
+			// the same counts as before; a re-emitted procedure can change
+			// them, and the copied span would then index another procedure's
+			// fixups (or past the end of the array).
+			capture.proc_ranges[i] = emit_range(offsets[i], len(m.e.code), lens, emit_lens(m))
 		}
 	}
 
