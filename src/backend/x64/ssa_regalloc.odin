@@ -1994,6 +1994,15 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 			panic("SSA machine verification failed after rewrite")
 		}
 	}
+	// M8.225: order blocks for fallthrough now that every operand is
+	// physical, so allocation decisions above are those of the unreordered
+	// code, then let the peepholes clean up the newly adjacent branches.
+	if os.get_env("ODINC_DEBUG_SSA_LAYOUT", context.temp_allocator) != "none" {
+		lr := m_layout_blocks(fn)
+		if os.get_env("ODINC_DEBUG_LAYOUT", context.temp_allocator) != "" {
+			fmt.eprintfln("layout: blocks=%d jumps %d -> %d (added %d)", lr.blocks, lr.jumps_before, lr.jumps_after, lr.added)
+		}
+	}
 	ra_peepholes(fn, &alloc, fn.tt)
 	return alloc
 }

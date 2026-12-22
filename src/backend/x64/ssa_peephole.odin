@@ -186,9 +186,13 @@ ra_peephole_cmp_jcc :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 			i += 2
 			continue
 		}
-		if inst.op == .Test && pending_valid && i + 1 < len(fn.insts) && fn.insts[i + 1].op == .Jcc && fn.insts[i + 1].op2 == u8(ir.Cmp_Pred.Ne) && inst.a.kind == .GP && Reg(inst.a.id) == pending_dst {
+		if inst.op == .Test && pending_valid && i + 1 < len(fn.insts) && fn.insts[i + 1].op == .Jcc && (fn.insts[i + 1].op2 == u8(ir.Cmp_Pred.Ne) || fn.insts[i + 1].op2 == u8(ir.Cmp_Pred.Eq)) && inst.a.kind == .GP && Reg(inst.a.id) == pending_dst {
+			// The branch tests the materialized boolean for zero (Jcc Ne) or
+			// against zero (Jcc Eq); both reduce to the compare's own
+			// condition (inverted for Eq). M8.225: layout may invert the
+			// branch, so both forms must match.
 			remove[i] = true
-			fn.insts[i + 1].op2 = u8(pending_pred)
+			fn.insts[i + 1].op2 = u8(pending_pred) if fn.insts[i + 1].op2 == u8(ir.Cmp_Pred.Ne) else u8(invert_pred(pending_pred))
 			alloc.peeps += 1
 			pending_valid = false
 			i += 2
