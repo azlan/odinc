@@ -239,6 +239,68 @@ Evidence:
   output (modulo heap addresses and map iteration order).
 - Full `tests/e2e.sh`: 1469 cases, 0 failures.
 - OLS binary runs (`ols version` -> `ols version dev`).
+## M8.196 (tentative) - inliner template copies: #force_inline bodies stay compact
+
+Baseline in this worktree (main 33dbde0, `ODINC_NO_CACHE=1`): hello
+(`fmt.println("hi")`) executable 1,188,192 bytes (text 698,655 / rodata 27,473
+/ data 457,472), 405 procedures. The reference compiler builds the same
+program at 443,768 bytes, with 544 function symbols totalling 266,666 text
+bytes - fewer bytes per procedure, not fewer features: the reachable surface
+(procedure sets per package) is essentially the same.
+
+### Finding: force-inlined callees inflate their own out-of-line copies
+
+A `#force_inline` procedure is a template: its callers paste its body. The
+inliner also spliced every force-inline callee into the template's *own*
+out-of-line copy - the copy that exists for call sites the inliner did not
+splice (the body is over the node cap) and for address-taking. The copies
+therefore carried a full recursive expansion of their helper chain, while
+the helpers were emitted separately anyway.
+
+hello's `strconv._ftoa_fast` (three monomorphizations, f16/f32/f64) was
+21,236 / 20,758 / 20,747 bytes; the reference's equivalents are 2,217 /
+2,219 / 2,661. `_shortest_decimal`, `_to_decimal_precision`, `_scale`,
+`_to_decimal_fixed` and `_format_precision` were all inlined into each copy
+*and* emitted on their own.
+
+### Fix
+
+`Inline_State.no_stmt_splice`: while the caller is itself `#force_inline`,
+force-inline statement splicing is skipped (`src/sema/inline.odin`). The
+callees are still spliced where the template expands into ordinary code.
+Expression inlining (shape 1) is unchanged.
+
+Measured with the attribution report:
+
+| | before | after |
+|---|---|---|
+| hello text | 698,655 | 665,600 |
+| hello executable | 1,188,192 | 1,155,424 (-32,768, -2.8%) |
+| `_ftoa_fast` copies | 21,236 / 20,758 / 20,747 | 7,680 / 7,662 / 7,654 |
+| emitted procedures | 405 | 414 (`_format_precision` etc. now keep their own copy) |
+| OLS, `-no-bounds-check -o:speed` | 10,960,688 | 10,534,704 (-425,984, -3.9%) |
+
+Variants measured and rejected: `INLINE_FORCE_MAX_NODES` 200 -> 100/60/30
+made no difference once the template rule is in (the cap does not bind);
+blocking only multi-return splices was worse (hello 1,171,808); disabling
+force-inline splicing entirely was worse (hello 1,192,288 - small helpers
+are cheaper inlined than called).
+
+### Other leads investigated and closed
+
+- Dead procedures: a call/address-reference closure over the final image
+  leaves ~37 procedures (~31 KB) unreferenced, but they are exported
+  compiler-rt entry points (`__floattidf`, `__udivmod128_wide`, ...) seeded
+  as roots by design; the reference keeps them too (`__floattidf` 732 B).
+- bss: the data image is 83% zero bytes, but the longest zero run is 2,734
+  bytes and only one 4 KB page is entirely zero, so page-granular NOBITS
+  splitting would save ~4 KB. Rejected.
+- Per-procedure size is the remaining factor: hello's procedures average
+  1,638 bytes vs the reference's 490. The SSA backend (register allocation)
+  only reaches 1,054,304 for the whole executable, so stacking-frame traffic
+  alone does not explain the gap; the direct emitter's frame-temp traffic
+  (1,918 of `_ftoa_fast`'s 4,032 instructions are `mov` between a frame slot
+  and a register) remains the dominant term and is tracked separately.
 
 ### Suites
 
@@ -330,3 +392,6 @@ procedure; the SSA backend keeps its own rel32 encoder.
   concurrent suite, 124 ms on the final run, 103-120 ms idle.
 - The OLS binary is byte-identical between a cached and an uncached build
   (10,682,160 B).
+- `odin test src/ir` (with `ODINC_BIN`): pass.
+- `tests/e2e.sh` (full): 1,469 cases, 0 failures.
+- hello prints `hi`; OLS built with the changed compiler runs.

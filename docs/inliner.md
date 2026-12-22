@@ -30,6 +30,15 @@ Two shapes, both at the checked-tree level:
    - `return` becomes an assignment to a result temporary followed by a
      labeled `break` out of a wrapping block (the label contains `$`, which
      cannot appear in a user identifier).
+   - a `#force_inline` caller is a template, not a final body: its own
+     out-of-line copy (emitted for calls the inliner did not splice and for
+     address-taking) does not splice further force-inline callees
+     (`Inline_State.no_stmt_splice`). The callees are still spliced where
+     the template expands into ordinary code. This keeps e.g. the three
+     `_ftoa_fast` copies from each carrying every inlined `strconv` helper:
+     hello's `_ftoa_fast` copies dropped from 21236/20758/20747 to
+     7680/7662/7654 bytes, its text from 698655 to 665600, and OLS
+     (speed build) by 425984 bytes.
 
 ## What is never inlined
 
