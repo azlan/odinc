@@ -420,9 +420,8 @@ Enum_Info :: struct {
 	members: [dynamic]Enum_Member_Info,
 }
 
-// The enum-info caches below are per-thread: body checking runs on a
-// worker pool (see parallel.odin), and each worker needs its own cache
-// over the (shared, read-only) enum list.
+// The enum-info caches below are per-thread: each thread needs its own
+// cache over the (shared, read-only) enum list.
 @(private)
 @thread_local last_enum_info_list: ^[dynamic]Enum_Info
 @(private)
@@ -635,8 +634,8 @@ Nested_Override :: struct {
 // resolved. Type resolution has no Const_Env parameter, but nested constants
 // inside generic procedures still need one: helpers that build a throwaway
 // environment seed it from here (see seed_const_env).
-// Per-thread like the enum caches: parallel body-check workers each run
-// constant evaluations against their own cloned environment.
+// Per-thread like the enum caches: constant evaluations on different
+// threads must not share one active environment.
 @(private)
 @thread_local active_const_env: ^Const_Env
 
@@ -665,13 +664,6 @@ Const_Memo_Entry :: struct {
 
 @(private)
 @thread_local const_memo: map[Const_Memo_Key]Const_Memo_Entry
-
-// Bumped at every Const_Entry state write. The parallel body checker
-// (parallel.odin) snapshots this instead of scanning all entries after
-// each speculative body: any state transition during a body (a constant
-// resolution) makes the body order-dependent.
-@(private)
-@thread_local const_state_epoch: u64
 
 // AST file of the check currently running (or of the incremental session).
 // Type resolution can ask for a constant environment without being inside a
@@ -8418,7 +8410,6 @@ diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
 			named_fb2 := types.find_named(env.tt, e.left.name)
 			if named_fb2 == types.INVALID && env.tt.aliases != nil {
 				if aid_fb2, aok_fb2 := env.tt.aliases[e.left.name]; aok_fb2 {
-					par_read_note(.Alias, e.left.name, i64(aid_fb2), true)
 					named_fb2 = types.ID(aid_fb2)
 				}
 			}
@@ -9703,7 +9694,6 @@ try_lower_slice_const :: proc(env: ^Const_Env, entry: ^Const_Entry) -> bool {
 		// resolvable with its type; the use site re-checks the literal.
 		entry.value = Const_Value{type = slice_t}
 		entry.state = .Resolved
-		const_state_epoch += 1
 		return true
 	}
 	elem_t: types.ID
@@ -9747,7 +9737,6 @@ try_lower_slice_const :: proc(env: ^Const_Env, entry: ^Const_Entry) -> bool {
 	})
 	entry.value = Const_Value{type = slice_t, int_value = u64(slice_gi)}
 	entry.state = .Resolved
-	const_state_epoch += 1
 	return true
 }
 
@@ -10070,7 +10059,6 @@ const_alias_target :: proc(tt: ^types.Table, name: string) -> (string, bool) {
 
 resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 	entry := &env.entries[index]
-	par_read_note(.Const_Entry, entry.decl.name, i64(entry.state), true, {index, 0})
 	saved_nd_retry := len(env.diags.items)
 	is_retry := false
 	switch entry.state {
@@ -10082,7 +10070,6 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 		}
 		entry.fail_count += 1
 		entry.state = .Unresolved
-		const_state_epoch += 1
 		is_retry = true
 	case .Evaluating:
 		diag.add(env.diags, entry.decl.name_pos, "constant '%s' depends on itself", entry.decl.name)
@@ -10090,7 +10077,6 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 	case .Unresolved:
 	}
 	entry.state = .Evaluating
-	const_state_epoch += 1
 	// A constant that names a procedure/template has no value of its own; the
 	// AST path re-checks its expression. A package served from its interface
 	// has no AST, so the interface carries the target name and the alias is
@@ -10100,13 +10086,11 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 			if pi := find_proc_or_runtime(env.program, target, env.tt); pi >= 0 {
 				entry.value = Const_Value{type = proc_type_id_for_checked_proc(env.tt, &env.program.procs[pi]), int_value = u64(pi)}
 				entry.state = .Resolved
-				const_state_epoch += 1
 				return true
 			}
 			// The target is not in this program (yet): stay unresolved so a
 			// later attempt can resolve it, and never guess another procedure.
 			entry.state = .Unresolved
-			const_state_epoch += 1
 			return false
 		}
 	}
@@ -10114,7 +10098,6 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 		if gi := find_global(env.program, entry.decl.expr.left.name); gi >= 0 {
 			entry.value = Const_Value{type = types.add_pointer(env.tt, env.program.globals[gi].type), int_value = u64(gi)}
 			entry.state = .Resolved
-			const_state_epoch += 1
 			return true
 		}
 	}
@@ -10138,7 +10121,6 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 			resize(&env.diags.items, saved_nd_retry)
 		}
 		entry.state = .Failed
-		const_state_epoch += 1
 		return false
 	}
 	if declared_tid != types.INVALID && declared_tid != val.type {
@@ -10147,7 +10129,6 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 
 	entry.value = val
 	entry.state = .Resolved
-	const_state_epoch += 1
 	if types.is_integer(env.tt, val.type) {
 		if env.tt.array_len_consts == nil {
 			env.tt.array_len_consts = make(map[string]int)
@@ -31476,7 +31457,6 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 			enum_id := find_enum_by_name(&c.program.types, c.enums, e.left.name)
 			if enum_id == types.INVALID && c.program.types.aliases != nil {
 				if alias_id_f, alias_ok_f := c.program.types.aliases[e.left.name]; alias_ok_f && types.is_enum(&c.program.types, types.ID(alias_id_f)) {
-					par_read_note(.Alias, e.left.name, i64(alias_id_f), true)
 					enum_id = types.ID(alias_id_f)
 				}
 			}
@@ -40862,7 +40842,6 @@ force_local_const_entry :: proc(c: ^Checker, name: string, pos: int) -> bool {
 		// The value is per-instantiation: do not cache it across
 		// instantiations with different substitutions.
 		c.const_env.entries[ei].state = .Unresolved
-		const_state_epoch += 1
 		c.const_env.entries[ei].value = {}
 	}
 	if !ok {
@@ -50271,7 +50250,6 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 			if v_ic, ok_ic := iface_consts[entry_ic.decl.name]; ok_ic {
 				entry_ic.state = .Resolved
-				const_state_epoch += 1
 				entry_ic.value = const_value_from_interface(&const_env, v_ic)
 			}
 		}
@@ -52643,22 +52621,6 @@ types.add_alias(&program.types, cd.name, tid)
 	if !resolve_atomic_attrs(file, &const_env, &program, proc_index_of_apd[:]) {
 		valid = false
 	}
-	// Speculative parallel check of independent bodies on cloned checker
-	// state (see parallel.odin); accepted results merge in the loop below
-	// at their exact serial queue positions.
-	par_results := par_check_bodies(file, &program, &const_env, &enum_infos, &templates, &instantiations, &proc_groups, &deferred_nested_sigs, proc_index_of_apd[:], iface_apd, ast_needed, &c, reach.ast_of_proc, session_out != nil, skip_imported_bodies, validated_stdlib)
-	par_merged := 0
-	par_journal_merged := 0
-	par_debug := os.get_env("ODINC_DEBUG_PAR_CHECK", context.temp_allocator) == "1"
-	par_max_apd := -1
-	if os.get_env("ODINC_DEBUG_PAR_MAX_APD", context.temp_allocator) != "" {
-		par_max_apd = 0
-		for ch in os.get_env("ODINC_DEBUG_PAR_MAX_APD", context.temp_allocator) {
-			if ch >= '0' && ch <= '9' {
-				par_max_apd = par_max_apd * 10 + int(ch - '0')
-			}
-		}
-	}
 	for len(reach.queue) > 0 {
 		i := reach.queue[len(reach.queue) - 1]
 		resize(&reach.queue, len(reach.queue) - 1)
@@ -52682,52 +52644,6 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		if skip_imported_bodies && apd.is_stdlib && apd.deferred_kind == .None {
 			if validated_stdlib == nil || validated_stdlib[apd.name] {
-				continue
-			}
-		}
-		if par_results != nil && par_results[i].done && (par_max_apd < 0 || i < par_max_apd) {
-			res_par := &par_results[i]
-			merge_this := true
-			if res_par.has_diff {
-				// Journaled body: every table the merge does not replay must
-				// still match the snapshot census, so all reads of it are
-				// fresh; then replay the write set through the real mutation
-				// functions at this exact serial position and merge the
-				// remapped checked procedure.
-				census_ok := par_census_stable(&c) && os.get_env("ODINC_DEBUG_PAR_NO_JOURNAL_MERGE", context.temp_allocator) != "1"
-				if census_ok && par_merge_replay(&c, res_par, par_debug) {
-					par_journal_merged += 1
-					if par_debug {
-						fmt.eprintfln("parmerge ok %s infos=%d procs=%d insts=%d maps=%d reads=%d ext=%d", apd.name, len(res_par.diff.new_infos), len(res_par.diff.new_procs), len(res_par.diff.new_insts), len(res_par.diff.map_changes), len(res_par.reads), len(res_par.diff.proc_exts))
-					}
-				} else {
-					merge_this = false
-					if par_debug {
-						fmt.eprintfln("parmerge reject %s (census %v reason %s)", apd.name, census_ok, par_merge_reason)
-					}
-				}
-			}
-			if merge_this {
-				// Accepted body: merge its checked procedure, diagnostics
-				// and reach discoveries exactly where serial checking
-				// would place them.
-				par_merged += 1
-				program.procs[proc_index_of_apd[i]] = res_par.cproc
-				for d_par in res_par.diags {
-					append_fast(&diags.items, d_par)
-				}
-				if !res_par.ok {
-					valid = false
-				}
-				if checked_stdlib_out != nil && apd.is_stdlib {
-					append(checked_stdlib_out, apd.name)
-				}
-				for ai_par in res_par.discoveries {
-					if ai_par >= 0 && ai_par < len(reach.needed) && !reach.needed[ai_par] {
-						reach.needed[ai_par] = true
-						append_fast(&reach.queue, ai_par)
-					}
-				}
 				continue
 			}
 		}
@@ -52802,10 +52718,6 @@ types.add_alias(&program.types, cd.name, tid)
 			reach_collect_stmts(program.procs[proc_index_of_apd[i]].stmts[:], &reach)
 		}
 	}
-	if par_results != nil && par_debug {
-		fmt.eprintfln("parcheck: merged %d bodies (%d by journal)", par_merged, par_journal_merged)
-	}
-	par_free_results(par_results)
 	delete(reach.queue)
 	delete(reach.needed)
 	delete(reach.ast_of_proc)
@@ -53358,7 +53270,6 @@ apply_session_const_edits :: proc(s: ^Session, new_consts: []ast.Const_Decl, aff
 	for idx in affected {
 		entry := &s.const_env.entries[idx]
 		entry.state = .Unresolved
-		const_state_epoch += 1
 		entry.value = {}
 		entry.fail_count = 0
 		entry.when_checked = false
