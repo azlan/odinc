@@ -27571,6 +27571,73 @@ decl_has_dollar_param :: proc(decl: ^ast.Proc, name: string) -> bool {
 	return false
 }
 
+// poly_name_is_own reports whether a procedure declares the polymorphic
+// parameter itself (`$T` in its own signature). A nested procedure's own
+// `$T` shadows an enclosing procedure's `$T` of the same name, so an
+// enclosing substitution must never be used to resolve it. A bare `T`
+// reference to an enclosing parameter is not a declaration: the parser
+// rewrites it to the same Polymorphic node but leaves poly_ident_pos 0.
+@(private)
+poly_name_is_own :: proc(decl: ^ast.Proc, name: string) -> bool {
+	if decl == nil || name == "" {
+		return false
+	}
+	for &p in decl.params {
+		if len(p.name) == len(name) + 1 && p.name[0] == '$' && p.name[1:] == name {
+			return true
+		}
+		if type_expr_declares_poly(p.type_expr, name) {
+			return true
+		}
+	}
+	for &rp in decl.returns {
+		if type_expr_declares_poly(rp.type_expr, name) {
+			return true
+		}
+	}
+	return type_expr_declares_poly(decl.return_type, name)
+}
+
+@(private)
+type_expr_declares_poly :: proc(te: ^ast.Type_Expr, name: string) -> bool {
+	if te == nil {
+		return false
+	}
+	if te.poly_ident_pos != 0 {
+		if te.kind == .Polymorphic && te.name == name {
+			return true
+		}
+		if len(te.array_len_name) > 1 && te.array_len_name[0] == '$' && te.array_len_name[1:] == name {
+			return true
+		}
+		if len(te.bitset_underlying) > 1 && te.bitset_underlying[0] == '$' && te.bitset_underlying[1:] == name {
+			return true
+		}
+	}
+	if te.elem != nil && type_expr_declares_poly(te.elem, name) { return true }
+	if te.key_elem != nil && type_expr_declares_poly(te.key_elem, name) { return true }
+	if te.anon_bit_backing != nil && type_expr_declares_poly(te.anon_bit_backing, name) { return true }
+	if te.bitset_underlying_te != nil && type_expr_declares_poly(te.bitset_underlying_te, name) { return true }
+	if te.array_index_type != nil && type_expr_declares_poly(te.array_index_type, name) { return true }
+	if te.when_else != nil && type_expr_declares_poly(te.when_else, name) { return true }
+	for ta in te.type_args {
+		if type_expr_declares_poly(ta, name) { return true }
+	}
+	for &f in te.anon_fields {
+		if type_expr_declares_poly(f.type_expr, name) { return true }
+	}
+	for tv in te.anon_variants {
+		if type_expr_declares_poly(tv, name) { return true }
+	}
+	for &pp in te.proc_params {
+		if type_expr_declares_poly(pp.type_expr, name) { return true }
+	}
+	for &pr in te.proc_returns {
+		if type_expr_declares_poly(pr.type_expr, name) { return true }
+	}
+	return false
+}
+
 @(private)
 type_contains_const_ptr :: proc(tt: ^types.Table, tid: types.ID, depth: int) -> bool {
 	if depth > 16 {
@@ -29228,6 +29295,16 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				defer delete(int_bounds_v)
 				for pn_v, pi_v in tmpl_v.poly_names {
 					if decl_has_dollar_param(tmpl_v.decl, pn_v) {
+						partial_v = true
+						continue
+					}
+					if poly_name_is_own(tmpl_v.decl, pn_v) && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, c.expected_type)) != .Procedure {
+						// The nested procedure declares `$T` itself; an
+						// enclosing `T` is shadowed, so stay partial and let
+						// the call site infer it. A value adapted to an
+						// expected procedure type keeps the enclosing binding
+						// as a fallback for signatures the adaptation cannot
+						// fully infer (e.g. variadic poly params).
 						partial_v = true
 						continue
 					}
