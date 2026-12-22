@@ -20799,6 +20799,12 @@ fi
 # code (map hashing/equality, type info) still replays every procedure: the
 # entry key is the source layout, and a program with no changed procedure is
 # reused whole - helper layout included - as long as the module validates.
+# Interface pruning is disabled for these builds: a pruned build lays the
+# program out differently by design, so it is not the "full build" reference
+# this case compares the replayed module against.
+ep_build_no_prune() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_CACHE=all,-build_iface "$ODIN_BIN" "$@"
+}
 cat > "$EP_DIR/helpers.odin" <<'EOF'
 package main
 
@@ -20814,17 +20820,17 @@ main :: proc() -> int {
 	return len(table) + table["a"] + helper(0) - 1
 }
 EOF
-if ep_build build "$EP_DIR/helpers.odin" -o "$EP_DIR/helpers" >"$TMP/ep5b0.out" 2>"$TMP/ep5b0.err"; then
+if ep_build_no_prune build "$EP_DIR/helpers.odin" -o "$EP_DIR/helpers" >"$TMP/ep5b0.out" 2>"$TMP/ep5b0.err"; then
 	# The image cache would serve this comment edit by code identity before
 	# the emission replay runs; clear it so the replay layer is exercised.
 	rm -f "$EP_CACHE"/*.bin "$EP_CACHE"/*.man
 	printf '\n// comment only\n' >> "$EP_DIR/helpers.odin"
-	if ODINC_DEBUG_EMIT_REPLAY=1 ep_build build -show-timings "$EP_DIR/helpers.odin" -o "$EP_DIR/helpers" >"$TMP/ep5b.out" 2>"$TMP/ep5b.err" &&
+	if ODINC_DEBUG_EMIT_REPLAY=1 ep_build_no_prune build -show-timings "$EP_DIR/helpers.odin" -o "$EP_DIR/helpers" >"$TMP/ep5b.out" 2>"$TMP/ep5b.err" &&
 	   ep_run_exit "$EP_DIR/helpers" 3 &&
 	   grep -qE "emit replay \([0-9]+ replayed, 0 emitted\)" "$TMP/ep5b.err"; then
 		mkdir -p "$EP_DIR/alt3"
 		cp "$EP_DIR/helpers.odin" "$EP_DIR/alt3/helpers.odin"
-		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$EP_DIR/alt3/helpers.odin" -o "$EP_DIR/helpers_full" >/dev/null 2>&1
+		ep_build_no_prune build "$EP_DIR/alt3/helpers.odin" -o "$EP_DIR/helpers_full" >/dev/null 2>&1
 		if cmp -s "$EP_DIR/helpers" "$EP_DIR/helpers_full"; then
 			echo "ok   emit_replay_comment_edit_replays_all"
 			pass=$((pass + 1))
@@ -21049,6 +21055,78 @@ if (( im_ok == 1 )); then
 else
 	echo "FAIL iface_names_not_incomplete: a builtin/conversion name must not retry" >&2
 	cat "$TMP/im_names.err" >&2
+	fail=$((fail + 1))
+fi
+
+# A string blob is interned module-wide: the first procedure that uses a
+# literal owns its rodata bytes, and later procedures reference that earlier
+# contribution. The package emission record stores such a reference by the
+# string content (format v8), so the referencing procedure replays instead of
+# being rejected as unclassifiable, and the replayed build stays byte-identical
+# to a clean build of the same source.
+PS_DIR="$TMP/pkg_string"
+PS_CACHE="$TMP/pkg_string_cache"
+PS_REF_CACHE="$TMP/pkg_string_ref_cache"
+mkdir -p "$PS_DIR/dep"
+ps_build() {
+	# No interface pruning: a pruned build lays the program out differently by
+	# design, and this case compares the replayed module byte for byte with a
+	# clean build.
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$PS_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_CACHE=all,-build_iface,-emit_replay,-session_persist "$ODIN_BIN" "$@"
+}
+cat > "$PS_DIR/dep/dep.odin" <<'EOF'
+package dep
+
+x :: proc() -> string {
+	return "cross-proc-literal"
+}
+
+y :: proc() -> int {
+	return len("cross-proc-literal")
+}
+
+value :: proc() -> int {
+	return len(x()) + y()
+}
+EOF
+cat > "$PS_DIR/main.odin" <<'EOF'
+package main
+import "dep"
+
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+}
+
+main :: proc() -> int {
+	puts("pkgstr")
+	return dep.value()
+}
+EOF
+ps_ok=0
+if ps_build build "$PS_DIR/main.odin" -o "$PS_DIR/prog" >/dev/null 2>&1 &&
+   ep_run_exit "$PS_DIR/prog" 36; then
+	# The image cache would serve this comment edit by code identity before
+	# the package emission replay runs; clear it so the replay layer is
+	# exercised.
+	rm -f "$PS_CACHE"/*.bin "$PS_CACHE"/*.man
+	printf '\n// comment keeps the source review\n' >> "$PS_DIR/main.odin"
+	if ODINC_DEBUG_PKG_EMIT=1 ps_build build -show-timings "$PS_DIR/main.odin" -o "$PS_DIR/prog" 2>"$TMP/ps1.err" &&
+	   ep_run_exit "$PS_DIR/prog" 36 &&
+	   grep -qE 'pkg emit: replayed "[^"]*\$y"' "$TMP/ps1.err"; then
+		# The replayed module must equal an independent clean build.
+		if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$PS_REF_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_CACHE=all,-build_iface,-emit_replay,-session_persist "$ODIN_BIN" build "$PS_DIR/main.odin" -o "$PS_DIR/ref" >/dev/null 2>&1 &&
+		   cmp -s "$PS_DIR/prog" "$PS_DIR/ref"; then
+			ps_ok=1
+		fi
+	fi
+fi
+if (( ps_ok == 1 )); then
+	echo "ok   pkg_emit_rodata_string_reference_replays"
+	pass=$((pass + 1))
+else
+	echo "FAIL pkg_emit_rodata_string_reference_replays: a cross-procedure string reference must replay and match a clean build" >&2
+	if [[ -f "$TMP/ps1.err" ]]; then cat "$TMP/ps1.err" >&2; fi
 	fail=$((fail + 1))
 fi
 

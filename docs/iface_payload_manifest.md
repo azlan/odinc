@@ -132,5 +132,9 @@ the remaining shapes.
   store, not the payload: `pkg_proc_cacheable` rejects procedures with
   unclassifiable relocations or helper fixups, and a pruned build that reaches
   one aborts by design and retries from source (measured on bst: 624 rejected
-  procedures across 24 packages). Closing that is the Phase 4 work above; the
-  `check` path, which has no emission, completes pruned.
+  procedures across 24 packages - 548 of them unreachable procedures with no
+  emitted text, which are not coverage gaps, and 76 reachable ones). The
+  reachable rejects were cross-procedure `.rodata` string references; format v8
+  of the store now carries them by content (docs/package_emit_cache.md S4).
+  Closing the remaining helper classes is the Phase 4 work above; the `check`
+  path, which has no emission, completes pruned.

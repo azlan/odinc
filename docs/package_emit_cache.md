@@ -1,6 +1,6 @@
 # Package-level emission cache
 
-Status: **format v2 (cross-shape reuse) implemented, on by default**
+Status: **format v8 (cross-shape reuse) implemented, on by default**
 (the `pkg_emit` feature of `ODINC_CACHE`; `ODINC_CACHE=all,-pkg_emit` opts out). Direct backend, dynamic (non-freestanding) output
 only. Any miss falls back to the normal emitter; correctness never depends on
 the cache.
@@ -25,7 +25,7 @@ One blob per package, holding one self-contained record per emitted procedure:
 
 ```
 header   magic[8] "ODINXPK1"
-         u16 version = 6
+         u16 version = 8
          u16 flags
          u64 key.a, u64 key.b            // per-package content key
          u64 tls_fp                     // thread-local layout fingerprint
@@ -41,12 +41,14 @@ record   string name                    // canonical identity (see S3)
          u32 n_bounds;      (i64 disp_offset)*
          u32 n_reloc;       (u64 offset, u32 kind, u8 target,
                              u8 reloc_section, u8 class, i64 addend,
-                             i64 own_off, string symbol, string global_name)*
+                             i64 own_off, string symbol, string global_name,
+                             string string_content)*
          u32 n_ti;          (i64 reloc_index_rel, string type_key)*
          u32 n_ti_table;    (i64 reloc_index_rel)*
          u32 n_map_info;    (i64 reloc_index_rel, string type_key)*
          u32 n_map_cell;    (i64 reloc_index_rel, string type_key)*
          u32 n_hasher;      (i64 disp_offset, string type_key)*
+         u32 n_str;         (i64 rodata_off, string content)*
          u32 n_tls;         (string global_name, i64 offset)*
          i64 tls_template_size, i64 tls_align
          u32 rodata_len, rodata bytes
@@ -112,7 +114,7 @@ A token whose package index has no resolved path is written as an
 `?unresolved` path token, which matches no real package: since the key is
 index-free, keeping the raw index would let it match an unrelated package that
 happens to sit at that index.
-Entries written before format v6 are rejected by the version check.
+Entries written before format v8 are rejected by the version check.
 
 There is no shape fingerprint in the key (v1 had one). Everything a record
 embeds from the rest of the program is symbolic and resolved at replay, so a
@@ -128,15 +130,26 @@ different program can reuse entries.
 | map info / map cell data fixup | canonical type key | key validated at replay; helper materialized by the finalize passes |
 | hasher dispatch fixup | canonical type key | key validated at replay; hasher materialized by the finalize passes |
 | `.data` relocation | class `OWN_DATA` + offset in the procedure's contribution, or class `GLOBAL` + global name, or class `RAW` | section base + offset, or `global_offsets[idx]` |
-| `.rodata` relocation | class `OWN_RODATA` + offset | section base + offset |
+| `.rodata` relocation | class `OWN_RODATA` + offset, class `GLOBAL` + global name (a `@(rodata)` global), class `RODATA_STRING` + string content (an interned string owned by another procedure), or class `RAW` | section base + offset, `global_offsets[idx]`, the module's string interning table (re-interned only in a pruned attempt), or the verbatim addend |
 | `.symbol` relocation | symbol name and addend | linker |
 | text offsets | absolute at capture | re-based by `new_text_start - old_text_start` |
 
 `RAW` covers symbol references and addends patched after procedure emission
 (type-info blobs, dense type table). A record is rejected at capture if a
 `.data` reference matches none of those classes, if a `.rodata` reference
-leaves the procedure's own contribution, or if the relocation patches a
-non-text section.
+leaves the procedure's own contribution (and is neither a laid-out global nor
+an interned string start), or if the relocation patches a non-text section.
+
+String blobs are interned module-wide by content (`rodata_string`): the first
+procedure that uses a literal owns its bytes, and a later procedure's
+reference points into that earlier contribution. The record stores such a
+reference by content, and each record lists the interned strings its own
+rodata contribution owns (offset inside the contribution, content). At replay
+the owned strings are registered in the interning table at their replayed
+offsets, so a later record resolves its reference to the same bytes. When the
+owner is not part of the program (only possible in a pruned attempt) the
+string is re-interned, which keeps behavior but may add a copy; a build that
+promises byte identity refuses instead.
 
 Thread-local addresses are the one value baked into instructions without a
 relocation (`tls offset - aligned template size`). The blob stores a
@@ -269,7 +282,11 @@ Entries live in `<ODINC_CACHE_DIR>/pkgobj/`.
    patched bytes (those embed sub-helper displacements that depend on layout).
    Measured before investing: bst rejects no procedure for this reason (its
    122 rejections are no-text stubs), so the win is limited to programs where
-   a storable procedure is the first user of a helper.
+   a storable procedure is the first user of a helper. The 624 rejected
+   procedures measured on bst (docs/iface_payload_manifest.md) are 548
+   unreachable procedures with no emitted text and 76 reachable ones whose
+   only remaining cause was the cross-procedure string reference closed in
+   format v8.
    TLS layout identity is still entry-wide (a canonical name-sorted layout is
    in place, but the reachable TLS global set can still differ).
 2. **Specializations.** Done: records and call fixups use the portable

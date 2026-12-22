@@ -19,7 +19,10 @@
 //                              own .data contribution, or verbatim addend
 //                              (symbol references and addends patched after
 //                              emission)
-//   .rodata relocations        offset inside the procedure's own contribution
+//   .rodata relocations        offset inside the procedure's own contribution,
+//                              a @(rodata) global by name, an interned string
+//                              by content (owned by an earlier procedure), or
+//                              verbatim addend (patched after emission)
 //   text offsets               re-based by the text delta
 //
 // so an entry can be reused by any program that has the same package content
@@ -65,7 +68,7 @@ Pkg_Key :: struct {
 PKG_EMIT_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'X', 'P', 'K', '1'}
 
 @(private)
-PKG_EMIT_VERSION :: u16(7)
+PKG_EMIT_VERSION :: u16(8)
 
 // magic(8) + version(2) + flags(2) + key(16) + tls_fp(8) + record count(4)
 @(private)
@@ -80,6 +83,13 @@ PKG_REL_OWN_DATA :: u8(1)
 PKG_REL_GLOBAL :: u8(2)
 @(private)
 PKG_REL_OWN_RODATA :: u8(3)
+// A .rodata reference to an interned string blob that was emitted by another
+// procedure (rodata_string deduplicates equal literals module-wide, so the
+// first procedure that used a literal owns it). The string content is the
+// identity: at replay it is looked up in the module's interning table, or
+// re-interned when the owning procedure was not part of this program.
+@(private)
+PKG_REL_RODATA_STRING :: u8(4)
 
 // Pkg_Call is a call/proc-value fixup whose target is stored symbolically:
 // a plain procedure by mangled name, a generic specialization by its portable
@@ -101,6 +111,16 @@ Pkg_Reloc :: struct {
 	off:    i64, // own-section contribution offset (OWN_*)
 	global: string, // global name (GLOBAL)
 	addend: i64, // verbatim addend (RAW)
+	str:    string, // interned rodata string content (RODATA_STRING)
+}
+
+// Pkg_Str is one interned rodata string the procedure's rodata contribution
+// owns, as an offset inside that contribution plus the content. At replay the
+// strings are registered in the module's interning table at their replayed
+// offsets, so later records that reference them resolve to the same bytes.
+Pkg_Str :: struct {
+	off: i64,
+	str: string,
 }
 
 // Pkg_Ti is a type-info fixup whose type is stored by canonical key.
@@ -169,6 +189,10 @@ Pkg_Proc_Record :: struct {
 	tls_align:         i64,
 	rodata:   []u8,
 	data:     []u8,
+	// Interned rodata strings owned by this procedure's rodata contribution,
+	// by offset inside it. Registered at replay so later records resolve
+	// their references to the same bytes.
+	strings: []Pkg_Str,
 }
 
 // Pkg_Emit_Entry is one loaded package blob. Strings (record names, callee
@@ -233,6 +257,10 @@ Pkg_Emit_Cache :: struct {
 	globals_ready:    bool,
 	type_keys:        map[string]types.ID,
 	type_keys_ready:  bool,
+	// Reverse of the module's rodata interning table (offset -> content),
+	// built once when a record relocation leaves its own rodata contribution.
+	rodata_by_off:       map[int]string,
+	rodata_by_off_ready: bool,
 }
 
 pkg_emit_cache_init :: proc(c: ^Pkg_Emit_Cache, dir: string, keys: []Pkg_Key) {
@@ -258,6 +286,7 @@ pkg_emit_cache_destroy :: proc(c: ^Pkg_Emit_Cache) {
 	delete(c.inst_procs)
 	delete(c.globals_by_name)
 	delete(c.type_keys)
+	delete(c.rodata_by_off)
 	c^ = {}
 }
 
@@ -769,6 +798,7 @@ pkg_entry_destroy :: proc(e: ^Pkg_Emit_Entry) {
 		delete(rec.hasher)
 		delete(rec.memcmp)
 		delete(rec.tls_globals)
+		delete(rec.strings)
 	}
 	delete(e.buffer)
 	delete(e.records)
@@ -858,6 +888,7 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 			pr.off = pk_i64(&r)
 			pr.rel.symbol = pk_string(&r)
 			pr.global = pk_string(&r)
+			pr.str = pk_string(&r)
 		}
 		n = int(pk_u32(&r))
 		if !r.ok || n < 0 || n > len(e.buffer) {
@@ -906,6 +937,14 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 		rec.memcmp = make([]Pkg_Memcmp, n)
 		for j in 0 ..< n {
 			rec.memcmp[j] = Pkg_Memcmp{disp_offset = pk_i64(&r), key = pk_i64(&r)}
+		}
+		n = int(pk_u32(&r))
+		if !r.ok || n < 0 || n > len(e.buffer) {
+			return false
+		}
+		rec.strings = make([]Pkg_Str, n)
+		for j in 0 ..< n {
+			rec.strings[j] = Pkg_Str{off = pk_i64(&r), str = pk_string(&r)}
 		}
 		n = int(pk_u32(&r))
 		if !r.ok || n < 0 || n > len(e.buffer) {
@@ -1022,37 +1061,95 @@ pkg_reloc_is_patched_later :: proc(m: ^Module_Builder, rr: Proc_Emit_Range, rel_
 
 // pkg_reloc_class decides how one relocation's addend is represented.
 @(private)
-pkg_reloc_class :: proc(m: ^Module_Builder, rr: Proc_Emit_Range, rel_index: int) -> (class: u8, off: i64, global: string, ok: bool) {
+pkg_reloc_class :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, rr: Proc_Emit_Range, rel_index: int) -> (class: u8, off: i64, global: string, str: string, ok: bool) {
 	rel := m.relocations[rel_index]
 	switch rel.target {
 	case .Symbol, .Tls:
 		// Raw addend: symbols are resolved at link time, and a local TLS
 		// reference carries its template offset in the addend.
-		return PKG_REL_RAW, 0, "", true
+		return PKG_REL_RAW, 0, "", "", true
 	case .Rodata:
 		add := int(rel.addend) + 4
 		if add >= rr.rodata.lo && add < rr.rodata.hi {
-			return PKG_REL_OWN_RODATA, i64(add - rr.rodata.lo), "", true
-		}
-		return 0, 0, "", false
-	case .Data:
-		add := int(rel.addend) + 4
-		if add >= rr.data.lo && add < rr.data.hi {
-			return PKG_REL_OWN_DATA, i64(add - rr.data.lo), "", true
+			return PKG_REL_OWN_RODATA, i64(add - rr.rodata.lo), "", "", true
 		}
 		for &g, gi in m.program.globals {
-			if gi < len(m.global_offsets) && m.global_offsets[gi] >= 0 && m.global_offsets[gi] == add {
-				return PKG_REL_GLOBAL, 0, g.name, true
+			if gi < len(m.global_offsets) && m.global_offsets[gi] >= 0 && m.global_offsets[gi] == add && global_section(m, gi) == .Rodata {
+				return PKG_REL_GLOBAL, 0, g.name, "", true
 			}
 		}
 		if pkg_reloc_is_patched_later(m, rr, rel_index) {
-			return PKG_REL_RAW, 0, "", true
+			return PKG_REL_RAW, 0, "", "", true
 		}
-		return 0, 0, "", false
+		// An interned string owned by another procedure: identical literals
+		// share one blob module-wide, so a later procedure's reference points
+		// into an earlier procedure's rodata contribution. The content is the
+		// portable identity; a mid-string offset matches no interned start and
+		// stays unclassifiable.
+		if s, found := pkg_rodata_string_at(c, m, add); found {
+			return PKG_REL_RODATA_STRING, 0, "", s, true
+		}
+		return 0, 0, "", "", false
+	case .Data:
+		add := int(rel.addend) + 4
+		if add >= rr.data.lo && add < rr.data.hi {
+			return PKG_REL_OWN_DATA, i64(add - rr.data.lo), "", "", true
+		}
+		for &g, gi in m.program.globals {
+			if gi < len(m.global_offsets) && m.global_offsets[gi] >= 0 && m.global_offsets[gi] == add {
+				return PKG_REL_GLOBAL, 0, g.name, "", true
+			}
+		}
+		if pkg_reloc_is_patched_later(m, rr, rel_index) {
+			return PKG_REL_RAW, 0, "", "", true
+		}
+		return 0, 0, "", "", false
 	case .Text, .Bss:
-		return 0, 0, "", false
+		return 0, 0, "", "", false
 	}
-	return 0, 0, "", false
+	return 0, 0, "", "", false
+}
+
+// pkg_rodata_string_at returns the interned rodata string that starts at
+// module rodata offset `off`. The reverse index is built once per run: the
+// module's interning table is final when records are written (emission is
+// over), and a linear scan per relocation would be quadratic on large
+// programs.
+@(private)
+pkg_rodata_string_at :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, off: int) -> (string, bool) {
+	if !c.rodata_by_off_ready {
+		c.rodata_by_off = make(map[int]string, len(m.rodata_strings))
+		for s, o in m.rodata_strings {
+			if _, dup := c.rodata_by_off[o]; !dup {
+				c.rodata_by_off[o] = s
+			}
+		}
+		c.rodata_by_off_ready = true
+	}
+	s, ok := c.rodata_by_off[off]
+	return s, ok
+}
+
+// pkg_needed_type_key_equal returns a type id already marked as needing type
+// info in this program whose canonical key equals `key`. Duplicate ids with
+// one key exist after an interface import, and a record stores only the key.
+@(private)
+pkg_needed_type_key_equal :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, key: string) -> (types.ID, bool) {
+	for tid in m.needed_ti_table {
+		k, ok := types.type_key_ok(&m.program.types, tid)
+		if !ok {
+			delete(k)
+			continue
+		}
+		ck := pkg_canon_name(c, k)
+		match := ck == key
+		delete(ck)
+		delete(k)
+		if match {
+			return tid, true
+		}
+	}
+	return 0, false
 }
 
 // pkg_tls_fp fingerprints the thread-local layout. Dynamic TLS accesses bake
@@ -1221,7 +1318,7 @@ pkg_proc_cacheable :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, i: int, rr: P
 		}
 	}
 	for k in rr.relocations.lo ..< rr.relocations.hi {
-		_, _, _, ok := pkg_reloc_class(m, rr, k)
+		_, _, _, _, ok := pkg_reloc_class(c, m, rr, k)
 		if !ok {
 			return pkg_reject(pd.name, "unclassifiable relocation")
 		}
@@ -1529,10 +1626,28 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	// applied. The strings themselves are owned by the module once appended.
 	rel_symbols := make([]string, len(rec.relocations))
 	defer delete(rel_symbols)
+	// Resolved rodata offsets for interned-string references (-1 elsewhere).
+	str_offs := make([]int, len(rec.relocations))
+	for &o in str_offs {
+		o = -1
+	}
+	defer delete(str_offs)
+	check_helper := c.pruned == nil
 	for rel, k in rec.relocations {
 		if rel.class == PKG_REL_GLOBAL {
 			if _, ok := pkg_resolve_global(c, m, rel.global); !ok {
 				if c.debug { fmt.eprintfln("pkg emit: unresolved global %q in %q", rel.global, pd.name) }
+				return false
+			}
+		}
+		if rel.class == PKG_REL_RODATA_STRING && check_helper {
+			// A build that promises byte identity may only reference a string
+			// an earlier procedure already interned: re-interning here would
+			// append a second copy and move every later rodata offset. A
+			// pruned attempt compares behavior, not bytes, so it may append
+			// the missing copy below.
+			if _, exists := m.rodata_strings[rel.str]; !exists {
+				if c.debug { fmt.eprintfln("pkg emit: rodata string %q not interned yet for %q", rel.str, pd.name) }
 				return false
 			}
 		}
@@ -1543,11 +1658,28 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 		}
 		rel_symbols[k] = sym
 	}
-	for fix in rec.ti_fixups {
-		if _, ok := pkg_resolve_type(c, m, fix.key); !ok {
+	ti_tids := make([]types.ID, len(rec.ti_fixups))
+	defer delete(ti_tids)
+	for fix, k in rec.ti_fixups {
+		tid, ok := pkg_resolve_type(c, m, fix.key)
+		if !ok {
 			if c.debug { fmt.eprintfln("pkg emit: unresolved type %q in %q", fix.key, pd.name) }
 			return false
 		}
+		// A canonical key can name several type ids (duplicates from an
+		// interface import). The record cannot tell them apart; the one this
+		// module already needs is the only choice that reproduces a normal
+		// build's type-info table. A build that promises byte identity must
+		// not add a need a normal build would not have had.
+		if !m.needed_ti_table[tid] {
+			if alt, found := pkg_needed_type_key_equal(c, m, fix.key); found {
+				tid = alt
+			} else if check_helper {
+				if c.debug { fmt.eprintfln("pkg emit: type %q not needed by this program for %q", fix.key, pd.name) }
+				return false
+			}
+		}
+		ti_tids[k] = tid
 	}
 	// Helper references are only checked here, never materialized: a normal
 	// build creates the shared helpers in finish_module (hasher dispatch
@@ -1560,7 +1692,6 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	// build promises byte identity (no interface pruning). A pruned attempt
 	// keeps the replay: its layout is compared by behavior, not bytes, and
 	// anything the strict invariant cannot prove aborts and retries.
-	check_helper := c.pruned == nil
 	for fix in rec.map_info {
 		tid, ok := pkg_resolve_type(c, m, fix.key)
 		if !ok {
@@ -1598,6 +1729,15 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 				if c.debug { fmt.eprintfln("pkg emit: hasher %q not materialized yet for %q", fix.key, pd.name) }
 				return false
 			}
+		}
+	}
+
+	// Past every fallible check: intern the referenced strings now (a pruned
+	// attempt may have to append a copy), before rodata_base is captured, so
+	// the record's own rodata contribution still lands contiguously.
+	for rel, k in rec.relocations {
+		if rel.class == PKG_REL_RODATA_STRING {
+			str_offs[k] = rodata_string(m, transmute([]u8)rel.str)
 		}
 	}
 
@@ -1669,6 +1809,8 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 			r2.addend = i64(m.global_offsets[gi]) - 4
 		case PKG_REL_OWN_RODATA:
 			r2.addend = i64(rodata_base) + pr.off - 4
+		case PKG_REL_RODATA_STRING:
+			r2.addend = i64(str_offs[k]) - 4
 		}
 		append(&m.relocations, r2)
 	}
@@ -1676,9 +1818,8 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	live.static_temp_fixups = Span{lo = st_lo, hi = len(m.static_temp_fixups)}
 
 	lo = len(m.ti_fixups)
-	for fix in rec.ti_fixups {
-		tid, _ := pkg_resolve_type(c, m, fix.key)
-		append(&m.ti_fixups, Ti_Fixup{reloc_index = reloc_base + fix.reloc_index, tid = tid})
+	for fix, k in rec.ti_fixups {
+		append(&m.ti_fixups, Ti_Fixup{reloc_index = reloc_base + fix.reloc_index, tid = ti_tids[k]})
 	}
 	live.ti_fixups = Span{lo = lo, hi = len(m.ti_fixups)}
 
@@ -1718,6 +1859,20 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	lo = len(m.rodata)
 	append(&m.rodata, ..rec.rodata)
 	live.rodata = Span{lo = lo, hi = len(m.rodata)}
+	// Register the strings this contribution owns so a later record's
+	// reference resolves to these bytes instead of interning a second copy.
+	// First writer wins: a copy appended earlier (only possible in a pruned
+	// attempt) stays the canonical one for its content.
+	for s in rec.strings {
+		str := s.str
+		if _, dup := m.rodata_strings[str]; dup {
+			continue
+		}
+		if m.rodata_strings == nil {
+			m.rodata_strings = make(map[string]int)
+		}
+		m.rodata_strings[strings.clone(str)] = lo + int(s.off)
+	}
 
 	lo = len(m.data)
 	append(&m.data, ..rec.data)
@@ -1803,7 +1958,7 @@ pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder,
 	pw_u32(w, u32(rr.relocations.hi - rr.relocations.lo))
 	for k in rr.relocations.lo ..< rr.relocations.hi {
 		rel := m.relocations[k]
-		class, off, global, _ := pkg_reloc_class(m, rr, k)
+		class, off, global, str, _ := pkg_reloc_class(c, m, rr, k)
 		pw_u64(w, rel.offset)
 		pw_u32(w, u32(rel.kind))
 		pw_u8(w, u8(rel.target))
@@ -1813,6 +1968,8 @@ pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder,
 		pw_i64(w, off)
 		pw_string(w, pkg_canon_name(c, rel.symbol))
 		pw_string(w, pkg_canon_name(c, global))
+		// String content is data, not a name: never package-canonicalized.
+		pw_string(w, str)
 	}
 	pw_u32(w, u32(rr.ti_fixups.hi - rr.ti_fixups.lo))
 	for fix in m.ti_fixups[rr.ti_fixups.lo:rr.ti_fixups.hi] {
@@ -1850,6 +2007,30 @@ pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder,
 	for fix in m.memcmp_fixups[rr.memcmp_fixups.lo:rr.memcmp_fixups.hi] {
 		pw_i64(w, i64(fix.disp_offset))
 		pw_i64(w, i64(fix.key))
+	}
+	// Interned strings owned by this procedure's rodata contribution, sorted
+	// by offset (map iteration order is not deterministic and the stored bytes
+	// should be).
+	strs := make([dynamic]Pkg_Str, 0, 8)
+	defer delete(strs)
+	for s, o in m.rodata_strings {
+		if o >= rr.rodata.lo && o < rr.rodata.hi {
+			append(&strs, Pkg_Str{off = i64(o - rr.rodata.lo), str = s})
+		}
+	}
+	for a in 1 ..< len(strs) {
+		v := strs[a]
+		b := a
+		for b > 0 && strs[b - 1].off > v.off {
+			strs[b] = strs[b - 1]
+			b -= 1
+		}
+		strs[b] = v
+	}
+	pw_u32(w, u32(len(strs)))
+	for s in strs {
+		pw_i64(w, s.off)
+		pw_string(w, s.str)
 	}
 	tls_span := Span{}
 	if capture.proc_tls_globals != nil {
