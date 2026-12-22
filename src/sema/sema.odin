@@ -44721,6 +44721,17 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 					iter_by_addr = true
 				}
 			}
+			// A multi-lane swizzle is an intermediate array value, not a place:
+			// the reference materializes it once and iterates that value (body
+			// writes to the base array are not observed), and a '&' element
+			// variable has no single address to refer to.
+			if probe_checked != nil && probe_checked.kind == .Swizzle && len(probe_checked.indices) > 1 {
+				if stmt.iter_ref {
+					diag.add(c.diags, stmt.name_positions[0], "The element variable '%s' cannot be made addressable", stmt.names[0])
+					return nil, false
+				}
+				iter_by_addr = false
+			}
 			// A '&' loop over a multi-leaf #soa field has no address to take:
 			// keep the collection as a value for its length and address each
 			// lane through the element expression instead.
