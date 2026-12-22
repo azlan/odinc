@@ -9391,6 +9391,50 @@ emit_string_comparison :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	mov_r64_m64(e, .R9, .R9, 0)  // left data
 	mov_r64_m64(e, .R8, .R8, 0)  // right data
 
+	// Equality only needs to know whether any byte differs, so a differing
+	// length decides at once and the common prefix is compared eight bytes at
+	// a time (the lexicographic loop below must keep the byte order and the
+	// first-difference position for <, <=, > and >=).
+	if !is_u16 && (expr.binary_op == .Eq || expr.binary_op == .Ne) {
+		neq := new_label(p)
+		same := new_label(p)
+		words := new_label(p)
+		tail := new_label(p)
+		done := new_label(p)
+		cmp_r64_r64(e, .RCX, .RDX)
+		emit_jcc(p, .NE, neq)
+		test_r64_r64(e, .RCX, .RCX)
+		emit_jcc(p, .E, same)
+		bind_label(p, words)
+		cmp_r64_imm32(e, .RCX, 8)
+		emit_jcc(p, .B, tail)
+		mov_r64_m64(e, .RAX, .R9, 0)
+		cmp_reg_r64_m64(e, .RAX, .R8, 0)
+		emit_jcc(p, .NE, neq)
+		add_r64_imm32(e, .R9, 8)
+		add_r64_imm32(e, .R8, 8)
+		sub_r64_imm32(e, .RCX, 8)
+		emit_jmp(p, words)
+		bind_label(p, tail)
+		test_r64_r64(e, .RCX, .RCX)
+		emit_jcc(p, .E, same)
+		movzx_r32_m8(e, .RAX, .R9, 0)
+		movzx_r32_m8(e, .R11, .R8, 0)
+		cmp_r64_r64(e, .RAX, .R11)
+		emit_jcc(p, .NE, neq)
+		add_r64_imm32(e, .R9, 1)
+		add_r64_imm32(e, .R8, 1)
+		sub_r64_imm32(e, .RCX, 1)
+		emit_jmp(p, tail)
+		bind_label(p, same)
+		mov_r32_imm32(e, .RAX, string_cmp_result(expr.binary_op, 0))
+		emit_jmp(p, done)
+		bind_label(p, neq)
+		mov_r32_imm32(e, .RAX, string_cmp_result(expr.binary_op, 1))
+		bind_label(p, done)
+		return
+	}
+
 	less := new_label(p)
 	equal := new_label(p)
 	greater := new_label(p)
