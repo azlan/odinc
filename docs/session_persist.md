@@ -152,7 +152,16 @@ restores the intern maps wholesale (dropping values that are not valid info
 indices; see section 6). A pristine-prefix table is required; anything else
 falls back to the merge path.
 
-This exposed three latent format bugs, fixed along the way:
+The table's main-package name (`types.Table.package_name`, set by a full
+check from the entry file) is not part of the payload: it is display state,
+not type identity. It is not merely cosmetic though - it is the `main::`
+qualifier of canonical type names, which the emitter writes into type-info
+blobs (and runtime `type_info_of` reports) - so `session_persist_import`
+restores it from the entry file after a successful import. Without that, a
+resumed build's binary was 16 bytes smaller than a fresh one (e2e
+`session_resume_type_info_identity`).
+
+This exposed several latent format bugs, fixed along the way:
 
 - **Signed IDs**: `er_id` did not sign-extend, so `-1` sentinels (suffix-name
   ambiguity) came back as `4294967295`. Now `ID(i32(er_u32(r)))`.
@@ -160,6 +169,11 @@ This exposed three latent format bugs, fixed along the way:
   `Struct_Data.is_bit_field/bit_backing`, so bit-field literals emitted
   wrong after any restore. Format is now v2 (old entries are rejected with
   `Unsupported_Version` and fall back).
+- **Procedure flags**: `is_global_init` (the emitter materializes that
+  procedure's aggregate literals as static .data) and `is_disabled`
+  (`@(disabled=true)` drops the calls) were not serialized. A resumed build
+  emitted 32 bytes less data on OLS and actually called a disabled
+  procedure. Format v8 carries both (found by `tools/incr_fuzz.py`).
 - **Map iteration vs `len(m)`**: heavily mutated maps (observed:
   `array_ids` in the fmt suite) can iterate more live buckets than `len(m)`
   reports. The `ew_map_*` writers used to index a fixed-size slice by
@@ -300,10 +314,15 @@ unchanged.
   dominated by the checked-program export and the identity block; the
   type-table export is skipped whenever the previous entry's table is
   verified to reconstruct the current one (M8.229).
-- A restored session is not perfectly identical to a fresh one: a daemon
-  spawned from a resumed session emits a binary that differs from a fresh
-  build's by a few 16-byte globals (same behavior; pre-existing, reported
-  by `tools/incr_stream.py` as a size difference).
+- A restored session is not perfectly identical to a fresh one: the type
+  table's main-package name was lost on import, so a daemon spawned from a
+  resumed session emitted a binary a few 16-byte type-info blobs smaller
+  than a fresh build's (same behavior; reported by `tools/incr_stream.py` as
+  a size difference and found by `tools/incr_fuzz.py`). Fixed:
+  `session_persist_import` restores the package name from the entry file
+  (e2e `session_resume_type_info_identity`). Daemon-replayed emissions still
+  differ from a fresh build by procedure layout (same size, non-canonical by
+  design); `tools/incr_fuzz.py` classifies those as layout-only.
 
 ## M8.188 (tentative) - comment-insensitive entry identity and unchanged-entry save skip
 

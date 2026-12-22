@@ -553,6 +553,90 @@ after it saves a session with the new skeleton.
 - `tools/incr_stream.py` (hello, bst) and the OLS stream, 5 interleaved
   rounds, medians.
 - Full e2e suite.
+## Randomized incremental differential (`tools/incr_fuzz.py`)
+
+A seeded random walk of supported edits over real programs, rebuilt after
+every step through the daemon and compared against independent builds. It
+stresses the incremental layers by history rather than by a hand-written
+script: each step's result depends on everything the daemon and the on-disk
+session saw before it.
+
+Workloads: `hello` (inline single file), `bst` (`tests/src/bst.odin`), `ols`
+(the OLS source tree copied to scratch, entry `src/main.odin` with
+`-collection:src=<scratch>/src`; `--ols-root` selects the checkout). Edit classes:
+comment and whitespace appends, live body edits, top-level const
+add/edit/remove, import-alias add/use/remove, dead-procedure add/edit/
+local-rename/remove, global add/edit/remove, local renames, a semantic error
+followed by its fix, daemon restarts (the next build resumes the on-disk
+session) and a revert to the baseline. Every edit snapshots the source
+before it, so the walk only ever undoes the last edit and later anchors stay
+valid; all randomness is seeded, so a run is reproducible from
+`--workload/--seed/--steps`.
+
+Per step the harness compares:
+
+- byte identity against a fresh-cache build with the same cache features and
+  the daemon off (`ODINC_NO_INCREMENTAL=1`) - the strict gate;
+- success/failure and diagnostics against that build and against an
+  `ODINC_NO_CACHE=1` build (both the set and the multiset of diagnostic
+  lines);
+- the produced programs' exit codes and stdout against both references
+  (bst's tracking-allocator leak report is map-ordered, so equal line
+  multisets count as equal).
+
+`ODINC_NO_CACHE=1` is not a byte gate: a no-cache build is a different mode
+family and differs from a cache-mode build even on the baseline `hello`
+program (pre-existing, reproduced at main). Against the strict reference, a
+same-size byte difference is the documented non-canonical layout of
+incremental replay: it is reported as `layout` and not failed (strict mode
+fails it too). A size difference, a success/failure disagreement, a
+diagnostic difference or a behavioral difference is a finding; the harness
+saves the source state, the binaries and the action log under
+`<workdir>/findings/`.
+
+```sh
+ODIN_ROOT=$HOME/code/Odin tools/incr_fuzz.py --compiler bin/odinc
+tools/incr_fuzz.py --workload hello,bst --seed 0,1,2 --steps 100
+tools/incr_fuzz.py --workload ols --ols-root $HOME/code/ols --steps 100 --ref-mode same
+tools/incr_fuzz.py --strict          # layout and diagnostic-order diffs fail too
+tools/incr_fuzz.py --keep            # keep the scratch tree and the findings
+```
+
+Each run copies its workload to a scratch tree under `TMPDIR` (default
+`/var/tmp`), gives it a private `ODINC_CACHE_DIR` and kills the daemons it
+started (matched by `/proc/<pid>/exe` plus the private cache dir in their
+environment). Each compiler invocation is capped by a timeout and an 8 GB
+address-space limit.
+
+Results (2026-12-23, this worktree, final compiler): `hello` and `bst`
+three seeds x 100 steps each with both references, `ols` three seeds x 100
+steps with `--ref-mode same` - 0 findings. One layout-only difference in
+`bst` (100 steps x 3 seeds) and 17/24/16 per OLS seed remain: daemon-replayed
+emissions of the same size, non-canonical by design (above). The daemon
+served 16-32 of every 100 steps, and after a restart the on-disk session
+served the next build (session resumed in 1-5 steps per run; 2-3 rejected,
+which is the documented fallback).
+
+Earlier runs found four divergences, all fixed:
+
+- a resumed session's type table lost the main package name, so emitted
+  type-info names were unqualified (a few 16-byte blobs smaller than a fresh
+  build's);
+- a rejected resume left its diagnostics in the shared list, and the
+  fallback full check printed every error twice;
+- the daemon parsed the main file under its absolute path, so
+  Source_Code_Location data (assertion messages) differed from a full
+  build's;
+- procedure records did not carry `is_global_init` / `is_disabled`: a
+  resumed OLS build emitted 32 bytes less data, and a restored
+  `@(disabled=true)` procedure was actually called.
+
+Residual risks of the same class, not observed by the runs: the procedure
+record also omits `branch_file` / `branch_line_starts` (#branch_location) and
+the instantiation substitutions (`poly_names`, `poly_bounds`, ...); and the
+path-spelling fix keeps the request's spelling per request, so two clients
+spelling the same absolute entry differently can still disagree with the
+session's stored spelling.
 
 ## Guards for every step
 
