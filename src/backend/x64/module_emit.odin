@@ -1582,6 +1582,7 @@ emit_copy_bytes_to :: proc(e: ^Emitter, size: int, base: Reg, disp: i32) {
 		mov_r64_r64(e, .RSI, .RAX)
 		lea_r64_m64(e, .RDI, base, disp)
 		mov_r32_imm32(e, .RCX, u32(size))
+		peep_cache_clear(e)
 		append(&e.code, 0xF3, 0xA4) // rep movsb
 		pop_r64(e, .RCX)
 		pop_r64(e, .RDI)
@@ -1619,6 +1620,7 @@ emit_copy_bytes :: proc(e: ^Emitter, size: int) {
 		mov_r64_r64(e, .RSI, .RAX)
 		mov_r64_r64(e, .RDI, .RCX)
 		mov_r32_imm32(e, .RCX, u32(size))
+		peep_cache_clear(e)
 		append(&e.code, 0xF3, 0xA4) // rep movsb
 		pop_r64(e, .RCX)
 		pop_r64(e, .RDI)
@@ -1718,6 +1720,7 @@ emit_zero_fill_at :: proc(p: ^Proc_Builder, base: Reg, disp: i32, size: int) {
 	}
 	xor_r32_r32(e, .RAX, .RAX)
 	mov_r32_imm32(e, .RCX, u32(size / 8))
+	peep_cache_clear(e)
 	append(&e.code, 0xFC)             // cld
 	append(&e.code, 0xF3, 0x48, 0xAB) // rep stosq
 	if size % 8 != 0 {
@@ -2024,6 +2027,7 @@ relax_and_patch_jumps :: proc(m: ^Module_Builder, pb: ^Proc_Builder, proc_start:
 			}
 			copy(buf[di:], src[si:])
 			resize(&m.e.code, proc_start)
+			peep_cache_clear(&m.e)
 			append(&m.e.code, ..buf)
 		}
 
@@ -2615,6 +2619,7 @@ emit_copy_rbp_to_rbp :: proc(e: ^Emitter, src_disp, dst_disp: i32, size: int) {
 		lea_r64_m64(e, .RSI, .RBP, src_disp)
 		lea_r64_m64(e, .RDI, .RBP, dst_disp)
 		mov_r32_imm32(e, .RCX, u32(size))
+		peep_cache_clear(e)
 		append(&e.code, 0xF3, 0xA4) // rep movsb
 		pop_r64(e, .RCX)
 		pop_r64(e, .RDI)
@@ -2648,6 +2653,7 @@ emit_copy_rbp_to_rsp :: proc(e: ^Emitter, src_disp, rsp_disp: i32, size: int) {
 		lea_r64_m64(e, .RSI, .RBP, src_disp)
 		lea_r64_m64(e, .RDI, .RSP, rsp_disp)
 		mov_r32_imm32(e, .RCX, u32(size))
+		peep_cache_clear(e)
 		append(&e.code, 0xF3, 0xA4) // rep movsb
 		return
 	}
@@ -2907,6 +2913,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	}
 
 	if callee_proc != nil && callee_proc.name == "__builtin$read_cycle_counter" {
+		peep_kill_pair(e, .RAX, .RDX)
 		append(&e.code, 0x0F, 0x31) // rdtsc -> edx:eax
 		mov_r64_r64(e, .RCX, .RDX)
 		shl_r64_imm8(e, .RCX, 32)
@@ -2914,6 +2921,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		return 0
 	}
 	if callee_proc != nil && callee_proc.name == "__builtin$debug_trap" {
+		peep_cache_clear(e)
 		append(&e.code, 0xCC) // int3: the reference's debug trap
 		return 0
 	}
@@ -4423,6 +4431,7 @@ ensure_tls_addr_helper :: proc(m: ^Module_Builder) -> int {
 	mov_r64_r64(e, .R12, .RAX)
 	bind_label(&pb, lab_lock)
 	mov_r32_imm32(e, .RAX, 1)
+	peep_kill(e, .RAX)
 	append(&e.code, 0xF0, 0x48, 0x87, 0x05) // lock xchg [rip+disp32], rax
 	lock_disp := len(e.code)
 	emit_u32(e, 0)
@@ -4538,9 +4547,11 @@ emit_tls_addr :: proc(p: ^Proc_Builder, global_index: int) {
 		// The offset is left for the linker: archive members may append their
 		// own TLS to the block, which moves the base the offset is relative
 		// to. The addend carries this variable's offset in the template.
+		peep_kill(e, .RAX)
 		append(&e.code, 0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0) // mov rax, fs:[0]
 		// lea rax, [rax+disp32] with an explicit 32-bit displacement: the
 		// encoder would shrink a zero displacement, and the linker patches it.
+		peep_kill(e, .RAX)
 		append(&e.code, 0x48, 0x8D, 0x80, 0, 0, 0, 0)
 		lea_off := len(e.code) - 4
 		append(&p.m.relocations, elf.Relocation{
@@ -4590,6 +4601,7 @@ emit_global_addr_to_rax :: proc(p: ^Proc_Builder, global_index: int) {
 			sym_fg = g_fg.name
 		}
 		sym_fg = foreign_symbol_name(sym_fg)
+		peep_kill(&p.m.e, .RAX)
 		append(&p.m.e.code, 0x48, 0x8B, 0x05) // mov rax, [rip+disp32]
 		off_fg := len(p.m.e.code)
 		emit_u32(&p.m.e, 0)
@@ -14335,6 +14347,7 @@ emit_runtime_byte_copy :: proc(p: ^Proc_Builder) {
 	mov_r64_r64(e, .RSI, .RAX)
 	mov_r64_r64(e, .RDI, .RCX)
 	mov_r64_r64(e, .RCX, .RDX)
+	peep_cache_clear(e)
 	append(&e.code, 0xFC)    // cld
 	append(&e.code, 0xF3, 0xA4) // rep movsb
 	mov_r64_r64(e, .RAX, .RSI)
@@ -15529,6 +15542,7 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	mov_r64_m64(e, .RDI, .RBP, base)
 	mov_r64_m64(e, .RCX, .RBP, -i32(size_temp))
 	xor_r32_r32(e, .RAX, .RAX)
+	peep_cache_clear(e)
 	append(&e.code, 0xFC)    // cld
 	append(&e.code, 0xF3, 0xAA) // rep stosb
 	if !is_multi_ptr {
@@ -15605,6 +15619,7 @@ emit_new_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 				mov_r64_r64(e, .RDI, .RAX)
 				mov_r64_imm64(e, .RCX, u64(size))
 				xor_r32_r32(e, .RAX, .RAX)
+				peep_cache_clear(e)
 				append(&e.code, 0xFC)    // cld
 				append(&e.code, 0xF3, 0xAA) // rep stosb
 				pop_r64(e, .RAX)
@@ -16294,6 +16309,7 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 emit_lock_xadd_mem_rcx :: proc(e: ^Emitter, src: Reg, opcode: u8) {
 	// lock <op> [rcx], src  (opcode: 0x01 add, 0x29 sub, 0x21 and, 0x09 or, 0x31 xor, 0x87 xchg, 0xC1 xadd handled separately)
 	// LOCK prefix must precede REX, otherwise both are ignored.
+	peep_cache_clear(e)
 	append(&e.code, 0xF0)
 	emit_rex_bits(e, true, false, false, (u8(src) & 0x08) != 0)
 	append(&e.code, opcode, 0x01 | ((u8(src) & 0x07) << 3))
@@ -19054,6 +19070,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			for ri := nargs; ri < 6; ri += 1 {
 				xor_r32_r32(e, arg_regs[ri], arg_regs[ri])
 			}
+			peep_kill_pair(e, .RCX, .R11)
 			append(&e.code, 0x0F, 0x05)
 		}
 
@@ -24615,6 +24632,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	// The peephole never spans procedures.
 	pb.m.e.peep.enabled = false
 	pb.m.e.peep.valid = false
+	peep_cache_clear(&pb.m.e)
 
 	delete(pb.labels)
 	delete(pb.jump_fixups)
@@ -27053,7 +27071,7 @@ debug_report_sizes :: proc(m: ^Module_Builder) {
 		proc_total += s.bytes
 	}
 	helpers := text - m.dbg_entry_bytes - m.dbg_bounds_code - m.dbg_ti_code - proc_total
-	fmt.eprintfln("emit sizes: text=%d rodata=%d data=%d addr_folds=%d", text, rodata, data, m.e.peep.dbg_folds)
+	fmt.eprintfln("emit sizes: text=%d rodata=%d data=%d addr_folds=%d cache_hits=%d", text, rodata, data, m.e.peep.dbg_folds, m.e.peep.dbg_cache_hits)
 	fmt.eprintfln("emit sizes: text: entry=%d procs=%d (%d proc(s)) helpers=%d bounds-helper=%d type-info=%d",
 		m.dbg_entry_bytes, proc_total, len(m.dbg_proc_sizes), helpers, m.dbg_bounds_code, m.dbg_ti_code)
 	lazy_data := len(m.data) - m.ti_data_start

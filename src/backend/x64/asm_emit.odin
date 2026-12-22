@@ -322,6 +322,9 @@ asm_condition_from_name :: proc(name: string) -> (Condition, bool) {
 
 @(private)
 asm_put :: proc(e: ^Emitter, bytes: ..u8) {
+	// An asm template owns its instruction stream: drop the value cache (it
+	// can write any register or frame slot).
+	peep_cache_clear(e)
 	for b in bytes {
 		append(&e.code, b)
 	}

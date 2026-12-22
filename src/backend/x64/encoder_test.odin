@@ -596,13 +596,13 @@ test_mov_peephole_store_load :: proc(t: ^testing.T) {
 	mov_m64_r64(&e, .RBP, -32, .R9)
 	// A self-mov is dropped.
 	mov_r64_r64(&e, .R8, .R8)
-	// A non-mov breaks the chain (emit_rr updates it, but the slot differs):
-	// this load of -24 is not fused.
+	// A non-mov breaks the fusion chain, but not the value cache: the load of
+	// -24 into rcx is still dropped (rcx holds the slot's value).
 	mov_r64_r64(&e, .R10, .R11)
 	mov_r64_m64(&e, .RCX, .RBP, -24)
-	// peep_invalidate (what a label bind does) also ends the chain: the
-	// store starts a new one, but the load right after the label is not
-	// fused with it.
+	// peep_invalidate (what a label bind does) also ends the chain and drops
+	// the cache: the store starts a new one, but the load right after the
+	// label is not fused with it.
 	mov_m64_r64(&e, .RBP, -40, .RAX)
 	peep_invalidate(&e)
 	mov_r64_m64(&e, .RAX, .RBP, -40)
@@ -612,7 +612,6 @@ test_mov_peephole_store_load :: proc(t: ^testing.T) {
 		0x48, 0x89, 0xCA,
 		0x4C, 0x8B, 0x4D, 0xE0,
 		0x4D, 0x89, 0xDA,
-		0x48, 0x8B, 0x4D, 0xE8,
 		0x48, 0x89, 0x45, 0xD8,
 		0x48, 0x8B, 0x45, 0xD8,
 	})
@@ -643,6 +642,44 @@ test_mov_peephole_widths_and_aliasing :: proc(t: ^testing.T) {
 		0x48, 0x8B, 0x55, 0xF0,
 		0x48, 0x89, 0x75, 0xE8,
 		0x4C, 0x89, 0x07,
+		0x4C, 0x8B, 0x4D, 0xE8,
+	})
+}
+
+@(test)
+test_value_cache_block_scope :: proc(t: ^testing.T) {
+	e: Emitter
+	emitter_init(&e, 128)
+	defer emitter_destroy(&e)
+	e.peep.enabled = true
+
+	// A load records the slot: a later load of the same slot into another
+	// register becomes a register move, across an unrelated instruction.
+	mov_r64_m64(&e, .RAX, .RBP, -8)
+	add_r64_imm32(&e, .RDX, 1)
+	mov_r64_m64(&e, .RCX, .RBP, -8)
+	// Writing the cached register drops the entry: this reload is emitted.
+	add_r64_imm32(&e, .RAX, 2)
+	mov_r64_m64(&e, .RCX, .RBP, -8)
+	// A store through another base may alias: the entry is gone.
+	mov_m64_r64(&e, .RBP, -16, .RSI)
+	mov_m64_r64(&e, .RDI, 0, .R8)
+	mov_r64_m64(&e, .R9, .RBP, -16)
+	// A call clobbers registers and may write escaped slots.
+	mov_m64_r64(&e, .RBP, -24, .RSI)
+	_ = call_rel32(&e)
+	mov_r64_m64(&e, .R9, .RBP, -24)
+	expect_code(t, e.code[:], []u8{
+		0x48, 0x8B, 0x45, 0xF8,
+		0x48, 0x83, 0xC2, 0x01,
+		0x48, 0x89, 0xC1,
+		0x48, 0x83, 0xC0, 0x02,
+		0x48, 0x8B, 0x4D, 0xF8,
+		0x48, 0x89, 0x75, 0xF0,
+		0x4C, 0x89, 0x07,
+		0x4C, 0x8B, 0x4D, 0xF0,
+		0x48, 0x89, 0x75, 0xE8,
+		0xE8, 0x00, 0x00, 0x00, 0x00,
 		0x4C, 0x8B, 0x4D, 0xE8,
 	})
 }
