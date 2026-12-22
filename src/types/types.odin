@@ -857,6 +857,28 @@ f16_bits_to_f64 :: proc(h: u16) -> f64 {
 }
 
 
+// Read journal hook for speculative parallel body checking (see
+// src/sema/parallel.odin): while a worker checks a body against a frozen
+// snapshot, shared-table lookups report their key and observed answer so the
+// merge can prove the answer still holds at the body's serial position. Nil
+// outside speculative checks, so every call site costs one nil check.
+Read_Journal_Op :: enum u8 {
+	Named_Exact,
+	Named,
+	Alias,
+	By_Suffix,
+	Runtime_Context,
+}
+
+read_journal_hook: proc(op: Read_Journal_Op, key: string, val: ID, found: bool) = nil
+
+@(private)
+j_read :: #force_inline proc(op: Read_Journal_Op, key: string, val: ID, found: bool) {
+	if read_journal_hook != nil {
+		read_journal_hook(op, key, val, found)
+	}
+}
+
 find_runtime_context :: proc(t: ^Table) -> ID {
 	for i in FIRST_DYNAMIC ..< len(t.infos) {
 		info := t.infos[i]
@@ -871,9 +893,11 @@ find_runtime_context :: proc(t: ^Table) -> ID {
 			if f.name == "allocator" || f.name == "temp_allocator" { has_alloc = true }
 		}
 		if has_assert && has_alloc {
+			j_read(.Runtime_Context, "", ID(i), true)
 			return ID(i)
 		}
 	}
+	j_read(.Runtime_Context, "", INVALID, false)
 	return INVALID
 }
 
@@ -881,9 +905,11 @@ find_by_suffix :: proc(t: ^Table, suffix: string) -> ID #no_bounds_check {
 	for i in FIRST_DYNAMIC ..< len(t.infos) {
 		name := t.infos[i].name
 		if len(name) >= len(suffix) && name[len(name) - len(suffix):] == suffix {
+			j_read(.By_Suffix, suffix, ID(i), true)
 			return ID(i)
 		}
 	}
+	j_read(.By_Suffix, suffix, INVALID, false)
 	return INVALID
 }
 
@@ -936,9 +962,11 @@ find_named_exact :: proc(t: ^Table, name: string) -> ID {
 	}
 	if t.named_ids != nil {
 		if id, ok := t.named_ids[name]; ok {
+			j_read(.Named_Exact, name, id, true)
 			return id
 		}
 	}
+	j_read(.Named_Exact, name, INVALID, false)
 	return INVALID
 }
 
@@ -951,21 +979,27 @@ find_named :: proc(t: ^Table, name: string) -> ID {
 	}
 	if t.aliases != nil {
 		if aid, a_ok := t.aliases[name]; a_ok {
+			j_read(.Named, name, aid, true)
 			return aid
 		}
 	}
 	if t.named_ids != nil {
 		if id, ok := t.named_ids[name]; ok {
+			j_read(.Named, name, id, true)
 			return id
 		}
 		if sid, sok := t.suffix_ids[name]; sok {
 			if sid > 0 {
+				j_read(.Named, name, sid, true)
 				return sid
 			}
+			j_read(.Named, name, INVALID, false)
 			return INVALID
 		}
+		j_read(.Named, name, INVALID, false)
 		return INVALID
 	}
+	j_read(.Named, name, INVALID, false)
 	return INVALID
 }
 
@@ -985,9 +1019,11 @@ add_alias :: proc(t: ^Table, name: string, id: ID) {
 
 lookup_alias :: proc(t: ^Table, name: string) -> (ID, bool) {
 	if t.aliases == nil {
+		j_read(.Alias, name, INVALID, false)
 		return INVALID, false
 	}
 	id, ok := t.aliases[name]
+	j_read(.Alias, name, id, ok)
 	return id, ok
 }
 
