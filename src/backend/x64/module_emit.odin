@@ -437,6 +437,17 @@ Proc_Builder :: struct {
 	arena_perm_bytes: int,
 	frame_imm_offset: int,
 	aligned_frame: bool,
+	// Outgoing-argument area, reserved once in the frame instead of being
+	// sub/add-ed around every call (the frame reservation is patched after
+	// the body, so `out_max` is only final at the end). `out_filling` marks
+	// the span between placing a call's stack arguments and the call itself:
+	// a call nested there must keep its own area below the reserved one.
+	// `rsp_shifted` records that RSP no longer equals the reservation base
+	// (an inline #alloca moved it, or a failure stub reset it to RBP).
+	out_area: bool,
+	out_max: int,
+	out_filling: bool,
+	rsp_shifted: bool,
 	sret_offset: int,
 	// The prologue decided this procedure returns through the hidden result
 	// pointer (large aggregate, or a MEMORY-class one with unaligned fields).
@@ -2661,6 +2672,39 @@ pop_reg :: proc(p: ^Proc_Builder, reg: Reg) {
 	p.stack_depth -= 8
 }
 
+// outgoing_pre_reserved opens a call's stack-argument placement. When the
+// procedure reserved an outgoing area in its frame (out_area) and RSP is still
+// at that reservation (no #alloca ran, no nested fill), the arguments are
+// addressed at [rsp + off] directly and no sub is emitted: the area is already
+// there, sized by the largest call. Otherwise the area is made on the stack
+// for this call only, padded so the call sees a 16-byte aligned RSP (the
+// outstanding pushes of a staging sequence count against the alignment).
+@(private)
+outgoing_pre_reserved :: proc(p: ^Proc_Builder, stack_bytes: int) -> (pre: bool, total_stack: int) {
+	total_stack = stack_bytes
+	pre = p.out_area && !p.rsp_shifted && !p.out_filling && p.stack_depth == 0
+	if pre {
+		if total_stack > p.out_max {
+			p.out_max = total_stack
+		}
+		return
+	}
+	if (p.stack_depth + total_stack) % 16 != 0 {
+		total_stack += 8
+	}
+	if total_stack > 0 {
+		sub_r64_imm32(&p.m.e, .RSP, u32(total_stack))
+	}
+	return
+}
+
+@(private)
+outgoing_release :: proc(p: ^Proc_Builder, pre: bool, total_stack: int) {
+	if total_stack > 0 && !pre {
+		add_r64_imm32(&p.m.e, .RSP, u32(total_stack))
+	}
+}
+
 @(private)
 emit_epilogue :: proc(p: ^Proc_Builder) {
 	if p.aligned_frame {
@@ -3353,6 +3397,56 @@ expr_contains_alloca :: proc(e: ^checked.Expr) -> bool {
 	return false
 }
 
+// stmt_contains_alloca walks every child of a statement tree (all Expr child
+// pointers are left/right/low/high/args, see the checked.Expr definition) so a
+// procedure can decide up front whether RSP may move mid-body. A #alloca in a
+// loop makes even calls emitted before it unsafe: they can execute after it.
+@(private)
+stmt_contains_alloca :: proc(s: ^checked.Stmt) -> bool {
+	if s == nil {
+		return false
+	}
+	if expr_contains_alloca(s.lhs) || expr_contains_alloca(s.expr) || expr_contains_alloca(s.cond) || expr_contains_alloca(s.switch_base) {
+		return true
+	}
+	for x in s.lhs_list {
+		if expr_contains_alloca(x) {
+			return true
+		}
+	}
+	for x in s.exprs {
+		if expr_contains_alloca(x) {
+			return true
+		}
+	}
+	for c in s.cases {
+		for v in c.values {
+			if expr_contains_alloca(v) {
+				return true
+			}
+		}
+		for b in c.body {
+			if stmt_contains_alloca(b) {
+				return true
+			}
+		}
+	}
+	for b in s.body {
+		if stmt_contains_alloca(b) {
+			return true
+		}
+	}
+	for b in s.else_body {
+		if stmt_contains_alloca(b) {
+			return true
+		}
+	}
+	if stmt_contains_alloca(s.init) || stmt_contains_alloca(s.post) {
+		return true
+	}
+	return false
+}
+
 emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	e := &p.m.e
 	tt := &p.m.program.types
@@ -3758,13 +3852,9 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	if !is_indirect && callee_proc != nil && (callee_proc.deferred_kind == .In || callee_proc.deferred_kind == .In_By_Ptr) {
 		append_deferred_input_call(p, callee_proc, stage_offsets[:])
 	}
-	total_stack := layout.stack_bytes
-	if (p.stack_depth + total_stack) % 16 != 0 {
-		total_stack += 8
-	}
-	if total_stack > 0 {
-		sub_r64_imm32(e, .RSP, u32(total_stack))
-	}
+	pre_area, total_stack := outgoing_pre_reserved(p, layout.stack_bytes)
+	prev_filling := p.out_filling
+	p.out_filling = pre_area
 
 	// Place stack-passed arguments starting at [rsp].
 	for loc, i in layout.locations {
@@ -3920,9 +4010,10 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			reload_arena_base(e)
 		}
 	}
-	if total_stack > 0 {
+	if total_stack > 0 && !pre_area {
 		add_r64_imm32(e, .RSP, u32(total_stack))
 	}
+	p.out_filling = prev_filling
 
 	if llvm_f16_wrap && types.kind_of(tt, ret_type) == .F16 {
 		movd_r32_xmm(e, .RAX, .XMM0)
@@ -4369,6 +4460,9 @@ emit_bounds_fail_index_stub :: proc(p: ^Proc_Builder) {
 	// returns, so RSP can simply be reset to the (16-byte aligned) frame
 	// pointer before the call.
 	mov_r64_r64(e, .RSP, .RBP)
+	// RSP is reset to RBP here, not the outgoing-area base; this path never
+	// returns, so its call keeps the per-call area.
+	p.rsp_shifted = true
 	zero_bounds_location(p)
 	arg_types := [5]types.ID{types.STRING, types.I32, types.I32, types.INT, types.INT}
 	arg_temps := [5]int{file, line, col, v0, v1}
@@ -4536,6 +4630,9 @@ emit_bounds_fail_slice_stub :: proc(p: ^Proc_Builder) {
 	e := &p.m.e
 	file, line, col, v0, v1, v2 := ensure_bounds_temps(p)
 	mov_r64_r64(e, .RSP, .RBP)
+	// RSP is reset to RBP here, not the outgoing-area base; this path never
+	// returns, so its call keeps the per-call area.
+	p.rsp_shifted = true
 	zero_bounds_location(p)
 	arg_types := [6]types.ID{types.STRING, types.I32, types.I32, types.INT, types.INT, types.INT}
 	arg_temps := [6]int{file, line, col, v0, v1, v2}
@@ -20873,6 +20970,9 @@ case .Complex_Construct:
 			and_r64_imm32(e, .RAX, 0xfffffff0)
 			sub_rsp_rax(e)
 			mov_r64_rsp(e, .RAX)
+			// RSP is no longer the outgoing-area reservation base: every
+			// later call in this procedure must make its own area.
+			p.rsp_shifted = true
 		}
 
 	case .Multi_Result:
@@ -25727,6 +25827,19 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	// not disturb it). Realigned frames own [rbp-8] for the original RBP and
 	// do not use the arena.
 	arena_enabled := !aligned_frame && !pd.is_asm && !pd.is_naked
+	// Reserve the outgoing-argument area once in the frame instead of
+	// sub/add-ing around every call. An inline #alloca moves RSP for the rest
+	// of the body (and a loop can make a call emitted before it run after
+	// it), so such a procedure keeps the per-call area.
+	out_area := !pd.is_asm && !pd.is_naked
+	if out_area {
+		for stmt in pd.stmts {
+			if stmt_contains_alloca(stmt) {
+				out_area = false
+				break
+			}
+		}
+	}
 	local_offsets := make([]int, len(pd.locals))
 	defer delete(local_offsets)
 	frame_used := 0
@@ -26054,6 +26167,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		frame_used = frame_used,
 		arena_top = frame_used,
 		arena_enabled = arena_enabled,
+		out_area = out_area,
 		frame_imm_offset = frame_imm_offset,
 		aligned_frame = aligned_frame,
 		sret_offset = sret_offset,
@@ -26123,6 +26237,9 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	if aligned_frame {
 		frame_alloc = align_frame(pb.frame_used + max_local_align)
 	}
+	// The outgoing area is reserved below the frame, one shared area for
+	// every call, sized by the largest call in the body.
+	frame_alloc += align_frame(pb.out_max)
 	patch_u32(&m.e, frame_imm_offset, u32(frame_alloc))
 	// The peephole never spans procedures.
 	pb.m.e.peep.enabled = false
