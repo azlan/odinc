@@ -1727,6 +1727,9 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			sd.poly_defaults = defaults
 		}
 		sd.where_expr = lower_where_clauses(l, v.list2)
+		if sd.where_expr != nil {
+			fixup_bare_poly_where(sd.where_expr, l.helper.poly_scope[:], sd.poly_names)
+		}
 		if emit {
 			append(&l.structs, sd)
 		}
@@ -1794,6 +1797,9 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			ud.poly_defaults = defaults_u
 		}
 		ud.where_expr = lower_where_clauses(l, v.list2)
+		if ud.where_expr != nil {
+			fixup_bare_poly_where(ud.where_expr, l.helper.poly_scope[:], ud.poly_names)
+		}
 		if emit {
 			append(&l.unions, ud)
 		}

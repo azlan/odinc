@@ -226,6 +226,52 @@ fixup_bare_poly_params :: proc(params: []ast.Param, returns: []ast.Param, return
 	}
 }
 
+// fixup_bare_poly_expr applies the polymorphic-name fixup to the type operands
+// inside a where-clause expression (`size_of(T)`, `type_is_integer(T)`, ...).
+// The where clause is part of the signature, so a bare `T` there is the
+// polymorphic parameter - the same rule fixup_bare_poly_params applies to
+// parameter and return types - and must not be captured by a same-named type
+// from another package.
+fixup_bare_poly_expr :: proc(e: ^ast.Expr, introduced: []string) {
+	if e == nil {
+		return
+	}
+	if e.type_expr != nil {
+		fixup_bare_poly_te(e.type_expr, introduced)
+	}
+	fixup_bare_poly_expr(e.left, introduced)
+	fixup_bare_poly_expr(e.right, introduced)
+	fixup_bare_poly_expr(e.low, introduced)
+	fixup_bare_poly_expr(e.high, introduced)
+	for a in e.args {
+		fixup_bare_poly_expr(a, introduced)
+	}
+	for k in e.key_exprs {
+		fixup_bare_poly_expr(k, introduced)
+	}
+}
+
+// fixup_bare_poly_where applies the polymorphic-name fixup to a where clause
+// with the enclosing and the declaration's own polymorphic names in scope.
+// `own` may be empty.
+fixup_bare_poly_where :: proc(e: ^ast.Expr, base: []string, own: []string) {
+	if e == nil {
+		return
+	}
+	intro_buf: [32]string
+	intro := stack_strings(intro_buf[:])
+	for n in base {
+		append_fast(&intro, n)
+	}
+	for n in own {
+		append_fast(&intro, n)
+	}
+	fixup_bare_poly_expr(e, intro[:])
+	if raw_data(intro) != raw_data(intro_buf[:]) {
+		delete(intro)
+	}
+}
+
 hex_digit_value :: proc(c: u8) -> (u64, bool) {
 	switch {
 	case c >= '0' && c <= '9':

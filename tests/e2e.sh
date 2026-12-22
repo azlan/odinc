@@ -14993,6 +14993,22 @@ main :: proc() {
 }'
 
 
+# A `size_of(T)` in a where clause resolves T to the declaration's own
+# polymorphic parameter, not to a same-named type in the calling package
+# (here a package-level `T :: ^int`): the where clause used to evaluate
+# against the package type and reject the call.
+build_and_run_output where_sizeof_poly_shadowed_by_package_type 0 $'ABC\n0' 'package main
+import "core:fmt"
+T :: ^int
+S :: struct($T: typeid) where size_of(T) == 2 { x: T }
+main :: proc() {
+	a := [3]u16{65, 66, 67}
+	fmt.printf("%s\n", a)
+	s: S(u16)
+	fmt.println(s.x)
+}'
+
+
 build_and_run_output f16_literals_conversions_and_arithmetic 0 $'   0 0\n8000 -0\n7c00 +Inf\nfc00 -Inf\n   1 5.9604645e-08\n7bff 65504\n7c01 NaN\nfe00 NaN\n3e00 3e00\nbc00 bc00\n2e66 2e66\n7bff 7bff\n   1    1\n   0    0\n7c00 7c00\n3.75 -0.75 3.375 0.6665039 -1.5\nfalse true false false false false false false false false\n1.5 2.25 1.5 1.5\n2.125 1.5 3.75 64511 31743\n3 -2 0.0999755859375 3 -4\n1.5 1.500' 'package main
 import "core:fmt"
 G: f16 = 1.5

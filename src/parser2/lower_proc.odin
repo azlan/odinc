@@ -174,6 +174,12 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 	copy(pd.enclosing_poly_names, l.helper.poly_scope[:])
 
 	pd.where_expr = lower_where_clauses(l, n.list2)
+	if pd.where_expr != nil && (len(pd.poly_names) > 0 || len(l.helper.poly_scope) > 0) {
+		// The where clause is part of the signature: mark bare polymorphic
+		// names in it like the parameter and return types above, so a
+		// same-named type from another package cannot capture `size_of(T)`.
+		fixup_bare_poly_where(pd.where_expr, l.helper.poly_scope[:], pd.poly_names)
+	}
 
 	if n.b == nil {
 		// `proc(...) ---`: an uninitialized procedure declaration.
@@ -795,6 +801,9 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			inject_nested_struct_poly_params(&sd)
 		}
 		sd.where_expr = lower_where_clauses(l, v.list2)
+		if sd.where_expr != nil {
+			fixup_bare_poly_where(sd.where_expr, l.helper.poly_scope[:], sd.poly_names)
+		}
 		idx := len(l.helper.nested_structs)
 		append(&l.helper.nested_structs, sd)
 		return marker(l, int(name_node.begin), 2, idx, 1)
@@ -859,6 +868,9 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		collect_union_poly_names(l, &ud)
 		inject_nested_union_poly_params(&ud)
 		ud.where_expr = lower_where_clauses(l, v.list2)
+		if ud.where_expr != nil {
+			fixup_bare_poly_where(ud.where_expr, l.helper.poly_scope[:], ud.poly_names)
+		}
 		idx := len(l.helper.nested_unions)
 		append(&l.helper.nested_unions, ud)
 		return marker(l, int(name_node.begin), 4, idx, 1)
