@@ -329,7 +329,8 @@ resume is only worth it once `sema.session_import` is cheaper than the check
 it replaces (sema is ~440 ms on OLS): it is the next step, not a solved one.
 What is solved: the save skip (an unchanged entry is not rewritten) and the
 identity records (the foundation for re-checking edited imported procedures
-instead of rejecting them).
+instead of rejecting them). The import itself was then made ~4x cheaper in
+the M8.218 section below.
 
 ## M8.200 (tentative) - dependency edits served from the live daemon
 
@@ -559,3 +560,116 @@ only when the request actually stored a new cache (`new_cache_ar.total > 0`).
 - `tools/incr_diff.py` on stdlib suites (byte-exact).
 - The OLS binary built through the daemon runs (`ols version`) and answers an
   LSP initialize identically to a full build.
+
+## M8.218 (tentative) - a session import cheaper than the check it replaces
+
+Status: implemented. On OLS the session import is now ~2.5x cheaper than
+before and ~2.2x cheaper than the full check it replaces.
+
+### The gap
+
+After M8.188 the resume was measured but not yet a win: the 58 MB OLS entry
+took ~450-470 ms of payload import (595 ms including the entry load and the
+type-table validation), about the same as the ~500-530 ms check it replaces,
+so a fresh process (no daemon) gained nothing by resuming. Stage timings
+(`ODINC_DEBUG_SESSION=1`, printed by `session_import` and `program_import`)
+split the ~568 ms `session resume` on OLS (5977 procedures):
+
+| stage | before ms |
+| --- | ---: |
+| type table identity import | 10 |
+| checked program (5977 procedure records, 56 MB) | 428 |
+| const environment | 12 |
+| session tables (templates, instantiations, groups) | 18 |
+| type-table fingerprint (re-export + hash) | 12 |
+| per-procedure content hashes | 48 |
+| session entry load (58 MB read + identity block) | 26 |
+
+### Root cause
+
+The checked program import was the dominant term, and inside it two costs
+that had nothing to do with the data being large:
+
+1. **Every scalar read was a function call around a byte loop.**
+   `persist.get_u64` assembled the value with `for i in 0..<8 { v |= u64(b[i]) << ... }`
+   over a slice returned by `r_raw`. The direct backend has no general
+   inlining, does not unroll the loop and does not hoist the per-index bounds
+   checks: callgrind measured **~527 instructions for one 8-byte read**, and
+   `get_u64` with its callees was 30% of the whole resume build. The writer
+   had the mirror image.
+2. **The AST lookups were linear per record.** Re-attaching borrowed
+   declarations (parameter/return defaults, generic templates, const
+   environment entries) scanned the whole flattened file for every stored
+   procedure or entry - O(procedures x declarations), ~8% of the build.
+
+### Design
+
+1. **persist scalar access** (`src/persist/persist.odin`): `get_u8/u16/u32/u64`
+   and `put_u16/u32/u64` now do one unaligned machine access
+   (`intrinsics.unaligned_load/store`) with a single bounds check on
+   little-endian targets; the byte-wise path is kept under
+   `when ODIN_ENDIAN == .Big`. `get_int`/`get_f64` are flattened onto
+   `get_u64`. The wire format is untouched: the bytes are identical.
+2. **Fixed-width runs decoded as one block** (`src/checked/serialize.odin`):
+   an `Expr` record is `head(63 bytes) + variable fields + tail(48 bytes)`,
+   a `Stmt` record `head(22) + ... + tail(28)`, a `Local` `head(39) + ...`.
+   `#packed` mirrors of those runs (`Expr_Head`, `Expr_Tail`, `Stmt_Head`,
+   `Stmt_Tail`, `Local_Head`) are read with a single `persist.get_block` and
+   the fields are assigned from the mirror - no call per field, no bounds
+   check per field. The writers are unchanged, so the format is identical;
+   `#assert(size_of(...) == ...)` pins each mirror to the writer's widths, and
+   any drift desynchronizes the record, which the exact-consumption check and
+   the content hashes reject (fallback to a full check, never a wrong resume).
+3. **Indexed AST lookups**: `checked.Ast_Proc_Index` (name -> first
+   declaration, name -> the only declaration when unique) is built once per
+   program import/export; `sema.Ast_Decl_Index` (name -> procedure,
+   (name,position) -> const) once per session import. The lookup semantics are
+   unchanged (first match wins; the template lookup still refuses a name with
+   no or several declarations).
+
+### Measurements
+
+9 interleaved rounds, two compiler binaries (this tree and its parent
+cd8d123c), private cache directories, medians of `-show-timings` values,
+`ODINC_NO_INCREMENTAL=1` (fresh process, no daemon); each resume round starts
+from a pristine seeded entry and applies one body edit to a live procedure.
+
+OLS, file entry:
+
+| metric | before ms | after ms |
+| --- | ---: | ---: |
+| session import (`session resume`) | 595.4 | **236.5** |
+| full check (`sema`, session disabled) | 533.4 | 517.2 |
+| resume total, one-proc edit | 1538.2 | **1140.2** |
+| check total, same edit | 1570.0 | 1484.0 |
+| warm no-op total | 1337.5 | 958.4 |
+
+bst:
+
+| metric | before ms | after ms |
+| --- | ---: | ---: |
+| session import | 111.6 | **63.0** |
+| full check (`sema`) | 112.0 | 109.4 |
+| resume total, one-proc edit | 345.4 | **303.8** |
+| check total, same edit | 370.4 | 368.8 |
+| warm no-op total | 295.5 | 254.9 |
+
+In the callgrind profile of the baseline resume the session import was 70% of
+the whole build's instructions; the remaining import is now 93 ms of
+procedure records (265308 expressions), 10 ms of type table, 13 ms of
+type-table validation and 48 ms of per-procedure content hashing. The check
+total is unchanged (the persist speedups also help the cached paths
+slightly, within noise here).
+
+### Verification
+
+- Unit: `sema.test_session_roundtrip` (export -> import -> re-export is
+  byte-identical; the delta-save mirror agrees with the export),
+  `driver.test_session_persist_probe`, the x64, ir and driver suites.
+- E2E: the full suite (1477 cases, including the whole incremental section
+  and the persistent daemon session cases) passes.
+- `tools/incr_diff.py` on strings, fmt, slice and encoding/json: 4/4 agree,
+  0 diverge (byte-exact).
+- The OLS binary built through a resume runs (`ols version`) and answers an
+  LSP `initialize` byte-identically to a full build (the binaries differ, as
+  documented above: a resumed build re-emits into the previous layout).
