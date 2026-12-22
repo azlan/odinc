@@ -10779,3 +10779,46 @@ memory changes disabled, and test binaries of `src/ir` built with
 `-backend:ssa` are flaky even when the budget sends everything to the direct
 emitter (the base compiler shows the same 3-of-5 failures). The direct test
 binary passes 54/54 deterministically; fixing SSA codegen is out of scope here.
+
+## M8.206 (tentative) Forced-SSA e2e sweep round 6: no semantic failures, 22 direct-only cache cases
+
+**Sweep.** `ODIN_ROOT=$HOME/code/Odin ODINC_BACKEND=ssa ODINC_NO_CACHE=1
+ODIN_TEST_THREADS=2 ./tests/e2e.sh` after `./build.sh`, under `flock`,
+`ulimit -v 8000000` and a 2 h timeout, run twice. Both runs: **1449 passed,
+22 failed** (identical failure sets) of 1471 result lines. Round 5 (M8.186) was
+1443/18 of 1461. The two test-mode runner deadlocks open then now pass under
+forced SSA - `odinc_test_mode_expect_assert` 5/5 clean runs and
+`odinc_test_mode_simultaneous_traps` 10/10 - from M8.191's runtime-assert
+lowering. The bst timing gate passed in both runs (126 ms, 120 ms), so there
+was no load-flaky case either.
+
+**Triage: 22 failures, all (a) direct-only by design.** Every one is in the
+four cache sections of the suite and asserts that a Direct-only driver feature
+engaged; interface pruning, package emission, emission replay, session
+persistence and the daemon's link cache are all gated on `backend == .Direct`
+(`src/driver/driver.odin`). The SSA builds inside these cases still compile and
+run correctly - each failure is a "feature not reported" assertion, never a
+wrong result. A direct-backend run of the same suite in the same tree has
+**0 failures**, and the one result line the SSA run lacks is
+`session_corrupt_entry_recovers`, which is nested under a seed build that never
+writes a session entry under SSA (skipped, not failed).
+
+| group | cases | category | why |
+| --- | --- | --- | --- |
+| incremental cache | `incremental_main_edit_reuses_semantic_state`, `incremental_dependency_body_edit`, `incremental_emit_replay_matches_full_build`, `incremental_const_edit_matches_full_build` | (a) | each asserts the daemon path (`timings: incremental`, dependency re-parse, replay), gated |
+| link cache | `incremental_link_cache_patches` | (a) | the link cache is only reachable through the incremental daemon |
+| emission replay | `emit_replay_reuses_unchanged_procs`, `emit_replay_dep_edit_replays_changed_procs`, `emit_replay_partial_with_helpers`, `emit_replay_folded_fixup_spans`, `emit_replay_daemon_refreshes_entry`, `emit_replay_comment_edit_replays_all`, `emit_replay_on_by_default` | (a) | each greps for `timings: emit replay (`, gated |
+| interface pruning | `build_iface_prunes_and_matches` (3 rounds), `build_iface_retries_on_replay_miss` (3 rounds), `build_iface_incomplete_decl_retries` | (a) | pruning and its replay retry are gated |
+| package emit | `pkg_emit_rodata_string_reference_replays` | (a) | the package emission store is gated |
+| session persistence | `session_resume_after_daemon_restart`, `session_structural_edit_prunes` | (a) | the seed builds require a saved session entry, gated |
+
+The count moved from round 5's 16 to 22 because the cache sections have grown
+with the cache work since M8.186 (suite 1461 -> 1471 cases): link cache,
+package-emit rodata replay, session structural-edit pruning and the replay
+daemon-refresh/comment-edit/on-by-default cases are all newer than round 5.
+No category (b) or (c) case appeared, so no fix or new INTERP/PAIR regression
+case was needed in this round.
+
+**Suites under flock** (`ODIN_ROOT=$HOME/code/Odin ODINC_NO_CACHE=1`,
+`ODINC_BIN` set, `ODIN_TEST_THREADS=2`): `odin test src/ir` 54/54 (1 m 35 s) and
+`odin test src/backend/x64` 133/133.
