@@ -1903,10 +1903,15 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		}
 		pkg_cache.require_replay = make([]bool, len(program.procs))
 		for &p, i in program.procs {
-			// Foreign stubs and builtin wrappers emit no procedure text: the
-			// backend lowers them from the name and signature, which the
-			// interface carries, so a missing record cannot lose a body.
-			if p.is_foreign || p.is_builtin_wrapper || p.is_stub {
+			// Only foreign stubs are exempt. The backend lowers them from the
+			// name and signature, which the interface carries, so a missing
+			// record cannot lose a body. Builtin wrappers are NOT exempt:
+			// every base:runtime procedure is marked one by the package
+			// loader (packages.odin), and plenty of them have real bodies -
+			// a refused replay would emit an empty stub for them instead.
+			// A stub declaration has no body by definition, so the empty
+			// body the emitter produces is what a full build produces too.
+			if p.is_foreign || p.is_stub {
 				continue
 			}
 			pi := types.package_index_of_name(p.name)

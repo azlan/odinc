@@ -26820,7 +26820,12 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		// on the procedure itself, not on package classification, so a pruned
 		// or partially pruned program cannot miss it.
 		pd_ab := &m.program.procs[i]
-		needs_store := pd_ab.from_interface && !pd_ab.is_foreign && !pd_ab.is_builtin_wrapper && !pd_ab.is_stub
+		// A procedure with no checked body must replay, whatever else it is:
+		// base:runtime procedures are all marked builtin wrappers, and many
+		// of them have real bodies, so the wrapper exemption would let a
+		// refused replay emit an empty stub. Foreign stubs lower from the
+		// signature alone and stub declarations have no body by definition.
+		needs_store := pd_ab.from_interface && !pd_ab.is_foreign && !pd_ab.is_stub
 		if pkg_cache != nil && ((pkg_cache.require_replay != nil && i < len(pkg_cache.require_replay) && pkg_cache.require_replay[i]) || needs_store) {
 			pkg_cache.aborted = true
 			pkg_cache.abort_name = pd_ab.name
