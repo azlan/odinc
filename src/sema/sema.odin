@@ -41623,14 +41623,15 @@ force_local_const_marks :: proc(c: ^Checker, saved_len: int) -> bool {
 }
 
 // expr_diverges reports whether an expression never transfers control back:
-// a panic/unreachable (lowered to Panic) or a call to a `-> !` procedure.
+// a panic/unreachable (lowered to Panic), a trap, or a call to a `-> !`
+// procedure.
 @(private)
 expr_diverges :: proc(c: ^Checker, e: ^checked.Expr) -> bool {
 	if e == nil {
 		return false
 	}
 	#partial switch e.kind {
-	case .Panic:
+	case .Panic, .Trap:
 		return true
 	case .Call:
 		if e.callee >= 0 && e.callee < len(c.program.procs) {
