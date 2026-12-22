@@ -53778,6 +53778,250 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 	return all_ok
 }
 
+// name_declared_by_file reports whether the AST file declares `name` as a
+// procedure, constant, global or type. A new procedure with one of those names
+// would be a redeclaration (or an overload the full pipeline resolves), which
+// this single-procedure path does not model.
+@(private)
+name_declared_by_file :: proc(f: ^ast.File, name: string, self: ^ast.Proc) -> bool {
+	if f == nil {
+		return false
+	}
+	for &p in f.procs {
+		if &p == self { continue }
+		if p.name == name { return true }
+	}
+	for &cd in f.consts {
+		if cd.name == name { return true }
+	}
+	for &gd in f.globals {
+		if gd.name == name { return true }
+	}
+	for &sd in f.structs {
+		if sd.name == name { return true }
+	}
+	for &ed in f.enums {
+		if ed.name == name { return true }
+	}
+	for &dd in f.distincts {
+		if dd.name == name { return true }
+	}
+	for &ud in f.unions {
+		if ud.name == name { return true }
+	}
+	for &bd in f.bit_sets {
+		if bd.name == name { return true }
+	}
+	for &pd in f.proc_types {
+		if pd.name == name { return true }
+	}
+	for &sd in f.simd_types {
+		if sd.name == name { return true }
+	}
+	for &gd in f.proc_groups {
+		if gd.name == name || call_base_name(gd.name) == call_base_name(name) { return true }
+	}
+	return false
+}
+
+// session_add_proc checks one procedure that is new to the session's AST (its
+// declaration did not exist when the session was checked): the signature is
+// resolved, a checked record is appended to the program and the body is
+// checked through the session's edit path (recheck_session_procs). It is
+// restricted to plain top-level, non-generic, attribute-free procedures with a
+// name that collides with nothing, and it refuses whenever the check adds any
+// other program entry (global, template, instantiation, group), so the rest of
+// the session is exactly what it was. Any other declaration, or any error in
+// the new procedure, returns false and the caller falls back to a full check
+// (which reports the diagnostics).
+session_add_proc :: proc(s: ^Session, apd_index: int, diags: ^diag.List) -> bool {
+	if s == nil || s.file == nil || apd_index < 0 || apd_index >= len(s.file.procs) || apd_index >= len(s.proc_index_of_apd) {
+		return false
+	}
+	apd := &s.file.procs[apd_index]
+	if s.proc_index_of_apd[apd_index] >= 0 { return false }
+	// Generic templates, nested procedures and foreign/asm declarations have
+	// separate registration paths.
+	if apd.parent_proc_name != "" || len(apd.poly_names) > 0 || len(apd.enclosing_poly_names) > 0 { return false }
+	if apd.is_foreign || apd.is_stub || apd.is_asm || apd.naked || apd.is_disabled || apd.is_test || apd.is_init || apd.is_fini || apd.is_export || apd.is_builtin_wrapper { return false }
+	if apd.where_expr != nil || apd.disabled_expr != nil || apd.export_expr != nil || apd.link_name_expr != nil || apd.when_tag.cond != nil { return false }
+	if apd.c_conv || apd.optional_ok || len(apd.target_features) > 0 || apd.deferred_kind != .None { return false }
+	if apd.futex.expr != nil || apd.futex_parameter.expr != nil || apd.synchronizes.expr != nil || apd.synchronizes_shared.expr != nil { return false }
+	if apd.name == "main" || apd.name == "context" || apd.name == "_" {
+		return false
+	}
+	for &im in s.file.imports {
+		if im.alias == apd.name {
+			return false
+		}
+	}
+	// The name must be new to the program (declaration or overload group).
+	if _, exists := strtab.get(&s.program.proc_first_by_name, apd.name); exists { return false }
+	base := call_base_name(apd.name)
+	if _, exists := strtab.get(&s.program.proc_base_index, base); exists { return false }
+	for &g in s.proc_groups {
+		if g.name == apd.name || call_base_name(g.name) == base { return false }
+	}
+	for &g in s.program.globals {
+		if g.name == apd.name { return false }
+	}
+	if name_declared_by_file(s.file, apd.name, apd) {
+		return false
+	}
+	if _, is_type := types.lookup_alias(&s.program.types, apd.name); is_type { return false }
+
+	saved_procs := len(s.program.procs)
+	saved_types := len(s.program.types.infos)
+	saved_globals := len(s.program.globals)
+	saved_templates := len(s.templates)
+	saved_insts := len(s.instantiations)
+	saved_groups := len(s.proc_groups)
+
+	s.const_env.diags = diags
+	s.const_env.tt = &s.program.types
+	s.const_env.program = &s.program
+	s.const_env.enums = &s.enum_infos
+	c: Checker
+	c.program = &s.program
+	c.const_env = &s.const_env
+	c.enums = &s.enum_infos
+	c.ast_file = s.file
+	c.file_globals = s.file.globals
+	c.diags = diags
+
+	cp: checked.Procedure
+	cp.name = apd.name
+	cp.context_local = -1
+	cp.variadic_index = -1
+	cp.variadic_elem = types.INVALID
+	cp.is_variadic = apd.variadic
+	cp.has_context = !apd.contextless
+	cp.foreign_link_name = apd.foreign_link_name
+	cp.optional_ok = apd.optional_ok
+	cp.no_bounds_check = apd.no_bounds_check || checked.no_bounds_check_all
+	cp.force_inline = apd.force_inline
+	cp.force_no_inline = apd.force_no_inline
+	for &param in apd.params {
+		if param.name != "" && param.name[0] == '$' { return false }
+		if param.type_expr == nil || param.default_expr != nil { return false }
+		for i in 0 ..< len(cp.locals) {
+			if cp.locals[i].name == param.name && param.name != "" && param.name != "_" { return false }
+		}
+		ste := scoped_type_expr_begin(&c, param.type_expr)
+		pt, pt_ok := resolve_type_expr(&s.program.types, param.type_expr, diags, "parameter type")
+		scoped_type_expr_end(&c, &ste)
+		if !pt_ok || pt == types.INVALID || pt == types.VOID { return false }
+		if param.variadic {
+			cp.variadic_elem = pt
+			cp.variadic_index = len(cp.locals)
+			pt = types.add_slice(&s.program.types, pt)
+		}
+		by_ptr := param.by_ptr && !param.variadic
+		if by_ptr {
+			pt = types.add_pointer(&s.program.types, pt)
+		}
+		append_fast(&cp.locals, checked.Local{name = param.name, type = pt, pos = param.name_pos, any_int = param.any_int, by_ptr = by_ptr})
+	}
+	cp.param_count = len(cp.locals)
+	if len(apd.returns) > 0 {
+		for &rp in apd.returns {
+			if rp.type_expr == nil || rp.default_expr != nil { return false }
+			ste := scoped_type_expr_begin(&c, rp.type_expr)
+			rt, rt_ok := resolve_type_expr(&s.program.types, rp.type_expr, diags, "return type")
+			scoped_type_expr_end(&c, &ste)
+			if !rt_ok || rt == types.INVALID || rt == types.VOID { return false }
+			li := -1
+			if rp.name != "" {
+				for loc in cp.locals {
+					if loc.name == rp.name { return false }
+				}
+				li = len(cp.locals)
+				append_fast(&cp.locals, checked.Local{name = rp.name, type = rt, pos = rp.name_pos})
+			}
+			append_fast(&cp.returns, checked.Return_Info{type = rt, name = rp.name, local = li})
+		}
+	} else if apd.return_type != nil {
+		if apd.return_type.name == "never" {
+			cp.is_never = true
+		}
+		ste := scoped_type_expr_begin(&c, apd.return_type)
+		rt, rt_ok := resolve_type_expr(&s.program.types, apd.return_type, diags, "return type")
+		scoped_type_expr_end(&c, &ste)
+		if !rt_ok || rt == types.INVALID || (rt == types.VOID && apd.return_type.name != "never") { return false }
+		if !cp.is_never {
+			append_fast(&cp.returns, checked.Return_Info{type = rt, local = -1})
+		}
+	}
+	if len(cp.returns) == 0 {
+		cp.return_type = types.VOID
+	} else if len(cp.returns) == 1 {
+		cp.return_type = cp.returns[0].type
+	} else {
+		cp.return_type = types.VOID
+	}
+	if cp.has_context {
+		has_user_context := false
+		for loc in cp.locals {
+			if loc.name == "context" {
+				has_user_context = true
+				break
+			}
+		}
+		if has_user_context {
+			cp.has_context = false
+		} else {
+			cp.context_local = len(cp.locals)
+			append_fast(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&s.program.types, apd.name, true, apd.body), pos = apd.name_pos})
+		}
+	} else if apd.contextless && ast_body_uses_context(apd.body) {
+		cp.context_local = len(cp.locals)
+		append_fast(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&s.program.types, apd.name, false, apd.body), pos = apd.name_pos})
+	}
+	cp.body_local_base = len(cp.locals)
+
+	// The body check below takes a pointer into program.procs: never let an
+	// append during it move the backing array.
+	reserve(&s.program.procs, len(s.program.procs) + 1)
+	pi := len(s.program.procs)
+	append_fast(&s.program.procs, cp)
+	s.proc_index_of_apd[apd_index] = pi
+	register_proc_index(&s.program, apd.name, pi)
+
+	diag_count := len(diags.items)
+	body_ok := recheck_session_procs(s, []int{apd_index}, diags)
+	ok := body_ok && len(diags.items) == diag_count
+	// Only the one procedure may have been added: a new global, template,
+	// instantiation or group would change what a later request may assume
+	// about the session, and a new type could change the emission order of
+	// the type-info tables against a fresh build.
+	if ok && (len(s.program.procs) != saved_procs + 1 ||
+	   len(s.program.types.infos) != saved_types ||
+	   len(s.program.globals) != saved_globals ||
+	   len(s.templates) != saved_templates ||
+	   len(s.instantiations) != saved_insts ||
+	   len(s.proc_groups) != saved_groups) {
+		ok = false
+	}
+	// Roll the program back: the session keeps no checked record for this
+	// procedure (it stays a checked-clean but un-charted AST entry), so the
+	// emission cache captured from the previous program stays exactly valid
+	// and the request replays every procedure. The name indexes are rebuilt
+	// from the rolled-back procedure list, which is how the check built them.
+	checked.destroy_procedure(&s.program.procs[pi])
+	resize(&s.program.procs, saved_procs)
+	s.proc_index_of_apd[apd_index] = -1
+	strtab.destroy(&s.program.proc_first_by_name)
+	strtab.destroy(&s.program.proc_count_by_name)
+	strtab.destroy(&s.program.proc_base_index)
+	strtab.init(&s.program.proc_first_by_name, len(s.program.procs) + 16)
+	strtab.init(&s.program.proc_count_by_name, len(s.program.procs) + 16)
+	strtab.init(&s.program.proc_base_index, len(s.program.procs) + 16)
+	for &p, pidx in s.program.procs {
+		register_proc_index(&s.program, p.name, pidx)
+	}
+	return ok
+}
+
 @(private)
 invalidate_const_name_entries_int :: proc(m: ^map[string]int, names: map[string]bool) {
 	if m == nil || len(m^) == 0 {

@@ -1798,6 +1798,11 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 					session_warm = true
 					program = inc_state.session.program
 					checked_ok = true
+					// An edit replay may have changed the main file's
+					// declaration counts (a served procedure addition);
+					// the save below pairs these counts with the session's
+					// body hashes, which the edit path already updated.
+					main_counts_before = inc_state.main_counts
 				} else if session_persist_debug() {
 					fmt.eprintfln("session persist: edit replay failed (%d diagnostics)", len(diags.items))
 					for d in diags.items {

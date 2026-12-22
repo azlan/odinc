@@ -21196,6 +21196,85 @@ else
 	fail=$((fail + 1))
 fi
 
+# 10d2. Adding a procedure to the main file is served from the live session:
+# the new procedure is checked on its own (its signature resolved, its body
+# through the session edit path), every existing procedure replays, and the
+# binary matches a full build byte for byte. A later body edit of the added
+# procedure is checked afresh the same way, and a semantic error in it still
+# fails the build with the checker's diagnostic.
+cat > "$INC_DIR/add_proc.odin" <<'EOF'
+package main
+
+base :: proc() -> int {
+	return 3
+}
+
+main :: proc() -> int {
+	return base()
+}
+EOF
+addproc_full_matches() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/add_proc.odin" -o "$INC_DIR/add_proc_full" >/dev/null 2>&1 &&
+	cmp -s "$INC_DIR/add_proc_prog" "$INC_DIR/add_proc_full"
+}
+if inc_build build "$INC_DIR/add_proc.odin" -o "$INC_DIR/add_proc_prog" >"$TMP/inc10d2.out" 2>"$TMP/inc10d2.err" &&
+   inc_run_exit "$INC_DIR/add_proc_prog" 3; then
+	addproc_ok=1
+	# Insert a dead helper before `base`.
+	sed -i 's/^base :: proc/helper :: proc(x: int) -> int {\n\treturn x * 3\n}\n\nbase :: proc/' "$INC_DIR/add_proc.odin"
+	if ! { inc_build build -show-timings "$INC_DIR/add_proc.odin" -o "$INC_DIR/add_proc_prog" >"$TMP/inc10d2b.out" 2>"$TMP/inc10d2b.err" &&
+	       inc_run_exit "$INC_DIR/add_proc_prog" 3 &&
+	       grep -q "timings:   incremental" "$TMP/inc10d2b.err" &&
+	       ! grep -q "timings: sema" "$TMP/inc10d2b.err" &&
+	       addproc_full_matches; }; then
+		addproc_ok=0
+		cat "$TMP/inc10d2b.err" >&2
+	fi
+	# The first body edit of the added procedure is checked afresh as well.
+	sed -i 's/return x \* 3/return x * 4/' "$INC_DIR/add_proc.odin"
+	if [[ $addproc_ok == 1 ]] && ! { inc_build build -show-timings "$INC_DIR/add_proc.odin" -o "$INC_DIR/add_proc_prog" >"$TMP/inc10d2c.out" 2>"$TMP/inc10d2c.err" &&
+	       inc_run_exit "$INC_DIR/add_proc_prog" 3 &&
+	       grep -q "timings:   incremental" "$TMP/inc10d2c.err" &&
+	       ! grep -q "timings: sema" "$TMP/inc10d2c.err" &&
+	       addproc_full_matches; }; then
+		addproc_ok=0
+		cat "$TMP/inc10d2c.err" >&2
+	fi
+	# A semantic error in the added procedure still fails the build.
+	sed -i 's/return x \* 4/return x * 4 + missing_name/' "$INC_DIR/add_proc.odin"
+	if [[ $addproc_ok == 1 ]]; then
+		if inc_build build "$INC_DIR/add_proc.odin" -o "$INC_DIR/add_proc_prog" >"$TMP/inc10d2d.out" 2>"$TMP/inc10d2d.err"; then
+			echo "FAIL incremental_add_proc_resumes: erroneous added procedure was accepted" >&2
+			addproc_ok=0
+		elif ! grep -q "undeclared identifier 'missing_name'" "$TMP/inc10d2d.err"; then
+			addproc_ok=0
+			cat "$TMP/inc10d2d.err" >&2
+		fi
+	fi
+	sed -i 's/return x \* 4 + missing_name/return x * 4/' "$INC_DIR/add_proc.odin"
+	# Cleanup: removing it again is served by the image cache or a full build
+	# (the incr_stream harness measures the served removal), it only has to
+	# produce the right program.
+	sed -i '/^helper :: proc/,/^}$/d' "$INC_DIR/add_proc.odin"
+	if [[ $addproc_ok == 1 ]] && ! { inc_build build "$INC_DIR/add_proc.odin" -o "$INC_DIR/add_proc_prog" >"$TMP/inc10d2e.out" 2>"$TMP/inc10d2e.err" &&
+	       inc_run_exit "$INC_DIR/add_proc_prog" 3 &&
+	       addproc_full_matches; }; then
+		addproc_ok=0
+		cat "$TMP/inc10d2e.err" >&2
+	fi
+	if [[ $addproc_ok == 1 ]]; then
+		echo "ok   incremental_add_proc_resumes"
+		pass=$((pass + 1))
+	else
+		echo "FAIL incremental_add_proc_resumes" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_add_proc_resumes: initial build failed" >&2
+	cat "$TMP/inc10d2.err" >&2
+	fail=$((fail + 1))
+fi
+
 # 10e. A constant used in a when condition falls back to a full rebuild (the
 # session keeps instantiations from the previously checked branch) and still
 # matches a full build byte for byte.

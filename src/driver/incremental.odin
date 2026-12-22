@@ -2329,6 +2329,344 @@ inc_debug_log :: proc(format: string, args: ..any) {
 }
 
 
+// proc_skel_fp is a procedure's declaration skeleton fingerprint (name and
+// signature; no positions, no body).
+@(private)
+proc_skel_fp :: proc(p: ast.Proc) -> packages.Fingerprint {
+	fp := packages.fingerprint_new()
+	hash_proc_skeleton(&fp, p)
+	return fp
+}
+
+// incremental_try_added_proc serves a main-file edit that adds exactly one
+// plain procedure and changes nothing else: the existing procedures keep
+// their bodies, the file's other declarations (constants, globals, types,
+// imports, groups) are skeleton-identical, and the new procedure checks
+// cleanly through sema.session_add_proc. The added procedure is spliced into
+// the session's flattened AST at its source position and becomes a regular
+// part of the session (its checked record is appended to the program).
+// Anything else returns false and the caller falls back to a full check.
+@(private)
+incremental_try_added_proc :: proc(state: ^Incremental_State, new_ast: ^ast.File, diags: ^diag.List) -> bool {
+	if state.session.file == nil {
+		return false
+	}
+	old_n := state.main_counts.procs
+	new_n := len(new_ast.procs)
+	if old_n < 0 || new_n != old_n + 1 {
+		return false
+	}
+	counts := state.main_counts
+	counts.procs = new_n
+	if !counts_equal(new_ast, counts) {
+		return false
+	}
+	// Align old and new procedures by declaration skeleton. The skeleton
+	// hashes the name and the signature and nothing positional, so it is
+	// unique per declaration and unchanged by body edits; exactly one new
+	// procedure may be unmatched.
+	old_sk := make([]packages.Fingerprint, old_n)
+	defer delete(old_sk)
+	new_sk := make([]packages.Fingerprint, new_n)
+	defer delete(new_sk)
+	for i in 0 ..< old_n {
+		old_sk[i] = proc_skel_fp(state.session.file.procs[i])
+	}
+	for i in 0 ..< new_n {
+		new_sk[i] = proc_skel_fp(new_ast.procs[i])
+	}
+	k := -1
+	for i in 0 ..< new_n {
+		matches := 0
+		for j in 0 ..< old_n {
+			if fingerprints_equal(new_sk[i], old_sk[j]) {
+				matches += 1
+			}
+		}
+		if matches == 0 {
+			if k >= 0 {
+				return false
+			}
+			k = i
+		} else if matches > 1 {
+			return false
+		}
+	}
+	if k < 0 {
+		return false
+	}
+	for j in 0 ..< old_n {
+		matches := 0
+		for i in 0 ..< new_n {
+			if fingerprints_equal(new_sk[i], old_sk[j]) {
+				matches += 1
+			}
+		}
+		if matches != 1 {
+			return false
+		}
+	}
+	// Every existing procedure must keep its body: a simultaneous body edit
+	// could make the added procedure reachable, and a reachable added
+	// procedure would be emitted into the previous layout (not byte-identical
+	// to a full build).
+	for i in 0 ..< old_n {
+		j := i if i < k else i + 1
+		if !fingerprints_equal(hash_proc_body(new_ast, j), state.body_hashes[i]) {
+			return false
+		}
+	}
+	// The file skeleton without the added procedure must be the session's:
+	// every other declaration (and constant value) is unchanged.
+	tmp_procs := make([]ast.Proc, old_n)
+	defer delete(tmp_procs)
+	copy(tmp_procs[:k], new_ast.procs[:k])
+	copy(tmp_procs[k:], new_ast.procs[k + 1:])
+	tmp_file := new_ast^
+	tmp_file.procs = tmp_procs
+	if !fingerprints_equal(incremental_fp_with_flattened_loads(hash_file_skeleton(&tmp_file, state.main_counts), state), state.skel_hash) {
+		return false
+	}
+	// A #load in the added procedure would change the flattened load
+	// fingerprint the caches above are keyed by.
+	if _, has_load := proc_load_fp(new_ast, k); has_load {
+		return false
+	}
+	if !incremental_plain_proc_guard(&new_ast.procs[k]) {
+		return false
+	}
+	// Splice the procedure into the session's flattened AST (the main file's
+	// procedures are its prefix) and shift the parallel per-procedure tables.
+	old_procs := state.session.file.procs
+	spliced := make([]ast.Proc, len(old_procs) + 1)
+	copy(spliced[:k], old_procs[:k])
+	spliced[k] = new_ast.procs[k]
+	spliced[k].source_id = 1
+	copy(spliced[k + 1:], old_procs[k:])
+	state.session.file.procs = spliced
+	old_map := state.session.proc_index_of_apd
+	new_map := make([]int, len(old_map) + 1)
+	copy(new_map[:k], old_map[:k])
+	new_map[k] = -1
+	copy(new_map[k + 1:], old_map[k:])
+	state.session.proc_index_of_apd = new_map
+	old_hashes := state.body_hashes
+	new_hashes := make([]packages.Fingerprint, new_n)
+	copy(new_hashes[:k], old_hashes[:k])
+	new_hashes[k] = hash_proc_body(new_ast, k)
+	copy(new_hashes[k + 1:], old_hashes[k:])
+	state.body_hashes = new_hashes
+	state.main_counts.procs = new_n
+	// Dependency procedure ranges shift with the insertion.
+	incremental_reindex_dep_ranges(state)
+	if !sema.session_add_proc(&state.session, k, diags) {
+		return false
+	}
+	state.skel_hash = incremental_fp_with_flattened_loads(hash_file_skeleton(new_ast, state.main_counts), state)
+	state.skel_base_hash = incremental_fp_with_flattened_loads(hash_file_skeleton_base(new_ast, state.main_counts), state)
+	// The added body may contain #load expressions (rejected above) or nested
+	// declarations: the cached whole-program verdicts describe the old AST.
+	state.load_gate_known = false
+	state.flattened_load_known = false
+	inc_debug_log("served added procedure %s at %d", new_ast.procs[k].name, k)
+	return true
+}
+
+// incremental_plain_proc_guard reports whether a procedure is plain enough
+// for the single-procedure session paths: top-level, non-generic, with no
+// attribute or nested-declaration machinery whose registration lives in the
+// full pipeline.
+@(private)
+incremental_plain_proc_guard :: proc(p: ^ast.Proc) -> bool {
+	if p.parent_proc_name != "" || len(p.poly_names) > 0 || len(p.enclosing_poly_names) > 0 {
+		return false
+	}
+	if p.is_foreign || p.is_stub || p.is_asm || p.naked || p.is_disabled || p.is_test || p.is_init || p.is_fini || p.is_export || p.is_builtin_wrapper {
+		return false
+	}
+	if p.where_expr != nil || p.disabled_expr != nil || p.export_expr != nil || p.link_name_expr != nil || p.when_tag.cond != nil {
+		return false
+	}
+	if p.c_conv || p.optional_ok || len(p.target_features) > 0 || p.deferred_kind != .None {
+		return false
+	}
+	if p.futex.expr != nil || p.futex_parameter.expr != nil || p.synchronizes.expr != nil || p.synchronizes_shared.expr != nil {
+		return false
+	}
+	return true
+}
+
+// incremental_try_removed_proc serves a main-file edit that removes exactly
+// one plain procedure and changes nothing else, provided the removed
+// procedure has no checked record (one added earlier and kept unchecked, or
+// pruned by the session's load): the AST entry and its parallel mappings are
+// dropped and the checked program is untouched, so emission replays every
+// procedure and the binary is the previous one.
+@(private)
+incremental_try_removed_proc :: proc(state: ^Incremental_State, new_ast: ^ast.File) -> bool {
+	if state.session.file == nil {
+		return false
+	}
+	old_n := state.main_counts.procs
+	new_n := len(new_ast.procs)
+	if old_n < 1 || new_n != old_n - 1 {
+		return false
+	}
+	counts := state.main_counts
+	counts.procs = new_n
+	if !counts_equal(new_ast, counts) {
+		return false
+	}
+	old_sk := make([]packages.Fingerprint, old_n)
+	defer delete(old_sk)
+	new_sk := make([]packages.Fingerprint, new_n)
+	defer delete(new_sk)
+	for i in 0 ..< old_n {
+		old_sk[i] = proc_skel_fp(state.session.file.procs[i])
+	}
+	for i in 0 ..< new_n {
+		new_sk[i] = proc_skel_fp(new_ast.procs[i])
+	}
+	k := -1
+	for j in 0 ..< old_n {
+		matches := 0
+		for i in 0 ..< new_n {
+			if fingerprints_equal(new_sk[i], old_sk[j]) {
+				matches += 1
+			}
+		}
+		if matches == 0 {
+			if k >= 0 {
+				return false
+			}
+			k = j
+		} else if matches > 1 {
+			return false
+		}
+	}
+	if k < 0 {
+		return false
+	}
+	for i in 0 ..< new_n {
+		matches := 0
+		for j in 0 ..< old_n {
+			if fingerprints_equal(new_sk[i], old_sk[j]) {
+				matches += 1
+			}
+		}
+		if matches != 1 {
+			return false
+		}
+	}
+	for j in 0 ..< old_n {
+		if j == k {
+			continue
+		}
+		i := j if j < k else j - 1
+		if !fingerprints_equal(hash_proc_body(new_ast, i), state.body_hashes[j]) {
+			return false
+		}
+	}
+	removed := state.session.file.procs[k]
+	if !incremental_plain_proc_guard(&removed) {
+		return false
+	}
+	// Only a procedure the session never checked can be dropped: a checked
+	// record in the program cannot be removed without renumbering it.
+	if state.session.proc_index_of_apd[k] >= 0 {
+		return false
+	}
+	// Its name must not belong to another checked procedure or group.
+	for &p in state.session.program.procs {
+		if p.name == removed.name {
+			return false
+		}
+	}
+	for &g in state.session.proc_groups {
+		for m in g.members {
+			if m >= 0 && m < len(state.session.program.procs) && state.session.program.procs[m].name == removed.name {
+				return false
+			}
+		}
+	}
+	// The whole file skeleton, with the removed procedure put back, must be
+	// the session's: every other declaration is unchanged.
+	tmp_procs := make([]ast.Proc, old_n)
+	defer delete(tmp_procs)
+	copy(tmp_procs[:k], new_ast.procs[:k])
+	tmp_procs[k] = removed
+	copy(tmp_procs[k + 1:], new_ast.procs[k:])
+	tmp_file := new_ast^
+	tmp_file.procs = tmp_procs
+	if !fingerprints_equal(incremental_fp_with_flattened_loads(hash_file_skeleton(&tmp_file, state.main_counts), state), state.skel_hash) {
+		return false
+	}
+	if _, has_load := proc_load_fp(&tmp_file, k); has_load {
+		return false
+	}
+	old_procs := state.session.file.procs
+	spliced := make([]ast.Proc, len(old_procs) - 1)
+	copy(spliced[:k], old_procs[:k])
+	copy(spliced[k:], old_procs[k + 1:])
+	state.session.file.procs = spliced
+	old_map := state.session.proc_index_of_apd
+	new_map := make([]int, len(old_map) - 1)
+	copy(new_map[:k], old_map[:k])
+	copy(new_map[k:], old_map[k + 1:])
+	state.session.proc_index_of_apd = new_map
+	old_hashes := state.body_hashes
+	new_hashes := make([]packages.Fingerprint, new_n)
+	copy(new_hashes[:k], old_hashes[:k])
+	copy(new_hashes[k:], old_hashes[k + 1:])
+	state.body_hashes = new_hashes
+	state.main_counts.procs = new_n
+	incremental_reindex_dep_ranges(state)
+	state.skel_hash = incremental_fp_with_flattened_loads(hash_file_skeleton(new_ast, state.main_counts), state)
+	state.skel_base_hash = incremental_fp_with_flattened_loads(hash_file_skeleton_base(new_ast, state.main_counts), state)
+	state.load_gate_known = false
+	state.flattened_load_known = false
+	inc_debug_log("served removed procedure %s at %d", removed.name, k)
+	return true
+}
+
+// incremental_reindex_dep_ranges recomputes each dependency file's procedure
+// range in the flattened AST (source ids group procedures in merge order, the
+// main file is id 1) after a main-file procedure was inserted.
+@(private)
+incremental_reindex_dep_ranges :: proc(state: ^Incremental_State) {
+	if len(state.dep_files) == 0 {
+		return
+	}
+	for &d in state.dep_files {
+		d.proc_start = -1
+		d.proc_count = 0
+	}
+	sid_dep := make([dynamic]int, 0, len(state.dep_files))
+	defer delete(sid_dep)
+	for &d, di in state.dep_files {
+		if d.included {
+			append(&sid_dep, di)
+		}
+	}
+	prev_sid := u32(0)
+	for &p, ai in state.session.file.procs {
+		sid := p.source_id
+		if sid == 0 || sid == 1 {
+			continue
+		}
+		if sid < prev_sid || int(sid) - 2 >= len(sid_dep) {
+			inc_debug_log("dep reindex: unexpected source id %d at proc %d", sid, ai)
+			return
+		}
+		prev_sid = sid
+		d := &state.dep_files[sid_dep[int(sid) - 2]]
+		if d.proc_start < 0 {
+			d.proc_start = ai
+		}
+		d.proc_count += 1
+	}
+}
+
 // incremental_apply_body_edits re-checks the procedures of `new_ast` whose
 // bodies differ from the session's, applying plain body edits and, when the
 // skeleton except constant values changed, constant edits. The session's AST
@@ -2340,6 +2678,12 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 		return nil, false
 	}
 	if !counts_equal(new_ast, state.main_counts) {
+		if incremental_try_added_proc(state, new_ast, diags) {
+			return []int{}, true
+		}
+		if incremental_try_removed_proc(state, new_ast) {
+			return []int{}, true
+		}
 		if session_persist_debug() {
 			fmt.eprintfln("incremental edit: counts differ procs %d/%d groups %d/%d consts %d/%d globals %d/%d structs %d/%d enums %d/%d imports %d/%d", len(new_ast.procs), state.main_counts.procs, len(new_ast.proc_groups), state.main_counts.groups, len(new_ast.consts), state.main_counts.consts, len(new_ast.globals), state.main_counts.globals, len(new_ast.structs), state.main_counts.structs, len(new_ast.enums), state.main_counts.enums, len(new_ast.imports), state.main_counts.imports)
 		}
@@ -2398,6 +2742,25 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 				append(&changed_dyn, i)
 			}
 		}
+	}
+	if !const_path {
+		// A procedure with no checked record (one added earlier and kept
+		// unchecked, or pruned by the session's load) cannot be rechecked in
+		// place; when its declaration can be checked afresh, do that instead
+		// of discarding the session.
+		kept := 0
+		for i in changed_dyn {
+			if state.session.proc_index_of_apd[i] < 0 {
+				if !sema.session_add_proc(&state.session, i, diags) {
+					if session_persist_debug() { fmt.eprintfln("incremental edit: unchecked procedure %d cannot be checked", i) }
+					return nil, false
+				}
+			} else {
+				changed_dyn[kept] = i
+				kept += 1
+			}
+		}
+		resize(&changed_dyn, kept)
 	}
 	if !sema.recheck_session_procs(&state.session, changed_dyn[:], diags) {
 		if session_persist_debug() { fmt.eprintln("incremental edit: recheck failed") }
