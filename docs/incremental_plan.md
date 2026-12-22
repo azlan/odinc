@@ -67,25 +67,97 @@ Removing the retry makes the pruned OLS build succeed (~515 ms predicted vs
 documented in `docs/export_data_design.md` (const cascades, rewriter scope
 collisions, ambiguous selectors, template AST retention).
 
-## 4. Cold builds (~1.1 s, was ~1.4-1.9 s)
+## 4. Cold builds
 
-Landed (M8.229; OLS cold build, medians of 5 runs, private cache removed per
-run, `-show-timings`):
+OLS cold build, private cache removed per run, `-show-timings`, medians of 5.
+The box is shared, so absolute milliseconds move with its load; the phase
+shares and paired runs are what to compare.
 
-| phase | before | after |
+This round (2026-12-23), baseline at the round's start:
+
+| phase | ms | share |
 | --- | ---: | ---: |
-| packages load (discover+parse+merge) | 80 | 85 |
-| sema (of which bodies) | 454 (284) | 453 (281) |
-| interface store save | ~200 | 37 |
-| emit | 373 | 377 |
-| emit replay save | 68 | 36 |
-| image store | 93 | 14 |
-| daemon spawn | 21 | 18 |
-| **total** | **1330** | **1078** |
+| packages load (discover 31, parse 36, symbols 7, rewrite 10, merge 4) | 120 | 6% |
+| sema (bodies 387, ast_reach 71, signatures 35) | 620 | 31% |
+| interface cache save | 52 | 3% |
+| emit (procedure loop ~90%, finish 36, package store 43) | 503 | 25% |
+| emit replay save | 34 | 2% |
+| session persist save | 538 | 27% |
+| image store | 15 | 1% |
+| link | 10 | 1% |
+| **total** | **1977** | |
 
-Load, sema and emit are unchanged within the run-to-run noise of the shared
-box (the wins are the three store/replay phases). The bst check gate is
-unaffected: 110 ms cold (gate 150), and a warm no-op OLS build is 6.6 ms.
+After the round's changes (same box, later run): total 1506, sema 544,
+emit 425, session save 262, packages load 91. The session save's own split
+(one instrumented run): checked-program export 302, package identities 167,
+type-table fingerprint 33, assemble+checksum+write 29.
+
+Paired (5 interleaved rounds each, a compiler built at the branch base
+against this round's, so the box's load drifts over both equally):
+
+| phase | main | this round |
+| --- | ---: | ---: |
+| session persist save | 403.0 | **188.4** |
+| emit | 374.3 | **344.5** |
+| sema | 427.5 | 427.5 |
+| packages load | 75.6 | 76.3 |
+| **total** | **1420.8** | **1240.3** |
+
+- **Parallel session save.** The save serialized every checked procedure
+  record and re-tokenized every package file on one thread. Both are
+  independent per item - a procedure record reads only its checked
+  procedure, its AST declaration and shared read-only tables; a package
+  identity reads only that package's files. They now run on the shared
+  parallel range helper (`src/parallel`, moved out of the driver so
+  `checked` can use it too) and the main thread writes the results in
+  procedure/package order, so the payload is byte-identical whatever the
+  worker count (unit test `test_session_roundtrip` exports with 1 and 7
+  workers and compares). Save 538 -> 262 ms median; in one very loaded
+  paired run export 511 -> 280 and package identities 195 -> 82.
+- **Inlined code-buffer byte appends.** `append(&[dynamic]u8, b)` lowers to
+  append_elem -> __dynamic_array_append -> mem_copy: ~100 instructions per
+  byte, and the emitter writes 12.2M bytes per OLS build. `code_u8` stores
+  the byte through the array's data pointer and bumps the length through the
+  runtime's own `Raw_Dynamic_Array` view; all 232 per-byte append sites in
+  the direct and SSA encoders use it. The persistence writer had the same
+  shape (`resize(&buf, need)` per small value, 11.8M calls on a cold save),
+  as did the type-table export writer. Callgrind on the OLS build:
+  **15.37G -> 13.12G instructions (-14.6%)**, and the OLS binary is
+  byte-identical to the baseline's.
+- The bst check gate is unaffected: the changes only make generic buffer
+  writes cheaper, so they can only lower bst check's instruction count.
+
+### Parallel emission: the shared-state audit
+
+The emit procedure loop is ~90% of emission (an instrumented run: procedure
+loop 779 ms of 861, finish 36, package store 43, cache store 3, under heavy
+load). Emitting procedures concurrently is *not* independent:
+
+- `Module_Builder` carries the shared text/data/rodata buffers and the
+  interned rodata strings (`rodata_strings`), the lazy type-info maps
+  (`ti_offsets`, `ti_base_offsets`, `needed_ti_table`, `ti_names`), the
+  helper offsets (`hash_bytes_off`, `eq_bytes_off`, ...) with the helper text
+  they point into, the map/hasher/equal offset maps, the fixup lists, the TLS
+  reference counter and list, and `deep_eq_pending`.
+- Every one of those is written lazily *during* a procedure's emission, and
+  rodata/data/type-info offsets end up baked into the emitted bytes and into
+  fixup addends. The final layout is the serial first-touch order, so two
+  workers that touch the same item (or touch different items in a different
+  order) produce different bytes even though both are correct in isolation.
+- The type table's lazy memos (`find_by_suffix`'s suffix memo) are also
+  written from the backend path, so even "pure reads" of the type table are
+  not read-only across threads.
+- Provably independent per procedure: frame layout (reads the checked
+  procedure and the type table only), jump relaxation (its own text range and
+  fixup spans), and the content hash (already parallel). A byte-identical
+  parallel emission needs two phases: parallel lowering into per-procedure
+  buffers that *record* shared-item requests, then a serial resolve-and-
+  concatenate pass that emits the shared items in exactly the serial order
+  and patches the recorded references. That is the design to build next; the
+  frame-layout prepass alone is ~50 ms.
+
+### Earlier round (M8.229)
+
 
 - **Code identity from the loader's token streams.** The whole-program cache
   manifest stores a comment-insensitive identity per source file, and on a
@@ -106,15 +178,13 @@ unaffected: 110 ms cold (gate 150), and a warm no-op OLS build is 6.6 ms.
   (`ODINC_PARALLEL_WORKERS`, 0 = inline). Serial and parallel hashes were
   compared in-process for all 5977 OLS procedures: equal. 68 -> 36 ms.
 - Interface pruning already helps the warm path (bst check 60 vs 95 ms).
-- **Still open: sema and emission are single-threaded.** The emit procedure
-  loop is ~88% of emission and the checker's body loop is ~62% of sema. The
-  checker keeps one big mutable Checker plus global type/instantiation tables
-  (a body check creates types, appends specializations and diagnostics), so
-  per-thread Checker copies need a shared-state audit before any thread is
-  spawned. Parallel emission has the same shape (one `Module_Builder` with
-  shared rodata interning and fixup lists). Parallel checking across packages
-  is a from-scratch decision; the upstream experimental parallel checker was
-  removed.
+- **Still open: sema is single-threaded.** The checker's body loop is ~62%
+  of sema. It keeps one big mutable Checker plus global type/instantiation
+  tables (a body check creates types, appends specializations and
+  diagnostics), so per-thread Checker copies need a shared-state audit before
+  any thread is spawned. Parallel checking across packages is a from-scratch
+  decision; the upstream experimental parallel checker was removed. (Emission
+  is audited in the section above.)
 - The interface blobs are already nondeterministic run to run (map iteration
   order in the declaration payload) independently of the store's threading;
   the parallel store adds no new ordering dependency (each package's blob
