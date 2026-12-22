@@ -1833,3 +1833,23 @@ Three accept/reject and miscompile residuals from earlier rounds were closed
 
 The sweep classification is unchanged: **167 PASS, 112 PASS (both reject),
 1 ORACLE_FAIL (`test_issue_7502_cycle`), 4 SKIP, 0 DIFF**.
+
+### Round 62 (swizzle range iteration; oracle now at fbea30ba6)
+
+A fresh sweep against the updated official checkout (`fbea30ba6`, 287
+directories - upstream added `test_issue_7514`, `test_issue_lto_target_cpu`
+and `test_issue_lto_unnamed_constants`, all PASS) found one drift:
+`test_issue_1730` moved from PASS to OUR_BUILD_FAIL because the current
+test ranges over a multi-lane array swizzle (`for l, i in ll.yz`).
+`is_place` deliberately accepts a multi-lane swizzle (it is a legal
+assignment target), so the range lowering synthesized `&ll.yz`, which the
+address-of check rejects; the oracle materializes the swizzle value and
+iterates the copy. A top-level multi-lane swizzle range now binds by value,
+`for &l` gets the oracle's own "cannot be made addressable" diagnostic, and
+the official directory passes again (e2e `swizzle_range_iter`,
+`swizzle_range_iter_ssa`, `swizzle_range_iter_ref`,
+`odinc_test_mode_issue_1730`).
+
+The per-directory table is `docs/sweep_round62.tsv`: **170 PASS, 112 PASS
+(both reject), 1 ORACLE_FAIL (`test_issue_7502_cycle`, declaration-order
+dependent in the oracle), 4 SKIP (Windows-only), 0 DIFF**.
