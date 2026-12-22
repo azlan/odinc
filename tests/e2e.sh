@@ -23606,6 +23606,264 @@ else
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
 
+# A served edit that moves lines must not leave stale source locations behind:
+# Caller_Location data (assert messages) is resolved at check time, so a
+# procedure the request did not re-check would keep the old line numbers. The
+# daemon either re-checks such procedures or refuses the request; either way
+# the result must match a full build of the same source.
+SP8_DIR="$TMP/sess_shift_proj"
+SP8_CACHE="$TMP/sess_shift_cache"
+mkdir -p "$SP8_DIR"
+cat > "$SP8_DIR/main.odin" <<'ODINEOF'
+package main
+
+import "core:fmt"
+
+main :: proc() {
+	fmt.println("main")
+	use()
+}
+
+probe :: proc() -> int {
+	assert(false, "boom")
+	return 0
+}
+
+use :: proc() {
+	probe()
+}
+ODINEOF
+sp8_build() {
+	( cd "$SP8_DIR" && timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP8_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" "$@" )
+}
+sp8_ref_build() {
+	( cd "$SP8_DIR" && timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP8_CACHE.ref" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" "$@" )
+}
+if sp8_build build main.odin -o prog >/dev/null 2>&1; then
+	sed -i 's/^main :: proc() {/fuzz_extra :: proc(x: int) -> int {\n\treturn x + 1\n}\n\nmain :: proc() {/' "$SP8_DIR/main.odin"
+	if sp8_build build main.odin -o prog >"$TMP/sp8.out" 2>"$TMP/sp8.err"; then
+		sp8_ref_build build main.odin -o prog_ref >/dev/null 2>&1 || true
+		"$SP8_DIR/prog" >"$TMP/sp8_run.out" 2>"$TMP/sp8_run.err" || true
+		"$SP8_DIR/prog_ref" >"$TMP/sp8_ref.out" 2>"$TMP/sp8_ref.err" || true
+		if cmp -s "$SP8_DIR/prog" "$SP8_DIR/prog_ref" &&
+		   cmp -s "$TMP/sp8_run.out" "$TMP/sp8_ref.out" &&
+		   cmp -s "$TMP/sp8_run.err" "$TMP/sp8_ref.err"; then
+			echo "ok   incremental_line_shift_keeps_locations"
+			pass=$((pass + 1))
+		else
+			echo "FAIL incremental_line_shift_keeps_locations: stale source location after a line-moving edit" >&2
+			cat "$TMP/sp8_run.err" "$TMP/sp8_ref.err" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL incremental_line_shift_keeps_locations: rebuild failed" >&2
+		cat "$TMP/sp8.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_line_shift_keeps_locations: seed build failed" >&2
+	fail=$((fail + 1))
+fi
+pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+
+# #branch_location's file line table is part of the checked procedure: a
+# resumed session must restore it, or the branch location resolves against an
+# empty table (wrong line, wrong file).
+SP9_DIR="$TMP/sess_branch_proj"
+SP9_CACHE="$TMP/sess_branch_cache"
+mkdir -p "$SP9_DIR"
+cat > "$SP9_DIR/main.odin" <<'ODINEOF'
+package main
+
+import "core:fmt"
+
+helper :: proc() -> int {
+	return 1
+}
+
+work :: proc(n: int) -> int {
+	total := 0
+	for i in 0 ..< n {
+		defer {
+			loc := #branch_location
+			fmt.println("at", loc.file_path, loc.line, loc.column)
+		}
+		if i == 1 {
+			continue
+		}
+		total += i
+	}
+	return total + helper()
+}
+
+main :: proc() {
+	fmt.println(work(3))
+}
+ODINEOF
+sp9_build() {
+	( cd "$SP9_DIR" && timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP9_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" "$@" )
+}
+sp9_ref_build() {
+	( cd "$SP9_DIR" && timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP9_CACHE.ref" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" "$@" )
+}
+if sp9_build build main.odin -o prog >/dev/null 2>&1; then
+	sed -i 's/return 1/return 2/' "$SP9_DIR/main.odin"
+	if sp9_build build main.odin -o prog >/dev/null 2>&1; then
+		sleep 0.5
+		pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+		sed -i 's/return 2/return 3/' "$SP9_DIR/main.odin"
+		if sp9_build build -show-timings main.odin -o prog >"$TMP/sp9.out" 2>"$TMP/sp9.err" &&
+		   grep -q "timings: session resume" "$TMP/sp9.err" &&
+		   ! grep -q "session resume.*(rejected)" "$TMP/sp9.err"; then
+			sp9_ref_build build main.odin -o prog_ref >/dev/null 2>&1 || true
+			if cmp -s "$SP9_DIR/prog" "$SP9_DIR/prog_ref" &&
+			   [[ "$("$SP9_DIR/prog")" == "$("$SP9_DIR/prog_ref")" ]]; then
+				echo "ok   session_resume_branch_location"
+				pass=$((pass + 1))
+			else
+				echo "FAIL session_resume_branch_location: binary or output differs from a clean build" >&2
+				fail=$((fail + 1))
+			fi
+		else
+			echo "FAIL session_resume_branch_location: edit did not resume" >&2
+			cat "$TMP/sp9.err" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL session_resume_branch_location: daemon edit failed" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL session_resume_branch_location: seed build failed" >&2
+	fail=$((fail + 1))
+fi
+pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+
+# The instantiation substitutions of a generic instance are part of the
+# procedure record: a call with a poly-typed default argument is re-checked
+# with them pushed. A resumed session without them rejected the next edit.
+SP10_DIR="$TMP/sess_poly_proj"
+SP10_CACHE="$TMP/sess_poly_cache"
+mkdir -p "$SP10_DIR"
+cat > "$SP10_DIR/main.odin" <<'ODINEOF'
+package main
+
+import "core:fmt"
+
+fuzz_default :: proc(x: $T, y: T = T(7)) -> T {
+	return x + y
+}
+
+helper :: proc() -> int {
+	return 1
+}
+
+main :: proc() {
+	fmt.println(fuzz_default(1))
+	fmt.println(helper())
+}
+ODINEOF
+sp10_build() {
+	( cd "$SP10_DIR" && timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP10_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" "$@" )
+}
+sp10_ref_build() {
+	( cd "$SP10_DIR" && timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP10_CACHE.ref" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" "$@" )
+}
+if sp10_build build main.odin -o prog >/dev/null 2>&1; then
+	sed -i 's/return 1/return 2/' "$SP10_DIR/main.odin"
+	if sp10_build build main.odin -o prog >/dev/null 2>&1; then
+		sleep 0.5
+		pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+		sed -i 's/fmt.println(helper())/fmt.println(helper() + 10)/' "$SP10_DIR/main.odin"
+		if sp10_build build -show-timings main.odin -o prog >"$TMP/sp10.out" 2>"$TMP/sp10.err" &&
+		   grep -q "timings: session resume" "$TMP/sp10.err" &&
+		   ! grep -q "session resume.*(rejected)" "$TMP/sp10.err"; then
+			sp10_ref_build build main.odin -o prog_ref >/dev/null 2>&1 || true
+			if cmp -s "$SP10_DIR/prog" "$SP10_DIR/prog_ref" &&
+			   [[ "$("$SP10_DIR/prog")" == "$("$SP10_DIR/prog_ref")" ]]; then
+				echo "ok   session_resume_poly_default"
+				pass=$((pass + 1))
+			else
+				echo "FAIL session_resume_poly_default: binary or output differs from a clean build" >&2
+				fail=$((fail + 1))
+			fi
+		else
+			echo "FAIL session_resume_poly_default: edit did not resume" >&2
+			cat "$TMP/sp10.err" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL session_resume_poly_default: daemon edit failed" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL session_resume_poly_default: seed build failed" >&2
+	fail=$((fail + 1))
+fi
+pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+
+# Two clients spelling the same entry differently share the absolute path but
+# not the embedded source spelling: the second spelling must not be served
+# from the first spelling's session, and every build must match a full build
+# of its own spelling.
+SP11_DIR="$TMP/sess_spell_proj"
+SP11_CACHE="$TMP/sess_spell_cache"
+mkdir -p "$SP11_DIR"
+cat > "$SP11_DIR/main.odin" <<'ODINEOF'
+package main
+
+import "core:fmt"
+
+helper :: proc() -> int {
+	return 1
+}
+
+work :: proc(n: int) -> int {
+	total := 0
+	for i in 0 ..< n {
+		defer {
+			loc := #branch_location
+			fmt.println("at", loc.file_path, loc.line, loc.column)
+		}
+		total += i
+	}
+	return total + helper()
+}
+
+main :: proc() {
+	fmt.println(work(3))
+}
+ODINEOF
+sp11_build() {
+	( cd "$SP11_DIR" && timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP11_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" "$@" )
+}
+sp11_ref_build() {
+	( cd "$SP11_DIR" && timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP11_CACHE.ref" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" "$@" )
+}
+if sp11_build build main.odin -o prog >/dev/null 2>&1; then
+	sed -i 's/return 1/return 2/' "$SP11_DIR/main.odin"
+	if sp11_build build main.odin -o prog >/dev/null 2>&1 &&
+	   sp11_build build ./main.odin -o prog2 >"$TMP/sp11.out" 2>"$TMP/sp11.err"; then
+		sp11_ref_build build ./main.odin -o prog2_ref >/dev/null 2>&1 || true
+		if cmp -s "$SP11_DIR/prog2" "$SP11_DIR/prog2_ref" &&
+		   [[ "$("$SP11_DIR/prog2")" == "$("$SP11_DIR/prog2_ref")" ]]; then
+			echo "ok   incremental_entry_spelling_consistency"
+			pass=$((pass + 1))
+		else
+			echo "FAIL incremental_entry_spelling_consistency: binary or output differs from a full build of the same spelling" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL incremental_entry_spelling_consistency: rebuild failed" >&2
+		cat "$TMP/sp11.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_entry_spelling_consistency: seed build failed" >&2
+	fail=$((fail + 1))
+fi
+pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+
 # A rejected resume must not leak its diagnostics into the fallback check:
 # after a daemon restart, a semantic error is reported exactly once (the full
 # build's diagnostic), and fixing it builds again.
