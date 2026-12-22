@@ -17787,6 +17787,116 @@ imm32_exact :: proc(v: u64) -> (imm: u32, ok: bool) {
 	return 0, false
 }
 
+// canonical_int_value truncates v to the kind's width and extends it back to
+// the canonical 64-bit form (zero for unsigned kinds, sign for signed).
+@(private)
+canonical_int_value :: proc(kind: types.Kind, v: u64) -> u64 {
+	w := kind_bit_width(kind)
+	if w >= 64 {
+		return v
+	}
+	mask := (u64(1) << uint(w)) - 1
+	val := v & mask
+	if is_signed_int_kind(kind) && (val & (u64(1) << uint(w - 1))) != 0 {
+		val |= ~mask
+	}
+	return val
+}
+
+// fold_int_binary computes `lv op rv` with the language's wrapping integer
+// semantics for `kind` (operands in canonical form). Returns false when the
+// operation cannot be folded (only division by zero).
+@(private)
+fold_int_binary :: proc(op: checked.Binary_Op, kind: types.Kind, lv, rv: u64) -> (u64, bool) {
+	w := u64(kind_bit_width(kind))
+	signed := is_signed_int_kind(kind)
+	#partial switch op {
+	case .Add:
+		return canonical_int_value(kind, lv + rv), true
+	case .Sub:
+		return canonical_int_value(kind, lv - rv), true
+	case .Mul:
+		return canonical_int_value(kind, lv * rv), true
+	case .And:
+		return canonical_int_value(kind, lv & rv), true
+	case .Or:
+		return canonical_int_value(kind, lv | rv), true
+	case .Xor:
+		return canonical_int_value(kind, lv ~ rv), true
+	case .AndNot:
+		return canonical_int_value(kind, lv &~ rv), true
+	case .Shl:
+		if rv >= w {
+			return 0, true
+		}
+		return canonical_int_value(kind, lv << uint(rv)), true
+	case .Shr:
+		if rv >= w {
+			if signed {
+				return canonical_int_value(kind, ~u64(0)), true
+			}
+			return 0, true
+		}
+		if signed {
+			return u64(i64(lv) >> uint(rv)), true
+		}
+		return lv >> uint(rv), true
+	case .Quo, .Rem, .Mod:
+		if rv == 0 {
+			return 0, false
+		}
+		if signed {
+			a := i64(lv)
+			b := i64(rv)
+			if b == -1 {
+				// min / -1 wraps to min; the remainder and modulo are 0.
+				if op == .Quo {
+					return lv, true
+				}
+				return 0, true
+			}
+			if op == .Quo {
+				return canonical_int_value(kind, u64(a / b)), true
+			}
+			r := a % b
+			if op == .Mod && r != 0 && (r < 0) != (b < 0) {
+				r += b
+			}
+			return canonical_int_value(kind, u64(r)), true
+		}
+		if op == .Quo {
+			return canonical_int_value(kind, lv / rv), true
+		}
+		return canonical_int_value(kind, lv % rv), true
+	case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+		res: bool
+		#partial switch op {
+		case .Eq: res = lv == rv
+		case .Ne: res = lv != rv
+		case .Lt: res = signed ? i64(lv) < i64(rv) : lv < rv
+		case .Le: res = signed ? i64(lv) <= i64(rv) : lv <= rv
+		case .Gt: res = signed ? i64(lv) > i64(rv) : lv > rv
+		case .Ge: res = signed ? i64(lv) >= i64(rv) : lv >= rv
+		}
+		return res ? 1 : 0, true
+	}
+	return 0, false
+}
+
+// emit_folded_int emits a folded constant into `dst`. fold_int_binary already
+// returns the canonical form, so no normalization is needed: a 32-bit load
+// zero-extends, and a wider one is exact.
+@(private)
+emit_folded_int :: proc(e: ^Emitter, v: u64, dst: Reg) {
+	if v == 0 {
+		xor_r32_r32(e, dst, dst)
+	} else if v <= 0xffff_ffff {
+		mov_r32_imm32(e, dst, u32(v))
+	} else {
+		mov_r64_imm64(e, dst, v)
+	}
+}
+
 // emit_binary_const_right emits an integer binary expression whose right
 // operand is an int literal using immediate instruction forms, avoiding the
 // generic push/evaluate/pop sequence. Returns false when the shape is not
@@ -17882,6 +17992,30 @@ emit_binary_const_right :: proc(p: ^Proc_Builder, expr: ^checked.Expr, left_kind
 		}
 	}
 	emit_expr(p, expr.left)
+	if left_kind == .U32 {
+		// The 32-bit immediate forms zero-extend into the full register:
+		// exactly the canonical u32 result, with no mov eax,eax after.
+		#partial switch op {
+		case .Add:
+			emit_alu_r32_imm32(e, 0, .RAX, imm)
+			return true
+		case .Sub:
+			emit_alu_r32_imm32(e, 5, .RAX, imm)
+			return true
+		case .And:
+			emit_alu_r32_imm32(e, 4, .RAX, imm)
+			return true
+		case .Or:
+			emit_alu_r32_imm32(e, 1, .RAX, imm)
+			return true
+		case .Xor:
+			emit_alu_r32_imm32(e, 6, .RAX, imm)
+			return true
+		case .Mul:
+			imul_r32_r32_imm32(e, .RAX, .RAX, imm)
+			return true
+		}
+	}
 	#partial switch op {
 	case .Add:
 		add_r64_imm32(e, .RAX, imm)
@@ -19195,8 +19329,17 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 		if !ok || dst == .R11 {
 			return false
 		}
+		// A literal index becomes a displacement: no index register at all.
+		lit_off: i32
+		lit_ok := false
+		if expr.right != nil && expr.right.kind == .Int_Literal && expr.right.int_hi == 0 {
+			if rel := i64(expr.right.int_value) * i64(esize); rel >= -0x8000_0000 && rel <= 0x7fff_ffff {
+				lit_off = i32(rel)
+				lit_ok = true
+			}
+		}
 		// Index first: nothing has been emitted if it cannot be lowered.
-		if !emit_simple_operand_to_reg(p, expr.right, .R11) {
+		if !lit_ok && !emit_simple_operand_to_reg(p, expr.right, .R11) {
 			return false
 		}
 		bk := types.kind_of(tt, strip_distinct_mat(tt, expr.left.type))
@@ -19206,6 +19349,10 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 		} else {
 			// Pointer value, or the data pointer of a slice-like header.
 			mov_r64_m64(e, dst, .RBP, disp)
+		}
+		if lit_ok {
+			emit_load_int_from_mem_to_reg(e, types.kind_of(tt, expr.type), dst, dst, lit_off)
+			return true
 		}
 		scale: u8 = 1
 		if esize == 2 || esize == 4 || esize == 8 {
@@ -19228,6 +19375,13 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 		case .Add, .Sub, .And, .Or, .Xor, .Mul, .Shl, .Shr:
 		case:
 			return false
+		}
+		// Both operands literal: fold to one immediate.
+		if expr.left != nil && expr.left.kind == .Int_Literal && expr.left.int_hi == 0 && expr.right != nil && expr.right.kind == .Int_Literal && expr.right.int_hi == 0 {
+			if v_fold, ok_fold := fold_int_binary(op_b, kind_b, expr.left.int_value, expr.right.int_value); ok_fold {
+				emit_folded_int(e, v_fold, dst)
+				return true
+			}
 		}
 		// A commutative op can take its literal on either side.
 		leaf_e := expr.left
@@ -21828,6 +21982,15 @@ case .Complex_Construct:
 		if left_kind == .I128 || left_kind == .U128 || types.kind_of(&p.m.program.types, expr.type) == .I128 || types.kind_of(&p.m.program.types, expr.type) == .U128 {
 			emit_int128_binary(p, expr)
 			return
+		}
+		// Both operands are plain literals: the checker left a constant
+		// subexpression unfolded, so fold it here into one immediate.
+		if expr.left.kind == .Int_Literal && expr.left.int_hi == 0 && expr.right.kind == .Int_Literal && expr.right.int_hi == 0 &&
+		   is_int_scalar_kind(left_kind) && left_kind != .F16 && left_kind != .Bool {
+			if v_fold, ok_fold := fold_int_binary(expr.binary_op, left_kind, expr.left.int_value, expr.right.int_value); ok_fold {
+				emit_folded_int(e, v_fold, .RAX)
+				break
+			}
 		}
 		if bitset_is_pair(&p.m.program.types, expr.left.type) || bitset_is_pair(&p.m.program.types, expr.right.type) {
 			bsop := expr.binary_op
@@ -24598,10 +24761,32 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					}
 				}
 			}
+			if effective_endian(&p.m.program.types, stmt.lhs.type) != 2 {
+				// A commutative group-1 op whose RHS cannot write memory (a
+				// call-free shape) needs no old value: evaluate the RHS and
+				// apply it straight to the slot.
+				comm_ext, comm_alu := alu_ext_for_assign(stmt.assign_op)
+				#partial switch stmt.assign_op {
+				case .Sub:
+					comm_alu = false
+				}
+				if comm_alu && !expr_can_clobber_stage(p, stmt.expr) {
+					emit_expr(p, stmt.expr)
+					emit_alu_mem_reg(e, comm_ext, .RBP, dst_c, .RAX, int_scalar_size(lhs_kind_c))
+					break
+				}
+			}
 			if effective_endian(&p.m.program.types, stmt.lhs.type) != 2 && simple_operand_supported(p, stmt.expr) && compound_op_keeps_rhs(stmt.assign_op) {
 				// The RHS is a pure leaf (literal or scalar local read), so it
-				// cannot change the slot: evaluate it into RCX first and load
-				// the old value afterwards - no temp round trip.
+				// cannot change the slot. A group-1 op becomes one
+				// read-modify-write on the slot; anything else evaluates the
+				// leaf into RCX first and loads the old value afterwards - no
+				// temp round trip either way.
+				if ext, aok := alu_ext_for_assign(stmt.assign_op); aok {
+					_ = emit_simple_operand_to_reg(p, stmt.expr, .RCX)
+					emit_alu_mem_reg(e, ext, .RBP, dst_c, .RCX, int_scalar_size(lhs_kind_c))
+					break
+				}
 				_ = emit_simple_operand_to_reg(p, stmt.expr, .RCX)
 				emit_load_value_from_rbp(p, stmt.lhs.type, dst_c)
 			} else {
@@ -24672,6 +24857,13 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				}
 			}
 			if !handled_t {
+				if ext, aok := alu_ext_for_assign(stmt.assign_op); aok && simple_operand_supported(p, stmt.expr) && effective_endian(&p.m.program.types, stmt.lhs.type) != 2 {
+					// Leaf RHS: one read-modify-write at [base + offset].
+					_ = emit_simple_operand_to_reg(p, stmt.expr, .RCX)
+					emit_expr(p, cur_t)
+					emit_alu_mem_reg(e, ext, .RAX, total_t, .RCX, int_scalar_size(lhs_kind_t))
+					break
+				}
 				_ = emit_simple_operand_to_reg(p, stmt.expr, .RCX)
 				emit_expr(p, cur_t)
 				mov_r64_r64(e, .R8, .RAX)
@@ -24684,6 +24876,14 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			// address stays in R8 across its evaluation and the old value
 			// is read afterwards - no address or old-value temp.
 			lhs_kind_s := types.kind_of(&p.m.program.types, stmt.lhs.type)
+			ext_s, alu_s := alu_ext_for_assign(stmt.assign_op)
+			if alu_s && effective_endian(&p.m.program.types, stmt.lhs.type) != 2 {
+				// One read-modify-write at the target address.
+				emit_lvalue_addr(p, stmt.lhs)
+				_ = emit_simple_operand_to_reg(p, stmt.expr, .RCX)
+				emit_alu_mem_reg(e, ext_s, .RAX, 0, .RCX, int_scalar_size(lhs_kind_s))
+				break
+			}
 			emit_lvalue_addr(p, stmt.lhs)
 			mov_r64_r64(e, .R8, .RAX)
 			emit_simple_operand_to_reg(p, stmt.expr, .RCX)
@@ -24692,9 +24892,18 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			emit_compound_op(p, stmt.assign_op, lhs_kind_s)
 			emit_store_int_result_to_mem(p, stmt.lhs.type, .R8, 0)
 		} else {
-			assign_s_off := alloc_temp(p, 8)
+			assign_s_off := 0
+			keep_rbx := p.m.backend == .Direct && p.stage_depth == 0 && stmt.assign_op == .Set && !expr_can_clobber_stage(p, stmt.expr)
 			emit_lvalue_addr(p, stmt.lhs)
-			mov_m64_r64(e, .RBP, -i32(assign_s_off), .RAX)
+			if keep_rbx {
+				// The RHS cannot enter another procedure, so the target
+				// address survives in RBX instead of a frame temp.
+				p.stage_depth += 1
+				mov_r64_r64(e, .RBX, .RAX)
+			} else {
+				assign_s_off = alloc_temp(p, 8)
+				mov_m64_r64(e, .RBP, -i32(assign_s_off), .RAX)
+			}
 			lhs_kind_w := types.kind_of(&p.m.program.types, stmt.lhs.type)
 			if stmt.assign_op != .Set && lhs_kind_w == .Bit_Set && types.size_of(&p.m.program.types, stmt.lhs.type) > 16 {
 				// Wide set: RAX addresses the aggregate, so a compound op is
@@ -24764,14 +24973,28 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					emit_mask_bits(p, stmt.lhs.type)
 				}
 			}
-			mov_r64_m64(e, .RCX, .RBP, -i32(assign_s_off)) // target address
 			lhs_kind := types.kind_of(&p.m.program.types, stmt.lhs.type)
-			if lhs_kind == .Bit_Set {
-				emit_store_bitset_to_mem(p, stmt.lhs.type, .RCX, 0)
-			} else if is_int_scalar_kind(lhs_kind) {
-				emit_store_int_result_to_mem(p, stmt.lhs.type, .RCX, 0)
+			if keep_rbx {
+				p.stage_depth -= 1
+				if is_int_scalar_kind(lhs_kind) && lhs_kind != .Bit_Set {
+					emit_store_int_reg_to_mem(e, lhs_kind, .RBX, 0, .RAX)
+				} else {
+					mov_r64_r64(e, .RCX, .RBX)
+					if lhs_kind == .Bit_Set {
+						emit_store_bitset_to_mem(p, stmt.lhs.type, .RCX, 0)
+					} else {
+						mov_m64_r64(e, .RCX, 0, .RAX)
+					}
+				}
 			} else {
-				mov_m64_r64(e, .RCX, 0, .RAX)
+				mov_r64_m64(e, .RCX, .RBP, -i32(assign_s_off)) // target address
+				if lhs_kind == .Bit_Set {
+					emit_store_bitset_to_mem(p, stmt.lhs.type, .RCX, 0)
+				} else if is_int_scalar_kind(lhs_kind) {
+					emit_store_int_result_to_mem(p, stmt.lhs.type, .RCX, 0)
+				} else {
+					mov_m64_r64(e, .RCX, 0, .RAX)
+				}
 			}
 		}
 

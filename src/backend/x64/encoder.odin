@@ -2038,6 +2038,54 @@ emit_alu_mem_imm :: proc(e: ^Emitter, extension: u8, base: Reg, disp: i32, imm: 
 	}
 }
 
+// Group-1 ALU op with a memory destination and a register source:
+// op [base + disp], src at the width of `size` bytes. `extension` is the
+// group-1 opcode extension: 0 add, 1 or, 4 and, 5 sub, 6 xor. The
+// read-modify-write changes the addressed slot, so the value cache entry for
+// it is invalidated.
+emit_alu_mem_reg :: proc(e: ^Emitter, extension: u8, base: Reg, disp: i32, src: Reg, size: int) {
+	peep_mem_clobber(e, base, disp, size)
+	b, _ := arena_rebase(e, base, disp)
+	ext := extension << 3
+	switch size {
+	case 1:
+		// 8-bit r/m form: a REX prefix is needed for an extended register, or
+		// to select spl/bpl/sil/dil over ah/ch/dh/bh.
+		if (u8(b) & 0x08) != 0 || (u8(src) & 0x08) != 0 || (u8(src) & 0x07) >= 4 {
+			rex := u8(0x40)
+			if (u8(src) & 0x08) != 0 {
+				rex |= 0x04
+			}
+			if (u8(b) & 0x08) != 0 {
+				rex |= 0x01
+			}
+			append(&e.code, rex)
+		}
+		append(&e.code, 0x00 | ext)
+		emit_mem_modrm(e, src, base, disp)
+	case 2:
+		append(&e.code, 0x66)
+		emit_rex_bits(e, false, (u8(src) & 0x08) != 0, false, (u8(b) & 0x08) != 0)
+		append(&e.code, 0x01 | ext)
+		emit_mem_modrm(e, src, base, disp)
+	case 4:
+		emit_rex_bits(e, false, (u8(src) & 0x08) != 0, false, (u8(b) & 0x08) != 0)
+		append(&e.code, 0x01 | ext)
+		emit_mem_modrm(e, src, base, disp)
+	case 8:
+		rex := u8(0x48)
+		if (u8(src) & 0x08) != 0 {
+			rex |= 0x04
+		}
+		if (u8(b) & 0x08) != 0 {
+			rex |= 0x01
+		}
+		append(&e.code, rex)
+		append(&e.code, 0x01 | ext)
+		emit_mem_modrm(e, src, base, disp)
+	}
+}
+
 movups_xmm_m128 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) {
 	emit_sse_mem(e, 0, 0x10, u8(dst), base, disp, false)
 }

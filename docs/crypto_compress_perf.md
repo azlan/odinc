@@ -1550,3 +1550,111 @@ The total moves from **1.08x to 1.06x** (odinc 3264.2 G -> 3154.7 G,
   operand of an outer op, indexed loads and conversions as leaves, shift
   counts at and past the width, compound shifts) produces identical output
   under both compilers.
+
+## M8.238 (tentative) direct-emitter round 6: memory-destination ALU, 32-bit immediate forms
+
+Baseline on the current tree: the 16 chunk binaries measure **oracle 2980.4 G
+vs odinc 3193.9 G = 1.07x** instructions:u (mean of two runs per binary; the
+oracle side is the same binaries as the M8.234 table, which are unchanged).
+Chunk 11 (1.25x at the baseline, and the worst chunk of the M8.234 table;
+chunk 7 was the worst single chunk here at 1.42x) is where the range coder
+lives: `mf_skip` 21.3%, `mf_get_matches` 17.4%, `lit_encode` 14.0%,
+`code_one_block` 6.35%, `rc_literal` 6.0%, `get_optimum` 4.2%. The M8.234
+like-for-like comparison still holds - the LZMA match finder is at parity with
+the oracle and the range coder is 2-3x (`lit_encode` 3.0x,
+`code_one_block` 2.3x) - so this round keeps attacking the per-bit spill
+traffic of the bit coder and the generic stack-machine plumbing around it.
+
+### What changed
+
+All in the direct emitter (`src/backend/x64/module_emit.odin` + one helper in
+`encoder.odin`); no language or stdlib change.
+
+1. **Memory-destination ALU for compound assignment.** `x op= y` for a
+   group-1 op (add/sub/and/or/xor) used to load the old value, apply the op in
+   a register and store it back. When the target is addressable, the encoder's
+   new `emit_alu_mem_reg` turns it into one read-modify-write
+   (`add [rax+off], rcx`): the simple-local form, the direct field chain and
+   the generic lvalue all use it. A range-coder `rc.low += u64(mask)` drops
+   from five instructions to two.
+2. **No-alias commutative compound.** If the RHS cannot write memory (the
+   same conservative call-free whitelist as the RBX staging,
+   `expr_can_clobber_stage`), it cannot alias the target, so no old value has
+   to be read first: the RHS is evaluated and applied straight to the slot
+   (`[x] op= rax`). `x += a & b` loses its staging temp entirely.
+3. **32-bit immediate ALU forms for u32.** The constant-right binary path
+   still used the 64-bit immediate form plus `mov eax,eax` for add/sub/and/
+   or/xor/mul on u32; the 32-bit form zero-extends, so one instruction
+   disappears per op (`sub $1,%eax` instead of `sub $1,%rax; mov %eax,%eax`).
+4. **Literal index as a displacement.** In the leaf-operand path `p[3]` now
+   becomes `p+12` in the load's displacement instead of materializing the
+   index in R11 and using a SIB form.
+5. **Literal-literal folding.** A constant subexpression the checker left
+   unfolded (`2048 - 31`) folds at emit time with the language's wrapping
+   semantics. On this suite it is a no-op (the checker already folds these in
+   the current tree), kept because it is general.
+6. **The target address stays in RBX for a generic store.** For a `.Set`
+   whose RHS is not a leaf, the target address was saved to a frame temp and
+   reloaded after the RHS. When the RHS cannot enter another procedure the
+   address survives in RBX instead: no temp store, no reload.
+
+### Evidence: chunk 11 checkpoints
+
+`perf stat -e instructions:u`, mean of two runs of the same chunk source
+(chunk sources draw random inputs, so single-chunk deltas carry a few percent
+of noise; the full-suite table below is the stable arbiter).
+
+| step | G | vs previous |
+| --- | ---: | ---: |
+| baseline | 156.61 | - |
+| memory-destination ALU | 152.98 | -2.3% |
+| 32-bit immediate ALU forms for u32 | 152.33 | -0.4% |
+| literal index as a displacement | 150.91 | -0.9% |
+| literal-literal folding | 150.90 | -0.0% |
+| no-alias commutative compound | 149.04 | -1.2% |
+| RBX keeps the generic store address | 148.20 | -0.6% |
+
+Chunks 13 and 4 at the end of the round: 70.11 -> 67.93 G (-3.1%) and
+469.46 -> 446.63 G (-4.9%).
+
+### Evidence: instructions per chunk
+
+`perf stat -e instructions:u`, mean of two runs per binary, G
+instructions. The oracle side is the same untouched binaries as the
+M8.234 table; the suite draws random inputs, so the per-chunk ratios
+move a few percent between runs and the total is the arbiter. All 16
+outputs are byte-identical to the oracle's.
+
+| chunk | oracle | odinc | odinc / oracle |
+| --- | ---: | ---: | ---: |
+| 1/16 | 139.3 | 134.3 | 0.96x |
+| 2/16 | 25.1 | 30.0 | 1.20x |
+| 3/16 | 147.0 | 157.0 | 1.07x |
+| 4/16 | 384.2 | 447.6 | 1.17x |
+| 5/16 | 258.1 | 300.5 | 1.16x |
+| 6/16 | 156.8 | 156.8 | 1.00x |
+| 7/16 | 152.8 | 198.5 | 1.30x |
+| 8/16 | 434.0 | 340.5 | 0.78x |
+| 9/16 | 184.6 | 193.1 | 1.05x |
+| 10/16 | 67.1 | 54.2 | 0.81x |
+| 11/16 | 125.4 | 148.2 | 1.18x |
+| 12/16 | 67.8 | 64.3 | 0.95x |
+| 13/16 | 56.6 | 68.0 | 1.20x |
+| 14/16 | 375.5 | 387.4 | 1.03x |
+| 15/16 | 189.9 | 198.7 | 1.05x |
+| 16/16 | 216.1 | 218.7 | 1.01x |
+| total | 2980.3 | 3097.8 | 1.04x |
+
+The total moves from **1.07x to 1.04x** (odinc 3193.9 G -> 3097.7 G,
+-3.0%). The worst chunk is 7 at 1.30x (its own instructions fell 8.6%,
+from 217.2 G to 198.5 G - the ratio moved because the oracle's chunk-7
+input draw varies); chunk 11 is 1.18x (was 1.25x), and chunks 1, 8, 10
+and 12 are faster than the oracle.
+
+### Correctness
+
+- All 16 compress chunks produce byte-identical output to the oracle's
+  (`tools/official_chunks.sh --chunks 16 --jobs 4`, "CHUNKED PASS (16/16
+  chunks)", 0 failing tests, 0 diff lines).
+- `src/backend/x64` (143 tests) passes under ODINC_BIN; `src/ir` (54 tests)
+  passes.
