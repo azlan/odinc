@@ -21508,6 +21508,50 @@ else
 	echo "FAIL incremental_option_identity" >&2
 	fail=$((fail + 1))
 fi
+cat > "$VET_DIR/vet_main.odin" <<'EOF'
+package main
+
+import rt "base:runtime"
+
+main :: proc() -> int {
+	if rt.answer() != 42 { return 1 }
+	return 42
+}
+EOF
+vet2_ok=1
+if vet_build build "$VET_DIR/vet_main.odin" -vet -o "$VET_DIR/vet_prog" >"$TMP/inc10d4c.out" 2>"$TMP/inc10d4c.err" &&
+   inc_run_exit "$VET_DIR/vet_prog" 42; then
+	sed -i 's/return 42/return 40 + 2/' "$VET_DIR/vet_main.odin"
+	if ! { vet_build build "$VET_DIR/vet_main.odin" -vet -show-timings -o "$VET_DIR/vet_prog" >"$TMP/inc10d4d.out" 2>"$TMP/inc10d4d.err" &&
+	       inc_run_exit "$VET_DIR/vet_prog" 42 &&
+	       grep -q "incremental client .* (Ok)" "$TMP/inc10d4d.err"; }; then
+		vet2_ok=0
+		cat "$TMP/inc10d4d.err" >&2
+	fi
+	if [[ $vet2_ok == 1 ]]; then
+		sed -i 's|^import rt "base:runtime"$|import rt "base:runtime"\nimport runtime "core:runtime"|' "$VET_DIR/vet_main.odin"
+		sed -i 's/rt\.answer()/runtime.answer()/' "$VET_DIR/vet_main.odin"
+		if vet_build build "$VET_DIR/vet_main.odin" -vet -o "$VET_DIR/vet_prog" >"$TMP/inc10d4e.out" 2>"$TMP/inc10d4e.err"; then
+			echo "FAIL incremental_option_identity_import: deprecated added import served" >&2
+			vet2_ok=0
+		elif ! grep -q 'error: import "core:runtime" has been deprecated' "$TMP/inc10d4e.err"; then
+			vet2_ok=0
+			cat "$TMP/inc10d4e.err" >&2
+		fi
+	fi
+else
+	echo "FAIL incremental_option_identity_import: initial build failed" >&2
+	cat "$TMP/inc10d4c.err" >&2
+	vet2_ok=0
+fi
+if [[ $vet2_ok == 1 ]]; then
+	echo "ok   incremental_option_identity_import"
+	pass=$((pass + 1))
+else
+	echo "FAIL incremental_option_identity_import" >&2
+	fail=$((fail + 1))
+fi
+
 # 10e. A constant used in a when condition falls back to a full rebuild (the
 # session keeps instantiations from the previously checked branch) and still
 # matches a full build byte for byte.

@@ -2744,6 +2744,12 @@ incremental_plan_added_import :: proc(state: ^Incremental_State, new_ast: ^ast.F
 	if state == nil || state.session.file == nil || new_ast == nil {
 		return {}, false
 	}
+	// The deprecated core: import error under -vet is a loader diagnostic and
+	// the splice below never runs the loader: refuse the edit so the client
+	// falls back to a full build, which reports it.
+	if packages.vet_deprecated_active() {
+		return {}, false
+	}
 	old_n := state.main_counts.imports
 	new_n := len(new_ast.imports)
 	if old_n < 0 || new_n != old_n + 1 {
