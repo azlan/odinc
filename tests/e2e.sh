@@ -18706,6 +18706,68 @@ f :: proc() {
 }
 main :: proc() { f() }'
 
+# A diverging call in the middle of a statement list leaves the rest dead:
+# the reference rejects it (panic/unreachable, a `-> !` call, and a call
+# through a `proc() -> !` value all diverge).
+expect_reject diverging_stmt_after_call "Statements after a diverging procedure call" 'package main
+die :: proc() -> ! { panic("boom") }
+main :: proc() {
+	die()
+	x := 1
+	_ = x
+}'
+
+expect_reject diverging_stmt_after_panic "Statements after a diverging procedure call" 'package main
+main :: proc() {
+	if true {
+		panic("boom")
+		x := 1
+		_ = x
+	}
+}'
+
+expect_reject diverging_stmt_after_value_call "Statements after a diverging procedure call" 'package main
+die :: proc() -> ! { panic("boom") }
+main :: proc() {
+	f: proc() -> ! = die
+	f()
+	x := 1
+	_ = x
+}'
+
+# ... also inside a taken `when` branch.
+expect_reject diverging_stmt_after_call_when "Statements after a diverging procedure call" 'package main
+die :: proc() -> ! { panic("boom") }
+main :: proc() {
+	when true {
+		die()
+		x := 1
+		_ = x
+	}
+}'
+
+# Constant declarations after the diverging call do not count as statements...
+build_and_run diverging_stmt_then_consts 42 'package main
+die :: proc() -> ! { panic("boom") }
+f :: proc() {
+	die()
+	X :: 1
+	Y :: 2
+}
+main :: proc() -> int {
+	return 42
+}'
+
+# ... and a diverging call that ends its branch is fine.
+build_and_run diverging_stmt_ends_branch 42 'package main
+die :: proc() -> ! { panic("boom") }
+main :: proc() -> int {
+	if false {
+		die()
+	}
+	return 42
+}'
+
 expect_reject unreachable_deferred_call "Unreachable deferred procedure call" 'package main
 @(deferred_out = finish)
 start :: proc(x: int) -> int { return x }

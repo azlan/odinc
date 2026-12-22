@@ -15331,6 +15331,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	c.in_defer = 0
 	saved_lcm_inst := len(c.local_const_marks)
 	c.instantiation_depth += 1
+	stmts_start_inst := len(c.procedure.stmts)
+	all_stmts_ok_inst := true
 	for &ast_stmt in decl.body {
 		saved_exp_inst_stmt := c.expected_type
 		cs, cs_ok := check_stmt(c, ast_stmt)
@@ -15338,9 +15340,13 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		c.procedure = &c.program.procs[new_idx]
 		if !cs_ok {
 			c.ok = false
+			all_stmts_ok_inst = false
 			continue
 		}
 		append_fast(&c.procedure.stmts, cs)
+	}
+	if all_stmts_ok_inst && !check_stmt_list_divergence(c, decl.body, c.procedure.stmts[stmts_start_inst:]) {
+		c.ok = false
 	}
 	c.in_defer = saved_in_defer_inst
 	if !force_local_const_marks(c, saved_lcm_inst) {
@@ -41728,34 +41734,81 @@ stmt_stops_defer_search :: proc(s: ^checked.Stmt) -> bool {
 	return false
 }
 
-// check_unreachable_defers reports a defer (or a call whose result is consumed
-// by an @(deferred_*) procedure) that sits before a diverging call ending the
-// statement list: the scope can only be left by diverging, so the deferred
-// call never runs.
+// expr_start_pos is the source position where an expression begins: the
+// leftmost sub-expression. The checked call node itself carries the position
+// of its argument list for postfix calls (the parser records the call
+// parentheses), while diagnostics point at the start of the whole expression.
 @(private)
-check_unreachable_defers :: proc(c: ^Checker, stmts: []^checked.Stmt) -> bool {
-	if len(stmts) == 0 {
-		return true
+expr_start_pos :: proc(e_in: ^checked.Expr) -> int {
+	e := e_in
+	if e != nil && e.kind == .Call {
+		// The callee is `left`; for Panic/Trap `left` is the message.
+		for e.left != nil {
+			e = e.left
+		}
 	}
-	last := stmts[len(stmts) - 1]
-	if last == nil || last.kind != .Expr || !expr_diverges(c, last.expr) {
-		return true
+	if e == nil {
+		return 0
 	}
+	return e.pos
+}
+
+// stmt_list_is_const_decl reports whether a statement-list entry is a local
+// constant declaration marker. The reference does not count constant
+// declarations when deciding which statement ends a list: they never run, so
+// a diverging call before them still ends the list and the defer search skips
+// over them.
+@(private)
+stmt_list_is_const_decl :: proc(s: ^ast.Stmt) -> bool {
+	return s != nil && s.kind == .Block && s.nested_kind == 1
+}
+
+// check_stmt_list_divergence mirrors the reference's check_stmt_list flow
+// diagnostics: a statement list that continues after a diverging call can
+// never run those statements, and a defer (or a call whose result is consumed
+// by an @(deferred_*) procedure) before a diverging call ending the list never
+// runs either. Trailing constant declarations do not count as statements.
+// ast_stmts[i] and stmts[i] describe the same source statement.
+@(private)
+check_stmt_list_divergence :: proc(c: ^Checker, ast_stmts: []^ast.Stmt, stmts: []^checked.Stmt) -> bool {
 	ok := true
-	for j := len(stmts) - 2; j >= 0; j -= 1 {
-		s := stmts[j]
-		if s == nil {
+	max := len(ast_stmts)
+	for max > 0 && stmt_list_is_const_decl(ast_stmts[max - 1]) {
+		max -= 1
+	}
+	if max > len(stmts) {
+		max = len(stmts)
+	}
+	for i := 0; i < max; i += 1 {
+		s := stmts[i]
+		if s == nil || s.kind != .Expr || !expr_diverges(c, s.expr) {
 			continue
 		}
-		if stmt_stops_defer_search(s) {
-			break
+		if i + 1 < max {
+			diag.add(c.diags, expr_start_pos(s.expr), "Statements after a diverging procedure call are never executed")
+			ok = false
+			continue
 		}
-		if s.kind == .Defer {
-			diag.add(c.diags, s.pos, "Unreachable defer statement due to diverging procedure call at the end of the current scope")
-			ok = false
-		} else if stmt_contains_deferred_call(c, s) {
-			diag.add(c.diags, s.pos, "Unreachable deferred procedure call due to a diverging procedure call at the end of the current scope")
-			ok = false
+		// The diverging call ends the list: the scope can only be left by
+		// diverging, so deferred calls before it never run.
+		for j := i - 1; j >= 0; j -= 1 {
+			if j < len(ast_stmts) && stmt_list_is_const_decl(ast_stmts[j]) {
+				continue
+			}
+			prev := stmts[j]
+			if prev == nil {
+				continue
+			}
+			if stmt_stops_defer_search(prev) {
+				break
+			}
+			if prev.kind == .Defer {
+				diag.add(c.diags, prev.pos, "Unreachable defer statement due to diverging procedure call at the end of the current scope")
+				ok = false
+			} else if stmt_contains_deferred_call(c, prev) {
+				diag.add(c.diags, prev.pos, "Unreachable deferred procedure call due to a diverging procedure call at the end of the current scope")
+				ok = false
+			}
 		}
 	}
 	return ok
@@ -41811,7 +41864,7 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 			delete(out)
 			return nil, false
 		}
-		if !check_unreachable_defers(c, out) {
+		if !check_stmt_list_divergence(c, ast_stmts, out) {
 			delete(out)
 			return nil, false
 		}
@@ -41819,6 +41872,11 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 	}
 	capacity_cb := len(ast_stmts) + 2 + 4 * len(c.ctx_saves)
 	out := make([dynamic]^checked.Stmt, 0, capacity_cb)
+	// The context save/restore statements added below interleave with the
+	// checked statements, so keep the per-source-statement view the
+	// divergence check needs (only on this rare path).
+	aligned := make([]^checked.Stmt, len(ast_stmts))
+	defer delete(aligned)
 	ok := true
 	if ctx_save_local >= 0 {
 		append_fast(&out, ctx_assign_stmt(c, ctx_save_local, c.procedure.context_local, ctx_ty, 0))
@@ -41826,15 +41884,15 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 	if ctx_ty == types.INVALID && c.procedure != nil && c.procedure.context_local >= 0 {
 		ctx_ty = c.procedure.locals[c.procedure.context_local].type
 	}
-	for s in ast_stmts {
+	for s, si in ast_stmts {
 		nd_silent := len(c.diags.items)
 		// Restore context before direct return/break/continue exits.
 		if ctx_save_local >= 0 && (s.kind == .Return || s.kind == .Break || s.kind == .Continue) {
 			append_fast(&out, ctx_assign_stmt(c, c.procedure.context_local, ctx_save_local, ctx_ty, s.pos))
 		} else if ctx_save_local < 0 && (s.kind == .Return || s.kind == .Break || s.kind == .Continue) && ctx_has_own_save(c) {
-			for si := len(c.ctx_saves) - 1; si >= 0; si -= 1 {
-				if c.ctx_save_owners[si] != c.procedure { continue }
-				append_fast(&out, ctx_assign_stmt(c, c.procedure.context_local, c.ctx_saves[si], ctx_ty, s.pos))
+			for si2 := len(c.ctx_saves) - 1; si2 >= 0; si2 -= 1 {
+				if c.ctx_save_owners[si2] != c.procedure { continue }
+				append_fast(&out, ctx_assign_stmt(c, c.procedure.context_local, c.ctx_saves[si2], ctx_ty, s.pos))
 			}
 		}
 		saved_exp_stmt2 := c.expected_type
@@ -41844,6 +41902,7 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 			ok = false
 			break
 		}
+		aligned[si] = cs
 		append_fast(&out, cs)
 	}
 	if ctx_save_local >= 0 {
@@ -41862,7 +41921,7 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 		delete(out)
 		return nil, false
 	}
-	if !check_unreachable_defers(c, out[:]) {
+	if !check_stmt_list_divergence(c, ast_stmts, aligned) {
 		delete(out)
 		return nil, false
 	}
@@ -44664,6 +44723,10 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			body[bi] = cs
 		}
 		if !body_ok {
+			delete(body)
+			return nil, false
+		}
+		if !check_stmt_list_divergence(c, branch, body) {
 			delete(body)
 			return nil, false
 		}
@@ -49692,6 +49755,8 @@ check_apd_body :: proc(c: ^Checker, apd: ^ast.Proc, pi: int) {
 	}
 	c.expected_type = types.INVALID
 	saved_lcm_proc := len(c.local_const_marks)
+	stmts_start_proc := len(c.procedure.stmts)
+	all_stmts_ok_proc := true
 	for &ast_stmt in apd.body {
 		saved_exp_body := c.expected_type
 		cs, cs_ok := check_stmt(c, ast_stmt)
@@ -49699,11 +49764,12 @@ check_apd_body :: proc(c: ^Checker, apd: ^ast.Proc, pi: int) {
 		c.procedure = &c.program.procs[pi]
 		if !cs_ok {
 			c.ok = false
+			all_stmts_ok_proc = false
 			continue
 		}
 		append_fast(&c.procedure.stmts, cs)
 	}
-	if !check_unreachable_defers(c, c.procedure.stmts[:]) {
+	if all_stmts_ok_proc && !check_stmt_list_divergence(c, apd.body, c.procedure.stmts[stmts_start_proc:]) {
 		c.ok = false
 	}
 	// Unused local constants of this body are resolved now, while the
