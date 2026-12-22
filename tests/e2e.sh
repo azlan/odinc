@@ -27199,4 +27199,21 @@ main :: proc() {
 }
 '
 
+# A local (nested) declaration shadows an unqualified name, never a
+# package-qualified one: `strings.join` stays the package member even when a
+# nested proc `join` is in scope (the alias rewrite used to match by base name
+# alone).
+build_and_run nested_proc_does_not_shadow_package_member 0 '
+package main
+
+import "core:strings"
+
+main :: proc() {
+	join :: proc(x: int) -> int { return x }
+	s := strings.join([]string{"a", "b"}, "-")
+	assert(s == "a-b")
+	assert(join(7) == 7)
+}
+'
+
 flush_e2e_jobs

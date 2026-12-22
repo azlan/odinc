@@ -33589,10 +33589,13 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 		call_via_alias := false
 		if e.left == nil && e.name != "" && c.proc_aliases != nil {
 			li_pa := scopes_lookup(&c.scopes, e.name)
-			if li_pa < 0 {
+			if li_pa < 0 && package_prefix_of_name(e.name) == "" {
 				// The callee name may carry a flattening artifact
 				// (fill$file0) while the shadowing alias local stays plain;
-				// the alias-record check below gates the rewrite.
+				// the alias-record check below gates the rewrite. A
+				// package-qualified name (__pkgN$join) is never shadowed by a
+				// local declaration of the same base name: the reference
+				// resolves the package member.
 				li_pa = scopes_lookup(&c.scopes, declared_base_name(e.name))
 			}
 			if li_pa >= 0 {

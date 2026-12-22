@@ -51,6 +51,12 @@ ODINC_DIVERGE, fixed in this round (now matching):
 - text/regex - 31/36 tests: empty match everywhere. Value-cache aliasing bug
   (overlapping frame slots), first bad commit `e657e909`; fixed on
   `fix/value-cache-merge`, see `docs/value_cache_merge_soundness.md`.
+- math/big - build failure: a nested proc named `add` shadowed the
+  qualified package member `big.add` (the alias rewrite matched by base name
+  across a package qualifier); fixed on `fix/value-cache-merge`. The suite
+  now runs: 166/167, `test_fix_powmod_aliasing` fails in the direct backend
+  (SSA and the oracle pass) - pre-existing at main, reproduced there with the
+  shadowing renamed away.
 
 ODINC_DIVERGE, remaining (documented, not fixed):
 - runtime - `test_soa_array_elem_swizzle`: indexing a #soa element swizzle
@@ -61,9 +67,6 @@ ODINC_DIVERGE, remaining (documented, not fixed):
 - math/fixed - the BE comparison inside a generic instantiation
   (`x.i == c.raw`, both i32be, identical raw words) still compares false
   while copies of the same values compare equal.
-- math/big - build failure: a nested proc named `add` shadows the
-  qualified package member `big.add` (old sema scope-lookup bug; the oracle
-  only shadows for *top-level* declarations).
 - io - build failure: polymorphic inference of the nested `print_utf16` in
   the merged test file.
 - math/linalg/hlsl - build failure: `#assert(type_of(hlsl.sign(hlsl.uint(1))) == hlsl.int)`
