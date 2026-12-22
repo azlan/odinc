@@ -1894,3 +1894,34 @@ remaining causes are:
 State: retry count 1, unchanged; OLS output remains the unpruned reference
 (`sha256 cd33204d...`), `sema` 58/58, `types` 22/22, `x64` 141/141,
 `export_diff` OK, full `tests/e2e.sh` green on the reverted tree.
+
+### Where the pruned checked program diverges (sixteenth round)
+
+The byte-identity break that the marker protects was narrowed with a
+canonical checked-program dump (types by key, procedures, globals; the same
+summary the check path prints) taken from the build path for the
+`emit_replay_partial_with_helpers` repro with `raw_data` exempted:
+
+- the persistent-session path reproduces the full check exactly: its binary is
+  identical to a full build with interfaces disabled, and its dump equals the
+  full dump;
+- the interface-enabled build diverges from the full check: its checked
+  program is missing 5 procedures (`__pkg10$div_u32`, `div_u64`, `div_uint`,
+  `__pkg8$rune_count_in_slice`, `rune_count_in_string`) and ~40 types (array
+  and bit-set instantiations those bodies create), while carrying 4 extra enum
+  types materialized from interfaces. That is the documented presence delta of
+  the interface path (it carries declarations, not the body-level reach
+  closure), and here it is not benign: the emit-replay binary differs from a
+  full build.
+
+Per-procedure content hashes are not usable for this diff across processes:
+they embed process-local type IDs, so nearly every procedure differs even
+when the programs agree semantically. The canonical dump is the right tool.
+
+Why it matters: with the marker in place the driver retries and ships the full
+check's binary. Exempting `raw_data` let the interface build complete and
+exposed the difference. Root cause of the *byte* difference (which missing
+procedure or type changes the emitted image) is not yet pinpointed; the
+reproduction is also sensitive to compiler rebuilds because the emission store
+is keyed by the compiler fingerprint. Until the pruned check reproduces the
+full check for every procedure it re-checks, the marker must stay.
