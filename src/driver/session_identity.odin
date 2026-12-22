@@ -26,6 +26,7 @@
 package driver
 
 import "core:fmt"
+import "base:runtime"
 import "core:os"
 import "core:slice"
 import "core:strings"
@@ -205,7 +206,10 @@ session_body_ranges :: proc(file: ^ast.File, loaded: ^packages.Loaded) -> (r: Se
 // declaration and per-procedure body identity in one tokenization.
 @(private)
 session_file_identity :: proc(path, text: string, fr: Session_File_Ranges) -> (rec: Session_File_Record, ok: bool) {
-	rec.path = path
+	// The path is listed by the caller and freed when its listing goes
+	// away; the record outlives it (a parallel save writes the record
+	// after the worker returns), so it owns a copy.
+	rec.path = strings.clone(path, context.allocator)
 	cfp := packages.fingerprint_new()
 	packages.fingerprint_add_bytes(&cfp, transmute([]u8)text)
 	rec.content = cfp
@@ -294,6 +298,7 @@ session_pkg_identity :: proc(lp: ^packages.Loaded_Package, exclude: string, rang
 		}
 		data, err := os.read_entire_file(f, context.allocator)
 		if err != nil {
+			session_file_records_destroy(dyn[:])
 			delete(dyn)
 			return rec, false
 		}
@@ -304,6 +309,8 @@ session_pkg_identity :: proc(lp: ^packages.Loaded_Package, exclude: string, rang
 		file_rec, file_ok := session_file_identity(f, string(data), fr)
 		delete(data)
 		if !file_ok {
+			delete(file_rec.path, context.allocator)
+			session_file_records_destroy(dyn[:])
 			delete(dyn)
 			return rec, false
 		}
@@ -398,6 +405,25 @@ session_pkg_record_match :: proc(rec: ^Session_Pkg_Record, cur: ^Session_Pkg_Rec
 	return status
 }
 
+@(private)
+session_file_records_destroy :: proc(recs: []Session_File_Record) {
+	for &fr in recs {
+		delete(fr.path, context.allocator)
+	}
+}
+
+// session_pkg_record_owned_destroy frees a record built by
+// session_pkg_identity (as opposed to one read from an entry buffer, whose
+// strings alias the mapping). `alloc` must be the allocator the record was
+// built with.
+session_pkg_record_owned_destroy :: proc(rec: ^Session_Pkg_Record, alloc: runtime.Allocator = context.allocator) {
+	for &fr in rec.files {
+		delete(fr.path, alloc)
+	}
+	delete(rec.files, alloc)
+	rec.files = nil
+}
+
 // session_graph_records_match reports whether every stored package record
 // still describes the loaded graph: same packages in the same order, and for
 // each either identical content, identical code identity (comment edit) or
@@ -437,7 +463,7 @@ session_graph_records_match :: proc(records: []Session_Pkg_Record, loaded: ^pack
 			return false, checked, nil
 		}
 		status := session_pkg_record_match(&rec, &cur, ranges_ready ? &ranges : nil, &dirty_dyn)
-		delete(cur.files)
+		session_pkg_record_owned_destroy(&cur)
 		if status == .Reject {
 			return false, checked, nil
 		}

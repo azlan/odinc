@@ -1002,7 +1002,7 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 		skip := make([]bool, n_pkg_loaded, runtime.heap_allocator())
 		defer {
 			for &rec in recs {
-				delete(rec.files, runtime.heap_allocator())
+				session_pkg_record_owned_destroy(&rec, runtime.heap_allocator())
 			}
 			delete(recs, runtime.heap_allocator())
 			delete(oks, runtime.heap_allocator())
