@@ -4,6 +4,7 @@ import "../object/elf"
 import "core:fmt"
 import "core:os"
 import "base:runtime"
+import "core:slice"
 import "core:time"
 
 // Built-in dynamic ELF linker for Linux x86-64 using the system dynamic loader
@@ -1167,9 +1168,24 @@ link_dynamic_cached :: proc(image: Dynamic_Image, cache: ^Link_Cache, alloc: run
 
 	// Initialize local GOT slots with final symbol addresses. In a shared
 	// object the slot holds the link-time address and a RELATIVE entry lets
-	// the loader add the load bias.
+	// the loader add the load bias. got_slots is a map: iterate it in slot
+	// order so the RELATIVE entries are emitted in the same order every run
+	// (their order is part of the output bytes).
 	relative_idx := 0
+	Got_Init :: struct {
+		name: string,
+		slot: int,
+	}
+	got_init := make([]Got_Init, len(got_slots), context.temp_allocator)
+	gi := 0
 	for name, slot in got_slots {
+		got_init[gi] = Got_Init{name = name, slot = slot}
+		gi += 1
+	}
+	slice.sort_by(got_init, proc(a, b: Got_Init) -> bool { return a.slot < b.slot })
+	for g in got_init {
+		name := g.name
+		slot := g.slot
 		addr := u64(0)
 		if def, has := merged.symbols[name]; has {
 			addr = section_vaddr(&env, def.section) + def.offset
