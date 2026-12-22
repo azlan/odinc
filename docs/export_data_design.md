@@ -1832,3 +1832,65 @@ cache-enabled unpruned reference (`sha256 cd33204d...`) and runs. `sema`
 State: the attempt is clean, retry count 1 (incomplete marker). OLS output is
 byte-identical to the all,-iface reference (`sha256 cd33204d...`) and runs.
 `sema` 58/58, `types` 22/22, `x64` 141/141, `export_diff` OK.
+
+### Deferred pruned-name marker (fifteenth round)
+
+The incomplete-interface marker was decided at the call site, before the
+builtin lowerings ran, so a name that is lowered later (`max`, `min`, `int`,
+`bool`, `assert`, `raw_data`, ...) always forced a retry. The marker now
+records the name and the decision is made at the end of the check: a name that
+resolved by then - an exact procedure or global, a materialized specialization
+of the same package sharing the declared base name, or a type conversion - is
+not a payload gap. `raw_data` joined the core intrinsic list, and before
+guessing a same-named procedure the exact signature-template resolution is
+tried, so a stored specialization is preferred over a base-name guess.
+
+The pruned OLS attempt is now clean (`ok=true`, 0 attempt diagnostics). What
+still sets `incomplete` (retry count 1):
+
+- `__pkg20$atomic_*` (`core:sync` atomics): `core:sync`'s interface carries no
+  `atomic_load`/`atomic_store`/... procedure at all - the producing run never
+  materialized them, so the pruned run needs the first specialization of a
+  generic wrapper. Only the template body can produce it.
+- `__ptr_literal` global-init targets (six backing globals): they are created
+  while checking bodies that a pruned run skips, and the init descriptors name
+  them.
+
+Both are the template/body-retention class, not more payload records. State:
+attempt clean, retry count 1. OLS output is byte-identical to the all,-iface
+reference (`sha256 cd33204d...`) and runs. `sema` 58/58, `types` 22/22,
+`x64` 141/141, `export_diff` OK.
+
+### The incomplete marker is load-bearing (fifteenth round)
+
+The pruned OLS attempt now checks clean, so the next step was to clear the
+`incomplete` marker's remaining causes (`__pkg20$atomic_*`, `raw_data`,
+`__ptr_literal` init targets) and let the pruned attempt produce the build.
+That is not sound yet.
+
+Experiment: `raw_data` was exempted as a core intrinsic (it is lowered by
+name) so the marker no longer forced a retry for it. The emission replay's
+byte-identity test then failed - the replayed binary differed from an
+independent full build - in the e2e replay cases, and a standalone repro of
+`emit_replay_partial_with_helpers` confirmed it (`DIFFERS`), while the same
+repro on main is `IDENTICAL`. The pruned attempt's checked program therefore
+still diverges from a full check in some way, and the retry is exactly what
+keeps the shipped binary correct. The change was reverted: no code lands this
+round.
+
+Consequence for the remaining work: closing the marker causes requires first
+making the pruned attempt's checked program equal to the full one (the
+divergence the marker protects against), not just clearing the marker. The
+remaining causes are:
+
+- `__pkg20$atomic_*`: constants of `core:sync` that alias compiler intrinsics
+  (`atomic_load :: intrinsics.atomic_load`); the alias target is a builtin
+  stub created by the checker, which the const environment cannot create.
+- `__ptr_literal` global-init targets: backing globals created while checking
+  bodies that a pruned run skips.
+- `raw_data`: a core intrinsic lowered by name; exempting it alone already
+  exposes the divergence above.
+
+State: retry count 1, unchanged; OLS output remains the unpruned reference
+(`sha256 cd33204d...`), `sema` 58/58, `types` 22/22, `x64` 141/141,
+`export_diff` OK, full `tests/e2e.sh` green on the reverted tree.
