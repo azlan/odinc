@@ -13489,6 +13489,25 @@ main :: proc() -> int {
 	return probe()
 }`,
 	},
+	{
+		// f16 libm intrinsics (llvm.*.f16 link to the f32 function): the
+		// selector declines them to the direct emitter, which widens the
+		// arguments and narrows the result. The call used to be emitted as a
+		// raw f16 call, so powf read garbage and every in-range power was 0.
+		"pow_f16_libm",
+		`package main
+import "core:math"
+probe :: #force_no_inline proc(e: f16) -> f16 {
+	return math.pow(2, e)
+}
+main :: proc() -> int {
+	if probe(0) != 1 { return 1 }
+	if probe(1) != 2 { return 2 }
+	if probe(-1) != 0.5 { return 3 }
+	if probe(3) != 8 { return 4 }
+	return 42
+}`,
+	},
 }
 
 // PAIR_SSA_ONLY lists PAIR cases whose direct-emitter reference is

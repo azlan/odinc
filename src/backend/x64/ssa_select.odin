@@ -1991,6 +1991,14 @@ sel_llvm_wide_intrinsic :: proc(s: ^Sel, inst: ^ir.Inst, args: []ir.Value_ID, ca
 	return true
 }
 
+// sel_is_llvm_f16_intrinsic reports whether a foreign link name is an
+// llvm.*.f16 intrinsic: those link to the f32 libm function and need the
+// direct emitter's f16 <-> f32 wrapping around the call.
+@(private)
+sel_is_llvm_f16_intrinsic :: proc(name: string) -> bool {
+	return len(name) > 9 && name[:5] == "llvm." && name[len(name)-4:] == ".f16"
+}
+
 sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	args := ir.inst_args(s.fn, inst)
 	if len(args) < 1 {
@@ -2074,6 +2082,15 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		is_foreign = callee.is_foreign
+		if is_foreign && sel_is_llvm_f16_intrinsic(callee.foreign_link_name) {
+			// llvm.*.f16 intrinsics link to the f32 libm function: the direct
+			// emitter widens every f16 argument to f32 and narrows the result,
+			// but the selector classification and result capture here are
+			// f16-shaped, so a call emitted as-is would pass garbage. Decline
+			// the procedure to the direct emitter instead of emitting it wrong.
+			sel_fail(s, fmt.aprintf("call to an f16 LLVM intrinsic (%s)", callee.foreign_link_name))
+			return
+		}
 		sret_ok = !is_foreign
 		if foreign_multi {
 			if !is_foreign {
