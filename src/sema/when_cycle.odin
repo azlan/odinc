@@ -2,6 +2,7 @@ package sema
 
 import "../ast"
 import "../diag"
+import "../strtab"
 import "../types"
 
 // Global `when` cycles
@@ -310,17 +311,17 @@ when_cycle_decision_declares :: proc(d: ^When_Cycle_Decision, name: string) -> b
 // Name -> items index (a chained hash so the map value stays a plain int).
 @(private)
 When_Name_Index :: struct {
-	head: map[string]int,
+	head: strtab.Str_Table(int),
 	next: [dynamic]int,
 	item: [dynamic]int,
 }
 
 @(private)
 when_name_index_add_key :: proc(ix: ^When_Name_Index, key: string, id: int) {
-	prev, ok := ix.head[key]
-	append(&ix.next, prev if ok else -1)
+	// set returns the previous chain head: one probe does the get and the set.
+	prev, existed := strtab.set(&ix.head, key, len(ix.item))
+	append(&ix.next, prev if existed else -1)
 	append(&ix.item, id)
-	ix.head[key] = len(ix.item) - 1
 }
 
 // Indexes an item under a name and every `$`-separated segment of it, which is
@@ -341,7 +342,7 @@ when_name_index_add :: proc(ix: ^When_Name_Index, name: string, id: int) {
 
 @(private)
 when_name_index_destroy :: proc(ix: ^When_Name_Index) {
-	delete(ix.head)
+	strtab.destroy(&ix.head)
 	delete(ix.next)
 	delete(ix.item)
 }
@@ -440,10 +441,10 @@ when_cycle_name_deps :: proc(
 		return
 	}
 	visited[name] = true
-	for li, ok := decl_ix.head[name]; ok && li >= 0; li = decl_ix.next[li] {
+	for li, ok := strtab.get(&decl_ix.head, name); ok && li >= 0; li = decl_ix.next[li] {
 		when_cycle_edge(edges, from, decl_ix.item[li])
 	}
-	for li, ok := uncond_ix.head[name]; ok && li >= 0; li = uncond_ix.next[li] {
+	for li, ok := strtab.get(&uncond_ix.head, name); ok && li >= 0; li = uncond_ix.next[li] {
 		entry := &env.entries[uncond_ix.item[li]]
 		names: map[string]bool
 		when_cycle_idents(entry.decl.expr, &names)

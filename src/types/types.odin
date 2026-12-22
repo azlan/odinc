@@ -222,8 +222,15 @@ Generic_Instantiation :: struct {
 // every copy must share one map header, or a grow through one copy leaves the
 // others pointing at freed buckets.
 Suffix_Memo :: struct {
-	ids: map[string]ID,
-	// The map is valid while the table has this many infos.
+	ids: map[string]Suffix_Memo_Entry,
+}
+
+// Suffix_Memo_Entry: `count` is the number of infos when a miss was recorded
+// (a miss is only a miss while no type was added since); a hit stores -1 and
+// is permanent, because ids are append-only and the scan returns the first
+// match, which an appended type cannot change.
+Suffix_Memo_Entry :: struct {
+	id:    ID,
 	count: int,
 }
 
@@ -284,6 +291,10 @@ Table :: struct {
 	// added type clears it, since ids are append-only and only additions can
 	// change a result.
 	suffix_memo:     ^Suffix_Memo,
+	// Positive memo for find_runtime_context: the Context struct id never
+	// changes once found (fields are only ever appended), so a hit is
+	// permanent. Misses are not cached - the struct may be incomplete yet.
+	runtime_context: ID,
 	// Cached nominal-name-per-ID snapshot shared by Key_Memo instances;
 	// invalidated whenever aliases or named_ids are modified.
 	nominal_cache: []string,
@@ -335,6 +346,9 @@ Scoped_Expr_Value :: struct {
 }
 
 table_init :: proc(t: ^Table) {
+	// Not every caller starts from a zeroed Table (the driver retries a check
+	// on the same memory after table_destroy), so per-check memos reset here.
+	t.runtime_context = INVALID
 	t.aliases = make(map[string]ID, 1024)
 	t.enum_member_values = make(map[string]u64)
 	t.named_ids = make(map[string]ID, 1024)
@@ -512,6 +526,7 @@ table_init :: proc(t: ^Table) {
 }
 
 table_destroy :: proc(t: ^Table) {
+	t.runtime_context = INVALID
 	for &info in t.infos {
 		if info.owns_name {
 			delete(info.name)
@@ -893,6 +908,11 @@ f16_bits_to_f64 :: proc(h: u16) -> f64 {
 
 
 find_runtime_context :: proc(t: ^Table) -> ID {
+	// A found Context is permanent: the id is fixed and fields are only
+	// appended, so a cached hit can never become wrong.
+	if t.runtime_context != INVALID {
+		return t.runtime_context
+	}
 	for i in FIRST_DYNAMIC ..< len(t.infos) {
 		// By reference: Type_Info is large and copying it per entry showed
 		// up as memcpy time on OLS-sized programs.
@@ -908,6 +928,7 @@ find_runtime_context :: proc(t: ^Table) -> ID {
 			if f.name == "allocator" || f.name == "temp_allocator" { has_alloc = true }
 		}
 		if has_assert && has_alloc {
+			t.runtime_context = ID(i)
 			return ID(i)
 		}
 	}
@@ -923,9 +944,11 @@ find_by_suffix :: proc(t: ^Table, suffix: string) -> ID #no_bounds_check {
 	// outlives the request arenas a caller may be running under, and every
 	// by-value copy of the table must share the same map header.
 	memo := t.suffix_memo
-	if memo != nil && memo.count == len(t.infos) {
-		if id, ok := memo.ids[suffix]; ok {
-			return id
+	if memo != nil {
+		if e, ok := memo.ids[suffix]; ok {
+			if e.id != INVALID || e.count == len(t.infos) {
+				return e.id
+			}
 		}
 	}
 	result := INVALID
@@ -940,15 +963,10 @@ find_by_suffix :: proc(t: ^Table, suffix: string) -> ID #no_bounds_check {
 		memo = new(Suffix_Memo, runtime.default_allocator())
 		t.suffix_memo = memo
 	}
-	if memo.count != len(t.infos) {
-		if memo.ids == nil {
-			memo.ids = make(map[string]ID, runtime.default_allocator())
-		} else {
-			clear(&memo.ids)
-		}
-		memo.count = len(t.infos)
+	if memo.ids == nil {
+		memo.ids = make(map[string]Suffix_Memo_Entry, runtime.default_allocator())
 	}
-	memo.ids[suffix] = result
+	memo.ids[suffix] = Suffix_Memo_Entry{id = result, count = -1 if result != INVALID else len(t.infos)}
 	return result
 }
 

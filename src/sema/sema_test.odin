@@ -9,6 +9,7 @@ import "../lexer2"
 import "../parser2"
 import "../ast"
 import "../checked"
+import "../strtab"
 import "../types"
 
 @(private)
@@ -3056,9 +3057,9 @@ test_ast_proc_index_survives_proc_compaction :: proc(t: ^testing.T) {
 	cache := Ast_Proc_Index_Cache{}
 	ast_proc_index_cache = &cache
 	defer {
-		for _, idx in cache.files {
-			delete(idx.by_name)
-			delete(idx.by_base_nonpoly)
+		for _, &idx in cache.files {
+			strtab.destroy(&idx.by_name)
+			strtab.destroy(&idx.by_base_nonpoly)
 		}
 		delete(cache.files)
 		ast_proc_index_cache = old

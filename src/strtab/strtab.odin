@@ -148,3 +148,27 @@ set :: proc(t: ^Str_Table($V), key: string, val: V) -> (old: V, existed: bool) {
 		}
 	}
 }
+
+// set_if_absent inserts key->val only when key is not present yet. One probe
+// serves both the get and the set of the common `if _, exists := ...;
+// !exists { ... }` pattern, which otherwise hashes the key twice.
+set_if_absent :: proc(t: ^Str_Table($V), key: string, val: V) -> (old: V, existed: bool) {
+	if len(t.hashes) == 0 || t.count * 2 >= len(t.hashes) {
+		grow(t, t.count + 1)
+	}
+	h := str_hash(key) | 1
+	mask := len(t.hashes) - 1
+	for slot := int(h) & mask; ; slot = (slot + 1) & mask {
+		hs := t.hashes[slot]
+		if hs == EMPTY {
+			t.hashes[slot] = h
+			t.keys[slot] = key
+			t.vals[slot] = val
+			t.count += 1
+			return {}, false
+		}
+		if hs == h && len(t.keys[slot]) == len(key) && t.keys[slot] == key {
+			return t.vals[slot], true
+		}
+	}
+}

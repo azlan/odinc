@@ -105,8 +105,11 @@ scopes_pop :: proc(s: ^Scopes) {
 
 @(private)
 scopes_lookup :: proc(s: ^Scopes, name: string) -> int #no_bounds_check {
+	// Inline length compare first: it rejects most entries without paying the
+	// string_eq call (whose first action would be the same length check).
+	n := len(name)
 	for i := len(s.entries) - 1; i >= 0; i -= 1 {
-		if s.entries[i].name == name {
+		if len(s.entries[i].name) == n && s.entries[i].name == name {
 			return s.entries[i].local
 		}
 	}
@@ -116,8 +119,9 @@ scopes_lookup :: proc(s: ^Scopes, name: string) -> int #no_bounds_check {
 @(private)
 scopes_lookup_current :: proc(s: ^Scopes, name: string) -> bool {
 	start := s.marks[len(s.marks) - 1] if len(s.marks) > 0 else 0
+	n := len(name)
 	for i := start; i < len(s.entries); i += 1 {
-		if s.entries[i].name == name {
+		if len(s.entries[i].name) == n && s.entries[i].name == name {
 			return true
 		}
 	}
@@ -3961,8 +3965,8 @@ AST_PROC_SCAN_LIMIT :: 64
 // exactly like the linear scan it replaces).
 @(private)
 Ast_Proc_Index :: struct {
-	by_name:         map[string]int,
-	by_base_nonpoly: map[string]int,
+	by_name:         strtab.Str_Table(int),
+	by_base_nonpoly: strtab.Str_Table(int),
 	indexed:         int,
 }
 
@@ -3990,42 +3994,36 @@ ast_proc_index_find :: proc(file: ^ast.File, callee: string) -> int {
 		// file.procs was replaced by a shorter list since the index was
 		// built (a missed invalidation): entries past a removed procedure
 		// are stale, so start over instead of slicing out of range.
-		clear(&idx.by_name)
-		clear(&idx.by_base_nonpoly)
+		strtab.destroy(&idx.by_name)
+		strtab.destroy(&idx.by_base_nonpoly)
 		idx.indexed = 0
 	}
 	if !exists {
-		idx = Ast_Proc_Index{
-			by_name         = make(map[string]int, len(file.procs)),
-			by_base_nonpoly = make(map[string]int, len(file.procs)),
-		}
+		strtab.init(&idx.by_name, len(file.procs))
+		strtab.init(&idx.by_base_nonpoly, len(file.procs))
 	}
 	for &cand, cand_i in file.procs[idx.indexed:] {
-		if _, dup := idx.by_name[cand.name]; !dup {
-			idx.by_name[cand.name] = idx.indexed + cand_i
-		}
+		// set_if_absent returns the first match's index unchanged when the
+		// key exists: one probe for the get-then-set pair.
+		_, _ = strtab.set_if_absent(&idx.by_name, cand.name, idx.indexed + cand_i)
 		if len(cand.poly_names) > 0 {
 			continue
 		}
 		base := call_base_name(cand.name)
-		if _, dup_base := idx.by_base_nonpoly[base]; !dup_base {
-			idx.by_base_nonpoly[base] = idx.indexed + cand_i
-		}
+		_, _ = strtab.set_if_absent(&idx.by_base_nonpoly, base, idx.indexed + cand_i)
 		// The package-qualified key constrains a qualified callee to its own
 		// package (see proc_base_lookup_key).
 		pkey := proc_base_lookup_key(cand.name)
 		if pkey != base {
-			if _, dup_pkey := idx.by_base_nonpoly[pkey]; !dup_pkey {
-				idx.by_base_nonpoly[pkey] = idx.indexed + cand_i
-			}
+			_, _ = strtab.set_if_absent(&idx.by_base_nonpoly, pkey, idx.indexed + cand_i)
 		}
 	}
 	idx.indexed = len(file.procs)
 	cache.files[file] = idx
-	if pi, ok := idx.by_name[callee]; ok {
+	if pi, ok := strtab.get(&idx.by_name, callee); ok {
 		return pi
 	}
-	if pi, ok := idx.by_base_nonpoly[proc_base_lookup_key(callee)]; ok {
+	if pi, ok := strtab.get(&idx.by_base_nonpoly, proc_base_lookup_key(callee)); ok {
 		return pi
 	}
 	return -1
@@ -4041,8 +4039,8 @@ ast_proc_index_invalidate :: proc(file: ^ast.File) {
 		return
 	}
 	if idx, ok := cache.files[file]; ok {
-		delete(idx.by_name)
-		delete(idx.by_base_nonpoly)
+		strtab.destroy(&idx.by_name)
+		strtab.destroy(&idx.by_base_nonpoly)
 		delete_key(&cache.files, file)
 	}
 }
@@ -12419,21 +12417,37 @@ same_pkg_base_name :: proc(a, b: string) -> bool #no_bounds_check {
 	if a == b {
 		return true
 	}
-	if call_base_name(a) != call_base_name(b) {
-		return false
-	}
-	ia := -1
+	// One pass per name records both the first and the last '$': the first
+	// delimits the package prefix, the last starts the base name (what
+	// call_base_name returns).
+	fa, la := -1, -1
 	for i in 0 ..< len(a) {
-		if a[i] == '$' { ia = i; break }
+		if a[i] == '$' {
+			if fa < 0 { fa = i }
+			la = i
+		}
 	}
-	ib := -1
+	fb, lb := -1, -1
 	for i in 0 ..< len(b) {
-		if b[i] == '$' { ib = i; break }
+		if b[i] == '$' {
+			if fb < 0 { fb = i }
+			lb = i
+		}
 	}
-	if ia < 0 || ib < 0 || ia != ib {
+	if fa < 0 || fb < 0 || fa != fb {
 		return false
 	}
-	for i in 0 ..< ia {
+	ba := a[la + 1:]
+	bb := b[lb + 1:]
+	if len(ba) != len(bb) {
+		return false
+	}
+	for i in 0 ..< len(ba) {
+		if ba[i] != bb[i] {
+			return false
+		}
+	}
+	for i in 0 ..< fa {
 		if a[i] != b[i] {
 			return false
 		}
@@ -13132,7 +13146,16 @@ find_global_in_scope :: proc(c: ^Checker, name: string) -> int {
 
 @(private)
 is_plain_core_intrinsic_name :: proc(name: string) -> bool {
-	return name == "append" || name == "pop" || name == "clear" || name == "len" || name == "cap" || name == "make" || name == "make_slice" || name == "new" || name == "delete" || name == "free"
+	// Length first: each case has one or two candidates, so most names are
+	// rejected by the switch without a string compare at all.
+	switch len(name) {
+	case 3: return name == "len" || name == "cap" || name == "new" || name == "pop"
+	case 4: return name == "make" || name == "free"
+	case 5: return name == "clear"
+	case 6: return name == "append" || name == "delete"
+	case 10: return name == "make_slice"
+	}
+	return false
 }
 
 // proc_group_user_direct reports whether `name` directly names a non-wrapper
@@ -14795,18 +14818,20 @@ inst_key_encode :: proc(c: ^Checker, tidx: int, bounds: []types.ID, int_bounds: 
 
 @(private)
 inst_key_u64 :: proc(c: ^Checker, v: u64) {
-	start := len(c.inst_key)
-	resize(&c.inst_key, start + 8)
+	// Append (geometric capacity growth) instead of resize-to-exact-length:
+	// resize grows the capacity to exactly the requested length, so every
+	// field went through the allocator (an arena bump plus a copy of the
+	// whole key so far). Appends reuse capacity after the first key.
+	w: [8]u8
 	// One (unaligned, x86-safe) 8-byte store instead of eight byte stores.
-	(^u64)(rawptr(&c.inst_key[start]))^ = v
+	(^u64)(rawptr(&w[0]))^ = v
+	append(&c.inst_key, ..w[:])
 }
 
 @(private)
 inst_key_str :: proc(c: ^Checker, s: string) {
 	inst_key_u64(c, u64(len(s)))
-	start := len(c.inst_key)
-	resize(&c.inst_key, start + len(s))
-	copy(c.inst_key[start:], s)
+	append(&c.inst_key, ..([^]u8)(raw_data(s))[:len(s)])
 }
 
 @(private)
@@ -28515,6 +28540,12 @@ collect_quat_terms :: proc(ex: ^checked.Expr, neg: bool, comp: int, terms: ^[4][
 @(private)
 callee_name_is_substed :: proc(c: ^Checker, name: string) -> bool {
 	tt := &c.program.types
+	// Non-generic code has empty substitution stacks, and a lookup on an empty
+	// stack always misses: skip the probes (and the '$'-prefixed name copy
+	// below) entirely for the common case.
+	if len(tt.subst_names) == 0 && len(tt.int_subst_names) == 0 {
+		return false
+	}
 	if _, ok := types.lookup_subst(tt, name); ok { return true }
 	if _, ok := types.lookup_int_subst(tt, name); ok { return true }
 	if len(name) > 0 && name[0] != '$' && len(name) < 63 {
@@ -46698,6 +46729,12 @@ strings_contains :: proc(haystack, needle: string) -> bool #no_bounds_check {
 // parameter, so the checker's scope machinery handles it like a local.
 @(private)
 reserved_decl_name :: #force_inline proc(name: string) -> bool {
+	// Both checks below can only succeed when the original name contains
+	// "context" as a substring: one cheap pass rejects every other name
+	// before the mangling-prefix scans run.
+	if !strings_contains(name, "context") {
+		return false
+	}
 	return declared_base_name(name) == "context" || nested_decl_orig_name(name) == "context"
 }
 
@@ -47079,7 +47116,7 @@ Ast_Reach :: struct {
 	// The runtime-prefix retry path is by far the most common mark, and almost
 	// every retry misses; this map both rejects misses cheaply (short key) and
 	// hands back the full name on a hit without rebuilding it.
-	prefix_names:  map[string]string,
+	prefix_names:  strtab.Str_Table(string),
 	runtime_prefix: string,
 	work:          [dynamic]int,
 	// Lazy-body prefetching (see Lazy_Prefetch_Result below): results of
@@ -47132,9 +47169,7 @@ ast_reach_prefix_maybe :: proc(r: ^Ast_Reach, suffix: string) -> bool #no_bounds
 @(private)
 ast_reach_add_prefix_name :: proc(r: ^Ast_Reach, full: string) {
 	suffix := full[len(r.runtime_prefix):]
-	if _, exists := r.prefix_names[suffix]; !exists {
-		r.prefix_names[suffix] = full
-	}
+	_, _ = strtab.set_if_absent(&r.prefix_names, suffix, full)
 	if len(suffix) > 0 {
 		slot := ast_reach_bloom_slot(suffix) & 4095
 		r.prefix_bloom[slot >> 6] |= u64(1) << uint(slot & 63)
@@ -47147,7 +47182,7 @@ ast_reach_mark_prefixed :: proc(r: ^Ast_Reach, suffix: string) {
 	if !ast_reach_prefix_maybe(r, suffix) {
 		return
 	}
-	if full, ok := r.prefix_names[suffix]; ok {
+	if full, ok := strtab.get(&r.prefix_names, suffix); ok {
 		ast_reach_mark_name(r, full)
 	}
 }
@@ -47968,9 +48003,10 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 	defer strtab.destroy(&r.heads)
 	strtab.init(&r.base_heads, n)
 	defer strtab.destroy(&r.base_heads)
+	strtab.init(&r.prefix_names, 64)
+	defer strtab.destroy(&r.prefix_names)
 	defer delete(r.base_next)
 	defer delete(r.work)
-	defer delete(r.prefix_names)
 	defer delete(r.proc_next)
 	defer delete(r.template_next)
 	defer delete(r.group_next)
@@ -49847,9 +49883,9 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	saved_proc_index_cache := ast_proc_index_cache
 	ast_proc_index_cache = &proc_index_cache
 	defer {
-		for _, e in proc_index_cache.files {
-			delete(e.by_name)
-			delete(e.by_base_nonpoly)
+		for _, &e in proc_index_cache.files {
+			strtab.destroy(&e.by_name)
+			strtab.destroy(&e.by_base_nonpoly)
 		}
 		delete(proc_index_cache.files)
 		ast_proc_index_cache = saved_proc_index_cache
