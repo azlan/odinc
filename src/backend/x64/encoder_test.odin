@@ -336,6 +336,10 @@ test_fixed_width_load_store_and_extensions :: proc(t: ^testing.T) {
 	movsx_r64_r8(&e, .R10, .R9)
 	movsx_r64_r16(&e, .RAX, .RCX)
 	movzx_r64_r8(&e, .RAX, .RCX)
+	// Byte source registers 4-7 (spl/bpl/sil/dil) require a REX prefix; AL
+	// and the extended registers do not (R8+ still needs its REX bit).
+	movzx_r64_r8(&e, .RAX, .RSP)
+	movzx_r64_r8(&e, .R8, .RAX)
 	movzx_r64_r16(&e, .RAX, .RCX)
 	movsxd_r64_r32(&e, .RAX, .RCX)
 	movsxd_r64_r32(&e, .R8, .R9)
@@ -358,7 +362,9 @@ test_fixed_width_load_store_and_extensions :: proc(t: ^testing.T) {
 		0x48, 0x0F, 0xBE, 0xC1,
 		0x4D, 0x0F, 0xBE, 0xD1,
 		0x48, 0x0F, 0xBF, 0xC1,
-		0x40, 0x0F, 0xB6, 0xC1,
+		0x0F, 0xB6, 0xC1,
+		0x40, 0x0F, 0xB6, 0xC4,
+		0x44, 0x0F, 0xB6, 0xC0,
 		0x0F, 0xB7, 0xC1,
 		0x48, 0x63, 0xC1,
 		0x4D, 0x63, 0xC1,

@@ -6191,6 +6191,17 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	}
 }
 
+// compound_op_keeps_rhs reports whether emit_compound_op only reads RCX (the
+// right operand). The shifts mask the count in place, so they are excluded.
+@(private)
+compound_op_keeps_rhs :: proc(op: checked.Assign_Op) -> bool {
+	#partial switch op {
+	case .Shl, .Shr:
+		return false
+	}
+	return true
+}
+
 @(private)
 emit_compound_op :: proc(p: ^Proc_Builder, op: checked.Assign_Op, kind: types.Kind) {
 	e := &p.m.e
@@ -23036,12 +23047,20 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			// slot through a pointer.
 			lhs_kind_c := types.kind_of(&p.m.program.types, stmt.lhs.type)
 			dst_c := local_disp_of(p, stmt.lhs.local)
-			old_c := alloc_temp(p, 8)
-			emit_load_value_from_rbp(p, stmt.lhs.type, dst_c)
-			mov_m64_r64(e, .RBP, -i32(old_c), .RAX)
-			emit_expr(p, stmt.expr)
-			mov_r64_r64(e, .RCX, .RAX)
-			mov_r64_m64(e, .RAX, .RBP, -i32(old_c))
+			if effective_endian(&p.m.program.types, stmt.lhs.type) != 2 && simple_operand_supported(p, stmt.expr) && compound_op_keeps_rhs(stmt.assign_op) {
+				// The RHS is a pure leaf (literal or scalar local read), so it
+				// cannot change the slot: evaluate it into RCX first and load
+				// the old value afterwards - no temp round trip.
+				_ = emit_simple_operand_to_reg(p, stmt.expr, .RCX)
+				emit_load_value_from_rbp(p, stmt.lhs.type, dst_c)
+			} else {
+				old_c := alloc_temp(p, 8)
+				emit_load_value_from_rbp(p, stmt.lhs.type, dst_c)
+				mov_m64_r64(e, .RBP, -i32(old_c), .RAX)
+				emit_expr(p, stmt.expr)
+				mov_r64_r64(e, .RCX, .RAX)
+				mov_r64_m64(e, .RAX, .RBP, -i32(old_c))
+			}
 			emit_compound_op(p, stmt.assign_op, lhs_kind_c)
 			emit_store_int_result_to_mem(p, stmt.lhs.type, .RBP, dst_c)
 		} else {
@@ -23414,6 +23433,33 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					mov_m64_r64(e, .RBP, tag_disp, .RAX)
 				}
 			}
+			// A scalar switch whose case values are all plain integer
+			// literals: load the tag once into RCX and compare each case
+			// against it. Each case then costs one constant materialization
+			// and a compare, instead of reloading the tag for every case.
+			tag_in_rcx := false
+			if !has_base_temp && is_int_scalar_kind(tag_kind) && tag_kind != .F16 && tag_kind != .I128 && tag_kind != .U128 && len(stmt.cases) >= 3 {
+				all_lit := true
+				for c in stmt.cases {
+					if c.is_default {
+						continue
+					}
+					for value in c.values {
+						if value.kind != .Int_Literal || value.int_hi != 0 {
+							all_lit = false
+							break
+						}
+					}
+					if !all_lit {
+						break
+					}
+				}
+				if all_lit {
+					emit_load_value_from_rbp(p, tag.type, tag_disp)
+					mov_r64_r64(e, .RCX, .RAX)
+					tag_in_rcx = true
+				}
+			}
 			for c, i in stmt.cases {
 				if c.is_default {
 					continue
@@ -23423,6 +23469,20 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					defer arena_scope_release(p, vmark)
 					if tag_kind == .Union {
 						emit_union_case_compare(p, tag_disp, tag.type, value, body_labels[i])
+						continue
+					}
+					if tag_in_rcx {
+						// The tag sits in RCX; materialize the case constant
+						// in RAX (a literal only writes RAX).
+						if value.int_value == 0 {
+							xor_r32_r32(e, .RAX, .RAX)
+						} else if value.int_value <= 0xffff_ffff {
+							mov_r32_imm32(e, .RAX, u32(value.int_value))
+						} else {
+							mov_r64_imm64(e, .RAX, value.int_value)
+						}
+						cmp_r64_r64(e, .RCX, .RAX)
+						emit_jcc(p, .E, body_labels[i])
 						continue
 					}
 					if value.kind == .Range_Expr {

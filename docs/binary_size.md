@@ -1,3 +1,78 @@
+## M8.209 (tentative) - OLS: bulk stack-argument copies and zero fills, leaf compound assignment, movzx REX, switch chains
+
+The hello-specific structural wins are exhausted (M8.204/M8.205), so this round
+targets OLS, a real 3,599-procedure program (`/var/tmp/ols_incr`,
+`build src -collection:src=src -no-bounds-check`, against the reference
+compiler's 4,104,071-byte build of the same tree). Baseline in this worktree at
+main 77ff739f, `ODINC_NO_CACHE=1`: **7,774,528** bytes (text 7,419,816 /
+rodata 101,598 / data 243,952). hello (`fmt.println("hi")`) is 498,272.
+
+### Attribution
+
+`ODINC_DEBUG_EMIT_DUMP=<prefix>` (added here) writes the final text image and
+a symbol table (offset, size, name) so each procedure can be disassembled on
+its own and compared with the reference binary's `nm` symbols:
+
+- 1,630,076 instructions against the reference's 535,643 (3.0x); `mov` alone
+  is 885,687 (54%) of them.
+- The single largest procedure was `server.is_symbol_same_typed`: 112,159
+  bytes against the reference's 7,360 (15x). Its body was 151 copies of a
+  520-byte `Symbol` plus word-at-a-time stores.
+- Stack-passed aggregate arguments were copied to the outgoing area one
+  8-byte word at a time (`emit_copy_rbp_to_rsp`: a load/store pair per word,
+  ~600 bytes for one 520-byte argument). 117,519 word stores to `(%rsp)`.
+- Large struct literals zeroed their temp word by word
+  (`emit_struct_literal`: 65 stores for `Symbol{}`), though every other long
+  zero fill already used `rep stosq`.
+
+### Changes
+
+1. **`emit_copy_rbp_to_rsp` uses the shared copy strategy**: `movups` for
+   16-byte blocks below 48 bytes, `rep movsb` above. RSI/RDI/RCX are free
+   there - the outgoing area is filled before any argument register is
+   loaded - so no registers are saved.
+2. **Struct-literal and zero-through-out-slot fills** go through the
+   `rep stosq` helper (`emit_zero_fill_at`, generalized from
+   `emit_zero_bytes_at_rbp`) once the size reaches 32 bytes.
+3. **Compound assignment with a leaf RHS** (`x += 1`, `x += y` for a scalar
+   local): the RHS is a pure leaf, so it cannot change the slot; it is
+   evaluated into RCX first and the old value is loaded afterwards, with no
+   temp round trip.
+4. **`movzx r64, r8` drops its REX prefix** when neither register is extended
+   and the byte source is not spl/bpl/sil/dil (the prefix is only needed to
+   select those over ah/ch/dh/bh). 8,217 instructions lost a byte.
+5. **Scalar switch chains load the tag once.** When every case value of an
+   integer switch is a plain literal, the tag is loaded into RCX once and each
+   case becomes `mov eax, imm; cmp rcx, rax; je` instead of reloading the tag
+   from its temp for every case.
+
+| step | OLS executable | hello executable |
+|---|---|---|
+| baseline | 7,774,528 | 498,272 |
+| stack-argument copies (1) | 6,459,712 | 490,080 |
+| zero fills (2) | 6,259,008 | 490,080 |
+| leaf compound assignment (3) | 6,230,336 | 485,984 |
+| movzx REX (4) | 6,222,144 | 485,984 |
+| switch chain (5) | **6,213,952** | **481,888** |
+
+Final: OLS 7,774,528 -> **6,213,952** (-1,560,576, -20.1%), text 7,419,816 ->
+5,860,303 (-21.0%); hello 498,272 -> **481,888** (SSA backend: 459,552), both
+well under 500 KB. The reference OLS build remains 4,104,071: the remaining
+gap is per-procedure code quality, not structure - after the round OLS is
+1,400,486 instructions (mov 620,733, lea 120,442, movups 97,782) against the
+reference's 535,643, i.e. the stack-machine value model (every intermediate in
+a frame slot) is the dominant cost now. The SSA backend, which does allocate
+registers, produces a comparable 6,042,199 bytes of text on OLS, so closing
+the rest needs optimization-level work (mem2reg-style promotion, local value
+caching), not another copy helper.
+
+### Coverage
+
+- OLS builds and runs (`ols version dev`); hello prints `hi` on both backends.
+- `odin test src/backend/x64`: 133 pass (the movzx test gained the spl and
+  R8 cases); `src/ir`: 54 pass (with `ODINC_BIN`); `src/sema`: 57 pass.
+- `tests/e2e.sh` (full): 1,475 cases pass, 0 fail (exit 0).
+
 ## M8.205 (tentative) - direct backend: arena base after asm, cpuid staging
 
 Two regressions from the M8.201/M8.204 direct-backend rounds, found by the e2e

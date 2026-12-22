@@ -461,16 +461,19 @@ movsx_r64_r16 :: proc(e: ^Emitter, dst, src: Reg) {
 // movzx r64, r/m8 (register direct).
 movzx_r64_r8 :: proc(e: ^Emitter, dst, src: Reg) {
 	// The 32-bit destination form already zero-extends into the full register.
-	// REX is still emitted unconditionally: it selects spl/bpl/sil/dil over
-	// ah/ch/dh/bh for the byte source.
-	rex := u8(0x40)
-	if (u8(dst) & 0x08) != 0 {
-		rex |= 0x04
+	// A REX prefix is only needed for an extended register, or to select
+	// spl/bpl/sil/dil (byte regs 4-7) over ah/ch/dh/bh.
+	if (u8(dst) & 0x08) != 0 || (u8(src) & 0x08) != 0 || (u8(src) & 0x07) >= 4 {
+		rex := u8(0x40)
+		if (u8(dst) & 0x08) != 0 {
+			rex |= 0x04
+		}
+		if (u8(src) & 0x08) != 0 {
+			rex |= 0x01
+		}
+		append(&e.code, rex)
 	}
-	if (u8(src) & 0x08) != 0 {
-		rex |= 0x01
-	}
-	append(&e.code, rex, 0x0F, 0xB6, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	append(&e.code, 0x0F, 0xB6, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 }
 
 // movzx r64, r/m16 (register direct).
