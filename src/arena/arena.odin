@@ -143,6 +143,27 @@ arena_proc :: proc(allocator_data: rawptr, mode: runtime.Allocator_Mode,
 		return nil, nil
 	case .Resize, .Resize_Non_Zeroed:
 		_ = mode
+		// Growing the most recent allocation extends in place: the bump
+		// pointer sits exactly at old_memory+old_size, so a copy would move
+		// the bytes onto themselves. Appending to a scratch dynamic array
+		// (the checker's stack-like buffers) is usually this case.
+		b := a.head
+		if b != nil && old_memory != nil && old_size > 0 && size > old_size {
+			base := uintptr(b) + uintptr(BLOCK_DATA_OFFSET)
+			al := alignment
+			if al < 16 { al = 16 }
+			om := uintptr(old_memory)
+			aligned := (om + uintptr(al) - 1) & ~(uintptr(al) - 1)
+			if aligned == om && om + uintptr(old_size) == base + uintptr(b.used) {
+				off := int(om - base)
+				if off + size <= b.cap {
+					b.used = off + size
+					a.total += size - old_size
+					total_allocated += size - old_size
+					return ([^]u8)(old_memory)[:size], nil
+				}
+			}
+		}
 		np := arena_alloc(a, size, alignment, false)
 		if np == nil {
 			return nil, .Out_Of_Memory
