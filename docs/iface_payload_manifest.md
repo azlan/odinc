@@ -70,6 +70,15 @@ unqualified (`Maybe(bool)`, from `base:runtime`) used to produce a record named
 when the producing run had instantiated them. The declared name is also the
 identity the canonical instantiation key is built from.
 
+Generic *procedure* templates additionally carry a parameter pattern
+(`Interface_Proc_Template`: poly parameter names and, per parameter, whether it
+is runtime, a `$T: typeid` type parameter or an `x: $T` poly-type parameter).
+A call that no stored signature matches is resolved by inferring its bounds
+from the pattern and selecting the unique member whose canonical key equals the
+rebuilt one; the consumed type arguments are dropped from the call. Templates
+with any other parameter shape keep the exact-signature rule (a miss is a
+retry).
+
 ### Phase 2: file-scoped and generated procedures
 
 - `$fileN` suffixes are file-private names, not generic specializations. The

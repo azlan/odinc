@@ -223,6 +223,10 @@ Table :: struct {
 	// only names, parameter names and keyed results are available here.
 	iface_generic_templates: map[string]Generic_Template_Sig,
 	iface_generic_insts:     map[string]ID,
+	// Generic procedure template patterns from imported package interfaces,
+	// by template name. A name with a nil `params` list was recorded by two
+	// different overloads: matching bails out for it.
+	iface_proc_templates:    map[string]Interface_Proc_Template,
 	subst_names: [dynamic]string,
 	subst_ids: [dynamic]ID,
 	int_subst_names: [dynamic]string,
@@ -569,6 +573,15 @@ table_destroy :: proc(t: ^Table) {
 			delete(key)
 		}
 		delete(t.iface_generic_insts)
+	}
+	if t.iface_proc_templates != nil {
+		for name, pt in t.iface_proc_templates {
+			delete(name)
+			delete(pt.name)
+			delete(pt.poly_names)
+			delete(pt.params)
+		}
+		delete(t.iface_proc_templates)
 	}
 	delete(t.int_subst_names)
 	delete(t.int_subst_types)

@@ -364,6 +364,7 @@ Global :: struct {
 Program_Group :: types.Interface_Group
 Program_Generic_Template :: types.Interface_Generic_Template
 Program_Generic_Inst :: types.Interface_Generic_Inst
+Program_Proc_Template :: types.Interface_Proc_Template
 
 // Default_Value is one interface-provided default argument: a relocated
 // constant value, or a nil literal typed by the parameter.
@@ -453,6 +454,9 @@ Program :: struct {
 	iface_generic_templates: [dynamic]Program_Generic_Template,
 	iface_generic_insts:     [dynamic]Program_Generic_Inst,
 	generic_types_covered:  map[int]bool,
+	// Generic procedure template parameter patterns for the package
+	// interface, so a pruned importer can infer a call's bounds.
+	iface_proc_templates: [dynamic]Program_Proc_Template,
 }
 
 // line_col_from_starts resolves a byte offset to 1-based line/column against a
@@ -615,6 +619,11 @@ destroy_program :: proc(program: ^Program) {
 	}
 	delete(program.iface_generic_templates)
 	delete(program.iface_generic_insts)
+	for &pt in program.iface_proc_templates {
+		delete(pt.poly_names)
+		delete(pt.params)
+	}
+	delete(program.iface_proc_templates)
 	if program.generic_types_covered != nil {
 		delete(program.generic_types_covered)
 	}

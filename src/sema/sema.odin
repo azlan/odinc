@@ -18518,6 +18518,219 @@ interface_generic_lookup :: proc(tt: ^types.Table, te: ^ast.Type_Expr) -> (id: t
 	return types.INVALID, false
 }
 
+// checked_arg_for_ast returns the checked expression produced for the AST
+// argument at ast_index (a multi-return call expands into several entries; the
+// first one is the argument's own type).
+@(private)
+checked_arg_for_ast :: proc(args: []^checked.Expr, arg_ast: []int, ast_index: int) -> ^checked.Expr {
+	for a, i in args {
+		if i < len(arg_ast) && arg_ast[i] == ast_index {
+			return a
+		}
+	}
+	return nil
+}
+
+// resolve_type_argument_id resolves one call argument written in type
+// position (`new(Ident, ...)`) to a type id. Poly parameters are resolved from
+// the active substitution first; everything else goes through the checker's
+// type-argument resolver with a scratch diagnostics list.
+@(private)
+resolve_type_argument_id :: proc(c: ^Checker, e: ^ast.Expr) -> (types.ID, bool) {
+	if e == nil {
+		return types.INVALID, false
+	}
+	if e.kind == .Ident {
+		if tid, ok := types.lookup_subst(&c.program.types, e.name); ok && tid != types.INVALID {
+			return tid, true
+		}
+	}
+	scratch: diag.List
+	defer diag.destroy(&scratch)
+	tid, ok := resolve_type_arg(&c.program.types, e, &scratch, "type argument")
+	if !ok || tid == types.INVALID || tid == types.VOID {
+		return types.INVALID, false
+	}
+	return tid, true
+}
+
+// resolve_stored_template_call selects a stored specialization of a generic
+// procedure template from a pruned package by inferring the call's poly bounds
+// from the template's parameter pattern and rebuilding its canonical
+// instantiation key. It is a fallback for the exact-signature matching of
+// specialization records, which cannot see compile-time (typeid) arguments.
+// consumed[ast arg index] marks arguments eaten by compile-time parameters;
+// the caller drops them from the call before checking the rest.
+//
+// It never guesses: every bound must be inferred from an argument, exactly one
+// stored member must carry the key, and every runtime argument must match its
+// parameter exactly (the same rule stored specializations already follow).
+@(private)
+resolve_stored_template_call :: proc(c: ^Checker, e: ^ast.Expr, args: []^checked.Expr, arg_ast: []int, members: []int, consumed: []bool) -> (int, bool) {
+	tt := &c.program.types
+	if tt.iface_proc_templates == nil || len(e.args) == 0 {
+		return -1, false
+	}
+	for n in e.arg_names {
+		if n != "" {
+			return -1, false
+		}
+	}
+	for a in e.args {
+		if a == nil || a.kind == .Spread {
+			return -1, false
+		}
+	}
+	// A multi-return call expands into several checked values for one AST
+	// argument; the positional pattern mapping assumes one value per argument.
+	for i in 0 ..< len(arg_ast) {
+		for j in i + 1 ..< len(arg_ast) {
+			if arg_ast[i] == arg_ast[j] {
+				return -1, false
+			}
+		}
+	}
+	// The group name may be the template's call name (`new`) or a group over
+	// several templates; every template a member belongs to is a candidate.
+	names: [8]string
+	n_names := 0
+	add_name :: proc(names: ^[8]string, n_names: ^int, name: string) {
+		for i in 0 ..< n_names^ {
+			if names[i] == name {
+				return
+			}
+		}
+		if n_names^ < len(names) {
+			names[n_names^] = name
+			n_names^ += 1
+		}
+	}
+	add_name(&names, &n_names, e.name)
+	for m in members {
+		if m < 0 || m >= len(c.program.procs) {
+			continue
+		}
+		if tn, ok := c.program.inst_templates[m]; ok {
+			add_name(&names, &n_names, tn)
+		}
+	}
+	for ni in 0 ..< n_names {
+		if pi, ok := resolve_stored_template_call_one(c, e, args, arg_ast, members, consumed, names[ni]); ok {
+			return pi, true
+		}
+		for i in 0 ..< len(consumed) {
+			consumed[i] = false
+		}
+	}
+	return -1, false
+}
+
+@(private)
+resolve_stored_template_call_one :: proc(c: ^Checker, e: ^ast.Expr, args: []^checked.Expr, arg_ast: []int, members: []int, consumed: []bool, pat_name: string) -> (int, bool) {
+	tt := &c.program.types
+	pat: types.Interface_Proc_Template
+	has_pat := false
+	if p, ok := tt.iface_proc_templates[pat_name]; ok {
+		pat = p
+		has_pat = true
+	} else {
+		// A predeclared template can be written unqualified (`new(...)`);
+		// accept a base-name match only when it is unique.
+		for name, p in tt.iface_proc_templates {
+			if same_base_name(name, pat_name) {
+				if has_pat {
+					return -1, false
+				}
+				pat = p
+				has_pat = true
+			}
+		}
+	}
+	if !has_pat || pat.params == nil || pat.is_variadic || len(e.args) > len(pat.params) {
+		return -1, false
+	}
+	bounds := make([]types.ID, len(pat.poly_names))
+	defer delete(bounds)
+	for a, ai in e.args {
+		pp := pat.params[ai]
+		switch pp.kind {
+		case .Runtime:
+		case .Type:
+			tid, ok := resolve_type_argument_id(c, a)
+			if !ok || int(pp.poly) >= len(bounds) {
+				return -1, false
+			}
+			bounds[pp.poly] = tid
+			if ai < len(consumed) {
+				consumed[ai] = true
+			}
+		case .Poly_Type:
+			ca := checked_arg_for_ast(args, arg_ast, ai)
+			if ca == nil || ca.type == types.INVALID || ca.type == types.TYPEID || int(pp.poly) >= len(bounds) {
+				return -1, false
+			}
+			bounds[pp.poly] = ca.type
+		}
+	}
+	for b in bounds {
+		if b == types.INVALID {
+			return -1, false
+		}
+	}
+	key, key_ok := types.instantiation_key(tt, pat.name, int(pat.ordinal), bounds, nil, nil)
+	defer delete(key)
+	if !key_ok {
+		return -1, false
+	}
+	pi := -1
+	for m in members {
+		if m < 0 || m >= len(c.program.procs) {
+			continue
+		}
+		if k, ok := c.program.inst_keys[m]; ok && k == key {
+			if pi >= 0 {
+				return -1, false
+			}
+			pi = m
+		}
+	}
+	if pi < 0 {
+		return -1, false
+	}
+	cand := &c.program.procs[pi]
+	runtime_idx := 0
+	for pp, ai in pat.params {
+		if pp.kind != .Runtime {
+			continue
+		}
+		li := runtime_idx
+		runtime_idx += 1
+		if li >= cand.param_count {
+			return -1, false
+		}
+		if ai < len(e.args) {
+			ca := checked_arg_for_ast(args, arg_ast, ai)
+			// The bound key already fixed every poly parameter, so a plain
+			// conversion on a runtime argument cannot change which
+			// specialization this is; the normal call check applies it.
+			if ca == nil || arg_compat_score(c, ca, cand.locals[li].type) < 0 {
+				return -1, false
+			}
+		} else if !proc_has_default(cand, li) {
+			return -1, false
+		}
+	}
+	for li in runtime_idx ..< cand.param_count {
+		if li == cand.context_local {
+			continue
+		}
+		if !proc_has_default(cand, li) {
+			return -1, false
+		}
+	}
+	return pi, true
+}
+
 // exact_text_of_type_arg renders a generic argument that names a constant
 // value (not a type) exactly, for parameters whose type is not a scalar.
 @(private)
@@ -35795,6 +36008,37 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					}
 				}
 			}
+			if best < 0 && group_members != nil {
+				// No candidate matched by signature. A group member may be a
+				// stored specialization of a generic procedure template whose
+				// compile-time (typeid) argument the signature matching cannot
+				// see; select it from the template's parameter pattern and the
+				// call's inferred bounds, then drop the consumed type arguments
+				// from the call.
+				consumed := make([]bool, len(e.args))
+				defer delete(consumed)
+				if pi_pat, ok_pat := resolve_stored_template_call(c, e, score_args[:], score_arg_ast[:], group_members[:], consumed); ok_pat {
+					best = pi_pat
+					filtered_args := make([dynamic]^ast.Expr, 0, len(e.args))
+					filtered_names := make([dynamic]string, 0, len(e.args))
+					for a_f, ai_f in e.args {
+						if ai_f < len(consumed) && consumed[ai_f] {
+							continue
+						}
+						append_fast(&filtered_args, a_f)
+						if ai_f < len(e.arg_names) {
+							append_fast(&filtered_names, e.arg_names[ai_f])
+						}
+					}
+					e_copy := new(ast.Expr)
+					e_copy^ = e^
+					e_copy.args = filtered_args[:]
+					if len(e.arg_names) > 0 {
+						e_copy.arg_names = filtered_names[:]
+					}
+					e = e_copy
+				}
+			}
 			}
 			if best < 0 && !skip_scoring {
 				cb := call_cb
@@ -48718,6 +48962,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			}
 			if apply_interface_decls(&program.types, &decls, &iface_procs, &iface_globals, &iface_consts) {
 				types.interface_apply_generic_types(&program.types, &decls)
+				types.interface_apply_proc_templates(&program.types, &decls)
 				append_fast(&imported_decls, decls)
 			} else {
 				interfaces.incomplete = true
@@ -52536,6 +52781,7 @@ types.add_alias(&program.types, cd.name, tid)
 		interface_capture_groups(&program, proc_groups[:], templates[:])
 		interface_capture_globals(&program)
 		interface_capture_generic_types(&program)
+		interface_capture_proc_templates(&program, templates[:])
 		interface_capture_instantiations(&program, templates[:], instantiations[:])
 		program.iface_skippable = interface_skippable_packages(file, &program, iface_procs, iface_globals, iface_consts, templates[:], proc_groups[:], program.inst_covered, const_unresolved)
 	} else if capture_insts {

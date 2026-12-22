@@ -295,6 +295,16 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 		}
 		append(&d.generic_insts, ginst)
 	}
+	for &pt in program.iface_proc_templates {
+		if types.package_index_of_name(pt.name) != pkg {
+			continue
+		}
+		poly := make([]string, len(pt.poly_names))
+		copy(poly, pt.poly_names)
+		params := make([]types.Interface_Pat_Param, len(pt.params))
+		copy(params, pt.params)
+		append(&d.proc_templates, types.Interface_Proc_Template{name = pt.name, ordinal = pt.ordinal, poly_names = poly, params = params, is_variadic = pt.is_variadic})
+	}
 
 	for name, v in program.types.const_array_lens {
 		if decl_name_in_pkg(name, pkg) {
@@ -1008,6 +1018,97 @@ interface_capture_generic_types :: proc(program: ^checked.Program) {
 	}
 	for &inst in tt.generic_union_insts {
 		capture_one(program, inst.name, inst.bounds, inst.int_bounds, nil, inst.id, inst.in_progress, true)
+	}
+}
+
+// interface_capture_proc_templates records the parameter pattern of every
+// generic procedure template that a pruned importer can match a call against:
+// enough to infer the poly bounds and rebuild the canonical instantiation key
+// of a stored specialization. Templates with any other parameter shape (int or
+// string bounds, poly names nested in composite types, ...) are simply not
+// recorded; matching then falls back to the exact-signature rule and a call
+// that does not match retries from source.
+interface_capture_proc_templates :: proc(program: ^checked.Program, templates: []Generic_Template) {
+	for &tmpl, ti in templates {
+		decl := tmpl.decl
+		if decl == nil {
+			continue
+		}
+		if types.package_index_of_name(decl.name) < 0 {
+			continue
+		}
+		params := make([dynamic]types.Interface_Pat_Param, 0, len(decl.params))
+		ok := true
+		for &param in decl.params {
+			pp: types.Interface_Pat_Param
+			pp.has_default = param.default_expr != nil
+			if len(param.name) > 1 && param.name[0] == '$' {
+				// `$T: typeid` binds a type from a type argument.
+				te := param.type_expr
+				if te == nil || te.kind != .Named || te.name != "typeid" || type_expr_uses_poly(te, tmpl.poly_names[:]) {
+					ok = false
+					break
+				}
+				idx := -1
+				for pn, i in tmpl.poly_names {
+					if poly_name_eq(pn, param.name) {
+						idx = i
+						break
+					}
+				}
+				if idx < 0 {
+					ok = false
+					break
+				}
+				pp.kind = .Type
+				pp.poly = u16(idx)
+			} else if param.type_expr != nil && param.type_expr.kind == .Polymorphic {
+				// `x: $T` binds the poly parameter to the argument's type.
+				idx := -1
+				for pn, i in tmpl.poly_names {
+					if poly_name_eq(pn, param.type_expr.name) {
+						idx = i
+						break
+					}
+				}
+				if idx < 0 {
+					ok = false
+					break
+				}
+				pp.kind = .Poly_Type
+				pp.poly = u16(idx)
+			} else if param.type_expr == nil || !type_expr_uses_poly(param.type_expr, tmpl.poly_names[:]) {
+				pp.kind = .Runtime
+			} else {
+				ok = false
+				break
+			}
+			append(&params, pp)
+		}
+		if !ok {
+			delete(params)
+			continue
+		}
+		// Same declaration identity as the specialization records: the
+		// ordinal among same-named templates in file order.
+		ordinal := u32(0)
+		for &t2, i2 in templates {
+			if i2 >= ti {
+				break
+			}
+			if t2.decl != nil && t2.decl.name == decl.name {
+				ordinal += 1
+			}
+		}
+		poly := make([]string, len(tmpl.poly_names))
+		copy(poly, tmpl.poly_names[:])
+		append(&program.iface_proc_templates, types.Interface_Proc_Template{
+			name = decl.name,
+			ordinal = ordinal,
+			poly_names = poly,
+			params = params[:],
+			is_variadic = decl.variadic,
+		})
 	}
 }
 

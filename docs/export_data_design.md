@@ -1346,28 +1346,73 @@ round, separate warm cache directories, machine held idle with flock:
 
 | OLS build | median ms | min ms |
 | --- | ---: | ---: |
-| interfaces on (pruned attempt + retry) | 802.6 | 784.8 |
-| interfaces off (`ODINC_CACHE=all,-iface`) | 800.0 | 783.7 |
+| interfaces on (pruned attempt + retry) | 762.1 | 759.1 |
+| interfaces off (`ODINC_CACHE=all,-iface`) | 768.1 | 766.1 |
 
-No win yet: the pruned attempt costs ~370 ms (load 42 + interface load 47 +
-sema 283) and is thrown away by the retry, so the two configurations are
-equal. A build whose pruned attempt succeeds would be ~500 ms (attempt plus
-emit replay, link and store). The produced binaries are byte-identical
-(`sha256 8a5b44b3...`) and the OLS binary runs.
+No win yet: every round still retries once, and the pruned attempt costs
+~390 ms (load 37 + interface load 43 + sema 312), thrown away by the retry. A
+build whose pruned attempt succeeds would be ~515 ms (attempt plus emit
+replay, link and store) - the prediction the remaining classes keep out of
+reach. The produced binaries are byte-identical (`sha256 8a5b44b3...`) and the
+OLS binary runs.
 
 bst check, same method (5 rounds):
 
 | bst check | median ms |
 | --- | ---: |
-| interfaces on | 60.6 |
-| interfaces off | 98.1 |
+| interfaces on | 72.8 |
+| interfaces off | 107.8 |
 
-No regression; the interface path is ~38% faster on bst.
+No regression; the interface path is ~32% faster on bst.
 
 Correctness: `odin test` for `src/sema` (57), `src/backend/x64` (129) and
 `src/ir` (54) all pass; `tools/export_diff` OK for `core:encoding/hex` (545
-types) and `core:fmt` (1772 types, 6 specializations); the full
-`tests/e2e.sh` passes (1470 ok, 0 FAIL); `build_iface_*` cases green.
+types) and `core:fmt` (1772 types, 6 specializations); `tests/e2e.sh` is green
+except the documented load-flaky `check_bst_under_150ms` gate (167 ms under 8
+parallel jobs; it passed in the preceding run); `build_iface_*` cases green.
+
+### Generic procedure template patterns (second round)
+
+The first round removed the `Maybe` class, but the OLS pruned attempt still
+retried with 143 diagnostics. The largest class was 22 procedure-group call
+misses (`mem.new` with 2 arguments, `ast.new` with 3), and every one of them
+had a stored specialization whose return type was `^T` for the call's type
+argument: the specialization existed, the call could not be matched. A stored
+specialization of `new :: proc($T: typeid, allocator, loc)` has locals
+`[allocator, loc, context]` - the compile-time `$T` argument is not a runtime
+parameter - so exact-signature matching maps the typeid argument onto
+`allocator` and rejects every candidate.
+
+The interface now carries a parameter pattern per generic procedure template
+(`Interface_Proc_Template`, trailing part of `IFACE_SECTION_DECLS`,
+`INTERFACE_FORMAT_VERSION` 7): the template name, its declaration ordinal,
+its poly parameter names, and one entry per declared parameter:
+
+- `Runtime`: an ordinary parameter, matched against the specialization;
+- `Type`: `$T: typeid`, bound from a type argument and consumed at the call;
+- `Poly_Type`: `x: $T`, bound to the argument's type.
+
+Only templates whose every parameter is one of those three are recorded;
+anything else (int/string bounds, poly names nested in composite types,
+variadic parameters) keeps the exact-signature behaviour. A template recorded
+twice with different patterns is marked ambiguous and never matched.
+
+At a group call with no signature match, the checker (in order of the group's
+member templates) infers the bounds from the pattern, rebuilds the canonical
+`instantiation_key`, and looks for exactly one group member whose recorded key
+equals it. It never guesses: every bound must be inferred from an argument,
+the member must be unique, every supplied runtime argument must be
+compatible with its parameter, and every omitted one must have a replayed
+default. The consumed type arguments are then dropped from the call and the
+normal argument check applies the conversions.
+
+Result on the OLS probe: 143 -> 46 pruned-attempt diagnostics; the `mem.new`
+and `ast.new` classes are gone (retry count still 1). bst check stays a clear
+win: median 72.8 ms with interfaces vs 107.8 ms without (5 interleaved
+rounds). The remaining 46 are separate payload classes: procedure alias
+constants (`strings.compare :: runtime.string_cmp`,
+`filepath.ext :: os.ext`), anonymous enum members, and a few
+signature/shape records.
 
 
 
