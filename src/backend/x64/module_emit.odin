@@ -419,6 +419,10 @@ Proc_Builder :: struct {
 	// Reused argument slots for runtime bounds-error calls (see
 	// ensure_bounds_temps). Zero means not allocated yet.
 	bounds_temps: [6]int,
+	// Shared out-of-line failure stubs for bounds checks (-1 = none yet):
+	// each check jumps there instead of carrying its own copy of the
+	// argument setup. Index 0 = index check, 1 = slice lo:hi check.
+	bounds_stubs: [2]int,
 	// Types on the current inline deep-equality expansion path (see
 	// emit_deep_eq_depth): a repeat is a cyclic type graph and cuts over
 	// to the per-type equality helper. Bounded: exceeding the array also
@@ -529,7 +533,14 @@ alloc_temp :: proc(p: ^Proc_Builder, size: int) -> int {
 	// addressing through R15); when it is full they spill to the permanent
 	// region above it.
 	if p.arena_enabled && p.arena_depth > 0 {
-		if off, ok := arena_alloc(p, size, 16); ok {
+		// Only a slot that can hold a 16-byte value needs 16-byte alignment
+		// (an XMM move at its end); 8-byte slots are accessed at most 8 bytes
+		// wide and pack at granule granularity.
+		al := 8
+		if align8(size) >= 16 {
+			al = 16
+		}
+		if off, ok := arena_alloc(p, size, al); ok {
 			return off
 		}
 		p.arena_perm_bytes += align8(size)
@@ -2638,6 +2649,28 @@ emit_xgetbv_call :: proc(p: ^Proc_Builder, stage_offsets: []int, ret_off: int) -
 	return ret_off
 }
 
+// expr_contains_alloca reports whether evaluating `e` can move RSP without
+// restoring it (an inline #alloca): such a call must not stage arguments on
+// the machine stack (the pops would read below the alloca'd block).
+@(private)
+expr_contains_alloca :: proc(e: ^checked.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Alloca {
+		return true
+	}
+	if expr_contains_alloca(e.left) || expr_contains_alloca(e.right) || expr_contains_alloca(e.low) || expr_contains_alloca(e.high) {
+		return true
+	}
+	for a in e.args {
+		if expr_contains_alloca(a) {
+			return true
+		}
+	}
+	return false
+}
+
 emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	e := &p.m.e
 	tt := &p.m.program.types
@@ -2768,6 +2801,30 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	}
 	layout := classify_arguments(tt, ret_type, callee_multi && !foreign_multi, arg_types, callee_has_context, callee_is_foreign, foreign_multi && foreign_layout.uses_memory)
 	defer delete(layout.locations)
+	// Scalar GP arguments are staged with push/pop instead of frame temps:
+	// `push rax` is one byte where a temp costs a store plus a reload, and the
+	// pops restore RSP before the call. Unavailable when the callee also gets
+	// stack-passed arguments (the pops and the outgoing area would collide),
+	// when the callee's staged inputs are kept for a deferred call, and when
+	// an argument can move RSP (#alloca).
+	push_stage := layout.stack_bytes == 0
+	if push_stage && callee_proc != nil {
+		if callee_proc.deferred_kind != .None || callee_proc.is_asm {
+			push_stage = false
+		}
+		// Stub-runtime builtins are lowered inline from the staged offsets.
+		if callee_proc.is_foreign && is_stub_runtime_foreign(callee_proc) {
+			push_stage = false
+		}
+	}
+	if push_stage {
+		for arg in args {
+			if expr_contains_alloca(arg) {
+				push_stage = false
+				break
+			}
+		}
+	}
 	if arena_release {
 		// The caller reads an aggregate result out of the frame after the
 		// call returns: keep everything in that case.
@@ -2808,6 +2865,10 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	// source position): evaluate them in source order, defaults last.
 	stage_offsets := make([]int, len(args))
 	defer delete(stage_offsets)
+	pushed_arg := make([]bool, len(args))
+	defer delete(pushed_arg)
+	pushed_regs := make([dynamic]Reg, 0, len(args))
+	defer delete(pushed_regs)
 	eval_slots := make([dynamic]int, 0, len(args))
 	defer delete(eval_slots)
 	if call_expr.arg_order != nil {
@@ -2887,11 +2948,22 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			stage_offsets[i] = temp
 			lea_r64_m64(e, .RCX, .RBP, -i32(temp))
 			emit_copy_bytes(e, size)
+		} else if push_stage && layout.locations[i].kind == .Register && !layout.locations[i].float_reg && layout.locations[i].words == 1 && !layout.locations[i].word_is_float[0] && layout.locations[i].word_reg[0] >= 0 {
+			// One-word GP argument: straight to the machine stack, popped
+			// into its register below.
+			push_rax(p)
+			pushed_arg[i] = true
+			append(&pushed_regs, ARG_REGS[layout.locations[i].word_reg[0]])
 		} else {
 			temp := alloc_temp(p, 8)
 			stage_offsets[i] = temp
 			mov_m64_r64(e, .RBP, -i32(temp), .RAX)
 		}
+	}
+	// Pop the register arguments staged above, in reverse, into their
+	// registers (restores RSP before any outgoing-area arithmetic).
+	for k := len(pushed_regs) - 1; k >= 0; k -= 1 {
+		pop_reg(p, pushed_regs[k])
 	}
 
 	// Compiler builtins with a stub proc: lower to the real instruction here,
@@ -2922,7 +2994,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 
 	// Place stack-passed arguments starting at [rsp].
 	for loc, i in layout.locations {
-		if loc.kind != .Stack {
+		if loc.kind != .Stack || pushed_arg[i] {
 			continue
 		}
 		arg_kind := types.kind_of(tt, args[i].type)
@@ -2961,7 +3033,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 
 	// Load register-passed arguments after stack writes use scratch registers.
 	for loc, i in layout.locations {
-		if loc.kind != .Register {
+		if loc.kind != .Register || pushed_arg[i] {
 			continue
 		}
 		src_disp := -i32(stage_offsets[i])
@@ -3501,11 +3573,28 @@ emit_bounds_fail_index_temps :: proc(p: ^Proc_Builder, idx_temp, cnt_temp: int) 
 		return
 	}
 	e := &p.m.e
-	file, line, col, v0, v1, _ := ensure_bounds_temps(p)
+	_, _, _, v0, v1, _ := ensure_bounds_temps(p)
 	mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
 	mov_m64_r64(e, .RBP, -i32(v0), .RAX)
 	mov_r64_m64(e, .RAX, .RBP, -i32(cnt_temp))
 	mov_m64_r64(e, .RBP, -i32(v1), .RAX)
+	if p.bounds_stubs[0] < 0 {
+		p.bounds_stubs[0] = new_label(p)
+	}
+	emit_jmp(p, p.bounds_stubs[0])
+}
+
+// emit_bounds_fail_index_stub is the shared tail of every index bounds check
+// in the procedure: the slots are the common bounds_temps, the location is
+// cleared here (once per procedure instead of once per check), and the call
+// never returns.
+@(private)
+emit_bounds_fail_index_stub :: proc(p: ^Proc_Builder) {
+	e := &p.m.e
+	file, line, col, v0, v1, _ := ensure_bounds_temps(p)
+	// The check site may have pushed scratch values: the failure path never
+	// returns, so the stack can simply be re-aligned before the call.
+	and_rsp_imm32(e, 0xFFFF_FFF0)
 	zero_bounds_location(p)
 	arg_types := [5]types.ID{types.STRING, types.I32, types.I32, types.INT, types.INT}
 	arg_temps := [5]int{file, line, col, v0, v1}
@@ -3643,13 +3732,25 @@ emit_bounds_fail_slice :: proc(p: ^Proc_Builder, lo_temp, hi_temp, len_temp: int
 		return
 	}
 	e := &p.m.e
-	file, line, col, v0, v1, v2 := ensure_bounds_temps(p)
+	_, _, _, v0, v1, v2 := ensure_bounds_temps(p)
 	mov_r64_m64(e, .RAX, .RBP, -i32(lo_temp))
 	mov_m64_r64(e, .RBP, -i32(v0), .RAX)
 	mov_r64_m64(e, .RAX, .RBP, -i32(hi_temp))
 	mov_m64_r64(e, .RBP, -i32(v1), .RAX)
 	mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
 	mov_m64_r64(e, .RBP, -i32(v2), .RAX)
+	if p.bounds_stubs[1] < 0 {
+		p.bounds_stubs[1] = new_label(p)
+	}
+	emit_jmp(p, p.bounds_stubs[1])
+}
+
+// emit_bounds_fail_slice_stub is emit_bounds_fail_index_stub for lo:hi:len.
+@(private)
+emit_bounds_fail_slice_stub :: proc(p: ^Proc_Builder) {
+	e := &p.m.e
+	file, line, col, v0, v1, v2 := ensure_bounds_temps(p)
+	and_rsp_imm32(e, 0xFFFF_FFF0)
 	zero_bounds_location(p)
 	arg_types := [6]types.ID{types.STRING, types.I32, types.I32, types.INT, types.INT, types.INT}
 	arg_temps := [6]int{file, line, col, v0, v1, v2}
@@ -3658,6 +3759,21 @@ emit_bounds_fail_slice :: proc(p: ^Proc_Builder, lo_temp, hi_temp, len_temp: int
 		return
 	}
 	ud2(e)
+}
+
+// emit_bounds_stubs emits the shared failure stubs requested by the checks
+// above. Placed after the procedure's epilogue (which ends in ret/ud2), so the
+// stubs are only reachable through their jumps.
+@(private)
+emit_bounds_stubs :: proc(p: ^Proc_Builder) {
+	if p.bounds_stubs[0] >= 0 {
+		bind_label(p, p.bounds_stubs[0])
+		emit_bounds_fail_index_stub(p)
+	}
+	if p.bounds_stubs[1] >= 0 {
+		bind_label(p, p.bounds_stubs[1])
+		emit_bounds_fail_slice_stub(p)
+	}
 }
 
 @(private)
@@ -23806,6 +23922,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 			no_bounds_check = pd.no_bounds_check,
 			out_ptr_offset = out_ptr_offset,
 			return_offsets = return_offsets,
+			bounds_stubs = {-1, -1},
 		}
 		for stmt in pd.stmts {
 			// A naked body is the frame and the return: a call to a plain asm
@@ -23823,6 +23940,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 			}
 			emit_stmt(&pb, stmt)
 		}
+		emit_bounds_stubs(&pb)
 		for fix in pb.jump_fixups {
 			label := pb.labels[fix.label]
 			assert(label.bound)
@@ -24041,6 +24159,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		no_bounds_check = pd.no_bounds_check,
 		out_ptr_offset = out_ptr_offset,
 		return_offsets = return_offsets,
+		bounds_stubs = {-1, -1},
 	}
 	if pb.arena_enabled {
 		// Permanent temps (and anything allocated outside a statement) live
@@ -24070,6 +24189,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	} else {
 		ud2(&m.e)
 	}
+	emit_bounds_stubs(&pb)
 	pb.m.e.arena_top = 0
 
 	for fix in pb.jump_fixups {

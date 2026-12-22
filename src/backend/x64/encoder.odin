@@ -511,6 +511,12 @@ sub_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	emit_alu_r64_imm32(e, 5, dst, imm)
 }
 
+// and rsp, imm32 (rm = rsp; register-direct form, no SIB byte).
+and_rsp_imm32 :: proc(e: ^Emitter, imm: u32) {
+	append(&e.code, 0x48, 0x81, 0xE4)
+	emit_u32(e, imm)
+}
+
 // sub rsp, imm32 using a fixed 7-byte encoding; returns the imm32 offset for patching.
 sub_rsp_imm32_fixed :: proc(e: ^Emitter) -> int {
 	append(&e.code, 0x48, 0x81, 0xEC)
