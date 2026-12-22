@@ -3921,7 +3921,11 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			// XMM0 like every other floating type.
 			movd_r32_xmm(e, .RAX, .XMM0)
 		}
-		if is_int_scalar_kind(call_ret_kind) {
+		// An Odin procedure returns its value already canonical (its return
+		// path normalizes it), so the load-side normalization is only needed
+		// for a foreign callee or an indirect call whose target is unknown.
+		odin_callee_known := !is_indirect && callee_proc != nil && !callee_proc.is_foreign && !callee_proc.is_asm
+		if is_int_scalar_kind(call_ret_kind) && !odin_callee_known {
 			emit_normalize_rax(e, call_ret_kind)
 		}
 	}
@@ -19171,6 +19175,9 @@ emit_cond_branch :: proc(p: ^Proc_Builder, cond: ^checked.Expr, target: int, jum
 // its own binary operands in the same register would overwrite it (no emitted
 // procedure preserves RBX today), so staging falls back to the machine stack
 // when this returns true. Anything not known safe is reported as true.
+// Staging itself is only enabled for the direct backend: in an SSA module the
+// SSA-emitted procedures keep their own values in RBX across calls to the
+// direct-emitted helpers, which must therefore leave it alone.
 @(private)
 expr_can_clobber_stage :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> bool {
 	tt := &p.m.program.types
@@ -21781,7 +21788,7 @@ case .Complex_Construct:
 			// The right operand ends up in `rhs` (RCX by default).
 			rhs := Reg.RCX
 			if !emit_simple_operand_to_reg(p, expr.right, .RCX) {
-				if p.stage_depth == 0 && !expr_can_clobber_stage(p, expr.right) {
+				if p.m.backend == .Direct && p.stage_depth == 0 && !expr_can_clobber_stage(p, expr.right) {
 					// Stage the left value in RBX: it survives the right
 					// operand's evaluation (callee-saved, pushes/pops itself
 					// around its few internal uses) without stack traffic.
@@ -24319,12 +24326,13 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				}
 			} else {
 				emit_lvalue_addr(p, stmt.lhs)
-				mov_r64_r64(e, .R8, .RAX)
+				// The leaf operand is evaluated into RCX only - it never
+				// touches RAX - so the address can stay there.
 				_ = emit_simple_operand_to_reg(p, stmt.expr, .RCX)
 				if is_int_scalar_kind(lhs_kind_t) {
-					emit_store_int_reg_to_mem(e, lhs_kind_t, .R8, 0, .RCX)
+					emit_store_int_reg_to_mem(e, lhs_kind_t, .RAX, 0, .RCX)
 				} else {
-					mov_m64_r64(e, .R8, 0, .RCX)
+					mov_m64_r64(e, .RAX, 0, .RCX)
 				}
 			}
 		} else if stmt.assign_op != .Set && stmt.lhs.kind == .Field && field_compound_direct(p, stmt) {
