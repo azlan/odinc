@@ -19629,6 +19629,11 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			}
 			is_bs_sl := types.kind_of(&p.m.program.types, expr.type) == .Bit_Set
 			is_bs128_sl := is_bs_sl && bitset_is_pair(&p.m.program.types, expr.type)
+			// A 128-bit value travels as the RAX:RDX pair: a two-word bit set,
+			// or an i128/u128 integer. The zero literal must materialize BOTH
+			// words - leaving RDX stale stores garbage in the high half.
+			is_int128_sl := types.kind_of(&p.m.program.types, expr.type) == .I128 || types.kind_of(&p.m.program.types, expr.type) == .U128
+			is_pair_sl := is_bs128_sl || is_int128_sl
 			bs_sz_sl := types.size_of(&p.m.program.types, expr.type)
 			if is_bs_sl && bs_sz_sl > 16 {
 				// Set with an array backing wider than two words: build the
@@ -19663,10 +19668,10 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_w))
 				break
 			}
-			temp_off := alloc_temp(p, 16 if is_bs128_sl else 8)
+			temp_off := alloc_temp(p, 16 if is_pair_sl else 8)
 			xor_r32_r32(e, .RAX, .RAX)
 			mov_m64_r64(e, .RBP, -i32(temp_off), .RAX)
-			if is_bs128_sl {
+			if is_pair_sl {
 				mov_m64_r64(e, .RBP, -i32(temp_off) + 8, .RAX)
 			}
 			lower_sl: i64 = 0
@@ -19711,7 +19716,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				mov_m64_r64(e, .RBP, -i32(temp_off), .RAX)
 			}
 			mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-			if is_bs128_sl {
+			if is_pair_sl {
 				mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + 8)
 			}
 			if is_bs_sl {

@@ -14337,6 +14337,24 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A zero literal `{}` of a 128-bit integer is the two-word value RAX:RDX = 0:0:
+# the high word must be materialized too. Leaving RDX stale stored garbage in
+# the high half (it made core:math/big's powmod alias test fail).
+build_and_run int128_zero_literal_clears_high_word 42 'package main
+main :: proc() -> int {
+	W: [8]u128
+	W[3] = u128(0xAAAAAAAAAAAAAAAA) << 64 | u128(0x5555555555555555)
+	W[3] = {}
+	if W[3] != 0 { return 1 }
+	ix: int
+	for ix = 2; ix < 4; ix += 1 { W[ix] = {} }
+	if W[2] != 0 || W[3] != 0 { return 2 }
+	s: i128 = i128(-1)
+	s = {}
+	if s != 0 { return 3 }
+	return 42
+}'
+
 build_and_run fixed_point_intrinsics 42 'package main
 
 import "base:intrinsics"
