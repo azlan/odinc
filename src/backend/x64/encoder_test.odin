@@ -717,6 +717,28 @@ test_value_cache_overlapping_store :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_value_cache_atomic_ops :: proc(t: ^testing.T) {
+	e: Emitter
+	emitter_init(&e, 64)
+	defer emitter_destroy(&e)
+	e.peep.enabled = true
+
+	// The locked read-modify-write atomics store through an unknown pointer
+	// and write a register with the old memory value: no cached fact survives
+	// them. (A stale entry here made a later read of a local return the old
+	// value of the atomically updated variable.)
+	xadd := proc(e: ^Emitter) { emit_lock_xadd_rcx(e, .RAX) }
+	xchg := proc(e: ^Emitter) { emit_lock_xchg_mem_rcx(e, .RAX) }
+	cmpx := proc(e: ^Emitter) { emit_lock_cmpxchg_mem_rcx(e, .RDX) }
+	for atomic in ([3]proc(e: ^Emitter){xadd, xchg, cmpx}) {
+		mov_m64_r64(&e, .RBP, -8, .RAX)
+		testing.expect_value(t, e.peep.cache_used, 1)
+		atomic(&e)
+		testing.expect_value(t, e.peep.cache_used, 0)
+	}
+}
+
+@(test)
 test_value_cache_branch_merge :: proc(t: ^testing.T) {
 	m: Module_Builder
 	emitter_init(&m.e, 128)

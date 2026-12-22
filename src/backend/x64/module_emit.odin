@@ -16969,6 +16969,10 @@ emit_lock_xadd_mem_rcx :: proc(e: ^Emitter, src: Reg, opcode: u8) {
 
 @(private)
 emit_lock_xadd_rcx :: proc(e: ^Emitter, src: Reg, asz: int = 8) {
+	// lock xadd [rcx], src: the store goes through an unknown pointer (any
+	// escaped frame slot may be its target) and src receives the old memory
+	// value, so no cached slot or register fact survives it.
+	peep_cache_clear(e)
 	append(&e.code, 0xF0)
 	if asz == 2 {
 		append(&e.code, 0x66)
@@ -16983,6 +16987,9 @@ emit_lock_xadd_rcx :: proc(e: ^Emitter, src: Reg, asz: int = 8) {
 
 @(private)
 emit_lock_xchg_mem_rcx :: proc(e: ^Emitter, src: Reg, asz: int = 8) {
+	// lock xchg [rcx], src: unknown-pointer store plus src written with the
+	// old memory value (see emit_lock_xadd_rcx).
+	peep_cache_clear(e)
 	append(&e.code, 0xF0)
 	if asz == 2 {
 		append(&e.code, 0x66)
@@ -16997,6 +17004,9 @@ emit_lock_xchg_mem_rcx :: proc(e: ^Emitter, src: Reg, asz: int = 8) {
 
 @(private)
 emit_lock_cmpxchg_mem_rcx :: proc(e: ^Emitter, src: Reg, asz: int = 8) {
+	// lock cmpxchg [rcx], src: unknown-pointer store; rax always ends up with
+	// the old memory value (see emit_lock_xadd_rcx).
+	peep_cache_clear(e)
 	append(&e.code, 0xF0)
 	if asz == 2 {
 		append(&e.code, 0x66)

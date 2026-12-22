@@ -28353,6 +28353,59 @@ main :: proc() {
 }
 '
 
+# A locked atomic stores through an unknown pointer and leaves the old memory
+# value in a register: the direct backend's value cache must drop every entry
+# then, or a later read of a local is served from the clobbered register (here
+# n read back as the old x, 10).
+build_and_run value_cache_atomic_invalidates 0 '
+package main
+
+import "core:sync"
+
+main :: proc() {
+	n := i64(7)
+	x := i64(10)
+	sync.atomic_add(&x, n)
+	n2 := n
+	assert(n2 == 7)
+	assert(x == 17)
+
+	old := sync.atomic_exchange(&x, i64(3))
+	assert(old == 17)
+	assert(x == 3)
+
+	prev, ok := sync.atomic_compare_exchange_strong(&x, i64(3), i64(9))
+	assert(ok)
+	assert(prev == 3)
+	assert(x == 9)
+	assert(n == 7)
+}
+'
+build_and_run_ssa value_cache_atomic_invalidates 0 '
+package main
+
+import "core:sync"
+
+main :: proc() {
+	n := i64(7)
+	x := i64(10)
+	sync.atomic_add(&x, n)
+	n2 := n
+	assert(n2 == 7)
+	assert(x == 17)
+
+	old := sync.atomic_exchange(&x, i64(3))
+	assert(old == 17)
+	assert(x == 3)
+
+	prev, ok := sync.atomic_compare_exchange_strong(&x, i64(3), i64(9))
+	assert(ok)
+	assert(prev == 3)
+	assert(x == 9)
+	assert(n == 7)
+}
+'
+
 # A local (nested) declaration shadows an unqualified name, never a
 # package-qualified one: `strings.join` stays the package member even when a
 # nested proc `join` is in scope (the alias rewrite used to match by base name
