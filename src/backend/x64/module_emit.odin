@@ -391,13 +391,18 @@ Proc_Builder :: struct {
 	in_multi_assign: bool,
 	stack_depth: int,
 	// Nesting depth of binary operands staged in RBX (see the generic binary
-	// path of emit_expr). RBX is callee-saved and unused by ordinary emission,
-	// so a staged left operand survives the right operand's evaluation without
+	// path of emit_expr). RBX is callee-saved: emit_procedure saves the
+	// caller's value in a frame slot and restores it in the epilogue, so a
+	// staged left operand survives the right operand's evaluation without
 	// push/pop - as long as nothing entered during it stages in RBX itself,
 	// which expr_can_clobber_stage conservatively rules out, and only in a
 	// direct-backend module (SSA code keeps its own values there). Nested
 	// stages fall back to the machine stack.
 	stage_depth: int,
+	// Frame slot holding the caller's RBX (0 = none, see emit_procedure):
+	// the staging path uses RBX as scratch, and it is callee-saved, so every
+	// procedure that may stage must restore it before returning.
+	rbx_save_offset: int,
 	// Set after an unconditional control transfer (jmp, ret) until the next
 	// label bind: the bytes in between are unreachable, so their cache state
 	// must not be merged into the label as if it were a real predecessor. The
@@ -2660,11 +2665,17 @@ pop_reg :: proc(p: ^Proc_Builder, reg: Reg) {
 emit_epilogue :: proc(p: ^Proc_Builder) {
 	if p.aligned_frame {
 		mov_r64_m64(&p.m.e, .RSP, .RBP, -8)
+		if p.rbx_save_offset > 0 {
+			mov_r64_m64(&p.m.e, .RBX, .RBP, -i32(p.rbx_save_offset))
+		}
 	} else {
 		// Restore the caller's R15 from its frame slot before dropping the
 		// frame (robust against a dynamic #alloca stack).
 		if p.arena_enabled {
 			mov_r64_m64(&p.m.e, .R15, .RBP, -8)
+		}
+		if p.rbx_save_offset > 0 {
+			mov_r64_m64(&p.m.e, .RBX, .RBP, -i32(p.rbx_save_offset))
 		}
 		leave(&p.m.e)
 		ret(&p.m.e)
@@ -19175,9 +19186,10 @@ emit_cond_branch :: proc(p: ^Proc_Builder, cond: ^checked.Expr, target: int, jum
 // expr_can_clobber_stage reports whether lowering `expr` can enter another
 // Odin procedure - a real call, or a helper emitted for a runtime operation.
 // A value staged in RBX survives ordinary evaluation, but a callee that stages
-// its own binary operands in the same register would overwrite it (no emitted
-// procedure preserves RBX today), so staging falls back to the machine stack
-// when this returns true. Anything not known safe is reported as true.
+// its own binary operands in the same register would overwrite it (a callee
+// preserves RBX for its caller, not for a staged value of the caller's), so
+// staging falls back to the machine stack when this returns true. Anything
+// not known safe is reported as true.
 // Staging itself is only enabled for the direct backend: in an SSA module the
 // SSA-emitted procedures keep their own values in RBX across calls to the
 // direct-emitted helpers, which must therefore leave it alone.
@@ -21791,7 +21803,7 @@ case .Complex_Construct:
 			// The right operand ends up in `rhs` (RCX by default).
 			rhs := Reg.RCX
 			if !emit_simple_operand_to_reg(p, expr.right, .RCX) {
-				if p.m.backend == .Direct && p.stage_depth == 0 && !expr_can_clobber_stage(p, expr.right) {
+				if p.m.backend == .Direct && p.stage_depth == 0 && p.rbx_save_offset > 0 && !expr_can_clobber_stage(p, expr.right) {
 					// Stage the left value in RBX: it survives the right
 					// operand's evaluation (callee-saved, pushes/pops itself
 					// around its few internal uses) without stack traffic.
@@ -25804,6 +25816,16 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		}
 		return
 	}
+	// RBX is used as scratch by the binary-operand staging path, and it is
+	// callee-saved: save the caller's value in a frame slot here and restore
+	// it in the epilogue. Asm procedures own their instruction stream (their
+	// templates may return directly), so they keep their own register
+	// discipline.
+	rbx_save_offset := 0
+	if !pd.is_asm {
+		frame_used = align_up_int(frame_used, 8) + 8
+		rbx_save_offset = frame_used
+	}
 	push_r64(&m.e, .RBP)
 	mov_r64_r64(&m.e, .RBP, .RSP)
 	if aligned_frame {
@@ -25811,6 +25833,9 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		and_r64_imm32(&m.e, .RBP, u32(~u64(max_local_align - 1)))
 	}
 	frame_imm_offset := sub_rsp_imm32_fixed(&m.e)
+	if rbx_save_offset > 0 {
+		mov_m64_r64(&m.e, .RBP, -i32(rbx_save_offset), .RBX)
+	}
 	// Temp-arena base (M8.201): R15 = rbp - arena_top - ARENA_BIAS, so an
 	// arena slot at level k encodes disp = ARENA_BIAS - k (a disp8 for every
 	// k in the window). R15 is callee-saved, so callers (Odin and foreign)
@@ -26007,6 +26032,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		out_ptr_offset = out_ptr_offset,
 		return_offsets = return_offsets,
 		bounds_stubs = {-1, -1},
+		rbx_save_offset = rbx_save_offset,
 	}
 	if pb.arena_enabled {
 		// Permanent temps (and anything allocated outside a statement) live
