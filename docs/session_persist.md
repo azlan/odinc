@@ -921,3 +921,142 @@ consumer first; it is left for a later slice.
 - OLS built through a resume and through a full build of the same source:
   `ols version` output and exit code identical, and the LSP `initialize`
   reply byte-identical (1857 bytes of framed messages).
+## M8.228 (tentative) - the daemon request floor
+
+Status: implemented. A one-proc OLS dependency edit served by the daemon went
+from ~75 ms to ~38-46 ms (median, file and directory entries), and a burst of
+back-to-back edits no longer pays the post-reply cache saves between requests.
+
+### The floor, measured
+
+OLS, private cache, one-proc body edit in `src/common/fuzzy.odin`, directory
+entry, `-show-timings` plus the daemon's request log (`ODINC_DEBUG_INC_LOG`)
+with temporary stage timers:
+
+| stage | before ms |
+| --- | ---: |
+| client setup + round trip | ~1 |
+| dependency stat scan (449 files + dirs) | 4.2 |
+| load gate (`load_gate_blocked`: whole-AST #load walk) | 14.5-21 |
+| flattened `#load` fingerprint (main-edit skeleton compare) | 15-19 |
+| re-read/re-parse/re-rewrite + declaration guards + body hashes | 2.2 |
+| recheck of the edited procedure | 0.6 |
+| emit replay: procedure loop / finish_module / store_cache | 10.4 / 14.8 / 4.4 |
+| dynamic link (full, no cache) | 11-25 |
+| output write (`O_TRUNC`, 5.5 MB) | 1.5-8.6 |
+| **server total** | **~75** |
+| post-reply, off the path: image store / emission entry | 12-94 / 65 |
+
+The persistent daemon itself already worked: the socket
+(`/tmp/odinc-inc-<fp>.sock`) is keyed by cache dir, absolute entry path, test
+mode, compiler fingerprint and `ODIN_ROOT`; it idles out after five minutes;
+a stale socket simply fails the client connect and the following full build
+unlinks and rebinds it; a compiler rebuild changes the fingerprint and thus
+the socket path. The spawn (~27 ms, measured at the end of a full build) is
+paid once per daemon lifetime, not per invocation - the client-to-server delta
+of a served request is ~1 ms. What was paid per request were the stages
+above, two of them whole-program walks that repeated on every request.
+
+### Design
+
+1. **Load gate cache** (`incremental_load_gate`): `load_gate_blocked` walks
+   every declaration and body of the flattened program to find `#load`
+   expressions (~15 ms on OLS), and three request paths called it per
+   request. The verdict only changes when the load structure of the sources
+   changes: a dependency edit is rejected whenever its file contains any
+   `#load` (resolvable or not), so it can only remove loads and the cached
+   verdict stays valid; a served main-file edit that re-checked something
+   clears the cache. The gate's semantics are unchanged - it still blocks
+   every replay when an unresolvable `#load` exists.
+
+2. **Flattened load fingerprint cache** (`incremental_fp_with_flattened_loads`):
+   the main-edit path compares the new skeleton against the baseline with the
+   flattened file's whole-file `#load` fingerprint mixed in - another
+   whole-program walk, paid on every no-op request too. Cached under the same
+   validity rules as the gate; a no-op request leaves both valid.
+
+3. **Link cache on the dependency-edit path**: dependency edits rebuilt the
+   whole dynamic link (~11 ms, 25 ms cold) although the main-edit path
+   already reuses its previous link when the layout is unchanged. The handler
+   now passes the same cache and keeps its arena exactly when a full link
+   stored one (a hit allocates nothing).
+
+4. **In-place output write** (`write_image_file`): `os.write_entire_file`
+   opens with `O_TRUNC`, so the filesystem drops and reallocates every block
+   of the multi-MB image on each build (measured ~8 ms vs <1 ms for the same
+   6 MB image). The image is written over the existing file (a write past the
+   old end extends it) and the tail truncated; the result is byte-identical,
+   and the fallback is the old call. Used by the daemon handlers, the full
+   build and the whole-program cache hit.
+
+5. **Post-reply saves yield to a waiting request**: after replying, the
+   daemon saved its whole emission entry (~65 ms on OLS, memo hashing
+   included) and, for main edits, the session. A client that connected while
+   the save ran waited for it. The saves are pure optimizations for later
+   invocations and every entry is re-validated on load, so before starting
+   them the daemon now waits 25 ms for a request: if one arrives it serves it
+   and skips the save (the next request's save, or the last of a burst,
+   refreshes the entries). The whole-program image store is not skipped: the
+   next invocation's no-op cache hit depends on it (`incremental_dep_edit_rebuilds`).
+
+6. **Replay capacity reserves**: the partial replay appended the module piece
+   by piece into un-reserved dynamic arrays; reserving the cached totals first
+   avoids regrowing them.
+
+7. **Empty recheck early-out**: `recheck_session_procs` with no procedures to
+   re-check still built the nested-declaration indexes over the whole program
+   (~15 ms on OLS). It now returns immediately.
+
+### Measurements
+
+Two binaries (this branch and its base 9cb4b6c8) interleaved round by round,
+7 rounds, private source copies and cache directories per side, medians of
+the `-show-timings` totals; the OLS rows edit one procedure body in
+`src/common/fuzzy.odin` (a dependency), bst edits one in `bench_proc`:
+
+| scenario | before ms | after ms |
+| --- | ---: | ---: |
+| one-proc code edit, directory entry | 76.7 | **46.0** |
+| one-proc code edit, file entry | 72.2 | **37.8** |
+| warm no-op (daemon) | 64.3 | **21.2** |
+| comment edit in a dependency | 42.2 | **13.3** |
+| bst one-proc code edit | 23.6 | 22.9 |
+
+Stage medians from the instrumented request log (one-proc OLS dependency
+edit, directory entry):
+
+| stage | before ms | after ms |
+| --- | ---: | ---: |
+| dependency stat scan (449 files + dirs) | 4.2 | 4.2 |
+| load gate walk | 14.5-21 | cached after the first request (~0) |
+| re-parse/re-rewrite/guards/body hashes | 2.2 | 2.2 |
+| re-check | 0.6 | 0.5 |
+| dynamic link | 11-25 | 1.5 |
+| output write | 1.5-8.6 | 0.4-0.9 |
+
+The directory row's write line (8.6 ms) is the benchmark's shared output
+file growing from the previous scenario's smaller image; a same-size rewrite
+is 0.4 ms (the file-entry row). bst is a main-file edit of a small program -
+nothing whole-program to save, and its static link has no cache - so it is
+unchanged. The remaining OLS cost is the emit replay itself (~25 ms: the
+procedure loop, `finish_module` and the cache store).
+
+Back-to-back edits (no gap, same entry, directory): the client-observed
+time of the steady-state edits was 144-158 ms before (the daemon was still
+running its post-reply saves when the next request arrived; the server side
+itself was 62-72 ms) and 44-47 ms after (server 33-35 ms) - the saves now
+yield to the queued request and run when the burst goes quiet.
+
+### Verification
+
+- Unit: `sema.test_session_roundtrip`, plus the src/sema, src/driver,
+  src/backend/x64 and src/ir suites.
+- E2E: the whole suite (1491 cases), including the incremental cache section, the
+  persistent emission replay section and the persistent daemon session
+  section. `incremental_dep_edit_rebuilds` caught the first version of the
+  post-reply skip (it skipped the image store too, so the next build was not a
+  cache hit): the store is now never skipped.
+- `tools/incr_diff.py` on strings, fmt, slice and encoding/json: 4/4 agree,
+  0 diverge (byte-exact).
+- The OLS binary built through the daemon runs (`ols version`) and answers an
+  LSP `initialize` byte-identically to a full build.

@@ -11,6 +11,8 @@ medians, private caches, `-show-timings`).
 | comment edit (image cache) | ~8 ms |
 | one-proc code edit, daemon | 71-73 ms (dir and file entries) |
 | one-proc code edit, fresh process | ~422 ms (was 496) |
+| one-proc code edit, daemon | 38-46 ms (file/dir entries) |
+| one-proc code edit, fresh process | 496 ms |
 | cold build | ~1.4-1.9 s |
 | session import | 236 ms (was 595) |
 | link | 16 ms fresh / 2 ms daemon-patched |
@@ -37,10 +39,20 @@ machine (567.9 -> 422.5 interleaved on a loaded one).
 
 ## 2. Daemon-path floor: 73 ms -> ~40 ms
 
-- Keep a daemon per cache dir across invocations (persistent socket) so short
-  edit-build loops do not pay the ~25 ms spawn.
-- Re-measure emission after the recent SSA/encoding rounds; the rest of the
-  budget is write (9 ms) and image store (15 ms).
+- Reuse the persistent daemon socket across invocations: already the case
+  (socket keyed by cache dir, absolute entry, test mode, compiler fingerprint
+  and ODIN_ROOT; five-minute idle timeout; a stale socket fails the client
+  connect and the next full build rebinds it). The spawn is once per daemon,
+  not per invocation - a served request's client-to-server delta is ~1 ms.
+- Removed the per-request whole-program walks and the on-path reallocations
+  (M8.228): the load-gate verdict and the flattened `#load` fingerprint are
+  cached per session, the dependency-edit path reuses the link cache, the
+  output image is written in place instead of through `O_TRUNC`, the replay
+  reserves its array capacities, and an empty re-check builds no indexes.
+- Remaining budget: the emit replay (~25 ms: procedure loop 10, finish 14,
+  cache store 4) and the dependency stat scan (4 ms); the post-reply image
+  store and emission entry only block the next request when it is already
+  queued.
 
 ## 3. Interface pruning to zero retry (28 diagnostics left)
 
