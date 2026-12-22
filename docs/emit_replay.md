@@ -664,7 +664,20 @@ then the full load and check, emission 36, link 105, image store 93.
 The remaining code-edit time is dominated by the check (~490 ms) and the
 layers around it: the dynamic link (~100 ms), the session save (~210 ms, file
 entry only), the whole-program image store (~93 ms) and the emit entry load
-(~65 ms). The check half (accepting a session entry for a dependency body edit
-and re-checking only the edited procedures) is the next step; on OLS the
-session import itself (~450 ms) currently costs as much as the check it
-replaces.
+(~65 ms). The check half is now served for the common case by the daemon's
+dependency-edit path (docs/session_persist.md, M8.200): a body-only edit of an
+imported file is re-checked procedure by procedure against the live session
+instead of being rejected; the on-disk session import (~450 ms, as much as the
+check it replaces) stays the fallback's cost.
+
+A follow-up bug in this area: identical-code folding compacts the fixup lists
+of a module, but the captured per-procedure spans were only rebound for the
+text-position lists, not for the relocation-index-dependent ones
+(`ti_fixups`, `ti_table_relocs`, `map_info_fixups`, `map_cell_fixups`,
+`static_temp_fixups`, `rodata_proc_fixups`) nor for `deep_eq_fixups`, and the
+entry range was not rebound at all. A procedure replayed from such a cache
+then indexed past the compacted list (OLS: `map_info_fixups 474:475` out of
+`0..<474`); with bounds checks off the same stale span would read garbage.
+Every span now goes through its list's compaction prefix, and
+`emit_replay_folded_fixup_spans` pins it with a program whose map-using
+procedures fold.

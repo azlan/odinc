@@ -331,3 +331,142 @@ What is solved: the save skip (an unchanged entry is not rewritten) and the
 identity records (the foundation for re-checking edited imported procedures
 instead of rejecting them).
 
+## M8.200 (tentative) - dependency edits served from the live daemon
+
+Status: implemented for the conservative case (body-only edits in imported
+source files); every other dependency edit still falls back to the full check
+exactly as before.
+
+### The gap
+
+The daemon keeps the whole checker session live, but its dependency check was
+stat-based: `incremental_deps_unchanged` compared every manifest path's
+metadata with the baseline and any imported-file change made it reply
+"fallback" and exit, so the client did the full pipeline. A one-proc code edit
+in an OLS dependency (file entry) measured ~1.15 s, of which the check half is
+the dominant term: load packages 98, session entry load 27 (entry rejected by
+the package records), sema 464, emit replay load 65, emission 33, link 88,
+emission save 19, session save 220, image store 93, daemon spawn 33. The
+on-disk session cannot win that back (section 8): importing it costs ~449 ms,
+about the check it replaces, and a body edit changes the package code identity
+so the entry is rejected anyway. The daemon does not need to import: it has
+the session in memory, and its per-proc recheck path already re-checks a
+single edited procedure.
+
+### Design
+
+The daemon now keeps a **dependency baseline** and can serve an edit of an
+imported file:
+
+- `Dep_File` (per imported source file, in source-id order): path, the source
+  text the session was parsed from, stat metadata, package/file index,
+  source id and the contiguous range of that file's procedures in the
+  flattened AST. The texts are moved out of the load instead of being freed
+  (the AST's strings point into them anyway); `Dir_Dep` records each
+  dependency directory's metadata plus its regular-file names.
+- The stat check classifies: a changed directory is accepted only when its
+  file listing is unchanged (an editor's atomic save renames the file and
+  bumps the directory timestamp); a changed `#load` target falls back; a
+  changed source file becomes a candidate; a changed main file is still the
+  old main-edit path (and main+dep together fall back).
+- For each candidate file the daemon re-reads it, **re-parses it alone**
+  (`packages.reparse_incremental_file`, the same lexer/parser/lowering seed
+  the load used) and **re-rewrites it** with the package tables retained in
+  the rewriting context (`rewrite_incremental_dep_file`). The context now
+  keeps every package's symbols, import aliases (per file), lowering name
+  sets and path - moved from the load when it is destroyed, borrowed when
+  deferred bodies keep it alive - instead of a cloned subset.
+- Guards, each mandatory: the file's procedure count is unchanged; its token
+  stream is unchanged **outside procedure bodies** (comments included, so
+  anything but body code rejects); every procedure's declaration fingerprint
+  (skeleton + where/disabled/link-name attributes + when tag + enclosing
+  name) is unchanged. Deferred bodies of the file are materialized first
+  (`lazy_fetch`) so the comparison sees real bodies.
+- Procedures whose body hash changed are spliced into the session AST (the
+  re-parse is retained, like every main-file parse the daemon splices from)
+  and re-checked through `recheck_session_procs`. Generic procedures, or
+  procedures the session never checked, reject. The recheck must not grow
+  the program's procedure/type/global/template/instantiation/group tables
+  (compared with the baseline), or the daemon falls back.
+- Emission reuses the existing partial replay with the changed procedures as
+  the only re-emitted ones. The imports fingerprint is recomputed from the
+  retained texts (the loader's fold, proven exact by a baseline self-check)
+  so the whole-program image cache entry stays valid; the session is not
+  re-saved after a dependency edit (its package identity records would be
+  stale, and a reused record could accept edited content for reverted
+  sources).
+
+Everything else falls back: declaration/constant/type/import/attribute
+changes, added or removed files, excluded files, generic procedures, nested
+declarations that change, `#load` files, test mode, and any recheck that
+appends program entries.
+
+### Measurements
+
+OLS, file entry, 5 interleaved rounds, private cache directories, medians of
+the `-show-timings` total, two binaries interleaved per round: the branch base
+plus only the folding capture fix, and this tree (the branch base itself
+crashes on the code edit; see below):
+
+| build | + fold fix ms | + dependency edits ms |
+| --- | ---: | ---: |
+| cold | 2207.7 | 2155.1 |
+| warm no-op (daemon) | 239.9 | 232.3 |
+| comment edit in a dependency | 8.7 | 9.7 |
+| one-proc code edit in a dependency | 1202.7 | **241.6** |
+
+The branch base itself cannot finish the code edit: it dies in the emission
+replay with `Invalid slice indices: 474:475 is out of range 0..<474` (the
+folding span bug fixed in this tree, described in docs/emit_replay.md); its
+cold/warm/comment numbers match the other two within noise. With the replay
+fixed, the 1203 ms is the old fallback: load packages 111, session entry load
+27 (entry rejected by the package records), check 488, emit replay load 67,
+emission 35, link 89, emission save 18, session save 217, image store 15,
+daemon spawn 25. With dependency edits the daemon answers instead - one
+verification run: parse 25.4 (re-read, re-parse and re-rewrite
+the one changed file, then compare declarations and bodies), re-check 1.1,
+emission replay + link 130.0 (3260 replayed, 1 emitted), output write 1.4,
+server 158.0, client 158.1, total 158.6 (the table's 241.6 is the median under
+benchmark load). The remaining cost is emission (the link alone is ~90 ms);
+the check half is gone.
+
+Directory entry (no daemon exists for it: `can_incremental` is file entries
+only), same setup, fold-fix binary:
+
+| build | + fold fix ms |
+| --- | ---: |
+| cold | 1414.1 |
+| warm no-op | 6.7 |
+| comment edit in a dependency | 6.9 |
+| one-proc code edit in a dependency | 888.1 |
+
+The directory entry gains nothing from dependency edits (891.7 ms in the same
+run, within noise): there is no daemon to serve it, so its edit is the full
+build path and the crash-to-888 change is the folding fix alone. The daemon is
+what turns the file entry's edit from a full rebuild into a recheck of one
+procedure.
+
+Every served code edit was verified against a no-cache full build of the same
+edited source: the served OLS binary behaves identically (`ols version`
+output and exit code, 5 of 5 rounds) and answers an LSP `initialize`
+identically (byte-identical reply). Byte identity of the binary is not
+guaranteed for OLS - the incremental path re-emits the changed procedure into
+the previous layout, so offsets after it can differ - but the manual OLS
+edits run for this work happened to be byte-identical to their full builds;
+the e2e case asserts byte equality on a small program.
+
+### Verification
+
+- Unit: `driver.test_dep_decl_text_guard` (the token guard accepts body and
+  in-body comment edits, rejects constant, signature, outer-comment and
+  added-declaration edits), `sema.test_session_roundtrip`.
+- E2E: `incremental_dependency_body_edit` (dependency body edit served from
+  the daemon, binary equal to a full build) plus the whole incremental
+  section; `emit_replay_folded_fixup_spans` (a folded module with map fixups
+  replays without indexing past its compacted lists, and matches a full
+  build).
+- `tools/incr_diff.py` on stdlib suites (byte-exact).
+- The OLS binary built through the daemon runs (`ols version`) and answers an
+  LSP initialize identically to a full build.
+
+
