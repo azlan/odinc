@@ -3,6 +3,7 @@ package types
 import "base:runtime"
 import "core:fmt"
 import "../ast"
+import "../strtab"
 
 // append_fast is append() without the runtime call on the common path (see
 // parser.append_fast).
@@ -234,6 +235,28 @@ Suffix_Memo_Entry :: struct {
 	count: int,
 }
 
+// Name_Index mirrors the three string-keyed name maps (aliases, named_ids,
+// suffix_ids) so one name lookup hashes the name once instead of once per map
+// probe. It is derived state: the mutation helpers keep it in sync while it is
+// valid, and writers that bypass them invalidate it, so the next lookup
+// rebuilds it from the maps. Like Suffix_Memo it lives behind a pointer:
+// every by-value copy of the table must share the same table header.
+Name_Index :: struct {
+	tab:   strtab.Str_Table(Name_Index_Entry),
+	valid: bool,
+}
+
+// `exact` is what find_named_exact would return (an alias wins over a named
+// id); `suffix` mirrors suffix_ids, where a second registration of the same
+// suffix means ambiguous (suffix_ids stores -1 for it).
+Suffix_State :: enum u8 { None, Unique, Ambiguous }
+
+Name_Index_Entry :: struct {
+	exact:        ID,
+	suffix:       ID,
+	suffix_state: Suffix_State,
+}
+
 Table :: struct {
 	generic_structs: [dynamic]Generic_Struct_Info,
 	generic_struct_lookup: map[string]int,
@@ -295,6 +318,8 @@ Table :: struct {
 	// changes once found (fields are only ever appended), so a hit is
 	// permanent. Misses are not cached - the struct may be incomplete yet.
 	runtime_context: ID,
+	// One-probe lookup over aliases/named_ids/suffix_ids (see Name_Index).
+	name_index:      ^Name_Index,
 	// Cached nominal-name-per-ID snapshot shared by Key_Memo instances;
 	// invalidated whenever aliases or named_ids are modified.
 	nominal_cache: []string,
@@ -527,6 +552,7 @@ table_init :: proc(t: ^Table) {
 
 table_destroy :: proc(t: ^Table) {
 	t.runtime_context = INVALID
+	name_index_destroy(t)
 	for &info in t.infos {
 		if info.owns_name {
 			delete(info.name)
@@ -970,10 +996,113 @@ find_by_suffix :: proc(t: ^Table, suffix: string) -> ID #no_bounds_check {
 	return result
 }
 
+// --- Name_Index maintenance -------------------------------------------------
+
+@(private)
+name_index_set_alias_in :: proc(ix: ^Name_Index, name: string, id: ID) {
+	e, _ := strtab.get(&ix.tab, name)
+	e.exact = id
+	_, _ = strtab.set(&ix.tab, name, e)
+}
+
+@(private)
+name_index_set_named_in :: proc(ix: ^Name_Index, name: string, id: ID) {
+	e, _ := strtab.get(&ix.tab, name)
+	// First registration wins (register_named_type never overwrites), and an
+	// alias keeps precedence.
+	if e.exact == INVALID {
+		e.exact = id
+	}
+	_, _ = strtab.set(&ix.tab, name, e)
+}
+
+@(private)
+name_index_add_suffix_in :: proc(ix: ^Name_Index, suffix: string, id: ID) {
+	e, _ := strtab.get(&ix.tab, suffix)
+	if e.suffix_state == .None {
+		e.suffix = id
+		e.suffix_state = .Unique
+	} else {
+		e.suffix = INVALID
+		e.suffix_state = .Ambiguous
+	}
+	_, _ = strtab.set(&ix.tab, suffix, e)
+}
+
+@(private)
+name_index_rebuild :: proc(t: ^Table, ix: ^Name_Index) {
+	strtab.destroy(&ix.tab)
+	strtab.init(&ix.tab, len(t.aliases) + len(t.named_ids) + len(t.suffix_ids) + 16)
+	for name, id in t.aliases {
+		name_index_set_alias_in(ix, name, id)
+	}
+	for name, id in t.named_ids {
+		name_index_set_named_in(ix, name, id)
+	}
+	for name, id in t.suffix_ids {
+		e, _ := strtab.get(&ix.tab, name)
+		if id < 0 {
+			e.suffix = INVALID
+			e.suffix_state = .Ambiguous
+		} else {
+			e.suffix = id
+			e.suffix_state = .Unique
+		}
+		_, _ = strtab.set(&ix.tab, name, e)
+	}
+	ix.valid = true
+}
+
+// name_index returns the up-to-date index, building it from the maps when
+// needed. Only lookups call it: the mutation helpers below are no-ops while no
+// index exists (the maps are then the only source and a later build sees them).
+@(private)
+name_index :: proc(t: ^Table) -> ^Name_Index {
+	ix := t.name_index
+	if ix == nil {
+		ix = new(Name_Index, runtime.default_allocator())
+		t.name_index = ix
+	}
+	if !ix.valid {
+		name_index_rebuild(t, ix)
+	}
+	return ix
+}
+
+// name_index_invalidate must be called by any writer that changes the name
+// maps without going through register_named_type/add_alias/register_suffix_name
+// (interface import and merge).
+name_index_invalidate :: proc(t: ^Table) {
+	if t.name_index != nil {
+		t.name_index.valid = false
+	}
+}
+
+// name_index_set_alias mirrors a direct `t.aliases[name] = id` write (sema
+// resolves global and nested type aliases that way).
+name_index_set_alias :: proc(t: ^Table, name: string, id: ID) {
+	ix := t.name_index
+	if ix == nil || !ix.valid {
+		return
+	}
+	name_index_set_alias_in(ix, name, id)
+}
+
+@(private)
+name_index_destroy :: proc(t: ^Table) {
+	if t.name_index != nil {
+		strtab.destroy(&t.name_index.tab)
+		free(t.name_index, runtime.default_allocator())
+		t.name_index = nil
+	}
+}
+
 register_suffix_name :: proc(t: ^Table, name: string, id: ID) {
 	if t.suffix_ids == nil {
 		t.suffix_ids = make(map[string]ID)
 	}
+	ix := t.name_index
+	use_ix := ix != nil && ix.valid
 	for pos in 0 ..< len(name) {
 		if name[pos] == '$' && pos + 1 < len(name) {
 			suffix := name[pos + 1:]
@@ -981,6 +1110,9 @@ register_suffix_name :: proc(t: ^Table, name: string, id: ID) {
 				t.suffix_ids[suffix] = ID(-1)
 			} else {
 				t.suffix_ids[suffix] = id
+			}
+			if use_ix {
+				name_index_add_suffix_in(ix, suffix, id)
 			}
 		}
 	}
@@ -1001,6 +1133,9 @@ register_named_type :: proc(t: ^Table, name: string, id: ID) {
 	if _, exists := t.named_ids[name]; !exists {
 		t.named_ids[name] = id
 		invalidate_nominal_names(t)
+		if ix := t.name_index; ix != nil && ix.valid {
+			name_index_set_named_in(ix, name, id)
+		}
 	}
 	register_suffix_name(t, name, id)
 }
@@ -1012,15 +1147,9 @@ find_named_exact :: proc(t: ^Table, name: string) -> ID {
 	if len(name) > 21 && name[len(name) - 21:] == "$Source_Code_Location" {
 		return CALLER_LOCATION
 	}
-	if t.aliases != nil {
-		if aid, a_ok := t.aliases[name]; a_ok {
-			return aid
-		}
-	}
-	if t.named_ids != nil {
-		if id, ok := t.named_ids[name]; ok {
-			return id
-		}
+	ix := name_index(t)
+	if e, ok := strtab.get(&ix.tab, name); ok {
+		return e.exact
 	}
 	return INVALID
 }
@@ -1032,22 +1161,24 @@ find_named :: proc(t: ^Table, name: string) -> ID {
 	if len(name) > 21 && name[len(name) - 21:] == "$Source_Code_Location" {
 		return CALLER_LOCATION
 	}
-	if t.aliases != nil {
-		if aid, a_ok := t.aliases[name]; a_ok {
-			return aid
-		}
-	}
-	if t.named_ids != nil {
-		if id, ok := t.named_ids[name]; ok {
-			return id
-		}
-		if sid, sok := t.suffix_ids[name]; sok {
-			if sid > 0 {
-				return sid
+	// No named map: keep the original fallback semantics (the index cannot
+	// tell that suffix_ids must not be consulted in that case).
+	if t.named_ids == nil {
+		if t.aliases != nil {
+			if aid, a_ok := t.aliases[name]; a_ok {
+				return aid
 			}
-			return INVALID
 		}
 		return INVALID
+	}
+	ix := name_index(t)
+	if e, ok := strtab.get(&ix.tab, name); ok {
+		if e.exact != INVALID {
+			return e.exact
+		}
+		if e.suffix_state == .Unique {
+			return e.suffix
+		}
 	}
 	return INVALID
 }
@@ -1063,6 +1194,9 @@ add_alias :: proc(t: ^Table, name: string, id: ID) {
 	copy(name_copy, name)
 	t.aliases[string(name_copy)] = id
 	invalidate_nominal_names(t)
+	if ix := t.name_index; ix != nil && ix.valid {
+		name_index_set_alias_in(ix, string(name_copy), id)
+	}
 	register_suffix_name(t, string(name_copy), id)
 }
 

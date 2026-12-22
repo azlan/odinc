@@ -1033,6 +1033,7 @@ interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_E
 	if !merge_interface_name_map(&ii, &t.named_ids, &r) {
 		return ii.err if ii.err != .None else .Prefix_Mismatch
 	}
+	name_index_invalidate(t)
 
 	n_enums := er_count(&r)
 	if r.err != .None {
