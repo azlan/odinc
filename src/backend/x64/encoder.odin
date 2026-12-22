@@ -681,6 +681,19 @@ imul_r32_r32_imm32 :: proc(e: ^Emitter, dst, src: Reg, imm: u32) {
 // Safe for addresses only when the address is below 4 GiB.
 mov_r32_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	peep_kill(e, dst)
+	// A small non-negative constant is shorter staged through the stack: push
+	// imm8 (2 bytes) + pop reg (1-2 bytes) against 5-6 for the mov. The pair is
+	// atomic (adjacent, balanced) and touches no flags; push imm8 sign-extends,
+	// which matches the zero-extending mov exactly for 0..127. RSP itself is
+	// never a destination: the pair would pop over its own write.
+	if imm <= 0x7F && dst != .RSP {
+		append(&e.code, 0x6A, u8(imm))
+		if (u8(dst) & 0x08) != 0 {
+			append(&e.code, 0x41) // REX.B
+		}
+		append(&e.code, 0x58 + (u8(dst) & 0x07))
+		return
+	}
 	if (u8(dst) & 0x08) != 0 {
 		append(&e.code, 0x41) // REX.B
 	}

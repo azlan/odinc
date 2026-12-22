@@ -20,13 +20,21 @@ test_mov_imm32 :: proc(t: ^testing.T) {
 	emitter_init(&e, 16)
 	defer emitter_destroy(&e)
 
+	// A small non-negative constant stages through the stack (push imm8; pop
+	// reg): 3 bytes for a low register, 4 for an extended one, against 5-6.
 	mov_r32_imm32(&e, .RAX, 1)
 	mov_r32_imm32(&e, .R8, 0x11223344)
 	mov_r32_imm32(&e, .R15, 0)
+	// 128 no longer fits the sign-extending push imm8 (it would pop 0x80 as
+	// -128), and RSP is never staged over.
+	mov_r32_imm32(&e, .RCX, 128)
+	mov_r32_imm32(&e, .RSP, 0)
 	expect_code(t, e.code[:], []u8{
-		0xB8, 0x01, 0x00, 0x00, 0x00,
+		0x6A, 0x01, 0x58,
 		0x41, 0xB8, 0x44, 0x33, 0x22, 0x11,
-		0x41, 0xBF, 0x00, 0x00, 0x00, 0x00,
+		0x6A, 0x00, 0x41, 0x5F,
+		0xB9, 0x80, 0x00, 0x00, 0x00,
+		0xBC, 0x00, 0x00, 0x00, 0x00,
 	})
 }
 
@@ -40,7 +48,7 @@ test_mov_imm64 :: proc(t: ^testing.T) {
 	mov_r64_imm64(&e, .R15, 1)
 	expect_code(t, e.code[:], []u8{
 		0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
-		0x41, 0xBF, 0x01, 0x00, 0x00, 0x00,
+		0x6A, 0x01, 0x41, 0x5F,
 	})
 }
 
@@ -56,7 +64,7 @@ test_mov_imm_shortest :: proc(t: ^testing.T) {
 	// A value that only fits as a sign-extended imm32 uses the 64-bit form.
 	mov_r64_imm64(&e, .RDX, 0xFFFF_FFFF_FFFF_FFFF)
 	expect_code(t, e.code[:], []u8{
-		0xB8, 0x01, 0x00, 0x00, 0x00,
+		0x6A, 0x01, 0x58,
 		0x41, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF,
 		0x48, 0xC7, 0xC2, 0xFF, 0xFF, 0xFF, 0xFF,
 	})
@@ -124,7 +132,7 @@ test_patch_immediates :: proc(t: ^testing.T) {
 	emitter_init(&e, 32)
 	defer emitter_destroy(&e)
 
-	mov_r32_imm32(&e, .RSI, 0)
+	mov_r32_imm32(&e, .RSI, 0x100)
 	patch_u32(&e, 1, 0x401000)
 	mov_r64_imm64(&e, .RDI, 0xAABBCCDDEEFF0011)
 	patch_u64(&e, 7, 0x1122334455667788)
