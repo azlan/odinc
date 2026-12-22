@@ -2,6 +2,7 @@ package x64
 
 import "core:fmt"
 import "core:math/bits"
+import "core:strings"
 import checked "../../checked"
 import types "../../types"
 import elf "../../object/elf"
@@ -1697,6 +1698,36 @@ emit_load_value_from_rbp :: proc(p: ^Proc_Builder, type_id: types.ID, disp: i32)
 	}
 }
 
+// Long zero fill at [base + disp] as a string store: the per-word stores cost
+// 4-7 bytes each, the rep sequence ~20 for any size. RDI/RCX are borrowed and
+// restored; RAX is the caller-visible scratch and is left zero.
+@(private)
+emit_zero_fill_at :: proc(p: ^Proc_Builder, base: Reg, disp: i32, size: int) {
+	e := &p.m.e
+	push_r64(e, .RDI)
+	push_r64(e, .RCX)
+	if base == .RBP {
+		lea_r64_m64(e, .RDI, .RBP, disp)
+	} else {
+		// base may itself be RDI or RCX: the saved values are on the stack
+		// and restored below.
+		mov_r64_r64(e, .RDI, base)
+		if disp != 0 {
+			add_r64_imm32(e, .RDI, u32(disp))
+		}
+	}
+	xor_r32_r32(e, .RAX, .RAX)
+	mov_r32_imm32(e, .RCX, u32(size / 8))
+	append(&e.code, 0xFC)             // cld
+	append(&e.code, 0xF3, 0x48, 0xAB) // rep stosq
+	if size % 8 != 0 {
+		mov_r32_imm32(e, .RCX, u32(size % 8))
+		append(&e.code, 0xF3, 0xAA) // rep stosb
+	}
+	pop_r64(e, .RCX)
+	pop_r64(e, .RDI)
+}
+
 // Zero exactly `size` bytes at [rbp + disp], leaving any frame-slot padding
 // beyond the object untouched. Uses rax as scratch.
 @(private)
@@ -1709,19 +1740,7 @@ emit_zero_bytes_at_rbp :: proc(p: ^Proc_Builder, disp: i32, size: int) {
 	// per-word stores cost 4-7 bytes each, the rep sequence ~20 for any size.
 	// RDI/RCX are borrowed and restored; RAX is the caller-visible scratch.
 	if size >= 32 {
-		push_r64(e, .RDI)
-		push_r64(e, .RCX)
-		lea_r64_m64(e, .RDI, .RBP, disp)
-		xor_r32_r32(e, .RAX, .RAX)
-		mov_r32_imm32(e, .RCX, u32(size / 8))
-		append(&e.code, 0xFC)         // cld
-		append(&e.code, 0xF3, 0x48, 0xAB) // rep stosq
-		if size % 8 != 0 {
-			mov_r32_imm32(e, .RCX, u32(size % 8))
-			append(&e.code, 0xF3, 0xAA) // rep stosb
-		}
-		pop_r64(e, .RCX)
-		pop_r64(e, .RDI)
+		emit_zero_fill_at(p, .RBP, disp, size)
 		return
 	}
 	xor_r32_r32(e, .RAX, .RAX)
@@ -2622,7 +2641,22 @@ emit_copy_rbp_to_rbp :: proc(e: ^Emitter, src_disp, dst_disp: i32, size: int) {
 
 @(private)
 emit_copy_rbp_to_rsp :: proc(e: ^Emitter, src_disp, rsp_disp: i32, size: int) {
+	// This runs while the outgoing stack area is being filled, before any
+	// argument register is loaded (emit_call loads them afterwards), so
+	// RSI/RDI/RCX are free scratch and need no saving.
+	if size >= 48 {
+		lea_r64_m64(e, .RSI, .RBP, src_disp)
+		lea_r64_m64(e, .RDI, .RSP, rsp_disp)
+		mov_r32_imm32(e, .RCX, u32(size))
+		append(&e.code, 0xF3, 0xA4) // rep movsb
+		return
+	}
 	off := 0
+	for off + 16 <= size {
+		movups_xmm_m128(e, .XMM15, .RBP, src_disp + i32(off))
+		movups_m128_xmm(e, .RSP, rsp_disp + i32(off), .XMM15)
+		off += 16
+	}
 	for off + 8 <= size {
 		mov_r64_m64(e, .R8, .RBP, src_disp + i32(off))
 		mov_m64_r64(e, .RSP, rsp_disp + i32(off), .R8)
@@ -6329,12 +6363,17 @@ emit_struct_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	temp_off := alloc_temp(p, stype_size)
 	data := types.struct_data(&p.m.program.types, stype)
 	// Zero the whole rounded allocation first so omitted keyed fields are
-	// initialized and padding bytes stay deterministic.
-	lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
-	xor_r32_r32(e, .RAX, .RAX)
+	// initialized and padding bytes stay deterministic. Long zero fills go
+	// through the rep sequence (the per-word stores cost 4-7 bytes each).
 	rounded := align8(stype_size)
-	for off := 0; off < rounded; off += 8 {
-		mov_m64_r64(e, .RCX, i32(off), .RAX)
+	if rounded >= 32 {
+		emit_zero_fill_at(p, .RBP, -i32(temp_off), rounded)
+	} else {
+		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+		xor_r32_r32(e, .RAX, .RAX)
+		for off := 0; off < rounded; off += 8 {
+			mov_m64_r64(e, .RCX, i32(off), .RAX)
+		}
 	}
 	for arg, i in expr.args {
 		if arg == nil {
@@ -7215,6 +7254,10 @@ emit_zero_bytes_at_base :: proc(p: ^Proc_Builder, base: Reg, size: int) {
 		return
 	}
 	e := &p.m.e
+	if size >= 32 {
+		emit_zero_fill_at(p, base, 0, size)
+		return
+	}
 	xor_r32_r32(e, .RAX, .RAX)
 	off := 0
 	for off + 8 <= size {
@@ -13952,8 +13995,12 @@ emit_zero_through_out_slot :: proc(p: ^Proc_Builder, type_id: types.ID, dst_off:
 	if dst_off != 0 {
 		add_r64_imm32(e, .RCX, u32(dst_off))
 	}
-	xor_r32_r32(e, .RAX, .RAX)
 	size := types.size_of(&p.m.program.types, type_id)
+	if size >= 32 {
+		emit_zero_fill_at(p, .RCX, 0, size)
+		return
+	}
+	xor_r32_r32(e, .RAX, .RAX)
 	off := 0
 	for off + 8 <= size {
 		mov_m64_r64(e, .RCX, i32(off), .RAX)
@@ -26353,7 +26400,30 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 @(private)
 debug_emit_sizes :: proc() -> bool {
 	v, ok := os.lookup_env("ODINC_DEBUG_EMIT_SIZES", context.temp_allocator)
-	return ok && v != "" && v != "0"
+	if ok && v != "" && v != "0" {
+		return true
+	}
+	// The image dump reuses the per-procedure size records for its symbol
+	// table, so it turns the bookkeeping on too.
+	d, dok := os.lookup_env("ODINC_DEBUG_EMIT_DUMP", context.temp_allocator)
+	return dok && d != ""
+}
+
+// dump_emit_image writes the final text image and a symbol table
+// (offset, size, name per line) under the ODINC_DEBUG_EMIT_DUMP prefix, so
+// external disassemblers can be pointed at individual procedures. Offsets are
+// final (after identical-code folding and relocation).
+@(private)
+dump_emit_image :: proc(m: ^Module_Builder, offsets: []int, text: []u8, prefix: string) {
+	_ = os.write_entire_file(fmt.aprintf("%s.text", prefix), text)
+	sb := strings.builder_make(context.temp_allocator)
+	for s in m.dbg_proc_sizes {
+		if s.index < 0 || s.index >= len(offsets) || offsets[s.index] <= 0 {
+			continue
+		}
+		fmt.sbprintfln(&sb, "%d\t%d\t%s", offsets[s.index], s.bytes, s.name)
+	}
+	_ = os.write_entire_file(fmt.aprintf("%s.syms", prefix), strings.to_string(sb))
 }
 
 @(private)
@@ -27279,6 +27349,9 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 
 	if m.dbg_sizes {
 		debug_report_sizes(m)
+	}
+	if v, ok := os.lookup_env("ODINC_DEBUG_EMIT_DUMP", context.temp_allocator); ok && v != "" {
+		dump_emit_image(m, offsets, text, v)
 	}
 	if m.dbg_jumps {
 		fmt.eprintfln("jump relax: jmp %d/%d short, jcc %d/%d short, %d bytes saved",
