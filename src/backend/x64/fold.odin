@@ -635,6 +635,52 @@ fold_remap_index :: proc(idx: int, prefix: []int) -> int {
 	return prefix[idx]
 }
 
+// fold_compact_by_reloc compacts a fixup list keyed by a relocation index: an
+// entry whose relocation was dropped is removed, the rest are remapped through
+// pref_rel. Returns the compaction prefix (prefix[k] = kept entries before k)
+// so capture spans over this list can be rebased with it.
+@(private)
+fold_compact_by_reloc :: proc(list: ^[dynamic]$T, pref_rel: []int) -> []int {
+	n := len(list^)
+	prefix := make([]int, n + 1, context.temp_allocator)
+	kept := 0
+	for v, k in list^ {
+		prefix[k] = kept
+		ni := fold_remap_index(v.reloc_index, pref_rel)
+		if ni < 0 {
+			continue
+		}
+		w := v
+		w.reloc_index = ni
+		list[kept] = w
+		kept += 1
+	}
+	prefix[n] = kept
+	resize(list, kept)
+	return prefix
+}
+
+// fold_compact_indices is fold_compact_by_reloc for a bare list of relocation
+// indices.
+@(private)
+fold_compact_indices :: proc(list: ^[dynamic]int, pref_rel: []int) -> []int {
+	n := len(list^)
+	prefix := make([]int, n + 1, context.temp_allocator)
+	kept := 0
+	for v, k in list^ {
+		prefix[k] = kept
+		ni := fold_remap_index(v, pref_rel)
+		if ni < 0 {
+			continue
+		}
+		list[kept] = ni
+		kept += 1
+	}
+	prefix[n] = kept
+	resize(list, kept)
+	return prefix
+}
+
 // fold_apply performs the compaction for the current classes and rewrites
 // offsets, capture ranges and every fixup list to the folded layout.
 @(private)
@@ -757,67 +803,15 @@ fold_apply :: proc(f: ^Fold, m: ^Module_Builder, offsets: []int, capture: ^Emit_
 		}
 	}
 
-	// Relocation-index-dependent lists.
-	{
-		kept := 0
-		for v in m.ti_fixups {
-			ni := fold_remap_index(v.reloc_index, pref_rel)
-			if ni < 0 { continue }
-			m.ti_fixups[kept] = Ti_Fixup{reloc_index = ni, tid = v.tid}
-			kept += 1
-		}
-		resize(&m.ti_fixups, kept)
-	}
-	{
-		kept := 0
-		for v in m.ti_table_relocs {
-			ni := fold_remap_index(v, pref_rel)
-			if ni < 0 { continue }
-			m.ti_table_relocs[kept] = ni
-			kept += 1
-		}
-		resize(&m.ti_table_relocs, kept)
-	}
-	{
-		kept := 0
-		for v in m.map_info_fixups {
-			ni := fold_remap_index(v.reloc_index, pref_rel)
-			if ni < 0 { continue }
-			m.map_info_fixups[kept] = Data_Reloc_Fixup{reloc_index = ni, tid = v.tid}
-			kept += 1
-		}
-		resize(&m.map_info_fixups, kept)
-	}
-	{
-		kept := 0
-		for v in m.map_cell_fixups {
-			ni := fold_remap_index(v.reloc_index, pref_rel)
-			if ni < 0 { continue }
-			m.map_cell_fixups[kept] = Data_Reloc_Fixup{reloc_index = ni, tid = v.tid}
-			kept += 1
-		}
-		resize(&m.map_cell_fixups, kept)
-	}
-	{
-		kept := 0
-		for v in m.static_temp_fixups {
-			ni := fold_remap_index(v.reloc_index, pref_rel)
-			if ni < 0 { continue }
-			m.static_temp_fixups[kept] = Static_Temp_Fixup{reloc_index = ni, slot_off = v.slot_off}
-			kept += 1
-		}
-		resize(&m.static_temp_fixups, kept)
-	}
-	{
-		kept := 0
-		for v in m.rodata_proc_fixups {
-			ni := fold_remap_index(v.reloc_index, pref_rel)
-			if ni < 0 { continue }
-			m.rodata_proc_fixups[kept] = Rodata_Proc_Fixup{reloc_index = ni, callee = v.callee}
-			kept += 1
-		}
-		resize(&m.rodata_proc_fixups, kept)
-	}
+	// Relocation-index-dependent lists. Their capture spans are rebased with
+	// the same prefixes below: a stale span would attribute another
+	// procedure's fixups to a record.
+	pref_ti   := fold_compact_by_reloc(&m.ti_fixups, pref_rel)
+	pref_tit  := fold_compact_indices(&m.ti_table_relocs, pref_rel)
+	pref_minf := fold_compact_by_reloc(&m.map_info_fixups, pref_rel)
+	pref_mcell := fold_compact_by_reloc(&m.map_cell_fixups, pref_rel)
+	pref_stmp := fold_compact_by_reloc(&m.static_temp_fixups, pref_rel)
+	pref_rproc := fold_compact_by_reloc(&m.rodata_proc_fixups, pref_rel)
 
 	if capture == nil {
 		return
@@ -844,6 +838,8 @@ fold_apply :: proc(f: ^Fold, m: ^Module_Builder, offsets: []int, capture: ^Emit_
 			rr.map_info_fixups = {}
 			rr.map_cell_fixups = {}
 			rr.static_temp_fixups = {}
+			rr.deep_eq_fixups = {}
+			rr.rodata_proc_fixups = {}
 			rr.rodata = {}
 			rr.data = {}
 			continue
@@ -857,6 +853,13 @@ fold_apply :: proc(f: ^Fold, m: ^Module_Builder, offsets: []int, capture: ^Emit_
 		rr.memcmp_fixups = Span{lo = pref_mem[rr.memcmp_fixups.lo], hi = pref_mem[rr.memcmp_fixups.hi]}
 		rr.bounds_fixups = Span{lo = pref_bnd[rr.bounds_fixups.lo], hi = pref_bnd[rr.bounds_fixups.hi]}
 		rr.relocations = Span{lo = pref_rel[rr.relocations.lo], hi = pref_rel[rr.relocations.hi]}
+		rr.ti_fixups = Span{lo = pref_ti[rr.ti_fixups.lo], hi = pref_ti[rr.ti_fixups.hi]}
+		rr.ti_table_relocs = Span{lo = pref_tit[rr.ti_table_relocs.lo], hi = pref_tit[rr.ti_table_relocs.hi]}
+		rr.map_info_fixups = Span{lo = pref_minf[rr.map_info_fixups.lo], hi = pref_minf[rr.map_info_fixups.hi]}
+		rr.map_cell_fixups = Span{lo = pref_mcell[rr.map_cell_fixups.lo], hi = pref_mcell[rr.map_cell_fixups.hi]}
+		rr.static_temp_fixups = Span{lo = pref_stmp[rr.static_temp_fixups.lo], hi = pref_stmp[rr.static_temp_fixups.hi]}
+		rr.deep_eq_fixups = Span{lo = pref_deq[rr.deep_eq_fixups.lo], hi = pref_deq[rr.deep_eq_fixups.hi]}
+		rr.rodata_proc_fixups = Span{lo = pref_rproc[rr.rodata_proc_fixups.lo], hi = pref_rproc[rr.rodata_proc_fixups.hi]}
 	}
 }
 
