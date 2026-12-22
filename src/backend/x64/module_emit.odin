@@ -1802,7 +1802,6 @@ emit_zero_fill_at :: proc(p: ^Proc_Builder, base: Reg, disp: i32, size: int) {
 	xor_r32_r32(e, .RAX, .RAX)
 	mov_r32_imm32(e, .RCX, u32(size / 8))
 	peep_cache_clear(e)
-	append(&e.code, 0xFC)             // cld
 	append(&e.code, 0xF3, 0x48, 0xAB) // rep stosq
 	if size % 8 != 0 {
 		mov_r32_imm32(e, .RCX, u32(size % 8))
@@ -3842,7 +3841,7 @@ append_deferred_call :: proc(p: ^Proc_Builder, target_idx: int, arg_temps: []int
 	dp_stmt := new(checked.Stmt)
 	dp_stmt.kind = .Defer
 	dp_stmt.expr = dp_call
-	register_defer(p, dp_stmt)
+	register_defer(p, dp_stmt, true)
 }
 
 // stage_temp_addr returns a frame temp holding the address of the staged
@@ -4740,7 +4739,6 @@ ensure_tls_addr_helper :: proc(m: ^Module_Builder) -> int {
 	mov_r64_r64(e, .RSI, .RAX)
 	mov_r64_r64(e, .RDI, .R15)
 	mov_r64_imm64(e, .RCX, u64(m.tls_template_size))
-	append(&e.code, 0xFC)    // cld
 	append(&e.code, 0xF3, 0xA4) // rep movsb
 	emit_jmp(&pb, lab_unlock)
 	bind_label(&pb, lab_fallback)
@@ -4762,7 +4760,6 @@ ensure_tls_addr_helper :: proc(m: ^Module_Builder) -> int {
 	mov_r64_r64(e, .RSI, .RAX)
 	mov_r64_r64(e, .RDI, .R15)
 	mov_r64_imm64(e, .RCX, u64(m.tls_template_size))
-	append(&e.code, 0xFC)    // cld
 	append(&e.code, 0xF3, 0xA4) // rep movsb
 	emit_jmp(&pb, lab_unlock)
 	bind_label(&pb, lab_fb_template)
@@ -14608,7 +14605,6 @@ emit_runtime_byte_copy :: proc(p: ^Proc_Builder) {
 	mov_r64_r64(e, .RDI, .RCX)
 	mov_r64_r64(e, .RCX, .RDX)
 	peep_cache_clear(e)
-	append(&e.code, 0xFC)    // cld
 	append(&e.code, 0xF3, 0xA4) // rep movsb
 	mov_r64_r64(e, .RAX, .RSI)
 	mov_r64_r64(e, .RCX, .RDI)
@@ -15803,7 +15799,6 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	mov_r64_m64(e, .RCX, .RBP, -i32(size_temp))
 	xor_r32_r32(e, .RAX, .RAX)
 	peep_cache_clear(e)
-	append(&e.code, 0xFC)    // cld
 	append(&e.code, 0xF3, 0xAA) // rep stosb
 	if !is_multi_ptr {
 		mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
@@ -15880,7 +15875,6 @@ emit_new_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 				mov_r64_imm64(e, .RCX, u64(size))
 				xor_r32_r32(e, .RAX, .RAX)
 				peep_cache_clear(e)
-				append(&e.code, 0xFC)    // cld
 				append(&e.code, 0xF3, 0xAA) // rep stosb
 				pop_r64(e, .RAX)
 				emit_jmp(p, done_l)
@@ -21313,29 +21307,34 @@ emit_copy_rbp_slots :: proc(p: ^Proc_Builder, dst, src: i32, size: int) {
 // context field write) in the same scope must not change what the
 // deferred statement observes.
 @(private)
-register_defer :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
+register_defer :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt, mid_expression := false) {
 	append(&p.defers, stmt)
 	ctx_off := 0
 	if disp, size, ok := defer_context_info(p); ok {
 		ctx_off = alloc_temp(p, size)
 		// Executed when the defer runs at scope exit, not in this statement.
 		pin_temp(p, ctx_off)
-		// The copy clobbers rax/rcx/r8/xmm15 (emit_copy_bytes scratch). At
-		// a defer statement those registers are dead, but the
-		// @(deferred_*) registration site is mid-expression (rax can
-		// address the call's result temp), so preserve them.
 		e := &p.m.e
-		push_r64(e, .RAX)
-		push_r64(e, .RCX)
-		push_r64(e, .R8)
-		sub_r64_imm32(e, .RSP, 16)
-		movups_m128_xmm(e, .RSP, 0, .XMM15)
-		emit_copy_rbp_slots(p, -i32(ctx_off), disp, size)
-		movups_xmm_m128(e, .XMM15, .RSP, 0)
-		add_r64_imm32(e, .RSP, 16)
-		pop_r64(e, .R8)
-		pop_r64(e, .RCX)
-		pop_r64(e, .RAX)
+		if mid_expression {
+			// The copy clobbers r8/xmm15 (emit_copy_bytes scratch). The
+			// @(deferred_*) registration site is mid-expression (rax can
+			// address the call's result temp), so preserve the scratch set.
+			push_r64(e, .RAX)
+			push_r64(e, .RCX)
+			push_r64(e, .R8)
+			sub_r64_imm32(e, .RSP, 16)
+			movups_m128_xmm(e, .RSP, 0, .XMM15)
+			emit_copy_rbp_slots(p, -i32(ctx_off), disp, size)
+			movups_xmm_m128(e, .XMM15, .RSP, 0)
+			add_r64_imm32(e, .RSP, 16)
+			pop_r64(e, .R8)
+			pop_r64(e, .RCX)
+			pop_r64(e, .RAX)
+		} else {
+			// A plain defer statement is a statement boundary: the scratch
+			// registers hold nothing live, so the copy may use them freely.
+			emit_copy_rbp_slots(p, -i32(ctx_off), disp, size)
+		}
 	}
 	append(&p.defer_ctx_offs, ctx_off)
 }
@@ -23828,10 +23827,14 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			}
 			// A scalar switch whose case values are all plain integer
 			// literals: load the tag once into RCX and compare each case
-			// against it. Each case then costs one constant materialization
-			// and a compare, instead of reloading the tag for every case.
+			// against it. Each case then costs one compare against an
+			// immediate, instead of reloading the tag for every case. The
+			// typeid tag of a type switch is a scalar too (its case values are
+			// the type ids as integer literals), and it is the heaviest user
+			// of this shape, so it is included.
 			tag_in_rcx := false
-			if !has_base_temp && is_int_scalar_kind(tag_kind) && tag_kind != .F16 && tag_kind != .I128 && tag_kind != .U128 && len(stmt.cases) >= 3 {
+			scalar_tag := is_int_scalar_kind(tag_kind) || tag_kind == .Typeid
+			if scalar_tag && tag_kind != .F16 && tag_kind != .I128 && tag_kind != .U128 && len(stmt.cases) >= 3 {
 				all_lit := true
 				for c in stmt.cases {
 					if c.is_default {
@@ -23865,16 +23868,24 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 						continue
 					}
 					if tag_in_rcx {
-						// The tag sits in RCX; materialize the case constant
-						// in RAX (a literal only writes RAX).
-						if value.int_value == 0 {
-							xor_r32_r32(e, .RAX, .RAX)
-						} else if value.int_value <= 0xffff_ffff {
-							mov_r32_imm32(e, .RAX, u32(value.int_value))
+						// The tag sits in RCX; compare the case constant
+						// against it. A constant that fits the sign-extended
+						// imm32 form is compared as an immediate (the encoder
+						// picks the 1-byte imm form when it fits); anything
+						// wider materializes in RAX first (a literal only
+						// writes RAX).
+						if value.int_hi == 0 && value.int_value <= 0x7fff_ffff {
+							cmp_r64_imm32(e, .RCX, u32(value.int_value))
 						} else {
-							mov_r64_imm64(e, .RAX, value.int_value)
+							if value.int_value == 0 {
+								xor_r32_r32(e, .RAX, .RAX)
+							} else if value.int_value <= 0xffff_ffff {
+								mov_r32_imm32(e, .RAX, u32(value.int_value))
+							} else {
+								mov_r64_imm64(e, .RAX, value.int_value)
+							}
+							cmp_r64_r64(e, .RCX, .RAX)
 						}
-						cmp_r64_r64(e, .RCX, .RAX)
 						emit_jcc(p, .E, body_labels[i])
 						continue
 					}

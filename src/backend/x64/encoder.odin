@@ -741,14 +741,24 @@ emit_alu_r64_imm32 :: proc(e: ^Emitter, extension: u8, dst: Reg, imm: u32) {
 	if extension != 7 { // cmp only writes flags
 		peep_kill(e, dst)
 	}
-	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
-	rm := u8(dst) & 0x07
-	if imm <= 127 {
-		append(&e.code, 0x83, 0xC0 | ((extension & 0x07) << 3) | rm, u8(imm))
-	} else {
-		append(&e.code, 0x81, 0xC0 | ((extension & 0x07) << 3) | rm)
-		emit_u32(e, imm)
+	if extension == 7 && imm == 0 {
+		test_r64_r64(e, dst, dst)
+		return
 	}
+	if i32(imm) >= -128 && i32(imm) <= 127 {
+		emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
+		append(&e.code, 0x83, 0xC0 | ((extension & 0x07) << 3) | (u8(dst) & 0x07), u8(imm))
+		return
+	}
+	if dst == .RAX {
+		// Accumulator short form (05/0D/.../3D): one byte shorter than 81 /x.
+		append(&e.code, 0x48, 0x05 + ((extension & 0x07) << 3))
+		emit_u32(e, imm)
+		return
+	}
+	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
+	append(&e.code, 0x81, 0xC0 | ((extension & 0x07) << 3) | (u8(dst) & 0x07))
+	emit_u32(e, imm)
 }
 
 // add r64, imm32 (imm is non-negative).

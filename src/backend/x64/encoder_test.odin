@@ -229,6 +229,35 @@ test_compare_test_and_bool_materialization :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_alu_imm_short_forms :: proc(t: ^testing.T) {
+	e: Emitter
+	emitter_init(&e, 64)
+	defer emitter_destroy(&e)
+
+	// A negative imm32 that fits i8 takes the sign-extended imm8 form.
+	sub_r64_imm32(&e, .RSP, 8)
+	sub_r64_imm32(&e, .RSP, 0xFFFF_FFF8) // -8
+	// RAX uses the accumulator short form for imm32 (one byte shorter).
+	add_r64_imm32(&e, .RAX, 200)
+	add_r64_imm32(&e, .RAX, 8)
+	add_r64_imm32(&e, .RCX, 200)
+	// cmp reg, 0 is `test reg, reg` (identical flags for every consumer;
+	// only AF differs, and nothing outside BCD adjusts reads it). The REX
+	// bits must extend both fields for r8-r15.
+	cmp_r64_imm32(&e, .RAX, 0)
+	cmp_r64_imm32(&e, .R10, 0)
+	expect_code(t, e.code[:], []u8{
+		0x48, 0x83, 0xEC, 0x08,
+		0x48, 0x83, 0xEC, 0xF8,
+		0x48, 0x05, 0xC8, 0x00, 0x00, 0x00,
+		0x48, 0x83, 0xC0, 0x08,
+		0x48, 0x81, 0xC1, 0xC8, 0x00, 0x00, 0x00,
+		0x48, 0x85, 0xC0,
+		0x4D, 0x85, 0xD2,
+	})
+}
+
+@(test)
 test_lea_rip :: proc(t: ^testing.T) {
 	e: Emitter
 	emitter_init(&e, 16)
