@@ -24977,7 +24977,9 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			if keep_rbx {
 				p.stage_depth -= 1
 				if is_int_scalar_kind(lhs_kind) && lhs_kind != .Bit_Set {
-					emit_store_int_reg_to_mem(e, lhs_kind, .RBX, 0, .RAX)
+					// Through the shared store helper: it applies the
+					// big-endian byte swap (the raw store below does not).
+					emit_store_int_result_to_mem(p, stmt.lhs.type, .RBX, 0)
 				} else {
 					mov_r64_r64(e, .RCX, .RBX)
 					if lhs_kind == .Bit_Set {

@@ -20081,6 +20081,41 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A store into a big-endian struct field must write the byte-swapped memory
+# image: the fast path that keeps the target address in RBX stored host order
+# with the raw helper, so a later field load swapped an unswapped value and the
+# round trip through memory disagreed with a local copy.
+build_and_run endian_field_store_roundtrip 42 'package main
+import "core:fmt"
+S :: struct { x: u8, i: i32be, y: u8 }
+N :: struct { inner: S, w: u64be, h: i16be }
+main :: proc() -> int {
+	s: S
+	s.i = 98304
+	p := &s.i
+	q := transmute(^i32)p
+	fmt.println("image", q^)
+	if q^ != 0x0080_0100 { return 1 }
+	if s.i != 98304 { return 2 }
+	if s.x != 0 || s.y != 0 { return 3 }
+	pp := &s.i
+	pp^ = 5
+	if s.i != 5 { return 4 }
+	s.i += 1
+	if s.i != 6 { return 5 }
+	s2 := s
+	if s2.i != 6 { return 6 }
+	n: N
+	n.inner.i = -2
+	n.w = 0x0102_0304_0506_0708
+	n.h = -300
+	if n.inner.i != -2 || n.w != 0x0102_0304_0506_0708 || n.h != -300 { return 7 }
+	wq := transmute(^u64)&n.w
+	if wq^ != 0x0807_0605_0403_0201 { return 8 }
+	fmt.println(n.inner.i, n.w, n.h)
+	return 42
+}'
+
 # A bit set field narrower than a register must not be loaded as a full
 # 8-byte word by the leaf operand path: the load swallowed the neighbouring
 # struct byte, so `local == s.f` compared false while `s.f == local`, which
