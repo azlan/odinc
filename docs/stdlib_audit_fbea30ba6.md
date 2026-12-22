@@ -71,15 +71,26 @@ ODINC_DIVERGE, remaining (documented, not fixed):
   `docs/soa_swizzle_index.md`; the runtime suite now matches the oracle
   chunk for chunk.
 - math/fixed - the BE comparison inside a generic instantiation
-  (`x.i == c.raw`, both i32be, identical raw words) still compares false
-  while copies of the same values compare equal.
+  (`x.i == c.raw`, both i32be, identical raw words) compared false while
+  copies of the same values compared equal. FIXED (`b0b9c683`): the
+  `.Field` leaf operand now byte-swaps like `.Local`; merged suite
+  `PASSED 15` both sides.
 - io - build failure: polymorphic inference of the nested `print_utf16` in
-  the merged test file.
+  the merged test file. Handled in the other odinc workspace (parser2 where-clause
+  poly fixup + nested generic `$T` inference); not touched here.
 - math/linalg/hlsl - build failure: `#assert(type_of(hlsl.sign(hlsl.uint(1))) == hlsl.int)`
-  fails in the merged context although the type is right at run time.
+  failed in the merged context although the type is right at run time.
+  FIXED (`2dbe124e`): the const-eval base-name fallback ignores the package
+  qualifier, so `hlsl.sign` ran `core:time/datetime/internal.sign`; merged
+  suite `PASSED 13` both sides.
 - net - 3 DNS tests (parse bounds, srv names outliving the temp allocator,
-  parse-failure frees).
-- time - 4 timezone tests.
+  parse-failure frees). No longer reproduces on the current tree: oracle and
+  odinc both `PASSED 29` (checked 2026-12-22, `audit/divergences-2`).
+- time - 4 timezone tests. No longer reproduces: both `PASSED 13`.
 - archive/zip (`test_write_options`), archive/sevenz (`test_write_metadata`),
-  image (one test) - one extra failing test each on top of the failures both
-  sides share.
+  image (three qoi tests, not one) - one extra failing test each on top of
+  the failures both sides share. FIXED (`85535e46`, `9682f261`): the `.Field`
+  leaf load used a full 8-byte `mov` for a 2-byte bit-set field, and
+  `emit_binary_const_right` compared a big-endian local against an immediate
+  by its byte-swapped memory image. All three suites now fail exactly like
+  the oracle.
