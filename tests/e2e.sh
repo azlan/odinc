@@ -9097,7 +9097,7 @@ main :: proc() -> int {
 # One-word bit sets: '+' is union and '-' is set difference, never integer
 # add/sub (which carry between bits), for native and endian-backed storage.
 # The SSA backend lowered these as plain integer arithmetic.
-BIT_SET_ALGEBRA :: 'package main
+BIT_SET_ALGEBRA='package main
 B16 :: bit_set[0..<8; u16]
 main :: proc() -> int {
 	a: bit_set[0..<8; u16le] = {0, 2}
@@ -9120,7 +9120,7 @@ build_and_run_ssa bit_set_one_word_algebra 42 "$BIT_SET_ALGEBRA"
 # A scalar narrower than 64 bits converted to i128/u128 extends through 64
 # bits; the SSA backend used the narrow register as the low word and shifted
 # the high fill by 63 in the narrow type.
-PAIR_EXT_NARROW :: 'package main
+PAIR_EXT_NARROW='package main
 main :: proc() -> int {
 	x: u16be = 0xe6cd
 	u := u128(x)
@@ -9138,7 +9138,7 @@ build_and_run_ssa pair_extension_narrow 42 "$PAIR_EXT_NARROW"
 # A compound assignment to a 128-bit map element keeps the constant's high
 # word: the hand-built binary in sema left an untyped literal at its default
 # one-word type, so both backends lost the high half.
-MAP128_COMPOUND :: 'package main
+MAP128_COMPOUND='package main
 main :: proc() -> int {
 	m := map[int]u128{1 = 0x80000000000000000000000000000000}
 	m[1] -= 5
@@ -9164,7 +9164,7 @@ build_and_run_ssa map_128_compound 42 "$MAP128_COMPOUND"
 # A one-word operand in a 128-bit binary is widened to the pair (the frontend
 # can leave one unconverted): the high word is the sign/zero fill, never the
 # stale RDX of the previous evaluation.
-PAIR_NARROW_OPERAND :: 'package main
+PAIR_NARROW_OPERAND='package main
 main :: proc() -> int {
 	m := map[int]u128{1 = 0x10000000000000000}
 	y: u64 = 3
