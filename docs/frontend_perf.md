@@ -96,7 +96,13 @@ output binaries byte-identical before and after.
 - **Token is 32 bytes.** Dropping `text` (deriving it from `pos`/`end`, with
   the "\n" semicolon special case) would halve the token stream and every
   token copy - but it touches every consumer in lexer2/parser2 for an
-  estimated ~1-1.5% of bst.
+  estimated ~1-1.5% of bst. MEASURED 2026-12-22 and reverted: the full
+  change (Token = {pos, end, line, kind}, `token_text(tok, src)`) is
+  byte-identical in token stream and output binaries, but the minimal
+  backend does not inline the accessor (84 out-of-line call sites, ~35M
+  instructions under callgrind vs ~7M saved by the smaller copies): bst
+  check +5.6% on the minimal gate build, -0.53% at `-o:speed`. Worth
+  retrying only if the checker inliner learns to splice the accessor.
 - **ast.Expr is 280 bytes, Stmt/Type_Expr 352.** Field reordering (Odin does
   not reorder) would cut the zeroing of each chunk and improve density; the
   structs are consumed by the whole compiler, so this needs its own round.
