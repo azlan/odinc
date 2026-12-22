@@ -1275,7 +1275,9 @@ Proc_Export_Job :: struct {
 @(private)
 proc_export_range :: proc(user: rawptr, worker: int, lo: int, hi: int) {
 	job := cast(^Proc_Export_Job)user
+	prev_alloc := context.allocator
 	context.allocator = job.alloc
+	defer context.allocator = prev_alloc
 	scratch := persist.writer_make()
 	defer persist.writer_destroy(&scratch)
 	for i in lo ..< hi {

@@ -800,7 +800,9 @@ pkg_identity_range :: proc(user: rawptr, worker: int, lo: int, hi: int) {
 	job := cast(^Pkg_Identity_Job)user
 	// Records outlive the workers, so their storage comes from the
 	// thread-safe heap, not the worker arena.
+	prev_alloc := context.allocator
 	context.allocator = runtime.heap_allocator()
+	defer context.allocator = prev_alloc
 	for i in lo ..< hi {
 		if job.skip[i] {
 			continue

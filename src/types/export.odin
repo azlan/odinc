@@ -41,6 +41,7 @@ package types
 
 import "core:strings"
 import "core:slice"
+import "base:runtime"
 
 Export_Error :: enum {
 	None,
@@ -70,29 +71,57 @@ EXPORT_FLAGS_SUPPORTED :: u16(0)
 // Writer primitives
 // ---------------------------------------------------------------------------
 
+// ew_reserve reserves n bytes at the end of w and returns them. The length is
+// bumped through the runtime's Raw_Dynamic_Array view (the cast core:runtime
+// uses in its own dynamic-array builtins) instead of resize(), whose generic
+// wrapper costs ~80 instructions even when the capacity suffices: the type
+// table export writes millions of small scalars.
 @(private)
-ew_u8 :: proc(w: ^[dynamic]u8, v: u8) {
-	append(w, v)
+ew_reserve :: #force_inline proc(w: ^[dynamic]u8, n: int) -> []u8 {
+	raw := (^runtime.Raw_Dynamic_Array)(w)
+	need := raw.len + n
+	if need > raw.cap {
+		new_cap := raw.cap * 2
+		if new_cap < 256 {
+			new_cap = 256
+		}
+		for new_cap < need {
+			new_cap *= 2
+		}
+		reserve(w, new_cap)
+	}
+	start := raw.len
+	raw.len = need
+	return ([^]u8)(raw.data)[start:need]
 }
 
 @(private)
-ew_u16 :: proc(w: ^[dynamic]u8, v: u16) {
+ew_u8 :: #force_inline proc(w: ^[dynamic]u8, v: u8) {
+	b := ew_reserve(w, 1)
+	b[0] = v
+}
+
+@(private)
+ew_u16 :: #force_inline proc(w: ^[dynamic]u8, v: u16) {
+	b := ew_reserve(w, 2)
 	for i in 0 ..< 2 {
-		append(w, u8(v >> uint(i * 8)))
+		b[i] = u8(v >> uint(i * 8))
 	}
 }
 
 @(private)
-ew_u32 :: proc(w: ^[dynamic]u8, v: u32) {
+ew_u32 :: #force_inline proc(w: ^[dynamic]u8, v: u32) {
+	b := ew_reserve(w, 4)
 	for i in 0 ..< 4 {
-		append(w, u8(v >> uint(i * 8)))
+		b[i] = u8(v >> uint(i * 8))
 	}
 }
 
 @(private)
-ew_u64 :: proc(w: ^[dynamic]u8, v: u64) {
+ew_u64 :: #force_inline proc(w: ^[dynamic]u8, v: u64) {
+	b := ew_reserve(w, 8)
 	for i in 0 ..< 8 {
-		append(w, u8(v >> uint(i * 8)))
+		b[i] = u8(v >> uint(i * 8))
 	}
 }
 
