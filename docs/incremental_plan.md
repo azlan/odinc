@@ -9,10 +9,8 @@ medians, private caches, `-show-timings`).
 | --- | ---: |
 | warm no-op | ~8-15 ms |
 | comment edit (image cache) | ~8 ms |
-| one-proc code edit, daemon | 71-73 ms (dir and file entries) |
+| one-proc code edit, daemon | ~45 ms OLS (was 71-100; M8.238) |
 | one-proc code edit, fresh process | ~422 ms (was 496) |
-| one-proc code edit, daemon | 38-46 ms (file/dir entries) |
-| one-proc code edit, fresh process | 496 ms |
 | add/remove a plain proc, daemon | ~100 ms OLS (was a full rebuild, M8.231) |
 | add an import alias for a loaded package, daemon | ~39 ms bst, 89 ms OLS (was a full rebuild, M8.234) |
 | change a signature (small caller closure), daemon | ~27 ms hello, ~58 ms bst, ~87 ms OLS (was a full rebuild, M8.235) |
@@ -42,7 +40,7 @@ machine (567.9 -> 422.5 interleaved on a loaded one).
 - Warm the emit-replay load (19 ms) from the same entry.
 - Guards: every resumed byte still re-validated; any doubt falls back.
 
-## 2. Daemon-path floor: 73 ms -> ~40 ms
+## 2. Daemon-path floor: 73 ms -> ~45 ms
 
 - Reuse the persistent daemon socket across invocations: already the case
   (socket keyed by cache dir, absolute entry, test mode, compiler fingerprint
@@ -54,10 +52,13 @@ machine (567.9 -> 422.5 interleaved on a loaded one).
   cached per session, the dependency-edit path reuses the link cache, the
   output image is written in place instead of through `O_TRUNC`, the replay
   reserves its array capacities, and an empty re-check builds no indexes.
-- Remaining budget: the emit replay (~25 ms: procedure loop 10, finish 14,
-  cache store 4) and the dependency stat scan (4 ms); the post-reply image
-  store and emission entry only block the next request when it is already
-  queued.
+- Remaining budget after M8.238: the emit replay (~15 ms: procedure loop 6,
+  finish 6, cache store 4), the dependency stat scan (~2 ms) and the dynamic
+  link (~2 ms patched; the daemon inherits the seed build's link cache); the
+  post-reply image store and emission entry only block the next request when
+  it is already queued. The load gate and the flattened #load fingerprint are
+  warm in the daemon and stay valid across edits whose changed bodies have no
+  #load expression.
 
 ## 3. Interface pruning to zero retry (28 diagnostics left)
 

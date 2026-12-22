@@ -2045,7 +2045,28 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 			}
 		}
 	}
-	image, emit_ok := emit_and_link(&program, show_timings, backend, regalloc, passes, pkg_cache_ptr, emit_cache_ptr, changed_procs, &emit_stats)
+	// A daemon forked from this build inherits its link cache: populate it here
+	// so the first served request patches the seed's link (~2 ms) instead of
+	// rebuilding it (~20 ms). The retained data lives in an arena the daemon
+	// keeps alongside the cache; a build that will not spawn a daemon passes
+	// nil and allocates nothing.
+	link_ar := arena.make()
+	link_kept := false
+	defer if !link_kept {
+		arena.destroy(&link_ar)
+	}
+	link_cache_ptr: ^linker.Link_Cache = nil
+	link_generation: u64 = 0
+	if inc_state != nil && !has_skips && !inc_state.serve_disabled && !incremental_disabled() && cache_feature_enabled(.Link_Cache) {
+		link_cache_ptr = &inc_state.link_cache
+		link_generation = inc_state.link_cache.generation
+	}
+	image, emit_ok := emit_and_link_impl(&program, show_timings, emit_cache_ptr, changed_procs, context.allocator, &emit_stats, backend, regalloc, passes, pkg_cache_ptr, link_cache_ptr, arena.allocator(&link_ar))
+	if link_cache_ptr != nil && inc_state.link_cache.generation != link_generation {
+		arena.destroy(&inc_state.link_cache_arena)
+		inc_state.link_cache_arena = link_ar
+		link_kept = true
+	}
 	if !emit_ok {
 		// A pruned attempt aborts on the first procedure it cannot replay.
 		if has_skips {
@@ -2127,6 +2148,20 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 			// so a stale handoff can only cost a full emission, never bytes.
 			if emit_cache_ptr != nil {
 				inc_state.emit_cache = replay_cache
+			}
+			// Warm the load gate and the flattened #load fingerprint before
+			// the fork: both walk the whole flattened program (~25 ms each on
+			// OLS) and the session's AST is final here, so the daemon's first
+			// served request would otherwise pay for them. file_load_entries
+			// already ran for the session-save gate above, so this is usually
+			// a stat validation of its cache.
+			if !inc_state.load_gate_known {
+				inc_state.load_gate_verdict = load_gate_blocked(inc_state.session.file, inc_state.main_counts)
+				inc_state.load_gate_known = true
+			}
+			if !inc_state.flattened_load_known {
+				inc_state.flattened_load_fp, inc_state.flattened_load_has = file_load_fp(inc_state.session.file)
+				inc_state.flattened_load_known = true
 			}
 			t_sp0 := time.tick_now()
 			incremental_spawn_server(inc_state)

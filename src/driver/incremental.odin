@@ -1145,14 +1145,13 @@ load_gate_blocked :: proc(f: ^ast.File, counts: Main_Counts) -> bool {
 	if f == nil {
 		return true
 	}
-	main_sink: load_sink
-	defer delete(main_sink.paths)
-	defer delete(main_sink.dirs)
-	imp_sink: load_sink
-	defer delete(imp_sink.paths)
-	defer delete(imp_sink.dirs)
-	collect_file_loads(f, counts, &main_sink, &imp_sink)
-	return main_sink.unres || imp_sink.unres
+	// The stat-validated load entry cache answers this: it walks the same
+	// expressions and flags unresolvable (or unreadable) targets in the same
+	// way - the main/imported sink split only classifies where a path is
+	// recorded, not whether one is unresolvable - and file_load_fp reads the
+	// same cache, so one walk serves the gate and the fingerprint.
+	_, _, unres := file_load_entries(f)
+	return unres
 }
 
 // incremental_load_gate caches load_gate_blocked for the daemon's session:
@@ -1169,6 +1168,31 @@ incremental_load_gate :: proc(state: ^Incremental_State) -> bool {
 		state.load_gate_known = true
 	}
 	return state.load_gate_verdict
+}
+
+// incremental_changed_has_loads reports whether any changed procedure (APD
+// indices into the session's flattened file) contains a #load, #load_directory
+// or #exists expression, resolvable or not. The load gate and the flattened
+// load fingerprint depend only on those expressions, so a served edit whose
+// changed bodies have none leaves both caches exact instead of re-walking the
+// whole program.
+@(private)
+incremental_changed_has_loads :: proc(state: ^Incremental_State, changed: []int) -> bool {
+	f := state.session.file
+	if f == nil {
+		return true
+	}
+	sink: load_sink
+	defer delete(sink.paths)
+	defer delete(sink.dirs)
+	for ai in changed {
+		if ai < 0 || ai >= len(f.procs) {
+			// Unknown index: be conservative and let the caller recompute.
+			return true
+		}
+		collect_load_proc(&f.procs[ai], f, &sink)
+	}
+	return len(sink.paths) > 0 || len(sink.dirs) > 0 || sink.unres
 }
 
 // incremental_fp_with_flattened_loads is fp_with_flattened_loads for the
@@ -2357,6 +2381,21 @@ emit_split_note :: proc(stats: ^x64.Emit_Stats) -> string {
 	}
 	return fmt.aprintf("timings:   incremental emit split: setup %.1f ms, loop %.1f ms, finish %.1f ms (fold %.1f), store %.1f ms\n",
 		stats.split_setup_ms, stats.split_loop_ms, stats.split_finish_ms, stats.split_fold_ms, stats.split_store_ms)
+}
+
+// parse_split_note renders the front of a served request: the dependency stat
+// scan, the main file read, its parse, the import plan + pre-load fingerprint,
+// and the AST rewrite. Debug-gated like emit_split_note.
+@(private)
+parse_split_note :: proc(t0, deps, read, gate, parsed, planned, parse_done: time.Tick) -> string {
+	if !emit_split_debug() {
+		return ""
+	}
+	ms :: proc(a, b: time.Tick) -> f64 {
+		return time.duration_milliseconds(time.tick_diff(a, b))
+	}
+	return fmt.aprintf("timings:   incremental parse split: deps+req %.1f ms, read %.1f ms, load gate %.1f ms, parse %.1f ms, plan+rewrite %.1f ms\n",
+		ms(t0, deps), ms(deps, read), ms(read, gate), ms(gate, parsed), ms(parsed, parse_done))
 }
 
 // inc_debug_log appends a diagnostic line to ODINC_DEBUG_INC_LOG when set. The
@@ -4433,6 +4472,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	show_timings := (flags & 2) != 0
 	inc_debug_log("request %s", src_req)
 	inc_mem_log("req-start", state)
+	t_split0 := time.tick_now()
 
 	dep_changed, deps_ok := incremental_changed_deps(state)
 	if !deps_ok {
@@ -4453,12 +4493,14 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		return served
 	}
 	delete(dep_changed)
+	t_deps_done := time.tick_now()
 	data, read_err := os.read_entire_file(state.main_abs, context.allocator)
 	if read_err != nil {
 		return incremental_fallback_reply(fd, state, "main file unreadable")
 	}
 	text := string(data)
 	inc_mem_log("read", state)
+	t_read := time.tick_now()
 	// #load content is invisible to the body/skeleton hashes that gate
 	// replay below, so an edit touching only a loaded file would keep
 	// stale constants. Fall back to a full build (which also respawns a
@@ -4466,6 +4508,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	if incremental_load_gate(state) {
 		return incremental_fallback_reply(fd, state, "load gate")
 	}
+	t_gate := time.tick_now()
 	// Parse the main file under the client's spelling of the entry, not the
 	// daemon's absolute path: positions carry the file name into diagnostics
 	// and into emitted Source_Code_Location data, and a full build (which
@@ -4483,6 +4526,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	if !parsed || len(diags.items) > 0 || new_ast == nil {
 		return incremental_fallback_reply(fd, state, "main parse failed")
 	}
+	t_parsed := time.tick_now()
 	// An added import of an already-loaded package must resolve before the
 	// rewrite below (the rewrite is what mangles `alias.name` selectors). The
 	// plan is only a registration here; the edit itself is applied by
@@ -4498,6 +4542,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	// it. A served const edit changes the skeleton (hence this value), so it
 	// is refreshed from every served request below, not just body edits.
 	req_preload_fp := preload_skeleton_fp_of(new_ast)
+	t_planned := time.tick_now()
 	if !packages.rewrite_incremental_file(&state.rewriting, new_ast, state.main_abs, text, &diags) {
 		return incremental_fallback_reply(fd, state, "rewrite failed")
 	}
@@ -4611,7 +4656,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 			time.duration_milliseconds(time.tick_diff(t_emit0, t_emit)), emit_note,
 			time.duration_milliseconds(time.tick_diff(t_emit, t_write)),
 			time.duration_milliseconds(time.tick_diff(t_start, t_end)),
-			emit_split_note(&emit_stats))
+			fmt.aprintf("%s%s", emit_split_note(&emit_stats), parse_split_note(t_split0, t_deps_done, t_read, t_gate, t_parsed, t_planned, t_parse)))
 	}
 	ok := send_incremental_reply(fd, 0, msg)
 	inc_debug_log("served %s in %.1f ms", src_req, time.duration_milliseconds(time.tick_diff(t_start, time.tick_now())))
@@ -4654,12 +4699,12 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		state.main_meta = m
 	}
 	state.main_text = text
-	if len(changed) > 0 {
-		// The edited bodies may have added or removed #load expressions: the
-		// cached load-gate verdict and flattened load fingerprint no longer
-		// describe the program. A no-op request (nothing re-checked) leaves
-		// them valid, and it is the request that would otherwise pay for
-		// recomputing them.
+	if len(changed) > 0 && incremental_changed_has_loads(state, changed[:]) {
+		// A re-checked body contains a #load expression, so it may have added
+		// or removed one: the cached load-gate verdict and flattened load
+		// fingerprint no longer describe the program. Without one (the common
+		// body edit) both stay exact and the next request skips the ~25 ms
+		// whole-program walk on OLS.
 		state.load_gate_known = false
 		state.flattened_load_known = false
 	}

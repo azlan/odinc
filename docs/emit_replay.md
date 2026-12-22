@@ -776,3 +776,71 @@ the session save.
   every entry for each of the ~3800 procedures.
 - `ODINC_DEBUG_EMIT_SPLIT=1` (section 6) and refusal reasons under
   `ODINC_DEBUG_EMIT_REPLAY=1` are the instrumentation this profile came from.
+
+## M8.238 (tentative) - served-edit floor, round 2: the load gate and the link handoff
+
+Status: implemented.
+
+After M8.237 the emission replay is no longer the floor of a served OLS body
+edit (~13 ms). The remaining ~100 ms split as parse ~22, sema ~21, link ~24
+(a fresh daemon's first link was never cached), replay ~15. Stage timers on
+the request front (`ODINC_DEBUG_EMIT_SPLIT`) showed the "parse" line was not
+parsing at all:
+
+| stage | ms |
+| --- | ---: |
+| request read + dependency stat scan | 1.3 |
+| main file read | 0.0 |
+| load gate | 18.7-25.4 |
+| parse main file | 0.2-0.3 |
+| import plan + AST rewrite | 0.1 |
+
+The load gate is a walk of the whole flattened program (and the flattened
+`#load` fingerprint in sema is a second one), because an edited body may add
+or remove `#load` expressions, so the daemon invalidated both caches after
+every served main-file edit.
+
+### Fixes
+
+- `load_gate_blocked` reads the stat-validated `file_load_entries` cache
+  instead of walking the AST again: the gate and the flattened `#load`
+  fingerprint now share one walk (the main/imported sink split only
+  classifies where a path is recorded, not whether one is unresolvable).
+- A served edit invalidates the two caches only when a changed body actually
+  contains a `#load`/`#load_directory`/`#exists` expression
+  (`incremental_changed_has_loads`, the same walker the full computation
+  uses, over just the changed procedures). The fallback stays exact: a body
+  with any load expression, resolvable or not, still clears them.
+- The seed build hands the daemon both warm caches across the fork
+  (`compile_and_link` computes them once before `incremental_spawn_server`;
+  the session AST is final there and the session-save gate already ran the
+  walk).
+- The seed build also populates the incremental link cache: it now links
+  through `emit_and_link_impl` with `inc_state.link_cache` (retained in an
+  arena the daemon keeps), so the very first served request is a *patched*
+  link instead of a full one.
+
+### Measurements
+
+OLS, one-procedure body edit, 12 interleaved rounds, fresh daemon and cache
+per round, medians of the daemon's server time (this machine is shared, so
+the absolute values run high; the split ratios are what changed):
+
+| stage | before ms | after ms |
+| --- | ---: | ---: |
+| parse (request + deps + gate + parse + rewrite) | 22.2 | **1.9** |
+| sema (re-check + flattened load fingerprint) | 21.2 | **5.0** |
+| emit + link | 40.7 | **20.4** |
+| of which link | 23.9 | **2.7** (patched) |
+| of which replay loop / finish / store | 5.7 / 5.5 / 4.1 | 5.8 / 5.8 / 4.1 (unchanged) |
+| **server** | **100.1** | **44.5** |
+
+The replay split is unchanged by this round: it is memory traffic (the 5.2 MB
+text copy through the loop, finish and the cache store), and the two copies
+of the module (image + refreshed cache) are what the daemon needs to serve
+the next request from memory.
+
+The load-gate handoff also removes the walk from requests that replay
+everything (5 interleaved rounds, medians, same loaded machine): no-op
+114.9 -> 20.6 ms, an unused constant addition 133.2 -> 59.3 ms (the rest of
+the constant request is constant resolution in sema).
