@@ -161,3 +161,91 @@ and `File_Loc` keeps ownership as before.
 interleaved 5x): **1.030 B -> 1.0225 B (-0.72%)**. The alternative - a
 word-at-a-time newline scan in `ensure_line_starts` - was measured slower
 than the memchr loop it would replace (see above) and was not kept.
+
+## Two-phase lowering assessment (2026-12-23)
+
+Question: can a meaningful part of `parser2` lowering (Node tree -> `ast.File`)
+be fused into parsing or skipped after it? Measured with callgrind on
+`odinc check tests/src/bst.odin` (`-o:speed` build, 417.9 M Ir) and on
+`tools/parser2_bench src/sema/sema.odin --mode loweronly` (348 096 Node nodes,
+131.2 M Ir of lowering), attributed per `lower_*` function and per construct,
+plus a Node-kind/literal-shape probe over the bst import closure.
+
+### What lowering actually costs
+
+bst check: frontend 189.3 M = lexer2 55.5, parse-to-Node 71.6 (including the
+mangle/rewrite passes), lowering 62.2 M - **14.9% of the check, 33% of the
+frontend**. The lowering walk is flat: the largest single function is
+`lower_expr'2` at 1.28% of the check, `lower_call` 1.04%, `lower_proc_lit`
+0.77%, `lower_basic_lit` 0.77%, and no other function reaches 0.6%. The
+`lower_*` self costs sum to 29.7 M; the rest is recursion, inlined allocation
+helpers and shared decoding.
+
+By construct on bst: procedure declarations 34.1 M (of which body statement
+lowering 14.9, the nested-declaration mangle fixup 10.1, signature/field
+params 5.5, poly-name fixups 2.5), globals 8.1, consts 3.3, foreign 1.4, and
+per-file setup - the `when` guarded-name collection 1.57 and the
+caller-location fixup 1.96.
+
+The bench's lower-only number (18.4 ms best vs 9.8 parse, 5.7 lex) is
+dominated by allocator behaviour, not the walk: ~79 M of its 131 M is the
+zeroing of the 80 MB of ast node chunks, which the repeated-iteration loop
+pays because malloc recycles the same blocks (glibc stops mmapping them). A
+fresh bst check, which keeps much more memory live, shows 5.1 M memset in the
+whole program. The genuine lowering cost is the walk: ~52 M for 323 k nodes,
+~160 instructions per node.
+
+### Decision: no ast-emitting fusion this round
+
+- Fusion can only remove the **Node side** (allocate, fill, read once), never
+  the ast construction - the ast nodes must be built anyway. It therefore
+  cannot cut lowering's own work by a meaningful fraction; it would shrink
+  the parse term instead.
+- It is blocked for almost every construct: the mangle/rewrite passes run
+  *after* parsing and rewrite the names the ast consumes (the per-body
+  nested-decl mangle alone is 16% of bst lowering). Eagerly lowering
+  identifiers/expressions would freeze pre-rename names.
+- What genuinely needs the whole tree stays: file-scope `when` evaluation and
+  tagging, nested declaration hoisting/mangling, poly names, attributes.
+- The rest of lowering is semantic work (paren dropping, keyword literals,
+  intrinsic and attribute handling) or re-derived from source because the
+  Node kept only text (literal values, convention text, assert condition
+  text, call-location lines).
+
+The concrete fusion design that would pay off - the parser building ast nodes
+directly for everything and deleting the Node tree for those constructs - is
+a frontend redesign of several rounds, not a slice, and it must move the
+mangle/rewrite passes first.
+
+### Kept slice: skip the auxiliary post-walks that have nothing to fix
+
+Three small changes, each exactly preserving the lowered AST:
+
+- **caller-location fixup** (`f9805560`): `fixup_location_expr` only rewrites
+  `#caller_location` expressions with an explicit procedure argument, but the
+  walk was gated on the file using `#caller_location` at all - nearly every
+  core file does, for parameter defaults. core/base/vendor contain no such
+  argument (only a few tests use `#location(proc)`).
+  Gate on a recorded `has_caller_loc_arg`: -1.96 M.
+- **`when` guarded-name collection** (`6d91e399`): the full declaration walk
+  is skipped unless the parser recorded a `When_Stmt` (`has_when_stmt`); the
+  guarded-name checks all test `len() == 0` first, so the set being empty is
+  provably equivalent: -1.57 M.
+- **prefixed integer literals** (`d9912266`): `lower_basic_lit` re-ran the
+  production literal scanner for every literal it could not classify from
+  text alone; hex is the most common such shape (17 866 of 21 679 slow
+  literals in the bst closure vs 25 269 plain ints). A 0x/0o/0b decoder with
+  no suffix and a provable u64 range skips it: ~-5.0 M.
+
+`odinc check tests/src/bst.odin` (cold, minimal build, instructions:u,
+interleaved 5x): **1 037.4 M -> 1 028.3 M (-0.89%)**. `parser2_bench` on
+`sema.odin` is noise-level unchanged (lower only 18.41 -> 18.33 ms best;
+sema.odin has 120 hex literals and no named caller-location) - no regression.
+
+Correctness: the lowered `ast.File` dump is identical old vs new over 2606
+files (official tests+core, odinc src, tests/src; the 5 compiler sources this
+round edits were re-checked from their pre-edit snapshot), and hello/bst
+output binaries are sha256-identical. The full suite is green except the two
+known acceptable failures: `llvm.test_emit_llvm_scalar_corpus` (pre-existing)
+and the load-flaky `check_bst_under_150ms` gate, which reads 140 ms
+standalone against its 150 ms limit (unchanged from the baseline binary).
