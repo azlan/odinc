@@ -53043,6 +53043,12 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 		if session_io_debug { fmt.eprintfln("recheck fail point 1") }
 		return false
 	}
+	// Nothing to re-check: skip building the per-request indexes below, which
+	// walk the whole flattened program (~15 ms on OLS) even though no
+	// procedure would use them. A no-op daemon request reaches this.
+	if len(ast_indices) == 0 {
+		return true
+	}
 	saved_active_file := active_ast_file
 	active_ast_file = s.file
 	defer active_ast_file = saved_active_file
