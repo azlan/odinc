@@ -8418,6 +8418,7 @@ diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
 			named_fb2 := types.find_named(env.tt, e.left.name)
 			if named_fb2 == types.INVALID && env.tt.aliases != nil {
 				if aid_fb2, aok_fb2 := env.tt.aliases[e.left.name]; aok_fb2 {
+					par_read_note(.Alias, e.left.name, i64(aid_fb2), true)
 					named_fb2 = types.ID(aid_fb2)
 				}
 			}
@@ -10069,6 +10070,7 @@ const_alias_target :: proc(tt: ^types.Table, name: string) -> (string, bool) {
 
 resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 	entry := &env.entries[index]
+	par_read_note(.Const_Entry, entry.decl.name, i64(entry.state), true, {index, 0})
 	saved_nd_retry := len(env.diags.items)
 	is_retry := false
 	switch entry.state {
@@ -31474,6 +31476,7 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 			enum_id := find_enum_by_name(&c.program.types, c.enums, e.left.name)
 			if enum_id == types.INVALID && c.program.types.aliases != nil {
 				if alias_id_f, alias_ok_f := c.program.types.aliases[e.left.name]; alias_ok_f && types.is_enum(&c.program.types, types.ID(alias_id_f)) {
+					par_read_note(.Alias, e.left.name, i64(alias_id_f), true)
 					enum_id = types.ID(alias_id_f)
 				}
 			}
@@ -52583,6 +52586,8 @@ types.add_alias(&program.types, cd.name, tid)
 	// at their exact serial queue positions.
 	par_results := par_check_bodies(file, &program, &const_env, &enum_infos, &templates, &instantiations, &proc_groups, &deferred_nested_sigs, proc_index_of_apd[:], iface_apd, ast_needed, &c, reach.ast_of_proc, session_out != nil, skip_imported_bodies, validated_stdlib)
 	par_merged := 0
+	par_journal_merged := 0
+	par_debug := os.get_env("ODINC_DEBUG_PAR_CHECK", context.temp_allocator) == "1"
 	par_max_apd := -1
 	if os.get_env("ODINC_DEBUG_PAR_MAX_APD", context.temp_allocator) != "" {
 		par_max_apd = 0
@@ -52619,28 +52624,50 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 		if par_results != nil && par_results[i].done && (par_max_apd < 0 || i < par_max_apd) {
-			// Accepted pure body (clone census unchanged, no diagnostics):
-			// merge its checked procedure, diagnostics and reach
-			// discoveries exactly where serial checking would place them.
 			res_par := &par_results[i]
-			par_merged += 1
-			program.procs[proc_index_of_apd[i]] = res_par.cproc
-			for d_par in res_par.diags {
-				append_fast(&diags.items, d_par)
-			}
-			if !res_par.ok {
-				valid = false
-			}
-			if checked_stdlib_out != nil && apd.is_stdlib {
-				append(checked_stdlib_out, apd.name)
-			}
-			for ai_par in res_par.discoveries {
-				if ai_par >= 0 && ai_par < len(reach.needed) && !reach.needed[ai_par] {
-					reach.needed[ai_par] = true
-					append_fast(&reach.queue, ai_par)
+			merge_this := true
+			if res_par.has_diff {
+				// Journaled body: every table the merge does not replay must
+				// still match the snapshot census, so all reads of it are
+				// fresh; then replay the write set through the real mutation
+				// functions at this exact serial position and merge the
+				// remapped checked procedure.
+				census_ok := par_census_stable(&c) && os.get_env("ODINC_DEBUG_PAR_NO_JOURNAL_MERGE", context.temp_allocator) != "1"
+				if census_ok && par_merge_replay(&c, res_par, par_debug) {
+					par_journal_merged += 1
+					if par_debug {
+						fmt.eprintfln("parmerge ok %s infos=%d procs=%d insts=%d maps=%d reads=%d ext=%d", apd.name, len(res_par.diff.new_infos), len(res_par.diff.new_procs), len(res_par.diff.new_insts), len(res_par.diff.map_changes), len(res_par.reads), len(res_par.diff.proc_exts))
+					}
+				} else {
+					merge_this = false
+					if par_debug {
+						fmt.eprintfln("parmerge reject %s (census %v reason %s)", apd.name, census_ok, par_merge_reason)
+					}
 				}
 			}
-			continue
+			if merge_this {
+				// Accepted body: merge its checked procedure, diagnostics
+				// and reach discoveries exactly where serial checking
+				// would place them.
+				par_merged += 1
+				program.procs[proc_index_of_apd[i]] = res_par.cproc
+				for d_par in res_par.diags {
+					append_fast(&diags.items, d_par)
+				}
+				if !res_par.ok {
+					valid = false
+				}
+				if checked_stdlib_out != nil && apd.is_stdlib {
+					append(checked_stdlib_out, apd.name)
+				}
+				for ai_par in res_par.discoveries {
+					if ai_par >= 0 && ai_par < len(reach.needed) && !reach.needed[ai_par] {
+						reach.needed[ai_par] = true
+						append_fast(&reach.queue, ai_par)
+					}
+				}
+				continue
+			}
 		}
 		c.procedure = &program.procs[proc_index_of_apd[i]]
 		delete(c.alias_templates)
@@ -52713,8 +52740,8 @@ types.add_alias(&program.types, cd.name, tid)
 			reach_collect_stmts(program.procs[proc_index_of_apd[i]].stmts[:], &reach)
 		}
 	}
-	if par_results != nil && os.get_env("ODINC_DEBUG_PAR_CHECK", context.temp_allocator) == "1" {
-		fmt.eprintfln("parcheck: merged %d popped pure bodies", par_merged)
+	if par_results != nil && par_debug {
+		fmt.eprintfln("parcheck: merged %d bodies (%d by journal)", par_merged, par_journal_merged)
 	}
 	par_free_results(par_results)
 	delete(reach.queue)

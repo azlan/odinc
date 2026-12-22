@@ -67,6 +67,12 @@ Par_Result :: struct {
 	cproc:       checked.Procedure,
 	diags:       [dynamic]diag.Item,
 	discoveries: [dynamic]int,
+	// Journal merge (ODINC_PAR_MERGE=1): the captured write set and the reads
+	// taken during the speculative check, validated at the body's serial
+	// queue position by par_merge_replay.
+	has_diff:    bool,
+	diff:        Par_Diff,
+	reads:       [dynamic]Par_Read,
 }
 
 Par_Ctx :: struct {
@@ -82,6 +88,9 @@ Par_Ctx :: struct {
 	deferred:          ^[dynamic]Deferred_Nested_Sig,
 	serial_c:          Checker,
 	ast_of_proc:       []int,
+	// ODINC_PAR_MERGE=1: replay journaled bodies at their serial positions
+	// instead of discarding anything that grew a shared table.
+	merge_enabled:     bool,
 	mutex_storage:     [5]u64,
 	cond_storage:      [6]u64,
 	jobs:              [dynamic]int,
@@ -109,6 +118,7 @@ Par_Worker :: struct {
 	c_template:  Checker,
 	reach:       Reach_State,
 	diags:       diag.List,
+	reads:       [dynamic]Par_Read,
 	snap0:       Par_Snap,
 }
 
@@ -340,6 +350,18 @@ par_clone_program :: proc(src: ^checked.Program) -> checked.Program {
 	p.enum_names = par_clone_map(src.enum_names)
 	p.enum_values = par_clone_map(src.enum_values)
 	p.procs = par_clone_dyn(src.procs[:])
+	// A shallow-copied [dynamic] shares its backing array with the global
+	// procedure: an append with spare capacity would write into memory the
+	// serial checker still owns (and another worker may write too). Give
+	// every array that has spare capacity an exact-size copy, so appends
+	// reallocate in the worker arena instead.
+	for &cp, i in p.procs {
+		if cap(cp.stmts) > len(cp.stmts) { cp.stmts = par_clone_dyn(src.procs[i].stmts[:]) }
+		if cap(cp.exprs) > len(cp.exprs) { cp.exprs = par_clone_dyn(src.procs[i].exprs[:]) }
+		if cap(cp.stmt_nodes) > len(cp.stmt_nodes) { cp.stmt_nodes = par_clone_dyn(src.procs[i].stmt_nodes[:]) }
+		if cap(cp.locals) > len(cp.locals) { cp.locals = par_clone_dyn(src.procs[i].locals[:]) }
+		if cap(cp.returns) > len(cp.returns) { cp.returns = par_clone_dyn(src.procs[i].returns[:]) }
+	}
 	p.proc_first_by_name = par_clone_strtab(&src.proc_first_by_name)
 	p.proc_count_by_name = par_clone_strtab(&src.proc_count_by_name)
 	p.proc_base_index = par_clone_strtab(&src.proc_base_index)
@@ -507,6 +529,13 @@ par_run_task :: proc(w: ^Par_Worker, apd_i: int) {
 	c.scopes = Scopes{}
 	c.local_const_marks = nil
 	w.diags.items = nil
+	if ctx.merge_enabled {
+		resize(&w.reads, 0)
+		par_reads = &w.reads
+	}
+	defer if ctx.merge_enabled {
+		par_reads = nil
+	}
 	w.env.diags = &w.diags
 	// Mirror the serial loop's per-body setup on the clone.
 	c.procedure = &w.program.procs[pi]
@@ -539,6 +568,37 @@ par_run_task :: proc(w: ^Par_Worker, apd_i: int) {
 		scopes_pop(&c.scopes)
 	}
 	snap1 := par_snap_take(&w.program, &w.env, &w.templates, &w.insts, &w.enums, &w.deferred)
+	if len(w.diags.items) == 0 && ctx.merge_enabled && par_snap_impure(w.snap0, snap1) {
+		// Journaled body: capture its write set and reads; the merge at its
+		// serial queue position replays them or rejects it.
+		d := par_diff_capture(w, pi)
+		if par_diff_supported(&d, w) {
+			resize(&w.reach.queue, 0)
+			reach_collect_stmts(w.program.procs[pi].stmts[:], &w.reach)
+			res.cproc = w.program.procs[pi]
+			res.ok = c.ok
+			res.diags = w.diags.items
+			w.diags.items = nil
+			res.discoveries = make([dynamic]int, len(w.reach.queue))
+			copy(res.discoveries[:], w.reach.queue[:])
+			res.diff = d
+			res.has_diff = true
+			res.reads = w.reads
+			w.reads = nil
+			res.done = true
+			for ai in w.reach.queue {
+				if ai >= 0 && ai < len(w.reach.needed) {
+					w.reach.needed[ai] = false
+				}
+			}
+			// The clone is dirty: rebuild it from the frozen snapshot.
+			par_worker_clone(w)
+			return
+		}
+		if os.get_env("ODINC_DEBUG_PAR_CHECK", context.temp_allocator) == "1" {
+			fmt.eprintfln("parreject %d %s: %s", apd_i, apd.name, d.reject_reason)
+		}
+	}
 	if len(w.diags.items) > 0 || par_snap_impure(w.snap0, snap1) {
 		// Impure or failed: discard the clone state (the serial loop will
 		// re-check this body at its queue position) and rebuild clean.
@@ -599,6 +659,9 @@ par_pool_worker :: proc "c" (arg: rawptr) -> rawptr {
 Par_Scan :: struct {
 	guard:     map[string]bool,
 	templates: map[string]bool,
+	// Journal merge (ODINC_PAR_MERGE=1): calls that may instantiate a
+	// template are admitted; the merge replays or rejects the instantiation.
+	allow_templates: bool,
 }
 
 // par_collect_guard_names gathers the plain names of nested declarations
@@ -682,7 +745,7 @@ par_scan_type_expr :: proc(sc: ^Par_Scan, te: ^ast.Type_Expr) -> bool {
 	if sc.guard != nil && te.name != "" && sc.guard[te.name] {
 		return false
 	}
-	if len(te.type_args) > 0 {
+	if len(te.type_args) > 0 && !sc.allow_templates {
 		// Generic type instantiation syntax (`Box(T)`): resolving it may
 		// create a new generic instantiation in the clone.
 		return false
@@ -741,7 +804,7 @@ par_scan_expr :: proc(sc: ^Par_Scan, e: ^ast.Expr) -> bool {
 			return false
 		}
 	}
-	if e.kind == .Call && sc.templates != nil && e.name != "" {
+	if e.kind == .Call && !sc.allow_templates && sc.templates != nil && e.name != "" {
 		// A call that may instantiate a generic template is serial: the
 		// clone would either resolve a snapshot instantiation or create
 		// one (detected, but at the cost of a clone rebuild).
@@ -812,7 +875,7 @@ par_scan_stmt :: proc(sc: ^Par_Scan, st: ^ast.Stmt) -> bool {
 	return true
 }
 
-par_body_candidate :: proc(apd: ^ast.Proc, guard: map[string]bool, tmpl_names: map[string]bool) -> bool {
+par_body_candidate :: proc(apd: ^ast.Proc, guard: map[string]bool, tmpl_names: map[string]bool, allow_templates := false) -> bool {
 	if apd.is_asm || apd.is_disabled || apd.lazy.fetch != nil {
 		return false
 	}
@@ -822,13 +885,28 @@ par_body_candidate :: proc(apd: ^ast.Proc, guard: map[string]bool, tmpl_names: m
 		// (or missing) set and assign different local indices.
 		return false
 	}
-	sc := Par_Scan{guard = guard, templates = tmpl_names}
+	sc := Par_Scan{guard = guard, templates = tmpl_names, allow_templates = allow_templates}
 	for &s in apd.body {
 		if !par_scan_stmt(&sc, s) {
 			return false
 		}
 	}
 	return true
+}
+
+// par_types_read_hook forwards a shared-table lookup from src/types into the
+// active worker's read journal. Installed for the duration of the pool.
+@(private)
+par_types_read_hook :: proc(op: types.Read_Journal_Op, key: string, val: types.ID, found: bool) {
+	par_op: Par_Read_Op
+	switch op {
+	case .Named_Exact: par_op = .Named_Exact
+	case .Named:       par_op = .Named
+	case .Alias:       par_op = .Alias
+	case .By_Suffix:   par_op = .By_Suffix
+	case .Runtime_Context: par_op = .Runtime_Context
+	}
+	par_read_note(par_op, key, i64(val), found)
 }
 
 // par_check_bodies speculatively checks candidate bodies on the worker
@@ -864,6 +942,7 @@ par_check_bodies :: proc(file: ^ast.File, program: ^checked.Program, const_env: 
 		return nil
 	}
 	debug := os.get_env("ODINC_DEBUG_PAR_CHECK", context.temp_allocator) == "1"
+	merge_enabled := os.get_env("ODINC_PAR_MERGE", context.temp_allocator) == "1"
 	t_par0 := time.tick_now()
 	t_classify := f64(0)
 	t_pool := f64(0)
@@ -916,6 +995,7 @@ par_check_bodies :: proc(file: ^ast.File, program: ^checked.Program, const_env: 
 	ctx.proc_groups = proc_groups
 	ctx.deferred = deferred
 	ctx.serial_c = serial_c^
+	ctx.merge_enabled = merge_enabled
 	if !ctx.serial_c.runtime_prefix_done {
 		ctx.serial_c.runtime_prefix = runtime_package_prefix(file)
 		ctx.serial_c.runtime_prefix_done = true
@@ -979,7 +1059,7 @@ par_check_bodies :: proc(file: ^ast.File, program: ^checked.Program, const_env: 
 		if ast_needed == nil || !ast_needed[i] {
 			continue
 		}
-		if par_body_candidate(apd, guard, tmpl_names) {
+		if par_body_candidate(apd, guard, tmpl_names, merge_enabled) {
 			append_fast(&ctx.jobs, i)
 		}
 	}
@@ -991,6 +1071,11 @@ par_check_bodies :: proc(file: ^ast.File, program: ^checked.Program, const_env: 
 		delete(ctx.results)
 		return nil
 	}
+	// Census of the frozen snapshot: the merge compares it with the serial
+	// state at each body position to prove untouched tables are unchanged.
+	par_phase_base = par_snap_take(program, const_env, templates, insts, enums, deferred)
+	par_phase_groups = len(proc_groups^)
+	types.read_journal_hook = par_types_read_hook
 	pthread_mutex_init(rawptr(&ctx.mutex_storage), nil)
 	pthread_cond_init(rawptr(&ctx.cond_storage), nil)
 	attr_storage: [64]u64
@@ -1025,6 +1110,7 @@ par_check_bodies :: proc(file: ^ast.File, program: ^checked.Program, const_env: 
 	}
 	pthread_mutex_destroy(rawptr(&ctx.mutex_storage))
 	pthread_cond_destroy(rawptr(&ctx.cond_storage))
+	types.read_journal_hook = nil
 	delete(threads)
 	delete(created)
 	t_pool = time.duration_milliseconds(time.tick_diff(t_par0, time.tick_now())) - t_classify
