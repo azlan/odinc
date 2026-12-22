@@ -20153,6 +20153,51 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A byte-order field of a generic struct compared against a non-generic
+# operand (a constant, a plain parameter, a local) must swap the field load
+# exactly like the generic-vs-generic case above: each shape takes a
+# different operand path, and the constant one is the minimized report of a
+# regression from the RBX store fast path.
+build_and_run endian_field_leaf_operand_mixed 42 'package main
+F :: struct($B: typeid) { i: B }
+N :: struct { i: i32be }
+chk_const :: proc(x: F(i32be)) -> int {
+	if x.i != 98304 { return 1 }
+	if 98304 != x.i { return 2 }
+	return 0
+}
+chk_param :: proc(x: F(i32be), c: i32be) -> int {
+	if x.i != c { return 1 }
+	if c != x.i { return 2 }
+	return 0
+}
+chk_local :: proc(x: F(i32be)) -> int {
+	l := i32be(98304)
+	if x.i != l { return 1 }
+	if l != x.i { return 2 }
+	return 0
+}
+chk_plain :: proc(x: N, c: i32be) -> int {
+	if x.i != c { return 1 }
+	if x.i != 98304 { return 2 }
+	return 0
+}
+main :: proc() -> int {
+	x: F(i32be)
+	x.i = 98304
+	if r := chk_const(x); r != 0 { return 10 + r }
+	if r := chk_param(x, 98304); r != 0 { return 20 + r }
+	if r := chk_local(x); r != 0 { return 30 + r }
+	n: N
+	n.i = 98304
+	if r := chk_plain(n, 98304); r != 0 { return 40 + r }
+	y: F(i32be)
+	y.i = 98304
+	if x.i != y.i { return 50 }
+	if y.i != x.i { return 51 }
+	return 42
+}'
+
 # A store into a big-endian struct field must write the byte-swapped memory
 # image: the fast path that keeps the target address in RBX stored host order
 # with the raw helper, so a later field load swapped an unswapped value and the
