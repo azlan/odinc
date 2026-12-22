@@ -1085,6 +1085,29 @@ emit_load_int_from_mem_to_reg :: proc(e: ^Emitter, kind: types.Kind, dst, base: 
 	}
 }
 
+// Load an integer of `kind` from [base + index*scale] into `dst`, with the
+// kind's sign/zero extension (the SIB counterpart of
+// emit_load_int_from_mem_to_reg).
+@(private)
+emit_load_int_from_mem_indexed :: proc(e: ^Emitter, kind: types.Kind, dst, base, index: Reg, scale: u8) {
+	#partial switch kind {
+	case .Bool, .U8:
+		emit_load_sib(e, dst, base, index, scale, 0x0F, 0xB6, false)
+	case .I8:
+		emit_load_sib(e, dst, base, index, scale, 0x0F, 0xBE, true)
+	case .U16, .F16:
+		emit_load_sib(e, dst, base, index, scale, 0x0F, 0xB7, false)
+	case .I16:
+		emit_load_sib(e, dst, base, index, scale, 0x0F, 0xBF, true)
+	case .U32:
+		emit_load_sib(e, dst, base, index, scale, 0x8B, 0, false)
+	case .I32:
+		emit_load_sib(e, dst, base, index, scale, 0x63, 0, true)
+	case:
+		emit_load_sib(e, dst, base, index, scale, 0x8B, 0, true)
+	}
+}
+
 @(private)
 emit_store_int_reg_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i32, src: Reg) {
 	switch kind {
@@ -18524,6 +18547,9 @@ simple_operand_supported :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> bool 
 		}
 		_, ok := simple_frame_local(p, expr.left)
 		return ok
+	case .Index:
+		_, ok := index_operand_ok(p, expr)
+		return ok
 	case .Binary:
 		// `leaf ± literal`: the common index shape `i - 1`. Pointer
 		// arithmetic scales by the element size, so only integers qualify.
@@ -18544,6 +18570,78 @@ simple_operand_supported :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> bool 
 		return fits && simple_operand_supported(p, expr.left)
 	}
 	return false
+}
+
+// simple_operand_uses_r11 reports whether lowering `expr` as a leaf operand
+// would need R11 (an Index uses it as the index register), so an enclosing
+// Index leaf knows it cannot have one nested in its index.
+@(private)
+simple_operand_uses_r11 :: proc(expr: ^checked.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	#partial switch expr.kind {
+	case .Index:
+		return true
+	case .Binary:
+		return simple_operand_uses_r11(expr.left) || simple_operand_uses_r11(expr.right)
+	}
+	return false
+}
+
+// index_operand_ok validates `base[idx]` for the leaf-operand path: a scalar
+// load from a local pointer/multi-pointer/array (or, in unchecked code, a
+// slice-like header) with a leaf index and no enum adjustment. Returns the
+// element size.
+@(private)
+index_operand_ok :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (elem_size: int, ok: bool) {
+	tt := &p.m.program.types
+	if expr.left == nil || expr.right == nil || expr.left.kind != .Local {
+		return 0, false
+	}
+	if !simple_operand_supported(p, expr.right) || simple_operand_uses_r11(expr.right) {
+		return 0, false
+	}
+	if is_soa_index_base(tt, expr) || is_map_expr_type(tt, expr.left.type) {
+		return 0, false
+	}
+	bk := types.kind_of(tt, strip_distinct_mat(tt, expr.left.type))
+	#partial switch bk {
+	case .Array, .Slice, .String, .Dynamic:
+		// The bounds check and the slice header's length load both want
+		// RAX/RCX, which the leaf path must not touch.
+		if !p.no_bounds_check {
+			return 0, false
+		}
+	case .Pointer, .Multi_Pointer:
+	case:
+		return 0, false
+	}
+	if bk == .Dynamic && types.info_of(tt, strip_distinct_mat(tt, expr.left.type)).is_fixed_cap {
+		return 0, false
+	}
+	if _, ok2 := simple_frame_local(p, expr.left); !ok2 {
+		return 0, false
+	}
+	kind := types.kind_of(tt, expr.type)
+	if !is_int_scalar_kind(kind) && kind != .Pointer && kind != .Multi_Pointer && kind != .Rawptr && kind != .CString && kind != .Procedure {
+		return 0, false
+	}
+	if effective_endian(tt, expr.type) == 2 {
+		return 0, false
+	}
+	at := expr.left.type
+	if types.kind_of(tt, at) == .Pointer {
+		at = types.elem_of(tt, at)
+	}
+	for types.is_distinct(tt, at) {
+		at = types.elem_of(tt, at)
+	}
+	info := types.info_of(tt, at)
+	if info.key_elem != types.INVALID && types.is_enum(tt, info.key_elem) {
+		return 0, false
+	}
+	return types.size_of(tt, info.elem), true
 }
 
 // emit_simple_operand_to_reg evaluates a leaf operand (a literal or a scalar
@@ -18616,6 +18714,31 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 			return false
 		}
 		lea_r64_m64(e, dst, .RBP, disp)
+		return true
+	case .Index:
+		esize, ok := index_operand_ok(p, expr)
+		if !ok || dst == .R11 {
+			return false
+		}
+		// Index first: nothing has been emitted if it cannot be lowered.
+		if !emit_simple_operand_to_reg(p, expr.right, .R11) {
+			return false
+		}
+		bk := types.kind_of(tt, strip_distinct_mat(tt, expr.left.type))
+		disp, _ := simple_frame_local(p, expr.left)
+		if bk == .Array {
+			lea_r64_m64(e, dst, .RBP, disp)
+		} else {
+			// Pointer value, or the data pointer of a slice-like header.
+			mov_r64_m64(e, dst, .RBP, disp)
+		}
+		scale: u8 = 1
+		if esize == 2 || esize == 4 || esize == 8 {
+			scale = u8(esize)
+		} else if esize != 1 {
+			emit_scale_reg(p, .R11, esize)
+		}
+		emit_load_int_from_mem_indexed(e, types.kind_of(tt, expr.type), dst, dst, .R11, scale)
 		return true
 	case .Binary:
 		// `leaf ± literal` (see simple_operand_supported): validate fully

@@ -1232,6 +1232,54 @@ movsxd_r64_m32 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	emit_mem_op(e, 0x63, dst, base, disp, true)
 }
 
+// mov-family load from [base + index*scale] into dst, no displacement.
+// `opcode`/`opcode2` carry the load form (opcode2 != 0 for the 0F xx forms,
+// e.g. 0x0F 0xB6 is movzx m8) and `wide` sets REX.W (sign-extending forms).
+// scale must be 1, 2, 4 or 8; the index must not be rsp/r12 (SIB encodes
+// "no index" for them).
+emit_load_sib :: proc(e: ^Emitter, dst, base, index: Reg, scale: u8, opcode: u8, opcode2: u8, wide: bool) {
+	peep_kill(e, dst)
+	rex := u8(0x40)
+	if wide {
+		rex |= 0x08
+	}
+	if (u8(dst) & 0x08) != 0 {
+		rex |= 0x04
+	}
+	if (u8(index) & 0x08) != 0 {
+		rex |= 0x02
+	}
+	if (u8(base) & 0x08) != 0 {
+		rex |= 0x01
+	}
+	if rex != 0x40 {
+		append(&e.code, rex)
+	}
+	append(&e.code, opcode)
+	if opcode2 != 0 {
+		append(&e.code, opcode2)
+	}
+	base_low := u8(base) & 0x07
+	mod := u8(0x00)
+	if base_low == 5 {
+		mod = 0x40 // rbp/r13 as a base need a displacement
+	}
+	append(&e.code, mod | ((u8(dst) & 0x07) << 3) | 0x04) // rm = 100: SIB follows
+	sc: u8
+	switch scale {
+	case 2:
+		sc = 1
+	case 4:
+		sc = 2
+	case 8:
+		sc = 3
+	}
+	append(&e.code, (sc << 6) | ((u8(index) & 0x07) << 3) | base_low)
+	if mod == 0x40 {
+		append(&e.code, 0)
+	}
+}
+
 // mov word [base + disp], src16
 mov_m16_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
 	peep_mem_clobber(e, base, disp)
