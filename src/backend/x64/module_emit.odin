@@ -778,7 +778,7 @@ alloc_temp :: proc(p: ^Proc_Builder, size: int) -> int {
 			return off
 		}
 		if os.get_env("ODINC_DEBUG_FRAME", context.temp_allocator) != "" {
-			fmt.eprintfln("arena-overflow: %s size=%d top=%d frame=%d code=%d depth=%d nallocs=%d granules=%x", p.procedure.name, size, p.arena_top, p.frame_used, len(p.m.e.code), p.arena_depth, p.arena_nallocs, p.arena_granules)
+			fmt.eprintfln("arena-overflow: %s size=%d top=%d frame=%d code=%d depth=%d nallocs=%d granules=%x pins=%x,%x,%x,%x", p.procedure.name, size, p.arena_top, p.frame_used, len(p.m.e.code), p.arena_depth, p.arena_nallocs, p.arena_granules, p.m.e.arena_pins[0], p.m.e.arena_pins[1], p.m.e.arena_pins[2], p.m.e.arena_pins[3])
 		}
 		p.arena_perm_bytes += align8(size)
 	}
@@ -2296,6 +2296,12 @@ bind_label :: proc(p: ^Proc_Builder, label: int) {
 
 @(private)
 emit_jmp :: proc(p: ^Proc_Builder, label: int) {
+	if false && p.flow_unreachable && !p.labels[label].bound {
+		// The preceding code ended in an unconditional transfer and no label
+		// has been bound since: this jump is dead, so drop it (and its cache
+		// bookkeeping - an edge that never executes cannot need a repair).
+		return
+	}
 	if p.m.e.peep.enabled && p.labels[label].bound {
 		restore_label_cache(p, label)
 	}
@@ -24418,34 +24424,47 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				}
 			}
 			// A scalar switch whose case values are all plain integer
-			// literals: load the tag once into RCX and compare each case
-			// against it. Each case then costs one compare against an
-			// immediate, instead of reloading the tag for every case. The
-			// typeid tag of a type switch is a scalar too (its case values are
-			// the type ids as integer literals), and it is the heaviest user
-			// of this shape, so it is included.
-			tag_in_rcx := false
+			// literals: load the tag once and compare each case against it.
+			// Each case then costs one compare against an immediate, instead
+			// of reloading the tag for every case. The typeid tag of a type
+			// switch is a scalar too (its case values are the type ids as
+			// integer literals), and it is the heaviest user of this shape,
+			// so it is included. The tag is counted over case *values* (one
+			// case may list several), and it stays in RAX so the compares can
+			// use the accumulator forms; only a value wider than imm32 needs
+			// it parked in RCX first (`wide`).
+			tag_hoisted := false
+			tag_cmp_reg := Reg.RAX
 			scalar_tag := is_int_scalar_kind(tag_kind) || tag_kind == .Typeid
-			if scalar_tag && tag_kind != .F16 && tag_kind != .I128 && tag_kind != .U128 && len(stmt.cases) >= 3 {
+			if scalar_tag && tag_kind != .F16 && tag_kind != .I128 && tag_kind != .U128 {
 				all_lit := true
+				wide := false
+				nvalues := 0
 				for c in stmt.cases {
 					if c.is_default {
 						continue
 					}
 					for value in c.values {
+						nvalues += 1
 						if value.kind != .Int_Literal || value.int_hi != 0 {
 							all_lit = false
 							break
+						}
+						if value.int_value > 0x7fff_ffff {
+							wide = true
 						}
 					}
 					if !all_lit {
 						break
 					}
 				}
-				if all_lit {
+				if all_lit && nvalues > 0 {
 					emit_load_value_from_rbp(p, tag.type, tag_disp)
-					mov_r64_r64(e, .RCX, .RAX)
-					tag_in_rcx = true
+					tag_hoisted = true
+					if wide {
+						mov_r64_r64(e, .RCX, .RAX)
+						tag_cmp_reg = .RCX
+					}
 				}
 			}
 			for c, i in stmt.cases {
@@ -24459,15 +24478,16 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 						emit_union_case_compare(p, tag_disp, tag.type, value, body_labels[i])
 						continue
 					}
-					if tag_in_rcx {
-						// The tag sits in RCX; compare the case constant
-						// against it. A constant that fits the sign-extended
-						// imm32 form is compared as an immediate (the encoder
-						// picks the 1-byte imm form when it fits); anything
-						// wider materializes in RAX first (a literal only
-						// writes RAX).
+					if tag_hoisted {
+						// The tag sits in tag_cmp_reg; compare the case
+						// constant against it. A constant that fits the
+						// sign-extended imm32 form is compared as an
+						// immediate (the encoder picks the 1-byte imm form
+						// when it fits); anything wider materializes in RAX
+						// first (a literal only writes RAX, and the tag was
+						// parked in RCX for this case).
 						if value.int_hi == 0 && value.int_value <= 0x7fff_ffff {
-							cmp_r64_imm32(e, .RCX, u32(value.int_value))
+							cmp_r64_imm32(e, tag_cmp_reg, u32(value.int_value))
 						} else {
 							if value.int_value == 0 {
 								xor_r32_r32(e, .RAX, .RAX)
@@ -24476,7 +24496,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 							} else {
 								mov_r64_imm64(e, .RAX, value.int_value)
 							}
-							cmp_r64_r64(e, .RCX, .RAX)
+							cmp_r64_r64(e, tag_cmp_reg, .RAX)
 						}
 						emit_jcc(p, .E, body_labels[i])
 						continue
@@ -25210,6 +25230,96 @@ local_align_of :: proc(tt: ^types.Table, local: checked.Local) -> int {
 	return alignment
 }
 
+// DISP8_FRAME_REACH is how far below rbp a one-byte displacement reaches:
+// [rbp - off] is disp8 for off in 0..128.
+DISP8_FRAME_REACH :: 128
+
+// count_local_expr adds one to each local's use count for every `.Local`
+// reference in `e`. The count is static (per occurrence in the checked body),
+// which is exactly what a frame layout wants: every occurrence costs the same
+// number of displacement bytes, loop frequency does not change that.
+@(private)
+count_local_expr :: proc(e: ^checked.Expr, counts: []int) {
+	if e == nil {
+		return
+	}
+	if e.kind == .Local && e.local >= 0 && e.local < len(counts) {
+		counts[e.local] += 1
+	}
+	count_local_expr(e.left, counts)
+	count_local_expr(e.right, counts)
+	count_local_expr(e.low, counts)
+	count_local_expr(e.high, counts)
+	for a in e.args {
+		count_local_expr(a, counts)
+	}
+}
+
+@(private)
+count_local_stmt :: proc(s: ^checked.Stmt, counts: []int) {
+	if s == nil {
+		return
+	}
+	count_local_expr(s.lhs, counts)
+	for l in s.lhs_list {
+		count_local_expr(l, counts)
+	}
+	count_local_expr(s.expr, counts)
+	for x in s.exprs {
+		count_local_expr(x, counts)
+	}
+	count_local_expr(s.cond, counts)
+	count_local_expr(s.switch_base, counts)
+	count_local_stmt(s.init, counts)
+	count_local_stmt(s.post, counts)
+	for b in s.body {
+		count_local_stmt(b, counts)
+	}
+	for b in s.else_body {
+		count_local_stmt(b, counts)
+	}
+	for c in s.cases {
+		for v in c.values {
+			count_local_expr(v, counts)
+		}
+		for b in c.body {
+			count_local_stmt(b, counts)
+		}
+	}
+}
+
+// local_layout_order returns local indices by descending use count (ties in
+// declaration order): slots nearest rbp are the only ones a disp8 can reach,
+// so the hottest locals must own that 128-byte budget. A slot only *gets* that
+// budget if it fits inside the window (a hot 16 KB array would otherwise
+// consume the near slots while every access to it stays disp32), so the order
+// is: fitting locals by count first, then the rest.
+@(private)
+local_layout_order :: proc(pd: ^checked.Procedure) -> []int {
+	n := len(pd.locals)
+	order := make([]int, n)
+	counts := make([]int, n)
+	defer delete(counts)
+	for i in 0 ..< n {
+		order[i] = i
+	}
+	for s in pd.stmts {
+		count_local_stmt(s, counts)
+	}
+	// Insertion sort: n is small (locals per procedure) and the order must be
+	// stable so equal-count locals keep declaration order.
+	for a in 1 ..< n {
+		v := order[a]
+		b := a
+		for b > 0 && counts[order[b - 1]] < counts[v] {
+			order[b] = order[b - 1]
+			b -= 1
+		}
+		order[b] = v
+	}
+	return order
+}
+
 @(private)
 emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^checked.Procedure) {
 	offsets[index] = len(m.e.code)
@@ -25253,23 +25363,43 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	} else if arena_enabled {
 		frame_used = 8
 	}
-	for &local, i in pd.locals {
-		alignment := local_align_of(&m.program.types, local)
-		if alignment < 8 {
-			alignment = 8
+	layout_order := local_layout_order(pd)
+	defer delete(layout_order)
+	// Two passes: the first fills the disp8 window (the only 128 bytes of the
+	// frame a short displacement can reach) with the hottest slots that fit
+	// entirely inside it, the second places everything else. A slot whose end
+	// lies past the window gains nothing from being near rbp, however hot it
+	// is.
+	placed := make([]bool, len(pd.locals))
+	defer delete(placed)
+	for pass in 0 ..< 2 {
+		for li in layout_order {
+			if placed[li] {
+				continue
+			}
+			local := pd.locals[li]
+			alignment := local_align_of(&m.program.types, local)
+			if alignment < 8 {
+				alignment = 8
+			}
+			alloc_size := align8(types.size_of(&m.program.types, local.type))
+			if alloc_size < 8 {
+				alloc_size = 8
+			}
+			// A local is addressed at the top of its slot (rbp - offset), so
+			// the slot's end must be aligned, not its start.
+			start := align_up_int(frame_used, alignment)
+			end := start + alloc_size
+			if pass == 0 && end > DISP8_FRAME_REACH {
+				continue
+			}
+			frame_used = end
+			if alignment > 8 {
+				frame_used = align_up_int(frame_used, alignment)
+			}
+			local_offsets[li] = frame_used
+			placed[li] = true
 		}
-		alloc_size := align8(types.size_of(&m.program.types, local.type))
-		if alloc_size < 8 {
-			alloc_size = 8
-		}
-		// A local is addressed at the top of its slot (rbp - offset), so the
-		// slot's end must be aligned, not its start.
-		start := align_up_int(frame_used, alignment)
-		frame_used = start + alloc_size
-		if alignment > 8 {
-			frame_used = align_up_int(frame_used, alignment)
-		}
-		local_offsets[i] = frame_used
 	}
 
 	// Large aggregate returns use a hidden result pointer in rdi, saved in a
@@ -25567,9 +25697,11 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		pb.m.e.arena_top = i32(pb.arena_top)
 		pb.m.e.arena_pins = {}
 	}
+	pb.m.e.dbg_count = m.dbg_sizes
 	for stmt in pd.stmts {
 		emit_stmt(&pb, stmt)
 	}
+	pb.m.e.dbg_count = false
 
 	if len(pd.returns) == 0 {
 		emit_and_pop_defers(&pb, 0)
@@ -28083,7 +28215,11 @@ debug_report_sizes :: proc(m: ^Module_Builder) {
 		proc_total += s.bytes
 	}
 	helpers := text - m.dbg_entry_bytes - m.dbg_bounds_code - m.dbg_ti_code - proc_total
-	fmt.eprintfln("emit sizes: text=%d rodata=%d data=%d addr_folds=%d cache_hits=%d cache_restores=%d", text, rodata, data, m.e.peep.dbg_folds, m.e.peep.dbg_cache_hits, m.e.peep.dbg_cache_restores)
+	fmt.eprintfln("emit sizes: text=%d rodata=%d data=%d addr_folds=%d cache_hits=%d cache_restores=%d store_redundant=%d", text, rodata, data, m.e.peep.dbg_folds, m.e.peep.dbg_cache_hits, m.e.peep.dbg_cache_restores, m.e.peep.dbg_store_redundant)
+	fmt.eprintfln("emit sizes: frame-mem local=%d arena=%d perm=%d disp8=%d disp32=%d operand-bytes=%d",
+		m.e.dbg_mem_local, m.e.dbg_mem_arena, m.e.dbg_mem_perm, m.e.dbg_mem_disp8, m.e.dbg_mem_disp32, m.e.dbg_mem_bytes)
+	fmt.eprintln("emit sizes: perm-access buckets (256B above arena window):", m.e.dbg_perm_buckets)
+	fmt.eprintln("emit sizes: local-access buckets (128B below rbp):", m.e.dbg_local_buckets)
 	fmt.eprintfln("emit sizes: text: entry=%d procs=%d (%d proc(s)) helpers=%d bounds-helper=%d type-info=%d",
 		m.dbg_entry_bytes, proc_total, len(m.dbg_proc_sizes), helpers, m.dbg_bounds_code, m.dbg_ti_code)
 	lazy_data := len(m.data) - m.ti_data_start

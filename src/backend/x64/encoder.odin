@@ -101,6 +101,7 @@ Peep_State :: struct {
 	cache_next: int,
 	dbg_cache_hits: int,
 	dbg_cache_restores: int,
+	dbg_store_redundant: int,
 }
 
 // One cached frame slot. `slot` is the rbp-relative displacement the access
@@ -134,6 +135,23 @@ Emitter :: struct {
 	// was materialized (lea). The arena never recycles a slot containing one
 	// (a pointer to it may outlive the statement).
 	arena_pins: [5]u64,
+	// ODINC_DEBUG_EMIT_SIZES: frame memory operands by region (a local below
+	// the arena, a recyclable arena slot, a permanent temp above it) and by
+	// displacement width, so the remaining disp32 mass can be ranked. Only
+	// while the module asked for the attribution: the counters cost a branch
+	// and a few adds per frame operand otherwise.
+	dbg_count:      bool,
+	dbg_mem_local:  int,
+	dbg_mem_arena:  int,
+	dbg_mem_perm:   int,
+	dbg_mem_disp8:  int,
+	dbg_mem_disp32: int,
+	dbg_mem_bytes:  int,
+	// Accesses to permanent temps bucketed by distance above the arena window
+	// (256-byte buckets; the last bucket is everything further out).
+	dbg_perm_buckets: [9]int,
+	// Local accesses bucketed by distance below rbp (128-byte buckets).
+	dbg_local_buckets: [8]int,
 }
 
 // ARENA_BIAS is how far the arena base register sits above the arena's first
@@ -192,6 +210,23 @@ peep_addr_fold :: proc(e: ^Emitter, base: Reg, disp: i32, dst: Reg) -> (Reg, i32
 		return e.peep.addr_base, e.peep.addr_disp
 	}
 	return base, disp
+}
+
+// peep_addr_take consumes the address record when the immediately preceding
+// instruction was `lea reg, [base + disp]`: the lea's bytes are removed and its
+// address returned. Unlike peep_addr_fold the caller decides to use the
+// address for something other than a load into `reg` (a bulk copy's source or
+// destination), so it must itself guarantee `reg` is not read afterwards -
+// which holds inside an emitter helper that owns the scratch register.
+@(private)
+peep_addr_take :: proc(e: ^Emitter, reg: Reg) -> (base: Reg, disp: i32, ok: bool) {
+	if e.peep.enabled && e.peep.addr_valid && e.peep.addr_end == len(e.code) && e.peep.addr_reg == reg {
+		resize(&e.code, e.peep.addr_start)
+		e.peep.dbg_folds += 1
+		e.peep.addr_valid = false
+		return e.peep.addr_base, e.peep.addr_disp, true
+	}
+	return reg, 0, false
 }
 
 // peep_load_fuse fuses a load of a frame slot into `dst` with the access to the
@@ -354,6 +389,9 @@ peep_store :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg, bits: u8) {
 		for i < e.peep.cache_used {
 			ent := e.peep.cache[i]
 			if ent.slot == disp {
+				if ent.reg == src && ent.bits >= bits {
+					e.peep.dbg_store_redundant += 1
+				}
 				// The stored range starts at the entry's own slot: the entry
 				// now equals the stored value, at the store's width.
 				e.peep.cache[i].reg = src
@@ -977,6 +1015,32 @@ arena_rebase :: proc(e: ^Emitter, base: Reg, disp: i32) -> (Reg, i32) {
 // emitted when the base is rsp/r12 (low bits == 4).
 @(private)
 emit_mem_modrm :: proc(e: ^Emitter, reg: Reg, base: Reg, disp: i32) {
+	if e.dbg_count && base == .RBP {
+		off := -disp
+		if off <= e.arena_top {
+			e.dbg_mem_local += 1
+			b := int(off) / 128
+			if b < 0 {
+				b = 0
+			}
+			if b >= len(e.dbg_local_buckets) {
+				b = len(e.dbg_local_buckets) - 1
+			}
+			e.dbg_local_buckets[b] += 1
+		} else if off <= e.arena_top + ARENA_BYTES {
+			e.dbg_mem_arena += 1
+		} else {
+			e.dbg_mem_perm += 1
+			b := int(off - e.arena_top - ARENA_BYTES) / 256
+			if b < 0 {
+				b = 0
+			}
+			if b >= len(e.dbg_perm_buckets) {
+				b = len(e.dbg_perm_buckets) - 1
+			}
+			e.dbg_perm_buckets[b] += 1
+		}
+	}
 	b, d := arena_rebase(e, base, disp)
 	base_low := u8(b) & 0x07
 	mod := u8(0x00)
@@ -986,6 +1050,14 @@ emit_mem_modrm :: proc(e: ^Emitter, reg: Reg, base: Reg, disp: i32) {
 		mod = 0x40
 	} else {
 		mod = 0x80
+	}
+	if e.dbg_count && (b == .RBP || b == .R15) {
+		if mod == 0x40 {
+			e.dbg_mem_disp8 += 1
+		} else if mod == 0x80 {
+			e.dbg_mem_disp32 += 1
+		}
+		e.dbg_mem_bytes += 1 + (base_low == 4 ? 1 : 0) + (mod == 0x40 ? 1 : mod == 0x80 ? 4 : 0)
 	}
 	append(&e.code, mod | ((u8(reg) & 0x07) << 3) | base_low)
 	if base_low == 4 {
