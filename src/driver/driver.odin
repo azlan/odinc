@@ -1787,7 +1787,10 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 				inc_state.skel_hash = fp_with_flattened_loads(inc_state.skel_hash, ast_file)
 				inc_state.skel_base_hash = fp_with_flattened_loads(inc_state.skel_base_hash, ast_file)
 				copy(inc_state.body_hashes, session_entry.body_hashes)
-				changed_warm, edit_ok := incremental_apply_body_edits(inc_state, new_ast, &diags)
+				// A restored session cannot prove its stored line data matches
+				// the current text, so every position-bearing main-file
+				// procedure is re-checked (see incremental_apply_body_edits).
+				changed_warm, edit_ok := incremental_apply_body_edits(inc_state, new_ast, &diags, text, true)
 				rechecked_apd: [dynamic]int
 				defer delete(rechecked_apd)
 				if edit_ok {

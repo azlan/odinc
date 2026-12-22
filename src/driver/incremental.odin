@@ -3661,18 +3661,103 @@ incremental_reindex_dep_ranges :: proc(state: ^Incremental_State) {
 	}
 }
 
+// same_line_layout reports whether two versions of one source file have the
+// same line structure (the same newline offsets). Checked data resolved
+// against one layout - Caller_Location line/column values (assert, panic,
+// #caller_location, default arguments) and #branch_location's line table -
+// is only valid for a text with that layout: an edit that moves lines makes
+// every retained procedure embedding positions stale unless it is re-checked.
+@(private)
+same_line_layout :: proc(a, b: string) -> bool {
+	ia, ib := 0, 0
+	for {
+		na := -1
+		for i := ia; i < len(a); i += 1 {
+			if a[i] == '\n' {
+				na = i
+				break
+			}
+		}
+		nb := -1
+		for i := ib; i < len(b); i += 1 {
+			if b[i] == '\n' {
+				nb = i
+				break
+			}
+		}
+		if na != nb {
+			return false
+		}
+		if na < 0 {
+			return true
+		}
+		ia, ib = na + 1, nb + 1
+	}
+}
+
+// session_position_proc reports whether the checked procedure at index pi
+// embeds source positions in emitted data: a Caller_Location expression
+// (line and column stored at check time) or #branch_location (the file line
+// table stored on the procedure).
+@(private)
+session_position_proc :: proc(s: ^sema.Session, pi: int) -> bool {
+	if s == nil || pi < 0 || pi >= len(s.program.procs) {
+		return false
+	}
+	p := &s.program.procs[pi]
+	if len(p.branch_line_starts) > 0 {
+		return true
+	}
+	for e in p.exprs {
+		if e != nil && e.kind == .Caller_Location {
+			return true
+		}
+	}
+	return false
+}
+
+// main_file_has_position_procs reports whether any checked main-file
+// procedure embeds source positions (see session_position_proc).
+@(private)
+main_file_has_position_procs :: proc(state: ^Incremental_State) -> bool {
+	if state == nil || state.session.proc_index_of_apd == nil {
+		return false
+	}
+	for i in 0 ..< state.main_counts.procs {
+		if i >= len(state.session.proc_index_of_apd) {
+			break
+		}
+		if session_position_proc(&state.session, state.session.proc_index_of_apd[i]) {
+			return true
+		}
+	}
+	return false
+}
+
 // incremental_apply_body_edits re-checks the procedures of `new_ast` whose
 // bodies differ from the session's, applying plain body edits and, when the
 // skeleton except constant values changed, constant edits. The session's AST
-// bodies are updated in place. Returns false when the edit cannot be replayed
-// and the caller must rebuild.
-incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.File, diags: ^diag.List, text: string = "") -> (changed: []int, ok: bool) {
+// bodies are updated in place. refresh_position_procs forces a re-check of
+// every main-file procedure embedding source positions even when the text
+// layout did not visibly change (a restored session cannot prove its stored
+// line data matches the current text). Returns false when the edit cannot be
+// replayed and the caller must rebuild.
+incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.File, diags: ^diag.List, text: string = "", refresh_position_procs: bool = false) -> (changed: []int, ok: bool) {
 	if state == nil || new_ast == nil || state.session.file == nil {
 		if session_persist_debug() { fmt.eprintfln("incremental edit: missing state (state %v, ast %v, file %v)", state != nil, new_ast != nil, state != nil && state.session.file != nil) }
 		return nil, false
 	}
 	const_added := false
+	layout_changed := refresh_position_procs || (text != "" && !same_line_layout(state.main_text, text))
 	if !counts_equal(new_ast, state.main_counts) {
+		// The added/removed procedure paths splice declarations without
+		// re-checking the procedures after them: their stored positions would
+		// stay resolved against the old line layout. Refuse to serve instead
+		// of emitting stale locations.
+		if layout_changed && main_file_has_position_procs(state) {
+			if session_persist_debug() { fmt.eprintln("incremental edit: line layout changed with position-bearing procedures") }
+			return nil, false
+		}
 		if incremental_try_added_proc(state, new_ast, diags) {
 			return []int{}, true
 		}
@@ -3711,6 +3796,11 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 	state.body_hashes = new_hashes
 	inc_mem_log("hashed", state)
 	if state.added_import_planned {
+		// An added import shifts every line after it and nothing is re-checked
+		// on that path (it is a pure emission replay).
+		if layout_changed && main_file_has_position_procs(state) {
+			return nil, false
+		}
 		if !incremental_try_added_import(state, new_ast, text) {
 			return nil, false
 		}
@@ -3725,7 +3815,13 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 		if !fingerprints_equal(new_base, state.skel_base_hash) {
 			// A signature edit changes exactly one procedure declaration:
 			// rebuild its checked record and re-check it with its transitive
-			// callers when the closure is small and every doubt resolves.
+			// callers when the closure is small and every doubt resolves. The
+			// closure is not the position refresh set, so a line-moving edit
+			// with position-bearing procedures elsewhere is refused instead.
+			if layout_changed && main_file_has_position_procs(state) {
+				if session_persist_debug() { fmt.eprintln("incremental edit: signature change with position-bearing procedures") }
+				return nil, false
+			}
 			if sig_changed, sig_ok := incremental_try_signature_change(state, new_ast, diags, text, new_skel, changed_dyn[:]); sig_ok {
 				return sig_changed, true
 			}
@@ -3777,6 +3873,37 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 			}
 		}
 		resize(&changed_dyn, kept)
+	}
+	if !const_path && layout_changed {
+		// Line numbers moved: every retained main-file procedure that embeds
+		// source positions must be re-checked against the fresh parse, whose
+		// nodes are spliced in exactly like a body edit's. The constant path
+		// already re-checks every ordinary procedure.
+		for i in 0 ..< state.main_counts.procs {
+			if i >= len(state.session.proc_index_of_apd) {
+				break
+			}
+			if !session_position_proc(&state.session, state.session.proc_index_of_apd[i]) {
+				continue
+			}
+			already := false
+			for c in changed_dyn {
+				if c == i {
+					already = true
+					break
+				}
+			}
+			if already {
+				continue
+			}
+			base := &state.session.file.procs[i]
+			np := &new_ast.procs[i]
+			base.body = np.body
+			base.pos = np.pos
+			base.name_pos = np.name_pos
+			base.end_pos = np.end_pos
+			append(&changed_dyn, i)
+		}
 	}
 	if !sema.recheck_session_procs(&state.session, changed_dyn[:], diags) {
 		if session_persist_debug() { fmt.eprintln("incremental edit: recheck failed") }
@@ -4057,6 +4184,7 @@ incremental_dep_edit_procs :: proc(state: ^Incremental_State, changed: []int, ch
 			inc_debug_log("dep %s: declaration text differs", d.path)
 			return false
 		}
+		layout_changed := !same_line_layout(d.text, new_text)
 		for i in 0 ..< len(nf.procs) {
 			ai := d.proc_start + i
 			base := &state.session.file.procs[ai]
@@ -4073,7 +4201,17 @@ incremental_dep_edit_procs :: proc(state: ^Incremental_State, changed: []int, ch
 				return false
 			}
 			same := fingerprints_equal(hash_proc_body(state.session.file, ai), hash_proc_body(nf, i))
-			if !same {
+			recheck := !same
+			if !recheck && layout_changed {
+				// A line moved: a retained procedure embedding source
+				// positions must be re-checked against the fresh parse.
+				pi := -1
+				if ai < len(state.session.proc_index_of_apd) {
+					pi = state.session.proc_index_of_apd[ai]
+				}
+				recheck = session_position_proc(&state.session, pi)
+			}
+			if recheck {
 				if len(np.poly_names) > 0 || len(np.enclosing_poly_names) > 0 {
 					inc_debug_log("dep %s: generic procedure", d.path)
 					return false
@@ -4222,14 +4360,23 @@ incremental_resume_dep_edits :: proc(state: ^Incremental_State, dirty: []Session
 	}
 	for df in dirty {
 		for flag, k in df.changed {
-			if !flag {
-				continue
-			}
 			ai := -1
 			for &d, i in state.dep_files {
 				if d.path == df.path {
 					ai = d.proc_start + k
 					break
+				}
+			}
+			// A procedure whose checked tree embeds source positions is
+			// re-checked even when the entry recorded its body unchanged: the
+			// restored line data cannot be proven to match the current text.
+			if !flag {
+				pi := -1
+				if ai >= 0 && ai < len(state.session.proc_index_of_apd) {
+					pi = state.session.proc_index_of_apd[ai]
+				}
+				if !session_position_proc(&state.session, pi) {
+					continue
 				}
 			}
 			if ai < 0 || ai >= len(state.session.proc_index_of_apd) || state.session.proc_index_of_apd[ai] < 0 {
