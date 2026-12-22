@@ -44693,9 +44693,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			// the header each iteration, so a body that changes the array
 			// (directly, through a call, or through an aliasing write) is
 			// observed the way the reference compiler observes it. Dynamic
-			// arrays and #soa arrays are always read that way; other kinds
-			// only for &-loops (a plain slice loop keeps its header copy,
-			// like the reference).
+			// arrays and #soa arrays are always read that way; fixed arrays in
+			// a place are too (the reference never copies them); a slice keeps
+			// its 16-byte header copy (element writes are visible either way).
 			iter_by_addr := !iter_soa_col && !iter_soa_col_value && !iter_soa_ptr_direct
 			// A '#soa^' deref ('for v in ep^') stays indexed through the pair:
 			// '__iter_' must hold the pointer for the synthesized '__iter_^'
@@ -44709,6 +44709,14 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				ct_ib = strip_distinct_id(&c.program.types, ct_ib)
 				ck_ib := types.kind_of(&c.program.types, ct_ib)
 				iter_by_addr = ck_ib == .Dynamic
+				if !iter_by_addr && ck_ib == .Array && is_place(&c.program.types, probe_checked) {
+					// A fixed array in a place is iterated through its address,
+					// like the reference: the loop never copies the whole array
+					// into a local, and a body write is visible to later
+					// iterations. A value expression is still bound to a
+					// temporary first (see the address-of decision below).
+					iter_by_addr = true
+				}
 			}
 			// A '&' loop over a multi-leaf #soa field has no address to take:
 			// keep the collection as a value for its length and address each
