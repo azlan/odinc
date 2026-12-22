@@ -722,6 +722,19 @@ lea_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	}
 }
 
+// reload_arena_base re-establishes R15 = rbp - (arena_top + ARENA_BIAS) after
+// code that may clobber it (an asm template, an indirect call). Emitted raw:
+// going through lea_r64_m64 would let the arena rebase rewrite this very
+// access onto R15 itself, turning the reload into a no-op.
+reload_arena_base :: proc(e: ^Emitter) {
+	if e.arena_top <= 0 {
+		return
+	}
+	emit_rex_bits(e, true, true, false, false) // REX.W R=1 (dst r15)
+	append(&e.code, 0x8D, 0xBD)               // lea r15, [rbp + disp32]
+	emit_u32(e, u32(-e.arena_top - i32(ARENA_BIAS)))
+}
+
 // lea r64, [base + index*scale + disp] (SIB form). `index` must not be RSP.
 lea_r64_m64_indexed :: proc(e: ^Emitter, dst, base, index: Reg, scale: u8, disp: i32) {
 	emit_rex_bits(e, true, (u8(dst) & 0x08) != 0, (u8(index) & 0x08) != 0, (u8(base) & 0x08) != 0)

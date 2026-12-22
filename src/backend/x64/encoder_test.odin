@@ -270,6 +270,33 @@ test_lea_local :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_reload_arena_base :: proc(t: ^testing.T) {
+	e: Emitter
+	emitter_init(&e, 16)
+	defer emitter_destroy(&e)
+
+	// No arena: nothing to reload.
+	reload_arena_base(&e)
+	testing.expect_value(t, len(e.code), 0)
+
+	// With the arena active the reload targets [rbp + disp32] with the arena
+	// displacement. It must stay raw: the arena rebase would rewrite the
+	// access onto R15 itself and turn the reload into a no-op.
+	e.arena_top = 0x150
+	reload_arena_base(&e)
+	expect_code(t, e.code[:], []u8{
+		0x4C, 0x8D, 0xBD, 0x30, 0xFE, 0xFF, 0xFF, // lea r15, [rbp - 0x1D0]
+	})
+
+	// A regular arena access still rebases onto R15.
+	resize(&e.code, 0)
+	mov_r64_m64(&e, .RAX, .RBP, -0x158)
+	expect_code(t, e.code[:], []u8{
+		0x49, 0x8B, 0x47, 0x78, // mov rax, [r15 + 0x78]
+	})
+}
+
+@(test)
 test_sub_rsp_fixed :: proc(t: ^testing.T) {
 	e: Emitter
 	emitter_init(&e, 16)

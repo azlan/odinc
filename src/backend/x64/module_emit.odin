@@ -3347,7 +3347,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			// An asm template (or a call through a pointer, which may target
 			// one) can clobber any register, including R15 - the temp-arena
 			// base. Re-establish it; the address is unchanged.
-			lea_r64_m64(e, .R15, .RBP, -i32(p.arena_top + ARENA_BIAS))
+			reload_arena_base(e)
 		}
 	}
 	if total_stack > 0 {

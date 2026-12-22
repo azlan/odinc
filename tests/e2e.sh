@@ -11422,6 +11422,27 @@ main :: proc() -> int {
 	return 42
 }'
 
+# An asm template reached through a procedure value is an indirect call: it can
+# clobber R15 (the direct backend's temp-arena base) just like a direct asm
+# call, so the arena base must be re-established after it too.
+build_and_run asm_indirect_call_clobbers_arena 42 'package main
+trash :: asm() [#volatile] {
+	mov %r15, 0
+}
+mix :: #force_no_inline proc(s: u64) -> u64 {
+	a := s * 0x9e37_79b9_7f4a_7c15
+	b := a ~ (a >> 29)
+	f := trash
+	f()
+	return a ~ b
+}
+main :: proc() -> int {
+	a := u64(12345) * 0x9e37_79b9_7f4a_7c15
+	b := a ~ (a >> 29)
+	if mix(12345) != a ~ b { return 1 }
+	return 42
+}'
+
 build_and_run asm_naked_proc 42 'package main
 naked_ret :: proc "naked" () {
 	do_ret :: asm() -> ! [#volatile] { ret }
