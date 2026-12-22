@@ -1752,3 +1752,34 @@ template calls are blocked elsewhere:
 `match_pattern` also treats `Ref` nodes as shape-only (no constraint): the
 call check validates the argument against the selected specialization, which
 is what made `^Expr -> ^Node` conversions match again.
+
+### Twelfth round: attempted hooks and what remains
+
+- `map_entry` x2: the conversion-site hook was implemented as planned (only
+  when the resolved conversion would fail on argument count, so valid
+  conversions and builtin lowerings are never pre-empted). It made both calls
+  resolve, but the synthesized specialization was wrong for
+  `Object :: distinct map[string]Value`: the returns came out as
+  `^string, ^map[string]Value, bool, Allocator_Error` instead of
+  `^string, ^Value, ...`. The stored poly name order for map_entry is
+  `[T, V, K]` (the parser's collection order) and the pattern's map
+  constraint binds `V` to the whole map type, so the constraint matching for
+  distinct map types is not trustworthy yet; the hook was reverted (probe back
+  to 4, no new diagnostics).
+- `non_zero_append_elems`: the speculative argument check yields no usable
+  type for the array argument in the pruned run, so the matcher has nothing
+  to bind from (the call itself is failing earlier).
+- `Clear`: not root-caused. The two-target declaration with a `clear`-kind
+  call was not located in OLS; all `clear` lowerings return a single void
+  value, so the two-target context is elsewhere (possibly an inlined body).
+
+What remains to reach zero retry:
+1. Map-constraint matching over distinct map types (fix the poly index
+   handling evidenced above), then re-enable the conversion-site hook.
+2. Make the signature-template matcher use the array argument's resolved type
+   even when its speculative check reports an error.
+3. Root-cause the `Clear` two-target declaration (instrument `check_multi_rhs`
+   with the AST call name).
+
+State: retry count 1, 4 attempt diagnostics. Suites: sema 57/57, types 22/22,
+x64 141/141, export_diff OK.

@@ -18627,6 +18627,95 @@ resolve_type_argument_id :: proc(c: ^Checker, e: ^ast.Expr) -> (types.ID, bool) 
 	return tid, true
 }
 
+// try_pattern_call resolves a call through a stored signature template of a
+// pruned package: it infers the bounds from the argument types and then either
+// finds the stored specialization or synthesizes one for a builtin wrapper.
+// On success the consumed type arguments are dropped from the call. It never
+// guesses: every bound must be inferred and the key must be unique.
+@(private)
+try_pattern_call :: proc(c: ^Checker, e: ^ast.Expr) -> (int, bool) {
+	// Last resort: a call to a generic procedure of a pruned package
+	// whose AST is absent. Infer the bounds from the stored signature
+	// template; a builtin wrapper's missing specialization can be
+	// synthesized from it. Argument checks are speculative and their
+	// diagnostics rolled back, and every candidate template with the
+	// call's base name is tried (the runtime's first, like the
+	// base-name fallback above).
+	cands_lr: [8]string
+	n_cands_lr := 0
+	for name in c.program.types.iface_proc_templates {
+		if call_base_name(name) != call_base_name(e.name) {
+			continue
+		}
+		pos_lr := n_cands_lr
+		for i_lr in 0 ..< n_cands_lr {
+			if types.package_index_of_name(cands_lr[i_lr]) > types.package_index_of_name(name) {
+				pos_lr = i_lr
+				break
+			}
+		}
+		if n_cands_lr >= len(cands_lr) {
+			n_cands_lr = len(cands_lr) - 1
+			if pos_lr >= len(cands_lr) {
+				continue
+			}
+		}
+		for j_lr := n_cands_lr; j_lr > pos_lr; j_lr -= 1 {
+			cands_lr[j_lr] = cands_lr[j_lr - 1]
+		}
+		cands_lr[pos_lr] = name
+		n_cands_lr += 1 if n_cands_lr < len(cands_lr) else 0
+	}
+	if n_cands_lr > 0 {
+		saved_lr := len(c.diags.items)
+		args_lr := make([dynamic]^checked.Expr, 0, len(e.args))
+		ast_lr := make([dynamic]int, 0, len(e.args))
+		ok_lr := true
+		for a, ai in e.args {
+			ce := check_expr(c, a, false)
+			if ce == nil {
+				ok_lr = false
+				break
+			}
+			append(&args_lr, ce)
+			append(&ast_lr, ai)
+		}
+		resize(&c.diags.items, saved_lr)
+		{
+			consumed_lr := make([]bool, len(e.args))
+			defer delete(consumed_lr)
+			for ci_lr in 0 ..< n_cands_lr {
+				for i_lr in 0 ..< len(consumed_lr) {
+					consumed_lr[i_lr] = false
+				}
+				pi_lr, ok_pat := resolve_stored_template_call_one(c, e, args_lr[:], ast_lr[:], -1, consumed_lr, cands_lr[ci_lr])
+				if !ok_pat {
+					continue
+				}
+				filtered_lr := make([dynamic]^ast.Expr, 0, len(e.args))
+				filtered_names_lr := make([dynamic]string, 0, len(e.args))
+				for a_f, ai_f in e.args {
+					if ai_f < len(consumed_lr) && consumed_lr[ai_f] {
+						continue
+					}
+					append(&filtered_lr, a_f)
+					if ai_f < len(e.arg_names) {
+						append(&filtered_names_lr, e.arg_names[ai_f])
+					}
+				}
+				e.args = filtered_lr[:]
+				if len(e.arg_names) > 0 {
+					e.arg_names = filtered_names_lr[:]
+				}
+				return pi_lr, true
+			}
+		}
+		delete(args_lr)
+		delete(ast_lr)
+	}
+	return -1, false
+}
+
 // resolve_stored_template_call selects a stored specialization of a generic
 // procedure template from a pruned package by inferring the call's poly bounds
 // from the template's parameter pattern and rebuilding its canonical
@@ -40231,86 +40320,11 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 				}
 			}
 		}
-		if callee_index < 0 {
+		if callee_index < 0 && e.left == nil {
 			// Last resort: a call to a generic procedure of a pruned package
-			// whose AST is absent. Infer the bounds from the stored signature
-			// template; a builtin wrapper's missing specialization can be
-			// synthesized from it. Argument checks are speculative and their
-			// diagnostics rolled back, and every candidate template with the
-			// call's base name is tried (the runtime's first, like the
-			// base-name fallback above).
-			cands_lr: [8]string
-			n_cands_lr := 0
-			for name in c.program.types.iface_proc_templates {
-				if call_base_name(name) != call_base_name(e.name) {
-					continue
-				}
-				pos_lr := n_cands_lr
-				for i_lr in 0 ..< n_cands_lr {
-					if types.package_index_of_name(cands_lr[i_lr]) > types.package_index_of_name(name) {
-						pos_lr = i_lr
-						break
-					}
-				}
-				if n_cands_lr >= len(cands_lr) {
-					n_cands_lr = len(cands_lr) - 1
-					if pos_lr >= len(cands_lr) {
-						continue
-					}
-				}
-				for j_lr := n_cands_lr; j_lr > pos_lr; j_lr -= 1 {
-					cands_lr[j_lr] = cands_lr[j_lr - 1]
-				}
-				cands_lr[pos_lr] = name
-				n_cands_lr += 1 if n_cands_lr < len(cands_lr) else 0
-			}
-			if n_cands_lr > 0 {
-				saved_lr := len(c.diags.items)
-				args_lr := make([dynamic]^checked.Expr, 0, len(e.args))
-				ast_lr := make([dynamic]int, 0, len(e.args))
-				ok_lr := true
-				for a, ai in e.args {
-					ce := check_expr(c, a, false)
-					if ce == nil {
-						ok_lr = false
-						break
-					}
-					append(&args_lr, ce)
-					append(&ast_lr, ai)
-				}
-				resize(&c.diags.items, saved_lr)
-				{
-					consumed_lr := make([]bool, len(e.args))
-					defer delete(consumed_lr)
-					for ci_lr in 0 ..< n_cands_lr {
-						for i_lr in 0 ..< len(consumed_lr) {
-							consumed_lr[i_lr] = false
-						}
-						pi_lr, ok_pat := resolve_stored_template_call_one(c, e, args_lr[:], ast_lr[:], -1, consumed_lr, cands_lr[ci_lr])
-						if !ok_pat {
-							continue
-						}
-						callee_index = pi_lr
-						filtered_lr := make([dynamic]^ast.Expr, 0, len(e.args))
-						filtered_names_lr := make([dynamic]string, 0, len(e.args))
-						for a_f, ai_f in e.args {
-							if ai_f < len(consumed_lr) && consumed_lr[ai_f] {
-								continue
-							}
-							append(&filtered_lr, a_f)
-							if ai_f < len(e.arg_names) {
-								append(&filtered_names_lr, e.arg_names[ai_f])
-							}
-						}
-						e.args = filtered_lr[:]
-						if len(e.arg_names) > 0 {
-							e.arg_names = filtered_names_lr[:]
-						}
-						break
-					}
-				}
-				delete(args_lr)
-				delete(ast_lr)
+			// whose AST is absent (see try_pattern_call).
+			if pi_lr2, ok_lr2 := try_pattern_call(c, e); ok_lr2 {
+				callee_index = pi_lr2
 			}
 		}
 		if callee_index < 0 {
