@@ -22697,6 +22697,64 @@ else
 	fail=$((fail + 1))
 fi
 
+# 2b-ii. The .rodata interning table is part of the replay state: a procedure
+# re-emitted after an edit must reuse a string literal an *earlier* procedure
+# already interned, exactly like the full emission did at its position. With an
+# empty table it appended a second copy, moved every later rodata offset and the
+# replay refused (a full re-emit of the module). The replayed binary must match
+# an independent full build.
+SR_DIR="$TMP/emit_shared_rodata"
+SR_CACHE="$TMP/emit_shared_rodata_cache"
+mkdir -p "$SR_DIR"
+sr_build() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SR_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" "$@"
+}
+cat > "$SR_DIR/main.odin" <<'SR_EOF'
+package main
+
+import "core:fmt"
+
+first :: proc() {
+	fmt.println("shared-literal")
+}
+
+second :: proc(x: int) -> int {
+	fmt.println("shared-literal")
+	return x + 1
+}
+
+main :: proc() {
+	first()
+	fmt.println(second(1))
+}
+SR_EOF
+if sr_build build "$SR_DIR/main.odin" -o "$SR_DIR/prog" >"$TMP/sr1.out" 2>"$TMP/sr1.err" &&
+   [[ "$("$SR_DIR/prog")" == $'shared-literal\nshared-literal\n2' ]]; then
+	sed -i 's/return x + 1/return x + 4/' "$SR_DIR/main.odin"
+	if sr_build build -show-timings "$SR_DIR/main.odin" -o "$SR_DIR/prog" >"$TMP/sr2.out" 2>"$TMP/sr2.err" &&
+	   [[ "$("$SR_DIR/prog")" == $'shared-literal\nshared-literal\n5' ]] &&
+	   grep -q "timings: emit replay (" "$TMP/sr2.err"; then
+		mkdir -p "$SR_DIR/alt"
+		cp "$SR_DIR/main.odin" "$SR_DIR/alt/main.odin"
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SR_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$SR_DIR/alt/main.odin" -o "$SR_DIR/prog_full" >/dev/null 2>&1
+		if cmp -s "$SR_DIR/prog" "$SR_DIR/prog_full"; then
+			echo "ok   emit_replay_shared_rodata_interning"
+			pass=$((pass + 1))
+		else
+			echo "FAIL emit_replay_shared_rodata_interning: binary differs from full build" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL emit_replay_shared_rodata_interning: no replay or wrong result" >&2
+		cat "$TMP/sr2.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL emit_replay_shared_rodata_interning: initial build failed" >&2
+	cat "$TMP/sr1.err" >&2
+	fail=$((fail + 1))
+fi
+
 # 2c. Identical-code folding compacts the fixup lists; every captured
 # per-procedure span must follow its list's compaction. Two byte-identical
 # map-using procedures (folded into one) before a third one left the third

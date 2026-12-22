@@ -29,7 +29,7 @@ import elf "../../object/elf"
 EMIT_CACHE_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'E', 'C', '0', '1'}
 
 @(private)
-EMIT_CACHE_VERSION :: u16(5)
+EMIT_CACHE_VERSION :: u16(6)
 
 @(private)
 EIO_Writer :: struct {
@@ -342,6 +342,9 @@ emit_cache_export :: proc(cache: ^Emit_Cache, hashes: []Proc_Hash, names: []stri
 	est += (len(cache.bounds_fixups) + len(cache.ti_table_relocs) + len(cache.global_offsets) + len(cache.tls_offsets)) * 8
 	est += (len(cache.hasher_entries) + len(cache.equal_entries) + len(cache.map_info_entries) + len(cache.map_cell_entries)) * 16
 	est += len(cache.reach) + len(cache.reach_globals) + len(cache.needed_ti_keys) * 8 + len(cache.ti_addends) * 8
+	for e in cache.rodata_strings {
+		est += len(e.key) + 24
+	}
 	est += len(hashes) * 16
 	for i in 0 ..< len(hashes) {
 		if i < len(names) {
@@ -415,6 +418,12 @@ emit_cache_export :: proc(cache: ^Emit_Cache, hashes: []Proc_Hash, names: []stri
 	eio_pod_write(&w, cache.equal_entries)
 	eio_pod_write(&w, cache.map_info_entries)
 	eio_pod_write(&w, cache.map_cell_entries)
+	eio_u32(&w, u32(len(cache.rodata_strings)))
+	for e in cache.rodata_strings {
+		eio_int(&w, e.owner)
+		eio_int(&w, e.off)
+		eio_str(&w, e.key)
+	}
 	eio_int(&w, cache.hash_bytes_off)
 	eio_int(&w, cache.eq_bytes_off)
 	eio_int(&w, cache.hash_cstr_off)
@@ -544,6 +553,19 @@ emit_cache_import :: proc(data: []u8, cache: ^Emit_Cache, hashes: ^[]Proc_Hash, 
 	cache.equal_entries = eio_pod_read(&r, Map_Entry)
 	cache.map_info_entries = eio_pod_read(&r, Map_Entry)
 	cache.map_cell_entries = eio_pod_read(&r, Map_Entry)
+	if n_rs := eio_count(&r, 8 + 8 + 4); n_rs > 0 {
+		cache.rodata_strings = make([]Rodata_String_Entry, n_rs)
+		for i in 0 ..< n_rs {
+			cache.rodata_strings[i].owner = eio_rint(&r)
+			cache.rodata_strings[i].off = eio_rint(&r)
+			if s := eio_rstring(&r); len(s) > 0 {
+				// Copy: the cache must not depend on the blob staying alive.
+				cp := make([]u8, len(s))
+				copy(cp, s)
+				cache.rodata_strings[i].key = string(cp)
+			}
+		}
+	}
 	cache.hash_bytes_off = eio_rint(&r)
 	cache.eq_bytes_off = eio_rint(&r)
 	cache.hash_cstr_off = eio_rint(&r)

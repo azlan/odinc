@@ -2347,6 +2347,18 @@ incremental_fallback_reply :: proc(fd: i32, state: ^Incremental_State, reason: s
 	return false
 }
 
+// emit_split_note renders the emission phase split (setup / procedure loop /
+// finish / store) of a served request when ODINC_DEBUG_EMIT_SPLIT is set. It
+// travels in the reply because the daemon has no stderr.
+@(private)
+emit_split_note :: proc(stats: ^x64.Emit_Stats) -> string {
+	if !emit_split_debug() {
+		return ""
+	}
+	return fmt.aprintf("timings:   incremental emit split: setup %.1f ms, loop %.1f ms, finish %.1f ms (fold %.1f), store %.1f ms\n",
+		stats.split_setup_ms, stats.split_loop_ms, stats.split_finish_ms, stats.split_fold_ms, stats.split_store_ms)
+}
+
 // inc_debug_log appends a diagnostic line to ODINC_DEBUG_INC_LOG when set. The
 // daemon closes its stdio at spawn, so a file is the only way to see inside it.
 @(private)
@@ -4313,12 +4325,13 @@ incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed
 		if state.link_cache.verify_mismatches != link_mismatches {
 			emit_note = fmt.aprintf("%s (LINK VERIFY MISMATCH)", emit_note)
 		}
-		msg = fmt.aprintf("timings:   incremental parse %.1f ms (dependency)\ntimings:   incremental sema %.1f ms\ntimings:   incremental emit+link %.1f ms%s\ntimings:   incremental write %.1f ms\ntimings: incremental server %.1f ms\n",
+		msg = fmt.aprintf("timings:   incremental parse %.1f ms (dependency)\ntimings:   incremental sema %.1f ms\ntimings:   incremental emit+link %.1f ms%s\ntimings:   incremental write %.1f ms\ntimings: incremental server %.1f ms\n%s",
 			time.duration_milliseconds(time.tick_diff(t_start, t_parse)),
 			time.duration_milliseconds(time.tick_diff(t_parse, t_sema)),
 			time.duration_milliseconds(time.tick_diff(t_emit0, t_emit)), emit_note,
 			time.duration_milliseconds(time.tick_diff(t_emit, t_write)),
-			time.duration_milliseconds(time.tick_diff(t_start, t_end)))
+			time.duration_milliseconds(time.tick_diff(t_start, t_end)),
+			emit_split_note(&emit_stats))
 	}
 	ok := send_incremental_reply(fd, 0, msg)
 	inc_debug_log("served %s (dependency edit) in %.1f ms", src_req, time.duration_milliseconds(time.tick_diff(t_start, time.tick_now())))
@@ -4592,12 +4605,13 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		if state.link_cache.verify_mismatches != link_mismatches {
 			emit_note = fmt.aprintf("%s (LINK VERIFY MISMATCH)", emit_note)
 		}
-		msg = fmt.aprintf("timings:   incremental parse %.1f ms\ntimings:   incremental sema %.1f ms\ntimings:   incremental emit+link %.1f ms%s\ntimings:   incremental write %.1f ms\ntimings: incremental server %.1f ms\n",
+		msg = fmt.aprintf("timings:   incremental parse %.1f ms\ntimings:   incremental sema %.1f ms\ntimings:   incremental emit+link %.1f ms%s\ntimings:   incremental write %.1f ms\ntimings: incremental server %.1f ms\n%s",
 			time.duration_milliseconds(time.tick_diff(t_start, t_parse)),
 			time.duration_milliseconds(time.tick_diff(t_parse, t_sema)),
 			time.duration_milliseconds(time.tick_diff(t_emit0, t_emit)), emit_note,
 			time.duration_milliseconds(time.tick_diff(t_emit, t_write)),
-			time.duration_milliseconds(time.tick_diff(t_start, t_end)))
+			time.duration_milliseconds(time.tick_diff(t_start, t_end)),
+			emit_split_note(&emit_stats))
 	}
 	ok := send_incremental_reply(fd, 0, msg)
 	inc_debug_log("served %s in %.1f ms", src_req, time.duration_milliseconds(time.tick_diff(t_start, time.tick_now())))

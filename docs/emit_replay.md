@@ -177,7 +177,7 @@ remapped.
 
 ## 6. Format
 
-`src/backend/x64/emit_cache_io.odin`, version 5:
+`src/backend/x64/emit_cache_io.odin`, version 6:
 
 ```
 magic[8] "ODINEC01"
@@ -195,6 +195,7 @@ pod[] ti_table_relocs, pod[] map_info_fixups, pod[] map_cell_fixups,
 pod[] static_temp_fixups, pod[] deep_eq_fixups,
 int ti_data_start, pod[] ti_addends, i64 ti_table_addend, Proc_Emit_Range ti_region,
 pod[] hasher_entries, pod[] equal_entries, pod[] map_info_entries, pod[] map_cell_entries,
+(i32 owner, i32 off, u32 len, bytes key)* interned rodata strings (sorted by owner),
 int hash_bytes_off, int eq_bytes_off, int hash_cstr_off, int eq_cstr_off,
 pod[] global_offsets, pod[] tls_offsets, int tls_template_off, int tls_template_size,
 int tls_block_size, int tls_align, int tls_registry_off, int tls_lock_off, int tls_addr_off
@@ -213,9 +214,13 @@ Enabling:
 
 ```
 ODINC_CACHE=all,-emit_replay        # opt out (on by default; ODINC_NO_CACHE disables it too)
-ODINC_DEBUG_EMIT_REPLAY=1  # stderr diagnostics: entry, validation, sizes
+ODINC_DEBUG_EMIT_REPLAY=1  # stderr diagnostics: entry, validation, sizes, replay refusals
+ODINC_DEBUG_EMIT_SPLIT=1   # phase split of the last emit: setup/loop/finish(fold)/store
 ODINC_NO_INCREMENTAL=1     # bypass the daemon (cache tests and benchmarks)
 ```
+
+`ODINC_DEBUG_EMIT_SPLIT` prints one line per emit, from the driver in a fresh
+process and through the reply message when a daemon serves the request.
 
 ## 7. Measurements
 
@@ -701,3 +706,73 @@ then indexed past the compacted list (OLS: `map_info_fixups 474:475` out of
 Every span now goes through its list's compaction prefix, and
 `emit_replay_folded_fixup_spans` pins it with a program whose map-using
 procedures fold.
+
+## M8.237 (tentative) - the served-edit floor: a body edit that replayed as a full re-emit
+
+Status: implemented (format v6).
+
+### The profile
+
+An OLS (5931 procedures, 3787 reachable, 5.2 MB of text) one-procedure body
+edit served by the daemon cost ~440 ms of server time. With stage timers
+(`ODINC_DEBUG_EMIT_SPLIT`) the emission half was:
+
+| emit path | setup | procedure loop | finish (fold) | store |
+| --- | ---: | ---: | ---: | ---: |
+| partial replay, 1 changed procedure | 0.2 | 4.5 | 4.9 (0.1) | 3.0 |
+| full re-emit (what actually ran) | 0.1 | 339.6 | 30.1 (20.9) | 2.5 |
+| identity replay (no procedure changed) | - | 2.4 | - | - |
+
+The replay was not slow - it was **refused**. The changed procedure
+re-interns a string literal that an earlier procedure already owns in
+`.rodata`, the duplicate moves every later rodata offset, and the replay's
+span check (`changed procedure moved .rodata`) gives up; the fallback
+re-emits the whole module. Any OLS edit whose re-emitted body contains a
+string literal an earlier procedure already interned took that path
+(constant additions included).
+
+### Root cause and fix
+
+`rodata_string` deduplicates literal strings to one address per content,
+keyed by a table local to the emission. A replay appends the cached
+procedures' rodata spans but never rebuilt that table, so it started empty at
+every procedure: the first re-emitted body that reused an existing string
+appended a second copy.
+
+The table is now part of the replay state (format v6: the string bytes, its
+`.rodata` offset, and the index of the procedure that first interned it) and
+is rebuilt in emission order while replaying: a procedure sees the strings of
+earlier procedures, and its own only after it - exactly the state the full
+emission had at that point. A changed procedure then interns to the same
+offsets, its rodata span matches the cached one, and the replay proceeds.
+The span check stays: a changed body that genuinely adds a string still
+refuses (its span grows), and the entry is still validated procedure by
+procedure.
+
+Measured on OLS (private cache, fresh daemon per scenario, 5 rounds,
+medians of the daemon's own server time):
+
+| served edit | before ms | after ms |
+| --- | ---: | ---: |
+| body edit (one procedure) | 437.9 | **84.1** |
+| constant addition, used in a body | 466.9 | **98.7** |
+| signature edit (two procedures) | 86.5 | 87.3 (unchanged: replays in both) |
+| unused constant (pure replay) | 91.3 | 84.5 (unchanged) |
+| no-op | 69.3 | 75.8 (unchanged) |
+
+Of the remaining 84 ms: parse ~18, sema ~16, link ~21 (a fresh daemon's first
+link is not cached), replay ~13, write and client overhead the rest. The
+replay itself is no longer the floor; the dynamic link and the check are.
+In a fresh process (no daemon, replay from the on-disk entry) the same body
+edit's emission drops from ~554 ms to ~16 ms (3 interleaved rounds, medians,
+loaded machine); the rest of that build is package load, session resume and
+the session save.
+
+### Also in this round
+
+- The helper-offset tables (`hasher_entries`, `equal_entries`, hundreds of
+  entries on OLS) are scanned once per replayed procedure. They are sorted
+  once per replay and the range is found by binary search, instead of walking
+  every entry for each of the ~3800 procedures.
+- `ODINC_DEBUG_EMIT_SPLIT=1` (section 6) and refusal reasons under
+  `ODINC_DEBUG_EMIT_REPLAY=1` are the instrumentation this profile came from.

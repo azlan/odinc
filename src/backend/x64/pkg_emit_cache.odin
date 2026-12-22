@@ -1160,9 +1160,9 @@ pkg_reloc_class :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, rr: Proc_Emit_Ra
 pkg_rodata_string_at :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, off: int) -> (string, bool) {
 	if !c.rodata_by_off_ready {
 		c.rodata_by_off = make(map[int]string, len(m.rodata_strings))
-		for s, o in m.rodata_strings {
-			if _, dup := c.rodata_by_off[o]; !dup {
-				c.rodata_by_off[o] = s
+		for s, v in m.rodata_strings {
+			if _, dup := c.rodata_by_off[v.off]; !dup {
+				c.rodata_by_off[v.off] = s
 			}
 		}
 		c.rodata_by_off_ready = true
@@ -1977,9 +1977,9 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 			continue
 		}
 		if m.rodata_strings == nil {
-			m.rodata_strings = make(map[string]int)
+			m.rodata_strings = make(map[string]Rodata_String)
 		}
-		m.rodata_strings[strings.clone(str)] = lo + int(s.off)
+		m.rodata_strings[strings.clone(str)] = Rodata_String{off = lo + int(s.off), owner = m.cur_proc}
 	}
 
 	lo = len(m.data)
@@ -2257,9 +2257,9 @@ pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder,
 	// should be).
 	strs := make([dynamic]Pkg_Str, 0, 8)
 	defer delete(strs)
-	for s, o in m.rodata_strings {
-		if o >= rr.rodata.lo && o < rr.rodata.hi {
-			append(&strs, Pkg_Str{off = i64(o - rr.rodata.lo), str = s})
+	for s, v in m.rodata_strings {
+		if v.off >= rr.rodata.lo && v.off < rr.rodata.hi {
+			append(&strs, Pkg_Str{off = i64(v.off - rr.rodata.lo), str = s})
 		}
 	}
 	for a in 1 ..< len(strs) {

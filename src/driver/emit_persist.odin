@@ -128,6 +128,13 @@ emit_persist_debug :: proc() -> bool {
 	return ok && v != "" && v != "0"
 }
 
+// emit_split_debug reports whether the emission phase split (setup / procedure
+// loop / finish / store) is printed with the timings.
+emit_split_debug :: proc() -> bool {
+	v, ok := os.lookup_env("ODINC_DEBUG_EMIT_SPLIT", context.allocator)
+	return ok && v != "" && v != "0"
+}
+
 emit_persist_destroy :: proc(e: ^Emit_Persist) {
 	delete(e.hashes)
 	delete(e.names)

@@ -15,8 +15,9 @@ medians, private caches, `-show-timings`).
 | one-proc code edit, fresh process | 496 ms |
 | add/remove a plain proc, daemon | ~100 ms OLS (was a full rebuild, M8.231) |
 | add an import alias for a loaded package, daemon | ~39 ms bst, 89 ms OLS (was a full rebuild, M8.234) |
-| change a signature (small caller closure), daemon | ~27 ms hello, ~58 ms bst, ~413 ms OLS (was a full rebuild, M8.235) |
-| add a constant and use it, daemon | ~47 ms hello, ~60 ms bst, ~408 ms OLS (was a full rebuild, M8.236) |
+| change a signature (small caller closure), daemon | ~27 ms hello, ~58 ms bst, ~87 ms OLS (was a full rebuild, M8.235) |
+| add a constant and use it, daemon | ~47 ms hello, ~60 ms bst, ~99 ms OLS (was a full rebuild, M8.236; 467 before the replay fix) |
+| edit one procedure body, OLS daemon | ~84 ms (was ~438: the partial replay was refused and the module re-emitted, M8.237) |
 | cold build | ~1.1 s (was ~1.4-1.9) |
 | session import | 236 ms (was 595) |
 | link | 16 ms fresh / 2 ms daemon-patched |

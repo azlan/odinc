@@ -2091,6 +2091,10 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 	if show_timings && emit_stats.replayed {
 		fmt.eprintfln("timings: emit replay (%d replayed, %d emitted)", emit_stats.procs_replayed, emit_stats.procs_emitted)
 	}
+	if show_timings && emit_split_debug() {
+		fmt.eprintfln("timings: emit split: setup %.1f ms, loop %.1f ms, finish %.1f ms (fold %.1f), store %.1f ms",
+			emit_stats.split_setup_ms, emit_stats.split_loop_ms, emit_stats.split_finish_ms, emit_stats.split_fold_ms, emit_stats.split_store_ms)
+	}
 	defer delete(image)
 	t_wr0 := time.tick_now()
 	if !write_image_file(out_path, image) {

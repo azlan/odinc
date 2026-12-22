@@ -49,6 +49,7 @@ test_emit_cache_export_round_trip :: proc(t: ^testing.T) {
 	src.equal_entries = []Map_Entry{{key = 5, val = 200}}
 	src.map_info_entries = []Map_Entry{{key = 3, val = 300}}
 	src.map_cell_entries = []Map_Entry{{key = 5, val = 400}}
+	src.rodata_strings = []Rodata_String_Entry{{owner = 1, off = 8, key = "abc"}, {owner = 2, off = 12, key = "de"}}
 	src.hash_bytes_off = -1
 	src.eq_bytes_off = 5
 	src.hash_cstr_off = -1
@@ -94,6 +95,10 @@ test_emit_cache_export_round_trip :: proc(t: ^testing.T) {
 	testing.expect_value(t, dst.ti_fixups[0].tid, types.ID(5))
 	testing.expect_value(t, dst.hasher_entries[0].val, 100)
 	testing.expect_value(t, dst.map_cell_entries[0].val, 400)
+	testing.expect_value(t, len(dst.rodata_strings), 2)
+	testing.expect_value(t, dst.rodata_strings[0].owner, 1)
+	testing.expect_value(t, dst.rodata_strings[1].off, 12)
+	testing.expect_value(t, dst.rodata_strings[1].key, "de")
 	testing.expect_value(t, len(dst.static_temp_fixups), 1)
 	testing.expect_value(t, dst.static_temp_fixups[0].slot_off, 16)
 	testing.expect_value(t, dst.proc_ranges[0].deep_eq_fixups.hi, 1)

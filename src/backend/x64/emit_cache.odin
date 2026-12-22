@@ -7,7 +7,9 @@ import ir "../../ir"
 import "base:runtime"
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strings"
+import "core:time"
 
 // Incremental module emission. The daemon keeps the last Emitted_Module's
 // sections plus a per-procedure index of where each procedure's bytes, fixups,
@@ -156,6 +158,8 @@ emit_range :: proc(start, end: int, before, after: Emit_Lens) -> Proc_Emit_Range
 emit_one_proc :: proc(m: ^Module_Builder, offsets: []int, i: int) -> (start, end: int) {
 	program := m.program
 	pd := &program.procs[i]
+	m.cur_proc = i
+	defer m.cur_proc = -1
 	start = len(m.e.code)
 	if pd.is_foreign {
 		if is_stub_runtime_foreign(pd) {
@@ -183,6 +187,34 @@ Emit_Stats :: struct {
 	replayed:       bool,
 	procs_replayed: int,
 	procs_emitted:  int,
+	// Phase split in milliseconds, for profiling a served edit (printed under
+	// ODINC_DEBUG_EMIT_SPLIT): the replay setup (reachability probe, entry
+	// stub and helper seeding), the per-procedure replay loop, finish_module,
+	// and the cache store after a replay.
+	split_setup_ms:  f64,
+	split_loop_ms:   f64,
+	split_finish_ms: f64,
+	split_fold_ms:   f64,
+	split_store_ms:  f64,
+}
+
+// Rodata_String is one interned NUL-terminated string blob: its offset in
+// .rodata and the procedure whose emission first interned it (-1 for the entry
+// stub). A replay re-inserts them procedure by procedure so a re-emitted body
+// interns exactly like the full emission did at its position.
+Rodata_String :: struct {
+	off:   int,
+	owner: int,
+}
+
+// Rodata_String_Entry is the persisted form of one interned rodata string: the
+// blob bytes (the interning key), its .rodata offset and the owning procedure
+// index. Entries are sorted by owner so the replay can insert them in emission
+// order.
+Rodata_String_Entry :: struct {
+	owner: int,
+	off:   int,
+	key:   string,
 }
 
 // Emit_Cache owns the previous module's emitted state. It is filled by
@@ -229,6 +261,9 @@ Emit_Cache :: struct {
 	equal_entries:     []Map_Entry,
 	map_info_entries:  []Map_Entry,
 	map_cell_entries:  []Map_Entry,
+	// Interned rodata strings, sorted by owning procedure index: the replay
+	// rebuilds the interning table from them in emission order.
+	rodata_strings:    []Rodata_String_Entry,
 	hash_bytes_off:    int,
 	eq_bytes_off:      int,
 	hash_cstr_off:     int,
@@ -245,10 +280,37 @@ Emit_Cache :: struct {
 	tls_addr_off:      int,
 }
 
+// replay_refuse reports why a partial replay gave up (under
+// ODINC_DEBUG_EMIT_REPLAY) and returns the failure the caller propagates.
+@(private)
+replay_refuse :: proc(reason: string) -> (Emitted_Module, bool) {
+	if emit_persist_debug_env() {
+		fmt.eprintfln("emit replay: refused: %s", reason)
+	}
+	return {}, false
+}
+
+// seed_rodata_strings_upto inserts the cached interned rodata strings whose
+// owning procedure is <= upto into the builder's interning table, advancing
+// pos. The entries are sorted by owner and the replay walks procedures in
+// index order, so the table at each procedure matches the full emission's.
+@(private)
+seed_rodata_strings_upto :: proc(m: ^Module_Builder, entries: []Rodata_String_Entry, pos: ^int, upto: int) {
+	for pos^ < len(entries) && entries[pos^].owner <= upto {
+		e := entries[pos^]
+		if m.rodata_strings == nil {
+			m.rodata_strings = make(map[string]Rodata_String, len(entries))
+		}
+		m.rodata_strings[e.key] = Rodata_String{off = e.off, owner = e.owner}
+		pos^ += 1
+	}
+}
+
 @(private)
 emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache, changed: []int, capture: ^Emit_Capture, stats: ^Emit_Stats) -> (image: Emitted_Module, ok: bool) {
 	program := m.program
 	proc_count := len(program.procs)
+	t_replay0 := time.tick_now()
 
 	// Reachability must match the cached sets exactly: they decide the entry
 	// stub calls and which procedures have bytes in the image. Instead of
@@ -288,12 +350,12 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 		}
 		for i in 0 ..< proc_count {
 			if probe[i] != cache.reach[i] {
-				return {}, false
+				return replay_refuse("changed procedures changed procedure reachability")
 			}
 		}
 		for i in 0 ..< len(probe_g) {
 			if probe_g[i] != cache.reach_globals[i] {
-				return {}, false
+				return replay_refuse("changed procedures changed global reachability")
 			}
 		}
 		if map_needs.lookup || map_needs.set || map_needs.erase || map_needs.clear {
@@ -320,11 +382,29 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 					want_m = map_needs.clear
 				}
 				if want_m && !cache.reach[i_m] {
-					return {}, false
+					return replay_refuse("map helper needed but not reachable")
 				}
 			}
 		}
 	}
+
+	// The helper tables are scanned once per replayed procedure below; a
+	// sorted view turns each scan into a binary search (OLS has hundreds of
+	// equality helpers over thousands of procedures).
+	sorted_hasher: []Map_Entry
+	sorted_equal: []Map_Entry
+	if !cache.helpers_empty {
+		sorted_hasher = slice.clone(cache.hasher_entries)
+		slice.sort_by(sorted_hasher, proc(a, b: Map_Entry) -> bool { return a.val < b.val })
+		sorted_equal = slice.clone(cache.equal_entries)
+		slice.sort_by(sorted_equal, proc(a, b: Map_Entry) -> bool { return a.val < b.val })
+	}
+	defer delete(sorted_hasher)
+	defer delete(sorted_equal)
+	if stats != nil {
+		stats.split_setup_ms = time.duration_milliseconds(time.tick_diff(t_replay0, time.tick_now()))
+	}
+	t_loop0 := time.tick_now()
 
 	// Replay the entry stub (offset 0, so its fixups and relocations keep their
 	// absolute positions) and restore the module-level state it computed.
@@ -368,7 +448,7 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 	// is preserved and every data helper before the type-info tail keeps its
 	// offset.
 	if !cache.helpers_empty {
-		seed_helpers_in_range(m, cache, 0, cache.entry.end, 0)
+		seed_helpers_in_range(m, cache, sorted_hasher, sorted_equal, 0, cache.entry.end, 0)
 		for e in cache.map_info_entries {
 			if e.val < cache.ti_data_start { m.map_info_offsets[e.key] = e.val }
 		}
@@ -400,7 +480,15 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 	reserve(&m.bounds_fixups, len(cache.bounds_fixups))
 	reserve(&m.rodata_proc_fixups, len(cache.rodata_proc_fixups))
 	reserve(&m.deep_eq_pending, len(cache.deep_eq_fixups))
+	seed_pos: int
 	for i in 0 ..< proc_count {
+		// The interning state at this procedure's position, exactly as the
+		// full emission had it: a re-emitted body must reuse an earlier
+		// procedure's string offset, not append a second copy. Strings this
+		// procedure itself first interned become visible only after it (the
+		// full emission appended them inside its own span).
+		seed_rodata_strings_upto(m, cache.rodata_strings, &seed_pos, i - 1)
+		defer seed_rodata_strings_upto(m, cache.rodata_strings, &seed_pos, i)
 		if !m.reachable[i] {
 			continue
 		}
@@ -437,14 +525,16 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 			// forces a full emit.
 			if !rr.valid {
 				if nr.rodata.hi != nr.rodata.lo || nr.data.hi != nr.data.lo {
-					return {}, false
+					return replay_refuse("changed procedure without a cached range contributed data")
 				}
 			} else {
 				if !span_bytes_equal(m.rodata[:], nr.rodata, cache.rodata, rr.rodata) {
-					return {}, false
+					if emit_persist_debug_env() { fmt.eprintfln("emit replay: rodata new [%d,%d) old [%d,%d)", nr.rodata.lo, nr.rodata.hi, rr.rodata.lo, rr.rodata.hi) }
+					return replay_refuse("changed procedure moved .rodata")
 				}
 				if !span_bytes_equal(m.data[:], nr.data, cache.data, rr.data) {
-					return {}, false
+					if emit_persist_debug_env() { fmt.eprintfln("emit replay: data new [%d,%d) old [%d,%d)", nr.data.lo, nr.data.hi, rr.data.lo, rr.data.hi) }
+					return replay_refuse("changed procedure moved .data")
 				}
 			}
 			if capture != nil {
@@ -458,7 +548,7 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 		offsets[i] = len(m.e.code)
 		delta := offsets[i] - rr.start
 		if !cache.helpers_empty {
-			seed_helpers_in_range(m, cache, rr.start, rr.end, delta)
+			seed_helpers_in_range(m, cache, sorted_hasher, sorted_equal, rr.start, rr.end, delta)
 		}
 		append(&m.e.code, ..cache.text[rr.start:rr.end])
 		m.call_fixups = append_fixups(m.call_fixups, cache.call_fixups[rr.call_fixups.lo:rr.call_fixups.hi], delta)
@@ -466,7 +556,7 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 		for fix in cache.helper_call_fixups[rr.helper_call_fixups.lo:rr.helper_call_fixups.hi] {
 			target, target_ok := remap_replayed_target(cache, offsets, placed, changed_set, fix.callee)
 			if !target_ok {
-				return {}, false
+				return replay_refuse("helper call target inside a re-emitted procedure")
 			}
 			append(&m.helper_call_fixups, Call_Fixup{disp_offset = fix.disp_offset + delta, callee = target})
 		}
@@ -541,8 +631,13 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 	m.proc_text_end = len(m.e.code)
 	if stats != nil {
 		stats.replayed = true
+		stats.split_loop_ms = time.duration_milliseconds(time.tick_diff(t_loop0, time.tick_now()))
 	}
-	img := finish_module(m, offsets, cache, nil, capture)
+	t_fin0 := time.tick_now()
+	img := finish_module(m, offsets, cache, nil, capture, stats)
+	if stats != nil {
+		stats.split_finish_ms = time.duration_milliseconds(time.tick_diff(t_fin0, time.tick_now()))
+	}
 	if emit_persist_debug_env() {
 		fmt.eprintfln("emit replay: module text %d (changed procs %d), hashers %d, equals %d, map info %d, map cells %d, ti region [%d,%d)",
 			len(m.e.code), len(changed), len(m.hasher_offsets), len(m.equal_offsets), len(m.map_info_offsets), len(m.map_cell_offsets), m.ti_region.start, m.ti_region.end)
@@ -753,20 +848,32 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 	// procedure moves helper code or data another procedure references.
 	if cache != nil && !shared && cache_compatible(cache, program, freestanding, backend, true) {
 		if len(changed) == 0 {
-			if image, ok := emit_module_identity_replay(program, cache, shared, stats); ok {
+			t_id0 := time.tick_now()
+			image, ok := emit_module_identity_replay(program, cache, shared, stats)
+			if stats != nil {
+				stats.split_loop_ms = time.duration_milliseconds(time.tick_diff(t_id0, time.tick_now()))
+			}
+			if ok {
 				dump_sym_map(program, cache.offsets)
 				return image
 			}
 		} else {
+			if emit_persist_debug_env() {
+				fmt.eprintfln("emit replay: partial replay attempt over %d proc(s), %d changed", proc_count, len(changed))
+			}
 			capture: Emit_Capture
 			capture.proc_ranges = make([]Proc_Emit_Range, proc_count)
 			defer delete(capture.proc_ranges)
 			image, ok := emit_module_replay(&m, offsets, cache, changed, &capture, stats)
 			if ok {
+				t_st0 := time.tick_now()
 				old_alloc := context.allocator
 				context.allocator = cache_alloc
 				store_cache(cache, &m, offsets, &capture, freestanding)
 				context.allocator = old_alloc
+				if stats != nil {
+					stats.split_store_ms = time.duration_milliseconds(time.tick_diff(t_st0, time.tick_now()))
+				}
 				dump_sym_map(program, offsets)
 				return image
 			}
@@ -788,11 +895,19 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 	if stats != nil {
 		stats.replayed = false
 	}
+	t_full0 := time.tick_now()
 	emit_module_full(&m, offsets, freestanding, capture_ptr, pkg_cache)
+	if stats != nil {
+		stats.split_loop_ms = time.duration_milliseconds(time.tick_diff(t_full0, time.tick_now()))
+	}
 	if pkg_cache != nil && pkg_cache.aborted {
 		return Emitted_Module{failed = true}
 	}
-	image := finish_module(&m, offsets, nil, pkg_cache, capture_ptr)
+	t_fin0 := time.tick_now()
+	image := finish_module(&m, offsets, nil, pkg_cache, capture_ptr, stats)
+	if stats != nil {
+		stats.split_finish_ms = time.duration_milliseconds(time.tick_diff(t_fin0, time.tick_now()))
+	}
 	dump_sym_map(program, offsets)
 	if image.failed {
 		// Never cache an aborted module: a later replay would reuse it.
@@ -813,10 +928,14 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 		}
 	}
 	if cache != nil {
+		t_st0 := time.tick_now()
 		old_alloc := context.allocator
 		context.allocator = cache_alloc
 		store_cache(cache, &m, offsets, &capture, freestanding)
 		context.allocator = old_alloc
+		if stats != nil {
+			stats.split_store_ms = time.duration_milliseconds(time.tick_diff(t_st0, time.tick_now()))
+		}
 	}
 	return image
 }
@@ -914,6 +1033,26 @@ store_cache :: proc(cache: ^Emit_Cache, m: ^Module_Builder, offsets: []int, capt
 	cache.equal_entries = cache_map_entries(m.equal_offsets)
 	cache.map_info_entries = cache_map_entries(m.map_info_offsets)
 	cache.map_cell_entries = cache_map_entries(m.map_cell_offsets)
+	cache.rodata_strings = nil
+	if len(m.rodata_strings) > 0 {
+		entries := make([]Rodata_String_Entry, len(m.rodata_strings))
+		k := 0
+		for s, v in m.rodata_strings {
+			key := make([]u8, len(s))
+			copy(key, s)
+			entries[k] = Rodata_String_Entry{owner = v.owner, off = v.off, key = string(key)}
+			k += 1
+		}
+		// A map iterates in a random order: sort so the persisted bytes and
+		// the replay's insertion order are deterministic.
+		slice.sort_by(entries, proc(a, b: Rodata_String_Entry) -> bool {
+			if a.owner != b.owner {
+				return a.owner < b.owner
+			}
+			return a.key < b.key
+		})
+		cache.rodata_strings = entries
+	}
 	cache.hash_bytes_off = m.hash_bytes_off
 	cache.eq_bytes_off = m.eq_bytes_off
 	cache.hash_cstr_off = m.hash_cstr_off
@@ -959,23 +1098,36 @@ seed_text_map :: proc(dst: ^map[types.ID]int, entries: []Map_Entry, reg_lo, reg_
 // Entries outside the span are left alone: another span owns them (or they
 // are dropped because their span is re-emitted).
 @(private)
-seed_helpers_in_range :: proc(m: ^Module_Builder, cache: ^Emit_Cache, lo, hi, delta: int) {
-	seed_text_map_range(&m.hasher_offsets, cache.hasher_entries, lo, hi, delta)
-	seed_text_map_range(&m.equal_offsets, cache.equal_entries, lo, hi, delta)
+seed_helpers_in_range :: proc(m: ^Module_Builder, cache: ^Emit_Cache, hasher: []Map_Entry, equal: []Map_Entry, lo, hi, delta: int) {
+	seed_text_map_range(&m.hasher_offsets, hasher, lo, hi, delta)
+	seed_text_map_range(&m.equal_offsets, equal, lo, hi, delta)
 	seed_text_scalar_range(&m.hash_bytes_off, cache.hash_bytes_off, lo, hi, delta)
 	seed_text_scalar_range(&m.eq_bytes_off, cache.eq_bytes_off, lo, hi, delta)
 	seed_text_scalar_range(&m.hash_cstr_off, cache.hash_cstr_off, lo, hi, delta)
 	seed_text_scalar_range(&m.eq_cstr_off, cache.eq_cstr_off, lo, hi, delta)
 }
 
+// seed_text_map_range rebases the entries whose offset lies in [lo, hi).
+// entries are sorted by offset, so the range is found by binary search.
 @(private)
 seed_text_map_range :: proc(dst: ^map[types.ID]int, entries: []Map_Entry, lo, hi, delta: int) {
-	for e in entries {
-		if e.val < lo || e.val >= hi {
-			continue
-		}
-		dst^[e.key] = e.val + delta
+	for k := lower_bound_offset(entries, lo); k < len(entries) && entries[k].val < hi; k += 1 {
+		dst^[entries[k].key] = entries[k].val + delta
 	}
+}
+
+@(private)
+lower_bound_offset :: proc(entries: []Map_Entry, v: int) -> int {
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if entries[mid].val < v {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
 }
 
 @(private)

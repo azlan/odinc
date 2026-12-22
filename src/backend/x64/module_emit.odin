@@ -8,6 +8,7 @@ import types "../../types"
 import elf "../../object/elf"
 import ir "../../ir"
 import "core:os"
+import "core:time"
 
 // Direct x86-64 code generation for checked procedures. There is no MIR or SSA:
 // checked nodes emit instructions immediately. Expression temporaries and call
@@ -284,8 +285,15 @@ Module_Builder :: struct {
 	reachable_globals: []bool,
 	rodata: [dynamic]u8,
 	// Interned NUL-terminated string blobs in rodata, so equal literals share
-	// one address (the reference merges identical constants too).
-	rodata_strings: map[string]int,
+	// one address (the reference merges identical constants too). The value
+	// records the offset and the procedure whose emission first interned it
+	// (see Rodata_String): an emission replay rebuilds this table procedure by
+	// procedure so a re-emitted procedure interns exactly like the full
+	// emission did at its position.
+	rodata_strings: map[string]Rodata_String,
+	// Procedure whose body is being emitted (index into program.procs), set by
+	// emit_one_proc; -1 for the entry stub and helper code outside procedures.
+	cur_proc: int,
 	data: [dynamic]u8,
 	// Procedure addresses in @(rodata) static initializers, resolved once the
 	// procedure offsets are final (see Rodata_Proc_Fixup).
@@ -4514,11 +4522,12 @@ emit_bounds_fail_index_stub :: proc(p: ^Proc_Builder) {
 // rodata_string interns a NUL-terminated string blob in rodata and returns its
 // offset: identical literals share one address, matching the reference's
 // constant merging. Two NUL bytes are emitted so a UTF-16 terminator can share
-// the same blob.
+// the same blob. The first interning wins and records its owning procedure:
+// the offset is baked into every later reference.
 @(private)
 rodata_string :: proc(m: ^Module_Builder, bytes: []u8) -> int {
-	if off, ok := m.rodata_strings[string(bytes)]; ok {
-		return off
+	if v, ok := m.rodata_strings[string(bytes)]; ok {
+		return v.off
 	}
 	off := len(m.rodata)
 	for b in bytes {
@@ -4530,11 +4539,11 @@ rodata_string :: proc(m: ^Module_Builder, bytes: []u8) -> int {
 		m.dbg_rodata_strs += len(bytes) + 2
 	}
 	if m.rodata_strings == nil {
-		m.rodata_strings = make(map[string]int)
+		m.rodata_strings = make(map[string]Rodata_String)
 	}
 	key := make([]u8, len(bytes))
 	copy(key, bytes)
-	m.rodata_strings[string(key)] = off
+	m.rodata_strings[string(key)] = Rodata_String{off = off, owner = m.cur_proc}
 	return off
 }
 
@@ -28325,6 +28334,7 @@ module_builder_init :: proc(m: ^Module_Builder) {
 	m.ti_names = make(map[string]int)
 	m.proc_by_base = make(map[string]int)
 	m.suffix_memo = make(map[string]types.ID)
+	m.cur_proc = -1
 	m.hash_bytes_off = -1
 	m.eq_bytes_off = -1
 	m.hash_cstr_off = -1
@@ -28363,6 +28373,7 @@ module_builder_deinit :: proc(m: ^Module_Builder) {
 	delete(m.ti_table_relocs)
 	delete(m.rodata)
 	delete(m.data)
+	delete(m.rodata_strings)
 	delete(m.rodata_proc_fixups)
 	delete(m.tls_offsets)
 	delete(m.tls_used)
@@ -29033,8 +29044,12 @@ debug_report_sizes :: proc(m: ^Module_Builder) {
 // patch resolves through the folded offsets; `capture` records the folded
 // ranges for the emission caches.
 @(private)
-finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = nil, pkg_cache: ^Pkg_Emit_Cache = nil, capture: ^Emit_Capture = nil) -> Emitted_Module {
+finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = nil, pkg_cache: ^Pkg_Emit_Cache = nil, capture: ^Emit_Capture = nil, stats: ^Emit_Stats = nil) -> Emitted_Module {
+	t_fold0 := time.tick_now()
 	fold_module(m, offsets, capture)
+	if stats != nil {
+		stats.split_fold_ms = time.duration_milliseconds(time.tick_diff(t_fold0, time.tick_now()))
+	}
 	// Closure proof on the patched references: text offset 0 is the entry
 	// stub, so a call target with offset 0 was never placed. Patching it
 	// would silently call the entry; fail the module instead and let the
