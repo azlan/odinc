@@ -535,10 +535,17 @@ local_field_disp :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (disp: i32, o
 // field offsets add up - but the root must be a pointer local.
 @(private)
 local_ptr_field_disp :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (base: i32, off: i32, ok: bool) {
+	tt := &p.m.program.types
 	total: i32
 	cur := expr
 	for cur != nil && cur.kind == .Field {
 		if cur.bit_width != 0 || cur.is_soa_column || cur.left == nil {
+			return 0, 0, false
+		}
+		// A chain segment through another Field is offset arithmetic on its
+		// value only when that value is a struct; a pointer field's value is
+		// the pointee address, so the total-offset shortcut would be wrong.
+		if cur.left.kind == .Field && types.kind_of(tt, strip_distinct_mat(tt, cur.left.type)) != .Struct {
 			return 0, 0, false
 		}
 		total += i32(cur.field_offset)
@@ -547,7 +554,7 @@ local_ptr_field_disp :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (base: i3
 	if cur == nil || cur.kind != .Local {
 		return 0, 0, false
 	}
-	if types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, cur.type)) != .Pointer {
+	if types.kind_of(tt, strip_distinct_mat(tt, cur.type)) != .Pointer {
 		return 0, 0, false
 	}
 	slot, ok2 := simple_frame_local(p, cur)
@@ -555,6 +562,80 @@ local_ptr_field_disp :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (base: i3
 		return 0, 0, false
 	}
 	return slot, total, true
+}
+
+// scalar_store_kind reports whether storing a value of `type_id` is a plain
+// scalar store (one register, no aggregate copy, bit set, 128-bit pair, F16 or
+// endian-swapped image).
+@(private)
+scalar_store_kind :: proc(p: ^Proc_Builder, type_id: types.ID) -> (kind: types.Kind, ok: bool) {
+	tt := &p.m.program.types
+	kind = types.kind_of(tt, type_id)
+	if is_aggregate_type(p, type_id) || kind == .Bit_Set || kind == .I128 || kind == .U128 || kind == .F16 {
+		return kind, false
+	}
+	if effective_endian(tt, type_id) == 2 {
+		return kind, false
+	}
+	return kind, true
+}
+
+@(private)
+scalar_store_ok :: proc(p: ^Proc_Builder, type_id: types.ID) -> bool {
+	_, ok := scalar_store_kind(p, type_id)
+	return ok
+}
+
+// field_store_direct reports whether a Field-chain store can address the field
+// as [base + total_offset]: no bit fields, no SOA column or #soa pointer in the
+// chain, and a root whose value is the base address (a local, or the deref of a
+// pointer local).
+@(private)
+field_store_direct :: proc(p: ^Proc_Builder, lhs: ^checked.Expr) -> bool {
+	tt := &p.m.program.types
+	if lhs.kind != .Field {
+		return false
+	}
+	cur := lhs
+	for cur != nil && cur.kind == .Field {
+		if cur.bit_width != 0 || cur.is_soa_column || cur.left == nil {
+			return false
+		}
+		if types.kind_of(tt, strip_distinct_mat(tt, cur.type)) == .Soa ||
+		   types.kind_of(tt, strip_distinct_mat(tt, cur.left.type)) == .Soa_Pointer {
+			return false
+		}
+		// The total offset is only the field address when the chain nests in
+		// struct values; through a pointer field the value is the pointee.
+		if cur.left.kind == .Field && types.kind_of(tt, strip_distinct_mat(tt, cur.left.type)) != .Struct {
+			return false
+		}
+		cur = cur.left
+	}
+	if cur == nil {
+		return false
+	}
+	if cur.kind == .Deref && cur.left != nil && cur.left.kind == .Local {
+		return types.kind_of(tt, strip_distinct_mat(tt, cur.left.type)) != .Soa_Pointer
+	}
+	return cur.kind == .Local
+}
+
+// store_lvalue_direct reports whether `lhs` is a scalar lvalue whose address
+// computation ends with the address in RAX and no side band the generic store
+// path handles (bit fields, SOA views, multi-assign targets).
+@(private)
+store_lvalue_direct :: proc(p: ^Proc_Builder, lhs: ^checked.Expr) -> bool {
+	if p.in_multi_assign {
+		return false
+	}
+	#partial switch lhs.kind {
+	case .Field:
+		return lhs.bit_width == 0 && !lhs.is_soa_column
+	case .Index, .Deref:
+		return true
+	}
+	return false
 }
 
 @(private)
@@ -23655,6 +23736,36 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			}
 			emit_compound_op(p, stmt.assign_op, lhs_kind_c)
 			emit_store_int_result_to_mem(p, stmt.lhs.type, .RBP, dst_c)
+		} else if stmt.assign_op == .Set && simple_operand_supported(p, stmt.expr) && store_lvalue_direct(p, stmt.lhs) && scalar_store_ok(p, stmt.lhs.type) {
+			// `lvalue = leaf`: the leaf cannot change under the address
+			// computation, so keep the address in R8 and store from RCX -
+			// no address temp round trip through the arena.
+			lhs_kind_t := types.kind_of(&p.m.program.types, stmt.lhs.type)
+			if stmt.lhs.kind == .Field && field_store_direct(p, stmt.lhs) {
+				// The field offset becomes the store displacement: no lea.
+				total_t: i32
+				cur_t := stmt.lhs
+				for cur_t.kind == .Field {
+					total_t += i32(cur_t.field_offset)
+					cur_t = cur_t.left
+				}
+				_ = emit_simple_operand_to_reg(p, stmt.expr, .RCX)
+				emit_expr(p, cur_t)
+				if is_int_scalar_kind(lhs_kind_t) {
+					emit_store_int_reg_to_mem(e, lhs_kind_t, .RAX, total_t, .RCX)
+				} else {
+					mov_m64_r64(e, .RAX, total_t, .RCX)
+				}
+			} else {
+				emit_lvalue_addr(p, stmt.lhs)
+				mov_r64_r64(e, .R8, .RAX)
+				_ = emit_simple_operand_to_reg(p, stmt.expr, .RCX)
+				if is_int_scalar_kind(lhs_kind_t) {
+					emit_store_int_reg_to_mem(e, lhs_kind_t, .R8, 0, .RCX)
+				} else {
+					mov_m64_r64(e, .R8, 0, .RCX)
+				}
+			}
 		} else if stmt.assign_op != .Set && is_int_scalar_kind(types.kind_of(&p.m.program.types, stmt.lhs.type)) && types.kind_of(&p.m.program.types, stmt.lhs.type) != .F16 && simple_operand_supported(p, stmt.expr) {
 			// `a[i] op= leaf`: the leaf cannot write the target, so the
 			// address stays in R8 across its evaluation and the old value
