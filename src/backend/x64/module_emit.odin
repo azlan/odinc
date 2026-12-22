@@ -2296,12 +2296,6 @@ bind_label :: proc(p: ^Proc_Builder, label: int) {
 
 @(private)
 emit_jmp :: proc(p: ^Proc_Builder, label: int) {
-	if false && p.flow_unreachable && !p.labels[label].bound {
-		// The preceding code ended in an unconditional transfer and no label
-		// has been bound since: this jump is dead, so drop it (and its cache
-		// bookkeeping - an edge that never executes cannot need a repair).
-		return
-	}
 	if p.m.e.peep.enabled && p.labels[label].bound {
 		restore_label_cache(p, label)
 	}
@@ -7651,8 +7645,7 @@ emit_soa_swizzle_store :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) -> bool {
 	rhs_sz := types.size_of(tt, sw.type)
 	rhs_off := alloc_temp(p, rhs_sz)
 	emit_expr(p, stmt.expr)
-	lea_r64_m64(e, .RCX, .RBP, -i32(rhs_off))
-	emit_copy_bytes(e, rhs_sz)
+	emit_copy_bytes_to(e, rhs_sz, .RBP, -i32(rhs_off))
 	base_slot, idx_slot, _ := soa_loc_prepare(p, loc)
 	for k in 0 ..< sw_count {
 		lane_i := sw_lanes[k]
@@ -8335,8 +8328,7 @@ emit_map_lookup_common :: proc(p: ^Proc_Builder, map_expr: ^checked.Expr, key_ex
 	if arg0_size < 1 { arg0_size = 32 }
 	raw_map_temp := alloc_temp(p, arg0_size)
 	mov_r64_m64(e, .RAX, .RBP, -i32(map_ptr_temp))
-	lea_r64_m64(e, .RCX, .RBP, -i32(raw_map_temp))
-	emit_copy_bytes(e, arg0_size)
+	emit_copy_bytes_to(e, arg0_size, .RBP, -i32(raw_map_temp))
 	info_temp := alloc_temp(p, 8)
 	emit_map_info_ref(p, base_map)
 	mov_m64_r64(e, .RBP, -i32(info_temp), .RAX)
@@ -8425,8 +8417,7 @@ emit_map_lookup_common :: proc(p: ^Proc_Builder, map_expr: ^checked.Expr, key_ex
 			// The insert may have allocated or rehashed: refresh the header
 			// copy the lookup reads.
 			mov_r64_m64(e, .RAX, .RBP, -i32(map_ptr_temp))
-			lea_r64_m64(e, .RCX, .RBP, -i32(raw_map_temp))
-			emit_copy_bytes(e, arg0_size)
+			emit_copy_bytes_to(e, arg0_size, .RBP, -i32(raw_map_temp))
 			emit_jmp(p, lookup_l)
 		}
 		bind_label(p, ins_done)
@@ -9872,8 +9863,7 @@ emit_c_va_arg :: proc(p: ^Proc_Builder, call: ^checked.Expr) {
 		mov_r64_m64(e, .RAX, .RBP, -i32(regp_slot))
 		mov_r64_m64(e, .RCX, .RBP, -i32(gpo_slot))
 		add_r64_r64(e, .RAX, .RCX)
-		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
-		emit_copy_bytes(e, copy_n)
+		emit_copy_bytes_to(e, copy_n, .RBP, -i32(temp_off))
 		mov_r64_m64(e, .RAX, .RBP, -i32(gpo_slot))
 		add_r64_imm32(e, .RAX, u32((copy_n + 7) / 8 * 8))
 		mov_m64_r64(e, .RBP, -i32(gpo_slot), .RAX)
@@ -12103,8 +12093,7 @@ snapshot_aggregate :: proc(p: ^Proc_Builder, tid: types.ID) -> int {
 	tt := &p.m.program.types
 	size := types.size_of(tt, tid)
 	off := alloc_temp_aligned(p, size, types.align_of(tt, tid))
-	lea_r64_m64(e, .RCX, .RBP, -i32(off))
-	emit_copy_bytes(e, size)
+	emit_copy_bytes_to(e, size, .RBP, -i32(off))
 	return off
 }
 
@@ -12147,8 +12136,7 @@ emit_fused_mul_add :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_expr(p, arg_fma)
 		operand_offs_fma[ai_fma] = alloc_temp(p, total_fma)
 		if is_simd_fma {
-			lea_r64_m64(e, .RCX, .RBP, -i32(operand_offs_fma[ai_fma]))
-			emit_copy_bytes(e, total_fma)
+			emit_copy_bytes_to(e, total_fma, .RBP, -i32(operand_offs_fma[ai_fma]))
 		} else if is16_fma {
 			mov_m64_r64(e, .RBP, -i32(operand_offs_fma[ai_fma]), .RAX)
 		} else if is64_fma {
@@ -12205,8 +12193,7 @@ emit_simd_round :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	lanes_r := types.info_of(tt, expr.type).array_len
 	emit_expr(p, expr.left)
 	out_off := alloc_temp(p, types.size_of(tt, expr.type))
-	lea_r64_m64(e, .RCX, .RBP, -i32(out_off))
-	emit_copy_bytes(e, types.size_of(tt, expr.type))
+	emit_copy_bytes_to(e, types.size_of(tt, expr.type), .RBP, -i32(out_off))
 	save_off := alloc_temp(p, 8)
 	for lane_r in 0 ..< lanes_r {
 		off_r := lane_r * esz_r
@@ -12331,8 +12318,7 @@ emit_simd_approx_recip :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	do_sqrt := expr.kind == .Simd_Approx_Recip_Sqrt
 	emit_expr(p, expr.left)
 	out_off := alloc_temp(p, size)
-	lea_r64_m64(e, .RCX, .RBP, -i32(out_off))
-	emit_copy_bytes(e, size)
+	emit_copy_bytes_to(e, size, .RBP, -i32(out_off))
 	for k in 0 ..< size / elem_size {
 		off := k * elem_size
 		lea_r64_m64(e, .RAX, .RBP, -i32(out_off) + i32(off))
@@ -12372,8 +12358,7 @@ emit_simd_pairwise :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	half := lanes / 2
 	emit_expr(p, expr.left)
 	l_off := alloc_temp(p, size)
-	lea_r64_m64(e, .RCX, .RBP, -i32(l_off))
-	emit_copy_bytes(e, size)
+	emit_copy_bytes_to(e, size, .RBP, -i32(l_off))
 	emit_expr(p, expr.right)
 	r_off := alloc_temp(p, size)
 	lea_r64_m64(e, .RCX, .RBP, -i32(r_off))
@@ -12433,9 +12418,8 @@ emit_simd_permute :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		src_temps[si_p] = alloc_temp(p, types.size_of(tt, src_p.type))
 		emit_expr(p, src_p)
 		mov_r64_r64(e, .R10, .RAX)
-		lea_r64_m64(e, .RCX, .RBP, -i32(src_temps[si_p]))
+		emit_copy_bytes_to(e, types.size_of(tt, src_p.type), .RBP, -i32(src_temps[si_p]))
 		mov_r64_r64(e, .RAX, .R10)
-		emit_copy_bytes(e, types.size_of(tt, src_p.type))
 	}
 	out_off := alloc_temp(p, types.size_of(tt, expr.type))
 	emit_zero_bytes_at_rbp(p, -i32(out_off), types.size_of(tt, expr.type))
@@ -14434,8 +14418,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		// Aggregate-to-aggregate conversion (e.g. distinct array/struct
 		// retag): copy the bytes into a fresh temp.
 		agg_temp := alloc_temp(p, types.size_of(tt, expr.type))
-		lea_r64_m64(e, .RCX, .RBP, -i32(agg_temp))
-		emit_copy_bytes(e, types.size_of(tt, expr.type))
+		emit_copy_bytes_to(e, types.size_of(tt, expr.type), .RBP, -i32(agg_temp))
 		lea_r64_m64(e, .RAX, .RBP, -i32(agg_temp))
 		return
 	}
@@ -14785,8 +14768,7 @@ emit_or_return_error :: proc(p: ^Proc_Builder, err_type: types.ID, err_index: in
 			mov_r64_m64(e, .RAX, .RBP, -i32(p.sret_offset))
 		} else {
 			ret_temp := alloc_temp_aligned(p, size, types.align_of(tt, ret_type))
-			lea_r64_m64(e, .RCX, .RBP, -i32(ret_temp))
-			emit_copy_bytes(e, size)
+			emit_copy_bytes_to(e, size, .RBP, -i32(ret_temp))
 			classes, words := classify_aggregate(tt, ret_type)
 			words_map, _, _ := map_aggregate_words(classes, words)
 			for w in 0 ..< words {
@@ -15468,8 +15450,7 @@ emit_soa_append :: proc(p: ^Proc_Builder, expr: ^checked.Expr, reserve_req_temp:
 			spread_id = types.INVALID
 		}
 		spread_temp = alloc_temp(p, types.size_of(tt, expr.args[0].type))
-		lea_r64_m64(e, .RCX, .RBP, -i32(spread_temp))
-		emit_copy_bytes(e, types.size_of(tt, expr.args[0].type))
+		emit_copy_bytes_to(e, types.size_of(tt, expr.args[0].type), .RBP, -i32(spread_temp))
 	} else {
 		for arg_a in expr.args {
 			emit_expr(p, arg_a)
@@ -16387,8 +16368,7 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	if is_spread {
 		emit_expr(p, expr.args[0])
 		spread_temp = alloc_temp(p, 16)
-		lea_r64_m64(e, .RCX, .RBP, -i32(spread_temp))
-		emit_copy_bytes(e, 16)
+		emit_copy_bytes_to(e, 16, .RBP, -i32(spread_temp))
 	} else {
 		for arg in expr.args {
 			emit_expr(p, arg)
@@ -19892,15 +19872,13 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_cond_branch(p, expr.left, else_label, false)
 		emit_expr(p, expr.right)
 		if is_agg {
-			lea_r64_m64(e, .RCX, .RBP, -i32(result_off))
-			emit_copy_bytes(e, types.size_of(&p.m.program.types, expr.type))
+			emit_copy_bytes_to(e, types.size_of(&p.m.program.types, expr.type), .RBP, -i32(result_off))
 		}
 		emit_jmp(p, end_label)
 		bind_label(p, else_label)
 		emit_expr(p, expr.low)
 		if is_agg {
-			lea_r64_m64(e, .RCX, .RBP, -i32(result_off))
-			emit_copy_bytes(e, types.size_of(&p.m.program.types, expr.type))
+			emit_copy_bytes_to(e, types.size_of(&p.m.program.types, expr.type), .RBP, -i32(result_off))
 		}
 		bind_label(p, end_label)
 		if is_agg {
@@ -20157,18 +20135,15 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mask_off := alloc_temp(p, mask_size)
 			emit_expr(p, expr.left)
 			mov_r64_r64(e, .RCX, .RAX)
-			lea_r64_m64(e, .RCX, .RBP, -i32(mask_off))
-			emit_copy_bytes(e, mask_size)
+			emit_copy_bytes_to(e, mask_size, .RBP, -i32(mask_off))
 			a_off := alloc_temp(p, size)
 			emit_expr(p, expr.args[0])
 			mov_r64_r64(e, .RCX, .RAX)
-			lea_r64_m64(e, .RCX, .RBP, -i32(a_off))
-			emit_copy_bytes(e, size)
+			emit_copy_bytes_to(e, size, .RBP, -i32(a_off))
 			b_off := alloc_temp(p, size)
 			emit_expr(p, expr.args[1])
 			mov_r64_r64(e, .RCX, .RAX)
-			lea_r64_m64(e, .RCX, .RBP, -i32(b_off))
-			emit_copy_bytes(e, size)
+			emit_copy_bytes_to(e, size, .RBP, -i32(b_off))
 			out_off := alloc_temp(p, size)
 			lea_r64_m64(e, .RDX, .RBP, -i32(out_off))
 			// Start from the false operand, then overwrite whole data lanes
@@ -20264,8 +20239,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					target = .Rodata,
 					addend = i64(ld_off) - 4,
 				})
-				lea_r64_m64(e, .RCX, .RBP, -i32(temp_ld))
-				emit_copy_bytes(e, len(expr.string_bytes))
+				emit_copy_bytes_to(e, len(expr.string_bytes), .RBP, -i32(temp_ld))
 				lea_r64_m64(e, .RAX, .RBP, -i32(temp_ld))
 			} else {
 				temp_ld2 := alloc_temp(p, 16)
@@ -20306,8 +20280,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			v_off := alloc_temp(p, size)
 			emit_expr(p, expr.left)
 			mov_r64_r64(e, .RCX, .RAX)
-			lea_r64_m64(e, .RCX, .RBP, -i32(v_off))
-			emit_copy_bytes(e, size)
+			emit_copy_bytes_to(e, size, .RBP, -i32(v_off))
 			idx_off := alloc_temp(p, size)
 			emit_expr(p, expr.args[0])
 			mov_r64_r64(e, .RCX, .RAX)
@@ -20334,8 +20307,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_expr(p, expr.left)
 			tmp_off := alloc_temp(p, types.size_of(tt, expr.left.type))
 			mov_r64_r64(e, .RCX, .RAX)
-			lea_r64_m64(e, .RCX, .RBP, -i32(tmp_off))
-			emit_copy_bytes(e, types.size_of(tt, expr.left.type))
+			emit_copy_bytes_to(e, types.size_of(tt, expr.left.type), .RBP, -i32(tmp_off))
 			ek := types.kind_of(tt, info.elem)
 			// Half lanes are folded as floating point too, but there is no
 			// scalar half arithmetic: every step widens to f32. Only the
@@ -20437,8 +20409,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			{
 				sk := types.kind_of(&p.m.program.types, expr.args[0].type)
 				if is_aggregate_type(p, expr.args[0].type) {
-					lea_r64_m64(e, .RCX, .RBP, -i32(src_off))
-					emit_copy_bytes(e, src_size)
+					emit_copy_bytes_to(e, src_size, .RBP, -i32(src_off))
 				} else if sk == .F32 || sk == .F64 {
 					// Typed float store: byte-swaps f32be/f64be values
 					// to memory order (the plain float store did not).
@@ -20614,8 +20585,7 @@ case .Complex_Construct:
 			tt_cj := &p.m.program.types
 			size_cj := types.size_of(tt_cj, expr.type)
 			temp_cj := alloc_temp(p, size_cj)
-			lea_r64_m64(e, .RCX, .RBP, -i32(temp_cj))
-			emit_copy_bytes(e, size_cj)
+			emit_copy_bytes_to(e, size_cj, .RBP, -i32(temp_cj))
 			emit_conj_parts(p, .RBP, -i32(temp_cj), expr.type)
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_cj))
 		case .Complement:
@@ -21720,8 +21690,7 @@ case .Complex_Construct:
 			temp_off := alloc_temp(p, size_t)
 			if src_agg {
 				emit_expr(p, expr.left)
-				lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
-				emit_copy_bytes(e, size_t)
+				emit_copy_bytes_to(e, size_t, .RBP, -i32(temp_off))
 			} else {
 				emit_expr(p, expr.left)
 				emit_store_value_at_rbp(p, expr.left.type, -i32(temp_off))
@@ -22540,8 +22509,7 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 			// these result kinds (aggregates leave their header address).
 			emit_store_value_at_rbp(p, call.type, -i32(buf_off) + i32(val_slot_mk))
 		} else {
-			lea_r64_m64(e, .RCX, .RBP, -i32(buf_off))
-			emit_copy_bytes(e, types.size_of(tt, call.type))
+			emit_copy_bytes_to(e, types.size_of(tt, call.type), .RBP, -i32(buf_off))
 		}
 		err_slot := return_slot_offset(tt, err_type_mk, &cursor)
 		emit_load_value_from_rbp(p, err_type_mk, -i32(err_temp_mk))
@@ -22714,8 +22682,7 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 	}
 	emit_load_at_rax(p, target)
 	if is_aggregate_type(p, target) {
-		lea_r64_m64(e, .RCX, .RBP, -i32(buf_off) + i32(target_slot))
-		emit_copy_bytes(e, types.size_of(tt, target))
+		emit_copy_bytes_to(e, types.size_of(tt, target), .RBP, -i32(buf_off) + i32(target_slot))
 	} else {
 		emit_store_value_at_rbp(p, target, -i32(buf_off) + i32(target_slot))
 	}
@@ -23400,8 +23367,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				p.simd_dst_hint = 0
 				p.simd_dst_used = false
 				if !used_il {
-					lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.local))
-					emit_copy_bytes(e, sz_il)
+					emit_copy_bytes_to(e, sz_il, .RBP, local_disp_of(p, stmt.local))
 				}
 			} else if is_float_kind(local_kind) {
 				emit_expr(p, stmt.expr)
@@ -23632,8 +23598,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			sw_rhs_sz_sci := types.size_of(&p.m.program.types, stmt.lhs.type)
 			sw_rhs_off_sci := alloc_temp(p, sw_rhs_sz_sci)
 			emit_expr(p, stmt.expr)
-			lea_r64_m64(e, .RCX, .RBP, -i32(sw_rhs_off_sci))
-			emit_copy_bytes(e, sw_rhs_sz_sci)
+			emit_copy_bytes_to(e, sw_rhs_sz_sci, .RBP, -i32(sw_rhs_off_sci))
 			sw_elem_sz_sci := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, stmt.lhs.type))
 			for sw_idx_sci, sw_lane_sci in stmt.lhs.indices {
 				emit_soa_col_addr(p, base_slot_sci, idx_slot_sci, soa_id_sci, sw_idx_sci)
@@ -23647,8 +23612,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			sw_rhs_sz_scp := types.size_of(&p.m.program.types, stmt.lhs.type)
 			sw_rhs_off_scp := alloc_temp(p, sw_rhs_sz_scp)
 			emit_expr(p, stmt.expr)
-			lea_r64_m64(e, .RCX, .RBP, -i32(sw_rhs_off_scp))
-			emit_copy_bytes(e, sw_rhs_sz_scp)
+			emit_copy_bytes_to(e, sw_rhs_sz_scp, .RBP, -i32(sw_rhs_off_scp))
 			sw_elem_sz_scp := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, stmt.lhs.type))
 			for sw_idx_scp, sw_lane_scp in stmt.lhs.indices {
 				emit_soa_col_addr(p, base_slot_scp, idx_slot_scp, soa_id_scp, sw_idx_scp)
@@ -23670,8 +23634,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			sw_rhs_sz := types.size_of(&p.m.program.types, stmt.lhs.type)
 			sw_rhs_off := alloc_temp(p, sw_rhs_sz)
 			emit_expr(p, stmt.expr)
-			lea_r64_m64(e, .RCX, .RBP, -i32(sw_rhs_off))
-			emit_copy_bytes(e, sw_rhs_sz)
+			emit_copy_bytes_to(e, sw_rhs_sz, .RBP, -i32(sw_rhs_off))
 			sw_elem_sz2 := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, stmt.lhs.type)))
 			if sw_soa {
 				base_slot_s3, idx_slot_s3, soa_id_s3 := emit_soa_setup(p, sw_base)
@@ -24201,8 +24164,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			if ret_kind == .String || ret_kind == .Slice || ret_kind == .Any || ret_kind == .Soa_Pointer {
 				// Snapshot the 16-byte header, run defers, then return in rax:rdx.
 				temp_off := alloc_temp(p, 16)
-				lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
-				emit_copy_bytes(e, 16)
+				emit_copy_bytes_to(e, 16, .RBP, -i32(temp_off))
 				emit_defers_above(p, 0, stmt.pos)
 				mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 				mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + 8)
@@ -24224,8 +24186,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					mov_r64_m64(e, .RAX, .RBP, -i32(p.sret_offset))
 				} else {
 					temp_off := alloc_temp_aligned(p, size, types.align_of(&p.m.program.types, p.return_type))
-					lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
-					emit_copy_bytes(e, size)
+					emit_copy_bytes_to(e, size, .RBP, -i32(temp_off))
 					emit_defers_above(p, 0, stmt.pos)
 					if ret_kind == .Simd && size > 16 {
 						// 32/64-byte vectors return in consecutive XMM
@@ -25110,8 +25071,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			if stmt.key_ref {
 				mov_m64_r64(e, .RBP, local_disp_of(p, stmt.key_local), .RAX)
 			} else {
-				lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.key_local))
-				emit_copy_bytes(e, key_size)
+				emit_copy_bytes_to(e, key_size, .RBP, local_disp_of(p, stmt.key_local))
 			}
 		}
 		if stmt.value_local >= 0 {
@@ -25119,8 +25079,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			if stmt.iter_ref {
 				mov_m64_r64(e, .RBP, local_disp_of(p, stmt.value_local), .RAX)
 			} else {
-				lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.value_local))
-				emit_copy_bytes(e, value_size)
+				emit_copy_bytes_to(e, value_size, .RBP, local_disp_of(p, stmt.value_local))
 			}
 		}
 		loop_defer_mark := len(p.defers)
