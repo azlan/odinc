@@ -15481,6 +15481,19 @@ main :: proc() {
 }
 '
 
+# A typed signed Int_Literal stores its value sign-extended; folding a float
+# conversion of it must read it as signed, not as a huge unsigned magnitude.
+build_and_run_output const_float_conversion_signed_literals 0 $'-7 -7 -7\n-7 -7 -7 -7\n-7 4.294967289e+09\n-7' 'package main
+import "core:fmt"
+main :: proc() {
+	fmt.println(f64(i32(-7)), f32(i32(-7)), f16(i32(-7)))
+	fmt.println(f64(i64(-7)), f64(i8(-7)), f64(i16(-7)), f64(i128(-7)))
+	fmt.println(f64(rune(-7)), f64(u32(4294967289)))
+	N :: i32(-7)
+	fmt.println(f64(N))
+}
+'
+
 build_and_run language_batch_regressions 42 'package main
 import "core:fmt"
 E :: enum { A = 5, B, C }

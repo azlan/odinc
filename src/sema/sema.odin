@@ -3081,7 +3081,7 @@ bitset_const_equal :: proc(tt: ^types.Table, a, b: Const_Value) -> bool {
 // run time, losing the high 64 bits.
 @(private)
 fold_const_int_conversion :: proc(c: ^Checker, arg: ^checked.Expr, target: types.ID) -> bool {
-	lo, hi, neg, ok := checked_const_int_value128(arg)
+	lo, hi, neg, ok := checked_const_int_value128(arg, &c.program.types)
 	if !ok {
 		return false
 	}
@@ -25036,26 +25036,43 @@ const128_mag_to_f64 :: proc(lo: u64, hi: u64, neg: bool) -> f64 {
 
 // Evaluate a constant integer expression as an arbitrary-precision sign plus
 // a 128-bit magnitude, so values at or beyond 2^127 keep their true sign.
+// `tt` is needed to read a typed signed literal's sign-extended two's
+// complement image as a signed value; without it such a literal is taken as a
+// non-negative magnitude.
 @(private)
-checked_const_int_value128 :: proc(expr: ^checked.Expr) -> (lo: u64, hi: u64, neg: bool, ok: bool) {
+checked_const_int_value128 :: proc(expr: ^checked.Expr, tt: ^types.Table = nil) -> (lo: u64, hi: u64, neg: bool, ok: bool) {
 	if expr == nil {
 		return 0, 0, false, false
 	}
 	#partial switch expr.kind {
 	case .Int_Literal:
+		if tt != nil && expr.type != types.INT && expr.type != types.UINT && types.is_signed_integer(tt, expr.type) {
+			// Narrow values are stored sign-extended in the low word; a wide
+			// value carries the sign in int_hi.
+			w: i128
+			if types.integer_size(tt, expr.type) >= 16 {
+				w = i128((u128(expr.int_hi) << 64) | u128(expr.int_value))
+			} else {
+				w = i128(i64(expr.int_value))
+			}
+			if w < 0 {
+				mag := u128(0) - u128(w)
+				return u64(mag), u64(mag >> 64), true, true
+			}
+		}
 		return expr.int_value, expr.int_hi, false, true
 	case .Ternary:
 		if expr.left != nil && expr.left.kind == .Bool_Literal {
 			branch_t := expr.right if expr.left.bool_value else expr.low
 			if branch_t != nil {
-				return checked_const_int_value128(branch_t)
+				return checked_const_int_value128(branch_t, tt)
 			}
 		}
 		return 0, 0, false, false
 	case .Conversion:
-		return checked_const_int_value128(expr.left)
+		return checked_const_int_value128(expr.left, tt)
 	case .Unary:
-		lv, lh, lneg, lok := checked_const_int_value128(expr.left)
+		lv, lh, lneg, lok := checked_const_int_value128(expr.left, tt)
 		if !lok {
 			return 0, 0, false, false
 		}
@@ -25077,8 +25094,8 @@ checked_const_int_value128 :: proc(expr: ^checked.Expr) -> (lo: u64, hi: u64, ne
 			return 0, 0, false, false
 		}
 	case .Binary:
-		lv, lh, lneg, lok := checked_const_int_value128(expr.left)
-		rv, rh, rneg, rok := checked_const_int_value128(expr.right)
+		lv, lh, lneg, lok := checked_const_int_value128(expr.left, tt)
+		rv, rh, rneg, rok := checked_const_int_value128(expr.right, tt)
 		if !lok || !rok {
 			return 0, 0, false, false
 		}
@@ -26837,6 +26854,9 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		}
 		if types.is_float(tt, want) {
 			fv_li := const128_mag_to_f64(expr.int_value, expr.int_hi, false)
+			if lo_li, hi_li, neg_li, ok_li := checked_const_int_value128(expr, tt); ok_li {
+				fv_li = const128_mag_to_f64(lo_li, hi_li, neg_li)
+			}
 			if expr.int_wide && expr.float_value != 0 {
 				// An untyped value beyond 128 bits: the stored low bits are
 				// exact but the magnitude is only known as a float.
@@ -26951,7 +26971,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		}
 	}
 	if is_const_int_expr(expr) && types.is_float(tt, want) {
-		if lo_cf, hi_cf, neg_cf, ok_cf := checked_const_int_value128(expr); ok_cf {
+		if lo_cf, hi_cf, neg_cf, ok_cf := checked_const_int_value128(expr, tt); ok_cf {
 			expr.kind = .Float_Literal
 			expr.type = want
 			expr.float_value = const128_mag_to_f64(lo_cf, hi_cf, neg_cf)
@@ -31294,7 +31314,7 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			}
 		}
 		if types.is_float(&c.program.types, left.type) && is_const_int_expr(right) {
-			if lo_bi, hi_bi, neg_bi, ok_bi := checked_const_int_value128(right); ok_bi {
+			if lo_bi, hi_bi, neg_bi, ok_bi := checked_const_int_value128(right, &c.program.types); ok_bi {
 				fv_bi := const128_mag_to_f64(lo_bi, hi_bi, neg_bi)
 				if right.kind == .Int_Literal && right.int_wide && right.float_value != 0 {
 					fv_bi = right.float_value
@@ -31307,7 +31327,7 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 				right.args = nil
 			}
 		} else if types.is_float(&c.program.types, right.type) && is_const_int_expr(left) {
-			if lo_bi2, hi_bi2, neg_bi2, ok_bi2 := checked_const_int_value128(left); ok_bi2 {
+			if lo_bi2, hi_bi2, neg_bi2, ok_bi2 := checked_const_int_value128(left, &c.program.types); ok_bi2 {
 				fv_bi2 := const128_mag_to_f64(lo_bi2, hi_bi2, neg_bi2)
 				if left.kind == .Int_Literal && left.int_wide && left.float_value != 0 {
 					fv_bi2 = left.float_value
@@ -40248,7 +40268,7 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 					return arg
 				}
 				if types.is_float(&c.program.types, target_type) && is_const_int_expr(arg) {
-					if lo_cv, hi_cv, neg_cv, ok_cv := checked_const_int_value128(arg); ok_cv {
+					if lo_cv, hi_cv, neg_cv, ok_cv := checked_const_int_value128(arg, &c.program.types); ok_cv {
 						arg.kind = .Float_Literal
 						arg.type = target_type
 						arg.float_value = const128_mag_to_f64(lo_cv, hi_cv, neg_cv)
