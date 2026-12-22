@@ -464,6 +464,52 @@ local_disp_of :: proc(p: ^Proc_Builder, local: int) -> i32 {
 	return -i32(p.local_offsets[local])
 }
 
+// simple_frame_local returns the frame displacement of a local stored in
+// place: not a reference, static or by-pointer local (whose slot holds an
+// address instead of the value). Leaf operands and header loads use it to
+// address the slot directly instead of materializing its address first.
+@(private)
+simple_frame_local :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (disp: i32, ok: bool) {
+	if expr == nil || expr.kind != .Local {
+		return 0, false
+	}
+	if expr.local < 0 || expr.local >= len(p.procedure.locals) {
+		return 0, false
+	}
+	loc := p.procedure.locals[expr.local]
+	if loc.is_ref || loc.is_static || loc.is_soa_for_ref || loc.by_ptr {
+		return 0, false
+	}
+	return local_disp_of(p, expr.local), true
+}
+
+// local_field_disp sums the constant field offsets of a Field chain rooted at
+// a plain frame local. Fails for anything with runtime offset semantics
+// (unions, #soa columns) or a bit field.
+@(private)
+local_field_disp :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (disp: i32, ok: bool) {
+	total: i32
+	cur := expr
+	for cur != nil && cur.kind == .Field {
+		if cur.bit_width != 0 || cur.is_soa_column || cur.left == nil {
+			return 0, false
+		}
+		if types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, cur.left.type)) != .Struct {
+			return 0, false
+		}
+		total += i32(cur.field_offset)
+		cur = cur.left
+	}
+	if cur == nil || cur.kind != .Local {
+		return 0, false
+	}
+	base, ok2 := simple_frame_local(p, cur)
+	if !ok2 {
+		return 0, false
+	}
+	return base + total, true
+}
+
 @(private)
 align8 :: proc(n: int) -> int {
 	return ((n + 7) / 8) * 8
@@ -750,6 +796,22 @@ emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
 	emit_normalize_reg(e, kind, .RAX)
 }
 
+// mask_keeps_canonical reports whether `x & mask` (mask is the unsigned
+// 64-bit mask) is already in the canonical register form of `kind`: the
+// result is at most mask, so it is canonical when mask fits in the kind's
+// value range without touching its sign bit.
+@(private)
+mask_keeps_canonical :: proc(kind: types.Kind, mask: u64) -> bool {
+	sz := int_scalar_size(kind)
+	if sz >= 8 {
+		return true
+	}
+	if is_signed_int_kind(kind) {
+		return mask <= (u64(1) << uint(8 * sz - 1)) - 1
+	}
+	return mask <= (u64(1) << uint(8 * sz)) - 1
+}
+
 // emit_shift_checked emits a variable-count shift of RAX by CL with the
 // official semantics: a count >= the operand's bit width yields 0 (or the
 // sign fill for a signed right shift). x86 masks the count to 5/6 bits, so
@@ -909,13 +971,10 @@ emit_endian_mem_swap :: proc(p: ^Proc_Builder, type_id: types.ID) {
 	}
 	e := &p.m.e
 	sz := types.size_of(&p.m.program.types, type_id)
-	push_r64(e, .RCX)
 	if sz == 16 {
 		bswap_r64(e, .RAX)
 		bswap_r64(e, .RDX)
-		mov_r64_r64(e, .R10, .RAX)
-		mov_r64_r64(e, .RAX, .RDX)
-		mov_r64_r64(e, .RDX, .R10)
+		xchg_r64_r64(e, .RAX, .RDX)
 	} else {
 		if sz < 8 {
 			mask_val := u64((u64(1) << uint(8 * sz)) - 1)
@@ -928,17 +987,15 @@ emit_endian_mem_swap :: proc(p: ^Proc_Builder, type_id: types.ID) {
 		}
 		bswap_r64(e, .RAX)
 		if sz < 8 {
-			mov_r64_imm64(e, .RCX, u64(64 - 8 * sz))
-			shr_r64_cl(e, .RAX)
+			// Shift counts are compile-time constants: immediate shifts
+			// need no CL and clobber no live register.
+			shr_r64_imm8(e, .RAX, u8(64 - 8 * sz))
 			if types.is_signed_integer(&p.m.program.types, type_id) {
-				mov_r64_imm64(e, .RCX, u64(64 - 8 * sz))
-				shl_r64_cl(e, .RAX)
-				mov_r64_imm64(e, .RCX, u64(64 - 8 * sz))
-				sar_r64_cl(e, .RAX)
+				shl_r64_imm8(e, .RAX, u8(64 - 8 * sz))
+				sar_r64_imm8(e, .RAX, u8(64 - 8 * sz))
 			}
 		}
 	}
-	pop_r64(e, .RCX)
 }
 
 // Big-endian element size of a bit set's backing layout, in bytes: the
@@ -6070,9 +6127,19 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_soa_gather(p, expr)
 			return
 		}
-		emit_expr(p, expr.left)
 		slice_like := base_kind == .Slice || base_kind == .String || base_kind == .Dynamic
 		fixed_cap := base_kind == .Dynamic && types.info_of(&p.m.program.types, arr_type).is_fixed_cap
+		hdr_disp: i32 = 0
+		hdr_direct := false
+		if slice_like && !fixed_cap {
+			if disp, ok := simple_frame_local(p, expr.left); ok {
+				hdr_disp = disp
+				hdr_direct = true
+			}
+		}
+		if !hdr_direct {
+			emit_expr(p, expr.left)
+		}
 		// M8.187: a leaf index (literal or scalar local) is evaluated straight
 		// into RDX, so the base pointer and length stay in RAX/RCX instead of
 		// round-tripping through the machine stack.
@@ -6082,8 +6149,14 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			push_rax(p)
 			push_reg(p, .RCX)
 		} else if slice_like {
-			mov_r64_m64(e, .RCX, .RAX, 8) // length
-			mov_r64_m64(e, .RAX, .RAX, 0) // data pointer
+			if hdr_direct {
+				// {ptr, len} of a local slice header: two direct frame loads.
+				mov_r64_m64(e, .RCX, .RBP, hdr_disp + 8) // length
+				mov_r64_m64(e, .RAX, .RBP, hdr_disp)     // data pointer
+			} else {
+				mov_r64_m64(e, .RCX, .RAX, 8) // length
+				mov_r64_m64(e, .RAX, .RAX, 0) // data pointer
+			}
 			if emit_simple_operand_to_reg(p, expr.right, .RDX) {
 				fast_index = true
 			} else {
@@ -6103,10 +6176,8 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		if !fast_index {
 			emit_expr(p, expr.right) // rax = index
 		}
-		enum_min_idx: i64 = 0
 		if arr_info.key_elem != types.INVALID && types.is_enum(&p.m.program.types, arr_info.key_elem) {
 			min_idx := types.info_of(&p.m.program.types, arr_info.key_elem).enum_min_value
-			enum_min_idx = min_idx
 			if min_idx > 0 {
 				sub_r64_imm32(e, idx_reg, u32(min_idx))
 			} else if min_idx < 0 {
@@ -6129,40 +6200,26 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			// index and count together (the reference's message).
 			if !fast_index && slice_like {
 				pop_reg(p, .RCX) // length
-			} else if !slice_like {
-				mov_r32_imm32(e, .RCX, u32(arr_info.array_len))
 			}
-			// The low check is provably true for an unsigned index (always
-			// zero-extended) and for a non-negative literal (after the enum
-			// minimum adjustment).
-			idx_kind := types.kind_of(&p.m.program.types, expr.right.type)
-			skip_low := idx_kind == .U8 || idx_kind == .U16 || idx_kind == .U32 || idx_kind == .U64
-			if expr.right.kind == .Int_Literal && expr.right.int_hi == 0 {
-				if i64(expr.right.int_value) - enum_min_idx >= 0 {
-					skip_low = true
-				}
-			}
-			// Both range checks fail through one staging block: it stores
-			// index/count into the shared bounds slots and jumps to the
-			// procedure's failure stub, so the low check just jumps to it.
-			stage := new_label(p)
+			// One unsigned compare covers both range checks: a negative
+			// index is a huge unsigned value. The failure stub reports the
+			// index as staged, so its message is the same as when a separate
+			// sign check jumped there.
 			ok_high := new_label(p)
-			if !skip_low {
-				ok_low := new_label(p)
-				test_r64_r64(e, idx_reg, idx_reg)
-				emit_jcc(p, .GE, ok_low)
-				if !p.no_bounds_check {
-					emit_jmp(p, stage)
+			if !slice_like && arr_info.array_len <= 0x7fff_ffff {
+				// A fixed array's length is an immediate; the unsigned
+				// compare against it covers the negative case too.
+				cmp_r64_imm32(e, idx_reg, u32(arr_info.array_len))
+			} else {
+				if !slice_like {
+					// Only a >2^31-element fixed array gets here: the
+					// immediate compare above could not encode it.
+					mov_r64_imm64(e, .RCX, u64(arr_info.array_len))
 				}
-				bind_label(p, ok_low)
+				cmp_r64_r64(e, idx_reg, .RCX)
 			}
-			cmp_r64_r64(e, idx_reg, .RCX)
-			// With the low check skipped the index is known non-negative,
-			// so the high check is unsigned (a signed compare would pass a
-			// huge unsigned index as if it were negative).
-			emit_jcc(p, .B if skip_low else .L, ok_high)
+			emit_jcc(p, .B, ok_high)
 			if !p.no_bounds_check {
-				bind_label(p, stage)
 				emit_bounds_fail_index_reg(p, idx_reg)
 			}
 			bind_label(p, ok_high)
@@ -16995,12 +17052,14 @@ emit_binary_const_right :: proc(p: ^Proc_Builder, expr: ^checked.Expr, left_kind
 		emit_expr(p, expr.left)
 		if op == .Shl {
 			shl_r64_imm8(e, .RAX, u8(v))
+			emit_normalize_rax(e, left_kind)
 		} else if signed {
+			// Arithmetic and logical right shifts preserve the canonical
+			// representation (sign bits stay sign bits, zeros stay zeros).
 			sar_r64_imm8(e, .RAX, u8(v))
 		} else {
 			shr_r64_imm8(e, .RAX, u8(v))
 		}
-		emit_normalize_rax(e, left_kind)
 		return true
 	case .Add, .Sub, .And, .Or, .Xor, .Mul, .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 	case:
@@ -17017,6 +17076,36 @@ emit_binary_const_right :: proc(p: ^Proc_Builder, expr: ^checked.Expr, left_kind
 	if (op == .And || op == .Or || op == .Xor || op == .Mul) && is_ptr {
 		return false
 	}
+	// A whole-slot local (an 8-byte scalar) compares in place: the memory
+	// operand is the same 64-bit word the register load would read, so the
+	// load itself is elided. The immediate sign-extends, which matches a
+	// signed kind's canonical value; for unsigned kinds it only matches a
+	// non-negative immediate. Narrower kinds keep a partial slot (only a
+	// byte/half/word is stored), so a qword compare would see stale upper
+	// bytes.
+	if op == .Eq || op == .Ne || op == .Lt || op == .Le || op == .Gt || op == .Ge {
+		if int_scalar_size(left_kind) == 8 && (signed || (i64(v) >= 0 && v <= 0x7fff_ffff)) {
+			if disp, ok := simple_frame_local(p, expr.left); ok {
+				cmp_m64_imm32(e, .RBP, disp, imm)
+				cond_m: Condition
+				#partial switch op {
+				case .Eq: cond_m = .E
+				case .Ne: cond_m = .NE
+				case .Lt: cond_m = signed ? .L : .B
+				case .Le: cond_m = signed ? .LE : .BE
+				case .Gt: cond_m = signed ? .G : .A
+				case .Ge: cond_m = signed ? .GE : .AE
+				}
+				if want_flags {
+					p.pending_cc = cond_m
+					p.pending_cc_valid = true
+				} else {
+					emit_bool_from_flags(e, cond_m)
+				}
+				return true
+			}
+		}
+	}
 	emit_expr(p, expr.left)
 	#partial switch op {
 	case .Add:
@@ -17025,6 +17114,12 @@ emit_binary_const_right :: proc(p: ^Proc_Builder, expr: ^checked.Expr, left_kind
 		sub_r64_imm32(e, .RAX, imm)
 	case .And:
 		and_r64_imm32(e, .RAX, imm)
+		// The result is at most `imm`: it is already canonical when the mask
+		// cannot reach the sign bit of the kind (for signed kinds) or its
+		// width bound (unsigned).
+		if mask_keeps_canonical(left_kind, u64(imm)) {
+			return true
+		}
 	case .Or:
 		or_r64_imm32(e, .RAX, imm)
 	case .Xor:
@@ -18034,6 +18129,38 @@ simple_operand_supported :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> bool 
 			return false
 		}
 		return effective_endian(tt, expr.type) != 2
+	case .Field:
+		// Scalar field of a local struct: one direct frame load.
+		kind := types.kind_of(tt, expr.type)
+		if is_aggregate_type(p, expr.type) || kind == .Bit_Set || kind == .I128 || kind == .U128 || is_float_kind(kind) {
+			return false
+		}
+		if effective_endian(tt, expr.type) == 2 {
+			return false
+		}
+		_, ok := local_field_disp(p, expr)
+		return ok
+	case .Address_Of:
+		// &local: a pure address computation, no RAX or stack traffic.
+		if expr.left == nil || expr.left.kind != .Local {
+			return false
+		}
+		_, ok := simple_frame_local(p, expr.left)
+		return ok
+	case .Binary:
+		// `leaf ± literal`: the common index shape `i - 1`. Pointer
+		// arithmetic scales by the element size, so only integers qualify.
+		if expr.binary_op != .Add && expr.binary_op != .Sub {
+			return false
+		}
+		if !is_int_scalar_kind(types.kind_of(tt, expr.type)) {
+			return false
+		}
+		if expr.right == nil || expr.right.kind != .Int_Literal || expr.right.int_hi != 0 {
+			return false
+		}
+		_, fits := imm32_exact(expr.right.int_value)
+		return fits && simple_operand_supported(p, expr.left)
 	}
 	return false
 }
@@ -18080,6 +18207,52 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 		} else {
 			mov_r64_m64(e, dst, .RBP, disp)
 		}
+		return true
+	case .Field:
+		disp, ok := local_field_disp(p, expr)
+		if !ok {
+			return false
+		}
+		kind := types.kind_of(tt, expr.type)
+		if is_int_scalar_kind(kind) {
+			emit_load_int_from_mem_to_reg(e, kind, dst, .RBP, disp)
+		} else {
+			mov_r64_m64(e, dst, .RBP, disp)
+		}
+		return true
+	case .Address_Of:
+		disp, ok := simple_frame_local(p, expr.left)
+		if !ok {
+			return false
+		}
+		lea_r64_m64(e, dst, .RBP, disp)
+		return true
+	case .Binary:
+		// `leaf ± literal` (see simple_operand_supported): validate fully
+		// before emitting anything, since callers fall back to the generic
+		// path when this returns false.
+		if expr.binary_op != .Add && expr.binary_op != .Sub {
+			return false
+		}
+		if !is_int_scalar_kind(types.kind_of(tt, expr.type)) {
+			return false
+		}
+		if expr.right == nil || expr.right.kind != .Int_Literal || expr.right.int_hi != 0 {
+			return false
+		}
+		imm, fits := imm32_exact(expr.right.int_value)
+		if !fits {
+			return false
+		}
+		if !emit_simple_operand_to_reg(p, expr.left, dst) {
+			return false
+		}
+		if expr.binary_op == .Add {
+			add_r64_imm32(e, dst, imm)
+		} else {
+			sub_r64_imm32(e, dst, imm)
+		}
+		emit_normalize_reg(e, types.kind_of(tt, expr.type), dst)
 		return true
 	}
 	return false
@@ -18686,6 +18859,13 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_load_at_rax(p, expr.type)
 
 	case .Len:
+		if disp, ok := simple_frame_local(p, expr.left); ok {
+			len_kind := types.kind_of(&p.m.program.types, expr.left.type)
+			if len_kind == .String || len_kind == .Slice || (len_kind == .Dynamic && !types.info_of(&p.m.program.types, expr.left.type).is_fixed_cap) {
+				mov_r64_m64(e, .RAX, .RBP, disp + 8)
+				break
+			}
+		}
 		emit_expr(p, expr.left)
 		if types.kind_of(&p.m.program.types, expr.left.type) == .CString {
 			// Runtime strlen: count bytes (or u16 units for cstring16) until NUL.
@@ -20797,7 +20977,6 @@ case .Complex_Construct:
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Shr:
 				emit_shift_checked(p, left_kind, false)
-				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Not_In:
 				unreachable()
 			case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
@@ -23085,6 +23264,18 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			}
 			emit_compound_op(p, stmt.assign_op, lhs_kind_c)
 			emit_store_int_result_to_mem(p, stmt.lhs.type, .RBP, dst_c)
+		} else if stmt.assign_op != .Set && is_int_scalar_kind(types.kind_of(&p.m.program.types, stmt.lhs.type)) && types.kind_of(&p.m.program.types, stmt.lhs.type) != .F16 && simple_operand_supported(p, stmt.expr) {
+			// `a[i] op= leaf`: the leaf cannot write the target, so the
+			// address stays in R8 across its evaluation and the old value
+			// is read afterwards - no address or old-value temp.
+			lhs_kind_s := types.kind_of(&p.m.program.types, stmt.lhs.type)
+			emit_lvalue_addr(p, stmt.lhs)
+			mov_r64_r64(e, .R8, .RAX)
+			emit_simple_operand_to_reg(p, stmt.expr, .RCX)
+			mov_r64_r64(e, .RAX, .R8)
+			emit_load_at_rax(p, stmt.lhs.type)
+			emit_compound_op(p, stmt.assign_op, lhs_kind_s)
+			emit_store_int_result_to_mem(p, stmt.lhs.type, .R8, 0)
 		} else {
 			assign_s_off := alloc_temp(p, 8)
 			emit_lvalue_addr(p, stmt.lhs)

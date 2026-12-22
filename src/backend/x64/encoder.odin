@@ -513,6 +513,22 @@ mov_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
 	emit_alu_rr(e, 0x89, dst, src, true)
 }
 
+// xchg r64, r64: the RAX short form (90+rd) when one operand is RAX, 87 /r
+// otherwise.
+xchg_r64_r64 :: proc(e: ^Emitter, a, b: Reg) {
+	if a == b {
+		return
+	}
+	if a == .RAX || b == .RAX {
+		other := b if a == .RAX else a
+		emit_rex_bits(e, true, false, false, (u8(other) & 0x08) != 0)
+		append(&e.code, 0x90 | (u8(other) & 0x07))
+		return
+	}
+	emit_rex(e, true, b, a)
+	append(&e.code, 0x87, 0xC0 | ((u8(b) & 0x07) << 3) | (u8(a) & 0x07))
+}
+
 mov_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) {
 	// A 32-bit self-mov is not a no-op: it zero-extends. Only the 64-bit form
 	// is dropped.
@@ -1614,6 +1630,14 @@ imul_r64_r64_imm32 :: proc(e: ^Emitter, dst, src: Reg, imm: u32) {
 @(private)
 cmp_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	emit_alu_r64_imm32(e, 7, dst, imm)
+}
+
+// cmp qword [base + disp], imm32 (opcode 81 /7).
+cmp_m64_imm32 :: proc(e: ^Emitter, base: Reg, disp: i32, imm: u32) {
+	emit_rex(e, true, .RDI, base) // reg field 7 (cmp)
+	append(&e.code, 0x81)
+	emit_mem_modrm(e, .RDI, base, disp)
+	emit_u32(e, imm)
 }
 
 movups_xmm_m128 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) {
