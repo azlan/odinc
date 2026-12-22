@@ -490,6 +490,12 @@ Inline_State :: struct {
 	caller:     int,
 	calls_left: int,
 	nodes_left: int,
+	// A #force_inline caller's body is a template pasted into other
+	// procedures: keep its own out-of-line copy compact instead of
+	// recursively splicing every force-inline callee into it. The callees
+	// are still spliced at the real (non-force_inline) call sites that the
+	// template expands into.
+	no_stmt_splice: bool,
 }
 
 // Validates that a callee body can be copied into another procedure. The copy
@@ -859,7 +865,11 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 	// Automatic splicing is limited to tiny helpers (the math/bits add/mul
 	// shape): their call frame, argument shuffle and result copies cost more
 	// than their body, but duplicating larger bodies would only bloat code.
-	// Explicit #force_inline callees are spliced regardless of size.
+	// Explicit #force_inline callees are spliced regardless of size, except
+	// inside another #force_inline body (see Inline_State.no_stmt_splice).
+	if st.no_stmt_splice && callee.force_inline {
+		return nil, false
+	}
 	if is_multi {
 		if !callee.force_inline && inline_stmt_nodes(callee.stmts[:]) > INLINE_AUTO_STMT_MAX_NODES {
 			return nil, false
@@ -1078,6 +1088,7 @@ inline_pass :: proc(c: ^Checker) {
 		st.caller = pi
 		st.calls_left = INLINE_MAX_PER_PROC
 		st.nodes_left = INLINE_MAX_NODES
+		st.no_stmt_splice = p.force_inline
 		rewritten := inline_stmt_list(&st, p.stmts[:])
 		if raw_data(rewritten) != raw_data(p.stmts[:]) {
 			new_stmts := make([dynamic]^checked.Stmt, 0, len(rewritten))
