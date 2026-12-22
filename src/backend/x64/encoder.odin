@@ -113,6 +113,22 @@ Peep_State :: struct {
 	norm_class: Norm_Class,
 	norm_reg:   Reg,
 	norm_src:   Reg,
+	// Address cache: addr_hold[r] records that register r holds the frame
+	// address [rbp + disp] materialized by an earlier lea. Recomputing the
+	// same address reuses it - nothing at all when it targets the same
+	// register, a register move when another register holds it. Entries die
+	// with writes to the register (peep_kill) and at the same control-flow
+	// boundaries as the value cache. RSP, RBP and R15 are never tracked:
+	// they are not ordinary value registers.
+	addr_hold: [16]Addr_Hold,
+}
+
+// Addr_Hold is one entry of Peep_State.addr_hold: the register holds
+// [rbp + disp]. Only rbp-relative addresses are tracked, so the base is
+// implied.
+Addr_Hold :: struct {
+	valid: bool,
+	disp:  i32,
 }
 
 // One cached frame slot. `slot` is the rbp-relative displacement the access
@@ -354,6 +370,7 @@ peep_cache_clear :: proc(e: ^Emitter) {
 	e.peep.cache_used = 0
 	e.peep.cache_next = 0
 	e.peep.norm_valid = false
+	e.peep.addr_hold = {}
 }
 
 // peep_find returns the index of `slot`'s entry, or -1.
@@ -369,6 +386,7 @@ peep_find :: proc(e: ^Emitter, slot: i32) -> int {
 
 // peep_kill drops every entry held by `reg`: it is about to be overwritten.
 peep_kill :: proc(e: ^Emitter, reg: Reg) {
+	e.peep.addr_hold[int(reg)] = {}
 	if e.peep.norm_valid && (e.peep.norm_reg == reg || e.peep.norm_src == reg) {
 		e.peep.norm_valid = false
 	}
@@ -1249,9 +1267,37 @@ mov_rip_m64_r64 :: proc(e: ^Emitter, src: Reg) -> int {
 // lea r64, [base + disp]
 lea_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	start := len(e.code)
+	// Frame-address reuse: a register that already holds [rbp + disp] makes
+	// the lea a no-op (same register) or a register move (another one holds
+	// it). The slot needs no new pin either way: a register holding an arena
+	// slot's address means an earlier lea already leaked that slot.
+	track := e.peep.enabled && base == .RBP && e.arena_top > 0 && dst != .RSP && dst != .RBP && dst != .R15
+	if track {
+		holder := -1
+		for i in 0 ..< 16 {
+			h := e.peep.addr_hold[i]
+			if h.valid && h.disp == disp {
+				holder = i
+				break
+			}
+		}
+		if holder == int(dst) {
+			e.peep.addr_valid = false
+			return
+		}
+		if holder >= 0 {
+			mov_r64_r64(e, dst, Reg(holder))
+			e.peep.addr_valid = false
+			e.peep.addr_hold[int(dst)] = Addr_Hold{valid = true, disp = disp}
+			return
+		}
+	}
 	emit_mem_op(e, 0x8D, dst, base, disp, true)
 	if e.peep.enabled {
 		peep_addr_record(e, dst, base, disp, start)
+		if track {
+			e.peep.addr_hold[int(dst)] = Addr_Hold{valid = true, disp = disp}
+		}
 	}
 }
 
