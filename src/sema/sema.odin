@@ -20362,6 +20362,21 @@ find_array_len_enum :: proc(tt: ^types.Table, name: string) -> types.ID {
 	return types.INVALID
 }
 
+@(private)
+Enum_Member_Cand :: struct {
+	key:  string,
+	rank: int,
+	val:  u64,
+}
+
+@(private)
+enum_member_cand_less :: proc(a, b: Enum_Member_Cand) -> bool {
+	if a.rank != b.rank {
+		return a.rank < b.rank
+	}
+	return a.key < b.key
+}
+
 resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (int, bool) {
 	if te.array_len_expr != nil {
 		// [len(value)]T / [size_of(value)]T: sema evaluated it against the
@@ -20497,7 +20512,11 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				}
 				delete(suffix_buf)
 			}
-			// Qualified enum member length: [Enum.Member]T
+			// Qualified enum member length: [Enum.Member]T. The member map is
+			// unordered (its iteration order depends on the map's address
+			// seed), so collect the candidates and choose by a stable rule:
+			// exact qualifier match first, then a package-suffix match, then
+			// the lexicographically smallest key.
 			if tt.enum_member_values != nil {
 				member_mv := te.array_len_name
 				for ci_mv := len(member_mv) - 1; ci_mv >= 0; ci_mv -= 1 {
@@ -20508,21 +20527,31 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				}
 				suffix_mv := fmt.aprintf(".%s", member_mv)
 				defer delete(suffix_mv)
+				cands_mv: [dynamic]Enum_Member_Cand
+				defer delete(cands_mv)
 				for key_mv, val_mv in tt.enum_member_values {
-					if len(key_mv) > len(suffix_mv) && key_mv[len(key_mv) - len(suffix_mv):] == suffix_mv {
-						prefix_mv := key_mv[:len(key_mv) - len(suffix_mv)]
-						pkg_match_mv := prefix_mv == te.pkg
-						if !pkg_match_mv && len(prefix_mv) > len(te.pkg) + 1 && prefix_mv[len(prefix_mv) - len(te.pkg):] == te.pkg && prefix_mv[len(prefix_mv) - len(te.pkg) - 1] == '$' {
-							pkg_match_mv = true
-						}
-						if te.pkg != "" && !pkg_match_mv {
-							continue
-						}
-						v_mv := int(i64(val_mv))
-						if v_mv >= 0 {
-							return v_mv, true
-						}
-						break
+					if len(key_mv) <= len(suffix_mv) || key_mv[len(key_mv) - len(suffix_mv):] != suffix_mv {
+						continue
+					}
+					prefix_mv := key_mv[:len(key_mv) - len(suffix_mv)]
+					rank_mv := 2
+					pkg_match_mv := prefix_mv == te.pkg
+					if pkg_match_mv {
+						rank_mv = 0
+					} else if te.pkg != "" && len(prefix_mv) > len(te.pkg) + 1 && prefix_mv[len(prefix_mv) - len(te.pkg):] == te.pkg && prefix_mv[len(prefix_mv) - len(te.pkg) - 1] == '$' {
+						pkg_match_mv = true
+						rank_mv = 1
+					}
+					if te.pkg != "" && !pkg_match_mv {
+						continue
+					}
+					append_fast(&cands_mv, Enum_Member_Cand{key = key_mv, rank = rank_mv, val = val_mv})
+				}
+				slice.sort_by(cands_mv[:], enum_member_cand_less)
+				for cand_mv in cands_mv {
+					v_mv := int(i64(cand_mv.val))
+					if v_mv >= 0 {
+						return v_mv, true
 					}
 				}
 			}
@@ -52367,10 +52396,19 @@ types.add_alias(&program.types, cd.name, tid)
 						continue
 					}
 					strict = true
+					// program.inst_templates is a map: collect this template's
+					// specializations in procedure-index order so the member
+					// list (and overload ranking) does not depend on map order.
+					matching_insts := make([dynamic]int)
+					defer delete(matching_insts)
 					for pi, tn in program.inst_templates {
 						if tn != m.name || pi < 0 || pi >= len(program.procs) {
 							continue
 						}
+						append_fast(&matching_insts, pi)
+					}
+					slice.sort(matching_insts[:])
+					for pi in matching_insts {
 						dup_m := false
 						for mold in ginfo.members {
 							if mold == pi {

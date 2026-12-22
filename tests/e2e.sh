@@ -7618,6 +7618,23 @@ main :: proc() -> int {
 	return len(a)
 }'
 
+# `[Enum.Member]T` resolves the member of that exact enum. The member table is
+# an unordered map (its iteration order depends on the process address
+# layout), so a first-match scan used to pick another enum's member with the
+# same name - a different array length from run to run.
+build_and_run enum_member_array_len_exact 42 'package main
+A :: enum { X = 1 }
+B :: enum { X = 2 }
+main :: proc() -> int {
+	a: [A.X]int
+	b: [B.X]int
+	c: [A.X]u8
+	if len(a) != 1 { return 1 }
+	if len(b) != 2 { return 2 }
+	if len(c) != 1 { return 3 }
+	return 42
+}'
+
 # `{}` is the zero value of any expected type, and the AST of a generic body is
 # shared between instantiations: `return {}, false` checked first with a struct
 # V (which rewrites the literal to a struct literal) must still work when the

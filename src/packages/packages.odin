@@ -3701,10 +3701,17 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 			if mangled, member_ok := pkg_symbol_read(ctx, target_idx, te.array_len_name); member_ok {
 				te.array_len_name = mangled
 			}
+			// A package qualifier is fully resolved here (the member name is
+			// now the package-local symbol), so the checker no longer needs
+			// it. Any other qualifier is a type or value name of this package
+			// (`[A.X]int` with a local enum `A`): keep it, or the checker sees
+			// a bare member name and cannot tell which type it belongs to.
+			te.pkg = ""
 		}
-		te.pkg = ""
 	}
-	if te.array_len_name != "" && te.array_len_name != "?" && !strings.has_prefix(te.array_len_name, "$") {
+	// A member of a kept qualifier (`[A.X]int`, A a local type) is not a
+	// top-level symbol: only mangle the length name when no qualifier remains.
+	if te.pkg == "" && te.array_len_name != "" && te.array_len_name != "?" && !strings.has_prefix(te.array_len_name, "$") {
 		if mangled, ok := symbol_lookup_cached(ctx, pkg_index, te.array_len_name); ok {
 			te.array_len_name = mangled
 		}
