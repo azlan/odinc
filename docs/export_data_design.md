@@ -1632,3 +1632,56 @@ wrapper calls (`new_clone`, `non_zero_append_elems`) that need the first
 specialization of a generic builtin wrapper (no stored specialization when
 the call is the first in the program - template AST retention), and one
 `Clear` declaration mismatch in OLS's `load_semantics`.
+
+### Design: signature templates for the first specialization (tenth round)
+
+The last attempt diagnostics need a specialization that the producing run
+never made - the *first* use of a generic builtin wrapper with given bounds.
+A stored specialization record cannot help there; the checker needs enough of
+the template to construct one. The design, and why it is not landed yet:
+
+Mechanism (for @(builtin) wrappers only, which the backend lowers from name
+and signature and never from a body):
+
+1. Each generic procedure template stores a *signature template* in the
+   payload: its poly parameter names, one **type pattern** per parameter and
+   return, and one default descriptor per parameter (nil, #caller_location,
+   context chain, zero, or a constant value).
+2. A type pattern is a small tree: a poly variable (optionally with a
+   constraint pattern), a concrete type reference, or a constructor
+   (pointer, multi-pointer, slice, dynamic, array, map, bit set, SIMD,
+   matrix, ...).
+3. At a call that no stored specialization matches, the argument types are
+   matched against the patterns to infer the bounds, the canonical
+   instantiation key is rebuilt, and - only when the template is a builtin
+   wrapper - a checked procedure is synthesized by substituting the bounds
+   into the patterns, registered through the same path
+   `instantiate_generic` uses (proc table + name index + an
+   `Instantiation` record so later interfaces can store it), attached to the
+   group, and used as the callee.
+4. Anything the patterns cannot express keeps today's behaviour (exact
+   signature matching, then a retry from source). The matcher never guesses:
+   every bound must be inferred, and the key must be unique.
+
+What blocks the remaining cases:
+
+- `map_entry` (2): `m: ^$T/map[$K]$V` needs the *constraint* pattern of `$T`.
+  The AST keeps poly constraints as source strings on the declaration
+  (`ast.Proc.poly_constraints`), not as `Type_Expr` nodes - the parser lowers
+  `map[$K]$V` but only stores text (and only for the simple Ident/Typeid
+  forms). A constraint needs either a text parser for the constraint grammar
+  or a parser change that keeps the lowered constraint node.
+- `non_zero_append_elems` (1): `array: ^$T/[dynamic]$E` plus a variadic
+  `args: ..E`; the signature template must model variadic parameters and bind
+  `E` from the variadic argument list.
+- `new_clone` (1): the only simple shape (`data: $T`, context allocator,
+  caller location, returns `^T` and `Allocator_Error`). It would be covered by
+  the mechanism above with a pattern tree of poly/ref/pointer nodes.
+- `Clear` (1): separate; a `clear` call yields one value for a two-target
+  declaration in OLS's `load_semantics`, not yet root-caused.
+
+No partial fix was landed this round: a signature-template record without
+constraint and variadic patterns covers only `new_clone`, while it adds a new
+payload record, a matcher and a synthesis path to the most correctness-
+sensitive part of the cache. The remaining classes are documented here so the
+next round can start from the design.
