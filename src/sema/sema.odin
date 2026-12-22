@@ -12203,6 +12203,12 @@ Checker :: struct {
 	// must mark the interface incomplete instead of silently lowering as a
 	// builtin (see check_expr's call path).
 	interfaces: ^Package_Interfaces,
+	// Global records of the packages served from their interface. The
+	// globals pass replays them into program.globals, which runs after the
+	// signature pass; a default-parameter type inferred from a field chain
+	// rooted at such a global needs the record earlier (find_global has
+	// nothing yet). Read-only, shared by worker Checker copies.
+	iface_globals: map[string]types.Interface_Global,
 	iter_counter: int,
 	templates: ^[dynamic]Generic_Template,
 	proc_groups: ^[dynamic]Proc_Group_Info,
@@ -18650,6 +18656,13 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 		return types.INVALID, false
 	}
 	tmpl := &tt.generic_structs[tmpl_idx]
+	// Record the instantiation under the template's declared (flattened) name,
+	// not the use-site spelling: a predeclared template like runtime's `Maybe`
+	// is written unqualified from other packages. The interface payload keys
+	// specializations by the declared name (types.instantiation_key), so a
+	// record under the spelling would be attributed to no package and never
+	// match on import; the type name would also differ per spelling.
+	tmpl_name_gs = tmpl.name
 	nparams := len(tmpl.poly_names)
 	if len(te.type_args) > nparams {
 		diag.add(diags, te.pos, "generic type '%s' expects %d type argument(s), got %d", te.name, nparams, len(te.type_args))
@@ -19017,7 +19030,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			append_fast(&str_bounds_copy, types.Generic_Str_Bound{index = i, value = str_values[i]})
 		}
 	}
-	append_fast(&tt.generic_insts, types.Generic_Instantiation{name = te.name, bounds = bounds_copy, int_bounds = int_bounds_copy, str_bounds = str_bounds_copy[:], id = id, in_progress = true})
+	append_fast(&tt.generic_insts, types.Generic_Instantiation{name = tmpl_name_gs, bounds = bounds_copy, int_bounds = int_bounds_copy, str_bounds = str_bounds_copy[:], id = id, in_progress = true})
 	saved_names_len := len(tt.subst_names)
 	saved_ids_len := len(tt.subst_ids)
 	saved_int_names_gs := len(tt.int_subst_names)
@@ -19289,6 +19302,17 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 				if gi_fw := find_global(program, chain_names[0]); gi_fw >= 0 && program.globals[gi_fw].type != types.INVALID {
 					root_type = program.globals[gi_fw].type
 					consumed = 1
+				}
+			}
+			if root_type == types.INVALID && ck != nil && ck.iface_globals != nil {
+				// A package served from its interface has no checked global
+				// yet at signature time (the globals pass replays interface
+				// globals later); its stored record carries the type. The
+				// flattened AST names the global directly, so the first
+				// chain name is already the first field to walk.
+				if rec_fw, rec_ok := ck.iface_globals[root_e.name]; rec_ok && rec_fw.type != types.INVALID {
+					root_type = rec_fw.type
+					consumed = 0
 				}
 			}
 			if root_type != types.INVALID {
@@ -20675,6 +20699,9 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 		return types.INVALID, false
 	}
 	tmpl := &tt.generic_unions[tmpl_idx]
+	// Same as the struct path: the record and the type name use the declared
+	// template name, never the unqualified spelling of a predeclared template.
+	tmpl_name_gu = tmpl.name
 	if len(te.type_args) != len(tmpl.poly_names) {
 		diag.add(diags, te.pos, "generic union '%s' expects %d type argument(s), got %d", te.name, len(tmpl.poly_names), len(te.type_args))
 		return types.INVALID, false
@@ -20818,7 +20845,7 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 	copy(bounds_copy, bounds)
 	int_bounds_copy := make([]int, nparams)
 	copy(int_bounds_copy, int_bounds)
-	append_fast(&tt.generic_union_insts, types.Generic_Union_Instantiation{name = te.name, bounds = bounds_copy, int_bounds = int_bounds_copy, id = id, in_progress = true})
+	append_fast(&tt.generic_union_insts, types.Generic_Union_Instantiation{name = tmpl_name_gu, bounds = bounds_copy, int_bounds = int_bounds_copy, id = id, in_progress = true})
 	saved_names_len := len(tt.subst_names)
 	saved_ids_len := len(tt.subst_ids)
 	saved_int_names_gu := len(tt.int_subst_names)
@@ -50181,7 +50208,7 @@ types.add_alias(&program.types, cd.name, tid)
 	deferred_nested_sigs := make([dynamic]Deferred_Nested_Sig, 0, 4)
 	defer delete(deferred_nested_sigs)
 	has_main := false
-	tmp_c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, diags = diags, ok = true, file_globals = file.globals, ast_file = file, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets, deferred_nested_sigs = &deferred_nested_sigs}
+	tmp_c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, diags = diags, ok = true, file_globals = file.globals, ast_file = file, iface_globals = iface_globals, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets, deferred_nested_sigs = &deferred_nested_sigs}
 	is_template := make([]bool, len(file.procs))
 	defer delete(is_template)
 	for &apd, apd_index in file.procs {
@@ -52079,7 +52106,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 	}
-	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals, ast_file = file, reach = &reach, interfaces = interfaces, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets, deferred_nested_sigs = &deferred_nested_sigs}
+	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals, ast_file = file, reach = &reach, interfaces = interfaces, iface_globals = iface_globals, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets, deferred_nested_sigs = &deferred_nested_sigs}
 	saved_check_env := check_const_env
 	check_const_env = &const_env
 	defer check_const_env = saved_check_env

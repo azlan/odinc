@@ -1267,6 +1267,109 @@ bst check, 20 interleaved rounds on this (loaded) machine: best 109.1 -> 73.4
 ms, median 113.8 -> 75.3 ms off -> on, i.e. ~34% off the median and ~33% off
 the best - the same range as the quiet measurements above.
 
+## M8.199 (tentative) - generic specializations under their declared template name
+
+Status: implemented. This removes the `unknown generic type 'Maybe'` reason
+for the interface-pruned OLS build retry measured in `docs/emit_replay.md`
+(M8.197).
+
+### Root cause
+
+`Maybe :: union($T: typeid) {T}` is a generic union template declared in
+`base:runtime`, and it is a *predeclared* name: other packages write
+`Maybe(bool)`, unqualified. The template itself was in runtime's payload
+(`iface_generic_templates` resolves it by base name); what was missing were
+its *specialization records*.
+
+`instantiate_generic_struct`/`_union` find the template through the
+`same_base_name` fallback but recorded the instantiation under the use-site
+spelling:
+
+```
+Generic_Union_Instantiation{name = te.name, ...}   // "Maybe"
+```
+
+The interface identifies a specialization by its template's flattened name
+(`types.instantiation_key`), and capture attributes it to a package with
+`package_index_of_name(inst.name)`. `"Maybe"` has no `__pkgN$` prefix, so the
+index was -1 and `interface_capture_generic_types` dropped every record.
+runtime's payload therefore carried only the instantiations of runtime's own
+`Maybe(...)` uses (`__pkg3$Maybe`, bound `int`, from `Type_Info`'s fields), and
+a pruned importer could not resolve `Maybe(bool)`, `Maybe(Check_Request)`, ...
+- after the stored-template lookup missed, the call fell into the struct
+fallback and reported the unknown type.
+
+The same naming split created duplicate types: `Maybe(int)` written in OLS
+source was a distinct union type (`Maybe$int`) from runtime's
+`__pkg3$Maybe$int`.
+
+### Payload changes
+
+- Instantiation records and generated instantiation type names use the
+  template's declared name (`tmpl.name`) once it is resolved, never the
+  spelling. This restores package attribution in capture, key equality with
+  the importer's lookup (which uses the stored template name), dedup across
+  spellings, and one type per (template, bounds).
+- Alias targets are type-selection roots: `mem.Raw_Map :: runtime.Raw_Map` was
+  dropped from `core:mem`'s payload because the name map only writes an alias
+  entry whose target is kept.
+- Default-parameter type inference for a field chain rooted at a pruned
+  package's global consults the interface's global record
+  (`Checker.iface_globals`): the globals pass that replays them runs after the
+  signature pass.
+
+The interface format is unchanged (no version bump): stored keys and type
+names are already free-form strings, and the alias change only adds records to
+the type selection.
+
+### Evidence
+
+OLS (`/var/tmp/ols_incr`), private cache, one-token edit in `main.odin` to miss
+the whole-program cache while the package manifests stay valid:
+
+- Before: the pruned attempt failed with 4 `unknown generic type 'Maybe'`
+  diagnostics and was retried. After: no `Maybe` diagnostic; runtime's stored
+  specialization set for `Maybe` grows from 1 key (`Maybe(int)`) to 17 keys,
+  exactly the instantiations the full run creates.
+- The retry count is unchanged (1): the remaining attempt reports 143
+  diagnostics of other classes. The largest is generic *procedure* template
+  members of a group that need a specialization the producing run never made
+  (`mem.new(T, allocator)` inside OLS's `new_type$N`: 78 cascading undeclared
+  identifiers plus 23 overload misses). Others: procedure alias constants
+  (`filepath.ext :: os.ext`), builtin-wrapper group members
+  (`non_zero_append_elems`), one anonymous enum member, and body-level name
+  resolution in `core:odin/parser`. Closing those needs the generic procedure
+  body (template AST retention), not more declaration payload.
+
+Timings, 5 interleaved rounds per configuration, medians, one-token edit per
+round, separate warm cache directories, machine held idle with flock:
+
+| OLS build | median ms | min ms |
+| --- | ---: | ---: |
+| interfaces on (pruned attempt + retry) | 802.6 | 784.8 |
+| interfaces off (`ODINC_CACHE=all,-iface`) | 800.0 | 783.7 |
+
+No win yet: the pruned attempt costs ~370 ms (load 42 + interface load 47 +
+sema 283) and is thrown away by the retry, so the two configurations are
+equal. A build whose pruned attempt succeeds would be ~500 ms (attempt plus
+emit replay, link and store). The produced binaries are byte-identical
+(`sha256 8a5b44b3...`) and the OLS binary runs.
+
+bst check, same method (5 rounds):
+
+| bst check | median ms |
+| --- | ---: |
+| interfaces on | 60.6 |
+| interfaces off | 98.1 |
+
+No regression; the interface path is ~38% faster on bst.
+
+Correctness: `odin test` for `src/sema` (57), `src/backend/x64` (129) and
+`src/ir` (54) all pass; `tools/export_diff` OK for `core:encoding/hex` (545
+types) and `core:fmt` (1772 types, 6 specializations); the full
+`tests/e2e.sh` passes (1470 ok, 0 FAIL); `build_iface_*` cases green.
+
+
 
 
 

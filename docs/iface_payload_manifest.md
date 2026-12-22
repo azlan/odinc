@@ -31,7 +31,11 @@ measured miss classes (bst, `docs/emit_replay.md` S8.3) are:
 - Every record is identified by a **canonical key**, never by a program-local
   index: named types by fully-qualified name, composites by structural key
   (`types.type_key`), specializations by `types.instantiation_key`, groups by
-  their flattened name, globals and procedures by flattened name.
+  their flattened name, globals and procedures by flattened name. A
+  package's aliases are part of its interface with their targets: the type
+  selection is closed over the targets of the package's own aliases
+  (`mem.Raw_Map :: runtime.Raw_Map`), because the name map only writes an
+  alias whose target is kept.
 - The entry key stays `H(compiler fingerprint, package index, package content
   fingerprint, direct import keys)`; the package index is part of it because
   flattened names embed `__pkgN$`.
@@ -58,6 +62,13 @@ the producing run still has no members. The manifest entry for a group should
 carry, per template member, either the stored specializations or an explicit
 "not instantiated" marker; a call that needs a non-instantiated member is a
 miss (retry), which is the current behaviour and is safe.
+
+Specializations are recorded under the template's *declared* flattened name
+(M8.199, `docs/export_data_design.md`): a predeclared template used
+unqualified (`Maybe(bool)`, from `base:runtime`) used to produce a record named
+`Maybe`, attributed to no package, so the template re-link saw no members even
+when the producing run had instantiated them. The declared name is also the
+identity the canonical instantiation key is built from.
 
 ### Phase 2: file-scoped and generated procedures
 

@@ -239,6 +239,16 @@ interface_save :: proc(keys: []packages.Fingerprint, program: ^checked.Program) 
 		keep := types.package_interface_nodes(&program.types, i, true)
 		decls := sema.interface_decls_capture(program, i, keep)
 		roots := sema.interface_decls_type_roots(&decls)
+		// A package's aliases may name types declared elsewhere
+		// (`mem.Raw_Map :: runtime.Raw_Map`). The name map only writes an
+		// alias entry whose target is in the selection, so the targets of the
+		// package's own aliases are roots too; otherwise the alias is dropped
+		// and a pruned importer cannot resolve the name.
+		for alias_name, alias_target in program.types.aliases {
+			if ap := types.package_index_of_name(alias_name); ap < 0 || ap == i {
+				append(&roots, alias_target)
+			}
+		}
 		types.package_interface_close_over(&program.types, keep, roots[:])
 		delete(roots)
 		enums := interface_enums(program)
