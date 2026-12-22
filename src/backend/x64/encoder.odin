@@ -555,6 +555,15 @@ cmp_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x39, dst, src,
 
 // The 32-bit forms zero-extend their result into the full 64-bit register.
 xor_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x31, dst, src, false) }
+add_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x01, dst, src, false) }
+sub_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x29, dst, src, false) }
+and_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x21, dst, src, false) }
+or_r32_r32  :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x09, dst, src, false) }
+imul_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) {
+	peep_kill(e, dst)
+	emit_rex(e, false, dst, src)
+	append(&e.code, 0x0F, 0xAF, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+}
 
 // mov r32, imm32: zero-extends the immediate into the 64-bit register.
 // Safe for addresses only when the address is below 4 GiB.
@@ -1651,6 +1660,50 @@ cmp_m64_imm32 :: proc(e: ^Emitter, base: Reg, disp: i32, imm: u32) {
 	append(&e.code, 0x81)
 	emit_mem_modrm(e, .RDI, base, disp)
 	emit_u32(e, imm)
+}
+
+// Group-1 ALU op with a memory destination: op [base + disp], imm at the width
+// of `size` bytes (1, 2, 4 or 8; the 8-byte form uses the sign-extended imm32).
+// `extension` is the group-1 opcode extension: 0 add, 1 or, 4 and, 5 sub,
+// 6 xor. The read-modify-write changes the addressed slot, so the value cache
+// entry for it is invalidated.
+emit_alu_mem_imm :: proc(e: ^Emitter, extension: u8, base: Reg, disp: i32, imm: u32, size: int) {
+	peep_mem_clobber(e, base, disp)
+	b, _ := arena_rebase(e, base, disp)
+	ext := Reg(extension)
+	switch size {
+	case 1:
+		if (u8(b) & 0x08) != 0 {
+			append(&e.code, 0x41)
+		}
+		append(&e.code, 0x80)
+		emit_mem_modrm(e, ext, base, disp)
+		append(&e.code, u8(imm))
+	case 2:
+		append(&e.code, 0x66)
+		if (u8(b) & 0x08) != 0 {
+			append(&e.code, 0x41)
+		}
+		append(&e.code, 0x81)
+		emit_mem_modrm(e, ext, base, disp)
+		append(&e.code, u8(imm), u8(imm >> 8))
+	case 4:
+		if (u8(b) & 0x08) != 0 {
+			append(&e.code, 0x41)
+		}
+		append(&e.code, 0x81)
+		emit_mem_modrm(e, ext, base, disp)
+		emit_u32(e, imm)
+	case 8:
+		rex := u8(0x48)
+		if (u8(b) & 0x08) != 0 {
+			rex |= 0x01
+		}
+		append(&e.code, rex)
+		append(&e.code, 0x81)
+		emit_mem_modrm(e, ext, base, disp)
+		emit_u32(e, imm)
+	}
 }
 
 movups_xmm_m128 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) {

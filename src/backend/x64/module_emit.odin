@@ -6520,6 +6520,43 @@ compound_op_keeps_rhs :: proc(op: checked.Assign_Op) -> bool {
 	return true
 }
 
+// alu_ext_for_assign maps a compound assign op to its group-1 ALU extension
+// (0 add, 1 or, 4 and, 5 sub, 6 xor); false for ops without a single ALU form.
+@(private)
+alu_ext_for_assign :: proc(op: checked.Assign_Op) -> (ext: u8, ok: bool) {
+	#partial switch op {
+	case .Add:
+		return 0, true
+	case .Or:
+		return 1, true
+	case .And:
+		return 4, true
+	case .Sub:
+		return 5, true
+	case .Xor:
+		return 6, true
+	}
+	return 0, false
+}
+
+// emit_int_alu_norm applies the group-1 ALU op `extension` to RAX/RCX and
+// re-canonicalizes the result for `kind`. For u32 the 32-bit form zero-extends
+// into the full register, which is exactly the canonical form - so it replaces
+// the 64-bit op plus the mov eax,eax normalization.
+@(private)
+emit_int_alu_norm :: proc(p: ^Proc_Builder, extension: u8, kind: types.Kind) {
+	e := &p.m.e
+	opcode := u8(0x01) | (extension << 3)
+	if kind == .U32 {
+		emit_alu_rr(e, opcode, .RAX, .RCX, false)
+		return
+	}
+	emit_alu_rr(e, opcode, .RAX, .RCX, true)
+	if is_int_scalar_kind(kind) {
+		emit_normalize_rax(e, kind)
+	}
+}
+
 @(private)
 emit_compound_op :: proc(p: ^Proc_Builder, op: checked.Assign_Op, kind: types.Kind) {
 	e := &p.m.e
@@ -6544,14 +6581,16 @@ emit_compound_op :: proc(p: ^Proc_Builder, op: checked.Assign_Op, kind: types.Ki
 	signed := is_signed_int_kind(kind)
 	switch op {
 	case .Add:
-		add_r64_r64(e, .RAX, .RCX)
-		emit_normalize_rax(e, kind)
+		emit_int_alu_norm(p, 0, kind)
 	case .Sub:
-		sub_r64_r64(e, .RAX, .RCX)
-		emit_normalize_rax(e, kind)
+		emit_int_alu_norm(p, 5, kind)
 	case .Mul:
-		imul_r64_r64(e, .RAX, .RCX)
-		emit_normalize_rax(e, kind)
+		if kind == .U32 {
+			imul_r32_r32(e, .RAX, .RCX)
+		} else {
+			imul_r64_r64(e, .RAX, .RCX)
+			emit_normalize_rax(e, kind)
+		}
 	case .Quo:
 		{
 			q_done := new_label(p)
@@ -6607,8 +6646,7 @@ emit_compound_op :: proc(p: ^Proc_Builder, op: checked.Assign_Op, kind: types.Ki
 		}
 		emit_normalize_rax(e, kind)
 	case .And:
-		and_r64_r64(e, .RAX, .RCX)
-		emit_normalize_rax(e, kind)
+		emit_int_alu_norm(p, 4, kind)
 	case .AndNot:
 		not_r64(e, .RCX)
 		and_r64_r64(e, .RAX, .RCX)
@@ -6626,11 +6664,9 @@ emit_compound_op :: proc(p: ^Proc_Builder, op: checked.Assign_Op, kind: types.Ki
 		or_r64_r64(e, .RAX, .RCX)
 		emit_normalize_rax(e, kind)
 	case .Or:
-		or_r64_r64(e, .RAX, .RCX)
-		emit_normalize_rax(e, kind)
+		emit_int_alu_norm(p, 1, kind)
 	case .Xor:
-		xor_r64_r64(e, .RAX, .RCX)
-		emit_normalize_rax(e, kind)
+		emit_int_alu_norm(p, 6, kind)
 	case .Set:
 		unreachable()
 	}
@@ -21096,27 +21132,32 @@ case .Complex_Construct:
 				if left_kind == .Bit_Set {
 					or_r64_r64(e, .RAX, .RCX)
 				} else {
-					add_r64_r64(e, .RAX, .RCX)
+					emit_int_alu_norm(p, 0, left_kind)
 				}
-				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Sub:
 				if left_kind == .Bit_Set {
 					not_r64(e, .RCX)
 					and_r64_r64(e, .RAX, .RCX)
 					break
 				}
-				sub_r64_r64(e, .RAX, .RCX)
 				if (left_kind == .Pointer || left_kind == .Multi_Pointer) && expr.left.type == expr.right.type {
+					sub_r64_r64(e, .RAX, .RCX)
 					stride_pd := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, expr.left.type))
 					if stride_pd > 1 {
 						mov_r64_imm64(e, .R8, u64(stride_pd))
 						cqo(e)
 						idiv_r64(e, .R8)
 					}
-				} else if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
+				} else {
+					emit_int_alu_norm(p, 5, left_kind)
+				}
 			case .Mul:
-				imul_r64_r64(e, .RAX, .RCX)
-				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
+				if left_kind == .U32 {
+					imul_r32_r32(e, .RAX, .RCX)
+				} else {
+					imul_r64_r64(e, .RAX, .RCX)
+					if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
+				}
 			case .Quo:
 				q_done := new_label(p)
 				emit_int_div_guard(p, .Quo, q_done)
@@ -21191,18 +21232,15 @@ case .Complex_Construct:
 				}
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .And:
-				and_r64_r64(e, .RAX, .RCX)
-				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
+				emit_int_alu_norm(p, 4, left_kind)
 			case .AndNot:
 				not_r64(e, .RCX)
 				and_r64_r64(e, .RAX, .RCX)
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Or:
-				or_r64_r64(e, .RAX, .RCX)
-				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
+				emit_int_alu_norm(p, 1, left_kind)
 			case .Xor:
-				xor_r64_r64(e, .RAX, .RCX)
-				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
+				emit_int_alu_norm(p, 6, left_kind)
 			case .Shl:
 				emit_shift_checked(p, left_kind, true)
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
@@ -23484,6 +23522,23 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			// slot through a pointer.
 			lhs_kind_c := types.kind_of(&p.m.program.types, stmt.lhs.type)
 			dst_c := local_disp_of(p, stmt.lhs.local)
+			if effective_endian(&p.m.program.types, stmt.lhs.type) != 2 && stmt.expr.kind == .Int_Literal && stmt.expr.int_hi == 0 {
+				// `x op= literal` is one read-modify-write ALU instruction on
+				// the slot: no load, no register op, no store. The op is done
+				// at the kind's width, which is the same modular arithmetic
+				// the register form computes before the narrow store.
+				if ext, aok := alu_ext_for_assign(stmt.assign_op); aok {
+					szc := int_scalar_size(lhs_kind_c)
+					fits := true
+					if szc == 8 {
+						_, fits = imm32_exact(stmt.expr.int_value)
+					}
+					if fits {
+						emit_alu_mem_imm(e, ext, .RBP, dst_c, u32(stmt.expr.int_value), szc)
+						break
+					}
+				}
+			}
 			if effective_endian(&p.m.program.types, stmt.lhs.type) != 2 && simple_operand_supported(p, stmt.expr) && compound_op_keeps_rhs(stmt.assign_op) {
 				// The RHS is a pure leaf (literal or scalar local read), so it
 				// cannot change the slot: evaluate it into RCX first and load
