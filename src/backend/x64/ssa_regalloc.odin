@@ -2985,11 +2985,39 @@ ra_alloca_place :: proc(fn: ^M_Function, plan: Ra_Alloca_Plan, start: int) -> Ra
 	heap := Ra_Alloca_Heap{} // slot indices of `colored`, ordered by span end
 	defer delete(heap.items)
 	color := make([]int, len(items))
+	free := make([dynamic]int)
+	defer delete(free)
 	for k in keys {
 		it := items[k.index]
 		chosen := -1
-		if it.share && len(heap.items) > 0 && colored[heap.items[0]].end <= it.start {
-			chosen = ra_alloca_heap_pop(&heap, colored[:])
+		if it.share {
+			// Every color whose last occupant ended before this item starts is
+			// free. Popping all of them (not only the earliest-ending one) lets
+			// the choice below minimize the area this item adds: a color that
+			// already holds a big enough object absorbs it for free, while the
+			// earliest-ending color may be tiny and have to grow.
+			for len(heap.items) > 0 && colored[heap.items[0]].end <= it.start {
+				append(&free, ra_alloca_heap_pop(&heap, colored[:]))
+			}
+			best_grow := max(int)
+			best_size := max(int)
+			for c in free {
+				grow := it.size - colored[c].size
+				if grow < 0 {
+					grow = 0
+				}
+				if grow < best_grow || (grow == best_grow && colored[c].size < best_size) {
+					best_grow = grow
+					best_size = colored[c].size
+					chosen = c
+				}
+			}
+			for c in free {
+				if c != chosen {
+					ra_alloca_heap_push(&heap, colored[:], c)
+				}
+			}
+			clear(&free)
 		}
 		if chosen >= 0 {
 			if it.size > colored[chosen].size {

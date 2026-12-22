@@ -2782,6 +2782,41 @@ test_alloca_layout_places_stricter_alignment_first :: proc(t: ^testing.T) {
 	testing.expect_value(t, fn.insts[2].imm, i64(16))
 }
 
+// Two free colors at one span start: the earliest-ending one is tiny, the
+// other already holds a large object. The item must take the color that
+// already fits (zero growth) instead of growing the tiny one, which would add
+// the item's size to the area instead of nothing.
+@(test)
+test_alloca_layout_prefers_a_fitting_free_slot :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	a := tv(&fn)
+	b := tv(&fn)
+	c := tv(&fn)
+	val := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(val), a = m_gp(.RSI)}) // 0
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(a), size = 8, align = 8})  // 1
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(b), size = 64, align = 8}) // 2
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(a), b = m_vreg(val)})           // 3 a ends at 4
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(b), b = m_vreg(val)})           // 4 b ends at 5
+	m_emit(&fn, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(c), size = 32, align = 8}) // 5 both free
+	m_emit(&fn, M_Instr{op = .Store, type = types.INT, a = m_vreg(c), b = m_vreg(val)})           // 6
+	m_emit(&fn, M_Instr{op = .Ret})                                                              // 7
+
+	alloc := M_Alloc{}
+	defer m_alloc_destroy(&alloc)
+	lv := ra_build_liveness(&fn)
+	defer ra_liveness_destroy(&lv)
+	used := ra_layout_allocas(&fn, &alloc, 0, &lv)
+	// 8 (a) + 64 (b, also hosting c) = 72; taking a's color instead would be
+	// 32 + 64 = 96.
+	testing.expect_value(t, used, 72)
+	testing.expect_value(t, fn.insts[2].imm, i64(72))
+	testing.expect_value(t, fn.insts[5].imm, i64(72))
+}
+
 // A value live across a loop's back edge but used only after the loop has no
 // use inside the loop: its use span looks disjoint from an object used in the
 // loop body, yet both are live at the header in the second iteration. The
