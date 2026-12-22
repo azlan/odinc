@@ -14,7 +14,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 
 | suite | classification | detail |
 | --- | --- | --- |
-| `tests/internal` | **PASS** (partial) | 382 tests in 111 platform-relevant files. The merged harness source checks clean and builds end to end (round 51) and now runs to completion without crashing (round 52). The reference itself fails 1 test (`test_type_info_subtype_records`); odinc fails 23 test groups, none of them in the `#soa`/swizzle representation cluster after round 52 (the remaining list is under "Remaining under odinc"). Earlier rounds: `#branch_location` (45), the `#unroll` tail errors (45), asm-template XMM/AVX operands (38), asm call targets and negated memory indexes (39), down from 456 check errors before round 35. |
+| `tests/internal` | **PASS** (matches the reference) | 385 tests in 112 platform-relevant files (checkout `fbea30ba6`). The merged harness source checks clean, builds and runs to completion. The only failing group is `test_type_info_subtype_records`, the same one the reference fails in the merged harness (a merge artifact: the test asserts the package name `test_internal` while the merged harness is `package main`, round 60). Round 61 fixed the four ABI conformance groups (`test_abi_scalars/arrays/simd/records`) whose corrupted state also crashed a later map test; the root cause was identical-code folding merging generic specializations that differ only in a type-info reference. Earlier rounds: `#branch_location` (45), the `#unroll` tail errors (45), asm-template XMM/AVX operands (38), asm call targets and negated memory indexes (39), down from 456 check errors before round 35. |
 | `tests/issues` | **mixed** | 284 directories (round 49 re-run): 159 PASS, 96 PASS (both reject), 17 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 OUR_BUILD_FAIL, 8 SKIP, 2 DIFF (one non-defect, one real). The full table at the end is the round-49 snapshot. |
 | `tests/issues` | **mixed** | 284 directories (round 52 re-run, `docs/sweep_round52.tsv`): 162 PASS, 103 PASS (both reject), 10 ORACLE_FAIL, 8 SKIP, 1 DIFF (round 49 was 159/96/17/8/2 plus 2 OUR_BUILD_FAIL). The round-49 table further down is the previous snapshot; the Round 52 section at the end classifies every remaining non-PASS entry. |
 | `tests/issues` | **mixed** | Round 55 re-ran all 284 directories (`docs/sweep_round55.tsv`): **167 PASS, 104 PASS (both reject), 9 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF**. The ordinary directories are unchanged from round 54; the difference is the 4 multi-package recipe directories: `test_paths_identity` and `test_paths_sandbox` now **PASS** their official run.sh recipes, while `test_paths_needed` and `test_issue_4273` are **BLOCKED** on shared-library output (`-build-mode:dll`, documented in the Round 55 section). The 4 remaining SKIPs are Windows-only directories. A later round (57) closed 8 of the 9 ORACLE_FAILs: **167 PASS, 112 PASS (both reject), 1 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF**. |
@@ -1891,3 +1891,48 @@ separate failure (with `test_unroll.odin` excluded, `test_abs.odin` checks
 clean). The official directory run under odinc also hits broader multi-file
 package errors (e.g. `E$nested1` member lookups in `test_128.odin`) that the
 merged single-file program does not.
+
+### Round 61 (M8.221: the ABI conformance groups and identical-code folding)
+
+The merged `tests/internal` program (112 files, 385 tests) now runs to
+completion with exactly the reference's one failing group
+(`test_type_info_subtype_records`, the merge artifact of round 60). The four
+ABI conformance groups were the last real failures: `test_abi_scalars`,
+`test_abi_arrays`, `test_abi_simd` and `test_abi_records` reported 48, 44, 24
+and 102 mismatches, and after 145 tests the program segfaulted in
+`set_insert_random_key_value` - the ABI groups had already corrupted the stack.
+
+Root cause (not an ABI classifier bug): identical-code folding merged generic
+specializations whose bodies differ only in a type-info reference.
+`abi_fill($T)`, `abi_check($T)` and friends are byte-identical apart from the
+`type_info_of(T)` displacement, and at fold time that field is still a
+placeholder, so masked bytes, fixup shape and relocations all compared equal.
+`fold.odin`'s equivalence key covered call/proc-value/hasher/memcmp/bounds/
+helper fixups but not the fixup lists keyed by relocation index
+(`ti_fixups`, `ti_table_relocs`, `map_info_fixups`, `map_cell_fixups`), so every
+folded instance then used the representative's type information: a folded
+`abi_fill` walked the representative's leaves - too few bytes for a larger type
+(a `[2]int` filled only 2 of its 16 bytes when `i16` was the representative) and
+too many for a smaller one (2 bytes into a 1-byte local), which is the stack
+corruption that later crashed the map test.
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 75 | `fill :: #force_no_inline proc(p: ^$T) -> int { return type_info_of(T).size }` with `i16`, `u8`, `[2]int` | type-info relocations are patched after the fold, and their placeholder fields made distinct bodies look identical | every post-fold-patched relocation carries an identity tag (type info by type id, type table, map info, map cell) that the fold key and equality compare (`src/backend/x64/fold.odin`) |
+
+`static_temp` references are already distinguished by their relocation addend,
+and `@(rodata)` procedure references live outside procedure text (their callee
+is never folded). e2e regressions:
+`fold_keeps_type_info_specializations` (direct and SSA twin). The SSA backend
+now passes the four ABI groups too; it still has pre-existing failures later in
+the merged program (`modmod_*`, `pow_test`, deferred arguments, a swizzle
+assign, a volatile load), which reproduce identically on the base commit's
+compiler when run standalone and are unrelated to folding.
+
+Other checks in this round: the official ABI corpus (`tests/abi`, 229 types,
+generated with the oracle and linked against the clang-built C side) runs
+229/229 under odinc; `odin test src/backend/x64` (137) and `src/sema` (57) and
+`src/types` (21) pass; `src/ir` has one pre-existing failure
+(`test_pair_values_differential`, `union_map_key_deep_equal`: the direct
+backend returns 2, SSA 42 - unchanged from the base commit); the full e2e
+suite is green.
