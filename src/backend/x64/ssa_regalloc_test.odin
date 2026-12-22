@@ -196,8 +196,8 @@ test_linear_move_hint :: proc(t: ^testing.T) {
 	defer m_function_destroy(&fn)
 	a := tv(&fn)
 	b := tv(&fn)
-	// r8 is not the first allocatable register, so the first move is not a
-	// self-move and only the second one coalesces.
+	// r8 is not the first allocatable register, but the ABI-move hint (M8.225)
+	// puts `a` there anyway; the copy then coalesces too.
 	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(a), a = m_gp(.R8)})
 	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(b), a = m_vreg(a)})
 	m_emit(&fn, M_Instr{op = .Ret})
@@ -207,8 +207,9 @@ test_linear_move_hint :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, alloc.locs[int(b)].kind, M_Loc_Kind.GP)
 	testing.expect_value(t, alloc.locs[int(b)].reg, alloc.locs[int(a)].reg)
-	// The copy became a self-move and was dropped.
-	testing.expect_value(t, alloc.coalesced, 1)
+	testing.expect_value(t, alloc.locs[int(a)].reg, u8(Reg.R8))
+	// Both moves became self-moves and were dropped.
+	testing.expect_value(t, alloc.coalesced, 2)
 }
 
 @(test)

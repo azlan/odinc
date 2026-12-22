@@ -735,6 +735,13 @@ Ra_Interval :: struct {
 	end:           int,
 	weight:        f64,
 	hint:          int, // vreg to coalesce with, or -1
+	// M8.225: preferred fixed locations for the two words of the value, from
+	// the ABI moves that read or write it (call arguments, call results, the
+	// hidden result buffer, the context). The allocator tries them like a
+	// coalescing hint when the segment covers the move's position, so the
+	// move becomes a self-move and disappears.
+	fixed_hint:     [2]M_Loc,
+	fixed_hint_pos: int, // doubled MIR position of the hint-producing move, -1 if none
 	words:         u8,
 	crossed_calls: int,
 	remat:         Remat_Kind,
@@ -1093,9 +1100,17 @@ ra_reservation_blocks :: proc(reservations: []Ra_Reservation, kind: M_Loc_Kind, 
 	return false
 }
 
-// ra_find_partner picks the second register of a 2-word segment.
+// ra_find_partner picks the second register of a 2-word segment. `prefer` is
+// the ABI partner register the value's second-word move wants (M8.225), or 0.
 @(private)
-ra_find_partner :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra_Seg, gp_used, xmm_used: ^[16]bool, first: u8, reservations: []Ra_Reservation = nil) -> u8 {
+ra_find_partner :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra_Seg, gp_used, xmm_used: ^[16]bool, first: u8, reservations: []Ra_Reservation = nil, prefer: u8 = 0) -> u8 {
+	if prefer != 0 && prefer != first {
+		kind := M_Loc_Kind.XMM if ra_vreg_is_float(fn, cur.vreg) else M_Loc_Kind.GP
+		used := xmm_used[Xmm(prefer)] if kind == .XMM else gp_used[Reg(prefer)]
+		if !used && !ra_reservation_blocks(reservations, kind, prefer, cur.vreg, cur.start) && ra_seg_reg_ok(prefer, kind, active, segs, cur) {
+			return prefer
+		}
+	}
 	if ra_vreg_is_float(fn, cur.vreg) {
 		for x in XMM_ALLOCATABLE {
 			if xmm_used[x] || u8(x) == first {
@@ -1128,7 +1143,7 @@ ra_find_partner :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra
 // a vreg's first segment), then any free register of the right bank, then a
 // partner register for 2-word values.
 @(private)
-ra_pick_regs :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra_Seg, gp_used, xmm_used: ^[16]bool, hint: M_Loc, has_hint: bool, reservations: []Ra_Reservation = nil) -> (M_Loc, bool) {
+ra_pick_regs :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra_Seg, gp_used, xmm_used: ^[16]bool, hint: M_Loc, has_hint: bool, reservations: []Ra_Reservation = nil, hint2: M_Loc = {}, has_hint2 := false) -> (M_Loc, bool) {
 	is_float := ra_vreg_is_float(fn, cur.vreg)
 	words := int(ra_vreg_words(fn, cur.vreg))
 	picked := M_Loc{}
@@ -1137,7 +1152,11 @@ ra_pick_regs :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra_Se
 		if bank_ok && !ra_reservation_blocks(reservations, hint.kind, hint.reg, cur.vreg, cur.start) && ra_seg_loc_ok(hint, active, segs, cur) {
 			picked = M_Loc{kind = hint.kind, reg = hint.reg}
 			if words == 2 {
-				picked.reg2 = ra_find_partner(fn, cur, active, segs, gp_used, xmm_used, picked.reg, reservations)
+				prefer := u8(0)
+				if has_hint2 && hint2.kind == hint.kind {
+					prefer = hint2.reg
+				}
+				picked.reg2 = ra_find_partner(fn, cur, active, segs, gp_used, xmm_used, picked.reg, reservations, prefer)
 				if picked.reg2 == 0 {
 					picked = M_Loc{}
 				}
@@ -1398,7 +1417,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 	present := make([]bool, nv)
 	defer delete(present)
 	for &iv, i in intervals {
-		iv = Ra_Interval{vreg = i, start = max(int), end = -1, hint = -1, remat_inst = -1, words = ra_vreg_words(fn, i)}
+		iv = Ra_Interval{vreg = i, start = max(int), end = -1, hint = -1, fixed_hint_pos = -1, remat_inst = -1, words = ra_vreg_words(fn, i)}
 	}
 	// Use positions per vreg (sorted): needed for split points and weights.
 	raw_use_vreg := make([dynamic]int)
@@ -1633,6 +1652,40 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 	for &h in hint_of {
 		h = -1
 	}
+	// M8.225: ABI moves. A Mov between a vreg and a fixed ABI register (call
+	// argument/result, hidden result buffer, context) makes that register a
+	// preferred location for the vreg: allocated there, the move is a
+	// self-move and the rewrite drops it.
+	fixed_hint := make([][2]M_Loc, nv)
+	fixed_hint_pos := make([]int, nv)
+	defer delete(fixed_hint)
+	defer delete(fixed_hint_pos)
+	for &p in fixed_hint_pos {
+		p = -1
+	}
+	for &inst, i in fn.insts {
+		if inst.op != .Mov {
+			continue
+		}
+		dv, dw := int(inst.dst.id), int(inst.dst.word)
+		sv, sw := int(inst.a.id), int(inst.a.word)
+		switch {
+		case inst.dst.kind == .VReg && (inst.a.kind == .GP || inst.a.kind == .XMM):
+			if dw < 2 && fixed_hint[dv][dw].kind == .None {
+				fixed_hint[dv][dw] = M_Loc{kind = inst.a.kind == .GP ? .GP : .XMM, reg = u8(inst.a.id)}
+				if dw == 0 {
+					fixed_hint_pos[dv] = 2 * i
+				}
+			}
+		case (inst.dst.kind == .GP || inst.dst.kind == .XMM) && inst.a.kind == .VReg:
+			if sw < 2 && fixed_hint[sv][sw].kind == .None {
+				fixed_hint[sv][sw] = M_Loc{kind = inst.dst.kind == .GP ? .GP : .XMM, reg = u8(inst.dst.id)}
+				if sw == 0 {
+					fixed_hint_pos[sv] = 2 * i + 1
+				}
+			}
+		}
+	}
 	for &inst in fn.insts {
 		if inst.op != .Mov || inst.dst.kind != .VReg || inst.a.kind != .VReg {
 			continue
@@ -1648,6 +1701,8 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 		if hint_of[i] >= 0 {
 			iv.hint = hint_of[i]
 		}
+		iv.fixed_hint = fixed_hint[i]
+		iv.fixed_hint_pos = fixed_hint_pos[i]
 	}
 
 	// Spill weights: uses normalized by interval length, with a bonus for
@@ -1751,10 +1806,21 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 			ordered_remove(&active, 0)
 		}
 		hint := M_Loc{}
+		hint2 := M_Loc{}
 		has_hint := false
+		has_hint2 := false
 		{
 			iv := &intervals[segs[si].vreg]
-			if iv.hint >= 0 && segs[si].start == iv.start && seg_head[iv.hint] >= 0 {
+			if iv.fixed_hint[0].kind != .None && iv.fixed_hint_pos >= 0 && segs[si].start <= iv.fixed_hint_pos && iv.fixed_hint_pos <= segs[si].end {
+				// M8.225: the ABI move reading or writing this value wants it
+				// in a fixed register.
+				hint = iv.fixed_hint[0]
+				has_hint = true
+				if iv.fixed_hint[1].kind != .None {
+					hint2 = iv.fixed_hint[1]
+					has_hint2 = true
+				}
+			} else if iv.hint >= 0 && segs[si].start == iv.start && seg_head[iv.hint] >= 0 {
 				// The hint is the value a move reads: look at its location just
 				// before the current position (it may expire exactly here).
 				hint_pos := segs[si].start - 1
@@ -1769,7 +1835,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 			}
 		}
 		for {
-			loc, ok := ra_pick_regs(fn, &segs[si], active[:], segs[:], &gp_used, &xmm_used, hint, has_hint, reservations[:])
+			loc, ok := ra_pick_regs(fn, &segs[si], active[:], segs[:], &gp_used, &xmm_used, hint, has_hint, reservations[:], hint2, has_hint2)
 			if ok {
 				segs[si].loc = loc
 				segs[si].state = .Active
