@@ -91,6 +91,11 @@ Session_File_Ranges :: struct {
 	// range for a procedure without a body keeps the list aligned with the
 	// file's procedure group.
 	procs: [][2]int,
+	// True when a procedure body contains another (a nested procedure): the
+	// token walk then attributes the nested tokens to the enclosing body, so
+	// a nested edit could not be told from its parent's. The session resume
+	// refuses such a file rather than re-check the wrong procedure.
+	has_nested: bool,
 }
 
 // Session_Body_Ranges maps a source file path to its procedure body ranges.
@@ -171,6 +176,27 @@ session_body_ranges :: proc(file: ^ast.File, loaded: ^packages.Loaded) -> (r: Se
 			r.by_path[included[k]].procs[next[k]] = [2]int{bpos, p.end_pos}
 		}
 		next[k] += 1
+	}
+	// Procedures are in source order, so a range that starts before the
+	// previous one ended is nested inside it (a procedure declared in a body).
+	for k in 0 ..< len(included) {
+		if counts[k] == 0 {
+			continue
+		}
+		fr := r.by_path[included[k]]
+		max_end := 0
+		for rg in fr.procs {
+			if rg[0] == rg[1] {
+				continue
+			}
+			if rg[0] < max_end {
+				fr.has_nested = true
+			}
+			if rg[1] > max_end {
+				max_end = rg[1]
+			}
+		}
+		r.by_path[included[k]] = fr
 	}
 	return r, true
 }
@@ -294,9 +320,8 @@ Pkg_Match_Status :: enum {
 	// equal): the stored session is valid as-is.
 	Match,
 	// Some file changed only inside procedure bodies: the entry may be
-	// resumed if those procedures are re-checked from the new text. The
-	// edited files' records are appended to the dirty list in pairs of
-	// (path, per-procedure changed flags).
+	// resumed if those procedures are re-checked from the new text. One
+	// Session_Dirty_File per edited file is appended to the dirty list.
 	Dirty,
 	// A declaration or the file set changed: the entry is discarded.
 	Reject,
@@ -328,7 +353,7 @@ Session_Dirty_File :: struct {
 }
 
 @(private)
-session_pkg_record_match :: proc(rec: ^Session_Pkg_Record, cur: ^Session_Pkg_Record, dirty: ^[dynamic]Session_Dirty_File) -> Pkg_Match_Status {
+session_pkg_record_match :: proc(rec: ^Session_Pkg_Record, cur: ^Session_Pkg_Record, ranges: ^Session_Body_Ranges, dirty: ^[dynamic]Session_Dirty_File) -> Pkg_Match_Status {
 	if len(cur.files) != len(rec.files) {
 		return .Reject
 	}
@@ -348,6 +373,16 @@ session_pkg_record_match :: proc(rec: ^Session_Pkg_Record, cur: ^Session_Pkg_Rec
 		if cf.decl != sf.decl {
 			// A declaration, a signature, a constant, an import or the
 			// file set changed.
+			return .Reject
+		}
+		if ranges != nil && ranges.by_path[cf.path].has_nested {
+			// A nested procedure's tokens are attributed to its enclosing
+			// body, so a nested edit could not be told from its parent's:
+			// re-checking the wrong procedure is not allowed, the full
+			// check is always correct.
+			if session_persist_debug() {
+				fmt.eprintfln("session persist: %q declares nested procedures, body edit not attributable", cf.path)
+			}
 			return .Reject
 		}
 		changed, align_ok := session_file_changed_procs(sf.body, cf.body)
@@ -401,7 +436,7 @@ session_graph_records_match :: proc(records: []Session_Pkg_Record, loaded: ^pack
 		if !cur_ok {
 			return false, checked, nil
 		}
-		status := session_pkg_record_match(&rec, &cur, &dirty_dyn)
+		status := session_pkg_record_match(&rec, &cur, ranges_ready ? &ranges : nil, &dirty_dyn)
 		delete(cur.files)
 		if status == .Reject {
 			return false, checked, nil

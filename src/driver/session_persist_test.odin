@@ -132,6 +132,30 @@ test_session_file_identity :: proc(t: ^testing.T) {
 	testing.expect(t, nested_rec.body[1] != base_rec.body[1], "nested declaration did not change the body identity")
 }
 
+// Nested procedure bodies overlap their parent's: the range collector must
+// mark the file so the resume refuses it instead of attributing the nested
+// tokens to the parent (and re-checking the wrong procedure).
+@(test)
+test_session_body_ranges_nested :: proc(t: ^testing.T) {
+	text := "package main\n\nouter :: proc() -> int {\n\tinner :: proc() -> int {\n\t\treturn 1\n\t}\n\treturn inner()\n}\n"
+	f := dep_guard_parse(text)
+	testing.expect(t, f != nil, "test source did not parse")
+	if f == nil {
+		return
+	}
+	for &p in f.procs {
+		p.source_id = 2
+	}
+	loaded: packages.Loaded
+	append(&loaded.packages, packages.Loaded_Package{})
+	append(&loaded.packages[0].files, "nested.odin")
+	append(&loaded.packages[0].file_included, true)
+	ranges, ok := session_body_ranges(f, &loaded)
+	defer session_body_ranges_destroy(&ranges)
+	testing.expect(t, ok, "body ranges unavailable")
+	testing.expect(t, ranges.by_path["nested.odin"].has_nested, "nested procedures not detected")
+}
+
 // The package record verdict: content-equal and code-equal are Match, a
 // declaration-equal file with a changed body is Dirty with exactly the edited
 // procedures flagged, anything else Rejects.
@@ -152,14 +176,14 @@ test_session_pkg_record_match :: proc(t: ^testing.T) {
 	// Content equal: Match.
 	cur := mk(1, 99, 99, []u64{99})
 	defer delete(cur.files)
-	testing.expect_value(t, session_pkg_record_match(&stored, &cur, &dirty), Pkg_Match_Status.Match)
+	testing.expect_value(t, session_pkg_record_match(&stored, &cur, nil, &dirty), Pkg_Match_Status.Match)
 	// Code equal (comment edit): Match.
 	cur = mk(5, 2, 99, []u64{99})
-	testing.expect_value(t, session_pkg_record_match(&stored, &cur, &dirty), Pkg_Match_Status.Match)
+	testing.expect_value(t, session_pkg_record_match(&stored, &cur, nil, &dirty), Pkg_Match_Status.Match)
 	delete(cur.files)
 	// Declaration equal, second body changed: Dirty with [false, true].
 	cur = mk(5, 6, 3, []u64{10, 12})
-	testing.expect_value(t, session_pkg_record_match(&stored, &cur, &dirty), Pkg_Match_Status.Dirty)
+	testing.expect_value(t, session_pkg_record_match(&stored, &cur, nil, &dirty), Pkg_Match_Status.Dirty)
 	testing.expect_value(t, len(dirty), 1)
 	if len(dirty) == 1 {
 		testing.expect_value(t, len(dirty[0].changed), 2)
@@ -170,11 +194,11 @@ test_session_pkg_record_match :: proc(t: ^testing.T) {
 	delete(cur.files)
 	// Declaration differs: Reject.
 	cur = mk(5, 6, 4, []u64{10, 11})
-	testing.expect_value(t, session_pkg_record_match(&stored, &cur, &dirty), Pkg_Match_Status.Reject)
+	testing.expect_value(t, session_pkg_record_match(&stored, &cur, nil, &dirty), Pkg_Match_Status.Reject)
 	delete(cur.files)
 	// Procedure list changed: Reject.
 	cur = mk(5, 6, 3, []u64{10})
-	testing.expect_value(t, session_pkg_record_match(&stored, &cur, &dirty), Pkg_Match_Status.Reject)
+	testing.expect_value(t, session_pkg_record_match(&stored, &cur, nil, &dirty), Pkg_Match_Status.Reject)
 	delete(cur.files)
 }
 

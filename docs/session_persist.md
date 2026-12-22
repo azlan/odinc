@@ -737,8 +737,9 @@ order).
   edited file's procedures are re-mapped by their unique program name, so an
   edit can never be spliced into the wrong checked procedure.
 - Any doubt falls back to the full check: a changed declaration identity, a
-  procedure list that does not align, a generic or uncharted procedure, an
-  ambiguous name, or a recheck failure.
+  procedure list that does not align, a file with nested procedures (their
+  tokens overlap the enclosing body, so an edit could not be attributed),
+  a generic or uncharted procedure, an ambiguous name, or a recheck failure.
 
 ### Measurements
 
@@ -756,7 +757,11 @@ parent fbf10d5b); one-proc code edit in `src/common/fuzzy.odin`:
 
 The code edit is the row this round targets: before, the entry was rejected by
 the package records and the build ran the full pipeline; after, it resumes and
-re-checks one procedure. One instrumented run of the edit, before: session entry
+re-checks one procedure. The comment row is the image cache answering; with
+the image entries removed so the session decides, the same comment edit
+measured over 3 interleaved rounds is 1345.6 -> 561.6 ms (before, the path
+comparison rejected the entry; after, the code identity accepts it and
+nothing is re-checked). One instrumented run of the edit, before: session entry
 load 25.5, sema 476.8, emit replay load 65.4, session save 226.7, total 998.3.
 After: entry load 29.3, session import ~190 (payload 124.3, type table 13.6,
 5978 procedure hashes 52.4), the dependency re-parse/guards/re-check inside the
@@ -773,3 +778,22 @@ The resumed binary was checked against a full build of the same source: `ols
 version` output and exit code identical, and the LSP `initialize` reply
 byte-identical (1260 bytes); the binary itself differs, as documented in
 section 8 (a resumed build re-emits into the previous layout).
+
+### Verification
+
+- Unit: `driver.test_session_file_identity` (a body edit, length-changing
+  included, keeps the declaration identity and moves exactly the edited body;
+  signature, constant and nested-declaration edits behave as designed),
+  `driver.test_session_pkg_record_match` (Match/Dirty/Reject verdicts and the
+  per-procedure flags), plus the existing session tests;
+  `sema.test_session_roundtrip`.
+- E2E: `session_dependency_body_edit_resumes` (a dependency body edit resumes
+  from the saved entry, re-checks without a `sema` line, and the binary is
+  byte-identical to a full build) and
+  `session_dependency_declaration_edit_falls_back` (a declaration edit of the
+  same file is rejected and still builds the right program). The full e2e
+  suite passes (1485 cases).
+- Suites: src/sema, src/driver, src/backend/x64 and src/ir unit tests pass.
+- `tools/incr_diff.py` on strings, fmt, slice and encoding/json: 4/4 agree,
+  0 diverge (byte-exact; the json test binary exits with SIGSEGV on both
+  sides, as before).
