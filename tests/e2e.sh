@@ -10667,6 +10667,28 @@ else
 	echo "FAIL odinc_test_mode_relative_output: bare relative -o binary not launched" >&2
 	fail=$((fail + 1))
 fi
+# The same relative -o with the incremental daemon: the daemon writes the
+# output, and it may have been spawned by an earlier client from another
+# working directory, so the path it receives must be absolute (resolving the
+# relative name in the client). Invariant: a cache hit never changes the
+# output - the binary must land where the client's relative path points.
+REL_CACHE="$TMP/rel_out_cache"
+REL_DIR="$TMP/rel_out"
+mkdir -p "$REL_DIR"
+cp "$TEST_MODE_DIR/tests.odin" "$REL_DIR/tests.odin"
+rel_build() {
+	local dir="$1"
+	shift
+	( cd "$dir" && timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$REL_CACHE" "$ODIN_BIN" "$@" >/dev/null 2>&1 )
+}
+if rel_build "$TMP" test "$REL_DIR/tests.odin" -o "$REL_DIR/bin" &&
+   rel_build "$REL_DIR" test tests.odin -o rel_test_bin; then
+	echo "ok   odinc_test_mode_relative_output_daemon"
+	pass=$((pass + 1))
+else
+	echo "FAIL odinc_test_mode_relative_output_daemon: daemon wrote the output outside the client cwd" >&2
+	fail=$((fail + 1))
+fi
 build_and_run when_odin_test_build_mode 42 'package main
 main :: proc() -> int {
 	when ODIN_TEST {
@@ -21225,6 +21247,85 @@ EOF
 	fi
 else
 	echo "FAIL build_iface_folded_alias_refuses_address_taken: initial build failed" >&2
+# A refused package-emission replay inside a pruned package must abort the
+# attempt, never emit a stub. base:runtime's procedures are all marked
+# `is_builtin_wrapper` by the package loader, and many of them have real
+# bodies, so the wrapper exemption let a TLS-refused __init_context record
+# fall through to the emitter, which produced an empty body: the default
+# context stayed uninitialized (a map read then returned wrong values) and
+# the build completed without a retry. Invariant: a cache hit never changes
+# the output. The seed program gives the store a runtime record with a
+# different TLS template; the warm build rewrites runtime's manifest at this
+# program's package index; the probe build then prunes runtime and must still
+# produce the same binary as a plain build.
+BI2_DIR="$TMP/biface_stub"
+BI2_CACHE="$TMP/biface_stub_cache"
+mkdir -p "$BI2_DIR"
+bi2_build() {
+	local spec="$1"
+	shift
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$BI2_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_CACHE="$spec" "$ODIN_BIN" build "$@"
+}
+cat > "$BI2_DIR/seed.odin" <<'EOF'
+package main
+
+import "core:fmt"
+
+@(thread_local) counter: int
+
+main :: proc() -> int {
+	counter += 1
+	fmt.println("seed", counter)
+	return 42
+}
+EOF
+cat > "$BI2_DIR/map_prog.odin" <<'EOF'
+package main
+
+main :: proc() -> int {
+	if context.allocator.procedure == nil { return 1 }
+	if context.temp_allocator.procedure == nil { return 2 }
+	if context.random_generator.procedure == nil { return 3 }
+	m := make(map[string]int)
+	m["a"] = 7
+	m["a"] += 1
+	if m["a"] != 8 { return 4 }
+	return 42
+}
+EOF
+cp "$BI2_DIR/map_prog.odin" "$BI2_DIR/warm.odin"
+cp "$BI2_DIR/map_prog.odin" "$BI2_DIR/probe.odin"
+bi2_ok=1
+# 1. Seed: a session would force an unpruned load later, so opt it out.
+if ! bi2_build all,-session_persist "$BI2_DIR/seed.odin" -o "$BI2_DIR/seed" >/dev/null 2>&1 ||
+   ! ep_run_exit "$BI2_DIR/seed" 42; then
+	bi2_ok=0
+fi
+# 2. Warm: runtime's manifest is rewritten at this program's package index.
+if (( bi2_ok == 1 )); then
+	if ! bi2_build all "$BI2_DIR/warm.odin" -o "$BI2_DIR/warm" >/dev/null 2>&1 ||
+	   ! ep_run_exit "$BI2_DIR/warm" 42; then
+		bi2_ok=0
+	fi
+fi
+# 3. Probe: a fresh path, so runtime is pruned; the record is refused by TLS.
+bi2_pruned=0
+if (( bi2_ok == 1 )); then
+	if bi2_build all "$BI2_DIR/probe.odin" -o "$BI2_DIR/probe" -show-timings >"$TMP/bi3.out" 2>"$TMP/bi3.err" &&
+	   ep_run_exit "$BI2_DIR/probe" 42 &&
+	   grep -q "interface load" "$TMP/bi3.err"; then
+		bi2_pruned=1
+	fi
+	if ! timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 "$ODIN_BIN" build "$BI2_DIR/probe.odin" -o "$BI2_DIR/probe_plain" >/dev/null 2>&1; then
+		bi2_ok=0
+	fi
+fi
+if (( bi2_ok == 1 && bi2_pruned == 1 )) && cmp -s "$BI2_DIR/probe" "$BI2_DIR/probe_plain"; then
+	echo "ok   build_iface_refused_replay_never_emits_stub"
+	pass=$((pass + 1))
+else
+	echo "FAIL build_iface_refused_replay_never_emits_stub: cached build differs" >&2
+	cat "$TMP/bi3.err" >&2 || true
 	fail=$((fail + 1))
 fi
 
