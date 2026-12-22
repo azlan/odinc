@@ -580,3 +580,111 @@ The 53-suite cache differential (`tools/incr_diff.py`, default mode) ran on
 a 10-suite subset - strings, fmt, mem, math, slice, strconv, sort, bytes,
 encoding/json, os - with 10/10 suites agreeing and 0 diverging, so the
 default path's replay and interface-cache behavior is unchanged.
+
+## Fifth pass: stage-2 measurement - no wall win anywhere, and the merge is not deterministic
+
+Date: 2026-12-22. Branch `perf/threaded-checker-stage2` (from main `cacf4dc5`,
+which already contains stage 1). **No compiler changes**: the measurements below
+say whole-body parallelism cannot win on the available workloads, and they
+found a determinism failure in the gated merge that rules out enabling it
+independently of speed. Numbers: `-o:speed` build, `ODINC_NO_CACHE=1`,
+`ODIN_ROOT=/home/server/code/Odin`, forced pool engagement
+(`ODINC_DEBUG_PAR_MIN_JOBS=1`), 7 workers unless noted, 8 cores.
+
+### Wall and instructions (best-of-3/5 wall; `perf stat -e instructions:u`)
+
+| workload | serial | pool only | pool + journal merge |
+|---|---:|---:|---:|
+| bst check | 0.10 s | 0.12 s | 0.12 s |
+| core:slice merged check | 1.61 s | 1.65 s | 1.64 s |
+| OLS check | 0.36 s | 0.42 s | 0.63 s |
+| odinc self-check | 1.10 s | 1.17 s | 1.76 s |
+
+| workload | serial instr | pool instr | merge instr |
+|---|---:|---:|---:|
+| bst | 411.4 M | 445.8 M (+8.4%) | 446.0 M (+8.4%) |
+| core:slice merged | 5.110 B | 5.174 B (+1.3%) | 5.184 B (+1.4%) |
+| OLS | 1.235 B | 1.365 B (+10.5%) | 1.959 B (+58.6%) |
+| odinc self-check | 3.340 B | 3.475 B (+4.0%) | 4.889 B (+46%) |
+
+Every configuration is slower than serial in wall and instructions. The merge
+run's extra instructions are speculative checks that are later thrown away,
+not merge-apply work (below).
+
+### Where the bodies are (`-show-timings`; per-body timing in the serial loop)
+
+| workload | bodies | bodies >= 2 ms | largest body |
+|---|---:|---:|---:|
+| bst | 0.5 ms | 0 | - |
+| core:slice merged | 1445 ms | 11, 1296 ms total | `test_sort_element_sizes` 687 ms; then 306, 82, 79, 65 ms |
+| OLS | 127 ms | 6, 46 ms total | `semantics_references` 8.9 ms |
+| odinc self-check | 601 ms (pass 2) | - | - |
+
+The slice makespan floor is a single 687 ms body (a test helper that creates
+thousands of generic instantiations inline): even perfect whole-body
+parallelism of everything else leaves slice above ~0.7 s, and that body is not
+a candidate at all (nested declarations, see pass 3/4). OLS's six heaviest
+bodies are 46 ms of 127 ms and are likewise not mergeable.
+
+### Candidates, merges and reject reasons (7 workers)
+
+| workload | candidates | pure-merged (old path) | journaled merges | reject reasons |
+|---|---:|---:|---:|---|
+| bst (check) | 4 | 4 | 0 | - |
+| core:slice merged (check) | 8 | 7 | 0 | 1 census (group 1) |
+| OLS, pool only (check) | 250 | 244 | - | 6 fell back |
+| OLS, merge (check) | 409 | 353 | 0 | 22 diff-unsupported (17 `Aliases`, 2 `Named_Ids`, 1 shared state), 26 census (group 1) |
+| odinc self-check | (thousands) | - | - | merge wall 1.76 s vs 1.10 s serial |
+
+(Build runs of the merged slice suite do merge 1-3 journaled bodies per run -
+the runtime/os helpers in the determinism section below - so the build-mode
+census differs from the check-mode one.)
+
+Census group 1 is `structs`/`unions`/`generic_insts`/`generic_structs` growth:
+a serial body before the merge position created a generic instantiation, so
+every later journaled body is conservatively rejected. The scratch type-table
+clone is *never reached* on these workloads - all journaled bodies are rejected
+by the census first - so the pass-4 note that it dominates OLS no longer holds
+in this tree. Merge-mode cost is pool-side: admitting template-calling bodies
+raises speculative body work from 39 ms to 195 ms on OLS at 7 workers, plus
+a full worker-clone rebuild after every dirty task.
+
+### Byte identity (build, 7 workers, merge gate on, sha256 of the produced binary)
+
+| workload | runs | identical to serial |
+|---|---:|---:|
+| hello | 10 | 10 |
+| bst | 10 | 10 |
+| OLS | 10 | 10 |
+| core:slice merged | 10 | **9** |
+| core:slice merged (repeat batch) | 40 | **38** |
+| core:slice merged, pool only (no merge) | 40 | 40 |
+| core:slice merged, serial | 40 | 40 |
+| core:slice merged, merge gate on, journal merges disabled | 40 | 40 |
+| core:slice merged, merge gate on, 1 worker | 30 | 30 |
+
+The merge path is **not deterministic** at 7 workers: ~5% of slice builds
+(5 of 80) differ from serial and from each other, while serial, pool-only and
+journal-merges-disabled are stable over 40 runs each. The number of merged
+bodies varies run to run, and so does *which* bodies merge: over 30 debug runs
+the merged set took 7 distinct shapes - `get_environment_color` merged in all
+30, `get_is_dumb` in 27, `alloc_from_memory_block` in 3,
+`init_standard_stream_status` in 2, `heap_allocator_proc` and `get_no_color`
+in 1 each. Both a divergent binary and the serial binary pass the merged slice
+suite (`PASSED 18`), so the difference is in type IDs / procedure order /
+layout, not observed test behavior - but byte identity is the gate. The
+mechanism is the documented stale-snapshot class (a worker's check reads state
+that depends on which bodies ran before it on that worker / on un-journaled
+caches), which the read journal does not yet catch.
+
+### Conclusion
+
+Whole-body parallelism is a dead end for these workloads as measured: the
+parallelizable bodies are small (slice 8 candidates of a 1.45 s body phase;
+OLS 250-409 of ~127 ms), the expensive bodies are the floor and are not
+candidates, and even the pool alone loses wall time and instructions
+everywhere. The journal merge adds a determinism failure on top. Not enabling;
+the remaining blockers are unchanged from pass 4 (complete read journal,
+owner-pruned duplicate remap, generic-instantiation/alias/named-id replay) and
+a fix for the worker-state nondeterminism above.
+
