@@ -4011,13 +4011,21 @@ ast_proc_index_find :: proc(file: ^ast.File, callee: string) -> int {
 		if _, dup_base := idx.by_base_nonpoly[base]; !dup_base {
 			idx.by_base_nonpoly[base] = idx.indexed + cand_i
 		}
+		// The package-qualified key constrains a qualified callee to its own
+		// package (see proc_base_lookup_key).
+		pkey := proc_base_lookup_key(cand.name)
+		if pkey != base {
+			if _, dup_pkey := idx.by_base_nonpoly[pkey]; !dup_pkey {
+				idx.by_base_nonpoly[pkey] = idx.indexed + cand_i
+			}
+		}
 	}
 	idx.indexed = len(file.procs)
 	cache.files[file] = idx
 	if pi, ok := idx.by_name[callee]; ok {
 		return pi
 	}
-	if pi, ok := idx.by_base_nonpoly[call_base_name(callee)]; ok {
+	if pi, ok := idx.by_base_nonpoly[proc_base_lookup_key(callee)]; ok {
 		return pi
 	}
 	return -1
@@ -4052,7 +4060,7 @@ const_env_find_ast_proc :: proc(env: ^Const_Env, callee: string) -> ^ast.Proc {
 	} else if env.ast_proc_index_file == env.ast_file {
 		if idx, ok := env.ast_proc_by_name[callee]; ok {
 			pi = idx
-		} else if idx2, ok2 := env.ast_proc_by_base_nonpoly[call_base_name(callee)]; ok2 {
+		} else if idx2, ok2 := env.ast_proc_by_base_nonpoly[proc_base_lookup_key(callee)]; ok2 {
 			pi = idx2
 		}
 	} else if env.ast_proc_scans < AST_PROC_SCAN_LIMIT {
@@ -4063,18 +4071,29 @@ const_env_find_ast_proc :: proc(env: ^Const_Env, callee: string) -> ^ast.Proc {
 		// One pass: an exact match wins and ends the scan, otherwise the
 		// first non-polymorphic base-name match is kept.
 		base := call_base_name(callee)
+		pkey := proc_base_lookup_key(callee)
 		base_i := -1
+		pkey_i := -1
 		for &cand, cand_i in env.ast_file.procs {
 			if cand.name == callee {
 				pi = cand_i
 				break
 			}
-			if base_i < 0 && len(cand.poly_names) == 0 && call_base_name_is(cand.name, base) {
-				base_i = cand_i
+			if len(cand.poly_names) == 0 {
+				if base_i < 0 && call_base_name_is(cand.name, base) {
+					base_i = cand_i
+				}
+				if pkey_i < 0 && proc_base_lookup_key(cand.name) == pkey {
+					pkey_i = cand_i
+				}
 			}
 		}
 		if pi < 0 {
-			pi = base_i
+			pi = pkey_i
+			// An unqualified callee still matches any package's procedure.
+			if pi < 0 && pkey == base {
+				pi = base_i
+			}
 		}
 	} else {
 		if env.ast_proc_by_name != nil { delete(env.ast_proc_by_name) }
@@ -4092,11 +4111,17 @@ const_env_find_ast_proc :: proc(env: ^Const_Env, callee: string) -> ^ast.Proc {
 			if _, exists_b := env.ast_proc_by_base_nonpoly[base_cand]; !exists_b {
 				env.ast_proc_by_base_nonpoly[base_cand] = cand_i
 			}
+			pkey_cand := proc_base_lookup_key(cand.name)
+			if pkey_cand != base_cand {
+				if _, exists_p := env.ast_proc_by_base_nonpoly[pkey_cand]; !exists_p {
+					env.ast_proc_by_base_nonpoly[pkey_cand] = cand_i
+				}
+			}
 		}
 		env.ast_proc_index_file = env.ast_file
 		if idx, ok := env.ast_proc_by_name[callee]; ok {
 			pi = idx
-		} else if idx2, ok2 := env.ast_proc_by_base_nonpoly[call_base_name(callee)]; ok2 {
+		} else if idx2, ok2 := env.ast_proc_by_base_nonpoly[proc_base_lookup_key(callee)]; ok2 {
 			pi = idx2
 		}
 	}
@@ -12473,6 +12498,28 @@ declared_base_name :: proc(name: string) -> string #no_bounds_check {
 		j += 1
 	}
 	return name[i:j]
+}
+
+// proc_base_lookup_key is the fallback key under which a procedure is found
+// when only its base name was requested. A package-qualified name keeps its
+// package prefix ("__pkg4$sign$file2" -> "__pkg4$sign") so the fallback can
+// never resolve to a same-named procedure of another package: the flattened
+// AST of a merged test program holds every imported package's procedures, and
+// hlsl.sign must not execute core:time/datetime/internal.sign. An unqualified
+// name keys on its plain base name, matching any package as before.
+@(private)
+proc_base_lookup_key :: proc(name: string) -> string #no_bounds_check {
+	pfx := package_prefix_of_name(name)
+	if pfx == "" {
+		return call_base_name(name)
+	}
+	rest := name[len(pfx):]
+	for i in 0 ..< len(rest) {
+		if rest[i] == '$' {
+			return name[:len(pfx) + i]
+		}
+	}
+	return name
 }
 
 register_proc_index :: proc(program: ^checked.Program, name: string, idx: int) {

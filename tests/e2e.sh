@@ -19722,6 +19722,18 @@ main :: proc() {
 	fmt.println(linalg.cross(q1, q2))
 }'
 
+# Regression: the const evaluator's base-name proc fallback must not cross
+# package boundaries. The flattened AST holds every package's procedures, so a
+# qualified callee like hlsl.sign used to execute a same-named proc of another
+# package (core:time/datetime/internal's sign) and fold this #assert false.
+build_and_run const_qualified_callee_same_base 42 'package main
+import "core:math/linalg/hlsl"
+import "core:testing"
+main :: proc() -> int {
+	#assert(type_of(hlsl.sign(hlsl.uint(1))) == hlsl.int)
+	return 42
+}'
+
 build_and_run_output complex_abs_scales_to_avoid_overflow 0 'true true 5' 'package main
 
 import "core:fmt"

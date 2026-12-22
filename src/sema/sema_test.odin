@@ -2533,6 +2533,26 @@ test_call_base_name_is :: proc(t: ^testing.T) {
 	}
 }
 
+// The base-name fallback of the const evaluator's proc lookup keeps a
+// package-qualified callee inside its own package: the flattened AST of a
+// merged program holds every package's procedures, so __pkg4$sign must not
+// resolve to __pkg10$sign.
+@(test)
+test_proc_base_lookup_key :: proc(t: ^testing.T) {
+	expect := proc(t: ^testing.T, name, want: string) {
+		got := proc_base_lookup_key(name)
+		testing.expectf(t, got == want, "proc_base_lookup_key(%q) = %q, want %q", name, got, want)
+	}
+	expect(t, "foo", "foo")
+	expect(t, "foo$T=int", "T=int")
+	expect(t, "__pkg1$foo", "__pkg1$foo")
+	expect(t, "__pkg1$foo$file0", "__pkg1$foo")
+	expect(t, "__pkg1$foo$T=int", "__pkg1$foo")
+	expect(t, "__pkg10$sign", "__pkg10$sign")
+	// A different package with the same base name is a different key.
+	testing.expect(t, proc_base_lookup_key("__pkg4$sign") != proc_base_lookup_key("__pkg10$sign"))
+}
+
 // A bit_set constant with an explicit backing type wider than 128 bits
 // may name elements above bit 127 in every constant-required context: a
 // `::` constant, constant operators, and a file-scope global initializer
