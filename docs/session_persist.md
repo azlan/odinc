@@ -470,3 +470,92 @@ the e2e case asserts byte equality on a small program.
   LSP initialize identically to a full build.
 
 
+## M8.211 (tentative) - directory entries on the daemon path
+
+Status: implemented for the conservative case. A directory entry (`odinc build
+src/`) now talks to the same daemon as a file entry: body edits of imported
+files and of the entry package's files beyond the first are served by the
+per-file recheck path, the first entry file by the main-edit path. Everything
+else falls back exactly as before.
+
+### The gap and where the time went
+
+`can_incremental` was `!entry.is_dir`, so a directory entry never created an
+`Incremental_State`, never tried the daemon (`incremental_try_client` was also
+skipped) and never spawned one at the end of a build. Every edit was therefore
+the full pipeline. Measured on OLS (private cache, 5 interleaved rounds, medians
+of `-show-timings` total, one-proc code edit in `src/common/fuzzy.odin`):
+
+| build | file entry | directory entry |
+| --- | ---: | ---: |
+| one-proc code edit, before | 170.7 | 1263.0 |
+| one-proc code edit, after | 166.6 | **73.0** |
+
+The directory entry's edit was the full build. One instrumented run (837 ms
+total, warmer cache than the benchmark) spent: load packages 95, sema 504
+(bodies 332, ast_reach 72, signatures 34), emit replay load 69, emission 34,
+dynamic link 12, emission save 16, image store 98, write 9; the benchmark's
+1263 ms median is the same pipeline under load and with the comment edit
+before it. The file entry's edit was already daemon-served after M8.200.
+
+Why a directory entry could not use the daemon: the daemon's session describes
+one *main file* (`state.main_abs`, re-read and re-parsed per request) plus a
+list of imported files. A directory entry's entry package is a set of files
+merged into one flattened AST (file 0 keeps source id 1, the rest get 2..N
+before the imported files), so there was no single main file to key or edit.
+
+### Design
+
+- **The socket is keyed by the directory** (`incremental_socket_path(...,
+  abs_src, ...)`, abs_src is the absolute entry path): `odinc build src/` and
+  `odinc build src/main.odin` keep separate daemons, each with its own entry
+  shape.
+- **Entry file 0 is the main file**: `state.main_abs` is `entry.files[0].path`
+  (the sorted first file), its baseline parses from its own text, and the
+  existing main-edit path (skeleton/body hashes, const planning, per-proc
+  recheck) applies unchanged. `main_counts` is that file's declaration count,
+  and the flattened AST keeps its procedures first, so the existing index-based
+  splice is exact.
+- **The other entry files are dependency records**: `dep_files` starts with one
+  `Dep_File` per extra entry file (`entry_dep_count`, package 0, their real
+  file index, source id `j+1`), then the imported files with source ids
+  continuing after them. They are re-parsed with the environment
+  `parse_main_file` used (the file's own scanned name sets and lowering seed 0,
+  `incremental_reparse_file`), re-written with the retained package-0 tables
+  and spliced by the same guards as imported files.
+- **The entry file set is pinned**: a sorted basename list of the entry
+  package's `.odin` files is compared per request; an added, removed or renamed
+  entry file falls back. Only `.odin` files count, so an output binary written
+  into the directory does not invalidate anything.
+- **The whole-program cache text is rebuilt**: `incremental_entry_text`
+  reassembles the combined entry text (name, newline, file text, newline per
+  file) from the retained per-file texts, so a daemon-served edit stores its
+  image under the same context/seeds the next client will compute (the main
+  handler previously used the first file's text only, which would have made
+  every later no-op miss).
+- **Session persistence stays file-entry only**: the on-disk session slot and
+  its main-only-parse resume path are unchanged (`!entry.is_dir` gates), and
+  the daemon does not re-save a directory entry's session.
+- **Any doubt disables serving**: if the dependency baseline cannot be
+  captured (or the main-file baseline parse fails), `serve_disabled` is set and
+  no daemon is spawned - an entry file outside the baseline would otherwise go
+  unnoticed.
+
+A latent bug found on the way: after a *pure* emission replay (no changed
+procedure) the daemon replaced `state.cache_arena` with the empty request
+arena, destroying the storage the inherited emit cache points into; the
+following `emit_persist_save` then crashed. Both handlers now swap the arena
+only when the request actually stored a new cache (`new_cache_ar.total > 0`).
+
+### Verification
+
+- Unit: `driver.test_entry_combined_text` (the rebuilt entry text is byte-exact
+  for a directory entry and a no-op for a file entry),
+  `driver.test_dep_decl_text_guard`, `sema.test_session_roundtrip`.
+- E2E: `incremental_directory_entry_daemon` (dependency body edit, entry file
+  beyond the first, first entry file through the main path - each served from
+  the daemon and byte-identical to a full build - and an added entry file
+  falling back to a correct full build) plus the whole incremental section.
+- `tools/incr_diff.py` on stdlib suites (byte-exact).
+- The OLS binary built through the daemon runs (`ols version`) and answers an
+  LSP initialize identically to a full build.
