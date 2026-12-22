@@ -9094,6 +9094,29 @@ main :: proc() -> int {
 	return 42
 }'
 
+# One-word bit sets: '+' is union and '-' is set difference, never integer
+# add/sub (which carry between bits), for native and endian-backed storage.
+# The SSA backend lowered these as plain integer arithmetic.
+BIT_SET_ALGEBRA :: 'package main
+B16 :: bit_set[0..<8; u16]
+main :: proc() -> int {
+	a: bit_set[0..<8; u16le] = {0, 2}
+	b: bit_set[0..<8; u16le] = {1, 2, 7}
+	if u16(transmute(u16le)(a + b)) != 0x87 { return 1 }
+	if u16(transmute(u16le)(a - b)) != 0x01 { return 2 }
+	ab: bit_set[0..<8; u16be] = {0, 2}
+	bb: bit_set[0..<8; u16be] = {1, 2, 7}
+	if u16(transmute(u16be)(ab + bb)) != 0x87 { return 3 }
+	if u16(transmute(u16be)(ab - bb)) != 0x01 { return 4 }
+	s: B16 = {3}
+	s += {5}
+	s -= {3}
+	if s != (B16{5}) { return 5 }
+	return 42
+}'
+build_and_run bit_set_one_word_algebra 42 "$BIT_SET_ALGEBRA"
+build_and_run_ssa bit_set_one_word_algebra 42 "$BIT_SET_ALGEBRA"
+
 build_and_run bit_set_named_alias_compare 42 'package main
 Wide :: bit_set[0..<128]
 S :: struct { set: Wide }

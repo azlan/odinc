@@ -2219,6 +2219,30 @@ main :: proc() -> int {
 		0,
 	},
 	{
+		// One-word bit sets: '+' is union and '-' is set difference, never
+		// integer add/sub (which carry between bits), for native and
+		// endian-backed storage alike.
+		"narrow_bit_set_algebra",
+		`package main
+B16 :: bit_set[0..<8; u16]
+main :: proc() -> int {
+	a: bit_set[0..<8; u16le] = {0, 2}
+	b: bit_set[0..<8; u16le] = {1, 2, 7}
+	if u16(transmute(u16le)(a + b)) != 0x87 { return 1 }
+	if u16(transmute(u16le)(a - b)) != 0x01 { return 2 }
+	ab: bit_set[0..<8; u16be] = {0, 2}
+	bb: bit_set[0..<8; u16be] = {1, 2, 7}
+	if u16(transmute(u16be)(ab + bb)) != 0x87 { return 3 }
+	if u16(transmute(u16be)(ab - bb)) != 0x01 { return 4 }
+	s: B16 = {3}
+	s += {5}
+	s -= {3}
+	if s != (B16{5}) { return 5 }
+	return 0
+}`,
+		0,
+	},
+	{
 		// A 9-byte bit set is a two-word pair whose high word is exactly the
 		// single tail byte: membership, literals, equality, orderings, set
 		// algebra, complement (named mask), compound assignment, iteration

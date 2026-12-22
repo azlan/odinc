@@ -10710,6 +10710,26 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		#partial switch op {
 		case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 			return lower_bit_set_cmp(l, op, operand_type, x, y)
+		case .Add:
+			// One-word set algebra: '+' is union, never integer addition
+			// (which carries between bits).
+			return binary(&l.b, .Or, type_id, x, y)
+		case .Sub:
+			// '-' is difference (x &~ y), never integer subtraction (which
+			// borrows between bits). Computed on the storage word: a unary
+			// Not on the bit-set type itself has no selected form, and the
+			// operands never carry bits outside the named range, so the
+			// plain word complement is exact here.
+			size := types.size_of(l.tt, resolve_distinct_type(l.tt, operand_type))
+			xw := bit_set_word(l, x, size)
+			yw := bit_set_word(l, y, size)
+			rw := binary(&l.b, .And, types.U64, xw, unary(&l.b, .Not, types.U64, yw))
+			storage := bit_set_storage_type(size)
+			sw := rw
+			if storage != types.U64 {
+				sw = convert(&l.b, .Trunc, storage, rw)
+			}
+			return convert(&l.b, .Bitcast, operand_type, sw)
 		}
 	}
 	if k == .Complex128 && (op == .Add || op == .Sub) {
