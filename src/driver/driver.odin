@@ -912,9 +912,10 @@ check_file_attempt :: proc(src_path: string, entry: ^Entry, ast_file: ^ast.File,
 		return .Retry
 	}
 	if interfaces_on {
+		t_ifsv0 := time.tick_now()
 		saved := interface_save(iface_load.keys, &program)
 		if show_timings {
-			fmt.eprintfln("timings: interface cache %d hit, %d saved", iface_load.hits, saved)
+			fmt.eprintfln("timings: interface cache %d hit, %d saved (%.1f ms)", iface_load.hits, saved, time.duration_milliseconds(time.tick_diff(t_ifsv0, time.tick_now())))
 		}
 		// Manifests make the blobs usable at discovery time. Only packages
 		// whose interface is complete enough to replace their AST get one.
@@ -1865,9 +1866,10 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 	}
 	if prune_on {
 		// Populate the store from builds too, exactly like `check` does.
+		t_ifsv0 := time.tick_now()
 		saved := interface_save(iface_load.keys, &program)
 		if show_timings {
-			fmt.eprintfln("timings: interface cache %d hit, %d saved", iface_load.hits, saved)
+			fmt.eprintfln("timings: interface cache %d hit, %d saved (%.1f ms)", iface_load.hits, saved, time.duration_milliseconds(time.tick_diff(t_ifsv0, time.tick_now())))
 		}
 		if program.iface_skippable != nil {
 			for i in 1 ..< len(loaded.packages) {
