@@ -1582,3 +1582,30 @@ Remaining 7: two undeclared runtime builtin-wrapper members
 (`non_zero_append_elems`, `new_clone`), two `map_entry` conversions with more
 than one argument, a `SymbolStructTags` bit_set identity mismatch in both
 directions, and one `Clear` declaration mismatch in OLS's `load_semantics`.
+
+### Alias anchors vs declared names (eighth round)
+
+`Value :: union { ..., Simple, ... }` in `core:encoding/cbor` reported
+`type Simple is not a variant of union Value`: the union's variant had been
+materialized from an interface keyed as `n:core:encoding/cbor#Atom`
+(`Atom :: Simple`) while the AST declared `Simple` itself, creating a second
+type for one declaration.
+
+`memo_nominal` documents that aliases are only a fallback, but its aliases
+loop let a lexicographically smaller alias replace an existing *declared*
+anchor (`__pkg52$Atom` < `__pkg52$Simple`). The alias pass now only fills
+types that have no declared name, deterministically (smallest alias per type,
+applied after the scan). OLS probe: 10 -> 7 attempt diagnostics in this
+checkout; the three union-variant diags are gone.
+
+Timings (5 rounds, fresh processes): OLS 630.0 ms vs 637.9 ms medians (retry
+still 1 per round), bst 57.7 ms vs 87.7 ms. The pruned+retry OLS binary is
+byte-identical to the cache-enabled unpruned reference
+(`sha256 8e7cdbb5...`) and runs. `sema` 57/57, `types` 22/22, `x64` 140/140,
+`export_diff` OK, full `tests/e2e.sh` 1500 ok / 0 FAIL.
+
+Remaining 7: the `SymbolStructTags` bit_set identity pair (two structurally
+identical bit sets, 493 anonymous and 2624 named, that interning should have
+merged), two `map_entry` conversions with more than one argument, two
+undeclared runtime builtin-wrapper members (`new_clone`,
+`non_zero_append_elems`), and one `Clear` declaration mismatch.

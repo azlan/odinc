@@ -100,14 +100,24 @@ memo_nominal :: #force_inline proc(t: ^Table, memo: ^Key_Memo) -> []string {
 			}
 		}
 		if t.aliases != nil {
+			// Aliases are a fallback only: a type that has a declared name
+			// keeps it as its anchor, or an importer materializes the type
+			// under the alias while the AST declares it under the real name
+			// (two types for one declaration). Among aliases the smallest
+			// wins, applied after the scan so the result does not depend on
+			// map iteration order.
+			alias_min := make(map[ID]string, len(t.aliases))
+			defer delete(alias_min)
 			for name, id in t.aliases {
 				if id < 0 || int(id) >= len(names) || is_generated_type_name(name) || is_alias_name(t, id, name) {
 					continue
 				}
-				// Smallest name wins, like the declared names above: a
-				// first-wins rule would depend on the map's iteration order
-				// (and therefore on the process's address layout).
-				if names[id] == "" || name < names[id] {
+				if cur, has := alias_min[id]; !has || name < cur {
+					alias_min[id] = name
+				}
+			}
+			for id, name in alias_min {
+				if names[id] == "" {
 					names[id] = name
 				}
 			}
