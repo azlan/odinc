@@ -11276,3 +11276,89 @@ under `-backend:ssa` (the M8.212 command on a fresh copy of the checkout):
 1115/1115. Merged `tests/internal` under SSA: only the merge artifact (plus the
 intermittent wide-SIMD group above); under the direct backend: only the merge
 artifact.
+## M8.226 (tentative) Deterministic output: address-seeded map iteration
+
+**Outcome.** The M8.224 report's nondeterministic output has a concrete,
+reproducible root cause: Odin's map iteration order is seeded by the map's
+backing-array address, and a checker fallback returned the first match of a map
+scan. The repro below produced 3 distinct binaries in 12 runs; after the fix it
+is 20/20 identical and agrees with the reference compiler.
+
+**Repro.**
+
+```odin
+package main
+
+import "core:fmt"
+
+A :: enum { X = 1 }
+B :: enum { X = 2 }
+
+main :: proc() {
+	a: [A.X]int
+	fmt.println("len =", len(a))
+}
+```
+
+Before the fix, 12 builds gave 3 distinct sha256 values (6x `00af0ab0...`,
+2x `8241f024...`, 4x `d6ab964d...`) and the binary printed `len = 4`; the
+reference prints `len = 1` (`A.X`).
+
+**Root cause.** `types.Table.enum_member_values` is a `map[string]u64`, and
+Odin's runtime seeds map hashing from the map's own data pointer
+(`map_seed_from_map_data` in `base/runtime/dynamic_map_internal.odin`), so the
+iteration order changes from process to process. The last-resort
+`[Enum.Member]T` resolution in `resolve_array_len` scanned that map and
+returned the *first* key ending in `".Member"`. The qualifier had already been
+dropped: `packages.rewrite_type` clears `te.pkg` for every array-length
+selector, including `[A.X]` where `A` is a local type rather than an imported
+package alias, so the checker only saw a bare `X` and could match any enum
+member named `X` in the whole program (`Hardware_Breakpoint_Type.X` is 4, for
+example).
+
+**Fix.**
+- `src/packages/packages.odin` `rewrite_type`: clear the qualifier only when it
+  was an imported-package alias (the member name is then the package-local
+  symbol); a local type qualifier is kept for the checker. The later
+  symbol-table rewrite of the length name only runs when no qualifier remains.
+- `src/sema/sema.odin` `resolve_array_len`: collect the enum-member candidates,
+  rank an exact qualifier match first, then a package-suffix match, then sort
+  by key and take the first non-negative value. The result no longer depends on
+  map order.
+
+**Related order fixes found in the same audit.** `types.memo_nominal` chose the
+first alias name seen in map order when a type had no declared name; the
+lexicographically smallest now wins, like the declared-name pass. The dynamic
+linker's GOT initialization (shared-library output) iterated `got_slots` (a
+map) while appending `R_X86_64_RELATIVE` entries; it now walks the slots in slot
+order, so the relocation table bytes are stable.
+
+**Also observed, not changed.**
+- The SSA memory-budget boundary is a live-arena threshold
+  (`ssa_mem_budget`), so which procedures still get SSA-emitted at the boundary
+  depends on the process's heap layout, not on the program alone: with
+  `ODINC_PARSE_WORKERS=0` the budget is exhausted one procedure earlier
+  (`unroll_c_style$file0$294`, dumped MIR present vs absent) and the binary
+  differs (`c8df26ea...` vs `1eccf74d...`) while the printed SSA plan is
+  identical for a given configuration. The budget is a deliberate safety valve
+  under an address-space limit; making the plan content-deterministic would
+  mean budgeting from IR size rather than measured memory.
+- With the disk cache enabled the checked-tree inliner is skipped (session
+  checks, see `docs/inliner.md`), so a cache-on build and an
+  `ODINC_NO_CACHE=1` build of the same source differ (`hello`: `472619ba...`
+  vs `cee241fe...`). Each configuration is deterministic; this is the
+  documented incremental trade-off, not a map-order leak.
+
+**Verification (after the fix).** `hello` and `bst.odin`: 20/20 identical per
+backend (direct and `-backend:ssa`). OLS: 5/5 direct and 5/5 SSA. The repro:
+20/20. Warm incremental cache: a no-op is served from the image cache, and a
+reverted body edit resumes the session and replays 526 procedures to the exact
+original bytes. Unit suites: `src/backend/x64` 140/140, `src/sema` 57/57,
+`src/types` 21/21, `src/linker` 6/6, `src/driver` 7/7, `src/ir` 57 with the one
+pre-existing `test_pair_values_differential` failure (`union_map_key_deep_equal`:
+direct 2 vs SSA 42). Full `tests/run.sh`: e2e all cases ok in both runs (1487 and 1488 ok lines,
+0 FAIL; the second run includes the new regression case). The run's exit was
+nonzero only because of an LLVM backend corpus test failure that does not
+reproduce standalone (38 reruns passed) - it is the paused LLVM backend's own
+test, and under concurrency it collides on fixed `/tmp` file names with other
+instances, untouched by this round.
