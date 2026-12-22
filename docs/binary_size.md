@@ -1,9 +1,9 @@
-## M8.233 (tentative) - direct backend: switch tag hoist over case values, use-ordered frame locals, direct copy destinations
+## M8.233 (tentative) - direct backend: switch values, use-ordered locals, shorter copies
 
 This round starts from the frame-operand census the previous rounds left open:
 with the stack-machine value model still the dominant cost, the question is
 which of the remaining disp32 accesses and repeated dispatch sequences a
-*general* rule can remove. Three rules survived measurement; four structural
+*general* rule can remove. Six rules survived measurement; five structural
 ideas did not, and their numbers are recorded here so a later round does not
 re-measure them.
 
@@ -88,6 +88,13 @@ Local accesses by 128-byte bucket: `[101601, 23039, 9249, 5565, 6987, 3534,
 5. **No REX.W on a memory push/pop.** Long mode's push/pop operand size is 64
    by default, so the prefix was ignored: `48 ff 30` -> `ff 30`, worth 10,943
    bytes in OLS.
+6. **Aggregate copies between frame slots skip both address temps.** An
+   aggregate initialization or assignment whose source is a plain local and
+   whose destination is a local went `lea rax, src; lea rcx, dst; copy
+   [rax] -> [rcx]`; both are static frame displacements, so the copy is
+   emitted slot to slot (`emit_copy_rbp_to_rbp`) with no address registers at
+   all. The direct-assignment path also passes its destination slot to the
+   copy instead of lea-ing it into RCX.
 
 ### Results
 
@@ -98,10 +105,11 @@ Local accesses by 128-byte bucket: `[101601, 23039, 9249, 5565, 6987, 3534,
 | 2. use-ordered locals | 5,507,253 | 5,861,888 | 449,136 | 494,448 |
 | 3. direct copy destinations | 5,487,028 | 5,841,408 | 449,136 | 494,448 |
 | 4. XMM6 copy scratch | 5,401,512 | 5,755,392 | - | - |
-| 5. memory push/pop REX | **5,390,569** | **5,743,104** | **445,040** | **490,352** |
+| 5. memory push/pop REX | 5,390,569 | 5,743,104 | 445,040 | 490,352 |
+| 6. aggregate slot copies | **5,384,398** | **5,739,008** | **440,944** | **490,352** |
 
-Final: OLS 5,894,656 -> **5,743,104** (-151,552, -2.57%), text 5,542,410 ->
-**5,390,569** (-151,841, -2.74%). hello 453,232 -> **445,040** direct /
+Final: OLS 5,894,656 -> **5,739,008** (-155,648, -2.64%), text 5,542,410 ->
+**5,384,398** (-158,012, -2.85%). hello 453,232 -> **440,944** direct /
 **435,008** SSA, bst 498,544 -> **490,352**. Frame operands with a disp32:
 277,976 -> **258,335**. The local reorder alone moved 9,541 more frame
 accesses into the disp8 reach (local bucket 0: 101,601 -> 111,142).
@@ -110,16 +118,17 @@ Compile time is unchanged within noise (bst check 110-130 ms, the gate is
 
 ### Coverage
 
-- hello prints `hi` on both backends (449,136 direct / 439,104 SSA, both
-  under 500 KB); OLS builds and runs (`ols version dev`, 5,841,408).
+- hello prints `hi` on both backends (440,944 direct / 435,008 SSA, both
+  under 500 KB); OLS builds and runs (`ols version dev`, 5,739,008) and an
+  out-of-range index still reports `odinc: index out of bounds`.
 - `odin test src/backend/x64`: 140 pass; `src/ir`: 54 pass (with
   `ODINC_BIN`); `src/sema`: 57 pass.
-- `tests/run.sh` (full): 1,501 e2e cases pass; the only failure is the
-  load-flaky `check_bst_under_150ms` gate at 156 ms under concurrent
-  load (110-130 ms best-of-5 standalone), and the paused LLVM backend's
-  `test_emit_llvm_scalar_corpus` failed once under the parallel unit run
-  (`opt verify` on `unsigned_shift`) while passing standalone - neither
-  touches this round's code. The export-data differential is OK.
+- `tests/run.sh` (full): 1,502 e2e cases pass, 0 fail. Two unit packages
+  flaked once under the suite's concurrent load - the paused LLVM backend
+  (`opt verify` on `unsigned_shift`) and `src/ir`
+  (`test_interp_matches_direct_emitter` reported an `odinc build` killed by
+  signal 15) - and both pass when run standalone (the whole `src/ir`
+  package re-run: 54/54). The export-data differential is OK.
 
 ## M8.217 (tentative) - direct backend: typeid switch compares and shorter encodings
 
