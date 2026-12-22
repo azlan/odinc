@@ -21991,6 +21991,165 @@ else
 	fail=$((fail + 1))
 fi
 
+# 10d4b. A signature change is served from the live session: the changed
+# procedure's checked record is rebuilt in place and it plus its transitive
+# callers are re-checked, while every other procedure replays. The binary
+# matches a full build byte for byte, a semantic error after the edit still
+# fails the build with the checker's diagnostic, and a signature change whose
+# caller closure is too large falls back to a full check with the right result.
+cat > "$INC_DIR/sig_prog.odin" <<'EOF'
+package main
+
+scale :: proc(x: int) -> int {
+	return x * 3
+}
+
+twice :: proc(v: int) -> int {
+	return scale(v) + scale(v + 1)
+}
+
+main :: proc() -> int {
+	return twice(2)
+}
+EOF
+# The reference uses the same cache feature set with the daemon disabled and a
+# fresh cache directory: a no-cache build differs from a cached one by layout
+# alone even without imports (pre-existing), so it is not a byte oracle here.
+sig_ref_cache="$TMP/inc_sig_ref_cache"
+sig_full_matches() {
+	rm -rf "$sig_ref_cache"
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$sig_ref_cache" ODINC_CACHE=all,-build_iface ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$INC_DIR/sig_prog.odin" -o "$INC_DIR/sig_prog_full" >/dev/null 2>&1 &&
+	cmp -s "$INC_DIR/sig_prog_prog" "$INC_DIR/sig_prog_full"
+}
+if inc_build build "$INC_DIR/sig_prog.odin" -o "$INC_DIR/sig_prog_prog" >"$TMP/inc10d4.out" 2>"$TMP/inc10d4.err" &&
+   inc_run_exit "$INC_DIR/sig_prog_prog" 15; then
+	sig_ok=1
+	# (a) A parameter is added; the two call sites are edited in the same
+	# request, so those bodies change too and must be inside the re-check set.
+	sed -i 's/scale :: proc(x: int) -> int {/scale :: proc(x: int, factor: int) -> int {/;
+	        s/return x \* 3/return x * factor/;
+	        s/return scale(v) + scale(v + 1)/return scale(v, 3) + scale(v + 1, 3)/' "$INC_DIR/sig_prog.odin"
+	if ! { inc_build build -show-timings "$INC_DIR/sig_prog.odin" -o "$INC_DIR/sig_prog_prog" >"$TMP/inc10d4a.out" 2>"$TMP/inc10d4a.err" &&
+	       inc_run_exit "$INC_DIR/sig_prog_prog" 15 &&
+	       grep -q "timings:   incremental" "$TMP/inc10d4a.err" &&
+	       ! grep -q "timings: sema" "$TMP/inc10d4a.err" &&
+	       sig_full_matches; }; then
+		sig_ok=0
+		cat "$TMP/inc10d4a.err" >&2
+	fi
+	# (b) The return type changes; the callers convert the result.
+	sed -i 's/scale :: proc(x: int, factor: int) -> int {/scale :: proc(x: int, factor: int) -> i64 {/;
+	        s/return x \* factor/return i64(x * factor)/;
+	        s/return scale(v, 3) + scale(v + 1, 3)/return int(scale(v, 3)) + int(scale(v + 1, 3))/' "$INC_DIR/sig_prog.odin"
+	if [[ $sig_ok == 1 ]] && ! { inc_build build -show-timings "$INC_DIR/sig_prog.odin" -o "$INC_DIR/sig_prog_prog" >"$TMP/inc10d4b.out" 2>"$TMP/inc10d4b.err" &&
+	       inc_run_exit "$INC_DIR/sig_prog_prog" 15 &&
+	       grep -q "timings:   incremental" "$TMP/inc10d4b.err" &&
+	       ! grep -q "timings: sema" "$TMP/inc10d4b.err" &&
+	       sig_full_matches; }; then
+		sig_ok=0
+		cat "$TMP/inc10d4b.err" >&2
+	fi
+	# (c) The call site no longer matches the new signature: the served
+	# re-check reports the checker's error and the build fails.
+	sed -i 's/scale :: proc(x: int, factor: int) -> i64 {/scale :: proc(x: int, factor: int, extra: int) -> i64 {/;
+	        s/return i64(x \* factor)/return i64(x * factor + extra)/' "$INC_DIR/sig_prog.odin"
+	if [[ $sig_ok == 1 ]]; then
+		if inc_build build "$INC_DIR/sig_prog.odin" -o "$INC_DIR/sig_prog_prog" >"$TMP/inc10d4c.out" 2>"$TMP/inc10d4c.err"; then
+			echo "FAIL incremental_signature_edit_resumes: erroneous signature edit was accepted" >&2
+			sig_ok=0
+		elif ! grep -qi "argument" "$TMP/inc10d4c.err"; then
+			sig_ok=0
+			cat "$TMP/inc10d4c.err" >&2
+		fi
+	fi
+	# Back to the last good declaration; the next build is served or falls back
+	# but must produce the right program.
+	sed -i 's/scale :: proc(x: int, factor: int, extra: int) -> i64 {/scale :: proc(x: int, factor: int) -> i64 {/;
+	        s/return i64(x \* factor + extra)/return i64(x * factor)/' "$INC_DIR/sig_prog.odin"
+	if [[ $sig_ok == 1 ]] && ! { inc_build build "$INC_DIR/sig_prog.odin" -o "$INC_DIR/sig_prog_prog" >"$TMP/inc10d4d.out" 2>"$TMP/inc10d4d.err" &&
+	       inc_run_exit "$INC_DIR/sig_prog_prog" 15 &&
+	       sig_full_matches; }; then
+		sig_ok=0
+		cat "$TMP/inc10d4d.err" >&2
+	fi
+	# (e) A combined edit - a new alias for an already-loaded package plus a
+	# signature change - must not be served as a pure replay: the import path
+	# refreshes the skeleton hashes from the new file, so without its own
+	# identity check the signature edit would be swallowed. The program's
+	# result changes, so a stale serve cannot pass.
+	sed -i 's/^package main$/package main\n\nimport "core:fmt"/; s/return twice(2)/fmt.println("sig")\n\treturn twice(2)/' "$INC_DIR/sig_prog.odin"
+	if [[ $sig_ok == 1 ]]; then
+		inc_build build "$INC_DIR/sig_prog.odin" -o "$INC_DIR/sig_prog_prog" >"$TMP/inc10d4e0.out" 2>"$TMP/inc10d4e0.err" || sig_ok=0
+	fi
+	sed -i 's/^import "core:fmt"$/import "core:fmt"\nimport f "core:fmt"/;
+	        s/scale :: proc(x: int, factor: int) -> i64 {/scale :: proc(x: int, factor: int, bias: int) -> i64 {/;
+	        s/return i64(x \* factor)/return i64(x * factor + bias)/;
+	        s/scale(v, 3)/scale(v, 4, 0)/g; s/scale(v + 1, 3)/scale(v + 1, 4, 0)/' "$INC_DIR/sig_prog.odin"
+	if [[ $sig_ok == 1 ]] && ! { inc_build build -show-timings "$INC_DIR/sig_prog.odin" -o "$INC_DIR/sig_prog_prog" >"$TMP/inc10d4e.out" 2>"$TMP/inc10d4e.err" &&
+	       inc_run_exit "$INC_DIR/sig_prog_prog" 20 &&
+	       grep -q "timings: sema" "$TMP/inc10d4e.err"; }; then
+		sig_ok=0
+		cat "$TMP/inc10d4e.err" >&2
+	fi
+	if [[ $sig_ok == 1 ]]; then
+		echo "ok   incremental_signature_edit_resumes"
+		pass=$((pass + 1))
+	else
+		echo "FAIL incremental_signature_edit_resumes" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_signature_edit_resumes: initial build failed" >&2
+	cat "$TMP/inc10d4.err" >&2
+	fail=$((fail + 1))
+fi
+
+# 10d5. A signature change whose transitive caller closure exceeds the resume
+# cap falls back to the full check and still builds the right program (70
+# callers, every call site edited with the signature).
+{
+	MANY="$INC_DIR/sig_many.odin"
+	echo "package main" > "$MANY"
+	echo "" >> "$MANY"
+	echo "helper :: proc(x: int) -> int {" >> "$MANY"
+	echo "	return x + 1" >> "$MANY"
+	echo "}" >> "$MANY"
+	echo "" >> "$MANY"
+	main_expr=""
+	for i in $(seq 0 69); do
+		echo "caller$i :: proc() -> int {" >> "$MANY"
+		echo "	return helper($i)" >> "$MANY"
+		echo "}" >> "$MANY"
+		echo "" >> "$MANY"
+		if [[ -z "$main_expr" ]]; then main_expr="caller$i()"; else main_expr="$main_expr + caller$i()"; fi
+	done
+	echo "main :: proc() -> int {" >> "$MANY"
+	echo "	return ($main_expr) & 255" >> "$MANY"
+	echo "}" >> "$MANY"
+	# sum(1..70) = 2485, & 255 = 181.
+	if inc_build build "$MANY" -o "$INC_DIR/sig_many_prog" >"$TMP/inc10d5.out" 2>"$TMP/inc10d5.err" &&
+	   inc_run_exit "$INC_DIR/sig_many_prog" 181; then
+		sed -i 's/helper :: proc(x: int) -> int {/helper :: proc(x: int, y: int) -> int {/;
+		        s/return x + 1/return x + y/' "$MANY"
+		sed -i 's/return helper(\([0-9]*\))/return helper(\1, 1)/' "$MANY"
+		# 70 callers plus the callee exceed the cap: the full check runs.
+		if inc_build build -show-timings "$MANY" -o "$INC_DIR/sig_many_prog" >"$TMP/inc10d5b.out" 2>"$TMP/inc10d5b.err" &&
+		   inc_run_exit "$INC_DIR/sig_many_prog" 181 &&
+		   grep -q "timings: sema" "$TMP/inc10d5b.err"; then
+			echo "ok   incremental_signature_many_callers_falls_back"
+			pass=$((pass + 1))
+		else
+			echo "FAIL incremental_signature_many_callers_falls_back: expected full-check fallback with correct result" >&2
+			cat "$TMP/inc10d5b.err" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL incremental_signature_many_callers_falls_back: initial build failed" >&2
+		cat "$TMP/inc10d5.err" >&2
+		fail=$((fail + 1))
+	fi
+}
+
 # 10e. A constant used in a when condition falls back to a full rebuild (the
 # session keeps instantiations from the previously checked branch) and still
 # matches a full build byte for byte.

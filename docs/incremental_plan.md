@@ -15,6 +15,7 @@ medians, private caches, `-show-timings`).
 | one-proc code edit, fresh process | 496 ms |
 | add/remove a plain proc, daemon | ~100 ms OLS (was a full rebuild, M8.231) |
 | add an import alias for a loaded package, daemon | ~39 ms bst, 89 ms OLS (was a full rebuild, M8.234) |
+| change a signature (small caller closure), daemon | ~27 ms hello, ~58 ms bst, ~413 ms OLS (was a full rebuild, M8.235) |
 | cold build | ~1.1 s (was ~1.4-1.9) |
 | session import | 236 ms (was 595) |
 | link | 16 ms fresh / 2 ms daemon-patched |
@@ -411,6 +412,147 @@ alias scan, the import splice and the emission identity replay.
   daemon is gone resumes from disk (`session resume`, no `sema`).
 - Full e2e suite (1509 cases, including the whole incremental section) and the
   `src/driver` / `src/sema` unit suites pass.
+
+## M8.235 (tentative) - signature changes: the changed procedure and its callers resume
+
+Status: implemented for one changed signature of a plain top-level procedure,
+when the transitive caller closure is small and every doubt resolves. It is a
+daemon-path win: the on-disk session entry is still retired before loading (its
+pre-load fingerprint changes), so a fresh process keeps doing the full check.
+
+### The gap
+
+A signature edit keeps every declaration count, so `incremental_apply_body_edits`
+handled it like a body edit - but `hash_file_skeleton_base` differed (the
+skeleton hashes parameter and return declarations) and the edit fell back
+(M8.231's table). Resuming it naively is unsound: a caller's checked tree bakes
+in the callee's signature (the call's result type, implicit argument
+conversions, default arguments), so re-checking only the edited procedure would
+leave every caller stale.
+
+### Design
+
+- **One changed declaration** (`incremental_try_signature_change`): the same
+  procedure count, procedures aligned by name in order, exactly one whose
+  `proc_skel_fp` differs. With the session's procedure put back, the whole file
+  skeleton must equal the session's (`hash_file_skeleton`), so every other
+  declaration - constant values included - is unchanged.
+- **Plain procedures only** (`incremental_plain_proc_guard`, both the old and
+  the new declaration), no `#load`, no procedure group or overload membership
+  (`incremental_signature_name_unique`), and unchanged default arguments
+  (`sig_defaults_changed`): a default's calls are part of reachability.
+- **The re-check set is the transitive mention closure**
+  (`incremental_signature_closure`): the changed procedure, then every
+  entry-package procedure whose body mentions the name of a procedure already
+  in the set, recursively. The scan lexes the main file and every
+  entry-package file once (their text is retained); a procedure's own
+  declaration name token and the package clause's name are not mentions. A
+  mention outside a procedure body (constant, global, type, import), a mention
+  in a signature, or a closure past `SIGNATURE_CLOSURE_CAP` (64) procedures
+  refuses: those are references whose checked state would not be replayed. The
+  closure over-approximates the callers rather than proving which references
+  are calls.
+- **The checked record is rebuilt in place**
+  (`sema.session_change_proc_signature`, the declaration half of
+  `session_add_proc` factored into `session_proc_decl_from_ast`): the procedure
+  keeps its program index, so procedure order, name indexes and every
+  index-based reference stay valid; only the declaration-derived state is
+  replaced.
+- `recheck_session_procs` then re-checks the whole closure, changed procedure
+  first. Body edits of the same request must all be inside the closure. A
+  guard after the re-check refuses if the program grew (procedures, types,
+  globals, templates, instantiations, groups): a fresh check would not have
+  the extra entries.
+
+### What resumes and what still falls back
+
+| action | result |
+| --- | --- |
+| add/change/remove a parameter or return type, call sites edited | resumes |
+| changed procedure called from N procedures, closure <= 64 | resumes (all N re-checked) |
+| more than 64 procedures in the closure | falls back |
+| generic procedure, group member, foreign/asm/attributed procedure | falls back |
+| mention outside a body (global init, constant, type, import) | falls back |
+| simultaneous constant edit | falls back (the const path owns those) |
+| simultaneous import addition | falls back (the import path owns those; it now verifies the import is the only change) |
+| test mode | falls back |
+| fresh process (on-disk session resume) | falls back (pre-load fingerprint gate) |
+
+### Measurements
+
+`tools/incr_stream.py`, 5 interleaved rounds, medians, default cache; hello and
+bst (the two binaries are this tree and the same tree at its base commit):
+
+| step | hello before | hello after | bst before | bst after |
+| --- | ---: | ---: | ---: | ---: |
+| signature_edit | 275.9 | **26.9** | 283.7 | **57.7** |
+| body_edit (reference) | 39.8 | 38.2 | 69.9 | 70.2 |
+| add_dead_proc (reference) | 39.1 | 38.0 | 38.9 | 39.2 |
+
+The hello signature edit re-checks two procedures (the callee and main); bst's
+also two (`search`, `main`), with a larger body each.
+
+OLS (`src/main.odin -file`, a private cache, a daemon seeded per round; the
+signature of `run` plus its one call site; 5 interleaved rounds, medians):
+
+| step | before ms | after ms |
+| --- | ---: | ---: |
+| seed (cold build) | 1368.0 | 1398.0 |
+| body edit (reference) | 425.0 | 449.0 |
+| signature edit | 778.0 (full check) | **413.0** (daemon) |
+
+The served OLS request spends ~18 ms re-checking the two procedures; the rest
+is the emission replay (~450 ms), which dominates every served OLS request (a
+body edit costs the same). Its binary differs from a fresh reference by
+layout only - exactly like a served OLS body edit (both same-size diffs): the
+replay re-emits changed procedures into the previous layout. The e2e cases
+assert byte identity where the layout is canonical (the small programs).
+
+### Why the on-disk session still falls back
+
+The pre-load gate fingerprint (`preload_skeleton_fp_of`) hashes declarations
+including signatures, so a signature edit retires the stored session entry
+before it is loaded (`session_structural_edit_prunes`). Relaxing that gate is
+a separate step: the daemon path already resumes the edit, and the next build
+after it saves a session with the new skeleton.
+
+### Fixes landed on the way
+
+- `types.find_by_suffix`'s memo is a table-lifetime cache, but it lived in the
+  table as a bare map header allocated with the ambient allocator. Inside a
+  daemon request arena that memory dangles once the request ends, and - more
+  fundamentally - a `checked.Program` is copied by value in several places
+  (the driver keeps a copy of the session's program), so two copies held two
+  map headers over one bucket array: a grow through one copy freed the buckets
+  the other still pointed at. The old arena allocator hid the second free (an
+  arena free is a no-op); with the map on the heap it aborted (SIGABRT in
+  `map_set` from `find_by_suffix` during emission, reproduced after a full
+  emission followed by a served signature edit). The memo is now a
+  `Suffix_Memo` behind a pointer - every table copy shares one header - and it
+  is allocated from the heap allocator, which also outlives the request
+  arenas.
+- The added-import path refreshed the skeleton hashes from the new file before
+  checking anything else, so an edit that added an import *and* changed a
+  signature would have been served as a pure replay of the old program. It now
+  hashes a view of the session's declarations with the import spliced in
+  against the new parse and refuses when they differ.
+
+### Verification
+
+- E2E (`tests/e2e.sh`): `incremental_signature_edit_resumes` - a parameter
+  addition and a return-type change (call sites edited in the same request) are
+  served by the daemon (no `sema` line) and match a daemon-off reference build
+  byte for byte; a call site left incompatible still fails the build with the
+  checker's diagnostic; a combined import-addition + signature edit falls back
+  and produces the changed program. `incremental_signature_many_callers_falls_back`
+  - a 70-caller signature edit exceeds the cap, falls back to the full check
+  and still builds the right program.
+- Unit (`src/driver`): `test_sig_defaults_changed` (unchanged defaults and a
+  renamed default-less parameter pass; a changed, added or removed default
+  refuses).
+- `tools/incr_stream.py` (hello, bst) and the OLS stream, 5 interleaved
+  rounds, medians.
+- Full e2e suite.
 
 ## Guards for every step
 
