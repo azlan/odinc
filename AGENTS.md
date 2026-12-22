@@ -12,8 +12,9 @@ Long-term codegen end goal: own QBE-class backend (`docs/qbe_backend_design.md`)
 compilation.
 
 Reference compiler for language semantics: official Odin (source/tests at
-`/home/$USER/code/Odin`, which moved to `210bf08f5` on 2026-12-18 - earlier
-work was against `dev-2026-12:2666f9c85`). Oracle for behavior, not a code model.
+`/home/$USER/code/Odin`, now at `fbea30ba6` (`dev-2026-12`, 2026-12-22) - the
+conformance tables were recorded against `210bf08f5` (2026-12-18) and before
+that `dev-2026-12:2666f9c85`, so classifications may drift with the oracle). Oracle for behavior, not a code model.
 
 ## Quick commands
 
