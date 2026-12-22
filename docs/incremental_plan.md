@@ -13,7 +13,7 @@ medians, private caches, `-show-timings`).
 | one-proc code edit, fresh process | ~422 ms (was 496) |
 | one-proc code edit, daemon | 38-46 ms (file/dir entries) |
 | one-proc code edit, fresh process | 496 ms |
-| cold build | ~1.4-1.9 s |
+| cold build | ~1.1 s (was ~1.4-1.9) |
 | session import | 236 ms (was 595) |
 | link | 16 ms fresh / 2 ms daemon-patched |
 
@@ -61,12 +61,58 @@ Removing the retry makes the pruned OLS build succeed (~515 ms predicted vs
 documented in `docs/export_data_design.md` (const cascades, rewriter scope
 collisions, ambiguous selectors, template AST retention).
 
-## 4. Cold builds (~1.4 s)
+## 4. Cold builds (~1.1 s, was ~1.4-1.9 s)
 
-- Interface pruning already helps (bst check 60 vs 95 ms).
-- More sema caching via export data; package parsing and sema dominate.
-- Parallel checking across packages is a from-scratch decision (the upstream
-  experimental parallel checker was removed).
+Landed (M8.229; OLS cold build, medians of 5 runs, private cache removed per
+run, `-show-timings`):
+
+| phase | before | after |
+| --- | ---: | ---: |
+| packages load (discover+parse+merge) | 80 | 85 |
+| sema (of which bodies) | 454 (284) | 453 (281) |
+| interface store save | ~200 | 37 |
+| emit | 373 | 377 |
+| emit replay save | 68 | 36 |
+| image store | 93 | 14 |
+| daemon spawn | 21 | 18 |
+| **total** | **1330** | **1078** |
+
+Load, sema and emit are unchanged within the run-to-run noise of the shared
+box (the wins are the three store/replay phases). The bst check gate is
+unaffected: 110 ms cold (gate 150), and a warm no-op OLS build is 6.6 ms.
+
+- **Code identity from the loader's token streams.** The whole-program cache
+  manifest stores a comment-insensitive identity per source file, and on a
+  cold cache it produced them by reading and tokenizing every file *again*
+  after the build. The parse workers already lex every file; they now mix the
+  same hash (`packages::code_identity_tokens`) into the pending file record
+  and `manifest_write` consumes it (entry files and build-tag-excluded files
+  still fall back). Image store 93 -> 14 ms.
+- **Interface store.** `interface_save` rebuilt the whole-program origin map
+  and the enum payload once per package, and exported packages serially.
+  Both are shared read-only inputs now, and the per-package blobs (own key,
+  own file, read-only program) are stored on parallel workers after the
+  table's one-time export state (nominal-name cache, builtin prefix) is
+  materialized, so workers only read the table. ~200 -> 37 ms.
+- **Emission-replay hashes.** The replay save hashes every reachable
+  procedure before exporting; hashing is pure per procedure and writes only
+  its own slot, so it runs on the same parallel helper
+  (`ODINC_PARALLEL_WORKERS`, 0 = inline). Serial and parallel hashes were
+  compared in-process for all 5977 OLS procedures: equal. 68 -> 36 ms.
+- Interface pruning already helps the warm path (bst check 60 vs 95 ms).
+- **Still open: sema and emission are single-threaded.** The emit procedure
+  loop is ~88% of emission and the checker's body loop is ~62% of sema. The
+  checker keeps one big mutable Checker plus global type/instantiation tables
+  (a body check creates types, appends specializations and diagnostics), so
+  per-thread Checker copies need a shared-state audit before any thread is
+  spawned. Parallel emission has the same shape (one `Module_Builder` with
+  shared rodata interning and fixup lists). Parallel checking across packages
+  is a from-scratch decision; the upstream experimental parallel checker was
+  removed.
+- The interface blobs are already nondeterministic run to run (map iteration
+  order in the declaration payload) independently of the store's threading;
+  the parallel store adds no new ordering dependency (each package's blob
+  depends only on that package's read-only inputs).
 
 ## 5. Robustness and coverage
 
