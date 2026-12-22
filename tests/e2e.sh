@@ -10223,6 +10223,39 @@ else
 	fail=$((fail + 1))
 fi
 
+# The official tests/issues/test_issue_1730 runs successfully: iterating a
+# multi-lane array swizzle and assigning one are both accepted.
+cat > "$TEST_MODE_DIR/issue_1730.odin" <<'EOF'
+package test_issue_1730
+
+import "core:testing"
+
+// Tests issue #1730 https://github.com/odin-lang/Odin/issues/1730
+@(test)
+test_issue_1730 :: proc(t: ^testing.T) {
+	ll := [4]int{1, 2, 3, 4}
+	for l, i in ll.yz {
+		testing.expect(t, i <= 1)
+		if i == 0 {
+			testing.expect_value(t, l, 2)
+		} else if i == 1 {
+			testing.expect_value(t, l, 3)
+		}
+	}
+
+	out: [4]int
+	out.yz = ll.yz
+	testing.expect_value(t, out, [4]int{0, 2, 3, 0})
+}
+EOF
+if odinc_bin test "$TEST_MODE_DIR/issue_1730.odin" -o "$TEST_MODE_DIR/issue_1730_bin" >/dev/null 2>&1; then
+	echo "ok   odinc_test_mode_issue_1730 (exit 0)"
+	pass=$((pass + 1))
+else
+	echo "FAIL odinc_test_mode_issue_1730: expected exit 0" >&2
+	fail=$((fail + 1))
+fi
+
 # Directory entry: the loader accepts a package directory for check, build and
 # test, compiling every .odin file of it (including *_test.odin) as one package.
 DIR_MODE="$TMP/dir_mode"
@@ -12209,6 +12242,37 @@ main :: proc() -> int {
 }'
 build_and_run soa_multi_assign_swizzle 42 "$_SOA_MULTI_ASSIGN_SWIZZLE"
 build_and_run_ssa soa_multi_assign_swizzle_ssa 42 "$_SOA_MULTI_ASSIGN_SWIZZLE"
+
+# Iterating a multi-lane swizzle iterates the intermediate array value: the
+# lanes are materialized once (a body write to the base is not observed), and
+# the loop variable is a value, so no address of the swizzle is taken.
+_SWIZZLE_RANGE_ITER='package main
+main :: proc() -> int {
+	ll := [4]int{10, 20, 30, 40}
+	sum := 0
+	for l, i in ll.zyx {
+		sum += l * (i + 1)
+	}
+	if sum != 100 { return 1 }
+	arr := [4]int{1, 2, 3, 4}
+	snap := 0
+	for l, i in arr.yz {
+		if i == 0 { arr[1] = 99; arr[2] = 77 }
+		snap += l
+	}
+	if snap != 5 { return 2 }
+	if arr[0] != 1 || arr[1] != 99 || arr[2] != 77 || arr[3] != 4 { return 3 }
+	p := &ll
+	pt := 0
+	for l, i in p.yz { pt += l + i }
+	if pt != 51 { return 4 }
+	nested := 0
+	for l, i in ll.zyx.yx { nested += l * (i + 1) }
+	if nested != 80 { return 5 }
+	return 42
+}'
+build_and_run swizzle_range_iter 42 "$_SWIZZLE_RANGE_ITER"
+build_and_run_ssa swizzle_range_iter_ssa 42 "$_SWIZZLE_RANGE_ITER"
 
 build_and_run cstring_range_switch 42 'package main
 classify :: proc(text: cstring) -> int {
@@ -26019,6 +26083,16 @@ main :: proc() { f().v.xy = {1, 2} }'
 
 expect_reject swizzle_multilane_address "swizzle intermediate array value" 'package main
 main :: proc() { v := [4]int{}; p := &v.xy; _ = p }'
+
+# A multi-lane swizzle has no single address, so a '&' range element variable
+# over one cannot be made addressable (by-value iteration is fine).
+expect_reject swizzle_range_iter_ref "element variable 'l' cannot be made addressable" 'package main
+main :: proc() {
+	ll := [4]int{1, 2, 3, 4}
+	for &l, i in ll.yz {
+		l = l + i
+	}
+}'
 
 # Slicing an array requires addressable storage; slicing a slice value (or
 # through a pointer) does not.
