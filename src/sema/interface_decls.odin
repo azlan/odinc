@@ -140,6 +140,7 @@ interface_proc_record :: proc(program: ^checked.Program, proc_index: int) -> typ
 				is_caller_loc = d.is_caller_loc,
 				is_context    = d.is_context,
 				context_path  = d.context_path,
+				is_zero       = d.is_zero,
 				value         = d.value,
 			}
 		}

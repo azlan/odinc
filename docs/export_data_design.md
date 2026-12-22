@@ -1560,3 +1560,25 @@ binary is byte-identical to the cache-enabled unpruned reference
 (`sha256 4800b5d7...`) and runs. `sema` 57/57, `types` 21/21, `x64` 137/137,
 `export_diff` OK, full `tests/e2e.sh` 1487 ok with only the documented
 load-flaky `check_bst_under_150ms` gate failing (155 ms under 8 parallel jobs).
+
+### A dropped `is_zero` default flag (seventh round)
+
+The Fd/Errno, ambiguous-selector and most constant-cascade diagnostics shared
+one root: `interface_proc_record` converted a captured default argument to its
+interface record without copying `is_zero`. An empty set literal default
+(`mode: Mode = {}` on `linux.open`/`openat`) is captured as `is_zero`, but was
+stored with `has = true` and no value; replaying it built an invalid constant
+(`constant '' has no value` at the call), the call failed, `fd, errno` were
+never declared, and `linux.close(fd)`, `errno != .NONE` and the following
+constants all cascaded. One-line fix: copy `is_zero` like the other flags.
+
+OLS probe: 28 -> 7 attempt diagnostics. Timings (5 rounds, fresh processes):
+OLS 630.7 ms vs 645.6 ms medians, bst 56.6 ms vs 87.7 ms. The pruned+retry OLS
+binary is byte-identical to the cache-enabled unpruned reference
+(`sha256 8e7cdbb5...`) and runs. `sema` 57/57, `types` 22/22, `x64` 140/140,
+`export_diff` OK, full `tests/e2e.sh` 1494 ok / 0 FAIL.
+
+Remaining 7: two undeclared runtime builtin-wrapper members
+(`non_zero_append_elems`, `new_clone`), two `map_entry` conversions with more
+than one argument, a `SymbolStructTags` bit_set identity mismatch in both
+directions, and one `Clear` declaration mismatch in OLS's `load_semantics`.
