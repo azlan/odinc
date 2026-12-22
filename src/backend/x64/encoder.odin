@@ -932,8 +932,17 @@ emit_mem_op :: proc(e: ^Emitter, opcode: u8, reg: Reg, base: Reg, disp: i32, wid
 	// lea of an arena slot: its address is now in a register and may outlive
 	// the statement, so the slot must not be recycled. Only arena-range
 	// levels matter; permanent slots are never recycled.
-	if opcode == 0x8D && e.arena_top > 0 && base == .RBP && disp < -e.arena_top {
-		arena_pin_level(e, -disp - e.arena_top)
+	if opcode == 0x8D && e.arena_top > 0 {
+		if base == .RBP && disp < -e.arena_top {
+			arena_pin_level(e, -disp - e.arena_top)
+		} else if base == .R15 {
+			// Same slot addressed through the arena base: [r15 + d] is
+			// distance arena_top + ARENA_BIAS - d.
+			lvl := i32(ARENA_BIAS) - disp
+			if lvl > 0 && lvl <= ARENA_BYTES {
+				arena_pin_level(e, lvl)
+			}
+		}
 	}
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, wide, reg, b)
