@@ -15949,6 +15949,11 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 				arg_offs := [4]int{map_ptr_temp, info_temp, cap_temp, loc_temp}
 				nargs := 4 if callee.param_count >= 4 else callee.param_count
 				_ = emit_direct_call(p, reserve_idx, arg_offs[:nargs])
+				// The reserve returns an Allocator_Error: keep it as the
+				// make expression's error. Dropping it let an out-of-memory
+				// map allocation pass silently and the map was grown (and
+				// succeeded) later by the first insert.
+				mov_m64_r64(e, .RBP, -i32(err_temp), .RAX)
 				bind_label(p, skip_l)
 			}
 		}
@@ -27089,10 +27094,11 @@ reach_tid_is_map :: proc(tt: ^types.Table, tid: types.ID) -> bool {
 
 @(private)
 Map_Op_Needs :: struct {
-	lookup: bool,
-	set:    bool,
-	erase:  bool,
-	clear:  bool,
+	lookup:  bool,
+	set:     bool,
+	erase:   bool,
+	clear:   bool,
+	reserve: bool,
 }
 
 @(private)
@@ -27110,6 +27116,11 @@ collect_map_op_needs_expr :: proc(e: ^checked.Expr, tt: ^types.Table, needs: ^Ma
 	}
 	if e.kind == .Map_Literal {
 		needs.set = true
+	}
+	if e.kind == .Make && reach_tid_is_map(tt, e.type) && (e.left != nil || e.right != nil) {
+		// make(map, capacity) reserves the bucket block through the
+		// runtime's reserve wrapper, called directly from emitted code.
+		needs.reserve = true
 	}
 	if e.kind == .Clear && reach_tid_is_map(tt, e.left.type) {
 		if e.or_index == 1 {
@@ -27249,7 +27260,7 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 						collect_map_op_needs_stmt(st_r, tt_r, &needs)
 					}
 				}
-				if needs.lookup || needs.set || needs.erase || needs.clear {
+				if needs.lookup || needs.set || needs.erase || needs.clear || needs.reserve {
 					for &p_m, i_m in program.procs {
 						if p_m.is_foreign { continue }
 						base_m := p_m.name
@@ -27269,6 +27280,8 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 							want_m = needs.erase
 						case "map_clear_dynamic":
 							want_m = needs.clear
+						case "map_reserve_dynamic":
+							want_m = needs.reserve
 						}
 						if want_m {
 							mark_reachable_proc(program, reach, &work, i_m)

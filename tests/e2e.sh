@@ -9822,6 +9822,34 @@ main :: proc() -> int {
 	return 42
 }'
 
+# make(map, capacity, allocator) reserves the bucket block through the
+# runtime's reserve wrapper: an out-of-memory allocation must be returned as
+# the make error instead of being dropped (the map then grew on first insert
+# and the OOM silently disappeared).
+build_and_run map_make_cap_alloc_error 42 'package main
+import "base:runtime"
+Fail :: struct { fail: bool }
+fail_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	f := (^Fail)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if f.fail { return nil, .Out_Of_Memory }
+	}
+	return context.allocator.procedure(context.allocator.data, mode, size, alignment, old_memory, old_size, loc)
+}
+main :: proc() -> int {
+	f := Fail{fail = true}
+	a := runtime.Allocator{procedure = fail_proc, data = &f}
+	m, err := make(map[string]int, 4, a)
+	if err != .Out_Of_Memory { return 1 }
+	if m != nil { return 2 }
+	f.fail = false
+	m2, err2 := make(map[string]int, 4, a)
+	if err2 != nil { return 3 }
+	m2["a"] = 1
+	if m2["a"] != 1 { return 4 }
+	return 42
+}'
 build_and_run map_index_multi_return 42 'package main
 M :: map[string]int
 gm: M
