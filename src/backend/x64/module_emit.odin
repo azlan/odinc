@@ -18559,6 +18559,46 @@ emit_cond_jump :: proc(p: ^Proc_Builder, target: int, jump_if_true: bool) {
 	emit_jcc(p, .NE if jump_if_true else .E, target)
 }
 
+// emit_cond_branch branches on a boolean condition, lowering `&&` and `||`
+// to short-circuit control flow first: each leaf comparison is branched on
+// its flags (emit_cond_jump), so a compound condition costs one compare and
+// one jcc per operand with no 0/1 materialization at all. Only valid where
+// the condition's value is not needed afterwards (if/for/assert/ternary).
+@(private)
+emit_cond_branch :: proc(p: ^Proc_Builder, cond: ^checked.Expr, target: int, jump_if_true: bool) {
+	if cond.kind == .Binary {
+		#partial switch cond.binary_op {
+		case .LAnd:
+			if !jump_if_true {
+				// a && b is false when either is: check a, then b.
+				emit_cond_branch(p, cond.left, target, false)
+				emit_cond_branch(p, cond.right, target, false)
+				return
+			}
+			skip := new_label(p)
+			emit_cond_branch(p, cond.left, skip, false)
+			emit_cond_branch(p, cond.right, target, true)
+			bind_label(p, skip)
+			return
+		case .LOr:
+			if jump_if_true {
+				// a || b is true when either is: check a, then b.
+				emit_cond_branch(p, cond.left, target, true)
+				emit_cond_branch(p, cond.right, target, true)
+				return
+			}
+			skip := new_label(p)
+			emit_cond_branch(p, cond.left, skip, true)
+			emit_cond_branch(p, cond.right, target, false)
+			bind_label(p, skip)
+			return
+		}
+	}
+	p.want_branch_flags = true
+	emit_expr(p, cond)
+	emit_cond_jump(p, target, jump_if_true)
+}
+
 @(private)
 emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
@@ -19472,9 +19512,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 		else_label := new_label(p)
 		end_label := new_label(p)
-		p.want_branch_flags = true
-		emit_expr(p, expr.left)
-		emit_cond_jump(p, else_label, false)
+		emit_cond_branch(p, expr.left, else_label, false)
 		emit_expr(p, expr.right)
 		if is_agg {
 			lea_r64_m64(e, .RCX, .RBP, -i32(result_off))
@@ -21347,9 +21385,7 @@ case .Complex_Construct:
 
 	case .Assert:
 		ok_label := new_label(p)
-		p.want_branch_flags = true
-		emit_expr(p, expr.left)
-		emit_cond_jump(p, ok_label, true)
+		emit_cond_branch(p, expr.left, ok_label, true)
 		loc_expr: ^checked.Expr = expr.args[0] if len(expr.args) > 0 else nil
 		if !emit_assert_fail(p, expr.right, loc_expr) {
 			if expr.right != nil && expr.right.kind == .String_Literal {
@@ -23837,9 +23873,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		if stmt.label != "" {
 			append(&p.loops, Loop_Target{break_label = after_label, continue_label = -1, defer_mark = if_mark, is_switch = true, label = stmt.label})
 		}
-		p.want_branch_flags = true
-		emit_expr(p, stmt.cond)
-		emit_cond_jump(p, else_label, false)
+		emit_cond_branch(p, stmt.cond, else_label, false)
 		then_mark := len(p.defers)
 		for s in stmt.body {
 			emit_stmt(p, s)
@@ -24509,9 +24543,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		}
 		bind_label(p, cond_label)
 		if stmt.cond != nil {
-			p.want_branch_flags = true
-			emit_expr(p, stmt.cond)
-			emit_cond_jump(p, end_label, false)
+			emit_cond_branch(p, stmt.cond, end_label, false)
 		}
 		loop_defer_mark := len(p.defers)
 		append(&p.loops, Loop_Target{break_label = end_label, continue_label = post_label, defer_mark = loop_defer_mark, unlabeled_break = true, label = stmt.label})
