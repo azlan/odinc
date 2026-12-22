@@ -529,6 +529,34 @@ local_field_disp :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (disp: i32, o
 	return base + total, true
 }
 
+// local_ptr_field_disp resolves a Field chain rooted at a scalar pointer local:
+// the address of the field is [p + total], with p itself in the frame slot at
+// `base`. Unlike local_field_disp the chain may pass through struct values -
+// field offsets add up - but the root must be a pointer local.
+@(private)
+local_ptr_field_disp :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (base: i32, off: i32, ok: bool) {
+	total: i32
+	cur := expr
+	for cur != nil && cur.kind == .Field {
+		if cur.bit_width != 0 || cur.is_soa_column || cur.left == nil {
+			return 0, 0, false
+		}
+		total += i32(cur.field_offset)
+		cur = cur.left
+	}
+	if cur == nil || cur.kind != .Local {
+		return 0, 0, false
+	}
+	if types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, cur.type)) != .Pointer {
+		return 0, 0, false
+	}
+	slot, ok2 := simple_frame_local(p, cur)
+	if !ok2 {
+		return 0, 0, false
+	}
+	return slot, total, true
+}
+
 @(private)
 align8 :: proc(n: int) -> int {
 	return ((n + 7) / 8) * 8
@@ -813,6 +841,24 @@ emit_normalize_reg :: proc(e: ^Emitter, kind: types.Kind, reg: Reg) {
 @(private)
 emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
 	emit_normalize_reg(e, kind, .RAX)
+}
+
+// lit_needs_normalize reports whether an integer literal loaded with
+// mov r32, imm32 still needs the kind's canonicalization. A 32-bit write
+// zeroes the upper half, which is already canonical for every unsigned kind
+// up to 32 bits (a literal of that type fits the kind by construction);
+// signed sub-64 kinds need the sign extension, and 64-bit kinds are no-ops
+// either way.
+@(private)
+lit_needs_normalize :: proc(kind: types.Kind, value: u64) -> bool {
+	if value == 0 || !is_int_scalar_kind(kind) {
+		return false
+	}
+	#partial switch kind {
+	case .U8, .U16, .U32, .Bool:
+		return false
+	}
+	return true
 }
 
 // mask_keeps_canonical reports whether `x & mask` (mask is the unsigned
@@ -6059,7 +6105,9 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		// Struct values evaluate to their address; pointer values are addresses.
 		emit_expr(p, expr.left)
 		if expr.field_offset != 0 {
-			add_r64_imm32(e, .RAX, u32(expr.field_offset))
+			// lea, not add: the addr peephole folds it into the following
+			// load's displacement when that load overwrites RAX.
+			lea_r64_m64(e, .RAX, .RAX, i32(expr.field_offset))
 		}
 
 	case .Swizzle:
@@ -6399,25 +6447,26 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			// One unsigned compare covers both range checks: a negative
 			// index is a huge unsigned value. The failure stub reports the
 			// index as staged, so its message is the same as when a separate
-			// sign check jumped there.
-			ok_high := new_label(p)
-			if !slice_like && arr_info.array_len <= 0x7fff_ffff {
-				// A fixed array's length is an immediate; the unsigned
-				// compare against it covers the negative case too.
-				cmp_r64_imm32(e, idx_reg, u32(arr_info.array_len))
-			} else {
-				if !slice_like {
-					// Only a >2^31-element fixed array gets here: the
-					// immediate compare above could not encode it.
-					mov_r64_imm64(e, .RCX, u64(arr_info.array_len))
-				}
-				cmp_r64_r64(e, idx_reg, .RCX)
-			}
-			emit_jcc(p, .B, ok_high)
+			// sign check jumped there. In a #no_bounds_check procedure the
+			// check has no failure path at all: the compare would be dead.
 			if !p.no_bounds_check {
+				ok_high := new_label(p)
+				if !slice_like && arr_info.array_len <= 0x7fff_ffff {
+					// A fixed array's length is an immediate; the unsigned
+					// compare against it covers the negative case too.
+					cmp_r64_imm32(e, idx_reg, u32(arr_info.array_len))
+				} else {
+					if !slice_like {
+						// Only a >2^31-element fixed array gets here: the
+						// immediate compare above could not encode it.
+						mov_r64_imm64(e, .RCX, u64(arr_info.array_len))
+					}
+					cmp_r64_r64(e, idx_reg, .RCX)
+				}
+				emit_jcc(p, .B, ok_high)
 				emit_bounds_fail_index_reg(p, idx_reg)
+				bind_label(p, ok_high)
 			}
-			bind_label(p, ok_high)
 		}
 
 		if fast_index {
@@ -18308,7 +18357,10 @@ simple_operand_supported :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> bool 
 		if effective_endian(tt, expr.type) == 2 {
 			return false
 		}
-		_, ok := local_field_disp(p, expr)
+		if _, ok := local_field_disp(p, expr); ok {
+			return true
+		}
+		_, _, ok := local_ptr_field_disp(p, expr)
 		return ok
 	case .Address_Of:
 		// &local: a pure address computation, no RAX or stack traffic.
@@ -18356,7 +18408,7 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 			mov_r64_imm64(e, dst, expr.int_value)
 		}
 		lit_kind := types.kind_of(tt, expr.type)
-		if expr.int_value != 0 && is_int_scalar_kind(lit_kind) {
+		if lit_needs_normalize(lit_kind, expr.int_value) {
 			emit_normalize_reg(e, lit_kind, dst)
 		}
 		return true
@@ -18379,17 +18431,26 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 		}
 		return true
 	case .Field:
-		disp, ok := local_field_disp(p, expr)
-		if !ok {
-			return false
-		}
 		kind := types.kind_of(tt, expr.type)
-		if is_int_scalar_kind(kind) {
-			emit_load_int_from_mem_to_reg(e, kind, dst, .RBP, disp)
-		} else {
-			mov_r64_m64(e, dst, .RBP, disp)
+		if disp, ok := local_field_disp(p, expr); ok {
+			if is_int_scalar_kind(kind) {
+				emit_load_int_from_mem_to_reg(e, kind, dst, .RBP, disp)
+			} else {
+				mov_r64_m64(e, dst, .RBP, disp)
+			}
+			return true
 		}
-		return true
+		// `p.field` through a pointer local: load p, then the field.
+		if base, off, ok := local_ptr_field_disp(p, expr); ok {
+			mov_r64_m64(e, dst, .RBP, base)
+			if is_int_scalar_kind(kind) {
+				emit_load_int_from_mem_to_reg(e, kind, dst, dst, off)
+			} else {
+				mov_r64_m64(e, dst, dst, off)
+			}
+			return true
+		}
+		return false
 	case .Address_Of:
 		disp, ok := simple_frame_local(p, expr.left)
 		if !ok {
@@ -18488,9 +18549,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			} else {
 				mov_r64_imm64(e, .RDX, expr.int_hi)
 			}
-		} else if is_int_scalar_kind(lit_kind) && expr.int_value != 0 {
+		} else if lit_needs_normalize(lit_kind, expr.int_value) {
 			// Zero is already canonical in a 64-bit register (xor clears it
-			// all), so it needs no sign/zero extension.
+			// all), and an unsigned literal's 32-bit immediate load is too.
 			emit_normalize_rax(e, lit_kind)
 		}
 
