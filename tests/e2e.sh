@@ -20441,6 +20441,99 @@ fi
 sed -i 's/return 13/return 12/' "$INC_DIR/dep/dep.odin"
 inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >/dev/null 2>&1 || true
 
+# 10b3. A directory entry is served by the daemon too. Its entry package is a
+# set of files: the first (sorted) file is the daemon's main-edit target and the
+# others are per-file records, so body edits of a dependency, of an entry file
+# beyond the first, and of the first entry file are all served - and every
+# produced binary matches a full build byte for byte. Adding a file to the
+# entry directory is a layout change: the daemon falls back to the full build.
+DIR_INC="$TMP/dir_inc_proj"
+mkdir -p "$DIR_INC/dep"
+cat > "$DIR_INC/aaa.odin" <<'EOF'
+package main
+first :: proc() -> int {
+	return 1
+}
+EOF
+cat > "$DIR_INC/zzz.odin" <<'EOF'
+package main
+import "dep"
+helper :: proc() -> int {
+	return 2
+}
+main :: proc() -> int {
+	return first() + helper() + dep.value()
+}
+EOF
+cat > "$DIR_INC/dep/dep.odin" <<'EOF'
+package dep
+value :: proc() -> int {
+	return 10
+}
+EOF
+dir_inc_full_matches() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$DIR_INC" -o "$DIR_INC/prog_full" >/dev/null 2>&1 &&
+	cmp -s "$DIR_INC/prog" "$DIR_INC/prog_full"
+}
+if inc_build build "$DIR_INC" -o "$DIR_INC/prog" >"$TMP/dirinc0.out" 2>"$TMP/dirinc0.err" &&
+   inc_run_exit "$DIR_INC/prog" 13; then
+	dirinc_ok=1
+	# Dependency body edit.
+	sed -i 's/return 10/return 20/' "$DIR_INC/dep/dep.odin"
+	if ! { inc_build build -show-timings "$DIR_INC" -o "$DIR_INC/prog" >"$TMP/dirinc1.out" 2>"$TMP/dirinc1.err" &&
+	        inc_run_exit "$DIR_INC/prog" 23 &&
+	        grep -q "incremental parse .* (dependency)" "$TMP/dirinc1.err" &&
+	        ! grep -q "timings: sema" "$TMP/dirinc1.err" &&
+	        dir_inc_full_matches; }; then
+		dirinc_ok=0
+		cat "$TMP/dirinc1.err" >&2
+	fi
+	# Entry file beyond the first (zzz.odin): served by the per-file path.
+	sed -i 's/return 2/return 4/' "$DIR_INC/zzz.odin"
+	if [[ $dirinc_ok == 1 ]] && ! { inc_build build -show-timings "$DIR_INC" -o "$DIR_INC/prog" >"$TMP/dirinc2.out" 2>"$TMP/dirinc2.err" &&
+	        inc_run_exit "$DIR_INC/prog" 25 &&
+	        grep -q "incremental parse .* (dependency)" "$TMP/dirinc2.err" &&
+	        ! grep -q "timings: sema" "$TMP/dirinc2.err" &&
+	        dir_inc_full_matches; }; then
+		dirinc_ok=0
+		cat "$TMP/dirinc2.err" >&2
+	fi
+	# First entry file (aaa.odin): the daemon's main-edit path.
+	sed -i 's/return 1/return 3/' "$DIR_INC/aaa.odin"
+	if [[ $dirinc_ok == 1 ]] && ! { inc_build build -show-timings "$DIR_INC" -o "$DIR_INC/prog" >"$TMP/dirinc3.out" 2>"$TMP/dirinc3.err" &&
+	        inc_run_exit "$DIR_INC/prog" 27 &&
+	        grep -q "timings:   incremental" "$TMP/dirinc3.err" &&
+	        ! grep -q "timings: sema" "$TMP/dirinc3.err" &&
+	        dir_inc_full_matches; }; then
+		dirinc_ok=0
+		cat "$TMP/dirinc3.err" >&2
+	fi
+	# A new entry file changes the entry package's file set: fall back.
+	cat > "$DIR_INC/mmm.odin" <<'EOF'
+package main
+extra :: proc() -> int {
+	return 100
+}
+EOF
+	sed -i 's/return first() + helper() + dep.value()/return first() + helper() + dep.value() + extra()/' "$DIR_INC/zzz.odin"
+	if [[ $dirinc_ok == 1 ]] && ! { inc_build build "$DIR_INC" -o "$DIR_INC/prog" >"$TMP/dirinc4.out" 2>"$TMP/dirinc4.err" &&
+	        inc_run_exit "$DIR_INC/prog" 127; }; then
+		dirinc_ok=0
+		cat "$TMP/dirinc4.err" >&2
+	fi
+	if [[ $dirinc_ok == 1 ]]; then
+		echo "ok   incremental_directory_entry_daemon"
+		pass=$((pass + 1))
+	else
+		echo "FAIL incremental_directory_entry_daemon" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_directory_entry_daemon: seed build failed" >&2
+	cat "$TMP/dirinc0.err" >&2
+	fail=$((fail + 1))
+fi
+
 # 10c. A second edit in the same daemon replays cached emission for the
 # unchanged procedures; the result must match a full build byte for byte.
 cat > "$INC_DIR/replay.odin" <<'EOF'

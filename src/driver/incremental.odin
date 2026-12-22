@@ -120,6 +120,21 @@ Incremental_State :: struct {
 	// later (new import fingerprint) or, worse, be accepted for reverted
 	// sources with stale package records. No session is saved after that.
 	session_save_disabled: bool,
+	// Directory entry (odinc build src/): the entry package has several
+	// files. main_abs/main_meta/main_text then describe entry file 0 only
+	// (the file the main-edit path handles); every other entry file is the
+	// first entry_dep_count records of dep_files. entry_dir/entry_file_names
+	// pin the package's file set (a sorted basename list) so an added,
+	// removed or renamed entry file falls back to the full build while an
+	// output binary written into the directory does not.
+	entry_is_dir:    bool,
+	entry_dep_count: int,
+	entry_dir:       string,
+	entry_file_names: []string,
+	// A directory entry's baseline could not be captured (or its main-file
+	// parse failed): the daemon must never serve it, since an entry file
+	// outside the baseline would go unnoticed.
+	serve_disabled:  bool,
 }
 
 // Dir_Dep is one dependency directory (a package directory or a
@@ -1578,7 +1593,7 @@ plan_const_edits :: proc(state: ^Incremental_State, new_ast: ^ast.File) -> (affe
 }
 
 // Prepares baseline hashes and metadata in state after a full build.
-incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File, counts: Main_Counts, imports_fp, identity_fp: packages.Fingerprint, compiler_fp: packages.Fingerprint, manifest_paths: packages.Manifest_Paths, test_mode: bool, cache_dir_path, abs_src: string, loaded: ^packages.Loaded = nil, main_text: string = "") {
+incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File, counts: Main_Counts, imports_fp, identity_fp: packages.Fingerprint, compiler_fp: packages.Fingerprint, manifest_paths: packages.Manifest_Paths, test_mode: bool, cache_dir_path, abs_src: string, loaded: ^packages.Loaded = nil, main_text: string = "", entry: ^Entry = nil) {
 	state.main_counts = counts
 	state.skel_hash = hash_file_skeleton(file, counts)
 	state.skel_base_hash = hash_file_skeleton_base(file, counts)
@@ -1592,6 +1607,11 @@ incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File
 	state.manifest_paths = manifest_paths
 	state.test_mode = test_mode
 	state.main_abs = abs_src
+	// A directory entry's main-edit path handles entry file 0 only (the rest
+	// are dep_files records); the socket stays keyed by the directory.
+	if entry != nil && entry.is_dir && len(entry.files) > 0 {
+		state.main_abs = entry.files[0].path
+	}
 	state.sock_path = incremental_socket_path(cache_dir_path, abs_src, test_mode, compiler_fp)
 	state.persistent_alloc = context.allocator
 	state.guard_proc_count = len(state.session.program.procs)
@@ -1607,11 +1627,23 @@ incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File
 			state.file_metas[i] = meta
 		}
 	}
-	state.dir_deps = make([]Dir_Dep, len(manifest_paths.dirs))
-	for path, i in manifest_paths.dirs {
+	dir_deps := make([dynamic]Dir_Dep, 0, len(manifest_paths.dirs))
+	for path in manifest_paths.dirs {
 		meta, ok := fast_stat(path)
 		names, names_ok := dep_dir_names(path)
-		state.dir_deps[i] = Dir_Dep{path = path, meta = meta if ok else {}, names = names if names_ok else nil}
+		append(&dir_deps, Dir_Dep{path = path, meta = meta if ok else {}, names = names if names_ok else nil})
+	}
+	state.dir_deps = dir_deps[:]
+	if entry != nil && entry.is_dir {
+		// The entry package's file set is part of the daemon's identity: an
+		// added, removed or renamed entry file changes the program. Only
+		// .odin files count (the directory may hold the output binary).
+		state.entry_dir = strings.clone(abs_src, context.allocator)
+		state.entry_file_names = make([]string, len(entry.files))
+		for ef, i in entry.files {
+			state.entry_file_names[i] = strings.clone(os.base(ef.path), context.allocator)
+		}
+		slice.sort(state.entry_file_names)
 	}
 	state.strict_metas = make([]File_Meta, len(manifest_paths.strict))
 	for path, i in manifest_paths.strict {
@@ -1623,10 +1655,10 @@ incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File
 	if main_text != "" {
 		state.main_text = strings.clone(main_text, context.allocator)
 	}
-	if m, ok := fast_stat(abs_src); ok {
+	if m, ok := fast_stat(state.main_abs); ok {
 		state.main_meta = m
 	}
-	incremental_capture_dep_files(state, loaded)
+	incremental_capture_dep_files(state, loaded, entry)
 }
 
 // incremental_capture_dep_files records, for every imported source file, its
@@ -1635,20 +1667,38 @@ incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File
 // loader's imports fingerprint (the proof the daemon can recompute it after an
 // edit). Anything unexpected leaves dep_files nil: dependency editing is then
 // disabled and the daemon keeps falling back, never serving a stale image.
+//
+// For a directory entry, the entry package's files beyond the first are
+// recorded too (entry_dep_count leading records): they are merged into the
+// main file exactly like imported files (source ids 2..N; the main file is 1)
+// and their edits are served by the same per-file path. The entry's first
+// file stays the main file of the daemon (the main-edit path).
 @(private)
-incremental_capture_dep_files :: proc(state: ^Incremental_State, loaded: ^packages.Loaded) {
+incremental_capture_dep_files :: proc(state: ^Incremental_State, loaded: ^packages.Loaded, entry: ^Entry = nil) {
 	if loaded == nil || len(loaded.packages) == 0 {
 		return
 	}
-	total := 0
-	for i in 0 ..< len(loaded.packages) {
-		total += len(loaded.packages[i].files)
+	state.entry_is_dir = entry != nil && entry.is_dir
+	if state.entry_is_dir {
+		// Cleared only at the end of a complete baseline: any early return
+		// below leaves the daemon unable to serve (an entry file outside the
+		// baseline would go unnoticed).
+		state.serve_disabled = true
 	}
-	if total != len(loaded.texts) || state.session.file == nil {
-		inc_debug_log("dep baseline: %d files but %d texts", total, len(loaded.texts))
+	entry_extra := 0
+	if entry != nil && entry.is_dir && len(entry.files) > 0 {
+		entry_extra = len(entry.files) - 1
+	}
+	imported := 0
+	for i in 0 ..< len(loaded.packages) {
+		imported += len(loaded.packages[i].files)
+	}
+	if imported != len(loaded.texts) || state.session.file == nil {
+		inc_debug_log("dep baseline: %d files but %d texts", imported, len(loaded.texts))
 		return
 	}
-	for k in 0 ..< total {
+	total := entry_extra + imported
+	for k in 0 ..< len(loaded.texts) {
 		if loaded.texts[k] == nil {
 			// Already transferred by an earlier finalize of this same load
 			// (a rejected session resume finalizes twice): the existing
@@ -1659,7 +1709,27 @@ incremental_capture_dep_files :: proc(state: ^Incremental_State, loaded: ^packag
 	deps := make([]Dep_File, total)
 	included_deps := make([dynamic]int, 0, total)
 	k := 0
-	next_sid := u32(2)
+	for j in 1 ..< 1 + entry_extra {
+		ef := entry.files[j]
+		meta, ok := fast_stat(ef.path)
+		if !ok {
+			inc_debug_log("dep baseline: cannot stat %s", ef.path)
+			return
+		}
+		deps[k] = Dep_File{
+			path       = ef.path,
+			text       = ef.text,
+			meta       = meta,
+			pkg_index  = 0,
+			file_index = j,
+			included   = true,
+			source_id  = u32(j + 1),
+			proc_start = -1,
+		}
+		append(&included_deps, k)
+		k += 1
+	}
+	next_sid := u32(2 + entry_extra)
 	for i in 0 ..< len(loaded.packages) {
 		lp := &loaded.packages[i]
 		for j in 0 ..< len(lp.files) {
@@ -1675,7 +1745,7 @@ incremental_capture_dep_files :: proc(state: ^Incremental_State, loaded: ^packag
 			inc := lp.file_included[j]
 			deps[k] = Dep_File{
 				path       = lp.files[j],
-				text       = string(loaded.texts[k]),
+				text       = string(loaded.texts[k - entry_extra]),
 				meta       = meta,
 				pkg_index  = i,
 				file_index = j,
@@ -1692,8 +1762,9 @@ incremental_capture_dep_files :: proc(state: ^Incremental_State, loaded: ^packag
 		}
 	}
 	// Procedures of the flattened AST group by source id in merge order (the
-	// main file is id 1; imported files follow in the order above). Files
-	// without procedures simply have no group.
+	// main file is id 1; the entry package's other files and imported files
+	// follow in the order above). Files without procedures simply have no
+	// group.
 	prev_sid := u32(0)
 	for &p, ai in state.session.file.procs {
 		sid := p.source_id
@@ -1716,32 +1787,82 @@ incremental_capture_dep_files :: proc(state: ^Incremental_State, loaded: ^packag
 		}
 		d.proc_count += 1
 	}
+	state.entry_dep_count = entry_extra
 	state.dep_files = deps
-	for k2 in 0 ..< total {
+	for k2 in 0 ..< len(loaded.texts) {
 		loaded.texts[k2] = nil
 	}
 	state.imports_fp_mirrorable = fingerprints_equal(incremental_recompute_imports_fp(state), state.imports_fp)
 	if !state.imports_fp_mirrorable {
 		inc_debug_log("dep baseline: imports fingerprint is not mirrorable")
 	}
-	inc_debug_log("dep baseline: %d file(s), %d included, mirrorable %v", total, len(included_deps), state.imports_fp_mirrorable)
+	if state.entry_is_dir {
+		state.serve_disabled = false
+	}
+	inc_debug_log("dep baseline: %d file(s), %d entry, %d included, mirrorable %v", total, entry_extra, len(included_deps), state.imports_fp_mirrorable)
 }
 
 // incremental_recompute_imports_fp replays the loader's imports fingerprint
 // fold over the retained dependency texts (path, included flag, bytes - in
 // discovery order). It is only trusted when the baseline self-check proved it
-// equal to the loader's value.
+// equal to the loader's value. Entry-package files are skipped: the loader's
+// fingerprint covers imported packages only, and a directory entry's extra
+// files are merged like imports but are not part of it.
 @(private)
 incremental_recompute_imports_fp :: proc(state: ^Incremental_State) -> packages.Fingerprint {
 	fp := packages.fingerprint_new()
 	flag: [1]u8
-	for &d in state.dep_files {
+	for &d in state.dep_files[state.entry_dep_count:] {
 		flag[0] = 1 if d.included else 0
 		packages.fingerprint_add_bytes(&fp, transmute([]u8)d.path)
 		packages.fingerprint_add_bytes(&fp, flag[:])
 		packages.fingerprint_add_bytes(&fp, transmute([]u8)d.text)
 	}
 	return fp
+}
+
+// incremental_entry_text rebuilds the entry package's combined text (every
+// file preceded by its name, exactly as entry_read lays it out) from the
+// retained per-file texts: dep_files for a directory entry's files beyond the
+// first, main_file_text for the first. Whole-program cache seeds hash this text
+// (main_hash and seed fingerprint), so after any entry file edit it must be the
+// text the next client will compute, or the image cache entry could never match.
+// For a file entry it is just the main text.
+incremental_entry_text :: proc(state: ^Incremental_State, main_file_text: string) -> string {
+	if !state.entry_is_dir {
+		return main_file_text
+	}
+	total := 0
+	for j in 0 ..< state.entry_dep_count + 1 {
+		path := state.main_abs
+		t := main_file_text
+		if j > 0 {
+			d := &state.dep_files[j - 1]
+			path = d.path
+			t = d.text
+		}
+		total += len(path) + 1 + len(t) + 1
+	}
+	buf := make([]u8, total)
+	off := 0
+	for j in 0 ..< state.entry_dep_count + 1 {
+		path := state.main_abs
+		t := main_file_text
+		if j > 0 {
+			d := &state.dep_files[j - 1]
+			path = d.path
+			t = d.text
+		}
+		copy(buf[off:], path)
+		off += len(path)
+		buf[off] = '\n'
+		off += 1
+		copy(buf[off:], t)
+		off += len(t)
+		buf[off] = '\n'
+		off += 1
+	}
+	return string(buf)
 }
 
 // dep_dir_names returns the sorted regular-file names of a dependency
@@ -1771,6 +1892,39 @@ dep_dir_names :: proc(path: string) -> (names: []string, ok: bool) {
 @(private)
 incremental_changed_deps :: proc(state: ^Incremental_State) -> (changed: [dynamic]int, ok: bool) {
 	ok = true
+	if state.serve_disabled {
+		inc_debug_log("serving disabled for this entry")
+		return changed, false
+	}
+	if state.entry_is_dir {
+		// The entry package's file set: an added, removed or renamed .odin
+		// file changes the program this session was built from.
+		names, scan_ok := packages.collect_entry_files(state.entry_dir)
+		if !scan_ok {
+			inc_debug_log("entry dir unreadable: %s", state.entry_dir)
+			return changed, false
+		}
+		same := len(names) == len(state.entry_file_names)
+		if same {
+			bases := make([]string, len(names))
+			defer delete(bases)
+			for n, i in names {
+				bases[i] = os.base(n)
+			}
+			slice.sort(bases)
+			for k in 0 ..< len(bases) {
+				if bases[k] != state.entry_file_names[k] {
+					same = false
+					break
+				}
+			}
+		}
+		packages.free_entry_files(names)
+		if !same {
+			inc_debug_log("entry file set changed in %s", state.entry_dir)
+			return changed, false
+		}
+	}
 	for &d in state.dir_deps {
 		meta, st_ok := fast_stat(d.path)
 		if !st_ok {
@@ -2338,6 +2492,38 @@ dep_proc_decl_fp :: proc(p: ^ast.Proc) -> packages.Fingerprint {
 	return fp
 }
 
+// incremental_reparse_file re-parses one changed source file for the daemon's
+// per-file edit path with exactly the environment the original load used:
+// imported files take their package's retained name sets and nested seed,
+// while entry-package files (a directory entry's files beyond the first) parse
+// like parse_main_file - their own text's scanned names and lowering seed 0.
+@(private)
+incremental_reparse_file :: proc(state: ^Incremental_State, d: ^Dep_File, text: string, diags: ^diag.List) -> (f: ^ast.File, ok: bool) {
+	rp := &state.rewriting.packages[d.pkg_index]
+	if d.pkg_index != 0 {
+		return packages.reparse_incremental_file(d.path, text, rp.defined_names, rp.type_names, rp.value_names, packages.file_nested_seed(rp.path, d.file_index), diags)
+	}
+	names: [dynamic]string
+	tnames: [dynamic]string
+	vnames: [dynamic]string
+	imports: [dynamic]packages.Scanned_Import
+	defer delete(names)
+	defer delete(tnames)
+	defer delete(vnames)
+	defer delete(imports)
+	packages.scan_source_meta(text, &names, &tnames, &vnames, &imports)
+	defined_names := make(map[string]bool, len(names))
+	type_names := make(map[string]bool, len(tnames))
+	value_names := make(map[string]bool, len(vnames))
+	defer delete(defined_names)
+	defer delete(type_names)
+	defer delete(value_names)
+	for n in names { defined_names[n] = true }
+	for n in tnames { type_names[n] = true }
+	for n in vnames { value_names[n] = true }
+	return packages.reparse_incremental_file(d.path, text, defined_names, type_names, value_names, 0, diags)
+}
+
 // incremental_handle_dep_edits serves a request whose only changes are imported
 // source files. The session, type table and emission cache are updated in
 // place; a false return (after a fallback reply) ends the daemon.
@@ -2372,9 +2558,8 @@ incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed
 		if !stat_ok {
 			return incremental_fallback_reply(fd, state, "dependency unstat-able")
 		}
-		rp := &state.rewriting.packages[d.pkg_index]
 		parse_diags: diag.List
-		nf, parsed := packages.reparse_incremental_file(d.path, new_text, rp.defined_names, rp.type_names, rp.value_names, packages.file_nested_seed(rp.path, d.file_index), &parse_diags)
+		nf, parsed := incremental_reparse_file(state, d, new_text, &parse_diags)
 		parse_clean := len(parse_diags.items) == 0
 		diag.destroy(&parse_diags)
 		if !parsed || !parse_clean {
@@ -2488,8 +2673,15 @@ incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed
 		arena.destroy(&req_ar)
 		return incremental_fallback_reply(fd, state, "emit failed")
 	}
-	arena.destroy(&state.cache_arena)
-	state.cache_arena = new_cache_ar
+	// A pure replay returns the cached module without rebuilding the cache:
+	// the old cache arena still owns every byte the cache points into. Only
+	// swap it when this request actually stored a new cache.
+	if new_cache_ar.total > 0 {
+		arena.destroy(&state.cache_arena)
+		state.cache_arena = new_cache_ar
+	} else {
+		arena.destroy(&new_cache_ar)
+	}
 	t_emit := time.tick_now()
 	perms := os.Permissions_Read_All + os.Permissions_Write_All + os.Permissions_Execute_All
 	if write_err := os.write_entire_file(out_path, image, perms); write_err != nil {
@@ -2524,7 +2716,16 @@ incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed
 		state.imports_fp = incremental_recompute_imports_fp(state)
 	}
 	cc2: Cache_Context
-	cache_prepare_context_known(&cc2, src_req, state.main_text, state.test_mode, state.compiler_fp)
+	cache_text := state.main_text
+	cache_text_owned := false
+	defer if cache_text_owned {
+		delete(cache_text)
+	}
+	if state.entry_is_dir {
+		cache_text = incremental_entry_text(state, state.main_text)
+		cache_text_owned = true
+	}
+	cache_prepare_context_known(&cc2, src_req, cache_text, state.test_mode, state.compiler_fp)
 	cc2.key = packages.combine_fingerprints(cc2.seed_fp, state.imports_fp)
 	if state.imports_fp_mirrorable && cache_store(cc2.key, image) {
 		manifest_write(cc2.context_key, cc2.key, &cc2, &state.manifest_paths)
@@ -2686,8 +2887,15 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		arena.destroy(&req_ar)
 		return incremental_fallback_reply(fd, state, "emit failed")
 	}
-	arena.destroy(&state.cache_arena)
-	state.cache_arena = new_cache_ar
+	// A pure replay returns the cached module without rebuilding the cache:
+	// the old cache arena still owns every byte the cache points into. Only
+	// swap it when this request actually stored a new cache.
+	if new_cache_ar.total > 0 {
+		arena.destroy(&state.cache_arena)
+		state.cache_arena = new_cache_ar
+	} else {
+		arena.destroy(&new_cache_ar)
+	}
 	t_emit := time.tick_now()
 	perms := os.Permissions_Read_All + os.Permissions_Write_All + os.Permissions_Execute_All
 	if write_err := os.write_entire_file(out_path, image, perms); write_err != nil {
@@ -2697,7 +2905,16 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	}
 	t_write := time.tick_now()
 	cc2: Cache_Context
-	cache_prepare_context_known(&cc2, src_req, text, state.test_mode, state.compiler_fp)
+	cache_text := text
+	cache_text_owned := false
+	defer if cache_text_owned {
+		delete(cache_text)
+	}
+	if state.entry_is_dir {
+		cache_text = incremental_entry_text(state, text)
+		cache_text_owned = true
+	}
+	cache_prepare_context_known(&cc2, src_req, cache_text, state.test_mode, state.compiler_fp)
 	cc2.key = packages.combine_fingerprints(cc2.seed_fp, state.imports_fp)
 	if cache_store(cc2.key, image) {
 		manifest_write(cc2.context_key, cc2.key, &cc2, &state.manifest_paths)
@@ -2745,7 +2962,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	// re-check state instead of re-checking the program: the next build after
 	// a daemon restart is then warm. Saved after the reply, like the emission
 	// entry; the entry is re-validated on load, so a stale one is only a miss.
-	if session_persist_enabled() && !state.session_save_disabled {
+	if session_persist_enabled() && !state.session_save_disabled && !state.entry_is_dir {
 		if session_persist_save(&state.session, state.session.file, state.main_counts, state.body_hashes, state.imports_fp, state.compiler_fp, state.skel_hash, state.test_mode, state.main_abs, &memo, state.preload_fp, state.preload_ok) {
 			session_persist_trim()
 		}

@@ -153,3 +153,26 @@ bar :: proc() {
 	// The same file against itself is always equal.
 	testing.expect(t, incremental_decl_text_equal(base, old_file.procs, base, old_file.procs), "identity")
 }
+
+// incremental_entry_text rebuilds a directory entry's combined text from the
+// retained per-file texts: the whole-program cache seeds hash it, so it must
+// match what entry_read laid out (name, newline, file text, newline per file).
+@(test)
+test_entry_combined_text :: proc(t: ^testing.T) {
+	state := Incremental_State{}
+	state.entry_is_dir = true
+	state.entry_dep_count = 2
+	state.main_abs = "src/aaa.odin"
+	state.dep_files = []Dep_File{
+		{path = "src/mmm.odin", text = "package main\nB :: 1"},
+		{path = "src/zzz.odin", text = "package main\nC :: 2"},
+	}
+	got := incremental_entry_text(&state, "package main\nA :: 0")
+	want := "src/aaa.odin\npackage main\nA :: 0\nsrc/mmm.odin\npackage main\nB :: 1\nsrc/zzz.odin\npackage main\nC :: 2\n"
+	testing.expect_value(t, got, want)
+	delete(got)
+	// A file entry has no per-file layout: its main text is the entry text and
+	// nothing is allocated.
+	fe := Incremental_State{}
+	testing.expect_value(t, incremental_entry_text(&fe, "package main"), "package main")
+}

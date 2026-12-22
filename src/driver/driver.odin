@@ -1357,7 +1357,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 			}
 			return true
 		}
-		if backend == .Direct && !entry.is_dir {
+		if backend == .Direct {
 			t_ic0 := time.tick_now()
 			inc_res, inc_msg := incremental_try_client(out_path, src_path, abs_src, test_mode, show_timings, cc.compiler_fp)
 			if show_timings {
@@ -1400,7 +1400,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 	}
 	// A test package with its own main is served by neither the incremental
 	// daemon nor the persistent session.
-	can_incremental := !entry.is_dir && !user_main_in_test
+	can_incremental := !user_main_in_test
 	inc_state: ^Incremental_State = nil
 	if cache_on && backend == .Direct && can_incremental {
 		inc_state = new(Incremental_State)
@@ -1692,7 +1692,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 	memo: Proc_Hash_Memo
 	memo_ready := false
 	defer session_persist_destroy(&session_entry)
-	if cache_on && inc_state != nil && backend == .Direct && !has_skips && session_persist_enabled() && !load_gate_blocked(ast_file, main_counts_before) {
+	if cache_on && inc_state != nil && backend == .Direct && !has_skips && !entry.is_dir && session_persist_enabled() && !load_gate_blocked(ast_file, main_counts_before) {
 		// The skeleton and all later body-hash comparisons use a main-only
 		// parse (see parse_main_baseline_file), for both the entry check
 		// here and the daemon baseline below.
@@ -1831,12 +1831,26 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		// Baseline from a main-only parse (see parse_main_baseline_file);
 		// the flattened AST would disagree with every later daemon/resume
 		// comparison. Fall back to the flattened file if that parse fails.
-		if bf := parse_main_baseline_file(inc_state, src_path, text, abs_src, &diags); bf != nil {
-			incremental_finalize_baseline(inc_state, bf, main_counts_before, loaded.imports_fp, emit_identity_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src, &loaded, text)
+		// A directory entry's main-edit path handles entry file 0 only; the
+		// baseline is that file's own parse (its text, not the package's
+		// combined text).
+		main_path := abs_src
+		main_file_text := text
+		if entry.is_dir && len(entry.files) > 0 {
+			main_path = entry.files[0].path
+			main_file_text = entry.files[0].text
+		}
+		if bf := parse_main_baseline_file(inc_state, main_path, main_file_text, main_path, &diags); bf != nil {
+			incremental_finalize_baseline(inc_state, bf, main_counts_before, loaded.imports_fp, emit_identity_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src, &loaded, main_file_text, &entry)
 			inc_state.skel_hash = fp_with_flattened_loads(inc_state.skel_hash, ast_file)
 			inc_state.skel_base_hash = fp_with_flattened_loads(inc_state.skel_base_hash, ast_file)
 		} else {
-			incremental_finalize_baseline(inc_state, ast_file, main_counts_before, loaded.imports_fp, emit_identity_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src, &loaded, text)
+			incremental_finalize_baseline(inc_state, ast_file, main_counts_before, loaded.imports_fp, emit_identity_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src, &loaded, main_file_text, &entry)
+			if entry.is_dir {
+				// The main-edit baseline could not be built from entry file 0
+				// alone; the daemon must not serve this program.
+				inc_state.serve_disabled = true
+			}
 		}
 	}
 
@@ -1942,7 +1956,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 			}
 		}
 	}
-	if cache_on && inc_state != nil && !has_skips && session_persist_enabled() && !load_gate_blocked(ast_file, main_counts_before) {
+	if cache_on && inc_state != nil && !has_skips && !entry.is_dir && session_persist_enabled() && !load_gate_blocked(ast_file, main_counts_before) {
 		t_ss0 := time.tick_now()
 		// Reuse the memo the emission replay just filled when it still covers
 		// the program: hashing every procedure again for the session identity
@@ -1990,7 +2004,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		if show_timings {
 			fmt.eprintfln("timings: image store %.1f ms", time.duration_milliseconds(time.tick_diff(t_cs0, time.tick_now())))
 		}
-		if inc_state != nil && !has_skips {
+		if inc_state != nil && !has_skips && !inc_state.serve_disabled {
 			// Hand the just-built emission to the daemon: the fork inherits
 			// this module's replay state, so its first request replays the
 			// unchanged procedures instead of emitting all of them again.
