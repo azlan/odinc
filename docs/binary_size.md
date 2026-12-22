@@ -1,5 +1,128 @@
 # Binary size
 
+## M8.198 (tentative) - SSA encoding: direct operands, branch relaxation, address folding
+
+Round 2 of the hello-world size work (`fmt.println("hi")`). Baseline in this
+worktree at main 9545987, `ODINC_NO_CACHE=1`, SSA backend
+(`-backend:ssa`): executable **578,080** bytes (text 498,302 / rodata 26,858 /
+data 48,064), 414 procedures (281 emitted by SSA, 128 fell back to the direct
+emitter). The reference compiler builds the same program at 443,608 bytes.
+Direct backend baseline: 670,080 (text 591,736).
+
+### Attribution
+
+`ODINC_DEBUG_EMIT_SIZES=1`, plus `nm -S` on the reference binary for the
+oracle side. Package aggregates (SSA vs oracle):
+
+| package | SSA | oracle |
+|---|---|---|
+| fmt | 133,281 | 65,562 |
+| runtime | 85,110 | 68,489 |
+| strconv | 90,710 | 45,847 |
+| reflect | 79,953 | 39,163 |
+| os | 31,341 | 8,528 |
+| io | 16,487 | 5,972 |
+
+The gap is spread uniformly (~2x per package, 1.24x for runtime), so this is
+per-procedure code quality, not a few pathological procedures. Largest
+procedures (SSA / direct / oracle):
+
+| procedure | SSA | direct | oracle |
+|---|---|---|---|
+| reflect.write_type_writer | 58,655 | 51,761 | 27,325 |
+| fmt._fmt_arg | 11,368 | 12,378 | 5,993 |
+| strconv._write_digits_128 | 10,466 | 5,601 | 2,183 |
+| fmt.__handle_raw_union_tag | 9,555 | 17,976 | 3,681 |
+| reflect.as_i64 | 6,307 | 4,887 | 4,843 |
+| strconv.generic_ftoa | 6,132 | 6,751 | 2,079 |
+
+A machine-code census of the SSA text (104 K-149 K instructions decoded with
+objdump) shows where the bytes go: `mov` is 63% of all instructions (78,396 of
+124,931), and of those most are register-to-register copies produced by
+two-address legalization and by fixed-register staging. `write_type_writer`
+alone is 14,473 instructions: 11,019 `mov` (5,719 reg-reg, 1,968 touching
+rbp), 2,251 branches, 155 calls. Its MIR is 8,729 instructions over 4,039
+vregs with 946 labels, 788 `jmp` and 379 `jcc` (the 24-arm union switch plus
+one error diamond per `or_return`).
+
+Three systematic wastes were measured in the whole SSA text:
+
+- **fixed-register staging**: every load staged its address through RAX and
+  its result back out of RAX, every store through R10/RAX, every Cmp/Test
+  through RAX/RCX. `mov S, R; mov (R), R` occurred 3,939 times.
+- **rel32-only branches**: SSA kept the direct emitter's long encodings, and
+  26,010 text bytes were in branches whose displacement fit in i8. 1,520
+  unconditional jumps targeted the immediately following instruction.
+- **address materialization**: 1,096 `mov`/859 `lea` results were consumed
+  only by a load through the same register.
+
+### Fixes
+
+All four are general (every SSA procedure benefits; the direct emitter is
+untouched):
+
+1. **Direct-operand encoding** (`ssa_encode.odin`). Load/Store use the
+   operands' own registers: a plain integer or pointer load is one
+   `mov (base), dst` when both ends are registers. Cmp/Test compare the
+   operands' own GP registers (operand order preserved, so every predicate is
+   unchanged), and integer ALU ops use the second source where it already is
+   instead of copying it to RCX (not when it lives in the accumulator, which
+   the first load would clobber). Values that need the RAX-fixed endian swap,
+   bit-set mask or XMM path keep the old sequence.
+2. **Branch relaxation** (the direct emitter's M8.193 pass, ported to the MIR
+   jump fixups): rel32 -> rel8 to a fixpoint, text compaction, and re-basing
+   of every recorded position (relocations, call/helper/proc-value/hasher/
+   memcmp/bounds/deep-eq fixups, helper text maps). Ranges emitted by shared
+   helper sequences that patch their own internal branches are kept opaque.
+3. **Redundant branch removal** (`ssa_peephole.odin`): `Jmp` to the next
+   label is dropped, and `Jcc L1; Jmp L2; Label L1` becomes `Jcc !p L2`.
+4. **Address folding** (`ssa_peephole.odin`): `mov R, S; load R, R` (or
+   `lea R, S + k; load R, R`) is rewritten to load from S (at S + k): the load
+   overwrites R, so every register ends up holding exactly what it held
+   before the fold.
+
+Executable and text after each step:
+
+| step | executable | text |
+|---|---|---|
+| baseline | 578,080 | 498,302 |
+| Load/Store direct operands | 537,120 | 454,559 |
+| Cmp/Test/ALU direct operands | 524,832 | 443,054 |
+| branch relaxation | 500,256 | 419,112 |
+| redundant branch removal | 496,160 | 415,119 |
+| address folding (and self-moves) | **487,968** | **408,073** |
+
+Total: SSA executable 578,080 -> **487,968** (-90,112, -15.6%); text
+498,302 -> 408,073. That is **24,032 bytes under** the 500 KiB target and
+12,032 under 500,000 bytes. The reference is 443,608, so 1.10x remains.
+
+The largest procedure `write_type_writer` went 58,655 -> 40,907 (oracle
+27,325). Per-package after the fixes: fmt 133,281 -> 104,647, strconv 90,710
+-> 73,400, reflect 79,953 -> 56,793.
+
+### Direct backend
+
+Unchanged at 670,080 (text 591,736): 158,080 bytes over the 512,000 target.
+Its remaining gap is the frame-temp traffic documented in M8.189/M8.192 -
+72.9% of the mov bytes are `[rbp +/- disp]` accesses, two thirds of them
+temporaries, and 98% of temp accesses are disp32. The lever with numbers: if
+temps were placed near rbp (disp8) instead of below the locals, each 7-byte
+`mov [rbp+disp32], reg` becomes 4 bytes; roughly 120 KB of the 591,736 text is
+recoverable, which would still leave the executable above 500 KB. It needs a
+two-pass frame layout (the frame size is only known after the body is
+emitted) or a statement-scoped temp arena (the 550 `alloc_temp` site audit),
+neither of which is a local change.
+
+### Suites
+
+- `odin test src/backend/x64`: 129 tests, pass; `src/ir`: 54, pass;
+  `src/sema`: 57, pass.
+- `tests/run.sh`: see the round report (full e2e included).
+- A thread-local-globals regression found during the `src/ir` differential
+  (SSA built binary trapped) was fixed before landing: the shared TLS helper's
+  call fixup (`helper_call_fixups`) was not re-based by the relaxation, and
+  internally patched helper branches are now kept opaque.
+
 ## M8.194 (tentative) - identical code folding
 
 Odin monomorphizes generic procedures and the direct emitter emits the same

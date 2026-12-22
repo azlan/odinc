@@ -468,6 +468,28 @@ test_r64_r64 :: proc(e: ^Emitter, a, b: Reg) {
 }
 
 // Materialize al = condition flags, then zero-extend al into rax.
+// setcc_reg materializes `cond` into the low byte of `reg` (REX only when it
+// changes the encoding: extended registers, and rsp/rbp/rsi/rdi whose low
+// bytes are only reachable with a REX prefix).
+setcc_reg :: proc(e: ^Emitter, cond: Condition, reg: Reg) {
+	if (u8(reg) & 0x08) != 0 || (u8(reg) & 0x07) >= 4 {
+		append(&e.code, 0x40 | ((u8(reg) & 0x08) >> 3))
+	}
+	append(&e.code, 0x0F, 0x90 + u8(cond), 0xC0 | (u8(reg) & 0x07))
+}
+
+// movzx_r32_r8 zero-extends the low byte of `src` into the 32-bit `dst`.
+movzx_r32_r8 :: proc(e: ^Emitter, dst, src: Reg) {
+	rex := u8(0x40)
+	if (u8(dst) & 0x08) != 0 {
+		rex |= 0x04
+	}
+	if (u8(src) & 0x08) != 0 {
+		rex |= 0x01
+	}
+	append(&e.code, rex, 0x0F, 0xB6, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+}
+
 emit_bool_from_flags :: proc(e: ^Emitter, cond: Condition) {
 	append(&e.code, 0x0F, 0x90 + u8(cond), 0xC0) // setcc al
 	append(&e.code, 0x0F, 0xB6, 0xC0)            // movzx eax, al

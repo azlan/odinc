@@ -250,21 +250,32 @@ ra_peephole_jmp_next :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 	defer delete(remove)
 	insts := fn.insts
 	changed := false
+	// next_label_after returns the index of the first label after `i` with id
+	// `id`, or -1 if a non-label instruction comes first.
+	next_label_after :: proc(insts: []M_Instr, i: int, id: i64) -> int {
+		for j := i + 1; j < len(insts); j += 1 {
+			if insts[j].op != .Label {
+				return -1
+			}
+			if insts[j].imm == id {
+				return j
+			}
+		}
+		return -1
+	}
 	for i in 0 ..< len(insts) {
-		if insts[i].op == .Jmp && i + 1 < len(insts) && insts[i + 1].op == .Label && insts[i].imm == i64(insts[i + 1].imm) {
+		if insts[i].op == .Jmp && next_label_after(insts[:], i, insts[i].imm) >= 0 {
 			remove[i] = true
 			alloc.peeps += 1
 			changed = true
 			continue
 		}
-		if insts[i].op == .Jcc && i + 2 < len(insts) && insts[i + 2].op == .Label && insts[i + 2].imm == insts[i].imm {
-			if insts[i + 1].op == .Jmp {
-				insts[i].op2 = u8(invert_pred(ir.Cmp_Pred(insts[i].op2)))
-				insts[i].imm = insts[i + 1].imm
-				remove[i + 1] = true
-				alloc.peeps += 1
-				changed = true
-			}
+		if insts[i].op == .Jcc && i + 1 < len(insts) && insts[i + 1].op == .Jmp && next_label_after(insts[:], i + 1, insts[i].imm) >= 0 {
+			insts[i].op2 = u8(invert_pred(ir.Cmp_Pred(insts[i].op2)))
+			insts[i].imm = insts[i + 1].imm
+			remove[i + 1] = true
+			alloc.peeps += 1
+			changed = true
 		}
 	}
 	if !changed {
@@ -354,6 +365,30 @@ ra_peephole_fold_addr :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 	fn.insts = out
 }
 
+// ra_peephole_shift_imm turns a shift whose count register was just loaded
+// with a constant into the immediate form. The count move is kept (its
+// register still holds the constant for any later use); only the shift's
+// encoding changes, and the width clamp around a runtime count disappears.
+@(private)
+ra_peephole_shift_imm :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
+	for i in 1 ..< len(fn.insts) {
+		inst := &fn.insts[i]
+		#partial switch inst.op {
+		case .Shl, .Shr, .Sar:
+		case:
+			continue
+		}
+		if inst.b.kind != .GP || inst.b.word != 0 {
+			continue
+		}
+		prev := &fn.insts[i - 1]
+		if prev.op == .Mov_Imm && prev.dst.kind == .GP && prev.dst.id == inst.b.id {
+			inst.b = m_imm(prev.imm)
+			alloc.peeps += 1
+		}
+	}
+}
+
 // ra_peepholes runs the post-allocation cleanups on the rewritten MIR.
 @(private)
 ra_peepholes :: proc(fn: ^M_Function, alloc: ^M_Alloc, tt: ^types.Table) {
@@ -363,4 +398,5 @@ ra_peepholes :: proc(fn: ^M_Function, alloc: ^M_Alloc, tt: ^types.Table) {
 	ra_peephole_cmp_jcc(fn, alloc)
 	ra_peephole_jmp_next(fn, alloc)
 	ra_peephole_fold_addr(fn, alloc)
+	ra_peephole_shift_imm(fn, alloc)
 }

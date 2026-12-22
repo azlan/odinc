@@ -1549,8 +1549,17 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		}
 
 	case .Setcc:
-		emit_bool_from_flags(e, cond_of_pred(ir.Cmp_Pred(inst.op2)))
-		enc_store_gp(s, inst.dst, .RAX)
+		cond := cond_of_pred(ir.Cmp_Pred(inst.op2))
+		if inst.dst.kind == .GP && inst.dst.word == 0 {
+			// Materialize directly in the destination: setcc al + movzx +
+			// mov dst, rax becomes setcc dst + movzx dst, dst.
+			d := Reg(u8(inst.dst.id))
+			setcc_reg(e, cond, d)
+			movzx_r32_r8(e, d, d)
+		} else {
+			emit_bool_from_flags(e, cond)
+			enc_store_gp(s, inst.dst, .RAX)
+		}
 
 	case .Setcc_F:
 		pred := ir.Cmp_Pred(inst.op2)
@@ -1898,8 +1907,29 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 
 	case .Shl, .Shr, .Sar:
 		enc_load_gp(s, inst.a, .RAX)
-		enc_load_gp(s, inst.b, .RCX)
-		enc_shift_checked(s, kind, inst.op == .Shl, inst.op == .Sar)
+		if inst.b.kind == .Imm {
+			// A constant count needs no width clamp: the defined result for
+			// a count at or past the width is emitted directly (zero, or the
+			// sign fill for an arithmetic right shift).
+			count := inst.b.imm
+			width := i64(kind_bit_width(kind))
+			if count < 0 || count >= width {
+				if inst.op == .Sar {
+					sar_r64_imm8(e, .RAX, 63)
+				} else {
+					xor_r32_r32(e, .RAX, .RAX)
+				}
+			} else if count > 0 {
+				#partial switch inst.op {
+				case .Shl: shl_r64_imm8(e, .RAX, u8(count))
+				case .Shr: shr_r64_imm8(e, .RAX, u8(count))
+				case .Sar: sar_r64_imm8(e, .RAX, u8(count))
+				}
+			}
+		} else {
+			enc_load_gp(s, inst.b, .RCX)
+			enc_shift_checked(s, kind, inst.op == .Shl, inst.op == .Sar)
+		}
 		emit_normalize_rax(e, kind)
 		enc_store_gp(s, inst.dst, .RAX)
 
