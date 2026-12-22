@@ -22498,6 +22498,67 @@ else
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
 
+# A procedure added through the daemon stays un-charted in the session (its
+# body is checked, then rolled back so emission stays a pure replay). After the
+# daemon dies, editing its body in a fresh process restores the session from
+# disk, checks the edited procedure alone and matches a clean build byte for
+# byte.
+SP4_DIR="$TMP/sess_add_proj"
+SP4_CACHE="$TMP/sess_add_cache"
+mkdir -p "$SP4_DIR"
+cat > "$SP4_DIR/main.odin" <<'ODINEOF'
+package main
+
+import "core:fmt"
+
+base :: proc() -> int {
+	return 40
+}
+
+main :: proc() {
+	fmt.println(base() + 2)
+}
+ODINEOF
+if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP4_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" build "$SP4_DIR/main.odin" -o "$SP4_DIR/prog" >/dev/null 2>&1; then
+	# Add a dead helper through the daemon, let the post-reply save finish,
+	# then stop the daemon so the next build must resume from disk.
+	sed -i 's/^base :: proc/helper :: proc(x: int) -> int {\n\treturn x * 3\n}\n\nbase :: proc/' "$SP4_DIR/main.odin"
+	if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP4_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" build -show-timings "$SP4_DIR/main.odin" -o "$SP4_DIR/prog" >"$TMP/sp_add0.out" 2>"$TMP/sp_add0.err" &&
+	   grep -q "timings:   incremental" "$TMP/sp_add0.err" &&
+	   ! grep -q "timings: sema" "$TMP/sp_add0.err"; then
+		sleep 0.5
+		pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+		sed -i 's/return x \* 3/return x * 4/' "$SP4_DIR/main.odin"
+		if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP4_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_CACHE=all,-build_iface ODINC_DEBUG_SESSION=1 "$ODIN_BIN" build -show-timings "$SP4_DIR/main.odin" -o "$SP4_DIR/prog" >"$TMP/sp_add1.out" 2>"$TMP/sp_add1.err" &&
+		   grep -q "timings: session resume" "$TMP/sp_add1.err" &&
+		   ! grep -q "session resume .*(rejected)" "$TMP/sp_add1.err" &&
+		   ! grep -q "timings: sema" "$TMP/sp_add1.err"; then
+			got_out="$("$SP4_DIR/prog")"
+			timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$TMP/sess_add_ref" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$SP4_DIR/main.odin" -o "$SP4_DIR/prog_ref" >/dev/null 2>&1
+			ref_out="$("$SP4_DIR/prog_ref")"
+			if [[ "$got_out" == "42" && "$got_out" == "$ref_out" ]] && cmp -s "$SP4_DIR/prog" "$SP4_DIR/prog_ref"; then
+				echo "ok   session_added_proc_edit_resumes"
+				pass=$((pass + 1))
+			else
+				echo "FAIL session_added_proc_edit_resumes: binary or output differs ('$got_out' vs '$ref_out')" >&2
+				fail=$((fail + 1))
+			fi
+		else
+			echo "FAIL session_added_proc_edit_resumes: edit did not resume" >&2
+			cat "$TMP/sp_add1.err" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL session_added_proc_edit_resumes: add was not served" >&2
+		cat "$TMP/sp_add0.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL session_added_proc_edit_resumes: seed build failed" >&2
+	fail=$((fail + 1))
+fi
+pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+
 # A body edit in an imported dependency resumes the saved session: the entry's
 # per-file declaration identity is unchanged, only the edited procedure is
 # re-checked from the new text, and the build matches a full one byte for byte.

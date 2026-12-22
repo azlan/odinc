@@ -2428,7 +2428,8 @@ incremental_try_added_proc :: proc(state: ^Incremental_State, new_ast: ^ast.File
 		return false
 	}
 	// A #load in the added procedure would change the flattened load
-	// fingerprint the caches above are keyed by.
+	// fingerprint the caches above are keyed by. (The file pointer is the
+	// long-lived request AST: the per-file load cache keeps it.)
 	if _, has_load := proc_load_fp(new_ast, k); has_load {
 		return false
 	}
@@ -2470,6 +2471,18 @@ incremental_try_added_proc :: proc(state: ^Incremental_State, new_ast: ^ast.File
 	state.flattened_load_known = false
 	inc_debug_log("served added procedure %s at %d", new_ast.procs[k].name, k)
 	return true
+}
+
+// dep_base_name is the last '$'-separated segment of a flattened name, the
+// key sema's proc_base_index groups procedures by (call_base_name).
+@(private)
+dep_base_name :: proc(name: string) -> string {
+	for i := len(name) - 1; i >= 0; i -= 1 {
+		if name[i] == '$' {
+			return name[i + 1:]
+		}
+	}
+	return name
 }
 
 // incremental_plain_proc_guard reports whether a procedure is plain enough
@@ -2582,6 +2595,13 @@ incremental_try_removed_proc :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 			return false
 		}
 	}
+	for &gd in state.session.file.proc_groups {
+		for m in gd.members {
+			if m == removed.name || dep_base_name(m) == dep_base_name(removed.name) {
+				return false
+			}
+		}
+	}
 	for &g in state.session.proc_groups {
 		for m in g.members {
 			if m >= 0 && m < len(state.session.program.procs) && state.session.program.procs[m].name == removed.name {
@@ -2601,7 +2621,7 @@ incremental_try_removed_proc :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 	if !fingerprints_equal(incremental_fp_with_flattened_loads(hash_file_skeleton(&tmp_file, state.main_counts), state), state.skel_hash) {
 		return false
 	}
-	if _, has_load := proc_load_fp(&tmp_file, k); has_load {
+	if _, has_load := proc_load_fp(state.session.file, k); has_load {
 		return false
 	}
 	old_procs := state.session.file.procs

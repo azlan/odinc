@@ -53907,6 +53907,9 @@ session_add_proc :: proc(s: ^Session, apd_index: int, diags: ^diag.List) -> bool
 		for i in 0 ..< len(cp.locals) {
 			if cp.locals[i].name == param.name && param.name != "" && param.name != "_" { return false }
 		}
+		// Parallel to the parameter locals, like the declaration pass: call
+		// sites (a recursive call included) index it by parameter.
+		append_fast(&cp.defaults, param.default_expr)
 		ste := scoped_type_expr_begin(&c, param.type_expr)
 		pt, pt_ok := resolve_type_expr(&s.program.types, param.type_expr, diags, "parameter type")
 		scoped_type_expr_end(&c, &ste)
