@@ -637,6 +637,150 @@ as `folded reload(s)`.
 
 ## Evidence
 
+## M8.234 (tentative) Stack and frame size: the SSA self-build census, near-optimal layout, two stack fixes
+
+**Summary.** Measured every SSA frame of a near-full SSA self build and the
+stack the SSA-built compiler actually needs. The layout is close to its lower
+bound (the unified pool spends 6.5% of its bytes above the maximum concurrent
+request bytes, and no packing order tried does better), so the remaining
+bytes are genuine long-lived data: two frontend locals that dominated their
+procedures were moved to the heap, and the Alloca color choice now minimizes
+growth instead of taking the earliest-ending color. Max SSA frame
+43,008 -> **35,824 B**, the self-build total 2,468,800 -> **2,425,104 B**,
+the OLS corpus -14,896 B (-0.52%), and a full `-backend:ssa` self build
+completes under an **8 MB** stack.
+
+**Census method.** `ODINC_NO_CACHE=1`, `ODINC_DEBUG_FRAME=1`,
+`ODINC_SSA_MEM_BUDGET_MB=12000` (the default budget is half of `ulimit -v`;
+at the 8 GB cap used for memory-guarded builds that budget demotes every
+procedure to the direct emitter), `ulimit -v 16000000`,
+`/var/tmp/odinc_ssa_dbg*` self build of `cmd/odinc` with
+`-backend:ssa -o:minimal`. The run emits 5,946 of 6,288 procedures with SSA
+(342 fall back). Frames are read from the `frame:` lines; composition from
+`slots=`/`allocas=`/`outgoing=`; the pool comparison from `pack: area=...
+peak=...` (peak is the maximum over positions of the summed sizes of the
+requests whose span covers that position - a lower bound for any packing).
+
+*Environment note:* the Odin checkout at `fbea30ba6` moved `core/runtime`
+to `base/runtime`, and odinc does not implement the deprecated
+`core:runtime` alias the official compiler still accepts, so a self build
+against it needs a shadow `ODIN_ROOT` with `core/runtime -> ../base/runtime`
+(or the alias). This is unrelated to code generation but blocks the
+documented self-build command.
+
+**Where the bytes are** (baseline, 5,946 procedures):
+
+| part | bytes | share |
+| --- | --- | --- |
+| Alloca objects | 1,810,824 | 73.4% |
+| outgoing call area | 205,808 | 8.3% |
+| spill slots | 151,496 | 6.1% |
+| fixed (callee-saved saves, scratch temp, alignment) | 300,672 | 12.2% |
+| **total** | **2,468,800** | median 176 B |
+
+**Largest frames** (baseline):
+
+| frame | largest item | what it is |
+| --- | --- | --- |
+| `compute_ast_reachable` 43,008 B | `Ast_Reach` 41,848 B | reachability state (blooms, 512-entry head cache) |
+| `check_impl` 35,824 B | many small items | recursive checker core; `Program` 2,992, `Checker` 1,360 x2 |
+| `asm_check_outputs_assigned` 33,904 B | `[4096]u64` 32,768 B | the asm output-definition bit set |
+| `check_expr_impl` 20,560 B | many small items | 4,324 items packed from 117,216 B |
+| `const_eval_expr` 18,752 B | `[24]Builtin_Const_Def` 960 B | 2,913 items packed from 133,152 B |
+| `hodgepodge_buffered_sort$N` 16,448 B x6 | `[512]E` | the sort swap buffer, one per instantiation |
+
+**The layout is near its lower bound.**
+
+- *Packing*: summed pool area 1,966,418 B against a 1,838,376 B lower bound,
+  128,042 B (6.5% of the pool) above it. The two largest procedures are
+  `check_expr_impl` 20,368 vs 19,416 B and `check_impl` 32,496 vs 29,488 B.
+  Sorting requests by (start, end) instead of (start, size) gives 1,917,835 B
+  (-0.06%), worst fit gives 1,982,834 B (+0.8%).
+- *Alloca sharing*: 2,989,725 B of Alloca items across the corpus, of which
+  2,114,835 B (70.7%) are provably confined and shareable; the rest escape
+  (769,294 B through a `Mov` out of the class - a call argument or a frame
+  slot, 31,981 B stored as a value, 28,856 B other) or belong to prologue
+  objects (44,759 B).
+- *Liveness holes* (surveyed, not landed): a block-boundary liveness count
+  suggests large holes in many item spans (at the baseline, 50.2% of the
+  item-span positions are not live across a block boundary; shareable items
+  63,204,672 vs 31,671,471). The metric does not count liveness inside a
+  block, so the true hole fraction is smaller and unmeasured. Exploiting
+  holes needs set-based occupancy (a color reused by another object while
+  its owner is not live), which the contiguous request model of
+  `ra_frame_pack` cannot express, and per-class live sets stored as
+  interval runs. Left open.
+
+**Changes.**
+
+1. `src/sema/asm_validate.odin`: `instr_defs` is a heap slice of
+   `len(insts)` entries instead of a `[4096]u64` stack array (the bound check
+   for templates over 4096 instructions disappears with it). This was the
+   largest SSA frame in the compiler; the direct emitter's statement arena
+   only partly recycled the array (39,200 B direct frame before, 7,056 B
+   after), while the SSA layout paid for the whole object.
+2. `src/sema/sema.odin`: `Ast_Reach` is heap-allocated in
+   `compute_ast_reachable` (fields assigned one by one, so no 42 KB
+   composite-literal temporary is materialized).
+3. `src/backend/x64/ssa_regalloc.odin` (`ra_alloca_place`): when several
+   colors are free at an item's span start, choose the one with the least
+   growth (a color that already fits costs nothing; ties prefer the smallest)
+   instead of the earliest-ending one. The earliest-ending color may be tiny
+   and grow to the item's size, permanently adding that size to the area.
+
+**Evidence** (frame bytes; before = main `739a4dc8`, after = this round):
+
+| measurement | before | after | delta |
+| --- | --- | --- | --- |
+| max SSA frame | 43,008 | **35,824** | -7,184 |
+| `compute_ast_reachable` (SSA) | 43,008 | 1,168 | -41,840 |
+| `asm_check_outputs_assigned` (SSA) | 33,904 | 1,152 | -32,752 |
+| `asm_check_outputs_assigned` (direct) | 39,200 | 7,056 | -32,144 |
+| `compute_ast_reachable` (direct) | 101,512 | 18,816 | -82,696 |
+| self-build total, common procedures (5,493) | 2,202,960 | 2,127,840 | -75,120 (-3.41%) |
+| self-build total, all SSA procedures | 2,468,800 | 2,425,104 | -43,696 |
+| OLS test corpus total (4,549 procedures) | 2,860,544 | 2,845,648 | -14,896 (-0.52%) |
+| `src/ir` test corpus total (2,813 procedures) | 1,083,232 | 1,076,704 | -6,528 (-0.60%) |
+
+The OLS and `src/ir` corpora are fixed programs, so they isolate the color
+choice: 98 and 66 procedures win and none loses (OLS max unchanged at
+44,672 B; `check_text` 9,248 -> 6,352 B in `src/ir`). The self-build totals
+include the new code's own procedures (6,012 vs 5,946 SSA procedures), so
+the common-procedure row is the comparable one; its 34 losses are the
+compiler's own new/changed procedures (+288 to +560 B each).
+
+**Stack.** The SSA backend cuts `check_expr_impl`, the deep-recursion driver,
+from 605,088 B (direct) to 20,560 B. On the static call graph (the plan's
+`ssa calls:` dump) the deepest acyclic chain sums to 110,880 B of frames, and
+`check_expr_impl` sits in a 120-procedure SCC (max frame 20,560 B): the
+empirical figures below imply a few dozen passes through that recursion.
+Measured minimum stack (binary search with `ulimit -s`) for
+`odinc check cmd/odinc`, the deepest real input:
+
+| compiler build | min stack |
+| --- | --- |
+| direct | 2,432 KB passes, 2,304 KB fails |
+| SSA | 800 KB passes, 768 KB fails (784-792 KB is the noisy boundary) |
+
+The full `-backend:ssa` self build itself runs under the default 8 MB stack
+limit of this environment (every census above did), so the 256 MB figure
+recorded for the self build is stale - it predates the frame rounds. The
+SSA-built compiler's own build (the self-host chain) was not re-measured
+under a small stack, but its checker needs 800 KB for the same input and
+code emission is iterative.
+
+**Suites** (`ODIN_ROOT=/home/$USER/code/Odin ODINC_NO_CACHE=1`, `ODINC_BIN`
+set, `ODIN_TEST_THREADS=2`): `odin test src/ir` 54/54, `odin test
+src/backend/x64` 142/142 (the new `test_alloca_layout_prefers_a_fitting_free_slot`
+asserts 72 B where the earliest-ending choice gives 96 B), `odin test
+src/sema` 57/57, OLS's own suite under `-backend:ssa` 1113/1113, the default
+e2e sweep 1,506 cases with 0 failures, and the forced-SSA e2e sweep
+(`ODINC_BACKEND=ssa ./tests/e2e.sh`): 1,478 cases pass, 29 fail - all in the
+incremental / emission-replay / persistent-session / interface-cache family
+that the driver gates on `backend == .Direct` by design (the same triage as
+M8.104); no semantic case fails.
+
+
 ### M8.133 evidence
 
 **Direct-emitter wide bit sets: byte tails, switch, nested equality**
