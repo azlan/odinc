@@ -1,3 +1,106 @@
+## M8.237 (tentative) - direct backend: slot memory operands, interned type-info names, pushed R15
+
+Round 6 on OLS after the M8.235 round. The census is re-taken on the
+rebased tree and the remaining mass is again the stack-machine frame traffic
+and disp32 operands; three encoding rules survived measurement this time, and
+two larger ones were re-measured and rejected with their numbers.
+
+Baseline in this worktree at main 9ef8f941, `ODINC_NO_CACHE=1`: hello
+(`fmt.println("hi")`) 427,824 direct / 421,872 SSA; OLS (`/var/tmp/ols_size5`,
+`build src -collection:src=src -no-bounds-check`) **exe 5,545,584**, text
+5,190,748 / rodata 101,648 / data 243,232 - 1,360,606 instructions in 3,559
+dumped procedures. Frame operands: local 182,481, arena 129,593, permanent
+164,466; 237,607 disp8 against 235,531 disp32; memory-operand bytes 1,656,271.
+
+### Attribution
+
+Per mnemonic (bytes, instructions): `mov` 2,310,572 / 487,771, `lea` 673,506 /
+116,794, `movups` 444,664 / 93,020, `push` 209,505 / 133,950, `add` 197,098 /
+50,282, `movzx` 162,547 / 33,394, `pop` 145,809 / 130,924, `sub` 142,554 /
+33,123, `cmp` 122,239 / 31,220, `je` 104,186 / 27,705, `jmp` 93,053 /
+27,685, `call` 104,328 / 20,570, `test` 93,156 / 31,052, `xor` 69,331 /
+33,580.
+
+Memory operands by base and displacement: rbp disp32 244,103, rbp disp8
+123,848, r15 disp8 111,548, rsp disp8 22,732, rip 8,196. Jumps are relaxed:
+55,396 short against 33,658 near, of which only 2,243 would fit a short form
+today - the rest are separated by more than 127 bytes of block, which is
+layout, not encoding.
+
+Aggregate copy volume, measured with temporary counters (not committed):
+`emit_copy_bytes_to` 26,194 calls / 2,488,540 bytes copied,
+`emit_copy_rbp_to_rbp` 8,323 / 380,102, `emit_copy_bytes` 6,259 / 681,540.
+Aggregate `Init_Local` copies alone: 392 struct-literal calls (128,776
+bytes) and 2,987 other calls (355,347 bytes) - the copy work is semantic
+value traffic, not literal construction.
+
+### Changes
+
+1. **A slot operand is read as an ALU/compare memory operand.** A binary
+   operation whose right operand is a plain frame slot loaded it into RCX
+   first (`mov rcx,[slot]` 7 + `add rax,rcx` 3); the ALU's r, r/m form reads
+   the slot itself (`add rax,[slot]`, 7) - 3 bytes shorter per site, and no
+   register is loaded, so nothing has to be proven dead. Only u32 and 64-bit
+   kinds qualify (narrower ones load with an extension or normalization a
+   plain memory operand would not reproduce), compares require the 64-bit
+   form (a 32-bit leaf load zero-extends first), and bit-set/boolean compares
+   keep their own operand handling.
+2. **Type-info name strings are interned.** Type-info blobs store every
+   field, package, enum-member and parameter name inline in the data image;
+   the same names repeat across hundreds of types ("data", "len", a package
+   name once per type in it). The name bytes now share one copy - the header
+   is a {ptr, len} pair, so two fields pointing at the same bytes are exactly
+   equivalent: data 243,232 -> 238,608, type-info table data 213,880 ->
+   209,256.
+3. **The prologue pushes R15 instead of storing it.** The caller's R15 is
+   kept in [rbp-8]; a push of it, emitted while RSP is still RBP, lands in
+   that exact slot in 2 bytes where the store took 4. The frame reservation
+   (patched after the body) is padded by 8 so calls still see a 16-byte
+   aligned RSP; the epilogue is unchanged.
+
+### Measured and rejected
+
+- **Dead jumps after an unconditional transfer** (M8.233's rejection,
+  re-attacked): keep the cache bookkeeping (the label record and the
+  back-edge restore) and drop only the jump bytes. OLS still segfaults at
+  startup. Comparing every changed procedure's disassembly between the two
+  builds shows the only differences are removed `jmp`s - so at least one
+  dropped jump was live at runtime even though the emitter's
+  `flow_unreachable` said otherwise. That flag is not a proof of
+  unreachability and the 6.7 KB stay unlost.
+- **Compound assignment with a slot RHS as a memory operand**
+  (`x op= y` loading the old value first, then `op rax,[y]`): 341 bytes of
+  text. Too small to carry its own risk; not landed.
+- **Destination-direct struct literals** (build `x := T{...}` in x's slot
+  instead of a temp plus a copy): bounded by the measured Init_Local copy
+  392 calls / 128,776 bytes, i.e. about 10 KB of text - the copies are cheap
+  rep sequences for the large literals. Not worth the central-path change.
+
+### Results
+
+| step | OLS text | OLS exe | hello direct | hello SSA |
+|---|---|---|---|---|
+| baseline | 5,190,748 | 5,545,584 | 427,824 | 421,872 |
+| 1. slot ALU/compare operand | 5,183,570 | 5,537,392 | 427,824 | 421,872 |
+| 2. interned type-info names | - | 5,532,768 | - | - |
+| 3. R15 via push | **5,177,520** | **5,524,576** | **427,312** | **421,360** |
+
+Final: OLS 5,545,584 -> **5,524,576** (-21,008, -0.38%), text 5,190,748 ->
+**5,177,520** (-13,228, -0.25%). hello 427,824 -> **427,312** direct /
+421,872 -> **421,360** SSA, both well under 500 KB.
+
+### Coverage
+
+- hello prints `hi` on both backends; OLS builds and runs (`ols version
+  dev`).
+- `odin test src/backend/x64`: 143 pass; `src/ir`: 54 pass (with
+  `ODINC_BIN`); `src/sema`: 59 pass.
+- `tests/e2e.sh` (full): 1,535 cases pass, 0 fail.
+- `tests/run.sh` (full): every section passes (e2e, incremental, replay,
+  interface pruning, session) and the native spike prints `ok`. The only
+  failing unit package is the paused LLVM backend's scalar corpus shift
+  case, which fails identically at main.
+
 ## M8.235 (tentative) - direct backend: stack-staged constants, one outgoing area, push staging beside stack arguments
 
 This round re-measures OLS (`/var/tmp/ols_size5`, the same tree as
