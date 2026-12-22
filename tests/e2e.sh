@@ -19370,6 +19370,24 @@ main :: proc() -> int {
 	if deflate.compress_raw(&out2, []u8{1, 2, 3}, .Level_6, strategy = .Huffman_Only) != nil { return 2 }
 	return 42
 }'
+# A conversion of a big-endian-backed integer as a leaf operand must not
+# skip the byte swap: the leaf path loads the inner operand without the
+# memory-boundary swap, so i32(c.raw) as a comparison operand read the
+# unswapped word and compared unequal to an equal value.
+build_and_run endian_conversion_leaf_operand 42 'package main
+main :: proc() -> int {
+	x: i32be = i32be(98304)
+	c := struct{ raw: i32be }{98304}
+	a := i32(x)
+	if a != 98304 { return 1 }
+	if a != i32(c.raw) { return 2 }
+	if i32(c.raw) != a { return 3 }
+	p: i32be = 0x0102
+	if i32(p) != 0x0102 { return 4 }
+	if i16(i32(p) & 0xFFFF) != 0x0102 { return 5 }
+	return 42
+}'
+
 build_and_run cbor_generic_bitset_underlying 3 'package main
 check :: proc($Backing: typeid) -> int {
 	Flag :: enum { First = 0, Second = 9, Last = 12 }

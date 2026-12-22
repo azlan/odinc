@@ -18612,6 +18612,13 @@ simple_operand_supported :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> bool 
 		_, ok := index_operand_ok(p, expr)
 		return ok
 	case .Conversion:
+		// Endian-backed types must be byte-swapped at their memory
+		// boundaries; the leaf path loads the inner operand without that
+		// swap, so an endian type on either side takes the full path (like
+		// the .Index case below).
+		if effective_endian(tt, expr.type) == 2 || effective_endian(tt, expr.left.type) == 2 {
+			return false
+		}
 		src_k := types.kind_of(tt, expr.left.type)
 		dst_k := types.kind_of(tt, expr.type)
 		return is_int_scalar_kind(dst_k) && !conversion_needs_normalize(src_k, dst_k) && simple_operand_supported(p, expr.left)
@@ -18782,7 +18789,12 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 		return true
 	case .Conversion:
 		// A conversion whose target form is already implied by the source's
-		// canonical representation emits nothing in emit_conversion.
+		// canonical representation emits nothing in emit_conversion. An
+		// endian-backed side needs its memory-boundary swap, which the leaf
+		// path does not emit: leave it to the full path.
+		if effective_endian(tt, expr.type) == 2 || effective_endian(tt, expr.left.type) == 2 {
+			return false
+		}
 		src_k := types.kind_of(tt, expr.left.type)
 		dst_k := types.kind_of(tt, expr.type)
 		if is_int_scalar_kind(dst_k) && !conversion_needs_normalize(src_k, dst_k) {
