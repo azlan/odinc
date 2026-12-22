@@ -21878,6 +21878,61 @@ if inc_build build "$INC_DIR/add_const.odin" -o "$INC_DIR/add_const_prog" >"$TMP
 else
 	echo "FAIL incremental_add_const_resumes: initial build failed" >&2
 	cat "$TMP/inc10d2b2.err" >&2
+# 10d2c. The daemon retires itself once its resident set grew past the serving
+# budget: its arena can never give memory back, so a long request stream would
+# grow it without bound. The request that crosses the budget is served; the
+# next one is not (the daemon is gone) and must still build the right program.
+cat > "$INC_DIR/mem_budget.odin" <<'EOF'
+package main
+
+value :: proc() -> int {
+	return 1
+}
+
+main :: proc() -> int {
+	return value()
+}
+EOF
+membudget_full_matches() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/mem_budget.odin" -o "$INC_DIR/mem_budget_full" >/dev/null 2>&1 &&
+	cmp -s "$INC_DIR/mem_budget_prog" "$INC_DIR/mem_budget_full"
+}
+# A zero budget retires the daemon after the first served request.
+membuild() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$INC_CACHE" ODINC_CACHE=all,-build_iface ODINC_DEBUG_DAEMON_MEM_MB=0 "$ODIN_BIN" "$@"
+}
+if membuild build "$INC_DIR/mem_budget.odin" -o "$INC_DIR/mem_budget_prog" >"$TMP/inc10m.out" 2>"$TMP/inc10m.err" &&
+   inc_run_exit "$INC_DIR/mem_budget_prog" 1; then
+	mem_ok=1
+	# Served by the daemon; the budget is exceeded afterwards, so it retires.
+	sed -i 's/return 1/return 2/' "$INC_DIR/mem_budget.odin"
+	if ! { membuild build -show-timings "$INC_DIR/mem_budget.odin" -o "$INC_DIR/mem_budget_prog" >"$TMP/inc10ma.out" 2>"$TMP/inc10ma.err" &&
+	       inc_run_exit "$INC_DIR/mem_budget_prog" 2 &&
+	       grep -q "timings:   incremental" "$TMP/inc10ma.err" &&
+	       ! grep -q "timings: sema" "$TMP/inc10ma.err" &&
+	       membudget_full_matches; }; then
+		mem_ok=0
+		cat "$TMP/inc10ma.err" >&2
+	fi
+	# The retired daemon cannot serve the next edit; the fallback is correct.
+	sed -i 's/return 2/return 3/' "$INC_DIR/mem_budget.odin"
+	if [[ $mem_ok == 1 ]] && ! { membuild build -show-timings "$INC_DIR/mem_budget.odin" -o "$INC_DIR/mem_budget_prog" >"$TMP/inc10mb.out" 2>"$TMP/inc10mb.err" &&
+	       inc_run_exit "$INC_DIR/mem_budget_prog" 3 &&
+	       ! grep -q "timings:   incremental" "$TMP/inc10mb.err" &&
+	       membudget_full_matches; }; then
+		mem_ok=0
+		cat "$TMP/inc10mb.err" >&2
+	fi
+	if [[ $mem_ok == 1 ]]; then
+		echo "ok   incremental_daemon_memory_budget_retires"
+		pass=$((pass + 1))
+	else
+		echo "FAIL incremental_daemon_memory_budget_retires" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_daemon_memory_budget_retires: initial build failed" >&2
+	cat "$TMP/inc10m.err" >&2
 	fail=$((fail + 1))
 fi
 

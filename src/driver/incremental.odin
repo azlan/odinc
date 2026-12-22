@@ -5,6 +5,7 @@ import "core:os"
 import "base:runtime"
 import "core:time"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "../arena"
 import "../ast"
@@ -158,7 +159,22 @@ Incremental_State :: struct {
 	// tell whether the next request is already waiting before doing
 	// post-reply cache saves.
 	listener: i32,
+	// Resident set size when serving started (bytes), and the growth budget.
+	// The daemon's arena never gives memory back, so every served request
+	// grows this process permanently; it retires once the growth passes
+	// mem_limit.
+	mem_base:  int,
+	mem_limit: int,
 }
+
+// How much the daemon's resident set may grow past its serving-start
+// footprint before it retires. A daemon is a long-lived process and its arena
+// cannot give memory back: each served request parses, rewrites and re-checks
+// into it permanently (the measurements are in docs/incremental_plan.md).
+// Retiring bounds RSS: the request that crossed the budget is already served,
+// and the next build is an ordinary build that resumes the saved session when
+// valid and spawns a fresh daemon. ODINC_DEBUG_DAEMON_MEM_MB overrides it.
+DAEMON_MEM_GROWTH_LIMIT :: 128 * 1024 * 1024
 
 // Dir_Dep is one dependency directory (a package directory or a
 // #load_directory target): its stat metadata plus the regular file names seen
@@ -2348,6 +2364,24 @@ inc_debug_log :: proc(format: string, args: ..any) {
 	fmt.fprintln(f)
 }
 
+// inc_mem_debug is set once per daemon from ODINC_DEBUG_INC_LOG: the memory
+// traces below are diagnostic and cost nothing when the log is off.
+inc_mem_debug: bool
+
+// inc_mem_log traces the daemon's memory footprint through ODINC_DEBUG_INC_LOG:
+// the arena package's global accounting (live = allocated - reclaimed) and the
+// two arenas the daemon swaps per request. Diagnostic only.
+@(private)
+inc_mem_log :: proc(tag: string, state: ^Incremental_State) {
+	if !inc_mem_debug || state == nil {
+		return
+	}
+	inc_debug_log("mem[%s] live=%d alloc=%d reclaimed=%d cache_ar=%d link_ar=%d procs=%d types=%d globals=%d",
+		tag, arena.total_allocated - arena.total_reclaimed, arena.total_allocated, arena.total_reclaimed,
+		state.cache_arena.total, state.link_cache_arena.total,
+		len(state.session.program.procs), len(state.session.program.types.infos), len(state.session.program.globals))
+}
+
 
 // proc_skel_fp is a procedure's declaration skeleton fingerprint (name and
 // signature; no positions, no body).
@@ -3624,6 +3658,7 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 		}
 	}
 	state.body_hashes = new_hashes
+	inc_mem_log("hashed", state)
 	if state.added_import_planned {
 		if !incremental_try_added_import(state, new_ast, text) {
 			return nil, false
@@ -3696,6 +3731,7 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 		if session_persist_debug() { fmt.eprintln("incremental edit: recheck failed") }
 		return nil, false
 	}
+	inc_mem_log("rechecked", state)
 	if const_path {
 		// Re-checking may have appended types/procedures that a fresh check of
 		// the edited source would never have created. Replaying then could not
@@ -4383,6 +4419,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	out_path := string(out_buf)
 	show_timings := (flags & 2) != 0
 	inc_debug_log("request %s", src_req)
+	inc_mem_log("req-start", state)
 
 	dep_changed, deps_ok := incremental_changed_deps(state)
 	if !deps_ok {
@@ -4408,6 +4445,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		return incremental_fallback_reply(fd, state, "main file unreadable")
 	}
 	text := string(data)
+	inc_mem_log("read", state)
 	// #load content is invisible to the body/skeleton hashes that gate
 	// replay below, so an edit touching only a loaded file would keep
 	// stale constants. Fall back to a full build (which also respawns a
@@ -4450,6 +4488,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	if !packages.rewrite_incremental_file(&state.rewriting, new_ast, state.main_abs, text, &diags) {
 		return incremental_fallback_reply(fd, state, "rewrite failed")
 	}
+	inc_mem_log("rewritten", state)
 	t_parse := time.tick_now()
 	// Since the new AST and its source text live in the persistent arena, they
 	// remain valid for future incremental requests.
@@ -4460,6 +4499,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	state.preload_fp = req_preload_fp
 	state.preload_ok = true
 	t_sema := time.tick_now()
+	inc_mem_log("checked", state)
 
 	persistent_alloc := context.allocator
 	req_ar := arena.make()
@@ -4520,6 +4560,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		return incremental_fallback_reply(fd, state, "output write failed")
 	}
 	t_write := time.tick_now()
+	inc_mem_log("emitted", state)
 	cc2: Cache_Context
 	cache_text := text
 	cache_text_owned := false
@@ -4610,7 +4651,82 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	}
 	context.allocator = persistent_alloc
 	arena.destroy(&req_ar)
+	inc_mem_log("req-end", state)
 	return ok
+}
+
+// process_rss_bytes reads this process's resident set size from
+// /proc/self/status, or -1 when it cannot be read (non-Linux, unreadable).
+// Allocation-free on purpose: the daemon calls it once per request.
+@(private)
+process_rss_bytes :: proc() -> int {
+	f, ferr := os.open("/proc/self/status")
+	if ferr != nil {
+		return -1
+	}
+	defer os.close(f)
+	buf: [8192]u8
+	n, rerr := os.read(f, buf[:])
+	if rerr != nil || n <= 0 {
+		return -1
+	}
+	needle := "VmRSS:"
+	for i in 0 ..< n {
+		if i + len(needle) > n {
+			break
+		}
+		match := true
+		for j in 0 ..< len(needle) {
+			if buf[i + j] != needle[j] {
+				match = false
+				break
+			}
+		}
+		if !match {
+			continue
+		}
+		k := i + len(needle)
+		for k < n && (buf[k] == ' ' || buf[k] == '\t') {
+			k += 1
+		}
+		v := 0
+		for k < n && buf[k] >= '0' && buf[k] <= '9' {
+			v = v * 10 + int(buf[k] - '0')
+			k += 1
+		}
+		return v * 1024
+	}
+	return -1
+}
+
+// incremental_daemon_over_budget reports whether the daemon's resident set grew
+// past the serving budget. RSS is the figure, not the arena accounting: arena
+// blocks are backed by huge pages, so committed RSS can exceed the bytes the
+// allocator handed out, and the process footprint is what a budget must bound.
+// A negative limit disables the budget; a zero one retires on any growth.
+@(private)
+incremental_daemon_over_budget :: proc(state: ^Incremental_State) -> bool {
+	if state == nil || state.mem_limit < 0 || state.mem_base <= 0 {
+		return false
+	}
+	rss := process_rss_bytes()
+	if rss <= 0 {
+		return false
+	}
+	return rss - state.mem_base > state.mem_limit
+}
+
+// daemon_mem_growth_limit returns the retirement budget, with the diagnostic
+// override ODINC_DEBUG_DAEMON_MEM_MB (in MiB; 0 retires after any served
+// request, which the e2e uses).
+@(private)
+daemon_mem_growth_limit :: proc() -> int {
+	if v, ok := os.lookup_env("ODINC_DEBUG_DAEMON_MEM_MB", context.allocator); ok && v != "" {
+		if mb, parse_ok := strconv.parse_int(v); parse_ok && mb >= 0 {
+			return int(mb) * 1024 * 1024
+		}
+	}
+	return DAEMON_MEM_GROWTH_LIMIT
 }
 
 @(private)
@@ -4627,6 +4743,11 @@ incremental_server_loop :: proc(listener: i32, state: ^Incremental_State) {
 	lazy_bodies = false
 	packages.lazy_bodies_enabled = false
 	state.listener = listener
+	state.mem_base = process_rss_bytes()
+	state.mem_limit = daemon_mem_growth_limit()
+	if _, ok := os.lookup_env("ODINC_DEBUG_INC_LOG", context.allocator); ok {
+		inc_mem_debug = true
+	}
 	// Guards are taken when serving starts (a resumed session may have applied
 	// edits after the baseline was finalized).
 	state.guard_proc_count = len(state.session.program.procs)
@@ -4649,7 +4770,24 @@ incremental_server_loop :: proc(listener: i32, state: ^Incremental_State) {
 		keep := incremental_handle_request(conn, state)
 		c_close(conn)
 		state.build_count += 1
+		// Temporary allocations of the request (the emission path's fold and
+		// jump-relax workspaces go through context.temp_allocator) are
+		// request-scoped by definition. Nothing resets the temp arena on its
+		// own, and this process serves requests forever.
+		free_all(context.temp_allocator)
 		if !keep {
+			break
+		}
+		if incremental_daemon_over_budget(state) {
+			// The request was served; the daemon's footprint can only grow.
+			// Retire so the next build is a fresh process (it resumes the
+			// session that was saved after this request when still valid).
+			// The socket is left in place: a stale one only fails the next
+			// client's connect (the full build then rebinds it), while
+			// unlinking could remove a fresh daemon's socket if one was
+			// spawned in the meantime.
+			inc_debug_log("retiring daemon: rss %d kB over the %d kB serving budget (base %d kB)",
+				process_rss_bytes() / 1024, state.mem_limit / 1024, state.mem_base / 1024)
 			break
 		}
 	}

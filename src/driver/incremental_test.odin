@@ -444,3 +444,26 @@ f :: proc(a: int, b: int) -> int {
 	testing.expect(t, sig_defaults_changed(&base.procs[0], &added.procs[0]), "added default")
 	testing.expect(t, sig_defaults_changed(&base.procs[0], &removed.procs[0]), "removed default")
 }
+
+// The daemon's memory budget compares the process RSS with the serving-start
+// baseline: a huge budget is never over, a zero budget is over once RSS grew,
+// a negative limit disables the check, and an unreadable baseline (<= 0) or a
+// failed RSS read can never retire the daemon.
+@(test)
+test_daemon_mem_budget :: proc(t: ^testing.T) {
+	rss := process_rss_bytes()
+	testing.expect(t, rss > 0, "this process's RSS is readable")
+	if rss <= 0 {
+		return
+	}
+	state := Incremental_State{mem_base = rss, mem_limit = 1 << 40}
+	testing.expect(t, !incremental_daemon_over_budget(&state), "huge budget is not over")
+	state = Incremental_State{mem_base = rss - 4 * 1024 * 1024, mem_limit = 0}
+	testing.expect(t, incremental_daemon_over_budget(&state), "4 MB over a zero budget is over")
+	state = Incremental_State{mem_base = rss - 4 * 1024 * 1024, mem_limit = 8 * 1024 * 1024}
+	testing.expect(t, !incremental_daemon_over_budget(&state), "4 MB under an 8 MB budget is not over")
+	state = Incremental_State{mem_base = rss - 4 * 1024 * 1024, mem_limit = -1}
+	testing.expect(t, !incremental_daemon_over_budget(&state), "a negative limit disables the check")
+	state = Incremental_State{mem_base = 0, mem_limit = 0}
+	testing.expect(t, !incremental_daemon_over_budget(&state), "an unreadable baseline never retires")
+}
