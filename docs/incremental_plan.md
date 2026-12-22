@@ -297,6 +297,9 @@ emission replay.
   byte-identical to an `ODINC_NO_CACHE=1` build; a body edit of it resumes
   too; a semantic error in it still fails the build with the checker's
   diagnostic; removing it again produces the right program.
+  `session_added_proc_edit_resumes` - after the daemon dies, editing the
+  added procedure in a fresh process resumes the on-disk session (no
+  `sema` line) and matches a clean build byte for byte.
 - Unit: `src/sema` and `src/driver` suites.
 - `tools/incr_stream.py` (hello, bst, the table above) and the OLS stream.
 - Full e2e suite.
