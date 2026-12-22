@@ -1916,6 +1916,11 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 			}
 		}
 		rr := capture.proc_ranges[i]
+		if rr.alias != 0 {
+			// Folded procedure: its bytes belong to the representative, whose
+			// own record already carries them.
+			continue
+		}
 		if !pkg_proc_cacheable(c, m, i, rr) {
 			if c.debug {
 				fmt.eprintfln("pkg emit: not storing %q (text %d..%d)", m.program.procs[i].name, rr.start, rr.end)

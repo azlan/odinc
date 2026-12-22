@@ -1,5 +1,78 @@
 # Binary size
 
+## M8.194 (tentative) - identical code folding
+
+Odin monomorphizes generic procedures and the direct emitter emits the same
+body once per specialization (and per package: the runtime's allocator helpers,
+`new`/`new_aligned` wrappers, ...). M8.189 measured the duplicate bodies but
+left them inert: every procedure was concatenated into one text image.
+
+### Design
+
+Folding runs at the start of `finish_module`, after every body is emitted and
+before any patched field is resolved (`src/backend/x64/fold.odin`):
+
+- Procedures are partitioned by an equivalence key: body length, the body
+  bytes with every patched field masked out, and the fixup/relocation shape at
+  the same relative positions. Procedure targets start wildcarded; the
+  partition is then refined by callee class until it stops splitting - the
+  greatest fixed point of "same bytes and equivalent callees", so a merged
+  body behaves identically for every input. Non-procedure targets must match
+  exactly: type ids for hasher/deep-equality fixups, memcmp keys, helper
+  offsets, and relocation (section, symbol, addend) triples, so two bodies
+  that reference different data are never merged.
+- Address-observable procedures stay out: `@(export)`ed ones, ones whose
+  address is taken (procedure values, addresses stored in `@(rodata)`
+  initializers, runtime init descriptors) and ones targeted by calls into
+  their middle (relative calls from replayed package records): merging them
+  would change pointer identity or intra-procedure targets.
+- The text image is compacted (folded bodies removed, later bytes shifted) and
+  every fixup list, relocation, type-info/map fixup index, memoized helper
+  offset and capture range is rewritten to the new layout. Calls are patched
+  after the fold, so every reference to a merged procedure resolves to its
+  representative.
+- The emission caches store the folded layout: a capture range for a folded
+  procedure carries an `alias` to its representative and no text span
+  (`Proc_Emit_Range.alias`, emit cache format v5). Replay restores the
+  representative's offset for an alias and re-emits one whose representative
+  changed or vanished; the package emission cache does not store aliased
+  procedures.
+
+### Measurements
+
+Text bytes from `ODINC_DEBUG_EMIT_SIZES=1`, executable sizes from the same
+builds (`ODINC_NO_CACHE=1`; OLS with `-no-bounds-check`):
+
+| program | text before | text after | folded | executable before | executable after |
+|---|---|---|---|---|---|
+| hello (`fmt.println("hi")`, 405 procs) | 698,655 | 697,968 | 3 procs, 687 B | 1,188,192 | 1,188,192 |
+| bst (478 procs) | 771,126 | 770,439 | 3 procs, 687 B | 1,265,824 | 1,265,824 |
+| OLS (3,541 procs) | 9,975,589 | 9,580,896 | 508 procs, 394,693 B | 10,960,688 | 10,563,376 (-3.6%) |
+| odinc built by odinc (`cmd/odinc`, no `-o:minimal`) | - | - | - | 30,935,760 | 29,072,080 (-6.0%) |
+
+hello and bst keep their executable size: their text saving is below the
+page granularity of the loaded image. In OLS the folded text is 394,693 bytes
+and the executable shrinks by 397,312 bytes. The duplicate-bodies line of the
+size report shows what is left after folding (OLS: 154 procs, 54,739 bytes):
+those pairs are not equivalent - different callees, different referenced data,
+or an address-observable procedure - and are correctly left alone.
+
+Folding costs about 30 ms of the 268 ms emit phase on OLS (median total build
+935 -> 952 ms, ~2%): the equivalence partition hashes each body once and the
+refinement rounds only hash procedure targets.
+
+### Suites
+
+- `odin test src/backend/x64` (with `ODINC_BIN`): 121 tests, all pass.
+- `odin test src/ir`: 54 tests, all pass.
+- `tests/run.sh` (full): every end-to-end case passes. The only failing unit
+  test is the pre-existing LLVM backend emit test (`unsigned_shift`), which
+  fails identically without the fold.
+- OLS runs (`ols version`, and an LSP `initialize` request returns the same
+  response as the unfolded build), hello prints `hi`, bst runs.
+- A cached OLS build (identity replay and a full build) is byte-identical to
+  the uncached build.
+
 ## M8.189 (tentative) - binary size: attribution dump and first wins
 
 The executable is text + rodata + data plus ELF headers and page padding.

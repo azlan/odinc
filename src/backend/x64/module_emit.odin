@@ -314,6 +314,12 @@ Module_Builder :: struct {
 	dbg_jcc_count:  int,
 	dbg_jcc_short:  int,
 	dbg_jump_saved: int,
+	dbg_fold_procs:    int,
+	dbg_fold_bytes:    int,
+	// End of the last procedure body in the text image (set after the
+	// procedure loop; helper code emitted later lives past it). Identical
+	// code folding uses it to delimit the last procedure's span.
+	proc_text_end: int,
 }
 
 // One procedure's emitted text size, for ODINC_DEBUG_EMIT_SIZES.
@@ -322,6 +328,7 @@ Dbg_Proc_Size :: struct {
 	name:  string,
 	bytes: int,
 	start: int,
+	index: int,
 }
 
 @(private)
@@ -26045,7 +26052,7 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			emit_one_proc(m, offsets, i)
 		}
 		if m.dbg_sizes {
-			append(&m.dbg_proc_sizes, Dbg_Proc_Size{name = program.procs[i].name, bytes = len(m.e.code) - dbg_start, start = dbg_start})
+			append(&m.dbg_proc_sizes, Dbg_Proc_Size{name = program.procs[i].name, bytes = len(m.e.code) - dbg_start, start = dbg_start, index = i})
 		}
 		if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
 			// Every emitted procedure, direct ones included. Offsets are
@@ -26054,6 +26061,7 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			fmt.eprintfln("emit: %s @%d", program.procs[i].name, offsets[i])
 		}
 	}
+	m.proc_text_end = len(m.e.code)
 	if capture != nil {
 		// Every byte of the text emitted so far must belong to the entry stub
 		// or to one captured procedure: emission outside a procedure would be
@@ -26128,8 +26136,9 @@ debug_report_sizes :: proc(m: ^Module_Builder) {
 		m.dbg_globals_data, m.dbg_tls_data, lazy_data, zero_data)
 	fmt.eprintfln("emit sizes: rodata: strings=%d globals=%d other=%d",
 		m.dbg_rodata_strs, m.dbg_globals_rodat, rodata - m.dbg_rodata_strs - m.dbg_globals_rodat)
-	// Exact duplicate bodies: identical byte ranges would be mergeable at
-	// link time (identical code folding) if a caller only needs one copy.
+	// Exact duplicate bodies remaining after folding: anything here means the
+	// fold could not merge a byte-identical pair (address taken, exported, or
+	// different callees/data at the same bytes).
 	dup_bytes := 0
 	dup_procs := 0
 	for a in 0 ..< n {
@@ -26156,7 +26165,8 @@ debug_report_sizes :: proc(m: ^Module_Builder) {
 			}
 		}
 	}
-	fmt.eprintfln("emit sizes: duplicate bodies: %d proc(s), %d bytes", dup_procs, dup_bytes)
+	fmt.eprintfln("emit sizes: duplicate bodies: %d proc(s), %d bytes (folded %d proc(s), %d bytes)",
+		dup_procs, dup_bytes, m.dbg_fold_procs, m.dbg_fold_bytes)
 	fmt.eprintfln("emit sizes: types: table-count=%d needed=%d type-info-table-data=%d type-info-fixup-data=%d",
 		m.dbg_type_count, m.dbg_needed_count, m.dbg_ti_table, m.dbg_ti_fixups)
 
@@ -26259,8 +26269,12 @@ debug_report_sizes :: proc(m: ^Module_Builder) {
 // and the type-info blobs, and copies the sections out of the builder. When
 // `cache` holds an identical type-info result for this program shape the blob
 // emission is skipped and the cached data/relocation patches are re-applied.
+// Identical code folding runs first, over unpatched bodies, so every later
+// patch resolves through the folded offsets; `capture` records the folded
+// ranges for the emission caches.
 @(private)
-finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = nil, pkg_cache: ^Pkg_Emit_Cache = nil) -> Emitted_Module {
+finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = nil, pkg_cache: ^Pkg_Emit_Cache = nil, capture: ^Emit_Capture = nil) -> Emitted_Module {
+	fold_module(m, offsets, capture)
 	// Closure proof on the patched references: text offset 0 is the entry
 	// stub, so a call target with offset 0 was never placed. Patching it
 	// would silently call the entry; fail the module instead and let the

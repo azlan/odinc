@@ -29,7 +29,7 @@ import elf "../../object/elf"
 EMIT_CACHE_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'E', 'C', '0', '1'}
 
 @(private)
-EMIT_CACHE_VERSION :: u16(4)
+EMIT_CACHE_VERSION :: u16(5)
 
 @(private)
 EIO_Writer :: struct {
@@ -262,6 +262,7 @@ eio_span_read :: proc(r: ^EIO_Reader) -> Span {
 @(private)
 eio_range_write :: proc(w: ^EIO_Writer, rr: Proc_Emit_Range) {
 	eio_bool(w, rr.valid)
+	eio_int(w, rr.alias)
 	eio_int(w, rr.start)
 	eio_int(w, rr.end)
 	eio_span_write(w, rr.call_fixups)
@@ -284,6 +285,7 @@ eio_range_write :: proc(w: ^EIO_Writer, rr: Proc_Emit_Range) {
 eio_range_read :: proc(r: ^EIO_Reader) -> Proc_Emit_Range {
 	rr: Proc_Emit_Range
 	rr.valid = eio_rbool(r)
+	rr.alias = eio_rint(r)
 	rr.start = eio_rint(r)
 	rr.end = eio_rint(r)
 	rr.call_fixups = eio_span_read(r)

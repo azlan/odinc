@@ -35,6 +35,11 @@ Map_Entry :: struct {
 @(private)
 Proc_Emit_Range :: struct {
 	valid:               bool,
+	// Identical-code-folding alias: 0 when this procedure has its own text,
+	// otherwise representative index + 1. An aliased procedure has no text
+	// of its own (its bytes were folded into the representative) and replays
+	// by pointing its offset at the representative's.
+	alias:               int,
 	start:               int,
 	end:                 int,
 	call_fixups:         Span,
@@ -355,6 +360,30 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 				break
 			}
 		}
+		if rr.alias != 0 && !is_changed {
+			// Folded procedure: it has no text of its own. Reuse the
+			// representative's offset as long as the representative is still
+			// placed and unchanged; otherwise the body this alias stood for is
+			// gone from the image and must be re-emitted.
+			rep := rr.alias - 1
+			rep_ok := rep >= 0 && rep < proc_count && rep != i && m.reachable[rep] && placed[rep]
+			if rep_ok {
+				for ci in changed {
+					if ci == rep {
+						rep_ok = false
+						break
+					}
+				}
+			}
+			if rep_ok {
+				offsets[i] = offsets[rep]
+				if capture != nil {
+					capture.proc_ranges[i] = rr
+				}
+				continue
+			}
+			rr = Proc_Emit_Range{}
+		}
 		if is_changed || !rr.valid {
 			if stats != nil { stats.procs_emitted += 1 }
 			lens := emit_lens(m)
@@ -452,10 +481,11 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 
 	capture.entry = cache.entry
 	capture.helpers_empty = helpers_empty_now(m)
+	m.proc_text_end = len(m.e.code)
 	if stats != nil {
 		stats.replayed = true
 	}
-	img := finish_module(m, offsets, cache)
+	img := finish_module(m, offsets, cache, nil, capture)
 	return img, true
 }
 
@@ -699,7 +729,7 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 	if pkg_cache != nil && pkg_cache.aborted {
 		return Emitted_Module{failed = true}
 	}
-	image := finish_module(&m, offsets, nil, pkg_cache)
+	image := finish_module(&m, offsets, nil, pkg_cache, capture_ptr)
 	dump_sym_map(program, offsets)
 	if image.failed {
 		// Never cache an aborted module: a later replay would reuse it.
