@@ -2486,6 +2486,59 @@ main :: proc() -> int {
 	return 42
 }'
 
+# The never marker is part of the procedure type identity: `proc()` and
+# `proc() -> !` are different types, so neither direction assigns or passes.
+expect_reject proc_never_assign_plain "cannot initialize" 'package main
+f :: proc() {}
+main :: proc() {
+	x: proc() -> ! = f
+	_ = x
+}'
+
+expect_reject proc_plain_assign_never "cannot initialize" 'package main
+f :: proc() -> ! { panic("x") }
+main :: proc() {
+	x: proc() = f
+	_ = x
+}'
+
+expect_reject proc_never_argument_plain "has type proc" 'package main
+f :: proc() {}
+take :: proc(p: proc() -> !) {}
+main :: proc() { take(f) }'
+
+# ... and the identity holds at runtime as well.
+build_and_run proc_never_type_identity 42 'package main
+main :: proc() -> int {
+	p: proc() -> ! = nil
+	q: proc() = nil
+	if type_of(p) == type_of(q) { return 1 }
+	if type_of(p) != type_of(p) { return 2 }
+	return 42
+}'
+
+# A trailing call through a value whose DECLARED type is `proc() -> !` (a
+# parameter here, the callee is not a direct procedure reference) terminates
+# the procedure for the missing-return check.
+build_and_run trailing_never_value_param 42 'package main
+die :: proc() -> ! { panic("boom") }
+check :: proc(x: int, p: proc() -> !) -> int {
+	if x == 1 { return 10 }
+	p()
+}
+main :: proc() -> int {
+	if check(1, die) != 10 { return 1 }
+	return 42
+}'
+
+# ... but a plain `proc()` value does not terminate it.
+expect_reject missing_return_after_value_call "missing return" 'package main
+check :: proc(x: int, p: proc()) -> int {
+	if x == 1 { return 10 }
+	p()
+}
+main :: proc() {}'
+
 # ... but an ordinary call at the end does not terminate the procedure.
 expect_reject missing_return_after_normal_call "missing return" 'package main
 import "core:fmt"
