@@ -513,7 +513,12 @@ arena_release_stmt :: proc(p: ^Proc_Builder, alloc_mark: int) {
 		g0 := (a.start - p.arena_top) / 8
 		g1 := (a.end - p.arena_top) / 8
 		pinned := false
-		for lvl in a.start ..= a.end {
+		// A slot's own pin levels are (start, end]: `end` is the slot's
+		// address and field addresses are end-8, end-16, ...; `start` is the
+		// address level of the neighbouring slot closer to rbp, so scanning
+		// it would let a nested release consume that neighbour's pin and
+		// recycle a slot that is still live.
+		for lvl in a.start + 1 ..= a.end {
 			l := lvl - p.arena_top
 			if l < 0 || l > ARENA_BYTES {
 				continue
