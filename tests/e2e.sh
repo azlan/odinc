@@ -12425,6 +12425,75 @@ main :: proc() -> int {
 build_and_run soa_multi_assign_swizzle 42 "$_SOA_MULTI_ASSIGN_SWIZZLE"
 build_and_run_ssa soa_multi_assign_swizzle_ssa 42 "$_SOA_MULTI_ASSIGN_SWIZZLE"
 
+# Indexing a multi-lane swizzle with a runtime index indexes the swizzled
+# intermediate array value, not the base storage: the lane map must be applied
+# before the index (official test_soa_array_elem_swizzle). Chained swizzles
+# compose first, and the range form iterates the swizzled lanes.
+_SOA_SWIZZLE_RUNTIME_INDEX='package main
+main :: proc() -> int {
+	fixed: #soa[3][4]int
+	fixed[1] = {1, 2, 3, 4}
+	j := 1
+	if fixed[1].wz[j] != 3 { return 1 }
+	if fixed[1].yx[j] != 1 { return 2 }
+	if fixed[1].xx[j] != 1 { return 3 }
+	if fixed[1].wzyx[j] != 3 { return 4 }
+	k := 0
+	if fixed[1].wz[k] != 4 { return 5 }
+	if fixed[1].wz.yx[j] != 4 { return 6 }
+	if fixed[1].wz.yx[k] != 3 { return 7 }
+	sum: int
+	for c in fixed[1].wz { sum += c }
+	if sum != 7 { return 8 }
+	i := 1
+	if fixed[i].wz[j] != 3 { return 9 }
+	if fixed[i].wz[0] != 4 { return 10 }
+	dyn := make(#soa[dynamic][4]int, 2)
+	defer delete(dyn)
+	dyn[0] = {10, 11, 12, 13}
+	dyn[1] = {20, 21, 22, 23}
+	if dyn[1].wz[j] != 22 { return 11 }
+	if dyn[0].wz[j] != 12 { return 12 }
+	sl := dyn[:]
+	if sl[1].wz[j] != 22 { return 13 }
+	p := &dyn[0]
+	if p.wz[j] != 12 { return 14 }
+	if p.wz[0] != 13 { return 15 }
+	// A runtime element index on a direct swizzle store still scatters.
+	dyn[i].wz = {30, 31}
+	want := [4]int{20, 21, 31, 30}
+	if dyn[1] != want { return 16 }
+	return 42
+}'
+build_and_run soa_swizzle_runtime_index 42 "$_SOA_SWIZZLE_RUNTIME_INDEX"
+build_and_run_ssa soa_swizzle_runtime_index_ssa 42 "$_SOA_SWIZZLE_RUNTIME_INDEX"
+
+# A multi-lane swizzle is an intermediate array value: an indexed swizzle is
+# not assignable and has no address (the reference rejects both).
+expect_reject soa_swizzle_index_assign "Cannot assign to" 'package main
+main :: proc() {
+	s: #soa[2][4]int
+	j := 1
+	s[1].wz[j] = 5
+}'
+expect_reject soa_swizzle_index_assign_const "Cannot assign to" 'package main
+main :: proc() {
+	s: #soa[2][4]int
+	s[1].wz[1] = 5
+}'
+expect_reject soa_swizzle_index_compound "Cannot assign to" 'package main
+main :: proc() {
+	s: #soa[2][4]int
+	j := 1
+	s[1].wz[j] += 5
+}'
+expect_reject soa_swizzle_index_addr "Cannot take the pointer address" 'package main
+main :: proc() {
+	s: #soa[2][4]int
+	j := 1
+	_ = &s[1].wz[j]
+}'
+
 # Iterating a multi-lane swizzle iterates the intermediate array value: the
 # lanes are materialized once (a body write to the base is not observed), and
 # the loop variable is a value, so no address of the swizzle is taken.
