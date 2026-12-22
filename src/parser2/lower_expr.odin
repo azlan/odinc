@@ -282,12 +282,65 @@ plain_int_literal :: #force_inline proc(text: string) -> (u64, bool) #no_bounds_
 	return v, true
 }
 
+// prefixed_int_literal decodes a 0x/0o/0b integer with no suffix that cannot
+// overflow u64, skipping the production-lexer re-scan for the second most
+// common literal shape (hex masks and bit patterns especially). Underscores
+// are transparent exactly as in the scanner; the digit caps are the widest
+// run whose value always fits u64 (16 hex, 20 octal, 62 binary), so a longer
+// run falls back to the scanner instead of needing overflow handling.
+prefixed_int_literal :: #force_inline proc(text: string) -> (u64, bool) #no_bounds_check {
+	n := len(text)
+	if n < 3 || text[0] != '0' {
+		return 0, false
+	}
+	base := u64(0)
+	max_digits := 0
+	switch text[1] {
+	case 'x', 'X': base, max_digits = 16, 16
+	case 'o', 'O': base, max_digits = 8, 20
+	case 'b', 'B': base, max_digits = 2, 62
+	case: return 0, false
+	}
+	v := u64(0)
+	nd := 0
+	for i in 2 ..< n {
+		c := text[i]
+		if c == '_' {
+			continue
+		}
+		d := u64(0)
+		switch {
+		case c >= '0' && c <= '9': d = u64(c - '0')
+		case c >= 'a' && c <= 'f': d = u64(c - 'a') + 10
+		case c >= 'A' && c <= 'F': d = u64(c - 'A') + 10
+		case: return 0, false
+		}
+		if d >= base {
+			return 0, false
+		}
+		nd += 1
+		if nd > max_digits {
+			return 0, false
+		}
+		v = v * base + d
+	}
+	if nd == 0 {
+		return 0, false
+	}
+	return v, true
+}
+
 // lower_basic_lit classifies a literal node using the original lexer token
 // (parser2 nodes keep only the source text).
 lower_basic_lit :: proc(l: ^Lower, n: ^Node, e: ^ast.Expr) {
 	e.pos = int(n.begin)
 	if text := text_at(l, n); text != "" {
 		if v, is_plain := plain_int_literal(text); is_plain {
+			e.kind = .Int_Literal
+			e.int_value = v
+			return
+		}
+		if v, is_prefixed := prefixed_int_literal(text); is_prefixed {
 			e.kind = .Int_Literal
 			e.int_value = v
 			return
