@@ -20370,6 +20370,31 @@ else
 	fail=$((fail + 1))
 fi
 
+# 10b2. Editing a procedure body in an imported dependency is served from the
+# live session: the changed file is re-parsed and re-rewritten, only the
+# changed procedure is re-checked, emission replays the rest, and the binary
+# matches a full build byte for byte.
+sed -i 's/return 12/return 13/' "$INC_DIR/dep/dep.odin"
+if inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc10b2.out" 2>"$TMP/inc10b2.err" &&
+   inc_run_exit "$INC_DIR/prog" 17 &&
+   grep -q "incremental parse .* (dependency)" "$TMP/inc10b2.err" &&
+   ! grep -q "timings: sema" "$TMP/inc10b2.err"; then
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/main.odin" -o "$INC_DIR/prog_dep_full" >/dev/null 2>&1
+	if cmp -s "$INC_DIR/prog" "$INC_DIR/prog_dep_full"; then
+		echo "ok   incremental_dependency_body_edit"
+		pass=$((pass + 1))
+	else
+		echo "FAIL incremental_dependency_body_edit: binary differs from full build" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_dependency_body_edit" >&2
+	cat "$TMP/inc10b2.err" >&2
+	fail=$((fail + 1))
+fi
+sed -i 's/return 13/return 12/' "$INC_DIR/dep/dep.odin"
+inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >/dev/null 2>&1 || true
+
 # 10c. A second edit in the same daemon replays cached emission for the
 # unchanged procedures; the result must match a full build byte for byte.
 cat > "$INC_DIR/replay.odin" <<'EOF'
@@ -20695,6 +20720,75 @@ if eh_build build "$EH_DIR/main.odin" -o "$EH_DIR/prog" >"$TMP/eh1.out" 2>"$TMP/
 else
 	echo "FAIL emit_replay_partial_with_helpers: initial build failed" >&2
 	cat "$TMP/eh1.err" >&2
+	fail=$((fail + 1))
+fi
+
+# 2c. Identical-code folding compacts the fixup lists; every captured
+# per-procedure span must follow its list's compaction. Two byte-identical
+# map-using procedures (folded into one) before a third one left the third
+# procedure's span pointing past the compacted map-info list: the package
+# emission cache then indexed an invalid slice on a plain build.
+ICF_DIR="$TMP/emit_icf"
+ICF_CACHE="$TMP/emit_icf_cache"
+mkdir -p "$ICF_DIR"
+icf_build() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$ICF_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" "$@"
+}
+cat > "$ICF_DIR/main.odin" <<'EOF'
+package main
+
+import "core:fmt"
+
+table: map[string]int
+
+m1 :: proc(x: int) -> int {
+	table["k1"] = x
+	return x + 1
+}
+
+m2 :: proc(x: int) -> int {
+	table["k1"] = x
+	return x + 1
+}
+
+m3 :: proc(x: int) -> int {
+	table["k3"] = x
+	return x + 3
+}
+
+helper :: proc(x: int) -> int {
+	return x * 2
+}
+
+main :: proc() {
+	table["a"] = 1
+	fmt.println(m1(1), m2(2), m3(3), helper(4))
+}
+EOF
+if icf_build build "$ICF_DIR/main.odin" -o "$ICF_DIR/prog" >"$TMP/icf1.out" 2>"$TMP/icf1.err" &&
+   [[ "$("$ICF_DIR/prog")" == "2 3 6 8" ]]; then
+	sed -i 's/return x \* 2/return x * 3/' "$ICF_DIR/main.odin"
+	if icf_build build -show-timings "$ICF_DIR/main.odin" -o "$ICF_DIR/prog" >"$TMP/icf2.out" 2>"$TMP/icf2.err" &&
+	   [[ "$("$ICF_DIR/prog")" == "2 3 6 12" ]] &&
+	   grep -q "timings: emit replay (" "$TMP/icf2.err"; then
+		mkdir -p "$ICF_DIR/alt"
+		cp "$ICF_DIR/main.odin" "$ICF_DIR/alt/main.odin"
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$ICF_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$ICF_DIR/alt/main.odin" -o "$ICF_DIR/prog_full" >/dev/null 2>&1
+		if cmp -s "$ICF_DIR/prog" "$ICF_DIR/prog_full"; then
+			echo "ok   emit_replay_folded_fixup_spans"
+			pass=$((pass + 1))
+		else
+			echo "FAIL emit_replay_folded_fixup_spans: binary differs from full build" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL emit_replay_folded_fixup_spans: no replay or wrong result" >&2
+		cat "$TMP/icf2.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL emit_replay_folded_fixup_spans: initial build failed" >&2
+	cat "$TMP/icf1.err" >&2
 	fail=$((fail + 1))
 fi
 

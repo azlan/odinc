@@ -85,7 +85,6 @@ Incremental_State :: struct {
 	sock_path:       string,
 	persistent_alloc: runtime.Allocator,
 	file_metas:      []File_Meta,
-	dir_metas:       []File_Meta,
 	strict_metas:    []File_Meta,
 	build_count:     int,
 	emit_cache:      x64.Emit_Cache,
@@ -96,6 +95,57 @@ Incremental_State :: struct {
 	guard_proc_count:   int,
 	guard_type_count:   int,
 	guard_global_count: int,
+	guard_template_count: int,
+	guard_inst_count:     int,
+	guard_group_count:    int,
+	// Dependency-edit baseline: one record per imported source file, in
+	// source-id order (see Dep_File). nil disables dependency editing (the
+	// daemon then falls back on any imported-file change, as before).
+	dep_files:       []Dep_File,
+	dir_deps:        []Dir_Dep,
+	main_meta:       File_Meta,
+	// Entry text the daemon's state was built from, for cache seeds (the main
+	// file is unchanged on a dependency edit, so it is the request's text).
+	main_text:       string,
+	// Whether imports_fp can be recomputed from dep_files' texts (their fold
+	// reproduces the loader's fingerprint exactly; verified at baseline).
+	imports_fp_mirrorable: bool,
+	// A dependency edit was served: the session no longer matches the stored
+	// entry's package identity records, so saving it would either be rejected
+	// later (new import fingerprint) or, worse, be accepted for reverted
+	// sources with stale package records. No session is saved after that.
+	session_save_disabled: bool,
+}
+
+// Dir_Dep is one dependency directory (a package directory or a
+// #load_directory target): its stat metadata plus the regular file names seen
+// at baseline, so an editor's rename-on-save (which bumps the directory
+// timestamp without changing its contents) is not mistaken for a file-set
+// change.
+Dir_Dep :: struct {
+	path:  string,
+	meta:  File_Meta,
+	names: []string,
+}
+
+// Dep_File is one imported source file the daemon's session was built from.
+// Its text is the source the flattened AST was parsed from (the AST's names
+// point into it), kept so a later edit can be compared against it token by
+// token and so the imports fingerprint can be recomputed.
+Dep_File :: struct {
+	path:       string,
+	text:       string,
+	meta:       File_Meta,
+	pkg_index:  int,
+	file_index: int,
+	source_id:  u32,
+	// Whether the loader included the file (the build-tag scan); the imports
+	// fingerprint folds it.
+	included:   bool,
+	// The file's procedures in the flattened AST: session.file.procs is
+	// grouped by source id in merge order, so they are contiguous.
+	proc_start: int,
+	proc_count: int,
 }
 
 capture_main_counts :: proc(f: ^ast.File) -> Main_Counts {
@@ -1523,7 +1573,7 @@ plan_const_edits :: proc(state: ^Incremental_State, new_ast: ^ast.File) -> (affe
 }
 
 // Prepares baseline hashes and metadata in state after a full build.
-incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File, counts: Main_Counts, imports_fp, identity_fp: packages.Fingerprint, compiler_fp: packages.Fingerprint, manifest_paths: packages.Manifest_Paths, test_mode: bool, cache_dir_path, abs_src: string) {
+incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File, counts: Main_Counts, imports_fp, identity_fp: packages.Fingerprint, compiler_fp: packages.Fingerprint, manifest_paths: packages.Manifest_Paths, test_mode: bool, cache_dir_path, abs_src: string, loaded: ^packages.Loaded = nil, main_text: string = "") {
 	state.main_counts = counts
 	state.skel_hash = hash_file_skeleton(file, counts)
 	state.skel_base_hash = hash_file_skeleton_base(file, counts)
@@ -1542,6 +1592,9 @@ incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File
 	state.guard_proc_count = len(state.session.program.procs)
 	state.guard_type_count = len(state.session.program.types.infos)
 	state.guard_global_count = len(state.session.program.globals)
+	state.guard_template_count = len(state.session.templates)
+	state.guard_inst_count = len(state.session.instantiations)
+	state.guard_group_count = len(state.session.proc_groups)
 	state.file_metas = make([]File_Meta, len(manifest_paths.files))
 	for path, i in manifest_paths.files {
 		meta, ok := fast_stat(path)
@@ -1549,12 +1602,11 @@ incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File
 			state.file_metas[i] = meta
 		}
 	}
-	state.dir_metas = make([]File_Meta, len(manifest_paths.dirs))
+	state.dir_deps = make([]Dir_Dep, len(manifest_paths.dirs))
 	for path, i in manifest_paths.dirs {
 		meta, ok := fast_stat(path)
-		if ok {
-			state.dir_metas[i] = meta
-		}
+		names, names_ok := dep_dir_names(path)
+		state.dir_deps[i] = Dir_Dep{path = path, meta = meta if ok else {}, names = names if names_ok else nil}
 	}
 	state.strict_metas = make([]File_Meta, len(manifest_paths.strict))
 	for path, i in manifest_paths.strict {
@@ -1563,32 +1615,215 @@ incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File
 			state.strict_metas[i] = meta
 		}
 	}
+	if main_text != "" {
+		state.main_text = strings.clone(main_text, context.allocator)
+	}
+	if m, ok := fast_stat(abs_src); ok {
+		state.main_meta = m
+	}
+	incremental_capture_dep_files(state, loaded)
 }
 
+// incremental_capture_dep_files records, for every imported source file, its
+// path, baseline text, stat metadata and where its procedures live in the
+// flattened AST, then verifies that folding those texts reproduces the
+// loader's imports fingerprint (the proof the daemon can recompute it after an
+// edit). Anything unexpected leaves dep_files nil: dependency editing is then
+// disabled and the daemon keeps falling back, never serving a stale image.
 @(private)
-incremental_deps_unchanged :: proc(state: ^Incremental_State) -> bool {
-	for path, i in state.manifest_paths.files {
-		meta, ok := fast_stat(path)
-		if !ok || !meta_matches_file(meta, state.file_metas[i]) {
-			inc_debug_log("dependency changed: %s", path)
-			return false
+incremental_capture_dep_files :: proc(state: ^Incremental_State, loaded: ^packages.Loaded) {
+	if loaded == nil || len(loaded.packages) == 0 {
+		return
+	}
+	total := 0
+	for i in 0 ..< len(loaded.packages) {
+		total += len(loaded.packages[i].files)
+	}
+	if total != len(loaded.texts) || state.session.file == nil {
+		inc_debug_log("dep baseline: %d files but %d texts", total, len(loaded.texts))
+		return
+	}
+	for k in 0 ..< total {
+		if loaded.texts[k] == nil {
+			// Already transferred by an earlier finalize of this same load
+			// (a rejected session resume finalizes twice): the existing
+			// baseline still describes it.
+			return
 		}
 	}
-	for path, i in state.manifest_paths.dirs {
-		meta, ok := fast_stat(path)
-		if !ok || !meta_matches_dir(meta, state.dir_metas[i]) {
-			inc_debug_log("dependency dir changed: %s", path)
-			return false
+	deps := make([]Dep_File, total)
+	included_deps := make([dynamic]int, 0, total)
+	k := 0
+	next_sid := u32(2)
+	for i in 0 ..< len(loaded.packages) {
+		lp := &loaded.packages[i]
+		for j in 0 ..< len(lp.files) {
+			meta, ok := fast_stat(lp.files[j])
+			if !ok {
+				inc_debug_log("dep baseline: cannot stat %s", lp.files[j])
+				return
+			}
+			if j >= len(lp.file_included) {
+				inc_debug_log("dep baseline: no include flag for %s", lp.files[j])
+				return
+			}
+			inc := lp.file_included[j]
+			deps[k] = Dep_File{
+				path       = lp.files[j],
+				text       = string(loaded.texts[k]),
+				meta       = meta,
+				pkg_index  = i,
+				file_index = j,
+				included   = inc,
+				proc_start = -1,
+			}
+			if inc {
+				// Source ids count only included files, in merge order.
+				deps[k].source_id = next_sid
+				next_sid += 1
+				append(&included_deps, k)
+			}
+			k += 1
 		}
+	}
+	// Procedures of the flattened AST group by source id in merge order (the
+	// main file is id 1; imported files follow in the order above). Files
+	// without procedures simply have no group.
+	prev_sid := u32(0)
+	for &p, ai in state.session.file.procs {
+		sid := p.source_id
+		if sid == 0 {
+			// Synthetic (the test runner's main) or unknown: not part of a file.
+			continue
+		}
+		if sid < prev_sid || (sid > 1 && int(sid) - 2 >= len(included_deps)) {
+			inc_debug_log("dep baseline: unexpected source id %d at proc %d", sid, ai)
+			return
+		}
+		prev_sid = sid
+		if sid == 1 {
+			// The entry file itself; its edits go through the main path.
+			continue
+		}
+		d := &deps[included_deps[int(sid) - 2]]
+		if d.proc_start < 0 {
+			d.proc_start = ai
+		}
+		d.proc_count += 1
+	}
+	state.dep_files = deps
+	for k2 in 0 ..< total {
+		loaded.texts[k2] = nil
+	}
+	state.imports_fp_mirrorable = fingerprints_equal(incremental_recompute_imports_fp(state), state.imports_fp)
+	if !state.imports_fp_mirrorable {
+		inc_debug_log("dep baseline: imports fingerprint is not mirrorable")
+	}
+	inc_debug_log("dep baseline: %d file(s), %d included, mirrorable %v", total, len(included_deps), state.imports_fp_mirrorable)
+}
+
+// incremental_recompute_imports_fp replays the loader's imports fingerprint
+// fold over the retained dependency texts (path, included flag, bytes - in
+// discovery order). It is only trusted when the baseline self-check proved it
+// equal to the loader's value.
+@(private)
+incremental_recompute_imports_fp :: proc(state: ^Incremental_State) -> packages.Fingerprint {
+	fp := packages.fingerprint_new()
+	flag: [1]u8
+	for &d in state.dep_files {
+		flag[0] = 1 if d.included else 0
+		packages.fingerprint_add_bytes(&fp, transmute([]u8)d.path)
+		packages.fingerprint_add_bytes(&fp, flag[:])
+		packages.fingerprint_add_bytes(&fp, transmute([]u8)d.text)
+	}
+	return fp
+}
+
+// dep_dir_names returns the sorted regular-file names of a dependency
+// directory (caller frees each name and the slice).
+@(private)
+dep_dir_names :: proc(path: string) -> (names: []string, ok: bool) {
+	fis, err := os.read_all_directory_by_path(path, context.allocator)
+	if err != nil {
+		return nil, false
+	}
+	defer os.file_info_slice_delete(fis, context.allocator)
+	out := make([dynamic]string, 0, len(fis))
+	for fi in fis {
+		if fi.type == .Regular {
+			append(&out, strings.clone(fi.name, context.allocator))
+		}
+	}
+	slice.sort(out[:])
+	return out[:], true
+}
+
+// incremental_changed_deps stats every dependency: manifest directories and
+// #load targets must be untouched (ok=false means fall back), source files are
+// collected as changed indices for the dependency-edit path. Without a
+// dependency baseline (dep_files nil) any manifest file change falls back, as
+// every daemon request did before dependency editing.
+@(private)
+incremental_changed_deps :: proc(state: ^Incremental_State) -> (changed: [dynamic]int, ok: bool) {
+	ok = true
+	for &d in state.dir_deps {
+		meta, st_ok := fast_stat(d.path)
+		if !st_ok {
+			inc_debug_log("dependency dir unreadable: %s", d.path)
+			return changed, false
+		}
+		if meta_matches_dir(meta, d.meta) {
+			continue
+		}
+		// The directory entry changed without necessarily changing the
+		// program: an editor's atomic save renames a file over itself, which
+		// bumps the directory timestamp. Accept only an unchanged file set;
+		// content edits of existing files are caught by their own stats.
+		names, names_ok := dep_dir_names(d.path)
+		same := names_ok && len(names) == len(d.names)
+		if same {
+			for k in 0 ..< len(names) {
+				if names[k] != d.names[k] {
+					same = false
+					break
+				}
+			}
+		}
+		if names_ok {
+			for n in names { delete(n) }
+			delete(names)
+		}
+		if !same {
+			inc_debug_log("dependency dir changed: %s", d.path)
+			return changed, false
+		}
+		d.meta = meta
 	}
 	for path, i in state.manifest_paths.strict {
-		meta, ok := fast_stat(path)
-		if !ok || !meta_matches_file(meta, state.strict_metas[i]) {
+		meta, st_ok := fast_stat(path)
+		if !st_ok || !meta_matches_file(meta, state.strict_metas[i]) {
 			inc_debug_log("dependency load target changed: %s", path)
-			return false
+			return changed, false
 		}
 	}
-	return true
+	if state.dep_files == nil {
+		for path, i in state.manifest_paths.files {
+			meta, st_ok := fast_stat(path)
+			if !st_ok || !meta_matches_file(meta, state.file_metas[i]) {
+				inc_debug_log("dependency changed: %s", path)
+				return changed, false
+			}
+		}
+		return changed, true
+	}
+	for &d, i in state.dep_files {
+		meta, st_ok := fast_stat(d.path)
+		if !st_ok || !meta_matches_file(meta, d.meta) {
+			inc_debug_log("dependency changed: %s", d.path)
+			append(&changed, i)
+		}
+	}
+	return changed, true
 }
 
 @(private)
@@ -1947,6 +2182,358 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 	return changed_dyn[:], true
 }
 
+// ---- dependency edits ----
+//
+// The daemon keeps the checker session of the whole program live, but its
+// dependency check is stat-based: any imported-file change used to make it
+// reply "fallback" and exit, so the client did a full check. The path below
+// serves the common case instead: an imported source file whose declarations
+// are unchanged and whose edit only touched procedure bodies. The file is
+// re-parsed and re-rewritten with the retained package tables, its bodies are
+// spliced into the session AST, only procedures whose checked content changed
+// are re-checked through the existing per-proc edit path, and emission replays
+// the rest. Anything else - a declaration, constant, type, file-set or dir
+// change, a generic procedure, a test-mode program, an unresolvable #load -
+// still falls back to the full check.
+
+// Dep_Range_Walk walks sorted, possibly nested [lo, hi) ranges alongside a
+// token stream (tokens are visited in source order).
+@(private)
+Dep_Range_Walk :: struct {
+	ranges: [][2]int,
+	next:   int,
+}
+
+@(private)
+dep_range_walk_masked :: proc(w: ^Dep_Range_Walk, pos, end: int) -> bool {
+	for w.next < len(w.ranges) && w.ranges[w.next][1] <= pos {
+		w.next += 1
+	}
+	if w.next < len(w.ranges) {
+		r := w.ranges[w.next]
+		return pos < r[1] && end > r[0]
+	}
+	return false
+}
+
+// incremental_collect_body_ranges appends the source ranges procedure bodies
+// occupy. They are what a dependency edit may change; everything else in the
+// file must stay token-identical. false means a position is unusable and the
+// caller must fall back rather than mask too much or too little.
+@(private)
+incremental_collect_body_ranges :: proc(text_len: int, procs: []ast.Proc, ranges: ^[dynamic][2]int) -> bool {
+	for &p in procs {
+		if len(p.body) == 0 {
+			continue
+		}
+		bpos := p.body[0].pos
+		if bpos <= p.pos || bpos >= p.end_pos || p.end_pos > text_len {
+			inc_debug_log("body range unusable for %s: pos %d body %d end %d len %d", p.name, p.pos, bpos, p.end_pos, text_len)
+			return false
+		}
+		append(ranges, [2]int{bpos, p.end_pos})
+	}
+	slice.sort_by(ranges[:], proc(a, b: [2]int) -> bool { return a[0] < b[0] })
+	return true
+}
+
+// incremental_decl_text_equal reports whether two versions of one source file
+// are token-identical outside their procedure bodies: declarations, types,
+// attributes, `when` conditions, imports - everything but body code. Comments
+// count as tokens, so a comment moved outside a body also rejects the edit
+// (conservative; the full check is always correct).
+@(private)
+incremental_decl_text_equal :: proc(old_text: string, old_procs: []ast.Proc, new_text: string, new_procs: []ast.Proc) -> bool {
+	old_ranges: [dynamic][2]int
+	new_ranges: [dynamic][2]int
+	defer delete(old_ranges)
+	defer delete(new_ranges)
+	if !incremental_collect_body_ranges(len(old_text), old_procs, &old_ranges) { return false }
+	if !incremental_collect_body_ranges(len(new_text), new_procs, &new_ranges) { return false }
+	old_src: src.File
+	src.file_init(&old_src, "", old_text)
+	new_src: src.File
+	src.file_init(&new_src, "", new_text)
+	old_diags: diag.List
+	new_diags: diag.List
+	defer diag.destroy(&old_diags)
+	defer diag.destroy(&new_diags)
+	old_tokens := lexer2.lex_all(&old_src, &old_diags)
+	defer delete(old_tokens)
+	new_tokens := lexer2.lex_all(&new_src, &new_diags)
+	defer delete(new_tokens)
+	if len(old_diags.items) > 0 || len(new_diags.items) > 0 {
+		return false
+	}
+	old_walk := Dep_Range_Walk{ranges = old_ranges[:]}
+	new_walk := Dep_Range_Walk{ranges = new_ranges[:]}
+	oi, ni := 0, 0
+	for {
+		for oi < len(old_tokens) && dep_range_walk_masked(&old_walk, int(old_tokens[oi].pos), int(old_tokens[oi].end)) { oi += 1 }
+		for ni < len(new_tokens) && dep_range_walk_masked(&new_walk, int(new_tokens[ni].pos), int(new_tokens[ni].end)) { ni += 1 }
+		if oi >= len(old_tokens) || ni >= len(new_tokens) {
+			return oi >= len(old_tokens) && ni >= len(new_tokens)
+		}
+		a := old_tokens[oi]
+		b := new_tokens[ni]
+		if a.kind != b.kind || a.text != b.text {
+			inc_debug_log("token mismatch: old %v %q @%d vs new %v %q @%d", a.kind, a.text, a.pos, b.kind, b.text, b.pos)
+			return false
+		}
+		oi += 1
+		ni += 1
+	}
+}
+
+// incremental_materialize_file_bodies forces the deferred (lazy) procedure
+// bodies of one dependency file to be parsed and rewritten. The build that
+// spawned the daemon may have deferred unreachable imported bodies; the body
+// comparison below needs them all. Deferred bodies never contain nested
+// declarations (the deferral scan rejects those tokens), so materializing
+// cannot grow the file's procedure list.
+@(private)
+incremental_materialize_file_bodies :: proc(state: ^Incremental_State, d: ^Dep_File) -> bool {
+	diags: diag.List
+	defer diag.destroy(&diags)
+	for i in 0 ..< d.proc_count {
+		ai := d.proc_start + i
+		p := &state.session.file.procs[ai]
+		if p.lazy.ctx == nil {
+			continue
+		}
+		if !p.lazy.fetch(p.lazy.ctx, state.session.file, ai, p.lazy.id, &diags) {
+			return false
+		}
+	}
+	return len(diags.items) == 0
+}
+
+// dep_proc_decl_fp fingerprints a procedure declaration without its body:
+// the skeleton the flattened AST shares with a re-parse, plus the fields the
+// skeleton omits (where/disabled/link-name attributes, a deferred when tag and
+// the enclosing procedure's name). Equal means the splice may only touch the
+// body.
+@(private)
+dep_proc_decl_fp :: proc(p: ^ast.Proc) -> packages.Fingerprint {
+	fp := packages.fingerprint_new()
+	hash_proc_skeleton(&fp, p^)
+	hash_expr_opt(&fp, p.where_expr)
+	hash_expr_opt(&fp, p.disabled_expr)
+	hash_expr_opt(&fp, p.link_name_expr)
+	hash_expr_opt(&fp, p.when_tag.cond)
+	hash_bool(&fp, p.when_tag.is_else)
+	hash_str(&fp, p.parent_proc_name)
+	return fp
+}
+
+// incremental_handle_dep_edits serves a request whose only changes are imported
+// source files. The session, type table and emission cache are updated in
+// place; a false return (after a fallback reply) ends the daemon.
+@(private)
+incremental_handle_dep_edits :: proc(fd: i32, state: ^Incremental_State, changed: []int, src_req, out_path: string, t_start: time.Tick, show_timings: bool) -> bool {
+	if state.test_mode {
+		return incremental_fallback_reply(fd, state, "test-mode dependency edit")
+	}
+	if len(state.rewriting.packages) == 0 || state.session.file == nil {
+		return incremental_fallback_reply(fd, state, "no dependency baseline")
+	}
+	if load_gate_blocked(state.session.file, state.main_counts) {
+		return incremental_fallback_reply(fd, state, "load gate")
+	}
+	changed_apd := make([dynamic]int, 0, 8)
+	defer delete(changed_apd)
+	for di in changed {
+		d := &state.dep_files[di]
+		if !d.included {
+			// An excluded file may become included by its own edit.
+			return incremental_fallback_reply(fd, state, "excluded dependency changed")
+		}
+		if d.pkg_index < 0 || d.pkg_index >= len(state.rewriting.packages) {
+			return incremental_fallback_reply(fd, state, "dependency package unknown")
+		}
+		data, read_err := os.read_entire_file(d.path, context.allocator)
+		if read_err != nil {
+			return incremental_fallback_reply(fd, state, "dependency unreadable")
+		}
+		new_text := string(data)
+		meta, stat_ok := fast_stat(d.path)
+		if !stat_ok {
+			return incremental_fallback_reply(fd, state, "dependency unstat-able")
+		}
+		rp := &state.rewriting.packages[d.pkg_index]
+		parse_diags: diag.List
+		nf, parsed := packages.reparse_incremental_file(d.path, new_text, rp.defined_names, rp.type_names, rp.value_names, packages.file_nested_seed(rp.path, d.file_index), &parse_diags)
+		parse_clean := len(parse_diags.items) == 0
+		diag.destroy(&parse_diags)
+		if !parsed || !parse_clean {
+			return incremental_fallback_reply(fd, state, "dependency parse failed")
+		}
+		rewrite_diags: diag.List
+		rw_ok := packages.rewrite_incremental_dep_file(&state.rewriting, nf, d.pkg_index, d.file_index, d.path, new_text, &rewrite_diags)
+		rewrite_clean := len(rewrite_diags.items) == 0
+		diag.destroy(&rewrite_diags)
+		if !rw_ok || !rewrite_clean {
+			return incremental_fallback_reply(fd, state, "dependency rewrite failed")
+		}
+		// #load targets of the edited file would need manifest tracking from
+		// here on; the flattened program's manifest still names the old ones.
+		if _, has_load := file_load_fp(nf); has_load {
+			return incremental_fallback_reply(fd, state, "dependency #load")
+		}
+		if !incremental_materialize_file_bodies(state, d) {
+			return incremental_fallback_reply(fd, state, "dependency body materialization failed")
+		}
+		old_procs := state.session.file.procs[0:0]
+		if d.proc_count > 0 {
+			old_procs = state.session.file.procs[d.proc_start:d.proc_start + d.proc_count]
+		}
+		if len(nf.procs) != d.proc_count {
+			inc_debug_log("dep %s: proc count %d != %d", d.path, len(nf.procs), d.proc_count)
+			return incremental_fallback_reply(fd, state, "dependency declarations changed")
+		}
+		if !incremental_decl_text_equal(d.text, old_procs, new_text, nf.procs) {
+			inc_debug_log("dep %s: declaration text differs", d.path)
+			return incremental_fallback_reply(fd, state, "dependency declarations changed")
+		}
+		for i in 0 ..< len(nf.procs) {
+			ai := d.proc_start + i
+			base := &state.session.file.procs[ai]
+			np := &nf.procs[i]
+			if base.name != np.name {
+				return incremental_fallback_reply(fd, state, "dependency procedure identity changed")
+			}
+			// The declaration must be unchanged (the text guard already covers
+			// everything outside procedure bodies; this also covers nested
+			// procedures, whose declarations live inside an enclosing body).
+			if !fingerprints_equal(dep_proc_decl_fp(base), dep_proc_decl_fp(np)) {
+				return incremental_fallback_reply(fd, state, "dependency procedure declaration changed")
+			}
+			same := fingerprints_equal(hash_proc_body(state.session.file, ai), hash_proc_body(nf, i))
+			if !same {
+				if len(np.poly_names) > 0 || len(np.enclosing_poly_names) > 0 {
+					return incremental_fallback_reply(fd, state, "generic dependency procedure")
+				}
+				if ai >= len(state.session.proc_index_of_apd) || state.session.proc_index_of_apd[ai] < 0 {
+					return incremental_fallback_reply(fd, state, "uncharted dependency procedure")
+				}
+				append(&changed_apd, ai)
+			}
+			// Take the new body and positions for every procedure (even an
+			// equal body may have moved), so the retained text and the AST
+			// positions stay consistent for the next comparison.
+			base.body = np.body
+			base.pos = np.pos
+			base.name_pos = np.name_pos
+			base.end_pos = np.end_pos
+		}
+		// The re-parsed file is deliberately retained: the spliced bodies and
+		// their names live in it (and in new_text), exactly like the daemon
+		// keeps every main-file parse it splices from.
+		d.text = new_text
+		d.meta = meta
+		inc_debug_log("dep served %s: %d proc(s), %d changed", d.path, d.proc_count, len(changed_apd))
+	}
+	t_parse := time.tick_now()
+	if len(changed_apd) > 0 {
+		diags: diag.List
+		defer diag.destroy(&diags)
+		if !sema.recheck_session_procs(&state.session, changed_apd[:], &diags) {
+			return incremental_fallback_reply(fd, state, "dependency recheck failed")
+		}
+		// A recheck that appended program entries could not be replayed
+		// byte-faithfully (a fresh check would not have the stale ones).
+		if len(state.session.program.procs) != state.guard_proc_count ||
+		   len(state.session.program.types.infos) != state.guard_type_count ||
+		   len(state.session.program.globals) != state.guard_global_count ||
+		   len(state.session.templates) != state.guard_template_count ||
+		   len(state.session.instantiations) != state.guard_inst_count ||
+		   len(state.session.proc_groups) != state.guard_group_count {
+			return incremental_fallback_reply(fd, state, "dependency recheck grew the program")
+		}
+	}
+	t_sema := time.tick_now()
+
+	persistent_alloc := context.allocator
+	req_ar := arena.make()
+	context.allocator = arena.allocator(&req_ar)
+	t_emit0 := time.tick_now()
+	changed_procs := make([dynamic]int, 0, len(changed_apd))
+	for ai in changed_apd {
+		if ai >= 0 && ai < len(state.session.proc_index_of_apd) {
+			pi := state.session.proc_index_of_apd[ai]
+			if pi >= 0 {
+				append(&changed_procs, pi)
+			}
+		}
+	}
+	new_cache_ar := arena.make()
+	emit_stats: x64.Emit_Stats
+	image, emit_ok := emit_and_link_cached(&state.session.program, &state.emit_cache, changed_procs[:], arena.allocator(&new_cache_ar), &emit_stats)
+	if !emit_ok {
+		state.emit_cache = {}
+		arena.destroy(&new_cache_ar)
+		context.allocator = persistent_alloc
+		arena.destroy(&req_ar)
+		return incremental_fallback_reply(fd, state, "emit failed")
+	}
+	arena.destroy(&state.cache_arena)
+	state.cache_arena = new_cache_ar
+	t_emit := time.tick_now()
+	perms := os.Permissions_Read_All + os.Permissions_Write_All + os.Permissions_Execute_All
+	if write_err := os.write_entire_file(out_path, image, perms); write_err != nil {
+		context.allocator = persistent_alloc
+		arena.destroy(&req_ar)
+		return incremental_fallback_reply(fd, state, "output write failed")
+	}
+	t_write := time.tick_now()
+	msg := ""
+	if show_timings {
+		t_end := time.tick_now()
+		emit_note := ""
+		if emit_stats.replayed {
+			emit_note = fmt.aprintf(" (%d replayed, %d emitted)", emit_stats.procs_replayed, emit_stats.procs_emitted)
+		}
+		msg = fmt.aprintf("timings:   incremental parse %.1f ms (dependency)\ntimings:   incremental sema %.1f ms\ntimings:   incremental emit+link %.1f ms%s\ntimings:   incremental write %.1f ms\ntimings: incremental server %.1f ms\n",
+			time.duration_milliseconds(time.tick_diff(t_start, t_parse)),
+			time.duration_milliseconds(time.tick_diff(t_parse, t_sema)),
+			time.duration_milliseconds(time.tick_diff(t_emit0, t_emit)), emit_note,
+			time.duration_milliseconds(time.tick_diff(t_emit, t_write)),
+			time.duration_milliseconds(time.tick_diff(t_start, t_end)))
+	}
+	ok := send_incremental_reply(fd, 0, msg)
+	inc_debug_log("served %s (dependency edit) in %.1f ms", src_req, time.duration_milliseconds(time.tick_diff(t_start, time.tick_now())))
+	// The imported graph's content changed: recompute the imports fingerprint
+	// from the retained texts when the baseline proved the fold exact, so the
+	// image cache entry stays valid. Otherwise nothing content-keyed is
+	// stored (a stale key could serve an old image for reverted sources).
+	// Done after the reply: it is a pure optimization for a later request,
+	// and the image write is already on the client's path.
+	if state.imports_fp_mirrorable {
+		state.imports_fp = incremental_recompute_imports_fp(state)
+	}
+	cc2: Cache_Context
+	cache_prepare_context_known(&cc2, src_req, state.main_text, state.test_mode, state.compiler_fp)
+	cc2.key = packages.combine_fingerprints(cc2.seed_fp, state.imports_fp)
+	if state.imports_fp_mirrorable && cache_store(cc2.key, image) {
+		manifest_write(cc2.context_key, cc2.key, &cc2, &state.manifest_paths)
+	}
+	// The session is not re-saved here (nor by later requests of this daemon):
+	// its entry names per-package identities the daemon no longer has, so the
+	// written entry would either never be accepted or, with reused package
+	// records, could be accepted for reverted sources holding edited content.
+	state.session_save_disabled = true
+	memo := proc_hash_memo_init(&state.session.program)
+	if emit_persist_enabled() {
+		pkey := emit_persist_key(state.compiler_fp, .Direct, .Linear, .Basic, state.test_mode, state.identity_fp)
+		emit_persist_save(pkey, &state.emit_cache, &state.session.program, &memo)
+	}
+	proc_hash_memo_destroy(&memo)
+	context.allocator = persistent_alloc
+	arena.destroy(&req_ar)
+	return ok
+}
+
+
 @(private)
 incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	t_start := time.tick_now()
@@ -1988,9 +2575,25 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	show_timings := (flags & 2) != 0
 	inc_debug_log("request %s", src_req)
 
-	if !incremental_deps_unchanged(state) {
+	dep_changed, deps_ok := incremental_changed_deps(state)
+	if !deps_ok {
+		delete(dep_changed)
 		return incremental_fallback_reply(fd, state, "dependencies changed")
 	}
+	if len(dep_changed) > 0 {
+		// A dependency edit is served from the live session only when the main
+		// file did not change too: both edits would have to be applied, and
+		// the main path already owns the main file's state.
+		main_meta, main_ok := fast_stat(state.main_abs)
+		if state.dep_files != nil && (!main_ok || !meta_matches_file(main_meta, state.main_meta)) {
+			delete(dep_changed)
+			return incremental_fallback_reply(fd, state, "main and dependencies changed")
+		}
+		served := incremental_handle_dep_edits(fd, state, dep_changed[:], src_req, out_path, t_start, show_timings)
+		delete(dep_changed)
+		return served
+	}
+	delete(dep_changed)
 	data, read_err := os.read_entire_file(state.main_abs, context.allocator)
 	if read_err != nil {
 		return incremental_fallback_reply(fd, state, "main file unreadable")
@@ -2101,12 +2704,18 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	// re-check state instead of re-checking the program: the next build after
 	// a daemon restart is then warm. Saved after the reply, like the emission
 	// entry; the entry is re-validated on load, so a stale one is only a miss.
-	if session_persist_enabled() {
+	if session_persist_enabled() && !state.session_save_disabled {
 		if session_persist_save(&state.session, state.session.file, state.main_counts, state.body_hashes, state.imports_fp, state.compiler_fp, state.skel_hash, state.test_mode, state.main_abs, &memo, state.preload_fp, state.preload_ok) {
 			session_persist_trim()
 		}
 	}
 	proc_hash_memo_destroy(&memo)
+	// The served main-file edit is the new baseline for both later main edits
+	// and dependency edits (which refuse to combine with a main change).
+	if m, m_ok := fast_stat(state.main_abs); m_ok {
+		state.main_meta = m
+	}
+	state.main_text = text
 	context.allocator = persistent_alloc
 	arena.destroy(&req_ar)
 	return ok
@@ -2118,6 +2727,14 @@ incremental_server_loop :: proc(listener: i32, state: ^Incremental_State) {
 	// needs every procedure body materialized: no deferred bodies here.
 	lazy_bodies = false
 	packages.lazy_bodies_enabled = false
+	// Guards are taken when serving starts (a resumed session may have applied
+	// edits after the baseline was finalized).
+	state.guard_proc_count = len(state.session.program.procs)
+	state.guard_type_count = len(state.session.program.types.infos)
+	state.guard_global_count = len(state.session.program.globals)
+	state.guard_template_count = len(state.session.templates)
+	state.guard_inst_count = len(state.session.instantiations)
+	state.guard_group_count = len(state.session.proc_groups)
 	for {
 		pfd := Poll_Fd{fd = listener, events = 1, revents = 0}
 		r := c_poll(rawptr(&pfd), 1, 300000)

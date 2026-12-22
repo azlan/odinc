@@ -309,6 +309,9 @@ Loaded_Package :: struct {
 	// list, symbol table and direct imports with their aliases.
 	name:          string,
 	files:         [dynamic]string,
+	// Parallel to files: whether the file passed the build-tag/include scan
+	// (the flag the imports fingerprint folds).
+	file_included: [dynamic]bool,
 	symbols:       [dynamic]Prune_Symbol,
 	dep_info:      [dynamic]Prune_Dep,
 	needs_runtime: bool,
@@ -321,6 +324,7 @@ destroy_loaded_packages :: proc(l: ^Loaded) {
 		delete(p.name)
 		for f in p.files { delete(f) }
 		delete(p.files)
+		delete(p.file_included)
 		for s in p.symbols { delete(s.key); delete(s.mangled) }
 		delete(p.symbols)
 		for d in p.dep_info { delete(d.alias); delete(d.path); delete(d.dir) }
@@ -338,6 +342,17 @@ Rewrite_Package :: struct {
 	private_symbols: map[string]string,
 	scoped_names:    map[string]bool,
 	is_empty:        bool,
+	// Retained from the load so the daemon can re-parse and re-rewrite a
+	// single file of this package after a dependency edit: the resolved
+	// package path (nested-declaration seed), the package-wide import
+	// aliases and the per-file alias tables, and the name sets the package's
+	// files were lowered with. Owned by the context (moved from the load).
+	path:            string,
+	aliases:         map[string]int,
+	file_aliases:    []map[string]int,
+	defined_names:   map[string]bool,
+	type_names:      map[string]bool,
+	value_names:     map[string]bool,
 }
 
 Rewriting_Context :: struct {
@@ -870,6 +885,7 @@ capture_loaded_packages :: proc(ctx: ^Load_Context) {
 			for &pf in pkg.pending {
 				if pf.loc != nil {
 					append_fast(&lp.files, strings.clone(pf.loc.path, context.allocator))
+					append_fast(&lp.file_included, pf.included)
 				}
 			}
 			if len(pkg.files) > 0 && pkg.files[0] != nil {
@@ -927,57 +943,46 @@ capture_loaded_packages :: proc(ctx: ^Load_Context) {
 }
 
 @(private)
-clone_string_map :: proc(src: map[string]string) -> map[string]string {
-	out := make(map[string]string)
-	for k, v in src {
-		out[strings.clone(k, context.allocator)] = strings.clone(v, context.allocator)
-	}
-	return out
-}
-
-@(private)
-clone_bool_map :: proc(src: map[string]bool) -> map[string]bool {
-	out := make(map[string]bool)
-	for k, v in src {
-		out[strings.clone(k, context.allocator)] = v
-	}
-	return out
-}
-
-@(private)
 capture_rewriting_context :: proc(ctx: ^Load_Context, out: ^Rewriting_Context) {
 	if len(ctx.packages) == 0 {
 		return
 	}
-	main_pkg := &ctx.packages[0]
-	out.aliases = make(map[string]int)
-	src_aliases := aliases_for_file(ctx, 0, 0)
-	for alias, target in src_aliases {
-		out.aliases[strings.clone(alias, context.allocator)] = target
-	}
+	out.aliases = aliases_for_file(ctx, 0, 0)
 	out.packages = make([]Rewrite_Package, len(ctx.packages))
-	// Capture main package symbol table and all directly imported targets.
-	main_rp := Rewrite_Package{
-		symbols = clone_string_map(main_pkg.symbols),
-		private_symbols = clone_string_map(main_pkg.private_symbols),
-		scoped_names = clone_bool_map(main_pkg.scoped_names),
-		is_empty = target_is_empty(main_pkg),
-	}
-	out.packages[0] = main_rp
-	for _, target in src_aliases {
-		if target < 0 || target >= len(ctx.packages) {
+	// Move every package's rewrite tables into the context instead of
+	// cloning a subset: the incremental daemon re-rewrites arbitrary
+	// imported files after a dependency edit, which needs any package's
+	// symbols, aliases and lowering name sets. When deferred bodies kept the
+	// load context alive (lazy_retained) it still owns the tables and the
+	// context only borrows them; otherwise the load context is about to be
+	// destroyed and ownership moves here. The tables' strings stay owned by
+	// the flattened program (mangled names) or by the tables themselves.
+	for i in 0 ..< len(ctx.packages) {
+		pkg := &ctx.packages[i]
+		out.packages[i] = Rewrite_Package{
+			symbols         = pkg.symbols,
+			private_symbols = pkg.private_symbols,
+			scoped_names    = pkg.scoped_names,
+			is_empty        = target_is_empty(pkg),
+			path            = pkg.path,
+			aliases         = pkg.aliases,
+			file_aliases    = pkg.file_aliases,
+			defined_names   = pkg.defined_names,
+			type_names      = pkg.type_names,
+			value_names     = pkg.value_names,
+		}
+		if ctx.lazy_retained {
 			continue
 		}
-		if out.packages[target].symbols != nil {
-			continue
-		}
-		tp := &ctx.packages[target]
-		out.packages[target] = Rewrite_Package{
-			symbols = clone_string_map(tp.symbols),
-			private_symbols = clone_string_map(tp.private_symbols),
-			scoped_names = clone_bool_map(tp.scoped_names),
-			is_empty = target_is_empty(tp),
-		}
+		pkg.symbols = nil
+		pkg.private_symbols = nil
+		pkg.scoped_names = nil
+		pkg.path = ""
+		pkg.aliases = nil
+		pkg.file_aliases = nil
+		pkg.defined_names = nil
+		pkg.type_names = nil
+		pkg.value_names = nil
 	}
 }
 
@@ -3856,8 +3861,8 @@ incremental_rewrite_expr :: proc(ctx: ^Load_Context, e: ^ast.Expr, loc: ^File_Lo
 }
 
 @(private)
-incremental_mangle_file :: proc(ctx: ^Load_Context, f: ^ast.File) {
-	pkg := &ctx.packages[0]
+incremental_mangle_file :: proc(ctx: ^Load_Context, f: ^ast.File, pkg_index: int, file_index: int) {
+	pkg := &ctx.packages[pkg_index]
 	lookup_decl :: proc(pkg2: ^Package, name: string, privacy: ast.Privacy, fi2: int) -> (string, bool) {
 		switch privacy {
 		case .File:
@@ -3869,40 +3874,40 @@ incremental_mangle_file :: proc(ctx: ^Load_Context, f: ^ast.File) {
 		return pkg2.symbols[name]
 	}
 	for &pd in f.procs {
-		if mangled, ok := lookup_decl(pkg, pd.name, pd.privacy, 0); ok { pd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, pd.name, pd.privacy, file_index); ok { pd.name = mangled }
 	}
 	for &pgd in f.proc_groups {
-		if mangled, ok := lookup_decl(pkg, pgd.name, pgd.privacy, 0); ok { pgd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, pgd.name, pgd.privacy, file_index); ok { pgd.name = mangled }
 		for &member in pgd.members {
-			if mangled, ok := package_symbol_lookup(ctx, 0, member); ok { member = mangled }
+			if mangled, ok := package_symbol_lookup(ctx, pkg_index, member); ok { member = mangled }
 		}
 	}
 	for &cd in f.consts {
-		if mangled, ok := lookup_decl(pkg, cd.name, cd.privacy, 0); ok { cd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, cd.name, cd.privacy, file_index); ok { cd.name = mangled }
 	}
 	for &gd in f.globals {
-		if mangled, ok := lookup_decl(pkg, gd.name, gd.privacy, 0); ok { gd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, gd.name, gd.privacy, file_index); ok { gd.name = mangled }
 	}
 	for &sd in f.structs {
-		if mangled, ok := lookup_decl(pkg, sd.name, sd.privacy, 0); ok { sd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, sd.name, sd.privacy, file_index); ok { sd.name = mangled }
 	}
 	for &ed in f.enums {
-		if mangled, ok := lookup_decl(pkg, ed.name, ed.privacy, 0); ok { ed.name = mangled }
+		if mangled, ok := lookup_decl(pkg, ed.name, ed.privacy, file_index); ok { ed.name = mangled }
 	}
 	for &dd in f.distincts {
-		if mangled, ok := lookup_decl(pkg, dd.name, dd.privacy, 0); ok { dd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, dd.name, dd.privacy, file_index); ok { dd.name = mangled }
 	}
 	for &ptd in f.proc_types {
-		if mangled, ok := lookup_decl(pkg, ptd.name, ptd.privacy, 0); ok { ptd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, ptd.name, ptd.privacy, file_index); ok { ptd.name = mangled }
 	}
 	for &ud in f.unions {
-		if mangled, ok := lookup_decl(pkg, ud.name, ud.privacy, 0); ok { ud.name = mangled }
+		if mangled, ok := lookup_decl(pkg, ud.name, ud.privacy, file_index); ok { ud.name = mangled }
 	}
 	for &bd in f.bit_sets {
-		if mangled, ok := lookup_decl(pkg, bd.name, bd.privacy, 0); ok { bd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, bd.name, bd.privacy, file_index); ok { bd.name = mangled }
 	}
 	for &sd in f.simd_types {
-		if mangled, ok := lookup_decl(pkg, sd.name, sd.privacy, 0); ok { sd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, sd.name, sd.privacy, file_index); ok { sd.name = mangled }
 	}
 }
 
@@ -3918,19 +3923,21 @@ rewrite_incremental_file :: proc(rc: ^Rewriting_Context, f: ^ast.File, file_path
 	tmp_ctx.incremental_rc = rc
 	defer type_seen_destroy(&tmp_ctx.types_seen)
 	tmp_ctx.packages = make([dynamic]Package, len(rc.packages))
+	defer delete(tmp_ctx.packages)
 	for rp, i in rc.packages {
 		pkg := &tmp_ctx.packages[i]
 		pkg.symbols = rp.symbols
 		pkg.private_symbols = rp.private_symbols
 		pkg.scoped_names = rp.scoped_names
 		pkg.path = "/base/builtin" if rp.is_empty else "/pkg"
+		pkg.aliases = rp.aliases
+		pkg.file_aliases = rp.file_aliases
 		if !rp.is_empty {
 			pkg.files = make([dynamic]^ast.File, 1)
 		}
-		if i == 0 {
-			pkg.aliases = rc.aliases
-		}
 	}
+	// The file occupies its real index so per-file alias tables resolve.
+	tmp_ctx.packages[0].files[0] = f
 	tmp_ctx.rewrite_file_idx = 0
 	loc := new(File_Loc)
 	loc.path = file_path
@@ -4017,8 +4024,101 @@ rewrite_incremental_file :: proc(rc: ^Rewriting_Context, f: ^ast.File, file_path
 	for &sd in f.simd_types {
 		rewrite_type(&tmp_ctx, 0, sd.type_expr, loc)
 	}
-	incremental_mangle_file(&tmp_ctx, f)
+	incremental_mangle_file(&tmp_ctx, f, 0, 0)
 	return tmp_ctx.ok
+}
+
+// Rewrites a re-parsed imported source file after a dependency edit, using the
+// package tables retained in the daemon's rewriting context. The file must be
+// the one the original load had at (pkg_index, file_index): per-file import
+// aliases and file-private scoped names are resolved by that index, and the
+// declaration names are mangled exactly like the load did.
+rewrite_incremental_dep_file :: proc(rc: ^Rewriting_Context, f: ^ast.File, pkg_index, file_index: int, file_path, text: string, diags: ^diag.List) -> bool {
+	if rc == nil || f == nil || len(rc.packages) == 0 || pkg_index < 0 || pkg_index >= len(rc.packages) {
+		return false
+	}
+	tmp_ctx: Load_Context
+	tmp_ctx.diags = diags
+	tmp_ctx.ok = true
+	tmp_ctx.incremental_rc = rc
+	defer type_seen_destroy(&tmp_ctx.types_seen)
+	tmp_ctx.packages = make([dynamic]Package, len(rc.packages))
+	defer {
+		for &p in tmp_ctx.packages {
+			delete(p.files)
+		}
+		delete(tmp_ctx.packages)
+	}
+	for rp, i in rc.packages {
+		pkg := &tmp_ctx.packages[i]
+		pkg.symbols = rp.symbols
+		pkg.private_symbols = rp.private_symbols
+		pkg.scoped_names = rp.scoped_names
+		pkg.path = "/base/builtin" if rp.is_empty else rp.path
+		pkg.aliases = rp.aliases
+		pkg.file_aliases = rp.file_aliases
+		if !rp.is_empty {
+			pkg.files = make([dynamic]^ast.File, 1)
+		}
+	}
+	tmp_pkg := &tmp_ctx.packages[pkg_index]
+	delete(tmp_pkg.files)
+	tmp_pkg.files = make([dynamic]^ast.File, file_index + 1)
+	tmp_pkg.files[file_index] = f
+	tmp_ctx.rewrite_file_idx = file_index
+	loc := new(File_Loc)
+	loc.path = strings.clone(file_path, context.allocator)
+	loc.text = text
+	defer {
+		delete(loc.path)
+		delete(loc.line_starts)
+		free(loc)
+	}
+	rewrite_file(&tmp_ctx, pkg_index, f, loc)
+	if len(tmp_ctx.missing_member_positions) > 0 {
+		// A qualified member that did not resolve: the flattened program's
+		// missing-member list cannot be updated for an imported file, so the
+		// caller must fall back.
+		delete(tmp_ctx.missing_member_positions)
+		return false
+	}
+	incremental_mangle_file(&tmp_ctx, f, pkg_index, file_index)
+	return tmp_ctx.ok
+}
+
+// reparse_incremental_file parses one source file on its own exactly like the
+// package loader does (same lexer/parser and lowering seed), for the daemon's
+// dependency-edit path. The caller owns the returned AST; its string data
+// points into `text`, which must outlive it.
+reparse_incremental_file :: proc(path, text: string, defined_names, type_names, value_names: map[string]bool, nested_seed: int, diags: ^diag.List) -> (f: ^ast.File, ok: bool) {
+	src: source.File
+	source.file_init(&src, path, text)
+	tokens := lexer2.lex_all(&src, diags)
+	if len(diags.items) > 0 {
+		delete(tokens)
+		return nil, false
+	}
+	p2file := new(parser2.File)
+	p2ok: bool
+	p2file^, p2ok = parser2.parse_official(&src, tokens, diags, false)
+	delete(tokens)
+	if !p2ok {
+		parser2.destroy_file(p2file)
+		free(p2file)
+		return nil, false
+	}
+	f, ok = parser2.lower_file(p2file, &src, diags, defined_names, nested_seed, type_names, value_names, nil)
+	parser2.destroy_file(p2file)
+	free(p2file)
+	delete(src.line_starts)
+	src.line_starts = nil
+	return f, ok && f != nil && len(diags.items) == 0
+}
+
+// file_nested_seed is the lowering seed of one package file: declarations of
+// different files must never share nested-declaration identities.
+file_nested_seed :: proc(pkg_path: string, file_index: int) -> int {
+	return nested_seed_for_path(pkg_path, file_index)
 }
 
 Rewrite_Task :: struct {
