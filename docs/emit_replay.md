@@ -400,17 +400,20 @@ trap without the guard); after it the value equals a full build's. Unit
 regressions: `test_pkg_record_ti_needs_round_trip` and
 `test_pruned_reach_type_info_needs`.
 
-Remaining coverage gap: a folded procedure (identical-code folding) has no
-record of its own - its bytes belong to the representative - so a pruned
-attempt that reaches one aborts and retries. On this machine the bst/hello
-attempts stop there (and at specializations the store never captured:
-`print_utf32` with a bound the full build does not instantiate,
-`errno_unwrap2`, `copy_slice` folded onto `copy_from_string`), so a fully
-replayed bst/hello binary could not be produced here; the retried builds are
-byte-identical to plain builds. A warm shared store (seeded by the compiler's
-own build) let the minimized case complete, but bst/hello still stop at
-specializations no full build of the program stores (they exist only in pruned
-runs), so they remain coverage gaps of the store rather than of the warm-up.
+Folded procedures are covered (format v10 alias records): a procedure merged
+by identical-code folding stores an alias naming its representative, and a
+pruned attempt maps it onto the representative's placement when that placement
+is reachable and known and the folded procedure's address is not observable
+(`docs/package_emit_cache.md` S5.1). Anything unproven aborts and retries.
+
+Remaining coverage gap: specializations that exist only in pruned runs (a
+bound no full build of the program instantiates) are never captured, because a
+pruned attempt is read-only for the store. Whether such a specialization is
+even a distinct code body is usually a consequence of the folded-alias case
+above (`print_utf32$N`, `errno_unwrap2$N`, `copy_from_string$N` all turned out
+to be folded specializations of a stored representative); a genuine
+pruned-only instantiation would need the store to accept records from a pruned
+run or the interface payload to pre-seed them.
 
 Corpus differential: the 53 official suites, merged and mirrored like S11,
 built with pruning after a comment-only edit, compared with an independent

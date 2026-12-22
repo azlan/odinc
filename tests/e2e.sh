@@ -21130,6 +21130,104 @@ EOF
 	fi
 done
 
+# A procedure merged by identical-code folding has no text of its own: only the
+# representative's record exists. A pruned attempt that reaches the folded one
+# must map it onto the representative's placement (the exact outcome a full
+# build's fold produces) instead of aborting. Invariant: a cache hit never
+# changes output - the alias is only accepted when the representative is
+# reachable and placed and the folded procedure's address is not observable;
+# anything unproven aborts the attempt and the build retries from source.
+FA_DIR="$TMP/fold_alias"
+FA_CACHE="$TMP/fold_alias_cache"
+mkdir -p "$FA_DIR/dep"
+fa_build() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$FA_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_CACHE=all,-session_persist ODINC_DEBUG_PKG_EMIT=1 "$ODIN_BIN" "$@"
+}
+cat > "$FA_DIR/dep/dep.odin" <<'EOF'
+package dep
+
+Holder :: struct { v: int }
+
+value :: proc() -> int { return 7 }
+make_holder :: proc(x: int) -> Holder { return Holder{x} }
+
+// Identical bodies: the fold merges one onto the other.
+same_a :: proc(x: int) -> int { return x * 3 + 1 }
+same_b :: proc(x: int) -> int { return x * 3 + 1 }
+
+id :: proc(x: $T) -> T { return x }
+EOF
+cat > "$FA_DIR/main.odin" <<'EOF'
+package main
+import "dep"
+
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+}
+
+main :: proc() -> int {
+	puts("fold_alias")
+	return dep.value() + dep.make_holder(3).v + dep.same_a(2) + dep.same_b(3) + dep.id(9)
+}
+EOF
+if fa_build build "$FA_DIR/main.odin" -o "$FA_DIR/prog" >/dev/null 2>&1 &&
+   ep_run_exit "$FA_DIR/prog" 36; then
+	sed -i 's/dep.id(9)/dep.id(10)/' "$FA_DIR/main.odin"
+	if fa_build build -show-timings "$FA_DIR/main.odin" -o "$FA_DIR/prog" 2>"$TMP/fa.err" &&
+	   ep_run_exit "$FA_DIR/prog" 37 &&
+	   grep -q " as an alias of " "$TMP/fa.err" &&
+	   ! grep -q "emission replay miss" "$TMP/fa.err"; then
+		echo "ok   build_iface_folded_alias_replays"
+		pass=$((pass + 1))
+	else
+		echo "FAIL build_iface_folded_alias_replays: expected an alias replay without a retry" >&2
+		cat "$TMP/fa.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL build_iface_folded_alias_replays: initial build failed" >&2
+	fail=$((fail + 1))
+fi
+
+# The alias is a claim about the fold decision, and the fold never merges a
+# procedure whose address is observable. An edit that makes the folded
+# procedure address-taken (here a procedure value in main) must therefore
+# refuse the alias after emission and retry from source - never silently give
+# it the representative's address. Invariant: a cache hit never changes output.
+if fa_build build "$FA_DIR/main.odin" -o "$FA_DIR/prog" >/dev/null 2>&1; then
+	cat > "$FA_DIR/main.odin" <<'EOF'
+package main
+import "dep"
+
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+}
+
+main :: proc() -> int {
+	puts("fold_alias_addr")
+	fp := dep.same_b
+	return int(uintptr(rawptr(fp)) & 0) +
+		dep.value() + dep.make_holder(3).v + dep.same_a(2) + dep.same_b(3) + dep.id(10)
+}
+EOF
+	if fa_build build -show-timings "$FA_DIR/main.odin" -o "$FA_DIR/prog" 2>"$TMP/fa_addr.err" &&
+	   ep_run_exit "$FA_DIR/prog" 37 &&
+	   grep -q "is address-observable" "$TMP/fa_addr.err" &&
+	   grep -q "emission replay miss" "$TMP/fa_addr.err"; then
+		echo "ok   build_iface_folded_alias_refuses_address_taken"
+		pass=$((pass + 1))
+	else
+		echo "FAIL build_iface_folded_alias_refuses_address_taken: expected the alias to be refused" >&2
+		cat "$TMP/fa_addr.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL build_iface_folded_alias_refuses_address_taken: initial build failed" >&2
+	fail=$((fail + 1))
+fi
+
 # A stored package interface carries the declarations its storing run reached,
 # not the package's whole surface. A call to a name the pruned package declares
 # but the payload did not carry must be detected as an incomplete interface and

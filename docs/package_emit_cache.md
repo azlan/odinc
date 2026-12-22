@@ -25,13 +25,15 @@ One blob per package, holding one self-contained record per emitted procedure:
 
 ```
 header   magic[8] "ODINXPK1"
-         u16 version = 9
+         u16 version = 10
          u16 flags
          u64 key.a, u64 key.b            // per-package content key
          u64 tls_fp                     // thread-local layout fingerprint
          u32 record_count
 record   string name                    // canonical identity (see S3)
          string inst_key                // canonical instantiation key (specializations)
+         string alias_of                // folded procedures: representative identity
+         u8 alias_inst                  // whether alias_of is an instantiation key
          i64 text_start                 // module text offset at capture
          u8 uses_tls                    // procedure computed a TLS address
          u32 text_len, text bytes
@@ -205,6 +207,32 @@ The record stores them as canonical type keys; replay marks each needed before
 the dense type table is laid out, and a key that does not resolve in the
 current program aborts a strict (pruned-package) attempt instead of dropping
 the blob. A needed type without a portable key refuses the record at capture.
+
+### 5.1 Folded procedures
+
+Identical-code folding (`src/backend/x64/fold.odin`) gives several procedures
+one representative and removes the duplicates' text, so a folded procedure has
+no bytes of its own and used to have no record at all: a pruned attempt that
+reached one aborted. Its record is now an *alias* (`alias_of` names the
+representative by canonical name or instantiation key, `alias_inst` selects
+which; all content sections are empty).
+
+Replay accepts an alias only in a pruned attempt (a build promising byte
+identity emits the procedure normally and lets its own fold decide), and maps
+the procedure onto the representative's placement instead of appending text -
+exactly the offset the fold would leave. Before that mapping is accepted,
+after every procedure is emitted:
+
+- the representative must be reachable and placed (`offsets > 0`), following
+  alias chains to the final representative;
+- the folded procedure must not be address-observable (exported, a procedure
+  value, a `@(rodata)` procedure address, or a relative-call owner): the fold
+  never merges such a procedure, and the alias would change its address.
+
+Any failure aborts the attempt (retry from source). The record is keyed by the
+folded procedure's portable identity, so a changed representative (different
+package content) or a changed specialization bound is simply a different key -
+the stale alias cannot match.
 
 Helper references are only *validated* at replay, never materialized there:
 a normal build creates the shared hashers, map info and map cells in
