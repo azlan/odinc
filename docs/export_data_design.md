@@ -1509,3 +1509,26 @@ OLS binary is byte-identical to an unpruned build and runs.
 
 
 
+
+### Constant aliases resolve before group scoring (fifth round)
+
+The `strings.compare` class: in a pruned run the call `strings.compare(a, b)`
+(a constant alias to `runtime.string_cmp`) was scored against a same-named
+procedure group first, and `bytes.compare([]u8, []u8)` won through an
+argument conversion before the constant hook could run - the checker then
+reported `string` vs `[]u8`. A constant alias is a declaration, not a guess,
+so it is now resolved (and marked `generic_resolved`) before the group
+seeding and scoring. The oracle rejects the implicit `string` -> `[]u8`
+conversion for a variable, which is why the full run cannot be taking the
+bytes overload either.
+
+OLS probe: 35 -> 29 attempt diagnostics. Timings (5 rounds, fresh
+processes): OLS 656.5 ms vs 659.4 ms medians, bst 60.1 ms vs 93.2 ms. The
+pruned+retry OLS binary is byte-identical to the cache-enabled unpruned
+reference (`sha256 818747c3...`) and runs. `sema` 57/57, `types` 21/21,
+`x64` 136/136, `export_diff` OK, full `tests/e2e.sh` 1480 ok / 0 FAIL.
+
+Remaining 29: 9 `constant '' has no value` cascades, 6 `argument has type
+proc, expected Fd/Errno` (a local in an os body gets a procedure type), 5
+ambiguous selectors, 4 template aliases (`stable_sort_by`, `to_dynamic` -
+targets are templates, not procedures), and 5 single shape records.

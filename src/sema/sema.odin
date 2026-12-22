@@ -35585,27 +35585,27 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 		if callee_index >= 0 && c.program.procs[callee_index].is_stub {
 			callee_index = -1
 		}
-		if group_members != nil && len(group_members) > 0 && callee_index < 0 && group_members[0] >= 0 {
-			// An explicit constant alias to a procedure (`compare ::
-			// runtime.string_cmp`) is more authoritative than the first-member
-			// guess: resolve it below instead of seeding a same-named group
-			// member.
-			alias_named := false
-			if c.const_env != nil && c.program.types.iface_const_aliases != nil {
-				if ci_an := find_const(c.const_env, e.name); ci_an >= 0 {
-					if _, is_al := const_alias_target(&c.program.types, c.const_env.entries[ci_an].decl.name); is_al {
-						alias_named = true
+		// An explicit constant alias to a procedure (`compare ::
+		// runtime.string_cmp`) is authoritative: resolve it before the group
+		// scoring below can select a same-named member through a conversion.
+		if !generic_resolved && c.const_env != nil && c.program.types.iface_const_aliases != nil {
+			if ci_al := find_const(c.const_env, e.name); ci_al >= 0 {
+				if resolve_const(c.const_env, ci_al) {
+					cv_al := c.const_env.entries[ci_al].value
+					if types.kind_of(&c.program.types, cv_al.type) == .Procedure && cv_al.int_value < u64(len(c.program.procs)) {
+						callee_index = int(cv_al.int_value)
+						generic_resolved = true
 					}
 				}
 			}
+		}
+		if group_members != nil && len(group_members) > 0 && callee_index < 0 && group_members[0] >= 0 {
 			// Prefer a real member: an interface specialization must only win
 			// by exact matching below, never by being first in the group.
-			if !alias_named {
-				for m_seed in group_members {
-					if m_seed >= 0 && !c.program.inst_procs[m_seed] {
-						callee_index = m_seed
-						break
-					}
+			for m_seed in group_members {
+				if m_seed >= 0 && !c.program.inst_procs[m_seed] {
+					callee_index = m_seed
+					break
 				}
 			}
 		}
