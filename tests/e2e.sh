@@ -11,7 +11,10 @@ E2E_RUN_TIMEOUT="${E2E_RUN_TIMEOUT:-60}"
 odinc_bin() { timeout --kill-after=5 "$E2E_CMD_TIMEOUT" "$ODIN_BIN" "$@"; }
 run_bin() { timeout --kill-after=5 "$E2E_RUN_TIMEOUT" "$@"; }
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+# Cache-on cases spawn incremental daemons that outlive their clients (five
+# minutes of idle poll); kill this checkout's at exit so a following run starts
+# from a clean slate instead of inheriting gigabytes of idle daemons.
+trap 'pkill -TERM -f "^$ODIN_BIN" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 # Regular e2e cases do not need persistent cache; incremental tests below
 # opt in explicitly with a temporary cache directory.
 export ODINC_NO_CACHE="${ODINC_NO_CACHE:-1}"
