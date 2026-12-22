@@ -718,7 +718,8 @@ order).
   (source-id grouped per file, as `incremental_capture_dep_files` does), so a
   body edit - nested declarations inside a body included - leaves it
   unchanged, while a signature, constant, import, attribute or file-set change
-  moves it. Positions are not hashed: a length-changing edit still matches.
+  moves it. A file that declares nested procedures is refused (below): their
+  bodies overlap the enclosing one. Positions are not hashed: a length-changing edit still matches.
 - On load, a changed package is re-tokenized once per file. Content-equal files
   are unchanged, code-equal files were edited in comments/whitespace only
   (accepted as before), declaration-equal files were edited in bodies only:
@@ -785,7 +786,8 @@ section 8 (a resumed build re-emits into the previous layout).
   included, keeps the declaration identity and moves exactly the edited body;
   signature, constant and nested-declaration edits behave as designed),
   `driver.test_session_pkg_record_match` (Match/Dirty/Reject verdicts and the
-  per-procedure flags), plus the existing session tests;
+  per-procedure flags), `driver.test_session_body_ranges_nested` (a nested
+  procedure marks its file), plus the existing session tests;
   `sema.test_session_roundtrip`.
 - E2E: `session_dependency_body_edit_resumes` (a dependency body edit resumes
   from the saved entry, re-checks without a `sema` line, and the binary is
