@@ -283,6 +283,14 @@ compiler_fingerprint :: proc() -> packages.Fingerprint {
 		packages.fingerprint_add_string(&fp, "no-bounds-check")
 		packages.fingerprint_add_u64(&fp, 1)
 	}
+	// -no-rpath changes only the linked image (the DT_RUNPATH entry), not the
+	// emitted code, so without it in the identity a cache hit - the whole
+	// program image cache or a daemon spawned by a build without the flag -
+	// could serve a binary that still has the default RUNPATH.
+	if no_rpath {
+		packages.fingerprint_add_string(&fp, "no-rpath")
+		packages.fingerprint_add_u64(&fp, 1)
+	}
 	return fp
 }
 
