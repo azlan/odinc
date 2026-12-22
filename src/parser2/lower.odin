@@ -729,7 +729,10 @@ lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_name
 		append(&l.globals, ng2)
 	}
 
-	if l.helper.has_caller_loc {
+	// Only a #caller_location with a named procedure argument can match a
+	// procedure, so the fixup walk over every body only runs when one was
+	// lowered. It rewrites names in place, so it does not change what exists.
+	if l.helper.has_caller_loc_arg {
 		for &pr_fx in l.procs {
 			for bs_fx in pr_fx.body {
 				fixup_location_stmt(bs_fx, src, l.procs[:])

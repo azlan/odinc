@@ -1118,7 +1118,6 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 		e.int_value = u64(line if n.text == "line" else col)
 	case "caller_location", "location", "branch_location":
 		e.kind = .Caller_Location
-		l.helper.has_caller_loc = true
 		line, col := lower_line_position(l, n.begin)
 		cl := new_call_loc_node(l)
 		cl.file = l.src.path
@@ -1131,6 +1130,11 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 		cl.proc_name = arg_name if arg_name != "" else l.cur_proc_name
 		e.name = cl.proc_name
 		e.pkg = arg_name
+		if arg_name != "" {
+			// Only a named target needs the fixup walk at the end of the file
+			// (fixup_location_expr matches it against the procedure list).
+			l.helper.has_caller_loc_arg = true
+		}
 		if n.text == "branch_location" {
 			// The branch that runs the defer is only known at emission; keep
 			// the file's line table so the emitter can resolve its line.

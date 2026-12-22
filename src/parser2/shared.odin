@@ -39,7 +39,10 @@ Helper :: struct {
 	// Original -> hoisted name for nested procedure declarations, so a
 	// nested procedure group's members can name the hoisted procedures.
 	nested_proc_names: map[string]string,
-	has_caller_loc: bool,
+	// A `#caller_location(...)`-style expression with an explicit procedure
+	// argument was lowered: only those need the post-lowering location fixup
+	// walk (see fixup_location_expr).
+	has_caller_loc_arg: bool,
 }
 
 // Shared_Token is the minimal token shape the moved helpers need: they only
