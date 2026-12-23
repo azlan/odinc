@@ -235,6 +235,10 @@ Module_Builder :: struct {
 	// Set when a patched reference targets an unplaced procedure: the
 	// emitted module is invalid and must not be used.
 	unplaced_ref: bool,
+	// Non-nil while this builder is a worker's private emission shard: the
+	// shared-state writers then reject the procedure instead of writing
+	// memory another shard also uses (see parallel_emit.odin).
+	shard: ^Shard_State,
 	// Set when an asm operand could not be encoded (the reason was already
 	// reported to stderr): the emitted module is invalid.
 	asm_error: bool,
@@ -4552,6 +4556,21 @@ emit_bounds_fail_index_stub :: proc(p: ^Proc_Builder) {
 rodata_string :: proc(m: ^Module_Builder, bytes: []u8) -> int {
 	if v, ok := m.rodata_strings[string(bytes)]; ok {
 		return v.off
+	}
+	if m.shard != nil {
+		// A shard never writes shared state: the miss appends to its private
+		// rodata at a base-tagged offset and records the request. Phase B
+		// resolves it against the shared intern map (materializing the string
+		// there if it is new) and re-points every reference (see
+		// parallel_emit.odin).
+		off := SHARD_BASE + len(m.rodata)
+		for b in bytes {
+			append(&m.rodata, b)
+		}
+		append(&m.rodata, 0)
+		append(&m.rodata, 0)
+		append(&m.shard.requests, Shard_Request{local_off = off, len = len(bytes)})
+		return off
 	}
 	off := len(m.rodata)
 	for b in bytes {
@@ -29165,56 +29184,21 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		m.dbg_entry_bytes = len(m.e.code) - entry_start
 	}
 
-	for i in 0 ..< proc_count {
-		if !m.reachable[i] {
-			continue
-		}
-		// A cached package procedure is spliced back byte for byte; its
-		// fixups are re-based by the text delta (see pkg_emit_cache.odin).
-		if pkg_cache != nil && pkg_emit_try_replay(m, offsets, i, capture, pkg_cache) {
-			continue
-		}
-		// A pruned package has no checked body here: emitting it normally
-		// would silently produce an empty procedure. Abort instead; the
-		// driver retries the whole build from source.
-		// A procedure materialized from an interface has no checked body:
-		// emitting it normally would silently produce a stub. This is checked
-		// on the procedure itself, not on package classification, so a pruned
-		// or partially pruned program cannot miss it.
-		pd_ab := &m.program.procs[i]
-		// A procedure with no checked body must replay, whatever else it is:
-		// base:runtime procedures are all marked builtin wrappers, and many
-		// of them have real bodies, so the wrapper exemption would let a
-		// refused replay emit an empty stub. Foreign stubs lower from the
-		// signature alone and stub declarations have no body by definition.
-		needs_store := pd_ab.from_interface && !pd_ab.is_foreign && !pd_ab.is_stub
-		if pkg_cache != nil && ((pkg_cache.require_replay != nil && i < len(pkg_cache.require_replay) && pkg_cache.require_replay[i]) || needs_store) {
-			pkg_cache.aborted = true
-			pkg_cache.abort_name = pd_ab.name
+	// The procedure loop: the two-phase parallel path when it applies (its
+	// serial phase is the reference loop, see parallel_emit.odin), the
+	// reference loop itself otherwise.
+	if parallel_emit_eligible(m, capture, pkg_cache) {
+		if !emit_procs_parallel(m, offsets, capture, pkg_cache) {
 			return
 		}
-		dbg_start := len(m.e.code)
-		if capture != nil {
-			plens := emit_lens(m)
-			tls_before := m.tls_refs
-			tls_lo := len(m.tls_used)
-			pstart, pend := emit_one_proc(m, offsets, i)
-			capture.proc_ranges[i] = emit_range(pstart, pend, plens, emit_lens(m))
-			capture.proc_tls[i] = m.tls_refs != tls_before
-			if capture.proc_tls_globals != nil {
-				capture.proc_tls_globals[i] = Span{lo = tls_lo, hi = len(m.tls_used)}
+	} else {
+		for i in 0 ..< proc_count {
+			if !m.reachable[i] {
+				continue
 			}
-		} else {
-			emit_one_proc(m, offsets, i)
-		}
-		if m.dbg_sizes {
-			append(&m.dbg_proc_sizes, Dbg_Proc_Size{name = program.procs[i].name, bytes = len(m.e.code) - dbg_start, start = dbg_start, index = i})
-		}
-		if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
-			// Every emitted procedure, direct ones included. Offsets are
-			// module offsets: the linker prints the text's virtual address
-			// under the same environment variable.
-			fmt.eprintfln("emit: %s @%d", program.procs[i].name, offsets[i])
+			if !emit_proc_serial(m, offsets, i, capture, pkg_cache) {
+				return
+			}
 		}
 	}
 	m.proc_text_end = len(m.e.code)
