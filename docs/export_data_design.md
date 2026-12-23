@@ -1925,3 +1925,64 @@ procedure or type changes the emitted image) is not yet pinpointed; the
 reproduction is also sensitive to compiler rebuilds because the emission store
 is keyed by the compiler fingerprint. Until the pruned check reproduces the
 full check for every procedure it re-checks, the marker must stay.
+
+### Type identity is the byte-identity blocker (seventeenth round)
+
+The sixteenth round narrowed the divergence to a presence delta between a
+pruned and a full checked program, but not which delta changed the emitted
+image. The bisect is now automated in `tools/pruned_diff.sh`: it builds one
+single-file source twice from one cache (the first build populates the
+interface store; a copy of the source under a second main path is the pruned
+build), dumps the canonical program (`ODINC_DEBUG_DUMP_PROGRAM` on the build
+path), the `.data` global layout and the type-info closure
+(`ODINC_DEBUG_EMIT_DUMP`), and diffs them. `ODINC_DEBUG_PRUNE_NO_RETRY=1`
+(`--force`) lets the pruned attempt complete so the raw program can be
+compared; without it the incomplete marker retries and the binaries stay
+identical.
+
+Repro (the `emit_replay_partial_with_helpers` source: a `map[string]int`, one
+helper, `core:fmt`). With `--force` the binaries differ (420064 vs 427408
+bytes) and the program delta is exactly the documented one:
+`-5 proc` (`math/bits.div_u32/div_u64/div_uint`,
+`unicode/utf16.rune_count_in_slice/rune_count_in_string`), `-161 type` (the
+array/bit-set/pointer instantiations those bodies create) and `+7 type`
+materialized from interfaces (4 anonymous enums, 3 map-cell structs).
+
+The bisect result: the **needed type-info closure is identical by canonical
+key** (152 keys in both runs), so none of the missing procedures or types is
+itself needed for emission - forcing the missing calls into the source does
+not change the shift classes below. What differs is their identity: **59 of
+the 152 needed types carry a different type id** in discrete blocks (`+35`,
+`+291` x6, `+501`, `+531` x4, `+532` x6, `+989` x41; 93 unchanged). The
+largest block is `base:runtime`'s `Type_Info` family (`Type_Info` and its
+union variants, `Map_Info`, pointers into them), materialized from runtime's
+interface payload 989 ids earlier than a full declaration walk creates it.
+`Type_Info.id` embeds that process-local id
+(`put_field_u64(m, off, ti_struct, "id", u64(tid))`) and the runtime type
+table is probed *by id*, so **every presence delta anywhere in the type
+table shifts ids and changes the image bytes** - even a net-zero delta would
+not help. Per-procedure content hashes are equally process-local (the
+sixteenth round). Byte identity between a pruned and a full check therefore
+needs canonical type ids, not one more payload record; the incomplete marker
+stays as the only sound way to keep a build's emission equal to a full
+check.
+
+Two emission dependencies on check order were made canonical on the way
+(both keep the runtime contract):
+
+- `.data`/`.rodata` global layout is name-sorted, like the TLS template
+  already was (`module_emit.odin`, `emit_module_full`). The set of globals is
+  identical between the runs (224), but creation order is not; the layout
+  diff drops to 0 rows (it was nonzero - every global shifted - before).
+- The type-info pointer table is sized by the needed closure (max needed
+  id + 1) instead of the whole type table. The runtime probe
+  (`__type_info_of`) hashes modulo the table length and walks linearly, and
+  every slot is filled (needed blob or the invalid entry), so any length
+  covering every needed id works; the length stored in the `type_table`
+  global is the same value. This removes the count of unrelated types from
+  the image, and two runs of the same program dump byte-identical type-info
+  data.
+
+Still open: rodata string interning differs between the runs (string bytes
+1873 vs 5042 in the repro) as another order-dependent term, and the id
+assignment itself.
