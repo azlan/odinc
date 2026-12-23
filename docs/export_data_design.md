@@ -2045,3 +2045,47 @@ full check interleaves declarations; the `.text` layout follows program order)
 and the 5-procedure presence delta of the incomplete interface
 (`math/bits.div_*`, `unicode/utf16.rune_count_*`). Both are visible in the
 round-17 dump and are separate from the id work.
+
+### Canonical program order (nineteenth round)
+
+Procedure emission order is now canonical at the program level, not just at
+the emitter: `checked.program_reorder_procs` sorts `program.procs` by the same
+portable identity the program dump uses (a specialization's canonical
+instantiation key, its name otherwise) at the end of `check_impl`, and remaps
+every procedure index the program stores - `Expr.callee` (through each
+procedure's expression ownership list), `Procedure.deferred_proc`, asm call
+targets, `Global_Init.target` for procedure values, `global_init_procs`
+(sorted afterwards), the `inst_keys`/`inst_templates`/`inst_procs`/
+`default_values` maps and the per-name strtab indexes (rebuilt from the
+reordered list). The session state kept outside the program is remapped with
+the returned permutation: specialization `proc_index`es, procedure group
+members and the `proc_index_of_apd` array.
+
+Two supporting decisions:
+
+- Capture instantiation keys in every build (`capture_insts` always on in the
+  build path), not only when the interface cache is enabled. Without it a
+  plain build sorted specializations by their process-local `$N` serial while
+  a cached build sorted by the canonical key, and the two layouts differed
+  (the `build_iface_refused_replay_never_emits_stub` probe/plain mismatch).
+- A package-emission alias record is accepted only when this program would
+  fold the same way: the target must come earlier in the canonical order (the
+  fold's representative is the lowest index of its class) and the two
+  procedures' checked content, name aside, must hash equally
+  (`proc_content_hash(p, include_name = false)`).
+
+The earlier round's remaining binary difference is gone:
+`tools/pruned_diff.sh --force` now reports `binary: IDENTICAL` (0 of 148
+type-info keys shifted), with the same 5-procedure presence delta in the
+program dump - those procedures are not emitted, so they do not affect the
+image. The seven emit-replay/session e2e cases that an emission-only order
+change broke now pass.
+
+The canonical order also exposed a latent helper-emission bug that the old
+order happened to avoid: `ensure_type_hasher` materialized a component hasher
+from the middle of its own body (complex/quaternion), appending the nested
+helper's text inside the outer helper's span. The nested helper overwrote the
+outer's frame slots, so the hasher for `quaternion64` jumped through a zero
+pointer (`intrinsics.type_hasher_proc(quaternion64)`). The component hasher is
+now materialized before the body is emitted, and the hasher oracle corpus
+matches the reference line for line.

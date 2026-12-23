@@ -18703,6 +18703,28 @@ main :: proc() {
 	ds := Distinct_Str("distinct!");  show("distinct-string", &ds)
 }'
 
+# Nested hasher helpers must be materialized before the outer helper starts
+# emitting: ensuring them from the middle of the body appended their text
+# inside the outer helper's span, the nested prologue overwrote the outer's
+# frame slots, and quaternion64's hasher jumped through a zero pointer.
+build_and_run_output hasher_nested_component 0 $'quaternion64          |0|25bda3004b46a6f3
+complex128-negzero    |0|307784ab7ac30f6f' 'package main
+
+import "core:fmt"
+import "base:intrinsics"
+
+show :: proc(name: string, ptr: ^$T) {
+	h := intrinsics.type_hasher_proc(T)
+	fmt.printf("%-22s|%d|%016x\n", name, 0, u64(h(rawptr(ptr), 0)))
+}
+
+main :: proc() {
+	q := quaternion64(quaternion(imag = f16(2), jmag = f16(3), kmag = f16(4), real = f16(1)))
+	show("quaternion64", &q)
+	c := complex128(complex(1.5, -0.0))
+	show("complex128-negzero", &c)
+}'
+
 # A #load without an explicit type may not be the operand of cast/transmute:
 # the file would be read as the target type, so the reference requires the
 # type on the #load itself.

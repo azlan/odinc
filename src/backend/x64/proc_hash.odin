@@ -196,9 +196,13 @@ hs_asm_maps :: proc(h: ^Hasher, maps: []checked.Asm_Map) {
 }
 
 // proc_content_hash returns the identity of one checked procedure's content.
-proc_content_hash :: proc(p: ^checked.Procedure) -> Proc_Hash {
+// include_name=false omits the procedure's own name, so two procedures that
+// would emit the same code (the identical-code fold criterion) hash equally.
+proc_content_hash :: proc(p: ^checked.Procedure, include_name := true) -> Proc_Hash {
 	h := hs_init()
-	hs_str(&h, p.name)
+	if include_name {
+		hs_str(&h, p.name)
+	}
 	hs_u64(&h, u64(p.deferred_kind))
 	hs_str(&h, p.deferred_name)
 	hs_int(&h, p.deferred_proc)

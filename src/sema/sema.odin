@@ -49557,6 +49557,9 @@ append_global_init_targets :: proc(program: ^checked.Program, pending: ^[dynamic
 		} else if gidx := find_global(program, p.target); gidx >= 0 {
 			g.inits[p.init].target = gidx
 		} else {
+			if _, dbg := os.lookup_env("ODINC_DEBUG_SKIPPABLE", context.allocator); dbg {
+				fmt.eprintfln("incomplete: global init target %q of global %q not materialized", p.target, program.globals[p.global].name)
+			}
 			ok = false
 		}
 	}
@@ -54216,7 +54219,44 @@ types.add_alias(&program.types, cd.name, tid)
 		checked.destroy_program(&program)
 		return {}, false
 	}
+	// Canonical procedure order (checked.program_reorder_procs): a pruned
+	// check materializes procedures from interface payloads in package order
+	// while a full check creates them in declaration order, and the emitted
+	// layout follows program order. The permutation also remaps the session
+	// state kept outside the program.
+	proc_perm := checked.program_reorder_procs(&program)
+	if len(proc_perm) > 0 {
+		// Rebuild the name indexes over the new order.
+		strtab.destroy(&program.proc_first_by_name)
+		strtab.destroy(&program.proc_count_by_name)
+		strtab.destroy(&program.proc_base_index)
+		strtab.destroy(&program.proc_declared_index)
+		program.proc_declared_indexed = 0
+		for &p_ro, i_ro in program.procs {
+			register_proc_index(&program, p_ro.name, i_ro)
+		}
+	}
 	if session_out != nil {
+		for &inst_ro in instantiations {
+			if inst_ro.proc_index >= 0 && inst_ro.proc_index < len(proc_perm) {
+				inst_ro.proc_index = proc_perm[inst_ro.proc_index]
+			}
+		}
+		for &grp_ro in proc_groups {
+			for &mem_ro in grp_ro.members {
+				if mem_ro >= 0 && mem_ro < len(proc_perm) {
+					mem_ro = proc_perm[mem_ro]
+				}
+			}
+		}
+		for &apd_ro in proc_index_of_apd {
+			if apd_ro >= 0 && apd_ro < len(proc_perm) {
+				apd_ro = proc_perm[apd_ro]
+			}
+		}
+		if const_env.scope_proc_index > 0 && const_env.scope_proc_index <= len(proc_perm) {
+			const_env.scope_proc_index = proc_perm[const_env.scope_proc_index - 1] + 1
+		}
 		session_out.program = program
 		session_out.file = file
 		session_out.const_env = const_env

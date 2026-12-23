@@ -3,6 +3,7 @@ package checked
 import "../ast"
 import "../strtab"
 import "../types"
+import "core:slice"
 
 // Procedure-local checked tree. This is the last representation before machine
 // code; it exists only for one procedure at a time and is discarded after emission.
@@ -644,4 +645,143 @@ destroy_program :: proc(program: ^Program) {
 	}
 	types.table_destroy(&program.types)
 	program^ = Program{}
+}
+
+// Proc_Order_Entry is one procedure's sort key for the canonical program
+// order: its portable instantiation key (when it has one), its name as the
+// tie-break, and the program index it currently occupies.
+Proc_Order_Entry :: struct {
+	key:   string,
+	name:  string,
+	index: int,
+}
+
+@(private)
+proc_order_less :: proc(a, b: Proc_Order_Entry) -> bool {
+	if a.key != b.key {
+		return a.key < b.key
+	}
+	if a.name != b.name {
+		return a.name < b.name
+	}
+	return a.index < b.index
+}
+
+// program_reorder_procs puts the procedure list into canonical identity order
+// (the portable instantiation key when the procedure is a specialization, its
+// name otherwise) and remaps every procedure index the program stores: call
+// targets in checked expressions, deferred procedures, asm call targets, the
+// global-init procedure list (sorted after the remap) and the per-procedure
+// maps. A pruned check materializes its procedure list from interface payloads
+// in package order while a full check creates it in declaration order; the
+// emitter's layout follows the program order, so the two must agree.
+//
+// Returns the permutation old index -> new index. The caller remaps state it
+// keeps outside the program (name indexes, session arrays) with it.
+program_reorder_procs :: proc(program: ^Program) -> []int {
+	n := len(program.procs)
+	perm := make([]int, n) // old -> new
+	if n == 0 {
+		return perm
+	}
+	entries := make([]Proc_Order_Entry, n)
+	defer delete(entries)
+	for &p, i in program.procs {
+		key := ""
+		if k, ok := program.inst_keys[i]; ok {
+			key = k
+		}
+		entries[i] = Proc_Order_Entry{key = key, name = p.name, index = i}
+	}
+	slice.sort_by(entries, proc_order_less)
+	for e, new_index in entries {
+		perm[e.index] = new_index
+	}
+	// Reorder the procedure array itself (in place: the dynamic array keeps
+	// its storage).
+	tmp := make([]Procedure, n)
+	defer delete(tmp)
+	for old in 0 ..< n {
+		tmp[perm[old]] = program.procs[old]
+	}
+	for i in 0 ..< n {
+		program.procs[i] = tmp[i]
+	}
+	// Remap the references.
+	for &p in program.procs {
+		if p.deferred_proc >= 0 && p.deferred_proc < n {
+			p.deferred_proc = perm[p.deferred_proc]
+		}
+		for &at in p.asm_call_targets {
+			if at.proc_index >= 0 && at.proc_index < n {
+				at.proc_index = perm[at.proc_index]
+			}
+		}
+		// The ownership list holds every expression of the procedure.
+		for ex in p.exprs {
+			if ex.callee >= 0 && ex.callee < n {
+				ex.callee = perm[ex.callee]
+			}
+		}
+	}
+	// Global runtime-init descriptors: the target is a procedure index for
+	// Procedure values and a global index for pointers/slices (globals are
+	// not reordered).
+	for &g in program.globals {
+		for &init in g.inits {
+			if init.kind == .Proc_Value && init.target >= 0 && init.target < n {
+				init.target = perm[init.target]
+			}
+		}
+	}
+	for &gip in program.global_init_procs {
+		if gip >= 0 && gip < n {
+			gip = perm[gip]
+		}
+	}
+	// The entry stub calls them in list order: canonical afterwards.
+	for a in 1 ..< len(program.global_init_procs) {
+		v := program.global_init_procs[a]
+		b := a
+		for b > 0 && program.global_init_procs[b - 1] > v {
+			program.global_init_procs[b] = program.global_init_procs[b - 1]
+			b -= 1
+		}
+		program.global_init_procs[b] = v
+	}
+	// Per-procedure maps: rebuild with remapped keys (values are kept, and
+	// with them their ownership).
+	if program.inst_keys != nil {
+		nm := make(map[int]string, len(program.inst_keys))
+		for k, v in program.inst_keys {
+			nm[perm[k] if k >= 0 && k < n else k] = v
+		}
+		delete(program.inst_keys)
+		program.inst_keys = nm
+	}
+	if program.inst_templates != nil {
+		nm := make(map[int]string, len(program.inst_templates))
+		for k, v in program.inst_templates {
+			nm[perm[k] if k >= 0 && k < n else k] = v
+		}
+		delete(program.inst_templates)
+		program.inst_templates = nm
+	}
+	if program.inst_procs != nil {
+		nm := make(map[int]bool, len(program.inst_procs))
+		for k, v in program.inst_procs {
+			nm[perm[k] if k >= 0 && k < n else k] = v
+		}
+		delete(program.inst_procs)
+		program.inst_procs = nm
+	}
+	if program.default_values != nil {
+		nm := make(map[int][]Default_Value, len(program.default_values))
+		for k, v in program.default_values {
+			nm[perm[k] if k >= 0 && k < n else k] = v
+		}
+		delete(program.default_values)
+		program.default_values = nm
+	}
+	return perm
 }

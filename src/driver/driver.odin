@@ -1936,10 +1936,14 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		// build path has never honored ODINC_DEBUG_FULL_CHECK; that knob
 		// keeps its check-only meaning.)
 		full_entry_package := true
+		// capture_insts is always on: the canonical procedure order sorts by
+		// a specialization's portable instantiation key, and a build that did
+		// not capture it (plain, cache off) would order the same program
+		// differently than a cached build (docs/export_data_design.md M8.199).
 		if cache_on && inc_state != nil {
-			program, checked_ok = sema.check_with_session(ast_file, &diags, true, show_timings, &inc_state.session, pkg_emit_on, iface_ptr, extra_reach, full_entry_package)
+			program, checked_ok = sema.check_with_session(ast_file, &diags, true, show_timings, &inc_state.session, true, iface_ptr, extra_reach, full_entry_package)
 		} else {
-			program, checked_ok = sema.check(ast_file, &diags, true, show_timings, false, nil, nil, iface_ptr, pkg_emit_on, extra_reach, full_entry_package)
+			program, checked_ok = sema.check(ast_file, &diags, true, show_timings, false, nil, nil, iface_ptr, true, extra_reach, full_entry_package)
 		}
 	}
 	if show_timings && !session_warm {

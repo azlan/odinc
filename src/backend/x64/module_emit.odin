@@ -5869,6 +5869,11 @@ ensure_type_hasher :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 			}
 		case .String:
 			hb_off = ensure_hash_bytes_helper(m)
+		case .Complex64, .Complex128, .Quaternion64, .Quaternion128, .Quaternion256:
+			// Materialize the component hasher before this helper starts
+			// emitting: ensuring it from the body would append its text in
+			// the middle of ours.
+			elem_hasher_off = ensure_type_hasher(m, info.elem)
 		case .CString:
 			if info.string_encoding == 1 {
 				hc16_off = ensure_hash_cstr16_helper(m)
@@ -6023,9 +6028,8 @@ ensure_type_hasher :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 				components = 4
 			}
 			comp_size := size / components
-			comp_hasher := ensure_type_hasher(m, info.elem)
 			for i in 0 ..< components {
-				emit_hasher_call(m, comp_hasher, data_slot, seed_slot, i * comp_size)
+				emit_hasher_call(m, elem_hasher_off, data_slot, seed_slot, i * comp_size)
 			}
 			mov_r64_m64(e, .RAX, .RBP, -i32(seed_slot))
 		case:

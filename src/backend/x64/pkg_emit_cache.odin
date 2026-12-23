@@ -1654,6 +1654,23 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 			}
 			return false
 		}
+		// The fold's representative is the lowest procedure index of its
+		// class, and it only merges procedures that emit identical code. The
+		// record was written by another program: accept it only when this
+		// program would fold the same way (the checked content, name aside,
+		// is the fold criterion's compile-time proxy).
+		if target > i {
+			if c.debug {
+				fmt.eprintfln("pkg emit: folded alias %q target %q is later in the canonical order", pd.name, m.program.procs[target].name)
+			}
+			return false
+		}
+		if proc_content_hash(&m.program.procs[i], false) != proc_content_hash(&m.program.procs[target], false) {
+			if c.debug {
+				fmt.eprintfln("pkg emit: folded alias %q content differs from %q", pd.name, m.program.procs[target].name)
+			}
+			return false
+		}
 		append(&c.pending_aliases, Pkg_Alias_Pending{proc_index = i, target = target})
 		capture.proc_ranges[i] = Proc_Emit_Range{valid = true, alias = target + 1}
 		c.replayed[i] = true
