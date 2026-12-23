@@ -13353,7 +13353,10 @@ where_expr_trusted :: proc(e: ^ast.Expr, env: ^Const_Env) -> bool {
 
 @(private)
 type_expr_uses_poly :: proc(te: ^ast.Type_Expr, poly_names: []string) -> bool {
-	if te == nil {
+	if te == nil || len(poly_names) == 0 {
+		// Most calls come from non-generic contexts: with no polymorphic
+		// names in scope nothing can match, so skip walking the whole type
+		// expression tree.
 		return false
 	}
 	if te.kind == .Polymorphic {
@@ -34425,8 +34428,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			}
 			return check_indirect_call(c, e, callee_expr, allow_multi)
 		}
-		if scopes_lookup(&c.scopes, e.name) >= 0 {
-			li := scopes_lookup(&c.scopes, e.name)
+		if li := scopes_lookup(&c.scopes, e.name); li >= 0 {
 			callee_expr := new_expr(c)
 			callee_expr.pos = e.pos
 			callee_expr.type = c.procedure.locals[li].type

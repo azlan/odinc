@@ -105,7 +105,7 @@ destroy :: proc(t: ^Str_Table($V)) {
 	t^ = {}
 }
 
-get :: proc(t: ^Str_Table($V), key: string) -> (V, bool) #no_bounds_check {
+get :: #force_inline proc(t: ^Str_Table($V), key: string) -> (V, bool) #no_bounds_check {
 	if len(t.hashes) == 0 {
 		return {}, false
 	}
