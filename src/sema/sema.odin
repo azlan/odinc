@@ -5722,6 +5722,19 @@ const_matrix_from_scalar :: proc(env: ^Const_Env, target_type: types.ID, arg_val
 	return Const_Value{type = target_type, bytes = buf_mx}, true
 }
 
+// The official parser turns a rune literal holding an invalid code point (a
+// UTF-16 surrogate) into Rune_Error, so every read of a char literal's value
+// sees 0xFFFD there.  parser2 keeps the raw escape value in the AST; normalize
+// it here, at each point the value is consumed.
+@(private)
+char_literal_value :: proc(e: ^ast.Expr) -> u64 {
+	v := e.int_value
+	if v >= 0xD800 && v <= 0xDFFF {
+		return 0xFFFD
+	}
+	return v
+}
+
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) #no_bounds_check {
 	const_eval_depth += 1
 	defer {
@@ -5849,7 +5862,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		return const_float_literal(e), true
 
 	case .Char_Literal:
-		return Const_Value{type = types.RUNE, int_value = e.int_value}, true
+		return Const_Value{type = types.RUNE, int_value = char_literal_value(e)}, true
 
 	case .Bool_Literal:
 		return Const_Value{type = types.BOOL, bool_value = e.bool_value}, true
@@ -20439,7 +20452,7 @@ eval_array_len_expr :: proc(e: ^ast.Expr, consts: ^map[string]int) -> (int, bool
 		}
 		return 0, false
 	case .Char_Literal:
-		return int(e.int_value), true
+		return int(char_literal_value(e)), true
 	case .Ident:
 		if consts == nil {
 			return 0, false
@@ -22944,7 +22957,7 @@ eval_array_len_scoped :: proc(c: ^Checker, e: ^ast.Expr) -> (int, bool) {
 	case .Int_Literal:
 		return int(e.int_value), true
 	case .Char_Literal:
-		return int(e.int_value), true
+		return int(char_literal_value(e)), true
 	case .Unary:
 		v, vok := eval_array_len_scoped(c, e.left)
 		if !vok {
@@ -26218,7 +26231,7 @@ cheap_const_u64 :: proc(env: ^Const_Env, e: ^ast.Expr, depth: int) -> (u64, bool
 		}
 		return e.int_value, true
 	case .Char_Literal:
-		return u64(e.int_value), true
+		return char_literal_value(e), true
 	case .Unary:
 		v, vok := cheap_const_u64(env, e.left, depth + 1)
 		if !vok {
@@ -29806,7 +29819,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.kind = .Int_Literal
 		out.type = types.RUNE
 		out.pos = e.pos
-		out.int_value = e.int_value
+		out.int_value = char_literal_value(e)
 		return out
 
 	case .Bool_Literal:
@@ -51291,7 +51304,7 @@ types.add_alias(&program.types, cd.name, tid)
 								} else if ef_reg.value.kind == .Int_Literal {
 								val_reg = i64(ef_reg.value.int_value)
 							} else if ef_reg.value.kind == .Char_Literal {
-								val_reg = i64(ef_reg.value.int_value)
+								val_reg = i64(char_literal_value(ef_reg.value))
 							} else if ef_reg.value.kind == .Unary && ef_reg.value.unary_op == .Neg && ef_reg.value.left != nil && ef_reg.value.left.kind == .Int_Literal {
 								val_reg = -i64(ef_reg.value.left.int_value)
 							} else {
@@ -52199,7 +52212,7 @@ types.add_alias(&program.types, cd.name, tid)
 				lit_val_enum = ef.value.int_value
 				lit_fast_enum = true
 			} else if ef.value != nil && ef.value.kind == .Char_Literal {
-				lit_val_enum = u64(ef.value.int_value)
+				lit_val_enum = char_literal_value(ef.value)
 				lit_fast_enum = true
 			} else if ef.value != nil && ef.value.kind == .Unary && ef.value.unary_op == .Neg && ef.value.left != nil && ef.value.left.kind == .Int_Literal {
 				lit_val_enum = 0 - ef.value.left.int_value

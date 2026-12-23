@@ -7839,6 +7839,33 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A rune literal holding a surrogate is Rune_Error in the official frontend;
+# parser2 keeps the raw escape value, so sema normalizes it where char literal
+# values are consumed (const eval, array lengths, checked lowering).  A runtime
+# conversion such as rune(0xD800) stays untouched.
+RUNE_LITERAL_INVALID=$(cat <<'EOF'
+package main
+main :: proc() -> int {
+	if u32('\uD800') != 0xFFFD { return 1 }
+	if u32('\uDFFF') != 0xFFFD { return 2 }
+	if u32('\uDC00') != 0xFFFD { return 3 }
+	if u32('\x80') != 0x80 { return 4 }
+	C :: '\uD800'
+	if u32(C) != 0xFFFD { return 5 }
+	r := rune(0xD800)
+	if u32(r) != 0xD800 { return 6 }
+	if '\uD800' != '\uDFFF' { return 7 }
+	E :: enum { A = '\uD800' }
+	if u32(E.A) != 0xFFFD { return 8 }
+	Arr :: [int('\uD800') - 0xFFFD]int
+	if len(Arr{}) != 0 { return 9 }
+	return 42
+}
+EOF
+)
+build_and_run rune_literal_invalid_constant 42 "$RUNE_LITERAL_INVALID"
+build_and_run_ssa rune_literal_invalid_constant 42 "$RUNE_LITERAL_INVALID"
+
 build_and_run switch_defer_and_float 42 'package main
 n: int = 0
 bump :: proc() { n += 1 }
