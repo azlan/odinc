@@ -9756,6 +9756,13 @@ const_value_coerce_scalar :: proc(tt: ^types.Table, v: Const_Value, target: type
 		out.type = target
 		return out
 	}
+	if types.is_float(tt, target) && types.is_float(tt, v.type) && v.type != target {
+		// Narrowing/widening between the float kinds: the target's precision
+		// is applied when the bytes are written (an exact rational rounds
+		// once there).
+		out.type = target
+		return out
+	}
 	return v
 }
 
@@ -9799,7 +9806,10 @@ write_const_value_bytes :: proc(tt: ^types.Table, dst: []u8, off: int, v: Const_
 			return true
 		}
 		if k == .F64 {
-			if size == 4 {
+			if size == 2 {
+				// A 2-byte slot (an f16 element) takes the rounded half.
+				write_int_endian(dst, off, 2, u64(types.f64_to_f16_bits(fv_w)), v_end)
+			} else if size == 4 {
 				write_int_endian(dst, off, 4, u64(transmute(u32)f32(fv_w)), v_end)
 			} else {
 				write_int_endian(dst, off, 8, transmute(u64)fv_w, v_end)
