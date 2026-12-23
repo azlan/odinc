@@ -7739,6 +7739,20 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			}
 			return out_acc, true
 		}
+		if ce_cb == "conj" && len(e.args) == 1 {
+			av_cj, av_cj_ok := const_eval_expr(env, e.args[0], false)
+			if !av_cj_ok {
+				return {}, false
+			}
+			out_cj := av_cj
+			out_cj.imag_value = -av_cj.imag_value
+			out_cj.j_value = -av_cj.j_value
+			out_cj.k_value = -av_cj.k_value
+			if av_cj.imag_exact != nil { out_cj.imag_exact = exact_neg(av_cj.imag_exact) }
+			if av_cj.j_exact != nil { out_cj.j_exact = exact_neg(av_cj.j_exact) }
+			if av_cj.k_exact != nil { out_cj.k_exact = exact_neg(av_cj.k_exact) }
+			return out_cj, true
+		}
 		if e.name == "typeid_of" {
 			if len(e.args) != 1 {
 				diag.add(env.diags, e.pos, "'typeid_of' expects exactly 1 argument, got %d", len(e.args))
