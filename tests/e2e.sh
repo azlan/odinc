@@ -6634,6 +6634,20 @@ main :: proc() -> int { return mx.add(mx.BASE, 2) }
 EOF
 run_package_program package_import_alias "$PKG_ALIAS" 42 ""
 
+# Repeated blank imports in one file: `_` binds no name, so several imports of
+# different packages may share it (the oracle accepts this), and each imported
+# package is still loaded.
+PKG_BLANK="$TMP/pkg_blank"
+mkdir -p "$PKG_BLANK"
+cat > "$PKG_BLANK/main.odin" <<'EOF'
+package main
+import _ "core:fmt"
+import _ "core:os"
+import _ "core:fmt"
+main :: proc() -> int { return 0 }
+EOF
+run_package_program package_blank_imports "$PKG_BLANK" 0 ""
+
 # Qualified struct types/literals, globals, constants, and transitive imports.
 PKG_COMPLEX="$TMP/pkg_complex"
 mkdir -p "$PKG_COMPLEX/geo" "$PKG_COMPLEX/base"

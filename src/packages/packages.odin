@@ -2351,7 +2351,11 @@ discover_package :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 				}
 				fam := pkg_d.file_aliases[fi]
 				if existing, exists := fam[alias]; exists {
-					if existing == target_idx {
+					// Blank imports bind no name and may repeat in one file
+					// (the oracle accepts it): every one still loads its package
+					// through discover_import above, and none can be referenced,
+					// so only the first registration is recorded.
+					if existing == target_idx || alias == "_" {
 						continue
 					}
 					add_at_loc(ctx, nil, imp.pos, "duplicate import alias '%s'", alias)
@@ -2413,7 +2417,11 @@ discover_package :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 				}
 				fam := pkg_d.file_aliases[compact_fi]
 				if existing, exists := fam[alias]; exists {
-					if existing == target_idx {
+					// Blank imports bind no name and may repeat in one file
+					// (the oracle accepts it): every one still loads its package
+					// through discover_import above, and none can be referenced,
+					// so only the first registration is recorded.
+					if existing == target_idx || alias == "_" {
 						continue
 					}
 					add_at_loc(ctx, loc, imp.pos, "duplicate import alias '%s'", alias)
