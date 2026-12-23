@@ -250,6 +250,26 @@ def render(m):
     }
 
 
+def render_state(args, m):
+    """Files to write for the current model. --single-file merges the package
+    into one main.odin: the persistent session is disabled for directory
+    entries, so only a file entry exercises the on-disk session resume."""
+    files = render(m)
+    if not args.single_file:
+        return files
+    parts = []
+    for name in ("types.odin", "util.odin", "poly.odin", "main.odin"):
+        lines = files[name].splitlines()
+        if lines and lines[0].startswith("package "):
+            lines = lines[1:]
+        parts.append("\n".join(lines).strip("\n"))
+    return {"main.odin": "package main\n\n" + "\n\n".join(parts) + "\n"}
+
+
+def entry_of(args):
+    return "main.odin" if args.single_file else "."
+
+
 # ---------------------------------------------------------------------------
 # Edits
 # ---------------------------------------------------------------------------
@@ -694,13 +714,15 @@ def run_seed(args, seed, sequence=None, quiet=False):
     seq = sequence if sequence is not None else make_sequence(seed, args.edits)
     rng = random.Random("incr_edit_fuzz-%d" % seed)
     root = os.path.join(args.workdir, "seed%03d" % seed)
-    if sequence is None:
-        shutil.rmtree(root, ignore_errors=True)
+    # A replay trial (minimization) starts from the same clean state as the
+    # original run: a warm cache from a previous trial would change the
+    # history being tested.
+    shutil.rmtree(root, ignore_errors=True)
     os.makedirs(root, exist_ok=True)
     cache = os.path.join(root, "cache")
     m = initial_model()
     written = {}
-    write_files(root, render(m), written)
+    write_files(root, render_state(args, m), written)
     env = base_env(args, cache)
     out = os.path.join(root, "out.bin")
     ref = os.path.join(root, "ref.bin")
@@ -717,10 +739,10 @@ def run_seed(args, seed, sequence=None, quiet=False):
             prev = copy.deepcopy(m) if step > 0 else None
             if step > 0:
                 desc = apply_edit(m, seq[step - 1], rng)
-                write_files(root, render(m), written)
+                write_files(root, render_state(args, m), written)
             else:
                 desc = "seed"
-            d = run(build_cmd(args.compiler, ".", out), env, root, args.timeout)
+            d = run(build_cmd(args.compiler, entry_of(args), out), env, root, args.timeout)
             served, session = classify(d["stderr"])
             ref_cache = os.path.join(refbase, "c%d" % step)
             shutil.rmtree(ref_cache, ignore_errors=True)
@@ -731,7 +753,7 @@ def run_seed(args, seed, sequence=None, quiet=False):
             # reference must not overwrite their side files.
             for name in (getattr(args, "debug_env", "") or "").split(","):
                 renv.pop(name, None)
-            r = run(build_cmd(args.compiler, ".", ref), renv, root, args.timeout)
+            r = run(build_cmd(args.compiler, entry_of(args), ref), renv, root, args.timeout)
             problems = compare_step(args, d, r, out, ref)
             rec = {
                 "step": step, "edit": seq[step - 1] if step else "seed",
@@ -759,13 +781,19 @@ def run_seed(args, seed, sequence=None, quiet=False):
                 finding = {"seed": seed, "step": step, "seq": seq[:step],
                            "edit": seq[step - 1], "desc": desc,
                            "record": rec, "records": records[:],
-                           "src_before": render(prev) if prev is not None else None,
-                           "src_after": render(m)}
+                           "src_before": render_state(args, prev) if prev is not None else None,
+                           "src_after": render_state(args, m)}
                 save_finding(args, finding)
                 if args.fail_fast:
                     break
             if not args.keep:
                 shutil.rmtree(ref_cache, ignore_errors=True)
+            if args.restart_every and step > 0 and step % args.restart_every == 0:
+                # Kill the daemon between requests: the next build is a fresh
+                # process that has to resume the session from disk (or fall
+                # back). The save runs after the reply, so give it a moment.
+                time.sleep(0.3)
+                kill_daemons(cache)
         orc = None
         if args.oracle and (finding is None or not args.fail_fast):
             orc = oracle_classify(args, root, out)
@@ -807,7 +835,7 @@ def save_finding(args, finding):
     with open(os.path.join(d, "repro.json"), "w") as f:
         json.dump({"seed": finding["seed"], "step": finding["step"],
                    "edit": finding["edit"], "desc": finding["desc"],
-                   "sequence": finding["seq"] + [finding["edit"]],
+                   "sequence": finding["seq"],
                    "reproduce": "%s --seeds %d --edits %d" % (
                        os.path.basename(sys.argv[0]), finding["seed"], finding["step"]),
                    "record": finding["record"]}, f, indent=1)
@@ -823,6 +851,9 @@ def diverges(args, seed, seq):
     binary/behavior differs from the fresh-cache reference."""
     rec = run_seed(args, seed, sequence=seq, quiet=True)
     return rec["summary"]["findings"] > 0
+
+
+
 
 
 def minimize(args, seed, seq):
@@ -855,13 +886,13 @@ def check_only(args, seeds):
         shutil.rmtree(root, ignore_errors=True)
         os.makedirs(root)
         written = {}
-        write_files(root, render(m), written)
+        write_files(root, render_state(args, m), written)
         for step in range(len(seq) + 1):
             desc = "seed"
             if step > 0:
                 desc = apply_edit(m, seq[step - 1], rng)
-                write_files(root, render(m), written)
-            c = run([args.compiler, "check", "."], env, root, args.timeout)
+                write_files(root, render_state(args, m), written)
+            c = run([args.compiler, "check", entry_of(args)], env, root, args.timeout)
             if c["rc"] != 0:
                 bad += 1
                 print("seed %d step %d (%s): check failed\n%s" % (seed, step, desc, c["stderr"][-1500:]))
@@ -900,6 +931,13 @@ def main():
                     help="classify the final state against the official compiler")
     ap.add_argument("--oracle-bin", default=None,
                     help="official compiler (default: <odin-root>/odin)")
+    ap.add_argument("--sequence", default=None,
+                    help="comma-separated edit classes to replay (a minimized finding) "
+                         "instead of the seed's generated deck")
+    ap.add_argument("--single-file", action="store_true",
+                    help="merge the generated package into one main.odin (enables session resume)")
+    ap.add_argument("--restart-every", type=int, default=0,
+                    help="kill the daemon every K edits (exercises on-disk session resume)")
     ap.add_argument("--strict", action="store_true",
                     help="fail on same-size layout-only differences too (behavior is verified equal)")
     ap.add_argument("--check-only", action="store_true",
@@ -936,8 +974,9 @@ def main():
 
     results = []
     t0 = time.monotonic()
+    replay = args.sequence.split(",") if args.sequence else None
     for seed in seeds:
-        rec = run_seed(args, seed)
+        rec = run_seed(args, seed, sequence=replay)
         if args.minimize and rec["finding"] is not None:
             seq = rec["finding"]["seq"] + [rec["finding"]["edit"]]
             print("  minimizing %d-edit sequence ..." % len(seq))

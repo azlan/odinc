@@ -98,4 +98,100 @@ finding was recorded.
 
 ## Results
 
-(filled in by the sweep recorded below)
+Sweeps recorded 2026-12-23 with the fixed compiler on branch
+`verify/incr-edit-fuzz` (`--oracle` on, scratch under `/var/tmp`).
+
+### Fixed: a session recheck can newly reach an unchecked procedure
+
+The first sweep found a served build whose binary trapped at runtime
+(SIGILL). Minimized by the fuzzer to three requests:
+
+1. build `main.odin` (`package main`, `import "core:fmt"`);
+2. in ONE edit add `import "core:math/bits"` and use `bits.len(u32(7))`;
+3. the daemon serves the request (`Ok`, ~30-70 ms) but the produced binary
+   dies with SIGILL.
+
+Root cause: `recheck_session_procs` re-checks individual bodies but does not
+drain the reachability queue a full check drains. The import splice registers
+the alias, the re-check of `main` resolves the proc group `bits.len` to
+`len_u32` - whose declaration record exists from the signature pass but whose
+body was never checked because it was never reachable - and the emitter emits
+the trap stub for it. A plain (non-group) call to a newly reached imported
+procedure fails the re-check and falls back, which is why only the group
+member slipped through.
+
+Fix (commit `368156f6`): after re-checking a body, compare its procedure
+references before and after; if a newly referenced procedure has no checked
+body (`len(cp.stmts) == 0`, excluding foreign/stub/builtin-wrapper records),
+refuse to serve and let the client do a full check. The check is conservative:
+an empty checked body also falls back. Entry-package procedures are always
+checked (`full_entry_package`), so recalling an uncalled entry procedure is
+still served.
+
+Regression: e2e `incremental_import_added_reach_matches` (it SIGILLed before
+the fix).
+
+### Documented: same-size layout-only differences
+
+A number of steps produce a binary that differs from the fresh-cache
+reference in bytes but not in size, while both programs produce identical
+output. This is the documented non-canonical layout of a partial emission
+replay (`docs/incremental_plan.md`: "the replay re-emits changed procedures
+into the previous layout"), not an incremental correctness bug:
+
+- it is deterministic: replaying the same seed twice yields the same bytes
+  for both the replayed and the fresh binary;
+- it appears both on daemon-served steps and on fallback steps (where the
+  fresh client process does the replay from the on-disk emission cache), so it
+  is the emission-replay layout, not the daemon;
+- the rodata segment is byte-identical and the produced programs agree on
+  exit code and stdout (the text segment is what moves);
+- a build of the same source with pruning on, pruning off or no cache at all
+  is byte-identical - the divergence only exists when a previous emission
+  entry is replayed.
+
+The harness reports these as `layout` steps and verifies their behavior; they
+are not counted as findings. `--strict` fails them too.
+
+Main sweep (multi-file, default cache, `--oracle`): **50 seeds x 14 edits =
+700 steps, 0 findings, 41 layout-only**, 186 steps daemon-served; the oracle
+matches odinc's behavior at all 50 final states.
+
+### Session-resume sweep
+
+A directory entry disables the persistent session, so the main sweep never
+resumes from disk. `--single-file` merges the same generated program into one
+`main.odin` and `--restart-every K` kills the daemon between requests; the
+next build then resumes the on-disk session (or falls back).
+
+`--seeds 0-9 --edits 14 --single-file --restart-every 3 --oracle`: 140 steps,
+10 session resumes, 19 rejected resumes, 45 daemon-served, 17 layout-only,
+oracle matches for all 10 seeds, and **4 findings in one seed** (all the same
+root cause below).
+
+### Open: replayed type-info needs over-approximate after a removal
+
+Minimized (4 edits, `--sequence when_cond,body_reorder,when_body,when_body`,
+single file, restart every 3): at the last edit the session is resumed from
+disk and the edit removes a `when` group from `main`'s body. The binary is
+528 bytes larger than a fresh build (418960 vs 418432), behavior identical
+(`total 31`).
+
+Root cause: the partial emission replay starts from the cached reach and
+type-info sets (`emit_cache.odin`, `emit_module_replay` seeds
+`m.needed_ti_table` from `cache.needed_ti_keys` and only verifies that changed
+procedures reach nothing NEW). Removing the `when` group drops the only code
+that needed four `bit_set` type-info entries (the `ODINC_DEBUG_EMIT_DUMP` sets
+differ by exactly `b:21`, `b:22`, `b:26`, `b:27`; 149 vs 153 entries), but the
+cached needs are kept and `finish_module` emits their type info. The same
+mechanism is behind the documented layout-only differences; here it changes
+the data section's size. The divergence is deterministic and behavior-neutral,
+but it violates byte identity for resumed/replayed builds.
+
+Proposed fix (not implemented): in the partial replay, recompute the
+canonical needed type-info set over the cached reach set (the walk
+`compute_reachable_procs` already does for a full emit, with the package
+cache) and refuse the replay when it differs from the cached set, letting the
+full emit produce the canonical table.
+
+
