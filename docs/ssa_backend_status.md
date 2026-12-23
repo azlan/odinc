@@ -708,6 +708,134 @@ constant evaluator, while i32/rune fit the wrong fold. Regression:
 
 ## Evidence
 
+## M8.240 (tentative) OLS codegen-quality round under -backend:ssa: immediate ALU/cmp operands
+
+**Summary.** Built, ran and profiled OLS under `-backend:ssa`, ranked the
+SSA-specific wastes in its code, and closed the top one: a constant ALU or
+compare operand was materialized into a register (small values as
+`push imm8; pop reg`) instead of using the x86 immediate forms. The OLS
+test suite executes **3.0% fewer instructions** and the OLS text shrinks
+1.3%; the SSA micro benchmarks get 1.2-1.5x faster. The blit unroll cap
+was re-measured on the real program and on a copy microbench and kept at
+512.
+
+**Baseline** (`ODINC_NO_CACHE=1`, `ODIN_ROOT=/home/yuzer/code/Odin`,
+`-o:speed -no-bounds-check`, OLS at its checkout, `ols version dev`):
+
+| measurement | SSA | direct |
+| --- | --- | --- |
+| OLS exe | 5,285,408 B | 5,580,320 B |
+| OLS text (module dump) | 4,953,152 B | 5,249,402 B |
+| OLS test exe | 7,010,880 B | 7,416,384 B |
+| `ols version` startup | 0.00 s, 6,692 KB RSS | 0.00 s, 7,600 KB RSS |
+| OLS suite | 1115/1115 pass | (segfaults in `action_invert_if_*` tests, pre-existing, not this round) |
+| OLS suite instructions | 344.2-346.3 G (median 344.3 G) | - |
+| hello | 413,584 B | 421,776 B |
+| bst | 454,672 B | 471,056 B |
+
+**Profiling.** `perf record -e cycles:u` on the OLS test binary (fixed
+random seed), symbolized by joining the addresses with an
+`ODINC_DEBUG_SYM_MAP` dump and the `ODINC_DEBUG_SSA` link-layout line
+(module offset 0 at vaddr 0x400f80). Top procedures by sample share:
+
+| procedure | share |
+| --- | --- |
+| `map_cell_index_dynamic` | 9.46% |
+| `map_lookup_dynamic` | 6.80% |
+| `hodgepodge_sorted_at_scale$N` | 6.56% |
+| `map_log2_cap` | 3.50% |
+| `map_kvh_data_dynamic` | 3.40% |
+| `map_probe_distance` | 3.02% |
+| `__odinc_nested_..._track_free` / `copy` | 2.8 / 2.8% |
+| `map_insert_hash_dynamic_with_key` | 2.72% |
+| `tracking_allocator_proc` | 2.30% |
+
+The hottest procedures are core map runtime code whose SSA and direct
+sizes are identical (`map_cell_index_dynamic` 304 vs 308 B,
+`map_lookup_dynamic` 1019 vs 1019, `map_log2_cap` 64 vs 64), so OLS's
+runtime profile says nothing about SSA code quality - the SSA-specific
+waste shows up in the static comparison below and in the micro
+benchmarks.
+
+**Static census** (whole OLS, SSA vs direct, disassembled module text):
+
+| item | SSA | direct |
+| --- | --- | --- |
+| text | 4,887,031 B | 5,249,402 B |
+| `mov` | 565,016 insts / 3.96 MB | 493,053 / 3.45 MB |
+| `movups` | 148,100 / 1.04 MB | 93,430 / 654 KB |
+| `push` + `pop` | 122,379 insts / 857 KB | 268,303 / 1.88 MB |
+| `lea` | 88,166 / 617 KB | 117,178 / 820 KB |
+| register-to-register `mov` | 207,263 | 46,255 |
+| reg-reg `mov` in the 15 instructions before a `call` | 66,485 over 21,496 calls | 5,054 over 20,557 calls |
+
+**Ranked SSA-specific wastes.**
+
+1. *Constant operands materialized instead of immediate forms* (closed
+   here). `add/sub/and/or/xor/imul/cmp` with an `.Imm` second operand went
+   through `enc_load_gp` into RCX: `mov $0x989680,%ecx; cmp %rcx,%rsi`
+   where `cmp $0x989680,%rsi` exists, and `mov $3,%rcx; imul %rcx,%r8`
+   where `imul $3,%rsi,%r8` exists. The direct emitter always used the
+   immediate forms.
+2. *Call-site register shuffles*: 3.1 reg-reg moves per call on average
+   (direct: 0.25). The ABI fixed hints only win when the value's segment
+   covers the hint position and the ABI register is free; values live
+   across the call must be copied. Not addressed: it needs allocator work
+   and a careful measurement setup.
+3. *Loop-carried phi and 2-address copies*: on `pressure_loop`
+   (21 live-across-back-edge values, 14 GP registers) SSA executes 166M
+   against direct's 124M even after fix 1; count = 20 chains x 6 + ~46
+   moves/branches per iteration. Not addressed.
+4. *Aggregate copies*: SSA `movups` is 1.04 MB against direct's 654 KB
+   because blits up to 512 B are unrolled (direct switches to `rep movsb`
+   at 48 B). Re-measured, kept - see below.
+5. *`push imm8; pop reg` constant staging* is shared with the direct
+   emitter and is a deliberate 2-byte size optimization, not SSA-specific.
+
+**Fix: immediate forms for constant ALU and compare operands**
+(`src/backend/x64/ssa_encode.odin`, commit `d40bc423`). When the second
+operand is an exact i32 `.Imm`, the group-1 ALU ops and `cmp` use
+0x83/0x81 (`imul` uses the three-operand `69 /r id`, which also removes
+the copy of the first source into the destination). Measured:
+
+| measurement | before | after |
+| --- | --- | --- |
+| OLS suite instructions | 344.5 G | **333.9 G** (-3.0%) |
+| OLS exe / text | 5,285,408 / 4,953,152 B | **5,215,776 / 4,887,031 B** |
+| OLS test exe | 7,010,880 B | **6,937,152 B** |
+| hello | 413,584 B | **405,392 B** |
+| bst | 454,672 B | **450,576 B** |
+| `call_heavy` instructions (direct 100.0M) | 190.0M | **120.0M** |
+| `pressure_loop` (direct 124.0M) | 209.0M | **166.0M** |
+| `pressure_straight` (direct 100) | 149 | **112** |
+| `fib30` (direct 64.6M) | 82.1M | **71.4M** |
+
+**Measured and rejected: blit unroll cap 128.** Capping the unrolled
+16-byte copy at 128 B (instead of 512) shrinks OLS 5,285,408 -> 5,117,472 B
+(-3.2%) and the test exe 7,010,880 -> 6,838,848 B with the OLS suite
+instructions and cycles unchanged (344.5 G / 375 G either way). But a hot
+copy microbench (`[N]u8` copies in a 1M-iteration loop, 512-byte cap vs
+128) shows the copies the cap would hand to `rep movsb` are much slower:
+256 B 4 -> 11 ns, 512 B 7 -> 13 ns per copy. The unroll is what makes hot
+copies fast, and OLS rarely copies that much, so the documented cap stays.
+
+**Correctness.** `src/ir` 54/54, `src/backend/x64` 146/146, `src/sema`
+64/64 (official Odin compiles the test packages, `ODINC_BIN` is this
+compiler), OLS's own suite under `-backend:ssa` 1115/1115, hello prints
+`hi` on both backends and stays under 500 KB, an LSP smoke session
+(initialize, didOpen, hover, documentSymbol, completion, shutdown)
+against the SSA-built OLS answers every request and exits 0.
+`tools/codegen_fuzz.py` (seeds 1-5, 300 programs, direct vs SSA vs
+oracle): 0 findings. The default e2e suite passes 1590/1590; the
+forced-SSA sweep (`ODINC_BACKEND=ssa ./tests/e2e.sh`) is 1545 ok / 43
+failed, and all 43 are the incremental / daemon / emit-replay / session /
+interface-cache family that the driver gates on the direct backend by
+design (the same triage as M8.104 and M8.234 - the family has grown from
+29 to 43 cases since), with no semantic failure. The incremental cache
+and interface store checks pass, and the only failing unit package is
+`src/backend/llvm` (`test_emit_llvm_scalar_corpus`, a pre-existing
+failure in the paused LLVM backend).
+
 ## M8.234 (tentative) Stack and frame size: the SSA self-build census, near-optimal layout, two stack fixes
 
 **Summary.** Measured every SSA frame of a near-full SSA self build and the
