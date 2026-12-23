@@ -14583,6 +14583,7 @@ resolve_when_nested_value :: proc(c: ^Checker, gname: string, decl: ^ast.Const_D
 		}
 		tt.aliases[gname] = int(tid_g)
 		types.invalidate_nominal_names(tt)
+		types.name_index_set_alias(tt, gname, tid_g)
 		return true
 	}
 	if decl.expr == nil {
@@ -14612,6 +14613,7 @@ resolve_when_nested_value :: proc(c: ^Checker, gname: string, decl: ^ast.Const_D
 			}
 			tt.aliases[gname] = int(types.ID(cv_ig.int_value))
 			types.invalidate_nominal_names(tt)
+			types.name_index_set_alias(tt, gname, types.ID(cv_ig.int_value))
 		}
 		return true
 	}
@@ -14760,6 +14762,7 @@ resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc, mo
 			}
 			tt.aliases[entry_nc.decl.name] = int(tid_nc)
 			types.invalidate_nominal_names(tt)
+			types.name_index_set_alias(tt, entry_nc.decl.name, tid_nc)
 		} else if entry_nc.decl.expr != nil {
 			cv_nc, cv_nc_ok := const_eval_expr(&env_nc, entry_nc.decl.expr, false)
 			if cv_nc_ok {
@@ -14786,6 +14789,7 @@ resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc, mo
 					}
 					tt.aliases[entry_nc.decl.name] = int(types.ID(cv_nc.int_value))
 					types.invalidate_nominal_names(tt)
+					types.name_index_set_alias(tt, entry_nc.decl.name, types.ID(cv_nc.int_value))
 				}
 			}
 		}
@@ -15244,6 +15248,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 				}
 				tt.aliases[sd_ns.name] = int(tid_ns)
 				types.invalidate_nominal_names(tt)
+				types.name_index_set_alias(tt, sd_ns.name, tid_ns)
 			}
 		}
 		for dd_ns in c.nested_distincts {
@@ -15275,6 +15280,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 					}
 					tt.aliases[dd_ns.name] = int(dn_id)
 					types.invalidate_nominal_names(tt)
+					types.name_index_set_alias(tt, dd_ns.name, dn_id)
 				}
 			}
 		}
@@ -15291,6 +15297,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 				}
 				tt.aliases[bd_ns.name] = int(bt_ns)
 				types.invalidate_nominal_names(tt)
+				types.name_index_set_alias(tt, bd_ns.name, bt_ns)
 			}
 		}
 	}
@@ -24115,6 +24122,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 					}
 					tt.aliases[te.name] = int(tid_na)
 					types.invalidate_nominal_names(tt)
+					types.name_index_set_alias(tt, te.name, tid_na)
 					return tid_na, true
 				}
 			}
