@@ -23077,6 +23077,53 @@ else
 	fail=$((fail + 1))
 fi
 
+# 10g. Adding an import and using a procedure it newly makes reachable in the
+# same request: the session recheck does not drain the reachability queue a
+# full check drains, so the daemon must fall back instead of serving a program
+# in which the new callee has no checked body (it was emitted as its trap stub
+# and the binary died with SIGILL).
+cat > "$INC_DIR/import_reach.odin" <<'EOF'
+package main
+
+import "core:fmt"
+
+main :: proc() {
+	fmt.println("x")
+}
+EOF
+if inc_build build "$INC_DIR/import_reach.odin" -o "$INC_DIR/import_reach_prog" >"$TMP/inc10g.out" 2>"$TMP/inc10g.err" &&
+   [[ "$("$INC_DIR/import_reach_prog")" == "x" ]]; then
+	cat > "$INC_DIR/import_reach.odin" <<'EOF'
+package main
+
+import "core:fmt"
+import "core:math/bits"
+
+main :: proc() {
+	fmt.println("x", bits.len(u32(7)))
+}
+EOF
+	if inc_build build -show-timings "$INC_DIR/import_reach.odin" -o "$INC_DIR/import_reach_prog" >"$TMP/inc10g2.out" 2>"$TMP/inc10g2.err" &&
+	   [[ "$("$INC_DIR/import_reach_prog")" == "x 3" ]]; then
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$TMP/inc_reach_ref_cache" ODINC_CACHE=all,-build_iface ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$INC_DIR/import_reach.odin" -o "$INC_DIR/import_reach_ref" >/dev/null 2>&1
+		if cmp -s "$INC_DIR/import_reach_prog" "$INC_DIR/import_reach_ref"; then
+			echo "ok   incremental_import_added_reach_matches"
+			pass=$((pass + 1))
+		else
+			fail_echo "FAIL incremental_import_added_reach_matches: binary differs from fresh-cache reference" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		fail_echo "FAIL incremental_import_added_reach_matches: expected a correct build after the edit" >&2
+		cat "$TMP/inc10g2.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	fail_echo "FAIL incremental_import_added_reach_matches: initial build failed" >&2
+	cat "$TMP/inc10g.err" >&2
+	fail=$((fail + 1))
+fi
+
 # 10. ODINC_NO_CACHE=1 bypasses the manifest and content cache.
 if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog_nocache" >"$TMP/inc10.out" 2>"$TMP/inc10.err" &&
    ! grep -q "timings: cache hit" "$TMP/inc10.err" &&

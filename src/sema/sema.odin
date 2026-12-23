@@ -54610,6 +54610,32 @@ proc_refs_lost :: proc(old, new: Proc_Ref_Set) -> bool {
 	return false
 }
 
+// proc_refs_new_unchecked reports whether `new` references a procedure that
+// `old` did not and whose checked body is empty (never materialized). The
+// session recheck does not drain the reachability queue a full check drains,
+// so such a procedure would be emitted as its trap stub instead of its code.
+// A procedure with an empty checked body (an empty source body, a stub or a
+// foreign declaration) falls back too: the check is conservative on purpose.
+@(private)
+proc_refs_new_unchecked :: proc(s: ^Session, old, new: Proc_Ref_Set) -> bool {
+	for k in new.procs {
+		if old.procs[k] {
+			continue
+		}
+		if k < 0 || k >= len(s.program.procs) {
+			continue
+		}
+		cp := &s.program.procs[k]
+		if cp.is_foreign || cp.is_stub || cp.is_builtin_wrapper {
+			continue
+		}
+		if len(cp.stmts) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // Re-checks the bodies of the listed main-file procedures against an existing
 // session. The AST proc nodes must already have their replacement bodies.
 // Returns false if the change needs a full semantic pass (caller falls back).
@@ -54837,11 +54863,19 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 		{
 			new_refs := proc_refs_collect(&s.program.procs[pi])
 			lost := proc_refs_lost(old_refs, new_refs)
+			unchecked := proc_refs_new_unchecked(s, old_refs, new_refs)
 			proc_refs_destroy(&new_refs)
 			proc_refs_destroy(&old_refs)
 			if lost {
 				if session_io_debug { fmt.eprintfln("recheck fail point 7: reachability may have shrunk") }
 				s.reach_shrank = true
+				return false
+			}
+			if unchecked {
+				// The recheck does not drain the reachability queue: a newly
+				// reached procedure whose body was never checked in this
+				// session would be emitted as its trap stub. Rebuild.
+				if session_io_debug { fmt.eprintfln("recheck fail point 8: newly reached procedure has no checked body") }
 				return false
 			}
 		}
