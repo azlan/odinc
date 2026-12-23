@@ -2348,11 +2348,24 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					}
 					if is_mem {
 						blit(&l.b, addr, v, i64(types.size_of(l.tt, ri.type)))
+						// The named result is fixed at the return statement:
+						// defers may inspect and mutate the local, but the
+						// value that is returned is the one from here (the
+						// direct emitter and the reference snapshots it the
+						// same way, even for a bare `return`).
+						ret_addr := addr
+						if len(l.defers) > 0 {
+							ret_addr = alloca_object(l, ri.type)
+							if l.failed {
+								return
+							}
+							blit(&l.b, ret_addr, addr, i64(types.size_of(l.tt, ri.type)))
+						}
 						emit_defers_above(l, 0, stmt.pos)
 						if l.failed || l.terminated {
 							return
 						}
-						ret(&l.b, addr)
+						ret(&l.b, ret_addr)
 					} else {
 						store(&l.b, addr, v)
 						v = load(&l.b, addr, ri.type)
@@ -2363,11 +2376,23 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 						ret(&l.b, v)
 					}
 				} else {
+					// No named result: the expression's value is what the
+					// return statement produced, even if a defer mutates the
+					// object it was read from -- snapshot memory-class values
+					// before the defers run.
+					ret_addr := v
+					if is_mem && len(l.defers) > 0 {
+						ret_addr = alloca_object(l, ri.type)
+						if l.failed {
+							return
+						}
+						blit(&l.b, ret_addr, v, i64(types.size_of(l.tt, ri.type)))
+					}
 					emit_defers_above(l, 0, stmt.pos)
 					if l.failed || l.terminated {
 						return
 					}
-					ret(&l.b, v)
+					ret(&l.b, ret_addr)
 				}
 			} else {
 				if ri.local < 0 {
@@ -2379,11 +2404,21 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 				if is_mem {
+					ret_addr := addr
+					if len(l.defers) > 0 {
+						// Same rule as above: defers run after the returned
+						// value is fixed.
+						ret_addr = alloca_object(l, ri.type)
+						if l.failed {
+							return
+						}
+						blit(&l.b, ret_addr, addr, i64(types.size_of(l.tt, ri.type)))
+					}
 					emit_defers_above(l, 0, stmt.pos)
 					if l.failed || l.terminated {
 						return
 					}
-					ret(&l.b, addr)
+					ret(&l.b, ret_addr)
 				} else {
 					v := load(&l.b, addr, ri.type)
 					emit_defers_above(l, 0, stmt.pos)

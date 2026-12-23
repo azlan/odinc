@@ -638,6 +638,38 @@ main :: proc() -> int {
 		7,
 	},
 	{
+		// A defer mutating a named aggregate result must not change the value
+		// that is returned: the result is fixed at the return statement. The
+		// same holds for an unnamed result returned from a local the defer
+		// mutates.
+		"defer_aggregate_named_result",
+		`package main
+S :: struct { a: i32, b: i64 }
+f :: proc(x: S) -> (r: S) {
+	r = x
+	defer r.a += 1
+	return
+}
+g :: proc(x: S) -> (r: S) {
+	r = x
+	defer r.a += 1
+	return r
+}
+h :: proc() -> S {
+	x := S{a = 5, b = 6}
+	defer x.a += 1
+	return x
+}
+main :: proc() -> int {
+	m := S{a = 1, b = 2}
+	if f(m) != m { return 1 }
+	if g(m) != m { return 2 }
+	if h() != (S{a = 5, b = 6}) { return 3 }
+	return 0
+}`,
+		0,
+	},
+	{
 		"short_circuit",
 		`package main
 main :: proc() -> int {

@@ -3774,6 +3774,117 @@ main :: proc() -> int {
 	return 6
 }'
 
+# Aggregates passed and returned BY VALUE through the Odin calling convention:
+# mixed integer/SSE structs of 4, 8, 12, 16 and 40 bytes, an all-float struct,
+# a nested struct, a raw union, an f16 + i128 + pointer struct, fixed arrays of
+# structs, distinct types, multiple returns mixing aggregates and scalars, proc
+# values, polymorphic procs and a named result mutated by defer. Every check
+# returns a distinct nonzero code, and the SSA twin runs the same program
+# through -backend:ssa.
+aggregate_abi_by_value_src='package main
+S_mix :: struct { a: i32, b: f32 }
+S_two :: struct { a: i64, b: f64 }
+S_pad :: struct { a: i8, b: i64 }
+S_f4  :: struct { a, b, c, d: f32 }
+S_arr :: struct { v: [3]i16, c: u8 }
+S_big :: struct { a: [5]i64 }
+S_nest :: struct { inner: S_mix, z: f64 }
+U :: struct #raw_union { x: u32, y: [4]u8 }
+S_uni :: struct { u: U, t: i8 }
+S_wide :: struct { w: i128, h: f16, ok: bool, p: ^u32 }
+D :: distinct S_two
+A :: [3]S_mix
+POOL: [4]u32 = {7, 11, 13, 17}
+id_mix :: proc(x: S_mix) -> S_mix { return x }
+mut_mix :: proc(x: S_mix) -> S_mix { y := x; y.a += 5; y.b *= 2; return y }
+pair_two :: proc(a, b: S_two) -> (S_two, S_two) { return b, a }
+mixret :: proc(a: S_mix, n: u64, b: S_pad) -> (u64, S_pad, S_mix, bool) {
+	p := b
+	p.b = p.b + i64(n)
+	return n ~ 0x9e37, p, mut_mix(a), (n & 1) != 0
+}
+def_mix :: proc(x: S_mix) -> (r: S_mix) { r = x; defer r.a += 1; return }
+poly_id :: proc(x: $X) -> X { return x }
+poly_swap :: proc(a: $P, b: $Q) -> (Q, P) { return b, a }
+id_arr :: proc(x: A) -> A { return x }
+id_nest :: proc(x: S_nest) -> S_nest { return x }
+id_wide :: proc(x: S_wide) -> S_wide { return x }
+id_big :: proc(x: S_big) -> S_big { return x }
+id_uni :: proc(x: S_uni) -> S_uni { return x }
+id_D :: proc(x: D) -> D { return x }
+id_f4 :: proc(x: S_f4) -> S_f4 { return x }
+main :: proc() -> int {
+	m := S_mix{a = -7, b = 1.5}
+	if id_mix(m) != m { return 1 }
+	pv := id_mix
+	if pv(m) != m { return 2 }
+	if mut_mix(m) != (S_mix{a = -2, b = 3.0}) { return 3 }
+	t := S_two{a = 0x1122334455667788, b = 2.5}
+	x, y := pair_two(t, S_two{a = -1, b = -0.5})
+	if x != (S_two{a = -1, b = -0.5}) || y != t { return 4 }
+	n, pad, mm, ok := mixret(m, 9, S_pad{a = -3, b = 0x100000002})
+	if n != (9 ~ 0x9e37) || !ok { return 5 }
+	if pad != (S_pad{a = -3, b = 0x100000002 + 9}) { return 6 }
+	if mm != mut_mix(m) { return 7 }
+	if poly_id(m) != m { return 8 }
+	pa, pb := poly_swap(m, t)
+	if pa != t || pb != m { return 9 }
+	// a defer mutates the named result local, never the value that is returned
+	if def_mix(m) != (S_mix{a = m.a, b = m.b}) { return 10 }
+	arr := A{m, mut_mix(m), S_mix{a = 1, b = -0.5}}
+	if id_arr(arr) != arr { return 11 }
+	nst := S_nest{inner = m, z = -0.25}
+	if id_nest(nst) != nst { return 12 }
+	w := S_wide{w = 0x112233445566778899aabbccddeeff00, h = f16(2.5), ok = true, p = &POOL[1]}
+	w2 := id_wide(w)
+	if w2.w != w.w || w2.h != w.h || !w2.ok || w2.p != w.p || w2.p^ != 11 { return 13 }
+	big := S_big{a = [5]i64{1, 2, 3, 4, 5}}
+	if id_big(big) != big { return 14 }
+	uni := S_uni{u = U{y = [4]u8{1, 2, 3, 4}}, t = -1}
+	u2 := id_uni(uni)
+	if u2.u.y != ([4]u8{1, 2, 3, 4}) || u2.t != -1 { return 15 }
+	f4 := S_f4{a = 1.5, b = -2.25, c = 3.75, d = -4.5}
+	if id_f4(f4) != f4 { return 16 }
+	d := D(t)
+	if S_two(id_D(d)) != t { return 17 }
+	if id_mix(S_mix{a = 3, b = -1.5}) != (S_mix{a = 3, b = -1.5}) { return 18 }
+	return 0
+}'
+build_and_run aggregate_abi_by_value 0 "$aggregate_abi_by_value_src"
+build_and_run_ssa aggregate_abi_by_value 0 "$aggregate_abi_by_value_src"
+
+# The named aggregate result is fixed at the return statement: a defer may
+# mutate the local (and the multi-result buffer path syncs it back so defers
+# can read it) but the value that is returned is the one from before the
+# defers. The SSA lowering used to return the post-defer slot for
+# register-class aggregates.
+named_aggregate_result_defer_src='package main
+S :: struct { a: i32, b: i64 }
+f :: proc(x: S) -> (r: S) {
+	r = x
+	defer r.a += 1
+	return
+}
+g :: proc(x: S) -> (r: S) {
+	r = x
+	defer r.a += 1
+	return r
+}
+h :: proc() -> S {
+	x := S{a = 5, b = 6}
+	defer x.a += 1
+	return x
+}
+main :: proc() -> int {
+	m := S{a = 1, b = 2}
+	if f(m) != m { return 1 }
+	if g(m) != m { return 2 }
+	if h() != (S{a = 5, b = 6}) { return 3 }
+	return 4
+}'
+build_and_run named_aggregate_result_defer 4 "$named_aggregate_result_defer_src"
+build_and_run_ssa named_aggregate_result_defer 4 "$named_aggregate_result_defer_src"
+
 build_and_run aggregate_param_two_structures 3 'package main
 P :: struct { x, y: int }
 big :: proc(p: P, q: P) -> int { return p.x + q.y }
