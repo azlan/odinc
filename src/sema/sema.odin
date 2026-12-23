@@ -1092,7 +1092,76 @@ prune_inactive_when_decls :: proc(file: ^ast.File, tt: ^types.Table, enums: ^[dy
 	file.bit_sets = compact(file.bit_sets, &env, &memo, committed_whens)
 	file.simd_types = compact(file.simd_types, &env, &memo, committed_whens)
 	file.foreign_libs = compact(file.foreign_libs, &env, &memo, committed_whens)
+
+	// One active branch per name: a `when`/`else when`/`else` chain is
+	// exclusive, but the flattened tags of an else-when chain can leave more
+	// than one branch active (the plain `else` tag is the negation of the
+	// previous branch condition, not of the whole chain).  The reference
+	// checker takes the first matching branch, so keep only the first active
+	// declaration of a name; an undecided branch is kept only when no branch
+	// of that name is active.
+	file.procs = first_active_per_name(file.procs, &env, &memo, committed_whens)
+	file.globals = first_active_per_name(file.globals, &env, &memo, committed_whens)
+	file.structs = first_active_per_name(file.structs, &env, &memo, committed_whens)
+	file.enums = first_active_per_name(file.enums, &env, &memo, committed_whens)
+	file.distincts = first_active_per_name(file.distincts, &env, &memo, committed_whens)
+	file.proc_types = first_active_per_name(file.proc_types, &env, &memo, committed_whens)
+	file.proc_groups = first_active_per_name(file.proc_groups, &env, &memo, committed_whens)
+	file.unions = first_active_per_name(file.unions, &env, &memo, committed_whens)
+	file.bit_sets = first_active_per_name(file.bit_sets, &env, &memo, committed_whens)
+	file.simd_types = first_active_per_name(file.simd_types, &env, &memo, committed_whens)
 	return when_cycles_ok
+}
+
+// first_active_per_name drops when-tagged declarations that a reference
+// checker would never reach: for every name only the first active branch
+// survives (source order is the reference's first-match order), and an
+// undecided branch survives only when the name has no active branch at all.
+@(private)
+first_active_per_name :: proc(list: []$T, env: ^Const_Env, memo: ^map[^ast.Expr]When_Tag_State, committed: map[^ast.Expr]bool) -> []T {
+	first_active: map[string]int
+	first_unknown: map[string]int
+	defer delete(first_active)
+	defer delete(first_unknown)
+	for i in 0 ..< len(list) {
+		if list[i].when_tag.cond == nil {
+			continue
+		}
+		state := when_tag_state(env, list[i].when_tag, memo, committed)
+		name := list[i].name
+		if state == .Active {
+			if _, ok := first_active[name]; !ok {
+				first_active[name] = i
+			}
+		} else if state == .Unknown_Keep {
+			if _, ok := first_unknown[name]; !ok {
+				first_unknown[name] = i
+			}
+		}
+	}
+	if len(first_active) == 0 && len(first_unknown) == 0 {
+		return list
+	}
+	dst := 0
+	for i in 0 ..< len(list) {
+		if list[i].when_tag.cond != nil {
+			name := list[i].name
+			if idx, ok := first_active[name]; ok {
+				if idx != i {
+					continue
+				}
+			} else if idx, ok := first_unknown[name]; ok {
+				if idx != i {
+					continue
+				}
+			}
+		}
+		if dst != i {
+			list[dst] = list[i]
+		}
+		dst += 1
+	}
+	return list[:dst]
 }
 
 // First active entry with this name, or -1.

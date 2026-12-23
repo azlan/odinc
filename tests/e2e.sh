@@ -27670,6 +27670,35 @@ main :: proc() {
 	if M != 3 { panic("M") }
 }'
 
+# A `when` / `else when` / `else` chain stays exclusive when the parser
+# defers the conditions to sema: the plain `else` tag is the negation of the
+# previous branch, so a taken first branch must still deactivate it (one
+# declaration per name survives, the first active one).
+build_and_run when_else_chain_first_match 0 'package main
+K :: 1
+when K == 1 {
+	S :: struct { a: u8 }
+} else when false {
+	S :: struct { a: u16 }
+} else {
+	S :: struct { a: u32 }
+}
+main :: proc() {
+	if size_of(S) != 1 { panic("S") }
+}'
+build_and_run_ssa when_else_chain_first_match_ssa 0 'package main
+K :: 1
+when K == 1 {
+	S :: struct { a: u8 }
+} else when false {
+	S :: struct { a: u16 }
+} else {
+	S :: struct { a: u32 }
+}
+main :: proc() {
+	if size_of(S) != 1 { panic("S") }
+}'
+
 # min/max/clamp take a selector argument's enum type from a sibling argument.
 build_and_run min_max_clamp_selector_hint 0 'package main
 E :: enum {A, B, C}
