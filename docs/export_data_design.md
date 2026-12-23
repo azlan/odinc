@@ -2122,3 +2122,13 @@ reach expansion marks reachable but that a full build never emits
 are unreachable in the producing build). Both need the record/reach closure
 to be complete or the replay to prove the call cannot happen; until then the
 marker-less retry stays.
+
+The synthetic target's name is content-derived (`__ptr_literal$<hash>` of
+the type key, bytes and descriptor targets - synthetic nested targets by
+content, since their names carry a process-local index), and the importer
+reuses an existing global with that name before materializing a new one. A
+small program reading `core:math/big`'s `INT_ZERO`/`INT_ONE`/`INT_NAN` then
+has the same 244 globals with the same names and sizes in a pruned and a full
+build (before, six names differed); the remaining 1026-byte layout difference
+is five unrelated `__pkg10$so_*` globals reachable only in the full build, a
+reachability gap of its own. Both binaries run with identical output.
