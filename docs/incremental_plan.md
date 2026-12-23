@@ -1019,6 +1019,23 @@ incremental replay), the daemon served 3163 steps and the on-disk session
 resumed 416 builds (776 rejected, the documented fallback). No source change
 came out of this round.
 
+### Round 6 (2026-12-23): structured edit-sequence fuzz
+
+`tools/incr_edit_fuzz.py` (documented in `docs/incr_fuzz.md`) generates a
+seeded multi-file program and a scripted edit sequence (body insert/delete/
+reorder, signature param rename/type/default, const edits, struct field
+add/remove, procedure add/remove, import add/remove/alias, polymorphic and
+when-group edits), rebuilding after every edit through the daemon and
+comparing byte for byte with a fresh-cache build of the same source.
+50 seeds x 14 edits: 0 findings, 41 layout-only, oracle-matching.
+`--single-file --restart-every 3` (session resume from disk) on 10 seeds
+found 4 steps of one behavior-neutral but non-byte-identical replay: cached
+type-info needs survive a removal from a replayed module (+528 bytes,
+documented in `docs/incr_fuzz.md`). The same campaign found a real
+miscompile: an import addition plus a use of a newly reachable proc-group
+member was served with the callee unchecked, so the binary hit its trap stub
+(SIGILL). Fixed in `368156f6` (e2e `incremental_import_added_reach_matches`).
+
 ## M8.236 (tentative) - constant additions: a new top-level constant resumes
 
 Status: implemented for one added top-level constant whose name is new to the

@@ -194,4 +194,14 @@ canonical needed type-info set over the cached reach set (the walk
 cache) and refuse the replay when it differs from the cached set, letting the
 full emit produce the canonical table.
 
+## Test suite
+
+`ODIN_ROOT=$HOME/code/Odin ODINC_NO_CACHE=1 TMPDIR=/var/tmp E2E_JOBS=2
+./tests/run.sh` on this branch: unit tests pass except the pre-existing
+`llvm.test_emit_llvm_scalar_corpus` (the paused LLVM backend), e2e 1621 ok,
+1 failed: the `check_bst_under_150ms` timing gate under load (186 ms in the
+run; standalone best-of-5 after it: 130-150 ms). The new regression
+`incremental_import_added_reach_matches` passes.
+
+
 
