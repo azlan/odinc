@@ -17719,6 +17719,41 @@ main :: proc() -> int {
 build_and_run soa_for_ref_nested_middle_field 42 "$_SOA_FOR_REF_NESTED_MIDDLE_FIELD"
 build_and_run_ssa soa_for_ref_nested_middle_field_ssa 42 "$_SOA_FOR_REF_NESTED_MIDDLE_FIELD"
 
+# A constant lane of an #soa element's array field is its real column element;
+# indexing a gather temp of the whole (multi-leaf) field instead made stores
+# vanish under the direct backend.
+_SOA_SPLIT_LANE_STORE='package main
+
+V :: struct {
+	#soa_split d: [2]i16,
+	q:            i32,
+}
+
+main :: proc() -> int {
+	h: #soa[dynamic]V
+	defer delete(h)
+	append(&h, V{d = {43, 44}}, V{d = {10, 20}})
+	h[0].d[1] = i16(int(h[0].d[1]) - 4)
+	if h[0].d[1] != 40 { return 1 }
+	i := 0
+	h[i].d[0] = i16(int(h[i].d[0]) + 5)
+	if h[0].d[0] != 48 { return 2 }
+	h[1].d[1] = 7
+	if h[1].d[1] != 7 { return 3 }
+	ep := &h[1]
+	ep.d[0] = 3
+	if h[1].d[0] != 3 { return 4 }
+	// a plain array element lane takes the same path
+	q: #soa[dynamic][4]int
+	defer delete(q)
+	append(&q, [4]int{1, 2, 3, 4})
+	q[0][2] = 9
+	if q[0][2] != 9 { return 5 }
+	return 42
+}'
+build_and_run soa_split_lane_store 42 "$_SOA_SPLIT_LANE_STORE"
+build_and_run_ssa soa_split_lane_store_ssa 42 "$_SOA_SPLIT_LANE_STORE"
+
 # Ranging over an element through a '#soa^' pointer (`ep^`): the loop indexes
 # through the pointer, so a `for &v` body writes the element's real columns,
 # and the plain value loop reads them.

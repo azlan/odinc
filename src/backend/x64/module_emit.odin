@@ -6642,10 +6642,22 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_map_index_addr(p, expr)
 			return
 		}
-		if loc_dt, ok_dt := soa_target(p, expr); ok_dt && loc_dt.dyn != nil {
-			// soa[i].field[j] with a runtime j: select the lane's column.
-			if soa_dynamic_lane_addr(p, loc_dt) {
-				return
+		// soa_target drops swizzle lane offsets, so an expression selected
+		// through a swizzle stays with the dedicated swizzle paths below.
+		if !expr_has_swizzle(expr) {
+			if loc_dt, ok_dt := soa_target(p, expr); ok_dt {
+				if loc_dt.dyn != nil {
+					// soa[i].field[j] with a runtime j: select the lane's column.
+					if soa_dynamic_lane_addr(p, loc_dt) {
+						return
+					}
+				} else if emit_soa_single_leaf_addr(p, loc_dt, loc_dt.elem_off, loc_dt.size) {
+					// A constant lane of a (possibly #soa_split) field: address it
+					// in its real column. Without this the enclosing field was
+					// gathered into a temp and the lane indexed there, so a store
+					// never reached the columns.
+					return
+				}
 			}
 		}
 		if types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.left.type)) == .Soa_Pointer {
@@ -7675,15 +7687,18 @@ soa_target :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (loc: Soa_Loc, ok: 
 			if cur.left == nil || cur.right == nil {
 				return {}, false
 			}
-			base_t := cur.left.type
-			if types.kind_of(tt, base_t) == .Pointer {
-				base_t = types.elem_of(tt, base_t)
+			base_t := strip_distinct_mat(tt, cur.left.type)
+			if types.kind_of(tt, base_t) != .Array {
+				// A slice, pointer or '#soa^' pair has an indirection the
+				// static element offset cannot express: leave it to the
+				// ordinary address paths.
+				return {}, false
 			}
 			stride := types.size_of(tt, types.elem_of(tt, base_t))
 			if cur.right.kind == .Int_Literal {
 				off += int(cur.right.int_value) * stride
 			} else {
-				if loc.dyn != nil || types.kind_of(tt, base_t) != .Array {
+				if loc.dyn != nil {
 					return {}, false
 				}
 				loc.dyn = cur.right
@@ -7703,6 +7718,25 @@ soa_target :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (loc: Soa_Loc, ok: 
 		}
 	}
 	return {}, false
+}
+
+// expr_has_swizzle reports whether e's left spine contains a swizzle:
+// soa_target descends through swizzles without adding their lane offsets, so
+// lane-resolved addressing must leave those expressions to the swizzle paths.
+@(private)
+expr_has_swizzle :: proc(e: ^checked.Expr) -> bool {
+	cur := e
+	for cur != nil {
+		#partial switch cur.kind {
+		case .Swizzle:
+			return true
+		case .Field, .Index, .Deref:
+			cur = cur.left
+		case:
+			return false
+		}
+	}
+	return false
 }
 
 // emit_soa_single_leaf_addr addresses [byte_off, byte_off+size) of an SOA
