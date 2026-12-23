@@ -13496,7 +13496,13 @@ typed_temp :: proc(l: ^Lowerer, ty: types.ID) -> Value_ID {
 // lower_map_elem_offset mirrors the direct emitter's packed-cell offset:
 // idx*elem_size + (idx/epc)*padding.
 @(private)
-lower_map_elem_offset :: proc(l: ^Lowerer, idx: Value_ID, elem_size, epc, cell_size: int) -> Value_ID {
+lower_map_elem_offset :: proc(l: ^Lowerer, idx_in: Value_ID, elem_size, epc, cell_size: int) -> Value_ID {
+	// The offset arithmetic is address math in u64; the index arrives with
+	// whatever type the map helper returns (uintptr is its own type).
+	idx := idx_in
+	if t := l.b.fn.values[int(idx)].type; t != types.U64 {
+		idx = convert_value(l, idx, t, types.U64)
+	}
 	if epc <= 1 {
 		return binary(&l.b, .Mul, types.U64, idx, const_int(&l.b, types.U64, u64(cell_size)))
 	}
