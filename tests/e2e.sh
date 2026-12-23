@@ -9114,6 +9114,34 @@ main :: proc() -> int {
 	return 42
 }'
 
+# `#align(N)` sets a struct's alignment exactly, even below the natural
+# alignment of its fields; field offsets still use each field's own alignment.
+build_and_run struct_align_caps 42 'package main
+S2 :: struct #align(2) { q: quaternion128 }
+S3 :: struct #align(1) { x: u32 }
+S4 :: struct { x: u8, s: S2 }
+S5 :: struct #align(8) { a: u8, b: u32 }
+S6 :: struct #align(4) { a: u8, b: u64 }
+main :: proc() -> int {
+	if size_of(S2) != 16 || align_of(S2) != 2 { return 1 }
+	if size_of(S3) != 4 || align_of(S3) != 1 { return 2 }
+	if size_of(S4) != 18 || align_of(S4) != 2 || offset_of(S4, s) != 2 { return 3 }
+	if size_of(S5) != 8 || align_of(S5) != 8 || offset_of(S5, b) != 4 { return 4 }
+	if size_of(S6) != 16 || align_of(S6) != 4 || offset_of(S6, b) != 8 { return 5 }
+	return 42
+}'
+
+build_and_run_ssa struct_align_caps_ssa 42 'package main
+S2 :: struct #align(2) { q: quaternion128 }
+S4 :: struct { x: u8, s: S2 }
+S6 :: struct #align(4) { a: u8, b: u64 }
+main :: proc() -> int {
+	if size_of(S2) != 16 || align_of(S2) != 2 { return 1 }
+	if size_of(S4) != 18 || align_of(S4) != 2 || offset_of(S4, s) != 2 { return 3 }
+	if size_of(S6) != 16 || align_of(S6) != 4 || offset_of(S6, b) != 8 { return 5 }
+	return 42
+}'
+
 build_and_run union_basics 42 'package main
 U :: union { int, string }
 P :: struct { x: int }

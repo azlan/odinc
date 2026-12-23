@@ -18331,7 +18331,9 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 		if min_fa > 0 && min_fa & (min_fa - 1) == 0 && max_align < min_fa {
 			max_align = min_fa
 		}
-		if ov_al := eval_align_expr(env.const_env, sd.align_expr); ov_al > max_align {
+		if ov_al := eval_align_expr(env.const_env, sd.align_expr); ov_al > 0 {
+			// `#align(N)` sets the alignment exactly, even below the natural
+			// field alignment (the reference does the same).
 			max_align = ov_al
 		}
 	}
@@ -18766,7 +18768,10 @@ compute_generic_struct_layout :: proc(tt: ^types.Table, tmpl: ^types.Generic_Str
 	if !tmpl.is_packed && tmpl.min_field_align_val > 0 && tmpl.min_field_align_val & (tmpl.min_field_align_val - 1) == 0 && max_align < tmpl.min_field_align_val {
 		max_align = tmpl.min_field_align_val
 	}
-	if !tmpl.is_packed && tmpl.align_val > max_align {
+	if !tmpl.is_packed && tmpl.align_val > 0 {
+		// `#align(N)` sets the struct's alignment exactly: the reference
+		// honours it even when N is smaller than the natural field alignment
+		// (field offsets still use each field's own alignment).
 		max_align = tmpl.align_val
 	}
 	size := align_up_int(raw_size if tmpl.is_raw_union else offset, max_align)
