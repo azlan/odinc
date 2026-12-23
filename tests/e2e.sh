@@ -9899,6 +9899,91 @@ main :: proc() -> int {
 build_and_run bit_set_one_word_algebra 42 "$BIT_SET_ALGEBRA"
 build_and_run_ssa bit_set_one_word_algebra 42 "$BIT_SET_ALGEBRA"
 
+# `card` lowers through intrinsics.type_bit_set_underlying_type, which for a
+# default-backed set must map the storage size 8/16 to u64/u128: it stopped at
+# u32 and answered u64 for a 128-bit set, so transmuting failed to build.
+BIT_SET_CARD_WIDE='package main
+import "core:fmt"
+B65 :: bit_set[0..<65]
+B128 :: bit_set[0..<128]
+main :: proc() -> int {
+	a: B65 = {0, 63, 64}
+	if card(a) != 3 { return 1 }
+	if card(~a) != 62 { return 2 }
+	b: B128 = {1, 64, 127}
+	if card(b) != 3 { return 3 }
+	if card(~b) != 125 { return 4 }
+	c: bit_set[0..<9] = {8}
+	if card(c) != 1 { return 5 }
+	fmt.println(card(a), card(b))
+	return 42
+}'
+build_and_run bit_set_card_wide 42 "$BIT_SET_CARD_WIDE"
+build_and_run_ssa bit_set_card_wide 42 "$BIT_SET_CARD_WIDE"
+
+# A constant transmute of a 16-byte bit set kept only the low 64-bit word:
+# the constant representation is a (lo, hi) pair and only lo was copied.
+BIT_SET_CONST_TRANSMUTE_WIDE='package main
+import "core:fmt"
+K :: bit_set[0..<65]{32, 51, 64}
+W :: transmute(u128)K
+R :: transmute(bit_set[0..<65])(u128(0x1_0008_0001_0000_0000))
+main :: proc() -> int {
+	if W != (u128(1) << 64) + (u128(1) << 51) + (u128(1) << 32) { return 1 }
+	if R != (bit_set[0..<65]{32, 51, 64}) { return 2 }
+	if u64(W >> 64) != 1 { return 3 }
+	w := W
+	if transmute(bit_set[0..<65])(w) != K { return 4 }
+	fmt.println(u64(W), u64(W >> 64))
+	return 42
+}'
+build_and_run bit_set_const_transmute_wide 42 "$BIT_SET_CONST_TRANSMUTE_WIDE"
+build_and_run_ssa bit_set_const_transmute_wide 42 "$BIT_SET_CONST_TRANSMUTE_WIDE"
+
+# Complementing a 32-bit-backed set clears the bits above the named range.
+# The mask went through `and r64, imm32`, which sign-extends: a 0xffffffff
+# mask was a no-op, so the complement kept ones in the upper half of the
+# register and compared unequal to an equal runtime value.
+BIT_SET_COMPLEMENT_MASK='package main
+import "core:fmt"
+K32 :: bit_set[0..<32]{1, 18}
+main :: proc() -> int {
+	x := ~K32
+	if x != ~K32 { return 1 }
+	if !(x == ~K32) { return 2 }
+	y := ~bit_set[0..<32]{31}
+	if y != (~bit_set[0..<32]{31}) { return 3 }
+	if 31 in y { return 4 }
+	if card(y) != 31 { return 5 }
+	z := ~bit_set[0..<64]{63}
+	if !(z == ~bit_set[0..<64]{63}) { return 6 }
+	fmt.println(u32(transmute(u32)x))
+	return 42
+}'
+build_and_run bit_set_complement_mask 42 "$BIT_SET_COMPLEMENT_MASK"
+build_and_run_ssa bit_set_complement_mask 42 "$BIT_SET_COMPLEMENT_MASK"
+
+# Enum-backed bit sets are offset by the enum's smallest value when the
+# backing type is defaulted, and indexed by the member value when it is
+# written explicitly (the reference forces the lower bound to 0 then).
+BIT_SET_ENUM_OFFSET='package main
+import "core:fmt"
+E :: enum { X = 2, Y = 5 }
+main :: proc() -> int {
+	s: bit_set[E] = {.X, .Y}
+	if transmute(u8)s != 9 { return 1 }
+	if size_of(bit_set[E]) != 1 { return 2 }
+	if card(s) != 2 { return 3 }
+	if .X not_in s { return 4 }
+	t: bit_set[E; u8] = {.X, .Y}
+	if transmute(u8)t != 36 { return 5 }
+	if size_of(t) != 1 { return 6 }
+	fmt.println(s, t)
+	return 42
+}'
+build_and_run bit_set_enum_offset 42 "$BIT_SET_ENUM_OFFSET"
+build_and_run_ssa bit_set_enum_offset 42 "$BIT_SET_ENUM_OFFSET"
+
 # A file-scope constant of a matrix type with an f16 element type wrote only
 # the integral elements: a float literal kept its default f64 type, and the
 # 2-byte slot writer truncated the f64 bit pattern instead of rounding to f16.
