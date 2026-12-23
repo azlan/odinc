@@ -16205,20 +16205,25 @@ emit_soa_append :: proc(p: ^Proc_Builder, expr: ^checked.Expr, reserve_req_temp:
 	cmp_r64_r64(e, .RCX, .RDX)
 	no_grow := new_label(p)
 	emit_jcc(p, .BE, no_grow)
-	// newcap = max(len+count, cap*2, 4) -> R10
-	mov_r64_r64(e, .R10, .RCX)
+	// newcap -> R10, the official runtime's capacity policy (cap is
+	// observable): reserve takes the requested capacity exactly, a single
+	// append is 2*cap + 8, several arguments or a spread 2*cap + max(8, count).
 	mov_r64_r64(e, .RAX, .RDX)
 	add_r64_r64(e, .RAX, .RAX)
-	cmp_r64_r64(e, .R10, .RAX)
-	nc1 := new_label(p)
-	emit_jcc(p, .AE, nc1)
-	mov_r64_r64(e, .R10, .RAX)
-	bind_label(p, nc1)
-	cmp_r64_imm32(e, .R10, 4)
-	nc2 := new_label(p)
-	emit_jcc(p, .AE, nc2)
-	mov_r64_imm64(e, .R10, 4)
-	bind_label(p, nc2)
+	if reserve_req_temp >= 0 {
+		mov_r64_m64(e, .R10, .RBP, -i32(reserve_req_temp))
+	} else if !is_spread && len(expr.args) == 1 {
+		add_r64_imm32(e, .RAX, 8)
+		mov_r64_r64(e, .R10, .RAX)
+	} else {
+		mov_r64_m64(e, .R10, .RBP, -i32(count_temp))
+		cmp_r64_imm32(e, .R10, 8)
+		nc1 := new_label(p)
+		emit_jcc(p, .AE, nc1)
+		mov_r64_imm64(e, .R10, 8)
+		bind_label(p, nc1)
+		add_r64_r64(e, .R10, .RAX)
+	}
 	newcap_temp := alloc_temp(p, 8)
 	mov_m64_r64(e, .RBP, -i32(newcap_temp), .R10)
 	// Allocate new block; free old after copying.
@@ -17128,21 +17133,27 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	cmp_r64_r64(e, .RCX, .RDX)
 	skip_grow := new_label(p)
 	emit_jcc(p, .BE, skip_grow)
+	// The official runtime's capacity policy (cap is observable): a single
+	// append grows to max(2*cap, DEFAULT_DYNAMIC_ARRAY_CAPACITY = 8), several
+	// arguments or a spread to 2*cap + max(8, count).  One step always fits.
 	mov_r64_r64(e, .RAX, .RDX)
 	add_r64_r64(e, .RAX, .RAX)
-	test_r64_r64(e, .RAX, .RAX)
-	have_first := new_label(p)
-	emit_jcc(p, .NE, have_first)
-	mov_r64_imm64(e, .RAX, 4)
-	bind_label(p, have_first)
-	grow_loop := new_label(p)
-	grow_done := new_label(p)
-	bind_label(p, grow_loop)
-	cmp_r64_r64(e, .RAX, .RCX)
-	emit_jcc(p, .AE, grow_done)
-	add_r64_r64(e, .RAX, .RAX)
-	emit_jmp(p, grow_loop)
-	bind_label(p, grow_done)
+	if !is_spread && len(expr.args) == 1 {
+		// One element: max(2*cap, 8).
+		cmp_r64_imm32(e, .RAX, 8)
+		single_ok := new_label(p)
+		emit_jcc(p, .AE, single_ok)
+		mov_r64_imm64(e, .RAX, 8)
+		bind_label(p, single_ok)
+	} else {
+		// Several elements or a spread: 2*cap + max(8, count).
+		cmp_r64_imm32(e, .R8, 8)
+		count_ok := new_label(p)
+		emit_jcc(p, .AE, count_ok)
+		mov_r64_imm64(e, .R8, 8)
+		bind_label(p, count_ok)
+		add_r64_r64(e, .RAX, .R8)
+	}
 	mov_m64_r64(e, .RBP, -i32(newcap_temp), .RAX)
 	alloc_info := get_allocator_backend_info(p)
 	if alloc_info.available {

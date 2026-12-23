@@ -5461,29 +5461,26 @@ lower_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (val
 	entry_end := l.b.current
 	cond_br(&l.b, need_grow, grow_bb, join_bb)
 
+	alloc_bb := create_block(&l.b)
 	switch_block(&l.b, grow_bb)
 	l.terminated = false
-	// Capacity policy (the direct emitter's): double, at least 4, until the
-	// request fits.
-	double := binary(&l.b, .Mul, types.INT, cap0, const_int(&l.b, types.INT, 2))
-	non_zero := icmp(&l.b, .Ne, types.BOOL, double, const_int(&l.b, types.INT, 0))
-	base_cap := select_value(&l.b, types.INT, non_zero, double, const_int(&l.b, types.INT, 4))
-	enough := icmp(&l.b, .Ge, types.BOOL, base_cap, needed)
-	loop_bb := create_block(&l.b)
-	alloc_bb := create_block(&l.b)
-	cond_br(&l.b, enough, alloc_bb, loop_bb)
-	switch_block(&l.b, loop_bb)
-	l.terminated = false
-	cap_phi := phi(&l.b, types.INT, []Value_ID{base_cap, base_cap}, []Block_ID{grow_bb, loop_bb})
-	next_cap := binary(&l.b, .Mul, types.INT, cap_phi, const_int(&l.b, types.INT, 2))
-	still_short := icmp(&l.b, .Lt, types.BOOL, cap_phi, needed)
-	cond_br(&l.b, still_short, loop_bb, alloc_bb)
-	cap_inst := &l.fn.insts[int(l.fn.values[int(cap_phi)].inst)]
-	l.fn.operands[int(cap_inst.args_start) + 1] = next_cap
-	l.fn.phi_preds[int(cap_inst.preds_start) + 1] = loop_bb
+	// The official runtime's capacity policy (cap is observable): a single
+	// append grows to max(2*cap, 8), several arguments or a spread to
+	// 2*cap + max(8, count).  One step always fits.
+	cap2 := binary(&l.b, .Mul, types.INT, cap0, const_int(&l.b, types.INT, 2))
+	count_is_one := !is_spread && count == 1
+	newcap: Value_ID
+	if count_is_one {
+		low := icmp(&l.b, .Lt, types.BOOL, cap2, const_int(&l.b, types.INT, 8))
+		newcap = select_value(&l.b, types.INT, low, const_int(&l.b, types.INT, 8), cap2)
+	} else {
+		cnt_low := icmp(&l.b, .Lt, types.BOOL, count_v, const_int(&l.b, types.INT, 8))
+		cnt8 := select_value(&l.b, types.INT, cnt_low, const_int(&l.b, types.INT, 8), count_v)
+		newcap = binary(&l.b, .Add, types.INT, cap2, cnt8)
+	}
+	br(&l.b, alloc_bb)
 	switch_block(&l.b, alloc_bb)
 	l.terminated = false
-	newcap := phi(&l.b, types.INT, []Value_ID{base_cap, cap_phi}, []Block_ID{grow_bb, loop_bb})
 	size := binary(&l.b, .Mul, types.INT, newcap, const_int(&l.b, types.INT, u64(elem_size)))
 	old_size := binary(&l.b, .Mul, types.INT, cap0, const_int(&l.b, types.INT, u64(elem_size)))
 	// The header's allocator, or the context's (stored back for next time).

@@ -1636,11 +1636,20 @@ lower_soa_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool, res
 	cond_br(&l.b, full, grow_bb, cont_bb)
 	switch_block(&l.b, grow_bb)
 	l.terminated = false
-	newcap := binary(&l.b, .Mul, types.INT, cap0, const_int(&l.b, types.INT, 2))
-	big := icmp(&l.b, .Ugt, types.BOOL, need, newcap)
-	newcap = select_value(&l.b, types.INT, big, need, newcap)
-	small := icmp(&l.b, .Ult, types.BOOL, newcap, const_int(&l.b, types.INT, 4))
-	newcap = select_value(&l.b, types.INT, small, const_int(&l.b, types.INT, 4), newcap)
+	// The official runtime's capacity policy (cap is observable): reserve
+	// takes the requested capacity exactly, a single append is 2*cap + 8,
+	// several arguments or a spread 2*cap + max(8, count).
+	cap2 := binary(&l.b, .Mul, types.INT, cap0, const_int(&l.b, types.INT, 2))
+	newcap: Value_ID
+	if reserve_req != INVALID_VALUE {
+		newcap = reserve_req
+	} else if !is_spread && len(e.args) == 1 {
+		newcap = add(&l.b, types.INT, cap2, const_int(&l.b, types.INT, 8))
+	} else {
+		cnt_low := icmp(&l.b, .Lt, types.BOOL, count, const_int(&l.b, types.INT, 8))
+		cnt8 := select_value(&l.b, types.INT, cnt_low, const_int(&l.b, types.INT, 8), count)
+		newcap = binary(&l.b, .Add, types.INT, cap2, cnt8)
+	}
 	offs_new, total_new := soa_col_offsets(l, soa_id, newcap)
 	defer delete(offs_new)
 	align_v := const_int(&l.b, types.INT, u64(soa_max_align(l, soa_id)))

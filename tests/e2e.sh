@@ -4480,6 +4480,49 @@ main :: proc() -> int {
 	return sum(id(a[1:4])) + 3
 }'
 
+build_and_run_output dyn_array_growth_capacity 0 'a1 8
+b3 12
+b4 12
+c1 20' 'package main
+import "core:fmt"
+main :: proc() {
+	d: [dynamic]int
+	append(&d, 1)
+	fmt.println("a1", cap(d))
+	delete(d)
+	e := make([dynamic]int, 0, 2)
+	append(&e, 1, 2, 3, 4, 5)
+	fmt.println("b3", cap(e))
+	delete(e)
+	e = make([dynamic]int, 0, 2)
+	append(&e, ..[]int{1, 2, 3})
+	fmt.println("b4", cap(e))
+	delete(e)
+	e = make([dynamic]int, 0, 2)
+	resize(&e, 5)
+	resize(&e, 20)
+	fmt.println("c1", cap(e))
+	delete(e)
+}'
+
+build_and_run_ssa dyn_array_growth_capacity_ssa 42 'package main
+main :: proc() -> int {
+	d: [dynamic]int
+	append(&d, 1)
+	if cap(d) != 8 { return 1 }
+	delete(d)
+	e := make([dynamic]int, 0, 2)
+	append(&e, 1, 2, 3, 4, 5)
+	if cap(e) != 12 { return 2 }
+	delete(e)
+	e = make([dynamic]int, 0, 2)
+	append(&e, ..[]int{1, 2, 3})
+	if cap(e) != 12 { return 3 }
+	delete(e)
+	return 42
+}'
+
+
 build_and_run string_param_and_return 5 'package main
 first_len :: proc(s: string) -> int { return len(s) }
 get :: proc() -> string { return "hello" }
