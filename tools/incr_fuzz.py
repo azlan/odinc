@@ -23,9 +23,12 @@ reachable proc added and called in one edit, a still-referenced proc removed
 (an error, then the fix) or uncalled/recalled, entry-spelling switches
 (relative, ./relative, absolute, package directory), test-mode (-build-mode:
 test) builds, daemon restarts (the next build resumes from the on-disk
-session) and a kill -9 of the daemon while a request is in flight. Every edit
-is snapshotted, so a step can undo the previous one and the walk stays well
-formed.
+session), a kill -9 of the daemon while a request is in flight, a request
+racing a daemon that just retired on its memory budget, a constant added and
+used by an edited body in the same request, and an import alias added
+together with a signature edit in one request (the combination must fall
+back). Every edit is snapshotted, so a step can undo the previous one and the
+walk stays well formed.
 
 Usage:
   ODIN_ROOT=/home/yuzer/code/Odin tools/incr_fuzz.py --compiler bin/odinc
@@ -120,6 +123,8 @@ def hello_workload():
             "use_new": 's.println("hello", total)',
         },
         "renames": [[("word", "total", "acc")]],
+        "const_use": ("total := 0", "total := FUZZ_CONST_%d"),
+        "sig_edit": [("add :: proc(a, b: int) -> int {", "add :: proc(a, b: int, c: int = 0) -> int {")],
         "entry_variants": ["hello.odin", "./hello.odin", "{root}/hello.odin", "."],
     }
 
@@ -146,6 +151,8 @@ def bst_workload():
             "use_new": "m.tracking_allocator_init(&track, context.allocator)",
         },
         "renames": [[("word", "track", "talloc")]],
+        "const_use": ("insert(&tree, 5)", "insert(&tree, FUZZ_CONST_%d)"),
+        "sig_edit": [("insert :: proc(tree: ^BST, v: int) {", "insert :: proc(tree: ^BST, v: int, w: int = 0) {")],
         "entry_variants": ["bst.odin", "./bst.odin", "{root}/bst.odin", "."],
     }
 
@@ -181,6 +188,8 @@ def testing_workload():
             "use_new": "tt.expect(t, add(1, 2) == 3)",
         },
         "renames": [[("word", "add", "sum")]],
+        "const_use": ("return a + b", "return a + b + FUZZ_CONST_%d"),
+        "sig_edit": [("add :: proc(a, b: int) -> int {", "add :: proc(a, b: int, c: int = 0) -> int {")],
         "entry_variants": ["lib.odin", "./lib.odin", "{root}/lib.odin", "."],
     }
 
@@ -241,6 +250,9 @@ def ols_workload(ols_root):
              "input := server.make_reader(os_read, cast(rawptr)os.stdin)"),
             ("exact", "run(&reader, &writer)", "run(&input, &writer)"),
         ]],
+        "const_use": ('fmt.println("ols version", VERSION)', 'fmt.println("ols version", VERSION + FUZZ_CONST_%d)'),
+        "sig_edit": [("run :: proc(reader: ^server.Reader, writer: ^server.Writer) {",
+                      "run :: proc(reader: ^server.Reader, writer: ^server.Writer, verbose: bool = false) {")],
         "entry_variants": ["src/main.odin", "./src/main.odin", "{root}/src/main.odin", "src"],
     }
 
@@ -455,6 +467,12 @@ def gen_body(st, w, rng):
 
 
 def gen_const_add(st, w, rng):
+    # Half of the additions also use the constant from an edited body in the
+    # same request (the combined edit below).
+    if w.get("const_use") and rng.random() < 0.5:
+        combined = gen_const_body_add(st, w, rng)
+        if combined is not None:
+            return combined
     st["counter"] += 1
     n = st["counter"]
     k = rng.randint(2, 99)
@@ -597,6 +615,54 @@ def gen_error(st, w, rng):
     old, new = pick(rng, options)
     return {"name": "error", "kind": "error", "ops": [(w["edit_file"], old, new)],
             "pending": ["error_fix"]}
+
+
+def gen_const_body_add(st, w, rng):
+    """Add a constant and use it from an edited body in the same request: the
+    session edit path must apply both halves against one baseline."""
+    use = w.get("const_use")
+    if st["konst"] is not None or not use:
+        return None
+    old, fmt = use
+    anchor = w["proc_anchor"]
+    if not anchor_ok(st, w, old) or not anchor_ok(st, w, anchor):
+        return None
+    st["counter"] += 1
+    n = st["counter"]
+    k = rng.randint(2, 99)
+    return {"name": "const_body_add%d" % n, "kind": "const_body",
+            "ops": [(w["edit_file"], anchor, "FUZZ_CONST_%d :: %d\n\n%s" % (n, k, anchor)),
+                    (w["edit_file"], old, fmt % n)],
+            "update": {"konst": {"n": n, "k": k}}}
+
+
+def gen_import_sig(st, w, rng):
+    """Add an import alias and change a signature in one request. Each half
+    has its own resume path, the combination must fall back (and still be
+    correct). The edit is undone on the next step so the walk's anchors stay
+    valid."""
+    a = w["alias"]
+    specs = w.get("sig_edit")
+    if not specs or st["alias"] is not None:
+        return None
+    if not anchor_ok(st, w, a["import_old"]):
+        return None
+    for old, _ in specs:
+        if not anchor_ok(st, w, old):
+            return None
+    ops = [(w["edit_file"], a["import_old"], a["import_new"])]
+    for old, new in specs:
+        ops.append((w["edit_file"], old, new))
+    return {"name": "import_sig", "kind": "import_sig", "ops": ops,
+            "update": {"alias": {"used": False}}, "pending": ["undo"],
+            "expect_fallback": True}
+
+
+def gen_retire(st, w, rng):
+    """A no-op request while the daemon is made to retire on its memory
+    budget (ODINC_DEBUG_DAEMON_MEM_MB=0): the next client races the daemon's
+    exit on a stale socket."""
+    return {"name": "retire", "kind": "retire", "ops": [], "retire": True}
 
 
 def gen_dead_remove(st, w, rng):
@@ -849,6 +915,11 @@ def next_action(st, w, rng):
         cand.append(("generic_add", 2))
     else:
         cand += [("generic_arg", 3), ("generic_default", 1), ("generic_remove", 1), ("undo", 1)]
+    if w.get("const_use") and st["konst"] is None:
+        cand.append(("const_body_add", 2))
+    if w.get("sig_edit") and st["alias"] is None:
+        cand.append(("import_sig", 2))
+    cand.append(("retire", 1))
     if st["live"] is None:
         cand.append(("live_add", 3))
     elif st["live"]["called"]:
@@ -894,6 +965,8 @@ def do_action(name, st, w, rng):
         "live_uncall": gen_live_uncall, "live_recall": gen_live_recall,
         "live_remove_proc": gen_live_remove_proc, "live_remove": gen_live_remove,
         "entry_spelling": gen_entry_spelling,
+        "const_body_add": gen_const_body_add, "import_sig": gen_import_sig,
+        "retire": gen_retire,
     }[name]
     edit = gen(st, w, rng)
     if edit is not None:
@@ -1056,9 +1129,10 @@ def run_workload(args, w, seed):
                 # A pending follow-up (an error fix) runs first.
                 while st["pending"] and edit is None:
                     pending = st["pending"].pop(0)
-                    if pending == "error_fix":
-                        edit = undo(st)
-                        edit = {"name": "error_fix", "kind": "fix", "ops": []}
+                    if pending in ("error_fix", "undo"):
+                        undo(st)
+                        edit = {"name": "error_fix" if pending == "error_fix" else "undo_pending",
+                                "kind": "fix", "ops": []}
                 if edit is None:
                     action = next_action(st, w, rng)
                     edit, restart = do_action(action, st, w, rng)
@@ -1093,11 +1167,17 @@ def run_workload(args, w, seed):
             entry = current_entry()
 
             # ---- daemon build -------------------------------------------
+            denv = env
+            if edit is not None and edit.get("retire"):
+                # Force the daemon to retire after this request (memory
+                # budget): the next request races its exit on the socket.
+                denv = dict(env)
+                denv["ODINC_DEBUG_DAEMON_MEM_MB"] = "0"
             if action == "kill_mid":
                 d = run_kill_mid(build_cmd(args.compiler, entry, extra_args, out),
-                                 env, root, args.timeout, cache, rng)
+                                 denv, root, args.timeout, cache, rng)
             else:
-                d = run(build_cmd(args.compiler, entry, extra_args, out), env, root, args.timeout)
+                d = run(build_cmd(args.compiler, entry, extra_args, out), denv, root, args.timeout)
             served, session = classify(d["stderr"])
             d_sha = sha256(out) if d["rc"] == 0 else None
             d_size = os.path.getsize(out) if d["rc"] == 0 else None
@@ -1123,6 +1203,8 @@ def run_workload(args, w, seed):
 
             # ---- compare --------------------------------------------------
             problems = []  # (severity, message)
+            if edit is not None and edit.get("expect_fallback") and served:
+                problems.append(("low", "the daemon served a request expected to fall back (import + signature change)"))
             if d["rc"] == 0 and r["rc"] != 0:
                 problems.append(("high", "daemon built but reference failed: " + r["stderr"][-400:]))
             elif d["rc"] != 0 and r["rc"] == 0:
