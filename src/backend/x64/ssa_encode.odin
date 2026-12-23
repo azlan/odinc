@@ -1547,6 +1547,10 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			s.folds += 1
 		} else if inst.b.kind == .GP {
 			cmp_r64_r64(e, a, Reg(u8(inst.b.id)))
+		} else if inst.b.kind == .Imm && i64(inst.b.imm) == i64(i32(inst.b.imm)) {
+			// The encoding sign-extends imm32; an exact i32 value compares
+			// exactly like the materialized register would.
+			cmp_r64_imm32(e, a, u32(inst.b.imm))
 		} else {
 			enc_load_gp(s, inst.b, .RCX)
 			cmp_r64_r64(e, a, .RCX)
@@ -1818,6 +1822,32 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		have_acc := inst.dst.kind == .GP
 		if have_acc {
 			acc = Reg(u8(inst.dst.id))
+		}
+		// A constant second operand takes the immediate form (0x83/0x81, or
+		// imul's three-operand 69 /r id): no register is materialized for it,
+		// and for imul the copy of `a` into the destination disappears too.
+		// The immediate is sign-extended by the encoding, so it must be an
+		// exact i32 value.
+		if inst.b.kind == .Imm && i64(inst.b.imm) == i64(i32(inst.b.imm)) {
+			imm := u32(inst.b.imm)
+			if inst.op == .IMul && inst.a.kind == .GP && have_acc {
+				imul_r64_r64_imm32(e, acc, Reg(u8(inst.a.id)), imm)
+			} else {
+				enc_load_gp(s, inst.a, acc)
+				#partial switch inst.op {
+				case .Add:  add_r64_imm32(e, acc, imm)
+				case .Sub:  sub_r64_imm32(e, acc, imm)
+				case .Adc:  adc_r64_imm32(e, acc, imm)
+				case .Sbb:  sbb_r64_imm32(e, acc, imm)
+				case .And:  and_r64_imm32(e, acc, imm)
+				case .Or:   or_r64_imm32(e, acc, imm)
+				case .Xor:  xor_r64_imm32(e, acc, imm)
+				case .IMul: imul_r64_r64_imm32(e, acc, acc, imm)
+				}
+			}
+			emit_normalize_reg(e, kind, acc)
+			enc_store_gp(s, inst.dst, acc)
+			break
 		}
 		fold, swapped := alu_fold_plan(inst.op, inst.a.kind, inst.b.kind)
 		// The second source can be used where it already is when it is a GP
