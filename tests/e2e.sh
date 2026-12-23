@@ -9671,6 +9671,11 @@ bump :: proc(p: ^u64) -> u64 {
 	return 7
 }
 
+bump_ok :: proc(p: ^u64) -> (u64, bool) {
+	p^ += 5
+	return 7, true
+}
+
 bump_q :: proc(p: ^u128) -> u128 {
 	p^ += 5
 	return 7
@@ -9681,31 +9686,34 @@ bump_bs :: proc(p: ^bit_set[0..<8; u16]) -> bit_set[0..<8; u16] {
 	return {2}
 }
 
-main :: proc() -> int {
-	x: u64 = 1
-	x += bump(&x) or_else 100
-	if x != 13 { return 1 }
-	s: S
-	s.a = 1
-	s.a += bump(&s.a) or_else 100
-	if s.a != 13 { return 2 }
-	s.q = 1
-	s.q += bump_q(&s.q)
-	if s.q != 13 { return 3 }
-	s.bs = {0}
-	s.bs += bump_bs(&s.bs)
-	if transmute(u16)(s.bs) != 7 { return 4 }
-	arr := [4]u64{1, 2, 3, 4}
-	i := 0
-	arr[i] += bump_arr(&arr, &i)
-	if arr[0] != 102 || i != 2 { return 5 }
-	return 42
-}
-
 bump_arr :: proc(p: ^[4]u64, i: ^int) -> u64 {
 	p[0] = 100
 	i^ = 2
 	return 2
+}
+
+main :: proc() -> int {
+	x: u64 = 1
+	x += bump(&x)
+	if x != 13 { return 1 }
+	y: u64 = 1
+	y += bump_ok(&y) or_else 100
+	if y != 13 { return 2 }
+	s: S
+	s.a = 1
+	s.a += bump(&s.a)
+	if s.a != 13 { return 3 }
+	s.q = 1
+	s.q += bump_q(&s.q)
+	if s.q != 13 { return 4 }
+	s.bs = {0}
+	s.bs += bump_bs(&s.bs)
+	if transmute(u16)(s.bs) != 7 { return 5 }
+	arr := [4]u64{1, 2, 3, 4}
+	i := 0
+	arr[i] += bump_arr(&arr, &i)
+	if arr[0] != 102 || i != 2 { return 6 }
+	return 42
 }'
 build_and_run compound_assign_rhs_order 42 "$COMPOUND_ASSIGN_RHS_ORDER"
 build_and_run_ssa compound_assign_rhs_order 42 "$COMPOUND_ASSIGN_RHS_ORDER"
