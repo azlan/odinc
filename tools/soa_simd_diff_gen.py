@@ -416,7 +416,7 @@ class Gen:
         if f["typ"] in FLOAT_POOL:
             vals = ", ".join(rng.choice(FLOAT_LITERALS) for _ in range(width))
         else:
-            vals = ", ".join(str(rng.range(201) - 100) for _ in range(width))
+            vals = ", ".join(str(int_literal(rng, f["typ"])) for _ in range(width))
         self.emit([
             "i := %d %% len(h)" % rng.range(97),
             "h[i].d.%s = {%s}" % (store, vals),
