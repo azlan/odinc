@@ -116,6 +116,16 @@ Peep_State :: struct {
 	norm_class: Norm_Class,
 	norm_reg:   Reg,
 	norm_src:   Reg,
+	// Dead-write chain: the previous instruction was a flag-neutral write of
+	// `dead_reg` only (a 32/64-bit mov, movzx, lea...), spanning
+	// [dead_start, dead_end). When the next instruction fully overwrites the
+	// same register without reading it, the first is dead and its bytes are
+	// removed. The chain is anchored on adjacency, dropped at label binds and
+	// wherever the caches are cleared.
+	dead_valid: bool,
+	dead_start: int,
+	dead_end:   int,
+	dead_reg:   Reg,
 	// Address cache: addr_hold[r] records that register r holds the frame
 	// address [rbp + disp] materialized by an earlier lea. Recomputing the
 	// same address reuses it - nothing at all when it targets the same
@@ -391,6 +401,43 @@ peep_cache_clear :: proc(e: ^Emitter) {
 	e.peep.cache_next = 0
 	e.peep.norm_valid = false
 	e.peep.addr_hold = {}
+	e.peep.dead_valid = false
+}
+
+// peep_dead_trackable: the stack pointer, frame pointer and arena base are
+// never eliminated - their writes are structural, not values.
+@(private)
+peep_dead_trackable :: proc(reg: Reg) -> bool {
+	return reg != .RSP && reg != .RBP && reg != .R15
+}
+
+// peep_dead_before drops the previous instruction when it was a flag-neutral
+// pure write of `reg` that ends exactly at `start` - the caller guarantees the
+// current instruction overwrites `reg` completely without reading it.
+@(private)
+peep_dead_before :: proc(e: ^Emitter, reg: Reg, start: int) {
+	if !peep_dead_trackable(reg) {
+		return
+	}
+	if e.peep.dead_valid && e.peep.dead_end == start && e.peep.dead_reg == reg {
+		resize(&e.code, e.peep.dead_start)
+		e.peep.dead_valid = false
+		e.peep.valid = false
+		e.peep.addr_valid = false
+	}
+}
+
+// peep_dead_record notes a flag-neutral instruction that wrote `reg` and
+// nothing else, spanning [start, len(code)).
+@(private)
+peep_dead_record :: proc(e: ^Emitter, reg: Reg, start: int) {
+	if !peep_dead_trackable(reg) {
+		return
+	}
+	e.peep.dead_valid = true
+	e.peep.dead_start = start
+	e.peep.dead_end = len(e.code)
+	e.peep.dead_reg = reg
 }
 
 // peep_find returns the index of `slot`'s entry, or -1.
@@ -643,8 +690,10 @@ mov_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
 		if dst == src {
 			return
 		}
+		peep_dead_before(e, dst, start)
 		emit_alu_rr(e, 0x89, dst, src, true)
 		peep_after_reg_write(e, dst, start)
+		peep_dead_record(e, dst, start)
 		return
 	}
 	emit_alu_rr(e, 0x89, dst, src, true)
@@ -675,9 +724,15 @@ mov_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) {
 	}
 	if e.peep.enabled {
 		start := len(e.code)
+		if dst != src {
+			peep_dead_before(e, dst, start)
+		}
 		emit_alu_rr(e, 0x89, dst, src, false)
 		peep_after_reg_write(e, dst, start)
 		peep_norm_record(e, .Mov32, dst, src)
+		if dst != src {
+			peep_dead_record(e, dst, start)
+		}
 		return
 	}
 	emit_alu_rr(e, 0x89, dst, src, false)
@@ -878,10 +933,17 @@ movsxd_r64_r32 :: proc(e: ^Emitter, dst, src: Reg) {
 	if peep_norm_skip(e, .Sxd32, dst, src) {
 		return
 	}
+	start := len(e.code)
+	if dst != src {
+		peep_dead_before(e, dst, start)
+	}
 	peep_kill(e, dst)
 	emit_rex(e, true, dst, src)
 	code_u8(&e.code, 0x63); code_u8(&e.code, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 	peep_norm_record(e, .Sxd32, dst, src)
+	if dst != src {
+		peep_dead_record(e, dst, start)
+	}
 }
 
 // movsx r64, r/m8 (register direct).
@@ -1309,8 +1371,14 @@ lea_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 			return
 		}
 	}
+	if e.peep.enabled && base != dst && dst != .R15 {
+		peep_dead_before(e, dst, start)
+	}
 	emit_mem_op(e, 0x8D, dst, base, disp, true)
 	if e.peep.enabled {
+		if base != dst && dst != .R15 {
+			peep_dead_record(e, dst, start)
+		}
 		peep_addr_record(e, dst, base, disp, start)
 		if track {
 			e.peep.addr_hold[int(dst)] = Addr_Hold{valid = true, disp = disp}
@@ -1377,9 +1445,19 @@ mov_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 		if peep_load(e, dst, b, d, 64) {
 			return
 		}
+		// A pure overwrite of dst (the address does not read it) makes a
+		// preceding dead write of dst removable. Stack-based slots cannot
+		// fault, so only those are recorded.
+		pure := b != dst && dst != .R15 && dst != .RSP
+		if pure {
+			peep_dead_before(e, dst, start)
+		}
 		emit_mem_op(e, 0x8B, dst, b, d, true)
 		peep_after_load(e, dst, b, d, true, start)
 		peep_load_record(e, dst, b, d, 64)
+		if pure {
+			peep_dead_record(e, dst, start)
+		}
 		return
 	}
 	emit_mem_op(e, 0x8B, dst, base, disp, true)
@@ -1427,49 +1505,69 @@ imul_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 
 // movzx r32, byte [base + disp]
 movzx_r32_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	start := len(e.code)
+	pure := e.peep.enabled && base != dst
+	if pure { peep_dead_before(e, dst, start) }
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, false, dst, b)
 	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xB6)
 	emit_mem_modrm(e, dst, base, disp)
+	if pure { peep_dead_record(e, dst, start) }
 }
 
 // movzx r64, byte [base + disp]. The 32-bit destination form already
 // zero-extends into the full 64-bit register, so it needs no REX.W.
 movzx_r64_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	start := len(e.code)
+	pure := e.peep.enabled && base != dst
+	if pure { peep_dead_before(e, dst, start) }
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, false, dst, b)
 	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xB6)
 	emit_mem_modrm(e, dst, base, disp)
+	if pure { peep_dead_record(e, dst, start) }
 }
 
 // movsx r64, byte [base + disp]
 movsx_r64_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	start := len(e.code)
+	pure := e.peep.enabled && base != dst
+	if pure { peep_dead_before(e, dst, start) }
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, true, dst, b)
 	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xBE)
 	emit_mem_modrm(e, dst, base, disp)
+	if pure { peep_dead_record(e, dst, start) }
 }
 
 // movzx r64, word [base + disp]. As above: the 32-bit destination form
 // zero-extends, no REX.W needed.
 movzx_r64_m16 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	start := len(e.code)
+	pure := e.peep.enabled && base != dst
+	if pure { peep_dead_before(e, dst, start) }
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, false, dst, b)
 	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xB7)
 	emit_mem_modrm(e, dst, base, disp)
+	if pure { peep_dead_record(e, dst, start) }
 }
 
 // movsx r64, word [base + disp]
 movsx_r64_m16 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	start := len(e.code)
+	pure := e.peep.enabled && base != dst
+	if pure { peep_dead_before(e, dst, start) }
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, true, dst, b)
 	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xBF)
 	emit_mem_modrm(e, dst, base, disp)
+	if pure { peep_dead_record(e, dst, start) }
 }
 
 // mov r32, dword [base + disp] (zero-extends into r64)
@@ -1483,9 +1581,16 @@ mov_r32_m32 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 		if peep_load(e, dst, b, d, 32) {
 			return
 		}
+		pure := b != dst && dst != .R15 && dst != .RSP
+		if pure {
+			peep_dead_before(e, dst, start)
+		}
 		emit_mem_op(e, 0x8B, dst, b, d, false)
 		peep_after_load(e, dst, b, d, false, start)
 		peep_load_record(e, dst, b, d, 32)
+		if pure {
+			peep_dead_record(e, dst, start)
+		}
 		return
 	}
 	emit_mem_op(e, 0x8B, dst, base, disp, false)

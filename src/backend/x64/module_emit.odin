@@ -2292,6 +2292,9 @@ bind_label :: proc(p: ^Proc_Builder, label: int) {
 	e.peep.valid = false
 	e.peep.addr_valid = false
 	e.peep.bool_valid = false
+	// A dead-write drop removes bytes: it must never reach back across a bound
+	// label (its recorded offset would go stale).
+	e.peep.dead_valid = false
 	if !e.peep.enabled {
 		peep_cache_clear(e)
 		return
