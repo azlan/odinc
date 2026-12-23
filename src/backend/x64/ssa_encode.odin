@@ -1842,6 +1842,9 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			imm := u32(inst.b.imm)
 			if inst.op == .IMul && inst.a.kind == .GP && have_acc {
 				imul_r64_r64_imm32(e, acc, Reg(u8(inst.a.id)), imm)
+			} else if inst.op == .IMul && inst.a.kind == .Frame {
+				// The multiplicand is spilled: multiply it in place.
+				imul_r64_m64_imm32(e, acc, .RBP, -inst.a.disp, imm)
 			} else {
 				enc_load_gp(s, inst.a, acc)
 				#partial switch inst.op {

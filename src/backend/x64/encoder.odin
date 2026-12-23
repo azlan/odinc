@@ -2223,6 +2223,16 @@ imul_r64_r64_imm32 :: proc(e: ^Emitter, dst, src: Reg, imm: u32) {
 	emit_u32(e, imm)
 }
 
+// imul r64, [base + disp], imm32 (69 /r id with a memory source): the load of
+// the multiplicand folds into the multiply.
+imul_r64_m64_imm32 :: proc(e: ^Emitter, dst: Reg, base: Reg, disp: i32, imm: u32) {
+	peep_kill(e, dst)
+	emit_rex(e, true, dst, base)
+	code_u8(&e.code, 0x69)
+	emit_mem_modrm(e, dst, base, disp)
+	emit_u32(e, imm)
+}
+
 @(private)
 cmp_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	emit_alu_r64_imm32(e, 7, dst, imm)
