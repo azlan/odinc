@@ -23778,6 +23778,127 @@ else
 	fail=$((fail + 1))
 fi
 
+# 2d. A changed procedure's type-info needs are recomputed from its new body,
+# never merged into the cached ones, and the type-info region is only replayed
+# when the need set is unchanged. A blob can be required with no emitted fixup
+# naming it (an interface conversion bakes the dynamic type id), so the cached
+# region looked reusable after an edit removed the only use of a type's type
+# info, and the replayed binary carried +272 bytes of stale blobs that a full
+# build never emits. Both the daemon path (reach already verified) and the
+# fresh-process path (entry loaded from disk) must produce a full build's bytes.
+TIN_DIR="$TMP/emit_ti_needs"
+TIN_CACHE="$TMP/emit_ti_needs_cache"
+mkdir -p "$TIN_DIR"
+tin_build() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$TIN_CACHE" "$ODIN_BIN" "$@"
+}
+tin_build_off() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$TIN_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" "$@"
+}
+cat > "$TIN_DIR/main.odin" <<'EOF'
+package main
+
+import "core:fmt"
+
+Only :: struct { x: int }
+
+main :: proc() {
+	total := 0
+	o := Only{7}
+	a := any(o)
+	if v, ok := a.(Only); ok {
+		total += v.x
+	}
+	fmt.println(total)
+}
+EOF
+# Remove the only use of Only's type info from main's body.
+tin_edit() {
+	sed -i '/o := Only{7}/,/^	}$/d' "$TIN_DIR/main.odin"
+}
+# Reference: the same source under another main path (so no entry is replayed),
+# same cache and feature set, daemon off.
+tin_reference() {
+	mkdir -p "$TIN_DIR/alt"
+	cp "$TIN_DIR/main.odin" "$TIN_DIR/alt/main.odin"
+	tin_build_off build "$TIN_DIR/alt/main.odin" -out:"$TIN_DIR/prog_full" >/dev/null 2>&1
+}
+if tin_build build "$TIN_DIR/main.odin" -out:"$TIN_DIR/prog" >"$TMP/tin1.out" 2>"$TMP/tin1.err" &&
+   [[ "$("$TIN_DIR/prog")" == "7" ]]; then
+	tin_edit
+	if tin_build build -show-timings "$TIN_DIR/main.odin" -out:"$TIN_DIR/prog" >"$TMP/tin2.out" 2>"$TMP/tin2.err" &&
+	   [[ "$("$TIN_DIR/prog")" == "0" ]] &&
+	   grep -qE "\([0-9]+ replayed, [0-9]+ emitted\)" "$TMP/tin2.err"; then
+		tin_reference
+		if cmp -s "$TIN_DIR/prog" "$TIN_DIR/prog_full"; then
+			echo "ok   emit_replay_ti_needs_recomputed_daemon"
+			pass=$((pass + 1))
+		else
+			fail_echo "FAIL emit_replay_ti_needs_recomputed_daemon: binary differs from full build" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		fail_echo "FAIL emit_replay_ti_needs_recomputed_daemon: no replay or wrong result" >&2
+		cat "$TMP/tin2.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	fail_echo "FAIL emit_replay_ti_needs_recomputed_daemon: initial build failed" >&2
+	cat "$TMP/tin1.err" >&2
+	fail=$((fail + 1))
+fi
+# 2d-ii. The same edit with the daemon off: a fresh process loads the entry from
+# disk, and the recomputed need set must be compared before replaying (the
+# cached reach alone matches, the needs do not).
+TIN2_DIR="$TMP/emit_ti_needs_off"
+TIN2_CACHE="$TMP/emit_ti_needs_off_cache"
+mkdir -p "$TIN2_DIR"
+tin2_build() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$TIN2_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" "$@"
+}
+cat > "$TIN2_DIR/main.odin" <<'EOF'
+package main
+
+import "core:fmt"
+
+Only :: struct { x: int }
+
+main :: proc() {
+	total := 0
+	o := Only{7}
+	a := any(o)
+	if v, ok := a.(Only); ok {
+		total += v.x
+	}
+	fmt.println(total)
+}
+EOF
+if tin2_build build "$TIN2_DIR/main.odin" -out:"$TIN2_DIR/prog" >"$TMP/tin3.out" 2>"$TMP/tin3.err" &&
+   [[ "$("$TIN2_DIR/prog")" == "7" ]]; then
+	sed -i '/o := Only{7}/,/^	}$/d' "$TIN2_DIR/main.odin"
+	if tin2_build build "$TIN2_DIR/main.odin" -out:"$TIN2_DIR/prog" >"$TMP/tin4.out" 2>"$TMP/tin4.err" &&
+	   [[ "$("$TIN2_DIR/prog")" == "0" ]]; then
+		mkdir -p "$TIN2_DIR/alt"
+		cp "$TIN2_DIR/main.odin" "$TIN2_DIR/alt/main.odin"
+		tin2_build build "$TIN2_DIR/alt/main.odin" -out:"$TIN2_DIR/prog_full" >/dev/null 2>&1
+		if cmp -s "$TIN2_DIR/prog" "$TIN2_DIR/prog_full"; then
+			echo "ok   emit_replay_ti_needs_recomputed_fresh_process"
+			pass=$((pass + 1))
+		else
+			fail_echo "FAIL emit_replay_ti_needs_recomputed_fresh_process: binary differs from full build" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		fail_echo "FAIL emit_replay_ti_needs_recomputed_fresh_process: rebuild failed or wrong result" >&2
+		cat "$TMP/tin4.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	fail_echo "FAIL emit_replay_ti_needs_recomputed_fresh_process: initial build failed" >&2
+	cat "$TMP/tin3.err" >&2
+	fail=$((fail + 1))
+fi
+
 # 3. A corrupt entry is rejected and the build still succeeds. The comment
 # forces a whole-program cache miss so the emission store is consulted.
 printf '\n// corrupt-entry round\n' >> "$EP_DIR/main.odin"

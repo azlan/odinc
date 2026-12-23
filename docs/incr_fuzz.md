@@ -99,7 +99,9 @@ finding was recorded.
 ## Results
 
 Sweeps recorded 2026-12-23 with the fixed compiler on branch
-`verify/incr-edit-fuzz` (`--oracle` on, scratch under `/var/tmp`).
+`verify/incr-edit-fuzz` (`--oracle` on, scratch under `/var/tmp`); re-run the
+same day on `fix/replay-typeinfo-needs` with the same flags, whose results are
+the ones quoted below (the two divergences it found are fixed).
 
 ### Fixed: a session recheck can newly reach an unchecked procedure
 
@@ -154,8 +156,9 @@ The harness reports these as `layout` steps and verifies their behavior; they
 are not counted as findings. `--strict` fails them too.
 
 Main sweep (multi-file, default cache, `--oracle`): **50 seeds x 14 edits =
-700 steps, 0 findings, 41 layout-only**, 186 steps daemon-served; the oracle
-matches odinc's behavior at all 50 final states.
+700 steps, 0 findings, 52 layout-only**, 186 steps daemon-served; the oracle
+matches odinc's behavior at all 50 final states (re-run 2026-12-23 on the
+fixed compiler).
 
 ### Session-resume sweep
 
@@ -165,43 +168,55 @@ resumes from disk. `--single-file` merges the same generated program into one
 next build then resumes the on-disk session (or falls back).
 
 `--seeds 0-9 --edits 14 --single-file --restart-every 3 --oracle`: 140 steps,
-10 session resumes, 19 rejected resumes, 45 daemon-served, 17 layout-only,
-oracle matches for all 10 seeds, and **4 findings in one seed** (all the same
-root cause below).
+10 session resumes, 19 rejected resumes, 45 daemon-served, 20 layout-only,
+oracle matches for all 10 seeds, **0 findings** (re-run 2026-12-23 on the fixed
+compiler; the same sweep found 4 findings in one seed before, all the
+need-set divergence below).
 
-### Open: replayed type-info needs over-approximate after a removal
+### Fixed: replayed type-info needs over-approximate after a removal
 
 Minimized (4 edits, `--sequence when_cond,body_reorder,when_body,when_body`,
 single file, restart every 3): at the last edit the session is resumed from
-disk and the edit removes a `when` group from `main`'s body. The binary is
+disk and the edit removes a `when` group from `main`'s body. The binary was
 528 bytes larger than a fresh build (418960 vs 418432), behavior identical
 (`total 31`).
 
-Root cause: the partial emission replay starts from the cached reach and
-type-info sets (`emit_cache.odin`, `emit_module_replay` seeds
-`m.needed_ti_table` from `cache.needed_ti_keys` and only verifies that changed
-procedures reach nothing NEW). Removing the `when` group drops the only code
-that needed four `bit_set` type-info entries (the `ODINC_DEBUG_EMIT_DUMP` sets
-differ by exactly `b:21`, `b:22`, `b:26`, `b:27`; 149 vs 153 entries), but the
-cached needs are kept and `finish_module` emits their type info. The same
-mechanism is behind the documented layout-only differences; here it changes
-the data section's size. The divergence is deterministic and behavior-neutral,
-but it violates byte identity for resumed/replayed builds.
+Two independent defects were behind it, found by comparing the resumed checked
+program with a fresh one (`ODINC_DEBUG_DUMP_PROGRAM` and a per-need debug walk):
 
-Proposed fix (not implemented): in the partial replay, recompute the
-canonical needed type-info set over the cached reach set (the walk
-`compute_reachable_procs` already does for a full emit, with the package
-cache) and refuse the replay when it differs from the cached set, letting the
-full emit produce the canonical table.
+1. **The session import lost expression flags.** `checked.serialize` did not
+   persist `Expr.is_union_tag` (nor `is_branch_location`, `disabled_call`,
+   `arg_order` and `untyped_bool`). A type-switch case over a union carries the
+   variant tag as a typeid word; without the flag the reach walk counted it as
+   a type-id need, so the resumed program needed four `bit_set` type-info
+   entries a fresh check never asks for (149 vs 153 entries under
+   `ODINC_DEBUG_EMIT_DUMP`) - and the emitter could canonicalize the tag as a
+   type id. Fixed by persisting them (session format v10,
+   `docs/session_persist.md` S4); the sema session round-trip test asserts the
+   union tag count survives.
+2. **The emission replay kept a changed procedure's old needs.** It seeded
+   the need set from the cache and only added the new walk's needs, and the
+   type-info region was reused whenever the emitted fixup lists matched - the
+   removed needs had no fixup. The cache now stores the needs per procedure, a
+   changed procedure's set is replaced instead of merged, the loaded entry is
+   validated against the canonical set, and the type-info region is gated on
+   it (`docs/emit_replay.md`).
+
+Regressions: e2e `emit_replay_ti_needs_recomputed_daemon` and
+`emit_replay_ti_needs_recomputed_fresh_process` (byte identity with a full
+build of the same source; both differ without the fix).
 
 ## Test suite
 
 `ODIN_ROOT=$HOME/code/Odin ODINC_NO_CACHE=1 TMPDIR=/var/tmp E2E_JOBS=2
 ./tests/run.sh` on this branch: unit tests pass except the pre-existing
-`llvm.test_emit_llvm_scalar_corpus` (the paused LLVM backend), e2e 1621 ok,
-1 failed: the `check_bst_under_150ms` timing gate under load (186 ms in the
-run; standalone best-of-5 after it: 130-150 ms). The new regression
-`incremental_import_added_reach_matches` passes.
+`llvm.test_emit_llvm_scalar_corpus` (the paused LLVM backend), e2e 1632 ok,
+1 failed: the `check_bst_under_150ms` timing gate under load (820 ms in the
+run on a machine at load average ~11; standalone best-of-5 after it: 168 ms,
+the quiet-machine value is ~85 ms). The new regressions
+`emit_replay_ti_needs_recomputed_daemon` and
+`emit_replay_ti_needs_recomputed_fresh_process` pass, as does
+`incremental_import_added_reach_matches`.
 
 
 
