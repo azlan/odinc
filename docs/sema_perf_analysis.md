@@ -667,3 +667,66 @@ would desync from shared map headers - each would need the pointer-sharing
 pattern used here, and the measured candidates are each worth <=0.15%. The
 next multi-percent step is parallel body checking (explicitly out of scope
 this round: determinism risk) rather than more interning.
+
+## Round seven: OLS cold-build profile and the emitter analysis walks
+
+Date: 2026-12-23. Tree: `perf/ols-build` from `563b7a51`. Workload: full OLS
+build, `odinc build ~/code/ols/src -collection:src=~/code/ols/src
+-no-bounds-check -o:speed -define:VERSION=dev`, `ODINC_NO_CACHE=1`
+(`ODIN_ROOT=$HOME/code/Odin`). Numbers: `-o:speed` compiler unless stated.
+
+### Baseline
+
+2.378B instructions:u (`perf stat`; five interleaved runs within 0.05%), wall
+0.79-1.97 s under load. The oracle on the same command spends 161.9B
+instructions and 49-130 s - it is LLVM optimizing the 3,599-procedure program,
+so it is a reference for the product claim ("odinc builds OLS ~50x cheaper"),
+not a comparison target for this profile.
+
+Phases (`-show-timings`, quiet run, total 1133.6 ms): load packages 111.1
+(discover 65.2), sema 643.4 (ast_reach 93.8, signatures 47.7, **bodies 432.9**),
+**emit 369.4**, link 7.5, write 0.9.
+
+Callgrind self time by subsystem (2.431B Ir under valgrind, +2% vs perf):
+x64 backend **31.0%**, sema 26.9, parser2 10.8, runtime+libc+arena 14.0,
+lexer2 4.5, types+strtab 4.4, packages 3.5. Within the backend the
+per-procedure analysis passes were the stand-out: `collect_reach_expr_backend`
+(46M), `expr_contains_alloca` (42M), `collect_map_op_needs_expr` (27M),
+`count_local_expr` (12M), plus `relax_and_patch_jumps`/`pos_map_pos` (80M
+inclusive). Warm cache (default): first cached run 3.18B (includes cache
+writes), then 0.73M per hit.
+
+### Fixes (one commit: `7e84e84c`)
+
+- `alloc_temp` probed `ODINC_DEBUG_FRAME` with `os.get_env` on every temp that
+  overflowed the recyclable arena - 72k getenv calls per OLS build, each
+  scanning the environment and cloning the value into the temp allocator.
+  Cached per process now (the environment cannot change during a build):
+  getenv+strncmp+lookup_env family -37M Ir.
+- `emit_call` scanned every argument for an `#alloca` although `out_area`
+  already means "the up-front scan found none anywhere in this body"; when it
+  is true no argument can contain one, so the scan is skipped:
+  `expr/stmt_contains_alloca` -43.6M Ir.
+- `local_layout_order`'s use-count walk visits every node anyway, so it also
+  reports whether the body has an `#alloca`; a second `stmt_contains_alloca`
+  pass over the same tree is gone: -3.5M Ir net.
+
+### Final
+
+| workload | baseline | final | delta |
+|---|---:|---:|---:|
+| OLS build instructions:u, speed compiler | 2378.2M | 2294.5M | **-3.52%** |
+| OLS build instructions:u, minimal compiler | 6466.6M | 6340.3M | **-1.95%** |
+
+Output binary byte-identical to the baseline compiler's
+(`4c905f0b22f7daf1...` sha256, `ols version dev` runs). The minimal compiler's
+numbers are the e2e gate binary (no compiler-side optimization: more absolute
+instructions, less relative headroom). `tests/run.sh`: e2e 1590 ok / 1 failed
+(`check_bst_under_150ms` under load 7.5 - standalone best-of-5 0.10 s vs the
+150 ms gate), unit failures only the known LLVM scalar corpus and one ir SSA
+flake that passes standalone.
+
+Observation (pre-existing at the baseline commit, not touched here): a build
+with the disk cache enabled produces a different OLS binary than
+`ODINC_NO_CACHE=1` even with an empty cache directory (text segment 0x4c5000
+vs 0x503000); both binaries behave identically. Reproducible on bst too.
