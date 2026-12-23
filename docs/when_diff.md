@@ -71,64 +71,42 @@ Per package:
 
 ## Results
 
-Sweep `0..499` (500 seeds, jobs 2, `--oracle`, current `main` plus the
-first-match pruning mitigation) against the official compiler:
+Sweep `0..499` (500 seeds, jobs 2, `--oracle`, the fixed tree) against the
+official compiler:
 
 ```
-500 seeds run from 0: 443 REJECT, 51 VALUE, 6 clean
+500 seeds run from 0: 500 clean
 ```
 
-- **443 REJECT** - every one is an inactive branch that was semantically
-  checked anyway: 359 `unsupported field type 'no_such_type_N_N'` and 84
-  `undeclared identifier 'missing_N_N'` (the poison declarations the generator
-  puts in branches the oracle prunes).
-- **51 VALUE** - every one is a when-selection marker on the first differing
-  line: 35 differ first on a `T` line (`size_of` of a branch-selected type) and
-  16 on a `G` line (the group's branch marker). The first differing line was
-  never a `Q` (procedure result) line, so no backend/codegen divergence was
-  seen.
+For comparison, the same sweep before this round's fixes (`main` plus the
+first-match pruning mitigation) was `443 REJECT, 51 VALUE, 6 clean`:
+
+- **443 REJECT** - an inactive branch that was semantically checked anyway:
+  poison declarations (`no_such_type_N_N`, `missing_N_N`) in branches the
+  oracle prunes.
+- **51 VALUE** - a when-selection marker on the first differing line, always a
+  `T` line (`size_of` of a branch-selected type) or a `G` line (the group's
+  branch marker); never a `Q` (procedure result) line, so no backend/codegen
+  divergence was seen.
 - **0 INVALID, 0 BACKEND, 0 GENERATOR** - the oracle accepts every generated
   package and agrees with the generator's expected stdout.
 
-Both classes have the same two frontend root causes (see "Known frontend
-limitations" below): a plain `else` tag that stays active after an earlier
-branch was taken, and constants inside inactive outer branches shadowing the
-active copy. An intermediate sweep also found the nested-procedure name
-collision documented below.
+The divergences came from parser2's flattened `when` representation, where a
+declaration carries one condition instead of the oracle's structural when
+tree, plus one when-group alias selection bug in sema and one per-file name
+seed gap in the entry package. All four are fixed:
 
-### Fixed
+### 1. `else when` chain exclusivity (`src/parser2/lower.odin`)
 
-`when_else_chain_first_match`: multiple branches of one chain active at once
-registered the same top-level name twice (`duplicate top-level name`). Sema now
-keeps the first active declaration per name after pruning
-(`src/sema/sema.odin`), with e2e twins for the direct and SSA backends.
-
-### Documented (parser2 representation, out of scope here)
-
-- `else when` chain exclusivity (`when K == 1 { S :: struct{u8} } else when
-  false { S :: struct{u16} } else { S :: struct{u32} }` - the oracle picks the
-  first branch, odinc keeps the else branch too);
-- nested when groups lose the enclosing branch context (`when C { L :: 1;
-  when L == 5 { X :: 1 } else { X :: 2 } } else { L :: 4; when L != 9 { X :: 3
-  } else { X :: 4 } }` with `C :: false` prints `4 2` instead of `4 3`);
-- nested procedure names collide across files (not when-specific):
-  `__odinc_nested_1_f` ambiguous when two files each have a local proc `f`.
-
-## Known frontend limitations (documented, not fixed)
-
-Both remaining divergence classes are in parser2's flattened representation of
-file-scope whens, not in sema. The task's constraint for this work is "no
-lexer/parser changes", so they are documented here with minimal reproductions
-and the fix that each would need.
-
-### 1. `else when` chain exclusivity
-
-`parser2/lower.odin` (`walk_file_deferred_else`) tags the plain `else` branch
-with the negation of the *previous branch's* condition instead of the negation
-of the whole chain. For `when A { } else when B { } else { }` the tags are
-`A`, `!A && B`, `!(!A && B)`: when `A` is true the else tag is
-`!(false && B) = true`, so the else branch stays active too. The oracle takes
-the first matching branch only.
+`walk_file_deferred_else` used to tag the plain `else` branch with the negation
+of the *previous branch's* condition: for `when A { } else when B { } else { }`
+the tags were `A`, `!A && B`, `!(!A && B)` - with `A` true the else stayed
+active as well. It now tracks the chain's accumulated exclusion: the else-when
+branch is `!A && B`, the next exclusion is `!A && !B`, and the plain else is
+`!A && !B`. A skipped chain (an earlier branch was already decided true) gets
+the exclusion `false` instead of a possibly-true condition. Tags and constant
+`when_cond` carry the same expression, so exactly one branch of a chain can be
+active.
 
 ```odin
 package main
@@ -150,26 +128,14 @@ main :: proc() {
 }
 ```
 
-odinc reports `duplicate top-level name 'S'` (or checks the else branch's
-poisoned declarations) because more than one branch is active. The fix is to
-keep the chain's accumulated exclusion (`!A && !B && ...`) in the lowering.
+### 2. Nested when groups lose the enclosing branch context (`src/parser2/lower.odin`, `src/parser2/lower_stmt.odin`)
 
-Sema-side mitigation that landed here: after pruning, only the first active
-declaration of a name survives per declaration list (`first_active_per_name`
-in `src/sema/sema.odin`), matching the reference's first-match rule for the
-common case where the first active branch is the correct one. It cannot
-recover the poison/branch-value cases: an else branch is still evaluated as
-active, and unique names in it (poison, globals, markers) are kept.
-
-### 2. Nested when groups lose the enclosing branch context
-
-`parser2/lower.odin` records only the innermost `when` condition on constants
-(`when_cond`, mirroring the official parser's `cur_when_cond`), while the
-oracle's checker walks the when tree structurally and never reaches constants
-in inactive branches at all. odinc flattens the tree, so a constant inside an
-inactive outer branch is still a candidate and can shadow the constant of the
-active copy (the first active entry wins, and the position-aware fallback only
-disambiguates within one source file).
+A nested branch used to *replace* `when_cond` with its own condition, so a
+constant inside an inactive outer branch was still a candidate with only the
+inner condition, and could shadow the active copy. Every nested branch (file
+scope and procedure scope, then and else) now conjoins its enclosing condition
+(`when_combine`), and else chains carry the accumulated exclusion, so a copy in
+an inactive outer branch can never evaluate true.
 
 ```odin
 // a.odin
@@ -203,18 +169,55 @@ main :: proc() {
 }
 ```
 
-odinc prints `4 2`: `L` resolves to 4 but `X` comes from the inactive outer
-branch. A fix needs the enclosing when context on the constant's condition (or
-a sema-side reconstruction of the chain), which is a frontend representation
-change.
+### 3. when-group type aliases selected by declaration order (`src/sema/sema.odin`)
 
-### 3. Nested procedure names collide across files (not when-specific)
+With the chain and nesting tags faithful, the remaining VALUE divergences were
+`T` lines: `X :: u16be`-style type aliases declared per branch were registered
+by the *first* candidate that resolved, regardless of whether its branch was
+active (`when K == 2 { X :: i16 } else { X :: i32 }` gave `i16` for `K == 1`).
+The alias registration loops (initial, array-length fixpoint, and the
+`retry_alias_candidates` layout retry) now skip candidates whose branch is not
+active (`const_decl_branch_active`). The sema first-active-per-name mitigation
+from `b25485ce` is removed with this: the tags are exclusive now, and the
+mitigation also hid legitimate `Redeclaration of 'X'` errors that the oracle
+reports for two separate whens declaring one name.
 
-Two procedures in different files, each declaring a local procedure with the
-same name, can get the same hoisted name (`__odinc_nested_N_f`) because the
-per-file nested counter seed is not unique enough; the lookup then reports
-`ambiguous procedure group '__odinc_nested_1_f' used as a value`. The oracle
-accepts the program. This is independent of `when` (the sweep found it through
-when-branch-local procs, but it reproduces without any when); fixing it means
-scoping nested-proc lookup by the enclosing procedure (`parent_proc_name`
-already exists on the declaration), which touches several name-table paths.
+### 4. Nested procedure names collide across files (`src/driver/driver.odin`, `src/driver/incremental.odin`)
+
+Not when-specific. Every file of the entry package is lowered as a "main
+file" with lowering seed 0, so two files each declaring a local proc `f` both
+produced `__odinc_nested_1_f` and one became
+`ambiguous procedure group '__odinc_nested_1_f' used as a value`. Entry files
+now get the per-file seed `entry_file_nested_seed(index) = index * 1000` (the
+same 1000-step convention the package loader uses for imported files), and the
+daemon's per-file reparse passes the same seed. Index 0 keeps seed 0, so
+single-file entries are unchanged.
+
+```odin
+// a.odin
+package main
+
+f_a :: proc() -> int {
+	f :: proc() -> int { return 1 }
+	return f()
+}
+
+// b.odin
+package main
+
+import "core:fmt"
+
+f_b :: proc() -> int {
+	f :: proc() -> int { return 2 }
+	return f()
+}
+
+main :: proc() {
+	fmt.printf("%d %d\n", f_a(), f_b())  // oracle: 1 2
+}
+```
+
+Every class has e2e twins for the direct and SSA backends
+(`when_else_chain_exclusive{,_ssa}`, `when_else_chain_inactive_name`,
+`when_nested_branch_const_ctx{,_ssa}`, `nested_proc_name_cross_file`), plus the
+existing `when_else_chain_first_match{,_ssa}`.
