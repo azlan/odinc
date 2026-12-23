@@ -372,7 +372,11 @@ find_interpreter :: proc() -> string {
 
 // dump_program writes a canonical text summary of a checked program (types by
 // canonical key, procedures, globals) for differential runs. Debug aid only:
-// enabled by ODINC_DEBUG_DUMP_PROGRAM=<path>.
+// enabled by ODINC_DEBUG_DUMP_PROGRAM=<path>. The raw detail (every type ID in
+// creation order with its origin package, every procedure entry in program
+// order with from_interface and the content hash) is written only when
+// ODINC_DEBUG_DUMP_PROGRAM_RAW is also set: it is what classifies a pruned-vs-
+// full delta, but it makes the dump non-canonical and far larger.
 @(private)
 dump_program :: proc(path: string, program: ^checked.Program) {
 	b: strings.Builder
@@ -387,6 +391,30 @@ dump_program :: proc(path: string, program: ^checked.Program) {
 	slice.sort(keys[:])
 	for k in keys {
 		fmt.sbprintf(&b, "type %s\n", k)
+	}
+	raw, raw_ok := os.lookup_env("ODINC_DEBUG_DUMP_PROGRAM_RAW", context.allocator)
+	raw_on := raw_ok && raw != "" && raw != "0"
+	if raw_on {
+		// Every type ID with its origin package, in creation order (IDs are
+		// assigned in materialization order).
+		origins := types.origin_map(&program.types)
+		defer delete(origins)
+		for id in 0 ..< len(program.types.infos) {
+			fmt.sbprintf(&b, "tid %d org %d %s\n", id, origins[id], types.type_key(&program.types, types.ID(id)))
+		}
+		// Raw procedure entries in program order, duplicates included, with
+		// the content hash (the emit-replay identity; it covers raw type IDs,
+		// so it only compares within one program).
+		for &p, i in program.procs {
+			label := p.name
+			if key, has_key := program.inst_keys[i]; has_key {
+				label = key
+			}
+			h := x64.proc_content_hash(&p)
+			fmt.sbprintf(&b, "praw %d %s iface=%v foreign=%v stub=%v wrapper=%v init=%v ctx=%v ret=%s h=%016x%016x\n",
+				i, label, p.from_interface, p.is_foreign, p.is_stub, p.is_builtin_wrapper, p.is_init, p.has_context,
+				types.type_key(&program.types, p.return_type), h.a, h.b)
+		}
 	}
 
 	proc_names := make([dynamic]string, 0, len(program.procs))

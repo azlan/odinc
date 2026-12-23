@@ -28682,6 +28682,16 @@ dump_emit_image :: proc(m: ^Module_Builder, offsets: []int, text: []u8, prefix: 
 		fmt.sbprintfln(&gb, "%d\t%d\t%v\t%s", off, types.size_of(&m.program.types, g.type), reach, g.name)
 	}
 	_ = os.write_entire_file(fmt.aprintf("%s.globals", prefix), strings.to_string(gb))
+	// The placed set: every procedure with a final text offset, so a pruned
+	// (replayed) build and a full build can be compared procedure by
+	// procedure.
+	plb := strings.builder_make(context.temp_allocator)
+	for &p, i in m.program.procs {
+		if i < len(offsets) && offsets[i] > 0 {
+			fmt.sbprintfln(&plb, "%d\t%d\t%s", i, offsets[i], p.name)
+		}
+	}
+	_ = os.write_entire_file(fmt.aprintf("%s.placed", prefix), strings.to_string(plb))
 }
 
 @(private)
