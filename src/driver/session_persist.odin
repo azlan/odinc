@@ -45,7 +45,7 @@ import x64 "../backend/x64"
 SESSION_PERSIST_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'S', 'E', 'S', '1'}
 
 @(private)
-SESSION_PERSIST_VERSION :: u16(10)
+SESSION_PERSIST_VERSION :: u16(11)
 
 // magic(8) + version(2) + flags(2) + slot(16) + payload length(8) +
 // imports(16) + skeleton(16) + type-table identity(8, the raw table hash) + main proc count(4)

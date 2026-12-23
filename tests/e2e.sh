@@ -7866,6 +7866,45 @@ EOF
 build_and_run rune_literal_invalid_constant 42 "$RUNE_LITERAL_INVALID"
 build_and_run_ssa rune_literal_invalid_constant 42 "$RUNE_LITERAL_INVALID"
 
+# #reverse over a string/string16 decodes runes from the end
+# (string_decode_last_rune / string16_decode_last_rune semantics): the index is
+# the rune start after subtracting the width. The generic loop used to walk raw
+# bytes (and UTF-16 units) backwards.
+REVERSE_STRING='package main
+main :: proc() -> int {
+	s := "a\xed\xe2\x82\xacb"
+	exp := [4]u32{0x62, 0x20ac, 0xfffd, 0x61}
+	expi := [4]int{5, 2, 1, 0}
+	n := 0
+	#reverse for c, i in s {
+		if n >= 4 { return 10 }
+		if u32(c) != exp[n] || i != expi[n] { return 1 + n }
+		n += 1
+	}
+	if n != 4 { return 20 }
+	m := 0
+	#reverse for c in s {
+		if u32(c) != exp[m] { return 30 + m }
+		m += 1
+	}
+	if m != 4 { return 40 }
+	units := []u16{0xD83D, 0xDE00, 0xD800}
+	s16 := string16(units)
+	k := 0
+	#reverse for c, i in s16 {
+		if k == 0 {
+			if u32(c) != 0xfffd || i != 2 { return 50 }
+		} else if k == 1 {
+			if u32(c) != 0x1f600 || i != 0 { return 51 }
+		}
+		k += 1
+	}
+	if k != 2 { return 52 }
+	return 42
+}'
+build_and_run reverse_string 42 "$REVERSE_STRING"
+build_and_run_ssa reverse_string 42 "$REVERSE_STRING"
+
 build_and_run switch_defer_and_float 42 'package main
 n: int = 0
 bump :: proc() { n += 1 }

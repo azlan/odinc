@@ -158,6 +158,7 @@ hs_stmt :: proc(h: ^Hasher, s: ^checked.Stmt) {
 	hs_str(h, s.label)
 	hs_bool(h, s.iter_ref)
 	hs_bool(h, s.key_ref)
+	hs_bool(h, s.reverse)
 	hs_int(h, s.key_local)
 	hs_int(h, s.value_local)
 	hs_bool(h, s.is_type_switch)

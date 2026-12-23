@@ -142,6 +142,8 @@ Stmt :: struct {
 	label: string,
 	iter_ref: bool,
 	key_ref: bool,
+	// For_String: iterate from the end with utf8/utf16 decode-last semantics.
+	reverse: bool,
 	// For_Map loop variable locals (-1 when absent or '_').
 	key_local: int,
 	value_local: int,

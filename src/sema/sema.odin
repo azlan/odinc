@@ -46056,7 +46056,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 			return nil, false
 		}
-		if iter_is_string && (stmt.expr.kind != .Call || nret == 1) && !stmt.reverse && !stmt.iter_ref {
+		if iter_is_string && (stmt.expr.kind != .Call || nret == 1) && (!stmt.reverse || !stmt.unroll) && !stmt.iter_ref {
 			if stmt.unroll && unroll.count > 0 {
 				diag.add(c.diags, stmt.expr.pos, "#unroll(%d) does not support strings", unroll.count)
 				return nil, false
@@ -46114,6 +46114,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				fs.key_local = declare_str_var(c, stmt.names[1], stmt.name_positions[1], types.INT)
 			}
 			fs.label = stmt.label
+			fs.reverse = stmt.reverse
 			push_loop_labels(c, stmt.label)
 			c.loop_depth += 1
 			c.break_depth += 1

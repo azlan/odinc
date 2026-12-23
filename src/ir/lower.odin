@@ -3206,6 +3206,8 @@ lower_for_string :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	idx_temp := alloca(&l.b, types.U64)
 	width_temp := alloca(&l.b, types.U64)
 	cp_temp := alloca(&l.b, types.U64)
+	end_temp := alloca(&l.b, types.U64)
+	start_temp := alloca(&l.b, types.U64)
 
 	v := lower_expr(l, stmt.expr)
 	if l.failed {
@@ -3234,7 +3236,13 @@ lower_for_string :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		store(&l.b, len_temp, pair_hi(&l.b, types.U64, v))
 	}
 
-	store(&l.b, idx_temp, const_int(&l.b, types.U64, 0))
+	if stmt.reverse {
+		// #reverse walks `end` down from len(s), decoding the last rune of
+		// s[:end] each step (the official lowering).
+		store(&l.b, end_temp, load(&l.b, len_temp, types.U64))
+	} else {
+		store(&l.b, idx_temp, const_int(&l.b, types.U64, 0))
+	}
 	cond_bb := create_block(&l.b)
 	decode_bb := create_block(&l.b)
 	post_bb := create_block(&l.b)
@@ -3242,19 +3250,115 @@ lower_for_string :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	br(&l.b, cond_bb)
 
 	open_block(l, cond_bb)
-	idx := load(&l.b, idx_temp, types.U64)
-	ln := load(&l.b, len_temp, types.U64)
-	cond_br(&l.b, icmp(&l.b, .Ult, types.BOOL, idx, ln), decode_bb, exit_bb)
+	idx := INVALID_VALUE
+	ln := INVALID_VALUE
+	if stmt.reverse {
+		cond_br(&l.b, icmp(&l.b, .Ugt, types.BOOL, load(&l.b, end_temp, types.U64), const_int(&l.b, types.U64, 0)), decode_bb, exit_bb)
+	} else {
+		idx = load(&l.b, idx_temp, types.U64)
+		ln = load(&l.b, len_temp, types.U64)
+		cond_br(&l.b, icmp(&l.b, .Ult, types.BOOL, idx, ln), decode_bb, exit_bb)
+	}
 
 	open_block(l, decode_bb)
 	ptr := load(&l.b, ptr_temp, types.U64)
-	byte_off := binary(&l.b, .Mul, types.U64, idx, const_int(&l.b, types.U64, elem_size))
-	addr := binary(&l.b, .Add, types.U64, ptr, byte_off)
-	rem := binary(&l.b, .Sub, types.U64, ln, idx)
-	if is_u16 {
-		lower_decode_utf16(l, addr, rem, cp_temp, width_temp)
+	if stmt.reverse {
+		end_v := load(&l.b, end_temp, types.U64)
+		start0 := binary(&l.b, .Sub, types.U64, end_v, const_int(&l.b, types.U64, 1))
+		store(&l.b, start_temp, start0)
+		if is_u16 {
+			// runtime.string16_decode_last_rune: the last unit's rune, a low
+			// surrogate pairs with the preceding high one (width 2 whenever a
+			// previous unit exists), unpaired surrogates are Rune_Error.
+			c_v := load_scalar_at(l, ptr, binary(&l.b, .Mul, types.U64, start0, const_int(&l.b, types.U64, 2)), types.U16)
+			cw := convert_value(l, c_v, types.U16, types.U64)
+			is_low := binary(&l.b, .And, types.BOOL,
+				icmp(&l.b, .Uge, types.BOOL, cw, const_int(&l.b, types.U64, 0xDC00)),
+				icmp(&l.b, .Ult, types.BOOL, cw, const_int(&l.b, types.U64, 0xE000)))
+			is_high := binary(&l.b, .And, types.BOOL,
+				icmp(&l.b, .Uge, types.BOOL, cw, const_int(&l.b, types.U64, 0xD800)),
+				icmp(&l.b, .Ult, types.BOOL, cw, const_int(&l.b, types.U64, 0xDC00)))
+			n_ge1 := icmp(&l.b, .Uge, types.BOOL, end_v, const_int(&l.b, types.U64, 2))
+			prev_pos := select_value(&l.b, types.U64, n_ge1,
+				binary(&l.b, .Sub, types.U64, start0, const_int(&l.b, types.U64, 1)),
+				const_int(&l.b, types.U64, 0))
+			prev_off := binary(&l.b, .Mul, types.U64, prev_pos, const_int(&l.b, types.U64, 2))
+			prev := convert_value(l, load_scalar_at(l, ptr, prev_off, types.U16), types.U16, types.U64)
+			prev_high := binary(&l.b, .And, types.BOOL,
+				icmp(&l.b, .Uge, types.BOOL, prev, const_int(&l.b, types.U64, 0xD800)),
+				icmp(&l.b, .Ult, types.BOOL, prev, const_int(&l.b, types.U64, 0xDC00)))
+			pair := binary(&l.b, .And, types.BOOL,
+				binary(&l.b, .And, types.BOOL, is_low, n_ge1), prev_high)
+			combined := binary(&l.b, .Add, types.U64,
+				binary(&l.b, .Or, types.U64,
+					binary(&l.b, .Shl, types.U64,
+						binary(&l.b, .Sub, types.U64, prev, const_int(&l.b, types.U64, 0xD800)),
+						const_int(&l.b, types.U64, 10)),
+					binary(&l.b, .Sub, types.U64, cw, const_int(&l.b, types.U64, 0xDC00))),
+				const_int(&l.b, types.U64, 0x10000))
+			bad := binary(&l.b, .Or, types.BOOL, is_low, is_high)
+			cp_v := select_value(&l.b, types.U64, pair, combined,
+				select_value(&l.b, types.U64, bad, const_int(&l.b, types.U64, 0xFFFD), cw))
+			store(&l.b, cp_temp, cp_v)
+			w_v := select_value(&l.b, types.U64,
+				binary(&l.b, .And, types.BOOL, is_low, n_ge1),
+				const_int(&l.b, types.U64, 2), const_int(&l.b, types.U64, 1))
+			store(&l.b, width_temp, w_v)
+		} else {
+			// runtime.string_decode_last_rune: an ASCII last byte is its own
+			// rune, otherwise scan back to the lead byte (at most 4 bytes) and
+			// decode s[start:end].
+			scan_bb := create_block(&l.b)
+			check_bb := create_block(&l.b)
+			scan_done_bb := create_block(&l.b)
+			first := load_scalar_at(l, ptr, start0, types.U8)
+			firstw := convert_value(l, first, types.U8, types.U64)
+			limit_v := select_value(&l.b, types.U64,
+				icmp(&l.b, .Ugt, types.BOOL, end_v, const_int(&l.b, types.U64, 4)),
+				binary(&l.b, .Sub, types.U64, end_v, const_int(&l.b, types.U64, 4)),
+				const_int(&l.b, types.U64, 0))
+			cond_br(&l.b, icmp(&l.b, .Ult, types.BOOL, firstw, const_int(&l.b, types.U64, 0x80)), scan_done_bb, scan_bb)
+			open_block(l, scan_bb)
+			st := binary(&l.b, .Sub, types.U64, load(&l.b, start_temp, types.U64), const_int(&l.b, types.U64, 1))
+			store(&l.b, start_temp, st)
+			cond_br(&l.b, icmp(&l.b, .Ge, types.BOOL, st, limit_v), check_bb, scan_done_bb)
+			open_block(l, check_bb)
+			cb := load_scalar_at(l, ptr, st, types.U8)
+			cbw := convert_value(l, cb, types.U8, types.U64)
+			is_cont := icmp(&l.b, .Eq, types.BOOL,
+				binary(&l.b, .And, types.U64, cbw, const_int(&l.b, types.U64, 0xC0)),
+				const_int(&l.b, types.U64, 0x80))
+			cond_br(&l.b, is_cont, scan_bb, scan_done_bb)
+			open_block(l, scan_done_bb)
+			st2 := load(&l.b, start_temp, types.U64)
+			clamped := select_value(&l.b, types.U64,
+				icmp(&l.b, .Lt, types.BOOL, st2, const_int(&l.b, types.U64, 0)),
+				const_int(&l.b, types.U64, 0), st2)
+			store(&l.b, start_temp, clamped)
+			st3 := load(&l.b, start_temp, types.U64)
+			addr_r := binary(&l.b, .Add, types.U64, ptr, st3)
+			rem_r := binary(&l.b, .Sub, types.U64, end_v, st3)
+			lower_decode_utf8(l, addr_r, rem_r, cp_temp, width_temp)
+			// Bytes from `start` not forming one rune ending at `end` are
+			// Rune_Error of width 1.
+			sum := binary(&l.b, .Add, types.U64, st3, load(&l.b, width_temp, types.U64))
+			mismatch := icmp(&l.b, .Ne, types.BOOL, sum, end_v)
+			store(&l.b, cp_temp, select_value(&l.b, types.U64, mismatch,
+				const_int(&l.b, types.U64, 0xFFFD), load(&l.b, cp_temp, types.U64)))
+			store(&l.b, width_temp, select_value(&l.b, types.U64, mismatch,
+				const_int(&l.b, types.U64, 1), load(&l.b, width_temp, types.U64)))
+		}
+		e2 := binary(&l.b, .Sub, types.U64, end_v, load(&l.b, width_temp, types.U64))
+		store(&l.b, end_temp, e2)
 	} else {
-		lower_decode_utf8(l, addr, rem, cp_temp, width_temp)
+		byte_off := binary(&l.b, .Mul, types.U64, idx, const_int(&l.b, types.U64, elem_size))
+		addr := binary(&l.b, .Add, types.U64, ptr, byte_off)
+		rem := binary(&l.b, .Sub, types.U64, ln, idx)
+		if is_u16 {
+			lower_decode_utf16(l, addr, rem, cp_temp, width_temp)
+		} else {
+			lower_decode_utf8(l, addr, rem, cp_temp, width_temp)
+		}
 	}
 	if l.failed {
 		return
@@ -3272,7 +3376,13 @@ lower_for_string :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		if l.failed {
 			return
 		}
-		store(&l.b, slot, as_type(l, idx, l.pd.locals[stmt.key_local].type))
+		key_v := idx
+		if stmt.reverse {
+			// The index variable is the rune start, bound after the width
+			// is subtracted (the official lowering).
+			key_v = load(&l.b, end_temp, types.U64)
+		}
+		store(&l.b, slot, as_type(l, key_v, l.pd.locals[stmt.key_local].type))
 	}
 
 	mark := len(l.defers)
@@ -3300,8 +3410,10 @@ lower_for_string :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	pop(&l.loops)
 
 	open_block(l, post_bb)
-	next_idx := binary(&l.b, .Add, types.U64, load(&l.b, idx_temp, types.U64), load(&l.b, width_temp, types.U64))
-	store(&l.b, idx_temp, next_idx)
+	if !stmt.reverse {
+		next_idx := binary(&l.b, .Add, types.U64, load(&l.b, idx_temp, types.U64), load(&l.b, width_temp, types.U64))
+		store(&l.b, idx_temp, next_idx)
+	}
 	br(&l.b, cond_bb)
 
 	open_block(l, exit_bb)

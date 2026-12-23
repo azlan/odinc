@@ -1058,6 +1058,7 @@ put_stmt :: proc(w: ^persist.Writer, s: ^Stmt, expr_index: map[^Expr]int, stmt_i
 	persist.put_str(w, s.label)
 	persist.put_bool(w, s.iter_ref)
 	persist.put_bool(w, s.key_ref)
+	persist.put_bool(w, s.reverse)
 	persist.put_int(w, s.key_local)
 	persist.put_int(w, s.value_local)
 	persist.put_bool(w, s.is_type_switch)
@@ -1092,6 +1093,7 @@ Stmt_Head :: struct #packed {
 Stmt_Tail :: struct #packed {
 	iter_ref:       bool,
 	key_ref:        bool,
+	reverse:        bool,
 	key_local:      i64,
 	value_local:    i64,
 	is_type_switch: bool,
@@ -1100,7 +1102,7 @@ Stmt_Tail :: struct #packed {
 }
 
 #assert(size_of(Stmt_Head) == 4 + 8 + 1 + 1 + 8)
-#assert(size_of(Stmt_Tail) == 1 + 1 + 8 + 8 + 1 + 8 + 1)
+#assert(size_of(Stmt_Tail) == 1 + 1 + 1 + 8 + 8 + 1 + 8 + 1)
 
 @(private)
 get_stmt :: proc(r: ^persist.Reader, s: ^Stmt, expr_pool: []^Expr, stmt_pool: []^Stmt) {
@@ -1154,6 +1156,7 @@ get_stmt :: proc(r: ^persist.Reader, s: ^Stmt, expr_pool: []^Expr, stmt_pool: []
 	tail := (^Stmt_Tail)(raw_data(tail_bytes))
 	s.iter_ref = tail.iter_ref
 	s.key_ref = tail.key_ref
+	s.reverse = tail.reverse
 	s.key_local = int(tail.key_local)
 	s.value_local = int(tail.value_local)
 	s.is_type_switch = tail.is_type_switch

@@ -26024,6 +26024,8 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		idx_temp := alloc_temp(p, 8)
 		width_temp := alloc_temp(p, 8)
 		cp_temp := alloc_temp(p, 8)
+		dec_len_temp := alloc_temp(p, 8)
+		end_temp := alloc_temp(p, 8)
 		emit_expr(p, stmt.expr)
 		if ptr_elem_kind_fs == .String {
 			mov_r64_r64(e, .RCX, .RAX)
@@ -26061,16 +26063,129 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			mov_r64_m64(e, .RAX, .RBP, -i32(hdr_temp) + 8)
 			mov_m64_r64(e, .RBP, -i32(len_temp), .RAX)
 		}
-		xor_r32_r32(e, .RAX, .RAX)
-		mov_m64_r64(e, .RBP, -i32(idx_temp), .RAX)
+		if stmt.reverse {
+			// #reverse walks offsets downwards from len(s) to 0, decoding the
+			// last rune of s[:end] each step (see the official lowering).
+			mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
+			mov_m64_r64(e, .RBP, -i32(end_temp), .RAX)
+		} else {
+			xor_r32_r32(e, .RAX, .RAX)
+			mov_m64_r64(e, .RBP, -i32(idx_temp), .RAX)
+			mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
+			mov_m64_r64(e, .RBP, -i32(dec_len_temp), .RAX)
+		}
 		cond_label := new_label(p)
 		post_label := new_label(p)
 		end_label := new_label(p)
 		bind_label(p, cond_label)
-		mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
-		mov_r64_m64(e, .RCX, .RBP, -i32(len_temp))
-		cmp_r64_r64(e, .RAX, .RCX)
-		emit_jcc(p, .AE, end_label)
+		if stmt.reverse {
+			mov_r64_m64(e, .RAX, .RBP, -i32(end_temp))
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, end_label)
+		} else {
+			mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
+			mov_r64_m64(e, .RCX, .RBP, -i32(len_temp))
+			cmp_r64_r64(e, .RAX, .RCX)
+			emit_jcc(p, .AE, end_label)
+		}
+		inv_l := new_label(p)
+		dec_done_l := new_label(p)
+		two_l := new_label(p)
+		three_l := new_label(p)
+		four_l := new_label(p)
+		if stmt.reverse {
+			// Find the start of the rune that ends at `end` and decode
+			// s[start:end] with the shared decoder below (UTF-8) or decode the
+			// last UTF-16 unit directly (surrogate pair aware).
+			mov_r64_m64(e, .RAX, .RBP, -i32(end_temp))
+			sub_r64_imm32(e, .RAX, 1)
+			mov_m64_r64(e, .RBP, -i32(idx_temp), .RAX)
+			if is_u16_fs {
+				rev_u16_self_l := new_label(p)
+				rev_u16_set_l := new_label(p)
+				rev_u16_skip_l := new_label(p)
+				mov_r64_imm64(e, .RAX, 0xFFFD)
+				mov_m64_r64(e, .RBP, -i32(cp_temp), .RAX)
+				mov_r64_imm64(e, .RAX, 1)
+				mov_m64_r64(e, .RBP, -i32(width_temp), .RAX)
+				mov_r64_m64(e, .R8, .RBP, -i32(ptr_temp))
+				mov_r64_m64(e, .R9, .RBP, -i32(idx_temp))
+				add_r64_r64(e, .R9, .R9)
+				add_r64_r64(e, .R8, .R9)
+				movzx_r64_m16(e, .RAX, .R8, 0)
+				cmp_r64_imm32(e, .RAX, 0xDC00)
+				emit_jcc(p, .B, rev_u16_self_l)
+				cmp_r64_imm32(e, .RAX, 0xE000)
+				emit_jcc(p, .AE, rev_u16_self_l)
+				// A low surrogate: pair with the preceding high surrogate
+				// when there is one (the width is 2 either way if n >= 1).
+				mov_r64_m64(e, .RDX, .RBP, -i32(idx_temp))
+				test_r64_r64(e, .RDX, .RDX)
+				emit_jcc(p, .E, rev_u16_skip_l)
+				mov_r64_imm64(e, .RDX, 2)
+				mov_m64_r64(e, .RBP, -i32(width_temp), .RDX)
+				movzx_r64_m16(e, .RDX, .R8, -2)
+				cmp_r64_imm32(e, .RDX, 0xD800)
+				emit_jcc(p, .B, rev_u16_skip_l)
+				cmp_r64_imm32(e, .RDX, 0xDC00)
+				emit_jcc(p, .AE, rev_u16_skip_l)
+				sub_r64_imm32(e, .RDX, 0xD800)
+				shl_r64_imm8(e, .RDX, 10)
+				sub_r64_imm32(e, .RAX, 0xDC00)
+				add_r64_r64(e, .RDX, .RAX)
+				add_r64_imm32(e, .RDX, 0x10000)
+				mov_m64_r64(e, .RBP, -i32(cp_temp), .RDX)
+				emit_jmp(p, dec_done_l)
+				bind_label(p, rev_u16_self_l)
+				cmp_r64_imm32(e, .RAX, 0xD800)
+				emit_jcc(p, .B, rev_u16_set_l)
+				cmp_r64_imm32(e, .RAX, 0xE000)
+				emit_jcc(p, .B, rev_u16_skip_l)
+				bind_label(p, rev_u16_set_l)
+				mov_m64_r64(e, .RBP, -i32(cp_temp), .RAX)
+				bind_label(p, rev_u16_skip_l)
+				emit_jmp(p, dec_done_l)
+			} else {
+				// ASCII at end-1 is a one-byte rune: no scan needed. Otherwise
+				// scan back to the lead byte, at most UTF_MAX bytes.
+				rev_u8_ready_l := new_label(p)
+				mov_r64_m64(e, .R8, .RBP, -i32(ptr_temp))
+				add_r64_r64(e, .R8, .RAX)
+				movzx_r32_m8(e, .RCX, .R8, 0)
+				cmp_r64_imm32(e, .RCX, 0x80)
+				emit_jcc(p, .B, rev_u8_ready_l)
+				mov_r64_m64(e, .RDX, .RBP, -i32(end_temp))
+				sub_r64_imm32(e, .RDX, 4)
+				rev_u8_limit_l := new_label(p)
+				cmp_r64_imm32(e, .RDX, 0)
+				emit_jcc(p, .GE, rev_u8_limit_l)
+				xor_r32_r32(e, .RDX, .RDX)
+				bind_label(p, rev_u8_limit_l)
+				rev_u8_scan_l := new_label(p)
+				rev_u8_done_l := new_label(p)
+				bind_label(p, rev_u8_scan_l)
+				sub_r64_imm32(e, .RAX, 1)
+				cmp_r64_r64(e, .RAX, .RDX)
+				emit_jcc(p, .L, rev_u8_done_l)
+				mov_r64_m64(e, .R8, .RBP, -i32(ptr_temp))
+				add_r64_r64(e, .R8, .RAX)
+				movzx_r32_m8(e, .RCX, .R8, 0)
+				and_r64_imm32(e, .RCX, 0xC0)
+				cmp_r64_imm32(e, .RCX, 0x80)
+				emit_jcc(p, .E, rev_u8_scan_l)
+				bind_label(p, rev_u8_done_l)
+				rev_u8_clamp_l := new_label(p)
+				cmp_r64_imm32(e, .RAX, 0)
+				emit_jcc(p, .GE, rev_u8_clamp_l)
+				xor_r32_r32(e, .RAX, .RAX)
+				bind_label(p, rev_u8_clamp_l)
+				mov_m64_r64(e, .RBP, -i32(idx_temp), .RAX)
+				bind_label(p, rev_u8_ready_l)
+				// The decode is bounded by `end`, not by the string length.
+				mov_r64_m64(e, .RAX, .RBP, -i32(end_temp))
+				mov_m64_r64(e, .RBP, -i32(dec_len_temp), .RAX)
+			}
+		}
 		// decode rune at ptr+idx into cp_temp, width into width_temp
 		mov_r64_m64(e, .R8, .RBP, -i32(ptr_temp))
 		mov_r64_m64(e, .R9, .RBP, -i32(idx_temp))
@@ -26081,11 +26196,6 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		mov_m64_r64(e, .RBP, -i32(cp_temp), .RAX)
 		mov_r64_imm64(e, .RAX, 1)
 		mov_m64_r64(e, .RBP, -i32(width_temp), .RAX)
-		inv_l := new_label(p)
-		dec_done_l := new_label(p)
-		two_l := new_label(p)
-		three_l := new_label(p)
-		four_l := new_label(p)
 		if is_u16_fs {
 			// UTF-16: RCX = u16 unit; combine surrogate pairs, unpaired -> FFFD.
 			u16_high_l := new_label(p)
@@ -26100,7 +26210,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			bind_label(p, u16_high_l)
 			mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
 			add_r64_imm32(e, .RAX, 1)
-			mov_r64_m64(e, .RDX, .RBP, -i32(len_temp))
+			mov_r64_m64(e, .RDX, .RBP, -i32(dec_len_temp))
 			cmp_r64_r64(e, .RAX, .RDX)
 			emit_jcc(p, .AE, u16_fffd_l)
 			movzx_r64_m16(e, .RDX, .R8, 2)
@@ -26137,7 +26247,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		emit_jcc(p, .AE, inv_l)
 		bind_label(p, four_l)
 		// remaining >= 4?
-		mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
+		mov_r64_m64(e, .RAX, .RBP, -i32(dec_len_temp))
 		mov_r64_m64(e, .RDX, .RBP, -i32(idx_temp))
 		sub_r64_r64(e, .RAX, .RDX)
 		cmp_r64_imm32(e, .RAX, 4)
@@ -26180,7 +26290,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		mov_m64_r64(e, .RBP, -i32(width_temp), .RAX)
 		emit_jmp(p, dec_done_l)
 		bind_label(p, three_l)
-		mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
+		mov_r64_m64(e, .RAX, .RBP, -i32(dec_len_temp))
 		mov_r64_m64(e, .RDX, .RBP, -i32(idx_temp))
 		sub_r64_r64(e, .RAX, .RDX)
 		cmp_r64_imm32(e, .RAX, 3)
@@ -26217,7 +26327,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		emit_jcc(p, .B, inv_l)
 		emit_jmp(p, dec_done_l)
 		bind_label(p, two_l)
-		mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
+		mov_r64_m64(e, .RAX, .RBP, -i32(dec_len_temp))
 		mov_r64_m64(e, .RDX, .RBP, -i32(idx_temp))
 		sub_r64_r64(e, .RAX, .RDX)
 		cmp_r64_imm32(e, .RAX, 2)
@@ -26243,12 +26353,40 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		mov_r64_imm64(e, .RAX, 1)
 		mov_m64_r64(e, .RBP, -i32(width_temp), .RAX)
 		bind_label(p, dec_done_l)
+		if stmt.reverse {
+			if !is_u16_fs {
+				// If the bytes from `start` do not form one rune ending at
+				// `end`, the runtime reports Rune_Error of width 1.
+				rev_fix_ok_l := new_label(p)
+				mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
+				mov_r64_m64(e, .RCX, .RBP, -i32(width_temp))
+				add_r64_r64(e, .RAX, .RCX)
+				mov_r64_m64(e, .RDX, .RBP, -i32(end_temp))
+				cmp_r64_r64(e, .RAX, .RDX)
+				emit_jcc(p, .E, rev_fix_ok_l)
+				mov_r64_imm64(e, .RAX, 0xFFFD)
+				mov_m64_r64(e, .RBP, -i32(cp_temp), .RAX)
+				mov_r64_imm64(e, .RAX, 1)
+				mov_m64_r64(e, .RBP, -i32(width_temp), .RAX)
+				bind_label(p, rev_fix_ok_l)
+			}
+			// The official lowering subtracts the width before binding: the
+			// index variable is the rune start.
+			mov_r64_m64(e, .RAX, .RBP, -i32(end_temp))
+			mov_r64_m64(e, .RCX, .RBP, -i32(width_temp))
+			sub_r64_r64(e, .RAX, .RCX)
+			mov_m64_r64(e, .RBP, -i32(end_temp), .RAX)
+		}
 		if stmt.value_local >= 0 {
 			mov_r64_m64(e, .RAX, .RBP, -i32(cp_temp))
 			mov_m32_r64(e, .RBP, local_disp_of(p, stmt.value_local), .RAX)
 		}
 		if stmt.key_local >= 0 {
-			mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
+			if stmt.reverse {
+				mov_r64_m64(e, .RAX, .RBP, -i32(end_temp))
+			} else {
+				mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
+			}
 			mov_m64_r64(e, .RBP, local_disp_of(p, stmt.key_local), .RAX)
 		}
 		loop_defer_mark_fs := len(p.defers)
@@ -26263,10 +26401,12 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		// the .For and .For_Map paths below.
 		emit_and_pop_defers(p, loop_defer_mark_fs)
 		bind_label(p, post_label)
-		mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
-		mov_r64_m64(e, .RCX, .RBP, -i32(width_temp))
-		add_r64_r64(e, .RAX, .RCX)
-		mov_m64_r64(e, .RBP, -i32(idx_temp), .RAX)
+		if !stmt.reverse {
+			mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
+			mov_r64_m64(e, .RCX, .RBP, -i32(width_temp))
+			add_r64_r64(e, .RAX, .RCX)
+			mov_m64_r64(e, .RBP, -i32(idx_temp), .RAX)
+		}
 		emit_jmp(p, cond_label)
 		bind_label(p, end_label)
 
