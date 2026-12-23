@@ -836,6 +836,69 @@ and interface store checks pass, and the only failing unit package is
 `src/backend/llvm` (`test_emit_llvm_scalar_corpus`, a pre-existing
 failure in the paused LLVM backend).
 
+**Round 2** (after M8.240 was merged into main, rebased on top of the
+zero-sized / invert-if encoder fixes, canonical type ids and a sema perf
+round). Re-measured baseline: OLS exe 5,218,800 B, test exe 6,940,288 B,
+suite 336.5 / 336.3 G instructions (median 336.4 G), hello 401,984 B
+(233,940 instructions), bst 447,136 B. Three encoder-level fixes landed,
+each measured on OLS and the SSA micros:
+
+1. *Memory-to-memory moves* (`b6c7b901`): a `Mov` between two frame
+   slots went through RAX saved on the stack (4 instructions, 10 bytes);
+   `push qword [src]; pop qword [dst]` clobbers no register (2
+   instructions, 6 bytes). `pressure_loop` 166.0 -> 146.0 M
+   instructions, OLS test exe 6,940,288 -> 6,919,808 B, suite median
+   336.4 -> 335.5 G. Cycles stay flat (median 69.3 -> 71.9 M on the
+   micro, min 62.5 -> 65.1 M): four micro-ops either way, and the
+   staged form has no store-forward chain.
+2. *`imul` with a spilled multiplicand* (`6a58f9f1`): the three-operand
+   encoding takes the memory source directly, one instruction instead
+   of the load plus multiply. `pressure_loop` 146.0 -> 126.0 M,
+   `pressure_straight` 112 -> 109, OLS test exe 6,919,808 -> 6,911,616 B,
+   OLS exe 5,218,800 -> 5,198,320 B; suite interleaved A/B median
+   336.3 -> 335.9 G.
+3. *Commutative operand swap* (`59175f98`): when allocation put the
+   second source of `add/and/or/xor/imul` in the destination register,
+   the encoder still copied both operands around; accumulating the first
+   source into the ready register needs no copy (the flags are
+   identical). `call_heavy` 120.0 -> 100.0 M (exactly the direct
+   emitter's 100.0 M), `pressure_straight` 109 -> 105, `fib30` 71.4 ->
+   68.7 M, OLS test exe 6,911,616 -> 6,899,328 B, OLS exe 5,198,320 ->
+   5,190,128 B; suite interleaved A/B median 336.9 -> 335.1 G.
+
+Final micro table (direct / SSA): `call_heavy` 100.0 M / **100.0 M**,
+`pressure_loop` 124.0 M / **126.0 M**, `pressure_straight` 100 / **106**,
+`fib30` 64.6 M / **68.7 M** - from 190.0 / 209.0 / 149 / 82.1 M at the
+start of the round. Final OLS: exe **5,190,128 B** (-28,672, -0.55%),
+test exe **6,899,328 B**, text 4,880,892 B, suite **335.1 G** (median,
+-0.4%); bst 443,040 B; hello unchanged at 401,984 B.
+
+**Call-site shuffles: investigated, no allocator change landed.** The
+fixed-hint mechanism already records one preferred ABI location per
+vreg word from the first `Mov` against a fixed register, and
+`ra_pick_regs` honors it whenever the segment covers the hint position
+and the register is free of active segments and loop reservations. The
+moves that remain are not a missing hint: (a) a value live across the
+call cannot stay in a caller-saved argument register, so its in/out
+copies are inherent; (b) every argument register is live at the call at
+once, so under pressure some hints must lose; (c) parallel-copy group
+destinations interfere with their sources by construction
+(`ra_build_liveness` gives group defs position `2i`), so a group pair can
+never share a register even when the copy is the source's last use -
+changing that would be a real allocator project with its own correctness
+risk, and the near-call reg-reg count is essentially unchanged by this
+round (66,485 -> 66,290 across 21,468 calls; direct 5,054). The
+loop-carried / 2-address copy side is where the measured wins are.
+
+**Round 2 correctness.** `src/ir` 54/54, `src/backend/x64` 148/148,
+`src/sema` 64/64, OLS suite under SSA 1115/1115, codegen fuzzer 460
+programs over seeds 1-3 with 0 findings, default e2e 1595/1595 PASS, and
+the forced-SSA sweep 1550 ok / 43 failed with exactly the same 43 names
+as round 1 (the incremental / daemon / emit-replay / session /
+interface-cache family), no semantic failure. hello prints `hi` on both
+backends (401,984 B SSA / 418,368 B direct, under 500 KB).
+
+
 ## M8.234 (tentative) Stack and frame size: the SSA self-build census, near-optimal layout, two stack fixes
 
 **Summary.** Measured every SSA frame of a near-full SSA self build and the
