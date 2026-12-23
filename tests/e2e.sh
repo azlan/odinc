@@ -9182,6 +9182,30 @@ main :: proc() -> int {
 	return 42
 }'
 
+# The fixed-capacity dynamic array is element storage + a length word, rounded
+# to its own alignment: a 16-aligned element pads the tail.
+build_and_run fixed_cap_dynamic_layout 42 'package main
+D1 :: [dynamic; 1]i128
+D3 :: [dynamic; 3]u128
+D3w :: [dynamic; 3]u64
+DS :: struct { x: u8, d: [dynamic; 2]i128 }
+main :: proc() -> int {
+	if size_of(D1) != 32 || align_of(D1) != 16 { return 1 }
+	if size_of(D3) != 64 || align_of(D3) != 16 { return 2 }
+	if size_of(D3w) != 32 || align_of(D3w) != 8 { return 3 }
+	if size_of(DS) != 64 || align_of(DS) != 16 || offset_of(DS, d) != 16 { return 4 }
+	return 42
+}'
+
+build_and_run_ssa fixed_cap_dynamic_layout_ssa 42 'package main
+D1 :: [dynamic; 1]i128
+D3w :: [dynamic; 3]u64
+main :: proc() -> int {
+	if size_of(D1) != 32 || align_of(D1) != 16 { return 1 }
+	if size_of(D3w) != 32 || align_of(D3w) != 8 { return 3 }
+	return 42
+}'
+
 build_and_run union_basics 42 'package main
 U :: union { int, string }
 P :: struct { x: int }

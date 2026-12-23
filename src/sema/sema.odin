@@ -51634,11 +51634,11 @@ types.add_alias(&program.types, cd.name, tid)
 		if dinf_lu.kind != .Dynamic || !dinf_lu.is_fixed_cap {
 			continue
 		}
-		dlen_off_lu := types.fixed_cap_len_offset(&program.types, dinf_lu.elem, dinf_lu.array_len)
 		dal_lu := types.align_of(&program.types, dinf_lu.elem)
 		if dal_lu < 8 { dal_lu = 8 }
-		if dinf_lu.size != dlen_off_lu + 8 || dinf_lu.align != dal_lu {
-			dinf_lu.size = dlen_off_lu + 8
+		dsz_lu, _ := types.fixed_cap_layout(&program.types, dinf_lu.elem, dinf_lu.array_len)
+		if dinf_lu.size != dsz_lu || dinf_lu.align != dal_lu {
+			dinf_lu.size = dsz_lu
 			dinf_lu.align = dal_lu
 			dyn_changed_lu = true
 		}

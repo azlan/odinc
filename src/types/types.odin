@@ -2025,6 +2025,18 @@ fixed_cap_len_offset :: proc(t: ^Table, elem: ID, cap: int) -> int {
 	return (raw + 7) &~ 7
 }
 
+// fixed_cap_layout returns the size and alignment of a fixed-capacity
+// dynamic array: the element storage, the length field, padded to the array's
+// own alignment (a 16-aligned element rounds the tail up).
+fixed_cap_layout :: proc(t: ^Table, elem: ID, cap: int) -> (size, align: int) {
+	len_off := fixed_cap_len_offset(t, elem, cap)
+	align = align_of(t, elem)
+	if align < 8 { align = 8 }
+	raw := len_off + 8
+	size = (raw + align - 1) &~ (align - 1)
+	return
+}
+
 add_fixed_dynamic :: proc(t: ^Table, elem: ID, cap: int) -> ID {
 	for id in 0 ..< len(t.infos) {
 		info_f := &t.infos[id]
@@ -2033,13 +2045,13 @@ add_fixed_dynamic :: proc(t: ^Table, elem: ID, cap: int) -> ID {
 		}
 	}
 	einfo := info_of(t, elem)
-	len_off := fixed_cap_len_offset(t, elem, cap)
 	al := align_of(t, elem)
 	if al < 8 { al = 8 }
 	dyn_name := fmt.aprintf("[dynamic; %d]%s", cap, einfo.name)
+	size, _ := fixed_cap_layout(t, elem, cap)
 	append_fast(&t.infos, Info{
 		kind = .Dynamic,
-		size = len_off + 8,
+		size = size,
 		align = al,
 		elem = elem,
 		array_len = cap,
