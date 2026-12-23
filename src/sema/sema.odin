@@ -29758,7 +29758,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.kind = .Local
 				out.local = index
 			}
-			return out
+			// Reference locals (for-& loop variables, &-bound map values and
+			// type-switch cases) store the referenced value's address; every
+			// expression use sees the value itself, so the use is a deref of
+			// the stored address. The declared type stays the pointer for the
+			// binding statements and the backends.
+			return deref_ref_local(c, out)
 		}
 
 		// Mangled names embed the original after the first '$' (e.g.
@@ -45464,6 +45469,12 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			enum_iter_id := enum_probe_id
 			ei_ptr := find_enum_info(c.enums, enum_iter_id)
 			if ei_ptr != nil {
+				if stmt.iter_ref {
+					// An enum member is a constant, not a place: the reference
+					// rejects a '&' binding.
+					diag.add(c.diags, stmt.name_positions[0], "The element variable '%s' cannot be made addressable", stmt.names[0])
+					return nil, false
+				}
 				if !check_unroll_names(c, stmt, unroll) {
 					return nil, false
 				}
@@ -45606,6 +45617,12 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				}
 			}
 			if bs_type_1 != types.INVALID {
+				if stmt.iter_ref {
+					// A bit-set element is a computed value, not a place: the
+					// reference rejects a '&' binding.
+					diag.add(c.diags, stmt.name_positions[0], "The element variable '%s' cannot be made addressable", stmt.names[0])
+					return nil, false
+				}
 				if stmt.unroll {
 					diag.add(c.diags, stmt.expr.pos, "cannot iterate over a bit_set in an '#unroll for' statement")
 					return nil, false
