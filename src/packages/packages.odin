@@ -4563,7 +4563,9 @@ merge_into_main :: proc(ctx: ^Load_Context) #no_bounds_check {
 		gi += 1
 	}
 	for sd in main.structs {
-		new_structs[si] = sd
+		cs := sd
+		cs.source_id = 1
+		new_structs[si] = cs
 		si += 1
 	}
 	for ed in main.enums {
@@ -4616,7 +4618,14 @@ merge_into_main :: proc(ctx: ^Load_Context) #no_bounds_check {
 	// only within the same source file. Merged declarations keep theirs.
 	// Package 0's files beyond the main file (a directory entry) are merged
 	// like imported files; the main file keeps source id 1.
+	//
+	// The same numbering fills the source map the diagnostics are rendered
+	// against: a diagnostic carries only a file-relative byte offset, so the
+	// source id stamped next to it is what turns that offset into an exact
+	// file:line:col. Entry files are not read by the loader (the driver
+	// parses them), so their entries in the map are filled by the driver.
 	next_src_id: u32 = 2
+	src_table: [dynamic]diag.Source_File
 	for i in 0 ..< n {
 		files_i := ctx.packages[i].files
 		start := 1 if i == 0 else 0
@@ -4627,6 +4636,12 @@ merge_into_main :: proc(ctx: ^Load_Context) #no_bounds_check {
 			}
 			src_id := next_src_id
 			next_src_id += 1
+			if int(src_id) >= len(src_table) {
+				resize(&src_table, int(src_id) + 1)
+			}
+			if loc := file_loc_of(ctx, f); loc != nil {
+				src_table[src_id] = diag.Source_File{path = strings.clone(loc.path, context.allocator), text = loc.text}
+			}
 			for pd in f.procs {
 				cp := pd
 				cp.source_id = src_id
@@ -4648,7 +4663,9 @@ merge_into_main :: proc(ctx: ^Load_Context) #no_bounds_check {
 				gi += 1
 			}
 			for sd in f.structs {
-				new_structs[si] = sd
+				cs := sd
+				cs.source_id = src_id
+				new_structs[si] = cs
 				si += 1
 			}
 			for ed in f.enums {
@@ -4841,5 +4858,11 @@ merge_into_main :: proc(ctx: ^Load_Context) #no_bounds_check {
 			ast.destroy_file(f)
 			f = nil
 		}
+	}
+	// Hand the source map to the diagnostic list it describes. Entry files
+	// (ids 1..len(entry.files)) stay empty here: the driver fills them.
+	if ctx.diags != nil {
+		diag.source_map_destroy(&ctx.diags.sources)
+		ctx.diags.sources.files = src_table[:]
 	}
 }

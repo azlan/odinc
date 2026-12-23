@@ -348,6 +348,10 @@ Struct_Decl :: struct {
 	when_tag: When_Tag,
 	// `struct(...) where cond`: evaluated per instantiation.
 	where_expr: ^Expr,
+	// Identity of the source file this declaration was parsed from (0 when
+	// unknown). Positions are file-relative, so a diagnostic pointing into
+	// this declaration is only attributable with the file identity.
+	source_id: u32,
 }
 
 Enum_Field :: struct {
