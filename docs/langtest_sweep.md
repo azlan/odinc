@@ -19,8 +19,8 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | `tests/issues` | **mixed** | 284 directories (round 52 re-run, `docs/sweep_round52.tsv`): 162 PASS, 103 PASS (both reject), 10 ORACLE_FAIL, 8 SKIP, 1 DIFF (round 49 was 159/96/17/8/2 plus 2 OUR_BUILD_FAIL). The round-49 table further down is the previous snapshot; the Round 52 section at the end classifies every remaining non-PASS entry. |
 | `tests/issues` | **mixed** | Round 55 re-ran all 284 directories (`docs/sweep_round55.tsv`): **167 PASS, 104 PASS (both reject), 9 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF**. The ordinary directories are unchanged from round 54; the difference is the 4 multi-package recipe directories: `test_paths_identity` and `test_paths_sandbox` now **PASS** their official run.sh recipes, while `test_paths_needed` and `test_issue_4273` are **BLOCKED** on shared-library output (`-build-mode:dll`, documented in the Round 55 section). The 4 remaining SKIPs are Windows-only directories. A later round (57) closed 8 of the 9 ORACLE_FAILs: **167 PASS, 112 PASS (both reject), 1 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF**. |
 | `tests/issues` | **mixed** | Round 63 re-ran all 287 directories (`docs/sweep_round63.tsv`): **170 PASS, 112 PASS (both reject), 1 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF** - the same classification, mode and detail for every directory as round 62 (zero delta), after the 64 commits merged since. See the Round 63 section. |
-| `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
-| `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
+| `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). Re-audited 2026-12-23 at oracle `fbea30ba6`: still 23/23 with identical output; the round's 96-case differential probe set found two more odinc rejections of oracle-valid code (both fixed, see the parapoly round section). |
+| `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. Its generated corpora (struct 300 pairs/200 procs, spec 120/200, union 20) do build and exit 0 under odinc and the oracle alike. |
 | `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
 
 ## Fixed in this sweep (commit `dae2c51`)
@@ -194,6 +194,68 @@ Remaining in those tests (pre-existing, exposed once the hang was gone):
 iteration (already wrong without `#unroll`), and `unroll_by_ref` fails to find
 an element through a returned `&p` in an unrolled body. Neither involves
 enum-keyed arrays.
+
+## Round: parapoly re-audit (2026-12-23)
+
+Re-ran the two official polymorphic-procedure suites against oracle `fbea30ba6`
+with the merge method above, plus a 96-case differential probe set written for
+this round (one small program per case, built and run by both compilers, output
+and exit code compared). Probes are classified like the sweep: MATCH, DIFF
+(both build, output differs), ODINC_DIVERGE (odinc rejects where the oracle
+runs), ORACLE_FAIL (both reject), and "odinc accepts / oracle rejects" for the
+lenient direction.
+
+| suite | result |
+| --- | --- |
+| `tests/parapoly` | **PASS**: 1 file, 23 tests; merged harness builds and runs under odinc with the oracle's exact output (`PASSED 23`). |
+| `tests/parapoly_concurrency` | **SKIP**: no `.odin` files to merge - it is `poly_stress.py`, a harness for the oracle's *multithreaded* checker (deadlocks, races, nondeterministic specialization sets). odinc's checker is single threaded. Its generated corpora were still built and run under both compilers: `struct` (300 recursive pairs, 200 churn procs), `spec` (120 specialization-constraint families) and `union` (20 pairs) all build and exit 0 under odinc and the oracle. |
+
+Probe set: 96 cases. Final: **66 MATCH, 9 "odinc accepts / oracle rejects",
+20 ORACLE_FAIL, 0 ODINC_DIVERGE, 0 DIFF of real code** (one DIFF, below,
+turned out to be a general non-poly bug).
+
+Fixed in this round (`8f65804d`):
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 1 | `f :: proc($s: string) -> int { when s == "a" { return 1 } else { return 2 } }` | `const_eval_expr`'s identifier case resolved int and type poly substitutions but had no string case, so `s` was "not a compile-time constant" in `when` (and `#assert`) although the oracle accepts it. | look up `string_subst` / `string_consts` like the int path (regression `poly_when_string_const`). |
+| 2 | `p :: proc(p: $P/proc(..$A)) -> typeid { return A }` called with `proc(xs: ..int)` | `.Procedure` inference matched `..$A` against the checked parameter type, which for a variadic parameter is the slice `[]int`: `A` bound to `[]int` instead of `int`. Variadic-ness was also ignored, so `proc([]int)`/`proc(int)` matched `proc(..$A)` (the oracle rejects both). | require the template parameter's variadic flag to equal the target's variadic position, and infer `..$A` against `variadic_elem` (regression `poly_proc_constraint_variadic_elem`). |
+
+"odinc accepts / oracle rejects" (documented, not changed - odinc is the more
+lenient side and no valid program is rejected):
+
+| probe | construct | note |
+| --- | --- | --- |
+| `p05` | `proc(a: #sparse[$E]$T)` with `#sparse[E]int` | oracle cannot infer through `#sparse`; odinc binds E. |
+| `p07` | `[$N]$T` from `D :: distinct [3]int` | oracle reports `[0]$T`; odinc infers N=3, T=int. |
+| `p16` | `g := f` for a procedure group | oracle: "Cannot determine type from overloaded procedure"; odinc resolves the group per call. |
+| `p17` | passing a group to `$P/proc(int) -> string` | oracle rejects the group as a poly argument; odinc picks the matching member. |
+| `q21` | map literal with no `#+feature dynamic-literals` | oracle gates dynamic literals behind the feature flag; odinc does not. |
+| `q34` | two `using` fields exposing the same member name | oracle rejects the duplicate promoted name; odinc accepts. |
+| `r10` | `offset_of(S(T), b)` | oracle emits a spurious int-overflow diagnostic; odinc returns the offset. |
+| `r17` | `v[0]` on a `#simd` value | oracle asks for `simd.extract`; odinc indexes. |
+| `r29` | `proc(s: bit_set[$T; $U])` | oracle infers only `T`; odinc infers `T` and `U`. |
+
+ORACLE_FAIL probes (20) are cases both compilers reject, e.g. defaults on poly
+parameters (`$N: int = 3`), nested proc constraints `$B/Bar($F/Foo($T))`,
+`complex[$T]`/`quaternion[$T]` parameter inference, `#no_nil` on a poly pointer,
+a nested procedure group, and explicit partial specialization. Error messages
+differ but neither accepts.
+
+Out of scope, found by probe `r06` and reproducible without polymorphism:
+reading a field of an *uninitialized* local of a named struct type as an
+`any` prints `<nil>` the first time and `0` afterwards (the oracle prints `0`):
+
+```odin
+package main
+import "core:fmt"
+R :: struct { v: int }
+main :: proc() {
+	r: R
+	fmt.println(r.v) // odinc: <nil>, oracle: 0
+	fmt.println(r.v) // odinc: 0
+}
+```
 
 ## Remaining divergences with minimized repros
 
