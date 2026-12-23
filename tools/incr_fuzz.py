@@ -317,6 +317,9 @@ def run_kill_mid(cmd, env, cwd, timeout, cache, rng):
     client must fall back to a full build and still produce the right output.
     With no daemon running yet there is nothing to interrupt, so the build
     just runs normally."""
+    # Draw the delay first: the random stream must not depend on whether a
+    # daemon happened to be running, or a run is not reproducible.
+    delay = rng.uniform(0.001, 0.03)
     if not daemon_pids(cache):
         return run(cmd, env, cwd, timeout)
     t0 = time.monotonic()
@@ -329,7 +332,7 @@ def run_kill_mid(cmd, env, cwd, timeout, cache, rng):
         # dir in its environment: it is not a daemon, never kill it.
         pids = daemon_pids(cache) - {p.pid}
         if pids:
-            time.sleep(rng.uniform(0.001, 0.03))
+            time.sleep(delay)
             for pid in pids:
                 try:
                     os.kill(pid, signal.SIGKILL)
@@ -1166,6 +1169,16 @@ def run_workload(args, w, seed):
             write_files(root, st["files"], written)
             entry = current_entry()
 
+            if step == args.snapshot_before:
+                # Debug aid for a nondeterministic finding: keep the exact
+                # pre-build state (source + cache history) and stop the walk.
+                # Restoring it over the same path reproduces the step.
+                snap = os.path.join(args.workdir, "snapshot-pre%d" % step)
+                shutil.rmtree(snap, ignore_errors=True)
+                shutil.copytree(root, snap, symlinks=True)
+                print("  snapshot of the step-%d pre-build state saved to %s" % (step, snap))
+                break
+
             # ---- daemon build -------------------------------------------
             denv = env
             if edit is not None and edit.get("retire"):
@@ -1358,6 +1371,8 @@ def main():
     ap.add_argument("--strict", action="store_true",
                     help="exit nonzero on layout-only and diagnostic-order differences too")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--snapshot-before", type=int, default=-1,
+                    help="copy the pre-build state of this step aside and stop (debugging a finding)")
     ap.add_argument("--json", default=None)
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--debug-env", default="",
