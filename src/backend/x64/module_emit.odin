@@ -14464,7 +14464,9 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		src_type := expr.left.type
 		udata := types.union_data(tt, expr.type)
 		temp_off := alloc_temp(p, udata.size)
-		emit_zero_bytes_at_rbp_with_reg(p, -i32(temp_off), udata.size, .RDX)
+		// The value is still live in RAX (and RDX for a 128-bit source): zero the
+		// slot with a scratch register that is not part of the result.
+		emit_zero_bytes_at_rbp_with_reg(p, -i32(temp_off), udata.size, .RCX)
 		done_label := -1
 		if udata.shared_nil {
 			done_label = new_label(p)

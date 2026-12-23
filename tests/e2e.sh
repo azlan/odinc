@@ -9181,6 +9181,33 @@ main :: proc() -> int {
 build_and_run pair_narrow_operand 42 "$PAIR_NARROW_OPERAND"
 build_and_run_ssa pair_narrow_operand 42 "$PAIR_NARROW_OPERAND"
 
+# Storing a 128-bit member into a union: the union conversion zero-filled its
+# temp with RDX, which holds the high word of the pair, so the high word was
+# lost before the store (assertion, comma-ok and type switch all read it back).
+UNION_128_MEMBER='package main
+U :: union { u8, u128 }
+main :: proc() -> int {
+	u: U
+	u = u128(0x112233445566778899aabbccddeeff00)
+	w := u.(u128)
+	if u64(w >> 64) != 0x1122334455667788 { return 1 }
+	if u64(w) != 0x99aabbccddeeff00 { return 2 }
+	if w2, ok := u.(u128); !ok || u64(w2 >> 64) != 0x1122334455667788 { return 3 }
+	switch v in u {
+	case u128:
+		if u64(v >> 64) != 0x1122334455667788 { return 4 }
+		if u64(v) != 0x99aabbccddeeff00 { return 5 }
+	case u8:
+		return 6
+	}
+	u8p := cast(^u8)&u
+	u8p^ = 0x77
+	if u64(u.(u128)) != 0x99aabbccddeeff77 { return 7 }
+	return 42
+}'
+build_and_run union_128_member 42 "$UNION_128_MEMBER"
+build_and_run_ssa union_128_member 42 "$UNION_128_MEMBER"
+
 build_and_run bit_set_named_alias_compare 42 'package main
 Wide :: bit_set[0..<128]
 S :: struct { set: Wide }
