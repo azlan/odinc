@@ -18550,27 +18550,45 @@ struct_dependencies_ready :: proc(env: ^Struct_Layout_Env, te: ^ast.Type_Expr) -
 	}
 	if te.kind == .Named {
 		id := types.find_named(env.tt, te.name)
-		for id != types.INVALID && types.is_distinct(env.tt, id) {
-			id = types.elem_of(env.tt, id)
-		}
-		if id != types.INVALID && types.kind_of(env.tt, id) == .Struct && !types.is_enum(env.tt, id) {
-			for decl_id, decl_index in env.ids {
-				if decl_id == id {
-					return layout_struct(env, decl_index)
-				}
-			}
-			return true
-		}
-		if id != types.INVALID && types.kind_of(env.tt, id) == .Union {
-			for decl_id, decl_index in env.union_ids {
-				if decl_id == id {
-					return layout_union(env, decl_index)
-				}
-			}
-			return true
-		}
+		return named_type_dependencies_ready(env, id, 0)
 	}
 	return true
+}
+
+// named_type_dependencies_ready forces the by-value dependencies of a named
+// type before its size is read: structs and unions are laid out, and arrays
+// recurse into their element (a named array of unions is the case a direct
+// field reference misses: the union's placeholder size would be baked into
+// the struct's cached layout).
+@(private)
+named_type_dependencies_ready :: proc(env: ^Struct_Layout_Env, id_in: types.ID, depth: int) -> bool {
+	if depth > 32 || id_in == types.INVALID {
+		return true
+	}
+	id := strip_distinct_id(env.tt, id_in)
+	#partial switch types.kind_of(env.tt, id) {
+	case .Array:
+		return named_type_dependencies_ready(env, types.elem_of(env.tt, id), depth + 1)
+	case .Struct:
+		if types.is_enum(env.tt, id) {
+			return true
+		}
+		for decl_id, decl_index in env.ids {
+			if decl_id == id {
+				return layout_struct(env, decl_index)
+			}
+		}
+		return true
+	case .Union:
+		for decl_id, decl_index in env.union_ids {
+			if decl_id == id {
+				return layout_union(env, decl_index)
+			}
+		}
+		return true
+	case:
+		return true
+	}
 }
 
 @(private)

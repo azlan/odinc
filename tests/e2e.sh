@@ -9206,6 +9206,28 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A named array of unions is a by-value dependency too: the union must be laid
+# out before the array's size is baked into a struct's cached layout.
+build_and_run named_array_union_layout 42 'package main
+U :: union { rawptr, i32 }
+A1 :: [1]U
+S1 :: struct { a: A1 }
+S2 :: struct { x: u8, a: [2]U }
+main :: proc() -> int {
+	if size_of(S1) != 16 || align_of(S1) != 8 || offset_of(S1, a) != 0 { return 1 }
+	if size_of(S2) != 40 || align_of(S2) != 8 || offset_of(S2, a) != 8 { return 2 }
+	return 42
+}'
+
+build_and_run_ssa named_array_union_layout_ssa 42 'package main
+U :: union { rawptr, i32 }
+A1 :: [1]U
+S1 :: struct { a: A1 }
+main :: proc() -> int {
+	if size_of(S1) != 16 || align_of(S1) != 8 || offset_of(S1, a) != 0 { return 1 }
+	return 42
+}'
+
 build_and_run union_basics 42 'package main
 U :: union { int, string }
 P :: struct { x: int }
