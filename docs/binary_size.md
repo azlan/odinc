@@ -1,3 +1,126 @@
+## M8.238 (tentative) - direct backend: shared type-info zero arrays, dead-write drops, 32-bit rip leas
+
+Round 7 on OLS. The round is based on b2dfb74c rather than main's tip: the
+Name_Index commit 2bbd191e breaks OLS builds (see "Base" below). Three rules
+survived measurement; the census's biggest items were re-measured and stay
+structural.
+
+Baseline in this worktree at b2dfb74c, `ODINC_NO_CACHE=1`: hello
+(`fmt.println("hi")`) 423,216 direct / 421,360 SSA; OLS (`/var/tmp/ols_size5`,
+`build src -collection:src=src -no-bounds-check`) **exe 5,508,192**, text
+5,161,326 / rodata 101,721 / data 238,608. Frame operands: local 182,501,
+arena 128,384, permanent 164,336; 236,418 disp8 against 235,409 disp32;
+memory-operand bytes 1,653,275.
+
+### Attribution
+
+Census of the round's tree (disassembly of the dumped text image, 1,352,449
+instructions, 5,138,705 bytes): `mov` 2,271,289 / 478,485, `lea` 664,788 /
+116,602, `movups` 444,662 / 93,020, `push` 215,066 / 136,725, `add` 198,539 /
+50,238, `movzx` 160,595 / 32,942, `pop` 145,465 / 130,728, `sub` 143,553 /
+33,077, `cmp` 124,444 / 31,149, `call` 104,216 / 20,548, `je` 104,180 /
+27,706, `test` 93,000 / 31,000, `jmp` 92,921 / 27,661, `xor` 69,067 / 33,481,
+`rep` 41,589 / 17,750.
+
+Memory operands by base and displacement: rbp disp32 243,627, rbp disp8
+120,284, r15 disp8 110,290, rsp disp8 22,732, rip 8,190. The disp32 mass is
+structural: the 128-byte disp8 window is filled with the hottest locals (a
+second arena window was re-checked against the permanent-temp buckets and
+still covers too little of a long tail to pay for its base register), and the
+permanent-temp region is addressed from the far side of the arena by
+construction.
+
+Aggregate copy volume (temporary counters, not committed): `copy-to` 26,194
+calls moving 2,488,540 bytes, `copy-rbp-to-rbp` 8,323 / 380,102, `copy-rax-rcx`
+6,259 / 681,540. Aggregate `Init_Local` copies: 392 struct-literal calls
+(128,776 bytes) and 2,987 other calls (355,347 bytes), so literal construction
+is not where the copies are - they move semantic values.
+
+Type-info: 273 structs, 1,088 fields, 12 tagged fields; the tags arrays alone
+were 17,408 bytes, almost all zero.
+
+### Changes
+
+1. **One shared zero region for type-info field tags and flags.**
+   `Type_Info_Struct` carries a tags array (16 bytes per field) and a flags
+   array (1 byte per field) for every struct, but almost no field has a tag
+   and almost none is using/subtype/#soa-split. Arrays that are entirely zero
+   now point into one shared zero region, reserved once and wide enough for
+   the widest struct in the table; the runtime only reads them, and a zeroed
+   header is the empty string it read before. OLS data 238,608 -> 220,760
+   (type-info table data 209,256 -> 191,408).
+2. **A flag-neutral write the next instruction fully overwrites is dropped.**
+   The encoder remembers a mov/movzx/movsx/movsxd/lea that wrote one register
+   and nothing else; when the next instruction fully overwrites that register
+   without reading it, the first is dead and its bytes are removed. The chain
+   is anchored on adjacency (any emitted byte breaks it) and dropped at label
+   binds, since a drop removes bytes and a bound label's recorded offset must
+   not move under it. OLS text 5,161,326 -> 5,156,302; hello direct 423,216
+   -> 417,712.
+3. **32-bit rip-relative lea in fixed-address output.** `lea reg, [rip +
+   disp32]` only needs REX.W to compute a 64-bit address; in a fixed-address
+   image (everything below 4 GiB) the 32-bit form computes the same address
+   and zero-extends it, one byte shorter - 7,702 sites in OLS. Shared objects
+   keep the 64-bit form (`Emitter.pic`, set from the module's shared flag).
+
+### Measured and rejected
+
+- **Dead jumps after an unconditional transfer** (re-attacked): keeping the
+  cache bookkeeping and dropping only the bytes still segfaults OLS. A
+  procedure-by-procedure disassembly comparison shows the only differences
+  are removed `jmp`s, so a dropped jump was live at runtime even though the
+  emitter's `flow_unreachable` said otherwise. The flag is not a proof of
+  unreachability; 6.7 KB stay unlost.
+- **Compound assignment with a slot RHS as a memory operand**: 341 bytes of
+  text, not worth the extra path.
+- **Absolute `mov r32, imm32` for rip leas** (5 bytes instead of 6) would need
+  a 32-bit absolute relocation kind in the linker, its cache and the fold
+  pass: the 32-bit lea above takes half of that win for a fraction of the
+  work.
+- **`mov r64, -1` via push imm8/pop** (sign-extends exactly): 207 sites,
+  828 bytes.
+- **Destination-direct struct literals**: bounded by the measured
+  struct-literal Init_Local copies (392 calls), about 10 KB.
+
+### Results
+
+| step | OLS text | OLS exe | hello direct | hello SSA |
+|---|---|---|---|---|
+| baseline | 5,161,326 | 5,508,192 | 423,216 | 421,360 |
+| 1. shared zero arrays | 5,161,326 | 5,490,336 | 421,808 | 419,952 |
+| 2. dead-write drops | 5,156,302 | 5,486,240 | 417,712 | 419,952 |
+| 3. 32-bit rip leas | **5,148,590** | **5,478,048** | **417,712** | **415,856** |
+
+Final: OLS 5,508,192 -> **5,478,048** (-30,144, -0.55%), text 5,161,326 ->
+**5,148,590** (-12,736, -0.25%). hello 423,216 -> **417,712** direct /
+421,360 -> **415,856** SSA, both well under 500 KB.
+
+### Base
+
+main's tip could not build OLS in this environment: `2bbd191e types:
+one-probe Name_Index over aliases/named_ids/suffix_ids` makes `slice.sort`
+fail with `constant 'SIGN' is not a compile-time constant` (repro: a program
+importing core:slice and calling slice.sort; bisected over the 16 commits
+after a6fa3ec0). Instrumenting find_named against the plain maps shows the
+index returning stale ids for mangled nested procedure names
+(`__pkg4$V$nested...`: index 1024, maps 1023): a Table whose name maps were
+merged shares the index pointer with another table whose maps still hold the
+fresh registrations. The round therefore sits on b2dfb74c, the last commit
+before the regression (and the first with the repaired e2e script).
+
+### Coverage
+
+- hello prints `hi` on both backends; OLS builds and runs (`ols version
+  dev`).
+- `odin test src/backend/x64`: 144 pass (the rip lea test now covers the
+  32-bit form and the PIC form); `src/sema`: 59 pass; `src/ir`: 54 pass.
+- `tests/e2e.sh` (full): 1,536 cases pass; the one failure,
+  `endian_field_leaf_operand`, fails identically with the unmodified
+  compiler at b2dfb74c (verified), so it is pre-existing.
+- `tests/run.sh` (full): all sections pass and the native spike prints
+  `ok`; the paused LLVM backend's scalar corpus shift case fails as it does
+  at main.
+
 ## M8.237 (tentative) - direct backend: slot memory operands, interned type-info names, pushed R15
 
 Round 6 on OLS after the M8.235 round. The census is re-taken on the
