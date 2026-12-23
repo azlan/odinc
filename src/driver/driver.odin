@@ -1990,6 +1990,12 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		}
 		return false
 	}
+	if no_entry_point && build_mode != .Dynamic_Library {
+		// -no-entry-point on an executable target is compile-only: with no
+		// entry point there is nothing to link, and the reference produces no
+		// output file either.
+		return true
+	}
 	if dump_path, dump_ok := os.lookup_env("ODINC_DEBUG_DUMP_PROGRAM", context.allocator); dump_ok && dump_path != "" {
 		dump_program(dump_path, &program)
 	}
