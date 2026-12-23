@@ -85,9 +85,8 @@ Errors are classified by variant, not message: `general:<member>`,
 
 The final sweep is **500 seeds (`0..499`), jobs 2, oracle `fbea30ba6`:
 500 clean, 0 diverged, 0 invalid** (2026-12-24) - direct, SSA and the
-reference agree on exit code and stdout for every seed. An earlier 430-seed
-sweep (`0..29`, `30..429`) on the same generator revision family was also
-fully clean.
+reference agree on exit code and stdout for every seed. An earlier 400-seed
+sweep (`30..429`) was also fully clean on the same compiler.
 
 | seed | minimized shape | root cause | fix |
 |------|-----------------|------------|-----|
