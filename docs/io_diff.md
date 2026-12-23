@@ -65,6 +65,37 @@ Each program runs 6-9 operations chosen from:
 Errors are classified by variant, not message: `general:<member>`,
 `io:<member>`, `alloc:<member>`, `platform:<errno>`, or `nil`.
 
+## Notes on the core version
+
+- This checkout's core:io has no `io.read_all`; the whole-stream helpers it
+  provides are covered instead: `io.read_full`, `io.read_at_least`,
+  `io.read_ptr`/`read_slice` through `os.read_full`, and `io.copy`.
+- Generated programs never assign to a procedure parameter
+  (`p = p[0:3]`): the reference rejects that ("Cannot assign to 'p' which is
+  a procedure parameter"), odinc accepts it. That accept-direction gap is a
+  front-end conformance item unrelated to file operations; the generator
+  uses the portable `q := p[0:3]` form.
+- A `cast(union)member` used to be rejected by odinc while the reference
+  accepts it; it is fixed (sema constructs the union like an implicit
+  conversion) and covered by the e2e twins `union_cast` / `union_cast_ssa`,
+  so the error-name helper can go through the union directly.
+
+
 ## Results
 
-See the table below for divergences found and their status.
+The final sweep is **500 seeds (`0..499`), jobs 2, oracle `fbea30ba6`:
+500 clean, 0 diverged, 0 invalid** (2026-12-24) - direct, SSA and the
+reference agree on exit code and stdout for every seed. An earlier 430-seed
+sweep (`0..29`, `30..429`) on the same generator revision family was also
+fully clean.
+
+| seed | minimized shape | root cause | fix |
+|------|-----------------|------------|-----|
+| probe (`read_full` through a `Limited_Reader`) | `io.read_full(lim, buf[:])` gave `[6, 5, 7]` instead of `[9, 8, 7]` on SSA | sema desugars a spread multi-return call into one statement per bound slot sharing the call node; the SSA lowering cleared its multi-result buffer cache at every statement boundary, so the second extract re-ran the call (the second read landed in the buffer again) | `src/ir/lower.odin`; e2e twins `spread_multi_call_once` |
+| defer replay | `defer { v := use(inc()) }` reached from two exit paths re-used the first path's buffer under the direct backend | the direct emitter caches multi-result buffers per procedure and re-emits the same checked nodes for each replay | `src/backend/x64/module_emit.odin` `execute_defer` (fresh cache per replay); covered by the same e2e twins |
+| `cast(os.Error)io_err` | odinc rejected a cast of an enum to a union having it as a variant | the cast path had no union construction (only `cast(any)` had one) | `src/sema/sema.odin`; e2e twins `union_cast` |
+
+Not fixed (documented): the reference rejects assigning to a procedure
+parameter (`p = p[0:3]`), odinc accepts it - an accept-direction front-end
+conformance gap, unrelated to file operations; the generator emits the
+portable shadowed-local form.
