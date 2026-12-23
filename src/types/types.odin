@@ -226,13 +226,14 @@ Suffix_Memo :: struct {
 	ids: map[string]Suffix_Memo_Entry,
 }
 
-// Suffix_Memo_Entry: `count` is the number of infos when a miss was recorded
-// (a miss is only a miss while no type was added since); a hit stores -1 and
-// is permanent, because ids are append-only and the scan returns the first
-// match, which an appended type cannot change.
+// Suffix_Memo_Entry: a hit is permanent, because ids are append-only and the
+// scan returns the first match, which an appended type cannot change. A miss
+// records `next`, the number of infos already scanned without a match, so a
+// later lookup resumes at the first type it has not seen instead of rescanning
+// the whole table after every added type.
 Suffix_Memo_Entry :: struct {
-	id:    ID,
-	count: int,
+	id:   ID,
+	next: int,
 }
 
 // Name_Index mirrors the three string-keyed name maps (aliases, named_ids,
@@ -985,16 +986,21 @@ find_by_suffix :: proc(t: ^Table, suffix: string) -> ID #no_bounds_check {
 	// is allocated from the heap and reached through a pointer: the table
 	// outlives the request arenas a caller may be running under, and every
 	// by-value copy of the table must share the same map header.
+	n_infos := len(t.infos)
+	start := FIRST_DYNAMIC
 	memo := t.suffix_memo
 	if memo != nil {
 		if e, ok := memo.ids[suffix]; ok {
-			if e.id != INVALID || e.count == len(t.infos) {
+			if e.id != INVALID {
 				return e.id
+			}
+			if e.next <= n_infos {
+				start = e.next
 			}
 		}
 	}
 	result := INVALID
-	for i in FIRST_DYNAMIC ..< len(t.infos) {
+	for i in start ..< n_infos {
 		name := t.infos[i].name
 		if len(name) >= len(suffix) && name[len(name) - len(suffix):] == suffix {
 			result = ID(i)
@@ -1008,7 +1014,7 @@ find_by_suffix :: proc(t: ^Table, suffix: string) -> ID #no_bounds_check {
 	if memo.ids == nil {
 		memo.ids = make(map[string]Suffix_Memo_Entry, runtime.default_allocator())
 	}
-	memo.ids[suffix] = Suffix_Memo_Entry{id = result, count = -1 if result != INVALID else len(t.infos)}
+	memo.ids[suffix] = Suffix_Memo_Entry{id = result, next = -1 if result != INVALID else n_infos}
 	return result
 }
 
