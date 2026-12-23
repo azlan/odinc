@@ -258,7 +258,11 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 	const_names := make([dynamic]string, 0, len(program.const_values))
 	defer delete(const_names)
 	for name in program.const_values {
-		if decl_name_in_pkg(name, pkg) {
+		// Only the package's own constants: a name with no package prefix
+		// belongs to the entry package (or is a bare suffix), and carrying it
+		// into every imported package's interface made a later pruned build
+		// override the entry package's own constant with the stored value.
+		if types.package_index_of_name(name) == pkg {
 			append(&const_names, name)
 		}
 	}
@@ -269,7 +273,7 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 	alias_names := make([dynamic]string, 0, len(program.const_aliases))
 	defer delete(alias_names)
 	for name in program.const_aliases {
-		if decl_name_in_pkg(name, pkg) {
+		if types.package_index_of_name(name) == pkg {
 			append(&alias_names, name)
 		}
 	}

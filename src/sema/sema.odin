@@ -51948,6 +51948,16 @@ types.add_alias(&program.types, cd.name, tid)
 			if entry_ic.state != .Unresolved || entry_ic.decl.when_cond != nil || entry_ic.decl.is_poly_nested {
 				continue
 			}
+			// A name with no package prefix is the entry package's own (or a
+			// synthesized bare suffix): it is checked from source and an
+			// interface must never override it. Payloads may carry such names
+			// because a bare name cannot be attributed to one package
+			// (decl_name_in_pkg keeps it in every interface), so a pruned
+			// build could otherwise pin a main-package constant to the value
+			// it had when the interface was saved.
+			if types.package_index_of_name(entry_ic.decl.name) <= 0 {
+				continue
+			}
 			if v_ic, ok_ic := iface_consts[entry_ic.decl.name]; ok_ic {
 				entry_ic.state = .Resolved
 				entry_ic.value = const_value_from_interface(&const_env, v_ic)

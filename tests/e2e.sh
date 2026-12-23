@@ -23738,6 +23738,55 @@ else
 	fail=$((fail + 1))
 fi
 
+# 10h. A build that saves package interfaces must not carry the entry
+# package's constants into them. The interface key does not cover the entry
+# file, so a later pruned build would resolve the entry's own constant from the
+# stored payload - the value of the build that saved the interface - instead of
+# the current source (a main-package const is checked from source, and the
+# payload's copy of it is an unattributable bare name).
+IFACE_CONST_CACHE="$TMP/iface_const_cache"
+mkdir -p "$IFACE_CONST_CACHE"
+cat > "$INC_DIR/iface_const.odin" <<'EOF'
+package main
+
+import "core:fmt"
+
+K :: 2
+
+f :: proc(n: int) -> int {
+	return n * K
+}
+
+main :: proc() {
+	fmt.println("v", f(7))
+}
+EOF
+if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$IFACE_CONST_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$INC_DIR/iface_const.odin" -o "$INC_DIR/iface_const_prog" >"$TMP/inc10h.out" 2>"$TMP/inc10h.err" &&
+   [[ "$("$INC_DIR/iface_const_prog")" == "v 14" ]]; then
+	sed -i 's/K :: 2/K :: 3/' "$INC_DIR/iface_const.odin"
+	# Same warm cache: the second build prunes the imported packages from the
+	# interfaces the first one saved.
+	if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$IFACE_CONST_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$INC_DIR/iface_const.odin" -o "$INC_DIR/iface_const_prog" >"$TMP/inc10h2.out" 2>"$TMP/inc10h2.err" &&
+	   [[ "$("$INC_DIR/iface_const_prog")" == "v 21" ]]; then
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$TMP/iface_const_ref_cache" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$INC_DIR/iface_const.odin" -o "$INC_DIR/iface_const_full" >/dev/null 2>&1
+		if cmp -s "$INC_DIR/iface_const_prog" "$INC_DIR/iface_const_full"; then
+			echo "ok   interface_const_does_not_override_entry"
+			pass=$((pass + 1))
+		else
+			fail_echo "FAIL interface_const_does_not_override_entry: binary differs from fresh-cache reference" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		fail_echo "FAIL interface_const_does_not_override_entry: pruned rebuild used a stale constant" >&2
+		cat "$TMP/inc10h2.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	fail_echo "FAIL interface_const_does_not_override_entry: initial build failed" >&2
+	cat "$TMP/inc10h.err" >&2
+	fail=$((fail + 1))
+fi
+
 # 10. ODINC_NO_CACHE=1 bypasses the manifest and content cache.
 if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog_nocache" >"$TMP/inc10.out" 2>"$TMP/inc10.err" &&
    ! grep -q "timings: cache hit" "$TMP/inc10.err" &&
