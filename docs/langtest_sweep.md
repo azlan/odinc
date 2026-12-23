@@ -20,6 +20,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | `tests/issues` | **mixed** | Round 55 re-ran all 284 directories (`docs/sweep_round55.tsv`): **167 PASS, 104 PASS (both reject), 9 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF**. The ordinary directories are unchanged from round 54; the difference is the 4 multi-package recipe directories: `test_paths_identity` and `test_paths_sandbox` now **PASS** their official run.sh recipes, while `test_paths_needed` and `test_issue_4273` are **BLOCKED** on shared-library output (`-build-mode:dll`, documented in the Round 55 section). The 4 remaining SKIPs are Windows-only directories. A later round (57) closed 8 of the 9 ORACLE_FAILs: **167 PASS, 112 PASS (both reject), 1 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF**. |
 | `tests/issues` | **mixed** | Round 63 re-ran all 287 directories (`docs/sweep_round63.tsv`): **170 PASS, 112 PASS (both reject), 1 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF** - the same classification, mode and detail for every directory as round 62 (zero delta), after the 64 commits merged since. See the Round 63 section. |
 | `tests/issues` | **mixed** | Round 64 re-ran all 287 directories at HEAD after 182 further commits (`docs/sweep_round64.tsv`): **170 PASS, 112 PASS (both reject), 1 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF** - again zero delta, per-directory identical to rounds 62 and 63. See the Round 64 section. |
+| `tests/issues` | **mixed** | Round 65 re-ran all 287 directories (`docs/sweep_round65.tsv`): **170 PASS, 112 PASS (both reject), 1 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF** - zero delta again, per-directory identical to round 62 after normalizing the scratch path. The merged `tests/internal` program did regress in this round (min/max operand typing) and is fixed here; see the Round 65 section. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). Re-audited 2026-12-23 at oracle `fbea30ba6`: still 23/23 with identical output; the round's 96-case differential probe set found two more odinc rejections of oracle-valid code (both fixed, see the parapoly round section). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. Its generated corpora (struct 300 pairs/200 procs, spec 120/200, union 20) do build and exit 0 under odinc and the oracle alike. |
 | `tests/abi` | **PASS** | Re-verified at round 64 (2026-12-23): the generated corpus (`abi_corpus.odin`, 229 tests, all tiers) reports `Finished 229 tests ... All tests were successful.` under odinc, and `com.odin` (3 tests, C++ method ABI) passes 3/3. See `docs/abi_round.md` for the method and the reference-compiler comparison. |
@@ -2110,3 +2111,49 @@ Re-checked at the same HEAD:
 Numbering note: round 63 was already recorded against `8b82f41a` before this
 run, so this round records the re-verification at the later HEAD instead of
 overwriting that entry.
+
+### Round 65 (re-sweep; the min/max constant-conversion regression)
+
+Full re-run of the 287 official `tests/issues` directories at HEAD (`7e41b65e`)
+with the committed runner `tools/sweep_issues.py` (12 chunks, 2 at a time,
+`ODINC_NO_CACHE=1`, scratch `/var/tmp/sweep_run`, capped with `ulimit -v
+8000000` and `timeout`), odinc built from this tree with `./build.sh`, oracle
+`fbea30ba6` at `/home/server/code/Odin`.
+
+| classification | round 62 | round 65 | delta |
+| --- | --- | --- | --- |
+| PASS | 170 | 170 | 0 |
+| PASS (both reject) | 112 | 112 | 0 |
+| ORACLE_FAIL | 1 | 1 | 0 |
+| SKIP | 4 | 4 | 0 |
+| BLOCKED | 0 | 0 | 0 |
+| DIFF | 0 | 0 | 0 |
+| OUR_BUILD_FAIL / FAIL | 0 | 0 | 0 |
+| total directories | 287 | 287 | |
+
+The per-directory table is `docs/sweep_round65.tsv`; name, mode, classification
+and detail are identical to `docs/sweep_round62.tsv` after normalizing the
+scratch path in the one ORACLE_FAIL detail string (`test_issue_7502_cycle`,
+declaration-order dependent in the oracle) and the 4 Windows-only SKIPs
+(`test_issue_7442`, `test_issue_7547`, `test_issue_7562`,
+`test_issue_cstring_hasher_no_crt`). No DIFF, BLOCKED or FAIL entry appeared,
+so no `tests/issues` directory regressed and none moved to PASS.
+
+The merged `tests/internal` program did regress and is fixed here. At round 64
+it built and ran with the single known `test_type_info_subtype_records`
+failure; at this HEAD odinc rejected it with 98 errors (96 `constant '' has no
+value` plus 2 `argument 2 to 'is_aligned' has type int, expected uintptr`),
+while the oracle still built it. Minimized from the merged file (bisected down
+to `test_abs.odin` + `test_variable_align.odin`, then to the source below) and
+bisected in the compiler history to `711d8444` ("types, sema: uintptr is its
+own type"):
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 76 | `f :: proc(a: uintptr); f(max(64, align_of(u8)))`; also `is_aligned(&x, max(64, align_of(T)))` and, as a cascade, `abs(f16le(0.))` "constant '' has no value" | a `min`/`max` of constants is an untyped constant in the reference (`max(64, 8)` converts to `uintptr` like a literal, and `size_of`/`align_of` are `-> untyped int` there). odinc types it `INT`/`F64`, but `is_const_int_expr` and `checked_const_int_value` did not recognize `.Min_Max`, so the implicit-conversion paths saw no constant. This was masked while `uintptr` was an alias of `u64`; once `uintptr` became its own type (`711d8444`) the conversion stopped matching. | fold constant `Min_Max` in `checked_const_int_value` and recognize it in `is_const_int_expr` (`src/sema/sema.odin`) |
+
+e2e regression: `min_max_const_converts` (a `uintptr` parameter, the
+`is_aligned(&x, max(64, align_of(T)))` pattern, and a runtime `max(x, 8)`
+that must stay typed `int`). With the fix the merged program builds, runs and
+its output is byte-identical to the oracle's: `FAILED 1 of 385`
+(`test_type_info_subtype_records`, the known package-name merge artifact).
