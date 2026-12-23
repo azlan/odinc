@@ -183,6 +183,11 @@ procedure loop; with interned-string replay (below) 94% are accepted
   TLS reference, or appends raw rodata bytes is rejected: the shard truncates
   its buffers and the procedure is emitted by the reference path in phase B.
   Those are the expensive remainder (~240 procedures).
+- **The package emission store keeps priority.** Phase B tries the stored
+  replay before taking a shard result: a record is the byte-exact emission of
+  an earlier build and writes shared state the shard could not have seen.
+  (The parallel phase is skipped when any entry exists on disk; the replay
+  check covers an entry a concurrent build creates meanwhile.)
 - **Why it is byte-identical.** An accepted procedure saw exactly the
   shared state the serial loop would have had at its turn (everything from
   before the loop, and nothing from other procedures it cannot reference),
@@ -190,6 +195,16 @@ procedure loop; with interned-string replay (below) 94% are accepted
   shared state evolves in the same order, so the module is the same. Verified
   by byte-comparing the produced binaries at `ODINC_PARALLEL_WORKERS=1` and
   `7` (repeated runs) on bst and OLS.
+- **Shard isolation, beyond the buffers.** Emission can intern a type (a
+  synthesized array or vector type): a shard's table copy owns a private
+  `infos` array and is `frozen`, so the intern appends locally and skips the
+  shared map write (the shard is rejected when the count grew; a shared
+  append panicked the next serial procedure on an id past the table's end).
+  The module error flags (`asm_error`, `unplaced_ref`) are part of the
+  acceptance check - a swallowed one made a build exit 0 where the serial
+  path fails - and relocation symbol names, built in the worker's arena, are
+  copied to the heap for accepted records. The e2e suite is what found all
+  three: the byte-identity checks alone did not.
 - **Measured** (paired, 5 interleaved rounds, `ODINC_PARALLEL_WORKERS=1` vs
   `7`, on a box at load average ~50, so absolute values are inflated): the
   emit phase went 579.7 -> 460.1 ms (-21%). The parallel loop itself is

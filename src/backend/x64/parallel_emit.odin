@@ -542,16 +542,25 @@ merge_shard_proc :: proc(m: ^Module_Builder, s: ^Emit_Shard, sp: Shard_Proc, i: 
 	}
 }
 
-// pkg_cache_has_replay reports whether any package emission entry is loaded:
-// a replaying procedure writes shared state (spliced text, interned strings,
-// re-based fixups), so the parallel loop is only used when nothing can replay.
+// pkg_cache_has_replay reports whether any package emission entry exists on
+// disk: a replaying procedure writes shared state (spliced text, interned
+// strings, re-based fixups), so the parallel phase is only worth running when
+// nothing can replay. Entries load lazily, so the file's presence is what is
+// checked here (a concurrent writer can still create one later; the serial
+// phase tries the replay first, which keeps that correct).
 @(private)
 pkg_cache_has_replay :: proc(c: ^Pkg_Emit_Cache) -> bool {
 	if c == nil {
 		return false
 	}
-	for l in c.loaded {
-		if l {
+	for k in c.keys {
+		if k == {} {
+			continue
+		}
+		path := pkg_emit_path(c.dir, k)
+		exists := os.exists(path)
+		delete(path)
+		if exists {
 			return true
 		}
 	}
@@ -573,12 +582,12 @@ parallel_emit_eligible :: proc(m: ^Module_Builder, capture: ^Emit_Capture, pkg_c
 	return parallel.worker_count() > 1
 }
 
-// emit_proc_serial emits procedure i the reference way: package replay, the
-// strict-replay checks, the debug bookkeeping and the capture range. Returns
-// false when the emission must abort (a package store miss).
+// emit_proc_serial emits procedure i the reference way: package replay (when
+// `replay`), the strict-replay checks, the debug bookkeeping and the capture
+// range. Returns false when the emission must abort (a package store miss).
 @(private)
-emit_proc_serial :: proc(m: ^Module_Builder, offsets: []int, i: int, capture: ^Emit_Capture, pkg_cache: ^Pkg_Emit_Cache) -> bool {
-	if pkg_cache != nil && pkg_emit_try_replay(m, offsets, i, capture, pkg_cache) {
+emit_proc_serial :: proc(m: ^Module_Builder, offsets: []int, i: int, capture: ^Emit_Capture, pkg_cache: ^Pkg_Emit_Cache, replay := true) -> bool {
+	if replay && pkg_cache != nil && pkg_emit_try_replay(m, offsets, i, capture, pkg_cache) {
 		return true
 	}
 	// A pruned package has no checked body here: emitting it normally
@@ -674,11 +683,17 @@ emit_procs_parallel :: proc(m: ^Module_Builder, offsets: []int, capture: ^Emit_C
 		if !m.reachable[i] {
 			continue
 		}
+		// The package emission store keeps priority over the shard: its record
+		// is the byte-exact emission of an earlier build, and it writes shared
+		// state the shard cannot have seen.
+		if pkg_cache != nil && pkg_emit_try_replay(m, offsets, i, capture, pkg_cache) {
+			continue
+		}
 		if res := results[i]; res.shard >= 0 {
 			merge_shard_proc(m, &shards[res.shard], shards[res.shard].procs[res.slot], i, offsets, capture)
 			continue
 		}
-		if !emit_proc_serial(m, offsets, i, capture, pkg_cache) {
+		if !emit_proc_serial(m, offsets, i, capture, pkg_cache, false) {
 			return false
 		}
 	}
