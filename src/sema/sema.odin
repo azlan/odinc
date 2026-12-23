@@ -30874,6 +30874,31 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				return cp_mat
 			}
 		}
+		if tk == .Matrix && ak == .Matrix {
+			// Matrix-to-matrix conversion of the same shape converts every
+			// element (`matrix[2,2]f32(m16)`). Shape-changing conversions are
+			// not supported (their reference semantics come from the LLVM
+			// lowering, see docs/math_diff.md).
+			sinfo_mm := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, operand.type))
+			tinfo_mm := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, target))
+			if sinfo_mm.mat_rows == tinfo_mm.mat_rows && sinfo_mm.mat_cols == tinfo_mm.mat_cols {
+				se_k := types.kind_of(&c.program.types, sinfo_mm.elem)
+				de_k := types.kind_of(&c.program.types, tinfo_mm.elem)
+				numeric_sk := types.is_integer_kind(se_k) || se_k == .F16 || se_k == .F32 || se_k == .F64
+				numeric_dk := types.is_integer_kind(de_k) || de_k == .F16 || de_k == .F32 || de_k == .F64
+				// Complex element conversions are a documented remaining gap
+				// (docs/math_diff.md): both codegens implement the numeric kinds.
+				elem_ok_mm := numeric_sk && numeric_dk
+				if elem_ok_mm {
+					out_mm := new_expr(c)
+					out_mm.kind = .Conversion
+					out_mm.type = target
+					out_mm.pos = e.pos
+					out_mm.left = operand
+					return out_mm
+				}
+			}
+		}
 		if tk == .Bool && types.is_integer_kind(ak) && (ast_is_untyped_int_const(c, e.left) || operand.kind == .Int_Literal) {
 			// No constant integer converts to bool (the oracle: "cannot be
 			// represented as the type 'bool'"); a variable does, through the
@@ -40901,15 +40926,21 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 					}
 					return arg
 				}
-				// Matrix -> matrix conversions with the same element type and
-				// shape only change the row/column-major layout (or are a plain
-				// copy); the emitter reorders the storage. Element-changing
-				// matrix conversions are not supported yet.
+				// Matrix -> matrix conversions of the same shape: the element
+				// type may change between numeric kinds, or the row/column-major
+				// layout may differ; the emitter converts and reorders.
 				matrix_conv_ok := false
 				if arg_kind == .Matrix && target_kind_str == .Matrix {
 					sinfo_mc := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, arg.type))
 					dinfo_mc := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, target_type))
 					matrix_conv_ok = sinfo_mc.elem == dinfo_mc.elem && sinfo_mc.mat_rows == dinfo_mc.mat_rows && sinfo_mc.mat_cols == dinfo_mc.mat_cols
+					if !matrix_conv_ok && sinfo_mc.mat_rows == dinfo_mc.mat_rows && sinfo_mc.mat_cols == dinfo_mc.mat_cols {
+						s_elem_k := types.kind_of(&c.program.types, sinfo_mc.elem)
+						d_elem_k := types.kind_of(&c.program.types, dinfo_mc.elem)
+						s_num := types.is_integer_kind(s_elem_k) || s_elem_k == .F16 || s_elem_k == .F32 || s_elem_k == .F64
+						d_num := types.is_integer_kind(d_elem_k) || d_elem_k == .F16 || d_elem_k == .F32 || d_elem_k == .F64
+						matrix_conv_ok = s_num && d_num
+					}
 				}
 				if !types.is_integer_kind(arg_kind) && (arg_kind != .F16 && arg_kind != .F32 && arg_kind != .F64) && arg_kind != .Typeid && arg_kind != .Context && !types.is_enum(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, arg.type) && arg_kind != .Bit_Set && !(arg_kind == .Simd && types.kind_of(&c.program.types, target_type) == .Simd) && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(&c.program.types, target_type))) && !(types.is_integer_kind(types.kind_of(&c.program.types, target_type)) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString)) && !(types.is_complex(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type)) && !(types.is_quaternion(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) && !((types.is_complex(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) || (types.is_quaternion(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type))) && !(target_type == types.RAWPTR && arg_kind == .Procedure) && !(types.kind_of(&c.program.types, target_type) == .Bool && arg_kind == .Bool) && !(types.is_distinct(&c.program.types, target_type) && types.elem_of(&c.program.types, target_type) == arg.type) && !(arg_kind == .Array && target_kind_str == .Array) && !matrix_conv_ok && arg.type != target_type {
 diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(&c.program.types, arg.type))

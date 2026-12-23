@@ -14234,6 +14234,78 @@ lane_scalar_kind :: proc(k: types.Kind) -> bool {
 	return types.is_integer_kind(k) || k == .Bool || k == .F16 || k == .F32 || k == .F64
 }
 
+// emit_elem_convert converts one element of a matrix conversion: the source
+// element sits at [R8 + src_off], the target at [RBP + dst_rbp_off]. Both
+// kinds are numeric scalar kinds (integer, f16, f32 or f64).
+emit_elem_convert :: proc(p: ^Proc_Builder, src_kind, dst_kind: types.Kind, src_size, dst_size: int, src_off, dst_rbp_off: i32) {
+	e := &p.m.e
+	src_is_float := src_kind == .F32 || src_kind == .F64 || src_kind == .F16
+	dst_is_float := dst_kind == .F32 || dst_kind == .F64 || dst_kind == .F16
+	if src_is_float && dst_is_float {
+		if src_kind == .F16 {
+			movzx_r64_m16(e, .RAX, .R8, src_off)
+			emit_f16_to_f32_bits_rax(p)
+			movd_xmm_r32(e, .XMM0, .RAX)
+		} else {
+			emit_load_complex_part(e, src_kind == .F64, .XMM0, .R8, src_off)
+		}
+		if src_kind == .F64 && dst_kind != .F64 {
+			cvtsd2ss_xmm_xmm(e, .XMM0, .XMM0)
+		} else if src_kind != .F64 && dst_kind == .F64 {
+			cvtss2sd_xmm_xmm(e, .XMM0, .XMM0)
+		}
+		if dst_kind == .F16 {
+			movd_r32_xmm(e, .RAX, .XMM0)
+			emit_f32_to_f16_bits_rax(p)
+			mov_m16_r64(e, .RBP, dst_rbp_off, .RAX)
+		} else {
+			emit_store_complex_part(e, dst_kind == .F64, .RBP, dst_rbp_off, .XMM0)
+		}
+		return
+	}
+	if dst_is_float {
+		simd_lane_load(e, src_kind, .RAX, .R8, src_off)
+		emit_normalize_rax(e, src_kind)
+		if src_kind == .U64 || src_kind == .Int {
+			emit_u64_to_float(p, dst_kind != .F64)
+		} else if dst_kind != .F64 {
+			cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
+		} else {
+			cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+		}
+		if dst_kind == .F16 {
+			movd_r32_xmm(e, .RAX, .XMM0)
+			emit_f32_to_f16_bits_rax(p)
+			mov_m16_r64(e, .RBP, dst_rbp_off, .RAX)
+		} else {
+			emit_store_complex_part(e, dst_kind == .F64, .RBP, dst_rbp_off, .XMM0)
+		}
+		return
+	}
+	if src_is_float {
+		if src_kind == .F16 {
+			movzx_r64_m16(e, .RAX, .R8, src_off)
+			emit_f16_to_f32_bits_rax(p)
+			movd_xmm_r32(e, .XMM0, .RAX)
+			cvttss2si_r64_xmm(e, .RAX, .XMM0)
+		} else {
+			emit_load_complex_part(e, src_kind == .F64, .XMM0, .R8, src_off)
+			if src_kind == .F32 {
+				cvttss2si_r64_xmm(e, .RAX, .XMM0)
+			} else {
+				cvttsd2si_r64_xmm(e, .RAX, .XMM0)
+			}
+		}
+		emit_normalize_rax(e, dst_kind)
+		simd_lane_store(e, dst_size, .RBP, dst_rbp_off, .RAX)
+		return
+	}
+	simd_lane_load(e, src_kind, .RAX, .R8, src_off)
+	emit_normalize_rax(e, src_kind)
+	emit_normalize_rax(e, dst_kind)
+	simd_lane_store(e, dst_size, .RBP, dst_rbp_off, .RAX)
+}
+
 emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
@@ -14309,6 +14381,27 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					soff_cv := mat_storage_off(sinfo_cv, esize_cv, i_cv, j_cv)
 					doff_cv := mat_storage_off(dinfo_cv, esize_cv, i_cv, j_cv)
 					emit_elem_move(e, .R9, soff_cv, .R10, doff_cv, esize_cv)
+				}
+			}
+			lea_r64_m64(e, .RAX, .RBP, -i32(dst_slot_cv))
+			return
+		}
+		if sinfo_cv.mat_rows == dinfo_cv.mat_rows && sinfo_cv.mat_cols == dinfo_cv.mat_cols {
+			// Element-type conversion of a same-shape matrix: convert every
+			// logical element into its destination slot.
+			s_kind_cv := types.kind_of(tt, sinfo_cv.elem)
+			d_kind_cv := types.kind_of(tt, dinfo_cv.elem)
+			s_esize_cv := types.size_of(tt, sinfo_cv.elem)
+			d_esize_cv := types.size_of(tt, dinfo_cv.elem)
+			src_slot_cv := alloc_temp(p, 8)
+			mov_m64_r64(e, .RBP, -i32(src_slot_cv), .RAX)
+			dst_slot_cv := alloc_temp(p, types.size_of(tt, expr.type))
+			for i_cv in 0 ..< sinfo_cv.mat_rows {
+				for j_cv in 0 ..< sinfo_cv.mat_cols {
+					mov_r64_m64(e, .R8, .RBP, -i32(src_slot_cv))
+					soff_cv := mat_storage_off(sinfo_cv, s_esize_cv, i_cv, j_cv)
+					doff_cv := mat_storage_off(dinfo_cv, d_esize_cv, i_cv, j_cv)
+					emit_elem_convert(p, s_kind_cv, d_kind_cv, s_esize_cv, d_esize_cv, soff_cv, -i32(dst_slot_cv) + doff_cv)
 				}
 			}
 			lea_r64_m64(e, .RAX, .RBP, -i32(dst_slot_cv))

@@ -15258,17 +15258,41 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		   types.kind_of(l.tt, resolve_distinct_type(l.tt, dst)) == .Matrix {
 			sinfo := types.info_of(l.tt, resolve_distinct_type(l.tt, src))
 			dinfo := types.info_of(l.tt, resolve_distinct_type(l.tt, dst))
-			if sinfo.elem == dinfo.elem && sinfo.mat_rows == dinfo.mat_rows &&
-			   sinfo.mat_cols == dinfo.mat_cols && sinfo.mat_row_major != dinfo.mat_row_major {
-				esize := types.size_of(l.tt, sinfo.elem)
-				ptr_elem := types.add_pointer(l.tt, sinfo.elem)
+			if sinfo.mat_rows == dinfo.mat_rows && sinfo.mat_cols == dinfo.mat_cols {
+				if sinfo.elem == dinfo.elem {
+					if sinfo.mat_row_major == dinfo.mat_row_major {
+						return x
+					}
+					esize := types.size_of(l.tt, sinfo.elem)
+					ptr_elem := types.add_pointer(l.tt, sinfo.elem)
+					buf := alloca_object(l, dst)
+					for r in 0 ..< sinfo.mat_rows {
+						for c in 0 ..< sinfo.mat_cols {
+							soff := matrix_storage_index(sinfo, r, c) * esize
+							doff := matrix_storage_index(dinfo, r, c) * esize
+							v := load(&l.b, field_ptr(&l.b, x, soff, ptr_elem), sinfo.elem)
+							store(&l.b, field_ptr(&l.b, buf, doff, ptr_elem), v)
+						}
+					}
+					return buf
+				}
+				// Element-type conversion of a same-shape matrix: convert
+				// every logical element into its destination slot.
+				sesize := types.size_of(l.tt, sinfo.elem)
+				desize := types.size_of(l.tt, dinfo.elem)
+				sptr := types.add_pointer(l.tt, sinfo.elem)
+				dptr := types.add_pointer(l.tt, dinfo.elem)
 				buf := alloca_object(l, dst)
 				for r in 0 ..< sinfo.mat_rows {
 					for c in 0 ..< sinfo.mat_cols {
-						soff := matrix_storage_index(sinfo, r, c) * esize
-						doff := matrix_storage_index(dinfo, r, c) * esize
-						v := load(&l.b, field_ptr(&l.b, x, soff, ptr_elem), sinfo.elem)
-						store(&l.b, field_ptr(&l.b, buf, doff, ptr_elem), v)
+						soff := matrix_storage_index(sinfo, r, c) * sesize
+						doff := matrix_storage_index(dinfo, r, c) * desize
+						v := load(&l.b, field_ptr(&l.b, x, soff, sptr), sinfo.elem)
+						dv := convert_component(l, v, sinfo.elem, dinfo.elem)
+						if l.failed {
+							return INVALID_VALUE
+						}
+						store(&l.b, field_ptr(&l.b, buf, doff, dptr), dv)
 					}
 				}
 				return buf
