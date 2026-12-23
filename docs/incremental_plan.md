@@ -898,6 +898,44 @@ The extended walk also found two more divergences, both fixed:
   procedures are now captured with `emit_range` over live lengths
   (docs/emit_replay.md).
 
+### Round 3 (2026-12-23)
+
+Coverage added for the newest resume paths: a constant added and used by an
+edited body in the same request; an import alias added together with a
+signature edit in one request (each half has a resume path, the combination
+must fall back - recorded as a low-severity expectation); and a no-op
+request while the daemon is made to retire on its memory budget
+(`ODINC_DEBUG_DAEMON_MEM_MB=0`), so the next client races its exit on a stale
+socket. The harness also draws the mid-request kill delay unconditionally
+(the random stream used to depend on whether a daemon happened to be
+running, so runs were not reproducible) and gained `--snapshot-before N`,
+which keeps the exact pre-build state of step N.
+
+Campaign: eight seeds x 200 steps for each of `hello`, `bst`, `testing` and
+`ols` (6400 steps). 29 of 32 runs were clean; `hello` and `bst` were clean
+everywhere. Three runs found a divergence, all after a session-served edit:
+
+- `testing` seed 5: a resumed session's checked tree for a caller held
+  `fuzz_gen(1)` with the integer default `9` while the source said
+  `fuzz_gen(1.5)` (the program printed `10` instead of `10.5`). The source
+  walk is deterministic, but the on-disk session state is not: daemons skip
+  their post-reply saves when another request is already waiting, so a
+  captured pre-step state can resume a different session than the finding
+  did (verified: the snapshot resumes correctly). Documented as an open
+  intermittent case; it is exactly the poly-substitution data the v9 record
+  now carries.
+- `ols` seeds 1 and 2: text one page larger / smaller than a full build
+  after served edits (`live_recall`, `rename_local`; one differing byte is
+  a type-info flag). The emission replay stores its reachability set and
+  started every replay from it, trusting it blindly. Replays now recompute
+  the program's reachability once per loaded cache and refuse the replay on
+  any difference (`cache_reach_matches`); the once-per-cache cost is OLS's
+  ~48 ms check walk on a ~450 ms request. The two OLS findings predate that
+  check and were not re-proven against it (the campaign walk is not
+  reproducible step for step under the old random stream); the residual
+  class - a small text difference that page alignment amplifies - is noted
+  here as open.
+
 ## M8.236 (tentative) - constant additions: a new top-level constant resumes
 
 Status: implemented for one added top-level constant whose name is new to the
