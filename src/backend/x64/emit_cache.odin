@@ -230,6 +230,10 @@ Emit_Cache :: struct {
 	helpers_empty: bool,
 	reach:           []bool,
 	reach_globals:   []bool,
+	// The cached reach sets were verified against the program in this
+	// process (or produced by a full emit of it). Never persisted: an entry
+	// loaded from disk starts unverified and is checked once.
+	reach_verified:  bool,
 	needed_ti_keys:  []types.ID,
 	text:          []u8,
 	rodata:        []u8,
@@ -807,6 +811,35 @@ emit_module_identity_replay :: proc(program: ^checked.Program, cache: ^Emit_Cach
 	return image, true
 }
 
+// cache_reach_matches recomputes the program's reachability and requires the
+// cached sets to agree exactly. The replay stores and reuses them: a pure
+// replay returns the cached module verbatim, and a partial one starts from
+// them (its probe only proves that changed procedures reach nothing new).
+// Neither can represent a set that grew or shrank, and a stale one keeps dead
+// code or omits live code, so a mismatch falls through to a full emit.
+@(private)
+cache_reach_matches :: proc(program: ^checked.Program, cache: ^Emit_Cache, pkg_cache: ^Pkg_Emit_Cache) -> bool {
+	needed: map[types.ID]bool
+	defer delete(needed)
+	reach, reach_g := compute_reachable_procs(program, &needed, pkg_cache)
+	defer delete(reach)
+	defer delete(reach_g)
+	if len(reach) != len(cache.reach) || len(reach_g) != len(cache.reach_globals) {
+		return false
+	}
+	for r, i in reach {
+		if r != cache.reach[i] {
+			return false
+		}
+	}
+	for r, i in reach_g {
+		if r != cache.reach_globals[i] {
+			return false
+		}
+	}
+	return true
+}
+
 @(private)
 module_builder_reset :: proc(m: ^Module_Builder) {
 	program := m.program
@@ -847,7 +880,16 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 	// byte (seed_helpers_in_range), and the replay refuses when a changed
 	// procedure moves helper code or data another procedure references.
 	if cache != nil && !shared && cache_compatible(cache, program, freestanding, backend, true) {
-		if len(changed) == 0 {
+		if !cache.reach_verified {
+			if !cache_reach_matches(program, cache, pkg_cache) {
+				if v, dbg := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator); dbg && v != "" && v != "0" {
+					fmt.eprintln("emit replay: cached reach set does not match the program")
+				}
+			} else {
+				cache.reach_verified = true
+			}
+		}
+		if cache.reach_verified && len(changed) == 0 {
 			t_id0 := time.tick_now()
 			image, ok := emit_module_identity_replay(program, cache, shared, stats)
 			if stats != nil {
@@ -857,7 +899,7 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 				dump_sym_map(program, cache.offsets)
 				return image
 			}
-		} else {
+		} else if cache.reach_verified {
 			if emit_persist_debug_env() {
 				fmt.eprintfln("emit replay: partial replay attempt over %d proc(s), %d changed", proc_count, len(changed))
 			}
@@ -960,6 +1002,9 @@ dump_sym_map :: proc(program: ^checked.Program, offsets: []int) {
 @(private)
 store_cache :: proc(cache: ^Emit_Cache, m: ^Module_Builder, offsets: []int, capture: ^Emit_Capture, freestanding: bool) {	program := m.program
 	cache.valid = true
+	// Both callers establish it: a full emit computed the reach sets from
+	// this program, and a partial replay verified the cached sets against it.
+	cache.reach_verified = true
 	cache.freestanding = freestanding
 	cache.backend = m.backend
 	cache.proc_count = len(program.procs)
