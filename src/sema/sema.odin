@@ -33712,6 +33712,35 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 				fill_zero_value_expr(c, zout, c.expected_type)
 				return zout
 			}
+			if e.name != "" {
+				// An empty compound literal of a basic type is its zero value
+				// (`u64{}` == 0, `bool{}` == false, `rawptr{}` == nil); the
+				// reference allows it for every basic type and rejects fields
+				// on one. Some basic names (bool, rawptr) are not in the named
+				// type table, so the base is resolved through the builtin
+				// name table when the literal's own lookup missed.
+				base_id := struct_id
+				if base_id == types.INVALID {
+					if tid_b, ok_b := type_id_from_name(&c.program.types, e.name); ok_b {
+						base_id = tid_b
+					}
+				}
+				if base_id != types.INVALID {
+					k := types.kind_of(&c.program.types, base_id)
+					if types.is_integer(&c.program.types, base_id) || types.is_float(&c.program.types, base_id) ||
+					   k == .Bool || k == .String || k == .CString || k == .Rawptr || k == .Typeid ||
+					   k == .Complex64 || k == .Complex128 || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 {
+						if len(e.args) == 0 && len(e.arg_names) == 0 {
+							zout := new_expr(c)
+							zout.pos = e.pos
+							fill_zero_value_expr(c, zout, base_id)
+							return zout
+						}
+						diag.add(c.diags, e.pos, "Illegal compound literal, %s cannot be used as a compound literal with fields", type_name(&c.program.types, base_id))
+						return nil
+					}
+				}
+			}
 			diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 			return nil
 		}

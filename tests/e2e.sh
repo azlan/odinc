@@ -8875,6 +8875,31 @@ main :: proc() {
 	_ = a.(string)
 }'
 
+# An empty compound literal of a basic type is its zero value (the reference
+# allows it for every basic type); fields on one are rejected.
+build_and_run basic_type_compound_literal_zero 42 'package main
+main :: proc() -> int {
+	a := u64{}
+	b := bool{}
+	c := rawptr{}
+	d := cstring{}
+	e := u128{}
+	f := i8{}
+	g := rune{}
+	h := f64{}
+	i := string{}
+	if a != 0 || b != false || c != nil || d != nil || e != 0 || f != 0 || g != 0 || h != 0 || i != "" { return 1 }
+	return 42
+}'
+printf 'package main\nmain :: proc() {\n\tx := u64{5}\n\t_ = x\n}\n' > "$TMP/basic_lit_fields.odin"
+if odinc_bin check "$TMP/basic_lit_fields.odin" >/dev/null 2>&1; then
+	fail_echo "FAIL basic_type_compound_literal_fields: expected a rejection" >&2
+	fail=$((fail + 1))
+else
+	echo "ok   basic_type_compound_literal_fields (rejected)"
+	pass=$((pass + 1))
+fi
+
 build_and_run any_type_assertion_ok 42 'package main
 main :: proc() -> int {
 	a: any = 42
