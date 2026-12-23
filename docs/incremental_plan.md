@@ -81,8 +81,21 @@ Canonical type ids removed the id-order term from the emitted bytes but not
 these retries, so the marker stays and there is no build-time win to record
 yet. (The pruned attempt's binary cannot be isolated for OLS while the
 emission-replay miss forces the retry; on the `pruned_diff` repro the id
-blocks are gone - 0 of 152 keys differ - and only procedure order and the
+blocks are gone - 0 of 148 keys differ - and only procedure order and the
 5-procedure presence delta remain.)
+
+The package-emission replay miss is fixed (`pkg_range_has_deep_eq`): a
+deep-equality cut-over in one procedure rejected the entire store, so
+later replays missed procedures that were never at fault. After the fix
+the OLS replay build reports no `no record` line and no emission replay
+miss; the remaining retry is the `interfaces.incomplete` marker alone
+(unresolved names of pruned packages: a `raw_data` false positive and
+`atomic_*` procedures). Interleaved medians with the fix (5 rounds, warm
+interface cache, image removed per run): 879 ms before vs 839 ms after -
+within the box's noise, because the retry is still paid. The pruned OLS
+attempt is still not shippable: with the marker bypassed it now reaches
+emission and traps on a global initializer whose target global the pruned
+check did not materialize, so the marker keeps doing its job.
 
 ## 4. Cold builds
 

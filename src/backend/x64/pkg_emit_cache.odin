@@ -1259,6 +1259,20 @@ c_debug_enabled :: proc() -> bool {
 	return pkg_debug_enabled
 }
 
+// pkg_range_has_deep_eq reports whether a procedure's emitted text range
+// contains a deferred deep-equality cut-over call. The call is patched in
+// finish_module, outside the captured per-procedure spans, so only a record
+// for a procedure without one can be replayed faithfully.
+@(private)
+pkg_range_has_deep_eq :: proc(m: ^Module_Builder, rr: Proc_Emit_Range) -> bool {
+	for fix in m.deep_eq_pending {
+		if fix.disp_offset >= rr.start && fix.disp_offset < rr.end {
+			return true
+		}
+	}
+	return false
+}
+
 @(private)
 pkg_reject :: proc(name, why: string) -> bool {
 	if pkg_debug_enabled {
@@ -1293,10 +1307,10 @@ pkg_proc_cacheable :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, i: int, rr: P
 	if rr.helper_call_fixups.hi > rr.helper_call_fixups.lo {
 		return pkg_reject(pd.name, "helper call fixups")
 	}
-	if len(m.deep_eq_pending) > 0 {
-		// A deep-equality cycle cut-over call in some body of this module is
-		// converted to a helper_call fixup in finish_module, outside every
-		// captured per-procedure span, so no record can describe it.
+	if pkg_range_has_deep_eq(m, rr) {
+		// A deep-equality cycle cut-over call is converted to a helper_call
+		// fixup in finish_module, outside every captured per-procedure span,
+		// so no record can describe the procedure that contains one.
 		return pkg_reject(pd.name, "deep-equality helper fixups")
 	}
 	if rr.memcmp_fixups.hi > rr.memcmp_fixups.lo {

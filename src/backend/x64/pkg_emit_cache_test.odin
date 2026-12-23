@@ -423,3 +423,23 @@ test_pkg_folded_alias_replays_via_representative :: proc(t: ^testing.T) {
 	testing.expect(t, !pkg_resolve_pending_aliases(&c, &m, offsets, &capture))
 	testing.expect(t, c.aborted)
 }
+
+// A deferred deep-equality cut-over call is converted to a helper call in
+// finish_module, outside every captured per-procedure span: only the
+// procedure that contains it is uncacheable. The check used to be
+// module-wide, so one cut-over anywhere rejected every procedure of the
+// program and later replays missed records that were perfectly replayable
+// (OLS: `__pkg1$aprint`), forcing a retry from source.
+@(test)
+test_pkg_deep_eq_scope_is_per_procedure :: proc(t: ^testing.T) {
+	m := Module_Builder{}
+	append(&m.deep_eq_pending, Deep_Eq_Pending{disp_offset = 150, tid = 0})
+	defer delete(m.deep_eq_pending)
+
+	owner := Proc_Emit_Range{valid = true, start = 100, end = 200}
+	before := Proc_Emit_Range{valid = true, start = 0, end = 100}
+	after := Proc_Emit_Range{valid = true, start = 200, end = 300}
+	testing.expect(t, pkg_range_has_deep_eq(&m, owner))
+	testing.expect(t, !pkg_range_has_deep_eq(&m, before))
+	testing.expect(t, !pkg_range_has_deep_eq(&m, after))
+}

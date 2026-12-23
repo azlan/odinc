@@ -360,6 +360,15 @@ the plain callee names of its records and the reach pass seeds them before
 body materialization (`extra_reach`), so a procedure of a parsed package that
 is only reachable through a pruned body is checked instead of absent
 (`__pkg8$decode_rune_in_string` no longer misses). Checking every parsed body
+
+The deep-equality rejection is scoped per procedure (`pkg_range_has_deep_eq`):
+a deferred cut-over call is patched in `finish_module` outside the captured
+per-procedure spans, so the procedure that contains one cannot be stored - but
+it no longer rejects every other procedure of the program. The module-wide
+check meant one cut-over anywhere emptied the whole store for that build, so
+later replays missed procedures that were never at fault (OLS:
+`__pkg1$aprint`, 339 bytes) and retried from source. The regression is
+`test_pkg_deep_eq_scope_is_per_procedure` in `pkg_emit_cache_test.odin`.
 instead measured 241 ms and still failed, so reachable-only checking stays.
 
 An attempt to also seed the AST reach pass (`compute_ast_reachable`, the pass
