@@ -46422,6 +46422,9 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 						ce.type = types.TYPEID
 						ce.pos = av.pos
 						if types.kind_of(&c.program.types, tag.left.type) == .Union {
+							// The value is the union variant tag, not a type
+							// id, even though it is carried as a typeid word.
+							ce.is_union_tag = true
 							if tv, tv_ok := types.union_tag_for_variant(&c.program.types, tag.left.type, tag_tid); tv_ok {
 								ce.int_value = tv
 							} else {
@@ -50105,6 +50108,27 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	reset_cross_check_state()
 
 	types.table_init(&program.types)
+	// ODINC_DEBUG_TYPE_ID_SHIFT registers N dummy types right after the
+	// builtin prefix, shifting every later table id by N. The emitted image
+	// must not change: type ids in it are canonical image ids
+	// (types.type_image_id), not table indices. Internal diagnostic only;
+	// used by the id-independence differential.
+	if v_shift, ok_shift := os.lookup_env("ODINC_DEBUG_TYPE_ID_SHIFT", context.allocator); ok_shift && v_shift != "" {
+		n_shift := 0
+		valid_shift := true
+		for ch in v_shift {
+			if ch < '0' || ch > '9' {
+				valid_shift = false
+				break
+			}
+			n_shift = n_shift * 10 + int(ch - '0')
+		}
+		if valid_shift {
+			for i in 0 ..< n_shift {
+				types.add_distinct(&program.types, fmt.aprintf("__odinc_debug_id_shift_%d", i), types.INT)
+			}
+		}
+	}
 	program.types.package_name = file.package_name
 	// Prechecked package interfaces: import them before any declaration is
 	// collected, so every later phase can reuse the existing types. The import

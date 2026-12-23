@@ -83,6 +83,10 @@ Expr :: struct {
 	// statement that ran the enclosing defer, resolved at emission from
 	// Procedure.branch_line_starts and the emitter's branch position.
 	is_branch_location: bool,
+	// An Int_Literal with type `typeid` that holds a union variant tag, not a
+	// type id: a type-switch case over a union compares tags. Backends must
+	// not canonicalize it as a type id, and it is not a type-info need.
+	is_union_tag: bool,
 	unary_op: Unary_Op,
 	binary_op: Binary_Op,
 	left: ^Expr,

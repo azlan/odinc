@@ -337,7 +337,8 @@ lower_c_va_start :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			continue
 		}
 		next := create_block(&l.b)
-		match := icmp(&l.b, .Eq, types.BOOL, tid, const_int(&l.b, types.U64, u64(id)))
+		// The runtime id is a canonical image id, not a table index.
+		match := icmp(&l.b, .Eq, types.BOOL, tid, const_int(&l.b, types.U64, lower_image_id(l, types.ID(id))))
 		cond_br(&l.b, match, path_bb[int(p) - 1], next)
 		switch_block(&l.b, next)
 		l.terminated = false

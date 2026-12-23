@@ -260,6 +260,8 @@ Module_Builder :: struct {
 	ti_fixups: [dynamic]Ti_Fixup,
 	ti_table_relocs: [dynamic]int,
 	ti_table_off: int,
+	// Process-independent image id per type (see image_type_id).
+	image_ids: map[types.ID]u64,
 	ti_offsets: map[types.ID]int,
 	// Base (non-named) blobs emitted for named aggregates by the force_base
 	// path: memoized so a recursive type graph terminates (see ti_alloc).
@@ -10035,8 +10037,11 @@ emit_c_va_start :: proc(p: ^Proc_Builder, call: ^checked.Expr) {
 				continue
 			}
 			if lbl_chk == 0 { continue }
+			// The runtime id is a canonical image id: compare against it,
+			// not against the table index (a 64-bit immediate).
 			mov_r64_m64(e, .RAX, .RBP, -i32(tid_slot))
-			cmp_r64_imm32(e, .RAX, u32(id_chk))
+			mov_r64_imm64(e, .RCX, image_type_id(p.m, types.ID(id_chk)))
+			cmp_r64_r64(e, .RAX, .RCX)
 			emit_jcc(p, .E, lbl_chk)
 		}
 		// Default: one GP slot.
@@ -14722,7 +14727,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 		lea_r64_m64(e, .RCX, .RBP, -i32(header_off))
 		mov_m64_r64(e, .RCX, 0, .RAX)
-		mov_r64_imm64(e, .RAX, u64(src_type))
+		mov_r64_imm64(e, .RAX, image_type_id(p.m, src_type))
 		mov_m64_r64(e, .RCX, 8, .RAX)
 		lea_r64_m64(e, .RAX, .RBP, -i32(header_off))
 		return
@@ -17917,7 +17922,7 @@ peel_int_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (v: u64, ok: 
 		if expr.int_hi != 0 {
 			return 0, false
 		}
-		return expr.int_value, true
+		return image_literal_value(p.m, expr), true
 	case .Conversion:
 		v, ok = peel_int_literal(p, expr.left)
 		if !ok {
@@ -19240,7 +19245,7 @@ simple_operand_supported :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> bool 
 		if leaf_e == nil || lit_e == nil || lit_e.kind != .Int_Literal || lit_e.int_hi != 0 {
 			return false
 		}
-		v := lit_e.int_value
+		v := image_literal_value(p.m, lit_e)
 		if op_b == .Shl || op_b == .Shr {
 			if kind_b != .U32 && v >= 64 {
 				return false
@@ -19380,12 +19385,13 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 		if expr.int_hi != 0 {
 			return false
 		}
-		if expr.int_value == 0 {
+		lit_v := image_literal_value(p.m, expr)
+		if lit_v == 0 {
 			xor_r32_r32(e, dst, dst)
-		} else if expr.int_value <= 0xffffffff {
-			mov_r32_imm32(e, dst, u32(expr.int_value))
+		} else if lit_v <= 0xffffffff {
+			mov_r32_imm32(e, dst, u32(lit_v))
 		} else {
-			mov_r64_imm64(e, dst, expr.int_value)
+			mov_r64_imm64(e, dst, lit_v)
 		}
 		lit_kind := types.kind_of(tt, expr.type)
 		if lit_needs_normalize(lit_kind, expr.int_value) {
@@ -19517,7 +19523,7 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 		}
 		// Both operands literal: fold to one immediate.
 		if expr.left != nil && expr.left.kind == .Int_Literal && expr.left.int_hi == 0 && expr.right != nil && expr.right.kind == .Int_Literal && expr.right.int_hi == 0 {
-			if v_fold, ok_fold := fold_int_binary(op_b, kind_b, expr.left.int_value, expr.right.int_value); ok_fold {
+			if v_fold, ok_fold := fold_int_binary(op_b, kind_b, image_literal_value(p.m, expr.left), image_literal_value(p.m, expr.right)); ok_fold {
 				emit_folded_int(e, v_fold, dst)
 				return true
 			}
@@ -19535,7 +19541,7 @@ emit_simple_operand_to_reg :: proc(p: ^Proc_Builder, expr: ^checked.Expr, dst: R
 		if leaf_e == nil || lit_e == nil || lit_e.kind != .Int_Literal || lit_e.int_hi != 0 {
 			return false
 		}
-		v := lit_e.int_value
+		v := image_literal_value(p.m, lit_e)
 		imm: u32
 		fits := false
 		if op_b == .Shl || op_b == .Shr {
@@ -19783,12 +19789,13 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_fixed_point(p, expr)
 
 	case .Int_Literal:
-		if expr.int_value == 0 {
+		lit_v := image_literal_value(p.m, expr)
+		if lit_v == 0 {
 			xor_r32_r32(e, .RAX, .RAX)
-		} else if expr.int_value <= 0xffffffff {
-			mov_r32_imm32(e, .RAX, u32(expr.int_value))
+		} else if lit_v <= 0xffffffff {
+			mov_r32_imm32(e, .RAX, u32(lit_v))
 		} else {
-			mov_r64_imm64(e, .RAX, expr.int_value)
+			mov_r64_imm64(e, .RAX, lit_v)
 		}
 		lit_kind := types.kind_of(&p.m.program.types, expr.type)
 		if lit_kind == .I128 || lit_kind == .U128 || bitset_is_pair(&p.m.program.types, expr.type) {
@@ -20172,7 +20179,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_r64_imm64(e, .RAX, tag_ta)
 		} else {
 			mov_r64_m64(e, .RCX, .RAX, 8)
-			mov_r64_imm64(e, .RAX, u64(expr.type))
+			mov_r64_imm64(e, .RAX, image_type_id(p.m, expr.type))
 		}
 		cmp_r64_r64(e, .RCX, .RAX)
 		pop_reg(p, .RAX)
@@ -20750,24 +20757,53 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					offset = u64(disp_off), kind = .PC32, target = .Data, addend = -4,
 				})
 				append(&p.m.ti_table_relocs, len(p.m.relocations) - 1)
-				// The table is dense over type ids, but a runtime typeid may be
-				// out of range (or name a type without info): fall back to
-				// type_table[0] like the reference's __type_info_of instead of
-				// reading out of bounds.
-				mov_r64_r64(e, .RDX, .RAX) // table base
-				mov_r64_m64(e, .R8, .RDX, 8) // table length
-				cmp_r64_r64(e, .RCX, .R8)
+				// The table is an open-addressing hash table over the image
+				// ids, so the lookup is the runtime's probe (base/runtime/
+				// core.odin __type_info_of): hash the id, walk linearly and
+				// compare ptr.id, bounded by the table length. An unknown id
+				// falls back to type_table[0] (the invalid entry).
+				ti_probe := types.find_by_suffix(tt, "$Type_Info")
+				id_off := 24 // Type_Info header: size, align, flags, id
+				if ti_probe != types.INVALID {
+					if io_probe := ti_field_off(tt, ti_probe, "id"); io_probe >= 0 {
+						id_off = io_probe
+					}
+				}
+				// RAX is the address of the runtime type_table slice header
+				// (patched in finish_module): load the table base and length
+				// from it. RCX already holds the runtime id.
+				mov_r64_m64(e, .R8, .RAX, 8) // table length
+				mov_r64_m64(e, .R10, .RAX, 0) // table base
+				mov_r64_r64(e, .RAX, .RCX)
+				shl_r64_imm8(e, .RAX, 1)
+				mul_r64(e, .R8) // rdx = ((id<<1) * n) >> 64
+				mov_r64_r64(e, .R9, .RDX) // probe index
+				xor_r32_r32(e, .R11, .R11) // probes so far
 				invalid_l := new_label(p)
 				done_l := new_label(p)
+				probe_l := new_label(p)
+				no_wrap_l := new_label(p)
+				bind_label(p, probe_l)
+				cmp_r64_r64(e, .R11, .R8)
 				emit_jcc(p, .AE, invalid_l)
-				mov_r64_r64(e, .R9, .RCX)
-				shl_r64_imm8(e, .R9, 3)
-				add_r64_r64(e, .R9, .RDX)
-				mov_r64_m64(e, .RAX, .R9, 0)
-				test_r64_r64(e, .RAX, .RAX)
-				emit_jcc(p, .NE, done_l)
-				bind_label(p, invalid_l)
+				mov_r64_r64(e, .RDX, .R9)
+				shl_r64_imm8(e, .RDX, 3)
+				add_r64_r64(e, .RDX, .R10)
 				mov_r64_m64(e, .RAX, .RDX, 0)
+				test_r64_r64(e, .RAX, .RAX)
+				emit_jcc(p, .E, invalid_l)
+				mov_r64_m64(e, .RDX, .RAX, i32(id_off))
+				cmp_r64_r64(e, .RDX, .RCX)
+				emit_jcc(p, .E, done_l)
+				add_r64_imm32(e, .R11, 1)
+				add_r64_imm32(e, .R9, 1)
+				cmp_r64_r64(e, .R9, .R8)
+				emit_jcc(p, .B, no_wrap_l)
+				xor_r32_r32(e, .R9, .R9)
+				bind_label(p, no_wrap_l)
+				emit_jmp(p, probe_l)
+				bind_label(p, invalid_l)
+				mov_r64_m64(e, .RAX, .R10, 0)
 				bind_label(p, done_l)
 				if expr.or_index == 1 {
 					ti_struct_b := types.find_by_suffix(tt, "$Type_Info")
@@ -22117,7 +22153,7 @@ case .Complex_Construct:
 		// subexpression unfolded, so fold it here into one immediate.
 		if expr.left.kind == .Int_Literal && expr.left.int_hi == 0 && expr.right.kind == .Int_Literal && expr.right.int_hi == 0 &&
 		   is_int_scalar_kind(left_kind) && left_kind != .F16 && left_kind != .Bool {
-			if v_fold, ok_fold := fold_int_binary(expr.binary_op, left_kind, expr.left.int_value, expr.right.int_value); ok_fold {
+			if v_fold, ok_fold := fold_int_binary(expr.binary_op, left_kind, image_literal_value(p.m, expr.left), image_literal_value(p.m, expr.right)); ok_fold {
 				emit_folded_int(e, v_fold, .RAX)
 				break
 			}
@@ -23159,7 +23195,7 @@ emit_address_of_multi :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int {
 			mov_r64_imm64(e, .RAX, tag_am)
 		} else {
 			mov_r64_m64(e, .RCX, .RAX, 8)
-			mov_r64_imm64(e, .RAX, u64(target))
+			mov_r64_imm64(e, .RAX, image_type_id(p.m, target))
 		}
 		cmp_r64_r64(e, .RCX, .RAX)
 		pop_reg(p, .RAX)
@@ -23207,7 +23243,7 @@ emit_type_assert_addr :: proc(p: ^Proc_Builder, ta: ^checked.Expr) {
 		mov_r64_imm64(e, .RAX, tag_taa)
 	} else {
 		mov_r64_m64(e, .RCX, .RAX, 8)
-		mov_r64_imm64(e, .RAX, u64(target))
+		mov_r64_imm64(e, .RAX, image_type_id(p.m, target))
 	}
 	cmp_r64_r64(e, .RCX, .RAX)
 	pop_reg(p, .RAX)
@@ -23581,7 +23617,7 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 		mov_r64_imm64(e, .RAX, tag_mo)
 	} else {
 		mov_r64_m64(e, .RCX, .RAX, 8)
-		mov_r64_imm64(e, .RAX, u64(target))
+		mov_r64_imm64(e, .RAX, image_type_id(p.m, target))
 	}
 	cmp_r64_r64(e, .RCX, .RAX)
 	pop_reg(p, .RAX)
@@ -25443,7 +25479,11 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 							all_lit = false
 							break
 						}
-						if value.int_value > 0x7fff_ffff {
+						v_w := value.int_value
+						if switch_case_values_are_type_ids(&p.m.program.types, stmt.expr) {
+							v_w = image_literal_value(p.m, value)
+						}
+						if v_w > 0x7fff_ffff {
 							wide = true
 						}
 					}
@@ -25479,15 +25519,19 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 						// when it fits); anything wider materializes in RAX
 						// first (a literal only writes RAX, and the tag was
 						// parked in RCX for this case).
-						if value.int_hi == 0 && value.int_value <= 0x7fff_ffff {
-							cmp_r64_imm32(e, tag_cmp_reg, u32(value.int_value))
+						v_sw := value.int_value
+						if switch_case_values_are_type_ids(&p.m.program.types, stmt.expr) {
+							v_sw = image_literal_value(p.m, value)
+						}
+						if value.int_hi == 0 && v_sw <= 0x7fff_ffff {
+							cmp_r64_imm32(e, tag_cmp_reg, u32(v_sw))
 						} else {
-							if value.int_value == 0 {
+							if v_sw == 0 {
 								xor_r32_r32(e, .RAX, .RAX)
-							} else if value.int_value <= 0xffff_ffff {
-								mov_r32_imm32(e, .RAX, u32(value.int_value))
+							} else if v_sw <= 0xffff_ffff {
+								mov_r32_imm32(e, .RAX, u32(v_sw))
 							} else {
-								mov_r64_imm64(e, .RAX, value.int_value)
+								mov_r64_imm64(e, .RAX, v_sw)
 							}
 							cmp_r64_r64(e, tag_cmp_reg, .RAX)
 						}
@@ -26794,6 +26838,322 @@ Ti_Fixup :: struct {
 	tid: types.ID,
 }
 
+// is_type_table_global_name reports base:runtime's `type_table` global, the
+// slice header the dynamic type-info probe reads.
+@(private)
+is_type_table_global_name :: proc(name: string) -> bool {
+	if len(name) < len("$type_table") {
+		return false
+	}
+	return name[len(name) - len("$type_table"):] == "$type_table"
+}
+
+// image_type_id returns the id a type has in the emitted image. The checked
+// program's types.ID is a table index assigned in registration order, so a
+// pruned check that materializes a different set of types (from interface
+// payloads instead of a full declaration walk) shifts every id after the
+// difference and changes the bytes even when the needed type-info closure is
+// identical by canonical key (docs/export_data_design.md, M8.199 round 17).
+// The image id is instead a hash of the canonical type key: it depends only on
+// the type's content, so a pruned and a full check agree, and a replayed
+// procedure's cached bytes stay valid under any table layout.
+//
+// This is sound for the runtime because type ids are opaque tokens there: the
+// type table is probed by id (__type_info_of hashes the id and compares
+// ptr.id == id), type assertions compare the `any` header id with the target
+// id, and typeid_base/core just feed the returned ti.id back into the probe.
+// Nothing derives a table index from the numeric value, and 0 stays the
+// invalid id. Collisions between two needed types would be a silent identity
+// merge, so the table builder rejects them (emit_type_info_blobs).
+@(private)
+image_type_id :: proc(m: ^Module_Builder, tid: types.ID) -> u64 {
+	if tid <= 0 || uint(tid) >= uint(len(m.program.types.infos)) {
+		return 0
+	}
+	if v, ok := m.image_ids[tid]; ok {
+		return v
+	}
+	h := types.type_image_id(&m.program.types, tid)
+	m.image_ids[tid] = h
+	return h
+}
+
+// image_literal_value returns a literal's value with typeid values mapped to
+// their image id.
+@(private)
+image_literal_value :: proc(m: ^Module_Builder, expr: ^checked.Expr) -> u64 {
+	if expr != nil && !expr.is_union_tag && types.kind_of(&m.program.types, expr.type) == .Typeid {
+		return image_type_id(m, types.ID(expr.int_value))
+	}
+	return expr.int_value
+}
+
+@(private)
+ti_get_u64 :: proc(data: []u8, off: int) -> u64 {
+	v: u64 = 0
+	for i in 0 ..< 8 {
+		if off + i >= 0 && off + i < len(data) {
+			v |= u64(data[off + i]) << u32(8 * i)
+		}
+	}
+	return v
+}
+
+// image_collect_id_words walks a materialized constant image and appends the
+// byte offset of every embedded type id word: typeid scalars and the id word
+// of `any` headers. Offsets are collected instead of rewritten in place so an
+// overlapping layout (raw unions, `using` chains) can never remap one word
+// twice.
+@(private)
+image_collect_id_words :: proc(m: ^Module_Builder, tid: types.ID, bytes: []u8, off: int, depth: int, words: ^[dynamic]int) {
+	if bytes == nil || depth > 64 || off < 0 || off >= len(bytes) {
+		return
+	}
+	tt := &m.program.types
+	cur := tid
+	for _ in 0 ..< 1024 {
+		if !types.is_distinct(tt, cur) {
+			break
+		}
+		next := types.elem_of(tt, cur)
+		if next == cur || next <= 0 {
+			break
+		}
+		cur = next
+	}
+	info := types.info_of(tt, cur)
+	#partial switch info.kind {
+	case .Typeid:
+		append(words, off)
+	case .Any:
+		// any is {data: rawptr, id: typeid}.
+		append(words, off + 8)
+	case .Struct, .Soa:
+		sdata := types.struct_data(tt, cur)
+		if sdata.is_bit_field {
+			return
+		}
+		for f in sdata.fields {
+			image_collect_id_words(m, f.type, bytes, off + f.offset, depth + 1, words)
+		}
+	case .Array, .Simd, .Matrix:
+		count := info.array_len
+		if info.kind == .Matrix {
+			count = info.mat_rows * info.mat_cols
+		}
+		esize := types.size_of(tt, info.elem)
+		if esize > 0 {
+			for i in 0 ..< count {
+				image_collect_id_words(m, info.elem, bytes, off + i * esize, depth + 1, words)
+			}
+		}
+	case .Union:
+		ud := types.union_data(tt, cur)
+		if ud.tag_size > 0 && off + ud.tag_offset + ud.tag_size <= len(bytes) {
+			tag: u64 = 0
+			for i in 0 ..< ud.tag_size {
+				tag |= u64(bytes[off + ud.tag_offset + i]) << u32(8 * i)
+			}
+			idx := -1
+			if ud.no_nil {
+				idx = int(tag)
+			} else if tag > 0 {
+				idx = int(tag) - 1
+			}
+			if idx >= 0 && idx < len(ud.variants) {
+				image_collect_id_words(m, ud.variants[idx], bytes, off, depth + 1, words)
+			}
+		} else if ud.tag_size == 0 {
+			// Tagless single-variant union: the payload is the variant.
+			for variant in ud.variants {
+				image_collect_id_words(m, variant, bytes, off, depth + 1, words)
+			}
+		}
+	}
+}
+
+// image_remap_aggregate canonicalizes every type id embedded in an already
+// materialized constant image (checked.Global.aggregate_bytes and literal
+// element bytes).
+@(private)
+image_remap_aggregate :: proc(m: ^Module_Builder, tid: types.ID, bytes: []u8, off: int, depth: int = 0) {
+	if bytes == nil {
+		return
+	}
+	words := make([dynamic]int, 0, 8)
+	defer delete(words)
+	image_collect_id_words(m, tid, bytes, off, depth, &words)
+	// Sort and collapse duplicates so no word is remapped twice.
+	for a in 1 ..< len(words) {
+		v := words[a]
+		b := a
+		for b > 0 && words[b - 1] > v {
+			words[b] = words[b - 1]
+			b -= 1
+		}
+		words[b] = v
+	}
+	prev := -1
+	for w in words {
+		if w == prev || w < 0 || w + 8 > len(bytes) {
+			prev = w
+			continue
+		}
+		prev = w
+		ti_put_u64(bytes, w, image_type_id(m, types.ID(ti_get_u64(bytes, w))))
+	}
+}
+
+// image_remap_elements remaps a byte image of `count` elements of type `elem`
+// (slice literal backing bytes).
+@(private)
+image_remap_elements :: proc(m: ^Module_Builder, elem: types.ID, bytes: []u8, count: int) {
+	esize := types.size_of(&m.program.types, elem)
+	if esize <= 0 {
+		return
+	}
+	for i in 0 ..< count {
+		image_remap_aggregate(m, elem, bytes, i * esize)
+	}
+}
+
+// image_type_at_offset resolves the type stored at byte offset `off` of an
+// aggregate image (for literal-element remapping: the slice field a literal
+// initializes). Unions follow the stored tag; INVALID when the offset cannot
+// be attributed.
+@(private)
+image_type_at_offset :: proc(tt: ^types.Table, tid: types.ID, bytes: []u8, off: int, depth: int = 0) -> types.ID {
+	if depth > 64 {
+		return types.INVALID
+	}
+	cur := tid
+	for _ in 0 ..< 1024 {
+		if !types.is_distinct(tt, cur) {
+			break
+		}
+		next := types.elem_of(tt, cur)
+		if next == cur || next <= 0 {
+			break
+		}
+		cur = next
+	}
+	info := types.info_of(tt, cur)
+	#partial switch info.kind {
+	case .Struct, .Soa:
+		for f in types.struct_data(tt, cur).fields {
+			if off >= f.offset && off < f.offset + types.size_of(tt, f.type) {
+				return image_type_at_offset(tt, f.type, bytes, off - f.offset, depth + 1)
+			}
+		}
+		return types.INVALID
+	case .Array, .Simd, .Matrix:
+		esize := types.size_of(tt, info.elem)
+		if esize <= 0 {
+			return types.INVALID
+		}
+		return image_type_at_offset(tt, info.elem, bytes, off % esize, depth + 1)
+	case .Union:
+		ud := types.union_data(tt, cur)
+		if ud.tag_size > 0 && off >= 0 && off + ud.tag_offset + ud.tag_size <= len(bytes) {
+			tag: u64 = 0
+			for i in 0 ..< ud.tag_size {
+				tag |= u64(bytes[off + ud.tag_offset + i]) << u32(8 * i)
+			}
+			idx := -1
+			if ud.no_nil {
+				idx = int(tag)
+			} else if tag > 0 {
+				idx = int(tag) - 1
+			}
+			if idx >= 0 && idx < len(ud.variants) {
+				return image_type_at_offset(tt, ud.variants[idx], bytes, off, depth + 1)
+			}
+		}
+		return types.INVALID
+	}
+	if off == 0 {
+		return cur
+	}
+	return types.INVALID
+}
+
+// image_remap_slice_literal remaps the backing bytes of a slice literal
+// initialized at `field_off` inside a global of type `g_tid`.
+@(private)
+image_remap_slice_literal :: proc(m: ^Module_Builder, g_tid: types.ID, field_off: int, bytes: []u8, count: int) {
+	if bytes == nil || count <= 0 {
+		return
+	}
+	sl_tid := image_type_at_offset(&m.program.types, g_tid, bytes, field_off)
+	if sl_tid == types.INVALID || types.kind_of(&m.program.types, sl_tid) != .Slice {
+		return
+	}
+	image_remap_elements(m, types.elem_of(&m.program.types, sl_tid), bytes, count)
+}
+
+// image_append_slice_literal appends a slice literal's backing bytes to an
+// image after canonicalizing the type ids inside its elements.
+@(private)
+image_append_slice_literal :: proc(m: ^Module_Builder, dst: ^[dynamic]u8, g_tid: types.ID, field_off: int, bytes: []u8, count: int) {
+	if len(bytes) == 0 {
+		return
+	}
+	lit := make([]u8, len(bytes))
+	defer delete(lit)
+	copy(lit, bytes)
+	image_remap_slice_literal(m, g_tid, field_off, lit, count)
+	for b in lit {
+		append(dst, b)
+	}
+}
+
+// image_append_slice_bytes appends the backing bytes of a slice global of
+// element type `elem`, canonicalizing embedded type ids.
+@(private)
+image_append_slice_bytes :: proc(m: ^Module_Builder, dst: ^[dynamic]u8, elem: types.ID, bytes: []u8) {
+	if len(bytes) == 0 {
+		return
+	}
+	lit := make([]u8, len(bytes))
+	defer delete(lit)
+	copy(lit, bytes)
+	esz := types.size_of(&m.program.types, elem)
+	if esz > 0 {
+		image_remap_elements(m, elem, lit, len(lit) / esz)
+	}
+	for b in lit {
+		append(dst, b)
+	}
+}
+
+// switch_case_values_are_type_ids distinguishes the case values of a type
+// switch: over an `any` they are type ids (canonicalized), over a union they
+// are union tags (the checker types them typeid too, but they index the
+// union's variant list and must stay as they are).
+@(private)
+switch_case_values_are_type_ids :: proc(tt: ^types.Table, tag: ^checked.Expr) -> bool {
+	if tag != nil && tag.kind == .Type_Of && tag.left != nil && types.kind_of(tt, tag.left.type) == .Union {
+		return false
+	}
+	return true
+}
+
+// One needed type while the runtime type-info table is laid out: canonical
+// image id, the table id it came from, and its canonical key (the sort order).
+Ti_Table_Entry :: struct {
+	key: string,
+	id:  u64,
+	tid: types.ID,
+}
+
+// type_table_probe_index mirrors base/runtime/core.odin's __type_info_of:
+// i = ((u128(id) << 1) * u128(len)) >> 64.
+@(private)
+type_table_probe_index :: proc(id: u64, n: int) -> int {
+	i := (u128(id) << 1) * u128(n) >> 64
+	return int(i)
+}
+
 @(private)
 ti_put_u64 :: proc(data: []u8, off: int, v: u64) {
 	for i in 0 ..< 8 {
@@ -27331,7 +27691,7 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 	}
 	put_field_u64(m, off, ti_struct, "size", u64(types.size_of(tt, tid)))
 	put_field_u64(m, off, ti_struct, "align", u64(types.align_of(tt, tid)))
-	put_field_u64(m, off, ti_struct, "id", u64(tid))
+	put_field_u64(m, off, ti_struct, "id", image_type_id(m, tid))
 	flags: u32 = 0
 	comparable := true
 	kk := types.kind_of(tt, eff_tid)
@@ -27804,35 +28164,73 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 			sb_ti := strings.builder_make(context.temp_allocator)
 			for tid_d in 0 ..< len(tt.infos) {
 				if !m.needed_ti_table[types.ID(tid_d)] { continue }
-				fmt.sbprintfln(&sb_ti, "%d\t%s", tid_d, types.type_key(tt, types.ID(tid_d)))
+				fmt.sbprintfln(&sb_ti, "%d\t%s", image_type_id(m, types.ID(tid_d)), types.type_key(tt, types.ID(tid_d)))
 			}
 			_ = os.write_entire_file(fmt.aprintf("%s.ti", v), strings.to_string(sb_ti))
+		}
+		if v, ok := os.lookup_env("ODINC_DEBUG_TYPE_IDS", context.temp_allocator); ok && v != "" {
+			// The whole table in registration order with the canonical key of
+			// every entry: the base list for id-order investigations (the .ti
+			// dump above only covers the needed closure and prints image ids).
+			sb_id := strings.builder_make(context.temp_allocator)
+			for tid_d in 0 ..< len(tt.infos) {
+				fmt.sbprintfln(&sb_id, "%d\t%s", tid_d, types.type_key(tt, types.ID(tid_d)))
+			}
+			_ = os.write_entire_file(v, strings.to_string(sb_id))
 		}
 	}
 	if len(m.ti_table_relocs) > 0 {
 		table_start := len(m.data)
-		// The runtime table is probed by type id, so its length only has to
-		// cover every id that gets a slot (the needed closure): the probe
-		// hashes modulo the table length and walks linearly, and every slot
-		// is non-nil. Sizing it by the whole type table would bake the count
-		// of unrelated types (which a pruned run does not create) into the
-		// image.
-		table_len := 1
-		for tid_n, needed_n in m.needed_ti_table {
-			if needed_n && int(tid_n) + 1 > table_len {
-				table_len = int(tid_n) + 1
+		// The runtime table is an open-addressing hash table over type ids
+		// (base/runtime/core.odin __type_info_of hashes the id and compares
+		// ptr.id). The ids are the canonical image ids, so the slot of a type
+		// is a pure function of its canonical key and the table length; the
+		// length is derived from the number of distinct needed keys, which is
+		// the same in a pruned and a full check (the closure is identical by
+		// key), so the table bytes are identical too.
+		entries := make([dynamic]Ti_Table_Entry, 0, len(m.needed_ti_table))
+		defer delete(entries)
+		for tid_e, needed_e in m.needed_ti_table {
+			if !needed_e {
+				continue
 			}
+			append(&entries, Ti_Table_Entry{key = types.type_key(tt, tid_e), id = image_type_id(m, tid_e), tid = tid_e})
 		}
+		// Canonical insertion order (by key): probe positions under collisions
+		// must not depend on map iteration order.
+		for a_en in 1 ..< len(entries) {
+			v_en := entries[a_en]
+			b_en := a_en
+			for b_en > 0 && entries[b_en - 1].key > v_en.key {
+				entries[b_en] = entries[b_en - 1]
+				b_en -= 1
+			}
+			entries[b_en] = v_en
+		}
+		// Distinct image ids: a canonical key can name several table ids
+		// (duplicates materialized from an interface import); they are the
+		// same type and share one slot. Two different keys with one id would
+		// silently merge two types, so that is rejected.
+		unique := 0
+		for en in entries {
+			if unique > 0 && en.id == entries[unique - 1].id {
+				if en.key != entries[unique - 1].key {
+					fmt.eprintfln("odinc: internal error: type id hash collision between %q and %q", entries[unique - 1].key, en.key)
+					m.asm_error = true
+				}
+				continue
+			}
+			entries[unique] = en
+			unique += 1
+		}
+		table_len := unique * 2 + 1
 		table_off := ti_alloc_data(m, table_len * 8, 8)
-		// Only the needed closure gets a real blob. Every other slot points at
-		// the invalid Type_Info instead of staying nil: the runtime
-		// __type_info_of probes this table as an open-addressing hash table and
-		// stops at the first nil slot (base/runtime/core.odin), so a hole
-		// breaks the probe chain of every type placed after it - even types
-		// whose blobs exist. The invalid entry (id 0, no variant) is exactly
-		// what __type_info_of returns for an unknown id, so a pruned type
-		// degrades to the reference's unknown-id behaviour and no lookup of a
-		// kept type can be lost to a hole.
+		// Every slot points at the invalid Type_Info instead of staying nil:
+		// the runtime __type_info_of probes this table as an open-addressing
+		// hash table and stops at the first nil slot (base/runtime/core.odin),
+		// so a hole would break the probe of every type placed after it. The
+		// invalid entry (id 0, no variant) is exactly what __type_info_of
+		// returns for an unknown id.
 		//
 		// type_table[0] is the invalid type: callers inspect its variant, so
 		// it must be a valid zeroed Type_Info, never nil.
@@ -27840,48 +28238,65 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 		if invalid_off < 0 && ti_struct != types.INVALID {
 			invalid_off = ti_alloc_data(m, types.size_of(tt, ti_struct), types.align_of(tt, ti_struct))
 		}
-		prune := invalid_off >= 0
-		if prune {
-			ti_put_ptr(m, table_off, invalid_off)
+		if invalid_off >= 0 {
+			for si in 0 ..< table_len {
+				ti_put_ptr(m, table_off + si * 8, invalid_off)
+			}
 		}
-		for tid_i in 1 ..< table_len {
-			if prune && !m.needed_ti_table[types.ID(tid_i)] {
-				ti_put_ptr(m, table_off + tid_i * 8, invalid_off)
+		occupied := make([]bool, table_len)
+		defer delete(occupied)
+		// Slot 0 is reserved for the invalid type (`__type_info_of` returns it
+		// for an unknown id, and callers inspect its variant).
+		occupied[0] = invalid_off >= 0
+		for en in entries[:unique] {
+			off_ti := ti_alloc(m, en.tid, ti_struct)
+			if off_ti < 0 {
 				continue
 			}
-			off_ti := ti_alloc(m, types.ID(tid_i), ti_struct)
-			if off_ti >= 0 {
-				ti_put_ptr(m, table_off + tid_i * 8, off_ti)
-			} else if prune {
-				// A needed type without an allocatable blob: keep the chain
-				// intact rather than leaving a hole. Lookups of it return the
-				// invalid entry either way.
-				ti_put_ptr(m, table_off + tid_i * 8, invalid_off)
+			slot := type_table_probe_index(en.id, table_len)
+			for _ in 0 ..< table_len {
+				if !occupied[slot] {
+					break
+				}
+				slot = slot + 1 if slot + 1 < table_len else 0
 			}
+			if occupied[slot] {
+				continue
+			}
+			occupied[slot] = true
+			ti_put_ptr(m, table_off + slot * 8, off_ti)
 		}
 		if m.dbg_sizes {
 			m.dbg_ti_table = len(m.data) - table_start
 		}
-		for rel_idx in m.ti_table_relocs {
-			m.relocations[rel_idx].addend = i64(table_off) - 4
-		}
-		// Initialize the runtime type_table slice global so __type_info_of's
-		// binary search over the dense table works.
+		// The runtime type_table slice global holds the table base and length:
+		// the dynamic lookup reads both from its header at run time (so
+		// replayed procedure bytes never bake a table length). Its storage is
+		// kept reachable by compute_reachable_procs.
+		tt_gi := -1
 		if m.global_offsets != nil {
 			for &g_tt, gi_tt in m.program.globals {
-				if types.kind_of(tt, g_tt.type) == .Slice {
-					nm_tt := g_tt.name
-					is_tt := false
-					if len(nm_tt) >= 11 {
-						for ci_tt in 0 ..= len(nm_tt) - 11 {
-							if nm_tt[ci_tt:ci_tt+11] == "$type_table" { is_tt = true; break }
-						}
+				if gi_tt >= 0 && gi_tt < len(m.global_offsets) && m.global_offsets[gi_tt] >= 0 && is_type_table_global_name(g_tt.name) {
+					if tt_gi < 0 {
+						tt_gi = gi_tt
 					}
-					if is_tt && gi_tt >= 0 && gi_tt < len(m.global_offsets) && m.global_offsets[gi_tt] >= 0 {
-						ti_put_ptr(m, m.global_offsets[gi_tt], table_off)
-						ti_put_u64(m.data[:], m.global_offsets[gi_tt] + 8, u64(table_len))
-					}
+					ti_put_ptr(m, m.global_offsets[gi_tt], table_off)
+					ti_put_u64(m.data[:], m.global_offsets[gi_tt] + 8, u64(table_len))
 				}
+			}
+		}
+		for rel_idx in m.ti_table_relocs {
+			if tt_gi >= 0 {
+				m.relocations[rel_idx].addend = i64(m.global_offsets[tt_gi]) - 4
+			} else {
+				// No type_table global to read the header from: the probe
+				// would read the table itself as a header. This cannot happen
+				// for a program that uses type information (base:runtime
+				// declares the global); report it instead of emitting a
+				// silently wrong image.
+				fmt.eprintln("odinc: internal error: no runtime type_table global for a dynamic type-info lookup")
+				m.asm_error = true
+				m.relocations[rel_idx].addend = i64(table_off) - 4
 			}
 		}
 	}
@@ -27933,9 +28348,7 @@ emit_rodata_global_inits :: proc(m: ^Module_Builder, i: int, g: ^checked.Global,
 	if (kind == .CString || kind == .String || is_slice_lit) && !g.zero_initialized && !(kind == .String && len(g.string_bytes) == 0) {
 		str_off := len(m.rodata)
 		if is_slice_lit {
-			for b in g.string_bytes {
-				append(&m.rodata, b)
-			}
+			image_append_slice_bytes(m, &m.rodata, types.elem_of(tt, g.type), g.string_bytes)
 		} else {
 			str_off = rodata_string(m, g.string_bytes)
 		}
@@ -27982,9 +28395,7 @@ emit_rodata_global_inits :: proc(m: ^Module_Builder, i: int, g: ^checked.Global,
 
 		case .Slice_Literal:
 			data_off := len(m.rodata)
-			for b in init.bytes {
-				append(&m.rodata, b)
-			}
+			image_append_slice_literal(m, &m.rodata, g.type, init.offset, init.bytes, init.length)
 			put_rodata_abs64(m, field, .Rodata, data_off)
 			put_rodata_u64(m, field + 8, u64(init.length))
 
@@ -28002,12 +28413,31 @@ emit_rodata_global_inits :: proc(m: ^Module_Builder, i: int, g: ^checked.Global,
 
 @(private)
 emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
-	for &g, i in m.program.globals {
+	// Canonical order (sorted by global name), like the .data/.rodata layout
+	// above: the init code and the rodata it interns are baked into the entry
+	// stub, so a pruned program that materializes the same globals in a
+	// different order must still emit the same bytes.
+	order := make([dynamic]int, 0, len(m.program.globals))
+	defer delete(order)
+	for _, i_o in m.program.globals {
+		append(&order, i_o)
+	}
+	for a_o in 1 ..< len(order) {
+		v_o := order[a_o]
+		b_o := a_o
+		for b_o > 0 && m.program.globals[order[b_o - 1]].name > m.program.globals[v_o].name {
+			order[b_o] = order[b_o - 1]
+			b_o -= 1
+		}
+		order[b_o] = v_o
+	}
+	for i in order {
+		g := &m.program.globals[i]
 		if global_offsets[i] < 0 || g.is_thread_local {
 			continue
 		}
 		if global_section(m, i) == .Rodata {
-			emit_rodata_global_inits(m, i, &g, global_offsets)
+			emit_rodata_global_inits(m, i, g, global_offsets)
 			continue
 		}
 		kind := types.kind_of(&m.program.types, g.type)
@@ -28015,9 +28445,7 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 		if (kind == .CString || kind == .String || is_slice_lit) && !g.zero_initialized && !(kind == .String && len(g.string_bytes) == 0) {
 			str_off := len(m.rodata)
 			if is_slice_lit {
-				for b in g.string_bytes {
-					append(&m.rodata, b)
-				}
+				image_append_slice_bytes(m, &m.rodata, types.elem_of(&m.program.types, g.type), g.string_bytes)
 			} else {
 				str_off = rodata_string(m, g.string_bytes)
 			}
@@ -28125,9 +28553,7 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 
 			case .Slice_Literal:
 				data_off := len(m.rodata)
-				for b in init.bytes {
-					append(&m.rodata, b)
-				}
+				image_append_slice_literal(m, &m.rodata, g.type, init.offset, init.bytes, init.length)
 				lea_off := lea_rax_rip(&m.e)
 				append(&m.relocations, elf.Relocation{
 					offset = u64(lea_off), kind = .PC32, target = .Rodata,
@@ -28214,7 +28640,7 @@ collect_ti_need_here :: proc(e: ^checked.Expr, n_types: int, needed_ti: ^map[typ
 			needed_ti^[e.left.type] = true
 		}
 	}
-	if e.kind == .Int_Literal && e.type == types.TYPEID {
+	if e.kind == .Int_Literal && e.type == types.TYPEID && !e.is_union_tag {
 		tid := types.ID(e.int_value)
 		if tid > 1 && int(tid) < n_types {
 			needed_ti^[tid] = true
@@ -28545,6 +28971,15 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 			break
 		}
 	}
+	// The dynamic type-info lookup reads the runtime type_table slice header
+	// (base and length) at run time and the table itself is built in
+	// finish_module: the global must be laid out even when no checked body
+	// references it by name (its only use is the compiler-inlined probe).
+	for &g_tt, i_tt in program.globals {
+		if i_tt < len(reach_g) && !reach_g[i_tt] && is_type_table_global_name(g_tt.name) {
+			reach_g[i_tt] = true
+		}
+	}
 	return reach, reach_g
 }
 
@@ -28767,6 +29202,7 @@ module_builder_init :: proc(m: ^Module_Builder) {
 		m.dbg_jumps = true
 	}
 	m.needed_ti_table = make(map[types.ID]bool)
+	m.image_ids = make(map[types.ID]u64)
 	m.map_info_fixups = make([dynamic]Data_Reloc_Fixup)
 	m.map_cell_fixups = make([dynamic]Data_Reloc_Fixup)
 	m.static_temp_fixups = make([dynamic]Static_Temp_Fixup)
@@ -28793,6 +29229,7 @@ module_builder_init :: proc(m: ^Module_Builder) {
 module_builder_deinit :: proc(m: ^Module_Builder) {
 	ssa_state_destroy(m)
 	delete(m.needed_ti_table)
+	delete(m.image_ids)
 	delete(m.map_info_fixups)
 	delete(m.map_cell_fixups)
 	delete(m.static_temp_fixups)
@@ -28887,26 +29324,21 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		global_offsets[i] = len(img^)
 		kind := types.kind_of(&program.types, g.type)
 		if kind == .Struct || kind == .Array || kind == .Union || kind == .Bit_Set || kind == .Simd || kind == .Map || kind == .Matrix || kind == .Quaternion64 || kind == .Quaternion128 || kind == .Quaternion256 || kind == .Soa || kind == .Any || ((kind == .Pointer || kind == .Multi_Pointer || kind == .Rawptr) && g.aggregate_bytes != nil) {
+			// Copy through a temp so embedded type ids can be canonicalized
+			// (and BE bit sets byte-swapped) without touching the program.
+			seg := make([]u8, size)
+			defer delete(seg)
+			if g.aggregate_bytes != nil {
+				copy(seg, g.aggregate_bytes)
+			}
 			if (kind == .Struct || kind == .Array || kind == .Bit_Set || kind == .Union) && bitset_type_has_be(&program.types, g.type) {
 				// Sema's aggregate image holds BE bit sets in little-endian
 				// logical byte order; the memory image must be BE.
-				seg := make([]u8, size)
-				defer delete(seg)
-				if g.aggregate_bytes != nil {
-					copy(seg, g.aggregate_bytes)
-				}
 				bitset_image_permute_be(&program.types, g.type, seg, 0)
-				for bi in 0 ..< size {
-					append(img, seg[bi])
-				}
-			} else {
-				for bi in 0 ..< size {
-					b := u8(0)
-					if bi < len(g.aggregate_bytes) {
-						b = g.aggregate_bytes[bi]
-					}
-					append(img, b)
-				}
+			}
+			image_remap_aggregate(m, g.type, seg, 0)
+			for bi in 0 ..< size {
+				append(img, seg[bi])
 			}
 			continue
 		}
@@ -28934,8 +29366,10 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			continue
 		}
 		bits := u64(0)
-		if types.is_integer(&program.types, g.type) || kind == .Bit_Set || kind == .Typeid {
+		if types.is_integer(&program.types, g.type) || kind == .Bit_Set {
 			bits = g.int_value
+		} else if kind == .Typeid {
+			bits = image_type_id(m, types.ID(g.int_value))
 		} else if kind == .Bool {
 			bits = 1 if g.bool_value else 0
 		} else if kind == .F64 {
@@ -29010,24 +29444,17 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			m.tls_offsets[i_tls] = off_tls
 			kind_tls := types.kind_of(&program.types, g_tls.type)
 			if kind_tls == .Struct || kind_tls == .Array || kind_tls == .Union || kind_tls == .Bit_Set || kind_tls == .Simd || kind_tls == .Map || kind_tls == .Matrix || kind_tls == .Quaternion64 || kind_tls == .Quaternion128 || kind_tls == .Quaternion256 || kind_tls == .Soa || ((kind_tls == .Pointer || kind_tls == .Multi_Pointer || kind_tls == .Rawptr) && g_tls.aggregate_bytes != nil) {
+				seg_tls := make([]u8, sz_tls)
+				defer delete(seg_tls)
+				if g_tls.aggregate_bytes != nil {
+					copy(seg_tls, g_tls.aggregate_bytes)
+				}
 				if (kind_tls == .Struct || kind_tls == .Array || kind_tls == .Bit_Set || kind_tls == .Union) && bitset_type_has_be(&program.types, g_tls.type) {
-					seg_tls := make([]u8, sz_tls)
-					defer delete(seg_tls)
-					if g_tls.aggregate_bytes != nil {
-						copy(seg_tls, g_tls.aggregate_bytes)
-					}
 					bitset_image_permute_be(&program.types, g_tls.type, seg_tls, 0)
-					for bi_tls in 0 ..< sz_tls {
-						append(&tls_template, seg_tls[bi_tls])
-					}
-				} else {
-					for bi_tls in 0 ..< sz_tls {
-						b_tls: u8 = 0
-						if bi_tls < len(g_tls.aggregate_bytes) {
-							b_tls = g_tls.aggregate_bytes[bi_tls]
-						}
-						append(&tls_template, b_tls)
-					}
+				}
+				image_remap_aggregate(m, g_tls.type, seg_tls, 0)
+				for bi_tls in 0 ..< sz_tls {
+					append(&tls_template, seg_tls[bi_tls])
 				}
 			} else if kind_tls == .Complex64 || kind_tls == .Complex128 {
 				esz_tls := types.size_of(&program.types, types.elem_of(&program.types, g_tls.type))
@@ -29048,8 +29475,10 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 				}
 			} else {
 				bits_tls: u64 = 0
-				if types.is_integer(&program.types, g_tls.type) || kind_tls == .Bit_Set || kind_tls == .Typeid {
+				if types.is_integer(&program.types, g_tls.type) || kind_tls == .Bit_Set {
 					bits_tls = g_tls.int_value
+				} else if kind_tls == .Typeid {
+					bits_tls = image_type_id(m, types.ID(g_tls.int_value))
 				} else if kind_tls == .Bool {
 					bits_tls = 1 if g_tls.bool_value else 0
 				} else if kind_tls == .F64 {

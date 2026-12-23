@@ -67,6 +67,23 @@ Removing the retry makes the pruned OLS build succeed (~515 ms predicted vs
 documented in `docs/export_data_design.md` (const cascades, rewriter scope
 collisions, ambiguous selectors, template AST retention).
 
+Status after the canonical-image-id round (2026-12-23, same box): the retry
+does **not** disappear. OLS with a warm interface cache but the whole-program
+image removed still runs two attempts (total 560-1100 ms with machine load;
+first pruned check sema ~245 ms, retried full check sema ~385 ms on a quiet
+box; interleaved medians against the pre-round compiler 1110.6 vs 939.1 ms -
+the smaller canonical type table removes thousands of table slots and
+relocations, it does not remove the retry). Two independent triggers:
+`interfaces.incomplete` (the marker, `ODINC_DEBUG_PRUNE_NO_RETRY` bypasses
+it) and a package-emission replay miss (`pkg emit: no record for ...`, e.g.
+`__pkg1$aprint`, which retries from source regardless of the marker).
+Canonical type ids removed the id-order term from the emitted bytes but not
+these retries, so the marker stays and there is no build-time win to record
+yet. (The pruned attempt's binary cannot be isolated for OLS while the
+emission-replay miss forces the retry; on the `pruned_diff` repro the id
+blocks are gone - 0 of 152 keys differ - and only procedure order and the
+5-procedure presence delta remain.)
+
 ## 4. Cold builds
 
 OLS cold build, private cache removed per run, `-show-timings`, medians of 5.

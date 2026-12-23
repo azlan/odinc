@@ -402,6 +402,35 @@ type_key :: proc(t: ^Table, id: ID) -> string {
 	return strings.clone(key)
 }
 
+// type_image_id returns the process-independent id a type has in an emitted
+// image: the FNV-1a hash of its canonical key (see type_key). The runtime only
+// ever compares type ids for equality and probes its type-info table by id
+// (base/runtime/core.odin __type_info_of), so a content hash is a valid
+// identity while a table index is not: two checks of the same program may
+// register different sets of types and shift every index after a difference
+// (docs/export_data_design.md, M8.199).
+//
+// The result stays below 2^63 - the probe computes ((u128(id) << 1) * n) >> 64
+// and indexes the table without a bounds check, which is in range only for
+// id < 2^63 - and is never 0 (the invalid type id).
+type_image_id :: proc(t: ^Table, id: ID) -> u64 {
+	if id <= 0 || uint(id) >= uint(len(t.infos)) {
+		return 0
+	}
+	key := type_key(t, id)
+	defer delete(key)
+	h: u64 = 0xcbf2_9ce4_8422_2325
+	for i in 0 ..< len(key) {
+		h ~= u64(key[i])
+		h *= 0x0000_0100_0000_01b3
+	}
+	h &= 0x7fff_ffff_ffff_ffff
+	if h == 0 {
+		h = 0x1e37_79b9_7f4a_7c15
+	}
+	return h
+}
+
 // type_key_ok is type_key plus a portability verdict: false when the key
 // embeds a non-portable marker (a cycle without a nominal anchor, or an
 // unknown kind). The caller owns the result even when ok is false.

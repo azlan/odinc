@@ -1986,3 +1986,62 @@ Two emission dependencies on check order were made canonical on the way
 Still open: rodata string interning differs between the runs (string bytes
 1873 vs 5042 in the repro) as another order-dependent term, and the id
 assignment itself.
+
+### Canonical image ids (eighteenth round)
+
+The id assignment is now canonical. A type's id in the emitted image is
+`types.type_image_id`: the FNV-1a 64 hash of its canonical key
+(`types.type_key`), with the top bit cleared and 0 reserved for the invalid
+type. `types.ID` stays a process-local table index everywhere inside the
+checker; the image id is applied only where an id leaves the compiler:
+
+- `typeid` literals (every direct-emitter literal path, the constant-right
+  operand path and IR lowering for the SSA backend),
+- `any` headers (boxing),
+- type-assert targets,
+- `Type_Info.id` (`ti_alloc`),
+- the slots of the runtime type-info table,
+- scalar `typeid` global values (`.data` and the TLS template),
+- aggregate constant images (`aggregate_bytes`): typeid fields and `any`
+  headers are rewritten recursively through the layout, including slice
+  literal backing bytes (element type located by offset).
+
+The runtime contract makes this sound: ids are opaque tokens. `__type_info_of`
+hashes the id to a probe start and compares `ptr.id == id`; type assertions
+compare the `any` header id with the target id; `typeid_base`/`typeid_core`
+feed the returned `ti.id` back into the probe; nothing derives a table index
+from the numeric value, so a content hash is as valid as a table index (and
+`typeid` is already a hash in the reference compiler). The required range
+constraint is real: the probe computes `((u128(id) << 1) * n) >> 64` and indexes
+without a bounds check, which stays below `n` only for `id < 2^63` - hence the
+mask.
+
+The runtime type-info table is now built as an open-addressing table over the
+image ids: entries are inserted in canonical key order at the runtime's probe
+index with linear probing, the length is `2 * distinct_ids + 1` (same closure
+implies same length), and every empty slot holds the invalid entry so the
+runtime probe chain never breaks. Both backends implement the same probe for
+the inlined dynamic lookup (the SSA selection is SSA-form, so its loop state
+lives in alloca slots). Union type-switch case values are union tags, not type
+ids: the checker now marks them (`checked.Expr.is_union_tag`) so no backend or
+type-info need collector canonicalizes them.
+
+Validation is a layout differential, not just the pruned/full comparison:
+`ODINC_DEBUG_TYPE_ID_SHIFT=N` registers N dummy types right after the builtin
+prefix, shifting every later table id by N. A build whose image ids are truly
+canonical is byte-identical under any shift. Results (fresh cache disabled):
+hello, bst, a program exercising `any`/`typeid` globals, struct fields, union
+variants, slice literals and `@(rodata)` images, OLS (641 needed types) and
+the self-built 20 MB `odinc` binary are all byte-identical between shift 0 and
+shift 37.
+
+On the `tools/pruned_diff.sh --force` repro the type-info closure now reports
+**0 of 148 needed keys with a different id** (round 17: 59 of 152, max shift
+989; the closure also shrank because union type-switch tags are no longer
+counted as type-info needs). The
+binary still differs, for two reasons that are not type identity: procedure
+emission order (the pruned program's procedure list is package-grouped while a
+full check interleaves declarations; the `.text` layout follows program order)
+and the 5-procedure presence delta of the incomplete interface
+(`math/bits.div_*`, `unicode/utf16.rune_count_*`). Both are visible in the
+round-17 dump and are separate from the id work.

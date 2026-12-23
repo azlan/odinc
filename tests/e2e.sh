@@ -273,6 +273,43 @@ _e2e_build_and_run_ssa() {
 	pass=$((pass + 1))
 }
 
+# Type ids baked into the image are canonical (a hash of the canonical type
+# key), never process-local table indices: registering extra types with
+# ODINC_DEBUG_TYPE_ID_SHIFT must not change a single byte of the binary.
+_e2e_type_id_shift_stable() {
+	cat > "$TMP/id_shift.odin" <<'EOF'
+package main
+
+import "core:fmt"
+
+A :: struct { t: typeid, xs: []typeid }
+gt: typeid = typeid_of(int)
+gs: A = {typeid_of(string), {typeid_of(int), typeid_of(bool)}}
+
+main :: proc() {
+	fmt.println(gt, gs)
+	x: any = 5
+	if v, ok := x.(int); ok { fmt.println(v) }
+}
+EOF
+	local s
+	for s in 0 37; do
+		if ! timeout "$E2E_CMD_TIMEOUT" env ODINC_DEBUG_TYPE_ID_SHIFT=$s "$ODIN_BIN" build "$TMP/id_shift.odin" -o "$TMP/id_shift_$s" 2>"$TMP/id_shift_$s.err"; then
+			fail_echo "FAIL type_id_shift_stable: compile failed (shift $s)" >&2
+			cat "$TMP/id_shift_$s.err" >&2
+			fail=$((fail + 1))
+			return
+		fi
+	done
+	if ! cmp -s "$TMP/id_shift_0" "$TMP/id_shift_37"; then
+		fail_echo "FAIL type_id_shift_stable: binary changed with the type table layout" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   type_id_shift_stable"
+	pass=$((pass + 1))
+}
+
 _e2e_expect_reject() {
 	local name="$1" needle="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
@@ -1699,6 +1736,7 @@ ODIN_EOF
 
 build_and_run() { e2e_run_async _e2e_build_and_run "$@"; }
 build_and_run_ssa() { e2e_run_async _e2e_build_and_run_ssa "$@"; }
+type_id_shift_stable() { e2e_run_async _e2e_type_id_shift_stable; }
 
 # Optional LLVM backend: build through -backend:llvm when clang is available.
 # The case is skipped (not failed) without clang: LLVM is never a test
@@ -28667,6 +28705,10 @@ main :: proc() -> int {
 	if unknown.variant != nil { return 2 }
 	return 0
 }'
+
+# Type ids in the emitted image are canonical, so a different type table
+# layout (extra registered types) must produce the same bytes.
+type_id_shift_stable
 
 flush_e2e_jobs
 # An anonymous procedure literal may not declare polymorphic parameters

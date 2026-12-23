@@ -154,6 +154,11 @@ Lowerer :: struct {
 	// the call's argument values are captured at the call site and replayed
 	// on every exit path.
 	deferred_calls: map[^checked.Stmt]Deferred_Call,
+	// Process-independent image id per type (types.type_image_id), memoized
+	// for this procedure: type ids baked into the emitted code (any headers,
+	// typeid literals, type-assert targets) must not depend on the local
+	// table layout.
+	image_ids: map[types.ID]u64,
 	// Result buffers of multi-result calls already materialized by the
 	// current statement, keyed by the underlying call expression: sema
 	// expands a spread call (`use2(pair())`, a struct/array literal field,
@@ -697,6 +702,8 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 	}
 	l.multi_buffers = make(map[^checked.Expr]Value_ID)
 	defer delete(l.multi_buffers)
+	l.image_ids = make(map[types.ID]u64)
+	defer delete(l.image_ids)
 	for &a in l.local_addr {
 		a = INVALID_VALUE
 	}
@@ -927,6 +934,21 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 		}
 	}
 	return true, ""
+}
+
+// lower_image_id is types.type_image_id memoized for this procedure: the id a
+// type has in the emitted image, independent of the local table layout.
+@(private)
+lower_image_id :: proc(l: ^Lowerer, tid: types.ID) -> u64 {
+	if tid <= 0 {
+		return 0
+	}
+	if v, ok := l.image_ids[tid]; ok {
+		return v
+	}
+	v := types.type_image_id(l.tt, tid)
+	l.image_ids[tid] = v
+	return v
 }
 
 // slot_value reads one result slot of a multi-return buffer. Aggregate slots
@@ -3371,12 +3393,19 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				val: Value_ID
 				if is_type_switch {
 					// Type-switch case values are tag literals (union variant
-					// tag or type id), already in the tag's number space.
+					// tag or type id), already in the tag's number space. An
+					// `any` switch compares type ids, which must be the
+					// process-independent image ids; a union switch compares
+					// variant tags, which are layout-local by definition.
 					if v.kind != .Int_Literal {
 						lower_fail(l, "type switch case is not a type")
 						return
 					}
-					val = const_int(&l.b, types.U64, v.int_value)
+					tag_v := v.int_value
+					if !tt_tag.is_union {
+						tag_v = lower_image_id(l, types.ID(tag_v))
+					}
+					val = const_int(&l.b, types.U64, tag_v)
 				} else {
 					val_raw := lower_expr(l, v)
 					if l.failed {
@@ -5856,7 +5885,12 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		// wide (a value above i64 max, or a negative folded through 128-bit
 		// arithmetic): the direct emitter's immediate is a u64 too, and
 		// normalize_int_bits handles the narrow kinds.
-		return const_int(&l.b, e.type, normalize_int_bits(types.kind_of(l.tt, e.type), e.int_value))
+		lit_kind := types.kind_of(l.tt, e.type)
+		lit_v := e.int_value
+		if lit_kind == .Typeid && !e.is_union_tag {
+			lit_v = lower_image_id(l, types.ID(lit_v))
+		}
+		return const_int(&l.b, e.type, normalize_int_bits(lit_kind, lit_v))
 
 	case .Float_Literal:
 		if types.kind_of(l.tt, e.type) == .F16 {
@@ -13991,7 +14025,7 @@ lower_box_any :: proc(l: ^Lowerer, any_ty: types.ID, src: ^checked.Expr, force_c
 			addr = tmp
 		}
 	}
-	tid := const_int(&l.b, types.U64, u64(src_ty))
+	tid := const_int(&l.b, types.U64, lower_image_id(l, src_ty))
 	return make_pair(&l.b, any_ty, addr, tid)
 }
 
@@ -14269,7 +14303,7 @@ lower_type_assert :: proc(l: ^Lowerer, e: ^checked.Expr) -> (r: Type_Assert_Resu
 	if !tagged {
 		return {}, false
 	}
-	want := u64(e.type)
+	want := lower_image_id(l, e.type)
 	r.payload = t.payload
 	if types.kind_of(l.tt, t.base) == .Union {
 		tv, found := types.union_tag_for_variant(l.tt, t.base, e.type)

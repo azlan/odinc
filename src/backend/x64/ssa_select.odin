@@ -721,36 +721,100 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Type_Info_Addr, dst = m_vreg(v), imm = i64(inst.int_value)})
 
 	case .Type_Info_Dynamic:
-		// ti_table[id]: the table base is a linker-patched address, entries
-		// are pointers. The table is dense over type ids, but a runtime id may
-		// be out of range (or name a type without info): fall back to
-		// type_table[0] like the direct emitter and the reference's
-		// __type_info_of instead of reading out of bounds.
+		// type_info_of(id) for a runtime id: probe the runtime type table
+		// exactly like __type_info_of (base/runtime/core.odin). The table is
+		// an open-addressing hash table over the canonical image ids, so
+		// hash the id, walk linearly comparing ptr.id and stop at the table
+		// bound. Loop state lives in alloca slots: this selection is
+		// SSA-form and cannot reassign a vreg on a back edge. An unknown id
+		// falls back to type_table[0].
 		idx := sel_vreg(s, args[0])
 		v := sel_vreg(s, inst.result)
 		if s.failed {
 			return
 		}
-		tab := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		id_off: i64 = 24 // Type_Info header: size, align, flags, id
+		if ti_s := types.find_by_suffix(s.tt, "$Type_Info"); ti_s != types.INVALID {
+			if io_s := ti_field_off(s.tt, ti_s, "id"); io_s >= 0 {
+				id_off = i64(io_s)
+			}
+		}
+		tab := m_new_vreg(s.mir, .Int, types.RAWPTR) // &type_table header
+		base := m_new_vreg(s.mir, .Int, types.RAWPTR)
 		len_addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
 		len_v := m_new_vreg(s.mir, .Int, types.U64)
-		scaled := m_new_vreg(s.mir, .Int, types.U64)
-		addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		x_v := m_new_vreg(s.mir, .Int, types.U64)
+		slot0 := m_new_vreg(s.mir, .Int, types.U64)
+		zero_v := m_new_vreg(s.mir, .Int, types.U64)
+		i_slot := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		tries_slot := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		res_slot := m_new_vreg(s.mir, .Int, types.RAWPTR)
 		invalid_l := m_new_label(s.mir)
+		loop_l := m_new_label(s.mir)
 		done_l := m_new_label(s.mir)
+		wrap_l := m_new_label(s.mir)
+		store_l := m_new_label(s.mir)
+
 		m_emit(s.mir, M_Instr{op = .Type_Info_Table_Addr, type = types.RAWPTR, dst = m_vreg(tab)})
+		m_emit(s.mir, M_Instr{op = .Load, type = types.RAWPTR, dst = m_vreg(base), a = m_vreg(tab)})
 		m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(len_addr), a = m_vreg(tab), imm = 8})
 		m_emit(s.mir, M_Instr{op = .Load, type = types.U64, dst = m_vreg(len_v), a = m_vreg(len_addr)})
-		m_emit(s.mir, M_Instr{op = .Cmp, type = types.U64, a = m_vreg(idx), b = m_vreg(len_v)})
+		m_emit(s.mir, M_Instr{op = .Shl, type = types.U64, dst = m_vreg(x_v), a = m_vreg(idx), b = m_imm(1)})
+		m_emit(s.mir, M_Instr{op = .MulHi, type = types.U64, dst = m_vreg(slot0), a = m_vreg(x_v), b = m_vreg(len_v)})
+		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.U64, dst = m_vreg(zero_v), imm = 0})
+		m_emit(s.mir, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(i_slot), size = 8, align = 8})
+		m_emit(s.mir, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(tries_slot), size = 8, align = 8})
+		m_emit(s.mir, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(res_slot), size = 8, align = 8})
+		m_emit(s.mir, M_Instr{op = .Store, type = types.U64, a = m_vreg(i_slot), b = m_vreg(slot0)})
+		m_emit(s.mir, M_Instr{op = .Store, type = types.U64, a = m_vreg(tries_slot), b = m_vreg(zero_v)})
+
+		m_emit(s.mir, M_Instr{op = .Label, imm = i64(loop_l)})
+		tries_v := m_new_vreg(s.mir, .Int, types.U64)
+		m_emit(s.mir, M_Instr{op = .Load, type = types.U64, dst = m_vreg(tries_v), a = m_vreg(tries_slot)})
+		m_emit(s.mir, M_Instr{op = .Cmp, type = types.U64, a = m_vreg(tries_v), b = m_vreg(len_v)})
 		m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(invalid_l), op2 = u8(ir.Cmp_Pred.Uge)})
-		m_emit(s.mir, M_Instr{op = .Shl, type = types.U64, dst = m_vreg(scaled), a = m_vreg(idx), b = m_imm(3)})
-		m_emit(s.mir, M_Instr{op = .Add, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(tab), b = m_vreg(scaled)})
-		m_emit(s.mir, M_Instr{op = .Load, type = inst.type, dst = m_vreg(v), a = m_vreg(addr)})
-		m_emit(s.mir, M_Instr{op = .Cmp, type = types.U64, a = m_vreg(v), b = m_imm(0)})
-		m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(done_l), op2 = u8(ir.Cmp_Pred.Ne)})
+		i_v := m_new_vreg(s.mir, .Int, types.U64)
+		m_emit(s.mir, M_Instr{op = .Load, type = types.U64, dst = m_vreg(i_v), a = m_vreg(i_slot)})
+		scaled := m_new_vreg(s.mir, .Int, types.U64)
+		m_emit(s.mir, M_Instr{op = .Shl, type = types.U64, dst = m_vreg(scaled), a = m_vreg(i_v), b = m_imm(3)})
+		addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		m_emit(s.mir, M_Instr{op = .Add, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(base), b = m_vreg(scaled)})
+		ptr := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		m_emit(s.mir, M_Instr{op = .Load, type = types.RAWPTR, dst = m_vreg(ptr), a = m_vreg(addr)})
+		m_emit(s.mir, M_Instr{op = .Cmp, type = types.RAWPTR, a = m_vreg(ptr), b = m_imm(0)})
+		m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(invalid_l), op2 = u8(ir.Cmp_Pred.Eq)})
+		id_addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(id_addr), a = m_vreg(ptr), imm = id_off})
+		ptr_id := m_new_vreg(s.mir, .Int, types.U64)
+		m_emit(s.mir, M_Instr{op = .Load, type = types.U64, dst = m_vreg(ptr_id), a = m_vreg(id_addr)})
+		m_emit(s.mir, M_Instr{op = .Cmp, type = types.U64, a = m_vreg(ptr_id), b = m_vreg(idx)})
+		notfound_l := m_new_label(s.mir)
+		m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(notfound_l), op2 = u8(ir.Cmp_Pred.Ne)})
+		m_emit(s.mir, M_Instr{op = .Store, type = types.RAWPTR, a = m_vreg(res_slot), b = m_vreg(ptr)})
+		m_emit(s.mir, M_Instr{op = .Jmp, imm = i64(done_l)})
+		m_emit(s.mir, M_Instr{op = .Label, imm = i64(notfound_l)})
+		tries_n := m_new_vreg(s.mir, .Int, types.U64)
+		m_emit(s.mir, M_Instr{op = .Add, type = types.U64, dst = m_vreg(tries_n), a = m_vreg(tries_v), b = m_imm(1)})
+		m_emit(s.mir, M_Instr{op = .Store, type = types.U64, a = m_vreg(tries_slot), b = m_vreg(tries_n)})
+		i_n := m_new_vreg(s.mir, .Int, types.U64)
+		m_emit(s.mir, M_Instr{op = .Add, type = types.U64, dst = m_vreg(i_n), a = m_vreg(i_v), b = m_imm(1)})
+		m_emit(s.mir, M_Instr{op = .Cmp, type = types.U64, a = m_vreg(i_n), b = m_vreg(len_v)})
+		m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(wrap_l), op2 = u8(ir.Cmp_Pred.Uge)})
+		m_emit(s.mir, M_Instr{op = .Jmp, imm = i64(store_l)})
+		m_emit(s.mir, M_Instr{op = .Label, imm = i64(wrap_l)})
+		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.U64, dst = m_vreg(i_n), imm = 0})
+		m_emit(s.mir, M_Instr{op = .Label, imm = i64(store_l)})
+		m_emit(s.mir, M_Instr{op = .Store, type = types.U64, a = m_vreg(i_slot), b = m_vreg(i_n)})
+		m_emit(s.mir, M_Instr{op = .Jmp, imm = i64(loop_l)})
+
 		m_emit(s.mir, M_Instr{op = .Label, imm = i64(invalid_l)})
-		m_emit(s.mir, M_Instr{op = .Load, type = inst.type, dst = m_vreg(v), a = m_vreg(tab)})
+		inv := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		m_emit(s.mir, M_Instr{op = .Load, type = types.RAWPTR, dst = m_vreg(inv), a = m_vreg(base)})
+		m_emit(s.mir, M_Instr{op = .Store, type = types.RAWPTR, a = m_vreg(res_slot), b = m_vreg(inv)})
 		m_emit(s.mir, M_Instr{op = .Label, imm = i64(done_l)})
+		found := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		m_emit(s.mir, M_Instr{op = .Load, type = types.RAWPTR, dst = m_vreg(found), a = m_vreg(res_slot)})
+		m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(v), a = m_vreg(found)})
 
 	case .Const_Str:
 		v := sel_vreg(s, inst.result)
