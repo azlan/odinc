@@ -2330,6 +2330,11 @@ when true {
 }
 }'
 
+# A foreign block body whose statement consumes nothing (`switch` at file
+# scope) used to be retried forever by the block's statement loop.
+expect_reject foreign_block_no_progress "You cannot use a switch statement in the file scope" 'package m
+foreign{switch'
+
 # A keyed argument whose name and value both failed to parse (`f:s(=`): the
 # Field_Value node used to be built from the nil name - a segfault.
 expect_reject field_value_nil_name "Expected an expression not =" 'package a

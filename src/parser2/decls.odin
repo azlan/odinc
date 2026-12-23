@@ -120,19 +120,7 @@ parse_stmt_list :: proc(p: ^Parser) -> []^Node {
 	for p.curr_token.kind != .Token_case &&
 	    p.curr_token.kind != .Token_CloseBrace &&
 	    p.curr_token.kind != .Token_EOF {
-		before := p.curr_index
 		stmt := parse_stmt(p)
-		if p.curr_index == before && p.curr_token.kind != .Token_EOF {
-			// A malformed statement may consume nothing at all (e.g. a block
-			// statement at file scope reports an error and returns).  Without
-			// this the list would retry the same token forever: guarantee
-			// forward progress, resynchronizing like the generic bad-statement
-			// path does.
-			fix_advance_to_next_stmt(p)
-			if p.curr_index == before && p.curr_token.kind != .Token_EOF {
-				advance_token(p)
-			}
-		}
 		if stmt != nil && stmt.kind != .Empty_Stmt {
 			node_list_push(p.out, &tmp, stmt)
 			if stmt.kind == .Expr_Stmt && stmt.a != nil && stmt.a.kind == .Proc_Lit {
@@ -785,9 +773,21 @@ parse_using_stmt :: proc(p: ^Parser) -> ^Node {
 // parse_stmt wraps parse_stmt_inner so the nesting bookkeeping needs no defer
 // (which costs a deferred-call record per statement in this hot path).
 parse_stmt :: proc(p: ^Parser) -> ^Node {
+	before := p.curr_index
 	parse_nesting_push(p)
 	s := parse_stmt_inner(p)
 	parse_nesting_pop(p)
+	if p.curr_index == before && p.curr_token.kind != .Token_EOF {
+		// A malformed statement can consume nothing at all (e.g. a block
+		// statement at file scope reports an error and returns).  Callers
+		// loop over statements, so guarantee forward progress here, once,
+		// instead of in every list: resynchronize like the generic
+		// bad-statement path, and advance as a last resort.
+		fix_advance_to_next_stmt(p)
+		if p.curr_index == before && p.curr_token.kind != .Token_EOF {
+			advance_token(p)
+		}
+	}
 	return s
 }
 
