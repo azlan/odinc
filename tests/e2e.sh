@@ -6983,6 +6983,29 @@ main :: proc() -> int {
 EOF
 run_package_program package_multifile "$PKG_MULTI" 42 ""
 
+# An imported package procedure that shares its base name with an intrinsic
+# (`read_cycle_counter`) must not capture the intrinsic call: `__builtin$`
+# names are intrinsic callees, never package symbols, so the lowest-package
+# fallback that resolves runtime builtins must not match them.
+PKG_INTRINSIC_SHADOW="$TMP/pkg_intrinsic_shadow"
+mkdir -p "$PKG_INTRINSIC_SHADOW/lib"
+cat > "$PKG_INTRINSIC_SHADOW/lib/lib.odin" <<'EOF'
+package lib
+read_cycle_counter :: proc(b: ^int, t: int) -> int { return b^ + t }
+EOF
+cat > "$PKG_INTRINSIC_SHADOW/main.odin" <<'EOF'
+package main
+import "base:intrinsics"
+import "lib"
+main :: proc() -> int {
+	x := intrinsics.read_cycle_counter()
+	_ = x
+	v := 40
+	return lib.read_cycle_counter(&v, 2)
+}
+EOF
+run_package_program package_intrinsic_shadow "$PKG_INTRINSIC_SHADOW" 42 ""
+
 # The compiler must be able to check its own packages: a call to a package
 # procedure that shares a name with a type-taking intrinsic (`align_of(t, id)`)
 # is encoded by the parser as an intrinsic argument when the declaration is not

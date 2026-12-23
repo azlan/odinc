@@ -40878,9 +40878,12 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 				}
 			}
 		}
-		if callee_index < 0 {
+		if callee_index < 0 && !strings.has_prefix(e.name, "__builtin$") {
 			// Runtime builtin procs are mangled __pkgN$<name> with a low
-			// package index; prefer the lowest-index base-name match.
+			// package index; prefer the lowest-index base-name match. An
+			// intrinsic call (`__builtin$<name>`) never denotes a package
+			// symbol: a user proc that happens to share the base name (e.g.
+			// `read_cycle_counter`) must not capture it.
 			best_pkg_bi := 1 << 30
 			for proc_bi, pi_bi in c.program.procs {
 				if call_base_name(proc_bi.name) != call_base_name(e.name) {
