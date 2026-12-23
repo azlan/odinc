@@ -283,8 +283,14 @@ const_abs_value :: proc(tt: ^types.Table, v: Const_Value) -> (Const_Value, bool)
 			sv: i64
 			sz := types.integer_size(tt, v.type)
 			if sz >= 16 {
-				// 128-bit: negate the magnitude pair.
-				if v.int_hi != 0 || i64(v.int_value) < 0 {
+				// 128-bit: negate the magnitude pair.  A canonical (int_wide
+				// false) value fits i64, so its sign is in the low word;
+				// otherwise the exact high word decides.
+				neg_abs := i64(v.int_hi) < 0
+				if !v.int_wide {
+					neg_abs = i64(v.int_value) < 0
+				}
+				if neg_abs {
 					lo := 0 - v.int_value
 					carry := u64(1) if lo != 0 else u64(0)
 					_ = carry
@@ -2886,9 +2892,55 @@ const_to_u128 :: proc(v: Const_Value) -> u128 {
 	return (u128(v.int_hi) << 64) | u128(v.int_value)
 }
 
+// Convert an integer constant to f64, using the full 128-bit value and the
+// true sign (a 16-byte value carries its exact high word).
+@(private)
+const_int_to_f64 :: proc(tt: ^types.Table, v: Const_Value) -> f64 {
+	lo, hi := v.int_value, v.int_hi
+	if types.is_signed_integer(tt, v.type) {
+		if types.integer_size(tt, v.type) < 16 && !v.int_wide && i64(lo) < 0 {
+			hi = ~u64(0)
+		}
+		if i64(hi) < 0 {
+			m_lo := 0 - lo
+			m_hi := 0 - hi - (u64(1) if lo != 0 else u64(0))
+			return -const128_mag_to_f64(m_lo, m_hi, false)
+		}
+	}
+	return const128_mag_to_f64(lo, hi, false)
+}
+
+// Compare two integer constants. `signed` selects the comparison domain of
+// the (already unified) operand type.  A constant narrower than 16 bytes may
+// store only its low word, so a negative-looking low word is sign-extended
+// exactly like the shift path does.
+@(private)
+const_int_compare :: proc(tt: ^types.Table, a, b: Const_Value, signed: bool) -> int {
+	ua := (u128(a.int_hi) << 64) | u128(a.int_value)
+	ub := (u128(b.int_hi) << 64) | u128(b.int_value)
+	if signed && !a.int_wide && types.integer_size(tt, a.type) < 16 && i64(a.int_value) < 0 {
+		ua = (u128(~u64(0)) << 64) | u128(a.int_value)
+	}
+	if signed && !b.int_wide && types.integer_size(tt, b.type) < 16 && i64(b.int_value) < 0 {
+		ub = (u128(~u64(0)) << 64) | u128(b.int_value)
+	}
+	if signed {
+		sa := transmute(i128)ua
+		sb := transmute(i128)ub
+		if sa < sb { return -1 }
+		if sa > sb { return 1 }
+		return 0
+	}
+	if ua < ub { return -1 }
+	if ua > ub { return 1 }
+	return 0
+}
+
 @(private)
 const_from_u128 :: proc(type_id: types.ID, v: u128, wide: bool = false) -> Const_Value {
-	return Const_Value{type = type_id, int_value = u64(v), int_hi = u64(v >> 64), int_wide = wide}
+	lo, hi := u64(v), u64(v >> 64)
+	return Const_Value{type = type_id, int_value = lo, int_hi = hi,
+		int_wide = wide || !const_words_fit_i64(lo, hi)}
 }
 
 // const_shl_beyond_128 represents an untyped int left shift whose exact value
@@ -3139,11 +3191,25 @@ const_small_value_is_negative :: proc(tt: ^types.Table, v: Const_Value) -> bool 
 		return false
 	}
 	size := types.integer_size(tt, v.type)
+	if size >= 16 {
+		// 16-byte constants carry their exact high word.
+		return i64(v.int_hi) < 0
+	}
 	if size >= 8 {
 		return i64(v.int_value) < 0
 	}
 	sign_bit := u64(1) << uint(size * 8 - 1)
 	return (v.int_value & sign_bit) != 0
+}
+
+// Whether a (low, high) word pair is exactly the sign extension of an i64,
+// i.e. whether it can be stored canonically with int_wide = false.
+@(private)
+const_words_fit_i64 :: proc(lo, hi: u64) -> bool {
+	if hi == 0 {
+		return lo <= u64(max(i64))
+	}
+	return hi == ~u64(0) && lo > u64(max(i64))
 }
 
 @(private)
@@ -3158,7 +3224,8 @@ const_int_to_type :: proc(tt: ^types.Table, val: Const_Value, target: types.ID) 
 			return {}, false
 		}
 		if target_size >= 16 {
-			return Const_Value{type = target, int_value = val.int_value, int_hi = val.int_hi}, true
+			return Const_Value{type = target, int_value = val.int_value, int_hi = val.int_hi,
+				int_wide = !const_words_fit_i64(val.int_value, val.int_hi)}, true
 		}
 		return Const_Value{type = target, int_value = wrap_int_value(tt, target, val.int_value), int_hi = 0}, true
 	}
@@ -3170,7 +3237,9 @@ const_int_to_type :: proc(tt: ^types.Table, val: Const_Value, target: types.ID) 
 			} else if const_small_value_is_negative(tt, val) {
 				hi = ~u64(0)
 			}
-			return Const_Value{type = target, int_value = wrap_int_value(tt, target, val.int_value), int_hi = hi}, true
+			lo := wrap_int_value(tt, target, val.int_value)
+			return Const_Value{type = target, int_value = lo, int_hi = hi,
+				int_wide = !const_words_fit_i64(lo, hi)}, true
 		}
 		if const_small_value_is_negative(tt, val) {
 			return {}, false
@@ -3179,7 +3248,8 @@ const_int_to_type :: proc(tt: ^types.Table, val: Const_Value, target: types.ID) 
 		if val_size >= 16 {
 			hi = val.int_hi
 		}
-		return Const_Value{type = target, int_value = val.int_value, int_hi = hi}, true
+		return Const_Value{type = target, int_value = val.int_value, int_hi = hi,
+			int_wide = !const_words_fit_i64(val.int_value, hi)}, true
 	}
 	if types.is_signed_integer(tt, target) {
 		v := i64(val.int_value)
@@ -4872,7 +4942,7 @@ const_run_convert :: proc(tt: ^types.Table, v: Const_Value, target: types.ID) ->
 		if types.is_float(tt, v.type) {
 			fv = v.float_value
 		} else if types.is_integer(tt, v.type) {
-			fv = f64(i64(v.int_value)) if types.is_signed_integer(tt, v.type) else f64(v.int_value)
+			fv = const_int_to_f64(tt, v)
 		} else {
 			return {}, false
 		}
@@ -5375,11 +5445,14 @@ const_scalar_to_f64 :: proc(tt: ^types.Table, v: Const_Value) -> (f64, bool) {
 	if k == .Bool {
 		return 1.0 if v.bool_value else 0.0, true
 	}
-	if types.is_enum(tt, v.type) || types.is_integer_kind(k) {
+	if types.is_enum(tt, v.type) {
 		if types.is_signed_integer(tt, v.type) {
 			return f64(i64(v.int_value)), true
 		}
 		return f64(v.int_value), true
+	}
+	if types.is_integer_kind(k) {
+		return const_int_to_f64(tt, v), true
 	}
 	if k == .F16 || k == .F32 || k == .F64 {
 		return v.float_value, true
@@ -6294,8 +6367,11 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			res_type := left.type
 			amount := const_to_u128(right)
 			ua := const_to_u128(left)
-			if types.is_signed_integer(env.tt, left.type) && !left.int_wide && i64(left.int_value) < 0 {
-				// Sign-extend a negative constant: only its low word is stored.
+			if types.is_signed_integer(env.tt, left.type) && !left.int_wide && types.integer_size(env.tt, left.type) < 16 && i64(left.int_value) < 0 {
+				// Sign-extend a negative constant narrower than 16 bytes: only
+				// its low word is stored.  A 16-byte constant always carries
+				// its exact high word, so a negative-looking low word there is
+				// just the high half of a positive value.
 				ua = (u128(~u64(0)) << 64) | u128(left.int_value)
 			}
 			signed_res := types.is_signed_integer(env.tt, res_type)
@@ -7530,12 +7606,10 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 						value = f64(f32(value))
 					}
 				}
+			} else if types.is_integer(env.tt, arg_val.type) {
+				value = const_int_to_f64(env.tt, arg_val)
 			} else if arg_val.int_wide {
 				value = arg_val.float_value if arg_val.float_value != 0 else const_wide_to_f64(arg_val, wide_literal_neg(e.args[0]))
-			} else if types.is_signed_integer(env.tt, arg_val.type) {
-				value = f64(i64(arg_val.int_value))
-			} else if types.is_unsigned_integer(env.tt, arg_val.type) && types.integer_size(env.tt, arg_val.type) == 8 {
-				value = f64(arg_val.int_value)
 			} else {
 				value = f64(i64(arg_val.int_value))
 			}
@@ -8034,13 +8108,14 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					}
 					continue
 				}
-				cmpv := i64(v_ce.int_value)
-				cmpb := i64(best_ce.int_value)
-				if !types.is_signed_integer(env.tt, best_ce.type) {
-					cmpv = i64(v_ce.int_value)
-					cmpb = i64(best_ce.int_value)
+				signed_cmp := true
+				if best_ce.type != types.INT {
+					signed_cmp = types.is_signed_integer(env.tt, best_ce.type)
+				} else if v_ce.type != types.INT {
+					signed_cmp = types.is_signed_integer(env.tt, v_ce.type)
 				}
-				if (is_max_ce && cmpv > cmpb) || (!is_max_ce && cmpv < cmpb) {
+				cmpv := const_int_compare(env.tt, v_ce, best_ce, signed_cmp)
+				if (is_max_ce && cmpv > 0) || (!is_max_ce && cmpv < 0) {
 					best_ce = v_ce
 				}
 			}
@@ -8084,6 +8159,41 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				lower := vals_cl[1] if cmp_cl(vals_cl[0], vals_cl[1]) < 0 else vals_cl[0]
 				res_cl := lower if cmp_cl(lower, vals_cl[2]) <= 0 else vals_cl[2]
 				return res_cl, true
+			}
+			// Integer clamp: clamp(v, lo, hi) == min(max(v, lo), hi).  Untyped
+			// operands convert to the typed one, like the checked path.
+			vals_ci := [3]Const_Value{v_cl, lo_cl, hi_cl}
+			target_ci := types.ID(types.INT)
+			for vv in vals_ci {
+				if vv.type != types.INT {
+					target_ci = vv.type
+					break
+				}
+			}
+			unified_ci := true
+			if target_ci != types.INT {
+				for &vv in vals_ci {
+					if vv.type == types.INT {
+						if cc, cc_ok := const_int_to_type(env.tt, vv, target_ci); cc_ok {
+							vv = cc
+						} else {
+							unified_ci = false
+						}
+					} else if vv.type != target_ci {
+						unified_ci = false
+					}
+				}
+			}
+			if unified_ci && types.is_integer(env.tt, target_ci) {
+				signed_ci := target_ci == types.INT || types.is_signed_integer(env.tt, target_ci)
+				res_ci := vals_ci[0]
+				if const_int_compare(env.tt, res_ci, vals_ci[1], signed_ci) < 0 {
+					res_ci = vals_ci[1]
+				}
+				if const_int_compare(env.tt, res_ci, vals_ci[2], signed_ci) > 0 {
+					res_ci = vals_ci[2]
+				}
+				return res_ci, true
 			}
 		}
 		if e.name == "transmute" && len(e.args) == 2 {

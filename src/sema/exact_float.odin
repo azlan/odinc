@@ -540,7 +540,7 @@ exact_of_int_const :: proc(tt: ^types.Table, v: Const_Value) -> (^big.Rat, bool)
 		// Beyond 128 bits: only the float magnitude is known.
 		return nil, false
 	}
-	neg := types.is_signed_integer(tt, v.type) && !v.int_wide && i64(v.int_value) < 0
+	neg := const_small_value_is_negative(tt, v)
 	lo, hi := v.int_value, v.int_hi
 	if neg {
 		if types.integer_size(tt, v.type) < 16 {
