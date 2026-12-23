@@ -23455,6 +23455,80 @@ else
 	fail=$((fail + 1))
 fi
 
+# A failed pruned attempt retries as a plain build that still uses the package
+# emission store: the full check instantiates what the pruned attempt only
+# materialized from an interface, so the missing records are captured there and
+# the next pruned attempt replays them. A pruned attempt itself is read-only
+# for the store, and with the store disabled in the retry the miss repeats
+# forever (every later pruned build misses the same record).
+RC_DIR="$TMP/retry_captures"
+RC_CACHE="$TMP/retry_captures_cache"
+mkdir -p "$RC_DIR/dep"
+rc_build() {
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$RC_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_CACHE=all,-session_persist ODINC_DEBUG_PKG_EMIT=1 "$ODIN_BIN" "$@"
+}
+cat > "$RC_DIR/dep/dep.odin" <<'EOF'
+package dep
+
+Holder :: struct { v: int }
+
+id :: proc(x: $T) -> T {
+	return x
+}
+EOF
+cat > "$RC_DIR/main.odin" <<'EOF'
+package main
+
+import "dep"
+
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+}
+
+main :: proc() -> int {
+	h := dep.Holder{7}
+	puts("retry_captures")
+	return dep.id(h.v) - 7
+}
+EOF
+rc_ok=1
+if ! rc_build build "$RC_DIR/main.odin" -o "$RC_DIR/prog" >/dev/null 2>&1 ||
+   ! ep_run_exit "$RC_DIR/prog" 0; then
+	rc_ok=0
+fi
+# Drop the emission store (the interface still carries id(int), so the pruned
+# attempt resolves it and then cannot replay it) and the emit entry (so the
+# retry really runs a full emission and reaches the store save).
+if (( rc_ok == 1 )); then
+	rm -rf "$RC_CACHE/pkgobj" "$RC_CACHE/emit"
+	sed -i 's/dep.Holder{7}/dep.Holder{8}/; s/- 7/- 8/' "$RC_DIR/main.odin"
+	if ! rc_build build "$RC_DIR/main.odin" -o "$RC_DIR/prog" >/dev/null 2>"$TMP/rc1.err" ||
+	   ! ep_run_exit "$RC_DIR/prog" 0 ||
+	   ! grep -q "emission replay miss" "$TMP/rc1.err"; then
+		rc_ok=0
+	fi
+fi
+# The retry was a plain build: the store now has the specialization, so the
+# next pruned attempt replays it instead of missing again.
+if (( rc_ok == 1 )); then
+	sed -i 's/dep.Holder{8}/dep.Holder{9}/; s/- 8/- 9/' "$RC_DIR/main.odin"
+	if ! rc_build build "$RC_DIR/main.odin" -o "$RC_DIR/prog" >/dev/null 2>"$TMP/rc2.err" ||
+	   ! ep_run_exit "$RC_DIR/prog" 0 ||
+	   grep -q "emission replay miss" "$TMP/rc2.err" ||
+	   ! grep -q "pkg emit cache: [1-9][0-9]* proc(s) replayed" "$TMP/rc2.err"; then
+		rc_ok=0
+	fi
+fi
+if (( rc_ok == 1 )); then
+	echo "ok   build_iface_retry_captures_store_records"
+	pass=$((pass + 1))
+else
+	echo "FAIL build_iface_retry_captures_store_records" >&2
+	cat "$TMP/rc1.err" "$TMP/rc2.err" >&2 || true
+	fail=$((fail + 1))
+fi
+
 # A refused package-emission replay inside a pruned package must abort the
 # attempt, never emit a stub. base:runtime's procedures are all marked
 # `is_builtin_wrapper` by the package loader, and many of them have real

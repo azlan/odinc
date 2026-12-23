@@ -1656,7 +1656,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 					continue
 				}
 				if _, hit := iface_load.interfaces.by_package[i]; !hit {
-					return compile_and_link(src_path, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
+					return compile_and_link(src_path, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false)
 				}
 			}
 		}
@@ -1921,6 +1921,11 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 	if !checked_ok {
 		// A pruned attempt that failed may simply lack interface data:
 		// retry once from source (never in a loop, the retry cannot prune).
+		// The retry is a plain build and keeps the package emission store: its
+		// full check instantiates what the pruned attempt only materialized
+		// from an interface, so the missing records are captured there (a
+		// pruned attempt is read-only for the store) and a later pruned
+		// attempt can replay them.
 		if has_skips {
 			if v, dbg := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator); dbg && v != "" && v != "0" {
 				fmt.eprintfln("build interface: check failed with %d pruned package(s), retrying", len(iface_load.interfaces.skipped))
@@ -1928,7 +1933,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 					fmt.eprintfln("  attempt diag: %s (pos %d file %q)", di.message, di.pos, di.file)
 				}
 			}
-			return compile_and_link(src_path, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
+			return compile_and_link(src_path, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false)
 		}
 		report_diagnostics(file, &diags)
 		if len(diags.items) == 0 {
@@ -1943,7 +1948,9 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		if v, dbg := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator); dbg && v != "" && v != "0" {
 			fmt.eprintfln("build interface: abandoned=%v incomplete=%v, retrying", iface_load.interfaces.abandoned, iface_load.interfaces.incomplete)
 		}
-		return compile_and_link(src_path, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
+		// The retry keeps the package emission store (see the check-failed
+		// retry above).
+		return compile_and_link(src_path, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false)
 	}
 	if prune_on {
 		// Populate the store from builds too, exactly like `check` does.
@@ -2101,11 +2108,15 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 	}
 	if !emit_ok {
 		// A pruned attempt aborts on the first procedure it cannot replay.
+		// The retry keeps the package emission store (see the check-failed
+		// retry above): the full run captures the records the pruned attempt
+		// could only miss, so the next pruned attempt replays instead of
+		// missing forever.
 		if has_skips {
 			if v, dbg := os.lookup_env("ODINC_DEBUG_PKG_EMIT", context.allocator); dbg && v != "" && v != "0" {
 				fmt.eprintfln("build interface: emission replay miss at %q, retrying from source", pkg_cache.abort_name)
 			}
-			return compile_and_link(src_path, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
+			return compile_and_link(src_path, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false)
 		}
 		return false
 	}
