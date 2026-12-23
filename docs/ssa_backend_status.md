@@ -657,8 +657,17 @@ lookups, `in`, `delete_key`, iteration folded order-independently); structs
 two-value assertions); pointers (to locals, elements and fields, through
 procs); multi-return and named-return procedures, `defer` (reverse order, in
 loops, on named results); switch/if/for (continue/break/while/range); 128-bit
-arithmetic, division and shifts; conversions between every representation;
-and package-level constant folding (`when` included). Every computed value is
+arithmetic, division and shifts (including `u128` struct fields); endian-backed
+fields (`i16be`..`u64be`, `i32le`, `u64le`) with stores, loads, compound
+assignments, pointers to them and raw memory images, nested structs whose
+fields are endian-backed with a union holding an endian variant, arrays
+(multi-dimensional arrays iterated with nested range loops), slices of
+structs with element and pointer mutation, strings (comparison, indexing,
+slicing, rune iteration, constant concatenation, runtime formatting),
+procedure values and callbacks (`proc(int) -> int` passed, stored and
+called), `#force_inline` procedures and switches over enums with several
+members per case; conversions between every representation; and
+package-level constant folding (`when` included). Every computed value is
 printed, so stdout is a complete trace of the program's results.
 
 **Determinism.** No time, randomness, pointer value or map iteration order is
@@ -673,10 +682,14 @@ minimized by greedily deleting blocks and then individual lines while the
 same mismatch signature persists; every candidate is recompiled, so invalid
 programs are rejected.
 
-**Results.** 9 seeds x 200 programs = 1800 programs: 0 mismatches, 0 invalid
-(600 programs on seeds 1-3 and 1200 on seeds 4-9, ~3 programs/s with 8
-workers). The minimizer was validated separately (a 4-block/116-line program
-shrinks to the single offending line in 11 compile attempts).
+**Results.** 20 seeds x 300 programs = **6000 programs: 0 mismatches, 0
+invalid** (3.24 programs/s with 8 workers, shrinking enabled), after the
+round-1 runs of 1800 programs (9 seeds x 200) on the same harness. The
+minimizer was validated separately (a 4-block/116-line program shrinks to the
+single offending line in 11 compile attempts), and the endian block was
+proven to catch a real bug: against the pre-fix direct emitter it reported
+20/20 programs, and its minimized repro was a bare `x.v = u64be(180)` store
+followed by a raw read of the field's memory image.
 
 **Finding (fixed): float conversion of a typed signed `Int_Literal`.** The
 first 30-program campaign found `f64(i32(-7))` evaluating to `1.8446744e19`

@@ -275,7 +275,7 @@ class Gen:
         rng = self.rng
         arr, i, acc, arr2 = self.fresh("arr"), self.fresh("i"), self.fresh("acc"), self.fresh("arr2")
         vals = ", ".join(str(rng.randint(-50, 50)) for _ in range(4))
-        m = self.fresh("m")
+        m, md = self.fresh("m"), self.fresh("md")
         L = [
             "\t// array family",
             f"\t{arr} := [4]i32{{{vals}}}",
@@ -294,6 +294,11 @@ class Gen:
             f"\tfmt.println({acc})",
             f"\t{m} := [2][3]i16{{{{1, 2, 3}}, {{4, 5, 6}}}}",
             f"\tfmt.println({m}, {m}[1][2], len({m}))",
+            f"\t{md} := [2][2]i32{{{{1, 2}}, {{3, 4}}}}",
+            f"\tfor row, r in {md} {{ for v, c in row {{ {acc} += v * i32(r + c) }} }}",
+            f"\tfmt.println({acc}, {md}[1][0])",
+            f"\t{md}[0][1] = 20",
+            f"\tfmt.println({md})",
         ]
         self.add_block("array_blk", L)
 
@@ -495,6 +500,138 @@ class Gen:
         L = ["\t// defer family", f"\t{do}()", f"\tfmt.println({dl}(5))"]
         self.add_block("defer_blk", L)
 
+
+    # -- strings / procs as values / inline / multi-value enum switches ------
+
+    def string_block(self):
+        rng = self.rng
+        a, b, c, s = self.fresh("sa"), self.fresh("sb"), self.fresh("sc"), self.fresh("ss")
+        w1 = rng.choice(["hello", "abc", "xyz!", "Odin"])
+        w2 = rng.choice(["world", "abd", "yz", ""])
+        L = [
+            "\t// string family",
+            f'\t{a} := "{w1}"',
+            f'\t{b} := "{w2}"',
+            f'\t{c} := "{w1}!"',
+            f'\tfmt.println({c})',
+            f'\t{c} = fmt.tprintf("%s%s", {a}, {b})',
+            f"\tfmt.println({c}, len({c}))",
+            f'\tfmt.println({a} == "{w1}", {a} != {b}, {a} < {b}, {b} < {a})',
+            f"\t{s} := fmt.tprintf(\"%s-%s\", {a}, {b})",
+            f"\tfmt.println({s}, len({s}))",
+            f"\tfmt.println({a}[1], {a}[1:3], {a}[2:])",
+            f"\tfor ch, idx in {a} {{ fmt.println(ch, idx) }}",
+        ]
+        self.add_block("string_blk", L)
+
+    def callback_block(self):
+        app = self.fresh("apply")
+        self.prog.helpers.append(
+            f"{app} :: proc(f: proc(int) -> int, x: int) -> int {{\n\treturn f(x)\n}}")
+        dbl = self.fresh("double")
+        self.prog.helpers.append(f"{dbl} :: proc(x: int) -> int {{\n\treturn x * 2\n}}")
+        add = self.fresh("add3")
+        self.prog.helpers.append(f"{add} :: proc(x: int) -> int {{\n\treturn x + 3\n}}")
+        f, g = self.fresh("fn"), self.fresh("fn2")
+        L = [
+            "\t// callback family",
+            f"\tfmt.println({app}({dbl}, 5), {app}({add}, 5))",
+            f"\t{f}: proc(int) -> int = {dbl}",
+            f"\tfmt.println({f}(7))",
+            f"\t{g} := {add}",
+            f"\tfmt.println({g}(9), {app}({g}, -2))",
+        ]
+        self.add_block("callback_blk", L)
+
+    def inline_block(self):
+        h = self.fresh("inline_add")
+        self.prog.helpers.append(
+            f"{h} :: #force_inline proc(x: i32, y: i32) -> i32 {{\n"
+            f"\tr := x + y\n\tif r > 100 {{ r = 100 }}\n\treturn r\n}}")
+        L = [
+            "\t// force-inline family",
+            f"\tfmt.println({h}(3, 4), {h}(60, 60), {h}(-5, 2))",
+        ]
+        self.add_block("inline_blk", L)
+
+    def enumswitch_block(self):
+        rng = self.rng
+        en = self.fresh("Mode")
+        self.prog.decls.append(f"{en} :: enum u16 {{ Idle = 2, Run, Jump = 9, Fall, Done }}")
+        e = self.fresh("mode")
+        L = [
+            "\t// multi-value enum switch family",
+            f"\t{e} := {en}({rng.choice([2, 3, 9, 10, 11])})",
+            f"\tfmt.println({e}, int({e}))",
+            f"\tswitch {e} {{",
+            "\tcase .Idle, .Done:",
+            "\t\tfmt.println(\"quiet\")",
+            "\tcase .Run, .Jump:",
+            "\t\tfmt.println(\"active\")",
+            "\tcase .Fall:",
+            "\t\tfmt.println(\"falling\")",
+            "\t}",
+            f"\tswitch int({e}) % 3 {{",
+            "\tcase 0:",
+            "\t\tfmt.println(\"zero\")",
+            "\tcase 1, 2:",
+            "\t\tfmt.println(\"rest\")",
+            "\t}",
+        ]
+        self.add_block("enumswitch_blk", L)
+
+    def nested_block(self):
+        inner = self.fresh("Inner")
+        outer = self.fresh("Outer")
+        self.prog.decls.append(f"{inner} :: struct {{\n\ta: i32be,\n\tb: u16be,\n}}")
+        self.prog.decls.append(
+            f"{outer} :: struct {{\n\tinner: {inner},\n\tflag: u8,\n\tval: union {{ i64be, i32 }},\n}}")
+        o = self.fresh("outer")
+        tn = self.fresh("tn")
+        L = [
+            "\t// nested struct/union with endian fields",
+            f"\t{o}: {outer}",
+            f"\t{o}.inner.a = 258",
+            f"\t{o}.inner.b = 513",
+            f"\t{o}.flag = 7",
+            f"\tfmt.println({o}.inner.a, {o}.inner.b, {o}.flag)",
+            f"\t{o}.val = i64be(0x0102_0304_0506_0708)",
+            f"\tswitch {tn} in {o}.val {{",
+            "\tcase i64be:",
+            f"\t\tfmt.println(\"be\", {tn})",
+            "\tcase i32:",
+            f"\t\tfmt.println(\"i32\", {tn})",
+            "\t}",
+            f"\t{o}.val = i32(-5)",
+            f"\tswitch {tn} in {o}.val {{",
+            "\tcase i64be:",
+            f"\t\tfmt.println(\"be\", {tn})",
+            "\tcase i32:",
+            f"\t\tfmt.println(\"i32\", {tn})",
+            "\t}",
+            f"\tfmt.println({o}.inner.a + 1, {o}.inner.b * 2)",
+        ]
+        self.add_block("nested_blk", L)
+
+    def structslice_block(self):
+        P = self.fresh("P")
+        self.prog.decls.append(f"{P} :: struct {{\n\tx: i32,\n\ty: i32,\n}}")
+        arr, sl, acc, p = self.fresh("parr"), self.fresh("psl"), self.fresh("pacc"), self.fresh("pp")
+        L = [
+            "\t// slice-of-structs family",
+            f"\t{arr} := [3]{P}{{{{1, 2}}, {{3, 4}}, {{5, 6}}}}",
+            f"\t{sl} := {arr}[:]",
+            f"\t{sl}[1].x += 10",
+            f"\tfmt.println({arr}[1].x, len({sl}))",
+            f"\t{acc}: i32 = 0",
+            f"\tfor v in {sl} {{ {acc} += v.x + v.y }}",
+            f"\tfmt.println({acc})",
+            f"\t{p} := &{sl}[2]",
+            f"\t{p}.y *= 3",
+            f"\tfmt.println({arr}[2].y, {p}.x)",
+        ]
+        self.add_block("structslice_blk", L)
+
     # -- constants / conversions / 128-bit -----------------------------------
 
     def const_block(self):
@@ -594,6 +731,8 @@ BLOCK_WEIGHTS = [
     ("array", 2), ("slice", 1), ("dyn", 1), ("map", 1), ("struct", 2),
     ("union", 1), ("ptr", 1), ("multiret", 1), ("control", 1),
     ("defer", 1), ("const", 1), ("wide", 2), ("conv", 1), ("endian", 2),
+    ("string", 2), ("callback", 1), ("inline", 1), ("enumswitch", 1),
+    ("nested", 2), ("structslice", 2),
 ]
 
 
@@ -741,6 +880,9 @@ def minimize(tc, prog, sig_target, max_attempts=200, verbose=False):
             del cand.blocks[bi]["lines"][li]
             if still_bad(cand):
                 best = cand
+                # The next line shifted into `li`; the last one may be gone.
+                if li >= len(best.blocks[bi]["lines"]):
+                    li = len(best.blocks[bi]["lines"]) - 1
             else:
                 li -= 1
     return best, attempts
