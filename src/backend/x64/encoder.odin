@@ -389,6 +389,10 @@ peep_addr_fold :: proc(e: ^Emitter, base: Reg, disp: i32, dst: Reg) -> (Reg, i32
 		peep_resize(e, e.peep.addr_start)
 		e.peep.dbg_folds += 1
 		e.peep.addr_valid = false
+		// The lea that established dst's address is gone: the following
+		// instruction may not write dst at all (a cached load), so the
+		// address record must not survive it either.
+		e.peep.addr_hold[int(dst)] = {}
 		return e.peep.addr_base, e.peep.addr_disp
 	}
 	return base, disp
@@ -533,6 +537,9 @@ peep_dead_before :: proc(e: ^Emitter, reg: Reg, start: int) -> int {
 		e.peep.dead_valid = false
 		e.peep.valid = false
 		e.peep.addr_valid = false
+		// The dropped instruction wrote reg: a frame-address record for it
+		// no longer describes anything.
+		e.peep.addr_hold[int(reg)] = {}
 		return len(e.code)
 	}
 	return start

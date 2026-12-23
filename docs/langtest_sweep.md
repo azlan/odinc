@@ -243,9 +243,10 @@ parameters (`$N: int = 3`), nested proc constraints `$B/Bar($F/Foo($T))`,
 a nested procedure group, and explicit partial specialization. Error messages
 differ but neither accepts.
 
-Out of scope, found by probe `r06` and reproducible without polymorphism:
-reading a field of an *uninitialized* local of a named struct type as an
-`any` prints `<nil>` the first time and `0` afterwards (the oracle prints `0`):
+Out of scope of polymorphism, found by probe `r06` and reproducible without it
+- a real divergence, now FIXED (e2e `any_uninit_named_struct_field`): reading a
+field of an *uninitialized* local of a named struct type as an `any` printed
+`<nil>` the first time and `0` afterwards (the oracle prints `0`):
 
 ```odin
 package main
@@ -257,6 +258,13 @@ main :: proc() {
 	fmt.println(r.v) // odinc: 0
 }
 ```
+
+The first read's implicit `any` conversion boxed a nil data pointer: the
+direct backend's frame-address peephole kept its record for a `lea` that an
+address fold had removed, so the next `lea` of the same slot was elided as
+"already in the register" - which held the loaded value, not the address.
+`peep_addr_fold` (and `peep_dead_before`) now drop the record together with
+the instruction.
 
 ## Remaining divergences with minimized repros
 
