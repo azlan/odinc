@@ -131,9 +131,11 @@ main :: proc() -> int {
 	// no(5): #force_no_inline keeps the call.
 	no_i := proc_index(&program, "no")
 	testing.expect(t, no_i >= 0 && stmts_have_call(main_p.stmts[:], no_i), "force_no_inline call was inlined")
-	// named(5): a bare return of a named result is never inlined.
+	// named(5): the checker desugars the bare return into an explicit return
+	// of the named result local, so the splicer can reproduce it with its
+	// result temp.
 	named_i := proc_index(&program, "named")
-	testing.expect(t, named_i >= 0 && stmts_have_call(main_p.stmts[:], named_i), "named-result call was inlined")
+	testing.expect(t, named_i >= 0 && !stmts_have_call(main_p.stmts[:], named_i), "named-result call was not inlined")
 }
 
 // An if-return chain (the accessor shape) folds into one ternary expression:
@@ -197,9 +199,10 @@ main :: proc() {
 	testing.expect(t, pick_i >= 0 && !stmts_have_call(main_p.stmts[:], pick_i), "terminal if/else call was not folded")
 	two_i := proc_index(&program, "two_if")
 	testing.expect(t, two_i >= 0 && !stmts_have_call(main_p.stmts[:], two_i), "two-if chain call was not folded")
-	// A body with a local before the return is not an expression chain.
+	// A body with a local before the return is not an expression chain, but
+	// it is small enough for automatic statement splicing.
 	ms_i := proc_index(&program, "multi_stmt")
-	testing.expect(t, ms_i >= 0 && stmts_have_call(main_p.stmts[:], ms_i), "multi-statement call was folded")
+	testing.expect(t, ms_i >= 0 && !stmts_have_call(main_p.stmts[:], ms_i), "multi-statement call was not inlined")
 	// The folded call site is a ternary, not a call.
 	saw_ternary := false
 	for s in main_p.stmts {

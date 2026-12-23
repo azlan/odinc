@@ -1755,3 +1755,118 @@ address) against the oracle's ~6.
 - Differential programs against the oracle's build: every integer width for
   constant-expression right operands (masks, shifts, compound ops) and the
   round-5/6 leaf and compound-operand grid produce identical output.
+
+## M8.242 (tentative) direct backend + inliner round 8: constant moves, named-result and tiny-call splicing
+
+Baseline on the current tree: the 16 official compress chunks measure
+**oracle 3000.9 G vs odinc 3094.3 G = 1.03x** `instructions:u` (one run per
+chunk). This reproduces the M8.239 snapshot (1.04x); the "~2x" figure in older
+notes is stale. The seeded differential below is the arbiter for this round.
+
+### Seeded differential (exact, repeatable)
+
+The official suite's few entropy-seeded tests make single runs noisy, so each
+of the 16 merged chunk sources was copied with `rand.reset_u64(42)` inserted
+at the start of `main` and built three ways: the baseline compiler (this
+branch's parent), the final compiler, and the official compiler. `perf stat
+-e instructions:u` on the fixed workload is repeatable to the instruction.
+
+| chunk | oracle | before | after | after vs before | after / oracle |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1/16 | 414.8 | 487.3 | 476.6 | -2.2% | 1.15x |
+| 2/16 | 72.9 | 96.1 | 93.0 | -3.2% | 1.28x |
+| 3/16 | 101.1 | 91.3 | 90.4 | -1.0% | 0.89x |
+| 4/16 | 355.0 | 399.4 | 396.2 | -0.8% | 1.12x |
+| 5/16 | 145.9 | 164.0 | 161.9 | -1.3% | 1.11x |
+| 6/16 | 146.2 | 140.6 | 138.3 | -1.6% | 0.95x |
+| 7/16 | 160.7 | 186.5 | 184.6 | -1.0% | 1.15x |
+| 8/16 | 331.7 | 234.2 | 231.5 | -1.2% | 0.70x |
+| 9/16 | 124.0 | 118.2 | 116.7 | -1.3% | 0.94x |
+| 10/16 | 184.7 | 185.8 | 181.3 | -2.4% | 0.98x |
+| 11/16 | 229.9 | 270.7 | 260.5 | -3.8% | 1.13x |
+| 12/16 | 175.7 | 161.9 | 159.5 | -1.5% | 0.91x |
+| 13/16 | 58.8 | 70.1 | 68.6 | -2.2% | 1.17x |
+| 14/16 | 232.8 | 210.6 | 204.6 | -2.8% | 0.88x |
+| 15/16 | 168.5 | 185.9 | 181.2 | -2.5% | 1.08x |
+| 16/16 | 140.3 | 155.5 | 153.3 | -1.4% | 1.09x |
+| total | 3043.0 | 3158.2 | 3098.3 | **-1.9%** | **1.02x** |
+
+The like-for-like ratio goes from **1.038x to 1.018x**. Unseeded, two final
+runs measured 3063.7 / 3073.4 G against 3084.1 / 3028.1 G for the oracle
+(0.993x and 1.015x; a wash inside the random-input spread, as the seeded
+table predicts).
+
+### What changed
+
+1. **Constant moves are one instruction** (`encoder.odin`). A constant that
+   fits imm8 was materialized as `push imm8; pop reg` (two instructions,
+   3-4 bytes) instead of `mov r32, imm32` (one, 5-6 bytes). Instruction count
+   is the metric here, and the pair appeared in every hot procedure (loop
+   bounds, masks, bit-coder constants). Seeded suite: **-1.06%**.
+2. **Named-result statement splicing** (`sema/inline.odin`). Statement
+   splicing required unnamed results, so `#force_inline` helpers such as the
+   LZMA range-coder `rc_literal`/`rc_tree`/`rc_bit_select` stayed real calls
+   even when their returns were fully explicit. A named result is just a
+   callee local; the splicer now accepts it when every return spells out its
+   results (the checker desugars bare returns). Seeded suite: **-0.65%**.
+   Chunk 11 alone: 270.7 -> 260.5 G.
+3. **Tiny single-result calls splice too** (`sema/inline.odin`). Automatic
+   statement splicing was limited to multi-result calls; a tiny single-result
+   helper (<= 64 checked nodes) now splices on the same terms. Void callees
+   stay call-only unless `#force_inline`: splicing them exposed
+   address-taken locals to mem2reg in a shape where a second pass still
+   promoted an alloca (the `src/ir` idempotence test). Seeded suite:
+   **-0.16%** net.
+4. **Expression inline cap 12 -> 24 nodes** (`sema/inline.odin`): **-0.04%**.
+
+Cumulative: **-1.90%** seeded instructions. A bounds guard in `inline_copy_stmt`
+(a statement kind that leaves `local` at zero with a zero-local callee) was
+found by e2e and is covered by the suite.
+
+### Profile after the round: chunk 11
+
+`perf record -e instructions:u` on chunk 11, resolved through
+`ODINC_DEBUG_SYM_MAP` (final 258.4 G, oracle 229.0 G = 1.13x):
+
+| procedure | final | oracle |
+| --- | ---: | ---: |
+| LZMA `decode_real` (self, helpers now spliced in) | 69.6 G (26.9%) | 80.2 G (35.0%) |
+| deflate block level | 32.8 G (12.7%) | 13.6 G (5.9%) |
+| deflate find match | 18.6 G (7.2%) | 37.2 G (16.3%) |
+| LZMA `rc_tree` | 9.2 G (3.6%) | inlined above |
+| deflate load u64 | 8.3 G (3.2%) | 9.0 G (3.9%) |
+| SHA-256 transform | 7.4 G (2.9%) | inlined |
+| LZMA `rc_bit` | 6.7 G (2.6%) | inlined above |
+| refill window | 6.1 G (2.4%) | 2.8 G (1.2%) |
+
+The profile shape now matches the oracle's: `decode_real` is the top entry on
+both sides and the range-coder helpers no longer appear as separate hot
+procedures. What remains is the direct emitter's stack-machine cost (frame
+traffic around every value) plus oracle-side inlining of runtime assertions
+and small helpers; the deflate match finder is already ahead of the oracle.
+
+### Rejected experiments
+
+- Clearing `is_builtin_wrapper` for runtime nested declarations/literals
+  (so `quarter_round` and friends inline): **-0.10%** seeded, but it broke the
+  interface-pruning invariant - a pruned build could not inline a body that a
+  plain build could, and the e2e `build_iface_refused_replay_never_emits_stub`
+  binaries differed in size. Reverted.
+- Automatic splicing of tiny void callees: **-0.44%** seeded, but it exposed
+  a non-idempotent mem2reg shape (`src/ir.test_passes_idempotent`: the second
+  pass promoted one alloca). Restricted to non-void callees.
+
+### Correctness
+
+- All 16 compress chunks: outputs byte-identical to the oracle
+  (`tools/official_chunks.sh --chunks 16 --jobs 4`, "CHUNKED PASS", 0
+  failing tests, 0 diff lines).
+- `src/sema` 64/64, `src/backend/x64` 156/156, `src/ir` 54/54 under
+  `ODINC_BIN`.
+- Full `tests/e2e.sh`: 1595 ok, 0 failed (including the interface-cache cases
+  above).
+- OLS test suite under the direct backend: 1115/1115, exit 0.
+- hello output identical to the oracle. bst output matches the oracle except
+  the leak report's caller-location text (`(0)` instead of
+  `bst.odin(17:7)`), which the baseline compiler prints identically - a
+  pre-existing gap, unchanged by this round.

@@ -17,18 +17,19 @@ import "../types"
 //     side-effect-free value expression. Substituting pure arguments is
 //     observationally identical to evaluating them once at the call (a pure
 //     expression can be duplicated or dropped).
-//  2. Statement splicing (only for explicit #force_inline): when the call is
-//     the whole RHS of an expression/assignment statement, the callee body is
-//     copied into the caller with renumbered locals, parameters initialized
-//     from the arguments (once, in order), and returns rewritten to a result
-//     assignment plus a labeled break.
+//  2. Statement splicing (for explicit #force_inline, and for tiny non-void
+//     helpers): when the call is the whole RHS of an expression/assignment
+//     statement, the callee body is copied into the caller with renumbered
+//     locals, parameters initialized from the arguments (once, in order), and
+//     returns rewritten to a result assignment plus a labeled break.
 //
-// #force_inline procedures are always considered; other procedures are only
-// inlined for shape 1 and only when the return expression is tiny
-// (INLINE_AUTO_MAX_NODES, INLINE_AUTO_CHAIN_MAX_NODES). #force_no_inline always
-// wins. Anything outside these shapes is left as a real call.
+// #force_inline procedures are always considered. Other procedures are
+// inlined for shape 1 when the expression is tiny (INLINE_AUTO_MAX_NODES,
+// INLINE_AUTO_CHAIN_MAX_NODES), and for shape 2 when the body is tiny and has
+// a result (INLINE_AUTO_STMT_MAX_NODES). #force_no_inline always wins.
+// Anything outside these shapes is left as a real call.
 
-INLINE_AUTO_MAX_NODES :: 12
+INLINE_AUTO_MAX_NODES :: 24
 INLINE_FORCE_MAX_NODES :: 200
 // A folded if-return chain is allowed to be slightly larger than a plain
 // return expression: it replaces a call with a branch, and the call it
@@ -792,6 +793,40 @@ inline_stmt_has_return :: proc(stmts: []^checked.Stmt) -> bool {
 	return false
 }
 
+// inline_returns_explicit reports whether every return in the body spells out
+// all of its results. A return that does not (`return` with named results)
+// relies on the callee's result local staying live; the checker normally
+// desugars those into explicit local returns, but a shape it leaves alone
+// must not be spliced. Explicit returns are fully handled by the result temps.
+inline_returns_explicit :: proc(stmts: []^checked.Stmt, n_returns: int) -> bool {
+	for s in stmts {
+		if s == nil {
+			continue
+		}
+		if s.kind == .Return {
+			if n_returns == 1 {
+				if s.expr == nil && (s.exprs == nil || len(s.exprs) != 1) {
+					return false
+				}
+			} else if s.exprs == nil || len(s.exprs) != n_returns {
+				return false
+			}
+		}
+		if !inline_returns_explicit({s.init} if s.init != nil else nil, n_returns) || !inline_returns_explicit({s.post} if s.post != nil else nil, n_returns) {
+			return false
+		}
+		if !inline_returns_explicit(s.body, n_returns) || !inline_returns_explicit(s.else_body, n_returns) {
+			return false
+		}
+		for cs in s.cases {
+			if !inline_returns_explicit(cs.body, n_returns) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Deep-copies an expression into the caller, renumbering locals through
 // `remap`. Assumes inline_body_valid has accepted the source.
 inline_copy_expr :: proc(st: ^Inline_State, e: ^checked.Expr, remap: []int) -> ^checked.Expr {
@@ -839,9 +874,12 @@ inline_copy_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt, remap: []int, ret_
 	ns.or_label = s.or_label
 	// Absent locals are -1, not 0: leaving the zero value would make the
 	// backend treat local 0 as a real loop/key/value binding.
-	ns.local = s.local >= 0 ? remap[s.local] : -1
-	ns.key_local = s.key_local >= 0 ? remap[s.key_local] : -1
-	ns.value_local = s.value_local >= 0 ? remap[s.value_local] : -1
+	// A statement kind that does not use these fields leaves them at their
+	// zero value, which may be outside the callee's local range; only a local
+	// the callee actually has can be remapped.
+	ns.local = s.local >= 0 && s.local < len(remap) ? remap[s.local] : -1
+	ns.key_local = s.key_local >= 0 && s.key_local < len(remap) ? remap[s.key_local] : -1
+	ns.value_local = s.value_local >= 0 && s.value_local < len(remap) ? remap[s.value_local] : -1
 	ns.lhs = inline_copy_expr(st, s.lhs, remap)
 	ns.expr = inline_copy_expr(st, s.expr, remap)
 	ns.cond = inline_copy_expr(st, s.cond, remap)
@@ -1011,10 +1049,6 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 		if len(callee.returns) > 1 {
 			return nil, false
 		}
-		if len(callee.returns) == 1 && callee.returns[0].local >= 0 {
-			// Named results need the return local to be live across the body.
-			return nil, false
-		}
 	}
 	if len(callee.static_globals) > 0 {
 		return nil, false
@@ -1034,6 +1068,14 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 			return nil, false
 		}
 	}
+	// A named result is an ordinary callee local in the spliced body. Only
+	// splice when every return spells out its results, so the result temps get
+	// exactly the values a real call would return.
+	for ret in callee.returns {
+		if ret.local >= 0 && !inline_returns_explicit(callee.stmts[:], len(callee.returns)) {
+			return nil, false
+		}
+	}
 	// Automatic splicing is limited to tiny helpers (the math/bits add/mul
 	// shape): their call frame, argument shuffle and result copies cost more
 	// than their body, but duplicating larger bodies would only bloat code.
@@ -1042,11 +1084,10 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 	if st.no_stmt_splice && callee.force_inline {
 		return nil, false
 	}
-	if is_multi {
-		if !callee.force_inline && inline_stmt_nodes(callee.stmts[:]) > INLINE_AUTO_STMT_MAX_NODES {
-			return nil, false
-		}
-	} else if !callee.force_inline {
+	// A void callee is spliced only when explicitly requested: its call is
+	// often just a marker for a side effect, and splicing it can expose
+	// address-taken locals to later passes in shapes they do not expect.
+	if !callee.force_inline && (len(callee.returns) == 0 || inline_stmt_nodes(callee.stmts[:]) > INLINE_AUTO_STMT_MAX_NODES) {
 		return nil, false
 	}
 	if !inline_body_valid(st.c.program, callee, callee.stmts[:], 0) {
