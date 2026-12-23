@@ -989,6 +989,16 @@ evidence.** Re-run against current main twice each: every run 200 steps,
 3 is the mechanism that can explain the closure; the OLS walk is
 deterministic now, so the runs are reproducible.
 
+### Round 5 (2026-12-23): longer campaign, no divergences
+
+Ten seeds x 250 steps for each of `hello`, `bst`, `testing` and `ols`
+(`--ref-mode same`), plus ten more `testing` seeds (the workload that found
+the rejected-resume memo bug): 50 runs, 12,500 steps, **0 findings**. 734
+steps were layout-only differences (the documented non-canonical layout of
+incremental replay), the daemon served 3163 steps and the on-disk session
+resumed 416 builds (776 rejected, the documented fallback). No source change
+came out of this round.
+
 ## M8.236 (tentative) - constant additions: a new top-level constant resumes
 
 Status: implemented for one added top-level constant whose name is new to the
