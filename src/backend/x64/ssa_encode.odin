@@ -1862,6 +1862,62 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			enc_store_gp(s, inst.dst, acc)
 			break
 		}
+		// The second source already sits in the accumulator. For the
+		// commutative ops the roles swap: accumulate the first source into it
+		// instead of copying both operands around (the flags are identical).
+		if inst.b.kind == .GP && Reg(u8(inst.b.id)) == acc && inst.op != .Sub && inst.op != .Adc && inst.op != .Sbb {
+			#partial switch inst.a.kind {
+			case .GP:
+				r := Reg(u8(inst.a.id))
+				#partial switch inst.op {
+				case .Add:  add_r64_r64(e, acc, r)
+				case .And:  and_r64_r64(e, acc, r)
+				case .Or:   or_r64_r64(e, acc, r)
+				case .Xor:  xor_r64_r64(e, acc, r)
+				case .IMul: imul_r64_r64(e, acc, r)
+				}
+			case .Frame:
+				#partial switch inst.op {
+				case .Add:  add_r64_m64(e, acc, .RBP, -inst.a.disp)
+				case .And:  and_r64_m64(e, acc, .RBP, -inst.a.disp)
+				case .Or:   or_r64_m64(e, acc, .RBP, -inst.a.disp)
+				case .Xor:  xor_r64_m64(e, acc, .RBP, -inst.a.disp)
+				case .IMul: imul_r64_m64(e, acc, .RBP, -inst.a.disp)
+				}
+			case .Imm:
+				imm := u32(inst.a.imm)
+				if i64(inst.a.imm) == i64(i32(inst.a.imm)) {
+					#partial switch inst.op {
+					case .Add:  add_r64_imm32(e, acc, imm)
+					case .And:  and_r64_imm32(e, acc, imm)
+					case .Or:   or_r64_imm32(e, acc, imm)
+					case .Xor:  xor_r64_imm32(e, acc, imm)
+					case .IMul: imul_r64_r64_imm32(e, acc, acc, imm)
+					}
+				} else {
+					enc_load_gp(s, inst.a, .RCX)
+					#partial switch inst.op {
+					case .Add:  add_r64_r64(e, acc, .RCX)
+					case .And:  and_r64_r64(e, acc, .RCX)
+					case .Or:   or_r64_r64(e, acc, .RCX)
+					case .Xor:  xor_r64_r64(e, acc, .RCX)
+					case .IMul: imul_r64_r64(e, acc, .RCX)
+					}
+				}
+			case:
+				enc_load_gp(s, inst.a, .RCX)
+				#partial switch inst.op {
+				case .Add:  add_r64_r64(e, acc, .RCX)
+				case .And:  and_r64_r64(e, acc, .RCX)
+				case .Or:   or_r64_r64(e, acc, .RCX)
+				case .Xor:  xor_r64_r64(e, acc, .RCX)
+				case .IMul: imul_r64_r64(e, acc, .RCX)
+				}
+			}
+			emit_normalize_reg(e, kind, acc)
+			enc_store_gp(s, inst.dst, acc)
+			break
+		}
 		fold, swapped := alu_fold_plan(inst.op, inst.a.kind, inst.b.kind)
 		// The second source can be used where it already is when it is a GP
 		// register other than the accumulator (loading `a` into the
