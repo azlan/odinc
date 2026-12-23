@@ -30308,6 +30308,110 @@ EOF
 }
 hash_field_prefix_parse
 
+# Constant-evaluation regressions found by tools/const_diff_gen.py.
+# Each program returns 42 on success and runs with both backends.
+
+# A 128-bit right shift of a positive value whose low word has its sign bit
+# set sign-extended from the low word: i128(2^127-1) >> 1 was -1.
+CONST_I128_SHIFT='package main
+main :: proc() -> int {
+	M :: 170141183460469231731687303715884105727
+	a := i128(M) >> 87
+	if a != 1099511627775 { return 1 }
+	b := i128(M) >> 1
+	if b != 85070591730234615865843651857942052863 { return 2 }
+	c := i128(M) >> 127
+	if c != 0 { return 3 }
+	d := i128((1 << 64) + 5) >> 1
+	if d != 9223372036854775810 { return 4 }
+	e := i128(-2) >> 1
+	if e != -1 { return 5 }
+	f := i32(-5) >> 1
+	if f != -3 { return 6 }
+	g := i128(1) >> 100
+	if g != 0 { return 7 }
+	return 42
+}'
+
+# min/max compared unsigned 128-bit-backed values as signed; clamp of an
+# integer constant was not folded at all.
+CONST_MINMAX_CLAMP='package main
+main :: proc() -> int {
+	a := min(u64(0xFFFFFFFFFFFFFFFF), u64(5))
+	if a != 5 { return 1 }
+	b := max(u64(0xFFFFFFFFFFFFFFFF), u64(5))
+	if b != 0xFFFFFFFFFFFFFFFF { return 2 }
+	c := min(u128(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF), u128(7))
+	if c != 7 { return 3 }
+	d := clamp(i8(7), i8(20), i8(26))
+	if d != 20 { return 4 }
+	e := clamp(i32(-5), i32(0), i32(10))
+	if e != 0 { return 5 }
+	f := clamp(f32(1.5), f32(0), f32(1))
+	if f != 1 { return 6 }
+	g := max(i128(-170141183460469231731687303715884105728), i128(5))
+	if g != 5 { return 7 }
+	h := min(i128(-170141183460469231731687303715884105728), i128(5))
+	if h != -170141183460469231731687303715884105728 { return 8 }
+	return 42
+}'
+
+# bit_set difference/and-not of constants were not folded.
+CONST_BITSET_ANDNOT='package main
+main :: proc() -> int {
+	BS :: bit_set[0..<16]
+	X :: BS{1, 3}
+	Y :: BS{3, 5}
+	a := X &~ Y
+	if a != (BS{1}) { return 1 }
+	b := X - Y
+	if b != (BS{1}) { return 2 }
+	c := ~X
+	if c != (BS{0, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}) { return 3 }
+	if !(3 in X) || (2 in X) { return 4 }
+	return 42
+}'
+
+# int -> float conversion of a 128-bit constant used only the low word.
+CONST_INT_TO_FLOAT128='package main
+main :: proc() -> int {
+	V :: 71734763675149074581018552789
+	a := f32(i128(V))
+	if transmute(u32)(a) != 0x6f67c99b { return 1 }
+	b := f64(i128(V))
+	if transmute(u64)(b) != 0x45ecf933625eeded { return 2 }
+	c := f32(u128(V))
+	if transmute(u32)(c) != 0x6f67c99b { return 3 }
+	d := f32(u64(0xFFFFFFFFFFFFFFFF))
+	if transmute(u32)(d) != 0x5f800000 { return 4 }
+	return 42
+}'
+
+# A scalar converted to a distinct matrix type is the diagonal matrix.
+CONST_MATRIX_SCALAR='package main
+main :: proc() -> int {
+	M :: distinct matrix[2,2]f32
+	m := M(3)
+	if m[0,0] != 3 || m[1,1] != 3 { return 1 }
+	if m[0,1] != 0 || m[1,0] != 0 { return 2 }
+	I :: distinct matrix[2,2]f32
+	i := I(1)
+	if i[0,0] != 1 || i[0,1] != 0 || i[1,0] != 0 || i[1,1] != 1 { return 3 }
+	return 42
+}'
+
+build_and_run const_i128_shift 42 "$CONST_I128_SHIFT"
+build_and_run_ssa const_i128_shift 42 "$CONST_I128_SHIFT"
+build_and_run const_minmax_clamp 42 "$CONST_MINMAX_CLAMP"
+build_and_run_ssa const_minmax_clamp 42 "$CONST_MINMAX_CLAMP"
+build_and_run const_bitset_andnot 42 "$CONST_BITSET_ANDNOT"
+build_and_run_ssa const_bitset_andnot 42 "$CONST_BITSET_ANDNOT"
+build_and_run const_int_to_float128 42 "$CONST_INT_TO_FLOAT128"
+build_and_run_ssa const_int_to_float128 42 "$CONST_INT_TO_FLOAT128"
+build_and_run const_matrix_scalar 42 "$CONST_MATRIX_SCALAR"
+build_and_run_ssa const_matrix_scalar 42 "$CONST_MATRIX_SCALAR"
+flush_e2e_jobs
+
 # Final summary: a FAIL printed above must never be hidden behind a zero exit
 # status (regressions used to slip past "grep -c '^ok'" checks). Quarantined
 # known failures are counted separately and listed by name.
