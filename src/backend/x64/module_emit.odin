@@ -1529,7 +1529,8 @@ emit_mask_bits :: proc(p: ^Proc_Builder, type_id: types.ID) {
 		}
 		if nbits > 64 && nbits < 128 {
 			mask_hi := u64((u64(1) << uint(nbits - 64)) - 1)
-			if mask_hi <= 0xffffffff {
+			if mask_hi <= 0x7fff_ffff {
+				// An imm32 is sign-extended: only masks below 1<<31 fit.
 				and_r64_imm32(&p.m.e, .RDX, u32(mask_hi))
 			} else {
 				// RCX can hold a live value here (the bit index of an `in`
@@ -1546,7 +1547,8 @@ emit_mask_bits :: proc(p: ^Proc_Builder, type_id: types.ID) {
 		return
 	}
 	mask := u64((u64(1) << uint(nbits)) - 1)
-	if mask <= 0xffffffff {
+	if mask <= 0x7fff_ffff {
+		// An imm32 is sign-extended: only masks below 1<<31 fit.
 		and_r64_imm32(&p.m.e, .RAX, u32(mask))
 	} else {
 		push_reg(p, .RCX)
@@ -21705,7 +21707,8 @@ case .Complex_Construct:
 				if mask_lo_cb == 0 {
 					xor_r32_r32(e, .RAX, .RAX)
 				} else if mask_lo_cb != ~u64(0) {
-					if mask_lo_cb <= 0xffffffff {
+					if mask_lo_cb <= 0x7fff_ffff {
+						// An imm32 is sign-extended: only masks below 1<<31 fit.
 						and_r64_imm32(e, .RAX, u32(mask_lo_cb))
 					} else {
 						mov_r64_imm64(e, .RCX, mask_lo_cb)
