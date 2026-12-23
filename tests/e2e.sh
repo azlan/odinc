@@ -6999,6 +6999,76 @@ import "../a"
 EOF
 expect_package_reject package_import_cycle "$PKG_CYCLE" "import cycle"
 
+# Diagnostics keep the file identity of the position they point into. A
+# position is a byte offset within its own file, so an error in an imported
+# package must be reported as that file's line:column - not recomputed
+# against the main file - and two files of one package must not be confused.
+PKG_DIAG_POS="$TMP/pkg_diag_pos"
+mkdir -p "$PKG_DIAG_POS/lib"
+cat > "$PKG_DIAG_POS/lib/lib.odin" <<'EOF'
+package lib
+
+bad :: proc() -> int {
+	x := 1
+	return y + x
+}
+EOF
+cat > "$PKG_DIAG_POS/main.odin" <<'EOF'
+package main
+import "lib"
+main :: proc() {
+	_ = lib.bad()
+}
+EOF
+expect_package_reject package_diag_position_imported "$PKG_DIAG_POS" "lib/lib.odin:5:9:"
+
+# The same file identity for a declaration-level diagnostic (duplicate
+# top-level name): the second declaration is blamed, in its own file.
+PKG_DIAG_POS_DECL="$TMP/pkg_diag_pos_decl"
+mkdir -p "$PKG_DIAG_POS_DECL/lib"
+cat > "$PKG_DIAG_POS_DECL/lib/lib.odin" <<'EOF'
+package lib
+K :: 1
+K :: 2
+EOF
+cat > "$PKG_DIAG_POS_DECL/main.odin" <<'EOF'
+package main
+import "lib"
+main :: proc() {
+	_ = lib.K
+}
+EOF
+expect_package_reject package_diag_position_imported_decl "$PKG_DIAG_POS_DECL" "lib/lib.odin:3:1:"
+
+# A directory entry: every entry file has its own file identity. The error is
+# in the second entry file, and the first (alphabetically) is the one the old
+# fallback used to blame everything on.
+PKG_DIAG_POS_ENTRY="$TMP/pkg_diag_pos_entry"
+mkdir -p "$PKG_DIAG_POS_ENTRY"
+cat > "$PKG_DIAG_POS_ENTRY/aaa.odin" <<'EOF'
+package main
+helper :: proc() -> int {
+	return 1
+}
+EOF
+cat > "$PKG_DIAG_POS_ENTRY/main.odin" <<'EOF'
+package main
+main :: proc() {
+	_ = bad_name
+}
+EOF
+if odinc_bin build "$PKG_DIAG_POS_ENTRY" -o "$TMP/pkg_diag_pos_entry_bin" >"$TMP/pkg_diag_pos_entry.out" 2>"$TMP/pkg_diag_pos_entry.err"; then
+	fail_echo "FAIL package_diag_position_entry_file: expected compile failure" >&2
+	fail=$((fail + 1))
+elif ! grep -q -- "main.odin:3:6:" "$TMP/pkg_diag_pos_entry.err"; then
+	fail_echo "FAIL package_diag_position_entry_file: missing diagnostic containing 'main.odin:3:6:'" >&2
+	cat "$TMP/pkg_diag_pos_entry.err" >&2
+	fail=$((fail + 1))
+else
+	echo "ok   package_diag_position_entry_file (package rejected)"
+	pass=$((pass + 1))
+fi
+
 build_and_run bool_byte_layout 42 'package main
 B :: struct { a: bool, b: bool, x: int }
 flip :: proc(x: bool) -> bool { return !x }
