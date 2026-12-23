@@ -272,7 +272,7 @@ shard_restore_main :: proc(s: ^Emit_Shard, m: ^Module_Builder) {
 @(private)
 shard_truncate :: proc(s: ^Emit_Shard, code_len: int, lens: Emit_Lens) {
 	m := &s.m
-	resize(&m.e.code, code_len)
+	peep_resize(&m.e, code_len)
 	resize(&m.rodata, lens.rodata)
 	resize(&m.data, lens.data)
 	resize(&m.call_fixups, lens.call_fixups)
@@ -386,6 +386,7 @@ par_emit_range :: proc(user: rawptr, worker: int, lo: int, hi: int) {
 		s.m.e.arena_top = 0
 		s.m.e.arena_pins = {}
 		s.m.e.dbg_count = false
+		s.m.e.dbg_peep = m.dbg_peep
 		pstart, pend := emit_one_proc(&s.m, s.offsets, i)
 		lens1 := emit_lens(&s.m)
 		if shard_accept(s, m) {

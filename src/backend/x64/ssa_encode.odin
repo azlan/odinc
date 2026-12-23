@@ -192,7 +192,7 @@ enc_relax_and_patch :: proc(s: ^M_Encoder, proc_start: int, lens: SSA_Emit_Lens)
 			si += sh.old_len
 		}
 		copy(buf[di:], src[si:])
-		resize(&m.e.code, proc_start)
+		peep_resize(&m.e, proc_start)
 		append(&m.e.code, ..buf)
 	}
 

@@ -845,7 +845,7 @@ module_builder_reset :: proc(m: ^Module_Builder) {
 	program := m.program
 	backend := m.backend
 	e := m.e
-	resize(&e.code, 0)
+	peep_resize(&e, 0)
 	module_builder_deinit(m)
 	m^ = Module_Builder{program = program, backend = backend}
 	m.e = e

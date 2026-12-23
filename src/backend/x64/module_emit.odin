@@ -361,6 +361,9 @@ Module_Builder :: struct {
 	dbg_jcc_count:  int,
 	dbg_jcc_short:  int,
 	dbg_jump_saved: int,
+	// ODINC_DEBUG_PEEP: verify the encoder's peephole bookkeeping invariants
+	// after every record update and removal (see peep_problem).
+	dbg_peep:       bool,
 	dbg_fold_procs:    int,
 	dbg_fold_bytes:    int,
 	// End of the last procedure body in the text image (set after the
@@ -2578,7 +2581,7 @@ relax_and_patch_jumps :: proc(m: ^Module_Builder, pb: ^Proc_Builder, proc_start:
 				si += s.old_len
 			}
 			copy(buf[di:], src[si:])
-			resize(&m.e.code, proc_start)
+			peep_resize(&m.e, proc_start)
 			peep_cache_clear(&m.e)
 			append(&m.e.code, ..buf)
 		}
@@ -19662,7 +19665,7 @@ emit_cond_jump :: proc(p: ^Proc_Builder, target: int, jump_if_true: bool) {
 		if !jump_if_true {
 			cc = invert_condition(cc)
 		}
-		resize(&e.code, e.peep.bool_start)
+		peep_resize(e, e.peep.bool_start)
 		e.peep.bool_valid = false
 		e.peep.valid = false
 		e.peep.addr_valid = false
@@ -26769,6 +26772,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		pb.m.e.arena_pins = {}
 	}
 	pb.m.e.dbg_count = m.dbg_sizes
+	pb.m.e.dbg_peep = m.dbg_peep
 	for stmt in pd.stmts {
 		emit_stmt(&pb, stmt)
 	}
@@ -29200,6 +29204,9 @@ module_builder_init :: proc(m: ^Module_Builder) {
 	m.e.pic = m.shared
 	if v, ok := os.lookup_env("ODINC_DEBUG_JUMP", context.temp_allocator); ok && v != "" && v != "0" {
 		m.dbg_jumps = true
+	}
+	if v, ok := os.lookup_env("ODINC_DEBUG_PEEP", context.temp_allocator); ok && v != "" && v != "0" {
+		m.dbg_peep = true
 	}
 	m.needed_ti_table = make(map[types.ID]bool)
 	m.image_ids = make(map[types.ID]u64)

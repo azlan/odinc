@@ -2,6 +2,7 @@ package x64
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:fmt"
 
 // Reg values are the hardware register numbers used in ModRM/REX/opcode fields.
 Reg :: enum u8 {
@@ -216,6 +217,10 @@ Emitter :: struct {
 	// while the module asked for the attribution: the counters cost a branch
 	// and a few adds per frame operand otherwise.
 	dbg_count:      bool,
+	// ODINC_DEBUG_PEEP: verify the peephole bookkeeping invariants (see
+	// peep_problem) after every record update and truncation. Off is one
+	// predictable branch per checked helper.
+	dbg_peep:       bool,
 	dbg_mem_local:  int,
 	dbg_mem_arena:  int,
 	dbg_mem_perm:   int,
@@ -275,6 +280,91 @@ peep_chain_ok :: proc(e: ^Emitter, start: int) -> bool {
 	return e.peep.enabled && e.peep.valid && e.peep.end == start
 }
 
+// --- Offset invariants ------------------------------------------------------
+//
+// Every record in Peep_State that carries an offset into e.code obeys
+//
+//   0 <= start <= end <= len(e.code)          (span well-formed and in range)
+//
+// for as long as it is valid. `end` is an anchor: a record is only trusted
+// when its end equals the position it is compared against (the current code
+// length, or the start of the instruction about to be emitted), so a record
+// that no longer ends at the current position is inert.
+//
+// The invariant is not automatic: the peephole removes bytes (peep_resize),
+// and a record whose span reaches past the new end describes bytes that no
+// longer exist. It must be invalidated right there - keeping it would revive
+// it as soon as later emission grows the buffer back to its recorded end, and
+// the span would then cover unrelated instructions (the dead-write record
+// dropped pushes on a regrown buffer once). peep_resize enforces this for
+// every removal, and peep_verify checks it under ODINC_DEBUG_PEEP.
+//
+// A resize never grows: its target is always the start of the instruction
+// being removed, so it is <= the current length by construction.
+
+// peep_problem returns a description of the first broken offset invariant, or
+// "" when every live record is consistent with the current code buffer.
+peep_problem :: proc(e: ^Emitter) -> string {
+	n := len(e.code)
+	if e.peep.cache_used < 0 || e.peep.cache_used > PEEP_CACHE_N {
+		return "value cache length out of range"
+	}
+	if e.peep.valid && (e.peep.end < 0 || e.peep.end > n) {
+		return "fusion-chain end outside the code buffer"
+	}
+	if e.peep.addr_valid && (e.peep.addr_start < 0 || e.peep.addr_start > e.peep.addr_end || e.peep.addr_end > n) {
+		return "address-fold span outside the code buffer"
+	}
+	if e.peep.bool_valid && (e.peep.bool_start < 0 || e.peep.bool_start > e.peep.bool_end || e.peep.bool_end > n) {
+		return "bool-materialization span outside the code buffer"
+	}
+	if e.peep.dead_valid && (e.peep.dead_start < 0 || e.peep.dead_start > e.peep.dead_end || e.peep.dead_end > n) {
+		return "dead-write span outside the code buffer"
+	}
+	return ""
+}
+
+// peep_verify panics on a broken invariant when e.dbg_peep is set. `site`
+// names the helper so a report points at the mutation that broke it.
+peep_verify :: proc(e: ^Emitter, site: string) {
+	if !e.dbg_peep {
+		return
+	}
+	if msg := peep_problem(e); msg != "" {
+		panic(fmt.aprintf("peep invariant (%s, code length %d): %s", site, len(e.code), msg))
+	}
+}
+
+// peep_invalidate_past drops every record whose span ends beyond `n`, the new
+// code length after a removal: the bytes it described are gone.
+@(private)
+peep_invalidate_past :: proc(e: ^Emitter, n: int) {
+	if e.peep.end > n {
+		e.peep.valid = false
+	}
+	if e.peep.addr_end > n {
+		e.peep.addr_valid = false
+	}
+	if e.peep.bool_end > n {
+		e.peep.bool_valid = false
+	}
+	if e.peep.dead_end > n {
+		e.peep.dead_valid = false
+	}
+}
+
+// peep_resize removes the bytes after `new_len` and keeps the bookkeeping
+// consistent with the new length. Every peephole-driven removal goes through
+// it instead of a bare resize: a bare resize leaves records pointing past the
+// end, and the next emission that happens to regrow the buffer to a stale
+// record's end makes the record fire again over unrelated bytes.
+peep_resize :: proc(e: ^Emitter, new_len: int) {
+	assert(new_len >= 0 && new_len <= len(e.code), "peep: a peephole removal never grows the code buffer")
+	resize(&e.code, new_len)
+	peep_invalidate_past(e, new_len)
+	peep_verify(e, "peep_resize")
+}
+
 // peep_addr_record notes `lea reg, [base + disp]` as the last instruction, so
 // the next memory access through `reg` can address [base + disp] directly.
 @(private)
@@ -285,6 +375,7 @@ peep_addr_record :: proc(e: ^Emitter, reg, base: Reg, disp: i32, start: int) {
 	e.peep.addr_disp = disp
 	e.peep.addr_start = start
 	e.peep.addr_end = len(e.code)
+	peep_verify(e, "peep_addr_record")
 }
 
 // peep_addr_fold rewrites a load operand [reg] into [base + disp] when the
@@ -295,8 +386,7 @@ peep_addr_record :: proc(e: ^Emitter, reg, base: Reg, disp: i32, start: int) {
 @(private)
 peep_addr_fold :: proc(e: ^Emitter, base: Reg, disp: i32, dst: Reg) -> (Reg, i32) {
 	if e.peep.enabled && e.peep.addr_valid && e.peep.addr_end == len(e.code) && disp == 0 && base == e.peep.addr_reg && dst == e.peep.addr_reg {
-		assert(e.peep.addr_start <= len(e.code), "addr fold: stale address record")
-		resize(&e.code, e.peep.addr_start)
+		peep_resize(e, e.peep.addr_start)
 		e.peep.dbg_folds += 1
 		e.peep.addr_valid = false
 		return e.peep.addr_base, e.peep.addr_disp
@@ -340,6 +430,7 @@ peep_after_load :: proc(e: ^Emitter, dst, base: Reg, disp: i32, wide: bool, star
 		e.peep.reg = dst
 		e.peep.bits = u8(32) if !wide else u8(64)
 		e.peep.end = len(e.code)
+		peep_verify(e, "peep_after_load")
 		return
 	}
 	// A load through another base cannot change a frame slot, but it does
@@ -349,6 +440,7 @@ peep_after_load :: proc(e: ^Emitter, dst, base: Reg, disp: i32, wide: bool, star
 	} else {
 		e.peep.end = len(e.code)
 	}
+	peep_verify(e, "peep_after_load")
 }
 
 // peep_store_fuse reports whether a store of `src` into a frame slot writes
@@ -369,11 +461,13 @@ peep_after_store :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg, wide: bool
 		e.peep.reg = src
 		e.peep.bits = u8(32) if !wide else u8(64)
 		e.peep.end = len(e.code)
+		peep_verify(e, "peep_after_store")
 		return
 	}
 	// A store through another base may alias any frame slot (a pointer to
 	// one can be in the base register): end the chain.
 	e.peep.valid = false
+	peep_verify(e, "peep_after_store")
 }
 
 // peep_after_reg_write updates the record after a mov between registers.
@@ -384,6 +478,7 @@ peep_after_reg_write :: proc(e: ^Emitter, dst: Reg, start: int) {
 	} else {
 		e.peep.end = len(e.code)
 	}
+	peep_verify(e, "peep_after_reg_write")
 }
 
 // --- Block-scoped value cache ----------------------------------------------
@@ -434,8 +529,7 @@ peep_dead_before :: proc(e: ^Emitter, reg: Reg, start: int) -> int {
 		return start
 	}
 	if e.peep.dead_valid && e.peep.dead_end == start && e.peep.dead_reg == reg {
-		assert(e.peep.dead_start <= start, "dead drop: stale dead record")
-		resize(&e.code, e.peep.dead_start)
+		peep_resize(e, e.peep.dead_start)
 		e.peep.dead_valid = false
 		e.peep.valid = false
 		e.peep.addr_valid = false
@@ -455,6 +549,7 @@ peep_dead_record :: proc(e: ^Emitter, reg: Reg, start: int) {
 	e.peep.dead_start = start
 	e.peep.dead_end = len(e.code)
 	e.peep.dead_reg = reg
+	peep_verify(e, "peep_dead_record")
 }
 
 // peep_find returns the index of `slot`'s entry, or -1.
@@ -1166,6 +1261,7 @@ emit_bool_from_flags :: proc(e: ^Emitter, cond: Condition) {
 	code_u8(&e.code, 0x0F); code_u8(&e.code, 0x90 + u8(cond)); code_u8(&e.code, 0xC0) // setcc al
 	code_u8(&e.code, 0x0F); code_u8(&e.code, 0xB6); code_u8(&e.code, 0xC0)            // movzx eax, al
 	e.peep.bool_end = len(e.code)
+	peep_verify(e, "emit_bool_from_flags")
 }
 
 // Materialize the condition flags into r11, zero-extended to 64 bits. Used
