@@ -70,7 +70,10 @@ is_alias_name :: proc(t: ^Table, id: ID, name: string) -> bool {
 		return false
 	}
 	#partial switch info.kind {
-	case .Struct, .Union:
+	case .Struct, .Union, .Procedure:
+		// Named structs, unions and procedure types are nominal in the
+		// reference compiler (typeid_of(P) is not typeid_of(proc(...))); the
+		// remaining kinds are aliases (typeid_of(MyInt) == typeid_of(i32)).
 		return false
 	}
 	return true

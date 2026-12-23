@@ -27659,12 +27659,18 @@ ti_is_named_aggregate :: proc(tt: ^types.Table, tid: types.ID) -> bool {
 	if types.is_distinct(tt, tid) {
 		return false
 	}
-	is_aggregate := types.kind_of(tt, tid) == .Struct || types.kind_of(tt, tid) == .Union || types.is_enum(tt, tid)
-	if !is_aggregate {
+	kind := types.kind_of(tt, tid)
+	is_aggregate := kind == .Struct || kind == .Union || types.is_enum(tt, tid)
+	is_proc := kind == .Procedure
+	if !is_aggregate && !is_proc {
 		return false
 	}
 	nm := ti_display_type_name(types.name_of(tt, tid))
 	if len(nm) >= 5 && nm[:5] == "anon_" {
+		return false
+	}
+	if is_proc && nm == "proc" {
+		// The anonymous procedure type itself stays unwrapped.
 		return false
 	}
 	return len(nm) > 0

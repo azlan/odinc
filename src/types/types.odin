@@ -1495,6 +1495,12 @@ is_proc_type :: proc(t: ^Table, id: ID) -> bool #no_bounds_check {
 
 add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool, is_contextless: bool = false, variadic_elem: ID = INVALID, variadic_index: int = -1, param_names: []string = nil, defaults: []^ast.Expr = nil, is_never: bool = false) -> ID {
 	for i in t.proc_infos {
+		// A named procedure type (P :: proc(...)) is its own nominal type in
+		// the reference compiler: interning the anonymous signature must not
+		// resolve to it, or type identity would depend on declaration order.
+		if t.infos[i].owns_name {
+			continue
+		}
 		pd := &t.proc_types[t.infos[i].proc_index]
 		if pd.is_never != is_never || pd.is_variadic != is_variadic || pd.is_contextless != is_contextless || pd.variadic_elem != variadic_elem || pd.variadic_index != variadic_index || len(pd.params) != len(params) || len(pd.returns) != len(returns) {
 			continue

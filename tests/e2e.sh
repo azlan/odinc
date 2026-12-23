@@ -9142,6 +9142,46 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Named procedure types are nominal in the reference compiler: a value of
+# P must not assert as Q or as the anonymous signature, and the anonymous
+# signature must not intern to a named type (declaration order independent).
+build_and_run named_proc_identity 42 'package main
+import "core:reflect"
+P :: proc(x: u8)
+Q :: proc(x: u8)
+S :: struct { cb: proc(x: u8) }
+main :: proc() -> int {
+	if typeid_of(P) == typeid_of(Q) { return 1 }
+	if typeid_of(P) == typeid_of(proc(x: u8)) { return 2 }
+	if typeid_of(Q) == typeid_of(proc(x: u8)) { return 3 }
+	f: P = proc(x: u8) {}
+	a: any = f
+	if _, ok := a.(proc(x: u8)); ok { return 4 }
+	if _, ok := a.(Q); ok { return 5 }
+	if _, ok := a.(P); !ok { return 6 }
+	ti := type_info_of(P)
+	if ti.id != typeid_of(P) { return 7 }
+	if reflect.type_kind(P) != .Named { return 8 }
+	sf := reflect.struct_field_at(S, 0)
+	if sf.type.id == typeid_of(P) { return 9 }
+	if sf.type.id != typeid_of(proc(x: u8)) { return 10 }
+	return 42
+}'
+
+build_and_run_ssa named_proc_identity_ssa 42 'package main
+P :: proc(x: u8)
+Q :: proc(x: u8)
+main :: proc() -> int {
+	if typeid_of(P) == typeid_of(Q) { return 1 }
+	if typeid_of(P) == typeid_of(proc(x: u8)) { return 2 }
+	f: P = proc(x: u8) {}
+	a: any = f
+	if _, ok := a.(proc(x: u8)); ok { return 4 }
+	if _, ok := a.(Q); ok { return 5 }
+	if _, ok := a.(P); !ok { return 6 }
+	return 42
+}'
+
 build_and_run union_basics 42 'package main
 U :: union { int, string }
 P :: struct { x: int }
