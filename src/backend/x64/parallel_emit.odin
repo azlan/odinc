@@ -386,11 +386,7 @@ par_emit_range :: proc(user: rawptr, worker: int, lo: int, hi: int) {
 		s.m.e.arena_top = 0
 		s.m.e.arena_pins = {}
 		s.m.e.dbg_count = false
-		infos0 := len(s.prog.types.infos)
 		pstart, pend := emit_one_proc(&s.m, s.offsets, i)
-		if len(s.prog.types.infos) != infos0 {
-			fmt.eprintfln("[shard] proc %s grew the type table %d -> %d (main %d)", m.program.procs[i].name, infos0, len(s.prog.types.infos), len(m.program.types.infos))
-		}
 		lens1 := emit_lens(&s.m)
 		if shard_accept(s, m) {
 			// Symbol names were built in this worker's arena, which is gone
