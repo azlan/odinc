@@ -5683,6 +5683,45 @@ const_eval_procedure_of :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, 
 	return Const_Value{type = pt}, true
 }
 
+// A scalar constant converts to a square matrix with the scalar on the
+// diagonal and zeros elsewhere (`matrix[2,2]f32(2)` is `{2,0,0,2}`), for both
+// the conversion-call form and the parenthesized cast form.
+@(private)
+const_matrix_from_scalar :: proc(env: ^Const_Env, target_type: types.ID, arg_val_in: Const_Value) -> (Const_Value, bool) {
+	arg_val := arg_val_in
+	if types.kind_of(env.tt, arg_val.type) == .Bool {
+		arg_val.int_value = 1 if arg_val.bool_value else 0
+		arg_val.type = types.INT
+	}
+	if !types.is_integer(env.tt, arg_val.type) && !types.is_float(env.tt, arg_val.type) {
+		return {}, false
+	}
+	minfo_mx := types.info_of(env.tt, strip_distinct_id(env.tt, target_type))
+	if minfo_mx.mat_rows != minfo_mx.mat_cols || minfo_mx.mat_rows == 0 {
+		return {}, false
+	}
+	buf_mx := make([]u8, types.size_of(env.tt, target_type))
+	esize_mx := types.size_of(env.tt, minfo_mx.elem)
+	for r_mx in 0 ..< minfo_mx.mat_rows {
+		ev_mx := Const_Value{type = minfo_mx.elem}
+		if types.is_float(env.tt, minfo_mx.elem) {
+			if types.is_integer(env.tt, arg_val.type) {
+				ev_mx.float_value = f64(arg_val.int_value) if types.is_unsigned_integer(env.tt, arg_val.type) else f64(i64(arg_val.int_value))
+			} else {
+				ev_mx.float_value = arg_val.float_value
+			}
+		} else {
+			ev_mx.int_value = arg_val.int_value
+		}
+		off_mx := r_mx * (minfo_mx.mat_rows + 1) * esize_mx
+		if !write_const_value_bytes(env.tt, buf_mx, off_mx, ev_mx, esize_mx) {
+			delete(buf_mx)
+			return {}, false
+		}
+	}
+	return Const_Value{type = target_type, bytes = buf_mx}, true
+}
+
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) #no_bounds_check {
 	const_eval_depth += 1
 	defer {
@@ -7513,32 +7552,12 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			}
 			target_kind := types.kind_of(env.tt, target_type)
 			if types.kind_of(env.tt, strip_distinct_id(env.tt, target_type)) == .Matrix {
-				minfo_mx := types.info_of(env.tt, strip_distinct_id(env.tt, target_type))
+				if cv_mx, ok_mx := const_matrix_from_scalar(env, target_type, arg_val); ok_mx {
+					return cv_mx, true
+				}
 				if !types.is_integer(env.tt, arg_val.type) && !types.is_float(env.tt, arg_val.type) && arg_val.type != types.BOOL {
 					diag.add(env.diags, e.pos, "'%s' conversion requires a scalar argument, got %s", e.name, type_name(env.tt, arg_val.type))
 					return {}, false
-				}
-				if minfo_mx.mat_rows == minfo_mx.mat_cols && minfo_mx.mat_rows > 0 {
-					buf_mx := make([]u8, types.size_of(env.tt, target_type))
-					esize_mx := types.size_of(env.tt, minfo_mx.elem)
-					for r_mx in 0 ..< minfo_mx.mat_rows {
-						ev_mx := Const_Value{type = minfo_mx.elem}
-						if types.is_float(env.tt, minfo_mx.elem) {
-							if types.is_integer(env.tt, arg_val.type) {
-								ev_mx.float_value = f64(arg_val.int_value) if types.is_unsigned_integer(env.tt, arg_val.type) else f64(i64(arg_val.int_value))
-							} else {
-								ev_mx.float_value = arg_val.float_value
-							}
-						} else {
-							ev_mx.int_value = arg_val.int_value
-						}
-						off_mx := r_mx * (minfo_mx.mat_rows + 1) * esize_mx
-						if !write_const_value_bytes(env.tt, buf_mx, off_mx, ev_mx, esize_mx) {
-							delete(buf_mx)
-							return {}, false
-						}
-					}
-					return Const_Value{type = target_type, bytes = buf_mx}, true
 				}
 			}
 			if (target_kind == .Pointer || target_kind == .Multi_Pointer || target_kind == .Rawptr) && types.is_integer(env.tt, arg_val.type) {
@@ -8584,6 +8603,11 @@ diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
 				dst := make([]u8, types.size_of(env.tt, target))
 				transpose_soa_aos(env.tt, dst, src_bytes, soa_id, arr_id, ak == .Soa)
 				return Const_Value{type = target, bytes = dst}, true
+			}
+		}
+		if tk == .Matrix {
+			if cv_mx, ok_mx := const_matrix_from_scalar(env, target, operand); ok_mx {
+				return cv_mx, true
 			}
 		}
 		diag.add(env.diags, e.pos, "cannot cast constant of type %s to %s", type_name(env.tt, operand.type), type_name(env.tt, target))
