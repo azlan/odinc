@@ -9654,6 +9654,62 @@ main :: proc() -> int {
 build_and_run pair_narrow_operand 42 "$PAIR_NARROW_OPERAND"
 build_and_run_ssa pair_narrow_operand 42 "$PAIR_NARROW_OPERAND"
 
+# Compound assignment reads the old value AFTER the right side runs (the
+# reference does the same): a call that aliases the target must be visible to
+# the read-modify-write. Both backends used to load the old value first, so the
+# call's update was overwritten by old + rhs.
+COMPOUND_ASSIGN_RHS_ORDER='package main
+
+S :: struct {
+	a: u64,
+	q: u128,
+	bs: bit_set[0..<8; u16],
+}
+
+bump :: proc(p: ^u64) -> u64 {
+	p^ += 5
+	return 7
+}
+
+bump_q :: proc(p: ^u128) -> u128 {
+	p^ += 5
+	return 7
+}
+
+bump_bs :: proc(p: ^bit_set[0..<8; u16]) -> bit_set[0..<8; u16] {
+	p^ |= {1}
+	return {2}
+}
+
+main :: proc() -> int {
+	x: u64 = 1
+	x += bump(&x) or_else 100
+	if x != 13 { return 1 }
+	s: S
+	s.a = 1
+	s.a += bump(&s.a) or_else 100
+	if s.a != 13 { return 2 }
+	s.q = 1
+	s.q += bump_q(&s.q)
+	if s.q != 13 { return 3 }
+	s.bs = {0}
+	s.bs += bump_bs(&s.bs)
+	if transmute(u16)(s.bs) != 7 { return 4 }
+	arr := [4]u64{1, 2, 3, 4}
+	i := 0
+	arr[i] += bump_arr(&arr, &i)
+	if arr[0] != 102 || i != 2 { return 5 }
+	return 42
+}
+
+bump_arr :: proc(p: ^[4]u64, i: ^int) -> u64 {
+	p[0] = 100
+	i^ = 2
+	return 2
+}'
+build_and_run compound_assign_rhs_order 42 "$COMPOUND_ASSIGN_RHS_ORDER"
+build_and_run_ssa compound_assign_rhs_order 42 "$COMPOUND_ASSIGN_RHS_ORDER"
+
 # Storing a 128-bit member into a union: the union conversion zero-filled its
 # temp with RDX, which holds the high word of the pair, so the high word was
 # lost before the store (assertion, comma-ok and type switch all read it back).

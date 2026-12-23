@@ -19139,14 +19139,14 @@ emit_bit_field_assign :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	if stmt.assign_op == .Set {
 		emit_expr(p, stmt.expr)
 	} else {
-		// old = masked read; rax = old, rcx = rhs, like the generic path.
-		old_off := alloc_temp(p, 8)
+		// Right side first, then the masked read (the extract uses RCX,
+		// so the right operand waits in a temp).
+		rhs_off := alloc_temp(p, 8)
+		emit_expr(p, stmt.expr)
+		mov_m64_r64(e, .RBP, -i32(rhs_off), .RAX)
 		mov_r64_m64(e, .RAX, .RBP, -i32(addr_off))
 		emit_bit_field_extract(p, lhs)
-		mov_m64_r64(e, .RBP, -i32(old_off), .RAX)
-		emit_expr(p, stmt.expr)
-		mov_r64_r64(e, .RCX, .RAX)
-		mov_r64_m64(e, .RAX, .RBP, -i32(old_off))
+		mov_r64_m64(e, .RCX, .RBP, -i32(rhs_off))
 		emit_compound_op(p, stmt.assign_op, types.kind_of(&p.m.program.types, lhs.type))
 	}
 	emit_bit_field_store(p, lhs, addr_off)
@@ -24695,14 +24695,14 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			if stmt.assign_op == .Set {
 				emit_expr(p, stmt.expr)
 			} else {
-				emit_load_int_from_mem(e, .F16, .RAX, 0)
-				emit_f16_to_f32_bits_rax(p)
-				push_rax(p)
 				emit_expr(p, stmt.expr)
 				emit_f16_to_f32_bits_rax(p)
-				mov_r64_r64(e, .R9, .RAX)
-				pop_reg(p, .RAX)
+				push_rax(p)
+				mov_r64_m64(e, .RAX, .RBP, -i32(assign_f16_off))
+				emit_load_int_from_mem(e, .F16, .RAX, 0)
+				emit_f16_to_f32_bits_rax(p)
 				movd_xmm_r32(e, .XMM0, .RAX)
+				pop_reg(p, .R9)
 				movd_xmm_r32(e, .XMM1, .R9)
 				op := checked.Binary_Op.Add
 				#partial switch stmt.assign_op {
@@ -24816,13 +24816,11 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				mov_r64_m64(e, .RCX, .RBP, -i32(assign_f_off))
 			} else {
 				mov_m64_r64(e, .RBP, -i32(assign_f_off), .RAX)
-				emit_load_typed_float(p, stmt.lhs.type, .RAX, 0)
-				old_bits_f := alloc_temp(p, 8)
-				emit_float_bits_to_rax(e, lhs_kind)
-				mov_m64_r64(e, .RBP, -i32(old_bits_f), .RAX)
 				emit_expr(p, stmt.expr)
 				emit_float_bits_to_rcx(e, lhs_kind)
-				mov_r64_m64(e, .RAX, .RBP, -i32(old_bits_f))
+				mov_r64_m64(e, .RAX, .RBP, -i32(assign_f_off))
+				emit_load_typed_float(p, stmt.lhs.type, .RAX, 0)
+				emit_float_bits_to_rax(e, lhs_kind)
 				emit_load_float_pair_from_bits(e, lhs_kind)
 				emit_float_assign_op(e, stmt.assign_op, lhs_kind)
 				mov_r64_m64(e, .RCX, .RBP, -i32(assign_f_off))
@@ -24835,10 +24833,8 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			if stmt.assign_op == .Set {
 				emit_expr(p, stmt.expr)
 			} else {
-				emit_load_at_rax(p, stmt.lhs.type)
-				old_off := alloc_temp(p, 16)
-				mov_m64_r64(e, .RBP, -i32(old_off), .RAX)
-				mov_m64_r64(e, .RBP, -i32(old_off) + 8, .RDX)
+				// Right side first, then the old pair is read (the address
+				// is saved, so the RHS may clobber registers freely).
 				emit_expr(p, stmt.expr)
 				rhs_off := alloc_temp(p, 16)
 				mov_m64_r64(e, .RBP, -i32(rhs_off), .RAX)
@@ -24849,6 +24845,11 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					xor_r32_r32(e, .RDX, .RDX)
 					mov_m64_r64(e, .RBP, -i32(rhs_off) + 8, .RDX)
 				}
+				mov_r64_m64(e, .RAX, .RBP, -i32(assign_128_off))
+				emit_load_at_rax(p, stmt.lhs.type)
+				old_off := alloc_temp(p, 16)
+				mov_m64_r64(e, .RBP, -i32(old_off), .RAX)
+				mov_m64_r64(e, .RBP, -i32(old_off) + 8, .RDX)
 				lhs_kind_128 := types.kind_of(&p.m.program.types, stmt.lhs.type)
 				emit_int128_compound_op(p, stmt.assign_op, lhs_kind_128 == .I128, old_off, rhs_off)
 			}
@@ -24970,12 +24971,14 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				_ = emit_simple_operand_to_reg(p, stmt.expr, .RCX)
 				emit_load_value_from_rbp(p, stmt.lhs.type, dst_c)
 			} else {
-				old_c := alloc_temp(p, 8)
-				emit_load_value_from_rbp(p, stmt.lhs.type, dst_c)
-				mov_m64_r64(e, .RBP, -i32(old_c), .RAX)
+				// The right side runs before the old value is read: the
+				// reference does the same, so a call that aliases the slot
+				// is visible to the read (docs/stmt_diff.md).
+				rhs_c := alloc_temp(p, 8)
 				emit_expr(p, stmt.expr)
-				mov_r64_r64(e, .RCX, .RAX)
-				mov_r64_m64(e, .RAX, .RBP, -i32(old_c))
+				mov_m64_r64(e, .RBP, -i32(rhs_c), .RAX)
+				emit_load_value_from_rbp(p, stmt.lhs.type, dst_c)
+				mov_r64_m64(e, .RCX, .RBP, -i32(rhs_c))
 			}
 			emit_compound_op(p, stmt.assign_op, lhs_kind_c)
 			emit_store_int_result_to_mem(p, stmt.lhs.type, .RBP, dst_c)
@@ -25112,17 +25115,16 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			if stmt.assign_op == .Set {
 				emit_expr(p, stmt.expr)
 			} else if lhs_kind_w == .Bit_Set && bitset_is_pair(&p.m.program.types, stmt.lhs.type) {
-				// Two-word set: keep both limbs of the old value and of the
-				// right operand, then combine limb by limb.
-				assign_old_off := alloc_temp(p, 16)
-				emit_load_at_rax(p, stmt.lhs.type)
-				mov_m64_r64(e, .RBP, -i32(assign_old_off), .RAX)
-				mov_m64_r64(e, .RBP, -i32(assign_old_off) + 8, .RDX)
+				// Two-word set: evaluate the right operand first, then
+				// keep both limbs of the old value and combine limb by limb.
+				assign_rhs_off := alloc_temp(p, 16)
 				emit_expr(p, stmt.expr)
-				mov_r64_r64(e, .RCX, .RAX)
-				mov_r64_r64(e, .R8, .RDX)
-				mov_r64_m64(e, .RAX, .RBP, -i32(assign_old_off))
-				mov_r64_m64(e, .RDX, .RBP, -i32(assign_old_off) + 8)
+				mov_m64_r64(e, .RBP, -i32(assign_rhs_off), .RAX)
+				mov_m64_r64(e, .RBP, -i32(assign_rhs_off) + 8, .RDX)
+				mov_r64_m64(e, .RAX, .RBP, -i32(assign_s_off))
+				emit_load_at_rax(p, stmt.lhs.type)
+				mov_r64_m64(e, .RCX, .RBP, -i32(assign_rhs_off))
+				mov_r64_m64(e, .R8, .RBP, -i32(assign_rhs_off) + 8)
 				for half in 0 ..< 2 {
 					lo := half == 0 ? Reg.RAX : Reg.RDX
 					rhs_r := half == 0 ? Reg.RCX : Reg.R8
@@ -25140,13 +25142,15 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				}
 				emit_mask_bits(p, stmt.lhs.type)
 			} else {
-				// Load old value from the saved address.
-				assign_old_off := alloc_temp(p, 8)
-				emit_load_at_rax(p, stmt.lhs.type)
-				mov_m64_r64(e, .RBP, -i32(assign_old_off), .RAX)
+				// The right side runs before the old value is read (the
+				// reference does the same, so an aliasing call is seen);
+				// the target address is already saved and cannot move.
+				assign_rhs_off := alloc_temp(p, 8)
 				emit_expr(p, stmt.expr)
-				mov_r64_r64(e, .RCX, .RAX)
-				mov_r64_m64(e, .RAX, .RBP, -i32(assign_old_off)) // old value
+				mov_m64_r64(e, .RBP, -i32(assign_rhs_off), .RAX)
+				mov_r64_m64(e, .RAX, .RBP, -i32(assign_s_off))
+				emit_load_at_rax(p, stmt.lhs.type)
+				mov_r64_m64(e, .RCX, .RBP, -i32(assign_rhs_off))
 				lhs_kind := types.kind_of(&p.m.program.types, stmt.lhs.type)
 				emit_compound_op(p, stmt.assign_op, lhs_kind)
 				if lhs_kind == .Bit_Set {

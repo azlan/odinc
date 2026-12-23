@@ -1675,11 +1675,11 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				}
 				lower_bit_field_insert_at(l, stmt.lhs, addr, storage, v)
 			} else {
-				old := lower_bit_field_read_at(l, stmt.lhs, addr, storage)
+				rhs := lower_expr(l, stmt.expr)
 				if l.failed {
 					return
 				}
-				rhs := lower_expr(l, stmt.expr)
+				old := lower_bit_field_read_at(l, stmt.lhs, addr, storage)
 				if l.failed {
 					return
 				}
@@ -1858,11 +1858,14 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			switch_block(&l.b, done_bb)
 			l.terminated = false
 		} else {
-			old := load(&l.b, addr, stmt.lhs.type)
+			// The right side is evaluated before the old value is read:
+			// the reference does the same, so a call that aliases the
+			// target is visible to the read (docs/stmt_diff.md).
 			rhs := lower_expr(l, stmt.expr)
 			if l.failed {
 				return
 			}
+			old := load(&l.b, addr, stmt.lhs.type)
 			res := lower_compound(l, stmt.assign_op, stmt.lhs.type, old, rhs)
 			if l.failed {
 				return
