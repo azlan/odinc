@@ -5859,6 +5859,18 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				}
 			}
 		}
+		if len(env.tt.string_subst_names) > 0 {
+			// String polymorphic parameters are compile-time constants too:
+			// `when s == "a"` inside `proc($s: string)`.
+			if sv_ce, sv_ce_ok := types.lookup_string_subst(env.tt, e.name); sv_ce_ok {
+				return Const_Value{type = types.STRING, string_bytes = transmute([]u8)sv_ce}, true
+			}
+		}
+		if env.tt.string_consts != nil {
+			if sv2_ce, sv2_ce_ok := env.tt.string_consts[e.name]; sv2_ce_ok {
+				return Const_Value{type = types.STRING, string_bytes = transmute([]u8)sv2_ce}, true
+			}
+		}
 		if sid_ce, sid_ce_ok := types.lookup_subst(env.tt, e.name); sid_ce_ok {
 			return Const_Value{type = types.TYPEID, int_value = u64(sid_ce)}, true
 		}
@@ -14186,8 +14198,19 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		pd_uri := types.proc_data(&c.program.types, at_base)
 		for prm_uri, pi_uri in te.proc_params {
 			if pi_uri >= len(pd_uri.params) { break }
+			// A variadic parameter in the constraint matches only a variadic
+			// parameter of the argument procedure, and `..$A` binds the
+			// ELEMENT type: the checked parameter type is the slice.
+			tgt_variadic := pd_uri.is_variadic && pi_uri == pd_uri.variadic_index
+			if prm_uri.variadic != tgt_variadic {
+				return false
+			}
 			if prm_uri.type_expr != nil {
-				if !infer_poly_from_type(c, tmpl, prm_uri.type_expr, pd_uri.params[pi_uri], bounds, int_bounds, string_bounds) {
+				tgt_uri := pd_uri.params[pi_uri]
+				if tgt_variadic {
+					tgt_uri = pd_uri.variadic_elem
+				}
+				if !infer_poly_from_type(c, tmpl, prm_uri.type_expr, tgt_uri, bounds, int_bounds, string_bounds) {
 					return false
 				}
 			}

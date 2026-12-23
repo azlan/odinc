@@ -13216,6 +13216,32 @@ main :: proc() -> int {
 	return 42
 }'
 
+# `when` on a string polymorphic parameter: the specialization's string
+# constant is a compile-time constant like an int or enum one.
+build_and_run poly_when_string_const 42 'package main
+f :: proc($s: string) -> int {
+	when s == "a" { return 1 } else { return 2 }
+}
+main :: proc() -> int {
+	if f("a") != 1 { return 1 }
+	if f("b") != 2 { return 2 }
+	return 42
+}'
+
+# A variadic parameter in a proc-type constraint binds the ELEMENT type:
+# `..$A` against `proc(xs: ..int)` is A=int, not A=[]int.
+build_and_run poly_proc_constraint_variadic_elem 42 'package main
+one :: proc(p: $P/proc(..$A)) -> typeid { return A }
+two :: proc(p: $P/proc($A, ..$B)) -> (typeid, typeid) { return A, B }
+f1 :: proc(xs: ..int) {}
+f2 :: proc(x: int, ys: ..f32) {}
+main :: proc() -> int {
+	if one(f1) != int { return 1 }
+	a, b := two(f2)
+	if a != int || b != f32 { return 2 }
+	return 42
+}'
+
 build_and_run poly_untyped_literal_elem 42 'package main
 elem :: proc(a: [3]$T) -> typeid { return T }
 cnt  :: proc(a: [$N]int) -> int { return N }
