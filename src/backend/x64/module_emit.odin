@@ -13261,48 +13261,6 @@ emit_quaternion_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 		quat_part_store(p, .RBP, -i32(bt[logical]), elem_kind)
 	}
-	if op == .Quo {
-		norm_t := alloc_temp(p, 8)
-		xor_r32_r32(e, .RAX, .RAX)
-		movd_xmm_r32(e, .XMM0, .RAX)
-		quat_part_store(p, .RBP, -i32(norm_t), elem_kind)
-		for logical in 0 ..< 4 {
-			quat_part_load(p, .RBP, -i32(bt[logical]), elem_kind)
-			quat_move_xmm0_to(e, .XMM1)
-			quat_part_load(p, .RBP, -i32(bt[logical]), elem_kind)
-			if is64 { mulsd_xmm_xmm(e, .XMM0, .XMM1) } else { mulss_xmm_xmm(e, .XMM0, .XMM1) }
-			quat_move_xmm0_to(e, .XMM2)
-			quat_part_load(p, .RBP, -i32(norm_t), elem_kind)
-			quat_move_xmm0_to(e, .XMM1)
-			if is64 { addsd_xmm_xmm(e, .XMM1, .XMM2) } else { addss_xmm_xmm(e, .XMM1, .XMM2) }
-			movq_r64_xmm(e, .RAX, .XMM1)
-			movq_xmm_r64(e, .XMM0, .RAX)
-			quat_part_store(p, .RBP, -i32(norm_t), elem_kind)
-		}
-		for logical in 0 ..< 4 {
-			quat_part_load(p, .RBP, -i32(bt[logical]), elem_kind)
-			if logical > 0 {
-				if is64 {
-					movq_r64_xmm(e, .RAX, .XMM0)
-					mov_r64_imm64(e, .RCX, 0x8000000000000000)
-					xor_r64_r64(e, .RAX, .RCX)
-					movq_xmm_r64(e, .XMM0, .RAX)
-				} else {
-					movd_r32_xmm(e, .RAX, .XMM0)
-					mov_r32_imm32(e, .RCX, 0x80000000)
-					xor_r64_r64(e, .RAX, .RCX)
-					movd_xmm_r32(e, .XMM0, .RAX)
-				}
-			}
-			quat_move_xmm0_to(e, .XMM1)
-			quat_part_load(p, .RBP, -i32(norm_t), elem_kind)
-			if is64 { divsd_xmm_xmm(e, .XMM1, .XMM0) } else { divss_xmm_xmm(e, .XMM1, .XMM0) }
-			movq_r64_xmm(e, .RAX, .XMM1)
-			movq_xmm_r64(e, .XMM0, .RAX)
-			quat_part_store(p, .RBP, -i32(bt[logical]), elem_kind)
-		}
-		op = .Mul
-	}
 	if op == .Add || op == .Sub {
 		for logical in 0 ..< 4 {
 			quat_part_load(p, .RBP, -i32(at[logical]), elem_kind)
@@ -13321,42 +13279,104 @@ emit_quaternion_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 		return
 	}
+	// Arithmetic happens in the element's own width, or in f32 for f16
+	// quaternions: the reference runtime widens half components to f32 and
+	// narrows only the final result parts.
+	is64w := elem_kind == .F64
+	wsize := 8 if is64w else 4
+	wq: [4]int
+	wr: [4]int
+	for wi in 0 ..< 4 {
+		wq[wi] = alloc_temp(p, wsize)
+		wr[wi] = alloc_temp(p, wsize)
+		quat_part_load(p, .RBP, -i32(at[wi]), elem_kind)
+		emit_store_complex_part(e, is64w, .RBP, -i32(wq[wi]), .XMM0)
+		quat_part_load(p, .RBP, -i32(bt[wi]), elem_kind)
+		emit_store_complex_part(e, is64w, .RBP, -i32(wr[wi]), .XMM0)
+	}
+	invmag2_t := alloc_temp(p, wsize)
+	if op == .Quo {
+		// quo_quaternionN of base:runtime:
+		//   invmag2 := 1/(r0*r0 + r1*r1 + r2*r2 + r3*r3)
+		//   t0 := (r0*q0 + r1*q1 + r2*q2 + r3*q3) * invmag2
+		//   t1 := (r0*q1 - r1*q0 + r2*q3 - r3*q2) * invmag2
+		//   t2 := (r0*q2 - r1*q3 - r2*q0 + r3*q1) * invmag2
+		//   t3 := (r0*q3 + r1*q2 - r2*q1 - r3*q0) * invmag2
+		norm_t := alloc_temp(p, wsize)
+		emit_zero_bytes_at_rbp(p, -i32(norm_t), wsize)
+		for j in 0 ..< 4 {
+			emit_load_complex_part(e, is64w, .XMM0, .RBP, -i32(wr[j]))
+			emit_load_complex_part(e, is64w, .XMM1, .RBP, -i32(wr[j]))
+			if is64w { mulsd_xmm_xmm(e, .XMM0, .XMM1) } else { mulss_xmm_xmm(e, .XMM0, .XMM1) }
+			emit_load_complex_part(e, is64w, .XMM1, .RBP, -i32(norm_t))
+			if is64w { addsd_xmm_xmm(e, .XMM1, .XMM0) } else { addss_xmm_xmm(e, .XMM1, .XMM0) }
+			emit_store_complex_part(e, is64w, .RBP, -i32(norm_t), .XMM1)
+		}
+		emit_load_complex_part(e, is64w, .XMM0, .RBP, -i32(norm_t))
+		if is64w {
+			mov_r64_imm64(e, .RAX, 0x3ff0000000000000)
+			movq_xmm_r64(e, .XMM1, .RAX)
+			divsd_xmm_xmm(e, .XMM1, .XMM0)
+		} else {
+			mov_r32_imm32(e, .RAX, 0x3f800000)
+			movd_xmm_r32(e, .XMM1, .RAX)
+			divss_xmm_xmm(e, .XMM1, .XMM0)
+		}
+		emit_store_complex_part(e, is64w, .RBP, -i32(invmag2_t), .XMM1)
+	}
+	// The reference runtime evaluates each result part as
+	//   t := r0*qA ± r1*qB ± r2*qC ± r3*qD
+	// starting from the first product, left to right (r is the right
+	// operand, q the left, index 0 = real).
 	terms_w := [4][2]int{{0, 0}, {1, 1}, {2, 2}, {3, 3}}
 	signs_w := [4]int{1, -1, -1, -1}
 	terms_x := [4][2]int{{0, 1}, {1, 0}, {2, 3}, {3, 2}}
-	signs_x := [4]int{1, 1, 1, -1}
+	signs_x := [4]int{1, 1, -1, 1}
 	terms_y := [4][2]int{{0, 2}, {1, 3}, {2, 0}, {3, 1}}
-	signs_y := [4]int{1, -1, 1, 1}
+	signs_y := [4]int{1, 1, 1, -1}
 	terms_z := [4][2]int{{0, 3}, {1, 2}, {2, 1}, {3, 0}}
-	signs_z := [4]int{1, 1, -1, 1}
+	signs_z := [4]int{1, -1, 1, 1}
+	if op == .Quo {
+		signs_w = [4]int{1, 1, 1, 1}
+		signs_x = [4]int{1, -1, 1, -1}
+		signs_y = [4]int{1, -1, -1, 1}
+		signs_z = [4]int{1, 1, -1, -1}
+	}
+	acc_t := alloc_temp(p, wsize)
 	for logical in 0 ..< 4 {
 		terms: [4][2]int
 		signs: [4]int
 		if logical == 0 { terms = terms_w; signs = signs_w } else if logical == 1 { terms = terms_x; signs = signs_x } else if logical == 2 { terms = terms_y; signs = signs_y } else { terms = terms_z; signs = signs_z }
-		acc_t := alloc_temp(p, 8)
-		xor_r32_r32(e, .RAX, .RAX)
-		movd_xmm_r32(e, .XMM0, .RAX)
-		quat_part_store(p, .RBP, -i32(acc_t), elem_kind)
 		for ti in 0 ..< 4 {
-			quat_part_load(p, .RBP, -i32(at[terms[ti][0]]), elem_kind)
-			quat_move_xmm0_to(e, .XMM1)
-			quat_part_load(p, .RBP, -i32(bt[terms[ti][1]]), elem_kind)
-			if is64 { mulsd_xmm_xmm(e, .XMM1, .XMM0) } else { mulss_xmm_xmm(e, .XMM1, .XMM0) }
-			quat_move_xmm(e, .XMM1, .XMM2)
-			quat_part_load(p, .RBP, -i32(acc_t), elem_kind)
-			quat_move_xmm0_to(e, .XMM1)
-			if signs[ti] < 0 {
-				if is64 { subsd_xmm_xmm(e, .XMM1, .XMM2) } else { subss_xmm_xmm(e, .XMM1, .XMM2) }
-			} else {
-				if is64 { addsd_xmm_xmm(e, .XMM1, .XMM2) } else { addss_xmm_xmm(e, .XMM1, .XMM2) }
+			emit_load_complex_part(e, is64w, .XMM0, .RBP, -i32(wr[terms[ti][0]]))
+			emit_load_complex_part(e, is64w, .XMM1, .RBP, -i32(wq[terms[ti][1]]))
+			if is64w { mulsd_xmm_xmm(e, .XMM0, .XMM1) } else { mulss_xmm_xmm(e, .XMM0, .XMM1) }
+			if ti == 0 {
+				emit_store_complex_part(e, is64w, .RBP, -i32(acc_t), .XMM0)
+				continue
 			}
-			movq_r64_xmm(e, .RAX, .XMM1)
-			movq_xmm_r64(e, .XMM0, .RAX)
-			quat_part_store(p, .RBP, -i32(acc_t), elem_kind)
+			emit_load_complex_part(e, is64w, .XMM1, .RBP, -i32(acc_t))
+			if signs[ti] < 0 {
+				if is64w { subsd_xmm_xmm(e, .XMM1, .XMM0) } else { subss_xmm_xmm(e, .XMM1, .XMM0) }
+			} else {
+				if is64w { addsd_xmm_xmm(e, .XMM1, .XMM0) } else { addss_xmm_xmm(e, .XMM1, .XMM0) }
+			}
+			emit_store_complex_part(e, is64w, .RBP, -i32(acc_t), .XMM1)
 		}
-		quat_part_load(p, .RBP, -i32(acc_t), elem_kind)
-		mov_r64_m64(e, .R10, .RBP, -i32(dst_slot))
-		quat_part_store(p, .R10, i32(slot_of(logical) * comp_size), elem_kind)
+		emit_load_complex_part(e, is64w, .XMM0, .RBP, -i32(acc_t))
+		if op == .Quo {
+			emit_load_complex_part(e, is64w, .XMM1, .RBP, -i32(invmag2_t))
+			if is64w { mulsd_xmm_xmm(e, .XMM0, .XMM1) } else { mulss_xmm_xmm(e, .XMM0, .XMM1) }
+		}
+		if elem_kind == .F16 {
+			movd_r32_xmm(e, .RAX, .XMM0)
+			emit_f32_to_f16_bits_rax(p)
+			mov_r64_m64(e, .RCX, .RBP, -i32(dst_slot))
+			mov_m16_r64(e, .RCX, i32(slot_of(logical) * comp_size), .RAX)
+		} else {
+			mov_r64_m64(e, .RCX, .RBP, -i32(dst_slot))
+			emit_store_complex_part(e, is64, .RCX, i32(slot_of(logical) * comp_size), .XMM0)
+		}
 	}
 	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 }
@@ -22043,36 +22063,55 @@ case .Complex_Construct:
 					// norm of the four components (no scaling).
 					ek_q := types.kind_of(&p.m.program.types, types.elem_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.left.type)))
 					if ek_q == .F64 {
-						movsd_xmm_m64(e, .XMM0, .RAX, 0)
+						// The runtime sums real, imag, jmag, kmag in that
+						// order (w first, then the storage x, y, z).
+						movsd_xmm_m64(e, .XMM0, .RAX, 24)
 						mulsd_xmm_xmm(e, .XMM0, .XMM0)
-						for qoff in ([3]i32{8, 16, 24}) {
+						for qoff in ([3]i32{0, 8, 16}) {
 							movsd_xmm_m64(e, .XMM1, .RAX, qoff)
 							mulsd_xmm_xmm(e, .XMM1, .XMM1)
 							addsd_xmm_xmm(e, .XMM0, .XMM1)
 						}
 						sqrtsd_xmm_xmm(e, .XMM0, .XMM0)
 					} else if ek_q == .F32 {
-						movss_xmm_m32(e, .XMM0, .RAX, 0)
+						movss_xmm_m32(e, .XMM0, .RAX, 12)
 						mulss_xmm_xmm(e, .XMM0, .XMM0)
-						for qoff in ([3]i32{4, 8, 12}) {
+						for qoff in ([3]i32{0, 4, 8}) {
 							movss_xmm_m32(e, .XMM1, .RAX, qoff)
 							mulss_xmm_xmm(e, .XMM1, .XMM1)
 							addss_xmm_xmm(e, .XMM0, .XMM1)
 						}
 						sqrtss_xmm_xmm(e, .XMM0, .XMM0)
 					} else if ek_q == .F16 {
+						// Half arithmetic rounds every operation to f16
+						// (the runtime computes r*r + i*i + ... in f16 and
+						// only the sqrt in f32), so each product and sum is
+						// narrowed before the next one.
 						qaddr := alloc_temp(p, 8)
 						mov_m64_r64(e, .RBP, -i32(qaddr), .RAX)
+						acc := alloc_temp(p, 4)
+						qorder := [4]int{3, 0, 1, 2}
 						for qlane in 0 ..< 4 {
 							mov_r64_m64(e, .R8, .RBP, -i32(qaddr))
-							movzx_r64_m16(e, .RAX, .R8, i32(qlane * 2))
+							movzx_r64_m16(e, .RAX, .R8, i32(qorder[qlane] * 2))
 							emit_f16_to_f32_bits_rax(p)
-							movd_xmm_r32(e, Xmm(u8(qlane)), .RAX)
-						}
-						mulss_xmm_xmm(e, .XMM0, .XMM0)
-						for qlane in 1 ..< 4 {
-							mulss_xmm_xmm(e, Xmm(u8(qlane)), Xmm(u8(qlane)))
-							addss_xmm_xmm(e, .XMM0, Xmm(u8(qlane)))
+							movd_xmm_r32(e, .XMM0, .RAX)
+							mulss_xmm_xmm(e, .XMM0, .XMM0)
+							movd_r32_xmm(e, .RAX, .XMM0)
+							emit_f32_to_f16_bits_rax(p)
+							emit_f16_to_f32_bits_rax(p)
+							movd_xmm_r32(e, .XMM0, .RAX)
+							if qlane == 0 {
+								movss_m32_xmm(e, .RBP, -i32(acc), .XMM0)
+							} else {
+								movss_xmm_m32(e, .XMM1, .RBP, -i32(acc))
+								addss_xmm_xmm(e, .XMM0, .XMM1)
+								movd_r32_xmm(e, .RAX, .XMM0)
+								emit_f32_to_f16_bits_rax(p)
+								emit_f16_to_f32_bits_rax(p)
+								movd_xmm_r32(e, .XMM0, .RAX)
+								movss_m32_xmm(e, .RBP, -i32(acc), .XMM0)
+							}
 						}
 						sqrtss_xmm_xmm(e, .XMM0, .XMM0)
 						movd_r32_xmm(e, .RAX, .XMM0)
