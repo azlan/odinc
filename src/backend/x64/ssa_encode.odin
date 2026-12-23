@@ -1629,24 +1629,34 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		} else if inst.a.kind == .GP {
 			enc_store_gp(s, inst.dst, Reg(u8(inst.a.id)))
 		} else if (inst.dst.kind == .Frame || inst.dst.kind == .Stack) && (inst.a.kind == .Frame || inst.a.kind == .Stack) {
-			// Memory to memory: stage through RAX saved on the stack (the
-			// stack absorbs the temporary; rsp-relative operands shift by the
-			// pushed word).
-			push_r64(e, .RAX)
-			src := inst.a
-			dst := inst.dst
-			sd := src.kind == .Stack ? src.disp + 8 : -src.disp
-			dd := dst.kind == .Stack ? dst.disp + 8 : -dst.disp
-			sb := src.kind == .Stack ? Reg.RSP : Reg.RBP
-			db := dst.kind == .Stack ? Reg.RSP : Reg.RBP
-			if mov_narrow {
-				mov_r32_m32(e, .RAX, sb, sd)
-				mov_m32_r64(e, db, dd, .RAX)
+			// Memory to memory. When both ends are frame slots the stack
+			// itself is the temporary: push the source word and pop it into
+			// the destination, two instructions that clobber no register
+			// instead of the RAX staging below. (Stack-relative operands keep
+			// the staged path: its rsp-shift bookkeeping is already proven.)
+			if !mov_narrow && inst.dst.kind == .Frame && inst.a.kind == .Frame {
+				push_m64(e, .RBP, -inst.a.disp)
+				pop_m64(e, .RBP, -inst.dst.disp)
 			} else {
-				mov_r64_m64(e, .RAX, sb, sd)
-				mov_m64_r64(e, db, dd, .RAX)
+				// Memory to memory: stage through RAX saved on the stack (the
+				// stack absorbs the temporary; rsp-relative operands shift by
+				// the pushed word).
+				push_r64(e, .RAX)
+				src := inst.a
+				dst := inst.dst
+				sd := src.kind == .Stack ? src.disp + 8 : -src.disp
+				dd := dst.kind == .Stack ? dst.disp + 8 : -dst.disp
+				sb := src.kind == .Stack ? Reg.RSP : Reg.RBP
+				db := dst.kind == .Stack ? Reg.RSP : Reg.RBP
+				if mov_narrow {
+					mov_r32_m32(e, .RAX, sb, sd)
+					mov_m32_r64(e, db, dd, .RAX)
+				} else {
+					mov_r64_m64(e, .RAX, sb, sd)
+					mov_m64_r64(e, db, dd, .RAX)
+				}
+				pop_r64(e, .RAX)
 			}
-			pop_r64(e, .RAX)
 		} else if kind == .F32 || kind == .F64 || kind == .Complex64 {
 			enc_load_xmm(s, inst.a, .XMM0, mov_narrow)
 			enc_store_xmm(s, inst.dst, .XMM0, mov_narrow)
