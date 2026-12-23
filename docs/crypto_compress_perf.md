@@ -1658,3 +1658,100 @@ and 12 are faster than the oracle.
   chunks)", 0 failing tests, 0 diff lines).
 - `src/backend/x64` (143 tests) passes under ODINC_BIN; `src/ir` (54 tests)
   passes.
+
+## M8.239 (tentative) direct-emitter round 7: constant right operands
+
+Baseline on the current tree (rebased onto main 9b64e8e3): the 16 chunk
+binaries measure **oracle 2980.4 G vs odinc 3080.6 G = 1.03x**
+instructions:u (mean of two runs per binary). Chunk 11, the range-coder
+chunk, is 148.2 G against the oracle's 125.4 G.
+
+### Findings
+
+Chunk 11's bit-coder loop is down to ~30 instructions per bit, and the
+largest remaining single items were *constant materializations*:
+
+```
+mov $0x7e1,%eax ; and %eax,-0x10(%rbp)      ; mask &= BIT_MODEL_TOTAL - ((1 << NUM_MOVE_BITS) - 1)
+push $0x1f ; pop %rax ; add %eax,-0x10(%rbp) ; mask += (1 << NUM_MOVE_BITS) - 1
+```
+
+`2048 - 31` and `32 - 1` are constant expressions, but the checker folds
+them to a value while keeping an expression tree around it (the conversion
+to the target type, or the folded arithmetic itself). The compound
+assignment fast paths test for a bare `Int_Literal`, so they missed these and
+fell back to "materialize the constant in a register, then apply the op to
+the slot" instead of the one-instruction read-modify-write.
+
+### What changed
+
+`peel_int_literal` (module_emit.odin) recognizes a constant integer
+expression - a literal under value-preserving conversions and folded
+arithmetic - applying every conversion and every op at its own kind with the
+language's wrapping semantics. The compound local ALU and shift paths, the
+field-chain compound path and the constant-right binary path use it. The two
+lines above become `andl $0x7e1,-0x10(%rbp)` and `addl $0x1f,-0x10(%rbp)`.
+
+### Evidence: chunk 11
+
+`perf stat -e instructions:u`, interleaved three runs of each binary:
+
+| binary | mean G |
+| --- | ---: |
+| baseline | 148.20 |
+| constant right operands | 147.36 (-0.57%) |
+
+### Evidence: instructions per chunk
+
+`perf stat -e instructions:u`, mean of two runs per binary, G instructions;
+the oracle side is the same untouched binaries as the M8.234 table. All 16
+outputs are byte-identical to the oracle's.
+
+| chunk | oracle | odinc | odinc / oracle |
+| --- | ---: | ---: | ---: |
+| 1/16 | 139.3 | 133.8 | 0.96x |
+| 2/16 | 25.1 | 29.8 | 1.19x |
+| 3/16 | 147.0 | 154.0 | 1.05x |
+| 4/16 | 384.2 | 445.8 | 1.16x |
+| 5/16 | 258.1 | 298.3 | 1.16x |
+| 6/16 | 156.8 | 156.2 | 1.00x |
+| 7/16 | 152.8 | 205.0 | 1.34x |
+| 8/16 | 434.0 | 339.4 | 0.78x |
+| 9/16 | 184.6 | 193.1 | 1.05x |
+| 10/16 | 67.1 | 54.1 | 0.81x |
+| 11/16 | 125.4 | 147.3 | 1.18x |
+| 12/16 | 67.8 | 64.9 | 0.96x |
+| 13/16 | 56.6 | 67.7 | 1.20x |
+| 14/16 | 375.5 | 382.9 | 1.02x |
+| 15/16 | 189.9 | 205.6 | 1.08x |
+| 16/16 | 216.1 | 218.7 | 1.01x |
+| total | 2980.4 | 3096.7 | 1.04x |
+
+The suite total is unchanged within the per-chunk input randomness (the
+baseline run totalled 3080.6 G, this one 3096.7 G - single chunks move by a
+few percent between runs, the total by ~0.5%).
+
+### What remains
+
+The bit-coder loop still reloads every intermediate from its frame slot:
+`ttt`, `bound`, `mask`, `r` and the `rc` fields each live in memory and are
+re-read after every operation, because the direct emitter has no register
+allocator for locals. The oracle keeps the whole coder state in registers.
+Closing that needs a block-local register allocator (keep plain, non-escaped
+locals in callee-saved registers, flush at label binds and direct-slot
+accesses), which is the next real step and not a peephole.
+
+The largest absolute gaps are now the bzip2 chunks (4 and 7): their
+`bzip2_decode_block` MTF shift loop costs ~15 instructions per byte moved
+(two bounds checks, a memory-resident loop counter and a recomputed field
+address) against the oracle's ~6.
+
+### Correctness
+
+- All 16 compress chunks produce byte-identical output to the oracle's
+  (`tools/official_chunks.sh --chunks 16 --jobs 4`, "CHUNKED PASS (16/16
+  chunks)", 0 failing tests, 0 diff lines).
+- `src/backend/x64` (143 tests) and `src/ir` (54 tests) pass under ODINC_BIN.
+- Differential programs against the oracle's build: every integer width for
+  constant-expression right operands (masks, shifts, compound ops) and the
+  round-5/6 leaf and compound-operand grid produce identical output.
