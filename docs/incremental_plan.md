@@ -179,10 +179,21 @@ procedure loop; with interned-string replay (below) 94% are accepted
   lists are copied with their text offsets, relocation indices and
   cross-list indices rebased. Merge cost on OLS: ~15 ms.
 - **Per-procedure fallback.** A procedure that materializes a helper
-  (`ensure_*` with no existing offset), allocates data (static temps), adds a
-  TLS reference, or appends raw rodata bytes is rejected: the shard truncates
-  its buffers and the procedure is emitted by the reference path in phase B.
-  Those are the expensive remainder (~240 procedures).
+  (`ensure_*` with no existing offset) or allocates data (static temps) is
+  rejected: the shard truncates its buffers and the procedure is emitted by
+  the reference path in phase B. The first acceptance round left 238 of 3829
+  OLS procedures falling back (raw rodata 212, TLS 25, data 1); raw rodata and
+  TLS are replayed now:
+  - Raw rodata (abort/trap message blobs) is requested like interned strings
+    but appended verbatim (`rodata_raw`); a `#load` blob records its element
+    alignment instead of its local padding (`rodata_raw_aligned`), because the
+    shared position differs - phase B pads the shared buffer itself.
+  - A TLS reference needs no fallback: the displacement comes from the shared
+    layout. The shard records the procedure's `tls_used` span and `tls_refs`
+    delta; phase B appends them in order and fills the capture the serial path
+    would. Only materializing the TLS address helper still falls back.
+  Acceptance is now 3828 of 3829 (the one static-temp global-init procedure
+  falls back), and phase B dropped from 92 to ~13 ms.
 - **The package emission store keeps priority.** Phase B tries the stored
   replay before taking a shard result: a record is the byte-exact emission of
   an earlier build and writes shared state the shard could not have seen.
@@ -205,12 +216,11 @@ procedure loop; with interned-string replay (below) 94% are accepted
   path fails - and relocation symbol names, built in the worker's arena, are
   copied to the heap for accepted records. The e2e suite is what found all
   three: the byte-identity checks alone did not.
-- **Measured** (paired, 5 interleaved rounds, `ODINC_PARALLEL_WORKERS=1` vs
-  `7`, on a box at load average ~50, so absolute values are inflated): the
-  emit phase went 579.7 -> 460.1 ms (-21%). The parallel loop itself is
-  ~450 ms of phase A and ~220-300 ms of phase B under that load, with the
-  rejected procedures dominating phase B; on an idle box the phase-A split
-  is the one the reported instruction profile predicts.
+- **Measured** (paired, 5 interleaved rounds against the previous round's
+  compiler, same box and load for both): emit 380.8 -> 272.1 ms (-29%) and
+  the whole OLS cold build 1329.8 -> 1216.0 ms (-114 ms); every other phase
+  is within noise. Phase A is ~129 ms and phase B ~13 ms of the emit. The
+  merge itself is ~10 ms and was left alone - it is under 1% of the build.
 - Still serial inside a shard: a procedure needing a shared helper or data
   slot. The full request-replay design (replaying helper materialization,
   not just strings, with text segment splitting) would accept those too.
