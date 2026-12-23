@@ -159,13 +159,16 @@ Lowerer :: struct {
 	// typeid literals, type-assert targets) must not depend on the local
 	// table layout.
 	image_ids: map[types.ID]u64,
-	// Result buffers of multi-result calls already materialized by the
-	// current statement, keyed by the underlying call expression: sema
-	// expands a spread call (`use2(pair())`, a struct/array literal field,
-	// a variadic pack entry) into one Multi_Result extract per result, all
-	// sharing the call node, and the call must run exactly once (the direct
-	// emitter's get_multi_call_buffer cache). Cleared at every statement
-	// boundary so a replayed defer re-evaluates its call in its own block.
+	// Result buffers of multi-result calls already materialized, keyed by
+	// the underlying call expression: sema expands a spread call
+	// (`use2(pair())`, a struct/array literal field, a variadic pack entry)
+	// into one Multi_Result extract per result, all sharing the call node,
+	// and the call must run exactly once (the direct emitter's
+	// get_multi_call_buffer cache). The extracts may live in several
+	// statements (a spread into call arguments desugars to one Init_Local per
+	// bound slot), so the map spans the procedure like the direct emitter's;
+	// a replayed defer gets a fresh map so its calls re-evaluate in its own
+	// block.
 	multi_buffers: map[^checked.Expr]Value_ID,
 	// Fallthrough target of the case body currently being lowered
 	// (INVALID_BLOCK outside a switch case).
@@ -522,6 +525,16 @@ lower_defer_stmt :: proc(l: ^Lowerer, d: ^checked.Stmt, ctx: Value_ID = INVALID_
 			blit(&l.b, saved, ca, size)
 			blit(&l.b, ca, ctx, size)
 		}
+	}
+	// A deferred statement is replayed on every exit path: give the replay a
+	// fresh multi-result call buffer map so its calls re-evaluate in this
+	// block instead of reading a buffer materialized by another path, then
+	// restore the enclosing one (see Lowerer.multi_buffers).
+	saved_multi := l.multi_buffers
+	l.multi_buffers = nil
+	defer {
+		delete(l.multi_buffers)
+		l.multi_buffers = saved_multi
 	}
 	if dc, is_deferred_call := l.deferred_calls[d]; is_deferred_call {
 		lower_deferred_call(l, dc)
@@ -1294,11 +1307,6 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		l.no_bounds_check = true
 	}
 	defer if nbc { l.no_bounds_check = false }
-	// Multi-result call buffers are per-statement (see Lowerer.multi_buffers):
-	// the shared call node of a spread evaluation lives in one statement tree.
-	if len(l.multi_buffers) > 0 {
-		clear(&l.multi_buffers)
-	}
 	#partial switch stmt.kind {
 	case .Init_Local:
 		local_type := l.pd.locals[stmt.local].type

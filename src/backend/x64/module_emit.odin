@@ -23032,6 +23032,19 @@ register_defer :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt, mid_expression := 
 
 @(private)
 execute_defer :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt, ctx_off: int = 0) {
+	// A deferred statement is replayed on every exit path: give the replay a
+	// fresh multi-result call buffer map so its calls re-evaluate here
+	// instead of reusing a buffer materialized by another path
+	// (get_multi_call_buffer caches per procedure otherwise), then restore
+	// the enclosing one.
+	saved_multi := p.multi_results
+	p.multi_results = nil
+	defer {
+		if p.multi_results != nil {
+			delete(p.multi_results)
+		}
+		p.multi_results = saved_multi
+	}
 	// Run the deferred statement with the context captured at its defer
 	// statement, then restore the context in effect at this exit point.
 	disp, size, swapped := i32(0), 0, false

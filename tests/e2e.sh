@@ -3917,6 +3917,60 @@ main :: proc() -> int {
 build_and_run named_aggregate_result_defer 4 "$named_aggregate_result_defer_src"
 build_and_run_ssa named_aggregate_result_defer 4 "$named_aggregate_result_defer_src"
 
+# A spread multi-return call as another call's argument is desugared into one
+# statement per bound result, all sharing the call node: the call must run
+# exactly once (the direct emitter's get_multi_call_buffer discipline). The
+# SSA lowering cleared its multi-result buffer cache at every statement
+# boundary, so the second extract re-evaluated the call - a doubled file read
+# in `io.read_full` through a Limited_Reader, or a doubled side effect here.
+# The defer replay still re-evaluates its own calls: each exit path lowers the
+# deferred body again and must not read a buffer cached by another path.
+spread_multi_call_once_src='package main
+count: int
+total: int
+pair :: proc() -> (int, int) {
+	count += 1
+	return 10, 20
+}
+combine :: proc(a, b: int) -> int { return a*100 + b }
+bump :: proc(p: []byte) -> (n: int, err: bool) {
+	for v, i in p { p[i] = v + 1 }
+	return len(p), false
+}
+convert :: proc(n: int, err: bool) -> (i64, bool) { return i64(n), err }
+via_convert :: proc(p: []byte) -> (n: i64, err: bool) {
+	q := p[0:3]
+	n, err = convert(bump(q))
+	return
+}
+defer_case :: proc(flag: bool) -> int {
+	defer {
+		v := combine(pair())
+		total += v
+	}
+	if flag { return 1 }
+	return 2
+}
+main :: proc() -> int {
+	count = 0
+	if combine(pair()) != 1020 { return 1 }
+	if count != 1 { return 2 }
+	a := [5]u8{1, 2, 3, 4, 5}
+	n, err := via_convert(a[:])
+	if n != 3 || err { return 3 }
+	if a[0] != 2 || a[1] != 3 || a[2] != 4 { return 4 }
+	if a[3] != 4 || a[4] != 5 { return 5 }
+	count = 0
+	total = 0
+	defer_case(true)
+	defer_case(false)
+	if count != 2 { return 6 }
+	if total != 2040 { return 7 }
+	return 42
+}'
+build_and_run spread_multi_call_once 42 "$spread_multi_call_once_src"
+build_and_run_ssa spread_multi_call_once 42 "$spread_multi_call_once_src"
+
 build_and_run aggregate_param_two_structures 3 'package main
 P :: struct { x, y: int }
 big :: proc(p: P, q: P) -> int { return p.x + q.y }
