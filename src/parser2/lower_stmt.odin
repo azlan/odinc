@@ -157,14 +157,18 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		s.cond = lower_expr(l, n.a)
 		saved_cond := l.when_cond
 		saved_neg := l.when_neg
-		l.when_cond = s.cond
+		// The flattened representation keeps one condition per nested
+		// declaration, so the branch condition is the enclosing condition
+		// conjoined with this one (never a replacement).
+		l.when_cond = when_combine(l, saved_cond, s.cond, false)
 		l.when_neg = false
 		s.body = lower_block_stmts(l, n.b)
 		l.when_cond = saved_cond
 		l.when_neg = saved_neg
 		if n.c != nil {
-			l.when_cond = s.cond
-			l.when_neg = true
+			// Everything after this branch is reached only when it is false.
+			l.when_cond = when_combine(l, saved_cond, s.cond, true)
+			l.when_neg = false
 			if n.c.kind == .When_Stmt {
 				else_body := arena_slice(^ast.Stmt, l, 1)
 				else_body[0] = lower_stmt(l, n.c)

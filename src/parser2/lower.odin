@@ -257,27 +257,48 @@ pop_when_frame :: proc(l: ^Lower, frame: int) {
 	l.when_frames[frame].ranges_to = len(l.when_ranges)
 }
 
-// when_extend_tag combines the enclosing branch tag with this branch's
-// condition: the declaration is active when every enclosing condition holds
-// and this one does (inverted by `neg`).
-when_extend_tag :: proc(l: ^Lower, parent: ast.When_Tag, cond: ^ast.Expr, neg: bool, is_else: bool) -> ast.When_Tag {
-	c := cond
+// when_combine builds the conjunction `a && b` (`a && !b` when neg), sharing
+// the term when one side is nil. The flattened when representation keeps one
+// condition per declaration, so nested branches and else chains must
+// accumulate their enclosing conditions here instead of replacing them -
+// otherwise a declaration in an inactive outer branch stays a candidate.
+when_combine :: proc(l: ^Lower, a: ^ast.Expr, b: ^ast.Expr, neg: bool) -> ^ast.Expr {
+	if b == nil {
+		return a
+	}
+	term := b
 	if neg {
 		nn := new_expr_node(l)
 		nn.kind = .Unary
 		nn.unary_op = .Not
-		nn.left = cond
-		c = nn
+		nn.left = b
+		term = nn
 	}
-	if parent.cond != nil {
-		nn := new_expr_node(l)
-		nn.kind = .Binary
-		nn.binary_op = .LAnd
-		nn.left = parent.cond
-		nn.right = c
-		c = nn
+	if a == nil {
+		return term
 	}
-	return ast.When_Tag{cond = c, is_else = parent.is_else || is_else}
+	nn := new_expr_node(l)
+	nn.kind = .Binary
+	nn.binary_op = .LAnd
+	nn.left = a
+	nn.right = term
+	return nn
+}
+
+// when_bool_expr builds a boolean literal condition (the false exclusion of an
+// already-taken else chain).
+when_bool_expr :: proc(l: ^Lower, v: bool) -> ^ast.Expr {
+	e := new_expr_node(l)
+	e.kind = .Bool_Literal
+	e.bool_value = v
+	return e
+}
+
+// when_extend_tag combines the enclosing branch tag with this branch's
+// condition: the declaration is active when every enclosing condition holds
+// and this one does (inverted by `neg`).
+when_extend_tag :: proc(l: ^Lower, parent: ast.When_Tag, cond: ^ast.Expr, neg: bool, is_else: bool) -> ast.When_Tag {
+	return ast.When_Tag{cond = when_combine(l, parent.cond, cond, neg), is_else = parent.is_else || is_else}
 }
 
 // assign_when_tags stamps every declaration of a deferred branch with its
@@ -877,56 +898,56 @@ walk_file_when :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
 	first := ctx
 	first.included = ctx.included
 	first.consts_included = ctx.consts_included && ctx.included
-	first.when_cond = cond
-	first.when_neg = false
 	first.tag = when_extend_tag(l, ctx.tag, cond, false, false)
+	first.when_cond = first.tag.cond
+	first.when_neg = false
 	frame := push_when_frame(l, first.tag)
 	snap := when_snapshot(l)
 	walk_file_decls(l, body, first)
 	when_record_ranges(l, snap)
 	pop_when_frame(l, frame)
 
-	walk_file_deferred_else(l, n.c, ctx, cond)
+	// The rest of the chain is only reached when this branch is false.
+	walk_file_deferred_else(l, n.c, ctx, when_combine(l, nil, cond, true))
 }
 
-walk_file_deferred_else :: proc(l: ^Lower, n: ^Node, ctx: File_When, accum: ^ast.Expr) {
+// walk_file_deferred_else lowers the remainder of a when/else-when/else chain
+// whose conditions are decided by sema. `exclusion` is the accumulated
+// condition under which every earlier branch of the chain was false
+// (`!C1 && !C2 && ...`): an else-when branch is active when the exclusion holds
+// and its own condition does, and the next exclusion also negates it; a plain
+// else is active exactly when the exclusion holds. Tags and constant when
+// conditions carry the same accumulated expression, so exactly one branch of a
+// chain can ever be active.
+walk_file_deferred_else :: proc(l: ^Lower, n: ^Node, ctx: File_When, exclusion: ^ast.Expr) {
 	if n == nil {
 		return
 	}
 	if n.kind == .When_Stmt {
 		inner_cond := lower_expr(l, n.a)
-		not_node := new_expr_node(l)
-		not_node.kind = .Unary
-		not_node.unary_op = .Not
-		not_node.left = accum
-		and_node := new_expr_node(l)
-		and_node.kind = .Binary
-		and_node.binary_op = .LAnd
-		and_node.left = not_node
-		and_node.right = inner_cond
+		branch := when_combine(l, exclusion, inner_cond, false)
+		next_exclusion := when_combine(l, exclusion, inner_cond, true)
 
-		// The else-when branch is lowered like the first one and tagged with
-		// the accumulated condition (already exclusive of earlier branches).
 		next := ctx
 		next.included = ctx.included
 		next.consts_included = ctx.consts_included
-		next.when_cond = and_node
+		next.tag = when_extend_tag(l, ctx.tag, branch, false, true)
+		next.when_cond = next.tag.cond
 		next.when_neg = false
-		next.tag = when_extend_tag(l, ctx.tag, and_node, false, true)
 		frame := push_when_frame(l, next.tag)
 		snap := when_snapshot(l)
 		walk_file_decls(l, block_decls(n.b), next)
 		when_record_ranges(l, snap)
 		pop_when_frame(l, frame)
-		walk_file_deferred_else(l, n.c, ctx, and_node)
+		walk_file_deferred_else(l, n.c, ctx, next_exclusion)
 		return
 	}
 	plain := ctx
 	plain.included = ctx.included
 	plain.consts_included = ctx.consts_included
-	plain.when_cond = accum
-	plain.when_neg = true
-	plain.tag = when_extend_tag(l, ctx.tag, accum, true, true)
+	plain.tag = when_extend_tag(l, ctx.tag, exclusion, false, true)
+	plain.when_cond = plain.tag.cond
+	plain.when_neg = false
 	frame := push_when_frame(l, plain.tag)
 	snap := when_snapshot(l)
 	walk_file_decls(l, block_decls(n), plain)
@@ -952,21 +973,22 @@ walk_file_else :: proc(l: ^Lower, n: ^Node, ctx: File_When, first_taken: bool) {
 			first := ctx
 			first.included = true
 			first.consts_included = ctx.consts_included
-			first.when_cond = cond
-			first.when_neg = false
 			first.tag = when_extend_tag(l, ctx.tag, cond, false, true)
+			first.when_cond = first.tag.cond
+			first.when_neg = false
 			frame := push_when_frame(l, first.tag)
 			snap := when_snapshot(l)
 			walk_file_decls(l, block_decls(n.b), first)
 			when_record_ranges(l, snap)
 			pop_when_frame(l, frame)
-			walk_file_deferred_else(l, n.c, ctx, cond)
+			walk_file_deferred_else(l, n.c, ctx, when_combine(l, nil, cond, true))
 		} else {
 			// An earlier branch is definitely taken: nothing else can be
 			// registered, only the constants kept for branch selection.
 			skipped := ctx
 			skipped.included = false
-			walk_file_deferred_else(l, n.c, skipped, cond)
+			exclusion := when_bool_expr(l, false) if first_taken else when_combine(l, nil, cond, true)
+			walk_file_deferred_else(l, n.c, skipped, exclusion)
 		}
 		return
 	}
