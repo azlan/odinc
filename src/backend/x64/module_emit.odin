@@ -9666,13 +9666,11 @@ emit_nil_header_comparison :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_r64_m64(e, .RCX, .RAX, i32(off))
 		}
 	} else {
+		// Slice, dynamic array, map and string headers are nil exactly when
+		// their data pointer is nil, like the official compiler; the length
+		// does not participate (a zero-sized element can have len > 0 with a
+		// nil data pointer).
 		mov_r64_m64(e, .RCX, .RAX, 0)
-		if types.kind_of(tt, non_nil.type) != .Any && types.kind_of(tt, non_nil.type) != .Soa_Pointer {
-			// A #soa pointer is nil by its base pointer alone (the index word
-			// is irrelevant), like the official compiler.
-			mov_r64_m64(e, .RDX, .RAX, 8)
-			or_r64_r64(e, .RCX, .RDX)
-		}
 	}
 	test_r64_r64(e, .RCX, .RCX)
 	cond: Condition
@@ -16554,6 +16552,12 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	header_size := 40 if is_dynamic else (8 if is_multi_ptr else 16)
 	elem_type := types.elem_of(tt, make_base)
 	elem_size := types.size_of(tt, elem_type)
+	// The allocation size uses the real element size: a zero-sized element
+	// makes a zero-byte allocation, which returns a nil pointer (the header
+	// stays nil and only len/cap move), exactly like the runtime's
+	// _make_aligned_type_erased / _make_dynamic_array_len_cap.  The forced
+	// minimum below is only for strides/alignment.
+	alloc_elem_size := elem_size
 	if elem_size < 1 {
 		elem_size = 1
 	}
@@ -16601,7 +16605,7 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	mov_r64_m64(e, .RCX, .RBP, -i32(cap_temp))
 	test_r64_r64(e, .RCX, .RCX)
 	emit_jcc(p, .S, ov_l)
-	mov_r64_imm64(e, .RDX, u64(elem_size))
+	mov_r64_imm64(e, .RDX, u64(alloc_elem_size))
 	imul_r64_r64(e, .RCX, .RDX)
 	emit_jcc(p, .O, ov_l)
 	mov_m64_r64(e, .RBP, -i32(size_temp), .RCX)
@@ -17075,6 +17079,17 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	mov_r64_m64(e, .RAX, .RBP, -i32(header_temp))
 	test_r64_r64(e, .RAX, .RAX)
 	emit_jcc(p, .E, nil_hdr_l)
+	if elem_size == 0 {
+		// Zero-sized elements: the runtime only bumps the length and reports
+		// the whole count - cap never changes and nothing is allocated.
+		mov_r64_m64(e, .R9, .RBP, -i32(header_temp))
+		mov_r64_m64(e, .RAX, .R9, 8)
+		mov_r64_m64(e, .RCX, .RBP, -i32(count_temp))
+		add_r64_r64(e, .RAX, .RCX)
+		mov_m64_r64(e, .R9, 8, .RAX)
+		mov_r64_r64(e, .RAX, .RCX)
+		emit_jmp(p, append_end_l)
+	}
 	if is_spread {
 		// Stage the source bytes only if they alias the destination buffer:
 		// growth below may free that buffer (append(&d, ..d[:])).

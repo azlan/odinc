@@ -4522,6 +4522,44 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run_output zst_array_headers 0 'z1 1 0 true
+z2 2 0 true
+z4 4 0 true
+s 6 true true' 'package main
+import "core:fmt"
+ZS :: struct {}
+main :: proc() {
+	d := make([dynamic]ZS)
+	append(&d, ZS{})
+	fmt.println("z1", len(d), cap(d), d == nil)
+	tmp := []ZS{ZS{}}
+	append(&d, ..tmp)
+	fmt.println("z2", len(d), cap(d), d == nil)
+	append(&d, ZS{}, ZS{})
+	fmt.println("z4", len(d), cap(d), d == nil)
+	s := make([]ZS, 6)
+	fmt.println("s", len(s), s == nil, raw_data(s) == nil)
+	delete(s)
+	delete(d)
+}'
+
+build_and_run_ssa zst_array_headers_ssa 42 'package main
+ZS :: struct {}
+main :: proc() -> int {
+	d := make([dynamic]ZS)
+	append(&d, ZS{})
+	if len(d) != 1 || cap(d) != 0 || d != nil { return 1 }
+	tmp := []ZS{ZS{}}
+	append(&d, ..tmp)
+	if len(d) != 2 || cap(d) != 0 || d != nil { return 2 }
+	append(&d, ZS{}, ZS{})
+	if len(d) != 4 || cap(d) != 0 || d != nil { return 3 }
+	s := make([]ZS, 6)
+	if len(s) != 6 || s != nil || raw_data(s) != nil { return 4 }
+	delete(s)
+	delete(d)
+	return 42
+}'
 
 build_and_run string_param_and_return 5 'package main
 first_len :: proc(s: string) -> int { return len(s) }

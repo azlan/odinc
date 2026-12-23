@@ -4888,6 +4888,10 @@ lower_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value
 	}
 	elem_type := types.elem_of(l.tt, make_base)
 	elem_size := types.size_of(l.tt, elem_type)
+	// The payload size uses the real element size: a zero-sized element makes
+	// a zero-byte request that mem_alloc_bytes answers with a nil pointer
+	// without calling the allocator.  The forced minimum is only a stride.
+	alloc_elem_size := elem_size
 	if elem_size < 1 {
 		elem_size = 1
 	}
@@ -4925,10 +4929,10 @@ lower_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value
 
 	// The payload is capacity-sized (the direct emitter's layout), with its
 	// overflow check.
-	size := binary(&l.b, .Mul, types.INT, cap_v, const_int(&l.b, types.INT, u64(elem_size)))
+	size := binary(&l.b, .Mul, types.INT, cap_v, const_int(&l.b, types.INT, u64(alloc_elem_size)))
 	ovf := const_int(&l.b, types.BOOL, 0)
-	if elem_size > 1 {
-		back := binary(&l.b, .UDiv, types.INT, size, const_int(&l.b, types.INT, u64(elem_size)))
+	if alloc_elem_size > 1 {
+		back := binary(&l.b, .UDiv, types.INT, size, const_int(&l.b, types.INT, u64(alloc_elem_size)))
 		ovf = icmp(&l.b, .Ne, types.BOOL, back, cap_v)
 	}
 	alloc_bb := create_block(&l.b)
@@ -4962,10 +4966,20 @@ lower_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value
 		store(&l.b, field_ptr(&l.b, hdr, 24 + info.data_off, types.add_pointer(l.tt, types.RAWPTR)), alloc_data)
 	}
 	align_v := const_int(&l.b, types.INT, u64(max(types.align_of(l.tt, elem_type), 1)))
-	buf := allocator_call_from(l, info, alloc_proc, alloc_data, 0, size, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
-	if l.failed {
-		return INVALID_VALUE, INVALID_VALUE
+	var_buf: Value_ID
+	if alloc_elem_size == 0 {
+		// A zero-byte request never reaches the allocator: the result is a
+		// nil data pointer with no error.
+		ret_types := []types.ID{info.ret_data_type, info.ret_err_type}
+		var_buf = alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
+		mem_zero(&l.b, var_buf, i64(multi_return_buffer_size(l.tt, ret_types)))
+	} else {
+		var_buf = allocator_call_from(l, info, alloc_proc, alloc_data, 0, size, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
+		if l.failed {
+			return INVALID_VALUE, INVALID_VALUE
+		}
 	}
+	buf := var_buf
 	data := load(&l.b, field_ptr(&l.b, buf, info.ret_data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
 	alloc_err: Value_ID
 	alloc_end := l.b.current
@@ -5439,6 +5453,21 @@ lower_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (val
 		br(&l.b, append_done_bb)
 		append_nil_end = l.b.current
 		open_block(l, body_bb)
+	}
+	if !fixed_cap && types.size_of(l.tt, elem_type) == 0 {
+		// Zero-sized elements: the runtime only bumps the length (cap never
+		// changes) and reports the whole count; nothing is allocated.
+		len0 := load(&l.b, field_ptr(&l.b, hdr, 8, int_ty), types.INT)
+		store(&l.b, field_ptr(&l.b, hdr, 8, int_ty), add(&l.b, types.INT, len0, count_v))
+		body_end := l.b.current
+		br(&l.b, append_done_bb)
+		open_block(l, append_done_bb)
+		value = phi(&l.b, types.INT, []Value_ID{append_nil_zero, count_v}, []Block_ID{append_nil_end, body_end})
+		if want_err {
+			err_ty := allocator_error_type(l.tt)
+			err = phi(&l.b, err_ty, []Value_ID{append_nil_err, zero_value(l, err_ty)}, []Block_ID{append_nil_end, body_end})
+		}
+		return value, err
 	}
 	data0: Value_ID
 	if fixed_cap {
@@ -6155,18 +6184,15 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				return invert_bool_if(l, cmp, e.binary_op == .Ne)
 			}
 			if nk == .Slice || nk == .String {
-				// A slice or string is nil when both header words are zero,
-				// exactly like the direct emitter's nil header comparison: a
-				// zero-length value over live storage is not nil, and content
-				// equality would call it equal to nil.
+				// A slice is nil exactly when its data pointer is nil, like the
+				// official compiler (the length does not participate: a
+				// zero-sized element can have len > 0 with a nil data pointer).
 				v := lower_expr(l, non_nil)
 				if l.failed {
 					return INVALID_VALUE
 				}
 				lo := pair_lo(&l.b, types.U64, v)
-				hi := pair_hi(&l.b, types.U64, v)
-				both := binary(&l.b, .Or, types.U64, lo, hi)
-				cmp := icmp(&l.b, .Eq, types.BOOL, both, const_int(&l.b, types.U64, 0))
+				cmp := icmp(&l.b, .Eq, types.BOOL, lo, const_int(&l.b, types.U64, 0))
 				return invert_bool_if(l, cmp, e.binary_op == .Ne)
 			}
 		}
