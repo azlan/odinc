@@ -39,12 +39,23 @@ import "../../parallel"
 import "../../types"
 import elf "../../object/elf"
 
-// Shard_Request is one shared item a shard materialized locally: the local
-// offset it was placed at and its byte length. Phase B replays them in order
-// against the shared state and re-points every reference.
+// Shard_Request is one shared item a shard materialized locally. Phase B
+// replays them in order against the shared state and re-points every
+// reference.
 Shard_Request :: struct {
+	// Local offset of the blob's first byte, after any alignment padding.
 	local_off: int,
-	len:       int,
+	// Alignment padding appended before local_off.
+	pad:       int,
+	// Bytes appended from local_off on (the blob plus its terminators).
+	total:     int,
+	// >1: the shared rodata is aligned to this before the blob is appended
+	// (a #load blob's element alignment; the shard's local padding cannot be
+	// reused because the shared position differs).
+	align:     int,
+	// Intern the blob as a NUL-terminated string (identical strings share
+	// one address) instead of appending it verbatim.
+	intern:    bool,
 }
 
 // SHARD_BASE is added to every shard-local offset. Shard offsets then never
@@ -70,6 +81,10 @@ Shard_Proc :: struct {
 	after:  Emit_Lens,
 	// The procedure's entries in the shard's request list.
 	req:    [2]int,
+	// The procedure's TLS references: span in the shard's tls_used list and
+	// the tls_refs delta.
+	tls:      [2]int,
+	tls_refs: int,
 }
 
 // Emit_Shard is one worker's private emission state. It is created by the
@@ -277,47 +292,79 @@ shard_truncate :: proc(s: ^Emit_Shard, code_len: int, lens: Emit_Lens) {
 	resize(&m.tls_used, 0)
 }
 
+// Shard_Reject names the first reason a shard's procedure cannot be merged;
+// None accepts it. The counters are reported under ODINC_DEBUG_PAR_EMIT.
+Shard_Reject :: enum u8 {
+	None,
+	Write,       // the reject flag: a shared-state writer was intercepted
+	Raw_Rodata,  // rodata bytes no request describes
+	Data,        // .data appended (a static temp)
+	Type_Intern, // a type was interned in the table copy
+	Error_Flag,  // asm_error / unplaced_ref
+	Helper,      // a shared helper was materialized
+	Hasher,      // a hasher/equality helper map grew
+	Tls,         // a TLS global or helper was addressed
+}
+
+@(private)
+shard_reject_counts: [Shard_Reject]int
+
 // shard_accept reports whether a procedure emitted into the shard can be
 // merged: it wrote no shared state (the shard's private copies are all still
 // at their starting lengths) and requested nothing the serial path did not
 // already have.
 @(private)
 shard_accept :: proc(s: ^Emit_Shard, m: ^Module_Builder) -> bool {
+	r := shard_reject_reason(s, m)
+	if r != .None {
+		shard_reject_counts[r] += 1
+	}
+	return r == .None
+}
+
+@(private)
+shard_reject_reason :: proc(s: ^Emit_Shard, m: ^Module_Builder) -> Shard_Reject {
 	sm := &s.m
 	// Every shard rodata byte must belong to a recorded request: a raw append
 	// (a message blob, say) has no request to replay it from.
 	covered := 0
 	for r in s.state.requests {
-		covered += r.len + 2
+		covered += r.pad + r.total
 	}
-	if s.state.reject || covered != len(sm.rodata) || len(sm.data) != 0 {
-		return false
+	if s.state.reject {
+		return .Write
+	}
+	if covered != len(sm.rodata) {
+		return .Raw_Rodata
+	}
+	if len(sm.data) != 0 {
+		return .Data
 	}
 	// A type interned during the emission is a shared-table write the shard
 	// cannot replay: the private copy grew, so fall back.
 	if len(sm.program.types.infos) != len(m.program.types.infos) {
-		return false
+		return .Type_Intern
 	}
 	// The module-level error flags are the serial path's too: a shard that
 	// hit an unencodable asm operand (it already reported it to stderr) or an
 	// unplaced reference must not be merged as if it had emitted fine - the
 	// serial re-emission sets the flag on the module and fails the build.
 	if sm.asm_error || sm.unplaced_ref {
-		return false
+		return .Error_Flag
 	}
+	// The TLS address helper is text shared by every caller, like the hashers:
+	// materializing it is a fallback, addressing a TLS global is not (its
+	// displacement comes from the shared layout).
 	if sm.hash_bytes_off != m.hash_bytes_off || sm.eq_bytes_off != m.eq_bytes_off ||
 	   sm.hash_cstr_off != m.hash_cstr_off || sm.eq_cstr_off != m.eq_cstr_off ||
 	   sm.hash_cstr16_off != m.hash_cstr16_off || sm.eq_cstr16_off != m.eq_cstr16_off ||
 	   sm.tls_addr_off != m.tls_addr_off {
-		return false
+		return .Helper
 	}
 	if len(sm.hasher_offsets) != len(m.hasher_offsets) || len(sm.equal_offsets) != len(m.equal_offsets) {
-		return false
+		return .Hasher
 	}
-	if sm.tls_refs != m.tls_refs || len(sm.tls_used) != 0 {
-		return false
-	}
-	return true
+	return .None
 }
 
 @(private)
@@ -332,6 +379,8 @@ par_emit_range :: proc(user: rawptr, worker: int, lo: int, hi: int) {
 		code0 := len(s.m.e.code)
 		lens0 := emit_lens(&s.m)
 		req0 := len(s.state.requests)
+		tls0 := len(s.m.tls_used)
+		refs0 := s.m.tls_refs
 		s.state.reject = false
 		s.m.cur_proc = i
 		s.m.e.arena_top = 0
@@ -351,11 +400,16 @@ par_emit_range :: proc(user: rawptr, worker: int, lo: int, hi: int) {
 					r.symbol = strings.clone(r.symbol, runtime.heap_allocator())
 				}
 			}
-			append(&s.procs, Shard_Proc{text = {pstart, pend}, before = lens0, after = lens1, req = {req0, len(s.state.requests)}})
+			append(&s.procs, Shard_Proc{
+				text = {pstart, pend}, before = lens0, after = lens1,
+				req = {req0, len(s.state.requests)},
+				tls = {tls0, len(s.m.tls_used)}, tls_refs = s.m.tls_refs - refs0,
+			})
 			job.results[i] = Shard_Result{shard = worker, slot = len(s.procs) - 1}
 		} else {
 			shard_truncate(s, code0, lens0)
 			resize(&s.state.requests, req0)
+			resize(&s.m.tls_used, tls0)
 			shard_restore_main(s, m)
 		}
 	}
@@ -462,28 +516,49 @@ merge_shard_proc :: proc(m: ^Module_Builder, s: ^Emit_Shard, sp: Shard_Proc, i: 
 	req_map := make([][3]int, len(s.state.requests[sp.req[0]:sp.req[1]]), context.temp_allocator)
 	for r, k in s.state.requests[sp.req[0]:sp.req[1]] {
 		idx := r.local_off - SHARD_BASE
-		bytes := s.m.rodata[idx:idx + r.len]
+		if r.align > 1 {
+			for len(m.rodata) % r.align != 0 {
+				append(&m.rodata, 0)
+			}
+		}
 		global_off: int
-		if v, ok := m.rodata_strings[string(bytes)]; ok {
-			global_off = v.off
+		if r.intern {
+			bytes := s.m.rodata[idx:idx + r.total - 2]
+			if v, ok := m.rodata_strings[string(bytes)]; ok {
+				global_off = v.off
+			} else {
+				global_off = len(m.rodata)
+				for b in bytes {
+					append(&m.rodata, b)
+				}
+				append(&m.rodata, 0)
+				append(&m.rodata, 0)
+				if m.dbg_sizes {
+					m.dbg_rodata_strs += len(bytes) + 2
+				}
+				if m.rodata_strings == nil {
+					m.rodata_strings = make(map[string]Rodata_String)
+				}
+				key := make([]u8, len(bytes))
+				copy(key, bytes)
+				m.rodata_strings[string(key)] = Rodata_String{off = global_off, owner = i}
+			}
 		} else {
 			global_off = len(m.rodata)
-			for b in bytes {
-				append(&m.rodata, b)
-			}
-			append(&m.rodata, 0)
-			append(&m.rodata, 0)
-			if m.dbg_sizes {
-				m.dbg_rodata_strs += len(bytes) + 2
-			}
-			if m.rodata_strings == nil {
-				m.rodata_strings = make(map[string]Rodata_String)
-			}
-			key := make([]u8, len(bytes))
-			copy(key, bytes)
-			m.rodata_strings[string(key)] = Rodata_String{off = global_off, owner = i}
+			append(&m.rodata, ..s.m.rodata[idx:idx + r.total])
 		}
-		req_map[k] = [3]int{r.local_off, r.len, global_off}
+		req_map[k] = [3]int{r.local_off, r.total, global_off}
+	}
+	if sp.tls_refs != 0 || sp.tls[1] > sp.tls[0] {
+		tls_lo := len(m.tls_used)
+		append(&m.tls_used, ..s.m.tls_used[sp.tls[0]:sp.tls[1]])
+		m.tls_refs += sp.tls_refs
+		if capture != nil {
+			capture.proc_tls[i] = true
+			if capture.proc_tls_globals != nil {
+				capture.proc_tls_globals[i] = Span{lo = tls_lo, hi = len(m.tls_used)}
+			}
+		}
 	}
 	reloc_base := len(m.relocations)
 	merge_call_fixups(&m.call_fixups, s.m.call_fixups[:], sp.before.call_fixups, sp.after.call_fixups, text_delta)
@@ -533,10 +608,7 @@ merge_shard_proc :: proc(m: ^Module_Builder, s: ^Emit_Shard, sp: Shard_Proc, i: 
 	}
 	if capture != nil {
 		capture.proc_ranges[i] = emit_range(text_start, len(m.e.code), plens, emit_lens(m))
-		// An accepted procedure addressed no TLS global and emitted no TLS
-		// helper: the shard refused both.
-		capture.proc_tls[i] = false
-		if capture.proc_tls_globals != nil {
+		if capture.proc_tls_globals != nil && !capture.proc_tls[i] {
 			capture.proc_tls_globals[i] = Span{lo = len(m.tls_used), hi = len(m.tls_used)}
 		}
 	}
@@ -675,6 +747,11 @@ emit_procs_parallel :: proc(m: ^Module_Builder, offsets: []int, capture: ^Emit_C
 			if results[i].shard >= 0 { acc += 1 }
 		}
 		fmt.eprintfln("[par-emit] workers %d attempted %d accepted %d", workers, tot, acc)
+		for r in Shard_Reject {
+			if r != .None && shard_reject_counts[r] > 0 {
+				fmt.eprintfln("[par-emit]   fallback %v: %d", r, shard_reject_counts[r])
+			}
+		}
 	}
 
 	// Phase B: the reference loop's order over the shared state. An accepted

@@ -4569,7 +4569,7 @@ rodata_string :: proc(m: ^Module_Builder, bytes: []u8) -> int {
 		}
 		append(&m.rodata, 0)
 		append(&m.rodata, 0)
-		append(&m.shard.requests, Shard_Request{local_off = off, len = len(bytes)})
+		append(&m.shard.requests, Shard_Request{local_off = off, total = len(bytes) + 2, align = 1, intern = true})
 		return off
 	}
 	off := len(m.rodata)
@@ -4587,6 +4587,69 @@ rodata_string :: proc(m: ^Module_Builder, bytes: []u8) -> int {
 	key := make([]u8, len(bytes))
 	copy(key, bytes)
 	m.rodata_strings[string(key)] = Rodata_String{off = off, owner = m.cur_proc}
+	return off
+}
+
+// rodata_raw appends `bytes` (and a NUL when `nul`) to rodata and returns
+// their offset. A shard records a request instead of writing shared state; the
+// request replay in phase B appends the same bytes at the shared position.
+@(private)
+rodata_raw :: proc(m: ^Module_Builder, bytes: []u8, nul: bool) -> int {
+	total := len(bytes) + (1 if nul else 0)
+	if m.shard != nil {
+		off := SHARD_BASE + len(m.rodata)
+		for b in bytes {
+			append(&m.rodata, b)
+		}
+		if nul {
+			append(&m.rodata, 0)
+		}
+		append(&m.shard.requests, Shard_Request{local_off = off, total = total, align = 1})
+		return off
+	}
+	off := len(m.rodata)
+	for b in bytes {
+		append(&m.rodata, b)
+	}
+	if nul {
+		append(&m.rodata, 0)
+	}
+	return off
+}
+
+// rodata_raw_aligned is rodata_raw with the blob aligned in rodata first. The
+// shard's local padding is not reusable (the shared position differs), so the
+// request records the alignment and phase B pads the shared buffer.
+@(private)
+rodata_raw_aligned :: proc(m: ^Module_Builder, bytes: []u8, align: int, nul: bool) -> int {
+	total := len(bytes) + (1 if nul else 0)
+	al := max(align, 1)
+	if m.shard != nil {
+		pad0 := len(m.rodata)
+		for len(m.rodata) % al != 0 {
+			append(&m.rodata, 0)
+		}
+		pad := len(m.rodata) - pad0
+		off := SHARD_BASE + len(m.rodata)
+		for b in bytes {
+			append(&m.rodata, b)
+		}
+		if nul {
+			append(&m.rodata, 0)
+		}
+		append(&m.shard.requests, Shard_Request{local_off = off, pad = pad, total = total, align = al})
+		return off
+	}
+	for len(m.rodata) % al != 0 {
+		append(&m.rodata, 0)
+	}
+	off := len(m.rodata)
+	for b in bytes {
+		append(&m.rodata, b)
+	}
+	if nul {
+		append(&m.rodata, 0)
+	}
 	return off
 }
 
@@ -15083,11 +15146,7 @@ emit_or_return_error :: proc(p: ^Proc_Builder, err_type: types.ID, err_index: in
 @(private)
 emit_abort_with_message :: proc(p: ^Proc_Builder, bytes: []u8) {
 	e := &p.m.e
-	str_off := len(p.m.rodata)
-	for b in bytes {
-		append(&p.m.rodata, b)
-	}
-	append(&p.m.rodata, 0)
+	str_off := rodata_raw(p.m, bytes, true)
 	lea_off := lea_rax_rip(e)
 	append(&p.m.relocations, elf.Relocation{
 		offset = u64(lea_off), kind = .PC32, target = .Rodata, addend = i64(str_off) - 4,
@@ -15109,11 +15168,7 @@ emit_abort_with_message :: proc(p: ^Proc_Builder, bytes: []u8) {
 @(private)
 emit_trap_with_message :: proc(p: ^Proc_Builder, bytes: []u8) {
 	e := &p.m.e
-	str_off := len(p.m.rodata)
-	for b in bytes {
-		append(&p.m.rodata, b)
-	}
-	append(&p.m.rodata, 0)
+	str_off := rodata_raw(p.m, bytes, true)
 	lea_off := lea_rax_rip(e)
 	append(&p.m.relocations, elf.Relocation{
 		offset = u64(lea_off), kind = .PC32, target = .Rodata, addend = i64(str_off) - 4,
@@ -20984,16 +21039,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				elem_sz_ld = types.size_of(tt_ld, elem_ld)
 				if elem_sz_ld < 1 { elem_sz_ld = 1 }
 			}
-			if align_ld > 1 {
-				for len(p.m.rodata) % align_ld != 0 {
-					append(&p.m.rodata, 0)
-				}
-			}
-			ld_off := len(p.m.rodata)
-			for b_ld in expr.string_bytes {
-				append(&p.m.rodata, b_ld)
-			}
-			append(&p.m.rodata, 0)
+			ld_off := rodata_raw_aligned(p.m, expr.string_bytes, align_ld, true)
 			tk_ld := types.kind_of(tt_ld, expr.type)
 			if tk_ld == .Array {
 				temp_ld := alloc_temp(p, types.size_of(tt_ld, expr.type))
