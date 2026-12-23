@@ -694,7 +694,17 @@ ast_ternary_when_expr :: proc(p: ^Parser, x: ^Node, cond: ^Node, y: ^Node) -> ^N
 }
 
 ast_field_value :: proc(p: ^Parser, field: ^Node, value: ^Node, eq: ^Token) -> ^Node {
-	n := new_node(p.out, .Field_Value, u32(field.begin))
+	// Both sides can be nil after a syntax error (`f:s(=`): keep the node with
+	// the separator's position instead of dereferencing nil.
+	pos: u32
+	if field != nil {
+		pos = u32(field.begin)
+	} else if eq != nil {
+		pos = eq.pos
+	} else if value != nil {
+		pos = u32(value.begin)
+	}
+	n := new_node(p.out, .Field_Value, pos)
 	n.a = field
 	n.b = value
 	return n

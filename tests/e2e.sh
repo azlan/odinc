@@ -2330,6 +2330,11 @@ when true {
 }
 }'
 
+# A keyed argument whose name and value both failed to parse (`f:s(=`): the
+# Field_Value node used to be built from the nil name - a segfault.
+expect_reject field_value_nil_name "Expected an expression not =" 'package a
+f:s(='
+
 # Past MAX_NESTING_DEPTH the parser must stop descending: reporting the depth
 # error but continuing to recurse overflowed the stack on deeply nested input.
 deep_nesting_text='package main

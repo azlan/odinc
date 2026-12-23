@@ -347,7 +347,12 @@ def mut_unterminated(rng, data):
 
 def mut_deep_nesting(rng, data):
     opener = rng.choice([b"(", b"[", b"{", b"#(", b"#[", b"map["])
-    depth = 100 + rng.range(400)
+    # Usually just past the parser's depth limit; rarely deep enough to have
+    # overflowed the stack before the limit stopped the descent.
+    if rng.chance(1, 8):
+        depth = 10000 + rng.range(190000)
+    else:
+        depth = 100 + rng.range(400)
     pos = rng.range(len(data) + 1)
     return data[:pos] + opener * depth + data[pos:]
 
