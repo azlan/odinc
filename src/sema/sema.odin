@@ -6573,12 +6573,20 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				if ex_q, ex_q_ok := const_cq_binary_exact(env.tt, e.binary_op, left, right, res_q_t); ex_q_ok {
 					return ex_q, true
 				}
+				is_cx := types.is_complex(env.tt, res_q_t)
 				#partial switch e.binary_op {
 				case .Add:
 					return Const_Value{type = res_q_t, float_value = lc[0] + rc[0], imag_value = lc[1] + rc[1], j_value = lc[2] + rc[2], k_value = lc[3] + rc[3]}, true
 				case .Sub:
 					return Const_Value{type = res_q_t, float_value = lc[0] - rc[0], imag_value = lc[1] - rc[1], j_value = lc[2] - rc[2], k_value = lc[3] - rc[3]}, true
 				case .Mul:
+					if is_cx {
+						// the two-term complex product: the quaternion formula's
+						// extra zero terms flip the sign of an IEEE zero
+						return Const_Value{type = res_q_t,
+							float_value = lc[0]*rc[0] - lc[1]*rc[1],
+							imag_value = lc[0]*rc[1] + lc[1]*rc[0]}, true
+					}
 					return Const_Value{type = res_q_t,
 						float_value = lc[0]*rc[0] - lc[1]*rc[1] - lc[2]*rc[2] - lc[3]*rc[3],
 						imag_value = lc[0]*rc[1] + lc[1]*rc[0] + lc[2]*rc[3] - lc[3]*rc[2],
@@ -6592,6 +6600,12 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 					}
 					// p / q = p * conj(q) / |q|^2
 					cr := [4]f64{rc[0], -rc[1], -rc[2], -rc[3]}
+					if is_cx {
+						den_c := rc[0]*rc[0] + rc[1]*rc[1]
+						return Const_Value{type = res_q_t,
+							float_value = (lc[0]*cr[0] - lc[1]*cr[1]) / den_c,
+							imag_value = (lc[0]*cr[1] + lc[1]*cr[0]) / den_c}, true
+					}
 					return Const_Value{type = res_q_t,
 						float_value = (lc[0]*cr[0] - lc[1]*cr[1] - lc[2]*cr[2] - lc[3]*cr[3]) / den_q,
 						imag_value = (lc[0]*cr[1] + lc[1]*cr[0] + lc[2]*cr[3] - lc[3]*cr[2]) / den_q,
@@ -28473,7 +28487,11 @@ checked_expr_from_const_value :: proc(c: ^Checker, pos: int, name: string, v: Co
 			}
 			// Round once from the exact component when it is known.
 			if r_cv, r_cv_ok := exact_lane_of(&c.program.types, v, ci_cv); r_cv_ok {
-				arg_cv.float_value = exact_round_to_kind(r_cv, elem_kind_cv)
+				rounded_cv := exact_round_to_kind(r_cv, elem_kind_cv)
+				if rounded_cv == 0 && f64_is_neg_zero(arg_cv.float_value) {
+					rounded_cv = arg_cv.float_value
+				}
+				arg_cv.float_value = rounded_cv
 			}
 			out.args[ci_cv] = arg_cv
 		}

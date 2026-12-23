@@ -667,13 +667,23 @@ exact_quat_mul :: proc(a, b: [4]^big.Rat) -> [4]^big.Rat {
 
 // const_cq_from_lanes builds a complex/quaternion constant from exact
 // components. A component past the folding cap keeps only its rounded f64.
+// A float image that is negative zero.  big.Rat has no signed zero, so an
+// exactly-zero component keeps the sign of the IEEE evaluation instead.
 @(private)
-const_cq_from_lanes :: proc(type_id: types.ID, lanes: [4]^big.Rat) -> Const_Value {
+f64_is_neg_zero :: proc(x: f64) -> bool {
+	return x == 0 && transmute(u64)(x) >> 63 == 1
+}
+
+@(private)
+const_cq_from_lanes :: proc(type_id: types.ID, lanes: [4]^big.Rat, ieee: [4]f64 = {}) -> Const_Value {
 	out := Const_Value{type = type_id}
 	images: [4]f64
 	for r, i in lanes {
 		if r == nil { continue }
 		images[i] = exact_to_f64(r)
+		if exact_is_zero(r) && f64_is_neg_zero(ieee[i]) {
+			images[i] = ieee[i]
+		}
 		if exact_over_cap(r) {
 			out.float_rounded = true
 			continue
@@ -700,13 +710,27 @@ const_cq_binary_exact :: proc(tt: ^types.Table, op: ast.Binary_Op, a, b: Const_V
 		return {}, false
 	}
 	res: [4]^big.Rat
+	fa := [4]f64{a.float_value, a.imag_value, a.j_value, a.k_value}
+	fb := [4]f64{b.float_value, b.imag_value, b.j_value, b.k_value}
+	ieee: [4]f64
 	#partial switch op {
 	case .Add:
 		for i in 0 ..< 4 { res[i] = exact_add(la[i], lb[i]) }
+		for i in 0 ..< 4 { ieee[i] = fa[i] + fb[i] }
 	case .Sub:
 		for i in 0 ..< 4 { res[i] = exact_sub(la[i], lb[i]) }
+		for i in 0 ..< 4 { ieee[i] = fa[i] - fb[i] }
 	case .Mul:
 		res = exact_quat_mul(la, lb)
+		if types.is_complex(tt, type_id) {
+			ieee[0] = fa[0]*fb[0] - fa[1]*fb[1]
+			ieee[1] = fa[0]*fb[1] + fa[1]*fb[0]
+		} else {
+			ieee[0] = fa[0]*fb[0] - fa[1]*fb[1] - fa[2]*fb[2] - fa[3]*fb[3]
+			ieee[1] = fa[0]*fb[1] + fa[1]*fb[0] + fa[2]*fb[3] - fa[3]*fb[2]
+			ieee[2] = fa[0]*fb[2] - fa[1]*fb[3] + fa[2]*fb[0] + fa[3]*fb[1]
+			ieee[3] = fa[0]*fb[3] + fa[1]*fb[2] - fa[2]*fb[1] + fa[3]*fb[0]
+		}
 	case .Quo:
 		den := exact_add(exact_add(exact_mul(lb[0], lb[0]), exact_mul(lb[1], lb[1])), exact_add(exact_mul(lb[2], lb[2]), exact_mul(lb[3], lb[3])))
 		if exact_is_zero(den) {
@@ -718,7 +742,7 @@ const_cq_binary_exact :: proc(tt: ^types.Table, op: ast.Binary_Op, a, b: Const_V
 	case:
 		return {}, false
 	}
-	return const_cq_from_lanes(type_id, res), true
+	return const_cq_from_lanes(type_id, res, ieee), true
 }
 
 // const_cq_equal_exact compares two complex/quaternion constants exactly.
@@ -752,6 +776,15 @@ const_cq_round_lanes :: proc(tt: ^types.Table, v: Const_Value, kind: types.Kind)
 			continue
 		}
 		rounded := exact_round_to_kind(r, kind)
+		if exact_is_zero(r) {
+			// keep a negative zero from the IEEE image (big.Rat has none)
+			switch i {
+			case 0: if f64_is_neg_zero(out.float_value) { rounded = out.float_value }
+			case 1: if f64_is_neg_zero(out.imag_value) { rounded = out.imag_value }
+			case 2: if f64_is_neg_zero(out.j_value) { rounded = out.j_value }
+			case 3: if f64_is_neg_zero(out.k_value) { rounded = out.k_value }
+			}
+		}
 		switch i {
 		case 0: out.float_value = rounded
 		case 1: out.imag_value = rounded
