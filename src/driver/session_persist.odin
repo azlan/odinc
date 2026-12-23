@@ -45,7 +45,7 @@ import x64 "../backend/x64"
 SESSION_PERSIST_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'S', 'E', 'S', '1'}
 
 @(private)
-SESSION_PERSIST_VERSION :: u16(9)
+SESSION_PERSIST_VERSION :: u16(10)
 
 // magic(8) + version(2) + flags(2) + slot(16) + payload length(8) +
 // imports(16) + skeleton(16) + type-table identity(8, the raw table hash) + main proc count(4)
@@ -95,6 +95,15 @@ SESSION_PERSIST_VERSION :: u16(9)
 // them rejected or mis-emitted the next edit: a call with a poly-typed
 // default argument failed to re-check, and branch locations pointed at stale
 // lines.
+// v10: expression records also carry is_union_tag, is_branch_location,
+// disabled_call, untyped_bool and arg_order. The emitter reads all but
+// untyped_bool (a union tag literal must not be canonicalized as a type id nor
+// counted as a type-info need, a #branch_location resolves its source
+// location, a disabled call is dropped, and named arguments are evaluated in
+// source order), so a restored session emitted different code: a resumed
+// build of a program with type switches over unions needed type info a full
+// check does not, and its binary differed (found by tools/incr_edit_fuzz.py,
+// docs/incr_fuzz.md).
 @(private)
 SESSION_PERSIST_HEADER :: 124
 

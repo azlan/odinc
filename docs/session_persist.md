@@ -61,7 +61,8 @@ One file per program identity under `<cache>/session/`:
   per-procedure body identities, M8.223); v7 appends a payload checksum after
   the pre-load fingerprint (header 124 bytes, M8.227); v9 procedure records
   also carry the instantiation substitutions and #branch_location's line
-  table. The pre-load field keeps its v4 offset.
+  table; v10 expression records also carry the flags and argument order the
+  emitter reads (section 4). The pre-load field keeps its v4 offset.
 
 The payload (`sema.session_export`) is, in order: the AST-proc mapping
 (`proc_index_of_apd`), the type table (`types.export_table` with generic
@@ -178,6 +179,14 @@ This exposed several latent format bugs, fixed along the way:
   (`@(disabled=true)` drops the calls) were not serialized. A resumed build
   emitted 32 bytes less data on OLS and actually called a disabled
   procedure. Format v8 carries both (found by `tools/incr_fuzz.py`).
+- **Expression flags**: `is_union_tag` (a type-switch case over a union holds
+  the variant tag in a typeid word: the emitter must neither canonicalize it
+  as a type id nor count it as a type-info need), `is_branch_location`,
+  `disabled_call`, `untyped_bool` and `arg_order` (named arguments evaluate in
+  source order) were not serialized either. A resumed build needed four
+  `bit_set` type-info entries a fresh check never asks for and emitted a
+  528-byte larger data section. Format v10 carries them (found by
+  `tools/incr_edit_fuzz.py`, `docs/incr_fuzz.md`).
 - **Map iteration vs `len(m)`**: heavily mutated maps (observed:
   `array_ids` in the fmt suite) can iterate more live buckets than `len(m)`
   reports. The `ew_map_*` writers used to index a fixed-size slice by

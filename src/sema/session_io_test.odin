@@ -3,6 +3,7 @@ package sema
 import "core:os"
 import "core:testing"
 import "../ast"
+import "../checked"
 import "../diag"
 import "../lexer2"
 import "../parser2"
@@ -105,6 +106,12 @@ main :: proc() -> int {
 	b: Box(int) = {9}
 	m: Maybe(f32) = f32(1.5)
 	_ = s
+	// A type switch over a union: its case values are union tag literals
+	// (is_union_tag), which the emitter must not treat as type ids.
+	switch v in s {
+	case int:
+		_ = v
+	}
 	_ = b
 	_ = m
 	_ = Color.Green
@@ -197,6 +204,11 @@ test_session_roundtrip :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, disabled_found, "the imported session lost is_disabled")
+	// Expression flags the emitter reads must survive too: a union tag literal
+	// lost its is_union_tag marker (and was then counted as a type-info need,
+	// emitting type info a full check does not) before v10.
+	testing.expect_value(t, count_union_tag_exprs(s1.program.procs[:]), count_union_tag_exprs(s2.program.procs[:]))
+	testing.expect(t, count_union_tag_exprs(s2.program.procs[:]) > 0, "the round-trip source has no union tag literal")
 
 	// Re-exporting the imported session must reproduce the same bytes: every
 	// serialized field, every map entry and every AST identity round trips.
@@ -590,4 +602,67 @@ main :: proc() -> int {
 	return LIMIT
 }
 `, 0, "a duplicate constant name was accepted")
+}
+
+// count_union_tag_exprs counts the union tag literals of a checked program:
+// the round-trip test asserts the count survives a session export/import.
+@(private)
+count_union_tag_exprs :: proc(procs: []checked.Procedure) -> int {
+	n := 0
+	for &p in procs {
+		for st in p.stmts {
+			n += count_union_tag_stmt(st)
+		}
+	}
+	return n
+}
+
+@(private)
+count_union_tag_stmt :: proc(st: ^checked.Stmt) -> int {
+	if st == nil {
+		return 0
+	}
+	n := count_union_tag_expr(st.lhs)
+	for e in st.lhs_list {
+		n += count_union_tag_expr(e)
+	}
+	n += count_union_tag_expr(st.expr)
+	for e in st.exprs {
+		n += count_union_tag_expr(e)
+	}
+	n += count_union_tag_expr(st.cond)
+	n += count_union_tag_expr(st.switch_base)
+	n += count_union_tag_stmt(st.init)
+	n += count_union_tag_stmt(st.post)
+	for ch in st.body {
+		n += count_union_tag_stmt(ch)
+	}
+	for ch in st.else_body {
+		n += count_union_tag_stmt(ch)
+	}
+	for &c in st.cases {
+		for v in c.values {
+			n += count_union_tag_expr(v)
+		}
+		for ch in c.body {
+			n += count_union_tag_stmt(ch)
+		}
+	}
+	return n
+}
+
+@(private)
+count_union_tag_expr :: proc(e: ^checked.Expr) -> int {
+	if e == nil {
+		return 0
+	}
+	n := 1 if e.is_union_tag else 0
+	n += count_union_tag_expr(e.left)
+	n += count_union_tag_expr(e.right)
+	n += count_union_tag_expr(e.low)
+	n += count_union_tag_expr(e.high)
+	for a in e.args {
+		n += count_union_tag_expr(a)
+	}
+	return n
 }

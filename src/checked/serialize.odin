@@ -912,6 +912,10 @@ put_expr :: proc(w: ^persist.Writer, e: ^Expr, expr_index: map[^Expr]int, stmt_i
 	persist.put_bool(w, e.single_optional)
 	persist.put_bool(w, e.is_load_result)
 	persist.put_bool(w, e.dyn_ti)
+	persist.put_bool(w, e.untyped_bool)
+	persist.put_bool(w, e.is_branch_location)
+	persist.put_bool(w, e.is_union_tag)
+	persist.put_bool(w, e.disabled_call)
 	persist.put_u32(w, u32(e.unary_op))
 	persist.put_u32(w, u32(e.binary_op))
 	put_expr_ref(w, e.left, expr_index)
@@ -920,6 +924,7 @@ put_expr :: proc(w: ^persist.Writer, e: ^Expr, expr_index: map[^Expr]int, stmt_i
 	put_expr_ref(w, e.high, expr_index)
 	put_expr_list(w, e.args, expr_index)
 	persist.put_pod_slice(w, e.indices)
+	persist.put_pod_slice(w, e.arg_order)
 }
 
 // The fixed-width scalar runs of an Expr record are read as one block and
@@ -945,22 +950,26 @@ Expr_Head :: struct #packed {
 
 @(private)
 Expr_Tail :: struct #packed {
-	local:           i64,
-	global:          i64,
-	field_offset:    i64,
-	bit_offset:      u16,
-	bit_width:       u16,
-	or_index:        i64,
-	is_soa_column:   bool,
-	single_optional: bool,
-	is_load_result:  bool,
-	dyn_ti:          bool,
-	unary_op:        u32,
-	binary_op:       u32,
+	local:               i64,
+	global:              i64,
+	field_offset:        i64,
+	bit_offset:          u16,
+	bit_width:           u16,
+	or_index:            i64,
+	is_soa_column:       bool,
+	single_optional:     bool,
+	is_load_result:      bool,
+	dyn_ti:              bool,
+	untyped_bool:        bool,
+	is_branch_location:  bool,
+	is_union_tag:        bool,
+	disabled_call:       bool,
+	unary_op:            u32,
+	binary_op:           u32,
 }
 
 #assert(size_of(Expr_Head) == 4 + 8 + 8 + 8 + 8 + 8 + 1 + 8 + 8 + 1 + 1)
-#assert(size_of(Expr_Tail) == 8 + 8 + 8 + 2 + 2 + 8 + 1 + 1 + 1 + 1 + 4 + 4)
+#assert(size_of(Expr_Tail) == 8 + 8 + 8 + 2 + 2 + 8 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 4 + 4)
 
 @(private)
 get_expr :: proc(r: ^persist.Reader, e: ^Expr, expr_pool: []^Expr) {
@@ -998,6 +1007,10 @@ get_expr :: proc(r: ^persist.Reader, e: ^Expr, expr_pool: []^Expr) {
 	e.single_optional = tail.single_optional
 	e.is_load_result = tail.is_load_result
 	e.dyn_ti = tail.dyn_ti
+	e.untyped_bool = tail.untyped_bool
+	e.is_branch_location = tail.is_branch_location
+	e.is_union_tag = tail.is_union_tag
+	e.disabled_call = tail.disabled_call
 	e.unary_op = Unary_Op(tail.unary_op)
 	e.binary_op = Binary_Op(tail.binary_op)
 	e.left = get_expr_ref(r, expr_pool)
@@ -1020,6 +1033,7 @@ get_expr :: proc(r: ^persist.Reader, e: ^Expr, expr_pool: []^Expr) {
 		return
 	}
 	e.indices = persist_slice
+	e.arg_order = persist.get_pod_slice(r, int)
 }
 
 @(private)
