@@ -27674,10 +27674,30 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 	if m.dbg_sizes {
 		m.dbg_type_count = len(tt.infos)
 		m.dbg_needed_count = len(m.needed_ti_table)
+		if v, ok := os.lookup_env("ODINC_DEBUG_EMIT_DUMP", context.temp_allocator); ok && v != "" {
+			sb_ti := strings.builder_make(context.temp_allocator)
+			for tid_d in 0 ..< len(tt.infos) {
+				if !m.needed_ti_table[types.ID(tid_d)] { continue }
+				fmt.sbprintfln(&sb_ti, "%d\t%s", tid_d, types.type_key(tt, types.ID(tid_d)))
+			}
+			_ = os.write_entire_file(fmt.aprintf("%s.ti", v), strings.to_string(sb_ti))
+		}
 	}
 	if len(m.ti_table_relocs) > 0 {
 		table_start := len(m.data)
-		table_off := ti_alloc_data(m, len(tt.infos) * 8, 8)
+		// The runtime table is probed by type id, so its length only has to
+		// cover every id that gets a slot (the needed closure): the probe
+		// hashes modulo the table length and walks linearly, and every slot
+		// is non-nil. Sizing it by the whole type table would bake the count
+		// of unrelated types (which a pruned run does not create) into the
+		// image.
+		table_len := 1
+		for tid_n, needed_n in m.needed_ti_table {
+			if needed_n && int(tid_n) + 1 > table_len {
+				table_len = int(tid_n) + 1
+			}
+		}
+		table_off := ti_alloc_data(m, table_len * 8, 8)
 		// Only the needed closure gets a real blob. Every other slot points at
 		// the invalid Type_Info instead of staying nil: the runtime
 		// __type_info_of probes this table as an open-addressing hash table and
@@ -27698,7 +27718,7 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 		if prune {
 			ti_put_ptr(m, table_off, invalid_off)
 		}
-		for tid_i in 1 ..< len(tt.infos) {
+		for tid_i in 1 ..< table_len {
 			if prune && !m.needed_ti_table[types.ID(tid_i)] {
 				ti_put_ptr(m, table_off + tid_i * 8, invalid_off)
 				continue
@@ -27733,7 +27753,7 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 					}
 					if is_tt && gi_tt >= 0 && gi_tt < len(m.global_offsets) && m.global_offsets[gi_tt] >= 0 {
 						ti_put_ptr(m, m.global_offsets[gi_tt], table_off)
-						ti_put_u64(m.data[:], m.global_offsets[gi_tt] + 8, u64(len(tt.infos)))
+						ti_put_u64(m.data[:], m.global_offsets[gi_tt] + 8, u64(table_len))
 					}
 				}
 			}
@@ -28591,6 +28611,16 @@ dump_emit_image :: proc(m: ^Module_Builder, offsets: []int, text: []u8, prefix: 
 		fmt.sbprintfln(&sb, "%d\t%d\t%s", offsets[s.index], s.bytes, s.name)
 	}
 	_ = os.write_entire_file(fmt.aprintf("%s.syms", prefix), strings.to_string(sb))
+	gb := strings.builder_make(context.temp_allocator)
+	for &g, gi in m.program.globals {
+		off := -1
+		if m.global_offsets != nil && gi < len(m.global_offsets) {
+			off = m.global_offsets[gi]
+		}
+		reach := gi < len(m.reachable_globals) && m.reachable_globals[gi]
+		fmt.sbprintfln(&gb, "%d\t%d\t%v\t%s", off, types.size_of(&m.program.types, g.type), reach, g.name)
+	}
+	_ = os.write_entire_file(fmt.aprintf("%s.globals", prefix), strings.to_string(gb))
 }
 
 @(private)
@@ -28680,7 +28710,26 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		global_offsets[i_gu] = -1
 	}
 	m.global_offsets = global_offsets
-	for &g, i in program.globals {
+	// The layout is canonical (sorted by global name), like the TLS template
+	// below: offsets are baked into instructions and relocations, so a pruned
+	// program that materializes the same globals in a different order must
+	// still produce the same layout (and the same bytes for the same set).
+	global_order := make([dynamic]int, 0, len(program.globals))
+	defer delete(global_order)
+	for &g_go, i_go in program.globals {
+		append(&global_order, i_go)
+	}
+	for a_go in 1 ..< len(global_order) {
+		v_go := global_order[a_go]
+		b_go := a_go
+		for b_go > 0 && program.globals[global_order[b_go - 1]].name > program.globals[v_go].name {
+			global_order[b_go] = global_order[b_go - 1]
+			b_go -= 1
+		}
+		global_order[b_go] = v_go
+	}
+	for i in global_order {
+		g := &program.globals[i]
 		if !m.reachable_globals[i] || g.is_foreign {
 			continue
 		}
@@ -28691,7 +28740,7 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			img = &m.rodata
 		}
 		size := types.size_of(&program.types, g.type)
-		align := global_align_of(&program.types, g)
+		align := global_align_of(&program.types, g^)
 		if align < 1 {
 			align = 1
 		}
