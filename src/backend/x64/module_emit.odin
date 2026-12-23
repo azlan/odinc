@@ -28871,13 +28871,21 @@ collect_map_op_needs_stmt :: proc(st: ^checked.Stmt, tt: ^types.Table, needs: ^M
 }
 
 @(private)
-compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types.ID]bool, pkg_cache: ^Pkg_Emit_Cache = nil) -> (reach: []bool, reach_g: []bool) {
+compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types.ID]bool, pkg_cache: ^Pkg_Emit_Cache = nil, proc_needs: ^[dynamic]Ti_Need = nil, other_needs: ^map[types.ID]bool = nil) -> (reach: []bool, reach_g: []bool) {
 	reach = make([]bool, len(program.procs))
 	reach_g = make([]bool, len(program.globals))
 	work := make([dynamic]int, 0, 64)
 	work_g := make([dynamic]int, 0, 64)
 	defer delete(work)
 	defer delete(work_g)
+	// When per-procedure needs are recorded, the statement walk fills this
+	// scratch set instead of the global one and the result is merged after
+	// each procedure: the walk itself is identical.
+	needs_scratch: map[types.ID]bool
+	if proc_needs != nil {
+		needs_scratch = make(map[types.ID]bool)
+		defer delete(needs_scratch)
+	}
 	// Procedures already expanded through a stored emission record. Only
 	// used when a package was served from its interface (no checked body).
 	expanded: []bool
@@ -28927,8 +28935,19 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 			for at in p.asm_call_targets {
 				mark_reachable_proc(program, reach, &work, at.proc_index)
 			}
-			for st in p.stmts {
-				collect_reach_stmt_backend(st, program, reach, &work, reach_g, &work_g, needed_ti)
+			if proc_needs != nil {
+				clear(&needs_scratch)
+				for st in p.stmts {
+					collect_reach_stmt_backend(st, program, reach, &work, reach_g, &work_g, &needs_scratch)
+				}
+				for tid in needs_scratch {
+					needed_ti^[tid] = true
+					append(proc_needs, Ti_Need{proc_index = i, tid = tid})
+				}
+			} else {
+				for st in p.stmts {
+					collect_reach_stmt_backend(st, program, reach, &work, reach_g, &work_g, needed_ti)
+				}
 			}
 		}
 		for len(work_g) > 0 {
@@ -28939,6 +28958,10 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 				tid := types.ID(g.int_value)
 				if tid > 1 && int(tid) < len(program.types.infos) {
 					needed_ti^[tid] = true
+					if other_needs != nil {
+						// Not justified by a body: kept by every replay.
+						other_needs^[tid] = true
+					}
 				}
 			}
 			for &init in g.inits {
@@ -28955,7 +28978,7 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 			// callees and globals are only known from the stored emission
 			// records. Expand them to a fixpoint; the loop above then treats
 			// the newly reachable procedures like any AST-reachable one.
-			if pkg_cache != nil && expand_pruned_reach(program, pkg_cache, reach, expanded, &work, reach_g, &work_g, needed_ti) {
+			if pkg_cache != nil && expand_pruned_reach(program, pkg_cache, reach, expanded, &work, reach_g, &work_g, needed_ti, other_needs) {
 				continue
 			}
 			if !map_roots_seeded {
@@ -29031,7 +29054,7 @@ pkg_identity_lookup :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, fix: 
 // work queues and processed by the caller's fixpoint like any AST-reachable
 // one. Returns true when anything was newly marked.
 @(private)
-expand_pruned_reach :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache, reach: []bool, expanded: []bool, work: ^[dynamic]int, reach_g: []bool, work_g: ^[dynamic]int, needed_ti: ^map[types.ID]bool) -> bool {
+expand_pruned_reach :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache, reach: []bool, expanded: []bool, work: ^[dynamic]int, reach_g: []bool, work_g: ^[dynamic]int, needed_ti: ^map[types.ID]bool, other_ti: ^map[types.ID]bool = nil) -> bool {
 	if c.pruned == nil {
 		// Nothing was served from an interface: every body is in the AST, so
 		// the normal reach walk is complete. A stored record must not add
@@ -29146,6 +29169,9 @@ expand_pruned_reach :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache, reach
 		for fix in rec.ti_fixups {
 			if tid, ok := pkg_lookup_type(c, program, fix.key); ok {
 				needed_ti^[tid] = true
+				if other_ti != nil {
+					other_ti^[tid] = true
+				}
 			} else if strict {
 				// The record references a type this program cannot resolve:
 				// its type-info blob would be dropped from a replayed body.
@@ -29161,6 +29187,9 @@ expand_pruned_reach :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache, reach
 		for key in rec.ti_needs {
 			if tid, ok := pkg_lookup_type(c, program, key); ok {
 				needed_ti^[tid] = true
+				if other_ti != nil {
+					other_ti^[tid] = true
+				}
 			} else if strict {
 				c.aborted = true
 				c.abort_name = key
@@ -29305,7 +29334,24 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 	program := m.program
 	m.freestanding = freestanding
 	proc_count := len(program.procs)
-	m.reachable, m.reachable_globals = compute_reachable_procs(program, &m.needed_ti_table, pkg_cache)
+	proc_needs: ^[dynamic]Ti_Need
+	other_ti: map[types.ID]bool
+	other_needs: ^map[types.ID]bool
+	if capture != nil {
+		proc_needs = &capture.ti_needs
+		other_needs = &other_ti
+	}
+	m.reachable, m.reachable_globals = compute_reachable_procs(program, &m.needed_ti_table, pkg_cache, proc_needs, other_needs)
+	if capture != nil {
+		// The need set is stored split (and before the closure below): body
+		// needs per procedure so a replay can replace a changed procedure's
+		// set, and the needs no body justifies (typeid globals, pruned
+		// emission records) which every replay keeps. A need in both is
+		// stored in both: dropping it with a changed body must not lose the
+		// global's justification.
+		capture.other_ti_needs = ti_need_keys_sorted(&other_ti)
+		delete(other_ti)
+	}
 	entry_lens := emit_lens(m)
 	entry_start := len(m.e.code)
 

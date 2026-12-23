@@ -34,6 +34,15 @@ Map_Entry :: struct {
 	val: int,
 }
 
+// Ti_Need is one type-info need justified by one procedure's body: the
+// procedure index and the type it needs type info for. A replay recomputes a
+// changed procedure's needs from its new body and drops the old ones, so it
+// needs to know which procedure justified each cached need.
+Ti_Need :: struct {
+	proc_index: int,
+	tid:        types.ID,
+}
+
 @(private)
 Proc_Emit_Range :: struct {
 	valid:               bool,
@@ -92,6 +101,12 @@ Emit_Capture :: struct {
 	proc_tls:      []bool,
 	proc_tls_globals: []Span,
 	helpers_empty: bool,
+	// The type-info needs split as in Emit_Cache: per-procedure needs (a full
+	// emit records them during the reach walk, a replay replaces changed
+	// procedures' entries with the walk of their new bodies) and the ones no
+	// body justifies.
+	ti_needs:      [dynamic]Ti_Need,
+	other_ti_needs: []types.ID,
 }
 
 // helpers_empty_now reports whether procedure emission so far needed no shared
@@ -235,6 +250,15 @@ Emit_Cache :: struct {
 	// loaded from disk starts unverified and is checked once.
 	reach_verified:  bool,
 	needed_ti_keys:  []types.ID,
+	// The type-info needs split by justification: proc_ti_needs (sorted by
+	// procedure) are the needs of individual procedure bodies, other_ti_needs
+	// are the ones no body justifies (typeid globals, pruned emission
+	// records). needed_ti_keys is their union, and it is the set the emitter
+	// closes over when it builds the dense type-info table. It is stored
+	// BEFORE that closure: a replay reseeds from these and the closure runs
+	// again, so a need that only a removed body justified cannot survive.
+	proc_ti_needs:   []Ti_Need,
+	other_ti_needs:  []types.ID,
 	text:          []u8,
 	rodata:        []u8,
 	data:          []u8,
@@ -294,6 +318,31 @@ replay_refuse :: proc(reason: string) -> (Emitted_Module, bool) {
 	return {}, false
 }
 
+// emit_cache_derive_needed_ti rebuilds the union set from its split storage.
+// It is the only place needed_ti_keys is produced, so the three views can
+// never disagree.
+@(private)
+emit_cache_derive_needed_ti :: proc(cache: ^Emit_Cache) {
+	total := len(cache.proc_ti_needs) + len(cache.other_ti_needs)
+	merged := make([]types.ID, total)
+	seen := make(map[types.ID]bool, total)
+	defer delete(seen)
+	n := 0
+	for e in cache.proc_ti_needs {
+		if seen[e.tid] { continue }
+		seen[e.tid] = true
+		merged[n] = e.tid
+		n += 1
+	}
+	for tid in cache.other_ti_needs {
+		if seen[tid] { continue }
+		seen[tid] = true
+		merged[n] = tid
+		n += 1
+	}
+	cache.needed_ti_keys = merged[:n]
+}
+
 // seed_rodata_strings_upto inserts the cached interned rodata strings whose
 // owning procedure is <= upto into the builder's interning table, advancing
 // pos. The entries are sorted by owner and the replay walks procedures in
@@ -324,8 +373,26 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 	copy(m.reachable, cache.reach)
 	m.reachable_globals = make([]bool, len(program.globals))
 	copy(m.reachable_globals, cache.reach_globals)
-	for tid in cache.needed_ti_keys {
+	changed_set := make([]bool, proc_count)
+	defer delete(changed_set)
+	for ci in changed {
+		if ci >= 0 && ci < proc_count {
+			changed_set[ci] = true
+		}
+	}
+	// Seed the needs canonically: every unchanged procedure's recorded needs
+	// plus the ones no body justifies. A changed procedure's needs are
+	// recomputed from the walk of its new body below - seeding the old ones
+	// and only ever adding would keep the needs of code an edit removed (a
+	// `when` group, say), and their type-info blobs would land in the data
+	// section of a replayed binary that a full build never emits.
+	for tid in cache.other_ti_needs {
 		m.needed_ti_table[tid] = true
+	}
+	for e in cache.proc_ti_needs {
+		if !changed_set[e.proc_index] {
+			m.needed_ti_table[e.tid] = true
+		}
 	}
 	{
 		probe := make([]bool, proc_count)
@@ -338,6 +405,8 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 		defer delete(work)
 		work_g := make([dynamic]int, 0, 8)
 		defer delete(work_g)
+		needs_scratch: map[types.ID]bool
+		defer delete(needs_scratch)
 		map_needs: Map_Op_Needs
 		for ci in changed {
 			if ci < 0 || ci >= proc_count || !cache.reach[ci] {
@@ -347,9 +416,14 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 			if pd.is_foreign {
 				continue
 			}
+			clear(&needs_scratch)
 			for st in pd.stmts {
-				collect_reach_stmt_backend(st, program, probe, &work, probe_g, &work_g, &m.needed_ti_table)
+				collect_reach_stmt_backend(st, program, probe, &work, probe_g, &work_g, &needs_scratch)
 				collect_map_op_needs_stmt(st, &program.types, &map_needs)
+			}
+			for tid in needs_scratch {
+				m.needed_ti_table[tid] = true
+				append(&capture.ti_needs, Ti_Need{proc_index = ci, tid = tid})
 			}
 		}
 		for i in 0 ..< proc_count {
@@ -461,13 +535,16 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 		}
 	}
 
-	changed_set := make([]bool, proc_count)
-	defer delete(changed_set)
-	for ci in changed {
-		if ci >= 0 && ci < proc_count {
-			changed_set[ci] = true
+	// The refreshed entry keeps every unchanged procedure's needs and the
+	// ones no body justifies; a changed procedure's were just re-recorded
+	// from its new body. Together they are the canonical set the seeded walk
+	// above produced, so the next replay starts from the same state.
+	for e in cache.proc_ti_needs {
+		if !changed_set[e.proc_index] {
+			append(&capture.ti_needs, e)
 		}
 	}
+	capture.other_ti_needs = cache.other_ti_needs
 
 	placed := make([]bool, proc_count)
 	defer delete(placed)
@@ -817,6 +894,13 @@ emit_module_identity_replay :: proc(program: ^checked.Program, cache: ^Emit_Cach
 // them (its probe only proves that changed procedures reach nothing new).
 // Neither can represent a set that grew or shrank, and a stale one keeps dead
 // code or omits live code, so a mismatch falls through to a full emit.
+//
+// The same walk computes the canonical type-info needs, and they are required
+// to agree too: a replay reseeds its needs from the cache, so a cached set
+// with entries the program no longer has would emit their type-info blobs into
+// the data section - a different binary from a full build (the divergence the
+// incremental fuzzer found when a `when` group was removed). This is free
+// here: the walk already ran for the reach sets.
 @(private)
 cache_reach_matches :: proc(program: ^checked.Program, cache: ^Emit_Cache, pkg_cache: ^Pkg_Emit_Cache) -> bool {
 	needed: map[types.ID]bool
@@ -836,6 +920,9 @@ cache_reach_matches :: proc(program: ^checked.Program, cache: ^Emit_Cache, pkg_c
 		if r != cache.reach_globals[i] {
 			return false
 		}
+	}
+	if !ti_need_sets_equal(&needed, cache.needed_ti_keys) {
+		return false
 	}
 	return true
 }
@@ -906,6 +993,7 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 			capture: Emit_Capture
 			capture.proc_ranges = make([]Proc_Emit_Range, proc_count)
 			defer delete(capture.proc_ranges)
+			defer delete(capture.ti_needs)
 			image, ok := emit_module_replay(&m, offsets, cache, changed, &capture, stats)
 			if ok {
 				t_st0 := time.tick_now()
@@ -979,6 +1067,8 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 			stats.split_store_ms = time.duration_milliseconds(time.tick_diff(t_st0, time.tick_now()))
 		}
 	}
+	delete(capture.ti_needs)
+	delete(capture.other_ti_needs)
 	return image
 }
 
@@ -1017,12 +1107,20 @@ store_cache :: proc(cache: ^Emit_Cache, m: ^Module_Builder, offsets: []int, capt
 	copy(cache.reach, m.reachable)
 	cache.reach_globals = make([]bool, len(m.reachable_globals))
 	copy(cache.reach_globals, m.reachable_globals)
-	cache.needed_ti_keys = make([]types.ID, len(m.needed_ti_table))
-	ni := 0
-	for tid in m.needed_ti_table {
-		cache.needed_ti_keys[ni] = tid
-		ni += 1
-	}
+	// Per-procedure needs are persisted sorted (map iteration order is not
+	// deterministic); other_ti_needs is sorted for the same reason.
+	slice.sort_by(capture.ti_needs[:], proc(a, b: Ti_Need) -> bool {
+		if a.proc_index != b.proc_index {
+			return a.proc_index < b.proc_index
+		}
+		return a.tid < b.tid
+	})
+	cache.proc_ti_needs = make([]Ti_Need, len(capture.ti_needs))
+	copy(cache.proc_ti_needs, capture.ti_needs[:])
+	cache.other_ti_needs = make([]types.ID, len(capture.other_ti_needs))
+	copy(cache.other_ti_needs, capture.other_ti_needs)
+	slice.sort(cache.other_ti_needs)
+	emit_cache_derive_needed_ti(cache)
 
 	cache.text = make([]u8, len(m.e.code))
 	copy(cache.text, m.e.code[:])
@@ -1210,6 +1308,36 @@ emit_persist_debug_env :: proc() -> bool {
 	return ok && v != "" && v != "0"
 }
 
+// ti_need_sets_equal reports whether the needed set is exactly `keys`. The
+// keys of a persisted cache are deduplicated, so equal lengths plus a subset
+// check is set equality.
+@(private)
+ti_need_sets_equal :: proc(needed: ^map[types.ID]bool, keys: []types.ID) -> bool {
+	if len(needed^) != len(keys) {
+		return false
+	}
+	for tid in keys {
+		if !needed[tid] {
+			return false
+		}
+	}
+	return true
+}
+
+// ti_need_keys_sorted drains a need set into one sorted array: map iteration
+// order is not deterministic and the result is persisted.
+@(private)
+ti_need_keys_sorted :: proc(needed: ^map[types.ID]bool) -> []types.ID {
+	out := make([]types.ID, len(needed^))
+	n := 0
+	for tid in needed {
+		out[n] = tid
+		n += 1
+	}
+	slice.sort(out)
+	return out
+}
+
 // replay_type_info re-applies the previous type-info result when nothing that
 // determines it changed: the same requested type ids in the same order, the
 // same type-table relocations, and unchanged .data before the blobs. The
@@ -1217,6 +1345,16 @@ emit_persist_debug_env :: proc() -> bool {
 @(private)
 replay_type_info :: proc(m: ^Module_Builder, cache: ^Emit_Cache, ti_start: int) -> bool {
 	if cache == nil || !cache.valid {
+		return false
+	}
+	// The cached region holds the type-info blobs of the cached need closure.
+	// A need without an emitted fixup (an interface conversion bakes the
+	// dynamic type id, a typeid literal is an immediate) leaves no trace in
+	// the fixup lists checked below, so the need set itself must be equal or a
+	// blob the program no longer needs is reused silently. Equal raw sets
+	// close identically: the type table fingerprint is a shape guard.
+	if !ti_need_sets_equal(&m.needed_ti_table, cache.needed_ti_keys) {
+		if emit_persist_debug_env() { fmt.eprintfln("emit replay: type info not replayed: needed set differs (%d/%d)", len(m.needed_ti_table), len(cache.needed_ti_keys)) }
 		return false
 	}
 	if len(cache.ti_addends) != len(m.ti_fixups) || len(cache.ti_table_relocs) != len(m.ti_table_relocs) {

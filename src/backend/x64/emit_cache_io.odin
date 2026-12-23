@@ -29,7 +29,7 @@ import elf "../../object/elf"
 EMIT_CACHE_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'E', 'C', '0', '1'}
 
 @(private)
-EMIT_CACHE_VERSION :: u16(6)
+EMIT_CACHE_VERSION :: u16(7)
 
 @(private)
 EIO_Writer :: struct {
@@ -342,6 +342,7 @@ emit_cache_export :: proc(cache: ^Emit_Cache, hashes: []Proc_Hash, names: []stri
 	est += (len(cache.bounds_fixups) + len(cache.ti_table_relocs) + len(cache.global_offsets) + len(cache.tls_offsets)) * 8
 	est += (len(cache.hasher_entries) + len(cache.equal_entries) + len(cache.map_info_entries) + len(cache.map_cell_entries)) * 16
 	est += len(cache.reach) + len(cache.reach_globals) + len(cache.needed_ti_keys) * 8 + len(cache.ti_addends) * 8
+	est += len(cache.proc_ti_needs) * (size_of(Ti_Need) + 4) + len(cache.other_ti_needs) * 8
 	for e in cache.rodata_strings {
 		est += len(e.key) + 24
 	}
@@ -376,7 +377,12 @@ emit_cache_export :: proc(cache: ^Emit_Cache, hashes: []Proc_Hash, names: []stri
 
 	eio_pod_write(&w, cache.reach)
 	eio_pod_write(&w, cache.reach_globals)
-	eio_pod_write(&w, cache.needed_ti_keys)
+	// The type-info needs are stored split (per procedure and the rest), never
+	// as the merged set: a replay must be able to replace a changed
+	// procedure's needs instead of only adding to the old ones. needed_ti_keys
+	// is derived from these on import.
+	eio_pod_write(&w, cache.proc_ti_needs)
+	eio_pod_write(&w, cache.other_ti_needs)
 	eio_bytes(&w, cache.text)
 	eio_bytes(&w, cache.rodata)
 	eio_bytes(&w, cache.data)
@@ -490,7 +496,11 @@ emit_cache_import :: proc(data: []u8, cache: ^Emit_Cache, hashes: ^[]Proc_Hash, 
 
 	cache.reach = eio_pod_read(&r, bool)
 	cache.reach_globals = eio_pod_read(&r, bool)
-	cache.needed_ti_keys = eio_pod_read(&r, types.ID)
+	cache.proc_ti_needs = eio_pod_read(&r, Ti_Need)
+	cache.other_ti_needs = eio_pod_read(&r, types.ID)
+	if r.ok {
+		emit_cache_derive_needed_ti(cache)
+	}
 	if b := eio_rbytes(&r); b != nil {
 		cache.text = make([]u8, len(b))
 		copy(cache.text, b)

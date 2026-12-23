@@ -99,13 +99,22 @@ byte is replayed:
 4. **Program shape**: `x64.emit_cache_compatible` - procedure/global/type
    counts, the type-table fingerprint, reach sets, and that the previous
    emission needed no shared helper code.
-5. **Per-procedure hashes**: the changed list is every reachable procedure
+5. **Type-info needs**: the canonical need set of the program (the same walk
+   over the cached reach set that validates the reach sets) must equal the
+   cached one - the replay reseeds its needs from the cache, so a need the
+   program no longer has would emit a type-info blob a full build never emits.
+   A replay also refuses when a changed procedure's own need set differs from
+   its cached one (the cached set is split per procedure for exactly this
+   replacement, see section 6), and the type-info region is only replayed
+   when the merged set is unchanged: a blob can be required with no emitted
+   fixup naming it, so equal fixup lists do not prove the region reusable.
+6. **Per-procedure hashes**: the changed list is every reachable procedure
    whose current content hash differs from the stored one. Everything else is
    replayed; the changed ones are re-emitted, and the replay itself refuses
    (falling back to a full emission) if a changed procedure moves `.data` or
    `.rodata`, if reachability changed, or if a cached helper target cannot be
    remapped to a replayed procedure.
-6. **Pure replay (no changed procedure)**: every reachable procedure must have
+7. **Pure replay (no changed procedure)**: every reachable procedure must have
    a valid cached range, and the cached module is returned verbatim - shared
    helper code included (section 5.1). A non-empty changed list replays the
    unchanged procedures too, reusing cached helper state only where the text
@@ -177,7 +186,7 @@ remapped.
 
 ## 6. Format
 
-`src/backend/x64/emit_cache_io.odin`, version 6:
+`src/backend/x64/emit_cache_io.odin`, version 7:
 
 ```
 magic[8] "ODINEC01"
@@ -185,7 +194,7 @@ u16 version, u16 flags
 u32 n_hashes   (u64 a, u64 b, string name)*
 bool valid, bool freestanding, u32 backend,
 int proc_count, int global_count, int type_count, u64 types_fp, bool helpers_empty,
-pod[] reach, pod[] reach_globals, pod[] needed_ti_keys,
+pod[] reach, pod[] reach_globals, pod[] proc_ti_needs, pod[] other_ti_needs,
 bytes text, bytes rodata, bytes data,
 u32 n_relocations (EIO_Reloc, string symbol)*,
 pod[] offsets, Proc_Emit_Range entry, pod[] proc_ranges,
@@ -205,6 +214,14 @@ int tls_block_size, int tls_align, int tls_registry_off, int tls_lock_off, int t
 local to one compiler and machine; the compiler fingerprint is part of the
 key). The driver wraps it with a 52-byte header binding magic, version, key,
 payload length and the globals fingerprint.
+
+The type-info need set is stored split: `proc_ti_needs` is one
+`(procedure index, type id)` pair per need of one procedure body (sorted), and
+`other_ti_needs` holds the needs no body justifies (typeid globals, pruned
+emission records). The merged set, `Emit_Cache.needed_ti_keys`, is derived on
+import and is stored *before* the emitter's type-info closure: a replay reseeds
+from the split form and runs the closure again, so a need that only removed
+code justified cannot survive.
 
 Size on `hello`-class programs (fmt imported, 1109 procedures): 1.77 MB. Load
 (read + parse + hash validation) costs 8.2 ms, save costs 5.1 ms, against the
@@ -944,3 +961,36 @@ in-range wrong span would silently replay the wrong call targets. Replayed
 procedures are now captured with `emit_range` over the live array lengths,
 exactly like fully emitted ones. Reproduced on `testing` seed 21 (crash at
 step 66 before, 100 clean steps after).
+
+## The type-info need set is replayed exactly (found by `tools/incr_edit_fuzz.py`, 2026-12-23)
+
+A partial replay seeded `m.needed_ti_table` from the cached set and only ever
+added to it: a changed procedure's new body was walked, but the needs its old
+body justified stayed, and the dense type-info table emitted their blobs. The
+replayed binary was 528 bytes larger than a full build of the same source
+(behavior identical; fuzzer seed 7, `docs/incr_fuzz.md`). The cached reach set
+is reused the same way, but it is protected: a recheck that loses a procedure
+reference already refuses and drops the entry, and a changed procedure that
+reaches anything new is refused by the replay's probe. Needs had no such
+protection.
+
+Three pieces close it:
+
+- the cache stores the need set split - one `(procedure, type id)` pair per
+  body-justified need plus the needs no body justifies (typeid globals, pruned
+  emission records; recorded where they are added, so a need both a body and a
+  global justify is stored in both) - and a partial replay starts from the
+  unchanged procedures' needs and that remainder, replacing every changed
+  procedure's needs with the walk of its new body;
+- a loaded entry is validated against the canonical need set (the walk already
+  runs to validate the reach sets, so the comparison is free);
+- the type-info region is only replayed when the merged need set is unchanged.
+  The region's blobs can be required with no emitted fixup naming them (an
+  interface conversion bakes the dynamic type id, a typeid literal is an
+  immediate), so matching fixup lists did not prove it reusable; a stale blob
+  was re-applied verbatim.
+
+e2e: `emit_replay_ti_needs_recomputed_daemon` (a served request, the reach
+already verified) and `emit_replay_ti_needs_recomputed_fresh_process` (the
+entry loaded from disk); both binaries differ from a full build without the
+fix.

@@ -22,7 +22,8 @@ test_emit_cache_export_round_trip :: proc(t: ^testing.T) {
 	src.helpers_empty = true
 	src.reach = []bool{true, false}
 	src.reach_globals = []bool{true}
-	src.needed_ti_keys = []types.ID{3, 5}
+	src.proc_ti_needs = []Ti_Need{{proc_index = 1, tid = 3}}
+	src.other_ti_needs = []types.ID{5}
 	src.text = []u8{1, 2, 3, 4}
 	src.rodata = []u8{9}
 	src.data = []u8{7, 7}
@@ -83,6 +84,13 @@ test_emit_cache_export_round_trip :: proc(t: ^testing.T) {
 	testing.expect_value(t, dst.helpers_empty, true)
 	testing.expect_value(t, len(dst.reach), 2)
 	testing.expect_value(t, dst.reach[1], false)
+	testing.expect_value(t, len(dst.proc_ti_needs), 1)
+	testing.expect_value(t, dst.proc_ti_needs[0].proc_index, 1)
+	testing.expect_value(t, dst.proc_ti_needs[0].tid, types.ID(3))
+	testing.expect_value(t, dst.other_ti_needs[0], types.ID(5))
+	testing.expect_value(t, len(dst.needed_ti_keys), 2)
+	testing.expect_value(t, dst.needed_ti_keys[0], types.ID(3))
+	testing.expect_value(t, dst.needed_ti_keys[1], types.ID(5))
 	testing.expect_value(t, len(dst.text), 4)
 	testing.expect_value(t, dst.text[3], u8(4))
 	testing.expect_value(t, len(dst.relocations), 1)
