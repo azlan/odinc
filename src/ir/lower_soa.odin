@@ -777,7 +777,11 @@ lower_soa_merge :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 }
 
 // bytes_differ compares two memory objects of `size` bytes and returns a
-// bool value: an unrolled chunk-wise xor accumulation.
+// bool value: per chunk a xor, then `!= 0`, or-ed together. The boolean is
+// accumulated, not the xor words: chunks have different integer types (u64,
+// then u32/u16/u8 for the tail) and or-ing a narrow chunk into a wide
+// accumulator truncates the wide one - a 12-byte element that only differed
+// in its second word compared "equal" and the merge dropped the write.
 @(private)
 bytes_differ :: proc(l: ^Lowerer, a, b: Value_ID, size: int) -> Value_ID {
 	acc: Value_ID = INVALID_VALUE
@@ -802,13 +806,14 @@ bytes_differ :: proc(l: ^Lowerer, a, b: Value_ID, size: int) -> Value_ID {
 		va := load(&l.b, pa, chunk_type)
 		vb := load(&l.b, pb, chunk_type)
 		x := binary(&l.b, .Xor, chunk_type, va, vb)
-		acc = x if acc == INVALID_VALUE else binary(&l.b, .Or, chunk_type, acc, x)
+		nz := icmp(&l.b, .Ne, types.BOOL, x, const_int(&l.b, chunk_type, 0))
+		acc = nz if acc == INVALID_VALUE else binary(&l.b, .Or, types.BOOL, acc, nz)
 		off += chunk
 	}
 	if acc == INVALID_VALUE {
 		return const_int(&l.b, types.BOOL, 0)
 	}
-	return icmp(&l.b, .Ne, types.BOOL, acc, const_int(&l.b, fn_operand_type(l, acc), 0))
+	return acc
 }
 
 // lower_soa_pointer_make lowers `&x[i]` on an #soa value: the 16-byte

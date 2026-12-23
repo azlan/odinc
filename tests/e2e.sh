@@ -17688,6 +17688,37 @@ main :: proc() -> int {
 	return 42
 }'
 
+# The `for &v` write-back merge compares each column leaf against the
+# iteration snapshot in chunks (u64, then u32/u16/u8 for the tail). The chunk
+# xors used to be or-ed into the first chunk's u64 word, so a 12-byte nested
+# struct that only differed in its second word looked unchanged under the SSA
+# backend and the write was dropped.
+_SOA_FOR_REF_NESTED_MIDDLE_FIELD='package main
+
+In :: struct {
+	p: i32,
+	q: i32,
+	r: i32,
+}
+
+V :: struct {
+	n: In,
+}
+
+main :: proc() -> int {
+	h: #soa[dynamic]V
+	defer delete(h)
+	append(&h, V{}, V{})
+	for &e, i in h {
+		e.n.q = i32(10 + i)
+	}
+	if h[0].n.q != 10 || h[1].n.q != 11 { return 1 }
+	if h[0].n.p != 0 || h[0].n.r != 0 { return 2 }
+	return 42
+}'
+build_and_run soa_for_ref_nested_middle_field 42 "$_SOA_FOR_REF_NESTED_MIDDLE_FIELD"
+build_and_run_ssa soa_for_ref_nested_middle_field_ssa 42 "$_SOA_FOR_REF_NESTED_MIDDLE_FIELD"
+
 # Ranging over an element through a '#soa^' pointer (`ep^`): the loop indexes
 # through the pointer, so a `for &v` body writes the element's real columns,
 # and the plain value loop reads them.
