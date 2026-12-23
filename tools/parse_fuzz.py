@@ -410,6 +410,76 @@ def mut_line_op(rng, data):
     return b"\n".join(lines)
 
 
+# "Gentle" mutators keep the input lexically valid much longer (they edit
+# token text or whole lines instead of the byte stream), so a mutated seed
+# reaches the parser and sema instead of dying in the lexer.
+
+IDENT_POOL = [
+    b"main", b"proc", b"struct", b"union", b"enum", b"int", b"string", b"T",
+    b"_", b"x", b"when", b"foreign", b"map", b"bit_set", b"#soa", b"#assert",
+    b"context", b"allocator", b"defer", b"using", b"import", b"package",
+]
+
+NUMBER_POOL = [
+    b"0", b"-1", b"0xFFFFFFFFFFFFFFFF", b"0x7FFFFFFFFFFFFFFF", b"1e999",
+    b"9223372036854775808", b"18446744073709551616", b"0b", b"0o8", b"0x",
+    b"1_000_000", b"999999999999999999999999999999", b"1e-999", b"0..0",
+]
+
+STRING_POOL = [
+    b'"%v"', b'"\\u{110000}"', b'"\\u{"', b'"\\x"', b'"\\%"', b'"\xff"',
+    b'"{}"', b'"%!(EXTRA)"', b'"\\q"', b'"', b'`', b'"#"',
+]
+
+
+def _token_spans(data):
+    import re
+    return [(m.start(), m.end(), m.group()) for m in
+            re.finditer(rb"[A-Za-z_][A-Za-z0-9_]*|[0-9][0-9A-Za-z_.]*|\"[^\"\n]*\"?|`[^`]*`?|\S", data)]
+
+
+def mut_ident_rename(rng, data):
+    spans = _token_spans(data)
+    idents = [s for s in spans if s[2][:1].isalpha() or s[2][:1] == b"_"]
+    if not idents:
+        return data
+    start, end, _ = rng.choice(idents)
+    return data[:start] + rng.choice(IDENT_POOL) + data[end:]
+
+
+def mut_number_tweak(rng, data):
+    spans = _token_spans(data)
+    nums = [s for s in spans if s[2][:1].isdigit()]
+    if not nums:
+        return data
+    start, end, _ = rng.choice(nums)
+    return data[:start] + rng.choice(NUMBER_POOL) + data[end:]
+
+
+def mut_string_content(rng, data):
+    spans = _token_spans(data)
+    strs = [s for s in spans if s[2][:1] in (b'"', b"`")]
+    if not strs:
+        return data
+    start, end, _ = rng.choice(strs)
+    return data[:start] + rng.choice(STRING_POOL) + data[end:]
+
+
+def mut_comment_content(rng, data):
+    """Inject lexer-hostile text into (or open) a comment."""
+    pos = rng.range(len(data) + 1)
+    junk = rng.choice([b"/*", b"*/", b"//", b"\x00", b"\xff\xfe", b"\n", b"/*/*/",
+                      b"//\\", b"/*\n", b"#+"])
+    return data[:pos] + junk + data[pos:]
+
+
+def mut_prepend_header(rng, data):
+    """Give a broken file a package header so it parses further."""
+    if data.lstrip().startswith(b"package"):
+        return data
+    return b"package main\n\n" + data
+
+
 MUTATORS = [
     (mut_flip_byte, 8),
     (mut_insert_junk, 6),
@@ -425,6 +495,11 @@ MUTATORS = [
     (mut_crlf, 1),
     (mut_token_op, 6),
     (mut_line_op, 4),
+    (mut_ident_rename, 5),
+    (mut_number_tweak, 3),
+    (mut_string_content, 3),
+    (mut_comment_content, 3),
+    (mut_prepend_header, 2),
 ]
 
 

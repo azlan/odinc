@@ -2330,6 +2330,16 @@ when true {
 }
 }'
 
+# Past MAX_NESTING_DEPTH the parser must stop descending: reporting the depth
+# error but continuing to recurse overflowed the stack on deeply nested input.
+deep_nesting_text='package main
+main :: proc() { x := '
+for ((deep_i = 0; deep_i < 100000; deep_i++)); do deep_nesting_text+='('; done
+deep_nesting_text+='1'
+for ((deep_i = 0; deep_i < 100000; deep_i++)); do deep_nesting_text+=')'; done
+deep_nesting_text+=' }'
+expect_reject deep_nesting "Code nested too deeply" "$deep_nesting_text"
+
 expect_reject redeclaration "redeclaration" 'package main
 main :: proc() -> int {
 	x := 1

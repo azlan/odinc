@@ -483,6 +483,14 @@ parse_check_nesting :: proc(p: ^Parser, depth: int, token: Token) {
 	if depth > MAX_NESTING_DEPTH && !p.nesting_error_reported {
 		p.nesting_error_reported = true
 		syntax_error(p, token, "Code nested too deeply: the limit is %d levels. Break it apart into smaller pieces", MAX_NESTING_DEPTH)
+		// Recovery: give up on the rest of the file instead of unwinding
+		// through the remaining recursion.  The limit exists precisely because
+		// the recursive descent would otherwise exhaust the stack on hostile
+		// input (the official parser exits here for the same reason); draining
+		// to EOF lets every enclosing frame see the end and return.
+		for p.curr_token.kind != .Token_EOF {
+			advance_token(p)
+		}
 	}
 }
 
