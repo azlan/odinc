@@ -109,8 +109,9 @@ the reference form and passes on both backends.
   explicit file (`diag.add` only). Example: an undeclared identifier in
   `lib/lib.odin` is reported as `main.odin:<line>:<col>` computed from the
   offset in the wrong text. This is a diagnostics-quality issue, not a
-  rejection: nothing fails to compile because of it. A proper fix needs
-  position identity (file id per token) or per-procedure file plumbing through
-  the checker; it is not attempted here.
+  rejection: nothing fails to compile because of it.
+  **Fixed** by per-declaration file plumbing through the checker plus a source
+  map on the diagnostic list: see `docs/diag_positions.md` and
+  `tools/diag_positions.py`.
 - `llvm.test_emit_llvm_scalar_corpus` fails in `src/backend/llvm`'s test run,
   the pre-existing known failure (LLVM backend development is paused).
