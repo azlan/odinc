@@ -196,6 +196,7 @@ e2e_run_async() {
 	fi
 }
 
+
 flush_e2e_jobs() {
 	while (( E2E_PENDING > 0 )); do
 		wait -n || true
@@ -29969,6 +29970,89 @@ main :: proc() {
 	soa[0] = V{id = 200, flag = 2}
 	assert(i0 == 100 && f0 == 1 && e0.id == 100 && e0.flag == 1)
 	assert(soa[0].id == 200 && soa[0].flag == 2)
+}
+'
+
+# A zero-sized aggregate in a generic procedure. The [10]T array literal of
+# zero-sized elements leaves only address computations, so the lea
+# address-hold peephole reuses a register for the literal's base. The dead
+# write it removed was recorded with a stale start, and the next removal
+# resized the code buffer *up*, splicing zero bytes into the instruction
+# stream: the loop then ran on a bogus base and stored through r8 = 0
+# (segfault in tests/internal test_abi_records under the direct emitter).
+# The source is the minimized official abi_many/abi_check shape.
+build_and_run zero_sized_generic_many_args 0 'package main
+
+Z :: struct{}
+
+abi_check :: #force_no_inline proc "contextless" (p: ^$T, s: u64, what: string, arg: int) {
+	want: T
+	_ = want
+	_ = p
+	_ = s
+}
+
+abi_fill :: #force_no_inline proc(p: ^Z, s: u64) {
+	_ = p
+	_ = s
+}
+
+abi_many :: #force_no_inline proc(a0: $T, a1, a2, a3, a4, a5, a6, a7, a8, a9: T) -> T {
+	for &arg, i in ([10]T{a0, a1, a2, a3, a4, a5, a6, a7, a8, a9}) {
+		abi_check(&arg, u64(i), "many", i)
+	}
+	r: T
+	p := &r
+	_ = p
+	return r
+}
+
+main :: proc() {
+	Z0 :: struct{}
+	Z1 :: distinct struct{}
+	Z2 :: [0]int
+	Z3 :: struct { a: [0]int }
+	{ v: [10]Z0; n := abi_many(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]); _ = n }
+	{ v: [10]Z1; n := abi_many(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]); _ = n }
+	{ v: [10]Z2; n := abi_many(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]); _ = n }
+	{ v: [10]Z3; n := abi_many(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]); _ = n }
+}
+'
+build_and_run_ssa zero_sized_generic_many_args_ssa 0 'package main
+
+Z :: struct{}
+
+abi_check :: #force_no_inline proc "contextless" (p: ^$T, s: u64, what: string, arg: int) {
+	want: T
+	_ = want
+	_ = p
+	_ = s
+}
+
+abi_fill :: #force_no_inline proc(p: ^Z, s: u64) {
+	_ = p
+	_ = s
+}
+
+abi_many :: #force_no_inline proc(a0: $T, a1, a2, a3, a4, a5, a6, a7, a8, a9: T) -> T {
+	for &arg, i in ([10]T{a0, a1, a2, a3, a4, a5, a6, a7, a8, a9}) {
+		abi_check(&arg, u64(i), "many", i)
+	}
+	r: T
+	p := &r
+	_ = p
+	return r
+}
+
+main :: proc() {
+	Z0 :: struct{}
+	Z1 :: distinct struct{}
+	Z2 :: [0]int
+	Z3 :: struct { a: [0]int }
+	{ v: [10]Z0; n := abi_many(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]); _ = n }
+	{ v: [10]Z1; n := abi_many(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]); _ = n }
+	{ v: [10]Z2; n := abi_many(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]); _ = n }
+	{ v: [10]Z3; n := abi_many(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]); _ = n }
 }
 '
 

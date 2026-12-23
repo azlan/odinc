@@ -426,7 +426,8 @@ peep_dead_trackable :: proc(reg: Reg) -> bool {
 // `dead_start`, so callers must use the result (not their captured `start`)
 // for every position they record afterwards - a record anchored on the old
 // position can later resize the code buffer *up*, filling the gap with zero
-// bytes that execute as garbage instructions.
+// bytes that execute as garbage instructions, and a following peep_dead_record
+// must span the emitted bytes exactly.
 @(private)
 peep_dead_before :: proc(e: ^Emitter, reg: Reg, start: int) -> int {
 	if !peep_dead_trackable(reg) {

@@ -668,6 +668,26 @@ test_mov_peephole_store_load :: proc(t: ^testing.T) {
 	})
 }
 
+// peep_dead_before can remove the instruction it reports dead, so the caller's
+// captured start is stale afterwards. The following dead-write record must
+// span the bytes that were really emitted: with a stale start the next
+// removal resized the buffer *up*, splicing zero bytes into the stream (a
+// zero-sized-type aggregate copy hit this through the lea address-hold path).
+@(test)
+test_peep_dead_record_start_after_removal :: proc(t: ^testing.T) {
+	e: Emitter
+	emitter_init(&e, 64)
+	defer emitter_destroy(&e)
+	e.peep.enabled = true
+
+	lea_r64_m64(&e, .RAX, .RBP, -8)     // dead: overwritten by the mov
+	mov_r64_r64(&e, .RAX, .RCX)         // removes the lea, is dead itself
+	lea_r64_m64(&e, .RAX, .RBP, -16)    // removes the mov, emits the lea
+	expect_code(t, e.code[:], []u8{
+		0x48, 0x8D, 0x45, 0xF0, // lea rax, [rbp-16]
+	})
+}
+
 @(test)
 test_mov_peephole_widths_and_aliasing :: proc(t: ^testing.T) {
 	e: Emitter

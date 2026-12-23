@@ -94,7 +94,47 @@ First bad commit: `e529b867` (parent `58cea187` is clean). The commit only
 touches `src/sema/sema.odin` (8 added lines mirroring alias writes through
 `name_index_set_alias`), so it likely exposes a latent zero-sized-type bug
 rather than containing the emitter fault itself; classification: **odinc-only
-regression**, not fixed here (report-only task).
+regression**.
+
+## Zero-sized-type wild write: root cause and fix
+
+Follow-up (same day): the crash was root-caused in the direct x64 encoder's
+peephole optimizer (`src/backend/x64/encoder.odin`), not in sema. `e529b867`
+only shifted inlining and temp layout enough to expose it.
+
+- `peep_dead_before` can *remove* the instruction it just reported dead and
+  shrink the code buffer.
+- Its callers captured `start := len(e.code)` before that removal and then
+  passed the stale `start` to `peep_dead_record`: the recorded dead-write span
+  began after the instruction had really been re-emitted (an inverted
+  `[start, end)` with `start > end`).
+- The next `peep_dead_before` saw `dead_end == start` (both the current code
+  length) and did `resize(&e.code, dead_start)` - resizing *up*, splicing zero
+  bytes into the middle of the instruction stream.
+- The corrupted stream stored a byte through `r8 = 0`
+  (`mov %r9b,-0x77(%r8)`), the wild write valgrind placed 16 MB below the
+  thread stack.
+
+The trigger is a zero-sized aggregate in a generic procedure: the
+`[10]T{a0..a9}` array literal leaves only address computations, the lea
+address-hold peephole reuses a register for the literal's base, and the
+dead-write chain then removes the surrounding leas. Any type would do once the
+chain lines up; zero-sized elements made the whole literal pure address
+arithmetic.
+
+Fix: `peep_dead_before` returns the position the current instruction really
+starts at (the removed instruction's start), and every caller updates `start`
+from it before recording the dead write.
+
+Verification: the minimized repro (`abi_many` with ten zero-sized params, a
+`for &arg, i in [10]T{...}` loop and `&r`), the official
+`tests/internal/test_abi_conformance.odin` (4/4 tests; it previously
+SIGSEGV'd in `test_abi_records$file0`), the merged internal program (390 tests,
+only the known `test_type_info_subtype_records` merge artifact fails), the
+encoder unit test `test_peep_dead_record_start_after_removal`, and the
+`zero_sized_generic_many_args` direct/SSA e2e cases. The SSA backend was never
+affected: the peephole is only enabled for the direct statement emitter.
+
 
 ## Not applicable
 
