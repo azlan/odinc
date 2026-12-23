@@ -97,6 +97,26 @@ attempt is still not shippable: with the marker bypassed it now reaches
 emission and traps on a global initializer whose target global the pruned
 check did not materialize, so the marker keeps doing its job.
 
+Status after the canonical-program-order round (2026-12-23): the program's
+procedure list is now renumbered canonically after checking
+(`checked.program_reorder_procs`), so a pruned and a full check emit in the
+same order. `tools/pruned_diff.sh --force` reports `binary: IDENTICAL` (0 of
+148 type-info keys shifted) and the seven emit-replay/session e2e cases that
+an emission-only order change broke all pass. The retry itself is unchanged:
+the remaining marker causes are still the pruned-package names (`raw_data`, a
+false positive, and `atomic_*` procedures aliasing intrinsic stubs) plus
+`__ptr_literal` global-init targets. With the marker bypassed the pruned OLS
+attempt still traps in `emit_global_inits`: the interface descriptors of
+`core:math`'s constants (`INT_ZERO`, `INT_ONE`, `INT_NAN`, `INT_INF`, ...)
+point at synthetic `__ptr_literal` globals, which are neither uniquely named
+nor exported, so a pruned check cannot materialize them. Interleaved medians
+against the previous compiler (5 rounds, private warm caches, whole-program
+image removed per run): 595.1 ms before vs 608.8 ms after - the canonical
+order and always-on instantiation-key capture cost ~2%, and the retry is
+still paid. Removing the retry needs the interface to carry those synthetic
+globals (or the init descriptors' data inline), which is the remaining
+interface-payload work.
+
 ## 4. Cold builds
 
 OLS cold build, private cache removed per run, `-show-timings`, medians of 5.
