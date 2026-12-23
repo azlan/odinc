@@ -926,6 +926,7 @@ global_init_to_interface :: proc(program: ^checked.Program, it: checked.Global_I
 			// its type, data and nested descriptors inline so a pruned check
 			// can recreate it.
 			out.has_backing = true
+			out.target_name = name
 			out.backing_type_key = types.type_key(&program.types, tg.type)
 			// The payload must carry the type the key names.
 			if d_roots != nil {

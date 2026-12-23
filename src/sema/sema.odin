@@ -10472,6 +10472,75 @@ eval_pointer_address :: proc(env: ^Const_Env, e: ^ast.Expr) -> (target: int, tar
 	return target_global, target_off, types.add_pointer(env.tt, value_type), true
 }
 
+// synthetic_literal_name names a compiler-created global that holds the
+// address of an aggregate literal in a pointer initializer. The name is
+// derived from the literal's content, so it is the same in every process that
+// evaluates the same initializer: a pruned check recreates the global from an
+// interface descriptor under the same name and the global layout matches a
+// full check.
+@(private)
+synthetic_mix :: proc(h: ^u64, v: u64) {
+	h^ ~= v
+	h^ *= 0x0000_0100_0000_01b3
+}
+
+@(private)
+synthetic_mix_str :: proc(h: ^u64, s: string) {
+	for i in 0 ..< len(s) {
+		synthetic_mix(h, u64(s[i]))
+	}
+	synthetic_mix(h, u64(len(s)))
+}
+
+// synthetic_global_is_local reports compiler-created globals whose names carry
+// a process-local index (and so must be hashed by content, not name).
+@(private)
+synthetic_global_is_local :: proc(name: string) -> bool {
+	return strings.has_prefix(name, "__slice_data_") || strings.has_prefix(name, "__ptr_literal")
+}
+
+@(private)
+synthetic_init_hash :: proc(h: ^u64, program: ^checked.Program, tt: ^types.Table, inits: []checked.Global_Init, depth: int) {
+	for &it in inits {
+		synthetic_mix(h, u64(it.kind))
+		synthetic_mix(h, u64(it.offset))
+		synthetic_mix(h, u64(it.target_offset))
+		synthetic_mix(h, u64(it.length))
+		for b in it.bytes {
+			synthetic_mix(h, u64(b))
+		}
+		if it.target >= 0 && it.target < len(program.globals) {
+			tg := &program.globals[it.target]
+			if synthetic_global_is_local(tg.name) && depth < 8 {
+				tk := types.type_key(tt, tg.type)
+				synthetic_mix_str(h, tk)
+				delete(tk)
+				for b in tg.aggregate_bytes {
+					synthetic_mix(h, u64(b))
+				}
+				synthetic_init_hash(h, program, tt, tg.inits[:], depth + 1)
+			} else {
+				synthetic_mix_str(h, tg.name)
+			}
+		}
+	}
+}
+
+@(private)
+synthetic_literal_name :: proc(program: ^checked.Program, tt: ^types.Table, t: types.ID, buf: []u8, inits: []checked.Global_Init) -> string {
+	h: u64 = 0xcbf2_9ce4_8422_2325
+	tk := types.type_key(tt, t)
+	synthetic_mix_str(&h, tk)
+	delete(tk)
+	synthetic_mix(&h, u64(len(buf)))
+	for b in buf {
+		synthetic_mix(&h, u64(b))
+	}
+	synthetic_mix(&h, u64(len(inits)))
+	synthetic_init_hash(&h, program, tt, inits, 0)
+	return fmt.aprintf("__ptr_literal$%016x", h)
+}
+
 @(private)
 eval_pointer_literal_address :: proc(env: ^Const_Env, e: ^ast.Expr) -> (target: int, target_offset: int, ptr_type: types.ID, handled: bool, ok: bool) {
 	if e == nil || e.kind != .Address_Of || e.left == nil || env.program == nil {
@@ -10501,7 +10570,7 @@ eval_pointer_literal_address :: proc(env: ^Const_Env, e: ^ast.Expr) -> (target: 
 	}
 	gi := len(env.program.globals)
 	append_fast(&env.program.globals, checked.Global{
-		name = "__ptr_literal",
+		name = synthetic_literal_name(env.program, env.tt, lit_t, buf, lit_inits[:]),
 		type = lit_t,
 		aggregate_bytes = buf,
 		inits = lit_inits,
@@ -49526,9 +49595,23 @@ append_interface_global_inits :: proc(program: ^checked.Program, g_index: int, l
 				if btid == types.INVALID {
 					return false
 				}
+				// The synthetic global's name is content-derived: reuse the
+				// one this program already created (if any) so the global
+				// layout matches a full check.
+				name_lit := it.target_name
+				if name_lit != "" {
+					if existing_lit := find_global(program, name_lit); existing_lit >= 0 {
+						ci.target = existing_lit
+						g = &program.globals[g_index]
+						append_fast(&g.inits, ci)
+						continue
+					}
+				} else {
+					name_lit = fmt.aprintf("__ptr_literal$iface_%d", len(program.globals))
+				}
 				backing_index_lit := len(program.globals)
 				bg_lit := checked.Global{
-					name = fmt.aprintf("__ptr_literal$iface_%d", backing_index_lit),
+					name = name_lit,
 					type = btid,
 				}
 				if it.backing_bytes != nil {
