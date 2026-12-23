@@ -228,7 +228,7 @@ lenient side and no valid program is rejected):
 | --- | --- | --- |
 | `p05` | `proc(a: #sparse[$E]$T)` with `#sparse[E]int` | oracle cannot infer through `#sparse`; odinc binds E. |
 | `p07` | `[$N]$T` from `D :: distinct [3]int` | oracle reports `[0]$T`; odinc infers N=3, T=int. |
-| `p16` | `g := f` for a procedure group | oracle: "Cannot determine type from overloaded procedure"; odinc resolves the group per call. |
+| `p16` | `g := f` for a procedure group | oracle: "Cannot determine type from overloaded procedure"; odinc resolves the group to one member at the assignment (concrete over generic), so `g(3.5)` then fails on the int member. |
 | `p17` | passing a group to `$P/proc(int) -> string` | oracle rejects the group as a poly argument; odinc picks the matching member. |
 | `q21` | map literal with no `#+feature dynamic-literals` | oracle gates dynamic literals behind the feature flag; odinc does not. |
 | `q34` | two `using` fields exposing the same member name | oracle rejects the duplicate promoted name; odinc accepts. |
