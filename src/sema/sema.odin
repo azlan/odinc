@@ -26787,6 +26787,39 @@ const_string_expr_bytes :: proc(tt: ^types.Table, expr: ^checked.Expr) -> ([]u8,
 	return nil, false
 }
 
+// is_negated_numeric_literal reports a `-<numeric literal>` checked expr: the
+// reference keeps it an untyped constant (it can still convert to a matrix
+// element type, a float, or a width-chosen integer).
+@(private)
+is_negated_numeric_literal :: proc(expr: ^checked.Expr) -> bool {
+	if expr == nil || expr.kind != .Unary || expr.unary_op != .Neg || expr.left == nil {
+		return false
+	}
+	return expr.left.kind == .Int_Literal || expr.left.kind == .Float_Literal
+}
+
+// const_numeric_operand reports whether a checked expr is an untyped numeric
+// constant that can initialize a scalar: a literal, a negated literal, or a
+// folded constant float/int expression (`1.0/3.0`).
+@(private)
+const_numeric_operand :: proc(c: ^Checker, expr: ^checked.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	if expr.kind == .Int_Literal || expr.kind == .Float_Literal {
+		return true
+	}
+	if is_negated_numeric_literal(expr) {
+		return true
+	}
+	if types.is_float(&c.program.types, expr.type) {
+		if _, ok := checked_const_float_value(c, expr); ok {
+			return true
+		}
+	}
+	return is_const_int_expr(expr)
+}
+
 coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 	if expr.type == types.INT && want == types.INT {
 		if expr.kind == .Int_Literal {
@@ -26906,7 +26939,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.type = want
 		return true
 	}
-	if types.kind_of(&c.program.types, want) == .Matrix && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, want)).mat_rows == types.info_of(&c.program.types, strip_distinct_id(&c.program.types, want)).mat_cols && (expr.kind == .Int_Literal || expr.kind == .Float_Literal || expr.type == types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, want))) {
+	if types.kind_of(&c.program.types, want) == .Matrix && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, want)).mat_rows == types.info_of(&c.program.types, strip_distinct_id(&c.program.types, want)).mat_cols && (const_numeric_operand(c, expr) || expr.type == types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, want))) {
 		wi_m := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, want))
 		if wi_m.array_len > 0 {
 			lanes_m := make([]^checked.Expr, wi_m.array_len)
@@ -31254,6 +31287,13 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 				mat_elem_ok :: proc(c2: ^Checker, ex: ^checked.Expr, eid: types.ID) -> bool {
 					if ex.type == eid { return true }
 					if ex.kind == .Int_Literal || ex.kind == .Float_Literal { return true }
+					// A negated literal or folded constant expression is
+					// still an untyped constant in the reference (`m * -2`,
+					// `m * (1.0/3.0)`), even though the node keeps a
+					// default type here.
+					if const_numeric_operand(c2, ex) {
+						return true
+					}
 					return false
 				}
 				{
@@ -31701,9 +31741,9 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 		is_num_lit :: proc(ex: ^checked.Expr) -> bool {
 			return ex.kind == .Int_Literal || ex.kind == .Float_Literal || ex.kind == .Imaginary_Literal
 		}
-		if types.is_complex(&c.program.types, left.type) && (is_num_lit(right) || is_neg_num_lit(right)) {
+		if types.is_complex(&c.program.types, left.type) && (is_num_lit(right) || is_neg_num_lit(right) || (right.type == types.F64 && ast_is_untyped_float_const(c, e.right))) {
 			coerce_expr(c, right, left.type)
-		} else if types.is_complex(&c.program.types, right.type) && (is_num_lit(left) || is_neg_num_lit(left)) {
+		} else if types.is_complex(&c.program.types, right.type) && (is_num_lit(left) || is_neg_num_lit(left) || (left.type == types.F64 && ast_is_untyped_float_const(c, e.left))) {
 			coerce_expr(c, left, right.type)
 		}
 		// Untyped float literals with integral values adapt to an integer operand.
