@@ -71,9 +71,9 @@ buffer), `sbprintf` (into a `strings.Builder`), plus variadic spreads
 
 ## Results
 
-`rev 1`, sweep `0..499` (500 seeds, `--jobs 2`, `--oracle`): **500 clean, 0
-diverged** - direct, SSA and the official compiler agree on stdout bytes and
-exit code for every seed (2026-12-24).
+`rev 1`, sweeps `0..499` and `500..999` (1000 seeds, `--jobs 2`,
+`--oracle`): **1000 clean, 0 diverged** - direct, SSA and the official
+compiler agree on stdout bytes and exit code for every seed (2026-12-24).
 
 The sweep's first run (12 seeds) found one real divergence, fixed before the
 500-seed run:
