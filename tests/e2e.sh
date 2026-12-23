@@ -21,6 +21,65 @@ export ODINC_NO_CACHE="${ODINC_NO_CACHE:-1}"
 
 pass=0
 fail=0
+skipped=0
+
+# Known failures are quarantined by name, never silently skipped: a
+# quarantined case still runs, its FAIL is still printed, and the summary lists
+# it - it just does not fail the run. Names come from
+# tests/e2e_quarantine.txt (one per line, '#' comments) and/or
+# E2E_QUARANTINE (whitespace or comma separated). Remove an entry once its case
+# is fixed: a passing quarantine entry is reported as stale.
+E2E_QUARANTINE_NAMES=()
+if [[ -f "$ROOT/tests/e2e_quarantine.txt" ]]; then
+	while IFS= read -r q_line || [[ -n "$q_line" ]]; do
+		q_line="${q_line%%#*}"
+		for q_name in $q_line; do
+			E2E_QUARANTINE_NAMES+=("$q_name")
+		done
+	done < "$ROOT/tests/e2e_quarantine.txt"
+fi
+if [[ -n "${E2E_QUARANTINE:-}" ]]; then
+	for q_name in ${E2E_QUARANTINE//,/ }; do
+		E2E_QUARANTINE_NAMES+=("$q_name")
+	done
+fi
+quarantine_hits=()
+fail_labels=()
+
+is_quarantined() {
+	local name="$1" q
+	if (( ${#E2E_QUARANTINE_NAMES[@]} == 0 )); then return 1; fi
+	for q in "${E2E_QUARANTINE_NAMES[@]}"; do
+		if [[ "$q" == "$name" ]]; then return 0; fi
+	done
+	return 1
+}
+
+# Every FAIL message goes through fail_echo (or, for concurrent cases, through
+# flush_e2e_jobs): the case name is the first token after FAIL, so the summary
+# can tell a quarantined known failure from a real one.
+record_fail_line() {
+	local line="$1" label
+	label="${line#FAIL }"
+	label="${label%% *}"
+	label="${label%:}"
+	fail_labels+=("$label")
+	if is_quarantined "$label"; then
+		quarantine_hits+=("$label")
+	fi
+}
+
+fail_echo() {
+	record_fail_line "$1"
+	echo "$@"
+}
+
+# A skipped case is not a pass: it counts separately so the summary cannot
+# hide a suite that silently stopped exercising something.
+skip_case() {
+	echo "ok   $1 (skipped: $2)"
+	skipped=$((skipped + 1))
+}
 
 # Run independent inline e2e cases concurrently. Each case runs in its own
 # $TMP/case-NNNNN subtree (helpers write $TMP/$name paths inside it), so no two
@@ -141,15 +200,20 @@ flush_e2e_jobs() {
 		while IFS= read -r line || [[ -n "$line" ]]; do
 			printf '%s\n' "$line"
 			if [[ "$line" == "ok   "* ]]; then
-				pass=$((pass + 1))
+				if [[ "$line" == *"(skipped:"* ]]; then
+					skipped=$((skipped + 1))
+				else
+					pass=$((pass + 1))
+				fi
 				saw_result=1
 			elif [[ "$line" == FAIL* ]]; then
 				fail=$((fail + 1))
+				record_fail_line "$line"
 				saw_result=1
 			fi
 		done < "$log"
 		if [[ "$saw_result" -eq 0 ]]; then
-			echo "FAIL $(basename "$log"): test process produced no result" >&2
+			fail_echo "FAIL $(basename "$log"): test process produced no result" >&2
 			fail=$((fail + 1))
 		fi
 	done
@@ -160,7 +224,7 @@ _e2e_build_and_run() {
 	local name="$1" want="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -168,7 +232,7 @@ _e2e_build_and_run() {
 	local got
 	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne "$want" ]]; then
-		echo "FAIL $name: expected exit $want, got $got" >&2
+		fail_echo "FAIL $name: expected exit $want, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -184,7 +248,7 @@ _e2e_build_and_run_ssa() {
 	local ssa="${name}_ssa"
 	printf '%s\n' "$text" > "$TMP/$ssa.odin"
 	if ! odinc_bin build "$TMP/$ssa.odin" -backend:ssa -o "$TMP/$ssa" 2>"$TMP/$ssa.err"; then
-		echo "FAIL $name (ssa): compile failed" >&2
+		fail_echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/$ssa.err" >&2
 		fail=$((fail + 1))
 		return
@@ -192,7 +256,7 @@ _e2e_build_and_run_ssa() {
 	local got
 	if run_bin "$TMP/$ssa"; then got=0; else got=$?; fi
 	if [[ "$got" -ne "$want" ]]; then
-		echo "FAIL $name (ssa): expected exit $want, got $got" >&2
+		fail_echo "FAIL $name (ssa): expected exit $want, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -204,12 +268,12 @@ _e2e_expect_reject() {
 	local name="$1" needle="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" >"$TMP/$name.out" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: expected compile failure" >&2
+		fail_echo "FAIL $name: expected compile failure" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	if ! grep -q -- "$needle" "$TMP/$name.err"; then
-		echo "FAIL $name: missing diagnostic containing '$needle'" >&2
+		fail_echo "FAIL $name: missing diagnostic containing '$needle'" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -222,7 +286,7 @@ _e2e_build_and_run_output() {
 	local name="$1" want_status="$2" want_out="$3" text="$4"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -234,12 +298,12 @@ _e2e_build_and_run_output() {
 	got=$?
 	set -e
 	if [[ "$got" -ne "$want_status" ]]; then
-		echo "FAIL $name: expected exit $want_status, got $got" >&2
+		fail_echo "FAIL $name: expected exit $want_status, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	if [[ "$output" != "$want_out" ]]; then
-		echo "FAIL $name: stdout mismatch" >&2
+		fail_echo "FAIL $name: stdout mismatch" >&2
 		printf '  expected: %q\n  got:      %q\n' "$want_out" "$output" >&2
 		fail=$((fail + 1))
 		return
@@ -252,7 +316,7 @@ _e2e_build_and_run_with_binary_needle() {
 	local name="$1" want_status="$2" want_out="$3" needle="$4" text="$5"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -264,19 +328,19 @@ _e2e_build_and_run_with_binary_needle() {
 	got=$?
 	set -e
 	if [[ "$got" -ne "$want_status" ]]; then
-		echo "FAIL $name: expected exit $want_status, got $got" >&2
+		fail_echo "FAIL $name: expected exit $want_status, got $got" >&2
 		cat "$TMP/$name.runerr" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	if [[ "$output" != "$want_out" ]]; then
-		echo "FAIL $name: stdout mismatch" >&2
+		fail_echo "FAIL $name: stdout mismatch" >&2
 		printf '  expected: %q\n  got:      %q\n' "$want_out" "$output" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	if ! grep -aq -- "$needle" "$TMP/$name"; then
-		echo "FAIL $name: missing binary string '$needle'" >&2
+		fail_echo "FAIL $name: missing binary string '$needle'" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -288,7 +352,7 @@ _e2e_expect_dynamic_load_failure() {
 	local name="$1" needle="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: expected build to succeed" >&2
+		fail_echo "FAIL $name: expected build to succeed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -299,12 +363,12 @@ _e2e_expect_dynamic_load_failure() {
 	got=$?
 	set -e
 	if [[ "$got" -eq 0 ]]; then
-		echo "FAIL $name: expected dynamic loader failure" >&2
+		fail_echo "FAIL $name: expected dynamic loader failure" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	if ! grep -q -- "$needle" "$TMP/$name.runerr"; then
-		echo "FAIL $name: missing loader diagnostic containing '$needle'" >&2
+		fail_echo "FAIL $name: missing loader diagnostic containing '$needle'" >&2
 		cat "$TMP/$name.runerr" >&2
 		fail=$((fail + 1))
 		return
@@ -318,7 +382,7 @@ _e2e_expect_runtime_failure() {
 	local name="$1" needle="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: expected build to succeed" >&2
+		fail_echo "FAIL $name: expected build to succeed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -329,12 +393,12 @@ _e2e_expect_runtime_failure() {
 	got=$?
 	set -e
 	if [[ "$got" -eq 0 ]]; then
-		echo "FAIL $name: expected runtime failure" >&2
+		fail_echo "FAIL $name: expected runtime failure" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	if ! grep -q -- "$needle" "$TMP/$name.runerr"; then
-		echo "FAIL $name: missing runtime diagnostic containing '$needle'" >&2
+		fail_echo "FAIL $name: missing runtime diagnostic containing '$needle'" >&2
 		cat "$TMP/$name.runerr" >&2
 		fail=$((fail + 1))
 		return
@@ -350,7 +414,7 @@ _e2e_expect_trap() {
 	printf '%s
 ' "$text" > "$TMP/$name.odin"
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: expected build to succeed" >&2
+		fail_echo "FAIL $name: expected build to succeed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -361,7 +425,7 @@ _e2e_expect_trap() {
 	got=$?
 	set -e
 	if [[ "$got" -ne "$want" ]]; then
-		echo "FAIL $name: expected signal exit $want, got $got" >&2
+		fail_echo "FAIL $name: expected signal exit $want, got $got" >&2
 		cat "$TMP/$name.runerr" >&2
 		fail=$((fail + 1))
 		return
@@ -376,7 +440,7 @@ _e2e_expect_trap_flags() {
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	# shellcheck disable=SC2086
 	if ! odinc_bin build "$TMP/$name.odin" $flags -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: expected build to succeed" >&2
+		fail_echo "FAIL $name: expected build to succeed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -387,7 +451,7 @@ _e2e_expect_trap_flags() {
 	got=$?
 	set -e
 	if [[ "$got" -ne "$want" ]]; then
-		echo "FAIL $name: expected signal exit $want, got $got" >&2
+		fail_echo "FAIL $name: expected signal exit $want, got $got" >&2
 		cat "$TMP/$name.runerr" >&2
 		fail=$((fail + 1))
 		return
@@ -402,7 +466,7 @@ _e2e_build_and_run_flags() {
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	# shellcheck disable=SC2086
 	if ! odinc_bin build "$TMP/$name.odin" $flags -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -410,7 +474,7 @@ _e2e_build_and_run_flags() {
 	local got
 	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne "$want" ]]; then
-		echo "FAIL $name: expected exit $want, got $got" >&2
+		fail_echo "FAIL $name: expected exit $want, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -428,7 +492,7 @@ main :: proc() -> int {
 }' > "$TMP/$name.odin"
 	# The built-in static path must not spawn ld/clang or any PATH tool.
 	if ! timeout "$E2E_CMD_TIMEOUT" env PATH=/nonexistent "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed without PATH tools" >&2
+		fail_echo "FAIL $name: compile failed without PATH tools" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -436,7 +500,7 @@ main :: proc() -> int {
 	local got
 	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 42 ]]; then
-		echo "FAIL $name: expected exit 42, got $got" >&2
+		fail_echo "FAIL $name: expected exit 42, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -452,7 +516,7 @@ foreign import libc "system:c"
 foreign libc { puts :: proc(s: cstring) -> i32 --- }
 main :: proc() { puts("dyn-no-tools") }' > "$TMP/$name.odin"
 	if ! timeout "$E2E_CMD_TIMEOUT" env PATH=/nonexistent "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: build failed without PATH tools" >&2
+		fail_echo "FAIL $name: build failed without PATH tools" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -464,7 +528,7 @@ main :: proc() { puts("dyn-no-tools") }' > "$TMP/$name.odin"
 	got=$?
 	set -e
 	if [[ "$got" -ne 0 || "$output" != "dyn-no-tools" ]]; then
-		echo "FAIL $name: expected 'dyn-no-tools' exit 0, got '$output' exit $got" >&2
+		fail_echo "FAIL $name: expected 'dyn-no-tools' exit 0, got '$output' exit $got" >&2
 		cat "$TMP/$name.runerr" >&2
 		fail=$((fail + 1))
 		return
@@ -480,7 +544,7 @@ main :: proc() { puts("dyn-no-tools") }' > "$TMP/$name.odin"
 export_c_callback() {
 	local name="export_c_callback"
 	if ! command -v cc >/dev/null 2>&1; then
-		echo "ok   $name (skipped: cc not found)"
+		skip_case "$name" "cc not found"
 		return
 	fi
 	cat > "$TMP/$name.c" <<'CEOF'
@@ -492,7 +556,7 @@ int c_entry(void) {
 }
 CEOF
 	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
-		echo "FAIL $name: C compile failed" >&2
+		fail_echo "FAIL $name: C compile failed" >&2
 		cat "$TMP/$name.ccerr" >&2
 		fail=$((fail + 1))
 		return
@@ -524,7 +588,7 @@ main :: proc() {
 }
 ODIN_EOF
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -532,7 +596,7 @@ ODIN_EOF
 	local got
 	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail_echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -546,7 +610,7 @@ ODIN_EOF
 export_c_data() {
 	local name="export_c_data"
 	if ! command -v cc >/dev/null 2>&1; then
-		echo "ok   $name (skipped: cc not found)"
+		skip_case "$name" "cc not found"
 		return
 	fi
 	cat > "$TMP/$name.c" <<'CEOF'
@@ -561,7 +625,7 @@ int c_touch(void) {
 }
 CEOF
 	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
-		echo "FAIL $name: C compile failed" >&2
+		fail_echo "FAIL $name: C compile failed" >&2
 		cat "$TMP/$name.ccerr" >&2
 		fail=$((fail + 1))
 		return
@@ -594,7 +658,7 @@ main :: proc() {
 }
 ODIN_EOF
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -602,7 +666,7 @@ ODIN_EOF
 	local got
 	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail_echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -616,7 +680,7 @@ ODIN_EOF
 tlsdesc_archive_member() {
 	local name="tlsdesc_archive_member"
 	if ! command -v cc >/dev/null 2>&1; then
-		echo "ok   $name (skipped: cc not found)"
+		skip_case "$name" "cc not found"
 		return
 	fi
 	cat > "$TMP/$name.c" <<'CEOF'
@@ -629,11 +693,11 @@ void c_set(int a, char p, long b) { c_a = a; c_pad[0] = p; c_b = b; }
 long c_get_b(void) { return c_b; }
 CEOF
 	if ! cc -c -O2 -fPIC -mtls-dialect=gnu2 "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
-		echo "ok   $name (skipped: cc does not support -mtls-dialect=gnu2)"
+		skip_case "$name" "cc does not support -mtls-dialect=gnu2"
 		return
 	fi
 	if command -v readelf >/dev/null 2>&1 && ! readelf -r "$TMP/$name.o" | grep -q TLSDESC; then
-		echo "ok   $name (skipped: cc did not emit TLSDESC relocations)"
+		skip_case "$name" "cc did not emit TLSDESC relocations"
 		return
 	fi
 	local lib="$name.o"
@@ -665,7 +729,7 @@ main :: proc() {
 }
 ODIN_EOF
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -673,7 +737,7 @@ ODIN_EOF
 	local got
 	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail_echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -688,7 +752,7 @@ ODIN_EOF
 foreign_multi_return() {
 	local name="foreign_multi_return"
 	if ! command -v cc >/dev/null 2>&1; then
-		echo "ok   $name (skipped: cc not found)"
+		skip_case "$name" "cc not found"
 		return
 	fi
 	cat > "$TMP/$name.c" <<'CEOF'
@@ -740,7 +804,7 @@ SV2D c_sv2d(void) { SV2D s; s.v[0] = 1.25; s.v[1] = 2.5; return s; }
 S_v_u32 c_v_u32(void) { S_v_u32 s; s.v[0] = 1.25; s.v[1] = 2.5; s.b = 7; return s; }
 CEOF
 	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
-		echo "FAIL $name: C compile failed" >&2
+		fail_echo "FAIL $name: C compile failed" >&2
 		cat "$TMP/$name.ccerr" >&2
 		fail=$((fail + 1))
 		return
@@ -810,7 +874,7 @@ main :: proc() -> int {
 }
 ODIN_EOF
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -818,7 +882,7 @@ ODIN_EOF
 	local got
 	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail_echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -826,20 +890,20 @@ ODIN_EOF
 	# hidden pointer for MEMORY-class tuples) itself; main must really be
 	# SSA-emitted, not silently fell back to the direct emitter.
 	if ! ODINC_DEBUG_SSA=1 ODINC_DEBUG_SSA_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -no-cache -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
-		echo "FAIL $name (ssa): compile failed" >&2
+		fail_echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/$name-ssa.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	if ! grep -q "ssa emit: main" "$TMP/$name-ssa.err"; then
-		echo "FAIL $name (ssa): main did not emit through the SSA backend" >&2
+		fail_echo "FAIL $name (ssa): main did not emit through the SSA backend" >&2
 		grep -E "ssa (fallback|select failed|lower failed): main" "$TMP/$name-ssa.err" >&2 || true
 		fail=$((fail + 1))
 		return
 	fi
 	if run_bin "$TMP/$name-ssa"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
+		fail_echo "FAIL $name (ssa): expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -853,7 +917,7 @@ ODIN_EOF
 f16_c_abi() {
 	local name="f16_c_abi"
 	if ! command -v cc >/dev/null 2>&1; then
-		echo "ok   $name (skipped: cc not found)"
+		skip_case "$name" "cc not found"
 		return
 	fi
 	cat > "$TMP/$name.c" <<'CEOF'
@@ -871,7 +935,7 @@ extern h16 o_twice(h16 h);
 h16 c_call_back(h16 h) { return o_twice(h); }
 CEOF
 	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
-		echo "FAIL $name: C compile failed" >&2
+		fail_echo "FAIL $name: C compile failed" >&2
 		cat "$TMP/$name.ccerr" >&2
 		fail=$((fail + 1))
 		return
@@ -915,7 +979,7 @@ main :: proc() -> int {
 }
 ODIN_EOF
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -923,7 +987,7 @@ ODIN_EOF
 	local got
 	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail_echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -932,14 +996,14 @@ ODIN_EOF
 	# The same ABI through the SSA backend: f16 values are integer-class there
 	# but cross the ABI in XMM registers.
 	if ! odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/${name}_ssa" 2>"$TMP/${name}_ssa.err"; then
-		echo "FAIL $name (ssa): compile failed" >&2
+		fail_echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/${name}_ssa.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	if run_bin "$TMP/${name}_ssa"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
+		fail_echo "FAIL $name (ssa): expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -959,7 +1023,7 @@ ODIN_EOF
 foreign_aggregate_abi() {
 	local name="foreign_aggregate_abi"
 	if ! command -v cc >/dev/null 2>&1; then
-		echo "ok   $name (skipped: cc not found)"
+		skip_case "$name" "cc not found"
 		return
 	fi
 	cat > "$TMP/$name.c" <<'CEOF'
@@ -1036,7 +1100,7 @@ uint64_t c_va_d2(int n, ...) {
 }
 CEOF
 	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
-		echo "FAIL $name: C compile failed" >&2
+		fail_echo "FAIL $name: C compile failed" >&2
 		cat "$TMP/$name.ccerr" >&2
 		fail=$((fail + 1))
 		return
@@ -1155,7 +1219,7 @@ main :: proc() -> int {
 }
 ODIN_EOF
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -1163,27 +1227,27 @@ ODIN_EOF
 	local got
 	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail_echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	echo "ok   $name (by-value aggregates across the C ABI)"
 	pass=$((pass + 1))
 	if ! ODINC_DEBUG_SSA=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/${name}_ssa" 2>"$TMP/${name}_ssa.err"; then
-		echo "FAIL $name (ssa): compile failed" >&2
+		fail_echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/${name}_ssa.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	if ! grep -q "ssa emit: run_cases" "$TMP/${name}_ssa.err"; then
-		echo "FAIL $name (ssa): run_cases did not emit through the SSA backend" >&2
+		fail_echo "FAIL $name (ssa): run_cases did not emit through the SSA backend" >&2
 		grep -E "ssa (fallback|select failed|lower failed): run_cases" "$TMP/${name}_ssa.err" >&2 || true
 		fail=$((fail + 1))
 		return
 	fi
 	if run_bin "$TMP/${name}_ssa"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
+		fail_echo "FAIL $name (ssa): expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -1199,7 +1263,7 @@ ODIN_EOF
 f16_runtime_helpers() {
 	local name="f16_runtime_helpers"
 	if ! command -v cc >/dev/null 2>&1; then
-		echo "ok   $name (skipped: cc not found)"
+		skip_case "$name" "cc not found"
 		return
 	fi
 	cat > "$TMP/$name.c" <<'CEOF'
@@ -1209,7 +1273,7 @@ h16 f_to_h(float f) { return (h16)f; }
 int h_eq(h16 a, h16 b) { return a == b; }
 CEOF
 	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
-		echo "FAIL $name: C compile failed" >&2
+		fail_echo "FAIL $name: C compile failed" >&2
 		cat "$TMP/$name.ccerr" >&2
 		fail=$((fail + 1))
 		return
@@ -1234,7 +1298,7 @@ main :: proc() -> int {
 }
 ODIN_EOF
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -1242,7 +1306,7 @@ ODIN_EOF
 	local got
 	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail_echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -1256,7 +1320,7 @@ ODIN_EOF
 com_convention_callback() {
 	local name="com_convention_callback"
 	if ! command -v cc >/dev/null 2>&1; then
-		echo "ok   $name (skipped: cc not found)"
+		skip_case "$name" "cc not found"
 		return
 	fi
 	cat > "$TMP/$name.c" <<'CEOF'
@@ -1264,7 +1328,7 @@ typedef int (*com_cb)(int);
 int c_call_com(com_cb f, int x) { return f(x); }
 CEOF
 	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
-		echo "FAIL $name: C compile failed" >&2
+		fail_echo "FAIL $name: C compile failed" >&2
 		cat "$TMP/$name.ccerr" >&2
 		fail=$((fail + 1))
 		return
@@ -1288,7 +1352,7 @@ main :: proc() -> int {
 }
 ODIN_EOF
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -1296,7 +1360,7 @@ ODIN_EOF
 	local got
 	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail_echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -1312,7 +1376,7 @@ ODIN_EOF
 abi_stack_layout() {
 	local name="abi_stack_layout"
 	if ! command -v cc >/dev/null 2>&1; then
-		echo "ok   $name (skipped: cc not found)"
+		skip_case "$name" "cc not found"
 		return
 	fi
 	cat > "$TMP/$name.c" <<'CEOF'
@@ -1342,7 +1406,7 @@ extern pk13 o_pk13_ret(void);
 int pk13_back(void) { pk13 r = o_pk13_ret(); return (r.a == 3 && r.b == 10 && r.c == 17) ? 0 : 1; }
 CEOF
 	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
-		echo "FAIL $name: C compile failed" >&2
+		fail_echo "FAIL $name: C compile failed" >&2
 		cat "$TMP/$name.ccerr" >&2
 		fail=$((fail + 1))
 		return
@@ -1388,7 +1452,7 @@ main :: proc() -> int {
 }
 ODIN_EOF
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -1396,7 +1460,7 @@ ODIN_EOF
 	local got
 	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail_echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -1410,7 +1474,7 @@ ODIN_EOF
 abi_vector_packing() {
 	local name="abi_vector_packing"
 	if ! command -v cc >/dev/null 2>&1; then
-		echo "ok   $name (skipped: cc not found)"
+		skip_case "$name" "cc not found"
 		return
 	fi
 	cat > "$TMP/$name.c" <<'CEOF'
@@ -1436,7 +1500,7 @@ v2s c_v2s_ret(void) { v2s s = {3, 10}; return s; }
 long c_v8i_sum(v8i s) { long r = 0; for (int i = 0; i < 8; i++) r += s[i]; return r; }
 CEOF
 	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
-		echo "FAIL $name: C compile failed" >&2
+		fail_echo "FAIL $name: C compile failed" >&2
 		cat "$TMP/$name.ccerr" >&2
 		fail=$((fail + 1))
 		return
@@ -1499,7 +1563,7 @@ main :: proc() -> int {
 }
 ODIN_EOF
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -1507,7 +1571,7 @@ ODIN_EOF
 	local got
 	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail_echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -1516,20 +1580,20 @@ ODIN_EOF
 	# The same program through the SSA backend: the SSEUP merge (Mov_High) and
 	# capture (High_Out) paths must really be selected, not fell back.
 	if ! ODINC_DEBUG_SSA=1 ODINC_DEBUG_SSA_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -no-cache -o "$TMP/${name}_ssa" 2>"$TMP/${name}_ssa.err"; then
-		echo "FAIL $name (ssa): compile failed" >&2
+		fail_echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/${name}_ssa.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	if ! grep -q "ssa emit: main" "$TMP/${name}_ssa.err"; then
-		echo "FAIL $name (ssa): main did not emit through the SSA backend" >&2
+		fail_echo "FAIL $name (ssa): main did not emit through the SSA backend" >&2
 		grep -E "ssa (fallback|select failed|lower failed): main" "$TMP/${name}_ssa.err" >&2 || true
 		fail=$((fail + 1))
 		return
 	fi
 	if run_bin "$TMP/${name}_ssa"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
+		fail_echo "FAIL $name (ssa): expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -1542,7 +1606,7 @@ ODIN_EOF
 bit_field_c_abi() {
 	local name="bit_field_c_abi"
 	if ! command -v cc >/dev/null 2>&1; then
-		echo "ok   $name (skipped: cc not found)"
+		skip_case "$name" "cc not found"
 		return
 	fi
 	cat > "$TMP/$name.c" <<'CEOF'
@@ -1560,7 +1624,7 @@ double mixed_arg(mixed_bf m, double next) { (void)m; return next; }
 int mixed_chk(mixed_bf m) { return (m.tag == 1 && m.bits.a == 5 && m.bits.b == 9 && m.tail == 2.5f) ? 0 : 1; }
 CEOF
 	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
-		echo "FAIL $name: C compile failed" >&2
+		fail_echo "FAIL $name: C compile failed" >&2
 		cat "$TMP/$name.ccerr" >&2
 		fail=$((fail + 1))
 		return
@@ -1608,7 +1672,7 @@ main :: proc() -> int {
 }
 ODIN_EOF
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -1616,7 +1680,7 @@ ODIN_EOF
 	local got
 	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail_echo "FAIL $name: expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -1633,12 +1697,12 @@ build_and_run_ssa() { e2e_run_async _e2e_build_and_run_ssa "$@"; }
 _e2e_llvm_and_run() {
 	local name="$1" want="$2" text="$3"
 	if ! command -v clang >/dev/null 2>&1; then
-		echo "ok   $name (skipped: clang not found)"
+		skip_case "$name" "clang not found"
 		return
 	fi
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" -backend:llvm 2>"$TMP/$name.err"; then
-		echo "FAIL $name: llvm compile failed" >&2
+		fail_echo "FAIL $name: llvm compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -1646,7 +1710,7 @@ _e2e_llvm_and_run() {
 	local got
 	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
 	if [[ "$got" -ne "$want" ]]; then
-		echo "FAIL $name: expected exit $want, got $got" >&2
+		fail_echo "FAIL $name: expected exit $want, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -1668,7 +1732,7 @@ _e2e_ssa_vec_and_direct() {
 	# whose IR fails it silently falls back, so the emission check below also
 	# proves the vector IR is verifier-clean, not just correct.
 	if ! ODINC_DEBUG_SSA=1 ODINC_DEBUG_IR_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
-		echo "FAIL $name (ssa): compile failed" >&2
+		fail_echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/$name-ssa.err" >&2
 		fail=$((fail + 1))
 		return
@@ -1676,7 +1740,7 @@ _e2e_ssa_vec_and_direct() {
 	local want_proc
 	for want_proc in dq_round shift_checks shuffle_checks find_first find_last f16_checks; do
 		if ! grep -q "ssa emit: $want_proc" "$TMP/$name-ssa.err"; then
-			echo "FAIL $name: $want_proc was not SSA-emitted" >&2
+			fail_echo "FAIL $name: $want_proc was not SSA-emitted" >&2
 			grep -E "ssa (fallback|lower failed|select failed): $want_proc" "$TMP/$name-ssa.err" >&2 || true
 			fail=$((fail + 1))
 			return
@@ -1685,19 +1749,19 @@ _e2e_ssa_vec_and_direct() {
 	local got
 	if run_bin "$TMP/$name-ssa"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
+		fail_echo "FAIL $name (ssa): expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name-direct" 2>"$TMP/$name-direct.err"; then
-		echo "FAIL $name (direct): compile failed" >&2
+		fail_echo "FAIL $name (direct): compile failed" >&2
 		cat "$TMP/$name-direct.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	if run_bin "$TMP/$name-direct"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name (direct): expected exit 0, got $got" >&2
+		fail_echo "FAIL $name (direct): expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -1718,7 +1782,7 @@ _e2e_ssa_append() {
 	local name="$1" text="$2"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! ODINC_DEBUG_SSA=1 ODINC_DEBUG_SSA_VERIFY=1 ODINC_DEBUG_IR_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
-		echo "FAIL $name (ssa): compile failed" >&2
+		fail_echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/$name-ssa.err" >&2
 		fail=$((fail + 1))
 		return
@@ -1726,7 +1790,7 @@ _e2e_ssa_append() {
 	local want_proc
 	for want_proc in grow_probe append_probe; do
 		if ! grep -q "ssa emit: $want_proc" "$TMP/$name-ssa.err"; then
-			echo "FAIL $name: $want_proc was not SSA-emitted" >&2
+			fail_echo "FAIL $name: $want_proc was not SSA-emitted" >&2
 			grep -E "ssa (fallback|lower failed|select failed): $want_proc" "$TMP/$name-ssa.err" >&2 || true
 			fail=$((fail + 1))
 			return
@@ -1735,7 +1799,7 @@ _e2e_ssa_append() {
 	local got
 	if run_bin "$TMP/$name-ssa"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
+		fail_echo "FAIL $name (ssa): expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -1757,7 +1821,7 @@ _e2e_ssa_emit_and_run() {
 	local name="$1" want_procs="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! ODINC_DEBUG_SSA=1 ODINC_DEBUG_SSA_VERIFY=1 ODINC_DEBUG_IR_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
-		echo "FAIL $name (ssa): compile failed" >&2
+		fail_echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/$name-ssa.err" >&2
 		fail=$((fail + 1))
 		return
@@ -1765,7 +1829,7 @@ _e2e_ssa_emit_and_run() {
 	local want_proc
 	for want_proc in ${want_procs//,/ }; do
 		if ! grep -q "ssa emit: $want_proc" "$TMP/$name-ssa.err"; then
-			echo "FAIL $name: $want_proc was not SSA-emitted" >&2
+			fail_echo "FAIL $name: $want_proc was not SSA-emitted" >&2
 			grep -E "ssa (fallback|lower failed|select failed): $want_proc" "$TMP/$name-ssa.err" >&2 || true
 			fail=$((fail + 1))
 			return
@@ -1774,7 +1838,7 @@ _e2e_ssa_emit_and_run() {
 	local got
 	if run_bin "$TMP/$name-ssa"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 42 ]]; then
-		echo "FAIL $name (ssa): expected exit 42, got $got" >&2
+		fail_echo "FAIL $name (ssa): expected exit 42, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -1786,7 +1850,7 @@ _e2e_ssa_c_vararg() {
 	local name="$1" text="$2"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! ODINC_DEBUG_SSA=1 ODINC_DEBUG_SSA_VERIFY=1 ODINC_DEBUG_IR_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -no-cache -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
-		echo "FAIL $name (ssa): compile failed" >&2
+		fail_echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/$name-ssa.err" >&2
 		fail=$((fail + 1))
 		return
@@ -1794,7 +1858,7 @@ _e2e_ssa_c_vararg() {
 	local want_proc
 	for want_proc in format sum; do
 		if ! grep -q "ssa emit: $want_proc" "$TMP/$name-ssa.err"; then
-			echo "FAIL $name: $want_proc was not SSA-emitted" >&2
+			fail_echo "FAIL $name: $want_proc was not SSA-emitted" >&2
 			grep -E "ssa (fallback|lower failed|select failed): $want_proc" "$TMP/$name-ssa.err" >&2 || true
 			fail=$((fail + 1))
 			return
@@ -1803,7 +1867,7 @@ _e2e_ssa_c_vararg() {
 	local got
 	if run_bin "$TMP/$name-ssa"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
+		fail_echo "FAIL $name (ssa): expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -1822,7 +1886,7 @@ _e2e_ssa_hasher() {
 	local name="$1" text="$2"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! ODINC_DEBUG_SSA=1 ODINC_DEBUG_SSA_VERIFY=1 ODINC_DEBUG_IR_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -no-cache -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
-		echo "FAIL $name (ssa): compile failed" >&2
+		fail_echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/$name-ssa.err" >&2
 		fail=$((fail + 1))
 		return
@@ -1830,7 +1894,7 @@ _e2e_ssa_hasher() {
 	local want_proc
 	for want_proc in hash_probe apply; do
 		if ! grep -q "ssa emit: $want_proc" "$TMP/$name-ssa.err"; then
-			echo "FAIL $name: $want_proc was not SSA-emitted" >&2
+			fail_echo "FAIL $name: $want_proc was not SSA-emitted" >&2
 			grep -E "ssa (fallback|lower failed|select failed): $want_proc" "$TMP/$name-ssa.err" >&2 || true
 			fail=$((fail + 1))
 			return
@@ -1839,7 +1903,7 @@ _e2e_ssa_hasher() {
 	local got
 	if run_bin "$TMP/$name-ssa"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 0 ]]; then
-		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
+		fail_echo "FAIL $name (ssa): expected exit 0, got $got" >&2
 		fail=$((fail + 1))
 		return
 	fi
@@ -1859,7 +1923,7 @@ _e2e_ssa_machine_builtins() {
 	local name="$1" want_procs="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! ODINC_DEBUG_SSA=1 ODINC_DEBUG_SSA_VERIFY=1 ODINC_DEBUG_IR_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -no-cache -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
-		echo "FAIL $name (ssa): compile failed" >&2
+		fail_echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/$name-ssa.err" >&2
 		fail=$((fail + 1))
 		return
@@ -1867,14 +1931,14 @@ _e2e_ssa_machine_builtins() {
 	local want_proc
 	for want_proc in ${want_procs//,/ }; do
 		if ! grep -q "ssa emit: $want_proc" "$TMP/$name-ssa.err"; then
-			echo "FAIL $name: $want_proc was not SSA-emitted" >&2
+			fail_echo "FAIL $name: $want_proc was not SSA-emitted" >&2
 			grep -E "ssa (fallback|lower failed|select failed): $want_proc" "$TMP/$name-ssa.err" >&2 || true
 			fail=$((fail + 1))
 			return
 		fi
 	done
 	if ! odinc_bin build "$TMP/$name.odin" -no-cache -o "$TMP/$name-direct" 2>"$TMP/$name-direct.err"; then
-		echo "FAIL $name (direct): compile failed" >&2
+		fail_echo "FAIL $name (direct): compile failed" >&2
 		cat "$TMP/$name-direct.err" >&2
 		fail=$((fail + 1))
 		return
@@ -1883,12 +1947,12 @@ _e2e_ssa_machine_builtins() {
 	run_bin "$TMP/$name-ssa" > "$TMP/$name-ssa.out" || ssa_status=$?
 	run_bin "$TMP/$name-direct" > "$TMP/$name-direct.out" || direct_status=$?
 	if [[ "$ssa_status" -ne 42 || "$direct_status" -ne 42 ]]; then
-		echo "FAIL $name: expected exit 42, got ssa $ssa_status / direct $direct_status" >&2
+		fail_echo "FAIL $name: expected exit 42, got ssa $ssa_status / direct $direct_status" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	if ! diff -u "$TMP/$name-direct.out" "$TMP/$name-ssa.out" > "$TMP/$name.diff"; then
-		echo "FAIL $name: SSA output differs from the direct backend" >&2
+		fail_echo "FAIL $name: SSA output differs from the direct backend" >&2
 		cat "$TMP/$name.diff" >&2
 		fail=$((fail + 1))
 		return
@@ -6489,7 +6553,7 @@ main :: proc() -> int { return 42 }'
 run_package_program() {
 	local name="$1" dir="$2" want_status="$3" want_out="$4"
 	if ! odinc_bin build "$dir/main.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: compile failed" >&2
+		fail_echo "FAIL $name: compile failed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
@@ -6501,13 +6565,13 @@ run_package_program() {
 	got=$?
 	set -e
 	if [[ "$got" -ne "$want_status" ]]; then
-		echo "FAIL $name: expected exit $want_status, got $got" >&2
+		fail_echo "FAIL $name: expected exit $want_status, got $got" >&2
 		cat "$TMP/$name.runerr" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	if [[ "$output" != "$want_out" ]]; then
-		echo "FAIL $name: stdout mismatch" >&2
+		fail_echo "FAIL $name: stdout mismatch" >&2
 		printf '  expected: %q\n  got:      %q\n' "$want_out" "$output" >&2
 		fail=$((fail + 1))
 		return
@@ -6520,12 +6584,12 @@ expect_package_reject() {
 	local name="$1" dir="$2" needle="$3"
 	pkg_err="$TMP/$name.err"
 	if odinc_bin build "$dir/main.odin" -o "$TMP/$name" >"$TMP/$name.out" 2>"$pkg_err"; then
-		echo "FAIL $name: expected package compile failure" >&2
+		fail_echo "FAIL $name: expected package compile failure" >&2
 		fail=$((fail + 1))
 		return
 	fi
 	if ! grep -q -- "$needle" "$pkg_err"; then
-		echo "FAIL $name: missing package diagnostic containing '$needle'" >&2
+		fail_echo "FAIL $name: missing package diagnostic containing '$needle'" >&2
 		cat "$pkg_err" >&2
 		fail=$((fail + 1))
 		return
@@ -7684,7 +7748,7 @@ if odinc_bin check "$CHECK_OK" >"$TMP/check_ok.out" 2>"$TMP/check_ok.err"; then
 	echo "ok   check_command_ok"
 	pass=$((pass + 1))
 else
-	echo "FAIL check_command_ok: expected success" >&2
+	fail_echo "FAIL check_command_ok: expected success" >&2
 	cat "$TMP/check_ok.err" >&2
 	fail=$((fail + 1))
 fi
@@ -7693,10 +7757,10 @@ CHECK_BAD="$TMP/check_bad.odin"
 printf '%s\n' 'package main
 main :: proc() -> int { return missing }' > "$CHECK_BAD"
 if odinc_bin check "$CHECK_BAD" >"$TMP/check_bad.out" 2>"$TMP/check_bad.err"; then
-	echo "FAIL check_command_reject: expected failure" >&2
+	fail_echo "FAIL check_command_reject: expected failure" >&2
 	fail=$((fail + 1))
 elif ! grep -q "undeclared identifier" "$TMP/check_bad.err"; then
-	echo "FAIL check_command_reject: missing diagnostic" >&2
+	fail_echo "FAIL check_command_reject: missing diagnostic" >&2
 	cat "$TMP/check_bad.err" >&2
 	fail=$((fail + 1))
 else
@@ -7713,10 +7777,10 @@ printf '%s\n' 'package main
 main :: proc() {}
 dead :: proc() -> int { return missing_dead_name }' > "$CHECK_DEAD_ENTRY"
 if odinc_bin check "$CHECK_DEAD_ENTRY" >"$TMP/check_dead_entry.out" 2>"$TMP/check_dead_entry.err"; then
-	echo "FAIL check_dead_entry_proc_rejects: expected failure" >&2
+	fail_echo "FAIL check_dead_entry_proc_rejects: expected failure" >&2
 	fail=$((fail + 1))
 elif ! grep -q "missing_dead_name" "$TMP/check_dead_entry.err"; then
-	echo "FAIL check_dead_entry_proc_rejects: missing diagnostic" >&2
+	fail_echo "FAIL check_dead_entry_proc_rejects: missing diagnostic" >&2
 	cat "$TMP/check_dead_entry.err" >&2
 	fail=$((fail + 1))
 else
@@ -7748,10 +7812,10 @@ package dep
 broken :: proc() -> int { return missing_identifier }
 EOF
 if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 "$ODIN_BIN" check "$CHECK_LOCAL_DIR/main.odin" >"$TMP/check_local_bad.out" 2>"$TMP/check_local_bad.err"; then
-	echo "FAIL check_local_import_body_rejects: expected failure" >&2
+	fail_echo "FAIL check_local_import_body_rejects: expected failure" >&2
 	fail=$((fail + 1))
 elif ! grep -q "missing_identifier" "$TMP/check_local_bad.err"; then
-	echo "FAIL check_local_import_body_rejects: missing diagnostic" >&2
+	fail_echo "FAIL check_local_import_body_rejects: missing diagnostic" >&2
 	cat "$TMP/check_local_bad.err" >&2
 	fail=$((fail + 1))
 else
@@ -7767,10 +7831,10 @@ if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_LOCAL
    find "$CHECK_LOCAL_CACHE" -name '*.val' | grep -q .; then
 	sed -i 's/return 7/return missing_identifier_again/' "$CHECK_LOCAL_DIR/dep/dep.odin"
 	if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_LOCAL_CACHE" "$ODIN_BIN" check "$CHECK_LOCAL_DIR/main.odin" >"$TMP/check_local_inv.out" 2>"$TMP/check_local_inv.err"; then
-		echo "FAIL check_cache_invalidates_local_dependency: expected failure" >&2
+		fail_echo "FAIL check_cache_invalidates_local_dependency: expected failure" >&2
 		fail=$((fail + 1))
 	elif ! grep -q "missing_identifier_again" "$TMP/check_local_inv.err"; then
-		echo "FAIL check_cache_invalidates_local_dependency: missing diagnostic" >&2
+		fail_echo "FAIL check_cache_invalidates_local_dependency: missing diagnostic" >&2
 		cat "$TMP/check_local_inv.err" >&2
 		fail=$((fail + 1))
 	else
@@ -7778,7 +7842,7 @@ if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_LOCAL
 		pass=$((pass + 1))
 	fi
 else
-	echo "FAIL check_cache_invalidates_local_dependency: initial cached checks failed" >&2
+	fail_echo "FAIL check_cache_invalidates_local_dependency: initial cached checks failed" >&2
 	cat "$TMP/check_local_ok.err" >&2
 	cat "$TMP/check_local_ok2.err" >&2
 	fail=$((fail + 1))
@@ -7792,7 +7856,7 @@ if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_STDLI
 	echo "ok   check_stdlib_validation_cache"
 	pass=$((pass + 1))
 else
-	echo "FAIL check_stdlib_validation_cache" >&2
+	fail_echo "FAIL check_stdlib_validation_cache" >&2
 	cat "$TMP/check_stdlib_first.err" >&2
 	cat "$TMP/check_stdlib_second.err" >&2
 	fail=$((fail + 1))
@@ -10504,14 +10568,14 @@ EOF
 	if odinc_bin build "$SIMD_FOREIGN_DIR/main.odin" -o "$SIMD_FOREIGN_DIR/prog" 2>"$SIMD_FOREIGN_DIR/build.err"; then
 		if LD_LIBRARY_PATH="$SIMD_FOREIGN_DIR" "$SIMD_FOREIGN_DIR/prog"; then got=0; else got=$?; fi
 		if [[ "$got" -ne 42 ]]; then
-			echo "FAIL simd_foreign_abi: expected exit 42, got $got" >&2
+			fail_echo "FAIL simd_foreign_abi: expected exit 42, got $got" >&2
 			fail=$((fail + 1))
 		else
 			echo "ok   simd_foreign_abi (exit 42)"
 			pass=$((pass + 1))
 		fi
 	else
-		echo "FAIL simd_foreign_abi: compile failed" >&2
+		fail_echo "FAIL simd_foreign_abi: compile failed" >&2
 		cat "$SIMD_FOREIGN_DIR/build.err" >&2
 		fail=$((fail + 1))
 	fi
@@ -10545,14 +10609,14 @@ EOF
 	if odinc_bin build "$ARCHIVE_DIR/main.odin" -o "$ARCHIVE_DIR/prog" 2>"$ARCHIVE_DIR/build.err"; then
 		if "$ARCHIVE_DIR/prog"; then got=0; else got=$?; fi
 		if [[ "$got" -ne 27 ]]; then
-			echo "FAIL archive_foreign: expected exit 27, got $got" >&2
+			fail_echo "FAIL archive_foreign: expected exit 27, got $got" >&2
 			fail=$((fail + 1))
 		else
 			echo "ok   archive_foreign (archive member pull, exit 27)"
 			pass=$((pass + 1))
 		fi
 	else
-		echo "FAIL archive_foreign: compile failed" >&2
+		fail_echo "FAIL archive_foreign: compile failed" >&2
 		cat "$ARCHIVE_DIR/build.err" >&2
 		fail=$((fail + 1))
 	fi
@@ -10571,10 +10635,10 @@ foreign bad { archive_bad :: proc() -> i32 --- }
 main :: proc() -> int { return int(archive_bad()) }
 EOF
 	if odinc_bin build "$ARCHIVE_DIR/bad.odin" -o "$ARCHIVE_DIR/badprog" >"$ARCHIVE_DIR/bad.out" 2>"$ARCHIVE_DIR/bad.err"; then
-		echo "FAIL archive_unresolved: expected link failure" >&2
+		fail_echo "FAIL archive_unresolved: expected link failure" >&2
 		fail=$((fail + 1))
 	elif ! grep -q "undefined reference to 'archive_nowhere'" "$ARCHIVE_DIR/bad.err"; then
-		echo "FAIL archive_unresolved: missing link diagnostic" >&2
+		fail_echo "FAIL archive_unresolved: missing link diagnostic" >&2
 		cat "$ARCHIVE_DIR/bad.err" >&2
 		fail=$((fail + 1))
 	else
@@ -10604,10 +10668,10 @@ foreign dup {
 main :: proc() -> int { return int(archive_one() + archive_two()) }
 EOF
 	if odinc_bin build "$ARCHIVE_DIR/dup.odin" -o "$ARCHIVE_DIR/dupprog" >"$ARCHIVE_DIR/dup.out" 2>"$ARCHIVE_DIR/dup.err"; then
-		echo "FAIL archive_duplicate: expected link failure" >&2
+		fail_echo "FAIL archive_duplicate: expected link failure" >&2
 		fail=$((fail + 1))
 	elif ! grep -q "duplicate symbol 'archive_dup'" "$ARCHIVE_DIR/dup.err"; then
-		echo "FAIL archive_duplicate: missing duplicate diagnostic" >&2
+		fail_echo "FAIL archive_duplicate: missing duplicate diagnostic" >&2
 		cat "$ARCHIVE_DIR/dup.err" >&2
 		fail=$((fail + 1))
 	else
@@ -10672,7 +10736,7 @@ if odinc_bin test "$TEST_MODE_DIR/tests.odin" -o "$TEST_MODE_DIR/bin" >/dev/null
 	echo "ok   odinc_test_mode (exit 0)"
 	pass=$((pass + 1))
 else
-	echo "FAIL odinc_test_mode: expected exit 0" >&2
+	fail_echo "FAIL odinc_test_mode: expected exit 0" >&2
 	fail=$((fail + 1))
 fi
 cat > "$TEST_MODE_DIR/failing.odin" <<'EOF'
@@ -10681,7 +10745,7 @@ package main
 test_fail :: proc() { panic("boom") }
 EOF
 if odinc_bin test "$TEST_MODE_DIR/failing.odin" -o "$TEST_MODE_DIR/bin2" >/dev/null 2>&1; then
-	echo "FAIL odinc_test_mode_failures: expected nonzero exit" >&2
+	fail_echo "FAIL odinc_test_mode_failures: expected nonzero exit" >&2
 	fail=$((fail + 1))
 else
 	echo "ok   odinc_test_mode_failures (nonzero exit)"
@@ -10694,7 +10758,7 @@ import "core:testing"
 test_fail_t :: proc(t: ^testing.T) { testing.expect(t, false) }
 EOF
 if odinc_bin test "$TEST_MODE_DIR/failing_t.odin" -o "$TEST_MODE_DIR/bin3" >/dev/null 2>&1; then
-	echo "FAIL odinc_test_mode_runner_failures: expected nonzero exit" >&2
+	fail_echo "FAIL odinc_test_mode_runner_failures: expected nonzero exit" >&2
 	fail=$((fail + 1))
 else
 	echo "ok   odinc_test_mode_runner_failures (nonzero exit)"
@@ -10714,7 +10778,7 @@ EOF
 crash_rc=0
 odinc_bin test "$TEST_MODE_DIR/crashing.odin" -o "$TEST_MODE_DIR/bin_crash" >/dev/null 2>&1 || crash_rc=$?
 if [[ "$crash_rc" -eq 0 ]]; then
-	echo "FAIL odinc_test_mode_signal_death: expected nonzero exit for a crashing test binary" >&2
+	fail_echo "FAIL odinc_test_mode_signal_death: expected nonzero exit for a crashing test binary" >&2
 	fail=$((fail + 1))
 else
 	echo "ok   odinc_test_mode_signal_death (exit $crash_rc)"
@@ -10734,7 +10798,7 @@ if odinc_bin test "$TEST_MODE_DIR/pkgname.odin" -o "$TEST_MODE_DIR/pkgname_bin" 
 	echo "ok   odinc_test_mode_non_main_package (exit 0)"
 	pass=$((pass + 1))
 else
-	echo "FAIL odinc_test_mode_non_main_package: expected exit 0" >&2
+	fail_echo "FAIL odinc_test_mode_non_main_package: expected exit 0" >&2
 	fail=$((fail + 1))
 fi
 
@@ -10767,7 +10831,7 @@ if odinc_bin test "$TEST_MODE_DIR/issue_1730.odin" -o "$TEST_MODE_DIR/issue_1730
 	echo "ok   odinc_test_mode_issue_1730 (exit 0)"
 	pass=$((pass + 1))
 else
-	echo "FAIL odinc_test_mode_issue_1730: expected exit 0" >&2
+	fail_echo "FAIL odinc_test_mode_issue_1730: expected exit 0" >&2
 	fail=$((fail + 1))
 fi
 
@@ -10801,7 +10865,7 @@ if odinc_bin test "$DIR_MODE/pkg" -o "$DIR_MODE/pkg_bin" >/dev/null 2>&1; then
 	echo "ok   odinc_test_directory"
 	pass=$((pass + 1))
 else
-	echo "FAIL odinc_test_directory: expected exit 0" >&2
+	fail_echo "FAIL odinc_test_directory: expected exit 0" >&2
 	fail=$((fail + 1))
 fi
 cat > "$DIR_MODE/pkg/failing_test.odin" <<'EOF'
@@ -10811,7 +10875,7 @@ package pkg
 test_fail :: proc() { panic("boom") }
 EOF
 if odinc_bin test "$DIR_MODE/pkg" -o "$DIR_MODE/pkg_fail_bin" >/dev/null 2>&1; then
-	echo "FAIL odinc_test_directory_failures: expected nonzero exit" >&2
+	fail_echo "FAIL odinc_test_directory_failures: expected nonzero exit" >&2
 	fail=$((fail + 1))
 else
 	echo "ok   odinc_test_directory_failures (nonzero exit)"
@@ -10825,7 +10889,7 @@ if odinc_bin build "$DIR_MODE/pkg" -build-mode:test -out:"$DIR_MODE/pkg_test_exe
 	echo "ok   odinc_build_mode_test"
 	pass=$((pass + 1))
 else
-	echo "FAIL odinc_build_mode_test: expected a kept executable that passes" >&2
+	fail_echo "FAIL odinc_build_mode_test: expected a kept executable that passes" >&2
 	fail=$((fail + 1))
 fi
 # A test package may declare its own main (the official driver keeps it as an
@@ -10848,7 +10912,7 @@ if odinc_bin test "$DIR_MODE/main_pkg" -o "$DIR_MODE/main_pkg_bin" >/dev/null 2>
 	echo "ok   odinc_test_directory_user_main"
 	pass=$((pass + 1))
 else
-	echo "FAIL odinc_test_directory_user_main: expected exit 0" >&2
+	fail_echo "FAIL odinc_test_directory_user_main: expected exit 0" >&2
 	fail=$((fail + 1))
 fi
 # A plain executable package directory builds and runs too.
@@ -10871,7 +10935,7 @@ if odinc_bin check "$DIR_MODE/app" >/dev/null 2>&1 \
 	echo "ok   odinc_check_build_directory"
 	pass=$((pass + 1))
 else
-	echo "FAIL odinc_check_build_directory: directory entry did not build and run" >&2
+	fail_echo "FAIL odinc_check_build_directory: directory entry did not build and run" >&2
 	fail=$((fail + 1))
 fi
 
@@ -10904,7 +10968,7 @@ if odinc_bin build "$TEST_MODE_DIR/defines.odin" -define:A=true -define:B=42 -de
 	echo "ok   odinc_define_config"
 	pass=$((pass + 1))
 else
-	echo "FAIL odinc_define_config: -define did not reach #config" >&2
+	fail_echo "FAIL odinc_define_config: -define did not reach #config" >&2
 	fail=$((fail + 1))
 fi
 
@@ -10938,7 +11002,7 @@ if odinc_bin build "$TEST_MODE_DIR/splice_named.odin" -o "$TEST_MODE_DIR/splice_
 	echo "ok   odinc_splice_named_result_zero_init"
 	pass=$((pass + 1))
 else
-	echo "FAIL odinc_splice_named_result_zero_init: spliced named results not zero on early return" >&2
+	fail_echo "FAIL odinc_splice_named_result_zero_init: spliced named results not zero on early return" >&2
 	fail=$((fail + 1))
 fi
 # Multi-threaded test runner: 8 @(test) procs with the official ^testing.T
@@ -10978,11 +11042,11 @@ if timeout 30 "$ODIN_BIN" test "$TEST_MODE_DIR/threaded.odin" -o "$TEST_MODE_DIR
 		echo "ok   odinc_test_mode_threaded_pool (10/10 clean runs)"
 		pass=$((pass + 1))
 	else
-		echo "FAIL odinc_test_mode_threaded_pool: produced binary hung or crashed" >&2
+		fail_echo "FAIL odinc_test_mode_threaded_pool: produced binary hung or crashed" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL odinc_test_mode_threaded_pool: build or first run timed out" >&2
+	fail_echo "FAIL odinc_test_mode_threaded_pool: build or first run timed out" >&2
 	fail=$((fail + 1))
 fi
 # expect_assert through the multithreaded runner: the assertion's source
@@ -11050,11 +11114,11 @@ if timeout 60 "$ODIN_BIN" test "$TEST_MODE_DIR/expect_assert.odin" -o "$TEST_MOD
 		echo "ok   odinc_test_mode_expect_assert (5/5 clean runs)"
 		pass=$((pass + 1))
 	else
-		echo "FAIL odinc_test_mode_expect_assert: produced binary hung or failed" >&2
+		fail_echo "FAIL odinc_test_mode_expect_assert: produced binary hung or failed" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL odinc_test_mode_expect_assert: build or first run timed out" >&2
+	fail_echo "FAIL odinc_test_mode_expect_assert: build or first run timed out" >&2
 	fail=$((fail + 1))
 fi
 # Simultaneous traps through the multithreaded runner: four tests trap at the
@@ -11123,11 +11187,11 @@ if timeout 60 "$ODIN_BIN" test "$TEST_MODE_DIR/simultaneous_traps.odin" -o "$TES
 		echo "ok   odinc_test_mode_simultaneous_traps (10/10 clean runs)"
 		pass=$((pass + 1))
 	else
-		echo "FAIL odinc_test_mode_simultaneous_traps: produced binary hung" >&2
+		fail_echo "FAIL odinc_test_mode_simultaneous_traps: produced binary hung" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL odinc_test_mode_simultaneous_traps: build or first run timed out" >&2
+	fail_echo "FAIL odinc_test_mode_simultaneous_traps: build or first run timed out" >&2
 	fail=$((fail + 1))
 fi
 # An unexpected trap in one test among many through the multithreaded runner:
@@ -11176,7 +11240,7 @@ EOF
 		echo "ok   odinc_test_mode_trap_in_pool (10/10 runs exited 1)"
 		pass=$((pass + 1))
 	else
-		echo "FAIL odinc_test_mode_trap_in_pool: expected a prompt nonzero exit, got rc $tp_rc" >&2
+		fail_echo "FAIL odinc_test_mode_trap_in_pool: expected a prompt nonzero exit, got rc $tp_rc" >&2
 		fail=$((fail + 1))
 	fi
 }
@@ -11205,7 +11269,7 @@ EOF
 		echo "ok   const_chain_generic_instantiation"
 		pass=$((pass + 1))
 	else
-		echo "FAIL const_chain_generic_instantiation: build failed or timed out (exponential re-evaluation?)" >&2
+		fail_echo "FAIL const_chain_generic_instantiation: build failed or timed out (exponential re-evaluation?)" >&2
 		fail=$((fail + 1))
 	fi
 }
@@ -11215,7 +11279,7 @@ if ( cd "$TEST_MODE_DIR" && timeout 30 "$ODIN_BIN" test tests.odin -o rel_test_b
 	echo "ok   odinc_test_mode_relative_output"
 	pass=$((pass + 1))
 else
-	echo "FAIL odinc_test_mode_relative_output: bare relative -o binary not launched" >&2
+	fail_echo "FAIL odinc_test_mode_relative_output: bare relative -o binary not launched" >&2
 	fail=$((fail + 1))
 fi
 # The same relative -o with the incremental daemon: the daemon writes the
@@ -11237,7 +11301,7 @@ if rel_build "$TMP" test "$REL_DIR/tests.odin" -o "$REL_DIR/bin" &&
 	echo "ok   odinc_test_mode_relative_output_daemon"
 	pass=$((pass + 1))
 else
-	echo "FAIL odinc_test_mode_relative_output_daemon: daemon wrote the output outside the client cwd" >&2
+	fail_echo "FAIL odinc_test_mode_relative_output_daemon: daemon wrote the output outside the client cwd" >&2
 	fail=$((fail + 1))
 fi
 build_and_run when_odin_test_build_mode 42 'package main
@@ -11278,10 +11342,10 @@ for when_decl_case in "gvar|_ = dep.gvar" "gproc|dep.gproc()" "GStruct|s: dep.GS
 	ref="${when_decl_case#*|}"
 	printf 'package main\nimport "dep"\nmain :: proc() {\n\t%s\n}\n' "$ref" > "$WHEN_DECL_DIR/main.odin"
 	if odinc_bin build "$WHEN_DECL_DIR/main.odin" -o "$WHEN_DECL_DIR/bin" >"$WHEN_DECL_DIR/out" 2>"$WHEN_DECL_DIR/err"; then
-		echo "FAIL when_decl_excluded_$kind: expected compile failure" >&2
+		fail_echo "FAIL when_decl_excluded_$kind: expected compile failure" >&2
 		when_decl_ok=0
 	elif ! grep -q "has no member '$kind'" "$WHEN_DECL_DIR/err"; then
-		echo "FAIL when_decl_excluded_$kind: missing diagnostic" >&2
+		fail_echo "FAIL when_decl_excluded_$kind: missing diagnostic" >&2
 		cat "$WHEN_DECL_DIR/err" >&2
 		when_decl_ok=0
 	fi
@@ -11319,10 +11383,10 @@ import "dep"
 main :: proc() { _ = dep.gvar }
 EOF
 if odinc_bin build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
-	echo "FAIL when_imported_const_excluded: expected compile failure" >&2
+	fail_echo "FAIL when_imported_const_excluded: expected compile failure" >&2
 	fail=$((fail + 1))
 elif ! grep -q "gvar" "$WHEN_FLAG_DIR/err"; then
-	echo "FAIL when_imported_const_excluded: missing diagnostic for guarded global" >&2
+	fail_echo "FAIL when_imported_const_excluded: missing diagnostic for guarded global" >&2
 	cat "$WHEN_FLAG_DIR/err" >&2
 	fail=$((fail + 1))
 else
@@ -11336,7 +11400,7 @@ import "dep"
 main :: proc() { _ = dep.K }
 EOF
 if odinc_bin build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
-	echo "FAIL when_imported_const_const_excluded: expected compile failure" >&2
+	fail_echo "FAIL when_imported_const_const_excluded: expected compile failure" >&2
 	fail=$((fail + 1))
 else
 	echo "ok   when_imported_const_const_excluded (inactive constant not visible)"
@@ -11361,11 +11425,11 @@ if odinc_bin build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FL
 		echo "ok   when_imported_const_else_value (exit 42)"
 		pass=$((pass + 1))
 	else
-		echo "FAIL when_imported_const_else_value: expected exit 42, got $got" >&2
+		fail_echo "FAIL when_imported_const_else_value: expected exit 42, got $got" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL when_imported_const_else_value: compile failed" >&2
+	fail_echo "FAIL when_imported_const_else_value: compile failed" >&2
 	cat "$WHEN_FLAG_DIR/err" >&2
 	fail=$((fail + 1))
 fi
@@ -11378,7 +11442,7 @@ if odinc_bin build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FL
 	echo "ok   when_imported_const_no_diag (inactive branch not checked)"
 	pass=$((pass + 1))
 else
-	echo "FAIL when_imported_const_no_diag: unexpected diagnostics" >&2
+	fail_echo "FAIL when_imported_const_no_diag: unexpected diagnostics" >&2
 	cat "$WHEN_FLAG_DIR/err" >&2
 	fail=$((fail + 1))
 fi
@@ -11389,7 +11453,7 @@ import "dep"
 main :: proc() { _ = dep.nested }
 EOF
 if odinc_bin build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
-	echo "FAIL when_imported_const_nested: expected compile failure" >&2
+	fail_echo "FAIL when_imported_const_nested: expected compile failure" >&2
 	fail=$((fail + 1))
 else
 	echo "ok   when_imported_const_nested (nested branch follows its parent)"
@@ -11421,11 +11485,11 @@ if odinc_bin build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FL
 		echo "ok   when_imported_const_included (exit 42)"
 		pass=$((pass + 1))
 	else
-		echo "FAIL when_imported_const_included: expected exit 42, got $got" >&2
+		fail_echo "FAIL when_imported_const_included: expected exit 42, got $got" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL when_imported_const_included: compile failed" >&2
+	fail_echo "FAIL when_imported_const_included: compile failed" >&2
 	cat "$WHEN_FLAG_DIR/err" >&2
 	fail=$((fail + 1))
 fi
@@ -11436,7 +11500,7 @@ import "dep"
 main :: proc() { _ = dep.fallback }
 EOF
 if odinc_bin build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
-	echo "FAIL when_imported_const_else_excluded: expected compile failure" >&2
+	fail_echo "FAIL when_imported_const_else_excluded: expected compile failure" >&2
 	fail=$((fail + 1))
 else
 	echo "ok   when_imported_const_else_excluded (else branch pruned)"
@@ -11480,14 +11544,14 @@ EOF
 if ODIN_ROOT="$ROOT_TEST_DIR/root" odinc_bin build "$ROOT_TEST_DIR/main.odin" -o "$ROOT_TEST_DIR/prog" 2>"$ROOT_TEST_DIR/build.err"; then
 	if "$ROOT_TEST_DIR/prog"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 42 ]]; then
-		echo "FAIL collection_root_import: expected exit 42, got $got" >&2
+		fail_echo "FAIL collection_root_import: expected exit 42, got $got" >&2
 		fail=$((fail + 1))
 	else
 		echo "ok   collection_root_import (exit 42)"
 		pass=$((pass + 1))
 	fi
 else
-	echo "FAIL collection_root_import: compile failed" >&2
+	fail_echo "FAIL collection_root_import: compile failed" >&2
 	cat "$ROOT_TEST_DIR/build.err" >&2
 	fail=$((fail + 1))
 fi
@@ -11511,10 +11575,10 @@ EOF
 if ODIN_ROOT="$ROOT_TEST_DIR/root" odinc_bin build "$ROOT_TEST_DIR/main.odin" -o "$ROOT_TEST_DIR/prog" 2>"$ROOT_TEST_DIR/build.err"; then
 	if "$ROOT_TEST_DIR/prog"; then got=0; else got=$?; fi
 	if [[ "$got" -ne 42 ]]; then
-		echo "FAIL collection_alias_import: expected exit 42, got $got" >&2
+		fail_echo "FAIL collection_alias_import: expected exit 42, got $got" >&2
 		fail=$((fail + 1))
 	elif ! grep -q 'import "core:runtime" has been deprecated in favour of "base:runtime"' "$ROOT_TEST_DIR/build.err"; then
-		echo "FAIL collection_alias_import: missing deprecation warning" >&2
+		fail_echo "FAIL collection_alias_import: missing deprecation warning" >&2
 		cat "$ROOT_TEST_DIR/build.err" >&2
 		fail=$((fail + 1))
 	else
@@ -11522,18 +11586,18 @@ if ODIN_ROOT="$ROOT_TEST_DIR/root" odinc_bin build "$ROOT_TEST_DIR/main.odin" -o
 		pass=$((pass + 1))
 	fi
 else
-	echo "FAIL collection_alias_import: compile failed" >&2
+	fail_echo "FAIL collection_alias_import: compile failed" >&2
 	cat "$ROOT_TEST_DIR/build.err" >&2
 	fail=$((fail + 1))
 fi
 if ODIN_ROOT="$ROOT_TEST_DIR/root" odinc_bin build "$ROOT_TEST_DIR/main.odin" -vet -o "$ROOT_TEST_DIR/prog_vet" 2>"$ROOT_TEST_DIR/vet.err"; then
-	echo "FAIL collection_alias_import_vet: expected compile failure" >&2
+	fail_echo "FAIL collection_alias_import_vet: expected compile failure" >&2
 	fail=$((fail + 1))
 elif grep -q 'error: import "core:runtime" has been deprecated' "$ROOT_TEST_DIR/vet.err"; then
 	echo "ok   collection_alias_import_vet (rejected)"
 	pass=$((pass + 1))
 else
-	echo "FAIL collection_alias_import_vet: missing deprecation error" >&2
+	fail_echo "FAIL collection_alias_import_vet: missing deprecation error" >&2
 	cat "$ROOT_TEST_DIR/vet.err" >&2
 	fail=$((fail + 1))
 fi
@@ -18388,10 +18452,10 @@ main :: proc() {
 }
 EOF
 if odinc_bin build "$LOAD_CAST_FIX/main.odin" -o "$LOAD_CAST_FIX/prog" >"$LOAD_CAST_FIX/out" 2>"$LOAD_CAST_FIX/err"; then
-	echo "FAIL load_cast_without_type: expected compile failure" >&2
+	fail_echo "FAIL load_cast_without_type: expected compile failure" >&2
 	fail=$((fail + 1))
 elif ! grep -q "cannot be applied to a '#load' without an explicit type" "$LOAD_CAST_FIX/err"; then
-	echo "FAIL load_cast_without_type: missing diagnostic" >&2
+	fail_echo "FAIL load_cast_without_type: missing diagnostic" >&2
 	cat "$LOAD_CAST_FIX/err" >&2
 	fail=$((fail + 1))
 else
@@ -21466,12 +21530,12 @@ if inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc.out" 2>"$T
 		echo "ok   incremental_unchanged_cache_hit (fast manifest, <15 ms)"
 		pass=$((pass + 1))
 	else
-		echo "FAIL incremental_unchanged_cache_hit" >&2
+		fail_echo "FAIL incremental_unchanged_cache_hit" >&2
 		cat "$TMP/inc_hit.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_unchanged_cache_hit: initial build/run failed" >&2
+	fail_echo "FAIL incremental_unchanged_cache_hit: initial build/run failed" >&2
 	cat "$TMP/inc.err" >&2
 	fail=$((fail + 1))
 fi
@@ -21487,7 +21551,7 @@ if inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/
 	echo "ok   incremental_comment_edit_image_cache_hit"
 	pass=$((pass + 1))
 else
-	echo "FAIL incremental_comment_edit_image_cache_hit" >&2
+	fail_echo "FAIL incremental_comment_edit_image_cache_hit" >&2
 	cat "$TMP/inc1b.err" >&2
 	fail=$((fail + 1))
 fi
@@ -21510,12 +21574,12 @@ if inc_build build "$INC_DIR/load/main.odin" -o "$INC_DIR/load/prog" >"$TMP/inc1
 		echo "ok   incremental_load_target_edit_invalidates"
 		pass=$((pass + 1))
 	else
-		echo "FAIL incremental_load_target_edit_invalidates" >&2
+		fail_echo "FAIL incremental_load_target_edit_invalidates" >&2
 		cat "$TMP/inc1c2.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_load_target_edit_invalidates: initial build failed" >&2
+	fail_echo "FAIL incremental_load_target_edit_invalidates: initial build failed" >&2
 	cat "$TMP/inc1c.err" >&2
 	fail=$((fail + 1))
 fi
@@ -21530,7 +21594,7 @@ if inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc2.out" 2>"$
 	echo "ok   incremental_main_edit_rebuilds"
 	pass=$((pass + 1))
 else
-	echo "FAIL incremental_main_edit_rebuilds" >&2
+	fail_echo "FAIL incremental_main_edit_rebuilds" >&2
 	cat "$TMP/inc2.err" >&2
 	fail=$((fail + 1))
 fi
@@ -21547,7 +21611,7 @@ if inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc3.out" 2>"$
 	echo "ok   incremental_dep_edit_rebuilds"
 	pass=$((pass + 1))
 else
-	echo "FAIL incremental_dep_edit_rebuilds" >&2
+	fail_echo "FAIL incremental_dep_edit_rebuilds" >&2
 	cat "$TMP/inc3.err" >&2
 	fail=$((fail + 1))
 fi
@@ -21561,12 +21625,12 @@ if inc_build build "$INC_DIR/trans/main.odin" -o "$INC_DIR/trans_prog" >/dev/nul
 		echo "ok   incremental_transitive_dep_rebuilds"
 		pass=$((pass + 1))
 	else
-		echo "FAIL incremental_transitive_dep_rebuilds" >&2
+		fail_echo "FAIL incremental_transitive_dep_rebuilds" >&2
 		cat "$TMP/inc4.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_transitive_dep_rebuilds: initial build failed" >&2
+	fail_echo "FAIL incremental_transitive_dep_rebuilds: initial build failed" >&2
 	fail=$((fail + 1))
 fi
 
@@ -21576,7 +21640,7 @@ package dep
 this is not valid odin
 EOF
 if inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc5.out" 2>"$TMP/inc5.err"; then
-	echo "FAIL incremental_import_add_file_invalidates: expected failure" >&2
+	fail_echo "FAIL incremental_import_add_file_invalidates: expected failure" >&2
 	fail=$((fail + 1))
 else
 	rm "$INC_DIR/dep/extra.odin"
@@ -21587,7 +21651,7 @@ else
 		echo "ok   incremental_import_add_file_invalidates"
 		pass=$((pass + 1))
 	else
-		echo "FAIL incremental_import_add_file_invalidates: post-removal build failed" >&2
+		fail_echo "FAIL incremental_import_add_file_invalidates: post-removal build failed" >&2
 		cat "$TMP/inc5b.err" >&2
 		fail=$((fail + 1))
 	fi
@@ -21600,7 +21664,7 @@ if inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog_alt" 2>"
 	echo "ok   incremental_alternate_output_path"
 	pass=$((pass + 1))
 else
-	echo "FAIL incremental_alternate_output_path" >&2
+	fail_echo "FAIL incremental_alternate_output_path" >&2
 	cat "$TMP/inc6.err" >&2
 	fail=$((fail + 1))
 fi
@@ -21616,7 +21680,7 @@ if inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc7.out" 2>"$
 	echo "ok   incremental_corrupt_binary_recovers"
 	pass=$((pass + 1))
 else
-	echo "FAIL incremental_corrupt_binary_recovers" >&2
+	fail_echo "FAIL incremental_corrupt_binary_recovers" >&2
 	cat "$TMP/inc7.err" >&2
 	fail=$((fail + 1))
 fi
@@ -21632,7 +21696,7 @@ if inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc8.out" 2>"$
 	echo "ok   incremental_corrupt_manifest_recovers"
 	pass=$((pass + 1))
 else
-	echo "FAIL incremental_corrupt_manifest_recovers" >&2
+	fail_echo "FAIL incremental_corrupt_manifest_recovers" >&2
 	cat "$TMP/inc8.err" >&2
 	fail=$((fail + 1))
 fi
@@ -21652,12 +21716,12 @@ if inc_build test "$INC_DIR/inc_test.odin" -o "$INC_DIR/inc_test_bin" >"$TMP/inc
 		echo "ok   incremental_test_mode_cache"
 		pass=$((pass + 1))
 	else
-		echo "FAIL incremental_test_mode_cache: rebuild after edit failed" >&2
+		fail_echo "FAIL incremental_test_mode_cache: rebuild after edit failed" >&2
 		cat "$TMP/inc9c.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_test_mode_cache" >&2
+	fail_echo "FAIL incremental_test_mode_cache" >&2
 	cat "$TMP/inc9.err" >&2
 	fail=$((fail + 1))
 fi
@@ -21681,7 +21745,7 @@ if inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/
 	echo "ok   incremental_main_edit_reuses_semantic_state (<15 ms internal)"
 	pass=$((pass + 1))
 else
-	echo "FAIL incremental_main_edit_reuses_semantic_state" >&2
+	fail_echo "FAIL incremental_main_edit_reuses_semantic_state" >&2
 	cat "$TMP/inc10b.err" >&2
 	fail=$((fail + 1))
 fi
@@ -21700,11 +21764,11 @@ if inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/
 		echo "ok   incremental_dependency_body_edit"
 		pass=$((pass + 1))
 	else
-		echo "FAIL incremental_dependency_body_edit: binary differs from full build" >&2
+		fail_echo "FAIL incremental_dependency_body_edit: binary differs from full build" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_dependency_body_edit" >&2
+	fail_echo "FAIL incremental_dependency_body_edit" >&2
 	cat "$TMP/inc10b2.err" >&2
 	fail=$((fail + 1))
 fi
@@ -21795,11 +21859,11 @@ EOF
 		echo "ok   incremental_directory_entry_daemon"
 		pass=$((pass + 1))
 	else
-		echo "FAIL incremental_directory_entry_daemon" >&2
+		fail_echo "FAIL incremental_directory_entry_daemon" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_directory_entry_daemon: seed build failed" >&2
+	fail_echo "FAIL incremental_directory_entry_daemon: seed build failed" >&2
 	cat "$TMP/dirinc0.err" >&2
 	fail=$((fail + 1))
 fi
@@ -21830,16 +21894,16 @@ if inc_build build "$INC_DIR/replay.odin" -o "$INC_DIR/replay_prog" >"$TMP/inc10
 			echo "ok   incremental_emit_replay_matches_full_build"
 			pass=$((pass + 1))
 		else
-			echo "FAIL incremental_emit_replay_matches_full_build: binary differs from full build" >&2
+			fail_echo "FAIL incremental_emit_replay_matches_full_build: binary differs from full build" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL incremental_emit_replay_matches_full_build: replay not reported" >&2
+		fail_echo "FAIL incremental_emit_replay_matches_full_build: replay not reported" >&2
 		cat "$TMP/inc10c3.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_emit_replay_matches_full_build: initial build failed" >&2
+	fail_echo "FAIL incremental_emit_replay_matches_full_build: initial build failed" >&2
 	cat "$TMP/inc10c.err" >&2
 	fail=$((fail + 1))
 fi
@@ -21868,16 +21932,16 @@ if inc_build build "$INC_DIR/const_edit.odin" -o "$INC_DIR/const_edit_prog" >"$T
 			echo "ok   incremental_const_edit_matches_full_build"
 			pass=$((pass + 1))
 		else
-			echo "FAIL incremental_const_edit_matches_full_build: binary differs from full build" >&2
+			fail_echo "FAIL incremental_const_edit_matches_full_build: binary differs from full build" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL incremental_const_edit_matches_full_build: daemon path not used or wrong result" >&2
+		fail_echo "FAIL incremental_const_edit_matches_full_build: daemon path not used or wrong result" >&2
 		cat "$TMP/inc10d2.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_const_edit_matches_full_build: initial build failed" >&2
+	fail_echo "FAIL incremental_const_edit_matches_full_build: initial build failed" >&2
 	cat "$TMP/inc10d.err" >&2
 	fail=$((fail + 1))
 fi
@@ -21930,7 +21994,7 @@ if inc_build build "$INC_DIR/add_proc.odin" -o "$INC_DIR/add_proc_prog" >"$TMP/i
 	sed -i 's/return x \* 4/return x * 4 + missing_name/' "$INC_DIR/add_proc.odin"
 	if [[ $addproc_ok == 1 ]]; then
 		if inc_build build "$INC_DIR/add_proc.odin" -o "$INC_DIR/add_proc_prog" >"$TMP/inc10d2d.out" 2>"$TMP/inc10d2d.err"; then
-			echo "FAIL incremental_add_proc_resumes: erroneous added procedure was accepted" >&2
+			fail_echo "FAIL incremental_add_proc_resumes: erroneous added procedure was accepted" >&2
 			addproc_ok=0
 		elif ! grep -q "undeclared identifier 'missing_name'" "$TMP/inc10d2d.err"; then
 			addproc_ok=0
@@ -21952,11 +22016,11 @@ if inc_build build "$INC_DIR/add_proc.odin" -o "$INC_DIR/add_proc_prog" >"$TMP/i
 		echo "ok   incremental_add_proc_resumes"
 		pass=$((pass + 1))
 	else
-		echo "FAIL incremental_add_proc_resumes" >&2
+		fail_echo "FAIL incremental_add_proc_resumes" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_add_proc_resumes: initial build failed" >&2
+	fail_echo "FAIL incremental_add_proc_resumes: initial build failed" >&2
 	cat "$TMP/inc10d2.err" >&2
 	fail=$((fail + 1))
 fi
@@ -22012,7 +22076,7 @@ if inc_build build "$INC_DIR/add_const.odin" -o "$INC_DIR/add_const_prog" >"$TMP
 	sed -i 's/^UNUSED :: 7/UNUSED :: 7\nBAD :: missing_name/' "$INC_DIR/add_const.odin"
 	if [[ $addconst_ok == 1 ]]; then
 		if inc_build build "$INC_DIR/add_const.odin" -o "$INC_DIR/add_const_prog" >"$TMP/inc10d2b2d.out" 2>"$TMP/inc10d2b2d.err"; then
-			echo "FAIL incremental_add_const_resumes: erroneous added constant was accepted" >&2
+			fail_echo "FAIL incremental_add_const_resumes: erroneous added constant was accepted" >&2
 			addconst_ok=0
 		elif ! grep -q "missing_name' is not a compile-time constant" "$TMP/inc10d2b2d.err"; then
 			addconst_ok=0
@@ -22037,11 +22101,11 @@ if inc_build build "$INC_DIR/add_const.odin" -o "$INC_DIR/add_const_prog" >"$TMP
 		echo "ok   incremental_add_const_resumes"
 		pass=$((pass + 1))
 	else
-		echo "FAIL incremental_add_const_resumes" >&2
+		fail_echo "FAIL incremental_add_const_resumes" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_add_const_resumes: initial build failed" >&2
+	fail_echo "FAIL incremental_add_const_resumes: initial build failed" >&2
 	cat "$TMP/inc10d2b2.err" >&2
 fi
 
@@ -22094,11 +22158,11 @@ if membuild build "$INC_DIR/mem_budget.odin" -o "$INC_DIR/mem_budget_prog" >"$TM
 		echo "ok   incremental_daemon_memory_budget_retires"
 		pass=$((pass + 1))
 	else
-		echo "FAIL incremental_daemon_memory_budget_retires" >&2
+		fail_echo "FAIL incremental_daemon_memory_budget_retires" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_daemon_memory_budget_retires: initial build failed" >&2
+	fail_echo "FAIL incremental_daemon_memory_budget_retires: initial build failed" >&2
 	cat "$TMP/inc10m.err" >&2
 	fail=$((fail + 1))
 fi
@@ -22169,7 +22233,7 @@ if inc_build build "$INC_DIR/import_prog.odin" -o "$INC_DIR/import_prog" >"$TMP/
 	sed -i 's|return 0|return missing_name|' "$INC_DIR/import_prog.odin"
 	if [[ $imp_ok == 1 ]]; then
 		if inc_build build "$INC_DIR/import_prog.odin" -o "$INC_DIR/import_prog" >"$TMP/inc10d3d.out" 2>"$TMP/inc10d3d.err"; then
-			echo "FAIL incremental_added_import_resumes: erroneous edit was accepted" >&2
+			fail_echo "FAIL incremental_added_import_resumes: erroneous edit was accepted" >&2
 			imp_ok=0
 		elif ! grep -q "undeclared identifier 'missing_name'" "$TMP/inc10d3d.err"; then
 			imp_ok=0
@@ -22186,11 +22250,11 @@ if inc_build build "$INC_DIR/import_prog.odin" -o "$INC_DIR/import_prog" >"$TMP/
 		echo "ok   incremental_added_import_resumes"
 		pass=$((pass + 1))
 	else
-		echo "FAIL incremental_added_import_resumes" >&2
+		fail_echo "FAIL incremental_added_import_resumes" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_added_import_resumes: initial build failed" >&2
+	fail_echo "FAIL incremental_added_import_resumes: initial build failed" >&2
 	cat "$TMP/inc10d3.err" >&2
 	fail=$((fail + 1))
 fi
@@ -22362,7 +22426,7 @@ if inc_build build "$INC_DIR/sig_prog.odin" -o "$INC_DIR/sig_prog_prog" >"$TMP/i
 	        s/return i64(x \* factor)/return i64(x * factor + extra)/' "$INC_DIR/sig_prog.odin"
 	if [[ $sig_ok == 1 ]]; then
 		if inc_build build "$INC_DIR/sig_prog.odin" -o "$INC_DIR/sig_prog_prog" >"$TMP/inc10d4c.out" 2>"$TMP/inc10d4c.err"; then
-			echo "FAIL incremental_signature_edit_resumes: erroneous signature edit was accepted" >&2
+			fail_echo "FAIL incremental_signature_edit_resumes: erroneous signature edit was accepted" >&2
 			sig_ok=0
 		elif ! grep -qi "argument" "$TMP/inc10d4c.err"; then
 			sig_ok=0
@@ -22402,11 +22466,11 @@ if inc_build build "$INC_DIR/sig_prog.odin" -o "$INC_DIR/sig_prog_prog" >"$TMP/i
 		echo "ok   incremental_signature_edit_resumes"
 		pass=$((pass + 1))
 	else
-		echo "FAIL incremental_signature_edit_resumes" >&2
+		fail_echo "FAIL incremental_signature_edit_resumes" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_signature_edit_resumes: initial build failed" >&2
+	fail_echo "FAIL incremental_signature_edit_resumes: initial build failed" >&2
 	cat "$TMP/inc10d4.err" >&2
 	fail=$((fail + 1))
 fi
@@ -22446,12 +22510,12 @@ fi
 			echo "ok   incremental_signature_many_callers_falls_back"
 			pass=$((pass + 1))
 		else
-			echo "FAIL incremental_signature_many_callers_falls_back: expected full-check fallback with correct result" >&2
+			fail_echo "FAIL incremental_signature_many_callers_falls_back: expected full-check fallback with correct result" >&2
 			cat "$TMP/inc10d5b.err" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL incremental_signature_many_callers_falls_back: initial build failed" >&2
+		fail_echo "FAIL incremental_signature_many_callers_falls_back: initial build failed" >&2
 		cat "$TMP/inc10d5.err" >&2
 		fail=$((fail + 1))
 	fi
@@ -22484,16 +22548,16 @@ if inc_build build "$INC_DIR/const_when.odin" -o "$INC_DIR/const_when_prog" >"$T
 			echo "ok   incremental_const_when_falls_back_and_matches"
 			pass=$((pass + 1))
 		else
-			echo "FAIL incremental_const_when_falls_back_and_matches: binary differs from full build" >&2
+			fail_echo "FAIL incremental_const_when_falls_back_and_matches: binary differs from full build" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL incremental_const_when_falls_back_and_matches: expected full rebuild with correct result" >&2
+		fail_echo "FAIL incremental_const_when_falls_back_and_matches: expected full rebuild with correct result" >&2
 		cat "$TMP/inc10e2.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_const_when_falls_back_and_matches: initial build failed" >&2
+	fail_echo "FAIL incremental_const_when_falls_back_and_matches: initial build failed" >&2
 	cat "$TMP/inc10e.err" >&2
 	fail=$((fail + 1))
 fi
@@ -22521,16 +22585,16 @@ if inc_build build "$INC_DIR/const_array.odin" -o "$INC_DIR/const_array_prog" >"
 			echo "ok   incremental_const_array_len_falls_back_and_matches"
 			pass=$((pass + 1))
 		else
-			echo "FAIL incremental_const_array_len_falls_back_and_matches: binary differs from full build" >&2
+			fail_echo "FAIL incremental_const_array_len_falls_back_and_matches: binary differs from full build" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL incremental_const_array_len_falls_back_and_matches: expected full rebuild with correct result" >&2
+		fail_echo "FAIL incremental_const_array_len_falls_back_and_matches: expected full rebuild with correct result" >&2
 		cat "$TMP/inc10f2.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_const_array_len_falls_back_and_matches: initial build failed" >&2
+	fail_echo "FAIL incremental_const_array_len_falls_back_and_matches: initial build failed" >&2
 	cat "$TMP/inc10f.err" >&2
 	fail=$((fail + 1))
 fi
@@ -22543,7 +22607,7 @@ if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" 
 	echo "ok   incremental_no_cache_bypass"
 	pass=$((pass + 1))
 else
-	echo "FAIL incremental_no_cache_bypass" >&2
+	fail_echo "FAIL incremental_no_cache_bypass" >&2
 	cat "$TMP/inc10.err" >&2
 	fail=$((fail + 1))
 fi
@@ -22580,7 +22644,7 @@ if link_build build "$LINK_DIR/main.odin" -o "$LINK_DIR/prog" >"$TMP/link11.out"
 	echo "ok   incremental_link_cache_patches"
 	pass=$((pass + 1))
 else
-	echo "FAIL incremental_link_cache_patches" >&2
+	fail_echo "FAIL incremental_link_cache_patches" >&2
 	cat "$TMP/link11c.err" 2>/dev/null >&2
 	fail=$((fail + 1))
 fi
@@ -22620,7 +22684,7 @@ if gc_build "$ODIN_BIN" build "$GC_DIR/main.odin" -o "$GC_DIR/prog" >"$TMP/gc0.o
 		echo "ok   incremental_cache_gc_fingerprint"
 		pass=$((pass + 1))
 	else
-		echo "FAIL incremental_cache_gc_fingerprint: $(gc_old_files) old file(s) left" >&2
+		fail_echo "FAIL incremental_cache_gc_fingerprint: $(gc_old_files) old file(s) left" >&2
 		fail=$((fail + 1))
 	fi
 	# The entries were dead for this compiler, which repopulates them: the
@@ -22631,7 +22695,7 @@ if gc_build "$ODIN_BIN" build "$GC_DIR/main.odin" -o "$GC_DIR/prog" >"$TMP/gc0.o
 		echo "ok   incremental_cache_gc_keeps_warm_hits"
 		pass=$((pass + 1))
 	else
-		echo "FAIL incremental_cache_gc_keeps_warm_hits" >&2
+		fail_echo "FAIL incremental_cache_gc_keeps_warm_hits" >&2
 		cat "$TMP/gc7.err" >&2
 		fail=$((fail + 1))
 	fi
@@ -22645,7 +22709,7 @@ if gc_build "$ODIN_BIN" build "$GC_DIR/main.odin" -o "$GC_DIR/prog" >"$TMP/gc0.o
 		echo "ok   incremental_cache_gc_opt_out"
 		pass=$((pass + 1))
 	else
-		echo "FAIL incremental_cache_gc_opt_out" >&2
+		fail_echo "FAIL incremental_cache_gc_opt_out" >&2
 		cat "$TMP/gc8.err" >&2
 		fail=$((fail + 1))
 	fi
@@ -22679,7 +22743,7 @@ if gc_build "$ODIN_BIN" build "$GC_DIR/main.odin" -o "$GC_DIR/prog" >"$TMP/gc0.o
 			echo "ok   incremental_cache_gc_spares_daemon"
 			pass=$((pass + 1))
 		else
-			echo "FAIL incremental_cache_gc_spares_daemon: aged entry swept while a daemon runs" >&2
+			fail_echo "FAIL incremental_cache_gc_spares_daemon: aged entry swept while a daemon runs" >&2
 			fail=$((fail + 1))
 		fi
 		# Stop this checkout's idle daemons; the next new fingerprint sweeps.
@@ -22691,16 +22755,16 @@ if gc_build "$ODIN_BIN" build "$GC_DIR/main.odin" -o "$GC_DIR/prog" >"$TMP/gc0.o
 			echo "ok   incremental_cache_gc_after_daemon_exit"
 			pass=$((pass + 1))
 		else
-			echo "FAIL incremental_cache_gc_after_daemon_exit: no sweep after the daemon exited" >&2
+			fail_echo "FAIL incremental_cache_gc_after_daemon_exit: no sweep after the daemon exited" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL incremental_cache_gc_spares_daemon: setup build failed" >&2
+		fail_echo "FAIL incremental_cache_gc_spares_daemon: setup build failed" >&2
 		cat "$TMP/gd0.err" 2>/dev/null >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_cache_gc_fingerprint: initial build/run failed" >&2
+	fail_echo "FAIL incremental_cache_gc_fingerprint: initial build/run failed" >&2
 	cat "$TMP/gc0.err" >&2
 	fail=$((fail + 1))
 fi
@@ -22762,21 +22826,21 @@ if ep_build build "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep1.out" 2>"$TMP/
 				echo "ok   emit_replay_reuses_unchanged_procs"
 				pass=$((pass + 1))
 			else
-				echo "FAIL emit_replay_reuses_unchanged_procs: binary differs from full build" >&2
+				fail_echo "FAIL emit_replay_reuses_unchanged_procs: binary differs from full build" >&2
 				fail=$((fail + 1))
 			fi
 		else
-			echo "FAIL emit_replay_reuses_unchanged_procs: no replay reported" >&2
+			fail_echo "FAIL emit_replay_reuses_unchanged_procs: no replay reported" >&2
 			cat "$TMP/ep4.err" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL emit_replay_reuses_unchanged_procs: rebuild failed" >&2
+		fail_echo "FAIL emit_replay_reuses_unchanged_procs: rebuild failed" >&2
 		cat "$TMP/ep2.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL emit_replay_reuses_unchanged_procs: initial build failed" >&2
+	fail_echo "FAIL emit_replay_reuses_unchanged_procs: initial build failed" >&2
 	cat "$TMP/ep1.err" >&2
 	fail=$((fail + 1))
 fi
@@ -22800,11 +22864,11 @@ if ep_build build -show-timings "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep5
 		echo "ok   emit_replay_dep_edit_replays_changed_procs"
 		pass=$((pass + 1))
 	else
-		echo "FAIL emit_replay_dep_edit_replays_changed_procs: binary differs from full build" >&2
+		fail_echo "FAIL emit_replay_dep_edit_replays_changed_procs: binary differs from full build" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL emit_replay_dep_edit_replays_changed_procs" >&2
+	fail_echo "FAIL emit_replay_dep_edit_replays_changed_procs" >&2
 	cat "$TMP/ep5.err" >&2
 	fail=$((fail + 1))
 fi
@@ -22850,16 +22914,16 @@ if eh_build build "$EH_DIR/main.odin" -o "$EH_DIR/prog" >"$TMP/eh1.out" 2>"$TMP/
 			echo "ok   emit_replay_partial_with_helpers"
 			pass=$((pass + 1))
 		else
-			echo "FAIL emit_replay_partial_with_helpers: binary differs from full build" >&2
+			fail_echo "FAIL emit_replay_partial_with_helpers: binary differs from full build" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL emit_replay_partial_with_helpers: no replay or wrong result" >&2
+		fail_echo "FAIL emit_replay_partial_with_helpers: no replay or wrong result" >&2
 		cat "$TMP/eh2.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL emit_replay_partial_with_helpers: initial build failed" >&2
+	fail_echo "FAIL emit_replay_partial_with_helpers: initial build failed" >&2
 	cat "$TMP/eh1.err" >&2
 	fail=$((fail + 1))
 fi
@@ -22908,16 +22972,16 @@ if sr_build build "$SR_DIR/main.odin" -o "$SR_DIR/prog" >"$TMP/sr1.out" 2>"$TMP/
 			echo "ok   emit_replay_shared_rodata_interning"
 			pass=$((pass + 1))
 		else
-			echo "FAIL emit_replay_shared_rodata_interning: binary differs from full build" >&2
+			fail_echo "FAIL emit_replay_shared_rodata_interning: binary differs from full build" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL emit_replay_shared_rodata_interning: no replay or wrong result" >&2
+		fail_echo "FAIL emit_replay_shared_rodata_interning: no replay or wrong result" >&2
 		cat "$TMP/sr2.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL emit_replay_shared_rodata_interning: initial build failed" >&2
+	fail_echo "FAIL emit_replay_shared_rodata_interning: initial build failed" >&2
 	cat "$TMP/sr1.err" >&2
 	fail=$((fail + 1))
 fi
@@ -22977,16 +23041,16 @@ if icf_build build "$ICF_DIR/main.odin" -o "$ICF_DIR/prog" >"$TMP/icf1.out" 2>"$
 			echo "ok   emit_replay_folded_fixup_spans"
 			pass=$((pass + 1))
 		else
-			echo "FAIL emit_replay_folded_fixup_spans: binary differs from full build" >&2
+			fail_echo "FAIL emit_replay_folded_fixup_spans: binary differs from full build" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL emit_replay_folded_fixup_spans: no replay or wrong result" >&2
+		fail_echo "FAIL emit_replay_folded_fixup_spans: no replay or wrong result" >&2
 		cat "$TMP/icf2.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL emit_replay_folded_fixup_spans: initial build failed" >&2
+	fail_echo "FAIL emit_replay_folded_fixup_spans: initial build failed" >&2
 	cat "$TMP/icf1.err" >&2
 	fail=$((fail + 1))
 fi
@@ -23002,7 +23066,7 @@ if ep_build build "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep6.out" 2>"$TMP/
 	echo "ok   emit_replay_corrupt_entry_recovers"
 	pass=$((pass + 1))
 else
-	echo "FAIL emit_replay_corrupt_entry_recovers" >&2
+	fail_echo "FAIL emit_replay_corrupt_entry_recovers" >&2
 	cat "$TMP/ep6.err" >&2
 	fail=$((fail + 1))
 fi
@@ -23049,7 +23113,7 @@ if (( after_mtime > before_mtime )); then
 	echo "ok   emit_replay_daemon_refreshes_entry"
 	pass=$((pass + 1))
 else
-	echo "FAIL emit_replay_daemon_refreshes_entry: entry not refreshed ($before_mtime -> $after_mtime)" >&2
+	fail_echo "FAIL emit_replay_daemon_refreshes_entry: entry not refreshed ($before_mtime -> $after_mtime)" >&2
 	cat "$TMP/ep8.err" >&2
 	fail=$((fail + 1))
 fi
@@ -23079,12 +23143,12 @@ if ep_build build "$EP_DIR/stat.odin" -o "$EP_DIR/stat" >/dev/null 2>&1 &&
 		echo "ok   emit_replay_static_local_invalidates"
 		pass=$((pass + 1))
 	else
-		echo "FAIL emit_replay_static_local_invalidates" >&2
+		fail_echo "FAIL emit_replay_static_local_invalidates" >&2
 		cat "$TMP/ep9.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL emit_replay_static_local_invalidates: initial builds failed" >&2
+	fail_echo "FAIL emit_replay_static_local_invalidates: initial builds failed" >&2
 	fail=$((fail + 1))
 fi
 
@@ -23128,16 +23192,16 @@ if ep_build_no_prune build "$EP_DIR/helpers.odin" -o "$EP_DIR/helpers" >"$TMP/ep
 			echo "ok   emit_replay_comment_edit_replays_all"
 			pass=$((pass + 1))
 		else
-			echo "FAIL emit_replay_comment_edit_replays_all: binary differs from full build" >&2
+			fail_echo "FAIL emit_replay_comment_edit_replays_all: binary differs from full build" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL emit_replay_comment_edit_replays_all: no full replay reported" >&2
+		fail_echo "FAIL emit_replay_comment_edit_replays_all: no full replay reported" >&2
 		cat "$TMP/ep5b.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL emit_replay_comment_edit_replays_all: initial build failed" >&2
+	fail_echo "FAIL emit_replay_comment_edit_replays_all: initial build failed" >&2
 	cat "$TMP/ep5b0.err" >&2
 	fail=$((fail + 1))
 fi
@@ -23150,7 +23214,7 @@ if timeout "$E2E_CMD_TIMEOUT" env -u ODINC_CACHE ODINC_NO_CACHE=0 ODINC_CACHE_DI
 	echo "ok   emit_replay_on_by_default"
 	pass=$((pass + 1))
 else
-	echo "FAIL emit_replay_on_by_default" >&2
+	fail_echo "FAIL emit_replay_on_by_default" >&2
 	cat "$TMP/ep10.err" >&2
 	fail=$((fail + 1))
 fi
@@ -23214,7 +23278,7 @@ EOF
 		echo "ok   build_iface_prunes_and_matches (round $bi_round)"
 		pass=$((pass + 1))
 	else
-		echo "FAIL build_iface_prunes_and_matches (round $bi_round)" >&2
+		fail_echo "FAIL build_iface_prunes_and_matches (round $bi_round)" >&2
 		cat "$TMP/bi1.err" >&2
 		fail=$((fail + 1))
 	fi
@@ -23260,12 +23324,12 @@ EOF
 			echo "ok   build_iface_retries_on_replay_miss (round $bi_round)"
 			pass=$((pass + 1))
 		else
-			echo "FAIL build_iface_retries_on_replay_miss (round $bi_round): expected a retry with the right result" >&2
+			fail_echo "FAIL build_iface_retries_on_replay_miss (round $bi_round): expected a retry with the right result" >&2
 			cat "$TMP/bi2.err" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL build_iface_retries_on_replay_miss (round $bi_round): initial build failed" >&2
+		fail_echo "FAIL build_iface_retries_on_replay_miss (round $bi_round): initial build failed" >&2
 		cat "$TMP/bi0.err" >&2
 		fail=$((fail + 1))
 	fi
@@ -23322,12 +23386,12 @@ if fa_build build "$FA_DIR/main.odin" -o "$FA_DIR/prog" >/dev/null 2>&1 &&
 		echo "ok   build_iface_folded_alias_replays"
 		pass=$((pass + 1))
 	else
-		echo "FAIL build_iface_folded_alias_replays: expected an alias replay without a retry" >&2
+		fail_echo "FAIL build_iface_folded_alias_replays: expected an alias replay without a retry" >&2
 		cat "$TMP/fa.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL build_iface_folded_alias_replays: initial build failed" >&2
+	fail_echo "FAIL build_iface_folded_alias_replays: initial build failed" >&2
 	fail=$((fail + 1))
 fi
 
@@ -23360,12 +23424,12 @@ EOF
 		echo "ok   build_iface_folded_alias_refuses_address_taken"
 		pass=$((pass + 1))
 	else
-		echo "FAIL build_iface_folded_alias_refuses_address_taken: expected the alias to be refused" >&2
+		fail_echo "FAIL build_iface_folded_alias_refuses_address_taken: expected the alias to be refused" >&2
 		cat "$TMP/fa_addr.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL build_iface_folded_alias_refuses_address_taken: initial build failed" >&2
+	fail_echo "FAIL build_iface_folded_alias_refuses_address_taken: initial build failed" >&2
 	fail=$((fail + 1))
 fi
 
@@ -23446,7 +23510,7 @@ if (( bi2_ok == 1 && bi2_pruned == 1 )) && cmp -s "$BI2_DIR/probe" "$BI2_DIR/pro
 	echo "ok   build_iface_refused_replay_never_emits_stub"
 	pass=$((pass + 1))
 else
-	echo "FAIL build_iface_refused_replay_never_emits_stub: cached build differs" >&2
+	fail_echo "FAIL build_iface_refused_replay_never_emits_stub: cached build differs" >&2
 	cat "$TMP/bi3.err" >&2 || true
 	fail=$((fail + 1))
 fi
@@ -23495,7 +23559,7 @@ if ti_build build "$TI_DIR/seed.odin" -o "$TI_DIR/seed" >/dev/null 2>&1 &&
 	echo "ok   build_iface_incomplete_decl_retries"
 	pass=$((pass + 1))
 else
-	echo "FAIL build_iface_incomplete_decl_retries: expected the incomplete-interface retry" >&2
+	fail_echo "FAIL build_iface_incomplete_decl_retries: expected the incomplete-interface retry" >&2
 	cat "$TMP/ti_incomplete.err" >&2
 	fail=$((fail + 1))
 fi
@@ -23526,7 +23590,7 @@ if (( im_ok == 1 )); then
 	echo "ok   iface_names_not_incomplete"
 	pass=$((pass + 1))
 else
-	echo "FAIL iface_names_not_incomplete: a builtin/conversion name must not retry" >&2
+	fail_echo "FAIL iface_names_not_incomplete: a builtin/conversion name must not retry" >&2
 	cat "$TMP/im_names.err" >&2
 	fail=$((fail + 1))
 fi
@@ -23598,7 +23662,7 @@ if (( ps_ok == 1 )); then
 	echo "ok   pkg_emit_rodata_string_reference_replays"
 	pass=$((pass + 1))
 else
-	echo "FAIL pkg_emit_rodata_string_reference_replays: a cross-procedure string reference must replay and match a clean build" >&2
+	fail_echo "FAIL pkg_emit_rodata_string_reference_replays: a cross-procedure string reference must replay and match a clean build" >&2
 	if [[ -f "$TMP/ps1.err" ]]; then cat "$TMP/ps1.err" >&2; fi
 	fail=$((fail + 1))
 fi
@@ -23655,11 +23719,11 @@ if sp_build build "$SP_DIR/main.odin" -o "$SP_DIR/prog" >"$TMP/sp1.out" 2>"$TMP/
 			echo "ok   session_resume_after_daemon_restart"
 			pass=$((pass + 1))
 		else
-			echo "FAIL session_resume_after_daemon_restart: binary differs from full build" >&2
+			fail_echo "FAIL session_resume_after_daemon_restart: binary differs from full build" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL session_resume_after_daemon_restart: no resume or wrong result" >&2
+		fail_echo "FAIL session_resume_after_daemon_restart: no resume or wrong result" >&2
 		cat "$TMP/sp2.err" >&2
 		fail=$((fail + 1))
 	fi
@@ -23678,12 +23742,12 @@ if sp_build build "$SP_DIR/main.odin" -o "$SP_DIR/prog" >"$TMP/sp1.out" 2>"$TMP/
 		echo "ok   session_corrupt_entry_recovers"
 		pass=$((pass + 1))
 	else
-		echo "FAIL session_corrupt_entry_recovers" >&2
+		fail_echo "FAIL session_corrupt_entry_recovers" >&2
 		cat "$TMP/sp3.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL session_resume_after_daemon_restart: seed build failed" >&2
+	fail_echo "FAIL session_resume_after_daemon_restart: seed build failed" >&2
 	cat "$TMP/sp1.err" >&2
 	fail=$((fail + 1))
 fi
@@ -23716,16 +23780,16 @@ if sp5_build build "$SP5_DIR/main.odin" -o "$SP5_DIR/prog" >/dev/null 2>&1; then
 			echo "ok   session_resume_type_info_identity"
 			pass=$((pass + 1))
 		else
-			echo "FAIL session_resume_type_info_identity: binary or output differs from a clean build" >&2
+			fail_echo "FAIL session_resume_type_info_identity: binary or output differs from a clean build" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL session_resume_type_info_identity: edit did not resume" >&2
+		fail_echo "FAIL session_resume_type_info_identity: edit did not resume" >&2
 		cat "$TMP/sp5.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL session_resume_type_info_identity: seed build failed" >&2
+	fail_echo "FAIL session_resume_type_info_identity: seed build failed" >&2
 	fail=$((fail + 1))
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
@@ -23757,16 +23821,16 @@ if sp7_build build main.odin -o prog >/dev/null 2>&1; then
 			echo "ok   incremental_keeps_entry_path_spelling"
 			pass=$((pass + 1))
 		else
-			echo "FAIL incremental_keeps_entry_path_spelling: binary differs from a full build of the same spelling" >&2
+			fail_echo "FAIL incremental_keeps_entry_path_spelling: binary differs from a full build of the same spelling" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL incremental_keeps_entry_path_spelling: edit was not served" >&2
+		fail_echo "FAIL incremental_keeps_entry_path_spelling: edit was not served" >&2
 		cat "$TMP/sp7.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_keeps_entry_path_spelling: seed build failed" >&2
+	fail_echo "FAIL incremental_keeps_entry_path_spelling: seed build failed" >&2
 	fail=$((fail + 1))
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
@@ -23816,17 +23880,17 @@ if sp8_build build main.odin -o prog >/dev/null 2>&1; then
 			echo "ok   incremental_line_shift_keeps_locations"
 			pass=$((pass + 1))
 		else
-			echo "FAIL incremental_line_shift_keeps_locations: stale source location after a line-moving edit" >&2
+			fail_echo "FAIL incremental_line_shift_keeps_locations: stale source location after a line-moving edit" >&2
 			cat "$TMP/sp8_run.err" "$TMP/sp8_ref.err" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL incremental_line_shift_keeps_locations: rebuild failed" >&2
+		fail_echo "FAIL incremental_line_shift_keeps_locations: rebuild failed" >&2
 		cat "$TMP/sp8.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_line_shift_keeps_locations: seed build failed" >&2
+	fail_echo "FAIL incremental_line_shift_keeps_locations: seed build failed" >&2
 	fail=$((fail + 1))
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
@@ -23886,20 +23950,20 @@ if sp9_build build main.odin -o prog >/dev/null 2>&1; then
 				echo "ok   session_resume_branch_location"
 				pass=$((pass + 1))
 			else
-				echo "FAIL session_resume_branch_location: binary or output differs from a clean build" >&2
+				fail_echo "FAIL session_resume_branch_location: binary or output differs from a clean build" >&2
 				fail=$((fail + 1))
 			fi
 		else
-			echo "FAIL session_resume_branch_location: edit did not resume" >&2
+			fail_echo "FAIL session_resume_branch_location: edit did not resume" >&2
 			cat "$TMP/sp9.err" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL session_resume_branch_location: daemon edit failed" >&2
+		fail_echo "FAIL session_resume_branch_location: daemon edit failed" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL session_resume_branch_location: seed build failed" >&2
+	fail_echo "FAIL session_resume_branch_location: seed build failed" >&2
 	fail=$((fail + 1))
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
@@ -23949,20 +24013,20 @@ if sp10_build build main.odin -o prog >/dev/null 2>&1; then
 				echo "ok   session_resume_poly_default"
 				pass=$((pass + 1))
 			else
-				echo "FAIL session_resume_poly_default: binary or output differs from a clean build" >&2
+				fail_echo "FAIL session_resume_poly_default: binary or output differs from a clean build" >&2
 				fail=$((fail + 1))
 			fi
 		else
-			echo "FAIL session_resume_poly_default: edit did not resume" >&2
+			fail_echo "FAIL session_resume_poly_default: edit did not resume" >&2
 			cat "$TMP/sp10.err" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL session_resume_poly_default: daemon edit failed" >&2
+		fail_echo "FAIL session_resume_poly_default: daemon edit failed" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL session_resume_poly_default: seed build failed" >&2
+	fail_echo "FAIL session_resume_poly_default: seed build failed" >&2
 	fail=$((fail + 1))
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
@@ -24015,16 +24079,16 @@ if sp11_build build main.odin -o prog >/dev/null 2>&1; then
 			echo "ok   incremental_entry_spelling_consistency"
 			pass=$((pass + 1))
 		else
-			echo "FAIL incremental_entry_spelling_consistency: binary or output differs from a full build of the same spelling" >&2
+			fail_echo "FAIL incremental_entry_spelling_consistency: binary or output differs from a full build of the same spelling" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL incremental_entry_spelling_consistency: rebuild failed" >&2
+		fail_echo "FAIL incremental_entry_spelling_consistency: rebuild failed" >&2
 		cat "$TMP/sp11.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_entry_spelling_consistency: seed build failed" >&2
+	fail_echo "FAIL incremental_entry_spelling_consistency: seed build failed" >&2
 	fail=$((fail + 1))
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
@@ -24065,16 +24129,16 @@ if sp12_build build main.odin -o prog >/dev/null 2>&1; then
 			echo "ok   incremental_uncalled_proc_not_retained"
 			pass=$((pass + 1))
 		else
-			echo "FAIL incremental_uncalled_proc_not_retained: dead procedure retained in the image" >&2
+			fail_echo "FAIL incremental_uncalled_proc_not_retained: dead procedure retained in the image" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL incremental_uncalled_proc_not_retained: rebuild failed" >&2
+		fail_echo "FAIL incremental_uncalled_proc_not_retained: rebuild failed" >&2
 		cat "$TMP/sp12.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL incremental_uncalled_proc_not_retained: seed build failed" >&2
+	fail_echo "FAIL incremental_uncalled_proc_not_retained: seed build failed" >&2
 	fail=$((fail + 1))
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
@@ -24112,19 +24176,19 @@ if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP6_CACHE" 
 			echo "ok   session_rejected_resume_single_diagnostic"
 			pass=$((pass + 1))
 		else
-			echo "FAIL session_rejected_resume_single_diagnostic: fixed build failed" >&2
+			fail_echo "FAIL session_rejected_resume_single_diagnostic: fixed build failed" >&2
 			fail=$((fail + 1))
 		fi
 	elif [[ $sp6_count -ne 1 ]]; then
-		echo "FAIL session_rejected_resume_single_diagnostic: error reported $sp6_count times" >&2
+		fail_echo "FAIL session_rejected_resume_single_diagnostic: error reported $sp6_count times" >&2
 		cat "$TMP/sp6.err" >&2
 		fail=$((fail + 1))
 	else
-		echo "FAIL session_rejected_resume_single_diagnostic: erroneous build succeeded" >&2
+		fail_echo "FAIL session_rejected_resume_single_diagnostic: erroneous build succeeded" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL session_rejected_resume_single_diagnostic: seed build failed" >&2
+	fail_echo "FAIL session_rejected_resume_single_diagnostic: seed build failed" >&2
 	fail=$((fail + 1))
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
@@ -24164,16 +24228,16 @@ if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP8_CACHE" 
 			echo "ok   session_resume_keeps_disabled"
 			pass=$((pass + 1))
 		else
-			echo "FAIL session_resume_keeps_disabled: output '$got_out' != clean '$ref_out' or binary differs" >&2
+			fail_echo "FAIL session_resume_keeps_disabled: output '$got_out' != clean '$ref_out' or binary differs" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL session_resume_keeps_disabled: edit did not resume" >&2
+		fail_echo "FAIL session_resume_keeps_disabled: edit did not resume" >&2
 		cat "$TMP/sp8.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL session_resume_keeps_disabled: seed build failed" >&2
+	fail_echo "FAIL session_resume_keeps_disabled: seed build failed" >&2
 	fail=$((fail + 1))
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
@@ -24213,16 +24277,16 @@ if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP2_CACHE" 
 			echo "ok   session_structural_edit_prunes"
 			pass=$((pass + 1))
 		else
-			echo "FAIL session_structural_edit_prunes: output '$got_out' != clean '$ref_out'" >&2
+			fail_echo "FAIL session_structural_edit_prunes: output '$got_out' != clean '$ref_out'" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL session_structural_edit_prunes: stale entry was not gated before loading" >&2
+		fail_echo "FAIL session_structural_edit_prunes: stale entry was not gated before loading" >&2
 		cat "$TMP/sp_struct.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL session_structural_edit_prunes: seed build failed" >&2
+	fail_echo "FAIL session_structural_edit_prunes: seed build failed" >&2
 	fail=$((fail + 1))
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
@@ -24341,21 +24405,21 @@ if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP4_CACHE" 
 				echo "ok   session_added_proc_edit_resumes"
 				pass=$((pass + 1))
 			else
-				echo "FAIL session_added_proc_edit_resumes: binary or output differs ('$got_out' vs '$ref_out')" >&2
+				fail_echo "FAIL session_added_proc_edit_resumes: binary or output differs ('$got_out' vs '$ref_out')" >&2
 				fail=$((fail + 1))
 			fi
 		else
-			echo "FAIL session_added_proc_edit_resumes: edit did not resume" >&2
+			fail_echo "FAIL session_added_proc_edit_resumes: edit did not resume" >&2
 			cat "$TMP/sp_add1.err" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL session_added_proc_edit_resumes: add was not served" >&2
+		fail_echo "FAIL session_added_proc_edit_resumes: add was not served" >&2
 		cat "$TMP/sp_add0.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL session_added_proc_edit_resumes: seed build failed" >&2
+	fail_echo "FAIL session_added_proc_edit_resumes: seed build failed" >&2
 	fail=$((fail + 1))
 fi
 pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
@@ -24402,11 +24466,11 @@ if sp3_build build "$SP3_DIR/main.odin" -o "$SP3_DIR/prog" >"$TMP/sp3a.out" 2>"$
 			echo "ok   session_dependency_body_edit_resumes"
 			pass=$((pass + 1))
 		else
-			echo "FAIL session_dependency_body_edit_resumes: binary differs from full build" >&2
+			fail_echo "FAIL session_dependency_body_edit_resumes: binary differs from full build" >&2
 			fail=$((fail + 1))
 		fi
 	else
-		echo "FAIL session_dependency_body_edit_resumes: dependency body edit did not resume" >&2
+		fail_echo "FAIL session_dependency_body_edit_resumes: dependency body edit did not resume" >&2
 		cat "$TMP/sp3b.err" >&2
 		fail=$((fail + 1))
 	fi
@@ -24422,12 +24486,12 @@ if sp3_build build "$SP3_DIR/main.odin" -o "$SP3_DIR/prog" >"$TMP/sp3a.out" 2>"$
 		echo "ok   session_dependency_declaration_edit_falls_back"
 		pass=$((pass + 1))
 	else
-		echo "FAIL session_dependency_declaration_edit_falls_back" >&2
+		fail_echo "FAIL session_dependency_declaration_edit_falls_back" >&2
 		cat "$TMP/sp3c.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL session_dependency_body_edit_resumes: seed build failed" >&2
+	fail_echo "FAIL session_dependency_body_edit_resumes: seed build failed" >&2
 	cat "$TMP/sp3a.err" >&2
 	fail=$((fail + 1))
 fi
@@ -26612,13 +26676,13 @@ if odinc_bin build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TM
 		echo "ok   bst_example_runs"
 		pass=$((pass + 1))
 	else
-		echo "FAIL bst_example_runs: exit $bst_rc or output mismatch" >&2
+		fail_echo "FAIL bst_example_runs: exit $bst_rc or output mismatch" >&2
 		cat "$TMP/bst_run.out" >&2
 		cat "$TMP/bst_run.err" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL bst_example_runs: compile failed" >&2
+	fail_echo "FAIL bst_example_runs: compile failed" >&2
 	cat "$TMP/bst_build.err" >&2
 	fail=$((fail + 1))
 fi
@@ -26644,7 +26708,7 @@ if (( bst_check_ok == 1 && best_check_ms < 150 )); then
 	echo "ok   check_bst_under_150ms (${best_check_ms} ms)"
 	pass=$((pass + 1))
 else
-	echo "FAIL check_bst_under_150ms: failed or took ${best_check_ms} ms" >&2
+	fail_echo "FAIL check_bst_under_150ms: failed or took ${best_check_ms} ms" >&2
 	cat "$TMP/bst_check.err" >&2
 	fail=$((fail + 1))
 fi
@@ -28909,7 +28973,7 @@ if odinc_bin build "$IDENT/main/main.odin" -o "$IDENT/main_bin" 2>"$IDENT/err" &
 	echo "ok   package_identity_symlink_import"
 	pass=$((pass + 1))
 else
-	echo "FAIL package_identity_symlink_import" >&2
+	fail_echo "FAIL package_identity_symlink_import" >&2
 	cat "$IDENT/err" >&2 || true
 	fail=$((fail + 1))
 fi
@@ -28938,7 +29002,7 @@ if odinc_bin build "$REACHED/d/f.odin" -o "$REACHED/bin" 2>"$REACHED/err" &&
 	echo "ok   package_reached_through_symlink"
 	pass=$((pass + 1))
 else
-	echo "FAIL package_reached_through_symlink" >&2
+	fail_echo "FAIL package_reached_through_symlink" >&2
 	cat "$REACHED/err" >&2 || true
 	fail=$((fail + 1))
 fi
@@ -28952,7 +29016,7 @@ if odinc_bin build "$TMP/entry_package_name.odin" -o "$TMP/entry_package_name" 2
 	echo "ok   entry_package_name"
 	pass=$((pass + 1))
 else
-	echo "FAIL entry_package_name" >&2
+	fail_echo "FAIL entry_package_name" >&2
 	cat "$TMP/entry_package_name.err" >&2 || true
 	fail=$((fail + 1))
 fi
@@ -28964,7 +29028,7 @@ if odinc_bin check "$TMP/empty_package.odin" -no-entry-point 2>"$TMP/empty_packa
 	echo "ok   empty_package_no_entry_point"
 	pass=$((pass + 1))
 else
-	echo "FAIL empty_package_no_entry_point" >&2
+	fail_echo "FAIL empty_package_no_entry_point" >&2
 	cat "$TMP/empty_package.err" >&2 || true
 	fail=$((fail + 1))
 fi
@@ -28991,7 +29055,7 @@ if odinc_bin build "$TMP/exists_collection.odin" "-collection:foo=$TMP/coll" -o 
 	echo "ok   exists_and_collection"
 	pass=$((pass + 1))
 else
-	echo "FAIL exists_and_collection" >&2
+	fail_echo "FAIL exists_and_collection" >&2
 	cat "$TMP/exists_collection.err" >&2 || true
 	fail=$((fail + 1))
 fi
@@ -29012,18 +29076,18 @@ if odinc_bin build "$TMP/sandboxed.odin" "-sandbox-root:$TMP" -o "$TMP/sandboxed
 	echo "ok   sandbox_root_inside"
 	pass=$((pass + 1))
 else
-	echo "FAIL sandbox_root_inside" >&2
+	fail_echo "FAIL sandbox_root_inside" >&2
 	cat "$TMP/sandboxed.err" >&2 || true
 	fail=$((fail + 1))
 fi
 if odinc_bin check "$TMP/sandboxed.odin" "-sandbox-root:$TMP/coll" >"$TMP/sandboxed_out.err" 2>&1; then
-	echo "FAIL sandbox_root_outside: expected rejection" >&2
+	fail_echo "FAIL sandbox_root_outside: expected rejection" >&2
 	fail=$((fail + 1))
 elif grep -q "is outside every -sandbox-root" "$TMP/sandboxed_out.err"; then
 	echo "ok   sandbox_root_outside (rejected)"
 	pass=$((pass + 1))
 else
-	echo "FAIL sandbox_root_outside: missing diagnostic" >&2
+	fail_echo "FAIL sandbox_root_outside: missing diagnostic" >&2
 	cat "$TMP/sandboxed_out.err" >&2
 	fail=$((fail + 1))
 fi
@@ -29092,7 +29156,7 @@ if odinc_bin build "$TMP/shlib/mylib.odin" -build-mode:dll -out:"$TMP/shlib/libm
 	echo "ok   shared_library_export_init"
 	pass=$((pass + 1))
 else
-	echo "FAIL shared_library_export_init" >&2
+	fail_echo "FAIL shared_library_export_init" >&2
 	cat "$TMP/shlib/lib.err" "$TMP/shlib/app.err" 2>/dev/null >&2 || true
 	fail=$((fail + 1))
 fi
@@ -29103,11 +29167,11 @@ if odinc_bin build "$TMP/shlib/app.odin" -no-rpath -out:"$TMP/shlib/app_norpath"
 		echo "ok   shared_library_no_rpath"
 		pass=$((pass + 1))
 	else
-		echo "FAIL shared_library_no_rpath: RUNPATH present" >&2
+		fail_echo "FAIL shared_library_no_rpath: RUNPATH present" >&2
 		fail=$((fail + 1))
 	fi
 else
-	echo "FAIL shared_library_no_rpath: compile failed" >&2
+	fail_echo "FAIL shared_library_no_rpath: compile failed" >&2
 	cat "$TMP/shlib/app_norpath.err" >&2 || true
 	fail=$((fail + 1))
 fi
@@ -29284,7 +29348,7 @@ if odinc_bin check -no-entry-point "$TMP/assert_files" 2>"$TMP/assert_files.err"
 	echo "ok   file_scope_assert_names_unique"
 	pass=$((pass + 1))
 else
-	echo "FAIL file_scope_assert_names_unique" >&2
+	fail_echo "FAIL file_scope_assert_names_unique" >&2
 	cat "$TMP/assert_files.err" >&2 || true
 	fail=$((fail + 1))
 fi
@@ -29323,7 +29387,7 @@ if odinc_bin check "$TMP/nested_foreign.odin" 2>"$TMP/nested_foreign.err"; then
 	echo "ok   nested_foreign_shadowing"
 	pass=$((pass + 1))
 else
-	echo "FAIL nested_foreign_shadowing" >&2
+	fail_echo "FAIL nested_foreign_shadowing" >&2
 	cat "$TMP/nested_foreign.err" >&2 || true
 	fail=$((fail + 1))
 fi
@@ -29367,7 +29431,7 @@ if odinc_bin build "$TMP/shadow_builtins/main.odin" -o "$TMP/shadow_builtins/bin
 	echo "ok   main_package_shadowing_scoped"
 	pass=$((pass + 1))
 else
-	echo "FAIL main_package_shadowing_scoped" >&2
+	fail_echo "FAIL main_package_shadowing_scoped" >&2
 	cat "$TMP/shadow_builtins.err" >&2 || true
 	fail=$((fail + 1))
 fi
@@ -29696,3 +29760,37 @@ main :: proc() {
 '
 
 flush_e2e_jobs
+
+# Final summary: a FAIL printed above must never be hidden behind a zero exit
+# status (regressions used to slip past "grep -c '^ok'" checks). Quarantined
+# known failures are counted separately and listed by name.
+quarantined=${#quarantine_hits[@]}
+# A FAIL line whose case name is not quarantined is a real failure. The raw
+# fail counter is compared too: it also covers a case that incremented it
+# without a matching FAIL line.
+unexpected_lines=0
+if (( ${#fail_labels[@]} > 0 )); then
+	for label in "${fail_labels[@]}"; do
+		if ! is_quarantined "$label"; then unexpected_lines=$((unexpected_lines + 1)); fi
+	done
+fi
+if (( quarantined > 0 )); then
+	echo "e2e summary: quarantined known failures (listed, not failing the run): ${quarantine_hits[*]}"
+	stale=()
+	for q in "${E2E_QUARANTINE_NAMES[@]}"; do
+		hit=0
+		for h in "${quarantine_hits[@]}"; do
+			if [[ "$h" == "$q" ]]; then hit=1; break; fi
+		done
+		if (( hit == 0 )); then stale+=("$q"); fi
+	done
+	if (( ${#stale[@]} > 0 )); then
+		echo "e2e summary: stale quarantine entries (case passed; remove them): ${stale[*]}" >&2
+	fi
+fi
+if (( fail > quarantined || unexpected_lines > 0 )); then
+	echo "e2e summary: $pass ok, $fail failed, $skipped skipped, $quarantined quarantined - FAIL (exit 1)"
+	exit 1
+fi
+echo "e2e summary: $pass ok, $fail failed, $skipped skipped, $quarantined quarantined - PASS (exit 0)"
+exit 0

@@ -42,7 +42,11 @@ under 150 ms gate (now met: ~85 ms warm / ~160 ms cold minimal; the speed binary
 parity at 0.44x the instructions).
 
 Testing: `./tests/run.sh` = unit tests + e2e (~1060 cases) + native spike. Every child is time-bounded (E2E_CMD_TIMEOUT=300 s per compiler call, E2E_RUN_TIMEOUT=60 s per produced binary, UNIT_TIMEOUT=1800, E2E_TIMEOUT=3600, CPU_LIMIT=3600 CPU-seconds): a hang or spin fails the case instead of wedging the machine. Every bug gets a
-minimized test; known failures are quarantined by name, never silently skipped. Process hygiene: kill every binary or server you start (repro binaries, hung test binaries, gdb/strace sessions); never leave spinning or futex-blocked processes behind - `tests/run.sh` sweeps its own leftovers on exit. Never rebuild `bin/odinc` while a suite is running in the same checkout: concurrent exec of a rewritten binary fails spuriously (ETXTBSY/EACCES), which poisoned a run with 9 fake failures.
+minimized test; known failures are quarantined by name, never silently skipped.
+`tests/e2e.sh` ends with a summary line (ok/fail/skipped/quarantined) and exits
+non-zero when any non-quarantined case failed or produced no result; quarantine
+entries come from `tests/e2e_quarantine.txt` and/or `E2E_QUARANTINE`, are still
+printed and listed, and a passing entry is reported as stale. Process hygiene: kill every binary or server you start (repro binaries, hung test binaries, gdb/strace sessions); never leave spinning or futex-blocked processes behind - `tests/run.sh` sweeps its own leftovers on exit. Never rebuild `bin/odinc` while a suite is running in the same checkout: concurrent exec of a rewritten binary fails spuriously (ETXTBSY/EACCES), which poisoned a run with 9 fake failures.
 
 ## Non-negotiable constraints
 
