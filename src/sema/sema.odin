@@ -6515,7 +6515,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		}
 		left_bs_c := strip_distinct_id(env.tt, left.type)
 		right_bs_c := strip_distinct_id(env.tt, right.type)
-		if types.kind_of(env.tt, left_bs_c) == .Bit_Set && types.kind_of(env.tt, right_bs_c) == .Bit_Set && types.bitset_elem(env.tt, left_bs_c) == types.bitset_elem(env.tt, right_bs_c) && types.info_of(env.tt, left_bs_c).bitset_lower == types.info_of(env.tt, right_bs_c).bitset_lower && (e.binary_op == .Or || e.binary_op == .And || e.binary_op == .Xor || e.binary_op == .Add || e.binary_op == .Sub) {
+		if types.kind_of(env.tt, left_bs_c) == .Bit_Set && types.kind_of(env.tt, right_bs_c) == .Bit_Set && types.bitset_elem(env.tt, left_bs_c) == types.bitset_elem(env.tt, right_bs_c) && types.info_of(env.tt, left_bs_c).bitset_lower == types.info_of(env.tt, right_bs_c).bitset_lower && (e.binary_op == .Or || e.binary_op == .And || e.binary_op == .Xor || e.binary_op == .Add || e.binary_op == .Sub || e.binary_op == .AndNot) {
 			// Operate on the full byte image: a bit_set constant can be
 			// wider than 128 bits (explicit backing type), so operating on
 			// int_value/int_hi alone dropped every element at bit >= 128.
@@ -6527,7 +6527,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				#partial switch e.binary_op {
 				case .Or, .Add: res_bs[i_bs] = li_bs[i_bs] | rb_bs
 				case .And: res_bs[i_bs] = li_bs[i_bs] & rb_bs
-				case .Sub: res_bs[i_bs] = li_bs[i_bs] &~ rb_bs
+				case .Sub, .AndNot: res_bs[i_bs] = li_bs[i_bs] &~ rb_bs
 				case .Xor: res_bs[i_bs] = li_bs[i_bs] ~ rb_bs
 				}
 			}
@@ -7496,8 +7496,8 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				arg_kind = .Int
 			}
 			target_kind := types.kind_of(env.tt, target_type)
-			if target_kind == .Matrix {
-				minfo_mx := types.info_of(env.tt, target_type)
+			if types.kind_of(env.tt, strip_distinct_id(env.tt, target_type)) == .Matrix {
+				minfo_mx := types.info_of(env.tt, strip_distinct_id(env.tt, target_type))
 				if !types.is_integer(env.tt, arg_val.type) && !types.is_float(env.tt, arg_val.type) && arg_val.type != types.BOOL {
 					diag.add(env.diags, e.pos, "'%s' conversion requires a scalar argument, got %s", e.name, type_name(env.tt, arg_val.type))
 					return {}, false
