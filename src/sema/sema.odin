@@ -8269,16 +8269,24 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					asize := types.size_of(env.tt, av.type)
 					if tsize == asize {
 						bits: u64 = av.int_value
+						bits_hi: u64 = av.int_hi
 						if av.type == types.F64 {
 							bits = transmute(u64)av.float_value
+							bits_hi = 0
 						} else if av.type == types.F32 {
 							bits = u64(transmute(u32)f32(av.float_value))
+							bits_hi = 0
 						}
 						if tt_target == types.F64 {
 							return Const_Value{type = tt_target, float_value = transmute(f64)bits}, true
 						}
 						if tt_target == types.F32 {
 							return Const_Value{type = tt_target, float_value = f64(transmute(f32)u32(bits))}, true
+						}
+						if types.size_of(env.tt, tt_target) > 8 {
+							// A 16-byte image (u128/i128 or a wide bit_set) keeps
+							// both words: the const representation is a pair.
+							return Const_Value{type = tt_target, int_value = bits, int_hi = bits_hi}, true
 						}
 						return Const_Value{type = tt_target, int_value = wrap_int_value(env.tt, tt_target, bits)}, true
 					}
