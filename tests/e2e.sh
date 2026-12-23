@@ -610,6 +610,77 @@ ODIN_EOF
 	pass=$((pass + 1))
 }
 
+# A C object using the TLSDESC TLS model (-mtls-dialect=gnu2, what modern
+# -fPIC code gets): the descriptor call sites are relaxed to local-exec with
+# the link-time offset, and C thread-locals coexist with Odin ones.
+tlsdesc_archive_member() {
+	local name="tlsdesc_archive_member"
+	if ! command -v cc >/dev/null 2>&1; then
+		echo "ok   $name (skipped: cc not found)"
+		return
+	fi
+	cat > "$TMP/$name.c" <<'CEOF'
+_Thread_local int c_a = 5;
+_Thread_local char c_pad[64] __attribute__((aligned(64)));
+_Thread_local long c_b; /* zero-initialized: .tbss */
+
+int c_sum(void) { return c_a + c_pad[0] + (int)c_b; }
+void c_set(int a, char p, long b) { c_a = a; c_pad[0] = p; c_b = b; }
+long c_get_b(void) { return c_b; }
+CEOF
+	if ! cc -c -O2 -fPIC -mtls-dialect=gnu2 "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
+		echo "ok   $name (skipped: cc does not support -mtls-dialect=gnu2)"
+		return
+	fi
+	if command -v readelf >/dev/null 2>&1 && ! readelf -r "$TMP/$name.o" | grep -q TLSDESC; then
+		echo "ok   $name (skipped: cc did not emit TLSDESC relocations)"
+		return
+	fi
+	local lib="$name.o"
+	if command -v ar >/dev/null 2>&1; then
+		ar rcs "$TMP/$name.a" "$TMP/$name.o"
+		lib="$name.a"
+	fi
+	cat > "$TMP/$name.odin" <<ODIN_EOF
+package main
+
+foreign import cobj "$lib"
+
+foreign cobj {
+	c_sum   :: proc() -> i32 ---
+	c_set   :: proc(a: i32, p: u8, b: i64) ---
+	c_get_b :: proc() -> i64 ---
+}
+
+@(thread_local)
+odin_tls: int = 100
+
+main :: proc() {
+	if c_sum() != 5 { panic("C thread-local initial value") }
+	c_set(7, 3, 123456789)
+	odin_tls = 200
+	if c_sum() != 7 + 3 + 123456789 { panic("C thread-local read back") }
+	if c_get_b() != 123456789 { panic("C .tbss thread-local") }
+	if odin_tls != 200 { panic("Odin thread-local") }
+}
+ODIN_EOF
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (TLSDESC C thread-locals linked and ran)"
+	pass=$((pass + 1))
+}
+
 # Multiple results from a foreign (C ABI) procedure: the tuple of results is
 # classified like a struct. Up to two eightbytes come back in RAX/RDX and
 # XMM0/XMM1, larger tuples through a hidden result pointer in RDI. Each case
@@ -3869,6 +3940,7 @@ static_build_without_tools
 dynamic_build_without_tools
 export_c_callback
 export_c_data
+tlsdesc_archive_member
 com_convention_callback
 foreign_multi_return
 f16_c_abi

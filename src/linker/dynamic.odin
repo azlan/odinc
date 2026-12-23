@@ -251,14 +251,39 @@ align_up_int :: proc(v, a: int) -> int {
 
 // TLS relocation types (x86-64 ELF). Local-exec and initial-exec need no
 // runtime resolver; the general/local-dynamic forms go through a link-time
-// tls_index pair and __tls_get_addr.
+// tls_index pair and __tls_get_addr. TLSDESC is the descriptor-based model:
+// GOTPC32_TLSDESC loads the descriptor address, TLSDESC_CALL calls its
+// resolver and TLSDESC fills the {resolver, argument} pair. An executable
+// knows every static offset at link time, so its call sites are relaxed to
+// local-exec exactly like ld does (see the patch loop).
 @(private)
 is_tls_reloc :: proc(rtype: u32) -> bool {
 	switch rtype {
 	case 16, 17, 18, 19, 20, 21, 22, 23: // DTPMOD64, DTPOFF64, TPOFF64, TLSGD, TLSLD, DTPOFF32, GOTTPOFF, TPOFF32
 		return true
+	case 34, 35, 36: // GOTPC32_TLSDESC, TLSDESC_CALL, TLSDESC
+		return true
 	}
 	return false
+}
+
+// tlsdesc_relax_lea rewrites the `lea descriptor(%rip), %rax` of a TLSDESC
+// access (its disp32 relocation field at `field_off`) into the local-exec
+// `mov $tpoff, %eax` ld emits in an executable, and reports whether the
+// instruction had that expected form. The 2-byte `call *(%rax)` that follows
+// is a separate TLSDESC_CALL relocation, nopped by the caller.
+@(private)
+tlsdesc_relax_lea :: proc(buf: []u8, field_off: int, tpoff: i64) -> bool {
+	if field_off < 2 || field_off + 4 > len(buf) {
+		return false
+	}
+	if buf[field_off - 2] != 0x8d || buf[field_off - 1] != 0x05 { // lea %rax, [rip+disp32]
+		return false
+	}
+	buf[field_off - 2] = 0xc7 // mov %rax, imm32
+	buf[field_off - 1] = 0xc0
+	patch_u32(buf, field_off, u32(i32(tpoff)))
+	return true
 }
 
 // tls_symbol_offset is a TLS relocation symbol's offset within the final TLS
@@ -1291,6 +1316,55 @@ link_dynamic_cached :: proc(image: Dynamic_Image, cache: ^Link_Cache, alloc: run
 					return nil, diags[:], .Unsupported_Relocation
 				}
 				patch_u32(buf, field_off_tls, u32(i32(i64(dyn_vaddr(data_off + slot)) + rel.addend - i64(p_tls))))
+			case 34: // R_X86_64_GOTPC32_TLSDESC
+				if !tls_have {
+					delete(buf)
+					append(&diags, fmt.aprintf("cannot resolve TLSDESC TLS symbol '%s'", rel.name))
+					return nil, diags[:], .Unsupported_Relocation
+				}
+				// The object has `lea descriptor(%rip), %rax` (48 8d 05
+				// disp32) followed by `call *(%rax)`. An executable knows
+				// the symbol's thread-pointer offset at link time, so relax
+				// like ld: the lea becomes `mov $tpoff, %eax` and the call
+				// (a TLSDESC_CALL) becomes a nop. The -4 addend only
+				// compensates the lea's PC-relative displacement; it is not
+				// part of the offset.
+				tpoff := i64(tls_off) - i64(tls_base) + (rel.addend + 4)
+				if !tlsdesc_relax_lea(buf, field_off_tls, tpoff) {
+					delete(buf)
+					append(&diags, fmt.aprintf("unsupported TLSDESC sequence for '%s'", rel.name))
+					return nil, diags[:], .Unsupported_Relocation
+				}
+			case 35: // R_X86_64_TLSDESC_CALL
+				if !tls_have {
+					delete(buf)
+					append(&diags, fmt.aprintf("cannot resolve TLSDESC TLS symbol '%s'", rel.name))
+					return nil, diags[:], .Unsupported_Relocation
+				}
+				// The resolver call after a relaxed descriptor load: the
+				// offset is already in %rax, so nop the 2-byte call.
+				if field_off_tls + 2 > len(buf) || buf[field_off_tls] != 0xff || buf[field_off_tls + 1] != 0x10 { // call *(%rax)
+					delete(buf)
+					append(&diags, fmt.aprintf("unsupported TLSDESC call sequence for '%s'", rel.name))
+					return nil, diags[:], .Unsupported_Relocation
+				}
+				buf[field_off_tls] = 0x66
+				buf[field_off_tls + 1] = 0x90
+			case 36: // R_X86_64_TLSDESC
+				if !tls_have {
+					delete(buf)
+					append(&diags, fmt.aprintf("cannot resolve TLSDESC TLS symbol '%s'", rel.name))
+					return nil, diags[:], .Unsupported_Relocation
+				}
+				// The {resolver, argument} descriptor pair. A relaxed call
+				// site never dereferences it; store a local-exec-style
+				// descriptor: no resolver, the static offset as argument.
+				if field_off_tls + 16 > len(buf) {
+					delete(buf)
+					return nil, diags[:], .Unsupported_Relocation
+				}
+				patch_u64(buf, field_off_tls, 0)
+				patch_u64(buf, field_off_tls + 8, u64(i64(tls_off) + rel.addend))
 			}
 			if record_fields != nil {
 				width := 0
@@ -1298,6 +1372,8 @@ link_dynamic_cached :: proc(image: Dynamic_Image, cache: ^Link_Cache, alloc: run
 				case 18, 17, 16: // TPOFF64, DTPOFF64, DTPMOD64
 					width = 8
 				case 23, 21, 22, 19, 20: // TPOFF32, DTPOFF32, GOTTPOFF, TLSGD, TLSLD
+					width = 4
+				case 34: // GOTPC32_TLSDESC, relaxed to an immediate
 					width = 4
 				}
 				link_record_field(buf, field_off_tls, width, rel.addend, rel.rtype != 16, &record_fields[rel_i])
