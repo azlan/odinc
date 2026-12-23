@@ -2164,3 +2164,36 @@ So the retry now needs the emission store to cover those procedures, or a
 proof that their callers cannot be reached - neither is a type-identity or
 ordering problem. The incomplete marker stays clear and the pruned/full
 differential stays byte-identical.
+
+### Keyless synthesized specializations and stub replay (twenty-second round)
+
+A call that matched a stored template pattern but no stored specialization of
+its bounds synthesized a signature-only shell for a builtin wrapper
+(`synth_template_specialization`). The shell had no Instantiation record, so
+it had no portable instantiation key - while the package emission store keys
+its record by exactly that key, and a replay could not identify the
+procedure (`__pkg3$delete_key$<serial>`, `inst false`). The key computed for
+the bounds is now stored on the synthesized shell (`inst_keys`,
+`inst_templates`, `inst_procs`), so the store record is found again.
+
+Foreign stubs and stub declarations are no longer offered to the package
+emission replay: they have no text of their own and the emitter lowers them
+from name and signature exactly like a full build, so a lookup could only
+report a miss (and a pruned package's stub must not abort on one). This
+silences `__pkg19$getenv` and any stub without a record.
+
+The round-21 reach-edge narrowing was reverted. Following record edges only
+from reachable procedures made the check-time reach set narrower than the
+emission-time expansion: `__pkg32$_is_terminal` was replayed while its callee
+`core/os.is_tty` was never materialized (the replay then refused with
+"unresolved call target"). The check-time seeding stays flat (every callee of
+every stored record) so the procedures the emission-time expansion requires
+exist.
+
+The retry still remains. After these fixes the OLS replay aborts later, on
+the next gap of the same kind: procedures of the entry package with no stored
+record (`__pkg41$unmarshal`, `__pkg41$get_full_symbol_from_identifier`, ...)
+and a stored call to a specialization the pruned program did not materialize
+(`core/encoding/cbor.unmarshal_from_bytes`). Closing the retry needs the
+pruned program's procedure/specialization set to equal the full check's, not
+one more replay fix.

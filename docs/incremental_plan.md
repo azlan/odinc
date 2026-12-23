@@ -1186,3 +1186,13 @@ whole-program image removed: 591 ms (5 runs). The pruned attempt still cannot
 be isolated for a sha256 comparison or the OLS suite; the incomplete marker is
 no longer set, so what remains is emission-store coverage, not reachability
 over-approximation alone.
+
+Status after the twenty-second round (2026-12-23): the keyless synthesized
+specialization now carries its portable key and stub procedures skip the
+package replay, so the `delete_key` and `getenv` misses are gone. The retry
+remains: the OLS replay next aborts on the entry package's procedures without
+stored records and on a stored call to a specialization the pruned program
+did not materialize. The round-21 reach-edge narrowing was reverted (it left
+`os.is_tty` unmaterialized while its caller replayed). OLS warm-interface
+build: ~600 ms, unchanged; the pruned binary still cannot be isolated for a
+sha256 comparison or the OLS suite.

@@ -656,7 +656,12 @@ parallel_emit_eligible :: proc(m: ^Module_Builder, capture: ^Emit_Capture, pkg_c
 // range. Returns false when the emission must abort (a package store miss).
 @(private)
 emit_proc_serial :: proc(m: ^Module_Builder, offsets: []int, i: int, capture: ^Emit_Capture, pkg_cache: ^Pkg_Emit_Cache, replay := true) -> bool {
-	if replay && pkg_cache != nil && pkg_emit_try_replay(m, offsets, i, capture, pkg_cache) {
+	// Foreign stubs and stub declarations have no text of their own: the
+	// emitter lowers them from name and signature exactly like a full build,
+	// so a record lookup could only report a miss (and a pruned package's
+	// stub must not abort on it).
+	pd_rp := &m.program.procs[i]
+	if replay && pkg_cache != nil && !pd_rp.is_foreign && !pd_rp.is_stub && pkg_emit_try_replay(m, offsets, i, capture, pkg_cache) {
 		return true
 	}
 	// A pruned package has no checked body here: emitting it normally
