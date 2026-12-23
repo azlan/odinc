@@ -89,6 +89,14 @@ With the extended generator, sweep `0..1199` (1200 seeds, jobs 2) is **1200
 clean, 0 diverged**. The sweep of the first 40 seeds before the union fix had
 10 divergences, all the same bug.
 
+The follow-up deep sweep of `1200..4999` (3800 seeds, jobs 2, `--oracle`) is
+also fully clean: **3800 clean, 0 diverged, 0 INVALID, 0 TIMEOUT** (2026-12-23).
+The harness only consults the official compiler for diverging seeds, so the
+kept programs were afterwards compared against the oracle pairwise as well
+(exit code and stdout, ignoring the `card` column): all 3800 are identical
+under odinc and under the reference compiler, and since direct == SSA on every
+seed the three agree everywhere.
+
 Earlier: after the first-round fixes, sweep `200..999` (800 seeds, jobs 2) was
 **800 clean, 0 diverged**. Those divergences were found by intermediate sweeps
 of the first 60 seeds; seed numbers refer to the generator revision that found
