@@ -30410,6 +30410,48 @@ build_and_run const_int_to_float128 42 "$CONST_INT_TO_FLOAT128"
 build_and_run_ssa const_int_to_float128 42 "$CONST_INT_TO_FLOAT128"
 build_and_run const_matrix_scalar 42 "$CONST_MATRIX_SCALAR"
 build_and_run_ssa const_matrix_scalar 42 "$CONST_MATRIX_SCALAR"
+
+# Unary '~' of a narrow constant left the bits above the type width set in the
+# internal image: '~u32(x)' compared as a negative i64 in 'when' conditions.
+CONST_COMPLEMENT_IMAGE='package main
+main :: proc() -> int {
+	Y :: ~u32(0xa5f8972)
+	when Y <= u32(0xf5a0768e) { A :: 1 } else { A :: 2 }
+	if A != 1 { return 1 }
+	B :: Y == u32(0xf5a0768d)
+	if !B { return 2 }
+	S :: ~i32(0)
+	when S < i32(0) { D :: 1 } else { D :: 2 }
+	if D != 1 { return 3 }
+	if S != -1 { return 4 }
+	W :: ~u8(0x0f)
+	if W != 0xf0 { return 5 }
+	return 42
+}'
+build_and_run const_complement_image 42 "$CONST_COMPLEMENT_IMAGE"
+build_and_run_ssa const_complement_image 42 "$CONST_COMPLEMENT_IMAGE"
+
+# The sign of an IEEE zero component of a complex constant is part of its
+# value: (-1.5+0i)*(-1.5+0i) has -0i.  The exact-rational evaluator has no
+# signed zero, so the IEEE image must survive materialization.
+CONST_COMPLEX_NEG_ZERO='package main
+main :: proc() -> int {
+	C :: complex128(-1.5) * complex128(-1.5)
+	q := C
+	if transmute(u64)(imag(q)) != 0x8000000000000000 { return 1 }
+	G: complex128 = C
+	if transmute(u64)(imag(G)) != 0x8000000000000000 { return 2 }
+	E :: complex64(-1.5) * complex64(-1.5)
+	e := E
+	if transmute(u32)(imag(e)) != 0x80000000 { return 3 }
+	P :: complex128(1.5) * complex128(1.5)
+	p := P
+	if transmute(u64)(imag(p)) != 0 { return 4 }
+	return 42
+}'
+build_and_run const_complex_neg_zero 42 "$CONST_COMPLEX_NEG_ZERO"
+build_and_run_ssa const_complex_neg_zero 42 "$CONST_COMPLEX_NEG_ZERO"
+
 flush_e2e_jobs
 
 # Final summary: a FAIL printed above must never be hidden behind a zero exit
