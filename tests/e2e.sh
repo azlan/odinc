@@ -9689,6 +9689,27 @@ main :: proc() -> int {
 build_and_run map_128_compound 42 "$MAP128_COMPOUND"
 build_and_run_ssa map_128_compound 42 "$MAP128_COMPOUND"
 
+# A field or element read through a map index must see the zero value for a
+# missing key: the SSA address form of `m[k]` is null when absent (the `&m[k]`
+# rule), and the chained load dereferenced it (garbage / a crash) instead of
+# guarding with a zeroed temp.
+MAP_INDEX_FIELD_MISSING='package main
+MV_P :: struct { a: i64, b: i64, c: i64 }
+main :: proc() -> int {
+	mp: map[int]MV_P
+	mp[1] = MV_P{a = 7, b = 8, c = 9}
+	if mp[1].a != 7 { return 1 }
+	if mp[2].a != 0 { return 2 }
+	if mp[2].c != 0 { return 3 }
+	ma: map[int][4]int
+	ma[1] = [4]int{10, 20, 30, 40}
+	if ma[1][2] != 30 { return 4 }
+	if ma[2][2] != 0 { return 5 }
+	return 42
+}'
+build_and_run map_index_field_missing 42 "$MAP_INDEX_FIELD_MISSING"
+build_and_run_ssa map_index_field_missing 42 "$MAP_INDEX_FIELD_MISSING"
+
 # A one-word operand in a 128-bit binary is widened to the pair (the frontend
 # can leave one unconverted): the high word is the sign/zero fill, never the
 # stale RDX of the previous evaluation.

@@ -9304,7 +9304,7 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			// for memory-class values.
 			base_addr = lower_expr(l, base)
 		} else {
-			base_addr = lower_addr(l, base)
+			base_addr = lower_chained_base_addr(l, base)
 		}
 		if l.failed {
 			return INVALID_VALUE
@@ -9386,7 +9386,7 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			base_is_object := bk == .Array || bk == .Simd
 			base_addr: Value_ID
 			if base_is_object && is_lvalue_kind(base.kind) {
-				base_addr = lower_addr(l, base)
+				base_addr = lower_chained_base_addr(l, base)
 			} else if bk == .Simd && value_class(l.tt, base.type) != .Mem {
 				// A 16-byte (or narrower) SIMD value lives in registers and
 				// has no address of its own (e.g. indexing a call result):
@@ -13771,7 +13771,9 @@ lower_map_in :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 }
 
 // lower_map_index_addr lowers `&m[k]`: the value address when present, zero
-// otherwise (the direct emitter's behavior).
+// (null) otherwise - a missing key's address-of is nil, matching the reference
+// compiler. Chained reads through the address must use
+// lower_chained_base_addr instead.
 @(private)
 lower_map_index_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	r, ok := lower_map_lookup(l, e.left, e.right)
@@ -13802,6 +13804,27 @@ lower_map_index_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	switch_block(&l.b, join_bb)
 	l.terminated = false
 	return phi(&l.b, addr_ty, []Value_ID{hit, missing}, []Block_ID{val_end, miss_end})
+}
+
+// lower_chained_base_addr lowers the base of a chained lvalue access (a field
+// or element read through another lvalue). A map index is special: its plain
+// address form is null for a missing key (the `&m[k]` rule), but a chained
+// read through it must see the zero value instead, so the address is guarded
+// with the address of a zeroed temp.
+@(private)
+lower_chained_base_addr :: proc(l: ^Lowerer, base: ^checked.Expr) -> Value_ID {
+	if base.kind == .Index && base.left != nil && is_map_type(l, base.left.type) {
+		addr := lower_map_index_addr(l, base)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return lower_nonnull_addr(l, addr, base.type)
+	}
+	bk := types.kind_of(l.tt, base.type)
+	if bk == .Pointer || bk == .Multi_Pointer || bk == .Rawptr || !is_lvalue_kind(base.kind) {
+		return lower_expr(l, base)
+	}
+	return lower_addr(l, base)
 }
 
 // lower_map_set_core inserts one already-lowered key/value pair into the map
