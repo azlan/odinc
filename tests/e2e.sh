@@ -15067,6 +15067,149 @@ main :: proc() -> int {
 	return 42
 }'
 
+# for &v in <collection> is a reference binding: v has the ELEMENT type and
+# aliases the element storage, so v = x and v.field = x write through, &v is
+# the element address, and reads see the current element (a defer reads it
+# after the body's writes). Both backends consume the same checked tree.
+for_ref_binding_src='package main
+V :: struct { x, y: int }
+inc :: proc(p: ^int) { p^ += 1 }
+main :: proc() -> int {
+	a := [3]int{1, 2, 3}
+	for &v, i in a {
+		if typeid_of(type_of(v)) != typeid_of(int) { return 1 }
+		if &v != &a[i] { return 2 }
+		v = v * 10
+	}
+	if a != ([3]int{10, 20, 30}) { return 3 }
+
+	s := []int{1, 2, 3}
+	for &v in s {
+		if typeid_of(type_of(v)) != typeid_of(int) { return 4 }
+		v = v + 1
+	}
+	if s[0] != 2 || s[1] != 3 || s[2] != 4 { return 5 }
+
+	d := make([dynamic]int, 3)
+	defer delete(d)
+	d[0] = 1; d[1] = 2; d[2] = 3
+	for &v in d {
+		if typeid_of(type_of(v)) != typeid_of(int) { return 6 }
+		v = v * 2
+	}
+	if d[0] != 2 || d[1] != 4 || d[2] != 6 { return 7 }
+
+	vs := []V{{1, 2}, {3, 4}}
+	for &v in vs {
+		if typeid_of(type_of(v)) != typeid_of(V) { return 8 }
+		v.x = v.x * 10
+	}
+	if vs[0].x != 10 || vs[1].x != 30 { return 9 }
+	for &v in vs {
+		v = V{7, 8}
+	}
+	if vs[0] != (V{7, 8}) || vs[1] != (V{7, 8}) { return 10 }
+
+	nums := [2]int{5, 6}
+	ps := []^int{&nums[0], &nums[1]}
+	for &p in ps {
+		if typeid_of(type_of(p)) != typeid_of(^int) { return 11 }
+		p = nil
+	}
+	if ps[0] != nil || ps[1] != nil { return 12 }
+
+	addr: ^int
+	b := [3]int{1, 2, 3}
+	for &v in b {
+		addr = &v
+		break
+	}
+	if addr != &b[0] { return 13 }
+
+	sum := 0
+	c := [2]int{1, 2}
+	for &v in c {
+		defer sum += v
+		v = v * 10
+	}
+	if sum != 30 { return 14 }
+
+	m := make(map[string]int)
+	defer delete(m)
+	m["k"] = 1
+	for k, &v in m {
+		if typeid_of(type_of(v)) != typeid_of(int) { return 15 }
+		v = 9
+	}
+	if m["k"] != 9 { return 16 }
+
+	E :: enum { X, Y, Z }
+	ea: [E]int
+	for &v, i in ea {
+		v = int(i) + 1
+	}
+	if ea[.X] != 1 || ea[.Y] != 2 || ea[.Z] != 3 { return 17 }
+
+	n := [2][2]int{{1, 2}, {3, 4}}
+	for &row in n {
+		for &v in row {
+			v += 1
+		}
+	}
+	if n != ([2][2]int{{2, 3}, {4, 5}}) { return 18 }
+
+	k := [5]int{1, 2, 3, 4, 5}
+	for &v, i in k {
+		if i == 0 { continue }
+		if i == 3 { break }
+		v = 100
+	}
+	if k != ([5]int{1, 100, 100, 4, 5}) { return 19 }
+
+	z := [3]int{1, 2, 3}
+	for &v in z {
+		inc(&v)
+	}
+	if z != ([3]int{2, 3, 4}) { return 20 }
+
+	pa := &a
+	for &v in pa {
+		v = 0
+	}
+	if a != ([3]int{0, 0, 0}) { return 21 }
+	return 0
+}'
+build_and_run for_ref_binding 0 "$for_ref_binding_src"
+build_and_run_ssa for_ref_binding 0 "$for_ref_binding_src"
+
+# The reference binding is only valid where elements are addressable: the
+# value of a bit_set or enum iteration, a string's element, a range counter
+# and a map key are not.
+expect_reject for_ref_bit_set "cannot be made addressable" 'package main
+main :: proc() {
+	bs: bit_set[0..<8]
+	for &v in bs { _ = v }
+}'
+expect_reject for_ref_enum "cannot be made addressable" 'package main
+E :: enum { A, B }
+main :: proc() {
+	for &v in E { _ = v }
+}'
+expect_reject for_ref_string "cannot be made addressable" 'package main
+main :: proc() {
+	for &ch in "abc" { _ = ch }
+}'
+expect_reject for_ref_range "cannot be made addressable" 'package main
+main :: proc() {
+	for &v in 0..<3 { _ = v }
+}'
+expect_reject for_ref_map_key "cannot be made addressable" 'package main
+main :: proc() {
+	m := make(map[string]int)
+	defer delete(m)
+	for &v in m { _ = v }
+}'
+
 build_and_run init_fini_procs 42 'package main
 x: int
 y: int
