@@ -149,12 +149,56 @@ load). Emitting procedures concurrently is *not* independent:
   not read-only across threads.
 - Provably independent per procedure: frame layout (reads the checked
   procedure and the type table only), jump relaxation (its own text range and
-  fixup spans), and the content hash (already parallel). A byte-identical
-  parallel emission needs two phases: parallel lowering into per-procedure
-  buffers that *record* shared-item requests, then a serial resolve-and-
-  concatenate pass that emits the shared items in exactly the serial order
-  and patches the recorded references. That is the design to build next; the
-  frame-layout prepass alone is ~50 ms.
+  fixup spans), and the content hash (already parallel).
+
+### Two-phase parallel emission (built)
+
+`src/backend/x64/parallel_emit.odin`. On OLS, 87% of procedures append
+nothing to shared emission state and reference nothing created during the
+procedure loop; with interned-string replay (below) 94% are accepted
+(3591 of 3829 attempted on a full build; the rest fall back per procedure).
+
+- **Phase A (parallel).** Each worker owns a shard: a `Module_Builder` whose
+  text, fixup lists and relocations are private heap buffers, whose helper
+  offset maps are private copies, and whose type table is a shallow copy
+  with its lazy memos (`suffix_memo`, `name_index`, `nominal_cache`) reset so
+  two threads never write one. Shared maps (`rodata_strings`, type-info
+  offsets, ...) are read-only: a shard never writes them.
+- **Interned-string requests.** A `rodata_string` miss in a shard appends to
+  the shard's private rodata at a `SHARD_BASE`-tagged offset (`1 << 40`, so a
+  shard offset can never be confused with a module one) and records the
+  request; it does not touch the shared intern map.
+- **Phase B (serial, procedure order).** Each accepted procedure's requests
+  are replayed in order against the shared state: an existing string is
+  shared, a new one is interned exactly where the serial loop would have
+  put it (same owner). Every rodata reference of the procedure is re-pointed
+  from the shard offset to the module one - the exact `blob - 4` lea addend
+  first, since a blob's trailing range overlaps the next one's pre-addend,
+  then interior references (UTF-16 terminators) in the tiling
+  `[start, start + len + 2)` range. Then the text is appended and the fixup
+  lists are copied with their text offsets, relocation indices and
+  cross-list indices rebased. Merge cost on OLS: ~15 ms.
+- **Per-procedure fallback.** A procedure that materializes a helper
+  (`ensure_*` with no existing offset), allocates data (static temps), adds a
+  TLS reference, or appends raw rodata bytes is rejected: the shard truncates
+  its buffers and the procedure is emitted by the reference path in phase B.
+  Those are the expensive remainder (~240 procedures).
+- **Why it is byte-identical.** An accepted procedure saw exactly the
+  shared state the serial loop would have had at its turn (everything from
+  before the loop, and nothing from other procedures it cannot reference),
+  and its requests are resolved in the serial order afterwards. The
+  shared state evolves in the same order, so the module is the same. Verified
+  by byte-comparing the produced binaries at `ODINC_PARALLEL_WORKERS=1` and
+  `7` (repeated runs) on bst and OLS.
+- **Measured** (paired, 5 interleaved rounds, `ODINC_PARALLEL_WORKERS=1` vs
+  `7`, on a box at load average ~50, so absolute values are inflated): the
+  emit phase went 579.7 -> 460.1 ms (-21%). The parallel loop itself is
+  ~450 ms of phase A and ~220-300 ms of phase B under that load, with the
+  rejected procedures dominating phase B; on an idle box the phase-A split
+  is the one the reported instruction profile predicts.
+- Still serial inside a shard: a procedure needing a shared helper or data
+  slot. The full request-replay design (replaying helper materialization,
+  not just strings, with text segment splitting) would accept those too.
 
 ### Earlier round (M8.229)
 
