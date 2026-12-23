@@ -6947,7 +6947,12 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		sc := value_class(l.tt, e.left.type)
 		dc := value_class(l.tt, e.type)
-		if dc != .Mem && sc != .Mem {
+		// Big-endian scalars (and bit sets with a BE backing) are byte-swapped
+		// between registers and memory, so their register value is not the raw
+		// memory image: a register-level bitcast would skip the swap. Route
+		// those transmutes through the typed temp object below, whose store and
+		// load apply the endian conversion.
+		if dc != .Mem && sc != .Mem && !lower_endian_storage(l, e.left.type) && !lower_endian_storage(l, e.type) {
 			if dc == .Int || dc == .Float {
 				if sc == .Int || sc == .Float {
 					return convert(&l.b, .Bitcast, e.type, x)
@@ -8833,6 +8838,20 @@ bitset_be_elem_size :: proc(tt: ^types.Table, ty: types.ID) -> int {
 		}
 	}
 	return 0
+}
+
+// lower_endian_storage reports whether a value of `t` in registers is not the
+// raw memory image: big-endian scalars and bit sets with a big-endian backing
+// are byte-swapped when stored and loaded (mirrors the direct emitter's
+// effective_endian), so a transmute to or from them must go through memory
+// instead of a register bitcast.
+@(private)
+lower_endian_storage :: proc(l: ^Lowerer, t: types.ID) -> bool {
+	info := types.info_of(l.tt, t)
+	if info.kind == .Bit_Set {
+		return bitset_be_elem_size(l.tt, t) > 0
+	}
+	return info.endian == 2
 }
 
 // bitset_be_byte_pos is the memory-image byte position of logical backing

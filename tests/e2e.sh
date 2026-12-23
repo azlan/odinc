@@ -21697,6 +21697,32 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A transmute to or from a big-endian type reinterprets *memory*: the register
+# holds the byte-swapped value, so a plain register bitcast skipped the swap
+# (SSA printed 0x55 where the reference prints 0x5500 for
+# transmute(u16)(u16be(0x55)); found by tools/fmt_diff_gen.py seed 10).
+TRANSMUTE_ENDIAN_MEMORY_ROUNDTRIP='package main
+main :: proc() -> int {
+	x := transmute(u16be)(u16(0x55))
+	if u16(x) != 0x5500 { return 1 }
+	if transmute(u16)(x) != 0x55 { return 2 }
+	y: u16be = 0x55
+	if transmute(u16)(y) != 0x5500 { return 3 }
+	z: u16be = 0x1234
+	if transmute(u16)(z) != 0x3412 { return 4 }
+	w := transmute(u64be)(u64(0x1122334455667788))
+	if transmute(u64)(w) != 0x1122334455667788 { return 5 }
+	v: u64be = 0x1122334455667788
+	if transmute(u64)(v) != 0x8877665544332211 { return 6 }
+	f := transmute(f32be)(f32(1.5))
+	if transmute(u32)(f) != 0x3fc00000 { return 7 }
+	bs: bit_set[0..<8; u16be] = {1, 3}
+	if transmute(u16)(bs) != 0xa00 { return 8 }
+	return 42
+}'
+build_and_run transmute_endian_memory_roundtrip 42 "$TRANSMUTE_ENDIAN_MEMORY_ROUNDTRIP"
+build_and_run_ssa transmute_endian_memory_roundtrip 42 "$TRANSMUTE_ENDIAN_MEMORY_ROUNDTRIP"
+
 build_and_run cbor_generic_bitset_underlying 3 'package main
 check :: proc($Backing: typeid) -> int {
 	Flag :: enum { First = 0, Second = 9, Last = 12 }
