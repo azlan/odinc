@@ -54430,15 +54430,15 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 		for &grp_ro in proc_groups {
-			for &mem_ro in grp_ro.members {
-				if mem_ro >= 0 && mem_ro < len(proc_perm) {
-					mem_ro = proc_perm[mem_ro]
+			for mi in 0 ..< len(grp_ro.members) {
+				if grp_ro.members[mi] >= 0 && grp_ro.members[mi] < len(proc_perm) {
+					grp_ro.members[mi] = proc_perm[grp_ro.members[mi]]
 				}
 			}
 		}
-		for &apd_ro in proc_index_of_apd {
-			if apd_ro >= 0 && apd_ro < len(proc_perm) {
-				apd_ro = proc_perm[apd_ro]
+		for ai in 0 ..< len(proc_index_of_apd) {
+			if proc_index_of_apd[ai] >= 0 && proc_index_of_apd[ai] < len(proc_perm) {
+				proc_index_of_apd[ai] = proc_perm[proc_index_of_apd[ai]]
 			}
 		}
 		if const_env.scope_proc_index > 0 && const_env.scope_proc_index <= len(proc_perm) {

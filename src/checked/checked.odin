@@ -734,9 +734,10 @@ program_reorder_procs :: proc(program: ^Program) -> []int {
 			}
 		}
 	}
-	for &gip in program.global_init_procs {
+	for i in 0 ..< len(program.global_init_procs) {
+		gip := program.global_init_procs[i]
 		if gip >= 0 && gip < n {
-			gip = perm[gip]
+			program.global_init_procs[i] = perm[gip]
 		}
 	}
 	// The entry stub calls them in list order: canonical afterwards.
