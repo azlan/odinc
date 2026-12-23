@@ -17809,6 +17809,51 @@ canonical_int_value :: proc(kind: types.Kind, v: u64) -> u64 {
 	return val
 }
 
+// peel_int_literal returns the value of a constant integer expression - a
+// literal, possibly under value-preserving conversions (the checker folds a
+// constant expression to a literal but keeps the conversion to its target
+// type) and folded arithmetic over such values. Each conversion and each
+// binary op is applied with the language's semantics at its own kind, so the
+// result is the canonical value of the outermost kind.
+@(private)
+peel_int_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> (v: u64, ok: bool) {
+	if expr == nil {
+		return 0, false
+	}
+	#partial switch expr.kind {
+	case .Int_Literal:
+		if expr.int_hi != 0 {
+			return 0, false
+		}
+		return expr.int_value, true
+	case .Conversion:
+		v, ok = peel_int_literal(p, expr.left)
+		if !ok {
+			return 0, false
+		}
+		k := types.kind_of(&p.m.program.types, expr.type)
+		if !is_int_scalar_kind(k) || k == .F16 {
+			return 0, false
+		}
+		return canonical_int_value(k, v), true
+	case .Binary:
+		k := types.kind_of(&p.m.program.types, expr.type)
+		if !is_int_scalar_kind(k) || k == .F16 {
+			return 0, false
+		}
+		lv, lok := peel_int_literal(p, expr.left)
+		if !lok {
+			return 0, false
+		}
+		rv, rok := peel_int_literal(p, expr.right)
+		if !rok {
+			return 0, false
+		}
+		return fold_int_binary(expr.binary_op, k, lv, rv)
+	}
+	return 0, false
+}
+
 // fold_int_binary computes `lv op rv` with the language's wrapping integer
 // semantics for `kind` (operands in canonical form). Returns false when the
 // operation cannot be folded (only division by zero).
@@ -17904,20 +17949,16 @@ emit_folded_int :: proc(e: ^Emitter, v: u64, dst: Reg) {
 }
 
 // emit_binary_const_right emits an integer binary expression whose right
-// operand is an int literal using immediate instruction forms, avoiding the
-// generic push/evaluate/pop sequence. Returns false when the shape is not
-// handled and the generic path should run.
+// operand is the constant `v` (see peel_int_literal) using immediate
+// instruction forms, avoiding the generic push/evaluate/pop sequence. Returns
+// false when the shape is not handled and the generic path should run.
 @(private)
-emit_binary_const_right :: proc(p: ^Proc_Builder, expr: ^checked.Expr, left_kind: types.Kind, want_flags: bool) -> bool {
+emit_binary_const_right :: proc(p: ^Proc_Builder, expr: ^checked.Expr, left_kind: types.Kind, want_flags: bool, v: u64) -> bool {
 	e := &p.m.e
-	if expr.right.int_hi != 0 {
-		return false
-	}
 	is_ptr := left_kind == .Pointer || left_kind == .Multi_Pointer || left_kind == .Rawptr
 	if !is_ptr && (!is_int_scalar_kind(left_kind) || left_kind == .F16 || left_kind == .Bool) {
 		return false
 	}
-	v := expr.right.int_value
 	op := expr.binary_op
 	signed := is_signed_int_kind(left_kind)
 
@@ -22155,7 +22196,7 @@ case .Complex_Construct:
 			emit_float_binary(p, expr)
 			break
 		}
-		if expr.right.kind == .Int_Literal && emit_binary_const_right(p, expr, left_kind, want_flags) {
+		if v_r, ok_r := peel_int_literal(p, expr.right); ok_r && emit_binary_const_right(p, expr, left_kind, want_flags, v_r) {
 			break
 		}
 		// `x == nil` / `x != nil` on a single-word pointer-like value: test it
@@ -24722,8 +24763,8 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				// A shift by a literal needs no count register and no
 				// width guard (the count is known at emit time): load, one
 				// immediate shift, store - never the staging temp.
-				if stmt.expr.kind == .Int_Literal && stmt.expr.int_hi == 0 && effective_endian(&p.m.program.types, stmt.lhs.type) != 2 {
-					v_c := stmt.expr.int_value
+				if v_p, ok_p := peel_int_literal(p, stmt.expr); ok_p && effective_endian(&p.m.program.types, stmt.lhs.type) != 2 {
+					v_c := v_p
 					if v_c == 0 {
 						break
 					}
@@ -24750,7 +24791,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					break
 				}
 			}
-			if effective_endian(&p.m.program.types, stmt.lhs.type) != 2 && stmt.expr.kind == .Int_Literal && stmt.expr.int_hi == 0 {
+			if v_p, ok_p := peel_int_literal(p, stmt.expr); ok_p && effective_endian(&p.m.program.types, stmt.lhs.type) != 2 {
 				// `x op= literal` is one read-modify-write ALU instruction on
 				// the slot: no load, no register op, no store. The op is done
 				// at the kind's width, which is the same modular arithmetic
@@ -24759,10 +24800,10 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					szc := int_scalar_size(lhs_kind_c)
 					fits := true
 					if szc == 8 {
-						_, fits = imm32_exact(stmt.expr.int_value)
+						_, fits = imm32_exact(v_p)
 					}
 					if fits {
-						emit_alu_mem_imm(e, ext, .RBP, dst_c, u32(stmt.expr.int_value), szc)
+						emit_alu_mem_imm(e, ext, .RBP, dst_c, u32(v_p), szc)
 						break
 					}
 				}
@@ -24848,16 +24889,16 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			}
 			lhs_kind_t := types.kind_of(&p.m.program.types, stmt.lhs.type)
 			handled_t := false
-			if stmt.expr.kind == .Int_Literal && stmt.expr.int_hi == 0 {
+			if v_p, ok_p := peel_int_literal(p, stmt.expr); ok_p {
 				if ext, aok := alu_ext_for_assign(stmt.assign_op); aok {
 					szc := int_scalar_size(lhs_kind_t)
 					fits := true
 					if szc == 8 {
-						_, fits = imm32_exact(stmt.expr.int_value)
+						_, fits = imm32_exact(v_p)
 					}
 					if fits {
 						emit_expr(p, cur_t)
-						emit_alu_mem_imm(e, ext, .RAX, total_t, u32(stmt.expr.int_value), szc)
+						emit_alu_mem_imm(e, ext, .RAX, total_t, u32(v_p), szc)
 						handled_t = true
 					}
 				}
