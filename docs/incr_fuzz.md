@@ -133,6 +133,42 @@ still served.
 Regression: e2e `incremental_import_added_reach_matches` (it SIGILLed before
 the fix).
 
+### Fixed: an interface pinned the entry package's constants to an older build
+
+The longer-sequence sweep (30 edits) found a step whose binary was
+byte-identical to the previous step's while the source had changed: after a
+`const_toggle` (`USE_FAST :: true` -> `false`) both the `when` statement group
+and the type-position `when` still took the old branch, and the produced program
+printed the old value. Minimized by the fuzzer to a single edit from the seed
+state (`--sequence const_toggle`); the same shape reproduces with a plain
+`K :: 2` -> `K :: 3` edit, and even with an edit that must be a type error
+(`K :: "str"`): the warm build succeeded and kept the old binary while a
+fresh-cache build reported the error.
+
+Root cause: `interface_decls` keeps names it cannot attribute to a package -
+`decl_name_in_pkg` returns true for every name without a `__pkgN$` prefix - so
+every imported package's interface payload carried the entry package's own
+constants (and const aliases). The interface key covers the imported package
+graph, never the entry file, so the payload stayed valid across entry edits.
+On the next pruned build, `sema` applies the payload's constants to the const
+environment by name (`iface_consts[entry.decl.name]`) before any resolution:
+the entry's freshly parsed `K :: 3` entry was marked resolved with the stored
+`K = 2`, and every body (`when` branch selection, arithmetic, type checking)
+used the stale value. It only shows when both the saving and the consuming
+build are interface-pruned builds, which is why it needs a warm cache: with
+`build_iface` off on either side the payloads are not written or not consumed.
+
+Fix (commit `0f8a025c`): the const and const-alias export keeps only the
+package's own names (`package_index_of_name(name) == pkg`), and the import
+never applies an interface const to an entry whose name has no package prefix
+(the entry package is index 0 and is always checked from source). The array
+length maps still use the shared permissive rule; a leaked entry there can only
+reject a payload and fall back to a full check, never change a result.
+
+Regression: e2e `interface_const_does_not_override_entry` (a build, a const
+edit, a pruned rebuild with the same cache must print the new value and match a
+fresh-cache build byte for byte).
+
 ### Documented: same-size layout-only differences
 
 A number of steps produce a binary that differs from the fresh-cache
@@ -205,6 +241,31 @@ program with a fresh one (`ODINC_DEBUG_DUMP_PROGRAM` and a per-need debug walk):
 Regressions: e2e `emit_replay_ti_needs_recomputed_daemon` and
 `emit_replay_ti_needs_recomputed_fresh_process` (byte identity with a full
 build of the same source; both differ without the fix).
+
+### Stress sweep (2026-12-23/24): longer sequences, more seeds, cache variants
+
+Run on the fixed compiler (`verify/incr-stress-2`), scratch under `/var/tmp`,
+at most two sweeps at a time. Every step rebuilds through the daemon (when
+enabled) and independently with a fresh cache, and compares bytes plus
+behavior; `--oracle` also classifies each seed's final state against the
+official compiler. The default cache is every feature on; a cache column
+disables exactly one feature so each layer is exercised on its own.
+
+| run | mode | seeds | edits | restart | cache | steps | findings | layout | daemon-served | session resumed/rejected | oracle |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| S1 | multi-file | 0-99 | 30 | none | default | 3000 | 0 | 1 | 37 | 0 / 0 | matches, 100 seeds |
+| S2 | single-file | 100-129 | 30 | 3 | default | 900 | 0 | 20 | 27 | 0 / 4 | matches, 30 seeds |
+| S3 | single-file | 130-149 | 25 | 1 | default | 500 | 0 | 8 | 7 | 6 / 9 | matches, 20 seeds |
+| S4 | single-file | 150-169 | 25 | 10 | default | 500 | 0 | 7 | 14 | 0 / 11 | matches, 20 seeds |
+| S5 | multi-file | 200-214 | 30 | none | `all,-session_persist` | 450 | 0 | 0 | 4 | - | - |
+| S6 | multi-file | 215-229 | 30 | none | `all,-emit_replay` | 450 | 0 | 0 | 3 | - | - |
+| S7 | multi-file | 230-244 | 30 | none | `all,-link_cache` | 450 | 0 | 0 | 2 | - | - |
+
+Total: 6250 steps, **0 findings**, 36 layout-only steps (all behavior-verified
+equal, section above), and the oracle matches odinc at every classified final
+state. The first sweep of this round ran on the unfixed compiler and found the
+interface-const divergence below at seed 1 step 21 (2 seeds x 25 edits); after
+the fix the same sequence replays with 0 findings.
 
 ## Test suite
 
