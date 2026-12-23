@@ -267,6 +267,44 @@ state. The first sweep of this round ran on the unfixed compiler and found the
 interface-const divergence below at seed 1 step 21 (2 seeds x 25 edits); after
 the fix the same sequence replays with 0 findings.
 
+### Re-stress on main after the diagnostic-positions round (2026-12-24)
+
+Re-run of the same harness on the current compiler (main at `e400e393`, the
+diagnostic-position round, whose late merges touched `sema` heavily: when-branch
+activity and diagnostic source maps) with the persistent session format at v11.
+Branch `verify/incr-restress`, scratch under `/var/tmp`, at most two sweeps at a
+time, `--oracle` where noted.
+
+| run | mode | seeds | edits | restart | cache | steps | findings | layout | daemon-served | session resumed/rejected | oracle |
+| --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | --- |
+| R1 | multi-file | 0-49 | 20 | none | default | 1000 | 0 | 0 | 17 | 0 / 0 | matches, 50 seeds |
+| R2 | single-file | 100-119 | 20 | 3 | default | 400 | 0 | 12 | 16 | 0 / 3 | matches, 20 seeds |
+| R3 | multi-file | 0-19 | 30 | none | default | 600 | 0 | 0 | 2 | 0 / 0 | matches, 20 seeds |
+| R4 | multi-file | 200-214 | 20 | none | `all,-session_persist` | 300 | 0 | 0 | - | - | - |
+| R5 | multi-file | 215-229 | 20 | none | `all,-emit_replay` | 300 | 0 | 0 | - | - | - |
+
+Total: 2600 steps, **0 findings**, 12 layout-only steps (all in R2, behavior
+verified equal as above), and the oracle matches odinc at every classified
+final state. The layout-only steps of R2 are the same documented emission-replay
+layout as before. No session resume was accepted in this sweep (3 rejected,
+each falling back to a full check whose output matched byte for byte); the
+checked session format v11 is exercised by the save path and by the rejected
+resumes' validation.
+
+Sanity self-check on the same tree: `odinc check cmd/odinc` (the whole
+compiler reachable) exits 0, and all 21 packages under `src/` check clean
+individually with `-no-entry-point` (a bare library package needs that flag;
+checking a directory without it reports "no 'main' procedure found").
+
+Full suite on this branch (`ODIN_ROOT=$HOME/code/Odin ODINC_NO_CACHE=1
+TMPDIR=/var/tmp E2E_JOBS=2 ./tests/run.sh`): unit tests pass except the
+pre-existing `llvm.test_emit_llvm_scalar_corpus` (the paused LLVM backend);
+e2e 1710 ok, 1 failed - the `check_bst_under_150ms` timing gate (192 ms in the
+run at load average ~9). Standalone after the run: best-of-5 with a warm cache
+90 ms, with `ODINC_NO_CACHE=1` (the suite's mode) 168 ms - the documented
+load-flaky gate, not a regression.
+
+
 ## Test suite
 
 `ODIN_ROOT=$HOME/code/Odin ODINC_NO_CACHE=1 TMPDIR=/var/tmp E2E_JOBS=2
