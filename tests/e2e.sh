@@ -9086,6 +9086,34 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A bit set's alignment is its rounded size: a 21-bit set occupies a u32 and
+# is 4-aligned, not 3 (the raw byte count before rounding).
+build_and_run bit_set_align_rounded 42 'package main
+B17 :: bit_set[0..<17]
+B21 :: bit_set[0..<21]
+B33 :: bit_set[0..<33]
+B40 :: bit_set[0..<40]
+S1 :: struct { a: u8, b: B21 }
+main :: proc() -> int {
+	if size_of(B17) != 4 || align_of(B17) != 4 { return 1 }
+	if size_of(B21) != 4 || align_of(B21) != 4 { return 2 }
+	if size_of(B33) != 8 || align_of(B33) != 8 { return 3 }
+	if size_of(B40) != 8 || align_of(B40) != 8 { return 4 }
+	if size_of(S1) != 8 || align_of(S1) != 4 || offset_of(S1, b) != 4 { return 5 }
+	return 42
+}'
+
+build_and_run_ssa bit_set_align_rounded_ssa 42 'package main
+B21 :: bit_set[0..<21]
+B33 :: bit_set[0..<33]
+S1 :: struct { a: u8, b: B21 }
+main :: proc() -> int {
+	if size_of(B21) != 4 || align_of(B21) != 4 { return 2 }
+	if size_of(B33) != 8 || align_of(B33) != 8 { return 3 }
+	if size_of(S1) != 8 || align_of(S1) != 4 || offset_of(S1, b) != 4 { return 5 }
+	return 42
+}'
+
 build_and_run union_basics 42 'package main
 U :: union { int, string }
 P :: struct { x: int }

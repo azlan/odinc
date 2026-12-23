@@ -1816,6 +1816,11 @@ add_bit_set :: proc(t: ^Table, elem: ID, nbits: int, lower: i64 = 0, upper_in: i
 	} else {
 		size = 16
 	}
+	if underlying == INVALID {
+		// The alignment is the rounded size, not the raw byte count: a 21-bit
+		// set occupies a u32 and is 4-aligned, not 3-aligned.
+		align = size
+	}
 	append_fast(&t.infos, Info{
 		kind = .Bit_Set,
 		size = size,
@@ -1892,6 +1897,10 @@ add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int, lower: 
 		size = 8
 	} else {
 		size = 16
+	}
+	if underlying == INVALID {
+		// See add_bit_set: the alignment is the rounded size.
+		align = size
 	}
 	append_fast(&t.infos, Info{
 		kind = .Bit_Set,
