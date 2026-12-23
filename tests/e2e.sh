@@ -6951,6 +6951,20 @@ main :: proc() -> int {
 EOF
 run_package_program package_multifile "$PKG_MULTI" 42 ""
 
+# The compiler must be able to check its own packages: a call to a package
+# procedure that shares a name with a type-taking intrinsic (`align_of(t, id)`)
+# is encoded by the parser as an intrinsic argument when the declaration is not
+# yet known in file order; the checker must fall back to an ordinary value
+# expression instead of reporting "unsupported type 't'".
+if odinc_bin check "$ROOT/src/types" -no-entry-point 2>"$TMP/selfcheck_types.err"; then
+	echo "ok   selfcheck_types_package"
+	pass=$((pass + 1))
+else
+	fail_echo "FAIL selfcheck_types_package" >&2
+	cat "$TMP/selfcheck_types.err" >&2 || true
+	fail=$((fail + 1))
+fi
+
 # A proc literal stored in a constant is re-checked in every module that uses
 # the constant (its proc value cannot live in the const byte image), but its
 # @(static)/@(thread_local) locals are one variable per declaration, shared
@@ -29570,6 +29584,22 @@ if odinc_bin check "$TMP/empty_package.odin" -no-entry-point 2>"$TMP/empty_packa
 else
 	fail_echo "FAIL empty_package_no_entry_point" >&2
 	cat "$TMP/empty_package.err" >&2 || true
+	fail=$((fail + 1))
+fi
+# A build with -no-entry-point on an executable target is compile-only: with no
+# entry point nothing can link, and the reference produces no output file. The
+# emitter used to assert (main_index >= 0) here.
+if odinc_bin build "$TMP/empty_package.odin" -no-entry-point -o "$TMP/empty_package_out" 2>"$TMP/empty_package_build.err"; then
+	if [[ -e "$TMP/empty_package_out" ]]; then
+		fail_echo "FAIL empty_package_no_entry_point_build: produced an output file" >&2
+		fail=$((fail + 1))
+	else
+		echo "ok   empty_package_no_entry_point_build"
+		pass=$((pass + 1))
+	fi
+else
+	fail_echo "FAIL empty_package_no_entry_point_build" >&2
+	cat "$TMP/empty_package_build.err" >&2 || true
 	fail=$((fail + 1))
 fi
 

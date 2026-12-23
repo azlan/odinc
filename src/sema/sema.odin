@@ -29578,8 +29578,20 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 	case .Int_Literal:
 		_ = allow_i64_min_magnitude
 		if e.type_expr != nil {
-			tid_ce, tid_ce_ok := resolve_type_expr(&c.program.types, e.type_expr, c.diags, "type")
+			scratch_ce: diag.List
+			defer diag.destroy(&scratch_ce)
+			tid_ce, tid_ce_ok := resolve_type_expr(&c.program.types, e.type_expr, &scratch_ce, "type")
 			if !tid_ce_ok {
+				// The parser encodes the first argument of an intrinsic-named
+				// call as type-or-value, but the name may be the package's own
+				// procedure (`size_of(t)` where `size_of` is user-defined and
+				// declared later in the file order): a bare name that is not a
+				// type is then an ordinary value expression.
+				if e.type_expr.kind == .Named {
+					id_expr := ast.Expr{kind = .Ident, name = e.type_expr.name, pos = e.type_expr.pos}
+					return check_expr(c, &id_expr, allow_i64_min_magnitude)
+				}
+				append(&c.diags.items, ..scratch_ce.items[:])
 				return nil
 			}
 			out_te := new_expr(c)
