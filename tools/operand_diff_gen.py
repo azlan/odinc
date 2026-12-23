@@ -7,6 +7,15 @@ slot handling: 8/16/32/64/128-bit integers, endian-distinct types
 immediates and other values, arithmetic, compound assignments, conversions
 between widths and endiannesses, map/slice/array/pointer/#soa accesses.
 
+The classic program is followed by an independent extension pass (its own
+RNG stream, so the classic part stays byte-identical per seed): multi-return
+procedures and multi-assignment, defer with early returns, distinct types
+over endian bases, pointer arithmetic and pointer-to-field writes, slices of
+structs / arrays of structs by value, `any` boxing with type switches and
+assertions, #soa elements at dynamic indices and columns, unions with
+different member widths through one slot, and enum switches with union
+payloads.
+
 The program for a seed is fully deterministic (a local splitmix64 PRNG; no
 dependence on Python's random module), so a failed sweep can be re-run with
 just its seed.  Every program prints one hex line per expression, so the
@@ -20,12 +29,14 @@ usage:
 The sweep builds each program with -backend:direct and -backend:ssa
 (ODINC_NO_CACHE=1) under a per-build timeout and compares stdout and exit
 code; a divergence keeps the program under --keep for minimization and can be
-classified against the official compiler with --oracle.
+classified against the official compiler with --oracle.  Pass --odin-root (or
+export ODIN_ROOT) so the generated programs can import core:fmt.
 """
 
 import argparse
 import concurrent.futures
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -103,6 +114,13 @@ TYPES = [
     Type("i64be", 64, True, "u64", "be"),
 ]
 TYPE_BY_NAME = {t.name: t for t in TYPES}
+U8 = TYPE_BY_NAME["u8"]
+U16BE = TYPE_BY_NAME["u16be"]
+U32 = TYPE_BY_NAME["u32"]
+U32BE = TYPE_BY_NAME["u32be"]
+U64 = TYPE_BY_NAME["u64"]
+U128 = TYPE_BY_NAME["u128"]
+I16LE = TYPE_BY_NAME["i16le"]
 
 # bit_set types exercised alongside the plain integers.
 BITSET_TYPES = [
@@ -183,6 +201,7 @@ class Gen:
         self.seed = seed
         self.rng = Rng(seed)
         self.lines = []
+        self.out = self.lines  # current emission target (the extension reroutes it)
         self.label = 0
         self.tmp = 0
         self.cells = []      # plain integer cells
@@ -190,7 +209,7 @@ class Gen:
 
     # -- emission helpers ---------------------------------------------------
     def add(self, line=""):
-        self.lines.append(line)
+        self.out.append(line)
 
     def next_label(self):
         n = self.label
@@ -283,6 +302,7 @@ class Gen:
             self.cells.append(Cell("sl0[%d]" % i, ta, "sl0[%d]" % i))
 
         tm = rng.choice(TYPES)
+        self.map0_type = tm
         self.add("\tm0 := map[int]%s{0 = %s, 1 = %s, 7 = %s}" % (
             tm.name, literal(tm, edge_pattern(rng, tm)),
             literal(tm, edge_pattern(rng, tm)), literal(tm, edge_pattern(rng, tm))))
@@ -307,6 +327,7 @@ class Gen:
         self.cells.append(Cell("dyn0[1]", td, "dyn0[1]"))
 
         tp = rng.choice(TYPES)
+        self.parr_type = tp
         self.add("\tparr := [3]%s{%s}" % (tp.name, ", ".join(
             literal(tp, edge_pattern(rng, tp)) for _ in range(3))))
         self.add("\tp0 := &parr[1]")
@@ -393,7 +414,19 @@ class Gen:
         for b in self.bs_cells:
             self.print_bs(b.read, b)
 
+        # Extended shapes run from an independent RNG stream: the classic part
+        # above is byte-identical for every seed of the same revision, and the
+        # extension lines are a deterministic suffix (old seed numbers keep
+        # reproducing their program plus the extension).
+        self.ext_rng = Rng((self.seed ^ 0xA5A55A5A5A5AA5A5) & MASK64)
+        self.ext_decl = []
+        self.ext_body = []
+        self.gen_extensions()
+        self.out = self.lines
+        self.lines.extend(self.ext_body)
         self.add("}")
+        main_index = self.lines.index("main :: proc() {")
+        self.lines[main_index:main_index] = self.ext_decl
         return "\n".join(self.lines) + "\n"
 
     # -- operations ---------------------------------------------------------
@@ -546,6 +579,425 @@ class Gen:
         else:
             self.print_bs("(%s & %s)" % (b.read, m), b)
 
+    # -- extended shapes ----------------------------------------------------
+    # Everything below draws from self.ext_rng and emits into self.ext_decl /
+    # self.ext_body, so the classic part is untouched. All names are X_- or
+    # x-prefixed to avoid colliding with the classic program.
+
+    def ext_setup(self):
+        """Declare the extension types and helper procedures (file scope)."""
+        rng = self.ext_rng
+        self.out = self.ext_decl
+        t1 = rng.choice([t for t in TYPES if t.bits <= 64])
+        t2 = rng.choice([t for t in TYPES if t.bits <= 64])
+        self.ext_r1, self.ext_r2 = t1, t2
+        self.add("X_R :: struct {")
+        self.add("\ta: %s," % t1.name)
+        self.add("\tb: %s," % t2.name)
+        self.add("\tc: u64,")
+        self.add("\td: bit_set[0..<8; u16be],")
+        self.add("}")
+        self.add("")
+        self.add("X_U :: union {")
+        for m in ("u8", "u16be", "u32", "u64", "u128", "X_R"):
+            self.add("\t%s," % m)
+        self.add("}")
+        self.add("")
+        self.add("X_E :: enum u8 { ea, eb, ec = 7, ed }")
+        self.add("X_E16 :: enum u16be { xa, xb, xc }")
+        self.add("X_TAGGED :: struct {")
+        self.add("\te: X_E,")
+        self.add("\tu: X_U,")
+        self.add("}")
+        self.add("X_DA :: distinct u32be")
+        self.add("X_DB :: distinct i16le")
+        self.add("X_ES :: struct {")
+        self.add("\tx: u64,")
+        self.add("\ty: u64,")
+        self.add("\tz: u32be,")
+        self.add("\tw: i16le,")
+        self.add("\tv: u128,")
+        self.add("}")
+        self.add("")
+        self.add("xrsum :: proc(v: X_R) -> u64 {")
+        self.add("\treturn u64(v.a) ~ u64(v.b) + v.c + u64(transmute(u16be)(v.d))")
+        self.add("}")
+        self.add("xrs_sum :: proc(v: []X_R) -> u64 {")
+        self.add("\ts: u64")
+        self.add("\tfor e in v { s += xrsum(e) }")
+        self.add("\treturn s")
+        self.add("}")
+        self.add("xra_sum :: proc(v: [4]X_R) -> u64 {")
+        self.add("\ts: u64")
+        self.add("\tfor e in v { s = s ~ xrsum(e) }")
+        self.add("\treturn s")
+        self.add("}")
+        self.add("xmr2 :: proc(a: u64, b: u64) -> (u64, u64) {")
+        self.add("\treturn a + b, a ~ b")
+        self.add("}")
+        self.add("xmr3 :: proc(a: u32, b: u32) -> (x: u32, y: u64, ok: bool) {")
+        self.add("\tdefer x += 1")
+        self.add("\tif a > b {")
+        self.add("\t\treturn a - b, u64(a) * u64(b), true")
+        self.add("\t}")
+        self.add("\treturn b - a, u64(b) - u64(a), false")
+        self.add("}")
+        self.add("xdn :: proc(n: u64) -> (r: u64) {")
+        self.add("\tr = n")
+        self.add("\tdefer r *= 3")
+        self.add("\tif n & 1 == 0 { return }")
+        self.add("\tr ~= 5")
+        self.add("\treturn")
+        self.add("}")
+        self.add("xdl :: proc(n: u64) -> u64 {")
+        self.add("\tr := n")
+        self.add("\tdefer r *= 3")
+        self.add("\tif n & 1 == 0 { r += 1; return r }")
+        self.add("\treturn r ~ 5")
+        self.add("}")
+        self.add("xdp :: proc(p: ^u64, n: u64) -> (r: u64, ok: bool) {")
+        self.add("\tdefer p^ += 3")
+        self.add("\tif n & 1 == 0 {")
+        self.add("\t\treturn n / 2, false")
+        self.add("\t}")
+        self.add("\tfor i in 0 ..< 3 {")
+        self.add("\t\tif i == int(n % 3) {")
+        self.add("\t\t\treturn n + u64(i), true")
+        self.add("\t\t}")
+        self.add("\t}")
+        self.add("\treturn n, true")
+        self.add("}")
+        self.add("")
+
+    def ext_state(self):
+        """Declare the extension locals inside main."""
+        rng = self.ext_rng
+        self.out = self.ext_body
+        self.add("// op")
+        self.add("\trs: [4]X_R")
+        for i in range(4):
+            self.add("\trs[%d] = X_R{a = %s, b = %s, c = %s, d = {%s}}" % (
+                i, literal(self.ext_r1, edge_pattern(rng, self.ext_r1)),
+                literal(self.ext_r2, edge_pattern(rng, self.ext_r2)),
+                hex(rng.next_u64()),
+                ", ".join(str(rng.range(8)) for _ in range(1 + rng.range(2)))))
+        self.add("\trsl := rs[:]")
+        self.add("\tesoa: #soa[4]X_ES")
+        for i in range(4):
+            for f, t in (("x", U64), ("y", U64), ("z", U32BE), ("w", I16LE)):
+                self.add("\tesoa[%d].%s = %s" % (i, f, literal(t, edge_pattern(rng, t))))
+            self.add("\tesoa[%d].v = u128(0x%032x)" % (i, rng.next_u128()))
+        self.add("\tdarr := [2]X_DA{X_DA(%s), X_DA(%s)}" % (
+            hex(rng.next_u64() & 0xffffffff), hex(rng.next_u64() & 0xffffffff)))
+        self.add("\tdmap := map[int]X_DA{0 = X_DA(%s), 5 = X_DA(%s)}" % (
+            hex(rng.next_u64() & 0xffffffff), hex(rng.next_u64() & 0xffffffff)))
+        self.add("\ttg: X_TAGGED")
+        self.add("\tda: X_DA = X_DA(%s)" % hex(rng.next_u64() & 0xffffffff))
+        self.add("\tdb: X_DB = X_DB(%s)" % literal(I16LE, edge_pattern(rng, I16LE)))
+
+    def gen_extensions(self):
+        rng = self.ext_rng
+        self.ext_setup()
+        self.ext_state()
+        nops = 10 + rng.range(8)
+        for _ in range(nops):
+            self.add("// op")
+            kind = rng.range(100)
+            if kind < 13:
+                self.ext_multiret()
+            elif kind < 26:
+                self.ext_defer()
+            elif kind < 40:
+                self.ext_struct_slice()
+            elif kind < 53:
+                self.ext_ptr_field()
+            elif kind < 66:
+                self.ext_any()
+            elif kind < 78:
+                self.ext_soa_dyn()
+            elif kind < 88:
+                self.ext_union()
+            elif kind < 94:
+                self.ext_distinct()
+            else:
+                self.ext_enum()
+        self.out = self.lines
+
+    def ext_multiret(self):
+        rng = self.ext_rng
+        c1 = rng.choice(self.cells)
+        c2 = rng.choice(self.cells)
+        a, b = self.next_tmp(), self.next_tmp()
+        self.add("\t%s, %s := xmr2(u64(%s), u64(%s))" % (a, b, c1.read, c2.read))
+        self.print_value(a, U64)
+        self.print_value(b, U64)
+        self.add("\t%s, %s = xmr2(%s, %s)" % (a, b, b, a))
+        self.print_value(a, U64)
+        self.print_value(b, U64)
+        x, y, ok = self.next_tmp(), self.next_tmp(), self.next_tmp()
+        self.add("\t%s, %s, %s := xmr3(u32(%s), u32(%s))" % (x, y, ok, c1.read, c2.read))
+        self.print_value(x, U32)
+        self.print_value(y, U64)
+        self.print_bool(ok)
+        v, vok = self.next_tmp(), self.next_tmp()
+        key = rng.choice([0, 1, 7, 2])
+        self.add("\t%s, %s := m0[%d]" % (v, vok, key))
+        self.print_value(v, self.map0_type)
+        self.print_bool(vok)
+        groups = {}
+        for c in self.cells:
+            if c.write:
+                groups.setdefault(c.typ.name, []).append(c)
+        groups = [g for g in groups.values() if len(g) >= 2]
+        if groups:
+            g = rng.choice(groups)
+            p, q = rng.shuffle(g)[:2]
+            self.add("\t%s, %s = %s, %s" % (p.write, q.write, q.read, p.read))
+            self.print_value(p.read, p.typ)
+            self.print_value(q.read, q.typ)
+
+    def ext_defer(self):
+        rng = self.ext_rng
+        c = rng.choice(self.cells)
+        z, pz = self.next_tmp(), self.next_tmp()
+        self.add("\t%s := u64(%s)" % (z, c.read))
+        self.add("\t%s := &%s" % (pz, z))
+        r, ok = self.next_tmp(), self.next_tmp()
+        self.add("\t%s, %s := xdp(%s, u64(%s))" % (r, ok, pz, rng.choice(self.cells).read))
+        self.print_value(r, U64)
+        self.print_value(z, U64)  # the deferred p^ += 3 is visible here
+        self.print_bool(ok)
+        self.print_value("xdn(u64(%s))" % c.read, U64)
+        self.print_value("xdl(u64(%s))" % c.read, U64)
+
+    def ext_struct_slice(self):
+        rng = self.ext_rng
+        k = rng.range(4)
+        self.print_value("xrs_sum(rsl)", U64)
+        lo = rng.range(2)
+        hi = 3 + rng.range(2)
+        self.print_value("xrs_sum(rsl[%d:%d])" % (lo, hi), U64)
+        self.print_value("xra_sum(rs)", U64)
+        self.print_value("xrsum(rs[%d])" % k, U64)
+        if rng.range(2) == 0:
+            f, t = "a", self.ext_r1
+        else:
+            f, t = "b", self.ext_r2
+        self.add("\trsl[%d].%s = rsl[%d].%s ~ %s" % (
+            k, f, k, f, literal(t, edge_pattern(rng, t))))
+        self.print_value("xrsum(rsl[%d])" % k, U64)
+        nk = (k + 1) % 4
+        self.add("\trsl[%d].d = {%s}" % (nk, ", ".join(
+            str(rng.range(8)) for _ in range(1 + rng.range(2)))))
+        self.print_value("xrs_sum(rsl)", U64)
+
+    def ext_ptr_field(self):
+        rng = self.ext_rng
+        k = rng.range(4)
+        f, t = rng.choice([("a", self.ext_r1), ("b", self.ext_r2), ("c", U64)])
+        p = self.next_tmp()
+        self.add("\t%s := &rs[%d].%s" % (p, k, f))
+        self.add("\t%s^ = %s^ %s %s" % (
+            p, p, rng.choice(["~", "+", "-", "&", "|"]),
+            literal(t, edge_pattern(rng, t))))
+        self.print_value("rs[%d].%s" % (k, f), t)
+        idx = self.next_tmp()
+        self.add("\t%s := int(u64(%s) %% 4)" % (idx, rng.choice(self.cells).read))
+        p2 = self.next_tmp()
+        self.add("\t%s := &rsl[%s].c" % (p2, idx))
+        self.add("\t%s^ += 0x1000" % p2)
+        self.print_value("rsl[%s].c" % idx, U64)
+        mp = self.next_tmp()
+        self.add("\t%s := raw_data(parr[:])" % mp)
+        off = self.next_tmp()
+        self.add("\t%s := int(u64(%s) %% 3)" % (off, rng.choice(self.cells).read))
+        self.print_value("%s[%s]" % (mp, off), self.parr_type)
+        q = self.next_tmp()
+        self.add("\t%s := (^%s)(uintptr(%s) + uintptr(%s) * size_of(%s))" % (
+            q, self.parr_type.name, mp, off, self.parr_type.name))
+        self.add("\t%s^ = %s^ ~ %s" % (
+            q, q, literal(self.parr_type, edge_pattern(rng, self.parr_type))))
+        self.print_value("%s[%s]" % (mp, off), self.parr_type)
+
+    def ext_any(self):
+        rng = self.ext_rng
+        an, av = self.next_tmp(), self.next_tmp()
+        t = rng.choice(TYPES)
+        self.add("\t%s: %s = %s" % (av, t.name, literal(t, edge_pattern(rng, t))))
+        self.add("\t%s: any = %s" % (an, av))
+        q = self.next_tmp()
+        self.add("\tswitch %s in %s {" % (q, an))
+        self.add("\tcase %s:" % t.name)
+        self.print_value(q, t)
+        self.add("\tcase:")
+        lab = self.next_label()
+        self.add('\t\tfmt.printf("L%03d no-match\\n")' % lab)
+        self.add("\t}")
+        q2, ok2 = self.next_tmp(), self.next_tmp()
+        self.add("\tif %s, %s := %s.(%s); %s {" % (q2, ok2, an, t.name, ok2))
+        self.print_value(q2, t)
+        self.add("\t} else {")
+        lab = self.next_label()
+        self.add('\t\tfmt.printf("L%03d no-assert\\n")' % lab)
+        self.add("\t}")
+        # box a struct, an enum and a bit set through the same any variable
+        self.add("\t%s = rs[%d]" % (an, rng.range(4)))
+        self.add("\tswitch %s in %s {" % (q, an))
+        self.add("\tcase X_R:")
+        self.print_value("xrsum(%s)" % q, U64)
+        self.add("\tcase:")
+        lab = self.next_label()
+        self.add('\t\tfmt.printf("L%03d not-R\\n")' % lab)
+        self.add("\t}")
+        self.add("\t%s = X_E(%d)" % (an, rng.range(9)))
+        self.add("\tswitch %s in %s {" % (q, an))
+        self.add("\tcase X_E:")
+        self.print_value("u8(%s)" % q, U8)
+        self.add("\tcase:")
+        lab = self.next_label()
+        self.add('\t\tfmt.printf("L%03d not-E\\n")' % lab)
+        self.add("\t}")
+        self.add("\t%s = bss[%d]" % (an, rng.range(3)))
+        self.add("\tswitch %s in %s {" % (q, an))
+        self.add("\tcase bit_set[0..<8; u16be]:")
+        self.print_value("transmute(u16be)(%s)" % q, U16BE)
+        self.add("\tcase:")
+        lab = self.next_label()
+        self.add('\t\tfmt.printf("L%03d not-BS\\n")' % lab)
+        self.add("\t}")
+
+    def ext_soa_dyn(self):
+        rng = self.ext_rng
+        si = self.next_tmp()
+        self.add("\t%s := int(u64(%s) %% 4)" % (si, rng.choice(self.cells).read))
+        self.add("\tesoa[%s].x = esoa[%s].x + %s" % (
+            si, si, hex(rng.next_u64() & 0xffff)))
+        self.print_value("esoa[%s].x" % si, U64)
+        col = self.next_tmp()
+        self.add("\t%s := esoa[:].y" % col)
+        self.print_value("%s[%s]" % (col, si), U64)
+        ci = self.next_tmp()
+        self.add("\t%s := int(u64(%s) %% 2)" % (ci, rng.choice(self.cells).read))
+        self.add("\tswitch %s {" % ci)
+        self.add("\tcase 0:")
+        self.add("\t\tesoa[%s].x = %s" % (si, hex(rng.next_u64())))
+        self.add("\tcase 1:")
+        self.add("\t\tesoa[%s].y = %s" % (si, hex(rng.next_u64())))
+        self.add("\t}")
+        self.print_value("esoa[%s].x" % si, U64)
+        self.print_value("esoa[%s].y" % si, U64)
+        p = self.next_tmp()
+        f, t = rng.choice([("z", U32BE), ("w", I16LE)])
+        self.add("\t%s := &esoa[%s].%s" % (p, si, f))
+        self.add("\t%s^ = %s^ %s %s" % (
+            p, p, rng.choice(["~", "+"]), literal(t, edge_pattern(rng, t))))
+        self.print_value("esoa[%s].%s" % (si, f), t)
+        self.add("\tesoa[%s].v = esoa[%s].v ~ u128(%s)" % (si, si, hex(rng.next_u128())))
+        self.print_value("esoa[%s].v" % si, U128)
+
+    def ext_union(self):
+        rng = self.ext_rng
+        u = self.next_tmp()
+        self.add("\t%s: X_U" % u)
+        member = rng.choice(["u8", "u16be", "u32", "u64", "u128", "X_R"])
+        if member == "X_R":
+            val = "X_R{a = %s, b = %s, c = %s, d = {%s}}" % (
+                literal(self.ext_r1, edge_pattern(rng, self.ext_r1)),
+                literal(self.ext_r2, edge_pattern(rng, self.ext_r2)),
+                hex(rng.next_u64()),
+                ", ".join(str(rng.range(8)) for _ in range(1 + rng.range(2))))
+        elif member == "u128":
+            val = "u128(0x%032x)" % rng.next_u128()
+        else:
+            t = TYPE_BY_NAME[member]
+            val = "%s(%s)" % (member, literal(t, edge_pattern(rng, t)))
+        self.add("\t%s = %s" % (u, val))
+        if member == "X_R":
+            self.print_value("xrsum(%s.(X_R))" % u, U64)
+        elif member == "u128":
+            self.print_value("%s.(u128)" % u, U128)
+        else:
+            self.print_value("%s.(%s)" % (u, member), TYPE_BY_NAME[member])
+        p8, p64 = self.next_tmp(), self.next_tmp()
+        self.add("\t%s := cast(^u8)&%s" % (p8, u))
+        self.add("\t%s := cast(^u64)&%s" % (p64, u))
+        self.print_value("%s^" % p8, U8)
+        self.print_value("%s^" % p64, U64)
+        self.add("\t%s^ = %s" % (p8, hex(rng.next_u64() & 0xff)))
+        self.print_value("%s^" % p64, U64)
+        q = self.next_tmp()
+        self.add("\tswitch %s in %s {" % (q, u))
+        self.add("\tcase u8:")
+        self.print_value(q, U8)
+        self.add("\tcase u16be:")
+        self.print_value(q, U16BE)
+        self.add("\tcase u32:")
+        self.print_value(q, U32)
+        self.add("\tcase u64:")
+        self.print_value(q, U64)
+        self.add("\tcase u128:")
+        self.print_value(q, U128)
+        self.add("\tcase X_R:")
+        self.print_value("xrsum(%s)" % q, U64)
+        self.add("\t}")
+
+    def ext_enum(self):
+        rng = self.ext_rng
+        e = self.next_tmp()
+        self.add("\t%s := X_E(int(u64(%s) %% 9))" % (e, rng.choice(self.cells).read))
+        self.add("\tswitch %s {" % e)
+        self.add("\tcase .ea:")
+        self.print_value("u8(%s)" % e, U8)
+        self.add("\tcase .eb, .ec:")
+        self.print_value("u8(%s)" % e, U8)
+        self.add("\tcase .ed:")
+        self.print_value("u8(%s)" % e, U8)
+        self.add("\t}")
+        self.add("\t#partial switch %s {" % e)
+        self.add("\tcase .ed:")
+        lab = self.next_label()
+        self.add('\t\tfmt.printf("L%03d ed\\n")' % lab)
+        self.add("\tcase:")
+        lab = self.next_label()
+        self.add('\t\tfmt.printf("L%03d other\\n")' % lab)
+        self.add("\t}")
+        e16 = self.next_tmp()
+        self.add("\t%s: X_E16 = X_E16(%d)" % (e16, rng.range(3)))
+        self.print_bool("%s == .xb" % e16)
+        self.print_value("u16be(%s)" % e16, U16BE)
+        self.add("\ttg.e = X_E(int(u64(%s) %% 9))" % rng.choice(self.cells).read)
+        self.add("\tswitch tg.e {")
+        self.add("\tcase .ea:")
+        self.add("\t\ttg.u = u8(%s)" % hex(rng.next_u64() & 0xff))
+        self.print_value("tg.u.(u8)", U8)
+        self.add("\tcase .eb:")
+        self.add("\t\ttg.u = u64(%s)" % hex(rng.next_u64()))
+        self.print_value("tg.u.(u64)", U64)
+        self.add("\tcase .ec, .ed:")
+        self.add("\t\ttg.u = X_R{a = %s, b = %s, c = %s, d = {%s}}" % (
+            literal(self.ext_r1, edge_pattern(rng, self.ext_r1)),
+            literal(self.ext_r2, edge_pattern(rng, self.ext_r2)),
+            hex(rng.next_u64()),
+            ", ".join(str(rng.range(8)) for _ in range(1 + rng.range(2)))))
+        self.print_value("xrsum(tg.u.(X_R))", U64)
+        self.add("\t}")
+
+    def ext_distinct(self):
+        rng = self.ext_rng
+        self.add("\tda = X_DA(u32be(%s))" % hex(rng.next_u64() & 0xffffffff))
+        self.print_value("u32be(da)", U32BE)
+        self.print_value("u64(da)", U64)
+        self.add("\tda += %d" % rng.range(100))
+        self.print_value("u32be(da)", U32BE)
+        self.add("\tdb = X_DB(i16le(u32be(da)))")
+        self.print_value("i16le(db)", I16LE)
+        self.print_value("u64(db)", U64)
+        self.add("\tdarr[0] = darr[1] ~ X_DA(%s)" % hex(rng.next_u64() & 0xffffffff))
+        self.print_value("u32be(darr[0])", U32BE)
+        self.add("\tdmap[1] = da")
+        self.print_value("u32be(dmap[1])", U32BE)
+        self.print_value("u32be(dmap[5])", U32BE)
+
 
 def gen_program(seed):
     return Gen(seed).gen()
@@ -553,10 +1005,10 @@ def gen_program(seed):
 
 # -- differential harness ---------------------------------------------------
 
-def run_cmd(cmd, timeout):
+def run_cmd(cmd, timeout, env=None):
     try:
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           timeout=timeout)
+                           timeout=timeout, env=env)
         return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
         return "timeout", "", ""
@@ -566,10 +1018,10 @@ def build_and_run(odinc, src, out, backend, env, build_timeout, run_timeout):
     cmd = [odinc, "build", src, "-o", out, "-no-cache"]
     if backend != "direct":
         cmd.append("-backend:" + backend)
-    code, stdout, stderr = run_cmd(cmd, build_timeout)
+    code, stdout, stderr = run_cmd(cmd, build_timeout, env)
     if code != 0:
         return ("build-fail", code, stdout + stderr)
-    code, stdout, stderr = run_cmd([out], run_timeout)
+    code, stdout, stderr = run_cmd([out], run_timeout, env)
     return (code, stdout, stderr)
 
 
@@ -590,14 +1042,20 @@ def one_seed(seed, opts, workdir):
     # Compare exit code and stdout; both crashing with the same code agrees.
     same = d[0] == s[0] and (d[0] != 0 or d[1] == s[1])
     if same:
+        if d[0] == "build-fail":
+            # Identical build failures are not a backend divergence, but they
+            # mean the generated program is invalid: never report them clean.
+            return (seed, {"invalid": True}, res)
+        if d[0] == "timeout":
+            return (seed, {"timeout": True}, res)
         return (seed, None, res)
     detail = {"direct": d, "ssa": s}
     if opts.oracle:
         oout = os.path.join(workdir, "seed_%d_oracle" % seed)
         code, so, se = run_cmd([opts.oracle, "build", src, "-file", "-out:" + oout],
-                              opts.build_timeout)
+                              opts.build_timeout, env)
         if code == 0:
-            detail["oracle"] = run_cmd([oout], opts.run_timeout)
+            detail["oracle"] = run_cmd([oout], opts.run_timeout, env)
         else:
             detail["oracle"] = ("build-fail", code, (so + se)[-2000:])
     return (seed, detail, res)
@@ -620,14 +1078,82 @@ def sweep(opts):
                     print("seed %d: ok" % seed)
                 continue
             bad += 1
-            print("seed %d: DIVERGE  direct=%r  ssa=%r" % (
-                seed, res["direct"][:2], res["ssa"][:2]))
-            if "oracle" in detail:
-                print("  oracle: %r" % (detail["oracle"][:2],))
-            print("  program kept at %s" % os.path.join(keep, "seed_%d.odin" % seed))
+            if detail.get("invalid"):
+                print("seed %d: INVALID  both backends failed to build: %r" % (
+                    seed, res["direct"][2][-500:]))
+                print("  program kept at %s" % os.path.join(keep, "seed_%d.odin" % seed))
+                continue
+            if detail.get("timeout"):
+                print("seed %d: TIMEOUT  both backends timed out" % seed)
+                print("  program kept at %s" % os.path.join(keep, "seed_%d.odin" % seed))
+                continue
+            print("seed %d: DIVERGE" % seed)
+            report_divergence(seed, detail, res, keep)
     print("%d seeds run from %d: %d clean, %d diverged (work dir %s)" % (
         done, opts.sweep, done - bad, bad, keep))
     return 1 if bad else 0
+
+
+def strip_card(text):
+    """Drop the `card` column of bit-set lines: the oracle reports it
+    byte-swapped for endian-backed sets (docs/operand_diff.md)."""
+    out = []
+    for line in text.splitlines():
+        m = re.match(r"^(L\d+ [0-9a-f]+) \d+ (true|false)$", line)
+        out.append("%s %s" % (m.group(1), m.group(2)) if m else line)
+    return out
+
+
+def first_diff_lines(a, b):
+    la, lb = a.splitlines(), b.splitlines()
+    for i in range(min(len(la), len(lb))):
+        if la[i] != lb[i]:
+            return i, la[i], lb[i]
+    if len(la) != len(lb):
+        i = min(len(la), len(lb))
+        return i, (la[i] if i < len(la) else "<missing>"), (lb[i] if i < len(lb) else "<missing>")
+    return None
+
+
+def first_diff_entries(a, b):
+    """Like first_diff_lines but on already-split (and maybe rewritten) lines."""
+    for i in range(min(len(a), len(b))):
+        if a[i] != b[i]:
+            return i, a[i], b[i]
+    if len(a) != len(b):
+        i = min(len(a), len(b))
+        return i, (a[i] if i < len(a) else "<missing>"), (b[i] if i < len(b) else "<missing>")
+    return None
+
+
+def report_divergence(seed, detail, res, keep):
+    d, s = res["direct"], res["ssa"]
+    if d[0] != s[0]:
+        print("  exit codes direct=%r ssa=%r" % (d[0], s[0]))
+    else:
+        diff = first_diff_lines(d[1], s[1])
+        if diff:
+            print("  first stdout diff at line %d:\n    direct: %s\n    ssa:    %s" % diff)
+        else:
+            print("  stderr differs: direct=%r ssa=%r" % (d[2][-300:], s[2][-300:]))
+    o = detail.get("oracle")
+    if o is not None:
+        for name, out in (("direct", d), ("ssa", s)):
+            if o[0] == 0 and out[0] == 0:
+                do = first_diff_entries(strip_card(out[1]), strip_card(o[1]))
+                if do is None:
+                    print("  oracle: %s matches the oracle" % name)
+                else:
+                    print("  oracle: %s differs at line %d:\n    %s: %s\n    oracle: %s" % (
+                        name, do[0], name, do[1], do[2]))
+            else:
+                print("  oracle: %s (exit %r)" % (name, o[0]))
+    path = os.path.join(keep, "seed_%d.odin" % seed)
+    for name, out in (("direct", d), ("ssa", s), ("oracle", o)):
+        if out is not None:
+            with open(os.path.join(keep, "seed_%d.%s.out" % (seed, name)), "w") as f:
+                f.write(out[1])
+    print("  program kept at %s" % path)
 
 
 # -- minimization -----------------------------------------------------------
