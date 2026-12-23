@@ -482,12 +482,22 @@ class Gen:
 
     def stmt_switch_int(self, ctx, depth):
         rng = self.rng
-        k = rng.range(3)
+        k = rng.range(4)
         if k == 0:
             self.emit("switch int(s.a %% %d) {" % (2 + rng.range(3)))
         elif k == 1:
             t = self.fresh("t")
             self.emit("switch %s := int(s.c %% %d); %s {" % (t, 2 + rng.range(3), t))
+        elif k == 2:
+            self.emit("switch (s.a & 1) == 0 {")
+            c = ctx.child()
+            c.breaks += 1
+            self.emit("case true:")
+            self.block(c, depth - 1, 1 + rng.range(2))
+            self.emit("case false:")
+            self.block(c, depth - 1, 1 + rng.range(2))
+            self.emit("}")
+            return
         else:
             self.emit("switch int(s.b & 3) {")
         c = ctx.child()
@@ -563,6 +573,10 @@ class Gen:
         self.emit("}")
 
     def stmt_defer(self, ctx, depth):
+        if self.helpers and self.rng.range(4) == 0:
+            # a deferred call: its arguments are captured at defer time.
+            self.emit("defer %s(n, s, %s)" % (self.rng.choice(self.helpers), self.arg()))
+            return
         self.emit("defer {")
         self.indent += 1
         for _ in range(1 + self.rng.range(3)):
@@ -588,6 +602,11 @@ class Gen:
         h = rng.choice(self.helpers)
         r = self.fresh("hr")
         ok = self.fresh("ho")
+        if rng.range(4) == 0:
+            self.emit("s.a += %s(%s, %s, %s) or_else %d" % (
+                h, self.np(ctx), self.sp(ctx), self.arg(), rng.range(8)))
+            self.dump(ctx)
+            return
         if rng.range(3) == 0:
             self.emit("if %s, %s := %s(%s, %s, %s); %s {" % (
                 r, ok, h, self.np(ctx), self.sp(ctx), self.arg(), ok))
@@ -614,7 +633,7 @@ class Gen:
         self.emit("h%d :: proc(n: ^int, s: ^S, k: u64) -> (r: u64, ok: bool) {" % idx)
         self.indent += 1
         ctx = Ctx(in_proc=True)
-        self.budget = 8 + rng.range(10)
+        self.budget = 12 + rng.range(12)
         self.emit("r = k")
         self.emit("ok = true")
         nd = 0 if rng.range(3) == 0 else 1 + rng.range(2)
@@ -628,7 +647,7 @@ class Gen:
             self.emit("%s := %s(n, s, k) or_return" % (v, h))
             self.emit("s.a += %s" % v)
             self.dump(ctx)
-        term = self.stmt_seq(ctx, depth=3)
+        term = self.stmt_seq(ctx, depth=4)
         if not term:
             self.emit("return")
         self.indent -= 1
@@ -688,8 +707,8 @@ class Gen:
         self.emit("n := 0")
         self.emit("dump(&n, &s)")
         ctx = Ctx()
-        self.budget = 20 + rng.range(20)
-        self.stmt_seq(ctx, depth=4)
+        self.budget = 30 + rng.range(30)
+        self.stmt_seq(ctx, depth=5)
         self.emit("// final")
         self.emit('fmt.printf("F %d %016x %08x %02x %016x %02x %04x %02x %016x%016x %016x %016x %016x %016x\\n",')
         self.emit("\tn, s.a, u32(s.b), s.c, u64(s.d), u8(s.e), u16(s.e16), transmute(u8)(s.bs),")
@@ -907,6 +926,18 @@ def minimize(opts):
         d, s = res["direct"], res["ssa"]
         if d[0] == "build-fail" or s[0] == "build-fail":
             return False
+        if opts.oracle:
+            # Shared divergence: both backends agree with each other but not
+            # with the reference compiler (a frontend bug).
+            if d[0] != s[0] or (d[0] == 0 and d[1] != s[1]):
+                return False
+            oout = os.path.join(workdir, "min_oracle")
+            code, so, se = run_cmd([opts.oracle, "build", path, "-file", "-out:" + oout],
+                                  opts.build_timeout, env)
+            if code != 0:
+                return False
+            o = run_cmd([oout], opts.run_timeout, env)
+            return o[0] != d[0] or (d[0] == 0 and o[1] != d[1])
         return d[0] != s[0] or (d[0] == 0 and d[1] != s[1])
 
     if not diverges(text):
