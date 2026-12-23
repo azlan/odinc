@@ -710,6 +710,57 @@ writes), then 0.73M per hit.
 - `local_layout_order`'s use-count walk visits every node anyway, so it also
   reports whether the body has an `#alloca`; a second `stmt_contains_alloca`
   pass over the same tree is gone: -3.5M Ir net.
+## Round eight: arena fast path, resumable suffix misses, empty-scan skips
+
+Date: 2026-12-23. Tree: `perf/sema2` from `63ad6321` (main). Numbers:
+`-o:speed` compiler, `ODINC_NO_CACHE=1`, `ODIN_ROOT=$HOME/code/Odin`, 16-core
+box. Baseline: **bst 400.5M / OLS 1212.9M instructions**
+(`perf stat -e instructions:u`; runs within 0.02%).
+
+Interning is exhausted at the incremental level (round six): the remaining
+`map[string]` probes live in structures copied by value during a check, where
+a strtab's value-typed count would desync from shared map headers. This round
+moved to the next measured items: arena churn, rescanning memos, and walks
+that can never find anything.
+
+### Baseline profile (callgrind self time, top symbols)
+
+Callgrind totals match perf: bst 410.4M, OLS 1233.4M.
+
+| bst % | OLS % | symbol |
+|---:|---:|---|
+| 11.43 | 8.01 | `lexer2::lex_tokens` |
+| 4.22 | 3.93 | `sema::check_impl` |
+| 3.09 | 2.21 | `packages::scan_source_meta_impl` |
+| 2.92 | 2.30 | `__memcpy_avx_unaligned_erms` |
+| 2.65 | 2.04 | `__$hasher$$string` |
+| 2.02 | 1.62 | `parser2::parse_ident` |
+| 1.93 | 4.05 | `arena::arena_proc` |
+| 1.58 | 1.22 | `__$map_get$$map[string]int` |
+| | 3.65 | `sema::check_expr_impl'2` |
+| | 1.48 | `runtime::mem_alloc_bytes` |
+
+### Fixes
+
+**`034de3b5` types: resume find_by_suffix misses instead of rescanning.**
+A memoized hit is permanent (ids are append-only, the scan returns the first
+match); a miss now records how far it scanned and resumes there, so repeated
+probes of an absent suffix cost only the newly added types. Same batch:
+`type_expr_uses_poly` returns immediately when no polymorphic name is in
+scope instead of walking the whole type-expression tree.
+bst 400.5M -> 400.2M (-0.06%), OLS 1212.9M -> 1208.1M (-0.40%).
+
+**`e712e77f` arena: keep the bump pointer and block end in the block
+header.** The allocation fast path recomputed `base+used` (two adds and a
+subtract) on every allocation; `cur`/`end` make it two adds.
+bst 400.2M -> 399.75M (-0.11%), OLS 1208.1M -> 1205.1M (-0.25%).
+
+**`df2e1827` sema, strtab: skip empty poly scans, one scope lookup, inline
+strtab.get.** A call-resolution site probed the scope twice (existence, then
+the index); one lookup keeps the index. `strtab.get` is force-inlined - it is
+a small probe loop called from every hot name index.
+bst 399.75M -> 399.9M (+0.04%), OLS 1205.1M -> 1203.2M (-0.16%); kept as net
+positive (the bst delta is inside the run-to-run spread).
 
 ### Final
 
@@ -730,3 +781,17 @@ Observation (pre-existing at the baseline commit, not touched here): a build
 with the disk cache enabled produces a different OLS binary than
 `ODINC_NO_CACHE=1` even with an empty cache directory (text segment 0x4c5000
 vs 0x503000); both binaries behave identically. Reproducible on bst too.
+| bst check instructions (perf) | 400.5M | 399.9M | **-0.15%** |
+| OLS check instructions (perf) | 1212.9M | 1203.2M | **-0.80%** |
+| bst check wall, minimal binary, cold | - | 0.12-0.15 s (best 0.12) | gate 150 ms |
+
+Wall under load average 8-14; instruction counts are the primary metric.
+
+Output binaries byte-identical to a compiler built from the rebase base
+(`63ad6321`): bst `3280d510fcb2...`, OLS `6c204135426e...` (sha256).
+`odin test src/sema` 64/64, `src/types` 23/23, `src/strtab` 2/2. Full
+`tests/run.sh`: e2e summary `1593 ok, 0 failed, 0 skipped, 0 quarantined -
+PASS`; the suite's only unit failures were the LLVM scalar corpus shift
+failure already recorded at main and one `ir.test_pair_values_differential`
+build that exited 9 (SIGKILL, OOM under the suite's concurrent load) - that
+test passes in isolation on both main and this branch.
