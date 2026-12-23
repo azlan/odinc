@@ -2316,6 +2316,13 @@ bind_label :: proc(p: ^Proc_Builder, label: int) {
 	e.peep.valid = false
 	e.peep.addr_valid = false
 	e.peep.bool_valid = false
+	// The address-hold cache is a register-value fact like the value cache,
+	// but it is not merged: a hold established on the fall-through path does
+	// not hold on a branch into the label, so it must not survive the join.
+	e.peep.addr_hold = {}
+	// Same for the canonicalization record: the branch path may not have run
+	// the canonicalizing write the fall-through path did.
+	e.peep.norm_valid = false
 	// A dead-write drop removes bytes: it must never reach back across a bound
 	// label (its recorded offset would go stale).
 	e.peep.dead_valid = false
