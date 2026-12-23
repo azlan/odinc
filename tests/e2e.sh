@@ -8730,6 +8730,32 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Regression: the implicit `any` conversion of a field of an uninitialized
+# named-struct local boxed a nil data pointer on the first read (a stale
+# frame-address peephole record elided the lea after an address fold), so the
+# first print showed <nil> and a type assertion crashed; later reads were fine.
+# The boxed data must alias the field and the value must read back as 0.
+build_and_run any_uninit_named_struct_field 42 'package main
+R :: struct { v: int }
+take :: proc(a: any) -> int {
+	v, ok := a.(int)
+	if !ok { return -1 }
+	return v
+}
+main :: proc() -> int {
+	r: R
+	a: any = r.v
+	if a.data == nil { return 1 }
+	v, ok := a.(int)
+	if !ok || v != 0 { return 2 }
+	if take(r.v) != 0 { return 3 }
+	b: any = r.v
+	if b.data == nil { return 4 }
+	w, ok2 := b.(int)
+	if !ok2 || w != 0 { return 5 }
+	return 42
+}'
+
 build_and_run union_basics 42 'package main
 U :: union { int, string }
 P :: struct { x: int }
