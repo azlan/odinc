@@ -312,22 +312,43 @@ synth_testing_runner_call :: proc(file: ^ast.File, pkg_name: string, tests: []st
 	return call
 }
 
+// position_of resolves one diagnostic position to a file and line:column.
+// An explicit file on the item wins (handled by the caller), then the source
+// map entry named by source_id, and only then the main file - the historical
+// fallback for positions that carry no file identity. Positions are per-file
+// byte offsets, so resolving one against the wrong file is what produced
+// main-file line numbers for imported-package errors.
 @(private)
-report_diagnostic :: proc(file: ^src.File, item: diag.Item) {
+position_of :: proc(file: ^src.File, sources: ^diag.Source_Map, pos: int, source_id: u32) -> (path: string, line, col: int) {
+	if sources != nil && source_id != 0 && int(source_id) < len(sources.files) {
+		sf := sources.files[source_id]
+		if sf.text != "" {
+			view := src.File{path = sf.path, text = sf.text}
+			line, col = src.location(&view, pos)
+			delete(view.line_starts)
+			return sf.path, line, col
+		}
+	}
+	line, col = src.location(file, pos)
+	return file.path, line, col
+}
+
+@(private)
+report_diagnostic :: proc(file: ^src.File, item: diag.Item, sources: ^diag.Source_Map = nil) {
 	label := "error"
 	if item.severity == .Warning {
 		label = "warning"
 	}
 	if item.file != "" {
 		fmt.eprintfln("%s:%d:%d: %s: %s", item.file, item.line, item.col, label, item.message)
+		return
+	}
+	path, line, col := position_of(file, sources, item.pos, item.source_id)
+	if item.note_pos > 0 {
+		npath, nline, ncol := position_of(file, sources, item.note_pos, item.note_source_id)
+		fmt.eprintfln("%s:%d:%d: %s: %s\n\tat %s(%d:%d)", path, line, col, label, item.message, npath, nline, ncol)
 	} else {
-		line, col := src.location(file, item.pos)
-		if item.note_pos > 0 {
-			nline, ncol := src.location(file, item.note_pos)
-			fmt.eprintfln("%s:%d:%d: %s: %s\n\tat %s(%d:%d)", file.path, line, col, label, item.message, file.path, nline, ncol)
-		} else {
-			fmt.eprintfln("%s:%d:%d: %s: %s", file.path, line, col, label, item.message)
-		}
+		fmt.eprintfln("%s:%d:%d: %s: %s", path, line, col, label, item.message)
 	}
 }
 
@@ -339,7 +360,7 @@ report_diagnostics :: proc(file: ^src.File, diags: ^diag.List) {
 		if item.severity == .Warning {
 			continue
 		}
-		report_diagnostic(file, item)
+		report_diagnostic(file, item, &diags.sources)
 	}
 }
 
@@ -349,7 +370,7 @@ report_diagnostics :: proc(file: ^src.File, diags: ^diag.List) {
 report_warnings :: proc(file: ^src.File, diags: ^diag.List) {
 	for item in diags.items {
 		if item.severity == .Warning {
-			report_diagnostic(file, item)
+			report_diagnostic(file, item, &diags.sources)
 		}
 	}
 }
@@ -673,6 +694,31 @@ entry_parse :: proc(entry: ^Entry) -> bool {
 	return true
 }
 
+// fill_entry_sources registers the entry package's files in a diagnostic
+// source map. The package loader numbers every parsed file (the first entry
+// file is source id 1, the rest follow, then imported files), but it never
+// reads the entry files - the driver parses them - so their map entries are
+// supplied here from the entry itself.
+@(private)
+fill_entry_sources :: proc(diags: ^diag.List, entry: ^Entry) {
+	if diags == nil || len(diags.sources.files) == 0 {
+		return
+	}
+	for &ef, i in entry.files {
+		id := i + 1
+		if id >= len(diags.sources.files) {
+			break
+		}
+		if diags.sources.files[id].text != "" {
+			continue
+		}
+		diags.sources.files[id] = diag.Source_File{
+			path = strings.clone(ef.file.path, context.allocator),
+			text = ef.file.text,
+		}
+	}
+}
+
 // entry_has_main reports whether the entry package itself declares a top-level
 // "main" procedure (imported packages do not count).
 @(private)
@@ -870,6 +916,7 @@ check_file_attempt :: proc(src_path: string, entry: ^Entry, ast_file: ^ast.File,
 		fp_ptr = &imports_fp
 	}
 	loaded, loaded_ok := packages.load_program(src_path, ast_file, diags, show_timings, packages.Fingerprint_Precheck{}, packages.Fingerprint{}, fp_ptr, nil, nil, pruner, file.text, entry.asts[1:])
+	fill_entry_sources(diags, entry)
 	report_warnings(file, diags)
 	if !loaded_ok {
 		return .Failed
@@ -1578,6 +1625,7 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 	defer interface_pruner_destroy(&pruner_state)
 	t_load0 := time.tick_now()
 	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, precheck, cc.seed_fp, fp_ptr, manifest_ptr, rewrite_out, pruner, text, entry.asts[1:], main_alias)
+	fill_entry_sources(&diags, &entry)
 	report_warnings(file, &diags)
 	if manifest_ptr != nil && loaded_ok {
 		// #load targets are baked into the image but are not source files:
@@ -1943,8 +1991,9 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		// The resume attempt's diagnostics are discarded: a rejected session
 		// (or a failed baseline parse) leaves its errors in this list, and the
 		// full check below re-reports what is actually wrong - keeping them
-		// printed every error twice.
-		diag.destroy(&diags)
+		// printed every error twice. Clear rather than destroy: the source
+		// map built by the load still describes every file of the program.
+		diag.clear(&diags)
 		// Builds check the entry package whole, exactly like `check` above:
 		// reachable-only pruning applies to imported packages only. (The
 		// build path has never honored ODINC_DEBUG_FULL_CHECK; that knob
