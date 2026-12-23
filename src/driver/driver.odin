@@ -1706,12 +1706,20 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 	}
 
 
-	// Reachability seeds from the stored emission records: a pruned body graph
-	// cannot be walked, but its records name what it reaches.
-	extra_reach: []string
+	// Reachability edges from the stored emission records: a pruned body graph
+	// cannot be walked, but its records name what it reaches. The edges are
+	// followed only from procedures that are themselves reachable, so the
+	// pruned reach set stays inside what a full check walks.
+	reach_edges: map[string][dynamic]string
 	if has_skips && pkg_cache_ptr != nil {
-		extra_reach = x64.pkg_emit_collect_reach(&pkg_cache)
-		defer delete(extra_reach)
+		reach_edges = x64.pkg_emit_collect_reach_edges(&pkg_cache)
+		defer {
+			for k_e, v_e in reach_edges {
+				delete(k_e)
+				delete(v_e)
+			}
+			delete(reach_edges)
+		}
 	}
 
 	if test_mode {
@@ -1941,9 +1949,9 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		// not capture it (plain, cache off) would order the same program
 		// differently than a cached build (docs/export_data_design.md M8.199).
 		if cache_on && inc_state != nil {
-			program, checked_ok = sema.check_with_session(ast_file, &diags, true, show_timings, &inc_state.session, true, iface_ptr, extra_reach, full_entry_package)
+			program, checked_ok = sema.check_with_session(ast_file, &diags, true, show_timings, &inc_state.session, true, iface_ptr, nil, full_entry_package, reach_edges)
 		} else {
-			program, checked_ok = sema.check(ast_file, &diags, true, show_timings, false, nil, nil, iface_ptr, true, extra_reach, full_entry_package)
+			program, checked_ok = sema.check(ast_file, &diags, true, show_timings, false, nil, nil, iface_ptr, true, nil, full_entry_package, reach_edges)
 		}
 	}
 	if show_timings && !session_warm {

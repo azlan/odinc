@@ -1457,6 +1457,78 @@ pkg_emit_collect_reach :: proc(c: ^Pkg_Emit_Cache) -> []string {
 	return out[:]
 }
 
+// pkg_emit_collect_reach_edges returns the stored call graph of the pruned
+// packages as caller name -> callee names (materialized to this program's
+// naming). Unlike the flat seed list, a caller's callees are only reachable
+// when the caller is: seeding every callee as a root over-approximates
+// reachability and drags in procedures the full build never emits (and so
+// never stores). The caller owns the map and every string in it.
+pkg_emit_collect_reach_edges :: proc(c: ^Pkg_Emit_Cache) -> map[string][dynamic]string {
+	edges := make(map[string][dynamic]string, 64)
+	if c == nil || len(c.keys) == 0 {
+		return edges
+	}
+	seen := make(map[string]bool, 256)
+	defer delete(seen)
+	add :: proc(edges: ^map[string][dynamic]string, seen: ^map[string]bool, caller, callee: string) {
+		if caller == "" || callee == "" || caller == callee {
+			return
+		}
+		edge := fmt.aprintf("%s\x00%s", caller, callee)
+		dup := seen^[edge]
+		if !dup {
+			seen^[edge] = true
+			list := edges^[caller]
+			append(&list, callee)
+			edges^[caller] = list
+		}
+		delete(edge)
+	}
+	for p in 1 ..< len(c.keys) {
+		e := pkg_entry_load(c, p)
+		if e == nil {
+			continue
+		}
+		for &rec in e.records {
+			caller, caller_ok := pkg_materialize_name(c, rec.name)
+			if !caller_ok || caller == "" {
+				continue
+			}
+			if rec.alias_of != "" {
+				identity := rec.alias_of
+				if rec.alias_inst {
+					tmpl, is_tmpl := pkg_inst_template(identity)
+					if !is_tmpl {
+						continue
+					}
+					identity = tmpl
+				}
+				if name, ok := pkg_materialize_name(c, identity); ok && name != "" {
+					add(&edges, &seen, caller, name)
+				}
+				continue
+			}
+			fix_lists := [2][]Pkg_Call{rec.call_fixups, rec.proc_value_fixups}
+			for fixes in fix_lists {
+				for fix in fixes {
+					identity := fix.callee
+					if fix.inst {
+						tmpl, is_tmpl := pkg_inst_template(identity)
+						if !is_tmpl {
+							continue
+						}
+						identity = tmpl
+					}
+					if name, ok := pkg_materialize_name(c, identity); ok && name != "" {
+						add(&edges, &seen, caller, name)
+					}
+				}
+			}
+		}
+	}
+	return edges
+}
+
 // pkg_lookup_proc finds a procedure by name (first occurrence wins), without
 // requiring it to be reachable; pkg_resolve_proc adds the reachability check.
 @(private)

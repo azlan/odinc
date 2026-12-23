@@ -47489,6 +47489,11 @@ Ast_Reach :: struct {
 	prefetch_pool: ^Lazy_Prefetch_Pool,
 	prefetch_off:  bool,
 	prefetch_pops: int, // uncached lazy pops since the last batch attempt
+	// Stored call graph (caller name -> callee names) of pruned packages: a
+	// node's callees are marked reachable only when the node itself is, so the
+	// reach set matches what a full check walks instead of seeding every
+	// callee of every record as a root.
+	reach_edges:   map[string][dynamic]string,
 }
 
 @(private)
@@ -48331,7 +48336,7 @@ lazy_prefetch_adopt :: proc(r: ^Ast_Reach, ai: int, diags: ^diag.List) -> (handl
 }
 
 @(private)
-compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_validated: map[string]bool = nil, diags: ^diag.List = nil, extra_reach: []string = nil, full_entry_package: bool = false) -> []bool #no_bounds_check {
+compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_validated: map[string]bool = nil, diags: ^diag.List = nil, extra_reach: []string = nil, full_entry_package: bool = false, reach_edges: map[string][dynamic]string = nil) -> []bool #no_bounds_check {
 	n := len(file.procs)
 	// Heap-allocated: Ast_Reach is ~42 KB (bloom filters and the 512-entry
 	// head cache) and was the largest SSA frame in the compiler's own build.
@@ -48339,6 +48344,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 	defer free(r)
 	r.file = file
 	r.is_template = is_template
+	r.reach_edges = reach_edges
 	r.needed = make([]bool, n)
 	r.base_next = make([]int, n)
 	r.proc_next = make([]int, n)
@@ -48556,6 +48562,15 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 	for len(r.work) > 0 {
 		ai := r.work[len(r.work) - 1]
 		resize(&r.work, len(r.work) - 1)
+		if r.reach_edges != nil {
+			// The stored call graph's edges from this procedure: its callees
+			// are reachable exactly because it is.
+			if callees, has_e := r.reach_edges[file.procs[ai].name]; has_e {
+				for callee in callees {
+					ast_reach_mark_name(r, callee)
+				}
+			}
+		}
 		apd := &file.procs[ai]
 		if apd.is_foreign {
 			// A foreign procedure has no body to walk, but its parameter
@@ -49694,12 +49709,12 @@ append_global_init_targets :: proc(program: ^checked.Program, pending: ^[dynamic
 // procedure of the package being compiled is checked even when nothing
 // reaches it, matching the reference compiler. Imported packages stay
 // reachable-only. The driver passes it for every user build and check.
-check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false, extra_reach: []string = nil, full_entry_package: bool = false) -> (program: checked.Program, ok: bool) {
-	return check_impl(file, diags, reachable_only, show_timings, nil, skip_imported_bodies, validated_stdlib, checked_stdlib_out, interfaces, capture_insts, extra_reach, full_entry_package)
+check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false, extra_reach: []string = nil, full_entry_package: bool = false, reach_edges: map[string][dynamic]string = nil) -> (program: checked.Program, ok: bool) {
+	return check_impl(file, diags, reachable_only, show_timings, nil, skip_imported_bodies, validated_stdlib, checked_stdlib_out, interfaces, capture_insts, extra_reach, full_entry_package, reach_edges)
 }
 
-check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool, show_timings: bool, session: ^Session, capture_insts: bool = false, interfaces: ^Package_Interfaces = nil, extra_reach: []string = nil, full_entry_package: bool = false) -> (program: checked.Program, ok: bool) {
-	return check_impl(file, diags, reachable_only, show_timings, session, false, nil, nil, interfaces, capture_insts, extra_reach, full_entry_package)
+check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool, show_timings: bool, session: ^Session, capture_insts: bool = false, interfaces: ^Package_Interfaces = nil, extra_reach: []string = nil, full_entry_package: bool = false, reach_edges: map[string][dynamic]string = nil) -> (program: checked.Program, ok: bool) {
+	return check_impl(file, diags, reachable_only, show_timings, session, false, nil, nil, interfaces, capture_insts, extra_reach, full_entry_package, reach_edges)
 }
 
 // Contiguous run of file.procs entries that belong to one package. The merge
@@ -50358,7 +50373,7 @@ check_apd_body :: proc(c: ^Checker, apd: ^ast.Proc, pi: int) {
 	}
 }
 
-check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false, extra_reach: []string = nil, full_entry_package: bool = false) -> (program: checked.Program, ok: bool) #no_bounds_check {
+check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false, extra_reach: []string = nil, full_entry_package: bool = false, reach_edges: map[string][dynamic]string = nil) -> (program: checked.Program, ok: bool) #no_bounds_check {
 	saved_active_file := active_ast_file
 	active_ast_file = file
 	defer active_ast_file = saved_active_file
@@ -52134,7 +52149,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 			reach_extra = alias_reach[:]
 		}
-		ast_needed = compute_ast_reachable(file, is_template, validated_stdlib if skip_imported_bodies else nil, diags, reach_extra, full_entry_package)
+		ast_needed = compute_ast_reachable(file, is_template, validated_stdlib if skip_imported_bodies else nil, diags, reach_extra, full_entry_package, reach_edges)
 		delete(alias_reach)
 		// A nil result signals a deferred procedure body that failed to parse
 		// or lower (its diagnostics are already in `diags`). An empty package
@@ -53690,7 +53705,32 @@ types.add_alias(&program.types, cd.name, tid)
 		for &d in imported_decls {
 			for &inst in d.insts {
 				p := types.package_index_of_name(inst.template)
-				if p < 0 || !interfaces.skipped[p] {
+				if p < 0 {
+					continue
+				}
+				if !interfaces.skipped[p] {
+					// The template's package was parsed, so its specializations
+					// are checked from source - but the declaration payload may
+					// have materialized the same procedure under its serial name
+					// too. That name is process-local, so give the procedure the
+					// portable key the emission store records it by, or a replay
+					// cannot identify it. No group changes: the source groups are
+					// authoritative here.
+					pi_ns := find_proc(&program, inst.signature.name)
+					if pi_ns >= 0 {
+						if program.inst_keys == nil {
+							program.inst_keys = make(map[int]string)
+						}
+						if _, exists := program.inst_keys[pi_ns]; !exists {
+							program.inst_keys[pi_ns] = strings.clone(inst.key)
+						}
+						if program.inst_templates == nil {
+							program.inst_templates = make(map[int]string)
+						}
+						if _, exists := program.inst_templates[pi_ns]; !exists {
+							program.inst_templates[pi_ns] = strings.clone(inst.template)
+						}
+					}
 					continue
 				}
 				pi := find_proc(&program, inst.signature.name)

@@ -2132,3 +2132,35 @@ has the same 244 globals with the same names and sizes in a pruned and a full
 build (before, six names differed); the remaining 1026-byte layout difference
 is five unrelated `__pkg10$so_*` globals reachable only in the full build, a
 reachability gap of its own. Both binaries run with identical output.
+
+### Reach edges from records, and the misses that remain (twenty-first round)
+
+The record-based reach seeding was too wide. `pkg_emit_collect_reach` returned
+every callee of every stored record of every pruned package, and the checker
+seeded all of them as AST reachability roots - so a procedure was checked (and
+then demanded a replay record) because some record in some package called it,
+even when the calling procedure was never reachable in this program. The
+driver now builds the record call graph (`pkg_emit_collect_reach_edges`,
+caller name -> callee names) and sema follows an edge only when its caller is
+popped as reachable (`Ast_Reach.reach_edges` in the reach worklist), which is
+the same closure the emission-time expansion uses.
+
+This did not by itself remove the OLS retry. The remaining package-emission
+misses, with the marker already clear, are:
+
+- `__pkg3$delete_key$<serial>`: a specialization created by the pruned check
+  itself (`from_interface false`) that has no portable instantiation key
+  (`inst false`), so the store record - which is keyed by the portable key -
+  cannot be found. Declaring the payload's instantiation records for parsed
+  template packages (assigning the key to an already-materialized procedure by
+  its stored signature name, without touching procedure groups) did not match
+  it either: it is not named by any stored instantiation record.
+- `__pkg3$_cleanup_runtime`: no stored record exists for it (`by_name` has 187
+  records, none for this procedure).
+- `__pkg19$getenv`: a foreign stub with a zero-byte body; the miss line is
+  harmless (foreign stubs are exempt from the strict replay invariant).
+
+So the retry now needs the emission store to cover those procedures, or a
+proof that their callers cannot be reached - neither is a type-identity or
+ordering problem. The incomplete marker stays clear and the pruned/full
+differential stays byte-identical.

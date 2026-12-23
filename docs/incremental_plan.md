@@ -1155,3 +1155,17 @@ interface cache and the whole-program image removed: 596 ms (5 runs) - the
 retry is still paid, so there is no build-time win yet. Removing it needs the
 record/reach closure to be complete for those procedures (or a replay proof
 that their calls cannot happen).
+
+Status after the twenty-first round (2026-12-23): the record-based reach
+seeding now follows the stored call graph from procedures that are actually
+reachable instead of seeding every record callee as an AST root
+(`pkg_emit_collect_reach_edges` + `Ast_Reach.reach_edges`). The OLS retry is
+unchanged: the remaining package-emission misses are a specialization created
+by the pruned check without a portable instantiation key
+(`__pkg3$delete_key$<serial>`), a procedure with no stored record
+(`__pkg3$_cleanup_runtime`), and a foreign stub that is exempt
+(`__pkg19$getenv`). Median OLS build with a warm interface cache and the
+whole-program image removed: 591 ms (5 runs). The pruned attempt still cannot
+be isolated for a sha256 comparison or the OLS suite; the incomplete marker is
+no longer set, so what remains is emission-store coverage, not reachability
+over-approximation alone.
