@@ -11977,6 +11977,48 @@ else
 	fail=$((fail + 1))
 fi
 
+# Hoisted nested-declaration names are unique per file of a package merged
+# into one AST: every entry-package file is lowered as a main file, so without
+# a per-file lowering seed two files each declaring a local proc `f` share the
+# name `__odinc_nested_1_f` and one of them becomes an ambiguous group.
+DIR_NESTED="$DIR_MODE/nested_names"
+mkdir -p "$DIR_NESTED"
+cat > "$DIR_NESTED/a.odin" <<'EOF'
+package nested_names
+
+nested_a :: proc() -> int {
+	f :: proc() -> int { return 1 }
+	return f()
+}
+EOF
+cat > "$DIR_NESTED/b.odin" <<'EOF'
+package nested_names
+
+nested_b :: proc() -> int {
+	f :: proc() -> int { return 2 }
+	return f()
+}
+EOF
+cat > "$DIR_NESTED/main.odin" <<'EOF'
+package nested_names
+
+main :: proc() -> int {
+	if nested_a() != 1 { return 1 }
+	if nested_b() != 2 { return 2 }
+	return 0
+}
+EOF
+if odinc_bin build "$DIR_NESTED" -out:"$DIR_NESTED/direct_bin" >/dev/null 2>&1 \
+	&& run_bin "$DIR_NESTED/direct_bin" \
+	&& odinc_bin build "$DIR_NESTED" -backend:ssa -out:"$DIR_NESTED/ssa_bin" >/dev/null 2>&1 \
+	&& run_bin "$DIR_NESTED/ssa_bin"; then
+	echo "ok   nested_proc_name_cross_file"
+	pass=$((pass + 1))
+else
+	fail_echo "FAIL nested_proc_name_cross_file: cross-file nested procedures collided" >&2
+	fail=$((fail + 1))
+fi
+
 # -define:NAME=VALUE feeds #config: bool, integer and string values, in
 # constant position and in `when` conditions (file scope and procedure scope).
 # An undefined name keeps its default.
@@ -27778,9 +27820,9 @@ main :: proc() {
 }'
 
 # A `when` / `else when` / `else` chain stays exclusive when the parser
-# defers the conditions to sema: the plain `else` tag is the negation of the
-# previous branch, so a taken first branch must still deactivate it (one
-# declaration per name survives, the first active one).
+# defers the conditions to sema: every branch carries the chain's accumulated
+# condition (!C1 && !C2 && ...), so a taken first branch must still deactivate
+# it (one declaration per name survives, the first active one).
 build_and_run when_else_chain_first_match 0 'package main
 K :: 1
 when K == 1 {
@@ -27805,6 +27847,65 @@ when K == 1 {
 main :: proc() {
 	if size_of(S) != 1 { panic("S") }
 }'
+
+# The plain `else` of a deferred chain is tagged with the accumulated
+# exclusion of every earlier branch, not the negation of the previous one:
+# with the first branch taken, the poisoned declarations of both later
+# branches are never checked.
+WHEN_ELSE_CHAIN_EXCLUSIVE='package main
+K :: 1
+when K == 1 {
+	A_MARK :: 1
+} else when false {
+	B_POISON :: no_such_type_b
+} else {
+	C_POISON :: no_such_type_c
+}
+main :: proc() {
+	if A_MARK != 1 { panic("A") }
+}'
+build_and_run when_else_chain_exclusive 0 "$WHEN_ELSE_CHAIN_EXCLUSIVE"
+build_and_run_ssa when_else_chain_exclusive_ssa 0 "$WHEN_ELSE_CHAIN_EXCLUSIVE"
+
+# ... and a name declared only in that inactive else branch does not exist.
+expect_reject when_else_chain_inactive_name "undeclared identifier 'Q'" 'package main
+K :: 1
+when K == 1 {
+	A :: 1
+} else when false {
+} else {
+	Q :: 2
+}
+main :: proc() {
+	_ = A
+	_ = Q
+}'
+
+# Nested whens accumulate their enclosing branch condition: the inner
+# condition of a copy in an inactive outer branch must not select it.
+WHEN_NESTED_BRANCH_CONST_CTX='package main
+C :: false
+when C {
+	L :: 1
+	when L == 5 {
+		X :: 1
+	} else {
+		X :: 2
+	}
+} else {
+	L :: 4
+	when L != 9 {
+		X :: 3
+	} else {
+		X :: 4
+	}
+}
+main :: proc() {
+	if L != 4 { panic("L") }
+	if X != 3 { panic("X") }
+}'
+build_and_run when_nested_branch_const_ctx 0 "$WHEN_NESTED_BRANCH_CONST_CTX"
+build_and_run_ssa when_nested_branch_const_ctx_ssa 0 "$WHEN_NESTED_BRANCH_CONST_CTX"
 
 # min/max/clamp take a selector argument's enum type from a sibling argument.
 build_and_run min_max_clamp_selector_hint 0 'package main
