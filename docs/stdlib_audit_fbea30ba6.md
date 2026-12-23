@@ -94,3 +94,25 @@ ODINC_DIVERGE, remaining (documented, not fixed):
   `emit_binary_const_right` compared a big-endian local against an immediate
   by its byte-swapped memory image. All three suites now fail exactly like
   the oracle.
+
+## Checkpoint 2026-12-23
+
+Regression checkpoint after the backend/sema changes that landed since the
+audit (never types and diverging statements, proc-group validation, RBX
+preservation across ABI boundaries, 128-bit operand fixes, value-cache
+byte-range invalidation, locked-atomics cache invalidation). Same harness
+(`tools/official_chunks.sh`, merged-file method), odinc at
+`audit/stdlib-checkpoint` (main `f7df42ff`), oracle `fbea30ba6`. Every MATCH
+package above was rerun, plus the fixed/remaining priority suites
+(math/big, math/fixed, math/rand, compress, text/regex, runtime, os) - 63
+suites, chunked where long (compress 16).
+
+Result: all 63 suites match the oracle - identical stdout per chunk and
+identical run exit codes (`os` still fails the same tests on both sides;
+`math/big` is now fully oracle-identical, the documented
+`test_fix_powmod_aliasing` direct-backend failure no longer reproduces).
+No new divergence.
+Full e2e suite: green except the known/accepted failures: pre-existing
+`llvm.test_emit_llvm_scalar_corpus`, the load-flaky bst timing gate (213 ms in
+suite; best 102 ms of 5 standalone at load ~4) and 2 ir SSA tests that pass
+standalone (54/54).
