@@ -90,12 +90,36 @@ instead of the raw capacity.
 
 ## Results
 
-Sweep `0..49` after the merge fix: **50 clean, 0 diverged, 0 invalid**.
-Sweep `0..9` before it found the one divergence below.
+The finished generator (including `#soa` array-lane swizzle stores and
+`#soa_split` array lanes) swept over seeds `0..599` - 600 programs, jobs 2,
+each built and run by `-backend:direct`, `-backend:ssa` and the official
+compiler: **600 clean, 0 diverged, 0 invalid** (2026-12-23). All three
+compilers agree on stdout and exit code for every seed.
+
+Earlier sweeps of earlier revisions of the generator (the seed-to-program
+mapping is per revision and the tool was extended during the work):
+
+- Revision 1 (after the merge fix, before the swizzle/split-array ops):
+  seeds `0..49` **50 clean**; seeds `50..599` **550 clean, 0 diverged,
+  0 invalid**.
+- Revision 2 (adds the last two op families): sweep `0..599` found the two
+  bugs below - 32 diverging programs, all one root cause each - plus 68
+  INVALID programs. The INVALIDs were a generator artifact, not a compiler
+  finding: the swizzle store emitted `-100..100` untyped literals for `u8`
+  array lanes, which no compiler accepts. Fixed in the generator (per-type
+  literals).
 
 | seed | minimized shape | root cause | fix |
 |------|-----------------|------------|-----|
 | 2 | `for &e in h { e.n.q = 7 }` with `In :: struct { p: i32, q: i32, r: i32 }` and `V :: struct { n: In }`, `h: #soa[dynamic]V` | SSA's `for &v in #soa` write-back merge (`lower_soa_merge`) compares each leaf against the iteration snapshot with `bytes_differ`, which or-ed each chunk's xor word into the first chunk's `u64` accumulator using the narrow chunk's type. A 12-byte leaf is compared as `u64` + `u32`; a change only in the leaf's second word (high half of the first chunk) was truncated away, the merge concluded "unchanged", and the write was dropped. Writes to the first word, the tail chunk, or several fields at once masked it. | `src/ir/lower_soa.odin` `bytes_differ` now folds each chunk to `xor != 0` and ors the booleans; e2e twins `soa_for_ref_nested_middle_field` (direct) and `soa_for_ref_nested_middle_field_ssa` |
+| 13 | `V :: struct { #soa_split d: [2]i16 }; h[0].d[1] = 7` (also plain `[4]int` element lanes, `ep := &h[1]; ep.d[0] = 3`, runtime element index) | the direct backend addressed a constant lane of an `#soa` element array by indexing a gather temp of the whole (multi-leaf) field: `h[0].d` materialized every lane into a temp, `[1]` indexed that temp, and the store never reached the columns (SSA and the oracle were correct). Runtime lanes already had a column-selecting path (`soa_dynamic_lane_addr`); constant lanes did not. | `src/backend/x64/module_emit.odin` `emit_lvalue_addr` `.Index`: a `#soa` element location whose final value lies inside one leaf is addressed in that leaf's column (`emit_soa_single_leaf_addr`); e2e twins `soa_split_lane_store` (direct) and `soa_split_lane_store_ssa` |
 
-The direct backend was correct for this shape (and matched the oracle), the
-SSA backend was wrong: classified as "odinc wrong".
+Both were "odinc wrong": for the first shape the direct backend matched the
+oracle and SSA was wrong; for the second the direct backend was wrong and SSA
+matched the oracle. After both fixes every saved diverging program from the
+earlier sweeps (13, 14, 28, 172, 253, 261, 339, ...) agrees across the three
+compilers.
+
+The full `tests/run.sh` suite was green apart from the load-flaky bst timing
+gate (standalone best-of-5 `odinc check tests/src/bst.odin`: 0.12 s against
+the 150 ms gate).
