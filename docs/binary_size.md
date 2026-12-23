@@ -1,3 +1,26 @@
+## M8.241 (tentative) - direct backend: a dead-write drop must update the recorded start (correctness)
+
+The dead-write drop (M8.238 change 2) removes the previous instruction's
+bytes when the next one fully overwrites its register. The emitting helpers
+capture `start := len(e.code)` before the drop and reuse it afterwards for the
+dead-write and address-fold records. When the dropped instruction is longer
+than its replacement, that start is stale: it points past the end of the
+code. A following address fold (`lea rax, [rbp-disp]` + a load of `[rax]`
+into RAX) then resizes the code back to the stale start - and `resize` on a
+`[dynamic]u8` zero-*extends* when the target is larger, splicing zero bytes
+into the instruction stream. OLS hit it in `core:odin/parser`'s
+`is_token_field_prefix`: after `advance_token(p)` the fall-through ran into
+three zero bytes and a garbage instruction (SIGSEGV/SIGILL).
+
+`peep_dead_before` now returns the post-drop start and every call site uses
+it for the records it makes afterwards. Minimal repro: parsing
+`foo :: proc(#const scale: uint) ---` with `core:odin/parser`. Unit
+regression `test_dead_drop_keeps_recorded_starts_current`, e2e
+`hash_field_prefix_parse`. The OLS test suite now passes 1115/1115 under the
+direct backend. hello is byte-identical; bst 471,056 -> 462,864 B (the stale
+extensions and the jump-relaxation cascade they caused are gone) with
+identical output.
+
 ## M8.238 (tentative) - direct backend: shared type-info zero arrays, dead-write drops, 32-bit rip leas
 
 Round 7 on OLS. The round is based on b2dfb74c rather than main's tip: the

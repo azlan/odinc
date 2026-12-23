@@ -941,3 +941,22 @@ test_value_cache_block_scope :: proc(t: ^testing.T) {
 		0x4C, 0x8B, 0x4D, 0xE8,
 	})
 }
+
+@(test)
+test_dead_drop_keeps_recorded_starts_current :: proc(t: ^testing.T) {
+	e: Emitter
+	emitter_init(&e, 64)
+	defer emitter_destroy(&e)
+	e.peep.enabled = true
+
+	// A pure write of RAX (7 bytes) immediately followed by `lea rax, [rbp-8]`:
+	// the lea dead-drops the mov. The offsets recorded for the lea must use the
+	// post-drop start - a stale one points past the end of the code, and the
+	// following load's address fold then "truncates" to it by zero-extending,
+	// splicing garbage between the load's operands.
+	mov_r64_m64(&e, .RAX, .RBP, -256)
+	lea_r64_m64(&e, .RAX, .RBP, -8)
+	// [rax] folds to [rbp-8] and drops the lea.
+	mov_r64_m64(&e, .RAX, .RAX, 0)
+	expect_code(t, e.code[:], []u8{0x48, 0x8B, 0x45, 0xF8})
+}

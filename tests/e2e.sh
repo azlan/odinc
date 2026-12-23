@@ -30100,6 +30100,63 @@ main :: proc() {
 
 flush_e2e_jobs
 
+# Regression: a dead-write drop can remove bytes before the instruction that
+# follows it. The start offset recorded for that instruction must be the
+# post-drop one: with a stale start the address fold's resize() pointed past
+# the end of the code and zero-extended it, splicing garbage between a load's
+# operands. Executed through core:odin/parser, parsing a field list that starts
+# with a '#' prefix crashed the produced binary.
+hash_field_prefix_parse() {
+	local name="hash_field_prefix_parse"
+	if [[ -z "${ODIN_ROOT:-}" ]]; then
+		skip_case "$name" "ODIN_ROOT not set"
+		return
+	fi
+	cat > "$TMP/$name.odin" <<'EOF'
+package main
+
+import "core:odin/ast"
+import "core:odin/parser"
+
+main :: proc() -> int {
+	src := "package test\nfoo :: proc(#const scale: uint) ---\n"
+	p := parser.Parser {
+		err   = parser.default_error_handler,
+		warn  = parser.default_error_handler,
+		flags = {.Optional_Semicolons},
+	}
+	pkg := ast.Package {
+		fullpath = "test",
+		name     = "test",
+		kind     = .Normal,
+	}
+	file := ast.File {
+		fullpath = "test/main.odin",
+		src      = src,
+		pkg      = &pkg,
+	}
+	parser.parse_file(&p, &file)
+	return 0
+}
+EOF
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		fail_echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		fail_echo "FAIL $name: expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (field list starting with a '#' prefix parses)"
+	pass=$((pass + 1))
+}
+hash_field_prefix_parse
+
 # Final summary: a FAIL printed above must never be hidden behind a zero exit
 # status (regressions used to slip past "grep -c '^ok'" checks). Quarantined
 # known failures are counted separately and listed by name.
