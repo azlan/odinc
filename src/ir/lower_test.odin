@@ -8783,7 +8783,7 @@ fold :: #force_no_inline proc(m: map[int]int) -> (int, int, int) {
 }
 scale :: #force_no_inline proc(m: map[int]int) {
 	for _, &v in m {
-		v^ = v^ * 3
+		v = v * 3
 	}
 }
 count :: #force_no_inline proc(m: map[int]int) -> int {
