@@ -36948,6 +36948,9 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 				}
 			}
 			if !exempt {
+				if _, dbg := os.lookup_env("ODINC_DEBUG_SKIPPABLE", context.allocator); dbg {
+					fmt.eprintfln("incomplete: unresolved pruned name %q (call_cb %q)", e.name, call_cb)
+				}
 				c.interfaces.incomplete = true
 			}
 		}

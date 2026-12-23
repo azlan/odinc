@@ -702,6 +702,18 @@ rename_entry_main :: proc(entry: ^Entry) -> (renamed: string) {
 	return renamed
 }
 
+// prune_incomplete_retry_bypassed is the ODINC_DEBUG_PRUNE_NO_RETRY debug
+// knob: an incomplete interface normally forces a retry from source, because
+// the pruned checked program may diverge from a full check in ways emission
+// depends on (docs/export_data_design.md M8.199). For investigation only, this
+// lets the pruned attempt complete so tools/pruned_diff.sh can dump and diff
+// the program it produced. Never set it for a build you intend to ship.
+@(private)
+prune_incomplete_retry_bypassed :: proc() -> bool {
+	v, ok := os.lookup_env("ODINC_DEBUG_PRUNE_NO_RETRY", context.allocator)
+	return ok && v != "" && v != "0"
+}
+
 // check_file runs lexing, parsing, package loading, and semantic checking
 // without generating code or linking. When the interface cache prunes package
 // sources, a failed or incomplete interface falls back to one full re-check.
@@ -943,7 +955,7 @@ check_file_attempt :: proc(src_path: string, entry: ^Entry, ast_file: ^ast.File,
 		}
 		return .Failed
 	}
-	if has_skips && (iface_load.interfaces.abandoned || iface_load.interfaces.incomplete) {
+	if has_skips && (iface_load.interfaces.abandoned || (iface_load.interfaces.incomplete && !prune_incomplete_retry_bypassed())) {
 		if dbg, dbg_ok := os.lookup_env("ODINC_DEBUG_SKIPPABLE", context.allocator); dbg_ok && dbg != "" {
 			fmt.eprintfln("iface retry: abandoned=%v incomplete=%v", iface_load.interfaces.abandoned, iface_load.interfaces.incomplete)
 		}
@@ -1630,6 +1642,13 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		}
 		if has_skips {
 			interface_collect_pruned_names(&iface_load.interfaces, &loaded)
+			if v, dbg := os.lookup_env("ODINC_DEBUG_SKIPPABLE", context.allocator); dbg && v != "" {
+				for p, i in loaded.packages {
+					if p.skipped {
+						fmt.eprintfln("build iface skip pkg %d: %s", i, p.path)
+					}
+				}
+			}
 		}
 		if has_skips {
 			for i in 0 ..< len(iface_load.keys) {
@@ -1917,7 +1936,10 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 		}
 		return false
 	}
-	if has_skips && (iface_load.interfaces.abandoned || iface_load.interfaces.incomplete) {
+	if dump_path, dump_ok := os.lookup_env("ODINC_DEBUG_DUMP_PROGRAM", context.allocator); dump_ok && dump_path != "" {
+		dump_program(dump_path, &program)
+	}
+	if has_skips && (iface_load.interfaces.abandoned || (iface_load.interfaces.incomplete && !prune_incomplete_retry_bypassed())) {
 		if v, dbg := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator); dbg && v != "" && v != "0" {
 			fmt.eprintfln("build interface: abandoned=%v incomplete=%v, retrying", iface_load.interfaces.abandoned, iface_load.interfaces.incomplete)
 		}
