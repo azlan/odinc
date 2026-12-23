@@ -448,6 +448,57 @@ the fully replayed pruned binary byte-identical yet: the remaining divergence
 is in the checked program (procedure identities and type set), not in the
 store.
 
+The delta, classified (2026-12-23, `ceb8b908`, `tools/pruned_diff.sh <prog>
+--force --keep`; `ODINC_DEBUG_DUMP_PROGRAM_RAW=1` adds the raw per-entry dump
+and `ODINC_DEBUG_EMIT_DUMP` the placed set). bst and hello agree on every
+class - the same 5 procedures and the same 7 type entries - so the numbers
+below are bst, with hello's in parentheses where they add something.
+
+The attempt completes with the package emission store fully replayed and no
+strict-invariant abort, so every difference is in the checked program:
+
+| class | count | examples | verdict |
+| --- | --- | --- | --- |
+| a. same procedure, different identity label | 0 in a build (45 in a `check` dump of hello) | `__pkg23$syscall3$52` vs `i1\|s16:__pkg23$syscall3\|o0\|...` | not extra: every pair is signature-identical; only the label differs (a build registers the specialization under its final name, an interface import under its canonical instantiation key) |
+| b. present in full, absent in pruned | 5 (7 in the `check` dump) | `div_u32`, `div_u64`, `div_uint` (`core:math/bits` `div` group), `rune_count_in_slice`, `rune_count_in_string` (`core:unicode/utf16` `rune_count` group); the check dump also misses `mul_u64` and `decode_rune_in_string` | dead: none of the 5 is placed in either build (a check has no emission reach seeding, which is why it misses 2 more); they are group members materialized as a side effect of checking a body, which the pruned run does not check |
+| c. same procedure, different content | 1835 by content hash (67 equal), 0 by signature | - | the hash covers raw type IDs, which are renumbered whenever the type table differs (`proc_hash.odin` says it only compares within one program); every common label has an identical signature line (return, locals and results by canonical key). 1366 pruned entries are `from_interface` (no body at all, code from the replayed record); 536 are checked entries, including the foreign stubs and builtin wrappers, whose bodies come from the same AST and sema as the full run |
+
+Type table, same run:
+
+| | full | pruned |
+| --- | ---: | ---: |
+| type IDs | 1717 (hello 1697) | 1560 (hello 1543) |
+| distinct canonical keys | 1637 | 1555 |
+| keys only in full | 86 - 47 pointer, 17 proc, 13 array, 6 map, 2 bit_set, 1 struct; all anonymous structural types (origin -1) | - |
+| keys only in pruned | - | 4 - anonymous enums (origin `core:os`) |
+| duplicate extra copies | 80 (65 keys) | 5 (5 keys; 3 structs that full interns once) |
+| needed type-info keys | 152 | 152, identical set (90 with a different ID, max shift 993) |
+| placed procedures | 521 (hello 443) | 521 (443), identical names |
+| globals | 223 | 223, identical offset/size/reach (LC_ALL=C join; the default locale makes `join` equate `$stderr` and `$_stderr`) |
+
+Mechanism: pruning replaces a package's AST-driven check with payload
+materialization. A body check creates types (anonymous composites: the proc
+types of nested/generated procedures, pointer/array/map types of expressions)
+and materializes declarations it reaches (group members); an interface import
+creates only the records the payload carries, in payload order, and interns
+them again (`add_enum` always appends; a record can be materialized twice
+while its dependencies are incomplete - the 3 duplicated structs). It also
+registers specializations under canonical instantiation keys instead of the
+checker's generated names. So the pruned table is a differently ordered
+subset with a few import artifacts, and because type IDs are assigned in
+table order, every ID after the first difference shifts.
+
+Decision: inherent to interface-backed checking, not a payload bug a small
+fix closes. Byte identity would require the pruned checked program to
+reproduce the full one's type table (every body-created type, in check order)
+and its procedure order - that is, checking the bodies. The safety evidence is
+the part that is invariant: identical placed sets, identical needed
+type-info keys, identical signatures per common label, identical global
+layout, and identical run behavior (bst and hello print the same output; the
+53-suite differential agrees). The incomplete marker therefore stays
+load-bearing: a completed pruned attempt is behaviorally validated but not
+byte-identical, so it must not be trusted where byte identity is promised.
+
 The pruned program is deterministic: two map iterations leaked into
 its layout. Interface import staged type records in a map and then resolved
 them by iterating that map (`types.interface_import`), and the AST shells were
