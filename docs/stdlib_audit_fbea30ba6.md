@@ -116,3 +116,9 @@ Full e2e suite: green except the known/accepted failures: pre-existing
 `llvm.test_emit_llvm_scalar_corpus`, the load-flaky bst timing gate (213 ms in
 suite; best 102 ms of 5 standalone at load ~4) and 2 ir SSA tests that pass
 standalone (54/54).
+
+## Re-audit 2026-12-24
+
+After the ~240 commits following the checkpoint, 26 suites (this audit's MATCH set
+plus the previously diverging io, time and os) were rerun: all byte-identical to
+the oracle, no regressions. See `docs/stdlib_audit_2026-12-24.md`.
