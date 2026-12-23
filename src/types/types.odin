@@ -1970,6 +1970,37 @@ matrix_align_of :: proc(t: ^Table, elem: ID, rows: int, cols: int, row_major: bo
 	return a
 }
 
+// matrix_is_simdable mirrors the reference's lb_is_matrix_simdable for the
+// amd64 target: the element type decides (never complex, never f16 on amd64,
+// never a non-native endian type), the matrix must be 16-byte aligned and not
+// odd-by-odd, and a row-major matrix is excluded unless ignore_layout is set.
+// It picks the reference's SIMD matrix product, whose dot products reduce
+// pairwise instead of sequentially.
+matrix_is_simdable :: proc(t: ^Table, id: ID, ignore_layout: bool) -> bool {
+	base := strip_distinct(t, id)
+	info := info_of(t, base)
+	if is_complex(t, info.elem) {
+		return false
+	}
+	if info_of(t, info.elem).endian == 2 {
+		// Non-native (big) endianness on the little-endian target.
+		return false
+	}
+	if kind_of(t, info.elem) == .F16 {
+		return false
+	}
+	if align_of(t, id) < 16 {
+		return false
+	}
+	if (info.mat_rows & 1) == 1 && (info.mat_cols & 1) == 1 {
+		return false
+	}
+	if info.mat_row_major && !ignore_layout {
+		return false
+	}
+	return true
+}
+
 add_matrix :: proc(t: ^Table, elem: ID, rows: int, cols: int, row_major: bool) -> ID {
 	if t.matrix_ids == nil {
 		t.matrix_ids = make(map[string]ID)

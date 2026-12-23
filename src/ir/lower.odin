@@ -8018,6 +8018,17 @@ lower_matrix_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, lty, rty, oty: t
 			return INVALID_VALUE
 		}
 		buf := alloca(&l.b, oty)
+		// The reference's SIMD matrix product reduces each dot product
+		// pairwise instead of left to right; match it for the float element
+		// kinds it applies to (f16 and complex are never SIMD-able on amd64).
+		use_pairwise := false
+		if !is_cplx64 && !is_c32 && types.is_float(l.tt, elem) {
+			simd_operand: types.ID = lty
+			if !left_mat { simd_operand = rty }
+			use_pairwise = types.matrix_is_simdable(l.tt, simd_operand, left_mat && right_mat)
+		}
+		prods := make([]Value_ID, inner)
+		defer delete(prods)
 		for r in 0 ..< rows {
 			for c in 0 ..< cols {
 				ooff := 0
@@ -8055,6 +8066,10 @@ lower_matrix_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, lty, rty, oty: t
 					if l.failed {
 						return INVALID_VALUE
 					}
+					if use_pairwise {
+						prods[k] = prod
+						continue
+					}
 					if is_c32 {
 						// complex32 accumulation is prod + acc: the product is
 						// the first addend, which decides the NaN payload
@@ -8066,6 +8081,27 @@ lower_matrix_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, lty, rty, oty: t
 					if l.failed {
 						return INVALID_VALUE
 					}
+				}
+				if use_pairwise {
+					// Pairwise tree, mirroring
+					// llvm_vector_mul_pairwise_reduce_add: t[j] = t[2j] +
+					// t[2j+1], an odd tail moves down, until one value is
+					// left.
+					kk := inner
+					for kk > 1 {
+						half := kk / 2
+						for jj in 0 ..< half {
+							prods[jj] = matrix_element_op(l, .Add, elem, prods[2 * jj], prods[2 * jj + 1])
+							if l.failed {
+								return INVALID_VALUE
+							}
+						}
+						if kk % 2 == 1 {
+							prods[half] = prods[kk - 1]
+						}
+						kk = (kk + 1) / 2
+					}
+					acc = prods[0] if inner > 0 else acc
 				}
 				if is_cplx64 {
 					acc = complex_pack(l, elem, acc_re, acc_im)

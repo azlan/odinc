@@ -12044,6 +12044,19 @@ emit_matrix_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			c32_prod = alloc_temp(p, 4)
 			c32_acc = alloc_temp(p, 4)
 		}
+		// The reference's SIMD matrix product reduces each dot product
+		// pairwise instead of left to right; match it for the float element
+		// kinds it applies to (f16 and complex are never SIMD-able on amd64).
+		use_pairwise := false
+		pair_t := 0
+		if is_float_elem && ek != .F16 {
+			simd_operand: types.ID = expr.left.type
+			if lk != .Matrix { simd_operand = expr.right.type }
+			if types.matrix_is_simdable(tt, simd_operand, lk == .Matrix && rk == .Matrix) {
+				use_pairwise = true
+				pair_t = alloc_temp(p, inner_k * part_size)
+			}
+		}
 		for r in 0 ..< rows_r {
 			for c in 0 ..< cols_r {
 				ooff := mat_storage_off(oinfo, elem_size, r, c) if lk == .Matrix && rk == .Matrix else (i32(r * elem_size) if lk == .Matrix else i32(c * elem_size))
@@ -12064,9 +12077,15 @@ emit_matrix_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 						emit_load_complex_part(e, is_f64, .XMM0, .R8, aoff)
 						emit_load_complex_part(e, is_f64, .XMM1, .R9, boff)
 						if is_f64 { mulsd_xmm_xmm(e, .XMM0, .XMM1) } else { mulss_xmm_xmm(e, .XMM0, .XMM1) }
-						emit_load_complex_part(e, is_f64, .XMM1, .R10, ooff)
-						if is_f64 { addsd_xmm_xmm(e, .XMM0, .XMM1) } else { addss_xmm_xmm(e, .XMM0, .XMM1) }
-						emit_store_complex_part(e, is_f64, .R10, ooff, .XMM0)
+						if use_pairwise {
+							// Keep the k-th product for the pairwise
+							// reduction below.
+							emit_store_complex_part(e, is_f64, .RBP, -i32(pair_t) + i32(k * part_size), .XMM0)
+						} else {
+							emit_load_complex_part(e, is_f64, .XMM1, .R10, ooff)
+							if is_f64 { addsd_xmm_xmm(e, .XMM0, .XMM1) } else { addss_xmm_xmm(e, .XMM0, .XMM1) }
+							emit_store_complex_part(e, is_f64, .R10, ooff, .XMM0)
+						}
 					} else if is_c32_elem {
 						// prod = a*b as scalar complex32 (per-step f16
 						// narrowing), then acc += prod as scalar complex32
@@ -12147,6 +12166,28 @@ emit_matrix_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 						emit_normalize_rax(e, ek)
 						simd_lane_store(e, elem_size, .R10, ooff, .RAX)
 					}
+				}
+				if use_pairwise {
+					// The reference's SIMD dot product reduces pairwise
+					// (`llvm_vector_mul_pairwise_reduce_add`), not left to
+					// right: ((p0+p1) + (p2+p3)) for inner length 4.
+					kk := inner_k
+					for kk > 1 {
+						half := kk / 2
+						for jj in 0 ..< half {
+							emit_load_complex_part(e, is_f64, .XMM0, .RBP, -i32(pair_t) + i32((2 * jj) * part_size))
+							emit_load_complex_part(e, is_f64, .XMM1, .RBP, -i32(pair_t) + i32((2 * jj + 1) * part_size))
+							if is_f64 { addsd_xmm_xmm(e, .XMM0, .XMM1) } else { addss_xmm_xmm(e, .XMM0, .XMM1) }
+							emit_store_complex_part(e, is_f64, .RBP, -i32(pair_t) + i32(jj * part_size), .XMM0)
+						}
+						if kk % 2 == 1 {
+							emit_load_complex_part(e, is_f64, .XMM0, .RBP, -i32(pair_t) + i32((kk - 1) * part_size))
+							emit_store_complex_part(e, is_f64, .RBP, -i32(pair_t) + i32(half * part_size), .XMM0)
+						}
+						kk = (kk + 1) / 2
+					}
+					emit_load_complex_part(e, is_f64, .XMM0, .RBP, -i32(pair_t))
+					emit_store_complex_part(e, is_f64, .R10, ooff, .XMM0)
 				}
 			}
 		}
