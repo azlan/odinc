@@ -3426,3 +3426,90 @@ main :: proc() { f(3) }`,
 		source.file_destroy(&file)
 	}
 }
+
+@(test)
+test_parent_statics_deterministic_order :: proc(t: ^testing.T) {
+	// The static locals a nested procedure inherits from its parent are
+	// appended to its locals in this order, and the frame layout depends on
+	// it: map iteration order here once made identical builds differ by one
+	// stack slot (core:math gamma_f64 / is_neg_int).
+	saved_list := parent_statics_list
+	saved_reg := parent_statics_registry
+	parent_statics_list = nil
+	parent_statics_registry = nil
+	defer {
+		delete(parent_statics_list)
+		for _, inner in parent_statics_registry {
+			delete(inner)
+		}
+		delete(parent_statics_registry)
+		parent_statics_list = saved_list
+		parent_statics_registry = saved_reg
+	}
+
+	pk := "__pkg1$gamma_f64"
+	other := "__pkg2$gamma_f64"
+	// Deliberately not alphabetical; `q` is declared twice (a later scope
+	// shadows the earlier one for a nested proc below it) and `foreign`
+	// belongs to another package's procedure.
+	append(&parent_statics_list, Static_Entry{parent = pk, name = "zeta", gi = 1, pos = 10})
+	append(&parent_statics_list, Static_Entry{parent = pk, name = "alpha", gi = 2, pos = 20})
+	append(&parent_statics_list, Static_Entry{parent = pk, name = "q", gi = 3, pos = 30})
+	append(&parent_statics_list, Static_Entry{parent = other, name = "foreign", gi = 4, pos = 15})
+	append(&parent_statics_list, Static_Entry{parent = pk, name = "q", gi = 5, pos = 40})
+
+	got := select_parent_statics(pk, 35)
+	defer delete(got)
+	testing.expect_value(t, len(got), 3)
+	testing.expect_value(t, got[0].name, "zeta")
+	testing.expect_value(t, got[1].name, "alpha")
+	testing.expect_value(t, got[2].name, "q")
+	// The latest declaration at or before the nested proc, not the later one.
+	testing.expect_value(t, got[2].gi, 3)
+
+	// A forward reference (before every declaration) keeps the earliest
+	// declaration of each name, still in declaration order.
+	got2 := select_parent_statics(pk, 0)
+	defer delete(got2)
+	testing.expect_value(t, len(got2), 3)
+	testing.expect_value(t, got2[0].name, "zeta")
+	testing.expect_value(t, got2[1].name, "alpha")
+	testing.expect_value(t, got2[2].gi, 3)
+
+	// No list entries for the key: the registry fallback is name-sorted.
+	clear(&parent_statics_list)
+	parent_statics_registry = make(map[string]map[string]int)
+	inner := make(map[string]int)
+	inner["omega"] = 10
+	inner["beta"] = 11
+	inner["delta"] = 12
+	parent_statics_registry[pk] = inner
+	got3 := select_parent_statics(pk, 0)
+	defer delete(got3)
+	testing.expect_value(t, len(got3), 3)
+	testing.expect_value(t, got3[0].name, "beta")
+	testing.expect_value(t, got3[1].name, "delta")
+	testing.expect_value(t, got3[2].name, "omega")
+}
+
+@(test)
+test_parent_key_deterministic :: proc(t: ^testing.T) {
+	reg := make(map[string]map[string]int)
+	defer {
+		for _, inner in reg {
+			delete(inner)
+		}
+		delete(reg)
+	}
+	for k in ([]string{"__pkg2$gamma_f64", "__pkg1$gamma_f64", "__pkg1$gamma_f64$7", "other"}) {
+		reg[k] = make(map[string]int)
+	}
+	// An exact match wins.
+	testing.expect_value(t, find_parent_key(reg, "__pkg1$gamma_f64", "__pkg1$x"), "__pkg1$gamma_f64")
+	// The nested procedure's own package is preferred over map order.
+	testing.expect_value(t, find_parent_key(reg, "gamma_f64", "__pkg1$__odinc_nested_1_is_neg_int"), "__pkg1$gamma_f64")
+	// No package hint: the lexicographically smallest match.
+	testing.expect_value(t, find_parent_key(reg, "gamma_f64", "x"), "__pkg1$gamma_f64")
+	// The suffix must sit on a '$' boundary.
+	testing.expect_value(t, find_parent_key(reg, "amma_f64", "__pkg1$x"), "")
+}

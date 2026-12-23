@@ -15320,20 +15320,13 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		scopes_declare(&c.scopes, "context", c.procedure.context_local)
 	}
 	if decl.parent_proc_name != "" && parent_statics_registry != nil {
-		parent_key := ""
-		for kk in parent_statics_registry {
-			if kk == decl.parent_proc_name {
-				parent_key = kk
-				break
-			}
-			if len(kk) > len(decl.parent_proc_name) && kk[len(kk) - len(decl.parent_proc_name) - 1:] == fmt.aprintf("$%s", decl.parent_proc_name) {
-				parent_key = kk
-				break
-			}
-		}
+		parent_key := find_parent_key(parent_statics_registry, decl.parent_proc_name, c.procedure.name)
 		if parent_key != "" {
 			src_ps := select_parent_statics(parent_key, decl.pos)
-			for vname_ps, gi_ps in src_ps {
+			defer delete(src_ps)
+			for pair in src_ps {
+				vname_ps := pair.name
+				gi_ps := pair.gi
 				idx_ps := len(c.procedure.locals)
 				append_fast(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = decl.pos, is_static = true})
 				scopes_declare(&c.scopes, vname_ps, idx_ps)
@@ -26038,11 +26031,23 @@ reset_cross_check_state :: proc() {
 	reset_enum_info_cache()
 }
 
+Static_Pair :: struct {
+	name: string,
+	gi:   int,
+}
+
 // Choose the @static/thread_local globals visible to a nested proc declared
 // at nested_pos: the latest declaration of each name at or before it
 // (sequential scoping), falling back to the earliest for forward references.
-select_parent_statics :: proc(parent_key: string, nested_pos: int) -> map[string]int {
-	result := make(map[string]int)
+// The result is ordered deterministically - parent declaration order first,
+// then names only the registry knows, sorted by name - because the callers
+// append these entries as locals of the nested procedure and the order decides
+// the frame layout. Iterating a map here made identical builds differ by one
+// stack slot (core:math _cos_poly_f64 / gamma_f64's nested is_neg_int).
+select_parent_statics :: proc(parent_key: string, nested_pos: int) -> [dynamic]Static_Pair {
+	result: [dynamic]Static_Pair
+	index_of := make(map[string]int)
+	defer delete(index_of)
 	{
 		best_pos := make(map[string]int)
 		defer delete(best_pos)
@@ -26055,7 +26060,12 @@ select_parent_statics :: proc(parent_key: string, nested_pos: int) -> map[string
 			if e.pos <= nested_pos {
 				if cur, exists := best_pos[e.name]; !exists || e.pos > cur {
 					best_pos[e.name] = e.pos
-					result[e.name] = e.gi
+					if i, ok := index_of[e.name]; ok {
+						result[i].gi = e.gi
+					} else {
+						index_of[e.name] = len(result)
+						append(&result, Static_Pair{name = e.name, gi = e.gi})
+					}
 				}
 			}
 		}
@@ -26064,8 +26074,9 @@ select_parent_statics :: proc(parent_key: string, nested_pos: int) -> map[string
 				if e.parent != parent_key {
 					continue
 				}
-				if _, exists := result[e.name]; !exists {
-					result[e.name] = e.gi
+				if _, exists := index_of[e.name]; !exists {
+					index_of[e.name] = len(result)
+					append(&result, Static_Pair{name = e.name, gi = e.gi})
 				}
 			}
 			return result
@@ -26073,12 +26084,55 @@ select_parent_statics :: proc(parent_key: string, nested_pos: int) -> map[string
 	}
 	if parent_statics_registry != nil {
 		if reg, ok := parent_statics_registry[parent_key]; ok {
-			for k, v in reg {
-				result[k] = v
+			names: [dynamic]string
+			defer delete(names)
+			for k in reg {
+				append(&names, k)
+			}
+			slice.sort(names[:])
+			for k in names {
+				if _, exists := index_of[k]; !exists {
+					index_of[k] = len(result)
+					append(&result, Static_Pair{name = k, gi = reg[k]})
+				}
 			}
 		}
 	}
 	return result
+}
+
+// find_parent_key resolves the parent_statics_registry key of a nested
+// procedure: an exact name match wins; otherwise the first key ending in
+// "$<parent_name>", preferring the key of the nested procedure's own package
+// and then the lexicographically smallest. Map iteration order must never
+// decide which parent's statics a nested body sees.
+@(private)
+find_parent_key :: proc(reg: map[string]map[string]int, parent_name, nested_name: string) -> string {
+	for kk in reg {
+		if kk == parent_name {
+			return kk
+		}
+	}
+	pkg := ""
+	if i := strings.index_byte(nested_name, '$'); i >= 0 {
+		pkg = nested_name[:i + 1]
+	}
+	best := ""
+	best_same := false
+	for kk in reg {
+		if len(kk) <= len(parent_name) {
+			continue
+		}
+		if kk[len(kk) - len(parent_name) - 1] != '$' || kk[len(kk) - len(parent_name):] != parent_name {
+			continue
+		}
+		same := pkg != "" && strings.has_prefix(kk, pkg)
+		if best == "" || (same && !best_same) || (same == best_same && kk < best) {
+			best = kk
+			best_same = same
+		}
+	}
+	return best
 }
 
 @(private)
@@ -49861,23 +49915,13 @@ check_apd_body :: proc(c: ^Checker, apd: ^ast.Proc, pi: int) {
 		scopes_declare(&c.scopes, "context", c.procedure.context_local)
 	}
 	if apd.parent_proc_name != "" && parent_statics_registry != nil {
-		parent_key := ""
-		// Build the "$name" needle once instead of once per registry entry.
-		parent_needle := fmt.aprintf("$%s", apd.parent_proc_name)
-		defer delete(parent_needle)
-		for kk in parent_statics_registry {
-			if kk == apd.parent_proc_name {
-				parent_key = kk
-				break
-			}
-			if len(kk) > len(apd.parent_proc_name) && kk[len(kk) - len(apd.parent_proc_name) - 1:] == parent_needle {
-				parent_key = kk
-				break
-			}
-		}
-	if parent_key != "" {
+		parent_key := find_parent_key(parent_statics_registry, apd.parent_proc_name, c.procedure.name)
+		if parent_key != "" {
 			src_ps2 := select_parent_statics(parent_key, apd.pos)
-			for vname_ps, gi_ps in src_ps2 {
+			defer delete(src_ps2)
+			for pair in src_ps2 {
+				vname_ps := pair.name
+				gi_ps := pair.gi
 				idx_ps := len(c.procedure.locals)
 				append_fast(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = apd.pos, is_static = true})
 				scopes_declare(&c.scopes, vname_ps, idx_ps)
@@ -54234,20 +54278,13 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 			scopes_declare(&c.scopes, "context", c.procedure.context_local)
 		}
 	if apd.parent_proc_name != "" && parent_statics_registry != nil {
-		parent_key := ""
-		for kk in parent_statics_registry {
-			if kk == apd.parent_proc_name {
-				parent_key = kk
-				break
-			}
-			if len(kk) > len(apd.parent_proc_name) && kk[len(kk) - len(apd.parent_proc_name) - 1:] == fmt.aprintf("$%s", apd.parent_proc_name) {
-				parent_key = kk
-				break
-			}
-		}
+		parent_key := find_parent_key(parent_statics_registry, apd.parent_proc_name, c.procedure.name)
 		if parent_key != "" {
 			src_ps := select_parent_statics(parent_key, apd.pos)
-			for vname_ps, gi_ps in src_ps {
+			defer delete(src_ps)
+			for pair in src_ps {
+				vname_ps := pair.name
+				gi_ps := pair.gi
 				idx_ps := len(c.procedure.locals)
 				append_fast(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = apd.pos, is_static = true})
 				scopes_declare(&c.scopes, vname_ps, idx_ps)
