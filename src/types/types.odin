@@ -362,6 +362,11 @@ Table :: struct {
 	// Name of the main package, printed as the qualifier of its types in
 	// canonical type names. Display only: not part of any type identity.
 	package_name: string,
+	// Set on a table copy that must not write shared state (an emission
+	// shard, see backend/x64/parallel_emit.odin): type interning then skips
+	// its map writes, so the shared maps stay untouched. Such a copy also
+	// owns a private infos array.
+	frozen: bool,
 }
 
 // One evaluated expression in type position. `has_int` distinguishes a
@@ -1346,7 +1351,9 @@ add_array :: proc(t: ^Table, elem: ID, length: int) -> ID {
 		owns_name = true,
 	})
 	id := ID(len(t.infos) - 1)
-	t.array_ids[akey] = id
+	if !t.frozen {
+		t.array_ids[akey] = id
+	}
 	return id
 }
 
@@ -1919,7 +1926,9 @@ add_simd :: proc(t: ^Table, elem: ID, lanes: int) -> ID {
 		owns_name = true,
 	})
 	id := ID(len(t.infos) - 1)
-	t.simd_ids[skey] = id
+	if !t.frozen {
+		t.simd_ids[skey] = id
+	}
 	return id
 }
 

@@ -31,6 +31,7 @@ package x64
 
 import "core:fmt"
 import "core:os"
+import "core:strings"
 import "core:time"
 import "base:runtime"
 import "../../checked"
@@ -104,6 +105,16 @@ shard_dyn :: proc($T: typeid, capacity: int) -> [dynamic]T {
 	return make([dynamic]T, 0, capacity, runtime.heap_allocator())
 }
 
+// shard_infos copies a type table's info array for a shard. Entries are
+// copied shallowly: their owned names stay with the original table, so only
+// the array itself is ever freed.
+@(private)
+shard_infos :: proc(src: []types.Info) -> [dynamic]types.Info {
+	dst := make([dynamic]types.Info, len(src), runtime.heap_allocator())
+	copy(dst[:], src)
+	return dst
+}
+
 @(private)
 shard_map_id_int :: proc(src: map[types.ID]int) -> map[types.ID]int {
 	dst := make(map[types.ID]int, len(src), runtime.heap_allocator())
@@ -129,6 +140,12 @@ shard_init :: proc(s: ^Emit_Shard, m: ^Module_Builder) {
 	s.prog.types.name_index = nil
 	s.prog.types.nominal_cache = nil
 	s.prog.types.nominal_valid = false
+	// Emission may intern a type (a synthesized array or vector type). A
+	// shard cannot create one in the shared table, so its table copy owns a
+	// private infos array and is frozen: the interning appends land here and
+	// the procedure is rejected at the length check below.
+	s.prog.types.infos = shard_infos(m.program.types.infos[:])
+	s.prog.types.frozen = true
 
 	s.m = Module_Builder{
 		program          = &s.prog,
@@ -204,6 +221,7 @@ shard_destroy :: proc(s: ^Emit_Shard) {
 	delete(s.state.requests)
 	delete(s.procs)
 	delete(s.offsets)
+	delete(s.m.program.types.infos)
 }
 
 // shard_restore_main points every helper offset and seeded map of the shard
@@ -275,6 +293,18 @@ shard_accept :: proc(s: ^Emit_Shard, m: ^Module_Builder) -> bool {
 	if s.state.reject || covered != len(sm.rodata) || len(sm.data) != 0 {
 		return false
 	}
+	// A type interned during the emission is a shared-table write the shard
+	// cannot replay: the private copy grew, so fall back.
+	if len(sm.program.types.infos) != len(m.program.types.infos) {
+		return false
+	}
+	// The module-level error flags are the serial path's too: a shard that
+	// hit an unencodable asm operand (it already reported it to stderr) or an
+	// unplaced reference must not be merged as if it had emitted fine - the
+	// serial re-emission sets the flag on the module and fails the build.
+	if sm.asm_error || sm.unplaced_ref {
+		return false
+	}
 	if sm.hash_bytes_off != m.hash_bytes_off || sm.eq_bytes_off != m.eq_bytes_off ||
 	   sm.hash_cstr_off != m.hash_cstr_off || sm.eq_cstr_off != m.eq_cstr_off ||
 	   sm.hash_cstr16_off != m.hash_cstr16_off || sm.eq_cstr16_off != m.eq_cstr16_off ||
@@ -307,9 +337,20 @@ par_emit_range :: proc(user: rawptr, worker: int, lo: int, hi: int) {
 		s.m.e.arena_top = 0
 		s.m.e.arena_pins = {}
 		s.m.e.dbg_count = false
+		infos0 := len(s.prog.types.infos)
 		pstart, pend := emit_one_proc(&s.m, s.offsets, i)
+		if len(s.prog.types.infos) != infos0 {
+			fmt.eprintfln("[shard] proc %s grew the type table %d -> %d (main %d)", m.program.procs[i].name, infos0, len(s.prog.types.infos), len(m.program.types.infos))
+		}
 		lens1 := emit_lens(&s.m)
 		if shard_accept(s, m) {
+			// Symbol names were built in this worker's arena, which is gone
+			// once the worker returns: the accepted record must own copies.
+			for &r in s.m.relocations[lens0.relocations:lens1.relocations] {
+				if len(r.symbol) > 0 {
+					r.symbol = strings.clone(r.symbol, runtime.heap_allocator())
+				}
+			}
 			append(&s.procs, Shard_Proc{text = {pstart, pend}, before = lens0, after = lens1, req = {req0, len(s.state.requests)}})
 			job.results[i] = Shard_Result{shard = worker, slot = len(s.procs) - 1}
 		} else {
