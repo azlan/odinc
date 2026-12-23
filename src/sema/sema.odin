@@ -31516,13 +31516,36 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 						diag.add(c.diags, e.pos, "Mismatched types in binary matrix expression, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 						return nil
 					}
-					// scalar multiplication (square matrices only)
+					// scalar multiplication (square matrices only): the scalar
+					// converts to the diagonal matrix, so the product runs on
+					// the matrix-matrix path like the reference (off-diagonal
+					// Inf*0 is a NaN, and the dot-product order is the matrix
+					// one).
 					mat_id_sm: types.ID = types.INVALID
 					scalar_sm: ^checked.Expr = nil
 					if lk_m == .Matrix { mat_id_sm = lb_m; scalar_sm = right } else { mat_id_sm = rb_m; scalar_sm = left }
 					minfo_sm := types.info_of(&c.program.types, mat_id_sm)
 					if minfo_sm.mat_rows == minfo_sm.mat_cols && mat_elem_ok(c, scalar_sm, minfo_sm.elem) {
-						if !coerce_expr(c, scalar_sm, minfo_sm.elem) {
+						if !const_numeric_operand(c, scalar_sm) {
+							// A typed scalar operand stays a matrix-scalar
+							// operation (the reference's elementwise path,
+							// e.g. a complex32 scalar times a complex32
+							// matrix).
+							if !coerce_expr(c, scalar_sm, minfo_sm.elem) {
+								diag.add(c.diags, e.pos, "matrix scalar operand has type %s, expected %s", type_name(&c.program.types, scalar_sm.type), type_name(&c.program.types, minfo_sm.elem))
+								return nil
+							}
+							mout := new_expr(c)
+							mout.kind = .Binary
+							mout.pos = e.pos
+							mout.binary_op = .Mul
+							mout.left = left
+							mout.right = right
+							mout.type = left.type if lk_m == .Matrix else right.type
+							return mout
+						}
+						cp_sm := clone_expr(c, scalar_sm)
+						if !coerce_expr(c, cp_sm, mat_id_sm) {
 							diag.add(c.diags, e.pos, "matrix scalar operand has type %s, expected %s", type_name(&c.program.types, scalar_sm.type), type_name(&c.program.types, minfo_sm.elem))
 							return nil
 						}
@@ -31530,8 +31553,13 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 						mout.kind = .Binary
 						mout.pos = e.pos
 						mout.binary_op = .Mul
-						mout.left = left
-						mout.right = right
+						if lk_m == .Matrix {
+							mout.left = left
+							mout.right = cp_sm
+						} else {
+							mout.left = cp_sm
+							mout.right = right
+						}
 						mout.type = left.type if lk_m == .Matrix else right.type
 						return mout
 					}
@@ -44846,7 +44874,15 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 			if types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type)) == .Matrix {
 				minfo_cp := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type))
 				if minfo_cp.mat_rows == minfo_cp.mat_cols && (rhs.kind == .Int_Literal || rhs.kind == .Float_Literal || rhs.type == minfo_cp.elem) {
-					coerce_expr(c, rhs, minfo_cp.elem)
+					// A scalar compound operand converts to the diagonal
+					// matrix like the binary form (`m += 2` is `m + M(2)`,
+					// not a full broadcast), so the off-diagonal zeros keep
+					// the reference's product/add behavior.
+					if (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul) && rhs.type != lhs.type && const_numeric_operand(c, rhs) {
+						coerce_expr(c, rhs, lhs.type)
+					} else {
+						coerce_expr(c, rhs, minfo_cp.elem)
+					}
 				}
 			}
 			is_arithmetic_op := stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo
