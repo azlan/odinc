@@ -71,6 +71,37 @@ Enabling it there requires recording per-procedure inline dependencies in the
 session and widening the recheck set transitively (and falling back to a full
 rebuild when an inliner is a generic instantiation).
 
+This applies to every cache-enabled build, not only to resumed sessions: the
+driver always calls `check_with_session` when the disk cache is on
+(`cache_on` in `compile_and_link`), so even a cold build with an EMPTY cache
+directory skips the pass. A cache-enabled build and an `ODINC_NO_CACHE=1`
+build of the same source therefore differ by inlining alone. Each
+configuration is deterministic, but they are not byte-identical:
+
+| program | `ODINC_NO_CACHE=1` | cache enabled (empty dir) |
+|---|---|---|
+| `hello` | `d9ecaaba...` 421776 bytes, text 0x56000 | `51b1b154...` 417680 bytes, text 0x55000 |
+| `bst.odin -no-bounds-check` | `1413ac0e...` 438288 bytes, text 0x5a000 | `359bf87a...` 430096 bytes, text 0x58000 |
+| OLS (`build src/ -collection:src=src -no-bounds-check`) | `aafed9c0...` 5.3 MB, text 0x503000 | `8a294060...` 5.1 MB, text 0x4c5000 |
+
+(The OLS hashes were taken with `-define:VERSION=audittest`; sizes and text
+segment sizes are what matter.) Plain `bst.odin` without `-no-bounds-check`
+comes out identical in both configurations, because the inliner then finds
+nothing to do - whether the binaries differ depends on the program having
+inlinable calls at all.
+
+Ablating the individual `ODINC_CACHE` features changes nothing (all,
+all,-iface, all,-build_iface, all,-emit_replay, all,-pkg_emit,
+all,-session_persist, all,-link_cache and none all produce the cached
+binary); only `ODINC_NO_CACHE=1` (or `-no-cache`) selects the non-session
+check. This is a miss-path configuration difference, not a cache bug: the
+cache-hit invariant (a hit never changes output) holds - a second build into
+the same cache directory reproduces the miss binary exactly, on OLS as well.
+Removing the skip on the session path makes the cached build byte-identical
+to the no-cache build (verified on hello and OLS), which pins the whole
+difference to this pass. `-show-timings` prints `inline pass skipped
+(session)` when it happens.
+
 ## Measurements
 
 Instruction counts from `perf stat` on this machine (load-independent; wall

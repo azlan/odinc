@@ -53760,9 +53760,15 @@ types.add_alias(&program.types, cd.name, tid)
 	// Checked-tree inlining. Session checks are skipped: the incremental
 	// recheck replays a single procedure body, and a caller that inlined an
 	// edited callee would keep a stale copy, so inlining waits until inline
-	// dependencies are tracked by the session.
+	// dependencies are tracked by the session. Every cache-enabled build goes
+	// through this path (the driver always check_with_session when the cache
+	// is on), even a cold one with an empty cache dir, so a cache-enabled
+	// build and an ODINC_NO_CACHE=1 build of the same source differ by
+	// inlining alone. See docs/inliner.md.
 	if session_out == nil && valid {
 		inline_pass(&c)
+	} else if show_timings && session_out != nil {
+		fmt.eprintln("timings:   inline pass skipped (session)")
 	}
 
 	sp("bodies", &t_sp, show_timings)

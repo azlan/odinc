@@ -22236,7 +22236,8 @@ main :: proc() -> int {
 EOF
 # The reference uses the same cache feature set with the daemon disabled: an
 # ODINC_NO_CACHE build of a program with imports differs from a cached one by
-# layout alone (pre-existing), so it is not a byte-for-byte oracle here.
+# layout alone - the session check path skips the checked-tree inliner, see
+# docs/inliner.md - so it is not a byte-for-byte oracle here.
 imp_ref_cache="$TMP/inc_import_ref_cache"
 imp_full_matches() {
 	rm -rf "$imp_ref_cache"
