@@ -1922,6 +1922,10 @@ simd_effective_type_expr :: proc(sd: ^ast.Simd_Decl, env: ^Const_Env, nested_bas
 }
 
 const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.List, env: ^Const_Env = nil) -> (types.ID, bool) {
+	// A declared type is resolved against the constant's own source file.
+	saved_src_id_cd := diags.source_id
+	diags.source_id = cd.source_id
+	defer diags.source_id = saved_src_id_cd
 	saved_active_env := active_const_env
 	if env != nil {
 		active_const_env = env
@@ -10309,6 +10313,12 @@ const_alias_target :: proc(tt: ^types.Table, name: string) -> (string, bool) {
 
 resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 	entry := &env.entries[index]
+	// Diagnostics raised while evaluating this constant point into the file
+	// that declared it (positions are file-relative). A nested constant
+	// resolved during the evaluation re-sets and restores this itself.
+	saved_src_id_rc := env.diags.source_id
+	env.diags.source_id = entry.decl.source_id
+	defer env.diags.source_id = saved_src_id_rc
 	saved_nd_retry := len(env.diags.items)
 	is_retry := false
 	switch entry.state {
@@ -15177,6 +15187,13 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	}
 	tmpl := &c.templates^[tidx]
 	decl := tmpl.decl
+	// Diagnostics raised while instantiating this template point into the
+	// template's own source file (positions are file-relative): attribute
+	// them there, not to the file of the caller that triggered the
+	// instantiation.
+	saved_src_id_inst := c.diags.source_id
+	c.diags.source_id = decl.source_id
+	defer c.diags.source_id = saved_src_id_inst
 	tt := &c.program.types
 	// The reference checks nested declarations inside a generic body when
 	// the enclosing template is instantiated (duplicate polymorphic
@@ -18295,6 +18312,11 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 		env.state[index] = .Done
 		return true
 	}
+	// Field diagnostics point into this struct's source file (positions are
+	// file-relative byte offsets).
+	saved_src_id_ls := env.diags.source_id
+	env.diags.source_id = env.decls[index].source_id
+	defer env.diags.source_id = saved_src_id_ls
 	switch env.state[index] {
 	case .Done, .Deferred:
 		return true
@@ -50598,6 +50620,12 @@ resolve_asm_body_consts :: proc(c: ^Checker, proc_index: int, ast_index: int, bo
 // override activation/resizing, asm-body handling after the call,
 // the missing-return diagnostic, validity and reach collection.
 check_apd_body :: proc(c: ^Checker, apd: ^ast.Proc, pi: int) {
+	// Every diagnostic in the body points into this procedure's source file
+	// (positions are file-relative byte offsets): stamp the file identity so
+	// the driver can resolve them to an exact file:line:col.
+	saved_src_id_body := c.diags.source_id
+	c.diags.source_id = apd.source_id
+	defer c.diags.source_id = saved_src_id_body
 	saved_scope_proc := 0
 	if c.const_env != nil {
 		saved_scope_proc = c.const_env.scope_proc_index
@@ -50980,9 +51008,12 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			_, _ = strtab.set(&names, cd.name, true)
 			continue
 		}
+		saved_src_id_rt := diags.source_id
+		diags.source_id = cd.source_id
 		if !register_top_name(&names, cd.name, cd.name_pos, diags) {
 			valid = false
 		}
+		diags.source_id = saved_src_id_rt
 	}
 	for &gd in file.globals {
 		if !register_top_name(&names, gd.name, gd.name_pos, diags) {
@@ -54648,6 +54679,8 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 			if is_generic_type_alias { continue }
 		}
+		saved_src_id_uc := diags.source_id
+		diags.source_id = const_env.entries[i].decl.source_id
 		if !resolve_const(&const_env, i) {
 			if is_nested_decl_name(const_env.entries[i].decl.name) {
 				resize(&diags.items, saved_nd)
@@ -54664,6 +54697,7 @@ types.add_alias(&program.types, cd.name, tid)
 				valid = false
 			}
 		}
+		diags.source_id = saved_src_id_uc
 	}
 
 	// Capture resolved constant values for the package interface cache (only
