@@ -739,6 +739,25 @@ test_value_cache_overlapping_store :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_dead_drop_rebases_peephole_positions :: proc(t: ^testing.T) {
+	e: Emitter
+	emitter_init(&e, 64)
+	defer emitter_destroy(&e)
+	e.peep.enabled = true
+
+	// A lea records the address it materialized. When the next lea overwrites
+	// the same register, the first is dropped as dead - and the records of the
+	// surviving lea must be anchored on its real start. A record kept at the
+	// pre-drop position points past the end of the code buffer, and the load
+	// folded through it resizes the buffer UP, padding the instruction stream
+	// with zero bytes that execute as garbage.
+	lea_r64_m64(&e, .RAX, .RBP, -272) // 7-byte lea, recorded
+	lea_r64_m64(&e, .RAX, .RBP, -16)  // drops it; the 4-byte lea now starts at 0
+	mov_r64_m64(&e, .RAX, .RAX, 0)    // fold: must stay inside the buffer
+	expect_code(t, e.code[:], []u8{0x48, 0x8B, 0x45, 0xF0})
+}
+
+@(test)
 test_value_cache_r15_store :: proc(t: ^testing.T) {
 	e: Emitter
 	emitter_init(&e, 64)

@@ -15608,6 +15608,34 @@ main :: proc() {
 }'
 
 
+# The direct emitter's peephole optimizer must keep its recorded positions
+# anchored on real instructions: a dead-write drop moves the next instruction
+# back, and a stale address record made the following folded load resize the
+# code buffer UP, padding the stream with zero bytes that execute as garbage.
+# core:odin/parser's is_token_field_prefix hits that sequence; parsing a field
+# prefix with a known hash flag must succeed (it crashed or reported an
+# unknown prefix before the fix).
+build_and_run_output parser_hash_field_prefix_flags 0 'ok: true decls: 1' 'package main
+import "core:fmt"
+import "core:odin/ast"
+import "core:odin/parser"
+
+SRC :: `package test
+
+f :: proc(#by_ptr x: int, #no_alias y: int) {}
+`
+
+main :: proc() {
+	p: parser.Parser
+	p.err = parser.default_error_handler
+	file: ast.File
+	file.src = SRC
+	file.fullpath = "t.odin"
+	ok := parser.parse_file(&p, &file)
+	fmt.println("ok:", ok, "decls:", len(file.decls))
+}'
+
+
 build_and_run_output f16_literals_conversions_and_arithmetic 0 $'   0 0\n8000 -0\n7c00 +Inf\nfc00 -Inf\n   1 5.9604645e-08\n7bff 65504\n7c01 NaN\nfe00 NaN\n3e00 3e00\nbc00 bc00\n2e66 2e66\n7bff 7bff\n   1    1\n   0    0\n7c00 7c00\n3.75 -0.75 3.375 0.6665039 -1.5\nfalse true false false false false false false false false\n1.5 2.25 1.5 1.5\n2.125 1.5 3.75 64511 31743\n3 -2 0.0999755859375 3 -4\n1.5 1.500' 'package main
 import "core:fmt"
 G: f16 = 1.5

@@ -295,6 +295,7 @@ peep_addr_record :: proc(e: ^Emitter, reg, base: Reg, disp: i32, start: int) {
 @(private)
 peep_addr_fold :: proc(e: ^Emitter, base: Reg, disp: i32, dst: Reg) -> (Reg, i32) {
 	if e.peep.enabled && e.peep.addr_valid && e.peep.addr_end == len(e.code) && disp == 0 && base == e.peep.addr_reg && dst == e.peep.addr_reg {
+		assert(e.peep.addr_start <= len(e.code), "addr fold: stale address record")
 		resize(&e.code, e.peep.addr_start)
 		e.peep.dbg_folds += 1
 		e.peep.addr_valid = false
@@ -420,17 +421,26 @@ peep_dead_trackable :: proc(reg: Reg) -> bool {
 // peep_dead_before drops the previous instruction when it was a flag-neutral
 // pure write of `reg` that ends exactly at `start` - the caller guarantees the
 // current instruction overwrites `reg` completely without reading it.
+//
+// Returns the start of the current instruction: a drop moves it back to
+// `dead_start`, so callers must use the result (not their captured `start`)
+// for every position they record afterwards - a record anchored on the old
+// position can later resize the code buffer *up*, filling the gap with zero
+// bytes that execute as garbage instructions.
 @(private)
-peep_dead_before :: proc(e: ^Emitter, reg: Reg, start: int) {
+peep_dead_before :: proc(e: ^Emitter, reg: Reg, start: int) -> int {
 	if !peep_dead_trackable(reg) {
-		return
+		return start
 	}
 	if e.peep.dead_valid && e.peep.dead_end == start && e.peep.dead_reg == reg {
+		assert(e.peep.dead_start <= start, "dead drop: stale dead record")
 		resize(&e.code, e.peep.dead_start)
 		e.peep.dead_valid = false
 		e.peep.valid = false
 		e.peep.addr_valid = false
+		return len(e.code)
 	}
+	return start
 }
 
 // peep_dead_record notes a flag-neutral instruction that wrote `reg` and
@@ -696,7 +706,7 @@ mov_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
 		if dst == src {
 			return
 		}
-		peep_dead_before(e, dst, start)
+		start = peep_dead_before(e, dst, start)
 		emit_alu_rr(e, 0x89, dst, src, true)
 		peep_after_reg_write(e, dst, start)
 		peep_dead_record(e, dst, start)
@@ -731,7 +741,7 @@ mov_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) {
 	if e.peep.enabled {
 		start := len(e.code)
 		if dst != src {
-			peep_dead_before(e, dst, start)
+			start = peep_dead_before(e, dst, start)
 		}
 		emit_alu_rr(e, 0x89, dst, src, false)
 		peep_after_reg_write(e, dst, start)
@@ -941,7 +951,7 @@ movsxd_r64_r32 :: proc(e: ^Emitter, dst, src: Reg) {
 	}
 	start := len(e.code)
 	if dst != src {
-		peep_dead_before(e, dst, start)
+		start = peep_dead_before(e, dst, start)
 	}
 	peep_kill(e, dst)
 	emit_rex(e, true, dst, src)
@@ -1385,7 +1395,7 @@ lea_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 		}
 	}
 	if e.peep.enabled && base != dst && dst != .R15 {
-		peep_dead_before(e, dst, start)
+		start = peep_dead_before(e, dst, start)
 	}
 	emit_mem_op(e, 0x8D, dst, base, disp, true)
 	if e.peep.enabled {
@@ -1463,7 +1473,7 @@ mov_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 		// fault, so only those are recorded.
 		pure := b != dst && dst != .R15 && dst != .RSP
 		if pure {
-			peep_dead_before(e, dst, start)
+			start = peep_dead_before(e, dst, start)
 		}
 		emit_mem_op(e, 0x8B, dst, b, d, true)
 		peep_after_load(e, dst, b, d, true, start)
@@ -1520,7 +1530,7 @@ imul_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 movzx_r32_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	start := len(e.code)
 	pure := e.peep.enabled && base != dst
-	if pure { peep_dead_before(e, dst, start) }
+	if pure { start = peep_dead_before(e, dst, start) }
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, false, dst, b)
@@ -1534,7 +1544,7 @@ movzx_r32_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 movzx_r64_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	start := len(e.code)
 	pure := e.peep.enabled && base != dst
-	if pure { peep_dead_before(e, dst, start) }
+	if pure { start = peep_dead_before(e, dst, start) }
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, false, dst, b)
@@ -1547,7 +1557,7 @@ movzx_r64_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 movsx_r64_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	start := len(e.code)
 	pure := e.peep.enabled && base != dst
-	if pure { peep_dead_before(e, dst, start) }
+	if pure { start = peep_dead_before(e, dst, start) }
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, true, dst, b)
@@ -1561,7 +1571,7 @@ movsx_r64_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 movzx_r64_m16 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	start := len(e.code)
 	pure := e.peep.enabled && base != dst
-	if pure { peep_dead_before(e, dst, start) }
+	if pure { start = peep_dead_before(e, dst, start) }
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, false, dst, b)
@@ -1574,7 +1584,7 @@ movzx_r64_m16 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 movsx_r64_m16 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	start := len(e.code)
 	pure := e.peep.enabled && base != dst
-	if pure { peep_dead_before(e, dst, start) }
+	if pure { start = peep_dead_before(e, dst, start) }
 	peep_kill(e, dst)
 	b, _ := arena_rebase(e, base, disp)
 	emit_rex(e, true, dst, b)
@@ -1596,7 +1606,7 @@ mov_r32_m32 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 		}
 		pure := b != dst && dst != .R15 && dst != .RSP
 		if pure {
-			peep_dead_before(e, dst, start)
+			start = peep_dead_before(e, dst, start)
 		}
 		emit_mem_op(e, 0x8B, dst, b, d, false)
 		peep_after_load(e, dst, b, d, false, start)
