@@ -9228,6 +9228,27 @@ main :: proc() -> int {
 	return 42
 }'
 
+# The late layout fixpoint (it runs whenever the program has a #soa type) must
+# keep an exact #align cap instead of raising it back to the fields' natural one.
+build_and_run struct_align_fixpoint 42 'package main
+D :: distinct i64
+SOA :: #soa [2]struct { x: u8, y: u32 }
+T1 :: struct #align(2) { a: D }
+main :: proc() -> int {
+	if align_of(T1) != 2 || size_of(T1) != 8 { return 1 }
+	if size_of(SOA) != 12 { return 2 }
+	return 42
+}'
+
+build_and_run_ssa struct_align_fixpoint_ssa 42 'package main
+D :: distinct i64
+SOA :: #soa [2]struct { x: u8, y: u32 }
+T1 :: struct #align(2) { a: D }
+main :: proc() -> int {
+	if align_of(T1) != 2 || size_of(T1) != 8 { return 1 }
+	return 42
+}'
+
 build_and_run union_basics 42 'package main
 U :: union { int, string }
 P :: struct { x: int }

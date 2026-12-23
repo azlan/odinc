@@ -51715,7 +51715,12 @@ types.add_alias(&program.types, cd.name, tid)
 					if sd_lu3.is_packed && !sd_lu3.is_raw_union {
 						al_new_lu3 = 1
 					} else {
-						if sd_lu3.align_override > al_new_lu3 { al_new_lu3 = sd_lu3.align_override }
+						if sd_lu3.align_override > 0 {
+							// `#align(N)` is exact (see the initial layout), not
+							// a minimum: a later union-size fixpoint must not
+							// raise the alignment back to the fields' natural one.
+							al_new_lu3 = sd_lu3.align_override
+						}
 						sz_new_lu3 = align_up_int(sz_new_lu3, al_new_lu3)
 					}
 					sd_lu3.size = sz_new_lu3
