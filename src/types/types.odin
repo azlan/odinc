@@ -509,6 +509,10 @@ table_init :: proc(t: ^Table) {
 	// must stay the type appended immediately after c_va_list (ID 44).
 	append_fast(&t.infos, Info{kind = .U64, size = 8, align = 8, name = "uint"})
 	register_named_type(t, "uint", UINT)
+	// `uintptr`: the pointer-sized unsigned integer, another distinct type
+	// over the u64 kind (the reference gives it its own typeid too).
+	append_fast(&t.infos, Info{kind = .U64, size = 8, align = 8, name = "uintptr"})
+	register_named_type(t, "uintptr", ID(len(t.infos) - 1))
 	add_endian_type :: proc(t2: ^Table, name: string, underlying: ID, endian: u8) {
 		uinfo := info_of(t2, underlying)
 		name_copy := make([]u8, len(name))

@@ -1255,7 +1255,7 @@ find_global :: proc(program: ^checked.Program, name: string) -> int #no_bounds_c
 }
 
 @(private)
-conversion_target :: proc(name: string) -> (types.ID, bool) {
+conversion_target :: proc(name: string, tt: ^types.Table = nil) -> (types.ID, bool) {
 	switch name {
 	case "int":
 		return types.INT, true
@@ -1281,7 +1281,14 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 		return types.U16, true
 	case "u32":
 		return types.U32, true
-	case "u64", "uintptr":
+	case "u64":
+		return types.U64, true
+	case "uintptr":
+		if tt != nil {
+			if id := types.find_named(tt, "uintptr"); id != types.INVALID {
+				return id, true
+			}
+		}
 		return types.U64, true
 	case "uint":
 		return types.UINT, true
@@ -1416,6 +1423,9 @@ builtin_type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, 
 		case "Context":
 			return types.CONTEXT, true
 		case "uintptr":
+			if id := types.find_named(tt, "uintptr"); id != types.INVALID {
+				return id, true
+			}
 			return types.U64, true
 		case "ssize_t":
 			return types.INT, true
@@ -1460,6 +1470,9 @@ builtin_type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, 
 		case "ptrdiff_t":
 			return types.INT, true
 		case "uintptr_t":
+			if id := types.find_named(tt, "uintptr"); id != types.INVALID {
+				return id, true
+			}
 			return types.U64, true
 		case "cstring16":
 			return types.CSTRING16, true
@@ -7325,7 +7338,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			}
 			return {}, false
 		}
-		conv_target, conv_is := conversion_target(e.name)
+		conv_target, conv_is := conversion_target(e.name, env.tt)
 		if !conv_is {
 			if sid3, sok3 := types.lookup_subst(env.tt, e.name); sok3 {
 				conv_target = sid3
@@ -26015,7 +26028,7 @@ cheap_const_u64 :: proc(env: ^Const_Env, e: ^ast.Expr, depth: int) -> (u64, bool
 			if tid, tid_ok := type_id_from_name(env.tt, e.name); tid_ok && types.is_integer(env.tt, tid) {
 				return cheap_const_u64(env, e.args[0], depth + 1)
 			}
-			if ctid, ct_ok := conversion_target(e.name); ct_ok && types.is_integer(env.tt, ctid) {
+			if ctid, ct_ok := conversion_target(e.name, env.tt); ct_ok && types.is_integer(env.tt, ctid) {
 				return cheap_const_u64(env, e.args[0], depth + 1)
 			}
 		}
@@ -38483,8 +38496,15 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				out.callee = -3
 				out.or_index = int(tid_thp)
 				out.pos = e.pos
-				thp_params := [2]types.ID{types.RAWPTR, types.U64}
-				thp_rets := [1]types.ID{types.U64}
+				// The hasher signature is the reference's `proc "contextless"
+				// (rawptr, uintptr) -> uintptr`; uintptr is its own type, not
+				// u64, so a call through a declared uintptr proc type matches.
+				thp_word := types.find_named(&c.program.types, "uintptr")
+				if thp_word == types.INVALID {
+					thp_word = types.U64
+				}
+				thp_params := [2]types.ID{types.RAWPTR, thp_word}
+				thp_rets := [1]types.ID{thp_word}
 				out.type = types.add_proc_type(&c.program.types, thp_params[:], thp_rets[:], false, true, types.INVALID, -1, nil)
 				return out
 			}
@@ -40263,7 +40283,7 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 			// ("Box$file0"): the declared base name is what a conversion
 			// target is spelled with, never the artifact.
 			conv_base := declared_base_name(e.name)
-			target_type, is_conversion := conversion_target(e.name)
+			target_type, is_conversion := conversion_target(e.name, &c.program.types)
 			if !is_conversion {
 				if tid, tid_ok := type_id_from_name(&c.program.types, e.name); tid_ok && (types.is_integer(&c.program.types, tid) || types.is_float(&c.program.types, tid) || types.kind_of(&c.program.types, tid) == .Bool || types.kind_of(&c.program.types, tid) == .Pointer || types.kind_of(&c.program.types, tid) == .Rawptr || types.kind_of(&c.program.types, tid) == .Simd || types.kind_of(&c.program.types, tid) == .Struct || types.kind_of(&c.program.types, tid) == .String || types.kind_of(&c.program.types, tid) == .CString || types.kind_of(&c.program.types, tid) == .Slice || types.kind_of(&c.program.types, tid) == .Array || types.kind_of(&c.program.types, tid) == .Bit_Set || types.kind_of(&c.program.types, tid) == .Dynamic || types.kind_of(&c.program.types, tid) == .Map || types.kind_of(&c.program.types, tid) == .Quaternion64 || types.kind_of(&c.program.types, tid) == .Quaternion128 || types.kind_of(&c.program.types, tid) == .Quaternion256 || types.kind_of(&c.program.types, tid) == .Complex64 || types.kind_of(&c.program.types, tid) == .Complex128 || types.kind_of(&c.program.types, tid) == .Matrix || types.kind_of(&c.program.types, tid) == .Any) {
 					target_type = tid
@@ -40271,7 +40291,7 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 				}
 			}
 			if !is_conversion {
-				target_type, is_conversion = conversion_target(conv_base)
+				target_type, is_conversion = conversion_target(conv_base, &c.program.types)
 			}
 			if !is_conversion && has_dollar_nested(e.name) {
 				// A nested type referenced by its mangled name: resolve it
@@ -46410,7 +46430,8 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 						// `case T:` and `case ^T:` the same match even though
 						// their text differs; without a shim, equal text is
 						// required because this type table folds some distinct
-						// builtin types together (uintptr and uint).
+						// builtin types together (the C aliases of the integer
+						// types, e.g. intptr and int).
 						case_text := case_type_display(av)
 						if prev_text, seen := seen_type_cases[tag_tid]; seen {
 							if tag_tid != tid || prev_text == case_text {
@@ -46490,7 +46511,7 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 				// Type-denoting cases (typeid/union/any tags) are skipped:
 				// they are compared by type identity in the reference, and
 				// this compiler's type table folds some distinct builtin
-				// types together (e.g. uintptr and uint).
+				// types together (e.g. the C aliases intptr and int).
 				if !is_type_switch && stmt.expr != nil {
 					k_tag := types.kind_of(&c.program.types, tag_type)
 					check_dup := k_tag != .Typeid && k_tag != .Union && k_tag != .Any && k_tag != .Pointer && k_tag != .Multi_Pointer && k_tag != .Rawptr && k_tag != .Procedure

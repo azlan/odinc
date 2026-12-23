@@ -8850,6 +8850,37 @@ main :: proc() -> int {
 	return 42
 }'
 
+# uintptr is its own type: the reference gives it a typeid distinct from u64
+# and uint, so assertions and %T must not fold it into u64.
+build_and_run uintptr_distinct 42 'package main
+import "core:fmt"
+main :: proc() -> int {
+	if typeid_of(uintptr) == typeid_of(u64) { return 1 }
+	if typeid_of(uintptr) == typeid_of(uint) { return 2 }
+	a: any = u64(7)
+	if _, ok := a.(uintptr); ok { return 3 }
+	b: any = uintptr(9)
+	if _, ok := b.(u64); ok { return 4 }
+	v, ok := b.(uintptr)
+	if !ok || v != 9 { return 5 }
+	if fmt.tprintf("%T", a) != "u64" { return 6 }
+	if fmt.tprintf("%T", b) != "uintptr" { return 7 }
+	if fmt.tprintf("%T", any(uint(1))) != "uint" { return 8 }
+	return 42
+}'
+
+build_and_run_ssa uintptr_distinct_ssa 42 'package main
+import "core:fmt"
+main :: proc() -> int {
+	if typeid_of(uintptr) == typeid_of(u64) { return 1 }
+	b: any = uintptr(9)
+	if _, ok := b.(u64); ok { return 4 }
+	v, ok := b.(uintptr)
+	if !ok || v != 9 { return 5 }
+	if fmt.tprintf("%T", b) != "uintptr" { return 7 }
+	return 42
+}'
+
 build_and_run union_basics 42 'package main
 U :: union { int, string }
 P :: struct { x: int }
