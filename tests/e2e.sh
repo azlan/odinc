@@ -3,6 +3,14 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ODIN_BIN="$ROOT/bin/odinc"
+# Every process this suite starts inherits this marker (daemons are forks of a
+# client, so they carry it too). The sweeps below signal only processes with
+# this run's marker: `run.sh` runs the unit packages next to this suite, and
+# other suites may run in parallel on the same box, all through the same
+# compiler path - none of them may be killed by us.
+ODINC_SUITE_TOKEN="e2e-$$-${RANDOM}${RANDOM}"
+export ODINC_SUITE_TOKEN
+. "$ROOT/tests/sweep.sh"
 # Every compiler invocation and every produced binary is time-bounded: a
 # compiler bug must fail one case, never hang the suite (or spin a core)
 # forever. Override with E2E_CMD_TIMEOUT / E2E_RUN_TIMEOUT.
@@ -14,7 +22,7 @@ TMP="$(mktemp -d)"
 # Cache-on cases spawn incremental daemons that outlive their clients (five
 # minutes of idle poll); kill this checkout's at exit so a following run starts
 # from a clean slate instead of inheriting gigabytes of idle daemons.
-trap 'pkill -TERM -f "^$ODIN_BIN" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+trap 'sweep_odinc TERM; rm -rf "$TMP"' EXIT
 # Regular e2e cases do not need persistent cache; incremental tests below
 # opt in explicitly with a temporary cache directory.
 export ODINC_NO_CACHE="${ODINC_NO_CACHE:-1}"
@@ -22747,7 +22755,7 @@ if gc_build "$ODIN_BIN" build "$GC_DIR/main.odin" -o "$GC_DIR/prog" >"$TMP/gc0.o
 			fail=$((fail + 1))
 		fi
 		# Stop this checkout's idle daemons; the next new fingerprint sweeps.
-		pkill -TERM -f "^$ODIN_BIN" 2>/dev/null || true
+		sweep_odinc TERM
 		sleep 0.3
 		cp "$ODIN_BIN" "$TMP/odinc_gd_5"
 		gd_build "$TMP/odinc_gd_5" build "$GD_PROJ/main.odin" -o "$GD_PROJ/prog_5" >"$TMP/gd5.out" 2>"$TMP/gd5.err" || true
@@ -23705,7 +23713,7 @@ if sp_build build "$SP_DIR/main.odin" -o "$SP_DIR/prog" >"$TMP/sp1.out" 2>"$TMP/
    sp_run_exit "$SP_DIR/prog" 41 &&
    find "$SP_CACHE/session" -name '*.bin' 2>/dev/null | grep -q .; then
 	# 2. Kill the daemon; the next build has no in-memory state to talk to.
-	pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+	sweep_odinc KILL
 	sleep 0.1
 	sed -i 's/return double(20) + 1/return double(21) + 1/' "$SP_DIR/main.odin"
 	if sp_build build -show-timings "$SP_DIR/main.odin" -o "$SP_DIR/prog" >"$TMP/sp2.out" 2>"$TMP/sp2.err" &&
@@ -23728,7 +23736,7 @@ if sp_build build "$SP_DIR/main.odin" -o "$SP_DIR/prog" >"$TMP/sp1.out" 2>"$TMP/
 		fail=$((fail + 1))
 	fi
 	# 3. A corrupt entry is rejected and the build still succeeds (full check).
-	pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+	sweep_odinc KILL
 	for f in "$SP_CACHE"/session/*.bin; do
 		[[ -e "$f" ]] && printf 'corrupt-session-entry' > "$f"
 	done
@@ -23751,7 +23759,7 @@ else
 	cat "$TMP/sp1.err" >&2
 	fail=$((fail + 1))
 fi
-pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+sweep_odinc KILL
 
 # A resumed session's type table must carry the entry package's name: the
 # canonical type name is written into the emitted type info (and is what
@@ -23770,7 +23778,7 @@ if sp5_build build "$SP5_DIR/main.odin" -o "$SP5_DIR/prog" >/dev/null 2>&1; then
 	# Let the post-reply session save finish, then kill the daemon so the next
 	# build has to resume the session from disk.
 	sleep 0.5
-	pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+	sweep_odinc KILL
 	sed -i 's/insert(&tree, 5)/insert(\&tree, 6)/' "$SP5_DIR/main.odin"
 	if sp5_build build -show-timings "$SP5_DIR/main.odin" -o "$SP5_DIR/prog" >"$TMP/sp5.out" 2>"$TMP/sp5.err" &&
 	   grep -q "timings: session resume" "$TMP/sp5.err" &&
@@ -23792,7 +23800,7 @@ else
 	fail_echo "FAIL session_resume_type_info_identity: seed build failed" >&2
 	fail=$((fail + 1))
 fi
-pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+sweep_odinc KILL
 
 # The entry's spelling reaches the produced binary through
 # Source_Code_Location (assertion messages): a daemon-served edit must keep the
@@ -23833,7 +23841,7 @@ else
 	fail_echo "FAIL incremental_keeps_entry_path_spelling: seed build failed" >&2
 	fail=$((fail + 1))
 fi
-pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+sweep_odinc KILL
 
 # A served edit that moves lines must not leave stale source locations behind:
 # Caller_Location data (assert messages) is resolved at check time, so a
@@ -23893,7 +23901,7 @@ else
 	fail_echo "FAIL incremental_line_shift_keeps_locations: seed build failed" >&2
 	fail=$((fail + 1))
 fi
-pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+sweep_odinc KILL
 
 # #branch_location's file line table is part of the checked procedure: a
 # resumed session must restore it, or the branch location resolves against an
@@ -23939,7 +23947,7 @@ if sp9_build build main.odin -o prog >/dev/null 2>&1; then
 	sed -i 's/return 1/return 2/' "$SP9_DIR/main.odin"
 	if sp9_build build main.odin -o prog >/dev/null 2>&1; then
 		sleep 0.5
-		pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+		sweep_odinc KILL
 		sed -i 's/return 2/return 3/' "$SP9_DIR/main.odin"
 		if sp9_build build -show-timings main.odin -o prog >"$TMP/sp9.out" 2>"$TMP/sp9.err" &&
 		   grep -q "timings: session resume" "$TMP/sp9.err" &&
@@ -23966,7 +23974,7 @@ else
 	fail_echo "FAIL session_resume_branch_location: seed build failed" >&2
 	fail=$((fail + 1))
 fi
-pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+sweep_odinc KILL
 
 # The instantiation substitutions of a generic instance are part of the
 # procedure record: a call with a poly-typed default argument is re-checked
@@ -24002,7 +24010,7 @@ if sp10_build build main.odin -o prog >/dev/null 2>&1; then
 	sed -i 's/return 1/return 2/' "$SP10_DIR/main.odin"
 	if sp10_build build main.odin -o prog >/dev/null 2>&1; then
 		sleep 0.5
-		pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+		sweep_odinc KILL
 		sed -i 's/fmt.println(helper())/fmt.println(helper() + 10)/' "$SP10_DIR/main.odin"
 		if sp10_build build -show-timings main.odin -o prog >"$TMP/sp10.out" 2>"$TMP/sp10.err" &&
 		   grep -q "timings: session resume" "$TMP/sp10.err" &&
@@ -24029,7 +24037,7 @@ else
 	fail_echo "FAIL session_resume_poly_default: seed build failed" >&2
 	fail=$((fail + 1))
 fi
-pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+sweep_odinc KILL
 
 # Two clients spelling the same entry differently share the absolute path but
 # not the embedded source spelling: the second spelling must not be served
@@ -24091,7 +24099,7 @@ else
 	fail_echo "FAIL incremental_entry_spelling_consistency: seed build failed" >&2
 	fail=$((fail + 1))
 fi
-pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+sweep_odinc KILL
 
 # A procedure that becomes unreachable must not stay in the image: the
 # emission replay starts from its stored reach set, so a re-check that loses
@@ -24141,7 +24149,7 @@ else
 	fail_echo "FAIL incremental_uncalled_proc_not_retained: seed build failed" >&2
 	fail=$((fail + 1))
 fi
-pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+sweep_odinc KILL
 
 # A rejected resume must not leak its diagnostics into the fallback check:
 # after a daemon restart, a semantic error is reported exactly once (the full
@@ -24164,7 +24172,7 @@ main :: proc() {
 ODINEOF
 if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP6_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" build "$SP6_DIR/main.odin" -o "$SP6_DIR/prog" >/dev/null 2>&1; then
 	sleep 0.5
-	pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+	sweep_odinc KILL
 	sed -i 's/add(1, 2)/add(1, "x")/' "$SP6_DIR/main.odin"
 	sp6_rc=0
 	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP6_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" build "$SP6_DIR/main.odin" -o "$SP6_DIR/prog" >"$TMP/sp6.out" 2>"$TMP/sp6.err" || sp6_rc=$?
@@ -24191,7 +24199,7 @@ else
 	fail_echo "FAIL session_rejected_resume_single_diagnostic: seed build failed" >&2
 	fail=$((fail + 1))
 fi
-pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+sweep_odinc KILL
 
 # @(disabled=true) drops a procedure's calls; the flag is checker state the
 # session payload must carry across a resume, or a restored build calls what a
@@ -24216,7 +24224,7 @@ main :: proc() {
 ODINEOF
 if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP8_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" build "$SP8_DIR/main.odin" -o "$SP8_DIR/prog" >/dev/null 2>&1; then
 	sleep 0.5
-	pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+	sweep_odinc KILL
 	sed -i 's/fmt.println("hi", 1)/fmt.println("hi", 2)/' "$SP8_DIR/main.odin"
 	if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP8_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" build -show-timings "$SP8_DIR/main.odin" -o "$SP8_DIR/prog" >"$TMP/sp8.out" 2>"$TMP/sp8.err" &&
 	   grep -q "timings: session resume" "$TMP/sp8.err" &&
@@ -24240,7 +24248,7 @@ else
 	fail_echo "FAIL session_resume_keeps_disabled: seed build failed" >&2
 	fail=$((fail + 1))
 fi
-pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+sweep_odinc KILL
 
 # A structural edit after a session save cannot resume: the entry's
 # declaration skeleton no longer matches. The pre-load gate must retire the
@@ -24289,7 +24297,7 @@ else
 	fail_echo "FAIL session_structural_edit_prunes: seed build failed" >&2
 	fail=$((fail + 1))
 fi
-pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+sweep_odinc KILL
 
 # An unchanged type table is not re-exported on save: the previous entry's
 # table bytes are verified to reconstruct the current table and written
@@ -24392,7 +24400,7 @@ if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP4_CACHE" 
 	   grep -q "timings:   incremental" "$TMP/sp_add0.err" &&
 	   ! grep -q "timings: sema" "$TMP/sp_add0.err"; then
 		sleep 0.5
-		pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+		sweep_odinc KILL
 		sed -i 's/return x \* 3/return x * 4/' "$SP4_DIR/main.odin"
 		if timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP4_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_CACHE=all,-build_iface ODINC_DEBUG_SESSION=1 "$ODIN_BIN" build -show-timings "$SP4_DIR/main.odin" -o "$SP4_DIR/prog" >"$TMP/sp_add1.out" 2>"$TMP/sp_add1.err" &&
 		   grep -q "timings: session resume" "$TMP/sp_add1.err" &&
@@ -24422,7 +24430,7 @@ else
 	fail_echo "FAIL session_added_proc_edit_resumes: seed build failed" >&2
 	fail=$((fail + 1))
 fi
-pkill -9 -f "^$ODIN_BIN" 2>/dev/null || true
+sweep_odinc KILL
 
 # A body edit in an imported dependency resumes the saved session: the entry's
 # per-file declaration identity is unchanged, only the edited procedure is

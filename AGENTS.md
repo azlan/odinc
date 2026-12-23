@@ -46,7 +46,7 @@ minimized test; known failures are quarantined by name, never silently skipped.
 `tests/e2e.sh` ends with a summary line (ok/fail/skipped/quarantined) and exits
 non-zero when any non-quarantined case failed or produced no result; quarantine
 entries come from `tests/e2e_quarantine.txt` and/or `E2E_QUARANTINE`, are still
-printed and listed, and a passing entry is reported as stale. Process hygiene: kill every binary or server you start (repro binaries, hung test binaries, gdb/strace sessions); never leave spinning or futex-blocked processes behind - `tests/run.sh` sweeps its own leftovers on exit. Never rebuild `bin/odinc` while a suite is running in the same checkout: concurrent exec of a rewritten binary fails spuriously (ETXTBSY/EACCES), which poisoned a run with 9 fake failures.
+printed and listed, and a passing entry is reported as stale. Process hygiene: kill every binary or server you start (repro binaries, hung test binaries, gdb/strace sessions); never leave spinning or futex-blocked processes behind - `tests/run.sh` and `tests/e2e.sh` sweep their own leftovers on exit: each run marks every process it starts with a unique `ODINC_SUITE_TOKEN` and `tests/sweep.sh` kills only marked odinc processes, so concurrent suites, other sessions and in-flight unit-test children on the same box are never disturbed. Never rebuild `bin/odinc` while a suite is running in the same checkout: concurrent exec of a rewritten binary fails spuriously (ETXTBSY/EACCES), which poisoned a run with 9 fake failures.
 
 ## Non-negotiable constraints
 

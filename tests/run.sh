@@ -3,6 +3,14 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ODIN="${ODIN:-odin}"
+ODIN_BIN="$ROOT/bin/odinc"
+# Mark every process this run starts (unit-test compiler children, their
+# daemons, the spike) so the exit sweep can kill exactly those and nothing
+# else: e2e.sh overrides the marker for its own subtree, and a concurrent
+# suite or another session on the same box keeps its own.
+ODINC_SUITE_TOKEN="run-$$-${RANDOM}${RANDOM}"
+export ODINC_SUITE_TOKEN
+. "$ROOT/tests/sweep.sh"
 # Keep the test suite from populating the user's incremental cache; the cache
 # itself is exercised explicitly below with a temporary cache directory.
 # ODINC_CACHE from the caller's shell would change which features those tests
@@ -23,7 +31,7 @@ TMP="$(mktemp -d)"
 # Sweep our own leftovers on exit: a timed-out case can leave its produced
 # binary (or a stuck compiler) orphaned, spinning a core forever.
 sweep_leftovers() {
-	pkill -TERM -f "^$ROOT/bin/odinc" 2>/dev/null || true
+	sweep_odinc TERM
 	if [[ -n "${e2e_pid:-}" ]]; then
 		kill -TERM -- "-$e2e_pid" 2>/dev/null || true
 	fi
