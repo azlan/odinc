@@ -19,9 +19,10 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | `tests/issues` | **mixed** | 284 directories (round 52 re-run, `docs/sweep_round52.tsv`): 162 PASS, 103 PASS (both reject), 10 ORACLE_FAIL, 8 SKIP, 1 DIFF (round 49 was 159/96/17/8/2 plus 2 OUR_BUILD_FAIL). The round-49 table further down is the previous snapshot; the Round 52 section at the end classifies every remaining non-PASS entry. |
 | `tests/issues` | **mixed** | Round 55 re-ran all 284 directories (`docs/sweep_round55.tsv`): **167 PASS, 104 PASS (both reject), 9 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF**. The ordinary directories are unchanged from round 54; the difference is the 4 multi-package recipe directories: `test_paths_identity` and `test_paths_sandbox` now **PASS** their official run.sh recipes, while `test_paths_needed` and `test_issue_4273` are **BLOCKED** on shared-library output (`-build-mode:dll`, documented in the Round 55 section). The 4 remaining SKIPs are Windows-only directories. A later round (57) closed 8 of the 9 ORACLE_FAILs: **167 PASS, 112 PASS (both reject), 1 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF**. |
 | `tests/issues` | **mixed** | Round 63 re-ran all 287 directories (`docs/sweep_round63.tsv`): **170 PASS, 112 PASS (both reject), 1 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF** - the same classification, mode and detail for every directory as round 62 (zero delta), after the 64 commits merged since. See the Round 63 section. |
+| `tests/issues` | **mixed** | Round 64 re-ran all 287 directories at HEAD after 182 further commits (`docs/sweep_round64.tsv`): **170 PASS, 112 PASS (both reject), 1 ORACLE_FAIL, 4 SKIP, 0 BLOCKED, 0 DIFF** - again zero delta, per-directory identical to rounds 62 and 63. See the Round 64 section. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). Re-audited 2026-12-23 at oracle `fbea30ba6`: still 23/23 with identical output; the round's 96-case differential probe set found two more odinc rejections of oracle-valid code (both fixed, see the parapoly round section). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. Its generated corpora (struct 300 pairs/200 procs, spec 120/200, union 20) do build and exit 0 under odinc and the oracle alike. |
-| `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
+| `tests/abi` | **PASS** | Re-verified at round 64 (2026-12-23): the generated corpus (`abi_corpus.odin`, 229 tests, all tiers) reports `Finished 229 tests ... All tests were successful.` under odinc, and `com.odin` (3 tests, C++ method ABI) passes 3/3. See `docs/abi_round.md` for the method and the reference-compiler comparison. |
 
 ## Fixed in this sweep (commit `dae2c51`)
 
@@ -2056,3 +2057,48 @@ The 4 multi-package recipe directories (`test_issue_4273`,
 when the same recipe is run against the oracle itself (`--oracle` self-check),
 so the harness is not the difference. There was no DIFF or BLOCKED entry to
 investigate and no fix was needed in this round.
+
+### Round 64 (re-verification at HEAD, 2026-12-23)
+
+A full re-run of the 287 official `tests/issues` directories at HEAD
+(`63132773`), after the 182 commits merged since round 63 (x64 encoder peephole
+invariants, canonical image type ids, sema perf rounds, SSA codegen rounds,
+...). odinc was built from this tree with `./build.sh`; the oracle is
+`fbea30ba6` at `/home/yuzer/code/Odin`. Same method as round 63: the committed
+runner `tools/sweep_issues.py` with `ODINC_NO_CACHE=1`, 12 chunks run 6 at a
+time, scratch `/var/tmp/sweep_verify`, every compiler invocation capped with
+`ulimit -v 8000000` and `timeout`.
+
+| classification | round 62 | round 63 | round 64 | delta (64 vs 62) |
+| --- | --- | --- | --- | --- |
+| PASS | 170 | 170 | 170 | 0 |
+| PASS (both reject) | 112 | 112 | 112 | 0 |
+| ORACLE_FAIL | 1 | 1 | 1 | 0 |
+| SKIP | 4 | 4 | 4 | 0 |
+| BLOCKED | 0 | 0 | 0 | 0 |
+| DIFF | 0 | 0 | 0 | 0 |
+| OUR_BUILD_FAIL / FAIL | 0 | 0 | 0 | 0 |
+| total directories | 287 | 287 | 287 | |
+
+The per-directory table is `docs/sweep_round64.tsv`: name, mode, classification
+and detail are identical to `docs/sweep_round62.tsv` after normalizing the
+scratch path in the one ORACLE_FAIL detail string. The only non-PASS entries
+remain `test_issue_7502_cycle` ORACLE_FAIL (a `where` clause; the oracle's
+result is declaration-order dependent, see `docs/sweep_round62.tsv`) and the 4
+Windows-only SKIPs (`test_issue_7442`, `test_issue_7547`, `test_issue_7562`,
+`test_issue_cstring_hasher_no_crt`). The 4 multi-package recipe directories
+(`test_issue_4273`, `test_paths_identity`, `test_paths_needed`,
+`test_paths_sandbox`) pass their official run.sh recipes. There was no DIFF or
+BLOCKED entry to investigate.
+
+Re-checked at the same HEAD:
+
+- `tests/abi` corpus: **229/229** tests pass (all tiers GNU/F16/I128/COMPLEX),
+  and `com.odin` (C++ method ABI) **3/3** - see `docs/abi_round.md`.
+- merged `tests/internal` (112 files, 385 tests): odinc and the oracle both
+  report `FAILED 1 of 385` (`test_type_info_subtype_records`, the known
+  package-name merge artifact), with byte-identical output.
+
+Numbering note: round 63 was already recorded against `8b82f41a` before this
+run, so this round records the re-verification at the later HEAD instead of
+overwriting that entry.
