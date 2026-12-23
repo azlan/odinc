@@ -140,8 +140,12 @@ Interface_Global_Init :: struct {
 	target_offset: int,
 	length:        int,
 	has_backing:   bool,
-	backing_bytes: []u8,
-	backing_inits: []Interface_Global_Init,
+	// For a synthetic target this is the canonical key of its type (the
+	// importer recreates the global from the inline data); empty for a slice
+	// backing array, whose type follows the initialized global.
+	backing_type_key: string,
+	backing_bytes:    []u8,
+	backing_inits:    []Interface_Global_Init,
 }
 
 // Interface_Global is one package global whose initialization can be replayed
@@ -327,6 +331,10 @@ Interface_Decls :: struct {
 	generic_templates: [dynamic]Interface_Generic_Template,
 	generic_insts:     [dynamic]Interface_Generic_Inst,
 	proc_templates:    [dynamic]Interface_Proc_Template,
+	// Type roots the payload references that no serialized field names by id
+	// (e.g. the inline type key of a synthetic global-init target). Filled by
+	// the capture, consumed by interface_decls_type_roots, never serialized.
+	type_roots:        [dynamic]ID,
 }
 
 // IFACE_SECTION_DECLS is the trailing-section id of the declaration payload.
@@ -379,6 +387,7 @@ interface_decls_destroy :: proc(d: ^Interface_Decls) {
 		delete(pt.nodes)
 	}
 	delete(d.proc_templates)
+	delete(d.type_roots)
 	d^ = {}
 }
 
@@ -429,6 +438,7 @@ iw_global_init :: proc(w: ^[dynamic]u8, it: Interface_Global_Init) {
 	ew_int(w, it.length)
 	ew_bool(w, it.has_backing)
 	if it.has_backing {
+		ew_string(w, it.backing_type_key)
 		ew_bytes(w, it.backing_bytes)
 		ew_u32(w, u32(len(it.backing_inits)))
 		for &n in it.backing_inits {
@@ -448,6 +458,7 @@ ir_global_init :: proc(r: ^Export_Reader) -> Interface_Global_Init {
 	it.length = er_int(r)
 	it.has_backing = er_bool(r)
 	if it.has_backing && r.err == .None {
+		it.backing_type_key = er_string(r)
 		it.backing_bytes = er_bytes(r)
 		n := er_count(r)
 		if r.err == .None {
@@ -470,6 +481,9 @@ interface_global_init_destroy :: proc(it: ^Interface_Global_Init) {
 		interface_global_init_destroy(&n)
 	}
 	delete(it.backing_inits)
+	if it.backing_type_key != "" {
+		delete(it.backing_type_key)
+	}
 	it^ = {}
 }
 

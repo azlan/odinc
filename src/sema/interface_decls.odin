@@ -154,6 +154,10 @@ interface_proc_record :: proc(program: ^checked.Program, proc_index: int) -> typ
 // decide which anon-struct shapes are worth carrying.
 interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []bool) -> types.Interface_Decls {
 	d: types.Interface_Decls
+	// Extra type roots referenced only by name-keyed payload fields (see
+	// global_init_to_interface).
+	d_roots: [dynamic]types.ID
+	defer delete(d_roots)
 	for &cp, pi in program.procs {
 		if types.package_index_of_name(cp.name) != pkg {
 			continue
@@ -232,7 +236,7 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 			ok_inits := true
 			gi.inits = make([]types.Interface_Global_Init, len(g.inits))
 			for init, i in g.inits {
-				n, n_ok := global_init_to_interface(program, init)
+				n, n_ok := global_init_to_interface(program, init, &d_roots)
 				if !n_ok {
 					for &done in gi.inits[:i] {
 						types.interface_global_init_destroy(&done)
@@ -348,6 +352,8 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 			append(&d.global_array_lens, types.Interface_Int_Entry{name = name, value = v})
 		}
 	}
+	d.type_roots = d_roots
+	d_roots = nil
 	return d
 }
 
@@ -394,6 +400,9 @@ interface_decls_type_roots :: proc(d: ^types.Interface_Decls) -> [dynamic]types.
 		}
 		append_root(&roots, inst.signature.variadic_elem)
 		append_root(&roots, inst.signature.return_type)
+	}
+	for id in d.type_roots {
+		append_root(&roots, id)
 	}
 	return roots
 }
@@ -885,7 +894,7 @@ is_backing_global_name :: proc(name: string) -> bool {
 // real targets are stored by name. ok=false when the descriptor cannot be
 // represented; the package then keeps its source.
 @(private)
-global_init_to_interface :: proc(program: ^checked.Program, it: checked.Global_Init) -> (out: types.Interface_Global_Init, ok: bool) {
+global_init_to_interface :: proc(program: ^checked.Program, it: checked.Global_Init, d_roots: ^[dynamic]types.ID = nil) -> (out: types.Interface_Global_Init, ok: bool) {
 	out.kind = u8(it.kind)
 	out.offset = it.offset
 	out.length = it.length
@@ -904,11 +913,39 @@ global_init_to_interface :: proc(program: ^checked.Program, it: checked.Global_I
 		if it.target < 0 || it.target >= len(program.globals) {
 			return out, false
 		}
-		name := program.globals[it.target].name
+		tg := &program.globals[it.target]
+		name := tg.name
 		if is_backing_global_name(name) {
 			// A pointer into a backing array: its array type cannot be
 			// derived from the descriptor alone.
 			return out, false
+		}
+		if strings.has_prefix(name, "__ptr_literal") {
+			// A synthetic literal global (the address of an aggregate literal
+			// in a pointer initializer) has no declaration of its own: carry
+			// its type, data and nested descriptors inline so a pruned check
+			// can recreate it.
+			out.has_backing = true
+			out.backing_type_key = types.type_key(&program.types, tg.type)
+			// The payload must carry the type the key names.
+			if d_roots != nil {
+				append(d_roots, tg.type)
+			}
+			out.backing_bytes = tg.aggregate_bytes
+			out.backing_inits = make([]types.Interface_Global_Init, len(tg.inits))
+			for init, i in tg.inits {
+				n, n_ok := global_init_to_interface(program, init, d_roots)
+				if !n_ok {
+					for &done in out.backing_inits[:i] {
+						types.interface_global_init_destroy(&done)
+					}
+					delete(out.backing_inits)
+					out.backing_inits = nil
+					return out, false
+				}
+				out.backing_inits[i] = n
+			}
+			return out, true
 		}
 		out.target_name = name
 		return out, true

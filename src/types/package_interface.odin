@@ -23,7 +23,7 @@ import "core:fmt"
 import "core:slice"
 import "core:strings"
 
-INTERFACE_FORMAT_VERSION :: u16(10)
+INTERFACE_FORMAT_VERSION :: u16(11)
 INTERFACE_FLAG_DELTA :: u16(1)
 
 @(private)

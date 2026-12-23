@@ -1139,3 +1139,19 @@ its binary is byte-identical to a daemon-off reference build.
 Byte-exact `tools/incr_diff.py` differentials, session round-trip unit tests,
 the incremental e2e section, OLS binary + LSP `initialize` byte-identity, and
 "any doubt falls back to a full check".
+
+Status after the twentieth round (2026-12-23): the OLS pruned check no
+longer sets the incomplete marker. The `__ptr_literal` targets of core:math's
+constants are carried inline in the interface init descriptor, and `raw_data`
+and the `atomic_*` intrinsic names are exempt (they lower by name, so an
+unresolved call cannot mean anything else in a full run); with canonical type
+ids and canonical program order the earlier raw_data replay-identity failure
+does not recur. The retry still happens, now only from package-emission
+replay misses: `__pkg3$delete_key$5521` has no portable instantiation key
+(`inst false`), and `__pkg19$getenv` / `__pkg3$_cleanup_runtime` are marked
+reachable by the record-based reach expansion but were never emitted by the
+producing full build, so no record exists. Median OLS build with a warm
+interface cache and the whole-program image removed: 596 ms (5 runs) - the
+retry is still paid, so there is no build-time win yet. Removing it needs the
+record/reach closure to be complete for those procedures (or a replay proof
+that their calls cannot happen).

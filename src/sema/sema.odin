@@ -37135,7 +37135,12 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 		// Every other unresolved name a pruned package declares stays a
 		// retry: a full run could have resolved it to a real procedure.
 		if callee_index < 0 && c.interfaces != nil && len(c.interfaces.skipped) > 0 && c.interfaces.pruned_names[call_cb] {
-			exempt := handled_intrinsic || call_is_builtin
+			// raw_data and the atomic builtins are compiler intrinsics
+			// (the backend lowers them by name): an unresolved call to one
+			// cannot resolve to anything else in a full run either. The
+			// atomic lowering above already applies to exactly these names
+			// on unqualified calls.
+			exempt := handled_intrinsic || call_is_builtin || (!user_named_callee && (call_cb == "raw_data" || atomic_is_intrinsic_name(call_cb)))
 			if !exempt {
 				if id := types.find_named(&c.program.types, e.name); id != types.INVALID {
 					exempt = types.is_distinct(&c.program.types, id) ||
@@ -49492,7 +49497,7 @@ Pending_Global_Init :: struct {
 // descriptors into global g_index. Backing arrays are created inline; named
 // targets are resolved later by append_global_init_targets.
 @(private)
-append_interface_global_inits :: proc(program: ^checked.Program, g_index: int, list: []types.Interface_Global_Init, pending: ^[dynamic]Pending_Global_Init) {
+append_interface_global_inits :: proc(program: ^checked.Program, g_index: int, list: []types.Interface_Global_Init, pending: ^[dynamic]Pending_Global_Init, key_index: ^map[string]types.ID = nil, key_index_ready: ^bool = nil) -> bool {
 	for &it in list {
 		g := &program.globals[g_index]
 		ci := checked.Global_Init{
@@ -49507,6 +49512,38 @@ append_interface_global_inits :: proc(program: ^checked.Program, g_index: int, l
 			copy(ci.bytes, it.bytes)
 		}
 		if it.has_backing {
+			if it.backing_type_key != "" {
+				// A synthetic target carried inline (a pointer initializer's
+				// aggregate literal): recreate it under a fresh local name.
+				if key_index != nil && key_index_ready != nil && !key_index_ready^ {
+					key_index^ = types.build_key_index(&program.types)
+					key_index_ready^ = true
+				}
+				btid := types.INVALID
+				if key_index != nil {
+					btid = key_index^[it.backing_type_key]
+				}
+				if btid == types.INVALID {
+					return false
+				}
+				backing_index_lit := len(program.globals)
+				bg_lit := checked.Global{
+					name = fmt.aprintf("__ptr_literal$iface_%d", backing_index_lit),
+					type = btid,
+				}
+				if it.backing_bytes != nil {
+					bg_lit.aggregate_bytes = make([]u8, len(it.backing_bytes))
+					copy(bg_lit.aggregate_bytes, it.backing_bytes)
+				}
+				append_fast(&program.globals, bg_lit)
+				ci.target = backing_index_lit
+				g = &program.globals[g_index]
+				append_fast(&g.inits, ci)
+				if !append_interface_global_inits(program, backing_index_lit, it.backing_inits, pending, key_index, key_index_ready) {
+					return false
+				}
+				continue
+			}
 			// The backing array of a slice literal: recreate it exactly like
 			// the AST path does, with its own nested descriptors.
 			elem := types.elem_of(&program.types, g.type)
@@ -49524,7 +49561,9 @@ append_interface_global_inits :: proc(program: ^checked.Program, g_index: int, l
 			ci.target = backing_index
 			g = &program.globals[g_index]
 			append_fast(&g.inits, ci)
-			append_interface_global_inits(program, backing_index, it.backing_inits, pending)
+			if !append_interface_global_inits(program, backing_index, it.backing_inits, pending, key_index, key_index_ready) {
+				return false
+			}
 			continue
 		}
 		if it.target_name != "" {
@@ -49532,6 +49571,7 @@ append_interface_global_inits :: proc(program: ^checked.Program, g_index: int, l
 		}
 		append_fast(&g.inits, ci)
 	}
+	return true
 }
 
 // append_global_init_targets resolves the names of imported descriptors to
@@ -50321,6 +50361,16 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	// Imported global runtime-init descriptors whose target is still a name.
 	pending_ginits: [dynamic]Pending_Global_Init
 	defer delete(pending_ginits)
+	// Canonical type key index used to recreate synthetic global targets
+	// carried inline by interface init descriptors; built on first use.
+	iface_key_index: map[string]types.ID
+	iface_key_index_ready := false
+	defer if iface_key_index_ready {
+		for k_ki in iface_key_index {
+			delete(k_ki)
+		}
+		delete(iface_key_index)
+	}
 	iface_active := interfaces != nil
 	if interfaces != nil {
 		pkg_order := make([dynamic]int, 0, len(interfaces.by_package))
@@ -52492,7 +52542,9 @@ types.add_alias(&program.types, cd.name, tid)
 			append_fast(&program.globals, g_gi)
 			register_global_index(&program, gd.name, glob_idx_gi)
 			if len(rec_g.inits) > 0 {
-				append_interface_global_inits(&program, glob_idx_gi, rec_g.inits, &pending_ginits)
+				if !append_interface_global_inits(&program, glob_idx_gi, rec_g.inits, &pending_ginits, &iface_key_index, &iface_key_index_ready) && interfaces != nil {
+					interfaces.incomplete = true
+				}
 			}
 			from_interface[gd_i] = true
 			continue

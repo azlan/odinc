@@ -2089,3 +2089,36 @@ outer's frame slots, so the hasher for `quaternion64` jumped through a zero
 pointer (`intrinsics.type_hasher_proc(quaternion64)`). The component hasher is
 now materialized before the body is emitted, and the hasher oracle corpus
 matches the reference line for line.
+
+### Carrying synthetic init targets and clearing the marker causes (twentieth round)
+
+The interface global-init descriptor now carries a synthetic target inline
+instead of only its name. `core:math`'s pointer constants (`INT_ZERO`,
+`INT_ONE`, `INT_NAN`, `INT_INF`, ...) are initialized from the address of an
+aggregate literal, which the checker materializes as a compiler-created
+`__ptr_literal` global; that global is neither uniquely named nor a
+declaration, so a pruned check could not recreate it and the marker forced a
+retry (bypassing the marker then trapped in `emit_global_inits` on target
+-1). `global_init_to_interface` now sets `has_backing` with the target's
+canonical type key, aggregate bytes and nested descriptors, the type is added
+to the payload's root closure (`Interface_Decls.type_roots`), and the importer
+recreates the global under a fresh local name before resolving it
+(`append_interface_global_inits`). Interface format 11.
+
+Two marker causes are compiler intrinsics, not missing declarations, and are
+exempt on unqualified calls: `raw_data` and the `atomic_*` builtins that
+`atomic_is_intrinsic_name` lists (the checker already lowers those to
+`checked.Expr.Atomic` by name, so an unresolved call cannot mean anything
+else in a full run). With the canonical program order in place the earlier
+raw_data replay-identity failure does not recur: full e2e stays green and
+`pruned_diff --force` stays byte-identical.
+
+After these changes the OLS pruned check no longer sets the incomplete
+marker. The build still retries, now only from package-emission replay
+misses: a specialization without a portable instantiation key
+(`__pkg3$delete_key$5521`, `inst false`), and procedures that the record-based
+reach expansion marks reachable but that a full build never emits
+(`__pkg19$getenv`, `__pkg3$_cleanup_runtime` - no record exists because they
+are unreachable in the producing build). Both need the record/reach closure
+to be complete or the replay to prove the call cannot happen; until then the
+marker-less retry stays.

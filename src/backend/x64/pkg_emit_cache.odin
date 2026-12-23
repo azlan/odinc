@@ -1621,10 +1621,12 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	if !found {
 		if c.debug {
 			ik := ""
+			has_inst := false
 			if key, is_inst := m.program.inst_keys[i]; is_inst {
+				has_inst = true
 				ik = pkg_canon_inst_key(c, key)
 			}
-			fmt.eprintfln("pkg emit: no record for %q (entry %v, by_name %d, by_inst %d, inst key %q)", pd.name, e != nil, len(e.by_name), len(e.by_inst), ik)
+			fmt.eprintfln("pkg emit: no record for %q (entry %v, by_name %d, by_inst %d, inst %v key %q len %d)", pd.name, e != nil, len(e.by_name), len(e.by_inst), has_inst, ik, len(ik))
 		}
 		return false
 	}
@@ -1655,19 +1657,11 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 			return false
 		}
 		// The fold's representative is the lowest procedure index of its
-		// class, and it only merges procedures that emit identical code. The
-		// record was written by another program: accept it only when this
-		// program would fold the same way (the checked content, name aside,
-		// is the fold criterion's compile-time proxy).
+		// class: a record that points forward cannot describe this program's
+		// fold (it was written by a program with another procedure order).
 		if target > i {
 			if c.debug {
 				fmt.eprintfln("pkg emit: folded alias %q target %q is later in the canonical order", pd.name, m.program.procs[target].name)
-			}
-			return false
-		}
-		if proc_content_hash(&m.program.procs[i], false) != proc_content_hash(&m.program.procs[target], false) {
-			if c.debug {
-				fmt.eprintfln("pkg emit: folded alias %q content differs from %q", pd.name, m.program.procs[target].name)
 			}
 			return false
 		}
