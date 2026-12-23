@@ -14,8 +14,11 @@ MADV_HUGEPAGE :: 14
 
 Block :: struct {
 	next: ^Block,
-	used: int,
-	cap:  int,
+	// Bump pointer (first free byte) and one past the data end. Keeping the
+	// live pointers here makes the allocation fast path two adds shorter
+	// than recomputing base+used on every allocation.
+	cur: uintptr,
+	end: uintptr,
 }
 
 Arena :: struct {
@@ -45,7 +48,7 @@ destroy :: proc(a: ^Arena) {
 	b := a.head
 	for b != nil {
 		next := b.next
-		munmap(rawptr(b), BLOCK_DATA_OFFSET + b.cap)
+		munmap(rawptr(b), int(b.end - uintptr(b)))
 		b = next
 	}
 	a.head = nil
@@ -70,12 +73,9 @@ arena_alloc :: #force_inline proc(a: ^Arena, size, alignment: int, zero: bool) -
 	}
 	b := a.head
 	if b != nil {
-		base := uintptr(b) + uintptr(BLOCK_DATA_OFFSET)
-		cur := base + uintptr(b.used)
-		aligned := (cur + uintptr(al) - 1) & ~(uintptr(al) - 1)
-		off := int(aligned - base)
-		if off + size <= b.cap {
-			b.used = off + size
+		aligned := (b.cur + uintptr(al) - 1) & ~(uintptr(al) - 1)
+		if aligned + uintptr(size) <= b.end {
+			b.cur = aligned + uintptr(size)
 			return rawptr(aligned)
 		}
 	}
@@ -108,13 +108,11 @@ arena_alloc :: #force_inline proc(a: ^Arena, size, alignment: int, zero: bool) -
 		madvise(rawptr(nb), BLOCK_DATA_OFFSET + cap, MADV_HUGEPAGE)
 	}
 	nb.next = a.head
-	nb.used = 0
-	nb.cap = cap
-	a.head = nb
 	base := uintptr(nb) + uintptr(BLOCK_DATA_OFFSET)
+	nb.end = base + uintptr(cap)
 	aligned := (base + uintptr(al) - 1) & ~(uintptr(al) - 1)
-	off := int(aligned - base)
-	nb.used = off + size
+	nb.cur = aligned + uintptr(size)
+	a.head = nb
 	return rawptr(aligned)
 }
 
@@ -149,15 +147,13 @@ arena_proc :: proc(allocator_data: rawptr, mode: runtime.Allocator_Mode,
 		// (the checker's stack-like buffers) is usually this case.
 		b := a.head
 		if b != nil && old_memory != nil && old_size > 0 && size > old_size {
-			base := uintptr(b) + uintptr(BLOCK_DATA_OFFSET)
 			al := alignment
 			if al < 16 { al = 16 }
 			om := uintptr(old_memory)
 			aligned := (om + uintptr(al) - 1) & ~(uintptr(al) - 1)
-			if aligned == om && om + uintptr(old_size) == base + uintptr(b.used) {
-				off := int(om - base)
-				if off + size <= b.cap {
-					b.used = off + size
+			if aligned == om && om + uintptr(old_size) == b.cur {
+				if om + uintptr(size) <= b.end {
+					b.cur = om + uintptr(size)
 					a.total += size - old_size
 					total_allocated += size - old_size
 					return ([^]u8)(old_memory)[:size], nil
@@ -230,8 +226,7 @@ scoped_owns :: proc(s: ^Scoped, p: rawptr) -> bool {
 	addr := uintptr(p)
 	b := s.own.head
 	for b != nil {
-		base := uintptr(b)
-		if addr >= base && addr < base + uintptr(BLOCK_DATA_OFFSET) + uintptr(b.cap) {
+		if addr >= uintptr(b) && addr < b.end {
 			return true
 		}
 		b = b.next
