@@ -8756,6 +8756,100 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A `switch v in x` default case binds v to the `any` itself. The direct
+# backend read the payload through the boxed data pointer instead: a nil any
+# crashed and a non-nil one bound garbage (the SSA backend and the reference
+# both bind the any).
+build_and_run any_switch_default_binding 42 'package main
+main :: proc() -> int {
+	x: any = i32(5)
+	switch v in x {
+	case string:
+		return 1
+	case:
+		if v == nil { return 2 }
+		n, ok := v.(i32)
+		if !ok || n != 5 { return 3 }
+	}
+	y: any
+	switch v in y {
+	case string:
+		return 4
+	case:
+		if v != nil { return 5 }
+	}
+	z: any = u64(9)
+	switch v in z {
+	case string:
+		return 6
+	case:
+		m, ok2 := v.(u64)
+		if !ok2 || m != 9 { return 7 }
+	}
+	return 42
+}'
+
+build_and_run_ssa any_switch_default_binding_ssa 42 'package main
+main :: proc() -> int {
+	x: any = i32(5)
+	switch v in x {
+	case string:
+		return 1
+	case:
+		if v == nil { return 2 }
+		n, ok := v.(i32)
+		if !ok || n != 5 { return 3 }
+	}
+	y: any
+	switch v in y {
+	case string:
+		return 4
+	case:
+		if v != nil { return 5 }
+	}
+	return 42
+}'
+
+# `case nil` in a type switch binds the base value (the `any` itself), like the
+# reference; it used to bind `void`, so `v == nil` did not even check.
+build_and_run any_switch_nil_case 42 'package main
+main :: proc() -> int {
+	x: any
+	switch v in x {
+	case nil:
+		if v != nil { return 1 }
+	case i32:
+		return 2
+	}
+	y: any = i32(3)
+	switch v in y {
+	case nil:
+		return 3
+	case i32:
+		if v != 3 { return 4 }
+	}
+	return 42
+}'
+
+build_and_run_ssa any_switch_nil_case_ssa 42 'package main
+main :: proc() -> int {
+	x: any
+	switch v in x {
+	case nil:
+		if v != nil { return 1 }
+	case i32:
+		return 2
+	}
+	y: any = i32(3)
+	switch v in y {
+	case nil:
+		return 3
+	case i32:
+		if v != 3 { return 4 }
+	}
+	return 42
+}'
+
 build_and_run union_basics 42 'package main
 U :: union { int, string }
 P :: struct { x: int }

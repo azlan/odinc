@@ -14265,7 +14265,9 @@ lower_type_switch_bind :: proc(l: ^Lowerer, c: ^checked.Switch_Case, t: Type_Tag
 		store(&l.b, addr, payload_ptr(l, t.payload, ref_ty))
 		return
 	}
-	if c.is_default && !t.is_union {
+	// The default case (and `case nil`, bound to the base type) binds the
+	// whole base value: for an `any` that is its {data, typeid} header.
+	if (c.is_default || bt == t.base) && !t.is_union {
 		store(&l.b, addr, t.header)
 		return
 	}

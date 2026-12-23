@@ -25728,7 +25728,20 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					// Reference bindings must alias the original storage,
 					// not the base temp copy, when the base is an lvalue.
 					base_is_lvalue := stmt.switch_base.kind == .Local || stmt.switch_base.kind == .Global || stmt.switch_base.kind == .Field || stmt.switch_base.kind == .Index || stmt.switch_base.kind == .Deref
-					if c.bound_ref && base_is_lvalue {
+					if c.is_default || c.bound_type == stmt.switch_base.type {
+						// The default case (and `case nil`, whose binding is the
+						// base type too) binds the base value itself (the `any`
+						// or the union), not a payload: going through the boxed
+						// data pointer read the payload as a {data, typeid} pair
+						// and dereferenced null for a nil `any`.
+						if c.bound_ref && base_is_lvalue {
+							emit_lvalue_addr(p, stmt.switch_base)
+						} else if c.bound_ref {
+							lea_r64_m64(e, .RAX, .RBP, base_disp)
+						} else {
+							emit_load_value_from_rbp(p, stmt.switch_base.type, base_disp)
+						}
+					} else if c.bound_ref && base_is_lvalue {
 						emit_lvalue_addr(p, stmt.switch_base)
 						if types.kind_of(&p.m.program.types, stmt.switch_base.type) != .Union || shim_deref {
 							mov_r64_m64(e, .RAX, .RAX, 0)

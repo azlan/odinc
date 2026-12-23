@@ -46362,7 +46362,9 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 							ce_nil.pos = av.pos
 							ce_nil.int_value = 0
 							values[vi] = ce_nil
-							bound_type = types.VOID
+							// `case nil` binds the base value itself (an `any`
+							// or union), like the reference: it is nil here.
+							bound_type = tag.left.type
 							continue
 						}
 						if poly_text, is_poly_case := polymorphic_type_case_text(&c.program.types, av); is_poly_case {
