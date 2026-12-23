@@ -270,9 +270,23 @@ test_lea_rip :: proc(t: ^testing.T) {
 	e: Emitter
 	emitter_init(&e, 16)
 	defer emitter_destroy(&e)
+	// Fixed-address output: the 32-bit form computes the same address and
+	// zero-extends it, without REX.W.
 	off := lea_rax_rip(&e)
 	patch_u32(&e, off, 0xFFFFFFFC)
-	expect_code(t, e.code[:], []u8{0x48, 0x8D, 0x05, 0xFC, 0xFF, 0xFF, 0xFF})
+	expect_code(t, e.code[:], []u8{0x8D, 0x05, 0xFC, 0xFF, 0xFF, 0xFF})
+}
+
+@(test)
+test_lea_rip_pic :: proc(t: ^testing.T) {
+	e: Emitter
+	emitter_init(&e, 16)
+	defer emitter_destroy(&e)
+	// A shared object is loaded anywhere: the full 64-bit lea stays.
+	e.pic = true
+	off := lea_reg_rip(&e, .R8)
+	patch_u32(&e, off, 0xFFFFFFFC)
+	expect_code(t, e.code[:], []u8{0x4C, 0x8D, 0x05, 0xFC, 0xFF, 0xFF, 0xFF})
 }
 
 @(test)

@@ -28596,6 +28596,7 @@ dump_emit_image :: proc(m: ^Module_Builder, offsets: []int, text: []u8, prefix: 
 @(private)
 module_builder_init :: proc(m: ^Module_Builder) {
 	m.dbg_sizes = debug_emit_sizes()
+	m.e.pic = m.shared
 	if v, ok := os.lookup_env("ODINC_DEBUG_JUMP", context.temp_allocator); ok && v != "" && v != "0" {
 		m.dbg_jumps = true
 	}

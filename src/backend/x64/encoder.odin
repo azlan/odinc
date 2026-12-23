@@ -200,6 +200,12 @@ Emitter :: struct {
 	// correct - so arena_top is only set while a direct procedure body is
 	// being emitted.
 	arena_top: i32,
+	// When true the output is a shared object (-build-mode:dll) and may be
+	// loaded anywhere, so every address reference must stay position
+	// independent (full-width rip-relative). A fixed-address executable can
+	// use 32-bit rip-relative forms: the address is below 4 GiB and a 32-bit
+	// lea zero-extends it.
+	pic: bool,
 	// Bitmap (one bit per byte of the arena window) of levels whose address
 	// was materialized (lea). The arena never recycles a slot containing one
 	// (a pointer to it may outlive the statement).
@@ -1312,8 +1318,15 @@ emit_mem_op :: proc(e: ^Emitter, opcode: u8, reg: Reg, base: Reg, disp: i32, wid
 // lea reg, [rip + disp32]; returns the offset of the 32-bit displacement.
 lea_reg_rip :: proc(e: ^Emitter, dst: Reg) -> int {
 	peep_kill(e, dst)
-	emit_rex(e, true, dst, .RAX)
-	code_u8(&e.code, 0x8D); code_u8(&e.code, ((u8(dst) & 0x07) << 3) | 0x05)
+	if e.pic {
+		emit_rex(e, true, dst, .RAX)
+	} else {
+		// Fixed-address image: the address fits 32 bits, and the 32-bit lea
+		// zero-extends it into the destination (REX.W would only widen the
+		// computation).
+		emit_rex_bits(e, false, (u8(dst) & 0x08) != 0, false, false)
+	}
+	append(&e.code, 0x8D, ((u8(dst) & 0x07) << 3) | 0x05)
 	off := len(e.code)
 	emit_u32(e, 0)
 	return off
