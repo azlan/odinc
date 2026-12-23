@@ -258,10 +258,12 @@ pruned package can be replayed; otherwise one full build follows (section 8.3).
    `Pkg_Emit_Cache.aborted`, `Emitted_Module.failed` propagates, and no image
    is produced - an empty body can never be emitted.
 3. **One retry from source.** A failed or abandoned pruned check, or an
-   aborted emission, re-runs `compile_and_link` once with `prune = false` and
-   the package emission cache disabled. The retry cannot prune, so it cannot
-   loop, and it is a plain build: replaying records into an attempt that
-   already failed once could fail again with no retry left.
+   aborted emission, re-runs `compile_and_link` once with `prune = false`. The
+   retry cannot prune, so it cannot loop, and it is a plain build - which
+   keeps the package emission cache: its full check instantiates what the
+   pruned attempt only materialized from an interface, so the missing records
+   are captured there and a later pruned attempt can replay them (a pruned
+   attempt itself is read-only for the store, section 8.3).
 4. **Image cache separation.** A marker is folded into the whole-program
    context and content keys of a prunable run, so a pruned image lives in its
    own key space and a full build can never be served one.
@@ -412,13 +414,39 @@ is reachable and known and the folded procedure's address is not observable
 (`docs/package_emit_cache.md` S5.1). Anything unproven aborts and retries.
 
 Remaining coverage gap: specializations that exist only in pruned runs (a
-bound no full build of the program instantiates) are never captured, because a
-pruned attempt is read-only for the store. Whether such a specialization is
-even a distinct code body is usually a consequence of the folded-alias case
-above (`print_utf32$N`, `errno_unwrap2$N`, `copy_from_string$N` all turned out
-to be folded specializations of a stored representative); a genuine
-pruned-only instantiation would need the store to accept records from a pruned
-run or the interface payload to pre-seed them.
+bound no full build of the program instantiates) cannot be captured by the
+pruned attempt itself, because it is read-only for the store. Whether such a
+specialization is even a distinct code body is usually a consequence of the
+folded-alias case above (`print_utf32$N`, `errno_unwrap2$N`,
+`copy_from_string$N` all turned out to be folded specializations of a stored
+representative).
+
+The capture now happens through the retry (2026-12-23): a failed pruned
+attempt retries as a plain build that still uses the emission store, so the
+full check's instantiation of that identity is stored and the next pruned
+attempt replays it instead of missing it again. Before, the retry had the
+store disabled, so a pruned-only miss repeated forever: every pruned build of
+the program missed the same record, retried, and left the store unchanged.
+The regression `build_iface_retry_captures_store_records` pins it (wipe the
+store, one pruned build retries and repopulates it, the next pruned build
+replays with no miss). Measured on that program: the next pruned build went
+from `emission replay miss` + retry on every run to `1 proc replayed` with no
+retry. The retry never writes a record from the pruned
+program - only from the full check it runs - so the poisoning concern that
+keeps pruned attempts read-only does not apply.
+
+Reproduction state (2026-12-23, oracle `fbea30ba6`): with the store warm from
+earlier builds, pruned `bst`/`hello` builds currently retry at check time
+because `core:os` calls `raw_data`, `base:builtin` is pruned, and the payload
+does not carry that intrinsic declaration; the incomplete marker fires and
+M8.199's divergence finding keeps it load-bearing (exempting the name lets the
+attempt complete but the checked program still differs from a full check).
+With the marker locally exempted for the investigation only, both programs
+completed with a full store replay and zero misses (bst 509 procedures / 50
+specializations, hello 441 / 42), which is why no store-only change can make
+the fully replayed pruned binary byte-identical yet: the remaining divergence
+is in the checked program (procedure identities and type set), not in the
+store.
 
 The pruned program is deterministic: two map iterations leaked into
 its layout. Interface import staged type records in a map and then resolved
