@@ -798,6 +798,21 @@ arena_scope_release :: proc(p: ^Proc_Builder, mark: int) {
 	}
 }
 
+// debug_frame_enabled probes ODINC_DEBUG_FRAME once per process. The
+// environment does not change during a build, and the arena-overflow path
+// below allocates thousands of temps, so the probe must not run per
+// allocation (a getenv there scans the whole environment).
+@(private)
+debug_frame_state: u8 // 0 unprobed, 1 off, 2 on
+
+@(private)
+debug_frame_enabled :: proc() -> bool {
+	if debug_frame_state == 0 {
+		debug_frame_state = 2 if os.get_env("ODINC_DEBUG_FRAME", context.temp_allocator) != "" else 1
+	}
+	return debug_frame_state == 2
+}
+
 // Allocate an aggregate temporary in the frame. The frame size is patched into
 // the prologue after the procedure body has been emitted.
 @(private)
@@ -816,7 +831,7 @@ alloc_temp :: proc(p: ^Proc_Builder, size: int) -> int {
 		if off, ok := arena_alloc(p, size, al); ok {
 			return off
 		}
-		if os.get_env("ODINC_DEBUG_FRAME", context.temp_allocator) != "" {
+		if debug_frame_enabled() {
 			fmt.eprintfln("arena-overflow: %s size=%d top=%d frame=%d code=%d depth=%d nallocs=%d granules=%x pins=%x,%x,%x,%x", p.procedure.name, size, p.arena_top, p.frame_used, len(p.m.e.code), p.arena_depth, p.arena_nallocs, p.arena_granules, p.m.e.arena_pins[0], p.m.e.arena_pins[1], p.m.e.arena_pins[2], p.m.e.arena_pins[3])
 		}
 		p.arena_perm_bytes += align8(size)
@@ -3618,7 +3633,10 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			push_stage = false
 		}
 	}
-	if push_stage {
+	// No argument can move RSP when the procedure has no #alloca at all:
+	// out_area is exactly that (its up-front scan found none anywhere in the
+	// body, and every argument here comes from that body).
+	if push_stage && !p.out_area {
 		for arg in args {
 			if expr_contains_alloca(arg) {
 				push_stage = false
@@ -26142,56 +26160,61 @@ local_align_of :: proc(tt: ^types.Table, local: checked.Local) -> int {
 // [rbp - off] is disp8 for off in 0..128.
 DISP8_FRAME_REACH :: 128
 
-// count_local_expr adds one to each local's use count for every `.Local`
-// reference in `e`. The count is static (per occurrence in the checked body),
-// which is exactly what a frame layout wants: every occurrence costs the same
-// number of displacement bytes, loop frequency does not change that.
+// local_scan_expr adds one to each local's use count for every `.Local`
+// reference in `e` and flags any `.Alloca`. The count is static (per
+// occurrence in the checked body), which is exactly what a frame layout wants:
+// every occurrence costs the same number of displacement bytes, loop frequency
+// does not change that. The alloca flag rides along because the same walk
+// already visits every node (see local_layout_order).
 @(private)
-count_local_expr :: proc(e: ^checked.Expr, counts: []int) {
+local_scan_expr :: proc(e: ^checked.Expr, counts: []int, has_alloca: ^bool) {
 	if e == nil {
 		return
 	}
 	if e.kind == .Local && e.local >= 0 && e.local < len(counts) {
 		counts[e.local] += 1
 	}
-	count_local_expr(e.left, counts)
-	count_local_expr(e.right, counts)
-	count_local_expr(e.low, counts)
-	count_local_expr(e.high, counts)
+	if e.kind == .Alloca {
+		has_alloca^ = true
+	}
+	local_scan_expr(e.left, counts, has_alloca)
+	local_scan_expr(e.right, counts, has_alloca)
+	local_scan_expr(e.low, counts, has_alloca)
+	local_scan_expr(e.high, counts, has_alloca)
 	for a in e.args {
-		count_local_expr(a, counts)
+		local_scan_expr(a, counts, has_alloca)
 	}
 }
 
 @(private)
-count_local_stmt :: proc(s: ^checked.Stmt, counts: []int) {
+local_scan_stmt :: proc(s: ^checked.Stmt, counts: []int, has_alloca: ^bool) {
 	if s == nil {
 		return
 	}
-	count_local_expr(s.lhs, counts)
+	local_scan_expr(s.lhs, counts, has_alloca)
 	for l in s.lhs_list {
-		count_local_expr(l, counts)
+		local_scan_expr(l, counts, has_alloca)
 	}
-	count_local_expr(s.expr, counts)
+	local_scan_expr(s.expr, counts, has_alloca)
 	for x in s.exprs {
-		count_local_expr(x, counts)
+		local_scan_expr(x, counts, has_alloca)
 	}
-	count_local_expr(s.cond, counts)
-	count_local_expr(s.switch_base, counts)
-	count_local_stmt(s.init, counts)
-	count_local_stmt(s.post, counts)
+	local_scan_expr(s.cond, counts, has_alloca)
+	local_scan_expr(s.switch_base, counts, has_alloca)
+	local_scan_stmt(s.init, counts, has_alloca)
+	local_scan_stmt(s.post, counts, has_alloca)
 	for b in s.body {
-		count_local_stmt(b, counts)
+		local_scan_stmt(b, counts, has_alloca)
 	}
 	for b in s.else_body {
-		count_local_stmt(b, counts)
+		local_scan_stmt(b, counts, has_alloca)
 	}
 	for c in s.cases {
 		for v in c.values {
-			count_local_expr(v, counts)
+			local_scan_expr(v, counts, has_alloca)
 		}
 		for b in c.body {
-			count_local_stmt(b, counts)
+			local_scan_stmt(b, counts, has_alloca)
 		}
 	}
 }
@@ -26202,17 +26225,20 @@ count_local_stmt :: proc(s: ^checked.Stmt, counts: []int) {
 // budget if it fits inside the window (a hot 16 KB array would otherwise
 // consume the near slots while every access to it stays disp32), so the order
 // is: fitting locals by count first, then the rest.
+// The same walk reports whether the body contains an #alloca, which decides
+// the outgoing-argument area (see emit_procedure): walking once for both is
+// free, walking twice is not.
 @(private)
-local_layout_order :: proc(pd: ^checked.Procedure) -> []int {
+local_layout_order :: proc(pd: ^checked.Procedure) -> (order: []int, has_alloca: bool) {
 	n := len(pd.locals)
-	order := make([]int, n)
+	order = make([]int, n)
 	counts := make([]int, n)
 	defer delete(counts)
 	for i in 0 ..< n {
 		order[i] = i
 	}
 	for s in pd.stmts {
-		count_local_stmt(s, counts)
+		local_scan_stmt(s, counts, &has_alloca)
 	}
 	// Insertion sort: n is small (locals per procedure) and the order must be
 	// stable so equal-count locals keep declaration order.
@@ -26225,7 +26251,7 @@ local_layout_order :: proc(pd: ^checked.Procedure) -> []int {
 		}
 		order[b] = v
 	}
-	return order
+	return order, has_alloca
 }
 
 @(private)
@@ -26263,19 +26289,15 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	// not disturb it). Realigned frames own [rbp-8] for the original RBP and
 	// do not use the arena.
 	arena_enabled := !aligned_frame && !pd.is_asm && !pd.is_naked
+	// The local layout walk visits every node of the body anyway, so it also
+	// reports whether an #alloca is anywhere in it.
+	layout_order, proc_has_alloca := local_layout_order(pd)
+	defer delete(layout_order)
 	// Reserve the outgoing-argument area once in the frame instead of
 	// sub/add-ing around every call. An inline #alloca moves RSP for the rest
 	// of the body (and a loop can make a call emitted before it run after
 	// it), so such a procedure keeps the per-call area.
-	out_area := !pd.is_asm && !pd.is_naked
-	if out_area {
-		for stmt in pd.stmts {
-			if stmt_contains_alloca(stmt) {
-				out_area = false
-				break
-			}
-		}
-	}
+	out_area := !proc_has_alloca && !pd.is_asm && !pd.is_naked
 	local_offsets := make([]int, len(pd.locals))
 	defer delete(local_offsets)
 	frame_used := 0
@@ -26284,8 +26306,6 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	} else if arena_enabled {
 		frame_used = 8
 	}
-	layout_order := local_layout_order(pd)
-	defer delete(layout_order)
 	// Two passes: the first fills the disp8 window (the only 128 bytes of the
 	// frame a short displacement can reach) with the hottest slots that fit
 	// entirely inside it, the second places everything else. A slot whose end
@@ -26663,7 +26683,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	}
 	relax_and_patch_jumps(m, &pb, offsets[index], proc_lens_before, deep_eq_lo)
 
-	if os.get_env("ODINC_DEBUG_FRAME", context.temp_allocator) != "" {
+	if debug_frame_enabled() {
 		pinned := 0
 		for w in pb.m.e.arena_pins {
 			pinned += int(bits.count_ones(w))
