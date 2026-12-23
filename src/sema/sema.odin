@@ -31080,6 +31080,15 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 			}
 			return operand
 		}
+		if tk == .Union && ak != .Union {
+			// cast(union)x constructs the union from a member value (or a
+			// bit-pattern-identical type), like an implicit conversion:
+			// the reference accepts `cast(os.Error)io_err`. A union operand
+			// still falls through to the size-checked transmute below.
+			if coerce_expr(c, operand, target) {
+				return operand
+			}
+		}
 		if types.size_of(&c.program.types, operand.type) == types.size_of(&c.program.types, target) && valid_cast_kind(ak) && valid_cast_kind(tk) {
 			out := new_expr(c)
 			out.kind = .Transmute

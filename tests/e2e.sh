@@ -9546,6 +9546,35 @@ main :: proc() -> int {
 	return 42
 }'
 
+# cast(union)x constructs the union from a member value like an implicit
+# conversion (the reference accepts `cast(os.Error)io_err`); odinc rejected it.
+union_cast_src='package main
+import "core:os"
+U :: union { int, string }
+E :: enum u32 { A, B }
+V :: union { E, int }
+run :: proc() -> int {
+	i := 7
+	u := cast(U)i
+	if u.(int) != 7 { return 1 }
+	s := cast(U)"hi"
+	if s.(string) != "hi" { return 2 }
+	e: E = .B
+	v := cast(V)e
+	if v.(E) != .B { return 3 }
+	x := cast(any)42
+	if x.(int) != 42 { return 4 }
+	k := i32(-1)
+	w := cast(u32)k
+	if w != 0xffff_ffff { return 5 }
+	c := cast(U)7
+	if c.(int) != 7 { return 6 }
+	return 42
+}
+main :: proc() { os.exit(run()) }'
+build_and_run union_cast 42 "$union_cast_src"
+build_and_run_ssa union_cast 42 "$union_cast_src"
+
 # A #no_nil union needs at least two variants: one variant is rejected at
 # declaration, and a polymorphic variant counts (union($T) #no_nil {T, f32}
 # stays valid).
