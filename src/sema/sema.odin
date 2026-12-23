@@ -6140,7 +6140,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				if types.integer_size(env.tt, left.type) >= 16 {
 					return Const_Value{type = left.type, int_value = ~left.int_value, int_hi = ~left.int_hi}, true
 				}
-				return Const_Value{type = left.type, int_value = ~left.int_value}, true
+				// Mask to the type width: the canonical narrow form has no
+				// bits above the type, and comparisons read the image.
+				return Const_Value{type = left.type, int_value = wrap_int_value(env.tt, left.type, ~left.int_value)}, true
 			}
 			if types.kind_of(env.tt, strip_distinct_id(env.tt, left.type)) == .Bit_Set {
 				img_c := bitset_const_image(env.tt, left)
