@@ -109,7 +109,7 @@ set_no_bounds_check :: proc(active: bool) {
 }
 
 @(private)
-parse_main_file :: proc(file: ^src.File, diags: ^diag.List) -> (^ast.File, bool) {
+parse_main_file :: proc(file: ^src.File, diags: ^diag.List, nested_seed: int = 0) -> (^ast.File, bool) {
 	// parser2 consumes the official-shaped lexer2 stream directly (comments
 	// and newline semicolons included). Lowering re-scans the individual
 	// literals it decodes.
@@ -130,7 +130,7 @@ parse_main_file :: proc(file: ^src.File, diags: ^diag.List) -> (^ast.File, bool)
 		lf = parser2.lazy_file_init(p2file, l2tokens, file^)
 		retain_tokens = true
 	}
-	return lower_main_file(file, diags, p2file, lf)
+	return lower_main_file(file, diags, p2file, lf, nested_seed)
 }
 
 // parse_main_baseline_file parses the main file alone and applies the
@@ -184,7 +184,7 @@ preload_skeleton_fp :: proc(text, abs_src: string) -> (fp: packages.Fingerprint,
 
 
 @(private)
-lower_main_file :: proc(file: ^src.File, diags: ^diag.List, p2file: ^parser2.File, lazy: ^parser2.Lazy_File = nil) -> (^ast.File, bool) {
+lower_main_file :: proc(file: ^src.File, diags: ^diag.List, p2file: ^parser2.File, lazy: ^parser2.Lazy_File = nil, nested_seed: int = 0) -> (^ast.File, bool) {
 	// The production parser registers this file's top-level names for
 	// #defined() while parsing the main file; parser2's lowering needs the
 	// same environment.
@@ -203,7 +203,7 @@ lower_main_file :: proc(file: ^src.File, diags: ^diag.List, p2file: ^parser2.Fil
 	delete(tnames)
 	delete(vnames)
 	delete(imports)
-	result, ok := parser2.lower_file(p2file, file, diags, defined_names, 0, type_names, value_names, lazy)
+	result, ok := parser2.lower_file(p2file, file, diags, defined_names, nested_seed, type_names, value_names, lazy)
 	if lazy == nil {
 		parser2.destroy_file(p2file)
 		free(p2file)
@@ -627,6 +627,17 @@ entry_read :: proc(path: string) -> (entry: Entry, ok: bool) {
 	return entry, true
 }
 
+// entry_file_nested_seed is the lowering seed of one entry-package file. The
+// entry package's files are all lowered as "main files" (no package loader
+// seeds), but their declarations merge into one AST, so hoisted nested names
+// must still be unique per file: the file's index in the entry provides the
+// per-file part of the seed (the same 1000-step convention the package loader
+// uses). Index 0 keeps seed 0, so single-file entries are unchanged.
+@(private)
+entry_file_nested_seed :: proc(file_index: int) -> int {
+	return file_index * 1000
+}
+
 // entry_parse parses every entry file (after entry_read). Directory entries
 // parse eagerly: every file would otherwise carry its own deferred-body state,
 // and the files are merged into one AST anyway.
@@ -641,7 +652,7 @@ entry_parse :: proc(entry: ^Entry) -> bool {
 	for &ef, i in entry.files {
 		src.file_init(&ef.file, ef.path, ef.text)
 		file_diags: diag.List
-		ast_file, parsed := parse_main_file(&ef.file, &file_diags)
+		ast_file, parsed := parse_main_file(&ef.file, &file_diags, entry_file_nested_seed(i))
 		if !parsed {
 			report_diagnostics(&ef.file, &file_diags)
 			diag.destroy(&file_diags)

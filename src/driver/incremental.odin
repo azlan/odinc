@@ -4093,7 +4093,8 @@ dep_proc_decl_fp :: proc(p: ^ast.Proc) -> packages.Fingerprint {
 // per-file edit path with exactly the environment the original load used:
 // imported files take their package's retained name sets and nested seed,
 // while entry-package files (a directory entry's files beyond the first) parse
-// like parse_main_file - their own text's scanned names and lowering seed 0.
+// like parse_main_file - their own text's scanned names and the per-file
+// nested seed entry_parse gave them (entry_file_nested_seed).
 @(private)
 incremental_reparse_file :: proc(state: ^Incremental_State, d: ^Dep_File, text: string, diags: ^diag.List) -> (f: ^ast.File, ok: bool) {
 	rp := &state.rewriting.packages[d.pkg_index]
@@ -4118,7 +4119,7 @@ incremental_reparse_file :: proc(state: ^Incremental_State, d: ^Dep_File, text: 
 	for n in names { defined_names[n] = true }
 	for n in tnames { type_names[n] = true }
 	for n in vnames { value_names[n] = true }
-	return packages.reparse_incremental_file(d.path, text, defined_names, type_names, value_names, 0, diags)
+	return packages.reparse_incremental_file(d.path, text, defined_names, type_names, value_names, entry_file_nested_seed(d.file_index), diags)
 }
 
 // incremental_dep_edit_procs applies changed dependency files to the live
