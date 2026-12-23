@@ -14409,6 +14409,32 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A min/max of constants is an untyped constant, exactly like a literal: it
+# converts to the parameter type. align_of is an untyped int in the reference
+# (base:builtin spells it `-> int`), so `max(64, align_of(T))` stays untyped
+# and is accepted where a uintptr is expected. (uintptr is its own type, not
+# u64, so this is not just a u64 coincidence.)
+build_and_run min_max_const_converts 42 'package main
+is_aligned :: proc(p: rawptr, align: uintptr) -> bool {
+	return uintptr(p) % align == 0
+}
+generic_local :: proc($T: typeid) -> uintptr {
+	@(align=max(64, align_of(T))) x: T
+	if !is_aligned(&x, max(64, align_of(T))) { return 1 }
+	return uintptr(&x)
+}
+f :: proc(a: uintptr) -> uintptr { return a }
+main :: proc() -> int {
+	if f(max(64, 8)) != 64 { return 1 }
+	if f(min(200, 100)) != 100 { return 2 }
+	if f(max(64, align_of(u8))) != 64 { return 3 }
+	if f(max(align_of(u8), 64)) != 64 { return 4 }
+	if generic_local(u8) % 64 != 0 { return 5 }
+	x: int = 5
+	if max(x, 8) != 8 { return 6 }
+	return 42
+}'
+
 build_and_run cast_expressions 42 'package main
 main :: proc() -> int {
 	x := 10

@@ -25224,6 +25224,29 @@ checked_const_int_value :: proc(expr: ^checked.Expr) -> (u64, bool) {
 			v2, ok2 := checked_const_int_value(expr.left)
 			return 0 - v2, ok2
 		}
+	case .Min_Max:
+		// Constant min/max: fold the arguments. Comparisons are signed, like
+		// the other operators of this helper (untyped ints are signed, and
+		// the checked args of one min/max share a type).
+		if len(expr.args) == 0 {
+			return 0, false
+		}
+		v, ok := checked_const_int_value(expr.args[0])
+		if !ok {
+			return 0, false
+		}
+		for a in expr.args[1:] {
+			av, aok := checked_const_int_value(a)
+			if !aok {
+				return 0, false
+			}
+			if expr.or_index == 1 {
+				if i64(av) > i64(v) { v = av }
+			} else if i64(av) < i64(v) {
+				v = av
+			}
+		}
+		return v, true
 	}
 	return 0, false
 }
@@ -25756,6 +25779,16 @@ is_const_int_expr :: proc(expr: ^checked.Expr) -> bool {
 		return expr.left != nil && is_const_int_expr(expr.left)
 	case .Ternary:
 		return expr.left != nil && expr.left.kind == .Bool_Literal && expr.right != nil && expr.low != nil && is_const_int_expr(expr.right) && is_const_int_expr(expr.low)
+	case .Min_Max:
+		if len(expr.args) == 0 {
+			return false
+		}
+		for a in expr.args {
+			if a == nil || !is_const_int_expr(a) {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
