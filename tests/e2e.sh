@@ -9833,6 +9833,147 @@ main :: proc() -> int {
 build_and_run bit_set_one_word_algebra 42 "$BIT_SET_ALGEBRA"
 build_and_run_ssa bit_set_one_word_algebra 42 "$BIT_SET_ALGEBRA"
 
+# A file-scope constant of a matrix type with an f16 element type wrote only
+# the integral elements: a float literal kept its default f64 type, and the
+# 2-byte slot writer truncated the f64 bit pattern instead of rounding to f16.
+F16_MATRIX_CONST='package main
+M3h :: matrix[3, 3]f16
+K :: M3h{0, -3, -3, 0.25, 0, 8, 0.5, 31, 0.5}
+main :: proc() -> int {
+	k := K
+	a := transmute([9]u16)k
+	want := [9]u16{0x0000, 0x3400, 0x3800, 0xc200, 0x0000, 0x4fc0, 0xc200, 0x4800, 0x3800}
+	for i in 0 ..< 9 {
+		if a[i] != want[i] { return 1 + i }
+	}
+	return 42
+}'
+build_and_run f16_matrix_const_aggregate 42 "$F16_MATRIX_CONST"
+build_and_run_ssa f16_matrix_const_aggregate 42 "$F16_MATRIX_CONST"
+
+# The parenthesized cast form of a scalar-to-matrix constant conversion
+# ((M)(2), (M)(1.5), (M)(-2)) must build the diagonal image like M(2).
+MATRIX_CONST_CAST='package main
+M2 :: matrix[2, 2]f32
+M2h :: matrix[2, 2]f16
+K1 :: (M2)(2)
+K2 :: (M2)(1.5)
+K3 :: (M2h)(1)
+K4 :: (M2)(-2)
+main :: proc() -> int {
+	a := transmute([4]u32)K1
+	if a[0] != 0x40000000 || a[1] != 0 || a[2] != 0 || a[3] != 0x40000000 { return 1 }
+	b := transmute([4]u32)K2
+	if b[0] != 0x3fc00000 || b[3] != 0x3fc00000 || b[1] != 0 || b[2] != 0 { return 2 }
+	h := transmute([4]u16)K3
+	if h[0] != 0x3c00 || h[3] != 0x3c00 || h[1] != 0 || h[2] != 0 { return 3 }
+	n := transmute([4]u32)K4
+	if n[0] != 0xc0000000 || n[3] != 0xc0000000 || n[1] != 0 { return 4 }
+	return 42
+}'
+build_and_run matrix_const_cast_broadcast 42 "$MATRIX_CONST_CAST"
+build_and_run_ssa matrix_const_cast_broadcast 42 "$MATRIX_CONST_CAST"
+
+# m * -2: the negated literal is an untyped constant, and the scalar operand
+# becomes the diagonal matrix, so off-diagonal Inf*0 is a NaN and m*2 scales
+# the columns of the stored matrix.
+MATRIX_SCALAR_NEG='package main
+M2 :: matrix[2, 2]f32
+main :: proc() -> int {
+	m := M2{1, 2, 3, 4}
+	a := m * -2
+	if a[0, 0] != -2 || a[0, 1] != -4 || a[1, 0] != -6 || a[1, 1] != -8 { return 1 }
+	inf := f32(3.4e38) * f32(10)
+	mi := M2{inf, 0, 0, 1}
+	r := mi * 2
+	if r[0, 0] != inf { return 2 }
+	if r[0, 1] == r[0, 1] { return 3 }
+	if r[1, 0] != 0 || r[1, 1] != 2 { return 4 }
+	c := mi
+	c *= 2
+	if c[0, 1] == c[0, 1] { return 5 }
+	return 42
+}'
+build_and_run matrix_scalar_neg_diag 42 "$MATRIX_SCALAR_NEG"
+build_and_run_ssa matrix_scalar_neg_diag 42 "$MATRIX_SCALAR_NEG"
+
+# Matrix-to-matrix conversions of the same shape convert every element
+# (f32 -> f16 rounds, f32 -> f64 widens, and back).
+MATRIX_CONVERT_ELEM='package main
+M2f :: matrix[2, 2]f32
+M2h :: matrix[2, 2]f16
+M2d :: matrix[2, 2]f64
+main :: proc() -> int {
+	a := M2f{1.5, -2.25, 0.125, 65504}
+	h := M2h(a)
+	ha := transmute([4]u16)h
+	if ha[0] != 0x3e00 || ha[1] != 0x3000 || ha[2] != 0xc080 || ha[3] != 0x7bff { return 1 }
+	d := M2d(a)
+	da := transmute([4]u64)d
+	if da[0] != 0x3ff8000000000000 || da[2] != 0xc002000000000000 { return 2 }
+	back := M2f(d)
+	if back[0, 0] != 1.5 || back[0, 1] != -2.25 { return 3 }
+	return 42
+}'
+build_and_run matrix_convert_elem 42 "$MATRIX_CONVERT_ELEM"
+build_and_run_ssa matrix_convert_elem 42 "$MATRIX_CONVERT_ELEM"
+
+# A SIMD-able square matrix product reduces its dot products pairwise, like
+# llvm_vector_mul_pairwise_reduce_add: (1e8 + 1) + (-1e8 + 1) is 0, while a
+# left-to-right sum gives 1.
+MATRIX_SIMD_DOT='package main
+M4 :: matrix[4, 4]f32
+A :: M4{1e8, 1, -1e8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+B :: M4{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}
+main :: proc() -> int {
+	c := A * B
+	if c[0, 0] != 0 { return 1 }
+	v := A * [4]f32{1, 1, 1, 1}
+	if v[0] != 0 { return 2 }
+	return 42
+}'
+build_and_run matrix_simd_dot_order 42 "$MATRIX_SIMD_DOT"
+build_and_run_ssa matrix_simd_dot_order 42 "$MATRIX_SIMD_DOT"
+
+# Quaternion division follows base:runtime quo_quaternionN (reciprocal of the
+# norm, then r*q sums left to right), and abs sums real first - not storage
+# order, not naive division. All exact bit patterns.
+QUATERNION_ROUNDING='package main
+main :: proc() -> int {
+	q: quaternion128 = quaternion(imag=1, jmag=-1, kmag=-3, real=0.125)
+	r: quaternion128 = quaternion(imag=-16, jmag=-16, kmag=1e-8, real=1.5)
+	res := q / r
+	if transmute(u32)res.x != 0x3dcd1944 { return 1 }
+	if transmute(u32)res.y != 0xbdbd2b30 { return 2 }
+	if transmute(u32)res.z != 0x3d5b0996 { return 3 }
+	if transmute(u32)res.w != 0x39bf28f0 { return 4 }
+	pr := q * r
+	if transmute(u32)pr.x != 0xc2420000 { return 7 }
+	if transmute(u32)pr.y != 0x42320000 { return 8 }
+	if transmute(u32)pr.z != 0xc2120000 { return 9 }
+	if transmute(u32)pr.w != 0x3e400002 { return 10 }
+	q2: quaternion256 = quaternion(imag=0.125, jmag=1e8, kmag=1, real=-3)
+	if transmute(u64)abs(q2) != 0x4197d78400000004 { return 5 }
+	h: quaternion64 = quaternion(imag=0.25, jmag=2, kmag=-0.5, real=1.5)
+	if transmute(u16)abs(h) != 0x4120 { return 6 }
+	return 42
+}'
+build_and_run quaternion_div_abs_rounding 42 "$QUATERNION_ROUNDING"
+build_and_run_ssa quaternion_div_abs_rounding 42 "$QUATERNION_ROUNDING"
+
+# A complex value times an untyped float constant expression: 1.0/3.0 rounds
+# to f32 before the complex scalar multiply.
+COMPLEX_SCALAR_CONST='package main
+main :: proc() -> int {
+	c: complex64 = complex(1, 2)
+	r := c * (1.0/3.0)
+	if transmute(u32)real(r) != 0x3eaaaaab { return 1 }
+	if transmute(u32)imag(r) != 0x3f2aaaab { return 2 }
+	return 42
+}'
+build_and_run complex_scalar_const_expr 42 "$COMPLEX_SCALAR_CONST"
+build_and_run_ssa complex_scalar_const_expr 42 "$COMPLEX_SCALAR_CONST"
+
 # A scalar narrower than 64 bits converted to i128/u128 extends through 64
 # bits; the SSA backend used the narrow register as the low word and shifted
 # the high fill by 63 in the narrow type.
