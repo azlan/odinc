@@ -936,6 +936,29 @@ everywhere. Three runs found a divergence, all after a session-served edit:
   class - a small text difference that page alignment amplifies - is noted
   here as open.
 
+### Round 4 (2026-12-23): the two open cases closed
+
+**Case 1 (testing seed 5, `10` instead of `10.5`) - a real correctness bug,
+fixed.** The resumed session was not stale; the bug was in what happens when
+a resume is *rejected*. `compile_and_link` seeds its procedure-hash memo with
+the restored session's hashes and invalidates only the procedures re-checked
+during the attempt. On rejection the fallback full check builds a different
+program, but the memo stayed in use: the emission replay then saw a changed
+procedure as unchanged and replayed its old bytes, and the next session
+entry recorded hashes that did not describe its stored procedure records
+(so a later resume trusted the old tree). Constructed deterministically: a
+served main-body edit, a daemon restart, then a generic body edit (the
+resume attempt fails on a generic template) - the binary printed the old
+`7.5` instead of `10.5` before the fix and `10.5` after it. The fix destroys
+the memo when the resume is rejected. The testing seed-5 walk (200 steps)
+is clean afterwards; e2e `incremental_rejected_resume_resets_hash_memo`.
+
+**Case 2 (ols seeds 1 and 2, one page larger/smaller) - closed with
+evidence.** Re-run against current main twice each: every run 200 steps,
+0 findings (4/5 and 3/3 layout-only). The reach-set verification from round
+3 is the mechanism that can explain the closure; the OLS walk is
+deterministic now, so the runs are reproducible.
+
 ## M8.236 (tentative) - constant additions: a new top-level constant resumes
 
 Status: implemented for one added top-level constant whose name is new to the

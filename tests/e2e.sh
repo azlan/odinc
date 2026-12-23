@@ -24294,6 +24294,68 @@ else
 fi
 sweep_odinc KILL
 
+# A rejected resume must drop its seeded procedure-hash memo: the fallback
+# check builds a different program, and a stale hash let the emission replay
+# serve the old bytes for a procedure whose checked content had changed (the
+# generic's body edit was silently ignored).
+SP13_DIR="$TMP/sess_memo_proj"
+SP13_CACHE="$TMP/sess_memo_cache"
+mkdir -p "$SP13_DIR"
+cat > "$SP13_DIR/main.odin" <<'ODINEOF'
+package main
+
+import "core:fmt"
+
+gen :: proc(x: $T) -> T {
+	return x + 6
+}
+
+main :: proc() {
+	fmt.println(gen(1.5))
+}
+ODINEOF
+sp13_build() {
+	( cd "$SP13_DIR" && timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP13_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" "$@" )
+}
+if sp13_build build main.odin -o prog >/dev/null 2>&1 &&
+   [[ "$("$SP13_DIR/prog")" == "7.5" ]]; then
+	# A served main-body edit, so the daemon saves a session holding it.
+	sed -i 's/fmt.println(gen(1.5))/fmt.println(gen(1.5))\n\tfmt.println("m")/' "$SP13_DIR/main.odin"
+	sp13_ok=1
+	if sp13_build build main.odin -o prog >/dev/null 2>&1; then
+		sleep 0.5
+		sweep_odinc KILL
+		# The generic's body edit makes the resume attempt fail (a generic
+		# template cannot be re-checked procedure by procedure); the full
+		# check after it must not reuse the restored session's hashes.
+		sed -i 's/return x + 6/return x + 9/' "$SP13_DIR/main.odin"
+		if sp13_build build main.odin -o prog >"$TMP/sp13.out" 2>"$TMP/sp13.err"; then
+			if [[ "$("$SP13_DIR/prog")" != $'10.5\nm' ]]; then
+				sp13_ok=0
+				fail_echo "FAIL incremental_rejected_resume_resets_hash_memo: stale procedure emitted" >&2
+				"$SP13_DIR/prog" >&2 || true
+			fi
+		else
+			sp13_ok=0
+			fail_echo "FAIL incremental_rejected_resume_resets_hash_memo: rebuild failed" >&2
+			cat "$TMP/sp13.err" >&2
+		fi
+	else
+		sp13_ok=0
+		fail_echo "FAIL incremental_rejected_resume_resets_hash_memo: daemon edit failed" >&2
+	fi
+	if [[ $sp13_ok == 1 ]]; then
+		echo "ok   incremental_rejected_resume_resets_hash_memo"
+		pass=$((pass + 1))
+	else
+		fail=$((fail + 1))
+	fi
+else
+	fail_echo "FAIL incremental_rejected_resume_resets_hash_memo: seed build failed" >&2
+	fail=$((fail + 1))
+fi
+sweep_odinc KILL
+
 # A rejected resume must not leak its diagnostics into the fallback check:
 # after a daemon restart, a semantic error is reported exactly once (the full
 # build's diagnostic), and fixing it builds again.
