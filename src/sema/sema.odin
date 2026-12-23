@@ -8075,6 +8075,8 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				case 1: under_tu2 = types.U8
 				case 2: under_tu2 = types.U16
 				case 4: under_tu2 = types.U32
+				case 8: under_tu2 = types.U64
+				case 16: under_tu2 = types.U128
 				}
 			}
 			return Const_Value{type = types.TYPEID, int_value = u64(under_tu2)}, true
@@ -38829,6 +38831,8 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 					case 1: under_tu = types.U8
 					case 2: under_tu = types.U16
 					case 4: under_tu = types.U32
+					case 8: under_tu = types.U64
+					case 16: under_tu = types.U128
 					}
 				}
 				out := new_expr(c)
