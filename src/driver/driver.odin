@@ -1913,6 +1913,15 @@ compile_and_link :: proc(src_path, out_path: string, test_mode: bool = false, sh
 				// The imported state is discarded; the full check below builds
 				// its own program and session.
 				session_entry.valid = false
+				// The memo was seeded with the restored session's hashes and
+				// only the procedures re-checked during the attempt were
+				// invalidated. The fallback check builds a different program:
+				// keeping it would let the emission replay serve the old bytes
+				// for a procedure whose checked content changed, and the next
+				// session entry would record hashes that do not describe its
+				// stored procedure records.
+				proc_hash_memo_destroy(&memo)
+				memo_ready = false
 			}
 		}
 	}
