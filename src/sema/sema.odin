@@ -12270,6 +12270,9 @@ Checker :: struct {
 	const_env: ^Const_Env,
 	file_globals: []ast.Global_Decl,
 	ast_file: ^ast.File,
+	// Package-grouped procedure ranges over ast_file.procs (see
+	// enclosing_proc_index). Owned by check_impl and shared by Checker copies.
+	proc_ranges: ^Proc_Range_Index,
 	enums: ^[dynamic]Enum_Info,
 	diags: ^diag.List,
 	scopes: Scopes,
@@ -22315,7 +22318,7 @@ proc_check_poly_redecl :: proc(diags: ^diag.List, apd: ^ast.Proc) -> bool {
 // reference defers checking such a nested declaration until the enclosing
 // template is instantiated.
 @(private)
-proc_inside_template_decl :: proc(file: ^ast.File, apd_index: int) -> bool {
+proc_inside_template_decl :: proc(file: ^ast.File, apd_index: int, ranges: ^Proc_Range_Index) -> bool {
 	if file == nil || apd_index < 0 || apd_index >= len(file.procs) {
 		return false
 	}
@@ -22323,7 +22326,7 @@ proc_inside_template_decl :: proc(file: ^ast.File, apd_index: int) -> bool {
 	if apd.parent_proc_name == "" {
 		return false
 	}
-	enc := enclosing_proc_index(file, apd.pos, pkg_number(apd.name), apd_index)
+	enc := enclosing_proc_index(file, apd.pos, pkg_number(apd.name), apd_index, ranges)
 	for depth in 0 ..< 32 {
 		if enc < 0 {
 			return false
@@ -22335,7 +22338,7 @@ proc_inside_template_decl :: proc(file: ^ast.File, apd_index: int) -> bool {
 		if e.parent_proc_name == "" {
 			return false
 		}
-		enc = enclosing_proc_index(file, e.pos, pkg_number(e.name), enc)
+		enc = enclosing_proc_index(file, e.pos, pkg_number(e.name), enc, ranges)
 	}
 	return false
 }
@@ -22918,7 +22921,7 @@ enclosing_scope_push :: proc(c: ^Checker, apd_index: int, proc_index_of_apd: []i
 	}
 	enc := enc_pre
 	if enc < 0 {
-		enc = enclosing_proc_index(c.ast_file, apd.pos, pkg_number(apd.name), apd_index)
+		enc = enclosing_proc_index(c.ast_file, apd.pos, pkg_number(apd.name), apd_index, c.proc_ranges)
 	}
 	if enc < 0 || enc >= len(proc_index_of_apd) || proc_index_of_apd[enc] < 0 || proc_index_of_apd[enc] >= len(c.program.procs) {
 		return save
@@ -49392,29 +49395,105 @@ check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: b
 	return check_impl(file, diags, reachable_only, show_timings, session, false, nil, nil, interfaces, capture_insts, extra_reach, full_entry_package)
 }
 
+// Contiguous run of file.procs entries that belong to one package. The merge
+// appends the entry package's file first and then every imported file, so the
+// procedures of one package are adjacent in the flattened list.
+@(private)
+Proc_Pkg_Run :: struct {
+	pkg:   int,
+	start: int,
+	end:   int,
+}
+
+// Proc_Range_Index groups file.procs by package once per check.
+// enclosing_proc_index only ever considers one package but used to scan the
+// whole flattened list (thousands of procedures) on every call; it is called
+// per nested-procedure signature and per asm constant, so the scans added up.
+// Owned by check_impl's frame and shared by every Checker copy.
+@(private)
+Proc_Range_Index :: struct {
+	file:  ^ast.File,
+	procs: int,
+	runs:  [dynamic]Proc_Pkg_Run,
+}
+
+// proc_pkg_runs returns the package runs of `file`, building them on first use
+// (or when the file changed). nil when no index is available: callers then
+// fall back to the full scan.
+@(private)
+proc_pkg_runs :: proc(ranges: ^Proc_Range_Index, file: ^ast.File) -> []Proc_Pkg_Run {
+	if ranges == nil || file == nil {
+		return nil
+	}
+	if ranges.file != file || ranges.procs != len(file.procs) {
+		ranges.file = file
+		ranges.procs = len(file.procs)
+		clear(&ranges.runs)
+		if len(file.procs) > 0 {
+			start := 0
+			cur := pkg_number(file.procs[0].name)
+			for &p, i in file.procs {
+				if i == 0 {
+					continue
+				}
+				pk := pkg_number(p.name)
+				if pk != cur {
+					append(&ranges.runs, Proc_Pkg_Run{pkg = cur, start = start, end = i})
+					cur = pk
+					start = i
+				}
+			}
+			append(&ranges.runs, Proc_Pkg_Run{pkg = cur, start = start, end = len(file.procs)})
+		}
+	}
+	return ranges.runs[:]
+}
+
 // enclosing_proc_index returns the innermost procedure of `file` whose source
 // range contains `pos`, or -1 at file scope. Only procedures of `pkg` are
 // considered: imported packages are flattened into the same list and their
 // positions belong to other files. `exclude` skips one index (the procedure
 // being located itself).
 @(private)
-enclosing_proc_index :: proc(file: ^ast.File, pos: int, pkg: int, exclude: int = -1) -> int {
+enclosing_proc_index :: proc(file: ^ast.File, pos: int, pkg: int, exclude: int, ranges: ^Proc_Range_Index) -> int {
 	if file == nil {
 		return -1
 	}
 	best := -1
 	best_span := 0
-	for &p, i in file.procs {
-		if i == exclude {
+	runs := proc_pkg_runs(ranges, file)
+	if runs == nil {
+		for &p, i in file.procs {
+			if i == exclude {
+				continue
+			}
+			// Range test first: pkg_number scans the (long) mangled name, so it
+			// is only worth calling for the few procedures containing pos.
+			if p.pos <= pos && pos < p.end_pos && pkg_number(p.name) == pkg {
+				span := p.end_pos - p.pos
+				if best < 0 || span < best_span {
+					best = i
+					best_span = span
+				}
+			}
+		}
+		return best
+	}
+	for run in runs {
+		if run.pkg != pkg {
 			continue
 		}
-		// Range test first: pkg_number scans the (long) mangled name, so it is
-		// only worth calling for the few procedures containing pos.
-		if p.pos <= pos && pos < p.end_pos && pkg_number(p.name) == pkg {
-			span := p.end_pos - p.pos
-			if best < 0 || span < best_span {
-				best = i
-				best_span = span
+		for i in run.start ..< run.end {
+			if i == exclude {
+				continue
+			}
+			p := &file.procs[i]
+			if p.pos <= pos && pos < p.end_pos {
+				span := p.end_pos - p.pos
+				if best < 0 || span < best_span {
+					best = i
+					best_span = span
+				}
 			}
 		}
 	}
@@ -49448,7 +49527,7 @@ find_asm_const_at :: proc(c: ^Checker, name: string, pos: int, outer: int) -> in
 		if !nested || base != name {
 			continue
 		}
-		if enclosing_proc_index(c.ast_file, en.decl.pos, pkg_number(en.decl.name)) != outer {
+		if enclosing_proc_index(c.ast_file, en.decl.pos, pkg_number(en.decl.name), -1, c.proc_ranges) != outer {
 			continue
 		}
 		if en.decl.pos <= pos {
@@ -49829,7 +49908,7 @@ resolve_asm_body_consts :: proc(c: ^Checker, proc_index: int, ast_index: int, bo
 	// are in scope when its body is checked.
 	outer := -1
 	if c.ast_file != nil && ast_index >= 0 && ast_index < len(c.ast_file.procs) {
-		outer = enclosing_proc_index(c.ast_file, pos, pkg_number(c.ast_file.procs[ast_index].name), ast_index)
+		outer = enclosing_proc_index(c.ast_file, pos, pkg_number(c.ast_file.procs[ast_index].name), ast_index, c.proc_ranges)
 	}
 	i := 0
 	for i < len(body) {
@@ -51568,6 +51647,7 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		delete(instantiations)
 	}
+	proc_ranges: Proc_Range_Index
 	proc_index_of_apd := make([]int, len(file.procs))
 	defer delete(proc_index_of_apd)
 	for i in 0 ..< len(proc_index_of_apd) {
@@ -51578,7 +51658,7 @@ types.add_alias(&program.types, cd.name, tid)
 	deferred_nested_sigs := make([dynamic]Deferred_Nested_Sig, 0, 4)
 	defer delete(deferred_nested_sigs)
 	has_main := false
-	tmp_c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, diags = diags, ok = true, file_globals = file.globals, ast_file = file, iface_globals = iface_globals, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets, deferred_nested_sigs = &deferred_nested_sigs}
+	tmp_c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, diags = diags, ok = true, file_globals = file.globals, ast_file = file, proc_ranges = &proc_ranges, iface_globals = iface_globals, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets, deferred_nested_sigs = &deferred_nested_sigs}
 	is_template := make([]bool, len(file.procs))
 	defer delete(is_template)
 	for &apd, apd_index in file.procs {
@@ -51589,7 +51669,7 @@ types.add_alias(&program.types, cd.name, tid)
 		// Cheap path: procedures with no polymorphic names and no default
 		// expressions skip all the declaration-time validation below.
 		if has_poly_names || proc_has_default_expr(&apd) {
-			inside_tpl := proc_inside_template_decl(file, apd_index)
+			inside_tpl := proc_inside_template_decl(file, apd_index, &proc_ranges)
 			// Duplicate written `$T` declarations in a procedure signature are
 			// rejected at declaration time; nested declarations inside an
 			// uninstantiated generic procedure are checked when it instantiates.
@@ -51922,7 +52002,7 @@ types.add_alias(&program.types, cd.name, tid)
 
 		enc_sig := -1
 		if apd.parent_proc_name != "" {
-			enc_sig = enclosing_proc_index(file, apd.pos, pkg_number(apd.name), apd_index)
+			enc_sig = enclosing_proc_index(file, apd.pos, pkg_number(apd.name), apd_index, &proc_ranges)
 		}
 		for &param, pi_sig in apd.params {
 			ptype: types.ID = types.INVALID
@@ -53503,7 +53583,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 	}
-	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals, ast_file = file, reach = &reach, interfaces = interfaces, iface_globals = iface_globals, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets, deferred_nested_sigs = &deferred_nested_sigs}
+	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals, ast_file = file, proc_ranges = &proc_ranges, reach = &reach, interfaces = interfaces, iface_globals = iface_globals, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets, deferred_nested_sigs = &deferred_nested_sigs}
 	saved_check_env := check_const_env
 	check_const_env = &const_env
 	defer check_const_env = saved_check_env

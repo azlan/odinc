@@ -49,7 +49,7 @@ Str_Table :: struct($V: typeid) {
 }
 
 @(private)
-grow :: proc(t: ^Str_Table($V), min_cap: int) {
+grow :: proc(t: ^Str_Table($V), min_cap: int) #no_bounds_check {
 	if t.allocator.procedure == nil {
 		t.allocator = context.allocator
 	}
@@ -105,7 +105,7 @@ destroy :: proc(t: ^Str_Table($V)) {
 	t^ = {}
 }
 
-get :: proc(t: ^Str_Table($V), key: string) -> (V, bool) {
+get :: proc(t: ^Str_Table($V), key: string) -> (V, bool) #no_bounds_check {
 	if len(t.hashes) == 0 {
 		return {}, false
 	}
@@ -124,7 +124,7 @@ get :: proc(t: ^Str_Table($V), key: string) -> (V, bool) {
 
 // get_ptr returns a pointer to the stored value, or nil. Valid until the next
 // insert.
-get_ptr :: proc(t: ^Str_Table($V), key: string) -> ^V {
+get_ptr :: proc(t: ^Str_Table($V), key: string) -> ^V #no_bounds_check {
 	if len(t.hashes) == 0 {
 		return nil
 	}
@@ -141,7 +141,7 @@ get_ptr :: proc(t: ^Str_Table($V), key: string) -> ^V {
 	}
 }
 
-set :: proc(t: ^Str_Table($V), key: string, val: V) -> (old: V, existed: bool) {
+set :: proc(t: ^Str_Table($V), key: string, val: V) -> (old: V, existed: bool) #no_bounds_check {
 	if len(t.hashes) == 0 || t.count * 2 >= len(t.hashes) {
 		grow(t, t.count + 1)
 	}
@@ -167,7 +167,7 @@ set :: proc(t: ^Str_Table($V), key: string, val: V) -> (old: V, existed: bool) {
 // set_if_absent inserts key->val only when key is not present yet. One probe
 // serves both the get and the set of the common `if _, exists := ...;
 // !exists { ... }` pattern, which otherwise hashes the key twice.
-set_if_absent :: proc(t: ^Str_Table($V), key: string, val: V) -> (old: V, existed: bool) {
+set_if_absent :: proc(t: ^Str_Table($V), key: string, val: V) -> (old: V, existed: bool) #no_bounds_check {
 	if len(t.hashes) == 0 || t.count * 2 >= len(t.hashes) {
 		grow(t, t.count + 1)
 	}
