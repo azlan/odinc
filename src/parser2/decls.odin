@@ -120,7 +120,19 @@ parse_stmt_list :: proc(p: ^Parser) -> []^Node {
 	for p.curr_token.kind != .Token_case &&
 	    p.curr_token.kind != .Token_CloseBrace &&
 	    p.curr_token.kind != .Token_EOF {
+		before := p.curr_index
 		stmt := parse_stmt(p)
+		if p.curr_index == before && p.curr_token.kind != .Token_EOF {
+			// A malformed statement may consume nothing at all (e.g. a block
+			// statement at file scope reports an error and returns).  Without
+			// this the list would retry the same token forever: guarantee
+			// forward progress, resynchronizing like the generic bad-statement
+			// path does.
+			fix_advance_to_next_stmt(p)
+			if p.curr_index == before && p.curr_token.kind != .Token_EOF {
+				advance_token(p)
+			}
+		}
 		if stmt != nil && stmt.kind != .Empty_Stmt {
 			node_list_push(p.out, &tmp, stmt)
 			if stmt.kind == .Expr_Stmt && stmt.a != nil && stmt.a.kind == .Proc_Lit {

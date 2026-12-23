@@ -2318,6 +2318,18 @@ main :: proc() -> int {
 	x := 1 +
 }'
 
+# A `when` body that starts with a file-scope block statement reports an error
+# and consumes nothing; without a forward-progress guarantee the statement list
+# retried the same token forever (a hang, not an error).
+expect_reject when_block_no_progress "You cannot use a block statement in the file scope" 'package e
+when i){'
+
+expect_reject when_block_no_progress_nested "You cannot use a block statement in the file scope" 'package e
+when true {
+{
+}
+}'
+
 expect_reject redeclaration "redeclaration" 'package main
 main :: proc() -> int {
 	x := 1
