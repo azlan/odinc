@@ -5247,6 +5247,8 @@ const_run_scalar_type :: proc(tt: ^types.Table, id: types.ID) -> bool {
 // settings (procedure calls allowed, bounded steps, kept diagnostics).
 const_run_execute :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool, int) {
 	saved_run := e.is_run
+	saved_strict_run := env.strict_const
+	env.strict_const = false
 	saved_allow := env.allow_proc_calls
 	saved_max := env.max_run_steps
 	saved_used := env.run_steps_used
@@ -5261,6 +5263,7 @@ const_run_execute :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool, 
 	diags_before := len(env.diags.items)
 	cv, cv_ok := const_eval_expr(env, e, false)
 	e.is_run = saved_run
+	env.strict_const = saved_strict_run
 	env.allow_proc_calls = saved_allow
 	env.max_run_steps = saved_max
 	env.run_steps_used = saved_used
@@ -5271,6 +5274,7 @@ const_run_execute :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool, 
 
 @(private)
 Const_Run_Saved :: struct {
+	strict_const:  bool,
 	allow:         bool,
 	max_steps:     int,
 	steps_used:    int,
@@ -5284,6 +5288,7 @@ Const_Run_Saved :: struct {
 // Apply #run's execution settings for the duration of one evaluation.
 const_run_enter :: proc(env: ^Const_Env) -> Const_Run_Saved {
 	saved := Const_Run_Saved{
+		strict_const   = env.strict_const,
 		allow          = env.allow_proc_calls,
 		max_steps      = env.max_run_steps,
 		steps_used     = env.run_steps_used,
@@ -5299,11 +5304,16 @@ const_run_enter :: proc(env: ^Const_Env) -> Const_Run_Saved {
 	env.allow_implicit_context_calls = true
 	env.forbid_globals = true
 	env.allow_generic_calls = true
+	// #run execution is compile-time execution, not a constant
+	// expression: procedure calls inside it are allowed even when the
+	// enclosing declaration is strict.
+	env.strict_const = false
 	return saved
 }
 
 @(private)
 const_run_leave :: proc(env: ^Const_Env, saved: Const_Run_Saved) {
+	env.strict_const = saved.strict_const
 	env.allow_proc_calls = saved.allow
 	env.max_run_steps = saved.max_steps
 	env.run_steps_used = saved.steps_used
@@ -5832,6 +5842,9 @@ const_eval_run_multi :: proc(env: ^Const_Env, e: ^ast.Expr) -> ([]Const_Value, b
 	saved_forbid := env.forbid_globals
 	env.forbid_globals = true
 	defer env.forbid_globals = saved_forbid
+	saved_strict_cr := env.strict_const
+	env.strict_const = false
+	defer env.strict_const = saved_strict_cr
 	saved_allow := env.allow_proc_calls
 	saved_max := env.max_run_steps
 	saved_used := env.run_steps_used

@@ -3124,6 +3124,25 @@ pure :: proc "contextless" (x: int) -> int { return x * 2 }
 A :: pure(21)
 main :: proc() {}'
 
+expect_reject when_proc_reject "Non-constant condition" 'package main
+ising :: proc "contextless" (x: int) -> bool { return x == 2 }
+when ising(2) { A :: 1 } else { A :: 2 }
+main :: proc() {}'
+
+expect_reject rodata_var_read_reject "must have constant initialization" 'package main
+g1 := 7
+@(rodata)
+g := g1
+main :: proc() {}'
+
+build_and_run_output cstring_roundtrip 0 "len-ok" 'package main
+
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+	strlen :: proc(s: cstring) -> int ---
+}
+
 main :: proc() {
 	s: cstring = "abcdef"
 	if strlen(s) == 6 {
