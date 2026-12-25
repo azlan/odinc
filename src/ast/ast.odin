@@ -225,6 +225,9 @@ Stmt :: struct {
 	post: ^Stmt,
 	switch_var: string,
 	switch_var_pos: int,
+	// `#partial` was applied to this switch statement (enum switches and
+	// union type switches only; sema rejects it elsewhere).
+	is_partial: bool,
 	// Multi-name local declaration (`a, b := ...` / `a, b: T = ...`).
 	// Single-name declarations continue to use name/name_pos.
 	names: []string,

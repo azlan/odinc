@@ -206,6 +206,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 
 	case .Switch_Stmt:
 		s.kind = .Switch
+		s.is_partial = n.is_partial
 		s.expr = lower_expr(l, n.b)
 		s.cases = lower_switch_cases(l, n.c, false)
 		if n.a != nil {
@@ -216,6 +217,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 
 	case .Type_Switch_Stmt:
 		s.kind = .Switch
+		s.is_partial = n.is_partial
 		if n.a != nil && n.a.kind == .Assign_Stmt {
 			if len(n.a.list) > 0 && n.a.list[0] != nil {
 				name_node := n.a.list[0]

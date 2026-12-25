@@ -4420,7 +4420,64 @@ const_values_equal :: proc(a, b: Const_Value) -> bool {
 		return exact_compare(a.exact, b.exact) == 0
 	}
 	// Mixed int/float comparisons are rare in switch tags; ints compare bitwise.
-	return a.int_value == b.int_value && a.float_value == b.float_value
+	// Complex/quaternion components ride in the remaining float fields.
+	return a.int_value == b.int_value && a.float_value == b.float_value && a.imag_value == b.imag_value && a.j_value == b.j_value && a.k_value == b.k_value
+}
+
+// const_values_order_cmp orders two constant values for switch interval
+// cases: -1/0/1 for a vs b, ok=false when the values are not orderable
+// constants (including any NaN involvement, which never matches a range).
+@(private)
+const_values_order_cmp :: proc(env: ^Const_Env, a, b: Const_Value) -> (cmp: int, ok: bool) {
+	if a.type == types.STRING || b.type == types.STRING {
+		n := min(len(a.string_bytes), len(b.string_bytes))
+		for i in 0 ..< n {
+			if a.string_bytes[i] != b.string_bytes[i] {
+				return -1 if a.string_bytes[i] < b.string_bytes[i] else 1, true
+			}
+		}
+		if len(a.string_bytes) != len(b.string_bytes) {
+			return -1 if len(a.string_bytes) < len(b.string_bytes) else 1, true
+		}
+		return 0, true
+	}
+	if a.exact != nil && b.exact != nil {
+		return exact_compare(a.exact, b.exact), true
+	}
+	ka := types.kind_of(env.tt, a.type)
+	kb := types.kind_of(env.tt, b.type)
+	if ka == .F16 || ka == .F32 || ka == .F64 || kb == .F16 || kb == .F32 || kb == .F64 {
+		if a.float_value != a.float_value || b.float_value != b.float_value {
+			return 0, false
+		}
+		if a.float_value < b.float_value { return -1, true }
+		if a.float_value > b.float_value { return 1, true }
+		return 0, true
+	}
+	if a.int_hi != 0 || b.int_hi != 0 || ka == .I128 || ka == .U128 || kb == .I128 || kb == .U128 {
+		if types.is_signed_integer(env.tt, a.type) || types.is_signed_integer(env.tt, b.type) {
+			av := (i128(a.int_hi) << 64) | i128(a.int_value)
+			bv := (i128(b.int_hi) << 64) | i128(b.int_value)
+			if av < bv { return -1, true }
+			if av > bv { return 1, true }
+			return 0, true
+		}
+		av2 := (u128(a.int_hi) << 64) | u128(a.int_value)
+		bv2 := (u128(b.int_hi) << 64) | u128(b.int_value)
+		if av2 < bv2 { return -1, true }
+		if av2 > bv2 { return 1, true }
+		return 0, true
+	}
+	if types.is_signed_integer(env.tt, a.type) || types.is_signed_integer(env.tt, b.type) {
+		av := i64(a.int_value)
+		bv := i64(b.int_value)
+		if av < bv { return -1, true }
+		if av > bv { return 1, true }
+		return 0, true
+	}
+	if a.int_value < b.int_value { return -1, true }
+	if a.int_value > b.int_value { return 1, true }
+	return 0, true
 }
 
 @(private)
@@ -4613,6 +4670,19 @@ const_exec_stmts :: proc(env: ^Const_Env, stmts: []^ast.Stmt) -> (ret_val: Const
 				}
 				if match_idx >= 0 { continue }
 				for v in sc.values {
+					if has_tag && v.kind == .Range_Expr {
+						lo_cv_rc, lo_ok_rc := const_eval_expr(env, v.left, false)
+						hi_cv_rc, hi_ok_rc := const_eval_expr(env, v.right, false)
+						if lo_ok_rc && hi_ok_rc {
+							cmp_lo_rc, ok_lo_rc := const_values_order_cmp(env, tag, lo_cv_rc)
+							cmp_hi_rc, ok_hi_rc := const_values_order_cmp(env, tag, hi_cv_rc)
+							if ok_lo_rc && ok_hi_rc && cmp_lo_rc >= 0 && (v.assert_ok ? cmp_hi_rc <= 0 : cmp_hi_rc < 0) {
+								match_idx = si
+								break
+							}
+						}
+						continue
+					}
 					cv, cv_ok := const_eval_expr(env, v, false)
 					if !cv_ok { continue }
 					if has_tag {
@@ -45701,7 +45771,7 @@ switch_case_key :: proc(cv: Const_Value) -> string {
 	if len(cv.bytes) > 0 {
 		return fmt.tprintf("b%d:%.*s", cv.type, len(cv.bytes), cv.bytes)
 	}
-	return fmt.tprintf("v%d:%d:%d:%v:%v", cv.type, cv.int_value, cv.int_hi, cv.bool_value, cv.float_value)
+	return fmt.tprintf("v%d:%d:%d:%v:%v:%v:%v:%v", cv.type, cv.int_value, cv.int_hi, cv.bool_value, cv.float_value, cv.imag_value, cv.j_value, cv.k_value)
 }
 
 // rodata_assign_root names the variable an assignment target ultimately stores
@@ -45749,6 +45819,83 @@ switch_case_value_text :: proc(tt: ^types.Table, cv: Const_Value) -> string {
 		return fmt.tprintf("%v", cv.float_value)
 	}
 	return fmt.tprintf("%d", i64(cv.int_value))
+}
+
+// check_case_fallthroughs validates `fallthrough` placement in one case
+// body against the reference rules (docs/switch_diff.md): it must be the
+// last statement of the case clause, possibly nested at the tail through
+// bare blocks and `when` branches, and it is never allowed in a type
+// switch. Nested switches validate their own cases. Returns false (after
+// diagnosing) when any fallthrough is misplaced.
+@(private)
+check_case_fallthroughs :: proc(c: ^Checker, stmts: []^ast.Stmt, allow_tail: bool, is_type_switch: bool) -> bool {
+	ok := true
+	for st, i in stmts {
+		if st == nil {
+			continue
+		}
+		is_last := i == len(stmts) - 1
+		#partial switch st.kind {
+		case .Fallthrough:
+			if is_type_switch {
+				diag.add(c.diags, st.pos, "'fallthrough' statement not allowed within a type switch statement")
+				ok = false
+			} else if !allow_tail || !is_last {
+				diag.add(c.diags, st.pos, "'fallthrough' statement in illegal position, expected at the end of a 'case' block")
+				ok = false
+			}
+		case .Block:
+			if !check_case_fallthroughs(c, st.body, allow_tail && is_last, is_type_switch) {
+				ok = false
+			}
+		case .When:
+			if !check_case_fallthroughs(c, st.body, allow_tail && is_last, is_type_switch) {
+				ok = false
+			}
+			if !check_case_fallthroughs(c, st.else_body, allow_tail && is_last, is_type_switch) {
+				ok = false
+			}
+		case .Switch:
+			// A nested switch checks its own case clauses.
+		case .If:
+			if !check_case_fallthroughs(c, st.body, false, is_type_switch) {
+				ok = false
+			}
+			if !check_case_fallthroughs(c, st.else_body, false, is_type_switch) {
+				ok = false
+			}
+		case .For, .For_Iter:
+			if !check_case_fallthroughs(c, st.body, false, is_type_switch) {
+				ok = false
+			}
+		case .Defer:
+			if !check_case_fallthroughs(c, st.body, false, is_type_switch) {
+				ok = false
+			}
+		}
+	}
+	return ok
+}
+
+// checked_tail_fallthrough reports whether a checked case body ends in a
+// `fallthrough` (possibly nested at the tail through bare blocks and
+// `when` branches, which lower to blocks).
+@(private)
+checked_tail_fallthrough :: proc(stmts: []^checked.Stmt) -> bool {
+	if len(stmts) == 0 {
+		return false
+	}
+	last := stmts[len(stmts) - 1]
+	if last == nil {
+		return false
+	}
+	if last.kind == .Fallthrough {
+		return true
+	}
+	if last.kind == .Block {
+		return checked_tail_fallthrough(last.body)
+	}
+	return false
 }
 
 check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) #no_bounds_check {
@@ -48864,11 +49011,28 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 			tag_type = tag.type
 			tag_kind := types.kind_of(&c.program.types, tag_type)
-			if !types.is_integer_kind(tag_kind) && tag_kind != .Bool && (tag_kind != .F16 && tag_kind != .F32 && tag_kind != .F64) && tag_kind != .String && tag_kind != .CString && tag_kind != .Typeid && tag_kind != .Bit_Set && tag_kind != .Union && tag_kind != .Procedure && tag_kind != .Pointer && tag_kind != .Multi_Pointer && tag_kind != .Rawptr {
+			if !types.is_integer_kind(tag_kind) && tag_kind != .Bool && (tag_kind != .F16 && tag_kind != .F32 && tag_kind != .F64) && tag_kind != .String && tag_kind != .CString && tag_kind != .Typeid && tag_kind != .Bit_Set && tag_kind != .Union && tag_kind != .Procedure && tag_kind != .Pointer && tag_kind != .Multi_Pointer && tag_kind != .Rawptr && tag_kind != .Complex64 && tag_kind != .Complex128 && tag_kind != .Quaternion64 && tag_kind != .Quaternion128 && tag_kind != .Quaternion256 {
 diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or string, got %s", type_name(&c.program.types, tag_type))
 				return nil, false
 			}
 			s.expr = tag
+		}
+		if stmt.is_partial {
+			// The reference only allows `#partial` on enum switches and on
+			// union type switches (docs/switch_diff.md).
+			if is_type_switch {
+				if types.kind_of(&c.program.types, tag.left.type) != .Union {
+					diag.add(c.diags, stmt.pos, "#partial switch statement may only be used with a union")
+					return nil, false
+				}
+			} else if tag_type == types.INVALID || !types.is_enum(&c.program.types, strip_distinct_id(&c.program.types, tag_type)) {
+				pos_partial := stmt.pos
+				if stmt.expr != nil {
+					pos_partial = stmt.expr.pos
+				}
+				diag.add(c.diags, pos_partial, "#partial switch statement can be only used with an enum type")
+				return nil, false
+			}
 		}
 
 		s.label = stmt.label
@@ -49007,8 +49171,18 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 						values_ok = false
 						break
 					}
+					ce_type_orig_sw := ce.type
 					if stmt.expr != nil {
 						if ce.kind == .Range_Expr {
+							// Interval cases require an ordered tag type, like
+							// the reference ("Unordered type ... for an interval").
+							rk_sw := types.kind_of(&c.program.types, tag_type)
+							ordered_sw := types.is_integer_kind(rk_sw) || rk_sw == .F16 || rk_sw == .F32 || rk_sw == .F64 || rk_sw == .String || rk_sw == .CString || rk_sw == .Pointer || rk_sw == .Multi_Pointer || rk_sw == .Rawptr
+							if !ordered_sw {
+								diag.add(c.diags, av.pos, "Unordered type '%s', is invalid for an interval expression", type_name(&c.program.types, tag_type))
+								values_ok = false
+								break
+							}
 							if !coerce_expr(c, ce.left, tag_type) || !coerce_expr(c, ce.right, tag_type) {
 								diag.add(c.diags, av.pos, "case value has type %s, expected %s", type_name(&c.program.types, ce.type), type_name(&c.program.types, tag_type))
 								values_ok = false
@@ -49016,7 +49190,11 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 							}
 							ce.type = tag_type
 						} else if !coerce_expr(c, ce, tag_type) {
-							if !(ce.type == types.INT && types.is_integer(&c.program.types, tag_type) && is_const_int_expr(ce)) {
+							// An untyped integer constant never converts to an
+							// enum tag (the reference rejects `case 2:` on an
+							// enum switch); the exemption below is for plain
+							// integer tags only.
+							if !(ce.type == types.INT && types.is_integer(&c.program.types, tag_type) && is_const_int_expr(ce) && !types.is_enum(&c.program.types, strip_distinct_id(&c.program.types, tag_type))) {
 								diag.add(c.diags, av.pos, "case value has type %s, expected %s", type_name(&c.program.types, ce.type), type_name(&c.program.types, tag_type))
 								values_ok = false
 								break
@@ -49028,6 +49206,31 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 							diag.add(c.diags, av.pos, "switch case condition must be 'bool', got %s", type_name(&c.program.types, ce.type))
 							values_ok = false
 							break
+						}
+					}
+					if stmt.expr != nil && ce.kind != .Range_Expr {
+						// A case value whose type is the distinct-stripped form
+						// of the tag is a comparison mismatch in the reference
+						// (`case Color.Green` on a `distinct Color` tag, a plain
+						// `int` variable on a distinct-int tag). Untyped
+						// constants on a distinct tag still convert, so on a
+						// non-enum distinct tag only non-constant values are
+						// rejected; enums reject the base form outright.
+						base_tag_sw := strip_distinct_id(&c.program.types, tag_type)
+						if ce_type_orig_sw != tag_type && strip_distinct_id(&c.program.types, ce_type_orig_sw) == base_tag_sw {
+							reject_sw := false
+							if types.is_enum(&c.program.types, base_tag_sw) {
+								reject_sw = true
+							} else if types.is_distinct(&c.program.types, tag_type) {
+								if _, cq_ok_sw := const_eval_quiet(c, av, tag_type); !cq_ok_sw {
+									reject_sw = true
+								}
+							}
+							if reject_sw {
+								diag.add(c.diags, av.pos, "Cannot compare expression. Mismatched types '%s' and '%s'", type_name(&c.program.types, ce_type_orig_sw), type_name(&c.program.types, tag_type))
+								values_ok = false
+								break
+							}
 						}
 					}
 					values[vi] = ce
@@ -49047,6 +49250,60 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 					check_dup := k_tag != .Typeid && k_tag != .Union && k_tag != .Any && k_tag != .Pointer && k_tag != .Multi_Pointer && k_tag != .Rawptr && k_tag != .Procedure
 					for av, vi in ac.values {
 						if !check_dup || av == nil || values[vi] == nil {
+							continue
+						}
+						if values[vi].kind == .Range_Expr {
+							// Range cases enter the seen set by their constant
+							// bounds (both bounds for an inclusive range); enum
+							// ranges expand to every value in the interval, like
+							// the reference, so a member case inside the interval
+							// is a duplicate.
+							lo_cv_sw, lo_ok_sw := const_eval_quiet(c, av.left, tag_type)
+							hi_cv_sw, hi_ok_sw := const_eval_quiet(c, av.right, tag_type)
+							incl_sw := values[vi].or_index == 1
+							if types.is_enum(&c.program.types, strip_distinct_id(&c.program.types, tag_type)) {
+								if lo_ok_sw && hi_ok_sw {
+									lo_i_sw := i64(lo_cv_sw.int_value)
+									hi_i_sw := i64(hi_cv_sw.int_value)
+									span_sw := hi_i_sw - lo_i_sw
+									if span_sw >= 0 && span_sw < 1048576 {
+										for v_i_sw := lo_i_sw; incl_sw ? (v_i_sw <= hi_i_sw) : (v_i_sw < hi_i_sw); v_i_sw += 1 {
+											cv_sw: Const_Value
+											cv_sw.type = tag_type
+											cv_sw.int_value = u64(v_i_sw)
+											key_sw := switch_case_key(cv_sw)
+											if _, dup_sw := seen_cases[key_sw]; dup_sw {
+												diag.add(c.diags, av.pos, "Duplicate case '%s'", switch_case_value_text(&c.program.types, cv_sw))
+												values_ok = false
+												break
+											}
+											seen_cases[key_sw] = av.pos
+										}
+									}
+								}
+							} else {
+								if lo_ok_sw {
+									key_sw := switch_case_key(lo_cv_sw)
+									if _, dup_sw := seen_cases[key_sw]; dup_sw {
+										diag.add(c.diags, av.pos, "Duplicate case '%s'", switch_case_value_text(&c.program.types, lo_cv_sw))
+										values_ok = false
+										break
+									}
+									seen_cases[key_sw] = av.pos
+								}
+								if incl_sw && hi_ok_sw {
+									key_sw := switch_case_key(hi_cv_sw)
+									if _, dup_sw := seen_cases[key_sw]; dup_sw {
+										diag.add(c.diags, av.pos, "Duplicate case '%s'", switch_case_value_text(&c.program.types, hi_cv_sw))
+										values_ok = false
+										break
+									}
+									seen_cases[key_sw] = av.pos
+								}
+							}
+							if !values_ok {
+								break
+							}
 							continue
 						}
 						cv, cv_ok := const_eval_quiet(c, av, tag_type)
@@ -49090,6 +49347,14 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 				scopes_declare(&c.scopes, stmt.switch_var, bound_idx)
 				bound_pushed = true
 			}
+			if !check_case_fallthroughs(c, ac.body, true, is_type_switch) {
+				if bound_pushed {
+					scopes_pop(&c.scopes)
+				}
+				delete(cc.values)
+				cases_ok = false
+				break
+			}
 			body, body_ok := check_block(c, ac.body)
 			if bound_pushed {
 				scopes_pop(&c.scopes)
@@ -49100,14 +49365,103 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 				break
 			}
 			cc.body = body
-			for bs_ft in body {
-				if bs_ft.kind == .Fallthrough { cc.has_fallthrough = true }
-			}
+			cc.has_fallthrough = checked_tail_fallthrough(body)
 			append_fast(&cases, cc)
 		}
 		c.switch_depth -= 1
 		c.break_depth -= 1
 		pop_switch_label(c, stmt.label)
+		if cases_ok && !stmt.is_partial {
+			// Exhaustiveness, like the reference: a non-partial enum switch
+			// must cover every enum member (a default does not count), and a
+			// non-partial union type switch must cover every variant. Only
+			// constant case values cover (ranges expand over their interval;
+			// non-constant bounds cover nothing).
+			if is_type_switch {
+				base_ex := tag.left.type
+				if types.kind_of(&c.program.types, base_ex) == .Union {
+					unhandled_ex := make([dynamic]string, 0, 4)
+					defer delete(unhandled_ex)
+					for v_ex in types.union_data(&c.program.types, base_ex).variants {
+						if _, seen_ex := seen_type_cases[v_ex]; !seen_ex {
+							append_fast(&unhandled_ex, type_name(&c.program.types, v_ex))
+						}
+					}
+					if len(unhandled_ex) == 1 {
+						diag.add(c.diags, stmt.pos, "Unhandled switch case: %s\n\tSuggestion: Was '#partial switch' wanted?", unhandled_ex[0])
+						cases_ok = false
+					} else if len(unhandled_ex) > 1 {
+						b_ex := strings.builder_make()
+						strings.write_string(&b_ex, "Unhandled switch cases:")
+						for n_ex in unhandled_ex {
+							strings.write_string(&b_ex, "\n\t")
+							strings.write_string(&b_ex, n_ex)
+						}
+						diag.add(c.diags, stmt.pos, "%s\n\tSuggestion: Was '#partial switch' wanted?", strings.to_string(b_ex))
+						cases_ok = false
+					}
+				}
+			} else if stmt.expr != nil && types.is_enum(&c.program.types, strip_distinct_id(&c.program.types, tag_type)) {
+				if ei_ex := find_enum_info(c.enums, strip_distinct_id(&c.program.types, tag_type)); ei_ex != nil && len(ei_ex.members) > 0 {
+					covered_ex := make([]bool, len(ei_ex.members))
+					defer delete(covered_ex)
+					for ac_ex in stmt.cases {
+						for av_ex in ac_ex.values {
+							if av_ex == nil || ac_ex.is_default {
+								continue
+							}
+							if av_ex.kind == .Range_Expr {
+								lo_cv_ex, lo_ok_ex := const_eval_quiet(c, av_ex.left, tag_type)
+								hi_cv_ex, hi_ok_ex := const_eval_quiet(c, av_ex.right, tag_type)
+								if lo_ok_ex && hi_ok_ex {
+									lo_i_ex := i64(lo_cv_ex.int_value)
+									hi_i_ex := i64(hi_cv_ex.int_value)
+									// Inclusive iff the range is `..=` (the AST
+									// range node carries this in assert_ok).
+									incl_ex := av_ex.assert_ok
+									for m_ex, mi_ex in ei_ex.members {
+										mv_ex := i64(m_ex.value)
+										if (incl_ex && mv_ex >= lo_i_ex && mv_ex <= hi_i_ex) || (!incl_ex && mv_ex >= lo_i_ex && mv_ex < hi_i_ex) {
+											covered_ex[mi_ex] = true
+										}
+									}
+								}
+								continue
+							}
+							cv_ex, cv_ok_ex := const_eval_quiet(c, av_ex, tag_type)
+							if !cv_ok_ex {
+								continue
+							}
+							for m_ex, mi_ex in ei_ex.members {
+								if m_ex.value == cv_ex.int_value || i64(m_ex.value) == i64(cv_ex.int_value) {
+									covered_ex[mi_ex] = true
+								}
+							}
+						}
+					}
+					unhandled_ex2 := make([dynamic]string, 0, 4)
+					defer delete(unhandled_ex2)
+					for m_ex, mi_ex in ei_ex.members {
+						if !covered_ex[mi_ex] {
+							append_fast(&unhandled_ex2, m_ex.name)
+						}
+					}
+					if len(unhandled_ex2) == 1 {
+						diag.add(c.diags, stmt.pos, "Unhandled switch case: %s\n\tSuggestion: Was '#partial switch' wanted?", unhandled_ex2[0])
+						cases_ok = false
+					} else if len(unhandled_ex2) > 1 {
+						b_ex2 := strings.builder_make()
+						strings.write_string(&b_ex2, "Unhandled switch cases:")
+						for n_ex2 in unhandled_ex2 {
+							strings.write_string(&b_ex2, "\n\t")
+							strings.write_string(&b_ex2, n_ex2)
+						}
+						diag.add(c.diags, stmt.pos, "%s\n\tSuggestion: Was '#partial switch' wanted?", strings.to_string(b_ex2))
+						cases_ok = false
+					}
+				}
+			}
+		}
 		if !cases_ok {
 			for cc in cases {
 				delete(cc.values)
@@ -49171,6 +49525,10 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 	case .Fallthrough:
 		if c.switch_depth == 0 {
 			diag.add(c.diags, stmt.pos, "'fallthrough' is only allowed inside a switch")
+			return nil, false
+		}
+		if stmt.name != "" {
+			diag.add(c.diags, stmt.pos, "'fallthrough' cannot have a label")
 			return nil, false
 		}
 		return new_stmt(c, .Fallthrough, stmt.pos), true
