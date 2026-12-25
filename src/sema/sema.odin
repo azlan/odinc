@@ -55829,7 +55829,6 @@ types.add_alias(&program.types, cd.name, tid)
 	defer delete(global_retry)
 	global_retry_set: map[int]bool
 	defer delete(global_retry_set)
-	global_retry_pass := 0
 	global_first_pass := true
 	for {
 	for &gd, i in file.globals {
@@ -55889,17 +55888,21 @@ types.add_alias(&program.types, cd.name, tid)
 				pd_dn := len(env_dn.pending_global_reads)
 				val_dn, ok_dn := const_eval_expr(&env_dn, gd.expr, false)
 				tainted_dn := false
+				dep_dyn_dn := false
 				for pti_dn in pd_dn ..< len(env_dn.pending_global_reads) {
 					gti_dn := env_dn.pending_global_reads[pti_dn]
 					if gti_dn != i && gti_dn < len(global_init_done) && !global_init_done[gti_dn] {
 						tainted_dn = true
+						if program.dyn_globals != nil && program.dyn_globals[gti_dn] {
+							dep_dyn_dn = true
+						}
 					}
 				}
 				resize(&const_env.pending_global_reads, pd_dn)
 				diag.destroy(&scratch_dn)
 				if ok_dn && !tainted_dn {
 					// Folded: the ordinary constant path below commits it.
-				} else if tainted_dn && global_retry_pass < 32 {
+				} else if tainted_dn && !dep_dyn_dn {
 					global_init_done[i] = false
 					append(&global_retry, i)
 					continue
@@ -56199,7 +56202,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 			resize(&const_env.pending_global_reads, pd_start_p)
 			if !ptr_ok {
-				if ptr_dep && !ptr_dep_dyn && global_retry_pass < 32 {
+				if ptr_dep && !ptr_dep_dyn {
 					// The addressed global is initialized later in this pass.
 					global_init_done[i] = false
 					append(&global_retry, i)
@@ -56420,7 +56423,7 @@ types.add_alias(&program.types, cd.name, tid)
 				program.globals[i].zero_initialized = true
 				continue
 			}
-			if tainted_g && global_retry_pass < 32 {
+			if tainted_g {
 				// A dependency is not initialized yet: retry after this pass.
 				global_init_done[i] = false
 				resize(&diags.items, nd_gd)
@@ -56578,14 +56581,38 @@ types.add_alias(&program.types, cd.name, tid)
 			continue
 		}
 	}
-		if global_first_pass {
-			global_first_pass = false
-		} else {
-			global_retry_pass += 1
-		}
-		if len(global_retry) == 0 || global_retry_pass > 32 {
+		if len(global_retry) == 0 {
 			break
 		}
+		if !global_first_pass {
+			// Termination is progress-based, not a pass cap: a pass that
+			// completes none of the globals it retried means the remaining
+			// ones wait on each other (a declaration cycle, which the
+			// reference rejects). A fixed cap instead silently folded
+			// long acyclic chains with placeholder zeroes.
+			made_progress := false
+			for ri_prev in global_retry_set {
+				still_pending := false
+				for ri_new in global_retry {
+					if ri_new == ri_prev {
+						still_pending = true
+						break
+					}
+				}
+				if !still_pending {
+					made_progress = true
+					break
+				}
+			}
+			if !made_progress {
+				for ri_cyc in global_retry {
+					diag.add(diags, file.globals[ri_cyc].pos, "Cyclic initialization of '%s'", file.globals[ri_cyc].name)
+				}
+				global_valid = false
+				break
+			}
+		}
+		global_first_pass = false
 		delete(global_retry_set)
 		global_retry_set = make(map[int]bool, len(global_retry))
 		for ri in global_retry {
