@@ -8391,7 +8391,7 @@ main :: proc() -> int {
 	if f != 1.0 { return 2 }
 	u := transmute(u8)true
 	if u != 1 { return 3 }
-	b := transmute(bool, u8(0))
+	b := transmute(bool)u8(0)
 	if b { return 4 }
 	x := 42
 	ip := transmute(int)&x
@@ -9100,7 +9100,7 @@ main :: proc() -> int {
 	x := 42
 	p: ^int = &x
 	r: rawptr = p
-	q := transmute(^int, r)
+	q := transmute(^int)r
 	if q^ != 42 { return 1 }
 	if r == nil { return 2 }
 	s: cstring = "hi"
@@ -10733,7 +10733,7 @@ main :: proc() -> int {
 	earr := transmute([4]f32)e
 	if int(earr[0]) != -1 || int(earr[3]) != -4 { return 4 }
 	f := #simd[2]f64{1.5, 2.5}
-	farr := transmute([2]f64)f + f
+	farr := transmute([2]f64)(f + f)
 	if farr[0] != 3.0 || farr[1] != 5.0 { return 5 }
 	return 42
 }'
@@ -31094,7 +31094,7 @@ main :: proc() -> int {
 expect_reject cap_slice_rejected "'cap' is not supported for '\\[\\]int'" 'package main
 main :: proc() { s := []int{1}; _ = cap(s) }'
 
-expect_reject cap_soa_slice_rejected "'cap' is not supported for '#soa[slice]S'" 'package main
+expect_reject cap_soa_slice_rejected "'cap' is not supported for '#soa\\[slice\\]S'" 'package main
 S :: struct { x: int }
 main :: proc() { s: #soa[]S; _ = cap(s) }'
 
