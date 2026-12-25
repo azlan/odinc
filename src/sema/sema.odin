@@ -14144,6 +14144,11 @@ Checker :: struct {
 	// Nesting depth of `defer` bodies being checked: `#branch_location` is
 	// only valid inside one.
 	in_defer: int,
+	// (loop_depth, switch_depth) at each enclosing `defer` entry: an
+	// unlabeled break/continue inside a defer may only target a loop or
+	// switch entered within that defer, and a labeled branch is rejected
+	// in a defer outright (the reference's rule).
+	defer_bases: [dynamic][2]int,
 	ok: bool,
 	alias_templates: map[int]Template_Alias,
 	proc_aliases: map[int]int,
@@ -17268,6 +17273,10 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	}
 	saved_in_defer_inst := c.in_defer
 	c.in_defer = 0
+	saved_defer_bases_inst := len(c.defer_bases)
+	saved_bases_copy_inst := make([][2]int, saved_defer_bases_inst)
+	for b_inst, bi_inst in c.defer_bases { saved_bases_copy_inst[bi_inst] = b_inst }
+	resize(&c.defer_bases, 0)
 	saved_lcm_inst := len(c.local_const_marks)
 	c.instantiation_depth += 1
 	stmts_start_inst := len(c.procedure.stmts)
@@ -17288,6 +17297,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		c.ok = false
 	}
 	c.in_defer = saved_in_defer_inst
+	resize(&c.defer_bases, saved_defer_bases_inst)
+	for b_inst, bi_inst in saved_bases_copy_inst { c.defer_bases[bi_inst] = b_inst }
 	if !force_local_const_marks(c, saved_lcm_inst) {
 		c.ok = false
 	}
@@ -50270,11 +50281,18 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 
 	case .Break:
 		if stmt.name != "" {
+			if c.in_defer > 0 {
+				diag.add(c.diags, stmt.pos, "A labelled 'break' cannot be used within a 'defer'")
+				return nil, false
+			}
 			if !find_label_in(c.break_labels, stmt.name) {
 				diag.add(c.diags, stmt.pos, "unknown loop label '%s'", stmt.name)
 				return nil, false
 			}
 		} else if c.loop_depth == 0 && c.switch_depth == 0 {
+			diag.add(c.diags, stmt.pos, "'break' is only allowed inside a loop or switch")
+			return nil, false
+		} else if len(c.defer_bases) > 0 && c.loop_depth == c.defer_bases[len(c.defer_bases) - 1][0] && c.switch_depth == c.defer_bases[len(c.defer_bases) - 1][1] {
 			diag.add(c.diags, stmt.pos, "'break' is only allowed inside a loop or switch")
 			return nil, false
 		}
@@ -50294,7 +50312,15 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 		return new_stmt(c, .Fallthrough, stmt.pos), true
 
 	case .Continue:
+		if stmt.name != "" && c.in_defer > 0 {
+			diag.add(c.diags, stmt.pos, "A labelled 'continue' cannot be used within a 'defer'")
+			return nil, false
+		}
 		if c.loop_depth == 0 {
+			diag.add(c.diags, stmt.pos, "'continue' is only allowed inside a loop")
+			return nil, false
+		}
+		if stmt.name == "" && len(c.defer_bases) > 0 && c.loop_depth == c.defer_bases[len(c.defer_bases) - 1][0] {
 			diag.add(c.diags, stmt.pos, "'continue' is only allowed inside a loop")
 			return nil, false
 		}
@@ -50330,6 +50356,8 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 		s := new_stmt(c, .Defer, stmt.pos)
 		c.in_defer += 1
 		defer c.in_defer -= 1
+		append_fast(&c.defer_bases, [2]int{c.loop_depth, c.switch_depth})
+		defer resize(&c.defer_bases, len(c.defer_bases) - 1)
 		if stmt.expr != nil {
 			expr := check_expr(c, stmt.expr, false)
 			if expr == nil {
