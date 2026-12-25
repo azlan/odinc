@@ -4813,8 +4813,17 @@ const_exec_stmts :: proc(env: ^Const_Env, stmts: []^ast.Stmt) -> (ret_val: Const
 				// (it assigns a global, allocates, ...) makes the whole
 				// body non-constant: swallowing the failure would fold
 				// the outer call and silently drop the side effects.
+				// Compiler-generated statement calls (range-loop bound
+				// checks and the like, `__name` without a package `$`)
+				// are exempt: they have no interpreted body to run.
 				if !expr_ok && stmt.expr.kind == .Call {
-					return {}, .Normal, false
+					callee_sc := stmt.expr.name
+					if callee_sc == "" && stmt.expr.left != nil {
+						callee_sc = stmt.expr.left.name
+					}
+					if !(strings.has_prefix(callee_sc, "__") && !strings.contains(callee_sc, "$")) {
+						return {}, .Normal, false
+					}
 				}
 			}
 		case .Using:
