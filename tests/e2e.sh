@@ -31047,6 +31047,29 @@ main :: proc() -> int {
 	return 0
 }'
 
+# cap() is rejected on slices (plain, #soa and through a pointer); arrays,
+# dynamic arrays and maps keep their capacity.
+expect_reject cap_slice_rejected "'cap' is not supported for '\\[\\]int'" 'package main
+main :: proc() { s := []int{1}; _ = cap(s) }'
+
+expect_reject cap_soa_slice_rejected "'cap' is not supported for '#soa\\[\\]S'" 'package main
+S :: struct { x: int }
+main :: proc() { s: #soa[]S; _ = cap(s) }'
+
+expect_reject cap_pointer_slice_rejected "cap" 'package main
+main :: proc() { s: []int; p := &s; _ = cap(p) }'
+
+build_and_run cap_supported_kinds 0 'package main
+
+main :: proc() -> int {
+	a := [3]int{}
+	d: [dynamic]int
+	fd: [dynamic; 4]int
+	m: map[int]int
+	if cap(a) != 3 || cap(d) != 0 || cap(fd) != 4 || cap(m) != 0 { return 1 }
+	return 0
+}'
+
 # --- package identity and reached paths --------------------------------------
 # (official tests/issues/test_paths_identity) Two import spellings of the same
 # directory - the real name and a symlink to it - are ONE package.

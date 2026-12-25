@@ -40463,12 +40463,11 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				return out
 			}
 			if arg_kind == .Slice {
-				out := new_expr(c)
-				out.kind = .Len
-				out.type = types.INT
-				out.pos = e.pos
-				out.left = arg
-				return out
+				// The reference rejects cap() on a slice (and on a pointer
+				// to one): only arrays, dynamic arrays and maps have a
+				// capacity distinct from their length.
+				diag.add(c.diags, e.pos, "'cap' is not supported for '%s'", type_name(&c.program.types, arg.type))
+				return nil
 			}
 			if arg_kind == .Soa {
 				sk_cp := types.info_of(&c.program.types, arg.type).soa_kind
@@ -40479,6 +40478,11 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 					out.pos = e.pos
 					out.int_value = u64(types.info_of(&c.program.types, arg.type).array_len)
 					return out
+				}
+				if sk_cp == 2 {
+					// An #soa slice has no capacity of its own either.
+					diag.add(c.diags, e.pos, "'cap' is not supported for '%s'", type_name(&c.program.types, arg.type))
+					return nil
 				}
 				out := new_expr(c)
 				out.kind = .Cap if sk_cp == 3 else .Len
