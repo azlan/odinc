@@ -31070,6 +31070,53 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A shift amount must be an unsigned integer (or an untyped constant, or a
+# len/cap result); typed signed amounts, distinct signed types, runes and
+# enums are rejected.
+expect_reject shift_signed_amount_rejected "Shift amount 'i64(1)' must be an unsigned integer" 'package main
+main :: proc() { x := 8; _ = x >> i64(1) }'
+
+expect_reject shift_signed_var_rejected "Shift amount 'n' must be an unsigned integer" 'package main
+main :: proc() { x := 8; n: int = 1; _ = x >> n }'
+
+expect_reject shift_enum_amount_rejected "must be an unsigned integer" 'package main
+E :: enum { A = 1 }
+main :: proc() { x := 8; _ = x >> E.A }'
+
+expect_reject shift_rune_amount_rejected "must be an unsigned integer" 'package main
+main :: proc() { x := 8; n: rune = 97; _ = x >> n }'
+
+expect_reject shift_compound_signed_rejected "Shift amount 'n' must be an unsigned integer" 'package main
+main :: proc() { x := 8; n: int = 1; x <<= n; _ = x }'
+
+expect_reject shift_typed_const_rejected "Shift amount 'N' must be an unsigned integer" 'package main
+N :: i64(1)
+main :: proc() { x := 8; _ = x >> N }'
+
+build_and_run shift_sizeof_const_amounts 64 'package main
+
+BITS :: 8 * size_of(u64) - 1
+
+main :: proc() -> int {
+	x := u64(1) << 63
+	if (x >> BITS) != 1 { return 1 }
+	return 64
+}'
+
+build_and_run shift_unsigned_amounts 64 'package main
+
+main :: proc() -> int {
+	x := 256
+	n: uint = 2
+	b: byte = 1
+	s := "abc"
+	if (x >> n) != 64 { return 1 }
+	if (x << b) != 512 { return 2 }
+	if (x >> 1) != 128 { return 3 }
+	if (x >> len(s)) != 32 { return 4 }
+	return 64
+}'
+
 # --- package identity and reached paths --------------------------------------
 # (official tests/issues/test_paths_identity) Two import spellings of the same
 # directory - the real name and a symlink to it - are ONE package.

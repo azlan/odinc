@@ -28991,6 +28991,101 @@ ast_is_untyped_float_const_depth :: proc(c: ^Checker, e: ^ast.Expr, depth: int) 
 	return false
 }
 
+// shift_amount_untyped_const reports whether a shift amount is an untyped
+// integer constant: a literal (checked as an Int_Literal, including a
+// folded untyped constant), or an AST constant expression whose constant
+// declarations are themselves untyped. A typed constant declaration such
+// as `N :: i64(1)` does not qualify.
+@(private)
+shift_amount_untyped_const :: proc(c: ^Checker, e: ^ast.Expr, depth: int) -> bool {
+	if e == nil || depth > 16 {
+		return false
+	}
+	#partial switch e.kind {
+	case .Int_Literal, .Char_Literal:
+		return true
+	case .Ident:
+		if c == nil || scopes_lookup(&c.scopes, e.name) >= 0 {
+			return false
+		}
+		if c.const_env != nil {
+			if idx := find_const(c.const_env, e.name); idx >= 0 {
+				return shift_amount_untyped_const(c, c.const_env.entries[idx].decl.expr, depth + 1)
+			}
+		}
+		return false
+	case .Unary:
+		return e.unary_op != .Not && shift_amount_untyped_const(c, e.left, depth + 1)
+	case .Binary:
+		return shift_amount_untyped_const(c, e.left, depth + 1) && shift_amount_untyped_const(c, e.right, depth + 1)
+	case .Call:
+		// Unsigned (or len/cap) builtin results are acceptable leaves of
+		// a constant shift amount: `_DIGIT_BITS :: 8 * size_of(DIGIT) - 1`
+		// has the unsigned type of size_of in the reference.
+		return e.name == "size_of" || e.name == "align_of" || e.name == "len" || e.name == "cap"
+	}
+	return false
+}
+
+// shift_amount_check diagnoses a shift amount that is not an unsigned
+// integer: typed signed amounts (variables, distinct signed types, runes)
+// and enums are rejected by the reference, while untyped integer
+// constants and len/cap results are accepted.
+@(private)
+shift_amount_check :: proc(c: ^Checker, right: ^checked.Expr, right_ast: ^ast.Expr, pos: int) -> bool {
+	tt := &c.program.types
+	rt := strip_distinct_id(tt, right.type)
+	if types.is_enum(tt, rt) {
+		diag.add(c.diags, pos, "Shift amount '%s' must be an unsigned integer", expr_text(right_ast) if right_ast != nil else "?")
+		return false
+	}
+	// A folded Int_Literal of the default int type counts as untyped
+	// unless the source form names a constant whose declaration is
+	// itself typed (`N :: int(1)` folds to the same checked shape).
+	typed_const_ident := false
+	{
+		x := right_ast
+		for x != nil {
+			#partial switch x.kind {
+			case .Ident:
+				if scopes_lookup(&c.scopes, x.name) < 0 && c.const_env != nil && find_const(c.const_env, x.name) >= 0 {
+					typed_const_ident = true
+				}
+				x = nil
+			case .Unary:
+				x = x.left
+			case .Binary:
+				if shift_amount_untyped_const(c, x.left, 0) || shift_amount_untyped_const(c, x.right, 0) {
+					x = nil
+				} else if !shift_amount_untyped_const(c, x.left, 0) {
+					x = x.left
+				} else {
+					x = x.right
+				}
+			case:
+				x = nil
+			}
+		}
+	}
+	// A constant whose declared value has an unsigned type (e.g.
+	// `_DIGIT_BITS :: 8 * size_of(DIGIT) - 1`, a uintptr) is an unsigned
+	// shift amount even when the checked node carries the default int.
+	const_unsigned := false
+	if right_ast != nil && right_ast.kind == .Ident && scopes_lookup(&c.scopes, right_ast.name) < 0 && c.const_env != nil {
+		if idx := find_const(c.const_env, right_ast.name); idx >= 0 {
+			vt := strip_distinct_id(tt, c.const_env.entries[idx].value.type)
+			if types.is_integer(tt, vt) && !types.is_signed_integer(tt, vt) {
+				const_unsigned = true
+			}
+		}
+	}
+	if types.is_signed_integer(tt, rt) && !const_unsigned && right.kind != .Len && right.kind != .Cap && !shift_amount_untyped_const(c, right_ast, 0) && !(right.kind == .Int_Literal && right.type == types.INT && !typed_const_ident) {
+		diag.add(c.diags, pos, "Shift amount '%s' must be an unsigned integer", expr_text(right_ast) if right_ast != nil else "?")
+		return false
+	}
+	return true
+}
+
 @(private)
 ast_is_untyped_int_const :: proc(c: ^Checker, e: ^ast.Expr) -> bool {
 	if e == nil {
@@ -32100,6 +32195,9 @@ diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float ope
 			}
 			if !types.is_integer(&c.program.types, left.type) || !types.is_integer(&c.program.types, right.type) {
 				diag.add(c.diags, e.pos, "shift requires integer operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+				return nil
+			}
+			if !shift_amount_check(c, right, e.right, e.pos) {
 				return nil
 			}
 			out.type = left.type
@@ -44647,6 +44745,9 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 					}
 				}
 			}
+			if (stmt.assign_op == .Shl || stmt.assign_op == .Shr) && !shift_amount_check(c, rhs, stmt.expr, stmt.pos) {
+				return nil, false
+			}
 			final_rhs := rhs
 			if stmt.assign_op != .Set {
 				// Complex/quaternion map values: the hand-built binary below
@@ -44758,6 +44859,9 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 					return nil, false
 				}
 			}
+		}
+		if (stmt.assign_op == .Shl || stmt.assign_op == .Shr) && !shift_amount_check(c, rhs, stmt.expr, stmt.pos) {
+			return nil, false
 		}
 		if rhs.kind == .Local && rhs.local >= 0 && rhs.local < len(c.procedure.locals) && c.procedure.locals[rhs.local].is_ref && types.kind_of(&c.program.types, rhs.type) == .Pointer {
 			rhs_elem := types.elem_of(&c.program.types, rhs.type)
