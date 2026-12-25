@@ -637,6 +637,30 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			idx_decl.expr = zero
 		}
 
+		// Inclusive ranges get a hidden "done" flag, set by the post
+		// statement when the counter reaches the end bound. This mirrors
+		// the oracle's wrapping check after the body (`curr != upper`
+		// gates the increment): it terminates narrow-integer ranges whose
+		// counter would wrap (`u8(0)..=255`), and - unlike an
+		// iteration-count guard `idx < int(end) - int(low) + 1` - it is
+		// exact for float bounds (truncating both bounds miscounts
+		// ranges like `-1.5..=1.5` or `-0.25..=2.75`).
+		done_name := arena_str_int(l, "__range_done_", u64(l.range_counter))
+		done_decl: ^ast.Stmt = nil
+		if inclusive {
+			done_decl = new_stmt_node(l)
+			done_decl.kind = .Var_Decl
+			done_decl.loop_var = true
+			done_decl.pos = int(name_pos)
+			done_decl.name = done_name
+			done_decl.name_pos = int(name_pos)
+			fals := new_expr_node(l)
+			fals.kind = .Bool_Literal
+			fals.pos = int(name_pos)
+			fals.bool_value = false
+			done_decl.expr = fals
+		}
+
 		// The bounds are lowered into temps in the enclosing block: the low
 		// bound once, the end bound once before the loop and again in the
 		// loop's post statement. The oracle re-evaluates the end expression on
@@ -694,36 +718,22 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		if inclusive {
 			// The value condition alone never ends when the element type
 			// wraps (`for v in u8(0)..=255`): the oracle adds a wrapping
-			// check after the body. Here the iteration count, derived from
-			// the end value the condition just read, bounds the loop instead.
-			sub := new_expr_node(l)
-			sub.kind = .Binary
-			sub.binary_op = .Sub
-			sub.pos = int(name_pos)
-			sub.left = range_int_cast(l, ident_expr(l, end_name, int(name_pos)), int(name_pos))
-			sub.right = range_int_cast(l, ident_expr(l, low_name, int(name_pos)), int(name_pos))
-			add := new_expr_node(l)
-			add.kind = .Binary
-			add.binary_op = .Add
-			add.pos = int(name_pos)
-			add.left = sub
-			one := new_expr_node(l)
-			one.kind = .Int_Literal
-			one.pos = int(name_pos)
-			one.int_value = 1
-			add.right = one
-			guard := new_expr_node(l)
-			guard.kind = .Binary
-			guard.binary_op = .Lt
-			guard.pos = int(name_pos)
-			guard.left = ident_expr(l, idx_name, idx_pos)
-			guard.right = add
+			// check after the body. Here the post statement sets the done
+			// flag when the counter reaches the end (see done_decl), and
+			// the condition stops on it. Const ranges still work when the
+			// counter never reaches the end because the end moved: the
+			// value condition fails first.
+			not_done := new_expr_node(l)
+			not_done.kind = .Unary
+			not_done.unary_op = .Not
+			not_done.pos = int(name_pos)
+			not_done.left = ident_expr(l, done_name, int(name_pos))
 			and := new_expr_node(l)
 			and.kind = .Binary
 			and.binary_op = .LAnd
 			and.pos = int(name_pos)
 			and.left = cond
-			and.right = guard
+			and.right = not_done
 			cond = and
 		}
 
@@ -731,11 +741,30 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		post.kind = .Assign
 		post.internal_assign = true
 		post.pos = int(name_pos)
-		post.lhs_list = arena_slice(^ast.Expr, l, 3)
-		post.lhs_list[0] = ident_expr(l, end_name, int(name_pos))
-		post.lhs_list[1] = ident_expr(l, var_name, int(name_pos))
-		post.lhs_list[2] = ident_expr(l, idx_name, idx_pos)
-		post.exprs = arena_slice(^ast.Expr, l, 3)
+		// The inclusive done assign comes first: it compares the counter
+		// with the end temp as read for this iteration's condition. Putting
+		// it first keeps that true under both snapshot and
+		// store-as-you-go multi-assign evaluation (the later assigns
+		// refresh the end and increment the counter).
+		post_off := 0
+		post_count := 3
+		if inclusive { post_count = 4 }
+		post.lhs_list = arena_slice(^ast.Expr, l, post_count)
+		post.exprs = arena_slice(^ast.Expr, l, post_count)
+		if inclusive {
+			post_off = 1
+			post.lhs_list[0] = ident_expr(l, done_name, int(name_pos))
+			reached := new_expr_node(l)
+			reached.kind = .Binary
+			reached.binary_op = .Eq
+			reached.pos = int(name_pos)
+			reached.left = ident_expr(l, var_name, int(name_pos))
+			reached.right = ident_expr(l, end_name, int(name_pos))
+			post.exprs[0] = reached
+		}
+		post.lhs_list[post_off + 0] = ident_expr(l, end_name, int(name_pos))
+		post.lhs_list[post_off + 1] = ident_expr(l, var_name, int(name_pos))
+		post.lhs_list[post_off + 2] = ident_expr(l, idx_name, idx_pos)
 		// Re-read the upper bound each iteration, like the oracle. For an
 		// inclusive range the oracle exits right after the body of the last
 		// iteration (its wrapping check) without reading the bound again, so
@@ -758,7 +787,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			tern.low = ident_expr(l, end_name, int(name_pos))
 			refresh_end = tern
 		}
-		post.exprs[0] = refresh_end
+		post.exprs[post_off + 0] = refresh_end
 		inc_v := new_expr_node(l)
 		inc_v.kind = .Binary
 		inc_v.binary_op = .Add
@@ -769,7 +798,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		one_v.pos = int(name_pos)
 		one_v.int_value = 1
 		inc_v.right = one_v
-		post.exprs[1] = inc_v
+		post.exprs[post_off + 1] = inc_v
 		inc_i := new_expr_node(l)
 		inc_i.kind = .Binary
 		inc_i.binary_op = .Add
@@ -780,7 +809,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		one_i.pos = idx_pos
 		one_i.int_value = 1
 		inc_i.right = one_i
-		post.exprs[2] = inc_i
+		post.exprs[post_off + 2] = inc_i
 
 		loop := new_stmt_node(l)
 		loop.kind = .For
@@ -943,6 +972,9 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		if idx_decl != nil {
 			count += 1
 		}
+		if done_decl != nil {
+			count += 1
+		}
 		if init != nil {
 			count += 1
 		}
@@ -960,6 +992,10 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		}
 		if idx_decl != nil {
 			bl[off] = idx_decl
+			off += 1
+		}
+		if done_decl != nil {
+			bl[off] = done_decl
 			off += 1
 		}
 		if count_check != nil {
@@ -1047,16 +1083,4 @@ ident_expr :: #force_inline proc(l: ^Lower, name: string, pos: int) -> ^ast.Expr
 	return e
 }
 
-// range_int_cast builds `int(inner)`: the range counter and its bounds are
-// compared as ints so narrow element types cannot wrap them.
-@(private)
-range_int_cast :: proc(l: ^Lower, inner: ^ast.Expr, pos: int) -> ^ast.Expr {
-	call := new_expr_node(l)
-	call.kind = .Call
-	call.pos = pos
-	call.name = "int"
-	call.args = arena_slice(^ast.Expr, l, 1)
-	call.args[0] = inner
-	return call
-}
 
