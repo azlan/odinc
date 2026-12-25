@@ -96,6 +96,15 @@ assignment (direct and through using).
   (switch-var mutability) and the generator-side shapes for the
   immutable switch variable; the bit-field op was removed from the
   value battery for the pre-existing SSA bug below.
+- Full suite (`tests/run.sh`, this branch): unit packages pass except
+  the pre-existing `llvm.test_emit_llvm_scalar_corpus`; e2e 1823 ok /
+  5 failed - three `expect_reject` needle-quoting bugs in the new cases
+  (fixed and verified individually), the pre-existing
+  `soa_using_columns_and_split_sizes` case missing the feature tag its
+  using parameter now requires (fixed), and the load-flaky
+  `check_bst_under_150ms` gate (1067 ms under parallel-suite load in
+  the suite; standalone best-of-5 ~150 ms, identical to the main
+  checkout's binary under the same load - no regression).
 
 ## Divergences found and fixed
 
