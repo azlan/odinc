@@ -10448,7 +10448,7 @@ build_and_run_ssa pair_narrow_operand 42 "$PAIR_NARROW_OPERAND"
 # reference mem_alloc_bytes answers (nil, nil) without a call. The SSA
 # make lowering used to call the allocator unconditionally, observable as
 # an extra size-0 allocation for make([dynamic]int, 0), make([]T, 0) and
-# inside fmt.tprintf's buffer growth.
+# inside the fmt.tprintf buffer growth.
 MAKE_ZERO_ALLOCATOR_GUARD='package main
 
 import "base:runtime"
@@ -10488,7 +10488,7 @@ main :: proc() -> int {
 	if cnt.allocs != 1 || len(three) != 3 { return 4 }
 	delete(three)
 	// A nil allocator procedure also answers (nil, nil) silently, and
-	// the header's len/cap stay zero like a failed allocation.
+	// the stored len/cap stay zero like a failed allocation.
 	nil_alloc := runtime.Allocator{}
 	ns := make([]int, 3, nil_alloc)
 	if len(ns) != 0 || raw_data(ns) != nil { return 5 }
