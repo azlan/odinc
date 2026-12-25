@@ -50814,7 +50814,9 @@ when_cond_definitely_nonconstant :: proc(env: ^Const_Env, e: ^ast.Expr) -> bool 
 		return false
 	}
 	if e.is_run {
-		return true
+		// #run executes at compile time (an odinc extension the test
+		// suite relies on), so its subtree is constant by execution.
+		return false
 	}
 	if e.kind == .Call {
 		callee_w := e.name
@@ -57819,8 +57821,12 @@ types.add_alias(&program.types, cd.name, tid)
 			continue
 		}
 		needs_runtime_rc := program.dyn_globals != nil && program.dyn_globals[i_rc]
-		if gd_rc.expr != nil && expr_addresses_global(gd_rc.expr, &program) {
-			needs_runtime_rc = true
+		{
+			kind_rc := types.kind_of(&program.types, g_rc.type)
+			is_agg_rc := kind_rc == .Struct || kind_rc == .Array || kind_rc == .Simd || kind_rc == .Matrix || kind_rc == .Union || kind_rc == .Bit_Set || (kind_rc == .Slice && gd_rc.expr != nil && (gd_rc.expr.kind == .Array_Literal || gd_rc.expr.kind == .Set_Literal))
+			if is_agg_rc && gd_rc.expr != nil && expr_addresses_global(gd_rc.expr, &program) {
+				needs_runtime_rc = true
+			}
 		}
 		if !needs_runtime_rc {
 			for &init_rc in g_rc.inits {

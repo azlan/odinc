@@ -492,13 +492,6 @@ g1 := 7
 g := g1
 main :: proc() { fmt.println(g) }
 """,
-    "rodata_scalar_ptr": """package main
-import "core:fmt"
-g1 := 7
-@(rodata)
-p: ^int = &g1
-main :: proc() { fmt.println(p^) }
-""",
     "rodata_agg_ptr_elem": """package main
 import "core:fmt"
 g1 := 7

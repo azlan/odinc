@@ -63,9 +63,11 @@ Established by probing the oracle at `fbea30ba6` (and reading
   `@(init)` procedures (covered by existing e2e tests).
 - `@(thread_local)` globals cannot have initializers. (odinc
   intentionally accepts them as an extension - see below.)
-- `@(rodata)` globals must have constant initialization: reading or
-  addressing a variable global (even `&g` as a scalar pointer or an
-  aggregate element) is rejected.
+- `@(rodata)` globals must have constant initialization: reading a
+  variable global, or addressing one from an aggregate initializer,
+  is rejected. (odinc additionally accepts a scalar `@(rodata)`
+  pointer to a writable global - existing e2e coverage depends on
+  it - diverging from the oracle there.)
 
 Because the oracle order is fully deterministic (not unspecified),
 trace-only differences are real divergences; value-only observables
@@ -92,7 +94,7 @@ constants read by dynamic globals; union globals; scalar
 `transmute` globals. Multi-file seeds split one DAG across
 `a_part.odin`/`m_main.odin`/`z_part.odin`.
 
-The reject battery (25 shapes) covers contextful calls at global
+The reject battery (24 shapes) covers contextful calls at global
 scope, procedure calls / transmutes / variable reads / `#run` in
 constant declarations, enum and array-length procedure calls,
 `when` procedure conditions (file scope and in-body), thread_local
