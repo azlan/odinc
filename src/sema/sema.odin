@@ -12753,6 +12753,12 @@ Checker :: struct {
 	ok: bool,
 	alias_templates: map[int]Template_Alias,
 	proc_aliases: map[int]int,
+	// Var_Decl statements (of the procedure currently being checked) whose
+	// local is assigned or has its address taken anywhere in that body.
+	// Such locals never enter proc_aliases: a call through them must load
+	// the variable, because the initializer may no longer be the value
+	// (a later assignment, a loop back-edge, or a write through &local).
+	proc_alias_mutated: map[^ast.Stmt]bool,
 	parent_statics_unused: map[string]map[string]int,
 	alias_records: [dynamic]Template_Alias,
 	pending_alias_tidx: int,
@@ -15721,6 +15727,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	c.alias_templates = nil
 	saved_proc_aliases := c.proc_aliases
 	c.proc_aliases = nil
+	saved_alias_mutated_inst := c.proc_alias_mutated
+	c.proc_alias_mutated = alias_scan_compute(c, decl.body, decl.params)
 	c.procedure_index = new_idx
 	c.loop_depth = 0
 	c.break_depth = 0
@@ -15922,6 +15930,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	c.alias_templates = saved_alias_templates
 	delete(c.proc_aliases)
 	c.proc_aliases = saved_proc_aliases
+	delete(c.proc_alias_mutated)
+	c.proc_alias_mutated = saved_alias_mutated_inst
 	if c.const_env != nil {
 		resize(&c.const_env.nested_overrides, saved_over_start)
 		c.const_env.scope_proc_index = saved_scope_proc_inst
@@ -45537,10 +45547,12 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 		}
 		if stmt.name != "_" {
 			scopes_declare(&c.scopes, stmt.name, index)
-			if expr.kind == .Proc_Value && expr.callee >= 0 {
+			if expr.kind == .Proc_Value && expr.callee >= 0 && !(c.proc_alias_mutated != nil && c.proc_alias_mutated[stmt]) {
 				// Only an alias of the exact procedure type: a local declared
 				// with a wider procedure type (parameter covariance) must keep
-				// its own signature for calls.
+				// its own signature for calls. A local that is assigned or
+				// addressed anywhere in this body is never an alias: calls
+				// through it must load the variable, not the initializer.
 				pt_al := proc_type_id_for_checked_proc(&c.program.types, &c.program.procs[expr.callee])
 				if same_proc_signature(&c.program.types, local_type, pt_al) {
 					if c.proc_aliases == nil { c.proc_aliases = make(map[int]int) }
@@ -51893,6 +51905,230 @@ resolve_asm_body_consts :: proc(c: ^Checker, proc_index: int, ast_index: int, bo
 // The caller owns the surrounding state: alias cleanup, when-group
 // override activation/resizing, asm-body handling after the call,
 // the missing-return diagnostic, validity and reach collection.
+// Mutable-local alias gating for proc_aliases: a local initialized from a
+// procedure value only stays an alias when nothing in the enclosing body
+// ever assigns it or takes its address. The scan is flow-insensitive (an
+// assignment in a branch, loop body or defer body counts), which is what
+// makes the direct-call rewrite sound for loops too. Nested procedure
+// bodies are separate ast.Proc entries and cannot touch this body's
+// locals, so they are not scanned.
+
+Alias_Scan_Entry :: struct {
+	name: string,
+	decl: ^ast.Stmt,
+}
+
+alias_scan_mark :: proc(c: ^Checker, stack: ^[dynamic]Alias_Scan_Entry, name: string) {
+	for i := len(stack^) - 1; i >= 0; i -= 1 {
+		if stack^[i].name == name {
+			if stack^[i].decl != nil {
+				if c.proc_alias_mutated == nil {
+					c.proc_alias_mutated = make(map[^ast.Stmt]bool)
+				}
+				c.proc_alias_mutated[stack^[i].decl] = true
+			}
+			return
+		}
+	}
+}
+
+alias_scan_type_expr :: proc(c: ^Checker, te: ^ast.Type_Expr, stack: ^[dynamic]Alias_Scan_Entry) {
+	if te == nil {
+		return
+	}
+	alias_scan_type_expr(c, te.elem, stack)
+	alias_scan_type_expr(c, te.key_elem, stack)
+	alias_scan_type_expr(c, te.array_index_type, stack)
+	alias_scan_type_expr(c, te.bitset_underlying_te, stack)
+	alias_scan_type_expr(c, te.anon_bit_backing, stack)
+	alias_scan_type_expr(c, te.when_else, stack)
+	for ta in te.type_args {
+		alias_scan_type_expr(c, ta, stack)
+	}
+	for p in te.anon_fields {
+		alias_scan_expr(c, p.default_expr, stack)
+	}
+	for p in te.proc_params {
+		alias_scan_expr(c, p.default_expr, stack)
+	}
+	for p in te.proc_returns {
+		alias_scan_expr(c, p.default_expr, stack)
+	}
+	for e in te.anon_bit_sizes {
+		alias_scan_expr(c, e, stack)
+	}
+	alias_scan_expr(c, te.array_len_expr, stack)
+	alias_scan_expr(c, te.const_expr, stack)
+	alias_scan_expr(c, te.when_cond, stack)
+	alias_scan_expr(c, te.bitset_lower_expr, stack)
+	alias_scan_expr(c, te.bitset_upper_expr, stack)
+	alias_scan_expr(c, te.mat_cols_expr, stack)
+}
+
+alias_scan_expr :: proc(c: ^Checker, e: ^ast.Expr, stack: ^[dynamic]Alias_Scan_Entry) {
+	if e == nil {
+		return
+	}
+	if e.kind == .Address_Of && e.left != nil && e.left.kind == .Ident {
+		alias_scan_mark(c, stack, e.left.name)
+	}
+	alias_scan_expr(c, e.left, stack)
+	alias_scan_expr(c, e.right, stack)
+	alias_scan_expr(c, e.low, stack)
+	alias_scan_expr(c, e.high, stack)
+	if e.type_expr != nil {
+		alias_scan_type_expr(c, e.type_expr, stack)
+	}
+	for a in e.args {
+		alias_scan_expr(c, a, stack)
+	}
+	for a in e.key_exprs {
+		alias_scan_expr(c, a, stack)
+	}
+}
+
+alias_scan_stmt :: proc(c: ^Checker, s: ^ast.Stmt, stack: ^[dynamic]Alias_Scan_Entry) {
+	if s == nil {
+		return
+	}
+	#partial switch s.kind {
+	case .Var_Decl:
+		alias_scan_expr(c, s.expr, stack)
+		for e in s.exprs {
+			alias_scan_expr(c, e, stack)
+		}
+		for e in s.value_exprs {
+			alias_scan_expr(c, e, stack)
+		}
+		alias_scan_expr(c, s.align_expr, stack)
+		if s.type_expr != nil {
+			alias_scan_type_expr(c, s.type_expr, stack)
+		}
+		if s.name != "" {
+			append_fast(stack, Alias_Scan_Entry{name = s.name, decl = s})
+		}
+		for nm in s.names {
+			if nm != "" {
+				append_fast(stack, Alias_Scan_Entry{name = nm, decl = s})
+			}
+		}
+	case .Assign:
+		if s.lhs != nil && s.lhs.kind == .Ident {
+			alias_scan_mark(c, stack, s.lhs.name)
+		}
+		for l in s.lhs_list {
+			if l != nil && l.kind == .Ident {
+				alias_scan_mark(c, stack, l.name)
+			}
+		}
+		alias_scan_expr(c, s.lhs, stack)
+		for l in s.lhs_list {
+			alias_scan_expr(c, l, stack)
+		}
+		alias_scan_expr(c, s.expr, stack)
+		for e in s.exprs {
+			alias_scan_expr(c, e, stack)
+		}
+	case .Expr:
+		alias_scan_expr(c, s.expr, stack)
+	case .Return:
+		alias_scan_expr(c, s.expr, stack)
+		for e in s.exprs {
+			alias_scan_expr(c, e, stack)
+		}
+	case .If, .When:
+		mark_if := len(stack^)
+		if s.init != nil {
+			alias_scan_stmt(c, s.init, stack)
+		}
+		alias_scan_expr(c, s.cond, stack)
+		alias_scan_stmts(c, s.body, stack)
+		alias_scan_stmts(c, s.else_body, stack)
+		resize(stack, mark_if)
+	case .For:
+		mark_for := len(stack^)
+		if s.init != nil {
+			alias_scan_stmt(c, s.init, stack)
+		}
+		alias_scan_expr(c, s.cond, stack)
+		if s.post != nil {
+			alias_scan_stmt(c, s.post, stack)
+		}
+		for ua in s.unroll_args {
+			alias_scan_expr(c, ua.expr, stack)
+		}
+		alias_scan_stmts(c, s.body, stack)
+		resize(stack, mark_for)
+	case .For_Iter:
+		mark_iter := len(stack^)
+		alias_scan_expr(c, s.expr, stack)
+		for e in s.value_exprs {
+			alias_scan_expr(c, e, stack)
+		}
+		for ua in s.unroll_args {
+			alias_scan_expr(c, ua.expr, stack)
+		}
+		if s.name != "" {
+			append_fast(stack, Alias_Scan_Entry{name = s.name, decl = s})
+		}
+		for nm in s.names {
+			if nm != "" {
+				append_fast(stack, Alias_Scan_Entry{name = nm, decl = s})
+			}
+		}
+		alias_scan_stmts(c, s.body, stack)
+		resize(stack, mark_iter)
+	case .Switch:
+		mark_switch := len(stack^)
+		if s.init != nil {
+			alias_scan_stmt(c, s.init, stack)
+		}
+		alias_scan_expr(c, s.expr, stack)
+		if s.switch_var != "" {
+			append_fast(stack, Alias_Scan_Entry{name = s.switch_var, decl = s})
+		}
+		for &cs in s.cases {
+			for vexpr in cs.values {
+				alias_scan_expr(c, vexpr, stack)
+			}
+			alias_scan_stmts(c, cs.body, stack)
+		}
+		resize(stack, mark_switch)
+	case .Block:
+		alias_scan_stmts(c, s.body, stack)
+	case .Defer:
+		alias_scan_expr(c, s.expr, stack)
+		alias_scan_stmts(c, s.body, stack)
+	case .Using:
+		alias_scan_expr(c, s.expr, stack)
+	case .Break, .Continue, .Fallthrough:
+	}
+}
+
+alias_scan_stmts :: proc(c: ^Checker, stmts: []^ast.Stmt, stack: ^[dynamic]Alias_Scan_Entry) {
+	mark := len(stack^)
+	for s in stmts {
+		alias_scan_stmt(c, s, stack)
+	}
+	resize(stack, mark)
+}
+
+alias_scan_compute :: proc(c: ^Checker, body: []^ast.Stmt, params: []ast.Param) -> map[^ast.Stmt]bool {
+	saved := c.proc_alias_mutated
+	c.proc_alias_mutated = make(map[^ast.Stmt]bool)
+	stack: [dynamic]Alias_Scan_Entry
+	defer delete(stack)
+	for p in params {
+		if p.name != "" {
+			append_fast(&stack, Alias_Scan_Entry{name = p.name, decl = nil})
+		}
+	}
+	alias_scan_stmts(c, body, &stack)
+	result := c.proc_alias_mutated
+	c.proc_alias_mutated = saved
+	return result
+}
+
 check_apd_body :: proc(c: ^Checker, apd: ^ast.Proc, pi: int) {
 	// Every diagnostic in the body points into this procedure's source file
 	// (positions are file-relative byte offsets): stamp the file identity so
@@ -51959,6 +52195,8 @@ check_apd_body :: proc(c: ^Checker, apd: ^ast.Proc, pi: int) {
 	}
 	c.expected_type = types.INVALID
 	saved_lcm_proc := len(c.local_const_marks)
+	saved_alias_mutated_body := c.proc_alias_mutated
+	c.proc_alias_mutated = alias_scan_compute(c, apd.body, apd.params)
 	stmts_start_proc := len(c.procedure.stmts)
 	all_stmts_ok_proc := true
 	for &ast_stmt in apd.body {
@@ -51973,6 +52211,8 @@ check_apd_body :: proc(c: ^Checker, apd: ^ast.Proc, pi: int) {
 		}
 		append_fast(&c.procedure.stmts, cs)
 	}
+	delete(c.proc_alias_mutated)
+	c.proc_alias_mutated = saved_alias_mutated_body
 	if all_stmts_ok_proc && !check_stmt_list_divergence(c, apd.body, c.procedure.stmts[stmts_start_proc:]) {
 		c.ok = false
 	}
@@ -56481,6 +56721,8 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 			c.ok = false
 		}
 		saved_lcm_sess := len(c.local_const_marks)
+		saved_alias_mutated_sess := c.proc_alias_mutated
+		c.proc_alias_mutated = alias_scan_compute(&c, apd.body, apd.params)
 		for &ast_stmt in apd.body {
 			cs, cs_ok := check_stmt(&c, ast_stmt)
 			c.procedure = &s.program.procs[pi]
@@ -56490,6 +56732,8 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 			}
 			append_fast(&c.procedure.stmts, cs)
 		}
+		delete(c.proc_alias_mutated)
+		c.proc_alias_mutated = saved_alias_mutated_sess
 		{
 			new_refs := proc_refs_collect(&s.program.procs[pi])
 			lost := proc_refs_lost(old_refs, new_refs)
