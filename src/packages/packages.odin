@@ -3595,6 +3595,58 @@ rewrite_stmt :: proc(ctx: ^Load_Context, pkg_index: int, s: ^ast.Stmt, loc: ^Fil
 		return
 	}
 
+	if s.kind == .Using {
+		// `using <import alias>`: mark operands naming an import of this
+		// file with the target package's mangled prefix and record the
+		// package's exported member names on the statement, so the
+		// checker can bring the members into scope (the generic rewrite
+		// below only handles qualified selectors, not bare aliases).
+		operands: [dynamic]^ast.Expr
+		defer delete(operands)
+		if s.expr != nil {
+			append_fast(&operands, s.expr)
+		}
+		for op in s.exprs {
+			if op != s.expr {
+				append_fast(&operands, op)
+			}
+		}
+		aliases := aliases_for_file(ctx, pkg_index)
+		members: [dynamic]string
+		for op in operands {
+			if op == nil || op.kind != .Ident || op.pkg != "" || op.name == "" || op.name == "_" {
+				continue
+			}
+			target_idx, alias_ok := aliases[op.name]
+			if !alias_ok {
+				continue
+			}
+			target := &ctx.packages[target_idx]
+			if target_is_empty(target) {
+				continue
+			}
+			for _, mangled in target.symbols {
+				prefix := ""
+				for ci in 0 ..< len(mangled) {
+					if mangled[ci] == '$' {
+						prefix = mangled[:ci + 1]
+						break
+					}
+				}
+				if prefix == "" {
+					continue
+				}
+				op.pkg = prefix
+				for _, m2 in target.symbols {
+					append_fast(&members, m2)
+				}
+				break
+			}
+		}
+		if len(members) > 0 {
+			s.using_members = members[:]
+		}
+	}
 	if s.kind == .Var_Decl && s.name != "" {
 		if mangled, ok := package_symbol_lookup(ctx, pkg_index, s.name); ok {
 			s.name = mangled

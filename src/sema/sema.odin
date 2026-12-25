@@ -520,6 +520,315 @@ insert_entity_using :: proc(c: ^Checker, ent: Entity_Using, pos: int, shape: str
 	return true
 }
 
+// apply_struct_using inserts a struct-typed `using` base after the
+// same-layer collision checks.
+@(private)
+apply_struct_using :: proc(c: ^Checker, operand: ^ast.Expr, base: ^checked.Expr) -> bool {
+	tt := &c.program.types
+	struct_id := base.type
+	if types.kind_of(tt, struct_id) == .Pointer {
+		struct_id = types.elem_of(tt, struct_id)
+	}
+	if types.kind_of(tt, struct_id) == .Soa_Pointer {
+		struct_id = types.info_of(tt, strip_distinct_id(tt, struct_id)).elem
+		struct_id = types.info_of(tt, strip_distinct_id(tt, struct_id)).elem
+	}
+	sk := types.kind_of(tt, strip_distinct_id(tt, struct_id))
+	if sk != .Struct && sk != .Soa {
+		diag.add(c.diags, operand.pos, "'using' requires a struct or pointer to struct value, got %s", type_name(tt, base.type))
+		return false
+	}
+	names := using_base_field_names(tt, base.type)
+	defer delete(names)
+	for fname in names {
+		if name_bound_in_current_layer(c, fname) || named_result_collision(c, fname) {
+			diag.add(c.diags, operand.pos, "Namespace collision while using '%s' of: '%s'", expr_text(operand), fname)
+			return false
+		}
+	}
+	append_fast(&c.scopes.usings, base)
+	return true
+}
+
+// insert_enum_using brings an enum type's members into scope.
+@(private)
+insert_enum_using :: proc(c: ^Checker, operand: ^ast.Expr, enum_id: types.ID) -> bool {
+	tt := &c.program.types
+	shape := fmt.aprintf("enum '%s'", expr_text(operand))
+	defer delete(shape)
+	if c.enums != nil {
+		if info := find_enum_info(c.enums, enum_id); info != nil {
+			for m in info.members {
+				key := fmt.aprintf("%v.%s", enum_id, m.name)
+				ent := Entity_Using{name = m.name, kind = .Enum_Member, enum_type = enum_id, int_value = m.value, identity = entity_identity(.Enum_Member, key)}
+				delete(key)
+				if !insert_entity_using(c, ent, operand.pos, shape) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	if tt.anon_enum_members != nil {
+		if ams, exists := tt.anon_enum_members[enum_id]; exists {
+			for m in ams {
+				key := fmt.aprintf("%v.%s", enum_id, m.name)
+				ent := Entity_Using{name = m.name, kind = .Enum_Member, enum_type = enum_id, int_value = m.value, identity = entity_identity(.Enum_Member, key)}
+				delete(key)
+				if !insert_entity_using(c, ent, operand.pos, shape) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return true
+}
+
+// insert_package_using brings a package's exported declarations into
+// scope from the member list the loader recorded on the statement.
+@(private)
+insert_package_using :: proc(c: ^Checker, stmt: ^ast.Stmt, operand: ^ast.Expr) -> bool {
+	tt := &c.program.types
+	prefix := operand.pkg
+	shape := fmt.aprintf("import name '%s'", expr_text(operand))
+	defer delete(shape)
+	for mangled in stmt.using_members {
+		if !strings.has_prefix(mangled, prefix) {
+			continue
+		}
+		// Nested and file-private declarations share the flattened
+		// symbol table but are not package-scope members.
+		if strings.contains(mangled, "$nested") || strings.contains(mangled, "$file") {
+			continue
+		}
+		base := declared_base_name(mangled)
+		if base == "" || base == "_" {
+			continue
+		}
+		ent := Entity_Using{name = base, mangled = mangled, global = -1, callee = -1, type_id = types.INVALID, enum_type = types.INVALID}
+		// Registered declaration names may carry a `$fileN` artifact the
+		// symbol form lacks; fall back to a prefix+base scan.
+		pi := find_proc(c.program, mangled)
+		proc_matches := 0
+		if pi < 0 {
+			for cand_i in 0 ..< len(c.program.procs) {
+				cand := &c.program.procs[cand_i]
+				if package_prefix_of_name(cand.name) == prefix && declared_base_name(cand.name) == base {
+					if pi < 0 {
+						pi = cand_i
+					}
+					proc_matches += 1
+				}
+			}
+		}
+		gi := find_global(c.program, mangled)
+		if gi < 0 {
+			for cand_i in 0 ..< len(c.program.globals) {
+				cand := &c.program.globals[cand_i]
+				if package_prefix_of_name(cand.name) == prefix && declared_base_name(cand.name) == base {
+					gi = cand_i
+					break
+				}
+			}
+		}
+		if pi >= 0 && proc_matches <= 1 && count_procs_named(c.program, c.program.procs[pi].name) <= 1 {
+			ent.kind = .Proc
+			ent.callee = pi
+			ent.mangled = c.program.procs[pi].name
+		} else if pi >= 0 {
+			// Several procedures share the name: a procedure group,
+			// routed by name like an ordinary selector call.
+			ent.kind = .Template
+		} else if gi >= 0 {
+			ent.kind = .Global_Var
+			ent.global = gi
+			ent.mangled = c.program.globals[gi].name
+		} else if c.const_env != nil && find_const_at(c.const_env, mangled, operand.pos) >= 0 {
+			ci := find_const_at(c.const_env, mangled, operand.pos)
+			if !resolve_const(c.const_env, ci) {
+				continue
+			}
+			cv := c.const_env.entries[ci].value
+			if types.kind_of(tt, cv.type) == .Procedure {
+				continue
+			}
+			ent.kind = .Const
+			ent.const_value = cv
+		} else if tid, tid_ok := type_id_from_name(tt, mangled); tid_ok && tid != types.INVALID {
+			ent.kind = .Type
+			ent.type_id = tid
+		} else if find_generic_template(c, mangled) >= 0 {
+			ent.kind = .Template
+		} else if c.group_by_name != nil {
+			if _, g_ok := c.group_by_name[mangled]; g_ok {
+				ent.kind = .Template
+			} else {
+				continue
+			}
+		} else {
+			continue
+		}
+		ent.identity = entity_identity(ent.kind, mangled)
+		if !insert_entity_using(c, ent, operand.pos, shape) {
+			return false
+		}
+	}
+	return true
+}
+
+// is_const_using_operand reports whether a bare name denotes a constant
+// (a `using` of a constant is rejected by the reference).
+@(private)
+is_const_using_operand :: proc(c: ^Checker, name: string, pos: int) -> bool {
+	if c.const_env == nil {
+		return false
+	}
+	if find_nested_override(c.const_env, name) != nil {
+		return true
+	}
+	return find_const_at(c.const_env, name, pos) >= 0
+}
+
+// check_using_operand checks one `using` operand and, when accepted,
+// brings its fields/members into scope.
+@(private)
+check_using_operand :: proc(c: ^Checker, stmt: ^ast.Stmt, operand: ^ast.Expr) -> bool {
+	tt := &c.program.types
+	if operand.kind == .Ident && operand.name == "_" {
+		diag.add(c.diags, operand.pos, "'using' in a statement is not allowed with the blank identifier '_'")
+		return false
+	}
+	if operand.kind != .Ident && operand.kind != .Field {
+		diag.add(c.diags, operand.pos, "'using' can only be applied to an entity")
+		return false
+	}
+	if operand.kind == .Ident && operand.pkg != "" {
+		return insert_package_using(c, stmt, operand)
+	}
+	if operand.kind == .Ident {
+		lay := layered_resolve(c, operand.name, operand.pos)
+		switch lay.kind {
+		case .Local, .Using_Field:
+			base := check_expr(c, operand, false)
+			if base == nil {
+				return false
+			}
+			return apply_struct_using(c, operand, base)
+		case .Entity_Using:
+			ent := &c.scopes.entity_usings[lay.entity]
+			if ent.kind == .Global_Var {
+				base := entity_using_expr(c, ent, operand.pos)
+				if base == nil {
+					return false
+				}
+				return apply_struct_using(c, operand, base)
+			}
+			if ent.kind == .Const || ent.kind == .Enum_Member {
+				diag.add(c.diags, operand.pos, "'using' cannot be applied to a constant")
+			} else if ent.kind == .Proc || ent.kind == .Template {
+				diag.add(c.diags, operand.pos, "'using' cannot be applied to a procedure")
+			} else {
+				diag.add(c.diags, operand.pos, "'using' can be only applied to enum type entities")
+			}
+			return false
+		case .None:
+			if is_const_using_operand(c, operand.name, operand.pos) {
+				diag.add(c.diags, operand.pos, "'using' cannot be applied to a constant")
+				return false
+			}
+			// An enum type name brings its members into scope. The name
+			// must denote the type in scope (exact or mangled), not a
+			// suffix match on an imported type.
+			if tid, tid_ok := type_id_from_name(tt, operand.name); tid_ok && types.is_enum(tt, tid) {
+				if types.find_named_exact(tt, operand.name) == tid || strings.index_byte(operand.name, '$') >= 0 {
+					return insert_enum_using(c, operand, tid)
+				}
+			}
+			base := check_expr(c, operand, false)
+			if base == nil {
+				return false
+			}
+			return apply_struct_using(c, operand, base)
+		}
+	}
+	// Selector operand: a field, or a package member the rewrite left
+	// qualified (enum values are rejected by the struct gate).
+	base := check_expr(c, operand, false)
+	if base == nil {
+		return false
+	}
+	return apply_struct_using(c, operand, base)
+}
+
+// entity_type_for_decl resolves a plain type name through an entity
+// using (`using time`, then `m: Month`): the winning layered binding
+// must be an imported type entity.
+@(private)
+entity_type_for_decl :: proc(c: ^Checker, te: ^ast.Type_Expr) -> (types.ID, bool) {
+	if te == nil || te.kind != .Named || te.pkg != "" || len(te.type_args) > 0 {
+		return types.INVALID, false
+	}
+	lay := layered_resolve(c, te.name, te.pos)
+	if lay.kind != .Entity_Using {
+		return types.INVALID, false
+	}
+	ent := &c.scopes.entity_usings[lay.entity]
+	if ent.kind != .Type {
+		return types.INVALID, false
+	}
+	return ent.type_id, true
+}
+
+// check_using_param_collisions applies the `using`-parameter rules: the
+// feature gate, and namespace collisions between the fields a using
+// parameter promotes and the procedure scope's other names.
+@(private)
+check_using_param_collisions :: proc(c: ^Checker, params: []ast.Param) {
+	for prm in params {
+		if prm.is_using && !prm.using_ok {
+			diag.add(c.diags, prm.name_pos, "'using' has been disallowed as it is considered bad practice to use as a statement/procedure parameter outside of immediate refactoring")
+			c.ok = false
+		}
+	}
+	provided: [dynamic]string
+	defer delete(provided)
+	for pi in 0 ..< len(params) {
+		prm := params[pi]
+		if !prm.is_using || pi >= len(c.procedure.locals) {
+			continue
+		}
+		fnames := using_base_field_names(&c.program.types, c.procedure.locals[pi].type)
+		for fname in fnames {
+			collide := false
+			for prm2 in params {
+				if prm2.name == fname && fname != "_" {
+					collide = true
+				}
+			}
+			if fname == "context" && c.procedure.context_local >= 0 {
+				collide = true
+			}
+			for ret in c.procedure.returns {
+				if ret.local >= 0 && ret.local < len(c.procedure.locals) && c.procedure.locals[ret.local].name == fname {
+					collide = true
+				}
+			}
+			for pn in provided {
+				if pn == fname {
+					collide = true
+				}
+			}
+			if collide {
+				diag.add(c.diags, prm.name_pos, "Namespace collision while 'using' procedure argument '%s' of: %s", prm.name, fname)
+				c.ok = false
+			}
+			append_fast(&provided, fname)
+		}
+		delete(fnames)
+	}
+}
+
 @(private)
 Name_Entry :: struct {
 	name: string,
@@ -16249,6 +16558,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			append_fast(&c.scopes.usings, ue_u)
 		}
 	}
+	check_using_param_collisions(c, decl.params)
 	if !decl.is_disabled {
 	if !check_named_return_defaults(c) {
 		c.ok = false
@@ -45598,7 +45908,10 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) #no_bo
 				subst_sizeof_type_locals(c, stmt.type_expr)
 				try_scoped_array_len(c, stmt.type_expr)
 				ste := scoped_type_expr_begin(c, stmt.type_expr)
-				t, t_ok := resolve_type_expr(&c.program.types, stmt.type_expr, c.diags, "local type")
+				t, t_ok := entity_type_for_decl(c, stmt.type_expr)
+				if !t_ok {
+					t, t_ok = resolve_type_expr(&c.program.types, stmt.type_expr, c.diags, "local type")
+				}
 				scoped_type_expr_end(c, &ste)
 				if !t_ok {
 					return nil, false
@@ -45629,6 +45942,10 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) #no_bo
 					continue
 				}
 				if scopes_lookup_current(&c.scopes, name) {
+					diag.add(c.diags, stmt.name_positions[i], "redeclaration of '%s' in this scope", name)
+					return nil, false
+				}
+				if name_bound_in_current_layer(c, name) || named_result_collision(c, name) {
 					diag.add(c.diags, stmt.name_positions[i], "redeclaration of '%s' in this scope", name)
 					return nil, false
 				}
@@ -45789,7 +46106,10 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) #no_bo
 			subst_sizeof_type_locals(c, stmt.type_expr)
 			try_scoped_array_len(c, stmt.type_expr)
 			ste := scoped_type_expr_begin(c, stmt.type_expr)
-			t, t_ok := resolve_type_expr(&c.program.types, stmt.type_expr, c.diags, "local type")
+			t, t_ok := entity_type_for_decl(c, stmt.type_expr)
+			if !t_ok {
+				t, t_ok = resolve_type_expr(&c.program.types, stmt.type_expr, c.diags, "local type")
+			}
 			scoped_type_expr_end(c, &ste)
 			if !t_ok {
 				return nil, false
@@ -45798,6 +46118,10 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) #no_bo
 		}
 		if stmt.name != "_" && scopes_lookup_current(&c.scopes, stmt.name) {
 diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.name)
+			return nil, false
+		}
+		if stmt.name != "_" && (name_bound_in_current_layer(c, stmt.name) || named_result_collision(c, stmt.name)) {
+			diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.name)
 			return nil, false
 		}
 		if stmt.expr == nil || (stmt.expr.kind == .Uninitialized && declared_type != types.INVALID) {
@@ -45940,6 +46264,15 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 				diag.add(c.diags, stmt.pos, "'using' requires a struct or pointer to struct value, got %s", type_name(&c.program.types, expr.type))
 				return nil, false
 			}
+			ufnames := using_base_field_names(&c.program.types, expr.type)
+			for ufname in ufnames {
+				if name_bound_in_current_layer(c, ufname) || named_result_collision(c, ufname) {
+					diag.add(c.diags, stmt.pos, "Namespace collision while using '%s' of: '%s'", stmt.name, ufname)
+					delete(ufnames)
+					return nil, false
+				}
+			}
+			delete(ufnames)
 			append_fast(&c.scopes.usings, expr)
 		}
 		s := new_stmt(c, .Init_Local, stmt.pos)
@@ -48828,23 +49161,23 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 		return cs, true
 
 	case .Using:
-		base := check_expr(c, stmt.expr, false)
-		if base == nil {
+		if !stmt.using_ok {
+			diag.add(c.diags, stmt.pos, "'using' has been disallowed as it is considered bad practice to use as a statement outside of immediate refactoring")
 			return nil, false
 		}
-		struct_id := base.type
-		if types.kind_of(&c.program.types, struct_id) == .Pointer {
-			struct_id = types.elem_of(&c.program.types, struct_id)
+		operands := stmt.exprs
+		single_operand := [1]^ast.Expr{stmt.expr}
+		if operands == nil {
+			operands = single_operand[:]
 		}
-		if types.kind_of(&c.program.types, struct_id) == .Soa_Pointer {
-			struct_id = types.info_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)).elem
-			struct_id = types.info_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)).elem
+		for operand in operands {
+			if operand == nil {
+				continue
+			}
+			if !check_using_operand(c, stmt, operand) {
+				return nil, false
+			}
 		}
-		if types.kind_of(&c.program.types, struct_id) != .Struct {
-			diag.add(c.diags, stmt.expr.pos, "'using' requires a struct or pointer to struct value, got %s", type_name(&c.program.types, base.type))
-			return nil, false
-		}
-		append_fast(&c.scopes.usings, base)
 		return new_stmt(c, .Block, stmt.pos), true
 
 	case .Defer:
@@ -49458,6 +49791,10 @@ Ast_Reach :: struct {
 	// hands back the full name on a hit without rebuilding it.
 	prefix_names:  strtab.Str_Table(string),
 	runtime_prefix: string,
+	// Mangled prefixes of packages named by `using <package>` statements
+	// in scanned bodies: their declarations' signatures are registered
+	// even when nothing references them by qualified name.
+	using_pkg_prefixes: map[string]bool,
 	work:          [dynamic]int,
 	// Lazy-body prefetching (see Lazy_Prefetch_Result below): results of
 	// bodies materialized ahead of their worklist turn, plus the worker
@@ -49790,9 +50127,28 @@ ast_reach_stmt :: proc(r: ^Ast_Reach, st: ^ast.Stmt) {
 	#partial switch st.kind {
 	case .Break, .Continue, .Fallthrough:
 		return
-	case .Expr, .Using:
+	case .Expr:
 		if st.lhs != nil { ast_reach_expr(r, st.lhs) }
 		if st.expr != nil { ast_reach_expr(r, st.expr) }
+		return
+	case .Using:
+		if st.lhs != nil { ast_reach_expr(r, st.lhs) }
+		if st.expr != nil { ast_reach_expr(r, st.expr) }
+		for ee in st.exprs {
+			ast_reach_expr(r, ee)
+			if ee != nil && ee.pkg != "" {
+				if r.using_pkg_prefixes == nil {
+					r.using_pkg_prefixes = make(map[string]bool)
+				}
+				r.using_pkg_prefixes[ee.pkg] = true
+			}
+		}
+		if st.expr != nil && st.expr.pkg != "" {
+			if r.using_pkg_prefixes == nil {
+				r.using_pkg_prefixes = make(map[string]bool)
+			}
+			r.using_pkg_prefixes[st.expr.pkg] = true
+		}
 		return
 	case .Return, .Var_Decl:
 		if st.lhs != nil { ast_reach_expr(r, st.lhs) }
@@ -50531,6 +50887,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 			ast_reach_expr(r, pd)
 		}
 	}
+	for {
 	for len(r.work) > 0 {
 		ai := r.work[len(r.work) - 1]
 		resize(&r.work, len(r.work) - 1)
@@ -50589,6 +50946,27 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		}
 		for st in apd.body {
 			ast_reach_stmt(r, st)
+		}
+	}
+
+		// Packages named by `using <package>` statements: bare member
+		// references are invisible to the name walk, so mark the whole
+		// package needed; the next drain walks their callees.
+		expanded_any := false
+		if len(r.using_pkg_prefixes) > 0 {
+			for i in 0 ..< n {
+				if r.needed[i] {
+					continue
+				}
+				if r.using_pkg_prefixes[package_prefix_of_name(file.procs[i].name)] {
+					r.needed[i] = true
+					append_fast(&r.work, i)
+					expanded_any = true
+				}
+			}
+		}
+		if !expanded_any {
+			break
 		}
 	}
 	lazy_prefetch_cleanup(r)
@@ -52537,6 +52915,7 @@ check_apd_body :: proc(c: ^Checker, apd: ^ast.Proc, pi: int) {
 			append_fast(&c.scopes.usings, ue_u2)
 		}
 	}
+	check_using_param_collisions(c, apd.params)
 	if !check_named_return_defaults(c) {
 		c.ok = false
 	}
@@ -54375,7 +54754,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 			reach_extra = alias_reach[:]
 		}
-		ast_needed = compute_ast_reachable(file, is_template, validated_stdlib if skip_imported_bodies else nil, diags, reach_extra, full_entry_package)
+			ast_needed = compute_ast_reachable(file, is_template, validated_stdlib if skip_imported_bodies else nil, diags, reach_extra, full_entry_package)
 		delete(alias_reach)
 		// A nil result signals a deferred procedure body that failed to parse
 		// or lower (its diagnostics are already in `diags`). An empty package
@@ -57070,6 +57449,7 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 				append_fast(&c.scopes.usings, ue_u2)
 			}
 		}
+		check_using_param_collisions(&c, apd.params)
 		if !check_named_return_defaults(&c) {
 			c.ok = false
 		}
