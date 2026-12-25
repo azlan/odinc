@@ -506,6 +506,38 @@ _e2e_expect_trap_flags() {
 	pass=$((pass + 1))
 }
 
+# _e2e_expect_runtime_failure_flags is _e2e_expect_runtime_failure with
+# extra compiler flags (for SSA twins of the direct runtime-failure cases).
+_e2e_expect_runtime_failure_flags() {
+	local name="$1" needle="$2" flags="$3" text="$4"
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	# shellcheck disable=SC2086
+	if ! odinc_bin build "$TMP/$name.odin" $flags -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		fail_echo "FAIL $name: expected build to succeed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	set +e
+	"$TMP/$name" >"$TMP/$name.out" 2>"$TMP/$name.runerr"
+	got=$?
+	set -e
+	if [[ "$got" -eq 0 ]]; then
+		fail_echo "FAIL $name: expected runtime failure" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if ! grep -q -- "$needle" "$TMP/$name.runerr"; then
+		fail_echo "FAIL $name: missing runtime diagnostic containing '$needle'" >&2
+		cat "$TMP/$name.runerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (flags $flags, runtime failure, exit $got)"
+	pass=$((pass + 1))
+}
+
 # _e2e_build_and_run_flags is _e2e_build_and_run with extra compiler flags.
 _e2e_build_and_run_flags() {
 	local name="$1" want="$2" flags="$3" text="$4"
@@ -2013,6 +2045,7 @@ expect_dynamic_load_failure() { e2e_run_async _e2e_expect_dynamic_load_failure "
 expect_runtime_failure() { e2e_run_async _e2e_expect_runtime_failure "$@"; }
 expect_trap() { e2e_run_async _e2e_expect_trap "$@"; }
 expect_trap_flags() { e2e_run_async _e2e_expect_trap_flags "$@"; }
+expect_runtime_failure_flags() { e2e_run_async _e2e_expect_runtime_failure_flags "$@"; }
 build_and_run_flags() { e2e_run_async _e2e_build_and_run_flags "$@"; }
 
 build_and_run ret42 42 'package main
@@ -5018,6 +5051,188 @@ main :: proc() {
 	context.assertion_failure_proc = report
 	prime()
 	target(false)
+}'
+
+# Bounds-failure stub frame overlap (tools/bounds_diff_gen.py sweep): the
+# direct failure stubs reset RSP to RBP before calling the runtime error
+# procedure, so the callee frame overwrote caller locals - including the
+# context slot whose assertion_failure_proc field the handler reads - and
+# the program segfaulted inside the handler instead of trapping. The
+# fixed-array count also never reached the stub (RCX garbage), so high
+# indices returned through the runtime guard and trapped silently.
+expect_runtime_failure bounds_array_index_negative_count "Bounds check failed: -1 is out of range 0..<3" 'package main
+import "core:fmt"
+id :: proc(v: int) -> int { return v }
+main :: proc() {
+	fmt.println("pre")
+	a := [3]int{10, 20, 30}
+	i := id(-1)
+	fmt.println("val", a[i])
+	fmt.println("post")
+}'
+
+expect_runtime_failure_flags bounds_array_index_negative_count_ssa "Bounds check failed: -1 is out of range 0..<3" "-backend:ssa" 'package main
+import "core:fmt"
+id :: proc(v: int) -> int { return v }
+main :: proc() {
+	fmt.println("pre")
+	a := [3]int{10, 20, 30}
+	i := id(-1)
+	fmt.println("val", a[i])
+	fmt.println("post")
+}'
+
+expect_runtime_failure bounds_array_index_high_count "Bounds check failed: 3 is out of range 0..<3" 'package main
+import "core:fmt"
+id :: proc(v: int) -> int { return v }
+main :: proc() {
+	a := [3]int{10, 20, 30}
+	i := id(3)
+	v := a[i]
+	fmt.println("val", v)
+}'
+
+expect_runtime_failure bounds_string_slice_high_direct "Invalid slice indices: 0:6 is out of range 0..<5" 'package main
+import "core:fmt"
+id :: proc(v: int) -> int { return v }
+main :: proc() {
+	fmt.println("pre")
+	s := "hello"
+	t := s[id(1):id(6)]
+	fmt.println("val", t)
+}'
+
+expect_runtime_failure_flags bounds_string_slice_high_ssa "odinc: index out of bounds" "-backend:ssa" 'package main
+import "core:fmt"
+id :: proc(v: int) -> int { return v }
+main :: proc() {
+	fmt.println("pre")
+	s := "hello"
+	t := s[id(1):id(6)]
+	fmt.println("val", t)
+}'
+
+expect_runtime_failure bounds_soa_index_high "Bounds check failed: 3 is out of range 0..<3" 'package main
+import "core:fmt"
+P :: struct { x: int, y: int }
+id :: proc(v: int) -> int { return v }
+main :: proc() {
+	fmt.println("pre")
+	s: #soa[]P = {{1, 2}, {3, 4}, {5, 6}}
+	fmt.println("val", s[id(3)].x)
+}'
+
+expect_runtime_failure_flags bounds_soa_index_high_ssa "Bounds check failed: 3 is out of range 0..<3" "-backend:ssa" 'package main
+import "core:fmt"
+P :: struct { x: int, y: int }
+id :: proc(v: int) -> int { return v }
+main :: proc() {
+	fmt.println("pre")
+	s: #soa[]P = {{1, 2}, {3, 4}, {5, 6}}
+	fmt.println("val", s[id(3)].x)
+}'
+
+expect_runtime_failure bounds_slice_first_empty "Bounds check failed: 0 is out of range 0..<0" 'package main
+import "core:fmt"
+import "core:slice"
+main :: proc() {
+	fmt.println("pre")
+	s := []int{}
+	fmt.println("val", slice.first(s))
+}'
+
+expect_runtime_failure_flags bounds_slice_first_empty_ssa "Bounds check failed: 0 is out of range 0..<0" "-backend:ssa" 'package main
+import "core:fmt"
+import "core:slice"
+main :: proc() {
+	fmt.println("pre")
+	s := []int{}
+	fmt.println("val", slice.first(s))
+}'
+
+# Pop on an empty dynamic array traps like the reference runtime pop
+# (index -1 out of range) in both backends instead of loading below
+# the data pointer.
+expect_runtime_failure bounds_pop_empty "Bounds check failed: -1 is out of range 0..<0" '#+feature dynamic-literals
+package main
+import "core:fmt"
+main :: proc() {
+	fmt.println("pre")
+	a := [dynamic]int{}
+	defer delete(a)
+	fmt.println("val", pop(&a))
+}'
+
+expect_runtime_failure_flags bounds_pop_empty_ssa "Bounds check failed: -1 is out of range 0..<0" "-backend:ssa" '#+feature dynamic-literals
+package main
+import "core:fmt"
+main :: proc() {
+	fmt.println("pre")
+	a := [dynamic]int{}
+	defer delete(a)
+	fmt.println("val", pop(&a))
+}'
+
+# Make of a slice with a negative length traps in both backends.
+expect_runtime_failure make_slice_negative_len "Invalid slice length for make" 'package main
+import "core:fmt"
+id :: proc(v: int) -> int { return v }
+main :: proc() {
+	fmt.println("pre")
+	s := make([]int, id(-1))
+	fmt.println("val", len(s))
+}'
+
+expect_runtime_failure_flags make_slice_negative_len_ssa "odinc: index out of bounds" "-backend:ssa" 'package main
+import "core:fmt"
+id :: proc(v: int) -> int { return v }
+main :: proc() {
+	fmt.println("pre")
+	s := make([]int, id(-1))
+	fmt.println("val", len(s))
+}'
+
+# Make of an #soa array with a negative length yields a zero header
+# (len 0) like the reference make_soa, in both backends.
+build_and_run soa_make_negative_len 42 'package main
+P :: struct { x: int, y: int }
+id :: proc(v: int) -> int { return v }
+main :: proc() -> int {
+	s := make(#soa[]P, id(-1))
+	d := make(#soa[dynamic]P, id(-7))
+	if len(s) != 0 || len(d) != 0 { return 1 }
+	return 42
+}'
+
+build_and_run_ssa soa_make_negative_len_ssa 42 'package main
+P :: struct { x: int, y: int }
+id :: proc(v: int) -> int { return v }
+main :: proc() -> int {
+	s := make(#soa[]P, id(-1))
+	d := make(#soa[dynamic]P, id(-7))
+	if len(s) != 0 || len(d) != 0 { return 1 }
+	return 42
+}'
+
+# Boxing a field through a nil pointer into `any` aliases address 0
+# (the any prints <nil>) instead of loading the field; direct matches
+# SSA and the reference.
+build_and_run nil_ptr_field_any 42 'package main
+P :: struct { v: int }
+main :: proc() -> int {
+	p: ^P
+	a: any = p.v
+	if a.data != nil || a.id == nil { return 1 }
+	return 42
+}'
+
+build_and_run_ssa nil_ptr_field_any_ssa 42 'package main
+P :: struct { v: int }
+main :: proc() -> int {
+	p: ^P
+	a: any = p.v
+	if a.data != nil || a.id == nil { return 1 }
+	return 42
 }'
 
 build_and_run stack_string_arguments 10 'package main
