@@ -33911,6 +33911,13 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			}
 		}
 		if struct_id != types.INVALID && types.kind_of(&c.program.types, struct_id) == .Map {
+			// Like dynamic-array literals, a non-empty map literal is a
+			// dynamic compound literal: gated behind
+			// '#+feature dynamic-literals'.
+			if len(e.args) > 0 && !e.dyn_literal_ok {
+				diag.add(c.diags, e.pos, "Compound literals of dynamic types are disabled by default")
+				return nil
+			}
 			base_map_sl := strip_distinct_id(&c.program.types, struct_id)
 			map_info_sl := types.info_of(&c.program.types, base_map_sl)
 			key_type_sl := map_info_sl.key_elem

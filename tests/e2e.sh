@@ -31258,7 +31258,8 @@ expect_reject for_ref_rvalue_array_rejected "cannot be made addressable" 'packag
 g :: proc() -> [3]int { return {1, 2, 3} }
 main :: proc() { for &x in g() { _ = x } }'
 
-build_and_run for_ref_through_headers_ok 0 'package main
+build_and_run for_ref_through_headers_ok 0 '#+feature dynamic-literals
+package main
 
 f :: proc(s: []int, d: [dynamic]int) -> int {
 	for &x in s { x += 10 }
@@ -31270,6 +31271,27 @@ main :: proc() -> int {
 	buf := [1]int{1}
 	d := [dynamic]int{2}
 	if f(buf[:], d) != 113 { return 1 }
+	return 0
+}'
+
+# A non-empty map literal is a dynamic compound literal, gated behind
+# '#+feature dynamic-literals' like dynamic-array literals (empty ones
+# and slice literals are not gated).
+expect_reject map_literal_no_feature_rejected "Compound literals of dynamic types are disabled by default" 'package main
+main :: proc() { m := map[string]int{"a" = 1}; _ = m }'
+
+expect_reject map_literal_arg_no_feature_rejected "Compound literals of dynamic types are disabled by default" 'package main
+f :: proc(m: map[string]int) {}
+main :: proc() { f(map[string]int{"a" = 1}) }'
+
+build_and_run map_literal_feature_ok 0 '#+feature dynamic-literals
+package main
+
+main :: proc() -> int {
+	m := map[string]int{"a" = 1}
+	e := map[string]int{}
+	s := []int{1, 2}
+	if m["a"] != 1 || len(e) != 0 || len(s) != 2 { return 1 }
 	return 0
 }'
 
