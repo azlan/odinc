@@ -4536,6 +4536,21 @@ emit_bounds_fail_index_reg :: proc(p: ^Proc_Builder, idx_reg: Reg) {
 	emit_jmp(p, p.bounds_stubs[0])
 }
 
+// emit_bounds_fail_stub_rsp resets RSP below the whole frame before the
+// failure call. The check site may have pushed scratch values, so RSP is
+// arbitrary on entry; resetting it to RBP (the old behaviour) lets the
+// callee's frame overlap this procedure's locals - including the context
+// local the runtime error procedure reads its assertion-failure proc
+// through - and corrupts it before it is read. The frame end is final at
+// stub emission (stubs are emitted after the body), and the offset stays a
+// multiple of the frame alignment so the call alignment math is unchanged.
+@(private)
+emit_bounds_fail_stub_rsp :: proc(p: ^Proc_Builder) {
+	e := &p.m.e
+	lea_r64_m64(e, .RSP, .RBP, -i32(align_frame(p.frame_used) + 16))
+	p.rsp_shifted = true
+}
+
 // emit_bounds_fail_index_stub is the shared tail of every index bounds check
 // in the procedure: the slots are the common bounds_temps, the location is
 // cleared here (once per procedure instead of once per check), and the call
@@ -4544,13 +4559,7 @@ emit_bounds_fail_index_reg :: proc(p: ^Proc_Builder, idx_reg: Reg) {
 emit_bounds_fail_index_stub :: proc(p: ^Proc_Builder) {
 	e := &p.m.e
 	file, line, col, v0, v1, _ := ensure_bounds_temps(p)
-	// The check site may have pushed scratch values: the failure path never
-	// returns, so RSP can simply be reset to the (16-byte aligned) frame
-	// pointer before the call.
-	mov_r64_r64(e, .RSP, .RBP)
-	// RSP is reset to RBP here, not the outgoing-area base; this path never
-	// returns, so its call keeps the per-call area.
-	p.rsp_shifted = true
+	emit_bounds_fail_stub_rsp(p)
 	zero_bounds_location(p)
 	arg_types := [5]types.ID{types.STRING, types.I32, types.I32, types.INT, types.INT}
 	arg_temps := [5]int{file, line, col, v0, v1}
@@ -4796,10 +4805,7 @@ emit_bounds_fail_slice_direct :: proc(p: ^Proc_Builder) {
 emit_bounds_fail_slice_stub :: proc(p: ^Proc_Builder) {
 	e := &p.m.e
 	file, line, col, v0, v1, v2 := ensure_bounds_temps(p)
-	mov_r64_r64(e, .RSP, .RBP)
-	// RSP is reset to RBP here, not the outgoing-area base; this path never
-	// returns, so its call keeps the per-call area.
-	p.rsp_shifted = true
+	emit_bounds_fail_stub_rsp(p)
 	zero_bounds_location(p)
 	arg_types := [6]types.ID{types.STRING, types.I32, types.I32, types.INT, types.INT, types.INT}
 	arg_temps := [6]int{file, line, col, v0, v1, v2}
@@ -6580,7 +6586,26 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			}
 		}
 		// Struct values evaluate to their address; pointer values are addresses.
-		emit_expr(p, expr.left)
+		// An lvalue base is addressed, not loaded: evaluating a Deref base
+		// with emit_expr would load the pointee, faulting on a nil pointer
+		// even when only the field address is wanted (any-boxing p.v with
+		// p nil must alias address 0, like the reference). Non-lvalue
+		// bases (call results) keep the value evaluation.
+		base_kind_f := types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.left.type))
+		#partial switch expr.left.kind {
+		case .Deref:
+			emit_lvalue_addr(p, expr.left)
+		case .Local, .Global, .Field, .Index, .Swizzle, .Soa_Zip, .Frame_Temp:
+			if base_kind_f == .Pointer || base_kind_f == .Soa_Pointer {
+				// Field through a pointer: the base address is the
+				// pointer value itself, not its storage.
+				emit_expr(p, expr.left)
+			} else {
+				emit_lvalue_addr(p, expr.left)
+			}
+		case:
+			emit_expr(p, expr.left)
+		}
 		if expr.field_offset != 0 {
 			// lea, not add: the addr peephole folds it into the following
 			// load's displacement when that load overwrites RAX.
@@ -6954,7 +6979,10 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				ok_high := new_label(p)
 				if !slice_like && arr_info.array_len <= 0x7fff_ffff {
 					// A fixed array's length is an immediate; the unsigned
-					// compare against it covers the negative case too.
+					// compare against it covers the negative case too. The
+					// failure stub also reads the count back from RCX, so
+					// stage it there (it held nothing meaningful before).
+					mov_r32_imm32(e, .RCX, u32(arr_info.array_len))
 					cmp_r64_imm32(e, idx_reg, u32(arr_info.array_len))
 				} else {
 					if !slice_like {
@@ -14453,7 +14481,27 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(buf_b))
 		return
 	}
-	emit_expr(p, expr.left)
+	// An lvalue converted to `any` aliases its address (see the .Any
+	// branch below): evaluating it as a value first would load the
+	// pointee/field, faulting on a nil pointer whose field address is
+	// exactly what the reference boxes (a nil data word).
+	skip_eval_for_any := false
+	if dst == .Any && expr.type != expr.left.type && !p.in_multi_assign {
+		is_bf_any := expr.left.kind == .Field && expr.left.bit_width > 0
+		if !is_bf_any {
+			#partial switch expr.left.kind {
+			case .Local, .Global, .Field:
+				skip_eval_for_any = true
+			case .Deref:
+				skip_eval_for_any = !expr.left.is_load_result
+			case .Index:
+				skip_eval_for_any = types.kind_of(tt, expr.left.left.type) != .Map
+			}
+		}
+	}
+	if !skip_eval_for_any {
+		emit_expr(p, expr.left)
+	}
 	if expr.type == expr.left.type {
 		return
 	}
@@ -21034,6 +21082,21 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				len_off_pop = i32(types.fixed_cap_len_offset(&p.m.program.types, elem_type, types.info_of(&p.m.program.types, expr.left.type).array_len))
 			}
 			mov_r64_m64(e, .RDX, .RAX, len_off_pop)
+			if !p.no_bounds_check {
+				// Pop on an empty array traps in the reference (its
+				// runtime pop asserts len > 0, then indexes len-1):
+				// report index -1 out of range 0..<len like an index
+				// check at len-1 underflow, instead of loading len-1
+				// below the data pointer.
+				pop_ok := new_label(p)
+				test_r64_r64(e, .RDX, .RDX)
+				emit_jcc(p, .G, pop_ok)
+				mov_r64_r64(e, .RCX, .RDX)
+				sub_r64_imm32(e, .RDX, 1)
+				mov_r64_r64(e, .RAX, .RDX)
+				emit_bounds_fail_index_reg(p, .RAX)
+				bind_label(p, pop_ok)
+			}
 			sub_r64_imm32(e, .RDX, 1)
 			mov_m64_r64(e, .RAX, len_off_pop, .RDX)
 			if !is_fixed_pop {
