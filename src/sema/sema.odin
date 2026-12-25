@@ -14444,6 +14444,14 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		}
 		return false
 	}
+	// A distinct argument type does not unfold for shape inference:
+	// `[$N]$T`, `[]$T`, `^$T`, `map[$K]$V`, `bit_set[$T]`, ... cannot be
+	// determined from a distinct type (the reference reports e.g.
+	// '[0]$T' for a distinct array). Generic-instance constraints are
+	// handled by the Named case above, which does unfold.
+	if types.is_distinct(&c.program.types, at) {
+		return false
+	}
 	at_base := at
 	for types.is_distinct(&c.program.types, at_base) {
 		at_base = types.elem_of(&c.program.types, at_base)
@@ -14517,6 +14525,12 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		return true
 	case .Array:
 		if types.kind_of(&c.program.types, at_base) != .Array {
+			return false
+		}
+		// A #sparse tag on a polymorphic length is rejected at the
+		// signature: the reference cannot apply #sparse to a poly
+		// array length, so $E is not inferred through it.
+		if te.is_sparse && len(te.array_len_name) > 0 && te.array_len_name[0] == '$' {
 			return false
 		}
 		ainfo := types.info_of(&c.program.types, at_base)
@@ -14664,6 +14678,13 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		if types.kind_of(&c.program.types, at_base) != .Bit_Set {
 			return false
 		}
+		// NOTE: the backing-type poly parameter ($U in bit_set[$T; $U])
+		// is inferred here from the argument's bit count. The reference
+		// does not infer it (uses of $U elsewhere are then undeclared),
+		// but the binding is needed to instantiate the bit_set
+		// parameter type at all (e.g. core:bits `card`); separating
+		// declaration from inference for the underlying name is left
+		// open (docs/langtest_sweep.md parapoly round).
 		if len(te.bitset_underlying) > 1 && te.bitset_underlying[0] == '$' {
 			uname := te.bitset_underlying[1:]
 			for n, i in tmpl.poly_names {

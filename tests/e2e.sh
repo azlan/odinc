@@ -31363,6 +31363,41 @@ main :: proc() -> int {
 	return 0
 }'
 
+# Polymorphic shape inference does not unfold distinct types, and a
+# #sparse tag cannot carry a polymorphic length: both are rejected by
+# the reference. Plain arrays and concrete sparse keys still infer.
+expect_reject poly_distinct_array_infer_rejected "cannot infer" 'package main
+D :: distinct [3]int
+f :: proc(a: [$N]$T) -> int { return N }
+g :: proc(a: D) -> int { return f(a) }
+main :: proc() { d: D; _ = g(d) }'
+
+expect_reject poly_distinct_slice_infer_rejected "cannot infer" 'package main
+D :: distinct []int
+f :: proc(a: []$T) -> T { return a[0] }
+g :: proc(a: D) -> int { return f(a) }
+main :: proc() { d: D; _ = g(d) }'
+
+expect_reject poly_sparse_poly_len_rejected "cannot infer" 'package main
+E :: enum { A, B }
+f :: proc(a: #sparse[$E]$T) -> T { return a[.A] }
+main :: proc() { a: #sparse[E]int; _ = f(a) }'
+
+build_and_run poly_plain_array_infer_ok 0 'package main
+
+E :: enum { A, B }
+
+f :: proc(a: [$N]$T) -> int { return N }
+g :: proc(a: #sparse[E]$T) -> T { return a[.A] }
+
+main :: proc() -> int {
+	a := [3]int{}
+	if f(a) != 3 { return 1 }
+	s: #sparse[E]int = {A = 42}
+	if g(s) != 42 { return 2 }
+	return 0
+}'
+
 # --- package identity and reached paths --------------------------------------
 # (official tests/issues/test_paths_identity) Two import spellings of the same
 # directory - the real name and a symlink to it - are ONE package.
