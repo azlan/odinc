@@ -109,7 +109,7 @@ main :: proc() -> int {
 	_ = s
 	// A type switch over a union: its case values are union tag literals
 	// (is_union_tag), which the emitter must not treat as type ids.
-	switch v in s {
+	#partial switch v in s {
 	case int:
 		_ = v
 	}

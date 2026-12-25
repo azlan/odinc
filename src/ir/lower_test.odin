@@ -8377,7 +8377,7 @@ text_of :: #force_inline proc(f: ^File, t: Token) -> string #no_bounds_check {
 for_header_has_semicolon :: proc(f: ^File) -> bool #no_bounds_check {
 	for i := 0; i < len(f.tokens); i += 1 {
 		kind := f.tokens[i].kind
-		#partial switch kind {
+		switch kind {
 		case 1, 2:
 		case 3, 4:
 		case 5:
@@ -8687,7 +8687,7 @@ classify :: #force_no_inline proc(u: U) -> int {
 	}
 }
 is_nil :: #force_no_inline proc(u: U) -> bool {
-	switch v in u {
+	#partial switch v in u {
 	case nil:
 		return true
 	}
@@ -10710,7 +10710,7 @@ P :: struct { x, y: int }
 buf: [4096]byte
 used: int
 bump_alloc :: proc (data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-	switch mode {
+	#partial switch mode {
 	case .Alloc, .Alloc_Non_Zeroed:
 		a := (used + alignment - 1) &~ (alignment - 1)
 		if a + size > len(buf) { return nil, .Out_Of_Memory }

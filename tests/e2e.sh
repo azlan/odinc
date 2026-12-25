@@ -8632,7 +8632,7 @@ main :: proc() -> int {
 	if Color.Blue != Color(5) { return 3 }
 	if Color.Next != Color(6) { return 4 }
 	if int(Color.Blue) != 5 { return 5 }
-	switch c {
+	#partial switch c {
 	case Color.Red:
 		return 42
 	case:
@@ -10082,7 +10082,7 @@ main :: proc() -> int {
 	if ok || v != "" { return 2 }
 	u = "hi"
 	if u.(string) != "hi" { return 3 }
-	switch u.(type) {
+	#partial switch u.(type) {
 	case string:
 		if u.(string) != "hi" { return 4 }
 	case:
@@ -11225,7 +11225,7 @@ U :: union {
 
 main :: proc() -> int {
 	e: U = {x = 214}
-	switch v in e {
+	#partial switch v in e {
 	case P:
 		if v.x != 214 || v.y != 0 {
 			return 1
@@ -11234,7 +11234,7 @@ main :: proc() -> int {
 		return 2
 	}
 	f: U = {y = 7}
-	switch v in f {
+	#partial switch v in f {
 	case P:
 		if v.x != 0 || v.y != 7 {
 			return 3
@@ -17989,7 +17989,7 @@ main :: proc() -> int {
 	putm(&pm, "k", 9)
 	if pm["k"] != 9 { return 22 }
 	// switch on call evaluates once and binds payload
-	switch x in mk() {
+	#partial switch x in mk() {
 	case int:
 		if x != 42 || calls != 1 { return 23 }
 	case:
