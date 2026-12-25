@@ -10544,6 +10544,52 @@ main :: proc() -> int {
 build_and_run make_zero_allocator_guard 42 "$MAKE_ZERO_ALLOCATOR_GUARD"
 build_and_run_ssa make_zero_allocator_guard 42 "$MAKE_ZERO_ALLOCATOR_GUARD"
 
+# Pointer difference is an odinc extension (the reference rejects every
+# pointer subtraction): sema types `q - p` as int, and both backends must
+# return the ELEMENT distance - the direct emitter divides by the element
+# size, the SSA lowering used to subtract raw bytes (16 where the answer
+# is 2), and the result used to keep the pointer operand type (printing
+# as a hex address instead of a decimal int).
+POINTER_DIFF='package main
+
+Pt :: struct {
+	x: int,
+	y: u8,
+}
+
+main :: proc() -> int {
+	arr := [6]int{10, 20, 30, 40, 50, 60}
+	p := &arr[1]
+	q := &arr[4]
+	if q - p != 3 {
+		return 1
+	}
+	if p - q != -3 {
+		return 2
+	}
+	pts := [3]Pt{{x = 1}, {x = 2}, {x = 3}}
+	a := &pts[0]
+	b := &pts[2]
+	if b - a != 2 {
+		return 3
+	}
+	bs := [4]u8{1, 2, 3, 4}
+	if &bs[3] - &bs[0] != 3 {
+		return 4
+	}
+	d: int = q - p
+	if d * 2 != 6 {
+		return 5
+	}
+	mp := transmute([^]int)&arr[0]
+	if transmute([^]int)&arr[5] - mp != 5 {
+		return 6
+	}
+	return 42
+}'
+build_and_run pointer_diff 42 "$POINTER_DIFF"
+build_and_run_ssa pointer_diff 42 "$POINTER_DIFF"
+
 # Compound assignment reads the old value AFTER the right side runs (the
 # reference does the same): a call that aliases the target must be visible to
 # the read-modify-write. Both backends used to load the old value first, so the

@@ -10938,6 +10938,18 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 	}
 	signed := types.is_signed_integer(l.tt, operand_type)
 	is_cmp := op == .Eq || op == .Ne || op == .Lt || op == .Le || op == .Gt || op == .Ge
+	if op == .Sub && (k == .Pointer || k == .Multi_Pointer) {
+		// Pointer difference (an odinc extension the oracle rejects;
+		// sema types it as int): the direct emitter returns the element
+		// distance, dividing the byte difference by the element size
+		// when it exceeds one byte.
+		d := binary(&l.b, .Sub, types.INT, x, y)
+		stride := types.size_of(l.tt, types.elem_of(l.tt, resolve_distinct_type(l.tt, operand_type)))
+		if stride > 1 {
+			d = binary(&l.b, .SDiv, types.INT, d, const_int(&l.b, types.INT, u64(stride)))
+		}
+		return d
+	}
 	if !is_cmp {
 		// The result type is the operand type for arithmetic: an untyped
 		// constant or a contextually retyped subexpression may arrive with a

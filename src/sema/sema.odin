@@ -32717,7 +32717,9 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
-			out.type = left.type
+			if !is_ptr_diff {
+				out.type = left.type
+			}
 			if is_quat_scalar && types.is_quaternion(&c.program.types, right.type) {
 				out.type = right.type
 			}
