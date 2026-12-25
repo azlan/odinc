@@ -17568,8 +17568,30 @@ emit_lock_cmpxchg16b_r11 :: proc(e: ^Emitter) {
 // word instead of using int_hi.
 emit_atomic128_operand :: proc(p: ^Proc_Builder, a: ^checked.Expr, slot: int) {
 	e := &p.m.e
+	lo_at: u64
+	hi_at: u64
+	handled_at := false
 	if a.kind == .Int_Literal {
-		lo_at := image_literal_value(p.m, a)
+		lo_at = image_literal_value(p.m, a)
+		hi_at = a.int_hi
+		handled_at = true
+	} else if a.kind == .Unary && a.left != nil && a.left.kind == .Int_Literal {
+		// A negated/complemented wide literal: emit_expr would compute it
+		// at int width only, so derive the exact 128-bit pair here.
+		vlo_at := image_literal_value(p.m, a.left)
+		vhi_at := a.left.int_hi
+		#partial switch a.unary_op {
+		case .Neg:
+			lo_at = 0 - vlo_at
+			hi_at = 0 - vhi_at - (u64(1) if vlo_at != 0 else u64(0))
+			handled_at = true
+		case .Complement:
+			lo_at = ~vlo_at
+			hi_at = ~vhi_at
+			handled_at = true
+		}
+	}
+	if handled_at {
 		if lo_at == 0 {
 			xor_r32_r32(e, .RAX, .RAX)
 		} else if lo_at <= 0xffffffff {
@@ -17577,10 +17599,10 @@ emit_atomic128_operand :: proc(p: ^Proc_Builder, a: ^checked.Expr, slot: int) {
 		} else {
 			mov_r64_imm64(e, .RAX, lo_at)
 		}
-		if a.int_hi == 0 {
+		if hi_at == 0 {
 			xor_r32_r32(e, .RDX, .RDX)
 		} else {
-			mov_r64_imm64(e, .RDX, a.int_hi)
+			mov_r64_imm64(e, .RDX, hi_at)
 		}
 		mov_m64_r64(e, .RBP, -i32(slot), .RAX)
 		mov_m64_r64(e, .RBP, -i32(slot) + 8, .RDX)
