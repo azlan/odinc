@@ -16063,6 +16063,18 @@ emit_soa_make :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
 	}
 	mov_m64_r64(e, .RBP, -i32(cap_temp), .RAX)
+	// The reference make_soa returns a zero header for a non-positive
+	// length instead of storing a negative one.
+	clamp_temps := [2]int{len_temp, cap_temp}
+	for clamp_temp in clamp_temps {
+		clamp_ok := new_label(p)
+		mov_r64_m64(e, .RAX, .RBP, -i32(clamp_temp))
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .GE, clamp_ok)
+		xor_r32_r32(e, .RAX, .RAX)
+		mov_m64_r64(e, .RBP, -i32(clamp_temp), .RAX)
+		bind_label(p, clamp_ok)
+	}
 	alloc_expr: ^checked.Expr = nil
 	if len(expr.args) > 0 {
 		alloc_expr = expr.args[0]

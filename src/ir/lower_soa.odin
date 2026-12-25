@@ -1285,6 +1285,13 @@ lower_soa_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (v
 			return INVALID_VALUE, INVALID_VALUE
 		}
 	}
+	// The reference make_soa returns a zero header for a non-positive
+	// length instead of storing a negative one.
+	{
+		zero_c := const_int(&l.b, types.INT, 0)
+		len_v = select_value(&l.b, types.INT, icmp(&l.b, .Lt, types.BOOL, len_v, zero_c), zero_c, len_v)
+		cap_v = select_value(&l.b, types.INT, icmp(&l.b, .Lt, types.BOOL, cap_v, zero_c), zero_c, cap_v)
+	}
 	switch info.soa_kind {
 	case 1:
 		lower_fail(l, "make of a fixed #soa array")
