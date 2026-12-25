@@ -29291,6 +29291,318 @@ cf :: proc "contextless" (x: int) -> int { return x + 1 }
 mk :: proc() -> proc(int) -> int { return cf }
 main :: proc() -> int { return mk()(1) }'
 
+# Switch differential regressions (tools/switch_diff_gen.py,
+# docs/switch_diff.md): interval bounds evaluate unconditionally, float
+# and complex/quaternion cases compare as floats (parity-aware), and
+# block/when-tail fallthroughs run in both backends.
+build_and_run switch_range_bounds_eval_order 0 'package main
+G: int
+pb :: proc(v: int) -> int { G += 1; return v }
+main :: proc() -> int {
+	switch 2 {
+	case pb(5) ..< pb(9): return 1
+	case pb(1) ..< pb(3): if G != 4 { return 2 }
+	case: return 3
+	}
+	switch 9 {
+	case pb(1) ..< pb(3): return 4
+	case: if G != 6 { return 5 }
+	}
+	return 0
+}'
+build_and_run_ssa switch_range_bounds_eval_order 0 'package main
+G: int
+pb :: proc(v: int) -> int { G += 1; return v }
+main :: proc() -> int {
+	switch 2 {
+	case pb(5) ..< pb(9): return 1
+	case pb(1) ..< pb(3): if G != 4 { return 2 }
+	case: return 3
+	}
+	switch 9 {
+	case pb(1) ..< pb(3): return 4
+	case: if G != 6 { return 5 }
+	}
+	return 0
+}'
+
+build_and_run switch_float_range_and_nan 0 'package main
+main :: proc() -> int {
+	switch 1.5 {
+	case 1.0 ..< 2.0: if false { return 1 }
+	case: return 2
+	}
+	switch 2.0 {
+	case 1.0 ..< 2.0: return 3
+	case: if false { return 4 }
+	}
+	a := 0.0
+	b := 0.0
+	switch a / b {
+	case 1.5: return 5
+	case: if false { return 6 }
+	}
+	return 0
+}'
+build_and_run_ssa switch_float_range_and_nan 0 'package main
+main :: proc() -> int {
+	switch 1.5 {
+	case 1.0 ..< 2.0: if false { return 1 }
+	case: return 2
+	}
+	switch 2.0 {
+	case 1.0 ..< 2.0: return 3
+	case: if false { return 4 }
+	}
+	a := 0.0
+	b := 0.0
+	switch a / b {
+	case 1.5: return 5
+	case: if false { return 6 }
+	}
+	return 0
+}'
+
+build_and_run switch_complex_quaternion_tags 0 'package main
+main :: proc() -> int {
+	switch 1+2i {
+	case 1+3i: return 1
+	case 1+2i: if false { return 2 }
+	case: return 3
+	}
+	switch quaternion128(1+2i) {
+	case quaternion128(1+3i): return 4
+	case quaternion128(1+2i): if false { return 5 }
+	case: return 6
+	}
+	switch quaternion256(1+2i) {
+	case quaternion256(1+2i): if false { return 7 }
+	case: return 8
+	}
+	a := 0.0
+	b := 0.0
+	switch complex(a / b, 1.0) {
+	case 1+1i: return 9
+	case: if false { return 10 }
+	}
+	return 0
+}'
+build_and_run_ssa switch_complex_quaternion_tags 0 'package main
+main :: proc() -> int {
+	switch 1+2i {
+	case 1+3i: return 1
+	case 1+2i: if false { return 2 }
+	case: return 3
+	}
+	switch quaternion128(1+2i) {
+	case quaternion128(1+3i): return 4
+	case quaternion128(1+2i): if false { return 5 }
+	case: return 6
+	}
+	switch quaternion256(1+2i) {
+	case quaternion256(1+2i): if false { return 7 }
+	case: return 8
+	}
+	a := 0.0
+	b := 0.0
+	switch complex(a / b, 1.0) {
+	case 1+1i: return 9
+	case: if false { return 10 }
+	}
+	return 0
+}'
+
+build_and_run switch_string_range_bounds_order 0 'package main
+G: int
+pb :: proc(s: string) -> string { G += 1; return s }
+main :: proc() -> int {
+	switch "b" {
+	case pb("m") ..< pb("q"): return 1
+	case pb("a") ..= pb("c"): if G != 4 { return 2 }
+	case: return 3
+	}
+	return 0
+}'
+build_and_run_ssa switch_string_range_bounds_order 0 'package main
+G: int
+pb :: proc(s: string) -> string { G += 1; return s }
+main :: proc() -> int {
+	switch "b" {
+	case pb("m") ..< pb("q"): return 1
+	case pb("a") ..= pb("c"): if G != 4 { return 2 }
+	case: return 3
+	}
+	return 0
+}'
+
+build_and_run switch_fallthrough_block_tail 0 'package main
+main :: proc() -> int {
+	r := 0
+	switch 1 {
+	case 1: r += 1; { fallthrough }
+	case 2: r += 2; when true { fallthrough }
+	case: r += 4
+	}
+	if r != 7 { return 1 }
+	return 0
+}'
+build_and_run_ssa switch_fallthrough_block_tail 0 'package main
+main :: proc() -> int {
+	r := 0
+	switch 1 {
+	case 1: r += 1; { fallthrough }
+	case 2: r += 2; when true { fallthrough }
+	case: r += 4
+	}
+	if r != 7 { return 1 }
+	return 0
+}'
+
+build_and_run switch_enum_range_exhaustive 0 'package main
+Gap :: enum { A, B, C, D }
+main :: proc() -> int {
+	switch Gap.B {
+	case Gap.A ..< Gap.C: if false { return 1 }
+	case Gap.C ..= Gap.D: return 2
+	}
+	return 0
+}'
+build_and_run_ssa switch_enum_range_exhaustive 0 'package main
+Gap :: enum { A, B, C, D }
+main :: proc() -> int {
+	switch Gap.B {
+	case Gap.A ..< Gap.C: if false { return 1 }
+	case Gap.C ..= Gap.D: return 2
+	}
+	return 0
+}'
+
+# Switch exhaustiveness and legality rejects (docs/switch_diff.md).
+expect_reject switch_enum_missing_case "Unhandled switch case" 'package main
+Gap :: enum { A, B, C }
+main :: proc() -> int {
+	switch Gap.B {
+	case Gap.A: return 1
+	}
+	return 0
+}'
+
+expect_reject switch_enum_missing_with_default "Unhandled switch" 'package main
+Gap :: enum { A, B, C }
+main :: proc() -> int {
+	switch Gap.B {
+	case Gap.A: return 1
+	case: return 2
+	}
+	return 0
+}'
+
+expect_reject switch_union_missing_variant "Unhandled switch case" 'package main
+U :: union { int, string }
+main :: proc() -> int {
+	u: U = 42
+	switch v in u {
+	case int: return v
+	case: return 2
+	}
+	return 0
+}'
+
+expect_reject switch_partial_on_int "#partial switch statement can be only used with an enum type" 'package main
+main :: proc() -> int {
+	#partial switch 1 {
+	case 1: return 1
+	}
+	return 0
+}'
+
+expect_reject switch_partial_on_any "#partial switch statement may only be used with a union" 'package main
+main :: proc() -> int {
+	a: any = 42
+	#partial switch v in a {
+	case int: return v
+	case: return 2
+	}
+	return 0
+}'
+
+expect_reject switch_fallthrough_mid_case "illegal position" 'package main
+main :: proc() {
+	switch 1 {
+	case 1: fallthrough; println("x")
+	case 2: println("y")
+	}
+}'
+
+expect_reject switch_fallthrough_nested_if "illegal position" 'package main
+main :: proc() {
+	switch 1 {
+	case 1: if true { fallthrough }
+	case 2: println("y")
+	}
+}'
+
+expect_reject switch_fallthrough_type_switch "not allowed within a type switch" 'package main
+U :: union { int, string }
+main :: proc() {
+	u: U = 42
+	switch v in u {
+	case int: println(v); fallthrough
+	case string: println(v)
+	case: println("d")
+	}
+}'
+
+expect_reject switch_bool_range_case "Unordered type" 'package main
+main :: proc() {
+	switch true {
+	case false ..< true: println("x")
+	case: println("d")
+	}
+}'
+
+expect_reject switch_enum_untyped_int_case "expected Gap" 'package main
+Gap :: enum { A = 0, B = 2, C = 5 }
+main :: proc() -> int {
+	switch Gap.B {
+	case Gap.A: return 1
+	case 2: return 2
+	case Gap.C: return 3
+	}
+	return 0
+}'
+
+expect_reject switch_distinct_case_mismatch "Mismatched types" 'package main
+Color :: enum { Red, Green, Blue }
+DE :: distinct Color
+main :: proc() -> int {
+	x: DE = .Green
+	switch x {
+	case Color.Green: return 1
+	case DE.Red: return 2
+	case DE.Blue: return 3
+	}
+	return 0
+}'
+
+expect_reject switch_duplicate_range_lo "Duplicate case" 'package main
+main :: proc() -> int {
+	switch 3 {
+	case 1 ..< 5: return 1
+	case 1 ..< 9: return 2
+	case: return 3
+	}
+	return 0
+}'
+
+expect_reject switch_plain_dotdot_range "for ranges are not allowed" 'package main
+main :: proc() {
+	switch 3 {
+	case 1..3: println("x")
+	case: println("d")
+	}
+}'
+
 # An imported integer constant binds a `$` integer parameter.
 build_and_run imported_const_int_poly_param 0 'package main
 import x86 "core:simd/x86"
