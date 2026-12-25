@@ -31,13 +31,10 @@ that depends on declaration order shows up as a divergence (the
 reference result must not).
 
 Documented divergence: same-name redeclaration (`f :: proc...` twice)
-is an odinc extension the reference rejects with a redeclaration error.
-It is deliberately not generated here (the oracle cannot accept it);
-docs/overload_diff.md records it.  A second documented divergence, the
-reference rejecting `switch T` over a `$T: typeid` parameter while
-odinc accepts it as a typeid switch, is generated in the reject battery
-under the `switch_t` family and reported as an expected divergence
-rather than a failure.
+is an odinc extension the reference rejects with a redeclaration error,
+and `#run` is retained by odinc after the reference removed it.  Both
+are deliberately not generated here (the oracle cannot accept them);
+docs/overload_diff.md records them.
 """
 
 import argparse
@@ -775,7 +772,7 @@ def gen_reject_program(seed):
         decls.append("f :: proc{%s}" % ", ".join(names))
         return "fmt.println(%s)" % call_expr
 
-    fam = rng.range(24)
+    fam = rng.range(25)
     if fam == 0:
         cand("fa", "i32"); cand("fb", "u32")
         call = grp(["fa", "fb"], "f(1)")
@@ -863,11 +860,14 @@ def gen_reject_program(seed):
         decls.append("E :: enum {A, B, C}")
         decls.append("fa :: proc(x: E) -> int { return int(x) }")
         call = "fmt.println(fa(2))"
-    else:
+    elif fam == 23:
         decls.append("fa :: proc(x: int, y: int) -> int { return x + y }")
         decls.append("fb :: proc(x: int, y: int = 0) -> int { return x + y }")
         decls.append("f :: proc{fa, fb}")
         call = "fmt.println(f(1))"
+    else:
+        decls.append("tag :: proc($T: typeid, x: T) -> int { switch T { case int: return 1; case: return 2 } }")
+        call = "fmt.println(tag(int, 5))"
     decls.append("main :: proc() { %s }" % call)
     return "\n".join(['package main', 'import "core:fmt"', ""] + decls) + "\n"
 
@@ -963,9 +963,8 @@ def one_reject(seed, opts, workdir):
     env, jobs = compilers(opts, workdir, tag)
     res = {}
     for name, cmd, out in jobs:
-        # accept/reject only: a check is enough, no run
-        code, stdout, stderr = run_cmd(cmd + (["-no-run"] if False else []), opts.build_timeout, env) if False else (None, None, None)
-        # build attempt: success means accepted; the binary is never run
+        # accept/reject only: a build attempt decides; the binary is run
+        # only to reuse build_and_run's shape (its output is discarded).
         r = build_and_run(cmd, out, env, opts.build_timeout, opts.run_timeout)
         res[name] = ("accept" if r[0] != "build-fail" else "reject", r[1], r[2])
     return (seed, res)

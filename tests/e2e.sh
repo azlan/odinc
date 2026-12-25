@@ -28577,6 +28577,125 @@ main :: proc() -> int {
 	return 0
 }'
 
+# Overload differential regressions (tools/overload_diff_gen.py,
+# docs/overload_diff.md): an untyped literal tied between a distinct type
+# over its default type and the plain type is ambiguous, while the
+# distinct member still beats a wider same-family member. A typed
+# constant keeps its exact type.
+expect_reject overload_distinct_untyped_ambiguous "ambiguous call" 'package main
+MyInt :: distinct int
+bi_a :: proc(x: MyInt) -> int { return int(x) }
+bi_b :: proc(x: int) -> int { return x }
+g :: proc{bi_a, bi_b}
+main :: proc() -> int { return g(5) }'
+
+build_and_run overload_distinct_untyped_beats_wider 0 'package main
+MyInt :: distinct int
+bw_a :: proc(x: MyInt) -> int { return int(x) + 100 }
+bw_b :: proc(x: i64) -> int { return int(x) }
+bw_c :: proc(x: int) -> int { return x }
+g :: proc{bw_a, bw_b}
+g2 :: proc{bw_a, bw_c}
+K :: int(5)
+main :: proc() -> int {
+	if g(5) != 105 { return 1 }
+	if g2(K) != 5 { return 2 }
+	return 0
+}'
+build_and_run_ssa overload_distinct_untyped_beats_wider 0 'package main
+MyInt :: distinct int
+bw_a :: proc(x: MyInt) -> int { return int(x) + 100 }
+bw_b :: proc(x: i64) -> int { return int(x) }
+bw_c :: proc(x: int) -> int { return x }
+g :: proc{bw_a, bw_b}
+g2 :: proc{bw_a, bw_c}
+K :: int(5)
+main :: proc() -> int {
+	if g(5) != 105 { return 1 }
+	if g2(K) != 5 { return 2 }
+	return 0
+}'
+
+# nil ranking: cstring ties the pointer family and beats string.
+build_and_run overload_nil_cstring_rank 0 'package main
+nc_a :: proc(x: cstring) -> int { return 1 }
+nc_b :: proc(x: string) -> int { return 2 }
+g :: proc{nc_a, nc_b}
+main :: proc() -> int {
+	if g(nil) != 1 { return 1 }
+	return 0
+}'
+
+expect_reject overload_nil_cstring_ptr_ambiguous "ambiguous call" 'package main
+np_a :: proc(x: cstring) -> int { return 1 }
+np_b :: proc(x: ^int) -> int { return 2 }
+g :: proc{np_a, np_b}
+main :: proc() -> int { return g(nil) }'
+
+# Untyped integer constants do not bind to enum parameters.
+build_and_run overload_enum_literal_backing 0 'package main
+E :: enum u8 {A, B, C}
+el_a :: proc(x: E) -> int { return int(x) + 10 }
+el_b :: proc(x: u8) -> int { return int(x) }
+g :: proc{el_a, el_b}
+main :: proc() -> int {
+	if g(2) != 2 { return 1 }
+	e: E = .B
+	if g(e) != 11 { return 2 }
+	return 0
+}'
+
+expect_reject overload_enum_literal_single "expected E" 'package main
+E :: enum {A, B, C}
+el_one :: proc(x: E) -> int { return int(x) }
+main :: proc() -> int { return el_one(2) }'
+
+expect_reject overload_enum_literal_union "expected" 'package main
+E :: enum {A, B, C}
+U :: union {E, string}
+el_u :: proc(x: U) -> int { switch v in x { case E: return int(v); case string: return len(v) }; return 0 }
+main :: proc() -> int { return el_u(2) }'
+
+# A $T: typeid parameter name is a type, not a switch tag value.
+expect_reject overload_switch_type_param "is not an expression but a type" 'package main
+tag :: proc($T: typeid, x: T) -> int { switch T { case int: return 1; case: return 2 } }
+main :: proc() -> int { return tag(int, 5) }'
+
+# A bare {} is the zero value of every type: two viable members tie.
+expect_reject overload_empty_literal_ambiguous "ambiguous call" 'package main
+S :: struct { x: int }
+em_a :: proc(s: S) -> int { return s.x }
+em_b :: proc(s: []int) -> int { return len(s) }
+g :: proc{em_a, em_b}
+main :: proc() -> int { return g({}) }'
+
+expect_reject overload_empty_literal_string_int "ambiguous call" 'package main
+em_a :: proc(s: string) -> int { return len(s) }
+em_b :: proc(s: int) -> int { return s }
+g :: proc{em_a, em_b}
+main :: proc() -> int { return g({}) }'
+
+# A $T: typeid template member wins a type argument over an inferred-type
+# member regardless of group member order.
+build_and_run overload_typeid_template_order 0 'package main
+tp_v :: proc(x: $T) -> int { return 2 }
+tp_t :: proc($T: typeid) -> int { return 1 }
+g :: proc{tp_v, tp_t}
+main :: proc() -> int {
+	if g(int) != 1 { return 1 }
+	if g(7) != 2 { return 2 }
+	return 0
+}'
+build_and_run_ssa overload_typeid_template_order 0 'package main
+tp_v :: proc(x: $T) -> int { return 2 }
+tp_t :: proc($T: typeid) -> int { return 1 }
+g :: proc{tp_v, tp_t}
+main :: proc() -> int {
+	if g(int) != 1 { return 1 }
+	if g(7) != 2 { return 2 }
+	return 0
+}'
+
 # Keyed brace literals expected as a slice or dynamic array.
 build_and_run keyed_slice_dynamic_literals 0 '#+feature dynamic-literals
 package main
