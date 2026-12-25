@@ -17594,6 +17594,32 @@ emit_atomic128_operand :: proc(p: ^Proc_Builder, a: ^checked.Expr, slot: int) {
 }
 
 @(private)
+// emit_atomic_float_operand_bits moves a float atomic operand from XMM0
+// (the float calling convention emit_expr leaves it in) into RAX bits for
+// the lock operation, converting when the operand node's float kind
+// differs from the element kind (untyped float literals keep type f64 in
+// the checked tree even for f32 atomics).
+emit_atomic_float_operand_bits :: proc(e: ^Emitter, arg_kind, elem_kind: types.Kind) {
+	if arg_kind == .F64 && elem_kind == .F32 {
+		cvtsd2ss_xmm_xmm(e, .XMM0, .XMM0)
+	} else if arg_kind == .F32 && elem_kind == .F64 {
+		cvtss2sd_xmm_xmm(e, .XMM0, .XMM0)
+	}
+	emit_float_bits_to_rax(e, elem_kind)
+}
+
+// emit_atomic_float_result moves the old-value bits the lock operation
+// left in RAX into XMM0, where float-typed results are consumed. Without
+// it the result register still holds the operand value.
+emit_atomic_float_result :: proc(e: ^Emitter, elem_kind: types.Kind) {
+	if elem_kind == .F32 {
+		movd_xmm_r32(e, .XMM0, .RAX)
+	} else {
+		movq_xmm_r64(e, .XMM0, .RAX)
+	}
+}
+
+@(private)
 emit_int128_negate_slot :: proc(p: ^Proc_Builder, off: int) {
 	e := &p.m.e
 	xor_r32_r32(e, .R9, .R9)
@@ -21596,6 +21622,8 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		{
 			// Spill the address: argument evaluation may clobber RCX.
 			asz_at := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, expr.left.type))
+			elem_kind_at := types.kind_of(&p.m.program.types, types.elem_of(&p.m.program.types, expr.left.type))
+			is_float_at := elem_kind_at == .F32 || elem_kind_at == .F64
 			wide_at := asz_at >= 8
 			emit_expr(p, expr.left)
 			addr_temp_at := alloc_temp(p, 8)
@@ -21690,9 +21718,15 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				} else {
 					movzx_r64_m8(e, .RAX, .RCX, 0)
 				}
+				if is_float_at {
+					emit_atomic_float_result(e, elem_kind_at)
+				}
 			case 8:
 				if len(expr.args) > 0 {
 					emit_expr(p, expr.args[0])
+					if is_float_at {
+						emit_atomic_float_operand_bits(e, types.kind_of(&p.m.program.types, expr.args[0].type), elem_kind_at)
+					}
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 					if asz_at >= 8 {
 						mov_m64_r64(e, .RCX, 0, .RAX)
@@ -21707,11 +21741,20 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			case 6:
 				if len(expr.args) >= 2 {
 					emit_expr(p, expr.args[1])
+					if is_float_at {
+						emit_atomic_float_operand_bits(e, types.kind_of(&p.m.program.types, expr.args[1].type), elem_kind_at)
+					}
 					push_rax(p)
 					emit_expr(p, expr.args[0])
+					if is_float_at {
+						emit_atomic_float_operand_bits(e, types.kind_of(&p.m.program.types, expr.args[0].type), elem_kind_at)
+					}
 					pop_reg(p, .RDX)
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 					emit_lock_cmpxchg_mem_rcx(e, .RDX, asz_at)
+					if is_float_at {
+						emit_atomic_float_result(e, elem_kind_at)
+					}
 					// cmpxchg leaves the old memory value in RAX, which is the
 					// single-value result of the intrinsic (the trailing `ok`
 					// is only materialized in the two-value form).
@@ -21719,12 +21762,21 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			case 5:
 				if len(expr.args) > 0 {
 					emit_expr(p, expr.args[0])
+					if is_float_at {
+						emit_atomic_float_operand_bits(e, types.kind_of(&p.m.program.types, expr.args[0].type), elem_kind_at)
+					}
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 					emit_lock_xchg_mem_rcx(e, .RAX, asz_at)
+					if is_float_at {
+						emit_atomic_float_result(e, elem_kind_at)
+					}
 				}
 			case 0, 1, 2, 3, 4, 9:
 				if len(expr.args) > 0 {
 					emit_expr(p, expr.args[0])
+					if is_float_at {
+						emit_atomic_float_operand_bits(e, types.kind_of(&p.m.program.types, expr.args[0].type), elem_kind_at)
+					}
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 					switch expr.or_index {
 					case 0: emit_lock_xadd_rcx(e, .RAX, asz_at)
@@ -21750,6 +21802,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 						}
 						emit_lock_cmpxchg_mem_rcx(e, .RDX, asz_at)
 						emit_jcc(p, .NE, loop_at)
+					}
+					if is_float_at {
+						emit_atomic_float_result(e, elem_kind_at)
 					}
 				}
 			}
@@ -23987,12 +24042,23 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 			peep_cache_clear(e)
 			emit_lock_cmpxchg16b_r11(e)
 		} else {
+			elem_kind_at2 := types.kind_of(tt, types.elem_of(tt, call.left.type))
+			is_float_at2 := elem_kind_at2 == .F32 || elem_kind_at2 == .F64
 			emit_expr(p, call.args[1])
+			if is_float_at2 {
+				emit_atomic_float_operand_bits(e, types.kind_of(tt, call.args[1].type), elem_kind_at2)
+			}
 			push_rax(p)
 			emit_expr(p, call.args[0])
+			if is_float_at2 {
+				emit_atomic_float_operand_bits(e, types.kind_of(tt, call.args[0].type), elem_kind_at2)
+			}
 			pop_reg(p, .RDX)
 			mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at2))
 			emit_lock_cmpxchg_mem_rcx(e, .RDX, types.size_of(tt, types.elem_of(tt, call.left.type)))
+			if is_float_at2 {
+				emit_atomic_float_result(e, elem_kind_at2)
+			}
 		}
 		emit_store_value_at_rbp(p, call.type, -i32(buf_off) + i32(val_slot))
 		emit_bool_from_flags(e, .E)
