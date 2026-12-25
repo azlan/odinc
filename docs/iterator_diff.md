@@ -152,3 +152,13 @@ batch prints its own line plus a folded `G_obs` checksum line at the end.
 - Determinism audit: 36 kept binaries from the confirmation sweep
   (every 17th seed x 3 compilers) re-ran 3 times each; all outputs
   identical.
+- Full suite (`ODIN_ROOT=... ODINC_NO_CACHE=1 TMPDIR=/var/tmp
+  E2E_JOBS=2 ./tests/run.sh`): first run 1792 ok / 3 failed. Two were
+  this sweep's own fallout and are fixed: `unroll_cstring` (the new
+  plain-cstring reject pre-empted the `#unroll` diagnostic; the reject
+  now defers to it for unrolled loops) and `for_string_ssa` (its
+  `cstr_sum` case encoded odinc's previous cstring-iteration
+  over-acceptance; the case is removed - the reference rejects the
+  shape). The third is the load-flaky `check_bst_under_150ms` gate
+  (329 ms under a load average of ~15 from parallel sessions;
+  standalone best-of-5 on the same loaded box: 210-350 ms).
