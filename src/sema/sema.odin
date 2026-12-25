@@ -29092,6 +29092,33 @@ shift_amount_check :: proc(c: ^Checker, right: ^checked.Expr, right_ast: ^ast.Ex
 	return true
 }
 
+// is_const_string_operand reports whether an operand of a string `+` is a
+// compile-time constant string: a literal, a concatenation of constant
+// strings, or a constant declaration. A mutable variable does not qualify
+// even when its initializer is a literal.
+@(private)
+is_const_string_operand :: proc(c: ^Checker, ast_e: ^ast.Expr, checked: ^checked.Expr) -> bool {
+	if checked != nil {
+		#partial switch checked.kind {
+		case .Local, .Field, .Index, .Deref, .Call:
+			return false
+		case .Global:
+			if checked.global >= 0 && checked.global < len(c.program.globals) && !c.program.globals[checked.global].is_const {
+				return false
+			}
+		}
+	}
+	env: ^Const_Env = c.const_env
+	tmp_env: Const_Env
+	scratch: diag.List
+	if env == nil {
+		tmp_env = Const_Env{tt = &c.program.types, diags = &scratch, program = c.program, enums = c.enums, ast_file = c.ast_file}
+		env = &tmp_env
+	}
+	v, ok := const_eval_expr(env, ast_e, false)
+	return ok && types.kind_of(&c.program.types, v.type) == .String
+}
+
 @(private)
 ast_is_untyped_int_const :: proc(c: ^Checker, e: ^ast.Expr) -> bool {
 	if e == nil {
@@ -32042,7 +32069,7 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 		// the whole feature. Left unfolded, every concat becomes a runtime
 		// allocation (a leaked page in the x64 emitter), which accumulates
 		// across a long run.
-		if c.const_env != nil && e.binary_op == .Add && left.type == right.type && types.kind_of(&c.program.types, left.type) == .String {
+		if c.const_env != nil && e.binary_op == .Add && left.type == right.type && types.kind_of(&c.program.types, left.type) == .String && is_const_string_operand(c, e.left, left) && is_const_string_operand(c, e.right, right) {
 			saved_nd_sc := len(c.diags.items)
 			if cv_sc, cv_sc_ok := const_eval_expr(c.const_env, e, false); cv_sc_ok {
 				resize(&c.diags.items, saved_nd_sc)
@@ -32153,6 +32180,12 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 		switch e.binary_op {
 		case .Add, .Sub, .Mul, .Quo:
 			is_string_add := e.binary_op == .Add && types.kind_of(&c.program.types, left.type) == .String && left.type == right.type
+			if is_string_add && !(is_const_string_operand(c, e.left, left) && is_const_string_operand(c, e.right, right)) {
+				// String concatenation is a compile-time operation in the
+				// reference: both operands must be constant strings.
+				diag.add(c.diags, e.pos, "String concatenation is only allowed with constant strings")
+				return nil
+			}
 			is_bitset_add := (e.binary_op == .Add || e.binary_op == .Sub) && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, left.type)) == .Bit_Set && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, right.type)) == .Bit_Set && types.bitset_elem(&c.program.types, strip_distinct_id(&c.program.types, left.type)) == types.bitset_elem(&c.program.types, strip_distinct_id(&c.program.types, right.type)) && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, left.type)).bitset_lower == types.info_of(&c.program.types, strip_distinct_id(&c.program.types, right.type)).bitset_lower
 			is_complex_op := types.is_complex(&c.program.types, left.type) && left.type == right.type
 			is_quat_op := types.is_quaternion(&c.program.types, left.type) && left.type == right.type

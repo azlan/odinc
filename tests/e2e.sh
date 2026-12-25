@@ -31134,6 +31134,34 @@ main :: proc() -> int {
 	return 0
 }'
 
+# String concatenation is a compile-time operation: both operands must be
+# constant strings (literals and constant declarations qualify; variables,
+# then typed or global, do not).
+expect_reject string_concat_runtime_rejected "String concatenation is only allowed with constant strings" 'package main
+main :: proc() { s1 := "a"; s2 := "b"; _ = s1 + s2 }'
+
+expect_reject string_concat_var_rejected "String concatenation is only allowed with constant strings" 'package main
+main :: proc() { s1 := "a"; _ = s1 + "b" }'
+
+expect_reject string_concat_global_rejected "String concatenation is only allowed with constant strings" 'package main
+G := "a"
+main :: proc() { _ = G + "b" }'
+
+expect_reject string16_concat_runtime_rejected "String concatenation is only allowed with constant strings" 'package main
+main :: proc() { a: string16; b: string16; _ = a + b }'
+
+build_and_run string_concat_const_ok2 0 'package main
+
+S :: "a"
+
+main :: proc() -> int {
+	s := S + "b" + "c"
+	if s != "abc" { return 1 }
+	t := string16("x") + string16("y")
+	if len(t) != 2 { return 2 }
+	return 0
+}'
+
 # --- package identity and reached paths --------------------------------------
 # (official tests/issues/test_paths_identity) Two import spellings of the same
 # directory - the real name and a symlink to it - are ONE package.
