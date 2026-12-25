@@ -31428,6 +31428,38 @@ main :: proc() -> int {
 	return 0
 }'
 
+# offset_of yields a uintptr (not an untyped int like size_of/align_of):
+# it does not implicitly convert to int or narrow types.
+expect_reject offset_of_int_assign_rejected "uintptr" 'package main
+S :: struct { a: int, b: int }
+main :: proc() { x: int = offset_of(S, b); _ = x }'
+
+build_and_run offset_of_uintptr_ok 0 'package main
+
+S :: struct { a: int, b: int }
+
+main :: proc() -> int {
+	x: uintptr = offset_of(S, b)
+	if x != 8 { return 1 }
+	n: int = size_of(S)
+	if n != 16 { return 2 }
+	return 0
+}'
+
+# A surrogate \u escape in a string literal substitutes U+FFFD per
+# escape (each half separately), matching the reference encoding.
+build_and_run string_surrogate_escape 0 'package main
+
+main :: proc() -> int {
+	s := "\uD800"
+	b := transmute([]u8)s
+	if len(b) != 3 || b[0] != 0xEF || b[1] != 0xBF || b[2] != 0xBD { return 1 }
+	p := "\uD83D\uDE00"
+	pb := transmute([]u8)p
+	if len(pb) != 6 { return 2 }
+	return 0
+}'
+
 # --- package identity and reached paths --------------------------------------
 # (official tests/issues/test_paths_identity) Two import spellings of the same
 # directory - the real name and a symlink to it - are ONE package.

@@ -489,6 +489,11 @@ decode_string_literal :: proc(p: ^Helper, file: ^source.File, tok: Shared_Token)
 				return nil, false
 			}
 			i += ndigits
+			// A surrogate escape is not a valid scalar value: the
+			// reference substitutes U+FFFD (each escape independently).
+			if cp >= 0xD800 && cp <= 0xDFFF {
+				cp = 0xFFFD
+			}
 			if cp < 0x80 {
 				out[oi] = u8(cp); oi += 1
 			} else if cp < 0x800 {
