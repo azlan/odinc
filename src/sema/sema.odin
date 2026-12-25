@@ -385,6 +385,8 @@ using_base_field_expr :: proc(c: ^Checker, base_expr: ^checked.Expr, name: strin
 	bf_use: Bit_Field_Info
 	ufp_path: [64]types.ID
 	if out := find_promoted_field_expr(c, base_expr, struct_id, name, pos, 0, &bf_use, ufp_path[:]); out != nil {
+		out.bit_offset = bf_use.bit_offset
+		out.bit_width = bf_use.bit_width
 		return out, true
 	}
 	return nil, false
@@ -46273,7 +46275,20 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 				}
 			}
 			delete(ufnames)
-			append_fast(&c.scopes.usings, expr)
+			// The promoted fields are the new variable's, not the
+			// initializer expression's: `using w := s` copies s into w
+			// and bare field writes go to w.
+			using_base := new_expr(c)
+			using_base.pos = stmt.pos
+			using_base.type = local_type
+			if c.procedure.locals[index].is_static {
+				using_base.kind = .Global
+				using_base.global = c.procedure.static_globals[index]
+			} else {
+				using_base.kind = .Local
+				using_base.local = index
+			}
+			append_fast(&c.scopes.usings, using_base)
 		}
 		s := new_stmt(c, .Init_Local, stmt.pos)
 		s.local = index
@@ -49067,7 +49082,7 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 				if stmt.iter_ref && bound_type != types.INVALID {
 					local_bound_type = types.add_pointer(&c.program.types, bound_type)
 				}
-				append_fast(&c.procedure.locals, checked.Local{name = stmt.switch_var, type = local_bound_type, pos = stmt.switch_var_pos, is_ref = stmt.iter_ref})
+				append_fast(&c.procedure.locals, checked.Local{name = stmt.switch_var, type = local_bound_type, pos = stmt.switch_var_pos, is_ref = stmt.iter_ref, immutable = !stmt.iter_ref})
 				cc.bound_local = bound_idx
 				cc.bound_type = local_bound_type
 				cc.bound_ref = stmt.iter_ref
