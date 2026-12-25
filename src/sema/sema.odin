@@ -45877,6 +45877,42 @@ check_case_fallthroughs :: proc(c: ^Checker, stmts: []^ast.Stmt, allow_tail: boo
 	return ok
 }
 
+// typed_const_case reports whether an AST case expression is a typed
+// constant for distinct-comparison purposes: a conversion, or an identifier
+// chain ending in a const declared with an explicit type or a conversion
+// value. Untyped literals and untyped consts convert to distinct types in
+// the reference; typed constants of the base type do not.
+@(private)
+typed_const_case :: proc(c: ^Checker, e: ^ast.Expr) -> bool {
+	if c.const_env == nil {
+		return false
+	}
+	cur := e
+	for _ in 0 ..< 8 {
+		if cur == nil {
+			return false
+		}
+		// A const-evaluable conversion: a Cast node, or a Call node (the
+		// `int(2)` form lowers to a call whose callee is a type name).
+		if cur.kind == .Cast || cur.kind == .Call {
+			return true
+		}
+		if cur.kind != .Ident {
+			return false
+		}
+		idx := find_const(c.const_env, cur.name)
+		if idx < 0 || idx >= len(c.const_env.entries) {
+			return false
+		}
+		decl := c.const_env.entries[idx].decl
+		if decl.type_expr != nil {
+			return true
+		}
+		cur = decl.expr
+	}
+	return false
+}
+
 // checked_tail_fallthrough reports whether a checked case body ends in a
 // `fallthrough` (possibly nested at the tail through bare blocks and
 // `when` branches, which lower to blocks).
@@ -49222,7 +49258,7 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 							if types.is_enum(&c.program.types, base_tag_sw) {
 								reject_sw = true
 							} else if types.is_distinct(&c.program.types, tag_type) {
-								if _, cq_ok_sw := const_eval_quiet(c, av, tag_type); !cq_ok_sw {
+								if _, cq_ok_sw := const_eval_quiet(c, av, tag_type); !cq_ok_sw || typed_const_case(c, av) {
 									reject_sw = true
 								}
 							}
