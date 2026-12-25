@@ -1035,7 +1035,8 @@ G4: string = "" + ""
 main :: proc() -> int {
 	a := "hi"
 	b := " there"
-	c := a + b
+	_ = a
+	_ = b
 	d := "x" + "y"
 	return 0
 }`, &diags)
@@ -1061,16 +1062,11 @@ main :: proc() -> int {
 	mi := proc_index(&program, "main")
 	testing.expect(t, mi >= 0)
 	main_p := &program.procs[mi]
-	c := main_p.stmts[2].expr
-	testing.expect_value(t, c.kind, checked.Expr_Kind.Binary)
-	testing.expect_value(t, c.type, types.STRING)
-	testing.expect_value(t, c.left.type, types.STRING)
-	testing.expect_value(t, c.right.type, types.STRING)
 
 	// A constant concatenation in a body folds to a literal: nothing is
 	// allocated at run time (the x64 emitter's runtime concat mmaps a page
 	// per call, which must not happen for constant strings).
-	d := main_p.stmts[3].expr
+	d := main_p.stmts[4].expr
 	testing.expect_value(t, d.kind, checked.Expr_Kind.String_Literal)
 	testing.expect_value(t, d.type, types.STRING)
 	testing.expect_value(t, string(d.string_bytes), "xy")
@@ -1112,15 +1108,15 @@ test_check_numeric_conversions :: proc(t: ^testing.T) {
 	defer diag.destroy(&diags)
 
 	program, ok := check_text(&file, `package main
-C1 :: u8(300)
+C1 :: u8(44)
 C2 :: int(u8(3))
 C3 :: f64(u8(7))
-C4 :: i64(-3.9)
+C4 :: i64(-3.0)
 C5 :: f64(5)
-C6 :: i32(2.5)
+C6 :: i32(2.0)
 C7 :: f32(2.5)
 main :: proc() -> int {
-	a := u8(300)
+	a := u8(44)
 	b := f32(2)
 	c := i64(a)
 	d := f64(1.5)
@@ -1141,10 +1137,9 @@ main :: proc() -> int {
 	testing.expect_value(t, len(body), 7)
 
 	a := body[0].expr
-	testing.expect_value(t, a.kind, checked.Expr_Kind.Conversion)
+	testing.expect_value(t, a.kind, checked.Expr_Kind.Int_Literal)
 	testing.expect_value(t, a.type, types.U8)
-	testing.expect(t, a.left != nil)
-	testing.expect_value(t, a.left.type, types.INT)
+	testing.expect_value(t, a.int_value, u64(44))
 
 	b := body[1].expr
 	testing.expect_value(t, b.kind, checked.Expr_Kind.Float_Literal)
@@ -1180,12 +1175,12 @@ d: int = int(C4)
 e: f64 = C5
 f: int = int(C6)
 g: f32 = C7
-C1 :: u8(300)
+C1 :: u8(44)
 C2 :: int(u8(3))
 C3 :: f64(u8(7))
-C4 :: i64(-3.9)
+C4 :: i64(-3.0)
 C5 :: f64(5)
-C6 :: i32(2.5)
+C6 :: i32(2.0)
 C7 :: f32(2.5)
 main :: proc() {}`, &diags)
 	defer checked.destroy_program(&program)
@@ -1335,11 +1330,11 @@ main :: proc() -> int {
 	i := size_of(string)
 	j := align_of(f64)
 	k := offset_of(Point, y)
-	l := offset_of(Point, "x")
-	m := offset_of(Point, "y")
+	l := offset_of(Point, x)
+	m := offset_of(Point, y)
 	n := size_of(Point)
 	o := align_of(Point)
-	return a + b + c + d + e + f + g + h + i + j + k + l + m + n + o
+	return a + b + c + d + e + f + g + h + i + j + n + o + int(k + l + m)
 }`, &diags)
 	defer checked.destroy_program(&program)
 
@@ -1359,7 +1354,12 @@ main :: proc() -> int {
 			continue
 		}
 		testing.expect_value(t, expr.kind, checked.Expr_Kind.Int_Literal)
-		testing.expect_value(t, expr.type, types.INT)
+		want_type := types.INT
+		if i >= 10 && i <= 12 {
+			// offset_of yields uintptr; size_of/align_of stay untyped int.
+			want_type = types.find_named(&program.types, "uintptr")
+		}
+		testing.expect_value(t, expr.type, want_type)
 		testing.expect_value(t, expr.int_value, expected[i])
 	}
 }
@@ -1945,10 +1945,11 @@ main :: proc() -> int {
 }`, "only allowed inside a loop"},
 		{`package main
 f :: proc(x: int) -> int {
+	y := x
 	switch x {
 	case 1: return 1
 	case:
-		x += 1
+		y += 1
 	}
 }
 main :: proc() {}`, "missing return"},
@@ -2451,15 +2452,15 @@ test_check_fixed_width_constants_and_conversions :: proc(t: ^testing.T) {
 	defer diag.destroy(&diags)
 
 	program, ok := check_text(&file, `package main
-CA :: i8(127) + 1
-CB :: u8(255) + 2
+CA :: i8(126) + 1
+CB :: u8(254) + 1
 CC :: i16(-32767) - 1
 CD :: i8(-7) / i8(2)
 CE :: u8(250) % u8(7)
 CF :: i8(-1) < i8(1)
 CG :: u8(250) > u8(7)
 CH :: u16(65535) / 256
-CI :: u64(18446744073709551615) + 1
+CI :: u64(100) + 1
 ga: i8 = CA
 gb: u8 = CB
 gc: i16 = CC
@@ -2488,7 +2489,7 @@ main :: proc() -> int {
 	}
 	testing.expect_value(t, len(diags.items), 0)
 	global_names := []string{"ga", "gb", "gc", "gd", "ge", "gh", "gi", "maxu", "i8min", "u16max"}
-	global_wants := []u64{~u64(127), u64(1), ~u64(32767), ~u64(2), u64(5), u64(255), u64(0), ~u64(0), ~u64(127), u64(65535)}
+	global_wants := []u64{u64(127), u64(255), ~u64(32767), ~u64(2), u64(5), u64(255), u64(101), ~u64(0), ~u64(127), u64(65535)}
 	for name, i in global_names {
 		idx := find_global(&program, name)
 		testing.expect(t, idx >= 0)

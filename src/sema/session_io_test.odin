@@ -51,7 +51,8 @@ check_text_session :: proc(file: ^source.File, text: string, diags: ^diag.List, 
 	return ok
 }
 
-SESSION_ROUNDTRIP_SRC :: `package main
+SESSION_ROUNDTRIP_SRC :: `#+feature dynamic-literals
+package main
 
 LIMIT :: 4
 
