@@ -2901,6 +2901,250 @@ main :: proc() {
 	puts("line1\nline2\t\"q\"\\")
 }'
 
+# Global initialization order (direct + SSA twins): among the globals
+# whose dependencies have run, the earliest declared runs next.
+build_and_run_output global_init_order_pq 0 "x;y;z; 1 2 99" 'package main
+import "core:fmt"
+trace_buf: [64]u8
+trace_len: int
+probe :: proc "contextless" (tag: string, v: int) -> int {
+	for i in 0..<len(tag) { trace_buf[trace_len] = tag[i]; trace_len += 1 }
+	trace_buf[trace_len] = 59; trace_len += 1
+	return v
+}
+x := probe("x", 1)
+y := probe("y", x + 1)
+z := probe("z", 99)
+main :: proc() {
+	fmt.print(string(trace_buf[:trace_len])); fmt.println(" ", x, y, z)
+}'
+
+build_and_run_ssa global_init_order_pq 0 'package main
+trace_buf: [64]u8
+trace_len: int
+probe :: proc "contextless" (tag: string, v: int) -> int {
+	for i in 0..<len(tag) { trace_buf[trace_len] = tag[i]; trace_len += 1 }
+	trace_buf[trace_len] = 59; trace_len += 1
+	return v
+}
+x := probe("x", 1)
+y := probe("y", x + 1)
+z := probe("z", 99)
+main :: proc() -> int {
+	if string(trace_buf[:trace_len]) != "x;y;z;" { return 1 }
+	if x != 1 || y != 2 || z != 99 { return 2 }
+	return 0
+}'
+
+build_and_run_output global_init_transitive 0 "g1;g2; 5 5" 'package main
+import "core:fmt"
+trace_buf: [64]u8
+trace_len: int
+probe :: proc "contextless" (tag: string, v: int) -> int {
+	for i in 0..<len(tag) { trace_buf[trace_len] = tag[i]; trace_len += 1 }
+	trace_buf[trace_len] = 59; trace_len += 1
+	return v
+}
+via :: proc "contextless" () -> int { return g1 }
+g2 := probe("g2", 0) + via()
+g1 := probe("g1", 5)
+main :: proc() {
+	fmt.print(string(trace_buf[:trace_len])); fmt.println(" ", g1, g2)
+}'
+
+build_and_run_ssa global_init_transitive 0 'package main
+trace_buf: [64]u8
+trace_len: int
+probe :: proc "contextless" (tag: string, v: int) -> int {
+	for i in 0..<len(tag) { trace_buf[trace_len] = tag[i]; trace_len += 1 }
+	trace_buf[trace_len] = 59; trace_len += 1
+	return v
+}
+via :: proc "contextless" () -> int { return g1 }
+g2 := probe("g2", 0) + via()
+g1 := probe("g1", 5)
+main :: proc() -> int {
+	if string(trace_buf[:trace_len]) != "g1;g2;" { return 1 }
+	if g1 != 5 || g2 != 5 { return 2 }
+	return 0
+}'
+
+build_and_run_output global_init_agg_probe 0 "a;b;c; [1, 2, 3]" 'package main
+import "core:fmt"
+trace_buf: [64]u8
+trace_len: int
+probe :: proc "contextless" (tag: string, v: int) -> int {
+	for i in 0..<len(tag) { trace_buf[trace_len] = tag[i]; trace_len += 1 }
+	trace_buf[trace_len] = 59; trace_len += 1
+	return v
+}
+arr := [3]int{probe("a", 1), probe("b", 2), probe("c", 3)}
+main :: proc() {
+	fmt.print(string(trace_buf[:trace_len])); fmt.println(" ", arr)
+}'
+
+build_and_run_ssa global_init_agg_probe 0 'package main
+trace_buf: [64]u8
+trace_len: int
+probe :: proc "contextless" (tag: string, v: int) -> int {
+	for i in 0..<len(tag) { trace_buf[trace_len] = tag[i]; trace_len += 1 }
+	trace_buf[trace_len] = 59; trace_len += 1
+	return v
+}
+arr := [3]int{probe("a", 1), probe("b", 2), probe("c", 3)}
+main :: proc() -> int {
+	if string(trace_buf[:trace_len]) != "a;b;c;" { return 1 }
+	if arr[0] != 1 || arr[1] != 2 || arr[2] != 3 { return 2 }
+	return 0
+}'
+
+build_and_run_output global_init_mutable_read 0 "9 9" 'package main
+import "core:fmt"
+shared: int
+setter :: proc "contextless" (v: int) -> int { shared = v; return v }
+sg := setter(9)
+d := shared
+main :: proc() { fmt.println(d, shared) }'
+
+build_and_run_ssa global_init_mutable_read 0 'package main
+shared: int
+setter :: proc "contextless" (v: int) -> int { shared = v; return v }
+sg := setter(9)
+d := shared
+main :: proc() -> int { return 0 if d == 9 && shared == 9 else 1 }'
+
+build_and_run_ssa global_init_long_chain 0 'package main
+g0: int = g1 + 1
+g1: int = g2 + 1
+g2: int = g3 + 1
+g3: int = g4 + 1
+g4: int = g5 + 1
+g5: int = g6 + 1
+g6: int = g7 + 1
+g7: int = g8 + 1
+g8: int = g9 + 1
+g9: int = g10 + 1
+g10: int = g11 + 1
+g11: int = g12 + 1
+g12: int = g13 + 1
+g13: int = g14 + 1
+g14: int = g15 + 1
+g15: int = g16 + 1
+g16: int = g17 + 1
+g17: int = g18 + 1
+g18: int = g19 + 1
+g19: int = g20 + 1
+g20: int = g21 + 1
+g21: int = g22 + 1
+g22: int = g23 + 1
+g23: int = g24 + 1
+g24: int = g25 + 1
+g25: int = g26 + 1
+g26: int = g27 + 1
+g27: int = g28 + 1
+g28: int = g29 + 1
+g29: int = g30 + 1
+g30: int = g31 + 1
+g31: int = g32 + 1
+g32: int = g33 + 1
+g33: int = g34 + 1
+g34: int = g35 + 1
+g35: int = g36 + 1
+g36: int = g37 + 1
+g37: int = g38 + 1
+g38: int = g39 + 1
+g39: int = g40 + 1
+g40: int = 1
+main :: proc() -> int { return 0 if g0 == 41 else 1 }'
+
+build_and_run_output global_init_any_dyn 0 "7 5" 'package main
+import "core:fmt"
+probe :: proc "contextless" (tag: string, v: int) -> int { return v }
+a: any = probe("a", 7)
+g1 := probe("g1", 5)
+b: any = g1
+main :: proc() { fmt.println(a.(int), b.(int)) }'
+
+build_and_run_ssa global_init_any_dyn 0 'package main
+probe :: proc "contextless" (tag: string, v: int) -> int { return v }
+a: any = probe("a", 7)
+g1 := probe("g1", 5)
+b: any = g1
+main :: proc() -> int { return 0 if a.(int) == 7 && b.(int) == 5 else 1 }'
+
+build_and_run_output global_init_init_order 0 "g;init_b;init_a;" 'package main
+import "core:fmt"
+trace_buf: [128]u8
+trace_len: int
+note :: proc "contextless" (tag: string) {
+	for i in 0..<len(tag) { trace_buf[trace_len] = tag[i]; trace_len += 1 }
+	trace_buf[trace_len] = 59; trace_len += 1
+}
+probe :: proc "contextless" (tag: string, v: int) -> int { note(tag); return v }
+@(init)
+init_b :: proc "contextless" () { note("init_b") }
+@(init)
+init_a :: proc "contextless" () { note("init_a") }
+g := probe("g", 1)
+main :: proc() { fmt.print(string(trace_buf[:trace_len])) }'
+
+build_and_run_ssa global_init_init_order 0 'package main
+trace_buf: [128]u8
+trace_len: int
+note :: proc "contextless" (tag: string) {
+	for i in 0..<len(tag) { trace_buf[trace_len] = tag[i]; trace_len += 1 }
+	trace_buf[trace_len] = 59; trace_len += 1
+}
+probe :: proc "contextless" (tag: string, v: int) -> int { note(tag); return v }
+@(init)
+init_b :: proc "contextless" () { note("init_b") }
+@(init)
+init_a :: proc "contextless" () { note("init_a") }
+g := probe("g", 1)
+main :: proc() -> int { return 0 if string(trace_buf[:trace_len]) == "g;init_b;init_a;" else 1 }'
+
+expect_reject global_init_cycle_dyn "Cyclic initialization" 'package main
+p :: proc "contextless" (v: int) -> int { return v }
+a := p(b + 1)
+b := p(a + 1)
+main :: proc() {}'
+
+expect_reject global_init_cycle_scalar "Cyclic initialization" 'package main
+a: int = b + 1
+b: int = a + 1
+main :: proc() {}'
+
+expect_reject global_init_self_read "Cyclic initialization" 'package main
+p :: proc "contextless" (v: int) -> int { return v }
+g := p(g + 1)
+main :: proc() {}'
+
+expect_reject const_proc_call_reject "not allowed in constant expressions" 'package main
+pure :: proc "contextless" (x: int) -> int { return x * 2 }
+A :: pure(21)
+main :: proc() {}'
+
+expect_reject thread_local_init_reject "cannot have initialization values" 'package main
+@(thread_local)
+tl: int = 7
+main :: proc() {}'
+
+expect_reject when_proc_reject "Non-constant condition" 'package main
+ising :: proc "contextless" (x: int) -> bool { return x == 2 }
+when ising(2) { A :: 1 } else { A :: 2 }
+main :: proc() {}'
+
+expect_reject rodata_var_read_reject "must have constant initialization" 'package main
+g1 := 7
+@(rodata)
+g := g1
+main :: proc() {}'
+
+expect_reject init_not_contextless_reject "contextless" 'package main
+@(init)
+initp :: proc() {}
+main :: proc() {}'
+
 build_and_run_output cstring_roundtrip 0 "len-ok" 'package main
 
 foreign import libc "system:c"
