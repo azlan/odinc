@@ -13179,7 +13179,7 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 		for var_ac in types.union_data(&c.program.types, want).variants {
 			if arg.type == var_ac { return 1 }
 			if arg.type == types.CONTEXT && var_ac == types.find_runtime_context(&c.program.types) { return 1 }
-			if arg.kind == .Int_Literal && arg.type == types.INT && types.is_integer(&c.program.types, var_ac) && int_literal_fits_type(&c.program.types, arg.int_value, var_ac) { return 1 }
+			if arg.kind == .Int_Literal && arg.type == types.INT && !types.is_enum(&c.program.types, strip_distinct_id(&c.program.types, var_ac)) && types.is_integer(&c.program.types, var_ac) && int_literal_fits_type(&c.program.types, arg.int_value, var_ac) { return 1 }
 			if arg.kind == .String_Literal && (var_ac == types.STRING || var_ac == types.CSTRING) { return 1 }
 			if arg.kind == .Float_Literal && types.is_float(&c.program.types, var_ac) { return 1 }
 		}
@@ -28203,10 +28203,10 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 				matched = true
 			} else if expr.type == types.CONTEXT && variant == types.find_runtime_context(tt) {
 				matched = true
-			} else if pass_u == 1 && expr.kind == .Int_Literal && expr.type == types.INT && types.is_integer(tt, variant) && int_literal_fits_type(tt, expr.int_value, variant) {
+			} else if pass_u == 1 && expr.kind == .Int_Literal && expr.type == types.INT && !types.is_enum(tt, strip_distinct_id(tt, variant)) && types.is_integer(tt, variant) && int_literal_fits_type(tt, expr.int_value, variant) {
 				expr.type = variant
 				matched = true
-			} else if pass_u == 1 && is_const_int_expr(expr) && types.is_integer(tt, variant) {
+			} else if pass_u == 1 && is_const_int_expr(expr) && !types.is_enum(tt, strip_distinct_id(tt, variant)) && types.is_integer(tt, variant) {
 				if cv_u, cv_ok_u := checked_const_int_value(expr); cv_ok_u && const_int_value_fits(tt, cv_u, variant) {
 					expr.type = variant
 					matched = true
@@ -28261,7 +28261,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		if pass_u == 1 {
 			if magnitude, mag_hi, is_neg := negative_int_literal_magnitude(expr); is_neg {
 				for variant in udata.variants {
-					if types.is_integer(tt, variant) && negative_literal_fits_type128(tt, magnitude, mag_hi, variant) {
+					if !types.is_enum(tt, strip_distinct_id(tt, variant)) && types.is_integer(tt, variant) && negative_literal_fits_type128(tt, magnitude, mag_hi, variant) {
 						expr.type = variant
 						saved := expr^
 						boxed := new_expr(c)
@@ -48104,6 +48104,16 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			s.switch_base = base
 			s.is_type_switch = true
 		} else if stmt.expr != nil {
+			// `switch T` over a `$T: typeid` parameter: T names a type, not
+			// a value; the reference requires `switch typeid_of(T)`.
+			if stmt.expr.kind == .Ident && stmt.expr.name != "" && scopes_lookup(&c.scopes, stmt.expr.name) < 0 {
+				for sn_name in c.program.types.subst_names {
+					if sn_name == stmt.expr.name {
+						diag.add(c.diags, stmt.expr.pos, "'%s' is not an expression but a type", stmt.expr.name)
+						return nil, false
+					}
+				}
+			}
 			tag = check_expr(c, stmt.expr, false)
 			if tag == nil {
 				return nil, false
