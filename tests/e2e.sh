@@ -28811,6 +28811,100 @@ main :: proc() -> int {
 	return 0
 }'
 
+# Procedure-value differential regressions (tools/proc_diff_gen.py,
+# docs/proc_diff.md): a proc-typed local initialized from a named proc or
+# literal must load the variable on calls after reassignment - earlier the
+# initializer alias made direct calls keep using the first value, in loops
+# and through &local writes too.
+build_and_run proc_var_reassigned_direct_call 0 'package main
+add1 :: proc(x: int) -> int { return x + 1 }
+neg :: proc(x: int) -> int { return -x }
+main :: proc() -> int {
+	f: proc(int) -> int = add1
+	if f(10) != 11 { return 1 }
+	f = proc(x: int) -> int { return x + 41 }
+	if f(10) != 51 { return 2 }
+	f = neg
+	if f(10) != -10 { return 3 }
+	g := proc(x: int) -> int { return x + 41 }
+	if g(10) != 51 { return 4 }
+	g = neg
+	if g(10) != -10 { return 5 }
+	return 0
+}'
+build_and_run_ssa proc_var_reassigned_direct_call 0 'package main
+add1 :: proc(x: int) -> int { return x + 1 }
+neg :: proc(x: int) -> int { return -x }
+main :: proc() -> int {
+	f: proc(int) -> int = add1
+	if f(10) != 11 { return 1 }
+	f = proc(x: int) -> int { return x + 41 }
+	if f(10) != 51 { return 2 }
+	f = neg
+	if f(10) != -10 { return 3 }
+	g := proc(x: int) -> int { return x + 41 }
+	if g(10) != 51 { return 4 }
+	g = neg
+	if g(10) != -10 { return 5 }
+	return 0
+}'
+
+build_and_run proc_var_reassigned_loop_and_address 0 'package main
+add1 :: proc(x: int) -> int { return x + 1 }
+neg :: proc(x: int) -> int { return -x }
+main :: proc() -> int {
+	f: proc(int) -> int = add1
+	for i in 0 ..< 3 {
+		r := f(10)
+		if i == 0 && r != 11 { return 1 }
+		if i > 0 && r != -10 { return 2 }
+		f = neg
+	}
+	p := &f
+	p^ = proc(x: int) -> int { return x + 5 }
+	if f(10) != 15 { return 3 }
+	if true { f = neg }
+	if f(10) != -10 { return 4 }
+	return 0
+}'
+build_and_run_ssa proc_var_reassigned_loop_and_address 0 'package main
+add1 :: proc(x: int) -> int { return x + 1 }
+neg :: proc(x: int) -> int { return -x }
+main :: proc() -> int {
+	f: proc(int) -> int = add1
+	for i in 0 ..< 3 {
+		r := f(10)
+		if i == 0 && r != 11 { return 1 }
+		if i > 0 && r != -10 { return 2 }
+		f = neg
+	}
+	p := &f
+	p^ = proc(x: int) -> int { return x + 5 }
+	if f(10) != 15 { return 3 }
+	if true { f = neg }
+	if f(10) != -10 { return 4 }
+	return 0
+}'
+
+build_and_run proc_var_reassigned_generic_value 0 'package main
+id :: proc(x: $T) -> T { return x }
+main :: proc() -> int {
+	f: proc(int) -> int = id
+	if f(3) != 3 { return 1 }
+	f = proc(x: int) -> int { return -x }
+	if f(3) != -3 { return 2 }
+	return 0
+}'
+build_and_run_ssa proc_var_reassigned_generic_value 0 'package main
+id :: proc(x: $T) -> T { return x }
+main :: proc() -> int {
+	f: proc(int) -> int = id
+	if f(3) != 3 { return 1 }
+	f = proc(x: int) -> int { return -x }
+	if f(3) != -3 { return 2 }
+	return 0
+}'
+
 # An imported integer constant binds a `$` integer parameter.
 build_and_run imported_const_int_poly_param 0 'package main
 import x86 "core:simd/x86"
