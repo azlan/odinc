@@ -8315,7 +8315,7 @@ main :: proc() {
 
 # But a break targeting a loop declared inside the defer itself is legal.
 build_and_run break_in_defer_inner_loop 2 'package main
-main :: proc() -> int {
+run :: proc() -> int {
 	n := 0
 	for i in 0..<2 {
 		defer { for j in 0..<3 { if true { break } } }
@@ -8326,7 +8326,7 @@ main :: proc() -> int {
 main :: proc() -> int { return run() }'
 
 build_and_run_ssa break_in_defer_inner_loop_ssa 2 'package main
-main :: proc() -> int {
+run :: proc() -> int {
 	n := 0
 	for i in 0..<2 {
 		defer { for j in 0..<3 { if true { break } } }
@@ -8340,10 +8340,12 @@ main :: proc() -> int { return run() }'
 # defer, then outer loop body defer) and leaves the defer registered
 # before the loop for its own scope exit. Digit trace: 2,4,5 (j0 body),
 # 3 (j0 scope exit), 4 (j1), break: 3,1, then 7 after the loop, 9 at the
-# block exit.
-build_and_run labeled_break_defers_order 245343179 'package main
-mark :: proc(p: ^int, k: int) { p^ = p^*10 + k }
-run :: proc() -> int {
+# block exit. The direct twin prints every mark; the SSA twin returns
+# the accumulated value mod 1000 (exit codes are 8-bit).
+build_and_run_output labeled_break_defers_order 0 "245343179" 'package main
+import "core:fmt"
+mark :: proc(p: ^int, k: int) { p^ = p^*10 + k; fmt.print(k) }
+main :: proc() {
 	n := 0
 	{
 		defer mark(&n, 9)
@@ -8360,11 +8362,9 @@ run :: proc() -> int {
 		}
 		mark(&n, 7)
 	}
-	return n
-}
-main :: proc() -> int { return run() }'
+}'
 
-build_and_run_ssa labeled_break_defers_order_ssa 245343179 'package main
+build_and_run_ssa labeled_break_defers_order_ssa 179 'package main
 mark :: proc(p: ^int, k: int) { p^ = p^*10 + k }
 run :: proc() -> int {
 	n := 0
@@ -8383,7 +8383,7 @@ run :: proc() -> int {
 		}
 		mark(&n, 7)
 	}
-	return n
+	return n % 1000
 }
 main :: proc() -> int { return run() }'
 
