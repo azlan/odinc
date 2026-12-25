@@ -9157,6 +9157,372 @@ main :: proc() -> int {
 	return 42
 }'
 
+# `using` scope resolution (tools/using_diff_gen.py): layered binding
+# wins (inner using field shadows outer local/parameter/named result),
+# same-layer collisions are rejected, enum/package usings bind members.
+build_and_run using_layered_local_shadow 42 '#+feature using-stmt
+package main
+P :: struct { x: int, y: int }
+main :: proc() -> int {
+	p := P{11, 22}
+	x := 111
+	{
+		using p
+		if x != 11 { return 1 }
+		x = 222
+		if p.x != 222 { return 2 }
+	}
+	if x != 111 { return 3 }
+	if p.x != 222 { return 4 }
+	return 42
+}'
+build_and_run_ssa using_layered_local_shadow 42 '#+feature using-stmt
+package main
+P :: struct { x: int, y: int }
+main :: proc() -> int {
+	p := P{11, 22}
+	x := 111
+	{
+		using p
+		if x != 11 { return 1 }
+		x = 222
+		if p.x != 222 { return 2 }
+	}
+	if x != 111 { return 3 }
+	if p.x != 222 { return 4 }
+	return 42
+}'
+
+build_and_run using_param_field_shadow 42 '#+feature using-stmt
+package main
+P :: struct { x: int, y: int }
+foo :: proc(x: int) -> int {
+	p := P{11, 22}
+	using p
+	return x
+}
+main :: proc() -> int {
+	if foo(999) != 11 { return 1 }
+	return 42
+}'
+
+build_and_run using_named_result_inner_shadow 42 '#+feature using-stmt
+package main
+P :: struct { x: int }
+foo :: proc() -> (x: int) {
+	p := P{11}
+	{
+		using p
+		if x != 11 { return 1 }
+	}
+	x = 77
+	return
+}
+main :: proc() -> int {
+	if foo() != 77 { return 2 }
+	return 42
+}'
+
+build_and_run using_enum_members 42 '#+feature using-stmt
+package main
+E :: enum { A, B, C }
+main :: proc() -> int {
+	using E
+	e := B
+	if e != B { return 1 }
+	switch e {
+	case A: return 2
+	case B:
+	case C: return 3
+	}
+	if int(C) != 2 { return 4 }
+	return 42
+}'
+build_and_run_ssa using_enum_members 42 '#+feature using-stmt
+package main
+E :: enum { A, B, C }
+main :: proc() -> int {
+	using E
+	e := B
+	if e != B { return 1 }
+	switch e {
+	case A: return 2
+	case B:
+	case C: return 3
+	}
+	if int(C) != 2 { return 4 }
+	return 42
+}'
+
+build_and_run using_enum_nested_shadow 42 '#+feature using-stmt
+package main
+E1 :: enum { A = 11, B = 12 }
+E2 :: enum { A = 21, D = 22 }
+main :: proc() -> int {
+	using E1
+	if int(A) != 11 { return 1 }
+	{
+		using E2
+		if int(A) != 21 { return 2 }
+		if int(D) != 22 { return 3 }
+	}
+	if int(A) != 11 { return 4 }
+	return 42
+}'
+
+build_and_run using_package_fmt 42 '#+feature using-stmt
+package main
+import "core:fmt"
+main :: proc() -> int {
+	using fmt
+	println(1)
+	print(2)
+	println()
+	return 42
+}'
+build_and_run_ssa using_package_fmt 42 '#+feature using-stmt
+package main
+import "core:fmt"
+main :: proc() -> int {
+	using fmt
+	println(1)
+	print(2)
+	println()
+	return 42
+}'
+
+build_and_run using_package_enum_time 42 '#+feature using-stmt
+package main
+import "core:time"
+main :: proc() -> int {
+	using time.Month
+	if int(January) != 1 { return 1 }
+	if int(March) != 3 { return 2 }
+	return 42
+}'
+
+build_and_run using_package_type_decl 42 '#+feature using-stmt
+package main
+import "core:time"
+main :: proc() -> int {
+	using time
+	m: Month = .March
+	if int(m) != 3 { return 1 }
+	if Second <= 0 { return 2 }
+	return 42
+}'
+
+build_and_run using_comma_disjoint 42 '#+feature using-stmt
+package main
+Inner :: struct { a: int, b: int }
+P :: struct { x: int, y: int }
+main :: proc() -> int {
+	inn := Inner{5, 6}
+	pp := P{1, 2}
+	using inn, pp
+	if a + b + x + y != 14 { return 1 }
+	return 42
+}'
+
+build_and_run using_entity_twice_idempotent 42 '#+feature using-stmt
+package main
+import "core:fmt"
+E :: enum { A, B }
+main :: proc() -> int {
+	using E
+	using E
+	using fmt
+	using fmt
+	if int(B) != 1 { return 1 }
+	println(2)
+	return 42
+}'
+
+build_and_run using_decl_copy_semantics 42 '#+feature using-stmt
+package main
+P :: struct { x: int, y: int }
+main :: proc() -> int {
+	s := P{10, 20}
+	using w := s
+	x = 99
+	if w.x != 99 { return 1 }
+	if s.x != 10 { return 2 }
+	return 42
+}'
+build_and_run_ssa using_decl_copy_semantics 42 '#+feature using-stmt
+package main
+P :: struct { x: int, y: int }
+P2 :: struct { x: int }
+main :: proc() -> int {
+	s := P{10, 20}
+	using w := s
+	x = 99
+	if w.x != 99 { return 1 }
+	if s.x != 10 { return 2 }
+	return 42
+}'
+
+build_and_run using_switch_case_shadow 42 '#+feature using-stmt
+package main
+P :: struct { x: int, y: int }
+main :: proc() -> int {
+	p := P{11, 22}
+	x := 111
+	switch 1 {
+	case 1:
+		using p
+		if x != 11 { return 1 }
+	case:
+		return 2
+	}
+	if x != 111 { return 3 }
+	return 42
+}'
+
+expect_reject using_stmt_no_feature "has been disallowed" 'package main
+import "core:fmt"
+P :: struct { x: int }
+main :: proc() {
+	p := P{11}
+	using p
+	fmt.println(x)
+}'
+
+expect_reject using_param_no_feature "has been disallowed" 'package main
+P :: struct { x: int }
+foo :: proc(using p: P) -> int { return x }
+main :: proc() { _ = foo({7}) }'
+
+expect_reject using_local_then_using_collision "Namespace collision" '#+feature using-stmt
+package main
+import "core:fmt"
+P :: struct { x: int }
+main :: proc() {
+	p := P{11}
+	x := 111
+	using p
+	fmt.println(x)
+}'
+
+expect_reject using_then_local_collision "redeclaration of '"'"'x'"'"'" '#+feature using-stmt
+package main
+P :: struct { x: int }
+main :: proc() {
+	p := P{11}
+	using p
+	x := 111
+	_ = x
+}'
+
+expect_reject using_two_overlap_collision "Namespace collision" '#+feature using-stmt
+package main
+P :: struct { x: int, y: int }
+main :: proc() {
+	a1 := P{1, 2}
+	b1 := P{3, 4}
+	using a1
+	using b1
+	_ = x
+}'
+
+expect_reject using_named_result_body_collision "Namespace collision" '#+feature using-stmt
+package main
+P :: struct { x: int }
+foo :: proc() -> (x: int) {
+	p := P{11}
+	using p
+	return
+}
+main :: proc() { _ = foo() }'
+
+expect_reject using_param_vs_explicit_collision "Namespace collision" '#+feature using-stmt
+package main
+P :: struct { x: int }
+foo :: proc(x: int, using p: P) -> int { return x }
+main :: proc() { _ = foo(1, {2}) }'
+
+expect_reject using_const_struct_rejected "cannot be applied to a constant" '#+feature using-stmt
+package main
+import "core:fmt"
+P :: struct { x: int }
+g :: P{42}
+main :: proc() {
+	using g
+	fmt.println(x)
+}'
+
+expect_reject using_non_entity_index_rejected "can only be applied to an entity" '#+feature using-stmt
+package main
+import "core:fmt"
+P :: struct { x: int }
+main :: proc() {
+	s := []P{{1}}
+	using s[0]
+	fmt.println(x)
+}'
+
+expect_reject using_non_entity_addr_rejected "can only be applied to an entity" '#+feature using-stmt
+package main
+import "core:fmt"
+P :: struct { x: int }
+main :: proc() {
+	p := P{1}
+	using &p
+	fmt.println(x)
+}'
+
+expect_reject using_local_const_collision "redeclaration of '"'"'x'"'"'" '#+feature using-stmt
+package main
+P :: struct { x: int }
+main :: proc() {
+	p := P{11}
+	using p
+	x :: 99
+	_ = x
+}'
+
+expect_reject using_local_const_named_result "redeclaration of '"'"'x'"'"'" '#+feature using-stmt
+package main
+foo :: proc() -> (x: int) {
+	x :: 5
+	_ = x
+	return
+}
+main :: proc() { _ = foo() }'
+
+expect_reject using_switch_var_assign_rejected "Cannot assign" '#+feature using-stmt
+package main
+import "core:fmt"
+P :: struct { x: int }
+U :: union { int, P }
+main :: proc() {
+	u := U(P{7})
+	switch v in u {
+	case int:
+		fmt.println(v)
+	case P:
+		v.x = 88
+		fmt.println(v.x)
+	}
+}'
+
+expect_reject using_switch_using_assign_rejected "Cannot assign" '#+feature using-stmt
+package main
+import "core:fmt"
+P :: struct { x: int }
+U :: union { int, P }
+main :: proc() {
+	u := U(P{7})
+	switch v in u {
+	case int:
+		fmt.println(v)
+	case P:
+		using v
+		x = 88
+		fmt.println(x)
+	}
+}'
+
 build_and_run or_return_semantics 42 'package main
 counter: int = 0
 bump :: proc() { counter += 1 }
