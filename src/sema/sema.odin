@@ -10326,6 +10326,16 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 								delete(leaves_si)
 								return Const_Value{type = info.elem, bytes = buf_si}, true
 							}
+						case .Slice:
+							// A constant slice value carries its element bytes
+							// (a slice literal or a static slice global's
+							// backing); a runtime slice has none and fails.
+							elem_size_sl := types.size_of(env.tt, info.elem)
+							if lv.bytes != nil && elem_size_sl > 0 && idx_i >= 0 && (idx_i + 1) * elem_size_sl <= len(lv.bytes) {
+								if ev, ev_ok := read_const_value_at(env.tt, info.elem, lv.bytes, idx_i * elem_size_sl); ev_ok {
+									return ev, true
+								}
+							}
 						case .Array, .Simd:
 							if idx_i >= 0 && idx_i < info.array_len {
 								elem_size := types.size_of(env.tt, info.elem)
@@ -11803,6 +11813,30 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 			}
 		}
 		return types.INVALID, false
+	case .Index:
+		// The element type follows from the base type alone, even when the
+		// base global's bytes are not available yet (a slice global still
+		// to be initialized, declared later in the file).
+		if base_t, base_ok := infer_global_type(env, e.left); base_ok && base_t != types.INVALID {
+			bt := strip_distinct_id(env.tt, base_t)
+			#partial switch types.kind_of(env.tt, bt) {
+			case .Array, .Slice, .Dynamic, .Soa, .Simd, .String, .CString, .Multi_Pointer:
+				if et_ix := types.elem_of(env.tt, bt); et_ix != types.INVALID {
+					return et_ix, true
+				}
+			}
+		}
+	case .Field:
+		if base_t, base_ok := infer_global_type(env, e.left); base_ok && base_t != types.INVALID && e.name != "" {
+			bt := strip_distinct_id(env.tt, base_t)
+			if types.kind_of(env.tt, bt) == .Struct {
+				for fld_fi in types.struct_data(env.tt, bt).fields {
+					if fld_fi.name == e.name {
+						return fld_fi.type, true
+					}
+				}
+			}
+		}
 	case .Binary:
 		// Both operands already typed the same: the arithmetic result has
 		// that type even when the expression itself is not constant (a call
@@ -56090,7 +56124,7 @@ types.add_alias(&program.types, cd.name, tid)
 				resize(&const_env.pending_global_reads, pd_slice_g)
 				is_const_sl := program.globals[i].is_const
 				if !sl_ok {
-					if (dep_dyn_sl && !is_const_sl) || (!is_const_sl && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program)) {
+					if ((dep_dyn_sl || any_var_sl) && !is_const_sl) || (!is_const_sl && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program)) {
 						resize(&diags.items, nd_slice_g)
 						cleanup_any_inits(&lit_inits, buf_sl)
 						append_fast(&dyn_global_indices, i)
@@ -56208,7 +56242,7 @@ types.add_alias(&program.types, cd.name, tid)
 			resize(&const_env.pending_global_reads, pd_agg)
 			is_const_agg := program.globals[i].is_const
 			if !agg_ok {
-				if expr_refs_generic_template(gd.expr, templates[:]) || (dep_dyn_agg && !is_const_agg) || (!is_const_agg && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program)) {
+				if expr_refs_generic_template(gd.expr, templates[:]) || ((dep_dyn_agg || any_var_agg) && !is_const_agg) || (!is_const_agg && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program)) {
 					// A generic procedure value can only be specialized by
 					// the checker, an element calls a contextless procedure
 					// (e.g. `[3]int{probe("a", 1), ...}`), or an element
@@ -56361,7 +56395,7 @@ types.add_alias(&program.types, cd.name, tid)
 			resize(&const_env.pending_global_reads, pd_any)
 			is_const_any := program.globals[i].is_const
 			if !any_ok {
-				if (dep_dyn_any && !is_const_any) || (!is_const_any && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program)) {
+				if ((dep_dyn_any || any_var_any) && !is_const_any) || (!is_const_any && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program)) {
 					resize(&diags.items, nd_any)
 					cleanup_any_inits(&local_v_inits, buf_v)
 					append_fast(&dyn_global_indices, make_any_dyn_backing(&program, i, val_tid, gd.pos))
@@ -56473,7 +56507,7 @@ types.add_alias(&program.types, cd.name, tid)
 			resize(&const_env.pending_global_reads, pd_agg)
 			is_const_agg := program.globals[i].is_const
 			if !agg_ok {
-				if expr_refs_generic_template(gd.expr, templates[:]) || (dep_dyn_agg && !is_const_agg) || (!is_const_agg && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program)) {
+				if expr_refs_generic_template(gd.expr, templates[:]) || ((dep_dyn_agg || any_var_agg) && !is_const_agg) || (!is_const_agg && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program)) {
 					resize(&diags.items, nd_agg)
 					delete(buf)
 					append_fast(&dyn_global_indices, i)
@@ -56696,7 +56730,7 @@ types.add_alias(&program.types, cd.name, tid)
 				resize(&const_env.pending_global_reads, pd_slice_g)
 				is_const_sl := program.globals[i].is_const
 				if !sl_ok {
-					if (dep_dyn_sl && !is_const_sl) || (!is_const_sl && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program)) {
+					if ((dep_dyn_sl || any_var_sl) && !is_const_sl) || (!is_const_sl && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program)) {
 						resize(&diags.items, nd_slice_g)
 						cleanup_any_inits(&lit_inits, buf_sl)
 						append_fast(&dyn_global_indices, i)
@@ -56858,7 +56892,7 @@ types.add_alias(&program.types, cd.name, tid)
 				append(&global_retry, i)
 				continue
 			}
-			if val_ok && any_var_g {
+			if any_var_g {
 				// The initializer loads a variable global: the reference
 				// evaluates it at startup in dependency order, so run it
 				// there too instead of freezing the compile-time snapshot
