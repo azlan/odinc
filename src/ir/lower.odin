@@ -4966,6 +4966,23 @@ lower_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value
 			return INVALID_VALUE, INVALID_VALUE
 		}
 	}
+	if !l.no_bounds_check {
+		// A negative length (or, for dynamic arrays, a capacity below
+		// the length) traps like the reference runtime's make error
+		// procedures, matching the direct emitter - not a zero header.
+		zero := const_int(&l.b, types.INT, 0)
+		bad := icmp(&l.b, .Lt, types.BOOL, len_v, zero)
+		if k == .Dynamic {
+			bad = binary(&l.b, .Or, types.BOOL, bad, icmp(&l.b, .Lt, types.BOOL, cap_v, len_v))
+		}
+		ok_bb := create_block(&l.b)
+		trap_bb := create_block(&l.b)
+		cond_br(&l.b, bad, trap_bb, ok_bb)
+		switch_block(&l.b, trap_bb)
+		trap(&l.b, .Bounds)
+		switch_block(&l.b, ok_bb)
+		l.terminated = false
+	}
 	hdr_ty := k == .Dynamic ? e.type : e.type
 	hdr_sz := k == .Dynamic ? types.size_of(l.tt, e.type) : 16
 	if hdr_sz < 16 {
@@ -6873,6 +6890,20 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		len_ptr := field_ptr(&l.b, addr, len_off, types.add_pointer(l.tt, types.INT))
 		ln := load(&l.b, len_ptr, types.INT)
 		idx := sub(&l.b, types.INT, ln, const_int(&l.b, types.INT, 1))
+		if !l.no_bounds_check {
+			// Pop on an empty array traps in the reference (its runtime
+			// pop asserts len > 0, then indexes len-1): check idx < len
+			// unsigned like an index bounds check, so len == 0 reports
+			// index -1 instead of loading below the data pointer.
+			cond := icmp(&l.b, .Ult, types.BOOL, idx, ln)
+			ok_block := create_block(&l.b)
+			trap_block := create_block(&l.b)
+			cond_br(&l.b, cond, ok_block, trap_block)
+			switch_block(&l.b, trap_block)
+			bounds_fail(l, idx, ln)
+			switch_block(&l.b, ok_block)
+			l.terminated = false
+		}
 		store(&l.b, len_ptr, idx)
 		ptr_ty := types.add_pointer(l.tt, elem_type)
 		data: Value_ID
