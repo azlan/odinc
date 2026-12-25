@@ -31398,6 +31398,19 @@ main :: proc() -> int {
 	return 0
 }'
 
+# abs() of a constant type minimum is unrepresentable and rejected;
+# abs() of a variable still wraps at run time.
+expect_reject abs_min_const_rejected "cannot be represented" 'package main
+main :: proc() { _ = abs(i32(-2147483648)) }'
+
+build_and_run abs_runtime_ok2 0 'package main
+
+main :: proc() -> int {
+	x: i32 = -5
+	if abs(x) != 5 { return 1 }
+	return 0
+}'
+
 # --- package identity and reached paths --------------------------------------
 # (official tests/issues/test_paths_identity) Two import spellings of the same
 # directory - the real name and a symlink to it - are ONE package.

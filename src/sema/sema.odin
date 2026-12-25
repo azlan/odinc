@@ -8223,6 +8223,16 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			if !av_abs_ok {
 				return {}, false
 			}
+			// abs of the type's minimum is unrepresentable (`abs(i32 min)`
+			// is rejected by the reference instead of wrapping).
+			if types.is_signed_integer(env.tt, av_abs.type) && av_abs.type != types.INT && !av_abs.int_wide {
+				abs_bits := uint(types.integer_size(env.tt, strip_distinct_id(env.tt, av_abs.type)) * 8)
+				if abs_bits >= 1 && abs_bits <= 64 && i128(i64(av_abs.int_value)) == -(i128(1) << (abs_bits - 1)) {
+					env.const_overflow_diag = true
+					diag.add(env.diags, e.pos, "Numeric value from '%s' cannot be represented by '%s'", expr_text(e), type_name(env.tt, av_abs.type))
+					return {}, false
+				}
+			}
 			return const_abs_value(env.tt, av_abs)
 		}
 		if (ce_cb == "min" || ce_cb == "max") && len(e.args) >= 1 {
@@ -39981,6 +39991,20 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.left = arg
 			switch call_cb {
 			case "abs":
+				// abs of a constant type minimum is unrepresentable.
+				{
+					arg_base_abs := strip_distinct_id(&c.program.types, arg.type)
+					if arg.type != types.INT && types.is_signed_integer(&c.program.types, arg_base_abs) {
+						if lo_a, hi_a, neg_a, ok_a := checked_const_int_value128(arg, &c.program.types); ok_a && neg_a {
+							bits_a := uint(types.integer_size(&c.program.types, arg_base_abs) * 8)
+							mag_a := (u128(hi_a) << 64) | u128(lo_a)
+							if bits_a >= 1 && bits_a <= 128 && mag_a == (u128(1) << (bits_a - 1)) {
+								diag.add(c.diags, e.pos, "Numeric value from '%s' cannot be represented by '%s'", expr_text(e), type_name(&c.program.types, arg.type))
+								return nil
+							}
+						}
+					}
+				}
 				out.unary_op = .Abs
 				if types.is_complex(&c.program.types, arg.type) || types.is_quaternion(&c.program.types, arg.type) {
 					out.type = types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, arg.type))
