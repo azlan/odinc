@@ -13149,12 +13149,15 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 	}
 	if arg.kind == .Nil_Literal {
 		wk := types.kind_of(&c.program.types, want)
-		if wk == .String || wk == .CString {
+		if wk == .String {
 			// nil prefers pointer-family parameters over string ones
-			// (e.g. save(nil, img) picks the buffer overload).
+			// (e.g. save(nil, img) picks the buffer overload). A cstring
+			// parameter is in the pointer family for this ranking: it
+			// ties with pointers/rawptr and beats string (the reference
+			// ranks nil to cstring above string, not below pointers).
 			return 2
 		}
-		if wk == .Pointer || wk == .Multi_Pointer || wk == .Slice || wk == .Procedure || wk == .Rawptr || wk == .Any || wk == .Map || wk == .Dynamic {
+		if wk == .CString || wk == .Pointer || wk == .Multi_Pointer || wk == .Slice || wk == .Procedure || wk == .Rawptr || wk == .Any || wk == .Map || wk == .Dynamic {
 			return 1
 		}
 		if wk == .Union {
@@ -13186,6 +13189,13 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 		return 2
 	}
 	if arg.kind == .Int_Literal && arg.type == types.INT {
+		// An untyped integer constant never binds to an enum parameter
+		// (or a distinct type over one): the reference rejects it, so in
+		// a group the enum member is not viable for a literal argument
+		// and a plain integer member wins (group(2) over {E, u8} is u8).
+		if types.is_enum(&c.program.types, strip_distinct_id(&c.program.types, want)) {
+			return -1
+		}
 		if types.is_integer(&c.program.types, want) && int_literal_fits_type128(&c.program.types, arg.int_value, arg.int_hi, want) {
 			return 1
 		}
@@ -13197,12 +13207,12 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 		if types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, want)) == .Matrix {
 			return 1
 		}
-		if types.is_enum(&c.program.types, want) {
-			return 1
-		}
 		return -1
 	}
 	if magnitude, mag_hi, is_neg := negative_int_literal_magnitude(arg); is_neg {
+		if types.is_enum(&c.program.types, strip_distinct_id(&c.program.types, want)) {
+			return -1
+		}
 		if types.is_integer(&c.program.types, want) && negative_literal_fits_type128(&c.program.types, magnitude, mag_hi, want) {
 			return 1
 		}
@@ -13249,9 +13259,10 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 			if arg.kind == .Float_Literal && types.is_float(&c.program.types, eb_bc) { return 1 }
 		}
 	}
-	if types.is_enum(&c.program.types, want) && arg.type != want && (types.is_integer(&c.program.types, arg.type) || types.is_float(&c.program.types, arg.type)) {
-		// Plain numeric variables do not implicitly convert to enum types
-		// (untyped literals are handled above).
+	if types.is_enum(&c.program.types, strip_distinct_id(&c.program.types, want)) && arg.type != want && (types.is_integer(&c.program.types, arg.type) || types.is_float(&c.program.types, arg.type)) {
+		// Plain numeric variables (and character literals, whose checked
+		// type is rune) do not implicitly convert to enum types; untyped
+		// integer literals are rejected above as well.
 		return -1
 	}
 	if types.is_integer(&c.program.types, arg.type) && types.is_integer(&c.program.types, want) {
@@ -27335,6 +27346,11 @@ const_numeric_operand :: proc(c: ^Checker, expr: ^checked.Expr) -> bool {
 }
 
 coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
+	// An untyped integer constant never coerces to an enum type (or a
+	// distinct type over one): the reference rejects `e: E = 2`,
+	// `return 2` from an E-returning proc and `f(2)` for an E parameter
+	// alike, even though an enum's kind is its backing integer kind.
+	want_is_enum := types.is_enum(&c.program.types, strip_distinct_id(&c.program.types, want))
 	if expr.type == types.INT && want == types.INT {
 		if expr.kind == .Int_Literal {
 			fits_cv := false
@@ -27747,7 +27763,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			return true
 		}
 	}
-	if expr.kind == .Ternary && types.is_integer(tt, want) && expr.right != nil && expr.low != nil {
+	if expr.kind == .Ternary && !want_is_enum && types.is_integer(tt, want) && expr.right != nil && expr.low != nil {
 		if is_const_int_expr(expr.right) && is_const_int_expr(expr.low) {
 			rv_t, rv_tok := checked_const_int_value(expr.right)
 			lv_t, lv_tok := checked_const_int_value(expr.low)
@@ -27769,7 +27785,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		}
 		resize(&c.diags.items, saved_td)
 	}
-	if is_const_int_expr(expr) && types.is_integer(tt, want) && !(expr.kind == .Unary && expr.unary_op == .Neg && expr.left != nil && expr.left.kind == .Int_Literal) {
+	if is_const_int_expr(expr) && !want_is_enum && types.is_integer(tt, want) && !(expr.kind == .Unary && expr.unary_op == .Neg && expr.left != nil && expr.left.kind == .Int_Literal) {
 		if expr.kind == .Int_Literal {
 			if int_literal_fits_type128(tt, expr.int_value, expr.int_hi, want) {
 				expr.type = want
@@ -27781,7 +27797,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		}
 	}
 	if expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.U8 || expr.type == types.I32 || expr.type == types.RUNE) {
-		if types.is_integer(tt, want) {
+		if types.is_integer(tt, want) && !want_is_enum {
 			fits_li := int_literal_fits_type128(tt, expr.int_value, expr.int_hi, want)
 			if !fits_li && !expr.int_wide && i64(expr.int_value) < 0 {
 				fits_li = negative_literal_fits_type128(tt, u64(0) - expr.int_value, 0, want)
@@ -27821,7 +27837,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			expr.args = nil
 			return true
 		}
-		if types.is_integer(tt, want) {
+		if types.is_integer(tt, want) && !want_is_enum {
 			if !negative_literal_fits_type128(tt, magnitude, mag_hi, want) {
 				if want == types.INT {
 					diag.add(c.diags, expr.pos, "integer literal is out of range for 'int'")
@@ -27946,7 +27962,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		return true
 	}
 	if types.is_distinct(tt, want) {
-		if expr.kind == .Int_Literal && expr.type == types.INT && types.is_integer(tt, want) && int_literal_fits_type(tt, expr.int_value, want) {
+		if expr.kind == .Int_Literal && expr.type == types.INT && !want_is_enum && types.is_integer(tt, want) && int_literal_fits_type(tt, expr.int_value, want) {
 			expr.type = want
 			return true
 		}
@@ -29398,6 +29414,58 @@ is_boolean_type :: proc(tt: ^types.Table, id: types.ID) -> bool {
 		}
 		cur = nxt
 	}
+}
+
+// ast_arg_is_untyped_literal reports whether an argument AST node is an
+// untyped literal constant in the reference's sense: a bare literal, an
+// arithmetic/string-concat expression over untyped literals, a negation, or
+// a reference to an untyped constant declaration. A typed constant
+// (`K :: int(5)`, `K :: f64(1)`) and any runtime value are not untyped: the
+// checked node alone cannot tell `5` from `int(5)` (both materialize as an
+// INT Int_Literal), so overload scoring consults the AST form.
+@(private)
+ast_arg_is_untyped_literal :: proc(c: ^Checker, e: ^ast.Expr) -> bool {
+	return ast_arg_is_untyped_literal_depth(c, e, 0)
+}
+
+@(private)
+ast_arg_is_untyped_literal_depth :: proc(c: ^Checker, e: ^ast.Expr, depth: int) -> bool {
+	if e == nil || depth > 32 {
+		return false
+	}
+	#partial switch e.kind {
+	case .Int_Literal, .Char_Literal:
+		return e.type_expr == nil
+	case .Float_Literal, .String_Literal, .Bool_Literal:
+		return true
+	case .Ident:
+		if c == nil || scopes_lookup(&c.scopes, e.name) >= 0 {
+			return false
+		}
+		if c.const_env == nil {
+			return false
+		}
+		ci := find_const(c.const_env, e.name)
+		if ci < 0 {
+			return false
+		}
+		entry := &c.const_env.entries[ci]
+		if entry.decl == nil || entry.decl.type_expr != nil {
+			return false
+		}
+		return ast_arg_is_untyped_literal_depth(c, entry.decl.expr, depth + 1)
+	case .Unary:
+		return e.unary_op != .Not && ast_arg_is_untyped_literal_depth(c, e.left, depth + 1)
+	case .Binary:
+		#partial switch e.binary_op {
+		case .Add, .Sub, .Mul, .Quo, .Rem, .Mod, .And, .Or, .Xor, .AndNot, .Shl, .Shr:
+			return ast_arg_is_untyped_literal_depth(c, e.left, depth + 1) && ast_arg_is_untyped_literal_depth(c, e.right, depth + 1)
+		}
+		return false
+	case .Ternary:
+		return ast_arg_is_untyped_literal_depth(c, e.right, depth + 1) && ast_arg_is_untyped_literal_depth(c, e.low, depth + 1)
+	}
+	return false
 }
 
 // Untyped float constant expressions: float (or int) literals, references to
@@ -35860,6 +35928,9 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			// it matched every argument exactly.
 			best_rank := -100
 			best_exact := false
+			// Whether the best candidate consumed a type argument through
+			// a `$T: typeid` parameter (see type_pref_tidx below).
+			best_type_pref := false
 			// A plain group member matched every argument exactly: a
 			// template only wins over it when it is value-polymorphic.
 			plain_exact := false
@@ -36058,6 +36129,17 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 												// The re-check may have instantiated a
 												// specialization, reallocating procs.
 												cand_ex = &c.program.procs[gm_ex]
+											}
+										}
+										{
+											ast_ex := e.args[probe_orig_ex[ai_ex]] if probe_orig_ex[ai_ex] >= 0 && probe_orig_ex[ai_ex] < len(e.args) else nil
+											if ast_ex != nil && ast_ex.kind == .Set_Literal && len(ast_ex.args) == 0 && ast_ex.type_expr == nil && ast_ex.name == "" {
+												// Bare `{}`: see the overload
+												// scoring loop (zero value of
+												// every type, equal score).
+												sc_ex = 1
+											} else if sc_ex != 0 && ast_ex != nil && ast_arg_is_untyped_literal(c, ast_ex) && strip_distinct_id(&c.program.types, want_ex) == probe_args_ex[ai_ex].type {
+												sc_ex = 0
 											}
 										}
 										if sc_ex < 0 {
@@ -37448,6 +37530,13 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				// i16(41)) must not select the i32 member just because it
 				// comes first and add_one's default ^int coerces).
 				exact_tidx := !constraint_inexact
+				// A candidate whose `$T: typeid` parameter consumed a type
+				// argument beats an equally ranked, equally exact candidate
+				// that merely inferred its type parameter as `typeid`
+				// (group{v: proc(x: $T), t: proc($T: typeid)} called with
+				// `int` selects t in the reference, in either member
+				// order; without this the first viable template wins).
+				type_pref_tidx := false
 				if len(cand_tidxs) > 1 || plain_best_score < (1 << 30) {
 					for param_ex, param_pi_ex in tmpl.decl.params {
 						if param_ex.type_expr == nil || param_pi_ex >= len(param_sorted_idx) || param_sorted_idx[param_pi_ex] < 0 {
@@ -37490,10 +37579,18 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							exact_tidx = false
 							break
 						}
+						if len(param_ex.name) > 0 && param_ex.name[0] == '$' && param_ex.type_expr != nil && param_ex.type_expr.kind == .Named {
+							if tid_tp, tid_tp_ok := type_id_from_name(&c.program.types, param_ex.type_expr.name); tid_tp_ok && tid_tp == types.TYPEID {
+								ca_tp := checked_args[slot_ex]
+								if ca_tp != nil && ca_tp.kind == .Int_Literal && ca_tp.type == types.TYPEID {
+									type_pref_tidx = true
+								}
+							}
+						}
 					}
 				}
 				accept_cand := !plain_exact || (exact_tidx && cand_rank >= 2)
-				if accept_cand && (best_tidx < 0 || (exact_tidx && !best_exact) || (exact_tidx == best_exact && cand_rank > best_rank)) {
+				if accept_cand && (best_tidx < 0 || (exact_tidx && !best_exact) || (exact_tidx == best_exact && (cand_rank > best_rank || (cand_rank == best_rank && type_pref_tidx && !best_type_pref)))) {
 					if best_tidx >= 0 {
 						delete(best_bounds)
 						delete(best_int_bounds)
@@ -37502,6 +37599,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					best_tidx = tidx
 					best_rank = cand_rank
 					best_exact = exact_tidx
+					best_type_pref = type_pref_tidx
 					best_bounds = make([]types.ID, len(bounds))
 					copy(best_bounds, bounds)
 					best_int_bounds = make([]Int_Bound, len(int_bounds))
@@ -38107,6 +38205,16 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							resize(&c.diags.items, saved_nd_rc)
 						}
 					}
+					if sc != 0 && i < len(e.args) && e.args[i] != nil && ast_arg_is_untyped_literal(c, e.args[i]) && strip_distinct_id(&c.program.types, want_arg) == score_args[si_s].type {
+						// An untyped literal scores its default type exactly
+						// against a distinct type over that default type as
+						// well: the reference cannot separate `int` from
+						// `distinct int` for the literal `5` (ambiguous),
+						// while the distinct member still beats a merely
+						// same-family member such as i64. A typed constant
+						// or runtime value keeps the exact-type score.
+						sc = 0
+					}
 					if sc > 0 && i < len(e.args) && types.is_float(&c.program.types, want_arg) && types.is_float(&c.program.types, score_args[si_s].type) {
 						if ast_is_untyped_float_const(c, e.args[i]) {
 							// Untyped float constant expressions adapt to any
@@ -38149,6 +38257,15 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						} else {
 							resize(&c.diags.items, saved_nd_is)
 						}
+					}
+					if i < len(e.args) && e.args[i] != nil && e.args[i].kind == .Set_Literal && len(e.args[i].args) == 0 && e.args[i].type_expr == nil && e.args[i].name == "" {
+						// A bare empty literal `{}` is the zero value of
+						// every type: it binds to any parameter at the same
+						// score, so two viable members tie (ambiguous) and
+						// the other arguments (or arity) must decide. The
+						// checked argument above was materialized against
+						// one candidate's type, which must not privilege it.
+						sc = 1
 					}
 					if sc < 0 {
 						ok_cand = false
