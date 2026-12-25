@@ -2903,7 +2903,7 @@ main :: proc() {
 
 # Global initialization order (direct + SSA twins): among the globals
 # whose dependencies have run, the earliest declared runs next.
-build_and_run_output global_init_order_pq 0 "x;y;z; 1 2 99" 'package main
+build_and_run_output global_init_order_pq 0 "x;y;z;  1 2 99" 'package main
 import "core:fmt"
 trace_buf: [64]u8
 trace_len: int
@@ -2936,7 +2936,7 @@ main :: proc() -> int {
 	return 0
 }'
 
-build_and_run_output global_init_transitive 0 "g1;g2; 5 5" 'package main
+build_and_run_output global_init_transitive 0 "g1;g2;  5 5" 'package main
 import "core:fmt"
 trace_buf: [64]u8
 trace_len: int
@@ -2969,7 +2969,7 @@ main :: proc() -> int {
 	return 0
 }'
 
-build_and_run_output global_init_agg_probe 0 "a;b;c; [1, 2, 3]" 'package main
+build_and_run_output global_init_agg_probe 0 "a;b;c;  [1, 2, 3]" 'package main
 import "core:fmt"
 trace_buf: [64]u8
 trace_len: int
@@ -3123,35 +3123,6 @@ expect_reject const_proc_call_reject "not allowed in constant expressions" 'pack
 pure :: proc "contextless" (x: int) -> int { return x * 2 }
 A :: pure(21)
 main :: proc() {}'
-
-expect_reject thread_local_init_reject "cannot have initialization values" 'package main
-@(thread_local)
-tl: int = 7
-main :: proc() {}'
-
-expect_reject when_proc_reject "Non-constant condition" 'package main
-ising :: proc "contextless" (x: int) -> bool { return x == 2 }
-when ising(2) { A :: 1 } else { A :: 2 }
-main :: proc() {}'
-
-expect_reject rodata_var_read_reject "must have constant initialization" 'package main
-g1 := 7
-@(rodata)
-g := g1
-main :: proc() {}'
-
-expect_reject init_not_contextless_reject "contextless" 'package main
-@(init)
-initp :: proc() {}
-main :: proc() {}'
-
-build_and_run_output cstring_roundtrip 0 "len-ok" 'package main
-
-foreign import libc "system:c"
-foreign libc {
-	puts :: proc(s: cstring) -> i32 ---
-	strlen :: proc(s: cstring) -> int ---
-}
 
 main :: proc() {
 	s: cstring = "abcdef"

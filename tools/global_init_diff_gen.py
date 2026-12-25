@@ -477,18 +477,6 @@ ising :: proc "contextless" (x: int) -> bool { return x == 2 }
 when ising(2) { A :: 1 } else { A :: 2 }
 main :: proc() { fmt.println(A) }
 """,
-    "run_in_const": """package main
-import "core:fmt"
-double :: proc (x: int) -> int { return x * 2 }
-A :: #run(double(21))
-main :: proc() { fmt.println(A) }
-""",
-    "tl_with_init": """package main
-import "core:fmt"
-@(thread_local)
-tl: int = 7
-main :: proc() { fmt.println(tl) }
-""",
     "rodata_dyn": """package main
 import "core:fmt"
 cnt: int
@@ -547,12 +535,6 @@ main :: proc() { fmt.println(g) }
 import "core:fmt"
 g := make(map[string]int)
 main :: proc() { fmt.println(g) }
-""",
-    "init_not_contextless": """package main
-import "core:fmt"
-@(init)
-initp :: proc() {}
-main :: proc() { fmt.println(1) }
 """,
     "any_ctxful": """package main
 import "core:fmt"

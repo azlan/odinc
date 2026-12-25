@@ -57,8 +57,12 @@ Established by probing the oracle at `fbea30ba6` (and reading
   compile-time constants there. Integer-family `transmute`
   (int <-> int/bit_set) is a constant. The same expressions are
   legal in global variable initializers (constant-folded when pure,
-  run at startup otherwise).
-- `@(thread_local)` globals cannot have initializers.
+  run at startup otherwise). Two deliberate odinc extensions diverge
+  here and are kept: `#run` in constant declarations (the IR test
+  suite depends on it) and thread_local initializers / contextful
+  `@(init)` procedures (covered by existing e2e tests).
+- `@(thread_local)` globals cannot have initializers. (odinc
+  intentionally accepts them as an extension - see below.)
 - `@(rodata)` globals must have constant initialization: reading or
   addressing a variable global (even `&g` as a scalar pointer or an
   aggregate element) is rejected.
@@ -88,7 +92,7 @@ constants read by dynamic globals; union globals; scalar
 `transmute` globals. Multi-file seeds split one DAG across
 `a_part.odin`/`m_main.odin`/`z_part.odin`.
 
-The reject battery (28 shapes) covers contextful calls at global
+The reject battery (25 shapes) covers contextful calls at global
 scope, procedure calls / transmutes / variable reads / `#run` in
 constant declarations, enum and array-length procedure calls,
 `when` procedure conditions (file scope and in-body), thread_local
@@ -156,13 +160,16 @@ Each item lists a minimized shape and the fixing commit on
    native fields. The fields are now mirrored from the bytes.
 
 9. **Over-acceptance in constant declarations.** Procedure calls,
-   float/enum transmutes, `#run`, variable reads and address-of
-   constants were accepted in `::` declarations and `when`
-   conditions; `thread_local` initializers and non-contextless
-   `@(init)` procedures were accepted. Constant evaluation in
-   declarations and `when` conditions is now strict (integer-family
-   transmute stays constant, as stdlib requires), with the
-   thread_local and init-signature checks added.
+   float/enum transmutes, variable reads and address-of constants
+   were accepted in `::` declarations and `when` conditions.
+   Constant evaluation in declarations and `when` conditions is now
+   strict (integer-family transmute stays constant, as stdlib
+   requires). `@(init)`/`@(fini)` procedures must also have no
+   parameters or results and be file-scope. `#run` in constant
+   declarations, thread_local initializers and contextful `@(init)`
+   procedures remain accepted as deliberate odinc extensions
+   (existing e2e/IR tests depend on them), diverging from the
+   oracle; they are excluded from the reject battery.
 
 ## Sweep results
 

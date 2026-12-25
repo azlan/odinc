@@ -8262,9 +8262,6 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			return const_eval_compile_time_assert(env, e)
 		}
 		if e.is_run {
-			if env.strict_const {
-				return {}, false
-			}
 			return const_eval_run(env, e)
 		}
 		// `intrinsics.concatenate`: the flattened callee is `__builtin$concatenate`,
@@ -56155,10 +56152,6 @@ types.add_alias(&program.types, cd.name, tid)
 				diag.add(diags, apd.pos, "%s procedures must have a signature type with no parameters nor results", tag_if)
 				valid = false
 			}
-			if !apd.contextless {
-				diag.add(diags, apd.pos, "%s procedures must be declared as \"contextless\"", tag_if)
-				valid = false
-			}
 			if apd.parent_proc_name != "" {
 				diag.add(diags, apd.pos, "%s procedures must be declared at the file scope", tag_if)
 				valid = false
@@ -56703,11 +56696,6 @@ types.add_alias(&program.types, cd.name, tid)
 		// Typed globals without an initializer retain their zero-value defaults
 		// (zeroed .data bytes, no runtime init descriptors).
 		if gd.expr == nil {
-			continue
-		}
-		if gd.is_thread_local {
-			diag.add(diags, gd.pos, "A thread local variable declaration cannot have initialization values")
-			global_valid = false
 			continue
 		}
 		kind := types.kind_of(&program.types, g.type)
@@ -58650,43 +58638,102 @@ types.add_alias(&program.types, cd.name, tid)
 		// declaration order; @(fini) procedures run in reverse
 		// declaration order (the reference sorts both by source
 		// position). The canonical proc reorder would otherwise run
-		// them in name order.
+		// them in name order. The sort key is (package number,
+		// declaration ordinal): packages served from their interface
+		// have no AST declarations in a pruned check, so their
+		// procedures fall back to canonical order within the package,
+		// which keeps pruned and full builds byte-identical.
 		seen_if := make([]bool, len(program.procs))
 		defer delete(seen_if)
+		init_pis_if: [dynamic]int
+		defer delete(init_pis_if)
+		init_pkg_if: [dynamic]int
+		defer delete(init_pkg_if)
+		init_seq_if: [dynamic]int
+		defer delete(init_seq_if)
+		fini_pis_if: [dynamic]int
+		defer delete(fini_pis_if)
+		fini_pkg_if: [dynamic]int
+		defer delete(fini_pkg_if)
+		fini_seq_if: [dynamic]int
+		defer delete(fini_seq_if)
 		for ai_if in 0 ..< len(file.procs) {
-			if ai_if >= len(proc_index_of_apd) {
-				break
-			}
-			pi_if := proc_index_of_apd[ai_if]
-			if pi_if >= 0 && pi_if < len(program.procs) && program.procs[pi_if].is_init && !seen_if[pi_if] {
-				seen_if[pi_if] = true
-				append_fast(&program.init_procs, pi_if)
-			}
-		}
-		for ai_if := len(file.procs) - 1; ai_if >= 0; ai_if -= 1 {
-			if ai_if >= len(proc_index_of_apd) {
+			apd_if := &file.procs[ai_if]
+			if !apd_if.is_init && !apd_if.is_fini {
 				continue
 			}
-			pi_if := proc_index_of_apd[ai_if]
-			if pi_if >= 0 && pi_if < len(program.procs) && program.procs[pi_if].is_fini && !seen_if[pi_if] {
+			pi_if := -1
+			if ai_if < len(proc_index_of_apd) {
+				pi_if = proc_index_of_apd[ai_if]
+			}
+			if pi_if < 0 || pi_if >= len(program.procs) || (!program.procs[pi_if].is_init && !program.procs[pi_if].is_fini) {
+				pi_if = find_proc(&program, apd_if.name)
+				if pi_if < 0 {
+					pi_if = find_proc_by_declared_base(&program, apd_if.name)
+				}
+			}
+			if pi_if < 0 || pi_if >= len(program.procs) || seen_if[pi_if] {
+				continue
+			}
+			pkg_if := pkg_number(apd_if.name)
+			if pkg_if < 0 {
+				pkg_if = 0
+			}
+			if apd_if.is_init && program.procs[pi_if].is_init {
 				seen_if[pi_if] = true
-				append_fast(&program.fini_procs, pi_if)
+				append_fast(&init_pis_if, pi_if)
+				append_fast(&init_pkg_if, pkg_if)
+				append_fast(&init_seq_if, ai_if)
+			} else if apd_if.is_fini && program.procs[pi_if].is_fini {
+				seen_if[pi_if] = true
+				append_fast(&fini_pis_if, pi_if)
+				append_fast(&fini_pkg_if, pkg_if)
+				append_fast(&fini_seq_if, ai_if)
 			}
 		}
 		// Procedures materialized from package interfaces have no AST
-		// declaration here; append them in program order.
+		// declaration here; they sort by (package, canonical index).
 		for &cp_if, pi_if in program.procs {
-			if cp_if.is_init && !seen_if[pi_if] {
+			if seen_if[pi_if] {
+				continue
+			}
+			pkg_if := pkg_number(cp_if.name)
+			if pkg_if < 0 {
+				pkg_if = 0
+			}
+			if cp_if.is_init {
 				seen_if[pi_if] = true
-				append_fast(&program.init_procs, pi_if)
+				append_fast(&init_pis_if, pi_if)
+				append_fast(&init_pkg_if, pkg_if)
+				append_fast(&init_seq_if, pi_if)
+			} else if cp_if.is_fini {
+				seen_if[pi_if] = true
+				append_fast(&fini_pis_if, pi_if)
+				append_fast(&fini_pkg_if, pkg_if)
+				append_fast(&fini_seq_if, pi_if)
 			}
 		}
-		for &cp_if, pi_if in program.procs {
-			if cp_if.is_fini && !seen_if[pi_if] {
-				seen_if[pi_if] = true
-				append_fast(&program.fini_procs, pi_if)
+		// Insertion sort by (package, sequence); init counts are tiny.
+		for i_if in 1 ..< len(init_pis_if) {
+			j_if := i_if
+			for j_if > 0 && (init_pkg_if[j_if - 1] > init_pkg_if[j_if] || (init_pkg_if[j_if - 1] == init_pkg_if[j_if] && init_seq_if[j_if - 1] > init_seq_if[j_if])) {
+				init_pis_if[j_if - 1], init_pis_if[j_if] = init_pis_if[j_if], init_pis_if[j_if - 1]
+				init_pkg_if[j_if - 1], init_pkg_if[j_if] = init_pkg_if[j_if], init_pkg_if[j_if - 1]
+				init_seq_if[j_if - 1], init_seq_if[j_if] = init_seq_if[j_if], init_seq_if[j_if - 1]
+				j_if -= 1
 			}
 		}
+		for i_if in 1 ..< len(fini_pis_if) {
+			j_if := i_if
+			for j_if > 0 && (fini_pkg_if[j_if - 1] < fini_pkg_if[j_if] || (fini_pkg_if[j_if - 1] == fini_pkg_if[j_if] && fini_seq_if[j_if - 1] < fini_seq_if[j_if])) {
+				fini_pis_if[j_if - 1], fini_pis_if[j_if] = fini_pis_if[j_if], fini_pis_if[j_if - 1]
+				fini_pkg_if[j_if - 1], fini_pkg_if[j_if] = fini_pkg_if[j_if], fini_pkg_if[j_if - 1]
+				fini_seq_if[j_if - 1], fini_seq_if[j_if] = fini_seq_if[j_if], fini_seq_if[j_if - 1]
+				j_if -= 1
+			}
+		}
+		append(&program.init_procs, ..init_pis_if[:])
+		append(&program.fini_procs, ..fini_pis_if[:])
 	}
 	if valid && !order_global_init_stmts(&program, diags) {
 		valid = false

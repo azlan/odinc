@@ -1720,25 +1720,25 @@ program_import :: proc(r: ^persist.Reader, p: ^Program, file: ^ast.File, proc_in
 	}
 	p.generic_types_covered = get_int_bool_map(r)
 	if !pcheck(r, "generic_types_covered") { return false }
-	// Init/fini proc lists were appended after the original format;
-	// older records simply end here.
-	if r.ok && r.off < len(r.data) {
-		n_ip := int(persist.get_u32(r))
-		if !r.ok || n_ip < 0 || n_ip > 1 << 24 {
-			return false
-		}
-		p.init_procs = make([dynamic]int, n_ip)
-		for i in 0 ..< n_ip {
-			p.init_procs[i] = persist.get_int(r)
-		}
-		n_fp := int(persist.get_u32(r))
-		if !r.ok || n_fp < 0 || n_fp > 1 << 24 {
-			return false
-		}
-		p.fini_procs = make([dynamic]int, n_fp)
-		for i in 0 ..< n_fp {
-			p.fini_procs[i] = persist.get_int(r)
-		}
+	// The program record is written inline in larger streams (session
+	// IO), so these trailing lists are read unconditionally; records
+	// are keyed by compiler fingerprint, so a stale-format record
+	// never reaches this reader.
+	n_ip := int(persist.get_u32(r))
+	if !r.ok || n_ip < 0 || n_ip > 1 << 24 {
+		return false
+	}
+	p.init_procs = make([dynamic]int, n_ip)
+	for i in 0 ..< n_ip {
+		p.init_procs[i] = persist.get_int(r)
+	}
+	n_fp := int(persist.get_u32(r))
+	if !r.ok || n_fp < 0 || n_fp > 1 << 24 {
+		return false
+	}
+	p.fini_procs = make([dynamic]int, n_fp)
+	for i in 0 ..< n_fp {
+		p.fini_procs[i] = persist.get_int(r)
 	}
 	if !r.ok {
 		if serialize_debug { fmt.eprintfln("checked import: program reader failed (off %d len %d)", r.off, len(r.data)) }
