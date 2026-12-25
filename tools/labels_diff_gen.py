@@ -698,6 +698,89 @@ def op_labeled_loop_in_labeled_block(g, rng, i):
     g.add('\tfmt.println("o%d blkloop", c%d)' % (i, i))
 
 
+def op_map_loop_labeled(g, rng, i):
+    # Labeled continue/break out of a nested loop inside a map iteration;
+    # only order-independent aggregates (count, sum) are printed.
+    ob = "MP%d" % i
+    g.add("\tc%d := 0" % i)
+    g.add("\tsum%d := 0" % i)
+    g.add("\tm%d := make(map[string]int)" % i)
+    g.add("\tm%d[\"a\"] = 1; m%d[\"b\"] = 2; m%d[\"c\"] = 3" % (i, i, i))
+    g.add("\t%s: for k%d, v%d in m%d {" % (ob, i, i, i))
+    g.add("\t\tc%d += 1" % i)
+    g.add("\t\tsum%d += v%d" % (i, i))
+    g.add("\t\t_ = k%d" % i)
+    g.add("\t\tfor j%d in 0 ..< 3 {" % i)
+    g.add("\t\t\tif j%d == 0 { continue %s }" % (i, ob))
+    g.add("\t\t\tbump(&c%d, 10)" % i)
+    g.add("\t\t}")
+    g.add("\t\tbump(&c%d, 100)" % i)
+    g.add("\t}")
+    g.add('\tfmt.println("o%d maploop", c%d, sum%d)' % (i, i, i))
+
+
+def op_when_labeled(g, rng, i):
+    # A `when` body is compile-time spliced: branches inside must still
+    # target the enclosing labeled loop in both backends.
+    lb = "WH%d" % i
+    g.add("\tc%d := 0" % i)
+    g.add("\t%s: for i%d in 0 ..< 4 {" % (lb, i))
+    g.add("\t\tmark(&c%d, 1)" % i)
+    g.add("\t\twhen true {")
+    g.add("\t\t\tif i%d == 1 { continue %s }" % (i, lb))
+    g.add("\t\t\tif i%d == 2 { break %s }" % (i, lb))
+    g.add("\t\t}")
+    g.add("\t\twhen false {")
+    g.add("\t\t\tbreak %s" % lb)
+    g.add("\t\t}")
+    g.add("\t\tmark(&c%d, 2)" % i)
+    g.add("\t}")
+    g.add('\tfmt.println("o%d whenlab", c%d)' % (i, i))
+
+
+def op_unroll_labeled(g, rng, i):
+    lb = "UN%d" % i
+    g.add("\tc%d := 0" % i)
+    g.add("\tarr%d := [4]int{1, 2, 3, 4}" % i)
+    g.add("\t%s: #unroll for v%d in arr%d {" % (lb, i, i))
+    g.add("\t\tif v%d == 2 { continue %s }" % (i, lb))
+    g.add("\t\tbump(&c%d, v%d)" % (i, i))
+    g.add("\t\tif v%d == 4 { break %s }" % (i, lb))
+    g.add("\t}")
+    g.add('\tfmt.println("o%d unroll", c%d)' % (i, i))
+
+
+def op_typeswitch_break_loop_label(g, rng, i):
+    lb = "TL%d" % i
+    g.add("\tc%d := 0" % i)
+    g.add("\tu%d: U = 42" % i)
+    g.add("\t%s: for i%d in 0 ..< 3 {" % (lb, i))
+    g.add("\t\tmark(&c%d, 1)" % i)
+    g.add("\t\tswitch v%d in u%d {" % (i, i))
+    g.add("\t\tcase int: bump(&c%d, v%d); if i%d == 1 { break %s }" % (i, i, i, lb))
+    g.add("\t\tcase string: mark(&c%d, 9)" % i)
+    g.add("\t\tcase: mark(&c%d, 8)" % i)
+    g.add("\t\t}")
+    g.add("\t\tmark(&c%d, 2)" % i)
+    g.add("\t}")
+    g.add('\tfmt.println("o%d tsloop", c%d)' % (i, i))
+
+
+def op_or_exit_from_switch(g, rng, i):
+    ob, sw = "OSW%d" % i, "SSW%d" % i
+    g.add("\tc%d := 0" % i)
+    g.add("\t%s: for i%d in 0 ..< 4 {" % (ob, i))
+    g.add("\t\tmark(&c%d, 1)" % i)
+    g.add("\t\t%s: switch i%d %% 3 {" % (sw, i))
+    g.add("\t\tcase 1: x%d := lab_probe(i%d != 1) or_continue %s; bump(&c%d, x%d)" % (i, i, ob, i, i))
+    g.add("\t\tcase 2: y%d := lab_probe(i%d < 3) or_break %s; bump(&c%d, y%d); mark(&c%d, 5)" % (i, i, sw, i, i, i))
+    g.add("\t\tcase: mark(&c%d, 2)" % i)
+    g.add("\t\t}")
+    g.add("\t\tmark(&c%d, 3)" % i)
+    g.add("\t}")
+    g.add('\tfmt.println("o%d orswitch", c%d)' % (i, i))
+
+
 OP_KINDS = [
     op_nested_labeled_break,
     op_nested_labeled_continue,
@@ -731,6 +814,11 @@ OP_KINDS = [
     op_reverse_range_labeled,
     op_partial_switch_labeled,
     op_labeled_loop_in_labeled_block,
+    op_map_loop_labeled,
+    op_when_labeled,
+    op_unroll_labeled,
+    op_typeswitch_break_loop_label,
+    op_or_exit_from_switch,
 ]
 
 
@@ -781,6 +869,9 @@ BATTERY = [
     ("plain_break_in_defer_switch", _prog('switch 1 { case 1: defer { break }; case: }'), "reject"),
     ("or_break_in_defer", _prog('f :: proc() -> (int, bool) { return 3, true }\nfor i in 0..<2 { defer { x := f() or_break; _ = x }; }'), "reject"),
     ("break_in_defer_inner_loop", _prog('c := 0\nfor i in 0..<2 { defer { for j in 0..<3 { if true { break } } }; c += 1 }\nfmt.println(c)'), "accept"),
+    ("break_in_nested_defer_outer_loop", _prog('for i in 0..<2 { defer { for j in 0..<2 { defer { break } } } }'), "reject"),
+    ("labeled_break_in_defer_inner_loop", _prog('defer { L: for j in 0..<3 { if true { break L } } }'), "reject"),
+    ("break_in_when_in_loop", _prog('c := 0\nL: for i in 0..<3 { c += 1; when true { if i == 1 { break L } } }\nfmt.println(c)'), "accept"),
     ("dead_after_uncond_break_block", _prog('c := 0\nL: { c += 1; break L; c += 100 }\nfmt.println(c)'), "odinc-accepts"),
     ("dead_after_uncond_break_loop", _prog('c := 0\nfor i in 0..<3 { c += 1; break; c += 100 }\nfmt.println(c)'), "odinc-accepts"),
     ("dead_after_uncond_continue", _prog('c := 0\nfor i in 0..<3 { c += 1; continue; c += 100 }\nfmt.println(c)'), "odinc-accepts"),
