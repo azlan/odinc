@@ -497,6 +497,16 @@ def sh_nil_proc_call(g, rng):
     ]
 
 
+def sh_nil_proc_field_call(g, rng):
+    # Odin has no interface types; the nil-method analogue is a call
+    # through a nil proc-typed struct field (vtable-style dispatch).
+    return [
+        '\tS :: struct { f: proc(int) -> int }',
+        '\ts: S',
+        '\tfmt.println("val", s.f(1))',
+    ]
+
+
 def _divmod_shape(width, signed, op):
     def sh(g, rng):
         ty = ('i' if signed else 'u') + str(width)
@@ -884,6 +894,7 @@ SHAPES = [
     sh_uint_index_huge,
     sh_len_nil_containers,
     sh_soa_make_negative,
+    sh_nil_proc_field_call,
 ]
 
 SLICE_SHAPES = (sh_slice_first_empty, sh_slice_last_empty, sh_slice_swap_oob, sh_slice_split_at)
