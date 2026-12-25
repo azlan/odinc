@@ -72,9 +72,9 @@ Errors are classified by variant, not message: `general:<member>`,
   `io.read_ptr`/`read_slice` through `os.read_full`, and `io.copy`.
 - Generated programs never assign to a procedure parameter
   (`p = p[0:3]`): the reference rejects that ("Cannot assign to 'p' which is
-  a procedure parameter"), odinc accepts it. That accept-direction gap is a
-  front-end conformance item unrelated to file operations; the generator
-  uses the portable `q := p[0:3]` form.
+  a procedure parameter"). odinc rejected it too since the
+  over-acceptance round (2026-12-25, `docs/langtest_sweep.md`); the
+  generator still uses the portable `q := p[0:3]` form.
 - A `cast(union)member` used to be rejected by odinc while the reference
   accepts it; it is fixed (sema constructs the union like an implicit
   conversion) and covered by the e2e twins `union_cast` / `union_cast_ssa`,
@@ -94,7 +94,7 @@ sweep (`30..429`) was also fully clean on the same compiler.
 | defer replay | `defer { v := use(inc()) }` reached from two exit paths re-used the first path's buffer under the direct backend | the direct emitter caches multi-result buffers per procedure and re-emits the same checked nodes for each replay | `src/backend/x64/module_emit.odin` `execute_defer` (fresh cache per replay); covered by the same e2e twins |
 | `cast(os.Error)io_err` | odinc rejected a cast of an enum to a union having it as a variant | the cast path had no union construction (only `cast(any)` had one) | `src/sema/sema.odin`; e2e twins `union_cast` |
 
-Not fixed (documented): the reference rejects assigning to a procedure
-parameter (`p = p[0:3]`), odinc accepts it - an accept-direction front-end
-conformance gap, unrelated to file operations; the generator emits the
-portable shadowed-local form.
+Fixed (2026-12-25): the reference rejects assigning to a procedure
+parameter (`p = p[0:3]`) and taking its address; odinc now rejects both
+too (see `docs/langtest_sweep.md`, "documented over-acceptances
+closed"). The generator keeps the portable shadowed-local form.

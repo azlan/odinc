@@ -145,15 +145,21 @@ so every remaining divergence is a real bug.
 
 These were found while validating shapes against the oracle.  They are
 acceptance gaps (odinc is missing a range check), not wrong values, and the
-generator does not emit them:
+generator does not emit them. The 2026-12-25 over-acceptance round
+(`docs/langtest_sweep.md`) closed the range-check items:
 
 - constant conversions between integer types do not check the value range:
-  `i8(u8(200))`, `u64(i8(-1))`;
+  `i8(u8(200))`, `u64(i8(-1))` — **fixed** (all constant cast/conversion
+  range checks, including float targets and fractional float constants);
 - `transmute` of a constant, and `cond ? a : b` with a constant condition, are
-  folded (the oracle rejects both as "not a compile-time known constant");
+  folded (the oracle rejects both as "not a compile-time known constant") —
+  **still open**: multiple const evaluators are involved and parser2 lowers
+  `a when cond else b` and `cond ? a : b` to the same Ternary node, while the
+  reference const-evaluates only the former (see `docs/langtest_sweep.md`);
 - arithmetic overflow is not diagnosed: `u8(1) << 8`, `abs(i32 min)`,
-  `i32 min / i32(-1)`, `f16(1e10)`;
-- a signed shift amount is accepted (`x >> i64(1)`).
+  `i32 min / i32(-1)`, `f16(1e10)` — **fixed** except the division-overflow
+  form, which the constant evaluator already diagnosed;
+- a signed shift amount is accepted (`x >> i64(1)`) — **fixed**.
 
 Remaining rejection gaps not fixed here: unary `-` on a complex constant and
 complex division by zero (both accepted by the oracle; the former is a general

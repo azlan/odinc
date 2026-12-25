@@ -2157,3 +2157,101 @@ e2e regression: `min_max_const_converts` (a `uintptr` parameter, the
 that must stay typed `int`). With the fix the merged program builds, runs and
 its output is byte-identical to the oracle's: `FAILED 1 of 385`
 (`test_type_info_subtype_records`, the known package-name merge artifact).
+
+## Round: documented over-acceptances closed (2026-12-25)
+
+The fuzz rounds and the parapoly re-audit recorded cases where odinc
+accepted code the reference rejects. Each was re-probed against the
+oracle at `fbea30ba6` for the exact rule, fixed narrowly in sema or
+parser2, and given `expect_reject` e2e cases plus adjacent valid-code
+cases (all in `tests/e2e.sh`). `odinc check cmd/odinc`, the
+`core:strings` and `core:math/big` chunked suites and the full
+`./tests/run.sh` stay green.
+
+Closed:
+
+- **Procedure parameters are not assignable or addressable** (io fuzz
+  round, `docs/io_diff.md`): `p = p[0:3]`, `s.x = 1`, `a[0] = 1` on an
+  array parameter, compound and multi assignment, and `&x` / `&s.x` /
+  `&a[0]` are rejected, including `#by_ptr` parameters. Selections
+  into pointed-to memory (slice elements, pointer fields) and named
+  results stay mutable. `for &x in` over a parameter's own array
+  storage, a constant array, or an array returned by value is
+  rejected ("cannot be made addressable"); slice/dynamic/#soa headers
+  are fine. Synthesized loop-lowering addresses are exempted by node
+  identity.
+- **`&` of a constant aggregate** (for-& round): `&A` / `&A.f` on a
+  `::` constant are rejected; mutable globals and literals stay legal.
+- **`cap()` on a slice** (map/slice fuzz rounds): plain slices, `#soa`
+  slices and pointers to slices are rejected; arrays, dynamic arrays
+  and maps keep their capacity.
+- **Runtime `string + string`** (strings fuzz round): both operands
+  must be constant strings (`string` and `string16`); variables and
+  mutable globals are rejected, and the constant-fold shortcut no
+  longer folds through a mutable global's initializer.
+- **`u32(-1)` family** (strings/const fuzz rounds, `docs/const_diff.md`):
+  constant conversions outside the target range (`i8(u8(200))`,
+  `f16(70000)`, fractional float-to-int, `f64(1e400)`), constant
+  arithmetic/shift results outside their typed result type
+  (`u8(200) + u8(100)`, `u8(1) << 8`), negated unsigned constants
+  (`-u8(1)`, `-u8(0)`), `abs(i32 min)`, and the same forms in constant
+  declarations are rejected. Runtime conversions and variable
+  arithmetic still wrap; the `-(1 << 63)` min-magnitude idiom and
+  hex-float Inf/NaN literals stay legal.
+- **Signed shift amounts** (`docs/const_diff.md`): typed signed,
+  distinct-signed, rune and enum shift amounts are rejected in binary
+  and compound shifts; untyped constants, unsigned types, `len`/`cap`
+  results and `size_of`-derived constants (`core:math/big`'s
+  `_DIGIT_BITS`) stay legal.
+- **`nil` for `[dynamic; N]T`** (slice fuzz round): nil no longer
+  converts to a fixed-capacity dynamic array (comparison, assignment,
+  distinct wrappers); plain dynamic arrays stay nullable.
+- **Map literals without the feature** (parapoly probe q21): a
+  non-empty map literal now requires `#+feature dynamic-literals`,
+  like dynamic-array literals; empty map and slice literals are
+  ungated.
+- **`#simd` lane reads and iteration** (parapoly probe r17,
+  `docs/soa_simd_diff.md`): `v[i]`, `v.x`, `v.xy`, through pointers,
+  derefs, struct fields and multi-pointer elements, and `for x in v`
+  are rejected; `simd.extract`/`replace`/`swizzle`, whole-vector
+  multi-pointer reads and matrix indexing stay legal. (The
+  comma-form `transmute(T, x)` / `cast(T, x)` extension is also gone:
+  prefix forms only, a syntax error at the comma.)
+- **Distinct unfolding in poly inference** (parapoly probes p07):
+  shape inference (`[$N]$T`, `[]$T`, `[dynamic]$T`, `^$T`, `map[$K]$V`,
+  `bit_set[$T]`, matrix/#soa/anon shapes) does not unfold a distinct
+  argument type; generic-instance constraints still do.
+- **`#sparse[$E]$T` inference** (parapoly probe p05): a `#sparse` tag
+  on a polymorphic length is not inferred through (rejected like the
+  reference's invalid-tag error); concrete sparse keys infer.
+- **`offset_of` typing** (parapoly probe r10): `offset_of` yields a
+  typed `uintptr` (only it; `size_of`/`align_of` stay untyped), so
+  assigning it to `int` or narrow types is rejected.
+- **Surrogate string escapes** (`docs/string_diff.md`): `"\uD800"`
+  encodes as U+FFFD per escape instead of CESU-8.
+- Already at parity when re-probed (no change needed): group used as
+  a value or as a poly argument (p16/p17, all variants reject in
+  both), duplicate `using` member names (q34, both reject).
+
+Deliberately open, with reasons:
+
+- **bit_set[$T; $U] backing inference** (r29): the reference infers
+  only $T, leaving $U undeclared elsewhere (`-> U` uses fail there).
+  odinc binds $U from the argument's bit count because the binding
+  is needed to instantiate the bit_set parameter type at all
+  (`core:bits` `card`, used across the compiler source). Matching
+  the reference requires separating declaration of the underlying
+  name from inference binding; the divergence is accepting a few
+  `$U` uses the reference rejects as undeclared.
+- **Constant ternary / aggregate-or-untyped transmute folding**
+  (`docs/const_diff.md`): the reference does not const-evaluate
+  `cond ? a : b` (even constant conditions) or transmute with an
+  untyped/aggregate operand in constant declarations, `when`
+  conditions, array lengths or enum values, while odinc folds them.
+  Closing it needs care across the several const evaluators
+  (`const_eval_expr`, cheap-constant paths, array-length and enum
+  registration evaluators) and parser2 lowers `a when cond else b`
+  and `cond ? a : b` to the same Ternary node, while the reference
+  const-evaluates the former but not the latter (a blanket
+  const-eval rejection broke `core:mem`'s `when`-expression
+  `PAGE_SIZE` global).

@@ -106,18 +106,21 @@ fixed with e2e twins:
 bug through the stdlib: `last_index_rune` uses `#reverse for c, i in s` for
 `Rune_Error`.
 
-## Documented conformance gaps (not fixed)
+## Documented conformance gaps (fixed 2026-12-25)
 
-These are accepted-by-odinc / rejected-by-oracle (or different-content)
-cases the generator surfaced. They are outside the string-differential fix
-scope and are recorded so the sweep can be re-read later:
+These were accepted-by-odinc / rejected-by-oracle (or different-content)
+cases the generator surfaced, outside the string-differential fix scope at
+the time. All three are now fixed (see the entries below).
 
-- `"\uD800"` inside a **string** literal: parser2 encodes the surrogate as
+- `"\uD800"` inside a **string** literal: parser2 encoded the surrogate as
   CESU-8 (`ED A0 80`), the oracle substitutes `Rune_Error` (`EF BF BD`).
-  This lives in the parser (`src/parser2/literal_scan.odin`), which this
-  branch keeps untouched; the rune-literal form of the same question is
-  fixed in sema (above).
-- Runtime string concatenation `s1 + s2`: odinc accepts it, the oracle
+  Fixed in the over-acceptance round (2026-12-25) in
+  `src/parser2/shared.odin` (`decode_string_literal`, per-escape
+  substitution); the rune-literal form was already fixed in sema (above).
+- Runtime string concatenation `s1 + s2`: odinc accepted it, the oracle
   reports `String concatenation is only allowed with constant strings`.
+  Fixed in the same round: `+` on strings now requires constant operands.
 - `u32(-1)` (a negative constant converted to an unsigned type): odinc
-  accepts and truncates, the oracle rejects the constant conversion.
+  accepted and truncated, the oracle rejects the constant conversion.
+  Fixed in the same round (the whole constant-conversion range family;
+  see `docs/langtest_sweep.md`).

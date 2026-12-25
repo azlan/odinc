@@ -119,7 +119,8 @@ binary, under the official compiler as well):
 - **`u64{}` as a zero literal** is accepted by the reference and rejected by
   odinc ("unknown struct type 'u64'"); the generator spells zeros per type
   instead. A small sema conformance gap, not map-specific.
-- **`cap()` on a slice** is accepted by odinc and rejected by the reference.
+- **`cap()` on a slice** was accepted by odinc and rejected by the reference;
+  fixed in the over-acceptance round (2026-12-25).
 
 ## Results
 

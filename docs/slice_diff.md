@@ -116,10 +116,11 @@ clean after the fixes, and the first 240-seed run found one crash
 ## Excluded shapes (oracle quirks and UB)
 
 - `cap` of a slice: the oracle rejects it (`'cap' is not supported for '[]int'`),
-  so the generator never asks for it. odinc still accepts it (a conformance
-  gap, not exercised here).
+  so the generator never asks for it. odinc rejected it too since the
+  over-acceptance round (2026-12-25).
 - `f == nil` on a `[dynamic; N]` fixed-capacity array: rejected by the oracle;
-  odinc accepts it.
+  odinc rejects it too since the same round (nil does not convert to
+  fixed-capacity dynamic arrays in any position).
 - `append(&m[k], a, b)` with a zero-sized element and a missing key: the
   oracle dereferences the nil header and segfaults (`append_elems` has no nil
   check in its zero-sized path).

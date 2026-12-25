@@ -66,18 +66,22 @@ iterated by value and by `&`, per-lane shifts (`simd.shl/shr`), comparisons
 
 ## Oracle-valid constructs only
 
-The generator only emits what the reference accepts, which is narrower than
-what odinc accepts (odinc is a superset for several of these; the differential
-would classify such programs as oracle build failures):
+The generator only emits what the reference accepts, which was narrower than
+what odinc accepted (odinc was a superset for several of these; the differential
+would classify such programs as oracle build failures). The 2026-12-25
+over-acceptance round closed those gaps; the list below is kept as the
+oracle-valid baseline:
 
 - `transmute(T)x` is the only transmute form the reference parses; the
-  comma form `transmute(T, x)` is an odinc extension.
+  comma form `transmute(T, x)` was an odinc extension — removed in the
+  over-acceptance round (2026-12-25), as was `cast(T, x)`.
 - `v.x` / `v.xy` on a `#simd` value is rejected by the reference ("prefer
   simd.extract / swizzle"); lane reads use `simd.extract(v, <const>)` and
-  `swizzle`.
-- `v[i]` lane indexing is rejected by the reference; odinc accepts it.
-- `for x in v` over a `#simd` value is rejected by the reference; the
-  generator ranges over arrays of vectors instead.
+  `swizzle`. odinc rejects them too since the same round.
+- `v[i]` lane indexing is rejected by the reference; odinc accepts it no
+  longer (same round, including through pointers).
+- `for x in v` over a `#simd` value is rejected by the reference (and now
+  by odinc too); the generator ranges over arrays of vectors instead.
 - `swizzle` needs at least two indices, so one-lane vectors skip it.
 - `#simd` lanes are not addressable storage in either compiler
   (`v[2] = ...`, `&v.x` are rejected), so lanes are only read; vectors are
