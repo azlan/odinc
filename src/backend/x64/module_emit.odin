@@ -26116,27 +26116,28 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					if value.kind == .Range_Expr {
 						if tag_kind == .String {
 							// String/string16 bounds compare lexicographically.
+							// Both bounds are evaluated before either compare,
+							// like the reference: a bound expression runs even
+							// when the other bound already excludes the tag.
 							is_u16_sr := types.info_of(&p.m.program.types, tag.type).string_encoding == 1
-							hi_label_sr := new_label(p)
 							next_label_sr := new_label(p)
-							bound_sr_off := alloc_temp(p, 8)
+							bound_lo_sr_off := alloc_temp(p, 8)
+							bound_hi_sr_off := alloc_temp(p, 8)
 							emit_expr(p, value.left)
-							mov_m64_r64(e, .RBP, -i32(bound_sr_off), .RAX)
+							mov_m64_r64(e, .RBP, -i32(bound_lo_sr_off), .RAX)
+							emit_expr(p, value.right)
+							mov_m64_r64(e, .RBP, -i32(bound_hi_sr_off), .RAX)
 							mov_r64_m64(e, .R9, .RBP, tag_disp)
 							mov_r64_m64(e, .RCX, .RBP, tag_disp + 8)
-							mov_r64_m64(e, .R8, .RBP, -i32(bound_sr_off))
+							mov_r64_m64(e, .R8, .RBP, -i32(bound_lo_sr_off))
 							mov_r64_m64(e, .RDX, .R8, 8)
 							mov_r64_m64(e, .R8, .R8, 0)
 							emit_string_cmp_to_rax(p, is_u16_sr)
 							cmp_r64_imm32(e, .RAX, 0)
-							emit_jcc(p, .GE, hi_label_sr)
-							emit_jmp(p, next_label_sr)
-							bind_label(p, hi_label_sr)
-							emit_expr(p, value.right)
-							mov_m64_r64(e, .RBP, -i32(bound_sr_off), .RAX)
+							emit_jcc(p, .L, next_label_sr)
 							mov_r64_m64(e, .R9, .RBP, tag_disp)
 							mov_r64_m64(e, .RCX, .RBP, tag_disp + 8)
-							mov_r64_m64(e, .R8, .RBP, -i32(bound_sr_off))
+							mov_r64_m64(e, .R8, .RBP, -i32(bound_hi_sr_off))
 							mov_r64_m64(e, .RDX, .R8, 8)
 							mov_r64_m64(e, .R8, .R8, 0)
 							emit_string_cmp_to_rax(p, is_u16_sr)
@@ -26151,24 +26152,22 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 						}
 						if tag_kind == .CString {
 							// cstring/cstring16 bounds compare lexicographically,
-							// not by pointer value.
+							// not by pointer value. Both bounds evaluate first.
 							is_u16_r := types.info_of(&p.m.program.types, tag.type).string_encoding == 1
-							hi_label_r := new_label(p)
 							next_label_r := new_label(p)
-							bound_r_off := alloc_temp(p, 8)
+							bound_lo_r_off := alloc_temp(p, 8)
+							bound_hi_r_off := alloc_temp(p, 8)
 							emit_expr(p, value.left)
-							mov_m64_r64(e, .RBP, -i32(bound_r_off), .RAX)
+							mov_m64_r64(e, .RBP, -i32(bound_lo_r_off), .RAX)
+							emit_expr(p, value.right)
+							mov_m64_r64(e, .RBP, -i32(bound_hi_r_off), .RAX)
 							mov_r64_m64(e, .R9, .RBP, tag_disp)
-							mov_r64_m64(e, .R8, .RBP, -i32(bound_r_off))
+							mov_r64_m64(e, .R8, .RBP, -i32(bound_lo_r_off))
 							emit_cstring_cmp_to_rax(p, is_u16_r)
 							cmp_r64_imm32(e, .RAX, 0)
-							emit_jcc(p, .GE, hi_label_r)
-							emit_jmp(p, next_label_r)
-							bind_label(p, hi_label_r)
-							emit_expr(p, value.right)
-							mov_m64_r64(e, .RBP, -i32(bound_r_off), .RAX)
+							emit_jcc(p, .L, next_label_r)
 							mov_r64_m64(e, .R9, .RBP, tag_disp)
-							mov_r64_m64(e, .R8, .RBP, -i32(bound_r_off))
+							mov_r64_m64(e, .R8, .RBP, -i32(bound_hi_r_off))
 							emit_cstring_cmp_to_rax(p, is_u16_r)
 							cmp_r64_imm32(e, .RAX, 0)
 							if value.or_index == 1 {
@@ -26179,19 +26178,85 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 							bind_label(p, next_label_r)
 							continue
 						}
+						if is_float_kind(tag_kind) {
+							// Float interval bounds compare with unordered
+							// compares: a NaN tag or bound never matches (the
+							// parity flag fails both checks).
+							next_label_f := new_label(p)
+							bound_lo_f_off := alloc_temp(p, 8)
+							bound_hi_f_off := alloc_temp(p, 8)
+							emit_expr(p, value.left)
+							emit_store_value_at_rbp(p, value.left.type, -i32(bound_lo_f_off))
+							emit_expr(p, value.right)
+							emit_store_value_at_rbp(p, value.right.type, -i32(bound_hi_f_off))
+							if tag_kind == .F16 {
+								movzx_r64_m16(e, .RAX, .RBP, tag_disp)
+								emit_f16_to_f32_bits_rax(p)
+								movd_xmm_r32(e, .XMM0, .RAX)
+								movzx_r64_m16(e, .RAX, .RBP, -i32(bound_lo_f_off))
+								emit_f16_to_f32_bits_rax(p)
+								movd_xmm_r32(e, .XMM1, .RAX)
+								ucomiss_xmm_xmm(e, .XMM0, .XMM1)
+							} else {
+								emit_load_float_at_reg(e, tag_kind, .RBP, tag_disp)
+								emit_load_mem_chunk(e, .RCX, .RBP, -i32(bound_lo_f_off), types.size_of(&p.m.program.types, tag.type))
+								if tag_kind == .F32 {
+									movd_xmm_r32(e, .XMM1, .RCX)
+									ucomiss_xmm_xmm(e, .XMM0, .XMM1)
+								} else {
+									movq_xmm_r64(e, .XMM1, .RCX)
+									ucomisd_xmm_xmm(e, .XMM0, .XMM1)
+								}
+							}
+							emit_jcc(p, .P, next_label_f)
+							emit_jcc(p, .B, next_label_f)
+							if tag_kind == .F16 {
+								movzx_r64_m16(e, .RAX, .RBP, tag_disp)
+								emit_f16_to_f32_bits_rax(p)
+								movd_xmm_r32(e, .XMM0, .RAX)
+								movzx_r64_m16(e, .RAX, .RBP, -i32(bound_hi_f_off))
+								emit_f16_to_f32_bits_rax(p)
+								movd_xmm_r32(e, .XMM1, .RAX)
+								ucomiss_xmm_xmm(e, .XMM0, .XMM1)
+							} else {
+								emit_load_float_at_reg(e, tag_kind, .RBP, tag_disp)
+								emit_load_mem_chunk(e, .RCX, .RBP, -i32(bound_hi_f_off), types.size_of(&p.m.program.types, tag.type))
+								if tag_kind == .F32 {
+									movd_xmm_r32(e, .XMM1, .RCX)
+									ucomiss_xmm_xmm(e, .XMM0, .XMM1)
+								} else {
+									movq_xmm_r64(e, .XMM1, .RCX)
+									ucomisd_xmm_xmm(e, .XMM0, .XMM1)
+								}
+							}
+							emit_jcc(p, .P, next_label_f)
+							if value.or_index == 1 {
+								emit_jcc(p, .BE, body_labels[i])
+							} else {
+								emit_jcc(p, .B, body_labels[i])
+							}
+							bind_label(p, next_label_f)
+							continue
+						}
+						// Integer intervals: both bounds evaluate before the
+						// compares, like the reference (a failing lower bound
+						// does not skip the upper bound expression).
 						signed_range := is_signed_int_kind(tag_kind)
-						hi_label := new_label(p)
 						next_label := new_label(p)
-						emit_load_value_from_rbp(p, tag.type, tag_disp)
+						bound_sz_r := types.size_of(&p.m.program.types, tag.type)
+						if bound_sz_r < 8 { bound_sz_r = 8 }
+						bound_lo_r_off := alloc_temp(p, bound_sz_r)
+						bound_hi_r_off := alloc_temp(p, bound_sz_r)
 						emit_expr(p, value.left)
+						emit_store_value_at_rbp(p, value.left.type, -i32(bound_lo_r_off))
+						emit_expr(p, value.right)
+						emit_store_value_at_rbp(p, value.right.type, -i32(bound_hi_r_off))
+						emit_load_value_from_rbp(p, tag.type, -i32(bound_lo_r_off))
 						mov_r64_r64(e, .RCX, .RAX)
 						emit_load_value_from_rbp(p, tag.type, tag_disp)
 						cmp_r64_r64(e, .RAX, .RCX)
-						emit_jcc(p, .GE if signed_range else .AE, hi_label)
-						emit_jmp(p, next_label)
-						bind_label(p, hi_label)
-						emit_load_value_from_rbp(p, tag.type, tag_disp)
-						emit_expr(p, value.right)
+						emit_jcc(p, .L if signed_range else .B, next_label)
+						emit_load_value_from_rbp(p, tag.type, -i32(bound_hi_r_off))
 						mov_r64_r64(e, .RCX, .RAX)
 						emit_load_value_from_rbp(p, tag.type, tag_disp)
 						cmp_r64_r64(e, .RAX, .RCX)
@@ -26235,7 +26300,49 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 							movq_xmm_r64(e, .XMM1, .RCX)
 							ucomisd_xmm_xmm(e, .XMM0, .XMM1)
 						}
+						// An unordered compare (NaN on either side) sets ZF
+						// too, so parity must fail the match first.
+						skip_f_l := new_label(p)
+						emit_jcc(p, .P, skip_f_l)
 						emit_jcc(p, .E, body_labels[i])
+						bind_label(p, skip_f_l)
+					} else if tag_kind == .Complex64 || tag_kind == .Complex128 || tag_kind == .Quaternion64 || tag_kind == .Quaternion128 || tag_kind == .Quaternion256 {
+						// Complex/quaternion equality is componentwise float
+						// equality (parity-aware, so NaN components never
+						// match, and +0/-0 compare equal).
+						bound_cq_off := alloc_temp(p, tag_size)
+						emit_store_value_at_rbp(p, value.type, -i32(bound_cq_off))
+						next_cq_l := new_label(p)
+						elem_id_cq := types.elem_of(&p.m.program.types, tag.type)
+						elem_kind_cq := types.kind_of(&p.m.program.types, elem_id_cq)
+						elem_sz_cq := types.size_of(&p.m.program.types, elem_id_cq)
+						ncomp_cq := tag_size / elem_sz_cq
+						for comp_cq in 0 ..< ncomp_cq {
+							off_cq := i32(comp_cq * elem_sz_cq)
+							if elem_kind_cq == .F16 {
+								movzx_r64_m16(e, .RAX, .RBP, tag_disp + off_cq)
+								emit_f16_to_f32_bits_rax(p)
+								movd_xmm_r32(e, .XMM0, .RAX)
+								movzx_r64_m16(e, .RAX, .RBP, -i32(bound_cq_off) + off_cq)
+								emit_f16_to_f32_bits_rax(p)
+								movd_xmm_r32(e, .XMM1, .RAX)
+								ucomiss_xmm_xmm(e, .XMM0, .XMM1)
+							} else {
+								emit_load_float_at_reg(e, elem_kind_cq, .RBP, tag_disp + off_cq)
+								emit_load_mem_chunk(e, .RCX, .RBP, -i32(bound_cq_off) + off_cq, elem_sz_cq)
+								if elem_kind_cq == .F32 {
+									movd_xmm_r32(e, .XMM1, .RCX)
+									ucomiss_xmm_xmm(e, .XMM0, .XMM1)
+								} else {
+									movq_xmm_r64(e, .XMM1, .RCX)
+									ucomisd_xmm_xmm(e, .XMM0, .XMM1)
+								}
+							}
+							emit_jcc(p, .P, next_cq_l)
+							emit_jcc(p, .NE, next_cq_l)
+						}
+						emit_jmp(p, body_labels[i])
+						bind_label(p, next_cq_l)
 					} else {
 						mov_r64_r64(e, .RCX, .RAX)
 						emit_load_value_from_rbp(p, tag.type, tag_disp)

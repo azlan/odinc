@@ -3506,6 +3506,9 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		for v in c.values {
 			next_bb := create_block(&l.b)
 			if has_tag && v.kind == .Range_Expr {
+				// Both bounds evaluate in the entry block, before either
+				// compare, like the reference: a failing lower bound does not
+				// skip the upper-bound expression.
 				hi_bb := create_block(&l.b)
 				lo_raw := lower_expr(l, v.left)
 				if l.failed {
@@ -3515,10 +3518,23 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				if l.failed {
 					return
 				}
-				is_cstring_tag := types.kind_of(l.tt, tag_type) == .CString
+				hi_raw := lower_expr(l, v.right)
+				if l.failed {
+					return
+				}
+				hi := convert_value(l, hi_raw, v.right.type, tag_type)
+				if l.failed {
+					return
+				}
+				tag_kind_sw := types.kind_of(l.tt, tag_type)
+				is_cstring_tag := tag_kind_sw == .CString
+				is_float_tag_sw := tag_kind_sw == .F16 || tag_kind_sw == .F32 || tag_kind_sw == .F64
+				is_string_tag_sw := tag_kind_sw == .String
 				ge: Value_ID
 				if is_cstring_tag {
 					ge = lower_cstring_cmp(l, tag_type, tag, lo, .Ge)
+				} else if is_float_tag_sw || is_string_tag_sw {
+					ge = lower_binary(l, .Ge, tag_type, types.BOOL, tag, lo)
 				} else {
 					ge = icmp(&l.b, signed_tag ? .Ge : .Uge, types.BOOL, tag, lo)
 				}
@@ -3528,18 +3544,12 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				cond_br(&l.b, ge, hi_bb, next_bb)
 				switch_block(&l.b, hi_bb)
 				l.terminated = false
-				hi_raw := lower_expr(l, v.right)
-				if l.failed {
-					return
-				}
-				hi := convert_value(l, hi_raw, v.right.type, tag_type)
-				if l.failed {
-					return
-				}
 				hi_pred: Cmp_Pred = v.or_index == 1 ? (signed_tag ? .Le : .Ule) : (signed_tag ? .Lt : .Ult)
 				le: Value_ID
 				if is_cstring_tag {
 					le = lower_cstring_cmp(l, tag_type, tag, hi, v.or_index == 1 ? .Le : .Lt)
+				} else if is_float_tag_sw || is_string_tag_sw {
+					le = lower_binary(l, v.or_index == 1 ? .Le : .Lt, tag_type, types.BOOL, tag, hi)
 				} else {
 					le = icmp(&l.b, hi_pred, types.BOOL, tag, hi)
 				}
