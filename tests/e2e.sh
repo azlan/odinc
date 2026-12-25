@@ -6591,6 +6591,148 @@ main :: proc() -> int {
 	return 42
 }'
 
+# atomic_nand (and the _explicit form) on integer, bool and 128-bit values:
+# the result is ~(old & operand) at the element width, returned old is the
+# previous value. Twin: atomic_nand_ssa.
+build_and_run atomic_nand_guard 42 'package main
+import "core:sync"
+main :: proc() -> int {
+	x: i32 = 0b1100
+	if sync.atomic_nand(&x, 0b1010) != 12 { return 1 }
+	if x != -9 { return 2 }
+	if sync.atomic_nand_explicit(&x, 0b1111, .Acquire) != -9 { return 3 }
+	if x != -8 { return 4 }
+	y: i8 = 5
+	if sync.atomic_nand(&y, 3) != 5 || y != -2 { return 5 }
+	u: u128 = 340282366920938463463374607431768211455
+	old_u := sync.atomic_nand(&u, 1)
+	if old_u != 340282366920938463463374607431768211455 || u != 340282366920938463463374607431768211454 { return 6 }
+	b: bool = true
+	before := sync.atomic_nand(&b, true)
+	if before != true || b != true { return 7 }
+	return 42
+}'
+build_and_run_ssa atomic_nand_guard 42 'package main
+import "core:sync"
+main :: proc() -> int {
+	x: i32 = 0b1100
+	if sync.atomic_nand(&x, 0b1010) != 12 { return 1 }
+	if x != -9 { return 2 }
+	if sync.atomic_nand_explicit(&x, 0b1111, .Acquire) != -9 { return 3 }
+	if x != -8 { return 4 }
+	y: i8 = 5
+	if sync.atomic_nand(&y, 3) != 5 || y != -2 { return 5 }
+	u: u128 = 340282366920938463463374607431768211455
+	old_u := sync.atomic_nand(&u, 1)
+	if old_u != 340282366920938463463374607431768211455 || u != 340282366920938463463374607431768211454 { return 6 }
+	b: bool = true
+	before := sync.atomic_nand(&b, true)
+	if before != true || b != true { return 7 }
+	return 42
+}'
+
+# 128-bit atomics must operate on both words (cmpxchg16b), including wide
+# untyped-literal operands and the two-result compare-exchange form.
+# Twin: atomic_i128_guard_ssa.
+build_and_run atomic_i128_guard 42 'package main
+import "core:sync"
+main :: proc() -> int {
+	x: i128 = 9223372036854775807
+	if sync.atomic_add(&x, 1) != 9223372036854775807 { return 1 }
+	if x != 9223372036854775808 { return 2 }
+	if sync.atomic_and(&x, 255) != 9223372036854775808 { return 3 }
+	if x != 253 { return 4 }
+	if sync.atomic_exchange(&x, -1) != 253 { return 5 }
+	if x != -1 { return 6 }
+	l, ok := sync.atomic_compare_exchange_strong(&x, -1, 170141183460469231731687303715884105727)
+	if !ok || l != -1 { return 7 }
+	if x != 170141183460469231731687303715884105727 { return 8 }
+	l2, ok2 := sync.atomic_compare_exchange_strong(&x, -1, 5)
+	if ok2 || l2 != 170141183460469231731687303715884105727 { return 9 }
+	u: u128 = 340282366920938463463374607431768211455
+	if sync.atomic_add(&u, 1) != 340282366920938463463374607431768211455 { return 10 }
+	if u != 0 { return 11 }
+	sync.atomic_store(&x, -5)
+	if sync.atomic_load(&x) != -5 { return 12 }
+	if sync.atomic_sub(&x, 170141183460469231731687303715884105727) != -5 { return 13 }
+	return 42
+}'
+build_and_run_ssa atomic_i128_guard 42 'package main
+import "core:sync"
+main :: proc() -> int {
+	x: i128 = 9223372036854775807
+	if sync.atomic_add(&x, 1) != 9223372036854775807 { return 1 }
+	if x != 9223372036854775808 { return 2 }
+	if sync.atomic_and(&x, 255) != 9223372036854775808 { return 3 }
+	if x != 253 { return 4 }
+	if sync.atomic_exchange(&x, -1) != 253 { return 5 }
+	if x != -1 { return 6 }
+	l, ok := sync.atomic_compare_exchange_strong(&x, -1, 170141183460469231731687303715884105727)
+	if !ok || l != -1 { return 7 }
+	if x != 170141183460469231731687303715884105727 { return 8 }
+	l2, ok2 := sync.atomic_compare_exchange_strong(&x, -1, 5)
+	if ok2 || l2 != 170141183460469231731687303715884105727 { return 9 }
+	u: u128 = 340282366920938463463374607431768211455
+	if sync.atomic_add(&u, 1) != 340282366920938463463374607431768211455 { return 10 }
+	if u != 0 { return 11 }
+	sync.atomic_store(&x, -5)
+	if sync.atomic_load(&x) != -5 { return 12 }
+	if sync.atomic_sub(&x, 170141183460469231731687303715884105727) != -5 { return 13 }
+	return 42
+}'
+
+# Float atomics: exchange returns the OLD bits, compare-exchange compares
+# and returns the actual old bits for variable operands, and f32 operands
+# from untyped literals keep their f32 width. Twin: atomic_float_guard_ssa.
+build_and_run atomic_float_guard 42 'package main
+import "core:sync"
+main :: proc() -> int {
+	f: f64 = 1.5
+	o := sync.atomic_exchange(&f, 2.5)
+	if transmute(u64)o != 4609434218613702656 { return 1 }
+	if transmute(u64)f != 4612811918334230528 { return 2 }
+	t: f32 = 1.5
+	o3 := sync.atomic_exchange(&t, 2.5)
+	if transmute(u32)o3 != 1069547520 { return 3 }
+	if transmute(u32)t != 1075838976 { return 4 }
+	h: f64 = 3.25
+	exp: f64 = 3.25
+	l, ok := sync.atomic_compare_exchange_strong(&h, exp, 9.5)
+	if !ok || transmute(u64)l != 4614500768194494464 { return 5 }
+	s: f32 = 3.25
+	l3, ok3 := sync.atomic_compare_exchange_strong(&s, 3.25, 9.5)
+	if !ok3 || transmute(u32)l3 != 1078984704 { return 6 }
+	if transmute(u32)s != 1092091904 { return 7 }
+	v: f32 = 9.75
+	sync.atomic_store(&s, v)
+	if transmute(u32)sync.atomic_load(&s) != 1092354048 { return 8 }
+	return 42
+}'
+build_and_run_ssa atomic_float_guard 42 'package main
+import "core:sync"
+main :: proc() -> int {
+	f: f64 = 1.5
+	o := sync.atomic_exchange(&f, 2.5)
+	if transmute(u64)o != 4609434218613702656 { return 1 }
+	if transmute(u64)f != 4612811918334230528 { return 2 }
+	t: f32 = 1.5
+	o3 := sync.atomic_exchange(&t, 2.5)
+	if transmute(u32)o3 != 1069547520 { return 3 }
+	if transmute(u32)t != 1075838976 { return 4 }
+	h: f64 = 3.25
+	exp: f64 = 3.25
+	l, ok := sync.atomic_compare_exchange_strong(&h, exp, 9.5)
+	if !ok || transmute(u64)l != 4614500768194494464 { return 5 }
+	s: f32 = 3.25
+	l3, ok3 := sync.atomic_compare_exchange_strong(&s, 3.25, 9.5)
+	if !ok3 || transmute(u32)l3 != 1078984704 { return 6 }
+	if transmute(u32)s != 1092091904 { return 7 }
+	v: f32 = 9.75
+	sync.atomic_store(&s, v)
+	if transmute(u32)sync.atomic_load(&s) != 1092354048 { return 8 }
+	return 42
+}'
+
 # or_else on every operand form the SSA lowering handles: a type assertion, a
 # map index (scalar and aggregate value), an atomic compare-exchange and the
 # allocation family (make/append), including the failure arm.
