@@ -10444,6 +10444,92 @@ main :: proc() -> int {
 build_and_run pair_narrow_operand 42 "$PAIR_NARROW_OPERAND"
 build_and_run_ssa pair_narrow_operand 42 "$PAIR_NARROW_OPERAND"
 
+# A zero-byte (or nil-procedure) make never reaches the allocator: the
+# reference mem_alloc_bytes answers (nil, nil) without a call. The SSA
+# make lowering used to call the allocator unconditionally, observable as
+# an extra size-0 allocation for make([dynamic]int, 0), make([]T, 0) and
+# inside fmt.tprintf's buffer growth.
+MAKE_ZERO_ALLOCATOR_GUARD='package main
+
+import "base:runtime"
+import "core:fmt"
+
+Counting :: struct {
+	backing:  runtime.Allocator,
+	allocs:   int,
+	nilfrees: int,
+}
+
+Zero_Sized :: struct {}
+
+counting_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	c := transmute(^Counting)data
+	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+		c.allocs += 1
+	}
+	if mode == .Free && old_memory == nil {
+		c.nilfrees += 1
+	}
+	return c.backing.procedure(c.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+main :: proc() -> int {
+	cnt: Counting
+	cnt.backing = runtime.default_allocator()
+	ca := runtime.Allocator{procedure = counting_proc, data = &cnt}
+	z := make([]int, 0, ca)
+	if len(z) != 0 || cnt.allocs != 0 { return 1 }
+	d := make([dynamic]int, 0, ca)
+	if len(d) != 0 || cnt.allocs != 0 { return 2 }
+	n: int = 0
+	r := make([]byte, n, ca)
+	if len(r) != 0 || cnt.allocs != 0 { return 3 }
+	three := make([]int, 3, ca)
+	if cnt.allocs != 1 || len(three) != 3 { return 4 }
+	delete(three)
+	// A nil allocator procedure also answers (nil, nil) silently, and
+	// the header's len/cap stay zero like a failed allocation.
+	nil_alloc := runtime.Allocator{}
+	ns := make([]int, 3, nil_alloc)
+	if len(ns) != 0 || raw_data(ns) != nil { return 5 }
+	nd := make([dynamic]int, 2, 5, nil_alloc)
+	if len(nd) != 0 || cap(nd) != 0 { return 6 }
+	// `new` shares the guard: a nil procedure (or a zero-sized type)
+	// yields a nil pointer with no allocator call.
+	np, nerr := new(int, nil_alloc)
+	if np != nil || nerr != nil { return 9 }
+	np1 := new(int, nil_alloc)
+	if np1 != nil { return 10 }
+	zp := new(Zero_Sized, ca)
+	if zp != nil { return 11 }
+	if cnt.allocs != 1 { return 12 }
+	// fmt buffer growth goes through a zero-length make first: exactly
+	// one counted allocation for a short tprintf.
+	tc: Counting
+	tc.backing = context.temp_allocator
+	old_temp := context.temp_allocator
+	context.temp_allocator = runtime.Allocator{procedure = counting_proc, data = &tc}
+	s := fmt.tprintf("v-%d", 42)
+	context.temp_allocator = old_temp
+	if len(s) != 4 { return 7 }
+	if tc.allocs != 1 { return 8 }
+	// Growing a fresh dynamic array frees no old buffer: the first
+	// append must not reach the allocator with a Free of nil (the SSA
+	// grow used to free unconditionally after copying).
+	ac2: Counting
+	ac2.backing = runtime.default_allocator()
+	ca2 := runtime.Allocator{procedure = counting_proc, data = &ac2}
+	dyn2 := make([dynamic]byte, 0, ca2)
+	append(&dyn2, 65, 66, 67)
+	if len(dyn2) != 3 || dyn2[2] != 67 { return 13 }
+	delete(dyn2)
+	if ac2.nilfrees != 0 { return 14 }
+	if tc.nilfrees != 0 { return 15 }
+	return 42
+}'
+build_and_run make_zero_allocator_guard 42 "$MAKE_ZERO_ALLOCATOR_GUARD"
+build_and_run_ssa make_zero_allocator_guard 42 "$MAKE_ZERO_ALLOCATOR_GUARD"
+
 # Compound assignment reads the old value AFTER the right side runs (the
 # reference does the same): a call that aliases the target must be visible to
 # the read-modify-write. Both backends used to load the old value first, so the
