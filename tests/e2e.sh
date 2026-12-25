@@ -2373,6 +2373,28 @@ main :: proc() -> int {
 	return 9223372036854775808
 }'
 
+# Only string/string16 iterate as text: a cstring operand is rejected, like
+# the reference (odinc used to iterate it rune by rune).
+expect_reject iterate_cstring "Cannot iterate over" 'package main
+main :: proc() -> int {
+	s := cstring("ab")
+	for r in s { _ = r }
+	return 42
+}'
+
+# Iterator results are values, not places: an addressable binding on an
+# iterator result is rejected, like the reference.
+expect_reject iterate_ref_result "cannot be made addressable" 'package main
+s: int
+it :: proc() -> (int, bool) {
+	s += 1
+	return s, s <= 2
+}
+main :: proc() -> int {
+	for &v in it() { _ = v }
+	return 42
+}'
+
 
 build_and_run if_else 42 'package main
 main :: proc() -> int {
@@ -18703,6 +18725,48 @@ main :: proc() -> int {
 	if n != 3 { return 1 }
 	if calls != 3 { return 2 }
 	return 0
+}'
+
+# An inclusive float range must visit the last element: the old
+# iteration-count guard `idx < int(end) - int(low) + 1` truncated both
+# bounds separately and stopped one element early whenever the low bound
+# was negative or fractional (-1.5..=1.5, -0.25..=2.75). The oracle's
+# wrapping check compares the counter with the end directly.
+build_and_run range_float_inclusive_last 42 'package main
+main :: proc() -> int {
+	n := 0
+	s := 0.0
+	for v in -1.5..=1.5 { n += 1; s += v }
+	if n != 4 || s != 0 { return 1 }
+	lo := -0.25
+	hi := 2.75
+	n = 0
+	s = 0
+	for v in lo..=hi { n += 1; s += v }
+	if n != 4 || s != 5.0 { return 2 }
+	for v in 0.5..=3.5 { n += 1 }
+	if n != 8 { return 3 }
+	for v in f32(0.5)..=f32(2.5) { n += 1 }
+	if n != 11 { return 4 }
+	return 42
+}'
+build_and_run_ssa range_float_inclusive_last 42 'package main
+main :: proc() -> int {
+	n := 0
+	s := 0.0
+	for v in -1.5..=1.5 { n += 1; s += v }
+	if n != 4 || s != 0 { return 1 }
+	lo := -0.25
+	hi := 2.75
+	n = 0
+	s = 0
+	for v in lo..=hi { n += 1; s += v }
+	if n != 4 || s != 5.0 { return 2 }
+	for v in 0.5..=3.5 { n += 1 }
+	if n != 8 { return 3 }
+	for v in f32(0.5)..=f32(2.5) { n += 1 }
+	if n != 11 { return 4 }
+	return 42
 }'
 
 # A range loop over a dynamic array re-reads its header for each element: a

@@ -46752,6 +46752,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		counter := c.iter_counter
 		call_checked: ^checked.Expr = nil
 		iter_is_string := false
+		iter_is_cstring := false
 		iter_is_soa := false
 		iter_soa_col := false
 		soa_col_base_ast: ^ast.Expr = nil
@@ -46774,6 +46775,17 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				cr_ty_is := call_return_type_at(c, call_checked, 0)
 				if cr_ty_is == types.STRING || cr_ty_is == types.CSTRING || types.kind_of(&c.program.types, cr_ty_is) == .String || types.kind_of(&c.program.types, cr_ty_is) == .CString {
 					iter_is_string = true
+				}
+				// A single cstring result is a collection operand, and the
+				// reference rejects iterating it (only `string`/`string16`
+				// iterate as text). Multi-result iterators returning a
+				// cstring element are unaffected (nret >= 2 above).
+				cr_cs := cr_ty_is
+				if types.kind_of(&c.program.types, cr_cs) == .Pointer {
+					cr_cs = types.elem_of(&c.program.types, cr_cs)
+				}
+				if cr_cs == types.CSTRING || types.kind_of(&c.program.types, cr_cs) == .CString {
+					iter_is_cstring = true
 				}
 				cr_base_is := cr_ty_is
 				if types.kind_of(&c.program.types, cr_base_is) == .Pointer {
@@ -46798,6 +46810,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				}
 				if probe_ty_is == types.STRING || probe_ty_is == types.CSTRING || types.kind_of(&c.program.types, probe_ty_is) == .String || types.kind_of(&c.program.types, probe_ty_is) == .CString {
 					iter_is_string = true
+				}
+				if probe_ty_is == types.CSTRING || types.kind_of(&c.program.types, probe_ty_is) == .CString {
+					iter_is_cstring = true
 				}
 				probe_base_is := probe_ty_is
 				for types.is_distinct(&c.program.types, probe_base_is) {
@@ -47225,6 +47240,17 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 					diag.add(c.diags, stmt.pos, "iterator returning %d value(s) supports at most %d loop variable(s)", nret, nret - 1)
 					return nil, false
 				}
+				// Iterator results are values, not places: the reference
+				// rejects '&' bindings on them (odinc previously bound a
+				// copy and accepted the loop).
+				if stmt.iter_ref && len(stmt.names) > 0 {
+					diag.add(c.diags, stmt.name_positions[0], "The element variable '%s' cannot be made addressable", stmt.names[0])
+					return nil, false
+				}
+				if stmt.iter_ref2 && len(stmt.names) > 1 {
+					diag.add(c.diags, stmt.name_positions[1], "The index variable '%s' cannot be made addressable", stmt.names[1])
+					return nil, false
+				}
 				ok_name := synth_name("__it_ok_", counter)
 				bind := synth_stmt(.Var_Decl, pos)
 				bind.loop_var = true
@@ -47268,6 +47294,17 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				block.body[0] = loop
 				return check_stmt(c, block)
 			}
+		}
+		if iter_is_cstring && (stmt.expr.kind != .Call || nret == 1) {
+			// The reference iterates only string/string16 as text: a
+			// cstring (or ^cstring, or a distinct cstring) operand is
+			// rejected ("Cannot iterate over 'x' of type 'cstring'").
+			coll_ty_cs := probe_ty_outer
+			if stmt.expr.kind == .Call && call_checked != nil {
+				coll_ty_cs = call_return_type_at(c, call_checked, 0)
+			}
+			diag.add(c.diags, stmt.expr.pos, "Cannot iterate over '%s' of type '%s'", expr_text(stmt.expr), type_name(&c.program.types, coll_ty_cs))
+			return nil, false
 		}
 		if iter_is_string && (stmt.expr.kind != .Call || nret == 1) && (stmt.iter_ref || stmt.iter_ref2) {
 			if stmt.iter_ref {
