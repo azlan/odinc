@@ -4624,7 +4624,8 @@ lower_new_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value:
 		return INVALID_VALUE, INVALID_VALUE
 	}
 	elem_type := types.elem_of(l.tt, e.type)
-	size := types.size_of(l.tt, elem_type)
+	real_size := types.size_of(l.tt, elem_type)
+	size := real_size
 	if size < 1 {
 		size = 1
 	}
@@ -4647,7 +4648,35 @@ lower_new_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value:
 		alloc_proc = load(&l.b, field_ptr(&l.b, alloc_ptr, info.proc_off, types.add_pointer(l.tt, info.proc_type)), info.proc_type)
 		alloc_data = load(&l.b, field_ptr(&l.b, alloc_ptr, info.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
 	}
-	buf := allocator_call_from(l, info, alloc_proc, alloc_data, 0, size_v, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
+	// mem_alloc_bytes answers a zero-byte (zero-sized type) or
+	// nil-procedure request with (nil, nil) without calling the
+	// allocator; `new` then returns a nil pointer.
+	buf: Value_ID
+	ret_types := []types.ID{info.ret_data_type, info.ret_err_type}
+	if real_size == 0 {
+		buf = alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
+		mem_zero(&l.b, buf, i64(multi_return_buffer_size(l.tt, ret_types)))
+	} else {
+		is_nil := icmp(&l.b, .Eq, types.BOOL, alloc_proc, const_int(&l.b, info.proc_type, 0))
+		zero_bb := create_block(&l.b)
+		call_bb := create_block(&l.b)
+		after_bb := create_block(&l.b)
+		cond_br(&l.b, is_nil, zero_bb, call_bb)
+		switch_block(&l.b, zero_bb)
+		l.terminated = false
+		zero_buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
+		mem_zero(&l.b, zero_buf, i64(multi_return_buffer_size(l.tt, ret_types)))
+		zero_end := l.b.current
+		br(&l.b, after_bb)
+		switch_block(&l.b, call_bb)
+		l.terminated = false
+		call_buf := allocator_call_from(l, info, alloc_proc, alloc_data, 0, size_v, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
+		call_end := l.b.current
+		br(&l.b, after_bb)
+		switch_block(&l.b, after_bb)
+		l.terminated = false
+		buf = phi(&l.b, types.add_pointer(l.tt, types.U8), []Value_ID{zero_buf, call_buf}, []Block_ID{zero_end, call_end})
+	}
 	if l.failed {
 		return INVALID_VALUE, INVALID_VALUE
 	}
@@ -4975,17 +5004,48 @@ lower_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value
 	}
 	align_v := const_int(&l.b, types.INT, u64(max(types.align_of(l.tt, elem_type), 1)))
 	var_buf: Value_ID
+	len_store := len_v
+	cap_store := cap_v
+	ret_types := []types.ID{info.ret_data_type, info.ret_err_type}
 	if alloc_elem_size == 0 {
 		// A zero-byte request never reaches the allocator: the result is a
 		// nil data pointer with no error.
-		ret_types := []types.ID{info.ret_data_type, info.ret_err_type}
 		var_buf = alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
 		mem_zero(&l.b, var_buf, i64(multi_return_buffer_size(l.tt, ret_types)))
 	} else {
-		var_buf = allocator_call_from(l, info, alloc_proc, alloc_data, 0, size, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
+		// mem_alloc_bytes answers a zero-byte (or nil-procedure) request
+		// with (nil, nil) without calling the allocator at all.
+		is_zero := icmp(&l.b, .Eq, types.BOOL, size, const_int(&l.b, types.INT, 0))
+		is_nil := icmp(&l.b, .Eq, types.BOOL, alloc_proc, const_int(&l.b, info.proc_type, 0))
+		skip := binary(&l.b, .Or, types.BOOL, is_zero, is_nil)
+		// A nil procedure with a nonzero byte count yields a nil data
+		// pointer the runtime treats like a failed allocation: the
+		// header keeps len/cap zero (the error stays nil).
+		nonzero := icmp(&l.b, .Ne, types.BOOL, size, const_int(&l.b, types.INT, 0))
+		clamp := binary(&l.b, .And, types.BOOL, is_nil, nonzero)
+		len_store = select_value(&l.b, types.INT, clamp, const_int(&l.b, types.INT, 0), len_v)
+		cap_store = select_value(&l.b, types.INT, clamp, const_int(&l.b, types.INT, 0), cap_v)
+		zero_bb := create_block(&l.b)
+		call_bb := create_block(&l.b)
+		after_bb := create_block(&l.b)
+		cond_br(&l.b, skip, zero_bb, call_bb)
+		switch_block(&l.b, zero_bb)
+		l.terminated = false
+		zero_buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
+		mem_zero(&l.b, zero_buf, i64(multi_return_buffer_size(l.tt, ret_types)))
+		zero_end := l.b.current
+		br(&l.b, after_bb)
+		switch_block(&l.b, call_bb)
+		l.terminated = false
+		call_buf := allocator_call_from(l, info, alloc_proc, alloc_data, 0, size, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
 		if l.failed {
 			return INVALID_VALUE, INVALID_VALUE
 		}
+		call_end := l.b.current
+		br(&l.b, after_bb)
+		switch_block(&l.b, after_bb)
+		l.terminated = false
+		var_buf = phi(&l.b, types.add_pointer(l.tt, types.U8), []Value_ID{zero_buf, call_buf}, []Block_ID{zero_end, call_end})
 	}
 	buf := var_buf
 	data := load(&l.b, field_ptr(&l.b, buf, info.ret_data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
@@ -5002,17 +5062,17 @@ lower_make_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (value
 		}
 		ok := icmp(&l.b, .Eq, types.BOOL, alloc_err, const_int(&l.b, err_t, 0))
 		store(&l.b, data_slot, select_value(&l.b, types.RAWPTR, ok, data, const_int(&l.b, types.RAWPTR, 0)))
-		store(&l.b, len_slot, select_value(&l.b, types.INT, ok, len_v, const_int(&l.b, types.INT, 0)))
+		store(&l.b, len_slot, select_value(&l.b, types.INT, ok, len_store, const_int(&l.b, types.INT, 0)))
 		if k == .Dynamic {
 			cap_slot := field_ptr(&l.b, hdr, 16, types.add_pointer(l.tt, types.INT))
-			store(&l.b, cap_slot, select_value(&l.b, types.INT, ok, cap_v, const_int(&l.b, types.INT, 0)))
+			store(&l.b, cap_slot, select_value(&l.b, types.INT, ok, cap_store, const_int(&l.b, types.INT, 0)))
 		}
 	} else {
 		store(&l.b, data_slot, data)
-		store(&l.b, len_slot, len_v)
+		store(&l.b, len_slot, len_store)
 		if k == .Dynamic {
 			cap_slot := field_ptr(&l.b, hdr, 16, types.add_pointer(l.tt, types.INT))
-			store(&l.b, cap_slot, cap_v)
+			store(&l.b, cap_slot, cap_store)
 		}
 	}
 	br(&l.b, done_bb)
@@ -5567,10 +5627,21 @@ lower_append_impl :: proc(l: ^Lowerer, e: ^checked.Expr, want_err: bool) -> (val
 	switch_block(&l.b, copy_bb)
 	l.terminated = false
 	lower_copy_bytes(l, newdata, data0, old_size)
+	// Free the old buffer only when there is one: a first grow from a
+	// nil buffer must not reach the allocator (mem_resize allocs).
+	free_bb := create_block(&l.b)
+	after_free_bb := create_block(&l.b)
+	has_old := icmp(&l.b, .Ne, types.BOOL, data0, const_int(&l.b, types.RAWPTR, 0))
+	cond_br(&l.b, has_old, free_bb, after_free_bb)
+	switch_block(&l.b, free_bb)
+	l.terminated = false
 	_ = allocator_call_from(l, info, use_proc, use_data, 1, const_int(&l.b, types.INT, 0), const_int(&l.b, types.INT, 0), data0, old_size)
 	if l.failed {
 		return INVALID_VALUE, INVALID_VALUE
 	}
+	br(&l.b, after_free_bb)
+	switch_block(&l.b, after_free_bb)
+	l.terminated = false
 	store(&l.b, field_ptr(&l.b, hdr, 0, data_ty), newdata)
 	store(&l.b, field_ptr(&l.b, hdr, 16, int_ty), newcap)
 	// A spread source may point into the buffer we just moved and freed
