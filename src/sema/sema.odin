@@ -25334,7 +25334,7 @@ same_proc_signature :: proc(tt: ^types.Table, a, b: types.ID) -> bool {
 	if len(ra) == 1 && ra[0] == types.VOID { ra = ra[:0] }
 	rb := pb.returns[:]
 	if len(rb) == 1 && rb[0] == types.VOID { rb = rb[:0] }
-	if pa.is_never != pb.is_never || pa.is_variadic != pb.is_variadic || len(pa.params) != len(pb.params) || len(ra) != len(rb) {
+	if pa.is_never != pb.is_never || pa.is_variadic != pb.is_variadic || pa.is_contextless != pb.is_contextless || len(pa.params) != len(pb.params) || len(ra) != len(rb) {
 		return false
 	}
 	pa_returns := ra
@@ -25372,7 +25372,7 @@ proc_assignable :: proc(tt: ^types.Table, src, dst: types.ID) -> bool {
 	if len(rs) == 1 && rs[0] == types.VOID { rs = rs[:0] }
 	rd := pd.returns[:]
 	if len(rd) == 1 && rd[0] == types.VOID { rd = rd[:0] }
-	if ps.is_never != pd.is_never || ps.is_variadic != pd.is_variadic || len(ps.params) != len(pd.params) || len(rs) != len(rd) {
+	if ps.is_never != pd.is_never || ps.is_variadic != pd.is_variadic || ps.is_contextless != pd.is_contextless || len(ps.params) != len(pd.params) || len(rs) != len(rd) {
 		return false
 	}
 	for v, i in rs {

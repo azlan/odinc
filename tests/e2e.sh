@@ -28905,6 +28905,26 @@ main :: proc() -> int {
 	return 0
 }'
 
+# Contextless and contextful procedure types are not interchangeable:
+# the calling conventions differ (docs/proc_diff.md).
+expect_reject proc_contextless_assign_contextful "cannot initialize" 'package main
+cf :: proc "contextless" (x: int) -> int { return x + 1 }
+main :: proc() -> int {
+	g: proc(int) -> int = cf
+	return g(1)
+}'
+
+expect_reject proc_contextful_arg_contextless "expected proc" 'package main
+apply :: proc(f: proc "contextless" (int) -> int) -> int { return f(1) }
+main :: proc() -> int {
+	return apply(proc(x: int) -> int { return x + 1 })
+}'
+
+expect_reject proc_contextless_return_contextful "cannot return" 'package main
+cf :: proc "contextless" (x: int) -> int { return x + 1 }
+mk :: proc() -> proc(int) -> int { return cf }
+main :: proc() -> int { return mk()(1) }'
+
 # An imported integer constant binds a `$` integer parameter.
 build_and_run imported_const_int_poly_param 0 'package main
 import x86 "core:simd/x86"
