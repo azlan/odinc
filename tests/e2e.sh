@@ -8290,6 +8290,177 @@ run :: proc() -> int {
 }
 main :: proc() -> int { return run() }'
 
+# A labeled branch cannot be used within a defer at all, and an unlabeled
+# branch in a defer may only target a loop/switch entered inside the defer
+# (labels differential sweep; the reference rejects all three forms).
+expect_reject break_in_defer_labeled "cannot be used within a 'defer'" 'package main
+main :: proc() {
+	L: for i in 0..<2 { defer { break L } }
+}'
+
+expect_reject continue_in_defer_labeled "cannot be used within a 'defer'" 'package main
+main :: proc() {
+	L: for i in 0..<2 { defer { continue L } }
+}'
+
+expect_reject break_in_defer_plain "only allowed inside a loop or switch" 'package main
+main :: proc() {
+	for i in 0..<2 { defer { break } }
+}'
+
+expect_reject break_in_nested_defer "only allowed inside a loop or switch" 'package main
+main :: proc() {
+	for i in 0..<2 { defer { for j in 0..<2 { defer { break } } } }
+}'
+
+# But a break targeting a loop declared inside the defer itself is legal.
+build_and_run break_in_defer_inner_loop 2 'package main
+main :: proc() -> int {
+	n := 0
+	for i in 0..<2 {
+		defer { for j in 0..<3 { if true { break } } }
+		n += 1
+	}
+	return n
+}
+main :: proc() -> int { return run() }'
+
+build_and_run_ssa break_in_defer_inner_loop_ssa 2 'package main
+main :: proc() -> int {
+	n := 0
+	for i in 0..<2 {
+		defer { for j in 0..<3 { if true { break } } }
+		n += 1
+	}
+	return n
+}
+main :: proc() -> int { return run() }'
+
+# `break OUT` runs the defers above OUT innermost-first (inner loop body
+# defer, then outer loop body defer) and leaves the defer registered
+# before the loop for its own scope exit. Digit trace: 2,4,5 (j0 body),
+# 3 (j0 scope exit), 4 (j1), break: 3,1, then 7 after the loop, 9 at the
+# block exit.
+build_and_run labeled_break_defers_order 245343179 'package main
+mark :: proc(p: ^int, k: int) { p^ = p^*10 + k }
+run :: proc() -> int {
+	n := 0
+	{
+		defer mark(&n, 9)
+		OUT: for i in 0..<3 {
+			defer mark(&n, 1)
+			mark(&n, 2)
+			for j in 0..<3 {
+				defer mark(&n, 3)
+				mark(&n, 4)
+				if j == 1 { break OUT }
+				mark(&n, 5)
+			}
+			mark(&n, 6)
+		}
+		mark(&n, 7)
+	}
+	return n
+}
+main :: proc() -> int { return run() }'
+
+build_and_run_ssa labeled_break_defers_order_ssa 245343179 'package main
+mark :: proc(p: ^int, k: int) { p^ = p^*10 + k }
+run :: proc() -> int {
+	n := 0
+	{
+		defer mark(&n, 9)
+		OUT: for i in 0..<3 {
+			defer mark(&n, 1)
+			mark(&n, 2)
+			for j in 0..<3 {
+				defer mark(&n, 3)
+				mark(&n, 4)
+				if j == 1 { break OUT }
+				mark(&n, 5)
+			}
+			mark(&n, 6)
+		}
+		mark(&n, 7)
+	}
+	return n
+}
+main :: proc() -> int { return run() }'
+
+# `break OUT` from a switch case inside a nested loop exits both loops:
+# i=0 finishes the inner loop (n=2 from j=0,2) and adds 10; i=1 breaks at
+# j=1 after j=0 added 1 more.
+build_and_run break_outer_from_switch 13 'package main
+run :: proc() -> int {
+	n := 0
+	OUT: for i in 0..<3 {
+		for j in 0..<3 {
+			switch j {
+			case 1: if i == 1 { break OUT }
+			case: n += 1
+			}
+		}
+		n += 10
+	}
+	return n
+}
+main :: proc() -> int { return run() }'
+
+build_and_run_ssa break_outer_from_switch_ssa 13 'package main
+run :: proc() -> int {
+	n := 0
+	OUT: for i in 0..<3 {
+		for j in 0..<3 {
+			switch j {
+			case 1: if i == 1 { break OUT }
+			case: n += 1
+			}
+		}
+		n += 10
+	}
+	return n
+}
+main :: proc() -> int { return run() }'
+
+# `continue OUT` from a switch case runs the inner and outer loop-body
+# defers exactly once per jump: 4 per full outer iteration (j=0 case
+# increment + j=1 continue path), 3 outer iterations = 12.
+build_and_run continue_outer_switch_defers 12 'package main
+add :: proc(p: ^int) { p^ += 1 }
+run :: proc() -> int {
+	n := 0
+	OUT: for i in 0..<3 {
+		defer add(&n)
+		for j in 0..<3 {
+			defer add(&n)
+			switch j {
+			case 1: continue OUT
+			case: n += 1
+			}
+		}
+	}
+	return n
+}
+main :: proc() -> int { return run() }'
+
+build_and_run_ssa continue_outer_switch_defers_ssa 12 'package main
+add :: proc(p: ^int) { p^ += 1 }
+run :: proc() -> int {
+	n := 0
+	OUT: for i in 0..<3 {
+		defer add(&n)
+		for j in 0..<3 {
+			defer add(&n)
+			switch j {
+			case 1: continue OUT
+			case: n += 1
+			}
+		}
+	}
+	return n
+}
+main :: proc() -> int { return run() }'
+
 # #branch_location is the location of the branch that runs the defer, not the
 # defer's own location: each return sees its own line.
 build_and_run branch_location_defer 0 'package main
