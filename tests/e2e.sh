@@ -31162,6 +31162,117 @@ main :: proc() -> int {
 	return 0
 }'
 
+# Procedure parameters are values, not storage: they cannot be assigned
+# to (whole, field, or array element, single or multi assignment) and
+# their address cannot be taken. Selections into memory they point at
+# (slice elements, pointer fields) stay legal, as do named results.
+expect_reject param_assign_rejected "which is a procedure parameter" 'package main
+f :: proc(p: []int) { p = p[0:3] }
+main :: proc() { f(nil) }'
+
+expect_reject param_field_assign_rejected "which is a procedure parameter" 'package main
+S :: struct { x: int }
+f :: proc(s: S) { s.x = 5 }
+main :: proc() { f({}) }'
+
+expect_reject param_index_assign_rejected "which is a procedure parameter" 'package main
+f :: proc(a: [3]int) { a[0] = 5 }
+main :: proc() { f({}) }'
+
+expect_reject param_compound_assign_rejected "which is a procedure parameter" 'package main
+f :: proc(x: int) { x += 1 }
+main :: proc() { f(1) }'
+
+expect_reject param_multi_assign_rejected "which is a procedure parameter" 'package main
+f :: proc(x: int) { y := 0; x, y = 1, 2; _ = y }
+main :: proc() { f(1) }'
+
+expect_reject param_address_rejected "which is a procedure parameter" 'package main
+f :: proc(x: int) { p := &x; _ = p }
+main :: proc() { f(1) }'
+
+expect_reject param_field_address_rejected "which is a procedure parameter" 'package main
+S :: struct { x: int }
+f :: proc(s: S) { p := &s.x; _ = p }
+main :: proc() { f({}) }'
+
+expect_reject param_by_ptr_assign_rejected "Cannot assign to" 'package main
+f :: proc(#by_ptr a: [3]int) { a[0] = 5 }
+main :: proc() { arr := [3]int{}; f(arr) }'
+
+# The address of a constant aggregate is rejected; a mutable global's is not.
+expect_reject addr_const_array_rejected "which is a constant" 'package main
+A :: [3]int{1, 2, 3}
+main :: proc() { p := &A; _ = p }'
+
+expect_reject addr_const_struct_rejected "which is a constant" 'package main
+S :: struct { x: int }
+A :: S{1}
+main :: proc() { p := &A; _ = p }'
+
+build_and_run param_through_memory_ok 0 'package main
+
+S :: struct { x: int }
+
+f :: proc(s: []int, p: ^S) -> int {
+	s[0] = 3
+	p.x = 4
+	r: int
+	_ = r
+	return s[0] + p.x
+}
+
+main :: proc() -> int {
+	buf := [1]int{}
+	st: S
+	if f(buf[:], &st) != 7 { return 1 }
+	return 0
+}'
+
+build_and_run named_result_mutable_ok 0 'package main
+
+f :: proc() -> (r: int) {
+	r = 5
+	p := &r
+	p^ = 6
+	return
+}
+
+main :: proc() -> int {
+	if f() != 6 { return 1 }
+	return 0
+}'
+
+# A '&' range element needs addressable collection storage: a parameter's
+# own array storage, a constant array and an array returned by value are
+# rejected, while slices/dynamic arrays (through their headers) are fine.
+expect_reject for_ref_param_array_rejected "cannot be made addressable" 'package main
+f :: proc(a: [3]int) { for &x in a { _ = x } }
+main :: proc() { f({}) }'
+
+expect_reject for_ref_const_array_rejected "cannot be made addressable" 'package main
+A :: [3]int{1, 2, 3}
+main :: proc() { for &x in A { _ = x } }'
+
+expect_reject for_ref_rvalue_array_rejected "cannot be made addressable" 'package main
+g :: proc() -> [3]int { return {1, 2, 3} }
+main :: proc() { for &x in g() { _ = x } }'
+
+build_and_run for_ref_through_headers_ok 0 'package main
+
+f :: proc(s: []int, d: [dynamic]int) -> int {
+	for &x in s { x += 10 }
+	for &y in d { y += 100 }
+	return s[0] + d[0]
+}
+
+main :: proc() -> int {
+	buf := [1]int{1}
+	d := [dynamic]int{2}
+	if f(buf[:], d) != 113 { return 1 }
+	return 0
+}'
+
 # --- package identity and reached paths --------------------------------------
 # (official tests/issues/test_paths_identity) Two import spellings of the same
 # directory - the real name and a symlink to it - are ONE package.

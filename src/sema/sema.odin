@@ -12565,6 +12565,11 @@ Checker :: struct {
 	// nothing yet). Read-only, shared by worker Checker copies.
 	iface_globals: map[string]types.Interface_Global,
 	iter_counter: int,
+	// Synthesized address-of nodes (the loop lowering's `&collection`
+	// snapshot) that the parameter/constant address checks must not
+	// diagnose: the destination is an internal temporary, and the
+	// user-visible element-addressability rule is enforced separately.
+	internal_addr: map[^ast.Expr]bool,
 	// Memo for the per-argument default fill's $Source_Code_Location probe:
 	// the scan is O(types) and the answer only changes when the table grows
 	// (ids are append-only, so a hit stays the first match).
@@ -32628,6 +32633,15 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 			diag.add(c.diags, e.pos, "Cannot take the pointer address of '%s'", imm_name)
 			return nil
 		}
+		internal_addr_of := c.internal_addr != nil && c.internal_addr[e]
+		if !internal_addr_of && const_place_root(c, operand, e.left) {
+			diag.add(c.diags, e.pos, "Cannot take the pointer address of '%s' which is a constant", expr_text(e.left))
+			return nil
+		}
+		if !internal_addr_of && param_place_root(c, operand) {
+			diag.add(c.diags, e.pos, "Cannot take the pointer address of '%s' which is a procedure parameter", expr_text(e.left))
+			return nil
+		}
 		operand_kind_ao := types.kind_of(&c.program.types, operand.type)
 		allow_zero_addr := operand.kind == .Nil_Literal && (operand_kind_ao == .Dynamic || operand_kind_ao == .Slice || operand_kind_ao == .String || operand_kind_ao == .Map || operand_kind_ao == .Union || operand_kind_ao == .Any)
 		allow_conv_addr := false
@@ -43815,6 +43829,264 @@ classify_map_assign :: proc(c: ^Checker, e: ^checked.Expr) -> Map_Assign_Kind {
 	return .None
 }
 
+// is_by_ptr_param_local reports whether e is a `#by_ptr` parameter local
+// (its checked type is a pointer, but its storage is still the
+// parameter's own copy).
+@(private)
+is_by_ptr_param_local :: proc(c: ^Checker, e: ^checked.Expr) -> bool {
+	if e == nil || e.kind != .Local {
+		return false
+	}
+	idx := e.local
+	return idx >= 0 && idx < c.procedure.param_count && idx < len(c.procedure.locals) && c.procedure.locals[idx].by_ptr
+}
+
+// param_place_root reports whether a checked place expression is rooted
+// at an ordinary procedure parameter (named results are locals past
+// param_count and stay mutable). The reference rejects both assigning
+// to and taking the address of such a place: `x = 1`, `s.f = 1` and
+// `a[0] = 1` on an array parameter, `&x`, `&a[0]`. Selections into
+// memory the parameter points at (slice/dynamic/map elements, fields
+// through a pointer) are not rooted at the parameter and stay legal,
+// except through a `#by_ptr` parameter, whose pointer is its own.
+@(private)
+param_place_root :: proc(c: ^Checker, e: ^checked.Expr) -> bool {
+	tt := &c.program.types
+	x := e
+	for x != nil {
+		#partial switch x.kind {
+		case .Local:
+			return x.local >= 0 && x.local < c.procedure.param_count
+		case .Field:
+			if x.left == nil {
+				return false
+			}
+			if is_by_ptr_param_local(c, x.left) {
+				x = x.left
+				continue
+			}
+			bk := types.kind_of(tt, x.left.type)
+			if bk == .Pointer || bk == .Soa_Pointer {
+				return false
+			}
+			if x.left.kind == .Index && index_base_is_map(tt, x.left) {
+				return false
+			}
+			x = x.left
+		case .Index:
+			if x.left == nil || index_base_is_map(tt, x) {
+				return false
+			}
+			if is_by_ptr_param_local(c, x.left) {
+				x = x.left
+				continue
+			}
+			#partial switch types.kind_of(tt, strip_distinct_id(tt, x.left.type)) {
+			case .Slice, .Multi_Pointer, .Pointer, .Soa_Pointer:
+				return false
+			case .Dynamic:
+				if !types.info_of(tt, strip_distinct_id(tt, x.left.type)).is_fixed_cap {
+					return false
+				}
+				x = x.left
+			case .Soa:
+				sk := types.info_of(tt, strip_distinct_id(tt, x.left.type)).soa_kind
+				if sk == 2 || sk == 3 {
+					return false
+				}
+				x = x.left
+			case .Array, .Simd, .Matrix, .String:
+				x = x.left
+			case:
+				return false
+			}
+		case .Swizzle:
+			if len(x.args) == 0 {
+				return false
+			}
+			x = x.args[0]
+		case .Conversion:
+			x = x.left
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+// const_place_root reports whether a checked place expression is rooted
+// at a compile-time constant (a `::` declaration): the reference
+// rejects `&A` and `&A.f` with "which is a constant". Address of a
+// literal (`&T{...}`) stays legal.
+@(private)
+const_place_root :: proc(c: ^Checker, e: ^checked.Expr, ast_e: ^ast.Expr) -> bool {
+	tt := &c.program.types
+	x := e
+	for x != nil {
+		#partial switch x.kind {
+		case .Global:
+			if x.global >= 0 && x.global < len(c.program.globals) && c.program.globals[x.global].is_const {
+				return true
+			}
+			x = nil
+		case .Field:
+			if x.left == nil {
+				x = nil
+				continue
+			}
+			bk := types.kind_of(tt, x.left.type)
+			if bk == .Pointer || bk == .Soa_Pointer {
+				x = nil
+				continue
+			}
+			x = x.left
+		case .Index:
+			if x.left == nil {
+				x = nil
+				continue
+			}
+			#partial switch types.kind_of(tt, strip_distinct_id(tt, x.left.type)) {
+			case .Slice, .Multi_Pointer, .Pointer, .Soa_Pointer:
+				x = nil
+			case .Dynamic:
+				if !types.info_of(tt, strip_distinct_id(tt, x.left.type)).is_fixed_cap {
+					x = nil
+				} else {
+					x = x.left
+				}
+			case .Soa:
+				sk := types.info_of(tt, strip_distinct_id(tt, x.left.type)).soa_kind
+				if sk == 2 || sk == 3 {
+					x = nil
+				} else {
+					x = x.left
+				}
+			case .Array, .Simd, .Matrix, .String:
+				x = x.left
+			case:
+				x = nil
+			}
+		case .Swizzle:
+			x = x.args[0] if len(x.args) > 0 else nil
+		case .Conversion:
+			x = x.left
+		case:
+			x = nil
+		}
+	}
+	// A constant declaration used as the place base may already have
+	// been folded to a literal on the checked side; resolve the AST
+	// base identifier instead (a shadowing local is not a constant).
+	y := ast_e
+	for y != nil {
+		#partial switch y.kind {
+		case .Field, .Index, .Slice_Expr, .Deref:
+			y = y.left
+		case .Ident:
+			if c.const_env == nil {
+				return false
+			}
+			if scopes_lookup(&c.scopes, y.name) >= 0 {
+				return find_nested_override(c.const_env, y.name) != nil
+			}
+			return find_const(c.const_env, y.name) >= 0 || find_nested_override(c.const_env, y.name) != nil
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+// for_ref_collection_ok reports whether a `for &v in coll` element can
+// be made a reference: the collection's elements must live in
+// addressable storage (a variable, a dereference, or memory reached
+// through a slice/dynamic/map/#soa header), not in a parameter's own
+// storage, a constant, or a temporary array value.
+@(private)
+for_ref_collection_ok :: proc(c: ^Checker, e: ^checked.Expr) -> bool {
+	tt := &c.program.types
+	through_memory :: proc(tt2: ^types.Table, id: types.ID) -> bool {
+		k := types.kind_of(tt2, strip_distinct_id(tt2, id))
+		#partial switch k {
+		case .Slice, .Multi_Pointer, .Map:
+			return true
+		case .Dynamic:
+			return !types.info_of(tt2, strip_distinct_id(tt2, id)).is_fixed_cap
+		case .Soa:
+			sk := types.info_of(tt2, strip_distinct_id(tt2, id)).soa_kind
+			return sk == 2 || sk == 3
+		}
+		return false
+	}
+	x := e
+	for x != nil {
+		#partial switch x.kind {
+		case .Local:
+			idx := x.local
+			if idx < 0 || idx >= len(c.procedure.locals) {
+				return false
+			}
+			loc := c.procedure.locals[idx]
+			if loc.by_ptr {
+				return false
+			}
+			#partial switch types.kind_of(tt, strip_distinct_id(tt, loc.type)) {
+			case .Pointer, .Multi_Pointer:
+				// Iterating a pointer (to an array or a header) reaches
+				// storage it points at.
+				return true
+			}
+			if idx < c.procedure.param_count || (loc.immutable && !loc.is_ref && !loc.is_soa_for_ref) {
+				return through_memory(tt, loc.type)
+			}
+			return true
+		case .Global:
+			if x.global >= 0 && x.global < len(c.program.globals) && c.program.globals[x.global].is_const {
+				return through_memory(tt, x.type)
+			}
+			return true
+		case .Deref:
+			return true
+		case .Field:
+			if x.left == nil {
+				return false
+			}
+			if through_memory(tt, x.type) {
+				return true
+			}
+			if is_by_ptr_param_local(c, x.left) {
+				x = x.left
+				continue
+			}
+			bk := types.kind_of(tt, x.left.type)
+			if bk == .Pointer || bk == .Soa_Pointer {
+				return true
+			}
+			if x.left.kind == .Index && index_base_is_map(tt, x.left) {
+				return false
+			}
+			x = x.left
+		case .Index:
+			if x.left == nil || index_base_is_map(tt, x) {
+				return false
+			}
+			if is_by_ptr_param_local(c, x.left) {
+				x = x.left
+				continue
+			}
+			if through_memory(tt, x.left.type) || types.kind_of(tt, strip_distinct_id(tt, x.left.type)) == .Pointer || types.kind_of(tt, strip_distinct_id(tt, x.left.type)) == .Multi_Pointer {
+				return true
+			}
+			x = x.left
+		case .Conversion:
+			x = x.left
+		case:
+			return through_memory(tt, x.type) || types.kind_of(tt, strip_distinct_id(tt, x.type)) == .Pointer
+		}
+	}
+	return false
+}
+
 // immutable_root reports the loop-variable local an expression assigns to or
 // takes the address of. Field selects walk to their base (loop variables are
 // immutable entities), but indexing, dereferencing, a field through a pointer,
@@ -44625,6 +44897,10 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 						diag.add(c.diags, a.pos, "Cannot assign to '%s'", imm_name)
 						return nil, false
 					}
+					if param_place_root(c, lhs) {
+						diag.add(c.diags, a.pos, "Cannot assign to '%s' which is a procedure parameter", expr_text(a))
+						return nil, false
+					}
 				}
 				#partial switch classify_map_assign(c, lhs) {
 				case .Map_Value:
@@ -44722,6 +44998,10 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 		if !stmt.internal_assign {
 			if imm_name, imm := immutable_root(c, lhs); imm {
 				diag.add(c.diags, stmt.lhs.pos, "Cannot assign to '%s'", imm_name)
+				return nil, false
+			}
+			if param_place_root(c, lhs) {
+				diag.add(c.diags, stmt.lhs.pos, "Cannot assign to '%s' which is a procedure parameter", expr_text(stmt.lhs))
 				return nil, false
 			}
 		}
@@ -46416,6 +46696,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			iter_decl := synth_stmt(.Var_Decl, pos)
 			iter_decl.name = iter_name
 			iter_decl.name_pos = pos
+			iter_addr_node: ^ast.Expr
 			coll_temp_name := ""
 			// A column of an #soa slice/dynamic array is itself a slice value,
 			// not a place: bind it by value and index the bound slice.
@@ -46460,6 +46741,30 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 					return nil, false
 				}
 				iter_by_addr = false
+			}
+			if stmt.iter_ref && probe_checked != nil && !for_ref_collection_ok(c, probe_checked) {
+				diag.add(c.diags, stmt.name_positions[0], "The element variable '%s' cannot be made addressable", stmt.names[0])
+				return nil, false
+			}
+			if stmt.iter_ref && probe_checked == nil && stmt.expr.kind == .Call && !iter_is_string {
+				// A call-result collection has no checked place to walk:
+				// its elements are addressable only through a
+				// slice/dynamic/map/#soa header (or a pointer to one).
+				ct_fr := coll_t
+				for types.kind_of(&c.program.types, ct_fr) == .Pointer {
+					ct_fr = types.elem_of(&c.program.types, ct_fr)
+				}
+				ct_fr = strip_distinct_id(&c.program.types, ct_fr)
+				ck_fr := types.kind_of(&c.program.types, ct_fr)
+				fr_ok := ck_fr == .Slice || ck_fr == .Map || (ck_fr == .Dynamic && !types.info_of(&c.program.types, ct_fr).is_fixed_cap)
+				if ck_fr == .Soa {
+					sk_fr := types.info_of(&c.program.types, ct_fr).soa_kind
+					fr_ok = sk_fr == 2 || sk_fr == 3
+				}
+				if !fr_ok {
+					diag.add(c.diags, stmt.name_positions[0], "The element variable '%s' cannot be made addressable", stmt.names[0])
+					return nil, false
+				}
 			}
 			// A '&' loop over a multi-leaf #soa field has no address to take:
 			// keep the collection as a value for its length and address each
@@ -46526,6 +46831,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 					addr_decl.left = hidden_ident
 				}
 				iter_decl.expr = addr_decl
+				iter_addr_node = addr_decl
 			} else {
 				iter_decl.expr = stmt.expr
 			}
@@ -46865,6 +47171,12 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				block.body = make([]^ast.Stmt, 2)
 				block.body[0] = iter_decl
 				block.body[1] = loop
+			}
+			if iter_addr_node != nil {
+				if c.internal_addr == nil {
+					c.internal_addr = make(map[^ast.Expr]bool, 8)
+				}
+				c.internal_addr[iter_addr_node] = true
 			}
 			return check_stmt(c, block)
 		}
