@@ -6640,27 +6640,29 @@ main :: proc() -> int {
 	x: i128 = 9223372036854775807
 	if sync.atomic_add(&x, 1) != 9223372036854775807 { return 1 }
 	if x != 9223372036854775808 { return 2 }
-	if sync.atomic_and(&x, 255) != 9223372036854775808 { return 3 }
-	if x != 253 { return 4 }
-	if sync.atomic_exchange(&x, -1) != 253 { return 5 }
-	if x != -1 { return 6 }
+	if sync.atomic_sub(&x, 3) != 9223372036854775808 { return 3 }
+	if x != 9223372036854775805 { return 4 }
+	if sync.atomic_and(&x, 255) != 9223372036854775805 { return 5 }
+	if x != 253 { return 6 }
+	if sync.atomic_exchange(&x, -1) != 253 { return 7 }
+	if x != -1 { return 8 }
 	l, ok := sync.atomic_compare_exchange_strong(&x, -1, 170141183460469231731687303715884105727)
-	if !ok || l != -1 { return 7 }
-	if x != 170141183460469231731687303715884105727 { return 8 }
+	if !ok || l != -1 { return 9 }
+	if x != 170141183460469231731687303715884105727 { return 10 }
 	l2, ok2 := sync.atomic_compare_exchange_strong(&x, -1, 5)
-	if ok2 || l2 != 170141183460469231731687303715884105727 { return 9 }
+	if ok2 || l2 != 170141183460469231731687303715884105727 { return 11 }
 	u: u128 = 340282366920938463463374607431768211455
-	if sync.atomic_add(&u, 1) != 340282366920938463463374607431768211455 { return 10 }
-	if u != 0 { return 11 }
+	if sync.atomic_add(&u, 1) != 340282366920938463463374607431768211455 { return 12 }
+	if u != 0 { return 13 }
 	sync.atomic_store(&x, -5)
-	if sync.atomic_load(&x) != -5 { return 12 }
-	if sync.atomic_sub(&x, 170141183460469231731687303715884105727) != -5 { return 13 }
+	if sync.atomic_load(&x) != -5 { return 14 }
+	if sync.atomic_sub(&x, 170141183460469231731687303715884105727) != -5 { return 15 }
 	// Negated wide literal operands: the exact 128-bit pair must be staged
 	// (x currently holds the wrapped sub result above).
-	if sync.atomic_exchange(&x, -170141183460469231731687303715884105727) != 170141183460469231731687303715884105724 { return 14 }
+	if sync.atomic_exchange(&x, -170141183460469231731687303715884105727) != 170141183460469231731687303715884105724 { return 16 }
 	l3, ok3 := sync.atomic_compare_exchange_strong(&x, -170141183460469231731687303715884105727, 7)
-	if !ok3 || l3 != -170141183460469231731687303715884105727 { return 15 }
-	if x != 7 { return 16 }
+	if !ok3 || l3 != -170141183460469231731687303715884105727 { return 17 }
+	if x != 7 { return 18 }
 	return 42
 }'
 build_and_run_ssa atomic_i128_guard 42 'package main
@@ -6669,27 +6671,29 @@ main :: proc() -> int {
 	x: i128 = 9223372036854775807
 	if sync.atomic_add(&x, 1) != 9223372036854775807 { return 1 }
 	if x != 9223372036854775808 { return 2 }
-	if sync.atomic_and(&x, 255) != 9223372036854775808 { return 3 }
-	if x != 253 { return 4 }
-	if sync.atomic_exchange(&x, -1) != 253 { return 5 }
-	if x != -1 { return 6 }
+	if sync.atomic_sub(&x, 3) != 9223372036854775808 { return 3 }
+	if x != 9223372036854775805 { return 4 }
+	if sync.atomic_and(&x, 255) != 9223372036854775805 { return 5 }
+	if x != 253 { return 6 }
+	if sync.atomic_exchange(&x, -1) != 253 { return 7 }
+	if x != -1 { return 8 }
 	l, ok := sync.atomic_compare_exchange_strong(&x, -1, 170141183460469231731687303715884105727)
-	if !ok || l != -1 { return 7 }
-	if x != 170141183460469231731687303715884105727 { return 8 }
+	if !ok || l != -1 { return 9 }
+	if x != 170141183460469231731687303715884105727 { return 10 }
 	l2, ok2 := sync.atomic_compare_exchange_strong(&x, -1, 5)
-	if ok2 || l2 != 170141183460469231731687303715884105727 { return 9 }
+	if ok2 || l2 != 170141183460469231731687303715884105727 { return 11 }
 	u: u128 = 340282366920938463463374607431768211455
-	if sync.atomic_add(&u, 1) != 340282366920938463463374607431768211455 { return 10 }
-	if u != 0 { return 11 }
+	if sync.atomic_add(&u, 1) != 340282366920938463463374607431768211455 { return 12 }
+	if u != 0 { return 13 }
 	sync.atomic_store(&x, -5)
-	if sync.atomic_load(&x) != -5 { return 12 }
-	if sync.atomic_sub(&x, 170141183460469231731687303715884105727) != -5 { return 13 }
+	if sync.atomic_load(&x) != -5 { return 14 }
+	if sync.atomic_sub(&x, 170141183460469231731687303715884105727) != -5 { return 15 }
 	// Negated wide literal operands: the exact 128-bit pair must be staged
 	// (x currently holds the wrapped sub result above).
-	if sync.atomic_exchange(&x, -170141183460469231731687303715884105727) != 170141183460469231731687303715884105724 { return 14 }
+	if sync.atomic_exchange(&x, -170141183460469231731687303715884105727) != 170141183460469231731687303715884105724 { return 16 }
 	l3, ok3 := sync.atomic_compare_exchange_strong(&x, -170141183460469231731687303715884105727, 7)
-	if !ok3 || l3 != -170141183460469231731687303715884105727 { return 15 }
-	if x != 7 { return 16 }
+	if !ok3 || l3 != -170141183460469231731687303715884105727 { return 17 }
+	if x != 7 { return 18 }
 	return 42
 }'
 

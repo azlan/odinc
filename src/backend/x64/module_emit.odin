@@ -21740,6 +21740,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				} else {
 					movzx_r64_m8(e, .RAX, .RCX, 0)
 				}
+				// Sub-64-bit loads zero-extend; canonicalize RAX like every
+				// other integer result (no-op for 64-bit and float kinds).
+				emit_normalize_rax(e, elem_kind_at)
 				if is_float_at {
 					emit_atomic_float_result(e, elem_kind_at)
 				}
@@ -21774,6 +21777,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					pop_reg(p, .RDX)
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 					emit_lock_cmpxchg_mem_rcx(e, .RDX, asz_at)
+					emit_normalize_rax(e, elem_kind_at)
 					if is_float_at {
 						emit_atomic_float_result(e, elem_kind_at)
 					}
@@ -21789,6 +21793,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					}
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 					emit_lock_xchg_mem_rcx(e, .RAX, asz_at)
+					emit_normalize_rax(e, elem_kind_at)
 					if is_float_at {
 						emit_atomic_float_result(e, elem_kind_at)
 					}
@@ -21825,6 +21830,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 						emit_lock_cmpxchg_mem_rcx(e, .RDX, asz_at)
 						emit_jcc(p, .NE, loop_at)
 					}
+					emit_normalize_rax(e, elem_kind_at)
 					if is_float_at {
 						emit_atomic_float_result(e, elem_kind_at)
 					}
@@ -24078,6 +24084,7 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 			pop_reg(p, .RDX)
 			mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at2))
 			emit_lock_cmpxchg_mem_rcx(e, .RDX, types.size_of(tt, types.elem_of(tt, call.left.type)))
+			emit_normalize_rax(e, elem_kind_at2)
 			if is_float_at2 {
 				emit_atomic_float_result(e, elem_kind_at2)
 			}
