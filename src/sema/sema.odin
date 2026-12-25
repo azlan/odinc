@@ -1465,6 +1465,11 @@ Const_Env :: struct {
 	// ones a constant evaluation read while they were still pending.
 	global_init_done:    []bool,
 	pending_global_reads: [dynamic]int,
+	// During the global-initializer pass: also record reads of globals
+	// that are already initialized, so the pass can tell initializers
+	// that load a variable (which the reference evaluates at startup in
+	// dependency order) from pure compile-time constants.
+	record_all_global_reads: bool,
 	// Indexes over ast_file.procs, rebuilt when the file changes.
 	ast_proc_by_name:          map[string]int,
 	ast_proc_by_base_nonpoly:  map[string]int,
@@ -6875,6 +6880,11 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 						diag.add(env.diags, e.pos, "'#run' cannot access global '%s' at compile time", e.name)
 						return {}, false
 					}
+					if env.record_all_global_reads && env.program != nil && env.global_init_done != nil {
+						if gi_c := find_global(env.program, e.name); gi_c >= 0 && gi_c < len(env.global_init_done) {
+							append(&env.pending_global_reads, gi_c)
+						}
+					}
 					return gv, true
 				}
 			}
@@ -6885,7 +6895,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 						return {}, false
 					}
 					g := &env.program.globals[gi]
-					if env.global_init_done != nil && gi < len(env.global_init_done) && !env.global_init_done[gi] {
+					if env.global_init_done != nil && gi < len(env.global_init_done) && (!env.global_init_done[gi] || env.record_all_global_reads) {
 						append(&env.pending_global_reads, gi)
 					}
 					gk := types.kind_of(env.tt, g.type)
@@ -6902,7 +6912,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 						if pv_target >= 0 {
 							return Const_Value{type = g.type, int_value = u64(pv_target)}, true
 						}
-						if env.global_init_done != nil && gi < len(env.global_init_done) && !env.global_init_done[gi] {
+						if env.global_init_done != nil && gi < len(env.global_init_done) && (!env.global_init_done[gi] || env.record_all_global_reads) {
 							append(&env.pending_global_reads, gi)
 						}
 					}
@@ -8234,7 +8244,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 							e2.name = apd_pg.name
 							return const_eval_expr(env, &e2, false)
 						}
-					} else if env.global_init_done != nil && gi_pg < len(env.global_init_done) && !env.global_init_done[gi_pg] {
+					} else if env.global_init_done != nil && gi_pg < len(env.global_init_done) && (!env.global_init_done[gi_pg] || env.record_all_global_reads) {
 						append(&env.pending_global_reads, gi_pg)
 					}
 				}
@@ -10377,7 +10387,7 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 					}
 					continue
 				}
-				if env.global_init_done != nil && gi_dr < len(env.global_init_done) && !env.global_init_done[gi_dr] {
+				if env.global_init_done != nil && gi_dr < len(env.global_init_done) && (!env.global_init_done[gi_dr] || env.record_all_global_reads) {
 					append(&env.pending_global_reads, gi_dr)
 				}
 			}
@@ -25639,6 +25649,95 @@ checked_expr_reads_pending :: proc(e: ^checked.Expr, done: []bool, self: int, in
 		if checked_expr_reads_pending(a, done, self, false) { return true }
 	}
 	return false
+}
+
+// global_init_read_scan classifies the global reads recorded in
+// pending[lo:] during one initializer evaluation:
+//   tainted:   a read global (other than self) is not initialized yet;
+//   dep_dyn:   such a pending global is runtime-initialized, so this
+//              initializer must run at startup too;
+//   any_var:   any read of a variable global (initialized or not), which
+//              the reference loads at startup in dependency order rather
+//              than freezing the compile-time snapshot.
+@(private)
+global_init_read_scan :: proc(program: ^checked.Program, done: []bool, self: int, pending: []int, lo: int) -> (tainted: bool, dep_dyn: bool, any_var: bool, self_read: bool) {
+	for pti in lo ..< len(pending) {
+		gti := pending[pti]
+		if gti == self {
+			self_read = true
+			continue
+		}
+		if gti < 0 || gti >= len(done) || gti >= len(program.globals) {
+			continue
+		}
+		if !done[gti] {
+			tainted = true
+			if program.dyn_globals != nil && program.dyn_globals[gti] {
+				dep_dyn = true
+			}
+		}
+		if !program.globals[gti].is_const {
+			any_var = true
+		}
+	}
+	return
+}
+
+// truncate_global_inits drops init descriptors appended from saved_len
+// on, freeing their owned bytes (a folded initializer being converted
+// to a runtime one or retried).
+@(private)
+truncate_global_inits :: proc(program: ^checked.Program, gi: int, saved_len: int) {
+	if gi < 0 || gi >= len(program.globals) {
+		return
+	}
+	inits := &program.globals[gi].inits
+	for it in inits[saved_len:] {
+		if it.bytes != nil {
+			delete(it.bytes)
+		}
+	}
+	resize(inits, saved_len)
+}
+
+// make_any_dyn_backing prepares a runtime-initialized `any` global: the
+// header keeps a static Pointer descriptor to a fresh backing global,
+// and the synthetic init procedure assigns the initializer expression
+// to the backing global directly (boxing a temporary in the init frame
+// would leave the header pointing at dead stack storage).
+@(private)
+make_any_dyn_backing :: proc(program: ^checked.Program, gi: int, val_tid: types.ID, pos: int) -> int {
+	backing_gi := len(program.globals)
+	append_fast(&program.globals, checked.Global{
+		name = fmt.aprintf("__any_data_%d", backing_gi),
+		type = val_tid,
+		zero_initialized = true,
+		pos = pos,
+	})
+	g := &program.globals[gi]
+	g.aggregate_bytes = make([]u8, types.size_of(&program.types, g.type))
+	if len(g.aggregate_bytes) >= 16 {
+		write_le_int(g.aggregate_bytes, 8, 8, u64(val_tid))
+	}
+	append_fast(&g.inits, checked.Global_Init{
+		kind = .Pointer,
+		offset = 0,
+		target = backing_gi,
+		target_offset = 0,
+	})
+	return backing_gi
+}
+
+// cleanup_any_inits frees a folded `any` backing value and its init
+// descriptors (the global is converted to a runtime initializer or
+// retried instead).
+@(private)
+cleanup_any_inits :: proc(inits: ^[dynamic]checked.Global_Init, buf: []u8) {
+	for &it in inits {
+		if it.bytes != nil { delete(it.bytes) }
+	}
+	delete(inits^)
+	delete(buf)
 }
 
 @(private)
@@ -50013,6 +50112,52 @@ expr_has_proc_call :: proc(e: ^ast.Expr, program: ^checked.Program) -> bool {
 	return false
 }
 
+// expr_addresses_global reports whether the expression takes the address
+// of a global variable anywhere inside it (`&g`, `&a[i]`, `&s.x`, also as
+// an aggregate element). The reference does not count that as a constant
+// initialization, so an @(rodata) global using it is rejected there.
+@(private)
+expr_addresses_global :: proc(e: ^ast.Expr, program: ^checked.Program) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Address_Of && expr_references_global(e.left, program) {
+		return true
+	}
+	if expr_addresses_global(e.left, program) { return true }
+	if expr_addresses_global(e.right, program) { return true }
+	if expr_addresses_global(e.low, program) { return true }
+	if expr_addresses_global(e.high, program) { return true }
+	for a in e.args {
+		if expr_addresses_global(a, program) { return true }
+	}
+	for a in e.key_exprs {
+		if expr_addresses_global(a, program) { return true }
+	}
+	return false
+}
+
+@(private)
+expr_references_global :: proc(e: ^ast.Expr, program: ^checked.Program) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Ident && e.name != "" && find_global(program, e.name) >= 0 {
+		return true
+	}
+	if expr_references_global(e.left, program) { return true }
+	if expr_references_global(e.right, program) { return true }
+	if expr_references_global(e.low, program) { return true }
+	if expr_references_global(e.high, program) { return true }
+	for a in e.args {
+		if expr_references_global(a, program) { return true }
+	}
+	for a in e.key_exprs {
+		if expr_references_global(a, program) { return true }
+	}
+	return false
+}
+
 make_stub_proc :: proc(program2: ^checked.Program, tt2: ^types.Table, name: string, param_types: []types.ID, return_types: []types.ID, variadic_index: int, variadic_elem: types.ID) {
 	cp := checked.Procedure{name = name, has_context = false, context_local = -1, variadic_index = variadic_index, variadic_elem = variadic_elem, is_variadic = variadic_index >= 0}
 	param_names := [4]string{"a", "b", "c", "d"}
@@ -55825,6 +55970,7 @@ types.add_alias(&program.types, cd.name, tid)
 	global_init_done := make([]bool, len(file.globals))
 	defer delete(global_init_done)
 	const_env.global_init_done = global_init_done
+	const_env.record_all_global_reads = true
 	global_retry: [dynamic]int
 	defer delete(global_retry)
 	global_retry_set: map[int]bool
@@ -55909,7 +56055,13 @@ types.add_alias(&program.types, cd.name, tid)
 				} else {
 					// Dynamic global initializer (e.g. `args := get_args()`): run
 					// a synthetic initialization procedure at startup before main.
-					append_fast(&dyn_global_indices, i)
+					dyn_target_dn := i
+					if types.kind_of(&program.types, program.globals[i].type) == .Any {
+						if val_tid_dn, val_ok_dn := infer_global_type(&const_env, gd.expr); val_ok_dn && val_tid_dn != types.INVALID && val_tid_dn != types.VOID {
+							dyn_target_dn = make_any_dyn_backing(&program, i, val_tid_dn, gd.pos)
+						}
+					}
+					append_fast(&dyn_global_indices, dyn_target_dn)
 					append_fast(&dyn_global_exprs, gd.expr)
 				global_init_done[i] = false
 					if program.dyn_globals == nil {
@@ -55932,13 +56084,72 @@ types.add_alias(&program.types, cd.name, tid)
 				buf_sl := make([]u8, types.size_of(&program.types, arr_sl_t))
 				lit_inits := make([dynamic]checked.Global_Init, 0, 4)
 				nd_slice_g := len(diags.items)
-				if !const_eval_aggregate_into(&const_env, gd.expr, arr_sl_t, buf_sl, 0, &lit_inits) {
+				pd_slice_g := len(const_env.pending_global_reads)
+				sl_ok := const_eval_aggregate_into(&const_env, gd.expr, arr_sl_t, buf_sl, 0, &lit_inits)
+				tainted_sl, dep_dyn_sl, any_var_sl, self_read_sl := global_init_read_scan(&program, global_init_done, i, const_env.pending_global_reads[:], pd_slice_g)
+				resize(&const_env.pending_global_reads, pd_slice_g)
+				is_const_sl := program.globals[i].is_const
+				if !sl_ok {
+					if (dep_dyn_sl && !is_const_sl) || (!is_const_sl && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program)) {
+						resize(&diags.items, nd_slice_g)
+						cleanup_any_inits(&lit_inits, buf_sl)
+						append_fast(&dyn_global_indices, i)
+						append_fast(&dyn_global_exprs, gd.expr)
+						global_init_done[i] = false
+						if program.dyn_globals == nil {
+							program.dyn_globals = make(map[int]bool)
+						}
+						program.dyn_globals[i] = true
+						program.globals[i].zero_initialized = true
+						continue
+					}
+					if tainted_sl && !dep_dyn_sl {
+						resize(&diags.items, nd_slice_g)
+						cleanup_any_inits(&lit_inits, buf_sl)
+						global_init_done[i] = false
+						append(&global_retry, i)
+						continue
+					}
 					if len(diags.items) == nd_slice_g {
 						diag.add(diags, gd.pos, "global '%s' initialization is not a compile-time constant", gd.name)
 					}
 					delete(buf_sl)
 					delete(lit_inits)
 					global_valid = false
+					continue
+				}
+				if self_read_sl {
+					resize(&diags.items, nd_slice_g)
+					cleanup_any_inits(&lit_inits, buf_sl)
+					diag.add(diags, gd.pos, "Cyclic initialization of '%s'", gd.name)
+					global_valid = false
+					continue
+				}
+				if is_const_sl && (dep_dyn_sl || any_var_sl) {
+					resize(&diags.items, nd_slice_g)
+					cleanup_any_inits(&lit_inits, buf_sl)
+					diag.add(diags, gd.pos, "global '%s' initialization is not a compile-time constant", gd.name)
+					global_valid = false
+					continue
+				}
+				if (tainted_sl && dep_dyn_sl) || any_var_sl {
+					resize(&diags.items, nd_slice_g)
+					cleanup_any_inits(&lit_inits, buf_sl)
+					append_fast(&dyn_global_indices, i)
+					append_fast(&dyn_global_exprs, gd.expr)
+					global_init_done[i] = false
+					if program.dyn_globals == nil {
+						program.dyn_globals = make(map[int]bool)
+					}
+					program.dyn_globals[i] = true
+					program.globals[i].zero_initialized = true
+					continue
+				}
+				if tainted_sl {
+					resize(&diags.items, nd_slice_g)
+					cleanup_any_inits(&lit_inits, buf_sl)
+					global_init_done[i] = false
+					append(&global_retry, i)
 					continue
 				}
 				backing_gi_sl := len(program.globals)
@@ -55990,20 +56201,36 @@ types.add_alias(&program.types, cd.name, tid)
 			size := types.size_of(&program.types, g.type)
 			buf := make([]u8, size)
 			nd_agg := len(diags.items)
-			if !eval_aggregate_into_global(&const_env, gd.expr, g.type, buf, 0, &program, i) {
-				if expr_refs_generic_template(gd.expr, templates[:]) {
+			inits_saved_agg := len(program.globals[i].inits)
+			pd_agg := len(const_env.pending_global_reads)
+			agg_ok := eval_aggregate_into_global(&const_env, gd.expr, g.type, buf, 0, &program, i)
+			tainted_agg, dep_dyn_agg, any_var_agg, self_read_agg := global_init_read_scan(&program, global_init_done, i, const_env.pending_global_reads[:], pd_agg)
+			resize(&const_env.pending_global_reads, pd_agg)
+			is_const_agg := program.globals[i].is_const
+			if !agg_ok {
+				if expr_refs_generic_template(gd.expr, templates[:]) || (dep_dyn_agg && !is_const_agg) || (!is_const_agg && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program)) {
 					// A generic procedure value can only be specialized by
-					// the checker: initialize this global at startup instead.
+					// the checker, an element calls a contextless procedure
+					// (e.g. `[3]int{probe("a", 1), ...}`), or an element
+					// reads a runtime-initialized global: initialize this
+					// global at startup instead.
 					resize(&diags.items, nd_agg)
 					delete(buf)
 					append_fast(&dyn_global_indices, i)
 					append_fast(&dyn_global_exprs, gd.expr)
-				global_init_done[i] = false
+					global_init_done[i] = false
 					if program.dyn_globals == nil {
 						program.dyn_globals = make(map[int]bool)
 					}
 					program.dyn_globals[i] = true
-					g.zero_initialized = true
+					program.globals[i].zero_initialized = true
+					continue
+				}
+				if tainted_agg && !dep_dyn_agg {
+					resize(&diags.items, nd_agg)
+					delete(buf)
+					global_init_done[i] = false
+					append(&global_retry, i)
 					continue
 				}
 				if len(diags.items) == nd_agg {
@@ -56015,6 +56242,44 @@ types.add_alias(&program.types, cd.name, tid)
 				}
 				delete(buf)
 				global_valid = false
+				continue
+			}
+			if self_read_agg {
+				resize(&diags.items, nd_agg)
+				truncate_global_inits(&program, i, inits_saved_agg)
+				delete(buf)
+				diag.add(diags, gd.pos, "Cyclic initialization of '%s'", gd.name)
+				global_valid = false
+				continue
+			}
+			if is_const_agg && (dep_dyn_agg || any_var_agg) {
+				resize(&diags.items, nd_agg)
+				truncate_global_inits(&program, i, inits_saved_agg)
+				delete(buf)
+				diag.add(diags, gd.pos, "global '%s' initialization is not a compile-time constant", gd.name)
+				global_valid = false
+				continue
+			}
+			if (tainted_agg && dep_dyn_agg) || any_var_agg {
+				resize(&diags.items, nd_agg)
+				truncate_global_inits(&program, i, inits_saved_agg)
+				delete(buf)
+				append_fast(&dyn_global_indices, i)
+				append_fast(&dyn_global_exprs, gd.expr)
+				global_init_done[i] = false
+				if program.dyn_globals == nil {
+					program.dyn_globals = make(map[int]bool)
+				}
+				program.dyn_globals[i] = true
+				program.globals[i].zero_initialized = true
+				continue
+			}
+			if tainted_agg {
+				resize(&diags.items, nd_agg)
+				truncate_global_inits(&program, i, inits_saved_agg)
+				delete(buf)
+				global_init_done[i] = false
+				append(&global_retry, i)
 				continue
 			}
 			// Evaluating the initializer may have appended backing globals,
@@ -56089,10 +56354,69 @@ types.add_alias(&program.types, cd.name, tid)
 			val_size := types.size_of(&program.types, val_tid)
 			buf_v := make([]u8, val_size)
 			local_v_inits: [dynamic]checked.Global_Init
-			if !const_eval_aggregate_into(&const_env, gd.expr, val_tid, buf_v, 0, &local_v_inits) {
-				delete(buf_v)
-				delete(local_v_inits)
+			nd_any := len(diags.items)
+			pd_any := len(const_env.pending_global_reads)
+			any_ok := const_eval_aggregate_into(&const_env, gd.expr, val_tid, buf_v, 0, &local_v_inits)
+			tainted_any, dep_dyn_any, any_var_any, self_read_any := global_init_read_scan(&program, global_init_done, i, const_env.pending_global_reads[:], pd_any)
+			resize(&const_env.pending_global_reads, pd_any)
+			is_const_any := program.globals[i].is_const
+			if !any_ok {
+				if (dep_dyn_any && !is_const_any) || (!is_const_any && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program)) {
+					resize(&diags.items, nd_any)
+					cleanup_any_inits(&local_v_inits, buf_v)
+					append_fast(&dyn_global_indices, make_any_dyn_backing(&program, i, val_tid, gd.pos))
+					append_fast(&dyn_global_exprs, gd.expr)
+					global_init_done[i] = false
+					if program.dyn_globals == nil {
+						program.dyn_globals = make(map[int]bool)
+					}
+					program.dyn_globals[i] = true
+					program.globals[i].zero_initialized = true
+					continue
+				}
+				if tainted_any && !dep_dyn_any {
+					resize(&diags.items, nd_any)
+					cleanup_any_inits(&local_v_inits, buf_v)
+					global_init_done[i] = false
+					append(&global_retry, i)
+					continue
+				}
+				cleanup_any_inits(&local_v_inits, buf_v)
 				global_valid = false
+				continue
+			}
+			if self_read_any {
+				resize(&diags.items, nd_any)
+				cleanup_any_inits(&local_v_inits, buf_v)
+				diag.add(diags, gd.pos, "Cyclic initialization of '%s'", gd.name)
+				global_valid = false
+				continue
+			}
+			if is_const_any && (dep_dyn_any || any_var_any) {
+				resize(&diags.items, nd_any)
+				cleanup_any_inits(&local_v_inits, buf_v)
+				diag.add(diags, gd.pos, "global '%s' initialization is not a compile-time constant", gd.name)
+				global_valid = false
+				continue
+			}
+			if (tainted_any && dep_dyn_any) || any_var_any {
+				resize(&diags.items, nd_any)
+				cleanup_any_inits(&local_v_inits, buf_v)
+				append_fast(&dyn_global_indices, make_any_dyn_backing(&program, i, val_tid, gd.pos))
+				append_fast(&dyn_global_exprs, gd.expr)
+				global_init_done[i] = false
+				if program.dyn_globals == nil {
+					program.dyn_globals = make(map[int]bool)
+				}
+				program.dyn_globals[i] = true
+				program.globals[i].zero_initialized = true
+				continue
+			}
+			if tainted_any {
+				resize(&diags.items, nd_any)
+				cleanup_any_inits(&local_v_inits, buf_v)
+				global_init_done[i] = false
+				append(&global_retry, i)
 				continue
 			}
 			backing_gi := len(program.globals)
@@ -56142,20 +56466,31 @@ types.add_alias(&program.types, cd.name, tid)
 			size := types.size_of(&program.types, g.type)
 			buf := make([]u8, size)
 			nd_agg := len(diags.items)
-			if !eval_aggregate_into_global(&const_env, gd.expr, g.type, buf, 0, &program, i) {
-				if expr_refs_generic_template(gd.expr, templates[:]) {
-					// A generic procedure value can only be specialized by
-					// the checker: initialize this global at startup instead.
+			inits_saved_agg := len(program.globals[i].inits)
+			pd_agg := len(const_env.pending_global_reads)
+			agg_ok := eval_aggregate_into_global(&const_env, gd.expr, g.type, buf, 0, &program, i)
+			tainted_agg, dep_dyn_agg, any_var_agg, self_read_agg := global_init_read_scan(&program, global_init_done, i, const_env.pending_global_reads[:], pd_agg)
+			resize(&const_env.pending_global_reads, pd_agg)
+			is_const_agg := program.globals[i].is_const
+			if !agg_ok {
+				if expr_refs_generic_template(gd.expr, templates[:]) || (dep_dyn_agg && !is_const_agg) || (!is_const_agg && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program)) {
 					resize(&diags.items, nd_agg)
 					delete(buf)
 					append_fast(&dyn_global_indices, i)
 					append_fast(&dyn_global_exprs, gd.expr)
-				global_init_done[i] = false
+					global_init_done[i] = false
 					if program.dyn_globals == nil {
 						program.dyn_globals = make(map[int]bool)
 					}
 					program.dyn_globals[i] = true
-					g.zero_initialized = true
+					program.globals[i].zero_initialized = true
+					continue
+				}
+				if tainted_agg && !dep_dyn_agg {
+					resize(&diags.items, nd_agg)
+					delete(buf)
+					global_init_done[i] = false
+					append(&global_retry, i)
 					continue
 				}
 				if len(diags.items) == nd_agg {
@@ -56167,6 +56502,44 @@ types.add_alias(&program.types, cd.name, tid)
 				}
 				delete(buf)
 				global_valid = false
+				continue
+			}
+			if self_read_agg {
+				resize(&diags.items, nd_agg)
+				truncate_global_inits(&program, i, inits_saved_agg)
+				delete(buf)
+				diag.add(diags, gd.pos, "Cyclic initialization of '%s'", gd.name)
+				global_valid = false
+				continue
+			}
+			if is_const_agg && (dep_dyn_agg || any_var_agg) {
+				resize(&diags.items, nd_agg)
+				truncate_global_inits(&program, i, inits_saved_agg)
+				delete(buf)
+				diag.add(diags, gd.pos, "global '%s' initialization is not a compile-time constant", gd.name)
+				global_valid = false
+				continue
+			}
+			if (tainted_agg && dep_dyn_agg) || any_var_agg {
+				resize(&diags.items, nd_agg)
+				truncate_global_inits(&program, i, inits_saved_agg)
+				delete(buf)
+				append_fast(&dyn_global_indices, i)
+				append_fast(&dyn_global_exprs, gd.expr)
+				global_init_done[i] = false
+				if program.dyn_globals == nil {
+					program.dyn_globals = make(map[int]bool)
+				}
+				program.dyn_globals[i] = true
+				program.globals[i].zero_initialized = true
+				continue
+			}
+			if tainted_agg {
+				resize(&diags.items, nd_agg)
+				truncate_global_inits(&program, i, inits_saved_agg)
+				delete(buf)
+				global_init_done[i] = false
+				append(&global_retry, i)
 				continue
 			}
 			g = &program.globals[i]
@@ -56317,7 +56690,32 @@ types.add_alias(&program.types, cd.name, tid)
 				buf_sl := make([]u8, types.size_of(&program.types, arr_sl_t))
 				lit_inits := make([dynamic]checked.Global_Init, 0, 4)
 				nd_slice_g := len(diags.items)
-				if !const_eval_aggregate_into(&const_env, gd.expr, arr_sl_t, buf_sl, 0, &lit_inits) {
+				pd_slice_g := len(const_env.pending_global_reads)
+				sl_ok := const_eval_aggregate_into(&const_env, gd.expr, arr_sl_t, buf_sl, 0, &lit_inits)
+				tainted_sl, dep_dyn_sl, any_var_sl, self_read_sl := global_init_read_scan(&program, global_init_done, i, const_env.pending_global_reads[:], pd_slice_g)
+				resize(&const_env.pending_global_reads, pd_slice_g)
+				is_const_sl := program.globals[i].is_const
+				if !sl_ok {
+					if (dep_dyn_sl && !is_const_sl) || (!is_const_sl && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program)) {
+						resize(&diags.items, nd_slice_g)
+						cleanup_any_inits(&lit_inits, buf_sl)
+						append_fast(&dyn_global_indices, i)
+						append_fast(&dyn_global_exprs, gd.expr)
+						global_init_done[i] = false
+						if program.dyn_globals == nil {
+							program.dyn_globals = make(map[int]bool)
+						}
+						program.dyn_globals[i] = true
+						program.globals[i].zero_initialized = true
+						continue
+					}
+					if tainted_sl && !dep_dyn_sl {
+						resize(&diags.items, nd_slice_g)
+						cleanup_any_inits(&lit_inits, buf_sl)
+						global_init_done[i] = false
+						append(&global_retry, i)
+						continue
+					}
 					if len(diags.items) == nd_slice_g {
 						if expr_has_proc_call(gd.expr, &program) {
 							diag.add(diags, gd.pos, "procedure calls are not allowed in constant expressions")
@@ -56328,6 +56726,40 @@ types.add_alias(&program.types, cd.name, tid)
 					delete(buf_sl)
 					delete(lit_inits)
 					global_valid = false
+					continue
+				}
+				if self_read_sl {
+					resize(&diags.items, nd_slice_g)
+					cleanup_any_inits(&lit_inits, buf_sl)
+					diag.add(diags, gd.pos, "Cyclic initialization of '%s'", gd.name)
+					global_valid = false
+					continue
+				}
+				if is_const_sl && (dep_dyn_sl || any_var_sl) {
+					resize(&diags.items, nd_slice_g)
+					cleanup_any_inits(&lit_inits, buf_sl)
+					diag.add(diags, gd.pos, "global '%s' initialization is not a compile-time constant", gd.name)
+					global_valid = false
+					continue
+				}
+				if (tainted_sl && dep_dyn_sl) || any_var_sl {
+					resize(&diags.items, nd_slice_g)
+					cleanup_any_inits(&lit_inits, buf_sl)
+					append_fast(&dyn_global_indices, i)
+					append_fast(&dyn_global_exprs, gd.expr)
+					global_init_done[i] = false
+					if program.dyn_globals == nil {
+						program.dyn_globals = make(map[int]bool)
+					}
+					program.dyn_globals[i] = true
+					program.globals[i].zero_initialized = true
+					continue
+				}
+				if tainted_sl {
+					resize(&diags.items, nd_slice_g)
+					cleanup_any_inits(&lit_inits, buf_sl)
+					global_init_done[i] = false
+					append(&global_retry, i)
 					continue
 				}
 				backing_gi_sl := len(program.globals)
@@ -56396,18 +56828,14 @@ types.add_alias(&program.types, cd.name, tid)
 		pd_start := len(const_env.pending_global_reads)
 		val, val_ok := const_eval_expr(&const_env, gd.expr, false)
 		{
-			tainted_g := false
-			dep_dynamic_g := false
-			for pi_t in pd_start ..< len(const_env.pending_global_reads) {
-				gti := const_env.pending_global_reads[pi_t]
-				if gti != i && gti < len(global_init_done) && !global_init_done[gti] {
-					tainted_g = true
-					if program.dyn_globals != nil && program.dyn_globals[gti] {
-						dep_dynamic_g = true
-					}
-				}
-			}
+			tainted_g, dep_dynamic_g, any_var_g, self_read_g := global_init_read_scan(&program, global_init_done, i, const_env.pending_global_reads[:], pd_start)
 			resize(&const_env.pending_global_reads, pd_start)
+			if self_read_g && val_ok {
+				resize(&diags.items, nd_gd)
+				diag.add(diags, gd.pos, "Cyclic initialization of '%s'", gd.name)
+				global_valid = false
+				continue
+			}
 			if dep_dynamic_g {
 				// The dependency is initialized at startup, so its value is
 				// never available to the constant evaluator: this initializer
@@ -56428,6 +56856,27 @@ types.add_alias(&program.types, cd.name, tid)
 				global_init_done[i] = false
 				resize(&diags.items, nd_gd)
 				append(&global_retry, i)
+				continue
+			}
+			if val_ok && any_var_g {
+				// The initializer loads a variable global: the reference
+				// evaluates it at startup in dependency order, so run it
+				// there too instead of freezing the compile-time snapshot
+				// (which misses mutations by earlier initializers).
+				resize(&diags.items, nd_gd)
+				if program.globals[i].is_const {
+					diag.add(diags, gd.pos, "global '%s' initialization is not a compile-time constant", gd.name)
+					global_valid = false
+					continue
+				}
+				append_fast(&dyn_global_indices, i)
+				append_fast(&dyn_global_exprs, gd.expr)
+				global_init_done[i] = false
+				if program.dyn_globals == nil {
+					program.dyn_globals = make(map[int]bool)
+				}
+				program.dyn_globals[i] = true
+				program.globals[i].zero_initialized = true
 				continue
 			}
 		}
@@ -56620,6 +57069,7 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		resize(&global_retry, 0)
 	}
+	const_env.record_all_global_reads = false
 	// @(rodata) storage is placed in a read-only section, so its
 	// initialization must be constant: nothing may write it at startup. The
 	// simple descriptor kinds are emitted statically (see
@@ -56634,6 +57084,9 @@ types.add_alias(&program.types, cd.name, tid)
 			continue
 		}
 		needs_runtime_rc := program.dyn_globals != nil && program.dyn_globals[i_rc]
+		if gd_rc.expr != nil && expr_addresses_global(gd_rc.expr, &program) {
+			needs_runtime_rc = true
+		}
 		if !needs_runtime_rc {
 			for &init_rc in g_rc.inits {
 				#partial switch init_rc.kind {

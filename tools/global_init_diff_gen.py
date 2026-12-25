@@ -490,6 +490,20 @@ g1 := 7
 g := g1
 main :: proc() { fmt.println(g) }
 """,
+    "rodata_scalar_ptr": """package main
+import "core:fmt"
+g1 := 7
+@(rodata)
+p: ^int = &g1
+main :: proc() { fmt.println(p^) }
+""",
+    "rodata_agg_ptr_elem": """package main
+import "core:fmt"
+g1 := 7
+@(rodata)
+arr := [1]^int{&g1}
+main :: proc() { fmt.println(arr[0]^) }
+""",
     "dyn_cycle": """package main
 import "core:fmt"
 p :: proc "contextless" (v: int) -> int { return v }
