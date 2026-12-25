@@ -28382,6 +28382,16 @@ struct_literal_keyed_rec :: proc(c: ^Checker, struct_id: types.ID, args: []^ast.
 	}
 	handled := make([]bool, len(args))
 	defer delete(handled)
+	// Source evaluation order: arg_order[source] is the field slot the
+	// argument filled, so the backends evaluate keyed elements in source
+	// order like the reference (fields are checked in declaration order
+	// below). Promoted `using` arguments evaluate inside their sub-literal,
+	// so they disable the outer order.
+	order_kl := make([]int, len(args))
+	order_ok_kl := true
+	for oi_kl in 0 ..< len(order_kl) {
+		order_kl[oi_kl] = -1
+	}
 	// Positional arguments come first and map to fields in declaration order;
 	// named arguments after them are matched by name (`T{1, b = 2}`).
 	pos_count := 0
@@ -28423,6 +28433,10 @@ struct_literal_keyed_rec :: proc(c: ^Checker, struct_id: types.ID, args: []^ast.
 				return nil, false
 			}
 			out.args[fi] = ca
+			if order_kl[direct_idx] != -1 {
+				order_ok_kl = false
+			}
+			order_kl[direct_idx] = fi
 			continue
 		}
 		if f.is_using && types.kind_of(tt, strip_distinct_id(tt, f.type)) == .Array {
@@ -28461,6 +28475,7 @@ struct_literal_keyed_rec :: proc(c: ^Checker, struct_id: types.ID, args: []^ast.
 				}
 				if any_k {
 					out.args[fi] = sub_k
+					order_ok_kl = false
 				}
 			}
 			continue
@@ -28486,10 +28501,16 @@ struct_literal_keyed_rec :: proc(c: ^Checker, struct_id: types.ID, args: []^ast.
 					return nil, false
 				}
 				out.args[fi] = sub
+				order_ok_kl = false
 			}
 			delete(sub_args)
 			delete(sub_names)
 		}
+	}
+	if order_ok_kl && len(args) > 0 {
+		out.arg_order = order_kl
+	} else {
+		delete(order_kl)
 	}
 	for a, ai in args {
 		if !handled[ai] {
@@ -30262,8 +30283,17 @@ check_keyed_array_literal :: proc(c: ^Checker, e: ^ast.Expr, elem: types.ID, arr
 	}
 	is_mat := types.kind_of(tt, strip_distinct_id(tt, out_arr_id)) == .Matrix
 	mat_info := types.info_of(tt, strip_distinct_id(tt, out_arr_id))
+	// Source evaluation order (see struct_literal_keyed_rec): only a
+	// one-slot-per-argument literal can carry it; range designators that
+	// fill several slots keep the natural order.
+	order_ka := make([]int, len(e.args))
+	order_ok_ka := true
+	for oi_ka in 0 ..< len(order_ka) {
+		order_ka[oi_ka] = -1
+	}
 	for arg, i in e.args {
 		if arg == nil {
+			order_ok_ka = false
 			continue
 		}
 		convert_brace_literal(c, arg, elem)
@@ -30278,6 +30308,9 @@ check_keyed_array_literal :: proc(c: ^Checker, e: ^ast.Expr, elem: types.ID, arr
 			diag.add(c.diags, arg.pos, "array element %d has type %s, expected %s", i + 1, type_name(tt, ca.type), type_name(tt, elem))
 			return nil
 		}
+		if his[i] - los[i] != 1 {
+			order_ok_ka = false
+		}
 		for slot := los[i]; slot < his[i]; slot += 1 {
 			stored := slot
 			if is_mat && mat_info.mat_cols > 0 && !mat_info.mat_row_major {
@@ -30285,8 +30318,18 @@ check_keyed_array_literal :: proc(c: ^Checker, e: ^ast.Expr, elem: types.ID, arr
 			}
 			if stored >= 0 && stored < n {
 				out.args[stored] = ca
+				if his[i] - los[i] == 1 {
+					order_ka[i] = stored
+				}
+			} else if his[i] - los[i] == 1 {
+				order_ok_ka = false
 			}
 		}
+	}
+	if order_ok_ka && len(e.args) > 0 {
+		out.arg_order = order_ka
+	} else {
+		delete(order_ka)
 	}
 	return out
 }
@@ -34406,6 +34449,50 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			}
 		}
 		if strings_contains(e.name, "m256") {
+		}
+		// An untyped `{...}` against a union: infer the variant by
+		// trial-checking the literal against each variant (muted), like
+		// the reference. Exactly one match retargets the check to that
+		// variant (the surrounding coercion wraps it into the union);
+		// zero or several matches are errors.
+		if e.type_expr == nil && e.name == "" && len(e.args) > 0 && c.expected_type != types.INVALID &&
+		   types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, c.expected_type)) == .Union {
+			union_base_u := strip_distinct_id(&c.program.types, c.expected_type)
+			match_count_u := 0
+			match_result_u: ^checked.Expr = nil
+			for variant_u in types.union_data(&c.program.types, union_base_u).variants {
+				scratch_u: diag.List
+				saved_diags_u := c.diags
+				c.diags = &scratch_u
+				saved_exp_u := c.expected_type
+				c.expected_type = variant_u
+				trial_u := new(ast.Expr)
+				trial_u^ = e^
+				res_u := check_expr(c, trial_u, false)
+				c.expected_type = saved_exp_u
+				c.diags = saved_diags_u
+				has_error_u := false
+				for item_u in scratch_u.items {
+					if item_u.severity == .Error {
+						has_error_u = true
+						break
+					}
+				}
+				diag.destroy(&scratch_u)
+				if res_u != nil && !has_error_u {
+					match_count_u += 1
+					match_result_u = res_u
+				}
+			}
+			if match_count_u == 1 {
+				return match_result_u
+			}
+			if match_count_u == 0 {
+				diag.add(c.diags, e.pos, "No variant of the union '%s' matches this compound literal", type_name(&c.program.types, c.expected_type))
+			} else {
+				diag.add(c.diags, e.pos, "Ambiguous compound literal for the union '%s': it matches %d variants", type_name(&c.program.types, c.expected_type), match_count_u)
+			}
+			return nil
 		}
 		if struct_id != types.INVALID {
 			// `Alias{...}` where Alias names a slice or dynamic array is an
@@ -41397,12 +41484,10 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				return nil
 			}
 			if arg_kind == .Bit_Set {
-				out := new_expr(c)
-				out.kind = .Int_Literal
-				out.type = types.INT
-				out.pos = e.pos
-				out.int_value = u64(types.info_of(&c.program.types, arg.type).array_len)
-				return out
+				// The reference rejects len() on a bit set (card() is the
+				// cardinality query); this used to return the bit count.
+				diag.add(c.diags, e.pos, "'len' is not supported for '%s', did you mean 'card'?", type_name(&c.program.types, arg.type))
+				return nil
 			}
 			if arg.kind == .Field && arg.left != nil {
 				// len() of a dynamic SOA column is the SOA length, not the

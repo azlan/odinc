@@ -7806,7 +7806,19 @@ lower_literal_into :: proc(l: ^Lowerer, e: ^checked.Expr, dst: Value_ID) -> bool
 	mem_zero(&l.b, dst, i64(size))
 	if kind == .Struct {
 		data := types.struct_data(l.tt, lit_ty)
-		for arg, i in e.args {
+		// Keyed literals evaluate in source order (arg_order), not field order.
+		for oi_sl := 0; oi_sl < len(e.args); oi_sl += 1 {
+			i := oi_sl
+			if e.arg_order != nil {
+				if oi_sl >= len(e.arg_order) {
+					break
+				}
+				i = e.arg_order[oi_sl]
+				if i < 0 || i >= len(e.args) {
+					continue
+				}
+			}
+			arg := e.args[i]
 			if arg == nil {
 				continue
 			}
@@ -7861,7 +7873,19 @@ lower_literal_into :: proc(l: ^Lowerer, e: ^checked.Expr, dst: Value_ID) -> bool
 	} else {
 		elem := types.elem_of(l.tt, lit_ty)
 		esize := types.size_of(l.tt, elem)
-		for arg, i in e.args {
+		// Sparse/keyed literals evaluate in source order (arg_order).
+		for oi_al := 0; oi_al < len(e.args); oi_al += 1 {
+			i := oi_al
+			if e.arg_order != nil {
+				if oi_al >= len(e.arg_order) {
+					break
+				}
+				i = e.arg_order[oi_al]
+				if i < 0 || i >= len(e.args) {
+					continue
+				}
+			}
+			arg := e.args[i]
 			if arg == nil {
 				continue
 			}
@@ -15383,7 +15407,11 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 		n := types.info_of(l.tt, src).array_len
-		return make_pair(&l.b, dst, x, const_int(&l.b, types.INT, u64(n)))
+		// A zero-length array literal (`[]T{}`) converts to a nil slice:
+		// the reference header has a nil data pointer, not the address of
+		// the empty temporary (the direct emitter does the same).
+		data_v := x if n > 0 else const_int(&l.b, types.RAWPTR, 0)
+		return make_pair(&l.b, dst, data_v, const_int(&l.b, types.INT, u64(n)))
 	}
 	if types.is_quaternion(l.tt, src) && types.is_quaternion(l.tt, dst) {
 		// Quaternions are memory objects stored [i, j, k, real]: convert each

@@ -10748,6 +10748,142 @@ main :: proc() -> int {
 build_and_run pointer_diff 42 "$POINTER_DIFF"
 build_and_run_ssa pointer_diff 42 "$POINTER_DIFF"
 
+# An empty slice literal is a nil slice in the reference (and the direct
+# emitter); the SSA array-to-slice conversion used to keep the address of
+# the empty temporary as the data pointer.
+LITERAL_EMPTY_SLICE_NIL='package main
+
+main :: proc() -> int {
+	a := []int{}
+	if a != nil {
+		return 1
+	}
+	if len(a) != 0 {
+		return 2
+	}
+	b := [dynamic]int{}
+	if b != nil {
+		return 3
+	}
+	c: []int
+	if c != nil {
+		return 4
+	}
+	s := []int{7}
+	if s == nil {
+		return 5
+	}
+	return 42
+}'
+build_and_run literal_empty_slice_nil 42 "$LITERAL_EMPTY_SLICE_NIL"
+build_and_run_ssa literal_empty_slice_nil 42 "$LITERAL_EMPTY_SLICE_NIL"
+
+# Keyed/sparse literal elements evaluate in source order in the reference,
+# not in field/index order; both backends used declaration order.
+LITERAL_EVAL_ORDER='package main
+
+P :: struct {
+	x: int,
+	y: int,
+	z: int,
+}
+
+Inner :: struct {
+	a: int,
+	b: int,
+}
+
+Outer :: struct {
+	inner: Inner,
+	tag:   int,
+	arr:   [3]int,
+}
+
+g: int
+
+inc :: proc() -> int {
+	g += 1
+	return g
+}
+
+main :: proc() -> int {
+	g = 0
+	s := P{z = inc(), x = inc(), y = inc()}
+	if s.x != 2 || s.y != 3 || s.z != 1 {
+		return 1
+	}
+	g = 0
+	a := [4]int{3 = inc(), 1 = inc(), 0 = inc(), 2 = inc()}
+	if a[0] != 3 || a[1] != 2 || a[2] != 4 || a[3] != 1 {
+		return 2
+	}
+	g = 0
+	o := Outer{tag = inc(), inner = {b = inc(), a = inc()}, arr = {2 = inc(), 0 = inc()}}
+	if o.tag != 1 || o.inner.a != 3 || o.inner.b != 2 || o.arr[0] != 5 || o.arr[1] != 0 || o.arr[2] != 4 {
+		return 3
+	}
+	return 42
+}'
+build_and_run literal_eval_order 42 "$LITERAL_EVAL_ORDER"
+build_and_run_ssa literal_eval_order 42 "$LITERAL_EVAL_ORDER"
+
+# A bare `{...}` against a union type infers the variant by trial (the
+# reference does this); odinc rejected it with "unknown struct type ''".
+LITERAL_UNION_BARE='package main
+
+P :: struct {
+	x: int,
+	y: int,
+}
+
+U :: union {
+	int,
+	string,
+	P,
+}
+
+main :: proc() -> int {
+	e: U = {x = 214}
+	switch v in e {
+	case P:
+		if v.x != 214 || v.y != 0 {
+			return 1
+		}
+	case:
+		return 2
+	}
+	f: U = {y = 7}
+	switch v in f {
+	case P:
+		if v.x != 0 || v.y != 7 {
+			return 3
+		}
+	case:
+		return 4
+	}
+	z: U
+	if z != nil {
+		return 5
+	}
+	return 42
+}'
+build_and_run literal_union_bare 42 "$LITERAL_UNION_BARE"
+build_and_run_ssa literal_union_bare 42 "$LITERAL_UNION_BARE"
+
+# len() is not supported on bit sets in the reference (card() is); odinc
+# used to return the bit count.
+expect_reject literal_len_bit_set "'len' is not supported" 'package main
+
+E :: enum {
+	A,
+	B,
+}
+
+main :: proc() -> int {
+	b := bit_set[E]{.A}
+	return len(b)
+}'
+
 # Compound assignment reads the old value AFTER the right side runs (the
 # reference does the same): a call that aliases the target must be visible to
 # the read-modify-write. Both backends used to load the old value first, so the

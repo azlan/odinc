@@ -1960,11 +1960,22 @@ lower_soa_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	hdr := alloca_object(l, soa_id)
 	mem_zero(&l.b, hdr, i64(types.size_of(l.tt, soa_id)))
 	written := 0
-	for arg, i in e.args {
+	for oi_sl := 0; oi_sl < len(e.args); oi_sl += 1 {
+		i := oi_sl
+		if e.arg_order != nil {
+			if oi_sl >= len(e.arg_order) {
+				break
+			}
+			i = e.arg_order[oi_sl]
+			if i < 0 || i >= len(e.args) {
+				continue
+			}
+		}
+		arg := e.args[i]
 		if arg == nil {
 			continue
 		}
-		written = i + 1
+		if i + 1 > written { written = i + 1 }
 		v := lower_expr(l, arg)
 		if l.failed {
 			return INVALID_VALUE

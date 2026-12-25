@@ -7267,7 +7267,20 @@ emit_struct_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_m64_r64(e, .RCX, i32(off), .RAX)
 		}
 	}
-	for arg, i in expr.args {
+	// Keyed literals evaluate their elements in source order
+	// (arg_order[source] is the field slot filled), not field order.
+	for oi_sl := 0; oi_sl < len(expr.args); oi_sl += 1 {
+		i := oi_sl
+		if expr.arg_order != nil {
+			if oi_sl >= len(expr.arg_order) {
+				break
+			}
+			i = expr.arg_order[oi_sl]
+			if i < 0 || i >= len(expr.args) {
+				continue
+			}
+		}
+		arg := expr.args[i]
 		if arg == nil {
 			continue
 		}
@@ -8046,9 +8059,20 @@ emit_soa_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	written_l := 0
 	leaves_l := types.soa_flatten_fields(tt, elem_base)
 	defer delete(leaves_l)
-	for arg_l, i_l in expr.args {
+	for oi_l := 0; oi_l < len(expr.args); oi_l += 1 {
+		i_l := oi_l
+		if expr.arg_order != nil {
+			if oi_l >= len(expr.arg_order) {
+				break
+			}
+			i_l = expr.arg_order[oi_l]
+			if i_l < 0 || i_l >= len(expr.args) {
+				continue
+			}
+		}
+		arg_l := expr.args[i_l]
 		if arg_l == nil { continue }
-		written_l = i_l + 1
+		if i_l + 1 > written_l { written_l = i_l + 1 }
 		emit_expr(p, arg_l)
 		mov_m64_r64(e, .RBP, -i32(src_slot), .RAX)
 		for leaf_l, li_l in leaves_l {
@@ -8104,7 +8128,19 @@ emit_array_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_zero_bytes_at_rbp(p, -i32(temp_off), lit_size)
 	}
 	written_count := 0
-	for arg, i in expr.args {
+	// Sparse/keyed literals evaluate in source order (arg_order).
+	for oi_al := 0; oi_al < len(expr.args); oi_al += 1 {
+		i := oi_al
+		if expr.arg_order != nil {
+			if oi_al >= len(expr.arg_order) {
+				break
+			}
+			i = expr.arg_order[oi_al]
+			if i < 0 || i >= len(expr.args) {
+				continue
+			}
+		}
+		arg := expr.args[i]
 		if arg == nil {
 			continue
 		}
@@ -8128,7 +8164,7 @@ emit_array_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 		// Keyed literals leave holes before the last value: the length of a
 		// fixed capacity dynamic literal is one past its highest given index.
-		written_count = i + 1
+		if i + 1 > written_count { written_count = i + 1 }
 	}
 	if types.kind_of(&p.m.program.types, lit_type) == .Dynamic && types.info_of(&p.m.program.types, lit_type).is_fixed_cap {
 		emit_literal_base(p, .RCX, static_slot, temp_off)
@@ -15810,6 +15846,7 @@ emit_dynamic_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	syn_arr.type = arr_t
 	syn_arr.pos = expr.pos
 	syn_arr.args = expr.args
+	syn_arr.arg_order = expr.arg_order
 	emit_array_literal(p, syn_arr)
 	mov_r64_r64(e, .R9, .RAX)
 	mov_r64_m64(e, .RCX, .RBP, -i32(hdr_off))
