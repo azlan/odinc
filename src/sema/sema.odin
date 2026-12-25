@@ -13472,6 +13472,497 @@ reach_collect_stmts :: proc(stmts: []^checked.Stmt, st: ^Reach_State) {
 	}
 }
 
+// collect_global_refs_expr gathers every global index referenced by a
+// checked expression (including address-of targets) and every procedure
+// index it calls directly.
+@(private)
+collect_global_refs_expr :: proc(e: ^checked.Expr, globals: ^[dynamic]int, callees: ^[dynamic]int) {
+	if e == nil {
+		return
+	}
+	if e.kind == .Global && e.global >= 0 {
+		append_fast(globals, e.global)
+	}
+	if (e.kind == .Call || e.kind == .Proc_Value) && e.callee >= 0 {
+		append_fast(callees, e.callee)
+	}
+	collect_global_refs_expr(e.left, globals, callees)
+	collect_global_refs_expr(e.right, globals, callees)
+	collect_global_refs_expr(e.low, globals, callees)
+	collect_global_refs_expr(e.high, globals, callees)
+	for a in e.args {
+		collect_global_refs_expr(a, globals, callees)
+	}
+}
+
+@(private)
+collect_global_refs_stmt :: proc(s: ^checked.Stmt, globals: ^[dynamic]int, callees: ^[dynamic]int) {
+	if s == nil {
+		return
+	}
+	collect_global_refs_expr(s.lhs, globals, callees)
+	for le in s.lhs_list {
+		collect_global_refs_expr(le, globals, callees)
+	}
+	collect_global_refs_expr(s.expr, globals, callees)
+	for ee in s.exprs {
+		collect_global_refs_expr(ee, globals, callees)
+	}
+	collect_global_refs_expr(s.cond, globals, callees)
+	collect_global_refs_expr(s.switch_base, globals, callees)
+	collect_global_refs_stmt(s.init, globals, callees)
+	collect_global_refs_stmt(s.post, globals, callees)
+	for child in s.body {
+		collect_global_refs_stmt(child, globals, callees)
+	}
+	for child in s.else_body {
+		collect_global_refs_stmt(child, globals, callees)
+	}
+	for &c in s.cases {
+		for v in c.values {
+			collect_global_refs_expr(v, globals, callees)
+		}
+		for child in c.body {
+			collect_global_refs_stmt(child, globals, callees)
+		}
+	}
+}
+
+// compute_proc_refs fills the lazy per-procedure reference cache: the
+// globals a procedure body reads or writes and the procedures it calls
+// (including its deferred proc and asm call targets).
+@(private)
+compute_proc_refs :: proc(program: ^checked.Program, pi: int, proc_globals: [][dynamic]int, proc_callees: [][dynamic]int, proc_done: []bool) {
+	if pi < 0 || pi >= len(program.procs) || proc_done[pi] {
+		return
+	}
+	proc_done[pi] = true
+	pd := &program.procs[pi]
+	for s in pd.stmts {
+		collect_global_refs_stmt(s, &proc_globals[pi], &proc_callees[pi])
+	}
+	if pd.deferred_proc >= 0 {
+		append_fast(&proc_callees[pi], pd.deferred_proc)
+	}
+	for &at in pd.asm_call_targets {
+		if at.proc_index >= 0 {
+			append_fast(&proc_callees[pi], at.proc_index)
+		}
+	}
+}
+
+// init_stmt_dep_globals computes the set of globals a synthetic-init
+// statement's expression depends on: globals it reads, transitively
+// through called procedures and through pointer/slice/procedure init
+// descriptors of globals it reads. Results accumulate in dep_set.
+@(private)
+init_stmt_dep_globals :: proc(program: ^checked.Program, group_stmts: []^checked.Stmt, assign_st: ^checked.Stmt, proc_globals: [][dynamic]int, proc_callees: [][dynamic]int, proc_done: []bool, dep_set: ^map[int]bool) {
+	np := len(program.procs)
+	ng := len(program.globals)
+	queue_g: [dynamic]int
+	defer delete(queue_g)
+	seen_g := make(map[int]bool)
+	defer delete(seen_g)
+	seen_p := make(map[int]bool)
+	defer delete(seen_p)
+	stack_p: [dynamic]int
+	defer delete(stack_p)
+	raw_g: [dynamic]int
+	defer delete(raw_g)
+	raw_c: [dynamic]int
+	defer delete(raw_c)
+	for st in group_stmts {
+		if st == assign_st {
+			collect_global_refs_expr(st.expr, &raw_g, &raw_c)
+		} else {
+			collect_global_refs_stmt(st, &raw_g, &raw_c)
+		}
+	}
+	for g in raw_g {
+		if g >= 0 && g < ng && !seen_g[g] {
+			seen_g[g] = true
+			dep_set[g] = true
+			append_fast(&queue_g, g)
+		}
+	}
+	for c0 in raw_c {
+		append_fast(&stack_p, c0)
+	}
+	// Expand callees and descriptor targets to a fixpoint: expanding a
+	// global can discover procedure-valued globals whose callees are
+	// new, and expanding a procedure adds new globals to the queue.
+	for {
+		for len(stack_p) > 0 {
+			pi_c := stack_p[len(stack_p) - 1]
+			resize(&stack_p, len(stack_p) - 1)
+			if pi_c < 0 || pi_c >= np || seen_p[pi_c] {
+				continue
+			}
+			seen_p[pi_c] = true
+			compute_proc_refs(program, pi_c, proc_globals, proc_callees, proc_done)
+			for g in proc_globals[pi_c] {
+				if g >= 0 && g < ng && !seen_g[g] {
+					seen_g[g] = true
+					dep_set[g] = true
+					append_fast(&queue_g, g)
+				}
+			}
+			for c2 in proc_callees[pi_c] {
+				append_fast(&stack_p, c2)
+			}
+		}
+		expanded_any := false
+		for qi in 0 ..< len(queue_g) {
+			gq := queue_g[qi]
+			for &init_d in program.globals[gq].inits {
+				#partial switch init_d.kind {
+				case .Pointer, .Slice, .Slice_Literal, .Soa_Slice:
+					tg_d := init_d.target
+					if tg_d >= 0 && tg_d < ng && !seen_g[tg_d] {
+						seen_g[tg_d] = true
+						dep_set[tg_d] = true
+						append_fast(&queue_g, tg_d)
+						expanded_any = true
+					}
+				case .Proc_Value:
+					tp_d := init_d.target
+					if tp_d >= 0 && tp_d < np && !seen_p[tp_d] {
+						seen_p[tp_d] = true
+						compute_proc_refs(program, tp_d, proc_globals, proc_callees, proc_done)
+						for g in proc_globals[tp_d] {
+							if g >= 0 && g < ng && !seen_g[g] {
+								seen_g[g] = true
+								dep_set[g] = true
+								append_fast(&queue_g, g)
+								expanded_any = true
+							}
+						}
+						for c3 in proc_callees[tp_d] {
+							append_fast(&stack_p, c3)
+						}
+					}
+				}
+			}
+		}
+		if len(stack_p) == 0 && !expanded_any {
+			break
+		}
+	}
+}
+
+// init_direct_dep_globals computes the globals an initializer stmt
+// references directly (its expression's global reads, closed through
+// pointer/slice init descriptors of referenced globals). These are
+// the edges the reference's cycle detection searches; reads through
+// called procedure bodies affect ordering but do not form reported
+// cycles.
+@(private)
+init_direct_dep_globals :: proc(program: ^checked.Program, group_stmts: []^checked.Stmt, assign_st: ^checked.Stmt, dep_set: ^map[int]bool) {
+	ng := len(program.globals)
+	queue_g: [dynamic]int
+	defer delete(queue_g)
+	seen_g := make(map[int]bool)
+	defer delete(seen_g)
+	raw_g: [dynamic]int
+	defer delete(raw_g)
+	raw_c: [dynamic]int
+	defer delete(raw_c)
+	for st in group_stmts {
+		if st == assign_st {
+			collect_global_refs_expr(st.expr, &raw_g, &raw_c)
+		} else {
+			collect_global_refs_stmt(st, &raw_g, &raw_c)
+		}
+	}
+	for g in raw_g {
+		if g >= 0 && g < ng && !seen_g[g] {
+			seen_g[g] = true
+			dep_set[g] = true
+			append_fast(&queue_g, g)
+		}
+	}
+	for qi in 0 ..< len(queue_g) {
+		for &init_d in program.globals[queue_g[qi]].inits {
+			#partial switch init_d.kind {
+			case .Pointer, .Slice, .Slice_Literal, .Soa_Slice:
+				tg_d := init_d.target
+				if tg_d >= 0 && tg_d < ng && !seen_g[tg_d] {
+					seen_g[tg_d] = true
+					dep_set[tg_d] = true
+					append_fast(&queue_g, tg_d)
+				}
+			}
+		}
+	}
+}
+
+// dyn_target_key is the declaration-order key of a runtime-init
+// statement target: its program global index (the flattened
+// declaration order), except for a split `any` backing global, which
+// sorts at its owning any global's position.
+@(private)
+dyn_target_key :: proc(program: ^checked.Program, target: int) -> int {
+	if target >= 0 && target < len(program.globals) && strings.has_prefix(program.globals[target].name, "__any_data_") {
+		for gi in 0 ..< len(program.globals) {
+			for &init_k in program.globals[gi].inits {
+				if init_k.kind == .Pointer && init_k.target == target {
+					return gi
+				}
+			}
+		}
+	}
+	return target
+}
+
+// order_global_init_stmts puts the synthetic global-init procedure's
+// statements into the reference's initialization order: repeatedly the
+// earliest-declared global (by source position, then program index)
+// whose dependencies have all run (dependencies include reads through
+// called procedures). Statements between assignments (temporaries the
+// checker emitted for one initializer) move with their assignment.
+// Cycles through direct initializer references are errors; cycles
+// that only exist through procedure bodies are emitted in the
+// reference's fallback order (fewest remaining dependencies first).
+// Returns false when a direct cycle was diagnosed.
+@(private)
+order_global_init_stmts :: proc(program: ^checked.Program, diags: ^diag.List) -> bool {
+	ok_all := true
+	np := len(program.procs)
+	ng := len(program.globals)
+	proc_globals := make([][dynamic]int, np)
+	defer {
+		for &l in proc_globals { delete(l) }
+		delete(proc_globals)
+	}
+	proc_callees := make([][dynamic]int, np)
+	defer {
+		for &l in proc_callees { delete(l) }
+		delete(proc_callees)
+	}
+	proc_done := make([]bool, np)
+	defer delete(proc_done)
+	for gi_proc in program.global_init_procs {
+		if gi_proc < 0 || gi_proc >= np {
+			continue
+		}
+		p := &program.procs[gi_proc]
+		// Partition into groups: any temporary statements the checker
+		// emitted while checking one initializer, then its assignment.
+		group_stmts: [dynamic][dynamic]^checked.Stmt
+		group_target: [dynamic]int
+		defer {
+			for &g in group_stmts { delete(g) }
+			delete(group_stmts)
+			delete(group_target)
+		}
+		cur: [dynamic]^checked.Stmt
+		for st in p.stmts {
+			if st.kind == .Assign && st.lhs != nil && st.lhs.kind == .Global && st.lhs.global >= 0 && st.lhs.global < ng {
+				append_fast(&cur, st)
+				append_fast(&group_stmts, cur)
+				append_fast(&group_target, st.lhs.global)
+				cur = make([dynamic]^checked.Stmt, 0, 4)
+			} else {
+				append_fast(&cur, st)
+			}
+		}
+		trailing := cur
+		ngroups := len(group_target)
+		if ngroups == 0 {
+			delete(trailing)
+			continue
+		}
+		slot_of_target := make(map[int]int, ngroups)
+		for tg_i, gi_i in group_target {
+			slot_of_target[tg_i] = gi_i
+		}
+		full_deps := make([][]bool, ngroups)
+		direct_deps := make([][]bool, ngroups)
+		for si in 0 ..< ngroups {
+			full_deps[si] = make([]bool, ngroups)
+			direct_deps[si] = make([]bool, ngroups)
+		}
+		dep_set := make(map[int]bool, ngroups)
+		for si in 0 ..< ngroups {
+			assign_st := group_stmts[si][len(group_stmts[si]) - 1]
+			clear(&dep_set)
+			init_stmt_dep_globals(program, group_stmts[si][:], assign_st, proc_globals, proc_callees, proc_done, &dep_set)
+			for g in dep_set {
+				if sj, found := slot_of_target[g]; found {
+					full_deps[si][sj] = true
+				}
+			}
+			clear(&dep_set)
+			init_direct_dep_globals(program, group_stmts[si][:], assign_st, &dep_set)
+			for g in dep_set {
+				if sj, found := slot_of_target[g]; found {
+					direct_deps[si][sj] = true
+				}
+			}
+		}
+		delete(dep_set)
+		delete(slot_of_target)
+		emitted := make([]bool, ngroups)
+		ordered: [dynamic]int
+		ordered = make([dynamic]int, 0, ngroups)
+		for len(ordered) < ngroups {
+			best := -1
+			best_pos := 0
+			for si in 0 ..< ngroups {
+				if emitted[si] {
+					continue
+				}
+				ready := true
+				for sj in 0 ..< ngroups {
+					if full_deps[si][sj] && !emitted[sj] {
+						ready = false
+						break
+					}
+				}
+				if !ready {
+					continue
+				}
+				key_si := dyn_target_key(program, group_target[si])
+				if best < 0 || key_si < best_pos || (key_si == best_pos && group_target[si] < group_target[best]) {
+					best = si
+					best_pos = key_si
+				}
+			}
+			if best < 0 {
+				break
+			}
+			emitted[best] = true
+			append_fast(&ordered, best)
+		}
+		if len(ordered) < ngroups {
+			// Stalled: report cycles in the direct-reference subgraph
+			// (the reference rejects only those), then emit the rest
+			// fewest-remaining-dependencies first.
+			direct_cycle := false
+			{
+				// Peel nodes with no direct deps on unpeeled groups;
+				// what remains is on or downstream of a direct cycle.
+				peeled := make([]bool, ngroups)
+				defer delete(peeled)
+				for {
+					peeled_any := false
+					for si in 0 ..< ngroups {
+						if emitted[si] || peeled[si] {
+							continue
+						}
+						free := true
+						for sj in 0 ..< ngroups {
+							if direct_deps[si][sj] && !emitted[sj] && !peeled[sj] {
+								free = false
+								break
+							}
+						}
+						if free {
+							peeled[si] = true
+							peeled_any = true
+						}
+					}
+					if !peeled_any {
+						break
+					}
+				}
+				// A cycle member is an unpeeled, unemitted group that
+				// reaches itself through direct deps within the
+				// unpeeled set (downstream-only nodes peel once cycle
+				// members are conceptually removed, so test reachability
+				// from the node back to itself).
+				for si in 0 ..< ngroups {
+					if emitted[si] || peeled[si] {
+						continue
+					}
+					// BFS over direct deps restricted to unpeeled set.
+					reaches_self := false
+					seen_r := make(map[int]bool)
+					stack_r: [dynamic]int
+					for sj in 0 ..< ngroups {
+						if direct_deps[si][sj] && !emitted[sj] && !peeled[sj] {
+							append_fast(&stack_r, sj)
+						}
+					}
+					for len(stack_r) > 0 {
+						cur_r := stack_r[len(stack_r) - 1]
+						resize(&stack_r, len(stack_r) - 1)
+						if cur_r == si {
+							reaches_self = true
+							break
+						}
+						if seen_r[cur_r] {
+							continue
+						}
+						seen_r[cur_r] = true
+						for sj in 0 ..< ngroups {
+							if direct_deps[cur_r][sj] && !emitted[sj] && !peeled[sj] && !seen_r[sj] {
+								append_fast(&stack_r, sj)
+							}
+						}
+					}
+					delete(stack_r)
+					delete(seen_r)
+					if reaches_self {
+						tg_c := group_target[si]
+						diag.add(diags, program.globals[tg_c].pos, "Cyclic initialization of '%s'", program.globals[tg_c].name)
+						direct_cycle = true
+					}
+				}
+			}
+			for len(ordered) < ngroups {
+				best := -1
+				best_key1 := 0
+				best_pos := 0
+				for si in 0 ..< ngroups {
+					if emitted[si] {
+						continue
+					}
+					rem_deps := 0
+					for sj in 0 ..< ngroups {
+						if full_deps[si][sj] && !emitted[sj] {
+							rem_deps += 1
+						}
+					}
+					key_si := dyn_target_key(program, group_target[si])
+					if best < 0 || rem_deps < best_key1 || (rem_deps == best_key1 && (key_si < best_pos || (key_si == best_pos && group_target[si] < group_target[best]))) {
+						best = si
+						best_key1 = rem_deps
+						best_pos = key_si
+					}
+				}
+				emitted[best] = true
+				append_fast(&ordered, best)
+			}
+			if direct_cycle {
+				ok_all = false
+			}
+		}
+		// Reassemble: groups in order, then any trailing statements.
+		new_stmts: [dynamic]^checked.Stmt
+		new_stmts = make([dynamic]^checked.Stmt, 0, len(p.stmts))
+		for si in ordered {
+			for st in group_stmts[si] {
+				append_fast(&new_stmts, st)
+			}
+		}
+		for st in trailing {
+			append_fast(&new_stmts, st)
+		}
+		resize(&p.stmts, 0)
+		append(&p.stmts, ..new_stmts[:])
+		delete(new_stmts)
+		delete(trailing)
+		delete(emitted)
+		delete(ordered)
+		for &row in full_deps { delete(row) }
+		delete(full_deps)
+		for &row in direct_deps { delete(row) }
+		delete(direct_deps)
+	}
+	return ok_all
+}
+
 Template_Scan_State :: struct {
 	buckets:  map[string][dynamic]int,
 	suffixes: map[string]bool,
@@ -50192,6 +50683,32 @@ expr_references_global :: proc(e: ^ast.Expr, program: ^checked.Program) -> bool 
 	return false
 }
 
+// ast_expr_references_global reports whether an AST initializer
+// expression mentions the given global directly (not through a
+// procedure body). Used to tell a direct self-read (a cycle) from a
+// read through a called procedure (which the reference orders but
+// does not reject).
+@(private)
+ast_expr_references_global :: proc(e: ^ast.Expr, program: ^checked.Program, gi: int) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Ident && e.name != "" && find_global(program, e.name) == gi {
+		return true
+	}
+	if ast_expr_references_global(e.left, program, gi) { return true }
+	if ast_expr_references_global(e.right, program, gi) { return true }
+	if ast_expr_references_global(e.low, program, gi) { return true }
+	if ast_expr_references_global(e.high, program, gi) { return true }
+	for a in e.args {
+		if ast_expr_references_global(a, program, gi) { return true }
+	}
+	for a in e.key_exprs {
+		if ast_expr_references_global(a, program, gi) { return true }
+	}
+	return false
+}
+
 make_stub_proc :: proc(program2: ^checked.Program, tt2: ^types.Table, name: string, param_types: []types.ID, return_types: []types.ID, variadic_index: int, variadic_elem: types.ID) {
 	cp := checked.Procedure{name = name, has_context = false, context_local = -1, variadic_index = variadic_index, variadic_elem = variadic_elem, is_variadic = variadic_index >= 0}
 	param_names := [4]string{"a", "b", "c", "d"}
@@ -56152,7 +56669,7 @@ types.add_alias(&program.types, cd.name, tid)
 					global_valid = false
 					continue
 				}
-				if self_read_sl {
+				if self_read_sl && ast_expr_references_global(gd.expr, &program, i) {
 					resize(&diags.items, nd_slice_g)
 					cleanup_any_inits(&lit_inits, buf_sl)
 					diag.add(diags, gd.pos, "Cyclic initialization of '%s'", gd.name)
@@ -56278,7 +56795,7 @@ types.add_alias(&program.types, cd.name, tid)
 				global_valid = false
 				continue
 			}
-			if self_read_agg {
+			if self_read_agg && ast_expr_references_global(gd.expr, &program, i) {
 				resize(&diags.items, nd_agg)
 				truncate_global_inits(&program, i, inits_saved_agg)
 				delete(buf)
@@ -56419,7 +56936,7 @@ types.add_alias(&program.types, cd.name, tid)
 				global_valid = false
 				continue
 			}
-			if self_read_any {
+			if self_read_any && ast_expr_references_global(gd.expr, &program, i) {
 				resize(&diags.items, nd_any)
 				cleanup_any_inits(&local_v_inits, buf_v)
 				diag.add(diags, gd.pos, "Cyclic initialization of '%s'", gd.name)
@@ -56538,7 +57055,7 @@ types.add_alias(&program.types, cd.name, tid)
 				global_valid = false
 				continue
 			}
-			if self_read_agg {
+			if self_read_agg && ast_expr_references_global(gd.expr, &program, i) {
 				resize(&diags.items, nd_agg)
 				truncate_global_inits(&program, i, inits_saved_agg)
 				delete(buf)
@@ -56762,7 +57279,7 @@ types.add_alias(&program.types, cd.name, tid)
 					global_valid = false
 					continue
 				}
-				if self_read_sl {
+				if self_read_sl && ast_expr_references_global(gd.expr, &program, i) {
 					resize(&diags.items, nd_slice_g)
 					cleanup_any_inits(&lit_inits, buf_sl)
 					diag.add(diags, gd.pos, "Cyclic initialization of '%s'", gd.name)
@@ -56864,7 +57381,7 @@ types.add_alias(&program.types, cd.name, tid)
 		{
 			tainted_g, dep_dynamic_g, any_var_g, self_read_g := global_init_read_scan(&program, global_init_done, i, const_env.pending_global_reads[:], pd_start)
 			resize(&const_env.pending_global_reads, pd_start)
-			if self_read_g && val_ok {
+			if self_read_g && val_ok && ast_expr_references_global(gd.expr, &program, i) {
 				resize(&diags.items, nd_gd)
 				diag.add(diags, gd.pos, "Cyclic initialization of '%s'", gd.name)
 				global_valid = false
@@ -57943,6 +58460,9 @@ types.add_alias(&program.types, cd.name, tid)
 	destroy_template_scan_indexes(&tmp_c)
 	destroy_ast_nested_origins(&tmp_c)
 	if !check_export_foreign_clashes(file, &program, diags) {
+		valid = false
+	}
+	if valid && !order_global_init_stmts(&program, diags) {
 		valid = false
 	}
 	if !valid {
