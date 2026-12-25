@@ -10709,7 +10709,7 @@ import "base:runtime"
 P :: struct { x, y: int }
 buf: [4096]byte
 used: int
-bump_alloc :: proc "contextless" (data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+bump_alloc :: proc (data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]byte, runtime.Allocator_Error) {
 	switch mode {
 	case .Alloc, .Alloc_Non_Zeroed:
 		a := (used + alignment - 1) &~ (alignment - 1)
