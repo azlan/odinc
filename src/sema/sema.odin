@@ -58462,6 +58462,49 @@ types.add_alias(&program.types, cd.name, tid)
 	if !check_export_foreign_clashes(file, &program, diags) {
 		valid = false
 	}
+	{
+		// @(init) procedures run after all global initializers, in
+		// declaration order; @(fini) procedures run in reverse
+		// declaration order (the reference sorts both by source
+		// position). The canonical proc reorder would otherwise run
+		// them in name order.
+		seen_if := make([]bool, len(program.procs))
+		defer delete(seen_if)
+		for ai_if in 0 ..< len(file.procs) {
+			if ai_if >= len(proc_index_of_apd) {
+				break
+			}
+			pi_if := proc_index_of_apd[ai_if]
+			if pi_if >= 0 && pi_if < len(program.procs) && program.procs[pi_if].is_init && !seen_if[pi_if] {
+				seen_if[pi_if] = true
+				append_fast(&program.init_procs, pi_if)
+			}
+		}
+		for ai_if := len(file.procs) - 1; ai_if >= 0; ai_if -= 1 {
+			if ai_if >= len(proc_index_of_apd) {
+				continue
+			}
+			pi_if := proc_index_of_apd[ai_if]
+			if pi_if >= 0 && pi_if < len(program.procs) && program.procs[pi_if].is_fini && !seen_if[pi_if] {
+				seen_if[pi_if] = true
+				append_fast(&program.fini_procs, pi_if)
+			}
+		}
+		// Procedures materialized from package interfaces have no AST
+		// declaration here; append them in program order.
+		for &cp_if, pi_if in program.procs {
+			if cp_if.is_init && !seen_if[pi_if] {
+				seen_if[pi_if] = true
+				append_fast(&program.init_procs, pi_if)
+			}
+		}
+		for &cp_if, pi_if in program.procs {
+			if cp_if.is_fini && !seen_if[pi_if] {
+				seen_if[pi_if] = true
+				append_fast(&program.fini_procs, pi_if)
+			}
+		}
+	}
 	if valid && !order_global_init_stmts(&program, diags) {
 		valid = false
 	}

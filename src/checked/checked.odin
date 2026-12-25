@@ -418,6 +418,12 @@ Program :: struct {
 	globals_declared_index: strtab.Str_Table(int),
 	globals_declared_indexed: int,
 	global_init_procs: [dynamic]int,
+	// @(init) procedures in source (declaration) order and @(fini)
+	// procedures in reverse source order: the entry stub calls them in
+	// list order. Empty on programs restored from an older-format
+	// record, where the backends fall back to scanning the proc list.
+	init_procs: [dynamic]int,
+	fini_procs: [dynamic]int,
 	foreign_lib_specs: [dynamic]Foreign_Lib_Spec,
 	// Resolved constant values (and constant-evaluated globals) by declaration
 	// name, captured at the end of a check for the package interface cache.
@@ -565,6 +571,8 @@ destroy_program :: proc(program: ^Program) {
 	}
 	delete(program.globals)
 	delete(program.global_init_procs)
+	delete(program.init_procs)
+	delete(program.fini_procs)
 	for spec in program.foreign_lib_specs {
 		delete(spec.spec)
 		delete(spec.dir)
@@ -740,6 +748,19 @@ program_reorder_procs :: proc(program: ^Program) -> []int {
 		gip := program.global_init_procs[i]
 		if gip >= 0 && gip < n {
 			program.global_init_procs[i] = perm[gip]
+		}
+	}
+	// Init/fini lists keep their execution order across the remap.
+	for i in 0 ..< len(program.init_procs) {
+		ip_remap := program.init_procs[i]
+		if ip_remap >= 0 && ip_remap < n {
+			program.init_procs[i] = perm[ip_remap]
+		}
+	}
+	for i in 0 ..< len(program.fini_procs) {
+		fp_remap := program.fini_procs[i]
+		if fp_remap >= 0 && fp_remap < n {
+			program.fini_procs[i] = perm[fp_remap]
 		}
 	}
 	// The entry stub calls them in list order: canonical afterwards.

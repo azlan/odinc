@@ -30520,21 +30520,37 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			ginit_off := call_rel32(&m.e)
 			append(&m.call_fixups, Call_Fixup{disp_offset = ginit_off, callee = gi_dyn})
 		}
-	for ip in 0 ..< proc_count {
-			if program.procs[ip].is_init {
+	if len(program.init_procs) > 0 {
+			for ip in program.init_procs {
 				xor_r32_r32(&m.e, .RDI, .RDI)
 				init_off := call_rel32(&m.e)
 				append(&m.call_fixups, Call_Fixup{disp_offset = init_off, callee = ip})
+			}
+		} else {
+			for ip in 0 ..< proc_count {
+				if program.procs[ip].is_init {
+					xor_r32_r32(&m.e, .RDI, .RDI)
+					init_off := call_rel32(&m.e)
+					append(&m.call_fixups, Call_Fixup{disp_offset = init_off, callee = ip})
+				}
 			}
 		}
 		main_call_off := call_rel32(&m.e)
 		append(&m.call_fixups, Call_Fixup{disp_offset = main_call_off, callee = main_index})
 		push_r64(&m.e, .RAX)
-		for fp := proc_count - 1; fp >= 0; fp -= 1 {
-			if program.procs[fp].is_fini {
+		if len(program.fini_procs) > 0 {
+			for fp in program.fini_procs {
 				xor_r32_r32(&m.e, .RDI, .RDI)
 				fini_off := call_rel32(&m.e)
 				append(&m.call_fixups, Call_Fixup{disp_offset = fini_off, callee = fp})
+			}
+		} else {
+			for fp := proc_count - 1; fp >= 0; fp -= 1 {
+				if program.procs[fp].is_fini {
+					xor_r32_r32(&m.e, .RDI, .RDI)
+					fini_off := call_rel32(&m.e)
+					append(&m.call_fixups, Call_Fixup{disp_offset = fini_off, callee = fp})
+				}
 			}
 		}
 		pop_r64(&m.e, .RAX)
@@ -30595,22 +30611,38 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			ginit_off := call_rel32(&m.e)
 			append(&m.call_fixups, Call_Fixup{disp_offset = ginit_off, callee = gi_dyn})
 		}
-	for ip2 in 0 ..< proc_count {
-			if program.procs[ip2].is_init {
+	if len(program.init_procs) > 0 {
+			for ip2 in program.init_procs {
 				xor_r32_r32(&m.e, .RDI, .RDI)
 				init_off2 := call_rel32(&m.e)
 				append(&m.call_fixups, Call_Fixup{disp_offset = init_off2, callee = ip2})
+			}
+		} else {
+			for ip2 in 0 ..< proc_count {
+				if program.procs[ip2].is_init {
+					xor_r32_r32(&m.e, .RDI, .RDI)
+					init_off2 := call_rel32(&m.e)
+					append(&m.call_fixups, Call_Fixup{disp_offset = init_off2, callee = ip2})
+				}
 			}
 		}
 		if !m.shared {
 			main_call_off := call_rel32(&m.e)
 			append(&m.call_fixups, Call_Fixup{disp_offset = main_call_off, callee = main_index})
 			push_r64(&m.e, .RAX)
-			for fp2 := proc_count - 1; fp2 >= 0; fp2 -= 1 {
-				if program.procs[fp2].is_fini {
+			if len(program.fini_procs) > 0 {
+				for fp2 in program.fini_procs {
 					xor_r32_r32(&m.e, .RDI, .RDI)
 					fini_off2 := call_rel32(&m.e)
 					append(&m.call_fixups, Call_Fixup{disp_offset = fini_off2, callee = fp2})
+				}
+			} else {
+				for fp2 := proc_count - 1; fp2 >= 0; fp2 -= 1 {
+					if program.procs[fp2].is_fini {
+						xor_r32_r32(&m.e, .RDI, .RDI)
+						fini_off2 := call_rel32(&m.e)
+						append(&m.call_fixups, Call_Fixup{disp_offset = fini_off2, callee = fp2})
+					}
 				}
 			}
 			pop_r64(&m.e, .RAX)

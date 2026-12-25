@@ -1532,6 +1532,14 @@ program_export :: proc(w: ^persist.Writer, p: ^Program, file: ^ast.File, proc_in
 		put_generic_inst(w, g)
 	}
 	put_int_bool_map(w, p.generic_types_covered)
+	persist.put_u32(w, u32(len(p.init_procs)))
+	for v in p.init_procs {
+		persist.put_int(w, v)
+	}
+	persist.put_u32(w, u32(len(p.fini_procs)))
+	for v in p.fini_procs {
+		persist.put_int(w, v)
+	}
 	return true
 }
 
@@ -1712,6 +1720,26 @@ program_import :: proc(r: ^persist.Reader, p: ^Program, file: ^ast.File, proc_in
 	}
 	p.generic_types_covered = get_int_bool_map(r)
 	if !pcheck(r, "generic_types_covered") { return false }
+	// Init/fini proc lists were appended after the original format;
+	// older records simply end here.
+	if r.ok && r.off < len(r.data) {
+		n_ip := int(persist.get_u32(r))
+		if !r.ok || n_ip < 0 || n_ip > 1 << 24 {
+			return false
+		}
+		p.init_procs = make([dynamic]int, n_ip)
+		for i in 0 ..< n_ip {
+			p.init_procs[i] = persist.get_int(r)
+		}
+		n_fp := int(persist.get_u32(r))
+		if !r.ok || n_fp < 0 || n_fp > 1 << 24 {
+			return false
+		}
+		p.fini_procs = make([dynamic]int, n_fp)
+		for i in 0 ..< n_fp {
+			p.fini_procs[i] = persist.get_int(r)
+		}
+	}
 	if !r.ok {
 		if serialize_debug { fmt.eprintfln("checked import: program reader failed (off %d len %d)", r.off, len(r.data)) }
 		return false
