@@ -6825,9 +6825,11 @@ main :: proc() -> int {
 	return 42
 }'
 
-# for over a string (rune value + byte index), over a cstring (the runtime NUL
-# walk) and over a string16 (UTF-16 code units), including multi-byte runes.
-ssa_emit_and_run for_string_ssa count,total,cstr_sum,s16_sum,ptr_sum 'package main
+# for over a string (rune value + byte index) and over a string16
+# (UTF-16 code units), including multi-byte runes. (Iterating a cstring is
+# rejected by the reference and by odinc - see expect_reject
+# iterate_cstring.)
+ssa_emit_and_run for_string_ssa count,total,s16_sum,ptr_sum 'package main
 
 count :: #force_no_inline proc(s: string) -> (runes: int, last: int) {
 	for c, i in s {
@@ -6841,14 +6843,6 @@ total :: #force_no_inline proc(s: string) -> int {
 	n := 0
 	for c in s {
 		n += int(c)
-	}
-	return n
-}
-
-cstr_sum :: #force_no_inline proc(s: cstring) -> int {
-	n := 0
-	for c, i in s {
-		n += i + int(c)
 	}
 	return n
 }
@@ -6874,14 +6868,13 @@ main :: proc() -> int {
 	if r != 5 { return 1 }
 	if b != 5 { return 2 }
 	if total("héllo") != 664 { return 3 }
-	if cstr_sum("abc") != 297 { return 4 }
 	n, last := s16_sum("héllo 世界")
-	if n <= 0 { return 5 }
-	if last != 7 { return 6 }
+	if n <= 0 { return 4 }
+	if last != 7 { return 5 }
 	str := "héllo"
 	pn, plast := ptr_sum(&str)
-	if pn != 664 { return 7 }
-	if plast != 5 { return 8 }
+	if pn != 664 { return 6 }
+	if plast != 5 { return 7 }
 	return 42
 }'
 

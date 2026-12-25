@@ -47295,7 +47295,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				return check_stmt(c, block)
 			}
 		}
-		if iter_is_cstring && (stmt.expr.kind != .Call || nret == 1) {
+		if iter_is_cstring && !stmt.unroll && (stmt.expr.kind != .Call || nret == 1) {
 			// The reference iterates only string/string16 as text: a
 			// cstring (or ^cstring, or a distinct cstring) operand is
 			// rejected ("Cannot iterate over 'x' of type 'cstring'").
