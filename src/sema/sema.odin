@@ -4803,7 +4803,14 @@ const_exec_stmts :: proc(env: ^Const_Env, stmts: []^ast.Stmt) -> (ret_val: Const
 			return Const_Value{type = types.INT}, .Return, true
 		case .Expr:
 			if stmt.expr != nil {
-				_, _ = const_eval_expr(env, stmt.expr, false)
+				_, expr_ok := const_eval_expr(env, stmt.expr, false)
+				// A statement call the interpreter cannot run faithfully
+				// (it assigns a global, allocates, ...) makes the whole
+				// body non-constant: swallowing the failure would fold
+				// the outer call and silently drop the side effects.
+				if !expr_ok && stmt.expr.kind == .Call {
+					return {}, .Normal, false
+				}
 			}
 		case .Using:
 			continue
