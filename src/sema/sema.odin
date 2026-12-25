@@ -27298,7 +27298,13 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			expr.args = nil
 			return true
 		}
-		if want_kind == .Pointer || want_kind == .Multi_Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString || want_kind == .Procedure || want_kind == .Rawptr || want_kind == .Any || want_kind == .Union || want_kind == .Bit_Set || want_kind == .Typeid || want_kind == .Map || want_kind == .Dynamic || want_kind == .Soa || want_kind == .Soa_Pointer || types.is_enum(tt, want) {
+		if want_kind == .Pointer || want_kind == .Multi_Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString || want_kind == .Procedure || want_kind == .Rawptr || want_kind == .Any || want_kind == .Union || want_kind == .Bit_Set || want_kind == .Typeid || want_kind == .Map || want_kind == .Soa || want_kind == .Soa_Pointer || types.is_enum(tt, want) {
+			expr.type = want
+			return true
+		}
+		// A fixed-capacity dynamic array is inline storage, not a header:
+		// nil does not convert to it (the reference rejects it).
+		if want_kind == .Dynamic && !types.info_of(tt, strip_distinct_id(tt, want)).is_fixed_cap {
 			expr.type = want
 			return true
 		}

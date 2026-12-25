@@ -31117,6 +31117,23 @@ main :: proc() -> int {
 	return 64
 }'
 
+# nil does not convert to a fixed-capacity dynamic array (inline storage,
+# not a header), in comparisons, assignments or through a distinct type.
+expect_reject fixed_dyn_nil_compare_rejected "nil" 'package main
+main :: proc() { f: [dynamic; 4]int; _ = f == nil }'
+
+expect_reject fixed_dyn_nil_assign_rejected "nil" 'package main
+main :: proc() { f: [dynamic; 4]int; f = nil }'
+
+build_and_run dyn_nil_compare_ok 0 'package main
+
+main :: proc() -> int {
+	d: [dynamic]int
+	if d != nil { return 1 }
+	d = nil
+	return 0
+}'
+
 # --- package identity and reached paths --------------------------------------
 # (official tests/issues/test_paths_identity) Two import spellings of the same
 # directory - the real name and a symlink to it - are ONE package.
