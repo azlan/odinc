@@ -16598,6 +16598,7 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	}
 	size_temp := alloc_temp(p, 8)
 	zero_alloc_l := new_label(p)
+	nil_alloc_l := new_label(p)
 	done_l := new_label(p)
 	write_header_l := new_label(p)
 	ov_l := new_label(p)
@@ -16630,6 +16631,14 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	mov_r64_m64(e, .RCX, .RBP, -i32(size_temp))
 	test_r64_r64(e, .RCX, .RCX)
 	emit_jcc(p, .E, zero_alloc_l)
+	// A nil allocator procedure answers (nil, nil) without a call; the
+	// header's len/cap then stay zero like a failed allocation (the
+	// zeroing happens at nil_alloc_l below).
+	if use_allocator {
+		mov_r64_m64(e, .RAX, .RBP, -i32(proc_temp))
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, nil_alloc_l)
+	}
 	if use_allocator {
 		align_temp := alloc_temp(p, 8)
 		old_size_temp := alloc_temp(p, 8)
@@ -16670,6 +16679,14 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		mov_m64_r64(e, .RBP, base, .RAX)
 		emit_jmp(p, write_header_l)
 	}
+	bind_label(p, nil_alloc_l)
+	xor_r32_r32(e, .RAX, .RAX)
+	mov_m64_r64(e, .RBP, -i32(size_temp), .RAX)
+	mov_m64_r64(e, .RBP, -i32(len_temp), .RAX)
+	if is_dynamic {
+		mov_m64_r64(e, .RBP, -i32(cap_temp), .RAX)
+	}
+	emit_jmp(p, write_header_l)
 	bind_label(p, zero_alloc_l)
 	bind_label(p, write_header_l)
 	// Odin make zero-initializes; allocator blocks may be recycled.
@@ -16716,9 +16733,15 @@ emit_new_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		alloc_expr = expr.args[0]
 	}
 	elem_type := types.elem_of(tt, expr.type)
-	size := types.size_of(tt, elem_type)
+	real_size := types.size_of(tt, elem_type)
+	size := real_size
 	if size < 1 {
 		size = 1
+	}
+	// A zero-sized type never reaches the allocator: new returns nil.
+	if real_size == 0 {
+		xor_r32_r32(e, .RAX, .RAX)
+		return err_temp
 	}
 	info := get_allocator_backend_info(p)
 	if info.available {
@@ -16738,10 +16761,16 @@ emit_new_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 			old_size_temp := alloc_temp(p, 8)
 			xor_r32_r32(e, .RAX, .RAX)
 			mov_m64_r64(e, .RBP, -i32(old_size_temp), .RAX)
+			// A nil allocator procedure answers (nil, nil) without a
+			// call, like mem_alloc_bytes.
+			nil_l := new_label(p)
+			fail_l := new_label(p)
+			done_l := new_label(p)
+			mov_r64_m64(e, .RAX, .RBP, -i32(proc_temp))
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, nil_l)
 			res_data, _, res_err, ok_alloc := emit_allocator_invoke_temps(p, info, 0, size_temp, align_temp, -1, old_size_temp, proc_temp, data_temp)
 			if ok_alloc {
-				fail_l := new_label(p)
-				done_l := new_label(p)
 				if info.ret_err_type != types.INVALID {
 					emit_load_value_from_rbp(p, info.ret_err_type, -i32(res_err))
 					test_r64_r64(e, .RAX, .RAX)
@@ -16755,6 +16784,9 @@ emit_new_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 				peep_cache_clear(e)
 				code_u8(&e.code, 0xF3); code_u8(&e.code, 0xAA) // rep stosb
 				pop_r64(e, .RAX)
+				emit_jmp(p, done_l)
+				bind_label(p, nil_l)
+				xor_r32_r32(e, .RAX, .RAX)
 				emit_jmp(p, done_l)
 				bind_label(p, fail_l)
 				if info.ret_err_type != types.INVALID {
