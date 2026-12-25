@@ -8020,6 +8020,11 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			if !value_ok {
 				return {}, false
 			}
+			// offset_of is typed uintptr in the reference; size_of and
+			// align_of are untyped integers (the default int type here).
+			if e.name == "offset_of" {
+				return Const_Value{type = types.find_named(env.tt, "uintptr"), int_value = value}, true
+			}
 			return Const_Value{type = types.INT, int_value = value}, true
 		}
 		if ce_cb == "log2" || ce_cb == "constant_log2" {
@@ -38437,7 +38442,15 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 			}
 			out := new_expr(c)
 			out.kind = .Int_Literal
+			// offset_of yields uintptr in the reference; size_of and
+			// align_of are untyped integers (the default int type here).
 			out.type = types.INT
+			if call_cb == "offset_of" {
+				out.type = types.find_named(&c.program.types, "uintptr")
+				if out.type == types.INVALID {
+					out.type = types.UINT
+				}
+			}
 			out.pos = e.pos
 			out.int_value = value
 			return out
