@@ -85,12 +85,41 @@ Scopes :: struct {
 	marks: [dynamic]int,
 	usings: [dynamic]^checked.Expr,
 	using_marks: [dynamic]int,
+	// Entities brought into scope by `using <enum type>` and
+	// `using <package>`: enum members and exported package declarations,
+	// resolved like ordinary file-scope entities but shadowed per layer.
+	entity_usings: [dynamic]Entity_Using,
+	entity_using_marks: [dynamic]int,
+}
+
+// Entity_Using_Kind is the sort of declaration an entity using binds.
+ @(private)
+Entity_Using_Kind :: enum u8 { Enum_Member, Global_Var, Proc, Template, Const, Type }
+
+@(private)
+Entity_Using :: struct {
+	name: string,
+	// Identity of the source entity: re-`using` the same enum/package is
+	// idempotent in the reference (the same entity is inserted twice),
+	// while two different entities under one name collide.
+	identity: u64,
+	kind: Entity_Using_Kind,
+	enum_type: types.ID,
+	int_value: u64,
+	global: int,
+	callee: int,
+	type_id: types.ID,
+	const_value: Const_Value,
+	// Flattened declaration name (package members only): the call path
+	// routes through it so ordinary resolution finds the declaration.
+	mangled: string,
 }
 
 @(private)
 scopes_push :: proc(s: ^Scopes) {
 	append_fast(&s.marks, len(s.entries))
 	append_fast(&s.using_marks, len(s.usings))
+	append_fast(&s.entity_using_marks, len(s.entity_usings))
 }
 
 @(private)
@@ -101,6 +130,9 @@ scopes_pop :: proc(s: ^Scopes) {
 	using_mark := s.using_marks[len(s.using_marks) - 1]
 	resize(&s.using_marks, len(s.using_marks) - 1)
 	resize(&s.usings, using_mark)
+	entity_mark := s.entity_using_marks[len(s.entity_using_marks) - 1]
+	resize(&s.entity_using_marks, len(s.entity_using_marks) - 1)
+	resize(&s.entity_usings, entity_mark)
 }
 
 @(private)
@@ -134,6 +166,357 @@ scopes_declare :: proc(s: ^Scopes, name: string, local: int) -> bool {
 		return false
 	}
 	append_fast(&s.entries, Scope_Entry{name = name, local = local})
+	return true
+}
+
+// ---- Layered scope resolution for `using` ----
+//
+// Scope layers mirror the reference scope chain: layer 0 is the procedure
+// (parameter) scope, layer 1 its body, deeper layers nested blocks. A name
+// resolves in the innermost layer that binds it, whatever kind of binding
+// (local, struct-using field, entity using) that layer holds; two bindings
+// of one name in a single layer are a namespace collision, diagnosed where
+// the second binding is inserted.
+
+@(private)
+scope_layer_count :: proc(s: ^Scopes) -> int {
+	return max(1, len(s.marks))
+}
+
+@(private)
+scope_range :: proc(marks: []int, total: int, layer: int) -> (lo: int, hi: int) #no_bounds_check {
+	if len(marks) == 0 {
+		return 0, total
+	}
+	lo = marks[layer]
+	hi = marks[layer + 1] if layer + 1 < len(marks) else total
+	return
+}
+
+@(private)
+scope_current_layer :: proc(s: ^Scopes) -> int {
+	return len(s.marks) - 1 if len(s.marks) > 0 else 0
+}
+
+// using_base_field_names lists the names a `using` of a value of type
+// `base_type` brings into scope: the struct's fields plus, recursively,
+// the fields promoted through `using` fields (a using field's own name
+// included). Cycles stop at the repeated type.
+@(private)
+collect_using_field_names :: proc(tt: ^types.Table, id_in: types.ID, out: ^[dynamic]string, stack: ^[dynamic]types.ID) {
+	id := id_in
+	if types.kind_of(tt, id) == .Pointer {
+		id = types.elem_of(tt, id)
+	}
+	id = strip_distinct_id(tt, id)
+	k := types.kind_of(tt, id)
+	if k == .Soa {
+		id = strip_distinct_id(tt, types.info_of(tt, id).elem)
+		k = types.kind_of(tt, id)
+	}
+	if k != .Struct {
+		return
+	}
+	for sid in stack {
+		if sid == id {
+			return
+		}
+	}
+	append_fast(stack, id)
+	defer resize(stack, len(stack) - 1)
+	data := types.struct_data(tt, id)
+	for f in data.fields {
+		seen := false
+		for n in out {
+			if n == f.name {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			append_fast(out, f.name)
+		}
+		if f.is_using {
+			collect_using_field_names(tt, f.type, out, stack)
+		}
+	}
+}
+
+@(private)
+using_base_field_names :: proc(tt: ^types.Table, base_type: types.ID) -> [dynamic]string {
+	out: [dynamic]string
+	stack: [dynamic]types.ID
+	defer delete(stack)
+	collect_using_field_names(tt, base_type, &out, &stack)
+	return out
+}
+
+// struct_using_provides reports whether any struct `using` added in
+// `layer` brings `name` into scope.
+@(private)
+struct_using_provides :: proc(c: ^Checker, layer: int, name: string) -> bool {
+	ulo, uhi := scope_range(c.scopes.using_marks[:], len(c.scopes.usings), layer)
+	for ui in ulo ..< uhi {
+		names := using_base_field_names(&c.program.types, c.scopes.usings[ui].type)
+		found := false
+		for n in names {
+			if n == name {
+				found = true
+				break
+			}
+		}
+		delete(names)
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+// entity_using_provides reports whether any entity `using` added in
+// `layer` binds `name`.
+@(private)
+entity_using_provides :: proc(c: ^Checker, layer: int, name: string) -> bool {
+	tlo, thi := scope_range(c.scopes.entity_using_marks[:], len(c.scopes.entity_usings), layer)
+	for ti in tlo ..< thi {
+		if c.scopes.entity_usings[ti].name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// name_bound_in_current_layer reports whether any binding in the current
+// layer (local, struct using or entity using) already binds `name`.
+@(private)
+name_bound_in_current_layer :: proc(c: ^Checker, name: string) -> bool {
+	if scopes_lookup_current(&c.scopes, name) {
+		return true
+	}
+	layer := scope_current_layer(&c.scopes)
+	return struct_using_provides(c, layer, name) || entity_using_provides(c, layer, name)
+}
+
+// named_result_collision reports whether inserting `name` in the current
+// layer collides with a named result: the reference checks the procedure
+// scope directly above the body scope for result entities.
+@(private)
+named_result_collision :: proc(c: ^Checker, name: string) -> bool {
+	if c.procedure == nil || len(c.scopes.marks) < 2 || scope_current_layer(&c.scopes) != 1 {
+		return false
+	}
+	for ret in c.procedure.returns {
+		if ret.local >= 0 && ret.local < len(c.procedure.locals) && c.procedure.locals[ret.local].name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// using_base_field_expr resolves `name` through one struct/soa `using`
+// base. handled is false when the base does not provide the name; a
+// handled true with a nil expr means an error was diagnosed.
+@(private)
+using_base_field_expr :: proc(c: ^Checker, base_expr: ^checked.Expr, name: string, pos: int) -> (expr: ^checked.Expr, handled: bool) {
+	struct_id := base_expr.type
+	if types.kind_of(&c.program.types, struct_id) == .Pointer {
+		struct_id = types.elem_of(&c.program.types, struct_id)
+	}
+	if types.kind_of(&c.program.types, struct_id) == .Soa_Pointer {
+		struct_id = types.info_of(&c.program.types, struct_id).elem
+		struct_id = types.info_of(&c.program.types, struct_id).elem
+	}
+	if types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)) == .Soa {
+		// `using s: #soa[]P` promotes P's columns by name.
+		soa_id_u := strip_distinct_id(&c.program.types, struct_id)
+		for col_u in types.struct_data(&c.program.types, soa_id_u).fields {
+			if col_u.name == name {
+				out_u := new_expr(c)
+				out_u.kind = .Field
+				out_u.pos = pos
+				out_u.left = base_expr
+				out_u.field_offset = col_u.offset
+				out_u.type = col_u.type
+				if types.info_of(&c.program.types, soa_id_u).soa_kind != 1 {
+					// A column of an #soa slice/dynamic array is a slice of its
+					// `len` elements; #soa[dynamic; N]T stores them inline.
+					fk_u := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, col_u.type))
+					if fk_u == .Array || fk_u == .Multi_Pointer {
+						if types.info_of(&c.program.types, soa_id_u).soa_kind == 4 && !soa_column_base_is_addressable(&c.program.types, base_expr) {
+							diag.add(c.diags, pos, "Cannot take the column '%s' of an #soa array, value is not addressable", name)
+							return nil, true
+						}
+						out_u.is_soa_column = true
+						out_u.type = types.add_slice(&c.program.types, types.elem_of(&c.program.types, col_u.type))
+					}
+				}
+				return out_u, true
+			}
+		}
+		elem_u := strip_distinct_id(&c.program.types, types.info_of(&c.program.types, soa_id_u).elem)
+		if types.kind_of(&c.program.types, elem_u) == .Struct {
+			for ef_u in types.struct_data(&c.program.types, elem_u).fields {
+				if ef_u.name != name { continue }
+				is_split_u := false
+				for ti_u in 0 ..< len(ef_u.tag) - 8 {
+					if ef_u.tag[ti_u:ti_u+9] == "soa_split" { is_split_u = true; break }
+				}
+				if is_split_u {
+					if (types.info_of(&c.program.types, soa_id_u).soa_kind == 1 || types.info_of(&c.program.types, soa_id_u).soa_kind == 4) && !soa_column_base_is_addressable(&c.program.types, base_expr) {
+						diag.add(c.diags, pos, "Cannot take the column '%s.%s' of an #soa array, value is not addressable", "", name)
+						return nil, true
+					}
+					out_su := new_expr(c)
+					out_su.kind = .Field
+					out_su.pos = pos
+					out_su.left = base_expr
+					out_su.field_offset = ef_u.offset
+					out_su.type = types.add_soa(&c.program.types, ef_u.type, 2, 0)
+					out_su.or_index = 1
+					return out_su, true
+				}
+			}
+		}
+		return nil, false
+	}
+	if types.kind_of(&c.program.types, struct_id) != .Struct {
+		return nil, false
+	}
+	bf_use: Bit_Field_Info
+	ufp_path: [64]types.ID
+	if out := find_promoted_field_expr(c, base_expr, struct_id, name, pos, 0, &bf_use, ufp_path[:]); out != nil {
+		return out, true
+	}
+	return nil, false
+}
+
+@(private)
+Layered_Kind :: enum u8 { None, Local, Using_Field, Entity_Using }
+
+@(private)
+Layered_Result :: struct {
+	kind: Layered_Kind,
+	local: int,
+	expr: ^checked.Expr,
+	entity: int,
+	failed: bool,
+}
+
+// layered_resolve finds the winning binding for `name`: the innermost
+// layer binding it, checking locals, entity usings and struct usings
+// within each layer.
+@(private)
+layered_resolve :: proc(c: ^Checker, name: string, pos: int) -> Layered_Result {
+	s := &c.scopes
+	if len(s.usings) == 0 && len(s.entity_usings) == 0 {
+		if li := scopes_lookup(s, name); li >= 0 {
+			return {kind = .Local, local = li}
+		}
+		return {}
+	}
+	for layer := scope_layer_count(s) - 1; layer >= 0; layer -= 1 {
+		elo, ehi := scope_range(s.marks[:], len(s.entries), layer)
+		for i := ehi - 1; i >= elo; i -= 1 {
+			if s.entries[i].name == name {
+				return {kind = .Local, local = s.entries[i].local}
+			}
+		}
+		tlo, thi := scope_range(s.entity_using_marks[:], len(s.entity_usings), layer)
+		for i := thi - 1; i >= tlo; i -= 1 {
+			if s.entity_usings[i].name == name {
+				return {kind = .Entity_Using, entity = i}
+			}
+		}
+		ulo, uhi := scope_range(s.using_marks[:], len(s.usings), layer)
+		for i := uhi - 1; i >= ulo; i -= 1 {
+			if expr, handled := using_base_field_expr(c, s.usings[i], name, pos); handled {
+				return {kind = .Using_Field, expr = expr, failed = expr == nil}
+			}
+		}
+	}
+	return {}
+}
+
+// entity_identity hashes a using source entity for the idempotency check.
+@(private)
+entity_identity :: proc(kind: Entity_Using_Kind, key: string) -> u64 {
+	h: u64 = 1469598103934665603
+	h ~= u64(kind) + 0x9e3779b97f4a7c15
+	for i in 0 ..< len(key) {
+		h ~= u64(key[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+// entity_using_expr materializes the value expression for an entity using.
+@(private)
+entity_using_expr :: proc(c: ^Checker, ent: ^Entity_Using, pos: int) -> ^checked.Expr {
+	switch ent.kind {
+	case .Enum_Member:
+		out := new_expr(c)
+		out.kind = .Int_Literal
+		out.pos = pos
+		out.type = ent.enum_type
+		out.int_value = ent.int_value
+		return out
+	case .Global_Var:
+		out := new_expr(c)
+		out.kind = .Global
+		out.pos = pos
+		out.global = ent.global
+		out.type = c.program.globals[ent.global].type
+		return out
+	case .Proc:
+		out := new_expr(c)
+		out.kind = .Proc_Value
+		out.pos = pos
+		out.callee = ent.callee
+		out.type = proc_type_id_for_checked_proc(&c.program.types, &c.program.procs[ent.callee])
+		return out
+	case .Template:
+		synth := new(ast.Expr)
+		synth.kind = .Ident
+		synth.name = ent.mangled
+		synth.pos = pos
+		return check_expr(c, synth, false)
+	case .Const:
+		return checked_expr_from_const_value(c, pos, ent.name, ent.const_value)
+	case .Type:
+		out := new_expr(c)
+		out.kind = .Int_Literal
+		out.pos = pos
+		out.type = types.TYPEID
+		out.int_value = u64(ent.type_id)
+		return out
+	}
+	return nil
+}
+
+// insert_entity_using binds one enum member or package declaration in
+// the current layer, with the reference's collision rules.
+@(private)
+insert_entity_using :: proc(c: ^Checker, ent: Entity_Using, pos: int, shape: string) -> bool {
+	name := ent.name
+	if name == "" || name == "_" {
+		return true
+	}
+	layer := scope_current_layer(&c.scopes)
+	tlo, thi := scope_range(c.scopes.entity_using_marks[:], len(c.scopes.entity_usings), layer)
+	for ti in tlo ..< thi {
+		if c.scopes.entity_usings[ti].name == name {
+			if c.scopes.entity_usings[ti].identity == ent.identity {
+				return true
+			}
+			diag.add(c.diags, pos, "Namespace collision while 'using' %s of: %s", shape, name)
+			return false
+		}
+	}
+	if scopes_lookup_current(&c.scopes, name) || struct_using_provides(c, layer, name) || named_result_collision(c, name) {
+		diag.add(c.diags, pos, "Namespace collision while 'using' %s of: %s", shape, name)
+		return false
+	}
+	append_fast(&c.scopes.entity_usings, ent)
 	return true
 }
 
@@ -15915,6 +16298,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	delete(c.scopes.entries)
 	delete(c.scopes.marks)
 	delete(c.scopes.usings)
+	delete(c.scopes.entity_usings)
+	delete(c.scopes.entity_using_marks)
 	delete(c.scopes.using_marks)
 	resize(&tt.subst_names, saved_names_len)
 	resize(&tt.subst_ids, saved_ids_len)
@@ -30587,7 +30972,17 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.int_value = 0
 			return out
 		}
-		index := scopes_lookup(&c.scopes, e.name)
+		lay := layered_resolve(c, e.name, e.pos)
+		if lay.kind == .Using_Field {
+			if lay.failed {
+				return nil
+			}
+			return lay.expr
+		}
+		if lay.kind == .Entity_Using {
+			return entity_using_expr(c, &c.scopes.entity_usings[lay.entity], e.pos)
+		}
+		index := lay.local if lay.kind == .Local else -1
 		if index >= 0 {
 			// A nested generic procedure referenced through its alias
 			// local: the local's type is the unspecialized placeholder, so
@@ -30715,78 +31110,6 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					}
 					return out
 				}
-			}
-		}
-		for i := len(c.scopes.usings) - 1; i >= 0; i -= 1 {
-			base_expr := c.scopes.usings[i]
-			struct_id := base_expr.type
-			if types.kind_of(&c.program.types, struct_id) == .Pointer {
-				struct_id = types.elem_of(&c.program.types, struct_id)
-			}
-			if types.kind_of(&c.program.types, struct_id) == .Soa_Pointer {
-				struct_id = types.info_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)).elem
-				struct_id = types.info_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)).elem
-			}
-			if types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)) == .Soa {
-				// `using s: #soa[]P` promotes P's columns by name.
-				soa_id_u := strip_distinct_id(&c.program.types, struct_id)
-				for col_u in types.struct_data(&c.program.types, soa_id_u).fields {
-					if col_u.name == e.name {
-						out_u := new_expr(c)
-						out_u.kind = .Field
-						out_u.pos = e.pos
-						out_u.left = base_expr
-						out_u.field_offset = col_u.offset
-						out_u.type = col_u.type
-						if types.info_of(&c.program.types, soa_id_u).soa_kind != 1 {
-							// A column of an #soa slice/dynamic array is a slice of its
-							// `len` elements; #soa[dynamic; N]T stores them inline.
-							fk_u := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, col_u.type))
-							if fk_u == .Array || fk_u == .Multi_Pointer {
-								if types.info_of(&c.program.types, soa_id_u).soa_kind == 4 && !soa_column_base_is_addressable(&c.program.types, base_expr) {
-									diag.add(c.diags, e.pos, "Cannot take the column '%s' of an #soa array, value is not addressable", e.name)
-									return nil
-								}
-								out_u.is_soa_column = true
-								out_u.type = types.add_slice(&c.program.types, types.elem_of(&c.program.types, col_u.type))
-							}
-						}
-						return out_u
-					}
-				}
-				elem_u := strip_distinct_id(&c.program.types, types.info_of(&c.program.types, soa_id_u).elem)
-				if types.kind_of(&c.program.types, elem_u) == .Struct {
-					for ef_u in types.struct_data(&c.program.types, elem_u).fields {
-						if ef_u.name != e.name { continue }
-						is_split_u := false
-						for ti_u in 0 ..< len(ef_u.tag) - 8 {
-							if ef_u.tag[ti_u:ti_u+9] == "soa_split" { is_split_u = true; break }
-						}
-						if is_split_u {
-							if (types.info_of(&c.program.types, soa_id_u).soa_kind == 1 || types.info_of(&c.program.types, soa_id_u).soa_kind == 4) && !soa_column_base_is_addressable(&c.program.types, base_expr) {
-								diag.add(c.diags, e.pos, "Cannot take the column '%s.%s' of an #soa array, value is not addressable", expr_text(e.left), e.name)
-								return nil
-							}
-							out_su := new_expr(c)
-							out_su.kind = .Field
-							out_su.pos = e.pos
-							out_su.left = base_expr
-							out_su.field_offset = ef_u.offset
-							out_su.type = types.add_soa(&c.program.types, ef_u.type, 2, 0)
-							out_su.or_index = 1
-							return out_su
-						}
-					}
-				}
-				continue
-			}
-			if types.kind_of(&c.program.types, struct_id) != .Struct {
-				continue
-			}
-			bf_use: Bit_Field_Info
-			ufp_path: [64]types.ID
-			if out := find_promoted_field_expr(c, base_expr, struct_id, e.name, e.pos, 0, &bf_use, ufp_path[:]); out != nil {
-				return out
 			}
 		}
 
@@ -35795,6 +36118,30 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				return nil
 			}
 			return check_indirect_call(c, e, callee_expr, allow_multi)
+		}
+		if e.left == nil && e.name != "" {
+			// The layered winner for a bare callee: a struct-using field
+			// or an entity using in an inner layer shadows locals and
+			// package declarations in outer layers (and vice versa).
+			lay_call := layered_resolve(c, e.name, e.pos)
+			if lay_call.kind == .Using_Field {
+				if lay_call.failed {
+					return nil
+				}
+				return check_indirect_call(c, e, lay_call.expr, allow_multi)
+			}
+			if lay_call.kind == .Entity_Using {
+				ent_call := &c.scopes.entity_usings[lay_call.entity]
+				switch ent_call.kind {
+				case .Proc, .Template, .Global_Var:
+					e.name = ent_call.mangled
+				case .Enum_Member, .Const:
+					diag.add(c.diags, e.pos, "Cannot call a non-procedure: '%s'", e.name)
+					return nil
+				case .Type:
+					// A type name: conversion resolution below handles it.
+				}
+			}
 		}
 		if li := scopes_lookup(&c.scopes, e.name); li >= 0 {
 			callee_expr := new_expr(c)
@@ -55972,6 +56319,8 @@ types.add_alias(&program.types, cd.name, tid)
 		delete(c.scopes.entries)
 		delete(c.scopes.marks)
 		delete(c.scopes.usings)
+	delete(c.scopes.entity_usings)
+	delete(c.scopes.entity_using_marks)
 		delete(c.scopes.using_marks)
 		c.scopes = Scopes{}
 		c.procedure = nil
@@ -56091,6 +56440,8 @@ types.add_alias(&program.types, cd.name, tid)
 	delete(c.scopes.entries)
 	delete(c.scopes.marks)
 	delete(c.scopes.usings)
+	delete(c.scopes.entity_usings)
+	delete(c.scopes.entity_using_marks)
 	delete(c.scopes.using_marks)
 	delete(c.local_const_marks)
 	delete(c.alias_templates)
@@ -56673,6 +57024,8 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 		delete(c.scopes.entries)
 		delete(c.scopes.marks)
 		delete(c.scopes.usings)
+	delete(c.scopes.entity_usings)
+	delete(c.scopes.entity_using_marks)
 		delete(c.scopes.using_marks)
 		c.scopes = Scopes{}
 		scopes_push(&c.scopes)
@@ -56770,6 +57123,8 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 	delete(c.scopes.entries)
 	delete(c.scopes.marks)
 	delete(c.scopes.usings)
+	delete(c.scopes.entity_usings)
+	delete(c.scopes.entity_using_marks)
 	delete(c.scopes.using_marks)
 	s.const_env.diags = nil
 	return all_ok
