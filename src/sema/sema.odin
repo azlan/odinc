@@ -7695,7 +7695,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			}
 			// A constant conversion must be representable in the target
 			// (`X :: u8(300)` is rejected by the reference).
-			if !const_value_fits_target(env.tt, arg_val, target_type) {
+			if !const_value_fits_target(env.tt, arg_val, target_type, ast_wide_negated(e.args[0])) {
 				env.const_overflow_diag = true
 				diag.add(env.diags, e.pos, "Cannot cast '%s' as '%s' from '%s'", expr_text(e.args[0]), type_name(env.tt, target_type), type_name(env.tt, arg_val.type))
 				return {}, false
@@ -26742,7 +26742,7 @@ const_int_value_fits :: proc(tt: ^types.Table, v: u64, want: types.ID) -> bool {
 // exempt. Returns true for non-numeric targets and non-constant-shaped
 // values the caller could not classify.
 @(private)
-const_value_fits_target :: proc(tt: ^types.Table, cv: Const_Value, target: types.ID) -> bool {
+const_value_fits_target :: proc(tt: ^types.Table, cv: Const_Value, target: types.ID, wide_negated := false) -> bool {
 	tb := strip_distinct_id(tt, target)
 	if types.is_enum(tt, tb) {
 		return true
@@ -26760,7 +26760,15 @@ const_value_fits_target :: proc(tt: ^types.Table, cv: Const_Value, target: types
 		// the source width back into a sign and magnitude. A wide
 		// literal stores an unsigned magnitude directly, not a pattern.
 		lo, hi, neg := cv.int_value, cv.int_hi, false
-		if cv.int_wide {
+		if cv.int_wide && wide_negated {
+			// A negated wide literal is stored as its wrapped pattern;
+			// recover the magnitude and sign from the source form.
+			mag128 := -((u128(cv.int_hi) << 64) | u128(cv.int_value))
+			lo, hi, neg = u64(mag128), u64(mag128 >> 64), true
+		} else if cv.int_wide && (src == types.INT || !types.is_signed_integer(tt, src)) {
+			// An untyped wide literal (or an unsigned wide value) stores
+			// a magnitude; a typed signed wide value (i128) stores a
+			// two's-complement pattern, handled by the signed branch.
 			neg = false
 		} else if types.is_signed_integer(tt, src) {
 			bits := uint(types.integer_size(tt, src) * 8)
@@ -26910,6 +26918,24 @@ const_value_fits_target :: proc(tt: ^types.Table, cv: Const_Value, target: types
 	return af <= max_f
 }
 
+// ast_wide_negated reports whether a constant operand's source form
+// negates a wide literal odd times (`-170141183460469231731687303715884105728`
+// is the i128 minimum): the folded wide pattern alone cannot tell a
+// negated magnitude from a positive one.
+@(private)
+ast_wide_negated :: proc(e: ^ast.Expr) -> bool {
+	neg := false
+	x := e
+	for x != nil && x.kind == .Unary {
+		if x.unary_op != .Neg {
+			break
+		}
+		neg = !neg
+		x = x.left
+	}
+	return neg
+}
+
 // const_cast_fits reports whether converting the constant operand to
 // the target type is representable (see const_value_fits_target). The
 // checked form covers integer-shaped operands; the AST form covers
@@ -26926,11 +26952,11 @@ const_cast_fits :: proc(c: ^Checker, operand: ^checked.Expr, ast_operand: ^ast.E
 	if !types.is_integer_kind(sk_src) && sk_src != .F16 && sk_src != .F32 && sk_src != .F64 {
 		return true
 	}
-	// For constant-shaped operands the AST evaluation carries the
-	// source type and value exactly (`~u64(0)` is the u64 maximum, not
-	// a negative); for anything else (variables, fields, calls) the
-	// checked form decides, so a mutable global's initializer is never
-	// mistaken for a constant.
+	// Only constant-shaped operands are range-checked: a variable read
+	// (even one the checker tracks a constant initializer for) is a
+	// runtime conversion and wraps. For constant-shaped operands the
+	// AST evaluation carries the source type and value exactly
+	// (`~u64(0)` is the u64 maximum, not a negative).
 	const_shaped := false
 	#partial switch operand.kind {
 	case .Int_Literal, .Float_Literal, .Unary, .Binary, .Conversion:
@@ -26940,12 +26966,15 @@ const_cast_fits :: proc(c: ^Checker, operand: ^checked.Expr, ast_operand: ^ast.E
 			const_shaped = true
 		}
 	}
+	if !const_shaped {
+		return true
+	}
 	if const_shaped && c.const_env != nil && ast_operand != nil {
 		saved_nd := len(c.diags.items)
 		cv, cv_ok := const_eval_expr(c.const_env, ast_operand, false)
 		resize(&c.diags.items, saved_nd)
 		if cv_ok {
-			return const_value_fits_target(tt, cv, target)
+			return const_value_fits_target(tt, cv, target, ast_wide_negated(ast_operand))
 		}
 	}
 	if types.is_integer_kind(tk) {
@@ -26961,7 +26990,7 @@ const_cast_fits :: proc(c: ^Checker, operand: ^checked.Expr, ast_operand: ^ast.E
 		cv, cv_ok := const_eval_expr(c.const_env, ast_operand, false)
 		resize(&c.diags.items, saved_nd)
 		if cv_ok {
-			return const_value_fits_target(tt, cv, target)
+			return const_value_fits_target(tt, cv, target, ast_wide_negated(ast_operand))
 		}
 	}
 	return true
