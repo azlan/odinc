@@ -324,11 +324,25 @@ def fam_union(rng, p):
     return shuffled_decl(rng, decls), prints
 
 
+def fam_transmute(rng, p):
+    decls = [
+        "%sg1: u32 = transmute(u32)f32(1.5)" % p,
+        "%sg2: f32 = transmute(f32)i32(%d)" % (p, rng.range(90) + 1),
+        "%sE :: enum { A, B, C, D }" % p,
+        "%sBS :: bit_set[%sE; u32]" % (p, p),
+        "%sg3: %sBS = transmute(%sBS)u32(5)" % (p, p, p),
+        "%sg4 := probe(\"%sg4\", int(%sg1))" % (p, p, p),
+    ]
+    prints = [(x, x) for x in ("%sg1" % p, "%sg2" % p, "%sg3" % p, "%sg4" % p)]
+    return shuffled_decl(rng, decls), prints
+
+
 FAMILIES = [fam_indep, fam_dag, fam_chain, fam_consts, fam_agg, fam_aggread,
             fam_sideeffect, fam_transitive, fam_slice, fam_string_any,
-            fam_pointer, fam_init, fam_tls, fam_mutual, fam_rodata, fam_union]
+            fam_pointer, fam_init, fam_tls, fam_mutual, fam_rodata, fam_union,
+            fam_transmute]
 COMBO_SAFE = [fam_dag, fam_agg, fam_indep, fam_string_any, fam_union,
-              fam_pointer, fam_slice, fam_mutual]
+              fam_pointer, fam_slice, fam_mutual, fam_transmute]
 
 
 def main_source(decls, prints):
@@ -545,6 +559,42 @@ import "core:fmt"
 p :: proc (v: int) -> int { return v }
 g: any = p(1)
 main :: proc() { fmt.println(g) }
+""",
+    "typed_const_proc": """package main
+import "core:fmt"
+pure :: proc "contextless" (x: int) -> int { return x * 2 }
+C: int : pure(21)
+main :: proc() { fmt.println(C) }
+""",
+    "when_in_body": """package main
+import "core:fmt"
+ising :: proc "contextless" (x: int) -> bool { return x == 2 }
+main :: proc() { when ising(2) { fmt.println(1) } else { fmt.println(2) } }
+""",
+    "addr_const": """package main
+import "core:fmt"
+g1 := 7
+P :: &g1
+main :: proc() { fmt.println(P^) }
+""",
+    "const_transmute_to_enum": """package main
+import "core:fmt"
+E :: enum u32 { A = 1, B = 2 }
+X :: transmute(E)u32(2)
+main :: proc() { fmt.println(X) }
+""",
+    "const_transmute_float": """package main
+import "core:fmt"
+A :: transmute(u32)f32(1.5)
+main :: proc() { fmt.println(A) }
+""",
+    "nested_init": """package main
+import "core:fmt"
+outer :: proc() {
+    @(init)
+    inner :: proc "contextless" () {}
+}
+main :: proc() { fmt.println(1) }
 """,
 }
 

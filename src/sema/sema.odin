@@ -1501,6 +1501,11 @@ Const_Env :: struct {
 	// #run must not observe mutable program state: reading a global (or a
 	// global's cached constant value) fails instead of returning a snapshot.
 	forbid_globals: bool,
+	// Evaluating a constant declaration (or a `when` condition): user
+	// procedure calls, transmute, #run and reads of variable globals are
+	// not compile-time constants there, even though the same expressions
+	// are allowed in global variable initializers.
+	strict_const: bool,
 	// Keep the diagnostics of the const-proc interpreter instead of probing
 	// silently (set while executing an explicit #run).
 	keep_proc_call_diags: bool,
@@ -1656,10 +1661,16 @@ const_entry_active :: #force_inline proc(env: ^Const_Env, idx: int) -> bool {
 	scratch_c: diag.List
 	env.diags = &scratch_c
 	env.call_depth += 1
+	saved_strict_wc := env.strict_const
+	env.strict_const = true
 	cv_c, cv_ok_c := const_eval_expr(env, when_cond_c, false)
+	env.strict_const = saved_strict_wc
 	env.call_depth -= 1
 	env.diags = saved_diags_c
 	diag.destroy(&scratch_c)
+	if when_cond_definitely_nonconstant(env, when_cond_c) {
+		diag.add(env.diags, when_cond_c.pos, "Non-constant condition in 'when' statement")
+	}
 	bv_c := false
 	bv_ok_c := false
 	if cv_ok_c && cv_c.type == types.BOOL {
@@ -1707,8 +1718,12 @@ when_tag_state :: proc(env: ^Const_Env, tag: ast.When_Tag, memo: ^map[^ast.Expr]
 	scratch: diag.List
 	env_w := env^
 	env_w.diags = &scratch
+	env_w.strict_const = true
 	cv, cv_ok := const_eval_expr(&env_w, tag.cond, false)
 	diag.destroy(&scratch)
+	if when_cond_definitely_nonconstant(env, tag.cond) {
+		diag.add(env.diags, tag.cond.pos, "Non-constant condition in 'when' statement")
+	}
 	state: When_Tag_State
 	if cv_ok && cv.type == types.BOOL {
 		state = .Active if cv.bool_value else .Inactive
@@ -1766,6 +1781,30 @@ prune_inactive_when_decls :: proc(file: ^ast.File, tt: ^types.Table, enums: ^[dy
 	committed_whens: map[^ast.Expr]bool
 	defer delete(committed_whens)
 	when_cycles_ok := resolve_when_cycles(&env, file, &committed_whens)
+
+	// A declaration-level `when` condition that can never be constant
+	// (procedure call, #run, non-integer transmute) is an error, not
+	// an unknown condition defaulting to the active branch. Constant
+	// declarations carry their condition directly (they are not pruned
+	// through tags above), so scan them here with the real diag list.
+	{
+		env_nc := env
+		env_nc.ast_file = file
+		env_nc.strict_const = true
+		seen_nc := make(map[^ast.Expr]bool)
+		defer delete(seen_nc)
+		for &cd_nc in file.consts {
+			cond_nc := cd_nc.when_cond
+			if cond_nc == nil || seen_nc[cond_nc] {
+				continue
+			}
+			seen_nc[cond_nc] = true
+			if when_cond_definitely_nonconstant(&env_nc, cond_nc) {
+				diag.add(diags, cond_nc.pos, "Non-constant condition in 'when' statement")
+				when_cycles_ok = false
+			}
+		}
+	}
 
 	// In-place compaction: every declaration list keeps its allocation and
 	// only the kept entries remain.
@@ -2611,6 +2650,7 @@ simd_effective_type_expr :: proc(sd: ^ast.Simd_Decl, env: ^Const_Env, nested_bas
 			}
 		}
 	}
+	env_c.strict_const = true
 	cv, cv_ok := const_eval_expr(&env_c, sd.when_cond, false)
 	diag.destroy(&scratch)
 	if !cv_ok || cv.type != types.BOOL {
@@ -5027,6 +5067,9 @@ const_env_find_ast_proc :: proc(env: ^Const_Env, callee: string) -> ^ast.Proc {
 // contexts must not leak diagnostics, and enclosing contexts report
 // non-constant expressions themselves.
 const_eval_proc_call :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool) {
+	if env.strict_const {
+		return {}, false
+	}
 	if !env.allow_proc_calls || env.ast_file == nil || env.call_depth >= 32 {
 		return {}, false
 	}
@@ -6885,6 +6928,11 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			}
 			if env.global_consts != nil {
 				if gv, gv_ok := env.global_consts[e.name]; gv_ok {
+					if env.strict_const && env.program != nil {
+						if gi_s := find_global(env.program, e.name); gi_s >= 0 && !env.program.globals[gi_s].is_const {
+							return {}, false
+						}
+					}
 					if env.forbid_globals {
 						diag.add(env.diags, e.pos, "'#run' cannot access global '%s' at compile time", e.name)
 						return {}, false
@@ -6904,6 +6952,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 						return {}, false
 					}
 					g := &env.program.globals[gi]
+					if env.strict_const && !g.is_const {
+						return {}, false
+					}
 					if env.global_init_done != nil && gi < len(env.global_init_done) && (!env.global_init_done[gi] || env.record_all_global_reads) {
 						append(&env.pending_global_reads, gi)
 					}
@@ -8211,6 +8262,9 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			return const_eval_compile_time_assert(env, e)
 		}
 		if e.is_run {
+			if env.strict_const {
+				return {}, false
+			}
 			return const_eval_run(env, e)
 		}
 		// `intrinsics.concatenate`: the flattened callee is `__builtin$concatenate`,
@@ -9206,6 +9260,18 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			tt_target, tt_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "transmute")
 			if tt_ok {
 				av, av_ok2 := const_eval_expr(env, e.args[1], false)
+				if av_ok2 && env.strict_const {
+					// In a constant declaration only integer-family
+					// transmutes are constants (int <-> int/bit_set);
+					// float, enum and aggregate transmutes are not.
+					bt_tgt := strip_distinct_id(env.tt, tt_target)
+					bt_src := strip_distinct_id(env.tt, av.type)
+					tgt_int_family := (types.is_integer(env.tt, bt_tgt) && !types.is_enum(env.tt, bt_tgt)) || types.kind_of(env.tt, bt_tgt) == .Bit_Set
+					src_int_family := (types.is_integer(env.tt, bt_src) && !types.is_enum(env.tt, bt_src)) || types.kind_of(env.tt, bt_src) == .Bit_Set
+					if !(tgt_int_family && src_int_family) {
+						return {}, false
+					}
+				}
 				if av_ok2 {
 					tsize := types.size_of(env.tt, tt_target)
 					asize := types.size_of(env.tt, av.type)
@@ -11298,12 +11364,15 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 		}
 	}
 	if entry.decl.expr != nil && entry.decl.expr.kind == .Address_Of && entry.decl.expr.left != nil && entry.decl.expr.left.kind == .Ident && env.program != nil {
-		if gi := find_global(env.program, entry.decl.expr.left.name); gi >= 0 {
+		if gi := find_global(env.program, entry.decl.expr.left.name); gi >= 0 && env.program.globals[gi].is_const {
 			entry.value = Const_Value{type = types.add_pointer(env.tt, env.program.globals[gi].type), int_value = u64(gi)}
 			entry.state = .Resolved
 			return true
 		}
 	}
+	saved_strict_rc := env.strict_const
+	env.strict_const = true
+	defer env.strict_const = saved_strict_rc
 	if try_lower_slice_const(env, entry) {
 		return true
 	}
@@ -16348,6 +16417,7 @@ activate_when_nested_overrides :: proc(c: ^Checker, decl: ^ast.Proc = nil) {
 					scratch_cg: diag.List
 					env_cg := c.const_env^
 					env_cg.diags = &scratch_cg
+					env_cg.strict_const = true
 					cv_g, cv_g_ok := const_eval_expr(&env_cg, cand_g.when_cond, false)
 					diag.destroy(&scratch_cg)
 					if cv_g_ok && cv_g.type == types.BOOL {
@@ -23030,6 +23100,7 @@ const_decl_branch_active :: proc(env: ^Const_Env, cd: ast.Const_Decl) -> bool {
 	scratch: diag.List
 	env_w := env^
 	env_w.diags = &scratch
+	env_w.strict_const = true
 	cv, cv_ok := const_eval_expr(&env_w, cd.when_cond, false)
 	diag.destroy(&scratch)
 	if !cv_ok || cv.type != types.BOOL {
@@ -48141,7 +48212,10 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			return nil, false
 		}
 		nd_when := len(c.diags.items)
+		saved_strict_when := c.const_env.strict_const
+		c.const_env.strict_const = true
 		val, val_ok := const_eval_expr(c.const_env, stmt.cond, false)
+		c.const_env.strict_const = saved_strict_when
 		if !val_ok {
 			if len(c.diags.items) == nd_when {
 				diag.add(c.diags, stmt.cond.pos, "'when' condition must be a compile-time constant")
@@ -50714,6 +50788,64 @@ ast_expr_references_global :: proc(e: ^ast.Expr, program: ^checked.Program, gi: 
 	}
 	for a in e.key_exprs {
 		if ast_expr_references_global(a, program, gi) { return true }
+	}
+	return false
+}
+
+// when_cond_definitely_nonconstant reports whether a declaration-level
+// `when` condition contains something that can never be a compile-time
+// constant (a user procedure call, a #run, a float/enum/aggregate
+// transmute, or a read of a variable global), as opposed to a condition
+// that merely cannot be evaluated yet (forward constant references
+// default to the active branch and are resolved later).
+@(private)
+when_cond_definitely_nonconstant :: proc(env: ^Const_Env, e: ^ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.is_run {
+		return true
+	}
+	if e.kind == .Call {
+		callee_w := e.name
+		if callee_w == "" && e.left != nil {
+			callee_w = e.left.name
+		}
+		base_w := call_base_name(callee_w)
+		if callee_w != "" && base_w != "len" && base_w != "cap" && base_w != "size_of" && base_w != "align_of" && base_w != "offset_of" && base_w != "min" && base_w != "max" && base_w != "clamp" && base_w != "transmute" && base_w != "typeid_of" && base_w != "constant_log2" && base_w != "log2" && base_w != "has_target_feature" && const_env_find_ast_proc(env, callee_w) != nil {
+			return true
+		}
+	}
+	if e.kind == .Call && (e.name == "transmute" || (e.name == "" && e.left != nil && e.left.name == "transmute")) && len(e.args) == 2 {
+		scratch_tm: diag.List
+		tt_target, tt_ok := resolve_type_arg(env.tt, e.args[0], &scratch_tm, "transmute")
+		diag.destroy(&scratch_tm)
+		if tt_ok {
+			if src_t, src_ok := infer_global_type(env, e.args[1]); src_ok && src_t != types.INVALID {
+				bt_tgt := strip_distinct_id(env.tt, tt_target)
+				bt_src := strip_distinct_id(env.tt, src_t)
+				tgt_fam := (types.is_integer(env.tt, bt_tgt) && !types.is_enum(env.tt, bt_tgt)) || types.kind_of(env.tt, bt_tgt) == .Bit_Set
+				src_fam := (types.is_integer(env.tt, bt_src) && !types.is_enum(env.tt, bt_src)) || types.kind_of(env.tt, bt_src) == .Bit_Set
+				if !(tgt_fam && src_fam) {
+					return true
+				}
+			}
+		}
+	}
+	if e.kind == .Ident && e.name != "" && env.program != nil {
+		if gi_w := find_global(env.program, e.name); gi_w >= 0 && !env.program.globals[gi_w].is_const {
+			return true
+		}
+	}
+	if when_cond_definitely_nonconstant(env, e.left) { return true }
+	if when_cond_definitely_nonconstant(env, e.right) { return true }
+	if when_cond_definitely_nonconstant(env, e.low) { return true }
+	if when_cond_definitely_nonconstant(env, e.high) { return true }
+	for a in e.args {
+		if when_cond_definitely_nonconstant(env, a) { return true }
+	}
+	for a in e.key_exprs {
+		if when_cond_definitely_nonconstant(env, a) { return true }
 	}
 	return false
 }
@@ -56017,6 +56149,21 @@ types.add_alias(&program.types, cd.name, tid)
 		cp.is_builtin_wrapper = apd.is_builtin_wrapper
 		cp.is_init = apd.is_init
 		cp.is_fini = apd.is_fini
+		if cp.is_init || cp.is_fini {
+			tag_if := "@(init)" if cp.is_init else "@(fini)"
+			if len(apd.params) != 0 || len(apd.returns) != 0 {
+				diag.add(diags, apd.pos, "%s procedures must have a signature type with no parameters nor results", tag_if)
+				valid = false
+			}
+			if !apd.contextless {
+				diag.add(diags, apd.pos, "%s procedures must be declared as \"contextless\"", tag_if)
+				valid = false
+			}
+			if apd.parent_proc_name != "" {
+				diag.add(diags, apd.pos, "%s procedures must be declared at the file scope", tag_if)
+				valid = false
+			}
+		}
 		cp.is_export = apd.is_export && apd.parent_proc_name == ""
 		cp.export_name = apd.export_name if cp.is_export else ""
 		// Runtime helpers with "__" link names (compiler-rt/libgcc symbols
@@ -56548,6 +56695,7 @@ types.add_alias(&program.types, cd.name, tid)
 			continue
 		}
 		g := &program.globals[i]
+		const_env.strict_const = g.is_const
 		if g.type == types.INVALID {
 			global_valid = false
 			continue
@@ -56555,6 +56703,11 @@ types.add_alias(&program.types, cd.name, tid)
 		// Typed globals without an initializer retain their zero-value defaults
 		// (zeroed .data bytes, no runtime init descriptors).
 		if gd.expr == nil {
+			continue
+		}
+		if gd.is_thread_local {
+			diag.add(diags, gd.pos, "A thread local variable declaration cannot have initialization values")
+			global_valid = false
 			continue
 		}
 		kind := types.kind_of(&program.types, g.type)
@@ -56578,6 +56731,22 @@ types.add_alias(&program.types, cd.name, tid)
 				if eval_aggregate_into_global(&const_env, gd.expr.args[1], src_type, buf, 0, &program, i) {
 					g = &program.globals[i]
 					g.aggregate_bytes = buf
+					// Scalar targets are emitted from their native fields,
+					// not the byte image: mirror the low bytes there too.
+					if len(buf) <= 8 {
+						gk_tm := types.kind_of(&program.types, g.type)
+						if types.is_integer_kind(gk_tm) || types.is_enum(&program.types, g.type) {
+							iv_tm: u64 = 0
+							for bi_tm in 0 ..< len(buf) { iv_tm |= u64(buf[bi_tm]) << (8 * u32(bi_tm)) }
+							g.int_value = iv_tm
+						} else if gk_tm == .F32 || gk_tm == .F64 {
+							bits_tm: u64 = 0
+							for bi_tm in 0 ..< len(buf) { bits_tm |= u64(buf[bi_tm]) << (8 * u32(bi_tm)) }
+							g.float_value = transmute(f64)bits_tm if gk_tm == .F64 else f64(transmute(f32)u32(bits_tm))
+						} else if gk_tm == .Bool && len(buf) > 0 {
+							g.bool_value = buf[0] != 0
+						}
+					}
 					continue
 				}
 				delete(buf)
@@ -56611,6 +56780,10 @@ types.add_alias(&program.types, cd.name, tid)
 				} else if tainted_dn && !dep_dyn_dn {
 					global_init_done[i] = false
 					append(&global_retry, i)
+					continue
+				} else if program.globals[i].is_const {
+					diag.add(diags, gd.pos, "global '%s' initialization is not a compile-time constant", gd.name)
+					global_valid = false
 					continue
 				} else {
 					// Dynamic global initializer (e.g. `args := get_args()`): run
@@ -57444,7 +57617,7 @@ types.add_alias(&program.types, cd.name, tid)
 			// A non-foldable initializer that calls procedures (e.g. one whose
 			// callee mutates a global) runs in the synthetic init procedure,
 			// like a direct call initializer.
-			if (gd.expr == nil || !gd.expr.is_run) && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program) {
+			if (gd.expr == nil || !gd.expr.is_run) && !program.globals[i].is_const && expr_has_proc_call(gd.expr, &program) && !expr_calls_contextful_proc(gd.expr, &program) {
 				resize(&diags.items, nd_gd)
 				append_fast(&dyn_global_indices, i)
 				append_fast(&dyn_global_exprs, gd.expr)
@@ -57630,6 +57803,7 @@ types.add_alias(&program.types, cd.name, tid)
 		resize(&global_retry, 0)
 	}
 	const_env.record_all_global_reads = false
+	const_env.strict_const = false
 	// @(rodata) storage is placed in a read-only section, so its
 	// initialization must be constant: nothing may write it at startup. The
 	// simple descriptor kinds are emitted statically (see
