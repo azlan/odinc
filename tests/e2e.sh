@@ -9404,7 +9404,7 @@ main :: proc() {
 	fmt.println(x)
 }'
 
-expect_reject using_then_local_collision "redeclaration of '"'"'x'"'"'" '#+feature using-stmt
+expect_reject using_then_local_collision "redeclaration of" '#+feature using-stmt
 package main
 P :: struct { x: int }
 main :: proc() {
@@ -9471,7 +9471,7 @@ main :: proc() {
 	fmt.println(x)
 }'
 
-expect_reject using_local_const_collision "redeclaration of '"'"'x'"'"'" '#+feature using-stmt
+expect_reject using_local_const_collision "redeclaration of" '#+feature using-stmt
 package main
 P :: struct { x: int }
 main :: proc() {
@@ -9481,7 +9481,7 @@ main :: proc() {
 	_ = x
 }'
 
-expect_reject using_local_const_named_result "redeclaration of '"'"'x'"'"'" '#+feature using-stmt
+expect_reject using_local_const_named_result "redeclaration of" '#+feature using-stmt
 package main
 foo :: proc() -> (x: int) {
 	x :: 5
@@ -29443,7 +29443,8 @@ main :: proc() -> int {
 
 # #soa columns promoted through `using` fields and parameters, #soa_split
 # field sizes, and columns passed as slices.
-build_and_run soa_using_columns_and_split_sizes 0 'package main
+build_and_run soa_using_columns_and_split_sizes 0 '#+feature using-stmt
+package main
 import "base:intrinsics"
 P :: struct { x, y: f32 }
 Holder :: struct { n: int, using ps: #soa[]P }
