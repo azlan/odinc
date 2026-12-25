@@ -626,7 +626,9 @@ class Gen:
         r = self.rng
         L = ["\t\tm := make(map[string]int)"]
         keys = ["aa", "b", "ccc", "dd", "e", "ffff"]
-        r.shuffle(keys) if hasattr(r, "shuffle") else None
+        for i in range(len(keys) - 1, 0, -1):
+            j = r.range(i + 1)
+            keys[i], keys[j] = keys[j], keys[i]
         n = 2 + r.range(4)
         for k in keys[:n]:
             L.append("\t\tm[\"%s\"] = %d" % (k, r.range(50) - 10))
