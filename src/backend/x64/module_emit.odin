@@ -6595,7 +6595,15 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		#partial switch expr.left.kind {
 		case .Deref:
 			emit_lvalue_addr(p, expr.left)
-		case .Local, .Global, .Field, .Index, .Swizzle, .Soa_Zip, .Frame_Temp:
+		case .Index:
+			// A map index reads through the materialized zero value for
+			// a missing key; its lvalue address is nil instead.
+			if is_map_expr_type(&p.m.program.types, expr.left.left.type) || base_kind_f == .Pointer || base_kind_f == .Soa_Pointer {
+				emit_expr(p, expr.left)
+			} else {
+				emit_lvalue_addr(p, expr.left)
+			}
+		case .Local, .Global, .Field, .Swizzle, .Soa_Zip, .Frame_Temp:
 			if base_kind_f == .Pointer || base_kind_f == .Soa_Pointer {
 				// Field through a pointer: the base address is the
 				// pointer value itself, not its storage.
