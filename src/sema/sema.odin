@@ -49108,6 +49108,19 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 		if stmt.nested_kind == 1 {
 			// A local constant declaration marker: forcing is deferred to
 			// the enclosing block/body end (see force_local_const_marks).
+			// The constant's name collides like any other declaration in
+			// this layer (locals, using bindings, named results).
+			if stmt.names != nil {
+				for nm, ni in stmt.names {
+					if nm != "_" && ni < len(stmt.name_positions) && (name_bound_in_current_layer(c, nm) || named_result_collision(c, nm)) {
+						diag.add(c.diags, stmt.name_positions[ni], "redeclaration of '%s' in this scope", nm)
+						return nil, false
+					}
+				}
+			} else if stmt.name != "" && stmt.name != "_" && (name_bound_in_current_layer(c, stmt.name) || named_result_collision(c, stmt.name)) {
+				diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.name)
+				return nil, false
+			}
 			append_fast(&c.local_const_marks, stmt)
 		}
 		s := new_stmt(c, .Block, stmt.pos)
