@@ -277,8 +277,17 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 
 	case .Using_Stmt:
 		s.kind = .Using
+		s.using_ok = l.using_ok
 		if len(n.list) > 0 {
 			s.expr = lower_expr(l, n.list[0])
+			if len(n.list) > 1 {
+				exprs := arena_slice(^ast.Expr, l, len(n.list))
+				exprs[0] = s.expr
+				for operand, oi in n.list[1:] {
+					exprs[oi + 1] = lower_expr(l, operand)
+				}
+				s.exprs = exprs
+			}
 		}
 		return s
 	}

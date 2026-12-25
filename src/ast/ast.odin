@@ -169,6 +169,13 @@ Stmt :: struct {
 	// remainder of the enclosing block (a declaration modifier, not a
 	// standalone using statement).
 	is_using: bool,
+	// A `using` statement (`using expr, ...`): the file carrying it has
+	// `#+feature using-stmt` (the reference rejects the statement without
+	// it). `using_members` holds the mangled member names of an imported
+	// package named by a `using <alias>` operand, filled by the loader's
+	// name rewrite.
+	using_ok:       bool,
+	using_members:  []string,
 	nested_kind: u8,
 	nested_idx: int,
 	nested_count: int,
@@ -245,6 +252,9 @@ Param :: struct {
 	type_expr: ^Type_Expr,
 	default_expr: ^Expr,
 	is_using: bool,
+	// The declaring file has `#+feature using-stmt` (required for a
+	// `using` parameter, like for a `using` statement).
+	using_ok: bool,
 	is_subtype: bool,
 	variadic: bool,
 	any_int: bool,

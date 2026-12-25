@@ -74,6 +74,7 @@ Lazy_File :: struct {
 	type_names:     map[string]bool,
 	value_names:    map[string]bool,
 	dyn_literal_ok: bool,
+	using_ok:       bool,
 	privacy:        ast.Privacy,
 
 	// bodies is indexed by the id stored on ast.Proc.lazy.
@@ -332,6 +333,7 @@ lazy_fetch :: proc(ctx: rawptr, file: ^ast.File, proc_index: int, id: int, diags
 		l.src = &lf.src
 		l.diags = diags
 		l.dyn_literal_ok = lf.dyn_literal_ok
+		l.using_ok = lf.using_ok
 		l.privacy = lf.privacy
 		lazy_take_line_index(&l, lf)
 		defer lazy_give_line_index(&l, lf)

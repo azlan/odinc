@@ -459,6 +459,8 @@ Lower :: struct {
 	line_index_ready:          bool,
 	// Cached `#+feature dynamic-literals` bit (per-node check otherwise).
 	dyn_literal_ok:            bool,
+	// Cached `#+feature using-stmt` bit.
+	using_ok:                 bool,
 
 	// Counter used for the production parser's desugared range loops and
 	// hoisted procedure literals. Seeded per file like nested_counter.
@@ -650,6 +652,7 @@ lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_name
 	l.diags = diags
 	l.lazy = lazy
 	l.dyn_literal_ok = .Dynamic_Literals in p2.feature_flags
+	l.using_ok = .Using_Stmt in p2.feature_flags
 	defer if l.line_index_ready {
 		source.line_index_destroy(&l.line_index)
 	}
@@ -660,6 +663,7 @@ lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_name
 		lazy.type_names = type_names
 		lazy.value_names = value_names
 		lazy.dyn_literal_ok = l.dyn_literal_ok
+		lazy.using_ok = l.using_ok
 	}
 
 	l.helper.diags = diags
