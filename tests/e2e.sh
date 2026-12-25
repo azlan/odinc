@@ -31295,6 +31295,55 @@ main :: proc() -> int {
 	return 0
 }'
 
+# Constant conversions and constant arithmetic must be representable in
+# their (typed) result type: out-of-range casts, overflowing constant
+# arithmetic and shifts, negated unsigned constants and fractional or
+# overflowing float constants are rejected. Runtime conversions and
+# wrapping variable arithmetic are unaffected.
+expect_reject const_cast_negative_unsigned_rejected "Cannot cast" 'package main
+main :: proc() { _ = u32(-1) }'
+
+expect_reject const_cast_over_rejected "Cannot cast" 'package main
+main :: proc() { _ = i8(u8(200)) }'
+
+expect_reject const_cast_float_over_rejected "Cannot cast" 'package main
+main :: proc() { _ = f16(70000) }'
+
+expect_reject const_cast_fractional_rejected "Cannot cast" 'package main
+main :: proc() { _ = u8(1.5) }'
+
+expect_reject const_arith_overflow_rejected "cannot be represented" 'package main
+main :: proc() { _ = u8(200) + u8(100) }'
+
+expect_reject const_shift_overflow_rejected "cannot be represented" 'package main
+main :: proc() { _ = u8(1) << 8 }'
+
+expect_reject neg_unsigned_const_rejected "unsigned constant cannot be negated" 'package main
+main :: proc() { _ = -u8(1) }'
+
+expect_reject const_decl_cast_over_rejected "Cannot cast" 'package main
+X :: u8(300)
+main :: proc() { _ = X }'
+
+expect_reject const_decl_arith_over_rejected "cannot be represented" 'package main
+X :: u8(200) + u8(100)
+main :: proc() { _ = X }'
+
+build_and_run const_cast_runtime_ok 0 'package main
+
+main :: proc() -> int {
+	x := -1
+	a: u8 = 200
+	b: u8 = 100
+	_ = u32(x)
+	_ = i8(a)
+	_ = a + b
+	_ = -a
+	m: i64 = -(1 << 63)
+	if m >= 0 { return 1 }
+	return 0
+}'
+
 # --- package identity and reached paths --------------------------------------
 # (official tests/issues/test_paths_identity) Two import spellings of the same
 # directory - the real name and a symlink to it - are ONE package.

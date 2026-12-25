@@ -741,6 +741,11 @@ Const_Env :: struct {
 	global_consts: map[string]Const_Value,
 	// Allocations produced while folding constant string concatenations.
 	owned_strings: [dynamic][]u8,
+	// Set by the constant range intercepts (conversion, binary and
+	// unary overflow) when they diagnose, so speculative fold callers
+	// can tell a genuine overflow rejection from a plain
+	// not-a-constant miss.
+	const_overflow_diag: bool,
 	diags: ^diag.List,
 	tt: ^types.Table,
 	program: ^checked.Program,
@@ -6285,6 +6290,24 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				wrapped_neg.int_wide = true
 				return wrapped_neg, true
 			}
+			// Negating a typed constant must stay representable
+			// (`-u8(1)` is rejected by the reference, not wrapped to
+			// 255). The default int type is exempt (untyped literals
+			// such as -9223372036854775808 keep their magnitude form).
+			if left.type != types.INT && types.is_integer(env.tt, left.type) && !types.is_signed_integer(env.tt, left.type) {
+				env.const_overflow_diag = true
+				diag.add(env.diags, e.pos, "A unsigned constant cannot be negated '%s'", expr_text(e))
+				return {}, false
+			}
+			if left.type != types.INT && left.int_value != 0 && types.is_signed_integer(env.tt, left.type) && e.left.kind != .Binary && e.left.kind != .Int_Literal {
+				lt_bits := uint(types.integer_size(env.tt, left.type) * 8)
+				v128 := i128(i64(left.int_value))
+				if v128 == -(i128(1) << (lt_bits - 1)) && lt_bits < 128 {
+					env.const_overflow_diag = true
+					diag.add(env.diags, e.pos, "Numeric value from '%s' cannot be represented by '%s'", expr_text(e), type_name(env.tt, left.type))
+					return {}, false
+				}
+			}
 			return Const_Value{type = left.type, int_value = wrap_int_value(env.tt, left.type, 0 - left.int_value)}, true
 		case .Not:
 			if !is_boolean_type(env.tt, left.type) {
@@ -6455,6 +6478,28 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				sv = transmute(u128)(sa >> 127) if amount >= 128 else transmute(u128)(sa >> uint(amount))
 			} else {
 				sv = 0 if amount >= 128 else ua >> uint(amount)
+			}
+			// A typed shift result must fit the result type (`u8(1) << 8`,
+			// `i64(1) << 63`): the reference rejects the overflow. The
+			// untyped-operand min-magnitude (`-(1 << 63)`) stays legal.
+			if e.binary_op == .Shl && res_type != types.INT && types.integer_size(env.tt, res_type) < 16 {
+				res_bits := uint(types.integer_size(env.tt, res_type) * 8)
+				ovf_s := false
+				if amount >= 128 {
+					ovf_s = ua != 0
+				} else if signed_res {
+					sv_i := transmute(i128)sv
+					lo_s := -(i128(1) << (res_bits - 1))
+					hi_s := (i128(1) << (res_bits - 1)) - 1
+					ovf_s = (sv_i < lo_s || sv_i > hi_s) && !(sv_i == lo_s && e.left.kind == .Int_Literal)
+				} else {
+					ovf_s = sv > ((u128(1) << res_bits) - 1)
+				}
+				if ovf_s {
+	env.const_overflow_diag = true
+					diag.add(env.diags, e.pos, "Numeric value from '%s' cannot be represented by '%s'", expr_text(e), type_name(env.tt, res_type))
+					return {}, false
+				}
 			}
 			if res_type == types.INT {
 				// Keep the exact 128-bit value; a sign-extended i64 stays
@@ -6835,6 +6880,82 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				a := left.int_value
 				b := right.int_value
 				signed := types.is_signed_integer(env.tt, res_type)
+				// A typed constant arithmetic result must fit its result
+				// type (`u8(200) + u8(100)` in a constant declaration):
+				// the reference rejects the overflow instead of wrapping.
+				// The default-int (untyped) result is exempt so wide
+				// untyped constants keep their wrapping low bits.
+				if res_type != types.INT && (e.binary_op == .Add || e.binary_op == .Sub || e.binary_op == .Mul || e.binary_op == .Shl) {
+					res_bits := uint(types.integer_size(env.tt, res_type) * 8)
+					ovf := false
+					if signed {
+						sa := i128(i64(a))
+						sb := i128(i64(b))
+						r: i128
+						arith := true
+						#partial switch e.binary_op {
+						case .Add: r = sa + sb
+						case .Sub: r = sa - sb
+						case .Mul: r = sa * sb
+						case .Shl:
+							if sb >= 0 && sb < 128 {
+								r = sa << uint(sb)
+							} else {
+								arith = false
+								ovf = sa != 0
+							}
+						}
+						if arith {
+							if res_bits >= 128 {
+								ovf = false // i128 holds every 64-bit operand result here
+							} else {
+								lo_b := -(i128(1) << (res_bits - 1))
+								hi_b := (i128(1) << (res_bits - 1)) - 1
+								// Operands narrower than the result type are
+								// already sign-extended in their patterns;
+								// a zero-extended narrow pattern can only
+								// shrink the mathematical result, so the
+								// range test stays sound for acceptance.
+								ovf = r < lo_b || r > hi_b
+								if e.binary_op == .Shl && r == lo_b && e.left.kind == .Int_Literal {
+									ovf = false // `-(1 << 63)` min-magnitude idiom
+								}
+							}
+						}
+					} else {
+						ua := u128(a)
+						ub := u128(b)
+						r: u128
+						arith := true
+						#partial switch e.binary_op {
+						case .Add: r = ua + ub
+						case .Sub: r = ua - ub
+						case .Mul: r = ua * ub
+						case .Shl:
+							if e.binary_op == .Shl && (b & (u64(1) << 63)) == 0 && b < 128 {
+								r = ua << uint(b)
+							} else {
+								arith = false
+								ovf = ua != 0
+							}
+						}
+						if arith && res_bits < 128 {
+							ovf = r > ((u128(1) << res_bits) - 1)
+						}
+						if e.binary_op == .Sub && !signed {
+							// ua - ub in u128 wraps exactly when ua < ub at
+							// the operand width; the range test above
+							// catches it for narrow results via the huge
+							// wrapped value.
+							ovf = ovf || ua < ub
+						}
+					}
+					if ovf {
+	env.const_overflow_diag = true
+						diag.add(env.diags, e.pos, "Numeric value from '%s' cannot be represented by '%s'", expr_text(e), type_name(env.tt, res_type))
+						return {}, false
+					}
+				}
 				switch e.binary_op {
 				case .Add:
 					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a + b)}, true
@@ -7571,6 +7692,13 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				arg_val.int_value = 1 if arg_val.bool_value else 0
 				arg_val.type = types.INT
 				arg_kind = .Int
+			}
+			// A constant conversion must be representable in the target
+			// (`X :: u8(300)` is rejected by the reference).
+			if !const_value_fits_target(env.tt, arg_val, target_type) {
+				env.const_overflow_diag = true
+				diag.add(env.diags, e.pos, "Cannot cast '%s' as '%s' from '%s'", expr_text(e.args[0]), type_name(env.tt, target_type), type_name(env.tt, arg_val.type))
+				return {}, false
 			}
 			target_kind := types.kind_of(env.tt, target_type)
 			if types.kind_of(env.tt, strip_distinct_id(env.tt, target_type)) == .Matrix {
@@ -26571,6 +26699,238 @@ const_int_value_fits :: proc(tt: ^types.Table, v: u64, want: types.ID) -> bool {
 	return false
 }
 
+// const_value_fits_target reports whether a compile-time numeric
+// constant can be represented by the target type, mirroring the
+// reference's constant-conversion range check (`u32(-1)`, `i8(u8(200))`,
+// `f16(1e10)` are rejected; runtime conversions wrap). Enum targets are
+// exempt. Returns true for non-numeric targets and non-constant-shaped
+// values the caller could not classify.
+@(private)
+const_value_fits_target :: proc(tt: ^types.Table, cv: Const_Value, target: types.ID) -> bool {
+	tb := strip_distinct_id(tt, target)
+	if types.is_enum(tt, tb) {
+		return true
+	}
+	tk := types.kind_of(tt, tb)
+	is_int_target := types.is_integer_kind(tk)
+	is_float_target := tk == .F16 || tk == .F32 || tk == .F64
+	if !is_int_target && !is_float_target {
+		return true
+	}
+	src := strip_distinct_id(tt, cv.type)
+	sk := types.kind_of(tt, src)
+	if types.is_integer_kind(sk) && cv.exact == nil {
+		// Integer constant: read the stored two's-complement pattern at
+		// the source width back into a sign and magnitude. A wide
+		// literal stores an unsigned magnitude directly, not a pattern.
+		lo, hi, neg := cv.int_value, cv.int_hi, false
+		if cv.int_wide {
+			neg = false
+		} else if types.is_signed_integer(tt, src) {
+			bits := uint(types.integer_size(tt, src) * 8)
+			sign_bit_set := false
+			if bits >= 128 {
+				sign_bit_set = (hi & (u64(1) << 63)) != 0
+			} else if bits > 64 {
+				sign_bit_set = (hi & (u64(1) << (bits - 65))) != 0
+			} else {
+				sign_bit_set = (lo & (u64(1) << (bits - 1))) != 0
+			}
+			if sign_bit_set {
+				neg = true
+				// magnitude = 2^bits - raw128
+				if bits >= 128 {
+					lo = ~lo + 1
+					hi = ~hi + (1 if lo == 0 else 0)
+				} else if bits > 64 {
+					raw := (u128(hi) << 64) | u128(lo)
+					mag := (u128(1) << bits) - raw
+					lo, hi = u64(mag), u64(mag >> 64)
+				} else if bits == 64 {
+					lo, hi = ~lo + 1, 0
+				} else {
+					mag := (u64(1) << bits) - (lo & ((u64(1) << bits) - 1))
+					lo, hi = mag, 0
+				}
+			} else if bits < 128 {
+				// Zero-extend the pattern to its true value bits.
+				if bits <= 64 {
+					hi = 0
+					if bits < 64 {
+						lo &= (u64(1) << bits) - 1
+					}
+				} else {
+					hi &= (u64(1) << (bits - 64)) - 1
+				}
+			}
+		}
+		if is_int_target {
+			if neg {
+				return negative_literal_fits_type128(tt, lo, hi, tb)
+			}
+			return int_literal_fits_type128(tt, lo, hi, tb)
+		}
+		// Integer constant to a float target: magnitude bound.
+		mag := const128_mag_to_f64(lo, hi, neg)
+		max_f: f64 = 65504 if tk == .F16 else (3.4028234663852886e38 if tk == .F32 else 0)
+		if tk == .F64 {
+			return true // any 128-bit integer fits f64 range
+		}
+		return mag <= max_f
+	}
+	// Float constant (exact rational when available).
+	if r, rok := exact_of_const(cv); rok && r != nil {
+		if is_int_target {
+			// Must be integral and within the target's range.
+			den_digits, _ := big.int_to_string(&r.b)
+			if string(den_digits) != "1" {
+				return false
+			}
+			bits := uint(types.integer_size(tt, tb) * 8)
+			signed_t := types.is_signed_integer(tt, tb)
+			max_lo, max_hi: u64
+			if signed_t {
+				// max = 2^(bits-1) - 1
+				if bits >= 128 {
+					max_lo, max_hi = ~u64(0), (u64(1) << 63) - 1
+				} else if bits == 64 {
+					max_lo, max_hi = (u64(1) << 63) - 1, 0
+				} else {
+					max_lo, max_hi = (u64(1) << (bits - 1)) - 1, 0
+				}
+			} else {
+				if bits >= 128 {
+					max_lo, max_hi = ~u64(0), ~u64(0)
+				} else if bits == 64 {
+					max_lo, max_hi = ~u64(0), 0
+				} else {
+					max_lo, max_hi = (u64(1) << bits) - 1, 0
+				}
+			}
+			max_r := exact_from_u128(max_lo, max_hi, false)
+			if exact_compare(r, max_r) > 0 {
+				return false
+			}
+			if signed_t {
+				min_mag_lo, min_mag_hi: u64
+				if bits >= 128 {
+					min_mag_lo, min_mag_hi = 0, u64(1) << 63
+				} else if bits == 64 {
+					min_mag_lo, min_mag_hi = u64(1) << 63, 0
+				} else {
+					min_mag_lo, min_mag_hi = u64(1) << (bits - 1), 0
+				}
+				min_r := exact_from_u128(min_mag_lo, min_mag_hi, true)
+				if exact_compare(r, min_r) < 0 {
+					return false
+				}
+			} else if exact_is_negative(r) {
+				return false
+			}
+			return true
+		}
+		// Float target: |value| must not exceed the finite maximum.
+		if tk == .F64 {
+			f := exact_to_f64(r)
+			return (transmute(u64)f & 0x7FF0000000000000) != 0x7FF0000000000000
+		}
+		bound_lo, bound_hi: u64
+		if tk == .F16 {
+			bound_lo = 65504
+		} else {
+			bound_hi = 0xFFFFFF0000000000
+		}
+		bound := exact_from_u128(bound_lo, bound_hi, false)
+		return exact_compare(exact_abs(r), bound) <= 0
+	}
+	// Rounded float value only: compare in f64.
+	f := cv.float_value
+	if is_int_target {
+		if f != f {
+			return false
+		}
+		if f > -9223372036854775808.0 && f < 9223372036854775808.0 {
+			if f != f64(i64(f)) {
+				return false
+			}
+			return const_int_value_fits(tt, u64(i64(f)), tb) && !(i64(f) < 0 && !negative_literal_fits_type(tt, u64(0) - u64(i64(f)), tb))
+		}
+		// Out of i64 range: only wide unsigned targets could fit, and a
+		// rounded magnitude cannot prove it.
+		return false
+	}
+	af := f if f >= 0 else -f
+	if (transmute(u64)af & 0x7FF0000000000000) == 0x7FF0000000000000 {
+		// An already-typed float Inf/NaN (e.g. the hex-float bit-pattern
+		// literals `f16(0h7C00)`) converts to any float type; only an
+		// untyped decimal overflow (`f64(1e400)`) is rejected, and that
+		// form carries an exact rational handled above.
+		return types.is_float(tt, src)
+	}
+	max_f: f64 = 65504 if tk == .F16 else (3.4028234663852886e38 if tk == .F32 else 0)
+	if tk == .F64 {
+		return true
+	}
+	return af <= max_f
+}
+
+// const_cast_fits reports whether converting the constant operand to
+// the target type is representable (see const_value_fits_target). The
+// checked form covers integer-shaped operands; the AST form covers
+// float constants.
+@(private)
+const_cast_fits :: proc(c: ^Checker, operand: ^checked.Expr, ast_operand: ^ast.Expr, target: types.ID) -> bool {
+	tt := &c.program.types
+	tb := strip_distinct_id(tt, target)
+	if types.is_enum(tt, tb) {
+		return true
+	}
+	tk := types.kind_of(tt, tb)
+	sk_src := types.kind_of(tt, strip_distinct_id(tt, operand.type))
+	if !types.is_integer_kind(sk_src) && sk_src != .F16 && sk_src != .F32 && sk_src != .F64 {
+		return true
+	}
+	// For constant-shaped operands the AST evaluation carries the
+	// source type and value exactly (`~u64(0)` is the u64 maximum, not
+	// a negative); for anything else (variables, fields, calls) the
+	// checked form decides, so a mutable global's initializer is never
+	// mistaken for a constant.
+	const_shaped := false
+	#partial switch operand.kind {
+	case .Int_Literal, .Float_Literal, .Unary, .Binary, .Conversion:
+		const_shaped = true
+	case .Global:
+		if operand.global >= 0 && operand.global < len(c.program.globals) && c.program.globals[operand.global].is_const {
+			const_shaped = true
+		}
+	}
+	if const_shaped && c.const_env != nil && ast_operand != nil {
+		saved_nd := len(c.diags.items)
+		cv, cv_ok := const_eval_expr(c.const_env, ast_operand, false)
+		resize(&c.diags.items, saved_nd)
+		if cv_ok {
+			return const_value_fits_target(tt, cv, target)
+		}
+	}
+	if types.is_integer_kind(tk) {
+		if lo, hi, neg, ok := checked_const_int_value128(operand, tt); ok {
+			if neg {
+				return negative_literal_fits_type128(tt, lo, hi, tb)
+			}
+			return int_literal_fits_type128(tt, lo, hi, tb)
+		}
+	}
+	if c.const_env != nil && ast_operand != nil {
+		saved_nd := len(c.diags.items)
+		cv, cv_ok := const_eval_expr(c.const_env, ast_operand, false)
+		resize(&c.diags.items, saved_nd)
+		if cv_ok {
+			return const_value_fits_target(tt, cv, target)
+		}
+	}
+	return true
+}
+
 // array_of_matrix_len reports whether `tid` is an array (possibly nested) whose
 // innermost element is a matrix, and returns the outermost length.
 @(private)
@@ -30760,6 +31120,34 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				diag.add(c.diags, e.pos, "unary '-' requires an integer or float operand, got %s", type_name(&c.program.types, left.type))
 				return nil
 			}
+			// Negating a typed constant must stay representable: the
+			// reference rejects `-u8(1)` instead of wrapping the result.
+			if left.type != types.INT && types.is_integer(&c.program.types, left.type) {
+				lt_s := strip_distinct_id(&c.program.types, left.type)
+				if !types.is_signed_integer(&c.program.types, lt_s) {
+					// Any unsigned typed constant cannot be negated.
+					if _, _, _, ok_n := checked_const_int_value128(left, &c.program.types); ok_n {
+						diag.add(c.diags, e.pos, "A unsigned constant cannot be negated '%s'", expr_text(e))
+						return nil
+					}
+				} else if lo_n, hi_n, neg_n, ok_n := checked_const_int_value128(left, &c.program.types); ok_n && (lo_n != 0 || hi_n != 0) {
+					bits_n := uint(types.integer_size(&c.program.types, lt_s) * 8)
+					ovf_n := false
+					if neg_n && bits_n <= 128 {
+						if bits_n >= 128 {
+							ovf_n = hi_n == (u64(1) << 63) && lo_n == 0
+						} else if bits_n > 64 {
+							ovf_n = hi_n == (u64(1) << (bits_n - 65)) && lo_n == 0
+						} else {
+							ovf_n = hi_n == 0 && lo_n == (u64(1) << (bits_n - 1))
+						}
+					}
+					if ovf_n {
+						diag.add(c.diags, e.pos, "Numeric value from '%s' cannot be represented by '%s'", expr_text(e), type_name(&c.program.types, left.type))
+						return nil
+					}
+				}
+			}
 			if left.kind == .Int_Literal && left.type == types.INT {
 				// The range check only makes sense when the untyped value will
 				// be converted to the expected numeric type. A non-numeric
@@ -31132,6 +31520,10 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 			return out
 		}
 		if (types.is_integer_kind(ak) || (ak == .F16 || ak == .F32 || ak == .F64)) && (types.is_integer_kind(tk) || (tk == .F16 || tk == .F32 || tk == .F64)) {
+			if !const_cast_fits(c, operand, e.left, target) {
+				diag.add(c.diags, e.pos, "Cannot cast '%s' as '%s' from '%s'", expr_text(e.left), type_name(&c.program.types, target), type_name(&c.program.types, operand.type))
+				return nil
+			}
 			out := new_expr(c)
 			out.kind = .Conversion
 			out.type = target
@@ -32099,12 +32491,46 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			if _, _, _, lok_cf := checked_const_int_value128(left); lok_cf {
 				if _, _, _, rok_cf := checked_const_int_value128(right); rok_cf {
 					saved_nd_cf := len(c.diags.items)
+					saved_ovf_cf := c.const_env.const_overflow_diag
+					c.const_env.const_overflow_diag = false
 					if cv_cf, cv_cf_ok := const_eval_expr(c.const_env, e, false); cv_cf_ok {
+						c.const_env.const_overflow_diag = saved_ovf_cf
 						resize(&c.diags.items, saved_nd_cf)
+						// A constant arithmetic result must fit its typed
+						// result type (`u8(200) + u8(100)`, `u8(1) << 8`):
+						// the reference rejects the overflow instead of
+						// wrapping. The result type comes from the typed
+						// operand (the folded value carries the default
+						// int type for untyped results, which are exempt:
+						// `1 << 64` stays a wide untyped constant).
+						result_typed_cf := left.type if left.type != types.INT else right.type
+						is_arith_cf := e.binary_op == .Add || e.binary_op == .Sub || e.binary_op == .Mul || e.binary_op == .Quo || e.binary_op == .Rem || e.binary_op == .Mod || e.binary_op == .And || e.binary_op == .Or || e.binary_op == .Xor || e.binary_op == .AndNot || e.binary_op == .Shl || e.binary_op == .Shr
+						// The exact min-magnitude shift (`-(1 << 63)` under
+						// a negation) is exempt: typed shifts are already
+						// rejected in const-eval, and a bare overflowing
+						// result is caught by the enclosing conversion.
+						min_mag_cf := false
+						if e.binary_op == .Shl && types.is_integer(&c.program.types, result_typed_cf) {
+							bits_cf := uint(types.integer_size(&c.program.types, result_typed_cf) * 8)
+							mag_cf := (u128(cv_cf.int_hi) << 64) | u128(cv_cf.int_value)
+							min_mag_cf = bits_cf >= 1 && bits_cf <= 128 && mag_cf == (u128(1) << (bits_cf - 1))
+						}
+						if is_arith_cf && !min_mag_cf && result_typed_cf != types.INT && types.is_integer(&c.program.types, result_typed_cf) && !const_value_fits_target(&c.program.types, cv_cf, result_typed_cf) {
+							diag.add(c.diags, e.pos, "Numeric value from '%s' cannot be represented by '%s'", expr_text(e), type_name(&c.program.types, result_typed_cf))
+							return nil
+						}
 						if folded_cf := checked_expr_from_const_value(c, e.pos, "", cv_cf); folded_cf != nil {
 							return folded_cf
 						}
+					} else if c.const_env.const_overflow_diag {
+						// The constant evaluation diagnosed a range
+						// overflow: both operands are constants, so
+						// there is no runtime form to fall back to -
+						// propagate the failure with its diagnostic.
+						c.const_env.const_overflow_diag = saved_ovf_cf
+						return nil
 					} else {
+						c.const_env.const_overflow_diag = saved_ovf_cf
 						resize(&c.diags.items, saved_nd_cf)
 					}
 				}
@@ -41066,6 +41492,10 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 					deref_arg2.left = arg
 					deref_arg2.type = types.elem_of(&c.program.types, arg.type)
 					arg = deref_arg2
+				}
+				if !const_cast_fits(c, arg, e.args[0], target_type) {
+					diag.add(c.diags, e.pos, "Cannot cast '%s' as '%s' from '%s'", expr_text(e.args[0]), type_name(&c.program.types, target_type), type_name(&c.program.types, arg.type))
+					return nil
 				}
 				if arg.type == target_type {
 					return arg
