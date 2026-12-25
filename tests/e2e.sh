@@ -30945,10 +30945,10 @@ main :: proc() {
 }'
 
 # #simd lanes are not addressable storage: [i] and .x/.xy cannot be assignment
-# targets (assign, compound assign, address-of), on values and pointers alike.
-# Reads stay legal - the lane is read as a value - and multi-pointers to
-# vectors index memory like any other multi-pointer. Lanes are written with
-# simd.replace.
+# targets (assign, compound assign, address-of), on values and pointers alike,
+# and lane reads with [i]/.x/.xy syntax are rejected too (below, at
+# simd_lane_reads). Multi-pointers to vectors index memory like any other
+# multi-pointer. Lanes are written with simd.replace.
 expect_reject simd_index_assign "Cannot assign to 'v\\[0\\]'" 'package main
 main :: proc() { v: #simd[4]int; v[0] = 1; _ = v }'
 
@@ -30973,22 +30973,41 @@ main :: proc() { v: #simd[4]int; v.xy = 1; _ = v }'
 expect_reject simd_field_address "Cannot take the pointer address of 'v\\.x'" 'package main
 main :: proc() { v: #simd[4]int; p := &v.x; _ = p }'
 
+# #simd lanes cannot be read with index or .x/.xy syntax either: the
+# reference rejects both (prefer simd.extract / simd.swizzle), including
+# through pointers and for-in iteration. Whole-vector reads through a
+# multi-pointer and matrix indexing stay legal.
+expect_reject simd_index_read_rejected "Cannot index" 'package main
+main :: proc() { v: #simd[4]int; _ = v[0] }'
+
+expect_reject simd_field_read_rejected "disallowed" 'package main
+main :: proc() { v: #simd[4]int; _ = v.x }'
+
+expect_reject simd_swizzle_read_rejected "disallowed" 'package main
+main :: proc() { v: #simd[4]int; _ = v.xy }'
+
+expect_reject simd_pointer_index_read_rejected "Cannot index" 'package main
+main :: proc() { v: #simd[4]int; p := &v; _ = p[0] }'
+
+expect_reject simd_for_rejected "Cannot iterate over" 'package main
+main :: proc() { v: #simd[4]int; for x in v { _ = x } }'
+
 build_and_run simd_lane_reads 42 'package main
+import "core:simd"
 
 main :: proc() -> int {
 	v := #simd[4]int{1, 2, 3, 4}
-	if v[0] != 1 || v[3] != 4 { return 1 }
-	if v.x != 1 || v.w != 4 { return 2 }
-	xy := v.xy
-	if xy[0] != 1 || xy[1] != 2 { return 3 }
-	w := simd_replace(v, 2, 9)
-	if w.z != 9 { return 4 }
+	if simd.extract(v, 0) != 1 || simd.extract(v, 3) != 4 { return 1 }
+	rev := simd.swizzle(v, 3, 2, 1, 0)
+	if simd.extract(rev, 0) != 4 || simd.extract(rev, 3) != 1 { return 2 }
+	w := simd.replace(v, 2, 9)
+	if simd.extract(w, 2) != 9 { return 3 }
 	arr: [2]#simd[4]int
 	mp := raw_data(arr[:])
 	mp[0] = #simd[4]int{9, 9, 9, 9}
-	if mp[0][1] != 9 { return 5 }
+	if simd.extract(mp[0], 1) != 9 { return 4 }
 	m: matrix[2, 2]f32 = {1, 2, 3, 4}
-	if m[0][0] != 1 || m[0].x != 1 { return 6 }
+	if m[0][0] != 1 || m[0].x != 1 { return 5 }
 	return 42
 }'
 

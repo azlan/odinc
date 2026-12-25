@@ -33347,6 +33347,17 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 		}
 		saved_nd_fld := len(c.diags.items)
 		base := check_expr(c, e.left, false)
+		// A #simd lane cannot be selected with .x/.xy syntax: lanes are
+		// read with simd.extract / simd.swizzle (the reference rejects
+		// both single-lane and multi-lane selections).
+		if base != nil && simd_selection_base(&c.program.types, base.type) {
+			if len(e.name) == 1 {
+				diag.add(c.diags, e.pos, "Extracting an element from a #simd array using .%s syntax is disallowed, prefer `simd.extract`", e.name)
+			} else {
+				diag.add(c.diags, e.pos, "Extracting elements from a #simd array using .%s syntax is disallowed, prefer `swizzle`", e.name)
+			}
+			return nil
+		}
 		if base == nil {
 			is_missing_member := false
 			for mmp2 in c.program.types.missing_member_positions {
@@ -33793,6 +33804,12 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 	case .Index:
 		base := check_expr(c, e.left, false)
 		if base == nil {
+			return nil
+		}
+		// A #simd lane cannot be indexed: lanes are read with
+		// simd.extract / simd.replace (the reference rejects `v[i]`).
+		if simd_selection_base(&c.program.types, base.type) {
+			diag.add(c.diags, e.pos, "Cannot index '%s' of type '%s'", expr_text(e.left), type_name(&c.program.types, base.type))
 			return nil
 		}
 		base_kind := types.kind_of(&c.program.types, base.type)
@@ -47178,6 +47195,19 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 					return nil, false
 				}
 				iter_by_addr = false
+			}
+			{
+				// A #simd value cannot be iterated (the reference rejects
+				// `for x in v`): lanes are not memory.
+				ct_simd := coll_t
+				if types.kind_of(&c.program.types, ct_simd) == .Pointer {
+					ct_simd = types.elem_of(&c.program.types, ct_simd)
+				}
+				ct_simd = strip_distinct_id(&c.program.types, ct_simd)
+				if types.kind_of(&c.program.types, ct_simd) == .Simd {
+					diag.add(c.diags, stmt.expr.pos, "Cannot iterate over '%s' of type '%s'", expr_text(stmt.expr), type_name(&c.program.types, coll_t))
+					return nil, false
+				}
 			}
 			if stmt.iter_ref && probe_checked != nil && !for_ref_collection_ok(c, probe_checked) {
 				diag.add(c.diags, stmt.name_positions[0], "The element variable '%s' cannot be made addressable", stmt.names[0])
