@@ -31411,6 +31411,23 @@ main :: proc() -> int {
 	return 0
 }'
 
+# cast/transmute are prefix casts only: the comma form is a syntax error.
+expect_reject transmute_comma_rejected "Expected ')'" 'package main
+main :: proc() { x: u32 = 1; _ = transmute(i32, x) }'
+
+expect_reject cast_comma_rejected "Expected ')'" 'package main
+main :: proc() { x: i32 = 1; _ = cast(u32, x) }'
+
+build_and_run cast_prefix_forms_ok 0 'package main
+
+main :: proc() -> int {
+	x: u32 = 1
+	y := transmute(i32)x
+	z := cast(u32)y
+	if z != 1 { return 1 }
+	return 0
+}'
+
 # --- package identity and reached paths --------------------------------------
 # (official tests/issues/test_paths_identity) Two import spellings of the same
 # directory - the real name and a symlink to it - are ONE package.

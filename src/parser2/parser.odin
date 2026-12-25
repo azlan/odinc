@@ -1577,13 +1577,8 @@ parse_unary_expr :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		token := &p.tokens[advance_token(p)]
 		expect_token_only(p, .Token_OpenParen)
 		type_ := parse_type(p)
-		// `transmute(T, x)` / `cast(T, x)` comma form (odinc accepts both;
-		// the official parser only has the prefix form).
-		if allow_token(p, .Token_Comma) {
-			expr := parse_expr(p, false)
-			expect_token_only(p, .Token_CloseParen)
-			return ast_type_cast(p, token, type_, expr)
-		}
+		// Only the prefix form exists: `cast(T)x` / `transmute(T)x`. A
+		// comma here is a syntax error ("Expected ')', got ','").
 		expect_token_only(p, .Token_CloseParen)
 		expr := parse_unary_expr(p, lhs)
 		parse_nesting_pop(p)
