@@ -6655,6 +6655,12 @@ main :: proc() -> int {
 	sync.atomic_store(&x, -5)
 	if sync.atomic_load(&x) != -5 { return 12 }
 	if sync.atomic_sub(&x, 170141183460469231731687303715884105727) != -5 { return 13 }
+	// Negated wide literal operands: the exact 128-bit pair must be staged
+	// (x currently holds the wrapped sub result above).
+	if sync.atomic_exchange(&x, -170141183460469231731687303715884105727) != 170141183460469231731687303715884105724 { return 14 }
+	l3, ok3 := sync.atomic_compare_exchange_strong(&x, -170141183460469231731687303715884105727, 7)
+	if !ok3 || l3 != -170141183460469231731687303715884105727 { return 15 }
+	if x != 7 { return 16 }
 	return 42
 }'
 build_and_run_ssa atomic_i128_guard 42 'package main
@@ -6678,6 +6684,12 @@ main :: proc() -> int {
 	sync.atomic_store(&x, -5)
 	if sync.atomic_load(&x) != -5 { return 12 }
 	if sync.atomic_sub(&x, 170141183460469231731687303715884105727) != -5 { return 13 }
+	// Negated wide literal operands: the exact 128-bit pair must be staged
+	// (x currently holds the wrapped sub result above).
+	if sync.atomic_exchange(&x, -170141183460469231731687303715884105727) != 170141183460469231731687303715884105724 { return 14 }
+	l3, ok3 := sync.atomic_compare_exchange_strong(&x, -170141183460469231731687303715884105727, 7)
+	if !ok3 || l3 != -170141183460469231731687303715884105727 { return 15 }
+	if x != 7 { return 16 }
 	return 42
 }'
 
