@@ -2380,8 +2380,8 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			emit_lock_xadd_rcx(e, .RAX, asz)
 		case .Xchg:
 			emit_lock_xchg_mem_rcx(e, .RAX, asz)
-		case .And, .Or, .Xor:
-			// lock or/and/xor do not return the old value: a CAS loop.
+		case .And, .Or, .Xor, .Nand:
+			// lock or/and/xor/nand do not return the old value: a CAS loop.
 			mov_r64_r64(e, .R8, .RAX)
 			if kind == .Bit_Set {
 				// Load at the storage width (zero-extended), never the
@@ -2401,6 +2401,9 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			case .And: and_r64_r64(e, .RDX, .R8)
 			case .Or:  or_r64_r64(e, .RDX, .R8)
 			case .Xor: xor_r64_r64(e, .RDX, .R8)
+			case .Nand:
+				and_r64_r64(e, .RDX, .R8)
+				not_r64(e, .RDX)
 			case:     panic("ssa: invalid atomic operation")
 			}
 			emit_lock_cmpxchg_mem_rcx(e, .RDX, asz)

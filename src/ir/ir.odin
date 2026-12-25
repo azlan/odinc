@@ -186,7 +186,8 @@ Mem_Cmp_Mode :: enum u8 {
 // Vec_Reduce_Op selects the horizontal reduction of a vector to a lane. The
 // order matches the checked node's or_index (add, mul, min, max, and, or, xor).
 // Atomic_RMW_Op is the read-modify-write operation (the checked tree's
-// atomic intrinsic index 0..5).
+// atomic intrinsic index 0..5, plus Nand for index 9; the enum value does
+// not coincide with the checked index for Nand).
 Atomic_RMW_Op :: enum u8 {
 	Add,
 	Sub,
@@ -194,6 +195,7 @@ Atomic_RMW_Op :: enum u8 {
 	Or,
 	Xor,
 	Xchg,
+	Nand,
 }
 
 Vec_Reduce_Op :: enum u8 {

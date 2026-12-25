@@ -17548,6 +17548,52 @@ emit_lock_cmpxchg_mem_rcx :: proc(e: ^Emitter, src: Reg, asz: int = 8) {
 }
 
 @(private)
+emit_lock_cmpxchg16b_r11 :: proc(e: ^Emitter) {
+	// lock cmpxchg16b [r11]: expected in RDX:RAX, desired in RCX:RBX, the old
+	// memory pair is left in RDX:RAX either way. LOCK precedes REX (see
+	// emit_lock_xadd_rcx); REX.W+B, modrm /1 with rm=011(+B) -> [r11].
+	peep_cache_clear(e)
+	code_u8(&e.code, 0xF0)
+	code_u8(&e.code, 0x49)
+	code_u8(&e.code, 0x0F)
+	code_u8(&e.code, 0xC7)
+	code_u8(&e.code, 0x0B)
+}
+
+@(private)
+// emit_atomic128_operand materializes one 128-bit atomic operand into a
+// 16-byte slot. emit_pair_operand covers every shape except wide integer
+// literals: those keep type int in the checked tree (with the exact words
+// in int_value/int_hi), and emit_pair_operand would sign-extend the low
+// word instead of using int_hi.
+emit_atomic128_operand :: proc(p: ^Proc_Builder, a: ^checked.Expr, slot: int) {
+	e := &p.m.e
+	if a.kind == .Int_Literal {
+		lo_at := image_literal_value(p.m, a)
+		if lo_at == 0 {
+			xor_r32_r32(e, .RAX, .RAX)
+		} else if lo_at <= 0xffffffff {
+			mov_r32_imm32(e, .RAX, u32(lo_at))
+		} else {
+			mov_r64_imm64(e, .RAX, lo_at)
+		}
+		if a.int_hi == 0 {
+			xor_r32_r32(e, .RDX, .RDX)
+		} else {
+			mov_r64_imm64(e, .RDX, a.int_hi)
+		}
+		mov_m64_r64(e, .RBP, -i32(slot), .RAX)
+		mov_m64_r64(e, .RBP, -i32(slot) + 8, .RDX)
+	} else {
+		emit_pair_operand(p, a, slot)
+	}
+	// The staging stores read RAX/RDX; without this the peephole dead-move
+	// tracker can drop the hi-word materialization once later code
+	// overwrites RDX.
+	peep_cache_clear(e)
+}
+
+@(private)
 emit_int128_negate_slot :: proc(p: ^Proc_Builder, off: int) {
 	e := &p.m.e
 	xor_r32_r32(e, .R9, .R9)
@@ -21554,7 +21600,85 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_expr(p, expr.left)
 			addr_temp_at := alloc_temp(p, 8)
 			mov_m64_r64(e, .RBP, -i32(addr_temp_at), .RAX)
-			switch expr.or_index {
+			if asz_at >= 16 {
+				// 128-bit atomics: a lock cmpxchg16b CAS loop (expected in
+				// RDX:RAX, desired in RCX:RBX, address in R11). The
+				// word-wide lock ops in the else branch would silently
+				// operate on the low word only.
+				peep_cache_clear(e)
+				switch expr.or_index {
+				case 7: // load the pair
+					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
+					mov_r64_m64(e, .RAX, .RCX, 0)
+					mov_r64_m64(e, .RDX, .RCX, 8)
+				case 8: // store the pair
+					if len(expr.args) > 0 {
+						val_at := alloc_temp(p, 16)
+						emit_atomic128_operand(p, expr.args[0], val_at)
+						mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
+						mov_r64_m64(e, .RAX, .RBP, -i32(val_at))
+						mov_m64_r64(e, .RCX, 0, .RAX)
+						mov_r64_m64(e, .RAX, .RBP, -i32(val_at) + 8)
+						mov_m64_r64(e, .RCX, 8, .RAX)
+					}
+				case 6: // compare-exchange: one cmpxchg16b
+					if len(expr.args) >= 2 {
+						new_at := alloc_temp(p, 16)
+						emit_atomic128_operand(p, expr.args[1], new_at)
+						exp_at := alloc_temp(p, 16)
+						emit_atomic128_operand(p, expr.args[0], exp_at)
+						mov_r64_m64(e, .R11, .RBP, -i32(addr_temp_at))
+						mov_r64_m64(e, .RAX, .RBP, -i32(exp_at))
+						mov_r64_m64(e, .RDX, .RBP, -i32(exp_at) + 8)
+						mov_r64_m64(e, .RBX, .RBP, -i32(new_at))
+						mov_r64_m64(e, .RCX, .RBP, -i32(new_at) + 8)
+						peep_cache_clear(e)
+						emit_lock_cmpxchg16b_r11(e)
+					}
+				case 0, 1, 2, 3, 4, 5, 9: // RMW CAS loop
+					if len(expr.args) > 0 {
+						opnd_at := alloc_temp(p, 16)
+						emit_atomic128_operand(p, expr.args[0], opnd_at)
+						mov_r64_m64(e, .R11, .RBP, -i32(addr_temp_at))
+						loop128_at := new_label(p)
+						bind_label(p, loop128_at)
+						mov_r64_m64(e, .RAX, .R11, 0)
+						mov_r64_m64(e, .RDX, .R11, 8)
+						mov_r64_r64(e, .RBX, .RAX)
+						mov_r64_r64(e, .RCX, .RDX)
+						switch expr.or_index {
+						case 0:
+							add_r64_m64(e, .RBX, .RBP, -i32(opnd_at))
+							mov_r64_m64(e, .R8, .RBP, -i32(opnd_at) + 8)
+							adc_r64_r64(e, .RCX, .R8)
+						case 1:
+							sub_r64_m64(e, .RBX, .RBP, -i32(opnd_at))
+							mov_r64_m64(e, .R8, .RBP, -i32(opnd_at) + 8)
+							sbb_r64_r64(e, .RCX, .R8)
+						case 2:
+							and_r64_m64(e, .RBX, .RBP, -i32(opnd_at))
+							and_r64_m64(e, .RCX, .RBP, -i32(opnd_at) + 8)
+						case 3:
+							or_r64_m64(e, .RBX, .RBP, -i32(opnd_at))
+							or_r64_m64(e, .RCX, .RBP, -i32(opnd_at) + 8)
+						case 4:
+							xor_r64_m64(e, .RBX, .RBP, -i32(opnd_at))
+							xor_r64_m64(e, .RCX, .RBP, -i32(opnd_at) + 8)
+						case 5:
+							mov_r64_m64(e, .RBX, .RBP, -i32(opnd_at))
+							mov_r64_m64(e, .RCX, .RBP, -i32(opnd_at) + 8)
+						case 9:
+							and_r64_m64(e, .RBX, .RBP, -i32(opnd_at))
+							and_r64_m64(e, .RCX, .RBP, -i32(opnd_at) + 8)
+							not_r64(e, .RBX)
+							not_r64(e, .RCX)
+						}
+						emit_lock_cmpxchg16b_r11(e)
+						emit_jcc(p, .NE, loop128_at)
+					}
+				}
+				peep_cache_clear(e)
+			} else { switch expr.or_index {
 			case 7:
 				mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 				if asz_at >= 8 {
@@ -21598,7 +21722,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 					emit_lock_xchg_mem_rcx(e, .RAX, asz_at)
 				}
-			case 0, 1, 2, 3, 4:
+			case 0, 1, 2, 3, 4, 9:
 				if len(expr.args) > 0 {
 					emit_expr(p, expr.args[0])
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
@@ -21607,8 +21731,8 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					case 1:
 						neg_r64(e, .RAX)
 						emit_lock_xadd_rcx(e, .RAX, asz_at)
-					case 2, 3, 4:
-						// lock or/and/xor don't return the old value; use a CAS loop.
+					case 2, 3, 4, 9:
+						// lock or/and/xor/nand don't return the old value; use a CAS loop.
 						mov_r64_r64(e, .R8, .RAX)
 						mov_r64_m64(e, .RAX, .RCX, 0)
 						loop_at := new_label(p)
@@ -21618,6 +21742,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 							and_r64_r64(e, .RDX, .R8)
 						} else if expr.or_index == 3 {
 							or_r64_r64(e, .RDX, .R8)
+						} else if expr.or_index == 9 {
+							and_r64_r64(e, .RDX, .R8)
+							not_r64(e, .RDX)
 						} else {
 							xor_r64_r64(e, .RDX, .R8)
 						}
@@ -21625,6 +21752,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 						emit_jcc(p, .NE, loop_at)
 					}
 				}
+			}
 			}
 		}
 
@@ -23844,12 +23972,28 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 		emit_expr(p, call.left)
 		addr_temp_at2 := alloc_temp(p, 8)
 		mov_m64_r64(e, .RBP, -i32(addr_temp_at2), .RAX)
-		emit_expr(p, call.args[1])
-		push_rax(p)
-		emit_expr(p, call.args[0])
-		pop_reg(p, .RDX)
-		mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at2))
-		emit_lock_cmpxchg_mem_rcx(e, .RDX, types.size_of(tt, types.elem_of(tt, call.left.type)))
+		if types.size_of(tt, types.elem_of(tt, call.left.type)) >= 16 {
+			// 128-bit two-result compare-exchange: one cmpxchg16b (see the
+			// single-result .Atomic case); RAX:RDX receive the old pair.
+			new_at2 := alloc_temp(p, 16)
+			emit_atomic128_operand(p, call.args[1], new_at2)
+			exp_at2 := alloc_temp(p, 16)
+			emit_atomic128_operand(p, call.args[0], exp_at2)
+			mov_r64_m64(e, .R11, .RBP, -i32(addr_temp_at2))
+			mov_r64_m64(e, .RAX, .RBP, -i32(exp_at2))
+			mov_r64_m64(e, .RDX, .RBP, -i32(exp_at2) + 8)
+			mov_r64_m64(e, .RBX, .RBP, -i32(new_at2))
+			mov_r64_m64(e, .RCX, .RBP, -i32(new_at2) + 8)
+			peep_cache_clear(e)
+			emit_lock_cmpxchg16b_r11(e)
+		} else {
+			emit_expr(p, call.args[1])
+			push_rax(p)
+			emit_expr(p, call.args[0])
+			pop_reg(p, .RDX)
+			mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at2))
+			emit_lock_cmpxchg_mem_rcx(e, .RDX, types.size_of(tt, types.elem_of(tt, call.left.type)))
+		}
 		emit_store_value_at_rbp(p, call.type, -i32(buf_off) + i32(val_slot))
 		emit_bool_from_flags(e, .E)
 		mov_m64_r64(e, .RBP, -i32(buf_off) + i32(bool_slot), .RAX)

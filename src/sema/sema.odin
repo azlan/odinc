@@ -15950,9 +15950,9 @@ proc_type_id_for_checked_proc :: proc(tt: ^types.Table, cp: ^checked.Procedure) 
 @(private)
 atomic_is_intrinsic_name :: proc(name: string) -> bool {
 	switch name {
-	case "atomic_add", "atomic_sub", "atomic_and", "atomic_or", "atomic_xor", "atomic_exchange", "atomic_load", "atomic_store", "atomic_thread_fence", "atomic_signal_fence", "atomic_type_is_lock_free":
+	case "atomic_add", "atomic_sub", "atomic_and", "atomic_or", "atomic_xor", "atomic_nand", "atomic_exchange", "atomic_load", "atomic_store", "atomic_thread_fence", "atomic_signal_fence", "atomic_type_is_lock_free":
 		return true
-	case "atomic_compare_exchange_weak", "atomic_compare_exchange_strong", "atomic_compare_exchange_weak_explicit", "atomic_compare_exchange_strong_explicit", "atomic_load_explicit", "atomic_store_explicit", "atomic_add_explicit", "atomic_sub_explicit", "atomic_and_explicit", "atomic_or_explicit", "atomic_xor_explicit", "atomic_exchange_explicit":
+	case "atomic_compare_exchange_weak", "atomic_compare_exchange_strong", "atomic_compare_exchange_weak_explicit", "atomic_compare_exchange_strong_explicit", "atomic_load_explicit", "atomic_store_explicit", "atomic_add_explicit", "atomic_sub_explicit", "atomic_and_explicit", "atomic_or_explicit", "atomic_xor_explicit", "atomic_nand_explicit", "atomic_exchange_explicit":
 		return true
 	}
 	return false
@@ -15973,6 +15973,7 @@ atomic_op_index :: proc(name: string) -> int {
 	case "atomic_compare_exchange_weak", "atomic_compare_exchange_strong": return 6
 	case "atomic_load": return 7
 	case "atomic_store": return 8
+	case "atomic_nand": return 9
 	}
 	return 0
 }

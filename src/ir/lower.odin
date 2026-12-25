@@ -5819,7 +5819,7 @@ lower_atomic :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		atomic_store(&l.b, ptr, coerce_value_type(l, v, e.type))
 		return INVALID_VALUE
-	case 0, 1, 2, 3, 4, 5: // read-modify-write
+	case 0, 1, 2, 3, 4, 5, 9: // read-modify-write (9 = nand)
 		if len(e.args) < 1 {
 			lower_fail(l, "atomic read-modify-write without a value")
 			return INVALID_VALUE
@@ -5828,7 +5828,8 @@ lower_atomic :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if l.failed {
 			return INVALID_VALUE
 		}
-		return atomic_rmw(&l.b, e.type, Atomic_RMW_Op(e.or_index), ptr, coerce_value_type(l, v, e.type))
+		rmw_op := Atomic_RMW_Op.Nand if e.or_index == 9 else Atomic_RMW_Op(e.or_index)
+		return atomic_rmw(&l.b, e.type, rmw_op, ptr, coerce_value_type(l, v, e.type))
 	case 6: // compare-exchange
 		if len(e.args) < 2 {
 			lower_fail(l, "atomic compare-exchange without operands")

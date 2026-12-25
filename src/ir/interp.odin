@@ -1118,6 +1118,7 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 			case .Or:  new.i = old.i | val.i
 			case .Xor: new.i = old.i ~ val.i
 			case .Xchg: new = val
+			case .Nand: new.i = ~(old.i & val.i)
 			}
 			if !interp_store(it, addr, inst.type, new) {
 				return {}, false
