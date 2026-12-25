@@ -525,6 +525,12 @@ lower_binary :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	e := new_expr_node(l)
 	e.pos = int(n.begin)
 	if is_range_op(n.op) {
+		if n.op == .Token_Ellipsis {
+			// The official parser only allows '..<' and '..=' as range
+			// operators (for-range lowering diagnoses the same thing).
+			diag.add(l.diags, int(n.begin), "'..' for ranges are not allowed, did you mean '..<' or '..='?")
+			l.failed = true
+		}
 		e.kind = .Range_Expr
 		e.left = left
 		e.right = right
